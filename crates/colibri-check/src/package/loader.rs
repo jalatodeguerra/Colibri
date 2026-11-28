@@ -224,9 +224,13 @@ pub struct LoadOptions {
     /// For a package: load every `.colibri` file under its root, not only the modules the
     /// entry reaches by `import` (what `colibri test` needs to find every `test` block).
     /// Folders that [`skipped_folder`] names are not walked (an `import` still reaches into them).
-    /// For a script, only the package that holds it (the nearest `colibri.toml` above) is looked
-    /// for, so that its imports are the package's; no other file is loaded.
+    /// Ignored for a script.
     pub all_modules: bool,
+    /// A script is read as a module of the package that holds it, when there is a `colibri.toml`
+    /// in a folder above the script's own: its imports are the package's, not those of the
+    /// folder it happens to be in (what `colibri test FILE` needs). Without it a script reads
+    /// its own folder.
+    pub enclosing_package: bool,
     /// What `@when` conditions are decided with (DESIGN §3.6).
     pub cfg: BuildCfg,
     /// The standard library modules that are Colibri source embedded in the toolchain, as
@@ -328,7 +332,7 @@ pub fn load_with(
                     message: "this is not a file".to_string(),
                 })?;
             match options
-                .all_modules
+                .enclosing_package
                 .then(|| enclosing_package(fs, path))
                 .flatten()
             {

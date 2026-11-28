@@ -1838,6 +1838,7 @@ impl Vm {
         let mut sources = SourceMap::new();
         let options = colibri_check::package::LoadOptions {
             all_modules: mode == LoadMode::Tests,
+            enclosing_package: mode == LoadMode::Tests,
             cfg: self.cfg.clone(),
             std_sources: self.source_modules.clone(),
         };

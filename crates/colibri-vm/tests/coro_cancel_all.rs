@@ -116,5 +116,7 @@ fn slots_named_by_live_entries_are_not_handed_out_again() {
         assert!(t.is_ok(), "a tick panicked in Rust");
     }
     let printed = String::from_utf8_lossy(&out.0.borrow()).into_owned();
-    assert_eq!(printed, "a\nbody\nc\nd\n");
+    // At the tick that reaches time 1.0 both `a` (due at 1.0) and `body` (due at 0.6) are due:
+    // the earlier deadline goes first.
+    assert_eq!(printed, "body\na\nc\nd\n");
 }
