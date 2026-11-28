@@ -1,0 +1,55 @@
+// A weak reference reached before its target is still remapped: the copy's weak reference
+// points into the copy, and the original's is left alone.
+class Node {
+    name: str
+    friend: weak Node
+}
+
+class Pair {
+    first: Node
+    second: Node
+}
+
+class Tree {
+    name: str
+    parent: weak Tree
+    kids: List[Tree] = []
+}
+
+fn friend_name(n: Node) -> str {
+    if let some(f) = n.friend {
+        return f.name
+    }
+    return "none"
+}
+
+fn main() {
+    // `first` is copied before `second`, the target of its weak field.
+    let p = Pair { first: Node { name: "first" }, second: Node { name: "second" } }
+    p.first.friend = p.second
+    let q = p.clone()
+    print(q.first.friend == some(q.second))
+    print(q.first.friend == some(p.second))
+    print(p.first.friend == some(p.second))
+    q.second.name = "changed"
+    print(friend_name(q.first))
+    print(friend_name(p.first))
+
+    // A cloned child that is reached through its parent's list keeps pointing at the copy.
+    let root = Tree { name: "root" }
+    let kid = Tree { name: "kid", parent: root }
+    root.kids.push(kid)
+    let copy = root.kids.clone()[0]
+    print(copy.parent == some(root))
+    let whole = root.clone()
+    print(whole.kids[0].parent == some(whole))
+    print(whole.kids[0].parent == some(root))
+}
+// expect: true
+// expect: false
+// expect: true
+// expect: changed
+// expect: second
+// expect: true
+// expect: true
+// expect: false

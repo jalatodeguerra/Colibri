@@ -1,0 +1,44 @@
+// A weak reference to an object that is not part of the cloned graph keeps pointing at the
+// original, whichever order the copy meets things in.
+class Node {
+    name: str
+    friend: weak Node
+}
+
+class Holder {
+    mine: Node
+    other: Node
+}
+
+fn friend_name(n: Node) -> str {
+    if let some(f) = n.friend {
+        return f.name
+    }
+    return "none"
+}
+
+fn main() {
+    let outsider = Node { name: "outsider" }
+    let h = Holder { mine: Node { name: "mine" }, other: Node { name: "other" } }
+    h.mine.friend = outsider
+    h.other.friend = h.mine
+    let c = h.clone()
+    print(c.mine.friend == some(outsider))
+    print(c.other.friend == some(c.mine))
+    print(c.other.friend == some(h.mine))
+    print(friend_name(c.mine))
+    // A subgraph copied on its own: its weak reference leaves the graph.
+    let sub = h.other.clone()
+    print(sub.friend == some(h.mine))
+    // The target is gone: the copy's weak reference reads none.
+    let lone = Node { name: "lone", friend: Node { name: "short-lived" } }
+    print(lone.friend == none)
+    print(lone.clone().friend == none)
+}
+// expect: true
+// expect: true
+// expect: false
+// expect: outsider
+// expect: true
+// expect: true
+// expect: true

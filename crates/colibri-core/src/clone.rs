@@ -6,7 +6,7 @@
 //! target was copied points at the copy; any other weak reference is kept as it is. Strings
 //! are immutable, so the copy shares them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
 use crate::heap::{ClassObj, ListObj, MapObj, SetObj};
@@ -18,6 +18,16 @@ use crate::value::Value;
 pub(crate) struct Cloner {
     /// Copies by the address of the original reference object.
     memo: HashMap<usize, Value>,
+    /// Copies made for a weak reference that was reached before its target: the object exists
+    /// (so the weak reference can point at it) but its fields are filled when the target is
+    /// reached through a strong path. Holds the original too.
+    pending: HashMap<usize, Rc<ClassObj>>,
+    /// The values `clone_value` was called on from outside: the graph being copied.
+    roots: Vec<Value>,
+    /// The class objects of the graph (by address), found when a weak reference first needs to
+    /// know whether its target is copied; dropped when a root is added.
+    inside: Option<HashSet<usize>>,
+    depth: usize,
     stack_base: usize,
     budget: usize,
 }
@@ -29,6 +39,10 @@ impl Cloner {
     pub fn new(stack_base: usize, budget: usize) -> Self {
         Cloner {
             memo: HashMap::new(),
+            pending: HashMap::new(),
+            roots: Vec::new(),
+            inside: None,
+            depth: 0,
             stack_base,
             budget,
         }
@@ -40,6 +54,47 @@ impl Cloner {
     }
 
     pub(crate) fn clone_value(&mut self, v: &Value, ov: &mut dyn Overrides) -> Result<Value, Stop> {
+        if self.depth == 0 {
+            self.roots.push(v.clone());
+            self.inside = None;
+        }
+        self.depth += 1;
+        let copy = self.clone_inner(v, ov);
+        self.depth -= 1;
+        if self.depth == 0 && copy.is_ok() {
+            self.fill_pending(ov)?;
+        }
+        copy
+    }
+
+    /// A weak reference's target that no strong path of the copy reached after all (a class with
+    /// its own `impl Clone` can hide it): its copy is completed from the original.
+    fn fill_pending(&mut self, ov: &mut dyn Overrides) -> Result<(), Stop> {
+        while let Some(key) = self.pending.keys().next().copied() {
+            let Some(src) = self.pending.remove(&key) else {
+                continue;
+            };
+            if let Some(Value::Obj(copy)) = self.memo.get(&key).cloned() {
+                self.fill_object(&src, &copy, ov)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn fill_object(
+        &mut self,
+        src: &Rc<ClassObj>,
+        copy: &Rc<ClassObj>,
+        ov: &mut dyn Overrides,
+    ) -> Result<(), Stop> {
+        for (i, field) in src.snapshot().iter().enumerate() {
+            let new = self.clone_inner(field, ov)?;
+            let _ = copy.set_field(i, new);
+        }
+        Ok(())
+    }
+
+    fn clone_inner(&mut self, v: &Value, ov: &mut dyn Overrides) -> Result<Value, Stop> {
         if crate::stack_position().abs_diff(self.stack_base) > self.budget {
             return Err(Stop::TooDeep);
         }
@@ -89,16 +144,22 @@ impl Cloner {
                     return Ok(v.clone());
                 }
                 let key = Rc::as_ptr(src) as usize;
-                if let Some(done) = self.memo.get(&key) {
-                    return Ok(done.clone());
-                }
-                let fields = src.snapshot();
-                let copy = ClassObj::new(src.ty(), crate::value::ObjFields::from_elem(Value::Unit, fields.len()));
-                self.memo.insert(key, Value::Obj(Rc::clone(&copy)));
-                for (i, field) in fields.iter().enumerate() {
-                    let new = self.clone_value(field, ov)?;
-                    let _ = copy.set_field(i, new);
-                }
+                let copy = match self.memo.get(&key) {
+                    Some(done) if !self.pending.contains_key(&key) => return Ok(done.clone()),
+                    // Made for a weak reference that came first: now it gets its contents.
+                    Some(Value::Obj(shell)) => {
+                        let shell = Rc::clone(shell);
+                        self.pending.remove(&key);
+                        shell
+                    }
+                    _ => {
+                        let n = src.snapshot().len();
+                        let copy = ClassObj::new(src.ty(), crate::value::ObjFields::from_elem(Value::Unit, n));
+                        self.memo.insert(key, Value::Obj(Rc::clone(&copy)));
+                        copy
+                    }
+                };
+                self.fill_object(src, &copy, ov)?;
                 Value::Obj(copy)
             }
             Value::List(src) => {
@@ -160,11 +221,81 @@ impl Cloner {
         Ok(out)
     }
 
-    /// A weak reference follows its target into the copy when the target was copied.
-    fn clone_weak(&self, w: &Weak<ClassObj>) -> Value {
-        match self.memo.get(&(w.as_ptr() as usize)) {
-            Some(Value::Obj(copy)) => Value::Weak(Rc::downgrade(copy)),
-            _ => Value::Weak(w.clone()),
+    /// A weak reference follows its target into the copy when the target is part of the copied
+    /// graph, whether it was copied already or not yet: in the second case the copy is made now,
+    /// empty, and filled when a strong path reaches the target. A target outside the graph is
+    /// kept as it is.
+    fn clone_weak(&mut self, w: &Weak<ClassObj>) -> Value {
+        let key = w.as_ptr() as usize;
+        if let Some(Value::Obj(copy)) = self.memo.get(&key) {
+            return Value::Weak(Rc::downgrade(copy));
         }
+        let Some(target) = w.upgrade() else {
+            return Value::Weak(w.clone());
+        };
+        if !self.in_graph(key) {
+            return Value::Weak(w.clone());
+        }
+        let n = target.snapshot().len();
+        let shell = ClassObj::new(
+            target.ty(),
+            crate::value::ObjFields::from_elem(Value::Unit, n),
+        );
+        self.memo.insert(key, Value::Obj(Rc::clone(&shell)));
+        self.pending.insert(key, target);
+        Value::Weak(Rc::downgrade(&shell))
+    }
+
+    /// Whether the class object at `key` is reached by strong references from what is being
+    /// copied. The walk is made once, the first time a weak reference needs the answer.
+    fn in_graph(&mut self, key: usize) -> bool {
+        if self.inside.is_none() {
+            let mut seen = HashSet::new();
+            let mut seen_other = HashSet::new();
+            let mut work: Vec<Value> = self.roots.clone();
+            while let Some(v) = work.pop() {
+                match &v {
+                    Value::Struct(s) => work.extend(s.fields.iter().cloned()),
+                    Value::Tuple(items) => work.extend(items.iter().cloned()),
+                    Value::Enum(e) => work.extend(e.payload.iter().cloned()),
+                    Value::SomeObj(_) => work.push(v.unsugar().into_owned()),
+                    Value::Dyn(d) => work.push(d.val.clone()),
+                    Value::Obj(o) => {
+                        let ty = o.ty();
+                        if ty == colibri_check::types::TASK_TYPE
+                            || ty == colibri_check::types::CHANNEL_TYPE
+                            || ty == colibri_check::types::SHARED_TYPE
+                            || ty == colibri_check::types::MUTEX_TYPE
+                        {
+                            continue;
+                        }
+                        if seen.insert(Rc::as_ptr(o) as usize) {
+                            work.extend(o.snapshot());
+                        }
+                    }
+                    Value::List(l) => {
+                        if seen_other.insert(Rc::as_ptr(l) as usize) {
+                            work.extend(l.snapshot());
+                        }
+                    }
+                    Value::Map(m) => {
+                        if seen_other.insert(Rc::as_ptr(m) as usize) {
+                            for (k, v) in m.snapshot() {
+                                work.push(k);
+                                work.push(v);
+                            }
+                        }
+                    }
+                    Value::Set(s) => {
+                        if seen_other.insert(Rc::as_ptr(s) as usize) {
+                            work.extend(s.snapshot());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.inside = Some(seen);
+        }
+        self.inside.as_ref().is_some_and(|s| s.contains(&key))
     }
 }
