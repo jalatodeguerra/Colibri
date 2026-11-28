@@ -957,7 +957,7 @@ fn prune_with(dir: &Path, keep: &Path, old: std::time::Duration) {
                 .ok()
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age >= old);
+                .is_some_and(|age| age > old);
         if orphan || abandoned {
             let _ = std::fs::remove_dir_all(e.path());
         }
@@ -1139,8 +1139,9 @@ mod prune_tests {
         std::fs::create_dir_all(dir.join("interfaces-7")).unwrap();
         std::fs::write(dir.join("runner-a"), "r").unwrap();
         let keep = dir.join("runner-a");
-        // As old as the limit: abandoned.
-        prune_with(&dir, &keep, std::time::Duration::ZERO);
+        // Just over the limit: abandoned.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        prune_with(&dir, &keep, std::time::Duration::from_millis(1));
         assert!(!dir.join("interfaces-7").exists());
         // Younger than the limit: left, whatever else is pruned.
         std::fs::create_dir_all(dir.join("interfaces-8")).unwrap();

@@ -177,7 +177,7 @@ fn live_interfaces(runner: &Runner, fresh: bool) -> Result<PathBuf, String> {
     let _ = std::fs::remove_dir_all(&scratch);
     let asked = ask_runner(runner, &scratch);
     // A regular file (or a link) where the folder belongs would make the move fail every time.
-    if asked.is_ok() && !dir.is_dir() {
+    if asked.is_ok() && std::fs::symlink_metadata(&dir).is_ok_and(|m| !m.is_dir()) {
         clear_kept(&dir);
     }
     let moved = asked.and_then(|()| match std::fs::rename(&scratch, &dir) {
@@ -195,8 +195,9 @@ fn live_interfaces(runner: &Runner, fresh: bool) -> Result<PathBuf, String> {
 fn clear_kept(dir: &Path) {
     if std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
         let _ = std::fs::remove_dir_all(dir);
-    } else {
-        let _ = std::fs::remove_file(dir);
+    } else if std::fs::remove_file(dir).is_err() {
+        // A directory link or junction on Windows is removed as a directory.
+        let _ = std::fs::remove_dir(dir);
     }
 }
 

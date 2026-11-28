@@ -193,8 +193,13 @@ pub fn say_interfaces(runner: &build::Runner) {
         ));
     }
     for (key, path) in &runner.git_stale {
+        let state = if path.exists() {
+            "out of date"
+        } else {
+            "missing"
+        };
         build::say(&format!(
-            "warning: the interface of the git dependency `{key}` is out of date: {}; `colibri build` checks the program against the runner's own; ask its author to regenerate it, `colibri update` to a revision that has, or depend on a local copy with `path =`",
+            "warning: the interface of the git dependency `{key}` is {state}: {}; `colibri build` checks the program against the runner's own, but `colibri run` and `colibri check` still read the committed file (update it with `colibri bindings`); ask its author to regenerate it, `colibri update` to a revision that has, or depend on a local copy with `path =`",
             path.display()
         ));
     }

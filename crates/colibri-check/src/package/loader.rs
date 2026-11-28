@@ -775,7 +775,7 @@ impl<'a> Loader<'a> {
                     )
                     .with_label(*first, "first declared here")
                     .with_hint(
-                        "even the same crate cannot be declared twice under one key: the two packages could pin different revisions or features, and the one runner registers one module for the key. Declare it in one package, or rename one key (the key is the module name `import` uses)",
+                        "even the same crate cannot be declared twice under one key: the two packages could pin different revisions or features, and the one runner registers one module for the key. Declare it in one package and call the module through the package that declares it",
                     ),
                 );
                 continue;
