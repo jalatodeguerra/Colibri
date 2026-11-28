@@ -170,7 +170,7 @@ jobs:
             Set-Content -Path (Join-Path $d "SHA256SUMS") -Value "$sum  $zip"
           }
           $env:COLIBRI_INSTALL_BASE = ([Uri](Join-Path $env:RUNNER_TEMP "release")).AbsoluteUri
-          foreach ($extra in @(@(), @("-Version", "v$env:VERSION"))) {
+          foreach ($extra in @(@{}, @{ Version = "v$env:VERSION" })) {
             $into = Join-Path $env:RUNNER_TEMP ("installed-" + [Guid]::NewGuid().ToString("N"))
             & ./install.ps1 @extra -Dir $into -NoPath
             $got = (& "$into/colibri.exe" --version)
