@@ -727,7 +727,7 @@ impl TaskSpawner for Launch {
     ) -> Result<u64, TaskFailure> {
         let Some((image, hash)) = self.spec() else {
             return Err(TaskFailure::CannotStart(
-                "no program image is loaded that a worker could build its isolate from (a thread task needs a program loaded to run, not a REPL session)".to_string(),
+                "thread tasks (`task.run`) need a program loaded from files, as `colibri run` and `colibri test` do: a worker thread builds its own copy of the program from them. A REPL session has no such program, so tasks are not available there; call the function directly, or put the code in a file and run it".to_string(),
             ));
         };
         let n = self.started.get() + 1;

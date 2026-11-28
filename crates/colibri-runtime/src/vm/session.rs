@@ -60,7 +60,11 @@ impl Vm {
         // Later entries may import anything: have every module registered, so the host types
         // keep their places as the session grows.
         self.materialize_all()?;
-        self.load_source("<repl>", "")
+        self.load_source("<repl>", "")?;
+        // The image of the empty program is not the session's: a worker built from it would not
+        // know what the session defines, so a thread task is refused with a clear reason.
+        self.launch.set_image(None);
+        Ok(())
     }
 
     /// Checks `source`, the whole session program, against the host without loading it.

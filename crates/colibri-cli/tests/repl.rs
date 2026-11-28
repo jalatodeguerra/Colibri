@@ -477,3 +477,14 @@ fn the_hint_for_a_missing_feature_works_in_the_repl() {
 fn colibri_command() -> std::process::Command {
     std::process::Command::new(env!("CARGO_BIN_EXE_colibri"))
 }
+
+#[test]
+fn a_thread_task_is_refused_in_the_repl_with_the_reason() {
+    let (_, err) = repl("fn f() -> int => 3\nlet t = task.run(f)\n");
+    assert!(
+        err.contains("thread tasks (`task.run`) need a program loaded from files"),
+        "{err}"
+    );
+    assert!(err.contains("not available there"), "{err}");
+    assert!(!err.contains("unknown function"), "{err}");
+}
