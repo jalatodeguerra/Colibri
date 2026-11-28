@@ -13,13 +13,13 @@ something in it panics.
 - [Tests in a package](#tests-in-a-package)
 - [Choosing tests, and seeing their output](#choosing-tests-and-seeing-their-output)
 - [Limits, leaks and profiles](#limits-leaks-and-profiles)
-- [What does not work in tests yet](#what-does-not-work-in-tests-yet)
+- [Time in tests](#time-in-tests)
 
 ## Writing a test
 
 A test has a name, which is any string, and a body. It can call everything in its file, whether
 the function is `pub` or not, and everything it imports. `colibri test FILE` runs the tests of a
-single file; `colibri test` with no argument runs the package in the current folder.
+single file (inside a package, as part of the package); `colibri test` with no argument runs the package in the current folder.
 
 ```colibri,test
 fn clamp(x: int, lo: int, hi: int) -> int {
@@ -392,9 +392,10 @@ test main::main sees the package too ... ok
 the list is its module and its name, which is what `--filter` matches. The `test` fence on the
 sample above is how this guide's own test suite runs a package's tests.
 
-To test one file of a package, run `colibri test` on the package folder with a `--filter`; a file
-of a package given by itself is read as a script, and its imports of the package's modules are
-not found.
+To test one file of a package, give its path: `colibri test stats/report.colibri` finds the
+nearest `colibri.toml` above the file and runs the file's tests (and those of the modules it
+imports) as part of that package, so `import stats.summary` and the package's dependencies work.
+A file with no manifest above it is read as a script, with its own folder as the root.
 
 ## Choosing tests, and seeing their output
 
@@ -432,13 +433,7 @@ The same flags that `colibri run` has work here: `--leaks` reports the reference
 each test leaked (`--leaks=error` fails the test), and `--profile` and `--profile-rc` make one
 profile of all the tests. See [the tools page](tools.md).
 
-## What does not work in tests yet
+## Time in tests
 
-**Thread tasks.** `task.run` inside a `test` block fails with `a thread task needs a program
-loaded to run`, because a worker thread builds its program from the one that was run, and a test
-run is not one. Test the function a task would run by calling it directly, and test the
-parts that use channels or tasks in a program that you run instead. Coroutines (`go`, `wait`,
-`Signal`) work in tests.
-
-**Time.** A test that calls `wait(0.5)` waits half a second of real time. Keep waits short, or
+Thread tasks (`task.run`), coroutines (`go`, `wait`, `Signal`) and channels work in tests. A test that calls `wait(0.5)` waits half a second of real time. Keep waits short, or
 design the code to take the time it needs as a parameter.

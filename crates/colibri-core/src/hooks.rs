@@ -40,6 +40,10 @@ pub(crate) trait Overrides {
     fn clone_value(&mut self, _v: &Value) -> Answer<Value> {
         None
     }
+    /// Whether a user-written `impl Clone` takes over for this value (without running it).
+    fn has_clone(&mut self, _v: &Value) -> bool {
+        false
+    }
     /// The message of the root of an `Error`: the user's `IntoError.message`, run on the kept
     /// value (`None`: use its `Show`).
     fn error_message(&mut self, _value: &Value, _impl_id: i64) -> Answer<String> {

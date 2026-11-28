@@ -226,6 +226,11 @@ pub struct LoadOptions {
     /// Folders that [`skipped_folder`] names are not walked (an `import` still reaches into them).
     /// Ignored for a script.
     pub all_modules: bool,
+    /// A script is read as a module of the package that holds it, when there is a `colibri.toml`
+    /// in a folder above the script's own: its imports are the package's, not those of the
+    /// folder it happens to be in (what `colibri test FILE` needs). Without it a script reads
+    /// its own folder.
+    pub enclosing_package: bool,
     /// What `@when` conditions are decided with (DESIGN §3.6).
     pub cfg: BuildCfg,
     /// The standard library modules that are Colibri source embedded in the toolchain, as
@@ -307,6 +312,9 @@ pub fn load_with(
             .diags
             .push(Diagnostic::error(message, span).with_hint(hint));
     }
+    // A script that `colibri test` runs belongs to the package that holds it: its imports are
+    // the package's, not those of the folder it happens to be in.
+    let mut enclosing: Option<PathBuf> = None;
     let (root, file, require_manifest) = match entry {
         Entry::File(path) => {
             if let Some(message) = not_a_script(path) {
@@ -323,7 +331,17 @@ pub fn load_with(
                     path: fs.display_name(path),
                     message: "this is not a file".to_string(),
                 })?;
-            (root, name, false)
+            match options
+                .enclosing_package
+                .then(|| enclosing_package(fs, path))
+                .flatten()
+            {
+                Some((package, rel)) => {
+                    enclosing = Some(package.join(&rel));
+                    (package, rel, false)
+                }
+                None => (root, name, false),
+            }
         }
         Entry::Package(dir) => (dir.to_path_buf(), PathBuf::from(MAIN_FILE), true),
     };
@@ -343,7 +361,7 @@ pub fn load_with(
     loader.warn_unknown_allow_rust();
     loader.resolve_features();
     let entry_path = match entry {
-        Entry::File(path) => path.to_path_buf(),
+        Entry::File(path) => enclosing.unwrap_or_else(|| path.to_path_buf()),
         Entry::Package(_) => root.join(&file),
     };
     if matches!(entry, Entry::Package(_)) && !fs.is_file(&entry_path) {
@@ -368,6 +386,23 @@ pub fn load_with(
         }
     }
     Ok(loader.finish(entry_id))
+}
+
+/// The package that holds the script at `path` when its manifest is in a folder above the
+/// script's own: the folder of that `colibri.toml`, and the script's path below it. `None` when
+/// the script's own folder has the manifest or none of the folders above does (a loose script).
+fn enclosing_package(fs: &dyn SourceFs, path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let absolute = std::path::absolute(path).ok()?;
+    let own = absolute.parent()?;
+    if fs.is_file(&own.join(MANIFEST_FILE)) {
+        return None;
+    }
+    let root = own
+        .ancestors()
+        .skip(1)
+        .find(|dir| fs.is_file(&dir.join(MANIFEST_FILE)))?;
+    let rel = absolute.strip_prefix(root).ok()?.to_path_buf();
+    Some((root.to_path_buf(), rel))
 }
 
 /// Whether the package in `dir`, or a package it depends on, declares `[rust-dependencies]`:
@@ -1110,9 +1145,9 @@ impl<'a> Loader<'a> {
         let stem = rel.with_extension("");
         let dotted = dotted(&stem);
         if entry {
-            return stem
-                .file_name()
-                .map_or(dotted, |n| n.to_string_lossy().into_owned());
+            // A script is named by its path below its package (just the file's name when it
+            // reads its own folder).
+            return dotted;
         }
         let t = &self.trees[tree];
         if t.is_dep {

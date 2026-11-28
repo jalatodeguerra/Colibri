@@ -161,8 +161,13 @@ impl Vm {
     /// the `const`s are initialised and nothing else runs.
     fn load_image(&mut self, image: &ProgramImage, expected_hash: u64) -> Result<(), String> {
         let entry = image.entry.as_entry();
+        let mode = if image.all_modules {
+            LoadMode::Tests
+        } else {
+            LoadMode::Run
+        };
         let (sources, loaded) = self
-            .read_program(&image.files, entry, LoadMode::Run)
+            .read_program(&image.files, entry, mode)
             .map_err(|e| format!("the worker could not read the program image: {e}"))?;
         self.materialize_imports(&loaded).map_err(|e| {
             format!("the worker could not register the modules the program imports: {e}")
@@ -172,7 +177,7 @@ impl Vm {
             .host_env_from(&image.iface)
             .map_err(|e| e.to_string())?;
         let checked = self
-            .check_loaded_in(&env, image.iface.clone(), sources, loaded, LoadMode::Run)
+            .check_loaded_in(&env, image.iface.clone(), sources, loaded, mode)
             .map_err(|e| match e {
                 Error::Compile(report) => format!(
                     "the worker could not check the program image:\n{}",

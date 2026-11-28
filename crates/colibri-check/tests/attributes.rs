@@ -80,6 +80,7 @@ fn run(src: &str) -> Run {
         &[],
         LoadOptions {
             all_modules: false,
+            enclosing_package: false,
             cfg: BuildCfg::default(),
             std_sources: Vec::new(),
         },
@@ -491,6 +492,7 @@ fn a_script_does_not_guess_what_a_feature_name_means() {
         &[],
         LoadOptions {
             all_modules: false,
+            enclosing_package: false,
             cfg: BuildCfg::default().with_feature("fast"),
             std_sources: Vec::new(),
         },

@@ -573,6 +573,7 @@ fn check_entry_lazy(
                 )
             })
             .collect(),
+        enclosing_package: false,
     };
     // One load: the loader knows every package's `[rust-dependencies]` before it resolves an
     // import, and treats a key whose `<key>.cbi` exists as a host module of the package that

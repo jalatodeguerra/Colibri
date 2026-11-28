@@ -1,0 +1,28 @@
+// A weak reference to an object whose class has its own `impl Clone` keeps pointing at the
+// original: the copy made by the impl is a different object.
+class Special {
+    name: str
+}
+
+impl Clone for Special {
+    fn clone(self) -> Special => Special { name: self.name + "'" }
+}
+
+class Node {
+    friend: weak Special
+    sp: Special
+}
+
+fn main() {
+    let n = Node { sp: Special { name: "s" } }
+    n.friend = n.sp
+    let m = n.clone()
+    print(m.sp.name)
+    if let some(f) = m.friend {
+        print(f.name)
+    } else {
+        print("dead")
+    }
+}
+// expect: s'
+// expect: s

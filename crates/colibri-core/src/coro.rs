@@ -84,7 +84,8 @@ pub trait Sched: Engine {
 
     // ---- ticking ----
 
-    /// Resumes every due coroutine once, in start order. A coroutine started during the tick
+    /// Resumes every due coroutine once, in start order, except that coroutines whose timer is due
+    /// are resumed in the order of their deadlines (see `timed_order`). A coroutine started during the tick
     /// is not resumed in it. Each resumption gets its own instruction budget.
     fn tick(&mut self, dt: f64) -> Result<(), Box<PanicInfo>> {
         let entry = self.core_mut().begin_entry();
@@ -498,6 +499,9 @@ pub(crate) trait SchedInternal: Engine {
         s.ext.drain();
         s.time += dt;
         s.frame += 1;
+        // The real clock is read once per tick, at the first coroutine that needs it, and that
+        // reading serves the whole tick (a deadline that passes during the tick waits for the
+        // next one, as before timers were ordered).
         let mut real_now: Option<f64> = None;
         let count = s.entries.len();
         // Coroutines whose signal was emitted before this tick resume first, in emission order.
@@ -514,7 +518,9 @@ pub(crate) trait SchedInternal: Engine {
                 self.resume_coro(id, false, true);
             }
         }
-        for i in 0..count {
+        let order = self.timed_order(count, frame, &mut real_now);
+        for pos in 0..count {
+            let i = order.as_ref().map_or(pos, |o| o[pos]);
             let s = &mut self.core_mut().sched;
             let e = &s.entries[i];
             // (`frame` also moves in a nested tick, so the guard compares with this tick's own: a
@@ -549,6 +555,65 @@ pub(crate) trait SchedInternal: Engine {
             s.compact();
         }
         Ok(())
+    }
+
+    /// The order the entries of a tick are visited in, when it is not the start order: the
+    /// coroutines whose timer is due at the start of the tick take the places that such
+    /// coroutines hold, in order of their deadline (ties, deadlines within [`TIME_EPSILON`] of
+    /// each other, in start order). Everything else keeps its place. `None` when at most one
+    /// timer kind has two due coroutines to put in order.
+    fn timed_order(
+        &mut self,
+        count: usize,
+        frame: u64,
+        real_now: &mut Option<f64>,
+    ) -> Option<Vec<usize>> {
+        let s = &mut self.core_mut().sched;
+        // (deadline, entry index), per clock: scheduler time and the real clock do not compare.
+        let mut on_time: Vec<(f64, usize)> = Vec::new();
+        let mut on_real: Vec<(f64, usize)> = Vec::new();
+        for i in 0..count {
+            let e = &s.entries[i];
+            if e.state != State::Suspended || e.ticked == frame || e.id < s.floor {
+                continue;
+            }
+            match &e.wake {
+                Wake::Time(d) if s.time + TIME_EPSILON >= *d => on_time.push((*d, i)),
+                Wake::Real(d) if *real_now.get_or_insert_with(|| s.clock.now()) >= *d => {
+                    on_real.push((*d, i));
+                }
+                _ => {}
+            }
+        }
+        if on_time.len() < 2 && on_real.len() < 2 {
+            return None;
+        }
+        let mut order: Vec<usize> = (0..count).collect();
+        for due in [on_time, on_real] {
+            if due.len() < 2 {
+                continue;
+            }
+            // The places these coroutines hold, in start order (they were found in it).
+            let places: Vec<usize> = due.iter().map(|&(_, i)| i).collect();
+            let mut by_deadline = due;
+            by_deadline.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // A run of deadlines that are one moment (within the epsilon of the run's first)
+            // goes in start order.
+            let mut start = 0;
+            while start < by_deadline.len() {
+                let first = by_deadline[start].0;
+                let mut end = start + 1;
+                while end < by_deadline.len() && by_deadline[end].0 - first <= TIME_EPSILON {
+                    end += 1;
+                }
+                by_deadline[start..end].sort_by_key(|&(_, i)| i);
+                start = end;
+            }
+            for (place, (_, entry)) in places.iter().zip(by_deadline) {
+                order[*place] = entry;
+            }
+        }
+        Some(order)
     }
 
     /// Records how coroutine `id` ended: its handle's status and result, its group, and a

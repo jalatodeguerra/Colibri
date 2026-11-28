@@ -199,6 +199,9 @@ pub(crate) struct FnCtx<'c, 'a> {
     pub obligations: Vec<Obligation>,
     /// Calls of generic functions, whose type arguments must all be known by the end.
     pub generic_calls: Vec<GenericCall>,
+    /// The result types of closures whose body never returns (it ends in `panic`): `()` unless
+    /// something fixed them by the time the body is settled.
+    pub(crate) diverging_rets: Vec<Ty>,
     /// Types that must be sendable to another thread, decided with the bounds.
     pub(crate) send_checks: Vec<crate::sendable::SendCheck>,
     /// `ch.send(v)` calls whose value must be a visible copy if it is not plain data.
@@ -323,6 +326,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             done: Vec::new(),
             obligations: Vec::new(),
             generic_calls: Vec::new(),
+            diverging_rets: Vec::new(),
             send_checks: Vec::new(),
             fresh_sends: Vec::new(),
             pending_sites: Vec::new(),
@@ -791,6 +795,11 @@ impl<'c, 'a> FnCtx<'c, 'a> {
     /// Decides what had to wait for the body's types: type arguments that were never fixed,
     /// then the bounds the body relies on.
     fn settle(&mut self) {
+        for ret in std::mem::take(&mut self.diverging_rets) {
+            if matches!(self.infer.shallow(&ret), Ty::Infer(_)) {
+                let _ = self.infer.unify(&ret, &Ty::Unit);
+            }
+        }
         let calls = std::mem::take(&mut self.generic_calls);
         for call in calls {
             for (arg, name) in call.args.iter().zip(&call.names) {

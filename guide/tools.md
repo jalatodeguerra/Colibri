@@ -132,8 +132,9 @@ submits it. `:help` lists the commands: `:type EXPR` shows the type without runn
 expression, `:load FILE` loads the declarations of a file, `:run` runs the event loop until the
 coroutines finish, `:reset` forgets everything and `:quit` (or Ctrl-D) leaves. Input piped to
 standard input is read a line at a time with no prompt, so a REPL session can be scripted. The
-REPL takes `--feature`, `--no-default-features` and `--release` as `run` does. Thread tasks
-need a program to start from, and a REPL session is not one.
+REPL takes `--feature`, `--no-default-features` and `--release` as `run` does. `task.run` is
+refused in the REPL (with a message that says so): a worker thread builds its own copy of a
+program loaded from files, and a REPL session is not one. Coroutines (`go`, `wait`) work there.
 
 ## Hot reload: `run --watch`
 

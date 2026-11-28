@@ -1,0 +1,31 @@
+// The order is by deadline, not by how long each coroutine waited: `late` started waiting later
+// but its deadline is earlier than `early`'s second wait.
+fn early() {
+    wait(1.0)
+    print("early one")
+    wait(5.0)
+    print("early two")
+}
+
+fn late() {
+    wait(0.5)
+    print("late one")
+    wait(2.0)
+    print("late two")
+}
+
+fn main() {
+    go early()
+    go late()
+    task.tick(1.0)
+    print("tick 1")
+    // `late` is due at 2.5 and `early` at 6.0, but `early` was started first.
+    task.tick(10.0)
+    print("tick 2")
+}
+// expect: late one
+// expect: early one
+// expect: tick 1
+// expect: late two
+// expect: early two
+// expect: tick 2
