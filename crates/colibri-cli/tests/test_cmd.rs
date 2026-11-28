@@ -575,7 +575,7 @@ fn a_file_inside_a_package_is_tested_within_its_package() {
     let out = colibri(&["test", file.to_str().unwrap()]);
     let text = stdout(&out);
     assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
-    assert!(text.contains("::report ... ok"), "{text}");
+    assert!(text.contains("test stats.report::report ... ok"), "{text}");
     assert!(!text.contains("not asked for"), "{text}");
 }
 

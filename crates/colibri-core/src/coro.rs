@@ -499,6 +499,9 @@ pub(crate) trait SchedInternal: Engine {
         s.ext.drain();
         s.time += dt;
         s.frame += 1;
+        // The real clock is read once per tick, at the first coroutine that needs it, and that
+        // reading serves the whole tick (a deadline that passes during the tick waits for the
+        // next one, as before timers were ordered).
         let mut real_now: Option<f64> = None;
         let count = s.entries.len();
         // Coroutines whose signal was emitted before this tick resume first, in emission order.

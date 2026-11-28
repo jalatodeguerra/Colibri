@@ -133,6 +133,10 @@ impl<E: Engine> Overrides for Hooks<'_, E> {
         Some(self.run(f, vec![v.clone()]))
     }
 
+    fn has_clone(&mut self, v: &Value) -> bool {
+        adt_of(v).is_some_and(|id| self.engine.core().dispatch.clone.contains_key(&id))
+    }
+
     fn error_message(&mut self, value: &Value, impl_id: i64) -> Answer<String> {
         let f = self.engine.error_message_fn(impl_id)?;
         Some(self.run(f, vec![value.clone()]).map(|s| match s {
@@ -363,6 +367,9 @@ pub trait Deep: Engine {
         } else {
             cloner.clone_value(v, &mut Plain)
         };
+        // Copies made for a weak reference that no strong path reached: empty, and released
+        // here (not dropped by Rust), so the weak reference reads `none`.
+        self.abandon_copies(cloner.take_stranded());
         match result {
             Ok(copy) => {
                 if self.core().leaks.is_some() {

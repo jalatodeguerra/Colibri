@@ -22,19 +22,27 @@ if [ "$status" -ne 0 ]; then
   echo "================ FAILURE SUMMARY: \`$*\` exited with status $status ================"
   echo "(the part of the log above that GitHub may have cut; the same lines are in the full output)"
   echo
-  echo "---- the tests that failed ----"
-  grep -E '^test .* \.\.\. FAILED$|^test .* - should panic ... FAILED$' "$plain" | sort -u
-  echo
-  echo "---- what each failing test binary printed ----"
-  awk '
-    /^ +Running / || /^ +Doc-tests / { running = $0 }
-    /^failures:$/ && !inside { inside = 1; print ""; print running }
-    inside { print }
-    /^test result:/ { inside = 0 }
-  ' "$plain"
-  echo
   echo "---- build and harness errors ----"
   grep -E '^error(\[E[0-9]+\])?: |^error: test failed|^error: could not compile|^thread .* panicked at|^Caused by:' "$plain" | sort -u | head -n 100
+  echo
+  echo "---- what each failing test binary printed (the last 200 lines of each) ----"
+  awk '
+    function flush(   i, from) {
+      if (n == 0) return
+      print ""; print running
+      from = n > 200 ? n - 199 : 1
+      if (from > 1) print "... (" (from - 1) " earlier lines left out)"
+      for (i = from; i <= n; i++) print buf[i]
+      n = 0
+    }
+    /^ +Running / || /^ +Doc-tests / { running = $0 }
+    /^failures:$/ && !inside { inside = 1; n = 0 }
+    inside { buf[++n] = $0 }
+    /^test result:/ { if (inside) flush(); inside = 0 }
+  ' "$plain"
+  echo
+  echo "---- the tests that failed ----"
+  grep -E '^test .* \.\.\. FAILED$|^test .* - should panic ... FAILED$' "$plain" | sort -u
   echo
   echo "---- results of the binaries that failed ----"
   grep -E '^test result: FAILED' "$plain"

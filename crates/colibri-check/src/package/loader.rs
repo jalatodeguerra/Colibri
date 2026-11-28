@@ -1145,9 +1145,9 @@ impl<'a> Loader<'a> {
         let stem = rel.with_extension("");
         let dotted = dotted(&stem);
         if entry {
-            return stem
-                .file_name()
-                .map_or(dotted, |n| n.to_string_lossy().into_owned());
+            // A script is named by its path below its package (just the file's name when it
+            // reads its own folder).
+            return dotted;
         }
         let t = &self.trees[tree];
         if t.is_dep {

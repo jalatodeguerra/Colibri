@@ -20,8 +20,12 @@ pub(crate) struct Cloner {
     memo: HashMap<usize, Value>,
     /// Copies made for a weak reference that was reached before its target: the object exists
     /// (so the weak reference can point at it) but its fields are filled when the target is
-    /// reached through a strong path. Holds the original too.
-    pending: HashMap<usize, Rc<ClassObj>>,
+    /// reached through a strong path.
+    pending: HashSet<usize>,
+    /// Copies made for a weak reference that nothing strong reached in the end (a user `impl
+    /// Clone` hid the target, or changed the graph while it was copied): empty, to be released
+    /// by the caller ([`Cloner::take_stranded`]).
+    stranded: Vec<Value>,
     /// The values `clone_value` was called on from outside: the graph being copied.
     roots: Vec<Value>,
     /// The class objects of the graph (by address), found when a weak reference first needs to
@@ -39,7 +43,8 @@ impl Cloner {
     pub fn new(stack_base: usize, budget: usize) -> Self {
         Cloner {
             memo: HashMap::new(),
-            pending: HashMap::new(),
+            pending: HashSet::new(),
+            stranded: Vec::new(),
             roots: Vec::new(),
             inside: None,
             depth: 0,
@@ -61,24 +66,25 @@ impl Cloner {
         self.depth += 1;
         let copy = self.clone_inner(v, ov);
         self.depth -= 1;
-        if self.depth == 0 && copy.is_ok() {
-            self.fill_pending(ov)?;
+        if self.depth == 0 {
+            self.strand_pending();
         }
         copy
     }
 
-    /// A weak reference's target that no strong path of the copy reached after all (a class with
-    /// its own `impl Clone` can hide it): its copy is completed from the original.
-    fn fill_pending(&mut self, ov: &mut dyn Overrides) -> Result<(), Stop> {
-        while let Some(key) = self.pending.keys().next().copied() {
-            let Some(src) = self.pending.remove(&key) else {
-                continue;
-            };
-            if let Some(Value::Obj(copy)) = self.memo.get(&key).cloned() {
-                self.fill_object(&src, &copy, ov)?;
+    /// The weak targets that no strong path reached: their copies leave the memo and wait for
+    /// the caller to release them.
+    fn strand_pending(&mut self) {
+        for key in std::mem::take(&mut self.pending) {
+            if let Some(copy) = self.memo.remove(&key) {
+                self.stranded.push(copy);
             }
         }
-        Ok(())
+    }
+
+    /// The empty copies that [`Cloner::clone_value`] made for weak references and left unfilled.
+    pub(crate) fn take_stranded(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.stranded)
     }
 
     fn fill_object(
@@ -126,7 +132,7 @@ impl Cloner {
             Value::Tuple(items) => Value::tuple(self.clone_all(items, ov)?),
             Value::Enum(e) => Value::variant(e.ty, e.variant, self.clone_fields(&e.payload, ov)?),
             Value::SomeObj(_) => return self.clone_value(&v.unsugar(), ov),
-            Value::Weak(w) => self.clone_weak(w),
+            Value::Weak(w) => self.clone_weak(w, ov),
             Value::Dyn(d) => Value::Dyn(Rc::new(crate::value::DynVal {
                 impl_id: d.impl_id,
                 val: self.clone_value(&d.val, ov)?,
@@ -145,7 +151,7 @@ impl Cloner {
                 }
                 let key = Rc::as_ptr(src) as usize;
                 let copy = match self.memo.get(&key) {
-                    Some(done) if !self.pending.contains_key(&key) => return Ok(done.clone()),
+                    Some(done) if !self.pending.contains(&key) => return Ok(done.clone()),
                     // Made for a weak reference that came first: now it gets its contents.
                     Some(Value::Obj(shell)) => {
                         let shell = Rc::clone(shell);
@@ -225,7 +231,7 @@ impl Cloner {
     /// graph, whether it was copied already or not yet: in the second case the copy is made now,
     /// empty, and filled when a strong path reaches the target. A target outside the graph is
     /// kept as it is.
-    fn clone_weak(&mut self, w: &Weak<ClassObj>) -> Value {
+    fn clone_weak(&mut self, w: &Weak<ClassObj>, ov: &mut dyn Overrides) -> Value {
         let key = w.as_ptr() as usize;
         if let Some(Value::Obj(copy)) = self.memo.get(&key) {
             return Value::Weak(Rc::downgrade(copy));
@@ -233,7 +239,7 @@ impl Cloner {
         let Some(target) = w.upgrade() else {
             return Value::Weak(w.clone());
         };
-        if !self.in_graph(key) {
+        if !self.in_graph(key, ov) {
             return Value::Weak(w.clone());
         }
         let n = target.snapshot().len();
@@ -242,18 +248,25 @@ impl Cloner {
             crate::value::ObjFields::from_elem(Value::Unit, n),
         );
         self.memo.insert(key, Value::Obj(Rc::clone(&shell)));
-        self.pending.insert(key, target);
+        self.pending.insert(key);
         Value::Weak(Rc::downgrade(&shell))
     }
 
     /// Whether the class object at `key` is reached by strong references from what is being
     /// copied. The walk is made once, the first time a weak reference needs the answer.
-    fn in_graph(&mut self, key: usize) -> bool {
+    fn in_graph(&mut self, key: usize, ov: &mut dyn Overrides) -> bool {
         if self.inside.is_none() {
             let mut seen = HashSet::new();
             let mut seen_other = HashSet::new();
             let mut work: Vec<Value> = self.roots.clone();
             while let Some(v) = work.pop() {
+                // What a user `impl Clone` makes the copy of is not copied by this walk's rules:
+                // nothing under it counts as part of the graph.
+                if matches!(v, Value::Struct(_) | Value::Enum(_) | Value::Obj(_))
+                    && ov.has_clone(&v)
+                {
+                    continue;
+                }
                 match &v {
                     Value::Struct(s) => work.extend(s.fields.iter().cloned()),
                     Value::Tuple(items) => work.extend(items.iter().cloned()),
