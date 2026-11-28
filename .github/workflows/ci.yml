@@ -99,34 +99,40 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
+    # bash on every system (Windows has Git Bash), so `.github/scripts/ci-test.sh` runs the same way.
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # Every crate runs even after one fails, so a run shows all that is broken on a system.
-      - run: cargo test --workspace --no-fail-fast
+      # GitHub keeps only the last 5000 lines of a job log: `.github/scripts/ci-test.sh` prints a summary
+      # of the failures at the very end, so a failure in the middle of the output is not lost.
+      - run: bash .github/scripts/ci-test.sh cargo test --workspace --no-fail-fast
       # Release builds take the VM's unchecked paths (`unchecked.rs`), which debug builds check.
       - name: VM tests and golden tests in release
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
         run: |
-          cargo test --release -p colibri-vm --no-fail-fast
-          cargo test --release -p colibri-lang --test golden
+          bash .github/scripts/ci-test.sh cargo test --release -p colibri-vm --no-fail-fast
+          bash .github/scripts/ci-test.sh cargo test --release -p colibri-lang --test golden
       # The reference-count counters of `--profile-rc` must not change what any golden checks.
       - name: Golden tests with the reference-count counters compiled in
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
-        run: COLIBRI_TEST_COUNT_RC=1 cargo test --release -p colibri-lang --test golden
+        run: COLIBRI_TEST_COUNT_RC=1 bash .github/scripts/ci-test.sh cargo test --release -p colibri-lang --test golden
       # Debug mode (one step per statement, a debugger attached, no breakpoint) must not change
       # what any golden checks.
       - name: Golden tests in debug mode
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
-        run: COLIBRI_TEST_DEBUG=1 cargo test --release -p colibri-lang --test golden
+        run: COLIBRI_TEST_DEBUG=1 bash .github/scripts/ci-test.sh cargo test --release -p colibri-lang --test golden
       # The budget's exact numbers must not move when the budget is counted in slices
       # (safepoints): the same file, run with a slice of one step and of a few.
       - name: Budget tests under safepoint slices
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
         run: |
           for slice in 1 7; do
-            COLIBRI_TEST_SLICE=$slice cargo test -p colibri-runtime --test budget
+            COLIBRI_TEST_SLICE=$slice bash .github/scripts/ci-test.sh cargo test -p colibri-runtime --test budget
           done
 
   # DESIGN §17.4: a stripped release `colibri` is under 15 MB, and a built program starts fast.
