@@ -549,8 +549,9 @@ fn the_guide_has_its_pages_and_samples() {
     for (name, text) in &pages {
         let blocks = blocks_of(name, text);
         let samples = blocks.iter().filter(|b| b.lang == "colibri").count();
-        // (The page on Rust bindings is about commands: it has no programs to show.)
-        if name != "README.md" && name != "rust-bindings.md" {
+        // (The pages on Rust bindings and on installing are about commands: they have no
+        // programs to show.)
+        if !["README.md", "rust-bindings.md", "install.md"].contains(&name.as_str()) {
             assert!(samples >= 10, "{name} has only {samples} colibri samples");
         }
         let problems = fence_problems(name, &blocks);

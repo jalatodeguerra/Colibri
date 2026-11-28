@@ -1,0 +1,117 @@
+# Installs `colibri` from a GitHub release (Windows, PowerShell 5.1 or later).
+#
+#   irm https://raw.githubusercontent.com/jalatodeguerra/Colibri/main/install.ps1 | iex
+#   .\install.ps1 -Version 0.1.0 -Dir C:\tools\colibri
+#
+# -Version V   install release V (`0.1.0` or `v0.1.0`); the default is the latest release
+# -Dir DIR     put colibri.exe in DIR; the default is ~\.colibri\bin
+# -NoPath      do not add DIR to your user PATH
+#
+# $env:COLIBRI_INSTALL_BASE overrides where releases are fetched from (a folder or URL laid out
+# like https://github.com/jalatodeguerra/Colibri/releases); the tests of this script use it.
+param(
+  [string]$Version = "",
+  [string]$Dir = "",
+  [switch]$NoPath
+)
+
+# The body is a script block so that, under `irm | iex`, its variables and the error
+# preference do not leak into the caller's session. It reads the parameters above from the
+# enclosing scope (splatting `@args` into it would pass `-Version` as a positional value).
+& {
+
+$ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+
+function Fail($message) { throw "install.ps1: $message" }
+
+$base = $env:COLIBRI_INSTALL_BASE
+if (-not $base) { $base = "https://github.com/jalatodeguerra/Colibri/releases" }
+if (-not $Dir) { $Dir = Join-Path $HOME ".colibri\bin" }
+
+# Windows PowerShell 5.1 may not speak TLS 1.2 by default.
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+
+$arch = $env:PROCESSOR_ARCHITEW6432
+if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
+if ($arch -ne "AMD64") { Fail "no release of colibri for the $arch processor (only x86-64 Windows)" }
+$target = "x86_64-pc-windows-msvc"
+
+if ($Version) {
+  $Version = $Version.TrimStart("v")
+  $url = "$base/download/v$Version"
+} else {
+  $url = "$base/latest/download"
+}
+
+function Fetch($from, $to) {
+  if ($from -match '^file://') {
+    Copy-Item -LiteralPath ([Uri]$from).LocalPath -Destination $to
+  } else {
+    Invoke-WebRequest -UseBasicParsing -Uri $from -OutFile $to
+  }
+}
+
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ("colibri-install-" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $tmp | Out-Null
+try {
+  Write-Host "Fetching the checksums of the release ($url)"
+  $sums = Join-Path $tmp "SHA256SUMS"
+  try { Fetch "$url/SHA256SUMS" $sums } catch { Fail "cannot fetch $url/SHA256SUMS (is there such a release?)" }
+
+  # The archive of this target; the checksum file names it, so the latest release needs no version here.
+  $pattern = "^([0-9a-fA-F]{64}) +\*?(colibri-[^\\/\s]*-$([regex]::Escape($target))\.zip)\s*$"
+  $found = $null
+  foreach ($line in Get-Content $sums) {
+    if ($line -match $pattern) { $found = $Matches; break }
+  }
+  if (-not $found) { Fail "this release has no archive for $target" }
+  $want = $found[1].ToLower()
+  $name = $found[2]
+
+  Write-Host "Downloading $name"
+  $zip = Join-Path $tmp $name
+  try { Fetch "$url/$name" $zip } catch { Fail "cannot fetch $url/$name" }
+  $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLower()
+  if ($got -ne $want) { Fail "checksum mismatch for ${name}: wanted $want, got $got" }
+  Write-Host "Checksum verified"
+
+  $unpacked = Join-Path $tmp "unpacked"
+  Expand-Archive -LiteralPath $zip -DestinationPath $unpacked
+  $exe = Get-ChildItem -Path $unpacked -Recurse -Filter "colibri.exe" | Select-Object -First 1
+  if (-not $exe) { Fail "the archive has no colibri.exe in it" }
+
+  New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+  $dest = Join-Path $Dir "colibri.exe"
+  # A running colibri.exe cannot be overwritten but can be renamed away.
+  if (Test-Path $dest) {
+    $old = Join-Path $Dir "colibri.exe.old"
+    Remove-Item -Force -ErrorAction SilentlyContinue $old
+    Move-Item -Force $dest $old
+  }
+  Copy-Item -LiteralPath $exe.FullName -Destination $dest
+  Write-Host ("Installed " + (& $dest --version) + " to $dest")
+} finally {
+  Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp
+}
+
+$full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dir).TrimEnd("\")
+$onPath = ($env:PATH -split ";") | Where-Object { $_.TrimEnd("\") -ieq $full }
+if (-not $onPath) {
+  if ($NoPath) {
+    Write-Host ""
+    Write-Host "$full is not on your PATH. Add it in Settings > System > About > Advanced system settings > Environment Variables."
+  } else {
+    # (The user Path is written back as plain text: a %VAR% entry in it is stored expanded.)
+    $user = [Environment]::GetEnvironmentVariable("Path", "User")
+    if (-not $user) { $user = "" }
+    $entries = $user -split ";" | Where-Object { $_ }
+    if (-not ($entries | Where-Object { $_.TrimEnd("\") -ieq $full })) {
+      [Environment]::SetEnvironmentVariable("Path", (($entries + $full) -join ";"), "User")
+    }
+    $env:PATH = "$full;$env:PATH"
+    Write-Host ""
+    Write-Host "Added $full to your user PATH. Open a new terminal for it to take effect everywhere."
+  }
+}
+}
