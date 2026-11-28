@@ -288,8 +288,11 @@ impl FnCtx<'_, '_> {
                 "numbers convert with a call named after the target type: `float(x)`, `int(x)`"
                     .to_string()
             } else {
-                suggest::closest(&name.name, candidates.iter().copied())
-                    .map(|s| format!("did you mean `{s}`?"))
+                suggest::foreign_method_hint(&name.name, &shown)
+                    .or_else(|| {
+                        suggest::closest(&name.name, candidates.iter().copied())
+                            .map(|s| format!("did you mean `{s}`?"))
+                    })
                     .unwrap_or_else(|| format!("its methods are: {}", candidates.join(", ")))
             };
             self.ck.report(

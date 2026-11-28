@@ -152,7 +152,11 @@ impl Parser<'_> {
                     "expected the end of the statement, found {}",
                     self.describe()
                 );
-                let hint = if *kind == TokenKind::Eq {
+                let hint = if matches!(&self.toks[self.pos.saturating_sub(1)].kind,
+                    TokenKind::Ident(w) if matches!(w.as_str(), "elif" | "elsif" | "elseif"))
+                {
+                    "there is no `elif`: write `else if cond { ... }`"
+                } else if *kind == TokenKind::Eq {
                     "assignment is a statement, not an expression: it cannot be used as a value or a condition"
                 } else if *kind == TokenKind::Colon {
                     "if this was meant to be a map, wrap it in parentheses: `=> ({\"a\": 1})`; a bare `{` here starts a block"

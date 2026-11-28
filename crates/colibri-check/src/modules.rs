@@ -642,6 +642,13 @@ impl<'a> Checker<'a> {
         ))
     }
 
+    /// Whether `name` is a standard library module (`math`) that this file does not import.
+    pub(crate) fn is_std_module_name(&self, name: &str) -> bool {
+        let full = format!("std.{name}");
+        self.host.modules.iter().any(|m| m.header.module == full)
+            || self.mods.iter().any(|m| m.name == full)
+    }
+
     /// `alias.member` split at the first dot, if `alias` is an imported module.
     pub(crate) fn split_qualified<'n>(&self, name: &'n str) -> Option<(&'n str, &'n str)> {
         let (alias, member) = name.split_once('.')?;

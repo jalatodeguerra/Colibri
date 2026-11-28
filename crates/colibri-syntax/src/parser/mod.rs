@@ -477,6 +477,7 @@ impl<'a> Parser<'a> {
         mut elem: impl FnMut(&mut Self) -> PResult<T>,
     ) -> PResult<Vec<T>> {
         let mut out = Vec::new();
+        let open = self.toks[self.pos.saturating_sub(1)].span;
         while !self.at(close) {
             out.push(elem(self)?);
             if !self.eat(&TokenKind::Comma) {
@@ -484,8 +485,21 @@ impl<'a> Parser<'a> {
             }
         }
         if !self.at(close) {
-            let what = format!("`,` or `{}`", close.fixed_text().unwrap_or("?"));
-            return self.unexpected(&what);
+            let text = close.fixed_text().unwrap_or("?");
+            let what = format!("`,` or `{text}`");
+            let message = format!("expected {what}, found {}", self.describe());
+            let mut diag = Diagnostic::error(message, self.found_span());
+            if matches!(self.kind(), TokenKind::RBrace | TokenKind::Eof | TokenKind::Semi) {
+                let opener = match text {
+                    ")" => "(",
+                    "]" => "[",
+                    _ => "{",
+                };
+                diag = diag
+                    .with_label(open, format!("this `{opener}` is not closed"))
+                    .with_hint(format!("add the missing `{text}`, or a `,` if more items follow"));
+            }
+            return self.fail(diag);
         }
         self.bump();
         Ok(out)

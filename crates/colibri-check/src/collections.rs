@@ -76,9 +76,13 @@ impl FnCtx<'_, '_> {
         };
         let mut values = Vec::new();
         let mut first: Option<Span> = None;
+        let annotated = matches!(expected.map(|t| self.infer.shallow(t)), Some(Ty::List(_)));
         for item in items {
             let value = self.check_expr(item, Some(&elem));
-            let reason = first.map(|s| (s, "the first element sets the list's type".to_string()));
+            // With a known list type no element "sets" it; the elements are checked against it.
+            let reason = first
+                .filter(|_| !annotated)
+                .map(|s| (s, "the first element sets the list's type".to_string()));
             self.expect(&value, &elem, reason);
             first.get_or_insert(item.span);
             values.push(value);

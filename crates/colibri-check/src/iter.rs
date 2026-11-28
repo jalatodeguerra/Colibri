@@ -72,11 +72,13 @@ impl FnCtx<'_, '_> {
             return None;
         }
         let Some(item) = self.iter_item_ty(&ty) else {
-            let shown = self.show(&ty);
+            let shown = self.show_defaulted(&ty);
             self.ck.report(
                 Diagnostic::error(format!("cannot loop over a value of type `{shown}`"), span)
                     .with_hint(if ty == Ty::Str {
                         "loop over its characters: `for c in s.chars() { ... }`".to_string()
+                    } else if shown == "int" {
+                        "to repeat something N times, loop over a range: `for i in 0..10 { ... }`".to_string()
                     } else {
                         "a `for` loop works on lists, maps, sets, ranges, and any type that implements `Iter[T]` or `Iterable[T]`".to_string()
                     }),

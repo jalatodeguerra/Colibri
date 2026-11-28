@@ -34,6 +34,63 @@ pub fn closest<'a>(name: &str, candidates: impl IntoIterator<Item = &'a str>) ->
         .map(|(_, c)| c)
 }
 
+/// A hint for a name that other languages have but Colibri does not: `null`, `True`, `elif`.
+pub fn foreign_name_hint(name: &str) -> Option<String> {
+    Some(match name {
+        "null" | "nil" | "None" | "undefined" => {
+            "there is no null: a value that may be missing has an optional type `T?`, and `none` is the empty case".to_string()
+        }
+        "True" | "False" => format!("booleans are written in lower case: `{}`", name.to_lowercase()),
+        "self" => "`self` exists only inside a method whose first parameter is `self`".to_string(),
+        "len" | "push" | "sort" | "reverse" | "contains" | "keys" | "values" | "trim" | "split" => {
+            format!("`{name}` is a method, not a function: write it after the value, like `x.{name}()`")
+        }
+        "string" | "String" | "to_string" | "toString" => {
+            "to make text of a value, interpolate it: `\"{x}\"`".to_string()
+        }
+        _ => return None,
+    })
+}
+
+/// "a `str`" or "an `int`": the indefinite article for a type shown in a message.
+pub fn a_type(shown: &str) -> String {
+    let mut chars = shown.chars();
+    let an = match chars.next() {
+        Some('a' | 'e' | 'i' | 'o') => true,
+        Some('u') => !chars.next().is_some_and(|c| c.is_ascii_digit()),
+        _ => false,
+    };
+    format!("{} `{shown}`", if an { "an" } else { "a" })
+}
+
+/// A hint for a method that other languages have under another name: `length`, `unwrap`,
+/// `to_string`. `shown` is the receiver's type as the message shows it.
+pub fn foreign_method_hint(name: &str, shown: &str) -> Option<String> {
+    let is_text = shown == "str";
+    Some(match name {
+        "length" | "size" | "count" if !shown.ends_with('?') => {
+            "the number of items is `len()`".to_string()
+        }
+        "unwrap" | "unwrap_or" | "get_or_default" => {
+            "there is no `unwrap`: use `x or default` for a fallback, `if let some(v) = x` to open it, or `x.expect(\"message\")` to stop the program when it is `none`".to_string()
+        }
+        "to_string" | "toString" | "str" => {
+            "to make text of a value, interpolate it: `\"{x}\"`".to_string()
+        }
+        "to_uppercase" | "upper" | "toUpperCase" if is_text => "use `to_upper()`".to_string(),
+        "to_lowercase" | "lower" | "toLowerCase" if is_text => "use `to_lower()`".to_string(),
+        "strip" | "trim_whitespace" if is_text => "use `trim()`".to_string(),
+        "substring" | "substr" | "slice" if is_text => {
+            "slice a string by byte range: `s[a..b]`".to_string()
+        }
+        "includes" | "has" | "includes_key" => "use `contains(..)`".to_string(),
+        "push_back" | "append" | "add" if shown.starts_with("List[") => {
+            "use `push` to add to the end of a list".to_string()
+        }
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

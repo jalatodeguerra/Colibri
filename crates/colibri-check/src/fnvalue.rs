@@ -103,7 +103,7 @@ impl FnCtx<'_, '_> {
                 let name = crate::place::expr_text(callee);
                 self.ck.report(
                     Diagnostic::error(
-                        format!("`{name}` is a `{shown}`, not a function"),
+                        format!("`{name}` is {}, not a function", crate::suggest::a_type(&shown)),
                         callee.span,
                     )
                     .with_hint("only functions and closures can be called"),

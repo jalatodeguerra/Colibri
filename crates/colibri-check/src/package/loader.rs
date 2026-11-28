@@ -1451,19 +1451,25 @@ impl<'a> Loader<'a> {
                 .push(Diagnostic::error(message, span).with_hint(*hint));
             return;
         }
+        let available: Vec<&str> = self
+            .host_modules
+            .iter()
+            .filter_map(|m| m.strip_prefix(crate::host::STD_PREFIX))
+            .chain(
+                self.std_sources
+                    .iter()
+                    .filter_map(|(m, _)| m.strip_prefix(crate::host::STD_PREFIX)),
+            )
+            .collect();
         if names[0] == "std" {
-            let available: Vec<&str> = self
-                .host_modules
-                .iter()
-                .filter_map(|m| m.strip_prefix(crate::host::STD_PREFIX))
-                .chain(
-                    self.std_sources
-                        .iter()
-                        .filter_map(|(m, _)| m.strip_prefix(crate::host::STD_PREFIX)),
-                )
-                .collect();
+            let near = match names {
+                ["std", name] => crate::suggest::closest(name, available.iter().copied()),
+                _ => None,
+            };
             let hint = if available.is_empty() {
                 "this program was checked without the standard library".to_string()
+            } else if let Some(near) = near {
+                format!("did you mean `std.{near}`?")
             } else {
                 format!("the standard library modules are {}", available.join(", "))
             };
@@ -1489,6 +1495,10 @@ impl<'a> Loader<'a> {
                 return;
             }
         }
+        let near_std = match names {
+            [name] => crate::suggest::closest(name, available.iter().copied()),
+            _ => None,
+        };
         let mut rel: PathBuf = names.iter().collect();
         let folder = t.root.join(&rel);
         rel.set_extension(SOURCE_EXT);
@@ -1499,6 +1509,9 @@ impl<'a> Loader<'a> {
                 names[0],
                 self.fs.display_name(&self.trees[*dep].root)
             ));
+        }
+        if let Some(near) = near_std {
+            hint = format!("did you mean the standard library module `{near}`? ({hint})");
         }
         if self.fs.is_dir(&folder) {
             let modules: Vec<String> = self

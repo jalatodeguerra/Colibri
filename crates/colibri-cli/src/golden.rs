@@ -131,6 +131,23 @@ fn parse_only(value: &str) -> Result<Only, String> {
     })
 }
 
+/// How a diagnostic's help line is matched: the located message of a diagnostic with a hint is
+/// `message`, a newline and `help: hint`.
+const HELP_MARK: &str = "\nhelp: ";
+
+/// Adds a `// error:` or `// warning:` directive. Its text may end in `// help: text`, which
+/// the diagnostic's help line must contain; the message part must be contained in the
+/// message, as before.
+fn push_with_help(out: &mut Vec<(usize, String)>, line: usize, text: &str) {
+    match text.split_once("// help:") {
+        Some((message, help)) => {
+            out.push((line, message.trim().to_string()));
+            out.push((line, format!("{HELP_MARK}{}", help.trim())));
+        }
+        None => out.push((line, text.trim().to_string())),
+    }
+}
+
 /// Parses the directives of a golden file.
 pub fn parse_directives(source: &str) -> Directives {
     let mut d = Directives::default();
@@ -149,9 +166,9 @@ pub fn parse_directives(source: &str) -> Directives {
                 d.expect
                     .push(v.strip_prefix(' ').unwrap_or(v).trim_end().to_string());
             } else if let Some(v) = comment.strip_prefix("error:") {
-                d.errors.push((i + 1, v.trim().to_string()));
+                push_with_help(&mut d.errors, i + 1, v);
             } else if let Some(v) = comment.strip_prefix("warning:") {
-                d.warnings.push((i + 1, v.trim().to_string()));
+                push_with_help(&mut d.warnings, i + 1, v);
             } else if let Some(v) = comment.strip_prefix("panic:") {
                 d.panic.push(v.trim().to_string());
             } else if let Some(v) = comment.strip_prefix("main-err:") {
@@ -524,7 +541,11 @@ fn run_with(
                     None => file.to_string(),
                 };
                 let file = if file == blank { String::new() } else { file };
-                (file, line as usize, d.message.clone())
+                let message = match &d.hint {
+                    Some(hint) => format!("{}{HELP_MARK}{hint}", d.message),
+                    None => d.message.clone(),
+                };
+                (file, line as usize, message)
             })
             .collect::<Vec<_>>()
     };

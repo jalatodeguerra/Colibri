@@ -532,7 +532,7 @@ impl FnCtx<'_, '_> {
                 span,
             )
             .with_label(decl, "parameters are immutable")
-            .with_hint(format!("copy it first: `let mut {name}2 = {name}`")),
+            .with_hint(format!("declare the parameter as `mut {name}` to change your own copy of it (`fn f(mut {name}: T)`), or copy it first: `let mut {name}2 = {name}`")),
             Root::ReadOnlySelf => Diagnostic::error(
                 format!("cannot {what}, because `self` is read-only in this method"),
                 span,

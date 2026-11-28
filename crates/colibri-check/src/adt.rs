@@ -180,11 +180,23 @@ impl FnCtx<'_, '_> {
                 None
             }
             other => {
-                let shown = self.show(other);
-                self.ck.report(
+                let shown = self.show_defaulted(other);
+                let mut diag =
                     Diagnostic::error(format!("`{shown}` has no field `{}`", name.name), name.span)
-                        .with_label(base_span, format!("this is `{shown}`")),
-                );
+                        .with_label(base_span, format!("this is `{shown}`"));
+                if matches!(
+                    name.name.as_str(),
+                    "len" | "is_empty" | "keys" | "values" | "first" | "last" | "chars"
+                        | "trim" | "to_upper" | "to_lower" | "clone" | "is_some" | "is_none"
+                ) {
+                    diag = diag.with_hint(format!(
+                        "`{0}` is a method, not a field: call it with parentheses, `x.{0}()`",
+                        name.name
+                    ));
+                } else if let Some(hint) = crate::suggest::foreign_method_hint(&name.name, &shown) {
+                    diag = diag.with_hint(hint);
+                }
+                self.ck.report(diag);
                 None
             }
         }
@@ -912,6 +924,13 @@ impl FnCtx<'_, '_> {
                     format!("`{}` is declared here without a default", f.name),
                 );
             }
+            let example: Vec<String> = missing.iter().map(|f| format!("{}: ...", f.name)).collect();
+            diag = diag.with_hint(format!(
+                "give {} a value in the literal (`{}`), or a default in the declaration (`{}: T = value`)",
+                if missing.len() == 1 { "it" } else { "them" },
+                example.join(", "),
+                missing[0].name
+            ));
             self.ck.report(diag);
             ok = false;
         }
