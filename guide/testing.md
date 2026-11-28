@@ -19,7 +19,7 @@ something in it panics.
 
 A test has a name, which is any string, and a body. It can call everything in its file, whether
 the function is `pub` or not, and everything it imports. `colibri test FILE` runs the tests of a
-single file; `colibri test` with no argument runs the package in the current folder.
+single file (inside a package, as part of the package); `colibri test` with no argument runs the package in the current folder.
 
 ```colibri,test
 fn clamp(x: int, lo: int, hi: int) -> int {
@@ -392,9 +392,10 @@ test main::main sees the package too ... ok
 the list is its module and its name, which is what `--filter` matches. The `test` fence on the
 sample above is how this guide's own test suite runs a package's tests.
 
-To test one file of a package, run `colibri test` on the package folder with a `--filter`; a file
-of a package given by itself is read as a script, and its imports of the package's modules are
-not found.
+To test one file of a package, give its path: `colibri test stats/report.colibri` finds the
+nearest `colibri.toml` above the file and runs the file's tests (and those of the modules it
+imports) as part of that package, so `import stats.summary` and the package's dependencies work.
+A file with no manifest above it is read as a script, with its own folder as the root.
 
 ## Choosing tests, and seeing their output
 

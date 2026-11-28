@@ -520,7 +520,11 @@ fn a_thread_task_works_inside_a_test_of_a_script() {
     let source = "fn triple(n: int) -> int => n * 3\n\ntest \"task\" {\n    let t = task.run(fn() => triple(14))\n    assert_eq(t.join(), ok(42))\n}\n";
     let out = test_script("task-in-test", source, &[]);
     assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
-    assert!(stdout(&out).contains("test t::task ... ok"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("test t::task ... ok"),
+        "{}",
+        stdout(&out)
+    );
 }
 
 #[test]
@@ -539,6 +543,40 @@ fn a_thread_task_works_inside_a_test_of_a_package_with_an_unimported_file() {
     let out = colibri(&["test", dir.to_str().unwrap()]);
     assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
     assert!(stdout(&out).contains("... ok"), "{}", stdout(&out));
+}
+
+#[test]
+fn a_file_inside_a_package_is_tested_within_its_package() {
+    let dir = folder(
+        "file-in-package",
+        &[
+            (
+                "colibri.toml",
+                "[package]\nname = \"demo\"\n\n[dependencies]\nlib = { path = \"lib\" }\n",
+            ),
+            ("main.colibri", "fn main() {}\n"),
+            (
+                "stats/summary.colibri",
+                "pub fn mean(a: int, b: int) -> int => (a + b) / 2\n",
+            ),
+            (
+                "stats/report.colibri",
+                "import stats.summary\nimport lib\n\ntest \"report\" {\n    assert_eq(summary.mean(2, 4), 3)\n    assert_eq(lib.one(), 1)\n}\n",
+            ),
+            (
+                "stats/other.colibri",
+                "test \"not asked for\" {\n    assert(false)\n}\n",
+            ),
+            ("lib/colibri.toml", "[package]\nname = \"lib\"\n"),
+            ("lib/lib.colibri", "pub fn one() -> int => 1\n"),
+        ],
+    );
+    let file = dir.join("stats").join("report.colibri");
+    let out = colibri(&["test", file.to_str().unwrap()]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(text.contains("::report ... ok"), "{text}");
+    assert!(!text.contains("not asked for"), "{text}");
 }
 
 #[test]
