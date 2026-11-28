@@ -554,8 +554,15 @@ fn the_guide_has_its_pages_and_samples() {
         let samples = blocks.iter().filter(|b| b.lang == "colibri").count();
         // (The pages on Rust bindings, installing, the tools and embedding are about commands and
         // Rust code: they have no, or few, Colibri programs to show.)
-        if !["README.md", "rust-bindings.md", "install.md", "tools.md", "embedding.md"]
-            .contains(&name.as_str())
+        if ![
+            "README.md",
+            "rust-bindings.md",
+            "install.md",
+            "tools.md",
+            "embedding.md",
+            "packages.md",
+        ]
+        .contains(&name.as_str())
         {
             assert!(samples >= 10, "{name} has only {samples} colibri samples");
         }
