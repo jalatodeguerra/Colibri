@@ -31,6 +31,8 @@ jobs:
       version: ${{ steps.v.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - id: v
         run: |
           version=$(awk -F'"' '/^version *=/ { print $2; exit }' Cargo.toml)
@@ -51,6 +53,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - run: shellcheck install.sh .github/scripts/*.sh
       - run: bash .github/scripts/test-install.sh
 
@@ -61,10 +65,10 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-24.04
+            os: ubuntu-22.04
             bindings: true
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
+            os: ubuntu-22.04-arm
           - target: aarch64-apple-darwin
             os: macos-15
           - target: x86_64-apple-darwin
@@ -72,6 +76,9 @@ jobs:
           - target: x86_64-pc-windows-msvc
             os: windows-2022
             exe: .exe
+            # The C runtime is linked in: `colibri` and every program `colibri build` makes
+            # (a copy of it) run without vcruntime140.dll.
+            rustflags: -C target-feature=+crt-static
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     defaults:
@@ -83,6 +90,8 @@ jobs:
       EXE: ${{ matrix.exe }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -93,13 +102,21 @@ jobs:
       # `--profile web`, gzipped, and named by COLIBRI_WEB_RUNNER for the build of `colibri`.
       - name: Web runner
         run: |
-          cargo build --profile web --target wasm32-unknown-unknown -p colibri-web
+          cargo build --locked --profile web --target wasm32-unknown-unknown -p colibri-web
           gzip -9n -c target/wasm32-unknown-unknown/web/colibri_web.wasm > "$RUNNER_TEMP/colibri.wasm.gz"
           echo "colibri.wasm gzipped: $(wc -c < "$RUNNER_TEMP/colibri.wasm.gz") bytes"
       - name: colibri with the web runner inside
-        run: cargo build --release -p colibri-lang --bin colibri
+        run: cargo build --locked --release -p colibri-lang --bin colibri
         env:
           COLIBRI_WEB_RUNNER: ${{ runner.temp }}/colibri.wasm.gz
+          RUSTFLAGS: ${{ matrix.rustflags }}
+      - name: No C runtime DLL needed
+        if: ${{ matrix.exe }}
+        run: |
+          if grep -aiq 'vcruntime140' "target/release/colibri$EXE"; then
+            echo "::error::colibri.exe imports vcruntime140.dll"
+            exit 1
+          fi
       - name: Size
         run: |
           size=$(wc -c < "target/release/colibri$EXE" | tr -d ' ')
@@ -108,19 +125,23 @@ jobs:
       - name: Smoke test
         run: bash .github/scripts/release-smoke.sh "target/release/colibri$EXE" "$VERSION"
       - name: Archive
+        if: ${{ !matrix.exe }}
+        run: |
+          name=colibri-$VERSION-$TARGET
+          mkdir -p "dist/$name"
+          cp target/release/colibri LICENSE "dist/$name/"
+          tar -czf "dist/$name.tar.gz" -C dist "$name"
+          rm -rf "dist/$name"
+          ls -l dist
+      - name: Archive
+        if: ${{ matrix.exe }}
         shell: pwsh
         run: |
           $name = "colibri-$env:VERSION-$env:TARGET"
           New-Item -ItemType Directory -Path "dist/$name" | Out-Null
-          Copy-Item "target/release/colibri$env:EXE" "dist/$name/"
+          Copy-Item "target/release/colibri.exe" "dist/$name/"
           Copy-Item LICENSE "dist/$name/"
-          Push-Location dist
-          if ($env:EXE) {
-            Compress-Archive -Path $name -DestinationPath "$name.zip"
-          } else {
-            tar -czf "$name.tar.gz" $name
-          }
-          Pop-Location
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
           Remove-Item -Recurse -Force "dist/$name"
           Get-ChildItem dist
       - uses: actions/upload-artifact@v4
@@ -193,7 +214,7 @@ jobs:
           test -d "$COLIBRI_HOME/runners"
 
   publish:
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [version, scripts, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
