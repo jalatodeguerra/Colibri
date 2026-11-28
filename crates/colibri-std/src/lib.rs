@@ -2,7 +2,7 @@
 //!
 //! Every module but `vec` is a *named host module* implemented in Rust through the same machinery as
 //! `vm.module(..)`: [`install`] registers `io`, `fs`, `path`, `os`, `math`, `rand`, `time`, `str`,
-//! `json`, `regex`, `http`, `args`, `process`, `net`, `datetime`, `base64`, `hex`, `hash`, `csv`, `toml` and `assets` into a [`Vm`], under the
+//! `json`, `regex`, `http`, `args`, `process`, `net`, `datetime`, `base64`, `hex`, `hash`, `csv`, `toml`, `assets`, `log`, `url`, `gzip` and `zip` into a [`Vm`], under the
 //! interface names `std.io`, `std.fs`, ... The checker sees
 //! them exactly as it sees an embedder's own host modules: from interface (`.cbi`) text generated
 //! from the registrations ([`interfaces`] gives it to a checker that has no `Vm`). A script
@@ -38,11 +38,15 @@ mod bytes;
 mod config;
 mod csv;
 mod datetime;
+#[cfg(not(target_family = "wasm"))]
+mod deflate;
 mod errors;
 #[cfg(not(target_family = "wasm"))]
 mod fs;
 #[cfg(not(target_family = "wasm"))]
 mod fsfile;
+#[cfg(not(target_family = "wasm"))]
+mod gzip;
 mod hash;
 mod hex;
 #[cfg(not(target_family = "wasm"))]
@@ -50,6 +54,8 @@ mod http;
 #[cfg(not(target_family = "wasm"))]
 mod io;
 mod json;
+#[cfg(not(target_family = "wasm"))]
+mod log;
 mod math;
 #[cfg(not(target_family = "wasm"))]
 mod net;
@@ -63,7 +69,10 @@ mod re;
 mod strs;
 mod time;
 mod tomls;
+mod url;
 mod values;
+#[cfg(not(target_family = "wasm"))]
+mod zip;
 
 use colibri_runtime::{Cap, Error, Interface, Registration, Vm};
 
@@ -80,7 +89,8 @@ pub use rand::Rng;
 #[cfg(not(target_family = "wasm"))]
 pub const MODULES: &[&str] = &[
     "io", "fs", "path", "os", "math", "rand", "time", "str", "json", "regex", "http", "args",
-    "process", "net", "datetime", "base64", "hex", "hash", "csv", "toml", "assets",
+    "process", "net", "datetime", "base64", "hex", "hash", "csv", "toml", "assets", "log", "url",
+    "gzip", "zip",
 ];
 
 /// The modules of a web build (`os == "web"`, and the only ones the web runner is built with):
@@ -88,7 +98,7 @@ pub const MODULES: &[&str] = &[
 /// web build" (`colibri_runtime::WEB_UNAVAILABLE_STD`). `vec` is Colibri source, in [`sources`].
 pub const WEB_MODULES: &[&str] = &[
     "path", "math", "rand", "time", "str", "json", "regex", "args", "datetime", "base64", "hex",
-    "hash", "csv", "toml", "assets",
+    "hash", "csv", "toml", "assets", "url",
 ];
 
 /// On the web (`target_family = "wasm"`) the modules that reach the machine are not built:
@@ -193,6 +203,13 @@ pub fn install_with(vm: &mut Vm, config: StdConfig) -> Result<(), Error> {
         ("csv", csv::register),
         ("toml", tomls::register),
         ("assets", assets::register),
+        #[cfg(not(target_family = "wasm"))]
+        ("log", log::register),
+        ("url", url::register),
+        #[cfg(not(target_family = "wasm"))]
+        ("gzip", gzip::register),
+        #[cfg(not(target_family = "wasm"))]
+        ("zip", zip::register),
     ];
     for (name, register) in lazy {
         vm.lazy_std_module(name, register);
@@ -208,7 +225,7 @@ pub fn install_with(vm: &mut Vm, config: StdConfig) -> Result<(), Error> {
 fn declare_no_await(vm: &mut Vm) {
     for module in [
         "io", "path", "os", "math", "rand", "str", "json", "regex", "args", "datetime", "base64",
-        "hex", "hash", "csv", "toml", "assets",
+        "hex", "hash", "csv", "toml", "assets", "log", "url", "gzip", "zip",
     ] {
         vm.no_await_module(module, &[]);
     }

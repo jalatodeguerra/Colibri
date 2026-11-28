@@ -174,10 +174,12 @@ impl Loaded {
 pub const LATER_STD_MODULES: &[(&str, &str)] = &[("task", "does not exist yet")];
 
 /// The standard library modules a web build (`os == "web"`) does not have: they reach the
-/// machine, which a page cannot (files, the environment, processes, the network and standard
+/// machine, which a page cannot (files, the environment, processes, the network, standard error and standard
 /// input; `httpd` is a server on `net`). An import of one is the error "`fs` is not available in
 /// a web build", and the web runner does not register them.
-pub const WEB_UNAVAILABLE_STD: &[&str] = &["io", "fs", "os", "http", "process", "net", "httpd"];
+pub const WEB_UNAVAILABLE_STD: &[&str] = &[
+    "io", "fs", "os", "http", "process", "net", "httpd", "log", "gzip", "zip",
+];
 
 /// The `os` of a build for a page (`BuildCfg::os`).
 pub const WEB_OS: &str = "web";

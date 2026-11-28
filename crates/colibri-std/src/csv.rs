@@ -27,12 +27,11 @@
 
 use std::collections::HashMap;
 
-use colibri_runtime::{
-    Cx, Error, FromColibri, IntoColibri, TypeDesc, TypeRegistry, TypedError, Value, ValueKind, Vm,
-};
+use colibri_runtime::{Error, TypedError, Vm};
 
 use crate::errors::error_kind;
 use crate::plain;
+use crate::values::StrMap as Row;
 
 error_kind!(
     "csv",
@@ -209,42 +208,6 @@ fn write<'a>(records: impl IntoIterator<Item = Vec<&'a str>>, sep: char) -> Stri
         out.push_str("\r\n");
     }
     out
-}
-
-/// A `Map[str, str]` that keeps its entries in order, as the rows of `parse_rows` need.
-struct Row(Vec<(String, String)>);
-
-impl IntoColibri for Row {
-    fn ty(_: &mut TypeRegistry) -> TypeDesc {
-        TypeDesc::Map(Box::new(TypeDesc::Str), Box::new(TypeDesc::Str))
-    }
-    fn into_colibri(self, _: &mut Cx<'_>) -> Value {
-        Value::map(
-            self.0
-                .into_iter()
-                .map(|(k, v)| (Value::str(&k), Value::str(&v)))
-                .collect(),
-        )
-    }
-}
-
-impl FromColibri for Row {
-    fn ty(_: &mut TypeRegistry) -> TypeDesc {
-        TypeDesc::Map(Box::new(TypeDesc::Str), Box::new(TypeDesc::Str))
-    }
-    fn from_colibri(value: &Value, _: &mut Cx<'_>) -> Result<Self, Error> {
-        let ValueKind::Map(entries) = value.kind() else {
-            return Err(Error::Convert("expected a Map[str, str]".into()));
-        };
-        let mut out = Vec::with_capacity(entries.len());
-        for (k, v) in entries {
-            match (k.kind(), v.kind()) {
-                (ValueKind::Str(k), ValueKind::Str(v)) => out.push((k, v)),
-                _ => return Err(Error::Convert("expected a Map[str, str]".into())),
-            }
-        }
-        Ok(Row(out))
-    }
 }
 
 fn parse_rows(text: &str, sep: char) -> Result<Vec<Row>, TypedError> {

@@ -46,6 +46,10 @@ const SUMMARIES: &[(&str, &str)] = &[
         "fs",
         "Files and folders: whole-file reads and writes, listing, metadata, and `File` handles that read or write piece by piece. The whole-file functions hold the thread until they finish and give other coroutines no turn; the methods of `File` wait without blocking.",
     ),
+    (
+        "gzip",
+        "gzip compression and decompression of `Bytes` and of files, with a limit on the size of what is decompressed.",
+    ),
     ("hash", "SHA-256 of text and of `Bytes`."),
     (
         "hex",
@@ -63,6 +67,10 @@ const SUMMARIES: &[(&str, &str)] = &[
     (
         "json",
         "JSON: `encode`, typed `decode[T]`, and `Value` for a document of unknown shape.",
+    ),
+    (
+        "log",
+        "Leveled messages to standard error, with fields and an optional timestamp, and a minimum level from code or from `COLIBRI_LOG`.",
     ),
     ("math", "Math functions and constants."),
     (
@@ -90,8 +98,16 @@ const SUMMARIES: &[(&str, &str)] = &[
         "`toml.parse` into a `json.Value`, and typed `toml.decode[T]`.",
     ),
     (
+        "url",
+        "URLs (RFC 3986): parse, format and join, percent-encoding, and query strings.",
+    ),
+    (
         "vec",
         "Vectors of 2, 3 and 4 components of `f32` and `i32`, written in Colibri on top of the operator interfaces.",
+    ),
+    (
+        "zip",
+        "Reading, extracting and creating zip archives, safe against names that climb out of the target folder and against archives that expand without bound.",
     ),
 ];
 

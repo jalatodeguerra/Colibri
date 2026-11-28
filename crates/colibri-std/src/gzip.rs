@@ -1,0 +1,271 @@
+//! `gzip`: RFC 1952 compression of `Bytes` and of files.
+//!
+//! - `compress(data) -> Bytes` and `compress_level(data, level) -> Result[Bytes]` (level 0, no
+//!   compression, to 9; `compress` uses 6). The header carries no time and no file name, so the
+//!   same bytes always give the same output.
+//! - `decompress(data) -> Result[Bytes]` and `decompress_up_to(data, max_bytes)`: a gzip
+//!   stream, or several one after the other (as `cat a.gz b.gz` makes), checked against their
+//!   CRC-32 and length. The output may be at most `max_bytes` long (256 MiB for `decompress`):
+//!   a stream that would make more is `gzip.Error.TooLarge`, and it is stopped as soon as it
+//!   does, so a small file that expands to gigabytes (a "decompression bomb") costs memory up to
+//!   the limit and no more.
+//! - `compress_file(from, to)`, `decompress_file(from, to)` and `decompress_file_up_to(from, to,
+//!   max_bytes)` read and write files, and need the `fs` capability. Both ends are held in memory
+//!   while the work is done; `to` is written only when the work succeeded. A file that cannot be
+//!   read or written is an `fs.Error`, as in the `fs` module.
+
+use colibri_runtime::{Bytes, Cap, Ctx, Error, TypedError, Vm};
+
+use crate::deflate::{DEFAULT_LIMIT, InflateError, crc32, deflate, inflate_prefix};
+use crate::errors::error_kind;
+use crate::{needs, plain};
+
+error_kind!(
+    "gzip",
+    /// Why a gzip call failed (`gzip.Error.TooLarge`).
+    Kind {
+        /// The data is not gzip, or is damaged or cut short.
+        Invalid,
+        /// The decompressed data would be longer than the limit.
+        TooLarge,
+        /// A level outside 0 to 9, or a negative limit.
+        Argument,
+    }
+);
+
+const LEVEL: u8 = 6;
+
+fn level_arg(level: i64) -> Result<u8, TypedError> {
+    u8::try_from(level).ok().filter(|l| *l <= 9).ok_or_else(|| {
+        Kind::Argument.error(format!("gzip: the level is {level}, it must be 0 to 9"))
+    })
+}
+
+fn limit_arg(max: i64) -> Result<u64, TypedError> {
+    u64::try_from(max).map_err(|_| {
+        Kind::Argument.error(format!("gzip: the limit is {max}, it cannot be negative"))
+    })
+}
+
+pub(crate) fn compress(data: &[u8], level: u8) -> Vec<u8> {
+    let body = deflate(data, level);
+    let mut out = Vec::with_capacity(body.len() + 18);
+    // Magic, deflate, no flags, no time, the extra flags for the best and the fastest level,
+    // and "unknown" for the operating system.
+    let xfl = match level {
+        9 => 2,
+        0 | 1 => 4,
+        _ => 0,
+    };
+    out.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, xfl, 255]);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&crc32(0, data).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+fn invalid(what: &str) -> TypedError {
+    Kind::Invalid.error(format!("gzip: not valid gzip data: {what}"))
+}
+
+fn too_large(limit: u64) -> TypedError {
+    Kind::TooLarge.error(format!(
+        "gzip: the data is longer than {limit} bytes once decompressed (raise the limit with `decompress_up_to` if that is expected)"
+    ))
+}
+
+/// The header of a member: the bytes it takes.
+fn header_len(data: &[u8]) -> Result<usize, TypedError> {
+    if data.len() < 10 || data[0] != 0x1f || data[1] != 0x8b {
+        return Err(invalid("it does not start with the gzip signature"));
+    }
+    if data[2] != 8 {
+        return Err(invalid("the compression method is not deflate"));
+    }
+    let flags = data[3];
+    if flags & 0xE0 != 0 {
+        return Err(invalid("the header sets flags that gzip does not define"));
+    }
+    let mut at = 10;
+    let cut = || invalid("the header is cut short");
+    if flags & 4 != 0 {
+        let len = data.get(at..at + 2).ok_or_else(cut)?;
+        at += 2 + u16::from_le_bytes([len[0], len[1]]) as usize;
+    }
+    for flag in [8, 16] {
+        if flags & flag != 0 {
+            let end = data
+                .get(at..)
+                .and_then(|rest| rest.iter().position(|b| *b == 0))
+                .ok_or_else(cut)?;
+            at += end + 1;
+        }
+    }
+    if flags & 2 != 0 {
+        at += 2;
+    }
+    if at > data.len() {
+        return Err(cut());
+    }
+    Ok(at)
+}
+
+pub(crate) fn decompress(data: &[u8], limit: u64) -> Result<Vec<u8>, TypedError> {
+    if data.is_empty() {
+        return Err(invalid("there is no data"));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = data;
+    while !rest.is_empty() {
+        let start = header_len(rest)?;
+        let remaining = limit - out.len() as u64;
+        let (body, used) = inflate_prefix(&rest[start..], remaining).map_err(|e| match e {
+            InflateError::TooLarge => too_large(limit),
+            InflateError::Corrupt => invalid("the compressed data is damaged or cut short"),
+        })?;
+        let trailer = start + used;
+        let Some(tail) = rest.get(trailer..trailer + 8) else {
+            return Err(invalid("the checksum at the end is missing"));
+        };
+        let crc = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]);
+        let size = u32::from_le_bytes([tail[4], tail[5], tail[6], tail[7]]);
+        if crc != crc32(0, &body) {
+            return Err(invalid("the checksum does not match (the data is damaged)"));
+        }
+        if size != body.len() as u32 {
+            return Err(invalid("the length does not match (the data is damaged)"));
+        }
+        out.extend_from_slice(&body);
+        rest = &rest[trailer + 8..];
+    }
+    Ok(out)
+}
+
+fn read_file(cx: &mut Ctx, path: &str) -> Result<Vec<u8>, TypedError> {
+    crate::fs::reserve_file(cx, path);
+    std::fs::read(path).map_err(|e| crate::fs::fail("read", path, &e))
+}
+
+fn write_file(path: &str, data: &[u8]) -> Result<(), TypedError> {
+    std::fs::write(path, data).map_err(|e| crate::fs::fail("write", path, &e))
+}
+
+pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
+    Kind::declare(vm)?;
+    let mut m = vm.std_module("gzip");
+    plain(m.register_fn_named("compress", ["data"], |data: Bytes| {
+        Bytes(compress(&data, LEVEL))
+    }))?;
+    plain(m.register_fn_named(
+        "compress_level",
+        ["data", "level"],
+        |data: Bytes, level: i64| Ok::<_, TypedError>(Bytes(compress(&data, level_arg(level)?))),
+    ))?;
+    plain(m.register_fn_named("decompress", ["data"], |data: Bytes| {
+        decompress(&data, DEFAULT_LIMIT).map(Bytes)
+    }))?;
+    plain(m.register_fn_named(
+        "decompress_up_to",
+        ["data", "max_bytes"],
+        |data: Bytes, max: i64| decompress(&data, limit_arg(max)?).map(Bytes),
+    ))?;
+    needs(
+        Cap::Fs,
+        m.register_fn_named(
+            "compress_file",
+            ["from", "to"],
+            |cx: &mut Ctx, from: String, to: String| {
+                let data = read_file(cx, &from)?;
+                write_file(&to, &compress(&data, LEVEL))
+            },
+        ),
+    )?;
+    needs(
+        Cap::Fs,
+        m.register_fn_named(
+            "decompress_file",
+            ["from", "to"],
+            |cx: &mut Ctx, from: String, to: String| {
+                let data = read_file(cx, &from)?;
+                write_file(&to, &decompress(&data, DEFAULT_LIMIT)?)
+            },
+        ),
+    )?;
+    needs(
+        Cap::Fs,
+        m.register_fn_named(
+            "decompress_file_up_to",
+            ["from", "to", "max_bytes"],
+            |cx: &mut Ctx, from: String, to: String, max: i64| {
+                let limit = limit_arg(max)?;
+                let data = read_file(cx, &from)?;
+                write_file(&to, &decompress(&data, limit)?)
+            },
+        ),
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_at_every_level() {
+        let data = b"the quick brown fox ".repeat(500);
+        for level in 0..=9 {
+            let packed = compress(&data, level);
+            assert_eq!(&packed[..3], &[0x1f, 0x8b, 8]);
+            assert_eq!(
+                decompress(&packed, u64::MAX).unwrap(),
+                data,
+                "level {level}"
+            );
+        }
+        assert_eq!(decompress(&compress(b"", 6), 10).unwrap(), b"");
+    }
+
+    #[test]
+    fn a_system_gzip_stream_is_read() {
+        // `printf 'hello\n' | gzip -n`
+        let packed = [
+            0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0xe7, 2, 0, 0x20,
+            0x30, 0x3a, 0x36, 6, 0, 0, 0,
+        ];
+        assert_eq!(decompress(&packed, 100).unwrap(), b"hello\n");
+        // A header with a name and a comment.
+        let mut named = vec![0x1f, 0x8b, 8, 8 | 16, 0, 0, 0, 0, 0, 3];
+        named.extend_from_slice(b"name\0note\0");
+        named.extend_from_slice(&packed[10..]);
+        assert_eq!(decompress(&named, 100).unwrap(), b"hello\n");
+    }
+
+    #[test]
+    fn members_one_after_the_other_are_joined() {
+        let mut both = compress(b"one ", 6);
+        both.extend(compress(b"two", 6));
+        assert_eq!(decompress(&both, 100).unwrap(), b"one two");
+        // The limit counts all of them.
+        assert!(decompress(&both, 6).is_err());
+    }
+
+    #[test]
+    fn damage_is_found() {
+        let good = compress(b"some data to damage, some data", 6);
+        let at = |i: usize, f: fn(u8) -> u8| {
+            let mut bad = good.clone();
+            bad[i] = f(bad[i]);
+            bad
+        };
+        let n = good.len();
+        assert!(decompress(&at(n - 8, |b| b ^ 1), 1000).is_err(), "crc");
+        assert!(decompress(&at(n - 4, |b| b ^ 1), 1000).is_err(), "length");
+        assert!(decompress(&good[..n - 3], 1000).is_err(), "cut");
+        assert!(decompress(&good[..5], 1000).is_err(), "cut header");
+        assert!(decompress(&at(0, |_| 0), 1000).is_err(), "magic");
+        assert!(decompress(&[], 1000).is_err(), "empty");
+        let mut trailing = good.clone();
+        trailing.extend_from_slice(b"junk");
+        assert!(decompress(&trailing, 1000).is_err(), "trailing junk");
+    }
+}

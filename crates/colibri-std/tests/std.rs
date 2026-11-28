@@ -963,6 +963,13 @@ fn every_failing_module_declares_its_error_enum_and_keeps_the_erased_signatures(
             "assets",
             "enum Error { NotFound, Invalid, InvalidData, Other }",
         ),
+        ("log", "enum Error { InvalidLevel }"),
+        ("url", "enum Error { Syntax, Escape, NotAbsolute }"),
+        ("gzip", "enum Error { Invalid, TooLarge, Argument }"),
+        (
+            "zip",
+            "enum Error { Invalid, Unsupported, Unsafe, TooLarge, NotFound, Argument }",
+        ),
     ];
     for (module, decl) in expected {
         let text = vm.std_module(module).interface_text();

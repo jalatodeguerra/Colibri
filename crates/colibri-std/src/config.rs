@@ -409,6 +409,9 @@ pub(crate) struct State {
     pub rng: Rng,
     /// The code of `os.exit`, once called.
     pub exit: Option<i32>,
+    /// The level and the timestamp setting of `log`.
+    #[cfg(not(target_family = "wasm"))]
+    pub log: crate::log::LogState,
 }
 
 impl State {
@@ -428,6 +431,8 @@ impl State {
             web: config.web,
             rng: Rng::from_seed(seed),
             exit: None,
+            #[cfg(not(target_family = "wasm"))]
+            log: crate::log::LogState::default(),
         }
     }
 }
