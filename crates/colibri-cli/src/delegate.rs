@@ -194,7 +194,7 @@ pub fn say_interfaces(runner: &build::Runner) {
     }
     for (key, path) in &runner.git_stale {
         build::say(&format!(
-            "warning: the interface of the git dependency `{key}` is out of date: {}; `colibri build` refuses it until you `colibri update` it to a revision whose author regenerated it, or depend on a local copy with `path =`",
+            "warning: the interface of the git dependency `{key}` is out of date: {}; `colibri build` checks the program against the runner's own; ask its author to regenerate it, `colibri update` to a revision that has, or depend on a local copy with `path =`",
             path.display()
         ));
     }

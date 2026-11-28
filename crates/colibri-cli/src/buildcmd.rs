@@ -68,7 +68,11 @@ fn try_build(options: &Options<'_>) -> Result<(), ExitCode> {
     let runner = choose_runner(options, project.as_ref()).map_err(fail)?;
     // As `colibri run` does: the dependencies are fetched and locked before anything is read.
     depscmd::prepare(path, options.deps)?;
-    let recorder = RecordingFs::new(&colibri::DiskFs);
+    let substituted = Substituted {
+        inner: &colibri::DiskFs,
+        files: &runner.interfaces,
+    };
+    let recorder = RecordingFs::new(&substituted);
     crate::checkcmd::check_on(&recorder, path, &[], false, &mut colibri_std::interface)?;
     let reads = recorder.into_files();
     let out = match options.out {
@@ -264,6 +268,62 @@ impl Project {
 /// The runner to copy, and where it came from.
 struct Chosen {
     path: PathBuf,
+    /// The interface files of git dependencies that differ from the runner's own: the program is
+    /// checked (and packed) with the runner's text in their place, since that is what it will run
+    /// against. The file itself is never written.
+    interfaces: Vec<(PathBuf, String)>,
+}
+
+/// A file system where some files read as other text: the interface files of git dependencies
+/// that the runner contradicts (see [`Chosen::interfaces`]).
+struct Substituted<'a> {
+    inner: &'a dyn colibri::SourceFs,
+    files: &'a [(PathBuf, String)],
+}
+
+impl Substituted<'_> {
+    fn text(&self, path: &Path) -> Option<&str> {
+        self.files
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, t)| t.as_str())
+    }
+}
+
+impl colibri::SourceFs for Substituted<'_> {
+    fn read(&self, path: &Path) -> Result<String, String> {
+        match self.text(path) {
+            Some(text) => Ok(text.to_string()),
+            None => self.inner.read(path),
+        }
+    }
+    fn read_prefix(&self, path: &Path, n: usize) -> Option<Vec<u8>> {
+        match self.text(path) {
+            Some(text) => Some(text.as_bytes()[..n.min(text.len())].to_vec()),
+            None => self.inner.read_prefix(path, n),
+        }
+    }
+    fn is_file(&self, path: &Path) -> bool {
+        self.text(path).is_some() || self.inner.is_file(path)
+    }
+    fn is_dir(&self, path: &Path) -> bool {
+        self.inner.is_dir(path)
+    }
+    fn list(&self, dir: &Path) -> Vec<String> {
+        self.inner.list(dir)
+    }
+    fn is_symlink(&self, path: &Path) -> bool {
+        self.inner.is_symlink(path)
+    }
+    fn canonical(&self, path: &Path) -> PathBuf {
+        self.inner.canonical(path)
+    }
+    fn display_name(&self, path: &Path) -> String {
+        self.inner.display_name(path)
+    }
+    fn cache_root(&self) -> Result<PathBuf, String> {
+        self.inner.cache_root()
+    }
 }
 
 /// The Rust bindings the package declares, if any: the manifests are read, and the dependencies
@@ -319,7 +379,10 @@ fn choose_runner(options: &Options<'_>, project: Option<&Project>) -> Result<Cho
             return project_runner(options, project);
         }
         return std::env::current_exe()
-            .map(|path| Chosen { path })
+            .map(|path| Chosen {
+                path,
+                interfaces: Vec::new(),
+            })
             .map_err(|e| format!("cannot find the running `colibri` to copy: {e}"));
     };
     let Some(target) = options.target else {
@@ -331,6 +394,7 @@ fn choose_runner(options: &Options<'_>, project: Option<&Project>) -> Result<Cho
     check_runner(given, target, project.map(|p| p.found.as_slice()))?;
     Ok(Chosen {
         path: given.to_path_buf(),
+        interfaces: Vec::new(),
     })
 }
 
@@ -353,7 +417,7 @@ fn project_runner(options: &Options<'_>, project: &Project) -> Result<Chosen, St
     )?;
     // A cached runner is not asked again: a committed interface that differs from its own would
     // let the check pass a program the runner then refuses at start.
-    let mut stale: Vec<String> = runner
+    let stale: Vec<String> = runner
         .stale
         .iter()
         .map(|p| p.display().to_string())
@@ -364,19 +428,24 @@ fn project_runner(options: &Options<'_>, project: &Project) -> Result<Chosen, St
             stale.join(", ")
         ));
     }
-    stale = runner
-        .git_stale
-        .iter()
-        .map(|(key, path)| format!("`{key}` ({})", path.display()))
-        .collect();
-    if !stale.is_empty() {
-        return Err(format!(
-            "the interface of a git dependency is out of date: {}; `colibri update` it to a revision whose author regenerated it, or depend on a local copy with `path =` and run `colibri bindings` there",
-            stale.join(", ")
-        ));
+    // The interface of a git dependency that is not the runner's is the author's to regenerate:
+    // the build says so (below) and checks the program against the runner's own.
+    let kept = build::interfaces_dir(&runner.path);
+    let mut interfaces = Vec::new();
+    for (key, path) in &runner.git_stale {
+        let text = fs::read_to_string(kept.join(format!("{key}.cbi"))).map_err(|e| {
+            format!(
+                "the interface of the git dependency `{key}` ({}) is out of date, and the runner's own cannot be read: {e}",
+                path.display()
+            )
+        })?;
+        interfaces.push((path.clone(), text));
     }
     crate::delegate::say_interfaces(&runner);
-    Ok(Chosen { path: runner.path })
+    Ok(Chosen {
+        path: runner.path,
+        interfaces,
+    })
 }
 
 /// Refuses a runner that is not a `colibri` of `target`'s platform and of this version, and, for
