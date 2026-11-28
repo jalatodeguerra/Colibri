@@ -61,10 +61,18 @@ error: reading notes.txt: cannot read `notes.txt`: no such file or directory
   coroutines and a small HTTP service.
 - [`guide/tour.md`](guide/tour.md): the whole language in short sections, for programmers who
   know others.
+- [`guide/from-python-and-go.md`](guide/from-python-and-go.md): the language side by side with
+  Python and Go.
 - [`guide/builtins.md`](guide/builtins.md): the types and functions that need no `import`.
+- [`guide/tasks.md`](guide/tasks.md): coroutines, thread tasks, channels, `Shared` and `Mutex`.
+- [`guide/packages.md`](guide/packages.md), [`guide/testing.md`](guide/testing.md) and
+  [`guide/tools.md`](guide/tools.md): manifests and dependencies, tests, and the command line tools.
+- [`guide/embedding.md`](guide/embedding.md), [`guide/rust-bindings.md`](guide/rust-bindings.md) and
+  [`guide/ffi.md`](guide/ffi.md): using Colibri from Rust, Rust from Colibri, and C libraries.
 - [`guide/std`](guide/std/README.md): the standard library reference, one page for each module.
 
-Every sample in the guide is checked, formatted and, where it shows output, run by the test suite.
+The [guide index](guide/README.md) lists every page. Every sample in the guide is checked,
+formatted and, where it shows output, run by the test suite.
 
 ## Highlights
 

@@ -564,6 +564,7 @@ fn the_guide_has_its_pages_and_samples() {
             "tools.md",
             "embedding.md",
             "packages.md",
+            "ffi.md",
         ]
         .contains(&name.as_str())
         {
