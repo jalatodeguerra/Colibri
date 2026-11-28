@@ -1,5 +1,6 @@
 # The Colibri guide
 
+- [Installing Colibri](install.md): from a release or from source, and what needs Rust installed.
 - [Tutorial](tutorial.md): learn the language by building a word counter, a tested package and an
   HTTP service.
 - [Language tour](tour.md): one short section for each feature, for programmers who know other
