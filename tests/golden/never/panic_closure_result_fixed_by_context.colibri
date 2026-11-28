@@ -1,0 +1,20 @@
+// What the context fixes wins over the `()` fallback for a callback that only panics.
+fn call[T](f: fn() -> T) -> T => f()
+
+fn pick(flag: bool) -> int {
+    let n: int = call(fn() {
+        if flag {
+            return 7
+        }
+        panic("no value")
+    })
+    return n
+}
+
+fn main() {
+    print(pick(true))
+    call(fn() => panic("only a panic"))
+    print("unreachable")
+}
+// expect: 7
+// panic: only a panic

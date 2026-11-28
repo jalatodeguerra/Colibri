@@ -70,6 +70,13 @@ impl FnCtx<'_, '_> {
         self.declare_explicit_captures(c);
         let outer_unsafe = std::mem::take(&mut self.unsafe_depth);
         let block = self.closure_body(&c.body, &ret);
+        // A body that never returns says nothing about the result type; if nothing else fixes it
+        // before the enclosing body is settled, it is `()` (the way an `if` without `else` is).
+        if self.infer.shallow(&block.ty) == Ty::Never
+            && matches!(self.infer.shallow(&ret), Ty::Infer(_))
+        {
+            self.diverging_rets.push(ret.clone());
+        }
         self.unsafe_depth = outer_unsafe;
         let mut done = self.leave_closure_frame(f, block, ret.clone(), span);
         done.param_count = c.params.len() as u32;
