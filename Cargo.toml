@@ -20,14 +20,28 @@ strip = true
 # optimised for size, they keep the `colibri` binary under its 15 MB gate (DESIGN §17.4) now that it
 # carries the worker pool. (A profile that inherits `release` does not take these.)
 [profile.release.package.colibri-lsp]
-opt-level = "s"
+opt-level = "z"
 [profile.release.package.colibri-dap]
+opt-level = "z"
+[profile.release.package.colibri-pack]
 opt-level = "s"
-# The checker is the largest crate and runs once per start (a 2900-line program checks about 10%
-# slower at "s", still a few ms): size for the same gate, which B5 (project runner build) had
-# pushed over by 224 KB.
+[profile.release.package.colibri-bind]
+opt-level = "s"
+# The checker is the largest crate and runs once per start. It is back at opt-level 3 (it was
+# at "s" for a while, which made `colibri check` about 10% slower): the size gate is kept by the
+# crates below and the third-party code instead, which a running program does not call into
+# much (`regex` and `json` run about 3% slower at "s").
 [profile.release.package.colibri-check]
+opt-level = 3
+
+# Third-party code.
+[profile.release.package."*"]
 opt-level = "s"
+# The allocator is on the path of every allocation.
+[profile.release.package.mimalloc]
+opt-level = 3
+[profile.release.package.libmimalloc-sys]
+opt-level = 3
 
 # The web runner (`colibri.wasm`) is built with `--profile web`: it is embedded in `colibri`, whose
 # size is gated, and `z` makes it 25% smaller than `3` (3.6 MB against 4.8 MB) with no measurable
