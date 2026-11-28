@@ -816,7 +816,7 @@ mod tests {
         }
         assert_eq!(join("http://a", "g").unwrap(), "http://a/g");
         assert_eq!(join("http://a?x", "?y").unwrap(), "http://a?y");
-        assert!(matches!(join("a/b", "c"), Err(_)));
+        assert!(join("a/b", "c").is_err());
     }
 
     #[test]
