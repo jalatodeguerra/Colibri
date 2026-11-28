@@ -156,3 +156,25 @@ fn main() {
          info\n"
     );
 }
+
+#[test]
+fn a_message_cannot_make_a_line_of_its_own() {
+    let (_, err) = run(
+        &[],
+        "import log\n\nfn main() {\n    log.info(\"one\\n[ERROR] forged\\r\\u{1}\")\n    log.info_with(\"x\", {\"\": \"v\"})\n}\n",
+    );
+    assert_eq!(err, "[INFO] one\\n[ERROR] forged\\r\\u{1}\n[INFO] x _=v\n");
+}
+
+#[test]
+fn two_levels_in_the_environment_are_reported() {
+    let (out, err) = run(
+        &[("COLIBRI_LOG", "debug,info")],
+        "import log\n\nfn main() {\n    print(log.level())\n}\n",
+    );
+    assert_eq!(out, "info\n");
+    assert_eq!(
+        err,
+        "[WARN] log: COLIBRI_LOG names 2 levels, the last one (`info`) is used\n"
+    );
+}

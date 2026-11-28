@@ -2,7 +2,7 @@
 
 # `url`
 
-URLs (RFC 3986): `parse` into a `Url` whose parts stay percent-encoded, `format`, and `join` of a relative reference against a base. Percent-encoding for a component, a path and a form, and query strings as ordered pairs or as a `Map`.
+URLs (RFC 3986): `parse` into a `Url` whose parts stay percent-encoded, `format`, and `join` of a relative reference against a base. Percent-encoding for a component, a path and a form, and query strings as ordered pairs or as a `Map`. IPv6 zone identifiers and IPvFuture hosts are refused.
 
 ```colibri
 import url

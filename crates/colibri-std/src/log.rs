@@ -88,18 +88,21 @@ impl Default for LogState {
 
 /// What `COLIBRI_LOG` says: the level and the timestamps if it names them, and the words it
 /// does not understand.
-fn parse_env(text: &str) -> (Option<Level>, bool, Vec<String>) {
-    let (mut level, mut time, mut unknown) = (None, false, Vec::new());
+fn parse_env(text: &str) -> (Option<Level>, bool, Vec<String>, usize) {
+    let (mut level, mut time, mut unknown, mut levels) = (None, false, Vec::new(), 0);
     for word in text.split(',').map(str::trim).filter(|w| !w.is_empty()) {
         match word.to_ascii_lowercase().as_str() {
             "time" | "timestamps" => time = true,
             _ => match Level::parse(word) {
-                Some(l) => level = Some(l),
+                Some(l) => {
+                    levels += 1;
+                    level = Some(l);
+                }
                 None => unknown.push(word.to_string()),
             },
         }
     }
-    (level, time, unknown)
+    (level, time, unknown, levels)
 }
 
 /// The days since 1970 and the time of day of `unix` seconds, as `2026-01-02T03:04:05.678Z`.
@@ -121,7 +124,26 @@ fn timestamp(unix: f64) -> String {
     )
 }
 
+/// A message on one line: a line break or another control character is written as an escape,
+/// so that a message cannot make a line of its own (forge a `[ERROR]` line).
+fn escape_message(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    for c in message.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn field_key(key: &str) -> String {
+    if key.is_empty() {
+        return "_".to_string();
+    }
     key.chars()
         .map(|c| {
             if c == '=' || c.is_whitespace() || c.is_control() {
@@ -171,7 +193,7 @@ fn format_line(
     line.push('[');
     line.push_str(&level.name().to_ascii_uppercase());
     line.push_str("] ");
-    line.push_str(message);
+    line.push_str(&escape_message(message));
     for (k, v) in fields {
         line.push(' ');
         line.push_str(&field_key(k));
@@ -189,24 +211,38 @@ fn read_env(state: &mut State) -> Option<String> {
     }
     state.log.env_read = true;
     let text = crate::os::lookup(state, "COLIBRI_LOG")?;
-    let (level, time, unknown) = parse_env(&text);
+    let (level, time, unknown, levels) = parse_env(&text);
     if let Some(level) = level {
         state.log.level = level;
     }
     state.log.timestamps |= time;
-    if unknown.is_empty() {
+    let mut notes = Vec::new();
+    if !unknown.is_empty() {
+        notes.push(format!(
+            "log: ignoring {} in COLIBRI_LOG (it takes debug, info, warn, error, off and time)",
+            unknown
+                .iter()
+                .map(|w| format!("`{w}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if levels > 1 {
+        notes.push(format!(
+            "log: COLIBRI_LOG names {levels} levels, the last one (`{}`) is used",
+            state.log.level.name()
+        ));
+    }
+    if notes.is_empty() {
         return None;
     }
-    let note = format!(
-        "log: ignoring {} in COLIBRI_LOG (it takes debug, info, warn, error, off and time)",
-        unknown
-            .iter()
-            .map(|w| format!("`{w}`"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
     let time = state.log.timestamps.then(|| state.clock.unix_seconds());
-    Some(format_line(time, Level::Warn, &note, &[]))
+    Some(
+        notes
+            .iter()
+            .map(|n| format_line(time, Level::Warn, n, &[]))
+            .collect(),
+    )
 }
 
 /// Reads the environment (writing its complaint, if any) and gives the settings.
@@ -355,12 +391,15 @@ mod tests {
 
     #[test]
     fn the_environment_names_a_level_and_time() {
-        assert_eq!(parse_env("debug"), (Some(Level::Debug), false, vec![]));
-        assert_eq!(parse_env(" WARN , time"), (Some(Level::Warn), true, vec![]));
-        assert_eq!(parse_env(""), (None, false, vec![]));
+        assert_eq!(parse_env("debug"), (Some(Level::Debug), false, vec![], 1));
+        assert_eq!(
+            parse_env(" WARN , time"),
+            (Some(Level::Warn), true, vec![], 1)
+        );
+        assert_eq!(parse_env(""), (None, false, vec![], 0));
         assert_eq!(
             parse_env("loud,error"),
-            (Some(Level::Error), false, vec!["loud".to_string()])
+            (Some(Level::Error), false, vec!["loud".to_string()], 1)
         );
     }
 }

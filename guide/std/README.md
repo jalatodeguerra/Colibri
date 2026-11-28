@@ -30,7 +30,7 @@ One page for each module of the standard library. A page lists the constants, ty
 | [`str`](str.md) | String helpers and parsing. | Rust | nothing |
 | [`time`](time.md) | Clocks and sleeping. `sleep` holds the whole thread until it ends; in a coroutine, use `wait`, which lets the others run. | Rust | `os` (some functions) |
 | [`toml`](toml.md) | `toml.parse` into a `json.Value`, and typed `toml.decode[T]`. | Rust | nothing |
-| [`url`](url.md) | URLs (RFC 3986): `parse` into a `Url` whose parts stay percent-encoded, `format`, and `join` of a relative reference against a base. Percent-encoding for a component, a path and a form, and query strings as ordered pairs or as a `Map`. | Rust | nothing |
+| [`url`](url.md) | URLs (RFC 3986): `parse` into a `Url` whose parts stay percent-encoded, `format`, and `join` of a relative reference against a base. Percent-encoding for a component, a path and a form, and query strings as ordered pairs or as a `Map`. IPv6 zone identifiers and IPvFuture hosts are refused. | Rust | nothing |
 | [`vec`](vec.md) | Vectors of 2, 3 and 4 components of `f32` and `i32`, written in Colibri on top of the operator interfaces. | Colibri | nothing |
 | [`zip`](zip.md) | Reading, extracting and creating zip archives, as `Bytes` or as files (`fs`). Extraction refuses entry names that climb out of the target folder (`..`, absolute names, drive letters) and writes nothing through a symbolic link, and every expanding function stops at a size limit (256 MiB, or the `max_bytes` of the `_up_to` form). Stored and deflated entries only. | Rust | `fs` (some functions) |
 

@@ -50,34 +50,73 @@ pub(crate) fn deflate(data: &[u8], level: u8) -> Vec<u8> {
     compress_to_vec(data, level)
 }
 
-/// Decompresses one raw deflate stream at the start of `input`, which may be followed by more
-/// data. Gives the output and the number of input bytes the stream took. The output never grows
-/// past `limit` bytes: a stream that would make more is `TooLarge` as soon as it does, not after
-/// it has been made.
-pub(crate) fn inflate_prefix(input: &[u8], limit: u64) -> Result<(Vec<u8>, usize), InflateError> {
-    let mut state = InflateState::new_boxed(DataFormat::Raw);
-    let mut out: Vec<u8> = Vec::new();
-    let mut chunk = vec![0u8; 64 * 1024];
-    let mut at = 0usize;
-    loop {
-        let step = inflate(&mut state, &input[at..], &mut chunk, MZFlush::None);
-        at += step.bytes_consumed;
-        if (out.len() + step.bytes_written) as u64 > limit {
-            return Err(InflateError::TooLarge);
-        }
-        out.extend_from_slice(&chunk[..step.bytes_written]);
-        match step.status {
-            Ok(MZStatus::StreamEnd) => return Ok((out, at)),
-            Ok(_) => {
-                if step.bytes_consumed == 0 && step.bytes_written == 0 {
-                    return Err(InflateError::Corrupt);
-                }
-            }
-            // No progress: the input ended in the middle of the stream.
-            Err(MZError::Buf) => return Err(InflateError::Corrupt),
-            Err(_) => return Err(InflateError::Corrupt),
+/// A raw deflate decompressor that can be used for one stream after another (the members of a
+/// gzip file): its state and its work buffer are made once.
+pub(crate) struct Inflater {
+    state: Box<InflateState>,
+    chunk: Vec<u8>,
+}
+
+impl Inflater {
+    pub(crate) fn new() -> Inflater {
+        Inflater {
+            state: InflateState::new_boxed(DataFormat::Raw),
+            chunk: vec![0u8; 64 * 1024],
         }
     }
+
+    /// Decompresses one raw deflate stream at the start of `input`, which may be followed by
+    /// more data, and appends the output to `out`. Gives the number of input bytes the stream
+    /// took. `out` never grows past `limit` bytes in all: a stream that would make more is
+    /// `TooLarge` as soon as it does, not after it has been made. `reserve` is told what the
+    /// buffer is about to need (twice its length, as an estimate of the whole allocation)
+    /// before each growth, so that a memory limit can end the work before the memory is taken.
+    pub(crate) fn run(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        limit: u64,
+        reserve: &mut dyn FnMut(usize),
+    ) -> Result<usize, InflateError> {
+        self.state.reset(DataFormat::Raw);
+        let mut at = 0usize;
+        loop {
+            let step = inflate(
+                &mut self.state,
+                &input[at..],
+                &mut self.chunk,
+                MZFlush::None,
+            );
+            at += step.bytes_consumed;
+            let new_len = out.len() + step.bytes_written;
+            if new_len as u64 > limit {
+                return Err(InflateError::TooLarge);
+            }
+            if new_len > out.capacity() {
+                reserve(new_len.saturating_mul(2));
+            }
+            out.extend_from_slice(&self.chunk[..step.bytes_written]);
+            match step.status {
+                Ok(MZStatus::StreamEnd) => return Ok(at),
+                Ok(_) => {
+                    if step.bytes_consumed == 0 && step.bytes_written == 0 {
+                        return Err(InflateError::Corrupt);
+                    }
+                }
+                // No progress (the input ended in the middle of the stream) or damage.
+                Err(MZError::Buf) | Err(_) => return Err(InflateError::Corrupt),
+            }
+        }
+    }
+}
+
+/// [`Inflater::run`] for one stream, with no memory limit to ask: gives the output and the
+/// input bytes taken.
+#[cfg(test)]
+pub(crate) fn inflate_prefix(input: &[u8], limit: u64) -> Result<(Vec<u8>, usize), InflateError> {
+    let mut out = Vec::new();
+    let used = Inflater::new().run(input, &mut out, limit, &mut |_| {})?;
+    Ok((out, used))
 }
 
 #[cfg(test)]

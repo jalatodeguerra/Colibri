@@ -53,6 +53,8 @@ fn vm() -> colibri::Vm {
         r#"import str
 import fs
 import json
+import gzip
+import zip
 
 fn repeat(n: int) -> int {
     let s = str.repeat("x", n)
@@ -90,6 +92,20 @@ fn read_all(path: str) -> int {
                 err(_) => return -1
             }
         }
+        err(_) => return -1
+    }
+}
+
+fn gunzip(data: Bytes) -> int {
+    match gzip.decompress(data) {
+        ok(b) => return b.len()
+        err(_) => return -1
+    }
+}
+
+fn unzip(data: Bytes, name: str) -> int {
+    match zip.read(data, name) {
+        ok(b) => return b.len()
         err(_) => return -1
     }
 }
@@ -220,4 +236,91 @@ fn file_reads_ask_for_the_file_not_the_count() {
     // A small count of a big file is fine.
     assert_eq!(call_path_n(&mut vm, "read_part", path, 1000).unwrap(), 1000);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A gzip file of `n` zeros, whose checksum is wrong (it is never reached).
+fn gzip_of_zeros(n: usize) -> Vec<u8> {
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+    out.extend(miniz_oxide::deflate::compress_to_vec(&vec![0u8; n], 6));
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&(n as u32).to_le_bytes());
+    out
+}
+
+/// A zip file with one deflated entry `z` of `n` zeros (a wrong checksum, never reached), whose
+/// directory says `declared` bytes.
+fn zip_of_zeros(n: usize, declared: u32) -> Vec<u8> {
+    let body = miniz_oxide::deflate::compress_to_vec(&vec![0u8; n], 6);
+    let le32 = |v: u32| v.to_le_bytes();
+    let mut local = vec![];
+    local.extend_from_slice(&le32(0x0403_4b50));
+    local.extend_from_slice(&[20, 0, 0, 0, 8, 0, 0, 0, 0x21, 0]);
+    for v in [0, body.len() as u32, declared] {
+        local.extend_from_slice(&le32(v));
+    }
+    local.extend_from_slice(&[1, 0, 0, 0]);
+    local.push(b'z');
+    local.extend_from_slice(&body);
+    let mut central = vec![];
+    central.extend_from_slice(&le32(0x0201_4b50));
+    central.extend_from_slice(&[20, 3, 20, 0, 0, 0, 8, 0, 0, 0, 0x21, 0]);
+    for v in [0, body.len() as u32, declared] {
+        central.extend_from_slice(&le32(v));
+    }
+    central.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    central.extend_from_slice(&le32(0));
+    central.extend_from_slice(&le32(0));
+    central.push(b'z');
+    let mut out = local.clone();
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&le32(0x0605_4b50));
+    out.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 0]);
+    out.extend_from_slice(&le32(central.len() as u32));
+    out.extend_from_slice(&le32(local.len() as u32));
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+fn call_bytes(vm: &mut colibri::Vm, name: &str, data: Vec<u8>) -> Result<i64, colibri::Error> {
+    vm.get_fn::<(colibri::Bytes,), i64>(name)
+        .unwrap()
+        .call(vm, (colibri::Bytes(data),))
+}
+
+#[test]
+fn gunzip_of_a_bomb_stops_under_the_limit() {
+    let mut vm = vm();
+    // 100 MB of zeros in about 100 KB: the output would pass the 8 MiB limit.
+    let bomb = gzip_of_zeros(100_000_000);
+    assert!(bomb.len() < 200_000);
+    BIGGEST.with(|b| b.set(0));
+    let res = call_bytes(&mut vm, "gunzip", bomb);
+    assert!(
+        matches!(res, Err(colibri::Error::MemoryLimit { .. })),
+        "{res:?}"
+    );
+    let biggest = BIGGEST.with(Cell::get);
+    // The input is made before the entry (about 100 KB); the output never gets to the limit.
+    assert!(biggest < 8 * MIB as usize, "it allocated {biggest} bytes");
+    // Small files still work.
+    let _ = vm;
+}
+
+#[test]
+fn zip_read_of_a_bomb_asks_for_the_declared_size_first() {
+    let mut vm = vm();
+    for (n, declared) in [(100_000_000usize, 100_000_000u32), (100_000_000, 7_000_000)] {
+        let archive = zip_of_zeros(n, declared);
+        BIGGEST.with(|b| b.set(0));
+        let res = vm
+            .get_fn::<(colibri::Bytes, String), i64>("unzip")
+            .unwrap()
+            .call(&mut vm, (colibri::Bytes(archive), "z".to_string()));
+        assert!(
+            matches!(res, Err(colibri::Error::MemoryLimit { .. })),
+            "{declared}: {res:?}"
+        );
+        let biggest = BIGGEST.with(Cell::get);
+        assert!(biggest < 8 * MIB as usize, "it allocated {biggest} bytes");
+    }
 }

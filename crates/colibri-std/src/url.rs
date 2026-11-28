@@ -6,10 +6,12 @@
 //!   (`::1`); `format` puts them back. `host` is `some("")` for `file:///x` and `none` for
 //!   `mailto:a@b`. The parser follows the grammar of RFC 3986 strictly: a space, a non-ASCII
 //!   character or a `%` that is not followed by two hex digits is a `url.Error.Syntax`, and
-//!   so is a `[` or `]` outside an IPv6 host.
+//!   so is a `[` or `]` outside an IPv6 host. An IPv6 zone identifier (`[fe80::1%25eth0]`, RFC 6874)
+//!   and an IPvFuture host (`[v1.x]`) are refused.
 //! - `format(u) -> Result[str]` writes a `Url` back and checks the result by reading it again,
-//!   so a `Url` built by hand with a part that would not survive (a path without a leading `/`
-//!   beside a host, a space) is a `Syntax` error. It does not encode: `encode` the parts first.
+//!   field by field, so a `Url` built by hand with a part that would not survive (a path without
+//!   a leading `/` beside a host, a space, a `?` or `#` in the path, a `:` in the user) is a
+//!   `Syntax` error. It does not encode: `encode` the parts first.
 //! - `join(base, reference) -> Result[str]` resolves a reference against an absolute base
 //!   (RFC 3986 section 5, with the dot segments removed): `join("http://a/b/c/d", "../g")` is
 //!   `http://a/b/g`.
@@ -195,19 +197,12 @@ fn parse_authority(whole: &str, text: &str) -> Result<Authority, TypedError> {
         let inside = &rest[..close];
         let after = &rest[close + 1..];
         if inside.starts_with(['v', 'V']) {
-            // IPvFuture: "v" hex+ "." (unreserved / sub-delims / ":")+
-            let ok = inside.split_once('.').is_some_and(|(v, tail)| {
-                v.len() > 1
-                    && v[1..].bytes().all(|b| b.is_ascii_hexdigit())
-                    && !tail.is_empty()
-                    && tail
-                        .bytes()
-                        .all(|b| is_unreserved(b) || is_sub_delim(b) || b == b':')
-            });
-            if !ok {
-                return Err(syntax(whole, format!("`[{inside}]` is not a valid host")));
-            }
-        } else if inside.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(syntax(
+                whole,
+                "an IPvFuture host (`[v...]`) is not supported",
+            ));
+        }
+        if inside.parse::<std::net::Ipv6Addr>().is_err() {
             return Err(syntax(
                 whole,
                 format!("`[{inside}]` is not a valid IPv6 address"),
@@ -405,15 +400,32 @@ fn format(u: &Url) -> Result<String, TypedError> {
         query: u.query.clone(),
         fragment: u.fragment.clone(),
     });
-    // What was written must read back as the same URL.
+    // What was written must read back as the same URL, field by field: a path with a `?` in
+    // it would come back as a path and a query, a user with a `:` as a user and a password.
     let back = parse(&text)?;
-    let same = back.scheme == u.scheme.to_ascii_lowercase()
-        && back.host == u.host.as_ref().map(|h| h.to_ascii_lowercase());
-    if !same {
-        return Err(syntax(
-            &text,
-            "the parts do not make a URL that reads back the same",
-        ));
+    let want_path = if u.host.is_none() && u.path.starts_with("//") {
+        format!("/.{}", u.path)
+    } else {
+        u.path.clone()
+    };
+    let fields: [(&str, bool); 8] = [
+        ("scheme", back.scheme == u.scheme.to_ascii_lowercase()),
+        ("user", back.user == u.user),
+        ("password", back.password == u.password),
+        (
+            "host",
+            back.host == u.host.as_ref().map(|h| h.to_ascii_lowercase()),
+        ),
+        ("port", back.port == u.port),
+        ("path", back.path == want_path),
+        ("query", back.query == u.query),
+        ("fragment", back.fragment == u.fragment),
+    ];
+    if let Some((field, _)) = fields.iter().find(|(_, same)| !same) {
+        return Err(Kind::Syntax.error(format!(
+            "url: the {field} would not read back the same from `{}` (a `?`, `#`, `/` or `:` that belongs to a part has to be percent-encoded: see `url.encode`)",
+            shorten(&text)
+        )));
     }
     Ok(text)
 }
@@ -700,7 +712,8 @@ mod tests {
         assert_eq!(ok("http://h#").fragment.as_deref(), Some(""));
         assert_eq!(ok("http://h/a?b?c#d?e").fragment.as_deref(), Some("d?e"));
         assert_eq!(ok("http://h/a?b?c#d?e").query.as_deref(), Some("b?c"));
-        assert!(ok("http://[v7.x]/").host.is_some());
+        assert!(bad("http://[v7.x]/").contains("IPvFuture"));
+        assert!(bad("http://[fe80::1%25eth0]/").contains("IPv6"));
     }
 
     #[test]
@@ -752,6 +765,53 @@ mod tests {
         v.user = None;
         v.password = Some("x".into());
         assert!(format(&v).is_err());
+        // A `?`, `#` or `:` that is part of a field would read back as something else.
+        for (field, change) in [
+            (
+                "path",
+                Url {
+                    path: "/a?b".into(),
+                    ..u.clone()
+                },
+            ),
+            (
+                "path",
+                Url {
+                    path: "/a#b".into(),
+                    query: None,
+                    fragment: None,
+                    ..u.clone()
+                },
+            ),
+            (
+                "user",
+                Url {
+                    user: Some("a:b".into()),
+                    ..u.clone()
+                },
+            ),
+            (
+                "query",
+                Url {
+                    query: Some("a#b".into()),
+                    fragment: None,
+                    ..u.clone()
+                },
+            ),
+            (
+                "host",
+                Url {
+                    host: Some("a/b".into()),
+                    ..u.clone()
+                },
+            ),
+        ] {
+            let message = format!("{:?}", format(&change).unwrap_err());
+            assert!(
+                message.contains(&format!("the {field} would not read back")),
+                "{message}"
+            );
+        }
         // A path that starts with `//` and no host would read as a host.
         let v = Url {
             host: None,

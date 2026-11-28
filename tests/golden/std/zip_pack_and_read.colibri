@@ -18,7 +18,7 @@ fn main() {
         zip.Member { name: "docs/", data: Bytes() },
         zip.Member { name: "docs/rows.csv", data: big.to_bytes() },
         zip.Member { name: "docs/empty", data: Bytes() },
-        zip.Member { name: "./odd//name.txt", data: "x".to_bytes() },
+        zip.Member { name: "odd/name.txt", data: "x".to_bytes() },
     ]
     let archive = zip.pack(members).expect("packs")
     // The same members make the same archive.

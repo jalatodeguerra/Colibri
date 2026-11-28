@@ -21,7 +21,11 @@ fn main() {
     let orphan = url.Url { scheme: "http", user: some("u"), password: none, host: none, port: none, path: "/", query: none, fragment: none }
     let port = url.Url { scheme: "http", user: none, password: none, host: some("h"), port: some(70000), path: "", query: none, fragment: none }
     let password = url.Url { scheme: "http", user: none, password: some("x"), host: some("h"), port: none, path: "", query: none, fragment: none }
-    for bad in [no_slash, space, orphan, port, password] {
+    // A `?`, `#` or `:` inside a part would read back as something else.
+    let in_path = url.Url { scheme: "http", user: none, password: none, host: some("h"), port: none, path: "/a?b", query: none, fragment: none }
+    let in_path2 = url.Url { scheme: "http", user: none, password: none, host: some("h"), port: none, path: "/a#b", query: none, fragment: none }
+    let in_user = url.Url { scheme: "http", user: some("a:b"), password: none, host: some("h"), port: none, path: "", query: none, fragment: none }
+    for bad in [no_slash, space, orphan, port, password, in_path, in_path2, in_user] {
         match url.format(bad) {
             ok(s) => print("formatted? {s}")
             err(e) => print(e.message())
@@ -43,6 +47,9 @@ fn main() {
 // expect: url: a URL with a user, a password or a port needs a host
 // expect: url: the port 70000 is not 0 to 65535
 // expect: url: a password needs a user
+// expect: url: the path would not read back the same from `http://h/a?b` (a `?`, `#`, `/` or `:` that belongs to a part has to be percent-encoded: see `url.encode`)
+// expect: url: the path would not read back the same from `http://h/a#b` (a `?`, `#`, `/` or `:` that belongs to a part has to be percent-encoded: see `url.encode`)
+// expect: url: the user would not read back the same from `http://a:b@h` (a `?`, `#`, `/` or `:` that belongs to a part has to be percent-encoded: see `url.encode`)
 // expect: mailto:a@b.c
 // expect: web:/.//x
 // expect: http://example.com/Path

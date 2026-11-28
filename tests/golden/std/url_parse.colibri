@@ -16,7 +16,6 @@ fn main() {
     show("http://example.com:/x")
     show("http://[2001:DB8::1]:8080/index.html")
     show("http://[::1]/")
-    show("http://[v7.fe80]/")
     show("file:///etc/hosts")
     show("mailto:ann@example.com?subject=Hi")
     show("urn:isbn:0451450523")
@@ -33,7 +32,6 @@ fn main() {
 // expect: http user=none password=none host=some("example.com") port=none path=/x query=none fragment=none
 // expect: http user=none password=none host=some("2001:db8::1") port=some(8080) path=/index.html query=none fragment=none
 // expect: http user=none password=none host=some("::1") port=none path=/ query=none fragment=none
-// expect: http user=none password=none host=some("v7.fe80") port=none path=/ query=none fragment=none
 // expect: file user=none password=none host=some("") port=none path=/etc/hosts query=none fragment=none
 // expect: mailto user=none password=none host=none port=none path=ann@example.com query=some("subject=Hi") fragment=none
 // expect: urn user=none password=none host=none port=none path=isbn:0451450523 query=none fragment=none

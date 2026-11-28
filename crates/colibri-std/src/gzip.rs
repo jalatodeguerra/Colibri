@@ -12,11 +12,14 @@
 //! - `compress_file(from, to)`, `decompress_file(from, to)` and `decompress_file_up_to(from, to,
 //!   max_bytes)` read and write files, and need the `fs` capability. Both ends are held in memory
 //!   while the work is done; `to` is written only when the work succeeded. A file that cannot be
-//!   read or written is an `fs.Error`, as in the `fs` module.
+//!   read or written is `gzip.Error.NotFound`, `PermissionDenied` or `Other`.
+//! - The output is made as it grows under the program's memory limit, which ends the work when it
+//!   is reached. Zero bytes after the last member (padding) are accepted; the header checksum
+//!   (`FHCRC`) is checked when there is one.
 
 use colibri_runtime::{Bytes, Cap, Ctx, Error, TypedError, Vm};
 
-use crate::deflate::{DEFAULT_LIMIT, InflateError, crc32, deflate, inflate_prefix};
+use crate::deflate::{DEFAULT_LIMIT, InflateError, Inflater, crc32, deflate};
 use crate::errors::error_kind;
 use crate::{needs, plain};
 
@@ -111,6 +114,11 @@ fn header_len(data: &[u8]) -> Result<usize, TypedError> {
         }
     }
     if flags & 2 != 0 {
+        let stored = data.get(at..at + 2).ok_or_else(cut)?;
+        let want = u16::from_le_bytes([stored[0], stored[1]]);
+        if want != crc32(0, &data[..at]) as u16 {
+            return Err(invalid("the header checksum does not match"));
+        }
         at += 2;
     }
     if at > data.len() {
@@ -119,32 +127,45 @@ fn header_len(data: &[u8]) -> Result<usize, TypedError> {
     Ok(at)
 }
 
-pub(crate) fn decompress(data: &[u8], limit: u64) -> Result<Vec<u8>, TypedError> {
+/// Decompresses every member of `data` into one buffer. `reserve` is asked for the memory the
+/// buffer is about to need (see [`Inflater::run`]).
+pub(crate) fn decompress(
+    data: &[u8],
+    limit: u64,
+    reserve: &mut dyn FnMut(usize),
+) -> Result<Vec<u8>, TypedError> {
     if data.is_empty() {
         return Err(invalid("there is no data"));
     }
     let mut out: Vec<u8> = Vec::new();
+    let mut inflater = Inflater::new();
     let mut rest = data;
     while !rest.is_empty() {
+        // Zero padding after the last member is what `gzip` accepts.
+        if !out.is_empty() && rest.iter().all(|b| *b == 0) {
+            break;
+        }
         let start = header_len(rest)?;
-        let remaining = limit - out.len() as u64;
-        let (body, used) = inflate_prefix(&rest[start..], remaining).map_err(|e| match e {
-            InflateError::TooLarge => too_large(limit),
-            InflateError::Corrupt => invalid("the compressed data is damaged or cut short"),
-        })?;
+        let before = out.len();
+        let used = inflater
+            .run(&rest[start..], &mut out, limit, reserve)
+            .map_err(|e| match e {
+                InflateError::TooLarge => too_large(limit),
+                InflateError::Corrupt => invalid("the compressed data is damaged or cut short"),
+            })?;
         let trailer = start + used;
         let Some(tail) = rest.get(trailer..trailer + 8) else {
             return Err(invalid("the checksum at the end is missing"));
         };
         let crc = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]);
         let size = u32::from_le_bytes([tail[4], tail[5], tail[6], tail[7]]);
-        if crc != crc32(0, &body) {
+        let body = &out[before..];
+        if crc != crc32(0, body) {
             return Err(invalid("the checksum does not match (the data is damaged)"));
         }
         if size != body.len() as u32 {
             return Err(invalid("the length does not match (the data is damaged)"));
         }
-        out.extend_from_slice(&body);
         rest = &rest[trailer + 8..];
     }
     Ok(out)
@@ -180,13 +201,17 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         ["data", "level"],
         |data: Bytes, level: i64| Ok::<_, TypedError>(Bytes(compress(&data, level_arg(level)?))),
     ))?;
-    plain(m.register_fn_named("decompress", ["data"], |data: Bytes| {
-        decompress(&data, DEFAULT_LIMIT).map(Bytes)
-    }))?;
+    plain(
+        m.register_fn_named("decompress", ["data"], |cx: &mut Ctx, data: Bytes| {
+            decompress(&data, DEFAULT_LIMIT, &mut |n| cx.reserve_memory(n)).map(Bytes)
+        }),
+    )?;
     plain(m.register_fn_named(
         "decompress_up_to",
         ["data", "max_bytes"],
-        |data: Bytes, max: i64| decompress(&data, limit_arg(max)?).map(Bytes),
+        |cx: &mut Ctx, data: Bytes, max: i64| {
+            decompress(&data, limit_arg(max)?, &mut |n| cx.reserve_memory(n)).map(Bytes)
+        },
     ))?;
     needs(
         Cap::Fs,
@@ -206,7 +231,10 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             ["from", "to"],
             |cx: &mut Ctx, from: String, to: String| {
                 let data = read_file(cx, &from)?;
-                write_file(&to, &decompress(&data, DEFAULT_LIMIT)?)
+                write_file(
+                    &to,
+                    &decompress(&data, DEFAULT_LIMIT, &mut |n| cx.reserve_memory(n))?,
+                )
             },
         ),
     )?;
@@ -218,7 +246,10 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             |cx: &mut Ctx, from: String, to: String, max: i64| {
                 let limit = limit_arg(max)?;
                 let data = read_file(cx, &from)?;
-                write_file(&to, &decompress(&data, limit)?)
+                write_file(
+                    &to,
+                    &decompress(&data, limit, &mut |n| cx.reserve_memory(n))?,
+                )
             },
         ),
     )?;
@@ -236,12 +267,12 @@ mod tests {
             let packed = compress(&data, level);
             assert_eq!(&packed[..3], &[0x1f, 0x8b, 8]);
             assert_eq!(
-                decompress(&packed, u64::MAX).unwrap(),
+                decompress(&packed, u64::MAX, &mut |_| {}).unwrap(),
                 data,
                 "level {level}"
             );
         }
-        assert_eq!(decompress(&compress(b"", 6), 10).unwrap(), b"");
+        assert_eq!(decompress(&compress(b"", 6), 10, &mut |_| {}).unwrap(), b"");
     }
 
     #[test]
@@ -251,21 +282,21 @@ mod tests {
             0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0xe7, 2, 0, 0x20,
             0x30, 0x3a, 0x36, 6, 0, 0, 0,
         ];
-        assert_eq!(decompress(&packed, 100).unwrap(), b"hello\n");
+        assert_eq!(decompress(&packed, 100, &mut |_| {}).unwrap(), b"hello\n");
         // A header with a name and a comment.
         let mut named = vec![0x1f, 0x8b, 8, 8 | 16, 0, 0, 0, 0, 0, 3];
         named.extend_from_slice(b"name\0note\0");
         named.extend_from_slice(&packed[10..]);
-        assert_eq!(decompress(&named, 100).unwrap(), b"hello\n");
+        assert_eq!(decompress(&named, 100, &mut |_| {}).unwrap(), b"hello\n");
     }
 
     #[test]
     fn members_one_after_the_other_are_joined() {
         let mut both = compress(b"one ", 6);
         both.extend(compress(b"two", 6));
-        assert_eq!(decompress(&both, 100).unwrap(), b"one two");
+        assert_eq!(decompress(&both, 100, &mut |_| {}).unwrap(), b"one two");
         // The limit counts all of them.
-        assert!(decompress(&both, 6).is_err());
+        assert!(decompress(&both, 6, &mut |_| {}).is_err());
     }
 
     #[test]
@@ -277,14 +308,52 @@ mod tests {
             bad
         };
         let n = good.len();
-        assert!(decompress(&at(n - 8, |b| b ^ 1), 1000).is_err(), "crc");
-        assert!(decompress(&at(n - 4, |b| b ^ 1), 1000).is_err(), "length");
-        assert!(decompress(&good[..n - 3], 1000).is_err(), "cut");
-        assert!(decompress(&good[..5], 1000).is_err(), "cut header");
-        assert!(decompress(&at(0, |_| 0), 1000).is_err(), "magic");
-        assert!(decompress(&[], 1000).is_err(), "empty");
+        assert!(
+            decompress(&at(n - 8, |b| b ^ 1), 1000, &mut |_| {}).is_err(),
+            "crc"
+        );
+        assert!(
+            decompress(&at(n - 4, |b| b ^ 1), 1000, &mut |_| {}).is_err(),
+            "length"
+        );
+        assert!(
+            decompress(&good[..n - 3], 1000, &mut |_| {}).is_err(),
+            "cut"
+        );
+        assert!(
+            decompress(&good[..5], 1000, &mut |_| {}).is_err(),
+            "cut header"
+        );
+        assert!(
+            decompress(&at(0, |_| 0), 1000, &mut |_| {}).is_err(),
+            "magic"
+        );
+        assert!(decompress(&[], 1000, &mut |_| {}).is_err(), "empty");
         let mut trailing = good.clone();
         trailing.extend_from_slice(b"junk");
-        assert!(decompress(&trailing, 1000).is_err(), "trailing junk");
+        assert!(
+            decompress(&trailing, 1000, &mut |_| {}).is_err(),
+            "trailing junk"
+        );
+    }
+
+    #[test]
+    fn zero_padding_is_accepted_and_the_header_checksum_is_checked() {
+        let mut padded = compress(b"data", 6);
+        padded.extend_from_slice(&[0; 512]);
+        assert_eq!(decompress(&padded, 100, &mut |_| {}).unwrap(), b"data");
+        // Padding alone is not a file.
+        assert!(decompress(&[0; 20], 100, &mut |_| {}).is_err());
+        // A header with FHCRC: the low 16 bits of the CRC-32 of the header before it.
+        let packed = compress(b"data", 6);
+        let mut header = packed[..10].to_vec();
+        header[3] = 2;
+        let crc = crc32(0, &header) as u16;
+        let mut with = header.clone();
+        with.extend_from_slice(&crc.to_le_bytes());
+        with.extend_from_slice(&packed[10..]);
+        assert_eq!(decompress(&with, 100, &mut |_| {}).unwrap(), b"data");
+        with[10] ^= 1;
+        assert!(decompress(&with, 100, &mut |_| {}).is_err());
     }
 }

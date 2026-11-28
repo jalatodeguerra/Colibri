@@ -131,7 +131,7 @@ fn main() -> Result[()] {
 // expect: Unsafe: zip: unsafe entry name `../evil.txt`: the name goes up out of the folder with `..`
 // expect: Unsafe: zip: unsafe entry name `a/b/../../../evil.txt`: the name goes up out of the folder with `..`
 // expect: Unsafe: zip: unsafe entry name `/tmp/evil.txt`: the name is an absolute path
-// expect: Unsafe: zip: unsafe entry name `C:/evil.txt`: the name is an absolute path
-// expect: Unsafe: zip: unsafe entry name `a\\..\\..\\evil.txt`: the name goes up out of the folder with `..`
+// expect: Unsafe: zip: unsafe entry name `C:/evil.txt`: a `:` could name a drive or a stream on Windows
+// expect: Unsafe: zip: unsafe entry name `a\\..\\..\\evil.txt`: a `\` is a separator on Windows
 // expect: false
 // expect: false

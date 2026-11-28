@@ -36,7 +36,7 @@ use std::path::Path;
 
 use colibri_runtime::{Bytes, Cap, Ctx, Error, TypedError, Vm};
 
-use crate::deflate::{DEFAULT_LIMIT, InflateError, crc32, deflate, inflate_prefix};
+use crate::deflate::{DEFAULT_LIMIT, InflateError, Inflater, crc32, deflate};
 use crate::errors::error_kind;
 use crate::needs;
 use crate::plain;
@@ -125,13 +125,96 @@ struct Raw {
     crc: u32,
     compressed: u32,
     size: u32,
-    offset: u32,
+    /// Where the local header starts, and where the entry's data starts and ends.
+    offset: usize,
+    start: usize,
+    end: usize,
 }
 
 impl Raw {
     fn is_dir(&self) -> bool {
-        self.name.ends_with('/') || self.name.ends_with('\\')
+        self.name.ends_with('/')
     }
+}
+
+/// The low half of CP437, the character set of a name whose UTF-8 flag is clear, is ASCII; this
+/// is the high half.
+const CP437: [char; 128] = [
+    'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å', 'É', 'æ', 'Æ',
+    'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ', 'á', 'í', 'ó', 'ú', 'ñ', 'Ñ',
+    'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»', '░', '▒', '▓', '│', '┤', '╡', '╢', '╖', '╕',
+    '╣', '║', '╗', '╝', '╜', '╛', '┐', '└', '┴', '┬', '├', '─', '┼', '╞', '╟', '╚', '╔', '╩', '╦',
+    '╠', '═', '╬', '╧', '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘', '┌', '█', '▄', '▌', '▐',
+    '▀', 'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ', '∞', 'φ', 'ε', '∩', '≡', '±',
+    '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²', '■', '\u{a0}',
+];
+
+/// The name of an entry: UTF-8 when its flag says so; otherwise UTF-8 if it happens to be
+/// valid (many tools write it without the flag), and CP437, as the format says, if not.
+fn entry_name(bytes: &[u8], flags: u16) -> String {
+    if flags & 0x0800 != 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => bytes
+            .iter()
+            .map(|&b| {
+                if b < 0x80 {
+                    b as char
+                } else {
+                    CP437[(b - 0x80) as usize]
+                }
+            })
+            .collect(),
+    }
+}
+
+/// Checks the local header of an entry against its central directory entry and finds where its
+/// data is: the name, the flags and the method must agree, and so must the sizes and the CRC
+/// unless a data descriptor follows the data (flag bit 3).
+fn locate(
+    data: &[u8],
+    raw: &mut Raw,
+    central_name: &[u8],
+    dir_at: usize,
+) -> Result<(), TypedError> {
+    let at = raw.offset;
+    let shown = &raw.name;
+    let broken = |what: &str| invalid(format!("`{shown}`: {what}"));
+    if le32(data, at) != Some(LOCAL) {
+        return Err(broken("its local header is missing"));
+    }
+    let (Some(flags), Some(method), Some(name_len), Some(extra_len)) = (
+        le16(data, at + 6),
+        le16(data, at + 8),
+        le16(data, at + 26),
+        le16(data, at + 28),
+    ) else {
+        return Err(broken("its local header is cut short"));
+    };
+    let start = at + 30 + name_len as usize;
+    if data.get(at + 30..start) != Some(central_name) {
+        return Err(broken("its local header names another file"));
+    }
+    if flags != raw.flags || method != raw.method {
+        return Err(broken("its local header disagrees with the directory"));
+    }
+    if flags & 8 == 0
+        && (le32(data, at + 14) != Some(raw.crc)
+            || le32(data, at + 18) != Some(raw.compressed)
+            || le32(data, at + 22) != Some(raw.size))
+    {
+        return Err(broken("its local header disagrees with the directory"));
+    }
+    let start = start + extra_len as usize;
+    let end = start
+        .checked_add(raw.compressed as usize)
+        .filter(|&end| end <= dir_at)
+        .ok_or_else(|| broken("its data is outside the file"))?;
+    raw.start = start;
+    raw.end = end;
+    Ok(())
 }
 
 fn read_directory(data: &[u8]) -> Result<Vec<Raw>, TypedError> {
@@ -177,20 +260,39 @@ fn read_directory(data: &[u8]) -> Result<Vec<Raw>, TypedError> {
             field16(32)? as usize,
         );
         let name = data.get(at + 46..at + 46 + name_len).ok_or_else(cut)?;
-        let raw = Raw {
-            name: String::from_utf8_lossy(name).into_owned(),
-            flags: field16(8)?,
+        let flags = field16(8)?;
+        let mut raw = Raw {
+            name: entry_name(name, flags),
+            flags,
             method: field16(10)?,
             crc: field32(16)?,
             compressed: field32(20)?,
             size: field32(24)?,
-            offset: field32(42)?,
+            offset: field32(42)? as usize,
+            start: 0,
+            end: 0,
         };
-        if raw.compressed == u32::MAX || raw.size == u32::MAX || raw.offset == u32::MAX {
+        if raw.compressed == u32::MAX || raw.size == u32::MAX || raw.offset == u32::MAX as usize {
             return Err(unsupported("a Zip64 entry"));
         }
+        locate(data, &mut raw, name, dir_at as usize)?;
         entries.push(raw);
         at += 46 + name_len + extra_len + comment_len;
+    }
+    // No two entries may share bytes. Many entries that point at one stream would make the work
+    // grow with the square of the archive.
+    let mut spans: Vec<(usize, usize, &str)> = entries
+        .iter()
+        .map(|e| (e.offset, e.end, e.name.as_str()))
+        .collect();
+    spans.sort_unstable();
+    for pair in spans.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(invalid(format!(
+                "the entries `{}` and `{}` overlap",
+                pair[0].2, pair[1].2
+            )));
+        }
     }
     Ok(entries)
 }
@@ -211,8 +313,14 @@ fn too_large(limit: u64) -> TypedError {
     ))
 }
 
-/// The contents of an entry. The entry must expand to at most `limit` bytes.
-fn contents(data: &[u8], raw: &Raw, limit: u64) -> Result<Vec<u8>, TypedError> {
+/// The contents of an entry. The entry must expand to at most `limit` bytes. `reserve` is asked
+/// for the memory first (the declared size, then what the output needs as it grows).
+fn contents(
+    data: &[u8],
+    raw: &Raw,
+    limit: u64,
+    reserve: &mut dyn FnMut(usize),
+) -> Result<Vec<u8>, TypedError> {
     let name = &raw.name;
     if raw.flags & 0x41 != 0 {
         return Err(unsupported(format!("the encrypted entry `{name}`")));
@@ -221,19 +329,8 @@ fn contents(data: &[u8], raw: &Raw, limit: u64) -> Result<Vec<u8>, TypedError> {
         return Err(too_large(limit));
     }
     let broken = |what: &str| invalid(format!("`{name}`: {what}"));
-    let at = raw.offset as usize;
-    if le32(data, at) != Some(LOCAL) {
-        return Err(broken("its local header is missing"));
-    }
-    let skip = le16(data, at + 26).zip(le16(data, at + 28));
-    let Some((name_len, extra_len)) = skip else {
-        return Err(broken("its local header is cut short"));
-    };
-    let start = at + 30 + name_len as usize + extra_len as usize;
-    let packed = start
-        .checked_add(raw.compressed as usize)
-        .and_then(|end| data.get(start..end))
-        .ok_or_else(|| broken("its data is outside the file"))?;
+    let packed = &data[raw.start..raw.end];
+    reserve((raw.size as usize).saturating_mul(2));
     let out = match raw.method {
         0 => {
             if raw.compressed != raw.size {
@@ -241,15 +338,18 @@ fn contents(data: &[u8], raw: &Raw, limit: u64) -> Result<Vec<u8>, TypedError> {
             }
             packed.to_vec()
         }
-        8 => match inflate_prefix(packed, u64::from(raw.size)) {
-            Ok((out, _)) => out,
-            Err(InflateError::TooLarge) => {
-                return Err(broken("it expands to more than the size it declares"));
+        8 => {
+            let mut out = Vec::new();
+            match Inflater::new().run(packed, &mut out, u64::from(raw.size), reserve) {
+                Ok(_) => out,
+                Err(InflateError::TooLarge) => {
+                    return Err(broken("it expands to more than the size it declares"));
+                }
+                Err(InflateError::Corrupt) => {
+                    return Err(broken("its compressed data is damaged"));
+                }
             }
-            Err(InflateError::Corrupt) => {
-                return Err(broken("its compressed data is damaged"));
-            }
-        },
+        }
         other => {
             return Err(unsupported(format!(
                 "compression method {other} (entry `{name}`)"
@@ -265,7 +365,12 @@ fn contents(data: &[u8], raw: &Raw, limit: u64) -> Result<Vec<u8>, TypedError> {
     Ok(out)
 }
 
-fn read_entry(data: &[u8], name: &str, limit: u64) -> Result<Vec<u8>, TypedError> {
+fn read_entry(
+    data: &[u8],
+    name: &str,
+    limit: u64,
+    reserve: &mut dyn FnMut(usize),
+) -> Result<Vec<u8>, TypedError> {
     let entries = read_directory(data)?;
     let raw = entries
         .iter()
@@ -274,7 +379,7 @@ fn read_entry(data: &[u8], name: &str, limit: u64) -> Result<Vec<u8>, TypedError
         .ok_or_else(|| {
             Kind::NotFound.error(format!("zip: the archive has no entry named `{name}`"))
         })?;
-    contents(data, raw, limit)
+    contents(data, raw, limit, reserve)
 }
 
 fn limit_arg(max: i64) -> Result<u64, TypedError> {
@@ -283,31 +388,53 @@ fn limit_arg(max: i64) -> Result<u64, TypedError> {
     })
 }
 
-/// The parts of an entry name, checked: no empty name, no absolute name, no `..`.
+/// Names a Windows system keeps for devices; a file cannot have one of them as its name there.
+fn is_device_name(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+
+/// The parts of an entry name, checked. Every part must be one plain name on every system: not
+/// empty, not `.` or `..`, with no `:` (a drive, or a stream of a file on Windows), `\`, NUL or
+/// control character, not ending in `.` or a space (Windows drops them) and not a device
+/// name. A name that starts with `/` is absolute. One `/` at the end is allowed (a folder).
+/// This is a check of the text and gives the same answer on every system.
 fn safe_parts(name: &str) -> Result<Vec<String>, String> {
     if name.is_empty() {
         return Err("the name is empty".into());
     }
-    if name.contains('\0') {
-        return Err("the name has a NUL character".into());
-    }
-    let unified = name.replace('\\', "/");
-    let drive = unified.as_bytes();
-    if unified.starts_with('/')
-        || (drive.len() >= 2 && drive[0].is_ascii_alphabetic() && drive[1] == b':')
-    {
+    if name.starts_with('/') {
         return Err("the name is an absolute path".into());
     }
+    let body = name.strip_suffix('/').unwrap_or(name);
     let mut parts = Vec::new();
-    for part in unified.split('/') {
+    for part in body.split('/') {
         match part {
-            "" | "." => {}
+            "" => return Err("the name has an empty part (`//`)".into()),
+            "." => return Err("the name has a `.` part".into()),
             ".." => return Err("the name goes up out of the folder with `..`".into()),
-            p => parts.push(p.to_string()),
+            _ => {}
         }
-    }
-    if parts.is_empty() {
-        return Err("the name has no file name".into());
+        if let Some(c) = part
+            .chars()
+            .find(|&c| matches!(c, ':' | '\\') || c.is_control())
+        {
+            return Err(match c {
+                ':' => "a `:` could name a drive or a stream on Windows".to_string(),
+                '\\' => "a `\\` is a separator on Windows".to_string(),
+                _ => "the name has a control character".to_string(),
+            });
+        }
+        if part.ends_with('.') || part.ends_with(' ') {
+            return Err("a part ends with `.` or a space, which Windows drops".into());
+        }
+        if is_device_name(part) {
+            return Err(format!("`{part}` is a device name on Windows"));
+        }
+        parts.push(part.to_string());
     }
     Ok(parts)
 }
@@ -338,24 +465,30 @@ fn check_no_links(root: &Path, parts: &[String]) -> Result<(), TypedError> {
     Ok(())
 }
 
-fn extract(data: &[u8], folder: &str, limit: u64) -> Result<(), TypedError> {
+fn extract(
+    data: &[u8],
+    folder: &str,
+    limit: u64,
+    reserve: &mut dyn FnMut(usize),
+) -> Result<(), TypedError> {
     let entries = read_directory(data)?;
-    // Everything is checked before the first byte is written.
+    // Everything is checked before the first byte is written: the names, the sizes and the
+    // folders that are there already.
+    let root = Path::new(folder);
     let mut targets = Vec::with_capacity(entries.len());
     let mut declared = 0u64;
     for raw in &entries {
         let parts = safe_parts(&raw.name).map_err(|why| unsafe_name(&raw.name, &why))?;
+        check_no_links(root, &parts)?;
         declared = declared.saturating_add(u64::from(raw.size));
         targets.push(parts);
     }
     if declared > limit {
         return Err(too_large(limit));
     }
-    let root = Path::new(folder);
     std::fs::create_dir_all(root).map_err(|e| io_error("create the folder", folder, &e))?;
     let mut budget = limit;
     for (raw, parts) in entries.iter().zip(&targets) {
-        check_no_links(root, parts)?;
         let mut target = root.to_path_buf();
         target.extend(parts);
         let shown = target.to_string_lossy().into_owned();
@@ -364,7 +497,7 @@ fn extract(data: &[u8], folder: &str, limit: u64) -> Result<(), TypedError> {
                 .map_err(|e| io_error("create the folder", &shown, &e))?;
             continue;
         }
-        let body = contents(data, raw, budget)?;
+        let body = contents(data, raw, budget, reserve)?;
         budget -= body.len() as u64;
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
@@ -479,7 +612,7 @@ fn pack(members: &[Member]) -> Result<Vec<u8>, TypedError> {
     let mut w = Writer::new();
     for m in members {
         let parts = safe_parts(&m.name).map_err(|why| unsafe_name(&m.name, &why))?;
-        let dir = m.name.ends_with('/') || m.name.ends_with('\\');
+        let dir = m.name.ends_with('/');
         if dir && !m.data.is_empty() {
             return Err(Kind::Invalid.error(format!(
                 "zip: `{}` is a folder (its name ends with `/`) and cannot have data",
@@ -496,7 +629,13 @@ fn pack(members: &[Member]) -> Result<Vec<u8>, TypedError> {
 }
 
 /// Adds `path` (a file, or a folder and what is in it) under the entry name `name`.
-fn add_path(w: &mut Writer, path: &Path, name: &str, top: bool) -> Result<(), TypedError> {
+fn add_path(
+    w: &mut Writer,
+    path: &Path,
+    name: &str,
+    top: bool,
+    reserve: &mut dyn FnMut(usize),
+) -> Result<(), TypedError> {
     let shown = path.to_string_lossy().into_owned();
     let meta = if top {
         std::fs::metadata(path)
@@ -518,9 +657,13 @@ fn add_path(w: &mut Writer, path: &Path, name: &str, top: bool) -> Result<(), Ty
         }
         names.sort();
         for child in names {
-            add_path(w, &path.join(&child), &format!("{name}/{child}"), false)?;
+            let entry = format!("{name}/{child}");
+            // A file this module could not extract again is not put in the archive.
+            safe_parts(&entry).map_err(|why| unsafe_name(&entry, &why))?;
+            add_path(w, &path.join(&child), &entry, false, reserve)?;
         }
     } else if meta.is_file() {
+        reserve((meta.len() as usize).saturating_mul(2));
         let data = std::fs::read(path).map_err(|e| io_error("read", &shown, &e))?;
         w.add(name, &data, false)?;
     } else {
@@ -531,13 +674,18 @@ fn add_path(w: &mut Writer, path: &Path, name: &str, top: bool) -> Result<(), Ty
     Ok(())
 }
 
-fn create(archive: &str, folder: &str, names: &[String]) -> Result<(), TypedError> {
+fn create(
+    archive: &str,
+    folder: &str,
+    names: &[String],
+    reserve: &mut dyn FnMut(usize),
+) -> Result<(), TypedError> {
     let mut w = Writer::new();
     for name in names {
         let parts = safe_parts(name).map_err(|why| unsafe_name(name, &why))?;
         let mut path = Path::new(folder).to_path_buf();
         path.extend(&parts);
-        add_path(&mut w, &path, &parts.join("/"), true)?;
+        add_path(&mut w, &path, &parts.join("/"), true, reserve)?;
     }
     let bytes = w.finish()?;
     std::fs::write(archive, bytes).map_err(|e| io_error("write", archive, &e))
@@ -564,15 +712,19 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     plain(m.register_fn_named("list", ["data"], |data: Bytes| {
         read_directory(&data).map(|e| e.iter().map(entry_of).collect::<Vec<_>>())
     }))?;
-    plain(
-        m.register_fn_named("read", ["data", "name"], |data: Bytes, name: String| {
-            read_entry(&data, &name, DEFAULT_LIMIT).map(Bytes)
-        }),
-    )?;
+    plain(m.register_fn_named(
+        "read",
+        ["data", "name"],
+        |cx: &mut Ctx, data: Bytes, name: String| {
+            read_entry(&data, &name, DEFAULT_LIMIT, &mut |n| cx.reserve_memory(n)).map(Bytes)
+        },
+    ))?;
     plain(m.register_fn_named(
         "read_up_to",
         ["data", "name", "max_bytes"],
-        |data: Bytes, name: String, max: i64| read_entry(&data, &name, limit_arg(max)?).map(Bytes),
+        |cx: &mut Ctx, data: Bytes, name: String, max: i64| {
+            read_entry(&data, &name, limit_arg(max)?, &mut |n| cx.reserve_memory(n)).map(Bytes)
+        },
     ))?;
     plain(
         m.register_fn_named("pack", ["members"], |members: Vec<Member>| {
@@ -593,7 +745,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             ["path", "name"],
             |cx: &mut Ctx, path: String, name: String| {
                 let data = read_file(cx, &path)?;
-                read_entry(&data, &name, DEFAULT_LIMIT).map(Bytes)
+                read_entry(&data, &name, DEFAULT_LIMIT, &mut |n| cx.reserve_memory(n)).map(Bytes)
             },
         ),
     )?;
@@ -605,7 +757,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             |cx: &mut Ctx, path: String, name: String, max: i64| {
                 let limit = limit_arg(max)?;
                 let data = read_file(cx, &path)?;
-                read_entry(&data, &name, limit).map(Bytes)
+                read_entry(&data, &name, limit, &mut |n| cx.reserve_memory(n)).map(Bytes)
             },
         ),
     )?;
@@ -616,7 +768,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             ["path", "folder"],
             |cx: &mut Ctx, path: String, folder: String| {
                 let data = read_file(cx, &path)?;
-                extract(&data, &folder, DEFAULT_LIMIT)
+                extract(&data, &folder, DEFAULT_LIMIT, &mut |n| cx.reserve_memory(n))
             },
         ),
     )?;
@@ -628,7 +780,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             |cx: &mut Ctx, path: String, folder: String, max: i64| {
                 let limit = limit_arg(max)?;
                 let data = read_file(cx, &path)?;
-                extract(&data, &folder, limit)
+                extract(&data, &folder, limit, &mut |n| cx.reserve_memory(n))
             },
         ),
     )?;
@@ -637,7 +789,9 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         m.register_fn_named(
             "create_file",
             ["archive", "folder", "names"],
-            |archive: String, folder: String, names: Vec<String>| create(&archive, &folder, &names),
+            |cx: &mut Ctx, archive: String, folder: String, names: Vec<String>| {
+                create(&archive, &folder, &names, &mut |n| cx.reserve_memory(n))
+            },
         ),
     )?;
     Ok(())
@@ -672,10 +826,16 @@ mod tests {
         assert_eq!(entries[2].method, 8);
         assert!(entries[2].compressed < entries[2].size);
         assert_eq!(entries[0].method, 0);
-        assert_eq!(read_entry(&archive, "a.txt", 100).unwrap(), b"hello");
-        assert_eq!(read_entry(&archive, "dir/b.bin", u64::MAX).unwrap(), big);
-        assert_eq!(read_entry(&archive, "empty", 0).unwrap(), b"");
-        assert!(read_entry(&archive, "nope", 100).is_err());
+        assert_eq!(
+            read_entry(&archive, "a.txt", 100, &mut |_| {}).unwrap(),
+            b"hello"
+        );
+        assert_eq!(
+            read_entry(&archive, "dir/b.bin", u64::MAX, &mut |_| {}).unwrap(),
+            big
+        );
+        assert_eq!(read_entry(&archive, "empty", 0, &mut |_| {}).unwrap(), b"");
+        assert!(read_entry(&archive, "nope", 100, &mut |_| {}).is_err());
         // An archive of nothing.
         assert!(read_directory(&pack(&[]).unwrap()).unwrap().is_empty());
     }
@@ -696,9 +856,12 @@ mod tests {
         let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["hi.txt", "d/", "d/rep.txt"]);
         assert_eq!(entries[2].method, 8);
-        assert_eq!(read_entry(&archive, "hi.txt", 100).unwrap(), b"hi\n");
         assert_eq!(
-            read_entry(&archive, "d/rep.txt", 1000).unwrap(),
+            read_entry(&archive, "hi.txt", 100, &mut |_| {}).unwrap(),
+            b"hi\n"
+        );
+        assert_eq!(
+            read_entry(&archive, "d/rep.txt", 1000, &mut |_| {}).unwrap(),
             b"abc".repeat(40)
         );
     }
@@ -715,8 +878,13 @@ mod tests {
     fn names_are_checked() {
         let parts = |n: &str| safe_parts(n);
         assert_eq!(parts("a/b.txt").unwrap(), ["a", "b.txt"]);
-        assert_eq!(parts("./a//b/").unwrap(), ["a", "b"]);
-        assert_eq!(parts("a\\b").unwrap(), ["a", "b"]);
+        assert_eq!(parts("a/b/").unwrap(), ["a", "b"]);
+        assert_eq!(
+            parts("..a/b..c/.hidden").unwrap(),
+            ["..a", "b..c", ".hidden"]
+        );
+        assert_eq!(parts("café/ü.txt").unwrap(), ["café", "ü.txt"]);
+        // Every part must be one plain name on every system, so this answers the same on all.
         for bad in [
             "",
             "/",
@@ -725,17 +893,100 @@ mod tests {
             "../x",
             "a/../../x",
             "a/..",
+            "./a",
+            "a/./b",
+            "a//b",
+            "a//",
+            "./",
             "\\x",
+            "a\\b",
+            "a\\..\\..\\x",
+            "\\\\server\\share",
             "C:/x",
             "c:\\x",
+            "a/C:/evil",
+            "a/C:x",
+            "a/b:stream",
+            "a/b.txt:hidden",
             "a\0b",
-            "./",
-            "\\\\server\\share",
+            "a/b\n",
+            "a/b.",
+            "a/b ",
+            "a./b",
+            "CON",
+            "a/nul.txt",
+            "a/COM1",
+            "a/lpt9.log",
         ] {
             assert!(parts(bad).is_err(), "{bad:?}");
         }
+        assert!(parts("COM0").is_ok() && parts("console").is_ok());
         assert!(pack(&[member("../x", b"1")]).is_err());
         assert!(pack(&[member("d/", b"data")]).is_err());
+    }
+
+    #[test]
+    fn names_without_the_utf8_flag_are_utf8_if_they_are_and_cp437_if_not() {
+        assert_eq!(entry_name(b"plain.txt", 0), "plain.txt");
+        assert_eq!(entry_name("caf\u{e9}".as_bytes(), 0), "caf\u{e9}");
+        assert_eq!(entry_name(b"caf\x82", 0), "caf\u{e9}");
+        assert_eq!(
+            entry_name(b"\x80\xe1\xf8\xff", 0),
+            "\u{c7}\u{df}\u{b0}\u{a0}"
+        );
+        // With the flag, bytes that are not UTF-8 are replaced.
+        assert_eq!(entry_name(b"a\x82", 0x0800), "a\u{fffd}");
+    }
+
+    /// An archive of one entry whose central directory is repeated `copies` times.
+    fn with_copies(archive: &[u8], copies: usize) -> Vec<u8> {
+        let end = archive.len() - 22;
+        let dir_at = le32(archive, end + 16).unwrap() as usize;
+        let one = &archive[dir_at..end];
+        let mut out = archive[..dir_at].to_vec();
+        for _ in 0..copies {
+            out.extend_from_slice(one);
+        }
+        let mut record = archive[end..].to_vec();
+        record[8..10].copy_from_slice(&(copies as u16).to_le_bytes());
+        record[10..12].copy_from_slice(&(copies as u16).to_le_bytes());
+        record[12..16].copy_from_slice(&((one.len() * copies) as u32).to_le_bytes());
+        out.extend_from_slice(&record);
+        out
+    }
+
+    #[test]
+    fn entries_that_share_data_are_refused_at_once() {
+        // 3000 entries pointing at one stream of a million zeros: inflating each would take
+        // a time that grows with the square of the archive.
+        let one = pack(&[member("z", &vec![0u8; 1_000_000])]).unwrap();
+        let many = with_copies(&one, 3000);
+        let start = std::time::Instant::now();
+        let err = read_directory(&many).err().expect("refused");
+        assert!(format!("{err:?}").contains("overlap"), "{err:?}");
+        assert!(start.elapsed().as_secs() < 2);
+        // Two copies are as bad, and one is fine.
+        assert!(read_directory(&with_copies(&one, 2)).is_err());
+        assert_eq!(read_directory(&with_copies(&one, 1)).unwrap().len(), 1);
+        // Entries that follow each other are fine.
+        let two = pack(&[member("a", b"aaaa"), member("b", b"bbbb")]).unwrap();
+        assert_eq!(read_directory(&two).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_local_header_that_disagrees_with_the_directory_is_refused() {
+        let archive = pack(&[member("name", b"data")]).unwrap();
+        // The name in the local header (at 30).
+        let mut other = archive.clone();
+        other[30] ^= 1;
+        let err = read_directory(&other).err().expect("refused");
+        assert!(format!("{err:?}").contains("names another file"), "{err:?}");
+        // The size, the CRC and the flags in the local header.
+        for at in [14, 18, 22, 6] {
+            let mut bad = archive.clone();
+            bad[at] ^= 1;
+            assert!(read_directory(&bad).is_err(), "byte {at}");
+        }
     }
 
     #[test]
@@ -744,7 +995,7 @@ mod tests {
         // Flip a byte in the compressed data (after the 30 + 1 byte local header).
         let mut bad = archive.clone();
         bad[35] ^= 0x55;
-        assert!(read_entry(&bad, "f", u64::MAX).is_err());
+        assert!(read_entry(&bad, "f", u64::MAX, &mut |_| {}).is_err());
         // Cut short: no end record.
         assert!(read_directory(&archive[..archive.len() - 5]).is_err());
         assert!(read_directory(b"").is_err());
@@ -753,7 +1004,7 @@ mod tests {
         let mut crc = archive.clone();
         let at = crc.len() - 22 - 46 - 1 + 16;
         crc[at] ^= 1;
-        assert!(read_entry(&crc, "f", u64::MAX).is_err());
+        assert!(read_entry(&crc, "f", u64::MAX, &mut |_| {}).is_err());
     }
 
     #[test]
@@ -761,18 +1012,20 @@ mod tests {
         let archive = pack(&[member("z", &vec![0u8; 5_000_000])]).unwrap();
         assert!(archive.len() < 20_000);
         assert!(matches!(
-            read_entry(&archive, "z", 1000).map_err(|e| format!("{e:?}")),
+            read_entry(&archive, "z", 1000, &mut |_| {}).map_err(|e| format!("{e:?}")),
             Err(m) if m.contains("TooLarge")
         ));
         assert_eq!(
-            read_entry(&archive, "z", 5_000_000).unwrap().len(),
+            read_entry(&archive, "z", 5_000_000, &mut |_| {})
+                .unwrap()
+                .len(),
             5_000_000
         );
         // An entry that lies about its size (the declared size is patched down) is stopped.
         let mut lying = archive.clone();
         let central = lying.len() - 22 - 46 - 1;
         lying[central + 24..central + 28].copy_from_slice(&100u32.to_le_bytes());
-        assert!(read_entry(&lying, "z", u64::MAX).is_err());
+        assert!(read_entry(&lying, "z", u64::MAX, &mut |_| {}).is_err());
     }
 
     /// A folder of this test's own under the system's temporary folder.
@@ -796,7 +1049,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("target.txt"), out.join("file")).unwrap();
         for name in ["dir/evil.txt", "file"] {
             let archive = pack(&[member(name, b"overwritten")]).unwrap();
-            let err = extract(&archive, out.to_str().unwrap(), u64::MAX).unwrap_err();
+            let err = extract(&archive, out.to_str().unwrap(), u64::MAX, &mut |_| {}).unwrap_err();
             assert!(format!("{err:?}").contains("Unsafe"), "{name}: {err:?}");
         }
         assert!(!outside.join("evil.txt").exists());
@@ -811,12 +1064,16 @@ mod tests {
     fn a_bad_name_late_in_the_archive_writes_nothing_at_all() {
         let base = scratch("late");
         let out = base.join("out");
-        // `pack` refuses such names, so the archive is made by patching a good one: the last
-        // `b.txt` is the name in the central directory, which is the one that counts.
+        // `pack` refuses such names, so the archive is made by patching a good one, in the local
+        // header and in the central directory.
         let mut archive = pack(&[member("a.txt", b"first"), member("b.txt", b"second")]).unwrap();
-        let at = archive.windows(5).rposition(|w| w == b"b.txt").unwrap();
-        archive[at..at + 5].copy_from_slice(b"/b.tx");
-        let err = extract(&archive, out.to_str().unwrap(), u64::MAX).unwrap_err();
+        for at in [
+            archive.windows(5).position(|w| w == b"b.txt").unwrap(),
+            archive.windows(5).rposition(|w| w == b"b.txt").unwrap(),
+        ] {
+            archive[at..at + 5].copy_from_slice(b"/b.tx");
+        }
+        let err = extract(&archive, out.to_str().unwrap(), u64::MAX, &mut |_| {}).unwrap_err();
         assert!(format!("{err:?}").contains("Unsafe"), "{err:?}");
         assert!(!out.exists() && !out.join("a.txt").exists());
         std::fs::remove_dir_all(&base).unwrap();
@@ -834,6 +1091,7 @@ mod tests {
             archive.to_str().unwrap(),
             src.to_str().unwrap(),
             &["d".into(), "top.txt".into()],
+            &mut |_| {},
         )
         .unwrap();
         let data = std::fs::read(&archive).unwrap();
@@ -844,7 +1102,7 @@ mod tests {
             .collect();
         assert_eq!(names, ["d/", "d/e/", "d/e/f.txt", "top.txt"]);
         let out = base.join("out");
-        extract(&data, out.to_str().unwrap(), u64::MAX).unwrap();
+        extract(&data, out.to_str().unwrap(), u64::MAX, &mut |_| {}).unwrap();
         assert_eq!(
             std::fs::read_to_string(out.join("d/e/f.txt")).unwrap(),
             "deep"
