@@ -273,23 +273,17 @@ impl Cloner {
                             work.extend(o.snapshot());
                         }
                     }
-                    Value::List(l) => {
-                        if seen_other.insert(Rc::as_ptr(l) as usize) {
-                            work.extend(l.snapshot());
+                    Value::List(l) if seen_other.insert(Rc::as_ptr(l) as usize) => {
+                        work.extend(l.snapshot());
+                    }
+                    Value::Map(m) if seen_other.insert(Rc::as_ptr(m) as usize) => {
+                        for (k, v) in m.snapshot() {
+                            work.push(k);
+                            work.push(v);
                         }
                     }
-                    Value::Map(m) => {
-                        if seen_other.insert(Rc::as_ptr(m) as usize) {
-                            for (k, v) in m.snapshot() {
-                                work.push(k);
-                                work.push(v);
-                            }
-                        }
-                    }
-                    Value::Set(s) => {
-                        if seen_other.insert(Rc::as_ptr(s) as usize) {
-                            work.extend(s.snapshot());
-                        }
+                    Value::Set(s) if seen_other.insert(Rc::as_ptr(s) as usize) => {
+                        work.extend(s.snapshot());
                     }
                     _ => {}
                 }
