@@ -8,6 +8,92 @@ key for each crate:
 native = { path = "native/" }
 ```
 
+## Writing a binding crate
+
+A binding is an ordinary Rust crate that depends on `colibri-runtime`. It marks the Rust functions
+and types it offers with `#[colibri::export]` and gathers them in one `#[colibri::module]`
+function at the crate root. (The same attributes expose Rust to a program that [embeds
+Colibri](embedding.md#exporting-rust-types) itself; this page is about the package side.)
+
+```toml
+[package]
+name = "native"
+edition = "2024"
+
+[dependencies]
+colibri-runtime = "0.1"
+```
+
+```rust
+use colibri_runtime as colibri;
+
+/// How many characters the text has. (A real binding would call a crate here.)
+#[colibri::export]
+pub fn display_width(text: &str) -> i64 {
+    text.chars().count() as i64
+}
+
+/// Text padded on the right; wider text is an error, which the script sees as an `err`.
+#[colibri::export]
+pub fn pad(text: &str, width: i64) -> Result<String, String> {
+    let have = text.chars().count() as i64;
+    if have > width {
+        return Err(format!("`{text}` is wider than {width}"));
+    }
+    Ok(format!("{text}{}", " ".repeat((width - have) as usize)))
+}
+
+/// A class: the script holds a reference, and the Rust value stays on the Rust side.
+#[colibri::export]
+pub struct Table {
+    rows: Vec<String>,
+}
+
+#[colibri::export]
+impl Table {
+    pub fn new() -> Table {
+        Table { rows: Vec::new() }
+    }
+
+    pub fn add(&mut self, row: String) -> i64 {
+        self.rows.push(row);
+        self.rows.len() as i64
+    }
+}
+
+#[colibri::module]
+fn native(m: &mut colibri::Module<'_>) -> Result<(), colibri::Error> {
+    m.add_class::<Table>()?;
+    m.add_fn(display_width::export)?;
+    m.add_fn(pad::export)?;
+    Ok(())
+}
+
+fn main() {}
+```
+
+The package names the crate under `[rust-dependencies]` (`native = { path = "native/" }` as above);
+the key is what `import` uses, and `colibri bindings` writes its interface to `native.cbi`. Then
+the script uses it like any module:
+
+```text
+import native
+
+fn main() {
+    let t = native.Table.new()
+    t.add("first")
+    print(native.display_width("héllo")) // 5
+    print(native.pad("ab", 4) or "too wide")
+}
+```
+
+Parameters and results are the types that cross into Colibri: numbers, `bool`, `String` and `&str`,
+`Vec<T>` (a list), `Option<T>`, `Result<T, E>` for any `E` that can be displayed (an `err` in
+Colibri), tuples, and exported types. A function that panics gives the script a panic that names it,
+and the program goes on. A struct marked `#[colibri::export(value)]` crosses by value and becomes a
+Colibri `struct`. [`examples/bindings`](../examples/bindings) is a complete package, with a Rust
+crate wrapping two others.
+
 Such a package needs a project runner: the `colibri` you installed plus your binding crates,
 built by cargo once and kept in a cache. You do not call the runner yourself.
 

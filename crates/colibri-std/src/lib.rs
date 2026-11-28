@@ -103,6 +103,11 @@ pub const MODULES: &[&str] = WEB_MODULES;
 #[doc = include_str!("../../../guide/embedding.md")]
 pub struct GuideEmbedding;
 
+/// The same for the Rust sample of `guide/rust-bindings.md`.
+#[cfg(doctest)]
+#[doc = include_str!("../../../guide/rust-bindings.md")]
+pub struct GuideRustBindings;
+
 /// The text of the `vec` module (`import vec`): Colibri source, not a host module.
 const VEC: &str = include_str!("colibri/vec.colibri");
 
