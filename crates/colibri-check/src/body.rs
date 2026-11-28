@@ -192,6 +192,9 @@ pub(crate) struct FnCtx<'c, 'a> {
     pub done: Vec<DoneClosure>,
     /// How many errors the checker had when this body started.
     errors_at_start: usize,
+    /// The span of the `=> expression` body being checked: an `if` without `else` there keeps
+    /// the type of the body, which is `()` when the return type is not declared.
+    pub arrow_body: Option<Span>,
     /// Bounds to decide once the body's types are known.
     pub obligations: Vec<Obligation>,
     /// Calls of generic functions, whose type arguments must all be known by the end.
@@ -294,6 +297,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
     pub fn new(ck: &'c mut Checker<'a>, name: String, ret: Option<(Ty, Option<Span>)>) -> Self {
         FnCtx {
             errors_at_start: ck.error_count(),
+            arrow_body: None,
             ck,
             infer: InferCtx::new(),
             name,
@@ -918,6 +922,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
                 }
             }
             Some(BodySrc::Expr(e)) => {
+                self.arrow_body = Some(e.span);
                 let value = self.check_expr(e, Some(ret));
                 let reason = ret_span.map(|s| (s, "the return type is declared here".to_string()));
                 self.expect(&value, ret, reason);

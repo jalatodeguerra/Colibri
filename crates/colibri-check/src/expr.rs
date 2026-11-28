@@ -823,7 +823,18 @@ impl FnCtx<'_, '_> {
         };
         // Used as a value, an `if` without `else` is only fine when its block has no value of
         // its own: look at the tail to tell (the block is checked once, as a value).
-        let value_use = else_.is_none() && matches!(mode, BlockMode::Value(_));
+        // Where `()` is wanted (or the type is not known yet, as for the body of a function
+        // or closure without a declared return type) the value is dropped as before.
+        let value_use = else_.is_none()
+            && match mode {
+                BlockMode::Value(None) => true,
+                BlockMode::Value(Some(t)) => match self.infer.shallow(t) {
+                    Ty::Unit => false,
+                    Ty::Infer(_) => self.arrow_body != Some(span),
+                    _ => true,
+                },
+                BlockMode::Stmts => false,
+            };
         let then_block = self.check_block(
             then,
             if value_use {
