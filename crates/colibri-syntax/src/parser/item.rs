@@ -103,7 +103,10 @@ impl Parser<'_> {
         let attrs = self.parse_attrs()?;
         let public = self.eat(&TokenKind::Pub);
         let has_prefix = public || !attrs.is_empty();
+        // After `pub` or attributes a `fn` is a declaration whatever follows it, so that
+        // `pub fn go()` says the name is reserved instead of "expected an item".
         let item_start = self.starts_item()
+            || (has_prefix && self.at(&TokenKind::Fn))
             || matches!(
                 self.kind(),
                 TokenKind::Const | TokenKind::Let | TokenKind::Var

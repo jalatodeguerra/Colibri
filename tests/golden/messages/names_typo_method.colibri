@@ -1,0 +1,4 @@
+fn main() {
+    let xs = [1]
+    xs.psuh(2)  // error: `List[int]` has no method `psuh` // help: did you mean `push`?
+}

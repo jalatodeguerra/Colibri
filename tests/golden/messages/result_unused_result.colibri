@@ -1,0 +1,4 @@
+fn parse() -> Result[int] => ok(1)
+fn main() {
+    parse()  // warning: unused `Result`; handle it with `?`, `or`, `match`, or `let _ = ...` // help: an ignored `Result` hides a failure: propagate it with `?`, give a fallback with `or`, or write `let _ = ...` to ignore it on purpose
+}

@@ -1,0 +1,5 @@
+fn main() {
+    let mut i = 0
+    i++  // error: expected an expression, found `+` // help: there is no `++`: write `x += 1` to change a variable by one
+    print(i)
+}

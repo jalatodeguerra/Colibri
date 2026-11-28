@@ -1,0 +1,7 @@
+fn main() {
+    let total = 0
+    for i in 0..3 {
+        total += i  // error: cannot assign to the variable `total`, which is not mutable // help: declare it with `let mut total = ...` to allow changing it
+    }
+    print(total)
+}

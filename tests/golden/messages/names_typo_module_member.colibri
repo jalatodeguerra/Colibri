@@ -1,0 +1,4 @@
+import math
+fn main() {
+    print(math.sqroot(4.0))  // error: the module `std.math` has no `sqroot` // help: did you mean `math.sqrt`?
+}

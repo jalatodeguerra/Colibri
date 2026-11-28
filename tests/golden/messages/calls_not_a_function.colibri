@@ -1,0 +1,4 @@
+fn main() {
+    let n = 3
+    print(n(4))  // error: `n` is an `int`, not a function // help: only functions and closures can be called
+}

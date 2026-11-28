@@ -1,0 +1,10 @@
+struct V {
+    n: int
+}
+class Box2 {
+    n: int
+}
+fn main() {
+    let xs = [Box2 { n: 1 }]
+    xs.sort()  // error: `sort` needs values that can be ordered with `<`, but `Box2` cannot // help: `Box2` is a class, which has no derived order; implement `Ord`: `impl Ord for Box2 { fn cmp(self, other: Box2) -> int { ... } }`, or compare one of its fields
+}

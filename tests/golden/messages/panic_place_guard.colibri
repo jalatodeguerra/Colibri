@@ -1,0 +1,9 @@
+fn main() {
+    let xs = [1, 2, 3]
+    for mut x in xs {
+        x += 1
+        xs.push(x)
+    }
+    print(xs)
+}
+// panic: `xs` modified while an element is being updated; collect the changes in a separate list and apply them afterwards

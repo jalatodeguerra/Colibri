@@ -273,7 +273,9 @@ fn wrapper_hint(expected: &str, found: &str) -> Option<String> {
             "text is not a number; to read a number out of text use `import str` and `str.parse_int(s)` or `str.parse_float(s)` (both give a `Result`)".to_string(),
         );
     }
-    if expected == "str" && (number(found) || matches!(found, "{integer}" | "{float}" | "bool" | "char")) {
+    if expected == "str"
+        && (number(found) || matches!(found, "{integer}" | "{float}" | "bool" | "char"))
+    {
         return Some(
             "values are not converted to text implicitly; interpolate it in a string, like `\"{x}\"`".to_string(),
         );

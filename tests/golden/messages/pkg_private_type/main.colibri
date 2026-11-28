@@ -1,0 +1,6 @@
+import lib.shapes
+
+fn main() {
+    let s: shapes.Hidden = shapes.make()  // error: `shapes.Hidden` is private to the package `lib` // help: mark `Hidden` with `pub` in `lib.shapes` to export it from the package
+    print(s)
+}

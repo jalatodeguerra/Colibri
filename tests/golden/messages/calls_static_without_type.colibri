@@ -1,0 +1,9 @@
+struct Counter {
+    n: int
+}
+impl Counter {
+    fn get(self) -> int => self.n
+}
+fn main() {
+    print(Counter.get())  // error: `get` is a method of `Counter`, so it needs a value to act on // help: call it on a value: `value.get(...)`
+}

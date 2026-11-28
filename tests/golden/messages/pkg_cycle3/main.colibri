@@ -1,0 +1,5 @@
+import a.x
+
+fn main() {
+    x.run()
+}

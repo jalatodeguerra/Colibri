@@ -1,0 +1,4 @@
+fn main() {
+    let x: int = 1.5  // error: expected `int`, found `{float}` // help: a float literal never becomes an integer; write an integer literal, or convert a float value with `int(x)`
+    print(x)
+}

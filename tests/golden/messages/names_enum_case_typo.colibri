@@ -1,0 +1,8 @@
+enum Light {
+    Red
+    Green
+}
+fn main() {
+    let l = Light.Gren  // error: `Light` has no function or variant `Gren` // help: did you mean `Green`?
+    print(l)
+}

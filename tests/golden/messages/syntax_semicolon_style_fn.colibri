@@ -1,0 +1,9 @@
+fn add(
+    a,  // error: parameter `a` needs a type // help: function signatures are always annotated: `a: Type`
+    b: int
+) {
+    return a + b
+}
+fn main() {
+    print(add(1, 2))
+}

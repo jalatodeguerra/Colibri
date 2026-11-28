@@ -1,0 +1,8 @@
+fn main() {
+    let n = 3
+    let s = match n {
+        1 => "one"
+        _ => 2  // error: the arms of this `match` give different types: `str` and `{integer}` // help: every arm of a `match` used as a value must have the same type
+    }
+    print(s)
+}

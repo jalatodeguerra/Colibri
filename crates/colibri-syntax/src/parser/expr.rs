@@ -667,7 +667,11 @@ impl Parser<'_> {
             TokenKind::Plus | TokenKind::Minus
                 if self.toks[self.pos.saturating_sub(1)].kind == *self.kind() =>
             {
-                let op = if *self.kind() == TokenKind::Plus { "+" } else { "-" };
+                let op = if *self.kind() == TokenKind::Plus {
+                    "+"
+                } else {
+                    "-"
+                };
                 diag = diag.with_hint(format!(
                     "there is no `{op}{op}`: write `x {op}= 1` to change a variable by one"
                 ));

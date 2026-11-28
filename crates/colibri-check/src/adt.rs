@@ -186,8 +186,19 @@ impl FnCtx<'_, '_> {
                         .with_label(base_span, format!("this is `{shown}`"));
                 if matches!(
                     name.name.as_str(),
-                    "len" | "is_empty" | "keys" | "values" | "first" | "last" | "chars"
-                        | "trim" | "to_upper" | "to_lower" | "clone" | "is_some" | "is_none"
+                    "len"
+                        | "is_empty"
+                        | "keys"
+                        | "values"
+                        | "first"
+                        | "last"
+                        | "chars"
+                        | "trim"
+                        | "to_upper"
+                        | "to_lower"
+                        | "clone"
+                        | "is_some"
+                        | "is_none"
                 ) {
                     diag = diag.with_hint(format!(
                         "`{0}` is a method, not a field: call it with parentheses, `x.{0}()`",

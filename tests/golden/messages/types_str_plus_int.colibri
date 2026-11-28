@@ -1,0 +1,4 @@
+fn main() {
+    let n = 5
+    print("n=" + n)  // error: cannot apply `+` to `str` and `int` // help: `+` joins two strings only; to put a value in a string, interpolate it: `"n = {n}"`
+}

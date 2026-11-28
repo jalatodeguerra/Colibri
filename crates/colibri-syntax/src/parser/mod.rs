@@ -489,7 +489,10 @@ impl<'a> Parser<'a> {
             let what = format!("`,` or `{text}`");
             let message = format!("expected {what}, found {}", self.describe());
             let mut diag = Diagnostic::error(message, self.found_span());
-            if matches!(self.kind(), TokenKind::RBrace | TokenKind::Eof | TokenKind::Semi) {
+            if matches!(
+                self.kind(),
+                TokenKind::RBrace | TokenKind::Eof | TokenKind::Semi
+            ) {
                 let opener = match text {
                     ")" => "(",
                     "]" => "[",
@@ -497,7 +500,9 @@ impl<'a> Parser<'a> {
                 };
                 diag = diag
                     .with_label(open, format!("this `{opener}` is not closed"))
-                    .with_hint(format!("add the missing `{text}`, or a `,` if more items follow"));
+                    .with_hint(format!(
+                        "add the missing `{text}`, or a `,` if more items follow"
+                    ));
             }
             return self.fail(diag);
         }

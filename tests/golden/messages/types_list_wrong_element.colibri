@@ -1,0 +1,4 @@
+fn main() {
+    let xs: List[int] = [1, "two", 3]  // error: expected `int`, found `str` // help: text is not a number; to read a number out of text use `import str` and `str.parse_int(s)` or `str.parse_float(s)` (both give a `Result`)
+    print(xs)
+}

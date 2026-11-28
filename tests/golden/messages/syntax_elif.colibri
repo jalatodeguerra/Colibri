@@ -1,0 +1,8 @@
+fn main() {
+    let n = 1
+    if n == 1 {
+        print("a")
+    } elif n == 2 {  // error: expected the end of the statement, found identifier `n` // help: there is no `elif`: write `else if cond { ... }`
+        print("b")
+    }
+}

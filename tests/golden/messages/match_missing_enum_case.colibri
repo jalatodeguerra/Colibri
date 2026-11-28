@@ -1,0 +1,14 @@
+enum Light {
+    Red
+    Yellow
+    Green
+}
+fn name(l: Light) -> str {
+    return match l {  // error: non-exhaustive `match`: missing case: Yellow // help: add an arm for the missing case, or a `_ =>` arm to cover the rest
+        Red => "stop"
+        Green => "go"
+    }
+}
+fn main() {
+    print(name(.Red))
+}

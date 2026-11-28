@@ -1,0 +1,7 @@
+fn inc(n: int) -> int {
+    n += 1  // error: cannot assign to the parameter `n` // help: declare the parameter as `mut n` to change your own copy of it (`fn f(mut n: T)`), or copy it first: `let mut n2 = n`
+    return n
+}
+fn main() {
+    print(inc(1))
+}

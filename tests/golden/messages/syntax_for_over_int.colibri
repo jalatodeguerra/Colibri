@@ -1,0 +1,5 @@
+fn main() {
+    for i in 10 {  // error: cannot loop over a value of type `int` // help: to repeat something N times, loop over a range: `for i in 0..10 { ... }`
+        print(i)
+    }
+}

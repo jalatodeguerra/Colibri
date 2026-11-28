@@ -111,4 +111,16 @@ mod tests {
         assert_eq!(closest("zzzzz", names), None);
         assert_eq!(closest("scare", names), Some("scale"));
     }
+
+    #[test]
+    fn articles_and_foreign_hints() {
+        assert_eq!(a_type("int"), "an `int`");
+        assert_eq!(a_type("str"), "a `str`");
+        assert_eq!(a_type("u8"), "a `u8`");
+        assert_eq!(a_type("i32"), "an `i32`");
+        assert!(foreign_method_hint("length", "str").is_some_and(|h| h.contains("len()")));
+        assert!(foreign_method_hint("to_uppercase", "int").is_none());
+        assert!(foreign_name_hint("null").is_some_and(|h| h.contains("`T?`")));
+        assert!(foreign_name_hint("count").is_none());
+    }
 }

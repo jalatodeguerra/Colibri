@@ -1,0 +1,4 @@
+import strr  // error: no module `strr` // help: did you mean the standard library module `str`?
+fn main() {
+    print(1)
+}

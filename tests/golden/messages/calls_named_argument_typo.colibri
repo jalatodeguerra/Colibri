@@ -1,0 +1,4 @@
+fn box(width: int, height: int) -> int => width * height
+fn main() {
+    print(box(width: 1, hieght: 2))  // error: `box` has no parameter named `hieght` // help: its parameters are: width, height
+}

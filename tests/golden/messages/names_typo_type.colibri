@@ -1,0 +1,4 @@
+fn main() {
+    let s: Strng = "a"  // error: unknown type `Strng`
+    print(s)
+}

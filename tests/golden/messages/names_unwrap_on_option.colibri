@@ -1,0 +1,4 @@
+fn main() {
+    let o: int? = none
+    print(o.unwrap())  // error: `int?` has no method `unwrap` // help: there is no `unwrap`: use `x or default` for a fallback, `if let some(v) = x` to open it, or `x.expect("message")` to stop the program when it is `none`
+}
