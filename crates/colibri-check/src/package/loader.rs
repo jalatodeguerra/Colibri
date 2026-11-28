@@ -1451,16 +1451,7 @@ impl<'a> Loader<'a> {
                 .push(Diagnostic::error(message, span).with_hint(*hint));
             return;
         }
-        let available: Vec<&str> = self
-            .host_modules
-            .iter()
-            .filter_map(|m| m.strip_prefix(crate::host::STD_PREFIX))
-            .chain(
-                self.std_sources
-                    .iter()
-                    .filter_map(|(m, _)| m.strip_prefix(crate::host::STD_PREFIX)),
-            )
-            .collect();
+        let available = self.std_module_names();
         if names[0] == "std" {
             let near = match names {
                 ["std", name] => crate::suggest::closest(name, available.iter().copied()),
@@ -1534,6 +1525,19 @@ impl<'a> Loader<'a> {
         self.diags.push(diag.with_hint(hint));
     }
 
+    /// The names of the standard library modules (`math`): the host's and the embedded ones.
+    fn std_module_names(&self) -> Vec<&str> {
+        self.host_modules
+            .iter()
+            .filter_map(|m| m.strip_prefix(crate::host::STD_PREFIX))
+            .chain(
+                self.std_sources
+                    .iter()
+                    .filter_map(|(m, _)| m.strip_prefix(crate::host::STD_PREFIX)),
+            )
+            .collect()
+    }
+
     /// Orders the modules, finds cycles between packages and assembles the result.
     fn finish(mut self, entry: usize) -> Loaded {
         // Post-order of the import graph from the entry: imports first.
@@ -1603,6 +1607,11 @@ impl<'a> Loader<'a> {
         }
         let mut files = Vec::with_capacity(n);
         let mut metas = Vec::with_capacity(n);
+        let std_modules: Vec<String> = self
+            .std_module_names()
+            .into_iter()
+            .map(String::from)
+            .collect();
         for &old in &order {
             let Some(disc) = self.discs[old].take() else {
                 continue;
@@ -1628,6 +1637,7 @@ impl<'a> Loader<'a> {
                 std: disc.std,
                 imports,
                 excluded: disc.excluded,
+                std_modules: std_modules.clone(),
             });
             files.push(disc.file);
         }

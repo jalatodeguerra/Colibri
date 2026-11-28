@@ -264,7 +264,7 @@ fn wrapper_hint(expected: &str, found: &str) -> Option<String> {
         && (inner == expected || inner.split_once(',').is_some_and(|(t, _)| t == expected))
     {
         return Some(
-            "the call can fail: pass the error up with `?` (in a function that returns a `Result`), give a default with `or`, or handle it with `match`".to_string(),
+            "this value can be an error: pass it up with `?` (in a function that returns a `Result`), give a default with `or`, or handle it with `match`".to_string(),
         );
     }
     let number = |t: &str| numeric_name(t) && !t.starts_with('{');
@@ -1797,10 +1797,6 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             self.ck.report(diag);
             return;
         }
-        if let Some(hint) = crate::suggest::foreign_name_hint(name) {
-            self.ck.report(diag.with_hint(hint));
-            return;
-        }
         if self.ck.is_std_module_name(name) {
             self.ck.report(diag.with_hint(format!(
                 "`{name}` is a module of the standard library; add `import {name}` at the top of the file"
@@ -1820,6 +1816,8 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             ));
         } else if let Some(s) = self.suggestion(name) {
             diag = diag.with_hint(format!("did you mean `{s}`?"));
+        } else if let Some(hint) = crate::suggest::foreign_name_hint(name) {
+            diag = diag.with_hint(hint);
         }
         self.ck.report(diag);
     }

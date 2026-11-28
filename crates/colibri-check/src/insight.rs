@@ -663,6 +663,7 @@ mod tests {
             std: false,
             imports: HashMap::new(),
             excluded: Vec::new(),
+            std_modules: Vec::new(),
         };
         let packages = [PackageNode {
             name: String::new(),

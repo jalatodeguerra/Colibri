@@ -101,9 +101,12 @@ impl Parser<'_> {
                 format!("`{text}` is a reserved word and cannot be used as a name"),
                 word_span,
             )
-            .with_hint(format!(
-                "`{text}` is part of `Option` and `Result`, where it is written `{text}(value)`; pick another name, such as `{text}_value`"
-            ));
+            .with_hint(match text {
+                "some" => "`some` belongs to `Option`, where it is written `some(value)`; pick another name, such as `some_value`".to_string(),
+                _ => format!(
+                    "`{text}` belongs to `Result`, where it is written `{text}(value)`; pick another name, such as `{text}_value`"
+                ),
+            });
             return self.fail(diag);
         }
         self.bump();

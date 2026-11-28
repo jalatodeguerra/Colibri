@@ -4,7 +4,7 @@ fn main() {
         _ => print("b")
     }
     match "x" {
-        1 => print("a") // error: this pattern is a `{integer}`, but the value is a `str`
+        1 => print("a") // error: this pattern is an `int`, but the value is a `str`
         _ => print("b")
     }
 }

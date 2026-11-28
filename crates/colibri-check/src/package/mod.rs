@@ -84,6 +84,9 @@ pub struct ModuleMeta {
     pub imports: HashMap<NodeId, ImportTarget>,
     /// The top-level names a false `@when` left out of the module, for "left out here" hints.
     pub excluded: Vec<Excluded>,
+    /// The names of the standard library modules (`math`), for the hint that a name is a
+    /// module that is not imported. Empty where the loader did not run.
+    pub std_modules: Vec<String>,
 }
 
 /// A folder of modules: the unit of visibility.

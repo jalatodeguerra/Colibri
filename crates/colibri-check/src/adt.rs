@@ -184,22 +184,7 @@ impl FnCtx<'_, '_> {
                 let mut diag =
                     Diagnostic::error(format!("`{shown}` has no field `{}`", name.name), name.span)
                         .with_label(base_span, format!("this is `{shown}`"));
-                if matches!(
-                    name.name.as_str(),
-                    "len"
-                        | "is_empty"
-                        | "keys"
-                        | "values"
-                        | "first"
-                        | "last"
-                        | "chars"
-                        | "trim"
-                        | "to_upper"
-                        | "to_lower"
-                        | "clone"
-                        | "is_some"
-                        | "is_none"
-                ) {
+                if crate::suggest::has_plain_method(&shown, &name.name) {
                     diag = diag.with_hint(format!(
                         "`{0}` is a method, not a field: call it with parentheses, `x.{0}()`",
                         name.name

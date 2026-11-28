@@ -5,16 +5,26 @@
 use std::path::PathBuf;
 use std::process::Output;
 
+/// A package folder that is removed when the test ends.
+struct Package(PathBuf);
+
+impl Drop for Package {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A fresh package folder (named for the test) holding `colibri.toml` and `main.colibri`.
-fn package(test: &str, manifest: &str, main: &str) -> PathBuf {
+fn package(test: &str, manifest: &str, main: &str) -> Package {
     let dir = std::env::temp_dir().join(format!("colibri-messages-{}-{test}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     std::fs::write(dir.join("colibri.toml"), manifest).expect("manifest");
     std::fs::write(dir.join("main.colibri"), main).expect("main");
-    dir
+    Package(dir)
 }
 
-fn run_in(dir: &std::path::Path) -> (Output, String) {
+fn run_in(dir: &Package) -> (Output, String) {
+    let dir = &dir.0;
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_colibri"))
         .arg("run")
         .current_dir(dir)
@@ -61,6 +71,16 @@ fn manifest_table_typo_suggests_the_table() {
         "[package]\nname = \"demo\"\n[dependancies]\n",
         "unknown table `[dependancies]`",
         "did you mean `[dependencies]`?",
+    );
+}
+
+#[test]
+fn manifest_dev_dependencies_table_says_there_are_none() {
+    bad_manifest(
+        "dev_deps",
+        "[package]\nname = \"demo\"\n[dev-dependencies]\n",
+        "unknown table `[dev-dependencies]`",
+        "there are no dev dependencies: tests use the packages in `[dependencies]`",
     );
 }
 

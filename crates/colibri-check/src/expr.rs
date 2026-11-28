@@ -821,7 +821,29 @@ impl FnCtx<'_, '_> {
         } else {
             BlockMode::Stmts
         };
-        let then_block = self.check_block(then, then_mode);
+        // Used as a value, an `if` without `else` is only fine when its block has no value of
+        // its own: look at the tail to tell (the block is checked once, as a value).
+        let value_use = else_.is_none() && matches!(mode, BlockMode::Value(_));
+        let then_block = self.check_block(
+            then,
+            if value_use {
+                BlockMode::Value(None)
+            } else {
+                then_mode
+            },
+        );
+        if value_use {
+            let ty = self.infer.shallow(&then_block.ty);
+            if !matches!(ty, Ty::Unit | Ty::Never | Ty::Error) {
+                let shown = self.show_defaulted(&ty);
+                self.ck.report(
+                    Diagnostic::error("an `if` without `else` has no value", span)
+                        .with_label(then.span, format!("this block gives `{shown}`, but without an `else` the `if` gives nothing when the condition is false"))
+                        .with_hint("add an `else` branch that gives the other value"),
+                );
+                return self.error_expr(span);
+            }
+        }
         let Some(else_expr) = else_ else {
             return self.mk(
                 hir::ExprKind::If {

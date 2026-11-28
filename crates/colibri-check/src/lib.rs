@@ -88,6 +88,7 @@ pub fn check_with_host(file: &colibri_syntax::ast::File, host: &HostEnv, budget:
         std: false,
         imports: std::collections::HashMap::new(),
         excluded: Vec::new(),
+        std_modules: Vec::new(),
     };
     let packages = [package::PackageNode {
         name: String::new(),

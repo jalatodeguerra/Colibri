@@ -399,7 +399,7 @@ impl FnCtx<'_, '_> {
     }
 
     fn report_pat_mismatch(&mut self, expected: &Ty, found: &Ty, span: Span) {
-        let (e, f) = (self.show(expected), self.show(found));
+        let (e, f) = (self.show_defaulted(expected), self.show_defaulted(found));
         self.ck.report(Diagnostic::error(
             format!(
                 "this pattern is {}, but the value is {}",

@@ -644,9 +644,7 @@ impl<'a> Checker<'a> {
 
     /// Whether `name` is a standard library module (`math`) that this file does not import.
     pub(crate) fn is_std_module_name(&self, name: &str) -> bool {
-        let full = format!("std.{name}");
-        self.host.modules.iter().any(|m| m.header.module == full)
-            || self.mods.iter().any(|m| m.name == full)
+        self.std_modules.iter().any(|m| m == name) && !self.mod_aliases.contains_key(name)
     }
 
     /// `alias.member` split at the first dot, if `alias` is an imported module.

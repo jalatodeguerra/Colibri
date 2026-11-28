@@ -664,17 +664,9 @@ impl Parser<'_> {
                     "closures are written with `fn`: `fn(x: int) => x + 1`, or `fn(x: int) { ... }` for a block",
                 );
             }
-            TokenKind::Plus | TokenKind::Minus
-                if self.toks[self.pos.saturating_sub(1)].kind == *self.kind() =>
-            {
-                let op = if *self.kind() == TokenKind::Plus {
-                    "+"
-                } else {
-                    "-"
-                };
-                diag = diag.with_hint(format!(
-                    "there is no `{op}{op}`: write `x {op}= 1` to change a variable by one"
-                ));
+            TokenKind::Plus if self.toks[self.pos.saturating_sub(1)].kind == TokenKind::Plus => {
+                diag =
+                    diag.with_hint("there is no `++`: write `x += 1` to change a variable by one");
             }
             TokenKind::Mut => {
                 diag = diag.with_hint(match (self.nth(1), self.nth(2)) {

@@ -332,6 +332,9 @@ pub fn from_tables(
                     table.span,
                 )
                 .with_hint(
+                    if table.path.first().map(String::as_str) == Some("dev-dependencies") {
+                        "there are no dev dependencies: tests use the packages in `[dependencies]`".to_string()
+                    } else {
                     match table.path.first().and_then(|name| {
                         crate::suggest::closest(
                             name,
@@ -340,6 +343,7 @@ pub fn from_tables(
                     }) {
                         Some(near) => format!("did you mean `[{near}]`?"),
                         None => "`colibri.toml` has `[package]`, `[dependencies]`, `[rust-dependencies]`, `[features]` and `[build]`".to_string(),
+                    }
                     },
                 ),
             ),

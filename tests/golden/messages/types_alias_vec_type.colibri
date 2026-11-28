@@ -1,0 +1,4 @@
+fn main() {
+    let xs: Vec[int] = [1]  // error: unknown type `Vec` // help: in Colibri this type is written `List[T]`
+    print(xs)
+}

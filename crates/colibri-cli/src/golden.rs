@@ -135,6 +135,20 @@ fn parse_only(value: &str) -> Result<Only, String> {
 /// `message`, a newline and `help: hint`.
 const HELP_MARK: &str = "\nhelp: ";
 
+/// Whether a wanted text matches a located message: a help text (`\nhelp: ...`) is matched
+/// against the help line, and a message text only against the message before it.
+fn wanted_in(located: &str, wanted: &str) -> bool {
+    if wanted.starts_with(HELP_MARK) {
+        located.contains(wanted)
+    } else {
+        located
+            .split(HELP_MARK)
+            .next()
+            .unwrap_or("")
+            .contains(wanted)
+    }
+}
+
 /// Adds a `// error:` or `// warning:` directive. Its text may end in `// help: text`, which
 /// the diagnostic's help line must contain; the message part must be contained in the
 /// message, as before.
@@ -730,7 +744,7 @@ pub fn check_package(p: &PackageDirectives, outcome: &Outcome) -> Result<(), Str
             for (file, line, text) in &errors_wanted {
                 if !errors
                     .iter()
-                    .any(|(f, l, m)| f == file && l == line && m.contains(text.as_str()))
+                    .any(|(f, l, m)| f == file && l == line && wanted_in(m, text))
                 {
                     problems.push(format!(
                         "expected error on {} containing {text:?}",
@@ -741,7 +755,7 @@ pub fn check_package(p: &PackageDirectives, outcome: &Outcome) -> Result<(), Str
             for (file, line, msg) in errors {
                 if !errors_wanted
                     .iter()
-                    .any(|(f, l, t)| f == file && l == line && msg.contains(t.as_str()))
+                    .any(|(f, l, t)| f == file && l == line && wanted_in(msg, t))
                 {
                     problems.push(format!("unexpected error on {}: {msg}", at(file, *line)));
                 }
@@ -857,7 +871,7 @@ fn compare_warnings(
     for (file, line, text) in expected {
         if !actual
             .iter()
-            .any(|(f, l, m)| f == file && l == line && m.contains(text.as_str()))
+            .any(|(f, l, m)| f == file && l == line && wanted_in(m, text))
         {
             problems.push(format!(
                 "expected warning on {} containing {text:?}",
@@ -871,7 +885,7 @@ fn compare_warnings(
         }
         if !expected
             .iter()
-            .any(|(f, l, t)| f == file && l == line && msg.contains(t.as_str()))
+            .any(|(f, l, t)| f == file && l == line && wanted_in(msg, t))
         {
             problems.push(format!("unexpected warning on {}: {msg}", at(file, *line)));
         }
