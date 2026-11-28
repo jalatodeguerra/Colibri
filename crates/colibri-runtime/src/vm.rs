@@ -25,14 +25,14 @@ use crate::engine::{ClassHooks, HostCx, HostFnImpl, RuntimeEngine};
 use crate::engine_vm;
 use crate::error::{Error, Report};
 use crate::func::Fn;
-use crate::host::{HostFn, Registration, payload_message};
+use crate::host::{HostFn, RawHostFn, Registration, payload_message};
 use crate::iface::{self, ConstEntry, ConstValue, HostFnEntry, Rendered};
 use crate::reload::{Fingerprint, OwnedEntry, ReloadOptions, ReloadOutcome, ReloadState, reads_of};
 use crate::tasks::{
     Launch, LineWriter, PendingTask, PoolStats, ProgramImage, SharedOut, Submission, TaskDone,
     TaskFailure, TaskPool, WorkerCfg, WorkerLaunch, WorkerOut, WorkerSetup,
 };
-use crate::types::{TypeDesc, TypeRegistry};
+use crate::types::{SigDesc, TypeDesc, TypeRegistry};
 use colibri_core::leaks::Leak;
 use colibri_core::taskrun::TaskSpawner;
 
@@ -876,12 +876,26 @@ impl Vm {
             .collect()
     }
 
+    /// The part of a registration that depends on the function's type: its signature and its
+    /// erased body. The rest is [`Vm::register_raw`], which is not generic (so it is compiled
+    /// once, not once for each of the hundreds of functions the standard library registers).
     fn register_inner<Marker, F: HostFn<Marker>>(
         &mut self,
         module: &str,
         name: &str,
         names: Option<Vec<String>>,
         f: F,
+    ) -> Result<Registration<'_>, Error> {
+        self.register_raw(module, name, names, F::sig, f.into_raw())
+    }
+
+    fn register_raw(
+        &mut self,
+        module: &str,
+        name: &str,
+        names: Option<Vec<String>>,
+        describe: fn(&mut TypeRegistry) -> SigDesc,
+        raw: RawHostFn,
     ) -> Result<Registration<'_>, Error> {
         let fail = |message: String| Error::Registration {
             name: name.to_string(),
@@ -910,7 +924,7 @@ impl Vm {
         // Describe into a copy, so a failed registration leaves nothing behind.
         let mut registry = self.registry.clone();
         registry.current_module = (module != DEFAULT_MODULE).then(|| module.to_string());
-        let sig = F::sig(&mut registry);
+        let sig = describe(&mut registry);
         registry.current_module = None;
         if let Some(conflict) = registry.conflicts.first() {
             return Err(fail(conflict.clone()));
@@ -928,7 +942,7 @@ impl Vm {
             module: module.to_string(),
             name: name.to_string(),
             sig,
-            raw: f.into_raw(),
+            raw,
             requires: None,
             positional: names.is_none(),
             names,

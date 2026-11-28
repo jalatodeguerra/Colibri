@@ -18,3 +18,9 @@ std/json_value.colibri
 std/json_pretty.colibri
 closures/closures_in_collections.colibri
 strings/case_conversion.colibri
+std/url_parse.colibri
+std/url_parse_errors.colibri
+std/url_format.colibri
+std/url_join.colibri
+std/url_encoding.colibri
+std/url_query.colibri
