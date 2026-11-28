@@ -118,6 +118,32 @@ A `str` is immutable UTF-8 text. Indexes and lengths count bytes, and `s[a..b]` 
 
 The module [`str`](std/str.md) adds `parse_int`, `parse_float`, `lines`, `repeat` and more.
 
+A `char` has no methods. To go between a `char` and its number (its Unicode code point), use
+`str.ord(c) -> int` and `str.chr(code) -> char?`; `chr` gives `none` for a number that is not a
+Unicode scalar value (negative, a surrogate in `0xD800..0xDFFF`, or past `0x10FFFF`).
+
+```colibri
+import str
+
+fn main() {
+    print(str.ord('a'))
+    print(str.chr(98))
+    print(str.chr(0xD800))
+    for c in "abc".chars() {
+        print(str.ord(c) - str.ord('a'))
+    }
+}
+```
+
+```output
+97
+some('b')
+none
+0
+1
+2
+```
+
 ```colibri
 fn main() {
     let s = "a-b-c"

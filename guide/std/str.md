@@ -42,6 +42,18 @@ fn parse_float(text: str) -> Result[float]
 fn parse_bool(text: str) -> Result[bool]
 ```
 
+### `ord`
+
+```text
+fn ord(c: char) -> int
+```
+
+### `chr`
+
+```text
+fn chr(code: int) -> Option[char]
+```
+
 ### `lines`
 
 ```text

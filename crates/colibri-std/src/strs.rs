@@ -1,5 +1,6 @@
 //! `str`: what the string methods (`len`, `trim`, `split`, `replace`, ...) do not cover:
-//! parsing numbers, lines, repeating and trimming prefixes. (Padding is a method of `str`:
+//! parsing numbers, lines, repeating, trimming prefixes, and `ord` and `chr` for the code of a
+//! `char`. (Padding is a method of `str`:
 //! `s.pad_left(width)`, `s.pad_right_with(width, fill)`.)
 
 use colibri_runtime::{Ctx, Error, TypedError, Vm};
@@ -66,6 +67,12 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             }
         }),
     )?;
+    // A `char` is a Unicode scalar value: `ord` is its number, `chr` the `char` of a number (none
+    // for a surrogate or a number past `0x10FFFF`).
+    plain(m.register_fn_named("ord", ["c"], |c: char| i64::from(u32::from(c))))?;
+    plain(m.register_fn_named("chr", ["code"], |code: i64| {
+        u32::try_from(code).ok().and_then(char::from_u32)
+    }))?;
     // Split at `\n`, dropping a `\r` before it and the empty piece after a final newline.
     plain(
         m.register_fn_named("lines", ["text"], |cx: &mut Ctx, text: String| {
