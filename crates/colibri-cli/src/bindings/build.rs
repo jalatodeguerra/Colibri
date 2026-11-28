@@ -921,6 +921,11 @@ pub fn install(from: &Path, to: &Path) -> Result<(), String> {
 /// Removes all but the newest [`KEEP`] runners of `dir` (never `keep`), ignoring any error (a
 /// runner that is running cannot be removed on Windows, and that is fine).
 fn prune(dir: &Path, keep: &Path) {
+    prune_with(dir, keep, std::time::Duration::from_secs(600));
+}
+
+/// [`prune`] where a scratch folder older than `old` is taken to be abandoned.
+fn prune_with(dir: &Path, keep: &Path, old: std::time::Duration) {
     let Ok(read) = std::fs::read_dir(dir) else {
         return;
     };
@@ -942,7 +947,6 @@ fn prune(dir: &Path, keep: &Path) {
     }
     // Leftovers: a kept folder whose runner is gone, and the scratch folder of an interrupted
     // `__write-interfaces` (only old ones: a running process may be using a young one).
-    let old = std::time::Duration::from_secs(600);
     for e in &entries {
         let name = e.file_name().to_string_lossy().into_owned();
         let orphan = name.starts_with("runner-")
@@ -953,7 +957,7 @@ fn prune(dir: &Path, keep: &Path) {
                 .ok()
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age > old);
+                .is_some_and(|age| age >= old);
         if orphan || abandoned {
             let _ = std::fs::remove_dir_all(e.path());
         }
@@ -1125,6 +1129,24 @@ mod prune_tests {
         assert!(!dir.join("runner-b.interfaces").exists());
         // A scratch folder of a process that may still run is left (it is young).
         assert!(dir.join("interfaces-1").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_abandoned_scratch_folder_is_removed_and_a_young_one_is_not() {
+        let dir = std::env::temp_dir().join(format!("colibri-prune-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("interfaces-7")).unwrap();
+        std::fs::write(dir.join("runner-a"), "r").unwrap();
+        let keep = dir.join("runner-a");
+        // As old as the limit: abandoned.
+        prune_with(&dir, &keep, std::time::Duration::ZERO);
+        assert!(!dir.join("interfaces-7").exists());
+        // Younger than the limit: left, whatever else is pruned.
+        std::fs::create_dir_all(dir.join("interfaces-8")).unwrap();
+        prune_with(&dir, &keep, std::time::Duration::from_secs(3600));
+        assert!(dir.join("interfaces-8").is_dir());
+        assert!(keep.is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
