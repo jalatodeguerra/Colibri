@@ -33,6 +33,8 @@ socket2 = { version = "0.6", features = ["all"] }
 polling = "3"
 # `memmem` for `net.Conn.read_until`: a linear search for a delimiter of several bytes.
 memchr = "2.8.3"
+# Raw deflate for `gzip` and `zip`: pure Rust, no unsafe, no C.
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 
 # The machine's time zone for `datetime.now_local` (`localtime_r`), on Unix only.
 [target.'cfg(unix)'.dependencies]

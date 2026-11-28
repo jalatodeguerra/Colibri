@@ -1,0 +1,12 @@
+import zip
+
+fn main() {
+    let _ = zip.list_file("a.zip") // error: `zip.list_file` needs the `fs` capability, which this host did not grant
+    let _ = zip.read_file("a.zip", "x") // error: `zip.read_file` needs the `fs` capability
+    let _ = zip.read_file_up_to("a.zip", "x", 10) // error: `zip.read_file_up_to` needs the `fs` capability
+    let _ = zip.extract_file("a.zip", "out") // error: `zip.extract_file` needs the `fs` capability
+    let _ = zip.extract_file_up_to("a.zip", "out", 10) // error: `zip.extract_file_up_to` needs the `fs` capability
+    let _ = zip.create_file("a.zip", ".", ["x"]) // error: `zip.create_file` needs the `fs` capability
+    // The functions on `Bytes` need nothing.
+    print(zip.list(zip.pack([]).expect("packs")))
+}

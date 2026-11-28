@@ -1,0 +1,42 @@
+import url
+
+fn show(text: str) {
+    match url.parse(text) {
+        ok(u) => {
+            print("{u.scheme} user={u.user} password={u.password} host={u.host} port={u.port} path={u.path} query={u.query} fragment={u.fragment}")
+        }
+        err(e) => print("error: {e.message()}")
+    }
+}
+
+fn main() {
+    show("https://user:p%40ss@Example.COM:8443/a/b%20c?x=1&y=2#frag")
+    show("HTTP://example.com")
+    show("http://example.com/")
+    show("http://example.com:/x")
+    show("http://[2001:DB8::1]:8080/index.html")
+    show("http://[::1]/")
+    show("file:///etc/hosts")
+    show("mailto:ann@example.com?subject=Hi")
+    show("urn:isbn:0451450523")
+    show("http://h/a?b?c#d?e")
+    show("http://h?#")
+    show("ftp://a:b:c@host")
+    show("http://192.168.0.1:80/")
+    show("a+b-c.d://x")
+}
+
+// expect: https user=some("user") password=some("p%40ss") host=some("example.com") port=some(8443) path=/a/b%20c query=some("x=1&y=2") fragment=some("frag")
+// expect: http user=none password=none host=some("example.com") port=none path= query=none fragment=none
+// expect: http user=none password=none host=some("example.com") port=none path=/ query=none fragment=none
+// expect: http user=none password=none host=some("example.com") port=none path=/x query=none fragment=none
+// expect: http user=none password=none host=some("2001:db8::1") port=some(8080) path=/index.html query=none fragment=none
+// expect: http user=none password=none host=some("::1") port=none path=/ query=none fragment=none
+// expect: file user=none password=none host=some("") port=none path=/etc/hosts query=none fragment=none
+// expect: mailto user=none password=none host=none port=none path=ann@example.com query=some("subject=Hi") fragment=none
+// expect: urn user=none password=none host=none port=none path=isbn:0451450523 query=none fragment=none
+// expect: http user=none password=none host=some("h") port=none path=/a query=some("b?c") fragment=some("d?e")
+// expect: http user=none password=none host=some("h") port=none path= query=some("") fragment=some("")
+// expect: ftp user=some("a") password=some("b:c") host=some("host") port=none path= query=none fragment=none
+// expect: http user=none password=none host=some("192.168.0.1") port=some(80) path=/ query=none fragment=none
+// expect: a+b-c.d user=none password=none host=some("x") port=none path= query=none fragment=none

@@ -1,0 +1,58 @@
+import str
+import url
+
+fn main() {
+    let bad = [
+        "",
+        "/just/a/path",
+        "//host/path",
+        "1http://x",
+        "http://h/a b",
+        "http://h/caf\u{e9}",
+        "http://h/%zz",
+        "http://h/%4",
+        "http://h:99999/",
+        "http://h:8a/",
+        "http://[::1/",
+        "http://[zz]/",
+        "http://[::1]x/",
+        "http://h/a[1]",
+        "http://a@b@c/",
+        "http://h/a#b#c",
+        "http://ho st/",
+        "http://[v7.fe80]/",
+        "http://[fe80::1%25eth0]/",
+    ]
+    for text in bad {
+        match url.parse(text) {
+            ok(u) => print("parsed? {u}")
+            err(e) => print("{e.as[url.Error]() == some(url.Error.Syntax)} {e.message()}")
+        }
+    }
+    // A long input is shortened in the message.
+    match url.parse("http://h/" + str.repeat("a", 200) + " b") {
+        ok(_) => print("parsed?")
+        err(e) => print(e.message().len() < 200)
+    }
+}
+
+// expect: true url: ``: it has no scheme (an absolute URL starts with one, as in `https://`)
+// expect: true url: `/just/a/path`: it has no scheme (an absolute URL starts with one, as in `https://`)
+// expect: true url: `//host/path`: it has no scheme (an absolute URL starts with one, as in `https://`)
+// expect: true url: `1http://x`: a relative reference cannot have a `:` in its first segment (write `./` before it)
+// expect: true url: `http://h/a b`: the path may not hold ` `
+// expect: true url: `http://h/café`: the path may not hold `é` (non-ASCII text must be percent-encoded: see `url.encode`)
+// expect: true url: `http://h/%zz`: in the path, `%` must be followed by two hex digits
+// expect: true url: `http://h/%4`: in the path, `%` must be followed by two hex digits
+// expect: true url: `http://h:99999/`: the port 99999 is above 65535
+// expect: true url: `http://h:8a/`: the port `8a` is not a number
+// expect: true url: `http://[::1/`: the `[` of the host is never closed
+// expect: true url: `http://[zz]/`: `[zz]` is not a valid IPv6 address
+// expect: true url: `http://[::1]x/`: after the `]` of the host only a port may follow
+// expect: true url: `http://h/a[1]`: the path may not hold `[`
+// expect: true url: `http://a@b@c/`: the user information may not hold `@`
+// expect: true url: `http://h/a#b#c`: the fragment may not hold `#`
+// expect: true url: `http://ho st/`: the host may not hold ` `
+// expect: true url: `http://[v7.fe80]/`: an IPvFuture host (`[v...]`) is not supported
+// expect: true url: `http://[fe80::1%25eth0]/`: `[fe80::1%25eth0]` is not a valid IPv6 address
+// expect: true

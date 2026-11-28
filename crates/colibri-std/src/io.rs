@@ -41,7 +41,7 @@ fn with_input<T>(
 }
 
 /// Writes to the configured standard error, or the process's.
-fn write_stderr(cx: &mut Ctx, text: &str) {
+pub(crate) fn write_stderr(cx: &mut Ctx, text: &str) {
     match cx.state_mut::<State>().and_then(|s| s.stderr.as_mut()) {
         Some(out) => {
             let _ = out.write_all(text.as_bytes());

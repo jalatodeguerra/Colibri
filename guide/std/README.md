@@ -12,12 +12,14 @@ One page for each module of the standard library. A page lists the constants, ty
 | [`csv`](csv.md) | CSV text to records or to rows with a header, and back. | Rust | nothing |
 | [`datetime`](datetime.md) | Dates, times and their formatting. | Rust | `os` (some functions) |
 | [`fs`](fs.md) | Files and folders: whole-file reads and writes, listing, metadata, and `File` handles that read or write piece by piece. The whole-file functions hold the thread until they finish and give other coroutines no turn; the methods of `File` wait without blocking. | Rust | `fs` |
+| [`gzip`](gzip.md) | gzip compression and decompression of `Bytes` and of files. The decompressing functions stop at a limit on the size of the result (256 MiB, or the `max_bytes` of the `_up_to` form), so a small file that expands without bound is `gzip.Error.TooLarge`. The functions on files need `fs`; those on `Bytes` need nothing. | Rust | `fs` (some functions) |
 | [`hash`](hash.md) | SHA-256 of text and of `Bytes`. | Rust | nothing |
 | [`hex`](hex.md) | Hexadecimal encoding and decoding of text and of `Bytes`. | Rust | nothing |
 | [`http`](http.md) | A blocking HTTP client that does not block other coroutines. | Rust | `net` |
 | [`httpd`](httpd.md) | An HTTP/1.1 server written in Colibri on top of `net`: a router, request bodies, streamed responses, limits and timeouts, and a graceful stop. | Colibri | `net`, `os` (to import) |
 | [`io`](io.md) | Standard input and output. | Rust | `os` (some functions) |
 | [`json`](json.md) | JSON: `encode`, typed `decode[T]`, and `Value` for a document of unknown shape. | Rust | nothing |
+| [`log`](log.md) | Leveled messages (`debug`, `info`, `warn`, `error`) to standard error, as `[LEVEL] message key=value`, with optional fields and an optional UTC timestamp. The minimum level is `info`; `set_level` changes it, and so does the environment variable `COLIBRI_LOG` (`COLIBRI_LOG=debug,time`). Levels are given by name, as text. | Rust | nothing |
 | [`math`](math.md) | Math functions and constants. | Rust | nothing |
 | [`net`](net.md) | TCP sockets over IPv4 and IPv6 that read and write lines, bytes and text without blocking other coroutines. | Rust | `net` |
 | [`os`](os.md) | Environment variables, the program's arguments and `exit`. | Rust | `os` (some functions) |
@@ -28,7 +30,9 @@ One page for each module of the standard library. A page lists the constants, ty
 | [`str`](str.md) | String helpers and parsing. | Rust | nothing |
 | [`time`](time.md) | Clocks and sleeping. `sleep` holds the whole thread until it ends; in a coroutine, use `wait`, which lets the others run. | Rust | `os` (some functions) |
 | [`toml`](toml.md) | `toml.parse` into a `json.Value`, and typed `toml.decode[T]`. | Rust | nothing |
+| [`url`](url.md) | URLs (RFC 3986): `parse` into a `Url` whose parts stay percent-encoded, `format`, and `join` of a relative reference against a base. Percent-encoding for a component, a path and a form, and query strings as ordered pairs or as a `Map`. IPv6 zone identifiers and IPvFuture hosts are refused. | Rust | nothing |
 | [`vec`](vec.md) | Vectors of 2, 3 and 4 components of `f32` and `i32`, written in Colibri on top of the operator interfaces. | Colibri | nothing |
+| [`zip`](zip.md) | Reading, extracting and creating zip archives, as `Bytes` or as files (`fs`). Extraction refuses entry names that climb out of the target folder (`..`, absolute names, drive letters) and writes nothing through a symbolic link, and every expanding function stops at a size limit (256 MiB, or the `max_bytes` of the `_up_to` form). Stored and deflated entries only. | Rust | `fs` (some functions) |
 
 ## Reading a page
 

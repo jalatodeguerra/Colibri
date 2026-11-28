@@ -46,6 +46,10 @@ const SUMMARIES: &[(&str, &str)] = &[
         "fs",
         "Files and folders: whole-file reads and writes, listing, metadata, and `File` handles that read or write piece by piece. The whole-file functions hold the thread until they finish and give other coroutines no turn; the methods of `File` wait without blocking.",
     ),
+    (
+        "gzip",
+        "gzip compression and decompression of `Bytes` and of files. The decompressing functions stop at a limit on the size of the result (256 MiB, or the `max_bytes` of the `_up_to` form), so a small file that expands without bound is `gzip.Error.TooLarge`. The functions on files need `fs`; those on `Bytes` need nothing.",
+    ),
     ("hash", "SHA-256 of text and of `Bytes`."),
     (
         "hex",
@@ -63,6 +67,10 @@ const SUMMARIES: &[(&str, &str)] = &[
     (
         "json",
         "JSON: `encode`, typed `decode[T]`, and `Value` for a document of unknown shape.",
+    ),
+    (
+        "log",
+        "Leveled messages (`debug`, `info`, `warn`, `error`) to standard error, as `[LEVEL] message key=value`, with optional fields and an optional UTC timestamp. The minimum level is `info`; `set_level` changes it, and so does the environment variable `COLIBRI_LOG` (`COLIBRI_LOG=debug,time`). Levels are given by name, as text.",
     ),
     ("math", "Math functions and constants."),
     (
@@ -90,8 +98,16 @@ const SUMMARIES: &[(&str, &str)] = &[
         "`toml.parse` into a `json.Value`, and typed `toml.decode[T]`.",
     ),
     (
+        "url",
+        "URLs (RFC 3986): `parse` into a `Url` whose parts stay percent-encoded, `format`, and `join` of a relative reference against a base. Percent-encoding for a component, a path and a form, and query strings as ordered pairs or as a `Map`. IPv6 zone identifiers and IPvFuture hosts are refused.",
+    ),
+    (
         "vec",
         "Vectors of 2, 3 and 4 components of `f32` and `i32`, written in Colibri on top of the operator interfaces.",
+    ),
+    (
+        "zip",
+        "Reading, extracting and creating zip archives, as `Bytes` or as files (`fs`). Extraction refuses entry names that climb out of the target folder (`..`, absolute names, drive letters) and writes nothing through a symbolic link, and every expanding function stops at a size limit (256 MiB, or the `max_bytes` of the `_up_to` form). Stored and deflated entries only.",
     ),
 ];
 

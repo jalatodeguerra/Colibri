@@ -47,3 +47,44 @@ macro_rules! value_struct {
 }
 
 pub(crate) use value_struct;
+
+use colibri_runtime::{
+    Cx, Error, FromColibri, IntoColibri, TypeDesc, TypeRegistry, Value, ValueKind,
+};
+
+/// A `Map[str, str]` that keeps its entries in order, in either direction (`csv` rows, the
+/// fields of a `log` line, `url` query maps).
+pub(crate) struct StrMap(pub Vec<(String, String)>);
+
+impl IntoColibri for StrMap {
+    fn ty(_: &mut TypeRegistry) -> TypeDesc {
+        TypeDesc::Map(Box::new(TypeDesc::Str), Box::new(TypeDesc::Str))
+    }
+    fn into_colibri(self, _: &mut Cx<'_>) -> Value {
+        Value::map(
+            self.0
+                .into_iter()
+                .map(|(k, v)| (Value::str(&k), Value::str(&v)))
+                .collect(),
+        )
+    }
+}
+
+impl FromColibri for StrMap {
+    fn ty(_: &mut TypeRegistry) -> TypeDesc {
+        TypeDesc::Map(Box::new(TypeDesc::Str), Box::new(TypeDesc::Str))
+    }
+    fn from_colibri(value: &Value, _: &mut Cx<'_>) -> Result<Self, Error> {
+        let ValueKind::Map(entries) = value.kind() else {
+            return Err(Error::Convert("expected a Map[str, str]".into()));
+        };
+        let mut out = Vec::with_capacity(entries.len());
+        for (k, v) in entries {
+            match (k.kind(), v.kind()) {
+                (ValueKind::Str(k), ValueKind::Str(v)) => out.push((k, v)),
+                _ => return Err(Error::Convert("expected a Map[str, str]".into())),
+            }
+        }
+        Ok(StrMap(out))
+    }
+}

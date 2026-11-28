@@ -18,7 +18,7 @@ error_kind!(
     }
 );
 
-fn lookup(state: &State, name: &str) -> Option<String> {
+pub(crate) fn lookup(state: &State, name: &str) -> Option<String> {
     if let Some(v) = state.env_overrides.get(name) {
         return Some(v.clone());
     }

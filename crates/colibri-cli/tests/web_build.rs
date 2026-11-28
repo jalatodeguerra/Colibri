@@ -384,7 +384,9 @@ fn a_source_that_is_one_of_the_four_files_is_refused() {
 fn the_modules_that_reach_the_machine_are_compile_errors_on_the_web() {
     let dir = Dir::new("modules");
     dir.write_bytes("runner.wasm", RUNNER);
-    for module in ["fs", "os", "io", "process", "net", "http"] {
+    for module in [
+        "fs", "os", "io", "process", "net", "http", "log", "gzip", "zip",
+    ] {
         dir.write(
             "prog.colibri",
             &format!("import {module}\n\nfn main() {{\n    print(\"x\")\n}}\n"),
@@ -432,7 +434,7 @@ fn the_modules_a_page_has_are_there() {
     let dir = Dir::new("subset");
     let imports = [
         "math", "json", "str", "regex", "rand", "time", "datetime", "vec", "base64", "hex", "hash",
-        "toml", "csv", "assets", "path", "args",
+        "toml", "csv", "assets", "path", "args", "url",
     ];
     let text: String = imports.iter().map(|m| format!("import {m}\n")).collect();
     dir.write("prog.colibri", &format!("{text}\nfn main() {{}}\n"));
