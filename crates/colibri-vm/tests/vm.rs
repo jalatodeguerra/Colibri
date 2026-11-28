@@ -312,8 +312,10 @@ fn each(ps: List[P]) {
     // its position (r4), the copy of the element in flight (r5) and the lent flag (r6) are
     // consecutive registers. `ForListNextLend` skips the `Jmp` that ends the loop when it
     // produced an item. The write-back is the last act of a trip, after the trip's hook check
-    // (in the pad: `FoldHooks` at 0022, then `ForWriteBackLend` at 0023); the pad then lets go of
-    // the guard and drops the source (0025-0026).
+    // (in the pad: `FoldHooks` at 0021, then `ForWriteBackLend` at 0022). The slot holds `()`
+    // and the element is release-inert, so the write-back releases nothing and no
+    // `CheckHooks` follows it on the normal path; the pad lets go of the guard and drops the
+    // source (0024-0025).
     let expected = "\
 0000  Step 2
 0001  Copy r1 r0
@@ -321,37 +323,35 @@ fn each(ps: List[P]) {
 0003  LoadInt r4 0
 0004  HoldListLend r3 \"xs\"
 0005  ForListNextLend r2 src=r3
-0006  Jmp -> 0013
+0006  Jmp -> 0012
 0007  Step 1
 0008  LoadInt r7 1
 0009  FieldAddI r2.0 r7
 0010  ForWriteBackLend r2 src=r3
-0011  CheckHooks
-0012  Jmp -> 0005
-0013  Unhold
-0014  DropCheck r3
-0015  DropCheck r1
-0016  ReturnUnit
-0017  Drop r1
-0018  FoldHooks
-0019  Jmp -> 0029
+0011  Jmp -> 0005
+0012  Unhold
+0013  DropCheck r3
+0014  DropCheck r1
+0015  ReturnUnit
+0016  Drop r1
+0017  FoldHooks
+0018  Jmp -> 0028
+0019  FoldHooks
 0020  FoldHooks
 0021  FoldHooks
-0022  FoldHooks
-0023  ForWriteBackLend r2 src=r3
-0024  FoldHooks
-0025  Unhold
-0026  Drop r3
-0027  FoldHooks
-0028  Jmp -> 0017
-0029  Resume
-unwind [0000, 0001) -> 0018
-unwind [0004, 0005) -> 0026
-unwind [0005, 0006) -> 0025
-unwind [0007, 0008) -> 0021
-unwind [0009, 0010) -> 0020
-unwind [0011, 0012) -> 0025
-unwind [0014, 0015) -> 0017
+0022  ForWriteBackLend r2 src=r3
+0023  FoldHooks
+0024  Unhold
+0025  Drop r3
+0026  FoldHooks
+0027  Jmp -> 0016
+0028  Resume
+unwind [0000, 0001) -> 0017
+unwind [0004, 0005) -> 0025
+unwind [0005, 0006) -> 0024
+unwind [0007, 0008) -> 0020
+unwind [0009, 0010) -> 0019
+unwind [0013, 0014) -> 0016
 ";
     assert_eq!(dis(src, "each"), expected);
 }
