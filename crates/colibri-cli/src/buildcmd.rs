@@ -61,8 +61,22 @@ pub(crate) fn fail(message: impl std::fmt::Display) -> ExitCode {
     ExitCode::from(1)
 }
 
+/// A library package (a `lib.colibri` and no `main.colibri`) is checked and tested, but there is
+/// no program in it to build.
+pub(crate) fn refuse_library(path: &Path) -> Result<(), ExitCode> {
+    if path.is_dir() && !path.join("main.colibri").is_file() && path.join("lib.colibri").is_file()
+    {
+        return Err(fail(format!(
+            "`{}`: a library package has no main.colibri to build",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 fn try_build(options: &Options<'_>) -> Result<(), ExitCode> {
     let path = options.path;
+    refuse_library(path)?;
     // A package with `[rust-dependencies]` is shipped with a runner that has them built in.
     let project = project_of(options)?;
     let runner = choose_runner(options, project.as_ref()).map_err(fail)?;

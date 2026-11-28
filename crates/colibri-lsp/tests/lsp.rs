@@ -542,6 +542,29 @@ fn a_package_with_a_manifest_is_checked_from_a_module() {
 }
 
 #[test]
+fn a_library_package_is_read_from_its_lib_colibri() {
+    let dir = temp_dir("library");
+    write(&dir, "colibri.toml", "[package]\nname = \"demo\"\n");
+    write(
+        &dir,
+        "lib.colibri",
+        "import sub.util\n\npub fn f() -> int => util.g()\n",
+    );
+    // Its import names a module by its path from the package root: only the package reading,
+    // started at `lib.colibri`, resolves it (read as a script of `sub/` it would not).
+    let util = write(
+        &dir,
+        "sub/util.colibri",
+        "import sub.deep\n\npub fn g() -> int => deep.h()\n",
+    );
+    write(&dir, "sub/deep.colibri", "pub fn h() -> int => 1\n");
+    let mut c = Client::start(Some(&dir), Value::Null);
+    c.open(&util, &std::fs::read_to_string(&util).unwrap());
+    assert!(c.diags(&util).is_empty(), "{:?}", c.diags(&util));
+    c.shutdown();
+}
+
+#[test]
 fn closing_a_document_clears_its_diagnostics() {
     let dir = temp_dir("close");
     let file = dir.join("a.colibri");
@@ -2747,15 +2770,18 @@ fn a_library_with_tests_and_examples_can_be_renamed() {
     let mut c = Client::start(Some(&dir), Value::Null);
     c.open(&lib, lib_text);
     let at = pos_of(lib_text, "f(x");
-    // `tools/t.colibri` is run with `tools` as its root (`colibri run tools/t.colibri`): its
-    // `import lib` finds no module, so it is no use of `lib.f` in any way the CLI reads it.
-    assert_eq!(c.references(&lib, at, true).len(), 1);
+    // `tools/t.colibri` is a module of the package, as `colibri check` reads it (the package is
+    // read from its `lib.colibri`): its `import lib` is the package's own `lib.colibri`.
+    assert_eq!(c.references(&lib, at, true).len(), 2);
     let edit = c.rename(&lib, at, "h").expect("renames");
     assert_eq!(
         edited(&edit, &lib, lib_text),
         "pub fn h(x: int) -> int => x\n"
     );
-    assert_eq!(edited(&edit, &t, t_text), t_text);
+    assert_eq!(
+        edited(&edit, &t, t_text),
+        "import lib\nprint(lib.h(1))\n"
+    );
     // A file that imports a sibling of its own folder is read with that folder as the root.
     let x = dir.join("inner/x.colibri");
     let x_text = "pub fn g() -> int => 1\n";

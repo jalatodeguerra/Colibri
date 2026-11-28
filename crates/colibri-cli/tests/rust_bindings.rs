@@ -609,3 +609,49 @@ fn two_bindings_that_register_one_class_are_refused_naming_both() {
     let mut vm = colibri_runtime::Vm::builder().build();
     colibri_lang::bindings::register_all(&mut vm, &table[..1]).unwrap();
 }
+
+/// A library package (a `lib.colibri`, no `main.colibri`) that declares the binding.
+fn library(name: &str, manifest_extra: &str) -> Pkg {
+    let pkg = Pkg::new(name, manifest_extra, "");
+    fs::remove_file(pkg.0.join("main.colibri")).unwrap();
+    pkg.write(
+        "lib.colibri",
+        "import native\n\npub fn sum(a: int, b: int) -> int => native.add(a, b)\n",
+    );
+    pkg
+}
+
+#[test]
+fn a_library_package_with_a_binding_checks_against_its_interface() {
+    let pkg = library("lib-check", MANIFEST);
+    pkg.write("native.cbi", &interface_of("native"));
+    let out = pkg.check();
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    // Without the interface the error is the binding's, so the library was really read.
+    fs::remove_file(pkg.0.join("native.cbi")).unwrap();
+    let out = pkg.check();
+    assert_eq!(out.code, 1, "{}", out.stderr);
+    assert!(out.stderr.contains("colibri bindings"), "{}", out.stderr);
+}
+
+#[test]
+fn bindings_and_test_reach_cargo_for_a_library_package() {
+    let pkg = library("lib-cargo", REGISTRY);
+    let out = bindings_without_cargo(&pkg, None);
+    assert_eq!(out.code, 1, "{}", out.stderr);
+    assert!(out.stderr.contains("cargo was not found"), "{}", out.stderr);
+    assert!(!out.stderr.contains("main.colibri"), "{}", out.stderr);
+    // `test` hands over to the project runner, which needs cargo too.
+    let out = Command::new(env!("CARGO_BIN_EXE_colibri"))
+        .args(["test", pkg.0.to_str().unwrap()])
+        .env("PATH", "")
+        .env("COLIBRI_HOME", pkg.0.join("home"))
+        .env_remove("CARGO")
+        .env_remove("COLIBRI_PROJECT_RUNNER")
+        .output()
+        .expect("the colibri binary runs");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("cargo was not found"), "{stderr}");
+    assert!(!stderr.contains("main.colibri"), "{stderr}");
+}

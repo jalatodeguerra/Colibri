@@ -610,3 +610,94 @@ fn run_refuses_leaks_with_watch() {
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     assert!(stderr(&out).contains("--leaks"), "{}", stderr(&out));
 }
+
+const LIBRARY: &[(&str, &str)] = &[
+    ("colibri.toml", "[package]\nname = \"mathlib\"\n"),
+    (
+        "lib.colibri",
+        "import helper\n\npub fn twice(n: int) -> int => helper.add(n, n)\n\ntest \"twice\" {\n    assert_eq(twice(4), 8)\n}\n",
+    ),
+    (
+        "helper.colibri",
+        "pub fn add(a: int, b: int) -> int => a + b\n\ntest \"add\" {\n    assert_eq(add(1, 2), 3)\n}\n",
+    ),
+    // Nobody imports it, but its tests run all the same.
+    (
+        "extra/more.colibri",
+        "test \"in a folder nobody imports\" {\n    assert(1 < 2)\n}\n",
+    ),
+];
+
+#[test]
+fn a_library_package_is_tested_through_all_its_modules() {
+    let dir = folder("library-test", LIBRARY);
+    let out = colibri(&["test", dir.to_str().unwrap()]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(text.contains("test lib::twice ... ok"), "{text}");
+    assert!(text.contains("test helper::add ... ok"), "{text}");
+    assert!(
+        text.contains("test extra.more::in a folder nobody imports ... ok"),
+        "{text}"
+    );
+    assert!(text.trim_end().ends_with("3 passed, 0 failed"), "{text}");
+}
+
+#[test]
+fn a_library_package_is_checked_and_a_failing_test_in_it_fails() {
+    let dir = folder("library-check", LIBRARY);
+    let out = colibri(&["check", dir.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let dir = folder(
+        "library-fail",
+        &[
+            ("colibri.toml", "[package]\nname = \"mathlib\"\n"),
+            (
+                "lib.colibri",
+                "test \"broken\" {\n    assert_eq(1, 2)\n}\n",
+            ),
+        ],
+    );
+    let out = colibri(&["test", dir.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    // A type error in `lib.colibri` is found by `check`.
+    let dir = folder(
+        "library-type",
+        &[
+            ("colibri.toml", "[package]\nname = \"mathlib\"\n"),
+            ("lib.colibri", "pub fn f() -> int => \"no\"\n"),
+        ],
+    );
+    let out = colibri(&["check", dir.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+}
+
+#[test]
+fn a_library_package_has_nothing_to_run_or_build() {
+    let dir = folder("library-run", LIBRARY);
+    for verb in ["run", "build"] {
+        let out = colibri(&[verb, dir.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(1), "{verb}");
+        let text = stderr(&out);
+        assert!(
+            text.contains("a library package has no main.colibri to"),
+            "{verb}: {text}"
+        );
+    }
+    assert!(!dir.join("main.colibri").exists());
+}
+
+#[test]
+fn a_folder_with_neither_main_nor_lib_says_what_it_needs() {
+    let dir = folder(
+        "no-entry",
+        &[("colibri.toml", "[package]\nname = \"empty\"\n")],
+    );
+    let out = colibri(&["check", dir.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("no `main.colibri` or `lib.colibri`"),
+        "{}",
+        stderr(&out)
+    );
+}

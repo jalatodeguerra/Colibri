@@ -364,10 +364,24 @@ pub fn load_with(
         Entry::File(path) => enclosing.unwrap_or_else(|| path.to_path_buf()),
         Entry::Package(_) => root.join(&file),
     };
+    // A package without `main.colibri` but with `lib.colibri` is a library: its entry is
+    // `lib.colibri` (and what that reaches; `all_modules` adds the rest), so that it can be
+    // checked and tested on its own. Running it is the caller's refusal (`Loaded::library`).
+    let mut library = false;
+    let (entry_path, file) = if matches!(entry, Entry::Package(_))
+        && !fs.is_file(&entry_path)
+        && fs.is_file(&root.join(LIB_FILE))
+    {
+        library = true;
+        (root.join(LIB_FILE), PathBuf::from(LIB_FILE))
+    } else {
+        (entry_path, file)
+    };
     if matches!(entry, Entry::Package(_)) && !fs.is_file(&entry_path) {
         return Err(LoadError {
             path: fs.display_name(&entry_path),
-            message: "the package has no `main.colibri` to start from".to_string(),
+            message: "the package has no `main.colibri` or `lib.colibri` to start from"
+                .to_string(),
         });
     }
     let text = fs.read(&entry_path).map_err(|message| LoadError {
@@ -385,7 +399,9 @@ pub fn load_with(
             loader.resolve_imports(id);
         }
     }
-    Ok(loader.finish(entry_id))
+    let mut loaded = loader.finish(entry_id);
+    loaded.library = library;
+    Ok(loaded)
 }
 
 /// The package that holds the script at `path` when its manifest is in a folder above the
@@ -1683,6 +1699,7 @@ impl<'a> Loader<'a> {
             diagnostics: self.diags,
             dropped: self.dropped,
             rust_bindings: self.rust_bindings,
+            library: false,
         }
     }
 

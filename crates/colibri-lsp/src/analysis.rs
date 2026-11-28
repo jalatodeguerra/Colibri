@@ -9,7 +9,7 @@ use std::rc::Rc;
 use colibri_check::HostEnv;
 use colibri_check::insight::Insight;
 use colibri_check::package::{
-    DiskFs, Entry, LoadError, LoadOptions, Loaded, MAIN_FILE, SourceFs, is_hidden_or_cache,
+    DiskFs, Entry, LoadError, LoadOptions, LIB_FILE, Loaded, MAIN_FILE, SourceFs, is_hidden_or_cache,
     load_with, normalize, skipped_folder, try_canonical_path,
 };
 use colibri_syntax::{Diagnostic, FileId, SourceMap, Span};
@@ -324,6 +324,7 @@ fn empty_program() -> Loaded {
         diagnostics: Vec::new(),
         dropped: Vec::new(),
         rust_bindings: Vec::new(),
+        library: false,
     }
 }
 
@@ -552,6 +553,12 @@ pub struct Settings {
     pub root_shown: Option<PathBuf>,
 }
 
+/// A package folder starts from a `main.colibri`, or from a `lib.colibri` when it has none (a
+/// library).
+fn has_entry(fs: &dyn SourceFs, dir: &Path) -> bool {
+    fs.is_file(&dir.join(MAIN_FILE)) || fs.is_file(&dir.join(LIB_FILE))
+}
+
 /// Checks the program `doc` belongs to: the package of the nearest `colibri.toml`, or the
 /// `main.colibri` of its folder, if they reach `doc`; else `doc` as a script of its own.
 pub fn analyze(
@@ -584,7 +591,7 @@ pub fn analyze_in(reader: &Reader<'_>, doc: &Path, all_modules: bool) -> Analysi
     let mut specs: Vec<Spec> = Vec::new();
     if let Some(dir) = &package_dir
         && fs.is_file(&dir.join(MANIFEST))
-        && fs.is_file(&dir.join(MAIN_FILE))
+        && has_entry(fs, dir)
         && *dir != doc
     {
         specs.push(Spec::Package(dir.clone()));
@@ -818,7 +825,7 @@ pub fn coverage(first: &Analysis, doc: &Path, reader: &Reader<'_>) -> Result<Cov
     let mut walk = Walk::default();
     let mut specs: Vec<Spec> = Vec::new();
     for (top, hard) in &tops {
-        if fs.is_file(&top.join(MANIFEST)) && fs.is_file(&top.join(MAIN_FILE)) {
+        if fs.is_file(&top.join(MANIFEST)) && has_entry(fs, top) {
             specs.push(Spec::Package(top.clone()));
         }
         if source_files(fs, top, &mut walk).is_err() {

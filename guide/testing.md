@@ -392,6 +392,9 @@ test main::main sees the package too ... ok
 the list is its module and its name, which is what `--filter` matches. The `test` fence on the
 sample above is how this guide's own test suite runs a package's tests.
 
+A library package, one with a `lib.colibri` and no `main.colibri`, is tested the same way:
+`colibri test` on its folder runs the tests of `lib.colibri` and of every other file in it.
+
 To test one file of a package, give its path: `colibri test stats/report.colibri` finds the
 nearest `colibri.toml` above the file and runs the file's tests (and those of the modules it
 imports) as part of that package, so `import stats.summary` and the package's dependencies work.

@@ -163,6 +163,18 @@ Goodbye, Ana.
 (The `[features]` table is explained [below](#features-and-when).) A path dependency is read from
 where it is, so edits to it show at once; nothing is copied or locked.
 
+### A library package
+
+A package that is only meant to be used by others needs no `main.colibri`: a folder with a
+`colibri.toml` and a `lib.colibri` is a **library package**. `colibri check`, `colibri test`,
+`colibri fmt` and the editor work on it as on any package, starting from `lib.colibri` and the
+modules it imports; `colibri test` runs the tests of every file under the folder, also the ones
+nothing imports. With `[rust-dependencies]`, `colibri bindings` and `colibri test` build the
+bindings as they do for a program. There is nothing to start, so `colibri run` and
+`colibri build` on a library say that it has no `main.colibri`. A package that has both files is
+a program that other packages can import: the program starts at `main.colibri`, and
+`import` from another package reads `lib.colibri`.
+
 ## Dependencies from git
 
 A dependency can name a git repository and the commit that is wanted: a `tag`, a `branch`, a

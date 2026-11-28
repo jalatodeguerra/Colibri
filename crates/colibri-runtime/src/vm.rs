@@ -1850,6 +1850,16 @@ impl Vm {
                     message: e.message,
                 },
             )?;
+        if loaded.library && matches!(mode, LoadMode::Run | LoadMode::Deferred) {
+            let root = match entry {
+                Entry::Package(dir) => dir.join(colibri_check::package::MAIN_FILE),
+                Entry::File(path) => path.to_path_buf(),
+            };
+            return Err(Error::Io {
+                path: fs.display_name(&root),
+                message: "a library package has no main.colibri to run".to_string(),
+            });
+        }
         refuse_unregistered_bindings(&mut loaded, &names);
         Ok((sources, loaded))
     }

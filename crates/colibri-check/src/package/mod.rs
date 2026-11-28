@@ -114,6 +114,9 @@ pub struct Loaded {
     /// The Rust bindings declared by the packages of the program (the root's and every
     /// dependency's `[rust-dependencies]`), each with the interface file it needs.
     pub rust_bindings: Vec<RustBinding>,
+    /// The entry is a package folder with a `lib.colibri` and no `main.colibri`: a library, which
+    /// is checked and tested but has nothing to run.
+    pub library: bool,
 }
 
 /// One key of a `[rust-dependencies]` table of some package of the program.
