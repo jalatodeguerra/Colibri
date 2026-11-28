@@ -108,7 +108,10 @@ fn blocks_of(page: &str, text: &str) -> Vec<Block> {
 ///
 /// `rust` blocks are not run here: the ones in `embedding.md` are compiled and run as
 /// documentation tests of the `colibri-std` crate (see `GuideEmbedding` in its `lib.rs`).
-const LANGUAGES: &[&str] = &["colibri", "output", "toml", "sh", "console", "text", "rust"];
+/// `python` and `go` blocks are comparisons, which only have to be there.
+const LANGUAGES: &[&str] = &[
+    "colibri", "output", "toml", "sh", "console", "text", "rust", "python", "go",
+];
 
 /// What is wrong with the fences of a page, as messages with their places.
 fn fence_problems(page: &str, blocks: &[Block]) -> Vec<String> {
