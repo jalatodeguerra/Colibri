@@ -30,6 +30,12 @@ error_kind!(
         TooLarge,
         /// A level outside 0 to 9, or a negative limit.
         Argument,
+        /// A file to read or write is not there.
+        NotFound,
+        /// A file may not be read or written.
+        PermissionDenied,
+        /// Any other failure to read or write a file.
+        Other,
     }
 );
 
@@ -76,8 +82,11 @@ fn too_large(limit: u64) -> TypedError {
 
 /// The header of a member: the bytes it takes.
 fn header_len(data: &[u8]) -> Result<usize, TypedError> {
-    if data.len() < 10 || data[0] != 0x1f || data[1] != 0x8b {
+    if data.len() < 2 || data[0] != 0x1f || data[1] != 0x8b {
         return Err(invalid("it does not start with the gzip signature"));
+    }
+    if data.len() < 10 {
+        return Err(invalid("the header is cut short"));
     }
     if data[2] != 8 {
         return Err(invalid("the compression method is not deflate"));
@@ -141,13 +150,23 @@ pub(crate) fn decompress(data: &[u8], limit: u64) -> Result<Vec<u8>, TypedError>
     Ok(out)
 }
 
+/// A file that could not be read or written, worded as `fs` words it.
+fn io_error(action: &str, path: &str, e: &std::io::Error) -> TypedError {
+    let kind = match e.kind() {
+        std::io::ErrorKind::NotFound => Kind::NotFound,
+        std::io::ErrorKind::PermissionDenied => Kind::PermissionDenied,
+        _ => Kind::Other,
+    };
+    kind.error(crate::fs::fail(action, path, e).message().to_string())
+}
+
 fn read_file(cx: &mut Ctx, path: &str) -> Result<Vec<u8>, TypedError> {
     crate::fs::reserve_file(cx, path);
-    std::fs::read(path).map_err(|e| crate::fs::fail("read", path, &e))
+    std::fs::read(path).map_err(|e| io_error("read", path, &e))
 }
 
 fn write_file(path: &str, data: &[u8]) -> Result<(), TypedError> {
-    std::fs::write(path, data).map_err(|e| crate::fs::fail("write", path, &e))
+    std::fs::write(path, data).map_err(|e| io_error("write", path, &e))
 }
 
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {

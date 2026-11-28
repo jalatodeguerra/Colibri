@@ -1,0 +1,90 @@
+import hex
+import zip
+
+fn name_of(e: Error) -> str {
+    let k = e.as[zip.Error]()
+    if k == some(zip.Error.Invalid) {
+        return "Invalid"
+    }
+    if k == some(zip.Error.Unsupported) {
+        return "Unsupported"
+    }
+    if k == some(zip.Error.Unsafe) {
+        return "Unsafe"
+    }
+    if k == some(zip.Error.TooLarge) {
+        return "TooLarge"
+    }
+    if k == some(zip.Error.NotFound) {
+        return "NotFound"
+    }
+    if k == some(zip.Error.Argument) {
+        return "Argument"
+    }
+    return "other"
+}
+
+fn say(what: str, r: Result[Bytes]) {
+    match r {
+        ok(_) => print("{what}: ok")
+        err(e) => print("{what}: {name_of(e)}: {e.message()}")
+    }
+}
+
+fn say_list(what: str, r: Result[List[zip.Entry]]) {
+    match r {
+        ok(l) => print("{what}: {l.len()} entries")
+        err(e) => print("{what}: {name_of(e)}: {e.message()}")
+    }
+}
+
+fn main() {
+    let archive = zip.pack([zip.Member { name: "f.txt", data: "some text to damage, some text".to_bytes() }]).expect("packs")
+    let n = archive.len()
+    say_list("empty", zip.list(Bytes()))
+    say_list("text", zip.list("this is not a zip archive, only some text".to_bytes()))
+    say_list("cut end", zip.list(archive.slice(0, n - 5)))
+    say_list("only the start", zip.list(archive.slice(0, 30)))
+    say("missing entry", zip.read(archive, "g.txt"))
+    say("negative limit", zip.read_up_to(archive, "f.txt", -1))
+    say("limit", zip.read_up_to(archive, "f.txt", 10))
+    // Damage a byte of the entry's data: after the 30 bytes of the local header and the name.
+    let bad = BytesBuilder()
+    for i in 0..n {
+        bad.push(if i == 30 + 5 + 1 { archive[i] ^ u8(1) } else { archive[i] })
+    }
+    say("damaged data", zip.read(bad.to_bytes(), "f.txt"))
+    // Things this module does not read.
+    say("encrypted", zip.read(hex.decode("504b0304140001000000000021008316dc8c01000000010000000a0000007365637265742e74787478504b01021403140001000000000021008316dc8c01000000010000000a00000000000000000000000000000000007365637265742e747874504b0506000000000100010038000000290000000000").expect("hex"), "secret.txt"))
+    say("method 12", zip.read(hex.decode("504b0304140000000c00000021008316dc8c0100000001000000050000006d2e62696e78504b01021403140000000c00000021008316dc8c01000000010000000500000000000000000000000000000000006d2e62696e504b0506000000000100010033000000240000000000").expect("hex"), "m.bin"))
+    // The names `pack` refuses.
+    for name in ["", "/etc/passwd", "../x", "a/../../x", "C:/x", "a\\..\\x", "./"] {
+        match zip.pack([zip.Member { name: name, data: Bytes() }]) {
+            ok(_) => print("packed? {name}")
+            err(e) => print("{name_of(e)}: {e.message()}")
+        }
+    }
+    match zip.pack([zip.Member { name: "dir/", data: "data".to_bytes() }]) {
+        ok(_) => print("packed?")
+        err(e) => print("{name_of(e)}: {e.message()}")
+    }
+}
+
+// expect: empty: Invalid: zip: not a valid zip archive: no end of central directory record was found
+// expect: text: Invalid: zip: not a valid zip archive: no end of central directory record was found
+// expect: cut end: Invalid: zip: not a valid zip archive: no end of central directory record was found
+// expect: only the start: Invalid: zip: not a valid zip archive: no end of central directory record was found
+// expect: missing entry: NotFound: zip: the archive has no entry named `g.txt`
+// expect: negative limit: Argument: zip: the limit is -1, it cannot be negative
+// expect: limit: TooLarge: zip: the data would be longer than 10 bytes once expanded (raise the limit if that is expected)
+// expect: damaged data: Invalid: zip: not a valid zip archive: `f.txt`: the checksum does not match (the data is damaged)
+// expect: encrypted: Unsupported: zip: the encrypted entry `secret.txt` is not supported
+// expect: method 12: Unsupported: zip: compression method 12 (entry `m.bin`) is not supported
+// expect: Unsafe: zip: unsafe entry name ``: the name is empty
+// expect: Unsafe: zip: unsafe entry name `/etc/passwd`: the name is an absolute path
+// expect: Unsafe: zip: unsafe entry name `../x`: the name goes up out of the folder with `..`
+// expect: Unsafe: zip: unsafe entry name `a/../../x`: the name goes up out of the folder with `..`
+// expect: Unsafe: zip: unsafe entry name `C:/x`: the name is an absolute path
+// expect: Unsafe: zip: unsafe entry name `a\\..\\x`: the name goes up out of the folder with `..`
+// expect: Unsafe: zip: unsafe entry name `./`: the name has no file name
+// expect: Invalid: zip: `dir/` is a folder (its name ends with `/`) and cannot have data

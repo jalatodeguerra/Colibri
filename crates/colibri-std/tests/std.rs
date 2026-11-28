@@ -965,10 +965,13 @@ fn every_failing_module_declares_its_error_enum_and_keeps_the_erased_signatures(
         ),
         ("log", "enum Error { InvalidLevel }"),
         ("url", "enum Error { Syntax, Escape, NotAbsolute }"),
-        ("gzip", "enum Error { Invalid, TooLarge, Argument }"),
+        (
+            "gzip",
+            "enum Error { Invalid, TooLarge, Argument, NotFound, PermissionDenied, Other }",
+        ),
         (
             "zip",
-            "enum Error { Invalid, Unsupported, Unsafe, TooLarge, NotFound, Argument }",
+            "enum Error { Invalid, Unsupported, Unsafe, TooLarge, NotFound, Argument, PermissionDenied, Other }",
         ),
     ];
     for (module, decl) in expected {

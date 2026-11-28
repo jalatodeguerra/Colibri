@@ -1,0 +1,48 @@
+import url
+
+fn main() {
+    let u = url.parse("http://[::1]:8080/a?b#c").expect("parses")
+    print(url.format(u).expect("formats"))
+    // Build one from parts.
+    let built = url.Url {
+        scheme: "https"
+        user: some("me")
+        password: none
+        host: some("example.org")
+        port: none
+        path: "/search/" + url.encode_path("a b/c")
+        query: some(url.format_query([("q", "x y"), ("page", "2")]))
+        fragment: none
+    }
+    print(url.format(built).expect("formats"))
+    // Nothing is encoded for you, and what would not read back is an error.
+    let no_slash = url.Url { scheme: "http", user: none, password: none, host: some("h"), port: none, path: "p", query: none, fragment: none }
+    let space = url.Url { scheme: "http", user: none, password: none, host: some("h"), port: none, path: "/a b", query: none, fragment: none }
+    let orphan = url.Url { scheme: "http", user: some("u"), password: none, host: none, port: none, path: "/", query: none, fragment: none }
+    let port = url.Url { scheme: "http", user: none, password: none, host: some("h"), port: some(70000), path: "", query: none, fragment: none }
+    let password = url.Url { scheme: "http", user: none, password: some("x"), host: some("h"), port: none, path: "", query: none, fragment: none }
+    for bad in [no_slash, space, orphan, port, password] {
+        match url.format(bad) {
+            ok(s) => print("formatted? {s}")
+            err(e) => print(e.message())
+        }
+    }
+    // A host-less URL keeps `mailto:` form, and a path that starts with // gets `/.`.
+    let mail = url.parse("mailto:a@b.c").expect("parses")
+    print(url.format(mail).expect("formats"))
+    let odd = url.Url { scheme: "web", user: none, password: none, host: none, port: none, path: "//x", query: none, fragment: none }
+    print(url.format(odd).expect("formats"))
+    // Parse and format agree on what is lowercased.
+    print(url.format(url.parse("HTTP://EXAMPLE.com/Path").expect("parses")).expect("formats"))
+}
+
+// expect: http://[::1]:8080/a?b#c
+// expect: https://me@example.org/search/a%20b/c?q=x+y&page=2
+// expect: url: the path `p` must start with `/` when there is a host
+// expect: url: `http://h/a b`: the path may not hold ` `
+// expect: url: a URL with a user, a password or a port needs a host
+// expect: url: the port 70000 is not 0 to 65535
+// expect: url: a password needs a user
+// expect: mailto:a@b.c
+// expect: web:/.//x
+// expect: http://example.com/Path

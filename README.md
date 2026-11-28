@@ -92,10 +92,10 @@ formatted and, where it shows output, run by the test suite.
   any code.
 - **Coroutines without colored functions.** `go f()` starts a coroutine and `wait(secs)`,
   `join()`, groups and signals suspend it. There is no `async`/`await`, so any function can wait.
-- **Batteries for scripting.** 23 standard library modules, including files (whole or streamed
+- **Batteries for scripting.** 27 standard library modules, including files (whole or streamed
   through a handle) and paths, JSON, TOML and CSV, regular expressions, subprocesses,
-  command-line arguments, dates, an HTTP client, TCP sockets and an HTTP server, and `Bytes` for
-  data that is not text.
+  command-line arguments, dates, URLs, logging, gzip and zip, an HTTP client, TCP sockets and an
+  HTTP server, and `Bytes` for data that is not text.
 - **Conditional code.** `@when(os == "windows")`, `@when(debug)` and feature flags from
   `colibri.toml` decide which items exist; `@deprecated` makes a use of an old item warn.
 - **One binary for the whole workflow:** run, check, test, format, a REPL, a language server,
@@ -1108,11 +1108,11 @@ serves and runs under node.
 - **`os` is `"web"`**, and `arch` is `"wasm32"`: `@when(os == "web")` picks the files and items for
   the page, and is false everywhere else.
 - **The standard library** of a page is `math`, `json`, `str`, `regex`, `rand`, `time`, `datetime`,
-  `vec`, `base64`, `hex`, `hash`, `toml`, `csv`, `path`, `args` and `assets`. `rand` is seeded from
+  `vec`, `base64`, `hex`, `hash`, `toml`, `csv`, `url`, `path`, `args` and `assets`. `rand` is seeded from
   the browser's random numbers; `time.now` and `time.unix` read its clocks; `datetime.now_local`
   uses the page's time zone (daylight saving included). `assets` reads the files `[build] assets`
   lists from the pack, as in a built executable.
-- **Not on the web**, and compile errors there: `fs`, `io`, `os`, `process`, `net`, `http` and
+- **Not on the web**, and compile errors there: `fs`, `io`, `os`, `process`, `net`, `http`, `log`, `gzip`, `zip` and
   `httpd` (``error: `fs` is not available in a web build``), `extern` blocks (no foreign functions),
   `task.run` ("thread tasks are not available in a web build"), `time.sleep` (use `wait`) and
   `task.tick` called from `main` or from the top level of a script, since those are coroutines
@@ -1224,6 +1224,9 @@ text widths and graphemes from two Rust crates, a stateful Rust `Table` class, R
 | `base64`, `hex` | encoding and decoding of text and of `Bytes` |
 | `assets` | the files listed under `[build] assets` in `colibri.toml`, read from the package folder by `run` and `test` and from the executable after `colibri build` |
 | `hash` | SHA-256 of text and of `Bytes` |
+| `gzip`, `zip` | compress and decompress `Bytes` and files; list, read, extract and create zip archives, with a size limit against decompression bombs and a refusal of entry names that climb out of the target folder |
+| `url` | parse, format and join URLs (RFC 3986); percent-encoding; query strings as ordered pairs or a `Map` |
+| `log` | leveled messages to standard error with optional fields and timestamp; the level is set from code or from `COLIBRI_LOG` |
 | `regex` | regular expressions |
 | `http` | a blocking HTTP client that does not block other coroutines; `get_bytes` and `request_bytes` for bodies that are not text |
 | `net` | TCP sockets: `net.listen`, `net.connect` and `net.connect_timeout` give a `net.Listener` or a `net.Conn` that read and write lines, bytes and text without blocking other coroutines |
@@ -1251,7 +1254,7 @@ they have.
   ordering, `@deprecated` and conditional code with `@when` and features.
 - A register bytecode VM over a typed intermediate representation, with a deterministic drop
   order. It runs programs for `colibri` and for the embedding API.
-- The embedding API, the C FFI, coroutines, the 23 std modules above (TCP sockets and an HTTP/1.1 server included),
+- The embedding API, the C FFI, coroutines, the 27 std modules above (TCP sockets and an HTTP/1.1 server included),
   `Bytes` and file handles.
 - Operator interfaces (`Add`, `Sub`, `Mul`, `Div`, `Neg`) with default type parameters, which
   let a library such as `vec` define its own arithmetic.

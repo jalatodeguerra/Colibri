@@ -1,0 +1,82 @@
+// caps: fs, os
+import fs
+import hex
+import os
+import path
+import zip
+
+fn name_of(e: Error) -> str {
+    let k = e.as[zip.Error]()
+    if k == some(zip.Error.Invalid) {
+        return "Invalid"
+    }
+    if k == some(zip.Error.TooLarge) {
+        return "TooLarge"
+    }
+    return "other"
+}
+
+fn main() -> Result[()] {
+    let root = path.join(os.temp_dir(), "zip_bomb")
+    fs.create_dir(root)?
+    // Five million zeros in a few kilobytes.
+    let zeros = BytesBuilder()
+    let block = Bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    for i in 0..312500 {
+        zeros.push_bytes(block)
+    }
+    let archive = zip.pack([zip.Member { name: "zeros.bin", data: zeros.to_bytes() }, zip.Member { name: "other.txt", data: "after".to_bytes() }]).expect("packs")
+    print(archive.len() < 20000)
+    print(zip.read(archive, "zeros.bin").expect("reads").len())
+    match zip.read_up_to(archive, "zeros.bin", 1000) {
+        ok(_) => print("read?")
+        err(e) => print("{name_of(e)}: {e.message()}")
+    }
+    print(zip.read_up_to(archive, "zeros.bin", 5000000).expect("fits").len())
+    print(zip.read_up_to(archive, "zeros.bin", 4999999).is_err())
+    // Extraction counts all the entries together, before anything is written.
+    let file = path.join(root, "bomb.zip")
+    let out = path.join(root, "out")
+    fs.write_bytes(file, archive)?
+    match zip.extract_file_up_to(file, out, 4000000) {
+        ok(_) => print("extracted?")
+        err(e) => print("{name_of(e)}: {e.message()}")
+    }
+    print(fs.exists(out))
+    zip.extract_file_up_to(file, out, 5000005)?
+    print(fs.stat(path.join(out, "zeros.bin"))?.size)
+
+    // An entry that says it is 10 bytes and expands to a million is stopped.
+    let lie = hex.decode("504b0304140000000800000021009ecb7912d90300000a000000070000006269672e62696eedc101010000008220ffaf6e4840010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000af06504b01021403140000000800000021009ecb7912d90300000a0000000700000000000000000000000000000000006269672e62696e504b0506000000000100010035000000fe0300000000").expect("hex")
+    match zip.read(lie, "big.bin") {
+        ok(_) => print("read?")
+        err(e) => print("{name_of(e)}: {e.message()}")
+    }
+    // One that says it is 3 GB is refused by its size alone.
+    let huge = hex.decode("504b0304140000000000000021008316dc8c01000000005ed0b208000000687567652e62696e78504b01021403140000000000000021008316dc8c01000000005ed0b2080000000000000000000000000000000000687567652e62696e504b0506000000000100010036000000270000000000").expect("hex")
+    match zip.read(huge, "huge.bin") {
+        ok(_) => print("read?")
+        err(e) => print("{name_of(e)}: {e.message()}")
+    }
+    fs.write_bytes(path.join(root, "huge.zip"), huge)?
+    match zip.extract_file(path.join(root, "huge.zip"), path.join(root, "huge_out")) {
+        ok(_) => print("extracted?")
+        err(e) => print(name_of(e))
+    }
+    print(fs.exists(path.join(root, "huge_out")))
+    fs.remove_tree(root)?
+    return ok(())
+}
+
+// expect: true
+// expect: 5000000
+// expect: TooLarge: zip: the data would be longer than 1000 bytes once expanded (raise the limit if that is expected)
+// expect: 5000000
+// expect: true
+// expect: TooLarge: zip: the data would be longer than 4000000 bytes once expanded (raise the limit if that is expected)
+// expect: false
+// expect: 5000000
+// expect: Invalid: zip: not a valid zip archive: `big.bin`: it expands to more than the size it declares
+// expect: TooLarge: zip: the data would be longer than 268435456 bytes once expanded (raise the limit if that is expected)
+// expect: TooLarge
+// expect: false

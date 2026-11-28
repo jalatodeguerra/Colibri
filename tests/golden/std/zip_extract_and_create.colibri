@@ -1,0 +1,137 @@
+// caps: fs, os
+import fs
+import hex
+import os
+import path
+import str
+import zip
+
+fn name_of(e: Error) -> str {
+    let k = e.as[zip.Error]()
+    if k == some(zip.Error.Invalid) {
+        return "Invalid"
+    }
+    if k == some(zip.Error.Unsafe) {
+        return "Unsafe"
+    }
+    if k == some(zip.Error.TooLarge) {
+        return "TooLarge"
+    }
+    if k == some(zip.Error.NotFound) {
+        return "NotFound"
+    }
+    return "other"
+}
+
+fn main() -> Result[()] {
+    let root = path.join(os.temp_dir(), "zip_extract_and_create")
+    let src = path.join(root, "src")
+    let out = path.join(root, "out")
+    fs.create_dir(path.join(src, "docs/deep"))?
+    fs.create_dir(path.join(src, "empty_dir"))?
+    fs.write(path.join(src, "readme.txt"), "read me\n")?
+    fs.write(path.join(src, "docs/a.txt"), str.repeat("a ", 500))?
+    fs.write(path.join(src, "docs/deep/b.bin"), "b")?
+    fs.write(path.join(src, "docs/zero"), "")?
+    fs.write(path.join(src, "other.txt"), "not packed")?
+
+    // Create from names: a file, and a folder with everything in it.
+    let archive = path.join(root, "a.zip")
+    zip.create_file(archive, src, ["readme.txt", "docs", "empty_dir"])?
+    for e in zip.list_file(archive)? {
+        print("{e.name} {e.size} dir={e.is_dir}")
+    }
+    // The same files make the same archive.
+    let again = path.join(root, "b.zip")
+    zip.create_file(again, src, ["readme.txt", "docs", "empty_dir"])?
+    print(fs.read_bytes(archive)? == fs.read_bytes(again)?)
+    print(zip.read_file(archive, "readme.txt")?.to_str()?)
+    print(zip.read_file(archive, "docs/deep/b.bin")?.to_str()?)
+
+    // Extract into a folder that does not exist yet, and compare.
+    zip.extract_file(archive, out)?
+    print(fs.walk(out)?)
+    print(fs.read(path.join(out, "readme.txt"))? == fs.read(path.join(src, "readme.txt"))?)
+    print(fs.read(path.join(out, "docs/a.txt"))? == str.repeat("a ", 500))
+    print(fs.is_dir(path.join(out, "empty_dir")))
+    print(fs.stat(path.join(out, "docs/zero"))?.size)
+    // Extracting again over the same folder is fine.
+    zip.extract_file_up_to(archive, out, 100000)?
+    print(fs.read(path.join(out, "docs/deep/b.bin"))?)
+
+    // Errors: a name that is not there, a file that is not an archive, a missing archive.
+    match zip.read_file(archive, "other.txt") {
+        ok(_) => print("read?")
+        err(e) => print("{name_of(e)}: {e.message()}")
+    }
+    match zip.create_file(path.join(root, "c.zip"), src, ["missing.txt"]) {
+        ok(_) => print("created?")
+        err(e) => print(name_of(e))
+    }
+    print(fs.exists(path.join(root, "c.zip")))
+    match zip.create_file(path.join(root, "c.zip"), src, ["../x"]) {
+        ok(_) => print("created?")
+        err(e) => print("{name_of(e)}: {e.message()}")
+    }
+    match zip.list_file(path.join(src, "readme.txt")) {
+        ok(_) => print("listed?")
+        err(e) => print(name_of(e))
+    }
+    match zip.extract_file(path.join(root, "nope.zip"), out) {
+        ok(_) => print("extracted?")
+        err(e) => print(name_of(e))
+    }
+
+    // Zip slip: nothing is written, not even the entries that come before the bad one.
+    let evil_dir = path.join(root, "evil")
+    let names = [
+        "504b0304140000000000000021009254a9be0400000004000000060000006f6b2e74787466696e65504b030414000000000000002100fb392b8203000000030000000b0000002e2e2f6576696c2e747874626164504b01021403140000000000000021009254a9be04000000040000000600000000000000000000000000000000006f6b2e747874504b0102140314000000000000002100fb392b8203000000030000000b00000000000000000000000000280000002e2e2f6576696c2e747874504b050600000000020002006d000000540000000000",
+        "504b030414000000000000002100fb392b82030000000300000015000000612f622f2e2e2f2e2e2f2e2e2f6576696c2e747874626164504b0102140314000000000000002100fb392b820300000003000000150000000000000000000000000000000000612f622f2e2e2f2e2e2f2e2e2f6576696c2e747874504b0506000000000100010043000000360000000000",
+        "504b030414000000000000002100fb392b8203000000030000000d0000002f746d702f6576696c2e747874626164504b0102140314000000000000002100fb392b8203000000030000000d00000000000000000000000000000000002f746d702f6576696c2e747874504b050600000000010001003b0000002e0000000000",
+        "504b030414000000000000002100fb392b8203000000030000000b000000433a2f6576696c2e747874626164504b0102140314000000000000002100fb392b8203000000030000000b0000000000000000000000000000000000433a2f6576696c2e747874504b05060000000001000100390000002c0000000000",
+        "504b030414000000000000002100fb392b82030000000300000010000000615c2e2e5c2e2e5c6576696c2e747874626164504b0102140314000000000000002100fb392b820300000003000000100000000000000000000000000000000000615c2e2e5c2e2e5c6576696c2e747874504b050600000000010001003e000000310000000000",
+    ]
+    for text in names {
+        let file = path.join(root, "evil.zip")
+        fs.write_bytes(file, hex.decode(text)?)?
+        match zip.extract_file(file, evil_dir) {
+            ok(_) => print("extracted?")
+            err(e) => print("{name_of(e)}: {e.message()}")
+        }
+    }
+    print(fs.exists(path.join(root, "evil.txt")))
+    print(fs.exists(evil_dir))
+    fs.remove_tree(root)?
+    return ok(())
+}
+
+// expect: readme.txt 8 dir=false
+// expect: docs/ 0 dir=true
+// expect: docs/a.txt 1000 dir=false
+// expect: docs/deep/ 0 dir=true
+// expect: docs/deep/b.bin 1 dir=false
+// expect: docs/zero 0 dir=false
+// expect: empty_dir/ 0 dir=true
+// expect: true
+// expect: read me
+// expect: 
+// expect: b
+// expect: ["docs", "docs/a.txt", "docs/deep", "docs/deep/b.bin", "docs/zero", "empty_dir", "readme.txt"]
+// expect: true
+// expect: true
+// expect: true
+// expect: 0
+// expect: b
+// expect: NotFound: zip: the archive has no entry named `other.txt`
+// expect: NotFound
+// expect: false
+// expect: Unsafe: zip: unsafe entry name `../x`: the name goes up out of the folder with `..`
+// expect: Invalid
+// expect: NotFound
+// expect: Unsafe: zip: unsafe entry name `../evil.txt`: the name goes up out of the folder with `..`
+// expect: Unsafe: zip: unsafe entry name `a/b/../../../evil.txt`: the name goes up out of the folder with `..`
+// expect: Unsafe: zip: unsafe entry name `/tmp/evil.txt`: the name is an absolute path
+// expect: Unsafe: zip: unsafe entry name `C:/evil.txt`: the name is an absolute path
+// expect: Unsafe: zip: unsafe entry name `a\\..\\..\\evil.txt`: the name goes up out of the folder with `..`
+// expect: false
+// expect: false

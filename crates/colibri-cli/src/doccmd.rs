@@ -48,7 +48,7 @@ const SUMMARIES: &[(&str, &str)] = &[
     ),
     (
         "gzip",
-        "gzip compression and decompression of `Bytes` and of files, with a limit on the size of what is decompressed.",
+        "gzip compression and decompression of `Bytes` and of files. The decompressing functions stop at a limit on the size of the result (256 MiB, or the `max_bytes` of the `_up_to` form), so a small file that expands without bound is `gzip.Error.TooLarge`. The functions on files need `fs`; those on `Bytes` need nothing.",
     ),
     ("hash", "SHA-256 of text and of `Bytes`."),
     (
@@ -70,7 +70,7 @@ const SUMMARIES: &[(&str, &str)] = &[
     ),
     (
         "log",
-        "Leveled messages to standard error, with fields and an optional timestamp, and a minimum level from code or from `COLIBRI_LOG`.",
+        "Leveled messages (`debug`, `info`, `warn`, `error`) to standard error, as `[LEVEL] message key=value`, with optional fields and an optional UTC timestamp. The minimum level is `info`; `set_level` changes it, and so does the environment variable `COLIBRI_LOG` (`COLIBRI_LOG=debug,time`). Levels are given by name, as text.",
     ),
     ("math", "Math functions and constants."),
     (
@@ -99,7 +99,7 @@ const SUMMARIES: &[(&str, &str)] = &[
     ),
     (
         "url",
-        "URLs (RFC 3986): parse, format and join, percent-encoding, and query strings.",
+        "URLs (RFC 3986): `parse` into a `Url` whose parts stay percent-encoded, `format`, and `join` of a relative reference against a base. Percent-encoding for a component, a path and a form, and query strings as ordered pairs or as a `Map`.",
     ),
     (
         "vec",
@@ -107,7 +107,7 @@ const SUMMARIES: &[(&str, &str)] = &[
     ),
     (
         "zip",
-        "Reading, extracting and creating zip archives, safe against names that climb out of the target folder and against archives that expand without bound.",
+        "Reading, extracting and creating zip archives, as `Bytes` or as files (`fs`). Extraction refuses entry names that climb out of the target folder (`..`, absolute names, drive letters) and writes nothing through a symbolic link, and every expanding function stops at a size limit (256 MiB, or the `max_bytes` of the `_up_to` form). Stored and deflated entries only.",
     ),
 ];
 

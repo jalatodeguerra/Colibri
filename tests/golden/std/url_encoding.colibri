@@ -1,0 +1,47 @@
+import url
+
+fn main() {
+    print(url.encode("a b/c?d=é&e+f~g-h_i.j"))
+    print(url.encode_path("/a b/c?d:@é+"))
+    print(url.encode_form("a b+c"))
+    print(url.encode(""))
+    print(url.decode("a%20b%2Fc+d"))
+    print(url.decode_form("a%20b%2Fc+d"))
+    print(url.decode("%C3%A9%e2%82%AC"))
+    print(url.decode_bytes("%00%FF+"))
+    // Round trips.
+    for s in ["", "plain", "a b&c=d", "é€😀", "100%", "~-._"] {
+        let again = url.decode(url.encode(s)).expect("decodes")
+        let form = url.decode_form(url.encode_form(s)).expect("decodes")
+        print(again == s && form == s)
+    }
+    for bad in ["%", "%4", "%zz", "a%2", "%C3", "%FF"] {
+        match url.decode(bad) {
+            ok(s) => print("decoded? {s}")
+            err(e) => print("{e.as[url.Error]() == some(url.Error.Escape)} {e.message()}")
+        }
+    }
+    print(url.decode_bytes("%C3").expect("bytes"))
+}
+
+// expect: a%20b%2Fc%3Fd%3D%C3%A9%26e%2Bf~g-h_i.j
+// expect: /a%20b/c%3Fd:@%C3%A9+
+// expect: a+b%2Bc
+// expect: 
+// expect: ok("a b/c+d")
+// expect: ok("a b/c d")
+// expect: ok("é€")
+// expect: ok(b"\x00\xff+")
+// expect: true
+// expect: true
+// expect: true
+// expect: true
+// expect: true
+// expect: true
+// expect: true url: the `%` at position 0 of `%` is not followed by two hex digits
+// expect: true url: the `%` at position 0 of `%4` is not followed by two hex digits
+// expect: true url: the `%` at position 0 of `%zz` is not followed by two hex digits
+// expect: true url: the `%` at position 1 of `a%2` is not followed by two hex digits
+// expect: true url: `%C3` does not decode to UTF-8 text (use `url.decode_bytes` for other data)
+// expect: true url: `%FF` does not decode to UTF-8 text (use `url.decode_bytes` for other data)
+// expect: b"\xc3"

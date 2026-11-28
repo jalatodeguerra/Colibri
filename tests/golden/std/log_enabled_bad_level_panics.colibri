@@ -1,0 +1,9 @@
+import log
+
+fn main() {
+    print(log.enabled("info"))
+    print(log.enabled("verbose"))
+}
+
+// expect: true
+// panic: `verbose` is not a level

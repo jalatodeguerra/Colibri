@@ -11,6 +11,8 @@
 //!   separated list of a level and the word `time` (`COLIBRI_LOG=debug,time`). A call of
 //!   `set_level` wins over the variable. A word the variable does not know is reported once,
 //!   as a `[WARN]` line, and the rest is used.
+//! - `level()` is the minimum, and `enabled(level)` says whether a message of that level
+//!   would be written (it panics for a name that is not a level).
 //! - Nothing here needs a capability: the line goes where `io.eprint` goes, and the variable
 //!   is read for the module itself (never handed to the script).
 //!
@@ -306,13 +308,17 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         settings(cx).0.name().to_string()
     }))?;
     // Whether a message of this level would be written: for skipping work that only builds
-    // the message.
-    plain(
-        m.register_fn_named("enabled", ["level"], |cx: &mut Ctx, level: String| {
-            let level = message_level(&level)?;
-            Ok::<_, TypedError>(level >= settings(cx).0)
-        }),
-    )?;
+    // the message. A name that is not a level is a mistake in the program, and a panic.
+    plain(m.register_fn_named(
+        "enabled",
+        ["level"],
+        |cx: &mut Ctx, level: String| -> bool {
+            match message_level(&level) {
+                Ok(level) => level >= settings(cx).0,
+                Err(e) => cx.raise(e.message().to_string()),
+            }
+        },
+    ))?;
     plain(
         m.register_fn_named("set_timestamps", ["on"], |cx: &mut Ctx, on: bool| {
             settings(cx);

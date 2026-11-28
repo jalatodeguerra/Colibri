@@ -29,7 +29,8 @@
 //!   "decompression bomb") is `zip.Error.TooLarge`.
 //! - Not supported (`zip.Error.Unsupported`): encryption, Zip64 (archives and entries over 4 GiB or
 //!   with over 65535 entries), several disks, and methods other than stored and deflate.
-//!   A file that cannot be read or written is an `fs.Error`, as in `fs`.
+//!   A file that cannot be read or written is `zip.Error.NotFound` (which an entry that is not in the
+//!   archive is too), `PermissionDenied` or `Other`.
 
 use std::path::Path;
 
@@ -53,10 +54,14 @@ error_kind!(
         Unsafe,
         /// The data would be longer than the limit once expanded.
         TooLarge,
-        /// The archive has no entry of that name.
+        /// The archive has no entry of that name, or a file or folder to read is not there.
         NotFound,
         /// A negative limit.
         Argument,
+        /// A file or folder may not be read or written.
+        PermissionDenied,
+        /// Any other failure to read or write a file or folder.
+        Other,
     }
 );
 
@@ -347,7 +352,7 @@ fn extract(data: &[u8], folder: &str, limit: u64) -> Result<(), TypedError> {
         return Err(too_large(limit));
     }
     let root = Path::new(folder);
-    std::fs::create_dir_all(root).map_err(|e| crate::fs::fail("create the folder", folder, &e))?;
+    std::fs::create_dir_all(root).map_err(|e| io_error("create the folder", folder, &e))?;
     let mut budget = limit;
     for (raw, parts) in entries.iter().zip(&targets) {
         check_no_links(root, parts)?;
@@ -356,16 +361,16 @@ fn extract(data: &[u8], folder: &str, limit: u64) -> Result<(), TypedError> {
         let shown = target.to_string_lossy().into_owned();
         if raw.is_dir() {
             std::fs::create_dir_all(&target)
-                .map_err(|e| crate::fs::fail("create the folder", &shown, &e))?;
+                .map_err(|e| io_error("create the folder", &shown, &e))?;
             continue;
         }
         let body = contents(data, raw, budget)?;
         budget -= body.len() as u64;
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
-                .map_err(|e| crate::fs::fail("create the folder", &parent.to_string_lossy(), &e))?;
+                .map_err(|e| io_error("create the folder", &parent.to_string_lossy(), &e))?;
         }
-        std::fs::write(&target, &body).map_err(|e| crate::fs::fail("write", &shown, &e))?;
+        std::fs::write(&target, &body).map_err(|e| io_error("write", &shown, &e))?;
     }
     Ok(())
 }
@@ -498,7 +503,7 @@ fn add_path(w: &mut Writer, path: &Path, name: &str, top: bool) -> Result<(), Ty
     } else {
         std::fs::symlink_metadata(path)
     }
-    .map_err(|e| crate::fs::fail("look at", &shown, &e))?;
+    .map_err(|e| io_error("look at", &shown, &e))?;
     if meta.file_type().is_symlink() {
         return Err(unsupported(format!(
             "the symbolic link `{shown}` in a folder"
@@ -507,8 +512,8 @@ fn add_path(w: &mut Writer, path: &Path, name: &str, top: bool) -> Result<(), Ty
     if meta.is_dir() {
         w.add(&format!("{name}/"), &[], true)?;
         let mut names = Vec::new();
-        for entry in std::fs::read_dir(path).map_err(|e| crate::fs::fail("list", &shown, &e))? {
-            let entry = entry.map_err(|e| crate::fs::fail("list", &shown, &e))?;
+        for entry in std::fs::read_dir(path).map_err(|e| io_error("list", &shown, &e))? {
+            let entry = entry.map_err(|e| io_error("list", &shown, &e))?;
             names.push(entry.file_name().to_string_lossy().into_owned());
         }
         names.sort();
@@ -516,7 +521,7 @@ fn add_path(w: &mut Writer, path: &Path, name: &str, top: bool) -> Result<(), Ty
             add_path(w, &path.join(&child), &format!("{name}/{child}"), false)?;
         }
     } else if meta.is_file() {
-        let data = std::fs::read(path).map_err(|e| crate::fs::fail("read", &shown, &e))?;
+        let data = std::fs::read(path).map_err(|e| io_error("read", &shown, &e))?;
         w.add(name, &data, false)?;
     } else {
         return Err(unsupported(format!(
@@ -535,12 +540,22 @@ fn create(archive: &str, folder: &str, names: &[String]) -> Result<(), TypedErro
         add_path(&mut w, &path, &parts.join("/"), true)?;
     }
     let bytes = w.finish()?;
-    std::fs::write(archive, bytes).map_err(|e| crate::fs::fail("write", archive, &e))
+    std::fs::write(archive, bytes).map_err(|e| io_error("write", archive, &e))
+}
+
+/// A file or folder that could not be read or written, worded as `fs` words it.
+fn io_error(action: &str, path: &str, e: &std::io::Error) -> TypedError {
+    let kind = match e.kind() {
+        std::io::ErrorKind::NotFound => Kind::NotFound,
+        std::io::ErrorKind::PermissionDenied => Kind::PermissionDenied,
+        _ => Kind::Other,
+    };
+    kind.error(crate::fs::fail(action, path, e).message().to_string())
 }
 
 fn read_file(cx: &mut Ctx, path: &str) -> Result<Vec<u8>, TypedError> {
     crate::fs::reserve_file(cx, path);
-    std::fs::read(path).map_err(|e| crate::fs::fail("read", path, &e))
+    std::fs::read(path).map_err(|e| io_error("read", path, &e))
 }
 
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
@@ -758,5 +773,83 @@ mod tests {
         let central = lying.len() - 22 - 46 - 1;
         lying[central + 24..central + 28].copy_from_slice(&100u32.to_le_bytes());
         assert!(read_entry(&lying, "z", u64::MAX).is_err());
+    }
+
+    /// A folder of this test's own under the system's temporary folder.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("colibri_zip_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_written_through_a_symbolic_link() {
+        let base = scratch("symlink");
+        let (out, outside) = (base.join("out"), base.join("outside"));
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        // `out/dir` leads outside, and so does the file `out/file`.
+        std::os::unix::fs::symlink(&outside, out.join("dir")).unwrap();
+        std::fs::write(outside.join("target.txt"), "original").unwrap();
+        std::os::unix::fs::symlink(outside.join("target.txt"), out.join("file")).unwrap();
+        for name in ["dir/evil.txt", "file"] {
+            let archive = pack(&[member(name, b"overwritten")]).unwrap();
+            let err = extract(&archive, out.to_str().unwrap(), u64::MAX).unwrap_err();
+            assert!(format!("{err:?}").contains("Unsafe"), "{name}: {err:?}");
+        }
+        assert!(!outside.join("evil.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("target.txt")).unwrap(),
+            "original"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_bad_name_late_in_the_archive_writes_nothing_at_all() {
+        let base = scratch("late");
+        let out = base.join("out");
+        // `pack` refuses such names, so the archive is made by patching a good one: the last
+        // `b.txt` is the name in the central directory, which is the one that counts.
+        let mut archive = pack(&[member("a.txt", b"first"), member("b.txt", b"second")]).unwrap();
+        let at = archive.windows(5).rposition(|w| w == b"b.txt").unwrap();
+        archive[at..at + 5].copy_from_slice(b"/b.tx");
+        let err = extract(&archive, out.to_str().unwrap(), u64::MAX).unwrap_err();
+        assert!(format!("{err:?}").contains("Unsafe"), "{err:?}");
+        assert!(!out.exists() && !out.join("a.txt").exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn create_and_extract_agree_on_a_tree() {
+        let base = scratch("tree");
+        let src = base.join("src");
+        std::fs::create_dir_all(src.join("d/e")).unwrap();
+        std::fs::write(src.join("d/e/f.txt"), "deep").unwrap();
+        std::fs::write(src.join("top.txt"), "top").unwrap();
+        let archive = base.join("a.zip");
+        create(
+            archive.to_str().unwrap(),
+            src.to_str().unwrap(),
+            &["d".into(), "top.txt".into()],
+        )
+        .unwrap();
+        let data = std::fs::read(&archive).unwrap();
+        let names: Vec<_> = read_directory(&data)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, ["d/", "d/e/", "d/e/f.txt", "top.txt"]);
+        let out = base.join("out");
+        extract(&data, out.to_str().unwrap(), u64::MAX).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(out.join("d/e/f.txt")).unwrap(),
+            "deep"
+        );
+        assert_eq!(std::fs::read_to_string(out.join("top.txt")).unwrap(), "top");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

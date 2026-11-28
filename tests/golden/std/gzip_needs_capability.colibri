@@ -1,0 +1,9 @@
+import gzip
+
+fn main() {
+    let _ = gzip.compress_file("a", "b") // error: `gzip.compress_file` needs the `fs` capability, which this host did not grant
+    let _ = gzip.decompress_file("a", "b") // error: `gzip.decompress_file` needs the `fs` capability
+    let _ = gzip.decompress_file_up_to("a", "b", 10) // error: `gzip.decompress_file_up_to` needs the `fs` capability
+    // The functions on `Bytes` need nothing.
+    print(gzip.decompress(gzip.compress("x".to_bytes())))
+}
