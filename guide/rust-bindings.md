@@ -65,8 +65,9 @@ the project runner running; what you edit decides what happens.
 `colibri build` of a package with `[rust-dependencies]` writes one executable: the release runner
 of the project (the one `colibri bindings --release` builds, once, then cached) with the program
 after it. It runs like `colibri run` does, needs no Rust, no cargo and no cache where it runs, and
-says how big the runner is. If a committed `.cbi` differs from the runner's own interface, the build
-stops and names `colibri bindings`, since the program would be checked against the wrong interface:
+says how big the runner is. If a committed `.cbi` of your package or its path dependencies differs
+from the runner's own interface, a build with a cached runner stops and names `colibri bindings`,
+since the program would be checked against the wrong interface:
 
 ```text
 building the Rust bindings of this project (once, then cached)
@@ -85,9 +86,11 @@ files are not compared with the runner, so it is no way around a stale `.cbi`. N
 cross-compiled. `colibri build --web` refuses a package with Rust bindings (they cannot run in a
 page yet).
 
-A stale `.cbi` stops `colibri build`: run `colibri bindings` and build again. If the stale file
-belongs to a git dependency, `colibri update` it to a revision whose author regenerated the file,
-or depend on a local copy with `path =` and run `colibri bindings` there.
+A stale `.cbi` of your package or its path dependencies stops `colibri build` with a cached runner: run `colibri bindings` and build again.
+A stale `.cbi` of a git dependency only warns: it is the author's file, so the build checks the
+program against the interface the runner itself has, and says which file differs. Ask the author to
+regenerate it, `colibri update` to a revision that has, or depend on a local copy with `path =` and
+run `colibri bindings` there.
 
 ## Commands that never call cargo
 

@@ -272,3 +272,83 @@ fn a_built_program_is_not_a_runner() {
         assert!(refused.stdout.is_empty(), "{}", refused.stdout);
     }
 }
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("`git` must be installed to run these tests");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A git dependency whose committed interface is not the runner's (it says `double(n, times)`)
+/// is the author's to regenerate: the build warns, checks the program against the runner's own
+/// interface, and ships a program that runs.
+#[test]
+fn a_stale_interface_of_a_git_dependency_only_warns() {
+    let w = World::new("ship-git-stale");
+    let repo = w.root.join("lib-repo");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "--quiet", "-b", "main"]);
+    fs::write(
+        repo.join("colibri.toml"),
+        "[package]\nname = \"lib\"\n\n[rust-dependencies]\nfixture = { binding = \"colibri-fixture\", version = \"0.1\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("lib.colibri"),
+        "import fixture\n\npub fn answer() -> int => fixture.double(21)\n",
+    )
+    .unwrap();
+    let written = std::process::Command::new(RUNNER_V2)
+        .arg("__write-interfaces")
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(written.status.success());
+    git(&repo, &["add", "--all"]);
+    git(&repo, &["commit", "--quiet", "-m", "first"]);
+    let sha = git(&repo, &["rev-parse", "HEAD"]);
+
+    let app = w.root.join("app");
+    fs::create_dir_all(&app).unwrap();
+    let url = repo.to_string_lossy().replace('\\', "/");
+    fs::write(
+        app.join("colibri.toml"),
+        format!(
+            "[package]\nname = \"app\"\nallow-rust = [\"lib\"]\n\n[dependencies]\nlib = {{ git = \"{url}\", rev = \"{sha}\" }}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        app.join("main.colibri"),
+        "import lib\n\nfn main() {\n    print(lib.answer())\n}\n",
+    )
+    .unwrap();
+    let out = exe(&w, "shipped");
+    let target = out.display().to_string();
+    let built = w.colibri(&app, &["build", "-o", &target], "");
+    assert_eq!(built.code, 0, "{}", built.stderr);
+    assert!(
+        built.stderr.contains("warning")
+            && built
+                .stderr
+                .contains("the interface of the git dependency `fixture` is out of date"),
+        "{}",
+        built.stderr
+    );
+    let ran = run_built(&w, &out, &[]);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert!(ran.stdout.starts_with("42\n"), "{}", ran.stdout);
+}

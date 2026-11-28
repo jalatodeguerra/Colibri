@@ -13,12 +13,37 @@ EXE=${EXE:-}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 WORK=$(mktemp -d)
 WATCH_PID=
+# The project runners that run under the supervisor `$1` (its own children, not every runner of
+# the machine: another job may have one). Windows has no `pgrep -P`, and a CI machine runs one job
+# at a time, so there it is every `runner-*` process (`any`).
+watch_runners() {
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*) if tasklist //FI "IMAGENAME eq runner-*" | grep -qi 'runner-'; then echo any; fi ;;
+    *) pgrep -P "$1" || true ;;
+  esac
+}
+# Whether one of the processes `$@` (from `watch_runners`) still runs; a zombie has ended.
+runner_running() {
+  local p state
+  for p in "$@"; do
+    case "$p" in
+      any) tasklist //FI "IMAGENAME eq runner-*" | grep -qi 'runner-' && return 0 ;;
+      *)
+        state=$(ps -o stat= -p "$p" 2> /dev/null | tr -d ' ') || true
+        if [ -n "$state" ] && [ "${state#Z}" = "$state" ]; then return 0; fi ;;
+    esac
+  done
+  return 1
+}
 # Ends the watching `colibri` and checks that its runner went with it. Bounded: a process that does
 # not go is an error, not a wait for the job's time limit.
 stop_watch() {
   [ -n "$WATCH_PID" ] || return 0
-  local pid=$WATCH_PID i
+  local pid=$WATCH_PID i runners
   WATCH_PID=
+  # The runner has to be there before the stop, or "it went with it" proves nothing.
+  runners=$(watch_runners "$pid")
+  if [ -z "$runners" ]; then echo "no project runner was running under the watching colibri ($pid)" >&2; return 1; fi
   case "$(uname -s)" in
     MINGW* | MSYS* | CYGWIN*)
       # Only the supervisor is ended (no `/T`): its job object is what must end the runner.
@@ -32,17 +57,12 @@ stop_watch() {
   if ps -p "$pid" > /dev/null; then echo "the watching colibri ($pid) did not end" >&2; return 1; fi
   wait "$pid" || true
   for i in $(seq 1 300); do
-    runner_running || return 0
+    # shellcheck disable=SC2086 # the pids are words
+    runner_running $runners || return 0
     sleep 0.1
   done
   echo "a project runner outlived its supervisor" >&2
   return 1
-}
-runner_running() {
-  case "$(uname -s)" in
-    MINGW* | MSYS* | CYGWIN*) tasklist //FI "IMAGENAME eq runner-*" | grep -qi 'runner-' ;;
-    *) pgrep -f '/runners/[0-9a-f]+/runner-' > /dev/null ;;
-  esac
 }
 # What an interrupted run leaves is put back: the watched file, and the temporary file of an edit.
 cleanup() {

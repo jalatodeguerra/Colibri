@@ -560,8 +560,6 @@ fn check_entry_lazy(
         env.grant(cap.name());
     }
     env.set_web(config.cfg.os == colibri_check::package::WEB_OS);
-    let mut names = env.named_modules();
-    names.extend(lazy_names.iter().cloned());
     let options = colibri_check::package::LoadOptions {
         all_modules,
         cfg: config.cfg.clone(),

@@ -226,3 +226,22 @@ fn a_damaged_kept_folder_is_asked_for_again() {
         assert!(kept.join("fixture.cbi").is_file());
     }
 }
+
+/// A regular file where the kept folder belongs is replaced, by a run and by `colibri bindings`.
+#[test]
+fn a_file_where_the_kept_folder_belongs_is_recovered() {
+    let app = App::new("kept_is_file");
+    app.colibri(&["run", "main.colibri"], RUNNER, &[]);
+    let kept = colibri_lang::bindings::build::interfaces_dir(&runners_of(&app.w)[0]);
+    for verb in [&["run", "main.colibri"][..], &["bindings", "."][..]] {
+        fs::remove_dir_all(&kept).unwrap();
+        fs::write(&kept, "in the way").unwrap();
+        let out = app.colibri(verb, RUNNER, &[]);
+        assert_eq!(out.code, 0, "{verb:?}: {}", out.stderr);
+        assert!(
+            kept.join("fixture.cbi").is_file(),
+            "{verb:?}: {kept:?} was not made again: {}",
+            out.stderr
+        );
+    }
+}

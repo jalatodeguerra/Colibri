@@ -22,10 +22,19 @@ pub struct Binding {
     pub register: fn(&mut colibri::Vm, &str) -> Result<(), colibri::Error>,
 }
 
-/// Registers every binding of `table` into `vm`, each under its own name.
+/// Registers every binding of `table` into `vm`, each under its own name. A binding that cannot
+/// register is an [`colibri::Error::Registration`] that names it (two bindings that both
+/// register one host class clash here: the class belongs to the first, and the message names
+/// both modules).
 pub fn register_all(vm: &mut colibri::Vm, table: &[Binding]) -> Result<(), colibri::Error> {
     for binding in table {
-        (binding.register)(vm, binding.name)?;
+        (binding.register)(vm, binding.name).map_err(|e| match e {
+            colibri::Error::Registration { name, message } => colibri::Error::Registration {
+                name,
+                message: format!("in the Rust binding `{}`: {message}", binding.name),
+            },
+            other => other,
+        })?;
     }
     Ok(())
 }

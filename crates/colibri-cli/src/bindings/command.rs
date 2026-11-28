@@ -167,7 +167,7 @@ pub fn write_interfaces_with(
 fn live_interfaces(runner: &Runner, fresh: bool) -> Result<PathBuf, String> {
     let dir = build::interfaces_dir(&runner.path);
     if fresh {
-        let _ = std::fs::remove_dir_all(&dir);
+        clear_kept(&dir);
     } else if dir.is_dir() {
         return Ok(dir);
     }
@@ -176,6 +176,10 @@ fn live_interfaces(runner: &Runner, fresh: bool) -> Result<PathBuf, String> {
         .with_file_name(format!("interfaces-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
     let asked = ask_runner(runner, &scratch);
+    // A regular file (or a link) where the folder belongs would make the move fail every time.
+    if asked.is_ok() && std::fs::symlink_metadata(&dir).is_ok_and(|m| !m.is_dir()) {
+        clear_kept(&dir);
+    }
     let moved = asked.and_then(|()| match std::fs::rename(&scratch, &dir) {
         Ok(()) => Ok(()),
         // Another process put it there first: the same text.
@@ -184,6 +188,17 @@ fn live_interfaces(runner: &Runner, fresh: bool) -> Result<PathBuf, String> {
     });
     let _ = std::fs::remove_dir_all(&scratch);
     moved.map(|()| dir)
+}
+
+/// Removes whatever is at the kept folder's place: the folder, or a file or link that is there
+/// instead (nothing else puts one there, but a half-recovered cache may have one).
+fn clear_kept(dir: &Path) {
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        let _ = std::fs::remove_dir_all(dir);
+    } else if std::fs::remove_file(dir).is_err() {
+        // A directory link or junction on Windows is removed as a directory.
+        let _ = std::fs::remove_dir(dir);
+    }
 }
 
 fn ask_runner(runner: &Runner, scratch: &Path) -> Result<(), String> {
