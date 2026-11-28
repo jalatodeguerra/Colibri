@@ -1,0 +1,388 @@
+# The tools
+
+Everything is one program, `colibri`. This page goes through what it does besides running a
+program: formatting, checking, the editor, the REPL, running with hot reload, finding leaks and slow
+code, and building an executable. [Debugging](debugging.md), [testing](testing.md) and
+[packages](packages.md) have pages of their own.
+
+| Command | What it does |
+|---------|--------------|
+| `colibri run [file or folder]` | check, then run (`--watch`, `--leaks`, `--profile`, `--profile-rc`) |
+| `colibri check [file or folder]` | type-check only |
+| `colibri fmt [paths]` | format files in place (`--check` only reports) |
+| `colibri test [file or folder]` | run the tests, see [testing](testing.md) |
+| `colibri repl` | an interactive session |
+| `colibri lsp` | the language server, for editors |
+| `colibri debug` | the debug adapter, see [debugging](debugging.md) |
+| `colibri build [file or folder]` | one executable that holds the program (`--target`, `--web`) |
+| `colibri new NAME`, `colibri update` | start a package, move its git dependencies, see [packages](packages.md) |
+| `colibri bindings` | build and describe the Rust crates of a package, see [Rust bindings](rust-bindings.md) |
+
+`colibri --help` and `colibri COMMAND --help` list every option. A command that takes a "file or
+folder" takes a script, or a package folder (the current folder when you say nothing). Arguments
+after the file go to the program, where it reads them with `os.args()` or the `args` module; put
+them after `--` if they could be taken for the tool's own flags.
+
+- [Formatting: `fmt`](#formatting-fmt)
+- [Checking: `check`](#checking-check)
+- [In your editor: `lsp`](#in-your-editor-lsp)
+- [The REPL](#the-repl)
+- [Hot reload: `run --watch`](#hot-reload-run---watch)
+- [The leak detector](#the-leak-detector)
+- [The profiler](#the-profiler)
+- [Building: `build`](#building-build)
+
+## Formatting: `fmt`
+
+There is one style and no options, so there is nothing to argue about and nothing to configure.
+`colibri fmt` rewrites the files it is given (a file, or a folder, which it searches; the current
+folder by default). `colibri fmt --check` changes nothing and exits with 1 listing the files that
+would change, which is the form for CI. `colibri fmt -` reads standard input and writes the
+formatted text to standard output, which is how editors call it.
+
+```console
+$ cat messy.colibri
+fn   add(a:int,b:int)->int{return a+b}
+$ colibri fmt messy.colibri
+$ cat messy.colibri
+fn add(a: int, b: int) -> int { return a + b }
+$ colibri fmt --check .
+$ echo $?
+0
+```
+
+The formatter keeps your comments, breaks long lines the same way every time, and leaves a file
+that does not parse as it was, and says why. The samples in this guide are all kept
+formatted by a test.
+
+## Checking: `check`
+
+`colibri check` reads and type-checks a program, with every module and dependency, and runs
+nothing. It is fast and has no effects, so run it as often as you like. It prints every error it
+finds, with the place and often a hint, and exits with 1 if there was one. Warnings are printed
+too and do not change the exit code. The ones you will meet are an `unused mut` (a `let mut` or
+`mut` parameter that is never assigned), a `Result` that was dropped, and a use of something marked
+`@deprecated`.
+
+```colibri
+fn average(xs: List[int]) -> float? {
+    if xs.is_empty() {
+        return none
+    }
+    let mut total = 0
+    for x in xs {
+        total += x
+    }
+    return some(float(total) / float(xs.len()))
+}
+
+fn main() {
+    print(average([1, 2, 3, 4]) or 0.0)
+    print(average([]) or 0.0)
+}
+```
+
+```output
+2.5
+0.0
+```
+
+`colibri run` and `colibri test` check first, so a program with an error never starts.
+`colibri check --web` checks a program as `colibri build --web` does, against the smaller standard
+library of a page. A host program's functions are described by an interface file, which
+`colibri check --interface host.cbi` takes (see [embedding](embedding.md#interface-files)).
+
+## In your editor: `lsp`
+
+`colibri lsp` is a language server that speaks the Language Server Protocol on standard input and
+output. It checks the whole package as you type, including the buffers you have not saved, and
+offers what the checker knows:
+
+- diagnostics, as soon as you stop typing;
+- hover with types and signatures, and completion;
+- go to definition, find references and the outline of a file;
+- rename, which is refused, with the reason, where the editor cannot be sure to change every use;
+- formatting, the same as `colibri fmt`.
+
+The VS Code extension in [`editors/vscode`](../editors/vscode/README.md) has syntax highlighting,
+the language client, and a debugger. It needs `colibri` on your `PATH` (or the setting
+`colibri.server.path`), and its README says how to install it. Any other editor with an LSP client
+can run `colibri lsp` as the server for `.colibri` files. For a program that is embedded in a Rust
+host, the extension's `colibri.interfaces` setting lists the host's `.cbi` files.
+
+## The REPL
+
+`colibri repl` is for trying things. Type a statement, an expression (its value and type are
+printed) or a declaration, and everything stays defined for the next line:
+
+```console
+$ colibri repl
+colibri> let x = 21
+colibri> x * 2
+= 42 : int
+colibri> fn sq(n: int) -> int => n * n
+colibri> sq(7)
+= 49 : int
+colibri> :type [1, 2].map(sq)
+List[int]
+```
+
+A line that leaves a bracket or an expression open continues on the next line, and an empty line
+submits it. `:help` lists the commands: `:type EXPR` shows the type without running the
+expression, `:load FILE` loads the declarations of a file, `:run` runs the event loop until the
+coroutines finish, `:reset` forgets everything and `:quit` (or Ctrl-D) leaves. Input piped to
+standard input is read a line at a time with no prompt, so a REPL session can be scripted. The
+REPL takes `--feature`, `--no-default-features` and `--release` as `run` does. Thread tasks
+need a program to start from, and a REPL session is not one.
+
+## Hot reload: `run --watch`
+
+`colibri run --watch` keeps the program running and applies your edits when you save. An edit that
+only changes function bodies is patched into the running program, and it carries on where it
+was. Any other edit (a new field in a struct, a changed signature) restarts it. A panic, or the
+end of the program, waits for the next edit instead of exiting.
+
+```colibri,no-run
+fn message() -> str => "hello"
+
+fn tick() {
+    while true {
+        print(message())
+        wait(0.1)
+    }
+}
+
+fn main() {
+    go tick() // main returns; the event loop keeps the coroutine running
+}
+```
+
+Run it with `colibri run --watch live.colibri`, change `"hello"` and save:
+
+```console
+$ colibri run --watch live.colibri
+hello
+hello
+colibri: patched 1 function
+bye
+bye
+```
+
+A restart throws away the program's state. The two optional functions `save_state() -> str` and
+`restore_state(s: str)` carry it across: before the restart the old program's `save_state` is
+called, and the new program's `restore_state` is given the text it returned. Store whatever fits
+in a string (numbers, or JSON for more):
+
+```colibri,no-run
+import str
+
+let mut score = 0
+
+fn save_state() -> str => "{score}"
+
+fn restore_state(s: str) {
+    score = str.parse_int(s) or 0
+}
+
+fn tick() {
+    while true {
+        score += 1
+        print("score {score}")
+        wait(0.1)
+    }
+}
+
+fn main() {
+    go tick()
+}
+```
+
+Add a field to a struct in this file and save: the tool prints `colibri: restarted (the functions
+or their signatures changed, state carried)` and the score goes on from where it was. The edits
+are applied while the program is waiting, between event-loop ticks, so a program that never waits
+cannot be reloaded. The editor's debugger does the same with `"watch": true` in its launch
+configuration. `--watch` does not combine with `--leaks` or `--profile`.
+
+## The leak detector
+
+Memory is reference counted, so it is freed the moment the last reference goes. The one thing
+counting cannot free is a **cycle**: objects that point at each other keep each other alive. This
+program leaks:
+
+```colibri
+class Node {
+    name: str
+    next: Node? = none
+}
+
+fn main() {
+    let a = Node { name: "a" }
+    let b = Node { name: "b", next: some(a) }
+    a.next = some(b) // a cycle: reference counting never frees it
+    print(a.name)
+}
+```
+
+```output
+a
+```
+
+`colibri run --leaks` finds such cycles when the program ends and says where they were made:
+
+```console
+$ colibri run --leaks cycle.colibri
+a
+warning: 1 leaked reference cycle (reference counting never frees a cycle; make one link `weak`)
+  leak: a cycle of 2 objects: Node(name: "a") -> next -> Node(name: "b") -> next -> Node(name: "a")
+    allocated at Node at cycle.colibri:7, Node at cycle.colibri:8
+```
+
+The cure is to make the link that points back `weak`, as in a tree whose children point at their
+parent. A `weak` field reads as an optional, and does not keep its target alive:
+
+```colibri
+class Node {
+    name: str
+    next: weak Node
+}
+
+fn main() {
+    let a = Node { name: "a", next: none }
+    let b = Node { name: "b", next: a }
+    a.next = b
+    print(a.name)
+}
+```
+
+```output
+a
+```
+
+With `--leaks=error` the exit code is 1 when there is a leak, which suits CI, and
+`colibri test --leaks` checks each test. A cycle is reported when it passes through a class object
+or a closure; a cycle made only of lists, maps and sets is not seen. A cycle leaked inside a thread
+task is not seen by `colibri test --leaks`, and `colibri run --leaks` reports it when the program
+ends.
+
+## The profiler
+
+`colibri run --profile` samples the program about every thousand steps and, when it ends, writes a
+flame graph (`profile.svg`, or the file you name with `--profile=FILE`) and the stacks it was drawn
+from (`profile.folded`, one `main;load;parse 1234` line per stack, which other flame graph tools
+read too), and prints the heaviest functions and lines. Open the SVG in a browser.
+
+```colibri
+fn fib(n: int) -> int {
+    if n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn main() {
+    print(fib(24))
+}
+```
+
+```output
+46368
+```
+
+```console
+$ colibri run --profile fib.colibri
+46368
+profile: 34.0 ms
+written: profile.folded, profile.svg
+
+  self   total  function
+100.0%  100.0%  fib
+
+  self  line
+ 50.3%  fib.colibri:2
+ 25.7%  fib.colibri:5
+ 24.0%  fib.colibri:3
+```
+
+*Self* is the time spent in the function's own code, *total* includes what it called. A coroutine's
+stack starts at `go name`, a built-in written in Colibri shows as its own name (`List.map`), and
+a call into the host or the standard library shows as `[native: name]`. Time the program spends
+waiting (`wait`, the event loop between ticks) is the root `[idle]`, so a program that mostly waits
+shows mostly that. By default a sample weighs real time, so the profile changes from run to run;
+`--profile-weight=steps` weighs by steps instead, and gives the same profile every time, which is
+what you want when comparing two versions of a function. `colibri test --profile` makes one
+profile of all the tests. Profiling costs a few percent, and a program shorter than a thousand
+steps has no sample to draw from.
+
+**Reference-count traffic.** Passing a string, list, map or struct to a function, reading it from a
+collection and letting it go out of scope each take or give up a reference, and in a hot loop that
+adds up. `colibri run --profile-rc` counts those operations for each line and prints the lines with
+the most, which are where passing less around, or reading an item once instead of on every trip,
+pays off:
+
+```console
+$ colibri run --profile-rc names.colibri
+rc traffic: 4003 operations
+
+  share    copies     drops    clones  line
+ 50.0%      1001      1001         0  names.colibri:7
+ 50.0%      1000      1000         0  names.colibri:4
+  0.0%         0         1         0  names.colibri:1
+```
+
+*Copies* are references taken, *drops* are references given up, *clones* are the deep copies that
+`x.clone()` makes. The counting makes the run slower (10 to 30% for most programs), prints and
+computes exactly what it did without the flag, and does not need `--profile`.
+
+## Building: `build`
+
+`colibri build` writes one executable that holds a program: its modules, the sources of its git
+dependencies and the standard library, which is part of `colibri` itself. Copy the file to another
+machine of the same kind and run it. It needs no `colibri`, no source files and no Rust.
+
+```console
+$ colibri build tool.colibri -o tool
+built tool (3 source files, 14293760 bytes)
+$ ./tool one two
+```
+
+It is a copy of `colibri` with the program appended, and it runs the way `colibri run` does: the
+same output and exit codes (101 after a panic), every capability granted, and every argument
+given to it goes to the program, including ones such as `--version` that `colibri` would read.
+The program is checked first, and nothing is written if it does not check. `--release` makes
+`@when(debug)` false, and `--feature` and `--no-default-features` decide the features, as for
+`run`: the executable keeps the result. Without `-o` the file is named after the script or the
+package folder. Files named under `[build] assets` in `colibri.toml` go inside, and `import assets`
+reads them there.
+
+**Another platform.** By default the executable is for the platform of the `colibri` that wrote it.
+For another one, give a `colibri` of that platform and the same version (from its release; nothing is
+downloaded) and name it:
+
+```console
+$ colibri build tool.colibri --target windows-x86_64 --runner ./colibri-windows/colibri.exe
+built tool.exe (3 source files, 14551040 bytes)
+```
+
+The platforms are `linux-x86_64`, `linux-aarch64`, `macos-x86_64`, `macos-aarch64`, `windows-x86_64`
+and `windows-aarch64`. `@when(os == ..)` and `@when(arch == ..)` are decided for the target.
+
+**For a web page.** `colibri build --web` writes a folder that any static file server can serve,
+with the program running in the page:
+
+```console
+$ colibri build --web examples/web -o site
+built site (1 source file, 1 asset; colibri.wasm 3595681 bytes, app.pack 1488 bytes): serve it with ...
+```
+
+The folder holds `index.html`, `colibri.js`, `colibri.wasm` (the runner, which is the engine built
+for WebAssembly) and `app.pack` (the program). Serve it, because a page opened from disk cannot load
+its files. `print` writes into the page, and `wait` hands control back to the browser, so the
+program never blocks it. In a web build `os` is `"web"` and `arch` is `"wasm32"`, and the standard
+library is the part that does not touch a machine: `math`, `json`, `str`, `regex`, `rand`, `time`,
+`datetime`, `vec`, `base64`, `hex`, `hash`, `toml`, `csv`, `path`, `args` and `assets`. `fs`, `os`,
+`io`, `process`, `net`, `http`, `httpd`, `extern` blocks and `task.run` are compile errors there,
+and `colibri check --web` finds them without building. The web runner is part of the `colibri` of a
+release; one built from source without it says so, and `--web-runner FILE` names one to use.
+
+A package that calls Rust crates is built with a runner that has them inside, which needs Rust and
+cargo once; see [Rust bindings](rust-bindings.md#shipping-with-colibri-build).
