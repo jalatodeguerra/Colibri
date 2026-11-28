@@ -233,10 +233,10 @@ test sample::a function that panics ... ok
 
 ## Each test starts fresh
 
-Every test runs on its own (the tests of a file in the order they are written), with the module-level variables
-of the program set to their initial values. A `let mut` at the top of a file that one test
-changes is back at its start in the next, so tests cannot depend on each other, and one test
-that fails halfway leaves nothing behind for the next.
+Every test runs on its own (the tests of a file in the order they are written), with the
+module-level variables of the program set to their initial values. A `let mut` at the top of a file
+that one test changes is back at its start in the next, so tests cannot depend on each other, and
+one test that fails halfway leaves nothing behind for the next.
 
 ```colibri,test
 let mut counter = 0

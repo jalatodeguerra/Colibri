@@ -152,7 +152,10 @@ func divmod(a, b int) (int, int) {
     return a / b, a % b
 }
 
-q, r := divmod(17, 5)
+func main() {
+    q, r := divmod(17, 5)
+    fmt.Println(q, r)
+}
 ```
 
 ```colibri
@@ -244,8 +247,9 @@ stack trace and exits with code 101, running every `defer` on its way out, as in
 caught with `try`; it ends the program, a test or a task. Anything you want a caller to handle is a
 `Result`.
 
-`defer` works as in Go: it runs a statement when the enclosing block ends, on `return`, on `?` and on
-a panic, last in first out. It is also what you use where Python has `finally` or `with`.
+`defer` is like Go's, with one difference: it runs a statement when the enclosing **block** ends (not
+the function), on `return`, on `?` and on a panic, last in first out. A `defer` in a loop body runs
+on every trip. It is also what you use where Python has `finally` or `with`.
 
 ```colibri
 fn main() {
@@ -560,7 +564,8 @@ c: 1
 3 40
 ```
 
-A `str` is immutable UTF-8, like both languages' strings, and `{expr}` inside a string is an
+A `str` is immutable UTF-8, like a Go string and unlike a Python one: `len()` and slices count
+**bytes**, so `"héllo".len()` is 6. `{expr}` inside a string is an
 interpolation, like an f-string, with a format after `:` (`{price:.2}`, `{n:>6}`, `{255:x}`). You
 cannot index a string by number: slice by byte range, or iterate `chars()`. Slices of lists use a
 range, `xs[1..3]`, and do not copy the way a Go slice shares its array: the result is a new list.
@@ -794,6 +799,7 @@ From Python:
 - A name has one type for life. `let x = 1` then `x = "a"` does not compile.
 - A string cannot be indexed by number. `"héllo"[1]` would be a byte, not a letter, so you ask for
   `chars()` or slice by byte range.
+- `len()` and slices of a `str` count bytes, not characters: `"héllo".len()` is 6.
 - Integers do not grow: an `int` is 64 bits, and arithmetic that overflows panics. There is no big
   integer in the language.
 
@@ -804,10 +810,11 @@ From Go:
 - There are no zero values: every field of a struct literal is given or has a default, and an
   absent value is an optional.
 - Interfaces are implemented on purpose, with `impl ... for`.
+- `defer` runs at the end of its block, not of the function, so one in a loop body runs on every trip.
 - A `Map` keeps insertion order, and ranging over it is deterministic.
 - `go f()` is cheap and does not run in parallel with the code that started it. Use `task.run` for
   that, and know that it copies.
 - Slices are lists: `xs[1..3]` is a new list and `append` is `push`, which changes the list you
   have in place.
-- There is no `nil` map or slice to trip over, no pointer arithmetic and no `&`/`*`: structs are
+- There is no `nil` map or slice to trip over, no pointer arithmetic outside `unsafe` and no `&`/`*`: structs are
   values and classes are references.

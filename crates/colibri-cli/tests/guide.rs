@@ -106,8 +106,9 @@ fn blocks_of(page: &str, text: &str) -> Vec<Block> {
 /// The languages a fence may name. Anything else (a misspelt `colibri`, a fence with no
 /// language) is a mistake that would let a sample escape the checks.
 ///
-/// `rust` blocks are not run here: the ones in `embedding.md` are compiled and run as
-/// documentation tests of the `colibri-std` crate (see `GuideEmbedding` in its `lib.rs`).
+/// `rust` blocks are not run here: the ones in `embedding.md` and `rust-bindings.md` are compiled
+/// and run as documentation tests of the `colibri-std` crate (`GuideEmbedding` and
+/// `GuideRustBindings` in its `lib.rs`), and no other page may have one.
 /// `python` and `go` blocks are comparisons, which only have to be there.
 const LANGUAGES: &[&str] = &[
     "colibri", "output", "toml", "sh", "console", "text", "rust", "python", "go",
@@ -552,23 +553,43 @@ fn the_guide_has_its_pages_and_samples() {
     assert!(names.contains(&"tutorial.md"), "{names:?}");
     assert!(names.contains(&"tour.md"), "{names:?}");
     assert!(names.contains(&"builtins.md"), "{names:?}");
+    // The least number of ```colibri samples a page must have. The pages about commands, Rust
+    // code and manifests have fewer programs to show (their other blocks are checked too: the
+    // packages' manifests, the Rust code as doc tests), but not none.
+    let floor = |name: &str| match name {
+        "README.md" | "install.md" => 0,
+        "rust-bindings.md" => 0,
+        "embedding.md" => 0,
+        "packages.md" => 3,
+        "ffi.md" | "tools.md" => 4,
+        _ => 10,
+    };
+    for page in [
+        "packages.md",
+        "testing.md",
+        "tasks.md",
+        "tools.md",
+        "embedding.md",
+        "from-python-and-go.md",
+        "ffi.md",
+    ] {
+        assert!(names.contains(&page), "{page} is missing: {names:?}");
+    }
     for (name, text) in &pages {
         let blocks = blocks_of(name, text);
         let samples = blocks.iter().filter(|b| b.lang == "colibri").count();
-        // (The pages on Rust bindings, installing, the tools and embedding are about commands and
-        // Rust code: they have no, or few, Colibri programs to show.)
-        if ![
-            "README.md",
-            "rust-bindings.md",
-            "install.md",
-            "tools.md",
-            "embedding.md",
-            "packages.md",
-            "ffi.md",
-        ]
-        .contains(&name.as_str())
-        {
-            assert!(samples >= 10, "{name} has only {samples} colibri samples");
+        let least = floor(name);
+        assert!(
+            samples >= least,
+            "{name} has only {samples} colibri samples, and needs {least}"
+        );
+        // Rust blocks are compiled by doc tests (`GuideEmbedding` and `GuideRustBindings` in
+        // `colibri-std`), and only on these two pages; anywhere else they would go unchecked.
+        if !["embedding.md", "rust-bindings.md"].contains(&name.as_str()) {
+            assert!(
+                blocks.iter().all(|b| b.lang != "rust"),
+                "{name} has a `rust` block that no doc test compiles"
+            );
         }
         let problems = fence_problems(name, &blocks);
         assert!(problems.is_empty(), "\n{}", problems.join("\n"));

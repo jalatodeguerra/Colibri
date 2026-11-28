@@ -20,6 +20,7 @@ program built the way this page describes.
 - [Budgets and the memory limit](#budgets-and-the-memory-limit)
 - [Coroutines and `tick`](#coroutines-and-tick)
 - [The standard library](#the-standard-library)
+- [Thread tasks in an embedded program](#thread-tasks-in-an-embedded-program)
 - [Interface files](#interface-files)
 - [Running a script's tests from the host](#running-a-scripts-tests-from-the-host)
 
@@ -479,7 +480,8 @@ fn hog() -> int {
 ```
 
 Other builder settings worth knowing: `max_call_depth` (how deep scripts may recurse),
-`worker_threads` (the pool that runs [thread tasks](tasks.md): by default one thread for each core),
+`worker_threads` (the pool that runs [thread tasks](tasks.md): by default one thread for each core;
+see [below](#thread-tasks-in-an-embedded-program)),
 and `feature("name")` and `release()`, which decide `@when` conditions as `--feature` and
 `--release` do.
 
@@ -561,6 +563,45 @@ fn main() {
     )?;
     vm.run_main()?;
     assert_eq!(out.contents(), "314.0\n[1,2,3]\n");
+    Ok(())
+}
+```
+
+## Thread tasks in an embedded program
+
+A worker thread builds a `Vm` of its own for each program, and that `Vm` knows only what the
+host tells it. `VmBuilder::worker_setup` takes a function that runs on every worker's fresh `Vm`
+before the program is loaded; it registers what tasks may call, as the host did for the main `Vm`.
+Without it a task that calls the standard library, or any host function, panics with a message
+that says the function is not available in a thread task. What the setup registers must be
+declared the same as on the main `Vm`, and the main `Vm`'s capabilities apply. `Vm::load_source`
+and the other loaders give the workers the program to build from.
+
+```rust
+use colibri_runtime as colibri;
+
+fn main() -> Result<(), colibri::Error> {
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder()
+        .stdout(Box::new(out.clone()))
+        .worker_setup(|worker| {
+            colibri_std::install(worker).expect("the standard library registers");
+        })
+        .build();
+    colibri_std::install(&mut vm)?;
+    vm.load_source(
+        "main.colibri",
+        r#"
+import math
+
+fn main() {
+    let t = task.run(fn() => math.floor(2.5))
+    print(t.join().expect("the task"))
+}
+"#,
+    )?;
+    vm.run_main()?;
+    assert_eq!(out.contents(), "2.0\n");
     Ok(())
 }
 ```

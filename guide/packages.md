@@ -17,8 +17,8 @@ the [tour](tour.md#modules-and-packages) has the short version.
 
 ## A new package
 
-`colibri new NAME` makes the folder `NAME` (it must not exist, or be empty) with a manifest, a
-`main.colibri` and a test:
+`colibri new NAME` makes the folder `NAME` (it must not exist, or be empty) with a manifest and a
+`main.colibri` that has a test in it:
 
 ```console
 $ colibri new hello

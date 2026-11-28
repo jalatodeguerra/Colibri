@@ -69,12 +69,14 @@ fn native(m: &mut colibri::Module<'_>) -> Result<(), colibri::Error> {
     Ok(())
 }
 
+// (This `main` only lets the page's sample compile as a program; a binding crate has none.)
 fn main() {}
 ```
 
 The package names the crate under `[rust-dependencies]` (`native = { path = "native/" }` as above);
 the key is what `import` uses, and `colibri bindings` writes its interface to `native.cbi`. Then
-the script uses it like any module:
+the script uses it like any module (this sample is not run by the guide's tests, since the module
+comes from the Rust crate):
 
 ```text
 import native
@@ -89,8 +91,7 @@ fn main() {
 
 Parameters and results are the types that cross into Colibri: numbers, `bool`, `String` and `&str`,
 `Vec<T>` (a list), `Option<T>`, `Result<T, E>` for any `E` that can be displayed (an `err` in
-Colibri), tuples, and exported types. A function that panics gives the script a panic that names it,
-and the program goes on. A struct marked `#[colibri::export(value)]` crosses by value and becomes a
+Colibri), tuples, and exported types. A Rust function that panics gives the script a Colibri panic that names it, not a crash. A struct marked `#[colibri::export(value)]` crosses by value and becomes a
 Colibri `struct`. [`examples/bindings`](../examples/bindings) is a complete package, with a Rust
 crate wrapping two others.
 

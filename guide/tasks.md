@@ -8,7 +8,7 @@ Colibri has two ways to do several things at once, and they are for different pr
   freely and need no locks.
 - A **thread task** (`task.run(f)`) runs on a worker thread, in parallel with the program and with
   other tasks. Use it when the program spends its time **computing** and one core is not enough.
-  A task has objects of its own, so it never shares anything either, and needs no locks.
+  A task has objects of its own, so it shares nothing by default, and needs no locks.
 
 Both are ordinary calls: there is no `async` and no `await`, and a function does not change its
 type to wait or to run elsewhere. This page is about how the two fit together. The
@@ -58,8 +58,8 @@ stops with it. That is the moment to reach for a task.
 value, or an `err` if the task panicked, ran out of budget or ran out of memory. The program goes
 on either way.
 
-The workers are a pool with one thread for each core. Starting a task and copying what it captures are not free, so give a task real work: a loop
-over a million items, not one addition.
+The workers are a pool with one thread for each core. Starting a task and copying what it captures
+are not free, so give a task real work: a loop over a million items, not one addition.
 
 ```colibri
 fn sum_to(n: int) -> int {
@@ -193,8 +193,11 @@ started.
 
 ## What cannot cross
 
-Anything that is only meaningful on the thread that made it is refused when the task starts, with
-the path to the part that is the problem: a host handle such as a `net.Conn`, an iterator, and a `Coroutine`, `CoGroup`, `Signal` or `Task`. Open the connection inside the task instead; send plain data, a `Shared` or a `Channel`.
+Anything that is only meaningful on the thread that made it is refused, with the path to the part
+that is the problem: at the `task.run` where the checker can see the type, and when the task
+starts where it cannot. That covers a host handle such as a `net.Conn`, an iterator, and a
+`Coroutine`, `CoGroup`, `Signal` or `Task`. Open the connection inside the task instead; send
+plain data, a `Shared` or a `Channel`.
 
 ```colibri,error
 fn main() -> Result[()] {
@@ -220,8 +223,10 @@ fn main() -> Result[()] {
 }
 ```
 
-Host functions work in a task only if the host registered them for workers. The standard library
-does. Thread tasks do not exist in a web build, where `task.run` is a compile error.
+Host functions work in a task only if the host registered them for workers. Under `colibri` the
+standard library is registered; a Rust program that embeds Colibri does it with
+[`worker_setup`](embedding.md#thread-tasks-in-an-embedded-program). Thread tasks do not exist in a
+web build, where `task.run` is a compile error.
 
 ## Talking: channels
 

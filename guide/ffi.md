@@ -14,7 +14,7 @@ the `unsafe` block that raw pointers need. The web build does not have `extern` 
 A word of caution first. The compiler checks that a call matches your declaration. It cannot check
 that your declaration matches the C function, and a wrong one is undefined behaviour, as it is in C.
 The samples on this page are checked and formatted but not run by the guide's tests, because the
-libraries they load are named differently on each operating system; they were run on Linux.
+libraries they load are named differently on each operating system.
 
 ## Declaring functions
 

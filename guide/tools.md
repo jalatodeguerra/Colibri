@@ -61,8 +61,8 @@ formatted by a test.
 nothing. It is fast and has no effects, so run it as often as you like. It prints every error it
 finds, with the place and often a hint, and exits with 1 if there was one. Warnings are printed
 too and do not change the exit code. The ones you will meet are an `unused mut` (a `let mut` or
-`mut` parameter that is never assigned), a `Result` that was dropped, and a use of something marked
-`@deprecated`.
+`mut` parameter that is never assigned), an unused variable, code that can never run, a `Result`
+that was dropped, and a use of something marked `@deprecated`.
 
 ```colibri
 fn average(xs: List[int]) -> float? {
@@ -184,6 +184,10 @@ fn restore_state(s: str) {
     score = str.parse_int(s) or 0
 }
 
+struct Player {
+    name: str
+}
+
 fn tick() {
     while true {
         score += 1
@@ -197,8 +201,8 @@ fn main() {
 }
 ```
 
-Add a field to a struct in this file and save: the tool prints `colibri: restarted (the functions
-or their signatures changed, state carried)` and the score goes on from where it was. The edits
+Add a field to `Player` and save: the tool prints `colibri: restarted (a struct, class, enum or
+interface changed, state carried)` and the score goes on from where it was. The edits
 are applied while the program is waiting, between event-loop ticks, so a program that never waits
 cannot be reloaded. The editor's debugger does the same with `"watch": true` in its launch
 configuration. `--watch` does not combine with `--leaks` or `--profile`.
@@ -260,9 +264,7 @@ a
 
 With `--leaks=error` the exit code is 1 when there is a leak, which suits CI, and
 `colibri test --leaks` checks each test. A cycle is reported when it passes through a class object
-or a closure; a cycle made only of lists, maps and sets is not seen. A cycle leaked inside a thread
-task is not seen by `colibri test --leaks`, and `colibri run --leaks` reports it when the program
-ends.
+or a closure; a cycle made only of lists, maps and sets is not seen.
 
 ## The profiler
 
