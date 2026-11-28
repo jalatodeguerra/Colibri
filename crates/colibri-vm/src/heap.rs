@@ -35,7 +35,7 @@ impl Machine {
     ) -> SmallVec<A> {
         let mut out = SmallVec::with_capacity(regs.len());
         for &r in regs {
-            out.push(fiber.regs[base + usize::from(r)].clone());
+            out.push(fiber.regs[base + usize::from(r)].dup());
         }
         out
     }
