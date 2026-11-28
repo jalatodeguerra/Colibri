@@ -202,13 +202,16 @@ jobs:
   # example), which saves downloading and compiling the third-party crates; the engine's own
   # crates have new modification times in every checkout, so both runners (the one `run` uses and
   # the release one `build` ships) are compiled again on every run: expect 4 to 8 minutes a system.
+  # The same job then runs the optional `sqlite` package (`packages/sqlite/smoke.sh`: its tests, and
+  # an example project that depends on it, built into one executable): two more runners and SQLite's
+  # C source compiled by the `cc` crate, so about as long again.
   bindings:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       COLIBRI_SOURCE: ${{ github.workspace }}
     steps:
@@ -216,12 +219,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p colibri-lang --bin colibri
-      - name: The crate of the example is formatted
-        run: cargo fmt --check --manifest-path examples/bindings/native/Cargo.toml
+      - name: The crates of the example and of the sqlite package are formatted
+        run: |
+          cargo fmt --check --manifest-path examples/bindings/native/Cargo.toml
+          cargo fmt --check --manifest-path packages/sqlite/native/Cargo.toml
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/colibri-home
-          key: bindings-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'examples/bindings/**') }}
+          key: bindings-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'examples/bindings/**', 'packages/sqlite/**') }}
           restore-keys: bindings-${{ runner.os }}-
       - name: The bindings example
         shell: bash
@@ -229,3 +234,9 @@ jobs:
           COLIBRI_HOME: ${{ runner.temp }}/colibri-home
           EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
         run: bash examples/bindings/smoke.sh "target/release/colibri$EXE"
+      - name: The sqlite package
+        shell: bash
+        env:
+          COLIBRI_HOME: ${{ runner.temp }}/colibri-home
+          EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: bash packages/sqlite/smoke.sh "target/release/colibri$EXE"

@@ -276,7 +276,8 @@ audio = { path = "../audio", features = ["wav"], default-features = false }
 - `[build] assets = ["data/", "img/*.png"]` lists files that `import assets` reads from the
   package folder under `run` and `test`, and from inside the executable after `colibri build`.
 - `[rust-dependencies]` lists Rust crates that the package calls; see
-  [Rust bindings](rust-bindings.md). The optional [`sqlite`](../packages/sqlite) package is one that depends on a Rust crate.
+  [Rust bindings](rust-bindings.md). The optional [`sqlite`](../packages/sqlite) package is one
+  that depends on a Rust crate.
 
 A key that the manifest does not know is an error that lists the keys that are allowed, so a
 misspelt table never turns into nothing. A manifest that holds a credential (a URL with a
