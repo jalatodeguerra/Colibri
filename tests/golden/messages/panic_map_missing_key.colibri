@@ -1,0 +1,5 @@
+fn main() {
+    let m = Map[str, int]()
+    print(m["k"])
+}
+// panic: key "k" not found in map

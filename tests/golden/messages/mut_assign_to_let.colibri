@@ -1,0 +1,5 @@
+fn main() {
+    let count = 0
+    count = 1  // error: cannot assign to the variable `count`, which is not mutable // help: declare it with `let mut count = ...` to allow changing it
+    print(count)
+}

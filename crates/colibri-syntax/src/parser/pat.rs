@@ -93,8 +93,23 @@ impl Parser<'_> {
     /// `some(p)`, `ok(p)`, `err(p)`
     fn parse_wrapper_pat(&mut self) -> PResult<Pat> {
         let start = self.start();
+        let word_span = self.tok().span;
         let word = self.bump().kind;
-        self.expect(&TokenKind::LParen)?;
+        if !self.at(&TokenKind::LParen) {
+            let text = word.fixed_text().unwrap_or_default();
+            let diag = Diagnostic::error(
+                format!("`{text}` is a reserved word and cannot be used as a name"),
+                word_span,
+            )
+            .with_hint(match text {
+                "some" => "`some` belongs to `Option`, where it is written `some(value)`; pick another name, such as `some_value`".to_string(),
+                _ => format!(
+                    "`{text}` belongs to `Result`, where it is written `{text}(value)`; pick another name, such as `{text}_value`"
+                ),
+            });
+            return self.fail(diag);
+        }
+        self.bump();
         let inner = Box::new(self.parse_pat()?);
         self.eat(&TokenKind::Comma);
         self.expect(&TokenKind::RParen)?;

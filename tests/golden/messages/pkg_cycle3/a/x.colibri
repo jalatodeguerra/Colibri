@@ -1,0 +1,2 @@
+import b.y  // error: import cycle between packages: `a` -> `b` -> `c` -> `a` // help: files of one package may import each other, but packages may not import in a circle; move what they share into a third package
+pub fn run() {}

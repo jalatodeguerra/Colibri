@@ -1,0 +1,4 @@
+fn main() {
+    let o: int? = some(1)
+    print(o + 1)  // error: cannot apply `+` to `int?` and `{integer}` // help: an optional number may be `none`: unwrap it first with `x or 0`, `if let some(v) = x`, or `x.expect("message")`
+}

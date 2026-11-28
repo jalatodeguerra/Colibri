@@ -1,0 +1,6 @@
+fn name() -> str {
+    return 3  // error: expected `str`, found `{integer}` // help: values are not converted to text implicitly; interpolate it in a string, like `"{x}"`
+}
+fn main() {
+    print(name())
+}

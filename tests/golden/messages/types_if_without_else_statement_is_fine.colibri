@@ -1,0 +1,11 @@
+fn main() {
+    let c = true
+    if c {
+        print("yes")
+    }
+    let unit = if c { print("again") }
+    print(unit)
+}
+// expect: yes
+// expect: again
+// expect: ()

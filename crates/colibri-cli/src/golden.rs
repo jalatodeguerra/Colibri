@@ -131,6 +131,37 @@ fn parse_only(value: &str) -> Result<Only, String> {
     })
 }
 
+/// How a diagnostic's help line is matched: the located message of a diagnostic with a hint is
+/// `message`, a newline and `help: hint`.
+const HELP_MARK: &str = "\nhelp: ";
+
+/// Whether a wanted text matches a located message: a help text (`\nhelp: ...`) is matched
+/// against the help line, and a message text only against the message before it.
+fn wanted_in(located: &str, wanted: &str) -> bool {
+    if wanted.starts_with(HELP_MARK) {
+        located.contains(wanted)
+    } else {
+        located
+            .split(HELP_MARK)
+            .next()
+            .unwrap_or("")
+            .contains(wanted)
+    }
+}
+
+/// Adds a `// error:` or `// warning:` directive. Its text may end in `// help: text`, which
+/// the diagnostic's help line must contain; the message part must be contained in the
+/// message, as before.
+fn push_with_help(out: &mut Vec<(usize, String)>, line: usize, text: &str) {
+    match text.split_once("// help:") {
+        Some((message, help)) => {
+            out.push((line, message.trim().to_string()));
+            out.push((line, format!("{HELP_MARK}{}", help.trim())));
+        }
+        None => out.push((line, text.trim().to_string())),
+    }
+}
+
 /// Parses the directives of a golden file.
 pub fn parse_directives(source: &str) -> Directives {
     let mut d = Directives::default();
@@ -149,9 +180,9 @@ pub fn parse_directives(source: &str) -> Directives {
                 d.expect
                     .push(v.strip_prefix(' ').unwrap_or(v).trim_end().to_string());
             } else if let Some(v) = comment.strip_prefix("error:") {
-                d.errors.push((i + 1, v.trim().to_string()));
+                push_with_help(&mut d.errors, i + 1, v);
             } else if let Some(v) = comment.strip_prefix("warning:") {
-                d.warnings.push((i + 1, v.trim().to_string()));
+                push_with_help(&mut d.warnings, i + 1, v);
             } else if let Some(v) = comment.strip_prefix("panic:") {
                 d.panic.push(v.trim().to_string());
             } else if let Some(v) = comment.strip_prefix("main-err:") {
@@ -524,7 +555,11 @@ fn run_with(
                     None => file.to_string(),
                 };
                 let file = if file == blank { String::new() } else { file };
-                (file, line as usize, d.message.clone())
+                let message = match &d.hint {
+                    Some(hint) => format!("{}{HELP_MARK}{hint}", d.message),
+                    None => d.message.clone(),
+                };
+                (file, line as usize, message)
             })
             .collect::<Vec<_>>()
     };
@@ -709,7 +744,7 @@ pub fn check_package(p: &PackageDirectives, outcome: &Outcome) -> Result<(), Str
             for (file, line, text) in &errors_wanted {
                 if !errors
                     .iter()
-                    .any(|(f, l, m)| f == file && l == line && m.contains(text.as_str()))
+                    .any(|(f, l, m)| f == file && l == line && wanted_in(m, text))
                 {
                     problems.push(format!(
                         "expected error on {} containing {text:?}",
@@ -720,7 +755,7 @@ pub fn check_package(p: &PackageDirectives, outcome: &Outcome) -> Result<(), Str
             for (file, line, msg) in errors {
                 if !errors_wanted
                     .iter()
-                    .any(|(f, l, t)| f == file && l == line && msg.contains(t.as_str()))
+                    .any(|(f, l, t)| f == file && l == line && wanted_in(msg, t))
                 {
                     problems.push(format!("unexpected error on {}: {msg}", at(file, *line)));
                 }
@@ -836,7 +871,7 @@ fn compare_warnings(
     for (file, line, text) in expected {
         if !actual
             .iter()
-            .any(|(f, l, m)| f == file && l == line && m.contains(text.as_str()))
+            .any(|(f, l, m)| f == file && l == line && wanted_in(m, text))
         {
             problems.push(format!(
                 "expected warning on {} containing {text:?}",
@@ -850,7 +885,7 @@ fn compare_warnings(
         }
         if !expected
             .iter()
-            .any(|(f, l, t)| f == file && l == line && msg.contains(t.as_str()))
+            .any(|(f, l, t)| f == file && l == line && wanted_in(msg, t))
         {
             problems.push(format!("unexpected warning on {}: {msg}", at(file, *line)));
         }

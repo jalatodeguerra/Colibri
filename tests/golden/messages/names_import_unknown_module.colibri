@@ -1,0 +1,4 @@
+import mth  // error: no module `mth` // help: did you mean the standard library module `math`?
+fn main() {
+    print(1)
+}

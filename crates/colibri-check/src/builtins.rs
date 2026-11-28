@@ -746,18 +746,25 @@ impl FnCtx<'_, '_> {
                 return Ok(self.check_enumerate(recv, args, span));
             }
             self.check_args_loosely(args);
-            let shown = self.show(&recv_ty);
+            let shown = self.show_defaulted(&recv_ty);
             let diag = Diagnostic::error(
                 format!("`{shown}` has no method `{}`", name.name),
                 name.span,
             );
-            let hint = match name.name.as_str() {
-                "push_back" | "append" | "add" => {
-                    Some("use `push` to add to the end of a list".to_string())
-                }
-                _ => suggest::closest(&name.name, candidates.iter().copied())
-                    .map(|s| format!("did you mean `{s}`?")),
-            };
+            let hint = suggest::foreign_method_hint(&name.name, &shown)
+                .or_else(|| {
+                    suggest::closest(&name.name, candidates.iter().copied())
+                        .map(|s| format!("did you mean `{s}`?"))
+                })
+                .or_else(|| {
+                    shown.ends_with('?').then(|| {
+                        format!(
+                            "the value may be `none`: unwrap it first (`if let some(v) = x`, `x or default`, `x.expect(\"message\")`) to call `{}`; an optional itself has: {}",
+                            name.name,
+                            candidates.join(", ")
+                        )
+                    })
+                });
             let hint =
                 hint.unwrap_or_else(|| format!("its methods are: {}", candidates.join(", ")));
             self.ck.report(diag.with_hint(hint));

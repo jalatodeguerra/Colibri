@@ -1,0 +1,4 @@
+fn double(n: int) -> int => n * 2
+fn main() {
+    print(double("4"))  // error: expected `int`, found `str` // help: text is not a number; to read a number out of text use `import str` and `str.parse_int(s)` or `str.parse_float(s)` (both give a `Result`)
+}

@@ -83,6 +83,20 @@ impl InferCtx {
         })
     }
 
+    /// `ty` for a message about something other than the literal itself (a missing method, a
+    /// loop over a value): an untyped literal reads as the type it would default to, so
+    /// `List[{integer}]` shows as `List[int]`.
+    pub fn display_ty_defaulted(&self, ty: &Ty) -> Ty {
+        self.map(ty, &mut |v| {
+            let name = match self.vars[v.0 as usize].kind {
+                VarKind::IntLit => "int",
+                VarKind::FloatLit => "float",
+                VarKind::General => "_",
+            };
+            Ty::Param(ParamId(u32::MAX), name.into())
+        })
+    }
+
     /// Like [`InferCtx::resolve`], but unbound literal variables become their default (`int`,
     /// `float`) and unbound general variables become [`Ty::Error`]. Returns whether a general
     /// variable was left unresolved.

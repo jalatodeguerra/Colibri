@@ -1,0 +1,8 @@
+fn show(r: Result[int]) -> str {
+    return match r {  // error: non-exhaustive `match`: missing case: err(_) // help: add an arm for the missing case, or a `_ =>` arm to cover the rest
+        ok(n) => "{n}"
+    }
+}
+fn main() {
+    print(show(ok(1)))
+}

@@ -1,0 +1,8 @@
+fn sign(n: int) -> int {
+    if n > 0 {
+        return 1
+    }
+}  // error: `sign` must return `int`, but its body can end without returning // help: end every path with `return value`
+fn main() {
+    print(sign(1))
+}

@@ -1,0 +1,5 @@
+// allow: unused
+fn main() {
+    let value = 1
+    print(values)  // error: unknown name `values` // help: did you mean `value`?
+}

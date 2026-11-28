@@ -1,0 +1,7 @@
+fn main() {
+    let a = true
+    let b = false
+    if a and b {  // error: `and` is not an operator in Colibri // help: use `&&` instead of `and`
+        print("x")
+    }
+}

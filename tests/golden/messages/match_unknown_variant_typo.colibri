@@ -1,0 +1,13 @@
+enum Light {
+    Red
+    Yellow
+    Green
+}
+fn main() {
+    let l = Light.Red
+    match l {
+        Red => print("r")
+        Yelow => print("y")  // error: the enum `Light` has no variant `Yelow` // help: did you mean `Yellow`?
+        Green => print("g")
+    }
+}

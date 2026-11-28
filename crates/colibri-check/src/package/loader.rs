@@ -1451,19 +1451,16 @@ impl<'a> Loader<'a> {
                 .push(Diagnostic::error(message, span).with_hint(*hint));
             return;
         }
+        let available = self.std_module_names();
         if names[0] == "std" {
-            let available: Vec<&str> = self
-                .host_modules
-                .iter()
-                .filter_map(|m| m.strip_prefix(crate::host::STD_PREFIX))
-                .chain(
-                    self.std_sources
-                        .iter()
-                        .filter_map(|(m, _)| m.strip_prefix(crate::host::STD_PREFIX)),
-                )
-                .collect();
+            let near = match names {
+                ["std", name] => crate::suggest::closest(name, available.iter().copied()),
+                _ => None,
+            };
             let hint = if available.is_empty() {
                 "this program was checked without the standard library".to_string()
+            } else if let Some(near) = near {
+                format!("did you mean `std.{near}`?")
             } else {
                 format!("the standard library modules are {}", available.join(", "))
             };
@@ -1489,6 +1486,10 @@ impl<'a> Loader<'a> {
                 return;
             }
         }
+        let near_std = match names {
+            [name] => crate::suggest::closest(name, available.iter().copied()),
+            _ => None,
+        };
         let mut rel: PathBuf = names.iter().collect();
         let folder = t.root.join(&rel);
         rel.set_extension(SOURCE_EXT);
@@ -1499,6 +1500,9 @@ impl<'a> Loader<'a> {
                 names[0],
                 self.fs.display_name(&self.trees[*dep].root)
             ));
+        }
+        if let Some(near) = near_std {
+            hint = format!("did you mean the standard library module `{near}`? ({hint})");
         }
         if self.fs.is_dir(&folder) {
             let modules: Vec<String> = self
@@ -1519,6 +1523,19 @@ impl<'a> Loader<'a> {
             }
         }
         self.diags.push(diag.with_hint(hint));
+    }
+
+    /// The names of the standard library modules (`math`): the host's and the embedded ones.
+    fn std_module_names(&self) -> Vec<&str> {
+        self.host_modules
+            .iter()
+            .filter_map(|m| m.strip_prefix(crate::host::STD_PREFIX))
+            .chain(
+                self.std_sources
+                    .iter()
+                    .filter_map(|(m, _)| m.strip_prefix(crate::host::STD_PREFIX)),
+            )
+            .collect()
     }
 
     /// Orders the modules, finds cycles between packages and assembles the result.
@@ -1590,6 +1607,11 @@ impl<'a> Loader<'a> {
         }
         let mut files = Vec::with_capacity(n);
         let mut metas = Vec::with_capacity(n);
+        let std_modules: Vec<String> = self
+            .std_module_names()
+            .into_iter()
+            .map(String::from)
+            .collect();
         for &old in &order {
             let Some(disc) = self.discs[old].take() else {
                 continue;
@@ -1615,6 +1637,7 @@ impl<'a> Loader<'a> {
                 std: disc.std,
                 imports,
                 excluded: disc.excluded,
+                std_modules: std_modules.clone(),
             });
             files.push(disc.file);
         }

@@ -1,0 +1,7 @@
+fn main() {
+    let n = 3
+    match n {
+        "three" => print("3")  // error: this pattern is a `str`, but the value is an `int`
+        _ => print("other")
+    }
+}

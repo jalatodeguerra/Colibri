@@ -644,6 +644,10 @@ impl Parser<'_> {
     }
 
     fn unexpected_expr<T>(&mut self) -> PResult<T> {
+        if *self.kind() == TokenKind::Error {
+            // The lexer reported what is wrong with this token; saying it again adds nothing.
+            return Err(Failed);
+        }
         let message = format!("expected an expression, found {}", self.describe());
         let mut diag = Diagnostic::error(message, self.found_span());
         match self.kind() {
@@ -654,6 +658,15 @@ impl Parser<'_> {
             }
             TokenKind::Else => {
                 diag = diag.with_hint("`else` must follow the `}` of an `if` block");
+            }
+            TokenKind::Pipe => {
+                diag = diag.with_hint(
+                    "closures are written with `fn`: `fn(x: int) => x + 1`, or `fn(x: int) { ... }` for a block",
+                );
+            }
+            TokenKind::Plus if self.toks[self.pos.saturating_sub(1)].kind == TokenKind::Plus => {
+                diag =
+                    diag.with_hint("there is no `++`: write `x += 1` to change a variable by one");
             }
             TokenKind::Mut => {
                 diag = diag.with_hint(match (self.nth(1), self.nth(2)) {

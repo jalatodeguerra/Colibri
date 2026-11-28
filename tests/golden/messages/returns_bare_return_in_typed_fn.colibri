@@ -1,0 +1,6 @@
+fn f() -> int {
+    return  // error: `return` needs a value of type `int`
+}
+fn main() {
+    print(f())
+}

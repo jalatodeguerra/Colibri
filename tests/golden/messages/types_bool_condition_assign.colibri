@@ -1,0 +1,6 @@
+fn main() {
+    let mut x = 1
+    if x = 2 {  // error: expected a condition after `if`, found assignment `=` // help: to compare, use `==`; assignment is a statement and cannot be used as a condition
+        print(x)
+    }
+}

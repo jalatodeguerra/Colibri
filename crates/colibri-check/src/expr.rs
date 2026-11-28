@@ -781,8 +781,22 @@ impl FnCtx<'_, '_> {
             );
         } else if let Some(hint) = self.hint_number_on_the_left(op, &l.ty, &r.ty) {
             diag = diag.with_hint(hint);
+        } else if lt == "str"
+            && matches!(op, AstBin::Add)
+            && (matches!(rt.as_str(), "{integer}" | "{float}" | "bool" | "char" | "float" | "f32")
+                || IntTy::from_name(&rt).is_some())
+        {
+            diag = diag.with_hint(
+                "`+` joins two strings only; to put a value in a string, interpolate it: `\"n = {n}\"`",
+            );
         } else if lt == "str" || rt == "str" {
             diag = diag.with_hint("both sides must have the same type");
+        } else if lt.strip_suffix('?').is_some_and(crate::body::numeric_name)
+            || rt.strip_suffix('?').is_some_and(crate::body::numeric_name)
+        {
+            diag = diag.with_hint(
+                "an optional number may be `none`: unwrap it first with `x or 0`, `if let some(v) = x`, or `x.expect(\"message\")`",
+            );
         }
         self.ck.report(diag);
         false
@@ -807,7 +821,40 @@ impl FnCtx<'_, '_> {
         } else {
             BlockMode::Stmts
         };
-        let then_block = self.check_block(then, then_mode);
+        // Used as a value, an `if` without `else` is only fine when its block has no value of
+        // its own: look at the tail to tell (the block is checked once, as a value).
+        // Where `()` is wanted (or the type is not known yet, as for the body of a function
+        // or closure without a declared return type) the value is dropped as before.
+        let value_use = else_.is_none()
+            && match mode {
+                BlockMode::Value(None) => true,
+                BlockMode::Value(Some(t)) => match self.infer.shallow(t) {
+                    Ty::Unit => false,
+                    Ty::Infer(_) => self.arrow_body != Some(span),
+                    _ => true,
+                },
+                BlockMode::Stmts => false,
+            };
+        let then_block = self.check_block(
+            then,
+            if value_use {
+                BlockMode::Value(None)
+            } else {
+                then_mode
+            },
+        );
+        if value_use {
+            let ty = self.infer.shallow(&then_block.ty);
+            if !matches!(ty, Ty::Unit | Ty::Never | Ty::Error) {
+                let shown = self.show_defaulted(&ty);
+                self.ck.report(
+                    Diagnostic::error("an `if` without `else` has no value", span)
+                        .with_label(then.span, format!("this block gives `{shown}`, but without an `else` the `if` gives nothing when the condition is false"))
+                        .with_hint("add an `else` branch that gives the other value"),
+                );
+                return self.error_expr(span);
+            }
+        }
         let Some(else_expr) = else_ else {
             return self.mk(
                 hir::ExprKind::If {

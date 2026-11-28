@@ -1,0 +1,4 @@
+fn main() {
+    let xs = [1]
+    xs.len() = 3  // error: cannot assign to this expression // help: the left side must be a variable, a field or an index
+}

@@ -1,0 +1,4 @@
+fn main() {
+    let xs = [1]
+    xs.append(2)  // error: `List[int]` has no method `append` // help: use `push` to add to the end of a list
+}

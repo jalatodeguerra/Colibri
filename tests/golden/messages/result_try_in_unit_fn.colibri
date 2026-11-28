@@ -1,0 +1,5 @@
+fn parse() -> Result[int] => ok(1)
+fn main() {
+    let n = parse()?  // error: `?` on a `Result` needs a function that returns `Result`, but this one returns `()` // help: make the function return `Result[T]`, or handle the failure here with `or`, `match` or `.expect(..)`
+    print(n)
+}

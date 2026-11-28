@@ -1,0 +1,5 @@
+// allow: unused
+fn main() {
+    let count = 1
+    print(cuont)  // error: unknown name `cuont` // help: did you mean `count`?
+}

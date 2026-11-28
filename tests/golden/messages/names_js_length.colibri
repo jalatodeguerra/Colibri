@@ -1,0 +1,4 @@
+fn main() {
+    let s = "abc"
+    print(s.length())  // error: `str` has no method `length` // help: the number of items is `len()`
+}

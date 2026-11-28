@@ -332,7 +332,19 @@ pub fn from_tables(
                     table.span,
                 )
                 .with_hint(
-                    "`colibri.toml` has `[package]`, `[dependencies]`, `[rust-dependencies]`, `[features]` and `[build]`",
+                    if table.path.first().map(String::as_str) == Some("dev-dependencies") {
+                        "there are no dev dependencies: tests use the packages in `[dependencies]`".to_string()
+                    } else {
+                    match table.path.first().and_then(|name| {
+                        crate::suggest::closest(
+                            name,
+                            ["package", "dependencies", "rust-dependencies", "features", "build"],
+                        )
+                    }) {
+                        Some(near) => format!("did you mean `[{near}]`?"),
+                        None => "`colibri.toml` has `[package]`, `[dependencies]`, `[rust-dependencies]`, `[features]` and `[build]`".to_string(),
+                    }
+                    },
                 ),
             ),
         }
@@ -570,7 +582,18 @@ fn package(
                     format!("unknown key `{other}` in `[package]`"),
                     entry.key_span,
                 )
-                .with_hint("the keys are `name`, `ffi`, `allow-ffi` and `allow-rust`"),
+                .with_hint(match other {
+                    "version" | "edition" | "authors" | "description" | "license" => {
+                        format!("a package has no `{other}` key: the keys are `name`, `ffi`, `allow-ffi` and `allow-rust`; a dependency is picked by `path`, or by `git` with `rev`, `tag` or `branch`")
+                    }
+                    _ => match crate::suggest::closest(
+                        other,
+                        ["name", "ffi", "allow-ffi", "allow-rust"],
+                    ) {
+                        Some(near) => format!("did you mean `{near}`?"),
+                        None => "the keys are `name`, `ffi`, `allow-ffi` and `allow-rust`".to_string(),
+                    },
+                }),
             ),
         }
     }

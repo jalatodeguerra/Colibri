@@ -1,0 +1,4 @@
+fn main() {
+    let n = 5
+    print(n.length())  // error: `int` has no method `length` // help: its methods are: wrapping_add, wrapping_sub, wrapping_mul, checked_add, checked_sub, checked_mul, checked_div, saturating_add, saturating_sub, saturating_mul, abs, min, max, pow
+}

@@ -1,0 +1,5 @@
+fn main() {
+    let total = 3
+    assert(total == 4, "total should be four")
+}
+// panic: total should be four

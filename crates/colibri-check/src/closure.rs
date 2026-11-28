@@ -249,7 +249,9 @@ impl FnCtx<'_, '_> {
     fn closure_body(&mut self, body: &FnBody, ret: &Ty) -> Block {
         match body {
             FnBody::Expr(e) => {
+                let outer = self.arrow_body.replace(e.span);
                 let value = self.check_expr(e, Some(ret));
+                self.arrow_body = outer;
                 self.expect(&value, ret, None);
                 let locals = self.pop_scope();
                 Block {

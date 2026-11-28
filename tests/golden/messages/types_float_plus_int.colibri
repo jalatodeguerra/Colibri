@@ -1,0 +1,5 @@
+fn main() {
+    let a = 1.5
+    let b = 2
+    print(a + b)  // error: cannot apply `+` to `float` and `int` // help: numbers of different types never mix (only `f32` widens to `float`); convert one side explicitly, for example `int(x)` or `f32(x)`, or write the literal with the right type
+}

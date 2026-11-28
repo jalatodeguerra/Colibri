@@ -1,0 +1,2 @@
+fn main() {  // error: unclosed `{` // help: add a matching `}` at the end
+    print(1)

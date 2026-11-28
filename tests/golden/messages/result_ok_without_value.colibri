@@ -1,0 +1,6 @@
+fn run() -> Result[int] {
+    return ok()  // error: `ok` takes exactly one value, found 0 // help: write `ok(x)`; for a `Result[()]` the value is `ok(())`
+}
+fn main() {
+    print(run() or 0)
+}

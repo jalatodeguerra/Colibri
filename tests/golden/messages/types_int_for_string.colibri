@@ -1,0 +1,5 @@
+fn main() {
+    let n = 5
+    let s: str = n  // error: expected `str`, found `int` // help: values are not converted to text implicitly; interpolate it in a string, like `"{x}"`
+    print(s)
+}

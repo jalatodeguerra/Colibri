@@ -183,6 +183,8 @@ pub(crate) struct Checker<'a> {
     /// What the host provides and which capabilities it granted.
     pub host: &'a HostEnv,
     /// Set while the items of the host interface are collected.
+    /// The standard library's module names, as the loader found them.
+    pub(crate) std_modules: Vec<String>,
     collecting_host: bool,
     /// How many host functions are declared so far.
     host_fn_count: u32,
@@ -475,6 +477,12 @@ impl<'a> Checker<'a> {
             alias_infos: Vec::new(),
             infinite_checked: 0,
             host,
+            std_modules: inputs
+                .iter()
+                .map(|m| &m.meta.std_modules)
+                .find(|m| !m.is_empty())
+                .cloned()
+                .unwrap_or_default(),
             collecting_host: false,
             host_fn_count: 0,
             host_typed: Vec::new(),
@@ -1489,6 +1497,23 @@ impl<'a> Checker<'a> {
             self.report(diag.with_hint(format!(
                 "the vector types are in the `vec` module: write `import vec` and then `vec.{name}`, or `import vec.{{{name}}}`"
             )));
+            return;
+        }
+        let alias = match name {
+            "String" | "string" | "Str" => Some("str"),
+            "Int" | "Integer" | "integer" | "long" | "Long" => Some("int"),
+            "Float" | "double" | "Double" | "f64" | "number" => Some("float"),
+            "Bool" | "boolean" | "Boolean" => Some("bool"),
+            "Char" | "character" => Some("char"),
+            "Vec" | "Array" | "array" | "list" | "ArrayList" => Some("List[T]"),
+            "HashMap" | "Dict" | "dict" | "map" | "Dictionary" => Some("Map[K, V]"),
+            "HashSet" | "set" => Some("Set[T]"),
+            "Option" | "Optional" | "Maybe" => Some("T?"),
+            "void" | "Void" | "unit" | "Unit" => Some("()"),
+            _ => None,
+        };
+        if let Some(alias) = alias {
+            self.report(diag.with_hint(format!("in Colibri this type is written `{alias}`")));
             return;
         }
         let known = ["int", "float", "bool", "str", "char", "i64", "f64"];

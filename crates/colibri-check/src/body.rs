@@ -192,6 +192,9 @@ pub(crate) struct FnCtx<'c, 'a> {
     pub done: Vec<DoneClosure>,
     /// How many errors the checker had when this body started.
     errors_at_start: usize,
+    /// The span of the `=> expression` body being checked: an `if` without `else` there keeps
+    /// the type of the body, which is `()` when the return type is not declared.
+    pub arrow_body: Option<Span>,
     /// Bounds to decide once the body's types are known.
     pub obligations: Vec<Obligation>,
     /// Calls of generic functions, whose type arguments must all be known by the end.
@@ -227,7 +230,7 @@ pub(crate) struct GenericCall {
 
 /// Whether `ty` is `Result[(), E]`, the type of a procedure that can fail (DESIGN §6.1).
 /// Whether a shown type is a number type (or an untyped numeric literal).
-fn numeric_name(t: &str) -> bool {
+pub(crate) fn numeric_name(t: &str) -> bool {
     matches!(t, "float" | "f32" | "{integer}" | "{float}") || IntTy::from_name(t).is_some()
 }
 
@@ -250,6 +253,39 @@ pub(crate) fn numeric_hint(expected: &str, found: &str) -> Option<String> {
     })
 }
 
+/// The hint for a value of the wrong kind that has an obvious conversion: an optional or a
+/// `Result` where its content is wanted, text where a number is wanted and the other way round.
+fn wrapper_hint(expected: &str, found: &str) -> Option<String> {
+    if found.strip_suffix('?') == Some(expected) {
+        return Some(
+            "the value may be `none`: unwrap it with `if let some(v) = ...`, give a default with `x or default`, or stop the program with `x.expect(\"message\")`".to_string(),
+        );
+    }
+    if let Some(inner) = found
+        .strip_prefix("Result[")
+        .and_then(|r| r.strip_suffix(']'))
+        && (inner == expected || inner.split_once(',').is_some_and(|(t, _)| t == expected))
+    {
+        return Some(
+            "this value can be an error: pass it up with `?` (in a function that returns a `Result`), give a default with `or`, or handle it with `match`".to_string(),
+        );
+    }
+    let number = |t: &str| numeric_name(t) && !t.starts_with('{');
+    if found == "str" && number(expected) {
+        return Some(
+            "text is not a number; to read a number out of text use `import str` and `str.parse_int(s)` or `str.parse_float(s)` (both give a `Result`)".to_string(),
+        );
+    }
+    if expected == "str"
+        && (number(found) || matches!(found, "{integer}" | "{float}" | "bool" | "char"))
+    {
+        return Some(
+            "values are not converted to text implicitly; interpolate it in a string, like `\"{x}\"`".to_string(),
+        );
+    }
+    None
+}
+
 pub(crate) fn is_unit_result(ty: &Ty) -> bool {
     matches!(ty, Ty::Adt(crate::types::RESULT_TYPE, args) if args.first() == Some(&Ty::Unit))
 }
@@ -261,6 +297,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
     pub fn new(ck: &'c mut Checker<'a>, name: String, ret: Option<(Ty, Option<Span>)>) -> Self {
         FnCtx {
             errors_at_start: ck.error_count(),
+            arrow_body: None,
             ck,
             infer: InferCtx::new(),
             name,
@@ -647,6 +684,11 @@ impl<'c, 'a> FnCtx<'c, 'a> {
         self.infer.display_ty(ty).render(&self.ck.types)
     }
 
+    /// Like [`Self::show`], with untyped literals shown as the type they default to.
+    pub fn show_defaulted(&self, ty: &Ty) -> String {
+        self.infer.display_ty_defaulted(ty).render(&self.ck.types)
+    }
+
     pub fn report_mismatch(
         &mut self,
         span: Span,
@@ -667,6 +709,8 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             diag = diag.with_hint(
                 "use `b.to_str()` (an error when the bytes are not UTF-8) or `b.to_str_lossy()`",
             );
+        } else if let Some(hint) = wrapper_hint(&exp, &got) {
+            diag = diag.with_hint(hint);
         } else if exp == "()" {
             diag = diag.with_hint("this position has no value; if a value is wanted, declare a return type with `-> T`");
         } else if got == "()" {
@@ -878,6 +922,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
                 }
             }
             Some(BodySrc::Expr(e)) => {
+                self.arrow_body = Some(e.span);
                 let value = self.check_expr(e, Some(ret));
                 let reason = ret_span.map(|s| (s, "the return type is declared here".to_string()));
                 self.expect(&value, ret, reason);
@@ -1757,6 +1802,12 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             self.ck.report(diag);
             return;
         }
+        if self.ck.is_std_module_name(name) {
+            self.ck.report(diag.with_hint(format!(
+                "`{name}` is a module of the standard library; add `import {name}` at the top of the file"
+            )));
+            return;
+        }
         let owners: Vec<&str> = self
             .ck
             .types
@@ -1770,6 +1821,8 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             ));
         } else if let Some(s) = self.suggestion(name) {
             diag = diag.with_hint(format!("did you mean `{s}`?"));
+        } else if let Some(hint) = crate::suggest::foreign_name_hint(name) {
+            diag = diag.with_hint(hint);
         }
         self.ck.report(diag);
     }
