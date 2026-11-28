@@ -18,8 +18,8 @@ these systems:
 | macOS, Intel | `colibri-VERSION-x86_64-apple-darwin.tar.gz` |
 | Windows, x86-64 | `colibri-VERSION-x86_64-pc-windows-msvc.zip` |
 
-The Linux archives are built on Ubuntu 24.04 and need a glibc of that age (2.39) or newer. On an
-older system, build from source.
+The Linux archives are built on Ubuntu 22.04 and need glibc 2.35 or newer (Ubuntu 22.04, Debian 12
+or later). On an older system, build from source.
 
 ### The install script
 
@@ -68,7 +68,7 @@ $ sha256sum --check --ignore-missing SHA256SUMS
 $ tar -xzf colibri-0.1.0-x86_64-unknown-linux-gnu.tar.gz
 ```
 
-(On macOS, `shasum -a 256 --check` does what `sha256sum --check` does.)
+(On macOS, `shasum -a 256 --check --ignore-missing SHA256SUMS` does what the first command does.)
 
 ## From source
 

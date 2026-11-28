@@ -20,7 +20,17 @@ DIR=
 say() { printf '%s\n' "$*"; }
 die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 
-usage() { sed -n '2,/^set -eu/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
+usage() {
+  cat << 'USAGE'
+Installs colibri from a GitHub release (Linux and macOS).
+
+  sh install.sh [--version V] [--dir DIR]
+
+  --version V   install release V (0.1.0 or v0.1.0); the default is the latest release
+  --dir DIR     put colibri in DIR; the default is ~/.colibri/bin
+  --help        print this text
+USAGE
+}
 
 while [ $# -gt 0 ]; do
   case $1 in

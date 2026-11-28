@@ -9,6 +9,9 @@
 #
 # $env:COLIBRI_INSTALL_BASE overrides where releases are fetched from (a folder or URL laid out
 # like https://github.com/jalatodeguerra/Colibri/releases); the tests of this script use it.
+# The body is a script block so that, under `irm | iex`, its variables and the error
+# preference do not leak into the caller's session.
+& {
 param(
   [string]$Version = "",
   [string]$Dir = "",
@@ -55,7 +58,7 @@ try {
   try { Fetch "$url/SHA256SUMS" $sums } catch { Fail "cannot fetch $url/SHA256SUMS (is there such a release?)" }
 
   # The archive of this target; the checksum file names it, so the latest release needs no version here.
-  $pattern = "^([0-9a-fA-F]{64}) +\*?(colibri-\S*-$([regex]::Escape($target))\.zip)\s*$"
+  $pattern = "^([0-9a-fA-F]{64}) +\*?(colibri-[^\\/\s]*-$([regex]::Escape($target))\.zip)\s*$"
   $found = $null
   foreach ($line in Get-Content $sums) {
     if ($line -match $pattern) { $found = $Matches; break }
@@ -90,13 +93,14 @@ try {
   Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp
 }
 
-$full = [IO.Path]::GetFullPath($Dir).TrimEnd("\")
+$full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dir).TrimEnd("\")
 $onPath = ($env:PATH -split ";") | Where-Object { $_.TrimEnd("\") -ieq $full }
 if (-not $onPath) {
   if ($NoPath) {
     Write-Host ""
     Write-Host "$full is not on your PATH. Add it in Settings > System > About > Advanced system settings > Environment Variables."
   } else {
+    # (The user Path is written back as plain text: a %VAR% entry in it is stored expanded.)
     $user = [Environment]::GetEnvironmentVariable("Path", "User")
     if (-not $user) { $user = "" }
     $entries = $user -split ";" | Where-Object { $_ }
@@ -108,3 +112,4 @@ if (-not $onPath) {
     Write-Host "Added $full to your user PATH. Open a new terminal for it to take effect everywhere."
   }
 }
+} @args
