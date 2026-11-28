@@ -62,10 +62,10 @@ impl DbError {
 
 fn kind_of(code: int) -> DbErrorKind {
     return match code % 256 {
-        1 => .Sql
-        5 => .Busy
-        6 => .Locked
-        8 => .ReadOnly
+        1  => .Sql
+        5  => .Busy
+        6  => .Locked
+        8  => .ReadOnly
         14 => .CantOpen
         11 => .Corrupt
         26 => .Corrupt
@@ -73,7 +73,7 @@ fn kind_of(code: int) -> DbErrorKind {
         20 => .Mismatch
         25 => .Range
         21 => .Misuse
-        _ => .Other
+        _  => .Other
     }
 }
 
@@ -85,13 +85,13 @@ fn failure(code: int, message: str) -> DbError {
 fn parse_failure(text: str) -> DbError {
     return match text.split_once("\u{1f}") {
         some((code, message)) => failure(str.parse_int(code) or 21, message)
-        none => failure(21, text)
+        none                  => failure(21, text)
     }
 }
 
 fn lift[T](r: Result[T]) -> Result[T, DbError] {
     return match r {
-        ok(v) => ok(v)
+        ok(v)  => ok(v)
         err(e) => err(parse_failure(e.message()))
     }
 }
@@ -152,7 +152,12 @@ impl Row {
 
     fn check(self, c: int) -> Result[int, DbError] {
         if c < 0 || c >= self.rows.column_count() {
-            return err(failure(25, "column {c} is out of range: the row has {self.rows.column_count()} columns"))
+            return err(
+                failure(
+                    25,
+                    "column {c} is out of range: the row has {self.rows.column_count()} columns",
+                ),
+            )
         }
         return ok(c)
     }
@@ -176,7 +181,9 @@ impl Row {
         return ok(self.rows.kind(self.index, c) == 0)
     }
 
-    pub fn is_null(self, name: str) -> Result[bool, DbError] => self.is_null_at(self.index_of(name)?)
+    pub fn is_null(self, name: str) -> Result[bool, DbError] => self.is_null_at(
+        self.index_of(name)?,
+    )
 
     /// All the values of the row, in column order.
     pub fn values(self) -> List[Value] {
@@ -240,39 +247,51 @@ impl Row {
     pub fn get_int_at(self, c: int) -> Result[int, DbError] {
         return match self.get_opt_int_at(c)? {
             some(v) => ok(v)
-            none => err(self.not_null(c, "an integer"))
+            none    => err(self.not_null(c, "an integer"))
         }
     }
 
     pub fn get_float_at(self, c: int) -> Result[float, DbError] {
         return match self.get_opt_float_at(c)? {
             some(v) => ok(v)
-            none => err(self.not_null(c, "a float"))
+            none    => err(self.not_null(c, "a float"))
         }
     }
 
     pub fn get_str_at(self, c: int) -> Result[str, DbError] {
         return match self.get_opt_str_at(c)? {
             some(v) => ok(v)
-            none => err(self.not_null(c, "text"))
+            none    => err(self.not_null(c, "text"))
         }
     }
 
     pub fn get_bytes_at(self, c: int) -> Result[Bytes, DbError] {
         return match self.get_opt_bytes_at(c)? {
             some(v) => ok(v)
-            none => err(self.not_null(c, "a blob"))
+            none    => err(self.not_null(c, "a blob"))
         }
     }
 
-    pub fn get_opt_int(self, name: str) -> Result[int?, DbError] => self.get_opt_int_at(self.index_of(name)?)
-    pub fn get_opt_float(self, name: str) -> Result[float?, DbError] => self.get_opt_float_at(self.index_of(name)?)
-    pub fn get_opt_str(self, name: str) -> Result[str?, DbError] => self.get_opt_str_at(self.index_of(name)?)
-    pub fn get_opt_bytes(self, name: str) -> Result[Bytes?, DbError] => self.get_opt_bytes_at(self.index_of(name)?)
+    pub fn get_opt_int(self, name: str) -> Result[int?, DbError] => self.get_opt_int_at(
+        self.index_of(name)?,
+    )
+    pub fn get_opt_float(self, name: str) -> Result[float?, DbError] => self.get_opt_float_at(
+        self.index_of(name)?,
+    )
+    pub fn get_opt_str(self, name: str) -> Result[str?, DbError] => self.get_opt_str_at(
+        self.index_of(name)?,
+    )
+    pub fn get_opt_bytes(self, name: str) -> Result[Bytes?, DbError] => self.get_opt_bytes_at(
+        self.index_of(name)?,
+    )
     pub fn get_int(self, name: str) -> Result[int, DbError] => self.get_int_at(self.index_of(name)?)
-    pub fn get_float(self, name: str) -> Result[float, DbError] => self.get_float_at(self.index_of(name)?)
+    pub fn get_float(self, name: str) -> Result[float, DbError] => self.get_float_at(
+        self.index_of(name)?,
+    )
     pub fn get_str(self, name: str) -> Result[str, DbError] => self.get_str_at(self.index_of(name)?)
-    pub fn get_bytes(self, name: str) -> Result[Bytes, DbError] => self.get_bytes_at(self.index_of(name)?)
+    pub fn get_bytes(self, name: str) -> Result[Bytes, DbError] => self.get_bytes_at(
+        self.index_of(name)?,
+    )
 }
 
 fn collect(rows: native.Rows) -> List[Row] {
@@ -287,10 +306,10 @@ fn collect(rows: native.Rows) -> List[Row] {
 
 fn push_value(p: native.Params, v: Value) {
     match v {
-        Null => p.push_null()
-        Int(i) => p.push_int(i)
+        Null     => p.push_null()
+        Int(i)   => p.push_int(i)
         Float(f) => p.push_float(f)
-        Str(s) => p.push_text(s)
+        Str(s)   => p.push_text(s)
         Bytes(b) => p.push_blob(b)
     }
 }
@@ -342,7 +361,12 @@ impl Database {
     /// Runs one or more statements separated by `;`, with no parameters (schemas, pragmas).
     pub fn exec(self, sql: str) -> Result[(), DbError] => lift(self.db.exec_batch(sql))
 
-    fn run(self, sql: str, positional: List[Value], named: List[(str, Value)]) -> Result[native.Rows, DbError] {
+    fn run(
+        self,
+        sql: str,
+        positional: List[Value],
+        named: List[(str, Value)],
+    ) -> Result[native.Rows, DbError] {
         return lift(self.db.run(sql, make_params(positional, named)))
     }
 
@@ -383,7 +407,16 @@ impl Database {
         for _ in 0..count {
             values.push(.Null)
         }
-        return ok(Statement { database: self, sql: sql, positional: values, named: [], result: none, pos: -1 })
+        return ok(
+            Statement {
+                database: self,
+                sql: sql,
+                positional: values,
+                named: [],
+                result: none,
+                pos: -1,
+            },
+        )
     }
 
     pub fn begin(self) -> Result[(), DbError] => self.exec("begin")
@@ -446,7 +479,12 @@ impl Statement {
     /// Binds the value of the parameter at `index` (from 1).
     pub fn bind(self, index: int, value: Value) -> Result[(), DbError] {
         if index < 1 || index > self.positional.len() {
-            return err(failure(25, "parameter {index} is out of range: the statement has {self.positional.len()}"))
+            return err(
+                failure(
+                    25,
+                    "parameter {index} is out of range: the statement has {self.positional.len()}",
+                ),
+            )
         }
         self.positional[index - 1] = value
         return ok(())
@@ -469,7 +507,12 @@ impl Statement {
     /// Binds all the positional parameters at once.
     pub fn bind_all(self, values: List[Value]) -> Result[(), DbError] {
         if values.len() != self.positional.len() {
-            return err(failure(25, "{values.len()} values for a statement with {self.positional.len()} parameters"))
+            return err(
+                failure(
+                    25,
+                    "{values.len()} values for a statement with {self.positional.len()} parameters",
+                ),
+            )
         }
         self.positional = values.clone()
         return ok(())
@@ -522,7 +565,12 @@ impl Statement {
                 return ok(Row { rows: rows, index: self.pos })
             }
         }
-        return err(failure(21, "the statement has no current row: call `step` first, and stop when it gives false"))
+        return err(
+            failure(
+                21,
+                "the statement has no current row: call `step` first, and stop when it gives false",
+            ),
+        )
     }
 
     /// The number of rows the statement changed on its last run (0 before it ran).

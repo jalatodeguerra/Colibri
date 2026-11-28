@@ -13,7 +13,7 @@ fn scratch() -> str {
 
 fn must[T, E: Show](r: Result[T, E]) -> T {
     return match r {
-        ok(v) => v
+        ok(v)  => v
         err(e) => panic("{e}")
     }
 }
@@ -24,12 +24,18 @@ fn one(db: sqlite.Database, sql: str, params: List[sqlite.Value] = []) -> sqlite
 
 fn people() -> sqlite.Database {
     let db = must(sqlite.open_memory())
-    must(db.exec("create table people (id integer primary key, name text not null unique, age integer, score real, photo blob)"))
+    must(
+        db.exec(
+            "create table people (id integer primary key, name text not null unique, age integer, score real, photo blob)",
+        ),
+    )
     return db
 }
 
 fn add(db: sqlite.Database, name: str, age: int) -> int {
-    let n = must(db.execute("insert into people (name, age) values (?, ?)", [.Str(name), .Int(age)]))
+    let n = must(
+        db.execute("insert into people (name, age) values (?, ?)", [.Str(name), .Int(age)]),
+    )
     return n
 }
 
@@ -50,7 +56,9 @@ test "insert, select, update and delete" {
     assert_eq(add(db, "Ana", 31), 1)
     assert_eq(add(db, "Ben", 25), 1)
     assert_eq(db.last_insert_id() or -1, 2)
-    let rows = must(db.query("select id, name, age from people where age > ? order by id", [.Int(20)]))
+    let rows = must(
+        db.query("select id, name, age from people where age > ? order by id", [.Int(20)]),
+    )
     assert_eq(rows.len(), 2)
     assert_eq(rows[0].get_str("name") or "?", "Ana")
     assert_eq(rows[1].get_int("age") or -1, 25)
@@ -95,7 +103,7 @@ test "NULL is none, and an error for the plain accessors" {
         }
     }
     match row.get_str("name") {
-        ok(n) => assert_eq(n, "Cy")
+        ok(n)  => assert_eq(n, "Cy")
         err(e) => panic("{e}")
     }
 }
@@ -110,7 +118,12 @@ test "a NULL parameter is stored as NULL" {
 test "every type comes back as it went in" {
     let db = people()
     let photo = Bytes([0, 1, 2, 255, 0, 128])
-    must(db.execute("insert into people (name, age, score, photo) values (?, ?, ?, ?)", [.Str("Eve \u{e9}\u{4e16}"), .Int(9007199254740993), .Float(2.5), .Bytes(photo)]))
+    must(
+        db.execute(
+            "insert into people (name, age, score, photo) values (?, ?, ?, ?)",
+            [.Str("Eve \u{e9}\u{4e16}"), .Int(9007199254740993), .Float(2.5), .Bytes(photo)],
+        ),
+    )
     let row = one(db, "select * from people")
     assert_eq(row.get_str("name") or "", "Eve \u{e9}\u{4e16}")
     assert_eq(row.get_int("age") or 0, 9007199254740993)
@@ -122,7 +135,12 @@ test "every type comes back as it went in" {
 
 test "a blob with zero bytes keeps its length" {
     let db = people()
-    must(db.execute("insert into people (name, photo) values (?, ?)", [.Str("Fay"), .Bytes(Bytes([0, 0, 0]))]))
+    must(
+        db.execute(
+            "insert into people (name, photo) values (?, ?)",
+            [.Str("Fay"), .Bytes(Bytes([0, 0, 0]))],
+        ),
+    )
     let row = one(db, "select length(photo) as n, photo from people")
     assert_eq(row.get_int("n") or -1, 3)
     assert_eq(row.get_bytes("photo") or Bytes([]), Bytes([0, 0, 0]))
@@ -145,11 +163,16 @@ test "parameters carry text that would break SQL pasted together" {
 
 test "named parameters" {
     let db = people()
-    must(db.execute_named("insert into people (name, age) values (:name, :age)", {"name": .Str("Gus"), "age": .Int(40)}))
+    must(
+        db.execute_named(
+            "insert into people (name, age) values (:name, :age)",
+            {"name": .Str("Gus"), "age": .Int(40)},
+        ),
+    )
     let rows = must(db.query_named("select name from people where age = @age", {"@age": .Int(40)}))
     assert_eq(rows.len(), 1)
     match db.execute_named("insert into people (name) values (:name)", {"nope": .Str("x")}) {
-        ok(_) => panic("a name the statement does not have should fail")
+        ok(_)  => panic("a name the statement does not have should fail")
         err(e) => assert(e.message.contains("nope"))
     }
 }
@@ -179,7 +202,7 @@ test "a constraint violation says which constraint" {
         }
     }
     match db.execute("insert into people (name) values (?)", [.Null]) {
-        ok(_) => panic("a NULL name should fail")
+        ok(_)  => panic("a NULL name should fail")
         err(e) => assert_eq(e.code, 1299)
     }
     // The failed statements changed nothing.
@@ -188,9 +211,13 @@ test "a constraint violation says which constraint" {
 
 test "foreign keys are enforced" {
     let db = must(sqlite.open_memory())
-    must(db.exec("create table a (id integer primary key); create table b (a_id integer references a(id))"))
+    must(
+        db.exec(
+            "create table a (id integer primary key); create table b (a_id integer references a(id))",
+        ),
+    )
     match db.execute("insert into b values (?)", [.Int(7)]) {
-        ok(_) => panic("a missing parent should fail")
+        ok(_)  => panic("a missing parent should fail")
         err(e) => assert(e.is_constraint())
     }
 }
@@ -209,7 +236,7 @@ fn failing(db: sqlite.Database) -> Result[int] {
 test "errors convert with ? and keep their text" {
     let db = people()
     match failing(db) {
-        ok(_) => panic("there is no such table")
+        ok(_)  => panic("there is no such table")
         err(e) => assert(e.message().contains("no such table"))
     }
 }
@@ -327,7 +354,7 @@ test "closing: twice is fine, using it afterwards is an error" {
     must(db.close())
     assert(!db.is_open())
     match db.query("select 1") {
-        ok(_) => panic("a closed database should fail")
+        ok(_)  => panic("a closed database should fail")
         err(e) => assert(e.message.contains("closed"))
     }
 }
@@ -349,7 +376,7 @@ test "a file database keeps its data after it is closed and opened again" {
 test "a file that cannot be opened is a CantOpen error" {
     let dir = scratch()
     match sqlite.open(path.join(path.join(dir, "no-such-folder"), "data.db")) {
-        ok(_) => panic("the folder is not there"),
+        ok(_)  => panic("the folder is not there")
         err(e) => assert_eq(e.kind, sqlite.DbErrorKind.CantOpen)
     }
     must(fs.remove_tree(dir))

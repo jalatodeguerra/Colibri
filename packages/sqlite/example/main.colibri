@@ -1,0 +1,39 @@
+import sqlite
+
+fn run() -> Result[()] {
+    let db = sqlite.open_memory()?
+    db.exec("create table pets (id integer primary key, name text not null, age integer)")?
+
+    // Values go in as parameters, never pasted into the SQL.
+    let add = db.prepare("insert into pets (name, age) values (?, ?)")?
+    for (name, age) in [("Mochi", 3), ("Pixel", 7), ("Nori", 1)] {
+        add.bind_all([.Str(name), .Int(age)])?
+        add.execute()?
+    }
+
+    for row in db.query("select name, age from pets where age > ? order by age", [.Int(2)])? {
+        print("{row.get_str("name")?} is {row.get_int("age")?}")
+    }
+
+    // Both inserts happen, or neither.
+    db.transaction(fn(tx) -> Result[(), sqlite.DbError] {
+        tx.execute("update pets set age = age + 1 where name = ?", [.Str("Nori")])?
+        tx.execute("insert into pets (name) values (?)", [.Null])?
+        return ok(())
+    }) or |e| {
+        print("rolled back: {e}")
+    }
+    let nori = db.query_one("select age from pets where name = ?", [.Str("Nori")])?
+    print("Nori is still {nori.expect("a row").get_int("age")?}")
+
+    match db.execute("insert into pets (id, name) values (?, ?)", [.Int(1), .Str("Dup")]) {
+        ok(_)                       => print("inserted")
+        err(e) if e.is_constraint() => print("constraint {e.code}: {e.message}")
+        err(e)                      => print("other error: {e}")
+    }
+    return ok(())
+}
+
+fn main() -> Result[()] {
+    return run()
+}
