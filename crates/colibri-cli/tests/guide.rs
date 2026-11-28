@@ -105,7 +105,10 @@ fn blocks_of(page: &str, text: &str) -> Vec<Block> {
 
 /// The languages a fence may name. Anything else (a misspelt `colibri`, a fence with no
 /// language) is a mistake that would let a sample escape the checks.
-const LANGUAGES: &[&str] = &["colibri", "output", "toml", "sh", "console", "text"];
+///
+/// `rust` blocks are not run here: the ones in `embedding.md` are compiled and run as
+/// documentation tests of the `colibri-std` crate (see `GuideEmbedding` in its `lib.rs`).
+const LANGUAGES: &[&str] = &["colibri", "output", "toml", "sh", "console", "text", "rust"];
 
 /// What is wrong with the fences of a page, as messages with their places.
 fn fence_problems(page: &str, blocks: &[Block]) -> Vec<String> {
@@ -549,9 +552,11 @@ fn the_guide_has_its_pages_and_samples() {
     for (name, text) in &pages {
         let blocks = blocks_of(name, text);
         let samples = blocks.iter().filter(|b| b.lang == "colibri").count();
-        // (The pages on Rust bindings and on installing are about commands: they have no
-        // programs to show.)
-        if !["README.md", "rust-bindings.md", "install.md"].contains(&name.as_str()) {
+        // (The pages on Rust bindings, installing, the tools and embedding are about commands and
+        // Rust code: they have no, or few, Colibri programs to show.)
+        if !["README.md", "rust-bindings.md", "install.md", "tools.md", "embedding.md"]
+            .contains(&name.as_str())
+        {
             assert!(samples >= 10, "{name} has only {samples} colibri samples");
         }
         let problems = fence_problems(name, &blocks);

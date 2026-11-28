@@ -96,6 +96,13 @@ pub const WEB_MODULES: &[&str] = &[
 #[cfg(target_family = "wasm")]
 pub const MODULES: &[&str] = WEB_MODULES;
 
+/// The Rust samples of `guide/embedding.md` are compiled and run as documentation tests, so the
+/// page cannot drift from the API. (They live in this crate because the samples use the standard
+/// library, which depends on the runtime.)
+#[cfg(doctest)]
+#[doc = include_str!("../../../guide/embedding.md")]
+pub struct GuideEmbedding;
+
 /// The text of the `vec` module (`import vec`): Colibri source, not a host module.
 const VEC: &str = include_str!("colibri/vec.colibri");
 

@@ -1,0 +1,444 @@
+# Testing
+
+Tests are part of the language. A `test "name" { ... }` block sits next to the code it checks, costs
+nothing when the program runs (`colibri run` skips it), and runs with `colibri test`. There is
+nothing to install and no framework to learn: a test is a block of statements, and it fails when
+something in it panics.
+
+- [Writing a test](#writing-a-test)
+- [Assertions](#assertions)
+- [What a failure looks like](#what-a-failure-looks-like)
+- [Testing errors and panics](#testing-errors-and-panics)
+- [Each test starts fresh](#each-test-starts-fresh)
+- [Tests in a package](#tests-in-a-package)
+- [Choosing tests, and seeing their output](#choosing-tests-and-seeing-their-output)
+- [Limits, leaks and profiles](#limits-leaks-and-profiles)
+- [What does not work in tests yet](#what-does-not-work-in-tests-yet)
+
+## Writing a test
+
+A test has a name, which is any string, and a body. It can call everything in its file, whether
+the function is `pub` or not, and everything it imports. `colibri test FILE` runs the tests of a
+single file; `colibri test` with no argument runs the package in the current folder.
+
+```colibri,test
+fn clamp(x: int, lo: int, hi: int) -> int {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+test "a value inside the range is kept" {
+    assert_eq(clamp(5, 0, 10), 5)
+}
+
+test "a value outside is moved to the nearest end" {
+    assert_eq(clamp(-3, 0, 10), 0)
+    assert_eq(clamp(42, 0, 10), 10)
+}
+```
+
+```output
+running 2 tests
+test sample::a value inside the range is kept ... ok
+test sample::a value outside is moved to the nearest end ... ok
+
+2 passed, 0 failed
+```
+
+Each line is `test MODULE::NAME ... ok`. The module is the file's name without `.colibri` (here
+`sample`, the name the guide's tests give the file), and in a package it is the dotted path of the
+file (`text.words_test`). The exit code is 0 when every test passed and 1 when any failed, so
+`colibri test` fits a CI step as it is.
+
+## Assertions
+
+There are two, and both are ordinary functions that panic:
+
+- `assert(condition)` and `assert(condition, "message")` fail when the condition is false. The
+  message is for the one who reads the failure: say what should have been true.
+- `assert_eq(left, right)` fails when the two are not equal, and shows both. It works for
+  anything that can be compared with `==`: numbers, strings, lists, maps, structs, enums, tuples,
+  optionals and results, so most checks are one line.
+
+```colibri,test
+struct Point {
+    x: int
+    y: int
+}
+
+fn parse_point(text: str) -> Point? {
+    let (a, b) = text.split_once(",")?
+    return some(Point { x: a.len(), y: b.len() })
+}
+
+test "compare whole values" {
+    assert_eq(parse_point("ab,c"), some(Point { x: 2, y: 1 }))
+    assert_eq(parse_point("nothing"), none)
+    assert_eq([3, 1, 2].sorted(), [1, 2, 3])
+    assert_eq("a-b".split("-"), ["a", "b"])
+}
+
+test "a condition with a reason" {
+    let xs = [1, 2, 3]
+    assert(xs.len() == 3, "the list should have three items")
+    assert(!xs.is_empty())
+}
+```
+
+```output
+running 2 tests
+test sample::compare whole values ... ok
+test sample::a condition with a reason ... ok
+
+2 passed, 0 failed
+```
+
+Prefer `assert_eq` to `assert(a == b)`: when it fails you see both values, not just that the
+condition was false. Floating point numbers compare exactly, so for a computed `float` compare a
+difference: `assert((got - want).abs() < 0.0001)`.
+
+A test is code, so a table of cases is a loop. Put what identifies the case in the message, so a
+failure says which row it was:
+
+```colibri,test
+fn fizz(n: int) -> str {
+    if n % 15 == 0 {
+        return "fizzbuzz"
+    }
+    if n % 3 == 0 {
+        return "fizz"
+    }
+    if n % 5 == 0 {
+        return "buzz"
+    }
+    return "{n}"
+}
+
+test "fizzbuzz" {
+    let cases = [(1, "1"), (3, "fizz"), (5, "buzz"), (15, "fizzbuzz"), (16, "16")]
+    for (n, want) in cases {
+        assert(fizz(n) == want, "fizz({n}) gave {fizz(n)}, wanted {want}")
+    }
+}
+
+test "close enough" {
+    let got = 0.1 + 0.2
+    assert((got - 0.3).abs() < 0.0001)
+}
+```
+
+```output
+running 2 tests
+test sample::fizzbuzz ... ok
+test sample::close enough ... ok
+
+2 passed, 0 failed
+```
+
+## What a failure looks like
+
+A failing test does not stop the others. After the list, `colibri test` prints each failure with
+what the test printed before it failed, the message, and the place, and the run ends with exit
+code 1:
+
+```console
+$ colibri test t.colibri
+running 3 tests
+test t::doubling ... ok
+test t::doubling is wrong ... FAILED
+test t::with message ... FAILED
+
+failures:
+
+---- t::doubling is wrong ----
+about to check
+panic: assertion failed: `left == right`
+  left: 4
+ right: 5
+  at test "doubling is wrong" (t.colibri:11:5)
+
+---- t::with message ----
+panic: one doubled is two
+  at test "with message" (t.colibri:15:5)
+
+1 passed, 2 failed
+```
+
+A test fails for any panic, not only for an assertion: an index out of range, a division by zero,
+a failed `expect`, an overflow. The stack trace under the message names the functions that were
+running, as for any panic.
+
+## Testing errors and panics
+
+An error that a function returns is a value, so a test looks at it: `is_err()`, `is_ok()`,
+`message()` on the error, or `assert_eq` against `ok(..)`.
+
+A panic is not a value, so a test that wants to see one has to run the code where a panic stops
+short of the test itself: in a coroutine. `(go f()).join_result()` gives a `Result` whose `err` is
+the panic (see [coroutines](tour.md#coroutines)).
+
+```colibri,test
+import str
+
+fn parse_age(text: str) -> Result[int] {
+    let n = str.parse_int(text)?
+    if n < 0 {
+        return err(error("negative age"))
+    }
+    return ok(n)
+}
+
+fn must_be_positive(n: int) -> int {
+    if n <= 0 {
+        panic("not positive: {n}")
+    }
+    return n
+}
+
+test "a good age" {
+    assert_eq(parse_age("42"), ok(42))
+}
+
+test "bad ages are errors" {
+    assert(parse_age("x").is_err())
+    let negative = parse_age("-1")
+    match negative {
+        ok(_)  => panic("expected an error")
+        err(e) => assert_eq(e.message(), "negative age")
+    }
+}
+
+test "a function that panics" {
+    let r = (go must_be_positive(0)).join_result()
+    match r {
+        ok(_)  => panic("expected a panic")
+        err(e) => assert(e.message().contains("not positive: 0"), e.message())
+    }
+}
+```
+
+```output
+running 3 tests
+test sample::a good age ... ok
+test sample::bad ages are errors ... ok
+test sample::a function that panics ... ok
+
+3 passed, 0 failed
+```
+
+## Each test starts fresh
+
+Every test runs on its own (the tests of a file in the order they are written), with the module-level variables
+of the program set to their initial values. A `let mut` at the top of a file that one test
+changes is back at its start in the next, so tests cannot depend on each other, and one test
+that fails halfway leaves nothing behind for the next.
+
+```colibri,test
+let mut counter = 0
+
+fn bump() -> int {
+    counter += 1
+    return counter
+}
+
+test "the first bump is 1" {
+    assert_eq(bump(), 1)
+    assert_eq(bump(), 2)
+}
+
+test "the counter starts over" {
+    assert_eq(bump(), 1)
+}
+```
+
+```output
+running 2 tests
+test sample::the first bump is 1 ... ok
+test sample::the counter starts over ... ok
+
+2 passed, 0 failed
+```
+
+What lives outside the program does not start over: a file a test wrote is still there for the
+next one, and so is anything a test sent to the network. Give each test its own file name, and
+remove what it made.
+
+A test that touches the file system picks a path of its own and cleans up with `defer`, which
+runs when the test ends, passed or failed:
+
+```colibri,test
+import fs
+
+test "write and read back" {
+    let path = "guide-testing-note.txt"
+    defer fs.remove(path)
+    fs.write(path, "hello").expect("write")
+    assert_eq(fs.read(path).expect("read"), "hello")
+}
+```
+
+```output
+running 1 test
+test sample::write and read back ... ok
+
+1 passed, 0 failed
+```
+
+Coroutines work in a test, and so do `wait` and `Signal`. A `wait` takes real time, so keep the
+numbers small:
+
+```colibri,test
+fn produce(ch: Channel[int]) {
+    for i in 1..=3 {
+        ch.send(i)
+        wait(0.01)
+    }
+    ch.close()
+}
+
+test "a coroutine feeds a channel" {
+    let ch = Channel[int]()
+    go produce(ch)
+    let got: List[int] = []
+    for v in ch {
+        got.push(v)
+    }
+    assert_eq(got, [1, 2, 3])
+}
+```
+
+```output
+running 1 test
+test sample::a coroutine feeds a channel ... ok
+
+1 passed, 0 failed
+```
+
+## Tests in a package
+
+In a package, `colibri test` finds the `test` blocks in every file of the package, in the
+file that has the code or in a file of their own (a name like `words_test.colibri` is the
+convention), and runs them all. Only the package's own tests run: a dependency's tests are for
+its own authors.
+
+A test file is a module like any other, so it imports what it tests.
+
+```toml,pkg=stats,file=colibri.toml
+[package]
+name = "stats"
+```
+
+```colibri,pkg=stats,file=stats/summary.colibri
+pub struct Summary {
+    pub count: int
+    pub total: int
+}
+
+pub fn summarize(xs: List[int]) -> Summary {
+    return Summary { count: xs.len(), total: xs.fold(0, fn(a, b) => a + b) }
+}
+
+pub fn mean(s: Summary) -> float? {
+    if s.count == 0 {
+        return none
+    }
+    return some(float(s.total) / float(s.count))
+}
+```
+
+```colibri,pkg=stats,file=main.colibri
+import stats.summary
+
+fn main() {
+    let s = summary.summarize([1, 2, 3, 4])
+    print(summary.mean(s) or 0.0)
+}
+
+test "main sees the package too" {
+    assert_eq(summary.summarize([]).count, 0)
+}
+```
+
+```colibri,test,pkg=stats,file=stats/summary_test.colibri
+import stats.summary
+
+test "the summary counts and adds" {
+    let s = summary.summarize([2, 4, 6])
+    assert_eq(s.count, 3)
+    assert_eq(s.total, 12)
+}
+
+test "the mean of nothing is none" {
+    assert_eq(summary.mean(summary.summarize([])), none)
+    assert_eq(summary.mean(summary.summarize([1, 2])), some(1.5))
+}
+```
+
+```output
+running 3 tests
+test stats.summary_test::the summary counts and adds ... ok
+test stats.summary_test::the mean of nothing is none ... ok
+test main::main sees the package too ... ok
+
+3 passed, 0 failed
+```
+
+`colibri run` on the same package prints `2.5` and ignores all three tests. The name of a test in
+the list is its module and its name, which is what `--filter` matches. The `test` fence on the
+sample above is how this guide's own test suite runs a package's tests.
+
+To test one file of a package, run `colibri test` on the package folder with a `--filter`; a file
+of a package given by itself is read as a script, and its imports of the package's modules are
+not found.
+
+## Choosing tests, and seeing their output
+
+- `colibri test --filter TEXT` runs the tests whose `module::name` contains the text. The summary
+  says how many were left out (`1 passed, 0 failed (4 filtered out)`). A filter that matches
+  nothing runs nothing, and that is not a failure.
+- What a test prints is kept, and shown only if the test fails, under its name in the
+  `failures:` list. `--nocapture` shows it at once, as the tests run, which is what you want when
+  a test hangs or you are debugging with `print`.
+- A test can use the whole standard library, and `main` is not run.
+
+```console
+$ colibri test t.colibri --filter prints --nocapture
+running 1 test
+hello from a test
+test t::prints ... ok
+
+1 passed, 0 failed (5 filtered out)
+```
+
+## Limits, leaks and profiles
+
+A test that never ends would hang the run, so each test has a budget of steps (a step is a
+statement, a call or a loop iteration). A test that uses it up fails, and the failure says so and
+how to change it:
+
+```console
+---- t::runs forever ----
+error: the instruction budget is exhausted
+  at test "runs forever" (t.colibri:24:5)
+hint: an endless loop? raise the limit with `--budget <steps>` (0 is unlimited)
+```
+
+The same flags that `colibri run` has work here: `--leaks` reports the reference cycles that
+each test leaked (`--leaks=error` fails the test), and `--profile` and `--profile-rc` make one
+profile of all the tests. See [the tools page](tools.md).
+
+## What does not work in tests yet
+
+**Thread tasks.** `task.run` inside a `test` block fails with `a thread task needs a program
+loaded to run`, because a worker thread builds its program from the one that was run, and a test
+run is not one. Test the function a task would run by calling it directly, and test the
+parts that use channels or tasks in a program that you run instead. Coroutines (`go`, `wait`,
+`Signal`) work in tests.
+
+**Time.** A test that calls `wait(0.5)` waits half a second of real time. Keep waits short, or
+design the code to take the time it needs as a parameter.
