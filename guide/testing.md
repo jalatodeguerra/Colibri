@@ -13,7 +13,7 @@ something in it panics.
 - [Tests in a package](#tests-in-a-package)
 - [Choosing tests, and seeing their output](#choosing-tests-and-seeing-their-output)
 - [Limits, leaks and profiles](#limits-leaks-and-profiles)
-- [What does not work in tests yet](#what-does-not-work-in-tests-yet)
+- [Time in tests](#time-in-tests)
 
 ## Writing a test
 
@@ -432,13 +432,7 @@ The same flags that `colibri run` has work here: `--leaks` reports the reference
 each test leaked (`--leaks=error` fails the test), and `--profile` and `--profile-rc` make one
 profile of all the tests. See [the tools page](tools.md).
 
-## What does not work in tests yet
+## Time in tests
 
-**Thread tasks.** `task.run` inside a `test` block fails with `a thread task needs a program
-loaded to run`, because a worker thread builds its program from the one that was run, and a test
-run is not one. Test the function a task would run by calling it directly, and test the
-parts that use channels or tasks in a program that you run instead. Coroutines (`go`, `wait`,
-`Signal`) work in tests.
-
-**Time.** A test that calls `wait(0.5)` waits half a second of real time. Keep waits short, or
+Thread tasks (`task.run`), coroutines (`go`, `wait`, `Signal`) and channels work in tests. A test that calls `wait(0.5)` waits half a second of real time. Keep waits short, or
 design the code to take the time it needs as a parameter.

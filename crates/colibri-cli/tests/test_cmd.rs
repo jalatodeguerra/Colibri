@@ -516,6 +516,32 @@ fn stderr_is_shown_only_for_failing_tests_unless_nocapture() {
 }
 
 #[test]
+fn a_thread_task_works_inside_a_test_of_a_script() {
+    let source = "fn triple(n: int) -> int => n * 3\n\ntest \"task\" {\n    let t = task.run(fn() => triple(14))\n    assert_eq(t.join(), ok(42))\n}\n";
+    let out = test_script("task-in-test", source, &[]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    assert!(stdout(&out).contains("test t::task ... ok"), "{}", stdout(&out));
+}
+
+#[test]
+fn a_thread_task_works_inside_a_test_of_a_package_with_an_unimported_file() {
+    let dir = folder(
+        "task-in-package-test",
+        &[
+            ("colibri.toml", "[package]\nname = \"demo\"\n"),
+            ("main.colibri", "fn main() {}\n"),
+            (
+                "extra/more.colibri",
+                "fn twice(n: int) -> int => n * 2\n\ntest \"task in a file nobody imports\" {\n    let t = task.run(fn() => twice(21))\n    assert_eq(t.join(), ok(42))\n}\n",
+            ),
+        ],
+    );
+    let out = colibri(&["test", dir.to_str().unwrap()]);
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    assert!(stdout(&out).contains("... ok"), "{}", stdout(&out));
+}
+
+#[test]
 fn run_refuses_leaks_with_watch() {
     let dir = folder("leaks-watch", &[("p.colibri", "fn main() {}\n")]);
     let mut child = colibri_command()

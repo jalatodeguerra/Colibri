@@ -1809,7 +1809,7 @@ impl Vm {
         }
         self.materialize_imports(&loaded)?;
         let mut checked = self.check_loaded(sources, loaded, mode)?;
-        if matches!(mode, LoadMode::Run | LoadMode::Deferred) {
+        if matches!(mode, LoadMode::Run | LoadMode::Deferred | LoadMode::Tests) {
             let mut files = MemoryFs::new();
             for read in recorder.into_files() {
                 files.insert_named(&read.path, read.name, read.text);
@@ -1822,6 +1822,7 @@ impl Vm {
                 },
                 cfg: self.cfg.clone(),
                 iface: checked.iface.clone(),
+                all_modules: mode == LoadMode::Tests,
             });
         }
         Ok(checked)

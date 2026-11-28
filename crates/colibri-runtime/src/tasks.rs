@@ -138,6 +138,9 @@ pub struct ProgramImage {
     pub(crate) cfg: BuildCfg,
     /// The interface text of each host module, in the order of `Vm::module_names`.
     pub(crate) iface: Vec<(String, String)>,
+    /// The load read every module of the package, as `colibri test` does: a worker must too, or
+    /// its tables would not match the main isolate's.
+    pub(crate) all_modules: bool,
 }
 
 impl ProgramImage {
@@ -1057,6 +1060,7 @@ mod tests {
             entry: OwnedEntry::File(PathBuf::from("a.colibri")),
             cfg: BuildCfg::default(),
             iface: Vec::new(),
+            all_modules: false,
         });
         let refused = pool
             .submit(Submission {
@@ -1100,6 +1104,7 @@ mod tests {
             entry: OwnedEntry::File(PathBuf::from("a.colibri")),
             cfg: BuildCfg::default(),
             iface: Vec::new(),
+            all_modules: false,
         });
         assert_eq!(launch.next_serial(), None);
         launch.enter(&image, 1, 100);
