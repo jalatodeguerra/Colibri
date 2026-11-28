@@ -226,7 +226,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/colibri-home
-          key: bindings-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'examples/bindings/**', 'packages/sqlite/**') }}
+          key: bindings-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'examples/bindings/**', 'packages/sqlite/colibri.rust.lock', 'packages/sqlite/example/colibri.rust.lock', 'packages/sqlite/native/**') }}
           restore-keys: bindings-${{ runner.os }}-
       - name: The bindings example
         shell: bash

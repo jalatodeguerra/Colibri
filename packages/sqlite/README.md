@@ -13,7 +13,7 @@ import sqlite
 
 fn main() -> Result[()] {
     let db = sqlite.open_memory()?
-    db.exec("create table pets (id integer primary key, name text not null, age integer)")?
+    db.exec_batch("create table pets (id integer primary key, name text not null, age integer)")?
     db.execute("insert into pets (name, age) values (?, ?)", [.Str("Mochi"), .Int(3)])?
     for row in db.query("select name, age from pets where age > ?", [.Int(2)])? {
         print("{row.get_str("name")?} is {row.get_int("age")?}")
@@ -61,23 +61,26 @@ all, even to use `open_memory`.
 ## The API
 
 Everything that can fail gives a `Result[T, sqlite.DbError]`. `DbError` has `code` (SQLite's
-extended result code), `kind` (`Sql`, `Busy`, `Locked`, `ReadOnly`, `CantOpen`, `Corrupt`,
-`Constraint`, `Mismatch`, `Range`, `Misuse` or `Other`), and `message`; `e.is_constraint()` asks
-about the most common case. `?` turns it into a plain `Result[T]` error.
+extended result code), `kind` (`Sql`, `Perm`, `Abort`, `Busy`, `Locked`, `ReadOnly`, `Interrupt`,
+`IoErr`, `Full`, `CantOpen`, `Corrupt`, `Constraint`, `Mismatch`, `Range`, `Misuse` or `Other`),
+and `message`; `e.is_constraint()` asks about the most common case. `?` turns it into a plain
+`Result[T]` error, and `e.is[sqlite.DbError]()` and `e.as[sqlite.DbError]()` find the `DbError`
+again. (The type is not called `Error`, as in `fs.Error`, because `Error` is the language's own
+type and a package cannot declare another one with that name.)
 
 | Function | What it does |
 |----------|--------------|
 | `sqlite.open(path)` | opens, or creates, a database file |
 | `sqlite.open_memory()` | a database in memory |
 | `sqlite.version()` | the SQLite version inside |
-| `db.exec(sql)` | runs several statements (`;` separated), no parameters: schemas, pragmas |
+| `db.exec_batch(sql)` | runs several statements (`;` separated), no parameters: schemas, pragmas |
 | `db.execute(sql, params = [])` | runs one statement; gives the number of rows changed |
 | `db.query(sql, params = [])` | gives a `List[Row]` |
 | `db.query_one(sql, params = [])` | gives the first `Row?` |
 | `db.execute_named(sql, {":id": .Int(1)})`, `db.query_named(..)` | named parameters (`:id`, `@id`, `$id`; the sign may be left out) |
 | `db.prepare(sql)` | a `Statement` |
 | `db.begin()`, `commit()`, `rollback()`, `in_transaction()` | transactions by hand |
-| `db.transaction(fn)` | runs `fn(db)` in a transaction: commits on `ok`, rolls back on `err` |
+| `db.transaction(fn)` | runs `fn(db)` in a transaction: commits on `ok`, rolls back on `err` and on a panic |
 | `db.last_insert_id()` | the rowid of the last insert |
 | `db.close()` | closes; a second close is fine, any other use then is an error |
 
@@ -106,7 +109,7 @@ import sqlite
 
 fn main() -> Result[()] {
     let db = sqlite.open_memory()?
-    db.exec("create table t (n integer)")?
+    db.exec_batch("create table t (n integer)")?
     let add = db.prepare("insert into t (n) values (?)")?
     for n in 1..4 {
         add.bind(1, .Int(n))?
@@ -130,7 +133,14 @@ fn main() -> Result[()] {
 
 SQLite behaviour worth knowing: foreign keys are switched on for each connection (SQLite's own
 default is off); a column has a type affinity, not a strict type, so the value you read back is
-what SQLite stored; and one connection is used by one program thread at a time.
+what SQLite stored; a NaN is refused (SQLite would store it as NULL), and text in the file that is not valid UTF-8
+is an error (select `cast(col as blob)` to read it as bytes).
+
+**Threads and coroutines.** A `Database`, a `Statement` and a `Row` cannot be sent to a thread
+task: the checker refuses it. Open the database inside the task instead (a file database may be
+opened by several connections; SQLite's own locking applies, and `Busy` is the error when it
+gives up). Coroutines on one thread share their connection, so they also share its transaction:
+a coroutine that waits inside `transaction` leaves the transaction open for the others.
 
 ## Files
 
