@@ -9,14 +9,16 @@
 #
 # $env:COLIBRI_INSTALL_BASE overrides where releases are fetched from (a folder or URL laid out
 # like https://github.com/jalatodeguerra/Colibri/releases); the tests of this script use it.
-# The body is a script block so that, under `irm | iex`, its variables and the error
-# preference do not leak into the caller's session.
-& {
 param(
   [string]$Version = "",
   [string]$Dir = "",
   [switch]$NoPath
 )
+
+# The body is a script block so that, under `irm | iex`, its variables and the error
+# preference do not leak into the caller's session. It reads the parameters above from the
+# enclosing scope (splatting `@args` into it would pass `-Version` as a positional value).
+& {
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
@@ -112,4 +114,4 @@ if (-not $onPath) {
     Write-Host "Added $full to your user PATH. Open a new terminal for it to take effect everywhere."
   }
 }
-} @args
+}
