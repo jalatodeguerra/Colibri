@@ -1,0 +1,5 @@
+[package]
+name = "sqlite"
+
+[rust-dependencies]
+sqlite_native = { path = "native/" }

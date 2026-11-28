@@ -1,0 +1,10 @@
+[package]
+name = "colibri-sqlite-native"
+description = "Rust side of the sqlite package: rusqlite with a bundled SQLite, exported to Colibri"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+colibri-runtime = "0.1"
+rusqlite = { version = "0.43", features = ["bundled"] }

@@ -1,0 +1,356 @@
+import fs
+import lib as sqlite
+import os
+import path
+import rand
+
+/// A new empty folder of its own under the system's temporary folder.
+fn scratch() -> str {
+    let dir = path.join(os.temp_dir(), "colibri-sqlite-{rand.int(0, 1000000000)}")
+    must(fs.create_dir(dir))
+    return dir
+}
+
+fn must[T, E: Show](r: Result[T, E]) -> T {
+    return match r {
+        ok(v) => v
+        err(e) => panic("{e}")
+    }
+}
+
+fn one(db: sqlite.Database, sql: str, params: List[sqlite.Value] = []) -> sqlite.Row {
+    return must(db.query_one(sql, params)).expect("a row")
+}
+
+fn people() -> sqlite.Database {
+    let db = must(sqlite.open_memory())
+    must(db.exec("create table people (id integer primary key, name text not null unique, age integer, score real, photo blob)"))
+    return db
+}
+
+fn add(db: sqlite.Database, name: str, age: int) -> int {
+    let n = must(db.execute("insert into people (name, age) values (?, ?)", [.Str(name), .Int(age)]))
+    return n
+}
+
+fn names(db: sqlite.Database) -> List[str] {
+    let out: List[str] = []
+    for row in must(db.query("select name from people order by id")) {
+        out.push(must(row.get_str("name")))
+    }
+    return out
+}
+
+test "the engine is compiled in" {
+    assert(sqlite.version().starts_with("3."))
+}
+
+test "insert, select, update and delete" {
+    let db = people()
+    assert_eq(add(db, "Ana", 31), 1)
+    assert_eq(add(db, "Ben", 25), 1)
+    assert_eq(db.last_insert_id() or -1, 2)
+    let rows = must(db.query("select id, name, age from people where age > ? order by id", [.Int(20)]))
+    assert_eq(rows.len(), 2)
+    assert_eq(rows[0].get_str("name") or "?", "Ana")
+    assert_eq(rows[1].get_int("age") or -1, 25)
+    assert_eq(rows[1].get_int_at(0) or -1, 2)
+    assert_eq(rows[0].columns(), ["id", "name", "age"])
+    assert_eq(rows[0].len(), 3)
+    let changed = db.execute("update people set age = age + 1 where name = ?", [.Str("Ana")]) or -1
+    assert_eq(changed, 1)
+    let one = must(db.query_one("select age from people where name = ?", [.Str("Ana")]))
+    assert_eq(one.expect("a row").get_int("age") or -1, 32)
+    assert_eq(db.execute("delete from people") or -1, 2)
+    assert_eq(names(db).len(), 0)
+}
+
+test "query_one gives none when nothing matches" {
+    let db = people()
+    let r = must(db.query_one("select * from people where id = ?", [.Int(99)]))
+    assert(r.is_none())
+}
+
+test "exec runs several statements" {
+    let db = must(sqlite.open_memory())
+    must(db.exec("create table t (x integer); insert into t values (1); insert into t values (2);"))
+    let rows = must(db.query("select sum(x) as total from t"))
+    assert_eq(rows[0].get_int("total") or -1, 3)
+}
+
+test "NULL is none, and an error for the plain accessors" {
+    let db = people()
+    must(db.execute("insert into people (name) values (?)", [.Str("Cy")]))
+    let row = one(db, "select name, age, score, photo from people")
+    assert_eq(row.get_opt_int("age") or some(-1), none)
+    assert_eq(row.get_opt_float("score") or some(-1.0), none)
+    assert_eq(row.get_opt_bytes("photo") or some(Bytes([1])), none)
+    assert_eq(row.is_null("age") or false, true)
+    assert_eq(row.is_null("name") or true, false)
+    match row.get_int("age") {
+        ok(_) => panic("NULL read as an int should fail")
+        err(e) => {
+            assert_eq(e.kind, sqlite.DbErrorKind.Mismatch)
+            assert(e.message.contains("NULL"))
+        }
+    }
+    match row.get_str("name") {
+        ok(n) => assert_eq(n, "Cy")
+        err(e) => panic("{e}")
+    }
+}
+
+test "a NULL parameter is stored as NULL" {
+    let db = people()
+    must(db.execute("insert into people (name, age) values (?, ?)", [.Str("Di"), .Null]))
+    let row = one(db, "select age from people")
+    assert_eq(row.value("age").expect("ok"), sqlite.Value.Null)
+}
+
+test "every type comes back as it went in" {
+    let db = people()
+    let photo = Bytes([0, 1, 2, 255, 0, 128])
+    must(db.execute("insert into people (name, age, score, photo) values (?, ?, ?, ?)", [.Str("Eve \u{e9}\u{4e16}"), .Int(9007199254740993), .Float(2.5), .Bytes(photo)]))
+    let row = one(db, "select * from people")
+    assert_eq(row.get_str("name") or "", "Eve \u{e9}\u{4e16}")
+    assert_eq(row.get_int("age") or 0, 9007199254740993)
+    assert_eq(row.get_float("score") or 0.0, 2.5)
+    assert_eq(row.get_bytes("photo") or Bytes([]), photo)
+    assert_eq(row.get_bytes_at(4) or Bytes([]), photo)
+    assert_eq(row.values().len(), 5)
+}
+
+test "a blob with zero bytes keeps its length" {
+    let db = people()
+    must(db.execute("insert into people (name, photo) values (?, ?)", [.Str("Fay"), .Bytes(Bytes([0, 0, 0]))]))
+    let row = one(db, "select length(photo) as n, photo from people")
+    assert_eq(row.get_int("n") or -1, 3)
+    assert_eq(row.get_bytes("photo") or Bytes([]), Bytes([0, 0, 0]))
+}
+
+test "an integer reads as a float, a float does not read as an int" {
+    let db = must(sqlite.open_memory())
+    let row = one(db, "select 3 as i, 2.5 as f")
+    assert_eq(row.get_float("i") or 0.0, 3.0)
+    assert(row.get_int("f").is_err())
+    assert(row.get_str("i").is_err())
+}
+
+test "parameters carry text that would break SQL pasted together" {
+    let db = people()
+    let nasty = "Robert'); drop table people;--"
+    add(db, nasty, 1)
+    assert_eq(names(db), [nasty])
+}
+
+test "named parameters" {
+    let db = people()
+    must(db.execute_named("insert into people (name, age) values (:name, :age)", {"name": .Str("Gus"), "age": .Int(40)}))
+    let rows = must(db.query_named("select name from people where age = @age", {"@age": .Int(40)}))
+    assert_eq(rows.len(), 1)
+    match db.execute_named("insert into people (name) values (:name)", {"nope": .Str("x")}) {
+        ok(_) => panic("a name the statement does not have should fail")
+        err(e) => assert(e.message.contains("nope"))
+    }
+}
+
+test "a syntax error is an error with a code and a message" {
+    let db = people()
+    match db.exec("selec nothing") {
+        ok(_) => panic("this is not SQL")
+        err(e) => {
+            assert_eq(e.kind, sqlite.DbErrorKind.Sql)
+            assert_eq(e.code, 1)
+            assert(e.message.contains("syntax error"))
+        }
+    }
+    assert(db.query("select * from missing_table").is_err())
+}
+
+test "a constraint violation says which constraint" {
+    let db = people()
+    add(db, "Hal", 1)
+    match db.execute("insert into people (name) values (?)", [.Str("Hal")]) {
+        ok(_) => panic("a duplicate name should fail")
+        err(e) => {
+            assert(e.is_constraint())
+            assert_eq(e.code, 2067)
+            assert(e.message.contains("UNIQUE"))
+        }
+    }
+    match db.execute("insert into people (name) values (?)", [.Null]) {
+        ok(_) => panic("a NULL name should fail")
+        err(e) => assert_eq(e.code, 1299)
+    }
+    // The failed statements changed nothing.
+    assert_eq(names(db), ["Hal"])
+}
+
+test "foreign keys are enforced" {
+    let db = must(sqlite.open_memory())
+    must(db.exec("create table a (id integer primary key); create table b (a_id integer references a(id))"))
+    match db.execute("insert into b values (?)", [.Int(7)]) {
+        ok(_) => panic("a missing parent should fail")
+        err(e) => assert(e.is_constraint())
+    }
+}
+
+test "the wrong number of values is an error" {
+    let db = people()
+    assert(db.execute("insert into people (name, age) values (?, ?)", [.Str("x")]).is_err())
+    assert(db.execute("insert into people (name) values (?)", [.Str("x"), .Int(1)]).is_err())
+}
+
+fn failing(db: sqlite.Database) -> Result[int] {
+    let n = db.execute("insert into nowhere values (1)")?
+    return ok(n)
+}
+
+test "errors convert with ? and keep their text" {
+    let db = people()
+    match failing(db) {
+        ok(_) => panic("there is no such table")
+        err(e) => assert(e.message().contains("no such table"))
+    }
+}
+
+test "a column that is not there is a Range error" {
+    let db = people()
+    add(db, "Ivy", 3)
+    let row = one(db, "select name from people")
+    match row.get_str("nope") {
+        ok(_) => panic("there is no such column")
+        err(e) => {
+            assert_eq(e.kind, sqlite.DbErrorKind.Range)
+            assert(e.message.contains("name"))
+        }
+    }
+    assert(row.get_str_at(5).is_err())
+    assert(row.get_str_at(-1).is_err())
+}
+
+test "a transaction commits when the function gives ok" {
+    let db = people()
+    let r = db.transaction(fn(tx) -> Result[int, sqlite.DbError] {
+        tx.execute("insert into people (name) values ('a')")?
+        tx.execute("insert into people (name) values ('b')")?
+        return ok(2)
+    })
+    assert_eq(r.expect("ok"), 2)
+    assert_eq(names(db), ["a", "b"])
+    assert_eq(db.in_transaction() or true, false)
+}
+
+test "a transaction rolls back when the function gives err" {
+    let db = people()
+    add(db, "keep", 1)
+    let r = db.transaction(fn(tx) -> Result[(), sqlite.DbError] {
+        tx.execute("insert into people (name) values ('gone')")?
+        tx.execute("insert into people (name) values ('keep')")?
+        return ok(())
+    })
+    assert(r.is_err())
+    assert_eq(names(db), ["keep"])
+    assert_eq(db.in_transaction() or true, false)
+}
+
+test "begin, commit and rollback by hand" {
+    let db = people()
+    must(db.begin())
+    assert_eq(db.in_transaction() or false, true)
+    add(db, "x", 1)
+    must(db.rollback())
+    assert_eq(names(db).len(), 0)
+    must(db.begin())
+    add(db, "y", 1)
+    must(db.commit())
+    assert_eq(names(db), ["y"])
+    assert(db.commit().is_err())
+}
+
+test "a prepared statement runs again with other values" {
+    let db = people()
+    let insert = must(db.prepare("insert into people (name, age) values (?, ?)"))
+    assert_eq(insert.parameter_count(), 2)
+    for (n, a) in [("p", 1), ("q", 2), ("r", 3)] {
+        must(insert.bind(1, .Str(n)))
+        must(insert.bind(2, .Int(a)))
+        assert_eq(insert.execute() or -1, 1)
+    }
+    must(insert.bind_all([.Str("s"), .Int(4)]))
+    must(insert.execute())
+    assert_eq(names(db), ["p", "q", "r", "s"])
+    assert(insert.bind(3, .Null).is_err())
+    assert(insert.bind(0, .Null).is_err())
+    assert(insert.bind_all([.Null]).is_err())
+}
+
+test "step walks the rows of a prepared query" {
+    let db = people()
+    for n in ["a", "b", "c"] {
+        add(db, n, 10)
+    }
+    let q = must(db.prepare("select name from people where age >= ? order by name"))
+    must(q.bind(1, .Int(10)))
+    let seen: List[str] = []
+    while q.step() or false {
+        seen.push(q.row().expect("ok").get_str("name") or "?")
+    }
+    assert_eq(seen, ["a", "b", "c"])
+    assert(q.row().is_err())
+    // After reset the same statement runs again, with other values.
+    q.reset()
+    must(q.bind(1, .Int(11)))
+    assert_eq(q.step() or true, false)
+    assert_eq(q.query().expect("ok").len(), 0)
+}
+
+test "a prepared statement with a named parameter" {
+    let db = people()
+    add(db, "a", 5)
+    let q = must(db.prepare("select name from people where age = :age"))
+    must(q.bind_named(":age", .Int(5)))
+    assert_eq(q.query().expect("ok").len(), 1)
+    must(q.bind_named("age", .Int(6)))
+    assert_eq(q.query().expect("ok").len(), 0)
+}
+
+test "a statement that does not compile fails at prepare" {
+    let db = people()
+    assert(db.prepare("select from where").is_err())
+}
+
+test "closing: twice is fine, using it afterwards is an error" {
+    let db = people()
+    assert(db.is_open())
+    must(db.close())
+    must(db.close())
+    assert(!db.is_open())
+    match db.query("select 1") {
+        ok(_) => panic("a closed database should fail")
+        err(e) => assert(e.message.contains("closed"))
+    }
+}
+
+test "a file database keeps its data after it is closed and opened again" {
+    let dir = scratch()
+    let file = path.join(dir, "data.db")
+    let db = must(sqlite.open(file))
+    must(db.exec("create table t (x text)"))
+    must(db.execute("insert into t values (?)", [.Str("kept")]))
+    must(db.close())
+    let again = must(sqlite.open(file))
+    let row = one(again, "select x from t")
+    assert_eq(row.get_str("x") or "", "kept")
+    must(again.close())
+    must(fs.remove_tree(dir))
+}
+
+test "a file that cannot be opened is a CantOpen error" {
+    let dir = scratch()
+    match sqlite.open(path.join(path.join(dir, "no-such-folder"), "data.db")) {
+        ok(_) => panic("the folder is not there"),
+        err(e) => assert_eq(e.kind, sqlite.DbErrorKind.CantOpen)
+    }
+    must(fs.remove_tree(dir))
+}
