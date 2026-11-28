@@ -1,0 +1,27 @@
+// When several coroutines are overdue in one tick, the one whose deadline came first resumes
+// first, whatever the order they were started in; coroutines with the same deadline resume in
+// start order.
+fn sleeper(name: str, seconds: float) {
+    wait(seconds)
+    print("{name} woke")
+}
+
+fn main() {
+    go sleeper("slow", 3.0)
+    go sleeper("fast", 1.0)
+    go sleeper("middle", 2.0)
+    go sleeper("middle too", 2.0)
+    go sleeper("first of the tie", 1.0)
+    task.tick(0.5)
+    print("nothing yet")
+    // One long tick makes all of them overdue at once.
+    task.tick(10.0)
+    print("done")
+}
+// expect: nothing yet
+// expect: fast woke
+// expect: first of the tie woke
+// expect: middle woke
+// expect: middle too woke
+// expect: slow woke
+// expect: done
