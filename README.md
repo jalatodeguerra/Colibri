@@ -1206,7 +1206,8 @@ the interface `colibri check` and the editor read; commit it, together with `col
 the runner inside. `check`, `fmt` and the language server never call cargo. Bindings do not run
 in a web build yet. [`examples/bindings`](examples/bindings) is a complete package: Unicode
 text widths and graphemes from two Rust crates, a stateful Rust `Table` class, Rust errors as
-`err` and Rust panics caught by `join_result`. The guide page is `guide/rust-bindings.md`.
+`err` and Rust panics caught by `join_result`. The guide page is `guide/rust-bindings.md`. The guide page also describes the optional `sqlite` package (SQLite compiled in, with
+parameters, typed rows and transactions), built the same way.
 
 ## Standard library
 
