@@ -1,0 +1,229 @@
+name: Release
+
+# Builds `colibri` for the five platforms it ships on, smoke-tests each binary on its own runner,
+# and, ONLY when a tag `v*` is pushed, publishes a GitHub Release with the archives and
+# SHA256SUMS. On a pull request (that touches this file or the install scripts) and on a manual
+# run the whole build matrix runs the same way but nothing is published: the `publish` job needs
+# a tag, and it is the only job with write access.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - ".github/scripts/**"
+      - "install.sh"
+      - "install.ps1"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  # The version in Cargo.toml, and for a tag, the check that the tag names it.
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          version=$(awk -F'"' '/^version *=/ { print $2; exit }' Cargo.toml)
+          echo "Cargo.toml version: $version"
+          test -n "$version"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "::error::the tag is $GITHUB_REF_NAME but Cargo.toml says version $version (the tag must be v$version)"
+              exit 1
+            fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  # The install scripts, without a build: shellcheck, and install.sh against a release laid out
+  # in a local folder (`.github/scripts/test-install.sh`).
+  scripts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck install.sh .github/scripts/*.sh
+      - run: bash .github/scripts/test-install.sh
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            bindings: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
+            exe: .exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      EXE: ${{ matrix.exe }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      # A release build does not read a cache another run wrote.
+      - uses: Swatinem/rust-cache@v2
+        if: github.ref_type != 'tag'
+      # As the `gates` job of ci.yml builds the shipped `colibri`: the web runner first, with
+      # `--profile web`, gzipped, and named by COLIBRI_WEB_RUNNER for the build of `colibri`.
+      - name: Web runner
+        run: |
+          cargo build --profile web --target wasm32-unknown-unknown -p colibri-web
+          gzip -9n -c target/wasm32-unknown-unknown/web/colibri_web.wasm > "$RUNNER_TEMP/colibri.wasm.gz"
+          echo "colibri.wasm gzipped: $(wc -c < "$RUNNER_TEMP/colibri.wasm.gz") bytes"
+      - name: colibri with the web runner inside
+        run: cargo build --release -p colibri-lang --bin colibri
+        env:
+          COLIBRI_WEB_RUNNER: ${{ runner.temp }}/colibri.wasm.gz
+      - name: Size
+        run: |
+          size=$(wc -c < "target/release/colibri$EXE" | tr -d ' ')
+          echo "colibri$EXE: $size bytes (the gate of ci.yml is 15000000 on linux x86_64)"
+          if [ "$TARGET" = x86_64-unknown-linux-gnu ]; then test "$size" -le 15000000; fi
+      - name: Smoke test
+        run: bash .github/scripts/release-smoke.sh "target/release/colibri$EXE" "$VERSION"
+      - name: Archive
+        shell: pwsh
+        run: |
+          $name = "colibri-$env:VERSION-$env:TARGET"
+          New-Item -ItemType Directory -Path "dist/$name" | Out-Null
+          Copy-Item "target/release/colibri$env:EXE" "dist/$name/"
+          Copy-Item LICENSE "dist/$name/"
+          Push-Location dist
+          if ($env:EXE) {
+            Compress-Archive -Path $name -DestinationPath "$name.zip"
+          } else {
+            tar -czf "$name.tar.gz" $name
+          }
+          Pop-Location
+          Remove-Item -Recurse -Force "dist/$name"
+          Get-ChildItem dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+      # The install script of this system installs the archive just made (in a folder that
+      # stands in for the release), and what it installs is the colibri that was smoke-tested.
+      - name: install.sh installs the archive
+        if: ${{ !matrix.exe }}
+        run: |
+          if command -v sha256sum > /dev/null; then sum() { sha256sum "$@"; }; else sum() { shasum -a 256 "$@"; }; fi
+          (cd dist && sum colibri-*.tar.gz > SHA256SUMS)
+          bash .github/scripts/test-install.sh "$PWD/dist" "$VERSION"
+      - name: install.ps1 installs the archive
+        if: ${{ matrix.exe }}
+        shell: pwsh
+        run: |
+          $zip = (Get-ChildItem dist -Filter "colibri-*.zip").Name
+          $sum = (Get-FileHash -Algorithm SHA256 "dist/$zip").Hash.ToLower()
+          foreach ($sub in @("latest/download", "download/v$env:VERSION")) {
+            $d = Join-Path $env:RUNNER_TEMP "release/$sub"
+            New-Item -ItemType Directory -Force -Path $d | Out-Null
+            Copy-Item "dist/$zip" $d
+            Set-Content -Path (Join-Path $d "SHA256SUMS") -Value "$sum  $zip"
+          }
+          $env:COLIBRI_INSTALL_BASE = ([Uri](Join-Path $env:RUNNER_TEMP "release")).AbsoluteUri
+          foreach ($extra in @(@(), @("-Version", "v$env:VERSION"))) {
+            $into = Join-Path $env:RUNNER_TEMP ("installed-" + [Guid]::NewGuid().ToString("N"))
+            & ./install.ps1 @extra -Dir $into -NoPath
+            $got = (& "$into/colibri.exe" --version)
+            if ($got -ne "colibri $env:VERSION") { throw "installed colibri prints '$got'" }
+          }
+          # A wrong checksum installs nothing.
+          Set-Content -Path (Join-Path $env:RUNNER_TEMP "release/latest/download/SHA256SUMS") -Value ("0" * 64 + "  $zip")
+          $into = Join-Path $env:RUNNER_TEMP "installed-bad"
+          $failed = $false
+          try { & ./install.ps1 -Dir $into -NoPath } catch { $failed = $true }
+          if (-not $failed) { throw "install.ps1 installed despite a wrong checksum" }
+          if (Test-Path "$into/colibri.exe") { throw "a colibri was installed despite a wrong checksum" }
+      # The phase 4 finish line with the shipped binary: `examples/bindings` (a package with a
+      # Rust crate of its own) runs, tests, reloads, builds and ships as one executable. The
+      # binary finds the engine source in the checkout it was built from (same version).
+      - name: Bindings example with the release binary
+        if: ${{ matrix.bindings }}
+        env:
+          COLIBRI_HOME: ${{ runner.temp }}/colibri-home
+        run: bash examples/bindings/smoke.sh "target/release/colibri$EXE"
+      # A user's machine has no checkout: the binary then builds a project runner from the
+      # repository at the commit it was built from (`bindings::engine`: a git dependency at
+      # that commit, which for a tag is the tagged commit). The checkout is moved away to make
+      # it so. Only for a tag or a manual run: the commit of a pull request build is a merge
+      # commit that is not on the repository.
+      - name: Project runner from git, with no checkout
+        if: ${{ matrix.bindings && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') }}
+        env:
+          COLIBRI_HOME: ${{ runner.temp }}/colibri-home-git
+        run: |
+          mkdir "$RUNNER_TEMP/bin" "$RUNNER_TEMP/proj"
+          cp "target/release/colibri$EXE" "$RUNNER_TEMP/bin/"
+          cp -R examples/bindings/. "$RUNNER_TEMP/proj/"
+          cd "$GITHUB_WORKSPACE/.."
+          mv "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE.moved"
+          restore() { mv "$GITHUB_WORKSPACE.moved" "$GITHUB_WORKSPACE"; }
+          trap restore EXIT
+          cd "$RUNNER_TEMP/proj"
+          "$RUNNER_TEMP/bin/colibri$EXE" run . | tr -d '\r' > "$RUNNER_TEMP/git-run.txt"
+          diff -u "$RUNNER_TEMP/proj/expected.txt" "$RUNNER_TEMP/git-run.txt"
+          test -d "$COLIBRI_HOME/runners"
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [version, scripts, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS
+        run: |
+          cd dist
+          test "$(find . -maxdepth 1 \( -name "colibri-*.tar.gz" -o -name "colibri-*.zip" \) | wc -l)" -eq 5
+          sha256sum colibri-*.tar.gz colibri-*.zip > SHA256SUMS
+          cat SHA256SUMS
+      - name: Release
+        run: |
+          cat > notes.md <<NOTES
+          Colibri $VERSION.
+
+          Install (Linux, macOS): \`curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_REF_NAME/install.sh | sh\`
+
+          Install (Windows): \`irm https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_REF_NAME/install.ps1 | iex\`
+
+          Or download the archive for your system, check it against \`SHA256SUMS\`, and put \`colibri\` on your PATH.
+          NOTES
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Colibri $VERSION" --notes-file notes.md dist/*
