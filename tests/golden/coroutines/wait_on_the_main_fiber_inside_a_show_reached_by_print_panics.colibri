@@ -16,4 +16,4 @@ fn main() {
     print("not reached")
 }
 
-// panic: `wait` on the main fiber runs the event loop, which cannot be done inside code that a built-in operation calls (a `Show`, `Eq`, `Ord`, `Hash` or `Clone` impl, or an iterator's `next`) (ARCHITECTURE section 22)
+// panic: `wait` on the main fiber runs the event loop, which cannot be done inside code that a built-in operation calls (a `Show`, `Eq`, `Ord`, `Hash` or `Clone` impl, or an iterator's `next`)

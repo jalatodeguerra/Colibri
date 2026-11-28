@@ -31,8 +31,9 @@ things that are planned and not built are said to be planned.
 
 ## 1. Install it
 
-Colibri is built from source today. You need a recent stable [Rust toolchain](https://rustup.rs)
-and a C compiler.
+The easiest way is a release, with the install script or by hand; [Installing Colibri](install.md)
+has both, and needs nothing but a download. To build from source instead you need a recent stable
+[Rust toolchain](https://rustup.rs) and a C compiler:
 
 ```sh
 git clone https://github.com/jalatodeguerra/Colibri colibri
@@ -41,9 +42,9 @@ cargo install --path crates/colibri-cli
 colibri --version
 ```
 
-That puts one program, `colibri`, in `~/.cargo/bin`. It runs programs, checks them without
-running them, runs tests, formats source, starts a REPL and a language server. You will meet
-each of those below.
+That puts one program, `colibri`, in `~/.cargo/bin` (a release puts it in `~/.colibri/bin`). It
+runs programs, checks them without running them, runs tests, formats source, starts a REPL and a
+language server. You will meet each of those below.
 
 ## 2. Hello, world, and a package
 
@@ -1485,11 +1486,14 @@ read [`examples/scripts/notes`](../examples/scripts/notes/notes.colibri).
 
 ## 14. Where to go next
 
-- The [language tour](tour.md) is one short section for each feature, for looking things up.
+- The [language tour](tour.md) is one short section for each feature, for looking things up. If you
+  come from Python or Go, [this comparison](from-python-and-go.md) is the quick way in.
+- [Packages and dependencies](packages.md), [testing](testing.md), [coroutines and thread
+  tasks](tasks.md) and [the tools](tools.md) go further into what the tutorial touched.
 - The [standard library reference](std/README.md) lists every module: files and paths, JSON,
   TOML and CSV, regular expressions, subprocesses, dates, an HTTP client, TCP sockets, and more.
 - `examples/scripts` has four larger programs, and `examples/host_jobs` shows Colibri embedded in
-  a Rust program.
+  a Rust program (the [embedding guide](embedding.md) explains how).
 - `colibri run --watch` reloads your program every time you save, and `colibri lsp` gives your
   editor diagnostics, hover, completion and rename. The VS Code extension is in `editors/vscode`.
 - The [README](../README.md) lists what is planned and what is not.

@@ -43,6 +43,8 @@ line with the operator (`let c = a -`) or wrap the expression in parentheses to 
 - [Coroutines](#coroutines)
 - [Thread tasks](#thread-tasks)
 - [Channels](#channels)
+- [Shared](#shared)
+- [Mutex](#mutex)
 - [Bytes and JSON](#bytes-and-json)
 - [Tests](#tests)
 - [Tools](#tools)
@@ -987,7 +989,9 @@ re-exported, and another file that needs the module imports it too.
 
 Imports between files of one package may form cycles, between packages they may not. The
 exact commits of git dependencies go into `colibri.lock`. There is no package registry, and none is planned for v1. The
-[tutorial](tutorial.md#10-a-real-program-counting-words) builds a package.
+[tutorial](tutorial.md#10-a-real-program-counting-words) builds a package, and
+[packages and dependencies](packages.md) covers the manifest, git dependencies, the lock file and
+features.
 
 ## Visibility
 
@@ -1158,7 +1162,8 @@ when called outside a coroutine started with `go`, `main` included.
 Coroutines never run at the same time, so they share objects without locks, and a coroutine runs
 until it waits. `net`, `http`, `process` and `fs.File` calls pause only the calling coroutine. The
 whole-file functions (`fs.read`, `fs.write`, ...) and `time.sleep` hold the thread until they
-finish. Thread tasks, channels, `Shared` and `Mutex` are in the next sections.
+finish. Thread tasks, channels, `Shared` and `Mutex` are in the next sections, and [coroutines and thread
+tasks](tasks.md) says when to use which.
 
 ## Thread tasks
 
@@ -1566,12 +1571,14 @@ test sample::clamp keeps values in range ... ok
 
 `colibri run --leaks` reports reference cycles that were never freed. `colibri build` writes
 one executable that holds the program and runs it like `colibri run`; it is a copy of `colibri`
-with the sources appended, for the platform that built it.
+with the sources appended, for the platform that built it. [The tools](tools.md) goes through each
+command, and [testing](testing.md) and [debugging](debugging.md) have pages of their own.
 
 ## Embedding and FFI
 
 A Rust program can load Colibri scripts, call their functions with typed arguments, and expose
 Rust functions and types to them through the `colibri-runtime` crate (`cargo doc -p
 colibri-runtime --open`); the [README](../README.md#embedding-in-rust) has an example, and
-`examples/host_jobs` is a runnable one. `extern "C"` blocks call C libraries, and `@repr(C)`
-structs are passed by value.
+`examples/host_jobs` is a runnable one; the [embedding guide](embedding.md) goes through the API.
+`extern "C"` blocks call C libraries, and `@repr(C)` structs are passed by value: see
+[calling C libraries](ffi.md).

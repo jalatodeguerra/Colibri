@@ -664,9 +664,8 @@ pub(crate) trait SchedInternal: Engine {
         } else {
             return Ok(());
         };
-        let message = format!(
-            "`{what}` on the main fiber runs the event loop, which cannot be done {why} (ARCHITECTURE section 22)"
-        );
+        let message =
+            format!("`{what}` on the main fiber runs the event loop, which cannot be done {why}");
         Err(self.panic(fiber, span, message))
     }
 

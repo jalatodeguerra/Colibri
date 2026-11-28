@@ -1,0 +1,676 @@
+# Embedding Colibri in a Rust program
+
+The `colibri-runtime` crate runs Colibri scripts inside a Rust program: the program loads a script,
+calls its functions with typed arguments, and gives it Rust functions and types to call in turn. A
+game that scripts its levels, a tool whose users write rules, a job runner whose logic changes
+without a rebuild: all of them are a Rust host and a Colibri script.
+
+The Rust samples on this page are compiled and run by the project's tests, like the Colibri
+samples elsewhere in the guide. The complete reference is the crate's documentation (`cargo doc -p
+colibri-runtime --open`), and [`examples/host_jobs`](../examples/host_jobs/README.md) is a larger
+program built the way this page describes.
+
+- [Load a script and call it](#load-a-script-and-call-it)
+- [Give the script Rust functions](#give-the-script-rust-functions)
+- [Host state](#host-state)
+- [Exporting Rust types](#exporting-rust-types)
+- [Callbacks](#callbacks)
+- [Errors and panics](#errors-and-panics)
+- [Capabilities](#capabilities)
+- [Budgets and the memory limit](#budgets-and-the-memory-limit)
+- [Coroutines and `tick`](#coroutines-and-tick)
+- [The standard library](#the-standard-library)
+- [Thread tasks in an embedded program](#thread-tasks-in-an-embedded-program)
+- [Interface files](#interface-files)
+- [Running a script's tests from the host](#running-a-scripts-tests-from-the-host)
+
+The samples start with this line, which renames the crate to the shorter name the macros and the
+documentation use:
+
+```rust
+use colibri_runtime as colibri;
+
+fn main() {
+    let _vm = colibri::Vm::builder().build();
+}
+```
+
+## Load a script and call it
+
+A `Vm` runs one program. `Vm::builder()` sets it up, `load_source` (or `load_file`, or
+`load_package` for a folder with a `colibri.toml`) reads and checks the program, and `get_fn` gives a
+typed handle to one of its functions. The Rust types are the signature of the Colibri function, and
+`get_fn` checks that they match when the handle is made, not when it is called.
+
+```rust
+use colibri_runtime as colibri;
+
+fn main() -> Result<(), colibri::Error> {
+    let mut vm = colibri::Vm::builder().build();
+    vm.load_source(
+        "rules.colibri",
+        r#"
+fn add(a: int, b: int) -> int => a + b
+
+fn describe(name: str, tags: List[str]) -> str {
+    return "{name}: {tags.len()} tags"
+}
+
+fn first_even(xs: List[int]) -> int? {
+    for x in xs {
+        if x % 2 == 0 {
+            return some(x)
+        }
+    }
+    return none
+}
+"#,
+    )?;
+
+    let add = vm.get_fn::<(i64, i64), i64>("add")?;
+    assert_eq!(add.call(&mut vm, (40, 2))?, 42);
+
+    let describe = vm.get_fn::<(&str, Vec<String>), String>("describe")?;
+    let tags = vec!["a".to_string(), "b".to_string()];
+    assert_eq!(describe.call(&mut vm, ("job", tags))?, "job: 2 tags");
+
+    let first_even = vm.get_fn::<(Vec<i64>,), Option<i64>>("first_even")?;
+    assert_eq!(first_even.call(&mut vm, (vec![3, 5, 8],))?, Some(8));
+    assert_eq!(first_even.call(&mut vm, (vec![3, 5],))?, None);
+
+    // A signature that does not match is an error when the handle is made.
+    assert!(vm.get_fn::<(i64,), i64>("add").is_err());
+    Ok(())
+}
+```
+
+Arguments go in a tuple (a one-argument call is `(x,)`). The types that cross are the integers
+and floats, `bool`, `String` and `&str`, `Vec<T>`, `Option<T>`, `Result<T, E>` for a Colibri
+`Result[T]`, tuples, `colibri::Bytes`, host handles and value types (below), and `colibri::Callback`.
+
+What the script prints goes to the process's standard output unless the builder is given somewhere
+else to write. `colibri::SharedBuffer` collects it, which is how a test checks it:
+
+```rust
+use colibri_runtime as colibri;
+
+fn main() -> Result<(), colibri::Error> {
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
+    vm.load_source("hello.colibri", "fn main() {\n    print(\"hello from a script\")\n}\n")?;
+    vm.run_main()?;
+    assert_eq!(out.contents(), "hello from a script\n");
+    Ok(())
+}
+```
+
+`load_source` also runs the top-level statements of a script. `run_main` calls `fn main()` if the
+program has one.
+
+## Give the script Rust functions
+
+`register_fn` makes a Rust closure callable from the script, with the name you give it. Register
+before loading: a registration after a load is an error. The closure's parameter and result types
+become the Colibri signature, and a `Result<T, E>` result, with any `E` that can be displayed,
+becomes a Colibri `Result[T]` whose error carries the text. A Rust panic inside the closure becomes
+a Colibri panic, and the `Vm` stays usable.
+
+```rust
+use colibri_runtime as colibri;
+
+fn main() -> Result<(), colibri::Error> {
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
+    vm.register_fn("double", |x: i64| x * 2)?;
+    vm.register_fn("checked_sqrt", |x: f64| -> Result<f64, String> {
+        if x < 0.0 {
+            Err(format!("cannot take the root of {x}"))
+        } else {
+            Ok(x.sqrt())
+        }
+    })?;
+    vm.load_source(
+        "main.colibri",
+        r#"
+fn main() {
+    print(double(21))
+    print(checked_sqrt(9.0) or -1.0)
+    print(checked_sqrt(-1.0) or -1.0)
+}
+"#,
+    )?;
+    vm.run_main()?;
+    assert_eq!(out.contents(), "42\n3.0\n-1.0\n");
+    Ok(())
+}
+```
+
+A closure has no parameter names, so its parameters are `a`, `b`, `c` in the interface and a call
+with named arguments is refused. `register_fn_named` gives them real names. Registered functions
+are in scope with no `import`. Related functions can be grouped in a named module with
+`vm.module("physics")`, which the script uses with `import physics`.
+
+## Host state
+
+Rust state that scripts reach through your functions lives in the `Vm`. `insert_state` stores one
+value of each type, a closure that takes `&mut colibri::Ctx` as its first parameter reaches it, and
+`state_mut` reads it back between calls:
+
+```rust
+use colibri_runtime as colibri;
+
+struct Score(i64);
+
+fn main() -> Result<(), colibri::Error> {
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
+    vm.insert_state(Score(0));
+    vm.register_fn("add_points", |cx: &mut colibri::Ctx, n: i64| {
+        let score = cx.state_mut::<Score>().expect("the score was inserted");
+        score.0 += n;
+        score.0
+    })?;
+    vm.load_source(
+        "game.colibri",
+        "fn main() {\n    add_points(3)\n    print(add_points(4))\n}\n",
+    )?;
+    vm.run_main()?;
+    assert_eq!(out.contents(), "7\n");
+    assert_eq!(vm.state_mut::<Score>().map(|s| s.0), Some(7));
+    Ok(())
+}
+```
+
+## Exporting Rust types
+
+`#[colibri::export]` makes a Rust type a Colibri type.
+
+- On a struct with `pub` fields that is `Copy`, `#[colibri::export(value)]` makes a Colibri
+  `struct`, which crosses by value: each crossing converts the fields.
+- On a fieldless enum, `#[colibri::export(value)]` makes a Colibri `enum`.
+- On any other type, `#[colibri::export]` makes a *host class*: an object that stays in Rust, and
+  that the script holds by reference and cannot look inside. `#[colibri::export] impl` on it
+  exports its methods (`&self`, `&mut self`, and associated functions without `self`).
+
+A script cannot build a host class with a literal; the host gives it one, through a function that
+returns it. The Rust object is freed (and its `Drop` runs) when the script lets go of the last
+reference.
+
+```rust
+use colibri_runtime as colibri;
+
+/// A value type: a Colibri struct with the same two fields.
+#[colibri::export(value)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// A host class: the script holds a reference and calls its methods.
+#[colibri::export]
+pub struct Counter {
+    count: i64,
+}
+
+#[colibri::export]
+impl Counter {
+    pub fn new() -> Counter {
+        Counter { count: 0 }
+    }
+
+    pub fn bump(&mut self, by: i64) -> i64 {
+        self.count += by;
+        self.count
+    }
+
+    pub fn origin_distance(&self, p: Point) -> f64 {
+        (p.x * p.x + p.y * p.y).sqrt()
+    }
+}
+
+fn main() -> Result<(), colibri::Error> {
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
+    vm.register_type::<Point>()?;
+    vm.register_type::<Counter>()?;
+    vm.load_source(
+        "main.colibri",
+        r#"
+fn main() {
+    let c = Counter.new()
+    c.bump(2)
+    print(c.bump(3))
+    let p = Point { x: 3.0, y: 4.0 }
+    print(c.origin_distance(p))
+}
+"#,
+    )?;
+    vm.run_main()?;
+    assert_eq!(out.contents(), "5\n5.0\n");
+    Ok(())
+}
+```
+
+Rust code that wants to keep an object between calls holds a `colibri::Handle<T>`: `vm.insert(obj)`
+puts a host-owned object in the `Vm` and gives a handle, `vm.get_mut(handle)` borrows it, and
+`vm.remove(handle)` destroys it. A handle is a slot and a generation, never a pointer, so a stale
+one is an error and not a crash, and a script that uses an object the host destroyed gets a panic
+that says so. Methods may also take `colibri::Ref<T>`, `colibri::RefMut<T>` or `&mut colibri::Ctx`.
+
+A crate that is only a library of such types and functions, for Colibri packages to use through
+`import`, is a [binding](rust-bindings.md): it writes one `#[colibri::module]` function instead of
+registering into a `Vm` itself.
+
+## Callbacks
+
+A script can pass a function to Rust. A parameter of type `colibri::Callback<A, R>` receives a
+Colibri function value with the Rust signature `A -> R`, and the host keeps it and calls it
+later, any number of times. This is how a script registers a hook, a timer or an event handler.
+
+```rust
+use colibri_runtime as colibri;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+fn main() -> Result<(), colibri::Error> {
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
+
+    let handlers: Rc<RefCell<Vec<colibri::Callback<(i64,), ()>>>> = Rc::default();
+    let sink = handlers.clone();
+    vm.register_fn("on_event", move |f: colibri::Callback<(i64,), ()>| {
+        sink.borrow_mut().push(f);
+    })?;
+    vm.load_source(
+        "main.colibri",
+        r#"
+fn main() {
+    let mut seen = 0
+    on_event(fn(n) {
+        seen += n
+        print("event {n}, total {seen}")
+    })
+}
+"#,
+    )?;
+    vm.run_main()?;
+
+    // Later, when something happens in the host:
+    for n in [1, 2, 3] {
+        for handler in handlers.borrow().iter() {
+            handler.call(&mut vm, (n,))?;
+        }
+    }
+    assert_eq!(out.contents(), "event 1, total 1\nevent 2, total 3\nevent 3, total 6\n");
+    Ok(())
+}
+```
+
+`Vm::find_fn` gives the same kind of handle to a function the script may or may not define (it is
+`None` when there is none), which is how a host offers optional hooks: `init`, `update`, `on_click`.
+
+## Errors and panics
+
+Every entry returns `Result<_, colibri::Error>`. The variants that matter in practice:
+
+| Variant | Meaning |
+|---------|---------|
+| `Compile(report)` | the script has errors; `report` holds the diagnostics, which render like `colibri check`'s |
+| `Panic { message, stack, .. }` | the script panicked (an index out of range, `panic(..)`, a failed `expect`) |
+| `MainReturnedErr { message }` | `main` returned `err(..)` |
+| `FnNotFound`, `SignatureMismatch` | `get_fn` found no such function, or the Rust types do not match |
+| `BudgetExhausted { .. }`, `MemoryLimit { .. }` | the limits below |
+
+A panic leaves the `Vm` usable: the next call works. The script's state (module-level `let mut`s,
+host objects) is whatever it was when the panic happened, so a host that cares can reload.
+
+```rust
+use colibri_runtime as colibri;
+
+fn main() -> Result<(), colibri::Error> {
+    let mut vm = colibri::Vm::builder().build();
+    vm.load_source(
+        "main.colibri",
+        "fn at(xs: List[int], i: int) -> int => xs[i]\n",
+    )?;
+    let at = vm.get_fn::<(Vec<i64>, i64), i64>("at")?;
+    match at.call(&mut vm, (vec![1, 2, 3], 7)) {
+        Err(colibri::Error::Panic { message, .. }) => {
+            assert!(message.contains("out of bounds"), "{message}");
+        }
+        other => panic!("expected a panic, got {other:?}"),
+    }
+    // The Vm is fine.
+    assert_eq!(at.call(&mut vm, (vec![1, 2, 3], 1))?, 2);
+
+    // A script with a type error never loads.
+    let mut other = colibri::Vm::builder().build();
+    match other.load_source("bad.colibri", "fn f() -> int => \"text\"\n") {
+        Err(colibri::Error::Compile(report)) => {
+            assert!(!report.diagnostics.is_empty());
+        }
+        other => panic!("expected a compile error, got {other:?}"),
+    }
+    Ok(())
+}
+```
+
+Warnings (an unused `mut`, say) do not stop a load: `vm.warnings()` lists them, and
+`vm.on_warnings(hook)` calls you when a load has some.
+
+## Capabilities
+
+A script can only reach what the host allows. Anything that touches the world outside the
+program is tagged with a capability: `Cap::Fs` for the file system, `Cap::Os` for processes, the
+environment and the wall clock, `Cap::Net` for the network and `Cap::Ffi` for `extern` blocks. A
+`Vm` starts with none, and a script that uses the standard library's `fs`, `process`, `http` or
+`net` then fails to **check**, at the call, with a message that names the capability, so the failure
+is at load time and not halfway through a run. `VmBuilder::allow(cap)` grants one,
+and `allow_all()` grants them all, which is what the `colibri` tool does for trusted scripts.
+
+```rust
+use colibri_runtime as colibri;
+
+const SCRIPT: &str = r#"
+import fs
+
+fn exists(path: str) -> bool => fs.exists(path)
+"#;
+
+fn main() -> Result<(), colibri::Error> {
+    // No capability: the script does not load.
+    let mut locked = colibri::Vm::builder().build();
+    colibri_std::install(&mut locked)?;
+    assert!(matches!(
+        locked.load_source("main.colibri", SCRIPT),
+        Err(colibri::Error::Compile(_))
+    ));
+
+    // With `Cap::Fs` it does.
+    let mut vm = colibri::Vm::builder().allow(colibri::Cap::Fs).build();
+    colibri_std::install(&mut vm)?;
+    vm.load_source("main.colibri", SCRIPT)?;
+    let exists = vm.get_fn::<(&str,), bool>("exists")?;
+    assert!(!exists.call(&mut vm, ("no/such/file",))?);
+    Ok(())
+}
+```
+
+A host function you write can require a capability too, so that your own `read_save_file` is
+off for a script that was not given the file system; see `Registration::requires` in the crate
+documentation.
+
+## Budgets and the memory limit
+
+A script from a user can loop for ever or eat all the memory, and the host decides how much it may
+do. Both limits end the call with an error and leave the `Vm` usable.
+
+`instruction_budget(steps)` limits the work of each entry from the host (`call`, `load_source`,
+`run_main`, each coroutine resumption of a `tick`): a step is a statement, a call, a loop
+iteration, or an element visited by a looping built-in. The count is approximate and belongs to
+the engine, so treat it as a bound ("this stops"), not as a measure. `set_instruction_budget`
+changes it later.
+
+```rust
+use colibri_runtime as colibri;
+
+fn main() -> Result<(), colibri::Error> {
+    let mut vm = colibri::Vm::builder().instruction_budget(100_000).build();
+    vm.load_source(
+        "main.colibri",
+        r#"
+fn forever() {
+    while true {
+    }
+}
+
+fn quick() -> int => 1 + 1
+"#,
+    )?;
+    let forever = vm.get_fn::<(), ()>("forever")?;
+    assert!(matches!(
+        forever.call(&mut vm, ()),
+        Err(colibri::Error::BudgetExhausted { .. })
+    ));
+    // The next entry gets a fresh budget.
+    let quick = vm.get_fn::<(), i64>("quick")?;
+    assert_eq!(quick.call(&mut vm, ())?, 2);
+    Ok(())
+}
+```
+
+`memory_limit(bytes)` limits what the script's values may hold. Counting needs the program's
+cooperation: install `colibri::CountingAlloc` around your allocator, or `build` panics and tells you
+how. The limit is checked every few thousand steps and by the built-ins that allocate in proportion
+to an argument (`str.repeat`, `join`, `json.decode`), so it too is a bound with a small overshoot.
+When it is passed, the script unwinds like a panic (its `defer`s and `Drop`s run) and the call
+returns `Error::MemoryLimit`.
+
+```rust
+use colibri_runtime as colibri;
+use std::alloc::System;
+
+#[global_allocator]
+static ALLOC: colibri::CountingAlloc<System> = colibri::CountingAlloc(System);
+
+fn main() -> Result<(), colibri::Error> {
+    let mut vm = colibri::Vm::builder()
+        .memory_limit(8 * 1024 * 1024)
+        .build();
+    vm.load_source(
+        "main.colibri",
+        r#"
+fn hog() -> int {
+    let xs: List[int] = []
+    for i in 0..100_000_000 {
+        xs.push(i)
+    }
+    return xs.len()
+}
+"#,
+    )?;
+    let hog = vm.get_fn::<(), i64>("hog")?;
+    assert!(matches!(
+        hog.call(&mut vm, ()),
+        Err(colibri::Error::MemoryLimit { .. })
+    ));
+    Ok(())
+}
+```
+
+Other builder settings worth knowing: `max_call_depth` (how deep scripts may recurse),
+`worker_threads` (the pool that runs [thread tasks](tasks.md): by default one thread for each core;
+see [below](#thread-tasks-in-an-embedded-program)),
+and `feature("name")` and `release()`, which decide `@when` conditions as `--feature` and
+`--release` do.
+
+## Coroutines and `tick`
+
+The host owns the clock. `go` and `wait` in a script are coroutines on the `Vm`'s own scheduler,
+and `vm.tick(dt)` advances its time by `dt` seconds and resumes every coroutine that is due. A game
+calls it once per frame with the frame time; a test calls it with whatever time it wants, so a
+script that waits ten seconds runs in no time at all. A coroutine that panics ends only itself:
+`tick` returns the panic and the others still ran.
+
+```rust
+use colibri_runtime as colibri;
+
+fn main() -> Result<(), colibri::Error> {
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
+    vm.load_source(
+        "main.colibri",
+        r#"
+fn blink(name: str, every: float) {
+    for i in 0..3 {
+        wait(every)
+        print("{name} {i}")
+    }
+}
+
+fn start() {
+    go blink("fast", 0.5)
+    go blink("slow", 1.0)
+}
+"#,
+    )?;
+    let start = vm.get_fn::<(), ()>("start")?;
+    start.call(&mut vm, ())?;
+    assert_eq!(vm.coroutine_count(), 2);
+    for _ in 0..6 {
+        vm.tick(0.5)?;
+    }
+    assert_eq!(
+        out.contents(),
+        "fast 0\nfast 1\nslow 0\nfast 2\nslow 1\nslow 2\n"
+    );
+    assert_eq!(vm.coroutine_count(), 0);
+    Ok(())
+}
+```
+
+`vm.run_event_loop()` is the other choice for a host with nothing else to do: it ticks in real time
+until every coroutine has finished, as `colibri run` does.
+
+## The standard library
+
+The `Vm` knows no standard library until you install it. `colibri_std::install(&mut vm)` (the
+`colibri-std` crate) registers `fs`, `json`, `math`, `str`, `time`, `http` and the rest, each one
+loaded when a script first imports it. A host that wants no `fs`, or its own `time`, simply does not
+call it, or calls `install_with` and a `StdConfig` that decides what the clock, the arguments,
+the environment and the random seed look like to scripts (which makes a test hermetic). The
+built-in types, `List`, `Map`, `str` and the rest, need no installation.
+
+```rust
+use colibri_runtime as colibri;
+
+fn main() -> Result<(), colibri::Error> {
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
+    colibri_std::install(&mut vm)?;
+    vm.load_source(
+        "main.colibri",
+        r#"
+import json
+import math
+
+fn main() {
+    print(math.floor(math.PI * 100.0))
+    print(json.encode([1, 2, 3]) or "")
+}
+"#,
+    )?;
+    vm.run_main()?;
+    assert_eq!(out.contents(), "314.0\n[1,2,3]\n");
+    Ok(())
+}
+```
+
+## Thread tasks in an embedded program
+
+A worker thread builds a `Vm` of its own for each program, and that `Vm` knows only what the
+host tells it. `VmBuilder::worker_setup` takes a function that runs on every worker's fresh `Vm`
+before the program is loaded; it registers what tasks may call, as the host did for the main `Vm`.
+Without it a task that calls the standard library, or any host function, panics with a message
+that says the function is not available in a thread task. What the setup registers must be
+declared the same as on the main `Vm`, and the main `Vm`'s capabilities apply. `Vm::load_source`
+and the other loaders give the workers the program to build from.
+
+```rust
+use colibri_runtime as colibri;
+
+fn main() -> Result<(), colibri::Error> {
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder()
+        .stdout(Box::new(out.clone()))
+        .worker_setup(|worker| {
+            colibri_std::install(worker).expect("the standard library registers");
+        })
+        .build();
+    colibri_std::install(&mut vm)?;
+    vm.load_source(
+        "main.colibri",
+        r#"
+import math
+
+fn main() {
+    let t = task.run(fn() => math.floor(2.5))
+    print(t.join().expect("the task"))
+}
+"#,
+    )?;
+    vm.run_main()?;
+    assert_eq!(out.contents(), "2.0\n");
+    Ok(())
+}
+```
+
+## Interface files
+
+`colibri check` and the editor know nothing of the functions you registered, so a script that calls
+`double(21)` fails to check outside your program. The interface file fixes that: `vm.interface_text()`
+describes everything that was registered, as a `.cbi` text in Colibri's own syntax, and
+`vm.write_interface(path)` writes it (and does nothing if the file is already current, so it can run
+on every start). `colibri check --interface host.cbi script.colibri` and the language server then
+check scripts against it. `vm.verify_interface(path)` is the test that fails when the registrations
+change and the committed file was not updated.
+
+```rust
+use colibri_runtime as colibri;
+
+fn main() -> Result<(), colibri::Error> {
+    let mut vm = colibri::Vm::builder().build();
+    vm.register_fn_named("scale", ["factor", "value"], |f: f64, v: f64| f * v)?;
+    let text = vm.interface_text();
+    assert!(text.contains("fn scale(factor: float, value: float) -> float"), "{text}");
+    Ok(())
+}
+```
+
+## Running a script's tests from the host
+
+A script's `test "name" { ... }` blocks are skipped when it runs, and `colibri test` cannot know
+your host functions. A host runs them itself: `vm.load_tests(path)` loads a file or a folder with
+its tests, `vm.tests()` lists them, and `vm.run_test(id)` runs one and gives its result. Module state
+starts fresh for each test, and `vm.on_test_start(hook)` is where the host puts its own state back
+before each one. `examples/host_jobs` does exactly that, and runs its scripts' tests in its own
+test suite.
+
+```rust
+use colibri_runtime as colibri;
+
+fn main() -> Result<(), colibri::Error> {
+    let dir = std::env::temp_dir().join(format!("colibri-embedding-guide-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("rules.colibri");
+    std::fs::write(
+        &file,
+        r#"
+test "double" {
+    assert_eq(double(4), 8)
+}
+
+test "a wrong expectation" {
+    assert_eq(double(4), 9)
+}
+"#,
+    )
+    .unwrap();
+
+    let mut vm = colibri::Vm::builder().build();
+    vm.register_fn("double", |x: i64| x * 2)?;
+    vm.load_tests(&file)?;
+    let mut passed = 0;
+    let mut failed = 0;
+    for test in vm.tests() {
+        match vm.run_test(test.id) {
+            Ok(()) => passed += 1,
+            Err(_) => failed += 1,
+        }
+    }
+    assert_eq!((passed, failed), (1, 1));
+    std::fs::remove_dir_all(&dir).unwrap();
+    Ok(())
+}
+```
