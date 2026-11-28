@@ -63,8 +63,16 @@ impl Params {
         self.items.push((None, Value::Integer(value)));
     }
 
-    pub fn push_float(&mut self, value: f64) {
+    /// NaN is refused: SQLite would store it as NULL without a word.
+    pub fn push_float(&mut self, value: f64) -> Result<(), String> {
+        if value.is_nan() {
+            return Err(format!(
+                "{}{SEP}NaN cannot be stored: SQLite would turn it into NULL",
+                rusqlite::ffi::SQLITE_RANGE
+            ));
+        }
         self.items.push((None, Value::Real(value)));
+        Ok(())
     }
 
     pub fn push_text(&mut self, value: String) {
@@ -192,7 +200,9 @@ impl Database {
 
     /// Runs one statement with its parameters. The statement is prepared once and kept (the
     /// connection caches the last 64), so running the same text again is cheap.
-    pub fn run(&self, sql: &str, params: &Params) -> Result<Rows, String> {
+    ///
+    /// At most `limit` rows are read (a negative `limit` reads them all).
+    pub fn run(&self, sql: &str, params: &Params, limit: i64) -> Result<Rows, String> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare_cached(sql).map_err(failure)?;
         let wanted = stmt.parameter_count();
@@ -217,18 +227,28 @@ impl Database {
             )));
         }
         let columns: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
-        let before = conn.total_changes();
         let mut rows = Vec::new();
         {
             let mut cursor = stmt.raw_query();
-            while let Some(row) = cursor.next().map_err(failure)? {
+            while limit < 0 || (rows.len() as i64) < limit {
+                let Some(row) = cursor.next().map_err(failure)? else {
+                    break;
+                };
                 let mut cells = Vec::with_capacity(columns.len());
                 for i in 0..columns.len() {
                     let cell = match row.get_ref(i).map_err(failure)? {
                         ValueRef::Null => Value::Null,
                         ValueRef::Integer(i) => Value::Integer(i),
                         ValueRef::Real(f) => Value::Real(f),
-                        ValueRef::Text(t) => Value::Text(String::from_utf8_lossy(t).into_owned()),
+                        ValueRef::Text(t) => match std::str::from_utf8(t) {
+                            Ok(text) => Value::Text(text.to_string()),
+                            Err(_) => {
+                                return Err(format!(
+                                    "{}{SEP}column {i} holds text that is not valid UTF-8; read it as a blob with CAST(.. AS BLOB)",
+                                    rusqlite::ffi::SQLITE_MISMATCH
+                                ));
+                            }
+                        },
                         ValueRef::Blob(b) => Value::Blob(b.to_vec()),
                     };
                     cells.push(cell);
@@ -239,14 +259,22 @@ impl Database {
         Ok(Rows {
             columns,
             rows,
-            changed: (conn.total_changes() - before) as i64,
+            // Only the statement's own rows: not what triggers or cascades changed.
+            changed: if stmt.readonly() {
+                0
+            } else {
+                conn.changes() as i64
+            },
         })
     }
 
-    /// How many parameters the statement has. Preparing it also finds out whether it is valid.
-    pub fn parameter_count(&self, sql: &str) -> Result<i64, String> {
+    /// The parameters of the statement in order: the name with its sign (`:age`), or an empty
+    /// text for a `?`. Preparing it also finds out whether it is valid.
+    pub fn parameter_names(&self, sql: &str) -> Result<Vec<String>, String> {
         let stmt = self.conn()?.prepare_cached(sql).map_err(failure)?;
-        Ok(stmt.parameter_count() as i64)
+        Ok((1..=stmt.parameter_count())
+            .map(|i| stmt.parameter_name(i).unwrap_or("").to_string())
+            .collect())
     }
 
     pub fn last_insert_id(&self) -> Result<i64, String> {

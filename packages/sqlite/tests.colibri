@@ -25,7 +25,7 @@ fn one(db: sqlite.Database, sql: str, params: List[sqlite.Value] = []) -> sqlite
 fn people() -> sqlite.Database {
     let db = must(sqlite.open_memory())
     must(
-        db.exec(
+        db.exec_batch(
             "create table people (id integer primary key, name text not null unique, age integer, score real, photo blob)",
         ),
     )
@@ -81,7 +81,11 @@ test "query_one gives none when nothing matches" {
 
 test "exec runs several statements" {
     let db = must(sqlite.open_memory())
-    must(db.exec("create table t (x integer); insert into t values (1); insert into t values (2);"))
+    must(
+        db.exec_batch(
+            "create table t (x integer); insert into t values (1); insert into t values (2);",
+        ),
+    )
     let rows = must(db.query("select sum(x) as total from t"))
     assert_eq(rows[0].get_int("total") or -1, 3)
 }
@@ -179,7 +183,7 @@ test "named parameters" {
 
 test "a syntax error is an error with a code and a message" {
     let db = people()
-    match db.exec("selec nothing") {
+    match db.exec_batch("selec nothing") {
         ok(_) => panic("this is not SQL")
         err(e) => {
             assert_eq(e.kind, sqlite.DbErrorKind.Sql)
@@ -212,7 +216,7 @@ test "a constraint violation says which constraint" {
 test "foreign keys are enforced" {
     let db = must(sqlite.open_memory())
     must(
-        db.exec(
+        db.exec_batch(
             "create table a (id integer primary key); create table b (a_id integer references a(id))",
         ),
     )
@@ -363,7 +367,7 @@ test "a file database keeps its data after it is closed and opened again" {
     let dir = scratch()
     let file = path.join(dir, "data.db")
     let db = must(sqlite.open(file))
-    must(db.exec("create table t (x text)"))
+    must(db.exec_batch("create table t (x text)"))
     must(db.execute("insert into t values (?)", [.Str("kept")]))
     must(db.close())
     let again = must(sqlite.open(file))
@@ -380,4 +384,111 @@ test "a file that cannot be opened is a CantOpen error" {
         err(e) => assert_eq(e.kind, sqlite.DbErrorKind.CantOpen)
     }
     must(fs.remove_tree(dir))
+}
+
+fn explode(tx: sqlite.Database) -> Result[(), sqlite.DbError] {
+    must(tx.execute("insert into people (name) values ('lost')"))
+    panic("boom")
+}
+
+fn explode_in_transaction(db: sqlite.Database) -> Result[(), sqlite.DbError] {
+    return db.transaction(explode)
+}
+
+test "a transaction is rolled back when the function panics" {
+    let db = people()
+    add(db, "keep", 1)
+    match (go explode_in_transaction(db)).join_result() {
+        ok(_)  => panic("the panic should reach join_result")
+        err(e) => assert(e.message().contains("boom"))
+    }
+    assert_eq(must(db.in_transaction()), false)
+    assert_eq(names(db), ["keep"])
+    // The connection is usable: a new transaction starts and commits.
+    must(db.transaction(fn(tx) -> Result[(), sqlite.DbError] {
+        tx.execute("insert into people (name) values ('after')")?
+        return ok(())
+    }))
+    assert_eq(names(db), ["keep", "after"])
+}
+
+test "a statement says how many rows its last run changed" {
+    let db = people()
+    let insert = must(db.prepare("insert into people (name, age) values (?, ?)"))
+    assert_eq(insert.changes(), 0)
+    must(insert.bind_all([.Str("a"), .Int(1)]))
+    assert_eq(must(insert.execute()), 1)
+    assert_eq(insert.changes(), 1)
+    add(db, "b", 1)
+    let bump = must(db.prepare("update people set age = ? where age = 1"))
+    must(bump.bind(1, .Int(2)))
+    must(bump.query())
+    assert_eq(bump.changes(), 2)
+    let q = must(db.prepare("select * from people"))
+    must(q.query())
+    assert_eq(q.changes(), 0)
+}
+
+test "rows changed by a trigger are not counted" {
+    let db = people()
+    must(
+        db.exec_batch(
+            "create table log (n text); create trigger t after insert on people begin insert into log values (new.name); end",
+        ),
+    )
+    assert_eq(add(db, "a", 1), 1)
+    let n = one(db, "select count(*) as n from log")
+    assert_eq(must(n.get_int("n")), 1)
+    assert_eq(must(db.execute("delete from log")), 1)
+}
+
+test "named parameters bind under any spelling, and an unknown name fails" {
+    let db = people()
+    add(db, "a", 5)
+    let q = must(db.prepare("select name from people where age = :age"))
+    must(q.bind_named(":age", .Int(6)))
+    must(q.bind_named("age", .Int(5)))
+    assert_eq(must(q.query()).len(), 1)
+    must(q.bind_named("$age", .Int(6)))
+    assert_eq(must(q.query()).len(), 0)
+    assert(q.bind_named("nope", .Int(1)).is_err())
+}
+
+test "NaN is refused instead of being stored as NULL" {
+    let db = people()
+    let nan = 0.0 / 0.0
+    match db.execute("insert into people (name, score) values (?, ?)", [.Str("n"), .Float(nan)]) {
+        ok(_)  => panic("NaN should be refused")
+        err(e) => assert_eq(e.kind, sqlite.DbErrorKind.Range)
+    }
+    assert_eq(names(db).len(), 0)
+}
+
+test "text that is not UTF-8 is an error, not a lossy copy" {
+    let db = sqlite.open_memory().expect("open")
+    match db.query("select cast(x'ff' as text) as t") {
+        ok(_)  => panic("invalid UTF-8 should be refused")
+        err(e) => assert_eq(e.kind, sqlite.DbErrorKind.Mismatch)
+    }
+    let row = one(db, "select cast(cast(x'ff' as text) as blob) as b")
+    assert_eq(must(row.get_bytes("b")), Bytes([255]))
+}
+
+test "query_one reads the first row of many" {
+    let db = people()
+    add(db, "a", 1)
+    add(db, "b", 2)
+    let row = one(db, "select name from people order by id")
+    assert_eq(must(row.get_str("name")), "a")
+}
+
+test "an error that went through ? is still a DbError" {
+    let db = people()
+    match failing(db) {
+        ok(_) => panic("there is no such table")
+        err(e) => {
+            assert(e.is[sqlite.DbError]())
+            assert_eq(e.as[sqlite.DbError]().expect("a DbError").kind, sqlite.DbErrorKind.Sql)
+        }
+    }
 }

@@ -3,7 +3,7 @@
 //     import sqlite
 //
 //     let db = sqlite.open_memory()?
-//     db.exec("create table pets (id integer primary key, name text not null)")?
+//     db.exec_batch("create table pets (id integer primary key, name text not null)")?
 //     db.execute("insert into pets (name) values (?)", [.Str("Mochi")])?
 //     for row in db.query("select id, name from pets")? {
 //         print("{row.get_int("id")?} {row.get_str("name")?}")
@@ -28,9 +28,14 @@ pub enum Value {
 /// general error, which is what a syntax error or a missing table is.
 pub enum DbErrorKind {
     Sql
+    Perm
+    Abort
     Busy
     Locked
     ReadOnly
+    Interrupt
+    IoErr
+    Full
     CantOpen
     Corrupt
     Constraint
@@ -40,7 +45,9 @@ pub enum DbErrorKind {
     Other
 }
 
-/// A failure. `code` is SQLite's extended result code (`2067` is a UNIQUE constraint, `1555` a
+/// A failure (named `DbError`, not `Error`, because `Error` is the language's own type and a package
+/// cannot declare another one; after a `?` has turned it into a plain `Error`, ask for it with
+/// `e.is[sqlite.DbError]()` and `e.as[sqlite.DbError]()`). `code` is SQLite's extended result code (`2067` is a UNIQUE constraint, `1555` a
 /// primary key), `kind` its primary code in words, and `message` SQLite's text. `Mismatch` and
 /// `Range` also come from the row accessors (a NULL read as an int, a column that is not there).
 pub struct DbError {
@@ -63,9 +70,14 @@ impl DbError {
 fn kind_of(code: int) -> DbErrorKind {
     return match code % 256 {
         1  => .Sql
+        3  => .Perm
+        4  => .Abort
         5  => .Busy
         6  => .Locked
         8  => .ReadOnly
+        9  => .Interrupt
+        10 => .IoErr
+        13 => .Full
         14 => .CantOpen
         11 => .Corrupt
         26 => .Corrupt
@@ -304,26 +316,30 @@ fn collect(rows: native.Rows) -> List[Row] {
 
 // ---- parameters ----
 
-fn push_value(p: native.Params, v: Value) {
+fn push_value(p: native.Params, v: Value) -> Result[(), DbError] {
     match v {
         Null     => p.push_null()
         Int(i)   => p.push_int(i)
-        Float(f) => p.push_float(f)
+        Float(f) => lift(p.push_float(f))?
         Str(s)   => p.push_text(s)
         Bytes(b) => p.push_blob(b)
     }
+    return ok(())
 }
 
-fn make_params(positional: List[Value], named: List[(str, Value)]) -> native.Params {
+fn make_params(
+    positional: List[Value],
+    named: List[(str, Value)],
+) -> Result[native.Params, DbError] {
     let p = native.Params.new()
     for v in positional {
-        push_value(p, v)
+        push_value(p, v)?
     }
     for (name, v) in named {
-        push_value(p, v)
+        push_value(p, v)?
         p.name_last(name)
     }
-    return p
+    return ok(p)
 }
 
 fn named_list(named: Map[str, Value]) -> List[(str, Value)] {
@@ -359,15 +375,16 @@ pub fn version() -> str => native.version()
 
 impl Database {
     /// Runs one or more statements separated by `;`, with no parameters (schemas, pragmas).
-    pub fn exec(self, sql: str) -> Result[(), DbError] => lift(self.db.exec_batch(sql))
+    pub fn exec_batch(self, sql: str) -> Result[(), DbError] => lift(self.db.exec_batch(sql))
 
     fn run(
         self,
         sql: str,
         positional: List[Value],
         named: List[(str, Value)],
+        limit: int = -1,
     ) -> Result[native.Rows, DbError] {
-        return lift(self.db.run(sql, make_params(positional, named)))
+        return lift(self.db.run(sql, make_params(positional, named)?, limit))
     }
 
     /// Runs one statement and gives the number of rows it changed. The values go to the `?`
@@ -394,7 +411,7 @@ impl Database {
 
     /// The first row of the answer, or `none` when there is none.
     pub fn query_one(self, sql: str, params: List[Value] = []) -> Result[Row?, DbError] {
-        return ok(collect(self.run(sql, params, [])?).first())
+        return ok(collect(self.run(sql, params, [], 1)?).first())
     }
 
     /// The rowid that the last INSERT made on this connection.
@@ -402,28 +419,31 @@ impl Database {
 
     /// Compiles a statement once, to run it again and again with other values.
     pub fn prepare(self, sql: str) -> Result[Statement, DbError] {
-        let count = lift(self.db.parameter_count(sql))?
+        let names = lift(self.db.parameter_names(sql))?
         let values: List[Value] = []
-        for _ in 0..count {
+        let bare: List[str] = []
+        for name in names {
             values.push(.Null)
+            bare.push(strip_sign(name))
         }
         return ok(
             Statement {
                 database: self,
                 sql: sql,
                 positional: values,
-                named: [],
+                names: bare,
                 result: none,
                 pos: -1,
+                changed: 0,
             },
         )
     }
 
-    pub fn begin(self) -> Result[(), DbError] => self.exec("begin")
+    pub fn begin(self) -> Result[(), DbError] => self.exec_batch("begin")
 
-    pub fn commit(self) -> Result[(), DbError] => self.exec("commit")
+    pub fn commit(self) -> Result[(), DbError] => self.exec_batch("commit")
 
-    pub fn rollback(self) -> Result[(), DbError] => self.exec("rollback")
+    pub fn rollback(self) -> Result[(), DbError] => self.exec_batch("rollback")
 
     /// Whether a transaction is open.
     pub fn in_transaction(self) -> Result[bool, DbError] => lift(self.db.in_transaction())
@@ -433,7 +453,16 @@ impl Database {
     /// another is an error from SQLite.
     pub fn transaction[T](self, f: fn(Database) -> Result[T, DbError]) -> Result[T, DbError] {
         self.begin()?
+        // A panic in `f` (a coroutine can catch it with `join_result`) must not leave the
+        // transaction open: the deferred rollback runs unless one of the paths below settled it.
+        let mut settled = false
+        defer {
+            if !settled {
+                let _ = self.rollback()
+            }
+        }
         let result = f(self)
+        settled = true
         match result {
             ok(v) => {
                 match self.commit() {
@@ -459,6 +488,13 @@ impl Database {
 
 // ---- prepared statements ----
 
+fn strip_sign(name: str) -> str {
+    if name.starts_with(":") || name.starts_with("@") || name.starts_with("$") {
+        return name[1..name.len()]
+    }
+    return name
+}
+
 /// A statement compiled once. `bind` the values (positions start at 1, as in SQLite), then either
 /// `execute` / `query`, or `step` through the rows. The values stay bound until changed, so the
 /// next run can bind only what differs. The answer is gathered when the statement first runs, so
@@ -467,14 +503,15 @@ pub class Statement {
     database: Database
     sql: str
     positional: List[Value]
-    named: List[(str, Value)]
+    names: List[str]
     result: native.Rows?
     pos: int
+    changed: int
 }
 
 impl Statement {
     /// How many `?` parameters the statement has.
-    pub fn parameter_count(self) -> int => self.positional.len()
+    pub fn parameter_count(self) -> int => self.names.len()
 
     /// Binds the value of the parameter at `index` (from 1).
     pub fn bind(self, index: int, value: Value) -> Result[(), DbError] {
@@ -490,18 +527,17 @@ impl Statement {
         return ok(())
     }
 
-    /// Binds a named parameter: `":id"`, `"@id"`, `"$id"` or just `"id"`.
+    /// Binds a named parameter: `":id"`, `"@id"`, `"$id"` and `"id"` all mean the same one. A name
+    /// the statement does not have is an error.
     pub fn bind_named(self, name: str, value: Value) -> Result[(), DbError] {
-        let mut i = 0
-        while i < self.named.len() {
-            if self.named[i].0 == name {
-                self.named[i] = (name, value)
+        let bare = strip_sign(name)
+        for i in 0..self.names.len() {
+            if self.names[i] == bare {
+                self.positional[i] = value
                 return ok(())
             }
-            i += 1
         }
-        self.named.push((name, value))
-        return ok(())
+        return err(failure(25, "the statement has no parameter `{name}`"))
     }
 
     /// Binds all the positional parameters at once.
@@ -525,7 +561,9 @@ impl Statement {
     }
 
     fn fetch(self) -> Result[native.Rows, DbError] {
-        return self.database.run(self.sql, self.positional, self.named)
+        let rows = self.database.run(self.sql, self.positional, [])?
+        self.changed = rows.changed()
+        return ok(rows)
     }
 
     /// Runs the statement and gives the number of rows it changed.
@@ -573,11 +611,7 @@ impl Statement {
         )
     }
 
-    /// The number of rows the statement changed on its last run (0 before it ran).
-    pub fn changes(self) -> int {
-        if let some(rows) = self.result {
-            return rows.changed()
-        }
-        return 0
-    }
+    /// The number of rows the statement changed on its last run (0 before it ran, and for a
+    /// SELECT; rows that triggers or cascades changed are not counted).
+    pub fn changes(self) -> int => self.changed
 }

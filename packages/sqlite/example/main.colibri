@@ -2,7 +2,7 @@ import sqlite
 
 fn run() -> Result[()] {
     let db = sqlite.open_memory()?
-    db.exec("create table pets (id integer primary key, name text not null, age integer)")?
+    db.exec_batch("create table pets (id integer primary key, name text not null, age integer)")?
 
     // Values go in as parameters, never pasted into the SQL.
     let add = db.prepare("insert into pets (name, age) values (?, ?)")?
@@ -15,7 +15,7 @@ fn run() -> Result[()] {
         print("{row.get_str("name")?} is {row.get_int("age")?}")
     }
 
-    // Both inserts happen, or neither.
+    // The update and the insert happen together, or not at all.
     db.transaction(fn(tx) -> Result[(), sqlite.DbError] {
         tx.execute("update pets set age = age + 1 where name = ?", [.Str("Nori")])?
         tx.execute("insert into pets (name) values (?)", [.Null])?
