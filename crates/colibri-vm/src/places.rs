@@ -624,27 +624,29 @@ impl Machine {
     /// that the dispatch loop does not grow.
     #[inline(never)]
     pub(crate) fn op_fused_field(
+        &mut self,
         fiber: &mut VmFiber,
         base: usize,
         op: Op,
         chunk: &Chunk,
         pc: usize,
-    ) -> usize {
+    ) -> Result<usize, Ctl> {
         let regs = &mut fiber.regs[base..];
         let done = Self::fused_field(regs, op);
-        if done == 0 {
-            Self::fused_field_fallback(regs, op, chunk.code[pc].get());
+        if done == 0 && !Self::fused_field_fallback(regs, op, chunk.code[pc].get()) {
+            let span = chunk.spans[pc - 1];
+            return Err(self.internal(fiber, span, "ill-typed projection"));
         }
-        done
+        Ok(done)
     }
 
     /// The `GetField` that a fused instruction that could not run stands in for: the field goes
     /// to the register the next instruction reads.
     #[cold]
-    fn fused_field_fallback(regs: &mut [Value], op: Op, next: Op) {
+    fn fused_field_fallback(regs: &mut [Value], op: Op, next: Op) -> bool {
         let t = match next {
             Op::AddF { a, .. } | Op::SubF { a, .. } | Op::MulF { a, .. } | Op::DivF { a, .. } => a,
-            _ => return,
+            _ => return true,
         };
         let (j, l) = match op {
             Op::AddFieldF { idx, l, .. }
@@ -652,12 +654,15 @@ impl Machine {
             | Op::MulFieldF { idx, l, .. }
             | Op::DivFieldF { idx, l, .. } => (idx, l),
             Op::FieldAddMulF { src, l, .. } | Op::FieldSubMulF { src, l, .. } => (src, l),
-            _ => return,
+            _ => return true,
         };
         if let Value::Struct(st) = &regs[usize::from(l)]
             && let Some(v) = st.fields.get(usize::from(j)).map(Value::dup)
         {
             regs[usize::from(t)] = v;
+            true
+        } else {
+            false
         }
     }
 

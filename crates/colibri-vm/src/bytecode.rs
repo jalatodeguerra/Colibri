@@ -732,8 +732,8 @@ pub enum Op {
     },
     /// `d = l.<idx> + b` for a struct in `l` with a `float` field: the pair `GetField`, `AddF`
     /// that the compiler leaves in place after it. When `l` holds a struct, the field and `b`
-    /// are floats, this does both and skips the pair's second instruction; when anything is
-    /// else, it does nothing and the two instructions that follow run as they are. Only
+    /// are floats, this does both and skips the pair's second instruction; otherwise it only does
+    /// the `GetField` it stands in for, and the instruction that follows runs as it is. Only
     /// [`fuse_field_ops`](crate::compile) makes these (in code that is not a leaf and not for a
     /// debugger).
     AddFieldF {
@@ -765,7 +765,7 @@ pub enum Op {
     },
     /// `l.<dst> += l.<src> * b` for a `float` struct field read and written: the triple
     /// `GetField`, `MulF`, `FieldAddF`. It runs when the struct in `l` is held alone and the
-    /// fields and `b` are floats, and skips the other two instructions; else it does nothing
+    /// fields and `b` are floats, and skips the other two instructions; else it only does the `GetField` it stands in for
     /// and they run (the copy of a shared struct is theirs).
     FieldAddMulF {
         dst: u8,

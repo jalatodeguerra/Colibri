@@ -18,7 +18,8 @@ strip = true
 
 # The editor and debugger servers are not on the path of a running program:
 # optimised for size, they keep the `colibri` binary under its 15 MB gate (DESIGN §17.4) now that it
-# carries the worker pool. (A profile that inherits `release` does not take these.)
+# carries the worker pool. (A profile that inherits `release`, like `web`, takes the package overrides of `release` too:
+# `web` sets its own below.)
 [profile.release.package.colibri-lsp]
 opt-level = "z"
 [profile.release.package.colibri-dap]
@@ -28,7 +29,7 @@ opt-level = "s"
 [profile.release.package.colibri-bind]
 opt-level = "s"
 # The checker is the largest crate and runs once per start. It is back at opt-level 3 (it was
-# at "s" for a while, which made `colibri check` about 10% slower): the size gate is kept by the
+# at "s" for a while, which made `colibri check` about 5% more instructions): the size gate is kept by the
 # crates below and the third-party code instead, which a running program does not call into
 # much (`regex` and `json` run about 3% slower at "s").
 [profile.release.package.colibri-check]
@@ -48,4 +49,9 @@ opt-level = 3
 # loss on the engine's own work in a browser's wasm compiler.
 [profile.web]
 inherits = "release"
+opt-level = "z"
+# The package overrides of `release` are inherited, and would make the runner bigger: size here.
+[profile.web.package."*"]
+opt-level = "z"
+[profile.web.package.colibri-check]
 opt-level = "z"

@@ -774,7 +774,7 @@ impl Machine {
                 | Op::DivFieldF { .. }
                 | Op::FieldAddMulF { .. }
                 | Op::FieldSubMulF { .. } => {
-                    pc += Self::op_fused_field(fiber, base, op, &chunk, pc);
+                    pc += tri!(self.op_fused_field(fiber, base, op, &chunk, pc));
                 }
                 Op::FieldAddF { idx, l, b } => field_f!(op, idx, l, b, +=),
                 Op::FieldSubF { idx, l, b } => field_f!(op, idx, l, b, -=),

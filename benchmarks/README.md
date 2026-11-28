@@ -73,7 +73,7 @@ lowest of three runs of best-of-five, machine load below 1.5), in milliseconds:
 Start-up and type checking are about 6 ms of each time (a program that only prints takes 6 ms,
 CPython 12 ms). `structs` was level with CPython (26 ms against 27 ms) until a struct field
 read followed by a float operation, and the update `p.x += p.vx * dt`, became one instruction
-each, and a `for mut` trip over inert elements stopped checking `Drop` hooks after it put the
+each, and a `for mut` trip over elements that hold no class stopped checking `Drop` hooks after it put the
 element back.
 
 `objs` got its margin from an unboxed `T?` for a class reference: `some(obj)` is the object

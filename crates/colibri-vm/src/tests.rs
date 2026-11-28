@@ -785,6 +785,16 @@ impl P {
         self.n += 1
         return v
     }
+    fn local_field(mut self, k: float) -> float {
+        let a = self.x
+        let b = a * k
+        self.n += 1
+        return a + b
+    }
+}
+fn cross(mut a: P, b: P, k: float) -> float {
+    a.x += b.y * k
+    return a.x
 }
 fn main() {
     let mut p = P { x: 1.0, y: 10.0, vx: 2.0, vy: 3.0, n: 0 }
@@ -796,6 +806,8 @@ fn main() {
     let mut r = P { x: 0.0, y: 0.0, vx: 1.0 / 0.0, vy: 0.0 / 0.0, n: 0 }
     r.step(0.0)
     print(\"{r.x} {r.y}\")
+    print(p.local_field(4.0))
+    print(cross(P { x: 1.0, y: 0.0, vx: 0.0, vy: 0.0, n: 0 }, P { x: 0.0, y: 7.0, vx: 0.0, vy: 0.0, n: 0 }, 3.0))
 }
 ";
 
@@ -811,10 +823,23 @@ fn field_reads_and_updates_fuse_into_one_instruction() {
 }
 
 #[test]
+fn a_field_read_into_a_local_or_into_another_struct_is_not_fused() {
+    // `a` is a local that is read again: the read must really write it.
+    let local = disassembly_of(FIELD_MATH, "P.local_field");
+    assert!(!local.contains("FieldF"), "{local}");
+    // The update of `a` reads the field of another struct, `b`: it must not write into `b`.
+    let cross = disassembly_of(FIELD_MATH, "cross");
+    assert!(!cross.contains("FieldAddMulF"), "{cross}");
+}
+
+#[test]
 fn fused_field_instructions_keep_the_meaning_of_the_code_they_replace() {
     let out = crate::source::run_source(FIELD_MATH);
     assert_eq!(out.panic, None);
     // `q` shares the struct with `p` when `step` runs: the update copies it, and `q` keeps
     // its values. NaN and infinity pass through as they do unfused (`0 * inf` is NaN).
-    assert_eq!(out.stdout, "2.0 8.5 1.0 10.0\n9.0\n6.0 25.5 3\nnan nan\n");
+    assert_eq!(
+        out.stdout,
+        "2.0 8.5 1.0 10.0\n9.0\n6.0 25.5 3\nnan nan\n10.0\n22.0\n"
+    );
 }
