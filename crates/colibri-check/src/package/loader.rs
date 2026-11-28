@@ -774,7 +774,9 @@ impl<'a> Loader<'a> {
                         r.span,
                     )
                     .with_label(*first, "first declared here")
-                    .with_hint("rename one of the keys; the key is the module name `import` uses"),
+                    .with_hint(
+                        "even the same crate cannot be declared twice under one key: the two packages could pin different revisions or features, and the one runner registers one module for the key. Declare it in one package, or rename one key (the key is the module name `import` uses)",
+                    ),
                 );
                 continue;
             }
@@ -790,7 +792,9 @@ impl<'a> Loader<'a> {
                         r.span,
                     )
                     .with_label(*first, "first declared here")
-                    .with_hint("a crate registers one module: declare it once in the whole program"),
+                    .with_hint(
+                        "a crate registers one module in the runner, under one key: declare it once in the whole program (a second package would have its own `.cbi` that could drift from the first)",
+                    ),
                 );
                 continue;
             }

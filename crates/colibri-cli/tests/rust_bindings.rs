@@ -239,6 +239,12 @@ fn a_binding_key_is_one_module_in_the_whole_program() {
         "{}",
         out.stderr
     );
+    // The same crate under the same key is refused too, and the help says why.
+    assert!(
+        out.stderr.contains("could pin different revisions"),
+        "{}",
+        out.stderr
+    );
 }
 
 #[test]
@@ -563,4 +569,43 @@ fn bindings_in_a_package_without_the_table_says_so() {
         "{}",
         out.stderr
     );
+}
+
+struct Shared;
+impl colibri_runtime::HostType for Shared {
+    const NAME: &'static str = "Shared";
+    fn describe(d: &mut colibri_runtime::TypeBuilder<'_, Self>) {
+        d.method("n", [], |_: &Shared| 1i64);
+    }
+}
+
+fn register_shared(vm: &mut colibri_runtime::Vm, name: &str) -> Result<(), colibri_runtime::Error> {
+    vm.module(name).register_type::<Shared>()
+}
+
+#[test]
+fn two_bindings_that_register_one_class_are_refused_naming_both() {
+    let table = [
+        colibri_lang::bindings::Binding {
+            name: "first",
+            register: register_shared,
+        },
+        colibri_lang::bindings::Binding {
+            name: "second",
+            register: register_shared,
+        },
+    ];
+    let mut vm = colibri_runtime::Vm::builder().build();
+    let message = colibri_lang::bindings::register_all(&mut vm, &table)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("in the Rust binding `second`")
+            && message.contains("belongs to the module `first`")
+            && message.contains("into the module `second`"),
+        "{message}"
+    );
+    // One binding alone is fine.
+    let mut vm = colibri_runtime::Vm::builder().build();
+    colibri_lang::bindings::register_all(&mut vm, &table[..1]).unwrap();
 }
