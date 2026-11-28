@@ -766,6 +766,16 @@ impl Machine {
                         None => internal!("ill-typed projection"),
                     }
                 }
+                // A fused pair or triple (`fuse_field_ops`): it runs when it can and skips the
+                // instructions it stands for, and otherwise leaves them to run as they are.
+                Op::AddFieldF { .. }
+                | Op::SubFieldF { .. }
+                | Op::MulFieldF { .. }
+                | Op::DivFieldF { .. }
+                | Op::FieldAddMulF { .. }
+                | Op::FieldSubMulF { .. } => {
+                    pc += tri!(self.op_fused_field(fiber, base, op, &chunk, pc));
+                }
                 Op::FieldAddF { idx, l, b } => field_f!(op, idx, l, b, +=),
                 Op::FieldSubF { idx, l, b } => field_f!(op, idx, l, b, -=),
                 Op::FieldMulF { idx, l, b } => field_f!(op, idx, l, b, *=),

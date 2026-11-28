@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs every benchmark with Colibri and with CPython, checks that both print the same
-# result, and reports the best of three wall-clock times in milliseconds.
+# result, and reports the best of three wall-clock times in milliseconds (`RUNS=5` for five).
 #
 #   benchmarks/run.sh [path to the colibri binary]
 #
@@ -10,9 +10,9 @@ cd "$(dirname "$0")"
 COLIBRI="${1:-../target/release/colibri}"
 PYTHON="${PYTHON:-python3}"
 
-best_of_three() {
+best_of() {
     local best=""
-    for _ in 1 2 3; do
+    for _ in $(seq 1 "${RUNS:-3}"); do
         local start end ms
         start=$(date +%s%N)
         "$@" >/dev/null
@@ -36,8 +36,8 @@ for src in *.colibri; do
         status=1
         continue
     fi
-    c=$(best_of_three "$COLIBRI" run "$src")
-    p=$(best_of_three "$PYTHON" "$name.py")
+    c=$(best_of "$COLIBRI" run "$src")
+    p=$(best_of "$PYTHON" "$name.py")
     ratio=$(awk -v c="$c" -v p="$p" 'BEGIN { if (p > 0) printf "%.1fx", c / p; else print "-" }')
     printf '%-10s %12s %12s %8s\n' "$name" "$c" "$p" "$ratio"
 done

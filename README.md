@@ -1254,8 +1254,8 @@ they have.
 **Next:**
 
 - Speed (in progress): the goal is to beat CPython 3.13 on every program in
-  [`benchmarks/`](benchmarks/README.md); the VM is ahead of it on seven of the eight programs
-  there and level on one.
+  [`benchmarks/`](benchmarks/README.md); the VM is now ahead of it on all eight programs
+  there.
 
 **Later:**
 

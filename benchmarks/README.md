@@ -24,7 +24,7 @@ benchmarks/run.sh
 ```
 
 The script checks that Colibri and Python print the same result, then reports the best of three
-wall-clock times. Times include start-up and type checking.
+wall-clock times (`RUNS=5` for five). Times include start-up and type checking.
 
 `tasks.colibri` has no Python version either: it counts primes in slices that run as thread tasks.
 `benchmarks/tasks.sh` runs it as one task and as one task per core and prints the speed-up (the
@@ -56,19 +56,25 @@ in milliseconds:
 
 ## Bytecode VM
 
-The bytecode VM on 2026-11-25 (Linux x86-64, fat LTO, CPython 3.13, the
+The bytecode VM on 2026-11-28 (Linux x86-64, fat LTO, CPython 3.13, the
 lowest of three runs of best-of-five, machine load below 1.5), in milliseconds:
 
 | Program | VM | CPython | VM is |
 |---------|---:|--------:|------:|
-| `fib` | 65 | 83 | faster |
-| `loop` | 34 | 161 | faster |
-| `list` | 50 | 79 | faster |
-| `map` | 61 | 78 | faster |
-| `structs` | 26 | 27 | level |
-| `objs` | 138 | 187 | faster |
-| `closures` | 70 | 133 | faster |
-| `strings` | 27 | 43 | faster |
+| `fib` | 68 | 81 | faster |
+| `loop` | 38 | 149 | faster |
+| `list` | 59 | 85 | faster |
+| `map` | 76 | 87 | faster |
+| `structs` | 20 | 28 | faster |
+| `objs` | 151 | 174 | faster |
+| `closures` | 69 | 128 | faster |
+| `strings` | 31 | 48 | faster |
+
+Start-up and type checking are about 6 ms of each time (a program that only prints takes 6 ms,
+CPython 12 ms). `structs` was level with CPython (26 ms against 27 ms) until a struct field
+read followed by a float operation, and the update `p.x += p.vx * dt`, became one instruction
+each, and a `for mut` trip over elements that hold no class stopped checking `Drop` hooks after it put the
+element back.
 
 `objs` got its margin from an unboxed `T?` for a class reference: `some(obj)` is the object
 itself in the VM (`Value::SomeObj`), with no `Option` box allocated per link of the list.
