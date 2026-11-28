@@ -730,6 +730,56 @@ pub enum Op {
         l: Reg,
         b: Reg,
     },
+    /// `d = l.<idx> + b` for a struct in `l` with a `float` field: the pair `GetField`, `AddF`
+    /// that the compiler leaves in place after it. When `l` holds a struct, the field and `b`
+    /// are floats, this does both and skips the pair's second instruction; when anything is
+    /// else, it does nothing and the two instructions that follow run as they are. Only
+    /// [`fuse_field_ops`](crate::compile) makes these (in code that is not a leaf and not for a
+    /// debugger).
+    AddFieldF {
+        idx: u8,
+        d: Reg,
+        l: Reg,
+        b: Reg,
+    },
+    /// `d = l.<idx> - b`, as `AddFieldF`.
+    SubFieldF {
+        idx: u8,
+        d: Reg,
+        l: Reg,
+        b: Reg,
+    },
+    /// `d = l.<idx> * b`, as `AddFieldF`.
+    MulFieldF {
+        idx: u8,
+        d: Reg,
+        l: Reg,
+        b: Reg,
+    },
+    /// `d = l.<idx> / b`, as `AddFieldF`.
+    DivFieldF {
+        idx: u8,
+        d: Reg,
+        l: Reg,
+        b: Reg,
+    },
+    /// `l.<dst> += l.<src> * b` for a `float` struct field read and written: the triple
+    /// `GetField`, `MulF`, `FieldAddF`. It runs when the struct in `l` is held alone and the
+    /// fields and `b` are floats, and skips the other two instructions; else it does nothing
+    /// and they run (the copy of a shared struct is theirs).
+    FieldAddMulF {
+        dst: u8,
+        src: u8,
+        l: Reg,
+        b: Reg,
+    },
+    /// `l.<dst> -= l.<src> * b`, as `FieldAddMulF`.
+    FieldSubMulF {
+        dst: u8,
+        src: u8,
+        l: Reg,
+        b: Reg,
+    },
     /// `d = the key the map in `m` stores for the key in `k``: another key when a user `Eq` says
     /// the two are equal, else a clone of `k`.
     CanonKey {
@@ -1224,7 +1274,13 @@ impl Op {
             | Op::ListPushMove { l: d, v: s }
             | Op::Unpack { d, s, .. } => end(&[d, s]),
             Op::StrStartsWith { d, s, p } => end(&[d, s, p]),
-            Op::FieldAddF { l, b, .. }
+            Op::AddFieldF { d, l, b, .. }
+            | Op::SubFieldF { d, l, b, .. }
+            | Op::MulFieldF { d, l, b, .. }
+            | Op::DivFieldF { d, l, b, .. } => end(&[d, l, b]),
+            Op::FieldAddMulF { l, b, .. }
+            | Op::FieldSubMulF { l, b, .. }
+            | Op::FieldAddF { l, b, .. }
             | Op::FieldSubF { l, b, .. }
             | Op::FieldMulF { l, b, .. }
             | Op::FieldDivF { l, b, .. }
@@ -1568,6 +1624,16 @@ impl Chunk {
             Op::FieldAddI { idx, l, b } => format!("FieldAddI r{l}.{idx} r{b}"),
             Op::FieldSubI { idx, l, b } => format!("FieldSubI r{l}.{idx} r{b}"),
             Op::FieldMulI { idx, l, b } => format!("FieldMulI r{l}.{idx} r{b}"),
+            Op::AddFieldF { idx, d, l, b } => format!("AddFieldF r{d} r{l}.{idx} r{b}"),
+            Op::SubFieldF { idx, d, l, b } => format!("SubFieldF r{d} r{l}.{idx} r{b}"),
+            Op::MulFieldF { idx, d, l, b } => format!("MulFieldF r{d} r{l}.{idx} r{b}"),
+            Op::DivFieldF { idx, d, l, b } => format!("DivFieldF r{d} r{l}.{idx} r{b}"),
+            Op::FieldAddMulF { dst, src, l, b } => {
+                format!("FieldAddMulF r{l}.{dst} r{l}.{src} r{b}")
+            }
+            Op::FieldSubMulF { dst, src, l, b } => {
+                format!("FieldSubMulF r{l}.{dst} r{l}.{src} r{b}")
+            }
             Op::SetPath { l, s, site } => format!("SetPath r{l} r{s} {}", self.site_text(site)),
             Op::CanonKey { d, m, k } => format!("CanonKey r{d} map=r{m} r{k}"),
             Op::HoldIter { r } => format!("HoldIter r{r}"),

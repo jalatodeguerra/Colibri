@@ -532,6 +532,7 @@ impl<'a> FnCompiler<'a> {
             )));
         }
         let unwind = c.unwind_table();
+        let (nlocals, plain) = (c.nlocals, c.fuse && !env.count_rc);
         let chunk = Chunk {
             fn_id,
             body: Rc::clone(body),
@@ -556,6 +557,9 @@ impl<'a> FnCompiler<'a> {
         // A debugger stops in every function, so there is no native loop for a closure.
         if env.debug.is_none() {
             chunk.leaf = crate::leaf::Leaf::build(&chunk);
+        }
+        if chunk.leaf.is_none() && env.debug.is_none() && plain {
+            fuse_field_ops(&chunk.code, nlocals);
         }
         // The dispatch loop indexes registers unchecked; this is what makes that sound.
         chunk.verify_registers().map_err(Fail::Message)?;
@@ -1257,8 +1261,10 @@ impl<'a> FnCompiler<'a> {
                     self.releases += 1;
                 }
                 Item::ForBackLend { l, a } => {
+                    // The element type is release-inert (`for_each` lends only then), and a
+                    // lent slot holds `()`: the write-back releases nothing a hook could see,
+                    // so it is not a release for the hook fold that follows.
                     self.emit(Op::ForWriteBackLend { l, a }, span);
-                    self.releases += 1;
                 }
                 Item::Rewrap { shell, recv } => {
                     self.emit(Op::Rewrap { shell, recv }, span);
@@ -1477,5 +1483,78 @@ impl<'a> FnCompiler<'a> {
             });
         }
         out.into_boxed_slice()
+    }
+}
+
+/// Replaces the first instruction of a few field-reading sequences by one instruction that does
+/// the whole sequence when it can (floats, a struct that is held alone where it writes) and
+/// skips the rest; when it cannot, it does nothing and the original instructions run, so the
+/// code keeps its length, its jumps, its spans and its landing pads. A jump into the middle of
+/// a sequence runs the original instructions too. Only registers that are temporaries (at or
+/// above `nlocals`) are left unwritten by the fused form, and a temporary the sequence
+/// produces is read by the sequence only.
+///
+/// - `GetField t l.j; MulF m t x; FieldAddF l.i m` becomes `FieldAddMulF` (and `FieldSubF`:
+///   `FieldSubMulF`): `l.i += l.j * x`.
+/// - `GetField t l.j; <AddF|SubF|MulF|DivF> d t x` becomes the matching `…FieldF`: `d = l.j op x`.
+fn fuse_field_ops(code: &[std::cell::Cell<Op>], nlocals: usize) {
+    let temp = |r: Reg| usize::from(r) >= nlocals;
+    let mut i = 0;
+    while i + 1 < code.len() {
+        let Op::GetField { d: t, s: l, idx } = code[i].get() else {
+            i += 1;
+            continue;
+        };
+        let (Ok(j), true) = (u8::try_from(idx), temp(t)) else {
+            i += 1;
+            continue;
+        };
+        let second = code[i + 1].get();
+        let third = code.get(i + 2).map(std::cell::Cell::get);
+        // The triple: `m = t * x` and a field update of the same struct by `m`.
+        if let Op::MulF { d: m, a, b: x } = second
+            && a == t
+            && x != t
+            && temp(m)
+            && let Some(update) = third
+        {
+            let fused = match update {
+                Op::FieldAddF { idx: i2, l: l2, b } if l2 == l && b == m && m != l => {
+                    Some(Op::FieldAddMulF {
+                        dst: i2,
+                        src: j,
+                        l,
+                        b: x,
+                    })
+                }
+                Op::FieldSubF { idx: i2, l: l2, b } if l2 == l && b == m && m != l => {
+                    Some(Op::FieldSubMulF {
+                        dst: i2,
+                        src: j,
+                        l,
+                        b: x,
+                    })
+                }
+                _ => None,
+            };
+            if let Some(fused) = fused {
+                code[i].set(fused);
+                i += 3;
+                continue;
+            }
+        }
+        let fused = match second {
+            Op::AddF { d, a, b } if a == t && b != t => Some(Op::AddFieldF { idx: j, d, l, b }),
+            Op::SubF { d, a, b } if a == t && b != t => Some(Op::SubFieldF { idx: j, d, l, b }),
+            Op::MulF { d, a, b } if a == t && b != t => Some(Op::MulFieldF { idx: j, d, l, b }),
+            Op::DivF { d, a, b } if a == t && b != t => Some(Op::DivFieldF { idx: j, d, l, b }),
+            _ => None,
+        };
+        if let Some(fused) = fused {
+            code[i].set(fused);
+            i += 2;
+        } else {
+            i += 1;
+        }
     }
 }

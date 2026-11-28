@@ -616,6 +616,102 @@ impl Machine {
         Ok(())
     }
 
+    /// The fused float field instructions (`fuse_field_ops`): how many instructions to skip.
+    /// A fused instruction stands in the place of the `GetField` that opens the sequence it
+    /// replaces. When it cannot do the work (a shared struct to write, a value that is not a
+    /// float) it does that `GetField` and returns 0, and the instructions after it, which are
+    /// still in the code (`next` is the first of them), run as they would have. Out of line so
+    /// that the dispatch loop does not grow.
+    #[inline(never)]
+    pub(crate) fn op_fused_field(
+        fiber: &mut VmFiber,
+        base: usize,
+        op: Op,
+        chunk: &Chunk,
+        pc: usize,
+    ) -> usize {
+        let regs = &mut fiber.regs[base..];
+        let done = Self::fused_field(regs, op);
+        if done == 0 {
+            Self::fused_field_fallback(regs, op, chunk.code[pc].get());
+        }
+        done
+    }
+
+    /// The `GetField` that a fused instruction that could not run stands in for: the field goes
+    /// to the register the next instruction reads.
+    #[cold]
+    fn fused_field_fallback(regs: &mut [Value], op: Op, next: Op) {
+        let t = match next {
+            Op::AddF { a, .. } | Op::SubF { a, .. } | Op::MulF { a, .. } | Op::DivF { a, .. } => a,
+            _ => return,
+        };
+        let (j, l) = match op {
+            Op::AddFieldF { idx, l, .. }
+            | Op::SubFieldF { idx, l, .. }
+            | Op::MulFieldF { idx, l, .. }
+            | Op::DivFieldF { idx, l, .. } => (idx, l),
+            Op::FieldAddMulF { src, l, .. } | Op::FieldSubMulF { src, l, .. } => (src, l),
+            _ => return,
+        };
+        if let Value::Struct(st) = &regs[usize::from(l)]
+            && let Some(v) = st.fields.get(usize::from(j)).map(Value::dup)
+        {
+            regs[usize::from(t)] = v;
+        }
+    }
+
+    fn fused_field(regs: &mut [Value], op: Op) -> usize {
+        match op {
+            Op::AddFieldF { idx, d, l, b }
+            | Op::SubFieldF { idx, d, l, b }
+            | Op::MulFieldF { idx, d, l, b }
+            | Op::DivFieldF { idx, d, l, b } => {
+                let (Value::Struct(st), Value::Float(y)) =
+                    (&regs[usize::from(l)], &regs[usize::from(b)])
+                else {
+                    return 0;
+                };
+                let Some(&Value::Float(x)) = st.fields.get(usize::from(idx)) else {
+                    return 0;
+                };
+                let y = *y;
+                let v = match op {
+                    Op::AddFieldF { .. } => x + y,
+                    Op::SubFieldF { .. } => x - y,
+                    Op::MulFieldF { .. } => x * y,
+                    _ => x / y,
+                };
+                regs[usize::from(d)] = Value::Float(v);
+                1
+            }
+            Op::FieldAddMulF { dst, src, l, b } | Op::FieldSubMulF { dst, src, l, b } => {
+                let Value::Float(y) = regs[usize::from(b)] else {
+                    return 0;
+                };
+                let Value::Struct(st) = &mut regs[usize::from(l)] else {
+                    return 0;
+                };
+                let Some(sv) = Rc::get_mut(st) else {
+                    return 0;
+                };
+                let Some(&Value::Float(s)) = sv.fields.get(usize::from(src)) else {
+                    return 0;
+                };
+                let Some(Value::Float(x)) = sv.fields.get_mut(usize::from(dst)) else {
+                    return 0;
+                };
+                if matches!(op, Op::FieldAddMulF { .. }) {
+                    *x += s * y;
+                } else {
+                    *x -= s * y;
+                }
+                2
+            }
+            _ => 0,
+        }
+    }
+
     /// `d = the key the map `m` stores for the key in `k``.
     #[inline(never)]
     pub(crate) fn op_canon_key(
