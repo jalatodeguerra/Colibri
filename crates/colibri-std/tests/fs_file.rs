@@ -972,3 +972,101 @@ return ok(())
         "drop hook reads: ok(some(\"two\"))\ncoroutine reads: ok(some(\"one\"))\ndone\n"
     );
 }
+
+/// The program's budget of background operations (`max_background_operations`) and the line of
+/// a handle: an operation that is refused releases its place, so the ones after it run.
+mod budget {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    use super::*;
+
+    /// Registers `bg_wait()` (a background operation that holds its slot until `bg_open()`, or
+    /// half a minute), `bg_started()` and `bg_open()`.
+    fn register_gate(vm: &mut colibri::Vm) {
+        let open = Arc::new((Mutex::new(false), Condvar::new()));
+        let started = Arc::new(AtomicI64::new(0));
+        let (o, s) = (Arc::clone(&open), Arc::clone(&started));
+        vm.register_fn("bg_wait", move |cx: &mut colibri::Ctx| -> i64 {
+            let (o, s) = (Arc::clone(&o), Arc::clone(&s));
+            cx.run_async(move || {
+                s.fetch_add(1, Ordering::SeqCst);
+                let guard = o.0.lock().unwrap();
+                let (guard, _) =
+                    o.1.wait_timeout_while(guard, Duration::from_secs(30), |open| !*open)
+                        .unwrap();
+                if *guard { 1 } else { -1 }
+            })
+        })
+        .unwrap();
+        vm.register_fn("bg_started", move || started.load(Ordering::SeqCst))
+            .unwrap();
+        vm.register_fn("bg_open", move || {
+            *open.0.lock().unwrap() = true;
+            open.1.notify_all();
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_refused_file_operation_does_not_stall_the_handle() {
+        let scratch = Scratch::new("budget");
+        let path = scratch.file("data.txt");
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let source = format!(
+            r#"import fs
+
+fn hold() -> int => bg_wait()
+fn ask(f: fs.File) -> Result[int] => f.position()
+
+fn main() -> Result[()] {{
+    let f = fs.open("{path}")?
+    let h = go hold()
+    while bg_started() < 1 {{
+        wait(0.001)
+    }}
+    let c = go ask(f)
+    match c.join_result() {{
+        ok(_) => print("not refused"),
+        err(e) => print("refused: {{e.message()}}"),
+    }}
+    bg_open()
+    h.join()
+    // The refused call had the first place in the handle's line: this one is behind it.
+    print("position {{f.position()?}}")
+    print("line {{f.read_line()?}}")
+    return ok(())
+}}
+"#
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let out = colibri::SharedBuffer::new();
+            let mut vm = colibri::Vm::builder()
+                .stdout(Box::new(out.clone()))
+                .allow(colibri::Cap::Fs)
+                .max_background_operations(1)
+                .build();
+            colibri_std::install(&mut vm).expect("installs");
+            register_gate(&mut vm);
+            let result = run(&mut vm, &source).map(|()| out.contents());
+            let _ = tx.send(result.map_err(|e| e.to_string()));
+        });
+        let out = match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(Ok(text)) => text,
+            Ok(Err(e)) => panic!("{e}"),
+            Err(_) => panic!("the program did not finish within 60 s: the handle is stalled"),
+        };
+        let mut lines = out.lines();
+        let refused = lines.next().unwrap_or("");
+        assert!(
+            refused.starts_with("refused: ") && refused.contains("1 background operation"),
+            "{out}"
+        );
+        assert_eq!(
+            lines.collect::<Vec<_>>(),
+            ["position 0", "line some(\"one\")"],
+            "{out}"
+        );
+    }
+}

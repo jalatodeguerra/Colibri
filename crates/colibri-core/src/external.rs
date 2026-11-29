@@ -166,8 +166,9 @@ impl OpBudget {
         match taken {
             Ok(_) => Ok(Slot(Arc::clone(self))),
             Err(_) => Err(format!(
-                "the program has {} background operations running at once (process, file, HTTP and listen calls that wait on a thread), the most it may: let some finish before starting more",
-                self.limit
+                "the program has {} background operation{} running at once (process, file, HTTP and listen calls that wait on a thread), the most it may: let some finish before starting more",
+                self.limit,
+                if self.limit == 1 { "" } else { "s" }
             )),
         }
     }
