@@ -1,0 +1,184 @@
+==================
+operators and precedence
+==================
+
+let a = 1 + 2 * 3 as float - -x
+let b = x & 1 == 0 || !done && y is Some
+let c = a..b
+let d = ..n
+let e = xs[1..]
+
+---
+
+(source_file
+  (let_declaration
+    (identifier)
+    (binary_expression
+      (binary_expression
+        (integer_literal)
+        (binary_expression
+          (integer_literal)
+          (cast_expression
+            (integer_literal)
+            (type_identifier))))
+      (unary_expression
+        (identifier))))
+  (let_declaration
+    (identifier)
+    (binary_expression
+      (binary_expression
+        (binary_expression
+          (identifier)
+          (integer_literal))
+        (integer_literal))
+      (binary_expression
+        (unary_expression
+          (identifier))
+        (binary_expression
+          (identifier)
+          (identifier)))))
+  (let_declaration
+    (identifier)
+    (range_expression
+      (identifier)
+      (identifier)))
+  (let_declaration
+    (identifier)
+    (range_expression
+      (identifier)))
+  (let_declaration
+    (identifier)
+    (index_expression
+      (identifier)
+      (range_expression
+        (integer_literal)))))
+
+==================
+calls fields tuples and generics
+==================
+
+let m = Map[str, int]()
+let t = (1, "a")
+let u = t.0.1
+let w = fn(x: int) -> int use(weak self) { return x }
+let r = parse(s)? or |e| { return err(e) }
+let z = {"a": 1, "b": 2}
+let y = {:}
+let q = ok(.Circle(2.0))
+
+---
+
+(source_file
+  (let_declaration
+    (identifier)
+    (call_expression
+      (index_expression
+        (identifier)
+        (identifier)
+        (identifier))
+      (arguments)))
+  (let_declaration
+    (identifier)
+    (tuple_expression
+      (integer_literal)
+      (string_literal
+        (string_content))))
+  (let_declaration
+    (identifier)
+    (field_expression
+      (field_expression
+        (identifier)
+        (integer_literal))
+      (integer_literal)))
+  (let_declaration
+    (identifier)
+    (closure_expression
+      (parameters
+        (parameter
+          (identifier)
+          (type_identifier)))
+      (type_identifier)
+      (capture_list
+        (capture
+          (self)))
+      (block
+        (return_statement
+          (identifier)))))
+  (let_declaration
+    (identifier)
+    (or_expression
+      (try_expression
+        (call_expression
+          (identifier)
+          (arguments
+            (argument
+              (identifier)))))
+      (identifier)
+      (block
+        (return_statement
+          (call_expression
+            (builtin_constructor)
+            (arguments
+              (argument
+                (identifier))))))))
+  (let_declaration
+    (identifier)
+    (map_expression
+      (map_entry
+        (string_literal
+          (string_content))
+        (integer_literal))
+      (map_entry
+        (string_literal
+          (string_content))
+        (integer_literal))))
+  (let_declaration
+    (identifier)
+    (map_expression))
+  (let_declaration
+    (identifier)
+    (call_expression
+      (builtin_constructor)
+      (arguments
+        (argument
+          (dot_variant
+            (identifier)
+            (arguments
+              (argument
+                (float_literal)))))))))
+
+==================
+literals
+==================
+
+let a = 0xFF_u
+let b = 1_000.5e-3
+let c = 'x'
+let d = '\n'
+let e = true
+let f = none
+
+---
+
+(source_file
+  (let_declaration
+    (identifier)
+    (integer_literal))
+  (expression_statement
+    (identifier))
+  (let_declaration
+    (identifier)
+    (float_literal))
+  (let_declaration
+    (identifier)
+    (char_literal))
+  (let_declaration
+    (identifier)
+    (char_literal
+      (escape_sequence)))
+  (let_declaration
+    (identifier)
+    (boolean_literal))
+  (let_declaration
+    (identifier)
+    (none)))

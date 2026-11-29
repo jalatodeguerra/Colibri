@@ -1,0 +1,17 @@
+id = "colibri"
+name = "Colibri"
+description = "Colibri language support: syntax highlighting, outline and the colibri language server."
+version = "0.1.0"
+schema_version = 1
+authors = ["Colibri contributors"]
+repository = "https://github.com/jalatodeguerra/Colibri"
+
+[language_servers.colibri]
+name = "Colibri Language Server"
+languages = ["Colibri"]
+
+[grammars.colibri]
+repository = "https://github.com/jalatodeguerra/Colibri"
+# Update this to the commit that holds editors/tree-sitter-colibri (after merging).
+rev = "585056f67cc3b0e975e1bf293fcfb6c4afc4539e"
+path = "editors/tree-sitter-colibri"

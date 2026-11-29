@@ -1,0 +1,93 @@
+==================
+string with interpolation and escapes
+==================
+
+let s = "a {x:>5} {f("nested {y}")} \n {{literal}}"
+
+---
+
+(source_file
+  (let_declaration
+    (identifier)
+    (string_literal
+      (string_content)
+      (interpolation
+        (identifier)
+        (format_spec))
+      (string_content)
+      (interpolation
+        (call_expression
+          (identifier)
+          (arguments
+            (argument
+              (string_literal
+                (string_content)
+                (interpolation
+                  (identifier)))))))
+      (string_content)
+      (escape_sequence)
+      (string_content)
+      (escape_sequence)
+      (string_content)
+      (escape_sequence))))
+
+==================
+multi-line string
+==================
+
+let s = """
+    one "quoted" {name}
+    two
+    """
+
+---
+
+(source_file
+  (let_declaration
+    (identifier)
+    (string_literal
+      (string_content)
+      (interpolation
+        (identifier))
+      (string_content))))
+
+==================
+raw strings
+==================
+
+let a = r"no {escapes}\n"
+let b = r#"a "quoted" {x}"#
+
+---
+
+(source_file
+  (let_declaration
+    (identifier)
+    (raw_string_literal))
+  (let_declaration
+    (identifier)
+    (raw_string_literal)))
+
+==================
+comments
+==================
+
+// line
+/// doc
+let x = 1 // trailing
+/* block /* nested */ still */
+let y = 2
+
+---
+
+(source_file
+  (line_comment)
+  (line_comment)
+  (let_declaration
+    (identifier)
+    (integer_literal))
+  (line_comment)
+  (block_comment)
+  (let_declaration
+    (identifier)
+    (integer_literal)))

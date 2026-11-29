@@ -1,0 +1,47 @@
+# Colibri files that are meant to fail to parse: fixtures for syntax errors, whose expected
+# output is a parse diagnostic (tests/golden/syntax, tests/golden/messages/syntax_*, ...).
+# check-corpus.sh skips them. Paths are relative to the repository root.
+#
+# The list is every `*.colibri` file for which `colibri_syntax::parse_file` reports an error
+# (so a file that only has a type error is not here). A new syntax-error fixture goes in this
+# list; keep it sorted.
+tests/golden/coroutines/go_not_a_call.colibri
+tests/golden/errors/local_const_is_an_error.colibri
+tests/golden/errors/var_is_not_a_keyword.colibri
+tests/golden/messages/brace_in_string_single_error.colibri
+tests/golden/messages/calls_closure_arity.colibri
+tests/golden/messages/closure_block_after_arrow.colibri
+tests/golden/messages/css_in_triple_string.colibri
+tests/golden/messages/mut_assign_to_call_result.colibri
+tests/golden/messages/names_reserved_err.colibri
+tests/golden/messages/names_reserved_ok.colibri
+tests/golden/messages/names_reserved_param.colibri
+tests/golden/messages/names_reserved_some.colibri
+tests/golden/messages/syntax_and_or_words.colibri
+tests/golden/messages/syntax_elif.colibri
+tests/golden/messages/syntax_increment.colibri
+tests/golden/messages/syntax_let_without_value.colibri
+tests/golden/messages/syntax_missing_paren.colibri
+tests/golden/messages/syntax_pub_fn_reserved_name.colibri
+tests/golden/messages/syntax_semicolon_style_fn.colibri
+tests/golden/messages/syntax_single_quoted_string.colibri
+tests/golden/messages/syntax_unclosed_brace.colibri
+tests/golden/messages/types_bool_condition_assign.colibri
+tests/golden/methods/error_self_not_first.colibri
+tests/golden/places/error_assign_to_list_call_result.colibri
+tests/golden/strings/raw_hashed_unterminated.colibri
+tests/golden/syntax/and_instead_of_double_ampersand.colibri
+tests/golden/syntax/assignment_in_condition.colibri
+tests/golden/syntax/chained_comparison.colibri
+tests/golden/syntax/empty_braces_as_map.colibri
+tests/golden/syntax/fn_inside_block.colibri
+tests/golden/syntax/inclusive_range_pattern_needs_an_end.colibri
+tests/golden/syntax/missing_arrow_in_match.colibri
+tests/golden/syntax/missing_brace_after_if.colibri
+tests/golden/syntax/missing_comma_in_call.colibri
+tests/golden/syntax/missing_field_colon.colibri
+tests/golden/syntax/not_instead_of_bang.colibri
+tests/golden/syntax/struct_literal_in_if_head.colibri
+tests/golden/syntax/update_base_not_last.colibri
+tests/golden/syntax/update_two_bases.colibri
+tests/golden/tests/test_names_must_be_plain_strings.colibri

@@ -1,0 +1,32 @@
+{
+  "name": "tree-sitter-colibri",
+  "version": "0.1.0",
+  "description": "Tree-sitter grammar for the Colibri programming language",
+  "repository": "https://github.com/jalatodeguerra/Colibri",
+  "license": "MIT",
+  "files": [
+    "grammar.js",
+    "queries",
+    "src",
+    "tree-sitter.json"
+  ],
+  "keywords": [
+    "tree-sitter",
+    "parser",
+    "colibri"
+  ],
+  "scripts": {
+    "generate": "tree-sitter generate --abi 14",
+    "test": "tree-sitter test"
+  },
+  "tree-sitter": [
+    {
+      "scope": "source.colibri",
+      "file-types": [
+        "colibri"
+      ],
+      "injection-regex": "colibri",
+      "highlights": "queries/highlights.scm"
+    }
+  ]
+}

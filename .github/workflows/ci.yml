@@ -71,6 +71,27 @@ jobs:
           path: editors/vscode/colibri.vsix
           if-no-files-found: error
 
+  # The Zed extension and its tree-sitter grammar (`editors/zed/check.sh`): the committed parser
+  # is what `tree-sitter generate` makes, the grammar's tests pass, every valid `.colibri` file
+  # in the repo parses with no error node, the queries compile, and the extension builds to wasm.
+  zed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-wasip2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: editors/zed
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install -g tree-sitter-cli@0.27.2
+      - run: bash editors/zed/check.sh
+
   # The engine crates must keep building for the web (`target_family = "wasm"`): no threads, no
   # `std::time::Instant`, no disk, no FFI. Nothing runs here; the build is the proof.
   wasm:
