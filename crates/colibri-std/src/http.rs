@@ -695,8 +695,14 @@ mod tests {
         let proxy = ureq::Proxy::new(&format!("http://127.0.0.1:{proxy_port}")).unwrap();
         let agents = Agents::new(Some(proxy));
 
-        // To another loopback address, by 127.0.0.1 then 127.0.0.2.
-        for target in ["127.0.0.1", "127.0.0.2"] {
+        // To another loopback address, by 127.0.0.1 then 127.0.0.2. macOS gives the loopback
+        // interface 127.0.0.1 alone, so 127.0.0.2 cannot be bound there.
+        let targets: &[&str] = if cfg!(target_os = "macos") {
+            &["127.0.0.1"]
+        } else {
+            &["127.0.0.1", "127.0.0.2"]
+        };
+        for &target in targets {
             let (last, last_port) = std::net::TcpListener::bind(format!("{target}:0"))
                 .map(|l| {
                     let p = l.local_addr().unwrap().port();
