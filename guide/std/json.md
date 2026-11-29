@@ -236,4 +236,4 @@ Reads JSON text into a `Value` without a type.
 fn decode[T](text: str) -> Result[T]
 ```
 
-Reads JSON text as a value of the type `T`: `json.decode[Config](text)`. A field that is missing is `none` for an optional one and its default if it has one, and an error otherwise.
+Reads JSON text as a value of the type `T`: `json.decode[Config](text)`. A field that is missing is `none` for an optional one and its default if it has one, and an error otherwise. `T` must be known where `decode` is written: a generic function `fn read[T](text: str) -> Result[T]` cannot call `json.decode[T]`. Take the decoder as a parameter instead, `fn read[T](text: str, decode: fn(str) -> Result[T]) -> Result[T]`, and pass `fn(t) => json.decode[Config](t)` at the call.

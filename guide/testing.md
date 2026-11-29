@@ -319,6 +319,57 @@ test sample::a coroutine feeds a channel ... ok
 1 passed, 0 failed
 ```
 
+## A test with a server
+
+A test that starts a server and then talks to it from the same program has a way to hang forever:
+if the client side fails before it stops the server, `serve` never returns. Give every such test a
+guard coroutine that stops the server after a generous deadline (a limit nobody should reach, not
+a time the test depends on), run the client in a coroutine of its own, and cancel the guard when
+`serve` returns. Listen on port `0` so that the system picks a free port, and read it back with
+`server.addr()`: a fixed port is taken by the next test run, or by a test that runs beside this one.
+
+```colibri,test
+import http
+import httpd
+
+fn guard(server: httpd.Server, seconds: float) {
+    wait(seconds)
+    server.stop(0.0)
+}
+
+fn client(base: str, server: httpd.Server, got: List[str]) {
+    defer server.stop()
+    let reply = http.get("{base}/hello") or |e| {
+        got.push("failed: {e.message()}")
+        return
+    }
+    got.push("{reply.status} {reply.body}")
+}
+
+test "the server answers a request" {
+    let router = httpd.Router()
+    router.get("/hello", fn(req) => ok(httpd.text(200, "hi")))
+    let server = httpd.listen("127.0.0.1:0").expect("listen")
+    let got: List[str] = []
+    let group = CoGroup()
+    group.go(guard(server, 60.0))
+    group.go(client("http://{server.addr()}", server, got))
+    server.serve(router.handler()).expect("serve")
+    group.cancel()
+    assert_eq(got, ["200 hi"])
+}
+```
+
+```output
+running 1 test
+test sample::the server answers a request ... ok
+
+1 passed, 0 failed
+```
+
+A handler alone needs no server: `httpd.test_request` builds a request and the router is a
+function (see the [tutorial](tutorial.md#13-a-small-http-service)).
+
 ## Tests in a package
 
 In a package, `colibri test` finds the `test` blocks in every file of the package, in the

@@ -103,6 +103,23 @@ pub(crate) fn windows_script_path(path: &str) -> String {
     plain.replace('\\', "/")
 }
 
+/// 64 random bits from the system (the seed of a fresh `RandomState`).
+fn random_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
+}
+
+/// Makes one folder (its parent must exist) that fails when the path exists, readable only by
+/// its owner on Unix.
+fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
 /// Opens a file or folder to change its times. Unix lets a read-only handle do it; Windows
 /// needs a handle with `FILE_WRITE_ATTRIBUTES` access (a plain read handle gives "permission
 /// denied"), and `FILE_FLAG_BACKUP_SEMANTICS` to open a folder at all. That access does not
@@ -289,6 +306,34 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     fs_fn!("create_dir", ["path"], |path: String| {
         std::fs::create_dir_all(&path).map_err(|e| fail("create the folder", &path, &e))
     });
+    // A new folder with a name nobody else has, under the temporary folder, for this program
+    // alone to use (only its owner may enter it on Unix). `create_dir` fails when the name
+    // exists, so two calls, in this process or another, never share a folder.
+    fs_fn!(
+        "make_temp_dir",
+        ["prefix"],
+        |cx: &mut Ctx, prefix: String| {
+            if prefix.contains(['/', '\\']) {
+                return Err(Kind::Other.error(format!(
+                    "cannot make a temporary folder: the prefix `{prefix}` has a path separator"
+                )));
+            }
+            let base = crate::os::temp_dir_of(cx);
+            let mut last = None;
+            for _ in 0..100 {
+                let dir = base.join(format!("{prefix}{:016x}", random_u64()));
+                match make_private_dir(&dir) {
+                    Ok(()) => return Ok(script_path(&dir)),
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => last = Some(e),
+                    Err(e) => {
+                        return Err(fail("make a temporary folder in", &script_path(&base), &e));
+                    }
+                }
+            }
+            let e = last.unwrap_or_else(|| ErrorKind::AlreadyExists.into());
+            Err(fail("make a temporary folder in", &script_path(&base), &e))
+        }
+    );
     fs_fn!("remove", ["path"], |path: String| {
         std::fs::remove_file(&path).map_err(|e| fail("remove", &path, &e))
     });

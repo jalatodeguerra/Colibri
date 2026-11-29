@@ -1,0 +1,12 @@
+// The golden harness hands every script the arguments `alpha beta`. Options in the arguments
+// are covered by Rust tests (crates/colibri-std/tests/std.rs).
+import args
+
+fn main() {
+    // Two plain words are not options, so any list of known options passes.
+    print(args.check([], []).is_ok())
+    print(args.check(["verbose", "v"], ["out"]).is_ok())
+}
+
+// expect: true
+// expect: true

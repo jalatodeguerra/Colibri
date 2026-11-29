@@ -235,3 +235,13 @@ Colibri source it was built from. It does not notice what a build script reads e
 `RUSTFLAGS`, or an edit that leaves a file's size and time unchanged. To force a rebuild, delete
 the project's folder under `runners/` in the cache (the cache is the one git dependencies use,
 `COLIBRI_HOME` or the system cache; everything in it is safe to delete).
+
+The runner is built into a cargo target folder of its own inside that cache
+(`runners/target-<version>` under `COLIBRI_HOME`), and `CARGO_TARGET_DIR` is not used for it: the
+folder you name is never created. Plan for the size and the first build. The folder takes a few
+hundred megabytes for the runner that `colibri run` and `colibri test` use (765 MB measured), and a
+release runner made by `colibri build` adds a second build of several minutes to the same folder.
+The first `colibri run` of a project compiles Colibri's engine and takes about 2.5 minutes on 8
+cores, which is the time to expect from a clean CI machine; after that an unchanged project
+reuses it. Set `COLIBRI_HOME` to the same folder in every shell (and in CI, where it is the folder
+to cache), because a run without it builds a second runner under the system cache.

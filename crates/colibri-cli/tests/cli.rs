@@ -1142,3 +1142,53 @@ fn a_host_interface_that_declares_a_thread_type_name_gets_one_clear_error() {
         "{err}"
     );
 }
+
+#[test]
+fn io_read_all_bytes_reads_piped_binary_input_that_read_all_refuses() {
+    let path = temp_file(
+        "stdin_bytes.colibri",
+        "import io\n\nfn main() {\n    let b = io.read_all_bytes().expect(\"bytes\")\n    print(\"{b.len()} {b[0]} {b[1]} {b[b.len() - 1]}\")\n}\n",
+    );
+    // The start of a gzip stream, then bytes that are not UTF-8 text.
+    let data: Vec<u8> = vec![0x1f, 0x8b, 0x08, 0x00, 0xff, 0xfe, 0x80];
+    let run = |file: &PathBuf, data: &[u8]| {
+        let mut child = colibri_command()
+            .args(["run", file.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the colibri binary runs");
+        child.stdin.take().unwrap().write_all(data).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let out = run(&path, &data);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "7 31 139 128\n");
+
+    // The text reader still refuses the same input.
+    let text = temp_file(
+        "stdin_text.colibri",
+        "import io\n\nfn main() {\n    let r = io.read_all()\n    print(r.is_err())\n}\n",
+    );
+    let out = run(&text, &data);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "true\n");
+}
+
+#[test]
+fn args_check_reports_the_unknown_option_of_the_command_line() {
+    let path = temp_file(
+        "args_check.colibri",
+        "import args\n\nfn main() -> Result[()] {\n    args.check([\"quiet\"], [\"status\"])?\n    let status = args.value(\"status\") or \"-\"\n    print(\"fine {status}\")\n    return ok(())\n}\n",
+    );
+    let out = colibri(&["run", path.to_str().unwrap(), "--quiet", "--status", "5xx"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "fine 5xx\n");
+    let out = colibri(&["run", path.to_str().unwrap(), "--staus", "5xx"]);
+    assert_ne!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("unknown option `--staus` (did you mean `--status`?)"),
+        "{stderr}"
+    );
+}

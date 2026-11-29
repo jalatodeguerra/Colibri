@@ -396,7 +396,7 @@ impl Zonker<'_> {
                             "this function needs to know its type at the call, but here the type is a type parameter",
                             e.span,
                         )
-                        .with_hint("types are not passed to generic code at runtime yet: call it where the type is concrete, and pass the result up"),
+                        .with_hint("types are not passed to generic code at runtime yet: call it where the type is concrete, and pass the result up; for `json.decode[T]` take a decoder as a parameter (`decode: fn(str) -> Result[T]`) and call the generic function with `fn(t) => json.decode[Config](t)`"),
                     );
                 }
                 for a in &mut call.args {

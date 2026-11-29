@@ -90,6 +90,14 @@ The current folder.
 
 Needs the `os` capability.
 
+### `cpu_count`
+
+```text
+fn cpu_count() -> int
+```
+
+The number of threads this program can run at once, at least 1: what the system lets the process use (the CPU affinity and the container's CPU limit), which can be less than the machine has. A program that starts tasks for a fixed amount of work can size its pool from it.
+
 ### `platform`
 
 ```text

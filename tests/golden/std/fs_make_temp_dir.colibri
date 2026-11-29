@@ -1,0 +1,35 @@
+// caps: fs, os
+import fs
+import os
+import path
+
+fn main() -> Result[()] {
+    let a = fs.make_temp_dir("job-")?
+    let b = fs.make_temp_dir("job-")?
+    print(a != b)
+    print(fs.is_dir(a) && fs.is_dir(b))
+    print(fs.list(a)?)
+    print(path.parent(a) == some(os.temp_dir()))
+    let name = path.file_name(a) or ""
+    print(name.starts_with("job-") && name.len() == 4 + 16)
+    fs.write(path.join(a, "inside.txt"), "x")?
+    print(fs.list(a)?)
+    // The folder is the caller's to remove.
+    fs.remove_tree(a)?
+    fs.remove_tree(b)?
+    print(fs.exists(a) || fs.exists(b))
+    match fs.make_temp_dir("a/b") {
+        ok(_) => print("made")
+        err(e) => print("refused")
+    }
+    return ok(())
+}
+
+// expect: true
+// expect: true
+// expect: []
+// expect: true
+// expect: true
+// expect: ["inside.txt"]
+// expect: false
+// expect: refused

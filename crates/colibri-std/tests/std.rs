@@ -646,6 +646,32 @@ fn args_reads_flags_values_positionals_and_the_terminator() {
 }
 
 #[test]
+fn args_check_refuses_an_unknown_option_and_names_a_close_one() {
+    let source = "import args\nfn main() {\n    let r = args.check([\"quiet\", \"q\", \"v\"], [\"status\", \"n\"])\n    match r {\n        ok(_) => print(\"ok\")\n        err(e) => print(\"{e.as[args.Error]().expect(\"typed\") == args.Error.UnknownOption}: {e.message()}\")\n    }\n}\n";
+    let cases: [(&[&str], &str); 5] = [
+        (
+            &["-qv", "--status", "5xx", "-n", "3", "file", "--", "--zzz"],
+            "ok\n",
+        ),
+        (
+            &["--staus", "5xx"],
+            "true: unknown option `--staus` (did you mean `--status`?)\n",
+        ),
+        (&["-qz"], "true: unknown option `-z` in `-qz`\n"),
+        (
+            &["file", "--verbosity=3"],
+            "true: unknown option `--verbosity`\n",
+        ),
+        (&[], "ok\n"),
+    ];
+    for (given, expected) in cases {
+        let (mut vm, out) = vm_with(with_args(given), &[]);
+        run(&mut vm, source).unwrap();
+        assert_eq!(out.contents(), expected, "{given:?}");
+    }
+}
+
+#[test]
 fn the_local_time_zone_comes_from_the_config() {
     let config = StdConfig {
         clock: Box::new(ManualClock::new(0.0)),
@@ -964,6 +990,7 @@ fn every_failing_module_declares_its_error_enum_and_keeps_the_erased_signatures(
             "enum Error { NotFound, Invalid, InvalidData, Other }",
         ),
         ("log", "enum Error { InvalidLevel }"),
+        ("args", "enum Error { UnknownOption }"),
         ("url", "enum Error { Syntax, Escape, NotAbsolute }"),
         (
             "gzip",
@@ -980,15 +1007,12 @@ fn every_failing_module_declares_its_error_enum_and_keeps_the_erased_signatures(
         // The functions still return the erased `Error`; the enum is recovered with `as`.
         assert!(!text.contains("-> Result[Error"), "{module}: {text}");
     }
-    // `args` and `hash` have nothing that fails, so they have no `Error`.
-    for module in ["args", "hash"] {
-        assert!(
-            !vm.std_module(module)
-                .interface_text()
-                .contains("enum Error"),
-            "{module}"
-        );
-    }
+    // `hash` has nothing that fails, so it has no `Error`.
+    assert!(
+        !vm.std_module("hash")
+            .interface_text()
+            .contains("enum Error")
+    );
 }
 
 #[test]
@@ -1178,4 +1202,115 @@ fn a_vm_without_an_asset_source_has_no_assets() {
         out.contents(),
         "[]\ncannot read asset `x`: this program has no assets\ncannot list assets in `d`: this program has no assets\n"
     );
+}
+
+// ---- binary stdin, temporary folders, CPU count ----
+
+#[test]
+fn read_all_bytes_reads_input_that_is_not_text() {
+    let data: Vec<u8> = vec![0x1f, 0x8b, 0x08, 0x00, 0xff, 0xfe, 0x00, b'\n', 0x80];
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder()
+        .stdout(Box::new(out.clone()))
+        .allow(colibri::Cap::Os)
+        .build();
+    colibri_std::install_with(
+        &mut vm,
+        StdConfig {
+            stdin: Some(Box::new(Cursor::new(data.clone()))),
+            ..StdConfig::default()
+        },
+    )
+    .unwrap();
+    run(
+        &mut vm,
+        "import io\nfn main() {\n    let b = io.read_all_bytes().expect(\"bytes\")\n    print(b.len())\n    print(b[0])\n    print(b[4])\n    print(b[b.len() - 1])\n    print(io.read_all_bytes().expect(\"again\").len())\n}\n",
+    )
+    .unwrap();
+    assert_eq!(out.contents(), "9\n31\n255\n128\n0\n");
+}
+
+#[test]
+fn make_temp_dir_makes_a_new_folder_each_time_under_the_temp_dir() {
+    // The folder this test works in is its own, so nothing is shared with another test.
+    let base = std::env::temp_dir().join(format!(
+        "colibri-mkdtemp-{}-{:x}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder()
+        .stdout(Box::new(out.clone()))
+        .allow(colibri::Cap::Fs)
+        .allow(colibri::Cap::Os)
+        .build();
+    colibri_std::install_with(
+        &mut vm,
+        StdConfig {
+            temp_dir: Some(base.clone()),
+            ..StdConfig::default()
+        },
+    )
+    .unwrap();
+    let result = run(
+        &mut vm,
+        "import fs\nimport os\nimport path\nfn main() {\n    let a = fs.make_temp_dir(\"job-\").expect(\"a\")\n    let b = fs.make_temp_dir(\"job-\").expect(\"b\")\n    print(a != b)\n    print(fs.is_dir(a) && fs.is_dir(b))\n    print(fs.list(a).expect(\"la\").len() + fs.list(b).expect(\"lb\").len())\n    print(path.parent(a).expect(\"parent\") == os.temp_dir())\n    print(path.file_name(a).expect(\"name\").starts_with(\"job-\"))\n    print(fs.make_temp_dir(\"a/b\").is_err())\n    fs.write(path.join(a, \"f.txt\"), \"x\").expect(\"write\")\n    fs.remove_tree(a).expect(\"cleanup\")\n    print(fs.exists(a))\n}\n",
+    );
+    let printed = out.contents();
+    let listing = std::fs::read_dir(&base).unwrap().count();
+    // Only the owner may enter the folder (what `mkdtemp` does), whatever the umask.
+    #[cfg(unix)]
+    for entry in std::fs::read_dir(&base).unwrap() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = entry.unwrap().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    result.unwrap_or_else(|e| panic!("{}", e.render(false)));
+    assert_eq!(printed, "true\ntrue\n0\ntrue\ntrue\ntrue\nfalse\n");
+    // `a` was removed by the program; `b` is still there and nothing else was made.
+    assert_eq!(listing, 1);
+}
+
+#[test]
+fn make_temp_dir_in_a_missing_temp_dir_is_an_fs_error() {
+    let missing = std::env::temp_dir().join(format!("colibri-nodir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&missing);
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder()
+        .stdout(Box::new(out.clone()))
+        .allow(colibri::Cap::Fs)
+        .allow(colibri::Cap::Os)
+        .build();
+    colibri_std::install_with(
+        &mut vm,
+        StdConfig {
+            temp_dir: Some(missing),
+            ..StdConfig::default()
+        },
+    )
+    .unwrap();
+    run(
+        &mut vm,
+        "import fs\nfn main() {\n    let e = fs.make_temp_dir(\"x\").err().expect(\"fails\")\n    print(e.as[fs.Error]().expect(\"fs\") == fs.Error.NotFound)\n}\n",
+    )
+    .unwrap();
+    assert_eq!(out.contents(), "true\n");
+}
+
+#[test]
+fn cpu_count_is_at_least_one_and_what_the_system_reports() {
+    let (mut vm, out) = vm(&[]);
+    run(
+        &mut vm,
+        "import os\nfn main() {\n    print(os.cpu_count())\n}\n",
+    )
+    .unwrap();
+    let expected = std::thread::available_parallelism().map_or(1, |n| n.get());
+    assert_eq!(out.contents(), format!("{expected}\n"));
+    assert!(expected >= 1);
 }

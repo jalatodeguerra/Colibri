@@ -96,7 +96,7 @@ Where a pattern matched. The offsets are in bytes of the UTF-8 text, as for a sl
 class Regex {}
 ```
 
-A compiled pattern, from `compile`. The syntax is the one of the Rust `regex` crate; it takes time linear in the text and has no look-around and no back-references. Copies of a `Regex` share it.
+A compiled pattern, from `compile`. The syntax is the one of the Rust `regex` crate; it takes time linear in the text and has no look-around and no back-references. Copies of a `Regex` share it. A `Regex` cannot be sent to a task: compile the pattern inside the task, once for each task.
 
 #### `Regex.is_match`
 

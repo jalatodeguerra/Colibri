@@ -104,6 +104,10 @@ converts. `get_opt_int`, `get_opt_float`, `get_opt_str` and `get_opt_bytes` give
 instead. `row.value(name)` gives a `sqlite.Value` of whatever type the column holds, `row.values()`
 all of them, `row.columns()` the names, `row.is_null(name)` asks.
 
+A read by name looks the name up among the columns on each call (about 2 microseconds with a
+handful of columns). That does not matter for a page of rows, but in a loop over many rows read by
+position instead: `get_int_at(0)` and the other `get_*_at` methods skip the lookup.
+
 **Prepared statements.** `let s = db.prepare("insert into t (a, b) values (?, ?)")?` compiles the
 statement once (a bad statement fails here). `s.bind(1, .Int(5))?` (positions start at 1, as in
 SQLite), `s.bind_named(":a", ..)?` and `s.bind_all([..])?` set the values, which stay until changed.

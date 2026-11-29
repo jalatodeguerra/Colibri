@@ -10,6 +10,20 @@ import args
 
 Back to the [standard library index](README.md).
 
+## Types
+
+### `Error`
+
+```text
+enum Error {
+    UnknownOption
+}
+```
+
+Why `check` refused the arguments.
+
+- `UnknownOption`: An option that the program does not know.
+
 ## Functions
 
 ### `list`
@@ -51,3 +65,11 @@ fn positional_with(value_options: List[str]) -> List[str]
 ```
 
 Like `positional`, with the options that take the next word as their value when it is written after a space (`--out file`) listed in `value_options`.
+
+### `check`
+
+```text
+fn check(flags: List[str], values: List[str]) -> Result[()]
+```
+
+Checks the arguments of the program against the options it knows: `flags` take no value and `values` take one. Gives `Error.UnknownOption` for the first option that is in neither list, naming it and, when one is close, the known option it may be a typo of: the message of `--staus` is "unknown option `--staus` (did you mean `--status`?)". Words after `--` are not looked at, and the word after an option of `values` is its value. Call it first in `main`: `args.check(["quiet", "q"], ["status"])?`.

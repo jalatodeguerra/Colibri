@@ -256,6 +256,16 @@ Makes the folder and the folders above it that are missing, like `mkdir -p`. A f
 
 Needs the `fs` capability.
 
+### `make_temp_dir`
+
+```text
+fn make_temp_dir(prefix: str) -> Result[str]
+```
+
+Makes a new, empty folder under `os.temp_dir()` and gives its path. The name is `prefix` and 16 random hex digits, so two calls, from this program or another, never give the same folder; on Unix only the owner may enter it. The prefix has no `/` or `\`. The folder is not removed for you: `fs.remove_tree` it when done.
+
+Needs the `fs` capability.
+
 ### `remove`
 
 ```text

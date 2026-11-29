@@ -73,3 +73,13 @@ fn read_all() -> Result[str]
 Reads everything that is left of standard input as text.
 
 Needs the `os` capability.
+
+### `read_all_bytes`
+
+```text
+fn read_all_bytes() -> Result[Bytes]
+```
+
+Reads everything that is left of standard input as `Bytes`, whatever it holds: gzip data, an image, text in another encoding. Use it where `read_all` would fail with `Error.InvalidData`.
+
+Needs the `os` capability.
