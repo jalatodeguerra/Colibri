@@ -7,7 +7,9 @@
 //! goes on, until the next edit.
 //!
 //! Ending: the runner's exit code is ours, unchanged (a signal is `128 + n` on Unix). Ctrl-C
-//! reaches both of us, so the runner ends and so do we. If this process dies in some other way, the
+//! reaches both of us, so the runner ends and so do we. A `SIGINT` or `SIGTERM` sent to this
+//! process alone is passed on to the runner (the runner may handle it with `os.interrupted()`
+//! and shut down cleanly), and this process ends with the runner. If this process dies in some other way, the
 //! runner must not live on: on Unix it holds the read end of a pipe whose write end only this
 //! process has, and ends when it sees the end of the file ([`die_with_parent`]); on Windows the
 //! runner is in a job object that kills it when this process goes.
@@ -20,6 +22,13 @@ use colibri_runtime::ProjectBinding;
 
 use crate::bindings::build::{self, Env, Options};
 use crate::delegate::GUARD;
+
+/// `SIGINT`, the signal passed on when cargo was stopped by one (no number on Windows, where
+/// nothing is passed on).
+#[cfg(unix)]
+const SIGINT: i32 = libc::SIGINT;
+#[cfg(windows)]
+const SIGINT: i32 = 2;
 
 /// What the supervisor needs to build the runner again.
 pub struct Project {
@@ -67,8 +76,8 @@ pub fn supervise(mut project: Project, runner: PathBuf) -> ExitCode {
             Err(e) => return fail(&format!("cannot wait for the runner: {e}")),
         }
         // Ctrl-C sent to this process alone (the terminal sends it to both): the runner gets it.
-        if take_interrupt() {
-            interrupt(&child);
+        if let Some(signal) = take_interrupt() {
+            interrupt(&child, signal);
         }
         std::thread::sleep(TICK);
         if Instant::now() < next_look {
@@ -154,8 +163,9 @@ pub fn supervise(mut project: Project, runner: PathBuf) -> ExitCode {
 /// the two processes the system got to first.
 fn ended_meanwhile(child: &mut Child, stopped: bool) -> Option<std::process::ExitStatus> {
     // (`stopped`: cargo itself was ended by a signal, which may reach this process a moment later.)
-    if take_interrupt() || stopped {
-        interrupt(child);
+    let signal = take_interrupt();
+    if signal.is_some() || stopped {
+        interrupt(child, signal.unwrap_or(SIGINT));
         let until = Instant::now() + Duration::from_secs(10);
         while Instant::now() < until {
             if let Ok(Some(status)) = child.try_wait() {
@@ -197,32 +207,37 @@ fn stop(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Set by the SIGINT handler: this process was interrupted.
+/// The signal the handler caught and nobody has taken yet (0 for none): this process was
+/// interrupted (`SIGINT`) or asked to end (`SIGTERM`).
 #[cfg(unix)]
-static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static INTERRUPTED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 #[cfg(unix)]
-fn take_interrupt() -> bool {
-    INTERRUPTED.swap(false, std::sync::atomic::Ordering::SeqCst)
+fn take_interrupt() -> Option<i32> {
+    match INTERRUPTED.swap(0, std::sync::atomic::Ordering::SeqCst) {
+        0 => None,
+        signal => Some(signal),
+    }
 }
 
+/// Passes `signal` on to the runner.
 #[cfg(unix)]
-fn interrupt(child: &Child) {
+fn interrupt(child: &Child, signal: i32) {
     // SAFETY: sending a signal to a child of this process; if the terminal sent it already,
-    // a second one is harmless.
+    // a second one is harmless (a runner that handles it takes two in a moment for one).
     unsafe {
-        libc::kill(child.id() as i32, libc::SIGINT);
+        libc::kill(child.id() as i32, signal);
     }
 }
 
 // (On Windows the console sends the event to every process on it.)
 #[cfg(windows)]
-fn take_interrupt() -> bool {
-    false
+fn take_interrupt() -> Option<i32> {
+    None
 }
 
 #[cfg(windows)]
-fn interrupt(_child: &Child) {}
+fn interrupt(_child: &Child, _signal: i32) {}
 
 fn fail(message: &str) -> ExitCode {
     eprintln!("error: {message}");
@@ -273,17 +288,18 @@ fn exit_code(status: std::process::ExitStatus) -> ExitCode {
     std::process::exit(status.code().unwrap_or(1))
 }
 
-/// This process passes Ctrl-C on to the runner: the runner ends, then so does this process, with the
-/// runner's status. (A handler that only sets a flag, not `SIG_IGN`: an ignored signal stays ignored
-/// in what is started, cargo and the runner, and a handler does not.)
+/// This process passes Ctrl-C and `SIGTERM` on to the runner: the runner ends, then so does this
+/// process, with the runner's status. (A handler that only sets a flag, not `SIG_IGN`: an ignored
+/// signal stays ignored in what is started, cargo and the runner, and a handler does not.)
 #[cfg(unix)]
 fn ignore_interrupts() {
-    extern "C" fn interrupted(_signal: i32) {
-        INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    extern "C" fn interrupted(signal: i32) {
+        INTERRUPTED.store(signal, std::sync::atomic::Ordering::SeqCst);
     }
-    // SAFETY: installing a handler that does nothing.
+    // SAFETY: installing a handler that only stores a number.
     unsafe {
         libc::signal(libc::SIGINT, interrupted as extern "C" fn(i32) as usize);
+        libc::signal(libc::SIGTERM, interrupted as extern "C" fn(i32) as usize);
     }
 }
 
@@ -448,5 +464,35 @@ mod tests {
         // The boundary: 25 ms is exactly the least time.
         assert_eq!(next_look_after(Duration::from_millis(25)), MIN_LOOK);
         assert!(next_look_after(Duration::from_millis(26)) > MIN_LOOK);
+    }
+
+    /// A `SIGTERM` that reaches the supervisor alone is passed to the runner (it used to end the
+    /// supervisor, and the runner with it, with no chance to clean up), and so is `SIGINT`.
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_sent_to_the_supervisor_is_passed_on_to_the_runner() {
+        use std::os::unix::process::ExitStatusExt;
+        ignore_interrupts();
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            assert_eq!(take_interrupt(), None);
+            let mut child = Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .expect("`sleep` starts");
+            // SAFETY: signals this very process, whose handler was installed above.
+            unsafe {
+                libc::raise(signal);
+            }
+            let caught = take_interrupt();
+            assert_eq!(caught, Some(signal));
+            interrupt(&child, caught.unwrap_or_default());
+            let status = child.wait().expect("the child ends");
+            assert_eq!(status.signal(), Some(signal));
+        }
+        // SAFETY: back to what a test process had.
+        unsafe {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        }
     }
 }

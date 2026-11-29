@@ -81,7 +81,7 @@ const SUMMARIES: &[(&str, &str)] = &[
     ),
     (
         "os",
-        "Environment variables, the program's arguments and `exit`.",
+        "Environment variables, the program's arguments, `exit` and the process's termination signals.",
     ),
     (
         "path",

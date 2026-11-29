@@ -229,6 +229,22 @@ pub enum EnvSource {
     Fixed(BTreeMap<String, String>),
 }
 
+/// Who owns the operating system's termination signals (Ctrl-C, `SIGTERM`), which decides what
+/// `os.interrupted()` does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SignalMode {
+    /// The host owns them (the default, for a library user): `os.interrupted()` installs no
+    /// handler and gives a channel that never receives anything.
+    #[default]
+    Host,
+    /// This process is the program (`colibri run`): the first call of `os.interrupted()` installs
+    /// a handler for the process, and the signals reach the channels it handed out.
+    Process,
+    /// A worker of a thread task: `os.interrupted()` panics, because only the main program may ask.
+    Worker,
+}
+
 /// Everything the standard library takes from the world, with the real thing as the default.
 ///
 /// Build one with struct update syntax, naming only what differs, so that a field added later
@@ -263,6 +279,10 @@ pub struct StdConfig {
     /// (`time.sleep`). True by default on the web target (`target_family = "wasm"`), false
     /// elsewhere; `colibri build --web` checks a program against the interface it gives.
     pub web: bool,
+    /// Who owns the termination signals; see [`SignalMode`]. `Host` by default, so that a program
+    /// embedded in an application never takes the application's signals away; the `colibri`
+    /// command line tool asks for `Process`.
+    pub signals: SignalMode,
 }
 
 impl Default for StdConfig {
@@ -277,6 +297,7 @@ impl Default for StdConfig {
             local_offset: None,
             assets: None,
             web: cfg!(target_family = "wasm"),
+            signals: SignalMode::Host,
         }
     }
 }
@@ -374,6 +395,7 @@ impl WorkerStd {
             local_offset: self.local_offset,
             assets: self.assets.as_ref().map(|make| make()),
             web: self.web,
+            signals: SignalMode::Worker,
         }
     }
 
@@ -405,6 +427,7 @@ pub(crate) struct State {
     pub local_offset: Option<i32>,
     pub assets: Option<Box<dyn crate::AssetSource>>,
     pub web: bool,
+    pub signals: SignalMode,
     /// The generator behind the free functions of `rand`.
     pub rng: Rng,
     /// The code of `os.exit`, once called.
@@ -429,6 +452,7 @@ impl State {
             local_offset: config.local_offset,
             assets: config.assets,
             web: config.web,
+            signals: config.signals,
             rng: Rng::from_seed(seed),
             exit: None,
             #[cfg(not(target_family = "wasm"))]

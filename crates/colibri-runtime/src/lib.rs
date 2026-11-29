@@ -208,7 +208,10 @@ pub use colibri_core::ordered::set_table_seed;
 pub use colibri_syntax::{Diagnostic, Severity, SourceMap, Span};
 #[doc(hidden)]
 pub use colibri_vm::{Profile, ProfileSample, ProfileWeight, RcLine, RcProfile};
-pub use convert::{Args, Bytes, FromColibri, IntoColibri, Never, TypedError, Value, ValueKind};
+pub use convert::{
+    Args, Bytes, FromColibri, IntoColibri, Never, SendOutcome, StrChannel, TypedError, Value,
+    ValueKind, WeakStrChannel,
+};
 #[doc(hidden)]
 pub use ctx::Incomplete;
 pub use ctx::{Caller, Ctx, Cx, raised_message};

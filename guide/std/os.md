@@ -2,7 +2,7 @@
 
 # `os`
 
-Environment variables, the program's arguments and `exit`.
+Environment variables, the program's arguments, `exit` and the process's termination signals.
 
 ```colibri
 import os
@@ -105,6 +105,16 @@ fn platform() -> str
 ```
 
 The name of the system the program runs on: `"linux"`, `"macos"`, `"windows"` and so on.
+
+### `interrupted`
+
+```text
+fn interrupted() -> Channel[str]
+```
+
+A new channel of the termination signals of the process, each as a string: `"interrupt"` (Ctrl-C, `SIGINT`) or `"terminate"` (`SIGTERM`; on Windows the console's close, logoff and shutdown events). Until the first call Ctrl-C ends the process at once, as it always did. The first call installs the handler, and from then on a signal waits in the channel (`recv`, `try_recv`, `task.select`) instead of ending the program, so a service can stop its work and return from `main` with its `defer`s and `Drop` hooks run. Every call returns a channel of its own, and each gets every signal. A coroutine that only waits for it does not keep the program alive. A second signal that comes more than a moment after the first, while the program is still running, ends the process at once with exit code 130 and no `defer`s. When the program holds no such channel any more, a signal ends the process as it would without a handler. Only the main program may call it, not a thread task (pass the channel to the task). The `colibri` tool turns this on; an application that embeds the language keeps its signals, and gets a channel that never receives anything (`StdConfig.signals`).
+
+Needs the `os` capability.
 
 ### `exit`
 

@@ -343,6 +343,7 @@ fn hermetic_std(temp: &Path) -> colibri_std::StdConfig {
         local_offset: Some(19_800),
         assets: None,
         web: false,
+        signals: colibri_std::SignalMode::Host,
     }
 }
 

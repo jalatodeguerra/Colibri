@@ -22,7 +22,7 @@ One page for each module of the standard library. A page lists the constants, ty
 | [`log`](log.md) | Leveled messages (`debug`, `info`, `warn`, `error`) to standard error, as `[LEVEL] message key=value`, with optional fields and an optional UTC timestamp. The minimum level is `info`; `set_level` changes it, and so does the environment variable `COLIBRI_LOG` (`COLIBRI_LOG=debug,time`). Levels are given by name, as text. | Rust | nothing |
 | [`math`](math.md) | Math functions and constants. | Rust | nothing |
 | [`net`](net.md) | TCP sockets over IPv4 and IPv6 that read and write lines, bytes and text without blocking other coroutines. | Rust | `net` |
-| [`os`](os.md) | Environment variables, the program's arguments and `exit`. | Rust | `os` (some functions) |
+| [`os`](os.md) | Environment variables, the program's arguments, `exit` and the process's termination signals. | Rust | `os` (some functions) |
 | [`path`](path.md) | Path manipulation. Paths are `/`-separated text on every system. | Rust | nothing |
 | [`process`](process.md) | Running subprocesses, with pipes. | Rust | `os` |
 | [`rand`](rand.md) | Random numbers. | Rust | nothing |

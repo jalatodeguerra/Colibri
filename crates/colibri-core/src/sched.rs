@@ -627,8 +627,18 @@ impl Scheduler {
         let mut real_now: Option<f64> = None;
         let time = self.time;
         let mut any = false;
+        // Coroutines that only wait for the host's channels (and so are not work), and the
+        // operations they hold.
+        let mut background = 0usize;
         for e in &self.entries {
             if e.state == State::Finished || e.id < self.floor {
+                continue;
+            }
+            if e.state == State::Suspended
+                && let Wake::External(op) = e.wake
+                && self.waits_in_background(e.id, op)
+            {
+                background += 1;
                 continue;
             }
             // A coroutine waiting for an event (a signal, the end of a coroutine or of a group)
@@ -662,12 +672,27 @@ impl Scheduler {
         }
         if any {
             best
-        } else if !self.ext.has_pending() {
+        } else if self.ext.pending_count() <= background {
             None
         } else {
             // The main fiber waits for a background operation: only its completion helps.
             Some(f64::INFINITY)
         }
+    }
+
+    /// Whether the coroutine `id`, parked on operation `op`, only waits to receive from channels
+    /// the host feeds (`ChanInner::new_background`), with nothing yet received.
+    fn waits_in_background(&self, id: u64, op: u64) -> bool {
+        if self.ext.is_completed(op) {
+            return false;
+        }
+        if let Some(w) = self.chan_waits.get(&id) {
+            return w.op == op && !w.sending && w.chan.is_background();
+        }
+        if let Some(w) = self.select_waits.get(&id) {
+            return w.op == op && !w.chans.is_empty() && w.chans.iter().all(|c| c.is_background());
+        }
+        false
     }
 
     // ---- bookkeeping ----

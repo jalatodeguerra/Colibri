@@ -67,6 +67,8 @@ mod path;
 mod process;
 mod rand;
 mod re;
+#[cfg(not(target_family = "wasm"))]
+mod signals;
 mod strs;
 mod time;
 mod tomls;
@@ -83,7 +85,9 @@ pub use assets::{
 };
 #[cfg(target_family = "wasm")]
 pub use config::seed_table_hash;
-pub use config::{Clock, EnvSource, Factory, ManualClock, StdConfig, SystemClock, WorkerStd};
+pub use config::{
+    Clock, EnvSource, Factory, ManualClock, SignalMode, StdConfig, SystemClock, WorkerStd,
+};
 pub use docs::docs;
 pub use rand::Rng;
 

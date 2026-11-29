@@ -160,6 +160,10 @@ struct State {
 pub struct ChanInner {
     state: Mutex<State>,
     capacity: Option<usize>,
+    /// A background channel is fed from outside the program (the host's signals): a coroutine
+    /// that only waits to receive from it does not keep the event loop, and so the program,
+    /// alive (as for a `Signal`), and the program ends and cancels it.
+    background: bool,
 }
 
 // What a worker sends to another isolate is `Send`; the channel itself is shared by all.
@@ -220,6 +224,22 @@ pub enum Received {
 impl ChanInner {
     /// A channel with room for `capacity` values, or without a limit.
     pub fn new(capacity: Option<usize>) -> Arc<ChanInner> {
+        Self::make(capacity, false)
+    }
+
+    /// A channel the host feeds from outside the program: a coroutine that waits to receive from
+    /// it (alone, or in a `select` of such channels without a time limit) does not keep the
+    /// program alive.
+    pub fn new_background(capacity: Option<usize>) -> Arc<ChanInner> {
+        Self::make(capacity, true)
+    }
+
+    /// Whether this is a channel of the host (see [`ChanInner::new_background`]).
+    pub fn is_background(&self) -> bool {
+        self.background
+    }
+
+    fn make(capacity: Option<usize>, background: bool) -> Arc<ChanInner> {
         Arc::new(ChanInner {
             state: Mutex::new(State {
                 queue: VecDeque::new(),
@@ -230,6 +250,7 @@ impl ChanInner {
                 next: 0,
             }),
             capacity,
+            background,
         })
     }
 
