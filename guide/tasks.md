@@ -460,11 +460,13 @@ at once, as a panic that says so ("the program has 1024 background operations ru
 cannot be stuck behind the limit; finish some before starting more (a loop over ten thousand
 files wants a few coroutines that take the files in turn, not one coroutine for each). A host that
 embeds Colibri sets the limit with `max_background_operations`
-([embedding](embedding.md#thread-tasks-in-an-embedded-program)).
+([embedding](embedding.md#budgets-and-the-memory-limit)).
 
 A task that waits for a background operation, or for a socket, counts as waiting like one that
-waits on a channel: the pool lends a thread for the tasks that would end its wait, so a pool of
-one thread makes progress.
+waits on a channel, once the wait has lasted about a second: the pool then lends a thread for the
+tasks that would end its wait, so a pool of one thread makes progress. A program whose tasks all
+make long background calls can therefore have up to the pool's threads plus its temporary threads
+(256) in such calls at once; shorter calls never grow the pool.
 
 ## Choosing
 

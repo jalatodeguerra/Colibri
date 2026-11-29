@@ -471,23 +471,20 @@ fn stress_round(scenario: usize) {
     }
 }
 
-/// Issue 93 (a Windows process that ended with 0xe06d7363): 8 threads, 2,000 rounds each, of the
-/// four scenarios that switch stacks and raise or unwind on them. Not run by default:
-/// `cargo test -p colibri-vm --test host_async --release -- --ignored a_stress`. The counts go to
-/// stderr.
-#[test]
-#[ignore = "stress test for issue 93: run it by hand or in a dedicated job"]
-fn a_stress_of_panics_and_drops_on_host_stacks_does_not_crash() {
-    const THREADS: usize = 8;
-    const ROUNDS: usize = 2_000;
-    // The panics are expected: keep the default hook from printing 8,000 reports.
+/// `threads` threads of `rounds` rounds each of the four scenarios of [`stress_round`]. The panics
+/// are expected, and the hook that reports them captures a backtrace and prints nothing: the
+/// walk of the stack that the default hook does (on a fresh host stack, under a panic) is part
+/// of what the stress is meant to reach.
+fn stress(threads: usize, rounds: usize) {
     let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    std::panic::set_hook(Box::new(|_| {
+        std::hint::black_box(std::backtrace::Backtrace::force_capture().to_string());
+    }));
     let start = Instant::now();
-    let handles: Vec<_> = (0..THREADS)
+    let handles: Vec<_> = (0..threads)
         .map(|t| {
             std::thread::spawn(move || {
-                for i in 0..ROUNDS {
+                for i in 0..rounds {
                     stress_round((i + t) % 4);
                 }
             })
@@ -500,10 +497,25 @@ fn a_stress_of_panics_and_drops_on_host_stacks_does_not_crash() {
         .count();
     std::panic::set_hook(previous);
     eprintln!(
-        "stress: {THREADS} threads x {ROUNDS} rounds in {:?}, {failed} failed threads",
+        "stress: {threads} threads x {rounds} rounds in {:?}, {failed} failed threads",
         start.elapsed()
     );
     assert_eq!(failed, 0);
+}
+
+/// Issue 93 (a Windows process that ended with 0xe06d7363): 8 threads, 2,000 rounds each. Not run
+/// by default: `cargo test --release -p colibri-vm --test host_async -- --ignored a_stress
+/// --nocapture`; CI runs it in release on Windows. The counts go to stderr.
+#[test]
+#[ignore = "stress test for issue 93: run it by hand or in the Windows CI step"]
+fn a_stress_of_panics_and_drops_on_host_stacks_does_not_crash() {
+    stress(8, 2_000);
+}
+
+/// The same on every system and in every run, short: 8 threads, 100 rounds each.
+#[test]
+fn a_short_stress_of_panics_and_drops_on_host_stacks() {
+    stress(8, 100);
 }
 
 /// A worker parked in `nap` when the program is patched, and what the machine does then.

@@ -288,6 +288,10 @@ pub(crate) fn run(
         // A Rust panic that the host function did not catch (the runtime's trampoline catches
         // the ones it knows) is caught here, on the stack it was raised on, and goes to the
         // resumer as a value: `enter` raises it again, once, on the resumer's stack.
+        // A forced unwind of a suspended coroutine (`Coroutine::force_unwind`, or dropping one
+        // that is suspended) must never be used with this body: the catch above would swallow
+        // it and let the host function run on. That is why a parked coroutine that is dropped is
+        // leaked instead (`Parked::drop`, fact 4), and why `enter` drops `co` only after it ended.
         result
     };
     let co: Co = Coroutine::with_stack(stack, body);

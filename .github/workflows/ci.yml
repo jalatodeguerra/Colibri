@@ -111,6 +111,11 @@ jobs:
       # GitHub keeps only the last 5000 lines of a job log: `.github/scripts/ci-test.sh` prints a summary
       # of the failures at the very end, so a failure in the middle of the output is not lost.
       - run: bash .github/scripts/ci-test.sh cargo test --workspace --no-fail-fast
+      # Issue 93: a Windows process once ended with 0xe06d7363 in the host_async tests. This is the
+      # full stress run (16,000 rounds of panics and drops on host stacks), a few seconds in release.
+      - name: Stress test of panics on host stacks (Windows, issue 93)
+        if: ${{ !cancelled() && matrix.os == 'windows-latest' }}
+        run: cargo test --release -p colibri-vm --test host_async -- --ignored a_stress --nocapture
       # Release builds take the VM's unchecked paths (`unchecked.rs`), which debug builds check.
       - name: VM tests and golden tests in release
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}

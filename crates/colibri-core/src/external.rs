@@ -216,8 +216,8 @@ impl PoolShared {
 /// socket, a disk, a child process), and one may wait for another to be started, so there
 /// is no queue: a job goes to an idle worker if there is one, and otherwise to a new
 /// thread. It never waits behind a blocked worker. The program's [`OpBudget`] bounds how many
-/// jobs run at once: past it a job is refused at once, never queued. Idle workers are kept for reuse; those
-/// above [`CORE_THREADS`] end after [`IDLE_LIFETIME`]. All end when the pool is dropped
+/// jobs run at once: past it a job is refused at once, never queued. Idle workers are kept for reuse;
+/// those above [`CORE_THREADS`] end after [`IDLE_LIFETIME`]. All end when the pool is dropped
 /// (after the job they are running).
 pub(crate) struct Pool {
     shared: Arc<PoolShared>,
@@ -890,5 +890,26 @@ mod tests {
         let p = sched.submit_work(|_| 9u8).expect("slot back");
         assert_eq!(sched.collect(p, super::Waited::Blocked).expect("result"), 9);
         assert_eq!(budget.running(), 0);
+    }
+
+    /// A job whose waiter gave up before a thread began it is skipped, and gives its slot back
+    /// (it is run here directly: whether a real worker sees the cancel first is a race).
+    #[test]
+    fn a_job_skipped_because_it_was_cancelled_gives_its_slot_back() {
+        use super::OpBudget;
+        let budget = OpBudget::new(1);
+        let mut sched = crate::sched::Scheduler::new();
+        let (completer, pending) = sched.begin_completion::<u8>();
+        let slot = budget.try_take().expect("a slot");
+        assert_eq!(budget.running(), 1);
+        pending.token.cancel();
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        crate::sched::run_job(completer, slot, move |_| {
+            flag.store(true, Ordering::SeqCst);
+            0u8
+        });
+        assert!(!ran.load(Ordering::SeqCst), "a cancelled job does not run");
+        assert_eq!(budget.running(), 0, "its slot came back");
     }
 }

@@ -225,7 +225,8 @@ impl VmBuilder {
     /// isolate of it (the main `Vm` and its task workers). Such an operation is a call that waits
     /// on a thread of its own: a child process, a file operation, an HTTP request, a listener.
     /// One past the limit fails at once with a panic that names the limit, and none of it runs;
-    /// nothing ever waits for a slot. The default is [`DEFAULT_MAX_BACKGROUND_OPERATIONS`].
+    /// nothing ever waits for a slot. The default is [`DEFAULT_MAX_BACKGROUND_OPERATIONS`]; the
+    /// least is 1 (a `count` of 0 is raised to 1).
     pub fn max_background_operations(mut self, count: usize) -> Self {
         self.max_background_operations = count.max(1);
         self

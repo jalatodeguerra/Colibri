@@ -348,6 +348,29 @@ pub struct Pending<R> {
     rx: std::sync::mpsc::Receiver<Result<R, String>>,
 }
 
+/// What a pool thread does with a job from [`Scheduler::submit_work`]: skips it if its waiter
+/// gave up, or runs `work`, gives the slot back, and then tells the waiter.
+pub(crate) fn run_job<R: Send + 'static>(
+    completer: crate::external::Completer<R>,
+    slot: crate::external::Slot,
+    work: impl FnOnce(&CancelToken) -> R,
+) {
+    // Set when the waiter gives up, so an operation still in the queue is not run.
+    if completer.token().is_cancelled() {
+        drop(slot);
+        return;
+    }
+    let token = Arc::clone(completer.token());
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&token)));
+    // The slot goes back before the waiter hears of the result, so a caller that starts its next
+    // operation on receiving it is never refused for this one.
+    drop(slot);
+    match outcome {
+        Ok(value) => completer.complete(value),
+        Err(payload) => completer.fail(panic_message(payload.as_ref())),
+    }
+}
+
 impl Scheduler {
     // ---- configuration and inspection ----
 
@@ -449,22 +472,9 @@ impl Scheduler {
     ) -> Result<Pending<R>, ExternalError> {
         let (completer, pending) = self.begin_completion::<R>();
         let op = pending.op;
-        let queued = self.ext.submit(Box::new(move |slot| {
-            // Set when the waiter gives up, so an operation still in the queue is not run.
-            if completer.token().is_cancelled() {
-                drop(slot);
-                return;
-            }
-            let token = Arc::clone(completer.token());
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&token)));
-            // The slot goes back before the waiter hears of the result, so a caller that
-            // starts its next operation on receiving it is never refused for this one.
-            drop(slot);
-            match outcome {
-                Ok(value) => completer.complete(value),
-                Err(payload) => completer.fail(panic_message(payload.as_ref())),
-            }
-        }));
+        let queued = self
+            .ext
+            .submit(Box::new(move |slot| run_job(completer, slot, work)));
         if let Err(message) = queued {
             self.ext.forget(op);
             return Err(ExternalError::CannotStart(message));
