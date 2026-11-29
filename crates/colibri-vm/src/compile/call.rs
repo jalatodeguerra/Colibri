@@ -648,8 +648,8 @@ impl FnCompiler<'_> {
             // run the event loop), so they are an instruction of their own that runs again when
             // the coroutine is resumed. `ch.send(x.clone())` leaves the clone out: the copy the
             // channel makes is the same walk (decided at run time, see `chan_send`).
-            Builtin::ChannelSend | Builtin::ChannelRecv
-                if args.len() == if b == Builtin::ChannelSend { 2 } else { 1 } =>
+            Builtin::ChannelSend | Builtin::ChannelRecv | Builtin::ChannelSelect
+                if args.len() == if b == Builtin::ChannelRecv { 1 } else { 2 } =>
             {
                 let d = match dst {
                     Some(d) => d,
@@ -660,6 +660,7 @@ impl FnCompiler<'_> {
                         Some(inner) => (ChanKind::SendClone, vec![*ch, inner]),
                         None => (ChanKind::Send, args.to_vec()),
                     },
+                    (Builtin::ChannelSelect, _) => (ChanKind::Select, args.to_vec()),
                     _ => (ChanKind::Recv, args.to_vec()),
                 };
                 let w = self.eval_window(0, &window, false);

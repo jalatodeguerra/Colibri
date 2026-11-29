@@ -242,6 +242,11 @@ The channel itself is not copied: every closure that captures it holds the same 
 thread. Dropping a handle closes nothing, so the sender calls `close()` when it is done, and
 `for x in ch` ends when the channel is closed and empty.
 
+`ch.try_send(v)` is a send that never waits: it gives `err` when the channel is full or closed,
+which is how a producer drops or counts what it cannot place. `task.select` waits on several
+channels at once (see [waiting on several channels](tour.md#waiting-on-several-channels)): it
+gives the first one that has a value, or `none` after its `timeout`.
+
 A pool of workers that take jobs from one channel and put results on another is the standard
 shape:
 

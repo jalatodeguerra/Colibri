@@ -1,0 +1,79 @@
+// `try_send` never waits: it is `ok(())` when the value went in (or straight to a receiver that
+// waits), and an `err` when the channel is full or closed. The value is not sent then.
+fn show(r: Result[()]) -> str {
+    return match r {
+        ok(_)  => "sent"
+        err(e) => "refused: {e}"
+    }
+}
+
+fn main() {
+    let ch = Channel[int](capacity: 2)
+    print(show(ch.try_send(1)))
+    print(show(ch.try_send(2)))
+    print(show(ch.try_send(3)))
+    print("{ch.try_recv()}")
+    // One place is free again.
+    print(show(ch.try_send(4)))
+    print("{ch.recv()} {ch.recv()}")
+    ch.close()
+    print(show(ch.try_send(5)))
+    print("{ch.try_recv()}")
+
+    // A channel without a capacity is never full.
+    let open = Channel[str]()
+    let mut n = 0
+    for i in 0..100 {
+        if open.try_send("{i}").is_ok() {
+            n += 1
+        }
+    }
+    print("queued {n}")
+
+    // A coroutine that waits in `recv` gets the value from `try_send` at once.
+    let results = Channel[int]()
+    let waiting = go fn() {
+        let v = results.recv()
+        print("coroutine got {v}")
+    }()
+    task.tick(0.0)
+    print(show(results.try_send(42)))
+    waiting.join()
+
+    // Between thread tasks.
+    let jobs = Channel[int](capacity: 1)
+    let done = Channel[bool]()
+    let t = task.run(fn() {
+        let v = jobs.recv()
+        done.send(v == some(7))
+    })
+    while jobs.try_send(7).is_err() {
+        wait(0.001)
+    }
+    print("worker saw it: {done.recv()}")
+    t.join().expect("the worker ended")
+
+    // It does not wait, so it is allowed inside `Mutex.with`.
+    let lock = Mutex(0)
+    let box = Channel[int](capacity: 1)
+    lock.with(fn(mut n) {
+        n += 1
+        print(show(box.try_send(n)))
+        print(show(box.try_send(n)))
+    })
+}
+
+// expect: sent
+// expect: sent
+// expect: refused: the channel is full
+// expect: some(1)
+// expect: sent
+// expect: some(2) some(4)
+// expect: refused: the channel is closed
+// expect: none
+// expect: queued 100
+// expect: sent
+// expect: coroutine got some(42)
+// expect: worker saw it: some(true)
+// expect: sent
+// expect: refused: the channel is full

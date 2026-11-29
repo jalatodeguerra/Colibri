@@ -221,6 +221,9 @@ pub trait Sched: Engine {
         for (_, w) in s.chan_waits.drain() {
             w.token.cancel();
         }
+        for (_, w) in s.select_waits.drain() {
+            w.token.cancel();
+        }
         s.signaled.clear();
         s.groups.clear();
         s.ext.clear_completed();
@@ -540,6 +543,9 @@ pub(crate) trait SchedInternal: Engine {
                 Wake::Time(d) => s.time + TIME_EPSILON >= *d,
                 Wake::Real(d) => *real_now.get_or_insert_with(|| s.clock.now()) >= *d,
                 Wake::External(op) => s.ext.is_completed(*op),
+                Wake::ExternalUntil(op, d) => {
+                    s.ext.is_completed(*op) || s.time + TIME_EPSILON >= *d
+                }
             };
             if due {
                 let id = e.id;
@@ -579,6 +585,11 @@ pub(crate) trait SchedInternal: Engine {
             }
             match &e.wake {
                 Wake::Time(d) if s.time + TIME_EPSILON >= *d => on_time.push((*d, i)),
+                Wake::ExternalUntil(op, d)
+                    if s.time + TIME_EPSILON >= *d && !s.ext.is_completed(*op) =>
+                {
+                    on_time.push((*d, i));
+                }
                 Wake::Real(d) if *real_now.get_or_insert_with(|| s.clock.now()) >= *d => {
                     on_real.push((*d, i));
                 }

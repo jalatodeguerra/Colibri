@@ -22,11 +22,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use colibri_check::hir::Builtin;
-use colibri_core::chan::{ChanInner, Done, Received, Sent, Ticket};
+use colibri_core::chan::{
+    ChanInner, Done, Received, SELECT_TIMEOUT, SelectCell, SelectRecv, Sent, Ticket, TrySent,
+};
 use colibri_core::ctl::{Ctl, Eval};
+use colibri_core::host::{err_variant, error_value, ok_variant};
 use colibri_core::portable::{Portable, RebuildError, Refused, from_portable};
 use colibri_core::prelude::*;
-use colibri_core::sched::{ChanWait, Wake};
+use colibri_core::sched::{ChanWait, SelectWait, Wake};
 use colibri_core::value::Value;
 use colibri_syntax::Span;
 
@@ -40,6 +43,14 @@ pub(crate) enum Recv {
     Item(Value),
     /// The channel is closed and empty.
     End,
+    /// The coroutine parked; the instruction runs again when it is resumed.
+    Parked,
+}
+
+/// What a `select` came to.
+pub(crate) enum Selected {
+    /// The result: `none`, or `some((index, value))`.
+    Done(Value),
     /// The coroutine parked; the instruction runs again when it is resumed.
     Parked,
 }
@@ -99,6 +110,15 @@ impl Machine {
                 Recv::End => Some(self.core.option(None)),
                 Recv::Parked => None,
             },
+            ChanKind::Select => {
+                let Value::Float(timeout) = fiber.regs[from + 1] else {
+                    return Err(self.internal(fiber, span, "ill-typed select timeout"));
+                };
+                match self.chan_select(fiber, &channel, timeout, true, span)? {
+                    Selected::Done(v) => Some(v),
+                    Selected::Parked => None,
+                }
+            }
             ChanKind::Send | ChanKind::SendClone => {
                 let value = fiber.regs[from + 1].clone();
                 let sent = self.chan_send(
@@ -506,6 +526,307 @@ impl Machine {
         }
     }
 
+    /// `task.select(channels, timeout)`: the first channel of the list with a value (or closed and
+    /// empty) in list order. With nothing ready it gives `none` when `timeout` is 0 or less, and
+    /// otherwise waits, `timeout` seconds at most: a coroutine parks (with `may_park`), the main
+    /// fiber runs the event loop, anything else blocks the thread. A waiter is registered in
+    /// every channel, and the first one served wins (`SelectCell`); the others are taken out
+    /// again, so no value is handed to a select that is over.
+    pub(crate) fn chan_select(
+        &mut self,
+        fiber: &mut VmFiber,
+        list: &Value,
+        timeout: f64,
+        may_park: bool,
+        span: Span,
+    ) -> Result<Selected, Ctl> {
+        // Back from a park: the cell says which arm won, or that the time is up.
+        if let Some(id) = fiber.state.coro
+            && let Some(w) = self.core.sched.take_select_wait(id)
+        {
+            return self
+                .select_finish(fiber, w.chans, w.waiters, w.cell, w.op, None, span)
+                .map(Selected::Done);
+        }
+        if timeout.is_nan() {
+            return Err(self.panic(
+                fiber,
+                span,
+                "`task.select` needs a number of seconds, not NaN",
+            ));
+        }
+        let Value::List(items) = list else {
+            return Err(self.internal(fiber, span, "ill-typed select"));
+        };
+        let chans: Option<Vec<Arc<ChanInner>>> = items
+            .snapshot()
+            .iter()
+            .map(|v| self.core.chan_of(v))
+            .collect();
+        let Some(chans) = chans else {
+            return Err(self.internal(fiber, span, "ill-typed select"));
+        };
+        // Whether it panics does not depend on whether a value is there.
+        if self.core.mutex_held().is_some() && fiber.state.native_depth > 0 && timeout > 0.0 {
+            return Err(self.panic(
+                fiber,
+                span,
+                "`task.select` cannot wait inside the callback of `Mutex.with`: the lock would stay held while it waits (`timeout: 0` does not wait)",
+            ));
+        }
+        for (i, chan) in chans.iter().enumerate() {
+            match chan.poll() {
+                Some(Some(p)) => {
+                    let v = self.rebuild(fiber, p, span)?;
+                    return Ok(Selected::Done(self.select_item(i, Some(v))));
+                }
+                Some(None) => return Ok(Selected::Done(self.select_item(i, None))),
+                None => {}
+            }
+        }
+        if timeout <= 0.0 {
+            return Ok(Selected::Done(self.core.option(None)));
+        }
+        if chans.is_empty() && !timeout.is_finite() {
+            return Err(self.panic(
+                fiber,
+                span,
+                "`task.select` on no channels without a timeout would wait forever",
+            ));
+        }
+        let (wake, _) = self.core.sched.begin_completion::<()>();
+        let (op, token) = (wake.op(), Arc::clone(wake.token()));
+        let cell = SelectCell::new(wake);
+        let mut waiters = vec![None; chans.len()];
+        let mut ready = None;
+        for (i, chan) in chans.iter().enumerate() {
+            match chan.select_recv(&cell, i, &token) {
+                SelectRecv::Ready(done) => {
+                    ready = Some((i, done));
+                    break;
+                }
+                SelectRecv::Lost => break,
+                SelectRecv::Waiting(id) => waiters[i] = Some(id),
+            }
+        }
+        if ready.is_none() && cell.winner().is_none() {
+            let wait = SelectWait {
+                cell: Arc::clone(&cell),
+                chans: chans.clone(),
+                waiters: waiters.clone(),
+                op,
+                token: Arc::clone(&token),
+            };
+            match self.select_wait(fiber, wait, timeout, may_park, span) {
+                Ok(true) => return Ok(Selected::Parked),
+                Ok(false) => {}
+                Err(ctl) => {
+                    // Every waiter gives up: its hook takes it out of its channel.
+                    token.cancel();
+                    self.core.sched.ext().finish(op);
+                    return Err(ctl);
+                }
+            }
+        }
+        self.select_finish(fiber, chans, waiters, cell, op, ready, span)
+            .map(Selected::Done)
+    }
+
+    /// `some((index, item))`: what a `select` gives for the channel `index`; `item` is `none` for
+    /// a channel that is closed and empty.
+    fn select_item(&mut self, index: usize, item: Option<Value>) -> Value {
+        let item = self.core.option(item);
+        let pair = Value::tuple(vec![Value::Int(index as i64), item]);
+        self.core.option(Some(pair))
+    }
+
+    /// The select is over (served, or out of time): the waiters that lost leave their channels
+    /// and the result is made from what the winner was given.
+    #[allow(clippy::too_many_arguments)]
+    fn select_finish(
+        &mut self,
+        fiber: &mut VmFiber,
+        chans: Vec<Arc<ChanInner>>,
+        waiters: Vec<Option<u64>>,
+        cell: Arc<SelectCell>,
+        op: u64,
+        ready: Option<(usize, Done)>,
+        span: Span,
+    ) -> Result<Value, Ctl> {
+        self.core.sched.ext().finish(op);
+        // A selector that is woken by the clock finds no winner: it takes the timeout itself,
+        // and an arm that is served after that goes to someone else.
+        let winner = cell.seal();
+        for (i, chan) in chans.iter().enumerate() {
+            if i != winner
+                && let Some(id) = waiters[i]
+            {
+                chan.abandon(id);
+            }
+        }
+        if winner == SELECT_TIMEOUT {
+            return Ok(self.core.option(None));
+        }
+        let done = match ready {
+            Some((i, done)) if i == winner => Some(done),
+            _ => waiters
+                .get(winner)
+                .copied()
+                .flatten()
+                .and_then(|id| chans[winner].collect(id)),
+        };
+        match done {
+            Some(Done::Got(p)) => {
+                let v = self.rebuild(fiber, p, span)?;
+                Ok(self.select_item(winner, Some(v)))
+            }
+            Some(Done::Closed) => Ok(self.select_item(winner, None)),
+            _ => Err(self.internal(fiber, span, "a select was woken for nothing")),
+        }
+    }
+
+    /// Waits until the cell has a winner or `timeout` seconds have passed. `Ok(true)`: the
+    /// coroutine parked (the instruction runs again when it is resumed); `Ok(false)`: over.
+    fn select_wait(
+        &mut self,
+        fiber: &mut VmFiber,
+        wait: SelectWait,
+        timeout: f64,
+        may_park: bool,
+        span: Span,
+    ) -> Result<bool, Ctl> {
+        let state = &fiber.state;
+        let quiet = state.host_depth == 0
+            && state.native_depth == 0
+            && self.core.hook_depth == 0
+            && !self.core.sched.is_shutting_down();
+        let (in_coro, in_main) = (state.coro.is_some(), state.coro.is_none());
+        if self.core.mutex_held().is_some() && !(in_coro && quiet && may_park) {
+            return Err(self.panic(
+                fiber,
+                span,
+                "`task.select` cannot wait here while a `Mutex.with` is running: the lock would stay held while the thread waits",
+            ));
+        }
+        if in_coro && quiet && may_park {
+            return self.park_in_select(fiber, wait, timeout, span);
+        }
+        let deadline = timeout
+            .is_finite()
+            .then(|| self.core.sched.clock_now() + timeout);
+        if in_main && quiet && !self.core.sched.is_busy() {
+            self.drive_for_select(fiber, &wait.cell, deadline, span)?;
+        } else {
+            self.block_for_select(fiber, &wait.cell, deadline, span)?;
+        }
+        Ok(false)
+    }
+
+    /// A coroutine waits for the select: its heap fiber parks on the operation, with the clock
+    /// as the other way out when there is a timeout.
+    fn park_in_select(
+        &mut self,
+        fiber: &mut VmFiber,
+        wait: SelectWait,
+        timeout: f64,
+        span: Span,
+    ) -> Result<bool, Ctl> {
+        let id = self.pause_context(fiber, span, "select")?;
+        self.make_room(fiber, span)?;
+        let op = wait.op;
+        self.core.sched.set_select_wait(id, wait);
+        let wake = if timeout.is_finite() {
+            Wake::ExternalUntil(op, self.core.sched.time() + timeout)
+        } else {
+            Wake::External(op)
+        };
+        match self.suspend(fiber, id, wake, true, span) {
+            Ok(()) => Ok(true),
+            Err(ctl) => {
+                self.core.sched.take_select_wait(id);
+                Err(ctl)
+            }
+        }
+    }
+
+    /// The main fiber waits for the select: it runs the event loop until an arm is served or the
+    /// deadline (on the clock) passes.
+    fn drive_for_select(
+        &mut self,
+        fiber: &mut VmFiber,
+        cell: &Arc<SelectCell>,
+        deadline: Option<f64>,
+        span: Span,
+    ) -> Result<(), Ctl> {
+        loop {
+            self.make_room(fiber, span)?;
+            let poll = self
+                .core
+                .polls_while_waiting()
+                .then(|| self.core.sched.clock_now() + DRIVE_POLL);
+            let until = match (deadline, poll) {
+                (Some(d), Some(p)) => Some(d.min(p)),
+                (d, p) => d.or(p),
+            };
+            let driven = {
+                let _waiting = self.waiting_scope();
+                let cell = Arc::clone(cell);
+                self.drive_main(fiber, span, "task.select", until, &mut |it| {
+                    cell.winner().is_some() || it.core.cancelled()
+                })
+            };
+            self.settle_refusal(fiber, span, driven)?;
+            if cell.winner().is_some() {
+                return Ok(());
+            }
+            if self.core.cancelled() {
+                return Err(self.budget_exhausted(fiber, span));
+            }
+            if deadline.is_some_and(|d| self.core.sched.clock_now() >= d) {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The thread waits for the select, because nothing else may run meanwhile.
+    fn block_for_select(
+        &mut self,
+        fiber: &mut VmFiber,
+        cell: &Arc<SelectCell>,
+        deadline: Option<f64>,
+        span: Span,
+    ) -> Result<(), Ctl> {
+        loop {
+            if cell.winner().is_some() {
+                return Ok(());
+            }
+            if self.core.cancelled() {
+                return Err(self.budget_exhausted(fiber, span));
+            }
+            let mut step = BLOCK_POLL;
+            if let Some(d) = deadline {
+                let left = d - self.core.sched.clock_now();
+                if left <= 0.0 {
+                    return Ok(());
+                }
+                // A huge timeout is no Duration: it is the poll step that bounds the wait.
+                if let Ok(d) = Duration::try_from_secs_f64(left) {
+                    step = step.min(d);
+                }
+            }
+            if cfg!(target_family = "wasm") {
+                return Err(self.panic(
+                    fiber,
+                    span,
+                    "this channel operation would wait forever: nothing can run while it waits here",
+                ));
+            }
+            self.make_room(fiber, span)?;
+            let _waiting = self.waiting_scope();
+            self.core.sched.ext().wait(step);
+        }
+    }
+
     /// `try_recv`, `close` and `iter` of a channel; `send` and `recv` where they cannot be an
     /// instruction (they block).
     pub(crate) fn channel_ops(
@@ -519,6 +840,15 @@ impl Machine {
             return Err(self.internal(fiber, span, "ill-typed channel method"));
         };
         match op {
+            Builtin::ChannelSelect => {
+                let Some(Value::Float(timeout)) = args.get(1).cloned() else {
+                    return Err(self.internal(fiber, span, "ill-typed select timeout"));
+                };
+                match self.chan_select(fiber, &channel, timeout, false, span)? {
+                    Selected::Done(v) => Ok(v),
+                    Selected::Parked => Err(self.internal(fiber, span, "a select parked")),
+                }
+            }
             Builtin::ChannelSend => {
                 let Some(value) = args.get(1).cloned() else {
                     return Err(self.internal(fiber, span, "ill-typed channel method"));
@@ -530,6 +860,18 @@ impl Machine {
                 Recv::Item(v) => Ok(self.core.option(Some(v))),
                 Recv::End | Recv::Parked => Ok(self.core.option(None)),
             },
+            Builtin::ChannelTrySend => {
+                let (Some(chan), Some(value)) = (self.core.chan_of(&channel), args.get(1).cloned())
+                else {
+                    return Err(self.internal(fiber, span, "ill-typed channel method"));
+                };
+                let portable = self.copy_for_send(fiber, &value, false, span)?;
+                Ok(match chan.try_send(portable) {
+                    TrySent::Done => ok_variant(Value::Unit),
+                    TrySent::Full => err_variant(error_value("the channel is full")),
+                    TrySent::Closed => err_variant(error_value("the channel is closed")),
+                })
+            }
             Builtin::ChannelTryRecv => {
                 let Some(chan) = self.core.chan_of(&channel) else {
                     return Err(self.internal(fiber, span, "ill-typed channel method"));

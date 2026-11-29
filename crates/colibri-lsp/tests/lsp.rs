@@ -830,6 +830,91 @@ fn definition_finds_locals_functions_methods_fields_and_types() {
 }
 
 #[test]
+fn struct_update_and_select_are_understood_by_the_server() {
+    let dir = temp_dir("update_select");
+    let file = dir.join("a.colibri");
+    let src = "struct Point {\n    x: int\n    y: int\n}\n\n\
+        fn main() {\n    let base = Point { x: 1, y: 2 }\n    let moved = Point { x: 5, ..base }\n\
+        \x20   let a = Channel[int]()\n    let r = task.select([a], timeout: 0)\n\
+        \x20   print(\"{moved.y} {r}\")\n}\n";
+    let mut c = Client::start(Some(&dir), Value::Null);
+    c.open(&file, src);
+    assert!(c.diags(&file).is_empty(), "{:?}", c.diags(&file));
+    let me = uri(&file);
+
+    // The base of the update is a use of the local: definition goes to its `let`.
+    let (l, col) = pos_of(src, "..base");
+    let (l0, c0) = pos_of(src, "base = Point");
+    assert_eq!(
+        location(&c.definition(&file, l, col + 2)),
+        (me.clone(), l0 as u64, c0 as u64, c0 as u64 + 4)
+    );
+    // The references of the field are the declaration and the names in both literals.
+    let refs = c.references(&file, pos_of(src, "x: int"), true);
+    assert_eq!(refs.len(), 3, "{refs:?}");
+    // References of the local include the base.
+    let refs = c.references(&file, pos_of(src, "base = Point"), true);
+    assert_eq!(refs.len(), 2, "{refs:?}");
+    // Renaming the local renames the base too, and renaming the field renames the update's.
+    let edit = c
+        .rename(&file, pos_of(src, "base = Point"), "origin")
+        .unwrap();
+    let renamed = apply_edits(&edit, &file, src);
+    assert_eq!(
+        renamed,
+        src.replace("let base =", "let origin =")
+            .replace("..base", "..origin")
+    );
+    let edit = c.rename(&file, pos_of(src, "x: 5"), "left").unwrap();
+    let renamed = apply_edits(&edit, &file, src);
+    assert_eq!(
+        renamed,
+        src.replace("x: int", "left: int")
+            .replace("Point { x: 1", "Point { left: 1")
+            .replace("Point { x: 5", "Point { left: 5")
+    );
+    // The type of the result is known: its fields complete.
+    let typing = src.replace("{moved.y}", "{moved.}");
+    c.change(&file, &typing);
+    let items = c.complete_after(&file, &typing, "{moved.");
+    let names = labels(&items);
+    assert!(names.contains(&"x") && names.contains(&"y"), "{names:?}");
+    // A wrong base is an error at the base.
+    let wrong = src.replace("..base", "..5");
+    c.change(&file, &wrong);
+    let diags = c.diags(&file);
+    assert!(
+        diags.iter().any(|d| d["message"]
+            .as_str()
+            .unwrap()
+            .contains("`..` needs a `Point`")),
+        "{diags:?}"
+    );
+    // So is a base that is not last, from the parser.
+    let early = src.replace("{ x: 5, ..base }", "{ ..base, x: 5 }");
+    c.change(&file, &early);
+    let diags = c.diags(&file);
+    assert!(
+        diags.iter().any(|d| d["message"]
+            .as_str()
+            .unwrap()
+            .contains("`..base` must be the last item")),
+        "{diags:?}"
+    );
+    // `task.select` is checked: a list of other things is an error.
+    let bad = src.replace("[a]", "[1]");
+    c.change(&file, &bad);
+    let diags = c.diags(&file);
+    assert!(
+        diags
+            .iter()
+            .any(|d| d["message"].as_str().unwrap().contains("`Channel[")),
+        "{diags:?}"
+    );
+    c.shutdown();
+}
+
+#[test]
 fn definition_and_hover_cross_files() {
     let dir = temp_dir("cross");
     let main_text = "import shapes.{Circle, area}\n\nfn main() {\n    let c = Circle { r: 2 }\n    print(\"{area(c)}\")\n}\n";
@@ -1617,7 +1702,7 @@ fn main() {
     assert!(c.diags(&file).is_empty(), "{:?}", c.diags(&file));
     let cases: [(&str, &[&str]); 3] = [
         ("job", &["join", "done", "try_join"]),
-        ("ch", &["send", "recv", "try_recv", "close"]),
+        ("ch", &["send", "try_send", "recv", "try_recv", "close"]),
         ("table", &["get"]),
     ];
     for (name, expected) in cases {

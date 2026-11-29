@@ -1,0 +1,9 @@
+// `{ ..n }` is a struct update only where a struct literal is allowed. In the head of an `if` it
+// is a block, so the problem is the range (an open range is not a value), not a struct literal
+// where none can be.
+fn main() {
+    let n = 3
+    let flag = true
+    let r = if flag { ..n } else { 1..n } // error: an open-ended range is not a value
+    print("{r}")
+}

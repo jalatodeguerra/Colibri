@@ -730,6 +730,11 @@ slow done
 from a coroutine
 ```
 
+Go's `select` is a function here: `task.select([a, b], timeout: 1.0)` waits for the first of
+several channels (all of one element type) and gives `some((index, value))`, or `none` when the
+time is up; `timeout: 0` is Go's `default` case. A `select` with send cases has no counterpart:
+`ch.try_send(v)` is the send that does not wait.
+
 For real parallelism, which in Python means `multiprocessing` and in Go just more goroutines,
 Colibri has **thread tasks**: `task.run(f)` runs a closure on a worker thread, one per core. The
 difference from both languages is that a task gets **copies**: what the closure captures is copied
@@ -812,6 +817,8 @@ From Go:
 - Interfaces are implemented on purpose, with `impl ... for`.
 - `defer` runs at the end of its block, not of the function, so one in a loop body runs on every trip.
 - A `Map` keeps insertion order, and ranging over it is deterministic.
+- `select` is `task.select(list_of_channels, timeout: seconds)`, receive only, on channels of one
+  type; the index in the result says which channel it was.
 - `go f()` is cheap and does not run in parallel with the code that started it. Use `task.run` for
   that, and know that it copies.
 - Slices are lists: `xs[1..3]` is a new list and `append` is `push`, which changes the list you

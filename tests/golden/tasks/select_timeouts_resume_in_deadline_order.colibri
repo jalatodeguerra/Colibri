@@ -1,0 +1,23 @@
+// Coroutines that fall due in one tick resume in the order of their deadlines, whether they wait
+// with `wait` or with a select that has a timeout.
+fn main() {
+    let never = Channel[int]()
+    go fn() {
+        wait(0.3)
+        print("wait 0.3")
+    }()
+    go fn() {
+        let r = task.select([never], timeout: 0.1)
+        print("select 0.1 {r}")
+    }()
+    go fn() {
+        wait(0.2)
+        print("wait 0.2")
+    }()
+    task.tick(0.0)
+    task.tick(1.0)
+}
+
+// expect: select 0.1 none
+// expect: wait 0.2
+// expect: wait 0.3

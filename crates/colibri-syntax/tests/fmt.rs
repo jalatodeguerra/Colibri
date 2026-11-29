@@ -384,6 +384,22 @@ fn literals_and_struct_literals() {
     check("let p = Point{x:1,y:2}", "let p = Point { x: 1, y: 2 }\n");
     check("let p = Point{x,y}", "let p = Point { x, y }\n");
     check("let p = Point{ }", "let p = Point {}\n");
+    check("let q = Point{x:1,..p}", "let q = Point { x: 1, ..p }\n");
+    check("let q = Point{ ..  p }", "let q = Point { ..p }\n");
+    // Without a trailing comma it fits on one line; with one it stays expanded.
+    check(
+        "let q = Point {\n    x: 1,\n    ..p\n}",
+        "let q = Point { x: 1, ..p }\n",
+    );
+    check(
+        "let q = Point {\n    x: 1,\n    ..p,\n}",
+        "let q = Point {\n    x: 1,\n    ..p,\n}\n",
+    );
+    // A comment before the base stays with it.
+    check(
+        "let q = Point {\n    x: 1,\n    // the rest\n    ..p,\n}",
+        "let q = Point {\n    x: 1,\n    // the rest\n    ..p,\n}\n",
+    );
     check(
         "let m = {:}\nlet n = {\"a\":1,\"b\":2}",
         "let m = {:}\nlet n = {\"a\": 1, \"b\": 2}\n",

@@ -72,7 +72,9 @@ impl FnCtx<'_, '_> {
             ExprKind::DotVariant { name, args } => {
                 self.check_dot_variant(name, args.as_deref(), expected, span)
             }
-            ExprKind::StructLit { ty, fields } => self.check_struct_lit(ty, fields, expected, span),
+            ExprKind::StructLit { ty, fields, base } => {
+                self.check_struct_lit(ty, fields, base.as_deref(), expected, span)
+            }
             ExprKind::Range {
                 start,
                 end,

@@ -243,7 +243,9 @@ pub trait Builtins: Engine {
             // here they block.)
             Builtin::ChannelSend
             | Builtin::ChannelRecv
+            | Builtin::ChannelTrySend
             | Builtin::ChannelTryRecv
+            | Builtin::ChannelSelect
             | Builtin::ChannelClose
             | Builtin::ChannelIter => return self.channel_builtin(fiber, op, args, span),
             // `get` gives the isolate its own frozen copy, rebuilt on a walk stack, which only an

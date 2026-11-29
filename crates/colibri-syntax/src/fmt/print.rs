@@ -1789,11 +1789,11 @@ impl<'a> Fmt<'a> {
                 }
                 concat(parts)
             }
-            ExprKind::StructLit { ty, fields } => {
+            ExprKind::StructLit { ty, fields, base } => {
                 let close = e.span.end - 1;
                 let ty = self.ty(ty);
                 let open_c = self.open_comments(close);
-                let docs = fields
+                let mut docs: Vec<_> = fields
                     .iter()
                     .map(|fi| {
                         let end = fi.value.span.end.max(fi.name.span.end);
@@ -1806,6 +1806,12 @@ impl<'a> Fmt<'a> {
                         })
                     })
                     .collect();
+                if let Some(base) = base {
+                    let start = base.span.start.saturating_sub(2);
+                    docs.push(self.element(start, base.span.end, |f| {
+                        concat(vec![text(".."), f.expr(base)])
+                    }));
+                }
                 let list = self.list(PADDED_BRACE, close, docs, open_c);
                 concat(vec![ty, text(" "), list])
             }

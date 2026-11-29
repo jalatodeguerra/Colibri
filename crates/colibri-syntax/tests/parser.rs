@@ -371,6 +371,24 @@ fn a_struct_literal_in_an_if_head_is_one_error_with_a_hint() {
 }
 
 #[test]
+fn a_struct_update_base_must_be_last_and_single() {
+    let (_, diags) = parse_dump("P { ..p, x: 1 }");
+    assert_eq!(diags.len(), 1, "{diags:#?}");
+    assert_eq!(
+        diags[0].message,
+        "`..base` must be the last item of a struct literal"
+    );
+    assert!(diags[0].hint.as_deref().unwrap().contains("..p"));
+    let (_, diags) = parse_dump("P { x: 1, ..p, ..q }");
+    assert_eq!(diags.len(), 1, "{diags:#?}");
+    assert_eq!(diags[0].message, "a struct literal takes only one `..base`");
+    // A range pattern in a `match` head is still a block, not a struct update.
+    let (out, diags) = parse_dump("match x { ..5 => 1, _ => 2 }");
+    assert!(diags.is_empty(), "{diags:#?}");
+    assert!(out.starts_with("(match x"), "{out}");
+}
+
+#[test]
 fn struct_literal_forms() {
     check(&[
         ("Vec2i { x, y }", "(struct Vec2i x y)"),
@@ -381,6 +399,13 @@ fn struct_literal_forms() {
         ),
         ("game.Thing { a: 1 }", "(struct game.Thing (a (int 1)))"),
         ("Empty {}", "(struct Empty)"),
+        ("P { x: 1, ..p }", "(struct P (x (int 1)) (.. p))"),
+        ("P { ..p }", "(struct P (.. p))"),
+        ("P { ..make(1) }", "(struct P (.. (call make (int 1))))"),
+        (
+            "if a == (P { ..p }) {}",
+            "(if (binary == a (paren (struct P (.. p)))) (block))",
+        ),
         (
             "P {\n  a: 1\n  b: 2\n}",
             "(struct P (a (int 1)) (b (int 2)))",

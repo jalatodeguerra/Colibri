@@ -477,7 +477,7 @@ pub fn dump_expr(e: &Expr) -> String {
             }
             list("dot", parts)
         }
-        ExprKind::StructLit { ty, fields } => {
+        ExprKind::StructLit { ty, fields, base } => {
             let mut parts = vec![ty_str(ty)];
             parts.extend(fields.iter().map(|f| {
                 if f.shorthand {
@@ -486,6 +486,9 @@ pub fn dump_expr(e: &Expr) -> String {
                     format!("({} {})", f.name.name, dump_expr(&f.value))
                 }
             }));
+            if let Some(base) = base {
+                parts.push(format!("(.. {})", dump_expr(base)));
+            }
             list("struct", parts)
         }
         ExprKind::Unary { op, expr } => {

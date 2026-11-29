@@ -453,6 +453,41 @@ Item { name: "pen", qty: 10 }
 false
 ```
 
+### Changing a few fields: `..base`
+
+`Item { qty: 10, ..a }` builds a new struct from the fields it names, and takes every other field
+from `a`, which must be an `Item` too. `a` is not changed. The values of the named fields are
+evaluated first, in the order they are written, then `a`. The copy is the shallow copy of
+assignment: a field that holds a list, a map, a set or an object is shared with `a`, not copied,
+so use `.clone()` on it (`tags: a.tags.clone()`) to get one of its own. `..base` comes last, and
+only once. It works on structs; a class is an object with an identity, and is built with all its
+fields.
+
+```colibri
+struct Item {
+    name: str
+    qty: int = 1
+    tags: List[str] = []
+}
+
+fn main() {
+    let a = Item { name: "pen", tags: ["blue"] }
+    let b = Item { qty: 10, ..a }
+    let c = Item { qty: 3, tags: a.tags.clone(), ..a }
+    b.tags.push("shared")
+    c.tags.push("own")
+    print(a)
+    print(b)
+    print(c)
+}
+```
+
+```output
+Item { name: "pen", qty: 1, tags: ["blue", "shared"] }
+Item { name: "pen", qty: 10, tags: ["blue", "shared"] }
+Item { name: "pen", qty: 3, tags: ["blue", "own"] }
+```
+
 ## Classes and weak references
 
 A class is a heap object with identity. It is shared when assigned, reference counted, and freed
@@ -1281,7 +1316,9 @@ holds at most `n` (at least 1), and a `send` that finds it full waits until a `r
 | Call | What it does |
 |------|--------------|
 | `ch.send(v)` | copy `v` into the channel; waits while a bounded channel is full; a panic if the channel is closed |
+| `ch.try_send(v) -> Result[()]` | copy `v` in if that needs no waiting; an `err` when the channel is full or closed (it never waits) |
 | `ch.recv() -> T?` | the next value, waiting for one; `none` once the channel is closed and empty |
+| `task.select(chans, timeout: s)` | the first of several channels that has a value, see [below](#waiting-on-several-channels) |
 | `ch.try_recv() -> T?` | the next value if there is one, `none` otherwise (it never waits) |
 | `ch.close()` | no more values will be sent; what is queued can still be received; closing twice is fine |
 | `for x in ch` | receives until the channel is closed and empty |
@@ -1343,6 +1380,89 @@ coroutine that is cancelled while it waits does not take a value with it. Things
 - A value that does not fit in the memory limit when it is copied into the channel, or rebuilt out
   of it, is that limit failing, as for a task. The receive that fails has taken the value out of
   the channel, so the value is lost with the receiver that could not hold it.
+
+### Waiting on several channels
+
+`task.select(channels)` waits until one channel of a list has something to receive, and receives
+it. It gives `some((index, value))`: the position of the channel in the list, and what `recv`
+would have given (`none` when that channel is closed and empty, which counts as ready). The
+channels carry one type. When several are ready at once, the first in the list wins, so the order
+of the list is a priority.
+
+`timeout: seconds` ends the wait: the result is `none` if no channel has anything by then.
+`timeout: 0` never waits, so it is the "default" case of a polling loop. Without a timeout, a
+select on channels that never get anything waits for ever, like `recv`. It works anywhere `recv`
+does: a coroutine parks and the others run, the main fiber runs the event loop, a thread task
+waits on its thread. A select that is over leaves nothing behind in the channels: what is sent
+later stays in the channel for the next `recv` or `select`. Inside `Mutex.with` it panics, like
+`recv`, unless it is `timeout: 0`.
+
+```colibri
+fn main() {
+    let orders = Channel[str]()
+    let refunds = Channel[str]()
+    orders.send("order 1")
+    refunds.send("refund 1")
+    orders.send("order 2")
+    let queues = [orders, refunds]
+    let mut ready = true
+    while ready {
+        match task.select(queues, timeout: 0) {
+            some((i, some(msg))) => print("queue {i}: {msg}")
+            _                    => ready = false
+        }
+    }
+    // Nothing is left: this waits a tenth of a second and gives up.
+    print(task.select(queues, timeout: 0.1))
+}
+```
+
+```output
+queue 0: order 1
+queue 0: order 2
+queue 1: refund 1
+none
+```
+
+To read from channels until all of them are closed, take a closed one out of the list when its
+index comes back with `none`:
+
+```colibri
+fn work(ch: Channel[int], n: int) {
+    for i in 1..=3 {
+        wait(0.01)
+        ch.send(n * 10 + i)
+    }
+    ch.close()
+}
+
+fn main() {
+    let a = Channel[int]()
+    let b = Channel[int]()
+    go work(a, 1)
+    go work(b, 2)
+    let open = [a, b]
+    let got: List[int] = []
+    while open.len() > 0 {
+        match task.select(open, timeout: 5.0) {
+            some((_, some(v))) => got.push(v)
+            some((i, none)) => {
+                open.remove(i)
+            }
+            none => break
+        }
+    }
+    got.sort()
+    print(got)
+}
+```
+
+```output
+[11, 12, 13, 21, 22, 23]
+```
+
+A select takes channels of one type. To wait for work and for a quit signal in one select, send
+both down one channel: an `enum` with a `Job(n)` and a `Quit` variant says which it is.
 
 ## Shared
 
@@ -1461,8 +1581,8 @@ Things to know:
 - **The callback may not wait, and may not call what could.** `wait`, `join` of any task, `recv` of
   any channel (and `for x in ch`), and `send` on a channel that has a capacity panic inside a
   `with`. They panic whether or not they would have had to wait at that moment, so a program does
-  not pass on one run and fail on another. `done`, `try_join`, `try_recv` and `send` on a channel
-  without a capacity do not wait, and work. A lock is never held while a thread waits for anything.
+  not pass on one run and fail on another. `done`, `try_join`, `try_recv`, `try_send`,
+  `task.select(..., timeout: 0)` and `send` on a channel without a capacity do not wait, and work. A lock is never held while a thread waits for anything.
   Joining a coroutine (`join`, `join_result`, `join_all`) panics the same way, even for one that has
   ended. (`go` is fine: the new coroutine runs on a fiber of its own and may pause on a `wait`, a
   `recv` or a `send`, which holds nothing, and the `with` goes on.)

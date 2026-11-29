@@ -8,7 +8,7 @@ use crate::body::FnCtx;
 use crate::call::Bound;
 use crate::checker::{Checker, ParamInfo};
 use crate::deprecated::DeprKey;
-use crate::hir::{self, Expr, FieldDef, FieldIdx, TypeDef, TypeDefKind, ValueProj};
+use crate::hir::{self, Expr, FieldDef, FieldIdx, Stmt, StmtKind, TypeDef, TypeDefKind, ValueProj};
 use crate::infer::VarKind;
 use crate::modules::BASE;
 use crate::types::{Ty, TypeId};
@@ -698,11 +698,12 @@ impl FnCtx<'_, '_> {
     // ---- struct literals ----
 
     /// `Player { name: "Ana", hp }`: fields may come in any order, omitted ones take their
-    /// declared default.
+    /// declared default. `Player { hp: 3, ..p }` takes the omitted ones from `p` instead.
     pub fn check_struct_lit(
         &mut self,
         ty_expr: &ast::TypeExpr,
         fields: &[ast::FieldInit],
+        base: Option<&ast::Expr>,
         expected: Option<&Ty>,
         span: Span,
     ) -> Expr {
@@ -716,6 +717,9 @@ impl FnCtx<'_, '_> {
         let loose = |this: &mut Self| {
             for f in fields {
                 this.check_expr(&f.value, None);
+            }
+            if let Some(b) = base {
+                this.check_expr(b, None);
             }
         };
         let (id, targs) = match &ty {
@@ -815,6 +819,18 @@ impl FnCtx<'_, '_> {
                 ..f.clone()
             })
             .collect();
+        if is_class && base.is_some() {
+            loose(self);
+            self.ck.report(
+                Diagnostic::error(
+                    format!("`..` cannot copy the fields of the class `{tname}`"),
+                    base.map_or(span, |b| b.span),
+                )
+                .with_label(ty_expr.span, format!("`{tname}` is a class: an object has an identity, so there is no copy to update"))
+                .with_hint("build the object with all its fields, or add a method that makes the changed copy"),
+            );
+            return self.error_expr(span);
+        }
         let defaults = self.ck.type_extra[id.0 as usize].defaults.clone();
         let owner_mod = self.ck.type_extra[id.0 as usize].module.unwrap_or(BASE);
         let mut given: Vec<Option<Bound>> = decls.iter().map(|_| None).collect();
@@ -870,6 +886,33 @@ impl FnCtx<'_, '_> {
                     source: Some(source),
                 });
             }
+        }
+        if let Some(base_ast) = base {
+            let result = Ty::Adt(id, targs.clone());
+            let value = self.check_expr(base_ast, Some(&result));
+            let same = matches!(self.infer.shallow(&value.ty), Ty::Error)
+                || self.infer.unify(&value.ty, &result).is_ok();
+            if !same {
+                let found = self.show(&value.ty);
+                let wanted = self.show(&result);
+                self.ck.report(
+                    Diagnostic::error(
+                        format!("`..` needs a `{wanted}` to copy the other fields from, found `{found}`"),
+                        base_ast.span,
+                    )
+                    .with_label(ty_expr.span, format!("this literal builds a `{wanted}`"))
+                    .with_hint(format!(
+                        "only a value of the same struct type can follow `..`; to take one field of another value write `{}: other.{}`",
+                        decls.first().map_or("field", |f| f.name.as_str()),
+                        decls.first().map_or("field", |f| f.name.as_str()),
+                    )),
+                );
+                return self.mk(hir::ExprKind::Error, result, span);
+            }
+            if !ok {
+                return self.mk(hir::ExprKind::Error, result, span);
+            }
+            return self.struct_update(id, result, &decls, given, value, span);
         }
         let mut bound = Vec::new();
         let mut missing: Vec<&FieldDef> = Vec::new();
@@ -947,6 +990,88 @@ impl FnCtx<'_, '_> {
             }
         };
         let literal = self.mk(kind, result, span);
+        self.wrap_hoisted(literal, lets, temps, span)
+    }
+}
+
+impl FnCtx<'_, '_> {
+    /// The struct literal `T { a: x, ..base }`: the given fields, and every other field read
+    /// from a temporary that holds `base`. The explicit values that can have an effect are
+    /// evaluated first, in source order, then `base`, then the new value is built, so the order
+    /// is the order of the text. Each field read from the temporary is an ordinary field read
+    /// (a part that is a reference gets its count raised), and the temporary lets go of the
+    /// whole copy of `base` at the end of the block.
+    fn struct_update(
+        &mut self,
+        id: TypeId,
+        result: Ty,
+        decls: &[FieldDef],
+        mut given: Vec<Option<Bound>>,
+        base: Expr,
+        span: Span,
+    ) -> Expr {
+        let mut lets = Vec::new();
+        let mut temps = Vec::new();
+        let mut explicit: Vec<usize> = (0..given.len()).filter(|&i| given[i].is_some()).collect();
+        explicit.sort_by_key(|&i| given[i].as_ref().and_then(|b| b.source));
+        for i in explicit {
+            let Some(b) = given[i].take() else { continue };
+            if matches!(b.expr.kind, hir::ExprKind::Lit(_)) {
+                given[i] = Some(b);
+                continue;
+            }
+            let (ty, espan) = (b.expr.ty.clone(), b.expr.span);
+            let local = self.declare_temp(ty.clone(), espan);
+            temps.push(local);
+            lets.push(Stmt {
+                span: espan,
+                kind: StmtKind::Let {
+                    local,
+                    init: b.expr,
+                },
+            });
+            let place = self.local_place(local, "<field>");
+            let read = self.mk(hir::ExprKind::Read(Box::new(place)), ty, espan);
+            given[i] = Some(Bound {
+                expr: read,
+                source: b.source,
+            });
+        }
+        let base_local = self.declare_temp(result.clone(), base.span);
+        temps.push(base_local);
+        lets.push(Stmt {
+            span: base.span,
+            kind: StmtKind::Let {
+                local: base_local,
+                init: base,
+            },
+        });
+        let mut values = Vec::new();
+        for (i, slot) in given.into_iter().enumerate() {
+            match slot {
+                Some(b) => values.push(b.expr),
+                None => {
+                    let place = self.local_place(base_local, "<base>");
+                    let whole = self.mk(hir::ExprKind::Read(Box::new(place)), result.clone(), span);
+                    let name = decls[i].name.clone();
+                    values.push(self.project(
+                        whole,
+                        ValueProj::Field(FieldIdx(i as u32)),
+                        decls[i].ty.clone(),
+                        &name,
+                        span,
+                    ));
+                }
+            }
+        }
+        let literal = self.mk(
+            hir::ExprKind::Struct {
+                ty: id,
+                fields: values,
+            },
+            result,
+            span,
+        );
         self.wrap_hoisted(literal, lets, temps, span)
     }
 }

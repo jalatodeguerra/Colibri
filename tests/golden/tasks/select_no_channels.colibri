@@ -1,0 +1,11 @@
+// With no channels there is nothing to wait for. `timeout: 0` says so at once. Without a
+// timeout the wait could never end, and is a panic. (With a timeout it is a plain wait, which
+// needs a clock that moves: see `tests/select_clock.rs`.)
+fn main() {
+    let none_at_all: List[Channel[int]] = []
+    print("{task.select(none_at_all, timeout: 0)}")
+    print("{task.select(none_at_all)}")
+}
+
+// expect: none
+// panic: `task.select` on no channels without a timeout would wait forever

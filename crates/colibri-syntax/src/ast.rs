@@ -522,9 +522,12 @@ pub enum ExprKind {
         name: Ident,
         args: Option<Vec<Arg>>,
     },
+    /// `Point { x: 1, y }`, with `..base` last when the other fields come from a value of the
+    /// same struct type (`Point { x: 1, ..p }`).
     StructLit {
         ty: TypeExpr,
         fields: Vec<FieldInit>,
+        base: Option<Box<Expr>>,
     },
     Unary {
         op: UnOp,

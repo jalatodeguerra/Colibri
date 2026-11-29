@@ -1,0 +1,34 @@
+// Copying a field that holds a reference (an object, a list) raises its count: the object lives as
+// long as any copy holds it, and is dropped exactly once.
+class Res { name: str }
+
+impl Drop for Res {
+    fn drop(self) {
+        print("drop {self.name}")
+    }
+}
+
+struct Pair { res: Res, items: List[int], n: int }
+
+fn main() {
+    let a = Pair { res: Res { name: "r" }, items: [1], n: 1 }
+    {
+        let b = Pair { n: 2, ..a }
+        b.items.push(2)
+        print("b has {b.res.name} {b.n}")
+    }
+    print("b is gone, a still has {a.res.name}")
+    // A list is a reference: both structs see the same one.
+    print("{a.items}")
+    let c = Pair { res: Res { name: "new" }, ..a }
+    print("c replaced the object, a keeps {a.res.name}")
+    print("{c.n}")
+}
+
+// expect: b has r 2
+// expect: b is gone, a still has r
+// expect: [1, 2]
+// expect: c replaced the object, a keeps r
+// expect: 1
+// expect: drop new
+// expect: drop r

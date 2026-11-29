@@ -383,11 +383,14 @@ impl FnCtx<'_, '_> {
         if name.name == "run" {
             return self.check_task_run(args, span);
         }
+        if name.name == "select" {
+            return self.check_task_select(args, span);
+        }
         if name.name != "tick" {
             self.check_args_loosely(args);
             self.ck.report(
                 Diagnostic::error(format!("`task` has no function `{}`", name.name), name.span)
-                    .with_hint("`task.tick(dt)` resumes the coroutines and `task.run(f)` starts a thread task; they are the only two"),
+                    .with_hint("`task.tick(dt)` resumes the coroutines, `task.run(f)` starts a thread task and `task.select(channels)` waits on several channels; they are the only three"),
             );
             return self.error_expr(span);
         }
@@ -426,6 +429,71 @@ impl FnCtx<'_, '_> {
                 args: vec![Arg::Value(arg)],
             })),
             Ty::Unit,
+            span,
+        )
+    }
+
+    /// `task.select(chans, timeout: seconds)` (`chans:` may be named; the timeout may also be the
+    /// second positional argument): waits until one of the channels of the list has
+    /// a value or is closed and empty, and gives `some((index, value))` for the first one that
+    /// does (`value` is `none` for a closed channel). Without a timeout it waits for ever; with
+    /// one, it gives `none` when the time is up, and `timeout: 0` never waits (a `default` arm).
+    fn check_task_select(&mut self, args: &[ast::Arg], span: Span) -> Expr {
+        let mut list_arg = None;
+        let mut timeout_arg = None;
+        let mut bad = false;
+        for (i, a) in args.iter().enumerate() {
+            match &a.name {
+                None if i == 0 => list_arg = Some(a),
+                Some(n) if n.name == "chans" && i == 0 => list_arg = Some(a),
+                None if i == 1 && timeout_arg.is_none() => timeout_arg = Some(a),
+                Some(n) if n.name == "timeout" && timeout_arg.is_none() => timeout_arg = Some(a),
+                _ => bad = true,
+            }
+        }
+        let (false, Some(list_arg)) = (bad, list_arg) else {
+            self.check_args_loosely(args);
+            self.ck.report(
+                Diagnostic::error(
+                    "`task.select` takes a list of channels and, optionally, `timeout:` in seconds",
+                    span,
+                )
+                .with_hint("write `task.select([a, b])` or `task.select([a, b], timeout: 0.5)`"),
+            );
+            return self.error_expr(span);
+        };
+        let elem = self.infer.fresh(crate::infer::VarKind::General);
+        let chan = Ty::Adt(crate::types::CHANNEL_TYPE, vec![elem.clone()]);
+        let list_ty = Ty::List(Box::new(chan));
+        let list = self.check_expr(&list_arg.value, Some(&list_ty));
+        let reason = Some((
+            list_arg.value.span,
+            "`task.select` takes a list of channels that carry the same type".to_string(),
+        ));
+        let mut ok = self.expect(&list, &list_ty, reason);
+        let timeout = match timeout_arg {
+            Some(a) => {
+                let t = self.check_expr(&a.value, Some(&Ty::Float));
+                ok &= self.expect(&t, &Ty::Float, None);
+                t
+            }
+            None => self.mk(
+                hir::ExprKind::Lit(hir::Lit::Float(f64::INFINITY)),
+                Ty::Float,
+                span,
+            ),
+        };
+        if !ok {
+            return self.error_expr(span);
+        }
+        let item = Ty::Tuple(vec![Ty::INT, Ty::Option(Box::new(elem))]);
+        self.mk(
+            hir::ExprKind::Call(Box::new(hir::Call {
+                callee: Callee::builtin(hir::Builtin::ChannelSelect),
+                type_args: Vec::new(),
+                args: vec![Arg::Value(list), Arg::Value(timeout)],
+            })),
+            Ty::Option(Box::new(item)),
             span,
         )
     }

@@ -1328,7 +1328,7 @@ impl<'a> Walker<'a> {
                     self.walk_args(args, Some(Target::External(String::new())));
                 }
             }
-            ExprKind::StructLit { ty, fields } => {
+            ExprKind::StructLit { ty, fields, base } => {
                 self.walk_type(ty);
                 let t = self.type_of_expr(ty);
                 for f in fields {
@@ -1347,6 +1347,9 @@ impl<'a> Walker<'a> {
                     if f.shorthand {
                         self.mark_shorthand(f.name.span, from);
                     }
+                }
+                if let Some(base) = base {
+                    self.walk_expr(base);
                 }
             }
             ExprKind::Binary { lhs, rhs, .. } | ExprKind::Or { lhs, rhs } => {

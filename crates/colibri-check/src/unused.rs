@@ -257,9 +257,12 @@ impl Mentions {
                     self.args(a);
                 }
             }
-            ExprKind::StructLit { ty, fields } => {
+            ExprKind::StructLit { ty, fields, base } => {
                 self.ty(ty);
                 fields.iter().for_each(|f| self.expr(&f.value));
+                if let Some(base) = base {
+                    self.expr(base);
+                }
             }
             ExprKind::Binary { lhs, rhs, .. } | ExprKind::Or { lhs, rhs } => {
                 self.expr(lhs);

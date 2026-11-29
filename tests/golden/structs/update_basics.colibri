@@ -1,0 +1,48 @@
+// `Point { x: 10, ..p }` takes the fields it does not name from `p`. `p` is not changed, and the
+// result is a new value (a struct has value semantics).
+struct Point { x: int, y: int, label: str = "p" }
+struct Wrap[T] { v: T, k: int }
+struct Line { a: Point, b: Point }
+
+fn main() {
+    let p = Point { x: 1, y: 2, label: "origin" }
+    let q = Point { x: 10, ..p }
+    print("{q.x} {q.y} {q.label}")
+    print("{p.x} {p.y} {p.label}")
+
+    // The defaults of the declaration are not used: the fields come from the base.
+    let r = Point { y: 5, ..Point { x: 7, y: 0, label: "other" } }
+    print("{r.x} {r.y} {r.label}")
+
+    // Nested updates, and a generic struct.
+    let l = Line { a: p, b: q }
+    let m = Line { a: Point { y: 99, ..l.a }, ..l }
+    print("{m.a.x} {m.a.y} {m.b.x}")
+    let w = Wrap { v: "s", k: 2 }
+    let w2 = Wrap { k: 5, ..w }
+    print("{w2.v} {w2.k} {w.k}")
+
+    // Every field given: the base adds nothing.
+    let all = Point { x: 0, y: 0, label: "z", ..p }
+    print("{all.label}")
+
+    // The copy is independent: changing it leaves the original alone.
+    let mut c = Point { ..p }
+    c.x = 100
+    print("{c.x} {p.x}")
+    // An update is an ordinary expression: an argument, a return value, a field.
+    print(shifted(p).x)
+}
+
+fn shifted(p: Point) -> Point {
+    return Point { x: p.x + 1, ..p }
+}
+
+// expect: 10 2 origin
+// expect: 1 2 origin
+// expect: 7 5 other
+// expect: 1 99 10
+// expect: s 5 2
+// expect: z
+// expect: 100 1
+// expect: 2

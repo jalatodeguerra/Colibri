@@ -347,6 +347,26 @@ fn struct_literals_hold_one_value_per_field_with_defaults_filled() {
 }
 
 #[test]
+fn a_struct_update_reads_the_other_fields_from_one_temporary() {
+    let p = program("struct P { a: int, b: str, c: int }\nfn f(p: P) -> P => P { a: 1, ..p }\n");
+    let f = body_of(&p, "f");
+    // The base is evaluated into a temporary once, and the literal reads `b` and `c` from it.
+    let ExprKind::Block(b) = &tail(&f).kind else {
+        panic!("expected a block, got {:?}", tail(&f));
+    };
+    assert_eq!(b.locals.len(), 1, "one temporary for the base");
+    assert_eq!(b.stmts.len(), 1);
+    let Some(t) = &b.tail else { panic!("no tail") };
+    let ExprKind::Struct { fields, .. } = &t.kind else {
+        panic!("expected a struct literal, got {t:?}");
+    };
+    assert_eq!(fields.len(), 3);
+    assert!(matches!(&fields[0].kind, ExprKind::Lit(Lit::Int(1))));
+    assert!(matches!(&fields[1].kind, ExprKind::Read(_)));
+    assert!(matches!(&fields[2].kind, ExprKind::Read(_)));
+}
+
+#[test]
 fn match_stays_a_match_with_typed_patterns_and_bound_locals() {
     let p = program(
         "enum E { A(int), B }\nfn f(e: E) -> int => match e { A(n) if n > 0 => n, A(_) => 0, B => -1 }\n",

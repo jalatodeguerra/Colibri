@@ -1006,6 +1006,8 @@ pub enum ChanKind {
     SendClone,
     /// `ch.recv()`.
     Recv,
+    /// `task.select(channels, timeout)`: the window holds the list and the timeout.
+    Select,
 }
 
 /// What a [`Op::Join`] waits for.
