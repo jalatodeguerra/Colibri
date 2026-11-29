@@ -402,12 +402,14 @@ fn a_cancel_hook_has_run_when_cancel_returns() {
     let out = colibri::SharedBuffer::new();
     let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
     let hooked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let h = hooked.clone();
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (h, s) = (hooked.clone(), started.clone());
     vm.register_fn("hang", move |cx: &mut colibri::Ctx| {
-        let h = h.clone();
+        let (h, s) = (h.clone(), s.clone());
         cx.run_async_cancellable(move |token| {
             let h = h.clone();
             token.on_cancel(move || h.store(true, Ordering::SeqCst));
+            s.store(true, Ordering::SeqCst);
             let start = std::time::Instant::now();
             while !token.is_cancelled() && start.elapsed() < Duration::from_secs(30) {
                 std::thread::sleep(Duration::from_millis(1));
@@ -418,6 +420,10 @@ fn a_cancel_hook_has_run_when_cancel_returns() {
     let h = hooked.clone();
     vm.register_fn("hooked", move || h.load(Ordering::SeqCst))
         .unwrap();
+    // A queued operation that is cancelled never runs, so the cancel waits for the start.
+    let s = started.clone();
+    vm.register_fn("started", move || s.load(Ordering::SeqCst))
+        .unwrap();
     vm.load_source(
         "a.colibri",
         r#"
@@ -426,7 +432,9 @@ hang()
 }
 fn main() {
 let c = go waiter()
-wait(0.1)
+while !started() {
+wait(0.001)
+}
 c.cancel()
 print("hook ran: {hooked()}")
 }
@@ -457,9 +465,12 @@ fn dropping_the_vm_cancels_running_operations() {
         })
     })
     .unwrap();
+    let s = started.clone();
+    vm.register_fn("started", move || s.load(Ordering::SeqCst))
+        .unwrap();
     vm.load_source(
         "a.colibri",
-        "fn waiter() { hang() }\nfn main() {\n    go waiter()\n    wait(0.1)\n}\n",
+        "fn waiter() { hang() }\nfn main() {\n    go waiter()\n    while !started() {\n        wait(0.001)\n    }\n}\n",
     )
     .unwrap();
     vm.run_main().unwrap();
