@@ -10,12 +10,15 @@
 //!
 //! What happens to a signal is decided by [`Policy`], which has no operating system in it:
 //!
-//! - the first signal is delivered;
-//! - another signal within [`COALESCE`] of it is the same Ctrl-C arriving twice (the terminal and
-//!   a supervisor both pass it on, a process group is signalled, `kill` of a pair of processes)
-//!   and is dropped;
-//! - a signal after that, while the program is still running, is the user insisting: the process
-//!   ends at once with exit code 130, without running `defer`s;
+//! - a signal is delivered to every channel held;
+//! - another signal within [`COALESCE`] of the last one delivered is taken for the same Ctrl-C
+//!   arriving twice (a cgroup kill, a process group) and is dropped;
+//! - a later signal while a channel still holds one the program has not taken is the user
+//!   insisting on a program that does not listen: the process ends at once, with exit code 130
+//!   for `SIGINT` and 143 for `SIGTERM`, without running `defer`s. When the program took the
+//!   earlier one (it is shutting down), the next signal is delivered like the first, so a
+//!   program may use Ctrl-C more than once (cancel a job, stop a loop); only a signal the
+//!   program leaves lying in its channel ends it;
 //! - when no channel is held any more (the program let go of them all), a signal does what it
 //!   would have done without a handler.
 
@@ -24,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use colibri_runtime::{SendOutcome, StrChannel, WeakStrChannel};
 
-/// A second signal this soon after the first is the first one again.
+/// A signal this soon after the last one delivered is the last one again.
 pub(crate) const COALESCE: Duration = Duration::from_millis(300);
 
 /// How many signals a channel holds that the program has not taken yet.
@@ -41,29 +44,30 @@ pub(crate) enum Verdict {
     Deliver,
     /// It is the one that was delivered, arriving again: ignore it.
     Duplicate,
-    /// End the process now with exit code 130.
+    /// End the process now (the program left the last signal untaken).
     Force,
 }
 
 /// The rule that turns a stream of signals into verdicts.
 #[derive(Debug, Default)]
 pub(crate) struct Policy {
-    first: Option<Instant>,
+    last: Option<Instant>,
 }
 
 impl Policy {
     pub(crate) const fn new() -> Policy {
-        Policy { first: None }
+        Policy { last: None }
     }
 
-    pub(crate) fn on_signal(&mut self, now: Instant) -> Verdict {
-        match self.first {
-            None => {
-                self.first = Some(now);
+    /// `unreceived`: a channel still holds a signal that the program has not taken.
+    pub(crate) fn on_signal(&mut self, now: Instant, unreceived: bool) -> Verdict {
+        match self.last {
+            Some(last) if now.saturating_duration_since(last) < COALESCE => Verdict::Duplicate,
+            Some(_) if unreceived => Verdict::Force,
+            _ => {
+                self.last = Some(now);
                 Verdict::Deliver
             }
-            Some(first) if now.saturating_duration_since(first) < COALESCE => Verdict::Duplicate,
-            Some(_) => Verdict::Force,
         }
     }
 }
@@ -73,8 +77,8 @@ impl Policy {
 pub(crate) enum Action {
     /// Nothing more: the signal went to the program, or was a duplicate.
     Handled,
-    /// End the process with exit code 130.
-    Exit,
+    /// End the process with this exit code (128 + the signal's number).
+    Exit(i32),
     /// Nobody holds a channel: let the signal do what it does without a handler.
     Default,
 }
@@ -126,13 +130,20 @@ impl Hub {
         if state.subscribers.is_empty() {
             return Action::Default;
         }
-        match state.policy.on_signal(now) {
+        let unreceived = state.subscribers.iter().any(|s| s.queued() > 0);
+        match state.policy.on_signal(now, unreceived) {
             Verdict::Duplicate => Action::Handled,
-            Verdict::Force => Action::Exit,
+            Verdict::Force => Action::Exit(if name == TERMINATE { 143 } else { 130 }),
             Verdict::Deliver => {
                 state
                     .subscribers
                     .retain(|s| s.try_send(name) != SendOutcome::Gone);
+                // The last channel went away while the signal was on its way: nobody can take
+                // it, so it is as if there had been none.
+                if state.subscribers.is_empty() {
+                    state.policy = Policy::new();
+                    return Action::Default;
+                }
                 Action::Handled
             }
         }
@@ -153,7 +164,7 @@ pub(crate) fn subscribe() -> Result<StrChannel, String> {
 fn arrived(name: &str, default: impl FnOnce()) {
     match HUB.deliver(name, Instant::now()) {
         Action::Handled => {}
-        Action::Exit => end_process(130),
+        Action::Exit(code) => end_process(code),
         Action::Default => default(),
     }
 }
@@ -241,6 +252,14 @@ mod sys {
         for signal in [libc::SIGINT, libc::SIGTERM] {
             // SAFETY: a zeroed `sigaction` is valid to fill; the handler is async-signal-safe.
             unsafe {
+                // A signal the process was started ignoring (`nohup`, a background job of a
+                // script) stays ignored: the program never asked to be woken by it.
+                let mut old: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(signal, std::ptr::null(), &mut old) == 0
+                    && old.sa_sigaction == libc::SIG_IGN
+                {
+                    continue;
+                }
                 let mut action: libc::sigaction = std::mem::zeroed();
                 action.sa_sigaction = handler as extern "C" fn(libc::c_int) as usize;
                 // Interrupted calls in other threads go on (`read` of standard input and so on).
@@ -370,22 +389,28 @@ mod tests {
     }
 
     #[test]
-    fn the_first_signal_is_delivered_and_one_right_after_it_is_the_same_ctrl_c() {
+    fn a_signal_right_after_the_last_one_is_the_same_ctrl_c() {
         let base = Instant::now();
         let mut p = Policy::new();
-        assert_eq!(p.on_signal(base), Verdict::Deliver);
-        assert_eq!(p.on_signal(at(1, base)), Verdict::Duplicate);
-        assert_eq!(p.on_signal(at(299, base)), Verdict::Duplicate);
+        assert_eq!(p.on_signal(base, false), Verdict::Deliver);
+        // even when the program has not taken the first yet
+        assert_eq!(p.on_signal(at(1, base), true), Verdict::Duplicate);
+        assert_eq!(p.on_signal(at(299, base), true), Verdict::Duplicate);
     }
 
     #[test]
-    fn a_signal_after_the_window_ends_the_process() {
+    fn a_signal_is_forced_only_when_the_last_one_still_lies_untaken() {
         let base = Instant::now();
         let mut p = Policy::new();
-        assert_eq!(p.on_signal(base), Verdict::Deliver);
-        assert_eq!(p.on_signal(at(300, base)), Verdict::Force);
-        // and it stays so: a third one is as urgent as the second
-        assert_eq!(p.on_signal(at(5000, base)), Verdict::Force);
+        assert_eq!(p.on_signal(base, false), Verdict::Deliver);
+        assert_eq!(p.on_signal(at(300, base), true), Verdict::Force);
+        // the program took it (it listens): the next one is delivered like the first, and the
+        // window counts from it
+        let mut q = Policy::new();
+        assert_eq!(q.on_signal(base, false), Verdict::Deliver);
+        assert_eq!(q.on_signal(at(500, base), false), Verdict::Deliver);
+        assert_eq!(q.on_signal(at(600, base), true), Verdict::Duplicate);
+        assert_eq!(q.on_signal(at(900, base), true), Verdict::Force);
     }
 
     #[test]
@@ -398,7 +423,10 @@ mod tests {
         let b = hub.subscribe();
         assert_eq!(hub.deliver(INTERRUPT, base), Action::Handled);
         assert_eq!(hub.deliver(TERMINATE, at(10, base)), Action::Handled);
-        assert_eq!(hub.deliver(INTERRUPT, at(500, base)), Action::Exit);
+        // nothing took the signal from the channels: the next one ends the process, with the
+        // code of its own signal
+        assert_eq!(hub.deliver(INTERRUPT, at(500, base)), Action::Exit(130));
+        assert_eq!(hub.deliver(TERMINATE, at(501, base)), Action::Exit(143));
         drop((a, b));
         // the program let go of every channel: the default again, even after a first signal
         assert_eq!(hub.deliver(INTERRUPT, at(900, base)), Action::Default);

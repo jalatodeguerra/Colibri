@@ -42,14 +42,29 @@ impl Drop for Program {
 }
 
 fn start(name: &str, source: &str) -> Program {
+    start_with(name, source, false)
+}
+
+/// `ignoring_int`: the process starts with `SIGINT` ignored, as under `nohup`.
+fn start_with(name: &str, source: &str, ignoring_int: bool) -> Program {
     let dir = std::env::temp_dir().join(format!("colibri-signals-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let dir = TempDir(dir);
     let script = dir.0.join("main.colibri");
     std::fs::write(&script, source).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_colibri"))
-        .arg("run")
+    let mut command = if ignoring_int {
+        // The shell ignores the signal and becomes `colibri`, which inherits that.
+        let mut c = Command::new("sh");
+        c.args(["-c", "trap '' INT; exec \"$0\" run \"$1\""])
+            .arg(env!("CARGO_BIN_EXE_colibri"));
+        c
+    } else {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_colibri"));
+        c.arg("run");
+        c
+    };
+    let mut child = command
         .arg(&script)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -183,8 +198,8 @@ fn sigterm_reaches_the_program_which_cleans_up_and_ends_normally() {
     delivered(libc::SIGTERM, "terminate");
 }
 
-/// A program that takes its first signal through `task.select`, then takes its time to shut
-/// down (longer than the moment in which a second signal is the same Ctrl-C), and says so.
+/// A program that takes its first signal through `task.select`, then shuts down slowly and
+/// does not listen again.
 const SHUTS_DOWN_SLOWLY: &str = r#"import os
 
 fn main() {
@@ -198,27 +213,212 @@ fn main() {
     }
     wait(0.8)
     print("shutting down")
+    wait(0.8)
+    print("still shutting down")
     wait(60.0)
     print("not reached")
 }
 "#;
 
-#[test]
-fn a_second_signal_during_a_slow_shutdown_ends_the_process_with_130() {
-    let mut p = start("second", SHUTS_DOWN_SLOWLY);
+/// The first signal is taken, the second one (later than the moment in which two are one
+/// Ctrl-C) is delivered like the first and the program does not take it, the third ends the
+/// process with 128 plus its number and runs no `defer`.
+fn third_signal_ends(third: i32, code: i32) {
+    let mut p = start(&format!("third-{third}"), SHUTS_DOWN_SLOWLY);
     p.wait_for_line("ready");
     p.send(libc::SIGINT);
     p.wait_for_line("shutting down");
     p.send(libc::SIGINT);
+    p.wait_for_line("still shutting down");
+    p.send(third);
     let (lines, status, stderr) = p.end();
-    // `task.select` served the channel that is second in the list, and the process ended at
-    // the second signal without running the `defer`.
+    // `task.select` served the channel that is second in the list.
     assert_eq!(
         lines,
-        ["ready", "selected 1", "shutting down"],
+        [
+            "ready",
+            "selected 1",
+            "shutting down",
+            "still shutting down"
+        ],
         "stderr: {stderr}"
     );
+    assert_eq!(status.code(), Some(code), "stderr: {stderr}");
+}
+
+#[test]
+fn a_signal_the_program_leaves_in_its_channel_is_followed_by_an_exit_of_130_for_sigint() {
+    third_signal_ends(libc::SIGINT, 130);
+}
+
+#[test]
+fn a_signal_the_program_leaves_in_its_channel_is_followed_by_an_exit_of_143_for_sigterm() {
+    third_signal_ends(libc::SIGTERM, 143);
+}
+
+#[test]
+fn a_program_that_does_not_listen_is_ended_by_the_second_signal() {
+    // The channel is held and never read: the first signal lies in it.
+    let mut p = start(
+        "deaf",
+        r#"import os
+
+fn main() {
+    let signals = os.interrupted()
+    defer print("deferred")
+    print("ready")
+    wait(1.0)
+    print("late")
+    wait(60.0)
+    print("not reached {signals.try_recv()}")
+}
+"#,
+    );
+    p.wait_for_line("ready");
+    p.send(libc::SIGINT);
+    p.wait_for_line("late");
+    p.send(libc::SIGINT);
+    let (lines, status, stderr) = p.end();
+    assert_eq!(lines, ["ready", "late"], "stderr: {stderr}");
     assert_eq!(status.code(), Some(130), "stderr: {stderr}");
+}
+
+#[test]
+fn a_program_that_listens_takes_one_signal_after_another() {
+    let mut p = start(
+        "twice",
+        r#"import os
+
+fn main() {
+    let signals = os.interrupted()
+    print("ready")
+    for _ in 0..2 {
+        if let some(name) = signals.recv() {
+            print("got {name}")
+        }
+        wait(0.5)
+        print("next")
+    }
+}
+"#,
+    );
+    p.wait_for_line("ready");
+    p.send(libc::SIGINT);
+    p.wait_for_line("next");
+    p.send(libc::SIGTERM);
+    let (lines, status, stderr) = p.end();
+    assert_eq!(
+        lines,
+        ["ready", "got interrupt", "next", "got terminate", "next"],
+        "stderr: {stderr}"
+    );
+    assert_eq!(status.code(), Some(0), "stderr: {stderr}");
+}
+
+#[test]
+fn a_signal_that_was_ignored_at_start_stays_ignored() {
+    let mut p = start_with(
+        "ignored",
+        r#"import os
+
+fn main() {
+    let signals = os.interrupted()
+    print("ready")
+    // Time for the test's `SIGINT`: were it delivered, it would lie in the channel by now.
+    wait(1.0)
+    print("listening")
+    if let some(name) = signals.recv() {
+        print("got {name}")
+    }
+}
+"#,
+        true,
+    );
+    p.wait_for_line("ready");
+    p.send(libc::SIGINT);
+    p.wait_for_line("listening");
+    p.send(libc::SIGTERM);
+    let (lines, status, stderr) = p.end();
+    assert_eq!(
+        lines,
+        ["ready", "listening", "got terminate"],
+        "stderr: {stderr}"
+    );
+    assert_eq!(status.code(), Some(0), "stderr: {stderr}");
+}
+
+#[test]
+fn a_main_that_joins_a_coroutine_waiting_for_a_signal_waits_for_it() {
+    let mut p = start(
+        "join",
+        r#"import os
+
+fn main() {
+    let signals = os.interrupted()
+    let h = go fn() {
+        let _ = signals.recv()
+        print("got it")
+    }()
+    print("ready")
+    h.join()
+    print("joined")
+}
+"#,
+    );
+    p.wait_for_line("ready");
+    p.send(libc::SIGTERM);
+    let (lines, status, stderr) = p.end();
+    assert_eq!(lines, ["ready", "got it", "joined"], "stderr: {stderr}");
+    assert_eq!(status.code(), Some(0), "stderr: {stderr}");
+}
+
+#[test]
+fn a_coroutine_that_selects_only_on_signal_channels_does_not_keep_the_program_alive() {
+    let p = start(
+        "select-only",
+        r#"import os
+
+fn main() {
+    go fn() {
+        defer print("coroutine cancelled")
+        let a = os.interrupted()
+        let b = os.interrupted()
+        let _ = task.select([a, b])
+        print("never")
+    }()
+    print("main ends")
+}
+"#,
+    );
+    let (lines, status, stderr) = p.end();
+    assert_eq!(
+        lines,
+        ["main ends", "coroutine cancelled"],
+        "stderr: {stderr}"
+    );
+    assert_eq!(status.code(), Some(0), "stderr: {stderr}");
+}
+
+#[test]
+fn a_closed_channel_is_no_channel_and_the_signal_ends_the_process_as_before() {
+    use std::os::unix::process::ExitStatusExt;
+    let mut p = start(
+        "closed",
+        r#"import os
+
+fn main() {
+    let signals = os.interrupted()
+    signals.close()
+    print("ready")
+    wait(60.0)
+}
+"#,
+    );
+    p.wait_for_line("ready");
+    p.send(libc::SIGTERM);
+    let (lines, status, _) = p.end();
+    assert_eq!(lines, ["ready"]);
+    assert_eq!(status.signal(), Some(libc::SIGTERM));
 }
 
 #[test]

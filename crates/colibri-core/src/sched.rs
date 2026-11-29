@@ -623,6 +623,15 @@ impl Scheduler {
     /// only), else the time to the earliest timed wake.
     #[inline]
     pub fn next_wake(&mut self, poll: f64) -> Option<f64> {
+        self.next_wake_with(poll, false)
+    }
+
+    /// [`Scheduler::next_wake`], where `blocked` says the main fiber is blocked in a wait of its
+    /// own (`join` of a coroutine, a group, a wait for a time): then a coroutine that waits for a
+    /// channel of the host is live work, since the host may still end the wait, and only a wait
+    /// that nothing can end is "would wait forever". After `main` returns (`blocked` false) such a
+    /// coroutine keeps nothing alive.
+    pub fn next_wake_with(&mut self, poll: f64, blocked: bool) -> Option<f64> {
         let mut best: Option<f64> = None;
         let mut real_now: Option<f64> = None;
         let time = self.time;
@@ -634,7 +643,8 @@ impl Scheduler {
             if e.state == State::Finished || e.id < self.floor {
                 continue;
             }
-            if e.state == State::Suspended
+            if !blocked
+                && e.state == State::Suspended
                 && let Wake::External(op) = e.wake
                 && self.waits_in_background(e.id, op)
             {

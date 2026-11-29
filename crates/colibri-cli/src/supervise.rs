@@ -7,8 +7,8 @@
 //! goes on, until the next edit.
 //!
 //! Ending: the runner's exit code is ours, unchanged (a signal is `128 + n` on Unix). Ctrl-C
-//! reaches both of us, so the runner ends and so do we. A `SIGINT` or `SIGTERM` sent to this
-//! process alone is passed on to the runner (the runner may handle it with `os.interrupted()`
+//! reaches both of us, so the runner ends and so do we (it is not passed on a second time). A
+//! `SIGINT` or `SIGTERM` that another process sent to this one alone (`kill`) is passed on to the runner (the runner may handle it with `os.interrupted()`
 //! and shut down cleanly), and this process ends with the runner. If this process dies in some other way, the
 //! runner must not live on: on Unix it holds the read end of a pipe whose write end only this
 //! process has, and ends when it sees the end of the file ([`die_with_parent`]); on Windows the
@@ -22,13 +22,6 @@ use colibri_runtime::ProjectBinding;
 
 use crate::bindings::build::{self, Env, Options};
 use crate::delegate::GUARD;
-
-/// `SIGINT`, the signal passed on when cargo was stopped by one (no number on Windows, where
-/// nothing is passed on).
-#[cfg(unix)]
-const SIGINT: i32 = libc::SIGINT;
-#[cfg(windows)]
-const SIGINT: i32 = 2;
 
 /// What the supervisor needs to build the runner again.
 pub struct Project {
@@ -164,8 +157,12 @@ pub fn supervise(mut project: Project, runner: PathBuf) -> ExitCode {
 fn ended_meanwhile(child: &mut Child, stopped: bool) -> Option<std::process::ExitStatus> {
     // (`stopped`: cargo itself was ended by a signal, which may reach this process a moment later.)
     let signal = take_interrupt();
-    if signal.is_some() || stopped {
-        interrupt(child, signal.unwrap_or(SIGINT));
+    // A Ctrl-C of the terminal reached the runner on its own: nothing is passed on for it, but
+    // the runner is given time to end.
+    if signal.is_some() || take_from_terminal() || stopped {
+        if let Some(signal) = signal {
+            interrupt(child, signal);
+        }
         let until = Instant::now() + Duration::from_secs(10);
         while Instant::now() < until {
             if let Ok(Some(status)) = child.try_wait() {
@@ -212,6 +209,24 @@ fn stop(child: &mut Child) {
 #[cfg(unix)]
 static INTERRUPTED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
+/// Set when the signal came from the terminal or the system and not from another process: the
+/// runner got it too, through the process group, so nothing is passed on.
+#[cfg(unix)]
+static FROM_TERMINAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+fn take_from_terminal() -> bool {
+    FROM_TERMINAL.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Whether a signal was sent to this process by another one (`kill`, `sigqueue`), and so to it
+/// alone: a signal of the terminal, or of the system for the whole process group, has no sender
+/// (`si_pid` 0, `si_code` of the kernel) and reaches the runner by itself.
+#[cfg(unix)]
+fn sent_by_a_process(code: i32, pid: i32) -> bool {
+    (code == libc::SI_USER || code == libc::SI_QUEUE) && pid != 0
+}
+
 #[cfg(unix)]
 fn take_interrupt() -> Option<i32> {
     match INTERRUPTED.swap(0, std::sync::atomic::Ordering::SeqCst) {
@@ -234,6 +249,11 @@ fn interrupt(child: &Child, signal: i32) {
 #[cfg(windows)]
 fn take_interrupt() -> Option<i32> {
     None
+}
+
+#[cfg(windows)]
+fn take_from_terminal() -> bool {
+    false
 }
 
 #[cfg(windows)]
@@ -288,18 +308,52 @@ fn exit_code(status: std::process::ExitStatus) -> ExitCode {
     std::process::exit(status.code().unwrap_or(1))
 }
 
-/// This process passes Ctrl-C and `SIGTERM` on to the runner: the runner ends, then so does this
-/// process, with the runner's status. (A handler that only sets a flag, not `SIG_IGN`: an ignored
-/// signal stays ignored in what is started, cargo and the runner, and a handler does not.)
+/// This process passes a `SIGINT` or `SIGTERM` that another process sent to it on to the runner:
+/// the runner ends, then so does this process, with the runner's status. A Ctrl-C of the terminal
+/// reaches the runner by itself (same process group) and is not passed on: a second copy would
+/// make a runner that handles signals end at once. (A handler that records the signal, not
+/// `SIG_IGN`: an ignored signal stays ignored in what is started, cargo and the runner, and a
+/// handler does not. A signal that was ignored when this process started stays ignored.)
 #[cfg(unix)]
 fn ignore_interrupts() {
-    extern "C" fn interrupted(signal: i32) {
-        INTERRUPTED.store(signal, std::sync::atomic::Ordering::SeqCst);
+    extern "C" fn interrupted(
+        signal: i32,
+        info: *mut libc::siginfo_t,
+        _context: *mut libc::c_void,
+    ) {
+        // SAFETY: the system passes a valid `siginfo_t` to a handler installed with `SA_SIGINFO`.
+        let (code, pid) = unsafe { ((*info).si_code, sender_pid(&*info)) };
+        if sent_by_a_process(code, pid) {
+            INTERRUPTED.store(signal, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            FROM_TERMINAL.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
-    // SAFETY: installing a handler that only stores a number.
-    unsafe {
-        libc::signal(libc::SIGINT, interrupted as extern "C" fn(i32) as usize);
-        libc::signal(libc::SIGTERM, interrupted as extern "C" fn(i32) as usize);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe fn sender_pid(info: &libc::siginfo_t) -> i32 {
+        // SAFETY: a signal sent with `kill` has a sender; for the others the field reads 0.
+        unsafe { info.si_pid() }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    unsafe fn sender_pid(info: &libc::siginfo_t) -> i32 {
+        info.si_pid
+    }
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: a zeroed `sigaction` is valid to fill; the handler only stores to atomics.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(signal, std::ptr::null(), &mut old) == 0
+                && old.sa_sigaction == libc::SIG_IGN
+            {
+                continue;
+            }
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction =
+                interrupted as extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void) as usize;
+            action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+            libc::sigemptyset(&raw mut action.sa_mask);
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
     }
 }
 
@@ -479,12 +533,21 @@ mod tests {
                 .arg("60")
                 .spawn()
                 .expect("`sleep` starts");
-            // SAFETY: signals this very process, whose handler was installed above.
+            // SAFETY: signals this very process, whose handler was installed above. `kill` to
+            // our own pid is a signal sent by a process (`raise` is too, on most systems, but
+            // `kill` states it).
             unsafe {
-                libc::raise(signal);
+                libc::kill(libc::getpid(), signal);
             }
-            let caught = take_interrupt();
+            // `kill` aims at the process: any of its threads may run the handler, a moment later.
+            let until = Instant::now() + Duration::from_secs(20);
+            let mut caught = take_interrupt();
+            while caught.is_none() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(1));
+                caught = take_interrupt();
+            }
             assert_eq!(caught, Some(signal));
+            assert!(!take_from_terminal());
             interrupt(&child, caught.unwrap_or_default());
             let status = child.wait().expect("the child ends");
             assert_eq!(status.signal(), Some(signal));
@@ -494,5 +557,18 @@ mod tests {
             libc::signal(libc::SIGINT, libc::SIG_DFL);
             libc::signal(libc::SIGTERM, libc::SIG_DFL);
         }
+    }
+
+    /// Only a signal that a process sent is passed on; the terminal's reaches the runner by
+    /// itself, and a second copy would end a runner that handles signals before it can clean up.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_signal_sent_by_a_process_is_passed_on() {
+        assert!(sent_by_a_process(libc::SI_USER, 4242));
+        assert!(sent_by_a_process(libc::SI_QUEUE, 4242));
+        // no sender: the kernel (the terminal's Ctrl-C), or a signal of the system
+        assert!(!sent_by_a_process(libc::SI_USER, 0));
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert!(!sent_by_a_process(libc::SI_KERNEL, 0));
     }
 }

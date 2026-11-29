@@ -262,25 +262,32 @@ fn main() -> Result[()] {
 
 A few rules:
 
-- Every call of `os.interrupted()` gives a channel of its own, and each gets every signal.
+- Every call of `os.interrupted()` gives a channel of its own, and a signal goes to all of them.
 - A coroutine that only waits for the signal does not keep the program alive: if `main` and
-  everything else end first, the program ends and the waiting coroutine is cancelled.
-- Shutdown must not hang you. A **second** signal that comes while the program is still running,
-  more than a moment after the first (two signals within 300 ms count as one Ctrl-C), ends the
-  process at once with exit code 130, and no `defer` runs. So Ctrl-C twice always works. A program
-  that is busy in a loop that never waits does not read its channel, and needs that second Ctrl-C.
+  everything else end first, the program ends and the waiting coroutine is cancelled. (A `main`
+  that itself waits for such a coroutine, with `join`, waits for the signal.)
+- Two signals less than 300 ms apart count as one Ctrl-C. A later one is put in the channel like
+  the first, so a program can take Ctrl-C more than once, to cancel a job or to hurry a shutdown.
+- Shutdown must not hang you. A signal that comes while an earlier one still lies **untaken** in a
+  channel ends the process at once, with exit code 130 (`SIGINT`) or 143 (`SIGTERM`), and no
+  `defer` runs. So a program that is busy in a loop that never waits, or that never reads its
+  channel, is ended by the second Ctrl-C; and a shutdown that takes the first signal and then
+  hangs is ended by the third.
 - A program that never called it, or let go of all its channels, is ended by the signal as before
   (the exit status says it was killed by the signal).
 - Only the main program asks. `os.interrupted()` in a thread task panics; call it in `main` and
   pass the channel to the task.
 - `colibri test` leaves the signals alone: in a test the channel never receives anything. A program
   that embeds Colibri keeps its own signal handling too (`StdConfig.signals`, [embedding](embedding.md));
-  the channel it gives never receives anything, and the host decides how a program is told to stop.
+  the channel it gives never receives anything (a `recv()` on it with nothing else to run waits for
+  ever), and the host decides how a program is told to stop.
 - On Windows the same applies to the console's Ctrl-C and Ctrl-Break (`"interrupt"`), and to closing
   the console window, logoff and shutdown (`"terminate"`; the system ends the process a few seconds
   after the event, so a program has little time to clean up).
-- `colibri run --watch` for a package with Rust bindings passes `SIGINT` and `SIGTERM` that reach
-  it on to the program, which shuts down as above, and ends with it.
+- `colibri run --watch` for a package with Rust bindings passes a `SIGINT` or `SIGTERM` that
+  another process sent to it (`kill`) on to the program, which shuts down as above, and ends with
+  it. A Ctrl-C of the terminal reaches the program by itself.
+- A signal the process was started ignoring (`nohup`) stays ignored.
 
 ## The leak detector
 
