@@ -69,7 +69,7 @@ fn same_on_one_and_three(source: &str, want: &str) {
     }
 }
 
-const FROZEN: &str = "cannot modify a frozen value (it came from `Shared`)";
+const FROZEN: &str = "cannot modify a frozen value (it is a `const`, or it came from `Shared`)";
 
 /// The types the violation programs use.
 const TYPES: &str = r#"

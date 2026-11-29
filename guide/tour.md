@@ -83,6 +83,14 @@ only exists at the top level of a file; inside a function use `let`. A name can 
 an inner block. Types are written only where they cannot be inferred, mainly in
 function signatures.
 
+A `const` is deep-immutable. A list, map or set in it (and a class object, and whatever they hold)
+is frozen as soon as it is built, so nothing can change it, through any name for it and in any
+thread. `PRIMES.push(11)` and `TABLE["k"] = 1` on a `const` are compile errors; the same change
+through an alias (`let a = PRIMES`, then `a.push(11)`) panics with ``cannot modify a frozen value
+(it is a `const`, or it came from `Shared`)``. To change the data, make a copy with `clone()`
+into a `let mut`, or declare the value with `let mut` if it is state of the module. The main
+thread and every task see the same constant.
+
 ```colibri
 const LIMIT = 3
 
@@ -1505,7 +1513,7 @@ The copy is **frozen**: lists, maps, sets and class objects in it cannot be writ
 thread as much as in a task. Every way of changing them (an index or field assignment, `+=`, `push`,
 `pop`, `insert`, `remove`, `clear`, `sort`, `reverse`, `for mut`, a `mut` method of an element, a
 `StrBuilder` or `BytesBuilder` that is in it, ...) panics with ``cannot modify a frozen value (it
-came from `Shared`)``. Reading is free. A struct is a value, so a struct you took out of the copy
+is a `const`, or it came from `Shared`)``. Reading is free. A struct is a value, so a struct you took out of the copy
 is yours to change, as it is anywhere.
 
 To change the data, make a new value from it. A `clone()` of a frozen value, a value that you send

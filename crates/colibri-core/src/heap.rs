@@ -28,7 +28,57 @@ use crate::value::{ObjFields, Value};
 const FROZEN: u32 = 1 << 31;
 
 /// What a write to a frozen value panics with: the value came from a `Shared` (DESIGN §14.1).
-pub const FROZEN_MESSAGE: &str = "cannot modify a frozen value (it came from `Shared`)";
+pub const FROZEN_MESSAGE: &str =
+    "cannot modify a frozen value (it is a `const`, or it came from `Shared`)";
+
+/// Freezes every list, map, set and class object that `v` reaches, once (a `const`'s value:
+/// nothing in it can change afterwards, through any name or any thread's copy). A closure's
+/// captures are not followed: a closure's environment is not a place a program can write.
+pub fn freeze_deep(v: &Value) {
+    fn walk(v: &Value, seen: &mut std::collections::HashSet<usize>) {
+        match v {
+            Value::List(l) => {
+                if seen.insert(Rc::as_ptr(l) as usize) {
+                    l.freeze();
+                    for item in l.snapshot() {
+                        walk(&item, seen);
+                    }
+                }
+            }
+            Value::Map(m) => {
+                if seen.insert(Rc::as_ptr(m) as usize) {
+                    m.freeze();
+                    for (k, val) in m.snapshot() {
+                        walk(&k, seen);
+                        walk(&val, seen);
+                    }
+                }
+            }
+            Value::Set(s) => {
+                if seen.insert(Rc::as_ptr(s) as usize) {
+                    s.freeze();
+                    for item in s.snapshot() {
+                        walk(&item, seen);
+                    }
+                }
+            }
+            Value::Obj(o) | Value::SomeObj(o) => {
+                if seen.insert(Rc::as_ptr(o) as usize) {
+                    o.freeze();
+                    for f in o.snapshot() {
+                        walk(&f, seen);
+                    }
+                }
+            }
+            Value::Struct(s) => s.fields.iter().for_each(|f| walk(f, seen)),
+            Value::Tuple(items) => items.iter().for_each(|f| walk(f, seen)),
+            Value::Enum(e) => e.payload.iter().for_each(|f| walk(f, seen)),
+            Value::Dyn(d) => walk(&d.val, seen),
+            _ => {}
+        }
+    }
+    walk(v, &mut std::collections::HashSet::new());
+}
 
 /// Counts the live iterations and places of one collection.
 ///

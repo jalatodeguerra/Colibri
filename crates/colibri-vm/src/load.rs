@@ -64,10 +64,19 @@ impl Machine {
         let inits: Vec<_> = self.inits[..self.script_from.min(self.inits.len())].to_vec();
         for g in inits {
             let value = self.run_global_init(fiber, g.0 as usize)?;
+            self.freeze_if_const(g.0 as usize, &value);
             let old = std::mem::replace(&mut self.globals[g.0 as usize], value);
             self.release(old);
         }
         Ok(())
+    }
+
+    /// A `const`'s value is deep-immutable: frozen as soon as its initialiser has built it, so
+    /// every name for it, on every thread, sees the same value that cannot change (DESIGN D7).
+    pub(crate) fn freeze_if_const(&self, g: usize, value: &Value) {
+        if self.global_const.get(g).copied().unwrap_or(false) {
+            colibri_core::heap::freeze_deep(value);
+        }
     }
 
     /// Whether the program has top-level statements (it is a script).

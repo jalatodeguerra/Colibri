@@ -1,0 +1,12 @@
+// The checker cannot see through a name: `a` is the same list as `L`, so the change is caught
+// when it runs.
+const L = [1, 2]
+
+fn main() {
+    let a = L
+    print("before {a}")
+    a.push(3)
+    print("unreachable")
+}
+// expect: before [1, 2]
+// panic: cannot modify a frozen value (it is a `const`, or it came from `Shared`)

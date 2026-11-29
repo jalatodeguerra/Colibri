@@ -21,7 +21,9 @@ code, and building an executable. [Debugging](debugging.md), [testing](testing.m
 `colibri --help` and `colibri COMMAND --help` list every option. A command that takes a "file or
 folder" takes a script, or a package folder (the current folder when you say nothing). Arguments
 after the file go to the program, where it reads them with `os.args()` or the `args` module; put
-them after `--` if they could be taken for the tool's own flags.
+them after `--` if they could be taken for the tool's own flags. With no file, everything after
+`--` goes to the program of the current folder: `colibri run -- build --src site` runs the package
+here with the arguments `build --src site`.
 
 - [Formatting: `fmt`](#formatting-fmt)
 - [Checking: `check`](#checking-check)

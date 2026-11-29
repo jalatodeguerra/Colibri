@@ -1,0 +1,38 @@
+// allow: unused
+// A `const` list or map is frozen after it is built, so a task and the main thread see the
+// same value, and neither can change it: a change panics the same way in both.
+const L = [1, 2]
+const M = {"a": [1]}
+
+fn try_push(l: List[int]) -> int {
+    l.push(3)
+    return l.len()
+}
+
+fn read_in_task() -> str {
+    return "{L} {M}"
+}
+
+fn push_in_task() -> int {
+    let a = L
+    return try_push(a)
+}
+
+fn main() -> Result[()] {
+    let a = L
+    print("main sees {L} {M}")
+    print("task sees {task.run(read_in_task).join()?}")
+    match task.run(push_in_task).join() {
+        ok(n) => print("task pushed to {n}")
+        err(e) => print("task: {e.message()}")
+    }
+    let inner = M["a"]
+    print("after: {L} {M}")
+    inner.push(2)
+    return ok(())
+}
+// expect: main sees [1, 2] {"a": [1]}
+// expect: task sees [1, 2] {"a": [1]}
+// expect: task: the task `push_in_task` panicked: cannot modify a frozen value (it is a `const`, or it came from `Shared`)
+// expect: after: [1, 2] {"a": [1]}
+// panic: cannot modify a frozen value (it is a `const`, or it came from `Shared`)
