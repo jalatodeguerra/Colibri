@@ -12,7 +12,7 @@ use super::fs::{SourceFs, leaves_repository, normalize};
 use super::git;
 use super::lock::{self, LOCK_FILE, Lock};
 use super::manifest::{self, Features, GitSource, Manifest, Source, feature_name_problem};
-use super::sync::inside;
+use super::sync::{inside, package_dir};
 use super::toml;
 use super::{
     Dropped, DroppedKind, ImportTarget, LATER_STD_MODULES, LIB_FILE, Loaded, MAIN_FILE,
@@ -380,8 +380,7 @@ pub fn load_with(
     if matches!(entry, Entry::Package(_)) && !fs.is_file(&entry_path) {
         return Err(LoadError {
             path: fs.display_name(&entry_path),
-            message: "the package has no `main.colibri` or `lib.colibri` to start from"
-                .to_string(),
+            message: "the package has no `main.colibri` or `lib.colibri` to start from".to_string(),
         });
     }
     let text = fs.read(&entry_path).map_err(|message| LoadError {
@@ -699,7 +698,25 @@ impl<'a> Loader<'a> {
                         (dep_dir, git_root.clone(), *path_span)
                     }
                     Source::Git(source) => match self.git_checkout(&dep.name, source) {
-                        Ok(dep_dir) => (dep_dir.clone(), Some(dep_dir), source.url_span),
+                        Ok(checkout) => {
+                            let package = package_dir(&checkout, source.dir.as_deref());
+                            if let Some(dir) = &source.dir
+                                && (!self.fs.is_dir(&package) || !inside(&package, &checkout))
+                            {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        format!(
+                                            "the git dependency `{}` has no folder `{dir}` in its repository",
+                                            dep.name
+                                        ),
+                                        source.url_span,
+                                    )
+                                    .with_hint("`dir` is relative to the root of the repository, at the locked commit and not above it"),
+                                );
+                                continue;
+                            }
+                            (package, Some(checkout), source.url_span)
+                        }
                         Err(diag) => {
                             self.diags.push(diag);
                             continue;

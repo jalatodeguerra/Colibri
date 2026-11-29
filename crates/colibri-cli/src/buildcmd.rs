@@ -64,8 +64,7 @@ pub(crate) fn fail(message: impl std::fmt::Display) -> ExitCode {
 /// A library package (a `lib.colibri` and no `main.colibri`) is checked and tested, but there is
 /// no program in it to build.
 pub(crate) fn refuse_library(path: &Path) -> Result<(), ExitCode> {
-    if path.is_dir() && !path.join("main.colibri").is_file() && path.join("lib.colibri").is_file()
-    {
+    if path.is_dir() && !path.join("main.colibri").is_file() && path.join("lib.colibri").is_file() {
         return Err(fail(format!(
             "`{}`: a library package has no main.colibri to build",
             path.display()

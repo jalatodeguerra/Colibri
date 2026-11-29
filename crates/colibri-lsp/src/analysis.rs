@@ -9,8 +9,8 @@ use std::rc::Rc;
 use colibri_check::HostEnv;
 use colibri_check::insight::Insight;
 use colibri_check::package::{
-    DiskFs, Entry, LoadError, LoadOptions, LIB_FILE, Loaded, MAIN_FILE, SourceFs, is_hidden_or_cache,
-    load_with, normalize, skipped_folder, try_canonical_path,
+    DiskFs, Entry, LIB_FILE, LoadError, LoadOptions, Loaded, MAIN_FILE, SourceFs,
+    is_hidden_or_cache, load_with, normalize, skipped_folder, try_canonical_path,
 };
 use colibri_syntax::{Diagnostic, FileId, SourceMap, Span};
 

@@ -2778,10 +2778,7 @@ fn a_library_with_tests_and_examples_can_be_renamed() {
         edited(&edit, &lib, lib_text),
         "pub fn h(x: int) -> int => x\n"
     );
-    assert_eq!(
-        edited(&edit, &t, t_text),
-        "import lib\nprint(lib.h(1))\n"
-    );
+    assert_eq!(edited(&edit, &t, t_text), "import lib\nprint(lib.h(1))\n");
     // A file that imports a sibling of its own folder is read with that folder as the root.
     let x = dir.join("inner/x.colibri");
     let x_text = "pub fn g() -> int => 1\n";

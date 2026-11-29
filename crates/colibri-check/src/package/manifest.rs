@@ -99,6 +99,9 @@ pub struct GitSource {
     pub url: String,
     pub url_span: Span,
     pub spec: GitSpec,
+    /// `dir = "packages/sqlite"`: the package is that folder of the repository, not its root.
+    /// Relative to the repository root, `/` separated, normalised (see [`bad_dir`]).
+    pub dir: Option<String>,
 }
 
 /// Which commit of the repository a git dependency wants.
@@ -642,6 +645,7 @@ fn dependency(
     let before = errors.len();
     let mut path: Option<(String, Span)> = None;
     let mut git: Option<(String, Span)> = None;
+    let mut dir: Option<(String, Span, Span)> = None;
     let mut specs: Vec<(&'static str, String, Span, Span)> = Vec::new();
     let mut features: Vec<(String, Span)> = Vec::new();
     let mut default_features = true;
@@ -654,6 +658,11 @@ fn dependency(
             ("git", _) => errors.push(
                 Diagnostic::error("`git` must be a string", vspan)
                     .with_hint("write `git = \"https://example.com/name.git\"`"),
+            ),
+            ("dir", ValueKind::Str(d)) => dir = Some((d.clone(), entry.key_span, vspan)),
+            ("dir", _) => errors.push(
+                Diagnostic::error("`dir` must be a string", vspan)
+                    .with_hint("write `dir = \"packages/name\"`"),
             ),
             (key @ ("rev" | "tag" | "branch"), ValueKind::Str(v)) => {
                 let key = match key {
@@ -708,7 +717,7 @@ fn dependency(
                     format!("unknown key `{other}` in the dependency `{name}`"),
                     entry.key_span,
                 )
-                .with_hint("a dependency has `path`, or `git` with `rev`, `tag` or `branch`, and may have `features` and `default-features`"),
+                .with_hint("a dependency has `path`, or `git` with `rev`, `tag` or `branch` and perhaps `dir`, and may have `features` and `default-features`"),
             ),
         }
     }
@@ -732,6 +741,21 @@ fn dependency(
             )
             .with_label(*path_span, "`path` is here")
             .with_hint("a dependency is either a local folder or a git repository"),
+        );
+    }
+    if git.is_none()
+        && let Some((_, key_span, _)) = &dir
+    {
+        errors.push(
+            Diagnostic::error(
+                format!("`dir` in the dependency `{name}` only goes with `git`"),
+                *key_span,
+            )
+            .with_hint(if path.is_some() {
+                "a `path` is already a folder: write the whole path in it"
+            } else {
+                "`dir` is a folder of the git repository"
+            }),
         );
     }
     if git.is_none() && path.is_some() {
@@ -800,6 +824,16 @@ fn dependency(
                     }
                 }
             };
+            let dir = match dir {
+                None => None,
+                Some((d, _, vspan)) => match bad_dir(&d, vspan) {
+                    Some(diag) => {
+                        errors.push(diag);
+                        return;
+                    }
+                    None => Some(normalize_dir(&d)),
+                },
+            };
             out.push(Dependency {
                 name: name.to_string(),
                 name_span,
@@ -807,6 +841,7 @@ fn dependency(
                     url,
                     url_span,
                     spec,
+                    dir,
                 }),
                 features,
                 default_features,
@@ -1343,6 +1378,52 @@ fn bad_url(url: &str, span: Span) -> Option<Diagnostic> {
     })
 }
 
+/// What is wrong with the `dir` of a git dependency: it names a folder below the repository's
+/// root, written with `/`, so it has no `..`, no root and no drive.
+fn bad_dir(dir: &str, span: Span) -> Option<Diagnostic> {
+    let hint = "write a folder of the repository relative to its root, such as `packages/name`";
+    let wrong = |message: String| Some(Diagnostic::error(message, span).with_hint(hint));
+    if dir.contains('\\') {
+        return wrong(format!(
+            "`dir` is written with `/`, not `\\`: `{}`",
+            dir.replace('\\', "/")
+        ));
+    }
+    let b = dir.as_bytes();
+    if dir.starts_with('/') || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
+        return wrong(format!("`dir` is `{dir}`, an absolute path"));
+    }
+    let mut named = 0;
+    for piece in dir.split('/') {
+        match piece {
+            ".." => {
+                return wrong(format!(
+                    "`dir` is `{dir}`: it goes up out of the repository with `..`"
+                ));
+            }
+            "" | "." => {}
+            _ => named += 1,
+        }
+    }
+    if named == 0 {
+        return wrong(
+            "`dir` is empty: leave `dir` out for a package at the repository root".to_string(),
+        );
+    }
+    if dir.chars().any(char::is_control) {
+        return wrong("`dir` has a control character in it".to_string());
+    }
+    None
+}
+
+/// `dir` of a valid `bad_dir` without `.` pieces, empty pieces and a trailing `/`.
+fn normalize_dir(dir: &str) -> String {
+    dir.split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 fn bad_spec(key: &str, value: &str, span: Span) -> Option<Diagnostic> {
     if value.is_empty() {
         return Some(Diagnostic::error(format!("`{key}` is empty"), span));
@@ -1496,6 +1577,34 @@ mod tests {
         let g = git_dep("foo = { git = \"git@host:a/foo.git\", branch = \"dev/x\" }");
         assert_eq!(g.spec, GitSpec::Branch("dev/x".into()));
         assert_eq!(g.spec.describe(), "branch `dev/x`");
+    }
+
+    #[test]
+    fn a_git_dependency_may_name_a_folder_of_the_repository() {
+        let g = git_dep("foo = { git = \"/srv/m\", rev = \"abc1234\", dir = \"packages/foo\" }");
+        assert_eq!(g.dir.as_deref(), Some("packages/foo"));
+        let g = git_dep("foo = { git = \"/srv/m\", dir = \"./a//b/\" }");
+        assert_eq!(g.dir.as_deref(), Some("a/b"));
+        assert_eq!(git_dep("foo = { git = \"/srv/m\" }").dir, None);
+    }
+
+    #[test]
+    fn a_bad_dir_is_refused_with_a_message() {
+        let said = |dir: &str, want: &str| {
+            let e = dep_errs(&format!("foo = {{ git = \"/srv/m\", dir = \"{dir}\" }}"));
+            assert!(e.iter().any(|m| m.contains(want)), "{dir}: {e:?}");
+        };
+        said("..", "goes up out of the repository");
+        said("a/../../b", "goes up out of the repository");
+        said("/etc", "absolute");
+        said("C:/x", "absolute");
+        said("a\\\\b", "not `\\`");
+        said("", "empty");
+        said(".", "empty");
+        let e = dep_errs("foo = { git = \"/srv/m\", dir = true }");
+        assert!(e[0].contains("`dir` must be a string"), "{e:?}");
+        let e = dep_errs("foo = { path = \"../foo\", dir = \"x\" }");
+        assert!(e[0].contains("only goes with `git`"), "{e:?}");
     }
 
     #[test]

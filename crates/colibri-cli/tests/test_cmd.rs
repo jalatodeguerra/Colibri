@@ -652,10 +652,7 @@ fn a_library_package_is_checked_and_a_failing_test_in_it_fails() {
         "library-fail",
         &[
             ("colibri.toml", "[package]\nname = \"mathlib\"\n"),
-            (
-                "lib.colibri",
-                "test \"broken\" {\n    assert_eq(1, 2)\n}\n",
-            ),
+            ("lib.colibri", "test \"broken\" {\n    assert_eq(1, 2)\n}\n"),
         ],
     );
     let out = colibri(&["test", dir.to_str().unwrap()]);

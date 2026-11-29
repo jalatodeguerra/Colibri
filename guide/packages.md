@@ -187,6 +187,22 @@ other = { git = "https://example.com/me/other.git", branch = "main" }
 exact = { git = "https://example.com/me/exact.git", rev = "3b795608f3" }
 ```
 
+A repository that holds several packages (a monorepo) is used with `dir`, the folder of the
+package inside the repository. It is written relative to the root of the repository, with `/`,
+and may not leave it (`..` and absolute paths are errors). Without `dir` the package is the
+repository's root.
+
+```toml
+[dependencies]
+sqlite = { git = "https://example.com/me/colibri-libs.git", tag = "v0.3.0", dir = "packages/sqlite" }
+```
+
+The commit is still the repository's, so two dependencies on one repository with different `dir`s
+get the same commit when they ask for the same `tag`, `rev` or `branch`. The package in `dir` is
+a package like any other: its own `path` dependencies may point at its siblings in the repository
+(`path = "../shared"`), and so may the `path` of its `[rust-dependencies]`, as long as they stay
+inside the repository.
+
 The first `colibri run`, `check`, `test` or `build` fetches what is missing into a cache folder
 (`git` must be installed) and writes the exact commits to **`colibri.lock`**:
 
@@ -203,6 +219,9 @@ url = "https://example.com/me/greet.git"
 tag = "v1.2.0"
 commit = "7c6d48d6eb215e5d29cf2cd62e8a7be4e13d558c"
 ```
+
+(A dependency with a `dir` has a `dir = "..."` line there too: the lock is for that folder of the
+repository.)
 
 Commit `colibri.lock`. From then on every machine gets the commit in the lock, whatever a branch or
 a tag now points to. A tag that was moved, or a branch that has new commits, changes nothing
