@@ -1,0 +1,52 @@
+// Loads the links of sample/links.json into a running linkbox:
+//   colibri run seed.colibri -- --url http://127.0.0.1:8080 --token TOKEN
+// A link that is already there (409) is skipped, so the script can be run again.
+import args
+import assets
+import http
+import io
+import json
+import model
+import model.{NewLink}
+import os
+
+fn load() -> Result[List[NewLink]] {
+    let text = assets.read("sample/links.json")?
+    return json.decode[List[NewLink]](text)
+}
+
+fn main() -> Result[()] {
+    let base = args.value("url") or "http://127.0.0.1:8080"
+    let token = args.value("token") or os.env("LINKBOX_TOKEN") or {
+        io.eprintln("seed: give --token or set LINKBOX_TOKEN")
+        os.exit(2)
+    }
+    let mut added = 0
+    let mut skipped = 0
+    for link in load()? {
+        let body = json.encode(link)?
+        let reply = http.request(
+            "POST",
+            "{base}/api/links",
+            {"Content-Type": "application/json", "X-API-Token": token},
+            body,
+        )?
+        if reply.status == 201 {
+            added += 1
+        } else if reply.status == 409 {
+            skipped += 1
+        } else {
+            return err(error("{link.url}: {reply.status} {reply.body}"))
+        }
+    }
+    print("{added} added, {skipped} already there")
+    return ok(())
+}
+
+test "every link of the fixture is acceptable to the model" {
+    let links = load().expect("the fixture loads")
+    assert_eq(links.len(), 12)
+    for link in links {
+        assert(model.clean_new(link).is_ok(), "{link.url} should be valid")
+    }
+}

@@ -1,0 +1,5 @@
+{% layout "base" %}<h1>Posts tagged {{ tag.name }}</h1>
+<ul class="posts">
+{% for p in tag_posts %}<li><a href="{{ p.url }}">{{ p.title }}</a> <time>{{ p.date }}</time></li>
+{% end %}</ul>
+<p><a href="/tags/">All tags</a></p>

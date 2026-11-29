@@ -1,0 +1,253 @@
+// follow: `tail -f` for logs. Reads what is appended to a file, keeps a half-written last line
+// until its newline arrives, notices when the file is truncated or replaced, and hands every
+// line that passes the filters to a callback.
+import filter.{make_matcher}
+import fs
+import filter
+import log
+import parse.{new_parser}
+import scan.{ScanSpec, scan_lines}
+import stats.{Acc, new_acc}
+import time
+
+struct FollowOptions {
+    from_start: bool
+    poll: float
+    // Seconds after which following stops whatever happens; 0 follows until the program is
+    // stopped.
+    duration: float
+    // Seconds between calls of `on_tick`; 0 for never.
+    interval: float
+}
+
+const READ_SIZE = 65536
+
+// The index of the last newline in `b`, or none.
+fn last_newline(b: Bytes) -> int? {
+    let mut i = b.len() - 1
+    while i >= 0 {
+        if b[i] == 10 {
+            return some(i)
+        }
+        i -= 1
+    }
+    return none
+}
+
+fn join_bytes(a: Bytes, b: Bytes) -> Bytes {
+    if a.is_empty() {
+        return b
+    }
+    let out = BytesBuilder()
+    out.push_bytes(a)
+    out.push_bytes(b)
+    return out.to_bytes()
+}
+
+// Follows `path`. `on_match` gets each kept line; `on_tick` gets the totals so far every
+// `interval` seconds. Following ends when `done` says so about the totals so far (it is asked
+// after every read) or when the duration is over, and gives the totals.
+fn follow(
+    path: str,
+    spec: ScanSpec,
+    opts: FollowOptions,
+    on_match: fn(str),
+    on_tick: fn(Acc),
+    done: fn(Acc) -> bool,
+) -> Result[Acc] {
+    let parser = new_parser(spec.format)?
+    let matcher = make_matcher(spec.filter)?
+    let acc = new_acc(spec.bucket_secs, spec.keep_query)
+    let file = fs.open(path).context("following {path}")?
+    if !opts.from_start {
+        file.seek(fs.stat(path)?.size)?
+    }
+    let started = time.now()
+    let mut last_tick = started
+    let mut carry = Bytes([])
+    log.info_with("following", {"file": path, "poll": "{opts.poll}"})
+    while opts.duration == 0.0 || time.now() - started < opts.duration {
+        let chunk = file.read(READ_SIZE)?
+        if chunk.is_empty() {
+            let size = fs.stat(path) or {
+                // The file is gone (a rotation in progress): wait for a new one.
+                log.warn_with("file missing, waiting for it", {"file": path})
+                wait(opts.poll)
+                continue
+            }
+            if size.size < file.position()? {
+                log.info_with("file was truncated, reading from the start", {"file": path})
+                file.seek(0)?
+                carry = Bytes([])
+            }
+            wait(opts.poll)
+        } else {
+            let data = join_bytes(carry, chunk)
+            let end = last_newline(data)
+            if let some(i) = end {
+                let matched: List[str] = []
+                scan_lines(acc, parser, matcher, data.slice(0, i + 1).to_str_lossy(), some(matched))
+                for line in matched {
+                    on_match(line)
+                }
+                carry = data.slice(i + 1, data.len())
+            } else {
+                carry = data
+            }
+        }
+        if opts.interval > 0.0 && time.now() - last_tick >= opts.interval {
+            last_tick = time.now()
+            on_tick(acc)
+        }
+        if done(acc) {
+            break
+        }
+    }
+    return ok(acc)
+}
+
+// A JSON log line, newline included.
+fn jl(t: int, level: str, msg: str) -> str {
+    return "{{\"time\":{t},\"level\":\"{level}\",\"msg\":\"{msg}\"}}\n"
+}
+
+fn appender(path: str, parts: List[str], pause: float) {
+    for p in parts {
+        wait(pause)
+        fs.append(path, p).expect("append")
+    }
+}
+
+fn rewrite(path: str) {
+    wait(0.1)
+    fs.write(path, jl(2, "info", "fresh")).expect("rewrite")
+}
+
+fn test_spec() -> ScanSpec {
+    return ScanSpec { format: "auto", filter: filter.Filter {}, bucket_secs: 60, keep_query: false }
+}
+
+// How long a test lets `follow` run if its condition never comes true; a pass ends as soon as
+// the condition holds, so this only bounds a failure.
+const SAFETY_SECS = 60.0
+
+fn test_opts(from_start: bool, interval: float) -> FollowOptions {
+    return FollowOptions {
+        from_start: from_start,
+        poll: 0.01,
+        duration: SAFETY_SECS,
+        interval: interval,
+    }
+}
+
+// Every line `follow` has looked at, kept or not.
+fn lines_seen(a: Acc) -> int {
+    return a.total + a.unparsed + a.filtered_out
+}
+
+fn tmp_dir() -> str {
+    return fs.make_temp_dir("logscan-follow-").expect("temp dir")
+}
+
+test "follow sees appended lines, even when a line arrives in two pieces" {
+    let dir = tmp_dir()
+    defer fs.remove_tree(dir)
+    let path = "{dir}/append.log"
+    fs.write(path, jl(1, "info", "old")).expect("seed")
+    let both = jl(2, "info", "new1") + jl(3, "error", "new2")
+    let w = go appender(path, [both[0..50], both[50..both.len()], "not a log line\n"], 0.01)
+    let seen: List[str] = []
+    let acc = follow(
+        path,
+        test_spec(),
+        test_opts(false, 0.0),
+        fn(l) => seen.push(l),
+        fn(a) {},
+        fn(a) => lines_seen(a) >= 3,
+    ).expect("follow")
+    w.join()
+    assert_eq(seen.len(), 2)
+    assert(seen[0].contains("new1"))
+    assert(seen[1].contains("new2"))
+    assert_eq(acc.total, 2)
+    assert_eq(acc.unparsed, 1)
+    assert_eq(acc.levels, {"info": 1, "error": 1})
+}
+
+test "from_start reads what is already there, and a filter applies" {
+    let dir = tmp_dir()
+    defer fs.remove_tree(dir)
+    let path = "{dir}/start.log"
+    fs.write(path, jl(1, "info", "a") + jl(2, "error", "b")).expect("seed")
+    let spec = ScanSpec {
+        format: "json",
+        filter: filter.Filter { min_level: 3 },
+        bucket_secs: 60,
+        keep_query: false,
+    }
+    let seen: List[str] = []
+    let acc = follow(
+        path,
+        spec,
+        test_opts(true, 0.0),
+        fn(l) => seen.push(l),
+        fn(a) {},
+        fn(a) => lines_seen(a) >= 2,
+    ).expect("follow")
+    assert_eq(seen.len(), 1)
+    assert_eq(acc.filtered_out, 1)
+}
+
+test "a truncated file is read again from the start" {
+    let dir = tmp_dir()
+    defer fs.remove_tree(dir)
+    let path = "{dir}/trunc.log"
+    fs
+        .write(path, jl(1, "info", "a long first line that is cut away by the rewrite"))
+        .expect("seed")
+    let w = go rewrite(path)
+    let seen: List[str] = []
+    follow(
+        path,
+        test_spec(),
+        test_opts(false, 0.0),
+        fn(l) => seen.push(l),
+        fn(a) {},
+        fn(a) => lines_seen(a) >= 1,
+    ).expect("follow")
+    w.join()
+    assert_eq(seen.len(), 1)
+    assert(seen[0].contains("fresh"))
+}
+
+test "the tick callback runs on the interval" {
+    let dir = tmp_dir()
+    defer fs.remove_tree(dir)
+    let path = "{dir}/tick.log"
+    fs.write(path, "").expect("seed")
+    let ticks: List[int] = []
+    follow(
+        path,
+        test_spec(),
+        test_opts(true, 0.02),
+        fn(l) {},
+        fn(a) => ticks.push(a.total),
+        fn(a) => ticks.len() >= 3,
+    ).expect("follow")
+    assert_eq(ticks.len(), 3)
+}
+
+test "following a missing file is an error that names it" {
+    let dir = tmp_dir()
+    defer fs.remove_tree(dir)
+    let r = follow(
+        "{dir}/no-such.log",
+        test_spec(),
+        test_opts(true, 0.0),
+        fn(l) {},
+        fn(a) {},
+        fn(a) => true,
+    )
+    assert(r.is_err())
+    assert(r.err().expect("e").message().contains("no-such.log"))
+}

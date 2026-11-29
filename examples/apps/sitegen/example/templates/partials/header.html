@@ -1,0 +1,8 @@
+<header>
+<a class="brand" href="/">{{ site.title }}</a>
+<nav>
+{% for p in pages %}<a href="{{ p.url }}"{% if p.url == page.url %} class="here"{% end %}>{{ p.title }}</a>
+{% end %}<a href="/tags/">Tags</a>
+<a href="/feed.xml">Feed</a>
+</nav>
+</header>

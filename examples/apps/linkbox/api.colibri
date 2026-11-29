@@ -1,0 +1,269 @@
+// The handlers: each takes the `App` and a request, and gives a response or an error.
+// An error is turned into a JSON answer by the middleware in `service.colibri`:
+// an `httpd.Failure` keeps its status, a `model.Invalid` is a 422, a taken url is a 409.
+import config.{Config}
+import httpd
+import json
+import migrations
+import model
+import model.{Invalid, Link, LinkPatch, NewLink, Query}
+import page
+import sqlite
+import store.{Store}
+import str
+import time
+import url
+
+pub class App {
+    pub store: Store
+    pub cfg: Config
+    pub clock: fn() -> int
+    // Set once the server listens, so that the shutdown route can stop it.
+    pub server: httpd.Server?
+    pub requests: int = 0
+}
+
+pub fn wall_clock() -> int => int(time.unix())
+
+pub fn new_app(store: Store, cfg: Config) -> App {
+    return App { store: store, cfg: cfg, clock: wall_clock, server: none }
+}
+
+pub struct LinkList {
+    pub items: List[Link]
+    pub total: int
+    pub limit: int
+    pub offset: int
+    pub next: str?
+}
+
+pub struct Health {
+    pub status: str
+    pub links: int
+    pub schema: int
+}
+
+pub struct TagInfo {
+    pub tag: str
+    pub links: int
+}
+
+pub struct Stopping {
+    pub status: str
+}
+
+const MAX_BODY_BYTES = 65536
+const MAX_QUERY_TEXT_BYTES = 200
+
+// Compares two texts without stopping at the first difference, so that the time of a wrong
+// token says nothing about how much of it was right.
+fn same_text(a: str, b: str) -> bool {
+    let x = a.to_bytes()
+    let y = b.to_bytes()
+    let mut diff = x.len() - y.len()
+    let n = if x.len() < y.len() { x.len() } else { y.len() }
+    for i in 0..n {
+        diff = diff | int(x[i] ^ y[i])
+    }
+    return diff == 0
+}
+
+// Writes need the API token, in `X-API-Token` or as `Authorization: Bearer TOKEN`.
+fn require_token(app: App, r: httpd.Request) -> Result[()] {
+    let mut given = r.header("X-API-Token") or ""
+    if given.is_empty() {
+        let auth = r.header("Authorization") or ""
+        if auth.starts_with("Bearer ") {
+            given = auth[7..].trim()
+        }
+    }
+    if given.is_empty() {
+        return err(httpd.fail(401, "an API token is required: send it in the X-API-Token header"))
+    }
+    if !same_text(given, app.cfg.token) {
+        return err(httpd.fail(403, "the API token is not valid"))
+    }
+    return ok(())
+}
+
+// The body of a write request as text, after checking that it is JSON and not too large.
+// (This cannot be `read_json[T]`: `json.decode[T]` needs a concrete type where it is called.)
+fn read_body(r: httpd.Request) -> Result[str] {
+    let kind = (r.header("Content-Type") or "").to_lower()
+    if !kind.starts_with("application/json") {
+        return err(httpd.fail(415, "the body must be application/json"))
+    }
+    r.set_body_limit(MAX_BODY_BYTES)
+    return r.text()
+}
+
+fn bad_json(e: Error) -> Error {
+    return httpd.fail(400, "the body is not the JSON this route expects: {e}")
+}
+
+fn read_new(r: httpd.Request) -> Result[NewLink] {
+    let text = read_body(r)?
+    return ok(json.decode[NewLink](text) or |e| { return err(bad_json(e)) })
+}
+
+fn read_patch(r: httpd.Request) -> Result[LinkPatch] {
+    let text = read_body(r)?
+    return ok(json.decode[LinkPatch](text) or |e| { return err(bad_json(e)) })
+}
+
+fn link_id(r: httpd.Request) -> Result[int] {
+    let text = r.param("id") or { "" }
+    let id = str.parse_int(text) or {
+        return err(httpd.fail(404, "there is no link `{text}`"))
+    }
+    return ok(id)
+}
+
+fn not_found(id: int) -> Error => httpd.fail(404, "there is no link {id}")
+
+// The query of a list request: `tag` (repeat it to need several), `q`, `limit` and `offset`.
+pub fn parse_query(r: httpd.Request, max_limit: int) -> Result[Query] {
+    let values = r.query_values()
+    let tags = model.clean_tags(values.get_or("tag", []))?
+    let text = (r.query_value("q") or "").trim()
+    if text.len() > MAX_QUERY_TEXT_BYTES {
+        return err(
+            Invalid {
+                field: "q",
+                message: "the search text is longer than {MAX_QUERY_TEXT_BYTES} bytes",
+            },
+        )
+    }
+    let (limit, offset) = model.clean_paging(
+        r.query_value("limit"),
+        r.query_value("offset"),
+        max_limit,
+    )?
+    return ok(Query { tags: tags, text: text, limit: limit, offset: offset })
+}
+
+// The address of a link of the API: a path, with the public base address in front when set.
+fn api_url(app: App, tail: str) -> str => app.cfg.base_url + "/api/links" + tail
+
+fn next_page(app: App, q: Query, total: int) -> str? {
+    if q.offset + q.limit >= total {
+        return none
+    }
+    let pairs: List[(str, str)] = q.tags.map(fn(t) => ("tag", t))
+    if !q.text.is_empty() {
+        pairs.push(("q", q.text))
+    }
+    pairs.push(("limit", "{q.limit}"))
+    pairs.push(("offset", "{q.offset + q.limit}"))
+    return some(api_url(app, "?" + url.format_query(pairs)))
+}
+
+pub fn health(app: App, r: httpd.Request) -> Result[httpd.Response] {
+    app.store.ping()?
+    let body = Health { status: "ok", links: app.store.count()?, schema: migrations.latest() }
+    return httpd.json(200, body)
+}
+
+pub fn list_links(app: App, r: httpd.Request) -> Result[httpd.Response] {
+    let q = parse_query(r, app.cfg.max_limit)?
+    let found = app.store.list(q)?
+    let body = LinkList {
+        items: found.items,
+        total: found.total,
+        limit: found.limit,
+        offset: found.offset,
+        next: next_page(app, q, found.total),
+    }
+    return httpd.json(200, body)
+}
+
+pub fn get_link(app: App, r: httpd.Request) -> Result[httpd.Response] {
+    let id = link_id(r)?
+    let found = app.store.get(id)? or {
+        return err(not_found(id))
+    }
+    return httpd.json(200, found)
+}
+
+pub fn create_link(app: App, r: httpd.Request) -> Result[httpd.Response] {
+    require_token(app, r)?
+    let input = model.clean_new(read_new(r)?)?
+    let made = app.store.create(input, app.clock()) or |e| {
+        return err(taken_or(e, input.url))
+    }
+    let reply = httpd.json(201, made)?
+    return ok(reply.header("Location", api_url(app, "/{made.id}")))
+}
+
+// A taken url is the client's conflict (409); anything else stays what it was.
+fn taken_or(e: Error, address: str) -> Error {
+    let db_error = e.as[sqlite.DbError]() or {
+        return e
+    }
+    if db_error.is_constraint() {
+        return httpd.fail(409, "the url {address} is already saved")
+    }
+    return e
+}
+
+pub fn replace_link(app: App, r: httpd.Request) -> Result[httpd.Response] {
+    require_token(app, r)?
+    let id = link_id(r)?
+    let input = model.clean_new(read_new(r)?)?
+    let changed = app.store.replace(id, input, app.clock()) or |e| {
+        return err(taken_or(e, input.url))
+    }
+    let link = changed or {
+        return err(not_found(id))
+    }
+    return httpd.json(200, link)
+}
+
+pub fn patch_link(app: App, r: httpd.Request) -> Result[httpd.Response] {
+    require_token(app, r)?
+    let id = link_id(r)?
+    let patch = read_patch(r)?
+    let old = app.store.get(id)? or {
+        return err(not_found(id))
+    }
+    let input = model.apply_patch(old, patch)?
+    let changed = app.store.replace(id, input, app.clock()) or |e| {
+        return err(taken_or(e, input.url))
+    }
+    let link = changed or {
+        return err(not_found(id))
+    }
+    return httpd.json(200, link)
+}
+
+pub fn delete_link(app: App, r: httpd.Request) -> Result[httpd.Response] {
+    require_token(app, r)?
+    let id = link_id(r)?
+    if !app.store.delete(id)? {
+        return err(not_found(id))
+    }
+    return ok(httpd.status(204))
+}
+
+pub fn list_tags(app: App, r: httpd.Request) -> Result[httpd.Response] {
+    let counts = app.store.tag_counts()?
+    return httpd.json(200, counts.map(fn(c) => TagInfo { tag: c.tag, links: c.links }))
+}
+
+// Stops the server: requests in flight finish, then `serve` returns and `main` ends.
+pub fn shutdown(app: App, r: httpd.Request) -> Result[httpd.Response] {
+    require_token(app, r)?
+    let server = app.server or {
+        return err(httpd.fail(409, "the server is not running"))
+    }
+    server.stop(app.cfg.grace)
+    return httpd.json(202, Stopping { status: "stopping" })
+}
+
+// The HTML page: the same query as the list, shown for people.
+pub fn home(app: App, r: httpd.Request) -> Result[httpd.Response] {
+    let q = parse_query(r, app.cfg.max_limit)?
+    let found = app.store.list(q)?
+    let tags = app.store.tag_counts()?
+    return ok(httpd.html(200, page.render(found, q, tags, app.cfg.base_url)))
+}

@@ -1,0 +1,184 @@
+// Settings: a flag wins over the environment, which wins over the default. `load` takes the two
+// lookups as functions, so a test can hand it a fixed set of flags and variables.
+import str
+import url
+
+pub struct Config {
+    pub listen: str = "127.0.0.1:8080"
+    pub db: str = "linkbox.db"
+    pub token: str = ""
+    // The public address of the service, used for the links in answers (`next`, `Location`).
+    // Empty means answers carry paths only.
+    pub base_url: str = ""
+    pub log_level: str = "info"
+    pub max_limit: int = 100
+    // Seconds that a request in flight has to finish when the server is told to stop.
+    pub grace: float = 5.0
+    pub help: bool = false
+}
+
+pub let USAGE = """
+usage: colibri run . -- [options]
+
+  --listen HOST:PORT   where to listen (LINKBOX_LISTEN, default 127.0.0.1:8080)
+  --db PATH            the SQLite file, or :memory: (LINKBOX_DB, default linkbox.db)
+  --token TEXT         the API token that writes need (LINKBOX_TOKEN, required);
+                       prefer the variable, a flag shows in the process list
+  --base-url URL       the public address, for links in answers (LINKBOX_BASE_URL)
+  --log-level LEVEL    debug, info, warn or error (LINKBOX_LOG_LEVEL, default info)
+  --max-limit N        the largest page a client may ask for (LINKBOX_MAX_LIMIT, default 100)
+  --grace SECONDS      time given to requests in flight at shutdown (LINKBOX_GRACE, default 5)
+  --help               this text
+"""
+
+fn setting(flag: fn(str) -> str?, env: fn(str) -> str?, name: str, default: str) -> str {
+    let from_flag = flag(name)
+    if let some(v) = from_flag {
+        return v
+    }
+    let env_name = "LINKBOX_" + name.to_upper().replace("-", "_")
+    return env(env_name) or default
+}
+
+// Checks `host:port`, with the port from 0 to 65535 (0 lets the system pick one).
+pub fn check_listen(text: str) -> Result[()] {
+    let (host, port_text) = text.rsplit_once(":") or {
+        return err(error("--listen needs HOST:PORT, got `{text}`"))
+    }
+    if host.is_empty() {
+        return err(error("--listen needs a host before the colon, got `{text}`"))
+    }
+    let port = str.parse_int(port_text) or {
+        return err(error("--listen has a port that is not a number: `{port_text}`"))
+    }
+    if port < 0 || port > 65535 {
+        return err(error("--listen has a port out of range: {port}"))
+    }
+    return ok(())
+}
+
+// The base address, checked as a URL and written without a trailing slash.
+pub fn check_base_url(text: str) -> Result[str] {
+    if text.is_empty() {
+        return ok("")
+    }
+    let parsed = url.parse(text) or {
+        return err(error("--base-url is not a valid URL: `{text}`"))
+    }
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        return err(error("--base-url must start with http:// or https://"))
+    }
+    if parsed.host.is_none() || parsed.query.is_some() || parsed.fragment.is_some() {
+        return err(error("--base-url must be a host with an optional path, got `{text}`"))
+    }
+    let mut written = url.format(parsed)?
+    while written.ends_with("/") {
+        written = written[0..written.len() - 1]
+    }
+    return ok(written)
+}
+
+pub fn load(flag: fn(str) -> str?, env: fn(str) -> str?, help: bool) -> Result[Config] {
+    let defaults = Config {}
+    let cfg = Config {
+        listen: setting(flag, env, "listen", defaults.listen),
+        db: setting(flag, env, "db", defaults.db),
+        token: setting(flag, env, "token", ""),
+        base_url: check_base_url(setting(flag, env, "base-url", ""))?,
+        log_level: setting(flag, env, "log-level", defaults.log_level),
+        max_limit: str
+            .parse_int(setting(flag, env, "max-limit", "{defaults.max_limit}"))
+            .context("--max-limit must be a whole number")?,
+        grace: str
+            .parse_float(setting(flag, env, "grace", "{defaults.grace}"))
+            .context("--grace must be a number of seconds")?,
+        help: help,
+    }
+    if help {
+        return ok(cfg)
+    }
+    check_listen(cfg.listen)?
+    if cfg.token.len() < 8 {
+        return err(
+            error(
+                "an API token of at least 8 characters is required: set LINKBOX_TOKEN or --token",
+            ),
+        )
+    }
+    if cfg.max_limit < 1 || cfg.max_limit > 1000 {
+        return err(error("--max-limit must be between 1 and 1000"))
+    }
+    if cfg.grace < 0.0 {
+        return err(error("--grace cannot be negative"))
+    }
+    if !["debug", "info", "warn", "error"].contains(cfg.log_level) {
+        return err(error("--log-level must be debug, info, warn or error"))
+    }
+    return ok(cfg)
+}
+
+fn lookup(pairs: Map[str, str]) -> fn(str) -> str? {
+    return fn(name) => pairs.get(name)
+}
+
+test "defaults apply when nothing is set, except the token which is required" {
+    assert(load(lookup({:}), lookup({:}), false).is_err())
+    let cfg = load(lookup({:}), lookup({"LINKBOX_TOKEN": "secret-token"}), false).expect("config")
+    assert_eq(cfg.listen, "127.0.0.1:8080")
+    assert_eq(cfg.db, "linkbox.db")
+    assert_eq(cfg.max_limit, 100)
+}
+
+test "a flag wins over the environment" {
+    let flags = {"listen": "0.0.0.0:9000", "token": "from-the-flag"}
+    let env = {
+        "LINKBOX_LISTEN": "127.0.0.1:1",
+        "LINKBOX_TOKEN": "from-the-env!",
+        "LINKBOX_DB": "x.db",
+    }
+    let cfg = load(lookup(flags), lookup(env), false).expect("config")
+    assert_eq(cfg.listen, "0.0.0.0:9000")
+    assert_eq(cfg.token, "from-the-flag")
+    assert_eq(cfg.db, "x.db")
+}
+
+test "bad settings are refused with a message that names them" {
+    let good = {"token": "secret-token"}
+    let cases = [
+        ({"listen": "nocolon"}, "--listen"),
+        ({"listen": "host:99999"}, "port out of range"),
+        ({"listen": "host:abc"}, "not a number"),
+        ({"max-limit": "0"}, "--max-limit"),
+        ({"max-limit": "many"}, "--max-limit"),
+        ({"log-level": "loud"}, "--log-level"),
+        ({"base-url": "ftp://x/"}, "--base-url"),
+        ({"base-url": "not a url"}, "--base-url"),
+        ({"token": "short"}, "token"),
+    ]
+    for (extra, wanted) in cases {
+        let flags = {"token": good["token"]}
+        for (k, v) in extra {
+            flags[k] = v
+        }
+        let e = load(lookup(flags), lookup({:}), false).err().expect("an error for {extra}")
+        assert("{e}".contains(wanted), "the message `{e}` should mention `{wanted}`")
+    }
+}
+
+test "the base url is kept without a trailing slash" {
+    assert_eq(
+        check_base_url("https://links.example.com/").expect("ok"),
+        "https://links.example.com",
+    )
+    assert_eq(
+        check_base_url("HTTP://Example.com:8080/box//").expect("ok"),
+        "http://example.com:8080/box",
+    )
+    assert_eq(check_base_url("").expect("ok"), "")
+    assert(check_base_url("https://x.example/?a=1").is_err())
+}
+
+test "port 0 is accepted for tests" {
+    assert(check_listen("127.0.0.1:0").is_ok())
+    assert(check_listen("[::1]:80").is_ok())
+}

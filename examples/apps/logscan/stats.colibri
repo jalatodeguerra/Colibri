@@ -1,0 +1,229 @@
+// stats: the numbers a scan collects. An Acc is filled by one worker and merged with the
+// others, so everything in it can be combined in any order.
+import math
+import model.{Entry, is_error}
+
+class Acc {
+    bucket_secs: int
+    keep_query: bool
+    total: int = 0
+    errors: int = 0
+    unparsed: int = 0
+    filtered_out: int = 0
+    bytes: int = 0
+    first: float = 0.0
+    last: float = 0.0
+    status: Map[int, int] = Map[int, int]()
+    paths: Map[str, int] = Map[str, int]()
+    ips: Map[str, int] = Map[str, int]()
+    levels: Map[str, int] = Map[str, int]()
+    buckets: Map[int, int] = Map[int, int]()
+    bucket_errors: Map[int, int] = Map[int, int]()
+    latencies: List[float] = []
+    bad_samples: List[str] = []
+}
+
+fn new_acc(bucket_secs: int, keep_query: bool) -> Acc {
+    return Acc { bucket_secs: bucket_secs, keep_query: keep_query }
+}
+
+fn bump[K: Hash + Eq](m: Map[K, int], key: K, by: int) {
+    m[key] = m.get_or(key, 0) + by
+}
+
+// The path without its query string, unless the scan was asked to keep it.
+fn path_key(path: str, keep_query: bool) -> str {
+    if keep_query {
+        return path
+    }
+    if let some(i) = path.find("?") {
+        return path[0..i]
+    }
+    return path
+}
+
+impl Acc {
+    fn add(self, e: Entry) {
+        if self.total == 0 {
+            self.first = e.time
+            self.last = e.time
+        } else {
+            self.first = if e.time < self.first { e.time } else { self.first }
+            self.last = if e.time > self.last { e.time } else { self.last }
+        }
+        self.total += 1
+        self.bytes += e.bytes
+        let bad = is_error(e)
+        if bad {
+            self.errors += 1
+        }
+        if e.status > 0 {
+            bump(self.status, e.status, 1)
+        }
+        if !e.path.is_empty() && e.path != "-" {
+            bump(self.paths, path_key(e.path, self.keep_query), 1)
+        }
+        if !e.ip.is_empty() {
+            bump(self.ips, e.ip, 1)
+        }
+        bump(self.levels, e.level, 1)
+        let b = int(math.floor(e.time / float(self.bucket_secs))) * self.bucket_secs
+        bump(self.buckets, b, 1)
+        if bad {
+            bump(self.bucket_errors, b, 1)
+        }
+        if let some(ms) = e.latency_ms {
+            self.latencies.push(ms)
+        }
+    }
+
+    // Folds `b` into `a`. `b` is left alone.
+    fn merge(self, b: Acc) {
+        if b.total > 0 {
+            if self.total == 0 {
+                self.first = b.first
+                self.last = b.last
+            } else {
+                self.first = if b.first < self.first { b.first } else { self.first }
+                self.last = if b.last > self.last { b.last } else { self.last }
+            }
+        }
+        self.total += b.total
+        self.errors += b.errors
+        self.unparsed += b.unparsed
+        self.filtered_out += b.filtered_out
+        self.bytes += b.bytes
+        for (k, v) in b.status {
+            bump(self.status, k, v)
+        }
+        for (k, v) in b.paths {
+            bump(self.paths, k, v)
+        }
+        for (k, v) in b.ips {
+            bump(self.ips, k, v)
+        }
+        for (k, v) in b.levels {
+            bump(self.levels, k, v)
+        }
+        for (k, v) in b.buckets {
+            bump(self.buckets, k, v)
+        }
+        for (k, v) in b.bucket_errors {
+            bump(self.bucket_errors, k, v)
+        }
+        self.latencies.extend(b.latencies)
+        for line in b.bad_samples {
+            if self.bad_samples.len() < 3 {
+                self.bad_samples.push(line)
+            }
+        }
+    }
+
+    // The error rate as a percentage of all entries, 0 when there are none.
+    fn error_rate(self) -> float {
+        if self.total == 0 {
+            return 0.0
+        }
+        return float(self.errors) * 100.0 / float(self.total)
+    }
+}
+
+// The nearest-rank percentile of an already sorted list: the smallest value with at least p
+// percent of the values at or below it.
+fn percentile(sorted: List[float], p: float) -> float {
+    if sorted.is_empty() {
+        return 0.0
+    }
+    let rank = int(math.ceil(p / 100.0 * float(sorted.len())))
+    let i = math.clamp(rank - 1, 0, sorted.len() - 1)
+    return sorted[i]
+}
+
+// The `n` biggest counts, biggest first, ties broken by key so the order never changes.
+fn top[K: Hash + Eq + Ord](m: Map[K, int], n: int) -> List[(K, int)] {
+    let all = m.entries()
+    all.sort_by(fn(x, y) {
+        if x.1 != y.1 {
+            return compare(y.1, x.1)
+        }
+        return compare(x.0, y.0)
+    })
+    if all.len() > n {
+        return all[0..n]
+    }
+    return all
+}
+
+fn sample(time: float, status: int, ms: float?) -> Entry {
+    return Entry {
+        time: time,
+        ip: "9.9.9.9",
+        method: "GET",
+        path: "/a?x=1",
+        status: status,
+        bytes: 10,
+        latency_ms: ms,
+        level: "info",
+        message: "",
+    }
+}
+
+test "percentiles by nearest rank" {
+    let xs = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
+    assert_eq(percentile(xs, 50.0), 5.0)
+    assert_eq(percentile(xs, 90.0), 9.0)
+    assert_eq(percentile(xs, 99.0), 10.0)
+    assert_eq(percentile(xs, 0.0), 1.0)
+    assert_eq(percentile([], 50.0), 0.0)
+}
+
+test "add counts requests, errors, paths and buckets" {
+    let a = new_acc(60, false)
+    a.add(sample(10.0, 200, some(5.0)))
+    a.add(sample(50.0, 500, none))
+    a.add(sample(70.0, 200, some(15.0)))
+    assert_eq(a.total, 3)
+    assert_eq(a.errors, 1)
+    assert_eq(a.paths, {"/a": 3})
+    assert_eq(a.buckets, {0: 2, 60: 1})
+    assert_eq(a.bucket_errors, {0: 1})
+    assert_eq(a.latencies, [5.0, 15.0])
+    assert_eq(a.first, 10.0)
+    assert_eq(a.last, 70.0)
+    assert((a.error_rate() - 33.3333).abs() < 0.001)
+}
+
+test "keep_query keeps the query string in the path key" {
+    let a = new_acc(60, true)
+    a.add(sample(1.0, 200, none))
+    assert_eq(a.paths, {"/a?x=1": 1})
+}
+
+test "merge is the same as adding everything to one" {
+    let a = new_acc(3600, false)
+    let b = new_acc(3600, false)
+    let both = new_acc(3600, false)
+    for i in 0..10 {
+        let e = sample(float(i * 1000), 200 + i % 3 * 100, some(float(i)))
+        both.add(e)
+        if i % 2 == 0 {
+            a.add(e)
+        } else {
+            b.add(e)
+        }
+    }
+    a.merge(b)
+    assert_eq(a.total, both.total)
+    assert_eq(a.errors, both.errors)
+    assert_eq(a.status, both.status)
+    assert_eq(a.buckets, both.buckets)
+    assert_eq(a.latencies.sorted(), both.latencies.sorted())
+    assert_eq(a.first, both.first)
+    assert_eq(a.last, both.last)
+}
+
+test "top orders by count then key" {
+    let m = {"b": 2, "a": 2, "c": 5, "d": 1}
+    assert_eq(top(m, 3), [("c", 5), ("a", 2), ("b", 2)])
+    assert_eq(top(m, 10).len(), 4)
+}

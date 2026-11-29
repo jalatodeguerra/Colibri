@@ -1,0 +1,55 @@
+// Helpers for the tests that need a site on disk: a throwaway folder with a few templates.
+import fs
+import path
+
+// A new empty folder below the system's temporary folder; `name` is part of its name. The
+// test removes it when it is done.
+pub fn temp_site(name: str) -> str {
+    return path.from_native(fs.make_temp_dir("sitegen-test-{name}-").expect("make the folder"))
+}
+
+pub fn write(root: str, rel: str, text: str) {
+    let file = path.join(root, rel)
+    if let some(dir) = path.parent(file) {
+        fs.create_dir(dir).expect("make the folder")
+    }
+    fs.write(file, text).expect("write the file")
+}
+
+pub fn read(root: str, rel: str) -> str {
+    return fs.read(path.join(root, rel)).expect("read the file")
+}
+
+pub const PAGE_TEMPLATE = r"<main>{{ page.title }}|{{ content | raw }}</main>"
+
+// A site with the five templates the build needs and no content.
+pub fn empty_site(name: str) -> str {
+    let root = temp_site(name)
+    write(root, "site.toml", "title = \"Test\"\nbase_url = \"https://t.example\"\n")
+    write(root, "templates/page.html", PAGE_TEMPLATE)
+    write(
+        root,
+        "templates/post.html",
+        r"<post>{{ page.title }}|{{ page.date }}|{{ content | raw }}</post>",
+    )
+    write(
+        root,
+        "templates/index.html",
+        r"<index>{% for p in posts %}[{{ p.title }}]{% end %}</index>",
+    )
+    write(
+        root,
+        "templates/tags.html",
+        r"<tags>{% for t in tags %}[{{ t.name }}:{{ t.count }}]{% end %}</tags>",
+    )
+    write(
+        root,
+        "templates/tag.html",
+        r"<tag>{{ tag.name }}{% for p in tag_posts %}[{{ p.title }}]{% end %}</tag>",
+    )
+    return root
+}
+
+pub fn post(title: str, date: str, tags: str, body: str) -> str {
+    return "---\ntitle: {title}\ndate: {date}\ntags: [{tags}]\n---\n{body}\n"
+}

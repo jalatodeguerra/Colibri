@@ -1,0 +1,43 @@
+// The Atom feed of the newest posts.
+import site.content
+import site.context
+import site.util
+
+// `posts` must already be sorted newest first, with their `html` rendered.
+pub fn atom(site: context.Site, posts: List[content.Page]) -> str {
+    let cfg = site.cfg
+    let base = cfg.base_url
+    let shown = if posts.len() > cfg.feed_limit { posts[0..cfg.feed_limit] } else { posts }
+    let updated = if shown.is_empty() { "1970-01-01T00:00:00Z" } else { context.iso(shown[0].date) }
+    let out = StrBuilder()
+    out.push("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
+    out.push("<feed xmlns=\"http://www.w3.org/2005/Atom\">\n")
+    out.push("  <title>{util.xml_escape(cfg.title)}</title>\n")
+    if cfg.description != "" {
+        out.push("  <subtitle>{util.xml_escape(cfg.description)}</subtitle>\n")
+    }
+    out.push("  <link href=\"{base}/feed.xml\" rel=\"self\"/>\n")
+    out.push("  <link href=\"{base}/\"/>\n")
+    out.push("  <id>{base}/</id>\n")
+    out.push("  <updated>{updated}</updated>\n")
+    if cfg.author != "" {
+        out.push("  <author><name>{util.xml_escape(cfg.author)}</name></author>\n")
+    }
+    for p in shown {
+        out.push("  <entry>\n")
+        out.push("    <title>{util.xml_escape(p.title)}</title>\n")
+        out.push("    <link href=\"{base}{p.url}\"/>\n")
+        out.push("    <id>{base}{p.url}</id>\n")
+        out.push("    <updated>{context.iso(p.date)}</updated>\n")
+        for t in p.tags {
+            out.push("    <category term=\"{util.escape(t)}\"/>\n")
+        }
+        if p.summary != "" {
+            out.push("    <summary>{util.xml_escape(p.summary)}</summary>\n")
+        }
+        out.push("    <content type=\"html\">{util.xml_escape(p.html)}</content>\n")
+        out.push("  </entry>\n")
+    }
+    out.push("</feed>\n")
+    return out.to_str()
+}

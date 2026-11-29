@@ -1,0 +1,245 @@
+// output: writes sections as a text table, JSON or CSV.
+import csv
+import json
+import math
+import report.{Cell, Section, show_cell}
+import str
+
+const BAR_WIDTH = 24
+
+fn is_format(name: str) -> bool {
+    return ["table", "json", "csv"].contains(name)
+}
+
+fn render(sections: List[Section], format: str, pretty: bool) -> Result[str] {
+    return match format {
+        "table" => ok(render_table(sections))
+        "json"  => render_json(sections, pretty)
+        "csv"   => ok(render_csv(sections))
+        _       => err(error("unknown output format `{format}` (use table, json or csv)"))
+    }
+}
+
+// The width of a string in characters, not bytes, so accented paths line up.
+fn width(s: str) -> int {
+    let mut n = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    return n
+}
+
+fn is_number(c: Cell) -> bool {
+    return match c {
+        Text(_) => false
+        _       => true
+    }
+}
+
+fn cell_count(c: Cell) -> int {
+    return match c {
+        Int(n) => n
+        _      => 0
+    }
+}
+
+fn pad_cell(c: Cell, w: int, right: bool) -> str {
+    let s = show_cell(c)
+    if right {
+        return s.pad_left(w)
+    }
+    return s.pad_right(w)
+}
+
+fn pad_head(name: str, w: int, right: bool) -> str {
+    if right {
+        return name.pad_left(w)
+    }
+    return name.pad_right(w)
+}
+
+fn table_section(s: Section, out: StrBuilder) {
+    out.push("== {s.title} ==\n")
+    if s.rows.is_empty() {
+        out.push("(nothing)\n")
+        return
+    }
+    let cols = s.columns.len()
+    let widths: List[int] = s.columns.map(fn(c) => width(c))
+    let numeric: List[bool] = []
+    for i in 0..cols {
+        numeric.push(is_number(s.rows[0][i]) || (s.kv && i == 1))
+    }
+    for row in s.rows {
+        for i in 0..cols {
+            widths[i] = widths[i].max(width(show_cell(row[i])))
+        }
+    }
+    let mut maxbar = 0
+    if s.bar >= 0 {
+        for row in s.rows {
+            maxbar = maxbar.max(cell_count(row[s.bar]))
+        }
+    }
+    let head: List[str] = []
+    for i in 0..cols {
+        head.push(pad_head(s.columns[i], widths[i], numeric[i]))
+    }
+    out.push(str.trim_end(head.join("  ")) + "\n")
+    out.push(widths.map(fn(w) => str.repeat("-", w)).join("  ") + "\n")
+    for row in s.rows {
+        let cells: List[str] = []
+        for i in 0..cols {
+            cells.push(pad_cell(row[i], widths[i], numeric[i]))
+        }
+        let mut line = str.trim_end(cells.join("  "))
+        if s.bar >= 0 && maxbar > 0 {
+            let n = (cell_count(row[s.bar]) * BAR_WIDTH + maxbar - 1) / maxbar
+            line += "  " + str.repeat("#", n)
+        }
+        out.push(line + "\n")
+    }
+}
+
+fn render_table(sections: List[Section]) -> str {
+    let out = StrBuilder()
+    let mut first = true
+    for s in sections {
+        if !first {
+            out.push("\n")
+        }
+        first = false
+        table_section(s, out)
+    }
+    return out.to_str()
+}
+
+fn cell_json(c: Cell) -> json.Value {
+    return match c {
+        Int(n) => json.Value.int(n)
+        Num(x, d) => {
+            let k = math.pow(10.0, float(d))
+            json.Value.float(math.round(x * k) / k)
+        }
+        Text(s) => json.Value.str(s)
+    }
+}
+
+fn section_json(s: Section) -> json.Value {
+    if s.kv {
+        let m = Map[str, json.Value]()
+        for row in s.rows {
+            m[show_cell(row[0])] = cell_json(row[1])
+        }
+        return json.Value.map(m)
+    }
+    let rows: List[json.Value] = []
+    for row in s.rows {
+        let m = Map[str, json.Value]()
+        for i in 0..s.columns.len() {
+            m[s.columns[i]] = cell_json(row[i])
+        }
+        rows.push(json.Value.map(m))
+    }
+    return json.Value.list(rows)
+}
+
+fn render_json(sections: List[Section], pretty: bool) -> Result[str] {
+    let doc = Map[str, json.Value]()
+    for s in sections {
+        doc[s.name] = section_json(s)
+    }
+    let v = json.Value.map(doc)
+    if pretty {
+        return json.pretty(v)
+    }
+    return v.to_json()
+}
+
+// One section is plain CSV. With several, each block gets a leading `report` column and the
+// blocks are separated by a blank line.
+fn render_csv(sections: List[Section]) -> str {
+    let blocks: List[str] = []
+    let many = sections.len() > 1
+    for s in sections {
+        let records: List[List[str]] = []
+        let head = if many { with_first("report", s.columns) } else { s.columns }
+        records.push(head)
+        for row in s.rows {
+            let r = row.map(fn(c) => show_cell(c))
+            records.push(if many { with_first(s.name, r) } else { r })
+        }
+        blocks.push(csv.write(records).replace("\r\n", "\n"))
+    }
+    return blocks.join("\n")
+}
+
+// A new list with `first` in front of `rest`.
+fn with_first(first: str, rest: List[str]) -> List[str] {
+    let out = [first]
+    out.extend(rest)
+    return out
+}
+
+fn demo() -> List[Section] {
+    return [
+        Section {
+            name: "paths",
+            title: "Top paths",
+            columns: ["path", "count", "pct"],
+            rows: [
+                [Cell.Text(s: "/a"), Cell.Int(n: 30), Cell.Num(x: 75.0, digits: 1)],
+                [Cell.Text(s: "/é,b"), Cell.Int(n: 10), Cell.Num(x: 25.0, digits: 1)],
+            ],
+            kv: false,
+            bar: 1,
+        },
+        Section {
+            name: "summary",
+            title: "Summary",
+            columns: ["metric", "value"],
+            rows: [
+                [Cell.Text(s: "requests"), Cell.Int(n: 40)],
+                [Cell.Text(s: "rate"), Cell.Num(x: 2.5, digits: 2)],
+            ],
+            kv: true,
+            bar: -1,
+        },
+    ]
+}
+
+test "table aligns numbers right and draws bars" {
+    let t = render_table(demo())
+    let lines = t.split("\n")
+    assert_eq(lines[0], "== Top paths ==")
+    assert_eq(lines[1], "path  count   pct")
+    assert_eq(lines[2], "----  -----  ----")
+    assert_eq(lines[3], "/a       30  75.0  " + str.repeat("#", 24))
+    assert_eq(lines[4], "/é,b     10  25.0  " + str.repeat("#", 8))
+    assert(t.contains("== Summary ==\nmetric    value"))
+}
+
+test "json has typed values, keyed by section" {
+    let s = render_json(demo(), false).expect("json")
+    assert_eq(
+        s,
+        r#"{"paths":[{"path":"/a","count":30,"pct":75.0},{"path":"/é,b","count":10,"pct":25.0}],"summary":{"requests":40,"rate":2.5}}"#,
+    )
+}
+
+test "csv quotes what it must, and prefixes the report name when there are several" {
+    let one = render_csv([demo()[0]])
+    assert_eq(one, "path,count,pct\n/a,30,75.0\n\"/é,b\",10,25.0\n")
+    let both = render_csv(demo())
+    assert(both.contains("report,path,count,pct\npaths,/a,30,75.0\n"))
+    assert(both.contains("\n\nreport,metric,value\nsummary,requests,40\n"))
+}
+
+test "an empty section says so" {
+    let s = Section { name: "x", title: "Empty", columns: ["a"], rows: [], kv: false, bar: -1 }
+    assert_eq(render_table([s]), "== Empty ==\n(nothing)\n")
+}
+
+test "unknown output format" {
+    assert(render([], "xml", false).is_err())
+}

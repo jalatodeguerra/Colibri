@@ -1,0 +1,50 @@
+import site.frontmatter
+
+test "a page with no front matter is all body" {
+    let p = frontmatter.parse("# Hi\n\ntext").expect("parses")
+    assert_eq(p.body, "# Hi\n\ntext")
+    assert_eq(p.meta.title, "")
+    assert(!p.meta.draft)
+}
+
+test "every known key is read" {
+    let src = "---\ntitle: \"Hello: world\"\ndate: 2026-03-01\ntags: [intro, 'two words', meta]\ndraft: true\nlayout: wide\nsummary: short\nauthor: Ana\n---\nBody line\nSecond"
+    let p = frontmatter.parse(src).expect("parses")
+    assert_eq(p.meta.title, "Hello: world")
+    assert_eq(p.meta.date, "2026-03-01")
+    assert_eq(p.meta.tags, ["intro", "two words", "meta"])
+    assert(p.meta.draft)
+    assert_eq(p.meta.layout, "wide")
+    assert_eq(p.meta.summary, "short")
+    assert_eq(p.meta.extra.get("author"), some("Ana"))
+    assert_eq(p.body, "Body line\nSecond")
+}
+
+test "tags can be a bare comma list" {
+    assert_eq(frontmatter.parse_list("a, b,,c "), ["a", "b", "c"])
+    assert_eq(frontmatter.parse_list("[]"), [])
+    assert_eq(frontmatter.parse_list(""), [])
+}
+
+test "comments and blank lines are skipped" {
+    let p = frontmatter.parse("---\n# a comment\n\ntitle: T\n---\nx").expect("parses")
+    assert_eq(p.meta.title, "T")
+}
+
+test "an unclosed block is an error" {
+    let r = frontmatter.parse("---\ntitle: T\nbody")
+    assert(r.is_err())
+    assert(r.err().expect("an error").message().contains("not closed"))
+}
+
+test "a line with no colon names its line" {
+    let r = frontmatter.parse("---\ntitle: T\noops\n---\n")
+    assert(r.err().expect("an error").message().contains("line 3"))
+}
+
+test "a bad date is refused with its line" {
+    let r = frontmatter.parse("---\ntitle: T\ndate: 2026-13-45\n---\n")
+    assert(r.is_err())
+    let msg = "{r.err().expect("an error")}"
+    assert(msg.contains("line 3"), msg)
+}

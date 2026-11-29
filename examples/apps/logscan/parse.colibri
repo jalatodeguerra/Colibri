@@ -1,0 +1,261 @@
+// parse: turns one log line into an Entry. Handles the Combined Log Format (with an optional
+// trailing request time in seconds, as nginx's `$request_time` writes it) and JSON lines.
+import datetime
+import json
+import model.{Entry, blank_entry, level_for_status, normalize_level}
+import regex
+import str
+
+const COMBINED = r#"^(\S+) \S+ \S+ \[([^\]]+)\] "([^"]*)" (\d{3}) (\d+|-)(?: "([^"]*)" "([^"]*)")?(?: (\d+(?:\.\d+)?))?\s*$"#
+
+const TIME_KEYS = ["time", "timestamp", "ts", "@timestamp", "t", "datetime"]
+const LEVEL_KEYS = ["level", "lvl", "severity", "loglevel"]
+const MESSAGE_KEYS = ["msg", "message", "event"]
+const PATH_KEYS = ["path", "url", "uri", "request_path"]
+const METHOD_KEYS = ["method", "verb"]
+const IP_KEYS = ["ip", "remote_addr", "client_ip", "client", "host"]
+const STATUS_KEYS = ["status", "status_code", "code"]
+const BYTES_KEYS = ["bytes", "size", "response_size"]
+const LATENCY_MS_KEYS = ["latency_ms", "duration_ms", "elapsed_ms", "took_ms"]
+const LATENCY_SEC_KEYS = ["latency", "duration", "elapsed", "request_time", "response_time"]
+
+class Parser {
+    format: str
+    combined: regex.Regex
+}
+
+// `format` is "auto", "combined" or "json".
+fn new_parser(format: str) -> Result[Parser] {
+    if !["auto", "combined", "json"].contains(format) {
+        return err(error("unknown format `{format}` (use auto, combined or json)"))
+    }
+    let re = regex.compile(COMBINED).context("compiling the combined log pattern")?
+    return ok(Parser { format: format, combined: re })
+}
+
+// What a line looks like at a glance: a `{` first means JSON.
+fn detect(line: str) -> str {
+    if line.starts_with("{{") {
+        return "json"
+    }
+    return "combined"
+}
+
+// The entry of one line, or none when the line is not in the format.
+fn parse_line(p: Parser, line: str) -> Entry? {
+    let kind = if p.format == "auto" { detect(line) } else { p.format }
+    if kind == "json" {
+        return parse_json_line(line)
+    }
+    return parse_combined_line(p, line)
+}
+
+fn parse_combined_line(p: Parser, line: str) -> Entry? {
+    let c = p.combined.captures(line)?
+    let time = parse_clf_time(c.get(2)?)?
+    let (method, path) = split_request(c.get(3)?)
+    let status = str.parse_int(c.get(4)?) or {
+        return none
+    }
+    let bytes = str.parse_int(c.get(5)?) or 0
+    let mut latency: float? = none
+    if let some(rt) = c.get(8) {
+        if let ok(secs) = str.parse_float(rt) {
+            latency = some(secs * 1000.0)
+        }
+    }
+    return some(
+        Entry {
+            time: time,
+            ip: c.get(1)?,
+            method: method,
+            path: path,
+            status: status,
+            bytes: bytes,
+            latency_ms: latency,
+            level: level_for_status(status),
+            message: "",
+        },
+    )
+}
+
+// `GET /a/b?x=1 HTTP/1.1` is ("GET", "/a/b?x=1"); a request that is not like that is kept whole.
+fn split_request(request: str) -> (str, str) {
+    let parts = request.split(" ")
+    if parts.len() >= 2 {
+        return (parts[0], parts[1])
+    }
+    return ("", request)
+}
+
+// `10/Oct/2023:13:55:36 +0000`
+fn parse_clf_time(text: str) -> float? {
+    let dt = datetime.parse(text, "%d/%b/%Y:%H:%M:%S %z") or {
+        return none
+    }
+    return some(datetime.to_unix(dt))
+}
+
+// A time as people write it: ISO 8601, `2023-10-10 13:55:36`, `2023-10-10 13:55`, a bare date,
+// or Unix seconds (milliseconds when the number is that big). All of them are UTC unless they
+// say otherwise.
+fn parse_time(text: str) -> float? {
+    let t = text.trim()
+    if t.is_empty() {
+        return none
+    }
+    if let ok(n) = str.parse_float(t) {
+        if n > 100000000000.0 {
+            return some(n / 1000.0)
+        }
+        return some(n)
+    }
+    if let ok(dt) = datetime.parse_iso(t) {
+        return some(datetime.to_unix(dt))
+    }
+    for pattern in [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d",
+    ] {
+        if let ok(dt) = datetime.parse(t, pattern) {
+            return some(datetime.to_unix(dt))
+        }
+    }
+    return none
+}
+
+fn first_value(v: json.Value, keys: List[str]) -> json.Value? {
+    for k in keys {
+        if let some(x) = v.get(k) {
+            if !x.is_null() {
+                return some(x)
+            }
+        }
+    }
+    return none
+}
+
+fn text_field(v: json.Value, keys: List[str]) -> str? {
+    let x = first_value(v, keys)?
+    if let some(s) = x.as_str() {
+        return some(s)
+    }
+    return some("{x}")
+}
+
+fn number_field(v: json.Value, keys: List[str]) -> float? {
+    let x = first_value(v, keys)?
+    if let some(n) = x.as_float() {
+        return some(n)
+    }
+    let s = x.as_str()?
+    if let ok(n) = str.parse_float(s.trim()) {
+        return some(n)
+    }
+    return none
+}
+
+fn parse_json_line(line: str) -> Entry? {
+    let v = json.parse(line) or {
+        return none
+    }
+    if v.kind() != "map" {
+        return none
+    }
+    let raw_time = first_value(v, TIME_KEYS)?
+    let time = if let some(n) = raw_time.as_float() {
+        parse_time("{n}")?
+    } else {
+        parse_time(raw_time.as_str()?)?
+    }
+    let mut e = blank_entry()
+    e.time = time
+    e.ip = text_field(v, IP_KEYS) or ""
+    e.method = text_field(v, METHOD_KEYS) or ""
+    e.path = text_field(v, PATH_KEYS) or ""
+    e.message = text_field(v, MESSAGE_KEYS) or ""
+    e.status = int(number_field(v, STATUS_KEYS) or 0.0)
+    e.bytes = int(number_field(v, BYTES_KEYS) or 0.0)
+    if let some(ms) = number_field(v, LATENCY_MS_KEYS) {
+        e.latency_ms = some(ms)
+    } else if let some(secs) = number_field(v, LATENCY_SEC_KEYS) {
+        e.latency_ms = some(secs * 1000.0)
+    }
+    if let some(l) = text_field(v, LEVEL_KEYS) {
+        e.level = normalize_level(l)
+    } else if e.status > 0 {
+        e.level = level_for_status(e.status)
+    }
+    return some(e)
+}
+
+test "a combined line with a request time" {
+    let p = new_parser("auto").expect("parser")
+    let line = r#"203.0.113.5 - bob [10/Oct/2023:13:55:36 +0000] "GET /api/items?id=3 HTTP/1.1" 200 2326 "-" "curl/8" 0.123"#
+    let e = parse_line(p, line).expect("parsed")
+    assert_eq(e.ip, "203.0.113.5")
+    assert_eq(e.method, "GET")
+    assert_eq(e.path, "/api/items?id=3")
+    assert_eq(e.status, 200)
+    assert_eq(e.bytes, 2326)
+    assert_eq(e.level, "info")
+    assert_eq(e.latency_ms, some(123.0))
+    assert_eq(e.time, 1696946136.0)
+}
+
+test "a combined line without referer, agent or time, and with a dash for bytes" {
+    let p = new_parser("combined").expect("parser")
+    let e = parse_line(
+        p,
+        r#"10.0.0.1 - - [01/Jan/2024:00:00:00 +0200] "POST /login HTTP/1.0" 503 -"#,
+    ).expect("parsed")
+    assert_eq(e.bytes, 0)
+    assert_eq(e.latency_ms, none)
+    assert_eq(e.level, "error")
+    assert_eq(e.time, 1704067200.0 - 7200.0)
+}
+
+test "a json line with the usual field names" {
+    let p = new_parser("auto").expect("parser")
+    let e = parse_line(
+        p,
+        r#"{"time":"2023-10-10T13:55:36Z","level":"WARNING","msg":"slow","path":"/x","status":"404","duration_ms":12.5}"#,
+    ).expect("parsed")
+    assert_eq(e.time, 1696946136.0)
+    assert_eq(e.level, "warn")
+    assert_eq(e.message, "slow")
+    assert_eq(e.status, 404)
+    assert_eq(e.latency_ms, some(12.5))
+}
+
+test "json times can be unix seconds or milliseconds, and latency can be in seconds" {
+    let p = new_parser("json").expect("parser")
+    let a = parse_line(p, r#"{"ts":1696946136,"level":"info","msg":"a"}"#).expect("a")
+    let b = parse_line(p, r#"{"ts":1696946136000,"latency":0.25}"#).expect("b")
+    assert_eq(a.time, 1696946136.0)
+    assert_eq(b.time, 1696946136.0)
+    assert_eq(b.latency_ms, some(250.0))
+}
+
+test "lines that are not in the format give none" {
+    let p = new_parser("auto").expect("parser")
+    assert_eq(parse_line(p, "hello"), none)
+    assert_eq(parse_line(p, "{{not json"), none)
+    assert_eq(parse_line(p, r#"{"level":"info"}"#), none)
+    let c = new_parser("combined").expect("parser")
+    assert_eq(parse_line(c, r#"{"time":1}"#), none)
+}
+
+test "times as people write them" {
+    assert_eq(parse_time("2023-10-10"), some(1696896000.0))
+    assert_eq(parse_time("2023-10-10 13:55"), some(1696946100.0))
+    assert_eq(parse_time("2023-10-10T13:55:36+01:00"), some(1696942536.0))
+    assert_eq(parse_time("nonsense"), none)
+}
+
+test "an unknown format is an error" {
+    assert(new_parser("xml").is_err())
+}

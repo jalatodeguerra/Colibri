@@ -1,0 +1,478 @@
+// The template language.
+//
+//   {{ page.title }}                 a value, HTML-escaped
+//   {{ content | raw }}              unescaped; other filters: upper, lower, date:"%B %-d, %Y"
+//   {% for p in posts %} ... {% end %}      a loop; `loop.index`, `loop.first`, `loop.last`
+//   {% if page.draft %} ... {% else %} ... {% end %}
+//   {% if not tags %}, {% if page.layout == "wide" %}, {% if x != "y" %}, {% if a == b %}
+//   {% include "partials/header" %}  another template, rendered with the same variables
+//   {% layout "base" %}              wrap this template's output in `base` as `content`
+//   {# a comment #}
+//
+// A name that does not exist is an error with the template name and line, so a typo cannot
+// quietly produce an empty page. `if` is the exception: a missing name is false there.
+import datetime
+import site.util
+import str
+
+// ---- the values a template sees ----
+
+// One scope of variables. A loop makes a child scope. `vars` holds plain values under their
+// full dotted name ("site.title"), `lists` the lists a `for` can walk, and `objs` the items
+// of the loop variables (`p.title` looks up `title` in `objs["p"]`).
+pub class Ctx {
+    vars: Map[str, str] = {:}
+    lists: Map[str, List[Ctx]] = {:}
+    objs: Map[str, Ctx] = {:}
+    parent: Ctx? = none
+}
+
+impl Ctx {
+    pub fn set(self, name: str, value: str) {
+        self.vars[name] = value
+    }
+
+    pub fn set_list(self, name: str, items: List[Ctx]) {
+        self.lists[name] = items
+    }
+
+    // A list of plain values: each item answers to the loop variable itself.
+    pub fn set_strings(self, name: str, items: List[str]) {
+        self.lists[name] = items.map(fn(s) => scalar(s))
+    }
+
+    pub fn child(self) -> Ctx {
+        return Ctx { parent: some(self) }
+    }
+
+    pub fn lookup(self, path: str) -> str? {
+        if let some(v) = self.vars.get(path) {
+            return some(v)
+        }
+        let (head, rest) = path.split_once(".") or {
+            if let some(item) = self.objs.get(path) {
+                return item.vars.get("")
+            }
+            return self.up(fn(p) => p.lookup(path))
+        }
+        if let some(item) = self.objs.get(head) {
+            if let some(v) = item.lookup(rest) {
+                return some(v)
+            }
+        }
+        return self.up(fn(p) => p.lookup(path))
+    }
+
+    pub fn lookup_list(self, path: str) -> List[Ctx]? {
+        if let some(items) = self.lists.get(path) {
+            return some(items)
+        }
+        if let some((head, rest)) = path.split_once(".") {
+            if let some(item) = self.objs.get(head) {
+                if let some(items) = item.lookup_list(rest) {
+                    return some(items)
+                }
+            }
+        }
+        if let some(p) = self.parent {
+            return p.lookup_list(path)
+        }
+        return none
+    }
+
+    fn up(self, f: fn(Ctx) -> str?) -> str? {
+        if let some(p) = self.parent {
+            return f(p)
+        }
+        return none
+    }
+}
+
+// An item holding one plain value, for lists of strings.
+pub fn scalar(value: str) -> Ctx {
+    let c = Ctx {}
+    c.vars[""] = value
+    return c
+}
+
+pub fn truthy(value: str?) -> bool {
+    return match value {
+        some(v) => v != "" && v != "false"
+        none    => false
+    }
+}
+
+// ---- parsed templates ----
+
+const VAR_OPEN = r"{{"
+const VAR_CLOSE = r"}}"
+const TAG_OPEN = r"{%"
+const TAG_CLOSE = r"%}"
+const NOTE_OPEN = r"{#"
+const NOTE_CLOSE = r"#}"
+
+struct Filter {
+    name: str
+    arg: str
+}
+
+struct Cond {
+    path: str
+    negate: bool
+    // What to compare with, when the condition is `path == "text"`, `path != "text"` or
+    // `path == other.path`: the text itself, or the name of a variable.
+    equals: str? = none
+    literal: bool = true
+}
+
+enum Node {
+    Text(text: str)
+    Var(path: str, filters: List[Filter], line: int)
+    For(item: str, list: str, body: List[Node], line: int)
+    If(cond: Cond, then: List[Node], other: List[Node], line: int)
+    Include(name: str, line: int)
+}
+
+pub class Template {
+    name: str
+    nodes: List[Node]
+    layout: str?
+}
+
+enum Tok {
+    Text(text: str)
+    Out(expr: str, line: int)
+    Tag(body: str, line: int)
+}
+
+// Cuts the source into text, `{{ }}` and `{% %}` pieces. Comments vanish.
+fn tokenize(name: str, src: str) -> Result[List[Tok]] {
+    let toks = List[Tok]()
+    let mut line = 1
+    let mut rest = src
+    while rest != "" {
+        let (at, open) = next_open(rest) or {
+            toks.push(Tok.Text(text: rest))
+            break
+        }
+        if at > 0 {
+            toks.push(Tok.Text(text: rest[0..at]))
+            line += count_lines(rest[0..at])
+        }
+        let close = if open == VAR_OPEN {
+            VAR_CLOSE
+        } else if open == TAG_OPEN {
+            TAG_CLOSE
+        } else {
+            NOTE_CLOSE
+        }
+        let after = rest[at + 2..rest.len()]
+        let end = after.find(close) or {
+            return err(error("{name}:{line}: `{open}` is never closed"))
+        }
+        let inner = after[0..end].trim()
+        if open == VAR_OPEN {
+            toks.push(Tok.Out(expr: inner, line: line))
+        } else if open == TAG_OPEN {
+            toks.push(Tok.Tag(body: inner, line: line))
+        }
+        line += count_lines(after[0..end])
+        rest = after[end + 2..after.len()]
+    }
+    return ok(toks)
+}
+
+fn count_lines(text: str) -> int {
+    let mut n = 0
+    for b in text.bytes() {
+        if b == 10 {
+            n += 1
+        }
+    }
+    return n
+}
+
+// The earliest `{{`, `{%` or `{#` in the text, with its byte offset.
+fn next_open(text: str) -> (int, str)? {
+    let mut best: (int, str)? = none
+    for open in [VAR_OPEN, TAG_OPEN, NOTE_OPEN] {
+        if let some(at) = text.find(open) {
+            let better = match best {
+                some((b, _)) => at < b
+                none         => true
+            }
+            if better {
+                best = some((at, open))
+            }
+        }
+    }
+    return best
+}
+
+class Cursor {
+    toks: List[Tok]
+    pos: int = 0
+}
+
+// Why a block ended: the end of the input, `end`, or `else`.
+enum Stop {
+    Eof
+    End
+    Else
+}
+
+pub fn parse(name: str, src: str) -> Result[Template] {
+    let cur = Cursor { toks: tokenize(name, src)? }
+    let layout_tag = List[str]()
+    let (nodes, stop) = parse_block(name, cur, layout_tag)?
+    match stop {
+        Eof  => {}
+        End  => return err(error("{name}: `end` with nothing to close"))
+        Else => return err(error("{name}: `else` outside an `if`"))
+    }
+    let layout = layout_tag.first()
+    return ok(Template { name: name, nodes: nodes, layout: layout })
+}
+
+fn words(text: str) -> List[str] {
+    return text.split(" ").filter(fn(w) => w != "")
+}
+
+fn quoted(name: str, line: int, text: str) -> Result[str] {
+    let t = text.trim()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        return ok(t[1..t.len() - 1])
+    }
+    return err(error("{name}:{line}: expected a quoted text, found `{t}`"))
+}
+
+fn parse_block(name: str, cur: Cursor, layout_tag: List[str]) -> Result[(List[Node], Stop)] {
+    let nodes = List[Node]()
+    while cur.pos < cur.toks.len() {
+        let tok = cur.toks[cur.pos]
+        cur.pos += 1
+        match tok {
+            Text(text)      => nodes.push(Node.Text(text: text))
+            Out(expr, line) => nodes.push(parse_output(name, expr, line)?)
+            Tag(body, line) => {
+                let ws = words(body)
+                if ws.is_empty() {
+                    return err(error("{name}:{line}: an empty tag"))
+                }
+                let word = ws[0]
+                if word == "end" {
+                    return ok((nodes, Stop.End))
+                } else if word == "else" {
+                    return ok((nodes, Stop.Else))
+                } else if word == "for" {
+                    if ws.len() != 4 || ws[2] != "in" {
+                        return err(error("{name}:{line}: a loop is written `for item in list`"))
+                    }
+                    let (inner, stop) = parse_block(name, cur, layout_tag)?
+                    if stop != Stop.End {
+                        return err(error("{name}:{line}: this `for` is never closed with `end`"))
+                    }
+                    nodes.push(Node.For(item: ws[1], list: ws[3], body: inner, line: line))
+                } else if word == "if" {
+                    let cond = parse_cond(name, line, body[2..body.len()].trim())?
+                    let (then, stop) = parse_block(name, cur, layout_tag)?
+                    let mut other = List[Node]()
+                    if stop == Stop.Else {
+                        let (more, stop2) = parse_block(name, cur, layout_tag)?
+                        if stop2 != Stop.End {
+                            return err(error("{name}:{line}: this `if` is never closed with `end`"))
+                        }
+                        other = more
+                    } else if stop != Stop.End {
+                        return err(error("{name}:{line}: this `if` is never closed with `end`"))
+                    }
+                    nodes.push(Node.If(cond: cond, then: then, other: other, line: line))
+                } else if word == "include" {
+                    nodes.push(
+                        Node.Include(name: quoted(name, line, body[7..body.len()])?, line: line),
+                    )
+                } else if word == "layout" {
+                    layout_tag.push(quoted(name, line, body[6..body.len()])?)
+                } else {
+                    return err(error("{name}:{line}: unknown tag `{word}`"))
+                }
+            }
+        }
+    }
+    return ok((nodes, Stop.Eof))
+}
+
+fn parse_cond(name: str, line: int, text: str) -> Result[Cond] {
+    if text == "" {
+        return err(error("{name}:{line}: `if` needs a condition"))
+    }
+    for (op, negate) in [("==", false), ("!=", true)] {
+        if let some((left, right)) = text.split_once(op) {
+            let rhs = right.trim()
+            if rhs.starts_with("\"") {
+                return ok(
+                    Cond {
+                        path: left.trim(),
+                        negate: negate,
+                        equals: some(quoted(name, line, rhs)?),
+                    },
+                )
+            }
+            return ok(Cond { path: left.trim(), negate: negate, equals: some(rhs), literal: false })
+        }
+    }
+    if text.starts_with("not ") {
+        return ok(Cond { path: text[4..text.len()].trim(), negate: true })
+    }
+    return ok(Cond { path: text, negate: false })
+}
+
+fn parse_output(name: str, expr: str, line: int) -> Result[Node] {
+    let parts = expr.split("|")
+    let path = parts[0].trim()
+    if path == "" {
+        return err(error("{name}:{line}: an output tag has no name in it"))
+    }
+    let filters = List[Filter]()
+    for i in 1..parts.len() {
+        let spec = parts[i].trim()
+        let (fname, arg) = spec.split_once(":") or {
+            (spec, "")
+        }
+        let known = ["raw", "upper", "lower", "date"]
+        if !known.contains(fname.trim()) {
+            return err(
+                error("{name}:{line}: unknown filter `{fname.trim()}` (known: {known.join(", ")})"),
+            )
+        }
+        let a = if arg.trim() == "" { "" } else { quoted(name, line, arg)? }
+        filters.push(Filter { name: fname.trim(), arg: a })
+    }
+    return ok(Node.Var(path: path, filters: filters, line: line))
+}
+
+// ---- rendering ----
+
+// Every template of a site, by name ("page", "partials/header").
+pub class Templates {
+    items: Map[str, Template] = {:}
+}
+
+impl Templates {
+    pub fn add(self, t: Template) {
+        self.items[t.name] = t
+    }
+
+    pub fn has(self, name: str) -> bool => self.items.contains_key(name)
+
+    pub fn names(self) -> List[str] => self.items.keys()
+
+    // Renders the template `name`, then its layout chain around it.
+    pub fn render(self, name: str, ctx: Ctx) -> Result[str] {
+        let mut current = ctx
+        let mut tname = name
+        let mut depth = 0
+        while true {
+            let t = self.items.get(tname) or {
+                return err(error("no template named `{tname}`"))
+            }
+            let out = StrBuilder()
+            render_nodes(self, t.nodes, current, out, t.name, 0)?
+            let wrap = t.layout or {
+                return ok(out.to_str())
+            }
+            depth += 1
+            if depth > 8 {
+                return err(error("layouts nest more than 8 deep at `{tname}`: is there a cycle?"))
+            }
+            current = ctx.child()
+            current.set("content", out.to_str())
+            tname = wrap
+        }
+    }
+}
+
+fn render_nodes(
+    ts: Templates,
+    nodes: List[Node],
+    ctx: Ctx,
+    out: StrBuilder,
+    tname: str,
+    depth: int,
+) -> Result[()] {
+    for node in nodes {
+        match node {
+            Text(text) => out.push(text)
+            Var(path, filters, line) => {
+                let v = ctx.lookup(path) or {
+                    return err(error("{tname}:{line}: `{path}` has no value here"))
+                }
+                out.push(apply_filters(tname, line, v, filters)?)
+            }
+            For(item, list, body, line) => {
+                let items = ctx.lookup_list(list) or {
+                    return err(error("{tname}:{line}: there is no list `{list}`"))
+                }
+                let n = items.len()
+                for (i, it) in items.enumerate() {
+                    let scope = ctx.child()
+                    scope.objs[item] = it
+                    scope.set("loop.index", "{i + 1}")
+                    scope.set("loop.index0", "{i}")
+                    scope.set("loop.length", "{n}")
+                    scope.set("loop.first", if i == 0 { "true" } else { "" })
+                    scope.set("loop.last", if i == n - 1 { "true" } else { "" })
+                    render_nodes(ts, body, scope, out, tname, depth)?
+                }
+            }
+            If(cond, then, other, _) => {
+                let found = ctx.lookup(cond.path)
+                let mut yes = truthy(found)
+                if let some(rhs) = cond.equals {
+                    let other = if cond.literal { rhs } else { ctx.lookup(rhs) or "" }
+                    yes = (found or "") == other
+                    if cond.negate {
+                        yes = !yes
+                    }
+                } else if cond.negate {
+                    yes = !yes
+                }
+                render_nodes(ts, if yes { then } else { other }, ctx, out, tname, depth)?
+            }
+            Include(iname, line) => {
+                if depth >= 16 {
+                    return err(
+                        error("{tname}:{line}: includes nest more than 16 deep at `{iname}`"),
+                    )
+                }
+                let t = ts.items.get(iname) or {
+                    return err(error("{tname}:{line}: there is no template `{iname}` to include"))
+                }
+                render_nodes(ts, t.nodes, ctx, out, t.name, depth + 1)?
+            }
+        }
+    }
+    return ok(())
+}
+
+fn apply_filters(tname: str, line: int, value: str, filters: List[Filter]) -> Result[str] {
+    let mut v = value
+    let mut raw = false
+    for f in filters {
+        if f.name == "raw" {
+            raw = true
+        } else if f.name == "upper" {
+            v = v.to_upper()
+        } else if f.name == "lower" {
+            v = v.to_lower()
+        } else if f.name == "date" {
+            if v != "" {
+                let dt = datetime
+                    .parse_iso(v + "T00:00:00Z")
+                    .context("{tname}:{line}: `{v}` is not a date")?
+                v = datetime.format(dt, f.arg)
+            }
+        }
+    }
+    return ok(if raw { v } else { util.escape(v) })
+}

@@ -1,0 +1,6 @@
+title = "Field Notes"
+base_url = "https://notes.example.org"
+description = "Small essays about building things."
+author = "Ana Ruiz"
+feed_limit = 10
+excerpt_chars = 140

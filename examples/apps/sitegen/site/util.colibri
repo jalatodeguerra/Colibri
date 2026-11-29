@@ -1,0 +1,80 @@
+// Small text helpers shared by the generator: HTML escaping, slugs and path handling.
+import str
+
+// Escapes the characters that matter in HTML text and in a double-quoted attribute.
+pub fn escape(text: str) -> str {
+    if !(text.contains("&") || text.contains("<") || text.contains(">") || text.contains("\"")) {
+        return text
+    }
+    let out = StrBuilder()
+    for c in text.chars() {
+        if c == '&' {
+            out.push("&amp;")
+        } else if c == '<' {
+            out.push("&lt;")
+        } else if c == '>' {
+            out.push("&gt;")
+        } else if c == '"' {
+            out.push("&quot;")
+        } else {
+            out.push_char(c)
+        }
+    }
+    return out.to_str()
+}
+
+pub fn is_alnum(c: char) -> bool {
+    let n = str.ord(c)
+    return (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122) || n > 127
+}
+
+pub fn is_digit(c: char) -> bool {
+    let n = str.ord(c)
+    return n >= 48 && n <= 57
+}
+
+// "Hello, World!" becomes "hello-world": lower case, runs of other characters become one dash.
+pub fn slugify(text: str) -> str {
+    let out = StrBuilder()
+    let mut pending = false
+    for c in text.to_lower().chars() {
+        if is_alnum(c) {
+            if pending && !out.is_empty() {
+                out.push_char('-')
+            }
+            pending = false
+            out.push_char(c)
+        } else {
+            pending = true
+        }
+    }
+    return out.to_str()
+}
+
+// Strips a leading and trailing slash, so "/a/b/" and "a/b" are the same key.
+pub fn trim_slashes(text: str) -> str {
+    let mut s = text
+    while s.starts_with("/") {
+        s = s[1..s.len()]
+    }
+    while s.ends_with("/") {
+        s = s[0..s.len() - 1]
+    }
+    return s
+}
+
+// The URL of a page given its path under the output folder: "posts/a/index.html" is "/posts/a/".
+pub fn url_of(rel: str) -> str {
+    if rel == "index.html" {
+        return "/"
+    }
+    if let some(dir) = str.strip_suffix(rel, "/index.html") {
+        return "/{dir}/"
+    }
+    return "/{rel}"
+}
+
+// Quotes a text for XML character data.
+pub fn xml_escape(text: str) -> str {
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}

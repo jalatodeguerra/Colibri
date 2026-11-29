@@ -1,0 +1,55 @@
+import site.content
+
+fn page(source: str, text: str) -> content.Page {
+    return content.parse_page(source, text).expect("parses")
+}
+
+test "a page is written to a folder of its own" {
+    assert_eq(content.out_path("about.md"), "about/index.html")
+    assert_eq(content.out_path("posts/a.md"), "posts/a/index.html")
+    let p = page("posts/a.md", "---\ntitle: A\n---\nbody")
+    assert_eq(p.out, "posts/a/index.html")
+    assert_eq(p.url, "/posts/a/")
+}
+
+test "the title falls back to the first heading, then the file name" {
+    assert_eq(page("a.md", "# From heading\n\ntext").title, "From heading")
+    assert_eq(page("notes/my-file.md", "just text").title, "my-file")
+    assert_eq(page("a.md", "---\ntitle: Given\n---\n# Heading").title, "Given")
+}
+
+test "a page with a date is a post" {
+    assert(page("a.md", "---\ndate: 2026-01-01\n---\nx").is_post())
+    assert(!page("a.md", "x").is_post())
+}
+
+test "slug moves the page within its folder" {
+    let p = page("posts/old-name.md", "---\nslug: New Name!\n---\nx")
+    assert_eq(p.url, "/posts/new-name/")
+}
+
+test "words are counted once and kept" {
+    let p = page("a.md", "---\ntitle: T\n---\none two  three\nfour")
+    assert_eq(p.words(), 3 + 0)
+    assert_eq(p.words(), 3)
+}
+
+test "posts sort newest first, ties by title then path" {
+    let a = page("a.md", "---\ntitle: B\ndate: 2026-01-02\n---\n")
+    let b = page("b.md", "---\ntitle: A\ndate: 2026-01-02\n---\n")
+    let c = page("c.md", "---\ntitle: Z\ndate: 2026-02-01\n---\n")
+    let d = page("d.md", "---\ntitle: A\ndate: 2026-01-02\n---\n")
+    let posts = [a, b, c, d]
+    content.sort_posts(posts)
+    assert_eq(posts.map(fn(p) => p.source), ["c.md", "b.md", "d.md", "a.md"])
+}
+
+test "tags are counted, merged by slug and ordered by use" {
+    let a = page("a.md", "---\ndate: 2026-01-01\ntags: [Web, misc]\n---\n")
+    let b = page("b.md", "---\ndate: 2026-01-02\ntags: [web, rust]\n---\n")
+    let c = page("c.md", "---\ndate: 2026-01-03\ntags: [WEB]\n---\n")
+    let tags = content.collect_tags([a, b, c])
+    assert_eq(tags.map(fn(t) => t.slug), ["web", "misc", "rust"])
+    assert_eq(tags[0].name, "Web")
+    assert_eq(tags[0].posts.len(), 3)
+}

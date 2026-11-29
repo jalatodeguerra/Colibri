@@ -1,0 +1,112 @@
+// Front matter: a block of `key: value` lines between two `---` lines at the top of a page.
+//
+//   ---
+//   title: Hello
+//   date: 2026-03-01
+//   tags: [intro, meta]
+//   draft: true
+//   ---
+import datetime
+import str
+
+pub struct Meta {
+    pub title: str = ""
+    pub date: str = ""
+    pub tags: List[str] = []
+    pub draft: bool = false
+    pub layout: str = ""
+    pub summary: str = ""
+    // Any other key, passed to the templates as `page.<key>`.
+    pub extra: Map[str, str] = {:}
+}
+
+pub struct Parsed {
+    pub meta: Meta
+    pub body: str
+}
+
+// Splits a source file into its front matter and its body. A file with no front matter is all
+// body. A date, when given, must be `YYYY-MM-DD`.
+pub fn parse(text: str) -> Result[Parsed] {
+    let lines = str.lines(text)
+    if lines.is_empty() || lines[0].trim() != "---" {
+        return ok(Parsed { meta: Meta {}, body: text })
+    }
+    let mut end = 0
+    for i in 1..lines.len() {
+        if lines[i].trim() == "---" {
+            end = i
+            break
+        }
+    }
+    if end == 0 {
+        return err(error("the front matter is not closed with `---`"))
+    }
+    let mut meta = Meta {}
+    for i in 1..end {
+        let raw = lines[i].trim()
+        if raw == "" || raw.starts_with("#") {
+            continue
+        }
+        let (key, value) = raw.split_once(":") or {
+            return err(error("front matter line {i + 1} has no `:`: {raw}"))
+        }
+        meta = apply(meta, key.trim().to_lower(), unquote(value.trim())) or |e| {
+            return err(e.context("front matter line {i + 1}"))
+        }
+    }
+    let body = lines[end + 1..lines.len()].join("\n")
+    return ok(Parsed { meta: meta, body: body })
+}
+
+// A struct is passed by value, so the changed copy is the result.
+fn apply(mut meta: Meta, key: str, value: str) -> Result[Meta] {
+    if key == "title" {
+        meta.title = value
+    } else if key == "date" {
+        check_date(value)?
+        meta.date = value
+    } else if key == "tags" {
+        meta.tags = parse_list(value)
+    } else if key == "draft" {
+        meta.draft = value == "true" || value == "yes"
+    } else if key == "layout" {
+        meta.layout = value
+    } else if key == "summary" {
+        meta.summary = value
+    } else {
+        meta.extra[key] = value
+    }
+    return ok(meta)
+}
+
+fn check_date(value: str) -> Result[()] {
+    datetime.parse(value, "%Y-%m-%d").context("`{value}` is not a date written as YYYY-MM-DD")?
+    return ok(())
+}
+
+fn unquote(value: str) -> str {
+    if value.len() >= 2 {
+        let first = value[0..1]
+        if (first == "\"" || first == "'") && value[value.len() - 1..value.len()] == first {
+            return value[1..value.len() - 1]
+        }
+    }
+    return value
+}
+
+// "[a, b]" and "a, b" both give ["a", "b"]; empty items are dropped and tags are trimmed.
+pub fn parse_list(value: str) -> List[str] {
+    let mut inner = value.trim()
+    if inner.starts_with("[") && inner.ends_with("]") {
+        inner = inner[1..inner.len() - 1]
+    }
+    let items = List[str]()
+    for part in inner.split(",") {
+        let item = unquote(part.trim())
+        if item != "" {
+            items.push(item)
+        }
+    }
+    return items
+}

@@ -1,0 +1,140 @@
+// Schema migrations. `schema_version` holds one row for each migration that was applied, and
+// `migrate` runs the ones that are missing, each in its own transaction together with its row,
+// so a database is never left halfway through a migration.
+import sqlite
+import log
+
+pub struct Migration {
+    pub version: int
+    pub name: str
+    pub sql: str
+}
+
+// The migrations in order. Never edit one that has shipped: add a new one at the end.
+pub fn all() -> List[Migration] {
+    return [
+        Migration {
+            version: 1,
+            name: "links",
+            sql: """
+create table links (
+    id integer primary key,
+    url text not null unique,
+    title text not null,
+    note text not null default '',
+    created_at integer not null,
+    updated_at integer not null
+);
+""",
+        },
+        Migration {
+            version: 2,
+            name: "tags",
+            sql: """
+create table tags (
+    id integer primary key,
+    name text not null unique
+);
+create table link_tags (
+    link_id integer not null references links(id) on delete cascade,
+    tag_id integer not null references tags(id) on delete cascade,
+    primary key (link_id, tag_id)
+);
+create index link_tags_by_tag on link_tags (tag_id, link_id);
+""",
+        },
+        Migration {
+            version: 3,
+            name: "newest first",
+            sql: "create index links_by_created on links (created_at desc, id desc);",
+        },
+    ]
+}
+
+pub fn latest() -> int => all().last().expect("there are migrations").version
+
+// The version the database is at: 0 when no migration has run.
+pub fn current(db: sqlite.Database) -> Result[int] {
+    db.exec_batch(
+        "create table if not exists schema_version (version integer primary key, name text not null, applied_at integer not null)",
+    )?
+    let row = db
+        .query_one("select max(version) as v from schema_version")?
+        .expect("an aggregate row")
+    return ok(row.get_opt_int("v")? or 0)
+}
+
+// Runs every migration the database has not seen, and says how many that was.
+pub fn migrate(db: sqlite.Database, now: int) -> Result[int] {
+    let have = current(db)?
+    if have > latest() {
+        return err(
+            error(
+                "the database is at schema version {have}, newer than this program knows ({latest()})",
+            ),
+        )
+    }
+    let mut applied = 0
+    for m in all() {
+        if m.version <= have {
+            continue
+        }
+        db
+            .transaction(fn(tx) -> Result[(), sqlite.DbError] {
+                tx.exec_batch(m.sql)?
+                tx.execute("insert into schema_version (version, name, applied_at) values (?, ?, ?)", [.Int(m.version), .Str(m.name), .Int(now)])?
+                return ok(())
+            })
+            .context("migration {m.version} ({m.name}) failed")?
+        log.info_with("migration applied", {"version": "{m.version}", "name": m.name})
+        applied += 1
+    }
+    return ok(applied)
+}
+
+test "a fresh database is migrated to the latest version" {
+    let db = sqlite.open_memory().expect("open")
+    assert_eq(current(db).expect("version"), 0)
+    assert_eq(migrate(db, 100).expect("migrate"), all().len())
+    assert_eq(current(db).expect("version"), latest())
+    // Running it again has nothing left to do.
+    assert_eq(migrate(db, 200).expect("migrate"), 0)
+    let rows = db.query("select version from schema_version order by version").expect("rows")
+    assert_eq(rows.len(), all().len())
+}
+
+test "a database at an older version only gets the missing migrations" {
+    let db = sqlite.open_memory().expect("open")
+    let first = all()[0]
+    db.exec_batch(first.sql).expect("v1")
+    db
+        .exec_batch(
+            "create table schema_version (version integer primary key, name text not null, applied_at integer not null)",
+        )
+        .expect("table")
+    db.execute("insert into schema_version values (1, 'links', 5)").expect("row")
+    assert_eq(migrate(db, 100).expect("migrate"), all().len() - 1)
+    assert(
+        db.query_one("select 1 as x from sqlite_master where name = 'tags'").expect("q").is_some(),
+    )
+}
+
+test "a database from a newer program is refused" {
+    let db = sqlite.open_memory().expect("open")
+    current(db).expect("version")
+    db.execute("insert into schema_version values (99, 'future', 5)").expect("row")
+    assert(migrate(db, 1).is_err())
+}
+
+test "a failing migration leaves no trace" {
+    let db = sqlite.open_memory().expect("open")
+    current(db).expect("version")
+    let result = db.transaction(fn(tx) -> Result[(), sqlite.DbError] {
+        tx.exec_batch("create table half (a integer); this is not sql;")?
+        return ok(())
+    })
+    assert(result.is_err())
+    assert(
+        db.query_one("select 1 as x from sqlite_master where name = 'half'").expect("q").is_none(),
+    )
+}

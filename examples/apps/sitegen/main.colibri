@@ -1,0 +1,89 @@
+// sitegen: a static site generator.
+//
+//   colibri run -- build [--src DIR] [--out DIR] [--drafts] [--force] [-v]
+//   colibri run -- clean [--src DIR] [--out DIR] [--force]
+//   colibri run -- serve [--src DIR] [--port N] [--host ADDR] [--drafts]
+//   colibri run -- gen   [--src DIR] [--count N]
+//
+// `--src` is the site folder (default `.`): it holds `site.toml`, `content/`, `templates/` and
+// `static/`.
+import args
+import site.builder
+import site.gen
+import site.serve
+import str
+
+const USAGE = "usage: sitegen <build|clean|serve|gen> [--src DIR] [--out DIR] [--drafts] [--force] [-v]\n  build   write the site to the output folder, rewriting only what changed\n  clean   delete the output folder\n  serve   build, then preview at http://127.0.0.1:PORT/ and rebuild on change (--port N, --host ADDR)\n  gen     write --count N made-up posts into content/generated, to try a big site"
+
+const VALUE_OPTIONS = ["src", "out", "port", "host", "count", "interval"]
+
+fn build_options() -> builder.Options {
+    return builder.Options {
+        src: args.value("src") or ".",
+        out: args.value("out") or "",
+        drafts: args.flag("drafts"),
+        force: args.flag("force"),
+        verbose: args.flag("v") || args.flag("verbose"),
+    }
+}
+
+fn int_option(name: str, fallback: int) -> Result[int] {
+    let text = args.value(name) or {
+        return ok(fallback)
+    }
+    return ok(str.parse_int(text).context("--{name} wants a whole number")?)
+}
+
+fn cmd_build() -> Result[()] {
+    let r = builder.build(build_options())?
+    print(
+        "built {r.pages} pages, {r.posts} posts, {r.tags} tags: {r.written} written, {r.unchanged} unchanged, {r.removed} removed, {r.statics} static files ({r.seconds:.2}s)",
+    )
+    return ok(())
+}
+
+fn cmd_clean() -> Result[()] {
+    let n = builder.clean(build_options())?
+    print("removed {n} files")
+    return ok(())
+}
+
+fn cmd_serve() -> Result[()] {
+    let opts = serve.Options {
+        build: build_options(),
+        host: args.value("host") or "127.0.0.1",
+        port: int_option("port", 8000)?,
+        interval: float(int_option("interval", 500)?) / 1000.0,
+    }
+    return serve.run(
+        opts,
+        fn(server) => print("serving at http://{server.addr()}/ (Ctrl-C to stop)"),
+    )
+}
+
+fn cmd_gen() -> Result[()] {
+    let count = int_option("count", 100)?
+    let dir = gen.generate(args.value("src") or ".", count)?
+    print("wrote {count} posts to {dir}")
+    return ok(())
+}
+
+fn main() -> Result[()] {
+    let words = args.positional_with(VALUE_OPTIONS)
+    if words.len() != 1 {
+        print(USAGE)
+        return err(error("expected one command"))
+    }
+    let command = words[0]
+    if command == "build" {
+        return cmd_build()
+    } else if command == "clean" {
+        return cmd_clean()
+    } else if command == "serve" {
+        return cmd_serve()
+    } else if command == "gen" {
+        return cmd_gen()
+    }
+    print(USAGE)
+    return err(error("unknown command `{command}`"))
+}

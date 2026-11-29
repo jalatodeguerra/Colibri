@@ -1,0 +1,35 @@
+import fs
+import path
+import site.builder
+import site.fixture as fx
+import site.gen
+
+test "generated posts are the same on every run" {
+    let a = fx.empty_site("gen-a")
+    let b = fx.empty_site("gen-b")
+    defer fs.remove_tree(a)
+    defer fs.remove_tree(b)
+    gen.generate(a, 5).expect("generates")
+    gen.generate(b, 5).expect("generates")
+    for i in 1..=5 {
+        let name = "content/generated/post-000{i}.md"
+        assert_eq(fx.read(a, name), fx.read(b, name))
+    }
+}
+
+test "generated posts build, and generating again replaces them" {
+    let root = fx.empty_site("gen-build")
+    defer fs.remove_tree(root)
+    gen.generate(root, 12).expect("generates")
+    let o = builder.Options { src: root, out: path.join(root, "out") }
+    let r = builder.build(o).expect("builds")
+    assert_eq(r.posts, 12)
+    gen.generate(root, 3).expect("generates")
+    assert_eq(builder.build(o).expect("builds").posts, 3)
+}
+
+test "no site.toml is an error" {
+    let root = fx.temp_site("gen-none")
+    defer fs.remove_tree(root)
+    assert(gen.generate(root, 1).is_err())
+}

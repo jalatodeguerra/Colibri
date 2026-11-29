@@ -1,0 +1,161 @@
+// `sitegen serve`: a preview server for the output folder, with a rebuild when a source file
+// changes and a script in each page that reloads it after a rebuild.
+import fs
+import httpd
+import path
+import site.builder
+import site.config
+import site.util
+import str
+
+pub struct Options {
+    pub build: builder.Options
+    pub host: str = "127.0.0.1"
+    pub port: int = 8000
+    // Seconds between looks at the source folders.
+    pub interval: float = 0.5
+}
+
+// Shared between the watcher and the request handlers (coroutines share a class object).
+pub class Live {
+    pub out: str
+    // Counts finished builds; the pages poll it.
+    pub version: int = 0
+    pub last_error: str = ""
+}
+
+const RELOAD = r#"<script>(function(){var v=null;setInterval(function(){fetch('/__sitegen/version').then(function(r){return r.text()}).then(function(t){if(v===null){v=t}else if(v!==t){location.reload()}}).catch(function(){})},1000)})()</script>"#
+
+pub fn content_type(file: str) -> str {
+    let ext = path.ext(file) or ""
+    return match ext.to_lower() {
+        "html"         => "text/html; charset=utf-8"
+        "css"          => "text/css; charset=utf-8"
+        "js"           => "text/javascript; charset=utf-8"
+        "json"         => "application/json"
+        "xml"          => "application/xml"
+        "txt"          => "text/plain; charset=utf-8"
+        "svg"          => "image/svg+xml"
+        "png"          => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "gif"          => "image/gif"
+        "ico"          => "image/x-icon"
+        "woff2"        => "font/woff2"
+        _              => "application/octet-stream"
+    }
+}
+
+// The file a request path names below `out`, or an error response. "/a/" is "a/index.html".
+// Anything that could leave `out` is refused before the file system is asked.
+pub fn resolve(out: str, request_path: str) -> Result[str] {
+    let rest = util.trim_slashes(request_path)
+    if rest.contains("\\") || rest.contains("\0") {
+        return err(httpd.fail(400, "bad path"))
+    }
+    for part in rest.split("/") {
+        if part == ".." || part == "." {
+            return err(httpd.fail(400, "bad path"))
+        }
+    }
+    let full = if rest == "" { out } else { path.join(out, rest) }
+    if fs.is_dir(full) {
+        if rest != "" && !request_path.ends_with("/") {
+            return err(httpd.fail(301, "/{rest}/"))
+        }
+        return ok(path.join(full, "index.html"))
+    }
+    return ok(full)
+}
+
+fn not_found(out: str) -> httpd.Response {
+    let page = path.join(out, "404.html")
+    if fs.is_file(page) {
+        if let ok(text) = fs.read(page) {
+            return httpd.html(404, text)
+        }
+    }
+    return httpd.text(404, "not found\n")
+}
+
+fn serve_file(out: str, request_path: str) -> Result[httpd.Response] {
+    let file = match resolve(out, request_path) {
+        ok(f) => f
+        err(e) => {
+            if let some(f) = e.as[httpd.Failure]() {
+                if f.status == 301 {
+                    return ok(httpd.redirect(301, f.message))
+                }
+            }
+            return err(e)
+        }
+    }
+    if !fs.is_file(file) {
+        return ok(not_found(out))
+    }
+    let data = fs.read_bytes(file)?
+    let kind = content_type(file)
+    if kind.starts_with("text/html") {
+        let text = data.to_str_lossy()
+        let page = if text.contains("</body>") {
+            text.replace("</body>", RELOAD + "</body>")
+        } else {
+            text + RELOAD
+        }
+        return ok(httpd.html(200, page))
+    }
+    return ok(httpd.bytes(200, data, content_type: kind))
+}
+
+pub fn handler(live: Live) -> httpd.Handler {
+    let router = httpd.Router()
+    router.get("/__sitegen/version", fn(r) => ok(httpd.text(200, "{live.version}")))
+    router.get("/", fn(r) => serve_file(live.out, "/"))
+    router.get("/*rest", fn(r) => serve_file(live.out, r.path))
+    return router.handler()
+}
+
+fn watch(opts: Options, live: Live, dirs: List[str], files: List[str]) {
+    let mut seen = builder.signature(dirs, files)
+    while true {
+        wait(opts.interval)
+        let now = builder.signature(dirs, files)
+        if now == seen {
+            continue
+        }
+        seen = now
+        match builder.build(opts.build) {
+            ok(r) => {
+                live.last_error = ""
+                live.version += 1
+                print(
+                    "rebuilt: {r.written} written, {r.unchanged} unchanged, {r.removed} removed ({r.seconds:.2}s)",
+                )
+            }
+            err(e) => {
+                live.last_error = "{e}"
+                live.version += 1
+                print("build failed: {e}")
+            }
+        }
+    }
+}
+
+// Builds once, then serves until `stop` is called on the server, which `ready` is given as soon
+// as the port is open (a test stops it; the command line never does).
+pub fn run(opts: Options, ready: fn(httpd.Server)) -> Result[()] {
+    let first = builder.build(opts.build)?
+    let cfg = config.load(opts.build.src)?
+    let live = Live { out: builder.out_dir(opts.build, cfg) }
+    print("built {first.pages} pages, {first.written} written")
+    let server = httpd.listen("{opts.host}:{opts.port}")?
+    ready(server)
+    let src = opts.build.src
+    let dirs = [
+        path.join(src, cfg.content_dir),
+        path.join(src, cfg.templates_dir),
+        path.join(src, cfg.static_dir),
+    ]
+    let watcher = go watch(opts, live, dirs, [path.join(src, "site.toml")])
+    defer watcher.cancel()
+    return server.serve(handler(live))
+}

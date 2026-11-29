@@ -1,0 +1,24 @@
+import site.config
+
+test "missing keys take their defaults" {
+    let cfg = config.parse("title = \"Notes\"").expect("parses")
+    assert_eq(cfg.title, "Notes")
+    assert_eq(cfg.out_dir, "public")
+    assert_eq(cfg.feed_limit, 20)
+}
+
+test "every key can be set" {
+    let text = "title = \"T\"\nbase_url = \"https://x.org\"\nauthor = \"Ana\"\nout_dir = \"dist\"\nfeed_limit = 5\n"
+    let cfg = config.parse(text).expect("parses")
+    assert_eq(cfg.base_url, "https://x.org")
+    assert_eq(cfg.author, "Ana")
+    assert_eq(cfg.out_dir, "dist")
+    assert_eq(cfg.feed_limit, 5)
+}
+
+test "bad settings are refused" {
+    assert(config.parse("feed_limit = 0").is_err())
+    assert(config.parse("base_url = \"https://x.org/\"").is_err())
+    assert(config.parse("title = 5").is_err())
+    assert(config.parse("title = ").is_err())
+}

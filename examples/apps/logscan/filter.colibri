@@ -1,0 +1,178 @@
+// filter: which entries to keep. A Filter is plain data, so it can be sent to a worker task;
+// the compiled pattern lives in a Matcher that each task builds for itself.
+import model.{Entry, level_rank, is_level_name}
+import regex
+import str
+
+struct StatusRange {
+    lo: int
+    hi: int
+}
+
+struct Filter {
+    from: float? = none
+    to: float? = none
+    statuses: List[StatusRange] = []
+    path: str? = none
+    levels: List[str] = []
+    min_level: int = 0
+}
+
+class Matcher {
+    filter: Filter
+    path_re: regex.Regex?
+}
+
+fn make_matcher(f: Filter) -> Result[Matcher] {
+    let mut re: regex.Regex? = none
+    if let some(p) = f.path {
+        re = some(regex.compile(p).context("bad --path pattern `{p}`")?)
+    }
+    return ok(Matcher { filter: f, path_re: re })
+}
+
+// `200`, `5xx`, `400-499`, or a comma-separated list of those.
+fn parse_status_spec(spec: str) -> Result[List[StatusRange]] {
+    let out: List[StatusRange] = []
+    for part in spec.split(",") {
+        let p = part.trim().to_lower()
+        if p.len() == 3 && p.ends_with("xx") {
+            let d = str.parse_int(p[0..1]).context("bad status `{p}`")?
+            out.push(StatusRange { lo: d * 100, hi: d * 100 + 99 })
+        } else if let some((a, b)) = p.split_once("-") {
+            let lo = str.parse_int(a).context("bad status range `{p}`")?
+            let hi = str.parse_int(b).context("bad status range `{p}`")?
+            if lo > hi {
+                return err(error("status range `{p}` runs backwards"))
+            }
+            out.push(StatusRange { lo: lo, hi: hi })
+        } else {
+            let n = str.parse_int(p).context("bad status `{p}`")?
+            out.push(StatusRange { lo: n, hi: n })
+        }
+    }
+    return ok(out)
+}
+
+fn parse_level_list(spec: str) -> Result[List[str]] {
+    let out: List[str] = []
+    for part in spec.split(",") {
+        let l = part.trim().to_lower()
+        if !is_level_name(l) {
+            return err(error("unknown level `{part}` (use debug, info, warn, error or fatal)"))
+        }
+        out.push(l)
+    }
+    return ok(out)
+}
+
+// True when the filter keeps everything, so the scan can skip the checks.
+fn is_empty(f: Filter) -> bool {
+    return f.from.is_none()
+        && f.to.is_none()
+        && f.statuses.is_empty()
+        && f.path.is_none()
+        && f.levels.is_empty()
+        && f.min_level == 0
+}
+
+fn matches(m: Matcher, e: Entry) -> bool {
+    let f = m.filter
+    if let some(t) = f.from {
+        if e.time < t {
+            return false
+        }
+    }
+    if let some(t) = f.to {
+        if e.time >= t {
+            return false
+        }
+    }
+    if !f.statuses.is_empty() {
+        let mut hit = false
+        for r in f.statuses {
+            if e.status >= r.lo && e.status <= r.hi {
+                hit = true
+                break
+            }
+        }
+        if !hit {
+            return false
+        }
+    }
+    if let some(re) = m.path_re {
+        if !re.is_match(e.path) {
+            return false
+        }
+    }
+    if !f.levels.is_empty() && !f.levels.contains(e.level) {
+        return false
+    }
+    if f.min_level > 0 && level_rank(e.level) < f.min_level {
+        return false
+    }
+    return true
+}
+
+fn entry(time: float, path: str, status: int, level: str) -> Entry {
+    return Entry {
+        time: time,
+        ip: "1.1.1.1",
+        method: "GET",
+        path: path,
+        status: status,
+        bytes: 0,
+        latency_ms: none,
+        level: level,
+        message: "",
+    }
+}
+
+test "status specs" {
+    let r = parse_status_spec("200, 4xx,500-503").expect("spec")
+    assert_eq(r.len(), 3)
+    assert_eq(r[1], StatusRange { lo: 400, hi: 499 })
+    assert_eq(r[2], StatusRange { lo: 500, hi: 503 })
+    assert(parse_status_spec("abc").is_err())
+    assert(parse_status_spec("500-400").is_err())
+}
+
+test "time range is from inclusive, to exclusive" {
+    let m = make_matcher(Filter { from: some(100.0), to: some(200.0) }).expect("m")
+    assert(!matches(m, entry(99.0, "/", 200, "info")))
+    assert(matches(m, entry(100.0, "/", 200, "info")))
+    assert(matches(m, entry(199.9, "/", 200, "info")))
+    assert(!matches(m, entry(200.0, "/", 200, "info")))
+}
+
+test "status, path and level filters combine with and" {
+    let f = Filter {
+        statuses: parse_status_spec("5xx").expect("s"),
+        path: some("^/api/"),
+        min_level: 3,
+    }
+    let m = make_matcher(f).expect("m")
+    assert(matches(m, entry(1.0, "/api/x", 500, "error")))
+    assert(!matches(m, entry(1.0, "/web/x", 500, "error")))
+    assert(!matches(m, entry(1.0, "/api/x", 200, "error")))
+    assert(!matches(m, entry(1.0, "/api/x", 500, "warn")))
+}
+
+test "an exact level list" {
+    let f = Filter { levels: parse_level_list("warn,fatal").expect("l") }
+    let m = make_matcher(f).expect("m")
+    assert(matches(m, entry(1.0, "/", 0, "warn")))
+    assert(!matches(m, entry(1.0, "/", 0, "error")))
+    assert(parse_level_list("loud").is_err())
+}
+
+test "a bad path pattern is reported with the pattern" {
+    let r = make_matcher(Filter { path: some("(") })
+    assert(r.is_err())
+    assert(r.err().expect("err").message().contains("`(`"))
+}
+
+test "an empty filter keeps everything" {
+    assert(is_empty(Filter {}))
+    assert(!is_empty(Filter { min_level: 2 }))
+}

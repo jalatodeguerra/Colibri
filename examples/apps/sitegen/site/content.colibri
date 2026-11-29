@@ -1,0 +1,178 @@
+// Pages: reading the content folder, and the facts about each page that the build needs.
+import fs
+import hash
+import path
+import site.frontmatter
+import site.markdown
+import site.util
+import str
+
+// A page read from `content/`. `html` stays empty until `render` is called, so a page that
+// has not changed is never run through the Markdown converter.
+pub class Page {
+    // Path below the content folder, as written: "posts/hello.md".
+    pub source: str
+    pub title: str
+    // "YYYY-MM-DD", or "" for a page that is not a post.
+    pub date: str
+    pub tags: List[str]
+    pub draft: bool
+    pub layout: str
+    pub summary: str
+    pub extra: Map[str, str]
+    pub body: str
+    // SHA-256 of the whole source file.
+    pub digest: str
+    // Where the page is written below the output folder, and its address.
+    pub out: str
+    pub url: str
+    pub html: str = ""
+    // Worked out on first use: a page is looked at many times (index, tags, feed).
+    words_cache: int = -1
+    excerpt_cache: str? = none
+}
+
+impl Page {
+    pub fn is_post(self) -> bool => self.date != ""
+
+    pub fn render(self) {
+        self.html = markdown.render(self.body)
+    }
+
+    pub fn words(self) -> int {
+        if self.words_cache < 0 {
+            let mut n = 0
+            for w in self.body.split(" ") {
+                if w.trim() != "" {
+                    n += 1
+                }
+            }
+            self.words_cache = n
+        }
+        return self.words_cache
+    }
+
+    // The plain-text start of the body, as the index shows it when there is no summary.
+    pub fn excerpt(self, max: int) -> str {
+        if let some(text) = self.excerpt_cache {
+            return text
+        }
+        let text = markdown.excerpt(self.body, max)
+        self.excerpt_cache = some(text)
+        return text
+    }
+}
+
+// "posts/hello.md" is written to "posts/hello/index.html" so that its address is "/posts/hello/".
+pub fn out_path(source: str) -> str {
+    let stem = str.strip_suffix(source, ".md") or source
+    return "{stem}/index.html"
+}
+
+pub fn parse_page(source: str, text: str) -> Result[Page] {
+    let parsed = frontmatter.parse(text).context(source)?
+    let meta = parsed.meta
+    let stem = path.stem(source) or source
+    let title = if meta.title != "" {
+        meta.title
+    } else {
+        markdown.first_heading(parsed.body) or stem
+    }
+    let slug = meta.extra.get("slug") or ""
+    let mut out = out_path(source)
+    if slug != "" {
+        let dir = path.parent(source) or ""
+        out = "{path.join(dir, util.slugify(slug))}/index.html"
+    }
+    return ok(
+        Page {
+            source: source,
+            title: title,
+            date: meta.date,
+            tags: meta.tags,
+            draft: meta.draft,
+            layout: meta.layout,
+            summary: meta.summary,
+            extra: meta.extra,
+            body: parsed.body,
+            digest: hash.sha256_hex(text.to_bytes()),
+            out: out,
+            url: util.url_of(out),
+        },
+    )
+}
+
+// Reads every `.md` file below `dir`, in path order. Drafts are left out unless asked for.
+// Two pages that would write the same file are an error naming both.
+pub fn load_all(dir: str, drafts: bool) -> Result[List[Page]] {
+    let files = fs.walk(dir).context("reading the content folder {dir}")?
+    let pages = List[Page]()
+    let seen = Map[str, str]()
+    for rel in files {
+        if !rel.ends_with(".md") {
+            continue
+        }
+        let file = path.join(dir, rel)
+        if !fs.is_file(file) {
+            continue
+        }
+        let text = fs.read(file).context("reading {file}")?
+        let page = parse_page(rel, text)?
+        if page.draft && !drafts {
+            continue
+        }
+        if let some(other) = seen.get(page.out) {
+            return err(error("{rel} and {other} would both be written to {page.out}"))
+        }
+        seen[page.out] = rel
+        pages.push(page)
+    }
+    return ok(pages)
+}
+
+// Newest first; the same day by title, then by source path, so the order never depends on
+// the order the files were read in.
+pub fn sort_posts(posts: List[Page]) {
+    posts.sort_by(fn(a, b) -> int {
+        if a.date != b.date {
+            return compare(b.date, a.date)
+        }
+        if a.title != b.title {
+            return compare(a.title, b.title)
+        }
+        return compare(a.source, b.source)
+    })
+}
+
+pub struct TagCount {
+    pub name: str
+    pub slug: str
+    pub posts: List[Page]
+}
+
+// The tags used by `posts`, most used first, then by name. Two tags with the same slug
+// ("C++" and "c") are one tag, named as first seen.
+pub fn collect_tags(posts: List[Page]) -> List[TagCount] {
+    let by_slug = Map[str, TagCount]()
+    for p in posts {
+        for t in p.tags {
+            let slug = util.slugify(t)
+            if slug == "" {
+                continue
+            }
+            if let some(existing) = by_slug.get(slug) {
+                existing.posts.push(p)
+            } else {
+                by_slug[slug] = TagCount { name: t, slug: slug, posts: [p] }
+            }
+        }
+    }
+    let tags = by_slug.values()
+    tags.sort_by(fn(a, b) -> int {
+        if a.posts.len() != b.posts.len() {
+            return compare(b.posts.len(), a.posts.len())
+        }
+        return compare(a.slug, b.slug)
+    })
+    return tags
+}

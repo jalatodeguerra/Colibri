@@ -1,0 +1,57 @@
+// The measurement of the README: lines made when the test runs (nothing is committed), four
+// threads each making and scanning a quarter of them. The times go to standard error. An ordinary
+// `colibri test` makes 4000 lines; set LOGSCAN_BENCH=1 for the 100000 of the README.
+//
+// A test has an instruction budget, and it is charged for the bytes a call copies, so
+// handling a 16 MB log on the test's own thread would use it up. Each task makes its own
+// part and only the counts come back. The serial times are measured with `colibri run`: see
+// the README.
+import filter.{Filter}
+import gen
+import io
+import os
+import scan.{ScanSpec, scan_bytes}
+import stats.{Acc, new_acc}
+import time
+
+const PARTS = 4
+const FULL_PER_PART = 25000
+const QUICK_PER_PART = 1000
+
+fn per_part() -> int {
+    if os.env("LOGSCAN_BENCH").is_some() {
+        return FULL_PER_PART
+    }
+    return QUICK_PER_PART
+}
+
+fn make_and_scan(format: str, i: int) -> Result[Acc] {
+    let text = gen.generate(per_part(), format, 100 + i, 1700000000.0 + float(i * per_part()))
+    let spec = ScanSpec { format: "auto", filter: Filter {}, bucket_secs: 3600, keep_query: false }
+    return scan_bytes(text.to_bytes(), spec)
+}
+
+fn bench(format: str) -> Result[Acc] {
+    let t0 = time.now()
+    let tasks = [0, 1, 2, 3].map(fn(i) => task.run(fn() => make_and_scan(format, i)))
+    let total = new_acc(3600, false)
+    for t in tasks {
+        total.merge(t.join()??)
+    }
+    io.eprintln(
+        "bench {format}: {total.total} lines made and scanned on {PARTS} threads in {time.now() - t0:.3}s",
+    )
+    return ok(total)
+}
+
+test "combined lines made and scanned on four threads" {
+    let acc = task.run(fn() => bench("combined")).join().expect("task").expect("bench")
+    assert_eq(acc.total, PARTS * per_part())
+    assert_eq(acc.unparsed, 0)
+}
+
+test "json lines made and scanned on four threads" {
+    let acc = task.run(fn() => bench("json")).join().expect("task").expect("bench")
+    assert_eq(acc.total, PARTS * per_part())
+    assert_eq(acc.unparsed, 0)
+}

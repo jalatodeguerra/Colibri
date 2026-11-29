@@ -1,0 +1,43 @@
+// The site settings, read from `site.toml` in the source folder.
+//
+//   title = "My Site"
+//   base_url = "https://example.org"
+//   description = "Notes"
+//   author = "Ana"
+//   out_dir = "public"
+import fs
+import path
+import toml
+
+pub struct Config {
+    pub title: str = "Untitled site"
+    pub base_url: str = "http://localhost"
+    pub description: str = ""
+    pub author: str = ""
+    // Folders and files below the source folder.
+    pub content_dir: str = "content"
+    pub templates_dir: str = "templates"
+    pub static_dir: str = "static"
+    pub out_dir: str = "public"
+    // How many posts the feed carries.
+    pub feed_limit: int = 20
+    // How many characters of a post the index shows when it has no `summary`.
+    pub excerpt_chars: int = 160
+}
+
+pub fn parse(text: str) -> Result[Config] {
+    let cfg = toml.decode[Config](text).context("site.toml")?
+    if cfg.feed_limit < 1 {
+        return err(error("site.toml: feed_limit must be at least 1"))
+    }
+    if cfg.base_url.ends_with("/") {
+        return err(error("site.toml: base_url must not end with a slash"))
+    }
+    return ok(cfg)
+}
+
+pub fn load(src: str) -> Result[Config] {
+    let file = path.join(src, "site.toml")
+    let text = fs.read(file).context("reading {file}")?
+    return parse(text)
+}

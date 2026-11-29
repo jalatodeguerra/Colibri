@@ -1,0 +1,140 @@
+import site.template as tpl
+
+fn make(sources: List[(str, str)]) -> tpl.Templates {
+    let ts = tpl.Templates {}
+    for (name, src) in sources {
+        ts.add(tpl.parse(name, src).expect("template `{name}` parses"))
+    }
+    return ts
+}
+
+fn render(sources: List[(str, str)], name: str, ctx: tpl.Ctx) -> Result[str] {
+    return make(sources).render(name, ctx)
+}
+
+fn item(name: str, tags: List[str] = []) -> tpl.Ctx {
+    let it = tpl.Ctx {}
+    it.set("name", name)
+    it.set_strings("tags", tags)
+    return it
+}
+
+fn ctx_with(pairs: List[(str, str)]) -> tpl.Ctx {
+    let c = tpl.Ctx {}
+    for (k, v) in pairs {
+        c.set(k, v)
+    }
+    return c
+}
+
+test "values are substituted and escaped" {
+    let c = ctx_with([("page.title", "A & B"), ("content", "<p>x</p>")])
+    let out = render([("t", r"<h1>{{ page.title }}</h1>{{ content | raw }}|{{content}}")], "t", c)
+    assert_eq(out, ok("<h1>A &amp; B</h1><p>x</p>|&lt;p&gt;x&lt;/p&gt;"))
+}
+
+test "filters chain" {
+    let c = ctx_with([("a", "Hi <You>"), ("d", "2026-03-05")])
+    assert_eq(
+        render([("t", r"{{ a | upper }}/{{ a | lower | raw }}")], "t", c),
+        ok("HI &lt;YOU&gt;/hi <you>"),
+    )
+    assert_eq(render([("t", r#"{{ d | date:"%B %-d, %Y" }}"#)], "t", c), ok("March 5, 2026"))
+}
+
+test "a missing name is an error with a place" {
+    let r = render([("page", "line one\n" + r"{{ nope }}")], "page", tpl.Ctx {})
+    let msg = "{r.err().expect("an error")}"
+    assert_eq(msg, "page:2: `nope` has no value here")
+}
+
+test "loops expose the loop variables" {
+    let c = tpl.Ctx {}
+    c.set_list("xs", ["a", "b", "c"].map(fn(n) => item(n)))
+    let src = r"{% for x in xs %}{{ loop.index }}:{{ x.name }}{% if loop.last %}.{% else %},{% end %}{% end %}"
+    assert_eq(render([("t", src)], "t", c), ok("1:a,2:b,3:c."))
+}
+
+test "a loop over plain strings binds the value itself" {
+    let c = tpl.Ctx {}
+    c.set_strings("tags", ["x", "y"])
+    assert_eq(render([("t", r"{% for t in tags %}[{{ t }}]{% end %}")], "t", c), ok("[x][y]"))
+}
+
+test "nested loops see the outer variable" {
+    let c = tpl.Ctx {}
+    c.set_list("rows", ["p", "q"].map(fn(n) => item(n, tags: ["1", "2"])))
+    let src = r"{% for r in rows %}{% for t in r.tags %}{{ r.name }}{{ t }} {% end %}{% end %}"
+    assert_eq(render([("t", src)], "t", c), ok("p1 p2 q1 q2 "))
+}
+
+test "if, else, not and comparisons" {
+    let c = ctx_with([("on", "true"), ("off", ""), ("kind", "post")])
+    let src = r#"{% if on %}A{% end %}{% if off %}B{% else %}C{% end %}{% if not off %}D{% end %}{% if kind == "post" %}E{% end %}{% if kind != "post" %}F{% end %}{% if missing %}G{% end %}"#
+    assert_eq(render([("t", src)], "t", c), ok("ACDE"))
+}
+
+test "includes share the variables" {
+    let c = ctx_with([("name", "Ana")])
+    let out = render(
+        [("main", r#"[{% include "part" %}]"#), ("part", r"hello {{ name }}")],
+        "main",
+        c,
+    )
+    assert_eq(out, ok("[hello Ana]"))
+}
+
+test "a layout wraps the output as content" {
+    let sources = [
+        ("base", r"<html>{{ content | raw }}</html>"),
+        ("post", r#"{% layout "base" %}<h1>{{ title }}</h1>"#),
+    ]
+    assert_eq(render(sources, "post", ctx_with([("title", "T")])), ok("<html><h1>T</h1></html>"))
+}
+
+test "layouts nest" {
+    let sources = [
+        ("outer", r"O({{ content | raw }})"),
+        ("mid", r#"{% layout "outer" %}M({{ content | raw }})"#),
+        ("leaf", r#"{% layout "mid" %}L"#),
+    ]
+    assert_eq(render(sources, "leaf", tpl.Ctx {}), ok("O(M(L))"))
+}
+
+test "a layout cycle is stopped" {
+    let sources = [("a", r#"{% layout "b" %}x"#), ("b", r#"{% layout "a" %}y"#)]
+    let r = render(sources, "a", tpl.Ctx {})
+    assert(r.is_err())
+    assert("{r.err().expect("an error")}".contains("cycle"))
+}
+
+test "an include cycle is stopped" {
+    let r = render([("a", r#"{% include "a" %}"#)], "a", tpl.Ctx {})
+    assert("{r.err().expect("an error")}".contains("nest"))
+}
+
+test "comments disappear" {
+    assert_eq(render([("t", r"a{# hidden #}b")], "t", tpl.Ctx {}), ok("ab"))
+}
+
+fn parse_error(src: str) -> str {
+    return "{tpl.parse("t", src).err().expect("an error")}"
+}
+
+test "syntax errors name the line" {
+    assert_eq(parse_error("x\n\n" + r"{% for a b %}"), "t:3: a loop is written `for item in list`")
+    assert_eq(parse_error(r"{% if a %}x"), "t:1: this `if` is never closed with `end`")
+    assert_eq(
+        parse_error(r"{{ a | nope }}"),
+        "t:1: unknown filter `nope` (known: raw, upper, lower, date)",
+    )
+    assert_eq(parse_error(r"{% wat %}"), "t:1: unknown tag `wat`")
+    assert_eq(parse_error("a\n" + r"{{ b"), "t:2: `" + r"{{" + "` is never closed")
+    assert_eq(parse_error(r"{% end %}"), "t: `end` with nothing to close")
+}
+
+test "a comparison can name a variable on the right" {
+    let c = ctx_with([("a", "x"), ("b", "x"), ("c", "y")])
+    let src = r"{% if a == b %}1{% end %}{% if a == c %}2{% end %}{% if a != c %}3{% end %}"
+    assert_eq(render([("t", src)], "t", c), ok("13"))
+}

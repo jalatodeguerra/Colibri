@@ -1,0 +1,9 @@
+[package]
+name = "linkbox"
+allow-rust = ["sqlite"]
+
+[dependencies]
+sqlite = { path = "../../../packages/sqlite" }
+
+[build]
+assets = ["sample/"]

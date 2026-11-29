@@ -1,0 +1,158 @@
+import fs
+import http
+import httpd
+import path
+import site.builder
+import site.fixture as fx
+import site.serve
+
+fn live_for(root: str) -> serve.Live {
+    let out = path.join(root, "out")
+    builder.build(builder.Options { src: root, out: out }).expect("builds")
+    return serve.Live { out: out }
+}
+
+fn get(handler: httpd.Handler, target: str) -> httpd.Response {
+    return handler(httpd.test_request("GET", target)) or |e| {
+        panic("the handler failed: {e}")
+    }
+}
+
+fn text_of(r: httpd.Response) -> str {
+    return match r.body {
+        Text(t) => t
+        Data(b) => b.to_str_lossy()
+        _       => ""
+    }
+}
+
+fn small_site(name: str) -> str {
+    let root = fx.empty_site(name)
+    fx.write(root, "content/posts/one.md", fx.post("One", "2026-01-01", "a", "first"))
+    fx.write(root, "static/app.css", "body {{}}")
+    return root
+}
+
+test "content types follow the extension" {
+    assert_eq(serve.content_type("a/b.html"), "text/html; charset=utf-8")
+    assert_eq(serve.content_type("x.CSS"), "text/css; charset=utf-8")
+    assert_eq(serve.content_type("x.jpeg"), "image/jpeg")
+    assert_eq(serve.content_type("x.unknown"), "application/octet-stream")
+    assert_eq(serve.content_type("noext"), "application/octet-stream")
+}
+
+test "paths that climb out of the folder are refused" {
+    for bad in ["/../etc/passwd", "/a/../b", "/a\\b", "/./x"] {
+        let r = serve.resolve("out", bad)
+        assert(r.is_err(), bad)
+        assert_eq(r.err().expect("an error").as[httpd.Failure]().expect("a Failure").status, 400)
+    }
+}
+
+test "the handler serves pages, assets and a reload version" {
+    let root = small_site("serve")
+    defer fs.remove_tree(root)
+    let live = live_for(root)
+    let h = serve.handler(live)
+    let home = get(h, "/")
+    assert_eq(home.status, 200)
+    assert(text_of(home).contains("<index>[One]</index>"))
+    assert(text_of(home).contains("__sitegen/version"), "the reload script is added")
+    assert_eq(get(h, "/posts/one/").status, 200)
+    assert(text_of(get(h, "/posts/one/index.html")).contains("first"))
+    let css = get(h, "/app.css")
+    assert_eq(css.status, 200)
+    assert_eq(css.headers.get("content-type"), some("text/css; charset=utf-8"))
+    assert_eq(text_of(css), "body {{}}")
+    assert_eq(text_of(get(h, "/__sitegen/version")), "0")
+    live.version = 3
+    assert_eq(text_of(get(h, "/__sitegen/version")), "3")
+}
+
+test "a folder without a slash is redirected, a missing page is a 404" {
+    let root = small_site("serve404")
+    defer fs.remove_tree(root)
+    let h = serve.handler(live_for(root))
+    let moved = get(h, "/posts/one")
+    assert_eq(moved.status, 301)
+    assert_eq(moved.headers.get("location"), some("/posts/one/"))
+    assert_eq(get(h, "/nope/").status, 404)
+    assert_eq(get(h, "/posts/one/missing.html").status, 404)
+    fx.write(root, "out/404.html", "custom missing")
+    assert_eq(text_of(get(h, "/nope/")), "custom missing")
+}
+
+test "the handler never reads outside the output folder" {
+    let root = small_site("serveescape")
+    defer fs.remove_tree(root)
+    fx.write(root, "secret.txt", "private")
+    let h = serve.handler(live_for(root))
+    let r = h(httpd.test_request("GET", "/%2e%2e/secret.txt"))
+    assert(r.is_err() || get(h, "/%2e%2e/secret.txt").status != 200)
+    assert_eq(get(h, "/secret.txt").status, 404)
+}
+
+fn client(base: str, server: httpd.Server, seen: List[str]) {
+    defer server.stop()
+    let r = http.get("{base}/") or |e| {
+        seen.push("failed: {e}")
+        return
+    }
+    seen.push("{r.status} {r.body.contains("<index>[One]</index>")}")
+    let gone = http.get("{base}/nothing/") or |e| {
+        seen.push("failed: {e}")
+        return
+    }
+    seen.push("{gone.status}")
+}
+
+test "a real server on a free port answers requests" {
+    let root = small_site("servenet")
+    defer fs.remove_tree(root)
+    let seen = List[str]()
+    let opts = serve.Options {
+        build: builder.Options { src: root, out: path.join(root, "out") },
+        port: 0,
+    }
+    serve
+        .run(opts, fn(server) {
+            go client("http://{server.addr()}", server, seen)
+        })
+        .expect("serves")
+    assert_eq(seen, ["200 true", "404"])
+}
+
+test "the server rebuilds when a source file changes" {
+    let root = small_site("servewatch")
+    defer fs.remove_tree(root)
+    let seen = List[str]()
+    let opts = serve.Options {
+        build: builder.Options { src: root, out: path.join(root, "out") },
+        port: 0,
+        interval: 0.05,
+    }
+    serve
+        .run(opts, fn(server) {
+            go edit_and_check(root, "http://{server.addr()}", server, seen)
+        })
+        .expect("serves")
+    assert_eq(seen, ["changed"])
+}
+
+fn edit_and_check(root: str, base: str, server: httpd.Server, seen: List[str]) {
+    defer server.stop()
+    wait(0.1)
+    fx.write(root, "content/posts/one.md", fx.post("Renamed", "2026-01-01", "a", "first"))
+    // The watcher looks every 0.05s; give it up to five seconds, polling.
+    for _ in 0..100 {
+        wait(0.05)
+        let r = http.get("{base}/") or {
+            continue
+        }
+        if r.body.contains("[Renamed]") {
+            seen.push("changed")
+            return
+        }
+    }
+    seen.push("not rebuilt")
+}

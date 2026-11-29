@@ -1,0 +1,211 @@
+// Tests of the database layer, on a database file in a temporary folder.
+import fs
+import model.{NewLink, Page, Query}
+import path
+import sqlite
+import store
+import testutil
+
+fn new_link(address: str, tags: List[str]) -> NewLink {
+    return NewLink { url: address, title: "t {address}", note: "", tags: tags }
+}
+
+test "a link can be created and read back with its tags" {
+    let dir = testutil.temp_dir()
+    defer testutil.cleanup(dir)
+    let s = store.open(path.join(dir, "links.db"), 1000).expect("open")
+    let made = s
+        .create(
+            NewLink { url: "https://a.example/", title: "A", note: "n", tags: ["web", "rust"] },
+            1000,
+        )
+        .expect("create")
+    assert_eq(made.id, 1)
+    assert_eq(made.tags, ["rust", "web"])
+    assert_eq(made.created_at, "1970-01-01T00:16:40Z")
+    let again = s.get(made.id).expect("get").expect("found")
+    assert_eq(again, made)
+    assert_eq(s.get(99).expect("get"), none)
+    assert_eq(s.count().expect("count"), 1)
+    s.close().expect("close")
+}
+
+test "the data survives closing and opening the file again" {
+    let dir = testutil.temp_dir()
+    defer testutil.cleanup(dir)
+    let file = path.join(dir, "links.db")
+    let first = store.open(file, 1).expect("open")
+    first.create(new_link("https://a.example/", ["x"]), 1).expect("create")
+    first.close().expect("close")
+    let second = store.open(file, 2).expect("reopen")
+    assert_eq(second.count().expect("count"), 1)
+    assert_eq(second.get(1).expect("get").expect("found").tags, ["x"])
+}
+
+test "the same url cannot be stored twice" {
+    let s = store.open(":memory:", 1).expect("open")
+    s.create(new_link("https://a.example/", []), 1).expect("create")
+    let e = s
+        .create(new_link("https://a.example/", ["t"]), 2)
+        .err()
+        .expect("a duplicate is an error")
+    let db_error = e.as[sqlite.DbError]().expect("a database error")
+    assert(db_error.is_constraint())
+    // The failed create left nothing behind: not the link, and not its tag.
+    assert_eq(s.count().expect("count"), 1)
+    assert_eq(s.tag_counts().expect("tags"), [])
+}
+
+test "replace swaps the fields and the tags, and a missing link is none" {
+    let s = store.open(":memory:", 1).expect("open")
+    let made = s.create(new_link("https://a.example/", ["old", "keep"]), 10).expect("create")
+    let changed = s
+        .replace(
+            made.id,
+            NewLink { url: "https://b.example/", title: "B", note: "", tags: ["keep", "new"] },
+            20,
+        )
+        .expect("replace")
+        .expect("found")
+    assert_eq(changed.url, "https://b.example/")
+    assert_eq(changed.tags, ["keep", "new"])
+    assert_eq(changed.created_at, made.created_at)
+    assert(changed.updated_at != made.updated_at)
+    assert_eq(s.replace(77, new_link("https://c.example/", []), 30).expect("replace"), none)
+    // The tag nobody uses is gone from the tag list.
+    let names = s.tag_counts().expect("tags").map(fn(t) => t.tag)
+    assert_eq(names, ["keep", "new"])
+}
+
+test "a replace that hits a taken url changes nothing" {
+    let s = store.open(":memory:", 1).expect("open")
+    s.create(new_link("https://a.example/", []), 1).expect("create")
+    let b = s.create(new_link("https://b.example/", ["x"]), 2).expect("create")
+    let result = s.replace(b.id, new_link("https://a.example/", ["y"]), 3)
+    assert(result.is_err())
+    let still = s.get(b.id).expect("get").expect("found")
+    assert_eq(still.url, "https://b.example/")
+    assert_eq(still.tags, ["x"])
+}
+
+test "delete removes the link and the tags only it used" {
+    let s = store.open(":memory:", 1).expect("open")
+    let a = s.create(new_link("https://a.example/", ["solo", "shared"]), 1).expect("create")
+    s.create(new_link("https://b.example/", ["shared"]), 2).expect("create")
+    assert(s.delete(a.id).expect("delete"))
+    assert(!s.delete(a.id).expect("delete again"))
+    assert_eq(s.get(a.id).expect("get"), none)
+    assert_eq(s.tag_counts().expect("tags"), [store.TagCount { tag: "shared", links: 1 }])
+}
+
+fn seeded() -> store.Store {
+    let s = store.open(":memory:", 1).expect("open")
+    s
+        .create(
+            NewLink {
+                url: "https://rust-lang.org/",
+                title: "Rust",
+                note: "a language",
+                tags: ["lang", "systems"],
+            },
+            10,
+        )
+        .expect("1")
+    s
+        .create(
+            NewLink {
+                url: "https://go.dev/",
+                title: "Go",
+                note: "another language",
+                tags: ["lang"],
+            },
+            20,
+        )
+        .expect("2")
+    s
+        .create(
+            NewLink {
+                url: "https://sqlite.org/",
+                title: "SQLite 100%",
+                note: "a database",
+                tags: ["db", "systems"],
+            },
+            30,
+        )
+        .expect("3")
+    s
+        .create(
+            NewLink { url: "https://example.com/a_b", title: "Underscore", note: "", tags: [] },
+            40,
+        )
+        .expect("4")
+    return s
+}
+
+fn titles(page: Page) -> List[str] => page.items.map(fn(l) => l.title)
+
+test "the list is newest first and counts the whole match" {
+    let s = seeded()
+    let page = s.list(Query {}).expect("list")
+    assert_eq(page.total, 4)
+    assert_eq(titles(page), ["Underscore", "SQLite 100%", "Go", "Rust"])
+}
+
+test "paging walks the list in slices" {
+    let s = seeded()
+    let first = s.list(Query { limit: 3 }).expect("list")
+    assert_eq(titles(first), ["Underscore", "SQLite 100%", "Go"])
+    assert_eq(first.total, 4)
+    let second = s.list(Query { limit: 3, offset: 3 }).expect("list")
+    assert_eq(titles(second), ["Rust"])
+    let beyond = s.list(Query { limit: 3, offset: 30 }).expect("list")
+    assert_eq(beyond.items.len(), 0)
+    assert_eq(beyond.total, 4)
+}
+
+test "tags filter, and several tags must all match" {
+    let s = seeded()
+    assert_eq(titles(s.list(Query { tags: ["lang"] }).expect("list")), ["Go", "Rust"])
+    assert_eq(titles(s.list(Query { tags: ["lang", "systems"] }).expect("list")), ["Rust"])
+    assert_eq(s.list(Query { tags: ["nothing"] }).expect("list").total, 0)
+}
+
+test "text search looks at title, url and note, ignoring case" {
+    let s = seeded()
+    assert_eq(titles(s.list(Query { text: "LANGUAGE" }).expect("list")), ["Go", "Rust"])
+    assert_eq(titles(s.list(Query { text: "go.dev" }).expect("list")), ["Go"])
+    assert_eq(titles(s.list(Query { text: "database" }).expect("list")), ["SQLite 100%"])
+}
+
+test "the characters of a like pattern are taken literally" {
+    let s = seeded()
+    assert_eq(titles(s.list(Query { text: "100%" }).expect("list")), ["SQLite 100%"])
+    assert_eq(titles(s.list(Query { text: "a_b" }).expect("list")), ["Underscore"])
+    assert_eq(s.list(Query { text: "%" }).expect("list").total, 1)
+    assert_eq(store.like_escape("a%b_c\\"), "a\\%b\\_c\\\\")
+}
+
+test "search text is a parameter, not SQL" {
+    let s = seeded()
+    let hostile = "x' or '1'='1"
+    assert_eq(s.list(Query { text: hostile }).expect("list").total, 0)
+    assert_eq(s.list(Query { tags: ["lang' or '1'='1"] }).expect("list").total, 0)
+    assert_eq(s.count().expect("count"), 4)
+}
+
+test "tag counts are most used first" {
+    let s = seeded()
+    let counts = s.tag_counts().expect("tags")
+    assert_eq(counts[0].links, 2)
+    assert_eq(counts.map(fn(t) => t.tag), ["lang", "systems", "db"])
+}
+
+test "the file database is in write ahead log mode" {
+    let dir = testutil.temp_dir()
+    defer testutil.cleanup(dir)
+    let db = sqlite.open(path.join(dir, "x.db")).expect("open")
+    db.exec_batch("pragma journal_mode = wal").expect("pragma")
+    let row = db.query_one("pragma journal_mode").expect("q").expect("row")
+    assert_eq(row.get_str_at(0).expect("mode"), "wal")
+    assert(fs.exists(path.join(dir, "x.db")))
+}

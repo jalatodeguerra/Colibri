@@ -1,0 +1,246 @@
+// cli: turns the command line into Options. Every problem with the arguments is an `err`
+// whose message is what the user should read; main prints it and exits with status 2.
+import args
+import filter.{Filter, make_matcher, parse_level_list, parse_status_spec}
+import model.{level_rank}
+import os
+import output
+import parse.{parse_time}
+import report.{parse_report_list}
+import str
+
+const USAGE = """usage: logscan [OPTIONS] [FILE...]
+       logscan gen FILE [--lines N] [--format combined|json] [--seed N]
+
+Reads access logs (Combined Log Format) and JSON-lines logs; the format is detected for each
+line. FILE can be plain or gzip (detected by content); `-` or no FILE reads standard input.
+
+Filters (all must match):
+  --from TIME          keep entries at or after TIME (UTC; 2023-10-10, 2023-10-10T13:00:00Z, unix secs)
+  --to TIME            keep entries before TIME
+  --status SPEC        200, 5xx, 400-499, or a comma-separated list
+  --path REGEX         keep entries whose path matches the regular expression
+  --level LIST         keep exactly these levels (debug,info,warn,error,fatal)
+  --min-level LEVEL    keep this level and worse (access log levels come from the status)
+
+Reports (default summary,status,latency,paths,ips):
+  --report LIST        any of summary,status,latency,paths,ips,rate,levels, or all
+  --by minute|hour     add the requests-per-minute or per-hour report
+  --top N              rows in the paths and ips reports (default 10)
+  --keep-query         count /a?x=1 and /a?x=2 as different paths
+
+Output:
+  -o, --output FORMAT  table (default), json or csv
+  --pretty             indent JSON output
+
+Following:
+  -f, --follow         keep reading the file as it grows, printing the lines that match
+  --from-start         with --follow, read what is in the file already first
+  --poll SECS          how often to look for new data (default 0.5)
+  --interval SECS      with --follow and --report, print the report this often (default 5)
+  --duration SECS      stop following after this long (default: never)
+
+Other:
+  --format FORMAT      auto (default), combined or json
+  -j, --jobs N         worker threads for large inputs (default: one for each core, 1 for none)
+  -v, --verbose        log progress and debug messages to standard error
+  -q, --quiet          log errors only (warnings are shown by default)
+  -h, --help           this text
+
+Exit status: 0 done, 1 an input could not be read, 2 bad arguments."""
+
+const VALUE_OPTIONS = [
+    "format", "from", "to", "status", "path", "level", "min-level", "report", "by", "top", "output",
+    "o", "poll", "interval", "duration", "jobs", "j", "n", "lines", "seed",
+]
+
+const FLAGS = [
+    "follow", "f", "from-start", "pretty", "keep-query", "verbose", "v", "quiet", "q", "help", "h",
+]
+
+const DEFAULT_REPORTS = ["summary", "status", "latency", "paths", "ips"]
+
+struct Options {
+    files: List[str]
+    format: str
+    filter: Filter
+    reports: List[str]
+    reports_given: bool
+    bucket_secs: int
+    top: int
+    output: str
+    pretty: bool
+    keep_query: bool
+    follow: bool
+    from_start: bool
+    poll: float
+    interval: float
+    duration: float
+    jobs: int
+}
+
+struct GenOptions {
+    file: str
+    lines: int
+    format: str
+    seed: int
+}
+
+fn value_of(name: str, short: str) -> str? {
+    if let some(v) = args.value(name) {
+        return some(v)
+    }
+    if short.is_empty() {
+        return none
+    }
+    return args.value(short)
+}
+
+fn int_option(name: str, short: str, default: int, min: int) -> Result[int] {
+    let raw = value_of(name, short) or {
+        return ok(default)
+    }
+    let n = str.parse_int(raw).context("--{name} wants a whole number, got `{raw}`")?
+    if n < min {
+        return err(error("--{name} must be at least {min}, got {n}"))
+    }
+    return ok(n)
+}
+
+fn float_option(name: str, default: float) -> Result[float] {
+    let raw = args.value(name) or {
+        return ok(default)
+    }
+    let x = str.parse_float(raw).context("--{name} wants a number of seconds, got `{raw}`")?
+    if x < 0.0 {
+        return err(error("--{name} cannot be negative"))
+    }
+    return ok(x)
+}
+
+fn time_option(name: str) -> Result[float?] {
+    let raw = args.value(name) or {
+        return ok(none)
+    }
+    let t = parse_time(raw) or {
+        return err(
+            error(
+                "--{name} cannot read `{raw}` as a time (try 2023-10-10 or 2023-10-10T13:00:00Z)",
+            ),
+        )
+    }
+    return ok(some(t))
+}
+
+fn parse_filter() -> Result[Filter] {
+    let mut f = Filter {}
+    f.from = time_option("from")?
+    f.to = time_option("to")?
+    if let some(a) = f.from {
+        if let some(b) = f.to {
+            if a >= b {
+                return err(error("--from must be earlier than --to"))
+            }
+        }
+    }
+    if let some(s) = args.value("status") {
+        f.statuses = parse_status_spec(s)?
+    }
+    f.path = args.value("path")
+    if let some(l) = args.value("level") {
+        f.levels = parse_level_list(l)?
+    }
+    if let some(l) = args.value("min-level") {
+        let names = parse_level_list(l)?
+        if names.len() != 1 {
+            return err(error("--min-level takes one level"))
+        }
+        f.min_level = level_rank(names[0])
+    }
+    // Compile the path pattern now, so a typo is a usage error and not a failure mid-scan.
+    let _ = make_matcher(f)?
+    return ok(f)
+}
+
+fn parse_options() -> Result[Options] {
+    args.check(FLAGS, VALUE_OPTIONS)?
+    let format = args.value("format") or "auto"
+    if !["auto", "combined", "json"].contains(format) {
+        return err(error("--format must be auto, combined or json, got `{format}`"))
+    }
+    let out = value_of("output", "o") or "table"
+    if !output.is_format(out) {
+        return err(error("--output must be table, json or csv, got `{out}`"))
+    }
+    let mut reports = DEFAULT_REPORTS
+    let given = args.value("report")
+    if let some(spec) = given {
+        reports = parse_report_list(spec)?
+    }
+    let mut bucket = 60
+    if let some(by) = args.value("by") {
+        bucket = match by {
+            "minute" => 60
+            "hour"   => 3600
+            _        => return err(error("--by must be minute or hour, got `{by}`"))
+        }
+        if !reports.contains("rate") {
+            reports = reports.clone()
+            reports.push("rate")
+        }
+    }
+    let follow = args.flag("follow") || args.flag("f")
+    return ok(
+        Options {
+            files: args.positional_with(VALUE_OPTIONS),
+            format: format,
+            filter: parse_filter()?,
+            reports: reports,
+            reports_given: given.is_some() || args.value("by").is_some(),
+            bucket_secs: bucket,
+            top: int_option("top", "n", 10, 1)?,
+            output: out,
+            pretty: args.flag("pretty"),
+            keep_query: args.flag("keep-query"),
+            follow: follow,
+            from_start: args.flag("from-start"),
+            poll: float_option("poll", 0.5)?,
+            interval: float_option("interval", 5.0)?,
+            duration: float_option("duration", 0.0)?,
+            jobs: int_option("jobs", "j", os.cpu_count(), 1)?,
+        },
+    )
+}
+
+fn parse_gen_options() -> Result[GenOptions] {
+    args.check(FLAGS, VALUE_OPTIONS)?
+    let pos = args.positional_with(VALUE_OPTIONS)
+    if pos.len() != 2 {
+        return err(error("usage: logscan gen FILE [--lines N] [--format combined|json] [--seed N]"))
+    }
+    let format = args.value("format") or "combined"
+    if !["combined", "json"].contains(format) {
+        return err(error("--format must be combined or json for gen, got `{format}`"))
+    }
+    return ok(
+        GenOptions {
+            file: pos[1],
+            lines: int_option("lines", "n", 1000, 1)?,
+            format: format,
+            seed: int_option("seed", "", 1, 0)?,
+        },
+    )
+}
+
+test "every long option in the lists is in the usage text" {
+    for name in VALUE_OPTIONS {
+        if name.len() > 1 {
+            assert(USAGE.contains("--{name}"))
+        }
+    }
+    for name in FLAGS {
+        if name.len() > 1 {
+            assert(USAGE.contains("--{name}"))
+        }
+    }
+}
