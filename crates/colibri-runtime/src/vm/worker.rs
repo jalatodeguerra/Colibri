@@ -107,6 +107,9 @@ impl Vm {
             builder.shared_out = Some(Arc::clone(shared));
         }
         let mut vm = builder.build();
+        // The isolate shares the program's budget of background operations.
+        *vm.engine.core_mut().sched.ext() =
+            colibri_core::external::Externals::with_budget(Arc::clone(&cfg.op_budget));
         vm.engine
             .core_mut()
             .set_cancel_flag(Some(Arc::clone(cancel)));

@@ -482,6 +482,9 @@ fn hog() -> int {
 Other builder settings worth knowing: `max_call_depth` (how deep scripts may recurse),
 `worker_threads` (the pool that runs [thread tasks](tasks.md): by default one thread for each core;
 see [below](#thread-tasks-in-an-embedded-program)),
+`max_background_operations` (how many process, file, HTTP and listen calls the program may have
+waiting on threads at once, shared by the main `Vm` and its task workers: default 1,024; one more
+fails at once with a panic that names the limit, see [tasks](tasks.md#the-limit-on-background-operations)),
 and `feature("name")` and `release()`, which decide `@when` conditions as `--feature` and
 `--release` do.
 

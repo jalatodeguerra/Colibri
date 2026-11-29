@@ -331,3 +331,248 @@ fn main() {
     assert!(out.starts_with("started\n"), "{out}");
     assert!(out.contains("was cancelled"), "{out}");
 }
+
+/// A background operation that holds its thread until another task opens the gate: `bg_wait()`
+/// waits (1 when opened, -1 after half a minute), `bg_open()` opens it for good.
+#[derive(Clone, Default)]
+struct BgGate(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+impl BgGate {
+    fn register(&self, vm: &mut colibri::Vm) {
+        let gate = self.clone();
+        vm.register_fn("bg_wait", move |cx: &mut colibri::Ctx| -> i64 {
+            let gate = gate.clone();
+            cx.run_async(move || {
+                let guard = (gate.0).0.lock().unwrap();
+                let (guard, _) = (gate.0)
+                    .1
+                    .wait_timeout_while(guard, Duration::from_secs(30), |open| !*open)
+                    .unwrap();
+                if *guard { 1 } else { -1 }
+            })
+        })
+        .unwrap();
+        let gate = self.clone();
+        vm.register_fn("bg_opened", move || *(gate.0).0.lock().unwrap())
+            .unwrap();
+        let gate = self.clone();
+        vm.register_fn("bg_open", move || {
+            *(gate.0).0.lock().unwrap() = true;
+            (gate.0).1.notify_all();
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_task_waiting_on_a_background_operation_gets_a_thread_for_the_task_that_ends_it() {
+    // The pool's only thread is held by task `a`, which waits for a background operation that
+    // only task `b` ends; `b` is queued, and `main` joins `a` first. The thread of `a` must
+    // count as waiting, so that the pool lends one to `b`.
+    let out = within_a_minute(|| {
+        let out = Out::default();
+        let gate = BgGate::default();
+        let setup = gate.clone();
+        let mut vm = colibri::Vm::builder()
+            .worker_threads(1)
+            .stdout_shared(Box::new(out.clone()))
+            .worker_setup(move |vm| setup.register(vm))
+            .build();
+        gate.register(&mut vm);
+        vm.load_source(
+            "bg.colibri",
+            r#"
+fn main() {
+    let a = task.run(fn() => bg_wait())
+    let b = task.run(fn() {
+        bg_open()
+        return 2
+    })
+    print("a {a.join().expect("a")}")
+    print("b {b.join().expect("b")}")
+}
+"#,
+        )
+        .unwrap();
+        vm.run_main().unwrap();
+        vm.run_event_loop().unwrap();
+        out.text()
+    });
+    assert_eq!(out, "a 1\nb 2\n");
+}
+
+/// Runs `source` on a pool of `workers` with the gate registered; what it printed.
+fn run_with_gate(workers: usize, cap: Option<usize>, source: &'static str) -> String {
+    within_a_minute(move || {
+        let out = Out::default();
+        let gate = BgGate::default();
+        let setup = gate.clone();
+        let mut builder = colibri::Vm::builder()
+            .worker_threads(workers)
+            .stdout_shared(Box::new(out.clone()))
+            .worker_setup(move |vm| setup.register(vm));
+        if let Some(cap) = cap {
+            builder = builder.worker_extra_cap(cap);
+        }
+        let mut vm = builder.build();
+        gate.register(&mut vm);
+        vm.load_source("bg.colibri", source).unwrap();
+        vm.run_main().unwrap();
+        vm.run_event_loop().unwrap();
+        out.text()
+    })
+}
+
+#[test]
+fn every_waiting_task_counts_as_waiting_when_the_pool_has_two_threads() {
+    // Both threads wait for the gate, and the task that opens it is queued: neither waiter
+    // alone makes the pool look stuck, the two together do (needs `waiting_scope`).
+    let out = run_with_gate(
+        2,
+        None,
+        r#"
+fn main() {
+    let a = task.run(fn() => bg_wait())
+    let c = task.run(fn() => bg_wait())
+    let b = task.run(fn() {
+        bg_open()
+        return 2
+    })
+    print("a {a.join().expect("a")}")
+    print("c {c.join().expect("c")}")
+    print("b {b.join().expect("b")}")
+}
+"#,
+    );
+    assert_eq!(out, "a 1\nc 1\nb 2\n");
+}
+
+#[test]
+fn a_waiting_task_asks_for_a_thread_while_main_spins_without_joining() {
+    // Nothing joins: main only spins, so no other thread asks the pool for room, and the
+    // waiter must ask for itself (needs the waiter's own `make_room`).
+    let out = run_with_gate(
+        1,
+        None,
+        r#"
+fn main() {
+    let a = task.run(fn() => bg_wait())
+    let b = task.run(fn() {
+        bg_open()
+        return 2
+    })
+    while !bg_opened() {
+    }
+    print("a {a.join().expect("a")}")
+    print("b {b.join().expect("b")}")
+}
+"#,
+    );
+    assert_eq!(out, "a 1\nb 2\n");
+}
+
+#[test]
+fn many_short_background_waits_neither_fail_nor_multiply_the_pool() {
+    // 40 tasks that each wait 100 ms in a background operation, on 2 threads with room for 4
+    // more: they all finish, and never more than the 2 threads run an operation at once (a wait
+    // that short is not counted as waiting, so the pool lends nothing).
+    let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (r, p) = (Arc::clone(&running), Arc::clone(&peak));
+    let (out, started) = within_a_minute(move || {
+        let out = Out::default();
+        let register = move |vm: &mut colibri::Vm| {
+            let (running, peak) = (Arc::clone(&r), Arc::clone(&p));
+            vm.register_fn("bg_sleep", move |cx: &mut colibri::Ctx, ms: i64| -> i64 {
+                let (running, peak) = (Arc::clone(&running), Arc::clone(&peak));
+                cx.run_async(move || {
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(ms as u64));
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    1
+                })
+            })
+            .unwrap();
+        };
+        let setup = register.clone();
+        let mut vm = colibri::Vm::builder()
+            .worker_threads(2)
+            .worker_extra_cap(4)
+            .stdout_shared(Box::new(out.clone()))
+            .worker_setup(move |vm| setup(vm))
+            .build();
+        register(&mut vm);
+        vm.load_source(
+            "short.colibri",
+            r#"
+fn main() {
+    let mut ts: List[Task[int]] = []
+    for _ in 0..40 {
+        ts.push(task.run(fn() => bg_sleep(100)))
+    }
+    let mut n = 0
+    for t in ts {
+        n += t.join().expect("a task")
+    }
+    print("done {n}")
+}
+"#,
+        )
+        .unwrap();
+        vm.run_main().unwrap();
+        vm.run_event_loop().unwrap();
+        let started = vm.worker_stats().started.load(Ordering::SeqCst);
+        (out.text(), started)
+    });
+    assert_eq!(out, "done 40\n");
+    assert_eq!(started, 2, "the pool lent no thread");
+    assert!(peak.load(Ordering::SeqCst) <= 2);
+}
+
+#[test]
+fn a_refusal_to_lend_a_thread_to_a_long_background_wait_does_not_fail_it() {
+    // One thread and room for one more: four tasks wait 1.5 s each in a background operation.
+    // Past the grace period the waiters ask for threads and the pool refuses the later ones; the
+    // operations end by themselves, so every task must still finish.
+    let out = within_a_minute(|| {
+        let out = Out::default();
+        let register = |vm: &mut colibri::Vm| {
+            vm.register_fn("bg_sleep", |cx: &mut colibri::Ctx, ms: i64| -> i64 {
+                cx.run_async(move || {
+                    std::thread::sleep(Duration::from_millis(ms as u64));
+                    1
+                })
+            })
+            .unwrap();
+        };
+        let mut vm = colibri::Vm::builder()
+            .worker_threads(1)
+            .worker_extra_cap(1)
+            .stdout_shared(Box::new(out.clone()))
+            .worker_setup(move |vm| register(vm))
+            .build();
+        register(&mut vm);
+        vm.load_source(
+            "long.colibri",
+            r#"
+fn main() {
+    let mut ts: List[Task[int]] = []
+    for _ in 0..4 {
+        ts.push(task.run(fn() => bg_sleep(1500)))
+    }
+    let mut n = 0
+    for t in ts {
+        n += t.join().expect("a task")
+    }
+    print("done {n}")
+}
+"#,
+        )
+        .unwrap();
+        vm.run_main().unwrap();
+        vm.run_event_loop().unwrap();
+        out.text()
+    });
+    assert_eq!(out, "done 4\n");
+}
