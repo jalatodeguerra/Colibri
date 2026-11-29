@@ -12,6 +12,6 @@ languages = ["Colibri"]
 
 [grammars.colibri]
 repository = "https://github.com/jalatodeguerra/Colibri"
-# Update this to the commit that holds editors/tree-sitter-colibri (after merging).
-rev = "585056f67cc3b0e975e1bf293fcfb6c4afc4539e"
+# A commit that holds editors/tree-sitter-colibri; move it forward when the grammar changes.
+rev = "8acb542bd2b30210f4c76ce990ca7972cc1b0cd8"
 path = "editors/tree-sitter-colibri"
