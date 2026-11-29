@@ -1,0 +1,5 @@
+Mochi is 3
+Pixel is 7
+rolled back: sqlite: NOT NULL constraint failed: pets.name (code 1299)
+Nori is still 1
+constraint 1555: UNIQUE constraint failed: pets.id

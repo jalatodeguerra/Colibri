@@ -98,6 +98,25 @@ crate wrapping two others.
 Such a package needs a project runner: the `colibri` you installed plus your binding crates,
 built by cargo once and kept in a cache. You do not call the runner yourself.
 
+## An example you can depend on: `sqlite`
+
+[`packages/sqlite`](../packages/sqlite) is a package of this kind that is meant to be used: SQLite
+with the engine compiled in (the `rusqlite` crate with its bundled SQLite), behind a Colibri API of
+`open`, `query` and `execute` with parameters, typed rows, prepared statements and transactions.
+It is not part of the standard library; a project that wants it copies the folder (a submodule is
+fine) and names it in `[dependencies]`:
+
+```toml
+[dependencies]
+sqlite = { path = "vendor/sqlite" }
+```
+
+The package keeps its binding under the key `sqlite_native` and shows the usual shape: a thin Rust
+crate that does the work, and a Colibri file that turns the Rust failures into a `DbError` with a
+code and a message. Its README has the API, and its tests (`colibri test packages/sqlite`) and
+`example/` show it in use. A binding key can be imported only by the package that declares it, so
+the project imports `sqlite`, not `sqlite_native`.
+
 ## Commands that build Rust
 
 `colibri bindings` builds the runner and writes the interface files (`native.cbi`, one for each

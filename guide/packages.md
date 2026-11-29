@@ -207,6 +207,10 @@ $ colibri update greet     # only this dependency, and the ones it depends on
 - `--offline` never uses the network: the dependencies must be in the cache already.
 - `colibri update --path DIR` updates the package in another folder.
 
+The package is the root folder of the repository: `git` and `path` cannot be combined to name a
+subfolder yet. A package that lives in a folder of a larger repository is used with `path =`
+instead, from a clone, a submodule or a copy.
+
 A git dependency is a package like any other, with its own `colibri.toml`, and its own
 dependencies are fetched and locked with yours. Be careful with what you depend on: a Colibri
 dependency is code that runs with your program's permissions. A git dependency that declares
@@ -272,7 +276,8 @@ audio = { path = "../audio", features = ["wav"], default-features = false }
 - `[build] assets = ["data/", "img/*.png"]` lists files that `import assets` reads from the
   package folder under `run` and `test`, and from inside the executable after `colibri build`.
 - `[rust-dependencies]` lists Rust crates that the package calls; see
-  [Rust bindings](rust-bindings.md).
+  [Rust bindings](rust-bindings.md). The optional [`sqlite`](../packages/sqlite) package is one
+  that depends on a Rust crate.
 
 A key that the manifest does not know is an error that lists the keys that are allowed, so a
 misspelt table never turns into nothing. A manifest that holds a credential (a URL with a
