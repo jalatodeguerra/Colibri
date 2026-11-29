@@ -357,6 +357,8 @@ pub(crate) struct Shared {
     /// How many threads that run a job sleep, waiting for a task or a channel (see
     /// [`TaskSpawner::waiting`]).
     blocked: AtomicUsize,
+    /// How many of the `blocked` wait for a background operation, which ends by itself.
+    op_blocked: AtomicUsize,
     /// The temporary threads a join started because every pool thread was busy.
     extras: Mutex<Vec<JoinHandle<()>>>,
     cfg: Arc<WorkerCfg>,
@@ -414,6 +416,11 @@ impl Shared {
             return Ok(());
         }
         if extras.len() >= self.cfg.max_extra {
+            // Threads that wait for background operations are not stuck: those end by
+            // themselves and free their threads, so the limit is not yet a chain too deep.
+            if self.op_blocked.load(Ordering::SeqCst) > 0 {
+                return Ok(());
+            }
             return Err(format!(
                 "tasks are waiting for tasks that no thread is free to run, and the pool has already lent its limit of {} temporary threads: a chain of nested waits that deep cannot be run (wait less deeply, or finish tasks before starting more)",
                 self.cfg.max_extra
@@ -509,6 +516,7 @@ impl TaskPool {
                 cancel: Arc::new(AtomicBool::new(false)),
                 idle: AtomicUsize::new(0),
                 blocked: AtomicUsize::new(0),
+                op_blocked: AtomicUsize::new(0),
                 sweep: AtomicU64::new(0),
                 collect_leaks: AtomicBool::new(false),
                 leaks: Mutex::new(Vec::new()),
@@ -848,6 +856,15 @@ impl TaskSpawner for WorkerLaunch {
             self.shared.blocked.fetch_add(1, Ordering::SeqCst);
         } else {
             self.shared.blocked.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn waiting_for_operation(&self, on: bool) {
+        self.waiting(on);
+        if on {
+            self.shared.op_blocked.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.shared.op_blocked.fetch_sub(1, Ordering::SeqCst);
         }
     }
 

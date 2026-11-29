@@ -224,7 +224,11 @@ impl Machine {
                 }
                 let deadline = polls.then(|| self.core.sched.clock_now() + crate::chan::DRIVE_POLL);
                 let driven = {
-                    let _waiting = if long { self.waiting_scope() } else { None };
+                    let _waiting = if long {
+                        self.operation_waiting_scope()
+                    } else {
+                        None
+                    };
                     self.drive(deadline, true, &mut |me| {
                         me.core.sched.ext().is_completed(op)
                     })
@@ -249,7 +253,11 @@ impl Machine {
                 if long {
                     let _ = self.make_room_for_wait();
                 }
-                let _waiting = if long { self.waiting_scope() } else { None };
+                let _waiting = if long {
+                    self.operation_waiting_scope()
+                } else {
+                    None
+                };
                 self.core
                     .sched
                     .ext()

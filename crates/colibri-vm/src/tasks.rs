@@ -36,11 +36,15 @@ use crate::machine::Machine;
 use crate::stacks::{WalkRole, on_walk_stack};
 
 /// Lets the pool know the thread is awake again when dropped, on every path out of a wait.
-pub(crate) struct WaitingScope(std::rc::Rc<dyn colibri_core::taskrun::TaskSpawner>);
+pub(crate) struct WaitingScope(std::rc::Rc<dyn colibri_core::taskrun::TaskSpawner>, bool);
 
 impl Drop for WaitingScope {
     fn drop(&mut self) {
-        self.0.waiting(false);
+        if self.1 {
+            self.0.waiting_for_operation(false);
+        } else {
+            self.0.waiting(false);
+        }
     }
 }
 
@@ -203,7 +207,14 @@ impl Machine {
     pub(crate) fn waiting_scope(&self) -> Option<WaitingScope> {
         let spawner = self.core.task_spawner()?;
         spawner.waiting(true);
-        Some(WaitingScope(spawner))
+        Some(WaitingScope(spawner, false))
+    }
+
+    /// [`Machine::waiting_scope`] for a wait for a background operation.
+    pub(crate) fn operation_waiting_scope(&self) -> Option<WaitingScope> {
+        let spawner = self.core.task_spawner()?;
+        spawner.waiting_for_operation(true);
+        Some(WaitingScope(spawner, true))
     }
 
     /// The queued task `op`, taken out of the pool's queue, if this isolate may run it.

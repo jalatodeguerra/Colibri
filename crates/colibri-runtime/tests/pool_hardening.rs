@@ -529,3 +529,50 @@ fn main() {
     assert_eq!(started, 2, "the pool lent no thread");
     assert!(peak.load(Ordering::SeqCst) <= 2);
 }
+
+#[test]
+fn a_refusal_to_lend_a_thread_to_a_long_background_wait_does_not_fail_it() {
+    // One thread and room for one more: four tasks wait 1.5 s each in a background operation.
+    // Past the grace period the waiters ask for threads and the pool refuses the later ones; the
+    // operations end by themselves, so every task must still finish.
+    let out = within_a_minute(|| {
+        let out = Out::default();
+        let register = |vm: &mut colibri::Vm| {
+            vm.register_fn("bg_sleep", |cx: &mut colibri::Ctx, ms: i64| -> i64 {
+                cx.run_async(move || {
+                    std::thread::sleep(Duration::from_millis(ms as u64));
+                    1
+                })
+            })
+            .unwrap();
+        };
+        let mut vm = colibri::Vm::builder()
+            .worker_threads(1)
+            .worker_extra_cap(1)
+            .stdout_shared(Box::new(out.clone()))
+            .worker_setup(move |vm| register(vm))
+            .build();
+        register(&mut vm);
+        vm.load_source(
+            "long.colibri",
+            r#"
+fn main() {
+    let mut ts: List[Task[int]] = []
+    for _ in 0..4 {
+        ts.push(task.run(fn() => bg_sleep(1500)))
+    }
+    let mut n = 0
+    for t in ts {
+        n += t.join().expect("a task")
+    }
+    print("done {n}")
+}
+"#,
+        )
+        .unwrap();
+        vm.run_main().unwrap();
+        vm.run_event_loop().unwrap();
+        out.text()
+    });
+    assert_eq!(out, "done 4\n");
+}

@@ -172,6 +172,12 @@ pub trait TaskSpawner {
     /// stuck.
     fn waiting(&self, _on: bool) {}
 
+    /// As [`TaskSpawner::waiting`], for a wait for a background operation: one that ends by
+    /// itself, so a pool that cannot lend another thread is not stuck while one is going on.
+    fn waiting_for_operation(&self, on: bool) {
+        self.waiting(on);
+    }
+
     /// The thread begins running the task `serial` (inline in a join, or as a job): what it
     /// starts is numbered from `serial`. The result puts back what was there.
     fn enter_task(&self, _serial: u64) -> Box<dyn FnOnce()> {
