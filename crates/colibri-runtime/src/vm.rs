@@ -39,6 +39,10 @@ use colibri_core::taskrun::TaskSpawner;
 /// The default limit on nested Colibri calls (DESIGN §10.4 leaves the number open).
 pub const DEFAULT_MAX_CALL_DEPTH: usize = 10_000;
 
+/// How many background operations (process, file, HTTP and listen calls that wait on a thread) a
+/// program may have running at once, by default; see [`VmBuilder::max_background_operations`].
+pub const DEFAULT_MAX_BACKGROUND_OPERATIONS: usize = 1_024;
+
 static NEXT_VM_ID: AtomicU64 = AtomicU64::new(0);
 
 /// What `load_entry` does after checking.
@@ -113,6 +117,7 @@ pub struct VmBuilder {
     stdout: Option<Box<dyn Write>>,
     max_call_depth: usize,
     native_stack_budget: usize,
+    max_background_operations: usize,
     trace_drops: bool,
     track_leaks: bool,
     caps: CapSet,
@@ -213,6 +218,16 @@ impl VmBuilder {
     /// [`VmBuilder::max_call_depth`].
     pub fn native_stack_budget(mut self, bytes: usize) -> Self {
         self.native_stack_budget = bytes;
+        self
+    }
+
+    /// How many background operations the program may have running at once, counting every
+    /// isolate of it (the main `Vm` and its task workers). Such an operation is a call that waits
+    /// on a thread of its own: a child process, a file operation, an HTTP request, a listener.
+    /// One past the limit fails at once with a panic that names the limit, and none of it runs;
+    /// nothing ever waits for a slot. The default is [`DEFAULT_MAX_BACKGROUND_OPERATIONS`].
+    pub fn max_background_operations(mut self, count: usize) -> Self {
+        self.max_background_operations = count.max(1);
         self
     }
 
@@ -342,8 +357,12 @@ impl VmBuilder {
         }
         let id = NEXT_VM_ID.fetch_add(1, Ordering::Relaxed);
         engine.core_mut().set_vm_id(id);
+        let op_budget = colibri_core::external::OpBudget::new(self.max_background_operations);
+        *engine.core_mut().sched.ext() =
+            colibri_core::external::Externals::with_budget(Arc::clone(&op_budget));
         let stats = Arc::new(PoolStats::default());
         let workers = WorkerCfg {
+            op_budget,
             threads: self.worker_threads,
             threads_supported: !cfg!(target_family = "wasm"),
             setup: self.worker_setup,
@@ -550,6 +569,7 @@ impl Vm {
             stdout: None,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             native_stack_budget: colibri_vm::DEFAULT_NATIVE_STACK_BUDGET,
+            max_background_operations: DEFAULT_MAX_BACKGROUND_OPERATIONS,
             trace_drops: false,
             track_leaks: false,
             caps: CapSet::none(),

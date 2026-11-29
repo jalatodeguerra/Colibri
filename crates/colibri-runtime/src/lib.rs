@@ -223,7 +223,8 @@ pub use reload::{ReloadOptions, ReloadOutcome};
 pub use render::{render_diagnostic, render_diagnostics};
 pub use types::{SigDesc, TypeDesc, TypeRegistry};
 pub use vm::{
-    DEFAULT_MAX_CALL_DEPTH, HostModule, Module, SessionCheck, SessionError, TestInfo, Vm, VmBuilder,
+    DEFAULT_MAX_BACKGROUND_OPERATIONS, DEFAULT_MAX_CALL_DEPTH, HostModule, Module, SessionCheck,
+    SessionError, TestInfo, Vm, VmBuilder,
 };
 
 /// The debugger interface (L10), hidden until it has settled: what `colibri debug` builds on,

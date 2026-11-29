@@ -272,6 +272,8 @@ pub(crate) struct WorkerCfg {
     /// Whether this platform can start threads (not the web): the pool's one seam to the
     /// platform, so that a test can see the refusal without a web build.
     pub threads_supported: bool,
+    /// The program's budget of running background operations, shared by every isolate.
+    pub op_budget: Arc<colibri_core::external::OpBudget>,
 }
 
 /// What a worker runs.
@@ -1053,6 +1055,7 @@ mod tests {
             track_leaks: false,
             max_extra: MAX_EXTRA_THREADS,
             threads_supported: false,
+            op_budget: colibri_core::external::OpBudget::unlimited(),
         };
         let mut pool = TaskPool::new(cfg, Arc::clone(&stats));
         let image = Arc::new(ProgramImage {
@@ -1094,6 +1097,7 @@ mod tests {
                 track_leaks: false,
                 max_extra: MAX_EXTRA_THREADS,
                 threads_supported: false,
+                op_budget: colibri_core::external::OpBudget::unlimited(),
             },
             Arc::new(PoolStats::default()),
         );
