@@ -726,7 +726,7 @@ const HTTP: Table = &[
     ("BytesResponse.body", "The body, byte for byte."),
     (
         "get",
-        "Gets the URL. Redirects are followed, up to 10. The proxy settings of the process (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`) are used; a request to `localhost`, `127.0.0.1` or `::1` never goes through a proxy, and the proxy is chosen again for each redirect, so a redirect from such a request to another host goes through it. Waits without blocking other coroutines.",
+        "Gets the URL. Redirects are followed, up to 10. The proxy settings of the process (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`) are used; a request to `localhost`, `127.0.0.1` or `::1` never goes through a proxy, so it can reach the machine itself only: a redirect from it to another host is an error (`Error.Other`) and not followed. Waits without blocking other coroutines.",
     ),
     ("post", "Posts `body` to the URL."),
     (

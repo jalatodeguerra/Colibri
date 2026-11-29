@@ -23,8 +23,9 @@
 //!   `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` for the hosts that go direct: exact names,
 //!   `*.suffix`, `.suffix` and `*`) are honoured, except that a request to the machine itself
 //!   (`localhost`, an address in `127.0.0.0/8`, `::1`) never goes through a proxy (`curl` sends
-//!   it through, as Go's `ProxyFromEnvironment` does not). The proxy is chosen again for each
-//!   redirect, so a redirect from the machine itself to another host goes through the proxy.
+//!   it through; Go's `ProxyFromEnvironment` does not). Such a request can reach the machine
+//!   itself only: a redirect from it to any other host fails with an error that says so,
+//!   instead of leaving without the proxy.
 //! * Timeouts: 30 seconds for a whole request by default; `http.set_timeout(seconds)` changes
 //!   it for the rest of the program (`0` means no timeout).
 //!
@@ -213,23 +214,24 @@ struct Agents {
 
 impl Agents {
     /// The agents for `proxy`: what the environment gave for the first, none for the second.
+    /// Both follow redirects with ureq's own rules; the second can only reach the machine
+    /// itself (see [`LoopbackOnly`]).
     fn new(proxy: Option<ureq::Proxy>) -> Agents {
-        let make = |proxy, redirects| {
+        let config = |proxy| {
             ureq::Agent::config_builder()
                 .timeout_global(None)
                 // A 404 is a response, not a failure.
                 .http_status_as_error(false)
                 .proxy(proxy)
-                .max_redirects(redirects)
-                .max_redirects_will_error(false)
                 .build()
-                .into()
         };
         Agents {
-            proxied: make(proxy, MAX_REDIRECTS),
-            // Redirects of a request to the machine itself are followed by `perform_with`, which
-            // chooses the agent again for each hop.
-            direct: make(None, 0),
+            proxied: config(proxy).into(),
+            direct: ureq::Agent::with_parts(
+                config(None),
+                ureq::unversioned::transport::DefaultConnector::default(),
+                LoopbackOnly,
+            ),
         }
     }
 
@@ -259,28 +261,46 @@ fn is_loopback(host: &str) -> bool {
     host == "localhost" || host.ends_with(".localhost")
 }
 
-/// How many redirects a request follows.
-const MAX_REDIRECTS: u32 = 10;
+/// The resolver of the agent that never uses a proxy: it gives the addresses of the machine
+/// itself and nothing else. A redirect from such a request to another host cannot connect,
+/// because it would reach that host without the proxy the environment names for it; the error
+/// says so.
+#[derive(Debug)]
+struct LoopbackOnly;
+
+impl ureq::unversioned::resolver::Resolver for LoopbackOnly {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let host = uri.host().unwrap_or_default();
+        let refuse = || {
+            ureq::Error::Io(std::io::Error::other(format!(
+                "a redirect from a loopback address to `{host}` is not followed without the proxy"
+            )))
+        };
+        if !is_loopback(host) {
+            return Err(refuse());
+        }
+        let found = ureq::unversioned::resolver::DefaultResolver::default()
+            .resolve(uri, config, timeout)?;
+        let mut only = self.empty();
+        for addr in found.iter().filter(|a| a.ip().is_loopback()) {
+            only.push(*addr);
+        }
+        if only.is_empty() {
+            Err(refuse())
+        } else {
+            Ok(only)
+        }
+    }
+}
 
 fn agents() -> &'static Agents {
     static AGENTS: OnceLock<Agents> = OnceLock::new();
     AGENTS.get_or_init(|| Agents::new(ureq::Proxy::try_from_env()))
-}
-
-/// The URL a `Location` header names, resolved against the URL of the request.
-fn redirect_target(base: &str, location: &str) -> Option<String> {
-    let base: ureq::http::Uri = base.parse().ok()?;
-    if location.parse::<ureq::http::Uri>().ok()?.scheme().is_some() {
-        return Some(location.to_string());
-    }
-    let (scheme, authority) = (base.scheme_str()?, base.authority()?);
-    let path = if location.starts_with('/') {
-        location.to_string()
-    } else {
-        let dir = base.path().rsplit_once('/').map_or("", |(d, _)| d);
-        format!("{dir}/{location}")
-    };
-    Some(format!("{scheme}://{authority}{path}"))
 }
 
 fn perform(
@@ -301,50 +321,23 @@ fn perform_with(
     headers: &BTreeMap<String, String>,
     body: Option<Vec<u8>>,
 ) -> Result<Raw, TypedError> {
-    let (asked_method, asked_url) = (method.to_string(), url.to_string());
     let fail = |kind: Kind, e: &dyn std::fmt::Display| {
-        kind.error(format!("http: {asked_method} {asked_url} failed: {e}"))
+        kind.error(format!("http: {method} {url} failed: {e}"))
     };
-    let mut method = method.to_string();
-    let mut url = url.to_string();
-    let mut body = body;
-    let mut hops = 0;
-    let mut response = loop {
-        let mut builder = ureq::http::Request::builder()
-            .method(method.as_str())
-            .uri(url.as_str());
-        for (name, value) in headers {
-            builder = builder.header(name.as_str(), value.as_str());
-        }
-        let request = builder
-            .body(body.clone().unwrap_or_default())
-            .map_err(|e| fail(classify_build(&e), &e))?;
-        // The timeout is the request's own, so one agent serves every setting.
-        let agent = agents.for_uri(request.uri());
-        let direct = std::ptr::eq(agent, &agents.direct);
-        let request = agent
-            .configure_request(request)
-            .timeout_global(timeout)
-            .build();
-        let response = agent.run(request).map_err(|e| fail(classify(&e), &e))?;
-        // The agent for the machine itself does not follow redirects: where one goes decides
-        // which agent asks next.
-        let next = response
-            .headers()
-            .get("location")
-            .and_then(|v| v.to_str().ok())
-            .filter(|_| direct && hops < MAX_REDIRECTS)
-            .filter(|_| matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308))
-            .and_then(|l| redirect_target(&url, l));
-        let Some(next) = next else { break response };
-        hops += 1;
-        // As ureq does: 307 and 308 repeat the request, the others ask again with GET.
-        if !matches!(response.status().as_u16(), 307 | 308) && method != "HEAD" {
-            method = "GET".to_string();
-            body = None;
-        }
-        url = next;
-    };
+    let mut builder = ureq::http::Request::builder().method(method).uri(url);
+    for (name, value) in headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    let request = builder
+        .body(body.unwrap_or_default())
+        .map_err(|e| fail(classify_build(&e), &e))?;
+    // The timeout is the request's own, so one agent serves every setting.
+    let agent = agents.for_uri(request.uri());
+    let request = agent
+        .configure_request(request)
+        .timeout_global(timeout)
+        .build();
+    let mut response = agent.run(request).map_err(|e| fail(classify(&e), &e))?;
     let status = i64::from(response.status().as_u16());
     let mut out_headers: BTreeMap<String, String> = BTreeMap::new();
     for (name, value) in response.headers() {
@@ -693,6 +686,51 @@ mod tests {
         assert_eq!(tunnel.join().unwrap(), "CONNECT app.test:8080 HTTP/1.1");
     }
 
+    /// A request to the machine itself follows a redirect to the machine itself, `127.0.0.2`
+    /// included, with ureq's own rules; one to any other host fails and says why, and nothing
+    /// reaches the proxy.
+    #[test]
+    fn a_redirect_from_the_machine_itself_stays_on_it() {
+        let (proxy_listener, proxy_port) = listener();
+        let proxy = ureq::Proxy::new(&format!("http://127.0.0.1:{proxy_port}")).unwrap();
+        let agents = Agents::new(Some(proxy));
+
+        // To another loopback address, by 127.0.0.1 then 127.0.0.2.
+        for target in ["127.0.0.1", "127.0.0.2"] {
+            let (last, last_port) = std::net::TcpListener::bind(format!("{target}:0"))
+                .map(|l| {
+                    let p = l.local_addr().unwrap().port();
+                    (l, p)
+                })
+                .unwrap_or_else(|_| panic!("{target} is not available"));
+            let (first, first_port) = listener();
+            let hop = redirect_once(first, format!("http://{target}:{last_port}/end"));
+            let served = serve_one(last, "end");
+            let raw =
+                get_through(&agents, &format!("http://127.0.0.1:{first_port}/start")).unwrap();
+            assert_eq!(raw.body, b"end", "{target}");
+            assert_eq!(hop.join().unwrap(), "GET /start HTTP/1.1");
+            assert_eq!(served.join().unwrap(), "GET /end HTTP/1.1");
+        }
+
+        // To a name that is not the machine itself.
+        let (first, first_port) = listener();
+        let hop = redirect_once(first, "http://app.test:8080/out".to_string());
+        let e = get_through(&agents, &format!("http://127.0.0.1:{first_port}/start"))
+            .err()
+            .expect("the redirect is refused");
+        assert!(
+            e.message().contains(
+                "a redirect from a loopback address to `app.test` is not followed without the proxy"
+            ),
+            "{}",
+            e.message()
+        );
+        assert_eq!(hop.join().unwrap(), "GET /start HTTP/1.1");
+        proxy_listener.set_nonblocking(true).unwrap();
+        assert!(proxy_listener.accept().is_err(), "the proxy was used");
+    }
+
     /// A server of the test that answers a request with a redirect to `to`.
     fn redirect_once(l: std::net::TcpListener, to: String) -> std::thread::JoinHandle<String> {
         std::thread::spawn(move || {
@@ -707,49 +745,5 @@ mod tests {
             );
             first.trim().to_string()
         })
-    }
-
-    /// The proxy is chosen again for each hop: a redirect from the machine itself to another
-    /// host goes through the proxy, and one to the machine itself does not.
-    #[test]
-    fn a_redirect_chooses_the_proxy_again() {
-        let (proxy_listener, proxy_port) = listener();
-        let proxy = ureq::Proxy::new(&format!("http://127.0.0.1:{proxy_port}")).unwrap();
-        let agents = Agents::new(Some(proxy));
-
-        // Machine itself to machine itself: direct all the way.
-        let (last, last_port) = listener();
-        let (first, first_port) = listener();
-        let hop = redirect_once(first, format!("http://127.0.0.1:{last_port}/end"));
-        let served = serve_one(last, "end");
-        let raw = get_through(&agents, &format!("http://127.0.0.1:{first_port}/start")).unwrap();
-        assert_eq!(raw.body, b"end");
-        assert_eq!(hop.join().unwrap(), "GET /start HTTP/1.1");
-        assert_eq!(served.join().unwrap(), "GET /end HTTP/1.1");
-
-        // Machine itself to another host: the second hop asks the proxy for a tunnel.
-        let tunnel = std::thread::spawn(move || {
-            use std::io::{BufRead, BufReader, Write};
-            let (mut conn, _) = proxy_listener.accept().unwrap();
-            let mut first = String::new();
-            BufReader::new(conn.try_clone().unwrap())
-                .read_line(&mut first)
-                .unwrap();
-            let _ = conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
-            first.trim().to_string()
-        });
-        let (first, first_port) = listener();
-        let hop = redirect_once(first, "http://app.test:8080/out".to_string());
-        let _ = get_through(&agents, &format!("http://127.0.0.1:{first_port}/start"));
-        assert_eq!(hop.join().unwrap(), "GET /start HTTP/1.1");
-        assert_eq!(tunnel.join().unwrap(), "CONNECT app.test:8080 HTTP/1.1");
-    }
-
-    #[test]
-    fn a_location_is_resolved_against_the_request() {
-        let r = |b, l| redirect_target(b, l).unwrap();
-        assert_eq!(r("http://a:1/x/y", "http://b/z"), "http://b/z");
-        assert_eq!(r("http://a:1/x/y", "/z"), "http://a:1/z");
-        assert_eq!(r("http://a:1/x/y", "z"), "http://a:1/x/z");
     }
 }
