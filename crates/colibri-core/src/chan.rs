@@ -659,6 +659,134 @@ mod tests {
         assert!(matches!(ch.try_send(int(5)), TrySent::Closed));
     }
 
+    /// A select with `arms` channels: the cell, its token and the waiter of each channel.
+    fn select_on(
+        sched: &mut Scheduler,
+        chans: &[Arc<ChanInner>],
+    ) -> (Arc<SelectCell>, Arc<CancelToken>, Vec<Option<u64>>, u64) {
+        let (wake, _) = sched.begin_completion::<()>();
+        let (op, token) = (wake.op(), Arc::clone(wake.token()));
+        let cell = SelectCell::new(wake);
+        let mut ids = Vec::new();
+        for (i, c) in chans.iter().enumerate() {
+            match c.select_recv(&cell, i, &token) {
+                SelectRecv::Waiting(id) => ids.push(Some(id)),
+                _ => panic!("nothing should be ready"),
+            }
+        }
+        (cell, token, ids, op)
+    }
+
+    #[test]
+    fn the_first_arm_served_wins_and_the_others_are_skipped_by_later_events() {
+        let mut sched = Scheduler::new();
+        let (a, b) = (ChanInner::new(None), ChanInner::new(None));
+        let (cell, _token, ids, op) = select_on(&mut sched, &[a.clone(), b.clone()]);
+        assert!(!woken_op(&mut sched, op));
+        assert!(matches!(
+            a.send(int(1), &mut waiter(&mut sched)),
+            Sent::Done
+        ));
+        assert_eq!(cell.winner(), Some(0));
+        assert!(woken_op(&mut sched, op));
+        // `b` still lists the stale arm, and a value sent to it is not handed to it: it is queued.
+        assert_eq!(b.counts(), (0, 1, 0));
+        assert!(matches!(
+            b.send(int(2), &mut waiter(&mut sched)),
+            Sent::Done
+        ));
+        assert_eq!(b.counts(), (1, 0, 0));
+        assert!(b.collect(ids[1].unwrap()).is_none());
+        // What `a` handed over is there to collect.
+        assert_eq!(
+            value(match a.collect(ids[0].unwrap()) {
+                Some(Done::Got(p)) => p,
+                _ => panic!("not handed over"),
+            }),
+            1
+        );
+        assert_eq!(value(b.try_recv().unwrap()), 2);
+    }
+
+    #[test]
+    fn a_closed_channel_wakes_a_select_once() {
+        let mut sched = Scheduler::new();
+        let (a, b) = (ChanInner::new(None), ChanInner::new(None));
+        let (cell, _token, ids, _op) = select_on(&mut sched, &[a.clone(), b.clone()]);
+        b.close();
+        a.close();
+        assert_eq!(cell.winner(), Some(1));
+        assert!(matches!(b.collect(ids[1].unwrap()), Some(Done::Closed)));
+        // The arm that lost was not told anything.
+        assert!(a.collect(ids[0].unwrap()).is_none());
+    }
+
+    #[test]
+    fn an_arm_that_finds_a_value_wins_at_once_and_one_that_lost_puts_it_back() {
+        let mut sched = Scheduler::new();
+        let (a, b) = (ChanInner::new(None), ChanInner::new(None));
+        b.try_send(int(5));
+        let (wake, _) = sched.begin_completion::<()>();
+        let token = Arc::clone(wake.token());
+        let cell = SelectCell::new(wake);
+        assert!(matches!(
+            a.select_recv(&cell, 0, &token),
+            SelectRecv::Waiting(_)
+        ));
+        assert!(matches!(
+            b.select_recv(&cell, 1, &token),
+            SelectRecv::Ready(Done::Got(_))
+        ));
+        assert_eq!(cell.winner(), Some(1));
+        // Another arm of a cell that has a winner takes nothing: the value goes back.
+        a.try_send(int(6));
+        let c = ChanInner::new(None);
+        c.try_send(int(7));
+        // (`a` held the stale waiter, so the 6 was queued.)
+        assert_eq!(a.counts(), (1, 0, 0));
+        assert!(matches!(c.select_recv(&cell, 2, &token), SelectRecv::Lost));
+        assert_eq!(c.counts(), (1, 0, 0));
+        assert_eq!(value(c.try_recv().unwrap()), 7);
+    }
+
+    #[test]
+    fn a_select_that_runs_out_of_time_seals_the_cell_against_later_events() {
+        let mut sched = Scheduler::new();
+        let a = ChanInner::new(None);
+        let (cell, _token, ids, _op) = select_on(&mut sched, std::slice::from_ref(&a));
+        assert_eq!(cell.seal(), SELECT_TIMEOUT);
+        assert_eq!(cell.winner(), Some(SELECT_TIMEOUT));
+        // A send after that does not give the waiter the value.
+        assert!(matches!(
+            a.send(int(1), &mut waiter(&mut sched)),
+            Sent::Done
+        ));
+        assert_eq!(a.counts(), (1, 0, 0));
+        a.abandon(ids[0].unwrap());
+        assert_eq!(value(a.try_recv().unwrap()), 1);
+    }
+
+    #[test]
+    fn cancelling_the_token_takes_every_arm_out_and_returns_a_handed_value() {
+        let mut sched = Scheduler::new();
+        let (a, b) = (ChanInner::new(None), ChanInner::new(None));
+        let (_cell, token, _ids, _op) = select_on(&mut sched, &[a.clone(), b.clone()]);
+        assert!(matches!(
+            a.send(int(3), &mut waiter(&mut sched)),
+            Sent::Done
+        ));
+        assert_eq!(a.counts(), (0, 0, 0));
+        token.cancel();
+        // The value that was handed to the select is back in `a`, and `b` has no waiter.
+        assert_eq!(a.counts(), (1, 0, 0));
+        assert_eq!(b.counts(), (0, 0, 0));
+    }
+
+    fn woken_op(sched: &mut Scheduler, op: u64) -> bool {
+        sched.ext().drain();
+        sched.ext().is_completed(op)
+    }
+
     #[test]
     fn receivers_are_served_in_the_order_they_began_to_wait() {
         let mut sched = Scheduler::new();
