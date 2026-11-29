@@ -195,6 +195,11 @@ pub(crate) struct FnCtx<'c, 'a> {
     /// The span of the `=> expression` body being checked: an `if` without `else` there keeps
     /// the type of the body, which is `()` when the return type is not declared.
     pub arrow_body: Option<Span>,
+    /// The body of the `fn(..) => value` closure being checked, for the hint of a value where
+    /// none is expected.
+    pub closure_arrow: Option<Span>,
+    /// A help line for the next "too many arguments" error of `bind_args`.
+    pub too_many_hint: Option<String>,
     /// Bounds to decide once the body's types are known.
     pub obligations: Vec<Obligation>,
     /// Calls of generic functions, whose type arguments must all be known by the end.
@@ -215,6 +220,9 @@ pub(crate) struct FnCtx<'c, 'a> {
     pub(crate) whole_assign_target: bool,
     /// The `mut` bindings of the program's own code, judged once every closure is checked.
     pub(crate) mut_lints: Vec<MutLint>,
+    /// Struct variables (frame, local) passed whole to a `mut` parameter, with the function's
+    /// name and the argument's span: the callee changes its own copy, which the unused-`mut` warning then explains.
+    pub(crate) passed_to_mut_param: HashMap<(usize, LocalId), (String, Span)>,
     /// The closures written directly as the argument of `task.run`, judged once every write
     /// inside them is known (`FnCtx::refuse_lost_task_writes`).
     pub(crate) task_closures: Vec<(FnId, Span)>,
@@ -301,6 +309,8 @@ impl<'c, 'a> FnCtx<'c, 'a> {
         FnCtx {
             errors_at_start: ck.error_count(),
             arrow_body: None,
+            closure_arrow: None,
+            too_many_hint: None,
             ck,
             infer: InferCtx::new(),
             name,
@@ -333,6 +343,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             unsafe_depth: 0,
             whole_assign_target: false,
             mut_lints: Vec::new(),
+            passed_to_mut_param: HashMap::new(),
             task_closures: Vec::new(),
             closure_lets: HashMap::new(),
         }
@@ -513,9 +524,23 @@ impl<'c, 'a> FnCtx<'c, 'a> {
                     names.join(", ")
                 ),
             };
-            let diag = Diagnostic::warning(message, lint.span).with_hint(
-                "remove `mut`; it is needed only to assign to the variable or to change the fields of a struct held in it",
-            );
+            let passed = lint
+                .locals
+                .iter()
+                .find_map(|l| self.passed_to_mut_param.get(&(lint.frame, *l)));
+            let hint = match passed {
+                Some((callee, _)) => format!(
+                    "`{callee}` has a `mut` parameter, and a struct is copied into it, so whatever `{callee}` changes in it stays in its copy; if the change is wanted here, return the struct from `{callee}` and assign the result"
+                ),
+                None => "remove `mut`; it is needed only to assign to the variable or to change the fields of a struct held in it".to_string(),
+            };
+            let mut diag = Diagnostic::warning(message, lint.span).with_hint(hint);
+            if let Some((callee, arg)) = passed {
+                diag = diag.with_label(
+                    *arg,
+                    format!("copied into the `mut` parameter of `{callee}` here"),
+                );
+            }
             self.ck.report_lint(diag);
         }
     }
@@ -715,6 +740,8 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             );
         } else if let Some(hint) = wrapper_hint(&exp, &got) {
             diag = diag.with_hint(hint);
+        } else if exp == "()" && self.closure_arrow == Some(span) {
+            diag = diag.with_hint("this closure is expected to return nothing, and `fn(..) => value` gives a value; write it with a block that discards the value: `fn(x) { call(x) }`");
         } else if exp == "()" {
             diag = diag.with_hint("this position has no value; if a value is wanted, declare a return type with `-> T`");
         } else if got == "()" {
@@ -1793,6 +1820,10 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             return;
         }
         let mut diag = Diagnostic::error(format!("unknown name `{name}`"), span);
+        if let Some(hint) = self.ck.names_only_hint(name) {
+            self.ck.report(diag.with_hint(hint));
+            return;
+        }
         if let Some(hint) = self.ck.excluded_hint(self.ck.cur_mod, name) {
             self.ck.report(diag.with_hint(hint));
             return;

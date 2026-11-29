@@ -1,0 +1,5 @@
+import log
+
+fn main() {
+    log.debug("hi", {"a": 1}) // error: too many arguments: `debug` takes 1 argument // help: `log.debug` takes no more than 1; `log.debug_with(message, fields)` takes the rest
+}

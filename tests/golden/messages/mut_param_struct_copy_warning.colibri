@@ -1,0 +1,13 @@
+struct M {
+    n: int
+}
+
+fn bump(mut m: M) {
+    m.n += 1
+}
+
+fn main() {
+    let mut m = M { n: 0 } // warning: unused `mut`: `m` is never assigned to or changed // help: `bump` has a `mut` parameter, and a struct is copied into it
+    bump(m)
+    print(m.n) // expect: 0
+}

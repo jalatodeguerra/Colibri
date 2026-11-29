@@ -791,3 +791,65 @@ fn insert_terminators_is_pure_on_token_streams() {
     assert!(raw_tokens.iter().any(|t| t.kind == TokenKind::Newline));
     assert!(out.iter().all(|t| t.kind != TokenKind::Newline));
 }
+
+#[test]
+fn a_string_with_a_bad_brace_reports_one_error_and_lexes_on() {
+    // The rest of the line after the failed hole is lexed as it was meant to be.
+    let src = "print(\"a { b\")\nprint(1)";
+    assert_eq!(errors(src), ["unterminated interpolation"]);
+    let (tokens, _) = lex(F, src);
+    let kinds: Vec<String> = tokens.iter().map(|t| t.kind.to_string()).collect();
+    assert_eq!(
+        kinds.iter().filter(|k| k.as_str() == "(").count(),
+        2,
+        "{kinds:?}"
+    );
+    assert_eq!(
+        kinds.iter().filter(|k| k.as_str() == ")").count(),
+        2,
+        "{kinds:?}"
+    );
+    // Several bad braces in one string: only the first is reported.
+    assert_eq!(errors("\"a } b } c {}\""), ["unmatched `}` in string"]);
+}
+
+#[test]
+fn css_in_a_triple_quoted_string_is_one_error_with_a_hint() {
+    let src = "\"\"\"\nbody {\n    margin: 0;\n    a { color: red; }\n}\n\"\"\"";
+    let (_, diags) = lex(F, src);
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(
+        diags[0].message.contains("starts an interpolation"),
+        "{}",
+        diags[0].message
+    );
+    assert!(
+        diags[0].hint.as_deref().unwrap().contains("r#\""),
+        "{:?}",
+        diags[0].hint
+    );
+    let json = "\"\"\"\n{ \"a\": 1,\n  \"b\": 2 }\n\"\"\"";
+    assert_eq!(lex(F, json).1.len(), 1);
+}
+
+#[test]
+fn a_semicolon_inside_a_literal_in_a_hole_is_fine() {
+    assert!(errors("\"{f(\"a;b\")}\"").is_empty());
+    assert!(errors("\"{c == ';'}\"").is_empty());
+}
+
+#[test]
+fn a_failed_hole_with_a_nested_string_is_still_one_error() {
+    assert_eq!(
+        errors("print(\"{f(\"a\" b\")\nprint(1)"),
+        ["unterminated interpolation"]
+    );
+    // Text after the first CSS block does not make new holes or new errors.
+    let src = "\"\"\"\na { color: red; }\nb { margin: 0 }\n\"\"\"";
+    let (tokens, diags) = lex(F, src);
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(
+        tokens.iter().all(|t| !matches!(&t.kind, TokenKind::Str(s) if s.parts.iter().any(|p| matches!(p, StrPart::Interp { .. })))),
+        "{tokens:?}"
+    );
+}

@@ -373,6 +373,10 @@ impl<'a> Checker<'a> {
                     }
                 }
                 ImportKind::Names(names) => {
+                    if let Some(last) = imp.import.path.last() {
+                        self.names_only_modules
+                            .insert((self.cur_mod, last.name.clone()), path.clone());
+                    }
                     for n in names {
                         let bound = n.alias.as_ref().unwrap_or(&n.name);
                         let value = self.mods[imp.target.0 as usize]
@@ -639,6 +643,20 @@ impl<'a> Checker<'a> {
         Some(format!(
             "`{name}` exists but is left out here by `@when({})`",
             found.cond
+        ))
+    }
+
+    /// The hint for `name` when it is a module that this file imports only by name, so the
+    /// module itself is not a name here.
+    pub(crate) fn names_only_hint(&self, name: &str) -> Option<String> {
+        if self.mod_aliases.contains_key(name) {
+            return None;
+        }
+        let path = self
+            .names_only_modules
+            .get(&(self.cur_mod, name.to_string()))?;
+        Some(format!(
+            "`{name}` is imported only by name (`import {path}.{{..}}`) and does not bind `{name}`; add `import {path}` to write `{name}.`"
         ))
     }
 

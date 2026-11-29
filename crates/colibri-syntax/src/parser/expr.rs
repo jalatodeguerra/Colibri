@@ -775,7 +775,7 @@ impl Parser<'_> {
             if !p.at(&TokenKind::Colon) {
                 let message = format!("expected `:` in a map entry, found {}", p.describe());
                 let diag = Diagnostic::error(message, p.found_span()).with_hint(
-                    "here `{` starts a map literal `{key: value}`; a block is only allowed at the start of a statement or after `=>`, `else`, `or` and a condition",
+                    "here `{` starts a map literal `{key: value}`; a block is only allowed at the start of a statement or after `=>` in a `match` arm, `else`, `or` and a condition",
                 );
                 return p.fail(diag);
             }
@@ -821,7 +821,18 @@ impl Parser<'_> {
         let body = if self.at(&TokenKind::LBrace) {
             FnBody::Block(self.parse_block()?)
         } else if self.eat(&TokenKind::FatArrow) {
-            FnBody::Expr(self.parse_expr()?)
+            if self.at(&TokenKind::LBrace) && self.brace_is_block() {
+                // Report it, then parse the block, so that the body causes no more errors.
+                let diag = Diagnostic::error(
+                    "a closure body with statements is not written after `=>`",
+                    self.found_span(),
+                )
+                .with_hint("after `=>` a `{` starts a map literal; write the closure as `fn(x) { ... }` (no `=>`), with `return` for the result");
+                self.report(diag);
+                FnBody::Block(self.parse_block()?)
+            } else {
+                FnBody::Expr(self.parse_expr()?)
+            }
         } else {
             let message = format!(
                 "expected `=>` or `{{` to start the closure body, found {}",
@@ -838,6 +849,46 @@ impl Parser<'_> {
             body: Box::new(body),
         };
         Ok(self.make_expr(start, ExprKind::Closure(closure)))
+    }
+
+    /// At a `{` after a closure's `=>`: whether its contents are statements and not map
+    /// entries. It is so when the first thing is a statement keyword, or when no `:` sits
+    /// directly inside the braces (a map entry always has one). `{}` and `{:}` are maps.
+    fn brace_is_block(&self) -> bool {
+        let mut i = 1;
+        while *self.nth(i) == TokenKind::Semi {
+            i += 1;
+        }
+        match self.nth(i) {
+            TokenKind::RBrace | TokenKind::Colon | TokenKind::Eof => return false,
+            TokenKind::Let
+            | TokenKind::Return
+            | TokenKind::For
+            | TokenKind::While
+            | TokenKind::Break
+            | TokenKind::Continue
+            | TokenKind::Defer => return true,
+            _ => {}
+        }
+        let mut depth = 1usize;
+        loop {
+            match self.nth(i) {
+                TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => depth += 1,
+                // A stray closer: this is not a well-formed map, leave it to the map parse.
+                TokenKind::RParen | TokenKind::RBracket if depth == 1 => return false,
+                TokenKind::RParen | TokenKind::RBracket => depth -= 1,
+                TokenKind::RBrace => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return true;
+                    }
+                }
+                TokenKind::Colon if depth == 1 => return false,
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+            i += 1;
+        }
     }
 
     /// An optional capture list `use(weak self, other)`; `use` is an

@@ -1,0 +1,7 @@
+pub struct Page {
+    pub n: int
+}
+
+pub fn make() -> Page {
+    return Page { n: 1 }
+}
