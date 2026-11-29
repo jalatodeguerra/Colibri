@@ -18,11 +18,15 @@ Back to the [standard library index](README.md).
 const PI: float = 3.141592653589793
 ```
 
+The ratio of a circle's circumference to its diameter.
+
 ### `TAU`
 
 ```text
 const TAU: float = 6.283185307179586
 ```
+
+Twice `PI`, one full turn in radians.
 
 ### `E`
 
@@ -30,11 +34,15 @@ const TAU: float = 6.283185307179586
 const E: float = 2.718281828459045
 ```
 
+The base of the natural logarithm.
+
 ### `SQRT2`
 
 ```text
 const SQRT2: float = 1.4142135623730951
 ```
+
+The square root of 2.
 
 ### `LN2`
 
@@ -42,11 +50,15 @@ const SQRT2: float = 1.4142135623730951
 const LN2: float = 0.6931471805599453
 ```
 
+The natural logarithm of 2.
+
 ### `LN10`
 
 ```text
 const LN10: float = 2.302585092994046
 ```
+
+The natural logarithm of 10.
 
 ## Functions
 
@@ -56,11 +68,15 @@ const LN10: float = 2.302585092994046
 fn sin(x: float) -> float
 ```
 
+The sine of `x`, in radians.
+
 ### `cos`
 
 ```text
 fn cos(x: float) -> float
 ```
+
+The cosine of `x`, in radians.
 
 ### `tan`
 
@@ -68,11 +84,15 @@ fn cos(x: float) -> float
 fn tan(x: float) -> float
 ```
 
+The tangent of `x`, in radians.
+
 ### `asin`
 
 ```text
 fn asin(x: float) -> float
 ```
+
+The arc sine of `x`, in radians.
 
 ### `acos`
 
@@ -80,11 +100,15 @@ fn asin(x: float) -> float
 fn acos(x: float) -> float
 ```
 
+The arc cosine of `x`, in radians.
+
 ### `atan`
 
 ```text
 fn atan(x: float) -> float
 ```
+
+The arc tangent of `x`, in radians.
 
 ### `sinh`
 
@@ -92,11 +116,15 @@ fn atan(x: float) -> float
 fn sinh(x: float) -> float
 ```
 
+The hyperbolic sine of `x`.
+
 ### `cosh`
 
 ```text
 fn cosh(x: float) -> float
 ```
+
+The hyperbolic cosine of `x`.
 
 ### `tanh`
 
@@ -104,11 +132,15 @@ fn cosh(x: float) -> float
 fn tanh(x: float) -> float
 ```
 
+The hyperbolic tangent of `x`.
+
 ### `exp`
 
 ```text
 fn exp(x: float) -> float
 ```
+
+`E` raised to the power `x`.
 
 ### `exp2`
 
@@ -116,11 +148,15 @@ fn exp(x: float) -> float
 fn exp2(x: float) -> float
 ```
 
+2 raised to the power `x`.
+
 ### `ln`
 
 ```text
 fn ln(x: float) -> float
 ```
+
+The natural logarithm of `x`.
 
 ### `log2`
 
@@ -128,11 +164,15 @@ fn ln(x: float) -> float
 fn log2(x: float) -> float
 ```
 
+The base 2 logarithm of `x`.
+
 ### `log10`
 
 ```text
 fn log10(x: float) -> float
 ```
+
+The base 10 logarithm of `x`.
 
 ### `cbrt`
 
@@ -140,11 +180,15 @@ fn log10(x: float) -> float
 fn cbrt(x: float) -> float
 ```
 
+The cube root of `x`.
+
 ### `sqrt`
 
 ```text
 fn sqrt(x: float) -> float
 ```
+
+The square root of `x`; `nan` for a negative number.
 
 ### `floor`
 
@@ -152,11 +196,15 @@ fn sqrt(x: float) -> float
 fn floor(x: float) -> float
 ```
 
+The largest whole number not above `x`, as a `float`.
+
 ### `ceil`
 
 ```text
 fn ceil(x: float) -> float
 ```
+
+The smallest whole number not below `x`, as a `float`.
 
 ### `round`
 
@@ -164,11 +212,15 @@ fn ceil(x: float) -> float
 fn round(x: float) -> float
 ```
 
+The nearest whole number to `x`, as a `float`; halves go away from zero.
+
 ### `trunc`
 
 ```text
 fn trunc(x: float) -> float
 ```
+
+`x` without its fractional part (toward zero), as a `float`.
 
 ### `fract`
 
@@ -176,11 +228,15 @@ fn trunc(x: float) -> float
 fn fract(x: float) -> float
 ```
 
+The fractional part of `x`: `x - trunc(x)`.
+
 ### `radians`
 
 ```text
 fn radians(x: float) -> float
 ```
+
+`x` degrees as radians.
 
 ### `degrees`
 
@@ -188,11 +244,15 @@ fn radians(x: float) -> float
 fn degrees(x: float) -> float
 ```
 
+`x` radians as degrees.
+
 ### `signf`
 
 ```text
 fn signf(x: float) -> float
 ```
+
+`1.0` for a positive `x`, `-1.0` for a negative one, and zero (and `nan`) as they are.
 
 ### `atan2`
 
@@ -200,11 +260,15 @@ fn signf(x: float) -> float
 fn atan2(y: float, x: float) -> float
 ```
 
+The angle of the point `(x, y)` from the x axis, in radians, between `-PI` and `PI`.
+
 ### `pow`
 
 ```text
 fn pow(x: float, y: float) -> float
 ```
+
+`x` raised to the power `y`.
 
 ### `hypot`
 
@@ -212,11 +276,15 @@ fn pow(x: float, y: float) -> float
 fn hypot(x: float, y: float) -> float
 ```
 
+The length of the hypotenuse, `sqrt(x * x + y * y)`.
+
 ### `log`
 
 ```text
 fn log(x: float, base: float) -> float
 ```
+
+The logarithm of `x` to the given `base`.
 
 ### `lerp`
 
@@ -224,11 +292,15 @@ fn log(x: float, base: float) -> float
 fn lerp(a: float, b: float, t: float) -> float
 ```
 
+The point between `a` and `b` at `t`: `a` at `0.0`, `b` at `1.0`. `t` is not limited to that range.
+
 ### `is_nan`
 
 ```text
 fn is_nan(x: float) -> bool
 ```
+
+Whether `x` is not a number.
 
 ### `is_finite`
 
@@ -236,11 +308,15 @@ fn is_nan(x: float) -> bool
 fn is_finite(x: float) -> bool
 ```
 
+Whether `x` is neither infinite nor `nan`.
+
 ### `clampf`
 
 ```text
 fn clampf(x: float, lo: float, hi: float) -> float
 ```
+
+`x` limited to the range from `lo` to `hi`. A `lo` above `hi` is a panic.
 
 ### `min`
 
@@ -248,11 +324,15 @@ fn clampf(x: float, lo: float, hi: float) -> float
 fn min(a: int, b: int) -> int
 ```
 
+The smaller of two `int`s.
+
 ### `max`
 
 ```text
 fn max(a: int, b: int) -> int
 ```
+
+The larger of two `int`s.
 
 ### `clamp`
 
@@ -260,11 +340,15 @@ fn max(a: int, b: int) -> int
 fn clamp(x: int, lo: int, hi: int) -> int
 ```
 
+`x` limited to the range from `lo` to `hi`, for `int`s. A `lo` above `hi` is a panic.
+
 ### `abs`
 
 ```text
 fn abs(x: int) -> int
 ```
+
+The absolute value of an `int`. The most negative `int` has none, and is a panic.
 
 ### `sign`
 
@@ -272,11 +356,15 @@ fn abs(x: int) -> int
 fn sign(x: int) -> int
 ```
 
+`1`, `-1` or `0` for a positive, a negative or a zero `int`.
+
 ### `floor_div`
 
 ```text
 fn floor_div(a: int, b: int) -> int
 ```
+
+The quotient of `a` by `b` rounded down, so that `floor_div(-7, 2)` is `-4`. A `b` of zero is a panic.
 
 ### `floor_mod`
 
@@ -284,8 +372,12 @@ fn floor_div(a: int, b: int) -> int
 fn floor_mod(a: int, b: int) -> int
 ```
 
+The remainder that goes with `floor_div`: it has the sign of `b`, so `floor_mod(-7, 2)` is `1`. A `b` of zero is a panic.
+
 ### `gcd`
 
 ```text
 fn gcd(a: int, b: int) -> int
 ```
+
+The greatest common divisor of two `int`s; never negative.

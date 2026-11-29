@@ -18,11 +18,15 @@ Back to the [standard library index](README.md).
 fn list() -> List[str]
 ```
 
+The arguments of the program as they were given, nothing removed.
+
 ### `flag`
 
 ```text
 fn flag(name: str) -> bool
 ```
+
+Whether the option is given: `flag("verbose")` is true for `--verbose`, and `flag("v")` for `-v` or `-qv`.
 
 ### `value`
 
@@ -30,14 +34,20 @@ fn flag(name: str) -> bool
 fn value(name: str) -> Option[str]
 ```
 
+The value of an option, from `--name=value`, `--name value`, `-n value` or `-n=value`, or `none`. When it is given several times the last wins.
+
 ### `positional`
 
 ```text
 fn positional() -> List[str]
 ```
 
+The arguments that are not options and not the values of options. Everything after `--` is positional. Only the form `--name=value` is known to take a value here; see `positional_with`.
+
 ### `positional_with`
 
 ```text
 fn positional_with(value_options: List[str]) -> List[str]
 ```
+
+Like `positional`, with the options that take the next word as their value when it is written after a space (`--out file`) listed in `value_options`.

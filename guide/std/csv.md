@@ -22,6 +22,12 @@ enum Error {
 }
 ```
 
+Why a csv call failed.
+
+- `Syntax`: The text is not valid CSV: an unclosed or misplaced quote.
+- `Shape`: The CSV does not fit what was asked: a record with another number of fields than the header, or a column name that appears twice.
+- `Separator`: The separator is not one character, or is a quote or a line break.
+
 ## Functions
 
 ### `parse`
@@ -30,11 +36,15 @@ enum Error {
 fn parse(text: str) -> Result[List[List[str]]]
 ```
 
+Reads CSV text (RFC 4180) as a list of records, each a list of fields. Line ends can be CRLF, LF or a lone CR, quoted fields may hold separators, doubled quotes and line breaks, and blank lines are skipped.
+
 ### `parse_with`
 
 ```text
 fn parse_with(text: str, separator: str) -> Result[List[List[str]]]
 ```
+
+Like `parse`, with the separator, one character such as `";"` or `"\t"`.
 
 ### `parse_rows`
 
@@ -42,11 +52,15 @@ fn parse_with(text: str, separator: str) -> Result[List[List[str]]]
 fn parse_rows(text: str) -> Result[List[Map[str, str]]]
 ```
 
+Reads CSV text whose first record is the header, as one map for each other record from column name to field.
+
 ### `parse_rows_with`
 
 ```text
 fn parse_rows_with(text: str, separator: str) -> Result[List[Map[str, str]]]
 ```
+
+Like `parse_rows`, with the separator.
 
 ### `write`
 
@@ -54,11 +68,15 @@ fn parse_rows_with(text: str, separator: str) -> Result[List[Map[str, str]]]
 fn write(records: List[List[str]]) -> str
 ```
 
+Writes the records as CSV text with CRLF after each. A field is quoted only when it has to be.
+
 ### `write_with`
 
 ```text
 fn write_with(records: List[List[str]], separator: str) -> Result[str]
 ```
+
+Like `write`, with the separator.
 
 ### `write_rows`
 
@@ -66,8 +84,12 @@ fn write_with(records: List[List[str]], separator: str) -> Result[str]
 fn write_rows(header: List[str], rows: List[Map[str, str]]) -> str
 ```
 
+Writes the header and then the rows, in the order of the header. A key that a row lacks is an empty field, and a key that is not in the header is left out.
+
 ### `write_rows_with`
 
 ```text
 fn write_rows_with(header: List[str], rows: List[Map[str, str]], separator: str) -> Result[str]
 ```
+
+Like `write_rows`, with the separator.

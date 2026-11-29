@@ -20,6 +20,10 @@ enum Error {
 }
 ```
 
+Why a base64 call failed.
+
+- `Invalid`: The text is not base64: a bad character, length or padding.
+
 ## Functions
 
 ### `encode`
@@ -28,11 +32,15 @@ enum Error {
 fn encode(data: Bytes) -> str
 ```
 
+The standard base64 text of `data`, with `=` padding.
+
 ### `decode`
 
 ```text
 fn decode(text: str) -> Result[Bytes]
 ```
+
+The bytes of standard base64 text. White space is not skipped.
 
 ### `encode_url`
 
@@ -40,8 +48,12 @@ fn decode(text: str) -> Result[Bytes]
 fn encode_url(data: Bytes) -> str
 ```
 
+The URL-safe base64 text of `data` (`-` and `_`), without padding.
+
 ### `decode_url`
 
 ```text
 fn decode_url(text: str) -> Result[Bytes]
 ```
+
+The bytes of URL-safe base64 text without padding.

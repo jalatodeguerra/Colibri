@@ -1,0 +1,1489 @@
+//! The documentation of the modules written in Rust, one line of the table for each constant,
+//! type, field, variant, function and method: the text `colibri doc --std` puts on the pages of
+//! `guide/std`.
+//!
+//! This is a table of its own and not part of the registrations, for two reasons. The
+//! interface text of a module (what the checker reads, and what the hash of an interface
+//! covers) is made from the registrations, so a doc kept there would change the hash of every
+//! interface whenever a sentence changed, and a binding generated from one would be stale for no
+//! reason. And the registrations run in every program that imports the module, while the docs
+//! are read by one tool, so they are not paid for in the memory of a running program.
+//!
+//! A key is `Name` for a constant, a function or a type, and `Type.member` for a field, a
+//! variant or a method (`Error.NotFound`, `File.read_line`). The generator refuses a module
+//! with an item that has no entry, and an entry for an item that does not exist, so the table
+//! cannot drift from the interfaces.
+
+/// The documentation of `module` (`"fs"`), as `(key, text)` pairs; empty for a module that is
+/// not written in Rust. The text is Markdown, and a line of it is a line of the doc comment.
+pub fn docs(module: &str) -> &'static [(&'static str, &'static str)] {
+    match module {
+        "io" => IO,
+        "fs" => FS,
+        "path" => PATH,
+        "os" => OS,
+        "math" => MATH,
+        "rand" => RAND,
+        "time" => TIME,
+        "str" => STR,
+        "json" => JSON,
+        "regex" => REGEX,
+        "http" => HTTP,
+        "args" => ARGS,
+        "process" => PROCESS,
+        "net" => NET,
+        "datetime" => DATETIME,
+        "base64" => BASE64,
+        "hex" => HEX,
+        "hash" => HASH,
+        "csv" => CSV,
+        "toml" => TOML,
+        "assets" => ASSETS,
+        "log" => LOG,
+        "url" => URL,
+        "gzip" => GZIP,
+        "zip" => ZIP,
+        _ => &[],
+    }
+}
+
+type Table = &'static [(&'static str, &'static str)];
+
+const IO: Table = &[
+    ("Error", "Why reading standard input failed."),
+    ("Error.InvalidData", "The input is not valid UTF-8 text."),
+    ("Error.Other", "Any other failure to read."),
+    (
+        "write",
+        "Writes `text` to standard output with no newline added (`print` adds one).",
+    ),
+    (
+        "eprint",
+        "Writes `text` to standard error with no newline added.",
+    ),
+    ("eprintln", "Writes `text` and a newline to standard error."),
+    (
+        "read_line",
+        "Reads the next line of standard input without its line ending (`\\n` or `\\r\\n`). Gives `none` at the end of the input.",
+    ),
+    (
+        "read_all",
+        "Reads everything that is left of standard input as text.",
+    ),
+];
+
+const FS: Table = &[
+    (
+        "Error",
+        "Why an `fs` function failed: what a program branches on. The message of the error says what was attempted and why it failed.",
+    ),
+    ("Error.NotFound", "The file or folder is not there."),
+    ("Error.PermissionDenied", "The system does not allow it."),
+    ("Error.AlreadyExists", "The path exists already."),
+    (
+        "Error.NotADirectory",
+        "A part of the path that must be a folder is not one.",
+    ),
+    (
+        "Error.IsADirectory",
+        "The path is a folder where a file is needed.",
+    ),
+    (
+        "Error.DirectoryNotEmpty",
+        "The folder still has something in it.",
+    ),
+    (
+        "Error.InvalidData",
+        "The file is not valid UTF-8 text (read it with `read_bytes`).",
+    ),
+    ("Error.Closed", "The `File` was closed."),
+    (
+        "Error.WrongMode",
+        "Reading a file opened for writing, writing one opened for reading, or seeking in one opened for appending.",
+    ),
+    (
+        "Error.Other",
+        "Any other failure, with the system's own wording.",
+    ),
+    (
+        "Stat",
+        "What `stat` reports about a path: one look at it, with times in seconds since the Unix epoch.",
+    ),
+    (
+        "Stat.kind",
+        "`\"file\"`, `\"dir\"`, `\"symlink\"` or `\"other\"`.",
+    ),
+    ("Stat.size", "The size in bytes."),
+    ("Stat.modified", "The time of the last change."),
+    (
+        "Stat.created",
+        "The time of creation, or `none` where the system or the file system does not record it.",
+    ),
+    ("Stat.readonly", "Whether the file is read-only."),
+    (
+        "File",
+        "A file opened for reading (`open`) or for writing (`create`, `open_append`), read and written piece by piece. A handle does one of the two. The methods wait without blocking other coroutines, and calls on one handle are served in the order they were made. A `File` that is no longer used is flushed and closed, but an error then has nowhere to go: call `close`, best in a `defer`, to see it.",
+    ),
+    (
+        "File.read_line",
+        "The next line without its line ending, or `none` at the end of the file. A line that is not UTF-8 text is `Error.InvalidData`.",
+    ),
+    (
+        "File.read",
+        "Up to `n` bytes: fewer only at the end of the file, and none (empty `Bytes`) at the end.",
+    ),
+    (
+        "File.read_all",
+        "Everything from the current position to the end of the file.",
+    ),
+    ("File.write", "Writes `text` at the current position."),
+    ("File.write_bytes", "Writes `data` at the current position."),
+    ("File.flush", "Pushes what is buffered to the file."),
+    (
+        "File.seek",
+        "Moves to `pos` bytes from the start of the file. A file opened for appending cannot seek.",
+    ),
+    (
+        "File.position",
+        "The number of bytes from the start of the file where the next read or write happens.",
+    ),
+    (
+        "File.close",
+        "Flushes and closes the file, and reports a flush that failed. Closing twice is fine; any other use of a closed file is `Error.Closed`.",
+    ),
+    (
+        "read",
+        "Reads the whole file as text. The thread waits until it is done: other coroutines get no turn (use `open` for that).",
+    ),
+    ("read_bytes", "Reads the whole file as `Bytes`."),
+    (
+        "write",
+        "Writes `text` as the whole content of the file, creating it or replacing what it held.",
+    ),
+    (
+        "write_bytes",
+        "Writes `data` as the whole content of the file, creating it or replacing what it held.",
+    ),
+    (
+        "append",
+        "Adds `text` at the end of the file, which is created when it is missing.",
+    ),
+    (
+        "append_bytes",
+        "Adds `data` at the end of the file, which is created when it is missing.",
+    ),
+    ("exists", "Whether anything is at the path."),
+    ("is_file", "Whether the path is a file."),
+    ("is_dir", "Whether the path is a folder."),
+    (
+        "list",
+        "The names (not paths) of what is in the folder, sorted, so the order is the same on every system.",
+    ),
+    (
+        "create_dir",
+        "Makes the folder and the folders above it that are missing, like `mkdir -p`. A folder that exists is fine.",
+    ),
+    ("remove", "Removes a file."),
+    (
+        "remove_dir",
+        "Removes an empty folder. A folder with something in it is `Error.DirectoryNotEmpty`; `remove_tree` removes it with its contents.",
+    ),
+    (
+        "remove_tree",
+        "Removes a folder and everything in it. There is no way back.",
+    ),
+    (
+        "walk",
+        "Everything below the folder, files and folders, as paths relative to it with `/`, sorted. Symbolic links are listed and not entered.",
+    ),
+    (
+        "stat",
+        "Looks at the path. A symbolic link is described itself (`kind` is `\"symlink\"`), not followed.",
+    ),
+    (
+        "stat_follow",
+        "Like `stat`, but a symbolic link is followed: the answer is about its target, and a link to nothing is an error.",
+    ),
+    (
+        "set_modified",
+        "Sets the time of the last change, in seconds since the Unix epoch.",
+    ),
+    (
+        "copy",
+        "Copies the file `from` to `to`, replacing `to` when it exists.",
+    ),
+    (
+        "rename",
+        "Moves `from` to `to`, a file or a folder. Whether an existing `to` is replaced is up to the system.",
+    ),
+    ("open", "Opens a file for reading, piece by piece."),
+    (
+        "create",
+        "Creates a file, or empties an existing one, for writing.",
+    ),
+    (
+        "open_append",
+        "Opens a file for writing at its end, creating it when it is missing.",
+    ),
+];
+
+const PATH: Table = &[
+    (
+        "join",
+        "Joins two parts of a path with `/`. A second part that is absolute replaces the first, and an empty part leaves the other as it is.",
+    ),
+    (
+        "file_name",
+        "The last part of the path, or `none` when there is none.",
+    ),
+    (
+        "stem",
+        "The file name without its extension, or `none`. A leading dot belongs to the stem: the stem of `.gitignore` is `.gitignore`.",
+    ),
+    (
+        "ext",
+        "The extension of the file name without the dot, or `none`.",
+    ),
+    (
+        "with_ext",
+        "The path with the extension of its file name replaced by `ext`, given with or without the dot. An empty `ext` removes the extension.",
+    ),
+    (
+        "parent",
+        "The path without its last part, or `none` for a path that has no parent.",
+    ),
+    ("is_absolute", "Whether the path starts at a root."),
+    (
+        "from_native",
+        "Turns a path as the system writes it (`C:\\dir\\file` on Windows) into the form every program here uses, with `/`.",
+    ),
+    (
+        "normalize",
+        "Removes `.` parts and repeated slashes and resolves `..` parts, looking at the text only. A `..` that has nothing to remove stays in a relative path and disappears from an absolute one. An empty result is `.`.",
+    ),
+    (
+        "split",
+        "The names in the path, without empty pieces: `split(\"a//b/\")` is `[\"a\", \"b\"]`. On Windows a drive or share root comes first, as `C:/`.",
+    ),
+];
+
+const OS: Table = &[
+    ("Error", "Why an `os` function failed."),
+    ("Error.NotFound", "What was asked for is not there."),
+    ("Error.PermissionDenied", "The system does not allow it."),
+    ("Error.Other", "Any other failure."),
+    (
+        "env",
+        "The value of an environment variable, or `none` when it is not set.",
+    ),
+    (
+        "vars",
+        "Every environment variable, sorted by name so that the order is the same on every run.",
+    ),
+    (
+        "set_env",
+        "Sets a variable for this program and for the programs it starts. It never changes the environment of the process itself.",
+    ),
+    (
+        "args",
+        "The arguments of the program: what the host handed it, in order. The module `args` has a parser for them.",
+    ),
+    ("temp_dir", "The folder for temporary files."),
+    ("cwd", "The current folder."),
+    (
+        "platform",
+        "The name of the system the program runs on: `\"linux\"`, `\"macos\"`, `\"windows\"` and so on.",
+    ),
+    (
+        "exit",
+        "Ends the program with the exit code. The `defer`s and `Drop` hooks run first, as they do for a panic.",
+    ),
+];
+
+const MATH: Table = &[
+    (
+        "PI",
+        "The ratio of a circle's circumference to its diameter.",
+    ),
+    ("TAU", "Twice `PI`, one full turn in radians."),
+    ("E", "The base of the natural logarithm."),
+    ("SQRT2", "The square root of 2."),
+    ("LN2", "The natural logarithm of 2."),
+    ("LN10", "The natural logarithm of 10."),
+    ("sin", "The sine of `x`, in radians."),
+    ("cos", "The cosine of `x`, in radians."),
+    ("tan", "The tangent of `x`, in radians."),
+    ("asin", "The arc sine of `x`, in radians."),
+    ("acos", "The arc cosine of `x`, in radians."),
+    ("atan", "The arc tangent of `x`, in radians."),
+    ("sinh", "The hyperbolic sine of `x`."),
+    ("cosh", "The hyperbolic cosine of `x`."),
+    ("tanh", "The hyperbolic tangent of `x`."),
+    ("exp", "`E` raised to the power `x`."),
+    ("exp2", "2 raised to the power `x`."),
+    ("ln", "The natural logarithm of `x`."),
+    ("log2", "The base 2 logarithm of `x`."),
+    ("log10", "The base 10 logarithm of `x`."),
+    ("cbrt", "The cube root of `x`."),
+    (
+        "sqrt",
+        "The square root of `x`; `nan` for a negative number.",
+    ),
+    (
+        "floor",
+        "The largest whole number not above `x`, as a `float`.",
+    ),
+    (
+        "ceil",
+        "The smallest whole number not below `x`, as a `float`.",
+    ),
+    (
+        "round",
+        "The nearest whole number to `x`, as a `float`; halves go away from zero.",
+    ),
+    (
+        "trunc",
+        "`x` without its fractional part (toward zero), as a `float`.",
+    ),
+    ("fract", "The fractional part of `x`: `x - trunc(x)`."),
+    ("radians", "`x` degrees as radians."),
+    ("degrees", "`x` radians as degrees."),
+    (
+        "signf",
+        "`1.0` for a positive `x`, `-1.0` for a negative one, and zero (and `nan`) as they are.",
+    ),
+    (
+        "atan2",
+        "The angle of the point `(x, y)` from the x axis, in radians, between `-PI` and `PI`.",
+    ),
+    ("pow", "`x` raised to the power `y`."),
+    (
+        "hypot",
+        "The length of the hypotenuse, `sqrt(x * x + y * y)`.",
+    ),
+    ("log", "The logarithm of `x` to the given `base`."),
+    (
+        "lerp",
+        "The point between `a` and `b` at `t`: `a` at `0.0`, `b` at `1.0`. `t` is not limited to that range.",
+    ),
+    ("is_nan", "Whether `x` is not a number."),
+    ("is_finite", "Whether `x` is neither infinite nor `nan`."),
+    (
+        "clampf",
+        "`x` limited to the range from `lo` to `hi`. A `lo` above `hi` is a panic.",
+    ),
+    ("min", "The smaller of two `int`s."),
+    ("max", "The larger of two `int`s."),
+    (
+        "clamp",
+        "`x` limited to the range from `lo` to `hi`, for `int`s. A `lo` above `hi` is a panic.",
+    ),
+    (
+        "abs",
+        "The absolute value of an `int`. The most negative `int` has none, and is a panic.",
+    ),
+    (
+        "sign",
+        "`1`, `-1` or `0` for a positive, a negative or a zero `int`.",
+    ),
+    (
+        "floor_div",
+        "The quotient of `a` by `b` rounded down, so that `floor_div(-7, 2)` is `-4`. A `b` of zero is a panic.",
+    ),
+    (
+        "floor_mod",
+        "The remainder that goes with `floor_div`: it has the sign of `b`, so `floor_mod(-7, 2)` is `1`. A `b` of zero is a panic.",
+    ),
+    (
+        "gcd",
+        "The greatest common divisor of two `int`s; never negative.",
+    ),
+];
+
+const RAND: Table = &[
+    (
+        "Rng",
+        "A random number generator of your own, independent of the one the module's functions share. The same seed gives the same sequence on every system and in every release.",
+    ),
+    (
+        "Rng.new",
+        "A generator for `seed`. Any seed is fine, zero included.",
+    ),
+    (
+        "Rng.int",
+        "An `int` from `lo` up to but not including `hi`. An empty range (`lo` not below `hi`) is a panic.",
+    ),
+    (
+        "Rng.float",
+        "A `float` from `0.0` up to but not including `1.0`.",
+    ),
+    (
+        "Rng.bool",
+        "`true` or `false`, each as likely as the other.",
+    ),
+    (
+        "Rng.chance",
+        "`true` with probability `p`: always for a `p` of 1 or more, never for 0 or less.",
+    ),
+    (
+        "seed",
+        "Replaces the shared generator with one made from `seed`, so that the sequence from here on repeats.",
+    ),
+    (
+        "int",
+        "An `int` from `lo` up to but not including `hi`, from the shared generator. An empty range is a panic.",
+    ),
+    (
+        "float",
+        "A `float` from `0.0` up to but not including `1.0`.",
+    ),
+    ("bool", "`true` or `false`, each as likely as the other."),
+    ("chance", "`true` with probability `p`."),
+    (
+        "choice",
+        "One of the items picked at random, or `none` for an empty list.",
+    ),
+    (
+        "shuffled",
+        "A new list with the same items in a random order. The list given is not changed.",
+    ),
+];
+
+const TIME: Table = &[
+    (
+        "now",
+        "Seconds since the program started, as a `float`, from a clock that never goes back: `time.now() - last` is the time that passed.",
+    ),
+    (
+        "monotonic",
+        "The same clock in whole nanoseconds, for measuring without rounding.",
+    ),
+    (
+        "unix",
+        "The wall clock: seconds since 1 January 1970 UTC. It can jump when the system's clock is set, so measure intervals with `now`.",
+    ),
+    (
+        "sleep",
+        "Holds the whole thread for `seconds`. In a coroutine use `wait`, which lets the others run. Not part of a web build.",
+    ),
+];
+
+const STR: Table = &[
+    (
+        "Error",
+        "Why a text could not be read as a number or a `bool`.",
+    ),
+    ("Error.Empty", "The text is empty."),
+    (
+        "Error.Invalid",
+        "The text is not written like the thing asked for.",
+    ),
+    (
+        "Error.OutOfRange",
+        "A whole number too big or too small for an `int`.",
+    ),
+    (
+        "parse_int",
+        "Reads a whole number in decimal. A leading `-` or `+` is allowed; spaces and anything else around the digits are not.",
+    ),
+    (
+        "parse_float",
+        "Reads a number with an optional fraction and exponent (`1.5`, `-2e3`). Spaces around it are not allowed.",
+    ),
+    (
+        "parse_bool",
+        "Reads `true` or `false`, in lower case, and nothing else.",
+    ),
+    ("ord", "The number of a character in Unicode."),
+    (
+        "chr",
+        "The character with that Unicode number, or `none` for a number that is no character (a surrogate, or past `0x10FFFF`).",
+    ),
+    (
+        "lines",
+        "Splits at line ends (`\\n` or `\\r\\n`) and leaves out the empty piece after a final line end.",
+    ),
+    (
+        "repeat",
+        "`text` written `times` times. A negative count is a panic.",
+    ),
+    (
+        "trim_start",
+        "The text without the white space at its start.",
+    ),
+    ("trim_end", "The text without the white space at its end."),
+    (
+        "strip_prefix",
+        "The text without `prefix` at its start, or `none` when it does not start with it.",
+    ),
+    (
+        "strip_suffix",
+        "The text without `suffix` at its end, or `none` when it does not end with it.",
+    ),
+];
+
+const JSON: Table = &[
+    ("Error", "Why encoding or decoding failed."),
+    ("Error.Syntax", "The text is not JSON."),
+    (
+        "Error.Mismatch",
+        "The JSON is fine but is not a value of the type asked for: a wrong kind of value, a missing field, a number out of range, an unknown variant.",
+    ),
+    (
+        "Error.Unsupported",
+        "The value or the type cannot be written as or read from JSON: a class, a function, a `nan`.",
+    ),
+    (
+        "Value",
+        "A JSON document of a shape the program does not know in advance. It cannot be matched: ask it with `get`, `at`, `kind` and the `as_` methods. A `Value` does not change; `==` compares two of them by what they hold, and printing one gives its JSON text.",
+    ),
+    ("Value.null", "The JSON `null`."),
+    ("Value.bool", "A JSON `true` or `false`."),
+    ("Value.int", "A JSON number that is a whole number."),
+    (
+        "Value.float",
+        "A JSON number with a fraction. A `nan` or an infinity is accepted here and refused when it is written.",
+    ),
+    ("Value.str", "A JSON string."),
+    ("Value.list", "A JSON array of the values."),
+    (
+        "Value.map",
+        "A JSON object with the entries in the order of the map.",
+    ),
+    (
+        "Value.to_json",
+        "The compact JSON text of the value. A `nan` or an infinity in it is an error.",
+    ),
+    (
+        "Value.kind",
+        "What the value is: `\"null\"`, `\"bool\"`, `\"int\"`, `\"float\"`, `\"string\"`, `\"list\"` or `\"map\"`.",
+    ),
+    ("Value.is_null", "Whether the value is `null`."),
+    (
+        "Value.equals",
+        "Whether the two values hold the same thing; the same as `==`.",
+    ),
+    (
+        "Value.len",
+        "The number of items of a list or entries of a map, and `0` for anything else.",
+    ),
+    (
+        "Value.get",
+        "The entry of a map with that key, or `none` when the value is not a map or has no such key.",
+    ),
+    (
+        "Value.at",
+        "The item of a list at that index, or `none` when the value is not a list or the index is outside it.",
+    ),
+    (
+        "Value.keys",
+        "The keys of a map in the order they were written; empty for anything else.",
+    ),
+    (
+        "Value.as_str",
+        "The text of a string, or `none` for another kind.",
+    ),
+    (
+        "Value.as_int",
+        "The number of an `int`, or `none` for another kind or a whole number too big for an `int`.",
+    ),
+    (
+        "Value.as_float",
+        "The number of a `float` or of an `int` (which may lose its last digits), or `none` for another kind.",
+    ),
+    (
+        "Value.as_bool",
+        "The `bool` of a boolean, or `none` for another kind.",
+    ),
+    (
+        "Value.as_list",
+        "The items of a list, or `none` for another kind.",
+    ),
+    (
+        "Value.as_map",
+        "The entries of a map, or `none` for another kind.",
+    ),
+    (
+        "encode",
+        "Writes any value as compact JSON text. A struct is an object with its field names (`@rename` changes one, `@skip` leaves one out), a `Map[str, V]` is an object, a list is an array, and an `enum` variant without data is its name as a string.",
+    ),
+    ("pretty", "Like `encode`, indented over several lines."),
+    ("parse", "Reads JSON text into a `Value` without a type."),
+    (
+        "decode",
+        "Reads JSON text as a value of the type `T`: `json.decode[Config](text)`. A field that is missing is `none` for an optional one and its default if it has one, and an error otherwise.",
+    ),
+];
+
+const REGEX: Table = &[
+    ("Error", "Why a pattern could not be compiled."),
+    ("Error.Syntax", "The pattern is not valid."),
+    (
+        "Error.TooBig",
+        "The compiled pattern would be over the size limit.",
+    ),
+    (
+        "Captures",
+        "The groups of one match. Group 0 is the whole match, and the groups of the pattern follow in the order of their opening parentheses.",
+    ),
+    ("Captures.len", "The number of groups, group 0 included."),
+    (
+        "Captures.get",
+        "The text of group `index`, or `none` when there is no such group or it took no part in the match.",
+    ),
+    (
+        "Captures.named",
+        "The text of the group with that name, or `none`.",
+    ),
+    (
+        "Captures.span",
+        "Like `get`, with where the group is in the text.",
+    ),
+    (
+        "Captures.named_span",
+        "Like `named`, with where the group is in the text.",
+    ),
+    (
+        "Match",
+        "Where a pattern matched. The offsets are in bytes of the UTF-8 text, as for a slice of a string, so `s[m.start..m.end]` is `m.text`.",
+    ),
+    ("Match.text", "The matched text."),
+    ("Match.start", "The offset of its first byte."),
+    ("Match.end", "The offset after its last byte."),
+    (
+        "Regex",
+        "A compiled pattern, from `compile`. The syntax is the one of the Rust `regex` crate; it takes time linear in the text and has no look-around and no back-references. Copies of a `Regex` share it.",
+    ),
+    (
+        "Regex.is_match",
+        "Whether the pattern matches anywhere in `s`.",
+    ),
+    ("Regex.find", "The first match in `s`, or `none`."),
+    (
+        "Regex.find_all",
+        "Every match in `s`, from left to right, that does not overlap the one before.",
+    ),
+    (
+        "Regex.captures",
+        "The groups of the first match in `s`, or `none`.",
+    ),
+    (
+        "Regex.replace",
+        "`s` with the first match replaced. `$1`, `${1}`, `$name` and `${name}` in `replacement` are the groups, and `$$` is a dollar sign.",
+    ),
+    (
+        "Regex.replace_all",
+        "`s` with every match replaced, written like `replace`.",
+    ),
+    ("Regex.split", "The pieces of `s` between the matches."),
+    ("Regex.pattern", "The text the pattern was made from."),
+    ("compile", "Compiles a pattern."),
+];
+
+const HTTP: Table = &[
+    (
+        "Error",
+        "Why a request failed. A response with any status, `404` and `500` included, is not an error: its status is data.",
+    ),
+    ("Error.Timeout", "The request took longer than the timeout."),
+    (
+        "Error.Connect",
+        "The connection was refused or could not be made.",
+    ),
+    ("Error.Dns", "The name of the host did not resolve."),
+    ("Error.Tls", "The secure connection could not be made."),
+    ("Error.InvalidUrl", "The URL does not parse."),
+    (
+        "Error.TooLarge",
+        "The body of the response is over the limit of 64 MiB.",
+    ),
+    (
+        "Error.Other",
+        "Anything else, such as a bad method or header.",
+    ),
+    (
+        "Response",
+        "What a request got back, with the body as text.",
+    ),
+    ("Response.status", "The status code, such as `200`."),
+    (
+        "Response.headers",
+        "The headers, with lower-case names. A header sent several times is joined with `, `, except `set-cookie`, whose values are joined with a newline.",
+    ),
+    (
+        "Response.body",
+        "The body as text. Bytes that are not valid UTF-8 are replaced by U+FFFD; use `get_bytes` for a body that is not text.",
+    ),
+    (
+        "BytesResponse",
+        "What a request got back, with the body as it arrived.",
+    ),
+    ("BytesResponse.status", "The status code, such as `200`."),
+    ("BytesResponse.headers", "The headers, as in `Response`."),
+    ("BytesResponse.body", "The body, byte for byte."),
+    (
+        "get",
+        "Gets the URL. Redirects are followed, up to 10. The proxy settings of the process (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`) are used; a request to `localhost`, `127.0.0.1` or `::1` never goes through a proxy. Waits without blocking other coroutines.",
+    ),
+    ("post", "Posts `body` to the URL."),
+    (
+        "post_as",
+        "Posts `body` to the URL with the `Content-Type` header set to `content_type`.",
+    ),
+    (
+        "request",
+        "Sends a request with any method, headers and body, for example `http.request(\"PUT\", url, {\"Authorization\": token}, body)`.",
+    ),
+    ("get_bytes", "Gets the URL, with the body as `Bytes`."),
+    (
+        "request_bytes",
+        "Like `request`, with the body sent and received as `Bytes`.",
+    ),
+    (
+        "to_text",
+        "The same response with its body as text, replacing bytes that are not UTF-8.",
+    ),
+    (
+        "set_timeout",
+        "Sets the time one whole request may take, from connecting to the last byte, for the rest of the program. The default is 30 seconds, and `0` means no timeout.",
+    ),
+];
+
+const ARGS: Table = &[
+    (
+        "list",
+        "The arguments of the program as they were given, nothing removed.",
+    ),
+    (
+        "flag",
+        "Whether the option is given: `flag(\"verbose\")` is true for `--verbose`, and `flag(\"v\")` for `-v` or `-qv`.",
+    ),
+    (
+        "value",
+        "The value of an option, from `--name=value`, `--name value`, `-n value` or `-n=value`, or `none`. When it is given several times the last wins.",
+    ),
+    (
+        "positional",
+        "The arguments that are not options and not the values of options. Everything after `--` is positional. Only the form `--name=value` is known to take a value here; see `positional_with`.",
+    ),
+    (
+        "positional_with",
+        "Like `positional`, with the options that take the next word as their value when it is written after a space (`--out file`) listed in `value_options`.",
+    ),
+];
+
+const PROCESS: Table = &[
+    (
+        "Error",
+        "Why a program could not be run. A program that runs and exits with a status other than 0 is an `Output`, except for `output`, which turns that into `Failed`.",
+    ),
+    ("Error.NotFound", "There is no such program."),
+    ("Error.PermissionDenied", "The program may not be run."),
+    (
+        "Error.Failed",
+        "`output` ran a program that ended with a status other than 0.",
+    ),
+    (
+        "Error.Cancelled",
+        "The program was stopped because the coroutine waiting for it was cancelled.",
+    ),
+    (
+        "Error.InvalidDirectory",
+        "The working folder (`options.cwd`) is missing or is not a folder.",
+    ),
+    ("Error.Other", "Any other failure."),
+    (
+        "Child",
+        "A running program, from `spawn`. A `Child` that is dropped before the program ended kills it.",
+    ),
+    ("Child.id", "The number the system gives the process."),
+    (
+        "Child.try_wait",
+        "`none` while the program runs, and its `Output` once it ended. Poll it with `wait(0.01)` between calls so that other coroutines run.",
+    ),
+    (
+        "Child.join",
+        "Waits until the program ends. Other coroutines do not run meanwhile; use `try_wait` with `wait` between, or `run`, to let them.",
+    ),
+    (
+        "Child.kill",
+        "Ends the program now (fine if it ended already) and gives its `Output` so far.",
+    ),
+    (
+        "Output",
+        "What a finished program left behind. Text that is not valid UTF-8 is replaced by U+FFFD.",
+    ),
+    (
+        "Output.status",
+        "The exit code. A program ended by a signal has `-N` for signal N on Unix, and `-1` when the system says no more.",
+    ),
+    (
+        "Output.stdout",
+        "What the program wrote to its standard output.",
+    ),
+    (
+        "Output.stderr",
+        "What the program wrote to its standard error.",
+    ),
+    (
+        "Options",
+        "How to start a program beyond its name and arguments. Get an empty one from `options` and set the fields you need.",
+    ),
+    (
+        "Options.cwd",
+        "The folder to run in. The default is the current folder of this program.",
+    ),
+    (
+        "Options.env",
+        "Variables to set for the program, on top of the environment of this program.",
+    ),
+    (
+        "Options.input",
+        "Text to give the program on its standard input, which is closed after it.",
+    ),
+    (
+        "options",
+        "Empty `Options`: no folder, no extra variables, no input.",
+    ),
+    (
+        "run",
+        "Runs the program with its arguments and waits for it, collecting its output. Inside a coroutine only that coroutine waits, and cancelling it kills the program. No shell reads the arguments.",
+    ),
+    ("run_with", "Like `run`, with `Options`."),
+    (
+        "output",
+        "Runs the program and gives what it wrote to standard output. A status other than 0 is `Error.Failed`, with the status and what the program wrote to standard error in the message.",
+    ),
+    (
+        "status",
+        "Runs the program with its output going to the output of this program, and gives its exit code. What it writes does not pass through the program's own output buffer.",
+    ),
+    (
+        "shell",
+        "Runs a line with the shell of the system: `sh -c` on Unix and `cmd /D /S /C` on Windows. Pipes, wildcards and quoting are the shell's, so a program for several systems should use `run`.",
+    ),
+    (
+        "spawn",
+        "Starts the program and returns at once with a `Child`.",
+    ),
+    ("spawn_with", "Like `spawn`, with `Options`."),
+];
+
+const NET: Table = &[
+    (
+        "Error",
+        "Why a socket operation failed: what a program branches on.",
+    ),
+    ("Error.Refused", "Nothing is listening at the address."),
+    (
+        "Error.Timeout",
+        "A read, a write or a connect took longer than the timeout allows. A connection stays usable for reading, and for writing unless the write sent only part of its data.",
+    ),
+    (
+        "Error.Reset",
+        "The peer reset the connection, or the network dropped it.",
+    ),
+    (
+        "Error.BrokenPipe",
+        "Writing to a connection that cannot take more: its writing end is shut (`close_write`), the peer is gone, or an earlier write stopped part way. Reading still works.",
+    ),
+    (
+        "Error.AddrInUse",
+        "`listen` on an address that another socket uses.",
+    ),
+    (
+        "Error.AddrNotAvailable",
+        "`listen` on an address that no interface of this machine has.",
+    ),
+    (
+        "Error.Unreachable",
+        "The machine or the network cannot be reached.",
+    ),
+    ("Error.Dns", "The name did not resolve."),
+    (
+        "Error.InvalidAddress",
+        "An address that is not `host:port`.",
+    ),
+    ("Error.PermissionDenied", "The system does not allow it."),
+    ("Error.Closed", "The `Listener` or `Conn` was closed here."),
+    (
+        "Error.UnexpectedEnd",
+        "`read_exact` met the end of the stream before it had the bytes.",
+    ),
+    (
+        "Error.LineTooLong",
+        "`read_line` or `read_until` passed its limit without finding the end.",
+    ),
+    (
+        "Error.InvalidData",
+        "`read_line` got a line that is not UTF-8 text. The line is gone from the stream.",
+    ),
+    (
+        "Error.Other",
+        "Anything else, with the system's own wording.",
+    ),
+    (
+        "Conn",
+        "A TCP connection, from `connect` or `Listener.accept`; both ends are the same type. Reads and writes wait without blocking other coroutines, and calls of one kind are served in the order they were made. A read that is cancelled has taken nothing: the bytes stay for the next read.",
+    ),
+    (
+        "Conn.read",
+        "Up to `n` bytes: waits until at least one has arrived, and gives empty `Bytes` at the end of the stream.",
+    ),
+    (
+        "Conn.read_exact",
+        "Exactly `n` bytes, or `Error.UnexpectedEnd` when the stream ends first.",
+    ),
+    (
+        "Conn.read_line",
+        "The next line without its `\\n` or `\\r\\n`, or `none` at the end of the stream. A line longer than the limit (1 MiB, or what `set_line_limit` says) is `Error.LineTooLong`.",
+    ),
+    (
+        "Conn.read_until",
+        "The bytes before the next `delim`, which is taken off the stream with them; `none` at the end of the stream with nothing pending. More than `max` bytes before the delimiter is `Error.LineTooLong`.",
+    ),
+    (
+        "Conn.write",
+        "Sends all of `text`, or fails; a failure may leave part of it sent.",
+    ),
+    (
+        "Conn.write_bytes",
+        "Sends all of `data`, or fails; a failure may leave part of it sent.",
+    ),
+    (
+        "Conn.close",
+        "Closes both directions and releases the socket. Whatever waits on the connection ends with `Error.Closed`. It never waits and never fails, and closing twice is fine.",
+    ),
+    (
+        "Conn.close_write",
+        "Tells the peer that nothing more comes, after the writes made before it were sent. Reading keeps working.",
+    ),
+    (
+        "Conn.set_line_limit",
+        "Sets the most bytes `read_line` takes before the end of the line, from 1 byte to 1 GiB.",
+    ),
+    (
+        "Conn.local_addr",
+        "This end of the connection, as `host:port`.",
+    ),
+    (
+        "Conn.peer_addr",
+        "The other end of the connection, as `host:port`.",
+    ),
+    (
+        "Conn.set_timeout",
+        "Sets how long one read or write may wait, in seconds, from when it is called. `0` means no timeout, which is the default.",
+    ),
+    ("Listener", "A listening TCP socket, from `listen`."),
+    (
+        "Listener.addr",
+        "The address it listens on, as `host:port`. Listening on port `0` picks a free port, and this says which.",
+    ),
+    (
+        "Listener.accept",
+        "Waits for the next connection and returns it.",
+    ),
+    (
+        "Listener.close",
+        "Stops listening and frees the port. Whatever waits on the listener ends with `Error.Closed`; connections that were never accepted are reset.",
+    ),
+    (
+        "listen",
+        "Starts listening on an address written `host:port`, such as `\"127.0.0.1:8080\"` or `\"[::1]:0\"`. Port `0` asks the system for a free port.",
+    ),
+    (
+        "connect",
+        "Connects to an address written `host:port`; a host name is looked up first. Waits without blocking other coroutines.",
+    ),
+    (
+        "connect_timeout",
+        "Like `connect`, giving up with `Error.Timeout` after `seconds`.",
+    ),
+];
+
+const DATETIME: Table = &[
+    ("MINUTE", "The number of seconds in a minute."),
+    ("HOUR", "The number of seconds in an hour."),
+    ("DAY", "The number of seconds in a day."),
+    ("WEEK", "The number of seconds in a week."),
+    ("Error", "Why a date could not be made or read."),
+    (
+        "Error.OutOfRange",
+        "A field is outside its range: month 13, 30 February, hour 24.",
+    ),
+    (
+        "Error.Syntax",
+        "The text does not have the form the pattern, or ISO 8601, says.",
+    ),
+    (
+        "Error.InvalidPattern",
+        "The pattern itself is wrong: an unknown specifier, or `%H` together with `%I`.",
+    ),
+    (
+        "DateTime",
+        "A date and time of day in the proleptic Gregorian calendar, with an offset from UTC. It is a plain struct, so it compares and prints like one; compare two moments with `to_unix`, since the same moment can be written with different offsets. There are no leap seconds.",
+    ),
+    ("DateTime.year", "The year, such as `2026`."),
+    ("DateTime.month", "The month, 1 to 12."),
+    ("DateTime.day", "The day of the month, from 1."),
+    ("DateTime.hour", "The hour, 0 to 23."),
+    ("DateTime.minute", "The minute, 0 to 59."),
+    ("DateTime.second", "The second, 0 to 59."),
+    (
+        "DateTime.nanosecond",
+        "The part of a second, in nanoseconds.",
+    ),
+    (
+        "DateTime.offset",
+        "The seconds east of UTC the other fields are written in: `3600` for UTC+1, `0` for UTC.",
+    ),
+    ("now", "The current time in UTC."),
+    (
+        "now_local",
+        "The current time with the offset of the local time zone.",
+    ),
+    (
+        "new",
+        "A time in UTC from its fields, with no fraction of a second. A field outside its range, such as 30 February, is `Error.OutOfRange`.",
+    ),
+    (
+        "from_unix",
+        "The time `seconds` after 1 January 1970 UTC, in UTC.",
+    ),
+    (
+        "to_unix",
+        "Seconds since 1 January 1970 UTC, with the fraction.",
+    ),
+    ("to_utc", "The same moment written in UTC."),
+    (
+        "to_local",
+        "The same moment written with the offset of the local time zone.",
+    ),
+    (
+        "with_offset",
+        "The same moment written with an offset of `seconds` east of UTC; at most one day either way.",
+    ),
+    (
+        "add",
+        "The time `seconds` later (earlier for a negative number), with the same offset.",
+    ),
+    (
+        "diff",
+        "The seconds from `b` to `a`: positive when `a` is later.",
+    ),
+    (
+        "weekday",
+        "The day of the week: 1 is Monday and 7 is Sunday.",
+    ),
+    ("day_of_year", "The day of the year, from 1."),
+    ("is_leap_year", "Whether the year has 366 days."),
+    (
+        "days_in_month",
+        "The number of days in the month, 1 to 12, of the year.",
+    ),
+    (
+        "format",
+        "Writes the time as the pattern says. A specifier is `%` and a letter: `%Y` year, `%y` two-digit year, `%m` month, `%d` day, `%e` day padded with a space, `%j` day of the year, `%H` hour, `%I` hour of 12, `%M` minute, `%S` second, `%f` nanoseconds (9 digits), `%L` milliseconds, `%p` AM or PM, `%B` and `%b` month name, `%A` and `%a` day name, `%u` weekday number, `%z` offset as `+0530`, `%:z` as `+05:30`, `%Z` `UTC` or the offset, `%s` Unix seconds, `%F` as `%Y-%m-%d`, `%T` as `%H:%M:%S`, and `%%`. An unknown specifier is a panic.",
+    ),
+    (
+        "parse",
+        "Reads a time written as the pattern says, with the specifiers of `format` that can be read (the names of the days are read and ignored). What the text does not say is `1970-01-01 00:00:00` and an offset of 0, so a pattern with only `%H:%M` gives that time on 1 January 1970 in UTC.",
+    ),
+    (
+        "to_iso",
+        "The time as ISO 8601, `2026-01-02T03:04:05Z` or with an offset such as `+02:00`, and with a fraction of a second when there is one.",
+    ),
+    (
+        "parse_iso",
+        "Reads an ISO 8601 date and time, `2026-01-02T03:04:05Z`, with an optional fraction and offset.",
+    ),
+];
+
+const BASE64: Table = &[
+    ("Error", "Why a base64 call failed."),
+    (
+        "Error.Invalid",
+        "The text is not base64: a bad character, length or padding.",
+    ),
+    (
+        "encode",
+        "The standard base64 text of `data`, with `=` padding.",
+    ),
+    (
+        "decode",
+        "The bytes of standard base64 text. White space is not skipped.",
+    ),
+    (
+        "encode_url",
+        "The URL-safe base64 text of `data` (`-` and `_`), without padding.",
+    ),
+    (
+        "decode_url",
+        "The bytes of URL-safe base64 text without padding.",
+    ),
+];
+
+const HEX: Table = &[
+    ("Error", "Why a hex call failed."),
+    (
+        "Error.Invalid",
+        "The text is not hex: an odd length or a character that is not a digit.",
+    ),
+    (
+        "encode",
+        "The lower-case hexadecimal text of `data`, two digits for each byte.",
+    ),
+    (
+        "decode",
+        "The bytes of hexadecimal text, in either case. White space is not skipped.",
+    ),
+];
+
+const HASH: Table = &[
+    ("sha256", "The SHA-256 digest of `data`, 32 bytes."),
+    (
+        "sha256_hex",
+        "The SHA-256 digest of `data` as 64 lower-case hexadecimal digits.",
+    ),
+];
+
+const CSV: Table = &[
+    ("Error", "Why a csv call failed."),
+    (
+        "Error.Syntax",
+        "The text is not valid CSV: an unclosed or misplaced quote.",
+    ),
+    (
+        "Error.Shape",
+        "The CSV does not fit what was asked: a record with another number of fields than the header, or a column name that appears twice.",
+    ),
+    (
+        "Error.Separator",
+        "The separator is not one character, or is a quote or a line break.",
+    ),
+    (
+        "parse",
+        "Reads CSV text (RFC 4180) as a list of records, each a list of fields. Line ends can be CRLF, LF or a lone CR, quoted fields may hold separators, doubled quotes and line breaks, and blank lines are skipped.",
+    ),
+    (
+        "parse_with",
+        "Like `parse`, with the separator, one character such as `\";\"` or `\"\\t\"`.",
+    ),
+    (
+        "parse_rows",
+        "Reads CSV text whose first record is the header, as one map for each other record from column name to field.",
+    ),
+    ("parse_rows_with", "Like `parse_rows`, with the separator."),
+    (
+        "write",
+        "Writes the records as CSV text with CRLF after each. A field is quoted only when it has to be.",
+    ),
+    ("write_with", "Like `write`, with the separator."),
+    (
+        "write_rows",
+        "Writes the header and then the rows, in the order of the header. A key that a row lacks is an empty field, and a key that is not in the header is left out.",
+    ),
+    ("write_rows_with", "Like `write_rows`, with the separator."),
+];
+
+const TOML: Table = &[
+    ("Error", "Why a toml call failed."),
+    ("Error.Syntax", "The text is not TOML."),
+    (
+        "Error.Mismatch",
+        "The TOML is fine but is not a value of the type asked for.",
+    ),
+    (
+        "Error.Unsupported",
+        "The type cannot be read from TOML: a class, a function.",
+    ),
+    (
+        "parse",
+        "Reads TOML text into a `json.Value`, the same tree type as for JSON, so it is read with `get`, `at` and the `as_` methods.",
+    ),
+    (
+        "decode",
+        "Reads TOML text as a value of the type `T`, with the rules of `json.decode`: `toml.decode[Config](text)`.",
+    ),
+];
+
+const ASSETS: Table = &[
+    ("Error", "Why an `assets` call failed."),
+    (
+        "Error.NotFound",
+        "There is no such asset: it is not listed in `[build] assets`, or the file is not there.",
+    ),
+    (
+        "Error.Invalid",
+        "The path cannot name an asset: it is empty, absolute, or has `.`, `..`, `\\` or `:` in it.",
+    ),
+    (
+        "Error.InvalidData",
+        "`read` on an asset that is not UTF-8 text.",
+    ),
+    ("Error.Other", "The asset could not be read."),
+    (
+        "read",
+        "The content of an asset as text. A path is relative to the package folder and written with `/`. The assets are the files listed under `[build] assets` in `colibri.toml`; a program made by `colibri build` carries them inside.",
+    ),
+    ("read_bytes", "The content of an asset as `Bytes`."),
+    (
+        "list",
+        "The names directly in a folder of assets, sorted. A name that is a folder ends with `/`; `\"\"` is the package folder.",
+    ),
+];
+
+const LOG: Table = &[
+    ("Error", "Why a log call failed."),
+    (
+        "Error.InvalidLevel",
+        "The level is not `debug`, `info`, `warn` or `error` (or `off`, for the minimum).",
+    ),
+    ("debug", "Logs a message at the `debug` level, the lowest."),
+    (
+        "debug_with",
+        "Logs at the `debug` level with `key=value` fields after the message.",
+    ),
+    ("info", "Logs a message at the `info` level."),
+    (
+        "info_with",
+        "Logs at the `info` level with `key=value` fields after the message.",
+    ),
+    ("warn", "Logs a message at the `warn` level."),
+    (
+        "warn_with",
+        "Logs at the `warn` level with `key=value` fields after the message.",
+    ),
+    ("error", "Logs a message at the `error` level, the highest."),
+    (
+        "error_with",
+        "Logs at the `error` level with `key=value` fields after the message.",
+    ),
+    (
+        "log",
+        "Logs at the level given by name. An unknown level is `Error.InvalidLevel`.",
+    ),
+    ("log_with", "Like `log`, with fields."),
+    (
+        "set_level",
+        "Sets the minimum level a message needs to be written: `debug`, `info`, `warn`, `error` or `off`. It is `info` unless `COLIBRI_LOG` says otherwise, and a call wins over the variable.",
+    ),
+    ("level", "The minimum level, by name."),
+    (
+        "enabled",
+        "Whether a message at that level would be written, for skipping work that only builds the message. A name that is not a level is a panic.",
+    ),
+    (
+        "set_timestamps",
+        "Turns the time (UTC, such as `2026-01-02T03:04:05.678Z`) before each line on or off.",
+    ),
+];
+
+const URL: Table = &[
+    ("Error", "Why a url call failed."),
+    (
+        "Error.Syntax",
+        "The text is not a URL, or a `Url` cannot be written as one.",
+    ),
+    (
+        "Error.Escape",
+        "A bad `%` escape, or escaped bytes that are not UTF-8 text.",
+    ),
+    (
+        "Error.NotAbsolute",
+        "The base of a `join` is not an absolute URL.",
+    ),
+    (
+        "Url",
+        "A URL taken apart. Every part is as written, still percent-encoded; `decode` reads one.",
+    ),
+    ("Url.scheme", "The scheme in lower case, such as `https`."),
+    ("Url.user", "The user name, or `none`."),
+    ("Url.password", "The password, or `none`."),
+    (
+        "Url.host",
+        "The host in lower case, without brackets for an IPv6 address. `some(\"\")` for `file:///x` and `none` for `mailto:a@b`.",
+    ),
+    ("Url.port", "The port number, or `none`."),
+    ("Url.path", "The path; it can be empty."),
+    ("Url.query", "The query without its `?`, or `none`."),
+    ("Url.fragment", "The fragment without its `#`, or `none`."),
+    (
+        "parse",
+        "Reads an absolute URL, one with a scheme, following RFC 3986 strictly. A space, a non-ASCII character or a `%` without two hex digits is `Error.Syntax`.",
+    ),
+    (
+        "format",
+        "Writes a `Url` back as text. It does not encode: a `Url` made by hand with a part that would not read back (a space or a `?` in the path) is `Error.Syntax`, so `encode` the parts first.",
+    ),
+    (
+        "join",
+        "Resolves a reference against an absolute base as RFC 3986 says: `join(\"http://a/b/c/d\", \"../g\")` is `http://a/b/g`.",
+    ),
+    (
+        "encode",
+        "Percent-encodes the UTF-8 bytes of `text`, leaving letters, digits and `-._~`.",
+    ),
+    (
+        "encode_path",
+        "Like `encode`, but it also leaves `/` and the other characters a path segment may hold.",
+    ),
+    (
+        "encode_form",
+        "Like `encode`, with a space written as `+`, for a form.",
+    ),
+    ("decode", "Reads `%XX` escapes. A `+` stays a `+`."),
+    ("decode_form", "Like `decode`, with `+` read as a space."),
+    (
+        "decode_bytes",
+        "Like `decode`, but the result need not be UTF-8 text.",
+    ),
+    (
+        "parse_query",
+        "Splits a query (without its `?`) such as `a=1&b=2` into pairs in order, with `+` and `%XX` decoded. A pair with no `=` has the value `\"\"`, and empty pairs are skipped.",
+    ),
+    (
+        "parse_query_map",
+        "Like `parse_query`, as a `Map`. For a key that is repeated the first value stays.",
+    ),
+    (
+        "format_query",
+        "Writes pairs as a query, encoded as a form.",
+    ),
+    (
+        "format_query_map",
+        "Writes a `Map` as a query, encoded as a form.",
+    ),
+];
+
+const GZIP: Table = &[
+    ("Error", "Why a gzip call failed."),
+    (
+        "Error.Invalid",
+        "The data is not gzip, or is damaged or cut short.",
+    ),
+    (
+        "Error.TooLarge",
+        "The decompressed data would be longer than the limit.",
+    ),
+    (
+        "Error.Argument",
+        "A level outside 0 to 9, or a negative limit.",
+    ),
+    ("Error.NotFound", "A file to read or write is not there."),
+    (
+        "Error.PermissionDenied",
+        "A file may not be read or written.",
+    ),
+    ("Error.Other", "Any other failure to read or write a file."),
+    (
+        "compress",
+        "The gzip data of `data`, at level 6. The header holds no time and no name, so the same bytes always give the same output.",
+    ),
+    (
+        "compress_level",
+        "Like `compress` at a level from 0 (stored, not compressed) to 9.",
+    ),
+    (
+        "decompress",
+        "The bytes inside gzip data, or inside several gzip members one after the other. The result may be at most 256 MiB, or the data is `Error.TooLarge`.",
+    ),
+    (
+        "decompress_up_to",
+        "Like `decompress`, with the largest result you accept, in bytes.",
+    ),
+    (
+        "compress_file",
+        "Compresses the file `from` into the file `to`, which is written only when the work succeeded.",
+    ),
+    (
+        "decompress_file",
+        "Decompresses the file `from` into the file `to`, with the limit of `decompress`.",
+    ),
+    (
+        "decompress_file_up_to",
+        "Like `decompress_file`, with the largest result you accept, in bytes.",
+    ),
+];
+
+const ZIP: Table = &[
+    ("Error", "Why a zip call failed."),
+    (
+        "Error.Invalid",
+        "The data is not a zip archive, or is damaged.",
+    ),
+    (
+        "Error.Unsupported",
+        "The archive uses something this module does not read or write: encryption, Zip64, several disks, or a method other than stored and deflate.",
+    ),
+    (
+        "Error.Unsafe",
+        "An entry name would write outside the folder, or is not a usable name on every system.",
+    ),
+    (
+        "Error.TooLarge",
+        "The data would be longer than the limit once expanded.",
+    ),
+    (
+        "Error.NotFound",
+        "The archive has no entry of that name, or a file or folder to read is not there.",
+    ),
+    ("Error.Argument", "A negative limit."),
+    (
+        "Error.PermissionDenied",
+        "A file or folder may not be read or written.",
+    ),
+    (
+        "Error.Other",
+        "Any other failure to read or write a file or folder.",
+    ),
+    ("Entry", "One entry of an archive, as `list` reports it."),
+    (
+        "Entry.name",
+        "The name as stored, with `/` between the parts.",
+    ),
+    ("Entry.size", "The size in bytes once expanded."),
+    ("Entry.compressed_size", "The size in bytes in the archive."),
+    ("Entry.is_dir", "Whether the entry is a folder."),
+    ("Entry.crc32", "The CRC-32 of the data."),
+    ("Member", "A file to put in an archive with `pack`."),
+    (
+        "Member.name",
+        "The name in the archive. A name ending in `/` is a folder, and its data must be empty.",
+    ),
+    ("Member.data", "The content."),
+    (
+        "list",
+        "The entries of an archive, in the order they are stored.",
+    ),
+    (
+        "read",
+        "The content of the entry with that name (the last, when several have it), checked against its CRC-32. An entry that expands to more than 256 MiB is `Error.TooLarge`.",
+    ),
+    (
+        "read_up_to",
+        "Like `read`, with the largest result you accept, in bytes.",
+    ),
+    (
+        "pack",
+        "An archive of the members. The names are checked as `extract_file` checks them, and the times are fixed, so the same members give the same archive.",
+    ),
+    ("list_file", "Like `list`, for the archive in a file."),
+    ("read_file", "Like `read`, for the archive in a file."),
+    (
+        "read_file_up_to",
+        "Like `read_up_to`, for the archive in a file.",
+    ),
+    (
+        "extract_file",
+        "Writes every entry of the archive in the file below `folder`, which is made when it is missing. All the names are checked before anything is written; one that is empty, absolute, has a `..` part or a backslash, or is a name Windows cannot keep is `Error.Unsafe`. Nothing is written through a symbolic link. All the entries together may expand to at most 256 MiB.",
+    ),
+    (
+        "extract_file_up_to",
+        "Like `extract_file`, with the largest total you accept, in bytes.",
+    ),
+    (
+        "create_file",
+        "Makes the archive file from the files and folders `names`, given relative to `folder`. A folder is added with everything in it, in the order of the names, and the times are fixed.",
+    ),
+];

@@ -36,11 +36,31 @@ enum Error {
 }
 ```
 
+Why a socket operation failed: what a program branches on.
+
+- `Refused`: Nothing is listening at the address.
+- `Timeout`: A read, a write or a connect took longer than the timeout allows. A connection stays usable for reading, and for writing unless the write sent only part of its data.
+- `Reset`: The peer reset the connection, or the network dropped it.
+- `BrokenPipe`: Writing to a connection that cannot take more: its writing end is shut (`close_write`), the peer is gone, or an earlier write stopped part way. Reading still works.
+- `AddrInUse`: `listen` on an address that another socket uses.
+- `AddrNotAvailable`: `listen` on an address that no interface of this machine has.
+- `Unreachable`: The machine or the network cannot be reached.
+- `Dns`: The name did not resolve.
+- `InvalidAddress`: An address that is not `host:port`.
+- `PermissionDenied`: The system does not allow it.
+- `Closed`: The `Listener` or `Conn` was closed here.
+- `UnexpectedEnd`: `read_exact` met the end of the stream before it had the bytes.
+- `LineTooLong`: `read_line` or `read_until` passed its limit without finding the end.
+- `InvalidData`: `read_line` got a line that is not UTF-8 text. The line is gone from the stream.
+- `Other`: Anything else, with the system's own wording.
+
 ### `Conn`
 
 ```text
 class Conn {}
 ```
+
+A TCP connection, from `connect` or `Listener.accept`; both ends are the same type. Reads and writes wait without blocking other coroutines, and calls of one kind are served in the order they were made. A read that is cancelled has taken nothing: the bytes stay for the next read.
 
 #### `Conn.read`
 
@@ -48,11 +68,15 @@ class Conn {}
 fn read(self, n: int) -> Result[Bytes]
 ```
 
+Up to `n` bytes: waits until at least one has arrived, and gives empty `Bytes` at the end of the stream.
+
 #### `Conn.read_exact`
 
 ```text
 fn read_exact(self, n: int) -> Result[Bytes]
 ```
+
+Exactly `n` bytes, or `Error.UnexpectedEnd` when the stream ends first.
 
 #### `Conn.read_line`
 
@@ -60,11 +84,15 @@ fn read_exact(self, n: int) -> Result[Bytes]
 fn read_line(self) -> Result[Option[str]]
 ```
 
+The next line without its `\n` or `\r\n`, or `none` at the end of the stream. A line longer than the limit (1 MiB, or what `set_line_limit` says) is `Error.LineTooLong`.
+
 #### `Conn.read_until`
 
 ```text
 fn read_until(self, delim: Bytes, max: int) -> Result[Option[Bytes]]
 ```
+
+The bytes before the next `delim`, which is taken off the stream with them; `none` at the end of the stream with nothing pending. More than `max` bytes before the delimiter is `Error.LineTooLong`.
 
 #### `Conn.write`
 
@@ -72,11 +100,15 @@ fn read_until(self, delim: Bytes, max: int) -> Result[Option[Bytes]]
 fn write(self, text: str) -> Result[()]
 ```
 
+Sends all of `text`, or fails; a failure may leave part of it sent.
+
 #### `Conn.write_bytes`
 
 ```text
 fn write_bytes(self, data: Bytes) -> Result[()]
 ```
+
+Sends all of `data`, or fails; a failure may leave part of it sent.
 
 #### `Conn.close`
 
@@ -84,11 +116,15 @@ fn write_bytes(self, data: Bytes) -> Result[()]
 fn close(self)
 ```
 
+Closes both directions and releases the socket. Whatever waits on the connection ends with `Error.Closed`. It never waits and never fails, and closing twice is fine.
+
 #### `Conn.close_write`
 
 ```text
 fn close_write(self) -> Result[()]
 ```
+
+Tells the peer that nothing more comes, after the writes made before it were sent. Reading keeps working.
 
 #### `Conn.set_line_limit`
 
@@ -96,11 +132,15 @@ fn close_write(self) -> Result[()]
 fn set_line_limit(self, bytes: int)
 ```
 
+Sets the most bytes `read_line` takes before the end of the line, from 1 byte to 1 GiB.
+
 #### `Conn.local_addr`
 
 ```text
 fn local_addr(self) -> str
 ```
+
+This end of the connection, as `host:port`.
 
 #### `Conn.peer_addr`
 
@@ -108,11 +148,15 @@ fn local_addr(self) -> str
 fn peer_addr(self) -> str
 ```
 
+The other end of the connection, as `host:port`.
+
 #### `Conn.set_timeout`
 
 ```text
 fn set_timeout(self, seconds: float)
 ```
+
+Sets how long one read or write may wait, in seconds, from when it is called. `0` means no timeout, which is the default.
 
 ### `Listener`
 
@@ -120,11 +164,15 @@ fn set_timeout(self, seconds: float)
 class Listener {}
 ```
 
+A listening TCP socket, from `listen`.
+
 #### `Listener.addr`
 
 ```text
 fn addr(self) -> str
 ```
+
+The address it listens on, as `host:port`. Listening on port `0` picks a free port, and this says which.
 
 #### `Listener.accept`
 
@@ -132,11 +180,15 @@ fn addr(self) -> str
 fn accept(self) -> Result[Conn]
 ```
 
+Waits for the next connection and returns it.
+
 #### `Listener.close`
 
 ```text
 fn close(self)
 ```
+
+Stops listening and frees the port. Whatever waits on the listener ends with `Error.Closed`; connections that were never accepted are reset.
 
 ## Functions
 
@@ -146,6 +198,8 @@ fn close(self)
 fn listen(addr: str) -> Result[Listener]
 ```
 
+Starts listening on an address written `host:port`, such as `"127.0.0.1:8080"` or `"[::1]:0"`. Port `0` asks the system for a free port.
+
 Needs the `net` capability.
 
 ### `connect`
@@ -154,6 +208,8 @@ Needs the `net` capability.
 fn connect(addr: str) -> Result[Conn]
 ```
 
+Connects to an address written `host:port`; a host name is looked up first. Waits without blocking other coroutines.
+
 Needs the `net` capability.
 
 ### `connect_timeout`
@@ -161,5 +217,7 @@ Needs the `net` capability.
 ```text
 fn connect_timeout(addr: str, seconds: float) -> Result[Conn]
 ```
+
+Like `connect`, giving up with `Error.Timeout` after `seconds`.
 
 Needs the `net` capability.

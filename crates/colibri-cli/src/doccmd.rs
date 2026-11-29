@@ -5,8 +5,10 @@
 //! the checker reads, so a signature on a page can never differ from what a program is checked
 //! against. The modules written in Colibri (`vec`, `httpd`) are parsed from their source, and
 //! only their `pub` items are shown. A `///` comment before an item is its documentation and
-//! lands on the page; the interface text has no comments yet, so the pages of the modules
-//! written in Rust show signatures only, next to a one-line summary kept in [`SUMMARIES`].
+//! lands on the page. The interface text has no comments, and its hash must not depend on any,
+//! so the docs of the modules written in Rust are a table of their own (`colibri_std::docs`)
+//! that [`with_docs`] puts in front of the items before the page is made. Each page also has a
+//! one-line summary kept in [`SUMMARIES`].
 //!
 //! [`std_pages`] is the whole generator and has no side effects. The `guide` tests compare
 //! it with the committed pages, so a change to a signature fails the build until the pages are
@@ -150,6 +152,7 @@ fn modules() -> Vec<Module> {
         let interface = colibri_std::interface(name).expect("a listed module has an interface");
         let (caps, text) = split_header(&interface.canonical_text());
         let (spread, methods_need) = spread_of(&text);
+        let text = with_docs(name, &text);
         out.push(Module {
             name: name.to_string(),
             caps,
@@ -210,6 +213,106 @@ fn through_imports(module: &str) -> (&'static str, &'static str) {
         ),
         other => panic!("doccmd::through_imports has no description for `{other}`"),
     }
+}
+
+/// The text of a module's interface with the doc comment of every item put in front of it
+/// (`///` lines), from the table in `colibri_std::docs`. The interface the checker reads and
+/// hashes carries no comments; the docs are added here, to the copy the page is made from, so
+/// they cannot change what a program is checked against. Panics when an item has no doc or the
+/// table names an item that does not exist, so the two cannot drift.
+fn with_docs(module: &str, text: &str) -> String {
+    with_docs_of(module, colibri_std::docs(module), text)
+}
+
+/// [`with_docs`] for a given table.
+fn with_docs_of(module: &str, table: &[(&str, &str)], text: &str) -> String {
+    let (file, _) = parse_interface_file(FileId(0), text);
+    let mut seen: Vec<&str> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    // (offset, text to insert): items go at the start of their line, a variant or a field of a
+    // one-line declaration goes on a line of its own in front of it.
+    let mut inserts: Vec<(usize, String)> = Vec::new();
+    let mut want = |key: String, at: usize, own_line: bool, indent: &str| match table
+        .iter()
+        .find(|(k, _)| *k == key)
+    {
+        Some((k, doc)) => {
+            seen.push(k);
+            let mut lines = String::new();
+            for line in doc.lines() {
+                if line.is_empty() {
+                    let _ = writeln!(lines, "{indent}///");
+                } else {
+                    let _ = writeln!(lines, "{indent}/// {line}");
+                }
+            }
+            if own_line {
+                inserts.push((at, format!("\n{lines}")));
+            } else {
+                inserts.push((at, lines));
+            }
+        }
+        None => missing.push(key),
+    };
+    let line_start = |offset: u32| text[..offset as usize].rfind('\n').map_or(0, |i| i + 1);
+    for top in &file.items {
+        let TopLevel::Item(item) = top else { continue };
+        let at = line_start(item.span.start);
+        match &item.kind {
+            ItemKind::Fn(d) => want(d.name.name.clone(), at, false, ""),
+            ItemKind::TypeAlias(d) => want(d.name.name.clone(), at, false, ""),
+            ItemKind::Binding(_) => {
+                let name = text[item.span.start as usize..]
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .filter(|w| !w.is_empty())
+                    .nth(1)
+                    .unwrap_or("");
+                want(name.to_string(), at, false, "");
+            }
+            ItemKind::Struct(d) => {
+                want(d.name.name.clone(), at, false, "");
+                for f in &d.fields {
+                    let key = format!("{}.{}", d.name.name, f.name.name);
+                    want(key, f.span.start as usize, true, "");
+                }
+            }
+            ItemKind::Enum(d) => {
+                want(d.name.name.clone(), at, false, "");
+                for v in &d.variants {
+                    let key = format!("{}.{}", d.name.name, v.name.name);
+                    want(key, v.span.start as usize, true, "");
+                }
+            }
+            ItemKind::Impl(d) => {
+                let TypeKind::Named { path, .. } = &d.target.kind else {
+                    continue;
+                };
+                let owner = path.last().map(|i| i.name.clone()).unwrap_or_default();
+                for m in &d.items {
+                    if let ItemKind::Fn(f) = &m.kind {
+                        let key = format!("{owner}.{}", f.name.name);
+                        want(key, line_start(m.span.start), false, "    ");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let unused: Vec<&str> = table
+        .iter()
+        .map(|(k, _)| *k)
+        .filter(|k| !seen.contains(k))
+        .collect();
+    assert!(
+        missing.is_empty() && unused.is_empty(),
+        "the docs of the standard module `{module}` (colibri_std::docs) do not match its interface: no doc for {missing:?}, docs for items that do not exist {unused:?}"
+    );
+    inserts.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    let mut out = text.to_string();
+    for (at, lines) in inserts {
+        out.insert_str(at, &lines);
+    }
+    out
 }
 
 /// How the `@requires(..)` attributes of an interface are spread over its top-level functions.
@@ -352,8 +455,8 @@ fn index(modules: &[Module]) -> String {
          - `List`, `Map`, `Set`, `str`, `Result` and the functions that need no `import` are not \
            modules: see [built-in types and functions](../builtins.md).\n\
          - Methods of a type are listed under the type. `self` is the value the method is called on.\n\
-         - The modules written in Rust have signatures only for now; their doc comments are \
-           still to be written.\n\n\
+         - `@positional` before a function means its \
+           parameters have no names to call by: the arguments go in the order of the signature.\n\n\
          These pages are generated: do not edit them by hand.\n",
     );
     out
@@ -417,10 +520,14 @@ impl Page<'_> {
         };
         let head = self.head(item, end);
         let head = head.trim_end();
-        head.strip_suffix("=>")
-            .unwrap_or(head)
-            .trim_end()
-            .to_string()
+        let head = head.strip_suffix("=>").unwrap_or(head).trim_end();
+        // `@positional` says how a call is written (no `name:` for an argument), so it stays in
+        // the signature; `@requires` and `@deprecated` are said under it.
+        if item.attrs.iter().any(|a| a.name.name == "positional") {
+            format!("@positional {head}")
+        } else {
+            head.to_string()
+        }
     }
 }
 
@@ -811,6 +918,11 @@ fn notes(out: &mut String, page: &Page, item: &Item) {
         out.push_str(&doc);
         out.push('\n');
     }
+    if item.attrs.iter().any(|a| a.name.name == "positional") {
+        out.push_str(
+            "Takes its arguments by position only: its parameters have no names to call by.\n\n",
+        );
+    }
     if let Some(message) = attr_text(page, item, "deprecated") {
         let _ = writeln!(out, "**Deprecated:** {message}\n");
     }
@@ -970,5 +1082,65 @@ mod tests {
             page("httpd.md").contains("may be")
                 || page("httpd.md").contains("depends on what it does")
         );
+    }
+
+    /// A module page made from an interface text, for the tests of how items are shown.
+    fn page_of(text: &str) -> String {
+        let m = Module {
+            name: "demo".to_string(),
+            caps: Vec::new(),
+            origin: Origin::Interface(text.to_string()),
+            spread: Spread::None,
+            methods_need: false,
+        };
+        module_page(&m)
+    }
+
+    #[test]
+    fn a_positional_function_says_so_in_its_signature_and_under_it() {
+        let page = page_of(
+            "@positional fn spawn(a: f32, b: f32) -> int\n@requires(fs) @positional fn read_save(a: str) -> str\nfn named(x: int) -> int\n",
+        );
+        assert!(
+            page.contains("@positional fn spawn(a: f32, b: f32) -> int"),
+            "{page}"
+        );
+        assert!(
+            page.contains("@positional fn read_save(a: str) -> str"),
+            "{page}"
+        );
+        assert!(!page.contains("@positional fn named"), "{page}");
+        // Said once for each of the two, and not for the one with names.
+        assert_eq!(
+            page.matches("Takes its arguments by position only").count(),
+            2
+        );
+    }
+
+    #[test]
+    fn every_item_of_a_rust_module_has_a_doc_and_the_checker_never_sees_one() {
+        for name in colibri_std::MODULES {
+            let text = colibri_std::interface(name).unwrap().canonical_text();
+            assert!(
+                !text.contains("///"),
+                "`{name}`: the interface carries docs"
+            );
+            let documented = with_docs(name, &split_header(&text).1);
+            assert!(documented.contains("///"), "`{name}` has no docs");
+            for (key, doc) in colibri_std::docs(name) {
+                assert!(
+                    doc.trim_end().ends_with(['.', ')']) && doc.len() > 8,
+                    "`{name}.{key}`: a doc is a sentence that ends with a full stop: {doc:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "no doc for [\"b\"]")]
+    fn an_item_without_a_doc_is_refused() {
+        // The check is the same for a new function of a real module, which fails the build
+        // until it is documented.
+        let _ = with_docs_of("demo", &[("a", "Doc.")], "fn a()\nfn b()\n");
     }
 }

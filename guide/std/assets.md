@@ -23,6 +23,13 @@ enum Error {
 }
 ```
 
+Why an `assets` call failed.
+
+- `NotFound`: There is no such asset: it is not listed in `[build] assets`, or the file is not there.
+- `Invalid`: The path cannot name an asset: it is empty, absolute, or has `.`, `..`, `\` or `:` in it.
+- `InvalidData`: `read` on an asset that is not UTF-8 text.
+- `Other`: The asset could not be read.
+
 ## Functions
 
 ### `read`
@@ -31,14 +38,20 @@ enum Error {
 fn read(path: str) -> Result[str]
 ```
 
+The content of an asset as text. A path is relative to the package folder and written with `/`. The assets are the files listed under `[build] assets` in `colibri.toml`; a program made by `colibri build` carries them inside.
+
 ### `read_bytes`
 
 ```text
 fn read_bytes(path: str) -> Result[Bytes]
 ```
 
+The content of an asset as `Bytes`.
+
 ### `list`
 
 ```text
 fn list(dir: str) -> Result[List[str]]
 ```
+
+The names directly in a folder of assets, sorted. A name that is a folder ends with `/`; `""` is the package folder.

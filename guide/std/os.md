@@ -24,6 +24,12 @@ enum Error {
 }
 ```
 
+Why an `os` function failed.
+
+- `NotFound`: What was asked for is not there.
+- `PermissionDenied`: The system does not allow it.
+- `Other`: Any other failure.
+
 ## Functions
 
 ### `env`
@@ -31,6 +37,8 @@ enum Error {
 ```text
 fn env(name: str) -> Option[str]
 ```
+
+The value of an environment variable, or `none` when it is not set.
 
 Needs the `os` capability.
 
@@ -40,6 +48,8 @@ Needs the `os` capability.
 fn vars() -> Map[str, str]
 ```
 
+Every environment variable, sorted by name so that the order is the same on every run.
+
 Needs the `os` capability.
 
 ### `set_env`
@@ -47,6 +57,8 @@ Needs the `os` capability.
 ```text
 fn set_env(name: str, value: str)
 ```
+
+Sets a variable for this program and for the programs it starts. It never changes the environment of the process itself.
 
 Needs the `os` capability.
 
@@ -56,11 +68,15 @@ Needs the `os` capability.
 fn args() -> List[str]
 ```
 
+The arguments of the program: what the host handed it, in order. The module `args` has a parser for them.
+
 ### `temp_dir`
 
 ```text
 fn temp_dir() -> str
 ```
+
+The folder for temporary files.
 
 Needs the `os` capability.
 
@@ -70,6 +86,8 @@ Needs the `os` capability.
 fn cwd() -> Result[str]
 ```
 
+The current folder.
+
 Needs the `os` capability.
 
 ### `platform`
@@ -78,10 +96,14 @@ Needs the `os` capability.
 fn platform() -> str
 ```
 
+The name of the system the program runs on: `"linux"`, `"macos"`, `"windows"` and so on.
+
 ### `exit`
 
 ```text
 fn exit(code: int) -> !
 ```
+
+Ends the program with the exit code. The `defer`s and `Drop` hooks run first, as they do for a panic.
 
 Needs the `os` capability.

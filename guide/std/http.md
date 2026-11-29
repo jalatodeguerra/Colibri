@@ -28,6 +28,16 @@ enum Error {
 }
 ```
 
+Why a request failed. A response with any status, `404` and `500` included, is not an error: its status is data.
+
+- `Timeout`: The request took longer than the timeout.
+- `Connect`: The connection was refused or could not be made.
+- `Dns`: The name of the host did not resolve.
+- `Tls`: The secure connection could not be made.
+- `InvalidUrl`: The URL does not parse.
+- `TooLarge`: The body of the response is over the limit of 64 MiB.
+- `Other`: Anything else, such as a bad method or header.
+
 ### `Response`
 
 ```text
@@ -37,6 +47,12 @@ struct Response {
     body: str
 }
 ```
+
+What a request got back, with the body as text.
+
+- `status`: The status code, such as `200`.
+- `headers`: The headers, with lower-case names. A header sent several times is joined with `, `, except `set-cookie`, whose values are joined with a newline.
+- `body`: The body as text. Bytes that are not valid UTF-8 are replaced by U+FFFD; use `get_bytes` for a body that is not text.
 
 ### `BytesResponse`
 
@@ -48,6 +64,12 @@ struct BytesResponse {
 }
 ```
 
+What a request got back, with the body as it arrived.
+
+- `status`: The status code, such as `200`.
+- `headers`: The headers, as in `Response`.
+- `body`: The body, byte for byte.
+
 ## Functions
 
 ### `get`
@@ -55,6 +77,8 @@ struct BytesResponse {
 ```text
 fn get(url: str) -> Result[Response]
 ```
+
+Gets the URL. Redirects are followed, up to 10. The proxy settings of the process (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`) are used; a request to `localhost`, `127.0.0.1` or `::1` never goes through a proxy. Waits without blocking other coroutines.
 
 Needs the `net` capability.
 
@@ -64,6 +88,8 @@ Needs the `net` capability.
 fn post(url: str, body: str) -> Result[Response]
 ```
 
+Posts `body` to the URL.
+
 Needs the `net` capability.
 
 ### `post_as`
@@ -71,6 +97,8 @@ Needs the `net` capability.
 ```text
 fn post_as(url: str, body: str, content_type: str) -> Result[Response]
 ```
+
+Posts `body` to the URL with the `Content-Type` header set to `content_type`.
 
 Needs the `net` capability.
 
@@ -80,6 +108,8 @@ Needs the `net` capability.
 fn request(method: str, url: str, headers: Map[str, str], body: str) -> Result[Response]
 ```
 
+Sends a request with any method, headers and body, for example `http.request("PUT", url, {"Authorization": token}, body)`.
+
 Needs the `net` capability.
 
 ### `get_bytes`
@@ -87,6 +117,8 @@ Needs the `net` capability.
 ```text
 fn get_bytes(url: str) -> Result[BytesResponse]
 ```
+
+Gets the URL, with the body as `Bytes`.
 
 Needs the `net` capability.
 
@@ -96,6 +128,8 @@ Needs the `net` capability.
 fn request_bytes(method: str, url: str, headers: Map[str, str], data: Bytes) -> Result[BytesResponse]
 ```
 
+Like `request`, with the body sent and received as `Bytes`.
+
 Needs the `net` capability.
 
 ### `to_text`
@@ -104,6 +138,8 @@ Needs the `net` capability.
 fn to_text(response: BytesResponse) -> Response
 ```
 
+The same response with its body as text, replacing bytes that are not UTF-8.
+
 Needs the `net` capability.
 
 ### `set_timeout`
@@ -111,5 +147,7 @@ Needs the `net` capability.
 ```text
 fn set_timeout(seconds: float)
 ```
+
+Sets the time one whole request may take, from connecting to the last byte, for the rest of the program. The default is 30 seconds, and `0` means no timeout.
 
 Needs the `net` capability.

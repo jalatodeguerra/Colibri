@@ -20,6 +20,10 @@ enum Error {
 }
 ```
 
+Why a hex call failed.
+
+- `Invalid`: The text is not hex: an odd length or a character that is not a digit.
+
 ## Functions
 
 ### `encode`
@@ -28,8 +32,12 @@ enum Error {
 fn encode(data: Bytes) -> str
 ```
 
+The lower-case hexadecimal text of `data`, two digits for each byte.
+
 ### `decode`
 
 ```text
 fn decode(text: str) -> Result[Bytes]
 ```
+
+The bytes of hexadecimal text, in either case. White space is not skipped.

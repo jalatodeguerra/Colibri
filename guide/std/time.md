@@ -20,17 +20,23 @@ Back to the [standard library index](README.md).
 fn now() -> float
 ```
 
+Seconds since the program started, as a `float`, from a clock that never goes back: `time.now() - last` is the time that passed.
+
 ### `monotonic`
 
 ```text
 fn monotonic() -> int
 ```
 
+The same clock in whole nanoseconds, for measuring without rounding.
+
 ### `unix`
 
 ```text
 fn unix() -> float
 ```
+
+The wall clock: seconds since 1 January 1970 UTC. It can jump when the system's clock is set, so measure intervals with `now`.
 
 Needs the `os` capability.
 
@@ -39,5 +45,7 @@ Needs the `os` capability.
 ```text
 fn sleep(seconds: float)
 ```
+
+Holds the whole thread for `seconds`. In a coroutine use `wait`, which lets the others run. Not part of a web build.
 
 Needs the `os` capability.

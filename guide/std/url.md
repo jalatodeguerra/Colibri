@@ -22,6 +22,12 @@ enum Error {
 }
 ```
 
+Why a url call failed.
+
+- `Syntax`: The text is not a URL, or a `Url` cannot be written as one.
+- `Escape`: A bad `%` escape, or escaped bytes that are not UTF-8 text.
+- `NotAbsolute`: The base of a `join` is not an absolute URL.
+
 ### `Url`
 
 ```text
@@ -37,6 +43,17 @@ struct Url {
 }
 ```
 
+A URL taken apart. Every part is as written, still percent-encoded; `decode` reads one.
+
+- `scheme`: The scheme in lower case, such as `https`.
+- `user`: The user name, or `none`.
+- `password`: The password, or `none`.
+- `host`: The host in lower case, without brackets for an IPv6 address. `some("")` for `file:///x` and `none` for `mailto:a@b`.
+- `port`: The port number, or `none`.
+- `path`: The path; it can be empty.
+- `query`: The query without its `?`, or `none`.
+- `fragment`: The fragment without its `#`, or `none`.
+
 ## Functions
 
 ### `parse`
@@ -45,11 +62,15 @@ struct Url {
 fn parse(text: str) -> Result[Url]
 ```
 
+Reads an absolute URL, one with a scheme, following RFC 3986 strictly. A space, a non-ASCII character or a `%` without two hex digits is `Error.Syntax`.
+
 ### `format`
 
 ```text
 fn format(url: Url) -> Result[str]
 ```
+
+Writes a `Url` back as text. It does not encode: a `Url` made by hand with a part that would not read back (a space or a `?` in the path) is `Error.Syntax`, so `encode` the parts first.
 
 ### `join`
 
@@ -57,11 +78,15 @@ fn format(url: Url) -> Result[str]
 fn join(base: str, reference: str) -> Result[str]
 ```
 
+Resolves a reference against an absolute base as RFC 3986 says: `join("http://a/b/c/d", "../g")` is `http://a/b/g`.
+
 ### `encode`
 
 ```text
 fn encode(text: str) -> str
 ```
+
+Percent-encodes the UTF-8 bytes of `text`, leaving letters, digits and `-._~`.
 
 ### `encode_path`
 
@@ -69,11 +94,15 @@ fn encode(text: str) -> str
 fn encode_path(text: str) -> str
 ```
 
+Like `encode`, but it also leaves `/` and the other characters a path segment may hold.
+
 ### `encode_form`
 
 ```text
 fn encode_form(text: str) -> str
 ```
+
+Like `encode`, with a space written as `+`, for a form.
 
 ### `decode`
 
@@ -81,11 +110,15 @@ fn encode_form(text: str) -> str
 fn decode(text: str) -> Result[str]
 ```
 
+Reads `%XX` escapes. A `+` stays a `+`.
+
 ### `decode_form`
 
 ```text
 fn decode_form(text: str) -> Result[str]
 ```
+
+Like `decode`, with `+` read as a space.
 
 ### `decode_bytes`
 
@@ -93,11 +126,15 @@ fn decode_form(text: str) -> Result[str]
 fn decode_bytes(text: str) -> Result[Bytes]
 ```
 
+Like `decode`, but the result need not be UTF-8 text.
+
 ### `parse_query`
 
 ```text
 fn parse_query(text: str) -> Result[List[(str, str)]]
 ```
+
+Splits a query (without its `?`) such as `a=1&b=2` into pairs in order, with `+` and `%XX` decoded. A pair with no `=` has the value `""`, and empty pairs are skipped.
 
 ### `parse_query_map`
 
@@ -105,14 +142,20 @@ fn parse_query(text: str) -> Result[List[(str, str)]]
 fn parse_query_map(text: str) -> Result[Map[str, str]]
 ```
 
+Like `parse_query`, as a `Map`. For a key that is repeated the first value stays.
+
 ### `format_query`
 
 ```text
 fn format_query(pairs: List[(str, str)]) -> str
 ```
 
+Writes pairs as a query, encoded as a form.
+
 ### `format_query_map`
 
 ```text
 fn format_query_map(map: Map[str, str]) -> str
 ```
+
+Writes a `Map` as a query, encoded as a form.

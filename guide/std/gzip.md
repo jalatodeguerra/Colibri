@@ -27,6 +27,15 @@ enum Error {
 }
 ```
 
+Why a gzip call failed.
+
+- `Invalid`: The data is not gzip, or is damaged or cut short.
+- `TooLarge`: The decompressed data would be longer than the limit.
+- `Argument`: A level outside 0 to 9, or a negative limit.
+- `NotFound`: A file to read or write is not there.
+- `PermissionDenied`: A file may not be read or written.
+- `Other`: Any other failure to read or write a file.
+
 ## Functions
 
 ### `compress`
@@ -35,11 +44,15 @@ enum Error {
 fn compress(data: Bytes) -> Bytes
 ```
 
+The gzip data of `data`, at level 6. The header holds no time and no name, so the same bytes always give the same output.
+
 ### `compress_level`
 
 ```text
 fn compress_level(data: Bytes, level: int) -> Result[Bytes]
 ```
+
+Like `compress` at a level from 0 (stored, not compressed) to 9.
 
 ### `decompress`
 
@@ -47,17 +60,23 @@ fn compress_level(data: Bytes, level: int) -> Result[Bytes]
 fn decompress(data: Bytes) -> Result[Bytes]
 ```
 
+The bytes inside gzip data, or inside several gzip members one after the other. The result may be at most 256 MiB, or the data is `Error.TooLarge`.
+
 ### `decompress_up_to`
 
 ```text
 fn decompress_up_to(data: Bytes, max_bytes: int) -> Result[Bytes]
 ```
 
+Like `decompress`, with the largest result you accept, in bytes.
+
 ### `compress_file`
 
 ```text
 fn compress_file(from: str, to: str) -> Result[()]
 ```
+
+Compresses the file `from` into the file `to`, which is written only when the work succeeded.
 
 Needs the `fs` capability.
 
@@ -67,6 +86,8 @@ Needs the `fs` capability.
 fn decompress_file(from: str, to: str) -> Result[()]
 ```
 
+Decompresses the file `from` into the file `to`, with the limit of `decompress`.
+
 Needs the `fs` capability.
 
 ### `decompress_file_up_to`
@@ -74,5 +95,7 @@ Needs the `fs` capability.
 ```text
 fn decompress_file_up_to(from: str, to: str, max_bytes: int) -> Result[()]
 ```
+
+Like `decompress_file`, with the largest result you accept, in bytes.
 
 Needs the `fs` capability.

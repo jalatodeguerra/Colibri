@@ -22,6 +22,12 @@ enum Error {
 }
 ```
 
+Why a text could not be read as a number or a `bool`.
+
+- `Empty`: The text is empty.
+- `Invalid`: The text is not written like the thing asked for.
+- `OutOfRange`: A whole number too big or too small for an `int`.
+
 ## Functions
 
 ### `parse_int`
@@ -30,11 +36,15 @@ enum Error {
 fn parse_int(text: str) -> Result[int]
 ```
 
+Reads a whole number in decimal. A leading `-` or `+` is allowed; spaces and anything else around the digits are not.
+
 ### `parse_float`
 
 ```text
 fn parse_float(text: str) -> Result[float]
 ```
+
+Reads a number with an optional fraction and exponent (`1.5`, `-2e3`). Spaces around it are not allowed.
 
 ### `parse_bool`
 
@@ -42,11 +52,15 @@ fn parse_float(text: str) -> Result[float]
 fn parse_bool(text: str) -> Result[bool]
 ```
 
+Reads `true` or `false`, in lower case, and nothing else.
+
 ### `ord`
 
 ```text
 fn ord(c: char) -> int
 ```
+
+The number of a character in Unicode.
 
 ### `chr`
 
@@ -54,11 +68,15 @@ fn ord(c: char) -> int
 fn chr(code: int) -> Option[char]
 ```
 
+The character with that Unicode number, or `none` for a number that is no character (a surrogate, or past `0x10FFFF`).
+
 ### `lines`
 
 ```text
 fn lines(text: str) -> List[str]
 ```
+
+Splits at line ends (`\n` or `\r\n`) and leaves out the empty piece after a final line end.
 
 ### `repeat`
 
@@ -66,11 +84,15 @@ fn lines(text: str) -> List[str]
 fn repeat(text: str, times: int) -> str
 ```
 
+`text` written `times` times. A negative count is a panic.
+
 ### `trim_start`
 
 ```text
 fn trim_start(text: str) -> str
 ```
+
+The text without the white space at its start.
 
 ### `trim_end`
 
@@ -78,14 +100,20 @@ fn trim_start(text: str) -> str
 fn trim_end(text: str) -> str
 ```
 
+The text without the white space at its end.
+
 ### `strip_prefix`
 
 ```text
 fn strip_prefix(text: str, prefix: str) -> Option[str]
 ```
 
+The text without `prefix` at its start, or `none` when it does not start with it.
+
 ### `strip_suffix`
 
 ```text
 fn strip_suffix(text: str, suffix: str) -> Option[str]
 ```
+
+The text without `suffix` at its end, or `none` when it does not end with it.

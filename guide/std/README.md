@@ -42,6 +42,6 @@ One page for each module of the standard library. A page lists the constants, ty
 - **Needs** is the capability a program must be granted to call a function: the checker asks for it at each call of a function that says it needs one. `colibri run` grants all of them; a Rust program that embeds Colibri chooses which its scripts get.
 - `List`, `Map`, `Set`, `str`, `Result` and the functions that need no `import` are not modules: see [built-in types and functions](../builtins.md).
 - Methods of a type are listed under the type. `self` is the value the method is called on.
-- The modules written in Rust have signatures only for now; their doc comments are still to be written.
+- `@positional` before a function means its parameters have no names to call by: the arguments go in the order of the signature.
 
 These pages are generated: do not edit them by hand.
