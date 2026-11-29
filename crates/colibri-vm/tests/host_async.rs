@@ -41,12 +41,13 @@ impl Out {
 /// The host functions of every test here, in this order (their ids): `nap` waits for a
 /// background operation, `quick` never waits, `call_back` runs a Colibri function from the
 /// host function, `pause_for_cancel` waits until it is cancelled.
-const HOST: &str = "fn nap(n: int) -> int\nfn quick() -> int\nfn call_back(f: fn())\nfn pause_for_cancel()\nfn dive(n: int)\n";
+const HOST: &str = "fn nap(n: int) -> int\nfn quick() -> int\nfn call_back(f: fn())\nfn pause_for_cancel()\nfn dive(n: int)\nfn work_started() -> bool\n";
 const NAP: HostFnId = HostFnId(0);
 const QUICK: HostFnId = HostFnId(1);
 const CALL_BACK: HostFnId = HostFnId(2);
 const PAUSE: HostFnId = HostFnId(3);
 const DIVE: HostFnId = HostFnId(4);
+const WORK_STARTED: HostFnId = HostFnId(5);
 
 fn int(v: &Value) -> i64 {
     match v {
@@ -196,19 +197,33 @@ fn only_a_function_that_may_wait_gets_a_stack_and_only_in_a_coroutine() {
 /// unwinds, the coroutine's `defer` runs and it ends cancelled, and its stack goes back to the pool.
 #[test]
 fn cancelling_a_coroutine_parked_in_a_host_function_runs_the_hooks_and_ends_the_function() {
-    let src = "fn worker() {\n    defer print(\"defer ran\")\n    pause_for_cancel()\n    print(\"not reached\")\n}\nfn main() {\n    let c = go worker()\n    wait(0.01)\n    c.cancel()\n    print(\"cancelled {c.done()}\")\n}\n";
+    let src = "fn worker() {\n    defer print(\"defer ran\")\n    pause_for_cancel()\n    print(\"not reached\")\n}\nfn main() {\n    let c = go worker()\n    while !work_started() {\n        wait(0.001)\n    }\n    c.cancel()\n    print(\"cancelled {c.done()}\")\n}\n";
     let (mut m, p, out) = load(src, 200);
     let hook = Arc::new(AtomicBool::new(false));
     let saw_cancel = Rc::new(RefCell::new(None));
     let (h, s) = (Arc::clone(&hook), Rc::clone(&saw_cancel));
+    // A job that is still queued when its waiter gives up never runs, so the cancel has to wait
+    // until the work has started (and registered its hook), however slow the pool thread is.
+    let started = Arc::new(AtomicBool::new(false));
+    let st = Arc::clone(&started);
+    m.set_host_fn(
+        WORK_STARTED,
+        Rc::new(
+            move |_: &mut Machine, _: &mut VmFiber, _: Vec<Value>| -> Result<Value, HostFault> {
+                Ok(Value::Bool(st.load(Ordering::SeqCst)))
+            },
+        ),
+    );
     m.set_host_fn(
         PAUSE,
         Rc::new(
             move |m: &mut Machine, f: &mut VmFiber, _: Vec<Value>| -> Result<Value, HostFault> {
                 let h = Arc::clone(&h);
+                let started = Arc::clone(&started);
                 let r = m.await_external_with(f, move |token| {
                     let h2 = Arc::clone(&h);
                     token.on_cancel(move || h2.store(true, Ordering::SeqCst));
+                    started.store(true, Ordering::SeqCst);
                     let start = Instant::now();
                     while !token.is_cancelled() && start.elapsed() < Duration::from_secs(30) {
                         std::thread::sleep(Duration::from_millis(1));
@@ -376,6 +391,11 @@ fn a_panic_out_of_a_host_function_on_a_stack_restores_the_native_budget() {
     assert_eq!(m.host_stacks_allocated(), 2);
 }
 
+thread_local! {
+    /// Set on the threads of a stress run, whose panics the stress hook swallows.
+    static IN_STRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Stack depth of the recursion of scenario (b) of the stress test, in bytes.
 const STRESS_DEEP: usize = 200 * 1024;
 
@@ -476,14 +496,28 @@ fn stress_round(scenario: usize) {
 /// walk of the stack that the default hook does (on a fresh host stack, under a panic) is part
 /// of what the stress is meant to reach.
 fn stress(threads: usize, rounds: usize) {
+    // The hook is process-wide: one stress at a time swaps it, and it only takes over for the
+    // threads of the stress, so a panic of any other test still reaches the original hook.
+    static HOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {
-        std::hint::black_box(std::backtrace::Backtrace::force_capture().to_string());
+    let previous = Arc::new(previous);
+    let forward = Arc::clone(&previous);
+    std::panic::set_hook(Box::new(move |info| {
+        if IN_STRESS.with(std::cell::Cell::get) {
+            std::hint::black_box(std::backtrace::Backtrace::force_capture().to_string());
+        } else {
+            // A panic of another test running at the same time keeps its message.
+            forward(info);
+        }
     }));
     let start = Instant::now();
     let handles: Vec<_> = (0..threads)
         .map(|t| {
             std::thread::spawn(move || {
+                IN_STRESS.with(|f| f.set(true));
                 for i in 0..rounds {
                     stress_round((i + t) % 4);
                 }
@@ -495,7 +529,12 @@ fn stress(threads: usize, rounds: usize) {
         .map(|h| h.join().is_err())
         .filter(|f| *f)
         .count();
-    std::panic::set_hook(previous);
+    // Dropping the stress hook releases its share of the original, which goes back as it was.
+    drop(std::panic::take_hook());
+    match Arc::try_unwrap(previous) {
+        Ok(original) => std::panic::set_hook(original),
+        Err(shared) => std::panic::set_hook(Box::new(move |info| shared(info))),
+    }
     eprintln!(
         "stress: {threads} threads x {rounds} rounds in {:?}, {failed} failed threads",
         start.elapsed()
@@ -542,7 +581,7 @@ fn a_patch_that_renumbers_host_functions_is_refused_and_the_parked_call_finishes
     m.set_host_fn(QUICK, quick_impl());
     run_main(&mut m, &p).expect("main");
     assert_eq!(m.coroutine_slots_live(), 1, "the worker is parked in `nap`");
-    let renumbered = "fn quick() -> int\nfn nap(n: int) -> int\nfn call_back(f: fn())\nfn pause_for_cancel()\nfn dive(n: int)\n";
+    let renumbered = "fn quick() -> int\nfn nap(n: int) -> int\nfn call_back(f: fn())\nfn pause_for_cancel()\nfn dive(n: int)\nfn work_started() -> bool\n";
     let other = check_with(PARKED, renumbered);
     let refusal = m.patch(&other).expect_err("the host table differs");
     assert!(refusal.contains("host"), "{refusal}");
