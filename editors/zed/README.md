@@ -24,6 +24,24 @@ The extension is not in Zed's extension list yet. To use it from a clone of this
 Zed compiles the grammar and the extension, and then `.colibri` files open with the
 **Colibri** language.
 
+### If the install fails with "resolving clang path"
+
+Zed compiles the grammar with the [WASI SDK](https://github.com/WebAssembly/wasi-sdk), which it
+downloads from GitHub on the first install of a dev extension that has a grammar. "resolving
+clang path" means that download or its unpacking failed. `zed: open log` shows the reason (a
+network error, a proxy, a missing `tar`, or a half-finished earlier download).
+
+- Retry once the network is fine. If an earlier download stopped halfway, quit Zed and delete the
+  `wasi-sdk` and `wasi-sdk-temp` folders in Zed's `extensions/build` folder
+  (`~/Library/Application Support/Zed/extensions/build` on macOS,
+  `~/.local/share/zed/extensions/build` on Linux, `%LOCALAPPDATA%\Zed\extensions\build` on
+  Windows), then install again.
+- Or download the WASI SDK yourself: take `wasi-sdk-34.0-<your platform>.tar.gz` from the
+  [wasi-sdk 34 release](https://github.com/WebAssembly/wasi-sdk/releases/tag/wasi-sdk-34),
+  unpack it, set `WASI_SDK_PATH` to the unpacked folder (the one that holds `bin/clang`) and start
+  Zed from that environment (for example `WASI_SDK_PATH=~/wasi-sdk-34.0-arm64-macos zed`). Zed
+  versions from late 2026 on use it instead of downloading; on older ones, update Zed first.
+
 ## Settings
 
 Settings go in your Zed `settings.json` (`zed: open settings`), under `lsp.colibri`.
