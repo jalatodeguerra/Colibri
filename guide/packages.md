@@ -238,9 +238,9 @@ $ colibri update greet     # only this dependency, and the ones it depends on
 - `--offline` never uses the network: the dependencies must be in the cache already.
 - `colibri update --path DIR` updates the package in another folder.
 
-The package is the root folder of the repository: `git` and `path` cannot be combined to name a
-subfolder yet. A package that lives in a folder of a larger repository is used with `path =`
-instead, from a clone, a submodule or a copy.
+Without `dir` the package is the root folder of the repository. A package that lives in a folder
+of a larger repository is named with `dir`, as above (or used with `path =` from a clone, a
+submodule or a copy).
 
 A git dependency is a package like any other, with its own `colibri.toml`, and its own
 dependencies are fetched and locked with yours. Be careful with what you depend on: a Colibri
