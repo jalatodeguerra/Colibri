@@ -733,6 +733,25 @@ mod tests {
             e.message()
         );
         assert_eq!(hop.join().unwrap(), "GET /start HTTP/1.1");
+
+        // To an address that is not loopback. A connection to 0.0.0.0 reaches this machine on
+        // Linux, so without the refusal the redirect would be served by `unused` (never
+        // joined: it waits for a request that must not come).
+        let (unused, unused_port) = listener();
+        let _waiting = serve_one(unused, "end");
+        let (first, first_port) = listener();
+        let hop = redirect_once(first, format!("http://0.0.0.0:{unused_port}/out"));
+        let e = get_through(&agents, &format!("http://127.0.0.1:{first_port}/start"))
+            .err()
+            .expect("the redirect to 0.0.0.0 is refused");
+        assert!(
+            e.message().contains(
+                "a redirect from a loopback address to `0.0.0.0` is not followed without the proxy"
+            ),
+            "{}",
+            e.message()
+        );
+        assert_eq!(hop.join().unwrap(), "GET /start HTTP/1.1");
         proxy_listener.set_nonblocking(true).unwrap();
         assert!(proxy_listener.accept().is_err(), "the proxy was used");
     }
