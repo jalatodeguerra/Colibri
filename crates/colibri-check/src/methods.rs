@@ -134,6 +134,19 @@ impl FnCtx<'_, '_> {
                 Ok(call) | Err(call) => call,
             };
         }
+        // 2b. the adapters of `Iter` on a type that implements it (or a bound that says so)
+        if !matches!(recv_ty, Ty::Dyn(..))
+            && crate::builtins::ITER_METHODS.contains(&name.name.as_str())
+            && name.name != "enumerate"
+            && self.implements_iter(&recv_ty)
+            && self.method_candidates(&recv_ty, &name.name).is_empty()
+            && let Some(item) = self.iter_item_ty(&recv_ty)
+        {
+            let dynamic = self.make_dyn(recv, crate::types::ITER, vec![item]);
+            return match self.check_builtin_method(dynamic, name, args, span) {
+                Ok(call) | Err(call) => call,
+            };
+        }
         // 3. a method of an interface
         let mut found = self.method_candidates(&recv_ty, &name.name);
         match found.len() {
@@ -699,6 +712,14 @@ impl FnCtx<'_, '_> {
                     .get(iface)
                     .map(|i| i.methods.iter().map(|m| m.name.clone()).collect())
                     .unwrap_or_default();
+                let mut names: Vec<String> = names;
+                if *iface == crate::types::ITER {
+                    names.extend(
+                        crate::builtins::ITER_METHODS
+                            .iter()
+                            .map(|n| (*n).to_string()),
+                    );
+                }
                 let hint = crate::checker::Checker::did_you_mean(&name.name, &names)
                     .unwrap_or_else(|| format!("`{iname}` has the methods: {}", names.join(", ")));
                 self.ck.report(
@@ -707,6 +728,26 @@ impl FnCtx<'_, '_> {
                         name.span,
                     )
                     .with_hint(hint),
+                );
+            }
+            Ty::Char => {
+                let hint = crate::suggest::foreign_method_hint(&name.name, "char")
+                    .or_else(|| {
+                        crate::suggest::closest(
+                            &name.name,
+                            crate::builtins::CHAR_METHODS.iter().copied(),
+                        )
+                        .map(|s| format!("did you mean `{s}`?"))
+                    })
+                    .unwrap_or_else(|| {
+                        format!(
+                            "its methods are: {}",
+                            crate::builtins::CHAR_METHODS.join(", ")
+                        )
+                    });
+                self.ck.report(
+                    Diagnostic::error(format!("`char` has no method `{}`", name.name), name.span)
+                        .with_hint(hint),
                 );
             }
             other => {

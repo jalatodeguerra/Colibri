@@ -1,0 +1,40 @@
+fn main() {
+    print('é'.is_alphabetic())
+    print('—'.is_alphanumeric())
+    print('7'.is_digit())
+    print('٣'.is_digit())
+    print('٣'.is_numeric())
+    print('x'.is_alphanumeric())
+    print(' '.is_whitespace())
+    print('\u{a0}'.is_whitespace())
+    print('a'.is_whitespace())
+    print('É'.is_uppercase())
+    print('é'.is_uppercase())
+    print('é'.is_lowercase())
+    print('Σ'.is_lowercase())
+    print('a'.is_ascii())
+    print('é'.is_ascii())
+    print('é'.to_upper())
+    print('Σ'.to_lower())
+    print('ß'.to_upper())
+    print('7'.to_upper())
+}
+// expect: true
+// expect: false
+// expect: true
+// expect: false
+// expect: true
+// expect: true
+// expect: true
+// expect: true
+// expect: false
+// expect: true
+// expect: false
+// expect: true
+// expect: false
+// expect: true
+// expect: false
+// expect: É
+// expect: σ
+// expect: SS
+// expect: 7

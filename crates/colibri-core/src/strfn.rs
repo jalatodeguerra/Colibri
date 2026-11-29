@@ -212,6 +212,52 @@ pub trait StrOps: Engine {
                 }
             }
             Builtin::StrTrim => Value::str(text.trim()),
+            Builtin::StrTrimStart => Value::str(text.trim_start()),
+            Builtin::StrTrimEnd => Value::str(text.trim_end()),
+            Builtin::StrStripPrefix => self
+                .core()
+                .option(text.strip_prefix(&*need(self, fiber)?).map(Value::str)),
+            Builtin::StrStripSuffix => self
+                .core()
+                .option(text.strip_suffix(&*need(self, fiber)?).map(Value::str)),
+            Builtin::StrLines => {
+                // Every line is a `Value` and an `Rc<str>` with its prefix, as for `split`.
+                if self.core().memory_limit().is_some() {
+                    let lines = text.bytes().filter(|b| *b == b'\n').count() + 1;
+                    self.mem_reserve(
+                        fiber,
+                        span,
+                        lines.saturating_mul(PIECE_BYTES).saturating_add(text.len()),
+                    )?;
+                }
+                Value::list(text.lines().map(Value::str).collect())
+            }
+            Builtin::StrRepeat => {
+                let Some(Value::Int(times)) = args.get(1) else {
+                    return Err(self.internal(fiber, span, "ill-typed `repeat`"));
+                };
+                let Ok(times) = usize::try_from(*times) else {
+                    return Err(self.panic(
+                        fiber,
+                        span,
+                        format!("`repeat` needs a count that is not negative, found {times}"),
+                    ));
+                };
+                let len = text.len().saturating_mul(times);
+                if len > (1 << 30) {
+                    return Err(self.panic(
+                        fiber,
+                        span,
+                        "`repeat`: the result would be more than a gigabyte",
+                    ));
+                }
+                // The result is what is charged, so `\"\".repeat(1000000)` stays cheap.
+                let steps = crate::builtin::bytes_steps(len);
+                self.charge_bulk(fiber, span, steps, op, len)?;
+                // The text made, and the `Rc<str>` made from it.
+                self.mem_reserve(fiber, span, len.saturating_mul(2))?;
+                Value::str(&text.repeat(times))
+            }
             Builtin::StrToUpper => Value::str(&text.to_uppercase()),
             Builtin::StrToLower => Value::str(&text.to_lowercase()),
             Builtin::StrReplace => {
@@ -253,6 +299,34 @@ pub trait StrOps: Engine {
                 self.charge_bulk(fiber, span, n, Builtin::StrSlice, hi - lo)?;
                 Value::str(&text[lo..hi])
             }
+            _ => return Err(self.internal(fiber, span, "ill-typed built-in call")),
+        })
+    }
+
+    /// A `char` method; `args[0]` is the receiver. All are Unicode-aware except `is_digit`, which
+    /// is `0` to `9`, and `is_ascii`.
+    fn char_op(
+        &mut self,
+        fiber: &mut Self::Fiber,
+        op: Builtin,
+        args: &[Value],
+        span: Span,
+    ) -> Eval {
+        let Some(Value::Char(c)) = args.first() else {
+            return Err(self.internal(fiber, span, "a char method on a non-char"));
+        };
+        let c = *c;
+        Ok(match op {
+            Builtin::CharIsDigit => Value::Bool(c.is_ascii_digit()),
+            Builtin::CharIsNumeric => Value::Bool(c.is_numeric()),
+            Builtin::CharIsAlphabetic => Value::Bool(c.is_alphabetic()),
+            Builtin::CharIsAlphanumeric => Value::Bool(c.is_alphanumeric()),
+            Builtin::CharIsWhitespace => Value::Bool(c.is_whitespace()),
+            Builtin::CharIsUppercase => Value::Bool(c.is_uppercase()),
+            Builtin::CharIsLowercase => Value::Bool(c.is_lowercase()),
+            Builtin::CharIsAscii => Value::Bool(c.is_ascii()),
+            Builtin::CharToUpper => Value::str(&c.to_uppercase().collect::<String>()),
+            Builtin::CharToLower => Value::str(&c.to_lowercase().collect::<String>()),
             _ => return Err(self.internal(fiber, span, "ill-typed built-in call")),
         })
     }

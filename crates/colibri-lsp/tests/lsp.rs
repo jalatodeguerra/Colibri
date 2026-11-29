@@ -1607,13 +1607,46 @@ fn main() {
     let raw_buf = BytesBuilder()
     let f = 1.5
     let i = 3
-    print(\"{s} {xs} {m} {set} {o} {r} {mut_buf} {raw} {raw_buf} {f} {i}\")
+    let ch = 'a'
+    let it = xs.iter()
+    print(\"{s} {xs} {m} {set} {o} {r} {mut_buf} {raw} {raw_buf} {f} {i} {ch} {it.count()}\")
 }
 ";
     c.open(&file, program);
     assert!(c.diags(&file).is_empty(), "{:?}", c.diags(&file));
-    let cases: [(&str, &[&str]); 10] = [
-        ("s", &["len", "split", "trim", "contains", "to_upper"]),
+    let cases: [(&str, &[&str]); 12] = [
+        (
+            "s",
+            &[
+                "len",
+                "split",
+                "trim",
+                "contains",
+                "to_upper",
+                "trim_start",
+                "trim_end",
+                "strip_prefix",
+                "strip_suffix",
+                "repeat",
+                "lines",
+            ],
+        ),
+        (
+            "ch",
+            &[
+                "is_digit",
+                "is_alphabetic",
+                "is_whitespace",
+                "to_upper",
+                "to_lower",
+            ],
+        ),
+        (
+            "it",
+            &[
+                "next", "to_list", "count", "map", "filter", "take", "any", "all",
+            ],
+        ),
         ("xs", &["push", "pop", "map", "filter", "len", "sort"]),
         ("m", &["get", "insert", "keys", "contains_key"]),
         ("set", &["add", "union", "contains"]),
@@ -1639,7 +1672,11 @@ fn main() {
                 "{name}: {want} missing from {names:?}"
             );
         }
-        assert!(names.contains(&"clone"), "{name}: {names:?}");
+        // An iterator value has no `clone`.
+        assert!(
+            name == "it" || names.contains(&"clone"),
+            "{name}: {names:?}"
+        );
     }
     // The signature is the detail, with the element type filled in.
     let typing = program.replace("    print(", "    xs.\n    print(");

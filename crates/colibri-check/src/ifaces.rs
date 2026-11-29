@@ -276,7 +276,9 @@ impl<'a> Checker<'a> {
         };
         // The orphan rule (DESIGN §9.2): the interface or the type must be ours. Everything
         // user-written is one package for now, so only built-in against built-in is refused.
-        let target_builtin = !matches!(&target, Ty::Adt(id, _) if id.0 >= FIRST_USER_TYPE);
+        // The prelude's own classes (`__IterMap`, ..) implement `Iter` here.
+        let target_builtin = !matches!(&target, Ty::Adt(id, _) if id.0 >= FIRST_USER_TYPE)
+            && !crate::prelude::in_prelude(iface_expr.span);
         // An operator interface may also be implemented for a number type when the right-hand
         // type `R` (its first argument) is a type of the program: `impl Mul[Vec3, Vec3] for
         // float` is the `float` side of `2.0 * v`, and cannot change what `2.0 * 3.0` means. The

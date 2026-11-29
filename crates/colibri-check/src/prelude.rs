@@ -78,6 +78,50 @@ class Task[T] {}
 class Channel[T] {}
 class Shared[T] {}
 class Mutex[T] {}
+class __IterMap[T, U] {
+    src: Iter[T]
+    f: fn(T) -> U
+}
+class __IterFilter[T] {
+    src: Iter[T]
+    f: fn(T) -> bool
+}
+class __IterTake[T] {
+    src: Iter[T]
+    left: int
+}
+impl[T, U] Iter[U] for __IterMap[T, U] {
+    fn next(self) -> U? {
+        match self.src.next() {
+            some(x) => return some((self.f)(x))
+            none => return none
+        }
+    }
+}
+impl[T] Iter[T] for __IterFilter[T] {
+    fn next(self) -> T? {
+        while true {
+            match self.src.next() {
+                some(x) => {
+                    if (self.f)(x) {
+                        return some(x)
+                    }
+                }
+                none => return none
+            }
+        }
+        return none
+    }
+}
+impl[T] Iter[T] for __IterTake[T] {
+    fn next(self) -> T? {
+        if self.left <= 0 {
+            return none
+        }
+        self.left -= 1
+        return self.src.next()
+    }
+}
 "#;
 
 /// The built-ins that take a closure, written in Colibri (vm-plan §2.9): the bytecode VM calls
@@ -298,6 +342,60 @@ fn __list_sorted_by[T](xs: List[T], f: fn(T, T) -> int) -> List[T] {
     let order = __sort_order(xs, f)
     return xs.__pick(order)
 }
+fn __iter_to_list[T](it: Iter[T]) -> List[T] {
+    let mut out: List[T] = []
+    for x in it {
+        out.push(x)
+    }
+    return out
+}
+fn __iter_count[T](it: Iter[T]) -> int {
+    let mut n = 0
+    for _ in it {
+        n += 1
+    }
+    return n
+}
+fn __iter_any[T](it: Iter[T], f: fn(T) -> bool) -> bool {
+    for x in it {
+        if f(x) {
+            return true
+        }
+    }
+    return false
+}
+fn __iter_all[T](it: Iter[T], f: fn(T) -> bool) -> bool {
+    for x in it {
+        if !f(x) {
+            return false
+        }
+    }
+    return true
+}
+fn __iter_find[T](it: Iter[T], f: fn(T) -> bool) -> T? {
+    for x in it {
+        if f(x) {
+            return some(x)
+        }
+    }
+    return none
+}
+fn __iter_fold[T, U](it: Iter[T], init: U, f: fn(U, T) -> U) -> U {
+    let mut acc = init
+    for x in it {
+        acc = f(acc, x)
+    }
+    return acc
+}
+fn __iter_map[T, U](it: Iter[T], f: fn(T) -> U) -> Iter[U] {
+    return __IterMap { src: it, f: f }
+}
+fn __iter_filter[T](it: Iter[T], f: fn(T) -> bool) -> Iter[T] {
+    return __IterFilter { src: it, f: f }
+}
+fn __iter_take[T](it: Iter[T], n: int) -> Iter[T] {
+    return __IterTake { src: it, left: n }
+}
 fn __option_map[T, U](o: T?, f: fn(T) -> U) -> U? {
     match o {
         some(v) => return some(f(v))
@@ -339,6 +437,15 @@ pub(crate) const BUILTIN_FNS: &[(Builtin, &str)] = &[
     (Builtin::ListSortBy, "__list_sort_by"),
     (Builtin::ListSortByKey, "__list_sort_by_key"),
     (Builtin::ListSortedBy, "__list_sorted_by"),
+    (Builtin::IterToList, "__iter_to_list"),
+    (Builtin::IterCount, "__iter_count"),
+    (Builtin::IterAny, "__iter_any"),
+    (Builtin::IterAll, "__iter_all"),
+    (Builtin::IterFind, "__iter_find"),
+    (Builtin::IterFold, "__iter_fold"),
+    (Builtin::IterMap, "__iter_map"),
+    (Builtin::IterFilter, "__iter_filter"),
+    (Builtin::IterTake, "__iter_take"),
     (Builtin::OptionMap, "__option_map"),
     (Builtin::OptionAndThen, "__option_and_then"),
     (Builtin::ResultMap, "__result_map"),

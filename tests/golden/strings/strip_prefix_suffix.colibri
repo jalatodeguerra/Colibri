@@ -1,0 +1,17 @@
+fn main() {
+    print("foobar".strip_prefix("foo"))
+    print("foobar".strip_prefix("bar"))
+    print("foobar".strip_suffix("bar"))
+    print("foobar".strip_suffix("foo"))
+    print("foobar".strip_prefix(""))
+    print("héllo".strip_prefix("hé"))
+    let rest = "key=value".strip_prefix("key=") or "none"
+    print(rest)
+}
+// expect: some("bar")
+// expect: none
+// expect: some("foo")
+// expect: none
+// expect: some("foobar")
+// expect: some("llo")
+// expect: value

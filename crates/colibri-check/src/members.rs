@@ -93,7 +93,17 @@ impl Checker<'_> {
             Ty::Adt(id, args) if id.0 >= FIRST_USER_TYPE => {
                 self.adt_members(*id, args, ty, &mut out)
             }
-            Ty::Dyn(iface, _) => self.iface_members(*iface, &mut out),
+            Ty::Dyn(iface, _) => {
+                self.iface_members(*iface, &mut out);
+                // The adapters every `Iter[T]` has beyond `next`.
+                if *iface == crate::types::ITER {
+                    out.extend(
+                        crate::builtins::builtin_methods(ty)
+                            .into_iter()
+                            .map(builtin),
+                    );
+                }
+            }
             Ty::Param(p, _) => {
                 let bounds = self.param_bounds.get(p).cloned().unwrap_or_default();
                 for b in bounds {

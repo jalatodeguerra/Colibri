@@ -1,0 +1,23 @@
+fn main() {
+    for c in "abc".chars().map(fn(c) => c.to_upper()) {
+        print(c)
+    }
+    for x in [1, 2, 3, 4].iter().filter(fn(x) => x > 2) {
+        print(x)
+    }
+    for x in (1..100).iter().take(2) {
+        print(x)
+    }
+    for p in "ab".chars().enumerate().map(fn(p) => "{p.0}{p.1}") {
+        print(p)
+    }
+}
+// expect: A
+// expect: B
+// expect: C
+// expect: 3
+// expect: 4
+// expect: 1
+// expect: 2
+// expect: 0a
+// expect: 1b

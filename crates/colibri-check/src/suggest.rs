@@ -64,7 +64,11 @@ pub fn has_plain_method(shown: &str, name: &str) -> bool {
         "clone" => sized || shown.ends_with('?'),
         "first" | "last" => shown.starts_with("List["),
         "keys" | "values" => shown.starts_with("Map["),
-        "chars" | "trim" | "to_upper" | "to_lower" => shown == "str",
+        "chars" | "trim" | "trim_start" | "trim_end" | "lines" => shown == "str",
+        "to_upper" | "to_lower" => shown == "str" || shown == "char",
+        "is_digit" | "is_numeric" | "is_alphabetic" | "is_alphanumeric" | "is_whitespace"
+        | "is_uppercase" | "is_lowercase" | "is_ascii" => shown == "char",
+        "to_list" | "count" => shown.starts_with("Iter["),
         "is_some" | "is_none" => shown.ends_with('?'),
         _ => false,
     }
@@ -106,8 +110,26 @@ pub fn foreign_method_hint(name: &str, shown: &str) -> Option<String> {
         "to_string" | "toString" | "str" => {
             "to make text of a value, interpolate it: `\"{x}\"`".to_string()
         }
-        "to_uppercase" | "upper" | "toUpperCase" if is_text => "use `to_upper()`".to_string(),
-        "to_lowercase" | "lower" | "toLowerCase" if is_text => "use `to_lower()`".to_string(),
+        "parse_int" | "parse_float" | "parse_bool" if is_text => format!(
+            "the module `str` has `str.{name}(text)`: `import str`, then `str.{name}(s)`"
+        ),
+        "ord" if shown == "char" => {
+            "the module `str` has `str.ord(c)`: `import str`, then `str.ord(c)`".to_string()
+        }
+        "is_upper" | "is_upper_case" | "isupper" if shown == "char" => {
+            "use `is_uppercase()`".to_string()
+        }
+        "is_lower" | "is_lower_case" | "islower" if shown == "char" => {
+            "use `is_lowercase()`".to_string()
+        }
+        "is_space" | "isspace" if shown == "char" => "use `is_whitespace()`".to_string(),
+        "is_alpha" | "isalpha" if shown == "char" => "use `is_alphabetic()`".to_string(),
+        "to_uppercase" | "upper" | "toUpperCase" if is_text || shown == "char" => {
+            "use `to_upper()`".to_string()
+        }
+        "to_lowercase" | "lower" | "toLowerCase" if is_text || shown == "char" => {
+            "use `to_lower()`".to_string()
+        }
         "strip" | "trim_whitespace" if is_text => "use `trim()`".to_string(),
         "substring" | "substr" | "slice" if is_text => {
             "slice a string by byte range: `s[a..b]`".to_string()
@@ -154,6 +176,18 @@ mod tests {
         assert_eq!(a_type("i32"), "an `i32`");
         assert!(foreign_method_hint("length", "str").is_some_and(|h| h.contains("len()")));
         assert!(foreign_method_hint("to_uppercase", "int").is_none());
+        assert!(
+            foreign_method_hint("parse_int", "str")
+                .is_some_and(|h| h.contains("`str.parse_int(text)`"))
+        );
+        assert!(foreign_method_hint("parse_int", "int").is_none());
+        assert!(
+            foreign_method_hint("is_upper", "char").is_some_and(|h| h.contains("is_uppercase"))
+        );
+        assert!(foreign_method_hint("is_upper", "str").is_none());
+        assert!(has_plain_method("char", "is_digit"));
+        assert!(!has_plain_method("str", "is_digit"));
+        assert!(has_plain_method("str", "lines"));
         assert!(foreign_name_hint("null").is_some_and(|h| h.contains("`T?`")));
         assert!(foreign_name_hint("count").is_none());
     }

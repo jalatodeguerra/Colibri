@@ -1,0 +1,5 @@
+// allow: unused
+fn main() {
+    let c = 'a'
+    let u = c.is_upper() // error: `char` has no method `is_upper` // help: use `is_uppercase()`
+}

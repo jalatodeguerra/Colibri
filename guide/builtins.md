@@ -110,15 +110,34 @@ A `str` is immutable UTF-8 text. Indexes and lengths count bytes, and `s[a..b]` 
 | `find(sub)`, `rfind(sub)` | the byte index of the first or last match, `int?` |
 | `split(sep)` | `List[str]` |
 | `split_once(sep)`, `rsplit_once(sep)` | `(str, str)?`, split at the first or last `sep` |
-| `trim()`, `to_upper()`, `to_lower()` | a new string |
+| `trim()`, `trim_start()`, `trim_end()` | a new string without the white space around, at the start or at the end |
+| `to_upper()`, `to_lower()` | a new string |
+| `strip_prefix(prefix)`, `strip_suffix(suffix)` | the text without `prefix` at its start (or `suffix` at its end), `str?`; `none` when it does not have it |
+| `repeat(times)` | the text written `times` times; a negative count is a panic |
+| `lines()` | `List[str]`, split at `\n` or `\r\n`; no empty piece after a final line end |
 | `replace(from, to)` | a new string with every match replaced |
 | `pad_left(width)`, `pad_right(width)` | pad with spaces to a width |
 | `pad_left_with(width, fill)`, `pad_right_with(width, fill)` | pad with a `char` |
 | `to_bytes()` | the UTF-8 bytes, as `Bytes` |
 
-The module [`str`](std/str.md) adds `parse_int`, `parse_float`, `lines`, `repeat` and more.
+The module [`str`](std/str.md) adds `parse_int`, `parse_float`, `parse_bool`, `ord` and `chr`;
+parsing stays in the module: `str.parse_int("12")`. It still has `trim_start`, `trim_end`,
+`strip_prefix`, `strip_suffix`, `repeat` and `lines` as functions too, for code written before they
+were methods.
 
-A `char` has no methods. To go between a `char` and its number (its Unicode code point), use
+A `char` is one Unicode scalar value, and has these methods:
+
+| Method | What it does |
+|--------|--------------|
+| `is_alphabetic()`, `is_alphanumeric()` | a letter of any script, or a letter or a number |
+| `is_numeric()` | any Unicode number (`'٣'`, `'½'`, `'7'`) |
+| `is_digit()` | one of `'0'` to `'9'` only: the test to use before reading a number |
+| `is_whitespace()` | Unicode white space, including the no-break space |
+| `is_uppercase()`, `is_lowercase()` | the case of a letter |
+| `is_ascii()` | the code point is below 128 |
+| `to_upper()`, `to_lower()` | the character in the other case, as a `str`, because it may take more than one character (`'ß'.to_upper()` is `"SS"`) |
+
+To go between a `char` and its number (its Unicode code point), use
 `str.ord(c) -> int` and `str.chr(code) -> char?`; `chr` gives `none` for a number that is not a
 Unicode scalar value (negative, a surrogate in `0xD800..0xDFFF`, or past `0x10FFFF`).
 
@@ -132,6 +151,10 @@ fn main() {
     for c in "abc".chars() {
         print(str.ord(c) - str.ord('a'))
     }
+    print('é'.is_alphabetic())
+    print('—'.is_alphanumeric())
+    print("héllo".chars().filter(fn(c) => c.is_alphabetic()).count())
+    print('ß'.to_upper())
 }
 ```
 
@@ -142,6 +165,10 @@ none
 0
 1
 2
+true
+false
+5
+SS
 ```
 
 ```colibri
@@ -419,6 +446,55 @@ false
 2
 1
 0
+```
+
+## Iterators
+
+`s.chars()`, `s.bytes()`, `xs.iter()`, `r.rev()`, `it.enumerate()` and the like give an `Iter[T]`,
+and so does any type of your own that implements it. `for` runs over one, and it has these
+methods (also on your own type that implements `Iter[T]`):
+
+| Method | What it does |
+|--------|--------------|
+| `next()` | the next item, `T?` (from the interface) |
+| `map(f)`, `filter(f)`, `take(n)` | **lazy**: a new `Iter` that does its work only as the items are asked for |
+| `enumerate()` | lazy: `Iter[(int, T)]` |
+| `to_list()`, `count()` | **eager**: use up the iterator, giving a `List[T]` or the number of items |
+| `any(f)`, `all(f)`, `find(f)`, `fold(init, f)` | eager: they stop early where they can (`any` at the first `true`, `all` at the first `false`, `find` at the first match) |
+
+A lazy adapter does nothing when it is made: `it.map(f)` calls `f` only as the next item is read,
+so `xs.iter().map(f).take(2)` calls `f` twice, and an iterator over a range of ten million integers
+costs nothing until it is read. An eager method reads what is left, so a second call on the same
+iterator sees an iterator that is already spent. An adapter holds the iterator it was made from and
+reads from it, and nothing else may read from it meanwhile.
+
+Budget: each item read costs the steps of the reads and calls made for it, as in a `for` loop; making
+an adapter costs nothing. `List` keeps its own eager `map`, `filter`, `any`, `all` and `find`; call
+`xs.iter()` first to be lazy.
+
+```colibri
+fn main() {
+    let mut calls = 0
+    let squares = (1..1000).iter().map(fn(x) {
+        calls += 1
+        return x * x
+    })
+    print(calls)
+    print(squares.take(3).to_list())
+    print(calls)
+    print("hello world".chars().filter(fn(c) => c != 'o').take(5).to_list())
+    print([3, 8, 5].iter().any(fn(x) => x > 7))
+    print([3, 8, 5].iter().fold(0, fn(a, x) => a + x))
+}
+```
+
+```output
+0
+[1, 4, 9]
+3
+['h', 'e', 'l', 'l', ' ']
+true
+16
 ```
 
 ## `Bytes` and `BytesBuilder`

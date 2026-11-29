@@ -1,0 +1,4 @@
+// allow: unused
+fn main() {
+    let n = "12".parse_int() // error: `str` has no method `parse_int` // help: the module `str` has `str.parse_int(text)`: `import str`, then `str.parse_int(s)`
+}
