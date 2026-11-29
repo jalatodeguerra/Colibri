@@ -118,8 +118,69 @@ impl CancelToken {
     }
 }
 
-/// A piece of background work for the pool.
-pub type Job = Box<dyn FnOnce() + Send>;
+/// A piece of background work for the pool. It is given the [`Slot`] it runs in, and drops it as
+/// soon as its work is over, before it tells its waiter.
+pub type Job = Box<dyn FnOnce(Slot) + Send>;
+
+/// How many background operations a program may have running at once, shared by every isolate of
+/// the program (they hold the same `Arc`). An operation past the limit is refused at once,
+/// before any of it runs, and nothing ever waits for a slot, so the limit cannot make operations
+/// wait on each other.
+#[derive(Debug)]
+pub struct OpBudget {
+    running: std::sync::atomic::AtomicUsize,
+    limit: usize,
+}
+
+impl OpBudget {
+    /// A budget of `limit` operations.
+    pub fn new(limit: usize) -> Arc<Self> {
+        Arc::new(OpBudget {
+            running: std::sync::atomic::AtomicUsize::new(0),
+            limit,
+        })
+    }
+
+    /// A budget with no limit.
+    pub fn unlimited() -> Arc<Self> {
+        OpBudget::new(usize::MAX)
+    }
+
+    /// The limit.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Operations holding a slot now.
+    pub fn running(&self) -> usize {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    /// Takes a slot, or says why not.
+    pub(crate) fn try_take(self: &Arc<Self>) -> Result<Slot, String> {
+        let taken = self
+            .running
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < self.limit).then_some(n + 1)
+            });
+        match taken {
+            Ok(_) => Ok(Slot(Arc::clone(self))),
+            Err(_) => Err(format!(
+                "the program has {} background operations running at once (process, file, HTTP and listen calls that wait on a thread), the most it may: let some finish before starting more",
+                self.limit
+            )),
+        }
+    }
+}
+
+/// One running background operation of an [`OpBudget`]; dropping it gives the slot back.
+pub struct Slot(Arc<OpBudget>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Idle workers kept for reuse; the ones above this many end after [`IDLE_LIFETIME`].
 const CORE_THREADS: usize = 4;
@@ -129,7 +190,7 @@ const IDLE_LIFETIME: Duration = Duration::from_secs(5);
 /// What the pool and its workers share.
 struct PoolState {
     /// Jobs an idle worker has been told about and not yet taken.
-    queue: VecDeque<Job>,
+    queue: VecDeque<Box<dyn FnOnce() + Send>>,
     /// Workers waiting for a job.
     idle: usize,
     /// Workers alive.
@@ -152,14 +213,17 @@ impl PoolShared {
 
 /// The threads that run background operations. Background operations mostly wait (for a
 /// socket, a disk, a child process), and one may wait for another to be started, so there
-/// is no upper limit: a job goes to an idle worker if there is one, and otherwise to a new
-/// thread. It never waits behind a blocked worker. Idle workers are kept for reuse; those
+/// is no queue: a job goes to an idle worker if there is one, and otherwise to a new
+/// thread. It never waits behind a blocked worker. The program's [`OpBudget`] bounds how many
+/// jobs run at once: past it a job is refused at once, never queued. Idle workers are kept for reuse; those
 /// above [`CORE_THREADS`] end after [`IDLE_LIFETIME`]. All end when the pool is dropped
 /// (after the job they are running).
 pub(crate) struct Pool {
     shared: Arc<PoolShared>,
     /// A pool that never starts a thread: every `submit` is refused (see [`NO_THREADS`]).
     threadless: bool,
+    /// The operations running now, against the program's limit.
+    budget: Arc<OpBudget>,
 }
 
 /// What a pool without threads says when it is asked to run a job: on the web there are no
@@ -176,6 +240,7 @@ impl Pool {
     pub(crate) fn with_threads(threads: bool) -> Self {
         Pool {
             threadless: !threads,
+            budget: OpBudget::unlimited(),
             shared: Arc::new(PoolShared {
                 state: Mutex::new(PoolState {
                     queue: VecDeque::new(),
@@ -188,15 +253,19 @@ impl Pool {
         }
     }
 
-    /// Runs `job` on an idle worker, or on a new thread if none is idle.
+    /// Runs `job` on an idle worker, or on a new thread if none is idle. Refused, with nothing
+    /// run, when the program's budget has no slot left.
     pub(crate) fn submit(&self, job: Job) -> Result<(), String> {
         if self.threadless {
             return Err(NO_THREADS.to_string());
         }
+        let slot = self.budget.try_take()?;
+        let job: Box<dyn FnOnce() + Send> = Box::new(move || job(slot));
         let mut state = self.shared.lock();
         if state.closed {
             return Err("the background pool is closed".to_string());
         }
+        // From here a refusal drops `job`, and its slot with it.
         if state.idle > state.queue.len() {
             state.queue.push_back(job);
             drop(state);
@@ -216,8 +285,8 @@ impl Pool {
         Ok(())
     }
 
-    fn work(shared: &PoolShared, first: Job) {
-        let run = |job: Job| {
+    fn work(shared: &PoolShared, first: Box<dyn FnOnce() + Send>) {
+        let run = |job: Box<dyn FnOnce() + Send>| {
             // A job that panics must not take its worker with it (the closure `submit` is
             // given reports the panic to the waiter itself).
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
@@ -283,6 +352,14 @@ impl Externals {
     #[doc(hidden)]
     pub fn without_threads() -> Self {
         Self::with_pool(Pool::with_threads(false))
+    }
+
+    /// Background operations that share `budget` with the rest of the program.
+    #[doc(hidden)]
+    pub fn with_budget(budget: Arc<OpBudget>) -> Self {
+        let mut pool = Pool::new();
+        pool.budget = budget;
+        Self::with_pool(pool)
     }
 
     fn with_pool(pool: Pool) -> Self {
@@ -742,5 +819,75 @@ mod tests {
         completer.complete(5);
         let done = sched.collect_with(pending, super::Waited::Blocked, false);
         assert_eq!(done.expect("the result that was there"), 5);
+    }
+
+    /// A job that blocks until `gate` is sent to.
+    fn blocked_job(
+        sched: &mut crate::sched::Scheduler,
+        gate: mpsc::Receiver<()>,
+    ) -> Result<crate::sched::Pending<u8>, super::ExternalError> {
+        sched.submit_work(move |_| {
+            let _ = gate.recv();
+            1u8
+        })
+    }
+
+    /// Past the budget an operation is refused at submit, with the limit in the message, none of
+    /// it runs, and it leaves nothing behind; a slot that frees lets the next one in.
+    #[test]
+    fn a_full_budget_refuses_an_operation_at_once_and_runs_none_of_it() {
+        use super::{ExternalError, Externals, OpBudget};
+        let budget = OpBudget::new(2);
+        let mut sched = crate::sched::Scheduler::new();
+        *sched.ext() = Externals::with_budget(Arc::clone(&budget));
+        let (g1, r1) = mpsc::channel();
+        let (g2, r2) = mpsc::channel();
+        let p1 = blocked_job(&mut sched, r1).expect("first");
+        let p2 = blocked_job(&mut sched, r2).expect("second");
+        assert_eq!(budget.running(), 2);
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        match sched.submit_work(move |_| flag.store(true, Ordering::SeqCst)) {
+            Err(ExternalError::CannotStart(message)) => {
+                assert!(message.contains("2 background operations"), "{message}");
+            }
+            other => panic!("expected CannotStart, got {:?}", other.err()),
+        }
+        assert!(!ran.load(Ordering::SeqCst), "the refused job must not run");
+        g1.send(()).unwrap();
+        g2.send(()).unwrap();
+        for p in [p1, p2] {
+            assert_eq!(sched.collect(p, super::Waited::Blocked).expect("result"), 1);
+        }
+        let p4 = sched.submit_work(|_| 4u8).expect("a slot is free again");
+        assert_eq!(
+            sched.collect(p4, super::Waited::Blocked).expect("result"),
+            4
+        );
+        assert!(sched.ext().is_idle());
+        assert_eq!(budget.running(), 0);
+    }
+
+    /// The slot is back before the result is delivered (so the next call of a loop at the limit
+    /// is never refused for the previous one), and a job that panicked gives its slot back too.
+    #[test]
+    fn a_slot_is_free_before_the_result_arrives() {
+        use super::{Externals, OpBudget};
+        let budget = OpBudget::new(1);
+        let mut sched = crate::sched::Scheduler::new();
+        *sched.ext() = Externals::with_budget(Arc::clone(&budget));
+        for i in 0..200u32 {
+            let p = sched.submit_work(move |_| i).expect("the slot was freed");
+            assert_eq!(sched.collect(p, super::Waited::Blocked).expect("result"), i);
+        }
+        // A panic in the job.
+        let p = sched
+            .submit_work(|_| -> u8 { panic!("a job that panics") })
+            .expect("submit");
+        assert!(sched.collect(p, super::Waited::Blocked).is_err());
+        assert_eq!(budget.running(), 0);
+        let p = sched.submit_work(|_| 9u8).expect("slot back");
+        assert_eq!(sched.collect(p, super::Waited::Blocked).expect("result"), 9);
+        assert_eq!(budget.running(), 0);
     }
 }

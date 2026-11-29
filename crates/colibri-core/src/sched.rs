@@ -449,13 +449,17 @@ impl Scheduler {
     ) -> Result<Pending<R>, ExternalError> {
         let (completer, pending) = self.begin_completion::<R>();
         let op = pending.op;
-        let queued = self.ext.submit(Box::new(move || {
+        let queued = self.ext.submit(Box::new(move |slot| {
             // Set when the waiter gives up, so an operation still in the queue is not run.
             if completer.token().is_cancelled() {
+                drop(slot);
                 return;
             }
             let token = Arc::clone(completer.token());
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&token)));
+            // The slot goes back before the waiter hears of the result, so a caller that
+            // starts its next operation on receiving it is never refused for this one.
+            drop(slot);
             match outcome {
                 Ok(value) => completer.complete(value),
                 Err(payload) => completer.fail(panic_message(payload.as_ref())),
