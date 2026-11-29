@@ -411,6 +411,11 @@ impl Externals {
         !self.pending.is_empty()
     }
 
+    /// How many operations are started and not yet finished or abandoned.
+    pub(crate) fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
     /// Whether the operation `op` has finished and its waiter has not collected it.
     pub fn is_completed(&self, op: u64) -> bool {
         self.completed.contains(&op)

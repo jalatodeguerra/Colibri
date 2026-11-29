@@ -30,6 +30,7 @@ here with the arguments `build --src site`.
 - [In your editor: `lsp`](#in-your-editor-lsp)
 - [The REPL](#the-repl)
 - [Hot reload: `run --watch`](#hot-reload-run---watch)
+- [Stopping a program: Ctrl-C and `SIGTERM`](#stopping-a-program-ctrl-c-and-sigterm)
 - [The leak detector](#the-leak-detector)
 - [The profiler](#the-profiler)
 - [Building: `build`](#building-build)
@@ -209,6 +210,86 @@ interface changed, state carried)` and the score goes on from where it was. The 
 are applied while the program is waiting, between event-loop ticks, so a program that never waits
 cannot be reloaded. The editor's debugger does the same with `"watch": true` in its launch
 configuration. `--watch` does not combine with `--leaks` or `--profile`.
+
+## Stopping a program: Ctrl-C and `SIGTERM`
+
+By default Ctrl-C (`SIGINT`) and `SIGTERM` end the program at once: the process is gone, no `defer`
+runs and no `Drop` hook runs. That is fine for a script and wrong for a service, which has files to
+close and a database to flush. A program that wants to shut down cleanly asks to be told:
+`os.interrupted()` gives a `Channel[str]` that receives `"interrupt"` for Ctrl-C and `"terminate"`
+for `SIGTERM`. The first call is what turns the handler on, so a program that never calls it
+behaves as before.
+
+```colibri
+import os
+
+fn main() {
+    let signals = os.interrupted()
+    // Nothing was sent: `try_recv` does not wait, and gives `none`.
+    print(signals.try_recv())
+}
+```
+
+```output
+none
+```
+
+A signal waits in the channel until the program takes it, with `recv`, `try_recv`, `for name in
+signals` or `task.select` (to wait for a signal and something else at once). From then on Ctrl-C
+does not end the program; the program ends when it decides to. A service starts a coroutine that
+waits for the signal and stops the server, so `serve` returns and `main` ends the usual way, with
+its `defer`s and `Drop` hooks run and exit code 0:
+
+```colibri,no-run
+import httpd
+import os
+
+fn main() -> Result[()] {
+    let server = httpd.listen("127.0.0.1:8080")?
+    let signals = os.interrupted()
+    go fn() {
+        if let some(name) = signals.recv() {
+            print("stopping on {name}")
+        }
+        // Idle connections close, busy ones finish their response; after 5 seconds the rest
+        // are cancelled.
+        server.stop(5.0)
+    }()
+    defer print("closed the database")
+    return server.serve(fn(r: httpd.Request) => ok(httpd.text(200, "hello\n")))
+}
+```
+
+A few rules:
+
+- Every call of `os.interrupted()` gives a channel of its own, and a signal goes to all of them.
+- A coroutine that only waits for the signal does not keep the program alive: if `main` and
+  everything else end first, the program ends and the waiting coroutine is cancelled. (A `main`
+  that itself waits for such a coroutine, with `join`, waits for the signal.)
+- Two signals less than 300 ms apart count as one Ctrl-C. A later one is put in the channel like
+  the first, so a program can take Ctrl-C more than once, to cancel a job or to hurry a shutdown.
+- Shutdown must not hang you. A signal that comes while an earlier one still lies **untaken** in a
+  channel ends the process at once, with exit code 130 (`SIGINT`) or 143 (`SIGTERM`), and no
+  `defer` runs. So a program that is busy in a loop that never waits, or that never reads its
+  channel, is ended by the second Ctrl-C; and a shutdown that takes the first signal and then
+  hangs is ended by the third. A program that keeps reading its channel in a loop takes every
+  Ctrl-C itself and is never ended this way: stop it with `SIGKILL` (`kill -9`) or give it its own
+  way out.
+- A program that never called it, or let go of all its channels, is ended by the signal as before
+  (the exit status says it was killed by the signal).
+- Only the main program asks. `os.interrupted()` in a thread task panics; call it in `main` and
+  pass the channel to the task.
+- `colibri test` leaves the signals alone: in a test the channel never receives anything. A program
+  that embeds Colibri keeps its own signal handling too (`StdConfig.signals`, [embedding](embedding.md));
+  the channel it gives never receives anything (a `recv()` on it with nothing else to run waits for
+  ever), and the host decides how a program is told to stop.
+- On Windows the same applies to the console's Ctrl-C and Ctrl-Break (`"interrupt"`), and to closing
+  the console window, logoff and shutdown (`"terminate"`; the system ends the process a few seconds
+  after the event, so a program has little time to clean up).
+- `colibri run --watch` for a package with Rust bindings passes a `SIGINT` or `SIGTERM` that
+  another process sent to it (`kill`) on to the program, which shuts down as above, and ends with
+  it. A Ctrl-C of the terminal reaches the program by itself.
+- A signal the process was started ignoring (`nohup`) stays ignored.
 
 ## The leak detector
 

@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use colibri_runtime::{Cap, Ctx, Error, Vm};
+use colibri_runtime::{Cap, Ctx, Error, StrChannel, Vm};
 
-use crate::config::{EnvSource, State};
+use crate::config::{EnvSource, SignalMode, State};
 use crate::errors::error_kind;
 use crate::{needs, plain};
 
@@ -122,8 +122,26 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     }))?;
     // "linux", "macos", "windows", ...
     plain(m.register_fn_named("platform", [], || std::env::consts::OS.to_string()))?;
+    // (Before `exit`, whose `!` result must come last in the interface text.)
+    // A channel of the process's termination signals (see `crate::signals`).
+    needs(Cap::Os, m.register_fn_named("interrupted", [], interrupted))?;
     // Ends the program as a panic does (`defer`s and `Drop` hooks run), without the panic's
     // report: the host reads the code with `colibri_std::exit_code`.
     needs(Cap::Os, m.register_fn_named("exit", ["code"], exit))?;
     Ok(())
+}
+
+fn interrupted(cx: &mut Ctx) -> StrChannel {
+    let mode = cx.state_mut::<State>().map(|s| s.signals);
+    match mode.unwrap_or_default() {
+        SignalMode::Process => match crate::signals::subscribe() {
+            Ok(channel) => channel,
+            Err(why) => cx.raise(format!("os.interrupted: {why}")),
+        },
+        // The host keeps the signals: nothing is ever sent.
+        SignalMode::Host => StrChannel::new(1),
+        SignalMode::Worker => cx.raise(
+            "os.interrupted: only the main program can ask for signals, not a thread task (call it in `main` and pass the channel to the task)",
+        ),
+    }
 }

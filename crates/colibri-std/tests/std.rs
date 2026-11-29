@@ -451,6 +451,7 @@ fn a_config_replaces_the_world() {
             local_offset: None,
             assets: None,
             web: false,
+            signals: colibri_std::SignalMode::Host,
         },
     )
     .unwrap();
@@ -642,6 +643,33 @@ fn args_reads_flags_values_positionals_and_the_terminator() {
         "true\ntrue\ntrue\nfalse\nsome(\"result.txt\")\nsome(\"3\")\nnone\n\
          [\"result.txt\", \"input.txt\", \"-5\", \"--not-a-flag\", \"-v\"]\n\
          [\"input.txt\", \"-5\", \"--not-a-flag\", \"-v\"]\n9\n"
+    );
+}
+
+/// What a library user's host owns: with the default configuration `os.interrupted()` installs
+/// nothing (the host's own handlers stay as they are) and gives a channel that never receives.
+#[cfg(unix)]
+#[test]
+fn an_embedded_program_that_asks_for_signals_gets_a_quiet_channel_and_the_host_keeps_its_own() {
+    fn handler_of(signal: i32) -> usize {
+        // SAFETY: only asks for the current action (a null new one); `old` is a plain struct.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(signal, std::ptr::null(), &mut old), 0);
+            old.sa_sigaction
+        }
+    }
+    let before = [handler_of(libc::SIGINT), handler_of(libc::SIGTERM)];
+    let (mut vm, out) = vm_with(StdConfig::default(), &[colibri::Cap::Os]);
+    run(
+        &mut vm,
+        "import os\nfn main() {\n    let signals = os.interrupted()\n    print(signals.try_recv())\n    print(task.select([signals], timeout: 0.05))\n}\n",
+    )
+    .unwrap();
+    assert_eq!(out.contents(), "none\nnone\n");
+    assert_eq!(
+        before,
+        [handler_of(libc::SIGINT), handler_of(libc::SIGTERM)]
     );
 }
 

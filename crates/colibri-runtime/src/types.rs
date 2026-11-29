@@ -38,6 +38,9 @@ pub enum TypeDesc {
     Bytes,
     List(Box<TypeDesc>),
     Option(Box<TypeDesc>),
+    /// `Channel[T]`: a queue between tasks and coroutines (a return type only: the host makes it
+    /// and hands it to the script, see [`crate::StrChannel`]).
+    Channel(Box<TypeDesc>),
     /// `Result[T]`, whose error is the built-in `Error`.
     Result(Box<TypeDesc>),
     /// Two to four elements.
@@ -86,6 +89,7 @@ impl fmt::Display for TypeDesc {
             TypeDesc::Bytes => f.write_str("Bytes"),
             TypeDesc::List(t) => write!(f, "List[{t}]"),
             TypeDesc::Option(t) => write!(f, "Option[{t}]"),
+            TypeDesc::Channel(t) => write!(f, "Channel[{t}]"),
             TypeDesc::Result(t) => write!(f, "Result[{t}]"),
             TypeDesc::Tuple(items) => write!(f, "({})", list(items)),
             TypeDesc::Map(k, v) => write!(f, "Map[{k}, {v}]"),
@@ -107,7 +111,10 @@ impl TypeDesc {
     /// The names of the type parameters this type mentions, each once.
     pub(crate) fn params(&self, out: &mut Vec<String>) {
         match self {
-            TypeDesc::List(t) | TypeDesc::Option(t) | TypeDesc::Result(t) => t.params(out),
+            TypeDesc::List(t)
+            | TypeDesc::Option(t)
+            | TypeDesc::Channel(t)
+            | TypeDesc::Result(t) => t.params(out),
             TypeDesc::Tuple(items) => items.iter().for_each(|t| t.params(out)),
             TypeDesc::Map(k, v) => {
                 k.params(out);
@@ -129,6 +136,7 @@ impl TypeDesc {
         match self {
             TypeDesc::List(t) => TypeDesc::List(Box::new(m(t))),
             TypeDesc::Option(t) => TypeDesc::Option(Box::new(m(t))),
+            TypeDesc::Channel(t) => TypeDesc::Channel(Box::new(m(t))),
             TypeDesc::Result(t) => TypeDesc::Result(Box::new(m(t))),
             TypeDesc::Tuple(items) => TypeDesc::Tuple(items.iter().map(m).collect()),
             TypeDesc::Map(k, v) => TypeDesc::Map(Box::new(m(k)), Box::new(m(v))),
@@ -144,7 +152,10 @@ impl TypeDesc {
     /// The names of the structs, enums and host classes this type mentions.
     pub(crate) fn mentions<'a>(&'a self, out: &mut Vec<&'a str>) {
         match self {
-            TypeDesc::List(t) | TypeDesc::Option(t) | TypeDesc::Result(t) => t.mentions(out),
+            TypeDesc::List(t)
+            | TypeDesc::Option(t)
+            | TypeDesc::Channel(t)
+            | TypeDesc::Result(t) => t.mentions(out),
             TypeDesc::Tuple(items) => items.iter().for_each(|t| t.mentions(out)),
             TypeDesc::Map(k, v) => {
                 k.mentions(out);
@@ -182,6 +193,10 @@ impl TypeDesc {
             Ty::Bytes => TypeDesc::Bytes,
             Ty::List(t) => TypeDesc::List(Box::new(of(t)?)),
             Ty::Option(t) => TypeDesc::Option(Box::new(of(t)?)),
+            Ty::Adt(colibri_check::types::CHANNEL_TYPE, args) => match args.as_slice() {
+                [t] => TypeDesc::Channel(Box::new(of(t)?)),
+                _ => return None,
+            },
             Ty::Tuple(items) => TypeDesc::Tuple(items.iter().map(of).collect::<Option<Vec<_>>>()?),
             Ty::Map(k, v) => TypeDesc::Map(Box::new(of(k)?), Box::new(of(v)?)),
             Ty::Fn(params, ret) => TypeDesc::Fn(
@@ -766,6 +781,7 @@ impl TypeRegistry {
         match t {
             TypeDesc::List(i) => TypeDesc::List(Box::new(q(i))),
             TypeDesc::Option(i) => TypeDesc::Option(Box::new(q(i))),
+            TypeDesc::Channel(i) => TypeDesc::Channel(Box::new(q(i))),
             TypeDesc::Result(i) => TypeDesc::Result(Box::new(q(i))),
             TypeDesc::Tuple(items) => TypeDesc::Tuple(items.iter().map(q).collect()),
             TypeDesc::Map(k, v) => TypeDesc::Map(Box::new(q(k)), Box::new(q(v))),

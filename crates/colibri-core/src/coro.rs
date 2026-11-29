@@ -309,7 +309,7 @@ pub trait Sched: Engine {
             }
             let s = &mut self.core_mut().sched;
             let now = s.clock_now();
-            let mut delay = match (s.next_wake(0.001), deadline) {
+            let mut delay = match (s.next_wake_with(0.001, true), deadline) {
                 (Some(d), _) => d,
                 (None, Some(_)) => f64::INFINITY,
                 (None, None) => return Drive::Stuck,

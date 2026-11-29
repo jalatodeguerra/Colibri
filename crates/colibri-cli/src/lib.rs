@@ -87,6 +87,9 @@ pub fn build_vm_with_assets(
     let config = colibri_std::StdConfig {
         args,
         assets: assets.as_ref().map(|make| make()),
+        // The command line tool is the program's process: `os.interrupted()` may take the
+        // process's Ctrl-C and `SIGTERM`. (A library user's `Vm` leaves them to the host.)
+        signals: colibri_std::SignalMode::Process,
         ..colibri_std::StdConfig::default()
     };
     let mut worker = colibri_std::WorkerStd::from_config(&config);

@@ -808,6 +808,85 @@ args!(A, B, C, D, E, F);
 args!(A, B, C, D, E, F, G);
 args!(A, B, C, D, E, F, G, H);
 
+/// A `Channel[str]` that the host feeds, from any thread: the way a host tells a script about an
+/// event that happens outside the program (a signal of the operating system). The script holds
+/// the receiving end like any channel (`recv`, `try_recv`, `task.select`, `for x in ch`).
+///
+/// The script can send into it as well (it is a `Channel[str]`); the host side is only this
+/// type and its [`WeakStrChannel`].
+///
+/// The channel has room for a fixed number of values; [`WeakStrChannel::try_send`] drops what
+/// does not fit, so a host thread never waits for the script. A coroutine that only waits for
+/// such a channel does not keep the program alive: when everything else is done, the program ends
+/// and the coroutine is cancelled (its `defer`s run), as for a coroutine that waits for a `Signal`.
+#[derive(Clone)]
+pub struct StrChannel(std::sync::Arc<colibri_core::chan::ChanInner>);
+
+/// What a [`StrChannel`] does not keep alive: the sending end a host keeps for as long as the
+/// script holds the channel (and no longer).
+#[derive(Clone)]
+pub struct WeakStrChannel(std::sync::Weak<colibri_core::chan::ChanInner>);
+
+/// What [`WeakStrChannel::try_send`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendOutcome {
+    /// The text is in the channel, or went straight to a waiting receiver.
+    Sent,
+    /// The channel is full: the text was dropped.
+    Full,
+    /// Nothing holds the channel any more (or it was closed): drop this sender.
+    Gone,
+}
+
+impl StrChannel {
+    /// A channel that holds up to `capacity` strings (at least 1).
+    pub fn new(capacity: usize) -> StrChannel {
+        StrChannel(colibri_core::chan::ChanInner::new_background(Some(
+            capacity.max(1),
+        )))
+    }
+
+    /// A sender that does not keep the channel alive.
+    pub fn downgrade(&self) -> WeakStrChannel {
+        WeakStrChannel(std::sync::Arc::downgrade(&self.0))
+    }
+}
+
+impl WeakStrChannel {
+    /// Whether something still holds the channel.
+    pub fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    /// How many strings wait in the channel for the script to take them (a value handed straight
+    /// to a script that waits is not counted: the script has it). 0 once the channel is gone.
+    pub fn queued(&self) -> usize {
+        self.0.upgrade().map_or(0, |inner| inner.counts().0)
+    }
+
+    /// Sends `text` if that needs no waiting.
+    pub fn try_send(&self, text: &str) -> SendOutcome {
+        use colibri_core::chan::TrySent;
+        let Some(inner) = self.0.upgrade() else {
+            return SendOutcome::Gone;
+        };
+        match inner.try_send(colibri_core::portable::Portable::Str(text.into())) {
+            TrySent::Done => SendOutcome::Sent,
+            TrySent::Full => SendOutcome::Full,
+            TrySent::Closed => SendOutcome::Gone,
+        }
+    }
+}
+
+impl IntoColibri for StrChannel {
+    fn ty(_: &mut TypeRegistry) -> TypeDesc {
+        TypeDesc::Channel(Box::new(TypeDesc::Str))
+    }
+    fn into_colibri(self, cx: &mut Cx<'_>) -> Value {
+        Value(cx.eng.core_mut().channel_handle(self.0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

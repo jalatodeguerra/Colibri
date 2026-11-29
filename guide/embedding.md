@@ -545,6 +545,14 @@ call it, or calls `install_with` and a `StdConfig` that decides what the clock, 
 the environment and the random seed look like to scripts (which makes a test hermetic). The
 built-in types, `List`, `Map`, `str` and the rest, need no installation.
 
+The process's signals stay with the host. A script's `os.interrupted()` (a channel of Ctrl-C and
+`SIGTERM`, see [the tools](tools.md#stopping-a-program-ctrl-c-and-sigterm)) installs no handler
+unless the config says `signals: colibri_std::SignalMode::Process`, which is what the `colibri`
+tool sets for `colibri run`. With the default, `SignalMode::Host`, the script gets a channel that
+never receives anything and your own handlers are left as they are; a host that wants to tell a
+script to stop does it with a function or a channel of its own. The handler is process-wide, so
+`Process` is for a program whose process is the Colibri program.
+
 ```rust
 use colibri_runtime as colibri;
 
