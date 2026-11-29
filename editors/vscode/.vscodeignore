@@ -1,0 +1,8 @@
+# Only the bundle (dist/extension.js), the manifest, the grammar and the docs go in the .vsix.
+**
+!dist/extension.js
+!package.json
+!language-configuration.json
+!syntaxes/**
+!README.md
+!LICENSE

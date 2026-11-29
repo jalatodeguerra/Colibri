@@ -7,21 +7,31 @@ format document, hover (types and signatures) and go to definition. It also cont
 
 ## Install
 
-The extension needs the `colibri` executable on your `PATH` (or set `colibri.server.path`):
-`cargo install --path crates/colibri-cli` from the repo root.
+The extension needs the `colibri` executable on your `PATH` (or set `colibri.server.path`); see
+[guide/install.md](../../guide/install.md).
 
-The client uses `vscode-languageclient`, so install its dependency once:
+Each [release](https://github.com/jalatodeguerra/Colibri/releases) has the extension as
+`colibri-vscode-VERSION.vsix`. Install it with
+
+```sh
+code --install-extension colibri-vscode-0.1.0.vsix
+```
+
+or in VS Code: Extensions view, the `...` menu, "Install from VSIX...". The .vsix of every CI run
+on `main` is also kept as the `colibri-vscode` artifact of its workflow run.
+
+To build the .vsix yourself (needs Node.js 18 or later):
 
 ```sh
 cd editors/vscode
-npm install
+npm ci
+npm run package    # writes colibri.vsix
+code --install-extension colibri.vsix
 ```
 
-Then symlink or copy this folder to `~/.vscode/extensions/colibri` (on Windows
-`%USERPROFILE%\.vscode\extensions\colibri`) and reload VS Code. Or run
-`code --extensionDevelopmentPath=editors/vscode` from the repo root to try it without installing.
-Without `npm install` the extension fails to activate (highlighting needs no code, but VS Code
-loads `extension.js` for the language server).
+To work on the extension, run `npm ci && npm run bundle` once and then
+`code --extensionDevelopmentPath=editors/vscode` from the repo root; run `npm run bundle` again
+after changing `extension.js`.
 
 ## Debugging
 
@@ -41,10 +51,16 @@ snippets "Colibri: Launch ..." write one):
 Attributes: `program` (a script or a package folder; required), `args`, `cwd`, `features`
 (fixed by the first launch of a session), `stopOnEntry`, `noDebug` (what "Run Without
 Debugging" sets) and `watch` (reload the program when its files change while its coroutines run;
-breakpoints stay where they were set). The debugger needs only the `colibri` executable, not
-`npm install`. See `guide/debugging.md` for what it can and cannot do.
+breakpoints stay where they were set). See [guide/debugging.md](../../guide/debugging.md) for
+what it can and cannot do.
 
-`node editors/vscode/check-package.mjs` checks the manifest (CI runs it).
+## Tests
+
+`node editors/vscode/check-package.mjs` checks the manifest. `node test/run.mjs` (after
+`npm run package`; under `xvfb-run -a` on Linux) installs `colibri.vsix` into a fresh VS Code,
+which it downloads, opens a file and checks the diagnostics and formatting that come from
+`colibri lsp`. Name the `colibri` to use with `COLIBRI=path/to/colibri` if it is not on `PATH`. CI
+runs both on Linux, macOS and Windows.
 
 ## Settings
 
@@ -56,5 +72,6 @@ breakpoints stay where they were set). The debugger needs only the `colibri` exe
 
 ## Other editors
 
-`colibri lsp` speaks plain LSP over stdio; point any client at it. Pass the interface files as
+A Zed extension is in [`editors/zed`](../zed/README.md). `colibri lsp` speaks plain LSP over
+stdio; point any other client at it. Pass the interface files as
 `initializationOptions`: `{"interfaces": ["engine.cbi"]}`.

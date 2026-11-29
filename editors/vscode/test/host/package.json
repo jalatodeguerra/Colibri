@@ -1,0 +1,9 @@
+{
+  "name": "colibri-test-host",
+  "version": "0.0.0",
+  "private": true,
+  "publisher": "colibri-lang",
+  "engines": {
+    "vscode": "^1.80.0"
+  }
+}
