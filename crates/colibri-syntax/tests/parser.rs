@@ -1668,3 +1668,35 @@ fn a_misplaced_mut_hints_at_where_it_goes() {
         );
     }
 }
+
+#[test]
+fn a_closure_body_of_statements_after_an_arrow_is_one_error_and_still_parses() {
+    for src in [
+        "let f = fn(x) => {\n  let y = x\n  return y\n}",
+        "let f = fn(x) => {\n  g(x)\n  h(x)\n}",
+        "let f = fn(x) => { x }",
+    ] {
+        let d = one_error(src);
+        assert!(d.message.contains("`=>`"), "{}", d.message);
+        assert!(d.hint.as_deref().unwrap().contains("fn(x) { ... }"));
+        assert_eq!(pointed_at(src, &d), "{");
+    }
+}
+
+#[test]
+fn a_map_after_a_closure_arrow_is_still_a_map() {
+    check(&[
+        (
+            "let f = fn(x) => {\"a\": x}",
+            "(let f (closure (params x) (=> (map ((str \"a\") x)))))",
+        ),
+        (
+            "let f = fn(x) => {\n  \"a\": g(x, [1]),\n  \"b\": 2\n}",
+            "(let f (closure (params x) (=> (map ((str \"a\") (call g x (list (int 1)))) ((str \"b\") (int 2))))))",
+        ),
+        (
+            "let f = fn() => {:}",
+            "(let f (closure (params) (=> (map))))",
+        ),
+    ]);
+}

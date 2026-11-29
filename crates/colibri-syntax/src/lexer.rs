@@ -546,6 +546,8 @@ impl<'a> Lexer<'a> {
     fn scan_body(&mut self, start: usize, multi: bool) -> Vec<Seg> {
         let mut segs = Vec::new();
         let mut text_start = self.pos;
+        // Whether this string has reported an error already; only the first is shown.
+        let mut reported = false;
         loop {
             let here = self.pos;
             let Some(c) = self.peek() else {
@@ -576,21 +578,49 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                     let expr_start = self.pos;
                     let Some(end) = self.scan_hole(multi) else {
-                        self.error(
-                            Diagnostic::error(
-                                "unterminated interpolation",
-                                self.span(here, here + 1),
-                            )
-                            .with_hint("close the hole with `}`, or write `{{` for a literal `{`"),
-                        );
+                        if !reported {
+                            self.error(
+                                Diagnostic::error(
+                                    "unterminated interpolation",
+                                    self.span(here, here + 1),
+                                )
+                                .with_hint(
+                                    "close the hole with `}`, or write `{{` for a literal `{`",
+                                ),
+                            );
+                        }
+                        // One error per string: skip to the closing quote so the
+                        // rest of the line lexes as it was meant to.
+                        self.pos = expr_start;
+                        self.skip_to_string_end(multi);
                         return segs;
                     };
                     let expr = self.span(expr_start, end.expr_end);
-                    if self.src[expr_start..end.expr_end].trim().is_empty() {
-                        self.error(
-                            Diagnostic::error("empty interpolation", self.span(here, self.pos))
-                                .with_hint("put an expression inside `{}`, or write `{{}}` for literal braces"),
-                        );
+                    // A format spec never spans lines, and an expression has no `;`: this is
+                    // CSS, JSON or other text with braces in it.
+                    let looks_like_text = self.src[expr_start..end.expr_end].contains(';')
+                        || end
+                            .spec
+                            .is_some_and(|(a, b)| self.src[a..b].contains(['\n', ';']));
+                    if looks_like_text {
+                        if !reported {
+                            reported = true;
+                            self.error(
+                                Diagnostic::error(
+                                    "`{` starts an interpolation here, but its text is not an expression",
+                                    self.span(here, here + 1),
+                                )
+                                .with_hint("write `{{` for a literal `{` (and `}}` for `}`), or use `r#\"...\"#` for text with many braces, such as CSS or JSON"),
+                            );
+                        }
+                    } else if self.src[expr_start..end.expr_end].trim().is_empty() {
+                        if !reported {
+                            reported = true;
+                            self.error(
+                                Diagnostic::error("empty interpolation", self.span(here, self.pos))
+                                    .with_hint("put an expression inside `{}`, or write `{{}}` for literal braces"),
+                            );
+                        }
                     } else {
                         let spec = end
                             .spec
@@ -603,12 +633,36 @@ impl<'a> Lexer<'a> {
                 '}' if self.rest().starts_with("}}") => self.pos += 2,
                 '}' => {
                     self.pos += 1;
-                    self.error(
-                        Diagnostic::error("unmatched `}` in string", self.span(here, self.pos))
-                            .with_hint("write `}}` for a literal `}`"),
-                    );
+                    if !reported {
+                        reported = true;
+                        self.error(
+                            Diagnostic::error("unmatched `}` in string", self.span(here, self.pos))
+                                .with_hint("write `}}` for a literal `}`"),
+                        );
+                    }
                 }
                 _ => self.pos += c.len_utf8(),
+            }
+        }
+    }
+
+    /// After an error inside a string: moves `pos` past the closing quote (or to the end
+    /// of the line, for a `"` string that is not closed), without reporting anything.
+    fn skip_to_string_end(&mut self, multi: bool) {
+        loop {
+            match self.peek() {
+                None => return,
+                Some('\\') => self.skip_escape(),
+                Some('"') if !multi => {
+                    self.pos += 1;
+                    return;
+                }
+                Some('"') if self.rest().starts_with("\"\"\"") => {
+                    self.pos += 3;
+                    return;
+                }
+                Some('\n') if !multi => return,
+                Some(c) => self.pos += c.len_utf8(),
             }
         }
     }

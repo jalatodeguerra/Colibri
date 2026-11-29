@@ -1,0 +1,11 @@
+fn run() -> int {
+    return 1
+}
+
+fn each(f: fn(int)) {
+    f(1)
+}
+
+fn main() {
+    each(fn(x) => run()) // error: expected `()`, found `int` // help: this callback returns nothing, and `fn(..) => value` gives a value; write the closure with a block that discards it
+}

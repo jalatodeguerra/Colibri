@@ -701,6 +701,36 @@ impl FnCtx<'_, '_> {
         )
     }
 
+    /// For a call with too many arguments to `m.f` where `m` also has `f_with`: the help that
+    /// names it and its parameters (`log.debug(msg, fields)` wants `log.debug_with`).
+    fn with_variant_hint(
+        &self,
+        f: FnId,
+        name: &str,
+        params: usize,
+        args: &[ast::Arg],
+    ) -> Option<String> {
+        let info = &self.ck.fns[f.0 as usize];
+        if info.self_ty.is_some() || args.iter().filter(|a| a.name.is_none()).count() <= params {
+            return None;
+        }
+        let module = &self.ck.mods[info.module.0 as usize];
+        let with = format!("{name}_with");
+        let ValueRef::Fn(g) = module.exports.values.get(&with)?.target else {
+            return None;
+        };
+        let listed: Vec<&str> = self.ck.fns[g.0 as usize]
+            .params
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        let short = module.name.rsplit('.').next().unwrap_or(&module.name);
+        Some(format!(
+            "`{short}.{name}` takes no more than {params}; `{short}.{with}({})` takes the rest",
+            listed.join(", ")
+        ))
+    }
+
     pub(crate) fn check_fn_call(&mut self, f: FnId, args: &[ast::Arg], span: Span) -> Expr {
         self.check_fn_call_with(f, None, None, args, span)
     }
@@ -766,9 +796,24 @@ impl FnCtx<'_, '_> {
         }
         let params: Vec<ParamInfo<'_>> = params.into_iter().map(|p| subst_param(p, &map)).collect();
         let ret = ret.subst(&map);
-        let Some(bound) = self.bind_args(&name, &params, args, span, 0) else {
+        self.too_many_hint = self.with_variant_hint(f, &name, params.len(), args);
+        let bound = self.bind_args(&name, &params, args, span, 0);
+        self.too_many_hint = None;
+        let Some(bound) = bound else {
             return self.error_expr_typed(span, ret);
         };
+        for (param, arg) in params.iter().zip(&bound) {
+            if param.mutable
+                && let hir::ExprKind::Read(place) = &arg.expr.kind
+                && let hir::Anchor::Local(l) = place.anchor
+                && place.path.is_empty()
+                && !self.is_class_ty(&place.ty)
+                && matches!(self.infer.shallow(&place.ty), Ty::Adt(..))
+            {
+                self.passed_to_mut_param
+                    .insert((self.frame_id, l), (name.clone(), arg.expr.span));
+            }
+        }
         let callee = match host {
             Some(host) => Callee::Host(host.id),
             None => Callee::Fn(f),
@@ -1052,17 +1097,19 @@ impl FnCtx<'_, '_> {
                     } else {
                         if !too_many_reported {
                             let plural = if params.len() == 1 { "" } else { "s" };
-                            self.ck.report(
-                                Diagnostic::error(
-                                    format!(
-                                        "too many arguments: `{fname}` takes {} argument{plural}, found {}",
-                                        params.len(),
-                                        args.iter().filter(|a| a.name.is_none()).count()
-                                    ),
-                                    arg.value.span,
-                                )
-                                .with_label(span, format!("in this call to `{fname}`")),
-                            );
+                            let mut diag = Diagnostic::error(
+                                format!(
+                                    "too many arguments: `{fname}` takes {} argument{plural}, found {}",
+                                    params.len(),
+                                    args.iter().filter(|a| a.name.is_none()).count()
+                                ),
+                                arg.value.span,
+                            )
+                            .with_label(span, format!("in this call to `{fname}`"));
+                            if let Some(hint) = self.too_many_hint.take() {
+                                diag = diag.with_hint(hint);
+                            }
+                            self.ck.report(diag);
                             too_many_reported = true;
                         }
                         ok = false;

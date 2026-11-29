@@ -257,9 +257,13 @@ impl FnCtx<'_, '_> {
         match body {
             FnBody::Expr(e) => {
                 let outer = self.arrow_body.replace(e.span);
+                let outer_closure = self.closure_arrow.replace(e.span);
                 let value = self.check_expr(e, Some(ret));
                 self.arrow_body = outer;
+                self.closure_arrow = outer_closure;
+                self.closure_arrow = Some(e.span);
                 self.expect(&value, ret, None);
+                self.closure_arrow = outer_closure;
                 let locals = self.pop_scope();
                 Block {
                     locals,

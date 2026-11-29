@@ -178,6 +178,9 @@ pub(crate) struct Checker<'a> {
     pub package_names: Vec<String>,
     /// Imported module names of the current scope.
     pub mod_aliases: HashMap<String, ModId>,
+    /// Modules that a module imports only by name (`import model.{Page}`): the module name as
+    /// the import's last segment, per importing module, and the import path as written.
+    pub names_only_modules: HashMap<(ModId, String), String>,
     /// Where imported names came from (current scope), for clash messages.
     pub origins: HashMap<String, String>,
     /// What the host provides and which capabilities it granted.
@@ -473,6 +476,7 @@ impl<'a> Checker<'a> {
             source_base,
             package_names: packages.iter().map(|p| p.name.clone()).collect(),
             mod_aliases: HashMap::new(),
+            names_only_modules: HashMap::new(),
             origins: HashMap::new(),
             alias_infos: Vec::new(),
             infinite_checked: 0,
@@ -1489,6 +1493,10 @@ impl<'a> Checker<'a> {
             return;
         }
         let mut diag = Diagnostic::error(format!("unknown type `{name}`"), span);
+        if let Some(hint) = self.names_only_hint(name.split('.').next().unwrap_or(name)) {
+            self.report(diag.with_hint(hint));
+            return;
+        }
         if let Some(hint) = self.excluded_hint(self.cur_mod, name) {
             self.report(diag.with_hint(hint));
             return;
