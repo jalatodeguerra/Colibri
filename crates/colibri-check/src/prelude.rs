@@ -78,6 +78,9 @@ class Task[T] {}
 class Channel[T] {}
 class Shared[T] {}
 class Mutex[T] {}
+// These are classes on purpose: `fn next(self)` of a class shares its fields (a class method
+// cannot take `mut self`), so `left` counts down in the one object a `for` and every copy of the
+// handle see. As structs, `next` could not change them and the adapters would silently stall.
 class __IterMap[T, U] {
     src: Iter[T]
     f: fn(T) -> U

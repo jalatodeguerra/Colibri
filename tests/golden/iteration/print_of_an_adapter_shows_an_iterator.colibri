@@ -1,0 +1,12 @@
+fn main() {
+    let m = [1, 2].iter().map(fn(x) => x)
+    print(m)
+    print("{m}")
+    print([1, 2].iter().filter(fn(x) => true).take(1))
+    let pair = (m, 1)
+    print(pair)
+}
+// expect: <iterator>
+// expect: <iterator>
+// expect: <iterator>
+// expect: (<iterator>, 1)

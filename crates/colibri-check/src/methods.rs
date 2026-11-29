@@ -782,6 +782,7 @@ impl FnCtx<'_, '_> {
             && args.is_empty()
             && (path.len() == 1 || self.ck.mod_aliases.contains_key(&path[0].name))
             && self.ck.scoped_param(&path[0].name).is_none()
+            && (!path[0].name.starts_with("__") || crate::prelude::in_prelude(path[0].span))
             && let Some(&id) = self.ck.type_ids.get(
                 &path
                     .iter()
