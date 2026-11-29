@@ -635,6 +635,29 @@ fn a_library_package_with_a_binding_checks_against_its_interface() {
 }
 
 #[test]
+fn run_and_watch_refuse_a_library_before_a_runner_is_built() {
+    let pkg = library("lib-run", REGISTRY);
+    for args in [&["run"][..], &["run", "--watch"][..]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_colibri"))
+            .args(args)
+            .arg(pkg.0.to_str().unwrap())
+            .env("PATH", "")
+            .env("COLIBRI_HOME", pkg.0.join("home"))
+            .env_remove("CARGO")
+            .env_remove("COLIBRI_PROJECT_RUNNER")
+            .output()
+            .expect("the colibri binary runs");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("a library package has no main.colibri to run"),
+            "{args:?}: {stderr}"
+        );
+        assert!(!stderr.contains("cargo"), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
 fn bindings_and_test_reach_cargo_for_a_library_package() {
     let pkg = library("lib-cargo", REGISTRY);
     let out = bindings_without_cargo(&pkg, None);

@@ -1413,6 +1413,19 @@ fn bad_dir(dir: &str, span: Span) -> Option<Diagnostic> {
     if dir.chars().any(char::is_control) {
         return wrong("`dir` has a control character in it".to_string());
     }
+    // Names that are not the same folder on every system: `a:b` is a stream on Windows, and it
+    // drops a `.` or a space at the end of a name (`x.` is `x`).
+    if dir.contains(':') {
+        return wrong(format!("`dir` is `{dir}`: a folder name cannot have a `:`"));
+    }
+    if let Some(piece) = dir
+        .split('/')
+        .find(|p| !matches!(*p, "" | "." | "..") && p.ends_with(['.', ' ']))
+    {
+        return wrong(format!(
+            "`dir` is `{dir}`: the folder name `{piece}` ends in a `.` or a space, which Windows drops"
+        ));
+    }
     None
 }
 
@@ -1601,6 +1614,12 @@ mod tests {
         said("a\\\\b", "not `\\`");
         said("", "empty");
         said(".", "empty");
+        said("a/b:stream", "cannot have a `:`");
+        said("a/b./c", "ends in a `.` or a space");
+        said("a/b /c", "ends in a `.` or a space");
+        said("a/b.", "ends in a `.` or a space");
+        let g = git_dep("foo = { git = \"/srv/m\", dir = \"a/.b/c.d/e f\" }");
+        assert_eq!(g.dir.as_deref(), Some("a/.b/c.d/e f"));
         let e = dep_errs("foo = { git = \"/srv/m\", dir = true }");
         assert!(e[0].contains("`dir` must be a string"), "{e:?}");
         let e = dep_errs("foo = { path = \"../foo\", dir = \"x\" }");

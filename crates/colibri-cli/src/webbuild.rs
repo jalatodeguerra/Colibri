@@ -168,7 +168,7 @@ fn refuse_rust_bindings(path: &Path, deps: DepFlags) -> Result<(), ExitCode> {
 
 fn try_build(options: &Options<'_>) -> Result<(), ExitCode> {
     let path = options.path;
-    crate::buildcmd::refuse_library(path)?;
+    crate::buildcmd::refuse_library(path, "build")?;
     refuse_rust_bindings(path, options.deps)?;
     // Before anything is checked: a build that cannot finish says so first.
     let wasm = runner_wasm(options.runner).map_err(fail)?;

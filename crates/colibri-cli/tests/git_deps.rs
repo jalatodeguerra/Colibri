@@ -3261,7 +3261,7 @@ fn a_package_in_a_folder_of_a_repository_is_locked_updated_and_used() {
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert_eq!(sb.lock(&app), lock);
     // A new commit is picked up by `colibri update`, not before.
-    let (files, _) = (monorepo_files("two"), ());
+    let files = monorepo_files("two");
     let c2 = repo.commit(&files, "two");
     let out = sb.run(&app);
     assert_eq!(out.stdout, "greet one\nwave one shared\n", "{}", out.stderr);
@@ -3285,6 +3285,42 @@ fn monorepo_files(v: &str) -> Vec<(String, String)> {
             format!("import shared\n\npub fn version() -> str => \"wave {v} \" + shared.tag()\n"),
         ),
     ]
+}
+
+#[test]
+fn changing_only_the_folder_keeps_the_locked_commit_of_a_branch() {
+    let sb = Sandbox::new("subdir_keeps_commit");
+    let (repo, c1) = monorepo(&sb, "one");
+    let url = repo.url();
+    let app = sb.app(
+        "app",
+        &format!("greet = {{ git = \"{url}\", branch = \"main\", dir = \"packages/greet\" }}"),
+        &["greet"],
+    );
+    assert_eq!(sb.run(&app).code, 0);
+    // The branch moves on, and the manifest then names another folder of the repository.
+    let c2 = repo.commit(&monorepo_files("two"), "two");
+    assert_ne!(c1, c2);
+    let manifest = fs::read_to_string(app.join("colibri.toml")).unwrap();
+    let edited = manifest.replace("packages/greet", "packages/wave");
+    assert_ne!(manifest, edited);
+    fs::write(app.join("colibri.toml"), &edited).unwrap();
+    // `--locked` refuses: the lock would change.
+    let before = sb.lock(&app);
+    let out = sb.colibri(&["check", "--locked", app.to_str().unwrap()]);
+    assert_eq!(out.code, 1, "{}", out.stderr);
+    assert!(
+        out.stderr.contains("`--locked` was given"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(sb.lock(&app), before);
+    // Without it only the folder changes: the commit stays until `colibri update`.
+    sb.colibri(&["check", app.to_str().unwrap()]);
+    let lock = sb.lock(&app);
+    assert!(lock.contains("dir = \"packages/wave\""), "{lock}");
+    assert!(lock.contains(&format!("commit = \"{c1}\"")), "{lock}");
+    assert!(!lock.contains(&c2), "{lock}");
 }
 
 #[test]

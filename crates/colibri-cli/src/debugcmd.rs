@@ -250,6 +250,9 @@ fn runner_for(launch: &serde_json::Value, out: &Output) -> Result<Option<PathBuf
     if let Some(cwd) = args["cwd"].as_str().filter(|c| !c.is_empty()) {
         program = Path::new(cwd).join(program);
     }
+    if let Some(message) = crate::buildcmd::library_refusal(&program, "run") {
+        return Err(message);
+    }
     let folder = delegate::package_folder(&program);
     let given = args["runner"].as_str().filter(|r| !r.is_empty());
     let wants = delegate::manifest_wants_bindings(&folder.join(colibri_runtime::MANIFEST_FILE));

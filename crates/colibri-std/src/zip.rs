@@ -416,9 +416,10 @@ fn is_device_name(part: &str) -> bool {
     matches!(
         stem.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || (stem.len() == 4
-        && (stem.starts_with("COM") || stem.starts_with("LPT"))
-        && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+    ) || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.chars().count() == 4
+        // Windows 11 also reserves COM and LPT with the superscript digits 1 to 3.
+        && stem.chars().nth(3).is_some_and(|c| matches!(c, '1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}')))
 }
 
 /// The parts of an entry name, checked. Every part must be one plain name on every system: not
@@ -947,10 +948,14 @@ mod tests {
             "nul .txt",
             "a/con .tar.gz",
             "AUX  ",
+            "a/COM\u{b9}",
+            "LPT\u{b2}.txt",
+            "com\u{b3} ",
         ] {
             assert!(parts(bad).is_err(), "{bad:?}");
         }
         assert!(parts("COM0").is_ok() && parts("console").is_ok());
+        assert!(parts("COM\u{2074}").is_ok() && parts("COM\u{b9}x").is_ok());
         assert!(parts("conin").is_ok() && parts("a nul.txt").is_ok() && parts("nul2 .txt").is_ok());
         assert!(pack(&[member("../x", b"1")]).is_err());
         assert!(pack(&[member("d/", b"data")]).is_err());

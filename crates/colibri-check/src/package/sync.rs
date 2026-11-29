@@ -400,11 +400,13 @@ impl Sync<'_> {
             if prev.url != source.url || prev.dir != source.dir || prev.commit != commit {
                 let first = self.asked.get(name).cloned().unwrap_or_default();
                 return Err(format!(
-                    "two different versions of the package `{name}` are needed: `{first}` asks for `{}` at {} ({}), and `{dependent}` asks for `{}` at {} ({})",
+                    "two different versions of the package `{name}` are needed: `{first}` asks for `{}`{} at {} ({}), and `{dependent}` asks for `{}`{} at {} ({})",
                     git::redact_url(&prev.url),
+                    in_dir(prev.dir.as_deref()),
                     short(&prev.commit),
                     prev.spec.describe(),
                     git::redact_url(&source.url),
+                    in_dir(source.dir.as_deref()),
                     short(&commit),
                     source.spec.describe()
                 ));
@@ -418,7 +420,17 @@ impl Sync<'_> {
             .old
             .entries
             .get(name)
-            .filter(|e| e.matches(source) && !wants_update)
+            .filter(|e| {
+                // A change of `dir` alone is not a reason to look for a newer commit: the
+                // repository, the spec and the commit still fit, so the lock keeps the commit
+                // (`--locked` still refuses, as the lock would change).
+                !wants_update
+                    && (e.matches(source)
+                        || (!self.options.locked
+                            && e.url == source.url
+                            && e.asks(&source.spec)
+                            && e.commit_fits(&source.spec)))
+            })
             .cloned();
         if kept.is_none()
             && !wants_update
@@ -541,6 +553,11 @@ fn manifest_errors(dir: &Path, text: &str, errors: &[colibri_syntax::Diagnostic]
 /// The first digits of a commit hash, as people write them.
 fn short(commit: &str) -> &str {
     &commit[..commit.len().min(10)]
+}
+
+/// ` (folder `x`)` for a package in a folder of its repository, else nothing.
+pub(super) fn in_dir(dir: Option<&str>) -> String {
+    dir.map(|d| format!(" (folder `{d}`)")).unwrap_or_default()
 }
 
 /// The folder of a git dependency's package: the checkout, or its folder `dir` (see
