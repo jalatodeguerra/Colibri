@@ -224,8 +224,18 @@ fn take_from_terminal() -> bool {
 /// (`si_pid` 0, `si_code` of the kernel) and reaches the runner by itself.
 #[cfg(unix)]
 fn sent_by_a_process(code: i32, pid: i32) -> bool {
-    (code == libc::SI_USER || code == libc::SI_QUEUE) && pid != 0
+    (code == SI_USER || code == SI_QUEUE) && pid != 0
 }
+
+// `libc` exports these only on Linux-like targets; the BSDs and macOS share their values.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const SI_USER: i32 = libc::SI_USER;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const SI_QUEUE: i32 = libc::SI_QUEUE;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+const SI_USER: i32 = 0x10001;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+const SI_QUEUE: i32 = 0x10002;
 
 #[cfg(unix)]
 fn take_interrupt() -> Option<i32> {
@@ -564,10 +574,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn only_a_signal_sent_by_a_process_is_passed_on() {
-        assert!(sent_by_a_process(libc::SI_USER, 4242));
-        assert!(sent_by_a_process(libc::SI_QUEUE, 4242));
+        assert!(sent_by_a_process(SI_USER, 4242));
+        assert!(sent_by_a_process(SI_QUEUE, 4242));
         // no sender: the kernel (the terminal's Ctrl-C), or a signal of the system
-        assert!(!sent_by_a_process(libc::SI_USER, 0));
+        assert!(!sent_by_a_process(SI_USER, 0));
         #[cfg(any(target_os = "linux", target_os = "android"))]
         assert!(!sent_by_a_process(libc::SI_KERNEL, 0));
     }
