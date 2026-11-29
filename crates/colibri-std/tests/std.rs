@@ -657,7 +657,7 @@ fn args_check_refuses_an_unknown_option_and_names_a_close_one() {
             &["--staus", "5xx"],
             "true: unknown option `--staus` (did you mean `--status`?)\n",
         ),
-        (&["-qz"], "true: unknown option `-z`\n"),
+        (&["-qz"], "true: unknown option `-z` in `-qz`\n"),
         (
             &["file", "--verbosity=3"],
             "true: unknown option `--verbosity`\n",

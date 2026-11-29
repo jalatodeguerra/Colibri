@@ -214,7 +214,7 @@ The number of days in the month, 1 to 12, of the year.
 fn format(dt: DateTime, pattern: str) -> str
 ```
 
-Writes the time as the pattern says. A specifier is `%` and a letter: `%Y` year, `%y` two-digit year, `%m` month, `%d` day, `%e` day padded with a space, `%-d`, `%-m`, `%-H` and `%-I` the day, month, hour and hour of 12 without padding (`5`, not `05`), `%j` day of the year, `%H` hour, `%I` hour of 12, `%M` minute, `%S` second, `%f` nanoseconds (9 digits), `%L` milliseconds, `%p` AM or PM, `%B` and `%b` month name, `%A` and `%a` day name, `%u` weekday number, `%z` offset as `+0530`, `%:z` as `+05:30`, `%Z` `UTC` or the offset, `%s` Unix seconds, `%F` as `%Y-%m-%d`, `%T` as `%H:%M:%S`, and `%%`. An unknown specifier is a panic.
+Writes the time as the pattern says. A specifier is `%` and a letter: `%Y` year, `%y` two-digit year, `%m` month, `%d` day, `%e` day padded with a space, `%-d`, `%-m`, `%-H` and `%-I` the day, month, hour and hour of 12 without padding (`5`, not `05`; `parse` refuses one that is followed by a digit or a numeric specifier, as in `%-d%-m`), `%j` day of the year, `%H` hour, `%I` hour of 12, `%M` minute, `%S` second, `%f` nanoseconds (9 digits), `%L` milliseconds, `%p` AM or PM, `%B` and `%b` month name, `%A` and `%a` day name, `%u` weekday number, `%z` offset as `+0530`, `%:z` as `+05:30`, `%Z` `UTC` or the offset, `%s` Unix seconds, `%F` as `%Y-%m-%d`, `%T` as `%H:%M:%S`, and `%%`. An unknown specifier is a panic.
 
 ### `parse`
 
@@ -222,7 +222,7 @@ Writes the time as the pattern says. A specifier is `%` and a letter: `%Y` year,
 fn parse(text: str, pattern: str) -> Result[DateTime]
 ```
 
-Reads a time written as the pattern says, with the specifiers of `format` that can be read (`%-d` reads as `%d`, one or two digits; the names of the days are read and ignored). What the text does not say is `1970-01-01 00:00:00` and an offset of 0, so a pattern with only `%H:%M` gives that time on 1 January 1970 in UTC.
+Reads a time written as the pattern says, with the specifiers of `format` that can be read (`%-d` reads as `%d`, one or two digits, and must be followed by something that is not a digit, so `%-d%-m` is refused; the names of the days are read and ignored). What the text does not say is `1970-01-01 00:00:00` and an offset of 0, so a pattern with only `%H:%M` gives that time on 1 January 1970 in UTC.
 
 ### `to_iso`
 
