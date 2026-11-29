@@ -1080,6 +1080,31 @@ pub enum Builtin {
     StrSlice,
     /// `s.to_bytes()`: the UTF-8 bytes of a string.
     StrToBytes,
+    /// `s.trim_start()`: without the white space at the start.
+    StrTrimStart,
+    /// `s.trim_end()`: without the white space at the end.
+    StrTrimEnd,
+    /// `s.strip_prefix(p)`: the rest after `p`, as `str?`.
+    StrStripPrefix,
+    /// `s.strip_suffix(p)`: the start before `p`, as `str?`.
+    StrStripSuffix,
+    /// `s.repeat(n)`: the text written `n` times.
+    StrRepeat,
+    /// `s.lines()`: the lines of a text, as `List[str]`.
+    StrLines,
+    // ---- char ----
+    /// `c.is_digit()`: an ASCII decimal digit.
+    CharIsDigit,
+    CharIsNumeric,
+    CharIsAlphabetic,
+    CharIsAlphanumeric,
+    CharIsWhitespace,
+    CharIsUppercase,
+    CharIsLowercase,
+    CharIsAscii,
+    /// `c.to_upper()`: the upper case of a character, as a `str` (it may be several characters).
+    CharToUpper,
+    CharToLower,
     // ---- Bytes and BytesBuilder (DESIGN §5.1, §12) ----
     /// `Bytes(list)`: the bytes of a `List[u8]`.
     BytesFromList,
@@ -1123,6 +1148,17 @@ pub enum Builtin {
     Iter,
     /// `it.enumerate()` on an iterator: `Iter[(int, T)]`. The receiver is already an `Iter`.
     IterEnumerate,
+    /// `it.to_list()`: the items left, as a `List[T]`. Eager, and a prelude function.
+    IterToList,
+    IterCount,
+    IterAny,
+    IterAll,
+    IterFind,
+    IterFold,
+    /// `it.map(f)`: a lazy iterator of `f(item)`. A prelude function.
+    IterMap,
+    IterFilter,
+    IterTake,
     // ---- Option (DESIGN §5.2) ----
     OptionIsSome,
     OptionIsNone,

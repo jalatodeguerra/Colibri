@@ -1239,7 +1239,13 @@ impl<'a> Checker<'a> {
             }
             return Ty::Error;
         }
-        if let Some(&id) = self.type_ids.get(name) {
+        // The prelude's own helper types (`__IterMap`, ..) can be named only inside the prelude.
+        let hidden = name.starts_with("__") && !crate::prelude::in_prelude(span);
+        if let Some(&id) = self
+            .type_ids
+            .get(name)
+            .filter(|id| !(hidden && id.0 < crate::types::FIRST_USER_TYPE))
+        {
             self.note_deprecated_use(DeprKey::Type(id), span);
             return self.instantiate_type(id, args, span);
         }
@@ -1530,11 +1536,33 @@ impl<'a> Checker<'a> {
             .keys()
             .chain(self.aliases.keys())
             .chain(self.poisoned_types.iter())
-            .map(String::as_str);
+            .map(String::as_str)
+            .filter(|n| {
+                !n.starts_with("__")
+                    || self
+                        .type_ids
+                        .get(*n)
+                        .is_none_or(|id| id.0 >= crate::types::FIRST_USER_TYPE)
+            });
         if let Some(s) = suggest::closest(name, known.into_iter().chain(declared)) {
             diag = diag.with_hint(format!("did you mean `{s}`?"));
         }
         self.report(diag);
+    }
+
+    /// [`Self::type_by_name`] for a name written at `span`: the prelude's own helper types
+    /// (`__IterMap`, ..) can be named only inside the prelude.
+    pub fn type_by_name_at(&mut self, name: &str, span: Span) -> Option<Ty> {
+        if name.starts_with("__")
+            && !crate::prelude::in_prelude(span)
+            && self
+                .type_ids
+                .get(name)
+                .is_some_and(|id| id.0 < crate::types::FIRST_USER_TYPE)
+        {
+            return None;
+        }
+        self.type_by_name(name)
     }
 
     /// The user-defined type or alias called `name` (without type arguments: a generic type

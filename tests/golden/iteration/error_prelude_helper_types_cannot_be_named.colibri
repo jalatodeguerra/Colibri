@@ -1,0 +1,9 @@
+// allow: unused
+fn main() {
+    let a = __IterTake { src: (0..3).iter(), left: 1 } // error: unknown type `__IterTake`
+    let b: __IterMap[int, int] = a // error: unknown type `__IterMap`
+}
+
+impl[T] __IterFilter[T] { // error: unknown type `__IterFilter`
+    fn hack(self) -> int => self.left
+}

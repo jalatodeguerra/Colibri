@@ -72,6 +72,12 @@ pub(crate) fn iter_of(t: Ty) -> Ty {
 pub(crate) type Fresh<'a> = &'a mut dyn FnMut() -> Ty;
 
 const STR_METHODS: &[&str] = &[
+    "trim_start",
+    "trim_end",
+    "strip_prefix",
+    "strip_suffix",
+    "repeat",
+    "lines",
     "len",
     "is_empty",
     "chars",
@@ -234,6 +240,20 @@ fn str_sig(name: &str) -> Option<Sig> {
             Ty::List(Box::new(Ty::Str)),
         ),
         "trim" => sig(Builtin::StrTrim, vec![], Ty::Str),
+        "trim_start" => sig(Builtin::StrTrimStart, vec![], Ty::Str),
+        "trim_end" => sig(Builtin::StrTrimEnd, vec![], Ty::Str),
+        "strip_prefix" => sig(
+            Builtin::StrStripPrefix,
+            vec![("prefix", text)],
+            optional(Ty::Str),
+        ),
+        "strip_suffix" => sig(
+            Builtin::StrStripSuffix,
+            vec![("suffix", text)],
+            optional(Ty::Str),
+        ),
+        "repeat" => sig(Builtin::StrRepeat, vec![("times", Ty::INT)], Ty::Str),
+        "lines" => sig(Builtin::StrLines, vec![], Ty::List(Box::new(Ty::Str))),
         "to_upper" => sig(Builtin::StrToUpper, vec![], Ty::Str),
         "to_lower" => sig(Builtin::StrToLower, vec![], Ty::Str),
         "replace" => sig(
@@ -266,6 +286,86 @@ fn str_sig(name: &str) -> Option<Sig> {
             Ty::Str,
         ),
         "to_bytes" => sig(Builtin::StrToBytes, vec![], Ty::Bytes),
+        _ => return None,
+    })
+}
+
+pub(crate) const CHAR_METHODS: &[&str] = &[
+    "is_digit",
+    "is_numeric",
+    "is_alphabetic",
+    "is_alphanumeric",
+    "is_whitespace",
+    "is_uppercase",
+    "is_lowercase",
+    "is_ascii",
+    "to_upper",
+    "to_lower",
+];
+
+fn char_sig(name: &str) -> Option<Sig> {
+    let (op, ret) = match name {
+        "is_digit" => (Builtin::CharIsDigit, Ty::Bool),
+        "is_numeric" => (Builtin::CharIsNumeric, Ty::Bool),
+        "is_alphabetic" => (Builtin::CharIsAlphabetic, Ty::Bool),
+        "is_alphanumeric" => (Builtin::CharIsAlphanumeric, Ty::Bool),
+        "is_whitespace" => (Builtin::CharIsWhitespace, Ty::Bool),
+        "is_uppercase" => (Builtin::CharIsUppercase, Ty::Bool),
+        "is_lowercase" => (Builtin::CharIsLowercase, Ty::Bool),
+        "is_ascii" => (Builtin::CharIsAscii, Ty::Bool),
+        "to_upper" => (Builtin::CharToUpper, Ty::Str),
+        "to_lower" => (Builtin::CharToLower, Ty::Str),
+        _ => return None,
+    };
+    Some(sig(op, vec![], ret))
+}
+
+/// The methods of an `Iter[T]` beyond `next` and `enumerate`. `to_list`, `count`, `any`, `all`,
+/// `find` and `fold` consume the iterator; `map`, `filter` and `take` are lazy and make a new
+/// iterator over it.
+pub(crate) const ITER_METHODS: &[&str] = &[
+    "to_list",
+    "count",
+    "any",
+    "all",
+    "find",
+    "fold",
+    "map",
+    "filter",
+    "take",
+    "enumerate",
+];
+
+fn iter_sig(elem: &Ty, name: &str, fresh: Fresh<'_>) -> Option<Sig> {
+    let t = elem.clone();
+    let pred = || func(vec![t.clone()], Ty::Bool);
+    Some(match name {
+        "to_list" => sig(Builtin::IterToList, vec![], Ty::List(Box::new(t.clone()))),
+        "count" => sig(Builtin::IterCount, vec![], Ty::INT),
+        "any" => sig(Builtin::IterAny, vec![("f", pred())], Ty::Bool),
+        "all" => sig(Builtin::IterAll, vec![("f", pred())], Ty::Bool),
+        "find" => sig(Builtin::IterFind, vec![("f", pred())], optional(t.clone())),
+        "filter" => sig(Builtin::IterFilter, vec![("f", pred())], iter_of(t.clone())),
+        "take" => sig(Builtin::IterTake, vec![("n", Ty::INT)], iter_of(t.clone())),
+        "map" => {
+            let u = fresh();
+            sig(
+                Builtin::IterMap,
+                vec![("f", func(vec![t.clone()], u.clone()))],
+                iter_of(u),
+            )
+        }
+        "fold" => {
+            let u = fresh();
+            sig(
+                Builtin::IterFold,
+                vec![
+                    ("init", u.clone()),
+                    ("f", func(vec![u.clone(), t.clone()], u.clone())),
+                ],
+                u,
+            )
+        }
         _ => return None,
     })
 }
@@ -583,6 +683,8 @@ pub(crate) fn builtin_method_exists(ty: &Ty, name: &str) -> bool {
     let mut fresh = || Ty::Error;
     match ty {
         Ty::Str => str_sig(name).is_some(),
+        Ty::Char => char_sig(name).is_some(),
+        Ty::Dyn(ITER, a) if a.len() == 1 => iter_sig(&a[0], name, &mut fresh).is_some(),
         Ty::Bytes => bytes_sig(name).is_some(),
         Ty::List(t) => list_sig(t, name, &mut fresh).is_some(),
         Ty::Map(k, v) => map_sig(k, v, name).is_some(),
@@ -616,6 +718,11 @@ pub(crate) fn builtin_methods(ty: &Ty) -> Vec<crate::members::MethodSig> {
     };
     let rows: Vec<(&str, Option<Sig>)> = match ty {
         Ty::Str => STR_METHODS.iter().map(|n| (*n, str_sig(n))).collect(),
+        Ty::Char => CHAR_METHODS.iter().map(|n| (*n, char_sig(n))).collect(),
+        Ty::Dyn(ITER, a) if a.len() == 1 => ITER_METHODS
+            .iter()
+            .map(|n| (*n, iter_sig(&a[0], n, &mut fresh)))
+            .collect(),
         Ty::Bytes => BYTES_METHODS.iter().map(|n| (*n, bytes_sig(n))).collect(),
         Ty::List(t) => LIST_METHODS
             .iter()
@@ -701,6 +808,10 @@ impl FnCtx<'_, '_> {
         let mut fresh = || self.infer.fresh(crate::infer::VarKind::General);
         let (sig, candidates) = match &recv_ty {
             Ty::Str => (str_sig(&name.name), STR_METHODS),
+            Ty::Char => (char_sig(&name.name), CHAR_METHODS),
+            Ty::Dyn(ITER, a) if a.len() == 1 => {
+                (iter_sig(&a[0], &name.name, &mut fresh), ITER_METHODS)
+            }
             Ty::Bytes => (bytes_sig(&name.name), BYTES_METHODS),
             Ty::List(t) => (list_sig(t, &name.name, &mut fresh), LIST_METHODS),
             Ty::Map(k, v) => (map_sig(k, v, &name.name), MAP_METHODS),

@@ -129,6 +129,11 @@ pub fn work_of(op: Builtin, recv: Option<&Value>) -> Option<usize> {
             | B::StrContains
             | B::StrSplit
             | B::StrTrim
+            | B::StrTrimStart
+            | B::StrTrimEnd
+            | B::StrStripPrefix
+            | B::StrStripSuffix
+            | B::StrLines
             | B::StrToUpper
             | B::StrToLower
             | B::StrFind
@@ -317,6 +322,15 @@ pub trait Builtins: Engine {
             | Builtin::ListSortBy
             | Builtin::ListSortByKey
             | Builtin::ListSortedBy
+            | Builtin::IterToList
+            | Builtin::IterCount
+            | Builtin::IterAny
+            | Builtin::IterAll
+            | Builtin::IterFind
+            | Builtin::IterFold
+            | Builtin::IterMap
+            | Builtin::IterFilter
+            | Builtin::IterTake
             | Builtin::OptionMap
             | Builtin::OptionAndThen
             | Builtin::ResultMap
@@ -424,6 +438,12 @@ pub trait Builtins: Engine {
             | Builtin::StrEndsWith
             | Builtin::StrSplit
             | Builtin::StrTrim
+            | Builtin::StrTrimStart
+            | Builtin::StrTrimEnd
+            | Builtin::StrStripPrefix
+            | Builtin::StrStripSuffix
+            | Builtin::StrRepeat
+            | Builtin::StrLines
             | Builtin::StrToUpper
             | Builtin::StrToLower
             | Builtin::StrReplace
@@ -434,6 +454,16 @@ pub trait Builtins: Engine {
             | Builtin::StrPadLeft
             | Builtin::StrPadRight
             | Builtin::StrSlice => return self.str_op(fiber, op, args, span),
+            Builtin::CharIsDigit
+            | Builtin::CharIsNumeric
+            | Builtin::CharIsAlphabetic
+            | Builtin::CharIsAlphanumeric
+            | Builtin::CharIsWhitespace
+            | Builtin::CharIsUppercase
+            | Builtin::CharIsLowercase
+            | Builtin::CharIsAscii
+            | Builtin::CharToUpper
+            | Builtin::CharToLower => return self.char_op(fiber, op, args, span),
             Builtin::RangeContains
             | Builtin::RangeLen
             | Builtin::RangeIsEmpty

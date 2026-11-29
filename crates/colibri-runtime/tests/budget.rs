@@ -893,3 +893,66 @@ fn string_concatenation_and_interpolation_are_charged_by_the_result() {
     assert!(!runs_out(1_000_000, &interp(100)));
     assert!(runs_out(1_000_000, &interp(2000)));
 }
+
+#[test]
+fn repeat_is_charged_by_its_result() {
+    // 1 MB out is ~15.6k steps a call: 30 fit in 1M, 100 do not. A call that cost nothing would
+    // let the 100 pass.
+    let src = |n: usize| {
+        format!(
+            "fn spin() {{\n    for i in 0..{n} {{\n        let r = \"a\".repeat(1000000)\n    }}\n}}\n"
+        )
+    };
+    assert!(!runs_out(1_000_000, &src(30)));
+    assert!(runs_out(1_000_000, &src(100)));
+}
+
+#[test]
+fn trim_strip_and_lines_are_charged_by_the_text_they_walk() {
+    // A 64 KB text is 1024 steps a call: 100 calls fit in 1M, 2000 do not.
+    for call in [
+        "s.trim_start()",
+        "s.trim_end()",
+        "s.strip_prefix(\"b\")",
+        "s.strip_suffix(\"b\")",
+        "s.lines()",
+    ] {
+        let src = |n: usize| {
+            format!(
+                "fn spin() {{\n    let s = \"\".pad_left(65536)\n    for i in 0..{n} {{\n        let r = {call}\n    }}\n}}\n"
+            )
+        };
+        assert!(!runs_out(1_000_000, &src(100)), "{call}");
+        assert!(runs_out(1_000_000, &src(2000)), "{call}");
+    }
+}
+
+#[test]
+fn iterator_methods_are_charged_for_each_item_they_consume() {
+    let src = |body: &str| {
+        format!("fn spin() {{\n    let s = \"a\".repeat(100000)\n    let r = {body}\n}}\n")
+    };
+    for body in [
+        "s.chars().count()",
+        "s.chars().to_list().len()",
+        "s.chars().any(fn(c) => c == 'b')",
+        "s.chars().map(fn(c) => c).count()",
+        "s.chars().filter(fn(c) => true).count()",
+    ] {
+        assert!(runs_out(100_000, &src(body)), "{body}");
+        assert!(!runs_out(10_000_000, &src(body)), "{body}");
+    }
+}
+
+#[test]
+fn lazy_adapters_charge_only_the_items_taken() {
+    // Ten million items would cost far more than the budget, if `map` and `filter` ran ahead.
+    assert!(!runs_out(
+        100_000,
+        "fn spin() {\n    let r = (0..10000000).iter().map(fn(x) => x * 2).filter(fn(x) => x > 4).take(3).to_list()\n}\n"
+    ));
+    assert!(runs_out(
+        100_000,
+        "fn spin() {\n    let r = (0..10000000).iter().map(fn(x) => x * 2).count()\n}\n"
+    ));
+}

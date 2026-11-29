@@ -520,24 +520,27 @@ const STR: Table = &[
     ),
     (
         "lines",
-        "Splits at line ends (`\\n` or `\\r\\n`) and leaves out the empty piece after a final line end.",
+        "Splits at line ends (`\\n` or `\\r\\n`) and leaves out the empty piece after a final line end. The same as the method `text.lines()`.",
     ),
     (
         "repeat",
-        "`text` written `times` times. A negative count is a panic.",
+        "`text` written `times` times. A negative count is a panic. The same as the method `text.repeat(times)`.",
     ),
     (
         "trim_start",
-        "The text without the white space at its start.",
+        "The text without the white space at its start. The same as the method `text.trim_start()`.",
     ),
-    ("trim_end", "The text without the white space at its end."),
+    (
+        "trim_end",
+        "The text without the white space at its end. The same as the method `text.trim_end()`.",
+    ),
     (
         "strip_prefix",
-        "The text without `prefix` at its start, or `none` when it does not start with it.",
+        "The text without `prefix` at its start, or `none` when it does not start with it. The same as the method `text.strip_prefix(prefix)`.",
     ),
     (
         "strip_suffix",
-        "The text without `suffix` at its end, or `none` when it does not end with it.",
+        "The text without `suffix` at its end, or `none` when it does not end with it. The same as the method `text.strip_suffix(suffix)`.",
     ),
 ];
 

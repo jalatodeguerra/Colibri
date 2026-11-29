@@ -12,7 +12,7 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use colibri_check::hir::{FieldDef, TypeDef, TypeDefKind, VariantDef};
-use colibri_check::types::ERROR_TYPE;
+use colibri_check::types::{ERROR_TYPE, ITER_MAP_TYPE, ITER_TAKE_TYPE};
 
 use crate::hooks::{Overrides, Plain, Stop};
 use crate::value::{ClassObj, Value};
@@ -233,6 +233,10 @@ impl<'t> Writer<'t> {
             Value::List(l) => self.list_value(l, depth),
             Value::Map(m) => self.map(m, depth),
             Value::Set(s) => self.set_value(s, depth),
+            // The lazy iterator adapters print like every other iterator.
+            Value::Obj(obj) if (ITER_MAP_TYPE.0..=ITER_TAKE_TYPE.0).contains(&obj.ty().0) => {
+                self.out.push_str("<iterator>");
+            }
             Value::Obj(obj) if obj.ty() == ERROR_TYPE => self.error(obj, depth),
             Value::Obj(obj) => {
                 if !self.leaf_object(obj) {

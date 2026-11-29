@@ -67,6 +67,12 @@ pub const CHANNEL_TYPE: TypeId = TypeId(23);
 pub const SHARED_TYPE: TypeId = TypeId(24);
 /// The built-in `Mutex[T]` (DESIGN §14.1): a value that threads change one at a time.
 pub const MUTEX_TYPE: TypeId = TypeId(25);
+/// The classes behind the lazy iterator adapters `map`, `filter` and `take`, written in Colibri
+/// in the prelude (`__iter_map` and friends). They follow `Mutex` and are not for programs to
+/// name.
+pub const ITER_MAP_TYPE: TypeId = TypeId(26);
+pub const ITER_FILTER_TYPE: TypeId = TypeId(27);
+pub const ITER_TAKE_TYPE: TypeId = TypeId(28);
 
 /// Whether `id` is `Add`, `Sub`, `Mul` or `Div`: an operator interface with a right-hand type
 /// (`R`), which a type may implement once for each right-hand type.
@@ -96,7 +102,7 @@ pub fn prelude_class_maker(id: TypeId) -> Option<&'static str> {
 }
 
 /// The first id a user-defined type can have.
-pub const FIRST_USER_TYPE: u32 = 26;
+pub const FIRST_USER_TYPE: u32 = 29;
 /// The index of `ok` in the prelude `Result`.
 pub const VARIANT_OK: u32 = 0;
 /// The index of `err` in the prelude `Result`.

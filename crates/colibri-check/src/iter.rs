@@ -52,7 +52,7 @@ impl FnCtx<'_, '_> {
     }
 
     /// Whether the type implements `Iter` itself (not just `Iterable`).
-    fn implements_iter(&mut self, ty: &Ty) -> bool {
+    pub(crate) fn implements_iter(&mut self, ty: &Ty) -> bool {
         match self.infer.shallow(ty) {
             Ty::Dyn(id, _) => id == ITER,
             Ty::Param(p, _) => self

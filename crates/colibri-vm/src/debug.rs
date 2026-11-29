@@ -1391,6 +1391,13 @@ impl Machine {
                 let fields = self.field_names(s.ty, None);
                 self.record(&self.name_of(s.ty), &fields, s.fields.iter(), depth, out);
             }
+            Value::Obj(o)
+                if (colibri_check::types::ITER_MAP_TYPE.0
+                    ..=colibri_check::types::ITER_TAKE_TYPE.0)
+                    .contains(&o.ty().0) =>
+            {
+                out.push_str("<iterator>");
+            }
             Value::Obj(o) => {
                 let fields = self.field_names(o.ty(), None);
                 if depth >= 2 {

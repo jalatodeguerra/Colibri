@@ -76,7 +76,7 @@ The character with that Unicode number, or `none` for a number that is no charac
 fn lines(text: str) -> List[str]
 ```
 
-Splits at line ends (`\n` or `\r\n`) and leaves out the empty piece after a final line end.
+Splits at line ends (`\n` or `\r\n`) and leaves out the empty piece after a final line end. The same as the method `text.lines()`.
 
 ### `repeat`
 
@@ -84,7 +84,7 @@ Splits at line ends (`\n` or `\r\n`) and leaves out the empty piece after a fina
 fn repeat(text: str, times: int) -> str
 ```
 
-`text` written `times` times. A negative count is a panic.
+`text` written `times` times. A negative count is a panic. The same as the method `text.repeat(times)`.
 
 ### `trim_start`
 
@@ -92,7 +92,7 @@ fn repeat(text: str, times: int) -> str
 fn trim_start(text: str) -> str
 ```
 
-The text without the white space at its start.
+The text without the white space at its start. The same as the method `text.trim_start()`.
 
 ### `trim_end`
 
@@ -100,7 +100,7 @@ The text without the white space at its start.
 fn trim_end(text: str) -> str
 ```
 
-The text without the white space at its end.
+The text without the white space at its end. The same as the method `text.trim_end()`.
 
 ### `strip_prefix`
 
@@ -108,7 +108,7 @@ The text without the white space at its end.
 fn strip_prefix(text: str, prefix: str) -> Option[str]
 ```
 
-The text without `prefix` at its start, or `none` when it does not start with it.
+The text without `prefix` at its start, or `none` when it does not start with it. The same as the method `text.strip_prefix(prefix)`.
 
 ### `strip_suffix`
 
@@ -116,4 +116,4 @@ The text without `prefix` at its start, or `none` when it does not start with it
 fn strip_suffix(text: str, suffix: str) -> Option[str]
 ```
 
-The text without `suffix` at its end, or `none` when it does not end with it.
+The text without `suffix` at its end, or `none` when it does not end with it. The same as the method `text.strip_suffix(suffix)`.

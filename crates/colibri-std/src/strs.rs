@@ -88,10 +88,12 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         ["text", "times"],
         |cx: &mut Ctx, text: String, times: i64| {
             let Ok(times) = usize::try_from(times) else {
-                cx.raise(format!("str.repeat: {times} is not a count"));
+                cx.raise(format!(
+                    "`repeat` needs a count that is not negative, found {times}"
+                ));
             };
             if text.len().saturating_mul(times) > (1 << 30) {
-                cx.raise("str.repeat: the result would be more than a gigabyte");
+                cx.raise("`repeat`: the result would be more than a gigabyte");
             }
             // The result is made, then copied into a Colibri string.
             cx.reserve_memory(text.len().saturating_mul(times).saturating_mul(2));

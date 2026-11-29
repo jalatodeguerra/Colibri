@@ -349,7 +349,7 @@ impl FnCtx<'_, '_> {
         if self.lookup_local(name).is_some() || self.ck.values.contains_key(name) {
             return None;
         }
-        match self.ck.type_by_name(name)? {
+        match self.ck.type_by_name_at(name, id.span)? {
             Ty::Adt(ty, _) => {
                 self.ck.note_deprecated_use(DeprKey::Type(ty), id.span);
                 Some(ty)
