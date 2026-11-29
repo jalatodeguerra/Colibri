@@ -1411,6 +1411,11 @@ impl Machine {
             self.keep_small_scratch(out);
             return Err(self.memory_exceeded(fiber, span));
         }
+        // The result is what is charged: a step for each 64 bytes.
+        if let Err(e) = self.charge(fiber, span, colibri_core::bytes_steps(out.len())) {
+            self.keep_small_scratch(out);
+            return Err(e);
+        }
         let text: Rc<str> = Rc::from(out.as_str());
         self.keep_small_scratch(out);
         Self::put_reg(fiber, base + usize::from(d), Value::Str(text));
@@ -1443,6 +1448,11 @@ impl Machine {
                     out.push_str(&text?);
                 }
             }
+        }
+        // The result is what is charged: a step for each 64 bytes.
+        if let Err(e) = self.charge(fiber, span, colibri_core::bytes_steps(out.len())) {
+            self.keep_small_scratch(out);
+            return Err(e);
         }
         let text: Rc<str> = Rc::from(out.as_str());
         self.scratch = out;

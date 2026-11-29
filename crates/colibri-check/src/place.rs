@@ -469,9 +469,56 @@ impl FnCtx<'_, '_> {
         }
     }
 
+    /// The `const` a collection or object expression is reached through, if any: its name and
+    /// where it is declared. A constant is deep-immutable (it is frozen once it is built), so
+    /// no list, map, set or object inside it can change.
+    pub(crate) fn const_root_of(&self, e: &Expr) -> Option<(String, Span)> {
+        let hir::ExprKind::Read(place) = &e.kind else {
+            return None;
+        };
+        self.const_root_of_place(place)
+    }
+
+    fn const_root_of_place(&self, place: &Place) -> Option<(String, Span)> {
+        match &place.anchor {
+            Anchor::Global(g) => {
+                let info = &self.ck.globals[g.0 as usize];
+                (!info.mutable && info.kind == BindKind::Const)
+                    .then(|| (info.name.clone(), info.name_span))
+            }
+            Anchor::ListElem(inner, ..)
+            | Anchor::MapEntry(inner, ..)
+            | Anchor::ClassField(inner, _) => self.const_root_of(inner),
+            Anchor::Local(_) => None,
+        }
+    }
+
+    /// Reports a change to the inside of a `const`. `what` says what was tried.
+    pub(crate) fn report_const_change(&mut self, what: &str, root: (String, Span), span: Span) {
+        let (name, decl) = root;
+        self.ck.report(
+            Diagnostic::error(
+                format!("cannot {what}, because `{name}` is a constant and its value is frozen"),
+                span,
+            )
+            .with_label(decl, format!("`{name}` is declared here as a constant"))
+            .with_hint(format!(
+                "a constant never changes, not even inside: copy it with `{name}.clone()` into a `let`, or declare it with `let mut` at the top of the module"
+            )),
+        );
+    }
+
     /// Checks that `place` may be changed; reports why not and returns `false` otherwise.
     pub fn require_mutable(&mut self, place: &Place, span: Span, action: Action<'_>) -> bool {
         let Some((name, decl, root)) = self.root_of(place) else {
+            if let Some(root) = self.const_root_of_place(place) {
+                let what = match action {
+                    Action::Assign => format!("assign to `{}`", place.display),
+                    Action::Call(method) => format!("call `{method}` on `{}`", place.display),
+                };
+                self.report_const_change(&what, root, span);
+                return false;
+            }
             return true;
         };
         let whole = place.path.is_empty();

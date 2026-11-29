@@ -1,0 +1,21 @@
+// A `const` is deep-immutable: the checker refuses a change to a list, map or set inside it.
+const L = [1, 2]
+const M = {"a": 1}
+const S = Set([1, 2])
+const NESTED = [[1], [2]]
+const SB = StrBuilder()
+const BB = BytesBuilder()
+
+fn main() {
+    L.push(3) // error: cannot call `push` on `L`, because `L` is a constant and its value is frozen
+    L[0] = 9 // error: cannot assign to `L[0]`, because `L` is a constant and its value is frozen
+    L[1] += 1 // error: cannot assign to `L[1]`, because `L` is a constant and its value is frozen
+    M["k"] = 1 // error: cannot assign to `M[..]`, because `M` is a constant and its value is frozen
+    M.insert("k", 2) // error: cannot call `insert` on `M`, because `M` is a constant and its value is frozen
+    S.add(3) // error: cannot call `add` on `S`, because `S` is a constant and its value is frozen
+    NESTED[0].push(5) // error: cannot call `push` on `NESTED[0]`, because `NESTED` is a constant and its value is frozen
+    L.sort() // error: cannot call `sort` on `L`, because `L` is a constant and its value is frozen
+    SB.push("x") // error: cannot call `push` on `SB`, because `SB` is a constant and its value is frozen
+    BB.push_str("x") // error: cannot call `push_str` on `BB`, because `BB` is a constant and its value is frozen
+    print(L.len() + M.len() + S.len() + NESTED.len())
+}

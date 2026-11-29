@@ -506,7 +506,11 @@ pub(crate) fn panic_error(core: &colibri_core::Core, info: PanicInfo) -> Error {
                 stack,
             };
         }
-        return Error::BudgetExhausted { location, stack };
+        return Error::BudgetExhausted {
+            location,
+            stack,
+            notes: info.notes,
+        };
     }
     Error::Panic {
         message: info.message,

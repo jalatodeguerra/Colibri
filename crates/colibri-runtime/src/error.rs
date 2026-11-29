@@ -105,11 +105,15 @@ pub enum Error {
     Registration { name: String, message: String },
     /// The instruction budget ran out (EMBEDDING §5). The `Vm` stays usable; the next entry gets
     /// a fresh allotment.
+    #[non_exhaustive]
     BudgetExhausted {
         /// Where the script was when the budget ran out; `None` if nothing was running.
         location: Option<Location>,
         /// The Colibri call stack, innermost first.
         stack: Vec<StackFrame>,
+        /// What the report adds: for example, that the last call was a bulk one over a large
+        /// buffer, which is not an endless loop.
+        notes: Vec<String>,
     },
     /// The `Vm`'s memory limit was passed (EMBEDDING §5). The program unwound like a panic (its
     /// `defer` statements and `Drop` hooks ran, with a little extra memory for them, 1 MiB) and
@@ -156,11 +160,15 @@ impl Error {
                 stack,
                 notes,
             } => render_trace(format!("panic: {message}\n"), location, stack, notes),
-            Error::BudgetExhausted { location, stack } => render_trace(
+            Error::BudgetExhausted {
+                location,
+                stack,
+                notes,
+            } => render_trace(
                 "error: the instruction budget is exhausted\n".to_string(),
                 location,
                 stack,
-                &[],
+                notes,
             ),
             Error::MemoryLimit {
                 limit,

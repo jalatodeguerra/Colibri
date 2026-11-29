@@ -105,6 +105,8 @@ pub trait BytesOps: Engine {
             }
             Builtin::BytesSlice => {
                 let (lo, hi) = self.slice_bounds(fiber, args, b.len(), "Bytes", span)?;
+                let n = crate::builtin::bytes_steps(hi - lo);
+                self.charge_bulk(fiber, span, n, Builtin::BytesSlice, hi - lo)?;
                 Value::bytes(&b[lo..hi])
             }
             Builtin::BytesSliceOf => {
@@ -119,6 +121,8 @@ pub trait BytesOps: Engine {
                     "Bytes",
                     span,
                 )?;
+                let n = crate::builtin::bytes_steps(hi - lo);
+                self.charge_bulk(fiber, span, n, Builtin::BytesSliceOf, hi - lo)?;
                 Value::bytes(&b[lo..hi])
             }
             Builtin::BytesToList => {

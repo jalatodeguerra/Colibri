@@ -131,6 +131,34 @@ pub trait Protocol: Engine {
         Ok(())
     }
 
+    /// [`Self::charge`] for a built-in that works on `bytes` bytes (0 for a collection): when it
+    /// is the call that uses the budget up and it is a large one, the error says so, so that
+    /// the report does not suggest an endless loop.
+    fn charge_bulk(
+        &mut self,
+        fiber: &mut Self::Fiber,
+        span: Span,
+        n: usize,
+        op: colibri_check::hir::Builtin,
+        bytes: usize,
+    ) -> crate::ctl::Eval<()> {
+        match self.charge(fiber, span, n) {
+            Err(Ctl::Panic(mut info)) if info.budget && n >= BULK_NOTE => {
+                let of = if bytes > 0 {
+                    format!(" of {bytes} bytes")
+                } else {
+                    String::new()
+                };
+                info.notes.push(format!(
+                    "the last call, `{}`{of}, cost {n} steps",
+                    crate::builtin::op_label(op)
+                ));
+                Err(Ctl::Panic(info))
+            }
+            other => other,
+        }
+    }
+
     /// The window of the budget ended below zero after a step was counted. When only a slice
     /// ended, the safepoint runs and the step stands; when the budget is used up, `Err`.
     #[cold]
@@ -155,5 +183,8 @@ pub trait Protocol: Engine {
         }
     }
 }
+
+/// A charge of this many steps or more is named in the error when it uses the budget up.
+const BULK_NOTE: usize = 10_000;
 
 impl<E: Engine> Protocol for E {}

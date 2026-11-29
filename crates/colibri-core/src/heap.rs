@@ -27,8 +27,112 @@ use crate::value::{ObjFields, Value};
 /// The top bit of `iterations`: the collection is frozen (see [`Guard::freeze`]).
 const FROZEN: u32 = 1 << 31;
 
-/// What a write to a frozen value panics with: the value came from a `Shared` (DESIGN §14.1).
-pub const FROZEN_MESSAGE: &str = "cannot modify a frozen value (it came from `Shared`)";
+/// What a write to a frozen value panics with: the value is a `const` or came from a `Shared`
+/// (DESIGN §14.1).
+pub const FROZEN_MESSAGE: &str =
+    "cannot modify a frozen value (it is a `const`, or it came from `Shared`)";
+
+/// Freezes every list, map, set and class object that `v` reaches, once, and says how many
+/// shared nodes it walked (each only once) (a `const`'s value:
+/// nothing in it can change afterwards, through any name or any thread's copy). A closure's
+/// captures are not followed: a list a `const` closure captures stays writable (the guide says so).
+pub fn freeze_deep(v: &Value) -> usize {
+    // A work list, not recursion: a constant can nest as deep as its initialiser built it.
+    let mut seen = std::collections::HashSet::new();
+    let mut todo = vec![v.clone()];
+    let mut visited = 0usize;
+    while let Some(v) = todo.pop() {
+        // Structs, tuples, enums and interface values are shared by reference count too, and a
+        // value built from itself twice per level (a shared DAG) must be walked once.
+        let shared = match &v {
+            Value::Struct(s) => Some(Rc::as_ptr(s) as *const () as usize),
+            Value::Tuple(t) => Some(Rc::as_ptr(t) as *const () as usize),
+            Value::Enum(e) => Some(Rc::as_ptr(e) as *const () as usize),
+            Value::Dyn(d) => Some(Rc::as_ptr(d) as *const () as usize),
+            _ => None,
+        };
+        if let Some(p) = shared {
+            if !seen.insert(p) {
+                continue;
+            }
+            visited += 1;
+        }
+        match &v {
+            Value::List(l) => {
+                if seen.insert(Rc::as_ptr(l) as usize) {
+                    visited += 1;
+                    l.freeze();
+                    todo.extend(l.snapshot());
+                }
+            }
+            Value::Map(m) => {
+                if seen.insert(Rc::as_ptr(m) as usize) {
+                    visited += 1;
+                    m.freeze();
+                    for (k, val) in m.snapshot() {
+                        todo.push(k);
+                        todo.push(val);
+                    }
+                }
+            }
+            Value::Set(s) => {
+                if seen.insert(Rc::as_ptr(s) as usize) {
+                    visited += 1;
+                    s.freeze();
+                    todo.extend(s.snapshot());
+                }
+            }
+            Value::Obj(o) | Value::SomeObj(o) => {
+                if seen.insert(Rc::as_ptr(o) as usize) {
+                    visited += 1;
+                    o.freeze();
+                    todo.extend(o.snapshot());
+                }
+            }
+            Value::Struct(s) => todo.extend(s.fields.iter().cloned()),
+            Value::Tuple(items) => todo.extend(items.iter().cloned()),
+            Value::Enum(e) => todo.extend(e.payload.iter().cloned()),
+            Value::Dyn(d) => todo.push(d.val.clone()),
+            _ => {}
+        }
+        // A deep value dropped here would recurse through its own `Drop`; the work list holds
+        // each node by reference count, and a node is only released when the list lets go.
+    }
+    visited
+}
+
+#[cfg(test)]
+mod freeze_tests {
+    use super::*;
+    use crate::value::EnumVal;
+
+    fn node(a: &Value, b: &Value) -> Value {
+        Value::Enum(Rc::new(EnumVal {
+            ty: TypeId(0),
+            variant: 1,
+            payload: [a.clone(), b.clone()].into_iter().collect(),
+        }))
+    }
+
+    #[test]
+    fn a_shared_dag_is_visited_once_per_node() {
+        let mut t = Value::Int(0);
+        for _ in 0..20 {
+            t = node(&t, &t);
+        }
+        // 40 nodes: the leaf is not a shared object. Walked once per path this would be 2^40.
+        assert_eq!(freeze_deep(&t), 20);
+    }
+
+    #[test]
+    fn lists_and_what_they_hold_are_frozen_once() {
+        let inner = Value::list(vec![Value::Int(1)]);
+        let outer = Value::list(vec![inner.clone(), inner.clone()]);
+        assert_eq!(freeze_deep(&outer), 2);
+        let Value::List(l) = &inner else { panic!() };
+        assert!(l.guard().check().is_err());
+    }
+}
 
 /// Counts the live iterations and places of one collection.
 ///

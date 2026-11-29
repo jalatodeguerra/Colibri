@@ -75,6 +75,8 @@ pub struct Machine {
     /// are the module values of the main thread, not script values whose line has not run.
     pub(crate) worker: bool,
     pub(crate) global_names: Vec<Rc<str>>,
+    /// By global id, whether it is a `const`: its value is frozen once it is built.
+    pub(crate) global_const: Vec<bool>,
     pub(crate) released: bool,
     /// A feature the VM lacks stopped a run: no program code (a `Drop` hook) runs after it.
     pub(crate) refused: bool,
@@ -141,6 +143,7 @@ impl Machine {
             uninit: Vec::new(),
             worker: false,
             global_names: Vec::new(),
+            global_const: Vec::new(),
             released: false,
             refused: false,
             env: CompileEnv::default(),
@@ -258,6 +261,7 @@ impl Machine {
             .collect();
         self.script_from = program.script_from;
         self.released = false;
+        self.global_const = program.globals.iter().map(|g| g.constant).collect();
         self.global_names = program
             .globals
             .iter()

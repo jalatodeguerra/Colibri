@@ -266,6 +266,19 @@ pub trait ListFnOps: Engine {
                     // the `Rc<str>` made from it.
                     self.mem_reserve(fiber, span, guess.saturating_mul(2))?;
                 }
+                // The output is what is built: its bytes are charged beside the items.
+                let out_bytes = list.with(|items| {
+                    items
+                        .iter()
+                        .map(|v| match v {
+                            Value::Str(s) => s.len(),
+                            _ => 8,
+                        })
+                        .sum::<usize>()
+                        .saturating_add(sep.len().saturating_mul(items.len().saturating_sub(1)))
+                });
+                let steps = crate::builtin::bytes_steps(out_bytes);
+                self.charge_bulk(fiber, span, steps, Builtin::ListJoin, out_bytes)?;
                 // One buffer, and no copy of the list or per-item `String`.
                 let types = &self.core().types;
                 let text = list.with(|items| {
@@ -411,8 +424,8 @@ pub trait ListFnOps: Engine {
     ) -> Eval {
         let len = list.len();
         let (lo, hi) = self.slice_bounds(fiber, args, len, "list", span)?;
-        let items = list.snapshot();
-        Ok(Value::list(items[lo..hi].to_vec()))
+        self.charge_bulk(fiber, span, hi - lo, Builtin::ListSlice, 0)?;
+        Ok(Value::list(list.with(|items| items[lo..hi].to_vec())))
     }
 
     /// The `lo..hi` positions a slice expression selects out of `len`, or a panic. `args` are

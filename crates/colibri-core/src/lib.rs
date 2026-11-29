@@ -49,7 +49,7 @@ pub mod taskrun;
 pub mod value;
 
 #[doc(hidden)]
-pub use builtin::work_of;
+pub use builtin::{bytes_steps, work_of};
 #[doc(hidden)]
 pub use iter::item_of;
 pub use state::Core;

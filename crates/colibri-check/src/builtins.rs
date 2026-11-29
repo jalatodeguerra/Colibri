@@ -826,6 +826,17 @@ impl FnCtx<'_, '_> {
         {
             self.note_thread_boundary(&set.expr);
         }
+        if changes_receiver(sig.op)
+            && let Some(root) = self.const_root_of(&recv)
+        {
+            let shown = match &recv.kind {
+                hir::ExprKind::Read(place) => place.display.clone(),
+                _ => root.0.clone(),
+            };
+            let what = format!("call `{}` on `{shown}`", name.name);
+            self.report_const_change(&what, root, span);
+            return Ok(self.error_expr_typed(span, sig.ret));
+        }
         Ok(self.finish_call(
             Callee::builtin(sig.op),
             Some(Receiver::Value(recv)),
@@ -949,4 +960,36 @@ impl FnCtx<'_, '_> {
         }));
         self.mk(call, ty, span)
     }
+}
+
+/// The built-ins that change their receiver in place.
+fn changes_receiver(op: Builtin) -> bool {
+    matches!(
+        op,
+        Builtin::ListPush
+            | Builtin::ListPop
+            | Builtin::ListInsert
+            | Builtin::ListRemove
+            | Builtin::ListClear
+            | Builtin::ListReverse
+            | Builtin::ListExtend
+            | Builtin::ListRetain
+            | Builtin::ListSort
+            | Builtin::ListSortBy
+            | Builtin::ListSortByKey
+            | Builtin::ListDedup
+            | Builtin::MapInsert
+            | Builtin::MapRemove
+            | Builtin::MapClear
+            | Builtin::SetAdd
+            | Builtin::SetRemove
+            | Builtin::SetClear
+            | Builtin::StrBuilderPush
+            | Builtin::StrBuilderPushChar
+            | Builtin::StrBuilderClear
+            | Builtin::BytesBuilderPush
+            | Builtin::BytesBuilderPushBytes
+            | Builtin::BytesBuilderPushStr
+            | Builtin::BytesBuilderClear
+    )
 }

@@ -204,6 +204,7 @@ fn binary_of<E: Engine>(
         (BinOp::Concat, Value::Str(a), Value::Str(b)) => {
             // The result is built, then copied into its `Rc`.
             engine.mem_reserve(fiber, span, 2 * (a.len() + b.len()))?;
+            engine.charge(fiber, span, crate::builtin::bytes_steps(a.len() + b.len()))?;
             let mut s = String::with_capacity(a.len() + b.len());
             s.push_str(a);
             s.push_str(b);
@@ -212,6 +213,7 @@ fn binary_of<E: Engine>(
         (BinOp::Concat, Value::Bytes(a), Value::Bytes(b)) => {
             // The result is built, then copied into its `Rc`.
             engine.mem_reserve(fiber, span, 2 * (a.len() + b.len()))?;
+            engine.charge(fiber, span, crate::builtin::bytes_steps(a.len() + b.len()))?;
             let mut bytes = Vec::with_capacity(a.len() + b.len());
             bytes.extend_from_slice(a);
             bytes.extend_from_slice(b);

@@ -160,10 +160,8 @@ fn __list_for_each[T](xs: List[T], f: fn(T)) {
 fn __list_flat_map[T, U](xs: List[T], f: fn(T) -> List[U]) -> List[U] {
     let mut out: List[U] = []
     for x in xs {
-        // Not `extend`: that charges a step for each element of `out`, the native one does not.
-        for y in f(x) {
-            out.push(y)
-        }
+        // `extend` charges the elements it adds, which is what this call costs.
+        out.extend(f(x))
     }
     return out
 }

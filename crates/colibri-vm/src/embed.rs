@@ -26,6 +26,7 @@ pub struct SessionUndo {
     inits: Vec<GlobalId>,
     global_inits: Vec<Slot>,
     global_names: Vec<Rc<str>>,
+    global_const: Vec<bool>,
     script: Option<Slot>,
     script_from: usize,
     env: CompileEnv,
@@ -151,6 +152,7 @@ impl Machine {
             .iter()
             .map(|g| Slot::new(Rc::clone(&g.init)))
             .collect();
+        self.global_const = program.globals.iter().map(|g| g.constant).collect();
         self.global_names = program
             .globals
             .iter()
@@ -180,6 +182,7 @@ impl Machine {
             inits: std::mem::take(&mut self.inits),
             global_inits: std::mem::take(&mut self.global_inits),
             global_names: std::mem::take(&mut self.global_names),
+            global_const: std::mem::take(&mut self.global_const),
             script: self.script.take(),
             script_from: self.script_from,
             env: std::mem::take(&mut self.env),
@@ -228,6 +231,7 @@ impl Machine {
         for g in order {
             match self.run_global_init(fiber, g.0 as usize) {
                 Ok(value) => {
+                    self.freeze_if_const(g.0 as usize, &value);
                     let old = std::mem::replace(&mut self.globals[g.0 as usize], value);
                     self.release(old);
                 }
@@ -280,6 +284,7 @@ impl Machine {
             inits,
             global_inits,
             global_names,
+            global_const,
             script,
             script_from,
             env,
@@ -302,6 +307,7 @@ impl Machine {
         self.inits = inits;
         self.global_inits = global_inits;
         self.global_names = global_names;
+        self.global_const = global_const;
         self.script = script;
         self.script_from = script_from;
         self.env = env;
@@ -357,6 +363,7 @@ impl Machine {
         for g in inits {
             match self.run_global_init(fiber, g.0 as usize) {
                 Ok(value) => {
+                    self.freeze_if_const(g.0 as usize, &value);
                     let old = std::mem::replace(&mut self.globals[g.0 as usize], value);
                     self.release(old);
                     if let Some(slot) = self.uninit.get_mut(g.0 as usize) {

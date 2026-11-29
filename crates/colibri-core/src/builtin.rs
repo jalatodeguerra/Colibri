@@ -47,8 +47,38 @@ fn int_of(v: &Value) -> Option<i64> {
     }
 }
 
-/// How many elements a built-in looks at, for the instruction budget: the length of the
-/// receiver for every operation that walks it. Constant-time operations cost nothing extra.
+/// Bytes of a `str` or `Bytes` that one step of the budget pays for: a copy or a search over
+/// bytes costs far less than a VM step.
+pub const BYTES_PER_STEP: usize = 64;
+
+/// The steps a bulk pass over `bytes` bytes costs.
+#[doc(hidden)]
+#[inline]
+pub fn bytes_steps(bytes: usize) -> usize {
+    bytes / BYTES_PER_STEP
+}
+
+/// A built-in's method name for a message: `slice` for `BytesSlice` and `BytesSliceOf`,
+/// `to_str_lossy` for `BytesToStrLossy`.
+#[doc(hidden)]
+pub fn op_label(op: Builtin) -> String {
+    let text = format!("{op:?}");
+    // The first word is the receiver's type.
+    let start = text[1..].find(char::is_uppercase).map_or(0, |i| i + 1);
+    let mut method = String::new();
+    for (i, c) in text[start..].chars().enumerate() {
+        if c.is_uppercase() && i > 0 {
+            method.push('_');
+        }
+        method.push(c.to_ascii_lowercase());
+    }
+    method.strip_suffix("_of").unwrap_or(&method).to_string()
+}
+
+/// How many steps a built-in costs for the instruction budget: one for each element of a
+/// collection receiver, and one for each [`BYTES_PER_STEP`] bytes of a `str` or `Bytes`, except
+/// where each byte becomes an element of a new list. Slices charge only the range they copy
+/// (where they run). Constant-time operations cost nothing extra.
 #[inline]
 #[doc(hidden)]
 pub fn work_of(op: Builtin, recv: Option<&Value>) -> Option<usize> {
@@ -59,7 +89,6 @@ pub fn work_of(op: Builtin, recv: Option<&Value>) -> Option<usize> {
             | B::ListContains
             | B::ListIndexOf
             | B::ListReverse
-            | B::ListExtend
             | B::ListMap
             | B::ListFilter
             | B::ListRetain
@@ -77,13 +106,11 @@ pub fn work_of(op: Builtin, recv: Option<&Value>) -> Option<usize> {
             | B::ListSum
             | B::ListJoin
             | B::ListZip
-            | B::ListFlatMap
             | B::ListSorted
             | B::ListSortedBy
             | B::ListDedup
             | B::ListChunks
             | B::ListWindows
-            | B::ListSlice
             | B::SetFromList
             | B::RangeToList
             | B::SetUnion
@@ -104,31 +131,31 @@ pub fn work_of(op: Builtin, recv: Option<&Value>) -> Option<usize> {
             | B::StrTrim
             | B::StrToUpper
             | B::StrToLower
-            | B::StrReplace
             | B::StrFind
             | B::StrRFind
             | B::StrSplitOnce
             | B::StrRSplitOnce
             | B::StrPadLeft
             | B::StrPadRight
-            | B::StrSlice
             | B::StrBuilderToStr
             | B::BytesToList
             | B::BytesToStr
             | B::BytesToStrLossy
             | B::BytesFind
             | B::BytesContains
-            | B::BytesSlice
-            | B::BytesSliceOf
             | B::StrToBytes
     );
     if !walks {
         return None;
     }
+    // These make a list entry for each byte, so each byte is a step.
+    let per_element = matches!(op, B::StrChars | B::StrBytes | B::BytesToList | B::StrSplit);
     Some(match recv? {
         Value::List(l) => l.len(),
-        Value::Str(s) => s.len(),
-        Value::Bytes(b) => b.len(),
+        Value::Str(s) if per_element => s.len(),
+        Value::Bytes(b) if per_element => b.len(),
+        Value::Str(s) => bytes_steps(s.len()),
+        Value::Bytes(b) => bytes_steps(b.len()),
         Value::Map(m) => m.len(),
         Value::Set(s) => s.len(),
         // A range too long for `to_list` panics there, so the charge stops at the limit
@@ -145,6 +172,9 @@ pub fn work_of(op: Builtin, recv: Option<&Value>) -> Option<usize> {
             usize::try_from(r.len().min(cap)).unwrap_or(usize::MAX)
         }
         Value::Obj(o) => match o.field(1) {
+            Some(Value::Int(n)) if op == B::StrBuilderToStr => {
+                bytes_steps(usize::try_from(n).unwrap_or(0))
+            }
             Some(Value::Int(n)) => usize::try_from(n).unwrap_or(0),
             _ => return None,
         },
@@ -188,7 +218,12 @@ pub trait Builtins: Engine {
     ) -> Eval {
         // Built-ins that look at every element cost a step for each.
         if let Some(n) = work_of(op, args.first()) {
-            self.charge(fiber, span, n)?;
+            let bytes = match args.first() {
+                Some(Value::Str(s)) => s.len(),
+                Some(Value::Bytes(b)) => b.len(),
+                _ => 0,
+            };
+            self.charge_bulk(fiber, span, n, op, bytes)?;
         }
         self.builtin_inner(fiber, op, args, span)
     }
@@ -540,6 +575,8 @@ pub trait Builtins: Engine {
                 let Some(other) = args.get(1).and_then(list_of) else {
                     return Err(self.internal(fiber, span, "ill-typed built-in call"));
                 };
+                // What is added is what is charged (not the receiver, which is not touched).
+                self.charge_bulk(fiber, span, other.len(), Builtin::ListExtend, 0)?;
                 // `xs.extend(xs)` doubles the list in one statement.
                 self.mem_reserve(
                     fiber,

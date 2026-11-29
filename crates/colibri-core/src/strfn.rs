@@ -164,6 +164,8 @@ pub trait StrOps: Engine {
                     return Err(self.panic(fiber, span, "the width is more than a gigabyte"));
                 }
                 let fill_len = width.saturating_sub(len).saturating_mul(fill.len_utf8());
+                let steps = crate::builtin::bytes_steps(fill_len);
+                self.charge_bulk(fiber, span, steps, op, fill_len)?;
                 // The padding, and the text made of it.
                 self.mem_reserve(
                     fiber,
@@ -229,7 +231,13 @@ pub trait StrOps: Engine {
                     // The result, and the `Rc<str>` made from it.
                     self.mem_reserve(fiber, span, size.saturating_mul(2))?;
                 }
-                Value::str(&text.replace(&**from, to))
+                let replaced = text.replace(&**from, to);
+                // What was built is what is charged, so a call with no match stays cheap.
+                // The bigger of what was scanned and what was built.
+                let bytes = replaced.len().max(text.len());
+                let steps = crate::builtin::bytes_steps(bytes);
+                self.charge_bulk(fiber, span, steps, Builtin::StrReplace, bytes)?;
+                Value::str(&replaced)
             }
             Builtin::StrSlice => {
                 let (lo, hi) = self.slice_bounds(fiber, args, text.len(), "string", span)?;
@@ -241,6 +249,8 @@ pub trait StrOps: Engine {
                         format!("byte {bad} is not on a character boundary of the string"),
                     ));
                 }
+                let n = crate::builtin::bytes_steps(hi - lo);
+                self.charge_bulk(fiber, span, n, Builtin::StrSlice, hi - lo)?;
                 Value::str(&text[lo..hi])
             }
             _ => return Err(self.internal(fiber, span, "ill-typed built-in call")),
