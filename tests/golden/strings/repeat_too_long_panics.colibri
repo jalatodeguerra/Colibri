@@ -1,0 +1,6 @@
+fn main() {
+    print("ab".repeat(2))
+    print("ab".repeat(1000000000))
+}
+// expect: abab
+// panic: `repeat`: the result would be more than a gigabyte

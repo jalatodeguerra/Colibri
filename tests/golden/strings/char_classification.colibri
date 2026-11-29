@@ -5,6 +5,8 @@ fn main() {
     print('٣'.is_digit())
     print('٣'.is_numeric())
     print('x'.is_alphanumeric())
+    print('7'.is_alphanumeric())
+    print('7'.is_alphabetic())
     print(' '.is_whitespace())
     print('\u{a0}'.is_whitespace())
     print('a'.is_whitespace())
@@ -25,6 +27,8 @@ fn main() {
 // expect: false
 // expect: true
 // expect: true
+// expect: true
+// expect: false
 // expect: true
 // expect: true
 // expect: false
