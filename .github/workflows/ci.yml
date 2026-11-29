@@ -140,15 +140,16 @@ jobs:
             COLIBRI_TEST_SLICE=$slice bash .github/scripts/ci-test.sh cargo test -p colibri-runtime --test budget
           done
       # The example apps that need no Rust runner (`examples/apps/sitegen` and `logscan`), checked,
-      # formatted and tested with the release `colibri`, on every system. `linkbox`, which has a
+      # formatted and tested with the debug `colibri` the tests above built (a release build here
+      # would be one more fat-LTO link per system), on every system. `linkbox`, which has a
       # package with Rust bindings, is in the `bindings` job.
       - name: Example apps (sitegen, logscan)
         if: ${{ !cancelled() }}
         env:
           EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
-          cargo build --release -p colibri-lang --bin colibri
-          COLIBRI="$PWD/target/release/colibri$EXE"
+          cargo build -p colibri-lang --bin colibri
+          COLIBRI="$PWD/target/debug/colibri$EXE"
           for app in sitegen logscan; do
             echo "== $app"
             (cd "examples/apps/$app" && "$COLIBRI" check . && "$COLIBRI" fmt --check . && "$COLIBRI" test .)
@@ -272,3 +273,5 @@ jobs:
           cd examples/apps/linkbox
           "$COLIBRI" fmt --check .
           "$COLIBRI" test .
+          # `run -- ARGS` with no FILE, through the project runner.
+          "$COLIBRI" run -- --help | grep -q -- --listen

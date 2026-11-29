@@ -163,3 +163,29 @@ pub struct ReplArgs {
     #[command(flatten)]
     pub build: BuildFlags,
 }
+
+/// `colibri run -- build` has no FILE: the words after `--` are the program's arguments, and
+/// the first of them must not be read as the file. clap fills `file` with it, so when the
+/// command line has `--` before that word (`no_file_before` says the words before the first
+/// `--` name no FILE), it goes back to the arguments. The `colibri` command and a project
+/// runner each pass their own parser.
+pub fn file_after_dashes(
+    file: Option<PathBuf>,
+    mut args: Vec<String>,
+    no_file_before: impl Fn(&[std::ffi::OsString]) -> bool,
+) -> (Option<PathBuf>, Vec<String>) {
+    let Some(first) = file else {
+        return (None, args);
+    };
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let after = argv
+        .iter()
+        .position(|a| a == "--")
+        .is_some_and(|d| no_file_before(&argv[..d]));
+    if after {
+        args.insert(0, first.to_string_lossy().into_owned());
+        (None, args)
+    } else {
+        (Some(first), args)
+    }
+}
