@@ -479,26 +479,37 @@ impl Parser<'_> {
     /// Whether the `{` at the cursor starts `{ name: ...` or `{ name, ...`,
     /// which a block cannot.
     fn looks_like_struct_body(&self) -> bool {
-        matches!(self.nth(1), TokenKind::Ident(_))
-            && matches!(self.nth(2), TokenKind::Colon | TokenKind::Comma)
+        // `{ ..base }` is a pattern-like range in a `match` head only when something other than
+        // a name follows the `..`, so it is read as a struct body just before a `}` or `,`.
+        let update = matches!(self.nth(1), TokenKind::DotDot)
+            && matches!(self.nth(2), TokenKind::Ident(_))
+            && matches!(self.nth(3), TokenKind::RBrace | TokenKind::Comma);
+        update
+            || (matches!(self.nth(1), TokenKind::Ident(_))
+                && matches!(self.nth(2), TokenKind::Colon | TokenKind::Comma))
     }
 
-    /// `Type { name: value, shorthand }` after the type name `path`.
+    /// `Type { name: value, shorthand, ..base }` after the type name `path`.
     fn parse_struct_lit(&mut self, path: Expr) -> PResult<ExprKind> {
         let span = path.span;
         let Some(ty) = self.expr_to_type(path) else {
             let diag = Diagnostic::error("expected a type name before `{`", span);
             return self.fail(diag);
         };
-        let fields = self.parse_braced("fields", |p| {
+        let items = self.parse_braced("fields", |p| {
+            if p.at(&TokenKind::DotDot) {
+                let dots = p.bump();
+                let value = p.parse_expr()?;
+                return Ok(StructItem::Base(dots.span, value));
+            }
             let name = p.expect_ident("a field name")?;
             if p.eat(&TokenKind::Colon) {
                 let value = p.parse_expr()?;
-                return Ok(FieldInit {
+                return Ok(StructItem::Field(FieldInit {
                     name,
                     shorthand: false,
                     value,
-                });
+                }));
             }
             if p.at(&TokenKind::Eq) {
                 let diag = Diagnostic::error(
@@ -513,13 +524,45 @@ impl Parser<'_> {
                 span: name.span,
                 kind: ExprKind::Ident(name.clone()),
             };
-            Ok(FieldInit {
+            Ok(StructItem::Field(FieldInit {
                 name,
                 shorthand: true,
                 value,
-            })
+            }))
         })?;
-        Ok(ExprKind::StructLit { ty, fields })
+        let mut fields = Vec::new();
+        let mut base: Option<(Span, Expr)> = None;
+        let mut base_at = 0;
+        let count = items.len();
+        for (i, item) in items.into_iter().enumerate() {
+            match item {
+                StructItem::Field(f) => fields.push(f),
+                StructItem::Base(dots, value) => {
+                    if base.is_some() {
+                        let diag = Diagnostic::error(
+                            "a struct literal takes only one `..base`",
+                            dots.to(value.span),
+                        );
+                        self.report(diag);
+                    } else {
+                        base_at = i;
+                        base = Some((dots, value));
+                    }
+                }
+            }
+        }
+        let base = base.map(|(dots, value)| {
+            if base_at + 1 != count && fields.len() + 1 == count {
+                let diag = Diagnostic::error(
+                    "`..base` must be the last item of a struct literal",
+                    dots.to(value.span),
+                )
+                .with_hint("move `..base` to the end of the braces: `Point { x: 1, ..p }`");
+                self.report(diag);
+            }
+            Box::new(value)
+        });
+        Ok(ExprKind::StructLit { ty, fields, base })
     }
 
     /// Reinterprets a path-like expression as a type (for struct literals).
@@ -1014,4 +1057,11 @@ impl Parser<'_> {
             Err(Failed) => self.error_expr(span),
         }
     }
+}
+
+/// One item between the braces of a struct literal.
+enum StructItem {
+    Field(FieldInit),
+    /// `..base`: the span of the `..` and the value.
+    Base(Span, Expr),
 }

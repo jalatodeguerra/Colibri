@@ -1,0 +1,6 @@
+struct Point { x: int, y: int }
+
+fn main() {
+    let p = Point { x: 3, ..5 } // error: `..` needs a `Point` to copy the other fields from
+    print(p)
+}

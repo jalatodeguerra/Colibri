@@ -56,7 +56,92 @@ pub enum Done {
 
 struct Waiter {
     id: u64,
-    wake: Completer<()>,
+    wake: Wakeup,
+}
+
+/// What a waiter wakes when it is served.
+enum Wakeup {
+    /// An operation of its own.
+    Own(Completer<()>),
+    /// One arm of a `select`: the first arm that is served wakes the selector, and the others
+    /// are stale (an event skips them).
+    Select(Arc<SelectCell>, usize),
+}
+
+impl Waiter {
+    /// Takes the waiter for an event. `false` for an arm of a `select` that another arm won
+    /// already: the event goes to the next waiter. A select's wake-up happens in the claim.
+    fn claim(&self) -> bool {
+        match &self.wake {
+            Wakeup::Own(_) => true,
+            Wakeup::Select(cell, arm) => cell.claim(*arm),
+        }
+    }
+
+    /// Wakes the waiter that was claimed.
+    fn wake(self) {
+        if let Wakeup::Own(c) = self.wake {
+            c.complete(());
+        }
+    }
+}
+
+/// The arm number a `select` that ran out of time takes for itself.
+pub const SELECT_TIMEOUT: usize = usize::MAX;
+
+/// What the arms of one `select` share: which arm was served first, and the wake-up of the
+/// selector. An event on a channel `claim`s the cell for its arm under the channel's lock; the
+/// first claim wins, and wakes the selector.
+pub struct SelectCell {
+    state: Mutex<CellState>,
+}
+
+struct CellState {
+    winner: Option<usize>,
+    wake: Option<Completer<()>>,
+}
+
+impl SelectCell {
+    pub fn new(wake: Completer<()>) -> Arc<SelectCell> {
+        Arc::new(SelectCell {
+            state: Mutex::new(CellState {
+                winner: None,
+                wake: Some(wake),
+            }),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, CellState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn claim(&self, arm: usize) -> bool {
+        let mut c = self.lock();
+        if c.winner.is_some() {
+            return false;
+        }
+        c.winner = Some(arm);
+        if let Some(w) = c.wake.take() {
+            w.complete(());
+        }
+        true
+    }
+
+    /// The arm that was served, if one was.
+    pub fn winner(&self) -> Option<usize> {
+        self.lock().winner
+    }
+
+    /// The selector stops waiting (time is up, or it was woken): the arm that won, or
+    /// [`SELECT_TIMEOUT`] when none did, which no arm can win from now on.
+    pub fn seal(&self) -> usize {
+        let mut c = self.lock();
+        let w = *c.winner.get_or_insert(SELECT_TIMEOUT);
+        c.wake = None;
+        w
+    }
 }
 
 struct State {
@@ -113,6 +198,16 @@ pub enum TrySent {
     Closed,
 }
 
+/// What one arm of a `select` found.
+pub enum SelectRecv {
+    /// The arm was served at once and won.
+    Ready(Done),
+    /// The arm was registered as waiter `id`.
+    Waiting(u64),
+    /// A value or the end was there, but another arm had won meanwhile: the value was put back.
+    Lost,
+}
+
 /// What `recv` found.
 pub enum Received {
     Item(Portable),
@@ -166,11 +261,9 @@ impl ChanInner {
         if s.closed {
             return Sent::Closed;
         }
-        if let Some(w) = s.receivers.pop_front() {
-            s.done.insert(w.id, Done::Got(value));
-            w.wake.complete(());
+        let Some(value) = Self::hand_to_receiver(&mut s, value) else {
             return Sent::Done;
-        }
+        };
         if self.has_room(&s) {
             s.queue.push_back(value);
             return Sent::Done;
@@ -203,11 +296,9 @@ impl ChanInner {
         if s.closed {
             return TrySent::Closed;
         }
-        if let Some(w) = s.receivers.pop_front() {
-            s.done.insert(w.id, Done::Got(value));
-            w.wake.complete(());
+        let Some(value) = Self::hand_to_receiver(&mut s, value) else {
             return TrySent::Done;
-        }
+        };
         if self.has_room(&s) {
             s.queue.push_back(value);
             return TrySent::Done;
@@ -221,6 +312,19 @@ impl ChanInner {
         self.pop(&mut s)
     }
 
+    /// Gives `value` to the first receiver that can still take it (an arm of a `select` that
+    /// another arm won is skipped); the value comes back when there is none.
+    fn hand_to_receiver(s: &mut State, value: Portable) -> Option<Portable> {
+        while let Some(w) = s.receivers.pop_front() {
+            if w.claim() {
+                s.done.insert(w.id, Done::Got(value));
+                w.wake();
+                return None;
+            }
+        }
+        Some(value)
+    }
+
     /// Takes a value off the queue, and lets the first blocked sender into the room it leaves.
     fn pop(&self, s: &mut State) -> Option<Portable> {
         let item = s.queue.pop_front()?;
@@ -230,7 +334,7 @@ impl ChanInner {
             };
             s.queue.push_back(v);
             s.done.insert(w.id, Done::Sent);
-            w.wake.complete(());
+            w.wake();
         }
         Some(item)
     }
@@ -244,15 +348,17 @@ impl ChanInner {
         }
         s.closed = true;
         for w in std::mem::take(&mut s.receivers) {
-            s.done.insert(w.id, Done::Closed);
-            w.wake.complete(());
+            if w.claim() {
+                s.done.insert(w.id, Done::Closed);
+                w.wake();
+            }
         }
         // The values of the senders that waited are dropped here, and credited to the account
         // that was charged for them.
         for (w, value) in std::mem::take(&mut s.senders) {
             s.done.insert(w.id, Done::Closed);
             drop(value);
-            w.wake.complete(());
+            w.wake();
         }
     }
 
@@ -290,12 +396,63 @@ impl ChanInner {
             return;
         }
         if let Some(Done::Got(value)) = s.done.remove(&id) {
-            if let Some(w) = s.receivers.pop_front() {
-                s.done.insert(w.id, Done::Got(value));
-                w.wake.complete(());
-            } else {
-                s.queue.push_front(value);
+            Self::reoffer(&mut s, value);
+        }
+    }
+
+    /// A value that was taken for a waiter that gave up goes to the next receiver, or back to the
+    /// front of the queue.
+    fn reoffer(s: &mut State, value: Portable) {
+        if let Some(value) = Self::hand_to_receiver(s, value) {
+            s.queue.push_front(value);
+        }
+    }
+
+    /// One arm of a `select` on this channel: takes a value or the end of the channel if there is
+    /// one and the arm wins the cell, else registers a waiter that serves the arm. The waiter is
+    /// taken out of the channel when `token` is cancelled.
+    pub fn select_recv(
+        self: &Arc<Self>,
+        cell: &Arc<SelectCell>,
+        arm: usize,
+        token: &Arc<CancelToken>,
+    ) -> SelectRecv {
+        let mut s = self.lock();
+        if let Some(item) = self.pop(&mut s) {
+            if cell.claim(arm) {
+                return SelectRecv::Ready(Done::Got(item));
             }
+            Self::reoffer(&mut s, item);
+            return SelectRecv::Lost;
+        }
+        if s.closed {
+            return if cell.claim(arm) {
+                SelectRecv::Ready(Done::Closed)
+            } else {
+                SelectRecv::Lost
+            };
+        }
+        let id = s.next;
+        s.next += 1;
+        s.receivers.push_back(Waiter {
+            id,
+            wake: Wakeup::Select(Arc::clone(cell), arm),
+        });
+        drop(s);
+        let chan = Arc::clone(self);
+        token.on_cancel(move || chan.abandon(id));
+        SelectRecv::Waiting(id)
+    }
+
+    /// Takes a value or the end of the channel if there is one, without waiting and without
+    /// registering anything: `Some(None)` when it is closed and empty, `None` when nothing is
+    /// there yet.
+    pub fn poll(&self) -> Option<Option<Portable>> {
+        let mut s = self.lock();
+        match self.pop(&mut s) {
+            Some(item) => Some(Some(item)),
+            None if s.closed => Some(None),
+            None => None,
         }
     }
 
@@ -313,7 +470,10 @@ impl ChanInner {
             op: wake.op(),
             token: Arc::clone(wake.token()),
         };
-        match entry(Waiter { id, wake }) {
+        match entry(Waiter {
+            id,
+            wake: Wakeup::Own(wake),
+        }) {
             Entry::Receiver(w) => s.receivers.push_back(w),
             Entry::Sender(w, v) => s.senders.push_back((w, v)),
         }

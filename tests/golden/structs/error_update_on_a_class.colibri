@@ -1,0 +1,7 @@
+class Player { name: str, hp: int }
+
+fn main() {
+    let a = Player { name: "a", hp: 1 }
+    let b = Player { hp: 2, ..a } // error: `..` cannot copy the fields of the class `Player`
+    print(b.hp)
+}

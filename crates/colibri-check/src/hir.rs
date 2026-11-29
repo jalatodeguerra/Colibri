@@ -1182,6 +1182,10 @@ pub enum Builtin {
     ChannelTrySend,
     /// `ch.recv() -> T?`
     ChannelRecv,
+    /// `task.select(channels, timeout) -> (int, T?)?`: waits for the first channel of the list
+    /// that has a value (or is closed and empty); the arguments are the list and the timeout in
+    /// seconds, with no receiver.
+    ChannelSelect,
     /// `ch.try_recv() -> T?`
     ChannelTryRecv,
     /// `ch.close()`

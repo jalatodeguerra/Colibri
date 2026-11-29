@@ -73,6 +73,9 @@ pub enum Wake {
     /// A background operation (`Machine::await_external`): when its thread has finished. Needs
     /// no polling: the event loop sleeps until the thread posts its completion.
     External(u64),
+    /// As `External`, and also due when scheduler time reaches the deadline (a `select` with a
+    /// timeout).
+    ExternalUntil(u64, f64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -143,6 +146,18 @@ pub struct ChanWait {
     pub sending: bool,
 }
 
+/// What a coroutine that is parked in a `select` keeps: the channels, the waiter it has in each,
+/// and the way to give them all up (cancelling the token takes every waiter out of its channel).
+pub struct SelectWait {
+    pub cell: std::sync::Arc<crate::chan::SelectCell>,
+    pub chans: Vec<std::sync::Arc<crate::chan::ChanInner>>,
+    /// The waiter in `chans[i]`, for the arms that registered one.
+    pub waiters: Vec<Option<u64>>,
+    /// The scheduler's operation that wakes the coroutine.
+    pub op: u64,
+    pub token: Arc<CancelToken>,
+}
+
 /// What a joiner's scheduler was doing when a task began running inline in its join.
 pub(crate) struct SchedScope {
     floor: u64,
@@ -192,6 +207,8 @@ pub struct Scheduler {
     pub(crate) groups: IdMap<Vec<u64>>,
     /// The channel operations that parked coroutines wait in, by coroutine.
     pub(crate) chan_waits: IdMap<ChanWait>,
+    /// The `select`s that parked coroutines wait in, by coroutine.
+    pub(crate) select_waits: IdMap<SelectWait>,
     /// How many times any coroutine was resumed (for tests and tuning).
     pub(crate) resumptions: u64,
     pub(crate) ext: Externals,
@@ -219,6 +236,7 @@ impl Scheduler {
             joiners: IdMap::default(),
             group_waiters: IdMap::default(),
             chan_waits: IdMap::default(),
+            select_waits: IdMap::default(),
             signaled: Vec::new(),
             groups: IdMap::default(),
             resumptions: 0,
@@ -393,6 +411,16 @@ impl Scheduler {
     /// runs.
     pub fn take_chan_wait(&mut self, id: u64) -> Option<ChanWait> {
         self.chan_waits.remove(&id)
+    }
+
+    /// The coroutine `id` waits in a `select` (it is about to park on the operation).
+    pub fn set_select_wait(&mut self, id: u64, wait: SelectWait) {
+        self.select_waits.insert(id, wait);
+    }
+
+    /// The `select` the coroutine `id` was parked in, which it takes up again when it runs.
+    pub fn take_select_wait(&mut self, id: u64) -> Option<SelectWait> {
+        self.select_waits.remove(&id)
     }
 
     /// The background operations: the pool, the tokens and the completions.
@@ -609,6 +637,7 @@ impl Scheduler {
                 }
                 // Only a completion (which ends the sleep) can wake it.
                 Wake::External(_) => f64::INFINITY,
+                Wake::ExternalUntil(_, d) => (d - time).max(0.0),
                 Wake::Ready
                 | Wake::Join(_)
                 | Wake::Group(_)
@@ -725,10 +754,14 @@ impl Scheduler {
     /// A waiter that is cancelled leaves the list of what it waited for: no stale entry
     /// stays behind, and nothing wakes a coroutine that is gone.
     pub(crate) fn forget_waiter(&mut self, id: u64, wake: &Wake) {
-        if let Wake::External(_) = wake {
+        if let Wake::External(_) | Wake::ExternalUntil(..) = wake {
             // A coroutine cancelled in a channel operation leaves the channel: no value is handed
             // to it later, and one that was handed to it already goes to the next receiver.
             if let Some(w) = self.chan_waits.remove(&id) {
+                w.token.cancel();
+                self.ext.finish(w.op);
+            }
+            if let Some(w) = self.select_waits.remove(&id) {
                 w.token.cancel();
                 self.ext.finish(w.op);
             }

@@ -1,0 +1,47 @@
+// A coroutine that selects parks until a channel has a value, a timeout ends it, or it is
+// cancelled. Many coroutines can select on the same channels.
+fn waiter(name: str, chans: List[Channel[int]], out: Channel[str]) {
+    match task.select(chans, timeout: 10.0) {
+        some((i, some(v))) => out.send("{name}: {v} from {i}")
+        some((i, none))    => out.send("{name}: {i} closed")
+        none               => out.send("{name}: timeout")
+    }
+}
+
+fn main() {
+    let a = Channel[int]()
+    let b = Channel[int]()
+    let out = Channel[str]()
+    go waiter("w1", [a, b], out)
+    go waiter("w2", [a, b], out)
+    task.tick(0.0)
+    // The first value goes to the first waiter that began to wait, the second to the next.
+    b.send(1)
+    a.send(2)
+    print(out.recv())
+    print(out.recv())
+
+    // A short timeout in a coroutine, on the scheduler's time.
+    let t = go fn() {
+        let r = task.select([a, b], timeout: 0.5)
+        out.send("short: {r}")
+    }()
+    task.tick(0.25)
+    print("{t.done()}")
+    task.tick(0.5)
+    print("{t.done()}")
+    print(out.recv())
+
+    // Closing wakes the selector.
+    go waiter("w3", [a], out)
+    task.tick(0.0)
+    a.close()
+    print(out.recv())
+}
+
+// expect: some("w1: 1 from 1")
+// expect: some("w2: 2 from 0")
+// expect: false
+// expect: true
+// expect: some("short: none")
+// expect: some("w3: 0 closed")

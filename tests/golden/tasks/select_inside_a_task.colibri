@@ -1,0 +1,32 @@
+// A thread task can select too: it waits on its own thread, and a timeout ends the wait.
+fn main() -> Result[()] {
+    let jobs = Channel[int]()
+    let quit = Channel[int]()
+    let results = Channel[str]()
+    let worker = task.run(fn() {
+        let mut total = 0
+        let mut running = true
+        while running {
+            match task.select([jobs, quit], timeout: 30.0) {
+                some((0, some(n))) => total += n
+                some((_, _))       => running = false
+                none               => running = false
+            }
+        }
+        results.send("total {total}")
+    })
+    jobs.send(1)
+    jobs.send(2)
+    jobs.send(3)
+    quit.send(0)
+    print("{results.recv()}")
+    worker.join()?
+
+    // With nothing coming, the timeout ends the wait on the thread.
+    let idle = task.run(fn() => task.select([jobs], timeout: 0.05))
+    print("{idle.join()?}")
+    return ok(())
+}
+
+// expect: some("total 6")
+// expect: none
