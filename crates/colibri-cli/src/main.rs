@@ -401,7 +401,10 @@ fn main() -> ExitCode {
 /// `colibri run -- build` has no FILE: the words after `--` are the program's arguments, and
 /// the first of them must not be read as the file. clap fills `file` with it, so when the
 /// command line has `--` before that word, it goes back to the arguments.
-fn file_after_dashes(file: Option<PathBuf>, mut args: Vec<String>) -> (Option<PathBuf>, Vec<String>) {
+fn file_after_dashes(
+    file: Option<PathBuf>,
+    mut args: Vec<String>,
+) -> (Option<PathBuf>, Vec<String>) {
     let Some(first) = file else {
         return (None, args);
     };
@@ -409,8 +412,14 @@ fn file_after_dashes(file: Option<PathBuf>, mut args: Vec<String>) -> (Option<Pa
     let dashes = argv.iter().position(|a| a == "--");
     let at = argv.iter().position(|a| a.as_os_str() == first.as_os_str());
     let after = match (dashes, at) {
-        (Some(d), Some(_)) => argv.get(d + 1).is_some_and(|a| a.as_os_str() == first.as_os_str())
-            && !argv[..d].iter().skip(2).any(|a| a.as_os_str() == first.as_os_str()),
+        (Some(d), Some(_)) => {
+            argv.get(d + 1)
+                .is_some_and(|a| a.as_os_str() == first.as_os_str())
+                && !argv[..d]
+                    .iter()
+                    .skip(2)
+                    .any(|a| a.as_os_str() == first.as_os_str())
+        }
         _ => false,
     };
     if after {

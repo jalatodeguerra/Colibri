@@ -151,10 +151,7 @@ pub fn work_of(op: Builtin, recv: Option<&Value>) -> Option<usize> {
         return None;
     }
     // These make a list entry for each byte, so each byte is a step.
-    let per_element = matches!(
-        op,
-        B::StrChars | B::StrBytes | B::BytesToList | B::StrSplit
-    );
+    let per_element = matches!(op, B::StrChars | B::StrBytes | B::BytesToList | B::StrSplit);
     Some(match recv? {
         Value::List(l) => l.len(),
         Value::Str(s) if per_element => s.len(),

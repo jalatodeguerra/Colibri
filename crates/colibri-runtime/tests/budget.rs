@@ -761,5 +761,8 @@ fn an_endless_loop_of_large_slices_still_runs_out() {
     let err = spin.call(&mut vm, ()).unwrap_err();
     let text = err.render(false);
     // The failing call was a 4 MB copy, and the report names it.
-    assert!(text.contains("note: the last call, `slice` of 4000000 bytes"), "{text}");
+    assert!(
+        text.contains("note: the last call, `slice` of 4000000 bytes"),
+        "{text}"
+    );
 }
