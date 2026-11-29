@@ -272,7 +272,9 @@ A few rules:
   channel ends the process at once, with exit code 130 (`SIGINT`) or 143 (`SIGTERM`), and no
   `defer` runs. So a program that is busy in a loop that never waits, or that never reads its
   channel, is ended by the second Ctrl-C; and a shutdown that takes the first signal and then
-  hangs is ended by the third.
+  hangs is ended by the third. A program that keeps reading its channel in a loop takes every
+  Ctrl-C itself and is never ended this way: stop it with `SIGKILL` (`kill -9`) or give it its own
+  way out.
 - A program that never called it, or let go of all its channels, is ended by the signal as before
   (the exit status says it was killed by the signal).
 - Only the main program asks. `os.interrupted()` in a thread task panics; call it in `main` and
