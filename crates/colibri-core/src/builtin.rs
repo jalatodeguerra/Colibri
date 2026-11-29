@@ -52,6 +52,7 @@ fn int_of(v: &Value) -> Option<i64> {
 pub const BYTES_PER_STEP: usize = 64;
 
 /// The steps a bulk pass over `bytes` bytes costs.
+#[doc(hidden)]
 #[inline]
 pub fn bytes_steps(bytes: usize) -> usize {
     bytes / BYTES_PER_STEP
@@ -88,7 +89,6 @@ pub fn work_of(op: Builtin, recv: Option<&Value>) -> Option<usize> {
             | B::ListContains
             | B::ListIndexOf
             | B::ListReverse
-            | B::ListExtend
             | B::ListMap
             | B::ListFilter
             | B::ListRetain
@@ -106,7 +106,6 @@ pub fn work_of(op: Builtin, recv: Option<&Value>) -> Option<usize> {
             | B::ListSum
             | B::ListJoin
             | B::ListZip
-            | B::ListFlatMap
             | B::ListSorted
             | B::ListSortedBy
             | B::ListDedup
@@ -132,7 +131,6 @@ pub fn work_of(op: Builtin, recv: Option<&Value>) -> Option<usize> {
             | B::StrTrim
             | B::StrToUpper
             | B::StrToLower
-            | B::StrReplace
             | B::StrFind
             | B::StrRFind
             | B::StrSplitOnce
@@ -577,6 +575,8 @@ pub trait Builtins: Engine {
                 let Some(other) = args.get(1).and_then(list_of) else {
                     return Err(self.internal(fiber, span, "ill-typed built-in call"));
                 };
+                // What is added is what is charged (not the receiver, which is not touched).
+                self.charge_bulk(fiber, span, other.len(), Builtin::ListExtend, 0)?;
                 // `xs.extend(xs)` doubles the list in one statement.
                 self.mem_reserve(
                     fiber,

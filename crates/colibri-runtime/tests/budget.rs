@@ -501,7 +501,8 @@ fn the_closure_built_ins_cost_a_step_for_each_element_and_the_calls_of_the_closu
         ("xs.find(fn(x) => x == 5)", 12),
         ("xs.find_index(fn(x) => x == 5)", 12),
         ("xs.fold(0, fn(a, x) => a + x)", 18),
-        ("xs.flat_map(fn(x) => [x, x]).len()", 18),
+        // 7 elements, 14 added: what it adds is what it costs
+        ("xs.flat_map(fn(x) => [x, x]).len()", 25),
         ("xs.sorted_by(fn(a, b) => a - b).len()", 25),
         ("some(1).map(fn(x) => x + 1)", 5),
         ("some(1).and_then(fn(x) => some(x + 1))", 5),
@@ -768,20 +769,6 @@ fn an_endless_loop_of_large_slices_still_runs_out() {
 }
 
 #[test]
-fn a_small_list_slice_of_a_large_list_is_charged_and_costs_only_its_range() {
-    // 50,000 slices of one element of a 200,000-element list: a whole-list copy each time
-    // would take minutes; charged and copied by range it is quick, and 50k slices fit the budget.
-    let (mut vm, _) = vm_with(5_000_000);
-    vm.load_source(
-        "lslice.colibri",
-        "fn run() -> int {\n    let mut xs: List[int] = []\n    for i in 0..200000 {\n        xs.push(i)\n    }\n    let mut n = 0\n    for i in 0..50000 {\n        n += xs[i..i + 1].len()\n    }\n    return n\n}\n",
-    )
-    .unwrap();
-    let run = vm.get_fn::<(), i64>("run").unwrap();
-    assert_eq!(run.call(&mut vm, ()).unwrap(), 50000);
-}
-
-#[test]
 fn replace_pad_and_join_are_charged_by_their_output() {
     // 64 KB of `a`, each replaced by 40 bytes: 2.5 MB out per call, ~40k steps; a budget of
     // 1M cannot afford 100 of them.
@@ -807,4 +794,102 @@ fn replace_pad_and_join_are_charged_by_their_output() {
         spin.call(&mut vm, ()).unwrap_err(),
         colibri::Error::BudgetExhausted { .. }
     ));
+}
+
+/// Runs `source`'s `spin()` under `budget` and says whether the budget ran out.
+fn runs_out(budget: u64, source: &str) -> bool {
+    let (mut vm, _) = vm_with(budget);
+    vm.load_source("spin.colibri", source).unwrap();
+    let spin = vm.get_fn::<(), ()>("spin").unwrap();
+    match spin.call(&mut vm, ()) {
+        Ok(()) => false,
+        Err(colibri::Error::BudgetExhausted { .. }) => true,
+        Err(other) => panic!("{other:?}"),
+    }
+}
+
+/// A list of `n` ints, as the start of a program.
+fn list_of(n: usize) -> String {
+    format!(
+        "fn make() -> List[int] {{\n    let mut xs: List[int] = []\n    for i in 0..{n} {{\n        xs.push(i)\n    }}\n    return xs\n}}\n"
+    )
+}
+
+#[test]
+fn list_slices_are_charged_by_their_range_and_run_out_when_they_add_up() {
+    // 1000-element slices cost about 1000 steps each: 600 of them (600k) fit in 1M, 2000 do
+    // not. Charged by the 5000-element receiver, even the first would not fit in a few runs.
+    let body = |n: usize| {
+        format!(
+            "{}fn spin() {{\n    let xs = make()\n    for i in 0..{n} {{\n        let s = xs[0..1000]\n    }}\n}}\n",
+            list_of(5000)
+        )
+    };
+    assert!(!runs_out(1_000_000, &body(600)));
+    assert!(runs_out(1_000_000, &body(2000)));
+}
+
+#[test]
+fn extend_and_flat_map_are_charged_by_what_they_add() {
+    // `a.extend(xs)` of 2000 elements costs 2000 steps, whatever the length of `a`.
+    let extend = |n: usize| {
+        format!(
+            "{}fn spin() {{\n    let xs = make()\n    for i in 0..{n} {{\n        let mut a: List[int] = []\n        a.extend(xs)\n    }}\n}}\n",
+            list_of(2000)
+        )
+    };
+    assert!(!runs_out(1_000_000, &extend(200)));
+    assert!(runs_out(1_000_000, &extend(2000)));
+    let flat = |n: usize| {
+        format!(
+            "{}fn spin() {{\n    let xs = make()\n    let one = [1]\n    let r = one.flat_map(fn(x: int) => xs)\n    for i in 0..{n} {{\n        let r = one.flat_map(fn(x: int) => xs)\n    }}\n}}\n",
+            list_of(2000)
+        )
+    };
+    assert!(!runs_out(1_000_000, &flat(200)));
+    assert!(runs_out(1_000_000, &flat(2000)));
+}
+
+#[test]
+fn join_is_charged_by_its_output() {
+    // Eight 64 KB strings joined: 512 KB out, ~8k steps and the items; 300 of them are over 2M.
+    let src = |n: usize| {
+        format!(
+            "fn spin() {{\n    let big = \"\".pad_left(65536)\n    let parts = [big, big, big, big, big, big, big, big]\n    for i in 0..{n} {{\n        let r = parts.join(\"\")\n    }}\n}}\n"
+        )
+    };
+    assert!(!runs_out(2_000_000, &src(10)));
+    assert!(runs_out(2_000_000, &src(1000)));
+}
+
+#[test]
+fn replace_is_charged_by_what_it_built() {
+    // No match: the output is the 64 KB input (1024 steps), however long the replacement is.
+    let src = |pat: &str, n: usize| {
+        format!(
+            "fn spin() {{\n    let s = \"\".pad_left(65536)\n    let t = \"\".pad_left(1000)\n    for i in 0..{n} {{\n        let r = s.replace(\"{pat}\", t)\n    }}\n}}\n"
+        )
+    };
+    assert!(!runs_out(1_000_000, &src("z", 500)));
+    // Every byte matches: 64 MB out per call.
+    assert!(runs_out(1_000_000, &src(" ", 5)));
+}
+
+#[test]
+fn string_concatenation_and_interpolation_are_charged_by_the_result() {
+    let plus = |n: usize| {
+        format!(
+            "fn spin() {{\n    let s = \"\".pad_left(65536)\n    for i in 0..{n} {{\n        let r = s + s\n    }}\n}}\n"
+        )
+    };
+    // 128 KB out = 2048 steps per `+`: 100 fit in 1M, 2000 do not.
+    assert!(!runs_out(1_000_000, &plus(100)));
+    assert!(runs_out(1_000_000, &plus(2000)));
+    let interp = |n: usize| {
+        format!(
+            "fn spin() {{\n    let s = \"\".pad_left(65536)\n    for i in 0..{n} {{\n        let r = \"{{s}}-{{s}}-{{s}}\"\n    }}\n}}\n"
+        )
+    };
+    assert!(!runs_out(1_000_000, &interp(100)));
+    assert!(runs_out(1_000_000, &interp(2000)));
 }

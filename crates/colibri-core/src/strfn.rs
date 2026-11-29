@@ -228,13 +228,16 @@ pub trait StrOps: Engine {
                 if to.len() > from.len() {
                     // At most one match per `from.len()` bytes, each now `to.len()` long.
                     let size = (text.len() / from.len()).saturating_mul(to.len());
-                    // The output is what is built, so it is what is charged.
-                    let steps = crate::builtin::bytes_steps(size);
-                    self.charge_bulk(fiber, span, steps, Builtin::StrReplace, size)?;
                     // The result, and the `Rc<str>` made from it.
                     self.mem_reserve(fiber, span, size.saturating_mul(2))?;
                 }
-                Value::str(&text.replace(&**from, to))
+                let replaced = text.replace(&**from, to);
+                // What was built is what is charged, so a call with no match stays cheap.
+                // The bigger of what was scanned and what was built.
+                let bytes = replaced.len().max(text.len());
+                let steps = crate::builtin::bytes_steps(bytes);
+                self.charge_bulk(fiber, span, steps, Builtin::StrReplace, bytes)?;
+                Value::str(&replaced)
             }
             Builtin::StrSlice => {
                 let (lo, hi) = self.slice_bounds(fiber, args, text.len(), "string", span)?;
