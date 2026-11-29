@@ -503,7 +503,7 @@ impl FnCtx<'_, '_> {
             )
             .with_label(decl, format!("`{name}` is declared here as a constant"))
             .with_hint(format!(
-                "a constant never changes, not even inside: copy it with `{name}.clone()` into a `let mut`, or declare it with `let mut` at the top of the module"
+                "a constant never changes, not even inside: copy it with `{name}.clone()` into a `let`, or declare it with `let mut` at the top of the module"
             )),
         );
     }

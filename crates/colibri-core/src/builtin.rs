@@ -174,6 +174,9 @@ pub fn work_of(op: Builtin, recv: Option<&Value>) -> Option<usize> {
             usize::try_from(r.len().min(cap)).unwrap_or(usize::MAX)
         }
         Value::Obj(o) => match o.field(1) {
+            Some(Value::Int(n)) if op == B::StrBuilderToStr => {
+                bytes_steps(usize::try_from(n).unwrap_or(0))
+            }
             Some(Value::Int(n)) => usize::try_from(n).unwrap_or(0),
             _ => return None,
         },

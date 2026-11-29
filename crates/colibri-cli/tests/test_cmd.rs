@@ -789,3 +789,27 @@ fn the_default_budget_covers_slicing_a_100k_line_text() {
         stderr(&out)
     );
 }
+
+#[test]
+fn run_with_dashes_first_is_not_fooled_by_an_option_value_of_the_same_word() {
+    let dir = folder(
+        "run-dashes-value",
+        &[
+            (
+                "colibri.toml",
+                "[package]\nname = \"demo\"\n\n[features]\nx = []\n",
+            ),
+            (
+                "main.colibri",
+                "import os\n\nfn main() {\n    print(os.args().join(\"|\"))\n}\n",
+            ),
+        ],
+    );
+    let out = colibri_command()
+        .current_dir(&dir)
+        .args(["run", "--feature", "x", "--", "x", "y"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "x|y", "{}", stderr(&out));
+}

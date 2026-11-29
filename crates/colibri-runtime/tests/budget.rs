@@ -766,3 +766,45 @@ fn an_endless_loop_of_large_slices_still_runs_out() {
         "{text}"
     );
 }
+
+#[test]
+fn a_small_list_slice_of_a_large_list_is_charged_and_costs_only_its_range() {
+    // 50,000 slices of one element of a 200,000-element list: a whole-list copy each time
+    // would take minutes; charged and copied by range it is quick, and 50k slices fit the budget.
+    let (mut vm, _) = vm_with(5_000_000);
+    vm.load_source(
+        "lslice.colibri",
+        "fn run() -> int {\n    let mut xs: List[int] = []\n    for i in 0..200000 {\n        xs.push(i)\n    }\n    let mut n = 0\n    for i in 0..50000 {\n        n += xs[i..i + 1].len()\n    }\n    return n\n}\n",
+    )
+    .unwrap();
+    let run = vm.get_fn::<(), i64>("run").unwrap();
+    assert_eq!(run.call(&mut vm, ()).unwrap(), 50000);
+}
+
+#[test]
+fn replace_pad_and_join_are_charged_by_their_output() {
+    // 64 KB of `a`, each replaced by 40 bytes: 2.5 MB out per call, ~40k steps; a budget of
+    // 1M cannot afford 100 of them.
+    let (mut vm, _) = vm_with(1_000_000);
+    vm.load_source(
+        "rep.colibri",
+        "fn spin() {\n    let s = \"\".pad_left(65536)\n    let t = \"\".pad_left(40)\n    for i in 0..100 {\n        let r = s.replace(\" \", t)\n    }\n}\n",
+    )
+    .unwrap();
+    let spin = vm.get_fn::<(), ()>("spin").unwrap();
+    assert!(matches!(
+        spin.call(&mut vm, ()).unwrap_err(),
+        colibri::Error::BudgetExhausted { .. }
+    ));
+    let (mut vm, _) = vm_with(1_000_000);
+    vm.load_source(
+        "pad.colibri",
+        "fn spin() {\n    for i in 0..100 {\n        let r = \"\".pad_left(10000000)\n    }\n}\n",
+    )
+    .unwrap();
+    let spin = vm.get_fn::<(), ()>("spin").unwrap();
+    assert!(matches!(
+        spin.call(&mut vm, ()).unwrap_err(),
+        colibri::Error::BudgetExhausted { .. }
+    ));
+}

@@ -34,12 +34,24 @@ pub const FROZEN_MESSAGE: &str =
 
 /// Freezes every list, map, set and class object that `v` reaches, once (a `const`'s value:
 /// nothing in it can change afterwards, through any name or any thread's copy). A closure's
-/// captures are not followed: a closure's environment is not a place a program can write.
+/// captures are not followed: a list a `const` closure captures stays writable (the guide says so).
 pub fn freeze_deep(v: &Value) {
     // A work list, not recursion: a constant can nest as deep as its initialiser built it.
     let mut seen = std::collections::HashSet::new();
     let mut todo = vec![v.clone()];
     while let Some(v) = todo.pop() {
+        // Structs, tuples, enums and interface values are shared by reference count too, and a
+        // value built from itself twice per level (a shared DAG) must be walked once.
+        let shared = match &v {
+            Value::Struct(s) => Some(Rc::as_ptr(s) as *const () as usize),
+            Value::Tuple(t) => Some(Rc::as_ptr(t) as *const () as usize),
+            Value::Enum(e) => Some(Rc::as_ptr(e) as *const () as usize),
+            Value::Dyn(d) => Some(Rc::as_ptr(d) as *const () as usize),
+            _ => None,
+        };
+        if shared.is_some_and(|p| !seen.insert(p)) {
+            continue;
+        }
         match &v {
             Value::List(l) => {
                 if seen.insert(Rc::as_ptr(l) as usize) {

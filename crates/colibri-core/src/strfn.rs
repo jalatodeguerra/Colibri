@@ -164,6 +164,8 @@ pub trait StrOps: Engine {
                     return Err(self.panic(fiber, span, "the width is more than a gigabyte"));
                 }
                 let fill_len = width.saturating_sub(len).saturating_mul(fill.len_utf8());
+                let steps = crate::builtin::bytes_steps(fill_len);
+                self.charge_bulk(fiber, span, steps, op, fill_len)?;
                 // The padding, and the text made of it.
                 self.mem_reserve(
                     fiber,
@@ -226,6 +228,9 @@ pub trait StrOps: Engine {
                 if to.len() > from.len() {
                     // At most one match per `from.len()` bytes, each now `to.len()` long.
                     let size = (text.len() / from.len()).saturating_mul(to.len());
+                    // The output is what is built, so it is what is charged.
+                    let steps = crate::builtin::bytes_steps(size);
+                    self.charge_bulk(fiber, span, steps, Builtin::StrReplace, size)?;
                     // The result, and the `Rc<str>` made from it.
                     self.mem_reserve(fiber, span, size.saturating_mul(2))?;
                 }

@@ -105,6 +105,7 @@ pub enum Error {
     Registration { name: String, message: String },
     /// The instruction budget ran out (EMBEDDING §5). The `Vm` stays usable; the next entry gets
     /// a fresh allotment.
+    #[non_exhaustive]
     BudgetExhausted {
         /// Where the script was when the budget ran out; `None` if nothing was running.
         location: Option<Location>,

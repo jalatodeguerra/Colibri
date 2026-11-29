@@ -408,20 +408,21 @@ fn file_after_dashes(
     let Some(first) = file else {
         return (None, args);
     };
+    // The words before the first `--` alone say whether a FILE came before it (a value of an
+    // option, such as `--feature x`, is not one).
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let dashes = argv.iter().position(|a| a == "--");
-    let at = argv.iter().position(|a| a.as_os_str() == first.as_os_str());
-    let after = match (dashes, at) {
-        (Some(d), Some(_)) => {
-            argv.get(d + 1)
-                .is_some_and(|a| a.as_os_str() == first.as_os_str())
-                && !argv[..d]
-                    .iter()
-                    .skip(2)
-                    .any(|a| a.as_os_str() == first.as_os_str())
-        }
-        _ => false,
-    };
+    let after = argv.iter().position(|a| a == "--").is_some_and(|d| {
+        matches!(
+            Cli::try_parse_from(&argv[..d]),
+            Ok(Cli {
+                command: Command::Run {
+                    args: RunArgs { file: None, .. },
+                    ..
+                },
+                ..
+            })
+        )
+    });
     if after {
         args.insert(0, first.to_string_lossy().into_owned());
         (None, args)

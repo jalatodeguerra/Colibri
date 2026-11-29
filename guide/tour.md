@@ -88,8 +88,9 @@ is frozen as soon as it is built, so nothing can change it, through any name for
 thread. `PRIMES.push(11)` and `TABLE["k"] = 1` on a `const` are compile errors; the same change
 through an alias (`let a = PRIMES`, then `a.push(11)`) panics with ``cannot modify a frozen value
 (it is a `const`, or it came from `Shared`)``. To change the data, make a copy with `clone()`
-into a `let mut`, or declare the value with `let mut` if it is state of the module. The main
-thread and every task see the same constant.
+into a `let`, or declare the value with `let mut` if it is state of the module. The main
+thread and every task see the same constant. (A list that a closure in a `const` captures is not
+covered: only what the constant itself holds is frozen.)
 
 ```colibri
 const LIMIT = 3
