@@ -796,7 +796,9 @@ including unsaved buffers, re-checked a moment after you stop typing, or at once
 needs the result), hover with types and signatures, completion, go to definition,
 find references, rename, the outline of a file, and formatting. A rename is refused, with the
 reason, where the editor cannot be sure to change every use. A VS Code extension with syntax
-highlighting and the language client is in [`editors/vscode`](editors/vscode/README.md).
+highlighting and the language client is in [`editors/vscode`](editors/vscode/README.md); each
+release has it as a `.vsix` (`code --install-extension colibri-vscode-VERSION.vsix`). A Zed
+extension is in [`editors/zed`](editors/zed/README.md).
 
 ### Debugging
 

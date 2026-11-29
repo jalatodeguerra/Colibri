@@ -21,13 +21,76 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      # The VS Code extension has no build step or test runner: its manifest is checked here
-      # (the debugger it contributes, against the launch attributes the adapter reads).
+
+  # The VS Code extension, as it ships: the manifest is checked (the debugger it contributes,
+  # against the launch attributes the adapter reads), the client is bundled with esbuild and
+  # packaged as a .vsix, and that .vsix is installed into a real VS Code on each system, which
+  # opens a file and gets diagnostics and formatting from the debug `colibri lsp` built here
+  # (`editors/vscode/test/run.mjs`). The .vsix of the Linux run is kept as an artifact.
+  vscode:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: VS Code extension manifest
+          cache: npm
+          cache-dependency-path: editors/vscode/package-lock.json
+      - name: Manifest
         run: node editors/vscode/check-package.mjs
+      - run: cargo build -p colibri-lang --bin colibri
+      - name: Bundle and package the .vsix
+        working-directory: editors/vscode
+        run: |
+          npm ci
+          npm run package
+      - name: The .vsix in VS Code
+        working-directory: editors/vscode
+        env:
+          COLIBRI: ${{ github.workspace }}/target/debug/colibri${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a node test/run.mjs
+          else
+            node test/run.mjs
+          fi
+      - uses: actions/upload-artifact@v4
+        if: ${{ matrix.os == 'ubuntu-latest' }}
+        with:
+          name: colibri-vscode
+          path: editors/vscode/colibri.vsix
+          if-no-files-found: error
+
+  # The Zed extension and its tree-sitter grammar (`editors/zed/check.sh`): the committed parser
+  # is what `tree-sitter generate` makes, the grammar's tests pass, every valid `.colibri` file
+  # in the repo parses with no error node, the queries compile, and the extension builds to wasm.
+  zed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-wasip2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: editors/zed
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install -g tree-sitter-cli@0.27.2
+      - run: bash editors/zed/check.sh
 
   # The engine crates must keep building for the web (`target_family = "wasm"`): no threads, no
   # `std::time::Instant`, no disk, no FFI. Nothing runs here; the build is the proof.

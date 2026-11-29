@@ -194,12 +194,22 @@
       }
     ]
   },
-  "main": "./extension.js",
+  "main": "./dist/extension.js",
   "activationEvents": [
     "onLanguage:colibri",
     "onDebug"
   ],
+  "scripts": {
+    "bundle": "esbuild extension.js --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --target=node18 --minify",
+    "vscode:prepublish": "npm run bundle && node -e \"require('fs').copyFileSync('../../LICENSE', 'LICENSE')\"",
+    "package": "vsce package --no-dependencies --baseContentUrl https://github.com/jalatodeguerra/Colibri/blob/main/editors/vscode --baseImagesUrl https://github.com/jalatodeguerra/Colibri/raw/main/editors/vscode --out colibri.vsix"
+  },
   "dependencies": {
     "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@vscode/test-electron": "^3.1.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2"
   }
 }

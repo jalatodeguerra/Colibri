@@ -44,7 +44,7 @@ class DebugConfigurationProvider {
 }
 
 function activate(context) {
-  // The debugger first: it does not need the language client's npm dependency.
+  // The debugger first, so that it works even when the language server cannot start.
   context.subscriptions.push(
     vscode.debug.registerDebugAdapterDescriptorFactory("colibri", new DebugAdapterFactory()),
     vscode.debug.registerDebugConfigurationProvider("colibri", new DebugConfigurationProvider()),
@@ -53,7 +53,7 @@ function activate(context) {
     startLanguageClient(context);
   } catch (e) {
     vscode.window.showWarningMessage(
-      `Colibri: the language server did not start (${e.message}). Run \`npm install\` in the extension folder.`,
+      `Colibri: the language server did not start (${e.message}).`,
     );
   }
 }
@@ -74,7 +74,12 @@ function startLanguageClient(context) {
   };
   client = new LanguageClient("colibri", "Colibri", serverOptions, clientOptions);
   context.subscriptions.push(client);
-  client.start();
+  // A missing `colibri` executable shows up here, not as an exception.
+  client.start().catch((e) => {
+    vscode.window.showWarningMessage(
+      `Colibri: could not start \`${colibriPath()} lsp\` (${e.message}). Install colibri and put it on your PATH, or set \`colibri.server.path\`.`,
+    );
+  });
 }
 
 function deactivate() {

@@ -1,0 +1,263 @@
+==================
+a line break ends a statement
+==================
+
+fn f() {
+    let a = g()
+    -a
+    (b)
+}
+
+---
+
+(source_file
+  (function_definition
+    (identifier)
+    (parameters)
+    (block
+      (let_declaration
+        (identifier)
+        (call_expression
+          (identifier)
+          (arguments)))
+      (expression_statement
+        (unary_expression
+          (identifier)))
+      (expression_statement
+        (parenthesized_expression
+          (identifier))))))
+
+==================
+method chains and or continue the line
+==================
+
+let v = xs
+    .map(fn(x) => x + 1)
+    .filter(fn(x) { return x > 2 })
+let r = read(p)
+    or "default"
+
+---
+
+(source_file
+  (let_declaration
+    (identifier)
+    (call_expression
+      (field_expression
+        (call_expression
+          (field_expression
+            (identifier)
+            (field_identifier))
+          (arguments
+            (argument
+              (closure_expression
+                (parameters
+                  (parameter
+                    (identifier)))
+                (expression_body
+                  (binary_expression
+                    (identifier)
+                    (integer_literal)))))))
+        (field_identifier))
+      (arguments
+        (argument
+          (closure_expression
+            (parameters
+              (parameter
+                (identifier)))
+            (block
+              (return_statement
+                (binary_expression
+                  (identifier)
+                  (integer_literal)))))))))
+  (let_declaration
+    (identifier)
+    (or_expression
+      (call_expression
+        (identifier)
+        (arguments
+          (argument
+            (identifier))))
+      (string_literal
+        (string_content)))))
+
+==================
+control flow
+==================
+
+fn f() {
+    if x == y { z } else if let some(q) = w { q } else { 0 }
+    'outer: for mut i in 0..=10 { break 'outer }
+    while let some(n) = it.next() { continue }
+    defer { close(f) }
+    while cond { x += 1 }
+}
+
+---
+
+(source_file
+  (function_definition
+    (identifier)
+    (parameters)
+    (block
+      (expression_statement
+        (if_expression
+          (binary_expression
+            (identifier)
+            (identifier))
+          (block
+            (expression_statement
+              (identifier)))
+          (else_clause
+            (if_let_expression
+              (wrapper_pattern
+                (identifier))
+              (identifier)
+              (block
+                (expression_statement
+                  (identifier)))
+              (else_clause
+                (block
+                  (expression_statement
+                    (integer_literal))))))))
+      (labeled_loop
+        (label)
+        (for_statement
+          (identifier)
+          (range_expression
+            (integer_literal)
+            (integer_literal))
+          (block
+            (break_statement
+              (label)))))
+      (while_let_statement
+        (wrapper_pattern
+          (identifier))
+        (call_expression
+          (field_expression
+            (identifier)
+            (field_identifier))
+          (arguments))
+        (block
+          (continue_statement)))
+      (defer_statement
+        (block
+          (expression_statement
+            (call_expression
+              (identifier)
+              (arguments
+                (argument
+                  (identifier)))))))
+      (while_statement
+        (identifier)
+        (block
+          (assignment_statement
+            (identifier)
+            (integer_literal)))))))
+
+==================
+match with arms on separate lines
+==================
+
+match s {
+    .Circle(r) => 3.14 * r * r
+    Shape.Rect(w, h) if w > 0 => w * h
+    some(x) | none => { return 1 }
+    -5..=5 => return 2
+    _ => x = 3
+}
+
+---
+
+(source_file
+  (expression_statement
+    (match_expression
+      (identifier)
+      (match_block
+        (match_arm
+          (variant_pattern
+            (pattern_path
+              (identifier))
+            (identifier))
+          (binary_expression
+            (binary_expression
+              (float_literal)
+              (identifier))
+            (identifier)))
+        (match_arm
+          (variant_pattern
+            (pattern_path
+              (identifier)
+              (identifier))
+            (identifier)
+            (identifier))
+          (binary_expression
+            (identifier)
+            (integer_literal))
+          (binary_expression
+            (identifier)
+            (identifier)))
+        (match_arm
+          (or_pattern
+            (wrapper_pattern
+              (identifier))
+            (none_pattern))
+          (block
+            (return_statement
+              (integer_literal))))
+        (match_arm
+          (range_pattern
+            (negative_literal
+              (integer_literal))
+            (integer_literal))
+          (return_statement
+            (integer_literal)))
+        (match_arm
+          (wildcard_pattern)
+          (assignment_statement
+            (identifier)
+            (integer_literal)))))))
+
+==================
+struct literals are not blocks in conditions
+==================
+
+if p == q { go() }
+let p = Point { x: 1, y: 2, ..base }
+for x in items { print(x) }
+
+---
+
+(source_file
+  (expression_statement
+    (if_expression
+      (binary_expression
+        (identifier)
+        (identifier))
+      (block
+        (expression_statement
+          (go_expression
+            (tuple_expression))))))
+  (let_declaration
+    (identifier)
+    (struct_expression
+      (identifier)
+      (field_initializer_list
+        (field_initializer
+          (identifier)
+          (integer_literal))
+        (field_initializer
+          (identifier)
+          (integer_literal))
+        (base_initializer
+          (identifier)))))
+  (for_statement
+    (identifier)
+    (identifier)
+    (block
+      (expression_statement
+        (call_expression
+          (identifier)
+          (arguments
+            (argument
+              (identifier))))))))

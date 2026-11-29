@@ -1,0 +1,282 @@
+==================
+function with generics and return type
+==================
+
+pub fn max[T: Ord](a: T, b: T) -> T {
+    if a > b { return a }
+    b
+}
+
+---
+
+(source_file
+  (function_definition
+    (visibility_modifier)
+    (identifier)
+    (type_parameters
+      (type_parameter
+        (type_identifier)
+        (trait_bounds
+          (type_identifier))))
+    (parameters
+      (parameter
+        (identifier)
+        (type_identifier))
+      (parameter
+        (identifier)
+        (type_identifier)))
+    (type_identifier)
+    (block
+      (expression_statement
+        (if_expression
+          (binary_expression
+            (identifier)
+            (identifier))
+          (block
+            (return_statement
+              (identifier)))))
+      (expression_statement
+        (identifier)))))
+
+==================
+function with expression body and default
+==================
+
+fn double(x: int, by: int = 2) -> int => x * by
+
+---
+
+(source_file
+  (function_definition
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (type_identifier))
+      (parameter
+        (identifier)
+        (type_identifier)
+        (integer_literal)))
+    (type_identifier)
+    (expression_body
+      (binary_expression
+        (identifier)
+        (identifier)))))
+
+==================
+struct class and enum
+==================
+
+pub struct Point { x: float, y: float = 0.0 }
+class Node[T] {
+    value: T
+    next: weak Node[T]?
+}
+enum Shape {
+    Circle(float)
+    Rect(w: float, h: float)
+    Dot
+}
+
+---
+
+(source_file
+  (struct_definition
+    (visibility_modifier)
+    (type_identifier)
+    (field_declaration_list
+      (field_declaration
+        (identifier)
+        (type_identifier))
+      (field_declaration
+        (identifier)
+        (type_identifier)
+        (float_literal))))
+  (struct_definition
+    (type_identifier)
+    (type_parameters
+      (type_parameter
+        (type_identifier)))
+    (field_declaration_list
+      (field_declaration
+        (identifier)
+        (type_identifier))
+      (field_declaration
+        (identifier)
+        (weak_type
+          (optional_type
+            (generic_type
+              (type_identifier)
+              (type_arguments
+                (type_identifier))))))))
+  (enum_definition
+    (type_identifier)
+    (enum_variant_list
+      (enum_variant
+        (identifier)
+        (variant_payload
+          (type_identifier)))
+      (enum_variant
+        (identifier)
+        (variant_payload
+          (variant_field
+            (identifier)
+            (type_identifier))
+          (variant_field
+            (identifier)
+            (type_identifier))))
+      (enum_variant
+        (identifier)))))
+
+==================
+interface and impl
+==================
+
+interface Shape {
+    fn area(self) -> float
+}
+impl Shape for Circle {
+    fn area(self) -> float => 3.14 * self.r * self.r
+}
+impl[T] List[T] {
+    pub fn first(self) -> T? { self.get(0) }
+}
+
+---
+
+(source_file
+  (interface_definition
+    (type_identifier)
+    (declaration_list
+      (function_definition
+        (identifier)
+        (parameters
+          (self_parameter))
+        (type_identifier))))
+  (impl_definition
+    (type_identifier)
+    (type_identifier)
+    (declaration_list
+      (function_definition
+        (identifier)
+        (parameters
+          (self_parameter))
+        (type_identifier)
+        (expression_body
+          (binary_expression
+            (binary_expression
+              (float_literal)
+              (field_expression
+                (self)
+                (field_identifier)))
+            (field_expression
+              (self)
+              (field_identifier)))))))
+  (impl_definition
+    (type_parameters
+      (type_parameter
+        (type_identifier)))
+    (generic_type
+      (type_identifier)
+      (type_arguments
+        (type_identifier)))
+    (declaration_list
+      (function_definition
+        (visibility_modifier)
+        (identifier)
+        (parameters
+          (self_parameter))
+        (optional_type
+          (type_identifier))
+        (block
+          (expression_statement
+            (call_expression
+              (field_expression
+                (self)
+                (field_identifier))
+              (arguments
+                (argument
+                  (integer_literal))))))))))
+
+==================
+imports attributes and tests
+==================
+
+import std.fmt
+import std.math as m
+import model.{Entry, level as lvl}
+
+@when(debug)
+const LIMIT = 10
+
+type Pair[A, B] = (A, B)
+
+extern "C" {
+    fn puts(s: str) -> int
+}
+
+test "adds" {
+    assert_eq(1 + 1, 2)
+}
+
+---
+
+(source_file
+  (import_declaration
+    (identifier)
+    (identifier))
+  (import_declaration
+    (identifier)
+    (identifier)
+    (identifier))
+  (import_declaration
+    (identifier)
+    (import_list
+      (import_name
+        (identifier))
+      (import_name
+        (identifier)
+        (identifier))))
+  (attribute_item
+    (identifier)
+    (arguments
+      (argument
+        (identifier))))
+  (const_declaration
+    (identifier)
+    (integer_literal))
+  (type_alias
+    (type_identifier)
+    (type_parameters
+      (type_parameter
+        (type_identifier))
+      (type_parameter
+        (type_identifier)))
+    (tuple_type
+      (type_identifier)
+      (type_identifier)))
+  (extern_block
+    (string_literal
+      (string_content))
+    (declaration_list
+      (function_definition
+        (identifier)
+        (parameters
+          (parameter
+            (identifier)
+            (type_identifier)))
+        (type_identifier))))
+  (test_definition
+    (string_literal
+      (string_content))
+    (block
+      (expression_statement
+        (call_expression
+          (identifier)
+          (arguments
+            (argument
+              (binary_expression
+                (integer_literal)
+                (integer_literal)))
+            (argument
+              (integer_literal))))))))

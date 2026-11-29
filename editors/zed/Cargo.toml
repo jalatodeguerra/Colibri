@@ -1,0 +1,19 @@
+[package]
+name = "colibri-zed"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/jalatodeguerra/Colibri"
+description = "Colibri language support for Zed"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+zed_extension_api = "0.7.0"
+
+# Standalone: this crate is built for wasm32-wasip2 by Zed, not as part of the repository's
+# workspace.
+[workspace]

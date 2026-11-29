@@ -1,6 +1,6 @@
 // Checks `package.json` of the extension without VS Code or npm: it parses, contributes the
 // `colibri` debugger with the launch attributes the adapter reads, and `extension.js` is
-// valid JavaScript. CI runs it: `node editors/vscode/check-package.mjs`.
+// valid JavaScript. CI runs it: `node editors/vscode/check-package.mjs`. Then CI builds the .vsix.
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -16,7 +16,14 @@ const pkg = JSON.parse(readFileSync(join(here, "package.json"), "utf8"));
 for (const key of ["name", "version", "publisher", "engines", "main", "contributes", "activationEvents"]) {
   check(pkg[key] !== undefined, `package.json has no \`${key}\``);
 }
-check(existsSync(join(here, pkg.main ?? "extension.js")), "`main` names a file that does not exist");
+// `main` is the bundle `npm run bundle` writes from `extension.js` (the .vsix ships only it).
+check(pkg.main === "./dist/extension.js", "`main` must be the bundle ./dist/extension.js");
+check(existsSync(join(here, "extension.js")), "the source extension.js does not exist");
+check(
+  /esbuild extension\.js .*--outfile=dist\/extension\.js/.test(pkg.scripts?.bundle ?? ""),
+  "the `bundle` script must build dist/extension.js from extension.js",
+);
+check(pkg.scripts?.["vscode:prepublish"]?.includes("npm run bundle"), "`vscode:prepublish` must run the bundle");
 check(pkg.activationEvents?.includes("onDebug"), "activationEvents lacks `onDebug`");
 
 const contributes = pkg.contributes ?? {};

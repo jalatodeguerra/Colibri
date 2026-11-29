@@ -1,0 +1,17 @@
+name = "Colibri"
+grammar = "colibri"
+path_suffixes = ["colibri"]
+line_comments = ["// ", "/// "]
+block_comment = { start = "/* ", prefix = "", end = " */", tab_size = 0 }
+autoclose_before = ";:.,=}])>"
+brackets = [
+    { start = "{", end = "}", close = true, newline = true },
+    { start = "[", end = "]", close = true, newline = true },
+    { start = "(", end = ")", close = true, newline = true },
+    { start = "\"", end = "\"", close = true, newline = false, not_in = ["string", "comment"] },
+    { start = "'", end = "'", close = true, newline = false, not_in = ["string", "comment"] },
+    { start = "/*", end = " */", close = true, newline = false, not_in = ["string", "comment"] },
+]
+word_characters = ["_"]
+tab_size = 4
+hard_tabs = false
