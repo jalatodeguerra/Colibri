@@ -241,6 +241,8 @@ pub trait StrOps: Engine {
                         format!("byte {bad} is not on a character boundary of the string"),
                     ));
                 }
+                let n = crate::builtin::bytes_steps(hi - lo);
+                self.charge_bulk(fiber, span, n, Builtin::StrSlice, hi - lo)?;
                 Value::str(&text[lo..hi])
             }
             _ => return Err(self.internal(fiber, span, "ill-typed built-in call")),

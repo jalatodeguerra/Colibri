@@ -30,7 +30,9 @@ fn vm_with(budget: u64) -> (colibri::Vm, colibri::SharedBuffer) {
 
 fn exhausted(err: &colibri::Error) -> (&Option<colibri::Location>, &Vec<colibri::StackFrame>) {
     match err {
-        colibri::Error::BudgetExhausted { location, stack } => (location, stack),
+        colibri::Error::BudgetExhausted {
+            location, stack, ..
+        } => (location, stack),
         other => panic!("expected the budget to run out, got {other:?}"),
     }
 }
@@ -727,4 +729,37 @@ fn short_coroutine_resumptions_add_up_to_safepoints() {
         assert_eq!((o.as_str(), s), ("done\n", steps), "slice {slice}");
         assert_eq!(hits, expected, "slice {slice}");
     }
+}
+
+const BIG_BYTES: &str = "fn big() -> Bytes {\n    let mut b = Bytes([0, 1])\n    for i in 0..22 {\n        let o = BytesBuilder()\n        o.push_bytes(b)\n        o.push_bytes(b)\n        b = o.to_bytes()\n    }\n    return b\n}\n";
+
+#[test]
+fn slices_cost_the_range_they_copy_not_the_buffer() {
+    let (mut vm, _) = vm_with(1_000_000);
+    vm.load_source(
+        "slices.colibri",
+        &format!(
+            "{BIG_BYTES}fn run() -> int {{\n    let b = big()\n    let mut n = 0\n    for i in 0..20 {{\n        n += b.slice(i, i + 10).len()\n    }}\n    return n\n}}\n"
+        ),
+    )
+    .unwrap();
+    let run = vm.get_fn::<(), i64>("run").unwrap();
+    assert_eq!(run.call(&mut vm, ()).unwrap(), 200);
+}
+
+#[test]
+fn an_endless_loop_of_large_slices_still_runs_out() {
+    let (mut vm, _) = vm_with(1_000_000);
+    vm.load_source(
+        "spin.colibri",
+        &format!(
+            "{BIG_BYTES}fn spin() {{\n    let b = big()\n    while true {{\n        let s = b.slice(0, 4000000)\n    }}\n}}\n"
+        ),
+    )
+    .unwrap();
+    let spin = vm.get_fn::<(), ()>("spin").unwrap();
+    let err = spin.call(&mut vm, ()).unwrap_err();
+    let text = err.render(false);
+    // The failing call was a 4 MB copy, and the report names it.
+    assert!(text.contains("note: the last call, `slice` of 4000000 bytes"), "{text}");
 }

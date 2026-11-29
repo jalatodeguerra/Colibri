@@ -411,6 +411,7 @@ pub trait ListFnOps: Engine {
     ) -> Eval {
         let len = list.len();
         let (lo, hi) = self.slice_bounds(fiber, args, len, "list", span)?;
+        self.charge_bulk(fiber, span, hi - lo, Builtin::ListSlice, 0)?;
         let items = list.snapshot();
         Ok(Value::list(items[lo..hi].to_vec()))
     }

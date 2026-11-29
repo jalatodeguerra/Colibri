@@ -307,6 +307,7 @@ fn main() -> ExitCode {
                 },
             runner,
         } => {
+            let (file, args) = file_after_dashes(file, args);
             let file = file.unwrap_or_else(|| PathBuf::from("."));
             // Before a runner is built for it: a library has no program to run.
             if let Err(code) = colibri_lang::buildcmd::refuse_library(&file, "run") {
@@ -395,4 +396,27 @@ fn main() -> ExitCode {
         Command::Debug => colibri_lang::debugcmd::run(),
         Command::Doc { std, check } => colibri_lang::doccmd::run(&std, check),
     })
+}
+
+/// `colibri run -- build` has no FILE: the words after `--` are the program's arguments, and
+/// the first of them must not be read as the file. clap fills `file` with it, so when the
+/// command line has `--` before that word, it goes back to the arguments.
+fn file_after_dashes(file: Option<PathBuf>, mut args: Vec<String>) -> (Option<PathBuf>, Vec<String>) {
+    let Some(first) = file else {
+        return (None, args);
+    };
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let dashes = argv.iter().position(|a| a == "--");
+    let at = argv.iter().position(|a| a.as_os_str() == first.as_os_str());
+    let after = match (dashes, at) {
+        (Some(d), Some(_)) => argv.get(d + 1).is_some_and(|a| a.as_os_str() == first.as_os_str())
+            && !argv[..d].iter().skip(2).any(|a| a.as_os_str() == first.as_os_str()),
+        _ => false,
+    };
+    if after {
+        args.insert(0, first.to_string_lossy().into_owned());
+        (None, args)
+    } else {
+        (Some(first), args)
+    }
 }

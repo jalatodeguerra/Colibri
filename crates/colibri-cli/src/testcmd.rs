@@ -117,7 +117,7 @@ pub fn run(options: &Options) -> ExitCode {
     let filtered_out = all.len() - selected.len();
 
     let color = io::stdout().is_terminal();
-    let mut out = io::stdout().lock();
+    let mut out = io::stdout();
     let _ = writeln!(
         out,
         "running {} test{}",
@@ -206,6 +206,12 @@ fn describe(error: &colibri::Error, color: bool) -> String {
     match error {
         colibri::Error::TestReturnedErr { .. } => {
             text = format!("the test returned an error\n{text}");
+        }
+        colibri::Error::BudgetExhausted { notes, .. } if !notes.is_empty() => {
+            // The call that used the budget up was one large call, not a loop.
+            text.push_str(
+                "hint: that is one large call, not necessarily a loop; raise the limit with `--budget <steps>` (0 is unlimited)\n",
+            );
         }
         colibri::Error::BudgetExhausted { .. } => {
             text.push_str(

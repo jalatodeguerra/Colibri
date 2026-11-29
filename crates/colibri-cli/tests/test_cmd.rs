@@ -698,3 +698,94 @@ fn a_folder_with_neither_main_nor_lib_says_what_it_needs() {
         stderr(&out)
     );
 }
+
+/// Runs `command` with a generous deadline and kills it on expiry: a hang is the failure
+/// this reports, not a hung suite. `None` means it was killed.
+fn output_within(mut command: std::process::Command, secs: u64) -> Option<Output> {
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the colibri binary runs");
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return Some(child.wait_with_output().unwrap());
+        }
+        if std::time::Instant::now() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn nocapture_does_not_deadlock_when_a_test_joins_a_task_that_prints() {
+    let source = "import io\n\ntest \"joins\" {\n    let t = task.run(fn() {\n        print(\"from the task\")\n        return 7\n    })\n    assert_eq(t.join()?, 7)\n}\n";
+    let dir = folder("nocapture-join", &[("t.colibri", source)]);
+    let mut command = colibri_command();
+    command
+        .args(["test", "--nocapture"])
+        .arg(dir.join("t.colibri"));
+    let out = output_within(command, 60).expect("`test --nocapture` hung on a joined task");
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}{}", stderr(&out));
+    assert!(text.contains("from the task"), "{text}");
+    assert!(text.contains("test t::joins ... ok"), "{text}");
+}
+
+#[test]
+fn a_budget_spent_on_one_large_call_is_not_called_an_endless_loop() {
+    // One copy of 8 MB costs ~131k steps, so a budget of 50k ends inside that call.
+    let source = "fn big() -> Bytes {\n    let mut b = Bytes([0, 1])\n    for i in 0..22 {\n        let o = BytesBuilder()\n        o.push_bytes(b)\n        o.push_bytes(b)\n        b = o.to_bytes()\n    }\n    return b\n}\n\ntest \"big\" {\n    let b = big()\n    let c = b.clone()\n    assert_eq(c.len(), 8388608)\n}\n";
+    let out = test_script("bulk-hint", source, &["--budget", "50000"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("the last call, `"), "{text}");
+    assert!(!text.contains("an endless loop?"), "{text}");
+}
+
+#[test]
+fn slicing_a_large_buffer_costs_the_slice_not_the_buffer() {
+    let source = "fn big() -> Bytes {\n    let mut b = Bytes([0, 1])\n    for i in 0..22 {\n        let o = BytesBuilder()\n        o.push_bytes(b)\n        o.push_bytes(b)\n        b = o.to_bytes()\n    }\n    return b\n}\n\ntest \"slices\" {\n    let b = big()\n    let mut total = 0\n    for i in 0..20 {\n        total += b.slice(i, i + 10).len()\n    }\n    assert_eq(total, 200)\n}\n";
+    let out = test_script("slice-cost", source, &["--budget", "200000"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+}
+
+#[test]
+fn run_with_dashes_first_passes_the_words_to_the_program() {
+    let dir = folder(
+        "run-dashes",
+        &[
+            ("colibri.toml", "[package]\nname = \"demo\"\n"),
+            (
+                "main.colibri",
+                "import os\n\nfn main() {\n    print(os.args().join(\"|\"))\n}\n",
+            ),
+        ],
+    );
+    let out = colibri_command()
+        .current_dir(&dir)
+        .args(["run", "--", "build", "--flag"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "build|--flag", "{}", stderr(&out));
+}
+
+#[test]
+fn the_default_budget_covers_slicing_a_100k_line_text() {
+    // Each of the 100,000 slices is 10 bytes of a ~1 MB text: charged by its own size, it is
+    // cheap; charged by the text's size, the default budget would be gone at the 100th.
+    let source = "test \"lines\" {\n    let mut parts: List[str] = []\n    for i in 0..100000 {\n        parts.push(\"line{i % 10}-{i % 7}\")\n    }\n    let text = parts.join(\"\\n\")\n    let mut n = 0\n    for i in 0..100000 {\n        n += text[i..i + 10].len()\n    }\n    assert_eq(n, 1000000)\n}\n";
+    let out = test_script("lines100k", source, &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+}
