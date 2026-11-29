@@ -1262,6 +1262,13 @@ fn make_temp_dir_makes_a_new_folder_each_time_under_the_temp_dir() {
     );
     let printed = out.contents();
     let listing = std::fs::read_dir(&base).unwrap().count();
+    // Only the owner may enter the folder (what `mkdtemp` does), whatever the umask.
+    #[cfg(unix)]
+    for entry in std::fs::read_dir(&base).unwrap() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = entry.unwrap().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{mode:o}");
+    }
     let _ = std::fs::remove_dir_all(&base);
     result.unwrap_or_else(|e| panic!("{}", e.render(false)));
     assert_eq!(printed, "true\ntrue\n0\ntrue\ntrue\ntrue\nfalse\n");

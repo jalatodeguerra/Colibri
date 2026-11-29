@@ -116,7 +116,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
                 })
         }),
     )?;
-    // Parallel tasks the machine offers, at least 1 (the same number the task pool starts from).
+    // What the system lets this process use, at least 1 (the task pool starts from the same number unless the host sets it).
     plain(m.register_fn_named("cpu_count", [], || {
         std::thread::available_parallelism().map_or(1, |n| i64::try_from(n.get()).unwrap_or(1))
     }))?;

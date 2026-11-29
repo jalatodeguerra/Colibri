@@ -428,6 +428,38 @@ fn parse(text: &str, pattern: &str) -> Result<DateTime, Bad> {
                     ));
                 }
             };
+            // `%-d%-m` cannot be read back: where does the day end? Ask for a separator.
+            let mut ahead = chars.clone();
+            let digit_next = match ahead.next() {
+                Some('%') => matches!(
+                    ahead.next(),
+                    Some(
+                        'Y' | 'y'
+                            | 'm'
+                            | 'd'
+                            | 'e'
+                            | 'j'
+                            | 'H'
+                            | 'I'
+                            | 'M'
+                            | 'S'
+                            | 'f'
+                            | 'L'
+                            | 's'
+                            | 'F'
+                            | 'T'
+                            | 'u'
+                            | '-'
+                    )
+                ),
+                Some(c) => c.is_ascii_digit(),
+                None => false,
+            };
+            if digit_next {
+                return Err(Bad::invalid_pattern(
+                    "a number written with `%-` must be followed by something that is not a digit (a separator, a letter or the end), or the text cannot be split into numbers",
+                ));
+            }
         }
         macro_rules! number {
             ($slot:expr, $min:expr, $max:expr, $what:expr) => {
@@ -1027,6 +1059,10 @@ mod tests {
             dt(2024, 3, 5, 2, 7, 0)
         );
         assert!(parse("2024-3", "%Y-%-Q").is_err());
+        // No separator: the day would swallow the month.
+        assert!(parse("112", "%-d%-m").is_err());
+        assert!(parse("112", "%-d%m").is_err());
+        assert!(parse("1 12", "%-d %m").is_ok());
         assert!(parse("2024-13-01", "%F").is_err());
         assert!(parse("2024-02-30", "%F").is_err());
         assert!(parse("2024-02-03x", "%F").is_err());
