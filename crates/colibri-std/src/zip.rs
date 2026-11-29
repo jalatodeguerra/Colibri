@@ -13,8 +13,10 @@
 //!   ends in `/` is a folder (its data must be empty). Names are checked as for `extract_file`.
 //! - `extract_file(path, folder)` and `extract_file_up_to(path, folder, max_bytes)`: write every
 //!   entry below `folder` (made if it is missing). All the names are checked before anything is
-//!   written, and a name that is empty, absolute (`/etc/x`, `C:/x`, `\x`) or has a `..` part is
-//!   `zip.Error.Unsafe` ("zip slip"); `\` counts as `/`. Nothing is ever written through a
+//!   written, and a name that is empty, absolute (`/etc/x`, `C:/x`), has a `..` part, has a `\`
+//!   in it (a separator on Windows, never taken for `/`), or is a name Windows cannot keep (a
+//!   device name such as `CON`, `nul .txt` or `CONOUT$`, a part ending in `.` or a space) is
+//!   `zip.Error.Unsafe` ("zip slip"); the answer is the same on every system. Nothing is ever written through a
 //!   symbolic link that is already in `folder`, and an entry that is a symbolic link in the
 //!   archive is written as a plain file holding the link text. Files that were written before a
 //!   later entry failed (a damaged entry, the size limit) stay.
@@ -98,6 +100,8 @@ value_struct!(Member {
 const LOCAL: u32 = 0x0403_4b50;
 const CENTRAL: u32 = 0x0201_4b50;
 const END: u32 = 0x0605_4b50;
+/// The Zip64 end of central directory locator, which precedes the end record of a Zip64 archive.
+const ZIP64_LOCATOR: u32 = 0x0706_4b50;
 /// 1980-01-01 in the DOS date format, and midnight: the time of every entry `create_file` writes.
 const DOS_DATE: u16 = 0x0021;
 
@@ -200,6 +204,14 @@ fn locate(
     if flags != raw.flags || method != raw.method {
         return Err(broken("its local header disagrees with the directory"));
     }
+    // A local header whose sizes are `0xFFFFFFFF` says them in a Zip64 extra field (what a writer
+    // that was asked for Zip64 does, such as Python's `force_zip64`, even for a small entry):
+    // that is not a header that disagrees.
+    if flags & 8 == 0
+        && (le32(data, at + 18) == Some(u32::MAX) || le32(data, at + 22) == Some(u32::MAX))
+    {
+        return Err(unsupported(format!("the Zip64 entry `{shown}`")));
+    }
     if flags & 8 == 0
         && (le32(data, at + 14) != Some(raw.crc)
             || le32(data, at + 18) != Some(raw.compressed)
@@ -237,7 +249,10 @@ fn read_directory(data: &[u8]) -> Result<Vec<Raw>, TypedError> {
     if disk != Some(0) || dir_disk != Some(0) {
         return Err(unsupported("an archive in several parts"));
     }
-    if total == Some(0xFFFF) || dir_size == u32::MAX || dir_at == u32::MAX {
+    let zip64_locator = end
+        .checked_sub(20)
+        .is_some_and(|at| le32(data, at) == Some(ZIP64_LOCATOR));
+    if zip64_locator || total == Some(0xFFFF) || dir_size == u32::MAX || dir_at == u32::MAX {
         return Err(unsupported("a Zip64 archive"));
     }
     if total != Some(here) {
@@ -388,13 +403,22 @@ fn limit_arg(max: i64) -> Result<u64, TypedError> {
     })
 }
 
-/// Names a Windows system keeps for devices; a file cannot have one of them as its name there.
+/// Names a Windows system keeps for devices; a file cannot have one of them as its name there,
+/// with or without an extension, and spaces before the extension or the end do not help
+/// (`nul .txt` is `NUL`).
 fn is_device_name(part: &str) -> bool {
-    let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && matches!(stem.as_bytes()[3], b'1'..=b'9'))
 }
 
 /// The parts of an entry name, checked. Every part must be one plain name on every system: not
@@ -917,10 +941,17 @@ mod tests {
             "a/nul.txt",
             "a/COM1",
             "a/lpt9.log",
+            "CONIN$",
+            "a/conout$",
+            "a/CONOUT$.txt",
+            "nul .txt",
+            "a/con .tar.gz",
+            "AUX  ",
         ] {
             assert!(parts(bad).is_err(), "{bad:?}");
         }
         assert!(parts("COM0").is_ok() && parts("console").is_ok());
+        assert!(parts("conin").is_ok() && parts("a nul.txt").is_ok() && parts("nul2 .txt").is_ok());
         assert!(pack(&[member("../x", b"1")]).is_err());
         assert!(pack(&[member("d/", b"data")]).is_err());
     }
@@ -971,6 +1002,49 @@ mod tests {
         // Entries that follow each other are fine.
         let two = pack(&[member("a", b"aaaa"), member("b", b"bbbb")]).unwrap();
         assert_eq!(read_directory(&two).unwrap().len(), 2);
+    }
+
+    /// An archive of one stored entry `a.txt` (`hello`) written by Python's `zipfile` with
+    /// `force_zip64=True`: the local header has `0xFFFFFFFF` sizes and a Zip64 extra field, the
+    /// central directory has the real sizes.
+    const PYTHON_FORCE_ZIP64: &str = "504b03042d00000000000000210086a61036ffffffffffffffff05001400612e747874010010000500000000000000050000000000000068656c6c6f504b01022d032d00000000000000210086a610360500000005000000050000000000000000000000800100000000612e747874504b05060000000001000100330000003c0000000000";
+
+    fn unhex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_zip64_record_is_unsupported_not_invalid() {
+        let archive = unhex(PYTHON_FORCE_ZIP64);
+        for err in [
+            read_directory(&archive).err().expect("refused"),
+            read_entry(&archive, "a.txt", u64::MAX, &mut |_| {}).unwrap_err(),
+        ] {
+            let text = format!("{err:?}");
+            assert!(
+                text.contains("Unsupported") && text.contains("Zip64"),
+                "{text}"
+            );
+        }
+        // A Zip64 end of central directory locator before the end record is one too, though
+        // every number of the end record fits.
+        let plain = pack(&[member("a", b"x")]).unwrap();
+        let end = plain.len() - 22;
+        let mut locator = plain[..end].to_vec();
+        locator.extend_from_slice(&ZIP64_LOCATOR.to_le_bytes());
+        locator.extend_from_slice(&[0u8; 16]);
+        locator.extend_from_slice(&plain[end..]);
+        let err = read_directory(&locator).err().expect("refused");
+        let text = format!("{err:?}");
+        assert!(
+            text.contains("Unsupported") && text.contains("Zip64"),
+            "{text}"
+        );
+        // The same archive without a Zip64 record is read.
+        assert_eq!(read_directory(&plain).unwrap().len(), 1);
     }
 
     #[test]

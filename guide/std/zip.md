@@ -2,7 +2,7 @@
 
 # `zip`
 
-Reading, extracting and creating zip archives, as `Bytes` or as files (`fs`). Extraction refuses entry names that climb out of the target folder (`..`, absolute names, drive letters) and writes nothing through a symbolic link, and every expanding function stops at a size limit (256 MiB, or the `max_bytes` of the `_up_to` form). Stored and deflated entries only.
+Reading, extracting and creating zip archives, as `Bytes` or as files (`fs`). Extraction refuses entry names that climb out of the target folder (`..`, absolute names, drive letters), names with a backslash (`\` is a separator on Windows, so it is never taken for `/`), and names that Windows cannot keep (device names such as `CON`, `nul .txt` or `CONOUT$`, and parts that end in a dot or a space) as `Unsafe`, the same on every system; it writes nothing through a symbolic link, and every expanding function stops at a size limit (256 MiB, or the `max_bytes` of the `_up_to` form). Stored and deflated entries only; Zip64 (over 4 GiB, over 65535 entries, or a writer's Zip64 records even for a small file) is `Unsupported`.
 
 ```colibri
 import zip

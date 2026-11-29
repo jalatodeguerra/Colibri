@@ -140,11 +140,14 @@ pub(crate) fn decompress(
     let mut out: Vec<u8> = Vec::new();
     let mut inflater = Inflater::new();
     let mut rest = data;
+    let mut members = 0;
     while !rest.is_empty() {
-        // Zero padding after the last member is what `gzip` accepts.
-        if !out.is_empty() && rest.iter().all(|b| *b == 0) {
+        // Zero padding after the last member is what `gzip` accepts, whatever that member held
+        // (it may be empty). Padding with no member before it is not a file.
+        if members > 0 && rest.iter().all(|b| *b == 0) {
             break;
         }
+        members += 1;
         let start = header_len(rest)?;
         let before = out.len();
         let used = inflater
@@ -342,6 +345,15 @@ mod tests {
         let mut padded = compress(b"data", 6);
         padded.extend_from_slice(&[0; 512]);
         assert_eq!(decompress(&padded, 100, &mut |_| {}).unwrap(), b"data");
+        // The member may be empty: the padding after it is still padding.
+        let mut empty = compress(b"", 6);
+        assert_eq!(decompress(&empty, 100, &mut |_| {}).unwrap(), b"");
+        empty.extend_from_slice(&[0; 512]);
+        assert_eq!(decompress(&empty, 100, &mut |_| {}).unwrap(), b"");
+        let mut two = compress(b"", 6);
+        two.extend_from_slice(&compress(b"x", 6));
+        two.extend_from_slice(&[0; 3]);
+        assert_eq!(decompress(&two, 100, &mut |_| {}).unwrap(), b"x");
         // Padding alone is not a file.
         assert!(decompress(&[0; 20], 100, &mut |_| {}).is_err());
         // A header with FHCRC: the low 16 bits of the CRC-32 of the header before it.
