@@ -27,7 +27,8 @@ use crate::value::{ObjFields, Value};
 /// The top bit of `iterations`: the collection is frozen (see [`Guard::freeze`]).
 const FROZEN: u32 = 1 << 31;
 
-/// What a write to a frozen value panics with: the value came from a `Shared` (DESIGN §14.1).
+/// What a write to a frozen value panics with: the value is a `const` or came from a `Shared`
+/// (DESIGN §14.1).
 pub const FROZEN_MESSAGE: &str =
     "cannot modify a frozen value (it is a `const`, or it came from `Shared`)";
 
@@ -35,49 +36,47 @@ pub const FROZEN_MESSAGE: &str =
 /// nothing in it can change afterwards, through any name or any thread's copy). A closure's
 /// captures are not followed: a closure's environment is not a place a program can write.
 pub fn freeze_deep(v: &Value) {
-    fn walk(v: &Value, seen: &mut std::collections::HashSet<usize>) {
-        match v {
+    // A work list, not recursion: a constant can nest as deep as its initialiser built it.
+    let mut seen = std::collections::HashSet::new();
+    let mut todo = vec![v.clone()];
+    while let Some(v) = todo.pop() {
+        match &v {
             Value::List(l) => {
                 if seen.insert(Rc::as_ptr(l) as usize) {
                     l.freeze();
-                    for item in l.snapshot() {
-                        walk(&item, seen);
-                    }
+                    todo.extend(l.snapshot());
                 }
             }
             Value::Map(m) => {
                 if seen.insert(Rc::as_ptr(m) as usize) {
                     m.freeze();
                     for (k, val) in m.snapshot() {
-                        walk(&k, seen);
-                        walk(&val, seen);
+                        todo.push(k);
+                        todo.push(val);
                     }
                 }
             }
             Value::Set(s) => {
                 if seen.insert(Rc::as_ptr(s) as usize) {
                     s.freeze();
-                    for item in s.snapshot() {
-                        walk(&item, seen);
-                    }
+                    todo.extend(s.snapshot());
                 }
             }
             Value::Obj(o) | Value::SomeObj(o) => {
                 if seen.insert(Rc::as_ptr(o) as usize) {
                     o.freeze();
-                    for f in o.snapshot() {
-                        walk(&f, seen);
-                    }
+                    todo.extend(o.snapshot());
                 }
             }
-            Value::Struct(s) => s.fields.iter().for_each(|f| walk(f, seen)),
-            Value::Tuple(items) => items.iter().for_each(|f| walk(f, seen)),
-            Value::Enum(e) => e.payload.iter().for_each(|f| walk(f, seen)),
-            Value::Dyn(d) => walk(&d.val, seen),
+            Value::Struct(s) => todo.extend(s.fields.iter().cloned()),
+            Value::Tuple(items) => todo.extend(items.iter().cloned()),
+            Value::Enum(e) => todo.extend(e.payload.iter().cloned()),
+            Value::Dyn(d) => todo.push(d.val.clone()),
             _ => {}
         }
+        // A deep value dropped here would recurse through its own `Drop`; the work list holds
+        // each node by reference count, and a node is only released when the list lets go.
     }
-    walk(v, &mut std::collections::HashSet::new());
 }
 
 /// Counts the live iterations and places of one collection.
