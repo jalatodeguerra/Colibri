@@ -260,7 +260,6 @@ impl FnCtx<'_, '_> {
                 let outer_closure = self.closure_arrow.replace(e.span);
                 let value = self.check_expr(e, Some(ret));
                 self.arrow_body = outer;
-                self.closure_arrow = outer_closure;
                 self.closure_arrow = Some(e.span);
                 self.expect(&value, ret, None);
                 self.closure_arrow = outer_closure;

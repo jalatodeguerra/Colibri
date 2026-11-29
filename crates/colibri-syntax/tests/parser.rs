@@ -1700,3 +1700,16 @@ fn a_map_after_a_closure_arrow_is_still_a_map() {
         ),
     ]);
 }
+
+#[test]
+fn a_stray_closer_after_a_closure_arrow_brace_does_not_panic() {
+    for src in [
+        "let f = fn(x) => { x ) : 1 }",
+        "let f = fn(x) => { ) }",
+        "let f = fn(x) => { ] }",
+        "let f = fn(x) => { x ] : 1 }",
+    ] {
+        let (_, diags) = parse_dump(src);
+        assert!(!diags.is_empty(), "{src}");
+    }
+}

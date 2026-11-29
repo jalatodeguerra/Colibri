@@ -874,9 +874,11 @@ impl Parser<'_> {
         loop {
             match self.nth(i) {
                 TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => depth += 1,
-                TokenKind::RParen | TokenKind::RBracket => depth = depth.saturating_sub(1),
+                // A stray closer: this is not a well-formed map, leave it to the map parse.
+                TokenKind::RParen | TokenKind::RBracket if depth == 1 => return false,
+                TokenKind::RParen | TokenKind::RBracket => depth -= 1,
                 TokenKind::RBrace => {
-                    depth -= 1;
+                    depth = depth.saturating_sub(1);
                     if depth == 0 {
                         return true;
                     }

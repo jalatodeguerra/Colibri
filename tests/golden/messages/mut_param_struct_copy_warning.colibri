@@ -7,7 +7,7 @@ fn bump(mut m: M) {
 }
 
 fn main() {
-    let mut m = M { n: 0 } // warning: unused `mut`: `m` is never assigned to or changed // help: `bump` has a `mut` parameter, but a struct is copied into it
+    let mut m = M { n: 0 } // warning: unused `mut`: `m` is never assigned to or changed // help: `bump` has a `mut` parameter, and a struct is copied into it
     bump(m)
     print(m.n) // expect: 0
 }

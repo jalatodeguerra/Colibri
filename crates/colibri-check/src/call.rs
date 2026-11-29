@@ -701,6 +701,24 @@ impl FnCtx<'_, '_> {
         )
     }
 
+    /// A struct whose fields are all plain values (numbers, text, bool, char): a copy of it
+    /// shares nothing with the original, so a change to the copy cannot reach the caller.
+    fn is_plain_struct(&self, ty: &Ty) -> bool {
+        let Ty::Adt(id, _) = self.infer.shallow(ty) else {
+            return false;
+        };
+        let def = &self.ck.types[id.0 as usize];
+        !def.is_class()
+            && !def.is_enum()
+            && !def.is_interface()
+            && def.fields().iter().all(|f| {
+                matches!(
+                    f.ty,
+                    Ty::Int(_) | Ty::Float | Ty::F32 | Ty::Bool | Ty::Char | Ty::Str | Ty::Bytes
+                )
+            })
+    }
+
     /// For a call with too many arguments to `m.f` where `m` also has `f_with`: the help that
     /// names it and its parameters (`log.debug(msg, fields)` wants `log.debug_with`).
     fn with_variant_hint(
@@ -711,7 +729,10 @@ impl FnCtx<'_, '_> {
         args: &[ast::Arg],
     ) -> Option<String> {
         let info = &self.ck.fns[f.0 as usize];
-        if info.self_ty.is_some() || args.iter().filter(|a| a.name.is_none()).count() <= params {
+        if info.self_ty.is_some()
+            || info.module == self.ck.cur_mod
+            || args.iter().filter(|a| a.name.is_none()).count() <= params
+        {
             return None;
         }
         let module = &self.ck.mods[info.module.0 as usize];
@@ -807,8 +828,7 @@ impl FnCtx<'_, '_> {
                 && let hir::ExprKind::Read(place) = &arg.expr.kind
                 && let hir::Anchor::Local(l) = place.anchor
                 && place.path.is_empty()
-                && !self.is_class_ty(&place.ty)
-                && matches!(self.infer.shallow(&place.ty), Ty::Adt(..))
+                && self.is_plain_struct(&place.ty)
             {
                 self.passed_to_mut_param
                     .insert((self.frame_id, l), (name.clone(), arg.expr.span));

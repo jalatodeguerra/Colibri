@@ -40,6 +40,8 @@ enum Seg {
 struct HoleEnd {
     expr_end: usize,
     spec: Option<(usize, usize)>,
+    /// A `;` outside nested string and char literals: the hole is text, not an expression.
+    semi: bool,
 }
 
 struct Lexer<'a> {
@@ -598,7 +600,7 @@ impl<'a> Lexer<'a> {
                     let expr = self.span(expr_start, end.expr_end);
                     // A format spec never spans lines, and an expression has no `;`: this is
                     // CSS, JSON or other text with braces in it.
-                    let looks_like_text = self.src[expr_start..end.expr_end].contains(';')
+                    let looks_like_text = end.semi
                         || end
                             .spec
                             .is_some_and(|(a, b)| self.src[a..b].contains(['\n', ';']));
@@ -621,7 +623,7 @@ impl<'a> Lexer<'a> {
                                     .with_hint("put an expression inside `{}`, or write `{{}}` for literal braces"),
                             );
                         }
-                    } else {
+                    } else if !reported {
                         let spec = end
                             .spec
                             .map(|(a, b)| self.src[a..b].to_string())
@@ -654,7 +656,11 @@ impl<'a> Lexer<'a> {
                 None => return,
                 Some('\\') => self.skip_escape(),
                 Some('"') if !multi => {
-                    self.pos += 1;
+                    // The last quote of the line closes the string, so that a string
+                    // inside the failed hole does not end it early.
+                    let line_end = self.rest().find('\n').unwrap_or(self.rest().len());
+                    let last = self.rest()[..line_end].rfind('"').unwrap_or(0);
+                    self.pos += last + 1;
                     return;
                 }
                 Some('"') if self.rest().starts_with("\"\"\"") => {
@@ -704,9 +710,14 @@ impl<'a> Lexer<'a> {
 
     fn scan_hole_inner(&mut self, multi: bool) -> Option<HoleEnd> {
         let mut depth = 0usize;
+        let mut semi = false;
         loop {
             let here = self.pos;
             match self.peek()? {
+                ';' => {
+                    semi = true;
+                    self.pos += 1;
+                }
                 '(' | '[' | '{' => {
                     depth += 1;
                     self.pos += 1;
@@ -720,6 +731,7 @@ impl<'a> Lexer<'a> {
                     return Some(HoleEnd {
                         expr_end: here,
                         spec: None,
+                        semi,
                     });
                 }
                 '}' => {
@@ -744,6 +756,7 @@ impl<'a> Lexer<'a> {
                     return Some(HoleEnd {
                         expr_end: here,
                         spec: Some((spec_start, spec_end)),
+                        semi,
                     });
                 }
                 '\n' if !multi => return None,

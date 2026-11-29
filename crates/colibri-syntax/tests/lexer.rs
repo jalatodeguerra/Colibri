@@ -831,3 +831,25 @@ fn css_in_a_triple_quoted_string_is_one_error_with_a_hint() {
     let json = "\"\"\"\n{ \"a\": 1,\n  \"b\": 2 }\n\"\"\"";
     assert_eq!(lex(F, json).1.len(), 1);
 }
+
+#[test]
+fn a_semicolon_inside_a_literal_in_a_hole_is_fine() {
+    assert!(errors("\"{f(\"a;b\")}\"").is_empty());
+    assert!(errors("\"{c == ';'}\"").is_empty());
+}
+
+#[test]
+fn a_failed_hole_with_a_nested_string_is_still_one_error() {
+    assert_eq!(
+        errors("print(\"{f(\"a\" b\")\nprint(1)"),
+        ["unterminated interpolation"]
+    );
+    // Text after the first CSS block does not make new holes or new errors.
+    let src = "\"\"\"\na { color: red; }\nb { margin: 0 }\n\"\"\"";
+    let (tokens, diags) = lex(F, src);
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(
+        tokens.iter().all(|t| !matches!(&t.kind, TokenKind::Str(s) if s.parts.iter().any(|p| matches!(p, StrPart::Interp { .. })))),
+        "{tokens:?}"
+    );
+}

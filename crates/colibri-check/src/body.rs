@@ -530,7 +530,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
                 .find_map(|l| self.passed_to_mut_param.get(&(lint.frame, *l)));
             let hint = match passed {
                 Some((callee, _)) => format!(
-                    "`{callee}` has a `mut` parameter, but a struct is copied into it, so the call changes only its copy and this variable stays as it is; to get the change, return the struct from `{callee}` and assign the result"
+                    "`{callee}` has a `mut` parameter, and a struct is copied into it, so whatever `{callee}` changes in it stays in its copy; if the change is wanted here, return the struct from `{callee}` and assign the result"
                 ),
                 None => "remove `mut`; it is needed only to assign to the variable or to change the fields of a struct held in it".to_string(),
             };
@@ -741,7 +741,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
         } else if let Some(hint) = wrapper_hint(&exp, &got) {
             diag = diag.with_hint(hint);
         } else if exp == "()" && self.closure_arrow == Some(span) {
-            diag = diag.with_hint("this callback returns nothing, and `fn(..) => value` gives a value; write the closure with a block that discards it: `fn(x) { call(x) }`");
+            diag = diag.with_hint("this closure is expected to return nothing, and `fn(..) => value` gives a value; write it with a block that discards the value: `fn(x) { call(x) }`");
         } else if exp == "()" {
             diag = diag.with_hint("this position has no value; if a value is wanted, declare a return type with `-> T`");
         } else if got == "()" {

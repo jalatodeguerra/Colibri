@@ -7,5 +7,5 @@ fn each(f: fn(int)) {
 }
 
 fn main() {
-    each(fn(x) => run()) // error: expected `()`, found `int` // help: this callback returns nothing, and `fn(..) => value` gives a value; write the closure with a block that discards it
+    each(fn(x) => run()) // error: expected `()`, found `int` // help: this closure is expected to return nothing, and `fn(..) => value` gives a value; write it with a block that discards the value
 }
