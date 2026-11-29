@@ -208,11 +208,9 @@ impl Sync<'_> {
                     self.check_locked(&normalize(&dir.join(path)), seen)?
                 }
                 Source::Git(source) => {
-                    let vouched = self
-                        .old
-                        .entries
-                        .get(&dep.name)
-                        .is_some_and(|e| e.url == source.url && e.asks(&source.spec));
+                    let vouched = self.old.entries.get(&dep.name).is_some_and(|e| {
+                        e.url == source.url && e.dir == source.dir && e.asks(&source.spec)
+                    });
                     if !vouched {
                         return Err(format!(
                             "the dependency `{}` is not in `{LOCK_FILE}` (or differs from it), but `--locked` was given: run `colibri check` or `colibri update` without it",
@@ -304,22 +302,40 @@ impl Sync<'_> {
                         ));
                     }
                     let checkout = self.git_dependency(&manifest.name, &dep.name, source)?;
-                    if !checkout.join(MANIFEST_FILE).is_file() {
+                    let package = package_dir(&checkout, source.dir.as_deref());
+                    let at = match &source.dir {
+                        Some(dir) => format!(" in the folder `{dir}`"),
+                        None => String::new(),
+                    };
+                    if source.dir.is_some() && !inside(&package, &checkout) {
+                        return Err(format!(
+                            "the repository `{}` (the dependency `{}`) has no folder `{}` at its commit {} that stays inside the repository",
+                            git::redact_url(&source.url),
+                            dep.name,
+                            source.dir.as_deref().unwrap_or_default(),
+                            short(&self.new.entries[&dep.name].commit)
+                        ));
+                    }
+                    if !package.join(MANIFEST_FILE).is_file() {
                         let commit = &self.new.entries[&dep.name].commit;
+                        let rel = match &source.dir {
+                            Some(dir) => format!("{dir}/{MANIFEST_FILE}"),
+                            None => MANIFEST_FILE.to_string(),
+                        };
                         if self
                             .git
                             .as_ref()
-                            .is_some_and(|g| g.is_symlink_at(&source.url, commit, MANIFEST_FILE))
+                            .is_some_and(|g| g.is_symlink_at(&source.url, commit, &rel))
                         {
                             return Err(format!(
-                                "the repository `{}` (the dependency `{}`) has a `{MANIFEST_FILE}` that is a symbolic link at its commit {}: symbolic links in dependencies are ignored, so the package has no manifest; the repository must hold the file itself",
+                                "the repository `{}` (the dependency `{}`) has a `{MANIFEST_FILE}`{at} that is a symbolic link at its commit {}: symbolic links in dependencies are ignored, so the package has no manifest; the repository must hold the file itself",
                                 git::redact_url(&source.url),
                                 dep.name,
                                 short(commit)
                             ));
                         }
                         return Err(format!(
-                            "the repository `{}` (the dependency `{}`) has no `{MANIFEST_FILE}` at its commit {}",
+                            "the repository `{}` (the dependency `{}`) has no `{MANIFEST_FILE}`{at} at its commit {}",
                             git::redact_url(&source.url),
                             dep.name,
                             short(&self.new.entries[&dep.name].commit)
@@ -329,7 +345,7 @@ impl Sync<'_> {
                         url: source.url.clone(),
                         kind,
                     };
-                    self.visit(&checkout, Some(&checkout), Some(&next))?;
+                    self.visit(&package, Some(&checkout), Some(&next))?;
                 }
             }
         }
@@ -359,11 +375,13 @@ impl Sync<'_> {
             let vouched = !wants_update
                 && self.old.entries.get(name).is_some_and(|o| {
                     o.url == source.url
+                        && o.dir == source.dir
                         && o.commit == prev.commit
                         && o.asks(&source.spec)
                         && o.commit_fits(&source.spec)
                 });
             let commit = if (prev.url == source.url
+                && prev.dir == source.dir
                 && prev.asks(&source.spec)
                 && prev.commit_fits(&source.spec))
                 || vouched
@@ -379,14 +397,16 @@ impl Sync<'_> {
             } else {
                 git.resolve(&source.url, &source.spec).map_err(context)?
             };
-            if prev.url != source.url || prev.commit != commit {
+            if prev.url != source.url || prev.dir != source.dir || prev.commit != commit {
                 let first = self.asked.get(name).cloned().unwrap_or_default();
                 return Err(format!(
-                    "two different versions of the package `{name}` are needed: `{first}` asks for `{}` at {} ({}), and `{dependent}` asks for `{}` at {} ({})",
+                    "two different versions of the package `{name}` are needed: `{first}` asks for `{}`{} at {} ({}), and `{dependent}` asks for `{}`{} at {} ({})",
                     git::redact_url(&prev.url),
+                    in_dir(prev.dir.as_deref()),
                     short(&prev.commit),
                     prev.spec.describe(),
                     git::redact_url(&source.url),
+                    in_dir(source.dir.as_deref()),
                     short(&commit),
                     source.spec.describe()
                 ));
@@ -400,7 +420,17 @@ impl Sync<'_> {
             .old
             .entries
             .get(name)
-            .filter(|e| e.matches(source) && !wants_update)
+            .filter(|e| {
+                // A change of `dir` alone is not a reason to look for a newer commit: the
+                // repository, the spec and the commit still fit, so the lock keeps the commit
+                // (`--locked` still refuses, as the lock would change).
+                !wants_update
+                    && (e.matches(source)
+                        || (!self.options.locked
+                            && e.url == source.url
+                            && e.asks(&source.spec)
+                            && e.commit_fits(&source.spec)))
+            })
             .cloned();
         if kept.is_none()
             && !wants_update
@@ -440,6 +470,7 @@ impl Sync<'_> {
             url: source.url.clone(),
             spec: source.spec.clone(),
             also: Vec::new(),
+            dir: source.dir.clone(),
             commit,
         };
         if self.updated.insert(name.to_string()) {
@@ -524,7 +555,70 @@ fn short(commit: &str) -> &str {
     &commit[..commit.len().min(10)]
 }
 
+/// ` (folder `x`)` for a package in a folder of its repository, else nothing.
+pub(super) fn in_dir(dir: Option<&str>) -> String {
+    dir.map(|d| format!(" (folder `{d}`)")).unwrap_or_default()
+}
+
+/// The folder of a git dependency's package: the checkout, or its folder `dir` (see
+/// `GitSource::dir`, which is relative, has no `..` and uses `/`).
+pub(super) fn package_dir(checkout: &Path, dir: Option<&str>) -> PathBuf {
+    match dir {
+        Some(dir) => dir
+            .split('/')
+            .fold(checkout.to_path_buf(), |p, piece| p.join(piece)),
+        None => checkout.to_path_buf(),
+    }
+}
+
 /// Whether `path` is inside `root`, links resolved where they exist.
 pub(super) fn inside(path: &Path, root: &Path) -> bool {
-    canonical_path(path).starts_with(canonical_path(root))
+    resolved_from_ancestor(path).starts_with(canonical_path(root))
+}
+
+/// `path` with its longest existing ancestor resolved and the rest put back on top, so a path
+/// that is not there compares in the same form as its resolved root. Windows resolves a short
+/// name such as `RUNNER~1` to the long one, and a link resolves to its target: neither would
+/// match the plain text of a missing path below it.
+fn resolved_from_ancestor(path: &Path) -> PathBuf {
+    let plain = normalize(path);
+    let mut base = plain.as_path();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(resolved) = super::fs::try_canonical_path(base) {
+            return rest.iter().rev().fold(resolved, |at, name| at.join(name));
+        }
+        match (base.file_name(), base.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name.to_os_string());
+                base = parent;
+            }
+            _ => return plain,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A missing folder under a root that is reached through a link (on Windows CI, a short
+    /// name such as `RUNNER~1` behaves the same way) is still inside that root.
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_path_under_a_linked_root_is_inside_it() {
+        let base = std::env::temp_dir().join(format!("colibri-inside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real");
+        std::fs::create_dir_all(real.join("packages")).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let inside_missing = inside(&link.join("packages/missing"), &link);
+        let inside_existing = inside(&link.join("packages"), &link);
+        let outside = inside(&link.join("../elsewhere/x"), &link);
+        std::fs::remove_dir_all(&base).unwrap();
+        assert!(inside_missing);
+        assert!(inside_existing);
+        assert!(!outside);
+    }
 }

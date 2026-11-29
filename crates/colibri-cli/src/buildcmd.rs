@@ -61,8 +61,29 @@ pub(crate) fn fail(message: impl std::fmt::Display) -> ExitCode {
     ExitCode::from(1)
 }
 
+/// A library package (a `lib.colibri` and no `main.colibri`) is checked and tested, but there is
+/// no program in it to build or run.
+pub fn refuse_library(path: &Path, verb: &str) -> Result<(), ExitCode> {
+    match library_refusal(path, verb) {
+        Some(message) => Err(fail(message)),
+        None => Ok(()),
+    }
+}
+
+/// What to say when `path` is a library package and `verb` (`build`, `run`) needs a program.
+pub(crate) fn library_refusal(path: &Path, verb: &str) -> Option<String> {
+    (path.is_dir() && !path.join("main.colibri").is_file() && path.join("lib.colibri").is_file())
+        .then(|| {
+            format!(
+                "`{}`: a library package has no main.colibri to {verb}",
+                path.display()
+            )
+        })
+}
+
 fn try_build(options: &Options<'_>) -> Result<(), ExitCode> {
     let path = options.path;
+    refuse_library(path, "build")?;
     // A package with `[rust-dependencies]` is shipped with a runner that has them built in.
     let project = project_of(options)?;
     let runner = choose_runner(options, project.as_ref()).map_err(fail)?;

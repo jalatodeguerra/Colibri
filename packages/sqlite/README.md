@@ -47,10 +47,18 @@ $ colibri build -o pets
 Commit the `colibri.rust.lock` that `colibri` writes next to your manifest. (`example/` here is
 exactly such a project; it depends on this folder with `path = ".."`.)
 
-A `git = ".."` dependency does not work for this package yet: a dependency from git is the
-repository's root folder, and this package is a subfolder of the Colibri repository. It would work
-from a repository of its own, with the root package naming it in `allow-rust` (the guide's
-[packages](../../guide/packages.md#dependencies-from-git) page says what that is).
+A `git` dependency works too, since it can name a folder of the repository with `dir`. The root
+package names this one in `allow-rust` (the guide's
+[packages](../../guide/packages.md#dependencies-from-git) page says what that is):
+
+```toml
+[package]
+name = "pets"
+allow-rust = ["sqlite"]
+
+[dependencies]
+sqlite = { git = "https://github.com/jalatodeguerra/Colibri", dir = "packages/sqlite" }
+```
 
 ## Capabilities
 

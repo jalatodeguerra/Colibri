@@ -1850,6 +1850,15 @@ impl Vm {
                     message: e.message,
                 },
             )?;
+        if loaded.library && matches!(mode, LoadMode::Run | LoadMode::Deferred) {
+            let root = match entry {
+                Entry::Package(dir) => dir,
+                Entry::File(path) => path.parent().unwrap_or(path),
+            };
+            return Err(Error::Library {
+                path: fs.display_name(root),
+            });
+        }
         refuse_unregistered_bindings(&mut loaded, &names);
         Ok((sources, loaded))
     }

@@ -13,6 +13,9 @@
 //! `also = ["branch:main"]` lists further specs that other dependents of the same package use
 //! for the same commit.
 //!
+//! `dir = "packages/x"` (only for a package that is a folder of the repository) repeats the
+//! `dir` of the dependency.
+//!
 //! `rev`, `tag` or `branch` repeats what `colibri.toml` asked for (none for the default
 //! branch): an entry is used only while it still matches the manifest.
 
@@ -56,6 +59,9 @@ pub struct LockEntry {
     /// Other specs that two dependents of one package use for the same commit (`tag = "v1"`
     /// here, `branch = "main"` there): sorted, and without `spec`.
     pub also: Vec<GitSpec>,
+    /// The folder of the repository that holds the package (`dir` of the dependency), if not
+    /// the root.
+    pub dir: Option<String>,
     /// The full 40-digit commit hash.
     pub commit: String,
 }
@@ -66,7 +72,10 @@ impl LockEntry {
     /// For a `rev` the commit must also start with it: the entry is what pins the dependency,
     /// so an edit of the lock alone must not be able to point a `rev` at another commit.
     pub fn matches(&self, source: &GitSource) -> bool {
-        self.url == source.url && self.asks(&source.spec) && self.commit_fits(&source.spec)
+        self.url == source.url
+            && self.dir == source.dir
+            && self.asks(&source.spec)
+            && self.commit_fits(&source.spec)
     }
 
     /// Whether `spec` is one of the specs this entry was made for.
@@ -155,7 +164,7 @@ impl Lock {
                     .with_hint("a lock file has `[git.name]` tables"));
                 }
             };
-            let (mut url, mut commit, mut spec) = (None, None, None);
+            let (mut url, mut commit, mut spec, mut dir) = (None, None, None, None);
             let mut also = Vec::new();
             for entry in &table.entries {
                 if entry.key == "also" {
@@ -188,6 +197,7 @@ impl Lock {
                 };
                 match entry.key.as_str() {
                     "url" => url = Some(value.clone()),
+                    "dir" => dir = Some(value.clone()),
                     "commit" => commit = Some((value.clone(), entry.value.span)),
                     "rev" => spec = Some(GitSpec::Rev(value.clone())),
                     "tag" => spec = Some(GitSpec::Tag(value.clone())),
@@ -221,6 +231,7 @@ impl Lock {
                     url,
                     spec,
                     also,
+                    dir,
                     commit,
                 }
             });
@@ -237,6 +248,9 @@ impl Lock {
                 key(name),
                 quote(&super::git::redact_url(&e.url))
             ));
+            if let Some(dir) = &e.dir {
+                out.push_str(&format!("dir = {}\n", quote(dir)));
+            }
             if let Some((k, v)) = e.spec.key_value() {
                 out.push_str(&format!("{k} = {}\n", quote(v)));
             }
@@ -284,6 +298,7 @@ mod tests {
             url: url.into(),
             spec,
             also: Vec::new(),
+            dir: None,
             commit: commit.into(),
         }
     }
@@ -309,6 +324,32 @@ mod tests {
         assert!(!alpha.split("[git.").next().unwrap().contains("tag"));
         assert_eq!(Lock::parse(FileId(0), &text).unwrap(), lock);
         assert_eq!(Lock::parse(FileId(0), &text).unwrap().render(), text);
+    }
+
+    #[test]
+    fn a_folder_of_the_repository_is_recorded_and_part_of_what_matches() {
+        let mut e = entry("u", GitSpec::Tag("v1".into()), C1);
+        e.dir = Some("packages/x".into());
+        let mut lock = Lock::default();
+        lock.entries.insert("x".into(), e.clone());
+        lock.entries
+            .insert("y".into(), entry("u", GitSpec::Tag("v1".into()), C1));
+        let text = lock.render();
+        assert!(
+            text.contains("dir = \"packages/x\"\ntag = \"v1\""),
+            "{text}"
+        );
+        assert_eq!(text.matches("dir = ").count(), 1, "{text}");
+        assert_eq!(Lock::parse(FileId(0), &text).unwrap(), lock);
+        let src = |dir: Option<&str>| GitSource {
+            url: "u".into(),
+            url_span: colibri_syntax::Span::new(FileId(0), 0, 0),
+            spec: GitSpec::Tag("v1".into()),
+            dir: dir.map(String::from),
+        };
+        assert!(e.matches(&src(Some("packages/x"))));
+        assert!(!e.matches(&src(Some("packages/y"))));
+        assert!(!e.matches(&src(None)));
     }
 
     #[test]
@@ -364,6 +405,7 @@ mod tests {
             url: url.into(),
             url_span: colibri_syntax::Span::new(FileId(0), 0, 0),
             spec,
+            dir: None,
         };
         assert!(e.matches(&src("u", GitSpec::Tag("v1".into()))));
         assert!(!e.matches(&src("u", GitSpec::Tag("v2".into()))));
@@ -390,6 +432,7 @@ mod tests {
             url: "u".into(),
             url_span: colibri_syntax::Span::new(FileId(0), 0, 0),
             spec,
+            dir: None,
         };
         assert!(e.matches(&src(GitSpec::Branch("main".into()))));
         assert!(e.matches(&src(GitSpec::Tag("v1".into()))));
@@ -406,6 +449,7 @@ mod tests {
             url: "u".into(),
             url_span: colibri_syntax::Span::new(FileId(0), 0, 0),
             spec: GitSpec::Rev(rev.into()),
+            dir: None,
         };
         let e = entry("u", GitSpec::Rev("5F2A9C1".into()), C1);
         assert!(e.matches(&src("5F2A9C1")));

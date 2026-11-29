@@ -11,8 +11,10 @@ use super::cfg::{self, BuildCfg};
 use super::fs::{SourceFs, leaves_repository, normalize};
 use super::git;
 use super::lock::{self, LOCK_FILE, Lock};
-use super::manifest::{self, Features, GitSource, Manifest, Source, feature_name_problem};
-use super::sync::inside;
+use super::manifest::{
+    self, Features, GitSource, Manifest, RustSource, Source, feature_name_problem,
+};
+use super::sync::{in_dir, inside, package_dir};
 use super::toml;
 use super::{
     Dropped, DroppedKind, ImportTarget, LATER_STD_MODULES, LIB_FILE, Loaded, MAIN_FILE,
@@ -364,10 +366,23 @@ pub fn load_with(
         Entry::File(path) => enclosing.unwrap_or_else(|| path.to_path_buf()),
         Entry::Package(_) => root.join(&file),
     };
+    // A package without `main.colibri` but with `lib.colibri` is a library: its entry is
+    // `lib.colibri` (and what that reaches; `all_modules` adds the rest), so that it can be
+    // checked and tested on its own. Running it is the caller's refusal (`Loaded::library`).
+    let mut library = false;
+    let (entry_path, file) = if matches!(entry, Entry::Package(_))
+        && !fs.is_file(&entry_path)
+        && fs.is_file(&root.join(LIB_FILE))
+    {
+        library = true;
+        (root.join(LIB_FILE), PathBuf::from(LIB_FILE))
+    } else {
+        (entry_path, file)
+    };
     if matches!(entry, Entry::Package(_)) && !fs.is_file(&entry_path) {
         return Err(LoadError {
             path: fs.display_name(&entry_path),
-            message: "the package has no `main.colibri` to start from".to_string(),
+            message: "the package has no `main.colibri` or `lib.colibri` to start from".to_string(),
         });
     }
     let text = fs.read(&entry_path).map_err(|message| LoadError {
@@ -385,7 +400,9 @@ pub fn load_with(
             loader.resolve_imports(id);
         }
     }
-    Ok(loader.finish(entry_id))
+    let mut loaded = loader.finish(entry_id);
+    loaded.library = library;
+    Ok(loaded)
 }
 
 /// The package that holds the script at `path` when its manifest is in a folder above the
@@ -640,7 +657,7 @@ impl<'a> Loader<'a> {
         });
         self.trees_by_dir.insert(key, tree);
         if let Some((m, _)) = &manifest {
-            self.check_rust_dependencies(tree, dir, m, git_root.is_some());
+            self.check_rust_dependencies(tree, dir, m, git_root.as_deref());
             for dep in &m.dependencies {
                 let (dep_dir, dep_root, span) = match &dep.source {
                     Source::Path { path, path_span } => {
@@ -683,7 +700,25 @@ impl<'a> Loader<'a> {
                         (dep_dir, git_root.clone(), *path_span)
                     }
                     Source::Git(source) => match self.git_checkout(&dep.name, source) {
-                        Ok(dep_dir) => (dep_dir.clone(), Some(dep_dir), source.url_span),
+                        Ok(checkout) => {
+                            let package = package_dir(&checkout, source.dir.as_deref());
+                            if let Some(dir) = &source.dir
+                                && (!self.fs.is_dir(&package) || !inside(&package, &checkout))
+                            {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        format!(
+                                            "the git dependency `{}` has no folder `{dir}` in its repository",
+                                            dep.name
+                                        ),
+                                        source.url_span,
+                                    )
+                                    .with_hint("`dir` is relative to the root of the repository, at the locked commit and not above it; the case of the letters counts (git is case-sensitive, a macOS or Windows disk may not be)"),
+                                );
+                                continue;
+                            }
+                            (package, Some(checkout), source.url_span)
+                        }
                         Err(diag) => {
                             self.diags.push(diag);
                             continue;
@@ -767,8 +802,36 @@ impl<'a> Loader<'a> {
     /// (`colibri bindings` writes it), and a key may be used once in the whole program: host
     /// modules are global, so two packages with one key (or one crate under two keys) would
     /// register the same module twice.
-    fn check_rust_dependencies(&mut self, tree: usize, dir: &Path, m: &Manifest, from_git: bool) {
+    fn check_rust_dependencies(
+        &mut self,
+        tree: usize,
+        dir: &Path,
+        m: &Manifest,
+        git_root: Option<&Path>,
+    ) {
+        let from_git = git_root.is_some();
         for r in &m.rust_dependencies {
+            // A crate of a package from git stays inside the repository, as its path
+            // dependencies do: the text of the path is judged first, then where it really is.
+            if let (Some(root), RustSource::Path { path }) = (git_root, &r.source) {
+                let crate_dir = normalize(&dir.join(path));
+                if leaves_repository(root, dir, path)
+                    || (self.fs.is_dir(&crate_dir) && !inside(&crate_dir, root))
+                {
+                    self.diags.push(
+                        Diagnostic::error(
+                            format!(
+                                "the Rust dependency `{}` leaves the git repository it is in (`{}`)",
+                                r.name,
+                                display_dir(self.fs, &crate_dir)
+                            ),
+                            r.span,
+                        )
+                        .with_hint("a package from git may only use folders of its own repository"),
+                    );
+                    continue;
+                }
+            }
             let std_name = std_module(&[r.name.as_str()], self.host_modules)
                 .or_else(|| self.std_source_name(&[r.name.as_str()]))
                 .or_else(|| {
@@ -1020,10 +1083,12 @@ impl<'a> Loader<'a> {
                 let asked = source.spec.describe();
                 return Err(Diagnostic::error(
                     format!(
-                        "`{LOCK_FILE}` is out of date for the dependency `{name}`: it was locked for `{}` ({}), and `colibri.toml` now says `{}` ({asked})",
+                        "`{LOCK_FILE}` is out of date for the dependency `{name}`: it was locked for `{}`{} ({}), and `colibri.toml` now says `{}`{} ({asked})",
                         git::redact_url(&e.url),
+                        in_dir(e.dir.as_deref()),
                         e.spec.describe(),
-                        git::redact_url(&source.url)
+                        git::redact_url(&source.url),
+                        in_dir(source.dir.as_deref())
                     ),
                     span,
                 )
@@ -1683,6 +1748,7 @@ impl<'a> Loader<'a> {
             diagnostics: self.diags,
             dropped: self.dropped,
             rust_bindings: self.rust_bindings,
+            library: false,
         }
     }
 
@@ -2043,6 +2109,44 @@ mod tests {
                 said[0].contains("leaves the git repository"),
                 "{rel}: {said:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_rust_path_of_a_git_package_stays_inside_its_repository() {
+        for (rel, leaves) in [
+            ("../../outside-crate", true),
+            ("../../../outside-crate", true),
+            ("/outside-crate", true),
+            ("..\\..\\outside-crate", true),
+            ("../native", false),
+            ("native", false),
+        ] {
+            let mut mem = MemoryFs::new();
+            mem.insert(
+                "/cache/repo/pkg/colibri.toml",
+                format!(
+                    "[package]\nname = \"pkg\"\n\n[rust-dependencies]\nnat = {{ path = '{rel}' }}\n"
+                ),
+            );
+            mem.insert("/cache/repo/pkg/nat.cbi", "");
+            let mut sources = SourceMap::new();
+            let mut loader = Loader::new(&mem, &mut sources, &[], BuildCfg::default());
+            loader
+                .load_tree(
+                    Path::new("/cache/repo/pkg"),
+                    true,
+                    true,
+                    Some(PathBuf::from("/cache/repo")),
+                )
+                .unwrap();
+            let said: Vec<String> = loader.diags.iter().map(|d| d.message.clone()).collect();
+            assert_eq!(
+                said.iter().any(|m| m.contains("leaves the git repository")),
+                leaves,
+                "{rel}: {said:?}"
+            );
+            assert_eq!(loader.rust_bindings.len(), usize::from(!leaves), "{rel}");
         }
     }
 

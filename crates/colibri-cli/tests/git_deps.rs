@@ -3198,6 +3198,269 @@ fn a_git_dependency_takes_features_and_the_lock_does_not_know_them() {
     assert!(out.stderr.contains("colibri.toml"), "{}", out.stderr);
 }
 
+/// A repository holding several packages: `packages/greet` and `packages/wave` (which also uses
+/// the path dependency `../shared`, a package of the same repository), `v` is what they print.
+fn monorepo(sb: &Sandbox, v: &str) -> (Repo, String) {
+    let repo = sb.repo("mono");
+    let mut files: Vec<(String, String)> = Vec::new();
+    for name in ["greet", "wave"] {
+        for (path, text) in lib_files(name, &format!("{name} {v}"), "") {
+            files.push((format!("packages/{name}/{path}"), text));
+        }
+    }
+    files.push((
+        "packages/wave/colibri.toml".into(),
+        "[package]\nname = \"wave\"\n\n[dependencies]\nshared = { path = \"../shared\" }\n".into(),
+    ));
+    files.push((
+        "packages/wave/lib.colibri".into(),
+        format!("import shared\n\npub fn version() -> str => \"wave {v} \" + shared.tag()\n"),
+    ));
+    files.push((
+        "packages/shared/colibri.toml".into(),
+        "[package]\nname = \"shared\"\n".into(),
+    ));
+    files.push((
+        "packages/shared/lib.colibri".into(),
+        "pub fn tag() -> str => \"shared\"\n".into(),
+    ));
+    let sha = repo.commit(&files, "mono");
+    (repo, sha)
+}
+
+#[test]
+fn a_package_in_a_folder_of_a_repository_is_locked_updated_and_used() {
+    let sb = Sandbox::new("subdir");
+    let (repo, c1) = monorepo(&sb, "one");
+    let url = repo.url();
+    let app = sb.app(
+        "app",
+        &format!(
+            "greet = {{ git = \"{url}\", dir = \"packages/greet\" }}\nwave = {{ git = \"{url}\", dir = \"packages/wave/\" }}"
+        ),
+        &["greet", "wave"],
+    );
+    let out = sb.run(&app);
+    assert_eq!(
+        (out.code, out.stdout.as_str()),
+        (0, "greet one\nwave one shared\n"),
+        "{}",
+        out.stderr
+    );
+    // The lock records the folder (as normalised) and the commit of the whole repository.
+    let lock = sb.lock(&app);
+    assert!(
+        lock.contains(&format!(
+            "[git.greet]\nurl = \"{url}\"\ndir = \"packages/greet\"\ncommit = \"{c1}\""
+        )),
+        "{lock}"
+    );
+    assert!(lock.contains("dir = \"packages/wave\""), "{lock}");
+    // `--locked` accepts it, and nothing is rewritten.
+    let out = sb.colibri(&["run", "--locked", app.to_str().unwrap()]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(sb.lock(&app), lock);
+    // A new commit is picked up by `colibri update`, not before.
+    let files = monorepo_files("two");
+    let c2 = repo.commit(&files, "two");
+    let out = sb.run(&app);
+    assert_eq!(out.stdout, "greet one\nwave one shared\n", "{}", out.stderr);
+    let out = sb.colibri(&["update", "--path", app.to_str().unwrap()]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out.stderr.contains("updating greet"), "{}", out.stderr);
+    let lock = sb.lock(&app);
+    assert!(lock.contains(&format!("commit = \"{c2}\"")), "{lock}");
+    assert_eq!(sb.run(&app).stdout, "greet two\nwave two shared\n");
+}
+
+/// The files `monorepo` writes, for version `v`.
+fn monorepo_files(v: &str) -> Vec<(String, String)> {
+    vec![
+        (
+            "packages/greet/lib.colibri".into(),
+            format!("pub fn version() -> str => \"greet {v}\"\n"),
+        ),
+        (
+            "packages/wave/lib.colibri".into(),
+            format!("import shared\n\npub fn version() -> str => \"wave {v} \" + shared.tag()\n"),
+        ),
+    ]
+}
+
+#[test]
+fn changing_only_the_folder_keeps_the_locked_commit_of_a_branch() {
+    let sb = Sandbox::new("subdir_keeps_commit");
+    let (repo, c1) = monorepo(&sb, "one");
+    let url = repo.url();
+    let app = sb.app(
+        "app",
+        &format!("greet = {{ git = \"{url}\", branch = \"main\", dir = \"packages/greet\" }}"),
+        &["greet"],
+    );
+    assert_eq!(sb.run(&app).code, 0);
+    // The branch moves on, and the manifest then names another folder of the repository.
+    let c2 = repo.commit(&monorepo_files("two"), "two");
+    assert_ne!(c1, c2);
+    let manifest = fs::read_to_string(app.join("colibri.toml")).unwrap();
+    let edited = manifest.replace("packages/greet", "packages/wave");
+    assert_ne!(manifest, edited);
+    fs::write(app.join("colibri.toml"), &edited).unwrap();
+    // `--locked` refuses: the lock would change.
+    let before = sb.lock(&app);
+    let out = sb.colibri(&["check", "--locked", app.to_str().unwrap()]);
+    assert_eq!(out.code, 1, "{}", out.stderr);
+    assert!(
+        out.stderr.contains("`--locked` was given"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(sb.lock(&app), before);
+    // Without it only the folder changes: the commit stays until `colibri update`.
+    sb.colibri(&["check", app.to_str().unwrap()]);
+    let lock = sb.lock(&app);
+    assert!(lock.contains("dir = \"packages/wave\""), "{lock}");
+    assert!(lock.contains(&format!("commit = \"{c1}\"")), "{lock}");
+    assert!(!lock.contains(&c2), "{lock}");
+}
+
+#[test]
+fn the_folder_of_a_git_dependency_is_part_of_what_the_lock_vouches_for() {
+    let sb = Sandbox::new("subdir_locked");
+    let (repo, _) = monorepo(&sb, "one");
+    let url = repo.url();
+    let app = sb.app(
+        "app",
+        &format!("greet = {{ git = \"{url}\", dir = \"packages/greet\" }}"),
+        &["greet"],
+    );
+    assert_eq!(sb.run(&app).code, 0);
+    // Another folder of the same repository is another package: the lock does not vouch for it.
+    let other = sb.app(
+        "app2",
+        &format!("greet = {{ git = \"{url}\", dir = \"packages/wave\" }}"),
+        &["greet"],
+    );
+    fs::copy(app.join("colibri.lock"), other.join("colibri.lock")).unwrap();
+    let out = sb.colibri(&["check", "--locked", other.to_str().unwrap()]);
+    assert_eq!(out.code, 1, "{}", out.stderr);
+    assert!(
+        out.stderr.contains("`--locked` was given"),
+        "{}",
+        out.stderr
+    );
+    // Without `--locked` the lock is made again, for the other folder (and its own name).
+    let out = sb.colibri(&["check", other.to_str().unwrap()]);
+    assert_eq!(out.code, 1, "{}", out.stderr);
+    assert!(sb.lock(&other).contains("dir = \"packages/wave\""));
+    // A repository's root and a folder of it are different packages too.
+    let root = sb.app(
+        "app3",
+        &format!("greet = {{ git = \"{url}\" }}"),
+        &["greet"],
+    );
+    fs::copy(app.join("colibri.lock"), root.join("colibri.lock")).unwrap();
+    let out = sb.colibri(&["check", "--locked", root.to_str().unwrap()]);
+    assert_eq!(out.code, 1, "{}", out.stderr);
+}
+
+#[test]
+fn a_folder_that_is_not_in_the_repository_or_leaves_it_is_refused() {
+    let sb = Sandbox::new("subdir_bad");
+    let (repo, _) = monorepo(&sb, "one");
+    let url = repo.url();
+    let check = |folder: &str, dir: &str| {
+        let app = sb.app(
+            folder,
+            &format!("greet = {{ git = \"{url}\", dir = \"{dir}\" }}"),
+            &["greet"],
+        );
+        let out = sb.colibri(&["check", app.to_str().unwrap()]);
+        assert_eq!(out.code, 1, "{dir}: {}", out.stderr);
+        out.stderr
+    };
+    let said = check("a1", "packages/missing");
+    assert!(
+        said.contains("has no `colibri.toml` in the folder `packages/missing`"),
+        "{said}"
+    );
+    for (folder, dir) in [
+        ("a2", "../outside"),
+        ("a3", "packages/../../x"),
+        ("a4", "/etc"),
+    ] {
+        let said = check(folder, dir);
+        assert!(
+            said.contains("`dir`")
+                && (said.contains("out of the repository") || said.contains("absolute")),
+            "{dir}: {said}"
+        );
+        // Nothing was fetched or locked for it.
+        assert!(!sb.path(&format!("apps/{folder}/colibri.lock")).exists());
+    }
+}
+
+#[test]
+fn a_package_of_a_folder_may_declare_rust_bindings_that_live_in_the_repository() {
+    let sb = Sandbox::new("subdir_rust");
+    let repo = sb.repo("monorust");
+    let mut vm = colibri_runtime::Vm::builder().build();
+    vm.module("native")
+        .register_fn("add", |a: i64, b: i64| a + b)
+        .unwrap();
+    let mut files = lib_files(
+        "bound",
+        "b",
+        "\n[rust-dependencies]\nnative = { path = \"../native-crate/\" }\n",
+    )
+    .into_iter()
+    .map(|(p, t)| (format!("packages/bound/{p}"), t))
+    .collect::<Vec<_>>();
+    files.push((
+        "packages/bound/native.cbi".into(),
+        vm.module("native").interface_text(),
+    ));
+    files.push((
+        "packages/native-crate/Cargo.toml".into(),
+        "[package]\nname = \"native\"\n".into(),
+    ));
+    repo.commit(&files, "bound");
+    let dep = format!(
+        "bound = {{ git = \"{}\", dir = \"packages/bound\" }}",
+        repo.url()
+    );
+    let app = sb.app("app", &dep, &["bound"]);
+    // Not allowed: the message names the package that declares it.
+    let out = sb.colibri(&["check", app.to_str().unwrap()]);
+    assert_eq!(out.code, 1, "{}", out.stderr);
+    assert!(
+        out.stderr
+            .contains("the git dependency `bound` declares `[rust-dependencies]`"),
+        "{}",
+        out.stderr
+    );
+    // Allowed: the interface committed in the folder is the one the check reads.
+    fs::write(
+        app.join("colibri.toml"),
+        format!("[package]\nname = \"app\"\nallow-rust = [\"bound\"]\n[dependencies]\n{dep}\n"),
+    )
+    .unwrap();
+    let out = sb.colibri(&["check", app.to_str().unwrap()]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    // `colibri bindings` finds the table in the folder's manifest, and the crate in the
+    // repository, so it gets as far as cargo (which is not there).
+    let nowhere = sb.path("no/such/cargo");
+    let out = sb.colibri_env(
+        &["bindings", app.to_str().unwrap()],
+        &[("PATH", ""), ("CARGO", nowhere.to_str().unwrap())],
+    );
+    assert_eq!(out.code, 1, "{}", out.stderr);
+    assert!(
+        out.stderr.contains("the CARGO variable names"),
+        "{}",
+        out.stderr
+    );
+}
+
 /// The binary under test.
 fn colibri_command() -> std::process::Command {
     std::process::Command::new(env!("CARGO_BIN_EXE_colibri"))

@@ -308,6 +308,10 @@ fn main() -> ExitCode {
             runner,
         } => {
             let file = file.unwrap_or_else(|| PathBuf::from("."));
+            // Before a runner is built for it: a library has no program to run.
+            if let Err(code) = colibri_lang::buildcmd::refuse_library(&file, "run") {
+                return code;
+            }
             if let Some(code) = hand_over(&file, runner.runner.as_deref(), deps, watch) {
                 return code;
             }

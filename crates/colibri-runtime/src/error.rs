@@ -55,6 +55,9 @@ pub struct StackFrame {
 pub enum Error {
     /// The file could not be read.
     Io { path: String, message: String },
+    /// The package is a library (a `lib.colibri` and no `main.colibri`): there is no program in
+    /// it to run. `path` is the package's folder.
+    Library { path: String },
     /// The source has errors; the report holds the diagnostics and the sources.
     Compile(Report),
     /// The program panicked (DESIGN §10.4). The `Vm` stays usable.
@@ -215,6 +218,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Io { path, message } => write!(f, "cannot read `{path}`: {message}"),
+            Error::Library { path } => {
+                write!(f, "`{path}`: a library package has no main.colibri to run")
+            }
             Error::Compile(report) => {
                 let errors: Vec<&Diagnostic> =
                     report.diagnostics.iter().filter(|d| d.is_error()).collect();
