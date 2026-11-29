@@ -82,7 +82,11 @@ pub(crate) struct Resume {
 type Parking = (*mut Machine, *mut VmFiber);
 
 type Y = Yielder<Resume, Parking>;
-type Co = Coroutine<Resume, Parking, Result<Value, HostFault>, DefaultStack>;
+/// What a host function's stack hands back when it ends: its result, or the payload of a Rust
+/// panic it did not catch. The payload travels as a value, never as an unwinding exception
+/// across the switch (corosensei's own propagation of one is what issue 93 suspects on Windows).
+type Ended = Result<Result<Value, HostFault>, Box<dyn std::any::Any + Send>>;
+type Co = Coroutine<Resume, Parking, Ended, DefaultStack>;
 
 /// The yielder of the stack a host function is running on, kept in the fiber for [`park`].
 #[derive(Clone, Copy, Debug)]
@@ -262,7 +266,7 @@ pub(crate) fn run(
     };
     let size = machine.host_stacks.size;
     let base = stack.base().get();
-    let body = move |yielder: &Y, first: Resume| -> Result<Value, HostFault> {
+    let body = move |yielder: &Y, first: Resume| -> Ended {
         // SAFETY: the pointers come from `enter`, which made them from its own `&mut`
         // references immediately before the switch that started this body, and is blocked in
         // that switch. They point at a live machine and fiber (fact 3: the machine is not moved
@@ -281,12 +285,10 @@ pub(crate) fn run(
         fiber.yielder = Some(YielderPtr(yielder));
         let result = catch_unwind(AssertUnwindSafe(|| imp(machine, fiber, args)));
         fiber.yielder = None;
-        match result {
-            Ok(result) => result,
-            // A Rust panic that the host function did not catch (the runtime's trampoline
-            // catches the ones it knows): it goes on to the resumer, off this stack.
-            Err(payload) => resume_unwind(payload),
-        }
+        // A Rust panic that the host function did not catch (the runtime's trampoline catches
+        // the ones it knows) is caught here, on the stack it was raised on, and goes to the
+        // resumer as a value: `enter` raises it again, once, on the resumer's stack.
+        result
     };
     let co: Co = Coroutine::with_stack(stack, body);
     let parked = Parked {
@@ -323,33 +325,33 @@ fn enter(machine: &mut Machine, fiber: &mut VmFiber, mut parked: Parked, cancel:
     // From here to the `black_box` below no reference to the machine or the fiber is used
     // (fact 2): `machine` and `fiber` are not touched, `co` is owned by this frame, and the host
     // function on its stack has the only references, made from `pointers`. A panic that the
-    // function let through comes out of `resume` (corosensei carries it over): the three values
-    // are put back on that path too, and the panic goes on.
-    let outcome = catch_unwind(AssertUnwindSafe(|| {
-        co.resume(Resume {
-            machine: pointers.0,
-            fiber: pointers.1,
-            cancel,
-        })
-    }));
+    // function let through does not unwind across the switch: the body catches it and returns
+    // it as a value, so `resume` itself does not panic.
+    let outcome = co.resume(Resume {
+        machine: pointers.0,
+        fiber: pointers.1,
+        cancel,
+    });
     std::hint::black_box(pointers);
     machine.native_stack_budget = saved_budget;
     fiber.stack_base = saved_base;
     machine.stack_root = saved_root;
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(payload) => resume_unwind(payload),
-    };
     match outcome {
         CoroutineResult::Yield(_) => {
             parked.co = Some(co);
             Step::Parked(parked)
         }
-        CoroutineResult::Return(result) => {
+        CoroutineResult::Return(Ok(result)) => {
             // The function ran to its end (it returned, also when cancelled): only now is its
             // stack freed, into the pool (fact 4).
             machine.host_stacks.recycle(co, parked.size);
             Step::Done(result)
+        }
+        // The function panicked: its stack is dropped, not pooled, and the panic goes on from
+        // here, on the stack of the resumer, with the three saved values already put back.
+        CoroutineResult::Return(Err(payload)) => {
+            drop(co);
+            resume_unwind(payload)
         }
     }
 }

@@ -340,7 +340,7 @@ fn a_machine_dropped_with_a_parked_host_function_cancels_it() {
 
 /// A Rust panic that a host function lets through (a `HostImpl` without the runtime's trampoline)
 /// leaves its stack: the budget of native recursion the machine had is put back, not the host
-/// stack's.
+/// stack's, and the payload arrives as it was raised (it travels off the stack as a value).
 #[test]
 fn a_panic_out_of_a_host_function_on_a_stack_restores_the_native_budget() {
     let src = "fn worker() {\n    nap(1)\n}\nfn main() {\n    let _c = go worker()\n}\n";
@@ -355,8 +355,155 @@ fn a_panic_out_of_a_host_function_on_a_stack_restores_the_native_budget() {
         ),
     );
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_main(&mut m, &p)));
-    assert!(result.is_err(), "the panic went out of the machine");
+    let payload = result.expect_err("the panic went out of the machine");
+    assert_eq!(
+        payload.downcast_ref::<&str>().copied(),
+        Some("a host function that does not catch its own panic"),
+        "the payload text survived the switch"
+    );
     assert_eq!(m.native_stack_budget(), before);
+    assert_eq!(m.host_stacks_allocated(), 1);
+    assert_eq!(
+        m.host_stacks_pooled(),
+        0,
+        "the stack that panicked is not pooled"
+    );
+    // A second coroutine that panics maps a stack of its own, and the payload is again intact.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_main(&mut m, &p)));
+    let payload = result.expect_err("the second panic went out too");
+    assert!(payload.downcast_ref::<&str>().is_some());
+    assert_eq!(m.native_stack_budget(), before);
+    assert_eq!(m.host_stacks_allocated(), 2);
+}
+
+/// Stack depth of the recursion of scenario (b) of the stress test, in bytes.
+const STRESS_DEEP: usize = 200 * 1024;
+
+#[inline(never)]
+fn recurse_on_stack(bytes: usize) -> usize {
+    let mut frame = [0u8; 4096];
+    std::hint::black_box(&mut frame);
+    if bytes <= frame.len() {
+        return frame[0] as usize;
+    }
+    recurse_on_stack(bytes - frame.len()) + std::hint::black_box(frame[1]) as usize
+}
+
+/// One round of the stress test: `scenario` 0 panics out of a host function, 1 does it after
+/// growing the stack by `STRESS_DEEP`, 2 drops a machine with a parked host function, 3 runs a
+/// callback that starts a coroutine that waits in a host function too.
+fn stress_round(scenario: usize) {
+    const TEXT: &str = "a stress panic";
+    match scenario {
+        0 | 1 => {
+            let deep = scenario == 1;
+            let src = "fn worker() {\n    nap(1)\n}\nfn main() {\n    let _c = go worker()\n}\n";
+            let (mut m, p, _out) = load(src, 200);
+            m.set_host_fn(
+                NAP,
+                Rc::new(
+                    move |_: &mut Machine,
+                          _: &mut VmFiber,
+                          _: Vec<Value>|
+                          -> Result<Value, HostFault> {
+                        if deep {
+                            std::hint::black_box(recurse_on_stack(STRESS_DEEP));
+                        }
+                        panic!("{}", TEXT)
+                    },
+                ),
+            );
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_main(&mut m, &p)));
+            let payload = r.expect_err("the panic went out");
+            let text = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied());
+            assert_eq!(text, Some(TEXT));
+        }
+        2 => {
+            let src = "fn worker() {\n    pause_for_cancel()\n}\nfn main() {\n    let _c = go worker()\n}\n";
+            let (m, p, _out) = load(src, 200);
+            let mut m = Box::new(m);
+            m.set_host_fn(
+                PAUSE,
+                Rc::new(
+                    |m: &mut Machine, f: &mut VmFiber, _: Vec<Value>| -> Result<Value, HostFault> {
+                        let _ = m.await_external_with(f, |token| {
+                            let start = Instant::now();
+                            while !token.is_cancelled() && start.elapsed() < Duration::from_secs(30)
+                            {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                        });
+                        Err(HostFault::Cancel)
+                    },
+                ),
+            );
+            run_main(&mut m, &p).expect("main");
+            drop(m);
+        }
+        _ => {
+            let src = "fn child() {\n    let v = nap(5)\n}\nfn callback() {\n    let c = go child()\n}\nfn parent() {\n    call_back(callback)\n    let v = nap(1)\n}\nfn main() {\n    let p = go parent()\n    p.join()\n}\n";
+            let (mut m, p, _out) = load(src, 200);
+            m.set_host_fn(NAP, nap_impl());
+            m.set_host_fn(
+                CALL_BACK,
+                Rc::new(
+                    |m: &mut Machine,
+                     f: &mut VmFiber,
+                     args: Vec<Value>|
+                     -> Result<Value, HostFault> {
+                        match m.call_function(f, &args[0], vec![]) {
+                            Ok(v) => {
+                                m.release(v);
+                                m.release(args.into_iter().next().unwrap());
+                                Ok(Value::Unit)
+                            }
+                            Err(e) => Err(HostFault::Message(e.message)),
+                        }
+                    },
+                ),
+            );
+            run_main(&mut m, &p).expect("main");
+            finish(&mut m);
+        }
+    }
+}
+
+/// Issue 93 (a Windows process that ended with 0xe06d7363): 8 threads, 2,000 rounds each, of the
+/// four scenarios that switch stacks and raise or unwind on them. Not run by default:
+/// `cargo test -p colibri-vm --test host_async --release -- --ignored a_stress`. The counts go to
+/// stderr.
+#[test]
+#[ignore = "stress test for issue 93: run it by hand or in a dedicated job"]
+fn a_stress_of_panics_and_drops_on_host_stacks_does_not_crash() {
+    const THREADS: usize = 8;
+    const ROUNDS: usize = 2_000;
+    // The panics are expected: keep the default hook from printing 8,000 reports.
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let start = Instant::now();
+    let handles: Vec<_> = (0..THREADS)
+        .map(|t| {
+            std::thread::spawn(move || {
+                for i in 0..ROUNDS {
+                    stress_round((i + t) % 4);
+                }
+            })
+        })
+        .collect();
+    let failed = handles
+        .into_iter()
+        .map(|h| h.join().is_err())
+        .filter(|f| *f)
+        .count();
+    std::panic::set_hook(previous);
+    eprintln!(
+        "stress: {THREADS} threads x {ROUNDS} rounds in {:?}, {failed} failed threads",
+        start.elapsed()
+    );
+    assert_eq!(failed, 0);
 }
 
 /// A worker parked in `nap` when the program is patched, and what the machine does then.
