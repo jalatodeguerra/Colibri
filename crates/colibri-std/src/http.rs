@@ -20,7 +20,10 @@
 //!   `BytesResponse` into a `Response` (lossy), for a text answer to an upload.
 //! * Connections are kept and reused: every request goes through one `ureq::Agent`.
 //! * Redirects are followed (up to 10). The proxy variables of the process (`HTTP_PROXY`,
-//!   `HTTPS_PROXY`, `NO_PROXY`) are honoured.
+//!   `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` for the hosts that go direct: exact names,
+//!   `*.suffix`, `.suffix` and `*`) are honoured, except that a request to the machine itself
+//!   (`localhost`, an address in `127.0.0.0/8`, `::1`) never goes through a proxy, as with
+//!   `curl`. A redirect is followed by the agent the first request chose.
 //! * Timeouts: 30 seconds for a whole request by default; `http.set_timeout(seconds)` changes
 //!   it for the rest of the program (`0` means no timeout).
 //!
@@ -197,21 +200,77 @@ impl From<Raw> for BytesResponse {
     }
 }
 
-/// The agent every request goes through, so connections to the same host are kept and reused.
-/// It has no timeout of its own: each request sets it.
-fn agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::Agent::config_builder()
-            .timeout_global(None)
-            // A 404 is a response, not a failure.
-            .http_status_as_error(false)
-            .build()
-            .into()
-    })
+/// The two agents requests go through, so connections to the same host are kept and reused.
+/// Neither has a timeout of its own: each request sets it.
+struct Agents {
+    /// Uses the proxy the environment names (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and
+    /// `NO_PROXY` for the hosts to go to directly), if any.
+    proxied: ureq::Agent,
+    /// Never uses a proxy: for the machine's own address.
+    direct: ureq::Agent,
+}
+
+impl Agents {
+    /// The agents for `proxy`: what the environment gave for the first, none for the second.
+    fn new(proxy: Option<ureq::Proxy>) -> Agents {
+        let make = |proxy| {
+            ureq::Agent::config_builder()
+                .timeout_global(None)
+                // A 404 is a response, not a failure.
+                .http_status_as_error(false)
+                .proxy(proxy)
+                .build()
+                .into()
+        };
+        Agents {
+            proxied: make(proxy),
+            direct: make(None),
+        }
+    }
+
+    /// The agent for a request to `uri`: a request to the machine itself never goes through a
+    /// proxy (as with `curl`, the proxy could not reach it, and could not be trusted with it).
+    fn for_uri(&self, uri: &ureq::http::Uri) -> &ureq::Agent {
+        if uri.host().is_some_and(is_loopback) {
+            &self.direct
+        } else {
+            &self.proxied
+        }
+    }
+}
+
+/// Whether a host of a URL (`Uri::host`: an IPv6 address keeps its brackets) is the machine
+/// itself: `localhost` and its subdomains, an IPv4 address in `127.0.0.0/8` and `::1`.
+fn is_loopback(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    let host = host.to_ascii_lowercase();
+    host == "localhost" || host.ends_with(".localhost")
+}
+
+fn agents() -> &'static Agents {
+    static AGENTS: OnceLock<Agents> = OnceLock::new();
+    AGENTS.get_or_init(|| Agents::new(ureq::Proxy::try_from_env()))
 }
 
 fn perform(
+    timeout: Option<Duration>,
+    method: &str,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    body: Option<Vec<u8>>,
+) -> Result<Raw, TypedError> {
+    perform_with(agents(), timeout, method, url, headers, body)
+}
+
+fn perform_with(
+    agents: &Agents,
     timeout: Option<Duration>,
     method: &str,
     url: &str,
@@ -229,7 +288,7 @@ fn perform(
         .body(body.unwrap_or_default())
         .map_err(|e| fail(classify_build(&e), &e))?;
     // The timeout is the request's own, so one agent serves every setting.
-    let agent = agent();
+    let agent = agents.for_uri(request.uri());
     let request = agent
         .configure_request(request)
         .timeout_global(timeout)
@@ -463,5 +522,123 @@ mod tests {
             .body(())
             .unwrap_err();
         assert_eq!(classify_build(&method), Kind::Other);
+    }
+
+    /// A listener on a free port, and its address as a URL host and port.
+    fn listener() -> (std::net::TcpListener, u16) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        (l, port)
+    }
+
+    /// Serves one request on `l`: answers `200` with `who` as the body, and gives the first
+    /// line of the request.
+    fn serve_one(l: std::net::TcpListener, who: &'static str) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            let (mut conn, _) = l.accept().unwrap();
+            let mut reader = BufReader::new(conn.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            // The rest of the head, up to the blank line.
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            let _ = write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{who}",
+                who.len()
+            );
+            first.trim().to_string()
+        })
+    }
+
+    fn get_through(agents: &Agents, url: &str) -> Result<Raw, TypedError> {
+        perform_with(
+            agents,
+            Some(Duration::from_secs(20)),
+            "GET",
+            url,
+            &BTreeMap::new(),
+            None,
+        )
+    }
+
+    #[test]
+    fn the_machine_itself_is_loopback() {
+        for host in [
+            "localhost",
+            "LocalHost",
+            "localhost.",
+            "app.localhost",
+            "127.0.0.1",
+            "127.1.2.3",
+            "[::1]",
+            "[0:0:0:0:0:0:0:1]",
+        ] {
+            assert!(is_loopback(host), "{host}");
+        }
+        for host in [
+            "example.com",
+            "localhost.example.com",
+            "mylocalhost",
+            "128.0.0.1",
+            "10.0.0.1",
+            "[::2]",
+            "[fe80::1]",
+            "127.0.0.1.example.com",
+            "",
+        ] {
+            assert!(!is_loopback(host), "{host}");
+        }
+    }
+
+    /// A request to 127.0.0.1, to `localhost` and to `[::1]` goes straight to the server even
+    /// though a proxy is set; a request to any other name goes to the proxy. All on the
+    /// machine itself: the "proxy" is a listener of the test, and nothing leaves the machine.
+    #[test]
+    fn a_proxy_is_not_used_for_the_machine_itself() {
+        let (proxy_listener, proxy_port) = listener();
+        let proxy = ureq::Proxy::new(&format!("http://127.0.0.1:{proxy_port}")).unwrap();
+        let agents = Agents::new(Some(proxy));
+
+        // Straight to the server, by address.
+        let (server, port) = listener();
+        let served = serve_one(server, "server");
+        let raw = get_through(&agents, &format!("http://127.0.0.1:{port}/a")).unwrap();
+        assert_eq!(raw.body, b"server");
+        assert_eq!(served.join().unwrap(), "GET /a HTTP/1.1");
+
+        // By name: `localhost` may resolve to the IPv6 address first, where nothing listens,
+        // and the connection then goes on to the IPv4 one.
+        let (server, port) = listener();
+        let served = serve_one(server, "named");
+        let raw = get_through(&agents, &format!("http://localhost:{port}/b")).unwrap();
+        assert_eq!(raw.body, b"named");
+        assert_eq!(served.join().unwrap(), "GET /b HTTP/1.1");
+
+        // Nothing came to the proxy.
+        proxy_listener.set_nonblocking(true).unwrap();
+        assert!(proxy_listener.accept().is_err(), "the proxy was used");
+        proxy_listener.set_nonblocking(false).unwrap();
+
+        // Any other host goes through it: the proxy is asked to open a tunnel to the host (the
+        // proxy closes it, so the request itself fails, which is not what is looked at).
+        let tunnel = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            let (mut conn, _) = proxy_listener.accept().unwrap();
+            let mut first = String::new();
+            BufReader::new(conn.try_clone().unwrap())
+                .read_line(&mut first)
+                .unwrap();
+            let _ = conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+            first.trim().to_string()
+        });
+        let _ = get_through(&agents, "http://app.test:8080/c");
+        assert_eq!(tunnel.join().unwrap(), "CONNECT app.test:8080 HTTP/1.1");
     }
 }
