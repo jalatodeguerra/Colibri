@@ -42,6 +42,11 @@ pub enum Incomplete {
 /// The payload of the Rust panic [`Ctx::run_async`] starts when its coroutine is cancelled.
 pub(crate) struct RaisedCancel;
 
+/// The payload of the Rust panic that carries another coroutine's failure out of a host
+/// function whose wait on the main fiber ran the event loop (see
+/// [`colibri_core::external::ExternalError::Failure`]).
+pub(crate) struct RaisedFailure(pub(crate) Box<PanicInfo>);
+
 /// The context of a conversion between Rust and Colibri values.
 pub type Cx<'a> = Ctx<'a>;
 
@@ -165,6 +170,9 @@ impl<'a> Ctx<'a> {
             Err(colibri_core::external::ExternalError::Cancelled) => {
                 std::panic::resume_unwind(Box::new(RaisedCancel))
             }
+            Err(colibri_core::external::ExternalError::Failure(info)) => {
+                std::panic::resume_unwind(Box::new(RaisedFailure(info)))
+            }
             Err(
                 colibri_core::external::ExternalError::Failed(message)
                 | colibri_core::external::ExternalError::CannotStart(message),
@@ -196,6 +204,9 @@ impl<'a> Ctx<'a> {
             Err(colibri_core::external::ExternalError::Cancelled) => {
                 std::panic::resume_unwind(Box::new(RaisedCancel))
             }
+            Err(colibri_core::external::ExternalError::Failure(info)) => {
+                std::panic::resume_unwind(Box::new(RaisedFailure(info)))
+            }
             Err(
                 colibri_core::external::ExternalError::Failed(message)
                 | colibri_core::external::ExternalError::CannotStart(message),
@@ -217,6 +228,9 @@ impl<'a> Ctx<'a> {
                 std::panic::resume_unwind(Box::new(RaisedCancel))
             }
             Err(colibri_core::external::ExternalError::CannotStart(message)) => Err(message),
+            Err(colibri_core::external::ExternalError::Failure(info)) => {
+                std::panic::resume_unwind(Box::new(RaisedFailure(info)))
+            }
             Err(colibri_core::external::ExternalError::Failed(message)) => self.raise(message),
         }
     }
@@ -247,6 +261,9 @@ impl<'a> Ctx<'a> {
             }
             Err(colibri_core::external::ExternalError::CannotStart(message)) => {
                 Err(Incomplete::NotStarted(message))
+            }
+            Err(colibri_core::external::ExternalError::Failure(info)) => {
+                std::panic::resume_unwind(Box::new(RaisedFailure(info)))
             }
             Err(colibri_core::external::ExternalError::Failed(message)) => {
                 Err(Incomplete::Dropped(message))

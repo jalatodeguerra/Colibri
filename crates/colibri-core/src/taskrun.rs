@@ -274,6 +274,7 @@ impl Core {
             .map_err(|e| match e {
                 ExternalError::CannotStart(message) | ExternalError::Failed(message) => message,
                 ExternalError::Cancelled => "the task was cancelled".to_string(),
+                ExternalError::Failure(info) => info.message,
             })?;
         let op = pending.op;
         self.tasks.entries.insert(

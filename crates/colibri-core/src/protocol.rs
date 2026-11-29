@@ -57,6 +57,7 @@ pub trait Protocol: Engine {
                 Self::fiber_state_mut(fiber).cancelling = true;
                 Ctl::Cancel
             }
+            HostFault::Failure(info) => Ctl::Panic(info),
             HostFault::MemoryLimit => {
                 let span = Self::position(fiber).unwrap_or(Span::new(FileId(0), 0, 0));
                 self.memory_exceeded(fiber, span)

@@ -1,0 +1,18 @@
+// only: unix - starts a program with `sh`; process_output_on_main_reports_a_failure_windows.colibri is the Windows counterpart
+// caps: os
+// A waiting call from `main` runs the event loop, and a coroutine that fails meanwhile ends the
+// call with its panic, as `wait` does: the program is stopped (and killed) instead of going on
+// when the call returns.
+import process
+
+fn bad() {
+    panic("boom")
+}
+
+fn main() {
+    go bad()
+    let out = process.output("sh", ["-c", "sleep 30; echo late"]) or |e| { panic(e.message()) }
+    print("not reached: {out}")
+}
+
+// panic: boom

@@ -19,6 +19,10 @@ pub enum ExternalError {
     /// The operation never started: the system would not give the pool another thread (or
     /// the pool is closed). Nothing of it ran.
     CannotStart(String),
+    /// Another coroutine panicked while the main fiber waited for the operation (the event loop
+    /// it ran meanwhile reports it, as `wait` does). The operation was cancelled; the panic is
+    /// the one to end the waiting call with.
+    Failure(Box<crate::ctl::PanicInfo>),
 }
 
 /// How a wait for a background operation ended, when it did not fail: the engine's half of the
