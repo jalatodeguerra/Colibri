@@ -160,7 +160,7 @@ impl OpBudget {
     pub(crate) fn try_take(self: &Arc<Self>) -> Result<Slot, String> {
         let taken = self
             .running
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 (n < self.limit).then_some(n + 1)
             });
         match taken {

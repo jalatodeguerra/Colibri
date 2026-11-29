@@ -127,7 +127,8 @@ impl Machine {
     }
 
     /// Runs `work` on a background thread (an idle one of the pool, or a new one: an operation
-    /// never waits behind another) and waits for its result without blocking other coroutines:
+    /// never waits behind another, and the program's budget of running operations refuses one past
+    /// it with `CannotStart`) and waits for its result without blocking other coroutines:
     /// see the module. Meant to be called from a host function (host depth 1); it must not hold
     /// a borrow of host objects across the call, because other coroutines run meanwhile.
     /// `Err(Cancelled)` means the coroutine was cancelled while waiting: the host function must

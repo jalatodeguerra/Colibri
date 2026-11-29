@@ -156,9 +156,11 @@ impl<'a> Ctx<'a> {
     /// while this call waits, so the host function must not hold a borrow of host state or
     /// host objects across it (the borrow checker enforces it for [`Ctx::state_mut`]).
     ///
-    /// `work` runs on an idle thread of the `Vm`'s pool, or on a new one: there is no limit,
-    /// and an operation never waits behind another (one may wait for a later one to be
-    /// started). Idle threads are reused; those beyond a few end after some seconds. Work that
+    /// `work` runs on an idle thread of the `Vm`'s pool, or on a new one. An operation never
+    /// waits behind another (one may wait for a later one to be started), so the only limit is
+    /// a budget of operations running at once, shared by the whole program
+    /// ([`crate::VmBuilder::max_background_operations`], 1,024 by default): past it the call
+    /// fails at once, as a Colibri panic that names the limit, and none of `work` runs. Idle threads are reused; those beyond a few end after some seconds. Work that
     /// blocks for a long time (a child process) holds its thread meanwhile.
     ///
     /// If the calling coroutine is cancelled meanwhile, the host function is unwound (its

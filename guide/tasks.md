@@ -449,6 +449,23 @@ fn main() -> Result[()] {
 A task may start tasks and join them. When every worker is busy, a worker that joins a task that
 has not started runs it itself, so nested tasks cannot deadlock a pool of any size.
 
+### The limit on background operations
+
+A call that waits on something outside the program (`process.run`, a file operation, an HTTP
+request, `net.listen`) is a background operation: it holds a thread of its own until it ends, and
+the coroutine or task that made it waits without stopping the others. A program may have 1,024 of
+them running at once, counting the main program and every task together. The 1,025th call fails
+at once, as a panic that says so ("the program has 1024 background operations running at once
+..."), and none of it runs. Nothing queues for a free place, so operations that wait for each other
+cannot be stuck behind the limit; finish some before starting more (a loop over ten thousand
+files wants a few coroutines that take the files in turn, not one coroutine for each). A host that
+embeds Colibri sets the limit with `max_background_operations`
+([embedding](embedding.md#thread-tasks-in-an-embedded-program)).
+
+A task that waits for a background operation, or for a socket, counts as waiting like one that
+waits on a channel: the pool lends a thread for the tasks that would end its wait, so a pool of
+one thread makes progress.
+
 ## Choosing
 
 | The program is waiting for | Use |
