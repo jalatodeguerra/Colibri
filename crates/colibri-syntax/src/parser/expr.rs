@@ -479,14 +479,10 @@ impl Parser<'_> {
     /// Whether the `{` at the cursor starts `{ name: ...` or `{ name, ...`,
     /// which a block cannot.
     fn looks_like_struct_body(&self) -> bool {
-        // `{ ..base }` is a pattern-like range in a `match` head only when something other than
-        // a name follows the `..`, so it is read as a struct body just before a `}` or `,`.
-        let update = matches!(self.nth(1), TokenKind::DotDot)
-            && matches!(self.nth(2), TokenKind::Ident(_))
-            && matches!(self.nth(3), TokenKind::RBrace | TokenKind::Comma);
-        update
-            || (matches!(self.nth(1), TokenKind::Ident(_))
-                && matches!(self.nth(2), TokenKind::Colon | TokenKind::Comma))
+        // `{ ..base }` is not looked for: where a struct literal is not allowed it is a block
+        // (`if c { ..n } else { 1..n }`), and where one is allowed the literal parser reads it.
+        matches!(self.nth(1), TokenKind::Ident(_))
+            && matches!(self.nth(2), TokenKind::Colon | TokenKind::Comma)
     }
 
     /// `Type { name: value, shorthand, ..base }` after the type name `path`.

@@ -809,7 +809,10 @@ impl Machine {
                 if left <= 0.0 {
                     return Ok(());
                 }
-                step = step.min(Duration::from_secs_f64(left));
+                // A huge timeout is no Duration: it is the poll step that bounds the wait.
+                if let Ok(d) = Duration::try_from_secs_f64(left) {
+                    step = step.min(d);
+                }
             }
             if cfg!(target_family = "wasm") {
                 return Err(self.panic(

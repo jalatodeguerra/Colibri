@@ -20,9 +20,12 @@ fn main() {
     print(task.select([slow], 600.0))
     // Nothing is left, and `timeout: 0` says so without waiting.
     print(task.select([slow, fast], timeout: 0))
+    // The list can be named as well.
+    print(task.select(chans: [slow], timeout: 0))
 }
 
 // expect: some((1, some("fast")))
 // expect: some((0, some("slow")))
 // expect: some((0, some("again")))
+// expect: none
 // expect: none

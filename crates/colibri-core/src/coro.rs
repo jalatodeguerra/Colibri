@@ -585,6 +585,11 @@ pub(crate) trait SchedInternal: Engine {
             }
             match &e.wake {
                 Wake::Time(d) if s.time + TIME_EPSILON >= *d => on_time.push((*d, i)),
+                Wake::ExternalUntil(op, d)
+                    if s.time + TIME_EPSILON >= *d && !s.ext.is_completed(*op) =>
+                {
+                    on_time.push((*d, i));
+                }
                 Wake::Real(d) if *real_now.get_or_insert_with(|| s.clock.now()) >= *d => {
                     on_real.push((*d, i));
                 }

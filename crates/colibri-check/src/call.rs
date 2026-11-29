@@ -433,7 +433,8 @@ impl FnCtx<'_, '_> {
         )
     }
 
-    /// `task.select(channels, timeout: seconds)`: waits until one of the channels of the list has
+    /// `task.select(chans, timeout: seconds)` (`chans:` may be named; the timeout may also be the
+    /// second positional argument): waits until one of the channels of the list has
     /// a value or is closed and empty, and gives `some((index, value))` for the first one that
     /// does (`value` is `none` for a closed channel). Without a timeout it waits for ever; with
     /// one, it gives `none` when the time is up, and `timeout: 0` never waits (a `default` arm).
@@ -444,6 +445,7 @@ impl FnCtx<'_, '_> {
         for (i, a) in args.iter().enumerate() {
             match &a.name {
                 None if i == 0 => list_arg = Some(a),
+                Some(n) if n.name == "chans" && i == 0 => list_arg = Some(a),
                 None if i == 1 && timeout_arg.is_none() => timeout_arg = Some(a),
                 Some(n) if n.name == "timeout" && timeout_arg.is_none() => timeout_arg = Some(a),
                 _ => bad = true,

@@ -418,12 +418,15 @@ impl ChanInner {
         token: &Arc<CancelToken>,
     ) -> SelectRecv {
         let mut s = self.lock();
-        if let Some(item) = self.pop(&mut s) {
-            if cell.claim(arm) {
-                return SelectRecv::Ready(Done::Got(item));
+        if !s.queue.is_empty() {
+            // Claim before taking: a lost arm must leave the queue (and its senders) as it was.
+            if !cell.claim(arm) {
+                return SelectRecv::Lost;
             }
-            Self::reoffer(&mut s, item);
-            return SelectRecv::Lost;
+            let item = self
+                .pop(&mut s)
+                .expect("the queue is not empty under the lock");
+            return SelectRecv::Ready(Done::Got(item));
         }
         if s.closed {
             return if cell.claim(arm) {
@@ -747,6 +750,32 @@ mod tests {
         assert!(matches!(c.select_recv(&cell, 2, &token), SelectRecv::Lost));
         assert_eq!(c.counts(), (1, 0, 0));
         assert_eq!(value(c.try_recv().unwrap()), 7);
+    }
+
+    #[test]
+    fn an_arm_that_lost_leaves_a_full_queue_and_its_waiting_senders_as_they_were() {
+        let mut sched = Scheduler::new();
+        let full = ChanInner::new(Some(1));
+        full.try_send(int(1));
+        // A sender waits for room.
+        let t = match full.send(int(2), &mut waiter(&mut sched)) {
+            Sent::Wait(t) => t,
+            _ => panic!("expected a wait"),
+        };
+        assert_eq!(full.counts(), (1, 0, 1));
+        // A cell that has a winner: the arm on the full channel loses, and must not take the
+        // value (which would let the sender in, and put the value back over the capacity).
+        let (wake, _) = sched.begin_completion::<()>();
+        let token = Arc::clone(wake.token());
+        let cell = SelectCell::new(wake);
+        assert!(cell.claim(0));
+        assert!(matches!(
+            full.select_recv(&cell, 1, &token),
+            SelectRecv::Lost
+        ));
+        assert_eq!(full.counts(), (1, 0, 1), "the queue or the sender moved");
+        assert!(!woken(&mut sched, &t));
+        assert_eq!(value(full.try_recv().unwrap()), 1);
     }
 
     #[test]

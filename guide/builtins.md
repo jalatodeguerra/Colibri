@@ -606,7 +606,7 @@ that holds it, and dropping a handle closes nothing.
 | `Channel[T]` | `try_send(v) -> Result[()]` | copy `v` in if that needs no waiting (a receiver waits, or there is room); `err` if the channel is full or closed. It never waits, so it is allowed inside `Mutex.with` |
 | `Channel[T]` | `recv() -> T?` | wait for the next value; `none` when the channel is closed and empty |
 | `Channel[T]` | `try_recv() -> T?` | the next value if one is there, `none` if not; it does not wait |
-| `List[Channel[T]]` | `task.select(chans, timeout: s) -> (int, T?)?` | waits for the first channel of `chans` that has a value or is closed and empty, in list order, and gives `some((index, value))` (`value` is `none` for a closed channel). `none` when `timeout` seconds pass first; `timeout: 0` never waits, no `timeout` waits for ever. It panics inside `Mutex.with` unless `timeout` is 0 |
+| `List[Channel[T]]` | `task.select(chans, timeout: s) -> (int, T?)?` | waits for the first channel of `chans` that has a value or is closed and empty, in list order, and gives `some((index, value))` (`value` is `none` for a closed channel). `none` when `timeout` seconds pass first (`timeout` can also be the second argument without its name, and the list can be named `chans:`); `timeout: 0` never waits, no `timeout` waits for ever. It panics inside `Mutex.with` unless `timeout` is 0 |
 | `Channel[T]` | `close()` | no more sends; queued values can still be received; calling it again does nothing |
 
 `for x in ch` receives until the channel is closed and empty.

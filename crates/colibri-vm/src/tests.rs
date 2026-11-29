@@ -3,9 +3,12 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use colibri_check::hir::FnId;
+use colibri_core::chan::Sent;
 use colibri_core::engine::Engine;
+use colibri_core::portable::Portable;
 use colibri_core::value::Value;
 
 use crate::fiber::VmFiber;
@@ -842,4 +845,55 @@ fn fused_field_instructions_keep_the_meaning_of_the_code_they_replace() {
         out.stdout,
         "2.0 8.5 1.0 10.0\n9.0\n6.0 25.5 3\nnan nan\n10.0\n22.0\n"
     );
+}
+
+/// A select that is over leaves no waiter in the channels it lost or ran out of time on: the
+/// output of a program cannot show a stale arm (it is skipped when it is offered something), but
+/// a worker loop that selects on a `quit` channel would grow its list of receivers without end.
+#[test]
+fn a_select_that_is_over_leaves_no_waiter_in_any_channel() {
+    let src = "
+fn pick(a: Channel[int], b: Channel[int], seconds: float) -> int {
+    match task.select([a, b], timeout: seconds) {
+        some((i, _)) => return i
+        none => return -1
+    }
+}
+fn main() {}
+";
+    let (mut m, program, _out) = load(src);
+    let pick = fn_id(&program, "pick");
+    let mut fiber = VmFiber::new();
+    m.run_module(&mut fiber).expect("the module runs");
+    let a = m.core.new_channel(None);
+    let b = m.core.new_channel(None);
+    let (ia, ib) = (m.core.chan_of(&a).unwrap(), m.core.chan_of(&b).unwrap());
+
+    // Time runs out: the two arms are taken out.
+    let r = m.call(
+        &mut fiber,
+        pick,
+        vec![a.clone(), b.clone(), Value::Float(0.02)],
+    );
+    assert!(matches!(r, Ok(Value::Int(-1))), "{r:?}");
+    assert_eq!(ia.counts(), (0, 0, 0), "the arm on `a` stayed behind");
+    assert_eq!(ib.counts(), (0, 0, 0), "the arm on `b` stayed behind");
+
+    // `a` wins, and `b`, which lost, is clean: a thread sends once the select waits on both.
+    let sender = {
+        let (ia, ib) = (Arc::clone(&ia), Arc::clone(&ib));
+        std::thread::spawn(move || {
+            while ia.counts().1 == 0 || ib.counts().1 == 0 {
+                std::thread::yield_now();
+            }
+            // An unbounded channel never makes a sender wait.
+            let sent = ia.send(Portable::Int(1), &mut || unreachable!());
+            assert!(matches!(sent, Sent::Done));
+        })
+    };
+    let r = m.call(&mut fiber, pick, vec![a, b, Value::Float(60.0)]);
+    sender.join().unwrap();
+    assert!(matches!(r, Ok(Value::Int(0))), "{r:?}");
+    assert_eq!(ia.counts(), (0, 0, 0));
+    assert_eq!(ib.counts(), (0, 0, 0), "the losing arm stayed behind");
 }
