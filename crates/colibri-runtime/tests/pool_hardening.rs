@@ -331,3 +331,69 @@ fn main() {
     assert!(out.starts_with("started\n"), "{out}");
     assert!(out.contains("was cancelled"), "{out}");
 }
+
+/// A background operation that holds its thread until another task opens the gate: `bg_wait()`
+/// waits (1 when opened, -1 after half a minute), `bg_open()` opens it for good.
+#[derive(Clone, Default)]
+struct BgGate(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+impl BgGate {
+    fn register(&self, vm: &mut colibri::Vm) {
+        let gate = self.clone();
+        vm.register_fn("bg_wait", move |cx: &mut colibri::Ctx| -> i64 {
+            let gate = gate.clone();
+            cx.run_async(move || {
+                let guard = (gate.0).0.lock().unwrap();
+                let (guard, _) = (gate.0)
+                    .1
+                    .wait_timeout_while(guard, Duration::from_secs(30), |open| !*open)
+                    .unwrap();
+                if *guard { 1 } else { -1 }
+            })
+        })
+        .unwrap();
+        let gate = self.clone();
+        vm.register_fn("bg_open", move || {
+            *(gate.0).0.lock().unwrap() = true;
+            (gate.0).1.notify_all();
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_task_waiting_on_a_background_operation_gets_a_thread_for_the_task_that_ends_it() {
+    // The pool's only thread is held by task `a`, which waits for a background operation that
+    // only task `b` ends; `b` is queued, and `main` joins `a` first. The thread of `a` must
+    // count as waiting, so that the pool lends one to `b`.
+    let out = within_a_minute(|| {
+        let out = Out::default();
+        let gate = BgGate::default();
+        let setup = gate.clone();
+        let mut vm = colibri::Vm::builder()
+            .worker_threads(1)
+            .stdout_shared(Box::new(out.clone()))
+            .worker_setup(move |vm| setup.register(vm))
+            .build();
+        gate.register(&mut vm);
+        vm.load_source(
+            "bg.colibri",
+            r#"
+fn main() {
+    let a = task.run(fn() => bg_wait())
+    let b = task.run(fn() {
+        bg_open()
+        return 2
+    })
+    print("a {a.join().expect("a")}")
+    print("b {b.join().expect("b")}")
+}
+"#,
+        )
+        .unwrap();
+        vm.run_main().unwrap();
+        vm.run_event_loop().unwrap();
+        out.text()
+    });
+    assert_eq!(out, "a 1\nb 2\n");
+}

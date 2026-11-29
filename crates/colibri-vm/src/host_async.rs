@@ -27,6 +27,11 @@ use crate::machine::Machine;
 use crate::run::Exit;
 use crate::stacks::{self, Parked, Step};
 
+/// How long a thread waits for a background operation before it counts as waiting for the task
+/// pool (which then lends a thread for the tasks that may end the wait). Operations are mostly
+/// short, and counting each at once would make a pool of busy tasks look stuck and grow.
+const WAIT_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Where the result of a host call goes when the call completes after a pause.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum HostDest {
@@ -188,6 +193,8 @@ impl Machine {
     ) -> Result<Waited, ExternalError> {
         let coro = fiber.state.coro;
         let waited = if let (Some(id), true) = (coro, self.can_suspend_for_external(fiber)) {
+            // Parked: this thread goes back to the dispatch loop, which waits through the
+            // scheduler, so the pool already counts it as free.
             let mut outcome = Ok(());
             while !self.core.sched.ext().is_completed(op) {
                 if self.park_host(fiber, id, Wake::External(op)).is_err() {
@@ -198,22 +205,71 @@ impl Machine {
             }
             outcome
         } else if self.can_drive(fiber, 1) {
-            // As `wait` does on the main fiber: a coroutine that fails meanwhile ends the wait
-            // with its panic (unless the operation finished first), and the operation is
-            // given up like one whose waiter was cancelled.
-            match self.drive(None, true, &mut |me| me.core.sched.ext().is_completed(op)) {
-                Drive::Failure(info) => {
-                    self.cancel_completion(op, token);
-                    Err(ExternalError::Failure(info))
+            // This thread waits for the operation, running the event loop meanwhile. As `wait`
+            // does on the main fiber, a coroutine that fails meanwhile ends the wait with its
+            // panic (unless the operation finished first), and the operation is given up like
+            // one whose waiter was cancelled. After a grace period the wait counts as waiting
+            // for the pool, which now and then lends a thread for what is queued (what ends the
+            // operation may be a task that no thread has been given).
+            let polls = self.core.polls_while_waiting();
+            let start = polls.then(std::time::Instant::now);
+            let mut outcome = Ok(());
+            loop {
+                let long = start.is_some_and(|s| s.elapsed() >= WAIT_GRACE);
+                if long {
+                    // A refusal only means no extra thread is lent: the operation ends by
+                    // itself, so the wait goes on.
+                    let _ = self.make_room_for_wait();
                 }
-                Drive::Done | Drive::Stuck => Ok(()),
+                let deadline = polls.then(|| self.core.sched.clock_now() + crate::chan::DRIVE_POLL);
+                let driven = {
+                    let _waiting = if long { self.waiting_scope() } else { None };
+                    self.drive(deadline, true, &mut |me| {
+                        me.core.sched.ext().is_completed(op)
+                    })
+                };
+                if let Drive::Failure(info) = driven {
+                    self.cancel_completion(op, token);
+                    outcome = Err(ExternalError::Failure(info));
+                    break;
+                }
+                if deadline.is_none() || self.core.sched.ext().is_completed(op) {
+                    break;
+                }
             }
+            outcome
+        } else if self.core.task_spawner().is_some() {
+            // Nothing else may run here, so the thread blocks, in slices; after the grace
+            // period it counts as waiting for the pool and asks it for room, as
+            // `block_on_task` does.
+            let start = std::time::Instant::now();
+            while !self.core.sched.ext().is_completed(op) {
+                let long = start.elapsed() >= WAIT_GRACE;
+                if long {
+                    let _ = self.make_room_for_wait();
+                }
+                let _waiting = if long { self.waiting_scope() } else { None };
+                self.core
+                    .sched
+                    .ext()
+                    .wait(std::time::Duration::from_millis(50));
+            }
+            Ok(())
         } else {
             return Ok(Waited::Blocked);
         };
         self.core.sched.ext().finish(op);
         waited?;
         Ok(Waited::Finished)
+    }
+
+    /// Asks the pool for a thread for what is queued, if no thread can take it; the pool's
+    /// reason when it cannot (the limit of temporary threads), which a wait ignores.
+    fn make_room_for_wait(&mut self) -> Result<(), String> {
+        match self.core.task_spawner() {
+            Some(spawner) => spawner.make_room(),
+            None => Ok(()),
+        }
     }
 
     /// Parks the coroutine's host function until `wake`; `Err` if the coroutine is cancelled
