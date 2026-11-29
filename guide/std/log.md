@@ -20,6 +20,10 @@ enum Error {
 }
 ```
 
+Why a log call failed.
+
+- `InvalidLevel`: The level is not `debug`, `info`, `warn` or `error` (or `off`, for the minimum).
+
 ## Functions
 
 ### `debug`
@@ -28,11 +32,15 @@ enum Error {
 fn debug(message: str)
 ```
 
+Logs a message at the `debug` level, the lowest.
+
 ### `debug_with`
 
 ```text
 fn debug_with(message: str, fields: Map[str, str])
 ```
+
+Logs at the `debug` level with `key=value` fields after the message.
 
 ### `info`
 
@@ -40,11 +48,15 @@ fn debug_with(message: str, fields: Map[str, str])
 fn info(message: str)
 ```
 
+Logs a message at the `info` level.
+
 ### `info_with`
 
 ```text
 fn info_with(message: str, fields: Map[str, str])
 ```
+
+Logs at the `info` level with `key=value` fields after the message.
 
 ### `warn`
 
@@ -52,11 +64,15 @@ fn info_with(message: str, fields: Map[str, str])
 fn warn(message: str)
 ```
 
+Logs a message at the `warn` level.
+
 ### `warn_with`
 
 ```text
 fn warn_with(message: str, fields: Map[str, str])
 ```
+
+Logs at the `warn` level with `key=value` fields after the message.
 
 ### `error`
 
@@ -64,11 +80,15 @@ fn warn_with(message: str, fields: Map[str, str])
 fn error(message: str)
 ```
 
+Logs a message at the `error` level, the highest.
+
 ### `error_with`
 
 ```text
 fn error_with(message: str, fields: Map[str, str])
 ```
+
+Logs at the `error` level with `key=value` fields after the message.
 
 ### `log`
 
@@ -76,11 +96,15 @@ fn error_with(message: str, fields: Map[str, str])
 fn log(level: str, message: str) -> Result[()]
 ```
 
+Logs at the level given by name. An unknown level is `Error.InvalidLevel`.
+
 ### `log_with`
 
 ```text
 fn log_with(level: str, message: str, fields: Map[str, str]) -> Result[()]
 ```
+
+Like `log`, with fields.
 
 ### `set_level`
 
@@ -88,11 +112,15 @@ fn log_with(level: str, message: str, fields: Map[str, str]) -> Result[()]
 fn set_level(level: str) -> Result[()]
 ```
 
+Sets the minimum level a message needs to be written: `debug`, `info`, `warn`, `error` or `off`. It is `info` unless `COLIBRI_LOG` says otherwise, and a call wins over the variable.
+
 ### `level`
 
 ```text
 fn level() -> str
 ```
+
+The minimum level, by name.
 
 ### `enabled`
 
@@ -100,8 +128,12 @@ fn level() -> str
 fn enabled(level: str) -> bool
 ```
 
+Whether a message at that level would be written, for skipping work that only builds the message. A name that is not a level is a panic.
+
 ### `set_timestamps`
 
 ```text
 fn set_timestamps(on: bool)
 ```
+
+Turns the time (UTC, such as `2026-01-02T03:04:05.678Z`) before each line on or off.

@@ -31,6 +31,19 @@ enum Error {
 }
 ```
 
+Why an `fs` function failed: what a program branches on. The message of the error says what was attempted and why it failed.
+
+- `NotFound`: The file or folder is not there.
+- `PermissionDenied`: The system does not allow it.
+- `AlreadyExists`: The path exists already.
+- `NotADirectory`: A part of the path that must be a folder is not one.
+- `IsADirectory`: The path is a folder where a file is needed.
+- `DirectoryNotEmpty`: The folder still has something in it.
+- `InvalidData`: The file is not valid UTF-8 text (read it with `read_bytes`).
+- `Closed`: The `File` was closed.
+- `WrongMode`: Reading a file opened for writing, writing one opened for reading, or seeking in one opened for appending.
+- `Other`: Any other failure, with the system's own wording.
+
 ### `Stat`
 
 ```text
@@ -43,11 +56,21 @@ struct Stat {
 }
 ```
 
+What `stat` reports about a path: one look at it, with times in seconds since the Unix epoch.
+
+- `kind`: `"file"`, `"dir"`, `"symlink"` or `"other"`.
+- `size`: The size in bytes.
+- `modified`: The time of the last change.
+- `created`: The time of creation, or `none` where the system or the file system does not record it.
+- `readonly`: Whether the file is read-only.
+
 ### `File`
 
 ```text
 class File {}
 ```
+
+A file opened for reading (`open`) or for writing (`create`, `open_append`), read and written piece by piece. A handle does one of the two. The methods wait without blocking other coroutines, and calls on one handle are served in the order they were made. A `File` that is no longer used is flushed and closed, but an error then has nowhere to go: call `close`, best in a `defer`, to see it.
 
 #### `File.read_line`
 
@@ -55,11 +78,15 @@ class File {}
 fn read_line(self) -> Result[Option[str]]
 ```
 
+The next line without its line ending, or `none` at the end of the file. A line that is not UTF-8 text is `Error.InvalidData`.
+
 #### `File.read`
 
 ```text
 fn read(self, n: int) -> Result[Bytes]
 ```
+
+Up to `n` bytes: fewer only at the end of the file, and none (empty `Bytes`) at the end.
 
 #### `File.read_all`
 
@@ -67,11 +94,15 @@ fn read(self, n: int) -> Result[Bytes]
 fn read_all(self) -> Result[Bytes]
 ```
 
+Everything from the current position to the end of the file.
+
 #### `File.write`
 
 ```text
 fn write(self, text: str) -> Result[()]
 ```
+
+Writes `text` at the current position.
 
 #### `File.write_bytes`
 
@@ -79,11 +110,15 @@ fn write(self, text: str) -> Result[()]
 fn write_bytes(self, data: Bytes) -> Result[()]
 ```
 
+Writes `data` at the current position.
+
 #### `File.flush`
 
 ```text
 fn flush(self) -> Result[()]
 ```
+
+Pushes what is buffered to the file.
 
 #### `File.seek`
 
@@ -91,17 +126,23 @@ fn flush(self) -> Result[()]
 fn seek(self, pos: int) -> Result[()]
 ```
 
+Moves to `pos` bytes from the start of the file. A file opened for appending cannot seek.
+
 #### `File.position`
 
 ```text
 fn position(self) -> Result[int]
 ```
 
+The number of bytes from the start of the file where the next read or write happens.
+
 #### `File.close`
 
 ```text
 fn close(self) -> Result[()]
 ```
+
+Flushes and closes the file, and reports a flush that failed. Closing twice is fine; any other use of a closed file is `Error.Closed`.
 
 ## Functions
 
@@ -111,6 +152,8 @@ fn close(self) -> Result[()]
 fn read(path: str) -> Result[str]
 ```
 
+Reads the whole file as text. The thread waits until it is done: other coroutines get no turn (use `open` for that).
+
 Needs the `fs` capability.
 
 ### `read_bytes`
@@ -118,6 +161,8 @@ Needs the `fs` capability.
 ```text
 fn read_bytes(path: str) -> Result[Bytes]
 ```
+
+Reads the whole file as `Bytes`.
 
 Needs the `fs` capability.
 
@@ -127,6 +172,8 @@ Needs the `fs` capability.
 fn write(path: str, text: str) -> Result[()]
 ```
 
+Writes `text` as the whole content of the file, creating it or replacing what it held.
+
 Needs the `fs` capability.
 
 ### `write_bytes`
@@ -134,6 +181,8 @@ Needs the `fs` capability.
 ```text
 fn write_bytes(path: str, data: Bytes) -> Result[()]
 ```
+
+Writes `data` as the whole content of the file, creating it or replacing what it held.
 
 Needs the `fs` capability.
 
@@ -143,6 +192,8 @@ Needs the `fs` capability.
 fn append(path: str, text: str) -> Result[()]
 ```
 
+Adds `text` at the end of the file, which is created when it is missing.
+
 Needs the `fs` capability.
 
 ### `append_bytes`
@@ -150,6 +201,8 @@ Needs the `fs` capability.
 ```text
 fn append_bytes(path: str, data: Bytes) -> Result[()]
 ```
+
+Adds `data` at the end of the file, which is created when it is missing.
 
 Needs the `fs` capability.
 
@@ -159,6 +212,8 @@ Needs the `fs` capability.
 fn exists(path: str) -> bool
 ```
 
+Whether anything is at the path. A symbolic link is followed, so a link to nothing is `false`.
+
 Needs the `fs` capability.
 
 ### `is_file`
@@ -166,6 +221,8 @@ Needs the `fs` capability.
 ```text
 fn is_file(path: str) -> bool
 ```
+
+Whether the path is a file.
 
 Needs the `fs` capability.
 
@@ -175,6 +232,8 @@ Needs the `fs` capability.
 fn is_dir(path: str) -> bool
 ```
 
+Whether the path is a folder.
+
 Needs the `fs` capability.
 
 ### `list`
@@ -182,6 +241,8 @@ Needs the `fs` capability.
 ```text
 fn list(path: str) -> Result[List[str]]
 ```
+
+The names (not paths) of what is in the folder, sorted, so the order is the same on every system.
 
 Needs the `fs` capability.
 
@@ -191,6 +252,8 @@ Needs the `fs` capability.
 fn create_dir(path: str) -> Result[()]
 ```
 
+Makes the folder and the folders above it that are missing, like `mkdir -p`. A folder that exists is fine.
+
 Needs the `fs` capability.
 
 ### `remove`
@@ -198,6 +261,8 @@ Needs the `fs` capability.
 ```text
 fn remove(path: str) -> Result[()]
 ```
+
+Removes a file.
 
 Needs the `fs` capability.
 
@@ -207,6 +272,8 @@ Needs the `fs` capability.
 fn remove_dir(path: str) -> Result[()]
 ```
 
+Removes an empty folder. A folder with something in it is `Error.DirectoryNotEmpty`; `remove_tree` removes it with its contents.
+
 Needs the `fs` capability.
 
 ### `remove_tree`
@@ -214,6 +281,8 @@ Needs the `fs` capability.
 ```text
 fn remove_tree(path: str) -> Result[()]
 ```
+
+Removes a folder and everything in it. There is no way back.
 
 Needs the `fs` capability.
 
@@ -223,6 +292,8 @@ Needs the `fs` capability.
 fn walk(path: str) -> Result[List[str]]
 ```
 
+Everything below the folder, files and folders, as paths relative to it with `/`, sorted. Symbolic links are listed and not entered.
+
 Needs the `fs` capability.
 
 ### `stat`
@@ -230,6 +301,8 @@ Needs the `fs` capability.
 ```text
 fn stat(path: str) -> Result[Stat]
 ```
+
+Looks at the path. A symbolic link is described itself (`kind` is `"symlink"`), not followed.
 
 Needs the `fs` capability.
 
@@ -239,6 +312,8 @@ Needs the `fs` capability.
 fn stat_follow(path: str) -> Result[Stat]
 ```
 
+Like `stat`, but a symbolic link is followed: the answer is about its target, and a link to nothing is an error.
+
 Needs the `fs` capability.
 
 ### `set_modified`
@@ -246,6 +321,8 @@ Needs the `fs` capability.
 ```text
 fn set_modified(path: str, unix_seconds: float) -> Result[()]
 ```
+
+Sets the time of the last change, in seconds since the Unix epoch.
 
 Needs the `fs` capability.
 
@@ -255,6 +332,8 @@ Needs the `fs` capability.
 fn copy(from: str, to: str) -> Result[()]
 ```
 
+Copies the file `from` to `to`, replacing `to` when it exists.
+
 Needs the `fs` capability.
 
 ### `rename`
@@ -262,6 +341,8 @@ Needs the `fs` capability.
 ```text
 fn rename(from: str, to: str) -> Result[()]
 ```
+
+Moves `from` to `to`, a file or a folder. Whether an existing `to` is replaced is up to the system.
 
 Needs the `fs` capability.
 
@@ -271,6 +352,8 @@ Needs the `fs` capability.
 fn open(path: str) -> Result[File]
 ```
 
+Opens a file for reading, piece by piece.
+
 Needs the `fs` capability.
 
 ### `create`
@@ -279,6 +362,8 @@ Needs the `fs` capability.
 fn create(path: str) -> Result[File]
 ```
 
+Creates a file, or empties an existing one, for writing.
+
 Needs the `fs` capability.
 
 ### `open_append`
@@ -286,5 +371,7 @@ Needs the `fs` capability.
 ```text
 fn open_append(path: str) -> Result[File]
 ```
+
+Opens a file for writing at its end, creating it when it is missing.
 
 Needs the `fs` capability.

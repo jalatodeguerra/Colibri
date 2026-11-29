@@ -2901,6 +2901,7 @@ fn trampoline(name: &str, module: &str, raw: crate::host::RawHostFn) -> HostFnIm
                 // Worded by the host layer, shown as is.
                 HostFault::Message(message) => HostFault::Message(message),
                 HostFault::Cancel => HostFault::Cancel,
+                HostFault::Failure(info) => HostFault::Failure(info),
                 HostFault::MemoryLimit => HostFault::MemoryLimit,
                 other => other,
             }),
@@ -2908,12 +2909,15 @@ fn trampoline(name: &str, module: &str, raw: crate::host::RawHostFn) -> HostFnIm
                 Ok(raised) => HostFault::Message(raised.0),
                 Err(payload) => match payload.downcast::<crate::ctx::RaisedCancel>() {
                     Ok(_) => HostFault::Cancel,
-                    Err(payload) => match payload.downcast::<crate::ctx::RaisedMemory>() {
-                        Ok(_) => HostFault::MemoryLimit,
-                        Err(payload) => HostFault::Panic(format!(
-                            "host function `{name}` panicked: {}",
-                            payload_message(payload.as_ref())
-                        )),
+                    Err(payload) => match payload.downcast::<crate::ctx::RaisedFailure>() {
+                        Ok(failure) => HostFault::Failure(failure.0),
+                        Err(payload) => match payload.downcast::<crate::ctx::RaisedMemory>() {
+                            Ok(_) => HostFault::MemoryLimit,
+                            Err(payload) => HostFault::Panic(format!(
+                                "host function `{name}` panicked: {}",
+                                payload_message(payload.as_ref())
+                            )),
+                        },
                     },
                 },
             }),

@@ -40,6 +40,7 @@ mod csv;
 mod datetime;
 #[cfg(not(target_family = "wasm"))]
 mod deflate;
+mod docs;
 mod errors;
 #[cfg(not(target_family = "wasm"))]
 mod fs;
@@ -83,6 +84,7 @@ pub use assets::{
 #[cfg(target_family = "wasm")]
 pub use config::seed_table_hash;
 pub use config::{Clock, EnvSource, Factory, ManualClock, StdConfig, SystemClock, WorkerStd};
+pub use docs::docs;
 pub use rand::Rng;
 
 /// The modules of the standard library built so far, in the order they are registered.

@@ -1308,8 +1308,10 @@ The guide in `guide/` is tested too (`crates/colibri-cli/tests/guide.rs`): each 
 sample must pass `colibri check` and `colibri fmt --check`, and one followed by an ` ```output `
 block must print exactly that. A fence word says more (`no-run`, `test`, `error`, `panics`, `pkg=NAME,file=PATH`; the
 test's header lists them). The pages in `guide/std` are generated from the standard library's
-interfaces and the doc comments of `vec` and `httpd`; after a change to a signature, write them
-again with `colibri doc --std guide/std`, and the test fails until you do.
+interfaces and the doc comments of `vec` and `httpd`, and for the modules written in Rust from the
+table in `crates/colibri-std/src/docs.rs` (a new function needs a line there, or the generator
+refuses); after a change to a signature or a doc, write them again with
+`colibri doc --std guide/std`, and the test fails until you do.
 
 ## License
 

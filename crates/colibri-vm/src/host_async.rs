@@ -18,7 +18,7 @@ use colibri_check::types::Ty;
 use colibri_core::coro::Sched;
 use colibri_core::ctl::Ctl;
 use colibri_core::external::{CancelToken, Completer, ExternalError, Waited};
-use colibri_core::sched::Wake;
+use colibri_core::sched::{Drive, Wake};
 use colibri_core::value::Value;
 use colibri_syntax::Span;
 
@@ -198,8 +198,16 @@ impl Machine {
             }
             outcome
         } else if self.can_drive(fiber, 1) {
-            self.drive(None, false, &mut |me| me.core.sched.ext().is_completed(op));
-            Ok(())
+            // As `wait` does on the main fiber: a coroutine that fails meanwhile ends the wait
+            // with its panic (unless the operation finished first), and the operation is
+            // given up like one whose waiter was cancelled.
+            match self.drive(None, true, &mut |me| me.core.sched.ext().is_completed(op)) {
+                Drive::Failure(info) => {
+                    self.cancel_completion(op, token);
+                    Err(ExternalError::Failure(info))
+                }
+                Drive::Done | Drive::Stuck => Ok(()),
+            }
         } else {
             return Ok(Waited::Blocked);
         };

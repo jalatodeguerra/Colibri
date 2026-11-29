@@ -27,11 +27,22 @@ enum Error {
 }
 ```
 
+Why a program could not be run. A program that runs and exits with a status other than 0 is an `Output`, except for `output`, which turns that into `Failed`.
+
+- `NotFound`: There is no such program.
+- `PermissionDenied`: The program may not be run.
+- `Failed`: `output` ran a program that ended with a status other than 0.
+- `Cancelled`: The program was stopped because the coroutine waiting for it was cancelled.
+- `InvalidDirectory`: The working folder (`options.cwd`) is missing or is not a folder.
+- `Other`: Any other failure.
+
 ### `Child`
 
 ```text
 class Child {}
 ```
+
+A running program, from `spawn`. A `Child` that is dropped before the program ended kills it.
 
 #### `Child.id`
 
@@ -39,11 +50,15 @@ class Child {}
 fn id(self) -> int
 ```
 
+The number the system gives the process.
+
 #### `Child.try_wait`
 
 ```text
 fn try_wait(self) -> Result[Option[Output]]
 ```
+
+`none` while the program runs, and its `Output` once it ended. Poll it with `wait(0.01)` between calls so that other coroutines run.
 
 #### `Child.join`
 
@@ -51,11 +66,15 @@ fn try_wait(self) -> Result[Option[Output]]
 fn join(self) -> Result[Output]
 ```
 
+Waits until the program ends. Other coroutines do not run meanwhile; use `try_wait` with `wait` between, or `run`, to let them.
+
 #### `Child.kill`
 
 ```text
 fn kill(self) -> Result[Output]
 ```
+
+Ends the program now (fine if it ended already) and gives its `Output` so far.
 
 ### `Output`
 
@@ -67,6 +86,12 @@ struct Output {
 }
 ```
 
+What a finished program left behind. Text that is not valid UTF-8 is replaced by U+FFFD.
+
+- `status`: The exit code. A program ended by a signal has `-N` for signal N on Unix, and `-1` when the system says no more.
+- `stdout`: What the program wrote to its standard output.
+- `stderr`: What the program wrote to its standard error.
+
 ### `Options`
 
 ```text
@@ -77,6 +102,12 @@ struct Options {
 }
 ```
 
+How to start a program beyond its name and arguments. Get an empty one from `options` and set the fields you need.
+
+- `cwd`: The folder to run in. The default is the current folder of this program.
+- `env`: Variables to set for the program, on top of the environment of this program.
+- `input`: Text to give the program on its standard input, which is closed after it.
+
 ## Functions
 
 ### `options`
@@ -84,6 +115,8 @@ struct Options {
 ```text
 fn options() -> Options
 ```
+
+Empty `Options`: no folder, no extra variables, no input.
 
 Needs the `os` capability.
 
@@ -93,6 +126,8 @@ Needs the `os` capability.
 fn run(program: str, args: List[str]) -> Result[Output]
 ```
 
+Runs the program with its arguments and waits for it, collecting its output. Inside a coroutine only that coroutine waits, and cancelling it kills the program. No shell reads the arguments.
+
 Needs the `os` capability.
 
 ### `run_with`
@@ -100,6 +135,8 @@ Needs the `os` capability.
 ```text
 fn run_with(program: str, args: List[str], options: Options) -> Result[Output]
 ```
+
+Like `run`, with `Options`.
 
 Needs the `os` capability.
 
@@ -109,6 +146,8 @@ Needs the `os` capability.
 fn output(program: str, args: List[str]) -> Result[str]
 ```
 
+Runs the program and gives what it wrote to standard output. A status other than 0 is `Error.Failed`, with the status and what the program wrote to standard error in the message.
+
 Needs the `os` capability.
 
 ### `status`
@@ -116,6 +155,8 @@ Needs the `os` capability.
 ```text
 fn status(program: str, args: List[str]) -> Result[int]
 ```
+
+Runs the program with its output going to the output of this program, and gives its exit code. What it writes does not pass through the program's own output buffer.
 
 Needs the `os` capability.
 
@@ -125,6 +166,8 @@ Needs the `os` capability.
 fn shell(line: str) -> Result[Output]
 ```
 
+Runs a line with the shell of the system: `sh -c` on Unix and `cmd /D /S /C` on Windows. Pipes, wildcards and quoting are the shell's, so a program for several systems should use `run`.
+
 Needs the `os` capability.
 
 ### `spawn`
@@ -133,6 +176,8 @@ Needs the `os` capability.
 fn spawn(program: str, args: List[str]) -> Result[Child]
 ```
 
+Starts the program and returns at once with a `Child`.
+
 Needs the `os` capability.
 
 ### `spawn_with`
@@ -140,5 +185,7 @@ Needs the `os` capability.
 ```text
 fn spawn_with(program: str, args: List[str], options: Options) -> Result[Child]
 ```
+
+Like `spawn`, with `Options`.
 
 Needs the `os` capability.

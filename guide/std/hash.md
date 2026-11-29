@@ -18,8 +18,12 @@ Back to the [standard library index](README.md).
 fn sha256(data: Bytes) -> Bytes
 ```
 
+The SHA-256 digest of `data`, 32 bytes.
+
 ### `sha256_hex`
 
 ```text
 fn sha256_hex(data: Bytes) -> str
 ```
+
+The SHA-256 digest of `data` as 64 lower-case hexadecimal digits.

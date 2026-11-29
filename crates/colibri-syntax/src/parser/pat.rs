@@ -98,7 +98,9 @@ impl Parser<'_> {
         if !self.at(&TokenKind::LParen) {
             let text = word.fixed_text().unwrap_or_default();
             let diag = Diagnostic::error(
-                format!("`{text}` is a reserved word and cannot be used as a name"),
+                format!(
+                    "`{text}` is reserved (`ok`, `err` and `some` are keywords of `Option` and `Result`) and cannot be used as a name"
+                ),
                 word_span,
             )
             .with_hint(match text {

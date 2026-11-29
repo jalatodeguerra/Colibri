@@ -18,11 +18,15 @@ Back to the [standard library index](README.md).
 class Rng {}
 ```
 
+A random number generator of your own, independent of the one the module's functions share. The same seed gives the same sequence on every system and in every release.
+
 #### `Rng.new`
 
 ```text
 fn new(seed: int) -> Rng
 ```
+
+A generator for `seed`. Any seed is fine, zero included.
 
 #### `Rng.int`
 
@@ -30,11 +34,15 @@ fn new(seed: int) -> Rng
 fn int(self, lo: int, hi: int) -> int
 ```
 
+An `int` from `lo` up to but not including `hi`. An empty range (`lo` not below `hi`) is a panic.
+
 #### `Rng.float`
 
 ```text
 fn float(self) -> float
 ```
+
+A `float` from `0.0` up to but not including `1.0`.
 
 #### `Rng.bool`
 
@@ -42,11 +50,15 @@ fn float(self) -> float
 fn bool(self) -> bool
 ```
 
+`true` or `false`, each as likely as the other.
+
 #### `Rng.chance`
 
 ```text
 fn chance(self, p: float) -> bool
 ```
+
+`true` with probability `p`: always for a `p` of 1 or more, never for 0 or less.
 
 ## Functions
 
@@ -56,11 +68,15 @@ fn chance(self, p: float) -> bool
 fn seed(seed: int)
 ```
 
+Replaces the shared generator with one made from `seed`, so that the sequence from here on repeats.
+
 ### `int`
 
 ```text
 fn int(lo: int, hi: int) -> int
 ```
+
+An `int` from `lo` up to but not including `hi`, from the shared generator. An empty range is a panic.
 
 ### `float`
 
@@ -68,11 +84,15 @@ fn int(lo: int, hi: int) -> int
 fn float() -> float
 ```
 
+A `float` from `0.0` up to but not including `1.0`.
+
 ### `bool`
 
 ```text
 fn bool() -> bool
 ```
+
+`true` or `false`, each as likely as the other.
 
 ### `chance`
 
@@ -80,14 +100,20 @@ fn bool() -> bool
 fn chance(p: float) -> bool
 ```
 
+`true` with probability `p`.
+
 ### `choice`
 
 ```text
 fn choice[T](items: List[T]) -> Option[T]
 ```
 
+One of the items picked at random, or `none` for an empty list.
+
 ### `shuffled`
 
 ```text
 fn shuffled[T](items: List[T]) -> List[T]
 ```
+
+A new list with the same items in a random order. The list given is not changed.

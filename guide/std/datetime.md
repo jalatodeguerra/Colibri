@@ -20,11 +20,15 @@ Back to the [standard library index](README.md).
 const MINUTE: float = 60.0
 ```
 
+The number of seconds in a minute.
+
 ### `HOUR`
 
 ```text
 const HOUR: float = 3600.0
 ```
+
+The number of seconds in an hour.
 
 ### `DAY`
 
@@ -32,11 +36,15 @@ const HOUR: float = 3600.0
 const DAY: float = 86400.0
 ```
 
+The number of seconds in a day.
+
 ### `WEEK`
 
 ```text
 const WEEK: float = 604800.0
 ```
+
+The number of seconds in a week.
 
 ## Types
 
@@ -49,6 +57,12 @@ enum Error {
     InvalidPattern
 }
 ```
+
+Why a date could not be made or read.
+
+- `OutOfRange`: A field is outside its range: month 13, 30 February, hour 24.
+- `Syntax`: The text does not have the form the pattern, or ISO 8601, says.
+- `InvalidPattern`: The pattern itself is wrong: an unknown specifier, or `%H` together with `%I`.
 
 ### `DateTime`
 
@@ -65,6 +79,17 @@ struct DateTime {
 }
 ```
 
+A date and time of day in the proleptic Gregorian calendar, with an offset from UTC. It is a plain struct, so it compares and prints like one; compare two moments with `to_unix`, since the same moment can be written with different offsets. There are no leap seconds.
+
+- `year`: The year, such as `2026`.
+- `month`: The month, 1 to 12.
+- `day`: The day of the month, from 1.
+- `hour`: The hour, 0 to 23.
+- `minute`: The minute, 0 to 59.
+- `second`: The second, 0 to 59.
+- `nanosecond`: The part of a second, in nanoseconds.
+- `offset`: The seconds east of UTC the other fields are written in: `3600` for UTC+1, `0` for UTC.
+
 ## Functions
 
 ### `now`
@@ -72,6 +97,8 @@ struct DateTime {
 ```text
 fn now() -> DateTime
 ```
+
+The current time in UTC.
 
 Needs the `os` capability.
 
@@ -81,6 +108,8 @@ Needs the `os` capability.
 fn now_local() -> DateTime
 ```
 
+The current time with the offset of the local time zone.
+
 Needs the `os` capability.
 
 ### `new`
@@ -89,11 +118,15 @@ Needs the `os` capability.
 fn new(year: int, month: int, day: int, hour: int, minute: int, second: int) -> Result[DateTime]
 ```
 
+A time in UTC from its fields, with no fraction of a second. A field outside its range, such as 30 February, is `Error.OutOfRange`.
+
 ### `from_unix`
 
 ```text
 fn from_unix(seconds: float) -> DateTime
 ```
+
+The time `seconds` after 1 January 1970 UTC, in UTC.
 
 ### `to_unix`
 
@@ -101,11 +134,15 @@ fn from_unix(seconds: float) -> DateTime
 fn to_unix(dt: DateTime) -> float
 ```
 
+Seconds since 1 January 1970 UTC, with the fraction.
+
 ### `to_utc`
 
 ```text
 fn to_utc(dt: DateTime) -> DateTime
 ```
+
+The same moment written in UTC.
 
 ### `to_local`
 
@@ -113,11 +150,15 @@ fn to_utc(dt: DateTime) -> DateTime
 fn to_local(dt: DateTime) -> DateTime
 ```
 
+The same moment written with the offset of the local time zone.
+
 ### `with_offset`
 
 ```text
 fn with_offset(dt: DateTime, seconds: int) -> DateTime
 ```
+
+The same moment written with an offset of `seconds` east of UTC. The offset must be less than a day either way (at most 86399 seconds); a larger one is a panic.
 
 ### `add`
 
@@ -125,11 +166,15 @@ fn with_offset(dt: DateTime, seconds: int) -> DateTime
 fn add(dt: DateTime, seconds: float) -> DateTime
 ```
 
+The time `seconds` later (earlier for a negative number), with the same offset.
+
 ### `diff`
 
 ```text
 fn diff(a: DateTime, b: DateTime) -> float
 ```
+
+The seconds from `b` to `a`: positive when `a` is later.
 
 ### `weekday`
 
@@ -137,11 +182,15 @@ fn diff(a: DateTime, b: DateTime) -> float
 fn weekday(dt: DateTime) -> int
 ```
 
+The day of the week: 1 is Monday and 7 is Sunday.
+
 ### `day_of_year`
 
 ```text
 fn day_of_year(dt: DateTime) -> int
 ```
+
+The day of the year, from 1.
 
 ### `is_leap_year`
 
@@ -149,11 +198,15 @@ fn day_of_year(dt: DateTime) -> int
 fn is_leap_year(year: int) -> bool
 ```
 
+Whether the year has 366 days.
+
 ### `days_in_month`
 
 ```text
 fn days_in_month(year: int, month: int) -> int
 ```
+
+The number of days in the month, 1 to 12, of the year.
 
 ### `format`
 
@@ -161,11 +214,15 @@ fn days_in_month(year: int, month: int) -> int
 fn format(dt: DateTime, pattern: str) -> str
 ```
 
+Writes the time as the pattern says. A specifier is `%` and a letter: `%Y` year, `%y` two-digit year, `%m` month, `%d` day, `%e` day padded with a space, `%j` day of the year, `%H` hour, `%I` hour of 12, `%M` minute, `%S` second, `%f` nanoseconds (9 digits), `%L` milliseconds, `%p` AM or PM, `%B` and `%b` month name, `%A` and `%a` day name, `%u` weekday number, `%z` offset as `+0530`, `%:z` as `+05:30`, `%Z` `UTC` or the offset, `%s` Unix seconds, `%F` as `%Y-%m-%d`, `%T` as `%H:%M:%S`, and `%%`. An unknown specifier is a panic.
+
 ### `parse`
 
 ```text
 fn parse(text: str, pattern: str) -> Result[DateTime]
 ```
+
+Reads a time written as the pattern says, with the specifiers of `format` that can be read (the names of the days are read and ignored). What the text does not say is `1970-01-01 00:00:00` and an offset of 0, so a pattern with only `%H:%M` gives that time on 1 January 1970 in UTC.
 
 ### `to_iso`
 
@@ -173,8 +230,12 @@ fn parse(text: str, pattern: str) -> Result[DateTime]
 fn to_iso(dt: DateTime) -> str
 ```
 
+The time as ISO 8601, `2026-01-02T03:04:05Z` or with an offset such as `+02:00`, and with a fraction of a second when there is one.
+
 ### `parse_iso`
 
 ```text
 fn parse_iso(text: str) -> Result[DateTime]
 ```
+
+Reads an ISO 8601 date and time, `2026-01-02T03:04:05Z`, with an optional fraction and offset.

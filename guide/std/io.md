@@ -23,6 +23,11 @@ enum Error {
 }
 ```
 
+Why reading standard input failed.
+
+- `InvalidData`: The input is not valid UTF-8 text.
+- `Other`: Any other failure to read.
+
 ## Functions
 
 ### `write`
@@ -31,11 +36,15 @@ enum Error {
 fn write(text: str)
 ```
 
+Writes `text` to standard output with no newline added (`print` adds one).
+
 ### `eprint`
 
 ```text
 fn eprint(text: str)
 ```
+
+Writes `text` to standard error with no newline added.
 
 ### `eprintln`
 
@@ -43,11 +52,15 @@ fn eprint(text: str)
 fn eprintln(text: str)
 ```
 
+Writes `text` and a newline to standard error.
+
 ### `read_line`
 
 ```text
 fn read_line() -> Result[Option[str]]
 ```
+
+Reads the next line of standard input without its line ending (`\n` or `\r\n`). Gives `none` at the end of the input.
 
 Needs the `os` capability.
 
@@ -56,5 +69,7 @@ Needs the `os` capability.
 ```text
 fn read_all() -> Result[str]
 ```
+
+Reads everything that is left of standard input as text.
 
 Needs the `os` capability.

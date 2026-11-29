@@ -29,6 +29,17 @@ enum Error {
 }
 ```
 
+Why a zip call failed.
+
+- `Invalid`: The data is not a zip archive, or is damaged.
+- `Unsupported`: The archive uses something this module does not read or write: encryption, Zip64, several disks, or a method other than stored and deflate.
+- `Unsafe`: An entry name would write outside the folder, or is not a usable name on every system.
+- `TooLarge`: The data would be longer than the limit once expanded.
+- `NotFound`: The archive has no entry of that name, or a file or folder to read is not there.
+- `Argument`: A negative limit.
+- `PermissionDenied`: A file or folder may not be read or written.
+- `Other`: Any other failure to read or write a file or folder.
+
 ### `Entry`
 
 ```text
@@ -41,6 +52,14 @@ struct Entry {
 }
 ```
 
+One entry of an archive, as `list` reports it.
+
+- `name`: The name as stored, with `/` between the parts.
+- `size`: The size in bytes once expanded.
+- `compressed_size`: The size in bytes in the archive.
+- `is_dir`: Whether the entry is a folder.
+- `crc32`: The CRC-32 of the data.
+
 ### `Member`
 
 ```text
@@ -50,6 +69,11 @@ struct Member {
 }
 ```
 
+A file to put in an archive with `pack`.
+
+- `name`: The name in the archive. A name ending in `/` is a folder, and its data must be empty.
+- `data`: The content.
+
 ## Functions
 
 ### `list`
@@ -58,11 +82,15 @@ struct Member {
 fn list(data: Bytes) -> Result[List[Entry]]
 ```
 
+The entries of an archive, in the order they are stored.
+
 ### `read`
 
 ```text
 fn read(data: Bytes, name: str) -> Result[Bytes]
 ```
+
+The content of the entry with that name (the last, when several have it), checked against its CRC-32. An entry that expands to more than 256 MiB is `Error.TooLarge`.
 
 ### `read_up_to`
 
@@ -70,17 +98,23 @@ fn read(data: Bytes, name: str) -> Result[Bytes]
 fn read_up_to(data: Bytes, name: str, max_bytes: int) -> Result[Bytes]
 ```
 
+Like `read`, with the largest result you accept, in bytes.
+
 ### `pack`
 
 ```text
 fn pack(members: List[Member]) -> Result[Bytes]
 ```
 
+An archive of the members. The names are checked as `extract_file` checks them, and the times are fixed, so the same members give the same archive.
+
 ### `list_file`
 
 ```text
 fn list_file(path: str) -> Result[List[Entry]]
 ```
+
+Like `list`, for the archive in a file.
 
 Needs the `fs` capability.
 
@@ -90,6 +124,8 @@ Needs the `fs` capability.
 fn read_file(path: str, name: str) -> Result[Bytes]
 ```
 
+Like `read`, for the archive in a file.
+
 Needs the `fs` capability.
 
 ### `read_file_up_to`
@@ -97,6 +133,8 @@ Needs the `fs` capability.
 ```text
 fn read_file_up_to(path: str, name: str, max_bytes: int) -> Result[Bytes]
 ```
+
+Like `read_up_to`, for the archive in a file.
 
 Needs the `fs` capability.
 
@@ -106,6 +144,8 @@ Needs the `fs` capability.
 fn extract_file(path: str, folder: str) -> Result[()]
 ```
 
+Writes every entry of the archive in the file below `folder`, which is made when it is missing. All the names are checked before anything is written; one that is empty, absolute, has a `..` part or a backslash, or is a name Windows cannot keep is `Error.Unsafe`. Nothing is written through a symbolic link. All the entries together may expand to at most 256 MiB.
+
 Needs the `fs` capability.
 
 ### `extract_file_up_to`
@@ -114,6 +154,8 @@ Needs the `fs` capability.
 fn extract_file_up_to(path: str, folder: str, max_bytes: int) -> Result[()]
 ```
 
+Like `extract_file`, with the largest total you accept, in bytes.
+
 Needs the `fs` capability.
 
 ### `create_file`
@@ -121,5 +163,7 @@ Needs the `fs` capability.
 ```text
 fn create_file(archive: str, folder: str, names: List[str]) -> Result[()]
 ```
+
+Makes the archive file from the files and folders `names`, given relative to `folder`. A folder is added with everything in it, in the order of the names, and the times are fixed.
 
 Needs the `fs` capability.

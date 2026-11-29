@@ -268,6 +268,7 @@ impl Machine {
                 fiber.state.cancelling = true;
                 Err(Ctl::Cancel)
             }
+            Err(HostFault::Failure(info)) => Err(Ctl::Panic(info)),
             Err(HostFault::MemoryLimit) => Err(self.memory_exceeded(fiber, span)),
             Err(_) => Err(self.panic(fiber, span, "internal error: an unknown host fault")),
         };

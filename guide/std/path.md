@@ -18,11 +18,15 @@ Back to the [standard library index](README.md).
 fn join(a: str, b: str) -> str
 ```
 
+Joins two parts of a path with `/`. A second part that is absolute replaces the first, and an empty part leaves the other as it is.
+
 ### `file_name`
 
 ```text
 fn file_name(path: str) -> Option[str]
 ```
+
+The last part of the path, or `none` when there is none.
 
 ### `stem`
 
@@ -30,11 +34,15 @@ fn file_name(path: str) -> Option[str]
 fn stem(path: str) -> Option[str]
 ```
 
+The file name without its extension, or `none`. A leading dot belongs to the stem: the stem of `.gitignore` is `.gitignore`.
+
 ### `ext`
 
 ```text
 fn ext(path: str) -> Option[str]
 ```
+
+The extension of the file name without the dot, or `none`.
 
 ### `with_ext`
 
@@ -42,11 +50,15 @@ fn ext(path: str) -> Option[str]
 fn with_ext(path: str, ext: str) -> str
 ```
 
+The path with the extension of its file name replaced by `ext`, given with or without the dot. An empty `ext` removes the extension.
+
 ### `parent`
 
 ```text
 fn parent(path: str) -> Option[str]
 ```
+
+The path without its last part, or `none` for a path that has no parent (`parent("a")` is the empty text).
 
 ### `is_absolute`
 
@@ -54,11 +66,15 @@ fn parent(path: str) -> Option[str]
 fn is_absolute(path: str) -> bool
 ```
 
+Whether the path starts at a root.
+
 ### `from_native`
 
 ```text
 fn from_native(path: str) -> str
 ```
+
+Turns a path as the system writes it (`C:\dir\file` on Windows) into the form every program here uses, with `/`.
 
 ### `normalize`
 
@@ -66,8 +82,12 @@ fn from_native(path: str) -> str
 fn normalize(path: str) -> str
 ```
 
+Removes `.` parts and repeated slashes and resolves `..` parts, looking at the text only. A `..` that has nothing to remove stays in a relative path and disappears from an absolute one. An empty result is `.`.
+
 ### `split`
 
 ```text
 fn split(path: str) -> List[str]
 ```
+
+The names in the path, without empty pieces: `split("a//b/")` is `["a", "b"]`. On Windows a drive or share root comes first, as `C:/`.

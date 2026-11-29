@@ -22,11 +22,19 @@ enum Error {
 }
 ```
 
+Why encoding or decoding failed.
+
+- `Syntax`: The text is not JSON.
+- `Mismatch`: The JSON is fine but is not a value of the type asked for: a wrong kind of value, a missing field, a number out of range, an unknown variant.
+- `Unsupported`: The value or the type cannot be written as or read from JSON: a class, a function, a `nan`.
+
 ### `Value`
 
 ```text
 class Value {}
 ```
+
+A JSON document of a shape the program does not know in advance. It cannot be matched: ask it with `get`, `at`, `kind` and the `as_` methods. A `Value` does not change; `==` compares two of them by what they hold, and printing one gives its JSON text.
 
 #### `Value.null`
 
@@ -34,11 +42,15 @@ class Value {}
 fn null() -> Value
 ```
 
+The JSON `null`.
+
 #### `Value.bool`
 
 ```text
 fn bool(value: bool) -> Value
 ```
+
+A JSON `true` or `false`.
 
 #### `Value.int`
 
@@ -46,11 +58,15 @@ fn bool(value: bool) -> Value
 fn int(value: int) -> Value
 ```
 
+A JSON number that is a whole number.
+
 #### `Value.float`
 
 ```text
 fn float(value: float) -> Value
 ```
+
+A JSON number with a fraction. A `nan` or an infinity is accepted here and refused when it is written.
 
 #### `Value.str`
 
@@ -58,11 +74,15 @@ fn float(value: float) -> Value
 fn str(value: str) -> Value
 ```
 
+A JSON string.
+
 #### `Value.list`
 
 ```text
 fn list(items: List[Value]) -> Value
 ```
+
+A JSON array of the values.
 
 #### `Value.map`
 
@@ -70,11 +90,15 @@ fn list(items: List[Value]) -> Value
 fn map(entries: Map[str, Value]) -> Value
 ```
 
+A JSON object with the entries in the order of the map.
+
 #### `Value.to_json`
 
 ```text
 fn to_json(self) -> Result[str]
 ```
+
+The compact JSON text of the value. A `nan` or an infinity in it is an error.
 
 #### `Value.kind`
 
@@ -82,11 +106,15 @@ fn to_json(self) -> Result[str]
 fn kind(self) -> str
 ```
 
+What the value is: `"null"`, `"bool"`, `"int"`, `"float"`, `"string"`, `"list"` or `"map"`.
+
 #### `Value.is_null`
 
 ```text
 fn is_null(self) -> bool
 ```
+
+Whether the value is `null`.
 
 #### `Value.equals`
 
@@ -94,11 +122,15 @@ fn is_null(self) -> bool
 fn equals(self, other: Value) -> bool
 ```
 
+Whether the two values hold the same thing; the same as `==`.
+
 #### `Value.len`
 
 ```text
 fn len(self) -> int
 ```
+
+The number of items of a list or entries of a map, and `0` for anything else.
 
 #### `Value.get`
 
@@ -106,11 +138,15 @@ fn len(self) -> int
 fn get(self, key: str) -> Option[Value]
 ```
 
+The entry of a map with that key, or `none` when the value is not a map or has no such key.
+
 #### `Value.at`
 
 ```text
 fn at(self, index: int) -> Option[Value]
 ```
+
+The item of a list at that index, or `none` when the value is not a list or the index is outside it.
 
 #### `Value.keys`
 
@@ -118,11 +154,15 @@ fn at(self, index: int) -> Option[Value]
 fn keys(self) -> List[str]
 ```
 
+The keys of a map in the order they were written; empty for anything else.
+
 #### `Value.as_str`
 
 ```text
 fn as_str(self) -> Option[str]
 ```
+
+The text of a string, or `none` for another kind.
 
 #### `Value.as_int`
 
@@ -130,11 +170,15 @@ fn as_str(self) -> Option[str]
 fn as_int(self) -> Option[int]
 ```
 
+The number of an `int`, or `none` for another kind or a whole number too big for an `int`.
+
 #### `Value.as_float`
 
 ```text
 fn as_float(self) -> Option[float]
 ```
+
+The number of a `float` or of an `int` (which may lose its last digits), or `none` for another kind.
 
 #### `Value.as_bool`
 
@@ -142,17 +186,23 @@ fn as_float(self) -> Option[float]
 fn as_bool(self) -> Option[bool]
 ```
 
+The `bool` of a boolean, or `none` for another kind.
+
 #### `Value.as_list`
 
 ```text
 fn as_list(self) -> Option[List[Value]]
 ```
 
+The items of a list, or `none` for another kind.
+
 #### `Value.as_map`
 
 ```text
 fn as_map(self) -> Option[Map[str, Value]]
 ```
+
+The entries of a map, or `none` for another kind.
 
 ## Functions
 
@@ -162,11 +212,15 @@ fn as_map(self) -> Option[Map[str, Value]]
 fn encode[T](value: T) -> Result[str]
 ```
 
+Writes any value as compact JSON text. A struct is an object with its field names (`@rename` changes one, `@skip` leaves one out), a `Map[str, V]` is an object, a list is an array, and an `enum` variant without data is its name as a string.
+
 ### `pretty`
 
 ```text
 fn pretty[T](value: T) -> Result[str]
 ```
+
+Like `encode`, indented over several lines.
 
 ### `parse`
 
@@ -174,8 +228,12 @@ fn pretty[T](value: T) -> Result[str]
 fn parse(text: str) -> Result[Value]
 ```
 
+Reads JSON text into a `Value` without a type.
+
 ### `decode`
 
 ```text
 fn decode[T](text: str) -> Result[T]
 ```
+
+Reads JSON text as a value of the type `T`: `json.decode[Config](text)`. A field that is missing is `none` for an optional one and its default if it has one, and an error otherwise.

@@ -22,6 +22,12 @@ enum Error {
 }
 ```
 
+Why a toml call failed.
+
+- `Syntax`: The text is not TOML.
+- `Mismatch`: The TOML is fine but is not a value of the type asked for.
+- `Unsupported`: The type cannot be read from TOML: a class, a function.
+
 ## Functions
 
 ### `parse`
@@ -30,8 +36,12 @@ enum Error {
 fn parse(text: str) -> Result[json.Value]
 ```
 
+Reads TOML text into a `json.Value`, the same tree type as for JSON, so it is read with `get`, `at` and the `as_` methods.
+
 ### `decode`
 
 ```text
 fn decode[T](text: str) -> Result[T]
 ```
+
+Reads TOML text as a value of the type `T`, with the rules of `json.decode`: `toml.decode[Config](text)`.

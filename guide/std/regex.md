@@ -21,11 +21,18 @@ enum Error {
 }
 ```
 
+Why a pattern could not be compiled.
+
+- `Syntax`: The pattern is not valid.
+- `TooBig`: The compiled pattern would be over the size limit.
+
 ### `Captures`
 
 ```text
 class Captures {}
 ```
+
+The groups of one match. Group 0 is the whole match, and the groups of the pattern follow in the order of their opening parentheses.
 
 #### `Captures.len`
 
@@ -33,11 +40,15 @@ class Captures {}
 fn len(self) -> int
 ```
 
+The number of groups, group 0 included.
+
 #### `Captures.get`
 
 ```text
 fn get(self, index: int) -> Option[str]
 ```
+
+The text of group `index`, or `none` when there is no such group or it took no part in the match.
 
 #### `Captures.named`
 
@@ -45,17 +56,23 @@ fn get(self, index: int) -> Option[str]
 fn named(self, name: str) -> Option[str]
 ```
 
+The text of the group with that name, or `none`.
+
 #### `Captures.span`
 
 ```text
 fn span(self, index: int) -> Option[Match]
 ```
 
+Like `get`, with where the group is in the text.
+
 #### `Captures.named_span`
 
 ```text
 fn named_span(self, name: str) -> Option[Match]
 ```
+
+Like `named`, with where the group is in the text.
 
 ### `Match`
 
@@ -67,11 +84,19 @@ struct Match {
 }
 ```
 
+Where a pattern matched. The offsets are in bytes of the UTF-8 text, as for a slice of a string, so `s[m.start..m.end]` is `m.text`.
+
+- `text`: The matched text.
+- `start`: The offset of its first byte.
+- `end`: The offset after its last byte.
+
 ### `Regex`
 
 ```text
 class Regex {}
 ```
+
+A compiled pattern, from `compile`. The syntax is the one of the Rust `regex` crate; it takes time linear in the text and has no look-around and no back-references. Copies of a `Regex` share it.
 
 #### `Regex.is_match`
 
@@ -79,11 +104,15 @@ class Regex {}
 fn is_match(self, s: str) -> bool
 ```
 
+Whether the pattern matches anywhere in `s`.
+
 #### `Regex.find`
 
 ```text
 fn find(self, s: str) -> Option[Match]
 ```
+
+The first match in `s`, or `none`.
 
 #### `Regex.find_all`
 
@@ -91,11 +120,15 @@ fn find(self, s: str) -> Option[Match]
 fn find_all(self, s: str) -> List[Match]
 ```
 
+Every match in `s`, from left to right, that does not overlap the one before.
+
 #### `Regex.captures`
 
 ```text
 fn captures(self, s: str) -> Option[Captures]
 ```
+
+The groups of the first match in `s`, or `none`.
 
 #### `Regex.replace`
 
@@ -103,11 +136,15 @@ fn captures(self, s: str) -> Option[Captures]
 fn replace(self, s: str, replacement: str) -> str
 ```
 
+`s` with the first match replaced. `$1`, `${1}`, `$name` and `${name}` in `replacement` are the groups, and `$$` is a dollar sign.
+
 #### `Regex.replace_all`
 
 ```text
 fn replace_all(self, s: str, replacement: str) -> str
 ```
+
+`s` with every match replaced, written like `replace`.
 
 #### `Regex.split`
 
@@ -115,11 +152,15 @@ fn replace_all(self, s: str, replacement: str) -> str
 fn split(self, s: str) -> List[str]
 ```
 
+The pieces of `s` between the matches.
+
 #### `Regex.pattern`
 
 ```text
 fn pattern(self) -> str
 ```
+
+The text the pattern was made from.
 
 ## Functions
 
@@ -128,3 +169,5 @@ fn pattern(self) -> str
 ```text
 fn compile(pattern: str) -> Result[Regex]
 ```
+
+Compiles a pattern.
