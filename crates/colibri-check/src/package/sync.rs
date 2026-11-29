@@ -573,5 +573,52 @@ pub(super) fn package_dir(checkout: &Path, dir: Option<&str>) -> PathBuf {
 
 /// Whether `path` is inside `root`, links resolved where they exist.
 pub(super) fn inside(path: &Path, root: &Path) -> bool {
-    canonical_path(path).starts_with(canonical_path(root))
+    resolved_from_ancestor(path).starts_with(canonical_path(root))
+}
+
+/// `path` with its longest existing ancestor resolved and the rest put back on top, so a path
+/// that is not there compares in the same form as its resolved root. Windows resolves a short
+/// name such as `RUNNER~1` to the long one, and a link resolves to its target: neither would
+/// match the plain text of a missing path below it.
+fn resolved_from_ancestor(path: &Path) -> PathBuf {
+    let plain = normalize(path);
+    let mut base = plain.as_path();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(resolved) = super::fs::try_canonical_path(base) {
+            return rest.iter().rev().fold(resolved, |at, name| at.join(name));
+        }
+        match (base.file_name(), base.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name.to_os_string());
+                base = parent;
+            }
+            _ => return plain,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A missing folder under a root that is reached through a link (on Windows CI, a short
+    /// name such as `RUNNER~1` behaves the same way) is still inside that root.
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_path_under_a_linked_root_is_inside_it() {
+        let base = std::env::temp_dir().join(format!("colibri-inside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real");
+        std::fs::create_dir_all(real.join("packages")).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let inside_missing = inside(&link.join("packages/missing"), &link);
+        let inside_existing = inside(&link.join("packages"), &link);
+        let outside = inside(&link.join("../elsewhere/x"), &link);
+        std::fs::remove_dir_all(&base).unwrap();
+        assert!(inside_missing);
+        assert!(inside_existing);
+        assert!(!outside);
+    }
 }
