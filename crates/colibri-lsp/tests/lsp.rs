@@ -1617,7 +1617,7 @@ fn main() {
     assert!(c.diags(&file).is_empty(), "{:?}", c.diags(&file));
     let cases: [(&str, &[&str]); 3] = [
         ("job", &["join", "done", "try_join"]),
-        ("ch", &["send", "recv", "try_recv", "close"]),
+        ("ch", &["send", "try_send", "recv", "try_recv", "close"]),
         ("table", &["get"]),
     ];
     for (name, expected) in cases {

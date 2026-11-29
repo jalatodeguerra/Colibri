@@ -1178,6 +1178,8 @@ pub enum Builtin {
     TaskTryJoin,
     /// `ch.send(v)`
     ChannelSend,
+    /// `ch.try_send(v) -> Result[()]`
+    ChannelTrySend,
     /// `ch.recv() -> T?`
     ChannelRecv,
     /// `ch.try_recv() -> T?`

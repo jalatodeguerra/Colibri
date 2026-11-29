@@ -815,7 +815,7 @@ impl FnCtx<'_, '_> {
         if !self.check_need(&sig.need, &name.name, name.span, span) {
             return Ok(self.error_expr_typed(span, sig.ret));
         }
-        if sig.op == Builtin::ChannelSend
+        if matches!(sig.op, Builtin::ChannelSend | Builtin::ChannelTrySend)
             && let Some(sent) = bound.first()
         {
             self.note_channel_send(&sent.expr);

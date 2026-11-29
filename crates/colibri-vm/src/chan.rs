@@ -22,8 +22,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use colibri_check::hir::Builtin;
-use colibri_core::chan::{ChanInner, Done, Received, Sent, Ticket};
+use colibri_core::chan::{ChanInner, Done, Received, Sent, Ticket, TrySent};
 use colibri_core::ctl::{Ctl, Eval};
+use colibri_core::host::{err_variant, error_value, ok_variant};
 use colibri_core::portable::{Portable, RebuildError, Refused, from_portable};
 use colibri_core::prelude::*;
 use colibri_core::sched::{ChanWait, Wake};
@@ -530,6 +531,18 @@ impl Machine {
                 Recv::Item(v) => Ok(self.core.option(Some(v))),
                 Recv::End | Recv::Parked => Ok(self.core.option(None)),
             },
+            Builtin::ChannelTrySend => {
+                let (Some(chan), Some(value)) = (self.core.chan_of(&channel), args.get(1).cloned())
+                else {
+                    return Err(self.internal(fiber, span, "ill-typed channel method"));
+                };
+                let portable = self.copy_for_send(fiber, &value, false, span)?;
+                Ok(match chan.try_send(portable) {
+                    TrySent::Done => ok_variant(Value::Unit),
+                    TrySent::Full => err_variant(error_value("the channel is full")),
+                    TrySent::Closed => err_variant(error_value("the channel is closed")),
+                })
+            }
             Builtin::ChannelTryRecv => {
                 let Some(chan) = self.core.chan_of(&channel) else {
                     return Err(self.internal(fiber, span, "ill-typed channel method"));

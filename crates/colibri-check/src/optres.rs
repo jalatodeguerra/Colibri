@@ -144,12 +144,18 @@ pub(crate) fn task_sig(t: &Ty, name: &str) -> Option<Sig> {
     })
 }
 
-pub(crate) const CHANNEL_METHODS: &[&str] = &["send", "recv", "try_recv", "close", "iter"];
+pub(crate) const CHANNEL_METHODS: &[&str] =
+    &["send", "recv", "try_send", "try_recv", "close", "iter"];
 
 /// The signature of a method of `Channel[T]` (DESIGN §14.1, Q3).
 pub(crate) fn channel_sig(t: &Ty, name: &str) -> Option<Sig> {
     Some(match name {
         "send" => sig(Builtin::ChannelSend, vec![("value", t.clone())], Ty::Unit),
+        "try_send" => sig(
+            Builtin::ChannelTrySend,
+            vec![("value", t.clone())],
+            result_ty(Ty::Unit, error_ty()),
+        ),
         "recv" => sig(Builtin::ChannelRecv, vec![], optional(t.clone())),
         "try_recv" => sig(Builtin::ChannelTryRecv, vec![], optional(t.clone())),
         "close" => sig(Builtin::ChannelClose, vec![], Ty::Unit),

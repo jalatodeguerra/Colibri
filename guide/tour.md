@@ -1281,6 +1281,7 @@ holds at most `n` (at least 1), and a `send` that finds it full waits until a `r
 | Call | What it does |
 |------|--------------|
 | `ch.send(v)` | copy `v` into the channel; waits while a bounded channel is full; a panic if the channel is closed |
+| `ch.try_send(v) -> Result[()]` | copy `v` in if that needs no waiting; an `err` when the channel is full or closed (it never waits) |
 | `ch.recv() -> T?` | the next value, waiting for one; `none` once the channel is closed and empty |
 | `ch.try_recv() -> T?` | the next value if there is one, `none` otherwise (it never waits) |
 | `ch.close()` | no more values will be sent; what is queued can still be received; closing twice is fine |
@@ -1461,8 +1462,8 @@ Things to know:
 - **The callback may not wait, and may not call what could.** `wait`, `join` of any task, `recv` of
   any channel (and `for x in ch`), and `send` on a channel that has a capacity panic inside a
   `with`. They panic whether or not they would have had to wait at that moment, so a program does
-  not pass on one run and fail on another. `done`, `try_join`, `try_recv` and `send` on a channel
-  without a capacity do not wait, and work. A lock is never held while a thread waits for anything.
+  not pass on one run and fail on another. `done`, `try_join`, `try_recv`, `try_send` and `send` on a
+  channel without a capacity do not wait, and work. A lock is never held while a thread waits for anything.
   Joining a coroutine (`join`, `join_result`, `join_all`) panics the same way, even for one that has
   ended. (`go` is fine: the new coroutine runs on a fiber of its own and may pause on a `wait`, a
   `recv` or a `send`, which holds nothing, and the `with` goes on.)

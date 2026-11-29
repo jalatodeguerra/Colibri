@@ -104,6 +104,15 @@ pub enum Sent {
     Wait(Ticket),
 }
 
+/// What `try_send` found.
+pub enum TrySent {
+    Done,
+    /// The channel is full: nothing was sent.
+    Full,
+    /// The channel is closed: nothing was sent.
+    Closed,
+}
+
 /// What `recv` found.
 pub enum Received {
     Item(Portable),
@@ -185,6 +194,25 @@ impl ChanInner {
         drop(s);
         self.on_give_up(&ticket);
         Received::Wait(ticket)
+    }
+
+    /// Sends `value` if that needs no waiting: to a receiver that waits, or into the queue when
+    /// there is room. The value is dropped (and credited back) when it cannot be sent.
+    pub fn try_send(&self, value: Portable) -> TrySent {
+        let mut s = self.lock();
+        if s.closed {
+            return TrySent::Closed;
+        }
+        if let Some(w) = s.receivers.pop_front() {
+            s.done.insert(w.id, Done::Got(value));
+            w.wake.complete(());
+            return TrySent::Done;
+        }
+        if self.has_room(&s) {
+            s.queue.push_back(value);
+            return TrySent::Done;
+        }
+        TrySent::Full
     }
 
     /// The next value if there is one, without waiting.
@@ -450,6 +478,25 @@ mod tests {
         );
         // Nothing is left to collect.
         assert!(ch.collect(t.id).is_none());
+    }
+
+    #[test]
+    fn try_send_never_waits_and_refuses_a_full_or_closed_channel() {
+        let mut sched = Scheduler::new();
+        let ch = ChanInner::new(Some(1));
+        assert!(matches!(ch.try_send(int(1)), TrySent::Done));
+        assert!(matches!(ch.try_send(int(2)), TrySent::Full));
+        // Nothing was queued for the refused value, and no waiter was registered.
+        assert_eq!(ch.counts(), (1, 0, 0));
+        assert_eq!(value(ch.try_recv().unwrap()), 1);
+        assert!(matches!(ch.try_send(int(3)), TrySent::Done));
+        // A waiting receiver gets the value even though the queue would be full.
+        assert_eq!(value(ch.try_recv().unwrap()), 3);
+        let t = wait_of(ch.recv(&mut waiter(&mut sched)));
+        assert!(matches!(ch.try_send(int(4)), TrySent::Done));
+        assert!(matches!(ch.collect(t.id), Some(Done::Got(_))));
+        ch.close();
+        assert!(matches!(ch.try_send(int(5)), TrySent::Closed));
     }
 
     #[test]

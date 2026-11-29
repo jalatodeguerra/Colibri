@@ -243,6 +243,7 @@ pub trait Builtins: Engine {
             // here they block.)
             Builtin::ChannelSend
             | Builtin::ChannelRecv
+            | Builtin::ChannelTrySend
             | Builtin::ChannelTryRecv
             | Builtin::ChannelClose
             | Builtin::ChannelIter => return self.channel_builtin(fiber, op, args, span),

@@ -603,6 +603,7 @@ that holds it, and dropping a handle closes nothing.
 | Type | Method | What it does |
 |------|--------|--------------|
 | `Channel[T]` | `send(v)` | copy `v` into the channel; waits while a bounded channel is full; panics if the channel is closed |
+| `Channel[T]` | `try_send(v) -> Result[()]` | copy `v` in if that needs no waiting (a receiver waits, or there is room); `err` if the channel is full or closed. It never waits, so it is allowed inside `Mutex.with` |
 | `Channel[T]` | `recv() -> T?` | wait for the next value; `none` when the channel is closed and empty |
 | `Channel[T]` | `try_recv() -> T?` | the next value if one is there, `none` if not; it does not wait |
 | `Channel[T]` | `close()` | no more sends; queued values can still be received; calling it again does nothing |
@@ -614,6 +615,7 @@ fn main() {
     let ch = Channel[str](capacity: 2)
     ch.send("a")
     ch.send("b")
+    print(ch.try_send("c").is_err())
     ch.close()
     for s in ch {
         print(s)
@@ -623,6 +625,7 @@ fn main() {
 ```
 
 ```output
+true
 a
 b
 none
