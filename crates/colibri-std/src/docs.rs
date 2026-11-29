@@ -70,6 +70,10 @@ const IO: Table = &[
         "read_all",
         "Reads everything that is left of standard input as text.",
     ),
+    (
+        "read_all_bytes",
+        "Reads everything that is left of standard input as `Bytes`, whatever it holds: gzip data, an image, text in another encoding. Use it where `read_all` would fail with `Error.InvalidData`.",
+    ),
 ];
 
 const FS: Table = &[
@@ -186,6 +190,10 @@ const FS: Table = &[
         "create_dir",
         "Makes the folder and the folders above it that are missing, like `mkdir -p`. A folder that exists is fine.",
     ),
+    (
+        "make_temp_dir",
+        "Makes a new, empty folder under `os.temp_dir()` and gives its path. The name is `prefix` and 16 random hex digits, so two calls, from this program or another, never give the same folder; on Unix only the owner may enter it. The prefix has no `/` or `\\`. The folder is not removed for you: `fs.remove_tree` it when done.",
+    ),
     ("remove", "Removes a file."),
     (
         "remove_dir",
@@ -293,6 +301,10 @@ const OS: Table = &[
     ),
     ("temp_dir", "The folder for temporary files."),
     ("cwd", "The current folder."),
+    (
+        "cpu_count",
+        "The number of threads the machine can run at once, at least 1. A program that starts tasks for a fixed amount of work can size its pool from it.",
+    ),
     (
         "platform",
         "The name of the system the program runs on: `\"linux\"`, `\"macos\"`, `\"windows\"` and so on.",
@@ -614,7 +626,7 @@ const JSON: Table = &[
     ("parse", "Reads JSON text into a `Value` without a type."),
     (
         "decode",
-        "Reads JSON text as a value of the type `T`: `json.decode[Config](text)`. A field that is missing is `none` for an optional one and its default if it has one, and an error otherwise.",
+        "Reads JSON text as a value of the type `T`: `json.decode[Config](text)`. A field that is missing is `none` for an optional one and its default if it has one, and an error otherwise. `T` must be known where `decode` is written: a generic function `fn read[T](text: str) -> Result[T]` cannot call `json.decode[T]`. Take the decoder as a parameter instead, `fn read[T](text: str, decode: fn(str) -> Result[T]) -> Result[T]`, and pass `fn(t) => json.decode[Config](t)` at the call.",
     ),
 ];
 
@@ -655,7 +667,7 @@ const REGEX: Table = &[
     ("Match.end", "The offset after its last byte."),
     (
         "Regex",
-        "A compiled pattern, from `compile`. The syntax is the one of the Rust `regex` crate; it takes time linear in the text and has no look-around and no back-references. Copies of a `Regex` share it.",
+        "A compiled pattern, from `compile`. The syntax is the one of the Rust `regex` crate; it takes time linear in the text and has no look-around and no back-references. Copies of a `Regex` share it. A `Regex` cannot be sent to a task: compile the pattern inside the task, once for each task.",
     ),
     (
         "Regex.is_match",
@@ -753,6 +765,15 @@ const HTTP: Table = &[
 ];
 
 const ARGS: Table = &[
+    ("Error", "Why `check` refused the arguments."),
+    (
+        "Error.UnknownOption",
+        "An option that the program does not know.",
+    ),
+    (
+        "check",
+        "Checks the arguments of the program against the options it knows: `flags` take no value and `values` take one. Gives `Error.UnknownOption` for the first option that is in neither list, naming it and, when one is close, the known option it may be a typo of: the message of `--staus` is \"unknown option `--staus` (did you mean `--status`?)\". Words after `--` are not looked at, and the word after an option of `values` is its value. Call it first in `main`: `args.check([\"quiet\", \"q\"], [\"status\"])?`.",
+    ),
     (
         "list",
         "The arguments of the program as they were given, nothing removed.",
@@ -1086,11 +1107,11 @@ const DATETIME: Table = &[
     ),
     (
         "format",
-        "Writes the time as the pattern says. A specifier is `%` and a letter: `%Y` year, `%y` two-digit year, `%m` month, `%d` day, `%e` day padded with a space, `%j` day of the year, `%H` hour, `%I` hour of 12, `%M` minute, `%S` second, `%f` nanoseconds (9 digits), `%L` milliseconds, `%p` AM or PM, `%B` and `%b` month name, `%A` and `%a` day name, `%u` weekday number, `%z` offset as `+0530`, `%:z` as `+05:30`, `%Z` `UTC` or the offset, `%s` Unix seconds, `%F` as `%Y-%m-%d`, `%T` as `%H:%M:%S`, and `%%`. An unknown specifier is a panic.",
+        "Writes the time as the pattern says. A specifier is `%` and a letter: `%Y` year, `%y` two-digit year, `%m` month, `%d` day, `%e` day padded with a space, `%-d`, `%-m`, `%-H` and `%-I` the day, month, hour and hour of 12 without padding (`5`, not `05`), `%j` day of the year, `%H` hour, `%I` hour of 12, `%M` minute, `%S` second, `%f` nanoseconds (9 digits), `%L` milliseconds, `%p` AM or PM, `%B` and `%b` month name, `%A` and `%a` day name, `%u` weekday number, `%z` offset as `+0530`, `%:z` as `+05:30`, `%Z` `UTC` or the offset, `%s` Unix seconds, `%F` as `%Y-%m-%d`, `%T` as `%H:%M:%S`, and `%%`. An unknown specifier is a panic.",
     ),
     (
         "parse",
-        "Reads a time written as the pattern says, with the specifiers of `format` that can be read (the names of the days are read and ignored). What the text does not say is `1970-01-01 00:00:00` and an offset of 0, so a pattern with only `%H:%M` gives that time on 1 January 1970 in UTC.",
+        "Reads a time written as the pattern says, with the specifiers of `format` that can be read (`%-d` reads as `%d`, one or two digits; the names of the days are read and ignored). What the text does not say is `1970-01-01 00:00:00` and an offset of 0, so a pattern with only `%H:%M` gives that time on 1 January 1970 in UTC.",
     ),
     (
         "to_iso",

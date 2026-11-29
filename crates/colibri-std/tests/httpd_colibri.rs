@@ -290,3 +290,79 @@ fn main() -> Result[()] {
     assert_eq!(lines[lines.len() - 2], "405 405 Method Not Allowed");
     assert_eq!(lines[lines.len() - 1], "");
 }
+
+/// The router's 404 and 405 can be replaced: the handlers see the request, the 405 handler sees
+/// the methods the path allows, and the router still sets `Allow` on what it returns.
+#[test]
+fn the_router_404_and_405_can_be_replaced() {
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder()
+        .stdout(Box::new(out.clone()))
+        .allow(colibri::Cap::Net)
+        .allow(colibri::Cap::Os)
+        .build();
+    colibri_std::install(&mut vm).expect("the standard library installs");
+    vm.load_source(
+        "app/main.colibri",
+        r##"
+import httpd
+
+struct Problem {
+    error: str
+}
+
+fn show(result: Result[httpd.Response]) -> str {
+    return match result {
+        ok(r) => {
+            let body = match r.body {
+                Text(s) => s
+                _ => ""
+            }
+            "{r.status} {body} allow={r.headers.get("Allow") or "-"}"
+        }
+        err(e) => "error {e}"
+    }
+}
+
+fn main() -> Result[()] {
+    let plain = httpd.Router()
+    plain.get("/items", fn(req) => httpd.json(200, [1]))
+    print(show(plain.handler()(httpd.test_request("GET", "/nothing"))))
+    print(show(plain.handler()(httpd.test_request("POST", "/items"))))
+
+    let r = httpd.Router()
+    r.get("/items", fn(req) => httpd.json(200, [1]))
+    r.post("/items", fn(req) => httpd.json(201, [2]))
+    r.not_found(fn(req: httpd.Request) -> Result[httpd.Response] {
+        return httpd.json(404, Problem { error: "no route for {req.path}" })
+    })
+    r.method_not_allowed(fn(req: httpd.Request, allowed: List[str]) -> Result[httpd.Response] {
+        return httpd.json(405, Problem { error: "{req.method} not in {allowed}" })
+    })
+    let handle = r.handler()
+    print(show(handle(httpd.test_request("GET", "/nothing"))))
+    print(show(handle(httpd.test_request("DELETE", "/items"))))
+    print(show(handle(httpd.test_request("GET", "/items"))))
+    return ok(())
+}
+"##,
+    )
+    .unwrap_or_else(|e| panic!("{}", e.render(false)));
+    vm.run_main()
+        .unwrap_or_else(|e| panic!("{}", e.render(false)));
+    let printed = out.contents();
+    let lines: Vec<&str> = printed.lines().collect();
+    // The defaults are unchanged: plain text, `Allow` on the 405.
+    assert_eq!(lines[0], "404 404 Not Found");
+    assert_eq!(lines[1], " allow=-");
+    assert_eq!(lines[2], "405 405 Method Not Allowed");
+    assert_eq!(lines[3], " allow=GET, HEAD, OPTIONS");
+    assert_eq!(
+        &lines[4..],
+        [
+            r#"404 {"error":"no route for /nothing"} allow=-"#,
+            r#"405 {"error":"DELETE not in [\"GET\", \"HEAD\", \"OPTIONS\", \"POST\"]"} allow=GET, HEAD, OPTIONS, POST"#,
+            "200 [1] allow=-",
+        ]
+    );
+}

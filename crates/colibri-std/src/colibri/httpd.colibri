@@ -1616,10 +1616,23 @@ const KNOWN_METHODS: List[str] = [
 /// resolves before it routes, HEAD by the route of GET when there is no route of HEAD (a route
 /// of HEAD, even a `:name` one, comes first), and OPTIONS by 204 with `Allow` when there is no
 /// route of OPTIONS.
+///
+/// The plain-text 404 and 405 can be replaced, for an API that answers in JSON: `not_found`
+/// sets the handler of a request that fits no path, and `method_not_allowed` the one of a path
+/// that fits under other methods, which is given the methods the path allows. The other answers
+/// of the router (400, 501, and the 204 of OPTIONS) stay as they are.
 pub class Router {
     grammar: Grammar
     root: Node = Node {}
     methods: List[str] = []
+    not_found_handler: Handler = default_not_found
+    not_allowed_handler: fn(Request, List[str]) -> Result[Response] = default_not_allowed
+}
+
+fn default_not_found(req: Request) -> Result[Response] => ok(text(404, "404 Not Found\n"))
+
+fn default_not_allowed(req: Request, allowed: List[str]) -> Result[Response] {
+    return ok(text(405, "405 Method Not Allowed\n"))
 }
 
 pub fn Router() -> Router => Router { grammar: grammar() }
@@ -1729,6 +1742,20 @@ impl Router {
 
     pub fn delete(self, pattern: str, handler: Handler) => self.handle("DELETE", pattern, handler)
 
+    /// Sets the handler of a request whose path fits no route (and of the `*` target with any
+    /// method but OPTIONS). The default answers 404 with a plain-text body.
+    pub fn not_found(self, handler: Handler) {
+        self.not_found_handler = handler
+    }
+
+    /// Sets the handler of a request whose path fits routes, but not under its method. It is given
+    /// the request and the methods the path allows (sorted, with `HEAD` for `GET` and `OPTIONS`),
+    /// and returns the response; the router sets its `Allow` header, so it cannot be forgotten.
+    /// The default answers 405 with a plain-text body.
+    pub fn method_not_allowed(self, handler: fn(Request, List[str]) -> Result[Response]) {
+        self.not_allowed_handler = handler
+    }
+
     /// The router as a handler, for `server.serve`.
     pub fn handler(self) -> Handler {
         return fn(req: Request) -> Result[Response] => self.dispatch(req)
@@ -1739,7 +1766,7 @@ impl Router {
             if req.method == "OPTIONS" {
                 return ok(status(204).header("Allow", allow_value(self.methods)))
             }
-            return ok(text(404, "404 Not Found\n"))
+            return (self.not_found_handler)(req)
         }
         // The path is matched as it came, segment by segment, and only the values of parameters
         // are decoded: `req.path` and the router then agree on what the path is. A path that a
@@ -1801,9 +1828,10 @@ impl Router {
             return ok(text(501, "501 Not Implemented\n"))
         }
         if !allowed.is_empty() {
-            return ok(text(405, "405 Method Not Allowed\n").header("Allow", allow_value(allowed)))
+            let answer = (self.not_allowed_handler)(req, allow_list(allowed))?
+            return ok(answer.header("Allow", allow_value(allowed)))
         }
-        return ok(text(404, "404 Not Found\n"))
+        return (self.not_found_handler)(req)
     }
 }
 
@@ -1857,7 +1885,10 @@ fn collect_methods(node: Node, segments: List[str], i: int, out: List[str]) {
 
 /// The value of an `Allow` header for routes with these methods: GET brings HEAD, and OPTIONS is
 /// always allowed because the router answers it. Each once, in alphabetical order.
-fn allow_value(methods: List[str]) -> str {
+fn allow_value(methods: List[str]) -> str => allow_list(methods).join(", ")
+
+/// The methods of `allow_value`, as a list.
+fn allow_list(methods: List[str]) -> List[str] {
     let all: List[str] = ["OPTIONS"]
     for method in methods {
         if !all.contains(method) {
@@ -1868,7 +1899,7 @@ fn allow_value(methods: List[str]) -> str {
         all.push("HEAD")
     }
     all.sort()
-    return all.join(", ")
+    return all
 }
 
 // ---------------------------------------------------------------------------------------------

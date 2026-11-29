@@ -1,0 +1,19 @@
+import datetime
+
+fn main() {
+    let t = datetime.new(2024, 3, 5, 14, 7, 9) or |e| { panic(e.message()) }
+    print(datetime.format(t, "%-d/%-m/%Y %-H:%M"))
+    print(datetime.format(t, "%A %-d %B, %-I:%M %p"))
+    let midnight = datetime.new(2024, 12, 25, 0, 0, 0) or |e| { panic(e.message()) }
+    print(datetime.format(midnight, "%-d.%-m %-H %-I"))
+    // Parsing takes one or two digits for them, as for the padded forms.
+    let back = datetime.parse("5/3/2024 2:07", "%-d/%-m/%Y %-H:%M") or |e| { panic(e.message()) }
+    print(datetime.to_iso(back))
+    print(datetime.parse("2024-3-5", "%Y-%-m-%-d").is_ok())
+}
+
+// expect: 5/3/2024 14:07
+// expect: Tuesday 5 March, 2:07 PM
+// expect: 25.12 0 12
+// expect: 2024-03-05T02:07:00Z
+// expect: true

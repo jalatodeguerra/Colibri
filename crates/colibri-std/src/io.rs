@@ -102,5 +102,16 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             })
         }),
     )?;
+    // The rest of standard input as bytes, whatever they hold (gzip data, an image).
+    needs(
+        Cap::Os,
+        m.register_fn_named("read_all_bytes", [], |cx: &mut Ctx| {
+            with_input(cx, |input| {
+                let mut data = Vec::new();
+                std::io::Read::read_to_end(input, &mut data)?;
+                Ok(colibri_runtime::Bytes(data))
+            })
+        }),
+    )?;
     Ok(())
 }

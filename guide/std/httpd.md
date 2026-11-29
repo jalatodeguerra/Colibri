@@ -352,6 +352,11 @@ resolves before it routes, HEAD by the route of GET when there is no route of HE
 of HEAD, even a `:name` one, comes first), and OPTIONS by 204 with `Allow` when there is no
 route of OPTIONS.
 
+The plain-text 404 and 405 can be replaced, for an API that answers in JSON: `not_found`
+sets the handler of a request that fits no path, and `method_not_allowed` the one of a path
+that fits under other methods, which is given the methods the path allows. The other answers
+of the router (400, 501, and the 204 of OPTIONS) stay as they are.
+
 #### `Router.handle`
 
 ```text
@@ -389,6 +394,26 @@ fn patch(self, pattern: str, handler: Handler)
 ```text
 fn delete(self, pattern: str, handler: Handler)
 ```
+
+#### `Router.not_found`
+
+```text
+fn not_found(self, handler: Handler)
+```
+
+Sets the handler of a request whose path fits no route (and of the `*` target with any
+method but OPTIONS). The default answers 404 with a plain-text body.
+
+#### `Router.method_not_allowed`
+
+```text
+fn method_not_allowed(self, handler: fn(Request, List[str]) -> Result[Response])
+```
+
+Sets the handler of a request whose path fits routes, but not under its method. It is given
+the request and the methods the path allows (sorted, with `HEAD` for `GET` and `OPTIONS`),
+and returns the response; the router sets its `Allow` header, so it cannot be forgotten.
+The default answers 405 with a plain-text body.
 
 #### `Router.handler`
 

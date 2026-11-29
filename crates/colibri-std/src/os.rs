@@ -28,6 +28,13 @@ pub(crate) fn lookup(state: &State, name: &str) -> Option<String> {
     }
 }
 
+/// The folder for temporary files: the configured one, or the system's.
+pub(crate) fn temp_dir_of(cx: &mut Ctx) -> std::path::PathBuf {
+    cx.state_mut::<State>()
+        .and_then(|s| s.temp_dir.clone())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
 fn exit(cx: &mut Ctx, code: i64) -> colibri_runtime::Never {
     let Ok(code) = i32::try_from(code) else {
         cx.raise(format!("os.exit: {code} is not an exit code"));
@@ -88,11 +95,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     needs(
         Cap::Os,
         m.register_fn_named("temp_dir", [], |cx: &mut Ctx| {
-            let dir = cx
-                .state_mut::<State>()
-                .and_then(|s| s.temp_dir.clone())
-                .unwrap_or_else(std::env::temp_dir);
-            crate::fs::script_path(&dir)
+            crate::fs::script_path(&temp_dir_of(cx))
         }),
     )?;
     needs(
@@ -113,6 +116,10 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
                 })
         }),
     )?;
+    // Parallel tasks the machine offers, at least 1 (the same number the task pool starts from).
+    plain(m.register_fn_named("cpu_count", [], || {
+        std::thread::available_parallelism().map_or(1, |n| i64::try_from(n.get()).unwrap_or(1))
+    }))?;
     // "linux", "macos", "windows", ...
     plain(m.register_fn_named("platform", [], || std::env::consts::OS.to_string()))?;
     // Ends the program as a panic does (`defer`s and `Drop` hooks run), without the panic's

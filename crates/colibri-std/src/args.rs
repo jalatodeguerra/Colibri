@@ -12,10 +12,20 @@
 //! `value("out")` accepts `--out file`, but `positional()` only knows `--out=file`; with the
 //! space form use `positional_with(["out"])` to name the options that take the next word.
 
-use colibri_runtime::{Ctx, Error, Vm};
+use colibri_runtime::{Ctx, Error, TypedError, Vm};
 
 use crate::config::State;
+use crate::errors::error_kind;
 use crate::plain;
+
+error_kind!(
+    "args",
+    /// Why `args.check` refused the arguments (`args.Error.UnknownOption`).
+    Kind {
+        /// An option that the program does not know.
+        UnknownOption,
+    }
+);
 
 #[derive(Debug, PartialEq)]
 enum Item<'a> {
@@ -106,6 +116,60 @@ fn positional(words: &[String], with_values: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// How an option is written in a message: `-v` for one letter, `--verbose` for a word.
+fn shown(name: &str) -> String {
+    if name.chars().count() == 1 {
+        format!("-{name}")
+    } else {
+        format!("--{name}")
+    }
+}
+
+/// The edit distance of two words (insert, delete or change one letter).
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (diagonal + usize::from(ca != *cb))
+                .min(row[j] + 1)
+                .min(above + 1);
+            diagonal = above;
+        }
+    }
+    row[b.len()]
+}
+
+/// The first option in `words` that is neither in `flags` nor in `values`, as an error that
+/// names it and, when one is close, the known option it may be a typo of. `values` also say
+/// which options take the next word, so that `--out file` does not read `file` as an option.
+fn check(words: &[String], flags: &[String], values: &[String]) -> Result<(), TypedError> {
+    let known = |n: &str| flags.iter().chain(values).any(|k| k == n);
+    for item in parse(words, &|n| values.iter().any(|v| v == n)) {
+        let (Item::Flag(name) | Item::Value(name, _)) = item else {
+            continue;
+        };
+        if known(name) {
+            continue;
+        }
+        let close = flags
+            .iter()
+            .chain(values)
+            .map(|k| (distance(name, k), k))
+            .filter(|(d, k)| *d <= 2 && *d * 2 <= name.chars().count().max(k.chars().count()))
+            .min();
+        let mut message = format!("unknown option `{}`", shown(name));
+        if let Some((_, near)) = close {
+            message.push_str(&format!(" (did you mean `{}`?)", shown(near)));
+        }
+        return Err(Kind::UnknownOption.error(message));
+    }
+    Ok(())
+}
+
 fn script_args(cx: &mut Ctx) -> Vec<String> {
     cx.state_mut::<State>()
         .map(|s| s.args.clone())
@@ -113,6 +177,7 @@ fn script_args(cx: &mut Ctx) -> Vec<String> {
 }
 
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
+    Kind::declare(vm)?;
     let mut m = vm.std_module("args");
     // Like `os.args()`: what the host handed the script, in order, nothing removed.
     plain(m.register_fn_named("list", [], script_args))?;
@@ -133,6 +198,13 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         "positional_with",
         ["value_options"],
         |cx: &mut Ctx, value_options: Vec<String>| positional(&script_args(cx), &value_options),
+    ))?;
+    plain(m.register_fn_named(
+        "check",
+        ["flags", "values"],
+        |cx: &mut Ctx, flags: Vec<String>, values: Vec<String>| {
+            check(&script_args(cx), &flags, &values)
+        },
     ))?;
     Ok(())
 }
@@ -175,5 +247,27 @@ mod tests {
         let a = w(&["--out", "f", "in", "--k=v", "more"]);
         assert_eq!(positional(&a, &[]), ["f", "in", "more"]);
         assert_eq!(positional(&a, &w(&["out"])), ["in", "more"]);
+    }
+
+    #[test]
+    fn check_names_the_first_unknown_option() {
+        let known = w(&["quiet", "q", "v"]);
+        let vals = w(&["status", "n"]);
+        let ok = w(&[
+            "-qv", "--status", "5xx", "-n", "3", "--quiet", "file", "--", "--zzz",
+        ]);
+        assert!(check(&ok, &known, &vals).is_ok());
+        let err = check(&w(&["--staus", "5xx"]), &known, &vals).unwrap_err();
+        assert_eq!(
+            err.message(),
+            "unknown option `--staus` (did you mean `--status`?)"
+        );
+        // One letter of a group, and an option given with `=`.
+        let err = check(&w(&["-qz"]), &known, &vals).unwrap_err();
+        assert_eq!(err.message(), "unknown option `-z`");
+        assert!(check(&w(&["--nothing=1"]), &known, &vals).is_err());
+        // The word after an option that takes a value is its value, whatever it looks like.
+        assert!(check(&w(&["--status", "--bogus"]), &known, &vals).is_ok());
+        assert!(check(&w(&[]), &[], &[]).is_ok());
     }
 }

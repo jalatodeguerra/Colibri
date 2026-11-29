@@ -235,6 +235,22 @@ fn format(dt: &DateTime, pattern: &str) -> Result<String, String> {
         let spec = chars
             .next()
             .ok_or("the pattern ends with a lone `%` (write `%%` for a percent sign)")?;
+        if spec == '-' {
+            // `%-d`: the number without its padding.
+            let number = match chars.next() {
+                Some('d') => dt.day,
+                Some('m') => dt.month,
+                Some('H') => dt.hour,
+                Some('I') => (dt.hour + 11) % 12 + 1,
+                _ => {
+                    return Err("`%-` is only known as `%-d`, `%-m`, `%-H` and `%-I` \
+                                (a number without its padding)"
+                        .into());
+                }
+            };
+            out.push_str(&number.to_string());
+            continue;
+        }
         match spec {
             'Y' => out.push_str(&format!("{:04}", dt.year)),
             'y' => out.push_str(&format!("{:02}", dt.year % 100)),
@@ -399,9 +415,20 @@ fn parse(text: &str, pattern: &str) -> Result<DateTime, Bad> {
             }
             continue;
         }
-        let spec = chars
+        let mut spec = chars
             .next()
             .ok_or_else(|| Bad::invalid_pattern("the pattern ends with a lone `%`"))?;
+        if spec == '-' {
+            // `%-d` reads the same as `%d`: one or two digits.
+            spec = match chars.next() {
+                Some(c @ ('d' | 'm' | 'H' | 'I')) => c,
+                _ => {
+                    return Err(Bad::invalid_pattern(
+                        "`%-` is only known as `%-d`, `%-m`, `%-H` and `%-I`",
+                    ));
+                }
+            };
+        }
         macro_rules! number {
             ($slot:expr, $min:expr, $max:expr, $what:expr) => {
                 match scan.digits($min, $max) {
@@ -980,6 +1007,11 @@ mod tests {
             format(&d, "%a %b %% %z %:z %Z %s").unwrap(),
             "Tue Mar % +0000 +00:00 UTC 1709647629"
         );
+        assert_eq!(format(&d, "%-d/%-m %-H:%M %-I%p").unwrap(), "5/3 14:07 2PM");
+        let midnight = dt(2024, 12, 25, 0, 0, 0);
+        assert_eq!(format(&midnight, "%-d %-m %-H %-I").unwrap(), "25 12 0 12");
+        assert!(format(&d, "%-Y").is_err());
+        assert!(format(&d, "%-").is_err());
         assert!(format(&d, "%Q").is_err());
         assert!(format(&d, "100%").is_err());
     }
@@ -990,6 +1022,11 @@ mod tests {
         assert_eq!(d, dt(2024, 3, 5, 14, 7, 9));
         let d = parse("Tue, 05 Mar 2024 14:07:09 +0530", "%a, %d %b %Y %T %z").unwrap();
         assert_eq!((d.hour, d.offset), (14, 19_800));
+        assert_eq!(
+            parse("2024-3-5 2:07", "%Y-%-m-%-d %-H:%M").unwrap(),
+            dt(2024, 3, 5, 2, 7, 0)
+        );
+        assert!(parse("2024-3", "%Y-%-Q").is_err());
         assert!(parse("2024-13-01", "%F").is_err());
         assert!(parse("2024-02-30", "%F").is_err());
         assert!(parse("2024-02-03x", "%F").is_err());
