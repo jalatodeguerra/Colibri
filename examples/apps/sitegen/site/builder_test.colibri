@@ -1,0 +1,204 @@
+import fs
+import path
+import site.builder
+import site.fixture as fx
+
+fn opts(root: str) -> builder.Options {
+    return builder.Options { src: root, out: path.join(root, "out") }
+}
+
+fn build(root: str) -> builder.Report {
+    return builder.build(opts(root)).expect("builds")
+}
+
+// A site with two posts and one page.
+fn small_site(name: str) -> str {
+    let root = fx.empty_site(name)
+    fx.write(root, "content/posts/one.md", fx.post("One", "2026-01-01", "a, b", "first *post*"))
+    fx.write(root, "content/posts/two.md", fx.post("Two", "2026-01-02", "b", "second post"))
+    fx.write(root, "content/about.md", "---\ntitle: About\n---\nabout text")
+    return root
+}
+
+test "a build writes pages, the index, tags and the feed" {
+    let root = small_site("basic")
+    defer fs.remove_tree(root)
+    let r = build(root)
+    assert_eq(r.pages, 3)
+    assert_eq(r.posts, 2)
+    assert_eq(r.tags, 2)
+    // 3 pages, index, tag index, 2 tag pages, feed.
+    assert_eq(r.written, 8)
+    assert_eq(
+        fx.read(root, "out/posts/one/index.html"),
+        "<post>One|2026-01-01|<p>first <em>post</em></p>\n</post>",
+    )
+    assert_eq(fx.read(root, "out/about/index.html"), "<main>About|<p>about text</p>\n</main>")
+    assert_eq(fx.read(root, "out/index.html"), "<index>[Two][One]</index>")
+    assert_eq(fx.read(root, "out/tags/index.html"), "<tags>[b:2][a:1]</tags>")
+    assert_eq(fx.read(root, "out/tags/a/index.html"), "<tag>a[One]</tag>")
+    assert(fx.read(root, "out/feed.xml").contains("<title>Two</title>"))
+}
+
+test "a second build writes nothing" {
+    let root = small_site("again")
+    defer fs.remove_tree(root)
+    build(root)
+    let r = build(root)
+    assert_eq(r.written, 0)
+    assert_eq(r.unchanged, 8)
+}
+
+test "changing a body rebuilds that page and what lists it, not the others" {
+    let root = small_site("body")
+    defer fs.remove_tree(root)
+    build(root)
+    fx.write(root, "content/posts/one.md", fx.post("One", "2026-01-01", "a, b", "changed body"))
+    let r = build(root)
+    // The page, the index, the feed and its tags a and b (the tag index lists only counts).
+    assert_eq(r.written, 5)
+    assert(fx.read(root, "out/posts/one/index.html").contains("changed body"))
+}
+
+test "changing a title rebuilds everything that could show it" {
+    let root = small_site("title")
+    defer fs.remove_tree(root)
+    build(root)
+    fx.write(root, "content/about.md", "---\ntitle: About us\n---\nabout text")
+    let r = build(root)
+    assert_eq(r.unchanged, 0)
+    assert(fx.read(root, "out/about/index.html").contains("About us"))
+}
+
+test "changing a template rebuilds everything" {
+    let root = small_site("tmpl")
+    defer fs.remove_tree(root)
+    build(root)
+    fx.write(root, "templates/page.html", r"<changed>{{ content | raw }}</changed>")
+    let r = build(root)
+    assert_eq(r.written, 8)
+    assert_eq(fx.read(root, "out/about/index.html"), "<changed><p>about text</p>\n</changed>")
+}
+
+test "a deleted page and its empty folders are removed" {
+    let root = small_site("remove")
+    defer fs.remove_tree(root)
+    build(root)
+    assert(fs.exists(path.join(root, "out/posts/two/index.html")))
+    fs.remove(path.join(root, "content/posts/two.md")).expect("remove the source")
+    let r = build(root)
+    assert_eq(r.removed, 1)
+    assert(!fs.exists(path.join(root, "out/posts/two")))
+    assert(fs.exists(path.join(root, "out/posts/one/index.html")))
+}
+
+test "a tag nobody uses any more loses its page" {
+    let root = small_site("tagdrop")
+    defer fs.remove_tree(root)
+    build(root)
+    fx.write(root, "content/posts/one.md", fx.post("One", "2026-01-01", "b", "first"))
+    let r = build(root)
+    assert_eq(r.removed, 1)
+    assert(!fs.exists(path.join(root, "out/tags/a")))
+}
+
+test "a file that is missing is written again" {
+    let root = small_site("missing")
+    defer fs.remove_tree(root)
+    build(root)
+    fs.remove(path.join(root, "out/index.html")).expect("remove")
+    let r = build(root)
+    assert_eq(r.written, 1)
+}
+
+test "drafts are built only when asked" {
+    let root = small_site("drafts")
+    defer fs.remove_tree(root)
+    fx.write(root, "content/secret.md", "---\ntitle: Secret\ndraft: true\n---\nx")
+    assert_eq(build(root).pages, 3)
+    assert(!fs.exists(path.join(root, "out/secret")))
+    let o = opts(root)
+    let r = builder.build(builder.Options { src: o.src, out: o.out, drafts: true }).expect("builds")
+    assert_eq(r.pages, 4)
+    assert(fs.exists(path.join(root, "out/secret/index.html")))
+}
+
+test "static files are copied and recopied when they change" {
+    let root = small_site("static")
+    defer fs.remove_tree(root)
+    fx.write(root, "static/css/a.css", "body {{}}")
+    let r = build(root)
+    assert_eq(r.statics, 1)
+    assert_eq(fx.read(root, "out/css/a.css"), "body {{}}")
+    assert_eq(build(root).written, 0)
+    fx.write(root, "static/css/a.css", "body {{ color: red }}")
+    assert_eq(build(root).written, 1)
+    assert_eq(fx.read(root, "out/css/a.css"), "body {{ color: red }}")
+}
+
+test "force rewrites everything" {
+    let root = small_site("force")
+    defer fs.remove_tree(root)
+    build(root)
+    let o = opts(root)
+    let r = builder.build(builder.Options { src: o.src, out: o.out, force: true }).expect("builds")
+    assert_eq(r.written, 8)
+}
+
+test "a page that wants a missing layout is an error naming it" {
+    let root = small_site("layout")
+    defer fs.remove_tree(root)
+    fx.write(root, "content/odd.md", "---\nlayout: wide\n---\nx")
+    let msg = "{builder.build(opts(root)).err().expect("an error")}"
+    assert(msg.contains("odd.md"), msg)
+    assert(msg.contains("`wide`"), msg)
+}
+
+test "two sources for one output are an error" {
+    let root = small_site("clash")
+    defer fs.remove_tree(root)
+    fx.write(root, "content/a.md", "x")
+    fx.write(root, "content/a/index.md", "y")
+    fx.write(root, "static/feed.xml", "mine")
+    let msg = "{builder.build(opts(root)).err().expect("an error")}"
+    assert(msg.contains("feed.xml"), msg)
+}
+
+test "a template error names the page being built" {
+    let root = small_site("broken")
+    defer fs.remove_tree(root)
+    fx.write(root, "templates/page.html", r"{{ nothing_here }}")
+    let msg = "{builder.build(opts(root)).err().expect("an error")}"
+    assert(msg.contains("about.md"), msg)
+    assert(msg.contains("nothing_here"), msg)
+}
+
+test "a missing site.toml says where it looked" {
+    let root = fx.temp_site("noconfig")
+    defer fs.remove_tree(root)
+    let msg = "{builder.build(opts(root)).err().expect("an error")}"
+    assert(msg.contains("site.toml"), msg)
+}
+
+test "clean deletes what a build made, and only that" {
+    let root = small_site("clean")
+    defer fs.remove_tree(root)
+    build(root)
+    assert_eq(builder.clean(opts(root)).expect("cleans"), 9)
+    assert(!fs.exists(path.join(root, "out")))
+    assert_eq(builder.clean(opts(root)).expect("nothing to do"), 0)
+    // A folder with no state file is somebody else's.
+    fx.write(root, "out/precious.txt", "keep me")
+    assert(builder.clean(opts(root)).is_err())
+    assert(fs.exists(path.join(root, "out/precious.txt")))
+}
+
+test "the signature changes when a source file does" {
+    let root = small_site("signature")
+    defer fs.remove_tree(root)
+    let dirs = [path.join(root, "content")]
+    let before = builder.signature(dirs, [])
+    assert_eq(builder.signature(dirs, []), before)
+    fx.write(root, "content/new.md", "x")
+    assert(builder.signature(dirs, []) != before)
+}

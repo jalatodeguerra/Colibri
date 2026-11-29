@@ -1,0 +1,4 @@
+{% layout "base" %}<h1>All tags</h1>
+<ul class="tags">
+{% for t in tags %}<li><a href="{{ t.url }}">{{ t.name }}</a> ({{ t.count }})</li>
+{% end %}</ul>

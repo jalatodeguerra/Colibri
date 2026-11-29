@@ -1,0 +1,115 @@
+// The HTML page: a search box, the tags, and one page of links. Everything that comes from the
+// database or from the query is escaped before it is written into the page.
+import model.{Page, Query}
+import store.{TagCount}
+import url
+
+pub fn escape(text: str) -> str {
+    return text
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;")
+}
+
+// The address of the page for a query, as a path with a query string.
+pub fn page_href(base: str, tags: List[str], text: str, limit: int, offset: int) -> str {
+    let pairs: List[(str, str)] = tags.map(fn(t) => ("tag", t))
+    if !text.is_empty() {
+        pairs.push(("q", text))
+    }
+    if limit != 20 {
+        pairs.push(("limit", "{limit}"))
+    }
+    if offset > 0 {
+        pairs.push(("offset", "{offset}"))
+    }
+    if pairs.is_empty() {
+        return base + "/"
+    }
+    return base + "/?" + url.format_query(pairs)
+}
+
+// A link that opens an http(s) address only; the model refuses other schemes already, and this
+// is the second line of defence for a row that was written by something else.
+fn safe_href(address: str) -> str {
+    if address.starts_with("https://") || address.starts_with("http://") {
+        return escape(address)
+    }
+    return "#"
+}
+
+const STYLE = r#"
+body { font: 16px/1.5 system-ui, sans-serif; max-width: 48rem; margin: 2rem auto; padding: 0 1rem; color: #222; background: #fafafa; }
+h1 { font-size: 1.4rem; }
+form { display: flex; gap: .5rem; margin-bottom: 1rem; }
+input[type=search] { flex: 1; padding: .4rem; }
+li { margin: 0 0 1rem; list-style: none; }
+ul { padding: 0; }
+.note { color: #555; margin: 0; }
+.tag { display: inline-block; background: #e6eef7; border-radius: .6rem; padding: 0 .5rem; margin-right: .3rem; font-size: .85rem; text-decoration: none; }
+.meta { color: #777; font-size: .8rem; }
+nav a { margin-right: 1rem; }
+@media (prefers-color-scheme: dark) { body { background: #181818; color: #ddd; } .tag { background: #2a3a4d; color: #cde; } a { color: #8cf; } }
+"#
+
+pub fn render(found: Page, q: Query, tags: List[TagCount], base: str) -> str {
+    let out = StrBuilder()
+    out.push("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">")
+    out.push("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+    out.push("<title>linkbox</title><style>{STYLE}</style></head><body>\n")
+    out.push("<h1><a href=\"{escape(base)}/\">linkbox</a></h1>\n")
+    out.push("<form method=\"get\" action=\"{escape(base)}/\">")
+    out.push("<input type=\"search\" name=\"q\" placeholder=\"search\" value=\"{escape(q.text)}\">")
+    for tag in q.tags {
+        out.push("<input type=\"hidden\" name=\"tag\" value=\"{escape(tag)}\">")
+    }
+    out.push("<button>Search</button></form>\n")
+    if !tags.is_empty() {
+        out.push("<p>")
+        for t in tags {
+            let href = page_href(base, [t.tag], "", 20, 0)
+            out.push("<a class=\"tag\" href=\"{escape(href)}\">{escape(t.tag)} ({t.links})</a>")
+        }
+        out.push("</p>\n")
+    }
+    if found.items.is_empty() {
+        out.push("<p>No links found.</p>\n")
+    }
+    out.push("<ul>\n")
+    for link in found.items {
+        out.push(
+            "<li><a href=\"{safe_href(link.url)}\" rel=\"noopener noreferrer\">{escape(link.title)}</a>",
+        )
+        if !link.note.is_empty() {
+            out.push("<p class=\"note\">{escape(link.note)}</p>")
+        }
+        out.push("<div>")
+        for tag in link.tags {
+            out.push(
+                "<a class=\"tag\" href=\"{escape(page_href(base, [tag], "", 20, 0))}\">{escape(tag)}</a>",
+            )
+        }
+        out.push("<span class=\"meta\">{escape(link.created_at)}</span></div></li>\n")
+    }
+    out.push("</ul>\n<nav>")
+    if q.offset > 0 {
+        let before = if q.offset > q.limit { q.offset - q.limit } else { 0 }
+        out.push("<a href=\"{escape(page_href(base, q.tags, q.text, q.limit, before))}\">newer</a>")
+    }
+    if q.offset + q.limit < found.total {
+        out.push(
+            "<a href=\"{escape(page_href(base, q.tags, q.text, q.limit, q.offset + q.limit))}\">older</a>",
+        )
+    }
+    let last = if q.offset + found.items.len() > found.total {
+        found.total
+    } else {
+        q.offset + found.items.len()
+    }
+    out.push(
+        "</nav>\n<p class=\"meta\">{found.total} links, showing up to {last}</p>\n</body></html>\n",
+    )
+    return out.to_str()
+}

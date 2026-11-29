@@ -139,6 +139,21 @@ jobs:
           for slice in 1 7; do
             COLIBRI_TEST_SLICE=$slice bash .github/scripts/ci-test.sh cargo test -p colibri-runtime --test budget
           done
+      # The example apps that need no Rust runner (`examples/apps/sitegen` and `logscan`), checked,
+      # formatted and tested with the debug `colibri` the tests above built (a release build here
+      # would be one more fat-LTO link per system), on every system. `linkbox`, which has a
+      # package with Rust bindings, is in the `bindings` job.
+      - name: Example apps (sitegen, logscan)
+        if: ${{ !cancelled() }}
+        env:
+          EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: |
+          cargo build -p colibri-lang --bin colibri
+          COLIBRI="$PWD/target/debug/colibri$EXE"
+          for app in sitegen logscan; do
+            echo "== $app"
+            (cd "examples/apps/$app" && "$COLIBRI" check . && "$COLIBRI" fmt --check . && "$COLIBRI" test .)
+          done
 
   # DESIGN §17.4: a stripped release `colibri` is under 15 MB, and a built program starts fast.
   # The `colibri` measured is the one that ships: with the web runner inside. The runner is built
@@ -231,7 +246,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/colibri-home
-          key: bindings-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'examples/bindings/**', 'packages/sqlite/colibri.rust.lock', 'packages/sqlite/example/colibri.rust.lock', 'packages/sqlite/native/**') }}
+          key: bindings-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'examples/bindings/**', 'packages/sqlite/colibri.rust.lock', 'packages/sqlite/example/colibri.rust.lock', 'packages/sqlite/native/**', 'examples/apps/linkbox/**') }}
           restore-keys: bindings-${{ runner.os }}-
       - name: The bindings example
         shell: bash
@@ -245,3 +260,18 @@ jobs:
           COLIBRI_HOME: ${{ runner.temp }}/colibri-home
           EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
         run: bash packages/sqlite/smoke.sh "target/release/colibri$EXE"
+      # `examples/apps/linkbox`: a web service on the sqlite package. Its `colibri.rust.lock` is the one
+      # of the package's example, so the project runner built by the step above is reused. It is
+      # not built into an executable here: that would be one more release runner.
+      - name: The linkbox example app
+        shell: bash
+        env:
+          COLIBRI_HOME: ${{ runner.temp }}/colibri-home
+          EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: |
+          COLIBRI="$PWD/target/release/colibri$EXE"
+          cd examples/apps/linkbox
+          "$COLIBRI" fmt --check .
+          "$COLIBRI" test .
+          # `run -- ARGS` with no FILE, through the project runner.
+          "$COLIBRI" run -- --help | grep -q -- --listen

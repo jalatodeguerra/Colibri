@@ -1,0 +1,43 @@
+// linkbox: a bookmark manager with tags, as a small web service over SQLite.
+// See README.md for the API; `colibri run . -- --help` lists the settings.
+import api.{App}
+import args
+import config
+import io
+import log
+import os
+import service
+
+// Waits for Ctrl-C or SIGTERM, then stops the server: requests in flight finish, `serve` returns
+// and `run` closes the database.
+fn stop_on_signal(signals: Channel[str], app: App) {
+    if let some(name) = signals.recv() {
+        log.info_with("stopping", {"signal": name})
+        if let some(server) = app.server {
+            server.stop(app.cfg.grace)
+        }
+    }
+}
+
+fn main() -> Result[()] {
+    let cfg = config.load(
+        fn(name) => args.value(name),
+        fn(name) => os.env(name),
+        args.flag("help"),
+    ) or |e| {
+        io.eprintln("linkbox: {e}")
+        io.eprintln(config.USAGE)
+        os.exit(2)
+    }
+    if cfg.help {
+        print(config.USAGE)
+        return ok(())
+    }
+    log.set_level(cfg.log_level)?
+    log.set_timestamps(true)
+    let signals = os.interrupted()
+    return service.run(cfg, fn(app: App, addr: str) {
+        print("linkbox listening on http://{addr}")
+        go stop_on_signal(signals, app)
+    })
+}

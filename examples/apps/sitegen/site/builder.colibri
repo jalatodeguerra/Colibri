@@ -1,0 +1,375 @@
+// The build: reads the site, decides what changed since the last build, writes what did.
+//
+// Every output file has a fingerprint, a SHA-256 over everything it depends on. The
+// fingerprints of the last build are kept in `<out>/.sitegen-state`; an output is written only
+// when its fingerprint changed or the file is gone, and a file the new build no longer makes
+// is deleted. Static files are fingerprinted by size and modification time instead, so a
+// large asset is never read just to find out it did not change.
+import fs
+import hash
+import path
+import site.config
+import site.content
+import site.context
+import site.feed
+import site.template as tpl
+import time
+
+pub struct Options {
+    pub src: str = "."
+    // The output folder; empty means the `out_dir` of `site.toml`, below `src`.
+    pub out: str = ""
+    pub drafts: bool = false
+    pub force: bool = false
+    pub verbose: bool = false
+}
+
+pub struct Report {
+    pub pages: int
+    pub posts: int
+    pub tags: int
+    pub written: int
+    pub unchanged: int
+    pub removed: int
+    pub statics: int
+    pub seconds: float
+}
+
+pub const STATE_FILE = ".sitegen-state"
+
+// One thing the build writes.
+enum Kind {
+    Page(index: int)
+    Index
+    TagPage(index: int)
+    TagIndex
+    Feed
+    Static(from: str)
+}
+
+struct Work {
+    rel: str
+    fp: str
+    kind: Kind
+}
+
+// The output folder for these options.
+pub fn out_dir(opts: Options, cfg: config.Config) -> str {
+    if opts.out != "" {
+        return opts.out
+    }
+    return path.join(opts.src, cfg.out_dir)
+}
+
+fn sha(text: str) -> str => hash.sha256_hex(text.to_bytes())
+
+// Reads every template below `dir` ("page.html" is "page", "partials/head.html" is
+// "partials/head") and returns them with a fingerprint of all of them.
+fn load_templates(dir: str) -> Result[(tpl.Templates, str)] {
+    let ts = tpl.Templates {}
+    let all = StrBuilder()
+    let files = fs.walk(dir).context("reading the templates folder {dir}")?
+    for rel in files {
+        let name = str_strip(rel, ".html") or {
+            continue
+        }
+        let text = fs.read(path.join(dir, rel)).context("reading template {rel}")?
+        ts.add(tpl.parse(name, text)?)
+        all.push("{name}\n{text}\n")
+    }
+    return ok((ts, sha(all.to_str())))
+}
+
+fn str_strip(text: str, suffix: str) -> str? {
+    if text.ends_with(suffix) {
+        return some(text[0..text.len() - suffix.len()])
+    }
+    return none
+}
+
+fn layout_of(p: content.Page) -> str {
+    if p.layout != "" {
+        return p.layout
+    }
+    return if p.is_post() { "post" } else { "page" }
+}
+
+// What every output depends on: the templates, the settings, and the facts about every page
+// that menus, tag lists and the like can show (but not the page bodies).
+fn global_fingerprint(tmpl: str, cfg: config.Config, pages: List[content.Page]) -> str {
+    let all = StrBuilder()
+    all.push("{tmpl}\n{cfg}\n")
+    for p in pages {
+        all.push(
+            "{p.source}|{p.title}|{p.date}|{p.tags.join(",")}|{p.layout}|{p.summary}|{p.extra}\n",
+        )
+    }
+    return sha(all.to_str())
+}
+
+fn digests(pages: List[content.Page]) -> str {
+    return pages.map(fn(p) => p.digest).join(",")
+}
+
+fn read_state(out: str) -> Map[str, str] {
+    let state = Map[str, str]()
+    let text = fs.read(path.join(out, STATE_FILE)) or {
+        return state
+    }
+    for line in str_lines(text) {
+        if let some((fp, rel)) = line.split_once("\t") {
+            state[rel] = fp
+        }
+    }
+    return state
+}
+
+fn str_lines(text: str) -> List[str] => text.split("\n").filter(fn(l) => l != "")
+
+fn write_state(out: str, works: List[Work]) -> Result[()] {
+    let b = StrBuilder()
+    for w in works {
+        b.push("{w.fp}\t{w.rel}\n")
+    }
+    return fs.write(path.join(out, STATE_FILE), b.to_str())
+}
+
+fn make_dirs(file: str) -> Result[()] {
+    if let some(dir) = path.parent(file) {
+        if dir != "" {
+            return fs.create_dir(dir)
+        }
+    }
+    return ok(())
+}
+
+fn static_fingerprint(file: str) -> Result[str] {
+    let st = fs.stat(file)?
+    return ok("s:{st.size}:{st.modified}")
+}
+
+pub fn build(opts: Options) -> Result[Report] {
+    let started = time.now()
+    let cfg = config.load(opts.src)?
+    let out = out_dir(opts, cfg)
+    let content_dir = path.join(opts.src, cfg.content_dir)
+    let static_dir = path.join(opts.src, cfg.static_dir)
+
+    let (templates, tmpl_fp) = load_templates(path.join(opts.src, cfg.templates_dir))?
+    let pages = content.load_all(content_dir, opts.drafts)?
+    let site = context.site_of(cfg, pages)
+    let global = global_fingerprint(tmpl_fp, cfg, pages)
+
+    // What this build makes, in a fixed order.
+    let works = List[Work]()
+    let taken = Map[str, str]()
+    for (i, p) in pages.enumerate() {
+        let layout = layout_of(p)
+        if !templates.has(layout) {
+            return err(
+                error(
+                    "{p.source} uses the layout `{layout}`, which is not in the templates folder",
+                ),
+            )
+        }
+        claim(taken, p.out, p.source)?
+        works.push(
+            Work { rel: p.out, fp: sha("{global}|{p.digest}|{layout}"), kind: .Page(index: i) },
+        )
+    }
+    for name in ["index", "tag", "tags"] {
+        if !templates.has(name) {
+            return err(error("the templates folder has no `{name}.html`"))
+        }
+    }
+    let all_posts = digests(site.posts)
+    claim(taken, "index.html", "the index")?
+    works.push(Work { rel: "index.html", fp: sha("{global}|index|{all_posts}"), kind: .Index })
+    claim(taken, "tags/index.html", "the tag index")?
+    works.push(
+        Work { rel: "tags/index.html", fp: sha("{global}|tags"), kind: .TagIndex },
+    )
+    for (i, t) in site.tags.enumerate() {
+        let rel = "tags/{t.slug}/index.html"
+        claim(taken, rel, "the tag {t.name}")?
+        works.push(
+            Work {
+                rel: rel,
+                fp: sha("{global}|tag|{t.slug}|{digests(t.posts)}"),
+                kind: .TagPage(index: i),
+            },
+        )
+    }
+    claim(taken, "feed.xml", "the feed")?
+    works.push(Work { rel: "feed.xml", fp: sha("{global}|feed|{all_posts}"), kind: .Feed })
+
+    let mut statics = 0
+    if fs.is_dir(static_dir) {
+        let files = fs.walk(static_dir).context("reading the static folder {static_dir}")?
+        for rel in files {
+            let file = path.join(static_dir, rel)
+            if !fs.is_file(file) {
+                continue
+            }
+            claim(taken, rel, "static/{rel}")?
+            works.push(Work { rel: rel, fp: static_fingerprint(file)?, kind: .Static(from: file) })
+            statics += 1
+        }
+    }
+
+    // Write what changed.
+    fs.create_dir(out)?
+    let old = read_state(out)
+    let shared = context.base(site)
+    let mut written = 0
+    let mut unchanged = 0
+    for w in works {
+        let target = path.join(out, w.rel)
+        let current = old.get(w.rel) or ""
+        if !opts.force && current == w.fp && fs.exists(target) {
+            unchanged += 1
+            continue
+        }
+        make_dirs(target)?
+        match w.kind {
+            Page(index) => {
+                let p = pages[index]
+                ensure_html(p)
+                let ctx = context.for_page(site, shared, p)
+                fs.write(
+                    target,
+                    templates.render(layout_of(p), ctx).context("rendering {p.source}")?,
+                )?
+            }
+            Index => fs.write(
+                target,
+                templates
+                    .render("index", context.for_index(shared))
+                    .context("rendering the index")?,
+            )?
+            TagIndex => fs.write(
+                target,
+                templates
+                    .render("tags", context.for_tags(shared))
+                    .context("rendering the tag index")?,
+            )?
+            TagPage(index) => {
+                let t = site.tags[index]
+                fs.write(
+                    target,
+                    templates
+                        .render("tag", context.for_tag(site, shared, t))
+                        .context("rendering the page of tag {t.name}")?,
+                )?
+            }
+            Feed => {
+                for p in site.posts {
+                    ensure_html(p)
+                }
+                fs.write(target, feed.atom(site, site.posts))?
+            }
+            Static(from) => fs.copy(from, target)?
+        }
+        written += 1
+        if opts.verbose {
+            print("  wrote {w.rel}")
+        }
+    }
+
+    // Delete what the last build made and this one does not.
+    let mut removed = 0
+    for (rel, _) in old {
+        if !taken.contains_key(rel) {
+            let target = path.join(out, rel)
+            if fs.exists(target) {
+                fs.remove(target)?
+                removed += 1
+                if opts.verbose {
+                    print("  removed {rel}")
+                }
+            }
+            prune(out, target)
+        }
+    }
+    write_state(out, works)?
+    return ok(
+        Report {
+            pages: pages.len(),
+            posts: site.posts.len(),
+            tags: site.tags.len(),
+            written: written,
+            unchanged: unchanged,
+            removed: removed,
+            statics: statics,
+            seconds: time.now() - started,
+        },
+    )
+}
+
+fn claim(taken: Map[str, str], rel: str, who: str) -> Result[()] {
+    if let some(other) = taken.get(rel) {
+        return err(error("{who} and {other} would both be written to {rel}"))
+    }
+    taken[rel] = who
+    return ok(())
+}
+
+fn ensure_html(p: content.Page) {
+    if p.html == "" {
+        p.render()
+    }
+}
+
+// Removes the folders above a deleted file while they are empty, never `out` itself.
+fn prune(out: str, file: str) {
+    let mut dir = path.parent(file) or ""
+    while dir != "" && dir != out && dir.starts_with(out) {
+        fs.remove_dir(dir) or {
+            return
+        }
+        dir = path.parent(dir) or ""
+    }
+}
+
+// Deletes the output folder. It only does so for a folder that an earlier build made, which is
+// told by its state file, unless `force` says the folder is meant.
+pub fn clean(opts: Options) -> Result[int] {
+    let cfg = config.load(opts.src)?
+    let out = out_dir(opts, cfg)
+    if !fs.exists(out) {
+        return ok(0)
+    }
+    if !fs.exists(path.join(out, STATE_FILE)) && !opts.force {
+        return err(
+            error(
+                "{out} was not made by sitegen (no {STATE_FILE} in it); use --force to delete it anyway",
+            ),
+        )
+    }
+    let count = fs.walk(out)?.filter(fn(f) => fs.is_file(path.join(out, f))).len()
+    fs.remove_tree(out)?
+    return ok(count)
+}
+
+// The files below each of `dirs`, and the single `files`, with their sizes and times, as one text: it differs exactly
+// when a file was added, removed, or changed. The preview server polls this.
+pub fn signature(dirs: List[str], files: List[str]) -> str {
+    let b = StrBuilder()
+    for file in files {
+        if let ok(st) = fs.stat(file) {
+            b.push("{file}:{st.size}:{st.modified}\n")
+        }
+    }
+    for dir in dirs {
+        let files = fs.walk(dir) or {
+            continue
+        }
+        for rel in files {
+            let st = fs.stat(path.join(dir, rel)) or {
+                continue
+            }
+            b.push("{dir}/{rel}:{st.size}:{st.modified}\n")
+        }
+    }
+    return b.to_str()
+}

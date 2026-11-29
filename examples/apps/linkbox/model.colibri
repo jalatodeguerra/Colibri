@@ -1,0 +1,266 @@
+// The data of linkbox and the rules about it: what a link is, and which input is acceptable.
+// Nothing here knows about HTTP or SQL, so the rules are tested on their own.
+import str
+import url
+
+pub const MAX_URL_BYTES = 2048
+pub const MAX_TITLE_BYTES = 200
+pub const MAX_NOTE_BYTES = 2000
+pub const MAX_TAGS = 10
+pub const MAX_TAG_BYTES = 32
+
+// A stored link, as the API shows it.
+pub struct Link {
+    pub id: int
+    pub url: str
+    pub title: str
+    pub note: str
+    pub tags: List[str]
+    pub created_at: str
+    pub updated_at: str
+}
+
+// What a client sends to create a link, or to replace one (PUT).
+pub struct NewLink {
+    pub url: str
+    pub title: str = ""
+    pub note: str = ""
+    pub tags: List[str] = []
+}
+
+// What a client sends to change a link (PATCH): a field that is missing stays as it is.
+pub struct LinkPatch {
+    pub url: str? = none
+    pub title: str? = none
+    pub note: str? = none
+    pub tags: List[str]? = none
+}
+
+// What a list request asks for.
+pub struct Query {
+    pub tags: List[str] = []
+    pub text: str = ""
+    pub limit: int = 20
+    pub offset: int = 0
+}
+
+pub struct Page {
+    pub items: List[Link]
+    pub total: int
+    pub limit: int
+    pub offset: int
+}
+
+// Input that is well formed but not acceptable: the field and what is wrong with it.
+pub struct Invalid {
+    pub field: str
+    pub message: str
+}
+
+impl Show for Invalid {
+    fn show(self) -> str => "{self.field}: {self.message}"
+}
+
+impl IntoError for Invalid {}
+
+pub fn invalid(field: str, message: str) -> Invalid => Invalid { field: field, message: message }
+
+fn tag_char_ok(c: char) -> bool {
+    let n = str.ord(c)
+    let lower = n >= str.ord('a') && n <= str.ord('z')
+    let digit = n >= str.ord('0') && n <= str.ord('9')
+    return lower || digit || c == '-' || c == '_' || c == '.' || c == ':' || c == '+' || c == '#'
+}
+
+// One tag in its stored form: trimmed, lower case, and made of letters, digits and `-_.:+#`.
+pub fn clean_tag(raw: str) -> Result[str, Invalid] {
+    let tag = raw.trim().to_lower()
+    if tag.is_empty() {
+        return err(invalid("tags", "a tag cannot be empty"))
+    }
+    if tag.len() > MAX_TAG_BYTES {
+        return err(invalid("tags", "the tag `{tag}` is longer than {MAX_TAG_BYTES} bytes"))
+    }
+    for c in tag.chars() {
+        if !tag_char_ok(c) {
+            return err(invalid("tags", "the tag `{tag}` may only hold a-z, 0-9 and - _ . : + #"))
+        }
+    }
+    return ok(tag)
+}
+
+// A list of tags, cleaned, with repeats dropped and the first spelling's order kept.
+pub fn clean_tags(raw: List[str]) -> Result[List[str], Invalid] {
+    let seen = Set[str]()
+    let out: List[str] = []
+    for item in raw {
+        let tag = clean_tag(item)?
+        if !seen.contains(tag) {
+            seen.add(tag)
+            out.push(tag)
+        }
+    }
+    if out.len() > MAX_TAGS {
+        return err(invalid("tags", "at most {MAX_TAGS} tags are allowed"))
+    }
+    return ok(out)
+}
+
+// The address of a link: an http or https URL with a host, written back in its normal form
+// (the scheme and the host in lower case).
+pub fn clean_url(raw: str) -> Result[str, Invalid] {
+    let text = raw.trim()
+    if text.is_empty() {
+        return err(invalid("url", "a url is required"))
+    }
+    if text.len() > MAX_URL_BYTES {
+        return err(invalid("url", "the url is longer than {MAX_URL_BYTES} bytes"))
+    }
+    let parsed = url.parse(text) or {
+        return err(invalid("url", "this is not a valid url"))
+    }
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        return err(invalid("url", "only http and https urls are accepted"))
+    }
+    let host = parsed.host or ""
+    if host.is_empty() {
+        return err(invalid("url", "the url needs a host"))
+    }
+    if parsed.user.is_some() {
+        return err(invalid("url", "a url with a user name or password is not accepted"))
+    }
+    let written = url.format(parsed) or {
+        return err(invalid("url", "this is not a valid url"))
+    }
+    return ok(written)
+}
+
+pub fn clean_title(raw: str) -> Result[str, Invalid] {
+    let title = raw.trim()
+    if title.len() > MAX_TITLE_BYTES {
+        return err(invalid("title", "the title is longer than {MAX_TITLE_BYTES} bytes"))
+    }
+    return ok(title)
+}
+
+pub fn clean_note(raw: str) -> Result[str, Invalid] {
+    let note = raw.trim()
+    if note.len() > MAX_NOTE_BYTES {
+        return err(invalid("note", "the note is longer than {MAX_NOTE_BYTES} bytes"))
+    }
+    return ok(note)
+}
+
+// The title a link gets when the client gave none: the host of its url.
+pub fn default_title(address: str) -> str {
+    let parsed = url.parse(address) or {
+        return address
+    }
+    return parsed.host or address
+}
+
+// Checks a whole new link and gives it in its stored form.
+pub fn clean_new(input: NewLink) -> Result[NewLink, Invalid] {
+    let address = clean_url(input.url)?
+    let title = clean_title(input.title)?
+    let note = clean_note(input.note)?
+    let tags = clean_tags(input.tags)?
+    let shown = if title.is_empty() { default_title(address) } else { title }
+    return ok(NewLink { url: address, title: shown, note: note, tags: tags })
+}
+
+// Applies a patch to a link, giving the whole link that results (checked like a new one).
+pub fn apply_patch(old: Link, patch: LinkPatch) -> Result[NewLink, Invalid] {
+    let merged = NewLink {
+        url: patch.url or old.url,
+        title: patch.title or old.title,
+        note: patch.note or old.note,
+        tags: patch.tags or old.tags,
+    }
+    return clean_new(merged)
+}
+
+// The limit and offset of a list request, from the text of the query string.
+pub fn clean_paging(limit: str?, offset: str?, max_limit: int) -> Result[(int, int), Invalid] {
+    let mut lim = 20
+    let mut off = 0
+    if let some(text) = limit {
+        lim = str.parse_int(text) or {
+            return err(invalid("limit", "must be a whole number"))
+        }
+        if lim < 1 || lim > max_limit {
+            return err(invalid("limit", "must be between 1 and {max_limit}"))
+        }
+    }
+    if let some(text) = offset {
+        off = str.parse_int(text) or {
+            return err(invalid("offset", "must be a whole number"))
+        }
+        if off < 0 {
+            return err(invalid("offset", "cannot be negative"))
+        }
+    }
+    return ok((lim, off))
+}
+
+test "a url is normalised and checked" {
+    assert_eq(clean_url(" HTTPS://Example.COM/a%20b ") or "bad", "https://example.com/a%20b")
+    assert_eq(clean_url("https://example.com/x?y=1#z") or "bad", "https://example.com/x?y=1#z")
+    assert(clean_url("").is_err())
+    assert(clean_url("ftp://example.com/").is_err())
+    assert(clean_url("mailto:a@b.c").is_err())
+    assert(clean_url("not a url").is_err())
+    assert(clean_url("https://user:pw@example.com/").is_err())
+    assert(clean_url("https:///nohost").is_err())
+}
+
+test "tags are lower cased, trimmed and deduplicated" {
+    assert_eq(clean_tags([" Rust ", "rust", "web-dev", "C++"]) or [], ["rust", "web-dev", "c++"])
+    assert(clean_tags(["has space"]).is_err())
+    assert(clean_tags([""]).is_err())
+    assert(clean_tags([str.repeat("x", 33)]).is_err())
+    let many = (0..11).to_list().map(fn(n) => "t{n}")
+    assert(clean_tags(many).is_err())
+}
+
+test "the error names the field" {
+    let e = clean_url("nope").err().expect("an error")
+    assert_eq(e.field, "url")
+}
+
+test "a new link without a title gets its host" {
+    let got = clean_new(NewLink { url: "https://Docs.Example.org/guide" }) or {
+        panic("rejected")
+    }
+    assert_eq(got.title, "docs.example.org")
+    assert_eq(got.tags, [])
+}
+
+test "a patch changes only what it names" {
+    let old = Link {
+        id: 1,
+        url: "https://a.example/",
+        title: "A",
+        note: "n",
+        tags: ["x"],
+        created_at: "",
+        updated_at: "",
+    }
+    let got = apply_patch(old, LinkPatch { title: some("B"), tags: some(["y", "Z"]) }) or {
+        panic("rejected")
+    }
+    assert_eq(got.url, "https://a.example/")
+    assert_eq(got.title, "B")
+    assert_eq(got.note, "n")
+    assert_eq(got.tags, ["y", "z"])
+    assert(apply_patch(old, LinkPatch { url: some("nope") }).is_err())
+}
+
+test "paging limits" {
+    assert_eq(clean_paging(none, none, 100) or (0, 0), (20, 0))
+    assert_eq(clean_paging(some("5"), some("10"), 100) or (0, 0), (5, 10))
+    assert(clean_paging(some("0"), none, 100).is_err())
+    assert(clean_paging(some("101"), none, 100).is_err())
+    assert(clean_paging(some("x"), none, 100).is_err())
+    assert(clean_paging(none, some("-1"), 100).is_err())
+}

@@ -1,0 +1,125 @@
+// Turns pages and settings into the variables templates see.
+import datetime
+import site.config
+import site.content
+import site.template as tpl
+import site.util
+
+// What every template can read: `site.*`, the undated pages as `pages` (for a menu), the posts
+// as `posts`, and the tags as `tags`.
+pub class Site {
+    pub cfg: config.Config
+    pub posts: List[content.Page]
+    pub pages: List[content.Page]
+    pub tags: List[content.TagCount]
+}
+
+pub fn site_of(cfg: config.Config, all: List[content.Page]) -> Site {
+    let posts = all.filter(fn(p) => p.is_post())
+    content.sort_posts(posts)
+    let pages = all.filter(fn(p) => !p.is_post())
+    pages.sort_by_key(fn(p) => p.source)
+    return Site { cfg: cfg, posts: posts, pages: pages, tags: content.collect_tags(posts) }
+}
+
+fn item_of(site: Site, p: content.Page) -> tpl.Ctx {
+    let it = tpl.Ctx {}
+    it.set("title", p.title)
+    it.set("url", p.url)
+    it.set("full_url", site.cfg.base_url + p.url)
+    it.set("date", p.date)
+    it.set("summary", summary_of(site, p))
+    it.set("draft", if p.draft { "true" } else { "" })
+    it.set("layout", p.layout)
+    it.set("words", "{p.words()}")
+    it.set("reading_minutes", "{(p.words() + 199) / 200}")
+    for (k, v) in p.extra {
+        it.set(k, v)
+    }
+    it.set_list("tags", tag_items(p.tags))
+    return it
+}
+
+fn summary_of(site: Site, p: content.Page) -> str {
+    if p.summary != "" {
+        return p.summary
+    }
+    return p.excerpt(site.cfg.excerpt_chars)
+}
+
+fn tag_item(n: str) -> tpl.Ctx {
+    let c = tpl.scalar(n)
+    c.set("name", n)
+    c.set("slug", util.slugify(n))
+    c.set("url", "/tags/{util.slugify(n)}/")
+    return c
+}
+
+fn tag_items(names: List[str]) -> List[tpl.Ctx] => names.map(fn(n) => tag_item(n))
+
+fn items(site: Site, pages: List[content.Page]) -> List[tpl.Ctx] {
+    return pages.map(fn(p) => item_of(site, p))
+}
+
+// The variables shared by every output.
+pub fn base(site: Site) -> tpl.Ctx {
+    let c = tpl.Ctx {}
+    c.set("site.title", site.cfg.title)
+    c.set("site.base_url", site.cfg.base_url)
+    c.set("site.description", site.cfg.description)
+    c.set("site.author", site.cfg.author)
+    c.set("site.post_count", "{site.posts.len()}")
+    c.set_list("posts", items(site, site.posts))
+    c.set_list("pages", items(site, site.pages))
+    c.set_list("tags", site.tags.map(fn(t) => tag_ctx(t)))
+    return c
+}
+
+fn tag_ctx(t: content.TagCount) -> tpl.Ctx {
+    let c = tpl.Ctx {}
+    c.set("name", t.name)
+    c.set("slug", t.slug)
+    c.set("url", "/tags/{t.slug}/")
+    c.set("count", "{t.posts.len()}")
+    return c
+}
+
+// The variables of one page: `page.*` and `content`.
+pub fn for_page(site: Site, shared: tpl.Ctx, p: content.Page) -> tpl.Ctx {
+    let c = shared.child()
+    c.objs["page"] = item_of(site, p)
+    c.set("content", p.html)
+    c.set("page.title", p.title)
+    return c
+}
+
+pub fn for_index(shared: tpl.Ctx) -> tpl.Ctx {
+    let c = shared.child()
+    c.set("page.title", "Home")
+    c.set("page.url", "/")
+    return c
+}
+
+pub fn for_tag(site: Site, shared: tpl.Ctx, t: content.TagCount) -> tpl.Ctx {
+    let c = shared.child()
+    c.objs["tag"] = tag_ctx(t)
+    c.set("page.title", "Tagged {t.name}")
+    c.set("page.url", "/tags/{t.slug}/")
+    c.set_list("tag_posts", items(site, t.posts))
+    return c
+}
+
+pub fn for_tags(shared: tpl.Ctx) -> tpl.Ctx {
+    let c = shared.child()
+    c.set("page.title", "Tags")
+    c.set("page.url", "/tags/")
+    return c
+}
+
+// "2026-03-01" as "2026-03-01T00:00:00Z", for the feed.
+pub fn iso(date: str) -> str {
+    let dt = datetime.parse_iso(date + "T00:00:00Z") or {
+        return "1970-01-01T00:00:00Z"
+    }
+    return datetime.to_iso(dt)
+}

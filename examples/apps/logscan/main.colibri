@@ -1,0 +1,139 @@
+// logscan: a log analyser. See README.md, or run `logscan --help`.
+import args
+import cli.{GenOptions, Options, USAGE, VALUE_OPTIONS, parse_gen_options, parse_options}
+import follow.{FollowOptions, follow}
+import gen
+import io
+import log
+import os
+import output
+import report
+import scan.{ScanSpec, scan_sources}
+import stats.{Acc}
+import time
+
+fn spec_of(o: Options) -> ScanSpec {
+    return ScanSpec {
+        format: o.format,
+        filter: o.filter,
+        bucket_secs: o.bucket_secs,
+        keep_query: o.keep_query,
+    }
+}
+
+// Prints the reports of `acc` in the chosen format.
+fn show(acc: Acc, o: Options) -> Result[()] {
+    let sections = report.build_report(acc, o.reports, o.top)
+    let text = output.render(sections, o.output, o.pretty)?
+    io.write(text)
+    if !text.ends_with("\n") {
+        print("")
+    }
+    return ok(())
+}
+
+// Logs what a scan found that the user may want to know: unparsed lines first.
+fn note_problems(acc: Acc) {
+    if acc.unparsed > 0 {
+        log.warn_with(
+            "lines did not match any format and were skipped",
+            {"count": "{acc.unparsed}"},
+        )
+        for line in acc.bad_samples {
+            log.warn_with("unparsed line", {"line": line})
+        }
+    }
+    if acc.total == 0 && acc.unparsed == 0 && acc.filtered_out == 0 {
+        log.warn("no log lines found")
+    }
+}
+
+fn run_scan(o: Options) -> Result[()] {
+    let started = time.now()
+    let acc = scan_sources(o.files, spec_of(o), o.jobs)?
+    log.info_with(
+        "scanned",
+        {
+            "entries": "{acc.total}",
+            "filtered_out": "{acc.filtered_out}",
+            "unparsed": "{acc.unparsed}",
+            "jobs": "{o.jobs}",
+            "seconds": "{time.now() - started:.3}",
+        },
+    )
+    note_problems(acc)
+    return show(acc, o)
+}
+
+fn run_follow(o: Options) -> Result[()] {
+    if o.files.len() != 1 || o.files[0] == "-" {
+        return err(error("--follow needs exactly one file"))
+    }
+    let fo = FollowOptions {
+        from_start: o.from_start,
+        poll: o.poll,
+        duration: o.duration,
+        interval: if o.reports_given { o.interval } else { 0.0 },
+    }
+    let lines_only = !o.reports_given
+    let acc = follow(
+        o.files[0],
+        spec_of(o),
+        fo,
+        fn(line) {
+            if lines_only {
+                print(line)
+            }
+        },
+        fn(a) {
+            let _ = show(a, o)
+        },
+        fn(a) => false,
+    )?
+    if o.reports_given {
+        return show(acc, o)
+    }
+    note_problems(acc)
+    return ok(())
+}
+
+fn run_gen(g: GenOptions) -> Result[()] {
+    gen.write_sample(g.file, g.lines, g.format, g.seed, 1700000000.0)?
+    log.info_with("wrote sample log", {"file": g.file, "lines": "{g.lines}", "format": g.format})
+    return ok(())
+}
+
+fn usage_error(e: Error) -> ! {
+    io.eprintln("logscan: {e}")
+    io.eprintln("try `logscan --help`")
+    os.exit(2)
+}
+
+fn main() -> Result[()] {
+    if args.flag("help") || args.flag("h") {
+        print(USAGE)
+        return ok(())
+    }
+    // The program's own messages stay quiet unless asked for; COLIBRI_LOG still works.
+    if args.flag("verbose") || args.flag("v") {
+        log.set_level("debug")?
+    } else if args.flag("quiet") || args.flag("q") {
+        log.set_level("error")?
+    } else if os.env("COLIBRI_LOG").is_none() {
+        log.set_level("warn")?
+    }
+    let first = args.positional_with(VALUE_OPTIONS).first() or ""
+    if first == "gen" {
+        let g = parse_gen_options() or |e| {
+            usage_error(e)
+        }
+        return run_gen(g)
+    }
+    let o = parse_options() or |e| {
+        usage_error(e)
+    }
+    if o.follow {
+        return run_follow(o)
+    }
+    return run_scan(o)
+}

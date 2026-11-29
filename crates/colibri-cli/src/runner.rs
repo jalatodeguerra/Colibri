@@ -54,6 +54,19 @@ enum Command {
     WriteInterfaces { dir: PathBuf },
 }
 
+/// Whether the words before the first `--` name no FILE (see `cliargs::file_after_dashes`).
+fn no_file_before(argv: &[std::ffi::OsString]) -> bool {
+    matches!(
+        Cli::try_parse_from(argv),
+        Ok(Cli {
+            command: Command::Run {
+                args: RunArgs { file: None, .. },
+                ..
+            },
+        })
+    )
+}
+
 /// An executable made by `colibri build` is a program, not the tool: it runs what it holds and
 /// every argument is the program's.
 pub fn run_built(pack: crate::pack::Pack, file: std::fs::File) -> ExitCode {
@@ -113,6 +126,8 @@ pub fn runner_main(table: &'static [Binding]) -> ExitCode {
                 },
         } => {
             crate::set_build_cfg(build.cfg());
+            // As in `colibri`: `run -- build` passes `build` to the program.
+            let (file, args) = crate::cliargs::file_after_dashes(file, args, no_file_before);
             let file = file.unwrap_or_else(|| PathBuf::from("."));
             if watch {
                 match crate::depscmd::prepare(&file, deps) {

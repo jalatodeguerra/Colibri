@@ -1,0 +1,103 @@
+// `sitegen gen`: writes many posts with made-up text, to try the generator on a large site.
+// The text comes from a small linear congruential generator with a fixed seed, so two runs
+// write the same files.
+import datetime
+import fs
+import path
+import site.config
+
+const WORDS = [
+    "lorem", "colibri", "stream", "garden", "signal", "window", "pocket", "marble", "copper",
+    "forest", "river", "static", "layout", "render", "cache", "bridge", "lantern", "meadow",
+    "harbor", "ember", "quartz", "willow", "anchor", "ripple", "summit", "voyage", "canvas",
+    "thistle", "orchard", "beacon",
+]
+
+const TAGS = [
+    "notes", "rust", "web", "travel", "tools", "design", "food", "music", "books", "ideas", "build",
+    "misc",
+]
+
+class Rng {
+    state: int
+}
+
+impl Rng {
+    // Always below `n`.
+    fn below(self, n: int) -> int {
+        self.state = (self.state * 1103515245 + 12345) % 2147483648
+        return (self.state / 65536) % n
+    }
+
+    fn word(self) -> str => WORDS[self.below(WORDS.len())]
+
+    fn sentence(self) -> str {
+        let n = 6 + self.below(8)
+        let words = List[str]()
+        for _ in 0..n {
+            words.push(self.word())
+        }
+        let text = words.join(" ")
+        return text[0..1].to_upper() + text[1..text.len()] + "."
+    }
+}
+
+fn paragraph(rng: Rng) -> str {
+    let n = 2 + rng.below(4)
+    let out = List[str]()
+    for i in 0..n {
+        let s = rng.sentence()
+        if i == 1 {
+            out.push(
+                "This one has *emphasis*, **strong text**, `inline code` and a [link](https://example.org/{rng.word()}).",
+            )
+        }
+        out.push(s)
+    }
+    return out.join(" ")
+}
+
+fn post(rng: Rng, n: int) -> str {
+    let day = datetime.add(
+        datetime.new(2024, 1, 1, 0, 0, 0).expect("a date"),
+        float(n) * datetime.DAY,
+    )
+    let date = datetime.format(day, "%Y-%m-%d")
+    let tags = List[str]()
+    for _ in 0..(1 + rng.below(3)) {
+        let t = TAGS[rng.below(TAGS.len())]
+        if !tags.contains(t) {
+            tags.push(t)
+        }
+    }
+    let b = StrBuilder()
+    b.push(
+        "---\ntitle: Generated post {n}: {rng.word()} {rng.word()}\ndate: {date}\ntags: [{tags.join(", ")}]\n---\n",
+    )
+    b.push("# Heading {n}\n\n{paragraph(rng)}\n\n## A list\n\n")
+    for _ in 0..(2 + rng.below(4)) {
+        b.push("- {rng.sentence()}\n")
+    }
+    b.push(
+        "\n{paragraph(rng)}\n\n```\nfn {rng.word()}() {{\n    return {n}\n}}\n```\n\n> {rng.sentence()}\n\n{paragraph(rng)}\n",
+    )
+    return b.to_str()
+}
+
+// Writes `count` posts into `<content>/generated/`, replacing earlier ones, and returns the
+// folder.
+pub fn generate(src: str, count: int) -> Result[str] {
+    let cfg = config.load(src)?
+    let dir = path.join(path.join(src, cfg.content_dir), "generated")
+    if fs.exists(dir) {
+        fs.remove_tree(dir)?
+    }
+    fs.create_dir(dir)?
+    let rng = Rng { state: 42 }
+    for n in 1..=count {
+        fs.write(path.join(dir, "post-{str_pad(n)}.md"), post(rng, n))?
+    }
+    return ok(dir)
+}
+
+fn str_pad(n: int) -> str => "{n}".pad_left_with(4, '0')

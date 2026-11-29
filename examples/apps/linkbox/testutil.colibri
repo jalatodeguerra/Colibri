@@ -1,0 +1,11 @@
+// Helpers shared by the tests: a temporary folder that is removed afterwards.
+import fs
+
+// A new, empty folder under the system's temp folder; each test removes its folder with `cleanup`.
+pub fn temp_dir() -> str {
+    return fs.make_temp_dir("linkbox-test-").expect("the temp folder")
+}
+
+pub fn cleanup(dir: str) {
+    let _ = fs.remove_tree(dir)
+}

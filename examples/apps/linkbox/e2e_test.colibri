@@ -1,0 +1,216 @@
+// End to end: the real server on a port the system picks, a database file in a temp folder,
+// and the std http client as the user. The client runs as a coroutine next to the server and
+// ends by asking it to shut down, so `service.run` returns and the test can look at what is left.
+import api.{App}
+import config.{Config}
+import http
+import httpd
+import json
+import path
+import str
+import service
+import store
+import testutil
+
+const TOKEN = "e2e-token-1234"
+
+struct Note {
+    problems: List[str]
+    requests: int
+}
+
+fn check(note: Note, good: bool, what: str) {
+    if !good {
+        note.problems.push(what)
+    }
+}
+
+fn send(method: str, url: str, body: str, token: str) -> http.Response {
+    let headers = {"Content-Type": "application/json"}
+    if !token.is_empty() {
+        headers["X-API-Token"] = token
+    }
+    note_request()
+    return http.request(method, url, headers, body) or |e| {
+        panic("{method} {url} failed: {e}")
+    }
+}
+
+let mut sent = 0
+
+fn note_request() {
+    sent += 1
+}
+
+fn id_of(text: str) -> int {
+    let doc = json.parse(text) or {
+        return -1
+    }
+    let id = doc.get("id") or {
+        return -1
+    }
+    return id.as_int() or -1
+}
+
+fn total_of(text: str) -> int {
+    let doc = json.parse(text) or {
+        return -1
+    }
+    let total = doc.get("total") or {
+        return -1
+    }
+    return total.as_int() or -1
+}
+
+fn session(note: Note, base: str) {
+    let health = send("GET", "{base}/healthz", "", "")
+    check(note, health.status == 200, "health: {health.status}")
+
+    let anonymous = send("POST", "{base}/api/links", r#"{"url": "https://a.example/"}"#, "")
+    check(note, anonymous.status == 401, "anonymous create: {anonymous.status}")
+
+    let made = send(
+        "POST",
+        "{base}/api/links",
+        r#"{"url": "https://rust-lang.org/", "title": "Rust", "tags": ["lang", "systems"]}"#,
+        TOKEN,
+    )
+    check(note, made.status == 201, "create: {made.status} {made.body}")
+    check(
+        note,
+        made.headers.get("location") == some("/api/links/1"),
+        "location: {made.headers.get("location")}",
+    )
+    check(note, made.headers.get("content-type") == some("application/json"), "content type")
+    check(note, made.headers.get("server") == some("linkbox"), "server header")
+    let id = id_of(made.body)
+
+    let dup = send("POST", "{base}/api/links", r#"{"url": "https://RUST-LANG.org/"}"#, TOKEN)
+    check(note, dup.status == 409, "duplicate: {dup.status}")
+
+    for n in 0..5 {
+        let more = send(
+            "POST",
+            "{base}/api/links",
+            "{{\"url\": \"https://site{n}.example/p\", \"tags\": [\"bulk\"]}}",
+            TOKEN,
+        )
+        check(note, more.status == 201, "bulk {n}: {more.status}")
+    }
+
+    let one = send("GET", "{base}/api/links/{id}", "", "")
+    check(note, one.status == 200 && one.body.contains("\"Rust\""), "get: {one.status} {one.body}")
+
+    // Walk the pages by following `next` until it is null.
+    let mut target = "{base}/api/links?tag=bulk&limit=2"
+    let mut pages = 0
+    let mut seen = 0
+    while pages < 10 {
+        let page = send("GET", target, "", "")
+        check(note, page.status == 200, "page {pages}: {page.status}")
+        let doc = json.parse(page.body).expect("json page")
+        seen += doc.get("items").expect("items").len()
+        pages += 1
+        let next = doc.get("next").expect("next")
+        if next.is_null() {
+            break
+        }
+        target = base + next.as_str().expect("a path")
+    }
+    check(note, pages == 3 && seen == 5, "paging: {pages} pages, {seen} links")
+
+    let found = send("GET", "{base}/api/links?q=RUST", "", "")
+    check(note, total_of(found.body) == 1, "text search: {found.body}")
+    let tagged = send("GET", "{base}/api/links?tag=lang&tag=systems", "", "")
+    check(note, total_of(tagged.body) == 1, "tag search: {tagged.body}")
+
+    let put = send(
+        "PUT",
+        "{base}/api/links/{id}",
+        r#"{"url": "https://www.rust-lang.org/", "tags": ["lang"]}"#,
+        TOKEN,
+    )
+    check(note, put.status == 200 && put.body.contains("www.rust-lang.org"), "put: {put.status}")
+    let patch = send("PATCH", "{base}/api/links/{id}", r#"{"note": "the book is good"}"#, TOKEN)
+    check(
+        note,
+        patch.status == 200 && patch.body.contains("the book is good"),
+        "patch: {patch.status}",
+    )
+
+    let bad = send("POST", "{base}/api/links", "{{\"url\": ", TOKEN)
+    check(note, bad.status == 400, "truncated json: {bad.status}")
+    let invalid = send("POST", "{base}/api/links", r#"{"url": "javascript:alert(1)"}"#, TOKEN)
+    check(note, invalid.status == 422, "bad scheme: {invalid.status}")
+    let huge = send(
+        "POST",
+        "{base}/api/links",
+        "{{\"url\": \"https://big.example/\", \"note\": \"{str.repeat("x", 70000)}\"}}",
+        TOKEN,
+    )
+    check(note, huge.status == 413, "oversized body: {huge.status}")
+    let missing = send("GET", "{base}/api/links/4040", "", "")
+    check(
+        note,
+        missing.status == 404 && missing.body.contains("\"error\""),
+        "missing: {missing.status} {missing.body}",
+    )
+    let wrong = send("DELETE", "{base}/api/links", "", TOKEN)
+    check(note, wrong.status == 405, "wrong method: {wrong.status}")
+
+    let home = send("GET", "{base}/?tag=lang", "", "")
+    check(
+        note,
+        home.status == 200 && home.body.contains("www.rust-lang.org"),
+        "home page: {home.status}",
+    )
+    check(note, !home.body.contains("site0.example"), "the page filter hides other links")
+
+    let gone = send("DELETE", "{base}/api/links/{id}", "", TOKEN)
+    check(note, gone.status == 204, "delete: {gone.status}")
+    let again = send("GET", "{base}/api/links/{id}", "", "")
+    check(note, again.status == 404, "deleted link: {again.status}")
+
+    let stop = send("POST", "{base}/api/admin/shutdown", "", TOKEN)
+    check(note, stop.status == 202, "shutdown: {stop.status}")
+}
+
+// If the session hangs or a request panics, the server is still stopped, so that the test ends.
+fn guard(app: App, seconds: float) {
+    wait(seconds)
+    if let some(server) = app.server {
+        server.stop(0.1)
+    }
+}
+
+test "the service works end to end over real sockets, and stops gracefully" {
+    let dir = testutil.temp_dir()
+    defer testutil.cleanup(dir)
+    let file = path.join(dir, "e2e.db")
+    let cfg = Config { listen: "127.0.0.1:0", db: file, token: TOKEN, grace: 1.0 }
+    let note = Note { problems: [], requests: 0 }
+    let group = CoGroup()
+    let result = service.run(cfg, fn(app: App, addr: str) {
+        group.go(session(note, "http://{addr}"))
+        group.go(guard(app, 30.0))
+    })
+    group.cancel()
+    assert(result.is_ok(), "the server ended with {result}")
+    assert(note.problems.is_empty(), "problems: {note.problems}")
+    assert(sent >= 25, "the client should have made its requests, made {sent}")
+
+    // What the server wrote is in the file, and a second start finds the schema up to date.
+    let again = store.open(file, 1).expect("reopen")
+    assert_eq(again.count().expect("count"), 5)
+    assert_eq(again.get(1).expect("get"), none)
+}
+
+test "a second server cannot take the same address" {
+    let dir = testutil.temp_dir()
+    defer testutil.cleanup(dir)
+    let taken = httpd.listen("127.0.0.1:0").expect("first listener")
+    let cfg = Config { listen: taken.addr(), db: path.join(dir, "x.db"), token: TOKEN }
+    let result = service.run(cfg, fn(app: App, addr: str) {})
+    assert(result.is_err())
+    taken.stop(0.1)
+}

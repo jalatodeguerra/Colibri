@@ -1,0 +1,179 @@
+// gen: makes synthetic logs for trying the tool and for measuring it. The same seed always
+// gives the same lines, so a run can be repeated.
+import datetime
+import fs
+import gzip
+import parse
+import str
+
+const PATHS = [
+    "/",
+    "/index.html",
+    "/login",
+    "/logout",
+    "/api/users",
+    "/api/users/42",
+    "/api/items",
+    "/api/items?page=2",
+    "/api/orders",
+    "/api/orders/7",
+    "/static/app.js",
+    "/static/app.css",
+    "/search?q=colibri",
+    "/health",
+    "/admin",
+    "/img/logo.png",
+]
+const AGENTS = [
+    "curl/8.4.0",
+    "Mozilla/5.0 (X11; Linux x86_64)",
+    "Go-http-client/1.1",
+    "python-requests/2.31",
+]
+const METHODS = ["GET", "GET", "GET", "GET", "POST", "PUT", "DELETE"]
+const MESSAGES = [
+    "request handled",
+    "cache miss",
+    "db query slow",
+    "upstream timeout",
+    "token refreshed",
+]
+
+// A small deterministic generator (a 64-bit LCG): `next` gives a non-negative number.
+class Rng {
+    state: int
+}
+
+impl Rng {
+    fn next(self) -> int {
+        self.state = self.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        return (self.state >> 33) & 0x7fffffff
+    }
+
+    fn below(self, n: int) -> int {
+        return self.next() % n
+    }
+
+    fn pick(self, xs: List[str]) -> str {
+        return xs[self.below(xs.len())]
+    }
+}
+
+fn pick_status(r: Rng) -> int {
+    let x = r.below(1000)
+    if x < 800 {
+        return 200
+    }
+    if x < 850 {
+        return 304
+    }
+    if x < 880 {
+        return 301
+    }
+    if x < 940 {
+        return 404
+    }
+    if x < 960 {
+        return 403
+    }
+    if x < 985 {
+        return 500
+    }
+    return 503
+}
+
+// A latency in milliseconds: mostly small, with a long tail.
+fn pick_latency(r: Rng, status: int) -> float {
+    let base = 5.0 + float(r.below(400)) / 10.0
+    let tail = if r.below(100) < 3 { float(r.below(2000)) } else { 0.0 }
+    let slow = if status >= 500 { 150.0 } else { 0.0 }
+    return base + tail + slow
+}
+
+// `count` lines starting at `start` (Unix seconds), about a second apart. `format` is
+// "combined" or "json".
+fn generate(count: int, format: str, seed: int, start: float) -> str {
+    let r = Rng { state: seed }
+    let out = StrBuilder()
+    let mut t = start
+    let mut stamp_sec = -1
+    let mut clf = ""
+    let mut iso = ""
+    for _ in 0..count {
+        t += float(r.below(1800)) / 1000.0
+        let sec = int(t)
+        if sec != stamp_sec {
+            stamp_sec = sec
+            let dt = datetime.from_unix(float(sec))
+            clf = datetime.format(dt, "%d/%b/%Y:%H:%M:%S +0000")
+            iso = datetime.format(dt, "%Y-%m-%dT%H:%M:%SZ")
+        }
+        let ip = "10.{r.below(4)}.{r.below(8)}.{1 + r.below(60)}"
+        let path = r.pick(PATHS)
+        let method = r.pick(METHODS)
+        let status = pick_status(r)
+        let ms = pick_latency(r, status)
+        let bytes = 200 + r.below(9000)
+        if format == "json" {
+            let level = if status >= 500 {
+                "error"
+            } else if status >= 400 {
+                "warn"
+            } else {
+                "info"
+            }
+            let msg = r.pick(MESSAGES)
+            out.push(
+                "{{\"time\":\"{iso}\",\"level\":\"{level}\",\"msg\":\"{msg}\",\"ip\":\"{ip}\",",
+            )
+            out.push(
+                "\"method\":\"{method}\",\"path\":\"{path}\",\"status\":{status},\"bytes\":{bytes},",
+            )
+            out.push("\"latency_ms\":{ms:.1}}}\n")
+        } else {
+            let agent = r.pick(AGENTS)
+            let user = if r.below(10) == 0 { "alice" } else { "-" }
+            out.push(
+                "{ip} - {user} [{clf}] \"{method} {path} HTTP/1.1\" {status} {bytes} \"-\" \"{agent}\" {ms / 1000.0:.3}\n",
+            )
+        }
+    }
+    return out.to_str()
+}
+
+// Writes the lines to `path`, gzipped when the name ends in `.gz`.
+fn write_sample(path: str, count: int, format: str, seed: int, start: float) -> Result[()] {
+    let text = generate(count, format, seed, start)
+    if path.ends_with(".gz") {
+        return fs.write_bytes(path, gzip.compress(text.to_bytes()))
+    }
+    return fs.write(path, text)
+}
+
+test "the same seed gives the same lines" {
+    let a = generate(50, "combined", 7, 1700000000.0)
+    let b = generate(50, "combined", 7, 1700000000.0)
+    let c = generate(50, "combined", 8, 1700000000.0)
+    assert_eq(a, b)
+    assert(a != c)
+    assert_eq(str.lines(a).len(), 50)
+}
+
+test "generated lines parse back in both formats" {
+    for format in ["combined", "json"] {
+        let text = generate(200, format, 3, 1700000000.0)
+        let spec_parser = parse_all(text, format)
+        assert_eq(spec_parser, 200)
+    }
+}
+
+fn parse_all(text: str, format: str) -> int {
+    let p = parse.new_parser(format).expect("parser")
+    let mut n = 0
+    for line in str.lines(text) {
+        if parse.parse_line(p, line).is_some() {
+            n += 1
+        }
+    }
+    return n
+}

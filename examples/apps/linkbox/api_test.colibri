@@ -1,0 +1,351 @@
+// Tests of the handlers, through the whole middleware and router, without a socket:
+// `httpd.test_request` builds the request and the handler is called as a function.
+import api
+import api.{App}
+import config.{Config}
+import httpd
+import json
+import model
+import service
+import store
+
+const TOKEN = "test-token-123"
+
+fn make_app(base_url: str) -> App {
+    let db = store.open(":memory:", 1).expect("open")
+    let cfg = Config { token: TOKEN, base_url: base_url, max_limit: 50 }
+    let app = api.new_app(db, cfg)
+    app.clock = fn() => 1700000000
+    return app
+}
+
+struct Reply {
+    status: int
+    body: str
+    headers: httpd.Headers
+}
+
+fn text_of(body: httpd.Body) -> str {
+    return match body {
+        Empty        => ""
+        Text(t)      => t
+        Data(b)      => b.to_str_lossy()
+        Stream(_, _) => "<stream>"
+    }
+}
+
+fn call(app: App, method: str, target: str, body: str = "", token: str = TOKEN) -> Reply {
+    let headers = [("Content-Type", "application/json")]
+    if !token.is_empty() {
+        headers.push(("X-API-Token", token))
+    }
+    let request = httpd.test_request(method, target, headers, body.to_bytes())
+    let resp = service_handler(app)(request).expect("the middleware never fails")
+    return Reply { status: resp.status, body: text_of(resp.body), headers: resp.headers }
+}
+
+fn service_handler(app: App) -> httpd.Handler => service.handler(app)
+
+fn field(text: str, name: str) -> json.Value {
+    let doc = json.parse(text).expect("the body is JSON: {text}")
+    return doc.get(name).expect("the field `{name}` is in {text}")
+}
+
+fn add(app: App, address: str, tags: List[str] = []) -> int {
+    let body = json.encode(model.NewLink { url: address, tags: tags }).expect("json")
+    let reply = call(app, "POST", "/api/links", body)
+    assert_eq(reply.status, 201)
+    return field(reply.body, "id").as_int().expect("an id")
+}
+
+test "creating a link answers 201 with its location and the stored form" {
+    let app = make_app("https://box.example")
+    let reply = call(
+        app,
+        "POST",
+        "/api/links",
+        r#"{"url": "HTTPS://Example.com/x", "title": " Ex ", "tags": ["B", "a", "b"]}"#,
+    )
+    assert_eq(reply.status, 201)
+    assert_eq(reply.headers.get("Location"), some("https://box.example/api/links/1"))
+    assert_eq(field(reply.body, "url").as_str(), some("https://example.com/x"))
+    assert_eq(field(reply.body, "title").as_str(), some("Ex"))
+    assert_eq(field(reply.body, "tags").to_json().expect("json"), r#"["a","b"]"#)
+    assert_eq(field(reply.body, "created_at").as_str(), some("2023-11-14T22:13:20Z"))
+    assert(reply.headers.has("X-Request-Id"))
+}
+
+test "writes need the token" {
+    let app = make_app("")
+    let body = r#"{"url": "https://a.example/"}"#
+    assert_eq(call(app, "POST", "/api/links", body, token: "").status, 401)
+    assert_eq(call(app, "POST", "/api/links", body, token: "wrong-token").status, 403)
+    assert_eq(call(app, "PUT", "/api/links/1", body, token: "").status, 401)
+    assert_eq(call(app, "PATCH", "/api/links/1", body, token: "").status, 401)
+    assert_eq(call(app, "DELETE", "/api/links/1", token: "").status, 401)
+    assert_eq(call(app, "POST", "/api/admin/shutdown", token: "").status, 401)
+    assert_eq(app.store.count().expect("count"), 0)
+    // Reads are open.
+    assert_eq(call(app, "GET", "/api/links", token: "").status, 200)
+}
+
+test "a bearer token works too, and a wrong prefix does not" {
+    let app = make_app("")
+    let ok_request = httpd.test_request(
+        "POST",
+        "/api/links",
+        [("Content-Type", "application/json"), ("Authorization", "Bearer {TOKEN}")],
+        r#"{"url": "https://a.example/"}"#.to_bytes(),
+    )
+    assert_eq(service.handler(app)(ok_request).expect("handled").status, 201)
+    let bad_request = httpd.test_request(
+        "POST",
+        "/api/links",
+        [("Content-Type", "application/json"), ("Authorization", "Basic {TOKEN}")],
+        r#"{"url": "https://b.example/"}"#.to_bytes(),
+    )
+    assert_eq(service.handler(app)(bad_request).expect("handled").status, 401)
+}
+
+test "bad input is a 4xx that names the problem" {
+    let app = make_app("")
+    let cases = [
+        (r#"{"url": "ftp://a.example/"}"#, 422, "url"),
+        (r#"{"url": ""}"#, 422, "url"),
+        (r#"{"url": "https://a.example/", "tags": ["no good"]}"#, 422, "tags"),
+        ("{{\"url\": \"https://a.example/\", \"title\": \"{str_of_len(201)}\"}}", 422, "title"),
+        (r#"{"title": "no url"}"#, 400, ""),
+        (r#"{"url": 5}"#, 400, ""),
+        ("not json", 400, ""),
+        ("", 400, ""),
+    ]
+    for (body, status, wanted_field) in cases {
+        let reply = call(app, "POST", "/api/links", body)
+        assert(
+            reply.status == status,
+            "`{body}` gave {reply.status}, wanted {status}: {reply.body}",
+        )
+        let info = field(reply.body, "error")
+        assert_eq(field(info.to_json().expect("json"), "status").as_int(), some(status))
+        if !wanted_field.is_empty() {
+            assert_eq(field(info.to_json().expect("json"), "field").as_str(), some(wanted_field))
+        }
+    }
+    assert_eq(app.store.count().expect("count"), 0)
+}
+
+fn str_of_len(n: int) -> str {
+    let b = StrBuilder()
+    for _ in 0..n {
+        b.push("x")
+    }
+    return b.to_str()
+}
+
+test "the body must be JSON, and not too large" {
+    let app = make_app("")
+    let wrong_type = httpd.test_request(
+        "POST",
+        "/api/links",
+        [("Content-Type", "text/plain"), ("X-API-Token", TOKEN)],
+        "{{}}".to_bytes(),
+    )
+    assert_eq(service.handler(app)(wrong_type).expect("handled").status, 415)
+    let huge = "{{\"url\": \"https://a.example/\", \"note\": \"{str_of_len(70000)}\"}}"
+    let reply = call(app, "POST", "/api/links", huge)
+    assert_eq(reply.status, 413)
+}
+
+test "a url that is already saved is a 409" {
+    let app = make_app("")
+    add(app, "https://a.example/")
+    let reply = call(app, "POST", "/api/links", r#"{"url": "https://A.example/"}"#)
+    assert_eq(reply.status, 409)
+    assert(field(reply.body, "error").to_json().expect("json").contains("already saved"))
+    assert_eq(app.store.count().expect("count"), 1)
+}
+
+test "a link is read by id, and a missing or odd id is a 404" {
+    let app = make_app("")
+    let id = add(app, "https://a.example/", ["x"])
+    let reply = call(app, "GET", "/api/links/{id}")
+    assert_eq(reply.status, 200)
+    assert_eq(field(reply.body, "url").as_str(), some("https://a.example/"))
+    assert_eq(call(app, "GET", "/api/links/999").status, 404)
+    assert_eq(call(app, "GET", "/api/links/abc").status, 404)
+    assert_eq(call(app, "GET", "/api/links/1.5").status, 404)
+}
+
+test "the list pages through the links and says where the next page is" {
+    let app = make_app("https://box.example")
+    for n in 0..5 {
+        add(app, "https://site{n}.example/", ["all"])
+    }
+    let first = call(app, "GET", "/api/links?limit=2&tag=all")
+    assert_eq(first.status, 200)
+    assert_eq(field(first.body, "total").as_int(), some(5))
+    assert_eq(field(first.body, "items").len(), 2)
+    let next = field(first.body, "next").as_str().expect("a next link")
+    assert_eq(next, "https://box.example/api/links?tag=all&limit=2&offset=2")
+    let last = call(app, "GET", "/api/links?limit=2&offset=4&tag=all")
+    assert_eq(field(last.body, "items").len(), 1)
+    assert(field(last.body, "next").is_null())
+}
+
+test "the list filters by tag and by text" {
+    let app = make_app("")
+    add(app, "https://rust-lang.org/", ["lang", "systems"])
+    add(app, "https://go.dev/", ["lang"])
+    add(app, "https://sqlite.org/", ["db"])
+    assert_eq(field(call(app, "GET", "/api/links?tag=lang").body, "total").as_int(), some(2))
+    assert_eq(
+        field(call(app, "GET", "/api/links?tag=lang&tag=systems").body, "total").as_int(),
+        some(1),
+    )
+    assert_eq(field(call(app, "GET", "/api/links?tag=LANG").body, "total").as_int(), some(2))
+    assert_eq(field(call(app, "GET", "/api/links?q=sqlite").body, "total").as_int(), some(1))
+    assert_eq(field(call(app, "GET", "/api/links?q=%2Edev").body, "total").as_int(), some(1))
+    assert_eq(field(call(app, "GET", "/api/links?q=o+r").body, "total").as_int(), some(0))
+    assert_eq(field(call(app, "GET", "/api/links?q=go&tag=db").body, "total").as_int(), some(0))
+}
+
+test "paging values are checked" {
+    let app = make_app("")
+    for target in [
+        "/api/links?limit=0",
+        "/api/links?limit=51",
+        "/api/links?limit=x",
+        "/api/links?offset=-1",
+        "/api/links?tag=bad%20tag",
+    ] {
+        assert(call(app, "GET", target).status == 422, "{target} should be refused")
+    }
+    assert_eq(call(app, "GET", "/api/links?limit=50").status, 200)
+}
+
+test "PUT replaces the link, and PATCH changes only some fields" {
+    let app = make_app("")
+    let id = add(app, "https://a.example/", ["one"])
+    let put = call(
+        app,
+        "PUT",
+        "/api/links/{id}",
+        r#"{"url": "https://b.example/", "title": "B", "tags": ["two"]}"#,
+    )
+    assert_eq(put.status, 200)
+    assert_eq(field(put.body, "url").as_str(), some("https://b.example/"))
+    let patch = call(app, "PATCH", "/api/links/{id}", r#"{"note": "remember"}"#)
+    assert_eq(patch.status, 200)
+    assert_eq(field(patch.body, "note").as_str(), some("remember"))
+    assert_eq(field(patch.body, "title").as_str(), some("B"))
+    assert_eq(field(patch.body, "tags").to_json().expect("json"), r#"["two"]"#)
+    assert_eq(call(app, "PATCH", "/api/links/{id}", r#"{"url": "nope"}"#).status, 422)
+    assert_eq(call(app, "PATCH", "/api/links/{id}", r#"{"tags": []}"#).status, 200)
+    assert_eq(field(call(app, "GET", "/api/links/{id}").body, "tags").len(), 0)
+    assert_eq(call(app, "PUT", "/api/links/99", r#"{"url": "https://c.example/"}"#).status, 404)
+    assert_eq(call(app, "PATCH", "/api/links/99", r#"{"note": "x"}"#).status, 404)
+}
+
+test "changing a link to a taken url is a 409 and leaves it alone" {
+    let app = make_app("")
+    add(app, "https://a.example/")
+    let b = add(app, "https://b.example/", ["keep"])
+    assert_eq(
+        call(
+            app,
+            "PUT",
+            "/api/links/{b}",
+            r#"{"url": "https://a.example/", "tags": ["lost"]}"#,
+        ).status,
+        409,
+    )
+    assert_eq(call(app, "PATCH", "/api/links/{b}", r#"{"url": "https://a.example/"}"#).status, 409)
+    let still = call(app, "GET", "/api/links/{b}")
+    assert_eq(field(still.body, "url").as_str(), some("https://b.example/"))
+    assert_eq(field(still.body, "tags").to_json().expect("json"), r#"["keep"]"#)
+}
+
+test "delete answers 204 once and then 404" {
+    let app = make_app("")
+    let id = add(app, "https://a.example/", ["x"])
+    let first = call(app, "DELETE", "/api/links/{id}")
+    assert_eq(first.status, 204)
+    assert_eq(first.body, "")
+    assert_eq(call(app, "DELETE", "/api/links/{id}").status, 404)
+    assert_eq(call(app, "GET", "/api/links/{id}").status, 404)
+    assert_eq(call(app, "GET", "/api/tags").body, "[]")
+}
+
+test "tags are listed with their counts" {
+    let app = make_app("")
+    add(app, "https://a.example/", ["x", "y"])
+    add(app, "https://b.example/", ["x"])
+    let reply = call(app, "GET", "/api/tags")
+    assert_eq(reply.body, r#"[{"tag":"x","links":2},{"tag":"y","links":1}]"#)
+}
+
+test "unknown routes and wrong methods are JSON errors too" {
+    let app = make_app("")
+    let missing = call(app, "GET", "/nope")
+    assert_eq(missing.status, 404)
+    assert_eq(field(missing.body, "error").get("status").expect("status").as_int(), some(404))
+    let wrong = call(app, "PUT", "/api/links")
+    assert_eq(wrong.status, 405)
+    assert(wrong.headers.has("Allow"))
+}
+
+test "health says the database answers" {
+    let app = make_app("")
+    add(app, "https://a.example/")
+    let reply = call(app, "GET", "/healthz")
+    assert_eq(reply.body, r#"{"status":"ok","links":1,"schema":3}"#)
+}
+
+test "the page lists links and escapes what they hold" {
+    let app = make_app("")
+    let id = add(app, "https://a.example/?x=1&y=2", ["t"])
+    call(
+        app,
+        "PATCH",
+        "/api/links/{id}",
+        r#"{"title": "<script>alert('x')</script>", "note": "a & b"}"#,
+    )
+    let reply = call(app, "GET", "/")
+    assert_eq(reply.status, 200)
+    assert(reply.headers.get("Content-Type").expect("type").starts_with("text/html"))
+    assert(!reply.body.contains("<script>"))
+    assert(reply.body.contains("&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;"))
+    assert(reply.body.contains("a &amp; b"))
+    assert(reply.body.contains("href=\"https://a.example/?x=1&amp;y=2\""))
+    assert(reply.body.contains("href=\"/?tag=t\""))
+}
+
+test "the page keeps the search in its form and links to the next page" {
+    let app = make_app("")
+    for n in 0..3 {
+        add(app, "https://site{n}.example/", ["all"])
+    }
+    let reply = call(app, "GET", "/?q=site&limit=1&tag=all")
+    assert(reply.body.contains("value=\"site\""))
+    assert(reply.body.contains("name=\"tag\" value=\"all\""))
+    assert(reply.body.contains("href=\"/?tag=all&amp;q=site&amp;limit=1&amp;offset=1\">older</a>"))
+    assert(!reply.body.contains(">newer</a>"))
+    assert_eq(call(app, "GET", "/?limit=0").status, 422)
+}
+
+test "shutdown without a running server is refused politely" {
+    let app = make_app("")
+    assert_eq(call(app, "POST", "/api/admin/shutdown").status, 409)
+}
+
+test "a failure inside a handler is a 500 that does not leak its text" {
+    let app = make_app("")
+    app.store.close().expect("close")
+    let reply = call(app, "GET", "/api/links")
+    assert_eq(reply.status, 500)
+    assert(!reply.body.contains("sqlite"))
+    assert_eq(
+        field(reply.body, "error").get("message").expect("message").as_str(),
+        some("internal server error"),
+    )
+}

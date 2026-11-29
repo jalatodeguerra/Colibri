@@ -1,0 +1,193 @@
+// A load test for linkbox, run with `colibri run bench.colibri -- [--url http://host:port --token T]`.
+// With no `--url` it starts a server on a free port in this process (database in a temp folder);
+// with one it only plays the client, so that the server can be a process of its own.
+// Each phase prints its wall time, requests per second and the median and 99th percentile
+// latency in milliseconds.
+import api.{App}
+import args
+import config.{Config}
+import http
+import log
+import path
+import service
+import testutil
+import time
+
+fn percentile(sorted: List[float], p: float) -> float {
+    let i = int(float(sorted.len() - 1) * p)
+    return sorted[i]
+}
+
+fn report(name: str, count: int, wall: float, latencies: List[float]) {
+    let sorted = latencies.sorted()
+    let rate = float(count) / wall
+    let p50 = percentile(sorted, 0.5) * 1000.0
+    let p99 = percentile(sorted, 0.99) * 1000.0
+    print(
+        "{name.pad_right(34)} {"{count}".pad_left(5)} requests {wall:.3}s {rate:.0} req/s p50 {p50:.2}ms p99 {p99:.2}ms",
+    )
+}
+
+fn call(method: str, target: str, body: str, token: str, latencies: List[float]) -> http.Response {
+    let started = time.now()
+    let reply = http.request(
+        method,
+        target,
+        {"Content-Type": "application/json", "X-API-Token": token},
+        body,
+    ) or |e| {
+        panic("{method} {target}: {e}")
+    }
+    latencies.push(time.now() - started)
+    return reply
+}
+
+fn sequential(name: str, count: int, make: fn(int) -> (str, str, str), token: str) {
+    let latencies: List[float] = []
+    let started = time.now()
+    for i in 0..count {
+        let (method, target, body) = make(i)
+        let reply = call(method, target, body, token, latencies)
+        if reply.status >= 400 {
+            panic("{name}: request {i} got {reply.status}: {reply.body}")
+        }
+    }
+    report(name, count, time.now() - started, latencies)
+}
+
+fn worker(make: fn(int) -> (str, str, str), count: int, token: str, latencies: List[float]) {
+    for i in 0..count {
+        let (method, target, body) = make(i)
+        let reply = call(method, target, body, token, latencies)
+        if reply.status >= 400 {
+            panic("request {i} got {reply.status}: {reply.body}")
+        }
+    }
+}
+
+fn concurrent(
+    name: str,
+    workers: int,
+    each: int,
+    make: fn(int, int) -> (str, str, str),
+    token: str,
+) {
+    let latencies: List[float] = []
+    let group = CoGroup()
+    let started = time.now()
+    for w in 0..workers {
+        group.go(worker(fn(i) => make(w, i), each, token, latencies))
+    }
+    group.join_all()
+    report(name, workers * each, time.now() - started, latencies)
+}
+
+fn phases(base: str, token: str) {
+    // Seed 200 links with a few tags, so that the reads have something to find.
+    let seed: List[float] = []
+    for n in 0..200 {
+        let tags = "[\"t{n % 5}\", \"all\"]"
+        call(
+            "POST",
+            "{base}/api/links",
+            "{{\"url\": \"https://seed{n}.example/page\", \"title\": \"Seed {n}\", \"note\": \"bookmark number {n}\", \"tags\": {tags}}}",
+            token,
+            seed,
+        )
+    }
+    sequential(
+        "1000 x GET one link",
+        1000,
+        fn(i) => ("GET", "{base}/api/links/{1 + i % 200}", ""),
+        token,
+    )
+    sequential(
+        "1000 x GET list, 20 items",
+        1000,
+        fn(i) => ("GET", "{base}/api/links?tag=t{i % 5}&limit=20", ""),
+        token,
+    )
+    sequential(
+        "1000 x GET list, text search",
+        1000,
+        fn(i) => ("GET", "{base}/api/links?q=number+{i % 200}", ""),
+        token,
+    )
+    sequential("100 x GET html page", 100, fn(i) => ("GET", "{base}/?tag=all", ""), token)
+    sequential(
+        "1000 x POST create",
+        1000,
+        fn(i) => (
+            "POST",
+            "{base}/api/links",
+            "{{\"url\": \"https://bench{i}.example/\", \"tags\": [\"bench\"]}}",
+        ),
+        token,
+    )
+    sequential(
+        "1000 x PATCH",
+        1000,
+        fn(i) => ("PATCH", "{base}/api/links/{1 + i % 200}", "{{\"note\": \"patched {i}\"}}"),
+        token,
+    )
+    concurrent(
+        "20 clients x 50 GET list",
+        20,
+        50,
+        fn(w, i) => ("GET", "{base}/api/links?tag=t{(w + i) % 5}", ""),
+        token,
+    )
+    concurrent(
+        "20 clients x 50 mixed read/write",
+        20,
+        50,
+        fn(w, i) => if i % 5 == 0 {
+            ("POST", "{base}/api/links", "{{\"url\": \"https://mixed{w}-{i}.example/\"}}")
+        } else {
+            ("GET", "{base}/api/links/{1 + (w * 7 + i) % 200}", "")
+        },
+        token,
+    )
+}
+
+// Runs the phases against the server of this process, then stops it.
+fn drive(app: App, base: str, token: str) {
+    defer stop(app)
+    phases(base, token)
+}
+
+fn stop(app: App) {
+    if let some(server) = app.server {
+        server.stop(0.1)
+    }
+}
+
+fn guard(app: App, seconds: float) {
+    wait(seconds)
+    stop(app)
+}
+
+fn main() -> Result[()] {
+    http.set_timeout(30.0)
+    log.set_level("warn")?
+    let token = args.value("token") or "bench-token-1234"
+    if let some(url) = args.value("url") {
+        phases(url, token)
+        return ok(())
+    }
+    let dir = testutil.temp_dir()
+    defer testutil.cleanup(dir)
+    let cfg = Config {
+        listen: "127.0.0.1:0",
+        db: path.join(dir, "bench.db"),
+        token: token,
+        grace: 1.0,
+    }
+    let group = CoGroup()
+    let result = service.run(cfg, fn(app: App, addr: str) {
+        group.go(drive(app, "http://{addr}", token))
+        group.go(guard(app, 300.0))
+    })
+    group.cancel()
+    return result
+}

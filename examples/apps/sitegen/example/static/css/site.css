@@ -1,0 +1,6 @@
+body { font: 16px/1.6 system-ui, sans-serif; max-width: 42rem; margin: 0 auto; padding: 1rem; }
+header { display: flex; justify-content: space-between; border-bottom: 1px solid #ccc; }
+nav a { margin-left: 1rem; }
+nav a.here { font-weight: bold; }
+pre { background: #f4f4f4; padding: .75rem; overflow-x: auto; }
+.tag { font-size: .85em; background: #eef; padding: 0 .4em; border-radius: 3px; }

@@ -1,0 +1,7 @@
+{% layout "base" %}<h1>Latest posts</h1>
+<ul class="posts">
+{% for p in posts %}<li>
+<a href="{{ p.url }}">{{ p.title }}</a> <time>{{ p.date | date:"%b %-d, %Y" }}</time>
+<p>{{ p.summary }}</p>
+</li>
+{% end %}</ul>

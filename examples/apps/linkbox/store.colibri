@@ -1,0 +1,189 @@
+// The database layer: every SQL statement of linkbox lives here. A `Store` wraps one SQLite
+// connection; the handlers above it only see links, pages and tag counts.
+import datetime
+import migrations
+import model.{Link, NewLink, Page, Query}
+import sqlite
+
+pub struct TagCount {
+    pub tag: str
+    pub links: int
+}
+
+pub class Store {
+    db: sqlite.Database
+}
+
+// Opens (and creates) the database file, or an in-memory one for the path ":memory:", and
+// brings its schema up to date.
+pub fn open(path: str, now: int) -> Result[Store] {
+    let db = if path == ":memory:" { sqlite.open_memory()? } else { sqlite.open(path)? }
+    if path != ":memory:" {
+        db.exec_batch(
+            "pragma journal_mode = wal; pragma synchronous = normal; pragma busy_timeout = 5000",
+        )?
+    }
+    migrations.migrate(db, now)?
+    return ok(Store { db: db })
+}
+
+fn stamp(seconds: int) -> str => datetime.to_iso(datetime.from_unix(float(seconds)))
+
+fn to_link(row: sqlite.Row) -> Result[Link] {
+    let joined = row.get_opt_str("tags")? or ""
+    let tags = if joined.is_empty() { [] } else { joined.split(",").sorted() }
+    return ok(
+        Link {
+            id: row.get_int("id")?,
+            url: row.get_str("url")?,
+            title: row.get_str("title")?,
+            note: row.get_str("note")?,
+            tags: tags,
+            created_at: stamp(row.get_int("created_at")?),
+            updated_at: stamp(row.get_int("updated_at")?),
+        },
+    )
+}
+
+const LINK_COLUMNS = """
+l.id, l.url, l.title, l.note, l.created_at, l.updated_at,
+(select group_concat(t.name, ',') from link_tags lt join tags t on t.id = lt.tag_id
+  where lt.link_id = l.id) as tags
+"""
+
+fn fetch(db: sqlite.Database, id: int) -> Result[Link?] {
+    let row = db.query_one("select {LINK_COLUMNS} from links l where l.id = ?", [.Int(id)])? or {
+        return ok(none)
+    }
+    return ok(some(to_link(row)?))
+}
+
+// Replaces the tags of a link with exactly these ones.
+fn set_tags(db: sqlite.Database, id: int, tags: List[str]) -> Result[(), sqlite.DbError] {
+    db.execute("delete from link_tags where link_id = ?", [.Int(id)])?
+    for tag in tags {
+        db.execute("insert or ignore into tags (name) values (?)", [.Str(tag)])?
+        db.execute(
+            "insert into link_tags (link_id, tag_id) select ?, id from tags where name = ?",
+            [.Int(id), .Str(tag)],
+        )?
+    }
+    // A tag nobody uses any more is dropped, so the tag list stays honest.
+    db.execute("delete from tags where id not in (select tag_id from link_tags)")?
+    return ok(())
+}
+
+impl Store {
+    pub fn close(self) -> Result[()] {
+        self.db.close()?
+        return ok(())
+    }
+
+    // Adds a link and its tags in one transaction. A url that is already stored is a
+    // `sqlite.DbError` for which `is_constraint()` is true.
+    pub fn create(self, input: NewLink, now: int) -> Result[Link] {
+        let id = self.db.transaction(fn(tx) -> Result[int, sqlite.DbError] {
+            tx.execute(
+                "insert into links (url, title, note, created_at, updated_at) values (?, ?, ?, ?, ?)",
+                [.Str(input.url), .Str(input.title), .Str(input.note), .Int(now), .Int(now)],
+            )?
+            let id = tx.last_insert_id()?
+            set_tags(tx, id, input.tags)?
+            return ok(id)
+        })?
+        return ok(self.get(id)?.expect("the link was just stored"))
+    }
+
+    pub fn get(self, id: int) -> Result[Link?] => fetch(self.db, id)
+
+    // Replaces a link; `none` when there is no such link.
+    pub fn replace(self, id: int, input: NewLink, now: int) -> Result[Link?] {
+        let found = self.db.transaction(fn(tx) -> Result[bool, sqlite.DbError] {
+            let changed = tx.execute(
+                "update links set url = ?, title = ?, note = ?, updated_at = ? where id = ?",
+                [.Str(input.url), .Str(input.title), .Str(input.note), .Int(now), .Int(id)],
+            )?
+            if changed == 0 {
+                return ok(false)
+            }
+            set_tags(tx, id, input.tags)?
+            return ok(true)
+        })?
+        if !found {
+            return ok(none)
+        }
+        return self.get(id)
+    }
+
+    pub fn delete(self, id: int) -> Result[bool] {
+        let found = self.db.transaction(fn(tx) -> Result[bool, sqlite.DbError] {
+            let changed = tx.execute("delete from links where id = ?", [.Int(id)])?
+            if changed > 0 {
+                set_tags(tx, id, [])?
+            }
+            return ok(changed > 0)
+        })?
+        return ok(found)
+    }
+
+    // One page of links, newest first, that match every tag and the text of the query.
+    pub fn list(self, q: Query) -> Result[Page] {
+        let clauses: List[str] = []
+        let params: List[sqlite.Value] = []
+        for tag in q.tags {
+            clauses.push(
+                "exists (select 1 from link_tags lt join tags t on t.id = lt.tag_id where lt.link_id = l.id and t.name = ?)",
+            )
+            params.push(.Str(tag))
+        }
+        if !q.text.is_empty() {
+            let pattern = "%{like_escape(q.text)}%"
+            clauses.push(
+                "(l.title like ? escape '\\' or l.url like ? escape '\\' or l.note like ? escape '\\')",
+            )
+            for _ in 0..3 {
+                params.push(.Str(pattern))
+            }
+        }
+        let filter = if clauses.is_empty() { "" } else { " where " + clauses.join(" and ") }
+        let counted = self.db.query_one("select count(*) as n from links l{filter}", params)?
+        let total = counted.expect("a count row").get_int("n")?
+        let paged = params.clone()
+        paged.push(.Int(q.limit))
+        paged.push(.Int(q.offset))
+        let rows = self.db.query(
+            "select {LINK_COLUMNS} from links l{filter} order by l.created_at desc, l.id desc limit ? offset ?",
+            paged,
+        )?
+        let items = rows.map(fn(r) => to_link(r).expect("a link row"))
+        return ok(Page { items: items, total: total, limit: q.limit, offset: q.offset })
+    }
+
+    // Every tag with the number of links that carry it, most used first.
+    pub fn tag_counts(self) -> Result[List[TagCount]] {
+        let rows = self.db.query(
+            "select t.name as name, count(*) as n from tags t join link_tags lt on lt.tag_id = t.id group by t.id order by n desc, t.name",
+        )?
+        let out: List[TagCount] = []
+        for row in rows {
+            out.push(TagCount { tag: row.get_str("name")?, links: row.get_int("n")? })
+        }
+        return ok(out)
+    }
+
+    pub fn count(self) -> Result[int] {
+        let row = self.db.query_one("select count(*) as n from links")?
+        return ok(row.expect("a count row").get_int("n")?)
+    }
+
+    // A cheap round trip to the database, for the health check.
+    pub fn ping(self) -> Result[()] {
+        self.db.query_one("select 1 as ok")?
+        return ok(())
+    }
+}
+
+// The text with `%`, `_` and the escape character made literal for a `like` pattern.
+pub fn like_escape(text: str) -> str {
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+}

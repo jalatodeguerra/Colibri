@@ -1,0 +1,149 @@
+// Wiring: the routes, the middleware that logs every request and turns errors into JSON, and
+// `run`, which opens the database, listens and serves until the server is stopped.
+import api
+import api.{App}
+import config.{Config}
+import httpd
+import json
+import log
+import model.{Invalid}
+import store
+import time
+
+pub struct ErrorInfo {
+    pub status: int
+    pub message: str
+    pub field: str? = none
+}
+
+pub struct ErrorBody {
+    pub error: ErrorInfo
+}
+
+fn json_error(status: int, message: str, field: str?) -> httpd.Response {
+    let body = ErrorBody { error: ErrorInfo { status: status, message: message, field: field } }
+    let text = json.encode(body) or {
+        return httpd.text(500, "internal error")
+    }
+    let reply = httpd.bytes(status, text.to_bytes(), "application/json")
+    return reply
+}
+
+// What an error of a handler looks like to the client. Only errors that were made to be shown
+// (a `Failure`, an `Invalid`) show their text; any other is a 500 with a fixed message.
+fn error_response(e: Error) -> httpd.Response {
+    if let some(f) = e.as[httpd.Failure]() {
+        return json_error(f.status, f.message, none)
+    }
+    if let some(bad) = e.as[Invalid]() {
+        return json_error(422, bad.message, some(bad.field))
+    }
+    return json_error(500, "internal server error", none)
+}
+
+// The router answers a few failures itself (400 for a bad path, 501 for an unknown method) with
+// plain text; a client of a JSON API should get the same shape of error for every failure, so
+// those are rewritten. (404 and 405 have handlers of their own, see `router`.)
+fn as_json_error(reply: httpd.Response) -> httpd.Response {
+    let kind = (reply.headers.get("Content-Type") or "").to_lower()
+    if reply.status < 400 || kind.starts_with("application/json") {
+        return reply
+    }
+    let message = match reply.body {
+        Text(t) => t.trim()
+        _       => ""
+    }
+    let fixed = json_error(reply.status, if message.is_empty() { "error" } else { message }, none)
+    if let some(allow) = reply.headers.get("Allow") {
+        fixed.headers.set("Allow", allow)
+    }
+    return fixed
+}
+
+// Wraps a handler: numbers the request, times it, converts errors to JSON answers and logs one
+// line for each request, with its method, path, status, duration and the client.
+pub fn middleware(app: App, inner: httpd.Handler) -> httpd.Handler {
+    return fn(r) -> Result[httpd.Response] {
+        app.requests += 1
+        let id = "{app.requests}"
+        let started = time.monotonic()
+        let mut failure: Error? = none
+        let first = match inner(r) {
+            ok(resp) => resp
+            err(e) => {
+                failure = some(e)
+                error_response(e)
+            }
+        }
+        let reply = as_json_error(first)
+        reply.headers.set("X-Request-Id", id)
+        reply.headers.set("X-Content-Type-Options", "nosniff")
+        let micros = (time.monotonic() - started) / 1000
+        let fields = {
+            "id": id,
+            "method": r.method,
+            "path": r.path,
+            "status": "{reply.status}",
+            "us": "{micros}",
+            "remote": r.remote_addr,
+        }
+        if reply.status >= 500 {
+            fields["error"] = "{failure.map(fn(e) => "{e}") or "unknown"}"
+            log.error_with("request failed", fields)
+        } else if reply.status >= 400 {
+            log.warn_with("request refused", fields)
+        } else {
+            log.info_with("request", fields)
+        }
+        return ok(reply)
+    }
+}
+
+pub fn router(app: App) -> httpd.Router {
+    let router = httpd.Router()
+    router.get("/", fn(r) => api.home(app, r))
+    router.get("/healthz", fn(r) => api.health(app, r))
+    router.get("/api/links", fn(r) => api.list_links(app, r))
+    router.post("/api/links", fn(r) => api.create_link(app, r))
+    router.get("/api/links/:id", fn(r) => api.get_link(app, r))
+    router.put("/api/links/:id", fn(r) => api.replace_link(app, r))
+    router.patch("/api/links/:id", fn(r) => api.patch_link(app, r))
+    router.delete("/api/links/:id", fn(r) => api.delete_link(app, r))
+    router.get("/api/tags", fn(r) => api.list_tags(app, r))
+    router.post("/api/admin/shutdown", fn(r) => api.shutdown(app, r))
+    router.not_found(fn(r) => ok(json_error(404, "no such route", none)))
+    router.method_not_allowed(
+        fn(r, allowed) => ok(json_error(405, "method {r.method} is not allowed here", none)),
+    )
+    return router
+}
+
+pub fn handler(app: App) -> httpd.Handler => middleware(app, router(app).handler())
+
+pub fn server_options() -> httpd.Options {
+    return httpd.Options {
+        max_body_bytes: 65536,
+        handler_timeout: 30.0,
+        header_timeout: 10.0,
+        idle_timeout: 30.0,
+        server_name: "linkbox",
+    }
+}
+
+// Opens the database, starts listening, and serves until `stop`. `on_listen` is told the address
+// (the system picks the port for ":0"), which is how a test finds the server.
+pub fn run(cfg: Config, on_listen: fn(App, str)) -> Result[()] {
+    let db = store.open(cfg.db, int(time.unix()))?
+    let app = api.new_app(db, cfg)
+    let server = httpd.listen(cfg.listen, server_options()) or |e| {
+        db.close()?
+        return err(e)
+    }
+    app.server = some(server)
+    log.info_with("listening", {"addr": server.addr(), "db": cfg.db})
+    on_listen(app, server.addr())
+    let result = server.serve(handler(app))
+    log.info("stopped")
+    db.close()?
+    return result
+}

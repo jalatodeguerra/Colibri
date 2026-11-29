@@ -307,7 +307,7 @@ fn main() -> ExitCode {
                 },
             runner,
         } => {
-            let (file, args) = file_after_dashes(file, args);
+            let (file, args) = colibri_lang::cliargs::file_after_dashes(file, args, no_file_before);
             let file = file.unwrap_or_else(|| PathBuf::from("."));
             // Before a runner is built for it: a library has no program to run.
             if let Err(code) = colibri_lang::buildcmd::refuse_library(&file, "run") {
@@ -398,35 +398,17 @@ fn main() -> ExitCode {
     })
 }
 
-/// `colibri run -- build` has no FILE: the words after `--` are the program's arguments, and
-/// the first of them must not be read as the file. clap fills `file` with it, so when the
-/// command line has `--` before that word, it goes back to the arguments.
-fn file_after_dashes(
-    file: Option<PathBuf>,
-    mut args: Vec<String>,
-) -> (Option<PathBuf>, Vec<String>) {
-    let Some(first) = file else {
-        return (None, args);
-    };
-    // The words before the first `--` alone say whether a FILE came before it (a value of an
-    // option, such as `--feature x`, is not one).
-    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let after = argv.iter().position(|a| a == "--").is_some_and(|d| {
-        matches!(
-            Cli::try_parse_from(&argv[..d]),
-            Ok(Cli {
-                command: Command::Run {
-                    args: RunArgs { file: None, .. },
-                    ..
-                },
+/// Whether the words before the first `--` name no FILE (a value of an option, such as
+/// `--feature x`, is not one); see [`colibri_lang::cliargs::file_after_dashes`].
+fn no_file_before(argv: &[std::ffi::OsString]) -> bool {
+    matches!(
+        Cli::try_parse_from(argv),
+        Ok(Cli {
+            command: Command::Run {
+                args: RunArgs { file: None, .. },
                 ..
-            })
-        )
-    });
-    if after {
-        args.insert(0, first.to_string_lossy().into_owned());
-        (None, args)
-    } else {
-        (Some(first), args)
-    }
+            },
+            ..
+        })
+    )
 }

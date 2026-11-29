@@ -1,0 +1,92 @@
+// model: the one record every log format is turned into, and the level rules.
+
+struct Entry {
+    time: float
+    ip: str
+    method: str
+    path: str
+    status: int
+    bytes: int
+    latency_ms: float?
+    level: str
+    message: str
+}
+
+fn blank_entry() -> Entry {
+    return Entry {
+        time: 0.0,
+        ip: "",
+        method: "",
+        path: "",
+        status: 0,
+        bytes: 0,
+        latency_ms: none,
+        level: "info",
+        message: "",
+    }
+}
+
+// Levels in order of severity. A name that is not one of them ranks as `info`.
+fn level_rank(level: str) -> int {
+    return match level {
+        "debug" => 0
+        "info"  => 1
+        "warn"  => 2
+        "error" => 3
+        "fatal" => 4
+        _       => 1
+    }
+}
+
+// The names that other tools use for the same level, folded onto the five above.
+fn normalize_level(raw: str) -> str {
+    let l = raw.trim().to_lower()
+    return match l {
+        "trace" | "debug" | "dbg" | "verbose"                       => "debug"
+        "info" | "notice" | "information"                           => "info"
+        "warn" | "warning"                                          => "warn"
+        "err" | "error" | "severe"                                  => "error"
+        "fatal" | "crit" | "critical" | "emerg" | "alert" | "panic" => "fatal"
+        _                                                           => "info"
+    }
+}
+
+fn is_level_name(name: str) -> bool {
+    return ["debug", "info", "warn", "error", "fatal"].contains(name)
+}
+
+// An access log has no level of its own: the status gives one.
+fn level_for_status(status: int) -> str {
+    if status >= 500 {
+        return "error"
+    }
+    if status >= 400 {
+        return "warn"
+    }
+    return "info"
+}
+
+// What counts toward the error rate: a 5xx answer, or an `error` or worse level.
+fn is_error(e: Entry) -> bool {
+    if e.status > 0 {
+        return e.status >= 500
+    }
+    return level_rank(e.level) >= 3
+}
+
+test "level names fold onto the five levels" {
+    assert_eq(normalize_level("WARNING"), "warn")
+    assert_eq(normalize_level("Critical"), "fatal")
+    assert_eq(normalize_level("trace"), "debug")
+    assert_eq(normalize_level("whatever"), "info")
+}
+
+test "error rule uses the status when there is one" {
+    let mut e = blank_entry()
+    e.level = "error"
+    assert(is_error(e))
+    e.status = 200
+    assert(!is_error(e))
+    e.status = 503
+    assert(is_error(e))
+}

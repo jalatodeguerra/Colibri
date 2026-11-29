@@ -1290,6 +1290,11 @@ in v1.
 - [`examples/web`](examples/web/main.colibri): a program built with `colibri build --web` into a
   folder for a static web server; the page shows what it prints (coroutines, JSON, assets and
   the clock in a browser).
+- [`examples/apps`](examples/apps): three larger programs, each with a README and tests that CI
+  runs: `sitegen` (a static site generator with a live-reload preview), `logscan` (a log analyser
+  that scans on worker threads) and `linkbox` (a bookmark service on `httpd` and SQLite).
+- [`packages`](packages): optional packages, such as [`packages/sqlite`](packages/sqlite), which
+  `linkbox` depends on.
 - [`benchmarks`](benchmarks/README.md): eight small programs in Colibri and Python, with the
   current timings.
 

@@ -1,0 +1,14 @@
+[
+  {"url": "https://www.rust-lang.org/", "title": "Rust", "note": "A language empowering everyone.", "tags": ["lang", "systems"]},
+  {"url": "https://go.dev/", "title": "Go", "note": "Build fast, reliable software.", "tags": ["lang"]},
+  {"url": "https://www.sqlite.org/", "title": "SQLite", "note": "The most used database in the world.", "tags": ["db", "systems"]},
+  {"url": "https://www.postgresql.org/docs/", "title": "PostgreSQL documentation", "tags": ["db", "docs"]},
+  {"url": "https://developer.mozilla.org/en-US/docs/Web/HTTP", "title": "HTTP on MDN", "note": "Status codes, headers and caching.", "tags": ["web", "docs"]},
+  {"url": "https://datatracker.ietf.org/doc/html/rfc3986", "title": "RFC 3986: URI syntax", "tags": ["web", "docs", "standards"]},
+  {"url": "https://datatracker.ietf.org/doc/html/rfc9110", "title": "RFC 9110: HTTP semantics", "tags": ["web", "standards"]},
+  {"url": "https://jvns.ca/", "title": "Julia Evans", "note": "Zines and posts about how computers work.", "tags": ["blog", "systems"]},
+  {"url": "https://www.recurse.com/", "title": "Recurse Center", "tags": ["community"]},
+  {"url": "https://lobste.rs/", "title": "Lobsters", "note": "Computing-focused link aggregator.", "tags": ["community", "news"]},
+  {"url": "https://news.ycombinator.com/", "title": "Hacker News", "tags": ["community", "news"]},
+  {"url": "https://example.com/a%20page?with=query&and=more#frag", "tags": []}
+]
