@@ -1,0 +1,2 @@
+fn f(ok: int) {}  // error: expected a parameter name, found keyword `ok` // help: `ok` is reserved (`ok`, `err` and `some` are keywords of `Option` and `Result`) and cannot be used as a name
+fn main() {}

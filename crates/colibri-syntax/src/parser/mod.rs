@@ -353,9 +353,14 @@ impl<'a> Parser<'a> {
             ref kind if is_keyword(kind) => {
                 let word = kind.fixed_text().unwrap_or_default();
                 let message = format!("expected {what}, found keyword `{word}`");
-                let diag = Diagnostic::error(message, self.found_span()).with_hint(format!(
-                    "`{word}` is a reserved word and cannot be used as a name"
-                ));
+                let hint = if matches!(word, "ok" | "err" | "some") {
+                    format!(
+                        "`{word}` is reserved (`ok`, `err` and `some` are keywords of `Option` and `Result`) and cannot be used as a name"
+                    )
+                } else {
+                    format!("`{word}` is a reserved word and cannot be used as a name")
+                };
+                let diag = Diagnostic::error(message, self.found_span()).with_hint(hint);
                 self.fail(diag)
             }
             _ => self.unexpected(what),

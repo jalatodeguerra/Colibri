@@ -1,4 +1,4 @@
 fn main() {
-    let ok = 1  // error: `ok` is a reserved name (`ok`, `err`, `some` and `none` are reserved) and cannot be used as a name // help: `ok` belongs to `Result`, where it is written `ok(value)`; pick another name, such as `ok_value`
+    let ok = 1  // error: `ok` is reserved (`ok`, `err` and `some` are keywords of `Option` and `Result`) and cannot be used as a name // help: `ok` belongs to `Result`, where it is written `ok(value)`; pick another name, such as `ok_value`
     print(ok)
 }

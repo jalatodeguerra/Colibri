@@ -78,7 +78,7 @@ What a request got back, with the body as it arrived.
 fn get(url: str) -> Result[Response]
 ```
 
-Gets the URL. Redirects are followed, up to 10. The proxy settings of the process (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`) are used; a request to `localhost`, `127.0.0.1` or `::1` never goes through a proxy. Waits without blocking other coroutines.
+Gets the URL. Redirects are followed, up to 10. The proxy settings of the process (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`) are used; a request to `localhost`, `127.0.0.1` or `::1` never goes through a proxy, and the proxy is chosen again for each redirect, so a redirect from such a request to another host goes through it. Waits without blocking other coroutines.
 
 Needs the `net` capability.
 

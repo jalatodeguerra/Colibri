@@ -99,7 +99,7 @@ impl Parser<'_> {
             let text = word.fixed_text().unwrap_or_default();
             let diag = Diagnostic::error(
                 format!(
-                    "`{text}` is a reserved name (`ok`, `err`, `some` and `none` are reserved) and cannot be used as a name"
+                    "`{text}` is reserved (`ok`, `err` and `some` are keywords of `Option` and `Result`) and cannot be used as a name"
                 ),
                 word_span,
             )

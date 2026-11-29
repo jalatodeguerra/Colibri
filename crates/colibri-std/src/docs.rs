@@ -172,7 +172,10 @@ const FS: Table = &[
         "append_bytes",
         "Adds `data` at the end of the file, which is created when it is missing.",
     ),
-    ("exists", "Whether anything is at the path."),
+    (
+        "exists",
+        "Whether anything is at the path. A symbolic link is followed, so a link to nothing is `false`.",
+    ),
     ("is_file", "Whether the path is a file."),
     ("is_dir", "Whether the path is a folder."),
     (
@@ -250,7 +253,7 @@ const PATH: Table = &[
     ),
     (
         "parent",
-        "The path without its last part, or `none` for a path that has no parent.",
+        "The path without its last part, or `none` for a path that has no parent (`parent(\"a\")` is the empty text).",
     ),
     ("is_absolute", "Whether the path starts at a root."),
     (
@@ -488,7 +491,7 @@ const STR: Table = &[
     ),
     (
         "parse_float",
-        "Reads a number with an optional fraction and exponent (`1.5`, `-2e3`). Spaces around it are not allowed.",
+        "Reads a number with an optional fraction and exponent (`1.5`, `-2e3`, `.5`, `5.`), or `nan` or `inf`. Spaces around it are not allowed.",
     ),
     (
         "parse_bool",
@@ -723,7 +726,7 @@ const HTTP: Table = &[
     ("BytesResponse.body", "The body, byte for byte."),
     (
         "get",
-        "Gets the URL. Redirects are followed, up to 10. The proxy settings of the process (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`) are used; a request to `localhost`, `127.0.0.1` or `::1` never goes through a proxy. Waits without blocking other coroutines.",
+        "Gets the URL. Redirects are followed, up to 10. The proxy settings of the process (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`) are used; a request to `localhost`, `127.0.0.1` or `::1` never goes through a proxy, and the proxy is chosen again for each redirect, so a redirect from such a request to another host goes through it. Waits without blocking other coroutines.",
     ),
     ("post", "Posts `body` to the URL."),
     (
@@ -1061,7 +1064,7 @@ const DATETIME: Table = &[
     ),
     (
         "with_offset",
-        "The same moment written with an offset of `seconds` east of UTC; at most one day either way.",
+        "The same moment written with an offset of `seconds` east of UTC. The offset must be less than a day either way (at most 86399 seconds); a larger one is a panic.",
     ),
     (
         "add",

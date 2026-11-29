@@ -212,7 +212,7 @@ Needs the `fs` capability.
 fn exists(path: str) -> bool
 ```
 
-Whether anything is at the path.
+Whether anything is at the path. A symbolic link is followed, so a link to nothing is `false`.
 
 Needs the `fs` capability.
 

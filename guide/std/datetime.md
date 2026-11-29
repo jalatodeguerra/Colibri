@@ -158,7 +158,7 @@ The same moment written with the offset of the local time zone.
 fn with_offset(dt: DateTime, seconds: int) -> DateTime
 ```
 
-The same moment written with an offset of `seconds` east of UTC; at most one day either way.
+The same moment written with an offset of `seconds` east of UTC. The offset must be less than a day either way (at most 86399 seconds); a larger one is a panic.
 
 ### `add`
 

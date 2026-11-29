@@ -44,7 +44,7 @@ Reads a whole number in decimal. A leading `-` or `+` is allowed; spaces and any
 fn parse_float(text: str) -> Result[float]
 ```
 
-Reads a number with an optional fraction and exponent (`1.5`, `-2e3`). Spaces around it are not allowed.
+Reads a number with an optional fraction and exponent (`1.5`, `-2e3`, `.5`, `5.`), or `nan` or `inf`. Spaces around it are not allowed.
 
 ### `parse_bool`
 

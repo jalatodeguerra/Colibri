@@ -58,7 +58,7 @@ The path with the extension of its file name replaced by `ext`, given with or wi
 fn parent(path: str) -> Option[str]
 ```
 
-The path without its last part, or `none` for a path that has no parent.
+The path without its last part, or `none` for a path that has no parent (`parent("a")` is the empty text).
 
 ### `is_absolute`
 
