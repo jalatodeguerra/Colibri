@@ -253,16 +253,28 @@ impl FnCtx<'_, '_> {
     /// The body of the closure, in the scope that holds its parameters. A `{ }` body follows
     /// the rule of function bodies (DESIGN §6.1): it must `return` a value if it has one, except
     /// that a body that reaches its end in a closure that returns `Result[()]` returns `ok(())`.
+    /// An expression body `=> e` is the value of the closure, except where the result is known
+    /// to be `()`: there it is dropped as in a block.
     fn closure_body(&mut self, body: &FnBody, ret: &Ty) -> Block {
         match body {
+            FnBody::Expr(e) if self.infer.shallow(ret) == Ty::Unit => {
+                // The expected result is `()`: like `fn(x) { e }`, the body is a statement whose
+                // value is dropped (so a dropped `Result` gets the usual warning).
+                let (stmt, never) = self.expr_stmt(e);
+                let locals = self.pop_scope();
+                Block {
+                    locals,
+                    stmts: vec![stmt],
+                    ty: if never { Ty::Never } else { Ty::Unit },
+                    span: e.span,
+                    tail: None,
+                }
+            }
             FnBody::Expr(e) => {
                 let outer = self.arrow_body.replace(e.span);
-                let outer_closure = self.closure_arrow.replace(e.span);
                 let value = self.check_expr(e, Some(ret));
                 self.arrow_body = outer;
-                self.closure_arrow = Some(e.span);
                 self.expect(&value, ret, None);
-                self.closure_arrow = outer_closure;
                 let locals = self.pop_scope();
                 Block {
                     locals,

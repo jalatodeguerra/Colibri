@@ -1,0 +1,23 @@
+fn each(f: fn(int)) {
+    f(1)
+    f(2)
+}
+
+fn main() {
+    let xs = [1, 2, 3]
+    xs.for_each(fn(x) => x * 2)
+    let doubled: List[int] = []
+    xs.for_each(fn(x) => doubled.push(x * 2))
+    print(doubled)
+    let seen: List[int] = []
+    each(fn(x) => seen.push(x + 1))
+    print(seen)
+    let f: fn(int) = fn(x) => x + 1
+    f(5)
+    each(fn(x) => print(x))
+}
+
+// expect: [2, 4, 6]
+// expect: [2, 3]
+// expect: 1
+// expect: 2

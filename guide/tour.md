@@ -318,7 +318,9 @@ Point { x: 1, y: 2 }
 
 `fn(x) => x * 2` and `fn(x) { ... }` are values with function types. A closure captures variables
 by reference, so it can change them. Each iteration of a `for` has its own binding, so closures
-made in a loop capture that iteration's value.
+made in a loop capture that iteration's value. Where a function that returns nothing is expected
+(`xs.for_each(fn(x) => print(x))`, a parameter of type `fn(int)`), `fn(x) => expr` drops the value of
+`expr`, as `fn(x) { expr }` does, and a dropped `Result` gets the same "unused `Result`" warning.
 
 ```colibri
 fn make_counter() -> fn() -> int {
