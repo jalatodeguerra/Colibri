@@ -5,8 +5,8 @@ fn pair[R](f: fn() -> R, g: fn() -> R) -> R {
 }
 
 fn main() {
-    pair(fn() => print("a"), fn() => 5) // error: expected
-    pair(fn() => 5, fn() => print("a")) // error: expected
-    let a = [fn() => print("a"), fn() => 5] // error: expected
-    let b = [fn() => 5, fn() => print("b")] // error: expected
+    pair(fn() => print("a"), fn() => 5) // error: expected `()`, found `{integer}` // help: this closure is expected to return nothing, and `fn(..) => value` gives a value; write it with a block that discards the value
+    pair(fn() => 5, fn() => print("a")) // error: expected `{integer}`, found `()`
+    let a = [fn() => print("a"), fn() => 5] // error: expected `()`, found `{integer}` // help: this closure is expected to return nothing, and `fn(..) => value` gives a value; write it with a block that discards the value
+    let b = [fn() => 5, fn() => print("b")] // error: expected `{integer}`, found `()`
 }

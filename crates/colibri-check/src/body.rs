@@ -195,6 +195,9 @@ pub(crate) struct FnCtx<'c, 'a> {
     /// The span of the `=> expression` body being checked: an `if` without `else` there keeps
     /// the type of the body, which is `()` when the return type is not declared.
     pub arrow_body: Option<Span>,
+    /// The body of the `fn(..) => value` closure being checked, for the hint of a value where
+    /// none is expected.
+    pub closure_arrow: Option<Span>,
     /// A help line for the next "too many arguments" error of `bind_args`.
     pub too_many_hint: Option<String>,
     /// Bounds to decide once the body's types are known.
@@ -306,6 +309,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
         FnCtx {
             errors_at_start: ck.error_count(),
             arrow_body: None,
+            closure_arrow: None,
             too_many_hint: None,
             ck,
             infer: InferCtx::new(),
@@ -736,6 +740,8 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             );
         } else if let Some(hint) = wrapper_hint(&exp, &got) {
             diag = diag.with_hint(hint);
+        } else if exp == "()" && self.closure_arrow == Some(span) {
+            diag = diag.with_hint("this closure is expected to return nothing, and `fn(..) => value` gives a value; write it with a block that discards the value: `fn(x) { call(x) }`");
         } else if exp == "()" {
             diag = diag.with_hint("this position has no value; if a value is wanted, declare a return type with `-> T`");
         } else if got == "()" {
@@ -1176,7 +1182,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
     /// and the operators on them. A call, an assignment, an index (which may panic) or an
     /// operator on a user's type (which runs their `impl`) can have an effect, and the tail of a
     /// block is its value, so none of those warn.
-    pub(crate) fn warn_discarded_value(&mut self, e: &ast::Expr, value: &Expr) {
+    pub(crate) fn warn_discarded_value(&mut self, e: &ast::Expr, value: &Expr, in_closure: bool) {
         if self.defer_depth != 0 || !self.ck.mods[self.ck.cur_mod.0 as usize].root {
             return;
         }
@@ -1192,7 +1198,9 @@ impl<'c, 'a> FnCtx<'c, 'a> {
                 ..
             }
         );
-        let hint = if starts_with_operator {
+        let hint = if in_closure {
+            "this closure's value is dropped because a function that returns nothing is expected: did you mean to change something (`+=`), or to use `map` to keep the results?"
+        } else if starts_with_operator {
             "a line that starts with `-` is a new statement, not a continuation of the line above: put the operator at the end of the previous line, or use parentheses"
         } else {
             "the value is not used; remove the statement, or use it (`let _ = ...` ignores a value on purpose)"
@@ -1271,7 +1279,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             StmtKind::Expr(e) => {
                 let (stmt, never) = self.expr_stmt(e);
                 if let hir::StmtKind::Expr(value) = &stmt.kind {
-                    self.warn_discarded_value(e, value);
+                    self.warn_discarded_value(e, value, false);
                 }
                 out.push(stmt);
                 never

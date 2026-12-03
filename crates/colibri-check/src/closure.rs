@@ -269,8 +269,10 @@ impl FnCtx<'_, '_> {
                 // The expected result is `()`: like `fn(x) { e }`, the body is a statement whose
                 // value is dropped (so a dropped `Result` gets the usual warning).
                 let (stmt, never) = self.expr_stmt(e);
-                if let hir::StmtKind::Expr(value) = &stmt.kind {
-                    self.warn_discarded_value(e, value);
+                if let hir::StmtKind::Expr(value) = &stmt.kind
+                    && !matches!(value.kind, hir::ExprKind::Lit(hir::Lit::Unit))
+                {
+                    self.warn_discarded_value(e, value, true);
                 }
                 let locals = self.pop_scope();
                 Block {
@@ -283,9 +285,12 @@ impl FnCtx<'_, '_> {
             }
             FnBody::Expr(e) => {
                 let outer = self.arrow_body.replace(e.span);
+                let outer_closure = self.closure_arrow.replace(e.span);
                 let value = self.check_expr(e, Some(ret));
                 self.arrow_body = outer;
+                self.closure_arrow = Some(e.span);
                 self.expect(&value, ret, None);
+                self.closure_arrow = outer_closure;
                 let locals = self.pop_scope();
                 Block {
                     locals,

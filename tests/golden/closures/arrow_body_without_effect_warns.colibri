@@ -1,6 +1,6 @@
 fn main() {
     let xs = [1, 2, 3]
-    xs.for_each(fn(x) => x * 2) // warning: unused value: this expression has no effect
+    xs.for_each(fn(x) => x * 2) // warning: unused value: this expression has no effect // help: this closure's value is dropped because a function that returns nothing is expected: did you mean to change something (`+=`), or to use `map` to keep the results?
     let f: fn(int) = fn(x) => x + 1 // warning: unused value: this expression has no effect
     f(1)
 }
