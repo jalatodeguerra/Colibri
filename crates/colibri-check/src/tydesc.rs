@@ -1030,3 +1030,91 @@ fn rewrite_body(
     walk_body(body, &mut rw);
     body.locals.append(&mut rw.added);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn every() -> Vec<Ty> {
+        let list = |t| Ty::List(Box::new(t));
+        vec![
+            Ty::INT,
+            Ty::Int(IntTy::U8),
+            Ty::Int(IntTy::U64),
+            Ty::Float,
+            Ty::F32,
+            Ty::Bool,
+            Ty::Char,
+            Ty::Str,
+            Ty::Bytes,
+            Ty::Unit,
+            Ty::Never,
+            Ty::Tuple(vec![Ty::INT, Ty::Str]),
+            Ty::Tuple(vec![]),
+            Ty::Adt(TypeId(12), vec![Ty::INT, list(Ty::Str)]),
+            Ty::Dyn(TypeId(3), vec![Ty::Bool]),
+            list(list(Ty::INT)),
+            Ty::Set(Box::new(Ty::Char)),
+            Ty::Option(Box::new(Ty::Adt(TypeId(40), vec![]))),
+            Ty::Ptr(Box::new(Ty::Int(IntTy::I32))),
+            Ty::Range(Box::new(Ty::INT)),
+            Ty::Map(Box::new(Ty::Str), Box::new(list(Ty::Float))),
+            Ty::Fn(vec![Ty::INT, Ty::Str], Box::new(Ty::Unit)),
+            Ty::Fn(vec![], Box::new(Ty::Never)),
+        ]
+    }
+
+    fn text(ty: &Ty) -> String {
+        match pieces(ty).as_slice() {
+            [Piece::Lit(s)] => s.clone(),
+            other => panic!("not a literal: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_type_round_trips_through_its_descriptor() {
+        for ty in every() {
+            assert_eq!(decode(&text(&ty)), Some(ty.clone()), "{ty:?}");
+        }
+    }
+
+    #[test]
+    fn a_descriptor_that_is_not_one_is_refused() {
+        for bad in [
+            "",
+            "Z",
+            "I;",
+            "Iint",
+            "Inope;",
+            "L",
+            "T2;I",
+            "A1;99999999;",
+            "Sx",
+            "M",
+            "X1;",
+            "T99999;",
+            "A99999999999;0;",
+        ] {
+            assert_eq!(decode(bad), None, "{bad:?}");
+        }
+        // Deeply nested text is an answer, not a stack overflow.
+        let deep = "L".repeat(10_000) + "S";
+        assert_eq!(decode(&deep), None);
+    }
+
+    #[test]
+    fn a_type_parameter_is_a_hole_between_the_literals() {
+        let p = ParamId(7);
+        let ty = Ty::Map(
+            Box::new(Ty::Str),
+            Box::new(Ty::List(Box::new(Ty::Param(p, "T".into())))),
+        );
+        assert_eq!(
+            pieces(&ty),
+            [Piece::Lit("MSL".into()), Piece::Param(p)],
+            "the text before the hole is one piece"
+        );
+        assert_eq!(pieces(&Ty::Param(p, "T".into())), [Piece::Param(p)]);
+        assert!(mentions_param(&ty) && !mentions_param(&Ty::Str));
+    }
+}

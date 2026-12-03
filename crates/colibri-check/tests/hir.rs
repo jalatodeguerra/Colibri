@@ -763,3 +763,39 @@ fn a_program_may_define_functions_named_like_the_prelude_ones() {
         program.fns[f.0 as usize].span
     ));
 }
+
+#[test]
+fn generic_code_that_reads_no_type_is_not_touched() {
+    // Hidden type parameters (`tydesc`) exist only for code that needs them: a plain generic
+    // function keeps its parameters, its locals and its closures, and the program has no extra
+    // function.
+    let p = program(
+        "fn id[T](x: T) -> T => x\nfn pair[A, B](a: A, b: B) -> (B, A) => (b, a)\nstruct Box[T] { v: T }\nimpl[T] Box[T] {\n    fn get(self) -> T => self.v\n    fn map[U](self, f: fn(T) -> U) -> U => f(self.v)\n}\nfn main() {\n    let b = Box[int] { v: id(1) }\n    let f = id[int]\n    print(b.map(fn(x: int) => f(x)))\n    print(pair(1, \"a\"))\n}\n",
+    );
+    let declared = p.fns.iter().filter(|f| f.host.is_none()).count();
+    assert!(declared > 0);
+    for f in &p.fns {
+        assert_eq!(
+            f.body.param_count as usize,
+            f.sig.params.len(),
+            "{}",
+            f.name
+        );
+        assert!(
+            f.body.locals.iter().all(|l| !l.name.starts_with('$')),
+            "{} has a hidden local",
+            f.name
+        );
+    }
+    // `id[int]` stays a plain function value.
+    let main = body_of(&p, "main");
+    let mut found = false;
+    for s in &main.block.stmts {
+        if let StmtKind::Let { init, .. } = &s.kind
+            && matches!(init.kind, ExprKind::FnRef { .. })
+        {
+            found = true;
+        }
+    }
+    assert!(found, "`id[int]` is a function reference, not a closure");
+}
