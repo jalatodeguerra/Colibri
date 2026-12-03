@@ -1,0 +1,6 @@
+fn main() {
+    let xs = [1, 2, 3]
+    xs.for_each(fn(x) => x * 2) // warning: unused value: this expression has no effect
+    let f: fn(int) = fn(x) => x + 1 // warning: unused value: this expression has no effect
+    f(1)
+}

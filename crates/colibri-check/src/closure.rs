@@ -69,7 +69,15 @@ impl FnCtx<'_, '_> {
         }
         self.declare_explicit_captures(c);
         let outer_unsafe = std::mem::take(&mut self.unsafe_depth);
-        let block = self.closure_body(&c.body, &ret);
+        // The value of an `=>` body is dropped only where the context's function type says `()`
+        // as written (not an inference variable that happens to be bound to `()`, which would
+        // make the result depend on the order of the arguments), and not for a `-> ()` the
+        // closure carries itself.
+        let drop_value = c.ret.is_none()
+            && expectation
+                .as_ref()
+                .is_some_and(|e| matches!(e.ret, Ty::Unit));
+        let block = self.closure_body(&c.body, &ret, drop_value);
         // A body that never returns says nothing about the result type; if nothing else fixes it
         // before the enclosing body is settled, it is `()` (the way an `if` without `else` is).
         if self.infer.shallow(&block.ty) == Ty::Never
@@ -253,14 +261,17 @@ impl FnCtx<'_, '_> {
     /// The body of the closure, in the scope that holds its parameters. A `{ }` body follows
     /// the rule of function bodies (DESIGN §6.1): it must `return` a value if it has one, except
     /// that a body that reaches its end in a closure that returns `Result[()]` returns `ok(())`.
-    /// An expression body `=> e` is the value of the closure, except where the result is known
-    /// to be `()`: there it is dropped as in a block.
-    fn closure_body(&mut self, body: &FnBody, ret: &Ty) -> Block {
+    /// An expression body `=> e` is the value of the closure, except where the context's function
+    /// type has the result `()`: there it is dropped as in a block (`drop_value`).
+    fn closure_body(&mut self, body: &FnBody, ret: &Ty, drop_value: bool) -> Block {
         match body {
-            FnBody::Expr(e) if self.infer.shallow(ret) == Ty::Unit => {
+            FnBody::Expr(e) if drop_value => {
                 // The expected result is `()`: like `fn(x) { e }`, the body is a statement whose
                 // value is dropped (so a dropped `Result` gets the usual warning).
                 let (stmt, never) = self.expr_stmt(e);
+                if let hir::StmtKind::Expr(value) = &stmt.kind {
+                    self.warn_discarded_value(e, value);
+                }
                 let locals = self.pop_scope();
                 Block {
                     locals,

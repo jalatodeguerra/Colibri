@@ -319,8 +319,10 @@ Point { x: 1, y: 2 }
 `fn(x) => x * 2` and `fn(x) { ... }` are values with function types. A closure captures variables
 by reference, so it can change them. Each iteration of a `for` has its own binding, so closures
 made in a loop capture that iteration's value. Where a function that returns nothing is expected
-(`xs.for_each(fn(x) => print(x))`, a parameter of type `fn(int)`), `fn(x) => expr` drops the value of
-`expr`, as `fn(x) { expr }` does, and a dropped `Result` gets the same "unused `Result`" warning.
+(a parameter of type `fn(int)`, or `xs.for_each(..)`), `fn(x) => expr` drops the value of `expr`, as
+`fn(x) { expr }` does: `xs.for_each(fn(x) => record(x))` is fine even when `record` returns a value. A
+dropped `Result` gets the same "unused `Result`" warning, and a body with no effect (`fn(x) => x * 2`)
+the "unused value" warning. A closure that writes its own `-> ()` must still return nothing.
 
 ```colibri
 fn make_counter() -> fn() -> int {

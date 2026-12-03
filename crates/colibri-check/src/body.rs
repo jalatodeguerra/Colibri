@@ -1176,7 +1176,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
     /// and the operators on them. A call, an assignment, an index (which may panic) or an
     /// operator on a user's type (which runs their `impl`) can have an effect, and the tail of a
     /// block is its value, so none of those warn.
-    fn warn_discarded_value(&mut self, e: &ast::Expr, value: &Expr) {
+    pub(crate) fn warn_discarded_value(&mut self, e: &ast::Expr, value: &Expr) {
         if self.defer_depth != 0 || !self.ck.mods[self.ck.cur_mod.0 as usize].root {
             return;
         }

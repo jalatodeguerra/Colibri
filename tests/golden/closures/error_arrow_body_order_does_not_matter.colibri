@@ -1,0 +1,12 @@
+// allow: unused
+fn pair[R](f: fn() -> R, g: fn() -> R) -> R {
+    f()
+    return g()
+}
+
+fn main() {
+    pair(fn() => print("a"), fn() => 5) // error: expected
+    pair(fn() => 5, fn() => print("a")) // error: expected
+    let a = [fn() => print("a"), fn() => 5] // error: expected
+    let b = [fn() => 5, fn() => print("b")] // error: expected
+}
