@@ -1,0 +1,57 @@
+// A generic function can call `json.decode[T]` with its own type parameter: the caller's type
+// is passed along, through any number of generic functions.
+import json
+
+struct Config { name: str, port: int }
+
+fn read[T](text: str) -> Result[T] {
+    return json.decode[T](text)
+}
+
+fn read_all[T](texts: List[str]) -> Result[List[T]] {
+    let out: List[T] = []
+    for t in texts {
+        out.push(read[T](t)?)
+    }
+    return ok(out)
+}
+
+fn read_twice[T](text: str) -> Result[(T, T)] {
+    let a = read_all[T]([text, text])?
+    return ok((a[0], a[1]))
+}
+
+// Only `A` is needed: `B` is passed along unchanged and costs nothing.
+fn pick[A, B](text: str, b: B) -> Result[(A, B)] {
+    return ok((read[A](text)?, b))
+}
+
+fn main() {
+    print(read[Config](r"""{"name": "a", "port": 1}"""))
+    print(read[int]("5"))
+    print(read[List[Config]](r"""[{"name": "a", "port": 1}, {"name": "b", "port": 2}]"""))
+    print(read[Config?]("null"))
+    print(read[Map[str, int]](r"""{"x": 1, "y": 2}"""))
+    print(read[(int, str)](r"""[1, "s"]"""))
+    print(read_all[int](["1", "2", "3"]))
+    print(read_twice[Config](r"""{"name": "t", "port": 9}"""))
+    print(pick[int, str]("7", "kept"))
+    // The same function at another type, in the same program.
+    print(read[List[List[int]]]("[[1], [2, 3]]"))
+    // Errors name the type that was asked for.
+    print(read[Config]("[]"))
+    print(read_all[int](["1", "x"]))
+}
+
+// expect: ok(Config { name: "a", port: 1 })
+// expect: ok(5)
+// expect: ok([Config { name: "a", port: 1 }, Config { name: "b", port: 2 }])
+// expect: ok(none)
+// expect: ok({"x": 1, "y": 2})
+// expect: ok((1, "s"))
+// expect: ok([1, 2, 3])
+// expect: ok((Config { name: "t", port: 9 }, Config { name: "t", port: 9 }))
+// expect: ok((7, "kept"))
+// expect: ok([[1], [2, 3]])
+// expect: err(json: at `$`: expected an object for `Config`, found an array)
+// expect: err(json: invalid syntax at line 1, column 1: `x` cannot start a value)

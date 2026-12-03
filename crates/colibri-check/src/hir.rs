@@ -156,6 +156,8 @@ pub struct HostFnDef {
     pub f: FnId,
     /// The function's own type parameters, in the order of [`Call::type_args`].
     pub type_params: Vec<crate::types::ParamId>,
+    /// Whether the function reads the type arguments of its calls (`@typed`).
+    pub typed: bool,
     /// The capability the function needs (`fs`, `os`, `net`, `ffi`), if any.
     pub requires: Option<String>,
     /// For a function declared in an `extern "C"` block: the C function it calls. The host
@@ -401,7 +403,7 @@ pub struct GlobalDef {
 }
 
 /// Everything the engine needs to run one function, initialiser or script.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Body {
     /// Shown in stack traces.
     pub name: String,
@@ -444,7 +446,7 @@ pub struct LocalInfo {
 
 /// A braced scope. `locals` lists the bindings declared directly in it, in declaration order,
 /// which is also the order they are dropped in reverse.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Block {
     pub locals: Vec<LocalId>,
     pub stmts: Vec<Stmt>,
@@ -455,13 +457,13 @@ pub struct Block {
 }
 
 /// A statement; every statement is a temporary scope.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Stmt {
     pub span: Span,
     pub kind: StmtKind,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum StmtKind {
     /// Initialises a local declared by the enclosing block.
     Let {
@@ -499,7 +501,7 @@ pub enum StmtKind {
 }
 
 /// An assignable location: an anchor plus a path of value projections.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Place {
     pub anchor: Anchor,
     pub path: Vec<ValueProj>,
@@ -510,7 +512,7 @@ pub struct Place {
 
 /// Where a place starts. Collections and classes are references, so only the innermost one is
 /// the anchor and everything before it is an ordinary read (ARCHITECTURE §1).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Anchor {
     Local(LocalId),
     Global(GlobalId),
@@ -529,14 +531,14 @@ pub enum ValueProj {
     TupleIdx(u32),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Expr {
     pub kind: ExprKind,
     pub ty: Ty,
     pub span: Span,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum ExprKind {
     Lit(Lit),
     /// Reads a place.
@@ -630,7 +632,7 @@ pub enum ExprKind {
 
 /// A closure expression. The body is the lifted function `f`; each capture copies a local of
 /// the enclosing body into a local of the closure's body when the closure is created.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ClosureExpr {
     pub f: FnId,
     pub captures: Vec<Capture>,
@@ -693,7 +695,7 @@ pub enum ErrorConv {
 
 /// A `for` loop. The binding is fresh per iteration: its locals are listed in `body.locals`,
 /// so the body's scope exit releases them each time round.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ForLoop {
     pub id: LoopId,
     pub binding: ForBinding,
@@ -709,7 +711,7 @@ pub struct ForLoop {
 }
 
 /// What a `for` loop binds each iteration.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum ForBinding {
     /// `for _ in ..`
     None,
@@ -719,7 +721,7 @@ pub enum ForBinding {
 }
 
 /// What a `for` loop iterates. Collection sources hold the mutation guard for the whole loop.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum ForSource {
     Range {
         start: Expr,
@@ -741,7 +743,7 @@ pub enum ForSource {
 
 /// A `match` arm. `body.locals` starts with the pattern's bindings, which are bound before the
 /// guard runs and dropped when the arm ends (or when the guard fails).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Arm {
     pub pat: Pat,
     pub guard: Option<Expr>,
@@ -749,14 +751,14 @@ pub struct Arm {
 }
 
 /// A pattern, typed. Patterns stay patterns in HIR; engines match them directly.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Pat {
     pub kind: PatKind,
     pub ty: Ty,
     pub span: Span,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum PatKind {
     Wild,
     /// A binding, optionally with a sub-pattern: `x` or `pat as x`.
@@ -795,7 +797,7 @@ pub enum PatKind {
 }
 
 /// A resolved call. Named and default arguments are already positional.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Call {
     pub callee: Callee,
     pub type_args: Vec<Ty>,
@@ -1239,7 +1241,7 @@ pub enum Builtin {
     MutexWith,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Arg {
     Value(Expr),
     /// A mutable receiver (`mut self`): the engine moves the value in and writes it back when

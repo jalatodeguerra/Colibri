@@ -1,0 +1,51 @@
+// Closures inside generic functions carry the types of the function they are written in.
+import json
+
+struct Config { name: str, port: int }
+
+fn reader[T]() -> fn(str) -> Result[T] {
+    return fn(text: str) => json.decode[T](text)
+}
+
+fn nested[T](text: str) -> fn() -> fn() -> Result[T] {
+    return fn() {
+        let inner = fn() => json.decode[T](text)
+        return inner
+    }
+}
+
+fn each[T](texts: List[str]) -> List[Result[T]] {
+    return texts.map(fn(t: str) => json.decode[T](t))
+}
+
+fn apply[T](f: fn(str) -> Result[T], text: str) -> Result[T] => f(text)
+
+fn via_closure[T](text: str) -> Result[T] {
+    // A closure that captures a value as well as the type.
+    let suffix = "!"
+    let f = fn() => json.decode[T](text + suffix)
+    return f()
+}
+
+fn main() {
+    let r = reader[Config]()
+    print(r(r"""{"name": "a", "port": 1}"""))
+    let n = nested[List[int]]("[1, 2, 3]")
+    print(n()())
+    print(each[int](["1", "2", "x"]))
+    print(apply(reader[Config?](), "null"))
+    print(via_closure[int]("5"))
+    // The reader of one type does not change when another is made.
+    let a = reader[int]()
+    let b = reader[str]()
+    print(a("1"))
+    print(b("\"s\""))
+}
+
+// expect: ok(Config { name: "a", port: 1 })
+// expect: ok([1, 2, 3])
+// expect: [ok(1), ok(2), err(json: invalid syntax at line 1, column 1: `x` cannot start a value)]
+// expect: ok(none)
+// expect: err(json: invalid syntax at line 1, column 2: unexpected text after the value)
+// expect: ok(1)
+// expect: ok("s")

@@ -1,0 +1,73 @@
+// Methods of generic types, and of their impls, see their type arguments too.
+import json
+
+struct Config { name: str, port: int }
+
+struct Store[T] { items: List[T] }
+
+impl[T] Store[T] {
+    fn load(self, text: str) -> Result[T] {
+        return json.decode[T](text)
+    }
+
+    fn add_from(mut self, text: str) -> Result[()] {
+        let v = self.load(text)?
+        self.items.push(v)
+        return ok(())
+    }
+
+    // A method with a parameter of its own besides the type's.
+    fn load_as[U](self, text: str) -> Result[U] {
+        return json.decode[U](text)
+    }
+}
+
+class Cache[T] {
+    last: T?
+}
+
+impl[T] Cache[T] {
+    fn fill(self, text: str) -> Result[()] {
+        self.last = some(json.decode[T](text)?)
+        return ok(())
+    }
+}
+
+impl[T] Store[T] {
+    // A function of the type with no receiver, and used as a value.
+    fn parse(text: str) -> Result[Store[T]] {
+        return ok(Store[T] { items: json.decode[List[T]](text)? })
+    }
+}
+
+fn fill_store[T](s: Store[T], text: str) -> Result[T] {
+    return s.load(text)
+}
+
+fn main() {
+    let mut s = Store[Config] { items: [] }
+    print(s.load(r"""{"name": "a", "port": 1}"""))
+    print(s.add_from(r"""{"name": "b", "port": 2}"""))
+    print(s.items.len())
+    print(s.load_as[int]("42"))
+    print(fill_store(s, r"""{"name": "c", "port": 3}"""))
+    let n = Store[List[int]] { items: [] }
+    print(n.load("[1, 2]"))
+    let c = Cache[Map[str, int]] { last: none }
+    print(c.fill(r"""{"a": 1}"""))
+    print(c.last)
+    print(Store[str].parse(r"""["a", "b"]"""))
+    let parse_ints = Store[int].parse
+    print(parse_ints("[6]"))
+}
+
+// expect: ok(Config { name: "a", port: 1 })
+// expect: ok(())
+// expect: 1
+// expect: ok(42)
+// expect: ok(Config { name: "c", port: 3 })
+// expect: ok([1, 2])
+// expect: ok(())
+// expect: some({"a": 1})
+// expect: ok(Store { items: ["a", "b"] })
+// expect: ok(Store { items: [6] })

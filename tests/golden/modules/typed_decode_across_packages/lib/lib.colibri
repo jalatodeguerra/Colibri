@@ -1,0 +1,26 @@
+import json
+
+// Generic code of a dependency that needs the type its caller chose.
+pub fn read[T](text: str) -> Result[T] {
+    return json.decode[T](text)
+}
+
+pub fn read_list[T](texts: List[str]) -> Result[List[T]] {
+    let mut out: List[T] = []
+    for t in texts {
+        out.push(read[T](t)?)
+    }
+    return ok(out)
+}
+
+pub struct Store[T] { pub items: List[T] }
+
+impl[T] Store[T] {
+    pub fn load(self, text: str) -> Result[T] {
+        return json.decode[T](text)
+    }
+}
+
+pub fn reader[T]() -> fn(str) -> Result[T] {
+    return fn(text: str) => json.decode[T](text)
+}

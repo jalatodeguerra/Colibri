@@ -1655,6 +1655,39 @@ Item { name: "cup", qty: 2 }
 [1,2]
 ```
 
+`json.decode[T]` also works inside generic code: a generic function reads the type its caller chose,
+however many generic functions, methods and closures lie between the two.
+
+```colibri
+import json
+
+struct Item {
+    name: str
+    qty: int = 1
+}
+
+fn read[T](text: str) -> Result[T] {
+    return json.decode[T](text)
+}
+
+fn read_all[T](texts: List[str]) -> Result[List[T]] {
+    return ok(texts.map(fn(t: str) => read[T](t).expect("valid")))
+}
+
+fn main() {
+    print(read[Item](r#"{"name": "cup"}"#))
+    print(read_all[int](["1", "2"]))
+    let parse_items = read[List[Item]]
+    print(parse_items(r#"[{"name": "a", "qty": 3}]"#))
+}
+```
+
+```output
+ok(Item { name: "cup", qty: 1 })
+ok([1, 2])
+ok([Item { name: "a", qty: 3 }])
+```
+
 ## Tests
 
 `test "name" { ... }` blocks live beside the code, are skipped by `colibri run`, and run with

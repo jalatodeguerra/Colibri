@@ -491,7 +491,6 @@ impl FnCtx<'_, '_> {
                 &mut d.frame.locals,
                 diags,
                 had_errors,
-                &self.ck.host_typed,
                 self.ck.facts.as_mut(),
                 d.param_count as usize,
             );

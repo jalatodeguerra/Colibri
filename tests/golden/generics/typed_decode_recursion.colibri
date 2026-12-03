@@ -1,0 +1,47 @@
+// Recursion, mutual recursion and polymorphic recursion (each call at a bigger type).
+import json
+import toml
+
+fn depth[T](n: int, text: str) -> Result[int] {
+    if n == 0 {
+        let _ = json.decode[T](text)?
+        return ok(0)
+    }
+    // Decoding `[[1]]` as `List[List[int]]` needs the type to grow with each call.
+    return ok(1 + depth[List[T]](n - 1, text)?)
+}
+
+fn even[T](n: int, text: str) -> Result[T] {
+    if n == 0 { return json.decode[T](text) }
+    return odd[T](n - 1, text)
+}
+
+fn odd[T](n: int, text: str) -> Result[T] {
+    if n == 0 { return json.decode[T](text) }
+    return even[T](n - 1, text)
+}
+
+fn from_toml[T](text: str) -> Result[T] {
+    return toml.decode[T](text)
+}
+
+struct Server { host: str, port: int }
+
+fn main() {
+    print(depth[int](3, "[[[1]]]"))
+    print(depth[str](2, r"""[["a"]]"""))
+    // One level short: the text is read as `List[str]`, which it is not.
+    print(depth[str](1, r"""[["a"]]"""))
+    print(even[int](5, "8"))
+    print(odd[List[str]](4, r"""["x"]"""))
+    print(from_toml[Server]("host = \"h\"\nport = 80"))
+    print(from_toml[Map[str, int]]("a = 1"))
+}
+
+// expect: ok(3)
+// expect: ok(2)
+// expect: err(json: at `$[0]`: expected a string, found an array)
+// expect: ok(8)
+// expect: ok(["x"])
+// expect: ok(Server { host: "h", port: 80 })
+// expect: ok({"a": 1})
