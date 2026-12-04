@@ -848,6 +848,37 @@ fn fused_field_instructions_keep_the_meaning_of_the_code_they_replace() {
     );
 }
 
+#[test]
+fn a_fused_update_in_a_loop_never_writes_through_an_alias() {
+    // `q` holds the struct the loop starts with. The first `step` copies it (the struct is
+    // shared); the later ones run on the copy, in place. `q` must not move, and `r`, taken
+    // from `p` in the middle, must keep what `p` had then.
+    let src = "
+struct P { x: float, y: float, vx: float, vy: float }
+impl P {
+    fn step(mut self, dt: float) {
+        self.x += self.vx * dt
+        self.y -= self.vy * dt
+    }
+}
+fn main() {
+    let mut p = P { x: 1.0, y: 10.0, vx: 2.0, vy: 3.0 }
+    let q = p
+    let mut r = q
+    for i in 0..4 {
+        p.step(0.5)
+        if i == 1 {
+            r = p
+        }
+    }
+    print(\"{p.x} {p.y} {q.x} {q.y} {r.x} {r.y}\")
+}
+";
+    let out = crate::source::run_source(src);
+    assert_eq!(out.panic, None);
+    assert_eq!(out.stdout, "5.0 4.0 1.0 10.0 3.0 7.0\n");
+}
+
 /// A select that is over leaves no waiter in the channels it lost or ran out of time on: the
 /// output of a program cannot show a stale arm (it is skipped when it is offered something), but
 /// a worker loop that selects on a `quit` channel would grow its list of receivers without end.
