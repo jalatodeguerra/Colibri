@@ -85,7 +85,9 @@ impl Machine {
                 0,
             ));
             let ctl = self.internal(fiber, span, "a frame that cannot be run");
-            self.catch(fiber, ctl, false)?;
+            // The frame that cannot be run is left without its pad (`skip_top`): nothing of it
+            // runs, and the unwinding goes on from its caller.
+            self.catch(fiber, ctl, true)?;
         }
     }
 

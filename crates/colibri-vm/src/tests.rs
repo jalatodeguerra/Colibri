@@ -1178,3 +1178,32 @@ fn an_entry_frame_that_may_not_be_run_is_an_internal_error() {
     );
     assert!(fiber.frames.is_empty());
 }
+
+/// A coroutine suspended in `f`, called from `g`, which holds a `Drop` local. The suspended top
+/// frame is corrupted, so resuming it meets an unrunnable frame at the start of `exec`: an
+/// internal error that unwinds through `g`'s landing pad (the local's hook runs).
+#[test]
+fn a_suspended_coroutine_with_a_frame_that_cannot_be_run_unwinds_through_its_callers() {
+    let src = "class Res { n: int }\nimpl Drop for Res {\n    fn drop(self) {\n        print(\"drop\")\n    }\n}\nfn f() {\n    wait(1.0)\n    print(\"after\")\n}\nfn g() {\n    let r = Res { n: 1 }\n    f()\n    print(r.n)\n}\nfn starter() {\n    let _c = go g()\n}\n";
+    let (mut m, program, out) = load(src);
+    let mut fiber = VmFiber::new();
+    m.call(&mut fiber, fn_id(&program, "starter"), Vec::new())
+        .expect("the coroutine starts");
+    assert_eq!(m.coroutine_slots_live(), 1);
+    let mut suspended = m.fibers.take(0).expect("the coroutine is in slot 0");
+    assert_eq!(suspended.frames.len(), 2, "g and f");
+    suspended.frames.last_mut().expect("f").pc = u32::MAX;
+    m.fibers.put_back(0, suspended);
+    let result = m.tick(2.0);
+    let text = String::from_utf8(out.0.borrow().clone()).expect("utf8");
+    assert_eq!(
+        text, "drop\n",
+        "g's pad ran: its local was released; `f` did not go on"
+    );
+    let err = result.expect_err("the internal error ends the coroutine");
+    assert!(
+        err.message.contains("a frame that cannot be run"),
+        "{}",
+        err.message
+    );
+}

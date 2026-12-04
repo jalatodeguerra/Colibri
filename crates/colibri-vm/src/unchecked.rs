@@ -61,13 +61,27 @@ impl Running {
     ///
     /// # Safety
     /// `chunk` has passed `Chunk::verify_control` and the frame's `pc` is an instruction of it.
-    /// `exec` establishes that where a frame gets its chunk and its pc, not where it comes back
-    /// to it: a frame is pushed only by `push_call_with` and `op_call_hidden`, which refuse a chunk
-    /// without the proof or a start that is not an instruction; the entry frame is checked by
-    /// `Running::new` when `exec` starts (and again at every resume of a coroutine, which starts
-    /// `exec` anew); a landing pad is a pc that `verify_control` checked, in the chunk of the
-    /// frame; and a frame's saved pc is the pc of an instruction of its own chunk that `exec`
-    /// wrote when it left.
+    /// The check is made where a frame is made, not where the loop comes back to it. Frames are
+    /// pushed at four places, and whoever adds a fifth owns the check:
+    ///
+    /// 1. `push_call_with` (every call of a Colibri function or closure): refuses a callee
+    ///    without the proof, or a start that is not an instruction;
+    /// 2. `op_call_hidden` (the prelude's functions): refuses a callee without the proof; its
+    ///    start is 0;
+    /// 3. `push_entry` (engine.rs), a `NativeEntry` frame: nothing checks it there. It is run
+    ///    only by the `exec` that starts on it, whose start (`Running::new`, and again at every
+    ///    resume of a coroutine) checks it, and no `reload!` goes below the entry frame of its
+    ///    own `exec`: popping it ends the loop, and unwinding stops at it (`catch` returns `Err`);
+    /// 4. `call_host` (host.rs), the shim of a host call, whose chunk has no code and
+    ///    `verified_len` 0: it is popped when the host function returns or unwinds, before control
+    ///    is back in `exec`, and while a coroutine is parked in one `exec` has returned
+    ///    (`Exit::Suspend`). A callback that the host function makes runs a nested `exec` that
+    ///    starts on its own entry frame, above the shim.
+    ///
+    /// Everything else only moves a frame's pc: `sync!` writes the pc of an instruction of the
+    /// frame's own chunk when the loop leaves it; a landing pad is a pc that `verify_control`
+    /// checked in the chunk of the frame (`catch`); the one decrement, of `redo`, happens before
+    /// `exec` starts and so meets the start check. Nothing assigns `Frame::chunk` after a push.
     #[inline(always)]
     pub(crate) unsafe fn set_trusted(&mut self, chunk: Rc<Chunk>, pc: usize) {
         debug_assert!(
