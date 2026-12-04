@@ -746,11 +746,12 @@ fn stack_limit_problem() -> Option<String> {
 }
 
 /// The Windows calls of the issue 93 checks: the TEB's stack fields, `VirtualQuery`, and a
-/// vectored exception handler that reports a Rust panic raised from below `TEB.StackLimit` (the
-/// panic the process cannot survive) before the process ends, with the thread it was on.
+/// vectored exception handler that notes a Rust panic raised from below `TEB.StackLimit` (the
+/// panic the process cannot survive).
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod win {
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     pub const MEM_COMMIT: u32 = 0x1000;
     pub const PAGE_GUARD: u32 = 0x100;
@@ -777,16 +778,17 @@ mod win {
         context: *const u8,
     }
 
+    type Handler = unsafe extern "system" fn(*mut ExceptionPointers) -> i32;
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn VirtualQuery(address: *const c_void, info: *mut MemoryInfo, length: usize) -> usize;
-        fn AddVectoredExceptionHandler(
-            first: u32,
-            handler: unsafe extern "system" fn(*mut ExceptionPointers) -> i32,
-        ) -> *mut c_void;
+        fn AddVectoredExceptionHandler(first: u32, handler: Handler) -> *mut c_void;
+        fn RemoveVectoredExceptionHandler(handle: *mut c_void) -> u32;
     }
 
     /// `(StackBase, StackLimit, DeallocationStack)` of the TEB of this thread, as they are now.
+    #[inline(always)]
     pub fn teb_stack() -> (usize, usize, usize) {
         let (base, limit, dealloc): (usize, usize, usize);
         // SAFETY: reads three fields of this thread's TEB, which GS points at on x86-64 Windows.
@@ -819,7 +821,16 @@ mod win {
         }
     }
 
-    unsafe extern "system" fn report(info: *mut ExceptionPointers) -> i32 {
+    /// How many panics [`note_panic`] saw raised outside the TEB's stack, and the first one's
+    /// `rsp`, `StackLimit` and `StackBase`.
+    static RAISED: AtomicUsize = AtomicUsize::new(0);
+    static FIRST: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+    /// The vectored handler. It runs before the dispatcher reads the stack limits and on the
+    /// stack of the exception, so it must not use the stack: stack it used could touch the next
+    /// guard page and so repair the stale limit it is there to see. It calls nothing, only
+    /// stores what it saw, and lets the search go on.
+    unsafe extern "system" fn note_panic(info: *mut ExceptionPointers) -> i32 {
         // SAFETY: the system passes a valid record and context to a vectored handler.
         let (code, rsp) = unsafe {
             let info = &*info;
@@ -829,30 +840,49 @@ mod win {
             )
         };
         if code == RUST_PANIC {
-            let (base, limit, dealloc) = teb_stack();
-            if rsp < limit || rsp < dealloc || rsp >= base {
-                use std::io::Write;
-                let thread = std::thread::current();
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "issue 93: a panic is raised at rsp {rsp:#x}, outside TEB.StackLimit \
-                     {limit:#x}..StackBase {base:#x} (DeallocationStack {dealloc:#x}), on thread \
-                     {:?}: the dispatcher will not find its handler",
-                    thread.name().unwrap_or("<unnamed>")
-                );
+            let (base, limit, _) = teb_stack();
+            if (rsp < limit || rsp >= base) && RAISED.fetch_add(1, Ordering::SeqCst) == 0 {
+                FIRST[0].store(rsp, Ordering::SeqCst);
+                FIRST[1].store(limit, Ordering::SeqCst);
+                FIRST[2].store(base, Ordering::SeqCst);
             }
         }
         0 // EXCEPTION_CONTINUE_SEARCH
     }
 
-    /// Installs [`report`] once for the process.
-    pub fn install_report() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        // SAFETY: `report` has the signature of a vectored handler and lives as long as the
-        // process.
-        ONCE.call_once(|| unsafe {
-            AddVectoredExceptionHandler(1, report);
-        });
+    /// [`note_panic`], installed while this lives (one sweep) and removed when it drops, so that
+    /// it can neither hide nor repair a recurrence anywhere else in the process.
+    pub struct PanicWatch(*mut c_void);
+
+    impl PanicWatch {
+        pub fn install() -> PanicWatch {
+            RAISED.store(0, Ordering::SeqCst);
+            // SAFETY: `note_panic` has the signature of a vectored handler and is a plain
+            // function, which outlives the registration.
+            let handle = unsafe { AddVectoredExceptionHandler(1, note_panic) };
+            assert!(!handle.is_null(), "AddVectoredExceptionHandler failed");
+            PanicWatch(handle)
+        }
+
+        /// What the handler saw: a panic raised from below `TEB.StackLimit` (which ends the
+        /// process unless the stack growth on the way repaired the limit first).
+        pub fn seen(&self) -> Option<String> {
+            let n = RAISED.load(Ordering::SeqCst);
+            (n > 0).then(|| {
+                let [rsp, limit, base] = [0, 1, 2].map(|i| FIRST[i].load(Ordering::SeqCst));
+                format!(
+                    "issue 93: {n} panic(s) raised outside the TEB's stack, the first at rsp \
+                     {rsp:#x} with StackLimit {limit:#x} and StackBase {base:#x}"
+                )
+            })
+        }
+    }
+
+    impl Drop for PanicWatch {
+        fn drop(&mut self) {
+            // SAFETY: the handle is the one `AddVectoredExceptionHandler` gave, removed once.
+            unsafe { RemoveVectoredExceptionHandler(self.0) };
+        }
     }
 }
 
@@ -964,10 +994,16 @@ fn frontier_round(step: usize, shape: Shape, skip_headroom: bool) -> Vec<String>
 /// Every step of the sweep in the three shapes, each on a thread of its own, eight threads at a
 /// time. Gives what was found wrong with the stack limits.
 fn frontier_sweep(skip_headroom: bool) -> Vec<String> {
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    win::install_report();
     // The panics are expected: the hook prints nothing for the threads of the sweep.
-    with_quiet_hook(|| sweep_threads(skip_headroom))
+    with_quiet_hook(|| {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let watch = win::PanicWatch::install();
+        #[allow(unused_mut)]
+        let mut found = sweep_threads(skip_headroom);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        found.extend(watch.seen());
+        found
+    })
 }
 
 fn sweep_threads(skip_headroom: bool) -> Vec<String> {
