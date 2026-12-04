@@ -179,5 +179,22 @@ fn main() {
         trials.push(trial);
     }
 
-    libtest_mimic::run(&Arguments::from_args(), trials).exit();
+    let conclusion = libtest_mimic::run(&Arguments::from_args(), trials);
+    // A run that asks for native code (`COLIBRI_TEST_NATIVE`, with the `native-test-env` feature)
+    // must have run some: a knob that quietly does nothing proves nothing.
+    if conclusion.num_passed > 0
+        && matches!(
+            std::env::var("COLIBRI_TEST_NATIVE").as_deref(),
+            Ok("always" | "auto")
+        )
+        && colibri_lang::NATIVE_AVAILABLE
+    {
+        let t = colibri_lang::native_totals();
+        eprintln!("native tier over the golden suite: {t:?}");
+        if cfg!(feature = "native-test-env") && (t.compiled == 0 || t.entries == 0) {
+            eprintln!("error: COLIBRI_TEST_NATIVE is set but no golden program ran natively");
+            std::process::exit(101);
+        }
+    }
+    conclusion.exit();
 }

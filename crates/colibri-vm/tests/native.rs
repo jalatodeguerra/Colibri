@@ -3,7 +3,7 @@
 //! would pass any comparison).
 #![cfg(feature = "native")]
 
-use colibri_vm::{NativeMode, Options, Outcome, run_source_native};
+use colibri_vm::{NativeMode, NativeStats, Options, Outcome, run_source_native};
 
 const LOOP: &str = "fn main() {
     let mut sum = 0
@@ -29,8 +29,10 @@ fn opts(budget: Option<u64>, depth: usize) -> Options {
     }
 }
 
-fn run(src: &str, mode: NativeMode, budget: Option<u64>, depth: usize) -> (Outcome, u64) {
-    run_source_native(src, &opts(budget, depth), Some(mode))
+fn run(src: &str, mode: NativeMode, budget: Option<u64>, depth: usize) -> (Outcome, NativeStats) {
+    let o = run_source_native(src, &opts(budget, depth), Some(mode));
+    let stats = o.native;
+    (o, stats)
 }
 
 /// Everything a program can observe, except the counters of the tier.
@@ -41,26 +43,44 @@ fn same(a: &Outcome, b: &Outcome, what: &str) {
     assert_eq!(a.steps, b.steps, "steps, {what}");
 }
 
-fn compare(src: &str, budget: Option<u64>, depth: usize) -> (Outcome, u64) {
-    let (off, off_entries) = run(src, NativeMode::Off, budget, depth);
-    assert_eq!(off_entries, 0, "native=off enters no native code");
-    let (on, entries) = run(src, NativeMode::Always, budget, depth);
+fn compare(src: &str, budget: Option<u64>, depth: usize) -> (Outcome, NativeStats) {
+    let (off, off_stats) = run(src, NativeMode::Off, budget, depth);
+    assert_eq!(
+        off_stats,
+        NativeStats::default(),
+        "native=off does nothing native"
+    );
+    let (on, stats) = run(src, NativeMode::Always, budget, depth);
     same(
         &off,
         &on,
         &format!("budget {budget:?}, depth {depth}: {src}"),
     );
-    (on, entries)
+    (on, stats)
+}
+
+/// Native code compiled and ran, and never gave a frame back for a reason of its own: a test that
+/// means "this ran natively" asserts this, not just that something was entered.
+fn ran_natively(stats: NativeStats, what: &str) {
+    assert!(stats.compiled > 0, "nothing was compiled: {what}");
+    assert!(stats.entries > 0, "native code was never entered: {what}");
+    assert_eq!(
+        stats.deopts, 0,
+        "native code gave frames back: {what}: {stats:?}"
+    );
 }
 
 #[test]
 fn a_loop_and_a_recursion_run_natively_with_the_interpreters_result() {
-    let (o, entries) = compare(LOOP, None, 10_000);
+    let (o, stats) = compare(LOOP, None, 10_000);
     assert_eq!(o.stdout, "897\n");
-    assert!(entries > 0, "the loop was never entered natively");
-    let (o, entries) = compare(FIB, None, 10_000);
+    // The loop runs natively and leaves once, at the `print` after it (an instruction native code
+    // does not do).
+    assert!(stats.compiled > 0 && stats.entries == 1, "{stats:?}");
+    assert_eq!((stats.exits, stats.deopts), (1, 1), "{stats:?}");
+    let (o, stats) = compare(FIB, None, 10_000);
     assert_eq!(o.stdout, "144\n");
-    assert!(entries > 0, "fib was never entered natively");
+    ran_natively(stats, "fib");
 }
 
 /// A recursion runs inside native code: one entry from the interpreter, no exit. (Registers a call
@@ -68,9 +88,10 @@ fn a_loop_and_a_recursion_run_natively_with_the_interpreters_result() {
 /// back to the interpreter and ran there.)
 #[test]
 fn a_recursion_stays_in_native_code_from_one_entry() {
-    let (o, entries) = compare(FIB, None, 10_000);
+    let (o, stats) = compare(FIB, None, 10_000);
     assert_eq!(o.stdout, "144\n");
-    assert_eq!(entries, 1, "every call left native code");
+    assert_eq!(stats.entries, 1, "every call left native code");
+    ran_natively(stats, "fib");
 }
 
 /// The budget runs out at the same instruction, with the same steps used, wherever it is cut:
@@ -107,9 +128,9 @@ fn recursion_deeper_than_the_native_stack_allows_still_finishes() {
 }
 fn main() { print(down(9000)) }
 ";
-    let (o, entries) = compare(src, None, 10_000);
+    let (o, stats) = compare(src, None, 10_000);
     assert_eq!(o.stdout, "9000\n");
-    assert!(entries > 0);
+    ran_natively(stats, "test");
 }
 
 /// The two overflowing integer operations, with operands native code cannot see through.
@@ -129,8 +150,8 @@ fn division_edges_trap_like_the_interpreter() {
         let src = format!(
             "fn f(a: int, b: int) -> int => a {op} b\nfn main() {{ print(f({a}, {b})) }}\n"
         );
-        let (o, entries) = compare(&src, None, 10_000);
-        assert!(entries > 0, "{src}");
+        let (o, stats) = compare(&src, None, 10_000);
+        ran_natively(stats, &src);
         let _ = o;
     }
     let (o, _) = compare(
@@ -147,9 +168,9 @@ fn a_panic_in_native_code_has_the_same_trace() {
 fn outer(a: int) -> int => inner(a - 3) + 1
 fn main() { print(outer(3)) }
 ";
-    let (o, entries) = compare(src, None, 10_000);
+    let (o, stats) = compare(src, None, 10_000);
     assert!(o.panic.is_some());
-    assert!(entries > 0);
+    ran_natively(stats, "test");
 }
 
 /// A `defer` reads a register that the normal path of the call overwrites afterwards: when the
@@ -171,9 +192,9 @@ fn main() {
     print(f(0))
 }
 ";
-    let (o, entries) = compare(src, None, 10_000);
+    let (o, stats) = compare(src, None, 10_000);
     assert_eq!(o.stdout, "k=7\n17\nk=5\n");
-    assert!(entries > 0);
+    ran_natively(stats, "test");
     let src = "fn g(x: int) -> int => 10 / x
 fn f(x: int) -> int {
     let mut k = x + 100

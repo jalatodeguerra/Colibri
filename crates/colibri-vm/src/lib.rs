@@ -62,10 +62,15 @@ pub use embed::SessionUndo;
 pub use fiber::VmFiber;
 pub use host::{HostClassHooks, HostFault, HostImpl};
 pub use load::EntryPart;
-pub use machine::{DEFAULT_NATIVE_STACK_BUDGET, Machine, NATIVE_AVAILABLE, NativeMode};
+#[cfg(not(feature = "native"))]
+#[doc(hidden)]
+pub use machine::native_totals;
+pub use machine::{
+    DEFAULT_NATIVE_STACK_BUDGET, Machine, NATIVE_AVAILABLE, NativeMode, NativeStats,
+};
 #[cfg(feature = "native")]
 #[doc(hidden)]
-pub use native::NativeStats;
+pub use native::native_totals;
 pub use profile::{PROFILE_SLICE, Profile, ProfileSample, ProfileWeight};
 pub use rc::{RcLine, RcProfile};
 pub use source::{

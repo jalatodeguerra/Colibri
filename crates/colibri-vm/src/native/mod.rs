@@ -44,7 +44,7 @@ use crate::bytecode::{Chunk, Op};
 use crate::fiber::VmFiber;
 use crate::machine::Machine;
 
-use crate::machine::NativeMode;
+use crate::machine::{NativeMode, NativeStats};
 
 /// Chunks with more instructions or registers than this are never compiled (register allocation
 /// time grows faster than linearly).
@@ -299,17 +299,68 @@ pub(crate) struct NativeState {
     pub stats: NativeStats,
 }
 
+#[cfg(feature = "native-test-env")]
+mod totals {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub static COMPILED: AtomicU64 = AtomicU64::new(0);
+    pub static ENTRIES: AtomicU64 = AtomicU64::new(0);
+    pub static EXITS: AtomicU64 = AtomicU64::new(0);
+    pub static DEOPTS: AtomicU64 = AtomicU64::new(0);
+    pub static DECLINED: AtomicU64 = AtomicU64::new(0);
+
+    pub fn add(s: &super::NativeStats) {
+        COMPILED.fetch_add(s.compiled, Relaxed);
+        ENTRIES.fetch_add(s.entries, Relaxed);
+        EXITS.fetch_add(s.exits, Relaxed);
+        DEOPTS.fetch_add(s.deopts, Relaxed);
+        DECLINED.fetch_add(s.declined, Relaxed);
+    }
+}
+
+/// With `native-test-env`, every machine adds its counters to process-wide totals when it goes, so
+/// that a test suite can say how much of what it ran was native.
+#[cfg(feature = "native-test-env")]
+impl Drop for NativeState {
+    fn drop(&mut self) {
+        totals::add(&self.stats);
+    }
+}
+
+/// The counters of all machines dropped so far in this process (`native-test-env` only; zero
+/// otherwise).
+#[doc(hidden)]
+pub fn native_totals() -> NativeStats {
+    #[cfg(feature = "native-test-env")]
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        NativeStats {
+            compiled: totals::COMPILED.load(Relaxed),
+            entries: totals::ENTRIES.load(Relaxed),
+            exits: totals::EXITS.load(Relaxed),
+            deopts: totals::DEOPTS.load(Relaxed),
+            declined: totals::DECLINED.load(Relaxed),
+        }
+    }
+    #[cfg(not(feature = "native-test-env"))]
+    NativeStats::default()
+}
+
 impl NativeState {
-    /// A machine starts with the native tier off, except under `COLIBRI_TEST_NATIVE`, which the
-    /// test suites use to run everything they have natively (`always`, `auto` or `off`). It is
-    /// a test hook, not a setting: the command line has `--native` and embedders have
-    /// `VmBuilder::native`.
+    /// A machine starts with the native tier off. With the `native-test-env` feature (the test
+    /// suites' only), `COLIBRI_TEST_NATIVE` (`always`, `auto` or `off`) sets the mode instead, to
+    /// run everything a suite has natively. It is a test hook, not a setting: the command line
+    /// has `--native` and embedders have `VmBuilder::native`; the library reads no environment
+    /// variable otherwise.
     pub(crate) fn from_env() -> NativeState {
+        #[cfg(feature = "native-test-env")]
         let mode = match std::env::var("COLIBRI_TEST_NATIVE").as_deref() {
             Ok("always") => NativeMode::Always,
             Ok("auto") => NativeMode::Auto,
             _ => NativeMode::Off,
         };
+        #[cfg(not(feature = "native-test-env"))]
+        let mode = NativeMode::Off;
         NativeState {
             mode,
             jit: None,
@@ -325,21 +376,6 @@ impl NativeState {
     pub(crate) fn new_generation(&mut self) {
         self.jit = None;
     }
-}
-
-/// Counters for tests and reports.
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct NativeStats {
-    /// Chunks compiled (a recompile counts again).
-    pub compiled: u64,
-    /// Entries into native code from the interpreter.
-    pub entries: u64,
-    /// Exits (and throws) that came back to the interpreter.
-    pub exits: u64,
-    /// Of those, deopts.
-    pub deopts: u64,
-    /// Chunks the compiler declined.
-    pub declined: u64,
 }
 
 /// What the interpreter does after it offered a frame to native code.

@@ -38,6 +38,9 @@ pub struct Outcome {
     /// How many safepoints ran (`Options::safepoint_slice`).
     #[doc(hidden)] // testing only, no stability promise
     pub safepoints: u64,
+    /// What the native tier did (all zero without the `native` feature or in mode `Off`).
+    #[doc(hidden)] // testing only, no stability promise
+    pub native: crate::machine::NativeStats,
 }
 
 /// How [`run_source_with`] runs a program.
@@ -151,18 +154,17 @@ pub fn run_source(src: &str) -> Outcome {
 }
 
 pub fn run_source_with(src: &str, options: &Options) -> Outcome {
-    run_source_native(src, options, None).0
+    run_source_native(src, options, None)
 }
 
-/// [`run_source_with`] under a given native-tier mode (`None`: the machine's default), and how
-/// many times native code was entered (0 without the `native` feature). For tests that compare
-/// the tiers.
+/// [`run_source_with`] under a given native-tier mode (`None`: the machine's default), with the
+/// counters of the native tier in `Outcome::native`. For tests that compare the tiers.
 #[doc(hidden)] // testing only, no stability promise
 pub fn run_source_native(
     src: &str,
     options: &Options,
     mode: Option<crate::machine::NativeMode>,
-) -> (Outcome, u64) {
+) -> Outcome {
     let (program, sources) = match check_source(src) {
         Ok(ok) => ok,
         Err(errors) => {
@@ -171,7 +173,7 @@ pub fn run_source_native(
                 compile_error: true,
                 ..Outcome::default()
             };
-            return (o, 0);
+            return o;
         }
     };
     let out = Shared::default();
@@ -209,10 +211,7 @@ pub fn run_source_native(
     let safepoints = machine
         .core()
         .safepoint_hits(colibri_core::safepoint::SafepointKind::Profiler);
-    #[cfg(feature = "native")]
-    let entries = machine.native_stats().entries;
-    #[cfg(not(feature = "native"))]
-    let entries = 0;
+    let native = machine.native_stats();
     machine.shutdown();
     let drops = machine.core_mut().take_trace();
     let (panic, trace) = match failure {
@@ -236,7 +235,7 @@ pub fn run_source_native(
         None => (None, Vec::new()),
     };
     let stdout = String::from_utf8_lossy(&out.0.borrow()).into_owned();
-    let outcome = Outcome {
+    Outcome {
         stdout,
         panic,
         trace,
@@ -245,6 +244,6 @@ pub fn run_source_native(
         steps,
         leaf_runs,
         safepoints,
-    };
-    (outcome, entries)
+        native,
+    }
 }

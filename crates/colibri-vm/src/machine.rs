@@ -31,6 +31,22 @@ pub enum NativeMode {
     Always,
 }
 
+/// Counters for tests and reports.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[doc(hidden)] // testing and reports only, no stability promise
+pub struct NativeStats {
+    /// Chunks compiled (a recompile counts again).
+    pub compiled: u64,
+    /// Entries into native code from the interpreter.
+    pub entries: u64,
+    /// Exits (and throws) that came back to the interpreter.
+    pub exits: u64,
+    /// Of those, deopts.
+    pub deopts: u64,
+    /// Chunks the compiler declined.
+    pub declined: u64,
+}
+
 /// Whether this build has the native tier.
 pub const NATIVE_AVAILABLE: bool = cfg!(feature = "native");
 
@@ -196,6 +212,13 @@ impl Machine {
     #[cfg(not(feature = "native"))]
     pub fn set_native(&mut self, _mode: NativeMode) {}
 
+    /// The counters of the native tier (all zero without the `native` feature).
+    #[doc(hidden)]
+    #[cfg(not(feature = "native"))]
+    pub fn native_stats(&self) -> NativeStats {
+        NativeStats::default()
+    }
+
     /// Sets the size of the native stacks that host functions called from coroutines run on
     /// (default 1 MiB). Stacks pooled at another size are dropped at the next call.
     pub fn set_host_stack_size(&mut self, bytes: usize) {
@@ -337,4 +360,11 @@ impl Machine {
         let slot = self.fns.get(f.0 as usize)?;
         Some(slot.chunk(Some(f), &self.env))
     }
+}
+
+/// Without the `native` feature there is nothing to count.
+#[cfg(not(feature = "native"))]
+#[doc(hidden)]
+pub fn native_totals() -> NativeStats {
+    NativeStats::default()
 }

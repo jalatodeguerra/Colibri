@@ -36,6 +36,7 @@ default = ["ffi"]
 ffi = ["colibri-runtime/ffi"]
 # The native tier (`--native`, `COLIBRI_NATIVE`): off by default, and off at run time unless asked.
 native = ["colibri-runtime/native"]
+native-test-env = ["colibri-runtime/native-test-env"]
 
 [[bin]]
 name = "colibri"
