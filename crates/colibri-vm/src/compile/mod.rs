@@ -576,6 +576,7 @@ impl<'a> FnCompiler<'a> {
         }
         if env.debug.is_none() {
             fuse_returns(&chunk.code);
+            fuse_unpacks(&chunk.code, nlocals);
         }
         // The dispatch loop indexes registers unchecked; this is what makes that sound.
         chunk.verify_registers().map_err(Fail::Message)?;
@@ -1487,6 +1488,23 @@ impl<'a> FnCompiler<'a> {
             });
         }
         out.into_boxed_slice()
+    }
+}
+
+/// `Unpack t s i; Move l t` (a pattern's binding of a part of its scrutinee) becomes `UnpackMove l s i`
+/// on the `Unpack`, for a temporary `t`: one dispatch less, and the same reference counts (the
+/// part is cloned once, into `l`). The `Move` stays for a jump that lands on it; `t` is empty
+/// after it in either form, so the fused one only does not write it.
+fn fuse_unpacks(code: &[std::cell::Cell<Op>], nlocals: usize) {
+    for i in 0..code.len().saturating_sub(1) {
+        if let Op::Unpack { d: t, s, i: part } = code[i].get()
+            && let Op::Move { d: l, s: from } = code[i + 1].get()
+            && from == t
+            && usize::from(t) >= nlocals
+            && l != s
+        {
+            code[i].set(Op::UnpackMove { l, s, i: part });
+        }
     }
 }
 

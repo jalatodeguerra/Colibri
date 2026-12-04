@@ -883,6 +883,101 @@ fn returning_a_copy_of_a_register_is_one_instruction() {
     assert_eq!(out.stdout, "144\n5\n1 2\n");
 }
 
+const UNPACK_DROP: &str = r#"
+class Res {
+    id: int
+}
+impl Drop for Res {
+    fn drop(self) {
+        print("drop res {self.id}")
+    }
+}
+class Node {
+    res: Res
+    next: Node?
+}
+
+fn build(n: int) -> Node? {
+    let mut head: Node? = none
+    for i in 0..n {
+        head = some(Node { res: Res { id: i }, next: head })
+    }
+    return head
+}
+
+fn main() {
+    let mut cur = build(3)
+    while let some(n) = cur {
+        print("visit {n.res.id}")
+        cur = n.next
+        print("after reassign {n.res.id}")
+    }
+    print("done")
+}
+"#;
+
+/// `while let some(n) = cur` binds `n` with one reference of its own (`UnpackMove`), and the body
+/// reassigns `cur`: the node dies, and so does the `Drop` field it holds, at the end of the
+/// iteration, when `n` goes, and not in the middle of `cur = n.next`.
+#[test]
+fn a_pattern_binding_keeps_its_own_reference_while_the_scrutinee_is_reassigned() {
+    let disassembly = disassembly_of(UNPACK_DROP, "main");
+    assert!(disassembly.contains("UnpackMove"), "{disassembly}");
+    let out = crate::source::run_source(UNPACK_DROP);
+    assert_eq!(out.panic, None);
+    assert_eq!(
+        out.stdout,
+        "visit 2\nafter reassign 2\ndrop res 2\nvisit 1\nafter reassign 1\ndrop res 1\nvisit 0\nafter reassign 0\ndrop res 0\ndone\n"
+    );
+}
+
+const BINDINGS: &str = r#"
+class Node {
+    id: int
+}
+impl Drop for Node {
+    fn drop(self) {
+        print("drop {self.id}")
+    }
+}
+enum Pair {
+    Two(Node, Node),
+    One(Node),
+}
+fn sum(p: Pair) -> int {
+    match p {
+        Two(a, b) => {
+            print("two")
+            return a.id + b.id
+        }
+        One(a) => return a.id
+    }
+}
+fn tuple() -> int {
+    let t = (Node { id: 1 }, 10, Node { id: 2 })
+    let (x, n, y) = t
+    return x.id + n + y.id
+}
+fn main() {
+    print(sum(Pair.Two(Node { id: 3 }, Node { id: 4 })))
+    print(sum(Pair.One(Node { id: 5 })))
+    print(tuple())
+}
+"#;
+
+/// A pattern that binds several parts (two objects of a variant, the parts of a tuple) takes
+/// each from its own register: `UnpackMove` is made only for an `Unpack` whose `Move` takes its
+/// temporary, and every other binding keeps its own instructions.
+#[test]
+fn patterns_that_bind_several_parts_take_each_from_its_own_register() {
+    let out = crate::source::run_source(BINDINGS);
+    assert_eq!(out.panic, None);
+    assert_eq!(
+        out.stdout,
+        "two\n7\ndrop 4\ndrop 3\n5\ndrop 5\ndrop 1\ndrop 2\n13\n"
+    );
+}
+
 #[test]
 fn a_fused_update_in_a_loop_never_writes_through_an_alias() {
     // `q` holds the struct the loop starts with. The first `step` copies it (the struct is

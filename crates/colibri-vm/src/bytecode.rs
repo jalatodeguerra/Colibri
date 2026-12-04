@@ -901,6 +901,14 @@ pub enum Op {
         s: Reg,
         i: u16,
     },
+    /// `Unpack t s i; Move l t` as one instruction on the `Unpack` (`fuse_unpacks`): the part
+    /// goes straight to `l`, and the `Move` after it is skipped. It stands in the place of the
+    /// `Unpack` (which is gone), so a value of another shape is an internal error here.
+    UnpackMove {
+        l: Reg,
+        s: Reg,
+        i: u16,
+    },
 
     // ---- unwinding (vm-plan §2.4) ----
     /// Jumps over a deferred statement when the budget grace is used up.
@@ -1336,6 +1344,7 @@ impl Op {
             | Op::TestRange { .. }
             | Op::TestConst { .. }
             | Op::Unpack { .. }
+            | Op::UnpackMove { .. }
             | Op::CheckHooks
             | Op::DropCheck { .. }
             | Op::FoldHooks
@@ -1496,7 +1505,8 @@ impl Op {
             | Op::StrStartsWithK { d, s, .. }
             | Op::ListPush { l: d, v: s }
             | Op::ListPushMove { l: d, v: s }
-            | Op::Unpack { d, s, .. } => end(&[d, s]),
+            | Op::Unpack { d, s, .. }
+            | Op::UnpackMove { l: d, s, .. } => end(&[d, s]),
             Op::StrStartsWith { d, s, p } => end(&[d, s, p]),
             Op::AddFieldF { d, l, b, .. }
             | Op::SubFieldF { d, l, b, .. }
@@ -1959,6 +1969,7 @@ impl Chunk {
             Op::TestRange { r, site } => format!("TestRange r{r} {}", self.site_text(site)),
             Op::TestConst { r, g } => format!("TestConst r{r} g{g}"),
             Op::Unpack { d, s, i } => format!("Unpack r{d} r{s} .{i}"),
+            Op::UnpackMove { l, s, i } => format!("UnpackMove r{l} r{s} .{i}"),
             Op::SkipIfDead { off } => format!("SkipIfDead -> {:04}", target(off.into())),
             Op::CheckHooks => "CheckHooks".to_string(),
             Op::DropCheck { r } => format!("DropCheck r{r}"),

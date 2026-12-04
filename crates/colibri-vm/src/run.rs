@@ -1088,6 +1088,26 @@ impl Machine {
                     }
                 }
 
+                Op::UnpackMove { l, s, i } => {
+                    let i = usize::from(i);
+                    let part = match rd!(s) {
+                        Value::Enum(e) => e.payload.get(i).cloned(),
+                        Value::SomeObj(o) if i == 0 => Some(Value::Obj(Rc::clone(o))),
+                        Value::Tuple(items) => items.get(i).cloned(),
+                        Value::Struct(st) => st.fields.get(i).cloned(),
+                        Value::Obj(o) => o.field(i),
+                        _ => None,
+                    };
+                    match part {
+                        Some(v) => {
+                            put!(l, v);
+                            skip!(1);
+                        }
+                        // This instruction stands where the `Unpack` was: it reports for it.
+                        None => internal!("a pattern on a value of another shape"),
+                    }
+                }
+
                 Op::SkipIfDead { off } => {
                     if self.core.cleanups_are_dead() {
                         jump!(off);
