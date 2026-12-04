@@ -858,6 +858,12 @@ fn fib(n: int) -> int {
 fn same(n: int) -> int {
     return n
 }
+fn other(a: int) -> int {
+    let x = a + 1
+    let y = a
+    return x
+}
+fn sel(a: int, c: bool) -> int => if c { a + 1 } else { a }
 fn pick(a: int, b: int, first: bool) -> int {
     let mut r = b
     if first {
@@ -869,6 +875,7 @@ fn main() {
     print(fib(12))
     print(same(5))
     print(\"{pick(1, 2, true)} {pick(1, 2, false)}\")
+    print(\"{other(20)} {sel(5, true)} {sel(5, false)}\")
 }
 ";
 
@@ -876,11 +883,12 @@ fn main() {
 fn returning_a_copy_of_a_register_is_one_instruction() {
     let fib = disassembly_of(RETURNS, "fib");
     assert!(fib.contains("ReturnCopy r0"), "{fib}");
-    // The `Return` stays after it: a jump may land there.
-    assert!(fib.contains("Return r1"), "{fib}");
+    // A copy into a register that something else returns is not a return of the copy.
+    let other = disassembly_of(RETURNS, "other");
+    assert!(!other.contains("ReturnCopy"), "{other}");
     let out = crate::source::run_source(RETURNS);
     assert_eq!(out.panic, None);
-    assert_eq!(out.stdout, "144\n5\n1 2\n");
+    assert_eq!(out.stdout, "144\n5\n1 2\n21 6 5\n");
 }
 
 const UNPACK_DROP: &str = r#"

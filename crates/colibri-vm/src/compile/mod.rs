@@ -574,6 +574,8 @@ impl<'a> FnCompiler<'a> {
         if chunk.leaf.is_none() && env.debug.is_none() && plain {
             fuse_field_ops(&chunk.code, nlocals);
         }
+        // After `Leaf::build`, which reads plain `Copy`/`Return` and knows no fused form. The
+        // fused ops are made after emission, so none is in `cannot_fail` (it is read while emitting).
         if env.debug.is_none() {
             fuse_returns(&chunk.code);
             fuse_unpacks(&chunk.code, nlocals);
