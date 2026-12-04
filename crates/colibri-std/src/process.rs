@@ -308,26 +308,17 @@ impl Proc {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(child.id() as libc::pid_t);
-            // Ctrl-C does not reach a group of its own: a handler ends it with us.
-            crate::signals::ensure_installed();
+            // Ctrl-C does not reach a group of its own: where this process hands its signals
+            // to the program (`colibri run`), a handler ends the group with us. A host that
+            // embeds the language keeps its signals and handles its children itself.
+            if crate::signals::owned() {
+                crate::signals::ensure_installed();
+            }
         }
         Proc {
             child,
             group,
             reaped: false,
-        }
-    }
-
-    /// Notes that the leader was collected: its group is no longer ours to signal.
-    fn collected(&mut self) {
-        self.reaped = true;
-        #[cfg(unix)]
-        if self.group {
-            let id = self.child.id() as libc::pid_t;
-            GROUPS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .retain(|g| *g != id);
         }
     }
 
@@ -350,22 +341,53 @@ impl Proc {
             // Fails when it has already ended, which is fine.
             let _ = self.child.kill();
         }
+        self.unregister();
         let status = self.child.wait();
-        self.collected();
+        self.reaped = true;
         status
     }
 
+    /// Takes the group out of `GROUPS`, before the leader is collected, so that a signal can
+    /// never be sent to a number that has just been released.
+    fn unregister(&self) {
+        #[cfg(unix)]
+        if self.group {
+            let id = self.child.id() as libc::pid_t;
+            GROUPS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|g| *g != id);
+        }
+    }
+
     fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        // With the list locked, so that a signal cannot send to the group between the leader
+        // being collected and the group leaving the list.
+        #[cfg(unix)]
+        let mut groups = self.group.then(|| {
+            GROUPS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
         let status = self.child.try_wait()?;
         if status.is_some() {
-            self.collected();
+            self.reaped = true;
+            #[cfg(unix)]
+            if let Some(groups) = groups.as_mut() {
+                let id = self.child.id() as libc::pid_t;
+                groups.retain(|g| *g != id);
+            }
         }
         Ok(status)
     }
 
     fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        // Waits without collecting first (where the system can), so that the group stays
+        // registered, and signalled, while this blocks.
+        block_until_ended(self.child.id());
+        self.unregister();
         let status = self.child.wait();
-        self.collected();
+        self.reaped = true;
         status
     }
 }
@@ -373,7 +395,7 @@ impl Proc {
 impl Drop for Proc {
     fn drop(&mut self) {
         if !self.reaped {
-            self.collected();
+            self.unregister();
         }
     }
 }

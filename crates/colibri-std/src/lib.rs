@@ -172,6 +172,10 @@ pub fn install_with(vm: &mut Vm, config: StdConfig) -> Result<(), Error> {
             message: "the standard library is already installed".to_string(),
         });
     }
+    #[cfg(not(target_family = "wasm"))]
+    if config.signals == SignalMode::Process {
+        signals::claim_process_signals();
+    }
     vm.insert_state(config::State::new(config));
     for source in sources() {
         vm.std_source_module(source.name, source.text);

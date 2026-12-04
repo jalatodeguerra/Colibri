@@ -1167,33 +1167,90 @@ stop(gc)
 }
 
 /// A `group` program leads a session of its own (no controlling terminal); by default it is in
-/// ours.
+/// ours. The system is asked in Rust (`getsid`), while the programs are still alive.
 #[cfg(unix)]
 #[test]
 fn a_group_program_leads_a_session_of_its_own() {
-    let printed = run_with_pids(
-        "session",
-        "",
-        r#"
-let args = ["-c", "ps -o pid= -o sid= -p $$"]
-let mut o = process.options()
-o.group = true
-let a = process.run_with("sh", args, o) or |e| { panic(e.message()) }
-print(a.stdout.trim())
-let b = process.run("sh", args) or |e| { panic(e.message()) }
-print(b.stdout.trim())
-"#,
+    let scratch = Scratch::new("session");
+    let dir = colibri_text(&scratch.0.to_string_lossy());
+    let source = format!(
+        r#"import process
+import fs
+
+fn main() {{
+    let mut o = process.options()
+    o.group = true
+    let a = process.spawn_with("sleep", ["30"], o) or |e| {{ panic(e.message()) }}
+    let b = process.spawn("sleep", ["30"]) or |e| {{ panic(e.message()) }}
+    let _ = fs.write("{dir}/pids.tmp", "{{a.id()}} {{b.id()}}\n")
+    let _ = fs.rename("{dir}/pids.tmp", "{dir}/pids")
+    let mut i = 0
+    while !fs.exists("{dir}/go") && i < 3000 {{
+        wait(0.01)
+        i += 1
+    }}
+}}
+"#
     );
-    let ids = |line: &str| -> Vec<u64> {
-        line.split_whitespace()
-            .map(|n| n.parse().unwrap())
-            .collect()
+    // The `Vm` stays on its thread; the pids come back in a file.
+    let worker = std::thread::spawn(move || {
+        let (mut vm, _) = vm(&[colibri::Cap::Os, colibri::Cap::Fs]);
+        run(&mut vm, &source)
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let line = loop {
+        if let Ok(text) = std::fs::read_to_string(scratch.0.join("pids")) {
+            break text;
+        }
+        assert!(std::time::Instant::now() < deadline, "no pids in time");
+        std::thread::sleep(std::time::Duration::from_millis(10));
     };
-    let lines: Vec<&str> = printed.lines().collect();
-    let own = ids(lines[0]);
-    assert_eq!(own[0], own[1], "a group program is its session's leader");
-    let inherited = ids(lines[1]);
-    assert_ne!(inherited[0], inherited[1], "by default the session is ours");
+    let ids: Vec<libc::pid_t> = line
+        .split_whitespace()
+        .map(|n| n.parse().unwrap())
+        .collect();
+    // SAFETY: plain system calls on processes of this test.
+    let (own, inherited, ours) =
+        unsafe { (libc::getsid(ids[0]), libc::getsid(ids[1]), libc::getsid(0)) };
+    std::fs::write(scratch.0.join("go"), "x").unwrap();
+    worker.join().unwrap().unwrap();
+    assert_eq!(own, ids[0], "a group program is its session's leader");
+    assert_eq!(inherited, ours, "by default the session is ours");
+}
+
+/// A `Vm` that is embedded keeps the signals of its host: a `group` child must not make
+/// the library install handlers for SIGINT and SIGTERM (`colibri run` does, see the
+/// CLI's tests/signals.rs).
+#[cfg(unix)]
+#[test]
+fn a_group_child_in_an_embedded_vm_installs_no_signal_handler() {
+    let disposition = |signal: libc::c_int| {
+        // SAFETY: reads the current action; `sigaction` is zeroed plain data.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(signal, std::ptr::null(), &mut old);
+            old.sa_sigaction
+        }
+    };
+    let before = (disposition(libc::SIGINT), disposition(libc::SIGTERM));
+    let (mut vm, out) = vm(&[colibri::Cap::Os]);
+    run(
+        &mut vm,
+        r#"import process
+
+fn main() {
+    let mut o = process.options()
+    o.group = true
+    let c = process.spawn_with("sleep", ["30"], o) or |e| { panic(e.message()) }
+    let r = c.kill() or |e| { panic(e.message()) }
+    print(r.status != 0)
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(out.contents(), "true\n");
+    let after = (disposition(libc::SIGINT), disposition(libc::SIGTERM));
+    assert_eq!(before, after, "the host's signal handlers were replaced");
 }
 
 /// The same promptness where the grandchild is a `ping` of `cmd` (there is no group there:

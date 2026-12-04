@@ -159,6 +159,19 @@ pub(crate) fn subscribe() -> Result<StrChannel, String> {
     Ok(HUB.subscribe())
 }
 
+/// Whether this process hands its termination signals to a program (`SignalMode::Process`, the
+/// `colibri` tool): set once by the `install` of such a `Vm`. A host that embeds the language
+/// keeps its signals, so nothing of ours is installed for it.
+static OWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn claim_process_signals() {
+    OWNED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn owned() -> bool {
+    OWNED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Installs the operating system's handler without subscribing a channel, so that a signal
 /// that would end the process first kills the process groups of `process` children. Without a
 /// channel held, the signal then does what it would have done without a handler. Errors are
