@@ -84,7 +84,8 @@ type Parking = (*mut Machine, *mut VmFiber);
 type Y = Yielder<Resume, Parking>;
 /// What a host function's stack hands back when it ends: its result, or the payload of a Rust
 /// panic it did not catch. The payload travels as a value, never as an unwinding exception
-/// across the switch. (Issue 93 was not that: see `commit_switch_headroom`.)
+/// across the switch. (Issue 93, <https://github.com/jalatodeguerra/leo/issues/93>, was most
+/// likely not that but a stale stack limit: see `commit_switch_headroom`.)
 type Ended = Result<Result<Value, HostFault>, Box<dyn std::any::Any + Send>>;
 type Co = Coroutine<Resume, Parking, Ended, DefaultStack>;
 
@@ -290,6 +291,12 @@ thread_local! {
 /// page (`__chkstk` touches every page between `TEB.StackLimit` and the new stack pointer in
 /// order), so the kernel lowers the limit before anything saves it, and the switch's pushes land
 /// in committed pages. The probe costs a compare when the stack is already committed that far.
+///
+/// The defect is corosensei's (0.3.4, the latest release): its switch could touch the word below
+/// the stack pointer before it saves `gs:[0x10]` (as `__chkstk` does), or save it after its last
+/// push. Once a release does, this probe can go. The test
+/// `without_the_headroom_switches_at_every_offset_keep_the_stack_limit` (in
+/// `tests/host_async.rs`, run by CI on Windows) shows the defect without the probe.
 #[cfg(windows)]
 #[inline]
 fn commit_switch_headroom() {
@@ -309,8 +316,9 @@ fn commit_switch_headroom() {
 #[inline(always)]
 fn commit_switch_headroom() {}
 
-/// Makes this thread's switches skip [`commit_switch_headroom`], to show the defect it prevents
-/// (tests only; it does nothing but on Windows).
+/// Makes this thread's switches skip [`commit_switch_headroom`], to show the defect it prevents.
+/// For tests only: a program that sets it brings issue 93 back on Windows (it does nothing
+/// elsewhere).
 #[doc(hidden)]
 pub fn skip_switch_headroom(skip: bool) {
     #[cfg(windows)]

@@ -886,10 +886,16 @@ mod win {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Shape {
+    /// The host function returns at once: the switch back puts the thread's limit back and the
+    /// run goes on without an exception, so the check after the run sees the stale limit every
+    /// time a switch touched the guard page. The shape that shows the defect deterministically.
+    ReturnAtOnce,
     /// The host function panics at once: the panic is raised again right after the switch back,
-    /// at the switch's depth (the shape of `a_panic_out_of_a_host_function_...` and of the stress).
+    /// at the switch's depth (the shape of `a_panic_out_of_a_host_function_...` and of the stress,
+    /// and of issue 93). It shows the defect only by ending the process (0xe06d7363): the throw
+    /// either is rejected, or goes a page deeper and repairs the limit before any check.
     PanicAtOnce,
     /// The host function waits, then panics: the same on the host stack, after it was resumed.
     PanicAfterWait,
@@ -903,18 +909,56 @@ fn note(problems: &RefCell<Vec<String>>, shape: Shape, step: usize, place: &str)
     if let Some(p) = stack_limit_problem() {
         problems
             .borrow_mut()
-            .push(format!("{shape:?} step {step}, {place}: {p}"));
+            .push(format!("issue 93: {shape:?} step {step}, {place}: {p}"));
     }
 }
 
+/// The thread's `TEB.StackLimit` on Windows (0 elsewhere): where its committed stack ends now.
+fn stack_frontier() -> usize {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    return win::teb_stack().1;
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    0
+}
+
+/// Whether the thread's stack was committed below `frontier` (a [`stack_frontier`]) since: the
+/// limit went down, or the page under it is no longer a guard page (a stale limit). Never
+/// elsewhere.
+fn committed_below(frontier: usize) -> bool {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        win::teb_stack().1 < frontier
+            || win::page_state(frontier - 1).is_some_and(|(state, protect)| {
+                state == win::MEM_COMMIT && protect & win::PAGE_GUARD == 0
+            })
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        let _ = frontier;
+        false
+    }
+}
+
+/// What one round of the sweep gives.
+struct Round {
+    /// What [`stack_limit_problem`] found after the switches back.
+    problems: Vec<String>,
+    /// How far below the top of the round's thread the run started: the sweep checks that it
+    /// moves by 16 bytes a step.
+    offset: usize,
+    /// Whether the run committed new pages of the thread's stack (Windows only): a round that did
+    /// not cannot have hit the defect.
+    grew: bool,
+}
+
 /// One round of the sweep, on a thread of its own (a fresh stack, whose deepest point so far is
-/// what the round does): `shape` at `step`. Gives what [`stack_limit_problem`] found after the
-/// switches back.
-fn frontier_round(step: usize, shape: Shape, skip_headroom: bool) -> Vec<String> {
+/// what the round does): `shape` at `step`, with `top` the address of a local at the start of
+/// the thread.
+fn frontier_round(step: usize, shape: Shape, skip_headroom: bool, top: usize) -> Round {
     colibri_vm::skip_switch_headroom(skip_headroom);
     let problems = Rc::new(RefCell::new(Vec::new()));
     let src = match shape {
-        Shape::PanicAtOnce | Shape::PanicAfterWait => {
+        Shape::ReturnAtOnce | Shape::PanicAtOnce | Shape::PanicAfterWait => {
             "fn worker() {\n    nap(1)\n}\nfn main() {\n    let _c = go worker()\n}\n"
         }
         Shape::Callback => {
@@ -923,37 +967,40 @@ fn frontier_round(step: usize, shape: Shape, skip_headroom: bool) -> Vec<String>
     };
     // Loading happens here, above the sweep: in a debug build it goes less deep than the run.
     let (mut m, p, _out) = load(src, 200);
-    let nap: HostImpl = match shape {
-        Shape::PanicAtOnce => Rc::new(
-            |_: &mut Machine, _: &mut VmFiber, _: Vec<Value>| -> Result<Value, HostFault> {
-                panic!("a panic at once")
+    // A first run, also above the sweep, waits once and returns: it leaves a host stack in the
+    // pool and the pool's worker started, so that the run of the sweep maps no stack and starts
+    // no thread before its switch, which is then the deepest point of the thread's stack.
+    let warm = Rc::new(std::cell::Cell::new(true));
+    let nap: HostImpl = {
+        let problems = Rc::clone(&problems);
+        let warm = Rc::clone(&warm);
+        Rc::new(
+            move |m: &mut Machine, f: &mut VmFiber, args: Vec<Value>| -> Result<Value, HostFault> {
+                let n = int(&args[0]);
+                let mut result = None;
+                if warm.get() {
+                    result = Some(m.await_external(f, move || n * 10));
+                } else {
+                    match shape {
+                        Shape::ReturnAtOnce => result = Some(Ok(n * 10)),
+                        Shape::PanicAtOnce => panic!("a panic at once"),
+                        // The park happens at every offset of a page too, on the host stack.
+                        Shape::PanicAfterWait | Shape::Callback => at_depth(step, &mut || {
+                            let r = m.await_external(f, move || n * 10);
+                            note(&problems, shape, step, "host stack, after the wait");
+                            if shape == Shape::PanicAfterWait {
+                                panic!("a panic after the wait");
+                            }
+                            result = Some(r);
+                        }),
+                    }
+                }
+                result
+                    .expect("the call ran")
+                    .map(Value::Int)
+                    .map_err(|_| HostFault::Cancel)
             },
-        ),
-        Shape::PanicAfterWait | Shape::Callback => {
-            let problems = Rc::clone(&problems);
-            Rc::new(
-                move |m: &mut Machine,
-                      f: &mut VmFiber,
-                      args: Vec<Value>|
-                      -> Result<Value, HostFault> {
-                    let n = int(&args[0]);
-                    let mut result = None;
-                    // The park happens at every offset of a page too, on the host stack.
-                    at_depth(step, &mut || {
-                        let r = m.await_external(f, move || n * 10);
-                        note(&problems, shape, step, "host stack, after the wait");
-                        if matches!(shape, Shape::PanicAfterWait) {
-                            panic!("a panic after the wait");
-                        }
-                        result = Some(r);
-                    });
-                    result
-                        .expect("the wait ran")
-                        .map(Value::Int)
-                        .map_err(|_| HostFault::Cancel)
-                },
-            )
-        }
+        )
     };
     m.set_host_fn(NAP, nap);
     m.set_host_fn(
@@ -971,14 +1018,24 @@ fn frontier_round(step: usize, shape: Shape, skip_headroom: bool) -> Vec<String>
             },
         ),
     );
+    run_main(&mut m, &p).expect("the first run");
+    finish(&mut m);
+    warm.set(false);
+    let (mut offset, mut grew) = (0, false);
     at_depth(step, &mut || {
+        let here = 0u8;
+        offset = top - std::hint::black_box(&raw const here) as usize;
+        let frontier = stack_frontier();
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_main(&mut m, &p).expect("main");
             finish(&mut m);
         }));
+        grew = committed_below(frontier);
         match (shape, run) {
-            (Shape::Callback, Ok(())) => {}
-            (Shape::Callback, Err(payload)) => std::panic::resume_unwind(payload),
+            (Shape::ReturnAtOnce | Shape::Callback, Ok(())) => {}
+            (Shape::ReturnAtOnce | Shape::Callback, Err(payload)) => {
+                std::panic::resume_unwind(payload)
+            }
             (_, Ok(())) => panic!("{shape:?} step {step}: the panic did not come out"),
             (_, Err(payload)) => {
                 assert!(payload.downcast_ref::<&str>().is_some(), "{shape:?} {step}");
@@ -988,30 +1045,34 @@ fn frontier_round(step: usize, shape: Shape, skip_headroom: bool) -> Vec<String>
     });
     drop(m);
     colibri_vm::skip_switch_headroom(false);
-    problems.borrow().clone()
+    let problems = problems.borrow().clone();
+    Round {
+        problems,
+        offset,
+        grew,
+    }
 }
 
-/// Every step of the sweep in the three shapes, each on a thread of its own, eight threads at a
-/// time. Gives what was found wrong with the stack limits.
-fn frontier_sweep(skip_headroom: bool) -> Vec<String> {
+/// Every step of the sweep in each of `shapes`, each on a thread of its own, eight threads at a
+/// time. Gives what was found wrong with the stack limits, and with the sweep itself.
+fn frontier_sweep(skip_headroom: bool, shapes: &[Shape]) -> Vec<String> {
     // The panics are expected: the hook prints nothing for the threads of the sweep.
     with_quiet_hook(|| {
         #[cfg(all(windows, target_arch = "x86_64"))]
         let watch = win::PanicWatch::install();
         #[allow(unused_mut)]
-        let mut found = sweep_threads(skip_headroom);
+        let mut found = sweep_threads(skip_headroom, shapes);
         #[cfg(all(windows, target_arch = "x86_64"))]
         found.extend(watch.seen());
         found
     })
 }
 
-fn sweep_threads(skip_headroom: bool) -> Vec<String> {
+fn sweep_threads(skip_headroom: bool, shapes: &[Shape]) -> Vec<String> {
     let rounds: Vec<(usize, Shape)> = (0..SWEEP_STEPS)
-        .flat_map(|s| {
-            [Shape::PanicAtOnce, Shape::PanicAfterWait, Shape::Callback].map(move |sh| (s, sh))
-        })
+        .flat_map(|s| shapes.iter().map(move |&sh| (s, sh)))
         .collect();
+    let total = rounds.len();
     let rounds = Arc::new(std::sync::Mutex::new(rounds));
     let start = Instant::now();
     let handles: Vec<_> = (0..8)
@@ -1019,35 +1080,65 @@ fn sweep_threads(skip_headroom: bool) -> Vec<String> {
             let rounds = Arc::clone(&rounds);
             std::thread::spawn(move || {
                 let mut found = Vec::new();
+                let mut done = Vec::new();
                 loop {
                     let next = rounds.lock().unwrap_or_else(|e| e.into_inner()).pop();
                     let Some((step, shape)) = next else {
-                        return found;
+                        return (found, done);
                     };
                     // A fresh thread for each round: its stack has not been deeper before.
                     let round = std::thread::spawn(move || {
                         IN_SWEEP.with(|f| f.set(true));
-                        frontier_round(step, shape, skip_headroom)
+                        let here = 0u8;
+                        let top = std::hint::black_box(&raw const here) as usize;
+                        frontier_round(step, shape, skip_headroom, top)
                     });
                     match round.join() {
-                        Ok(problems) => found.extend(problems),
+                        Ok(round) => {
+                            found.extend(round.problems);
+                            done.push((shape, step, round.offset, round.grew));
+                        }
                         Err(_) => found.push(format!("{shape:?} step {step}: the round panicked")),
                     }
                 }
             })
         })
         .collect();
-    let mut found = Vec::new();
+    let (mut found, mut done) = (Vec::new(), Vec::new());
     for h in handles {
-        found.extend(h.join().expect("a sweep thread"));
+        let (f, d) = h.join().expect("a sweep thread");
+        found.extend(f);
+        done.extend(d);
     }
+    // The sweep's reach: in every shape the run starts 16 bytes deeper a step, over a page.
+    for &shape in shapes {
+        let offsets: Vec<(usize, usize)> = done
+            .iter()
+            .filter(|d| d.0 == shape)
+            .map(|d| (d.1, d.2))
+            .collect();
+        let Some(&(_, at_0)) = offsets.iter().find(|o| o.0 == 0) else {
+            continue;
+        };
+        if let Some((step, offset)) = offsets.iter().find(|&&(st, o)| o != at_0 + 16 * st) {
+            found.push(format!(
+                "{shape:?}: the sweep does not move 16 bytes a step (step 0 at {at_0}, step \
+                 {step} at {offset} bytes below the top): it misses offsets of the page"
+            ));
+        }
+    }
+    let grew = done.iter().filter(|d| d.3).count();
+    let mut err = std::io::stderr().lock();
     let _ = writeln!(
-        std::io::stderr(),
-        "frontier sweep: {} rounds in {:?}, {} problems",
-        SWEEP_STEPS * 3,
+        err,
+        "frontier sweep {shapes:?}: {total} rounds in {:?}, {grew} of them committed new pages \
+         of their thread's stack during the run (measured on Windows only), {} problems",
         start.elapsed(),
         found.len()
     );
+    for problem in found.iter().take(12) {
+        let _ = writeln!(err, "  {problem}");
+    }
     found
 }
 
@@ -1055,24 +1146,38 @@ fn sweep_threads(skip_headroom: bool) -> Vec<String> {
 /// leave that stack's limit stale. On Windows corosensei's switch saves `TEB.StackLimit` and then
 /// pushes more words; when one of them is the first touch of the guard page, the limit it puts
 /// back is one page too high, and a panic raised in that page (as `enter` does at once with a host
-/// function's panic) ends the process with 0xe06d7363. The sweep puts the switches of the three
+/// function's panic) ends the process with 0xe06d7363. The sweep puts the switches of the four
 /// shapes at every 16-byte offset of a page, each round on a fresh thread, and checks the limits
-/// after every switch back; a round that hits the defect also ends the process. Elsewhere the
-/// limits are not checked, and the sweep runs the shapes concurrently as a plain test.
+/// after every switch back. Elsewhere the limits are not checked, and the sweep runs the shapes
+/// concurrently as a plain test.
 #[test]
 fn switches_at_every_offset_of_a_fresh_stack_page_keep_the_stack_limit() {
-    let problems = frontier_sweep(false);
+    let problems = frontier_sweep(
+        false,
+        &[
+            Shape::ReturnAtOnce,
+            Shape::PanicAtOnce,
+            Shape::PanicAfterWait,
+            Shape::Callback,
+        ],
+    );
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
-/// The same sweep without the headroom that `stacks` commits before a switch: on Windows it finds
-/// the stale limit (or the process ends with 0xe06d7363). Not run by default: it shows the defect
-/// of issue 93, by hand on Windows: `cargo test -p colibri-vm --test host_async -- --ignored
+/// The test above without the headroom that `stacks` commits before a switch: on Windows it fails,
+/// and that failure is the proof of the cause of issue 93. CI runs it on Windows and requires it to
+/// fail with a stale limit (a line that starts with `issue 93:`) or the process ending with
+/// 0xe06d7363. The shapes without a panic go first, so that their findings are printed before a
+/// panic can end the process. By hand: `cargo test -p colibri-vm --test host_async -- --ignored
 /// without_the_headroom --nocapture`.
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[test]
-#[ignore = "shows the defect of issue 93 on Windows; it may end the process"]
-fn without_the_headroom_a_switch_at_the_frontier_leaves_a_stale_stack_limit() {
-    let problems = frontier_sweep(true);
-    assert!(!problems.is_empty(), "the sweep found no stale limit");
+#[ignore = "fails on Windows: it shows the defect of issue 93 (CI requires that it fails)"]
+fn without_the_headroom_switches_at_every_offset_keep_the_stack_limit() {
+    let mut problems = frontier_sweep(true, &[Shape::ReturnAtOnce, Shape::Callback]);
+    problems.extend(frontier_sweep(
+        true,
+        &[Shape::PanicAtOnce, Shape::PanicAfterWait],
+    ));
+    assert!(problems.is_empty(), "{problems:#?}");
 }
