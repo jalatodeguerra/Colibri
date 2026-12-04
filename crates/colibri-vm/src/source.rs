@@ -151,14 +151,27 @@ pub fn run_source(src: &str) -> Outcome {
 }
 
 pub fn run_source_with(src: &str, options: &Options) -> Outcome {
+    run_source_native(src, options, None).0
+}
+
+/// [`run_source_with`] under a given native-tier mode (`None`: the machine's default), and how
+/// many times native code was entered (0 without the `native` feature). For tests that compare
+/// the tiers.
+#[doc(hidden)] // testing only, no stability promise
+pub fn run_source_native(
+    src: &str,
+    options: &Options,
+    mode: Option<crate::machine::NativeMode>,
+) -> (Outcome, u64) {
     let (program, sources) = match check_source(src) {
         Ok(ok) => ok,
         Err(errors) => {
-            return Outcome {
+            let o = Outcome {
                 panic: Some(errors),
                 compile_error: true,
                 ..Outcome::default()
             };
+            return (o, 0);
         }
     };
     let out = Shared::default();
@@ -168,6 +181,9 @@ pub fn run_source_with(src: &str, options: &Options) -> Outcome {
         .set_instruction_budget(options.instruction_budget);
     if options.trace_drops {
         machine.core_mut().set_trace_drops(true);
+    }
+    if let Some(mode) = mode {
+        machine.set_native(mode);
     }
     machine.leaf_off = options.no_leaf;
     machine.set_debug(options.debug);
@@ -193,6 +209,10 @@ pub fn run_source_with(src: &str, options: &Options) -> Outcome {
     let safepoints = machine
         .core()
         .safepoint_hits(colibri_core::safepoint::SafepointKind::Profiler);
+    #[cfg(feature = "native")]
+    let entries = machine.native_stats().entries;
+    #[cfg(not(feature = "native"))]
+    let entries = 0;
     machine.shutdown();
     let drops = machine.core_mut().take_trace();
     let (panic, trace) = match failure {
@@ -216,7 +236,7 @@ pub fn run_source_with(src: &str, options: &Options) -> Outcome {
         None => (None, Vec::new()),
     };
     let stdout = String::from_utf8_lossy(&out.0.borrow()).into_owned();
-    Outcome {
+    let outcome = Outcome {
         stdout,
         panic,
         trace,
@@ -225,5 +245,6 @@ pub fn run_source_with(src: &str, options: &Options) -> Outcome {
         steps,
         leaf_runs,
         safepoints,
-    }
+    };
+    (outcome, entries)
 }
