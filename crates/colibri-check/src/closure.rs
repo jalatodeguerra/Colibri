@@ -269,9 +269,32 @@ impl FnCtx<'_, '_> {
                 // The expected result is `()`: like `fn(x) { e }`, the body is a statement whose
                 // value is dropped (so a dropped `Result` gets the usual warning).
                 let (stmt, never) = self.expr_stmt(e);
-                if let hir::StmtKind::Expr(value) = &stmt.kind
-                    && !matches!(value.kind, hir::ExprKind::Lit(hir::Lit::Unit))
-                {
+                if let hir::StmtKind::Expr(value) = &stmt.kind {
+                    if self.infer.shallow(&value.ty) == Ty::Unit
+                        && !matches!(
+                            e.kind,
+                            ast::ExprKind::If { .. }
+                                | ast::ExprKind::IfLet { .. }
+                                | ast::ExprKind::Match { .. }
+                                | ast::ExprKind::Block(_)
+                        )
+                    {
+                        // Nothing to drop (`fn(x) => print(x)`): the body stays the closure's
+                        // value, as it always was, so its code and its step count don't change.
+                        // (An `if` or `match` checked as a statement may have arms with values,
+                        // so it stays a statement.)
+                        let hir::StmtKind::Expr(value) = stmt.kind else {
+                            unreachable!()
+                        };
+                        let locals = self.pop_scope();
+                        return Block {
+                            locals,
+                            stmts: Vec::new(),
+                            ty: Ty::Unit,
+                            span: e.span,
+                            tail: Some(Box::new(value)),
+                        };
+                    }
                     self.warn_discarded_value(e, value, true);
                 }
                 let locals = self.pop_scope();
