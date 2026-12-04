@@ -200,7 +200,11 @@ pub trait Release: Engine {
         };
         match value {
             Value::Obj(rc) if Rc::strong_count(&rc) == 1 => {
-                if rc.ty() == colibri_check::types::COGROUP_TYPE {
+                // The handle types below are the prelude's classes: a user class (the ids from
+                // `FIRST_USER_TYPE`) is none of them, and skips all five tests.
+                if rc.ty().0 >= colibri_check::types::FIRST_USER_TYPE {
+                    // A user class: the hook below, then its fields.
+                } else if rc.ty() == colibri_check::types::COGROUP_TYPE {
                     // The group dies: its coroutines are cancelled, newest first.
                     self.group_died(&rc);
                 } else if let Some(op) = crate::taskrun::task_op_of(&rc) {
