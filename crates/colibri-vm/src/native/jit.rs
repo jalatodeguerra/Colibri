@@ -30,6 +30,10 @@ impl JitHandle {
         };
         let flags = [
             ("opt_level", "speed"),
+            // A frame can be larger than a page (up to 256 registers, spills across helper calls):
+            // probed inline, so that the stack grows through its guard page (Windows) as it should.
+            ("enable_probestack", "true"),
+            ("probestack_strategy", "inline"),
             // Kept so that external profilers can walk through native frames.
             ("preserve_frame_pointers", "true"),
             ("enable_verifier", verify),
