@@ -71,6 +71,8 @@ struct Lower<'a, 'b> {
     blocks: HashMap<usize, Block>,
     sigs: Sigs,
     exits: Vec<ExitDesc>,
+    // Boxed: native code holds the descriptors' addresses, which must not move.
+    #[allow(clippy::vec_box)]
     calls: Vec<Box<CallDesc>>,
     pending: Vec<Pending>,
     /// The code the sequence is in, for exits that count (`deopt`).
@@ -519,10 +521,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                 }
             }
         }
-        for pc in 0..n {
-            if leader[pc] {
-                self.block(pc);
-            }
+        for (pc, _) in leader.iter().enumerate().filter(|(_, l)| **l) {
+            self.block(pc);
         }
         // Entry blocks created by the prologue are leaders too.
         for pc in self.blocks.keys().copied().collect::<Vec<_>>() {

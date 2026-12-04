@@ -218,9 +218,11 @@ pub(crate) struct ExitDesc {
 /// address (each descriptor is boxed, so its address is stable).
 pub(crate) struct NativeCode {
     pub func: extern "C" fn(*mut NativeCtx, u32) -> u32,
+    #[allow(clippy::vec_box)] // the boxes keep the addresses native code holds
     pub entries: Vec<Box<EntryDesc>>,
     pub exits: Vec<ExitDesc>,
     /// Kept alive: native code holds their addresses.
+    #[allow(clippy::vec_box)]
     pub _calls: Vec<Box<CallDesc>>,
     /// Deopt exits so far; past `DEOPT_LIMIT` the code is no longer entered.
     pub deopts: Cell<u32>,
