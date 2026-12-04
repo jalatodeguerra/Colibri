@@ -11,6 +11,7 @@ use colibri_core::engine::Engine;
 use colibri_core::portable::Portable;
 use colibri_core::value::Value;
 
+use crate::bytecode::Op;
 use crate::fiber::VmFiber;
 use crate::machine::Machine;
 use crate::source::check_source;
@@ -847,6 +848,175 @@ fn fused_field_instructions_keep_the_meaning_of_the_code_they_replace() {
     );
 }
 
+const RETURNS: &str = "
+fn fib(n: int) -> int {
+    if n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+fn same(n: int) -> int {
+    return n
+}
+fn other(a: int) -> int {
+    let x = a + 1
+    let y = a
+    return x
+}
+fn sel(a: int, c: bool) -> int => if c { a + 1 } else { a }
+fn pick(a: int, b: int, first: bool) -> int {
+    let mut r = b
+    if first {
+        r = a
+    }
+    return r
+}
+fn main() {
+    print(fib(12))
+    print(same(5))
+    print(\"{pick(1, 2, true)} {pick(1, 2, false)}\")
+    print(\"{other(20)} {sel(5, true)} {sel(5, false)}\")
+}
+";
+
+#[test]
+fn returning_a_copy_of_a_register_is_one_instruction() {
+    let fib = disassembly_of(RETURNS, "fib");
+    assert!(fib.contains("ReturnCopy r0"), "{fib}");
+    // A copy into a register that something else returns is not a return of the copy.
+    let other = disassembly_of(RETURNS, "other");
+    assert!(!other.contains("ReturnCopy"), "{other}");
+    let out = crate::source::run_source(RETURNS);
+    assert_eq!(out.panic, None);
+    assert_eq!(out.stdout, "144\n5\n1 2\n21 6 5\n");
+}
+
+const UNPACK_DROP: &str = r#"
+class Res {
+    id: int
+}
+impl Drop for Res {
+    fn drop(self) {
+        print("drop res {self.id}")
+    }
+}
+class Node {
+    res: Res
+    next: Node?
+}
+
+fn build(n: int) -> Node? {
+    let mut head: Node? = none
+    for i in 0..n {
+        head = some(Node { res: Res { id: i }, next: head })
+    }
+    return head
+}
+
+fn main() {
+    let mut cur = build(3)
+    while let some(n) = cur {
+        print("visit {n.res.id}")
+        cur = n.next
+        print("after reassign {n.res.id}")
+    }
+    print("done")
+}
+"#;
+
+/// `while let some(n) = cur` binds `n` with one reference of its own (`UnpackMove`), and the body
+/// reassigns `cur`: the node dies, and so does the `Drop` field it holds, at the end of the
+/// iteration, when `n` goes, and not in the middle of `cur = n.next`.
+#[test]
+fn a_pattern_binding_keeps_its_own_reference_while_the_scrutinee_is_reassigned() {
+    let disassembly = disassembly_of(UNPACK_DROP, "main");
+    assert!(disassembly.contains("UnpackMove"), "{disassembly}");
+    let out = crate::source::run_source(UNPACK_DROP);
+    assert_eq!(out.panic, None);
+    assert_eq!(
+        out.stdout,
+        "visit 2\nafter reassign 2\ndrop res 2\nvisit 1\nafter reassign 1\ndrop res 1\nvisit 0\nafter reassign 0\ndrop res 0\ndone\n"
+    );
+}
+
+const BINDINGS: &str = r#"
+class Node {
+    id: int
+}
+impl Drop for Node {
+    fn drop(self) {
+        print("drop {self.id}")
+    }
+}
+enum Pair {
+    Two(Node, Node),
+    One(Node),
+}
+fn sum(p: Pair) -> int {
+    match p {
+        Two(a, b) => {
+            print("two")
+            return a.id + b.id
+        }
+        One(a) => return a.id
+    }
+}
+fn tuple() -> int {
+    let t = (Node { id: 1 }, 10, Node { id: 2 })
+    let (x, n, y) = t
+    return x.id + n + y.id
+}
+fn main() {
+    print(sum(Pair.Two(Node { id: 3 }, Node { id: 4 })))
+    print(sum(Pair.One(Node { id: 5 })))
+    print(tuple())
+}
+"#;
+
+/// A pattern that binds several parts (two objects of a variant, the parts of a tuple) takes
+/// each from its own register: `UnpackMove` is made only for an `Unpack` whose `Move` takes its
+/// temporary, and every other binding keeps its own instructions.
+#[test]
+fn patterns_that_bind_several_parts_take_each_from_its_own_register() {
+    let out = crate::source::run_source(BINDINGS);
+    assert_eq!(out.panic, None);
+    assert_eq!(
+        out.stdout,
+        "two\n7\ndrop 4\ndrop 3\n5\ndrop 5\ndrop 1\ndrop 2\n13\n"
+    );
+}
+
+#[test]
+fn a_fused_update_in_a_loop_never_writes_through_an_alias() {
+    // `q` holds the struct the loop starts with. The first `step` copies it (the struct is
+    // shared); the later ones run on the copy, in place. `q` must not move, and `r`, taken
+    // from `p` in the middle, must keep what `p` had then.
+    let src = "
+struct P { x: float, y: float, vx: float, vy: float }
+impl P {
+    fn step(mut self, dt: float) {
+        self.x += self.vx * dt
+        self.y -= self.vy * dt
+    }
+}
+fn main() {
+    let mut p = P { x: 1.0, y: 10.0, vx: 2.0, vy: 3.0 }
+    let q = p
+    let mut r = q
+    for i in 0..4 {
+        p.step(0.5)
+        if i == 1 {
+            r = p
+        }
+    }
+    print(\"{p.x} {p.y} {q.x} {q.y} {r.x} {r.y}\")
+}
+";
+    let out = crate::source::run_source(src);
+    assert_eq!(out.panic, None);
+    assert_eq!(out.stdout, "5.0 4.0 1.0 10.0 3.0 7.0\n");
+}
+
 /// A select that is over leaves no waiter in the channels it lost or ran out of time on: the
 /// output of a program cannot show a stale arm (it is skipped when it is offered something), but
 /// a worker loop that selects on a `quit` channel would grow its list of receivers without end.
@@ -896,4 +1066,313 @@ fn main() {}
     assert!(matches!(r, Ok(Value::Int(0))), "{r:?}");
     assert_eq!(ia.counts(), (0, 0, 0));
     assert_eq!(ib.counts(), (0, 0, 0), "the losing arm stayed behind");
+}
+
+/// The back-edge ops (`Loop`, `ForRangeNext`, `ForRangeNextIncl`) of `main` in `src`, with their
+/// resolved step count and the op their jump lands on.
+fn back_edges_of_main(src: &str) -> Vec<(u8, bool)> {
+    let (program, _) = check_source(src).expect("the program checks");
+    let env = crate::CompileEnv::for_program(&program);
+    let (i, f) = program
+        .fns
+        .iter()
+        .enumerate()
+        .find(|(_, f)| f.name == "main")
+        .expect("main");
+    let chunk = crate::compile_body(&f.body, Some(FnId(i as u32)), &env).expect("compiles");
+    let mut out = Vec::new();
+    for (pc, cell) in chunk.code.iter().enumerate() {
+        let (off, steps) = match cell.get() {
+            Op::Loop { off, steps } => (i64::from(off), steps),
+            Op::ForRangeNext { off, steps, .. } | Op::ForRangeNextIncl { off, steps, .. } => {
+                (i64::from(off), steps)
+            }
+            _ => continue,
+        };
+        // The step the edge charges is the one before where it lands, when it charged one.
+        let after_step = steps > 1
+            && matches!(
+                chunk.code[(pc as i64 + off) as usize].get(),
+                Op::Step { n } if u64::from(n) + 1 == u64::from(steps)
+            );
+        out.push((steps, after_step));
+    }
+    out
+}
+
+#[test]
+fn back_edges_are_resolved_when_the_code_is_complete() {
+    let simple = "fn main() {\n    let mut s = 0\n    for i in 0..10 {\n        s += i\n        s += 1\n    }\n    print(s)\n}\n";
+    // One statement run of two statements: the edge's step plus the `Step { n: 2 }`.
+    assert_eq!(back_edges_of_main(simple), vec![(3, true)]);
+    let empty = "fn main() {\n    for i in 0..10 {\n    }\n}\n";
+    assert_eq!(back_edges_of_main(empty), vec![(1, false)]);
+    // A run too long for the operand stays unresolved: the dispatch loop looks at the target.
+    let long = include_str!("../tests/back_edge_long.colibri");
+    assert_eq!(back_edges_of_main(long), vec![(0, false)]);
+}
+
+/// The compiled chunk of `main` in `src`.
+fn main_chunk(src: &str) -> crate::bytecode::Chunk {
+    let (program, _) = check_source(src).expect("the program checks");
+    let env = crate::CompileEnv::for_program(&program);
+    let (i, f) = program
+        .fns
+        .iter()
+        .enumerate()
+        .find(|(_, f)| f.name == "main")
+        .expect("main");
+    crate::compile_body(&f.body, Some(FnId(i as u32)), &env).expect("compiles")
+}
+
+const LOOPY: &str =
+    "fn main() {\n    let mut s = 0\n    for i in 0..3 {\n        s += i\n    }\n    print(s)\n}\n";
+
+#[test]
+fn a_compiled_chunk_is_verified_and_padded() {
+    let chunk = main_chunk(LOOPY);
+    assert!(chunk.verified_len as usize == chunk.code.len());
+    let tail = &chunk.code[chunk.code.len() - crate::bytecode::PAD..];
+    assert!(tail.iter().all(|c| matches!(c.get(), Op::Trap)));
+    assert_eq!(
+        chunk.spans.len(),
+        chunk.code.len(),
+        "spans stay parallel to code"
+    );
+    assert!(
+        !chunk.disassemble().contains("Trap"),
+        "the padding is not listed"
+    );
+}
+
+#[test]
+fn verify_control_rejects_every_bad_shape() {
+    use crate::bytecode::{PAD, UnwindEntry};
+    let fresh = || main_chunk(LOOPY);
+    let jump_at = |chunk: &crate::bytecode::Chunk| {
+        chunk
+            .code
+            .iter()
+            .position(|c| c.get().jump_offset().is_some())
+            .expect("the loop has a jump")
+    };
+    // A jump that lands in the padding (past the first trap), one before the code, one far away.
+    for what in ["into the padding", "before the code", "far away"] {
+        let mut chunk = fresh();
+        let at = jump_at(&chunk);
+        let len = chunk.code.len() as i64;
+        let target = match what {
+            "into the padding" => len - 1,
+            "before the code" => -1,
+            _ => len + 100,
+        };
+        chunk.code[at].set(Op::Jmp {
+            off: (target - (at as i64 + 1)) as i32,
+        });
+        assert!(chunk.verify_control().is_err(), "a jump {what}");
+    }
+    // The first trap is a legal landing place (it raises an error), the real end of the code.
+    let mut chunk = fresh();
+    let at = jump_at(&chunk);
+    let real = (chunk.code.len() - PAD) as i64;
+    chunk.code[at].set(Op::Jmp {
+        off: (real - (at as i64 + 1)) as i32,
+    });
+    assert!(chunk.verify_control().is_ok());
+    // Missing padding: the last trap replaced, and a chunk with no padding at all.
+    let mut chunk = fresh();
+    let last = chunk.code.len() - 1;
+    chunk.code[last].set(Op::ReturnUnit);
+    assert!(
+        chunk.verify_control().is_err(),
+        "a real instruction at the end"
+    );
+    let mut chunk = fresh();
+    chunk.code = chunk.code[..chunk.code.len() - PAD]
+        .iter()
+        .map(|c| std::cell::Cell::new(c.get()))
+        .collect();
+    let old = chunk.code.len() + PAD;
+    assert!(chunk.verify_control().is_err(), "no padding");
+    // A failed verification takes the proof away: the old length is not a licence any more.
+    assert_eq!(chunk.verified_len, 0);
+    assert!(crate::unchecked::Running::new(Rc::new(chunk), old - 1).is_none());
+    // Landing pads: the pad, and the range, must be inside the real code.
+    for entry in [
+        UnwindEntry {
+            start: 0,
+            end: 1,
+            pad: 10_000,
+        },
+        UnwindEntry {
+            start: 0,
+            end: 10_000,
+            pad: 0,
+        },
+        UnwindEntry {
+            start: 2,
+            end: 1,
+            pad: 0,
+        },
+    ] {
+        let mut chunk = fresh();
+        chunk.unwind = Box::new([entry]);
+        assert!(chunk.verify_control().is_err(), "{entry:?}");
+    }
+    let mut chunk = fresh();
+    let real = (chunk.code.len() - PAD) as u32;
+    chunk.unwind = Box::new([UnwindEntry {
+        start: 0,
+        end: 1,
+        pad: real,
+    }]);
+    assert!(chunk.verify_control().is_err(), "a pad in the padding");
+}
+
+#[test]
+fn a_chunk_runs_only_if_it_is_verified_and_the_pc_is_an_instruction() {
+    use crate::unchecked::Running;
+    let chunk = Rc::new(main_chunk(LOOPY));
+    let len = chunk.code.len();
+    assert!(Running::new(Rc::clone(&chunk), 0).is_some());
+    assert!(
+        Running::new(Rc::clone(&chunk), len - 1).is_some(),
+        "a trap is an instruction"
+    );
+    assert!(Running::new(Rc::clone(&chunk), len).is_none());
+    assert!(Running::new(Rc::clone(&chunk), usize::MAX).is_none());
+    // The chunk of a host call has no code and no proof.
+    let mut shim = main_chunk(LOOPY);
+    shim.code = Box::new([]);
+    shim.spans = Box::new([]);
+    shim.verified_len = 0;
+    assert!(Running::new(Rc::new(shim), 0).is_none());
+    // Code that was never verified, whatever it holds.
+    let mut raw = main_chunk(LOOPY);
+    raw.verified_len = 0;
+    assert!(Running::new(Rc::new(raw), 0).is_none());
+}
+
+#[test]
+fn verify_control_rejects_a_statement_outside_the_code() {
+    use crate::bytecode::{DebugInfo, PAD};
+    let mut chunk = main_chunk(LOOPY);
+    let real = (chunk.code.len() - PAD) as u32;
+    let span = chunk.spans[0];
+    let with = |pc: u32| {
+        Some(Box::new(DebugInfo {
+            stmts: Box::new([(pc, span)]),
+            scopes: Box::new([]),
+            patches: Default::default(),
+        }))
+    };
+    chunk.debug = with(real - 1);
+    assert!(chunk.verify_control().is_ok());
+    chunk.debug = with(real);
+    assert!(chunk.verify_control().is_err());
+    assert_eq!(chunk.verified_len, 0);
+}
+
+const CALLER: &str = "class Res { n: int }\nimpl Drop for Res {\n    fn drop(self) {\n        print(\"drop\")\n    }\n}\nfn f() -> int => 1\nfn main() {\n    let r = Res { n: 1 }\n    print(f() + r.n)\n}\n";
+
+/// Runs `main` of `src` with the compiled chunk of `f` edited by `edit` and put in the place of the
+/// code the machine would compile for it.
+fn call_with_chunk(
+    src: &str,
+    entry: &str,
+    edit: impl FnOnce(&mut crate::bytecode::Chunk),
+) -> (
+    Result<Value, Box<colibri_core::ctl::PanicInfo>>,
+    VmFiber,
+    String,
+) {
+    let (mut m, program, out) = load(src);
+    let f = fn_id(&program, "f");
+    let mut chunk =
+        crate::compile::compile_body(&m.fns[f.0 as usize].body, Some(f), &m.env).expect("compiles");
+    edit(&mut chunk);
+    assert!(m.fns[f.0 as usize].chunk.set(Rc::new(chunk)).is_ok());
+    let mut fiber = VmFiber::new();
+    // `main` calls `f`, so the failure has a frame with a landing pad to unwind through.
+    let result = m.call(&mut fiber, fn_id(&program, entry), Vec::new());
+    (
+        result,
+        fiber,
+        String::from_utf8(out.0.borrow().clone()).expect("utf8"),
+    )
+}
+
+#[test]
+fn code_that_falls_off_its_end_is_an_internal_error_and_the_frames_are_popped() {
+    use crate::bytecode::PAD;
+    let (result, fiber, text) = call_with_chunk(CALLER, "main", |c| {
+        // The last real instruction no longer returns: execution runs into the padding.
+        let last = c.code.len() - PAD - 1;
+        c.code[last].set(Op::LoadUnit { d: 0 });
+    });
+    let err = result.expect_err("the trap raises an error");
+    assert!(
+        err.message.contains("the code ran past its end"),
+        "{}",
+        err.message
+    );
+    assert!(fiber.frames.is_empty(), "the frames were popped");
+    assert_eq!(text, "drop\n", "main's pad ran: its local was released");
+}
+
+#[test]
+fn a_frame_that_may_not_be_run_is_an_internal_error_and_the_frames_are_popped() {
+    let (result, fiber, text) = call_with_chunk(CALLER, "main", |c| {
+        // Like the chunk of a host call's shim: no proof that the code may be fetched unchecked.
+        c.verified_len = 0;
+    });
+    let err = result.expect_err("a frame that cannot be run");
+    assert!(
+        err.message.contains("a frame that cannot be run"),
+        "{}",
+        err.message
+    );
+    assert!(fiber.frames.is_empty(), "the frames were popped");
+    assert_eq!(text, "drop\n", "main's pad ran: its local was released");
+}
+
+#[test]
+fn an_entry_frame_that_may_not_be_run_is_an_internal_error() {
+    let (result, fiber, _) = call_with_chunk(CALLER, "f", |c| c.verified_len = 0);
+    let err = result.expect_err("a frame that cannot be run");
+    assert!(
+        err.message.contains("a frame that cannot be run"),
+        "{}",
+        err.message
+    );
+    assert!(fiber.frames.is_empty());
+}
+
+/// A coroutine suspended in `f`, called from `g`, which holds a `Drop` local. The suspended top
+/// frame is corrupted, so resuming it meets an unrunnable frame at the start of `exec`: an
+/// internal error that unwinds through `g`'s landing pad (the local's hook runs).
+#[test]
+fn a_suspended_coroutine_with_a_frame_that_cannot_be_run_unwinds_through_its_callers() {
+    let src = "class Res { n: int }\nimpl Drop for Res {\n    fn drop(self) {\n        print(\"drop\")\n    }\n}\nfn f() {\n    wait(1.0)\n    print(\"after\")\n}\nfn g() {\n    let r = Res { n: 1 }\n    f()\n    print(r.n)\n}\nfn starter() {\n    let _c = go g()\n}\n";
+    let (mut m, program, out) = load(src);
+    let mut fiber = VmFiber::new();
+    m.call(&mut fiber, fn_id(&program, "starter"), Vec::new())
+        .expect("the coroutine starts");
+    assert_eq!(m.coroutine_slots_live(), 1);
+    let mut suspended = m.fibers.take(0).expect("the coroutine is in slot 0");
+    assert_eq!(suspended.frames.len(), 2, "g and f");
+    suspended.frames.last_mut().expect("f").pc = u32::MAX;
+    m.fibers.put_back(0, suspended);
+    let result = m.tick(2.0);
+    let text = String::from_utf8(out.0.borrow().clone()).expect("utf8");
+    assert_eq!(
+        text, "drop\n",
+        "g's pad ran: its local was released; `f` did not go on"
+    );
+    let err = result.expect_err("the internal error ends the coroutine");
+    assert!(
+        err.message.contains("a frame that cannot be run"),
+        "{}",
+        err.message
+    );
 }

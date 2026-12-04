@@ -73,7 +73,7 @@ fn fib_uses_fused_compare_and_a_window_that_starts_at_the_arguments() {
 0000  Step 1
 0001  JmpNotLtIK r0 2 -> 0005
 0002  Step 1
-0003  Copy r1 r0
+0003  ReturnCopy r0
 0004  Return r1
 0005  Step 1
 0006  AddIK r3 r0 -1

@@ -40,16 +40,72 @@ pub(crate) struct Running {
 }
 
 impl Running {
+    /// Runs `chunk` from `pc`, or `None` when it may not be run from there: the chunk has not
+    /// passed `Chunk::verify_control` (a host call's shim, which has no code), or `pc` is not an
+    /// instruction of it. (`verified_len` is the length of the code that was verified; the field
+    /// is private to the crate and `verify_control` clears it before it looks.) This is the only way to get a `Running`, so the unchecked fetch below
+    /// only ever sees verified code, entered at an instruction.
     #[inline(always)]
-    pub(crate) fn new(chunk: Rc<Chunk>) -> Running {
+    pub(crate) fn new(chunk: Rc<Chunk>, pc: usize) -> Option<Running> {
+        // One load and one compare; 0 (never verified) fails for every pc.
+        if pc >= chunk.verified_len as usize {
+            return None;
+        }
+        debug_assert_eq!(chunk.verified_len as usize, chunk.code.len());
         let ops = std::ptr::from_ref::<[Cell<Op>]>(&chunk.code[..]);
-        Running { chunk, ops }
+        Some(Running { chunk, ops })
     }
 
-    /// Runs `chunk` from now on.
+    /// [`Running::new`] for the frame the loop returns to or continues in, without the check of
+    /// `pc`: one load and compare less on every return and after every call.
+    ///
+    /// # Safety
+    /// `chunk` has passed `Chunk::verify_control` and the frame's `pc` is an instruction of it.
+    /// The check is made where a frame is made, not where the loop comes back to it. Frames are
+    /// pushed at four places, and whoever adds a fifth owns the check:
+    ///
+    /// 1. `push_call_with` (every call of a Colibri function or closure): refuses a callee
+    ///    without the proof, or a start that is not an instruction;
+    /// 2. `op_call_hidden` (the prelude's functions): refuses a callee without the proof; its
+    ///    start is 0;
+    /// 3. `push_entry` (engine.rs), a `NativeEntry` frame: nothing checks it there. It is run
+    ///    only by the `exec` that starts on it, whose start (`Running::new`, and again at every
+    ///    resume of a coroutine) checks it, and no `reload!` goes below the entry frame of its
+    ///    own `exec`: popping it ends the loop, and unwinding stops at it (`catch` returns `Err`);
+    /// 4. `call_host` (host.rs), the shim of a host call, whose chunk has no code and
+    ///    `verified_len` 0: it is popped when the host function returns or unwinds, before control
+    ///    is back in `exec`, and while a coroutine is parked in one `exec` has returned
+    ///    (`Exit::Suspend`). A callback that the host function makes runs a nested `exec` that
+    ///    starts on its own entry frame, above the shim.
+    ///
+    /// Everything else only moves a frame's pc: `sync!` writes the pc of an instruction of the
+    /// frame's own chunk when the loop leaves it; a landing pad is a pc that `verify_control`
+    /// checked in the chunk of the frame (`catch`); the one decrement, of `redo`, happens before
+    /// `exec` starts and so meets the start check. Nothing assigns `Frame::chunk` after a push.
     #[inline(always)]
-    pub(crate) fn set(&mut self, chunk: Rc<Chunk>) {
-        *self = Running::new(chunk);
+    pub(crate) unsafe fn set_trusted(&mut self, chunk: Rc<Chunk>, pc: usize) {
+        debug_assert!(
+            pc < chunk.verified_len as usize,
+            "a frame that cannot be run"
+        );
+        let ops = std::ptr::from_ref::<[Cell<Op>]>(&chunk.code[..]);
+        *self = Running { chunk, ops };
+    }
+
+    /// The instruction at `pc`, without a bounds check.
+    ///
+    /// # Safety
+    /// `pc < self.code.len()`. `new` established that for the entry `pc`; from there the
+    /// dispatch loop keeps it by construction: `Chunk::verify_control` proved that the code ends
+    /// in `PAD` traps (which never advance), that every jump lands in `0..=real`, and every
+    /// skip of `exec` (`skip!`) is at most `MAX_SKIP`, so the instruction after a real one, and
+    /// any skip from it, is still inside the code; a frame's entry is checked by `new`, or
+    /// guaranteed as `set_trusted` says.
+    #[inline(always)]
+    pub(crate) unsafe fn fetch(&self, pc: usize) -> Op {
+        debug_assert!(pc < self.chunk.code.len(), "fetch past the end of the code");
+        // SAFETY: the caller's contract above.
+        unsafe { self.ops().get_unchecked(pc) }.get()
     }
 
     /// The code of the chunk, one cell per instruction: a read is `Cell::get`, a plain load of

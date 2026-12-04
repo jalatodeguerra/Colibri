@@ -35,7 +35,11 @@ pub struct Tables {
     pub(crate) ord: HashMap<TypeId, FnId>,
     pub(crate) show: HashMap<TypeId, FnId>,
     pub(crate) clone: HashMap<TypeId, FnId>,
-    pub(crate) drop: HashMap<TypeId, FnId>,
+    /// By type id: a vector, not a map, because every death of an object asks (hashing the id
+    /// of each dying object was a cost of every program that has one `Drop` impl anywhere).
+    pub(crate) drop: Vec<Option<FnId>>,
+    /// Some type has a user-written `Drop` hook.
+    has_drop: bool,
     /// Some `IntoError` implementation has a `message` method that must run to show an error.
     pub(crate) error_messages: bool,
 }
@@ -67,7 +71,15 @@ impl Tables {
                 ORD => &mut t.ord,
                 SHOW => &mut t.show,
                 CLONE => &mut t.clone,
-                DROP => &mut t.drop,
+                DROP => {
+                    let at = ty.0 as usize;
+                    if t.drop.len() <= at {
+                        t.drop.resize(at + 1, None);
+                    }
+                    t.drop[at] = Some(*f);
+                    t.has_drop = true;
+                    continue;
+                }
                 _ => continue,
             };
             table.insert(ty, *f);
@@ -94,7 +106,7 @@ impl Tables {
 
     /// Whether the program has a user-written `Drop` hook of any class.
     pub fn has_user_drop(&self) -> bool {
-        !self.drop.is_empty()
+        self.has_drop
     }
 
     /// The implementation with index `id`.
@@ -106,7 +118,7 @@ impl Tables {
     /// The user-written `Drop` hook of a class.
     #[inline]
     pub(crate) fn drop_hook(&self, class: TypeId) -> Option<FnId> {
-        self.drop.get(&class).copied()
+        self.drop.get(class.0 as usize).copied().flatten()
     }
 }
 

@@ -48,7 +48,14 @@ impl Frame {
     pub fn span(&self) -> Span {
         match self.noted {
             Some((pc, span)) if pc == self.pc => span,
-            _ => self.chunk.spans[(self.pc as usize).saturating_sub(1)],
+            // A frame that cannot be run (see `Machine::runnable_top`) may have no span at its
+            // pc: the error that says so still needs a place to stand.
+            _ => self
+                .chunk
+                .spans
+                .get((self.pc as usize).saturating_sub(1))
+                .copied()
+                .unwrap_or(Span::new(colibri_syntax::FileId(0), 0, 0)),
         }
     }
 }

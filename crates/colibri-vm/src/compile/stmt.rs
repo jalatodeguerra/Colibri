@@ -704,12 +704,14 @@ impl FnCompiler<'_> {
                     i: cur,
                     end,
                     off: 0,
+                    steps: 0,
                 }
             } else {
                 Op::ForRangeNext {
                     i: cur,
                     end,
                     off: 0,
+                    steps: 0,
                 }
             };
             self.emit_to(op, span, head);
