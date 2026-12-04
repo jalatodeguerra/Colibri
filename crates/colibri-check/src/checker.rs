@@ -2248,9 +2248,32 @@ impl<'a> Checker<'a> {
         script_from: usize,
         main: Option<FnId>,
     ) -> Option<Program> {
+        let mut program = self.assemble_program(init_order, script_from, main)?;
+        // Generic code that reads a type argument at run time gets it passed in (`tydesc`).
+        let generics = self
+            .fns
+            .iter()
+            .map(|f| f.generics.iter().map(|g| g.id).collect())
+            .collect();
+        let diags = crate::tydesc::run(&mut program, generics);
+        if diags.is_empty() {
+            Some(program)
+        } else {
+            self.diags.extend(diags);
+            self.diags.sort_by_key(|d| (d.span.file.0, d.span.start));
+            None
+        }
+    }
+
+    fn assemble_program(
+        &mut self,
+        init_order: Vec<GlobalId>,
+        script_from: usize,
+        main: Option<FnId>,
+    ) -> Option<Program> {
         let mut fns = Vec::new();
         let mut host_fns: Vec<(HostFnId, HostFnDef)> = Vec::new();
-        for (i, f) in self.fns.iter().enumerate() {
+        for (i, f) in self.fns.iter_mut().enumerate() {
             let body = match &f.host {
                 Some(h) => {
                     host_fns.push((
@@ -2260,13 +2283,18 @@ impl<'a> Checker<'a> {
                             module: self.mods[f.module.0 as usize].name.clone(),
                             f: FnId(i as u32),
                             type_params: f.generics.iter().map(|g| g.id).collect(),
+                            typed: self
+                                .host_typed
+                                .get(h.id.0 as usize)
+                                .copied()
+                                .unwrap_or(false),
                             requires: h.requires.clone(),
                             ext: self.host_ext.get(&h.id.0).cloned(),
                         },
                     ));
                     Rc::new(host_stub_body(f))
                 }
-                None => f.body.clone()?,
+                None => f.body.take()?,
             };
             fns.push(FnDef {
                 name: f.name.clone(),
@@ -2283,14 +2311,14 @@ impl<'a> Checker<'a> {
         host_fns.sort_by_key(|(id, _)| id.0);
         let host_fns = host_fns.into_iter().map(|(_, d)| d).collect();
         let mut globals = Vec::new();
-        for g in &self.globals {
+        for g in &mut self.globals {
             globals.push(GlobalDef {
                 name: g.name.clone(),
                 ty: g.ty.clone()?,
                 mutable: g.mutable,
                 constant: g.kind == BindKind::Const,
                 span: g.span,
-                init: g.body.clone()?,
+                init: g.body.take()?,
             });
         }
         let impls = self
@@ -2327,7 +2355,7 @@ impl<'a> Checker<'a> {
             globals,
             init_order,
             script_from,
-            script: self.script_body.clone()?,
+            script: self.script_body.take()?,
             main,
             tests: self.assemble_tests(false),
             skipped_tests: self.assemble_tests(true),

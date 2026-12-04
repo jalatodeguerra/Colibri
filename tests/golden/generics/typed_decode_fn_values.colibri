@@ -1,0 +1,42 @@
+// A generic function that needs its types can be used as a value: `read[Config]` carries them.
+import json
+
+struct Config { name: str, port: int }
+
+fn read[T](text: str) -> Result[T] {
+    return json.decode[T](text)
+}
+
+fn through[T](f: fn(str) -> Result[T], text: str) -> Result[T] => f(text)
+
+fn pass_on[T](text: str) -> Result[T] {
+    // A function value made from inside another generic function.
+    let f = read[T]
+    return f(text)
+}
+
+struct Reader[T] {
+    run: fn(str) -> Result[T]
+}
+
+// A function value in a module-level value.
+let ints = read[List[int]]
+
+fn main() {
+    let f = read[Config]
+    print(f(r"""{"name": "a", "port": 1}"""))
+    print(through(read[int], "3"))
+    print(pass_on[Map[str, bool]](r"""{"t": true}"""))
+    let r = Reader[Config] { run: read[Config] }
+    print((r.run)(r"""{"name": "b", "port": 2}"""))
+    print(ints("[1, 2]"))
+    let fs = [read[int], read[int]]
+    print(fs[1]("9"))
+}
+
+// expect: ok(Config { name: "a", port: 1 })
+// expect: ok(3)
+// expect: ok({"t": true})
+// expect: ok(Config { name: "b", port: 2 })
+// expect: ok([1, 2])
+// expect: ok(9)

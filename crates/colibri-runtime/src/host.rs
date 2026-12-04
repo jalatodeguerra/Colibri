@@ -159,10 +159,12 @@ impl Registration<'_> {
         self
     }
 
-    /// The function reads the type arguments of each call ([`Ctx::type_args`]), so a call has
-    /// to name a concrete type: `fn decode[T](..)` is checked not to be called with a type
-    /// parameter of the caller, whose type is not known at runtime. It must be generic (take
-    /// or return a [`Value`]), or this is an [`Error::Registration`].
+    /// The function reads the type arguments of each call ([`Ctx::type_args`]). A call made
+    /// inside generic Colibri code (`fn read[T](..) => decode[T](..)`) gets the type its caller
+    /// chose: the program passes the types along at run time, so `type_args` is always concrete.
+    /// The one exception is a method that an interface calls, where a call with a type
+    /// parameter is a checking error. It must be generic (take or return a [`Value`]), or this
+    /// is an [`Error::Registration`].
     pub fn typed(self) -> Result<Self, Error> {
         self.vm.set_typed(self.index)?;
         Ok(self)

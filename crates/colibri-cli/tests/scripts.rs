@@ -624,8 +624,13 @@ fn report_requests_overlap_with_concurrency() {
     // The index (300 ms) then four items together (about 300 ms), against five in a row.
     assert_eq!(peak4, 4, "four requests were in flight at once");
     assert_eq!(peak1, 1);
-    assert!(overlapped < Duration::from_millis(1000), "{overlapped:?}");
     assert!(serial >= Duration::from_millis(1500), "{serial:?}");
+    // Compared with the serial run rather than a fixed limit, so a slow machine's start-up cost
+    // (paid by both runs) cannot fail it: overlapping saves three of the five delays.
+    assert!(
+        overlapped + 2 * delay < serial,
+        "{overlapped:?} overlapped against {serial:?} serial"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

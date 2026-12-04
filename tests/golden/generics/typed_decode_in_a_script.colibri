@@ -1,0 +1,15 @@
+// A script (no `main`) with generic code that needs its types, and a module-level function value.
+import json
+
+fn read[T](text: str) -> Result[T] => json.decode[T](text)
+
+let ints = read[List[int]]
+let first = ints("[1, 2]")
+print(first)
+print(read[str]("\"s\""))
+test "a test sees types too" {
+    assert_eq(read[int]("4"), ok(4))
+}
+
+// expect: ok([1, 2])
+// expect: ok("s")

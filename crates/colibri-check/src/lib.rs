@@ -49,6 +49,7 @@ mod sendable;
 mod suggest;
 pub mod traits;
 mod tryop;
+pub mod tydesc;
 pub mod types;
 mod unused;
 mod zonk;

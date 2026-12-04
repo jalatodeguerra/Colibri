@@ -1,0 +1,27 @@
+// A generic function of a dependency gets the types of the code that calls it.
+import lib
+
+struct Config { name: str, port: int }
+
+fn read_here[T](text: str) -> Result[T] => lib.read[T](text)
+
+fn main() {
+    print(lib.read[Config](r"""{"name": "a", "port": 1}"""))
+    print(read_here[List[int]]("[1, 2]"))
+    print(lib.read_list[Config](
+        [r"""{"name": "b", "port": 2}""", r"""{"name": "c", "port": 3}"""]
+    ))
+    let s = lib.Store[Config] { items: [] }
+    print(s.load(r"""{"name": "d", "port": 4}"""))
+    let f = lib.reader[Config?]()
+    print(f("null"))
+    let g: fn(str) -> Result[int] = lib.read
+    print(g("8"))
+}
+
+// expect: ok(Config { name: "a", port: 1 })
+// expect: ok([1, 2])
+// expect: ok([Config { name: "b", port: 2 }, Config { name: "c", port: 3 }])
+// expect: ok(Config { name: "d", port: 4 })
+// expect: ok(none)
+// expect: ok(8)

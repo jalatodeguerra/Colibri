@@ -178,10 +178,47 @@ impl Machine {
         fiber: &mut VmFiber,
         id: HostFnId,
         type_args: &[Ty],
-        args: Vec<Value>,
+        mut args: Vec<Value>,
         span: Span,
         dest: HostDest,
     ) -> Result<Called, Ctl> {
+        // A call in generic code names a type parameter: the program passes the type as one more
+        // argument for each type argument and marks the type arguments (`colibri_check::tydesc`).
+        // The descriptors are the real type arguments.
+        let resolved: Vec<Ty>;
+        let type_args = if type_args
+            .iter()
+            .any(colibri_check::tydesc::is_descriptor_marker)
+        {
+            let at = args.len().saturating_sub(type_args.len());
+            let descs = args.split_off(at);
+            let tys: Option<Vec<Ty>> = descs
+                .iter()
+                .map(|d| match d {
+                    Value::Str(s) => colibri_check::tydesc::decode(s),
+                    _ => None,
+                })
+                .collect();
+            self.release_all(descs);
+            match tys {
+                Some(tys) if tys.len() == type_args.len() => {
+                    resolved = tys;
+                    &resolved[..]
+                }
+                _ => {
+                    self.release_all(args);
+                    // The one way a descriptor the program wrote can fail to decode: polymorphic
+                    // recursion that made the type deeper than the decoder reads.
+                    return Err(self.panic(
+                        fiber,
+                        span,
+                        "the type this call was made for is nested too deeply to be read at run time (generic recursion that builds a bigger type at every level, more than 256 deep)",
+                    ));
+                }
+            }
+        } else {
+            type_args
+        };
         let installed = self
             .host_impls
             .fns

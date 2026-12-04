@@ -147,24 +147,27 @@ fn a_generic_host_function_gets_the_type_arguments_of_the_call() {
 }
 
 #[test]
-fn a_typed_function_cannot_be_called_with_a_type_parameter() {
-    let (mut vm, _) = vm();
+fn a_typed_function_called_in_generic_code_gets_the_caller_type() {
+    let (mut vm, out) = vm();
     vm.std_module("demo")
-        .register_fn_named("name_of", ["value"], |_value: Value| 1i64)
+        .register_fn_named("name_of", ["value"], |cx: &mut Ctx, _value: Value| {
+            let ty = cx.type_args().first().cloned().unwrap();
+            let defs = cx.type_defs();
+            match ty {
+                reflect::Ty::Adt(id, _) => defs[id.0 as usize].name.clone(),
+                other => other.to_string(),
+            }
+        })
         .unwrap()
         .typed()
         .unwrap();
-    let err = vm
-        .load_source(
-            "a.colibri",
-            "import demo\nfn wrap[T](x: T) -> int => demo.name_of(x)\nfn main() {}\n",
-        )
-        .unwrap_err()
-        .render(false);
-    assert!(
-        err.contains("needs to know its type at the call, but here the type is a type parameter"),
-        "{err}"
-    );
+    vm.load_source(
+        "a.colibri",
+        "import demo\nstruct Point { x: int }\nfn wrap[T](x: T) -> str => demo.name_of(x)\nfn twice[T](x: T) -> str => wrap[List[T]]([x])\nfn main() {\n    print(wrap(Point { x: 1 }))\n    print(wrap(3))\n    print(twice(\"s\"))\n}\n",
+    )
+    .unwrap();
+    vm.run_main().unwrap();
+    assert_eq!(out.contents(), "Point\nint\nList[str]\n");
 }
 
 #[test]
@@ -579,4 +582,39 @@ fn a_field_default_call_refuses_a_function_that_takes_parameters() {
     let text = out.contents();
     assert!(text.starts_with("5 refused "), "{text}");
     assert!(!text.starts_with("5 refused 0"), "{text}");
+}
+
+#[test]
+fn a_function_that_needs_its_type_arguments_cannot_be_called_from_the_host() {
+    let (mut vm, _) = vm();
+    vm.std_module("demo")
+        .register_fn_named("name_of", ["value"], |cx: &mut Ctx, _value: Value| {
+            cx.type_args()
+                .first()
+                .map(|t| t.to_string())
+                .unwrap_or_default()
+        })
+        .unwrap()
+        .typed()
+        .unwrap();
+    vm.load_source(
+        "a.colibri",
+        "import demo\nfn check[T](x: str) -> str {\n    let e: List[T] = []\n    return x + demo.name_of(e)\n}\nfn plain[T](x: T) -> T => x\nfn main() {\n    print(check[int](\"a\"))\n}\n",
+    )
+    .unwrap();
+    let Err(err) = vm.get_fn::<(String,), String>("check") else {
+        panic!("refused");
+    };
+    assert!(
+        err.to_string()
+            .contains("needs to know its type arguments at run time"),
+        "{err}"
+    );
+    // Generic code that reads no type is as callable as ever (here the signature mismatch, not a
+    // refusal for hidden parameters, is what says no).
+    let Err(err) = vm.get_fn::<(String,), String>("plain") else {
+        panic!("generic");
+    };
+    assert!(!err.to_string().contains("at run time"), "{err}");
+    vm.run_main().unwrap();
 }
