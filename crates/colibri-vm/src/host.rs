@@ -207,7 +207,13 @@ impl Machine {
                 }
                 _ => {
                     self.release_all(args);
-                    return Err(self.internal(fiber, span, "a call lost its type arguments"));
+                    // The one way a descriptor the program wrote can fail to decode: polymorphic
+                    // recursion that made the type deeper than the decoder reads.
+                    return Err(self.panic(
+                        fiber,
+                        span,
+                        "the type this call was made for is nested too deeply to be read at run time (generic recursion that builds a bigger type at every level, more than 256 deep)",
+                    ));
                 }
             }
         } else {

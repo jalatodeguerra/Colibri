@@ -2612,6 +2612,16 @@ impl Vm {
             name: name.to_string(),
         })?;
         let sig = &program.fns[id.0 as usize].sig;
+        if program.fns[id.0 as usize].body.param_count as usize != sig.params.len() {
+            // Hidden parameters carry the types its callers chose (`tydesc`): a host call has
+            // no way to say them.
+            return Err(Error::Registration {
+                name: name.to_string(),
+                message: format!(
+                    "`{name}` is generic code that needs to know its type arguments at run time (it reads them with a `@typed` function such as `json.decode[T]`), so only Colibri code that names the types can call it; call it from a function that does"
+                ),
+            });
+        }
         // The host's own types are known, so a class of a module is named as the program does.
         let mut registry = self.registry.clone();
         registry.host_side = true;

@@ -583,3 +583,38 @@ fn a_field_default_call_refuses_a_function_that_takes_parameters() {
     assert!(text.starts_with("5 refused "), "{text}");
     assert!(!text.starts_with("5 refused 0"), "{text}");
 }
+
+#[test]
+fn a_function_that_needs_its_type_arguments_cannot_be_called_from_the_host() {
+    let (mut vm, _) = vm();
+    vm.std_module("demo")
+        .register_fn_named("name_of", ["value"], |cx: &mut Ctx, _value: Value| {
+            cx.type_args()
+                .first()
+                .map(|t| t.to_string())
+                .unwrap_or_default()
+        })
+        .unwrap()
+        .typed()
+        .unwrap();
+    vm.load_source(
+        "a.colibri",
+        "import demo\nfn check[T](x: str) -> str {\n    let e: List[T] = []\n    return x + demo.name_of(e)\n}\nfn plain[T](x: T) -> T => x\nfn main() {\n    print(check[int](\"a\"))\n}\n",
+    )
+    .unwrap();
+    let Err(err) = vm.get_fn::<(String,), String>("check") else {
+        panic!("refused");
+    };
+    assert!(
+        err.to_string()
+            .contains("needs to know its type arguments at run time"),
+        "{err}"
+    );
+    // Generic code that reads no type is as callable as ever (here the signature mismatch, not a
+    // refusal for hidden parameters, is what says no).
+    let Err(err) = vm.get_fn::<(String,), String>("plain") else {
+        panic!("generic");
+    };
+    assert!(!err.to_string().contains("at run time"), "{err}");
+    vm.run_main().unwrap();
+}

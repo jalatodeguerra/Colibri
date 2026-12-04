@@ -1511,3 +1511,32 @@ fn breakpoints_set_after_a_patch_reach_a_loop_that_still_runs_its_old_body() {
     assert_eq!(dap.finish(), Some(0));
     dap.disconnect();
 }
+
+const NEEDY: &str = "\
+import json
+
+fn read[T](text: str) -> Result[T] {
+    let first = text // @body
+    return json.decode[T](first)
+}
+
+fn main() {
+    print(read[List[int]](\"[1]\"))
+}
+";
+
+#[test]
+fn the_hidden_type_parameters_of_generic_code_are_not_shown_as_variables() {
+    let body = line_of(NEEDY, "body");
+    let (mut dap, _) = stopped_at("needy", NEEDY, &[body]);
+    assert_eq!(dap.where_(), ("read".to_string(), body));
+    let locals = dap.locals();
+    assert!(locals.contains(&"text = \"[1]\"".to_string()), "{locals:?}");
+    assert!(
+        locals.iter().all(|l| !l.contains('$')),
+        "a hidden local is listed: {locals:?}"
+    );
+    dap.request("continue", json!({"threadId": 1}));
+    assert_eq!(dap.finish(), Some(0));
+    dap.disconnect();
+}

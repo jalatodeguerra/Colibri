@@ -488,3 +488,17 @@ fn a_thread_task_is_refused_in_the_repl_with_the_reason() {
     assert!(err.contains("not available there"), "{err}");
     assert!(!err.contains("unknown function"), "{err}");
 }
+
+#[test]
+fn a_function_value_of_generic_code_that_reads_its_type_does_not_block_later_declarations() {
+    // `read[List[int]]` is a closure the program makes to carry the type; the session numbers it
+    // like any closure, so a function declared after it is still accepted.
+    let (out, err) = repl(
+        "import json\nfn read[T](text: str) -> Result[T] => json.decode[T](text)\nlet f = read[List[int]]\nf(\"[1]\")\nfn other() -> int => 3\nother()\nlet g = read[int]\ng(\"4\")\nfn third() -> int => other() + 1\nthird()\n",
+    );
+    assert_eq!(err, "");
+    assert_eq!(
+        out,
+        "= ok([1]) : Result[List[int]]\n= 3 : int\n= ok(4) : Result[int]\n= 4 : int\n"
+    );
+}

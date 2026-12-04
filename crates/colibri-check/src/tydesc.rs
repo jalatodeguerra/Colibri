@@ -483,7 +483,9 @@ struct Plan {
     hidden: Vec<Vec<ParamId>>,
     /// The local of a function's first hidden local.
     base: Vec<u32>,
-    names: Vec<String>,
+    /// Whether the first parameter of each function is `mut`: its final value is the caller's to
+    /// take back (`Mutex.with`), so a function value made from the function has to pass it on.
+    first_mut: Vec<bool>,
     typed: Vec<bool>,
 }
 
@@ -511,6 +513,8 @@ impl Visitor for Renumber {
 struct Rewrite<'a> {
     plan: &'a Plan,
     cur: Option<usize>,
+    /// The function the body belongs to, as a closure in it is named.
+    owner: String,
     /// The id the next local added to the body gets.
     next_local: u32,
     added: Vec<LocalInfo>,
@@ -634,6 +638,17 @@ impl Rewrite<'_> {
                 ))
             })
             .collect();
+        if n > 0 && self.plan.first_mut[g] {
+            // The function may reassign its first `mut` parameter and the caller of the closure
+            // takes the final value from the closure's own: write it back through.
+            locals[0].mutable = true;
+            args[0] = Arg::Place(Place {
+                anchor: Anchor::Local(LocalId(0)),
+                path: Vec::new(),
+                ty: param_tys[0].clone(),
+                display: "a0".to_string(),
+            });
+        }
         for j in 0..k {
             args.push(Arg::Value(local_read(
                 LocalId(n + j),
@@ -651,7 +666,9 @@ impl Rewrite<'_> {
             ty: (**ret).clone(),
             span,
         };
-        let name = self.plan.names[g].clone();
+        // A closure of the function it is made in, like any other, so that the tools that pair
+        // closures across edits (the REPL) and the stack traces treat it as one.
+        let name = format!("<closure in {}>", self.owner);
         let body = Body {
             name: name.clone(),
             span,
@@ -920,7 +937,11 @@ pub fn run(program: &mut Program, generics: Vec<Vec<ParamId>>) -> Vec<Diagnostic
         generics,
         hidden,
         base,
-        names: program.fns.iter().map(|f| f.name.clone()).collect(),
+        first_mut: program
+            .fns
+            .iter()
+            .map(|f| f.body.param_count > 0 && f.body.locals.first().is_some_and(|l| l.mutable))
+            .collect(),
         typed,
     };
 
@@ -978,6 +999,15 @@ impl Visitor for ShareInits<'_> {
     }
 }
 
+/// What a closure made in a body is named after: the function at the root of the closures.
+fn owner_of(body_name: &str) -> String {
+    body_name
+        .strip_prefix("<closure in ")
+        .and_then(|n| n.strip_suffix('>'))
+        .unwrap_or(body_name)
+        .to_string()
+}
+
 fn rewrite_body(
     body: &mut Body,
     cur: Option<usize>,
@@ -1021,6 +1051,7 @@ fn rewrite_body(
     let mut rw = Rewrite {
         plan,
         cur,
+        owner: owner_of(&body.name),
         next_local: body.locals.len() as u32,
         added: Vec::new(),
         new_fns,
