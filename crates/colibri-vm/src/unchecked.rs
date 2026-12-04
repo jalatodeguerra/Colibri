@@ -40,16 +40,47 @@ pub(crate) struct Running {
 }
 
 impl Running {
+    /// Runs `chunk` from `pc`, or `None` when it may not be run from there: the chunk has not
+    /// passed `Chunk::verify_control` (a host call's shim, which has no code), or `pc` is not an
+    /// instruction of it. This is the only way to get a `Running`, so the unchecked fetch below
+    /// only ever sees verified code, entered at an instruction.
     #[inline(always)]
-    pub(crate) fn new(chunk: Rc<Chunk>) -> Running {
+    pub(crate) fn new(chunk: Rc<Chunk>, pc: usize) -> Option<Running> {
+        match chunk.verified {
+            Some(v) if pc < v.len() => {}
+            _ => return None,
+        }
         let ops = std::ptr::from_ref::<[Cell<Op>]>(&chunk.code[..]);
-        Running { chunk, ops }
+        Some(Running { chunk, ops })
     }
 
-    /// Runs `chunk` from now on.
+    /// [`Running::new`] for the chunk the loop runs from now on; `false` (and nothing changed)
+    /// when it may not be run from `pc`.
     #[inline(always)]
-    pub(crate) fn set(&mut self, chunk: Rc<Chunk>) {
-        *self = Running::new(chunk);
+    pub(crate) fn set(&mut self, chunk: Rc<Chunk>, pc: usize) -> bool {
+        match Running::new(chunk, pc) {
+            Some(r) => {
+                *self = r;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The instruction at `pc`, without a bounds check.
+    ///
+    /// # Safety
+    /// `pc < self.code.len()`. `new` established that for the entry `pc`; from there the
+    /// dispatch loop keeps it by construction: `Chunk::verify_control` proved that the code ends
+    /// in `PAD` traps (which never advance), that every jump lands in `0..=real`, and every
+    /// skip of `exec` (`skip!`) is at most `MAX_SKIP`, so the instruction after a real one, and
+    /// any skip from it, is still inside the code; `reload!` checks the pc of a frame again
+    /// through `new`/`set`.
+    #[inline(always)]
+    pub(crate) unsafe fn fetch(&self, pc: usize) -> Op {
+        debug_assert!(pc < self.chunk.code.len(), "fetch past the end of the code");
+        // SAFETY: the caller's contract above.
+        unsafe { self.ops().get_unchecked(pc) }.get()
     }
 
     /// The code of the chunk, one cell per instruction: a read is `Cell::get`, a plain load of

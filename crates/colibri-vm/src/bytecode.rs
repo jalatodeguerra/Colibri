@@ -934,6 +934,10 @@ pub enum Op {
         w: Reg,
     },
 
+    /// Fills the end of every chunk ([`PAD`] of them). Nothing jumps to one and a real instruction
+    /// falls into the first only if the compiler ended the code without a return; it raises an
+    /// internal error and never advances, so the dispatch loop can fetch without a bounds check.
+    Trap,
     /// A node the VM does not compile yet: panics with the site's message when executed. Since
     /// step 11 no program the checker accepts reaches it (every construct compiles), so no test
     /// can name a program for it; it stays for what the checker may add, and the refusal that
@@ -1161,6 +1165,218 @@ pub struct IfaceSite {
     pub cache: Cell<Option<IcEntry>>,
 }
 
+/// The offset operand of a jump, whichever width it has.
+pub(crate) enum JumpSlot<'a> {
+    Wide(&'a mut i32),
+    Narrow(&'a mut i16),
+}
+
+impl Op {
+    /// The relative offset of a jump instruction (from the instruction after it), `None` for every
+    /// other. The one list of jumps: `FnCompiler::set_target` writes through it and
+    /// [`Chunk::verify_control`] reads through it. It has no wildcard, so a new instruction
+    /// cannot be added without saying whether it jumps.
+    pub(crate) fn jump_slot(&mut self) -> Option<JumpSlot<'_>> {
+        match self {
+            Op::Jmp { off, .. }
+            | Op::JmpIf { off, .. }
+            | Op::JmpIfNot { off, .. }
+            | Op::Loop { off, .. }
+            | Op::SkipIfDead { off, .. } => Some(JumpSlot::Wide(off)),
+            Op::JmpNotLtI { off, .. }
+            | Op::JmpNotLeI { off, .. }
+            | Op::JmpNotEqI { off, .. }
+            | Op::JmpNotNeI { off, .. }
+            | Op::JmpNotLtIK { off, .. }
+            | Op::JmpNotLeIK { off, .. }
+            | Op::JmpNotGtIK { off, .. }
+            | Op::JmpNotGeIK { off, .. }
+            | Op::JmpNotEqIK { off, .. }
+            | Op::JmpNotNeIK { off, .. }
+            | Op::ForRangeNext { off, .. }
+            | Op::ForRangeNextIncl { off, .. } => Some(JumpSlot::Narrow(off)),
+            Op::LoadUnit { .. }
+            | Op::LoadBool { .. }
+            | Op::LoadInt { .. }
+            | Op::LoadK { .. }
+            | Op::Copy { .. }
+            | Op::Move { .. }
+            | Op::Drop { .. }
+            | Op::DropInert { .. }
+            | Op::DropN { .. }
+            | Op::Count { .. }
+            | Op::StoreLocal { .. }
+            | Op::NewCell { .. }
+            | Op::CellGet { .. }
+            | Op::CellSet { .. }
+            | Op::UnwrapCell { .. }
+            | Op::GetGlobal { .. }
+            | Op::GetGlobalChecked { .. }
+            | Op::CheckGlobal { .. }
+            | Op::SetGlobal { .. }
+            | Op::InitGlobal { .. }
+            | Op::CallInit { .. }
+            | Op::AddI { .. }
+            | Op::SubI { .. }
+            | Op::MulI { .. }
+            | Op::DivI { .. }
+            | Op::RemI { .. }
+            | Op::AddIK { .. }
+            | Op::MulIK { .. }
+            | Op::DivIK { .. }
+            | Op::RemIK { .. }
+            | Op::EqIK { .. }
+            | Op::NeIK { .. }
+            | Op::NegI { .. }
+            | Op::LtI { .. }
+            | Op::LeI { .. }
+            | Op::EqI { .. }
+            | Op::NeI { .. }
+            | Op::AddF { .. }
+            | Op::SubF { .. }
+            | Op::MulF { .. }
+            | Op::DivF { .. }
+            | Op::NegF { .. }
+            | Op::LtF { .. }
+            | Op::LeF { .. }
+            | Op::EqF { .. }
+            | Op::NeF { .. }
+            | Op::Not { .. }
+            | Op::Binary { .. }
+            | Op::Site { .. }
+            | Op::Unary { .. }
+            | Op::Step { .. }
+            | Op::Mark
+            | Op::Breakpoint { .. }
+            | Op::Call { .. }
+            | Op::CallHidden { .. }
+            | Op::CallValueIn { .. }
+            | Op::CallHost { .. }
+            | Op::CallValue { .. }
+            | Op::CallBound { .. }
+            | Op::CallDyn { .. }
+            | Op::CallIfaceInout { .. }
+            | Op::Rewrap { .. }
+            | Op::CallOperator { .. }
+            | Op::MakeClosure { .. }
+            | Op::Return { .. }
+            | Op::ReturnUnit
+            | Op::Print { .. }
+            | Op::Show { .. }
+            | Op::Format { .. }
+            | Op::StrConcat { .. }
+            | Op::Intrinsic { .. }
+            | Op::Builtin { .. }
+            | Op::ListPush { .. }
+            | Op::ListLen { .. }
+            | Op::StrLen { .. }
+            | Op::ListPushMove { .. }
+            | Op::StrStartsWith { .. }
+            | Op::StrStartsWithK { .. }
+            | Op::Coerce { .. }
+            | Op::NewStruct { .. }
+            | Op::NewObject { .. }
+            | Op::NewVariant { .. }
+            | Op::NewTuple { .. }
+            | Op::NewList { .. }
+            | Op::NewMap { .. }
+            | Op::MapInsert { .. }
+            | Op::NewRange { .. }
+            | Op::GetPath { .. }
+            | Op::GetField { .. }
+            | Op::ObjGet { .. }
+            | Op::ToWeak { .. }
+            | Op::FromWeak { .. }
+            | Op::PlaceGet { .. }
+            | Op::PlaceTake { .. }
+            | Op::PlaceSet { .. }
+            | Op::PlaceHold { .. }
+            | Op::Unhold
+            | Op::ListGetAt { .. }
+            | Op::ListSetAt { .. }
+            | Op::MapGetAt { .. }
+            | Op::MapSetAt { .. }
+            | Op::SetPath { .. }
+            | Op::SetField { .. }
+            | Op::FieldAddF { .. }
+            | Op::FieldSubF { .. }
+            | Op::FieldMulF { .. }
+            | Op::FieldDivF { .. }
+            | Op::FieldAddI { .. }
+            | Op::FieldSubI { .. }
+            | Op::FieldMulI { .. }
+            | Op::AddFieldF { .. }
+            | Op::SubFieldF { .. }
+            | Op::MulFieldF { .. }
+            | Op::DivFieldF { .. }
+            | Op::FieldAddMulF { .. }
+            | Op::FieldSubMulF { .. }
+            | Op::CanonKey { .. }
+            | Op::HoldIter { .. }
+            | Op::HoldListPlace { .. }
+            | Op::HoldListLend { .. }
+            | Op::ForListNext { .. }
+            | Op::ForListNextVar { .. }
+            | Op::ForListNextLend { .. }
+            | Op::ForMapNext { .. }
+            | Op::ForSetNext { .. }
+            | Op::ForIterNext { .. }
+            | Op::ForWriteBack { .. }
+            | Op::ForWriteBackLend { .. }
+            | Op::TestVariant { .. }
+            | Op::TestInt { .. }
+            | Op::TestLit { .. }
+            | Op::TestRange { .. }
+            | Op::TestConst { .. }
+            | Op::Unpack { .. }
+            | Op::CheckHooks
+            | Op::DropCheck { .. }
+            | Op::FoldHooks
+            | Op::Resume
+            | Op::IterIsUser { .. }
+            | Op::IterNextCall { .. }
+            | Op::IterNextEnd { .. }
+            | Op::Trap
+            | Op::Unsupported { .. }
+            | Op::SuspendReady
+            | Op::Go { .. }
+            | Op::Pause { .. }
+            | Op::Join { .. }
+            | Op::Chan { .. } => None,
+        }
+    }
+
+    /// [`Op::jump_slot`], read.
+    pub fn jump_offset(&self) -> Option<i64> {
+        let mut copy = *self;
+        match copy.jump_slot()? {
+            JumpSlot::Wide(o) => Some(i64::from(*o)),
+            JumpSlot::Narrow(o) => Some(i64::from(*o)),
+        }
+    }
+}
+
+/// How far a skip in the dispatch loop can move `pc` beyond the step to the next instruction (an
+/// operand word, a jump that a test skips, a fused instruction's two): every `skip!` of
+/// `exec` is const-asserted to be at most this.
+pub const MAX_SKIP: usize = 2;
+/// The `Trap`s at the end of every chunk: the last real instruction is followed by enough of them
+/// that its furthest skip is still inside the code.
+pub const PAD: usize = MAX_SKIP + 1;
+
+/// Proof that [`Chunk::verify_control`] accepted the code: only that function makes one, and the
+/// dispatch loop's unchecked fetch only runs a chunk that has one. It holds the length of the
+/// code.
+#[derive(Debug, Clone, Copy)]
+pub struct Verified(usize);
+
+impl Verified {
+    /// The length of the verified code.
+    pub(crate) fn len(self) -> usize {
+        self.0
+    }
+}
+
 /// The compiled form of one body.
 #[derive(Debug)]
 pub struct Chunk {
@@ -1192,6 +1408,10 @@ pub struct Chunk {
     /// The typed form of the body when it is a leaf (see `crate::leaf`), built once with the
     /// chunk.
     pub(crate) leaf: Option<crate::leaf::Leaf>,
+    /// Set by [`Chunk::verify_control`], the last thing the compiler does: the code is padded and
+    /// every jump, landing pad and statement is inside it. `None` for a chunk that never runs
+    /// (the shim of a host call).
+    pub verified: Option<Verified>,
 }
 
 /// What debug mode keeps in a chunk.
@@ -1412,6 +1632,7 @@ impl Op {
             | Op::IterNextCall { .. }
             | Op::IterNextEnd { .. }
             | Op::Unsupported { .. }
+            | Op::Trap
             | Op::SuspendReady
             | Op::Go { .. }
             | Op::Pause { .. }
@@ -1436,6 +1657,74 @@ impl Chunk {
         Ok(())
     }
 
+    /// The instructions without the padding.
+    pub fn real_code(&self) -> &[Cell<Op>] {
+        let pad = self
+            .code
+            .iter()
+            .rev()
+            .take(PAD)
+            .take_while(|c| matches!(c.get(), Op::Trap))
+            .count();
+        &self.code[..self.code.len() - pad]
+    }
+
+    /// Whether the dispatch loop may run this code with an unchecked fetch, and if so the proof
+    /// of it ([`Verified`]). The compiler runs it last, after every pass that changes the code.
+    /// What it establishes, with [`Op::Trap`] padding and the `skip!`s of `exec` (at most
+    /// [`MAX_SKIP`] each):
+    ///
+    /// 1. the last [`PAD`] instructions are traps, after at least one real one;
+    /// 2. every jump (see [`Op::jump_offset`]) lands in `0..=real`, where `real` is the
+    ///    number of real instructions (the first trap included: it only raises an error);
+    /// 3. every landing pad is a real instruction, every unwind range lies in the real code, and
+    ///    so does every statement of the debugger's table and every patch;
+    /// 4. a patch (the debugger's `Breakpoint`) stands in for an instruction that does not jump.
+    ///
+    /// The frame's `pc` itself is checked when a chunk is entered (`Running::new`).
+    pub(crate) fn verify_control(&mut self) -> Result<(), String> {
+        let name = &self.body.name;
+        let len = self.code.len();
+        if len <= PAD
+            || self.code[len - PAD..]
+                .iter()
+                .any(|c| !matches!(c.get(), Op::Trap))
+        {
+            return Err(format!("`{name}` does not end in {PAD} traps"));
+        }
+        let real = len - PAD;
+        for (pc, op) in self.code.iter().map(Cell::get).enumerate() {
+            if let Some(off) = op.jump_offset() {
+                let target = pc as i64 + 1 + off;
+                if !(0..=real as i64).contains(&target) {
+                    return Err(format!(
+                        "`{name}` jumps from {pc} to {target}, outside its {real} instructions"
+                    ));
+                }
+            }
+        }
+        for e in self.unwind.iter() {
+            if e.start > e.end || e.end as usize > real || e.pad as usize >= real {
+                return Err(format!(
+                    "`{name}` has a landing pad [{}, {}) -> {} outside its {real} instructions",
+                    e.start, e.end, e.pad
+                ));
+            }
+        }
+        if let Some(info) = &self.debug {
+            if info.stmts.iter().any(|(pc, _)| *pc as usize >= real) {
+                return Err(format!("`{name}` has a statement outside its code"));
+            }
+            for patch in info.patches.borrow().iter() {
+                if patch.pc as usize >= real || patch.original.jump_offset().is_some() {
+                    return Err(format!("`{name}` has a bad patch at {}", patch.pc));
+                }
+            }
+        }
+        self.verified = Some(Verified(len));
+        Ok(())
+    }
+
     /// The landing pad of the instruction at `pc`, if one covers it.
     pub fn pad_for(&self, pc: u32) -> Option<u32> {
         let i = self.unwind.partition_point(|e| e.start <= pc);
@@ -1446,7 +1735,7 @@ impl Chunk {
     /// The instructions, one per line (`pc  op`), for tests and debugging.
     pub fn disassemble(&self) -> String {
         let mut out = String::new();
-        for (pc, op) in self.code.iter().map(Cell::get).enumerate() {
+        for (pc, op) in self.real_code().iter().map(Cell::get).enumerate() {
             let _ = writeln!(out, "{pc:04}  {}", self.describe(pc, &op));
         }
         for e in self.unwind.iter() {
@@ -1679,6 +1968,7 @@ impl Chunk {
             Op::DropCheck { r } => format!("DropCheck r{r}"),
             Op::FoldHooks => "FoldHooks".to_string(),
             Op::Resume => "Resume".to_string(),
+            Op::Trap => "Trap".to_string(),
             Op::Unsupported { site } => format!("Unsupported {}", self.site_text(site)),
             Op::SuspendReady => "SuspendReady".to_string(),
             Op::Go { d, base, site } => format!("Go r{d} base=r{base} {}", self.site_text(site)),

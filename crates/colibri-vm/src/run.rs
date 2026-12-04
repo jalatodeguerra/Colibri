@@ -16,7 +16,7 @@ use colibri_core::num;
 use colibri_core::prelude::*;
 use colibri_core::value::{CellObj, ClosureObj, SmallVec, Value, unwrap_cell};
 
-use crate::bytecode::{Chunk, Op, Site};
+use crate::bytecode::{Chunk, MAX_SKIP, Op, Site};
 use crate::fiber::{Frame, FrameKind, VmFiber, is_scalar_value};
 use crate::machine::Machine;
 use crate::unchecked;
@@ -52,6 +52,20 @@ impl Machine {
         }
     }
 
+    /// The error for a frame that the dispatch loop may not run: its chunk was not verified (the
+    /// shim of a host call) or its pc is not an instruction. Never happens for frames the machine
+    /// makes; it is what keeps the unchecked fetch from running anything else.
+    #[cold]
+    #[inline(never)]
+    fn bad_entry(&mut self, fiber: &mut VmFiber) -> Ctl {
+        let span = Self::position(fiber).unwrap_or(colibri_syntax::Span::new(
+            colibri_syntax::FileId(0),
+            0,
+            0,
+        ));
+        self.internal(fiber, span, "a frame that cannot be run")
+    }
+
     /// Debug check of the Unit invariant when a frame pops: no register of its window holds a
     /// value (scalars left behind own nothing and are harmless). The parameters are the
     /// caller's, and the result register has been taken already.
@@ -74,9 +88,12 @@ impl Machine {
     /// so landing pads and suspension have one place to hook into.
     pub(crate) fn exec(&mut self, fiber: &mut VmFiber) -> Result<Exit, Ctl> {
         let top = fiber.frames.last().expect("exec needs a frame");
-        let mut chunk = unchecked::Running::new(Rc::clone(&top.chunk));
         let mut base = top.base as usize;
         let mut pc = top.pc as usize;
+        let Some(running) = unchecked::Running::new(Rc::clone(&top.chunk), pc) else {
+            return Err(self.bad_entry(fiber));
+        };
+        let mut chunk = running;
 
         // The registers of the running frame, read and written without a bounds check. SAFETY
         // (for every `rd!` and `wr!`, which only the arms of the instructions that
@@ -316,18 +333,30 @@ impl Machine {
                 put!($d, Value::Float(x $op y));
             }};
         }
+        // Skips instructions beyond the step to the next one. At most `MAX_SKIP`, which is what
+        // the padding of the code (`Chunk::verify_control`) pays for.
+        macro_rules! skip {
+            ($n:expr) => {{
+                const { assert!($n <= MAX_SKIP) };
+                pc += $n;
+            }};
+        }
         // Reloads the loop state from the top frame (after a push or a pop).
         macro_rules! reload {
             () => {{
                 let frame = fiber.frames.last().expect("a frame");
-                chunk.set(Rc::clone(&frame.chunk));
+                if !chunk.set(Rc::clone(&frame.chunk), frame.pc as usize) {
+                    return Err(self.bad_entry(fiber));
+                }
                 base = frame.base as usize;
                 pc = frame.pc as usize;
             }};
         }
 
         loop {
-            let op = chunk.ops()[pc].get();
+            // SAFETY: see `Running::fetch`: `pc` is inside the code of a verified chunk.
+            #[allow(unsafe_code)]
+            let op = unsafe { chunk.fetch(pc) };
             pc += 1;
             match op {
                 Op::LoadUnit { d } => put!(d, Value::Unit),
@@ -521,7 +550,7 @@ impl Machine {
                     put!(d, Value::Bool(!*x));
                 }
                 Op::Binary { .. } => {
-                    pc += 1; // the operand word
+                    skip!(1); // the operand word
                     sync!();
                     tri!(self.op_binary(fiber, &chunk, base, pc, op));
                 }
@@ -647,7 +676,7 @@ impl Machine {
                 }
                 Op::IterIsUser { a } => {
                     if self.iter_is_user(rd!(a)) {
-                        pc += 1;
+                        skip!(1);
                     }
                 }
                 Op::IterNextCall { a, w } => {
@@ -658,7 +687,7 @@ impl Machine {
                 Op::IterNextEnd { d, a, w } => {
                     sync!();
                     if tri!(self.op_iter_next_end(fiber, &chunk, base, pc, [d, a, w])) {
-                        pc += 1;
+                        skip!(1);
                     }
                 }
                 Op::Return { s } => {
@@ -782,7 +811,9 @@ impl Machine {
                 | Op::DivFieldF { .. }
                 | Op::FieldAddMulF { .. }
                 | Op::FieldSubMulF { .. } => {
-                    pc += tri!(self.op_fused_field(fiber, base, op, &chunk, pc));
+                    let n = tri!(self.op_fused_field(fiber, base, op, &chunk, pc));
+                    // A fused instruction skips 0 or 2 (`op_fused_field`).
+                    pc += n.min(MAX_SKIP);
                 }
                 Op::FieldAddF { idx, l, b } => field_f!(op, idx, l, b, +=),
                 Op::FieldSubF { idx, l, b } => field_f!(op, idx, l, b, -=),
@@ -857,7 +888,7 @@ impl Machine {
                 | Op::PlaceTake { .. }
                 | Op::PlaceSet { .. }
                 | Op::PlaceHold { .. } => {
-                    pc += 1; // the site word
+                    skip!(1); // the site word
                     sync!();
                     tri!(self.op_place(fiber, &chunk, base, pc, op));
                 }
@@ -926,11 +957,11 @@ impl Machine {
                     };
                     if fast {
                         // An item skips the jump that ends the loop.
-                        pc += 1;
+                        skip!(1);
                     } else {
                         sync!();
                         if tri!(self.op_for_list_next(fiber, &chunk, base, pc, [d, a], var, lend)) {
-                            pc += 1;
+                            skip!(1);
                         }
                     }
                 }
@@ -942,12 +973,12 @@ impl Machine {
                     {
                         // A channel's iterator waits for its next value: the instruction can pause.
                         match tri!(self.op_for_channel(fiber, &chunk, base, pc, [d, a], &channel)) {
-                            Some(true) => pc += 1,
+                            Some(true) => skip!(1),
                             Some(false) => {}
                             None => return Ok(Exit::Suspend),
                         }
                     } else if tri!(self.op_for_next(fiber, &chunk, base, pc, op)) {
-                        pc += 1;
+                        skip!(1);
                     }
                 }
                 Op::ForWriteBack { l, a } => {
@@ -982,7 +1013,7 @@ impl Machine {
                         _ => internal!("a variant pattern on a value that is not an enum"),
                     };
                     if hit {
-                        pc += 1;
+                        skip!(1);
                     }
                 }
                 Op::TestInt { r, k } => {
@@ -992,13 +1023,13 @@ impl Machine {
                         _ => internal!("an integer pattern on another value"),
                     };
                     if hit {
-                        pc += 1;
+                        skip!(1);
                     }
                 }
                 Op::TestLit { .. } | Op::TestRange { .. } | Op::TestConst { .. } => {
                     sync!();
                     if tri!(self.op_test(fiber, &chunk, base, pc, op)) {
-                        pc += 1;
+                        skip!(1);
                     }
                 }
                 Op::Unpack { d, s, i } => {
@@ -1092,6 +1123,7 @@ impl Machine {
                     }
                 }
                 Op::Site { .. } => internal!("an operand word was executed"),
+                Op::Trap => internal!("the code ran past its end"),
                 Op::Unsupported { site } => {
                     let Site::Unsupported(msg) = &chunk.sites[usize::from(site)] else {
                         internal!("an unsupported node without its message")

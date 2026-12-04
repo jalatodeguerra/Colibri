@@ -942,3 +942,140 @@ fn back_edges_are_resolved_when_the_code_is_complete() {
     let long = include_str!("../tests/back_edge_long.colibri");
     assert_eq!(back_edges_of_main(long), vec![(0, false)]);
 }
+
+/// The compiled chunk of `main` in `src`.
+fn main_chunk(src: &str) -> crate::bytecode::Chunk {
+    let (program, _) = check_source(src).expect("the program checks");
+    let env = crate::CompileEnv::for_program(&program);
+    let (i, f) = program
+        .fns
+        .iter()
+        .enumerate()
+        .find(|(_, f)| f.name == "main")
+        .expect("main");
+    crate::compile_body(&f.body, Some(FnId(i as u32)), &env).expect("compiles")
+}
+
+const LOOPY: &str =
+    "fn main() {\n    let mut s = 0\n    for i in 0..3 {\n        s += i\n    }\n    print(s)\n}\n";
+
+#[test]
+fn a_compiled_chunk_is_verified_and_padded() {
+    let chunk = main_chunk(LOOPY);
+    assert!(chunk.verified.is_some());
+    let tail = &chunk.code[chunk.code.len() - crate::bytecode::PAD..];
+    assert!(tail.iter().all(|c| matches!(c.get(), Op::Trap)));
+    assert_eq!(
+        chunk.spans.len(),
+        chunk.code.len(),
+        "spans stay parallel to code"
+    );
+    assert!(
+        !chunk.disassemble().contains("Trap"),
+        "the padding is not listed"
+    );
+}
+
+#[test]
+fn verify_control_rejects_every_bad_shape() {
+    use crate::bytecode::{PAD, UnwindEntry};
+    let fresh = || main_chunk(LOOPY);
+    let jump_at = |chunk: &crate::bytecode::Chunk| {
+        chunk
+            .code
+            .iter()
+            .position(|c| c.get().jump_offset().is_some())
+            .expect("the loop has a jump")
+    };
+    // A jump that lands in the padding (past the first trap), one before the code, one far away.
+    for what in ["into the padding", "before the code", "far away"] {
+        let mut chunk = fresh();
+        let at = jump_at(&chunk);
+        let len = chunk.code.len() as i64;
+        let target = match what {
+            "into the padding" => len - 1,
+            "before the code" => -1,
+            _ => len + 100,
+        };
+        chunk.code[at].set(Op::Jmp {
+            off: (target - (at as i64 + 1)) as i32,
+        });
+        assert!(chunk.verify_control().is_err(), "a jump {what}");
+    }
+    // The first trap is a legal landing place (it raises an error), the real end of the code.
+    let mut chunk = fresh();
+    let at = jump_at(&chunk);
+    let real = (chunk.code.len() - PAD) as i64;
+    chunk.code[at].set(Op::Jmp {
+        off: (real - (at as i64 + 1)) as i32,
+    });
+    assert!(chunk.verify_control().is_ok());
+    // Missing padding: the last trap replaced, and a chunk with no padding at all.
+    let mut chunk = fresh();
+    let last = chunk.code.len() - 1;
+    chunk.code[last].set(Op::ReturnUnit);
+    assert!(
+        chunk.verify_control().is_err(),
+        "a real instruction at the end"
+    );
+    let mut chunk = fresh();
+    chunk.code = chunk.code[..chunk.code.len() - PAD]
+        .iter()
+        .map(|c| std::cell::Cell::new(c.get()))
+        .collect();
+    assert!(chunk.verify_control().is_err(), "no padding");
+    // Landing pads: the pad, and the range, must be inside the real code.
+    for entry in [
+        UnwindEntry {
+            start: 0,
+            end: 1,
+            pad: 10_000,
+        },
+        UnwindEntry {
+            start: 0,
+            end: 10_000,
+            pad: 0,
+        },
+        UnwindEntry {
+            start: 2,
+            end: 1,
+            pad: 0,
+        },
+    ] {
+        let mut chunk = fresh();
+        chunk.unwind = Box::new([entry]);
+        assert!(chunk.verify_control().is_err(), "{entry:?}");
+    }
+    let mut chunk = fresh();
+    let real = (chunk.code.len() - PAD) as u32;
+    chunk.unwind = Box::new([UnwindEntry {
+        start: 0,
+        end: 1,
+        pad: real,
+    }]);
+    assert!(chunk.verify_control().is_err(), "a pad in the padding");
+}
+
+#[test]
+fn a_chunk_runs_only_if_it_is_verified_and_the_pc_is_an_instruction() {
+    use crate::unchecked::Running;
+    let chunk = Rc::new(main_chunk(LOOPY));
+    let len = chunk.code.len();
+    assert!(Running::new(Rc::clone(&chunk), 0).is_some());
+    assert!(
+        Running::new(Rc::clone(&chunk), len - 1).is_some(),
+        "a trap is an instruction"
+    );
+    assert!(Running::new(Rc::clone(&chunk), len).is_none());
+    assert!(Running::new(Rc::clone(&chunk), usize::MAX).is_none());
+    // The chunk of a host call has no code and no proof.
+    let mut shim = main_chunk(LOOPY);
+    shim.code = Box::new([]);
+    shim.spans = Box::new([]);
+    shim.verified = None;
+    assert!(Running::new(Rc::new(shim), 0).is_none());
+    // Code that was never verified, whatever it holds.
+    let mut raw = main_chunk(LOOPY);
+    raw.verified = None;
+    assert!(Running::new(Rc::new(raw), 0).is_none());
+}

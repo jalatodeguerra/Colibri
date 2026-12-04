@@ -36,7 +36,7 @@ use colibri_check::types::Ty;
 use colibri_core::value::Value;
 use colibri_syntax::Span;
 
-use crate::bytecode::{Chunk, Op, RcKind, Reg, Site, UnwindEntry};
+use crate::bytecode::{Chunk, JumpSlot, Op, RcKind, Reg, Site, UnwindEntry};
 
 /// What the compiler needs to know about the loaded program.
 #[derive(Debug, Default, Clone)]
@@ -536,6 +536,13 @@ impl<'a> FnCompiler<'a> {
         if env.debug.is_none() {
             resolve_back_edges(&mut c.code);
         }
+        // The padding that lets the dispatch loop fetch without a bounds check (see
+        // `Chunk::verify_control`).
+        let pad_span = c.spans.last().copied().unwrap_or(body.span);
+        for _ in 0..crate::bytecode::PAD {
+            c.code.push(Op::Trap);
+            c.spans.push(pad_span);
+        }
         let unwind = c.unwind_table();
         let (nlocals, plain) = (c.nlocals, c.fuse && !env.count_rc);
         let chunk = Chunk {
@@ -557,6 +564,7 @@ impl<'a> FnCompiler<'a> {
                 })
             }),
             leaf: None,
+            verified: None,
         };
         let mut chunk = chunk;
         // A debugger stops in every function, so there is no native loop for a closure.
@@ -568,6 +576,8 @@ impl<'a> FnCompiler<'a> {
         }
         // The dispatch loop indexes registers unchecked; this is what makes that sound.
         chunk.verify_registers().map_err(Fail::Message)?;
+        // After every pass that changes the code: the dispatch loop fetches unchecked.
+        chunk.verify_control().map_err(Fail::Message)?;
         Ok(chunk)
     }
 
@@ -862,31 +872,17 @@ impl<'a> FnCompiler<'a> {
         let wide = i32::try_from(off).ok();
         let narrow = i16::try_from(off).ok();
         let mut too_far = false;
-        match &mut self.code[at] {
-            Op::Jmp { off: o }
-            | Op::SkipIfDead { off: o }
-            | Op::JmpIf { off: o, .. }
-            | Op::JmpIfNot { off: o, .. }
-            | Op::Loop { off: o, .. } => match wide {
+        let op = self.code[at];
+        match self.code[at].jump_slot() {
+            Some(JumpSlot::Wide(o)) => match wide {
                 Some(w) => *o = w,
                 None => too_far = true,
             },
-            Op::JmpNotLtI { off: o, .. }
-            | Op::JmpNotLeI { off: o, .. }
-            | Op::JmpNotEqI { off: o, .. }
-            | Op::JmpNotNeI { off: o, .. }
-            | Op::JmpNotLtIK { off: o, .. }
-            | Op::JmpNotLeIK { off: o, .. }
-            | Op::JmpNotGtIK { off: o, .. }
-            | Op::JmpNotGeIK { off: o, .. }
-            | Op::JmpNotEqIK { off: o, .. }
-            | Op::JmpNotNeIK { off: o, .. }
-            | Op::ForRangeNext { off: o, .. }
-            | Op::ForRangeNextIncl { off: o, .. } => match narrow {
+            Some(JumpSlot::Narrow(o)) => match narrow {
                 Some(n) => *o = n,
                 None => too_far = true,
             },
-            other => unreachable!("not a jump: {other:?}"),
+            None => unreachable!("not a jump: {op:?}"),
         }
         if too_far && self.failure.is_none() {
             self.failure = Some(if self.fuse {

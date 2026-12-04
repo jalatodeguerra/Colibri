@@ -129,6 +129,7 @@ impl Machine {
             hidden: false,
             debug: None,
             leaf: None,
+            verified: None,
         });
         self.host_impls.shims[slot] = Some(Rc::clone(&chunk));
         chunk

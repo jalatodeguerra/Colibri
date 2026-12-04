@@ -382,7 +382,7 @@ impl Leaf {
         {
             return None;
         }
-        let code: Vec<Op> = chunk.code.iter().map(std::cell::Cell::get).collect();
+        let code: Vec<Op> = chunk.real_code().iter().map(std::cell::Cell::get).collect();
         let (steps, start) = match code.first() {
             Some(Op::Step { n }) => (1 + *n, 1),
             _ => (1, 0),
