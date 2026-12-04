@@ -830,7 +830,7 @@ const PROCESS: Table = &[
     ("Child.id", "The number the system gives the process."),
     (
         "Child.try_wait",
-        "`none` while the program runs, and its `Output` once it ended. Poll it with `wait(0.01)` between calls so that other coroutines run.",
+        "`none` while the program runs, and while a program it started still holds its output pipes; then its `Output` once it ended. It never waits. Poll it with `wait(0.01)` between calls so that other coroutines run.",
     ),
     (
         "Child.join",
@@ -838,7 +838,7 @@ const PROCESS: Table = &[
     ),
     (
         "Child.kill",
-        "Ends the program now (fine if it ended already) and gives its `Output` so far. It returns as soon as the program is dead: a program it started in turn that still holds the output pipes (`sh -c 'sleep 30'` where the shell forks) does not hold it up, and what that one writes later is lost. With `Options.group` on Unix the whole process group is ended, such programs included; without it only the program itself. Once `try_wait` or `join` has collected the program it does nothing.",
+        "Ends the program now (fine if it ended already) and gives its `Output` so far. It returns as soon as the program is dead: a program it started in turn that still holds the output pipes (`sh -c 'sleep 30'` where the shell forks) does not hold it up, and what that one writes later is lost (it may be ended by SIGPIPE). With `Options.group` on Unix the whole process group is ended, such programs included; without it only the program itself. Once `try_wait` or `join` has collected the program it does nothing.",
     ),
     (
         "Child.try_wait_bytes",
@@ -902,7 +902,7 @@ const PROCESS: Table = &[
     ),
     (
         "Options.group",
-        "Start the program in a process group of its own (Unix), so that `Child.kill`, dropping the `Child` and cancelling the coroutine that waits in `run` end it together with everything it started, `sh -c 'a; b'` included. The default is `false`: the program stays in the group of this one, so Ctrl-C at the terminal reaches it as well, and only the program itself is ended. A program in its own group does not get the terminal's Ctrl-C. Programs that leave the group on their own (a daemon that calls `setsid`) are out of reach. On Windows this has no effect yet and only the program itself is ended.",
+        "Start the program in a session and process group of its own (Unix), so that `Child.kill`, dropping the `Child` and cancelling the coroutine that waits in `run` end it together with everything it started, `sh -c 'a; b &'` included, also a background job that outlives the program itself while it holds the output pipes. The default is `false`: the program stays in the group and session of this one, so Ctrl-C at the terminal reaches it, and only the program itself is ended. A `group` program does not get the terminal's Ctrl-C and has no controlling terminal (as with Python's `start_new_session`): one that opens `/dev/tty` fails instead of hanging. When SIGINT or SIGTERM ends this program, the groups of its live `group` children are killed first (the program may also ask for the signal with `os.interrupted` and end them itself). Programs that leave the group on their own (a daemon that calls `setsid`), and members left over once the pipes were closed and the program was collected, are out of reach. On Windows this has no effect yet and only the program itself is ended. `Options` gained this field: build one with `options()`, a literal `Options { ... }` must name `group` too.",
     ),
     (
         "options",
@@ -910,7 +910,7 @@ const PROCESS: Table = &[
     ),
     (
         "run",
-        "Runs the program with its arguments and waits for it, collecting its output. Inside a coroutine only that coroutine waits, and cancelling it kills the program (only the program itself, unless `Options.group` is set, see `run_with`). A coroutine or task that still waits in `run` when `main` returns keeps this program alive until that program ends. No shell reads the arguments. Text that is not UTF-8 is replaced; `run_bytes` keeps it.",
+        "Runs the program with its arguments and waits for it, collecting its output. Inside a coroutine only that coroutine waits, and cancelling it kills the program (only the program itself, unless `Options.group` is set, see `run_with`). A coroutine that still waits in `run` when `main` returns keeps this program alive until that program ends (a thread task blocked in `run` does too, which is a known limitation). No shell reads the arguments. Text that is not UTF-8 is replaced; `run_bytes` keeps it.",
     ),
     ("run_with", "Like `run`, with `Options`."),
     (

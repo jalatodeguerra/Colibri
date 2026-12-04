@@ -159,13 +159,30 @@ pub(crate) fn subscribe() -> Result<StrChannel, String> {
     Ok(HUB.subscribe())
 }
 
+/// Installs the operating system's handler without subscribing a channel, so that a signal
+/// that would end the process first kills the process groups of `process` children. Without a
+/// channel held, the signal then does what it would have done without a handler. Errors are
+/// ignored: the handler is a courtesy and the children still die with their `Child`.
+#[cfg(unix)]
+pub(crate) fn ensure_installed() {
+    let _ = install();
+}
+
 /// A signal has arrived: acts on the hub's answer. `default` does what the signal would have done
 /// without a handler (it differs by platform).
 fn arrived(name: &str, default: impl FnOnce()) {
     match HUB.deliver(name, Instant::now()) {
         Action::Handled => {}
-        Action::Exit(code) => end_process(code),
-        Action::Default => default(),
+        Action::Exit(code) => {
+            #[cfg(unix)]
+            crate::process::kill_groups();
+            end_process(code);
+        }
+        Action::Default => {
+            #[cfg(unix)]
+            crate::process::kill_groups();
+            default();
+        }
     }
 }
 

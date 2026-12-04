@@ -1113,6 +1113,89 @@ stop(gc)
     assert_eq!(printed, "true\ntrue\n");
 }
 
+/// The leader of a group may end while a member (a background job) still holds the pipes:
+/// cancelling `run` must still end the member, so the leader stays uncollected until the pipes
+/// are closed.
+#[cfg(unix)]
+#[test]
+fn cancelling_run_ends_a_group_member_that_outlives_its_leader() {
+    let printed = run_with_pids(
+        "cancel-after-leader",
+        "",
+        r#"
+let mut o = process.options()
+o.group = true
+let h = go process.run_with("sh", ["-c", "echo $$ > {DIR}/sh; sleep 20 & echo $! > {DIR}/gc; echo hi"], o)
+let sh = pid_of("{DIR}/sh")
+let gc = pid_of("{DIR}/gc")
+print(gone(sh))
+print(alive(gc))
+h.cancel()
+print(gone(gc))
+stop(gc)
+"#,
+    );
+    assert_eq!(printed, "true\ntrue\ntrue\n");
+}
+
+/// `try_wait` answers `none` without waiting while a member of the program's group holds the
+/// pipes, and `kill` then still ends the group.
+#[cfg(unix)]
+#[test]
+fn try_wait_does_not_wait_for_what_holds_the_pipes() {
+    let started = std::time::Instant::now();
+    let printed = run_with_pids(
+        "try-wait-held",
+        "",
+        r#"
+let mut o = process.options()
+o.group = true
+let c = process.spawn_with("sh", ["-c", "echo $$ > {DIR}/sh; echo hi; sleep 20 & echo $! > {DIR}/gc"], o) or |e| { panic(e.message()) }
+let sh = pid_of("{DIR}/sh")
+let gc = pid_of("{DIR}/gc")
+print(gone(sh))
+print(c.try_wait() or |e| { panic(e.message()) })
+let r = c.kill() or |e| { panic(e.message()) }
+print(r.stdout.trim())
+print(gone(gc))
+stop(gc)
+"#,
+    );
+    assert_eq!(printed, "true\nnone\nhi\ntrue\n");
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
+}
+
+/// A `group` program leads a session of its own (no controlling terminal); by default it is in
+/// ours.
+#[cfg(unix)]
+#[test]
+fn a_group_program_leads_a_session_of_its_own() {
+    let printed = run_with_pids(
+        "session",
+        "",
+        r#"
+let args = ["-c", "ps -o pid= -o sid= -p $$"]
+let mut o = process.options()
+o.group = true
+let a = process.run_with("sh", args, o) or |e| { panic(e.message()) }
+print(a.stdout.trim())
+let b = process.run("sh", args) or |e| { panic(e.message()) }
+print(b.stdout.trim())
+"#,
+    );
+    let ids = |line: &str| -> Vec<u64> {
+        line.split_whitespace()
+            .map(|n| n.parse().unwrap())
+            .collect()
+    };
+    let lines: Vec<&str> = printed.lines().collect();
+    let own = ids(lines[0]);
+    assert_eq!(own[0], own[1], "a group program is its session's leader");
+    let inherited = ids(lines[1]);
+    assert_ne!(inherited[0], inherited[1], "by default the session is ours");
+}
+
 /// The same promptness where the grandchild is a `ping` of `cmd` (there is no group there:
 /// only the program itself is ended).
 #[cfg(windows)]

@@ -189,11 +189,21 @@ fn command(
     cmd.envs(&opts.env);
     #[cfg(unix)]
     if opts.group {
-        // Its own process group (the group number is the program's own), which `kill` and a
-        // cancel then signal as a whole. The default keeps the program in our group so that
-        // Ctrl-C at the terminal reaches it.
+        // A session of its own (as Python's `start_new_session`): the program leads a process
+        // group whose number is its own, which `kill` and a cancel then signal as a whole.
+        // With no controlling terminal a program that opens `/dev/tty` fails there instead of
+        // being stopped by SIGTTIN as a background group. The default keeps the program in our
+        // group and session so that Ctrl-C at the terminal reaches it.
         use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+        // SAFETY: only `setsid`, which is async-signal-safe, runs between `fork` and `exec`.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
     cmd.stdin(if opts.input.is_some() {
         Stdio::piped()
@@ -258,20 +268,73 @@ fn feed(stdin: Option<std::process::ChildStdin>, input: Option<String>) -> Optio
     }))
 }
 
+/// The process groups of the live `group` children (Unix): what a SIGINT or SIGTERM that ends
+/// this program kills, since those children do not get the terminal's Ctrl-C.
+#[cfg(unix)]
+static GROUPS: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
+
+/// Kills every registered group. Called by the signal thread (see `signals`) just before the
+/// process ends because of SIGINT or SIGTERM.
+#[cfg(unix)]
+pub(crate) fn kill_groups() {
+    let groups = GROUPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for pgid in groups.iter() {
+        // SAFETY: plain system call; a registered group's leader has not been collected, so
+        // the number is not reused.
+        unsafe {
+            libc::kill(-*pgid, libc::SIGKILL);
+        }
+    }
+}
+
 /// A program we started, and what it takes to end it.
 struct Proc {
     child: OsChild,
-    /// Started in a process group of its own, so that ending it ends the group.
+    /// Started in a session and process group of its own, so that ending it ends the group.
     group: bool,
     /// Its status was collected (so its process number may be reused and must not be signalled).
+    /// With `group` the leader is kept uncollected while members may still hold its pipes, so
+    /// that its number stays reserved for the group and a late kill cannot reach a stranger.
     reaped: bool,
 }
 
 impl Proc {
+    fn new(child: OsChild, group: bool) -> Proc {
+        #[cfg(unix)]
+        if group {
+            GROUPS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(child.id() as libc::pid_t);
+            // Ctrl-C does not reach a group of its own: a handler ends it with us.
+            crate::signals::ensure_installed();
+        }
+        Proc {
+            child,
+            group,
+            reaped: false,
+        }
+    }
+
+    /// Notes that the leader was collected: its group is no longer ours to signal.
+    fn collected(&mut self) {
+        self.reaped = true;
+        #[cfg(unix)]
+        if self.group {
+            let id = self.child.id() as libc::pid_t;
+            GROUPS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|g| *g != id);
+        }
+    }
+
     /// Kills the program, and its whole group when it has one, and collects it. Safe to call
     /// again and after the program ended on its own. The group is signalled before the program
     /// is collected, while its number cannot belong to anyone else; after it was collected
-    /// (`try_wait` saw it end) nothing of its group is touched.
+    /// nothing of its group is touched.
     fn kill_tree(&mut self) -> std::io::Result<ExitStatus> {
         if !self.reaped {
             #[cfg(unix)]
@@ -288,20 +351,30 @@ impl Proc {
             let _ = self.child.kill();
         }
         let status = self.child.wait();
-        self.reaped = true;
+        self.collected();
         status
     }
 
     fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
         let status = self.child.try_wait()?;
-        self.reaped |= status.is_some();
+        if status.is_some() {
+            self.collected();
+        }
         Ok(status)
     }
 
     fn wait(&mut self) -> std::io::Result<ExitStatus> {
         let status = self.child.wait();
-        self.reaped = true;
+        self.collected();
         status
+    }
+}
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        if !self.reaped {
+            self.collected();
+        }
     }
 }
 
@@ -448,6 +521,39 @@ impl Pipes {
         }
     }
 
+    /// Whether both pipes have reached their end (nobody holds them any more); never waits.
+    fn all_ended(&self) -> bool {
+        [&self.out, &self.err].iter().all(|r| {
+            *r.ended
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        })
+    }
+
+    /// Waits until both pipes have ended, or `token` is cancelled (then gives `false`).
+    fn wait_ended_unless(&self, token: &CancelToken) -> bool {
+        for r in [&self.out, &self.err] {
+            let mut ended = r
+                .ended
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !*ended {
+                if token.is_cancelled() {
+                    return false;
+                }
+                ended = r
+                    .ended
+                    .1
+                    .wait_timeout(ended, Duration::from_millis(10))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+        }
+        true
+    }
+
     fn take(&self) -> (Vec<u8>, Vec<u8>) {
         let take = |r: &Reader| {
             std::mem::take(
@@ -584,11 +690,7 @@ fn spawn_shared(
 ) -> Result<Shared, TypedError> {
     let started = token.start(|| {
         let child = cmd.spawn()?;
-        let child = Arc::new(Mutex::new(Proc {
-            child,
-            group,
-            reaped: false,
-        }));
+        let child = Arc::new(Mutex::new(Proc::new(child, group)));
         let victim = Arc::clone(&child);
         let hook: Box<dyn FnOnce() + Send> = Box::new(move || {
             let _ = lock(&victim).kill_tree();
@@ -631,9 +733,16 @@ fn block_until_ended(pid: u32) {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn block_until_ended(_pid: u32) {}
 
-/// Waits for `child`. If `token` is cancelled the child has been killed (by its hook) and
+/// Waits for `child`, and for the end of its `pipes` if there are any; the program is collected
+/// last, so that until its pipes are closed (a program it started may hold them) a cancel can
+/// still signal its group. If `token` is cancelled the child has been killed (by its hook) and
 /// this gives up.
-fn wait_for(child: &Shared, program: &str, token: &CancelToken) -> Result<ExitStatus, TypedError> {
+fn wait_for(
+    child: &Shared,
+    program: &str,
+    pipes: Option<&Pipes>,
+    token: &CancelToken,
+) -> Result<ExitStatus, TypedError> {
     let pid = lock(child).child.id();
     // Cancelled before the kill hook was registered: the hook ran at once and has collected
     // the child, so its pid may be reused and must not be waited for.
@@ -643,6 +752,11 @@ fn wait_for(child: &Shared, program: &str, token: &CancelToken) -> Result<ExitSt
         );
     }
     block_until_ended(pid);
+    if pipes.is_some_and(|p| !p.wait_ended_unless(token)) {
+        return Err(
+            Kind::Cancelled.error(format!("`{program}` was stopped: its caller was cancelled"))
+        );
+    }
     // Where `block_until_ended` does nothing, short naps at first so that a quick program
     // costs almost nothing, then longer ones.
     let mut nap = Duration::from_micros(100);
@@ -686,7 +800,7 @@ fn run_to_end(
     let feeder = feed(stdin, opts.input.clone());
     // Dropped (and the readers with it) when the wait is cancelled.
     let pipes = Pipes::start(stdout, stderr);
-    let status = wait_for(&child, program, token)?;
+    let status = wait_for(&child, program, Some(&pipes), token)?;
     if let Some(feeder) = feeder {
         let _ = feeder.join();
     }
@@ -721,7 +835,7 @@ fn run_inheriting(cx: &mut Ctx, program: &str, args: &[String]) -> Result<i64, T
     let program = program.to_string();
     cx.run_async_cancellable(move |token| {
         let child = spawn_shared(&mut cmd, &program, false, token)?;
-        wait_for(&child, &program, token).map(status_code)
+        wait_for(&child, &program, None, token).map(status_code)
     })
 }
 
@@ -759,6 +873,12 @@ impl Child {
     fn try_wait(&mut self) -> Result<Option<Raw>, TypedError> {
         if let Some(done) = &self.done {
             return Ok(Some(done.clone()));
+        }
+        // Not over while something still holds its pipes (a program it started): the answer
+        // is `none`, without waiting, and the program stays uncollected so that `kill` can
+        // still end its group.
+        if self.pipes.as_ref().is_some_and(|p| !p.all_ended()) {
+            return Ok(None);
         }
         match self.proc.try_wait() {
             Ok(Some(status)) => Ok(Some(self.finish(status))),
@@ -990,11 +1110,7 @@ fn spawn(
     let pipes = Pipes::start(child.stdout.take(), child.stderr.take());
     Ok(Child {
         program,
-        proc: Proc {
-            child,
-            group: opts.group,
-            reaped: false,
-        },
+        proc: Proc::new(child, opts.group),
         feeder,
         pipes: Some(pipes),
         done: None,
@@ -1063,11 +1179,7 @@ mod tests {
             .arg("30")
             .spawn()
             .expect("sleep starts");
-        let child: Shared = Arc::new(Mutex::new(Proc {
-            child,
-            group: false,
-            reaped: false,
-        }));
+        let child: Shared = Arc::new(Mutex::new(Proc::new(child, false)));
         let token = CancelToken::cancelled();
         // The hook runs at once on a cancelled token: the child is killed and collected, so
         // its pid may be reused and must not be waited for.
@@ -1076,7 +1188,7 @@ mod tests {
             let _ = lock(&victim).kill_tree();
         });
         let started = std::time::Instant::now();
-        let result = wait_for(&child, "sleep", &token);
+        let result = wait_for(&child, "sleep", None, &token);
         assert!(result.is_err_and(|e| e.message().contains("was stopped")));
         assert!(started.elapsed() < Duration::from_secs(5));
     }
