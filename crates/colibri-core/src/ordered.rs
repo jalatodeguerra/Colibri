@@ -1,7 +1,7 @@
 //! An insertion-ordered hash map of values, the storage of `Map` and `Set` (DESIGN §5.2).
 //!
 //! Entries live in a vector in insertion order, each with the hash of its key; an open-addressing
-//! index (linear probing over `u32` positions, like CPython's dict) finds the position of the
+//! index (`u32` positions; a few linear probes, then CPython's perturbed walk) finds the position of the
 //! entry for a hash. Removing an entry leaves a tombstone so the other
 //! positions stay valid (an iteration holds positions while the mutation guard blocks any
 //! removal); the vector is compacted when tombstones outnumber live entries. Lookup, insert and
@@ -41,7 +41,64 @@ pub(crate) fn hash_value(v: &Value) -> u64 {
 /// the hash only picks a place in the index.
 #[inline]
 pub(crate) fn table_hash(v: &Value) -> u64 {
-    hash_seeded(v, table_seed())
+    match v {
+        Value::Int(i) => int_table_hash(*i, table_seed()),
+        _ => hash_seeded(v, table_seed()),
+    }
+}
+
+/// How many low bits of an `int` key are hashed as the key itself. Keys that share the bits
+/// above them are a run of 2^24 consecutive keys; the run decides a random offset.
+const INT_RUN_BITS: u32 = 24;
+
+/// The table hash of an `int` key: `i + mix(i >> 24, seed)`. Counting up (or down) through keys
+/// then walks the index and the entry vector in order instead of touching a random cache line
+/// and page per key, which is what a full avalanche of every key costs once the table is larger
+/// than the cache (3 million keys: a 32 MiB index and 170 MiB of entries). Consecutive keys
+/// inside one block of 2^24 never collide: `(i + offset) & mask` is a bijection on them. A
+/// range that crosses 0 or a multiple of 2^24 is two blocks, which collide like random keys.
+///
+/// What this gives up against chosen keys (the reason for the seed), measured by the tests
+/// below:
+///
+/// - Keys that differ in bit 24 or above get independent seeded random offsets, so families
+///   spaced by 2^24 or more (or by a table size above that) behave as with a fully mixed hash,
+///   and an attacker without the seed cannot make keys of different blocks collide in full
+///   (unlike CPython, whose int hash is the key). No growth worse than linear in the number of
+///   keys is reachable without the seed.
+/// - Inside one block the attacker knows the layout up to the (secret) offset: the start slot
+///   moves with the offset, but which keys share a start slot, and, up to carries, which keep
+///   sharing the slots of the walk, does not depend on it. Keys spaced by 2^k (multiples of
+///   the table size) therefore do collide, and cost about 5 to 15 times the probes per insert
+///   that random keys do (an average of up to 12 against 2.3, a longest probe of up to 72
+///   against 41, in the tests). That is a bounded constant factor: such a class holds at most
+///   2^(24-k) keys, the walk ([`Probe`]) feeds every bit of the hash into the slot after a
+///   few steps and so parts them, and a table can hold only so many blocks.
+/// - This is better than CPython (which offers no seed) and weaker than the full avalanche
+///   this replaced, which had no such family at all.
+/// - A stride that is a small power of two (multiples of 16, 1024, 4096) fills a lattice of
+///   the index and probes a few neighbors more than random keys do; the first probes are
+///   adjacent slots on one cache line. At about 1M keys that costs 10 to 25 percent over the
+///   old hash for strides of 1024 and 4096. Xoring bits 12 to 23 into the low 12 bits removes
+///   that, but costs the sequential case 10 percent and strides of 3 and 16 more (measured),
+///   so it is not done.
+///
+/// Only the table uses this hash: `x.hash()` is unchanged.
+#[inline]
+fn int_table_hash(i: i64, seed: u64) -> u64 {
+    let run = (i >> INT_RUN_BITS) as u64;
+    (i as u64).wrapping_add(mix64(run ^ seed))
+}
+
+/// MurmurHash3's 64-bit finalizer: every input bit changes every output bit with probability
+/// one half.
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    x ^ (x >> 33)
 }
 
 /// The seed of [`table_hash`]: random bytes from the system, fixed for the life of the process
@@ -265,6 +322,59 @@ fn feed(v: &Value, h: &mut KeyHasher, depth: u32, host: &mut dyn FnMut(&Value) -
     }
 }
 
+/// The slots to try for a hash, in order: a few neighbors (they share a cache line with the
+/// first, and it is what keeps string keys, whose hashes are random, cheap), then CPython's
+/// walk `i = 5 * i + 1 + (perturb >>= 5)`, in which every bit of the hash ends up deciding the
+/// slot, so keys whose hashes agree in the low bits (and so start on one slot) part ways
+/// within a few steps. (On wasm32 `perturb as usize` drops the high bits of the hash. That
+/// only changes which bits decide the slot: `perturb` still shifts down to 0, after which the
+/// walk is `5 * i + 1`, which visits every slot, so a probe still ends.)
+struct Probe {
+    i: usize,
+    mask: usize,
+    perturb: u64,
+    linear: u32,
+}
+
+/// How many neighbors are tried before the walk that uses the whole hash.
+const LINEAR_STEPS: u32 = 4;
+
+impl Probe {
+    #[inline(always)]
+    fn new(hash: u64, mask: usize) -> Self {
+        Probe {
+            i: hash as usize & mask,
+            mask,
+            perturb: hash,
+            linear: LINEAR_STEPS,
+        }
+    }
+
+    /// The slot to try first.
+    #[inline(always)]
+    fn slot(&self) -> usize {
+        self.i
+    }
+
+    /// Moves on to the next slot and returns it.
+    #[inline(always)]
+    fn advance(&mut self) -> usize {
+        if self.linear > 0 {
+            self.linear -= 1;
+            self.i = (self.i + 1) & self.mask;
+        } else {
+            self.perturb >>= 5;
+            self.i = self
+                .i
+                .wrapping_mul(5)
+                .wrapping_add(1)
+                .wrapping_add(self.perturb as usize)
+                & self.mask;
+        }
+        self.i
+    }
+}
+
 /// An index slot that has never held a position.
 const EMPTY: u32 = u32::MAX;
 /// An index slot whose entry was removed; probing continues past it.
@@ -334,7 +444,8 @@ impl OrderedMap {
         if self.index.is_empty() {
             return Err(0);
         }
-        let mut i = hash as usize & mask;
+        let mut probe = Probe::new(hash, mask);
+        let mut i = probe.slot();
         let mut free = usize::MAX;
         loop {
             match self.index[i] {
@@ -354,7 +465,7 @@ impl OrderedMap {
                     }
                 }
             }
-            i = (i + 1) & mask;
+            i = probe.advance();
         }
     }
 
@@ -470,10 +581,10 @@ impl OrderedMap {
     /// The first non-live slot on the probe path of `hash` (the key is known to be absent).
     #[inline]
     fn free_slot(&self, hash: u64) -> usize {
-        let mask = self.index.len() - 1;
-        let mut i = hash as usize & mask;
+        let mut probe = Probe::new(hash, self.index.len() - 1);
+        let mut i = probe.slot();
         while self.index[i] < DUMMY {
-            i = (i + 1) & mask;
+            i = probe.advance();
         }
         i
     }
@@ -491,9 +602,10 @@ impl OrderedMap {
         let mask = cap - 1;
         for (p, e) in self.entries.iter().enumerate() {
             if e.kv.is_some() {
-                let mut i = e.hash as usize & mask;
+                let mut probe = Probe::new(e.hash, mask);
+                let mut i = probe.slot();
                 while self.index[i] != EMPTY {
-                    i = (i + 1) & mask;
+                    i = probe.advance();
                 }
                 self.index[i] = p as u32;
             }
@@ -512,10 +624,10 @@ impl OrderedMap {
         let removed = self.entries[p].kv.take();
         self.live -= 1;
         // Turn the slot that names `p` into a DUMMY.
-        let mask = self.index.len() - 1;
-        let mut i = hash as usize & mask;
+        let mut probe = Probe::new(hash, self.index.len() - 1);
+        let mut i = probe.slot();
         while self.index[i] != p as u32 {
-            i = (i + 1) & mask;
+            i = probe.advance();
         }
         self.index[i] = DUMMY;
         if self.entries.len() - self.live > COMPACT_MIN && self.entries.len() > 2 * self.live {
@@ -529,6 +641,23 @@ impl OrderedMap {
         self.entries.retain(|e| e.kv.is_some());
         let cap = ((self.live + 1) * 2).next_power_of_two().max(8);
         self.fill_index(cap);
+    }
+
+    /// Tests: how many index slots the probe for `hash` looks at before it ends on an `EMPTY`
+    /// one (the cost of an insert or a miss).
+    #[cfg(test)]
+    fn probe_len(&self, hash: u64) -> usize {
+        if self.index.is_empty() {
+            return 1;
+        }
+        let mut probe = Probe::new(hash, self.index.len() - 1);
+        let mut i = probe.slot();
+        let mut n = 1;
+        while self.index[i] != EMPTY {
+            i = probe.advance();
+            n += 1;
+        }
+        n
     }
 
     /// Tests: how many distinct hashes the entries hold and the most entries sharing one.
@@ -674,6 +803,115 @@ mod tests {
         }
         assert_eq!(m.get(&int(100_000)), None);
         assert_eq!(m.get(&int(-1)), None);
+    }
+
+    /// Fixed seeds for the probe-count tests (the process seed is random, which would make the
+    /// counts differ from run to run): well spread 64-bit values from splitmix64.
+    fn test_seeds() -> Vec<u64> {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        (0..SEEDS)
+            .map(|_| {
+                x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = x;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            })
+            .collect()
+    }
+
+    const SEEDS: usize = 64;
+
+    /// Inserts `keys` under the table hash of `seed` and returns `(total, worst, count)`: the
+    /// sum and the maximum of the probe lengths of the inserts, and how many keys went in.
+    fn insert_probes(keys: impl Iterator<Item = i64>, seed: u64) -> (usize, usize, usize) {
+        let mut m = OrderedMap::new();
+        let (mut total, mut worst, mut n) = (0, 0, 0);
+        for k in keys {
+            let hash = int_table_hash(k, seed);
+            let len = m.probe_len(hash);
+            total += len;
+            worst = worst.max(len);
+            n += 1;
+            m.insert_hashed(hash, int(k), int(k));
+        }
+        assert_eq!(m.len(), n);
+        (total, worst, n)
+    }
+
+    /// The largest `(total, worst)` of [`insert_probes`] over every test seed.
+    fn worst_over_seeds(keys: impl Fn() -> Box<dyn Iterator<Item = i64>>) -> (usize, usize) {
+        let mut out = (0, 0);
+        for seed in test_seeds().into_iter().take(16) {
+            let (total, worst, _) = insert_probes(keys(), seed);
+            out = (out.0.max(total), out.1.max(worst));
+        }
+        out
+    }
+
+    #[test]
+    fn the_table_hash_of_an_int_is_the_block_hash() {
+        // The tests above call `int_table_hash` with chosen seeds; this ties it to what tables
+        // use, so that putting ints back on the general hash is noticed.
+        for k in [
+            0,
+            1,
+            4095,
+            -1,
+            -7,
+            16_777_215,
+            16_777_216,
+            -16_777_217,
+            1 << 40,
+            i64::MIN,
+        ] {
+            assert_eq!(table_hash(&int(k)), int_table_hash(k, table_seed()), "{k}");
+        }
+    }
+
+    #[test]
+    fn counting_up_through_int_keys_never_collides() {
+        // Each range lies inside one block of 2^24 keys, where the hash is the key plus one
+        // offset: every key gets its own slot whatever the seed.
+        for seed in test_seeds().into_iter().take(3) {
+            for (start, step) in [(0i64, 1i64), (-500_000, 1), (1 << 40, 1), (3_000_000, -1)] {
+                let (total, worst, n) = insert_probes((0..100_000).map(|j| start + step * j), seed);
+                // Each insert looks at exactly one slot.
+                assert_eq!((total, worst), (n, 1), "start {start} step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn int_keys_spaced_by_a_power_of_two_stay_cheap_to_insert() {
+        // Keys that agree in their low bits (multiples of the table size, of 2^20, 2^40, ...)
+        // would all start on one slot of an unmixed hash. Count probes, not time, under 64
+        // fixed seeds (the first 16 of 64 run here; the limits come from all 64). Measured (20,000 keys, worst case of the 64): spacings of
+        // 2^24 and more cost under 3 probes per insert on average and 41 for the longest;
+        // the families below 2^24 cost up to 11.9 on average and 72 for the longest. The limits
+        // keep about a factor of 1.5 to 2 over that, and sit far below the thousands (or, with
+        // linear probing only, 164 for the longest and a far larger average) that sharing one
+        // start slot costs.
+        let n = 20_000;
+        for bits in [1, 4, 10, 13, 16, 20, 23, 24, 25, 30, 40] {
+            for sign in [1i64, -1] {
+                let (total, worst) =
+                    worst_over_seeds(|| Box::new((0..n).map(move |j| sign * (j << bits))));
+                let (avg_max, worst_max) = if bits >= 24 { (4, 80) } else { (16, 128) };
+                assert!(
+                    total < avg_max * n as usize && worst < worst_max,
+                    "{sign} * j << {bits}: total {total} worst {worst}"
+                );
+            }
+        }
+        // Spaced by the size of the index while it fills (the sizes are powers of two).
+        for cap in [1 << 12, 1 << 15, 1 << 18, 1 << 21, 1 << 26] {
+            let (total, worst) = worst_over_seeds(|| Box::new((0..n).map(move |j| j * cap + 7)));
+            assert!(
+                total < 16 * n as usize && worst < 128,
+                "spaced by {cap}: total {total} worst {worst}"
+            );
+        }
     }
 
     #[test]
