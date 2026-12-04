@@ -481,7 +481,7 @@ A lazy adapter does nothing when it is made: `it.map(f)` calls `f` only as the n
 so `xs.iter().map(f).take(2)` calls `f` twice, and an iterator over a range of ten million integers
 costs nothing until it is read. An eager method reads what is left, so a second call on the same
 iterator sees an iterator that is already spent. An adapter holds the iterator it was made from and
-reads from it, and nothing else should read from it meanwhile. Once an adapter has seen the end of what it reads, it stays at the end and does not ask again. `take_while` stops reading at the
+reads from it, and nothing else should read from it meanwhile. `skip`, `zip`, `chain` and `take_while` stay at the end once what they read has ended and do not ask it again; `map`, `filter`, `take`, `skip_while` and `flat_map` pass each call on to their source. `take_while` stops reading at the
 first item that fails and stays finished; `skip_while` tests only the leading items; `zip` asks the
 left side first and does not ask the right once the left has ended; `flat_map` keeps the iterator
 over the list `f` gave until it is spent, so it holds that list as a `for` loop does. Ranges have

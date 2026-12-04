@@ -152,7 +152,31 @@ impl FnCtx<'_, '_> {
             ));
             return self.error_expr(span);
         };
+        if let Some(n) = &arg.name
+            && n.name != "other"
+        {
+            self.check_args_loosely(args);
+            self.ck.report(
+                Diagnostic::error(
+                    format!("`{method}` has no parameter named `{}`", n.name),
+                    n.span,
+                )
+                .with_hint("its parameters are: other"),
+            );
+            return self.error_expr(span);
+        }
         let other = self.check_expr(&arg.value, None);
+        let other_ty = self.infer.shallow(&other.ty);
+        if !other_ty.is_error() && self.iter_item_ty(&other_ty).is_none() {
+            let shown = self.show_defaulted(&other_ty);
+            self.ck.report(Diagnostic::error(
+                format!(
+                    "`{method}` needs something to iterate (a list, range, map, set or iterator), found `{shown}`"
+                ),
+                arg.value.span,
+            ));
+            return self.error_expr(span);
+        }
         let Some((other, other_item)) = self.iterator_for(other, arg.value.span) else {
             return self.error_expr(span);
         };
