@@ -75,6 +75,18 @@ const CASES: &[(&str, &str)] = &[
         "range in a callee",
         "fn f(n: int) -> int {\n    let mut s = 0\n    for i in 0..n {\n        s += i\n    }\n    return s\n}\nfn main() {\n    print(f(3) + f(4))\n}\n",
     ),
+    (
+        "if and else if on both edges",
+        "fn sign(n: int) -> int {\n    if n < 0 {\n        return 0 - 1\n    } else if n == 0 {\n        return 0\n    }\n    return 1\n}\nfn main() {\n    print(sign(0 - 5) + sign(0) + sign(7))\n}\n",
+    ),
+    (
+        "recursion with a branch",
+        "fn fib(n: int) -> int {\n    if n < 2 {\n        return n\n    }\n    return fib(n - 1) + fib(n - 2)\n}\nfn main() {\n    print(fib(6))\n}\n",
+    ),
+    (
+        "branches in a while",
+        "fn main() {\n    let mut i = 0\n    let mut a = 0\n    let mut b = 0\n    while i < 12 {\n        if i % 3 == 0 {\n            a += 1\n        } else {\n            b += 2\n        }\n        i += 1\n    }\n    print(a + b)\n}\n",
+    ),
     ("long straight body", LONG),
 ];
 

@@ -324,6 +324,18 @@ impl Machine {
                 }
             }};
         }
+        // After a branch, whichever way it went: the `Step` that opens the block it landed in is
+        // charged here and skipped (the same charge, at the same place: `pc` is past it, so a
+        // failure names the `Step`). A chunk that a debugger patched has a `Breakpoint` there, which
+        // is not folded.
+        macro_rules! fold_step {
+            () => {{
+                if let Op::Step { n } = chunk.ops()[pc].get() {
+                    pc += 1;
+                    charge!(n);
+                }
+            }};
+        }
         // Compare an integer register with a constant and jump unless it holds.
         macro_rules! jmp_not_k {
             ($a:expr, $k:expr, $off:expr, $cmp:tt) => {{
@@ -333,6 +345,7 @@ impl Machine {
                 if !(*x $cmp i64::from($k)) {
                     jump!($off);
                 }
+                fold_step!();
             }};
         }
         macro_rules! jmp_not {
@@ -341,6 +354,7 @@ impl Machine {
                 if !(x $cmp y) {
                     jump!($off);
                 }
+                fold_step!();
             }};
         }
         macro_rules! cmp_i {
