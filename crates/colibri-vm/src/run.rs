@@ -728,6 +728,14 @@ impl Machine {
                         None => reload!(),
                     }
                 }
+                Op::ReturnCopy { s } => {
+                    let v = rd!(s).dup();
+                    Self::check_window(fiber, base, &chunk);
+                    match self.pop_frame(fiber, v) {
+                        Some(v) => return Ok(Exit::Return(v)),
+                        None => reload!(),
+                    }
+                }
                 Op::ReturnUnit => {
                     Self::check_window(fiber, base, &chunk);
                     match self.pop_frame(fiber, Value::Unit) {

@@ -574,6 +574,9 @@ impl<'a> FnCompiler<'a> {
         if chunk.leaf.is_none() && env.debug.is_none() && plain {
             fuse_field_ops(&chunk.code, nlocals);
         }
+        if env.debug.is_none() {
+            fuse_returns(&chunk.code);
+        }
         // The dispatch loop indexes registers unchecked; this is what makes that sound.
         chunk.verify_registers().map_err(Fail::Message)?;
         // After every pass that changes the code: the dispatch loop fetches unchecked.
@@ -1484,6 +1487,20 @@ impl<'a> FnCompiler<'a> {
             });
         }
         out.into_boxed_slice()
+    }
+}
+
+/// `Copy t s; Return t` becomes `ReturnCopy s` on the `Copy` (the common leaf return,
+/// `fib`'s base case). The `Return` stays: a jump may land on it, and then `t` holds the value.
+/// Nothing reads `t` afterwards (the frame ends), so it need not be written.
+fn fuse_returns(code: &[std::cell::Cell<Op>]) {
+    for i in 0..code.len().saturating_sub(1) {
+        if let Op::Copy { d, s } = code[i].get()
+            && let Op::Return { s: t } = code[i + 1].get()
+            && t == d
+        {
+            code[i].set(Op::ReturnCopy { s });
+        }
     }
 }
 

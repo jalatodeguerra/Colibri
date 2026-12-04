@@ -848,6 +848,41 @@ fn fused_field_instructions_keep_the_meaning_of_the_code_they_replace() {
     );
 }
 
+const RETURNS: &str = "
+fn fib(n: int) -> int {
+    if n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+fn same(n: int) -> int {
+    return n
+}
+fn pick(a: int, b: int, first: bool) -> int {
+    let mut r = b
+    if first {
+        r = a
+    }
+    return r
+}
+fn main() {
+    print(fib(12))
+    print(same(5))
+    print(\"{pick(1, 2, true)} {pick(1, 2, false)}\")
+}
+";
+
+#[test]
+fn returning_a_copy_of_a_register_is_one_instruction() {
+    let fib = disassembly_of(RETURNS, "fib");
+    assert!(fib.contains("ReturnCopy r0"), "{fib}");
+    // The `Return` stays after it: a jump may land there.
+    assert!(fib.contains("Return r1"), "{fib}");
+    let out = crate::source::run_source(RETURNS);
+    assert_eq!(out.panic, None);
+    assert_eq!(out.stdout, "144\n5\n1 2\n");
+}
+
 #[test]
 fn a_fused_update_in_a_loop_never_writes_through_an_alias() {
     // `q` holds the struct the loop starts with. The first `step` copies it (the struct is

@@ -471,6 +471,12 @@ pub enum Op {
     Return {
         s: Reg,
     },
+    /// Returns a copy of `s`, which stays in its register: `Copy t s; Return t` as one
+    /// instruction (`fuse_returns`). The `Return` after it stays in the code and runs when
+    /// something jumps to it.
+    ReturnCopy {
+        s: Reg,
+    },
     ReturnUnit,
 
     // ---- output and strings ----
@@ -1260,6 +1266,7 @@ impl Op {
             | Op::CallOperator { .. }
             | Op::MakeClosure { .. }
             | Op::Return { .. }
+            | Op::ReturnCopy { .. }
             | Op::ReturnUnit
             | Op::Print { .. }
             | Op::Show { .. }
@@ -1518,6 +1525,7 @@ impl Op {
             | Op::TestVariant { r, .. }
             | Op::TestInt { r, .. }
             | Op::Return { s: r }
+            | Op::ReturnCopy { s: r }
             | Op::IterIsUser { a: r } => end(&[r]),
             Op::DropN { r, n } => usize::from(r) + usize::from(n),
             Op::AddI { d, a, b }
@@ -1864,6 +1872,7 @@ impl Chunk {
             Op::IterNextCall { a, w } => format!("IterNextCall r{a} w=r{w}"),
             Op::IterNextEnd { d, a, w } => format!("IterNextEnd r{d} r{a} w=r{w}"),
             Op::Return { s } => format!("Return r{s}"),
+            Op::ReturnCopy { s } => format!("ReturnCopy r{s}"),
             Op::ReturnUnit => "ReturnUnit".to_string(),
             Op::Print { r } => format!("Print r{r}"),
             Op::Show { d, r } => format!("Show r{d} r{r}"),
