@@ -24,7 +24,7 @@ use super::analysis::{Analysis, Reg, Slot, State, Step, Why, landing};
 use super::helpers;
 use super::{
     CALL_EXITED, CALL_RERUN, CALL_RETURNED, CallDesc, EXIT, EntryDesc, ExitDesc, Kind, MAX_REGS,
-    NativeCode, NativeCtx, RETURNED, THROW,
+    NativeCode, NativeCtx, THROW,
 };
 use crate::bytecode::{Chunk, Op, Site};
 use crate::native::jit::JitHandle;
@@ -35,7 +35,7 @@ use colibri_core::value::Value as CoValue;
 pub(crate) enum Declined {
     /// The code arena is full.
     Full,
-    Other(#[allow(dead_code)] String),
+    Other(String),
 }
 
 impl From<super::analysis::Declined> for Declined {
@@ -75,7 +75,7 @@ struct Lower<'a, 'b> {
     #[allow(clippy::vec_box)]
     calls: Vec<Box<CallDesc>>,
     pending: Vec<Pending>,
-    /// The code the sequence is in, for exits that count (`deopt`).
+    /// Offsets of the fields of `NativeCtx` that native code reads and writes.
     off_budget: i32,
     off_exit: i32,
     off_scratch: i32,
@@ -94,6 +94,7 @@ pub(crate) fn compile(
     chunk: &Rc<Chunk>,
     jit: &Rc<JitHandle>,
     entries: &[(u32, Vec<Option<Kind>>)],
+    refused_before: &[u32],
     arities: &[u16],
 ) -> Result<NativeCode, Declined> {
     let mut an = Analysis::new(chunk, arities);
@@ -101,15 +102,18 @@ pub(crate) fn compile(
     let mut states = Vec::new();
     let mut descs: Vec<Box<EntryDesc>> = Vec::new();
     let mut snapshots = Vec::new();
+    let mut refused = refused_before.to_vec();
     for (pc, kinds) in entries {
         let (st, preload) = an.entry_state(*pc as usize, kinds);
         if !profitable(&an, *pc as usize, &st) {
+            refused.push(*pc);
             continue;
         }
         states.push((*pc as usize, st));
         descs.push(Box::new(EntryDesc {
             pc: *pc,
             preload: preload.into_boxed_slice(),
+            deopts: std::cell::Cell::new(0),
         }));
         snapshots.push((*pc, kinds.clone()));
     }
@@ -206,8 +210,7 @@ pub(crate) fn compile(
         entries: descs,
         exits,
         _calls: calls,
-        deopts: std::cell::Cell::new(0),
-        disabled: std::cell::Cell::new(false),
+        refused: std::cell::RefCell::new(refused),
         snapshots,
         _jit: Rc::clone(jit),
     })
@@ -474,11 +477,10 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.load_budget();
         let mut switch = Switch::new();
         let mut stubs = Vec::new();
-        for (i, d) in descs.iter().enumerate() {
+        for i in 0..descs.len() {
             let blk = self.b.create_block();
             switch.set_entry(i as u128, blk);
             stubs.push(blk);
-            let _ = d;
         }
         let fallback = self.exit_block(u32::MAX, false, Vec::new(), EXIT);
         switch.emit(&mut self.b, entry, fallback);
@@ -601,15 +603,15 @@ impl<'a, 'b> Lower<'a, 'b> {
                     self.def_payload(d, k, v);
                 }
             }
-            Op::Drop { r } => self.drop_regs(pc, pre, r, 1),
+            Op::Drop { r } => self.drop_regs(pc, pre, r),
             Op::DropCheck { r } => {
-                self.drop_regs(pc, pre, r, 1);
+                self.drop_regs(pc, pre, r);
                 self.check_hooks(pc, pre, step);
             }
             Op::DropN { r, n } => {
                 // Newest first, as the interpreter does.
                 for i in (0..n).rev() {
-                    self.drop_regs(pc, pre, r + i, 1);
+                    self.drop_regs(pc, pre, r + i);
                 }
             }
             Op::CheckHooks => self.check_hooks(pc, pre, step),
@@ -905,7 +907,7 @@ impl<'a, 'b> Lower<'a, 'b> {
 
     /// A drop of register `r`: free when native code holds it, a helper when it is in memory
     /// (which leaves native code when the value is not a scalar).
-    fn drop_regs(&mut self, pc: usize, pre: &State, r: Reg, _n: u16) {
+    fn drop_regs(&mut self, pc: usize, pre: &State, r: Reg) {
         if pre.get(r).kind().is_some() {
             return;
         }
@@ -970,6 +972,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             self.store_scratch(i, v);
         }
         let desc = Box::new(CallDesc {
+            pc: pc as u32,
             f,
             d,
             base,
@@ -1025,7 +1028,6 @@ impl<'a, 'b> Lower<'a, 'b> {
             .icmp_imm_s(IntCC::Equal, st, i64::from(CALL_EXITED));
         self.b.ins().brif(is_exit, exited, &[], threw, &[]);
         self.b.switch_to_block(cont);
-        let _ = RETURNED;
     }
 }
 

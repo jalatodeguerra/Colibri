@@ -159,10 +159,16 @@ pub(crate) const SCRATCH: usize = MAX_REGS;
 
 impl NativeCtx {
     fn new(machine: &mut Machine, fiber: &mut VmFiber) -> NativeCtx {
+        let hooks_pending = u64::from(!machine.core.hook_panics.is_empty());
+        let machine_ptr = std::ptr::from_mut(machine);
+        // Derived from the raw pointer that native code and the helpers go on using, so that no
+        // later use of `machine` invalidates it.
+        // SAFETY: `machine_ptr` was just made from a live `&mut Machine`.
+        let budget = unsafe { &raw mut (*machine_ptr).core.budget.left };
         NativeCtx {
-            budget: &raw mut machine.core.budget.left,
-            hooks_pending: u64::from(!machine.core.hook_panics.is_empty()),
-            machine: std::ptr::from_mut(machine),
+            budget,
+            hooks_pending,
+            machine: machine_ptr,
             fiber: std::ptr::from_mut(fiber),
             exit_idx: 0,
             scratch: [const { MaybeUninit::uninit() }; SCRATCH],
@@ -191,11 +197,16 @@ impl NativeCtx {
 pub(crate) struct EntryDesc {
     pub pc: u32,
     pub preload: Box<[(u16, Kind)]>,
+    /// Deopt exits of the activations that began here; past `DEOPT_LIMIT` this entry is no longer
+    /// taken (the others still are).
+    pub deopts: Cell<u32>,
 }
 
 /// What `rt_call` does for one `Call` instruction.
 #[derive(Debug)]
 pub(crate) struct CallDesc {
+    /// The pc of the `Call`: while the callee runs, the caller's frame stands after it.
+    pub pc: u32,
     pub f: u32,
     pub d: u16,
     pub base: u16,
@@ -224,9 +235,8 @@ pub(crate) struct NativeCode {
     /// Kept alive: native code holds their addresses.
     #[allow(clippy::vec_box)]
     pub _calls: Vec<Box<CallDesc>>,
-    /// Deopt exits so far; past `DEOPT_LIMIT` the code is no longer entered.
-    pub deopts: Cell<u32>,
-    pub disabled: Cell<bool>,
+    /// Entries the compiler found not worth having (they leave at once): not asked for again.
+    pub refused: RefCell<Vec<u32>>,
     /// The kinds each entry was compiled for, to compile again with one more entry.
     pub snapshots: Vec<(u32, Vec<Option<Kind>>)>,
     /// Keeps the machine code alive: the module is freed when the last chunk of its generation
@@ -249,13 +259,15 @@ impl NativeCode {
     /// The entry index for `pc`, when the code has one and may still be entered.
     #[inline]
     pub(crate) fn entry_at(&self, pc: u32) -> Option<u32> {
-        if self.disabled.get() {
-            return None;
-        }
         self.entries
             .iter()
-            .position(|e| e.pc == pc)
+            .position(|e| e.pc == pc && e.deopts.get() <= DEOPT_LIMIT)
             .map(|i| i as u32)
+    }
+
+    /// Whether the code has (or was told it should not have) an entry at `pc`, taken or not.
+    fn knows(&self, pc: u32) -> bool {
+        self.entries.iter().any(|e| e.pc == pc) || self.refused.borrow().contains(&pc)
     }
 }
 
@@ -294,8 +306,12 @@ pub(crate) struct NativeState {
     pub mode: NativeMode,
     /// The current generation of machine code (one module per loaded program).
     jit: Option<Rc<jit::JitHandle>>,
-    /// Compilation turned itself off (the platform refused, or the code arena is full).
+    /// Compilation turned itself off (the platform refused).
     off: bool,
+    /// The code arena of this generation is full: a new generation (a reload) starts again.
+    full: bool,
+    /// Why the compiler declined the last chunk it declined (for reports and tests).
+    pub last_decline: Option<String>,
     pub stats: NativeStats,
 }
 
@@ -365,6 +381,8 @@ impl NativeState {
             mode,
             jit: None,
             off: false,
+            full: false,
+            last_decline: None,
             stats: NativeStats::default(),
         }
     }
@@ -375,6 +393,7 @@ impl NativeState {
     /// the old module is freed once nothing that runs it is left.
     pub(crate) fn new_generation(&mut self) {
         self.jit = None;
+        self.full = false;
     }
 }
 
@@ -411,6 +430,12 @@ impl Machine {
         self.native.mode = mode;
     }
 
+    /// Why the compiler declined the last chunk it declined.
+    #[doc(hidden)]
+    pub fn native_last_decline(&self) -> Option<&str> {
+        self.native.last_decline.as_deref()
+    }
+
     /// The counters of the native tier.
     #[doc(hidden)]
     pub fn native_stats(&self) -> NativeStats {
@@ -427,6 +452,7 @@ impl Machine {
         }
         if self.native.mode == NativeMode::Off
             || self.native.off
+            || self.native.full
             || (!back_edge && pc != start_pc(chunk) as usize)
         {
             return false;
@@ -443,12 +469,8 @@ impl Machine {
 
     /// Offers the top frame, which stands at a function start or has just taken a loop's back
     /// edge, to native code: counts, compiles when hot, and runs it when it can.
-    pub(crate) fn native_enter(&mut self, fiber: &mut VmFiber, back_edge: bool) -> Enter {
-        self.native_enter_slow(fiber, back_edge)
-    }
-
     #[inline(never)]
-    fn native_enter_slow(&mut self, fiber: &mut VmFiber, back_edge: bool) -> Enter {
+    pub(crate) fn native_enter(&mut self, fiber: &mut VmFiber, back_edge: bool) -> Enter {
         let (chunk, pc) = {
             let top = fiber.frames.last().expect("a frame");
             (Rc::clone(&top.chunk), top.pc)
@@ -459,6 +481,7 @@ impl Machine {
         let mode = self.native.mode;
         if mode == NativeMode::Off
             || self.native.off
+            || self.native.full
             || self.debug.is_some()
             || self.rc.is_some()
             || (!back_edge && pc != start_pc(&chunk))
@@ -467,13 +490,14 @@ impl Machine {
         }
         let n = &chunk.native;
         let code = n.code.borrow().clone();
-        if let Some(code) = &code
-            && let Some(entry) = code.entry_at(pc)
-        {
-            return self.run_native(fiber, code, entry);
-        }
-        if code.as_ref().is_some_and(|c| c.disabled.get()) {
-            return Enter::Stay;
+        if let Some(code) = &code {
+            if let Some(entry) = code.entry_at(pc) {
+                return self.run_native(fiber, code, entry);
+            }
+            // An entry that was refused, or that deopts too often, is not asked for again.
+            if code.knows(pc) {
+                return Enter::Stay;
+            }
         }
         // Hotness: calls and back edges of the chunk.
         let hot = n.hot.get().saturating_add(1);
@@ -481,42 +505,56 @@ impl Machine {
         if mode == NativeMode::Auto && hot < THRESHOLD {
             return Enter::Stay;
         }
-        if n.compiles.get() >= MAX_COMPILES || !self.native_may_compile(fiber, &chunk) {
-            if n.compiles.get() >= MAX_COMPILES {
-                return Enter::Stay;
-            }
-            n.phase.set(Phase::Failed);
-            self.native.stats.declined += 1;
+        if n.compiles.get() >= MAX_COMPILES {
             return Enter::Stay;
         }
-        n.compiles.set(n.compiles.get() + 1);
-        let Some(code) = self.native_compile(fiber, &chunk, pc, code.as_deref()) else {
-            if code.is_none() {
-                n.phase.set(Phase::Failed);
+        // Compiling is not the program's work: what it allocates (the analysis, the descriptors,
+        // the module) is outside the program's memory account, so that when it happens cannot
+        // decide whether a program stays under its limit.
+        let tier_up = colibri_core::mem::unaccounted(|| {
+            if self.profiler.is_some() {
+                // Not a verdict on the chunk: the profiler may be gone when it is hot again.
+                return None;
             }
-            self.native.stats.declined += 1;
-            return Enter::Stay;
-        };
-        let code = Rc::new(code);
-        *n.code.borrow_mut() = Some(Rc::clone(&code));
-        match code.entry_at(pc) {
-            Some(entry) => self.run_native(fiber, &code, entry),
-            None => {
-                // Compiled, but not for this entry (it leaves at once): not worth another try.
+            if !self.native_may_compile(&chunk) {
                 n.phase.set(Phase::Failed);
-                Enter::Stay
+                self.native.stats.declined += 1;
+                return None;
             }
+            n.compiles.set(n.compiles.get() + 1);
+            match self.native_compile(fiber, &chunk, pc, code.as_deref()) {
+                Some(new) => {
+                    let new = Rc::new(new);
+                    *n.code.borrow_mut() = Some(Rc::clone(&new));
+                    Some(new)
+                }
+                None => {
+                    self.native.stats.declined += 1;
+                    match &code {
+                        // The code we have keeps what it has; this entry is not worth one.
+                        Some(c) => c.refused.borrow_mut().push(pc),
+                        None => n.phase.set(Phase::Failed),
+                    }
+                    None
+                }
+            }
+        });
+        match tier_up
+            .as_ref()
+            .and_then(|c| c.entry_at(pc).map(|e| (c, e)))
+        {
+            Some((code, entry)) => self.run_native(fiber, code, entry),
+            None => Enter::Stay,
         }
     }
 
     /// Whether `chunk` may be compiled at all.
-    fn native_may_compile(&self, _fiber: &VmFiber, chunk: &Chunk) -> bool {
+    fn native_may_compile(&self, chunk: &Chunk) -> bool {
         chunk.verified_len != 0
             && chunk.debug.is_none()
             && !chunk.hidden
             && self.debug.is_none()
             && self.rc.is_none()
-            && self.profiler.is_none()
             && chunk.code.len() <= MAX_CODE
             && usize::from(chunk.nregs) <= MAX_REGS
             // A call from native code goes through a helper that costs more than the
@@ -543,14 +581,13 @@ impl Machine {
         if let Some(p) = previous {
             entries.extend(p.snapshots.iter().cloned());
         }
-        let start = start_pc(chunk);
-        // A chunk compiled at a loop also gets its function start, with the kinds the loop saw:
-        // static types make them the kinds of the parameters.
-        for e in [pc, start] {
-            if !entries.iter().any(|(p, _)| *p == e) {
-                entries.push((e, kinds.clone()));
-            }
+        // Only the entry that is asked for, with the kinds the frame has at it: the function
+        // start gets its own entry when a call asks for it (a parameter that a loop moved out of
+        // has other kinds in the loop than it has at the start).
+        if !entries.iter().any(|(p, _)| *p == pc) {
+            entries.push((pc, kinds));
         }
+        let refused: Vec<u32> = previous.map_or_else(Vec::new, |p| p.refused.borrow().clone());
         if self.native.jit.is_none() {
             let handle = colibri_core::mem::unaccounted(|| {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(jit::JitHandle::new)).ok()
@@ -571,7 +608,7 @@ impl Machine {
             .collect();
         let result = colibri_core::mem::unaccounted(|| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                lower::compile(chunk, &handle, &entries, &arities)
+                lower::compile(chunk, &handle, &entries, &refused, &arities)
             }))
         });
         match result {
@@ -580,10 +617,13 @@ impl Machine {
                 Some(code)
             }
             Ok(Err(lower::Declined::Full)) => {
-                self.native.off = true;
+                self.native.full = true;
                 None
             }
-            Ok(Err(_)) => None,
+            Ok(Err(lower::Declined::Other(why))) => {
+                self.native.last_decline = Some(why);
+                None
+            }
             Err(_) => {
                 // The compiler or the code loader panicked (the cache flush of an aarch64
                 // sandbox, say): no native code for this machine.
@@ -599,6 +639,12 @@ impl Machine {
         let code = Rc::clone(code);
         let mut ctx = NativeCtx::new(self, fiber);
         let status = activate(&mut ctx, &code, entry);
+        // A panic a helper caught is re-raised whatever the status says (a failing tag check
+        // reports a plain `EXIT`).
+        if let Some(p) = ctx.panic.take() {
+            self.native.stats.exits += 1;
+            std::panic::resume_unwind(p);
+        }
         match status {
             RETURNED => match ctx.entry_value.take() {
                 Some(v) => Enter::Done(v),
@@ -606,9 +652,6 @@ impl Machine {
             },
             THROW => {
                 self.native.stats.exits += 1;
-                if let Some(p) = ctx.panic.take() {
-                    std::panic::resume_unwind(p);
-                }
                 match ctx.pending.take() {
                     Some(ctl) => Enter::Throw(ctl),
                     None => Enter::Resume,
@@ -645,11 +688,8 @@ pub(crate) fn activate(ctx: &mut NativeCtx, code: &NativeCode, entry: u32) -> u3
     }
     if desc.deopt {
         machine.native.stats.deopts += 1;
-        let n = code.deopts.get() + 1;
-        code.deopts.set(n);
-        if n > DEOPT_LIMIT {
-            code.disabled.set(true);
-        }
+        let e = &code.entries[entry as usize].deopts;
+        e.set(e.get() + 1);
     }
     status
 }

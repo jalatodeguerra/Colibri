@@ -244,3 +244,51 @@ fn main() {
     let (o, _) = compare(src, None, 10_000);
     assert!(o.panic.is_some());
 }
+
+/// A loop function called three times whose start is not worth an entry: its loop entry must keep
+/// being taken (a refused entry once marked the whole chunk failed after a second compile).
+#[test]
+fn a_refused_function_start_does_not_cost_the_loop_its_entry() {
+    let src = "fn work(n: int) -> int {
+    print(\"w\")
+    let mut s = 0
+    for i in 0..n { s += i % 7 }
+    return s
+}
+fn main() {
+    print(work(5000))
+    print(work(5000))
+    print(work(5000))
+}
+";
+    let o = run_source_native(src, &opts(None, 10_000), Some(NativeMode::Auto));
+    assert!(!o.compile_error, "{:?}", o.panic);
+    assert_eq!(o.native.entries, 3, "{:?}", o.native);
+}
+
+/// A parameter that the loop moved out of has other kinds in the loop than at the function start;
+/// the start entry is compiled from the kinds a call really has, and its failures do not take the
+/// loop's entry with them.
+#[test]
+fn a_moved_parameter_does_not_disable_the_entries_of_its_function() {
+    let src = "fn f(n: int) -> int {
+    let m = n
+    let mut s = 0
+    for i in 0..m { s += i }
+    return s
+}
+fn main() {
+    let mut t = 0
+    for j in 0..200 { t += f(j) }
+    print(t)
+}
+";
+    // In `auto` the loop gets hot first, in the middle of a call.
+    let o = run_source_native(src, &opts(None, 10_000), Some(NativeMode::Auto));
+    assert_eq!(o.stdout, "1313400\n");
+    assert!(
+        o.native.entries > 100 && o.native.deopts == 0,
+        "{:?}",
+        o.native
+    );
+}

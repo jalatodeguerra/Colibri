@@ -168,6 +168,10 @@ pub(crate) unsafe extern "C" fn rt_call(ctx: *mut NativeCtx, desc: *const CallDe
         }
         // SAFETY: as above.
         unsafe { *c.budget = left - steps };
+        // The caller's frame stands after the call while the callee runs, as in the interpreter.
+        if let Some(top) = fiber.frames.last_mut() {
+            top.pc = desc.pc + 1;
+        }
         Machine::push_frame(
             fiber,
             callee,
