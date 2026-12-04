@@ -1,0 +1,54 @@
+fn main() {
+    print((0..4).map(fn(x) => x * 2).to_list())
+    print((0..10).filter(fn(x) => x % 3 == 0).to_list())
+    print((1..=4).fold(0, fn(a, x) => a + x))
+    print((1..=4).sum())
+    print((1..=4).any(fn(x) => x == 4))
+    print((1..=4).all(fn(x) => x < 4))
+    print((1..9).find(fn(x) => x * x > 10))
+    print((0..10).skip(3).take(2).to_list())
+    print((0..3).zip((5..8).iter()).to_list())
+    print((0..2).chain((7..9).iter()).to_list())
+    print((0..3).flat_map(fn(x) => [x, x]).to_list())
+    print((0..10).take_while(fn(x) => x < 3).to_list())
+    print((0..5).skip_while(fn(x) => x < 3).to_list())
+    print((3..3).max())
+    print((0..5).max())
+    print((2..5).min())
+    print((0..5).last())
+    print((0..5).count())
+    (0..2).for_each(fn(x) => print(x))
+    // the range itself is not used up
+    let r = 0..3
+    print(r.map(fn(x) => x + 1).to_list())
+    print(r.map(fn(x) => x + 2).to_list())
+    print(r.len())
+    // a range still has its own enumerate, rev and to_list
+    print((0..3).enumerate().to_list())
+    print((0..3).rev().to_list())
+}
+// expect: [0, 2, 4, 6]
+// expect: [0, 3, 6, 9]
+// expect: 10
+// expect: 10
+// expect: true
+// expect: false
+// expect: some(4)
+// expect: [3, 4]
+// expect: [(0, 5), (1, 6), (2, 7)]
+// expect: [0, 1, 7, 8]
+// expect: [0, 0, 1, 1, 2, 2]
+// expect: [0, 1, 2]
+// expect: [3, 4]
+// expect: none
+// expect: some(4)
+// expect: some(2)
+// expect: some(4)
+// expect: 5
+// expect: 0
+// expect: 1
+// expect: [1, 2, 3]
+// expect: [2, 3, 4]
+// expect: 3
+// expect: [(0, 0), (1, 1), (2, 2)]
+// expect: [2, 1, 0]

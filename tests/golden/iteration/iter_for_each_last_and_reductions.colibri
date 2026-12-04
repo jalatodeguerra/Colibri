@@ -1,0 +1,49 @@
+fn main() {
+    let xs = [3, 8, 5, 12]
+    xs.iter().for_each(fn(x) => print(x))
+    print(xs.iter().last())
+    print(xs.iter().sum())
+    print(xs.iter().min())
+    print(xs.iter().max())
+    print([1.5, 2.25].iter().sum())
+    print([1.5, 0.5].iter().min())
+    print(["b", "a", "c"].iter().min())
+    print(["b", "a", "c"].iter().max())
+    print(["x", "y", "z"].iter().join(", "))
+    let e: List[int] = []
+    print(e.iter().last())
+    print(e.iter().min())
+    print(e.iter().max())
+    print(e.iter().sum())
+    let f: List[str] = []
+    print(f.iter().join("-").len())
+    let s = xs.iter()
+    print(s.sum())
+    print(s.last())
+    print((0..5).iter().skip(1).sum())
+    print("hello".chars().last())
+    print("hello".chars().map(fn(c) => "{c}").join("."))
+}
+// expect: 3
+// expect: 8
+// expect: 5
+// expect: 12
+// expect: some(12)
+// expect: 28
+// expect: some(3)
+// expect: some(12)
+// expect: 3.75
+// expect: some(0.5)
+// expect: some("a")
+// expect: some("c")
+// expect: x, y, z
+// expect: none
+// expect: none
+// expect: none
+// expect: 0
+// expect: 0
+// expect: 28
+// expect: none
+// expect: 10
+// expect: some('o')
+// expect: h.e.l.l.o

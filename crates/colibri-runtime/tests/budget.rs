@@ -956,3 +956,54 @@ fn lazy_adapters_charge_only_the_items_taken() {
         "fn spin() {\n    let r = (0..10000000).iter().map(fn(x) => x * 2).count()\n}\n"
     ));
 }
+
+#[test]
+fn later_iterator_methods_are_charged_for_each_item_they_consume() {
+    let src = |body: &str| {
+        format!("fn spin() {{\n    let s = \"a\".repeat(100000)\n    let r = {body}\n}}\n")
+    };
+    for body in [
+        "s.chars().skip(1).count()",
+        "s.chars().zip(s.chars()).count()",
+        "s.chars().chain(s.chars()).count()",
+        "s.chars().flat_map(fn(c) => [c]).count()",
+        "s.chars().take_while(fn(c) => true).count()",
+        "s.chars().skip_while(fn(c) => true).count()",
+        "s.chars().for_each(fn(c) => print(c))",
+        "s.chars().last()",
+        "s.chars().map(fn(c) => 1).sum()",
+        "s.chars().map(fn(c) => 1).min()",
+        "s.chars().map(fn(c) => 1).max()",
+        "s.chars().map(fn(c) => \"a\").join(\",\")",
+        "(0..100000).map(fn(x) => x).count()",
+        "(0..100000).sum()",
+    ] {
+        assert!(runs_out(100_000, &src(body)), "{body}");
+        assert!(!runs_out(10_000_000, &src(body)), "{body}");
+    }
+}
+
+#[test]
+fn later_lazy_adapters_charge_only_the_items_taken() {
+    // Ten million items would cost far more than the budget, if any of these ran ahead.
+    for body in [
+        "(0..10000000).skip(2).take(3).to_list()",
+        "(0..10000000).take_while(fn(x) => x < 3).to_list()",
+        "(0..10000000).zip((0..10000000).iter()).take(3).to_list()",
+        "(0..10000000).chain((0..10000000).iter()).take(3).to_list()",
+        "(0..10000000).flat_map(fn(x) => [x, x]).take(3).to_list()",
+        "(0..10000000).skip_while(fn(x) => x < 3).take(3).to_list()",
+    ] {
+        let src = format!("fn spin() {{\n    let r = {body}\n}}\n");
+        assert!(!runs_out(100_000, &src), "{body}");
+    }
+    for body in [
+        "(0..10000000).zip((0..10000000).iter()).count()",
+        "(0..10000000).flat_map(fn(x) => [x]).count()",
+        "(0..10000000).skip_while(fn(x) => x < 9999999).count()",
+        "(0..10000000).chain((0..1).iter()).count()",
+    ] {
+        let src = format!("fn spin() {{\n    let r = {body}\n}}\n");
+        assert!(runs_out(100_000, &src), "{body}");
+    }
+}

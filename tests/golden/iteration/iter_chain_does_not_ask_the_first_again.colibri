@@ -1,0 +1,35 @@
+class Counted {
+    left: int
+    asked: int
+}
+
+impl Iter[int] for Counted {
+    fn next(self) -> int? {
+        self.asked += 1
+        if self.left == 0 {
+            return none
+        }
+        self.left -= 1
+        return some(self.left)
+    }
+}
+
+fn main() {
+    let first = Counted { left: 2, asked: 0 }
+    let mut it = first.chain([9].iter())
+    print(it.next())
+    print(it.next())
+    print(first.asked)
+    print(it.next())
+    print(it.next())
+    print(it.next())
+    // two items and the `none` that ended it, and no more
+    print(first.asked)
+}
+// expect: some(1)
+// expect: some(0)
+// expect: 2
+// expect: some(9)
+// expect: none
+// expect: none
+// expect: 3

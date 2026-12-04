@@ -331,6 +331,18 @@ pub trait Builtins: Engine {
             | Builtin::IterMap
             | Builtin::IterFilter
             | Builtin::IterTake
+            | Builtin::IterZip
+            | Builtin::IterSkip
+            | Builtin::IterChain
+            | Builtin::IterFlatMap
+            | Builtin::IterTakeWhile
+            | Builtin::IterSkipWhile
+            | Builtin::IterForEach
+            | Builtin::IterLast
+            | Builtin::IterSum
+            | Builtin::IterMin
+            | Builtin::IterMax
+            | Builtin::IterJoin
             | Builtin::OptionMap
             | Builtin::OptionAndThen
             | Builtin::ResultMap

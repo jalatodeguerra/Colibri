@@ -1,0 +1,4 @@
+fn main() {
+    let n = (0..3).sum(1) // error: `Range[int].sum`
+    print(n)
+}

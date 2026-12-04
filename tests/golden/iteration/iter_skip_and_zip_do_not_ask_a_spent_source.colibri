@@ -1,0 +1,40 @@
+// A source that gives an item again after its `none` (a user iterator may): once an adapter has
+// seen the end, it stays at the end.
+class Flaky {
+    calls: int
+    asked: int
+}
+
+impl Iter[int] for Flaky {
+    fn next(self) -> int? {
+        self.asked += 1
+        self.calls += 1
+        if self.calls == 2 {
+            return none
+        }
+        return some(self.calls)
+    }
+}
+
+fn main() {
+    let a = Flaky { calls: 0, asked: 0 }
+    let mut s = a.skip(1)
+    print(s.next())
+    print(s.next())
+    print(s.next())
+    print(a.asked)
+    let b = Flaky { calls: 0, asked: 0 }
+    let mut z = b.zip([10, 20, 30].iter())
+    print(z.next())
+    print(z.next())
+    print(z.next())
+    print(b.asked)
+}
+// expect: none
+// expect: none
+// expect: none
+// expect: 2
+// expect: some((1, 10))
+// expect: none
+// expect: none
+// expect: 2

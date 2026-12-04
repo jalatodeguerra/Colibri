@@ -1,0 +1,48 @@
+fn main() {
+    print([1, 2, 3].iter().flat_map(fn(x) => [x, x * 10]).to_list())
+    print([1, 2, 3].iter().flat_map(fn(x) => if x == 2 { [] } else { [x] }).to_list())
+    let none_left: List[int] = []
+    print(none_left.iter().flat_map(fn(x) => [x]).to_list())
+    print([1, 2, 3, 4, 1].iter().take_while(fn(x) => x < 3).to_list())
+    print([1, 2, 3, 4, 1].iter().take_while(fn(x) => x < 0).to_list())
+    print([1, 2, 3, 4, 1].iter().skip_while(fn(x) => x < 3).to_list())
+    print([1, 2].iter().skip_while(fn(x) => x < 3).to_list())
+    print(none_left.iter().take_while(fn(x) => true).to_list())
+    print(none_left.iter().skip_while(fn(x) => true).to_list())
+    // take_while stops at the first miss and does not look further.
+    let mut seen = 0
+    let it = (0..100).iter().take_while(fn(x) {
+        seen += 1
+        return x < 3
+    })
+    print(it.to_list())
+    print(seen)
+    // skip_while tests only the leading items.
+    let mut tests = 0
+    print((0..6).skip_while(fn(x) {
+        tests += 1
+        return x < 2
+    }).to_list())
+    print(tests)
+    // an iterator that is spent stays spent
+    let mut done = [1, 2, 1].iter().take_while(fn(x) => x < 2)
+    print(done.next())
+    print(done.next())
+    print(done.next())
+}
+// expect: [1, 10, 2, 20, 3, 30]
+// expect: [1, 3]
+// expect: []
+// expect: [1, 2]
+// expect: []
+// expect: [3, 4, 1]
+// expect: []
+// expect: []
+// expect: []
+// expect: [0, 1, 2]
+// expect: 4
+// expect: [2, 3, 4, 5]
+// expect: 3
+// expect: some(1)
+// expect: none
+// expect: none

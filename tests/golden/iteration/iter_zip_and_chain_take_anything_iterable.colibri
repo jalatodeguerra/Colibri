@@ -1,0 +1,30 @@
+class Counter {
+    n: int
+}
+
+impl Iter[int] for Counter {
+    fn next(self) -> int? {
+        self.n += 1
+        if self.n > 3 {
+            return none
+        }
+        return some(self.n)
+    }
+}
+
+fn main() {
+    print([7, 8].iter().zip(Counter { n: 0 }).to_list())
+    print((0..3).zip(5..8).to_list())
+    print((0..2).chain(7..9).to_list())
+    print([1].iter().chain([2, 3]).to_list())
+    print(Counter { n: 1 }.chain(Counter { n: 2 }).to_list())
+    print("ab".chars().zip(0..9).to_list())
+    print([1, 2].iter().zip(["a", "b"]).map(fn(p) => "{p.0}{p.1}").to_list())
+}
+// expect: [(7, 1), (8, 2)]
+// expect: [(0, 5), (1, 6), (2, 7)]
+// expect: [0, 1, 7, 8]
+// expect: [1, 2, 3]
+// expect: [2, 3, 3]
+// expect: [('a', 0), ('b', 1)]
+// expect: ["1a", "2b"]

@@ -339,14 +339,16 @@ fn a_dependency_named_std_cannot_shadow_the_standard_library() {
 }
 
 #[test]
-fn modules_that_are_not_built_say_when_they_come() {
+fn built_in_names_that_are_not_modules_say_how_to_use_them() {
     let (mut vm, _) = vm(&[]);
-    for (module, wanted) in [("task", "does not exist yet")] {
+    for (module, wanted) in [(
+        "task",
+        "`task` is built in: use `task.run(...)` without importing it",
+    )] {
         for path in [module.to_string(), format!("std.{module}")] {
             let err = compile_error(&mut vm, &format!("import {path}\nfn main() {{}}\n"));
             assert!(
-                err.contains(&format!("the standard library module `{module}`"))
-                    && err.contains(wanted),
+                err.contains(&format!("module `{module}`")) && err.contains(wanted),
                 "{path}: {err}"
             );
         }

@@ -222,7 +222,37 @@ const RANGE_METHODS: &[&str] = &[
     "to_list",
     "enumerate",
     "clone",
+    // The methods of `Iter[int]`, which a range calls on `r.iter()`.
+    "count",
+    "any",
+    "all",
+    "find",
+    "fold",
+    "map",
+    "filter",
+    "take",
+    "zip",
+    "skip",
+    "chain",
+    "flat_map",
+    "take_while",
+    "skip_while",
+    "for_each",
+    "last",
+    "sum",
+    "min",
+    "max",
 ];
+
+/// Whether a range has the method itself, not through `r.iter()`.
+pub(crate) fn range_has_own_method(name: &str) -> bool {
+    range_sig(name).is_some()
+}
+
+/// A method of a range: its own, or one of `Iter[int]` (a call on the range acts on `r.iter()`).
+fn range_or_iter_sig(name: &str, fresh: Fresh<'_>) -> Option<Sig> {
+    range_sig(name).or_else(|| iter_sig(&Ty::INT, name, fresh).filter(|_| name != "join"))
+}
 
 fn str_sig(name: &str) -> Option<Sig> {
     let text = Ty::Str;
@@ -334,6 +364,18 @@ pub(crate) const ITER_METHODS: &[&str] = &[
     "filter",
     "take",
     "enumerate",
+    "zip",
+    "skip",
+    "chain",
+    "flat_map",
+    "take_while",
+    "skip_while",
+    "for_each",
+    "last",
+    "sum",
+    "min",
+    "max",
+    "join",
 ];
 
 fn iter_sig(elem: &Ty, name: &str, fresh: Fresh<'_>) -> Option<Sig> {
@@ -347,6 +389,60 @@ fn iter_sig(elem: &Ty, name: &str, fresh: Fresh<'_>) -> Option<Sig> {
         "find" => sig(Builtin::IterFind, vec![("f", pred())], optional(t.clone())),
         "filter" => sig(Builtin::IterFilter, vec![("f", pred())], iter_of(t.clone())),
         "take" => sig(Builtin::IterTake, vec![("n", Ty::INT)], iter_of(t.clone())),
+        "skip" => sig(Builtin::IterSkip, vec![("n", Ty::INT)], iter_of(t.clone())),
+        "take_while" => sig(
+            Builtin::IterTakeWhile,
+            vec![("f", pred())],
+            iter_of(t.clone()),
+        ),
+        "skip_while" => sig(
+            Builtin::IterSkipWhile,
+            vec![("f", pred())],
+            iter_of(t.clone()),
+        ),
+        "chain" => sig(
+            Builtin::IterChain,
+            vec![("other", iter_of(t.clone()))],
+            iter_of(t.clone()),
+        ),
+        "zip" => {
+            let u = fresh();
+            sig(
+                Builtin::IterZip,
+                vec![("other", iter_of(u.clone()))],
+                iter_of(Ty::Tuple(vec![t.clone(), u])),
+            )
+        }
+        "flat_map" => {
+            let u = fresh();
+            sig(
+                Builtin::IterFlatMap,
+                vec![("f", func(vec![t.clone()], Ty::List(Box::new(u.clone()))))],
+                iter_of(u),
+            )
+        }
+        "for_each" => sig(
+            Builtin::IterForEach,
+            vec![("f", func(vec![t.clone()], Ty::Unit))],
+            Ty::Unit,
+        ),
+        "last" => sig(Builtin::IterLast, vec![], optional(t.clone())),
+        "min" => Sig {
+            need: Need::Ord(t.clone()),
+            ..sig(Builtin::IterMin, vec![], optional(t.clone()))
+        },
+        "max" => Sig {
+            need: Need::Ord(t.clone()),
+            ..sig(Builtin::IterMax, vec![], optional(t.clone()))
+        },
+        "sum" => Sig {
+            need: Need::Number(t.clone()),
+            ..sig(Builtin::IterSum, vec![], t.clone())
+        },
+        "join" => Sig {
+            need: Need::Text(t.clone()),
+            ..sig(Builtin::IterJoin, vec![("sep", Ty::Str)], Ty::Str)
+        },
         "map" => {
             let u = fresh();
             sig(
@@ -689,7 +785,7 @@ pub(crate) fn builtin_method_exists(ty: &Ty, name: &str) -> bool {
         Ty::List(t) => list_sig(t, name, &mut fresh).is_some(),
         Ty::Map(k, v) => map_sig(k, v, name).is_some(),
         Ty::Set(t) => set_sig(t, name).is_some(),
-        Ty::Range(_) => range_sig(name).is_some(),
+        Ty::Range(_) => range_or_iter_sig(name, &mut fresh).is_some(),
         Ty::Option(t) => option_sig(t, name, &mut fresh).is_some(),
         Ty::Adt(RESULT_TYPE, a) if a.len() == 2 => {
             result_sig(&a[0], &a[1], name, &mut fresh).is_some()
@@ -730,7 +826,10 @@ pub(crate) fn builtin_methods(ty: &Ty) -> Vec<crate::members::MethodSig> {
             .collect(),
         Ty::Map(k, v) => MAP_METHODS.iter().map(|n| (*n, map_sig(k, v, n))).collect(),
         Ty::Set(t) => SET_METHODS.iter().map(|n| (*n, set_sig(t, n))).collect(),
-        Ty::Range(_) => RANGE_METHODS.iter().map(|n| (*n, range_sig(n))).collect(),
+        Ty::Range(_) => RANGE_METHODS
+            .iter()
+            .map(|n| (*n, range_or_iter_sig(n, &mut fresh)))
+            .collect(),
         Ty::Option(t) => OPTION_METHODS
             .iter()
             .map(|n| (*n, option_sig(t, n, &mut fresh)))
@@ -801,9 +900,40 @@ impl FnCtx<'_, '_> {
         args: &[ast::Arg],
         span: Span,
     ) -> Result<Expr, Expr> {
+        self.check_builtin_method_as(recv, name, args, span, None)
+    }
+
+    /// [`Self::check_builtin_method`], where `shown` is how a message names the receiver when
+    /// it is not the type of `recv` (a range calling a method of its iterator).
+    fn check_builtin_method_as(
+        &mut self,
+        recv: Expr,
+        name: &ast::Ident,
+        args: &[ast::Arg],
+        span: Span,
+        shown: Option<&str>,
+    ) -> Result<Expr, Expr> {
         let (recv, recv_ty) = self.prepare_receiver(recv, &name.name);
         if name.name == "clone" {
             return Ok(self.check_clone(recv, args, span));
+        }
+        // `it.zip(other)` and `it.chain(other)` take anything iterable.
+        if let Ty::Dyn(ITER, a) = &recv_ty
+            && a.len() == 1
+            && matches!(name.name.as_str(), "zip" | "chain")
+        {
+            let item = a[0].clone();
+            return Ok(self.check_iter_pair(recv, item, name, args, span));
+        }
+        // A method of `Iter[int]` that a range does not have itself acts on `r.iter()`.
+        if matches!(recv_ty, Ty::Range(_))
+            && !name.name.starts_with("__")
+            && range_sig(&name.name).is_none()
+            && iter_sig(&Ty::INT, &name.name, &mut || Ty::Error).is_some()
+            && name.name != "join"
+        {
+            let iter = self.builtin_call(Builtin::Iter, vec![recv], iter_of(Ty::INT), span);
+            return self.check_builtin_method_as(iter, name, args, span, Some("Range[int]"));
         }
         let mut fresh = || self.infer.fresh(crate::infer::VarKind::General);
         let (sig, candidates) = match &recv_ty {
@@ -816,7 +946,7 @@ impl FnCtx<'_, '_> {
             Ty::List(t) => (list_sig(t, &name.name, &mut fresh), LIST_METHODS),
             Ty::Map(k, v) => (map_sig(k, v, &name.name), MAP_METHODS),
             Ty::Set(t) => (set_sig(t, &name.name), SET_METHODS),
-            Ty::Range(_) => (range_sig(&name.name), RANGE_METHODS),
+            Ty::Range(_) => (range_or_iter_sig(&name.name, &mut fresh), RANGE_METHODS),
             Ty::Option(t) => (option_sig(t, &name.name, &mut fresh), OPTION_METHODS),
             Ty::Adt(RESULT_TYPE, a) if a.len() == 2 => (
                 result_sig(&a[0], &a[1], &name.name, &mut fresh),
@@ -919,11 +1049,20 @@ impl FnCtx<'_, '_> {
                 module: BASE,
             })
             .collect();
-        let full = format!("{}.{}", self.show(&recv_ty), name.name);
+        let full = format!(
+            "{}.{}",
+            shown.map_or_else(|| self.show(&recv_ty), str::to_string),
+            name.name
+        );
         let Some(bound) = self.bind_args(&full, &params, args, span, 1) else {
             return Ok(self.error_expr_typed(span, sig.ret));
         };
-        if !self.check_need(&sig.need, &name.name, name.span, span) {
+        let what = if matches!(recv_ty, Ty::List(_)) {
+            "list"
+        } else {
+            "iterator"
+        };
+        if !self.check_need(&sig.need, &name.name, what, name.span, span) {
             return Ok(self.error_expr_typed(span, sig.ret));
         }
         if matches!(sig.op, Builtin::ChannelSend | Builtin::ChannelTrySend)
@@ -960,7 +1099,7 @@ impl FnCtx<'_, '_> {
 
     /// The requirements a method makes of its element (or key) type that can only be decided
     /// once the arguments are checked. `false` after reporting.
-    fn check_need(&mut self, need: &Need, method: &str, at: Span, whole: Span) -> bool {
+    fn check_need(&mut self, need: &Need, method: &str, what: &str, at: Span, whole: Span) -> bool {
         match need {
             Need::Nothing | Need::Eq(_) => true,
             Need::Ord(ty) => {
@@ -985,13 +1124,16 @@ impl FnCtx<'_, '_> {
             }
             Need::Number(ty) => {
                 let t = self.default_ty(ty);
-                if matches!(t, Ty::Int(crate::types::IntTy::I64) | Ty::Float | Ty::Error) {
+                // The prelude's `__iter_sum` is generic over what the call site has checked.
+                if crate::prelude::in_prelude(at)
+                    || matches!(t, Ty::Int(crate::types::IntTy::I64) | Ty::Float | Ty::Error)
+                {
                     return true;
                 }
                 let shown = self.show(&t);
                 self.ck.report(
                     Diagnostic::error(
-                        format!("`sum` needs a list of `int` or `float`, but this is a list of `{shown}`"),
+                        format!("`sum` needs {} of `int` or `float`, but this is {} of `{shown}`", a(what), a(what)),
                         at,
                     )
                     .with_hint("add the elements yourself with `fold`, or map them to `int` or `float` first"),
@@ -1006,7 +1148,7 @@ impl FnCtx<'_, '_> {
                 let shown = self.show(&t);
                 self.ck.report(
                     Diagnostic::error(
-                        format!("`join` needs a list of `str`, but this is a list of `{shown}`"),
+                        format!("`join` needs {} of `str`, but this is {} of `{shown}`", a(what), a(what)),
                         at,
                     )
                     .with_hint("turn the elements into strings first: `xs.map(fn(x) => \"{x}\").join(\", \")`"),
@@ -1103,4 +1245,13 @@ fn changes_receiver(op: Builtin) -> bool {
             | Builtin::BytesBuilderPushStr
             | Builtin::BytesBuilderClear
     )
+}
+
+/// "a list" or "an iterator".
+fn a(what: &str) -> String {
+    if what == "iterator" {
+        "an iterator".to_string()
+    } else {
+        format!("a {what}")
+    }
 }

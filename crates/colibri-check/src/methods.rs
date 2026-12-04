@@ -129,7 +129,15 @@ impl FnCtx<'_, '_> {
         if recv_ty.is_number() && crate::numeric::num_method_exists(&recv_ty, &name.name) {
             return self.check_num_method(recv, &recv_ty, name, args, span);
         }
-        if name.name != "clone" && builtin_method_exists(&recv_ty, &name.name) {
+        // A method of `Iter[int]` that a range calls on `r.iter()` gives way to a method of
+        // an interface the program implements for the range.
+        let iter_only_on_range = matches!(recv_ty, Ty::Range(_))
+            && !crate::builtins::range_has_own_method(&name.name)
+            && !self.method_candidates(&recv_ty, &name.name).is_empty();
+        if name.name != "clone"
+            && !iter_only_on_range
+            && builtin_method_exists(&recv_ty, &name.name)
+        {
             return match self.check_builtin_method(recv, name, args, span) {
                 Ok(call) | Err(call) => call,
             };

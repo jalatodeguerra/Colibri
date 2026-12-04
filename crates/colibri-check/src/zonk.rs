@@ -387,6 +387,20 @@ impl Zonker<'_> {
                     };
                     call.args.push(Arg::Value(zero));
                 }
+                // `it.sum()` has the same need: the prelude's `__iter_sum` starts from the zero
+                // of its type, `0` or `0.0`.
+                if call.callee == Callee::Intrinsic(Intrinsic::Builtin(Builtin::IterSum)) {
+                    let (lit, ty) = if e.ty == Ty::Float {
+                        (Lit::Float(0.0), Ty::Float)
+                    } else {
+                        (Lit::Int(0), Ty::INT)
+                    };
+                    call.args.push(Arg::Value(Expr {
+                        kind: ExprKind::Lit(lit),
+                        ty,
+                        span: e.span,
+                    }));
+                }
             }
             ExprKind::StrConcat(parts) => parts.iter_mut().for_each(|p| self.expr(p)),
             ExprKind::If { cond, then, else_ } => {

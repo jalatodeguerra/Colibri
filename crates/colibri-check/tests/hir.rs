@@ -799,3 +799,19 @@ fn generic_code_that_reads_no_type_is_not_touched() {
     }
     assert!(found, "`id[int]` is a function reference, not a closure");
 }
+
+#[test]
+fn the_prelude_iterator_adapter_classes_fill_the_ids_up_to_iter_last_type() {
+    use colibri_check::types::{FIRST_USER_TYPE, ITER_LAST_TYPE, ITER_MAP_TYPE, ITER_TAKE_TYPE};
+    let p = program("fn main() {}\n");
+    let name = |id: u32| p.types[id as usize].name.clone();
+    assert_eq!(name(ITER_MAP_TYPE.0), "__IterMap");
+    assert_eq!(name(ITER_TAKE_TYPE.0), "__IterTake");
+    assert_eq!(name(ITER_TAKE_TYPE.0 + 1), "__IterZip");
+    assert_eq!(name(ITER_LAST_TYPE.0), "__IterSkipWhile");
+    assert_eq!(ITER_LAST_TYPE.0 + 1, FIRST_USER_TYPE);
+    // every class between them is an adapter
+    for id in ITER_MAP_TYPE.0..=ITER_LAST_TYPE.0 {
+        assert!(name(id).starts_with("__Iter"), "{id}: {}", name(id));
+    }
+}

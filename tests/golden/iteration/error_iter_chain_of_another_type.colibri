@@ -1,0 +1,5 @@
+fn main() {
+    let a: List[int] = [1]
+    let xs = a.iter().chain(["a"]) // error: `chain` needs an iterator of `int`, but this one gives `str`
+    print(xs.count())
+}

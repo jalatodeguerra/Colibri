@@ -5,8 +5,22 @@ fn main() {
     print([1, 2].iter().filter(fn(x) => true).take(1))
     let pair = (m, 1)
     print(pair)
+    print([1, 2].iter().zip([3].iter()))
+    print([1, 2].iter().skip(1))
+    print([1, 2].iter().chain([3].iter()))
+    print([1, 2].iter().flat_map(fn(x) => [x]))
+    print([1, 2].iter().take_while(fn(x) => true))
+    print([1, 2].iter().skip_while(fn(x) => true))
+    print((0..3).skip(1))
 }
 // expect: <iterator>
 // expect: <iterator>
 // expect: <iterator>
 // expect: (<iterator>, 1)
+// expect: <iterator>
+// expect: <iterator>
+// expect: <iterator>
+// expect: <iterator>
+// expect: <iterator>
+// expect: <iterator>
+// expect: <iterator>

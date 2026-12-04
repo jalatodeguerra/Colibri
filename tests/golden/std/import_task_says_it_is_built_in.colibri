@@ -1,4 +1,5 @@
-import task // error: the standard library module `task` does not exist yet
+import task // error: no module `task` // help: `task` is built in: use `task.run(...)` without importing it
+import std.task // error: the standard library has no module `task` // help: `task` is built in: use `task.run(...)` without importing it
 import std.game // error: the standard library has no module `game`
 import mem // error: no module `mem`
 import reflect // error: no module `reflect`
