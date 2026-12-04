@@ -32,7 +32,7 @@ Why a program could not be run. A program that runs and exits with a status othe
 - `NotFound`: There is no such program.
 - `PermissionDenied`: The program may not be run.
 - `Failed`: `output` ran a program that ended with a status other than 0.
-- `Cancelled`: The program was stopped because the coroutine waiting for it was cancelled.
+- `Cancelled`: The program was stopped because the coroutine waiting for it was cancelled. Only the program itself is ended, and with `Options.group` its process group too.
 - `InvalidDirectory`: The working folder (`options.cwd`) is missing or is not a folder.
 - `Other`: Any other failure.
 
@@ -42,7 +42,7 @@ Why a program could not be run. A program that runs and exits with a status othe
 class Child {}
 ```
 
-A running program, from `spawn`. A `Child` that is dropped before the program ended kills it.
+A running program, from `spawn`. A `Child` that is dropped before the program ended kills it (the program, and with `Options.group` its whole group), and so is one still alive when this program ends. The `_bytes` methods give the same as the others with `BytesOutput`.
 
 #### `Child.id`
 
@@ -60,6 +60,14 @@ fn try_wait(self) -> Result[Option[Output]]
 
 `none` while the program runs, and its `Output` once it ended. Poll it with `wait(0.01)` between calls so that other coroutines run.
 
+#### `Child.try_wait_bytes`
+
+```text
+fn try_wait_bytes(self) -> Result[Option[BytesOutput]]
+```
+
+Like `try_wait`, with the output as `BytesOutput`.
+
 #### `Child.join`
 
 ```text
@@ -68,13 +76,29 @@ fn join(self) -> Result[Output]
 
 Waits until the program ends. Other coroutines do not run meanwhile; use `try_wait` with `wait` between, or `run`, to let them.
 
+#### `Child.join_bytes`
+
+```text
+fn join_bytes(self) -> Result[BytesOutput]
+```
+
+Like `join`, with the output as `BytesOutput`.
+
 #### `Child.kill`
 
 ```text
 fn kill(self) -> Result[Output]
 ```
 
-Ends the program now (fine if it ended already) and gives its `Output` so far.
+Ends the program now (fine if it ended already) and gives its `Output` so far. It returns as soon as the program is dead: a program it started in turn that still holds the output pipes (`sh -c 'sleep 30'` where the shell forks) does not hold it up, and what that one writes later is lost. With `Options.group` on Unix the whole process group is ended, such programs included; without it only the program itself. Once `try_wait` or `join` has collected the program it does nothing.
+
+#### `Child.kill_bytes`
+
+```text
+fn kill_bytes(self) -> Result[BytesOutput]
+```
+
+Like `kill`, with the output as `BytesOutput`.
 
 ### `Output`
 
@@ -86,9 +110,25 @@ struct Output {
 }
 ```
 
-What a finished program left behind. Text that is not valid UTF-8 is replaced by U+FFFD.
+What a finished program left behind. Text that is not valid UTF-8 is replaced by U+FFFD; use `run_bytes` (or the `_bytes` methods of `Child`) to get the bytes.
 
 - `status`: The exit code. A program ended by a signal has `-N` for signal N on Unix, and `-1` when the system says no more.
+- `stdout`: What the program wrote to its standard output.
+- `stderr`: What the program wrote to its standard error.
+
+### `BytesOutput`
+
+```text
+struct BytesOutput {
+    status: int
+    stdout: Bytes
+    stderr: Bytes
+}
+```
+
+What a finished program left behind, as the bytes it wrote: nothing is replaced, so output that is not UTF-8 (a compressed stream, a picture) arrives as it was written. From `run_bytes` and `run_bytes_with`, and the `_bytes` methods of `Child`.
+
+- `status`: The exit code, as in `Output.status`.
 - `stdout`: What the program wrote to its standard output.
 - `stderr`: What the program wrote to its standard error.
 
@@ -99,6 +139,7 @@ struct Options {
     cwd: Option[str]
     env: Map[str, str]
     input: Option[str]
+    group: bool
 }
 ```
 
@@ -107,6 +148,7 @@ How to start a program beyond its name and arguments. Get an empty one from `opt
 - `cwd`: The folder to run in. The default is the current folder of this program.
 - `env`: Variables to set for the program, on top of the environment of this program.
 - `input`: Text to give the program on its standard input, which is closed after it.
+- `group`: Start the program in a process group of its own (Unix), so that `Child.kill`, dropping the `Child` and cancelling the coroutine that waits in `run` end it together with everything it started, `sh -c 'a; b'` included. The default is `false`: the program stays in the group of this one, so Ctrl-C at the terminal reaches it as well, and only the program itself is ended. A program in its own group does not get the terminal's Ctrl-C. Programs that leave the group on their own (a daemon that calls `setsid`) are out of reach. On Windows this has no effect yet and only the program itself is ended.
 
 ## Functions
 
@@ -116,7 +158,7 @@ How to start a program beyond its name and arguments. Get an empty one from `opt
 fn options() -> Options
 ```
 
-Empty `Options`: no folder, no extra variables, no input.
+Empty `Options`: no folder, no extra variables, no input, no group.
 
 Needs the `os` capability.
 
@@ -126,7 +168,7 @@ Needs the `os` capability.
 fn run(program: str, args: List[str]) -> Result[Output]
 ```
 
-Runs the program with its arguments and waits for it, collecting its output. Inside a coroutine only that coroutine waits, and cancelling it kills the program. No shell reads the arguments.
+Runs the program with its arguments and waits for it, collecting its output. Inside a coroutine only that coroutine waits, and cancelling it kills the program (only the program itself, unless `Options.group` is set, see `run_with`). A coroutine or task that still waits in `run` when `main` returns keeps this program alive until that program ends. No shell reads the arguments. Text that is not UTF-8 is replaced; `run_bytes` keeps it.
 
 Needs the `os` capability.
 
@@ -137,6 +179,26 @@ fn run_with(program: str, args: List[str], options: Options) -> Result[Output]
 ```
 
 Like `run`, with `Options`.
+
+Needs the `os` capability.
+
+### `run_bytes`
+
+```text
+fn run_bytes(program: str, args: List[str]) -> Result[BytesOutput]
+```
+
+Like `run`, with the output as `BytesOutput`: the bytes the program wrote, none replaced.
+
+Needs the `os` capability.
+
+### `run_bytes_with`
+
+```text
+fn run_bytes_with(program: str, args: List[str], options: Options) -> Result[BytesOutput]
+```
+
+Like `run_bytes`, with `Options`.
 
 Needs the `os` capability.
 

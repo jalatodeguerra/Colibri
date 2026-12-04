@@ -933,6 +933,250 @@ print(fs.exists("{marker}"))
     assert_eq!(out.contents(), "false\n");
 }
 
+// ---- ending a program and what it started ----
+
+/// Colibri helpers for the tests below, Unix only: `pid_of` waits until a file holds a whole
+/// line (the child writes it) and gives it, `gone` waits until no live process has that number
+/// (a zombie that nobody collects counts as gone), `alive` looks once.
+#[cfg(unix)]
+const PID_HELPERS: &str = r#"import process
+import fs
+
+fn pid_of(path: str) -> str {
+    let mut i = 0
+    while i < 3000 {
+        match fs.read(path) {
+            ok(s) => {
+                if s.ends_with("\n") {
+                    return s.trim()
+                }
+            }
+            err(_) => {}
+        }
+        wait(0.01)
+        i += 1
+    }
+    panic("no pid in " + path)
+}
+
+fn alive(pid: str) -> bool {
+    let script = "s=$(ps -o stat= -p \"$1\" 2>/dev/null); case \"$s\" in \"\"|Z*) exit 1;; *) exit 0;; esac"
+    let r = process.run("sh", ["-c", script, "sh", pid]) or |e| { panic(e.message()) }
+    return r.status == 0
+}
+
+fn gone(pid: str) -> bool {
+    let mut i = 0
+    while i < 1000 {
+        if !alive(pid) {
+            return true
+        }
+        wait(0.01)
+        i += 1
+    }
+    return false
+}
+
+fn stop(pid: str) {
+    let _ = process.run("kill", [pid])
+}
+"#;
+
+/// Runs `items` (more functions) and `main` (the body of `fn main`) after the helpers, with `{DIR}` in it replaced by the
+/// text of the scratch folder, and gives what it printed.
+#[cfg(unix)]
+fn run_with_pids(name: &str, items: &str, main: &str) -> String {
+    let scratch = Scratch::new(name);
+    let dir = colibri_text(&scratch.0.to_string_lossy());
+    let (mut vm, out) = vm(&[colibri::Cap::Os, colibri::Cap::Fs]);
+    let source = format!(
+        "{PID_HELPERS}\n{}\nfn main() {{\n{}\n}}\n",
+        items.replace("{DIR}", &dir),
+        main.replace("{DIR}", &dir)
+    );
+    run(&mut vm, &source).unwrap();
+    out.contents()
+}
+
+/// The child starts a grandchild that keeps the output pipes open for twenty seconds.
+/// `kill` must come back when the child is dead, with the output written so far, and the
+/// grandchild (not in the child's group) is not touched.
+#[cfg(unix)]
+#[test]
+fn kill_does_not_wait_for_a_grandchild_that_holds_the_pipes() {
+    let started = std::time::Instant::now();
+    let printed = run_with_pids(
+        "kill-grandchild",
+        "",
+        r#"
+let c = process.spawn("sh", ["-c", "echo hi; sleep 20 & echo $! > {DIR}/gc; wait; true"]) or |e| { panic(e.message()) }
+let pid = pid_of("{DIR}/gc")
+let r = c.kill() or |e| { panic(e.message()) }
+print(r.status != 0)
+print(r.stdout)
+print(alive(pid))
+stop(pid)
+"#,
+    );
+    assert_eq!(printed, "true\nhi\n\ntrue\n");
+    // Without the fix this takes the twenty seconds of the grandchild.
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
+}
+
+/// With `group` the child has a process group of its own and `kill` ends all of it.
+#[cfg(unix)]
+#[test]
+fn kill_ends_the_whole_group_with_the_group_option() {
+    let started = std::time::Instant::now();
+    let printed = run_with_pids(
+        "kill-group",
+        "",
+        r#"
+let mut o = process.options()
+o.group = true
+let c = process.spawn_with("sh", ["-c", "echo hi; sleep 20 & echo $! > {DIR}/gc; wait; true"], o) or |e| { panic(e.message()) }
+let pid = pid_of("{DIR}/gc")
+let r = c.kill() or |e| { panic(e.message()) }
+print(r.stdout.trim())
+print(gone(pid))
+stop(pid)
+"#,
+    );
+    assert_eq!(printed, "hi\ntrue\n");
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
+}
+
+/// Dropping a `Child` that has a group ends the group too.
+#[cfg(unix)]
+#[test]
+fn dropping_a_child_with_a_group_ends_the_group() {
+    let printed = run_with_pids(
+        "drop-group",
+        r#"
+fn start_and_drop(o: process.Options) -> str {
+    let c = process.spawn_with("sh", ["-c", "sleep 20 & echo $! > {DIR}/gc; wait; true"], o) or |e| { panic(e.message()) }
+    return pid_of("{DIR}/gc")
+}
+"#,
+        r#"
+let mut o = process.options()
+o.group = true
+let pid = start_and_drop(o)
+print(gone(pid))
+stop(pid)
+"#,
+    );
+    assert_eq!(printed, "true\n");
+}
+
+/// Cancelling the coroutine that waits in `run` ends the program and, with `group`, what it
+/// started; without it the program itself is ended and a grandchild lives on.
+#[cfg(unix)]
+#[test]
+fn cancelling_run_ends_the_group_with_the_group_option() {
+    let printed = run_with_pids(
+        "cancel-group",
+        "",
+        r#"
+let mut o = process.options()
+o.group = true
+let h = go process.run_with("sh", ["-c", "echo $$ > {DIR}/sh; sleep 20 & echo $! > {DIR}/gc; wait; true"], o)
+let sh = pid_of("{DIR}/sh")
+let gc = pid_of("{DIR}/gc")
+h.cancel()
+print(gone(sh))
+print(gone(gc))
+stop(gc)
+"#,
+    );
+    assert_eq!(printed, "true\ntrue\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_run_without_group_ends_only_the_program() {
+    let printed = run_with_pids(
+        "cancel-no-group",
+        "",
+        r#"
+let h = go process.run("sh", ["-c", "echo $$ > {DIR}/sh; sleep 20 & echo $! > {DIR}/gc; wait; true"])
+let sh = pid_of("{DIR}/sh")
+let gc = pid_of("{DIR}/gc")
+h.cancel()
+print(gone(sh))
+print(alive(gc))
+stop(gc)
+"#,
+    );
+    assert_eq!(printed, "true\ntrue\n");
+}
+
+/// The same promptness where the grandchild is a `ping` of `cmd` (there is no group there:
+/// only the program itself is ended).
+#[cfg(windows)]
+#[test]
+fn kill_does_not_wait_for_a_grandchild_that_holds_the_pipes_windows() {
+    let started = std::time::Instant::now();
+    let (mut vm, out) = vm(&[colibri::Cap::Os]);
+    run(
+        &mut vm,
+        r#"import process
+
+fn main() {
+    let c = process.spawn("cmd", ["/C", "ping", "-n", "30", "127.0.0.1"]) or |e| { panic(e.message()) }
+    wait(0.5)
+    let r = c.kill() or |e| { panic(e.message()) }
+    print(r.status != 0)
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(out.contents(), "true\n");
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
+}
+
+/// `run_bytes` and the `_bytes` methods of `Child` keep what is not UTF-8, which `run` turns
+/// into U+FFFD (three bytes each).
+#[cfg(unix)]
+#[test]
+fn bytes_output_keeps_what_is_not_utf8() {
+    let (mut vm, out) = vm(&[colibri::Cap::Os]);
+    run(
+        &mut vm,
+        r#"import process
+
+fn main() {
+    let args = ["-c", "printf '\\377\\376'; printf '\\200' >&2"]
+    let text = process.run("sh", args) or |e| { panic(e.message()) }
+    print(text.stdout.len())
+    let b = process.run_bytes("sh", args) or |e| { panic(e.message()) }
+    print("{b.status} {b.stdout.len()} {b.stdout[0]} {b.stdout[1]} {b.stderr.len()} {b.stderr[0]}")
+    let c = process.spawn("sh", args) or |e| { panic(e.message()) }
+    let j = c.join_bytes() or |e| { panic(e.message()) }
+    print(j.stdout == b.stdout)
+    let c2 = process.spawn("sh", args) or |e| { panic(e.message()) }
+    let k = c2.kill_bytes() or |e| { panic(e.message()) }
+    print(k.stdout.len() <= 2)
+    let w = process.spawn("sh", ["-c", "printf '\\377'"]) or |e| { panic(e.message()) }
+    let mut t = w.try_wait_bytes() or |e| { panic(e.message()) }
+    while t == none {
+        wait(0.01)
+        t = w.try_wait_bytes() or |e| { panic(e.message()) }
+    }
+    match t {
+        some(o) => print(o.stdout.len())
+        none => print("none")
+    }
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(out.contents(), "6\n0 2 255 254 1 128\ntrue\ntrue\n1\n");
+}
+
 // ---- removed functions say what replaced them ----
 
 #[test]
