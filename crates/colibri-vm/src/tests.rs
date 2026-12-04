@@ -11,6 +11,7 @@ use colibri_core::engine::Engine;
 use colibri_core::portable::Portable;
 use colibri_core::value::Value;
 
+use crate::bytecode::Op;
 use crate::fiber::VmFiber;
 use crate::machine::Machine;
 use crate::source::check_source;
@@ -896,4 +897,48 @@ fn main() {}
     assert!(matches!(r, Ok(Value::Int(0))), "{r:?}");
     assert_eq!(ia.counts(), (0, 0, 0));
     assert_eq!(ib.counts(), (0, 0, 0), "the losing arm stayed behind");
+}
+
+/// The back-edge ops (`Loop`, `ForRangeNext`, `ForRangeNextIncl`) of `main` in `src`, with their
+/// resolved step count and the op their jump lands on.
+fn back_edges_of_main(src: &str) -> Vec<(u8, bool)> {
+    let (program, _) = check_source(src).expect("the program checks");
+    let env = crate::CompileEnv::for_program(&program);
+    let (i, f) = program
+        .fns
+        .iter()
+        .enumerate()
+        .find(|(_, f)| f.name == "main")
+        .expect("main");
+    let chunk = crate::compile_body(&f.body, Some(FnId(i as u32)), &env).expect("compiles");
+    let mut out = Vec::new();
+    for (pc, cell) in chunk.code.iter().enumerate() {
+        let (off, steps) = match cell.get() {
+            Op::Loop { off, steps } => (i64::from(off), steps),
+            Op::ForRangeNext { off, steps, .. } | Op::ForRangeNextIncl { off, steps, .. } => {
+                (i64::from(off), steps)
+            }
+            _ => continue,
+        };
+        // The step the edge charges is the one before where it lands, when it charged one.
+        let after_step = steps > 1
+            && matches!(
+                chunk.code[(pc as i64 + off) as usize].get(),
+                Op::Step { n } if u64::from(n) + 1 == u64::from(steps)
+            );
+        out.push((steps, after_step));
+    }
+    out
+}
+
+#[test]
+fn back_edges_are_resolved_when_the_code_is_complete() {
+    let simple = "fn main() {\n    let mut s = 0\n    for i in 0..10 {\n        s += i\n        s += 1\n    }\n    print(s)\n}\n";
+    // One statement run of two statements: the edge's step plus the `Step { n: 2 }`.
+    assert_eq!(back_edges_of_main(simple), vec![(3, true)]);
+    let empty = "fn main() {\n    for i in 0..10 {\n    }\n}\n";
+    assert_eq!(back_edges_of_main(empty), vec![(1, false)]);
+    // A run too long for the operand stays unresolved: the dispatch loop looks at the target.
+    let long = include_str!("../tests/back_edge_long.colibri");
+    assert_eq!(back_edges_of_main(long), vec![(0, false)]);
 }

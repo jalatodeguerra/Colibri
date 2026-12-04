@@ -298,9 +298,13 @@ pub enum Op {
         r: Reg,
         off: i32,
     },
-    /// A back edge: one budget step, then a jump.
+    /// A back edge: `steps` budget steps, then a jump. `steps` is one for the edge plus the count of
+    /// the `Step` that opens the target, which the jump then skips (`off` already lands after it;
+    /// [`Chunk::resolve_back_edges`] fills both in once the code is complete). `0` means "not
+    /// resolved": the loop looks at the target when it runs.
     Loop {
         off: i32,
+        steps: u8,
     },
     /// Charges `n` budget steps (one per statement of a straight-line run).
     Step {
@@ -372,16 +376,19 @@ pub enum Op {
 
     // ---- `for` over an integer range ----
     /// `i += 1`; if `i < end`, budget step and jump back by `off`. (`end` is not stepped past.)
+    /// `steps` as for [`Op::Loop`].
     ForRangeNext {
         i: Reg,
         end: Reg,
         off: i16,
+        steps: u8,
     },
     /// Inclusive: if `i == end` the loop is over, else `i += 1`, budget step and jump back.
     ForRangeNextIncl {
         i: Reg,
         end: Reg,
         off: i16,
+        steps: u8,
     },
 
     // ---- calls ----
@@ -1450,6 +1457,8 @@ impl Chunk {
 
     fn describe(&self, pc: usize, op: &Op) -> String {
         let target = |off: i64| pc as i64 + 1 + off;
+        // A resolved back edge lands after the `Step` it charges; show that `Step` as its target.
+        let logical = |off: i64, steps: u8| target(off) - i64::from(steps > 1);
         match *op {
             Op::LoadUnit { d } => format!("LoadUnit r{d}"),
             Op::LoadBool { d, b } => format!("LoadBool r{d} {b}"),
@@ -1504,7 +1513,7 @@ impl Chunk {
             Op::Jmp { off } => format!("Jmp -> {:04}", target(off.into())),
             Op::JmpIf { r, off } => format!("JmpIf r{r} -> {:04}", target(off.into())),
             Op::JmpIfNot { r, off } => format!("JmpIfNot r{r} -> {:04}", target(off.into())),
-            Op::Loop { off } => format!("Loop -> {:04}", target(off.into())),
+            Op::Loop { off, steps } => format!("Loop -> {:04}", logical(off.into(), steps)),
             Op::Step { n } => format!("Step {n}"),
             Op::Mark => "Mark".to_string(),
             Op::Breakpoint { id } => format!("Breakpoint #{id}"),
@@ -1538,11 +1547,17 @@ impl Chunk {
             Op::JmpNotNeIK { a, k, off } => {
                 format!("JmpNotNeIK r{a} {k} -> {:04}", target(off.into()))
             }
-            Op::ForRangeNext { i, end, off } => {
-                format!("ForRangeNext r{i} r{end} -> {:04}", target(off.into()))
+            Op::ForRangeNext { i, end, off, steps } => {
+                format!(
+                    "ForRangeNext r{i} r{end} -> {:04}",
+                    logical(off.into(), steps)
+                )
             }
-            Op::ForRangeNextIncl { i, end, off } => {
-                format!("ForRangeNextIncl r{i} r{end} -> {:04}", target(off.into()))
+            Op::ForRangeNextIncl { i, end, off, steps } => {
+                format!(
+                    "ForRangeNextIncl r{i} r{end} -> {:04}",
+                    logical(off.into(), steps)
+                )
             }
             Op::Call { d, base, site } => {
                 format!("Call r{d} base=r{base} {}", self.site_text(site))

@@ -531,6 +531,11 @@ impl<'a> FnCompiler<'a> {
                 body.name
             )));
         }
+        // Never in a chunk compiled for a debugger: it may exchange the `Step` a back edge
+        // would skip for a `Breakpoint`.
+        if env.debug.is_none() {
+            resolve_back_edges(&mut c.code);
+        }
         let unwind = c.unwind_table();
         let (nlocals, plain) = (c.nlocals, c.fuse && !env.count_rc);
         let chunk = Chunk {
@@ -862,7 +867,7 @@ impl<'a> FnCompiler<'a> {
             | Op::SkipIfDead { off: o }
             | Op::JmpIf { off: o, .. }
             | Op::JmpIfNot { off: o, .. }
-            | Op::Loop { off: o } => match wide {
+            | Op::Loop { off: o, .. } => match wide {
                 Some(w) => *o = w,
                 None => too_far = true,
             },
@@ -904,7 +909,7 @@ impl<'a> FnCompiler<'a> {
             self.emit(Op::Step { n: 1 }, span);
             Op::Jmp { off: 0 }
         } else {
-            Op::Loop { off: 0 }
+            Op::Loop { off: 0, steps: 0 }
         };
         self.emit_to(op, span, head);
     }
@@ -1555,6 +1560,52 @@ fn fuse_field_ops(code: &[std::cell::Cell<Op>], nlocals: usize) {
             i += 2;
         } else {
             i += 1;
+        }
+    }
+}
+
+/// Resolves the back edges of finished code: a `Loop` or `ForRangeNext` charges the step of
+/// the edge together with the `Step` that opens its target, and then jumps past that `Step`.
+/// The dispatch loop used to look at the target on every trip; the count and the landing place
+/// are fixed once the code is complete, so they are computed once here. The edge is left
+/// unresolved (`steps` 0: the loop looks, as before) when the sum does not fit the operand.
+///
+/// This is only sound while nothing exchanges the target `Step` afterwards. The debugger
+/// does (a `Step` becomes a `Breakpoint`), but a chunk compiled for a debugger has no fused
+/// back edges (`Chunk::debug` is set exactly when `fuse` is off, and `back_edge` then emits a
+/// `Step` and a plain `Jmp`), so none of these ops is ever in such a chunk.
+fn resolve_back_edges(code: &mut [Op]) {
+    for pc in 0..code.len() {
+        let off = match code[pc] {
+            Op::Loop { off, .. } => i64::from(off),
+            Op::ForRangeNext { off, .. } | Op::ForRangeNextIncl { off, .. } => i64::from(off),
+            _ => continue,
+        };
+        let Some(&target) = usize::try_from(pc as i64 + 1 + off)
+            .ok()
+            .and_then(|t| code.get(t))
+        else {
+            continue;
+        };
+        let (steps, skip) = match target {
+            Op::Step { n } => match u8::try_from(u64::from(n) + 1) {
+                Ok(s) => (s, 1),
+                Err(_) => continue,
+            },
+            _ => (1, 0),
+        };
+        match &mut code[pc] {
+            Op::Loop { off, steps: s } => {
+                if let Some(o) = off.checked_add(skip) {
+                    (*off, *s) = (o, steps);
+                }
+            }
+            Op::ForRangeNext { off, steps: s, .. } | Op::ForRangeNextIncl { off, steps: s, .. } => {
+                if let Some(o) = off.checked_add(skip as i16) {
+                    (*off, *s) = (o, steps);
+                }
+            }
+            _ => {}
         }
     }
 }

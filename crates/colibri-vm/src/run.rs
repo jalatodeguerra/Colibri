@@ -258,17 +258,25 @@ impl Machine {
         }
         // A back edge: jumps by `off` and charges the budget step of the edge together with the
         // `Step` that opens the target's run, which it then skips.
+        // `$steps` is the count that `resolve_back_edges` computed (the edge's step plus the `Step`
+        // that opens the target, which `$off` already lands after); 0 for an edge it left alone,
+        // which looks at the target here.
         macro_rules! back_edge {
-            ($off:expr) => {{
-                let mut next = (pc as isize + $off as isize) as usize;
-                let mut n = 1;
-                if let Op::Step { n: run } = chunk.ops()[next].get() {
-                    n += run;
-                    next += 1;
+            ($off:expr, $steps:expr) => {{
+                if $steps != 0 {
+                    // Charged before the jump, so that a failure names the edge, not its target.
+                    charge!($steps);
+                    pc = (pc as isize + $off as isize) as usize;
+                } else {
+                    let mut next = (pc as isize + $off as isize) as usize;
+                    let mut n = 1;
+                    if let Op::Step { n: run } = chunk.ops()[next].get() {
+                        n += run;
+                        next += 1;
+                    }
+                    charge!(n);
+                    pc = next;
                 }
-                // Charged before the jump, so that a failure names the edge, not its target.
-                charge!(n);
-                pc = next;
             }};
         }
         // Compare an integer register with a constant and jump unless it holds.
@@ -533,7 +541,7 @@ impl Machine {
                     Value::Bool(true) => {}
                     _ => internal!("a condition that is not a bool"),
                 },
-                Op::Loop { off } => back_edge!(off),
+                Op::Loop { off, steps } => back_edge!(off, steps),
                 Op::Step { n } => charge!(n),
                 // Debug mode only (see `crate::debug`).
                 Op::Mark => {
@@ -555,21 +563,21 @@ impl Machine {
                 Op::JmpNotEqIK { a, k, off } => jmp_not_k!(a, k, off, ==),
                 Op::JmpNotNeIK { a, k, off } => jmp_not_k!(a, k, off, !=),
 
-                Op::ForRangeNext { i, end, off } => {
+                Op::ForRangeNext { i, end, off, steps } => {
                     let (x, e) = int2!(i, end);
                     // `x < e` held before the step (the loop only runs then), so no overflow.
                     let next = x + 1;
                     put!(i, Value::Int(next));
                     if next < e {
-                        back_edge!(off);
+                        back_edge!(off, steps);
                     }
                 }
-                Op::ForRangeNextIncl { i, end, off } => {
+                Op::ForRangeNextIncl { i, end, off, steps } => {
                     let (x, e) = int2!(i, end);
                     // An inclusive range must not step past its end (it may be `i64::MAX`).
                     if x != e {
                         put!(i, Value::Int(x + 1));
-                        back_edge!(off);
+                        back_edge!(off, steps);
                     }
                 }
 

@@ -742,7 +742,7 @@ impl FnCompiler<'_> {
         self.emit(Op::CallValue { d: t, base: w.base }, span);
         self.emit_to(Op::JmpIf { r: t, off: 0 }, span, done);
         self.emit(Op::SuspendReady, span);
-        self.emit_to(Op::Loop { off: 0 }, span, top);
+        self.emit_to(Op::Loop { off: 0, steps: 0 }, span, top);
         self.bind(done);
         self.free_window(w, span);
         self.free(t, span);
