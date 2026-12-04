@@ -253,11 +253,15 @@ fn trim_stack(_stack: &DefaultStack) -> bool {
 
 // ---- headroom before a switch (issue 93) ----
 
-/// How much of the current stack is committed before every switch to or from a coroutine stack:
-/// far more than corosensei's switch path takes (its `resume` or `suspend` frames and the words
-/// its assembly pushes), which is under 2 KiB in a debug build.
+/// How much of the current stack is committed before every switch to or from a coroutine stack.
+/// corosensei's switch path (its `resume` or `suspend` frames and the words its assembly pushes)
+/// reaches about 0.5 KiB below the caller in a debug build, so one page covers it with room to
+/// spare. The probe runs on the stack being left, a host stack too when a host function parks,
+/// so it comes out of the quarter of a host stack that callbacks may not use (`USABLE_NUM`), next
+/// to the host function's own frames: a larger probe would overflow a small host stack where the
+/// park itself fits (16 KiB did, on the smallest host stack, for any park).
 #[cfg(windows)]
-const SWITCH_HEADROOM: usize = 16 * 1024;
+const SWITCH_HEADROOM: usize = 4 * 1024;
 
 #[cfg(windows)]
 thread_local! {

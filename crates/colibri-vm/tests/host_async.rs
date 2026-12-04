@@ -391,6 +391,58 @@ fn a_panic_out_of_a_host_function_on_a_stack_restores_the_native_budget() {
     assert_eq!(m.host_stacks_allocated(), 2);
 }
 
+/// Calls `f` once the stack pointer is at least `bytes` below where this was called.
+#[inline(never)]
+fn deeper_by(bytes: usize, f: &mut dyn FnMut()) {
+    #[inline(never)]
+    fn step(top: usize, bytes: usize, f: &mut dyn FnMut()) {
+        let mut room = [0u8; 256];
+        std::hint::black_box(&mut room);
+        if top - room.as_ptr() as usize >= bytes {
+            f();
+        } else {
+            step(top, bytes, f);
+        }
+        std::hint::black_box(&mut room);
+    }
+    let here = 0u8;
+    step(std::hint::black_box(&raw const here) as usize, bytes, f);
+}
+
+/// A host function may wait from deep in the smallest host stack: the headroom committed before
+/// each switch (`commit_switch_headroom`) fits in what such a stack has left at that depth.
+/// Committing the 16 KiB first used for it overflowed this stack (an abort with 0xc00000fd on
+/// Windows) where the wait itself takes about 1 KiB.
+#[test]
+fn a_wait_near_the_bottom_of_the_smallest_host_stack_works() {
+    /// The smallest size `set_host_stack_size` keeps.
+    const SMALLEST: usize = 16 * 1024;
+    /// How far below the host function's own frame it waits. In a debug build on Linux the wait
+    /// fits down to about 8 KiB below it, 7 KiB with a 4 KiB probe before the switch, and nowhere
+    /// with a 16 KiB one (measured with the probe enabled there).
+    const DEPTH: usize = 5 * 1024;
+    let src = "fn worker() -> int {\n    return nap(4)\n}\nfn main() {\n    let c = go worker()\n    print(\"{c.join()}\")\n}\n";
+    let (mut m, p, out) = load(src, 200);
+    m.set_host_stack_size(SMALLEST);
+    m.set_host_fn(
+        NAP,
+        Rc::new(
+            |m: &mut Machine, f: &mut VmFiber, args: Vec<Value>| -> Result<Value, HostFault> {
+                let n = int(&args[0]);
+                let mut waited = None;
+                deeper_by(DEPTH, &mut || {
+                    waited = Some(m.await_external(f, move || n * 10));
+                });
+                let waited = waited.expect("the wait ran");
+                waited.map(Value::Int).map_err(|_| HostFault::Cancel)
+            },
+        ),
+    );
+    run_main(&mut m, &p).expect("main");
+    assert_eq!(out.text(), "40\n");
+    assert_eq!(m.host_stacks_allocated(), 1);
+}
+
 thread_local! {
     /// Set on the threads of a stress run, whose panics the stress hook swallows.
     static IN_STRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
