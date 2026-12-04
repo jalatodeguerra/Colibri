@@ -1,0 +1,63 @@
+type Cb = fn(int)
+
+interface Sink {
+    fn feed(self, f: fn(int))
+}
+
+struct Box1 {}
+
+impl Sink for Box1 {
+    fn feed(self, f: fn(int)) {
+        f(7)
+    }
+}
+
+struct Holder {
+    on: fn(int)
+}
+
+fn record(x: int) -> int {
+    print("record {x}")
+    return x * 2
+}
+
+fn each(f: fn(int)) {
+    f(1)
+    f(2)
+}
+
+fn each_alias(f: Cb) {
+    f(3)
+}
+
+fn each_generic[T](x: T, f: fn(T) -> ()) {
+    f(x)
+}
+
+fn feed_all[S: Sink](s: S, f: fn(int)) {
+    s.feed(f)
+}
+
+fn main() {
+    each(fn(x) => record(x))
+    each_alias(fn(x) => record(x))
+    each_generic(4, fn(x) => record(x))
+    Box1 {}.feed(fn(x) => record(x))
+    feed_all(Box1 {}, fn(x) => record(x))
+    let h = Holder { on: fn(x) => record(x) }
+    (h.on)(5)
+    let f: fn(int) = fn(x) => record(x)
+    f(6)
+    let g: Cb = fn(x) => record(x)
+    g(8)
+}
+
+// expect: record 1
+// expect: record 2
+// expect: record 3
+// expect: record 4
+// expect: record 7
+// expect: record 7
+// expect: record 5
+// expect: record 6
+// expect: record 8

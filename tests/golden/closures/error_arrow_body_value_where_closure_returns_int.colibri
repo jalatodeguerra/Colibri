@@ -1,0 +1,7 @@
+fn each(f: fn(int) -> int) {
+    f(1)
+}
+
+fn main() {
+    each(fn(x) => print(x)) // error: expected `int`, found `()`
+}
