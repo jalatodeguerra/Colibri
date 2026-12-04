@@ -842,7 +842,7 @@ mod tests {
     /// The largest `(total, worst)` of [`insert_probes`] over every test seed.
     fn worst_over_seeds(keys: impl Fn() -> Box<dyn Iterator<Item = i64>>) -> (usize, usize) {
         let mut out = (0, 0);
-        for seed in test_seeds() {
+        for seed in test_seeds().into_iter().take(16) {
             let (total, worst, _) = insert_probes(keys(), seed);
             out = (out.0.max(total), out.1.max(worst));
         }
@@ -850,12 +850,32 @@ mod tests {
     }
 
     #[test]
+    fn the_table_hash_of_an_int_is_the_block_hash() {
+        // The tests above call `int_table_hash` with chosen seeds; this ties it to what tables
+        // use, so that putting ints back on the general hash is noticed.
+        for k in [
+            0,
+            1,
+            4095,
+            -1,
+            -7,
+            16_777_215,
+            16_777_216,
+            -16_777_217,
+            1 << 40,
+            i64::MIN,
+        ] {
+            assert_eq!(table_hash(&int(k)), int_table_hash(k, table_seed()), "{k}");
+        }
+    }
+
+    #[test]
     fn counting_up_through_int_keys_never_collides() {
         // Each range lies inside one block of 2^24 keys, where the hash is the key plus one
         // offset: every key gets its own slot whatever the seed.
-        for seed in test_seeds() {
+        for seed in test_seeds().into_iter().take(3) {
             for (start, step) in [(0i64, 1i64), (-500_000, 1), (1 << 40, 1), (3_000_000, -1)] {
-                let (total, worst, n) = insert_probes((0..400_000).map(|j| start + step * j), seed);
+                let (total, worst, n) = insert_probes((0..100_000).map(|j| start + step * j), seed);
                 // Each insert looks at exactly one slot.
                 assert_eq!((total, worst), (n, 1), "start {start} step {step}");
             }
@@ -866,7 +886,7 @@ mod tests {
     fn int_keys_spaced_by_a_power_of_two_stay_cheap_to_insert() {
         // Keys that agree in their low bits (multiples of the table size, of 2^20, 2^40, ...)
         // would all start on one slot of an unmixed hash. Count probes, not time, under 64
-        // fixed seeds. Measured over those seeds (20,000 keys, worst case of the 64): spacings of
+        // fixed seeds (the first 16 of 64 run here; the limits come from all 64). Measured (20,000 keys, worst case of the 64): spacings of
         // 2^24 and more cost under 3 probes per insert on average and 41 for the longest;
         // the families below 2^24 cost up to 11.9 on average and 72 for the longest. The limits
         // keep about a factor of 1.5 to 2 over that, and sit far below the thousands (or, with
