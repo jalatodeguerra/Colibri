@@ -130,6 +130,47 @@ impl FnCtx<'_, '_> {
         Some((iter, item))
     }
 
+    /// `it.zip(other)` and `it.chain(other)`: `other` is anything iterable (a list, a range, a
+    /// type of the program that implements `Iter`), so `(0..3).zip(5..8)` works.
+    pub(crate) fn check_iter_pair(
+        &mut self,
+        recv: Expr,
+        item: Ty,
+        name: &ast::Ident,
+        args: &[ast::Arg],
+        span: Span,
+    ) -> Expr {
+        let method = name.name.as_str();
+        let [arg] = args else {
+            self.check_args_loosely(args);
+            self.ck.report(Diagnostic::error(
+                format!(
+                    "`{method}` takes one iterator, found {} arguments",
+                    args.len()
+                ),
+                span,
+            ));
+            return self.error_expr(span);
+        };
+        let other = self.check_expr(&arg.value, None);
+        let Some((other, other_item)) = self.iterator_for(other, arg.value.span) else {
+            return self.error_expr(span);
+        };
+        if method == "chain" {
+            if self.infer.unify(&other_item, &item).is_err() {
+                let (want, got) = (self.show(&item), self.show(&other_item));
+                self.ck.report(Diagnostic::error(
+                    format!("`chain` needs an iterator of `{want}`, but this one gives `{got}`"),
+                    arg.value.span,
+                ));
+                return self.error_expr(span);
+            }
+            return self.builtin_call(Builtin::IterChain, vec![recv, other], iter_of(item), span);
+        }
+        let ty = iter_of(Ty::Tuple(vec![item, other_item]));
+        self.builtin_call(Builtin::IterZip, vec![recv, other], ty, span)
+    }
+
     /// `it.enumerate()` on anything iterable: an iterator of `(index, item)`.
     pub(crate) fn check_enumerate(&mut self, recv: Expr, args: &[ast::Arg], span: Span) -> Expr {
         if !args.is_empty() {

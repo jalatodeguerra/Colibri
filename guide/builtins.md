@@ -469,11 +469,11 @@ methods (also on your own type that implements `Iter[T]`):
 | `next()` | the next item, `T?` (from the interface) |
 | `map(f)`, `filter(f)`, `take(n)`, `skip(n)` | **lazy**: a new `Iter` that does its work only as the items are asked for |
 | `take_while(f)`, `skip_while(f)` | lazy: the leading items for which `f` holds, or the rest after them |
-| `zip(other)`, `chain(other)` | lazy: `Iter[(T, U)]` pairs (ends with the shorter side), or this iterator's items and then `other`'s |
+| `zip(other)`, `chain(other)` (`other` is any iterator, list or range) | lazy: `Iter[(T, U)]` pairs (ends with the shorter side), or this iterator's items and then `other`'s |
 | `flat_map(f)` | lazy: `f` gives a `List[U]` for each item, and the items of those lists come one after the other |
 | `enumerate()` | lazy: `Iter[(int, T)]` |
 | `to_list()`, `count()`, `last()` | **eager**: use up the iterator, giving a `List[T]`, the number of items, or the final item (`T?`) |
-| `sum()`, `min()`, `max()`, `join(sep)` | eager: as on a list (`sum` of `int` or `float`, `min` and `max` give `T?` and need ordered items, `join` is for `Iter[str]`); an empty iterator gives `0`, `none`, `none`, `""` |
+| `sum()`, `min()`, `max()`, `join(sep)` | eager: as on a list (`sum` of `int` or `float`, `min` and `max` give `T?` and need ordered items, `join` is for `Iter[str]`); `sum`, `min` and `max` read one item at a time and keep no list; an empty iterator gives `0` (`0.0` for floats), `none`, `none`, `""` |
 | `for_each(f)` | eager: calls `f` on each item |
 | `any(f)`, `all(f)`, `find(f)`, `fold(init, f)` | eager: they stop early where they can (`any` at the first `true`, `all` at the first `false`, `find` at the first match) |
 
@@ -481,7 +481,7 @@ A lazy adapter does nothing when it is made: `it.map(f)` calls `f` only as the n
 so `xs.iter().map(f).take(2)` calls `f` twice, and an iterator over a range of ten million integers
 costs nothing until it is read. An eager method reads what is left, so a second call on the same
 iterator sees an iterator that is already spent. An adapter holds the iterator it was made from and
-reads from it, and nothing else may read from it meanwhile. `take_while` stops reading at the
+reads from it, and nothing else should read from it meanwhile. Once an adapter has seen the end of what it reads, it stays at the end and does not ask again. `take_while` stops reading at the
 first item that fails and stays finished; `skip_while` tests only the leading items; `zip` asks the
 left side first and does not ask the right once the left has ended; `flat_map` keeps the iterator
 over the list `f` gave until it is spent, so it holds that list as a `for` loop does. Ranges have

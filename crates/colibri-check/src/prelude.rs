@@ -96,10 +96,12 @@ class __IterTake[T] {
 class __IterZip[T, U] {
     a: Iter[T]
     b: Iter[U]
+    done: bool
 }
 class __IterSkip[T] {
     src: Iter[T]
     left: int
+    done: bool
 }
 class __IterChain[T] {
     first: Iter[T]
@@ -155,30 +157,49 @@ impl[T] Iter[T] for __IterTake[T] {
 }
 impl[T, U] Iter[(T, U)] for __IterZip[T, U] {
     fn next(self) -> (T, U)? {
+        if self.done {
+            return none
+        }
         match self.a.next() {
             some(x) => {
                 match self.b.next() {
                     some(y) => return some((x, y))
-                    none => return none
+                    none => {
+                        self.done = true
+                        return none
+                    }
                 }
             }
-            none => return none
+            none => {
+                self.done = true
+                return none
+            }
         }
     }
 }
 impl[T] Iter[T] for __IterSkip[T] {
     fn next(self) -> T? {
+        if self.done {
+            return none
+        }
         while self.left > 0 {
             self.left -= 1
             match self.src.next() {
                 some(_) => {}
                 none => {
                     self.left = 0
+                    self.done = true
                     return none
                 }
             }
         }
-        return self.src.next()
+        match self.src.next() {
+            some(x) => return some(x)
+            none => {
+                self.done = true
+                return none
+            }
+        }
     }
 }
 impl[T] Iter[T] for __IterChain[T] {
@@ -528,10 +549,10 @@ fn __iter_take[T](it: Iter[T], n: int) -> Iter[T] {
     return __IterTake { src: it, left: n }
 }
 fn __iter_zip[T, U](it: Iter[T], other: Iter[U]) -> Iter[(T, U)] {
-    return __IterZip { a: it, b: other }
+    return __IterZip { a: it, b: other, done: false }
 }
 fn __iter_skip[T](it: Iter[T], n: int) -> Iter[T] {
-    return __IterSkip { src: it, left: n }
+    return __IterSkip { src: it, left: n, done: false }
 }
 fn __iter_chain[T](it: Iter[T], other: Iter[T]) -> Iter[T] {
     return __IterChain { first: it, second: other, on_first: true }
@@ -557,14 +578,46 @@ fn __iter_last[T](it: Iter[T]) -> T? {
     }
     return out
 }
-fn __iter_sum[T](it: Iter[T]) -> T {
-    return __iter_to_list(it).sum()
+// `zero` is `0` or `0.0`, which the checker adds to the call (zonk): the engine cannot tell
+// the type of an empty sum. The items are added one pair at a time, as `List.sum` adds them
+// (same overflow panic), so no list of all the items is built.
+fn __iter_sum[T](it: Iter[T], zero: T) -> T {
+    let mut acc = zero
+    for x in it {
+        let pair: List[T] = [acc, x]
+        acc = pair.sum()
+    }
+    return acc
 }
 fn __iter_min[T: Ord](it: Iter[T]) -> T? {
-    return __iter_to_list(it).min()
+    let mut best: T? = none
+    for x in it {
+        let cur = best
+        match cur {
+            some(b) => {
+                if compare(x, b) < 0 {
+                    best = some(x)
+                }
+            }
+            none => best = some(x)
+        }
+    }
+    return best
 }
 fn __iter_max[T: Ord](it: Iter[T]) -> T? {
-    return __iter_to_list(it).max()
+    let mut best: T? = none
+    for x in it {
+        let cur = best
+        match cur {
+            some(b) => {
+                if compare(x, b) > 0 {
+                    best = some(x)
+                }
+            }
+            none => best = some(x)
+        }
+    }
+    return best
 }
 fn __iter_join(it: Iter[str], sep: str) -> str {
     return __iter_to_list(it).join(sep)

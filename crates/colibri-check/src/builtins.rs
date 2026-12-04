@@ -244,6 +244,11 @@ const RANGE_METHODS: &[&str] = &[
     "max",
 ];
 
+/// Whether a range has the method itself, not through `r.iter()`.
+pub(crate) fn range_has_own_method(name: &str) -> bool {
+    range_sig(name).is_some()
+}
+
 /// A method of a range: its own, or one of `Iter[int]` (a call on the range acts on `r.iter()`).
 fn range_or_iter_sig(name: &str, fresh: Fresh<'_>) -> Option<Sig> {
     range_sig(name).or_else(|| iter_sig(&Ty::INT, name, fresh).filter(|_| name != "join"))
@@ -895,9 +900,30 @@ impl FnCtx<'_, '_> {
         args: &[ast::Arg],
         span: Span,
     ) -> Result<Expr, Expr> {
+        self.check_builtin_method_as(recv, name, args, span, None)
+    }
+
+    /// [`Self::check_builtin_method`], where `shown` is how a message names the receiver when
+    /// it is not the type of `recv` (a range calling a method of its iterator).
+    fn check_builtin_method_as(
+        &mut self,
+        recv: Expr,
+        name: &ast::Ident,
+        args: &[ast::Arg],
+        span: Span,
+        shown: Option<&str>,
+    ) -> Result<Expr, Expr> {
         let (recv, recv_ty) = self.prepare_receiver(recv, &name.name);
         if name.name == "clone" {
             return Ok(self.check_clone(recv, args, span));
+        }
+        // `it.zip(other)` and `it.chain(other)` take anything iterable.
+        if let Ty::Dyn(ITER, a) = &recv_ty
+            && a.len() == 1
+            && matches!(name.name.as_str(), "zip" | "chain")
+        {
+            let item = a[0].clone();
+            return Ok(self.check_iter_pair(recv, item, name, args, span));
         }
         // A method of `Iter[int]` that a range does not have itself acts on `r.iter()`.
         if matches!(recv_ty, Ty::Range(_))
@@ -907,7 +933,7 @@ impl FnCtx<'_, '_> {
             && name.name != "join"
         {
             let iter = self.builtin_call(Builtin::Iter, vec![recv], iter_of(Ty::INT), span);
-            return self.check_builtin_method(iter, name, args, span);
+            return self.check_builtin_method_as(iter, name, args, span, Some("Range[int]"));
         }
         let mut fresh = || self.infer.fresh(crate::infer::VarKind::General);
         let (sig, candidates) = match &recv_ty {
@@ -1023,11 +1049,20 @@ impl FnCtx<'_, '_> {
                 module: BASE,
             })
             .collect();
-        let full = format!("{}.{}", self.show(&recv_ty), name.name);
+        let full = format!(
+            "{}.{}",
+            shown.map_or_else(|| self.show(&recv_ty), str::to_string),
+            name.name
+        );
         let Some(bound) = self.bind_args(&full, &params, args, span, 1) else {
             return Ok(self.error_expr_typed(span, sig.ret));
         };
-        if !self.check_need(&sig.need, &name.name, name.span, span) {
+        let what = if matches!(recv_ty, Ty::List(_)) {
+            "list"
+        } else {
+            "iterator"
+        };
+        if !self.check_need(&sig.need, &name.name, what, name.span, span) {
             return Ok(self.error_expr_typed(span, sig.ret));
         }
         if matches!(sig.op, Builtin::ChannelSend | Builtin::ChannelTrySend)
@@ -1064,7 +1099,7 @@ impl FnCtx<'_, '_> {
 
     /// The requirements a method makes of its element (or key) type that can only be decided
     /// once the arguments are checked. `false` after reporting.
-    fn check_need(&mut self, need: &Need, method: &str, at: Span, whole: Span) -> bool {
+    fn check_need(&mut self, need: &Need, method: &str, what: &str, at: Span, whole: Span) -> bool {
         match need {
             Need::Nothing | Need::Eq(_) => true,
             Need::Ord(ty) => {
@@ -1098,7 +1133,7 @@ impl FnCtx<'_, '_> {
                 let shown = self.show(&t);
                 self.ck.report(
                     Diagnostic::error(
-                        format!("`sum` needs a list of `int` or `float`, but this is a list of `{shown}`"),
+                        format!("`sum` needs {} of `int` or `float`, but this is {} of `{shown}`", a(what), a(what)),
                         at,
                     )
                     .with_hint("add the elements yourself with `fold`, or map them to `int` or `float` first"),
@@ -1113,7 +1148,7 @@ impl FnCtx<'_, '_> {
                 let shown = self.show(&t);
                 self.ck.report(
                     Diagnostic::error(
-                        format!("`join` needs a list of `str`, but this is a list of `{shown}`"),
+                        format!("`join` needs {} of `str`, but this is {} of `{shown}`", a(what), a(what)),
                         at,
                     )
                     .with_hint("turn the elements into strings first: `xs.map(fn(x) => \"{x}\").join(\", \")`"),
@@ -1210,4 +1245,13 @@ fn changes_receiver(op: Builtin) -> bool {
             | Builtin::BytesBuilderPushStr
             | Builtin::BytesBuilderClear
     )
+}
+
+/// "a list" or "an iterator".
+fn a(what: &str) -> String {
+    if what == "iterator" {
+        "an iterator".to_string()
+    } else {
+        format!("a {what}")
+    }
 }

@@ -1,0 +1,26 @@
+interface Stats {
+    fn sum(self) -> int
+    fn count(self) -> int
+}
+
+impl Stats for Range[int] {
+    fn sum(self) -> int => 42
+    fn count(self) -> int => 7
+}
+
+fn total[T: Stats](x: T) -> int => x.sum() + x.count()
+
+fn main() {
+    let r = 0..3
+    print(r.sum())
+    print(r.count())
+    print(total(r))
+    // what the interface does not have is still the iterator's
+    print(r.max())
+    print(r.len())
+}
+// expect: 42
+// expect: 7
+// expect: 49
+// expect: some(2)
+// expect: 3

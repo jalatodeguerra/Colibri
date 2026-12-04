@@ -1,5 +1,5 @@
 fn main() {
     let xs: List[int] = [1, 2]
-    let t = xs.iter().join(",") // error: `join` needs a list of `str`, but this is a list of `int`
+    let t = xs.iter().join(",") // error: `join` needs an iterator of `str`, but this is an iterator of `int`
     print(t)
 }

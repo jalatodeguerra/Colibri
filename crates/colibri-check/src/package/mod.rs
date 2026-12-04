@@ -174,7 +174,7 @@ impl Loaded {
 /// Names that look like standard library modules but are built into the language, with the help
 /// that says how to use them instead (DESIGN §13.1). Importing one says so instead of a bare
 /// "no module". (`import test` cannot be written at all: `test` is a keyword.)
-pub const LATER_STD_MODULES: &[(&str, &str)] = &[(
+pub const BUILT_IN_NAMESPACES: &[(&str, &str)] = &[(
     "task",
     "`task` is built in: use `task.run(...)` without importing it",
 )];
@@ -234,9 +234,9 @@ mod tests {
     }
 
     #[test]
-    fn later_modules_are_not_also_provided_ones() {
+    fn built_in_namespaces_are_not_also_provided_modules() {
         let provided = ["std.io", "std.fs", "std.path", "std.os", "std.math"];
-        for (name, _) in LATER_STD_MODULES {
+        for (name, _) in BUILT_IN_NAMESPACES {
             assert!(
                 !provided.contains(&format!("std.{name}").as_str()),
                 "{name}"

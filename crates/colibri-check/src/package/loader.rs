@@ -17,7 +17,7 @@ use super::manifest::{
 use super::sync::{in_dir, inside, package_dir};
 use super::toml;
 use super::{
-    Dropped, DroppedKind, ImportTarget, LATER_STD_MODULES, LIB_FILE, Loaded, MAIN_FILE,
+    BUILT_IN_NAMESPACES, Dropped, DroppedKind, ImportTarget, LIB_FILE, Loaded, MAIN_FILE,
     MISSING_STD_HINTS, ModuleMeta, PackageNode, RustBinding, SOURCE_EXT, WEB_OS,
     WEB_UNAVAILABLE_STD, std_module,
 };
@@ -832,14 +832,21 @@ impl<'a> Loader<'a> {
                     continue;
                 }
             }
+            if BUILT_IN_NAMESPACES.iter().any(|(n, _)| *n == r.name) {
+                self.diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "the Rust dependency `{}` has the name of a built-in of the language",
+                            r.name
+                        ),
+                        r.span,
+                    )
+                    .with_hint("the key is the module name `import` uses: choose another"),
+                );
+                continue;
+            }
             let std_name = std_module(&[r.name.as_str()], self.host_modules)
-                .or_else(|| self.std_source_name(&[r.name.as_str()]))
-                .or_else(|| {
-                    LATER_STD_MODULES
-                        .iter()
-                        .find(|(n, _)| *n == r.name)
-                        .map(|_| format!("{}{}", crate::host::STD_PREFIX, r.name))
-                });
+                .or_else(|| self.std_source_name(&[r.name.as_str()]));
             if let Some(std_name) = std_name {
                 self.diags.push(
                     Diagnostic::error(
@@ -1532,7 +1539,7 @@ impl<'a> Loader<'a> {
             return;
         }
         if let Some(name) = std_name
-            && let Some((_, hint)) = LATER_STD_MODULES.iter().find(|(n, _)| *n == name)
+            && let Some((_, hint)) = BUILT_IN_NAMESPACES.iter().find(|(n, _)| *n == name)
         {
             let message = match names {
                 ["std", _] => format!("the standard library has no module `{name}`"),
