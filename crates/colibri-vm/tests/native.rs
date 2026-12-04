@@ -63,6 +63,16 @@ fn a_loop_and_a_recursion_run_natively_with_the_interpreters_result() {
     assert!(entries > 0, "fib was never entered natively");
 }
 
+/// A recursion runs inside native code: one entry from the interpreter, no exit. (Registers a call
+/// does not read once held stale tags that failed every callee's entry check, so each call went
+/// back to the interpreter and ran there.)
+#[test]
+fn a_recursion_stays_in_native_code_from_one_entry() {
+    let (o, entries) = compare(FIB, None, 10_000);
+    assert_eq!(o.stdout, "144\n");
+    assert_eq!(entries, 1, "every call left native code");
+}
+
 /// The budget runs out at the same instruction, with the same steps used, wherever it is cut:
 /// before a loop's back edge, inside a callee, at a call. Every budget around the total.
 #[test]

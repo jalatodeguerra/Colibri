@@ -484,9 +484,14 @@ impl Machine {
             }
         }
         let handle = Rc::clone(self.native.jit.as_ref()?);
+        let arities: Vec<u16> = self
+            .fns
+            .iter()
+            .map(|s| u16::try_from(s.body.param_count).unwrap_or(u16::MAX))
+            .collect();
         let result = colibri_core::mem::unaccounted(|| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                lower::compile(chunk, &handle, &entries)
+                lower::compile(chunk, &handle, &entries, &arities)
             }))
         });
         match result {

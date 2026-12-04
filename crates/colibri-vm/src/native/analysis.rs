@@ -134,6 +134,8 @@ pub(crate) struct Ud {
     pub uses_from: Option<Reg>,
     /// Writes every register from here up.
     pub defs_from: Option<Reg>,
+    /// Further registers read (a call's arguments, once the callee's arity is known).
+    pub uses_extra: Vec<Reg>,
 }
 
 impl Ud {
@@ -143,6 +145,7 @@ impl Ud {
             defs: [None; 2],
             uses_from: None,
             defs_from: None,
+            uses_extra: Vec::new(),
         };
         for (i, &r) in uses.iter().enumerate() {
             u.uses[i] = Some(r);
@@ -297,7 +300,9 @@ pub(crate) struct Analysis<'a> {
 pub(crate) struct Declined(pub &'static str);
 
 impl<'a> Analysis<'a> {
-    pub(crate) fn new(chunk: &'a Chunk) -> Analysis<'a> {
+    /// `arities[f]` is the parameter count of function `f`: a `Call` reads only that many registers
+    /// from its base (the registers above hold whatever an earlier call left there).
+    pub(crate) fn new(chunk: &'a Chunk, arities: &[u16]) -> Analysis<'a> {
         let ops: Vec<Op> = chunk.real_code().iter().map(std::cell::Cell::get).collect();
         let nregs = usize::from(chunk.nregs);
         let mut a = Analysis {
@@ -307,12 +312,12 @@ impl<'a> Analysis<'a> {
             ops,
             nregs,
         };
-        a.liveness();
+        a.liveness(arities);
         a
     }
 
     /// Backward liveness over every instruction.
-    fn liveness(&mut self) {
+    fn liveness(&mut self, arities: &[u16]) {
         let n = self.ops.len();
         let all = Bits::all(self.nregs);
         let mut live: Vec<Bits> = vec![Bits::new(); n + 1];
@@ -339,7 +344,18 @@ impl<'a> Analysis<'a> {
         while changed {
             changed = false;
             for pc in (0..n).rev() {
-                let new = match ud(&self.ops[pc]) {
+                let mut ud_pc = ud(&self.ops[pc]);
+                if let (Some(u), Op::Call { base, site, .. }) = (ud_pc.as_mut(), self.ops[pc])
+                    && let Some(Site::Call(f)) = self.chunk.sites.get(usize::from(site))
+                    && let Some(&n) = arities.get(f.0 as usize)
+                {
+                    u.uses_from = None;
+                    for r in usize::from(base)..(usize::from(base) + usize::from(n)).min(self.nregs)
+                    {
+                        u.uses_extra.push(r as Reg);
+                    }
+                }
+                let new = match ud_pc {
                     None => all.clone(),
                     Some(u) => {
                         let mut out = Bits::new();
@@ -361,6 +377,9 @@ impl<'a> Analysis<'a> {
                             for r in usize::from(from)..self.nregs {
                                 out.set(r as Reg);
                             }
+                        }
+                        for r in &u.uses_extra {
+                            out.set(*r);
                         }
                         out
                     }

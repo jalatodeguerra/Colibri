@@ -94,8 +94,9 @@ pub(crate) fn compile(
     chunk: &Rc<Chunk>,
     jit: &Rc<JitHandle>,
     entries: &[(u32, Vec<Option<Kind>>)],
+    arities: &[u16],
 ) -> Result<NativeCode, Declined> {
-    let mut an = Analysis::new(chunk);
+    let mut an = Analysis::new(chunk, arities);
     // The entries worth having, with their states.
     let mut states = Vec::new();
     let mut descs: Vec<Box<EntryDesc>> = Vec::new();
