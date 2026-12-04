@@ -52,18 +52,41 @@ impl Machine {
         }
     }
 
-    /// The error for a frame that the dispatch loop may not run: its chunk was not verified (the
-    /// shim of a host call) or its pc is not an instruction. Never happens for frames the machine
-    /// makes; it is what keeps the unchecked fetch from running anything else.
+    /// The error of a call whose callee may not be run (see `Running::set_trusted`): the call
+    /// fails like any panic at the call, and unwinds the usual way.
     #[cold]
     #[inline(never)]
-    fn bad_entry(&mut self, fiber: &mut VmFiber) -> Ctl {
-        let span = Self::position(fiber).unwrap_or(colibri_syntax::Span::new(
-            colibri_syntax::FileId(0),
-            0,
-            0,
-        ));
+    pub(crate) fn unrunnable(&mut self, fiber: &mut VmFiber, caller: &Chunk, pc: usize) -> Ctl {
+        let span = caller.spans[pc - 1];
         self.internal(fiber, span, "a frame that cannot be run")
+    }
+
+    /// The top frame as the dispatch loop may run it, when it cannot run the frame it has: its
+    /// chunk was not verified (the shim of a host call) or its pc is not an instruction. That
+    /// never happens to frames the machine makes; this is what keeps the unchecked fetch from
+    /// running anything else. The failure is an internal error that takes the usual way out: it
+    /// unwinds (`catch`) frame by frame, so every pad runs and every frame is popped, until a
+    /// frame can run (a landing pad) or the entry frame is gone (`Err`).
+    #[cold]
+    #[inline(never)]
+    fn runnable_top(
+        &mut self,
+        fiber: &mut VmFiber,
+    ) -> Result<(unchecked::Running, usize, usize), Ctl> {
+        loop {
+            let top = fiber.frames.last().expect("exec needs a frame");
+            let (base, pc) = (top.base as usize, top.pc as usize);
+            if let Some(running) = unchecked::Running::new(Rc::clone(&top.chunk), pc) {
+                return Ok((running, base, pc));
+            }
+            let span = Self::position(fiber).unwrap_or(colibri_syntax::Span::new(
+                colibri_syntax::FileId(0),
+                0,
+                0,
+            ));
+            let ctl = self.internal(fiber, span, "a frame that cannot be run");
+            self.catch(fiber, ctl, false)?;
+        }
     }
 
     /// Debug check of the Unit invariant when a frame pops: no register of its window holds a
@@ -88,12 +111,15 @@ impl Machine {
     /// so landing pads and suspension have one place to hook into.
     pub(crate) fn exec(&mut self, fiber: &mut VmFiber) -> Result<Exit, Ctl> {
         let top = fiber.frames.last().expect("exec needs a frame");
-        let mut base = top.base as usize;
-        let mut pc = top.pc as usize;
-        let Some(running) = unchecked::Running::new(Rc::clone(&top.chunk), pc) else {
-            return Err(self.bad_entry(fiber));
+        let (mut base, mut pc) = (top.base as usize, top.pc as usize);
+        let mut chunk = match unchecked::Running::new(Rc::clone(&top.chunk), pc) {
+            Some(running) => running,
+            None => {
+                let (running, b, p) = self.runnable_top(fiber)?;
+                (base, pc) = (b, p);
+                running
+            }
         };
-        let mut chunk = running;
 
         // The registers of the running frame, read and written without a bounds check. SAFETY
         // (for every `rd!` and `wr!`, which only the arms of the instructions that
@@ -345,8 +371,10 @@ impl Machine {
         macro_rules! reload {
             () => {{
                 let frame = fiber.frames.last().expect("a frame");
-                if !chunk.set(Rc::clone(&frame.chunk), frame.pc as usize) {
-                    return Err(self.bad_entry(fiber));
+                // SAFETY: see `Running::set_trusted`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    chunk.set_trusted(Rc::clone(&frame.chunk), frame.pc as usize);
                 }
                 base = frame.base as usize;
                 pc = frame.pc as usize;
@@ -812,7 +840,9 @@ impl Machine {
                 | Op::FieldAddMulF { .. }
                 | Op::FieldSubMulF { .. } => {
                     let n = tri!(self.op_fused_field(fiber, base, op, &chunk, pc));
-                    // A fused instruction skips 0 or 2 (`op_fused_field`).
+                    // A fused instruction skips 0, 1 or 2 (`op_fused_field`). The clamp is what
+                    // the padding's proof needs in release; a larger skip would be a bug.
+                    debug_assert!(n <= MAX_SKIP, "a fused instruction skips {n}");
                     pc += n.min(MAX_SKIP);
                 }
                 Op::FieldAddF { idx, l, b } => field_f!(op, idx, l, b, +=),
@@ -1646,6 +1676,10 @@ impl Machine {
             steps += n;
             start = 1;
         }
+        // The one check of a frame's chunk and pc that calls make (`Running::set_trusted`).
+        if start >= callee.verified_len {
+            return Err(self.unrunnable(fiber, caller, pc));
+        }
         self.core.budget.left -= i64::from(steps);
         if self.core.budget.left < 0 || fiber.visible_depth() >= self.max_depth {
             return self.push_call_slow(fiber, callee, new_base, ret, start, caller, pc, captures);
@@ -1747,6 +1781,9 @@ impl Machine {
         // calls is checked by `push_call` and `enter_with`. This only bounds the hidden frames.
         if fiber.frames.len() >= 2 * self.max_depth + 64 {
             return Err(self.internal(fiber, span, "the prelude's frames outgrew the call limit"));
+        }
+        if callee.verified_len == 0 {
+            return Err(self.unrunnable(fiber, chunk, pc));
         }
         fiber.hidden += usize::from(callee.hidden);
         let need = at + callee.nregs as usize;

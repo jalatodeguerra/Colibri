@@ -300,7 +300,7 @@ pub enum Op {
     },
     /// A back edge: `steps` budget steps, then a jump. `steps` is one for the edge plus the count of
     /// the `Step` that opens the target, which the jump then skips (`off` already lands after it;
-    /// [`Chunk::resolve_back_edges`] fills both in once the code is complete). `0` means "not
+    /// `resolve_back_edges` (in the compiler) fills both in once the code is complete). `0` means "not
     /// resolved": the loop looks at the target when it runs.
     Loop {
         off: i32,
@@ -1364,19 +1364,6 @@ pub const MAX_SKIP: usize = 2;
 /// that its furthest skip is still inside the code.
 pub const PAD: usize = MAX_SKIP + 1;
 
-/// Proof that [`Chunk::verify_control`] accepted the code: only that function makes one, and the
-/// dispatch loop's unchecked fetch only runs a chunk that has one. It holds the length of the
-/// code.
-#[derive(Debug, Clone, Copy)]
-pub struct Verified(usize);
-
-impl Verified {
-    /// The length of the verified code.
-    pub(crate) fn len(self) -> usize {
-        self.0
-    }
-}
-
 /// The compiled form of one body.
 #[derive(Debug)]
 pub struct Chunk {
@@ -1408,10 +1395,11 @@ pub struct Chunk {
     /// The typed form of the body when it is a leaf (see `crate::leaf`), built once with the
     /// chunk.
     pub(crate) leaf: Option<crate::leaf::Leaf>,
-    /// Set by [`Chunk::verify_control`], the last thing the compiler does: the code is padded and
-    /// every jump, landing pad and statement is inside it. `None` for a chunk that never runs
-    /// (the shim of a host call).
-    pub verified: Option<Verified>,
+    /// The length of `code` when [`Chunk::verify_control`] last accepted it, `0` when it has not (a
+    /// chunk that never runs, like the shim of a host call, or code that failed). Only that
+    /// function sets it, and it clears it first. The dispatch loop's unchecked fetch only runs a
+    /// chunk with a non-zero value, from a pc below it.
+    pub(crate) verified_len: u32,
 }
 
 /// What debug mode keeps in a chunk.
@@ -1669,8 +1657,8 @@ impl Chunk {
         &self.code[..self.code.len() - pad]
     }
 
-    /// Whether the dispatch loop may run this code with an unchecked fetch, and if so the proof
-    /// of it ([`Verified`]). The compiler runs it last, after every pass that changes the code.
+    /// Whether the dispatch loop may run this code with an unchecked fetch; if so `verified_len`
+    /// says so. The compiler runs it last, after every pass that changes the code.
     /// What it establishes, with [`Op::Trap`] padding and the `skip!`s of `exec` (at most
     /// [`MAX_SKIP`] each):
     ///
@@ -1678,11 +1666,14 @@ impl Chunk {
     /// 2. every jump (see [`Op::jump_offset`]) lands in `0..=real`, where `real` is the
     ///    number of real instructions (the first trap included: it only raises an error);
     /// 3. every landing pad is a real instruction, every unwind range lies in the real code, and
-    ///    so does every statement of the debugger's table and every patch;
-    /// 4. a patch (the debugger's `Breakpoint`) stands in for an instruction that does not jump.
+    ///    so does every statement of the debugger's table.
     ///
-    /// The frame's `pc` itself is checked when a chunk is entered (`Running::new`).
+    /// Not checked here: patches. The debugger puts a `Breakpoint` in only after the chunk is
+    /// compiled, and `Chunk::add_breakpoint` refuses (in release too) anything but a `Step` or
+    /// a `Mark`, neither of which jumps or skips. The frame's `pc` itself is checked when a
+    /// chunk is entered (`Running::new`).
     pub(crate) fn verify_control(&mut self) -> Result<(), String> {
+        self.verified_len = 0;
         let name = &self.body.name;
         let len = self.code.len();
         if len <= PAD
@@ -1711,17 +1702,13 @@ impl Chunk {
                 ));
             }
         }
-        if let Some(info) = &self.debug {
-            if info.stmts.iter().any(|(pc, _)| *pc as usize >= real) {
-                return Err(format!("`{name}` has a statement outside its code"));
-            }
-            for patch in info.patches.borrow().iter() {
-                if patch.pc as usize >= real || patch.original.jump_offset().is_some() {
-                    return Err(format!("`{name}` has a bad patch at {}", patch.pc));
-                }
-            }
+        if let Some(info) = &self.debug
+            && info.stmts.iter().any(|(pc, _)| *pc as usize >= real)
+        {
+            return Err(format!("`{name}` has a statement outside its code"));
         }
-        self.verified = Some(Verified(len));
+        self.verified_len = u32::try_from(len)
+            .map_err(|_| format!("`{}` has too many instructions", self.body.name))?;
         Ok(())
     }
 

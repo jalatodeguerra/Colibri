@@ -564,7 +564,7 @@ impl<'a> FnCompiler<'a> {
                 })
             }),
             leaf: None,
-            verified: None,
+            verified_len: 0,
         };
         let mut chunk = chunk;
         // A debugger stops in every function, so there is no native loop for a closure.
@@ -1566,10 +1566,10 @@ fn fuse_field_ops(code: &[std::cell::Cell<Op>], nlocals: usize) {
 /// are fixed once the code is complete, so they are computed once here. The edge is left
 /// unresolved (`steps` 0: the loop looks, as before) when the sum does not fit the operand.
 ///
-/// This is only sound while nothing exchanges the target `Step` afterwards. The debugger
-/// does (a `Step` becomes a `Breakpoint`), but a chunk compiled for a debugger has no fused
-/// back edges (`Chunk::debug` is set exactly when `fuse` is off, and `back_edge` then emits a
-/// `Step` and a plain `Jmp`), so none of these ops is ever in such a chunk.
+/// This is only sound while nothing exchanges the target `Step` afterwards. The debugger does
+/// (a `Step` becomes a `Breakpoint`), but only in chunks compiled for it, and the caller does
+/// not run this pass for those (`env.debug` is set): `back_edge` emits a `Step` and a plain
+/// `Jmp` there, and the one `Loop` they keep (`wait_until`) targets no `Step`.
 fn resolve_back_edges(code: &mut [Op]) {
     for pc in 0..code.len() {
         let off = match code[pc] {

@@ -42,29 +42,40 @@ pub(crate) struct Running {
 impl Running {
     /// Runs `chunk` from `pc`, or `None` when it may not be run from there: the chunk has not
     /// passed `Chunk::verify_control` (a host call's shim, which has no code), or `pc` is not an
-    /// instruction of it. This is the only way to get a `Running`, so the unchecked fetch below
+    /// instruction of it. (`verified_len` is the length of the code that was verified; the field
+    /// is private to the crate and `verify_control` clears it before it looks.) This is the only way to get a `Running`, so the unchecked fetch below
     /// only ever sees verified code, entered at an instruction.
     #[inline(always)]
     pub(crate) fn new(chunk: Rc<Chunk>, pc: usize) -> Option<Running> {
-        match chunk.verified {
-            Some(v) if pc < v.len() => {}
-            _ => return None,
+        // One load and one compare; 0 (never verified) fails for every pc.
+        if pc >= chunk.verified_len as usize {
+            return None;
         }
+        debug_assert_eq!(chunk.verified_len as usize, chunk.code.len());
         let ops = std::ptr::from_ref::<[Cell<Op>]>(&chunk.code[..]);
         Some(Running { chunk, ops })
     }
 
-    /// [`Running::new`] for the chunk the loop runs from now on; `false` (and nothing changed)
-    /// when it may not be run from `pc`.
+    /// [`Running::new`] for the frame the loop returns to or continues in, without the check of
+    /// `pc`: one load and compare less on every return and after every call.
+    ///
+    /// # Safety
+    /// `chunk` has passed `Chunk::verify_control` and the frame's `pc` is an instruction of it.
+    /// `exec` establishes that where a frame gets its chunk and its pc, not where it comes back
+    /// to it: a frame is pushed only by `push_call_with` and `op_call_hidden`, which refuse a chunk
+    /// without the proof or a start that is not an instruction; the entry frame is checked by
+    /// `Running::new` when `exec` starts (and again at every resume of a coroutine, which starts
+    /// `exec` anew); a landing pad is a pc that `verify_control` checked, in the chunk of the
+    /// frame; and a frame's saved pc is the pc of an instruction of its own chunk that `exec`
+    /// wrote when it left.
     #[inline(always)]
-    pub(crate) fn set(&mut self, chunk: Rc<Chunk>, pc: usize) -> bool {
-        match Running::new(chunk, pc) {
-            Some(r) => {
-                *self = r;
-                true
-            }
-            None => false,
-        }
+    pub(crate) unsafe fn set_trusted(&mut self, chunk: Rc<Chunk>, pc: usize) {
+        debug_assert!(
+            pc < chunk.verified_len as usize,
+            "a frame that cannot be run"
+        );
+        let ops = std::ptr::from_ref::<[Cell<Op>]>(&chunk.code[..]);
+        *self = Running { chunk, ops };
     }
 
     /// The instruction at `pc`, without a bounds check.
@@ -74,8 +85,8 @@ impl Running {
     /// dispatch loop keeps it by construction: `Chunk::verify_control` proved that the code ends
     /// in `PAD` traps (which never advance), that every jump lands in `0..=real`, and every
     /// skip of `exec` (`skip!`) is at most `MAX_SKIP`, so the instruction after a real one, and
-    /// any skip from it, is still inside the code; `reload!` checks the pc of a frame again
-    /// through `new`/`set`.
+    /// any skip from it, is still inside the code; a frame's entry is checked by `new`, or
+    /// guaranteed as `set_trusted` says.
     #[inline(always)]
     pub(crate) unsafe fn fetch(&self, pc: usize) -> Op {
         debug_assert!(pc < self.chunk.code.len(), "fetch past the end of the code");

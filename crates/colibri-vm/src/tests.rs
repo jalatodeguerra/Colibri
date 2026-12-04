@@ -962,7 +962,7 @@ const LOOPY: &str =
 #[test]
 fn a_compiled_chunk_is_verified_and_padded() {
     let chunk = main_chunk(LOOPY);
-    assert!(chunk.verified.is_some());
+    assert!(chunk.verified_len as usize == chunk.code.len());
     let tail = &chunk.code[chunk.code.len() - crate::bytecode::PAD..];
     assert!(tail.iter().all(|c| matches!(c.get(), Op::Trap)));
     assert_eq!(
@@ -1023,7 +1023,11 @@ fn verify_control_rejects_every_bad_shape() {
         .iter()
         .map(|c| std::cell::Cell::new(c.get()))
         .collect();
+    let old = chunk.code.len() + PAD;
     assert!(chunk.verify_control().is_err(), "no padding");
+    // A failed verification takes the proof away: the old length is not a licence any more.
+    assert_eq!(chunk.verified_len, 0);
+    assert!(crate::unchecked::Running::new(Rc::new(chunk), old - 1).is_none());
     // Landing pads: the pad, and the range, must be inside the real code.
     for entry in [
         UnwindEntry {
@@ -1072,10 +1076,105 @@ fn a_chunk_runs_only_if_it_is_verified_and_the_pc_is_an_instruction() {
     let mut shim = main_chunk(LOOPY);
     shim.code = Box::new([]);
     shim.spans = Box::new([]);
-    shim.verified = None;
+    shim.verified_len = 0;
     assert!(Running::new(Rc::new(shim), 0).is_none());
     // Code that was never verified, whatever it holds.
     let mut raw = main_chunk(LOOPY);
-    raw.verified = None;
+    raw.verified_len = 0;
     assert!(Running::new(Rc::new(raw), 0).is_none());
+}
+
+#[test]
+fn verify_control_rejects_a_statement_outside_the_code() {
+    use crate::bytecode::{DebugInfo, PAD};
+    let mut chunk = main_chunk(LOOPY);
+    let real = (chunk.code.len() - PAD) as u32;
+    let span = chunk.spans[0];
+    let with = |pc: u32| {
+        Some(Box::new(DebugInfo {
+            stmts: Box::new([(pc, span)]),
+            scopes: Box::new([]),
+            patches: Default::default(),
+        }))
+    };
+    chunk.debug = with(real - 1);
+    assert!(chunk.verify_control().is_ok());
+    chunk.debug = with(real);
+    assert!(chunk.verify_control().is_err());
+    assert_eq!(chunk.verified_len, 0);
+}
+
+const CALLER: &str = "class Res { n: int }\nimpl Drop for Res {\n    fn drop(self) {\n        print(\"drop\")\n    }\n}\nfn f() -> int => 1\nfn main() {\n    let r = Res { n: 1 }\n    print(f() + r.n)\n}\n";
+
+/// Runs `main` of `src` with the compiled chunk of `f` edited by `edit` and put in the place of the
+/// code the machine would compile for it.
+fn call_with_chunk(
+    src: &str,
+    entry: &str,
+    edit: impl FnOnce(&mut crate::bytecode::Chunk),
+) -> (
+    Result<Value, Box<colibri_core::ctl::PanicInfo>>,
+    VmFiber,
+    String,
+) {
+    let (mut m, program, out) = load(src);
+    let f = fn_id(&program, "f");
+    let mut chunk =
+        crate::compile::compile_body(&m.fns[f.0 as usize].body, Some(f), &m.env).expect("compiles");
+    edit(&mut chunk);
+    assert!(m.fns[f.0 as usize].chunk.set(Rc::new(chunk)).is_ok());
+    let mut fiber = VmFiber::new();
+    // `main` calls `f`, so the failure has a frame with a landing pad to unwind through.
+    let result = m.call(&mut fiber, fn_id(&program, entry), Vec::new());
+    (
+        result,
+        fiber,
+        String::from_utf8(out.0.borrow().clone()).expect("utf8"),
+    )
+}
+
+#[test]
+fn code_that_falls_off_its_end_is_an_internal_error_and_the_frames_are_popped() {
+    use crate::bytecode::PAD;
+    let (result, fiber, text) = call_with_chunk(CALLER, "main", |c| {
+        // The last real instruction no longer returns: execution runs into the padding.
+        let last = c.code.len() - PAD - 1;
+        c.code[last].set(Op::LoadUnit { d: 0 });
+    });
+    let err = result.expect_err("the trap raises an error");
+    assert!(
+        err.message.contains("the code ran past its end"),
+        "{}",
+        err.message
+    );
+    assert!(fiber.frames.is_empty(), "the frames were popped");
+    assert_eq!(text, "drop\n", "main's pad ran: its local was released");
+}
+
+#[test]
+fn a_frame_that_may_not_be_run_is_an_internal_error_and_the_frames_are_popped() {
+    let (result, fiber, text) = call_with_chunk(CALLER, "main", |c| {
+        // Like the chunk of a host call's shim: no proof that the code may be fetched unchecked.
+        c.verified_len = 0;
+    });
+    let err = result.expect_err("a frame that cannot be run");
+    assert!(
+        err.message.contains("a frame that cannot be run"),
+        "{}",
+        err.message
+    );
+    assert!(fiber.frames.is_empty(), "the frames were popped");
+    assert_eq!(text, "drop\n", "main's pad ran: its local was released");
+}
+
+#[test]
+fn an_entry_frame_that_may_not_be_run_is_an_internal_error() {
+    let (result, fiber, _) = call_with_chunk(CALLER, "f", |c| c.verified_len = 0);
+    let err = result.expect_err("a frame that cannot be run");
+    assert!(
+        err.message.contains("a frame that cannot be run"),
+        "{}",
+        err.message
+    );
+    assert!(fiber.frames.is_empty());
 }
