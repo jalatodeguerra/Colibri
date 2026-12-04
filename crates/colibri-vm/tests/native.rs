@@ -151,3 +151,75 @@ fn main() { print(outer(3)) }
     assert!(o.panic.is_some());
     assert!(entries > 0);
 }
+
+/// A `defer` reads a register that the normal path of the call overwrites afterwards: when the
+/// callee panics, the frame must hold the value from before the call, not a stale slot. (Native
+/// code kept `k` in a variable, and the exit after the call wrote back only what was live at the
+/// next instruction.)
+#[test]
+fn a_defer_after_a_panicking_call_sees_the_value_from_before_the_call() {
+    let src = "fn g(x: int) -> int => 10 / x
+fn f(x: int) -> int {
+    let mut k = 5
+    defer print(\"k={k}\")
+    let r = g(x)
+    k = 7
+    return r + k
+}
+fn main() {
+    print(f(1))
+    print(f(0))
+}
+";
+    let (o, entries) = compare(src, None, 10_000);
+    assert_eq!(o.stdout, "k=7\n17\nk=5\n");
+    assert!(entries > 0);
+    let src = "fn g(x: int) -> int => 10 / x
+fn f(x: int) -> int {
+    let mut k = x + 100
+    defer print(\"k={k}\")
+    let r = g(x)
+    k = 7
+    return r + k
+}
+fn main() {
+    print(f(1))
+    print(f(2))
+    print(f(0))
+}
+";
+    let (o, _) = compare(src, None, 10_000);
+    assert!(o.stdout.ends_with("k=100\n"), "{:?}", o.stdout);
+}
+
+/// The same for a `Drop` hook that panics at the end of a statement, while the frame holds
+/// scalars in variables.
+#[test]
+fn a_drop_hook_panic_leaves_the_frame_with_its_scalars() {
+    let src = "class D { n: int }
+impl Drop for D {
+    fn drop(self) {
+        if self.n > 1 { panic(\"drop {self.n}\") }
+        print(\"dropped {self.n}\")
+    }
+}
+fn mk(n: int) -> int {
+    let d = D { n: n }
+    return n
+}
+fn add(a: int, b: int) -> int {
+    let mut s = 0
+    for i in 0..a { s += b }
+    return s
+}
+fn main() {
+    let mut t = 0
+    for i in 0..4 {
+        t += add(mk(i), 3)
+    }
+    print(t)
+}
+";
+    let (o, _) = compare(src, None, 10_000);
+    assert!(o.panic.is_some());
+}

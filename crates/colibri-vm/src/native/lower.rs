@@ -838,7 +838,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let Some(Site::Call(f)) = self.an.chunk.sites.get(usize::from(site)) else {
                     unreachable!("the analysis checked the site")
                 };
-                self.call(pc, pre, step, d, base, f.0);
+                self.call(pc, pre, d, base, f.0);
             }
             Op::Return { s } | Op::ReturnCopy { s } => {
                 let copy = matches!(op, Op::ReturnCopy { .. });
@@ -941,14 +941,20 @@ impl<'a, 'b> Lower<'a, 'b> {
         let failed = self.b.ins().icmp_imm_s(IntCC::NotEqual, st, 0);
         // The instruction finished and failed: the frame goes on past it.
         let post = step.edges.first().map_or(pre, |e| &e.1);
-        let flush = self.flush_of(post, pc + 1);
+        // Every dirty register is written back, live at `pc + 1` or not: the landing pad of this
+        // instruction may read one that the normal path overwrites before reading it.
+        let flush: Vec<(Reg, Kind)> = (0..self.an.nregs)
+            .filter_map(|r| {
+                let s = post.get(r as Reg);
+                s.kind().filter(|_| s.dirty()).map(|k| (r as Reg, k))
+            })
+            .collect();
         let throw = self.exit_block((pc + 1) as u32, false, flush, THROW);
         self.b.ins().brif(failed, throw, &[], cont, &[]);
         self.b.switch_to_block(cont);
     }
 
-    fn call(&mut self, pc: usize, pre: &State, step: &Step, d: Reg, base: Reg, f: u32) {
-        let post = step.edges[0].1.clone();
+    fn call(&mut self, pc: usize, pre: &State, d: Reg, base: Reg, f: u32) {
         // What the callee reads: the dirty registers from `base` up.
         let mut flush = Vec::new();
         for r in usize::from(base)..self.an.nregs {
@@ -1003,7 +1009,14 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.switch_to_block(more);
         // The callee left its frame for the interpreter, or threw: this frame goes on after the
         // call, and does not write back what is at or above the callee's window.
-        let after = self.flush_of(&post, pc + 1);
+        // Every dirty register below the window, from the state before the call: the landing pad of
+        // the call may read one that the normal path redefines before reading it (a `defer`).
+        let after: Vec<(Reg, Kind)> = (0..usize::from(base).min(self.an.nregs))
+            .filter_map(|r| {
+                let s = pre.get(r as Reg);
+                s.kind().filter(|_| s.dirty()).map(|k| (r as Reg, k))
+            })
+            .collect();
         let exited = self.exit_block((pc + 1) as u32, false, after.clone(), EXIT);
         let threw = self.exit_block((pc + 1) as u32, false, after, THROW);
         let is_exit = self
