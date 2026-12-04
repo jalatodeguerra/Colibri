@@ -54,24 +54,34 @@ const INT_RUN_BITS: u32 = 24;
 /// The table hash of an `int` key: `i + mix(i >> 24, seed)`. Counting up (or down) through keys
 /// then walks the index and the entry vector in order instead of touching a random cache line
 /// and page per key, which is what a full avalanche of every key costs once the table is larger
-/// than the cache (3 million keys: a 32 MiB index and 170 MiB of entries), and consecutive keys
-/// never collide: `(i + offset) & mask` is a bijection on a run of consecutive keys.
+/// than the cache (3 million keys: a 32 MiB index and 170 MiB of entries). Consecutive keys
+/// inside one block of 2^24 never collide: `(i + offset) & mask` is a bijection on them. A
+/// range that crosses 0 or a multiple of 2^24 is two blocks, which collide like random keys.
 ///
-/// Why that is still safe against chosen keys, which is what the seed is for:
+/// What this gives up against chosen keys (the reason for the seed), measured by the tests
+/// below:
 ///
-/// - The offset is a seeded full-avalanche mix of the bits from 2^24 up, so an attacker who
-///   does not know the seed cannot tell which keys collide, and any family of keys that differs
-///   in bits 24 and up (multiples of 2^24, 2^30, 2^40, ... or of a table size above 2^24) gets
-///   independent random hashes, as with any seeded hash.
-/// - Below 2^24 the offset is one constant, so keys spaced by a power of two (multiples of the
-///   table size) do start on one slot. [`Probe`] leaves linear probing after a few steps for a
-///   walk that feeds the whole hash into the slot (CPython's), so keys that differ in a higher
-///   bit part ways within about log2(hash range / table size) / 5 steps; the family is
-///   bounded by 2^24 / spacing keys, and the keys above it are hashed at random. The tests
-///   below count the probes of these families.
-/// - A stride that is a small power of two (multiples of 16) fills a lattice of the index
-///   and so probes a few neighbors more than random keys do; those are adjacent slots on
-///   the same cache lines.
+/// - Keys that differ in bit 24 or above get independent seeded random offsets, so families
+///   spaced by 2^24 or more (or by a table size above that) behave as with a fully mixed hash,
+///   and an attacker without the seed cannot make keys of different blocks collide in full
+///   (unlike CPython, whose int hash is the key). No growth worse than linear in the number of
+///   keys is reachable without the seed.
+/// - Inside one block the attacker knows the layout up to the (secret) offset: the start slot
+///   moves with the offset, but which keys share a start slot, and, up to carries, which keep
+///   sharing the slots of the walk, does not depend on it. Keys spaced by 2^k (multiples of
+///   the table size) therefore do collide, and cost about 5 to 15 times the probes per insert
+///   that random keys do (an average of up to 12 against 2.3, a longest probe of up to 72
+///   against 41, in the tests). That is a bounded constant factor: such a class holds at most
+///   2^(24-k) keys, the walk ([`Probe`]) feeds every bit of the hash into the slot after a
+///   few steps and so parts them, and a table can hold only so many blocks.
+/// - This is better than CPython (which offers no seed) and weaker than the full avalanche
+///   this replaced, which had no such family at all.
+/// - A stride that is a small power of two (multiples of 16, 1024, 4096) fills a lattice of
+///   the index and probes a few neighbors more than random keys do; the first probes are
+///   adjacent slots on one cache line. At about 1M keys that costs 10 to 25 percent over the
+///   old hash for strides of 1024 and 4096. Xoring bits 12 to 23 into the low 12 bits removes
+///   that, but costs the sequential case 10 percent and strides of 3 and 16 more (measured),
+///   so it is not done.
 ///
 /// Only the table uses this hash: `x.hash()` is unchanged.
 #[inline]
@@ -316,7 +326,9 @@ fn feed(v: &Value, h: &mut KeyHasher, depth: u32, host: &mut dyn FnMut(&Value) -
 /// first, and it is what keeps string keys, whose hashes are random, cheap), then CPython's
 /// walk `i = 5 * i + 1 + (perturb >>= 5)`, in which every bit of the hash ends up deciding the
 /// slot, so keys whose hashes agree in the low bits (and so start on one slot) part ways
-/// within a few steps.
+/// within a few steps. (On wasm32 `perturb as usize` drops the high bits of the hash. That
+/// only changes which bits decide the slot: `perturb` still shifts down to 0, after which the
+/// walk is `5 * i + 1`, which visits every slot, so a probe still ends.)
 struct Probe {
     i: usize,
     mask: usize,
@@ -793,42 +805,79 @@ mod tests {
         assert_eq!(m.get(&int(-1)), None);
     }
 
-    /// Inserts `keys` and returns (total, longest) probe length of the inserts.
-    fn insert_probes(keys: impl Iterator<Item = i64>) -> (usize, usize, usize) {
+    /// Fixed seeds for the probe-count tests (the process seed is random, which would make the
+    /// counts differ from run to run): well spread 64-bit values from splitmix64.
+    fn test_seeds() -> Vec<u64> {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        (0..SEEDS)
+            .map(|_| {
+                x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = x;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            })
+            .collect()
+    }
+
+    const SEEDS: usize = 64;
+
+    /// Inserts `keys` under the table hash of `seed` and returns `(total, worst, count)`: the
+    /// sum and the maximum of the probe lengths of the inserts, and how many keys went in.
+    fn insert_probes(keys: impl Iterator<Item = i64>, seed: u64) -> (usize, usize, usize) {
         let mut m = OrderedMap::new();
         let (mut total, mut worst, mut n) = (0, 0, 0);
         for k in keys {
-            let len = m.probe_len(table_hash(&int(k)));
+            let hash = int_table_hash(k, seed);
+            let len = m.probe_len(hash);
             total += len;
             worst = worst.max(len);
             n += 1;
-            m.insert(int(k), int(k));
+            m.insert_hashed(hash, int(k), int(k));
         }
         assert_eq!(m.len(), n);
         (total, worst, n)
     }
 
+    /// The largest `(total, worst)` of [`insert_probes`] over every test seed.
+    fn worst_over_seeds(keys: impl Fn() -> Box<dyn Iterator<Item = i64>>) -> (usize, usize) {
+        let mut out = (0, 0);
+        for seed in test_seeds() {
+            let (total, worst, _) = insert_probes(keys(), seed);
+            out = (out.0.max(total), out.1.max(worst));
+        }
+        out
+    }
+
     #[test]
     fn counting_up_through_int_keys_never_collides() {
-        for (start, step) in [(0i64, 1i64), (-500_000, 1), (1 << 40, 1), (3_000_000, -1)] {
-            let (total, worst, n) = insert_probes((0..400_000).map(|j| start + step * j));
-            // Every key lands on its own slot, so each insert looks at exactly one.
-            assert_eq!((total, worst), (n, 1), "start {start} step {step}");
+        // Each range lies inside one block of 2^24 keys, where the hash is the key plus one
+        // offset: every key gets its own slot whatever the seed.
+        for seed in test_seeds() {
+            for (start, step) in [(0i64, 1i64), (-500_000, 1), (1 << 40, 1), (3_000_000, -1)] {
+                let (total, worst, n) = insert_probes((0..400_000).map(|j| start + step * j), seed);
+                // Each insert looks at exactly one slot.
+                assert_eq!((total, worst), (n, 1), "start {start} step {step}");
+            }
         }
     }
 
     #[test]
     fn int_keys_spaced_by_a_power_of_two_stay_cheap_to_insert() {
         // Keys that agree in their low bits (multiples of the table size, of 2^20, 2^40, ...)
-        // would all start on one slot of an unmixed hash. Count probes, not time. Spaced by
-        // 2^24 or more they hash at random (a seeded mix of the high bits); spaced by less, they
-        // start on a few slots, and the walk uses the high bits of the hash to part them, so the
-        // longest probe is bounded by a few dozen however many keys there are.
+        // would all start on one slot of an unmixed hash. Count probes, not time, under 64
+        // fixed seeds. Measured over those seeds (20,000 keys, worst case of the 64): spacings of
+        // 2^24 and more cost under 3 probes per insert on average and 41 for the longest;
+        // the families below 2^24 cost up to 11.9 on average and 72 for the longest. The limits
+        // keep about a factor of 1.5 to 2 over that, and sit far below the thousands (or, with
+        // linear probing only, 164 for the longest and a far larger average) that sharing one
+        // start slot costs.
         let n = 20_000;
         for bits in [1, 4, 10, 13, 16, 20, 23, 24, 25, 30, 40] {
-            for sign in [1, -1] {
-                let (total, worst, _) = insert_probes((0..n).map(|j| sign * (j << bits)));
-                let (avg_max, worst_max) = if bits >= 24 { (3, 40) } else { (12, 64) };
+            for sign in [1i64, -1] {
+                let (total, worst) =
+                    worst_over_seeds(|| Box::new((0..n).map(move |j| sign * (j << bits))));
+                let (avg_max, worst_max) = if bits >= 24 { (4, 80) } else { (16, 128) };
                 assert!(
                     total < avg_max * n as usize && worst < worst_max,
                     "{sign} * j << {bits}: total {total} worst {worst}"
@@ -837,9 +886,9 @@ mod tests {
         }
         // Spaced by the size of the index while it fills (the sizes are powers of two).
         for cap in [1 << 12, 1 << 15, 1 << 18, 1 << 21, 1 << 26] {
-            let (total, worst, _) = insert_probes((0..n).map(|j| j * cap + 7));
+            let (total, worst) = worst_over_seeds(|| Box::new((0..n).map(move |j| j * cap + 7)));
             assert!(
-                total < 12 * n as usize && worst < 64,
+                total < 16 * n as usize && worst < 128,
                 "spaced by {cap}: total {total} worst {worst}"
             );
         }
