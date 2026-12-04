@@ -418,7 +418,7 @@ impl Machine {
         #[cfg(feature = "native")]
         macro_rules! native_at {
             ($back:expr) => {{
-                if NATIVE {
+                if NATIVE && self.native_wants(&chunk, pc, $back) {
                     sync!();
                     match self.native_enter(fiber, $back) {
                         crate::native::Enter::Stay => {}

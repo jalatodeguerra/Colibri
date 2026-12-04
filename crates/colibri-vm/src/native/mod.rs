@@ -354,6 +354,13 @@ pub(crate) enum Enter {
     Throw(Ctl),
 }
 
+/// Whether the chunk has a loop (a back edge).
+fn has_loop(chunk: &Chunk) -> bool {
+    let ops: Vec<crate::bytecode::Op> =
+        chunk.real_code().iter().map(std::cell::Cell::get).collect();
+    (0..ops.len()).any(|pc| analysis::landing(&ops, pc, &ops[pc]).is_some())
+}
+
 /// Whether an instruction is one that native code enters at (a function start or a loop head):
 /// only for the counter's sake.
 #[inline]
@@ -374,9 +381,38 @@ impl Machine {
         self.native.stats
     }
 
+    /// Whether the frame the loop stands in (`chunk`, at `pc`) needs `native_enter`. The common case,
+    /// a chunk that is not hot yet (or never will be), costs a few loads and no store of the
+    /// loop's state.
+    #[inline(always)]
+    pub(crate) fn native_wants(&self, chunk: &Chunk, pc: usize, back_edge: bool) -> bool {
+        if chunk.native.phase.get() == Phase::Failed {
+            return false;
+        }
+        if self.native.mode == NativeMode::Off
+            || self.native.off
+            || (!back_edge && pc != start_pc(chunk) as usize)
+        {
+            return false;
+        }
+        if self.native.mode == NativeMode::Auto
+            && chunk.native.hot.get() < THRESHOLD - 1
+            && chunk.native.code.borrow().is_none()
+        {
+            chunk.native.hot.set(chunk.native.hot.get() + 1);
+            return false;
+        }
+        true
+    }
+
     /// Offers the top frame, which stands at a function start or has just taken a loop's back
     /// edge, to native code: counts, compiles when hot, and runs it when it can.
     pub(crate) fn native_enter(&mut self, fiber: &mut VmFiber, back_edge: bool) -> Enter {
+        self.native_enter_slow(fiber, back_edge)
+    }
+
+    #[inline(never)]
+    fn native_enter_slow(&mut self, fiber: &mut VmFiber, back_edge: bool) -> Enter {
         let (chunk, pc) = {
             let top = fiber.frames.last().expect("a frame");
             (Rc::clone(&top.chunk), top.pc)
@@ -429,7 +465,11 @@ impl Machine {
         *n.code.borrow_mut() = Some(Rc::clone(&code));
         match code.entry_at(pc) {
             Some(entry) => self.run_native(fiber, &code, entry),
-            None => Enter::Stay,
+            None => {
+                // Compiled, but not for this entry (it leaves at once): not worth another try.
+                n.phase.set(Phase::Failed);
+                Enter::Stay
+            }
         }
     }
 
@@ -443,6 +483,10 @@ impl Machine {
             && self.profiler.is_none()
             && chunk.code.len() <= MAX_CODE
             && usize::from(chunk.nregs) <= MAX_REGS
+            // A call from native code goes through a helper that costs more than the
+            // interpreter's own call, and so does every entry from the interpreter: only a loop
+            // earns its compile when the tier decides by itself (`always` is for tests).
+            && (self.native.mode != NativeMode::Auto || has_loop(chunk))
     }
 
     /// Compiles `chunk` with an entry at `pc` (and at its function start), plus the entries of

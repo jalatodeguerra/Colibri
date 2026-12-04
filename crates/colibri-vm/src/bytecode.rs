@@ -1418,7 +1418,7 @@ pub struct Chunk {
     pub(crate) verified_len: u32,
     /// The native tier's counters and machine code for this chunk.
     #[cfg(feature = "native")]
-    pub(crate) native: crate::native::ChunkNative,
+    pub(crate) native: Box<crate::native::ChunkNative>,
 }
 
 /// What debug mode keeps in a chunk.
