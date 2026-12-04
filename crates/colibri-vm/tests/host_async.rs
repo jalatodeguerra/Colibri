@@ -394,6 +394,9 @@ fn a_panic_out_of_a_host_function_on_a_stack_restores_the_native_budget() {
 thread_local! {
     /// Set on the threads of a stress run, whose panics the stress hook swallows.
     static IN_STRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set on the threads of the frontier sweep, whose panics the hook swallows without a walk of
+    /// the stack (which would go deeper and hide the state the sweep looks for).
+    static IN_SWEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Stack depth of the recursion of scenario (b) of the stress test, in bytes.
@@ -496,8 +499,14 @@ fn stress_round(scenario: usize) {
 /// walk of the stack that the default hook does (on a fresh host stack, under a panic) is part
 /// of what the stress is meant to reach.
 fn stress(threads: usize, rounds: usize) {
-    // The hook is process-wide: one stress at a time swaps it, and it only takes over for the
-    // threads of the stress, so a panic of any other test still reaches the original hook.
+    with_quiet_hook(|| stress_threads(threads, rounds));
+}
+
+/// Runs `f` with a panic hook that swallows the panics of the threads of a stress or a sweep. The
+/// hook is process-wide: one such run at a time swaps it, and it only takes over for the marked
+/// threads, so a panic of any other test still reaches the original hook, which is put back
+/// afterwards.
+fn with_quiet_hook<R>(f: impl FnOnce() -> R) -> R {
     static HOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = HOOK
         .lock()
@@ -508,11 +517,24 @@ fn stress(threads: usize, rounds: usize) {
     std::panic::set_hook(Box::new(move |info| {
         if IN_STRESS.with(std::cell::Cell::get) {
             std::hint::black_box(std::backtrace::Backtrace::force_capture().to_string());
+        } else if IN_SWEEP.with(std::cell::Cell::get) {
+            // Nothing: the sweep's panics are expected, and must not go deeper than they do.
         } else {
             // A panic of another test running at the same time keeps its message.
             forward(info);
         }
     }));
+    let result = f();
+    // Dropping the quiet hook releases its share of the original, which goes back as it was.
+    drop(std::panic::take_hook());
+    match Arc::try_unwrap(previous) {
+        Ok(original) => std::panic::set_hook(original),
+        Err(shared) => std::panic::set_hook(Box::new(move |info| shared(info))),
+    }
+    result
+}
+
+fn stress_threads(threads: usize, rounds: usize) {
     let start = Instant::now();
     let handles: Vec<_> = (0..threads)
         .map(|t| {
@@ -529,12 +551,6 @@ fn stress(threads: usize, rounds: usize) {
         .map(|h| h.join().is_err())
         .filter(|f| *f)
         .count();
-    // Dropping the stress hook releases its share of the original, which goes back as it was.
-    drop(std::panic::take_hook());
-    match Arc::try_unwrap(previous) {
-        Ok(original) => std::panic::set_hook(original),
-        Err(shared) => std::panic::set_hook(Box::new(move |info| shared(info))),
-    }
     eprintln!(
         "stress: {threads} threads x {rounds} rounds in {:?}, {failed} failed threads",
         start.elapsed()
@@ -614,4 +630,361 @@ fn a_patch_with_the_same_host_functions_lets_the_parked_call_finish_on_its_old_b
     let later = patched.fn_by_name("later").expect("later");
     let v = m.call(&mut fiber, later, vec![]).expect("later runs");
     assert_eq!(int(&v), 8, "a new call runs the new body");
+}
+
+// ---- issue 93: a switch at the deepest point a stack has reached ----
+
+/// How many 16-byte steps [`at_depth`] sweeps: one page.
+const SWEEP_STEPS: usize = 4096 / 16;
+
+#[inline(never)]
+fn shift_small(n: usize, f: &mut dyn FnMut()) {
+    let mut room = [0u8; 16];
+    std::hint::black_box(&mut room);
+    if n == 0 { f() } else { shift_small(n - 1, f) }
+}
+
+#[inline(never)]
+fn shift_large(n: usize, f: &mut dyn FnMut()) {
+    let mut room = [0u8; 32];
+    std::hint::black_box(&mut room);
+    if n == 0 { f() } else { shift_large(n - 1, f) }
+}
+
+/// Runs `f` `step` × 16 bytes deeper than for step 0 (the two recursions' frames differ by 16 bytes
+/// in a debug build, and their number of levels is the same for every step), so that a sweep of
+/// the steps puts what `f` does at every 16-byte offset within a page.
+fn at_depth(step: usize, f: &mut dyn FnMut()) {
+    shift_large(step, &mut || shift_small(SWEEP_STEPS - step, f));
+}
+
+/// On Windows, what is wrong with the thread's stack limits where this is called: the frame must
+/// lie within `TEB.StackLimit..TEB.StackBase`, and the page just under `TEB.StackLimit` must still
+/// be a guard page (or not committed). A page committed under the limit without a guard is the
+/// state issue 93 leaves behind: the exception dispatcher rejects frames there, and a panic raised
+/// from one ends the process with 0xe06d7363. `None` elsewhere.
+#[inline(never)]
+fn stack_limit_problem() -> Option<String> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let here = 0u8;
+        let sp = std::hint::black_box(&here) as *const u8 as usize;
+        let (base, limit, dealloc) = win::teb_stack();
+        if !(dealloc <= sp && sp < base) {
+            return Some(format!(
+                "frame {sp:#x} outside the TEB's stack {dealloc:#x}..{base:#x}"
+            ));
+        }
+        if sp < limit {
+            return Some(format!("frame {sp:#x} below TEB.StackLimit {limit:#x}"));
+        }
+        if let Some((state, protect)) = win::page_state(limit - 1)
+            && state == win::MEM_COMMIT
+            && protect & win::PAGE_GUARD == 0
+        {
+            return Some(format!(
+                "the page under TEB.StackLimit {limit:#x} is committed without a guard \
+                 (protect {protect:#x}): the limit is stale"
+            ));
+        }
+        None
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    None
+}
+
+/// The Windows calls of the issue 93 checks: the TEB's stack fields, `VirtualQuery`, and a
+/// vectored exception handler that reports a Rust panic raised from below `TEB.StackLimit` (the
+/// panic the process cannot survive) before the process ends, with the thread it was on.
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod win {
+    use std::ffi::c_void;
+
+    pub const MEM_COMMIT: u32 = 0x1000;
+    pub const PAGE_GUARD: u32 = 0x100;
+    /// The exception code of a Rust panic (an MSVC C++ exception).
+    const RUST_PANIC: u32 = 0xe06d_7363;
+    /// `CONTEXT.Rsp` on x86-64.
+    const CONTEXT_RSP: usize = 0x98;
+
+    #[repr(C)]
+    struct MemoryInfo {
+        base: *mut c_void,
+        allocation_base: *mut c_void,
+        allocation_protect: u32,
+        partition_id: u16,
+        region_size: usize,
+        state: u32,
+        protect: u32,
+        kind: u32,
+    }
+
+    #[repr(C)]
+    struct ExceptionPointers {
+        record: *const u32,
+        context: *const u8,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualQuery(address: *const c_void, info: *mut MemoryInfo, length: usize) -> usize;
+        fn AddVectoredExceptionHandler(
+            first: u32,
+            handler: unsafe extern "system" fn(*mut ExceptionPointers) -> i32,
+        ) -> *mut c_void;
+    }
+
+    /// `(StackBase, StackLimit, DeallocationStack)` of the TEB of this thread, as they are now.
+    pub fn teb_stack() -> (usize, usize, usize) {
+        let (base, limit, dealloc): (usize, usize, usize);
+        // SAFETY: reads three fields of this thread's TEB, which GS points at on x86-64 Windows.
+        unsafe {
+            std::arch::asm!(
+                "mov {0}, gs:[0x8]",
+                "mov {1}, gs:[0x10]",
+                "mov {2}, gs:[0x1478]",
+                out(reg) base,
+                out(reg) limit,
+                out(reg) dealloc,
+                options(nostack, readonly, preserves_flags),
+            );
+        }
+        (base, limit, dealloc)
+    }
+
+    /// `(State, Protect)` of the page that holds `address`.
+    pub fn page_state(address: usize) -> Option<(u32, u32)> {
+        // SAFETY: `VirtualQuery` only reads the address space; `info` is ours and its size is
+        // passed.
+        unsafe {
+            let mut info: MemoryInfo = std::mem::zeroed();
+            let n = VirtualQuery(
+                address as *const c_void,
+                &mut info,
+                std::mem::size_of::<MemoryInfo>(),
+            );
+            (n != 0).then_some((info.state, info.protect))
+        }
+    }
+
+    unsafe extern "system" fn report(info: *mut ExceptionPointers) -> i32 {
+        // SAFETY: the system passes a valid record and context to a vectored handler.
+        let (code, rsp) = unsafe {
+            let info = &*info;
+            (
+                *info.record,
+                *(info.context.add(CONTEXT_RSP) as *const usize),
+            )
+        };
+        if code == RUST_PANIC {
+            let (base, limit, dealloc) = teb_stack();
+            if rsp < limit || rsp < dealloc || rsp >= base {
+                use std::io::Write;
+                let thread = std::thread::current();
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "issue 93: a panic is raised at rsp {rsp:#x}, outside TEB.StackLimit \
+                     {limit:#x}..StackBase {base:#x} (DeallocationStack {dealloc:#x}), on thread \
+                     {:?}: the dispatcher will not find its handler",
+                    thread.name().unwrap_or("<unnamed>")
+                );
+            }
+        }
+        0 // EXCEPTION_CONTINUE_SEARCH
+    }
+
+    /// Installs [`report`] once for the process.
+    pub fn install_report() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        // SAFETY: `report` has the signature of a vectored handler and lives as long as the
+        // process.
+        ONCE.call_once(|| unsafe {
+            AddVectoredExceptionHandler(1, report);
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    /// The host function panics at once: the panic is raised again right after the switch back,
+    /// at the switch's depth (the shape of `a_panic_out_of_a_host_function_...` and of the stress).
+    PanicAtOnce,
+    /// The host function waits, then panics: the same on the host stack, after it was resumed.
+    PanicAfterWait,
+    /// A callback starts a coroutine that waits on a second stack (the shape of
+    /// `a_callback_may_start_coroutines_that_wait_in_host_functions_too`).
+    Callback,
+}
+
+/// What [`stack_limit_problem`] finds at `place` in round `step` of `shape`, kept in `problems`.
+fn note(problems: &RefCell<Vec<String>>, shape: Shape, step: usize, place: &str) {
+    if let Some(p) = stack_limit_problem() {
+        problems
+            .borrow_mut()
+            .push(format!("{shape:?} step {step}, {place}: {p}"));
+    }
+}
+
+/// One round of the sweep, on a thread of its own (a fresh stack, whose deepest point so far is
+/// what the round does): `shape` at `step`. Gives what [`stack_limit_problem`] found after the
+/// switches back.
+fn frontier_round(step: usize, shape: Shape, skip_headroom: bool) -> Vec<String> {
+    colibri_vm::skip_switch_headroom(skip_headroom);
+    let problems = Rc::new(RefCell::new(Vec::new()));
+    let src = match shape {
+        Shape::PanicAtOnce | Shape::PanicAfterWait => {
+            "fn worker() {\n    nap(1)\n}\nfn main() {\n    let _c = go worker()\n}\n"
+        }
+        Shape::Callback => {
+            "fn child() {\n    let v = nap(5)\n}\nfn callback() {\n    let c = go child()\n}\nfn parent() {\n    call_back(callback)\n    let v = nap(1)\n}\nfn main() {\n    let p = go parent()\n    p.join()\n}\n"
+        }
+    };
+    // Loading happens here, above the sweep: in a debug build it goes less deep than the run.
+    let (mut m, p, _out) = load(src, 200);
+    let nap: HostImpl = match shape {
+        Shape::PanicAtOnce => Rc::new(
+            |_: &mut Machine, _: &mut VmFiber, _: Vec<Value>| -> Result<Value, HostFault> {
+                panic!("a panic at once")
+            },
+        ),
+        Shape::PanicAfterWait | Shape::Callback => {
+            let problems = Rc::clone(&problems);
+            Rc::new(
+                move |m: &mut Machine,
+                      f: &mut VmFiber,
+                      args: Vec<Value>|
+                      -> Result<Value, HostFault> {
+                    let n = int(&args[0]);
+                    let mut result = None;
+                    // The park happens at every offset of a page too, on the host stack.
+                    at_depth(step, &mut || {
+                        let r = m.await_external(f, move || n * 10);
+                        note(&problems, shape, step, "host stack, after the wait");
+                        if matches!(shape, Shape::PanicAfterWait) {
+                            panic!("a panic after the wait");
+                        }
+                        result = Some(r);
+                    });
+                    result
+                        .expect("the wait ran")
+                        .map(Value::Int)
+                        .map_err(|_| HostFault::Cancel)
+                },
+            )
+        }
+    };
+    m.set_host_fn(NAP, nap);
+    m.set_host_fn(
+        CALL_BACK,
+        Rc::new(
+            |m: &mut Machine, f: &mut VmFiber, args: Vec<Value>| -> Result<Value, HostFault> {
+                match m.call_function(f, &args[0], vec![]) {
+                    Ok(v) => {
+                        m.release(v);
+                        m.release(args.into_iter().next().unwrap());
+                        Ok(Value::Unit)
+                    }
+                    Err(e) => Err(HostFault::Message(e.message)),
+                }
+            },
+        ),
+    );
+    at_depth(step, &mut || {
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_main(&mut m, &p).expect("main");
+            finish(&mut m);
+        }));
+        match (shape, run) {
+            (Shape::Callback, Ok(())) => {}
+            (Shape::Callback, Err(payload)) => std::panic::resume_unwind(payload),
+            (_, Ok(())) => panic!("{shape:?} step {step}: the panic did not come out"),
+            (_, Err(payload)) => {
+                assert!(payload.downcast_ref::<&str>().is_some(), "{shape:?} {step}");
+            }
+        }
+        note(&problems, shape, step, "thread stack, after the run");
+    });
+    drop(m);
+    colibri_vm::skip_switch_headroom(false);
+    problems.borrow().clone()
+}
+
+/// Every step of the sweep in the three shapes, each on a thread of its own, eight threads at a
+/// time. Gives what was found wrong with the stack limits.
+fn frontier_sweep(skip_headroom: bool) -> Vec<String> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    win::install_report();
+    // The panics are expected: the hook prints nothing for the threads of the sweep.
+    with_quiet_hook(|| sweep_threads(skip_headroom))
+}
+
+fn sweep_threads(skip_headroom: bool) -> Vec<String> {
+    let rounds: Vec<(usize, Shape)> = (0..SWEEP_STEPS)
+        .flat_map(|s| {
+            [Shape::PanicAtOnce, Shape::PanicAfterWait, Shape::Callback].map(move |sh| (s, sh))
+        })
+        .collect();
+    let rounds = Arc::new(std::sync::Mutex::new(rounds));
+    let start = Instant::now();
+    let handles: Vec<_> = (0..8)
+        .map(|_| {
+            let rounds = Arc::clone(&rounds);
+            std::thread::spawn(move || {
+                let mut found = Vec::new();
+                loop {
+                    let next = rounds.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                    let Some((step, shape)) = next else {
+                        return found;
+                    };
+                    // A fresh thread for each round: its stack has not been deeper before.
+                    let round = std::thread::spawn(move || {
+                        IN_SWEEP.with(|f| f.set(true));
+                        frontier_round(step, shape, skip_headroom)
+                    });
+                    match round.join() {
+                        Ok(problems) => found.extend(problems),
+                        Err(_) => found.push(format!("{shape:?} step {step}: the round panicked")),
+                    }
+                }
+            })
+        })
+        .collect();
+    let mut found = Vec::new();
+    for h in handles {
+        found.extend(h.join().expect("a sweep thread"));
+    }
+    let _ = writeln!(
+        std::io::stderr(),
+        "frontier sweep: {} rounds in {:?}, {} problems",
+        SWEEP_STEPS * 3,
+        start.elapsed(),
+        found.len()
+    );
+    found
+}
+
+/// Issue 93: a switch between stacks that happens at the deepest point a stack has reached must not
+/// leave that stack's limit stale. On Windows corosensei's switch saves `TEB.StackLimit` and then
+/// pushes more words; when one of them is the first touch of the guard page, the limit it puts
+/// back is one page too high, and a panic raised in that page (as `enter` does at once with a host
+/// function's panic) ends the process with 0xe06d7363. The sweep puts the switches of the three
+/// shapes at every 16-byte offset of a page, each round on a fresh thread, and checks the limits
+/// after every switch back; a round that hits the defect also ends the process. Elsewhere the
+/// limits are not checked, and the sweep runs the shapes concurrently as a plain test.
+#[test]
+fn switches_at_every_offset_of_a_fresh_stack_page_keep_the_stack_limit() {
+    let problems = frontier_sweep(false);
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// The same sweep without the headroom that `stacks` commits before a switch: on Windows it finds
+/// the stale limit (or the process ends with 0xe06d7363). Not run by default: it shows the defect
+/// of issue 93, by hand on Windows: `cargo test -p colibri-vm --test host_async -- --ignored
+/// without_the_headroom --nocapture`.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+#[ignore = "shows the defect of issue 93 on Windows; it may end the process"]
+fn without_the_headroom_a_switch_at_the_frontier_leaves_a_stale_stack_limit() {
+    let problems = frontier_sweep(true);
+    assert!(!problems.is_empty(), "the sweep found no stale limit");
 }
