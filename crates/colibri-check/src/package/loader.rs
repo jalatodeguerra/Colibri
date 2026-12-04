@@ -1532,11 +1532,14 @@ impl<'a> Loader<'a> {
             return;
         }
         if let Some(name) = std_name
-            && let Some((_, why)) = LATER_STD_MODULES.iter().find(|(n, _)| *n == name)
+            && let Some((_, hint)) = LATER_STD_MODULES.iter().find(|(n, _)| *n == name)
         {
-            let diag =
-                Diagnostic::error(format!("the standard library module `{name}` {why}"), span);
-            self.diags.push(diag);
+            let message = match names {
+                ["std", _] => format!("the standard library has no module `{name}`"),
+                _ => format!("no module `{dotted_path}`"),
+            };
+            self.diags
+                .push(Diagnostic::error(message, span).with_hint(*hint));
             return;
         }
         if let Some(name) = std_name

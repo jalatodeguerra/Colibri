@@ -1,0 +1,4 @@
+fn main() {
+    let t = (0..3).join(",") // error: `Range[int]` has no method `join`
+    print(t)
+}

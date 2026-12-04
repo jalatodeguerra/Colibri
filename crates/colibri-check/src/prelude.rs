@@ -93,6 +93,34 @@ class __IterTake[T] {
     src: Iter[T]
     left: int
 }
+class __IterZip[T, U] {
+    a: Iter[T]
+    b: Iter[U]
+}
+class __IterSkip[T] {
+    src: Iter[T]
+    left: int
+}
+class __IterChain[T] {
+    first: Iter[T]
+    second: Iter[T]
+    on_first: bool
+}
+class __IterFlatMap[T, U] {
+    src: Iter[T]
+    f: fn(T) -> List[U]
+    cur: Iter[U]?
+}
+class __IterTakeWhile[T] {
+    src: Iter[T]
+    f: fn(T) -> bool
+    done: bool
+}
+class __IterSkipWhile[T] {
+    src: Iter[T]
+    f: fn(T) -> bool
+    skipping: bool
+}
 impl[T, U] Iter[U] for __IterMap[T, U] {
     fn next(self) -> U? {
         match self.src.next() {
@@ -123,6 +151,106 @@ impl[T] Iter[T] for __IterTake[T] {
         }
         self.left -= 1
         return self.src.next()
+    }
+}
+impl[T, U] Iter[(T, U)] for __IterZip[T, U] {
+    fn next(self) -> (T, U)? {
+        match self.a.next() {
+            some(x) => {
+                match self.b.next() {
+                    some(y) => return some((x, y))
+                    none => return none
+                }
+            }
+            none => return none
+        }
+    }
+}
+impl[T] Iter[T] for __IterSkip[T] {
+    fn next(self) -> T? {
+        while self.left > 0 {
+            self.left -= 1
+            match self.src.next() {
+                some(_) => {}
+                none => {
+                    self.left = 0
+                    return none
+                }
+            }
+        }
+        return self.src.next()
+    }
+}
+impl[T] Iter[T] for __IterChain[T] {
+    fn next(self) -> T? {
+        if self.on_first {
+            match self.first.next() {
+                some(x) => return some(x)
+                none => self.on_first = false
+            }
+        }
+        return self.second.next()
+    }
+}
+impl[T, U] Iter[U] for __IterFlatMap[T, U] {
+    fn next(self) -> U? {
+        while true {
+            match self.cur {
+                some(held) => {
+                    let mut inner = held
+                    match inner.next() {
+                        some(y) => return some(y)
+                        none => self.cur = none
+                    }
+                }
+                none => {
+                    match self.src.next() {
+                        some(x) => self.cur = some((self.f)(x).iter())
+                        none => return none
+                    }
+                }
+            }
+        }
+        return none
+    }
+}
+impl[T] Iter[T] for __IterTakeWhile[T] {
+    fn next(self) -> T? {
+        if self.done {
+            return none
+        }
+        match self.src.next() {
+            some(x) => {
+                if (self.f)(x) {
+                    return some(x)
+                }
+                self.done = true
+                return none
+            }
+            none => {
+                self.done = true
+                return none
+            }
+        }
+    }
+}
+impl[T] Iter[T] for __IterSkipWhile[T] {
+    fn next(self) -> T? {
+        if !self.skipping {
+            return self.src.next()
+        }
+        while true {
+            match self.src.next() {
+                some(x) => {
+                    if !(self.f)(x) {
+                        self.skipping = false
+                        return some(x)
+                    }
+                }
+                none => return none
+            }
+        }
+        return none
     }
 }
 "#;
@@ -399,6 +527,48 @@ fn __iter_filter[T](it: Iter[T], f: fn(T) -> bool) -> Iter[T] {
 fn __iter_take[T](it: Iter[T], n: int) -> Iter[T] {
     return __IterTake { src: it, left: n }
 }
+fn __iter_zip[T, U](it: Iter[T], other: Iter[U]) -> Iter[(T, U)] {
+    return __IterZip { a: it, b: other }
+}
+fn __iter_skip[T](it: Iter[T], n: int) -> Iter[T] {
+    return __IterSkip { src: it, left: n }
+}
+fn __iter_chain[T](it: Iter[T], other: Iter[T]) -> Iter[T] {
+    return __IterChain { first: it, second: other, on_first: true }
+}
+fn __iter_flat_map[T, U](it: Iter[T], f: fn(T) -> List[U]) -> Iter[U] {
+    return __IterFlatMap { src: it, f: f, cur: none }
+}
+fn __iter_take_while[T](it: Iter[T], f: fn(T) -> bool) -> Iter[T] {
+    return __IterTakeWhile { src: it, f: f, done: false }
+}
+fn __iter_skip_while[T](it: Iter[T], f: fn(T) -> bool) -> Iter[T] {
+    return __IterSkipWhile { src: it, f: f, skipping: true }
+}
+fn __iter_for_each[T](it: Iter[T], f: fn(T)) {
+    for x in it {
+        f(x)
+    }
+}
+fn __iter_last[T](it: Iter[T]) -> T? {
+    let mut out: T? = none
+    for x in it {
+        out = some(x)
+    }
+    return out
+}
+fn __iter_sum[T](it: Iter[T]) -> T {
+    return __iter_to_list(it).sum()
+}
+fn __iter_min[T: Ord](it: Iter[T]) -> T? {
+    return __iter_to_list(it).min()
+}
+fn __iter_max[T: Ord](it: Iter[T]) -> T? {
+    return __iter_to_list(it).max()
+}
+fn __iter_join(it: Iter[str], sep: str) -> str {
+    return __iter_to_list(it).join(sep)
+}
 fn __option_map[T, U](o: T?, f: fn(T) -> U) -> U? {
     match o {
         some(v) => return some(f(v))
@@ -449,6 +619,18 @@ pub(crate) const BUILTIN_FNS: &[(Builtin, &str)] = &[
     (Builtin::IterMap, "__iter_map"),
     (Builtin::IterFilter, "__iter_filter"),
     (Builtin::IterTake, "__iter_take"),
+    (Builtin::IterZip, "__iter_zip"),
+    (Builtin::IterSkip, "__iter_skip"),
+    (Builtin::IterChain, "__iter_chain"),
+    (Builtin::IterFlatMap, "__iter_flat_map"),
+    (Builtin::IterTakeWhile, "__iter_take_while"),
+    (Builtin::IterSkipWhile, "__iter_skip_while"),
+    (Builtin::IterForEach, "__iter_for_each"),
+    (Builtin::IterLast, "__iter_last"),
+    (Builtin::IterSum, "__iter_sum"),
+    (Builtin::IterMin, "__iter_min"),
+    (Builtin::IterMax, "__iter_max"),
+    (Builtin::IterJoin, "__iter_join"),
     (Builtin::OptionMap, "__option_map"),
     (Builtin::OptionAndThen, "__option_and_then"),
     (Builtin::ResultMap, "__result_map"),

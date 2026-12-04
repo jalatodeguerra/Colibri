@@ -1393,7 +1393,7 @@ impl Machine {
             }
             Value::Obj(o)
                 if (colibri_check::types::ITER_MAP_TYPE.0
-                    ..=colibri_check::types::ITER_TAKE_TYPE.0)
+                    ..=colibri_check::types::ITER_LAST_TYPE.0)
                     .contains(&o.ty().0) =>
             {
                 out.push_str("<iterator>");

@@ -171,10 +171,13 @@ impl Loaded {
     }
 }
 
-/// Standard library modules that do not exist yet, with the end of the sentence "the standard
-/// library module `x` ..." that says why (DESIGN §13.1). Importing one says so instead of
-/// a bare "no module". (`import test` cannot be written at all: `test` is a keyword.)
-pub const LATER_STD_MODULES: &[(&str, &str)] = &[("task", "does not exist yet")];
+/// Names that look like standard library modules but are built into the language, with the help
+/// that says how to use them instead (DESIGN §13.1). Importing one says so instead of a bare
+/// "no module". (`import test` cannot be written at all: `test` is a keyword.)
+pub const LATER_STD_MODULES: &[(&str, &str)] = &[(
+    "task",
+    "`task` is built in: use `task.run(...)` without importing it",
+)];
 
 /// The standard library modules a web build (`os == "web"`) does not have: they reach the
 /// machine, which a page cannot (files, the environment, processes, the network, standard error and standard

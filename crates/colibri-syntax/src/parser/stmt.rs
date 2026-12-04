@@ -356,8 +356,12 @@ impl Parser<'_> {
                     "expected `in` after the loop pattern, found {}",
                     self.describe()
                 );
-                let diag = Diagnostic::error(message, self.found_span())
-                    .with_hint("loops are written `for x in items { ... }`");
+                let hint = if self.at(&TokenKind::Comma) {
+                    "to take a pair apart, write `for (k, v) in m`: a pattern with several names is in parentheses"
+                } else {
+                    "loops are written `for x in items { ... }`"
+                };
+                let diag = Diagnostic::error(message, self.found_span()).with_hint(hint);
                 return self.fail(diag);
             }
             self.bump();
