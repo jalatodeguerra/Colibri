@@ -116,6 +116,7 @@ const RESERVED_NAMES: &[&str] = &[
 pub struct VmBuilder {
     stdout: Option<Box<dyn Write>>,
     max_call_depth: usize,
+    native: Option<colibri_vm::NativeMode>,
     native_stack_budget: usize,
     max_background_operations: usize,
     trace_drops: bool,
@@ -201,6 +202,16 @@ impl VmBuilder {
     /// (`wasm32-unknown-unknown`) standard output goes nowhere, so a host must set a writer.
     pub fn stdout(mut self, writer: Box<dyn Write>) -> Self {
         self.stdout = Some(writer);
+        self
+    }
+
+    /// When hot code is compiled to machine code: [`NativeMode::Off`] (the default),
+    /// [`NativeMode::Auto`] (after about a thousand calls or loop trips) or
+    /// [`NativeMode::Always`] (the first time it runs, for tests). Without the `native` feature
+    /// of `colibri-vm` the mode has no effect ([`NATIVE_AVAILABLE`]). The code is compiled in
+    /// each isolate that runs it, and its memory is not counted against a memory limit.
+    pub fn native(mut self, mode: colibri_vm::NativeMode) -> Self {
+        self.native = Some(mode);
         self
     }
 
@@ -335,6 +346,9 @@ impl VmBuilder {
         };
         let mut engine = engine_vm::new_engine(out, self.max_call_depth, self.native_stack_budget);
         engine.set_compile_all(self.compile_all);
+        if let Some(mode) = self.native {
+            engine.set_native(mode);
+        }
         engine.core_mut().set_trace_drops(self.trace_drops);
         engine.core_mut().set_track_leaks(self.track_leaks);
         engine
@@ -370,6 +384,7 @@ impl VmBuilder {
             out: worker_out,
             caps: self.caps,
             max_call_depth: self.max_call_depth,
+            native: self.native,
             track_leaks: self.track_leaks,
             max_extra: self
                 .worker_extra_cap
@@ -569,6 +584,7 @@ impl Vm {
         VmBuilder {
             stdout: None,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
+            native: None,
             native_stack_budget: colibri_vm::DEFAULT_NATIVE_STACK_BUDGET,
             max_background_operations: DEFAULT_MAX_BACKGROUND_OPERATIONS,
             trace_drops: false,

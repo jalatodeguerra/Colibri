@@ -1,0 +1,1018 @@
+//! Lowering: a verified chunk to a Cranelift function.
+//!
+//! The function is `extern "C" fn(ctx: *mut NativeCtx, entry: u32) -> u32`. Every register that
+//! the analysis proves a kind of has a Cranelift variable of that kind (`Int` and `Float` 64 bits,
+//! `Bool` 8); Cranelift builds the SSA form. The budget counter is one more variable.
+//!
+//! Exits are emitted at the end, each in a cold block of its own: they store the registers the
+//! analysis says are dirty and live into the context's scratch area, the budget into the
+//! machine's counter, the index of the exit's descriptor into the context, and return a status.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::types::{F64, I8, I32, I64};
+use cranelift_codegen::ir::{
+    AbiParam, Block, InstBuilder, MemFlagsData, SigRef, Signature, UserFuncName, Value,
+};
+use cranelift_frontend::{FunctionBuilder, Switch, Variable};
+use cranelift_jit::JITModule;
+use cranelift_module::{Linkage, Module};
+
+use super::analysis::{Analysis, Reg, Slot, State, Step, Why, landing};
+use super::helpers;
+use super::{
+    CALL_EXITED, CALL_RERUN, CALL_RETURNED, CallDesc, EXIT, EntryDesc, ExitDesc, Kind, MAX_REGS,
+    NativeCode, NativeCtx, RETURNED, THROW,
+};
+use crate::bytecode::{Chunk, Op, Site};
+use crate::native::jit::JitHandle;
+use colibri_core::value::Value as CoValue;
+
+/// Why a chunk is not compiled.
+#[derive(Debug)]
+pub(crate) enum Declined {
+    /// The code arena is full.
+    Full,
+    Other(#[allow(dead_code)] String),
+}
+
+impl From<super::analysis::Declined> for Declined {
+    fn from(d: super::analysis::Declined) -> Declined {
+        Declined::Other(d.0.to_string())
+    }
+}
+
+/// An exit block that is emitted at the end.
+struct Pending {
+    block: Block,
+    desc: usize,
+    flush: Vec<(Reg, Kind)>,
+    status: u32,
+}
+
+struct Sigs {
+    entry: SigRef,
+    load: SigRef,
+    drop: SigRef,
+    call: SigRef,
+    ret: SigRef,
+    ret_mem: SigRef,
+    hooks: SigRef,
+}
+
+struct Lower<'a, 'b> {
+    b: FunctionBuilder<'b>,
+    an: &'a Analysis<'a>,
+    ctx: Value,
+    vars: Vec<[Variable; 3]>,
+    bv: Variable,
+    blocks: HashMap<usize, Block>,
+    sigs: Sigs,
+    exits: Vec<ExitDesc>,
+    calls: Vec<Box<CallDesc>>,
+    pending: Vec<Pending>,
+    /// The code the sequence is in, for exits that count (`deopt`).
+    off_budget: i32,
+    off_exit: i32,
+    off_scratch: i32,
+    off_hooks: i32,
+}
+
+fn var_slot(k: Kind) -> usize {
+    match k {
+        Kind::Int | Kind::Unit => 0,
+        Kind::Float => 1,
+        Kind::Bool => 2,
+    }
+}
+
+pub(crate) fn compile(
+    chunk: &Rc<Chunk>,
+    jit: &Rc<JitHandle>,
+    entries: &[(u32, Vec<Option<Kind>>)],
+) -> Result<NativeCode, Declined> {
+    let mut an = Analysis::new(chunk);
+    // The entries worth having, with their states.
+    let mut states = Vec::new();
+    let mut descs: Vec<Box<EntryDesc>> = Vec::new();
+    let mut snapshots = Vec::new();
+    for (pc, kinds) in entries {
+        let (st, preload) = an.entry_state(*pc as usize, kinds);
+        if !profitable(&an, *pc as usize, &st) {
+            continue;
+        }
+        states.push((*pc as usize, st));
+        descs.push(Box::new(EntryDesc {
+            pc: *pc,
+            preload: preload.into_boxed_slice(),
+        }));
+        snapshots.push((*pc, kinds.clone()));
+    }
+    if states.is_empty() {
+        return Err(Declined::Other("no entry that is worth it".into()));
+    }
+    an.run(&states)?;
+
+    let mut module_ref = jit.module.borrow_mut();
+    let module: &mut JITModule = module_ref.as_mut().ok_or(Declined::Full)?;
+    let mut ctx = jit.ctx.borrow_mut();
+    let mut fctx = jit.fctx.borrow_mut();
+    ctx.clear();
+    let mut sig = module.make_signature();
+    sig.params.push(AbiParam::new(I64));
+    sig.params.push(AbiParam::new(I32));
+    sig.returns.push(AbiParam::new(I32));
+    ctx.func.signature = sig.clone();
+    let n = jit.counter.get();
+    jit.counter.set(n + 1);
+    ctx.func.name = UserFuncName::user(0, n);
+
+    let frontend = module.target_config();
+    let (exits, calls) = {
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+        let entry_block = b.create_block();
+        b.append_block_params_for_function_params(entry_block);
+        b.switch_to_block(entry_block);
+        let ctxv = b.block_params(entry_block)[0];
+        let entryv = b.block_params(entry_block)[1];
+        let sigs = Sigs {
+            entry: imp(&mut b, &sig_of(&sig, &[I64, I64], Some(I32))),
+            load: imp(&mut b, &sig_of(&sig, &[I64, I32, I32], Some(I32))),
+            drop: imp(&mut b, &sig_of(&sig, &[I64, I32], Some(I32))),
+            call: imp(&mut b, &sig_of(&sig, &[I64, I64], Some(I32))),
+            ret: imp(&mut b, &sig_of(&sig, &[I64, I32, I64], Some(I32))),
+            ret_mem: imp(&mut b, &sig_of(&sig, &[I64, I32, I32], Some(I32))),
+            hooks: imp(&mut b, &sig_of(&sig, &[I64], Some(I32))),
+        };
+        let nregs = an.nregs;
+        let mut vars = Vec::with_capacity(nregs);
+        for _ in 0..nregs {
+            vars.push([b.declare_var(I64), b.declare_var(F64), b.declare_var(I8)]);
+        }
+        let bv = b.declare_var(I64);
+        let mut lw = Lower {
+            b,
+            an: &an,
+            ctx: ctxv,
+            vars,
+            bv,
+            blocks: HashMap::new(),
+            sigs,
+            // Exit 0 is the one that leaves everything as it is (a helper that failed).
+            exits: vec![ExitDesc {
+                pc: u32::MAX,
+                deopt: false,
+                flush: Box::new([]),
+            }],
+            calls: Vec::new(),
+            pending: Vec::new(),
+            off_budget: std::mem::offset_of!(NativeCtx, budget) as i32,
+            off_exit: std::mem::offset_of!(NativeCtx, exit_idx) as i32,
+            off_scratch: std::mem::offset_of!(NativeCtx, scratch) as i32,
+            off_hooks: std::mem::offset_of!(NativeCtx, hooks_pending) as i32,
+        };
+        lw.prologue(entryv, &descs);
+        lw.body();
+        lw.emit_pending();
+        lw.b.seal_all_blocks();
+        let (exits, calls) = (lw.exits, lw.calls);
+        lw.b.finalize(frontend);
+        (exits, calls)
+    };
+
+    let id = module
+        .declare_function(&format!("chunk{n}"), Linkage::Export, &sig)
+        .map_err(|e| Declined::Other(e.to_string()))?;
+    module.define_function(id, &mut ctx).map_err(|e| match e {
+        cranelift_module::ModuleError::Allocation { .. } => Declined::Full,
+        e => Declined::Other(e.to_string()),
+    })?;
+    module.clear_context(&mut ctx);
+    module
+        .finalize_definitions()
+        .map_err(|e| Declined::Other(e.to_string()))?;
+    let ptr = module.get_finalized_function(id);
+    // SAFETY: `ptr` is the finalized function that was just defined with the signature
+    // `extern "C" fn(*mut NativeCtx, u32) -> u32`; it stays valid while `jit` (kept in the
+    // returned `NativeCode`) is alive.
+    let func: extern "C" fn(*mut NativeCtx, u32) -> u32 = unsafe { std::mem::transmute(ptr) };
+    Ok(NativeCode {
+        func,
+        entries: descs,
+        exits,
+        _calls: calls,
+        deopts: std::cell::Cell::new(0),
+        disabled: std::cell::Cell::new(false),
+        snapshots,
+        _jit: Rc::clone(jit),
+    })
+}
+
+fn sig_of(
+    base: &Signature,
+    params: &[cranelift_codegen::ir::Type],
+    ret: Option<cranelift_codegen::ir::Type>,
+) -> Signature {
+    let mut s = Signature::new(base.call_conv);
+    for p in params {
+        s.params.push(AbiParam::new(*p));
+    }
+    if let Some(r) = ret {
+        s.returns.push(AbiParam::new(r));
+    }
+    s
+}
+
+fn imp(b: &mut FunctionBuilder<'_>, s: &Signature) -> SigRef {
+    b.import_signature(s.clone())
+}
+
+/// Whether native code from `pc` runs a few instructions before it first has to leave.
+fn profitable(an: &Analysis<'_>, pc: usize, st: &State) -> bool {
+    let (mut cur, mut st) = (pc, st.clone());
+    let mut n = 0;
+    for _ in 0..64 {
+        if cur >= an.ops.len() {
+            break;
+        }
+        let step = an.step(cur, &st);
+        if step.exit.is_some() {
+            break;
+        }
+        n += 1;
+        match step.edges.into_iter().next() {
+            Some((t, s)) => {
+                cur = t;
+                st = s;
+            }
+            None => {
+                // A return: the whole body ran.
+                n += 3;
+                break;
+            }
+        }
+    }
+    n >= 3
+}
+
+impl<'a, 'b> Lower<'a, 'b> {
+    fn var(&self, r: Reg, k: Kind) -> Variable {
+        self.vars[usize::from(r)][var_slot(k)]
+    }
+
+    fn block(&mut self, pc: usize) -> Block {
+        if let Some(b) = self.blocks.get(&pc) {
+            return *b;
+        }
+        let b = self.b.create_block();
+        self.blocks.insert(pc, b);
+        b
+    }
+
+    fn iconst(&mut self, ty: cranelift_codegen::ir::Type, v: i64) -> Value {
+        self.b.ins().iconst(ty, v)
+    }
+
+    // ---- reading and writing registers ----
+
+    fn use_i(&mut self, r: Reg) -> Value {
+        let v = self.var(r, Kind::Int);
+        self.b.use_var(v)
+    }
+
+    fn use_f(&mut self, r: Reg) -> Value {
+        let v = self.var(r, Kind::Float);
+        self.b.use_var(v)
+    }
+
+    fn use_b(&mut self, r: Reg) -> Value {
+        let v = self.var(r, Kind::Bool);
+        self.b.use_var(v)
+    }
+
+    fn def_i(&mut self, r: Reg, val: Value) {
+        let v = self.var(r, Kind::Int);
+        self.b.def_var(v, val);
+    }
+
+    fn def_f(&mut self, r: Reg, val: Value) {
+        let v = self.var(r, Kind::Float);
+        self.b.def_var(v, val);
+    }
+
+    fn def_b(&mut self, r: Reg, val: Value) {
+        let v = self.var(r, Kind::Bool);
+        self.b.def_var(v, val);
+    }
+
+    /// The raw 64-bit payload of register `r` of kind `k`.
+    fn payload(&mut self, r: Reg, k: Kind) -> Value {
+        match k {
+            Kind::Int => self.use_i(r),
+            Kind::Float => {
+                let f = self.use_f(r);
+                self.b.ins().bitcast(I64, MemFlagsData::new(), f)
+            }
+            Kind::Bool => {
+                let x = self.use_b(r);
+                self.b.ins().uextend(I64, x)
+            }
+            Kind::Unit => self.iconst(I64, 0),
+        }
+    }
+
+    /// Defines register `r` of kind `k` from a raw payload.
+    fn def_payload(&mut self, r: Reg, k: Kind, bits: Value) {
+        match k {
+            Kind::Int => self.def_i(r, bits),
+            Kind::Float => {
+                let f = self.b.ins().bitcast(F64, MemFlagsData::new(), bits);
+                self.def_f(r, f);
+            }
+            Kind::Bool => {
+                let x = self.b.ins().ireduce(I8, bits);
+                self.def_b(r, x);
+            }
+            Kind::Unit => {}
+        }
+    }
+
+    fn scratch_off(&self, i: usize) -> i32 {
+        self.off_scratch + 8 * i as i32
+    }
+
+    fn load_scratch(&mut self, i: usize) -> Value {
+        let off = self.scratch_off(i);
+        self.b
+            .ins()
+            .load(I64, MemFlagsData::trusted(), self.ctx, off)
+    }
+
+    fn store_scratch(&mut self, i: usize, v: Value) {
+        let off = self.scratch_off(i);
+        self.b
+            .ins()
+            .store(MemFlagsData::trusted(), v, self.ctx, off);
+    }
+
+    // ---- the budget ----
+
+    fn store_budget(&mut self) {
+        let p = self
+            .b
+            .ins()
+            .load(I64, MemFlagsData::trusted(), self.ctx, self.off_budget);
+        let v = self.b.use_var(self.bv);
+        self.b.ins().store(MemFlagsData::trusted(), v, p, 0);
+    }
+
+    fn load_budget(&mut self) {
+        let p = self
+            .b
+            .ins()
+            .load(I64, MemFlagsData::trusted(), self.ctx, self.off_budget);
+        let v = self.b.ins().load(I64, MemFlagsData::trusted(), p, 0);
+        self.b.def_var(self.bv, v);
+    }
+
+    // ---- exits ----
+
+    /// The registers an exit at `pc` writes back: dirty in `st` and live at `live_pc`.
+    fn flush_of(&self, st: &State, live_pc: usize) -> Vec<(Reg, Kind)> {
+        let mut v = Vec::new();
+        for r in 0..self.an.nregs {
+            let s: Slot = st.get(r as Reg);
+            if let Some(k) = s.kind()
+                && s.dirty()
+                && self.an.live_in[live_pc].has(r as Reg)
+            {
+                v.push((r as Reg, k));
+            }
+        }
+        v
+    }
+
+    /// A cold block that leaves native code with `status`, the frame going on at `pc`.
+    fn exit_block(&mut self, pc: u32, deopt: bool, flush: Vec<(Reg, Kind)>, status: u32) -> Block {
+        let block = self.b.create_block();
+        self.b.set_cold_block(block);
+        let desc = self.exits.len();
+        self.exits.push(ExitDesc {
+            pc,
+            deopt,
+            flush: flush.clone().into_boxed_slice(),
+        });
+        self.pending.push(Pending {
+            block,
+            desc,
+            flush,
+            status,
+        });
+        block
+    }
+
+    fn emit_pending(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        for p in pending {
+            self.b.switch_to_block(p.block);
+            for (i, &(r, k)) in p.flush.iter().enumerate() {
+                let v = self.payload(r, k);
+                self.store_scratch(i, v);
+            }
+            self.store_budget();
+            let idx = self.iconst(I64, p.desc as i64);
+            self.b
+                .ins()
+                .store(MemFlagsData::trusted(), idx, self.ctx, self.off_exit);
+            let st = self.iconst(I32, i64::from(p.status));
+            self.b.ins().return_(&[st]);
+        }
+    }
+
+    /// Branches to an exit at `pc` (the instruction runs again) when `cond` holds.
+    fn guard(&mut self, cond: Value, pc: usize, pre: &State, deopt: bool) {
+        let flush = self.flush_of(pre, pc);
+        let exit = self.exit_block(pc as u32, deopt, flush, EXIT);
+        let cont = self.b.create_block();
+        self.b.ins().brif(cond, exit, &[], cont, &[]);
+        self.b.switch_to_block(cont);
+    }
+
+    /// Leaves native code now, with the instruction at `pc` run again.
+    fn exit_now(&mut self, pc: usize, pre: &State, deopt: bool) {
+        let flush = self.flush_of(pre, pc);
+        let exit = self.exit_block(pc as u32, deopt, flush, EXIT);
+        self.b.ins().jump(exit, &[]);
+    }
+
+    /// Charges `n` steps: exits at `pc`, before anything is committed, when the window would end.
+    fn charge(&mut self, n: i64, pc: usize, pre: &State) {
+        let left = self.b.use_var(self.bv);
+        let nb = self.b.ins().iadd_imm_s(left, -n);
+        let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, nb, 0);
+        self.guard(neg, pc, pre, false);
+        self.b.def_var(self.bv, nb);
+    }
+
+    // ---- calls of helpers ----
+
+    fn helper(&mut self, sig: SigRef, addr: usize, args: &[Value]) -> Value {
+        let f = self.b.ins().iconst(I64, addr as i64);
+        let inst = self.b.ins().call_indirect(sig, f, args);
+        self.b.inst_results(inst)[0]
+    }
+
+    // ---- the function ----
+
+    fn prologue(&mut self, entry: Value, descs: &[Box<EntryDesc>]) {
+        // The budget counter lives in a variable from here to the exit.
+        self.load_budget();
+        let mut switch = Switch::new();
+        let mut stubs = Vec::new();
+        for (i, d) in descs.iter().enumerate() {
+            let blk = self.b.create_block();
+            switch.set_entry(i as u128, blk);
+            stubs.push(blk);
+            let _ = d;
+        }
+        let fallback = self.exit_block(u32::MAX, false, Vec::new(), EXIT);
+        switch.emit(&mut self.b, entry, fallback);
+        for (blk, d) in stubs.into_iter().zip(descs) {
+            self.b.switch_to_block(blk);
+            let desc_ptr = std::ptr::from_ref::<EntryDesc>(&**d) as usize as i64;
+            let dp = self.iconst(I64, desc_ptr);
+            let ctx = self.ctx;
+            let ok = self.helper(
+                self.sigs.entry,
+                helpers::rt_entry as *const () as usize,
+                &[ctx, dp],
+            );
+            let target_pc = d.pc as usize;
+            let fail = self.exit_block(d.pc, true, Vec::new(), EXIT);
+            let load = self.b.create_block();
+            self.b.ins().brif(ok, load, &[], fail, &[]);
+            self.b.switch_to_block(load);
+            for (i, &(r, k)) in d.preload.iter().enumerate() {
+                let v = self.load_scratch(i);
+                self.def_payload(r, k, v);
+            }
+            let t = self.block(target_pc);
+            self.b.ins().jump(t, &[]);
+        }
+    }
+
+    fn body(&mut self) {
+        let n = self.an.ops.len();
+        // Where a block starts: every branch target, every entry, and every instruction after one
+        // that has two ways on.
+        let mut leader = vec![false; n];
+        for pc in 0..n {
+            let Some(pre) = &self.an.pre[pc] else {
+                continue;
+            };
+            let step = self.an.step(pc, pre);
+            for (t, _) in &step.edges {
+                if *t != pc + 1 || step.edges.len() > 1 {
+                    leader[*t] = true;
+                }
+            }
+        }
+        for pc in 0..n {
+            if leader[pc] {
+                self.block(pc);
+            }
+        }
+        // Entry blocks created by the prologue are leaders too.
+        for pc in self.blocks.keys().copied().collect::<Vec<_>>() {
+            leader[pc] = true;
+        }
+        let mut open = false;
+        for pc in 0..n {
+            let Some(pre) = self.an.pre[pc].clone() else {
+                continue;
+            };
+            if leader[pc] {
+                let blk = self.block(pc);
+                if open {
+                    self.b.ins().jump(blk, &[]);
+                }
+                self.b.switch_to_block(blk);
+                open = true;
+            }
+            debug_assert!(open, "an instruction native code reaches has no block");
+            let step = self.an.step(pc, &pre);
+            open = self.op(pc, &pre, &step);
+            // An instruction that falls through to a leader jumps there at the top of the next
+            // iteration; one that falls through to a reachable non-leader just goes on.
+            if open && !(pc + 1 < n && self.an.pre[pc + 1].is_some()) {
+                // Nothing follows: the analysis guarantees this does not happen.
+                let st = self.iconst(I32, i64::from(EXIT));
+                self.b.ins().return_(&[st]);
+                open = false;
+            }
+        }
+    }
+
+    /// Lowers the instruction at `pc`. Returns whether the current block is still open (control
+    /// falls through to `pc + 1`).
+    fn op(&mut self, pc: usize, pre: &State, step: &Step) -> bool {
+        let op = self.an.ops[pc];
+        if let Some(why) = step.exit {
+            self.exit_now(pc, pre, matches!(why, Why::Unsupported | Why::Kind));
+            return false;
+        }
+        for &(r, k) in &step.loads {
+            self.load(pc, pre, r, k);
+        }
+        match op {
+            Op::Step { n } => self.charge(i64::from(n), pc, pre),
+            Op::LoadUnit { .. } => {}
+            Op::LoadBool { d, b } => {
+                let v = self.iconst(I8, i64::from(b));
+                self.def_b(d, v);
+            }
+            Op::LoadInt { d, i } => {
+                let v = self.iconst(I64, i64::from(i));
+                self.def_i(d, v);
+            }
+            Op::LoadK { d, k } => match &self.an.chunk.consts[k as usize] {
+                CoValue::Int(x) => {
+                    let v = self.iconst(I64, *x);
+                    self.def_i(d, v);
+                }
+                CoValue::Float(x) => {
+                    let v = self.b.ins().f64const(*x);
+                    self.def_f(d, v);
+                }
+                CoValue::Bool(x) => {
+                    let v = self.iconst(I8, i64::from(*x));
+                    self.def_b(d, v);
+                }
+                _ => {}
+            },
+            Op::Copy { d, s } | Op::Move { d, s } => {
+                if d != s
+                    && let Some(k) = pre.get(s).kind()
+                {
+                    let v = self.payload(s, k);
+                    self.def_payload(d, k, v);
+                }
+            }
+            Op::Drop { r } => self.drop_regs(pc, pre, r, 1),
+            Op::DropCheck { r } => {
+                self.drop_regs(pc, pre, r, 1);
+                self.check_hooks(pc, pre, step);
+            }
+            Op::DropN { r, n } => {
+                // Newest first, as the interpreter does.
+                for i in (0..n).rev() {
+                    self.drop_regs(pc, pre, r + i, 1);
+                }
+            }
+            Op::CheckHooks => self.check_hooks(pc, pre, step),
+            Op::AddI { d, a, b } | Op::SubI { d, a, b } | Op::MulI { d, a, b } => {
+                let (x, y) = (self.use_i(a), self.use_i(b));
+                let (r, of) = match op {
+                    Op::AddI { .. } => self.b.ins().sadd_overflow(x, y),
+                    Op::SubI { .. } => self.b.ins().ssub_overflow(x, y),
+                    _ => self.b.ins().smul_overflow(x, y),
+                };
+                self.guard(of, pc, pre, false);
+                self.def_i(d, r);
+            }
+            Op::DivI { d, a, b } | Op::RemI { d, a, b } => {
+                let (x, y) = (self.use_i(a), self.use_i(b));
+                let zero = self.b.ins().icmp_imm_s(IntCC::Equal, y, 0);
+                let min = self.b.ins().icmp_imm_s(IntCC::Equal, x, i64::MIN);
+                let m1 = self.b.ins().icmp_imm_s(IntCC::Equal, y, -1);
+                let ov = self.b.ins().band(min, m1);
+                let bad = self.b.ins().bor(zero, ov);
+                self.guard(bad, pc, pre, false);
+                let r = if matches!(op, Op::DivI { .. }) {
+                    self.b.ins().sdiv(x, y)
+                } else {
+                    self.b.ins().srem(x, y)
+                };
+                self.def_i(d, r);
+            }
+            Op::AddIK { d, a, i } | Op::MulIK { d, a, i } => {
+                let x = self.use_i(a);
+                let k = self.iconst(I64, i64::from(i));
+                let (r, of) = if matches!(op, Op::AddIK { .. }) {
+                    self.b.ins().sadd_overflow(x, k)
+                } else {
+                    self.b.ins().smul_overflow(x, k)
+                };
+                self.guard(of, pc, pre, false);
+                self.def_i(d, r);
+            }
+            Op::DivIK { d, a, i } | Op::RemIK { d, a, i } => {
+                // The compiler only emits these for a divisor that is neither 0 nor -1; a chunk
+                // that says otherwise is left to the interpreter.
+                let x = self.use_i(a);
+                if i == 0 || i == -1 {
+                    self.exit_now(pc, pre, true);
+                    return false;
+                }
+                let k = self.iconst(I64, i64::from(i));
+                let r = if matches!(op, Op::DivIK { .. }) {
+                    self.b.ins().sdiv(x, k)
+                } else {
+                    self.b.ins().srem(x, k)
+                };
+                self.def_i(d, r);
+            }
+            Op::EqIK { d, a, i } | Op::NeIK { d, a, i } => {
+                let x = self.use_i(a);
+                let cc = if matches!(op, Op::EqIK { .. }) {
+                    IntCC::Equal
+                } else {
+                    IntCC::NotEqual
+                };
+                let r = self.b.ins().icmp_imm_s(cc, x, i64::from(i));
+                self.def_b(d, r);
+            }
+            Op::NegI { d, a } => {
+                let x = self.use_i(a);
+                let z = self.iconst(I64, 0);
+                let (r, of) = self.b.ins().ssub_overflow(z, x);
+                self.guard(of, pc, pre, false);
+                self.def_i(d, r);
+            }
+            Op::LtI { d, a, b }
+            | Op::LeI { d, a, b }
+            | Op::EqI { d, a, b }
+            | Op::NeI { d, a, b } => {
+                let (x, y) = (self.use_i(a), self.use_i(b));
+                let cc = match op {
+                    Op::LtI { .. } => IntCC::SignedLessThan,
+                    Op::LeI { .. } => IntCC::SignedLessThanOrEqual,
+                    Op::EqI { .. } => IntCC::Equal,
+                    _ => IntCC::NotEqual,
+                };
+                let r = self.b.ins().icmp(cc, x, y);
+                self.def_b(d, r);
+            }
+            Op::AddF { d, a, b }
+            | Op::SubF { d, a, b }
+            | Op::MulF { d, a, b }
+            | Op::DivF { d, a, b } => {
+                let (x, y) = (self.use_f(a), self.use_f(b));
+                // No fused multiply-add: each operation is its own instruction.
+                let r = match op {
+                    Op::AddF { .. } => self.b.ins().fadd(x, y),
+                    Op::SubF { .. } => self.b.ins().fsub(x, y),
+                    Op::MulF { .. } => self.b.ins().fmul(x, y),
+                    _ => self.b.ins().fdiv(x, y),
+                };
+                self.def_f(d, r);
+            }
+            Op::NegF { d, a } => {
+                let x = self.use_f(a);
+                let r = self.b.ins().fneg(x);
+                self.def_f(d, r);
+            }
+            Op::LtF { d, a, b }
+            | Op::LeF { d, a, b }
+            | Op::EqF { d, a, b }
+            | Op::NeF { d, a, b } => {
+                let (x, y) = (self.use_f(a), self.use_f(b));
+                let cc = match op {
+                    Op::LtF { .. } => FloatCC::LessThan,
+                    Op::LeF { .. } => FloatCC::LessThanOrEqual,
+                    Op::EqF { .. } => FloatCC::Equal,
+                    _ => FloatCC::NotEqual,
+                };
+                let r = self.b.ins().fcmp(cc, x, y);
+                self.def_b(d, r);
+            }
+            Op::Not { d, a } => {
+                let x = self.use_b(a);
+                let r = self.b.ins().bxor_imm_s(x, 1);
+                self.def_b(d, r);
+            }
+            Op::Jmp { .. } => {
+                let t = self.block(step.edges[0].0);
+                self.b.ins().jump(t, &[]);
+                return false;
+            }
+            Op::JmpIf { r, .. } => {
+                let c = self.use_b(r);
+                let (fall, taken) = (self.block(step.edges[0].0), self.block(step.edges[1].0));
+                self.b.ins().brif(c, taken, &[], fall, &[]);
+                return false;
+            }
+            Op::JmpIfNot { r, .. } => {
+                let c = self.use_b(r);
+                let (fall, taken) = (self.block(step.edges[0].0), self.block(step.edges[1].0));
+                self.b.ins().brif(c, fall, &[], taken, &[]);
+                return false;
+            }
+            Op::JmpNotLtI { a, b, .. }
+            | Op::JmpNotLeI { a, b, .. }
+            | Op::JmpNotEqI { a, b, .. }
+            | Op::JmpNotNeI { a, b, .. } => {
+                let (x, y) = (self.use_i(a), self.use_i(b));
+                let cc = match op {
+                    Op::JmpNotLtI { .. } => IntCC::SignedLessThan,
+                    Op::JmpNotLeI { .. } => IntCC::SignedLessThanOrEqual,
+                    Op::JmpNotEqI { .. } => IntCC::Equal,
+                    _ => IntCC::NotEqual,
+                };
+                let c = self.b.ins().icmp(cc, x, y);
+                let (fall, taken) = (self.block(step.edges[0].0), self.block(step.edges[1].0));
+                self.b.ins().brif(c, fall, &[], taken, &[]);
+                return false;
+            }
+            Op::JmpNotLtIK { a, k, .. }
+            | Op::JmpNotLeIK { a, k, .. }
+            | Op::JmpNotGtIK { a, k, .. }
+            | Op::JmpNotGeIK { a, k, .. }
+            | Op::JmpNotEqIK { a, k, .. }
+            | Op::JmpNotNeIK { a, k, .. } => {
+                let x = self.use_i(a);
+                let cc = match op {
+                    Op::JmpNotLtIK { .. } => IntCC::SignedLessThan,
+                    Op::JmpNotLeIK { .. } => IntCC::SignedLessThanOrEqual,
+                    Op::JmpNotGtIK { .. } => IntCC::SignedGreaterThan,
+                    Op::JmpNotGeIK { .. } => IntCC::SignedGreaterThanOrEqual,
+                    Op::JmpNotEqIK { .. } => IntCC::Equal,
+                    _ => IntCC::NotEqual,
+                };
+                let c = self.b.ins().icmp_imm_s(cc, x, i64::from(k));
+                let (fall, taken) = (self.block(step.edges[0].0), self.block(step.edges[1].0));
+                self.b.ins().brif(c, fall, &[], taken, &[]);
+                return false;
+            }
+            Op::Loop { .. } => {
+                let (t, steps) = landing(&self.an.ops, pc, &op).expect("a back edge");
+                self.charge(steps, pc, pre);
+                let blk = self.block(t);
+                self.b.ins().jump(blk, &[]);
+                return false;
+            }
+            Op::ForRangeNext { i, end, .. } => {
+                let (t, steps) = landing(&self.an.ops, pc, &op).expect("a back edge");
+                let (x, e) = (self.use_i(i), self.use_i(end));
+                // `x < e` held before the step (the loop only ran then), so this cannot wrap.
+                let next = self.b.ins().iadd_imm_s(x, 1);
+                let more = self.b.ins().icmp(IntCC::SignedLessThan, next, e);
+                let edge = self.b.create_block();
+                let done = self.b.create_block();
+                self.b.ins().brif(more, edge, &[], done, &[]);
+                self.b.switch_to_block(edge);
+                // The budget is tested before `i` is committed: on an exit the old `i` is written
+                // back and the interpreter runs the whole instruction again.
+                self.charge(steps, pc, pre);
+                self.def_i(i, next);
+                let blk = self.block(t);
+                self.b.ins().jump(blk, &[]);
+                self.b.switch_to_block(done);
+                self.def_i(i, next);
+                let fall = self.block(pc + 1);
+                self.b.ins().jump(fall, &[]);
+                return false;
+            }
+            Op::ForRangeNextIncl { i, end, .. } => {
+                let (t, steps) = landing(&self.an.ops, pc, &op).expect("a back edge");
+                let (x, e) = (self.use_i(i), self.use_i(end));
+                let more = self.b.ins().icmp(IntCC::NotEqual, x, e);
+                let edge = self.b.create_block();
+                let done = self.b.create_block();
+                self.b.ins().brif(more, edge, &[], done, &[]);
+                self.b.switch_to_block(edge);
+                let next = self.b.ins().iadd_imm_s(x, 1);
+                self.charge(steps, pc, pre);
+                self.def_i(i, next);
+                let blk = self.block(t);
+                self.b.ins().jump(blk, &[]);
+                self.b.switch_to_block(done);
+                let fall = self.block(pc + 1);
+                self.b.ins().jump(fall, &[]);
+                return false;
+            }
+            Op::Call { d, base, site } => {
+                let Some(Site::Call(f)) = self.an.chunk.sites.get(usize::from(site)) else {
+                    unreachable!("the analysis checked the site")
+                };
+                self.call(pc, pre, step, d, base, f.0);
+            }
+            Op::Return { s } | Op::ReturnCopy { s } => {
+                let copy = matches!(op, Op::ReturnCopy { .. });
+                self.store_budget();
+                let ctx = self.ctx;
+                let st = if let Some(k) = pre
+                    .get(s)
+                    .kind()
+                    .or_else(|| step.loads.iter().find(|l| l.0 == s).map(|l| l.1))
+                {
+                    let payload = self.payload(s, k);
+                    let kind = self.iconst(I32, k as i64);
+                    self.helper(
+                        self.sigs.ret,
+                        helpers::rt_return as *const () as usize,
+                        &[ctx, kind, payload],
+                    )
+                } else {
+                    let r = self.iconst(I32, i64::from(s));
+                    let c = self.iconst(I32, i64::from(copy));
+                    self.helper(
+                        self.sigs.ret_mem,
+                        helpers::rt_return_mem as *const () as usize,
+                        &[ctx, r, c],
+                    )
+                };
+                self.b.ins().return_(&[st]);
+                return false;
+            }
+            Op::ReturnUnit => {
+                self.store_budget();
+                let ctx = self.ctx;
+                let kind = self.iconst(I32, Kind::Unit as i64);
+                let zero = self.iconst(I64, 0);
+                let st = self.helper(
+                    self.sigs.ret,
+                    helpers::rt_return as *const () as usize,
+                    &[ctx, kind, zero],
+                );
+                self.b.ins().return_(&[st]);
+                return false;
+            }
+            _ => unreachable!("the analysis made {op:?} an exit"),
+        }
+        true
+    }
+
+    /// Loads register `r` of kind `k` from the frame, and leaves native code at `pc` when the tag
+    /// is another.
+    fn load(&mut self, pc: usize, pre: &State, r: Reg, k: Kind) {
+        let ctx = self.ctx;
+        let reg = self.iconst(I32, i64::from(r));
+        let kind = self.iconst(I32, k as i64);
+        let ok = self.helper(
+            self.sigs.load,
+            helpers::rt_load as *const () as usize,
+            &[ctx, reg, kind],
+        );
+        let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+        self.guard(bad, pc, pre, true);
+        let v = self.load_scratch(0);
+        self.def_payload(r, k, v);
+    }
+
+    /// A drop of register `r`: free when native code holds it, a helper when it is in memory
+    /// (which leaves native code when the value is not a scalar).
+    fn drop_regs(&mut self, pc: usize, pre: &State, r: Reg, _n: u16) {
+        if pre.get(r).kind().is_some() {
+            return;
+        }
+        let ctx = self.ctx;
+        let reg = self.iconst(I32, i64::from(r));
+        let ok = self.helper(
+            self.sigs.drop,
+            helpers::rt_drop as *const () as usize,
+            &[ctx, reg],
+        );
+        let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+        self.guard(bad, pc, pre, true);
+    }
+
+    /// The statement-end check for panics of `Drop` hooks: native code cannot make one, so only
+    /// when some were pending at entry is a helper called, and then it may fail.
+    fn check_hooks(&mut self, pc: usize, pre: &State, step: &Step) {
+        let pending = self
+            .b
+            .ins()
+            .load(I64, MemFlagsData::trusted(), self.ctx, self.off_hooks);
+        let slow = self.b.create_block();
+        let cont = self.b.create_block();
+        self.b.ins().brif(pending, slow, &[], cont, &[]);
+        self.b.switch_to_block(slow);
+        self.store_budget();
+        let ctx = self.ctx;
+        let st = self.helper(
+            self.sigs.hooks,
+            helpers::rt_check_hooks as *const () as usize,
+            &[ctx],
+        );
+        let failed = self.b.ins().icmp_imm_s(IntCC::NotEqual, st, 0);
+        // The instruction finished and failed: the frame goes on past it.
+        let post = step.edges.first().map_or(pre, |e| &e.1);
+        let flush = self.flush_of(post, pc + 1);
+        let throw = self.exit_block((pc + 1) as u32, false, flush, THROW);
+        self.b.ins().brif(failed, throw, &[], cont, &[]);
+        self.b.switch_to_block(cont);
+    }
+
+    fn call(&mut self, pc: usize, pre: &State, step: &Step, d: Reg, base: Reg, f: u32) {
+        let post = step.edges[0].1.clone();
+        // What the callee reads: the dirty registers from `base` up.
+        let mut flush = Vec::new();
+        for r in usize::from(base)..self.an.nregs {
+            let s = pre.get(r as Reg);
+            if let Some(k) = s.kind()
+                && s.dirty()
+            {
+                flush.push((r as Reg, k));
+            }
+        }
+        for (i, &(r, k)) in flush.iter().enumerate() {
+            let v = self.payload(r, k);
+            self.store_scratch(i, v);
+        }
+        let desc = Box::new(CallDesc {
+            f,
+            d,
+            base,
+            flush: flush.into_boxed_slice(),
+        });
+        let desc_ptr = std::ptr::from_ref::<CallDesc>(&*desc) as usize as i64;
+        self.calls.push(desc);
+        self.store_budget();
+        let ctx = self.ctx;
+        let dp = self.iconst(I64, desc_ptr);
+        let st = self.helper(
+            self.sigs.call,
+            helpers::rt_call as *const () as usize,
+            &[ctx, dp],
+        );
+        // The callee charged the budget (and so did what it called).
+        self.load_budget();
+        let cont = self.b.create_block();
+        let is_ret = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, st, i64::from(CALL_RETURNED));
+        let other = self.b.create_block();
+        self.b.set_cold_block(other);
+        self.b.ins().brif(is_ret, cont, &[], other, &[]);
+        self.b.switch_to_block(other);
+        // Not made: nothing happened, the call runs again in the interpreter.
+        let rerun_flush = self.flush_of(pre, pc);
+        let rerun = self.exit_block(pc as u32, false, rerun_flush, EXIT);
+        let is_rerun = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, st, i64::from(CALL_RERUN));
+        let more = self.b.create_block();
+        self.b.set_cold_block(more);
+        self.b.ins().brif(is_rerun, rerun, &[], more, &[]);
+        self.b.switch_to_block(more);
+        // The callee left its frame for the interpreter, or threw: this frame goes on after the
+        // call, and does not write back what is at or above the callee's window.
+        let after = self.flush_of(&post, pc + 1);
+        let exited = self.exit_block((pc + 1) as u32, false, after.clone(), EXIT);
+        let threw = self.exit_block((pc + 1) as u32, false, after, THROW);
+        let is_exit = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, st, i64::from(CALL_EXITED));
+        self.b.ins().brif(is_exit, exited, &[], threw, &[]);
+        self.b.switch_to_block(cont);
+        let _ = RETURNED;
+    }
+}
+
+const _: () = assert!(MAX_REGS <= 1024);

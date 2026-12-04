@@ -130,6 +130,8 @@ impl Machine {
             debug: None,
             leaf: None,
             verified_len: 0,
+            #[cfg(feature = "native")]
+            native: Default::default(),
         });
         self.host_impls.shims[slot] = Some(Rc::clone(&chunk));
         chunk

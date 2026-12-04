@@ -18,6 +18,30 @@ pub struct BuildFlags {
     /// A release build: `@when(debug)` is false
     #[arg(long)]
     pub release: bool,
+    /// When hot code is compiled to machine code: `off` (the default), `auto` (after about a
+    /// thousand calls or loop trips of a function) or `always` (the first time it runs). Needs a
+    /// `colibri` built with the `native` feature. The environment variable `COLIBRI_NATIVE` sets
+    /// it when the flag is not given
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub native: Option<NativeArg>,
+}
+
+/// The values of `--native`.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeArg {
+    Off,
+    Auto,
+    Always,
+}
+
+impl NativeArg {
+    pub fn mode(self) -> colibri_runtime::NativeMode {
+        match self {
+            NativeArg::Off => colibri_runtime::NativeMode::Off,
+            NativeArg::Auto => colibri_runtime::NativeMode::Auto,
+            NativeArg::Always => colibri_runtime::NativeMode::Always,
+        }
+    }
 }
 
 /// A feature name, checked as in `colibri.toml` (`--feature debug` would mean nothing).
@@ -37,6 +61,11 @@ impl BuildFlags {
         cfg.no_default_features = self.no_default_features;
         cfg.debug = !self.release;
         cfg
+    }
+
+    /// The native tier's mode this process runs with (see [`crate::set_native`]).
+    pub fn native_mode(&self) -> Option<colibri_runtime::NativeMode> {
+        self.native.map(NativeArg::mode)
     }
 }
 

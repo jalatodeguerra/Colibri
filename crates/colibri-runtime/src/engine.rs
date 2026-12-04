@@ -128,6 +128,8 @@ pub(crate) trait RuntimeEngine: HostCx {
     /// Compile every function when a program is loaded, patched or extended (see
     /// [`crate::VmBuilder::compile_all_at_load`]); the default is to compile lazily.
     fn set_compile_all(&mut self, on: bool);
+    /// Sets the native tier's mode (nothing without the `native` feature).
+    fn set_native(&mut self, mode: colibri_vm::NativeMode);
 
     /// The size of the native stack a coroutine's call of a host function runs on.
     fn set_host_stack_size(&mut self, bytes: usize);

@@ -565,6 +565,8 @@ impl<'a> FnCompiler<'a> {
             }),
             leaf: None,
             verified_len: 0,
+            #[cfg(feature = "native")]
+            native: Default::default(),
         };
         let mut chunk = chunk;
         // A debugger stops in every function, so there is no native loop for a closure.

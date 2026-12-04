@@ -17,6 +17,23 @@ use crate::coro::FiberSlab;
 use crate::host::HostImpls;
 use crate::stacks::HostStacks;
 
+/// When the native tier compiles a chunk (`Machine::set_native`). Without the `native` feature
+/// nothing is compiled whatever the mode says.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum NativeMode {
+    /// Everything runs in the interpreter.
+    #[default]
+    Off,
+    /// A chunk is compiled when it has been called or looped over about a thousand times.
+    Auto,
+    /// A chunk is compiled the first time it runs (for tests: nothing is hot, everything is
+    /// compiled).
+    Always,
+}
+
+/// Whether this build has the native tier.
+pub const NATIVE_AVAILABLE: bool = cfg!(feature = "native");
+
 /// A body and its chunk, compiled the first time it is called.
 pub(crate) struct Slot {
     pub body: Rc<Body>,
@@ -125,6 +142,9 @@ pub struct Machine {
     /// dispatch loop (a native re-entry, like a user `Show` or a `Drop` hook would).
     #[cfg(test)]
     pub(crate) print_hook: Option<PrintHook>,
+    /// The native tier: its mode, the machine code of the current generation, its counters.
+    #[cfg(feature = "native")]
+    pub(crate) native: crate::native::NativeState,
 }
 
 /// The default for [`Machine::set_native_stack_budget`].
@@ -167,8 +187,14 @@ impl Machine {
             scratch: String::new(),
             #[cfg(test)]
             print_hook: None,
+            #[cfg(feature = "native")]
+            native: crate::native::NativeState::from_env(),
         }
     }
+
+    /// Without the `native` feature there is no native tier: the mode is ignored.
+    #[cfg(not(feature = "native"))]
+    pub fn set_native(&mut self, _mode: NativeMode) {}
 
     /// Sets the size of the native stacks that host functions called from coroutines run on
     /// (default 1 MiB). Stacks pooled at another size are dropped at the next call.
@@ -241,6 +267,8 @@ impl Machine {
     fn load_as(&mut self, program: &Program, worker: bool) {
         self.shutdown();
         self.epoch = self.epoch.wrapping_add(1);
+        #[cfg(feature = "native")]
+        self.native.new_generation();
         self.core.closure_maps.clear();
         self.core.load_host(program);
         self.load_host_impls(program);

@@ -263,6 +263,8 @@ pub(crate) struct WorkerCfg {
     pub out: WorkerOut,
     pub caps: CapSet,
     pub max_call_depth: usize,
+    /// The native tier's mode of the main `Vm`, which each isolate takes too.
+    pub native: Option<colibri_vm::NativeMode>,
     /// Whether the isolates track their objects for the leak detector (the host asked for it on
     /// the main `Vm`); each worker then reports what it leaks when the pool shuts down.
     pub track_leaks: bool,
@@ -1069,6 +1071,7 @@ mod tests {
             out: WorkerOut::Process,
             caps: CapSet::default(),
             max_call_depth: 100,
+            native: None,
             track_leaks: false,
             max_extra: MAX_EXTRA_THREADS,
             threads_supported: false,
@@ -1111,6 +1114,7 @@ mod tests {
                 out: WorkerOut::Process,
                 caps: CapSet::default(),
                 max_call_depth: 100,
+                native: None,
                 track_leaks: false,
                 max_extra: MAX_EXTRA_THREADS,
                 threads_supported: false,

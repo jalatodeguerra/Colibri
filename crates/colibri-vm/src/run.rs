@@ -111,7 +111,21 @@ impl Machine {
 
     /// The dispatch loop. Every way out goes through `throw!` (an error) or `return Ok(Exit)`,
     /// so landing pads and suspension have one place to hook into.
+    ///
+    /// With the native tier built in and on, the loop that offers hot frames to native code is
+    /// used; otherwise the same loop without those offers, which compiles to the code of a build
+    /// without the tier.
+    #[inline]
     pub(crate) fn exec(&mut self, fiber: &mut VmFiber) -> Result<Exit, Ctl> {
+        #[cfg(feature = "native")]
+        if self.native.mode != crate::machine::NativeMode::Off {
+            return self.exec_impl::<true>(fiber);
+        }
+        self.exec_impl::<false>(fiber)
+    }
+
+    #[allow(clippy::extra_unused_type_parameters)]
+    fn exec_impl<const NATIVE: bool>(&mut self, fiber: &mut VmFiber) -> Result<Exit, Ctl> {
         let top = fiber.frames.last().expect("exec needs a frame");
         let (mut base, mut pc) = (top.base as usize, top.pc as usize);
         let mut chunk = match unchecked::Running::new(Rc::clone(&top.chunk), pc) {
@@ -322,6 +336,7 @@ impl Machine {
                     charge!(n);
                     pc = next;
                 }
+                native_at!(true);
             }};
         }
         // After a branch, whichever way it went: the `Step` that opens the block it landed in is
@@ -394,6 +409,35 @@ impl Machine {
                 }
                 base = frame.base as usize;
                 pc = frame.pc as usize;
+            }};
+        }
+
+        // Offers the frame the loop stands in (a function that was just entered, or a loop that
+        // took its back edge) to native code, which runs it as far as it can and gives the frame
+        // back, or finishes it.
+        #[cfg(feature = "native")]
+        macro_rules! native_at {
+            ($back:expr) => {{
+                if NATIVE {
+                    sync!();
+                    match self.native_enter(fiber, $back) {
+                        crate::native::Enter::Stay => {}
+                        crate::native::Enter::Resume => reload!(),
+                        crate::native::Enter::Done(v) => return Ok(Exit::Return(v)),
+                        crate::native::Enter::Throw(ctl) => throw!(ctl),
+                    }
+                }
+            }};
+        }
+        #[cfg(not(feature = "native"))]
+        macro_rules! native_at {
+            ($back:expr) => {};
+        }
+        // A call that pushed a frame: reload, and offer the new frame to native code.
+        macro_rules! call_reload {
+            () => {{
+                reload!();
+                native_at!(false);
             }};
         }
 
@@ -674,7 +718,7 @@ impl Machine {
                         &chunk,
                         pc,
                     ));
-                    reload!();
+                    call_reload!();
                 }
                 Op::CallHidden { d, base: a, site } => {
                     sync!();
@@ -691,28 +735,28 @@ impl Machine {
                 Op::CallValue { d, base: a } => {
                     sync!();
                     tri!(self.op_call_value(fiber, &chunk, base, pc, d, a));
-                    reload!();
+                    call_reload!();
                 }
                 Op::CallValueIn { d, f, base: a } => {
                     sync!();
                     tri!(self.op_call_value_in(fiber, &chunk, base, pc, [d, f, a]));
-                    reload!();
+                    call_reload!();
                 }
                 Op::CallBound { d, base: a, site } | Op::CallDyn { d, base: a, site } => {
                     sync!();
                     tri!(self.op_call_iface(fiber, &chunk, base, pc, [d, a, site]));
-                    reload!();
+                    call_reload!();
                 }
                 Op::CallIfaceInout { d, base: a, site } => {
                     sync!();
                     tri!(self.op_call_iface_inout(fiber, &chunk, base, pc, [d, a, site]));
-                    reload!();
+                    call_reload!();
                 }
                 Op::Rewrap { shell, recv } => self.op_rewrap(fiber, base, shell, recv),
                 Op::CallOperator { d, base: a, site } => {
                     sync!();
                     tri!(self.op_call_operator(fiber, &chunk, base, pc, [d, a, site]));
-                    reload!();
+                    call_reload!();
                 }
                 Op::MakeClosure { d, site } => {
                     sync!();
@@ -1737,7 +1781,13 @@ impl Machine {
 
     /// The part of `push_call` after the checks: the frame of the call.
     #[inline(always)]
-    fn push_frame(fiber: &mut VmFiber, callee: Rc<Chunk>, new_base: usize, ret: usize, start: u32) {
+    pub(crate) fn push_frame(
+        fiber: &mut VmFiber,
+        callee: Rc<Chunk>,
+        new_base: usize,
+        ret: usize,
+        start: u32,
+    ) {
         let need = new_base + callee.nregs as usize;
         if fiber.regs.len() < need {
             fiber.regs.resize(need, Value::Unit);
@@ -1877,7 +1927,7 @@ impl Machine {
     /// Pops the top frame, delivering `v`. `Some(v)` when the frame was an entry from Rust:
     /// the loop ends with that value.
     #[inline(always)]
-    fn pop_frame(&mut self, fiber: &mut VmFiber, v: Value) -> Option<Value> {
+    pub(crate) fn pop_frame(&mut self, fiber: &mut VmFiber, v: Value) -> Option<Value> {
         let frame = fiber.frames.pop().expect("a frame to pop");
         fiber.hidden -= usize::from(frame.chunk.hidden);
         debug_assert!(
