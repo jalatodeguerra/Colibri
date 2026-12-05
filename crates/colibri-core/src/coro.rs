@@ -286,11 +286,14 @@ pub trait Sched: Engine {
     /// Runs the event loop on the main fiber, as the loop after `main` does (ticks with the
     /// time elapsed on the clock, sleeping until the next wake or a completion), until `done`
     /// holds or the clock reaches `deadline`. With `report`, a coroutine's failure ends the
-    /// wait with that panic unless `done` holds. Always ticks once first.
+    /// wait with that panic unless `done` holds. Always ticks once first. `unwinding` is
+    /// whether the waiter is cleaning up after an unwinding, which the host's cancellation lets
+    /// finish (see `Core::cancel_due`).
     fn drive(
         &mut self,
         deadline: Option<f64>,
         report: bool,
+        unwinding: bool,
         done: &mut dyn FnMut(&mut Self) -> bool,
     ) -> Drive {
         let mut last = self.core_mut().sched.clock_now();
@@ -307,7 +310,7 @@ pub trait Sched: Engine {
             if report && let Err(TickError::Failure(info)) = self.core_mut().sched.take_failures() {
                 return Drive::Failure(info);
             }
-            if self.core_mut().cancelled() {
+            if self.core_mut().cancel_due(unwinding) {
                 return Drive::Cancelled;
             }
             let s = &mut self.core_mut().sched;
@@ -338,10 +341,11 @@ pub trait Sched: Engine {
         done: &mut dyn FnMut(&mut Self) -> bool,
     ) -> Eval<()> {
         self.check_drive(fiber, span, what)?;
-        match self.drive(deadline, true, done) {
+        let unwinding = Self::fiber_unwinding(fiber);
+        match self.drive(deadline, true, unwinding, done) {
             Drive::Done => Ok(()),
             Drive::Failure(info) => Err(Ctl::Panic(info)),
-            Drive::Cancelled => Err(self.budget_exhausted(fiber, span)),
+            Drive::Cancelled => Err(self.cancel_unwind(fiber, span)),
             Drive::Stuck => {
                 let message = format!(
                     "`{what}` on the main fiber would wait forever: no coroutine is left that a clock or a completion could wake"

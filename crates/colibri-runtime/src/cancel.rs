@@ -1,69 +1,95 @@
 //! Cancelling a run from another thread (EMBEDDING §5).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use colibri_core::cancel::HostCancel;
 use colibri_core::external::Waker;
 
-/// Ends the run of a [`Vm`](crate::Vm) from any thread, from [`Vm::cancel_handle`](crate::Vm::cancel_handle).
+/// Ends the run of a [`Vm`](crate::Vm) that is in progress, from any thread, from
+/// [`Vm::cancel_handle`](crate::Vm::cancel_handle).
 ///
-/// [`CancelHandle::cancel`] makes whatever the `Vm` is doing end with [`Error::Cancelled`](crate::Error::Cancelled):
-/// code that is running stops at its next safepoint (within a few thousand steps), and a program
-/// that is waiting does not wait out its time: a `wait(seconds)` on the main fiber or in a
-/// coroutine, a `join`, a channel receive or send, a `select`, and a host call that waits for a
-/// background operation. The event loop ([`Vm::run_event_loop`](crate::Vm::run_event_loop)) is
-/// woken from its sleep at once.
+/// [`CancelHandle::cancel`] makes the run end with [`Error::Cancelled`](crate::Error::Cancelled),
+/// distinct from [`Error::BudgetExhausted`](crate::Error::BudgetExhausted):
 ///
-/// What a cancel returns:
+/// - Code that is running stops at its next safepoint (within a few thousand steps), or when the
+///   host function it is in returns: a blocking host function is not interrupted, but the run
+///   ends as soon as it returns. `time.sleep` ends at once (it waits with
+///   [`CancelHandle::wait`]).
+/// - A program that waits does not wait out its time: `wait(seconds)` on the main fiber or in a
+///   coroutine, `join`, a channel receive or send, `select`, a `Mutex` lock, a host call that
+///   waits for a background operation ([`Ctx::run_async`](crate::Ctx::run_async); the operation
+///   is given up), and the sleep of [`Vm::run_event_loop`](crate::Vm::run_event_loop).
+/// - The program unwinds as after a panic that it cannot catch: its `defer` statements and
+///   `Drop` hooks run, and they run to their end (a `defer` that waits or works a while is not
+///   cut short by the same cancel).
+/// - A cancel inside a callback (a host function calling back into the script) ends the whole
+///   run, not only the callback: the callback returns `Err(Error::Cancelled)` to the host
+///   function, and the script that called the host function stops as the host function
+///   returns, whatever it returned.
 ///
-/// - during [`Vm::run_main`](crate::Vm::run_main), [`Vm::call`](crate::Vm::call), [`Vm::tick`](crate::Vm::tick)
-///   or a callback: that call returns `Err(Error::Cancelled)`, with the location and stack where the
-///   script stopped, after its `defer` statements and `Drop` hooks ran;
-/// - during [`Vm::run_event_loop`](crate::Vm::run_event_loop) (or its variants): the loop returns
-///   `Err(Error::Cancelled)`. It carries a location when a coroutine was running and none when
-///   the loop was asleep. The coroutines that are still alive stay alive (as after a panic in
-///   the loop): [`Vm::cancel_coroutines`](crate::Vm::cancel_coroutines) or [`Vm::shutdown`](crate::Vm::shutdown) ends them.
+/// A cancel is for the run in progress: the outermost entry from the host (`run_main`, a
+/// `call`, `tick`, `load_source`, ...) or a [`Vm::run_event_loop`](crate::Vm::run_event_loop)
+/// with its ticks. One made while nothing runs, or one that arrives after the run is over (it
+/// lost the race with the run's end), does nothing: it never ends a later run. The `Vm` stays
+/// usable after a cancelled run.
 ///
-/// A cancel is consumed by the run it ends, and the `Vm` stays usable: the next run is not
-/// cancelled. A cancel that arrives while nothing runs is kept and ends the next run at once;
-/// [`CancelHandle::reset`] takes it back. A real budget overrun is still
-/// [`Error::BudgetExhausted`](crate::Error::BudgetExhausted).
+/// What a cancelled run leaves behind:
 ///
-/// A blocking host function, or `time.sleep`, is not interrupted: it ends when it ends, and the
-/// cancel takes effect after it.
+/// - Coroutines that the run started and that were waiting stay alive (as after a panic):
+///   another `run_event_loop` or `tick` would resume them. [`Vm::cancel_coroutines`](crate::Vm::cancel_coroutines)
+///   ends them, running their `defer`s.
+/// - Thread tasks (`task.run`) that the run started are not stopped: a `join` on them is
+///   cancelled, but a task on a worker thread runs until it ends, or until
+///   [`Vm::shutdown`](crate::Vm::shutdown) (or dropping the `Vm`) stops the pool.
+///
+/// A real budget overrun is still [`Error::BudgetExhausted`](crate::Error::BudgetExhausted).
 #[derive(Clone)]
 pub struct CancelHandle {
-    flag: Arc<AtomicBool>,
+    state: Arc<HostCancel>,
     waker: Waker,
 }
 
 impl CancelHandle {
-    pub(crate) fn new(flag: Arc<AtomicBool>, waker: Waker) -> Self {
-        CancelHandle { flag, waker }
+    pub(crate) fn new(state: Arc<HostCancel>, waker: Waker) -> Self {
+        CancelHandle { state, waker }
     }
 
-    /// Cancels the run of the `Vm` this handle belongs to. It does not wait for the run to
-    /// end, and it may be called more than once and from any thread.
-    pub fn cancel(&self) {
-        self.flag.store(true, Ordering::Release);
-        self.waker.wake();
+    /// Cancels the run in progress: whether there was one (an already cancelled run counts).
+    /// It does not wait for the run to end, and it may be called more than once and from any
+    /// thread. With no run in progress it does nothing.
+    pub fn cancel(&self) -> bool {
+        let cancelled = self.state.request();
+        if cancelled {
+            self.waker.wake();
+        }
+        cancelled
     }
 
-    /// Whether a cancel is pending: made, and not yet delivered to a run.
+    /// Whether the run in progress was cancelled (and has not ended yet).
     pub fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::Acquire)
+        self.state.requested()
     }
 
-    /// Takes back a cancel that no run has taken yet.
-    pub fn reset(&self) {
-        self.flag.store(false, Ordering::Release);
+    /// Whether a run of the `Vm` is in progress.
+    pub fn is_running(&self) -> bool {
+        self.state.running()
+    }
+
+    /// Blocks the calling thread until the run is cancelled or `timeout` passes, and says
+    /// whether it was cancelled. For a host function that blocks: it waits on this (in slices,
+    /// or for its whole timeout) instead of sleeping, and the run then ends when it returns.
+    /// [`Ctx::cancel_handle`](crate::Ctx::cancel_handle) gives the handle inside a host function.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        self.state.wait(timeout)
     }
 }
 
 impl std::fmt::Debug for CancelHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CancelHandle")
-            .field("pending", &self.is_cancelled())
+            .field("running", &self.is_running())
+            .field("cancelled", &self.is_cancelled())
             .finish()
     }
 }

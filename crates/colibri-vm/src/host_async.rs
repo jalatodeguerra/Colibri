@@ -230,7 +230,8 @@ impl Machine {
                     } else {
                         None
                     };
-                    self.drive(deadline, true, &mut |me| {
+                    let unwinding = fiber.is_unwinding();
+                    self.drive(deadline, true, unwinding, &mut |me| {
                         me.core.sched.ext().is_completed(op)
                     })
                 };
@@ -241,13 +242,13 @@ impl Machine {
                 }
                 if matches!(driven, Drive::Cancelled) {
                     // The host (or the pool) stopped the run: give the operation up and
-                    // unwind like an exhausted budget.
+                    // unwind as `Core::cancel_due` says.
                     self.cancel_completion(op, token);
                     let span = fiber.frames.last().map_or_else(
                         || colibri_syntax::Span::new(colibri_syntax::FileId(0), 0, 0),
                         |f| f.span(),
                     );
-                    outcome = match self.budget_exhausted(fiber, span) {
+                    outcome = match self.cancel_unwind(fiber, span) {
                         Ctl::Panic(info) => Err(ExternalError::Failure(info)),
                         _ => Err(ExternalError::Cancelled),
                     };

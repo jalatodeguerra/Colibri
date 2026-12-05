@@ -123,6 +123,13 @@ pub(crate) struct CoEntry {
 
 impl VmFiber {
     /// Takes the failure the pad of frame `idx` is running for.
+    /// Whether a frame of this fiber is running its pad: the `defer`s and drops of a panic or
+    /// a cancellation on its way out (and anything they call).
+    #[inline]
+    pub(crate) fn is_unwinding(&self) -> bool {
+        !self.unwinding.is_empty()
+    }
+
     pub(crate) fn take_unwinding(&mut self, idx: usize) -> Option<Box<colibri_core::ctl::Ctl>> {
         match self.unwinding.last() {
             Some(&(i, _)) if i as usize == idx => self.unwinding.pop().map(|(_, c)| c),

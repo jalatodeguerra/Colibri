@@ -240,9 +240,10 @@ impl Core {
     }
 
     /// Whether a wait on the main fiber should come up for air every so often: to look at the
-    /// cancel flag of a pool, and to ask the pool for a thread for what is queued.
+    /// cancel flag of a pool or the host's cancellation, and to ask the pool for a thread for
+    /// what is queued.
     pub fn polls_while_waiting(&self) -> bool {
-        self.has_cancel_flag() || self.tasks.spawner.is_some()
+        self.has_cancel_flag() || self.host_cancel.is_some() || self.tasks.spawner.is_some()
     }
 
     /// Gives the engine the pool that `task.run` submits to.

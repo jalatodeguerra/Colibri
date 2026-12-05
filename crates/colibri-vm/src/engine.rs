@@ -256,6 +256,11 @@ impl Engine for Machine {
     }
 
     #[inline]
+    fn fiber_unwinding(fiber: &VmFiber) -> bool {
+        fiber.is_unwinding()
+    }
+
+    #[inline]
     fn safepoint(&mut self, fiber: &mut VmFiber) -> Eval<()> {
         Machine::safepoint(self, fiber)
     }

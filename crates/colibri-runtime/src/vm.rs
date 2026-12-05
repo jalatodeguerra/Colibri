@@ -426,6 +426,7 @@ impl VmBuilder {
             stats: Arc::clone(&stats),
             worker_launch: None,
             cancel: None,
+            stop: None,
             track_leaks: self.track_leaks,
             worker_leaks: Vec::new(),
             launch,
@@ -493,6 +494,8 @@ pub struct Vm {
     worker_launch: Option<Rc<WorkerLaunch>>,
     /// The handle [`Vm::cancel_handle`] gave out (there is one per `Vm`).
     cancel: Option<crate::CancelHandle>,
+    /// The flag [`Vm::stop_handle`] gave out (there is one per `Vm`).
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Whether the leak detector is on (the builder's `track_leaks`).
     track_leaks: bool,
     /// What the workers' isolates leaked, reported when the pool shut down at [`Vm::shutdown`].
@@ -2360,34 +2363,40 @@ impl Vm {
         self.engine.core().sched.waiter_count()
     }
 
-    /// A handle that cancels the run from another thread: for a block the user cancelled, or
-    /// one that runs too long. [`CancelHandle::cancel`] ends what the `Vm` is doing with
+    /// A handle that cancels the run in progress from another thread: for a block the user
+    /// cancelled, or one that runs too long. [`CancelHandle::cancel`] ends the run with
     /// [`Error::Cancelled`] (not [`Error::BudgetExhausted`], which stays for a real budget
-    /// overrun), and ends a wait at once: a `wait(seconds)`, a channel receive, a `join`, a
-    /// host call that waits for a background operation, and the sleep of the event loop. See
-    /// [`CancelHandle`] for what each kind of run returns. Take the handle before the run it
-    /// is for; the same handle is given every time.
+    /// overrun), and ends a wait at once: a `wait(seconds)`, `time.sleep`, a channel receive, a
+    /// `join`, a host call that waits for a background operation, and the sleep of the event
+    /// loop. A cancel only counts while a run is in progress, so a late one never ends the next
+    /// run. See [`CancelHandle`] for what each kind of run returns and what a cancelled run
+    /// leaves behind. The same handle is given every time.
     pub fn cancel_handle(&mut self) -> crate::CancelHandle {
         if let Some(handle) = &self.cancel {
             return handle.clone();
         }
-        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let state = colibri_core::cancel::HostCancel::new();
         let core = self.engine.core_mut();
-        core.set_cancel_flag(Some(Arc::clone(&flag)));
-        core.set_host_cancel(true);
+        core.set_host_cancel(Some(Arc::clone(&state)));
         core.sched.set_cancel_wakes(true);
         if let Some(every) = std::num::NonZeroU32::new(4096) {
             core.want_safepoints(colibri_core::safepoint::SafepointKind::Cancel, every);
         }
-        let handle = crate::CancelHandle::new(flag, core.sched.ext().waker());
+        let handle = crate::CancelHandle::new(state, core.sched.ext().waker());
         self.cancel = Some(handle.clone());
         handle
     }
 
+    /// The event loop is a run of its own around its ticks, so that a cancel while it sleeps
+    /// between them counts.
+    fn event_loop_run(&self) -> Option<colibri_core::cancel::RunGuard> {
+        self.engine.core().host_cancel().map(|c| c.enter())
+    }
+
     /// The error of a cancel that arrived while the event loop was not running code (asleep, or
-    /// between ticks), and takes the cancel.
+    /// between ticks).
     fn cancelled_between_ticks(&self) -> Result<(), Error> {
-        if self.engine.core().take_host_cancel() {
+        if self.engine.core().host_cancel_requested() {
             return Err(Error::Cancelled {
                 location: None,
                 stack: Vec::new(),
@@ -2402,15 +2411,20 @@ impl Vm {
     /// (what an exhausted instruction budget gives). A `wait(seconds)`, `time.sleep` or other
     /// timer wait does not observe the flag: it ends when its time is up. Superseded by
     /// [`Vm::cancel_handle`], which is public, reports [`Error::Cancelled`] and wakes waits; this
-    /// stays for hosts that use it. Call it before running.
+    /// stays for hosts that use it, and the two work side by side (the flag is not the cancel
+    /// handle's). The same flag is given every time. Call it before running.
     #[doc(hidden)]
     pub fn stop_handle(&mut self) -> Arc<std::sync::atomic::AtomicBool> {
+        if let Some(flag) = &self.stop {
+            return Arc::clone(flag);
+        }
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let core = self.engine.core_mut();
         core.set_cancel_flag(Some(Arc::clone(&flag)));
         if let Some(every) = std::num::NonZeroU32::new(4096) {
             core.want_safepoints(colibri_core::safepoint::SafepointKind::Cancel, every);
         }
+        self.stop = Some(Arc::clone(&flag));
         flag
     }
 
@@ -2435,7 +2449,8 @@ impl Vm {
     /// with that error; the remaining coroutines stay alive (and are cancelled at shutdown).
     ///
     /// A [`CancelHandle::cancel`] ends the loop at once, even in a sleep, with
-    /// [`Error::Cancelled`]; the coroutines stay alive as after a panic.
+    /// [`Error::Cancelled`]; the coroutines that were waiting stay alive as after a panic
+    /// ([`Vm::cancel_coroutines`] ends them).
     pub fn run_event_loop(&mut self) -> Result<(), Error> {
         self.run_event_loop_polling(0.001)
     }
@@ -2444,6 +2459,7 @@ impl Vm {
     /// there the clock cannot sleep (see `colibri_core::clock::SourceClock`), so this would spin
     /// until the next timer is due; a web host calls [`Vm::tick`] from its own timers.
     pub fn run_event_loop_polling(&mut self, poll: f64) -> Result<(), Error> {
+        let _run = self.event_loop_run();
         let mut last = self.engine.core_mut().sched.clock_now();
         loop {
             if self.engine.core().sched.coroutine_count() == 0 {
@@ -2472,6 +2488,7 @@ impl Vm {
         max_sleep: f64,
         mut between_ticks: impl FnMut(&mut Vm) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        let _run = self.event_loop_run();
         let mut last = self.engine.core_mut().sched.clock_now();
         loop {
             between_ticks(self)?;

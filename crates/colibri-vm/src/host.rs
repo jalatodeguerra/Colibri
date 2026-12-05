@@ -291,6 +291,14 @@ impl Machine {
     ) -> Eval {
         fiber.state.host_depth -= 1;
         let outcome = match result {
+            // The host cancelled the run while the function ran (it blocked, or a callback it
+            // made was cancelled and it went on): the cancel takes effect as it returns, not
+            // thousands of steps later. Only the host's cancel: a pool that stops lets the task
+            // in progress go on to its next safepoint, as before.
+            Ok(v) if !fiber.is_unwinding() && self.core.host_cancel_requested() => {
+                self.release(v);
+                Err(self.cancel_unwind(fiber, span))
+            }
             Ok(v) => match self
                 .core
                 .host_result_mismatch(id.0 as usize, body, type_args, &v)

@@ -512,7 +512,10 @@ fn main() {
     let handle = vm.cancel_handle();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(100));
-        handle.cancel();
+        // `cancel` says whether a run was in progress; it is false until `run_main` starts.
+        while !handle.cancel() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     });
     // Ends after about 100 ms, not after 30 seconds.
     assert!(matches!(vm.run_main(), Err(colibri::Error::Cancelled { .. })));
@@ -522,27 +525,48 @@ fn main() {
 What it does depends on what the `Vm` is doing:
 
 - **Running code** (a loop in `main`, a callback, a coroutine inside a `tick`) stops at the next
-  safepoint, every few thousand steps, and unwinds like a panic: its `defer` statements and `Drop`
-  hooks run. The entry that was running (`run_main`, `call`, `tick`, `load_source`) returns
+  safepoint, every few thousand steps, and unwinds like a panic that the script cannot catch. The
+  entry that was running (`run_main`, `call`, `tick`, `load_source`) returns
   `Err(Error::Cancelled { location, stack, .. })`, with the place where the script stopped.
-- **Waiting** ends at once, without waiting for its time: `wait(seconds)` on the main fiber, a
-  `join`, a channel receive or send, a `select`, a host call that waits for a background operation
-  (`Ctx::run_async`; the operation is given up as a cancelled waiter's is), and the sleep of the
-  event loop. During `run_main` such a wait ends the call with `Err(Error::Cancelled)`.
+- **Waiting** ends at once, without waiting for its time: `wait(seconds)` on the main fiber or in
+  a coroutine, a `join`, a channel receive or send, a `select`, a `Mutex` lock, a host call that
+  waits for a background operation (`Ctx::run_async`; the operation is given up as a cancelled
+  waiter's is), and the sleep of the event loop. `time.sleep` of the standard library ends at once
+  too.
+- **A host function that blocks** its own thread is not interrupted, but the run ends as soon as
+  it returns, whatever it returned. A host function that waits should wait on
+  `cx.cancel_handle()` (`handle.wait(timeout)` blocks until the run is cancelled or the time
+  passes, and says which) instead of sleeping, as `time.sleep` does.
+- **A callback** (a host function calling back into the script) that is cancelled returns
+  `Err(Error::Cancelled)` to the host function, and the whole run ends, not only the callback:
+  the script that called the host function stops as it returns, even if it swallowed the error.
 - **The event loop.** `run_event_loop` (and `run_event_loop_polling`) returns
   `Err(Error::Cancelled)` as soon as the cancel arrives, also when every coroutine is asleep in a
-  `wait(30)` (`location` is `None` then: nothing was running). The coroutines that are alive stay
-  alive, as after a panic in the loop; `vm.cancel_coroutines()` or `vm.shutdown()` ends them,
-  running their `defer`s.
+  `wait(30)` (`location` is `None` then: nothing was running).
 
-A cancel is taken by the run it ends, and the `Vm` stays usable: the next `run_main`, `call` or
-`run_event_loop` is not cancelled. A cancel that arrives while nothing runs is kept and ends the
-next run at once, so a host that cancels "whatever is running" should call `handle.reset()` before
-it starts the next block (or only cancel a run it knows is in progress). `handle.is_cancelled()`
-says whether one is pending. `time.sleep` and a host function that blocks its own thread are not
-interrupted; the cancel takes effect when they return. `Vm::stop_handle()`, which older embedders
-use (`#[doc(hidden)]`), still works as it did: it reports `BudgetExhausted` and does not wake
-waits.
+The script's `defer` statements and `Drop` hooks run as the cancel unwinds it, and they run to
+their end: a `defer` that waits, or that works for a while, is not cut short by the cancel that
+started the unwind.
+
+A cancel is for the run in progress: the outermost entry from the host, or a `run_event_loop` with
+its ticks. `handle.cancel()` returns whether there was one. A cancel made while nothing runs, or
+one that loses the race with the end of the run, does nothing; it never ends a later run, so a
+host can cancel "whatever is running" without cleaning up after it. The `Vm` stays usable: the
+next `run_main`, `call` or `run_event_loop` starts clean. `handle.is_running()` and
+`handle.is_cancelled()` say whether a run is in progress and whether it was cancelled.
+
+What a cancelled run leaves behind:
+
+- **Coroutines** that it started and that were waiting stay alive, as after a panic: a later
+  `tick` or `run_event_loop` resumes them. `vm.cancel_coroutines()` (or `vm.shutdown()`) ends
+  them, running their `defer`s. The coroutine that was running when the cancel came is unwound
+  with the run.
+- **Thread tasks** (`task.run`) are not stopped: a `join` on one is cancelled, but the task runs
+  on its worker thread until it ends, or until `vm.shutdown()` (or dropping the `Vm`) stops the
+  pool.
+
+`Vm::stop_handle()`, which older embedders use (`#[doc(hidden)]`), still works as it did, side by
+side with a `CancelHandle`: it reports `BudgetExhausted` and does not wake waits.
 
 ## Coroutines and `tick`
 
