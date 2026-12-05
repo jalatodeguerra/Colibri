@@ -243,7 +243,7 @@ mod tests {
         }
         assert!(!text.contains("colibri-check"), "{text}");
         assert!(unpatched(&text, &names).is_empty());
-        assert_eq!(unpatched(&text, &["colibri-core"]), ["colibri-core"]);
+        assert_eq!(unpatched(&text, &["colibri-check"]), ["colibri-check"]);
         // The runner's manifest patches each of them with the very same lines.
         let generated = r#gen::generate(&path_engine(), &[]).unwrap().cargo_toml;
         for name in r#gen::ENGINE_CRATES {

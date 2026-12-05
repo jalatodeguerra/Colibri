@@ -247,9 +247,14 @@ colibri-std = "0.1"
 colibri-syntax = "0.1"
 ```
 
-The runner patches each of these engine crates to the same Colibri source as `colibri-runtime`:
-`colibri-runtime`, `colibri-std`, `colibri-syntax`, `colibri-core`, `colibri-check`,
-`colibri-bind` and `colibri-pack`. They all have the version of the Colibri workspace (`0.1.x`), so
+The crates a binding may depend on are the ones an embedder uses: `colibri-runtime` (the
+embedding API), `colibri-std` (the standard library), `colibri-syntax` (source map, diagnostics
+and parser), `colibri-check` (the checker), `colibri-bind` (the export macros, which
+`colibri-runtime` re-exports as `colibri::export`) and `colibri-pack` (the pack format). The
+runner patches each of them to the same Colibri source as `colibri-runtime`. The other crates of
+the engine are internal to it (`colibri-core`, `colibri-vm`, and `colibri-ffi`, which a binding
+reaches through the runtime's `ffi` feature): `colibri` refuses a binding crate that names one of
+them, however it names it. The supported crates all have the version of the Colibri workspace (`0.1.x`), so
 `"0.1"` matches, and the binding, the runner and `colibri` build one copy of each. (Naming them by a
 `path` to a checkout, even the same checkout, is how two copies of one crate end up in the lock
 when the two paths reach the tree in different ways, through a symlink for one: cargo does not

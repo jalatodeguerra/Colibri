@@ -854,17 +854,26 @@ fn run_cargo(
     Err(message)
 }
 
-/// Refuses a lock with two packages of one engine crate (`colibri-runtime`, `colibri-std`, ...):
-/// values of one runtime are not those of the other, so a binding would never meet the engine.
+/// Refuses a lock with two packages of one engine crate (`colibri-runtime`, `colibri-std`, ...,
+/// and the internal ones): values of one runtime are not those of the other, so a binding would
+/// never meet the engine.
 fn check_one_runtime(lock: &str) -> Result<(), String> {
-    for name in super::r#gen::ENGINE_CRATES {
-        let count = lock
-            .lines()
-            .filter(|l| l.trim() == format!("name = \"{name}\""))
-            .count();
+    use super::r#gen::{ENGINE_CRATES, INTERNAL_ENGINE_CRATES};
+    for name in ENGINE_CRATES.iter().chain(INTERNAL_ENGINE_CRATES) {
+        let needle = format!("name = \"{name}\"");
+        let count = lock.lines().filter(|l| l.trim() == needle).count();
         if count > 1 {
+            let fix = if INTERNAL_ENGINE_CRATES.contains(name) {
+                format!(
+                    "a binding crate must not depend on `{name}`, which is internal to the engine: it names `colibri-runtime = \"0.1\"`, which the runner patches to its own"
+                )
+            } else {
+                format!(
+                    "a binding crate must name `{name} = \"0.1\"` (not a path, a git url or another version); the runner patches it to its own"
+                )
+            };
             return Err(format!(
-                "the Rust bindings of this project build two copies of `{name}`, so they could never meet the engine\n  a binding crate must name `{name} = \"0.1\"` (not a path, a git url or another version); the runner patches it to its own"
+                "the Rust bindings of this project build two copies of `{name}`, so they could never meet the engine\n  {fix}"
             ));
         }
     }
@@ -1073,8 +1082,9 @@ mod tests {
         for name in [
             "colibri-std",
             "colibri-syntax",
-            "colibri-core",
             "colibri-check",
+            "colibri-bind",
+            "colibri-pack",
         ] {
             let one = format!("[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
             assert!(check_one_runtime(&one).is_ok());
@@ -1084,6 +1094,21 @@ mod tests {
                 "{message}"
             );
             assert!(message.contains(&format!("{name} = \"0.1\"")), "{message}");
+        }
+        // And the internal ones, which a binding must not name at all.
+        for name in ["colibri-core", "colibri-vm", "colibri-ffi"] {
+            let one = format!("[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+            assert!(check_one_runtime(&one).is_ok());
+            let message = check_one_runtime(&format!("{one}\n{one}")).unwrap_err();
+            assert!(
+                message.contains(&format!("two copies of `{name}`")),
+                "{message}"
+            );
+            assert!(
+                message.contains("internal to the engine")
+                    && !message.contains(&format!("{name} = \"0.1\"")),
+                "{message}"
+            );
         }
     }
 

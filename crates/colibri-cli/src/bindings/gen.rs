@@ -83,7 +83,11 @@ pub fn resolve_crates(
                 crate_name,
                 version,
             } => {
-                if let Some(engine) = ENGINE_CRATES.iter().find(|c| **c == crate_name) {
+                if let Some(engine) = ENGINE_CRATES
+                    .iter()
+                    .chain(INTERNAL_ENGINE_CRATES)
+                    .find(|c| **c == crate_name)
+                {
                     errors.push(format!(
                         "the Rust dependency `{}` is `{engine}` itself: a binding is a crate that depends on it",
                         dep.name
@@ -176,6 +180,11 @@ fn package_of(text: &str, shown: &str) -> Result<String, String> {
             "`{shown}/Cargo.toml` takes `{at}` from a workspace; write the fields out in the crate's own manifest (the runner builds it outside that workspace)"
         ));
     }
+    if let Some(internal) = names_internal_engine_crate(table) {
+        return Err(format!(
+            "`{shown}/Cargo.toml` names `{internal}`, which is internal to the engine; a binding depends on `colibri-runtime = \"0.1\"` (and `colibri-std`, `colibri-syntax`, `colibri-check`, `colibri-bind` or `colibri-pack`) instead"
+        ));
+    }
     if let Some((engine, how)) = names_engine_crate_by_path_or_git(table) {
         return Err(format!(
             "`{shown}/Cargo.toml` names `{engine}` by {how}, which would build a second copy of it next to the runner's; write `{engine} = \"0.1\"` (or `{{ version = \"0.1\", default-features = false }}`) and the runner patches it to its own"
@@ -256,6 +265,25 @@ fn engine_crate(name: &str) -> Option<&'static str> {
     ENGINE_CRATES.iter().copied().find(|c| *c == name)
 }
 
+/// The internal engine crate ([`INTERNAL_ENGINE_CRATES`]) that a dependency table of the
+/// manifest names in any way (by version, path or git, also renamed with `package`), if any.
+fn names_internal_engine_crate(table: &DeTable<'_>) -> Option<&'static str> {
+    for section in dependency_sections(table) {
+        for (key, value) in section {
+            let renamed = value
+                .get_ref()
+                .as_table()
+                .and_then(|spec| field(spec, "package"))
+                .and_then(DeValue::as_str);
+            let name = renamed.unwrap_or(key.get_ref().as_ref());
+            if let Some(internal) = INTERNAL_ENGINE_CRATES.iter().copied().find(|c| *c == name) {
+                return Some(internal);
+            }
+        }
+    }
+    None
+}
+
 /// The engine crate and `"path"` or `"git"` if a dependency table of the manifest names an
 /// engine crate that way (the first one found).
 fn names_engine_crate_by_path_or_git(table: &DeTable<'_>) -> Option<(&'static str, &'static str)> {
@@ -328,16 +356,23 @@ pub(super) fn engine_crates_named(dir: &Path) -> Vec<&'static str> {
 /// The engine crates that a binding crate may name as `"0.1"` (its own version requirement
 /// matches the workspace's `0.1.x`): the runner and the crate's `.cargo/config.toml` patch each
 /// to the engine source, so that the binding, the runner and `colibri` build one copy of each.
-/// `colibri-runtime` first: a binding always names it.
+/// These are the crates an embedder can depend on: the embedding API, the standard library, the
+/// parser and checker, the export macros and the pack format. `colibri-runtime` first: a binding
+/// always names it.
 pub(super) const ENGINE_CRATES: &[&str] = &[
     "colibri-runtime",
     "colibri-std",
     "colibri-syntax",
-    "colibri-core",
     "colibri-check",
     "colibri-bind",
     "colibri-pack",
 ];
+
+/// The engine crates that `colibri-runtime` is built from and that a binding crate must not name
+/// at all: their API is not the embedding API (`colibri-core` and `colibri-vm` are not
+/// published; `colibri-ffi` is reached through the runtime's `ffi` feature). They are in the
+/// runner's tree through `colibri-runtime`, so a second copy is still refused in the lock.
+pub(super) const INTERNAL_ENGINE_CRATES: &[&str] = &["colibri-core", "colibri-vm", "colibri-ffi"];
 
 /// The files of the workspace for these binding crates and this engine source.
 pub fn generate(engine: &Engine, crates: &[BindingCrate]) -> Result<Generated, String> {
@@ -649,11 +684,10 @@ mod tests {
     }
 
     /// The engine crates a binding may name, spelled out (not read from `ENGINE_CRATES`).
-    const PATCHED: [&str; 7] = [
+    const PATCHED: [&str; 6] = [
         "colibri-runtime",
         "colibri-std",
         "colibri-syntax",
-        "colibri-core",
         "colibri-check",
         "colibri-bind",
         "colibri-pack",
@@ -1138,6 +1172,43 @@ mod tests {
     }
 
     #[test]
+    fn an_internal_engine_crate_is_refused_however_it_is_named() {
+        for internal in ["colibri-core", "colibri-vm", "colibri-ffi"] {
+            for (how, dep) in [
+                ("version", format!("{internal} = \"0.1\"")),
+                ("table", format!("{internal} = {{ version = \"0.1\" }}")),
+                ("path", format!("{internal} = {{ path = \"/x\" }}")),
+                (
+                    "renamed",
+                    format!("other = {{ package = \"{internal}\", version = \"0.1\" }}"),
+                ),
+            ] {
+                let text = GOOD.replace(
+                    "colibri-runtime = \"0.1\"",
+                    &format!("colibri-runtime = \"0.1\"\n{dep}"),
+                );
+                let message = refusal(&format!("{internal}-{how}"), &text);
+                assert!(
+                    message.contains(&format!("names `{internal}`, which is internal")),
+                    "{internal} {how}: {message}"
+                );
+                assert!(message.contains("colibri-runtime = \"0.1\""), "{message}");
+            }
+            let errors = resolve_crates(
+                &deps(&format!(
+                    "x = {{ binding = \"{internal}\", version = \"0.1\" }}"
+                )),
+                Path::new("/p"),
+            )
+            .unwrap_err();
+            assert!(
+                errors[0].contains(&format!("is `{internal}` itself")),
+                "{errors:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_engine_crates_a_crate_names_are_found_through_its_path_dependencies() {
         let tree = Tree::new(
             "named",
@@ -1198,6 +1269,33 @@ mod tests {
             );
         }
         assert_eq!(ENGINE_CRATES[0], "colibri-runtime");
+        for name in INTERNAL_ENGINE_CRATES {
+            assert!(
+                crates.join(name).join("Cargo.toml").is_file(),
+                "{name} is a crate of the workspace"
+            );
+            assert!(!ENGINE_CRATES.contains(name), "{name}");
+        }
+        // Every library crate of the engine is in one list or the other, except the tools.
+        let tools = [
+            "colibri-cli",
+            "colibri-lsp",
+            "colibri-dap",
+            "colibri-web",
+            "colibri-ffi-testlib",
+            "colibri-runner-fixture",
+        ];
+        for entry in std::fs::read_dir(&crates).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            if !name.starts_with("colibri-") || tools.contains(&name.as_str()) {
+                continue;
+            }
+            assert!(
+                ENGINE_CRATES.contains(&name.as_str())
+                    || INTERNAL_ENGINE_CRATES.contains(&name.as_str()),
+                "{name} is in neither list"
+            );
+        }
     }
 
     #[test]

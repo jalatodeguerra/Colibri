@@ -456,7 +456,6 @@ fn bindings_writes_the_cargo_config_of_the_crate_and_the_runner_stays_valid() {
     for name in [
         "colibri-std",
         "colibri-syntax",
-        "colibri-core",
         "colibri-check",
         "colibri-bind",
         "colibri-pack",
