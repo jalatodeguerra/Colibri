@@ -497,7 +497,7 @@ fn tree_identity(crates: &[BindingCrate], engine: &Engine) -> String {
             text,
             "path {} {:016x}",
             r#gen::display_path(dir),
-            walk_hash(dir, &["target", ".git", "node_modules"])
+            walk_hash(dir, &["target", ".git", "node_modules", ".cargo"])
         );
     }
     match engine {
@@ -574,7 +574,9 @@ fn walk_into(h: &mut Fnv, base: &Path, rel: &Path, skip: &[&str]) {
             h.write(here.to_string_lossy().as_bytes());
             walk_into(h, base, &here, skip);
         } else {
-            if is_colibri_file(&name.to_string_lossy()) {
+            // Not inputs of the runner either: the crate's own `Cargo.lock` (the runner resolves
+            // its own, `colibri.rust.lock`), which a `cargo check` in the crate writes.
+            if is_colibri_file(&name.to_string_lossy()) || name == "Cargo.lock" {
                 continue;
             }
             h.write(b"f");

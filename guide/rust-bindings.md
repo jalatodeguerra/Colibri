@@ -10,7 +10,8 @@ native = { path = "native/" }
 
 ## Writing a binding crate
 
-A binding is an ordinary Rust crate that depends on `colibri-runtime`. It marks the Rust functions
+A binding is a Rust crate that depends on `colibri-runtime` (and builds on its own, once cargo knows
+where that is: see [Building the crate on its own](#building-the-crate-on-its-own)). It marks the Rust functions
 and types it offers with `#[colibri::export]` and gathers them in one `#[colibri::module]`
 function at the crate root. (The same attributes expose Rust to a program that [embeds
 Colibri](embedding.md#exporting-rust-types) itself; this page is about the package side.)
@@ -98,6 +99,40 @@ crate wrapping two others.
 Such a package needs a project runner: the `colibri` you installed plus your binding crates,
 built by cargo once and kept in a cache. You do not call the runner yourself.
 
+## Building the crate on its own
+
+The crate names `colibri-runtime = "0.1"`, and that crate is not on crates.io (Colibri is not
+published there). Written like this, and never as a `path` or `git` dependency (`colibri` refuses
+those, since they would build a second runtime beside the runner's), `cargo build` in the crate's
+folder cannot find it. The project runner solves it with a `[patch.crates-io]` that points the name
+at the Colibri source; `colibri bindings` writes the same patch for you, in
+`.cargo/config.toml` next to each binding crate of your project:
+
+```toml
+[patch.crates-io]
+colibri-runtime = { path = "/home/me/src/colibri/crates/colibri-runtime" }
+```
+
+With that file `cargo build`, `cargo test`, `cargo check`, `cargo clippy` and rust-analyzer work in
+the crate (start them in the crate's folder: cargo reads `.cargo/` from where it starts, so a
+workspace root above the crate does not see it). The source is the one the runner is built from:
+`COLIBRI_SOURCE`, else the tree your `colibri` was built from, else a commit of Colibri's
+repository, and the file follows it each time you run `colibri bindings` (run it again after
+you update Colibri or move the checkout).
+
+- The path is absolute and belongs to your machine, so keep `.cargo/config.toml` out of git
+  (`.cargo/config.toml` in `.gitignore`). With a commit instead of a folder the text is the same on
+  every machine and may be committed.
+- A `.cargo/config.toml` (or `.cargo/config`) that you wrote yourself is never changed. If it has a
+  `colibri-runtime` patch already, nothing happens; if it has none, `colibri bindings` prints a
+  note with the lines to add.
+- Only the crates of your own project (`path =` crates) get the file, not crates inside a git
+  dependency, and `colibri bindings --check` writes nothing.
+- The runner does not read these files, and neither a `.cargo` folder nor the `Cargo.lock` that
+  cargo writes in the crate counts as an edit of it: the runner is not rebuilt for them.
+- A repository that has several binding crates and a fixed place for Colibri can commit a
+  relative path instead (`examples/bindings/native/.cargo/config.toml` does).
+
 ## An example you can depend on: `sqlite`
 
 [`packages/sqlite`](../packages/sqlite) is a package of this kind that is meant to be used: SQLite
@@ -120,7 +155,8 @@ the project imports `sqlite`, not `sqlite_native`.
 ## Commands that build Rust
 
 `colibri bindings` builds the runner and writes the interface files (`native.cbi`, one for each
-key) next to the manifest. Commit them. `colibri bindings --check` fails if one is out of date. It
+key) next to the manifest, and the `.cargo/config.toml` of each binding crate
+([above](#building-the-crate-on-its-own)). Commit them. `colibri bindings --check` fails if one is out of date. It
 builds the runner to ask it for the interfaces, so it needs Rust (a CI job that runs it needs the
 toolchain, unlike `colibri check`).
 

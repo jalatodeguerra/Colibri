@@ -62,6 +62,18 @@ pub fn bindings(env: &Env, args: &Args<'_>) -> Result<bool, String> {
     if let Some(out) = args.output {
         copy_runner(&runner, out)?;
     }
+    // The crates' own `.cargo/config.toml`, so that cargo and rust-analyzer work in them. Only a
+    // command that writes: `--check` leaves the project alone.
+    if !args.check {
+        match super::engine::resolve(&env.engine) {
+            Ok(engine) => {
+                for line in super::cargoconf::write_all(&engine, &found) {
+                    eprintln!("{line}");
+                }
+            }
+            Err(e) => eprintln!("warning: no `.cargo/config.toml` for the binding crates: {e}"),
+        }
+    }
     // Asked live: what this command says is what the runner says now, whatever was kept before.
     let report = write_interfaces_with(&runner, &found, args.check, true)?;
     for path in &report.changed {

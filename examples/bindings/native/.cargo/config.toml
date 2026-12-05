@@ -1,0 +1,6 @@
+# Lets `cargo build`, `cargo test` and rust-analyzer work in this crate on its own: it names
+# `colibri-runtime = "0.1"`, which is not on crates.io, and `colibri` patches that name to its own
+# source when it builds the project runner. This is the same patch, with the path of this
+# repository (a project of your own gets such a file from `colibri bindings`).
+[patch.crates-io]
+colibri-runtime = { path = "../../../crates/colibri-runtime" }
