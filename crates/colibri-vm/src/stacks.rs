@@ -84,7 +84,8 @@ type Parking = (*mut Machine, *mut VmFiber);
 type Y = Yielder<Resume, Parking>;
 /// What a host function's stack hands back when it ends: its result, or the payload of a Rust
 /// panic it did not catch. The payload travels as a value, never as an unwinding exception
-/// across the switch (corosensei's own propagation of one is what issue 93 suspects on Windows).
+/// across the switch. (Issue 93, <https://github.com/jalatodeguerra/leo/issues/93>, was most
+/// likely not that but a stale stack limit: see `commit_switch_headroom`.)
 type Ended = Result<Result<Value, HostFault>, Box<dyn std::any::Any + Send>>;
 type Co = Coroutine<Resume, Parking, Ended, DefaultStack>;
 
@@ -251,6 +252,81 @@ fn trim_stack(_stack: &DefaultStack) -> bool {
     true
 }
 
+// ---- headroom before a switch (issue 93) ----
+
+/// How much of the current stack is committed before every switch to or from a coroutine stack.
+/// corosensei's switch path (its `resume` or `suspend` frames and the words its assembly pushes)
+/// reaches about 0.5 KiB below the caller in a debug build, so one page covers it with room to
+/// spare. The probe runs on the stack being left, a host stack too when a host function parks,
+/// so it comes out of the quarter of a host stack that callbacks may not use (`USABLE_NUM`), next
+/// to the host function's own frames: a larger probe would overflow a small host stack where the
+/// park itself fits (16 KiB did, on the smallest host stack, for any park).
+#[cfg(windows)]
+const SWITCH_HEADROOM: usize = 4 * 1024;
+
+#[cfg(windows)]
+thread_local! {
+    /// Set by [`skip_switch_headroom`] (a test that shows the defect without the headroom).
+    static SKIP_HEADROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Commits the next [`SWITCH_HEADROOM`] bytes of the stack we are on, so that the switch that
+/// follows cannot be the code that first touches its guard page.
+///
+/// On Windows a stack grows through a guard page: the first touch of it makes the kernel commit
+/// the page and lower `TEB.StackLimit`, and the exception dispatcher rejects any frame below
+/// `TEB.StackLimit` (an exception raised there is not handled: the process ends with its code,
+/// 0xe06d7363 for a Rust panic). corosensei's x86-64 Windows switch (`switch_and_link`, and
+/// `switch_yield` on the coroutine side) pushes `TEB.StackLimit` and then five more words on the
+/// same stack before it switches, and pops the saved copy into the TEB when control comes back.
+/// When one of those five pushes is the first touch of the guard page, the kernel lowers the
+/// limit after it was saved, so the switch back restores the old limit: the page just committed
+/// now lies below `TEB.StackLimit`, with no guard page left above it. Until the stack grows past
+/// that page, an exception raised from a frame in it ends the process. `enter` re-raises a host
+/// function's panic right after the switch, at that very depth, and in a debug build the switch
+/// in `enter` is the deepest point the thread's stack reaches, so a switch that touched the guard
+/// page is followed by exactly that (issue 93).
+///
+/// Here the guard page is touched before the switch, by the stack probe of a frame larger than a
+/// page (`__chkstk` touches every page between `TEB.StackLimit` and the new stack pointer in
+/// order), so the kernel lowers the limit before anything saves it, and the switch's pushes land
+/// in committed pages. The probe costs a compare when the stack is already committed that far.
+///
+/// The defect is corosensei's (0.3.4, the latest release): its switch could touch the word below
+/// the stack pointer before it saves `gs:[0x10]` (as `__chkstk` does), or save it after its last
+/// push. Once a release does, this probe can go. The test
+/// `without_the_headroom_switches_at_every_offset_keep_the_stack_limit` (in
+/// `tests/host_async.rs`, run by CI on Windows) shows the defect without the probe.
+#[cfg(windows)]
+#[inline]
+fn commit_switch_headroom() {
+    #[inline(never)]
+    fn probe() {
+        let mut room = std::mem::MaybeUninit::<[u8; SWITCH_HEADROOM]>::uninit();
+        // The frame must exist, so that its prologue probes it; nothing is written to it.
+        std::hint::black_box(room.as_mut_ptr());
+    }
+    if !SKIP_HEADROOM.with(std::cell::Cell::get) {
+        probe();
+    }
+}
+
+/// Elsewhere a switch does not depend on how far the stack is committed.
+#[cfg(not(windows))]
+#[inline(always)]
+fn commit_switch_headroom() {}
+
+/// Makes this thread's switches skip [`commit_switch_headroom`], to show the defect it prevents.
+/// For tests only: a program that sets it brings issue 93 back on Windows (it does nothing
+/// elsewhere).
+#[doc(hidden)]
+pub fn skip_switch_headroom(skip: bool) {
+    #[cfg(windows)]
+    SKIP_HEADROOM.with(|s| s.set(skip));
+    #[cfg(not(windows))]
+    let _ = skip;
+}
+
 /// Runs `imp(machine, fiber, args)` on a stack of its own. The function runs until it returns
 /// ([`Step::Done`]) or parks ([`Step::Parked`], through [`park`]). If no stack can be mapped the
 /// function runs on the caller's stack, where it cannot park.
@@ -330,7 +406,9 @@ fn enter(machine: &mut Machine, fiber: &mut VmFiber, mut parked: Parked, cancel:
     // (fact 2): `machine` and `fiber` are not touched, `co` is owned by this frame, and the host
     // function on its stack has the only references, made from `pointers`. A panic that the
     // function let through does not unwind across the switch: the body catches it and returns
-    // it as a value, so `resume` itself does not panic.
+    // it as a value, so `resume` itself does not panic. The switch must not be what touches this
+    // stack's guard page (issue 93): see `commit_switch_headroom`.
+    commit_switch_headroom();
     let outcome = co.resume(Resume {
         machine: pointers.0,
         fiber: pointers.1,
@@ -377,7 +455,9 @@ pub(crate) fn park(machine: &mut Machine, fiber: &mut VmFiber) -> bool {
     let pointers: Parking = (&mut *machine, &mut *fiber);
     // The resumer uses the machine and the fiber while this stack is parked. No reference into
     // either is used between this call and its return (fact 2), and afterwards they are used
-    // again, so the compiler must not assume they were untouched meanwhile (`black_box`).
+    // again, so the compiler must not assume they were untouched meanwhile (`black_box`). The
+    // switch must not be what touches this stack's guard page (`commit_switch_headroom`).
+    commit_switch_headroom();
     let input = yielder.suspend(pointers);
     std::hint::black_box(pointers);
     if input.machine != pointers.0 || input.fiber != pointers.1 {
@@ -503,6 +583,7 @@ pub fn on_walk_stack<R>(
         &mut stack,
         move |_: &Yielder<(), ()>, ()| catch_unwind(AssertUnwindSafe(|| walk(guard))),
     );
+    commit_switch_headroom();
     let outcome = co.scope(|mut co| match co.resume(()) {
         CoroutineResult::Return(outcome) => outcome,
         CoroutineResult::Yield(()) => unreachable!("a walk never yields"),

@@ -179,6 +179,27 @@ jobs:
       - name: Stress test of panics on host stacks (Windows, issue 93)
         if: ${{ !cancelled() && matrix.os == 'windows-latest' }}
         run: cargo test --release -p colibri-vm --test host_async -- --ignored a_stress --nocapture
+      # Issue 93, proof of the cause: the frontier sweep without the headroom that `stacks.rs`
+      # commits before a switch must fail here, with a stale TEB.StackLimit (lines that start with
+      # `issue 93:`) or the process ending with 0xe06d7363. The test passing, or failing for any
+      # other reason, turns this step red. It proves the cause and can be removed once it has
+      # been seen to pass (the debug build is the one the `test` step above made).
+      - name: Without the headroom the sweep must fail (Windows, issue 93)
+        if: ${{ !cancelled() && matrix.os == 'windows-latest' }}
+        run: |
+          cargo test -p colibri-vm --test host_async --no-run
+          status=0
+          cargo test -p colibri-vm --test host_async -- --ignored without_the_headroom --nocapture 2>&1 | tee issue93.log || status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "::error::without the headroom the sweep found no stale stack limit: the cause of issue 93 is not shown"
+            exit 1
+          fi
+          if grep -qE '^ *issue 93: |exit code: 0xe06d7363' issue93.log; then
+            echo "The defect of issue 93 is shown without the headroom (status $status)."
+          else
+            echo "::error::the sweep without the headroom failed, but not with a stale stack limit or 0xe06d7363"
+            exit 1
+          fi
       # Release builds take the VM's unchecked paths (`unchecked.rs`), which debug builds check.
       - name: VM tests and golden tests in release
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}

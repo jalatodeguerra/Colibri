@@ -119,3 +119,7 @@ pub fn walk_stacks_pooled() -> usize {
 /// There is nothing to refuse: the walks always run on the caller's stack.
 #[doc(hidden)]
 pub fn refuse_walk_stacks(_refuse: bool) {}
+
+/// There is no switch between stacks here (see `stacks::skip_switch_headroom`).
+#[doc(hidden)]
+pub fn skip_switch_headroom(_skip: bool) {}
