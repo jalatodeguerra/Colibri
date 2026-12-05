@@ -16,6 +16,7 @@ line with the operator (`let c = a -`) or wrap the expression in parentheses to 
 
 - [Programs and scripts](#programs-and-scripts)
 - [Bindings and constants](#bindings-and-constants)
+- [Reserved words](#reserved-words)
 - [Types and numbers](#types-and-numbers)
 - [Strings](#strings)
 - [Tuples, ranges and type aliases](#tuples-ranges-and-type-aliases)
@@ -119,6 +120,51 @@ shadowed
 set is a reference, so `let xs = []` followed by `xs.push(1)` is fine, and a `let mut xs` that is
 never assigned gets an `unused mut` warning: remove the `mut`. The same goes for a `mut` parameter
 that the function never changes.
+
+## Reserved words
+
+These words belong to the language, so none of them can be the name of a variable, a function,
+a parameter, a type, a field or a variant:
+
+```text
+and as break class const continue defer else enum err extern
+false fn for go if impl import in interface is let match mut
+none not ok or pub return self some struct test true type
+unsafe weak while
+```
+
+Three more are reserved without doing anything (yet), so that a later version can use them
+without breaking a program that has them as names:
+
+```text
+borrow own var
+```
+
+`var` only gets a clearer error: Colibri has no `var`, a mutable binding is `let mut`. Where a
+name is declared, in a struct literal or in a pattern, a reserved word is an error; after a `.` it
+is read as a plain name.
+
+A field that must have one of these names in JSON (`"own"`, `"type"`) gets another name in
+Colibri and the key from `@rename`:
+
+```colibri
+import json
+
+struct Share {
+    @rename("own") owner: str
+    @rename("type") kind: str
+}
+
+fn main() -> Result[()] {
+    let share = Share { owner: "ana", kind: "link" }
+    print(json.encode(share)?)
+    return ok(())
+}
+```
+
+```output
+{"own":"ana","type":"link"}
+```
 
 ## Types and numbers
 

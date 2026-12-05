@@ -21,6 +21,8 @@ tests/golden/messages/names_reserved_param.colibri
 tests/golden/messages/names_reserved_some.colibri
 tests/golden/messages/syntax_and_or_words.colibri
 tests/golden/messages/syntax_elif.colibri
+tests/golden/messages/syntax_field_named_own.colibri
+tests/golden/messages/syntax_field_named_type_in_a_literal.colibri
 tests/golden/messages/syntax_increment.colibri
 tests/golden/messages/syntax_let_without_value.colibri
 tests/golden/messages/syntax_missing_paren.colibri

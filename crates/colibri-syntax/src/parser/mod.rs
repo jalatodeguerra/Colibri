@@ -358,7 +358,18 @@ impl<'a> Parser<'a> {
                         "`{word}` is reserved (`ok`, `err` and `some` are keywords of `Option` and `Result`) and cannot be used as a name"
                     )
                 } else {
-                    format!("`{word}` is a reserved word and cannot be used as a name")
+                    let mut hint =
+                        format!("`{word}` is a reserved word and cannot be used as a name");
+                    if matches!(word, "own" | "borrow") {
+                        hint.push_str(" (it is kept for a future feature and has no use yet)");
+                    }
+                    if what == "a field name" {
+                        // The usual reason to want the word: a JSON key or a protocol field.
+                        hint.push_str(&format!(
+                            "; give the field another name, and to keep `{word}` as its JSON key add `@rename`: `@rename(\"{word}\") {word}_value: str`"
+                        ));
+                    }
+                    hint
                 };
                 let diag = Diagnostic::error(message, self.found_span()).with_hint(hint);
                 self.fail(diag)
