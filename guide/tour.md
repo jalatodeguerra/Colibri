@@ -219,7 +219,8 @@ none
 ## Strings
 
 A `str` is immutable UTF-8. `{expr}` interpolates any value that can be shown, with an optional
-format after `:`. `{{` and `}}` are literal braces. Raw strings (`r"..."`, `r#"..."#`) do not
+format after `:`. `{{` and `}}` are literal braces, and so are the escapes `\{` and `\}`, which read better
+when the text is JSON-like: `"\{\"id\": {id}\}"` is `{"id": 5}` for an `id` of 5. Raw strings (`r"..."`, `r#"..."#`) do not
 interpolate or escape, and `"""` strings span lines. Indexing a string by integer is not
 allowed; slice by byte range or iterate `chars()`.
 
