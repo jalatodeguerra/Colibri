@@ -1,0 +1,36 @@
+import regex
+
+fn must(pattern: str) -> regex.Regex {
+    match regex.compile(pattern) {
+        ok(re) => return re
+        err(e) => panic("bad pattern: {e.message()}")
+    }
+}
+
+fn main() {
+    print(regex.escape("plain"))
+    print(regex.escape(""))
+    print(regex.escape("a.b*c+d?"))
+    print(regex.escape(r"(x)[y]{z}|^$\"))
+    print(regex.escape("héllo 中 #-&~"))
+
+    // The escaped text matches itself and only itself.
+    let text = "1+1=2 (really?)"
+    let re = must("^" + regex.escape(text) + "$")
+    print(re.is_match(text))
+    print(re.is_match("1+1=2 (really)"))
+    print(must("a.c").is_match("abc"))
+    print(must(regex.escape("a.c")).is_match("abc"))
+    print(must(regex.escape("a.c")).is_match("xa.cx"))
+}
+
+// expect: plain
+// expect:
+// expect: a\.b\*c\+d\?
+// expect: \(x\)\[y\]\{z\}\|\^\$\\
+// expect: héllo 中 \#\-\&\~
+// expect: true
+// expect: false
+// expect: true
+// expect: false
+// expect: true
