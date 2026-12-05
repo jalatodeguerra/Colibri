@@ -372,12 +372,12 @@ fn shape_hint(v: &VariantDef) -> String {
     }
 }
 
-/// The name of a struct or enum, for messages.
 /// Whether `v` is the `none` of an `Option`.
 fn is_none(v: &Value) -> bool {
     matches!(v.kind(), ValueKind::Enum { ty, payload, .. } if ty == OPTION_TYPE && payload.is_empty())
 }
 
+/// The name of a struct or enum, for messages.
 fn type_name(defs: &[TypeDef], id: TypeId) -> String {
     defs.get(id.0 as usize)
         .map_or_else(|| "?".to_string(), |d| d.display_name().into_owned())
