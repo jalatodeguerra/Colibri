@@ -22,7 +22,7 @@ name = "native"
 edition = "2024"
 
 [dependencies]
-colibri-runtime = "0.1"
+colibri-runtime = { version = "0.1", default-features = false }
 ```
 
 ```rust
@@ -130,6 +130,15 @@ you update Colibri or move the checkout).
   dependency, and `colibri bindings --check` writes nothing.
 - The runner does not read these files, and neither a `.cargo` folder nor the `Cargo.lock` that
   cargo writes in the crate counts as an edit of it: the runner is not rebuilt for them.
+- A binding crate writes `default-features = false` for `colibri-runtime`, as the manifest above
+  does. That leaves out the C FFI (`extern` blocks in scripts), which brings in `libffi`, a C
+  library with its own build: with it, `cargo check --target x86_64-pc-windows-msvc` from Linux
+  stops in `libffi-sys`, and without it the crate (a binding never needs the FFI; it is the
+  scripts that do) checks for any target your Rust has. The program does not lose anything: the
+  runner is built with `colibri`'s own features, where the FFI is on, and cargo takes the union
+  of the features, so a script of the project can still use `extern` blocks. Cargo, not
+  `colibri`, decides this, so the same holds for a crate that leaves the line as `"0.1"`: it
+  runs the same, it only keeps `libffi` in its own build.
 - A repository that has several binding crates and a fixed place for Colibri can commit a
   relative path instead (`examples/bindings/native/.cargo/config.toml` does).
 

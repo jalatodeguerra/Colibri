@@ -178,7 +178,7 @@ fn package_of(text: &str, shown: &str) -> Result<String, String> {
     }
     if let Some(how) = names_runtime_by_path_or_git(table) {
         return Err(format!(
-            "`{shown}/Cargo.toml` names `colibri-runtime` by {how}, which would build a second copy of the runtime next to the runner's; write `colibri-runtime = \"0.1\"` and the runner patches it to its own"
+            "`{shown}/Cargo.toml` names `colibri-runtime` by {how}, which would build a second copy of the runtime next to the runner's; write `colibri-runtime = \"0.1\"` (or `{{ version = \"0.1\", default-features = false }}`) and the runner patches it to its own"
         ));
     }
     Ok(name.to_string())

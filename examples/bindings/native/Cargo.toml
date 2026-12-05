@@ -6,6 +6,6 @@ edition = "2024"
 publish = false
 
 [dependencies]
-colibri-runtime = "0.1"
+colibri-runtime = { version = "0.1", default-features = false }
 unicode-segmentation = "1.13"
 unicode-width = "0.2"

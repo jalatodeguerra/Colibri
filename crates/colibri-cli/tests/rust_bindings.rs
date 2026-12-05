@@ -678,3 +678,25 @@ fn bindings_and_test_reach_cargo_for_a_library_package() {
     assert!(stderr.contains("cargo was not found"), "{stderr}");
     assert!(!stderr.contains("main.colibri"), "{stderr}");
 }
+
+/// A binding crate takes `colibri-runtime` without the C FFI: libffi's C build does not
+/// cross-check for Windows from Linux, and the final runner gets the feature from `colibri-lang`
+/// anyway (cargo unifies it). The crates of this repository are the pattern the guide shows.
+#[test]
+fn the_binding_crates_of_this_repository_turn_the_ffi_feature_off() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for manifest in [
+        "examples/bindings/native/Cargo.toml",
+        "packages/sqlite/native/Cargo.toml",
+    ] {
+        let text = fs::read_to_string(root.join(manifest)).unwrap();
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("colibri-runtime"))
+            .unwrap_or_else(|| panic!("{manifest} names no colibri-runtime"));
+        assert!(
+            line.contains("version = \"0.1\"") && line.contains("default-features = false"),
+            "{manifest}: {line}"
+        );
+    }
+}
