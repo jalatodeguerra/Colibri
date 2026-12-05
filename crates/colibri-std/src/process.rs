@@ -188,7 +188,7 @@ fn text(bytes: Vec<u8>) -> String {
 
 /// The command, with the environment of this program: the process's own (or the fixed one the
 /// `Vm` was built with, and nothing of the host's) plus whatever
-/// `os.set_env` changed, then the options' own variables on top. A fixed environment on Windows
+/// `os.set_env` and `os.unset_env` changed, then the options' own variables on top. A fixed environment on Windows
 /// still gets the few system variables from the host (see [`system_variables`]).
 ///
 /// `raw` is text appended to the command line exactly as it is, after the arguments, with no
@@ -222,7 +222,12 @@ fn command(
             cmd.envs(system_variables(vars, |name| std::env::var_os(name)));
             cmd.envs(vars);
         }
-        cmd.envs(&state.env_overrides);
+        for (name, value) in &state.env_overrides {
+            match value {
+                Some(v) => cmd.env(name, v),
+                None => cmd.env_remove(name),
+            };
+        }
     }
     cmd.envs(&opts.env);
     #[cfg(unix)]

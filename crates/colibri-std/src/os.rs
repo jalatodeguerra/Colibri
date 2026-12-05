@@ -20,7 +20,7 @@ error_kind!(
 
 pub(crate) fn lookup(state: &State, name: &str) -> Option<String> {
     if let Some(v) = state.env_overrides.get(name) {
-        return Some(v.clone());
+        return v.clone();
     }
     match &state.env {
         EnvSource::Process => std::env::var(name).ok(),
@@ -76,7 +76,12 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
                     }
                     EnvSource::Fixed(vars) => all.extend(vars.clone()),
                 }
-                all.extend(state.env_overrides.clone());
+                for (name, value) in &state.env_overrides {
+                    match value {
+                        Some(v) => all.insert(name.clone(), v.clone()),
+                        None => all.remove(name),
+                    };
+                }
             }
             all
         }),
@@ -89,10 +94,19 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             ["name", "value"],
             |cx: &mut Ctx, name: String, value: String| {
                 if let Some(state) = cx.state_mut::<State>() {
-                    state.env_overrides.insert(name, value);
+                    state.env_overrides.insert(name, Some(value));
                 }
             },
         ),
+    )?;
+    // Hides a variable from this program and the programs it starts, as `set_env` shows one.
+    needs(
+        Cap::Os,
+        m.register_fn_named("unset_env", ["name"], |cx: &mut Ctx, name: String| {
+            if let Some(state) = cx.state_mut::<State>() {
+                state.env_overrides.insert(name, None);
+            }
+        }),
     )?;
     // The script's own arguments: the host hands them over, so they need no capability.
     plain(m.register_fn_named("args", [], |cx: &mut Ctx| {

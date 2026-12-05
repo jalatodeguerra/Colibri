@@ -304,6 +304,10 @@ const OS: Table = &[
         "Sets a variable for this program: `os.env` and `os.vars` give the new value from then on, and the programs it starts (`process`) get it. It changes the program's own view only: the environment of the operating-system process, which other programs and the shell that started it see, is not touched, and a thread task does not see it: it starts from the environment of the process, not from the `set_env` calls of the code that started it.",
     ),
     (
+        "unset_env",
+        "Removes a variable for this program, as `set_env` sets one: `os.env` gives `none` and `os.vars` leaves it out from then on, and the programs it starts (`process`) do not get it, even when the process's own environment has it (a later `set_env` brings it back). It changes the program's own view only: the environment of the operating-system process is not touched, and a thread task does not see it. Unsetting a variable that is not set does nothing.",
+    ),
+    (
         "args",
         "The arguments of the program: what the host handed it, in order. The module `args` has a parser for them.",
     ),
