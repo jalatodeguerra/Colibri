@@ -1630,6 +1630,8 @@ fn main() {
                 "find_from",
                 "is_char_boundary",
                 "get",
+                "is_ascii",
+                "char_count",
                 "repeat",
                 "lines",
             ],
