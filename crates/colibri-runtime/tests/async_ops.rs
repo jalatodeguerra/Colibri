@@ -1271,3 +1271,47 @@ fn main() {
     assert_eq!(out.contents(), "job done\nmain done\n");
     assert!(stuck.ended.load(Ordering::SeqCst));
 }
+
+/// Once `main` has returned, a coroutine that joins one blocked in `run_async_background` waits
+/// like it: neither keeps the run alive, and shutdown cancels both, so the code after the `join`
+/// does not run.
+#[test]
+fn a_coroutine_joining_one_in_run_async_background_after_main_does_not_keep_the_run_alive() {
+    let (mut vm, out, stuck) = vm_with_stuck_work();
+    vm.load_source(
+        "a.colibri",
+        r#"
+fn job() {
+    stuck_background()
+    print("job done")
+}
+fn watcher(c: Coroutine[()]) {
+    c.join()
+    print("watcher done")
+}
+fn main() {
+    let c = go job()
+    go watcher(c)
+    while !stuck_started() {
+        wait(0.001)
+    }
+    print("main done")
+}
+"#,
+    )
+    .unwrap();
+    vm.run_main().unwrap();
+    let began = std::time::Instant::now();
+    vm.run_event_loop().unwrap();
+    assert!(
+        began.elapsed() < Duration::from_secs(30),
+        "the loop waited for the work"
+    );
+    assert_eq!(vm.coroutine_count(), 2);
+    vm.shutdown();
+    assert_eq!(vm.coroutine_count(), 0);
+    drop(vm);
+    assert_eq!(out.contents(), "main done\n");
+    assert!(!stuck.ended.load(Ordering::SeqCst));
+    let _ = stuck.release.send(());
+}

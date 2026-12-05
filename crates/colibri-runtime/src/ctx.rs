@@ -192,10 +192,11 @@ impl<'a> Ctx<'a> {
     /// folder dialog or a connection that waits for the next event.
     ///
     /// It does not change how the program behaves otherwise: until then the coroutine is
-    /// suspended and the others run, a cancel of it is handled as for `run_async`, and a
-    /// `join` of it, or a `main` that itself waits in this call, still waits for the work (the
-    /// run is not over while something waits for it). Only a coroutine that nobody waits for
-    /// is dropped at the end. It does not help a thread task: a pool shutdown waits for its
+    /// suspended and the others run, a cancel of it is handled as for `run_async`, and a `main`
+    /// that joins it, or that itself waits in this call, still waits for the work (the run is
+    /// not over while `main` runs). Once `main` has returned, a coroutine that joins it waits
+    /// the same way and does not keep the program alive either: when nothing else is left, both
+    /// are cancelled. It does not help a thread task: a pool shutdown waits for its
     /// workers. For a result that arrives on its own, a [`crate::StrChannel`] that the host
     /// feeds is the other way: a coroutine that only receives from it does not keep the program
     /// alive either.

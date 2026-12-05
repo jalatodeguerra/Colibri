@@ -212,8 +212,10 @@ coroutine blocked in it does not keep the program alive: when `main` has returne
 coroutine has finished (or waits like this one), the run ends, the coroutine is cancelled (its
 Rust frames unwind) and the thread of the closure is abandoned, as for a cancelled `run_async`. In
 every other way it is `run_async`: the other coroutines run meanwhile, a cancel works the same, and a
-`join` of the coroutine, or a `main` that waits in the call itself, still waits for the work, since
-the run is not over while something waits for it. It is opt-in; a plain `run_async` is waited for
+`main` that joins the coroutine, or waits in the call itself, still waits for the work, since the run
+is not over while `main` runs. Once `main` has returned, a coroutine that joins it does not keep the
+program alive either: when nothing else is left, both are cancelled, and the code after the `join`
+does not run. It is opt-in; a plain `run_async` is waited for
 as described above. It does not help a thread task, which is waited for at the end of the program
 either way. A wait whose result arrives on its own can use the other way instead: a `StrChannel`
 that the host feeds (a thread sends into it) and a Colibri coroutine that receives from it. A
