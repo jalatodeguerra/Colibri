@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// The program: three coroutines each run a program that writes its process number into a
-/// file and then becomes a 60-second sleep; main waits (up to 20 s) for all three files, then
+/// file (written aside and renamed, so that the file never exists empty) and then becomes a 60-second sleep; main waits (up to 20 s) for all three files, then
 /// ends the program the way `ending` says.
 fn program(dir: &str, ending: &str) -> String {
     format!(
@@ -19,13 +19,13 @@ import fs
 import os
 
 fn by_run() {{
-    let _ = process.run("sh", ["-c", "echo $$ > {dir}/run.pid; exec sleep 60"])
+    let _ = process.run("sh", ["-c", "echo $$ > {dir}/run.tmp && mv {dir}/run.tmp {dir}/run.pid; exec sleep 60"])
 }}
 fn by_shell() {{
-    let _ = process.shell("echo $$ > {dir}/shell.pid; exec sleep 60")
+    let _ = process.shell("echo $$ > {dir}/shell.tmp && mv {dir}/shell.tmp {dir}/shell.pid; exec sleep 60")
 }}
 fn by_status() {{
-    let _ = process.status("sh", ["-c", "echo $$ > {dir}/status.pid; exec sleep 60"])
+    let _ = process.status("sh", ["-c", "echo $$ > {dir}/status.tmp && mv {dir}/status.tmp {dir}/status.pid; exec sleep 60"])
 }}
 
 fn main() {{
