@@ -70,7 +70,12 @@ fn render_one(diag: &Diagnostic, map: &SourceMap, files: &mut Files<'_>, color: 
     };
     let range = |s: Span| (s.file.0, s.start as usize..s.end as usize);
     let mut report = Report::build(kind, range(diag.span))
-        .with_config(ariadne::Config::default().with_color(color))
+        .with_config(
+            ariadne::Config::default()
+                .with_color(color)
+                // Spans are byte offsets; ariadne reads them as characters unless told.
+                .with_index_type(ariadne::IndexType::Byte),
+        )
         .with_message(&diag.message)
         .with_label(Label::new(range(diag.span)).with_message(&diag.message));
     // A label in a file the map does not have (the prelude, a host interface) cannot be shown
@@ -107,5 +112,47 @@ mod tests {
         assert!(text.contains("unknown name `y`"));
         assert!(text.contains("t.colibri"));
         assert!(text.contains("did you mean"));
+    }
+
+    /// The `file:line:col` heading and the snippet line of the report for the first `needle`.
+    fn render_at(text: &str, needle: &str) -> String {
+        let mut map = SourceMap::new();
+        let f = map.add_file("m.colibri", text);
+        let start = text.find(needle).unwrap();
+        let d = Diagnostic::error(
+            "bad",
+            Span::new(f, start as u32, (start + needle.len()) as u32),
+        );
+        render_diagnostic(&d, &map, false)
+    }
+
+    #[test]
+    fn columns_after_multibyte_text_are_characters() {
+        for prefix in [
+            "\u{e9}",
+            "\u{4e2d}\u{6587}",
+            "\u{1f600}",
+            "a\u{e9}\u{1f600}z",
+        ] {
+            let line = format!("let a = \"{prefix}\" + BAD");
+            let text = format!("fn main() {{\n{line}\n}}\n");
+            let col = line.chars().count() - 2;
+            let out = render_at(&text, "BAD");
+            assert!(out.contains(&format!("m.colibri:2:{col}")), "{out}");
+            assert!(out.contains(&line), "{out}");
+        }
+    }
+
+    #[test]
+    fn heading_column_and_snippet_with_many_multibyte_lines() {
+        let mut text = String::new();
+        for _ in 0..400 {
+            text.push_str("let s = \"\u{e9}\u{4e2d}\u{1f600}\"\n");
+        }
+        text.push_str("let t = \"\u{e9}\" + BAD\n");
+        let out = render_at(&text, "BAD");
+        // `BAD` is the 15th character of its line (1-based).
+        assert!(out.contains("m.colibri:401:15"), "{out}");
+        assert!(out.contains("let t = \"\u{e9}\" + BAD"), "{out}");
     }
 }
