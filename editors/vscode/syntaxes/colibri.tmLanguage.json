@@ -119,7 +119,13 @@
           "beginCaptures": { "0": { "name": "punctuation.section.interpolation.begin.colibri" } },
           "end": "\\}",
           "endCaptures": { "0": { "name": "punctuation.section.interpolation.end.colibri" } },
-          "patterns": [{ "include": "$self" }]
+          "patterns": [
+            {
+              "name": "string.quoted.double.escaped.colibri",
+              "match": "\\\\\"(?:[^\\\\\\n]|\\\\[^\"\\n])*\\\\\""
+            },
+            { "include": "$self" }
+          ]
         }
       ]
     }

@@ -91,3 +91,24 @@ let y = 2
   (let_declaration
     (identifier)
     (integer_literal)))
+
+==================
+escaped quotes inside an interpolation hole
+==================
+
+let s = "x {f(\"k\")} y"
+
+---
+
+(source_file
+  (let_declaration
+    (identifier)
+    (string_literal
+      (string_content)
+      (interpolation
+        (call_expression
+          (identifier)
+          (arguments
+            (argument
+              (escaped_string_literal)))))
+      (string_content))))
