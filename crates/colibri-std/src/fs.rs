@@ -254,6 +254,161 @@ pub(crate) fn reserve_file_up_to(cx: &mut Ctx, path: &str, n: u64) {
     }
 }
 
+/// Windows' "a required privilege is not held": what `CreateSymbolicLink` answers an account
+/// that may not make links (no administrator rights, Developer Mode off).
+const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+
+/// The error for a symbolic link that could not be made. The missing Windows privilege gets a
+/// message that says what to do about it; it is `PermissionDenied` like any refusal.
+fn symlink_error(link: &str, e: &std::io::Error) -> TypedError {
+    if e.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) {
+        return Kind::PermissionDenied.error(format!(
+            "cannot create the symbolic link `{link}`: permission denied \
+             (Windows lets only an administrator, or a user with Developer Mode turned on, \
+             create symbolic links)"
+        ));
+    }
+    fail("create the symbolic link", link, e)
+}
+
+/// Makes `link` a symbolic link that holds the text `target`. Windows has two kinds of link, so
+/// `to_dir` says whether `target` is a folder there; Unix has one and ignores it.
+fn make_symlink(target: &str, link: &Path, to_dir: bool) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = to_dir;
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        // Windows links do not take `/` in what they hold.
+        let target = target.replace('/', "\\");
+        if to_dir {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link, to_dir);
+        Err(ErrorKind::Unsupported.into())
+    }
+}
+
+/// Whether the link text `target`, read from a link at `link`, names a folder (a relative
+/// target is relative to the folder of the link).
+fn target_is_dir(target: &str, link: &Path) -> bool {
+    let target = Path::new(target);
+    if target.is_absolute() {
+        target.is_dir()
+    } else {
+        let base = link.parent().filter(|p| !p.as_os_str().is_empty());
+        base.unwrap_or(Path::new(".")).join(target).is_dir()
+    }
+}
+
+/// `path` with the links of its existing part resolved, and the rest as written: the form two
+/// paths are compared in to tell whether one is inside the other.
+fn resolved_for_compare(path: &Path) -> std::path::PathBuf {
+    let mut tail = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        if let Ok(mut done) = current.canonicalize() {
+            done.extend(tail.iter().rev());
+            return done;
+        }
+        match (current.file_name(), current.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name.to_owned());
+                current = if parent.as_os_str().is_empty() {
+                    Path::new(".").to_path_buf()
+                } else {
+                    parent.to_path_buf()
+                };
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// `fs.copy_tree`: the folder `from` and everything in it, copied into the folder `to`.
+fn copy_tree(from: &str, to: &str) -> Result<(), TypedError> {
+    let (src, dst) = (Path::new(from), Path::new(to));
+    let meta = std::fs::metadata(src).map_err(|e| fail("copy", from, &e))?;
+    if !meta.is_dir() {
+        return Err(Kind::NotADirectory.error(format!(
+            "cannot copy `{from}`: not a folder (use `fs.copy` for a file)"
+        )));
+    }
+    if let Ok(existing) = std::fs::metadata(dst)
+        && !existing.is_dir()
+    {
+        return Err(Kind::NotADirectory.error(format!(
+            "cannot copy `{from}` to `{to}`: `{to}` is not a folder"
+        )));
+    }
+    if resolved_for_compare(dst).starts_with(resolved_for_compare(src)) {
+        return Err(Kind::Other.error(format!(
+            "cannot copy `{from}` to `{to}`: the destination is the folder itself or inside it"
+        )));
+    }
+    copy_dir(src, dst)
+}
+
+fn copy_dir(src: &Path, dst: &Path) -> Result<(), TypedError> {
+    let shown = script_path(src);
+    std::fs::create_dir_all(dst).map_err(|e| fail("create the folder", &script_path(dst), &e))?;
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(src).map_err(|e| fail("list", &shown, &e))? {
+        entries.push(entry.map_err(|e| fail("list", &shown, &e))?);
+    }
+    // In name order, so the same tree fails at the same entry on every system.
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let from_text = script_path(&from);
+        let kind = entry
+            .file_type()
+            .map_err(|e| fail("copy", &from_text, &e))?;
+        if kind.is_symlink() {
+            copy_link(&from, &to)?;
+        } else if kind.is_dir() {
+            copy_dir(&from, &to)?;
+        } else if kind.is_file() {
+            std::fs::copy(&from, &to).map_err(|e| fail("copy", &from_text, &e))?;
+        } else {
+            return Err(Kind::Other.error(format!(
+                "cannot copy `{from_text}`: it is not a file, a folder or a symbolic link"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Copies the link `from` as a link: the same text, whatever it points to (even nothing). A
+/// file or link already at `to` is replaced, a folder is an error.
+fn copy_link(from: &Path, to: &Path) -> Result<(), TypedError> {
+    let (from_text, to_text) = (script_path(from), script_path(to));
+    let target = std::fs::read_link(from).map_err(|e| fail("copy", &from_text, &e))?;
+    let target = target.to_string_lossy().into_owned();
+    if let Ok(existing) = std::fs::symlink_metadata(to) {
+        if existing.is_dir() && !existing.file_type().is_symlink() {
+            return Err(Kind::AlreadyExists.error(format!(
+                "cannot copy the link `{from_text}` to `{to_text}`: a folder is there"
+            )));
+        }
+        // A Windows link to a folder goes with `remove_dir`, a link to a file with `remove_file`.
+        std::fs::remove_file(to)
+            .or_else(|_| std::fs::remove_dir(to))
+            .map_err(|e| fail("replace", &to_text, &e))?;
+    }
+    // What the link pointed at in the source decides, on Windows, which kind of link it is.
+    let to_dir = std::fs::metadata(from).is_ok_and(|m| m.is_dir());
+    make_symlink(&target, to, to_dir).map_err(|e| symlink_error(&to_text, &e))
+}
+
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     Kind::declare(vm)?;
     let mut m = vm.std_module("fs");
@@ -408,6 +563,20 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             .map(|_| ())
             .map_err(|e| fail("copy", &from, &e))
     });
+    // RECURSIVE: a folder and everything in it, copied; links are copied as links.
+    fs_fn!("copy_tree", ["from", "to"], |from: String, to: String| {
+        copy_tree(&from, &to)
+    });
+    // A new link at `link` that holds the text `target`; the target need not exist.
+    fs_fn!(
+        "symlink",
+        ["target", "link"],
+        |target: String, link: String| {
+            let path = Path::new(&link);
+            let to_dir = target_is_dir(&target, path);
+            make_symlink(&target, path, to_dir).map_err(|e| symlink_error(&link, &e))
+        }
+    );
     fs_fn!("rename", ["from", "to"], |from: String, to: String| {
         std::fs::rename(&from, &to).map_err(|e| fail("rename", &from, &e))
     });
@@ -417,7 +586,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{directory_refusal, windows_script_path};
+    use super::{ERROR_PRIVILEGE_NOT_HELD, directory_refusal, symlink_error, windows_script_path};
 
     #[test]
     fn windows_paths_reach_scripts_with_forward_slashes() {
@@ -455,5 +624,22 @@ mod tests {
         let other = std::io::Error::from(std::io::ErrorKind::NotFound);
         assert!(directory_refusal("open", &dir.to_string_lossy(), &other).is_none());
         assert!(directory_refusal("remove the folder", &dir.to_string_lossy(), &denied).is_none());
+    }
+
+    #[test]
+    fn a_missing_windows_privilege_is_a_permission_error_that_says_what_to_do() {
+        let missing = std::io::Error::from_raw_os_error(ERROR_PRIVILEGE_NOT_HELD);
+        let shown = format!("{:?}", symlink_error("C:/x/link", &missing));
+        assert!(
+            shown.contains("PermissionDenied") && shown.contains("Developer Mode"),
+            "{shown}"
+        );
+        // Any other failure keeps its own kind and the usual message.
+        let exists = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
+        let shown = format!("{:?}", symlink_error("x/link", &exists));
+        assert!(
+            shown.contains("AlreadyExists") && !shown.contains("Developer Mode"),
+            "{shown}"
+        );
     }
 }

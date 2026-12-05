@@ -1,0 +1,94 @@
+// caps: fs, os
+// `fs.symlink(target, link)` and the links `fs.copy_tree` meets. Making a link needs a
+// privilege on Windows (administrator, or Developer Mode); without it `fs.symlink` is a
+// `PermissionDenied` error that says so, and that is the one failure this test accepts there.
+import fs
+import os
+import path
+
+/// Whether `r` failed the way a Windows account without the privilege fails.
+fn no_privilege(r: Result[()]) -> bool {
+    match r {
+        ok(_) => return false
+        err(e) => {
+            let denied = match e.as[fs.Error]() {
+                some(k) => "{k}" == "PermissionDenied"
+                none => false
+            }
+            return os.platform() == "windows" && denied && e.message().contains("Developer Mode")
+        }
+    }
+}
+
+fn kind(r: Result[()]) -> str {
+    match r {
+        ok(_) => return "ok"
+        err(e) => match e.as[fs.Error]() {
+            some(k) => return "{k}"
+            none => return "not an fs.Error"
+        }
+    }
+}
+
+/// Everything that needs links to work. `true` when they did.
+fn with_links(root: str) -> Result[bool] {
+    let src = path.join(root, "src")
+    fs.create_dir(path.join(src, "sub"))?
+    fs.create_dir(path.join(root, "outside"))?
+    fs.write(path.join(src, "a.txt"), "a")?
+    fs.write(path.join(src, "sub/b.txt"), "b")?
+    fs.write(path.join(root, "outside/secret.txt"), "secret")?
+
+    // Links inside the tree: to a file, to a folder, to nothing, and out of the tree.
+    let first = fs.symlink("a.txt", path.join(src, "link_file"))
+    if no_privilege(first) {
+        return ok(false)
+    }
+    first?
+    fs.symlink("sub", path.join(src, "link_dir"))?
+    fs.symlink("missing", path.join(src, "link_dangling"))?
+    fs.symlink(path.join(root, "outside"), path.join(src, "link_out"))?
+
+    // The link holds the text it was given: a relative target is relative to the link.
+    assert(fs.read(path.join(src, "link_file"))? == "a", "fs.read(path.join(src, 'link_file'))?")
+    assert(fs.list(path.join(src, "link_dir"))? == ["b.txt"], "fs.list(path.join(src, 'link_dir'))?")
+    assert(fs.stat(path.join(src, "link_file"))?.kind == "symlink", "fs.stat(path.join(src, 'link_file'))?.kind")
+    assert(fs.stat(path.join(src, "link_dir"))?.kind == "symlink", "fs.stat(path.join(src, 'link_dir'))?.kind")
+    assert(fs.stat(path.join(src, "link_dangling"))?.kind == "symlink", "fs.stat(path.join(src, 'link_dangling'))?.kind")
+    assert(fs.exists(path.join(src, "link_dangling")) == false, "fs.exists(path.join(src, 'link_dangling'))")
+    assert(fs.read(path.join(src, "link_out/secret.txt"))? == "secret", "fs.read(path.join(src, 'link_out/secret.txt'))?")
+    // A link is a new name: it does not replace what is there.
+    assert(kind(fs.symlink("a.txt", path.join(src, "link_file"))) == "AlreadyExists", "kind(fs.symlink('a.txt', path.join(src, 'link_file')))")
+    assert(kind(fs.symlink("a.txt", path.join(src, "a.txt"))) == "AlreadyExists", "kind(fs.symlink('a.txt', path.join(src, 'a.txt')))")
+
+    // `copy_tree` copies links as links and does not follow them.
+    let dst = path.join(root, "dst")
+    fs.copy_tree(src, dst)?
+    assert(fs.walk(dst)? == ["a.txt", "link_dangling", "link_dir", "link_file", "link_out", "sub", "sub/b.txt"], "fs.walk(dst)?")
+    assert(fs.stat(path.join(dst, "link_file"))?.kind == "symlink", "fs.stat(path.join(dst, 'link_file'))?.kind")
+    assert(fs.stat(path.join(dst, "link_dir"))?.kind == "symlink", "fs.stat(path.join(dst, 'link_dir'))?.kind")
+    assert(fs.stat(path.join(dst, "link_dangling"))?.kind == "symlink", "fs.stat(path.join(dst, 'link_dangling'))?.kind")
+    assert(fs.stat(path.join(dst, "link_out"))?.kind == "symlink", "fs.stat(path.join(dst, 'link_out'))?.kind")
+    // The relative links work in the copy, and the one with an absolute target still points
+    // out of the tree.
+    assert(fs.read(path.join(dst, "link_file"))? == "a", "fs.read(path.join(dst, 'link_file'))?")
+    assert(fs.read(path.join(dst, "link_dir/b.txt"))? == "b", "fs.read(path.join(dst, 'link_dir/b.txt'))?")
+    assert(fs.read(path.join(dst, "link_out/secret.txt"))? == "secret", "fs.read(path.join(dst, 'link_out/secret.txt'))?")
+    // Copying onto the tree again replaces its links.
+    fs.copy_tree(src, dst)?
+    assert(fs.walk(dst)?.len() == 7, "fs.walk(dst)?.len()")
+    return ok(true)
+}
+
+fn main() -> Result[()] {
+    let root = path.join(os.temp_dir(), "symlink")
+    fs.create_dir(root)?
+    let linked = with_links(root)?
+    fs.remove_tree(root)?
+    // With links: everything above was checked. Without the privilege: only the documented
+    // error was accepted. Either way this holds.
+    print(linked || os.platform() == "windows")
+    return ok(())
+}
+
+// expect: true
