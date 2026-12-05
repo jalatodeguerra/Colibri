@@ -171,6 +171,8 @@ pub trait StrOps: Engine {
                     None => self.core().option(None),
                 }
             }
+            Builtin::StrIsAscii => Value::Bool(text.is_ascii()),
+            Builtin::StrCharCount => Value::Int(text.chars().count() as i64),
             Builtin::StrSplitOnce | Builtin::StrRSplitOnce => {
                 let sep = need(self, fiber)?;
                 if sep.is_empty() {

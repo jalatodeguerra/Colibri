@@ -187,5 +187,6 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
                 })
         }),
     )?;
+    plain(m.register_fn_named("escape", ["text"], |text: String| regex::escape(&text)))?;
     Ok(())
 }

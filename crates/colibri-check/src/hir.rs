@@ -1080,6 +1080,10 @@ pub enum Builtin {
     StrIsCharBoundary,
     /// `s.get(range)`: the slice of a range value, or `none` where `s[range]` would panic.
     StrGet,
+    /// `s.is_ascii()`: whether every byte is ASCII.
+    StrIsAscii,
+    /// `s.char_count()`: the number of characters, as `int`.
+    StrCharCount,
     /// `s.split_once(sep)`: `(before, after)` at the first `sep`, as `(str, str)?`.
     StrSplitOnce,
     /// `s.rsplit_once(sep)`: the same at the last `sep`.

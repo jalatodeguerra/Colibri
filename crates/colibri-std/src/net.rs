@@ -5376,6 +5376,28 @@ mod tests {
         assert!(!sh.burst.spend(MAX_BURST - 1));
     }
 
+    /// Waits until the connection has bytes to read. A peer's `write_all` returns once the bytes
+    /// are in its send buffer, and on loopback (macOS) the first of them can reach this side a
+    /// moment later: a read that starts before that waits for readiness, which starts the burst
+    /// count over, and the test would no longer see the budget used up by the first read.
+    fn until_readable(sh: &Shared) {
+        let sock = sh.sock.get().expect("open");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut byte = [0u8; 1];
+        loop {
+            match sock.peek(&mut byte) {
+                Ok(n) if n > 0 => return,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                other => panic!("peek: {other:?}"),
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the peer's bytes never arrived"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// The byte half of the burst budget yields at its call sites: a read and a write that use
     /// the bytes up give the thread away once, inside the call. (The counter is the test build's
     /// `give_way_probe`; the budget is made nearly spent by hand, so that no timing or buffer size
@@ -5385,6 +5407,7 @@ mod tests {
         let (c, mut peer) = conn_pair();
         peer.write_all(&vec![7u8; 100_000]).unwrap();
         let sh = Arc::clone(&c.sh);
+        until_readable(&sh);
         let (read, written) = with_cx(move |cx| {
             let before = give_way_probe::calls();
             nearly_spent(&sh);
@@ -5439,6 +5462,7 @@ mod tests {
             });
             if !writing {
                 peer.write_all(&vec![7u8; 100_000]).unwrap();
+                until_readable(&sh);
             }
             let (outcome, released) = with_cx(move |cx| {
                 let released = Arc::new(Mutex::new(None));

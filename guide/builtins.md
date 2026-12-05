@@ -110,6 +110,8 @@ A `str` is immutable UTF-8 text. Indexes and lengths count bytes, and `s[a..b]` 
 | `len()`, `is_empty()` | the length in bytes, and whether it is 0 |
 | `chars()`, `bytes()` | iterators over the characters and over the bytes |
 | `contains(sub)`, `starts_with(prefix)`, `ends_with(suffix)` | tests |
+| `is_ascii()` | whether every byte is ASCII (true for the empty string) |
+| `char_count()` | the number of characters, `int`; `len()` counts bytes |
 | `find(sub)`, `rfind(sub)` | the byte index of the first or last match, `int?` |
 | `find_from(sub, start)` | like `find`, from byte `start` on; the index counts from the start of the whole string. `none` when `start` is negative, past the end or inside a character |
 | `is_char_boundary(i)` | whether byte `i` is at the start of a character, or is `0` or `len()`; `false` for a negative `i` or one past the end |
