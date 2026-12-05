@@ -163,6 +163,10 @@ impl RuntimeEngine for VmEngine {
         self.machine.set_compile_all(on);
     }
 
+    fn set_native(&mut self, mode: colibri_vm::NativeMode) {
+        self.machine.set_native(mode);
+    }
+
     fn load(&mut self, program: &Program) {
         self.machine.load(program);
     }

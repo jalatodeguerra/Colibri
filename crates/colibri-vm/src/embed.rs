@@ -116,6 +116,8 @@ impl Machine {
     /// the host functions the runtime installed stay.
     fn swap_program(&mut self, program: &Program) {
         self.epoch = self.epoch.wrapping_add(1);
+        #[cfg(feature = "native")]
+        self.native.new_generation();
         self.env = CompileEnv::for_program(program);
         self.env.count_rc = self.rc.is_some();
         self.env.debug = self.debug.as_ref().map(|d| Rc::clone(&d.shared));

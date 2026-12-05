@@ -38,6 +38,9 @@ pub struct Outcome {
     /// How many safepoints ran (`Options::safepoint_slice`).
     #[doc(hidden)] // testing only, no stability promise
     pub safepoints: u64,
+    /// What the native tier did (all zero without the `native` feature or in mode `Off`).
+    #[doc(hidden)] // testing only, no stability promise
+    pub native: crate::machine::NativeStats,
 }
 
 /// How [`run_source_with`] runs a program.
@@ -151,14 +154,26 @@ pub fn run_source(src: &str) -> Outcome {
 }
 
 pub fn run_source_with(src: &str, options: &Options) -> Outcome {
+    run_source_native(src, options, None)
+}
+
+/// [`run_source_with`] under a given native-tier mode (`None`: the machine's default), with the
+/// counters of the native tier in `Outcome::native`. For tests that compare the tiers.
+#[doc(hidden)] // testing only, no stability promise
+pub fn run_source_native(
+    src: &str,
+    options: &Options,
+    mode: Option<crate::machine::NativeMode>,
+) -> Outcome {
     let (program, sources) = match check_source(src) {
         Ok(ok) => ok,
         Err(errors) => {
-            return Outcome {
+            let o = Outcome {
                 panic: Some(errors),
                 compile_error: true,
                 ..Outcome::default()
             };
+            return o;
         }
     };
     let out = Shared::default();
@@ -168,6 +183,9 @@ pub fn run_source_with(src: &str, options: &Options) -> Outcome {
         .set_instruction_budget(options.instruction_budget);
     if options.trace_drops {
         machine.core_mut().set_trace_drops(true);
+    }
+    if let Some(mode) = mode {
+        machine.set_native(mode);
     }
     machine.leaf_off = options.no_leaf;
     machine.set_debug(options.debug);
@@ -193,6 +211,7 @@ pub fn run_source_with(src: &str, options: &Options) -> Outcome {
     let safepoints = machine
         .core()
         .safepoint_hits(colibri_core::safepoint::SafepointKind::Profiler);
+    let native = machine.native_stats();
     machine.shutdown();
     let drops = machine.core_mut().take_trace();
     let (panic, trace) = match failure {
@@ -225,5 +244,6 @@ pub fn run_source_with(src: &str, options: &Options) -> Outcome {
         steps,
         leaf_runs,
         safepoints,
+        native,
     }
 }

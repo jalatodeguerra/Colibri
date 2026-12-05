@@ -103,6 +103,7 @@ impl Vm {
             .max_call_depth(cfg.max_call_depth)
             .native_stack_budget(crate::tasks::WORKER_NATIVE_BUDGET);
         builder.caps = cfg.caps;
+        builder.native = cfg.native;
         if let WorkerOut::Shared(shared) = &cfg.out {
             builder.shared_out = Some(Arc::clone(shared));
         }

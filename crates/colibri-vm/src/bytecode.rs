@@ -1416,6 +1416,9 @@ pub struct Chunk {
     /// function sets it, and it clears it first. The dispatch loop's unchecked fetch only runs a
     /// chunk with a non-zero value, from a pc below it.
     pub(crate) verified_len: u32,
+    /// The native tier's counters and machine code for this chunk.
+    #[cfg(feature = "native")]
+    pub(crate) native: Box<crate::native::ChunkNative>,
 }
 
 /// What debug mode keeps in a chunk.

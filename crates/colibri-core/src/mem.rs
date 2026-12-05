@@ -229,6 +229,21 @@ fn swap_current(tag: u64) -> u64 {
     CURRENT.try_with(|c| c.replace(tag)).unwrap_or(0)
 }
 
+/// Runs `f` with no account current on this thread, so that what it allocates is charged to no
+/// `Vm`, and puts the previous account back, also when `f` unwinds. For work whose cost must not
+/// depend on when it happens (the native tier compiles a hot function on the spot: its working
+/// memory must not decide whether a program stays under its limit).
+pub fn unaccounted<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            swap_current(self.0);
+        }
+    }
+    let _restore = Restore(swap_current(0));
+    f()
+}
+
 // ------------------------------------------------------------------------------------------
 // The "installed" flag
 // ------------------------------------------------------------------------------------------

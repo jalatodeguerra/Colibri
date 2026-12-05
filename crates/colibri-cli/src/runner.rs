@@ -126,6 +126,7 @@ pub fn runner_main(table: &'static [Binding]) -> ExitCode {
                 },
         } => {
             crate::set_build_cfg(build.cfg());
+            crate::set_native(build.native_mode());
             // As in `colibri`: `run -- build` passes `build` to the program.
             let (file, args) = crate::cliargs::file_after_dashes(file, args, no_file_before);
             let file = file.unwrap_or_else(|| PathBuf::from("."));

@@ -62,7 +62,8 @@ impl Running {
     /// # Safety
     /// `chunk` has passed `Chunk::verify_control` and the frame's `pc` is an instruction of it.
     /// The check is made where a frame is made, not where the loop comes back to it. Frames are
-    /// pushed at four places, and whoever adds a fifth owns the check:
+    /// pushed at four places (five with the native tier, see the end of this list), and whoever
+    /// adds another owns the check:
     ///
     /// 1. `push_call_with` (every call of a Colibri function or closure): refuses a callee
     ///    without the proof, or a start that is not an instruction;
@@ -77,9 +78,13 @@ impl Running {
     ///    is back in `exec`, and while a coroutine is parked in one `exec` has returned
     ///    (`Exit::Suspend`). A callback that the host function makes runs a nested `exec` that
     ///    starts on its own entry frame, above the shim.
+    /// 5. `rt_call` (native/helpers.rs, the `native` feature), a call made by native code: refuses
+    ///    a callee whose start is not below `verified_len`, as `push_call_with` does.
     ///
     /// Everything else only moves a frame's pc: `sync!` writes the pc of an instruction of the
-    /// frame's own chunk when the loop leaves it; a landing pad is a pc that `verify_control`
+    /// frame's own chunk when the loop leaves it; a native exit (`native::activate`) and
+    /// `rt_call` write the pc of an instruction that native code compiled, or the one after a
+    /// `Call`, which is still inside the code (a chunk ends in `PAD` traps); a landing pad is a pc that `verify_control`
     /// checked in the chunk of the frame (`catch`); the one decrement, of `redo`, happens before
     /// `exec` starts and so meets the start check. Nothing assigns `Frame::chunk` after a push.
     #[inline(always)]

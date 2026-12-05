@@ -60,9 +60,64 @@ pub fn build_cfg() -> colibri_runtime::BuildCfg {
     BUILD_CFG.get().cloned().unwrap_or_default()
 }
 
+#[doc(hidden)]
+pub use colibri_runtime::{NATIVE_AVAILABLE, native_totals};
+
+static NATIVE_MODE: std::sync::OnceLock<colibri_runtime::NativeMode> = std::sync::OnceLock::new();
+
+/// Sets the mode of the native tier for this process (`--native`); `main` calls it once, before
+/// anything is run. Without the flag, the environment variable `COLIBRI_NATIVE` (`off`, `auto` or
+/// `always`) decides: only the command line tool reads it, a library user's `Vm` never does.
+pub fn set_native(mode: Option<colibri_runtime::NativeMode>) {
+    if let Some(mode) = mode {
+        let _ = NATIVE_MODE.set(mode);
+    }
+}
+
+/// The mode the command line or the environment asks for, `None` when neither does (the machine
+/// then keeps its own default, which the test suites set through `COLIBRI_TEST_NATIVE`). `--native`
+/// in a build without the native tier is an error; the environment variable only warns, so that
+/// it does not stop a default build from running anything.
+pub fn native_mode() -> Option<colibri_runtime::NativeMode> {
+    use colibri_runtime::NativeMode;
+    if let Some(mode) = NATIVE_MODE.get() {
+        if *mode != NativeMode::Off && !colibri_runtime::NATIVE_AVAILABLE {
+            eprintln!(
+                "error: this `colibri` was built without the native tier (the `native` feature)"
+            );
+            std::process::exit(2);
+        }
+        return Some(*mode);
+    }
+    let mode = match std::env::var("COLIBRI_NATIVE").as_deref() {
+        Ok("always") => NativeMode::Always,
+        Ok("auto") => NativeMode::Auto,
+        Ok("off") => NativeMode::Off,
+        Err(_) => return None,
+        Ok(other) => {
+            eprintln!("error: COLIBRI_NATIVE must be `off`, `auto` or `always`, not `{other}`");
+            std::process::exit(2);
+        }
+    };
+    if mode != NativeMode::Off && !colibri_runtime::NATIVE_AVAILABLE {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            eprintln!(
+                "warning: COLIBRI_NATIVE is set, but this `colibri` was built without the native tier"
+            );
+        });
+        return Some(NativeMode::Off);
+    }
+    Some(mode)
+}
+
 /// A `Vm` builder set up for a thread made by [`on_big_stack`].
 pub fn vm_builder() -> colibri_runtime::VmBuilder {
-    colibri_runtime::Vm::builder()
+    let mut builder = colibri_runtime::Vm::builder();
+    if let Some(mode) = native_mode() {
+        builder = builder.native(mode);
+    }
+    builder
         .build_cfg(build_cfg())
         .max_call_depth(colibri_runtime::DEFAULT_MAX_CALL_DEPTH)
         .native_stack_budget(NATIVE_STACK_BUDGET)

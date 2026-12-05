@@ -17,6 +17,13 @@ colibri-ffi = { path = "../colibri-ffi", optional = true }
 # wasm32 target: on the web a host function cannot suspend.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 corosensei = "0.3.4"
+# The native tier (`native`): Cranelift compiles hot chunks to machine code. Pinned exactly: the
+# icache fix for Apple aarch64 (wasmtime #11989) is in 0.138.0, and the JIT crate is lightly maintained, so
+# an upgrade is a decision, not a `cargo update`. No wasm32 build (the VM runs there unchanged).
+cranelift-codegen = { version = "=0.138.0", optional = true, default-features = false, features = ["std", "unwind", "host-arch"] }
+cranelift-frontend = { version = "=0.138.0", optional = true, default-features = false, features = ["std"] }
+cranelift-module = { version = "=0.138.0", optional = true, default-features = false }
+cranelift-jit = { version = "=0.138.0", optional = true, default-features = false }
 
 # `madvise`, to give a pooled stack's deep pages back to the system (Unix only).
 [target.'cfg(unix)'.dependencies]
@@ -26,3 +33,14 @@ libc = "0.2"
 # Calls into C libraries (`extern` blocks, `ptr[T]`): libffi and dlopen. Without it, a program
 # with an `extern` block fails to load with a message that says so.
 ffi = ["dep:colibri-ffi"]
+# The native tier: a Cranelift JIT for hot chunks (`Machine::set_native`). Off by default; nothing of
+# it is compiled in without the feature, and the interpreter's counters go too.
+native = [
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-module",
+    "dep:cranelift-jit",
+]
+# Test suites only: a machine starts in the mode `COLIBRI_TEST_NATIVE` names (`always`, `auto`), so that
+# a suite can run everything it has natively. The library reads no environment variable without it.
+native-test-env = ["native"]

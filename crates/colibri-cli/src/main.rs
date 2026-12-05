@@ -317,6 +317,7 @@ fn main() -> ExitCode {
                 return code;
             }
             colibri_lang::set_build_cfg(build.cfg());
+            colibri_lang::set_native(build.native_mode());
             if watch {
                 match depscmd::prepare(&file, deps) {
                     Ok(()) => colibri_lang::watch::run(&file, args),
@@ -349,6 +350,7 @@ fn main() -> ExitCode {
                 return code;
             }
             colibri_lang::set_build_cfg(build.cfg());
+            colibri_lang::set_native(build.native_mode());
             colibri_lang::testcmd::run(&colibri_lang::testcmd::Options {
                 path: file,
                 filter,
@@ -377,6 +379,7 @@ fn main() -> ExitCode {
                 return code;
             }
             colibri_lang::set_build_cfg(build.cfg());
+            colibri_lang::set_native(build.native_mode());
             colibri_lang::repl::run()
         }
         Command::Bindings {
