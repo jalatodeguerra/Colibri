@@ -775,6 +775,25 @@ fn main() -> Result<(), colibri::Error> {
 }
 ```
 
+## Completions and diagnostics in your own editor
+
+A host that shows Colibri code (a notes app, a console with its own input box) can ask the
+language server's analysis directly, without running the protocol over an in-memory connection.
+The `colibri-lsp` crate has `colibri_lsp::Analysis`: `Analysis::new(Options::new()
+.interface_text(vm.interface_text()))` takes the host's interfaces (the same `.cbi` text that
+[`colibri check --interface`](#interface-files) and the server's `initializationOptions` take;
+`interface_file(path)` reads one from disk, and a host module has its own text,
+`vm.module("physics").interface_text()`), and then `diagnostics(source)`, `hover(source, offset)`,
+`definition(source, offset)` and `completions(source, offset)` answer about a source text that
+is checked as one script. The last text is kept, so the four questions about one text check it
+once. `interface_problems()` lists interfaces that could not be read.
+
+Offsets are **byte offsets into the UTF-8 source** everywhere, in and out (an offset inside a
+character is moved back to its start). `position_of(source, offset)` and `offset_at(source, line,
+column)` convert to and from the zero-based line and UTF-16 column the protocol and most editor
+widgets count. The results are plain Rust types (`Diagnostic`, `Hover`), and completions are
+`lsp_types::CompletionItem`s, which carry no positions. `colibri lsp` uses the same functions.
+
 ## Running a script's tests from the host
 
 A script's `test "name" { ... }` blocks are skipped when it runs, and `colibri test` cannot know
