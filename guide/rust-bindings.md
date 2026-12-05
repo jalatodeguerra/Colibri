@@ -206,6 +206,20 @@ socket). A thread task that blocks in a host function is waited for at the end o
 ([tasks](tasks.md)), so put a wait of that kind in a coroutine. At most 1,024 such
 operations run at once by default.
 
+Some waits are not work the program needs: a native folder dialog that the user may never close, a
+connection that waits for the next event. `Ctx::run_async_background` is `run_async` for those. A
+coroutine blocked in it does not keep the program alive: when `main` has returned and every other
+coroutine has finished (or waits like this one), the run ends, the coroutine is cancelled (its
+Rust frames unwind) and the thread of the closure is abandoned, as for a cancelled `run_async`. In
+every other way it is `run_async`: the other coroutines run meanwhile, a cancel works the same, and a
+`join` of the coroutine, or a `main` that waits in the call itself, still waits for the work, since
+the run is not over while something waits for it. It is opt-in; a plain `run_async` is waited for
+as described above. It does not help a thread task, which is waited for at the end of the program
+either way. A wait whose result arrives on its own can use the other way instead: a `StrChannel`
+that the host feeds (a thread sends into it) and a Colibri coroutine that receives from it. A
+coroutine that only receives from such a channel does not keep the program alive either, and
+nothing needs to be cancelled or abandoned.
+
 ## Building the crate on its own
 
 The crate names `colibri-runtime = "0.1"`, and that crate is not on crates.io (Colibri is not

@@ -1055,12 +1055,24 @@ fn vm_with_stuck_work() -> (colibri::Vm, colibri::SharedBuffer, Stuck) {
     let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
     let (release, rx) = mpsc::channel::<()>();
     let rx = Arc::new(Mutex::new(rx));
+    let rx_shared = Arc::clone(&rx);
     let started = Arc::new(AtomicBool::new(false));
     let ended = Arc::new(AtomicBool::new(false));
     let (s, e) = (started.clone(), ended.clone());
     vm.register_fn("stuck", move |cx: &mut colibri::Ctx| {
         let (rx, s, e) = (rx.clone(), s.clone(), e.clone());
         cx.run_async(move || {
+            s.store(true, Ordering::SeqCst);
+            let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(60));
+            e.store(true, Ordering::SeqCst);
+        })
+    })
+    .unwrap();
+    // The same work, in an operation that does not keep the program alive.
+    let (rx2, s2, e2) = (Arc::clone(&rx_shared), started.clone(), ended.clone());
+    vm.register_fn("stuck_background", move |cx: &mut colibri::Ctx| {
+        let (rx, s, e) = (rx2.clone(), s2.clone(), e2.clone());
+        cx.run_async_background(move || {
             s.store(true, Ordering::SeqCst);
             let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(60));
             e.store(true, Ordering::SeqCst);
@@ -1148,4 +1160,114 @@ fn main() {
     drop(vm);
     assert!(!stuck.ended.load(Ordering::SeqCst));
     let _ = stuck.release.send(());
+}
+
+/// `Ctx::run_async_background` is the opt-in way out of that: a coroutine blocked in it is not
+/// work that keeps the program alive. The event loop ends when `main` and every other coroutine
+/// are done, the coroutine is cancelled at shutdown, and the work is left behind.
+#[test]
+fn a_coroutine_blocked_in_run_async_background_does_not_keep_the_run_alive() {
+    let (mut vm, out, stuck) = vm_with_stuck_work();
+    vm.load_source(
+        "a.colibri",
+        r#"
+fn job() {
+    stuck_background()
+    print("not reached")
+}
+fn main() {
+    go job()
+    while !stuck_started() {
+        wait(0.001)
+    }
+    print("main done")
+}
+"#,
+    )
+    .unwrap();
+    vm.run_main().unwrap();
+    let began = std::time::Instant::now();
+    vm.run_event_loop().unwrap();
+    assert!(
+        began.elapsed() < Duration::from_secs(30),
+        "the loop waited for the work"
+    );
+    assert_eq!(out.contents(), "main done\n");
+    // The coroutine is still there until shutdown cancels it; the work is blocked.
+    assert_eq!(vm.coroutine_count(), 1);
+    assert!(!stuck.ended.load(Ordering::SeqCst));
+    vm.shutdown();
+    assert_eq!(vm.coroutine_count(), 0);
+    drop(vm);
+    assert!(!stuck.ended.load(Ordering::SeqCst));
+    assert_eq!(out.contents(), "main done\n");
+    let _ = stuck.release.send(());
+}
+
+/// A plain `run_async` keeps the run alive: the event loop waits until the work is done and the
+/// coroutine has gone on.
+#[test]
+fn a_coroutine_blocked_in_plain_run_async_keeps_the_run_alive() {
+    let (mut vm, out, stuck) = vm_with_stuck_work();
+    vm.load_source(
+        "a.colibri",
+        r#"
+fn job() {
+    stuck()
+    print("job done")
+}
+fn main() {
+    go job()
+    while !stuck_started() {
+        wait(0.001)
+    }
+    print("main done")
+}
+"#,
+    )
+    .unwrap();
+    vm.run_main().unwrap();
+    let release = stuck.release.clone();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        let _ = release.send(());
+    });
+    vm.run_event_loop().unwrap();
+    releaser.join().unwrap();
+    assert_eq!(out.contents(), "main done\njob done\n");
+    assert!(stuck.ended.load(Ordering::SeqCst));
+    assert_eq!(vm.coroutine_count(), 0);
+}
+
+/// What a program joins is not abandoned: `main` waits in `join`, so the run is not over.
+#[test]
+fn a_join_of_a_coroutine_in_run_async_background_waits_for_the_work() {
+    let (mut vm, out, stuck) = vm_with_stuck_work();
+    vm.load_source(
+        "a.colibri",
+        r#"
+fn job() {
+    stuck_background()
+    print("job done")
+}
+fn main() {
+    let c = go job()
+    while !stuck_started() {
+        wait(0.001)
+    }
+    c.join()
+    print("main done")
+}
+"#,
+    )
+    .unwrap();
+    let release = stuck.release.clone();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        let _ = release.send(());
+    });
+    vm.run_main().unwrap();
+    releaser.join().unwrap();
+    assert_eq!(out.contents(), "job done\nmain done\n");
+    assert!(stuck.ended.load(Ordering::SeqCst));
 }

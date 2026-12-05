@@ -690,11 +690,16 @@ impl Scheduler {
         }
     }
 
-    /// Whether the coroutine `id`, parked on operation `op`, only waits to receive from channels
-    /// the host feeds (`ChanInner::new_background`), with nothing yet received.
+    /// Whether the coroutine `id`, parked on operation `op`, only waits for something that is
+    /// not work of the program: an operation marked as background (`Ctx::run_async_background`),
+    /// or a receive from channels the host feeds (`ChanInner::new_background`), with nothing yet
+    /// received.
     fn waits_in_background(&self, id: u64, op: u64) -> bool {
         if self.ext.is_completed(op) {
             return false;
+        }
+        if self.ext.is_background(op) {
+            return true;
         }
         if let Some(w) = self.chan_waits.get(&id) {
             return w.op == op && !w.sending && w.chan.is_background();
