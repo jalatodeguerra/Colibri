@@ -1,5 +1,5 @@
 // allow: unused
 fn main() {
     let n = 5
-    let s = n.to_str(2) // error: `int` has no method `to_str`
+    let s = n.to_str(2) // error: `to_str` takes no arguments, found 1
 }

@@ -308,27 +308,63 @@ fn target_is_dir(target: &str, link: &Path) -> bool {
     }
 }
 
-/// `path` with the links of its existing part resolved, and the rest as written: the form two
-/// paths are compared in to tell whether one is inside the other.
+/// `path` with the links of its existing part resolved, and the rest worked out as written
+/// (`.` dropped, `..` removing the component before it): the form two paths are compared in to
+/// tell whether one is inside the other. Nothing in the missing part exists, so none of it can
+/// be a link, and the lexical reading is the real one.
 fn resolved_for_compare(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
     let mut tail = Vec::new();
     let mut current = path.to_path_buf();
     loop {
         if let Ok(mut done) = current.canonicalize() {
-            done.extend(tail.iter().rev());
+            for part in tail.iter().rev() {
+                if part == ".." {
+                    done.pop();
+                } else if part != "." {
+                    done.push(part);
+                }
+            }
             return done;
         }
-        match (current.file_name(), current.parent()) {
-            (Some(name), Some(parent)) => {
-                tail.push(name.to_owned());
-                current = if parent.as_os_str().is_empty() {
-                    Path::new(".").to_path_buf()
-                } else {
-                    parent.to_path_buf()
-                };
-            }
+        let part = match current.components().next_back() {
+            Some(Component::Normal(name)) => name.to_owned(),
+            Some(Component::ParentDir) => "..".into(),
+            Some(Component::CurDir) => ".".into(),
             _ => return path.to_path_buf(),
+        };
+        tail.push(part);
+        current.pop();
+        if current.as_os_str().is_empty() {
+            current = Path::new(".").to_path_buf();
         }
+    }
+}
+
+/// Removes the link at `to`, if there is one: a copy replaces a link of the destination, it
+/// does not write through it (to a file or a folder outside the tree, or to nothing).
+fn clear_link(to: &Path) -> Result<(), TypedError> {
+    if std::fs::symlink_metadata(to).is_ok_and(|m| m.file_type().is_symlink()) {
+        // A Windows link to a folder goes with `remove_dir`, a link to a file with `remove_file`.
+        std::fs::remove_file(to)
+            .or_else(|_| std::fs::remove_dir(to))
+            .map_err(|e| fail("replace", &script_path(to), &e))?;
+    }
+    Ok(())
+}
+
+/// Copies the file `from` over `to`. A read-only file of an earlier copy is removed and made
+/// again.
+fn copy_file(from: &Path, to: &Path) -> Result<(), TypedError> {
+    clear_link(to)?;
+    match std::fs::copy(from, to) {
+        Err(e) if e.kind() == ErrorKind::PermissionDenied && to.is_file() => {
+            std::fs::remove_file(to).map_err(|e| fail("replace", &script_path(to), &e))?;
+            std::fs::copy(from, to).map_err(|e| fail("copy", &script_path(from), &e))?;
+            Ok(())
+        }
+        Err(e) => Err(fail("copy", &script_path(from), &e)),
+        Ok(_) => Ok(()),
     }
 }
 
@@ -375,9 +411,10 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<(), TypedError> {
         if kind.is_symlink() {
             copy_link(&from, &to)?;
         } else if kind.is_dir() {
+            clear_link(&to)?;
             copy_dir(&from, &to)?;
         } else if kind.is_file() {
-            std::fs::copy(&from, &to).map_err(|e| fail("copy", &from_text, &e))?;
+            copy_file(&from, &to)?;
         } else {
             return Err(Kind::Other.error(format!(
                 "cannot copy `{from_text}`: it is not a file, a folder or a symbolic link"

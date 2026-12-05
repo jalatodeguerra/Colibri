@@ -77,6 +77,29 @@ fn with_links(root: str) -> Result[bool] {
     // Copying onto the tree again replaces its links.
     fs.copy_tree(src, dst)?
     assert(fs.walk(dst)?.len() == 7, "fs.walk(dst)?.len()")
+
+    // Links already in the destination are replaced, never written through: not to a file
+    // outside, not into a folder outside, not to a file that does not exist yet.
+    let src2 = path.join(root, "src2")
+    fs.create_dir(path.join(src2, "sub"))?
+    fs.write(path.join(src2, "a.txt"), "new a")?
+    fs.write(path.join(src2, "d.txt"), "new d")?
+    fs.write(path.join(src2, "sub/b.txt"), "new b")?
+    fs.write(path.join(root, "outside/s.txt"), "keep")?
+    let dst2 = path.join(root, "dst2")
+    fs.create_dir(dst2)?
+    fs.symlink("../outside/s.txt", path.join(dst2, "a.txt"))?
+    fs.symlink("../outside", path.join(dst2, "sub"))?
+    fs.symlink("../outside/created.txt", path.join(dst2, "d.txt"))?
+    fs.copy_tree(src2, dst2)?
+    assert(fs.walk(path.join(root, "outside"))? == ["s.txt", "secret.txt"], "fs.walk(outside)?")
+    assert(fs.read(path.join(root, "outside/s.txt"))? == "keep", "fs.read(outside/s.txt)?")
+    assert(fs.walk(dst2)? == ["a.txt", "d.txt", "sub", "sub/b.txt"], "fs.walk(dst2)?")
+    assert(fs.stat(path.join(dst2, "a.txt"))?.kind == "file", "fs.stat(path.join(dst2, 'a.txt'))?.kind")
+    assert(fs.stat(path.join(dst2, "sub"))?.kind == "dir", "fs.stat(path.join(dst2, 'sub'))?.kind")
+    assert(fs.read(path.join(dst2, "a.txt"))? == "new a", "fs.read(path.join(dst2, 'a.txt'))?")
+    assert(fs.read(path.join(dst2, "d.txt"))? == "new d", "fs.read(path.join(dst2, 'd.txt'))?")
+    assert(fs.read(path.join(dst2, "sub/b.txt"))? == "new b", "fs.read(path.join(dst2, 'sub/b.txt'))?")
     return ok(true)
 }
 
