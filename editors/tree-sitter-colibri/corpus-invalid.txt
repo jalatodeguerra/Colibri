@@ -14,6 +14,7 @@ tests/golden/messages/brace_in_string_single_error.colibri
 tests/golden/messages/calls_closure_arity.colibri
 tests/golden/messages/closure_block_after_arrow.colibri
 tests/golden/messages/css_in_triple_string.colibri
+tests/golden/messages/escaped_quote_string_in_hole_not_closed.colibri
 tests/golden/messages/mut_assign_to_call_result.colibri
 tests/golden/messages/names_reserved_err.colibri
 tests/golden/messages/names_reserved_ok.colibri

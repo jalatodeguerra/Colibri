@@ -484,6 +484,7 @@ module.exports = grammar({
         $.integer_literal,
         $.float_literal,
         $.string_literal,
+        $.escaped_string_literal,
         $.raw_string_literal,
         $.char_literal,
         $.boolean_literal,
@@ -492,6 +493,11 @@ module.exports = grammar({
         $.builtin_constructor,
         $.identifier,
       ),
+
+    // `\"k\"`: a string with escaped quotes, which only appears inside an interpolation hole
+    // (`"x {f(\"k\")}"`); the lexer of the compiler reads it as `"k"`.
+    escaped_string_literal: (_) =>
+      token(seq('\\"', repeat(choice(/[^\\\n]/, /\\[^"\n]/)), '\\"')),
 
     self: (_) => 'self',
     none: (_) => 'none',

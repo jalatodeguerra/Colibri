@@ -739,6 +739,9 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                 }
                 '"' => self.skip_nested_string(multi)?,
+                // `\"k\"`: a string whose quotes are escaped, as they are in the string around
+                // the hole (see `hole_quotes` in `lib.rs`).
+                '\\' if self.rest().starts_with("\\\"") => self.skip_escaped_string(multi)?,
                 '\'' => self.skip_char_literal(),
                 ':' if depth == 0 => {
                     // The rest up to the closing `}` is the format spec.
@@ -781,6 +784,23 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                     self.scan_hole(multi)?;
                 }
+                '\n' if !multi => return None,
+                c => self.pos += c.len_utf8(),
+            }
+        }
+    }
+
+    /// Skips a string literal written with escaped quotes inside a hole (`pos` at the `\` of
+    /// its opening `\"`), up to and including the closing `\"`. `None` if it never closes.
+    fn skip_escaped_string(&mut self, multi: bool) -> Option<()> {
+        self.pos += 2;
+        loop {
+            match self.peek()? {
+                '\\' if self.rest().starts_with("\\\"") => {
+                    self.pos += 2;
+                    return Some(());
+                }
+                '\\' => self.skip_escape(),
                 '\n' if !multi => return None,
                 c => self.pos += c.len_utf8(),
             }
