@@ -168,6 +168,8 @@ pub(crate) fn claim_process_signals() {
     OWNED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+// Only the Unix process groups ask (Windows ends a job object's processes with its handle).
+#[cfg(unix)]
 pub(crate) fn owned() -> bool {
     OWNED.load(std::sync::atomic::Ordering::Relaxed)
 }
