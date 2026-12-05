@@ -10,6 +10,32 @@ import json
 
 Back to the [standard library index](README.md).
 
+## A field named `type`
+
+Many JSON messages have a `type` field, and `type` is a keyword in Colibri, so it cannot be the name of a field. `@rename("type")` gives the field another name in Colibri (`kind` here) and keeps `type` as the JSON key, for decoding and for encoding:
+
+```colibri
+import json
+
+struct Message {
+    @rename("type") kind: str
+    text: str
+}
+
+fn main() {
+    let m = json.decode[Message](r"""{"type": "greeting", "text": "hi"}""").expect("decodes")
+    print(m.kind)
+    print(json.encode(m).expect("encodes"))
+}
+```
+
+```output
+greeting
+{"type":"greeting","text":"hi"}
+```
+
+`@skip` leaves a field out of the JSON altogether.
+
 ## Types
 
 ### `Error`

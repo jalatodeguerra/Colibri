@@ -99,6 +99,96 @@ crate wrapping two others.
 Such a package needs a project runner: the `colibri` you installed plus your binding crates,
 built by cargo once and kept in a cache. You do not call the runner yourself.
 
+## Waiting without blocking other coroutines
+
+A host function that waits for something (the next event of a window, a message from a socket, a
+subprocess) must not just block: the whole program, every other coroutine included, would stand
+still. Give the waiting to `Ctx::run_async`. It runs a closure on a background thread and returns
+what the closure returns; meanwhile the calling coroutine is suspended, and the others (and the
+event loop, when the caller is `main`) keep running. It is also better than polling, because the
+program sleeps until the thread has the answer.
+
+A function takes `cx: &mut colibri::Ctx` (after the receiver, for a method) to get it. The closure
+must be `Send + 'static` and must not touch a Colibri value or the `Vm`, so move into it what it
+needs (a clone of an `Arc`, a channel) and not a borrow of `self`. Take `&self`, not `&mut self`,
+in a method that waits: other coroutines may call methods of the same object while this one waits,
+and a `&mut self` borrow held for the whole wait would make those calls fail. This binding offers a
+queue of events: `next` waits for the following one and `send` puts one in.
+
+```rust
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+
+use colibri_runtime as colibri;
+
+#[colibri::export]
+pub struct Events {
+    tx: Sender<String>,
+    rx: Arc<Mutex<Receiver<String>>>,
+}
+
+#[colibri::export]
+impl Events {
+    pub fn new() -> Events {
+        let (tx, rx) = channel();
+        Events { tx, rx: Arc::new(Mutex::new(rx)) }
+    }
+
+    pub fn send(&self, event: String) {
+        let _ = self.tx.send(event);
+    }
+
+    /// Waits for the next event; `none` if the queue can never deliver one again.
+    pub fn next(&self, cx: &mut colibri::Ctx) -> Option<String> {
+        let rx = Arc::clone(&self.rx);
+        cx.run_async(move || rx.lock().ok()?.recv().ok())
+    }
+}
+
+#[colibri::module]
+fn events(m: &mut colibri::Module<'_>) -> Result<(), colibri::Error> {
+    m.add_class::<Events>()?;
+    Ok(())
+}
+
+// What the guide's tests do to show it: register the module the way the project runner does and
+// run a script. The script's `main` goes on while the coroutine waits.
+fn main() -> Result<(), colibri::Error> {
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
+    __colibri_binding::register(&mut vm, "events")?;
+    vm.load_source(
+        "main.colibri",
+        r#"
+import events
+
+fn waiter(e: events.Events) {
+    print("waiting")
+    print(e.next())
+}
+
+fn main() {
+    let e = events.Events.new()
+    go waiter(e)
+    print("main goes on")
+    e.send("hello")
+}
+"#,
+    )?;
+    vm.run_main()?;
+    vm.run_event_loop()?;
+    assert_eq!(out.contents(), "waiting\nmain goes on\nsome(\"hello\")\n");
+    Ok(())
+}
+```
+
+`Ctx::run_async_cancellable` is the same for work that can stop early: the closure is given a
+token that is cancelled when the waiting coroutine is, so a thread that holds a child process or a
+socket can end it instead of waiting for nothing. The call blocks the thread, as a plain wait
+would, where nothing else could run anyway (inside a `Drop` hook or a callback; `cx.can_suspend()`
+says which). A panic in the closure becomes a Colibri panic of the caller. At most 1,024 such
+operations run at once by default.
+
 ## Building the crate on its own
 
 The crate names `colibri-runtime = "0.1"`, and that crate is not on crates.io (Colibri is not

@@ -395,6 +395,45 @@ pub fn std_pages() -> Vec<(String, String)> {
     pages
 }
 
+/// Text a page has between its opening and its first section: what a table of one-line entries
+/// cannot say, such as a sample. (The sample runs as a golden test of the same name.)
+const PAGE_NOTES: &[(&str, &str)] = &[(
+    "json",
+    r#"## A field named `type`
+
+Many JSON messages have a `type` field, and `type` is a keyword in Colibri, so it cannot be the name of a field. `@rename("type")` gives the field another name in Colibri (`kind` here) and keeps `type` as the JSON key, for decoding and for encoding:
+
+```colibri
+import json
+
+struct Message {
+    @rename("type") kind: str
+    text: str
+}
+
+fn main() {
+    let m = json.decode[Message](r"""{"type": "greeting", "text": "hi"}""").expect("decodes")
+    print(m.kind)
+    print(json.encode(m).expect("encodes"))
+}
+```
+
+```output
+greeting
+{"type":"greeting","text":"hi"}
+```
+
+`@skip` leaves a field out of the JSON altogether.
+"#,
+)];
+
+fn page_notes(name: &str) -> &'static str {
+    PAGE_NOTES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or("", |(_, text)| *text)
+}
+
 fn summary(name: &str) -> &'static str {
     SUMMARIES
         .iter()
@@ -683,6 +722,9 @@ fn module_page(m: &Module) -> String {
         };
     }
     let _ = writeln!(out, "Back to the [standard library index]({INDEX}).\n");
+    if !page_notes(&m.name).is_empty() {
+        let _ = writeln!(out, "{}", page_notes(&m.name));
+    }
 
     let section = |out: &mut String, title: &str, kinds: &dyn Fn(&Item) -> bool| {
         let chosen: Vec<&&Item> = items
