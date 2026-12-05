@@ -584,6 +584,7 @@ fn the_program_folder_is_where_the_program_is_not_where_it_runs_from() {
     for (cwd, target, folder) in [
         (".", "app", "app"),
         ("elsewhere", "../app", "app"),
+        ("elsewhere", "./../app/", "app"),
         ("elsewhere", "../scripts/tool.colibri", "scripts"),
     ] {
         let out = dir.colibri_from(cwd, &["run", target]);
@@ -593,6 +594,9 @@ fn the_program_folder_is_where_the_program_is_not_where_it_runs_from() {
         // `colibri` itself is the running executable; the script's folder is not its folder.
         same_place(lines[1], Path::new(env!("CARGO_BIN_EXE_colibri")));
         assert!(Path::new(lines[0]).is_absolute(), "{}", lines[0]);
+        // Clean: the folder itself, not a way to it.
+        assert!(!lines[0].contains(".."), "{}", lines[0]);
+        assert!(!lines[0].ends_with(['/', '\\']), "{}", lines[0]);
     }
     // The tests of a package see the same folder.
     let out = dir.colibri_from("elsewhere", &["test", "../app", "--nocapture"]);

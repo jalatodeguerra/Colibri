@@ -88,9 +88,11 @@ pub fn run_pack(pack: crate::pack::Pack, file: std::fs::File, args: Vec<String>)
         })
     };
     // A built program lives where its executable is; the sources are inside it.
-    let dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
+    // (`current_exe` may be a link, as on macOS: the real folder is the one that counts.)
+    let dir = std::env::current_exe().ok().and_then(|exe| {
+        let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+        crate::assets::real_dir(exe.parent()?)
+    });
     let mut vm = crate::build_vm_in(crate::vm_builder().allow_all(), args, Some(assets), dir);
     let color = io::stderr().is_terminal();
     vm.on_warnings(move |report| eprint!("{}", report.render(color)));

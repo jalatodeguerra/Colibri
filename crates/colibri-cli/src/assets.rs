@@ -49,9 +49,32 @@ pub fn package_root(entry: &Path) -> PathBuf {
 }
 
 /// What `os.program_dir()` is for the program that starts at `entry`: the package folder or the
-/// folder of the script, as an absolute path (so that it does not move with the current folder).
+/// folder of the script, as an absolute path with no `..`, no links and no trailing slash (so
+/// that it does not move with the current folder).
 pub fn program_dir(entry: &Path) -> Option<PathBuf> {
-    std::path::absolute(package_root(entry)).ok()
+    real_dir(&package_root(entry))
+}
+
+/// `dir` as an absolute, clean folder path: canonical, without the `\\?\` prefix Windows adds.
+/// If it cannot be canonicalised, `..` and `.` are removed from the absolute path by hand.
+pub fn real_dir(dir: &Path) -> Option<PathBuf> {
+    if let Ok(real) = std::fs::canonicalize(dir) {
+        return Some(PathBuf::from(crate::bindings::r#gen::strip_verbatim(
+            &real.to_string_lossy(),
+        )));
+    }
+    let absolute = std::path::absolute(dir).ok()?;
+    let mut clean = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other),
+        }
+    }
+    Some(clean)
 }
 
 /// The patterns `[build] assets` of the manifest in `root`: none if there is no manifest or it
