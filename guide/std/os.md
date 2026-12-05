@@ -58,7 +58,7 @@ Needs the `os` capability.
 fn set_env(name: str, value: str)
 ```
 
-Sets a variable for this program and for the programs it starts. It never changes the environment of the process itself.
+Sets a variable for this program: `os.env` and `os.vars` give the new value from then on, and the programs it starts (`process`) get it. It changes the program's own view only: the environment of the operating-system process, which other programs and the shell that started it see, is not touched, and a thread task has its own copy.
 
 Needs the `os` capability.
 

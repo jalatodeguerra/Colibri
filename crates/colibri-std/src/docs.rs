@@ -233,7 +233,7 @@ const FS: Table = &[
     ),
     (
         "rename",
-        "Moves `from` to `to`, a file or a folder. Whether an existing `to` is replaced is up to the system.",
+        "Moves `from` to `to`, a file or a folder. When `from` is a file and `to` is an existing file, `to` is replaced, on Linux, macOS and Windows alike (Windows asks for `MOVEFILE_REPLACE_EXISTING`, which the standard library does), so writing a temporary file next to the target and renaming it over the target is how to save a file in one step: a reader sees the old file or the new one. Keep both in the same folder, or at least on the same volume: a move between volumes is an error, it does not copy. What is not promised: a file over an existing folder, or a folder over a non-empty folder, is an error, and a folder over an empty folder depends on the system. A file that another program holds open may refuse to be replaced on Windows (`fs.Error.PermissionDenied`).",
     ),
     ("open", "Opens a file for reading, piece by piece."),
     (
@@ -301,7 +301,7 @@ const OS: Table = &[
     ),
     (
         "set_env",
-        "Sets a variable for this program and for the programs it starts. It never changes the environment of the process itself.",
+        "Sets a variable for this program: `os.env` and `os.vars` give the new value from then on, and the programs it starts (`process`) get it. It changes the program's own view only: the environment of the operating-system process, which other programs and the shell that started it see, is not touched, and a thread task has its own copy.",
     ),
     (
         "args",
