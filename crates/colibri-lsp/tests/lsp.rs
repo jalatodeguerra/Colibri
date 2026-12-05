@@ -1614,7 +1614,7 @@ fn main() {
 ";
     c.open(&file, program);
     assert!(c.diags(&file).is_empty(), "{:?}", c.diags(&file));
-    let cases: [(&str, &[&str]); 12] = [
+    let cases: [(&str, &[&str]); 13] = [
         (
             "s",
             &[
@@ -1639,6 +1639,7 @@ fn main() {
                 "is_whitespace",
                 "to_upper",
                 "to_lower",
+                "to_str",
             ],
         ),
         (
@@ -1658,7 +1659,8 @@ fn main() {
             &["len", "slice", "to_str", "to_str_lossy", "find", "to_list"],
         ),
         ("raw_buf", &["push", "push_bytes", "push_str", "to_bytes"]),
-        ("f", &["sqrt", "floor", "abs", "is_nan"]),
+        ("f", &["sqrt", "floor", "abs", "is_nan", "to_str"]),
+        ("i", &["abs", "to_str"]),
     ];
     for (name, expected) in cases {
         let line = format!("    {name}.\n    print(");

@@ -1,0 +1,4 @@
+struct Share {
+    own: str // error: expected a field name, found keyword `own` // help: `own` is a reserved word and cannot be used as a name (it is kept for a future feature and has no use yet); give the field another name, and to keep `own` as its JSON key add `@rename`: `@rename("own") own_value: str`
+}
+fn main() {}

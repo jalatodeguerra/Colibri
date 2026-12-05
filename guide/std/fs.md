@@ -346,6 +346,26 @@ Copies the file `from` to `to`, replacing `to` when it exists.
 
 Needs the `fs` capability.
 
+### `copy_tree`
+
+```text
+fn copy_tree(from: str, to: str) -> Result[()]
+```
+
+Copies the folder `from`, with everything in it, to the folder `to`. A `to` that does not exist is made, with the folders above it that are missing; one that exists is merged into: a file replaces a file of the same name, and what `from` does not have is left alone. A symbolic link inside `from` is copied as a link, with the same target text, and never followed, so a link that points out of the tree still does, and a link to nothing stays a link to nothing; it replaces a file or link of that name, and a link already in `to` is replaced by what is copied, never written through. File permissions are copied; whether modification times are depends on the system. `from` that is not a folder, or `to` that is a file, is `Error.NotADirectory`; a `to` that is `from` or inside it is `Error.Other`. The copy is not undone when it fails: what was copied before the failure stays. A name that is a folder on one side and a file on the other is an error.
+
+Needs the `fs` capability.
+
+### `symlink`
+
+```text
+fn symlink(target: str, link: str) -> Result[()]
+```
+
+Makes `link` a symbolic link that holds the text `target`. The target need not exist, and a relative one is relative to the folder of the link, not to the program's. A `link` that exists, even as a link to nothing, is `Error.AlreadyExists`. On Windows a link to a folder and a link to a file are different things: the kind follows what `target` is when the link is made (a target that does not exist yet makes a file link), and making either needs administrator rights or Developer Mode; an account without them gets `Error.PermissionDenied` with a message that says so, and a program that must run there should be ready for it.
+
+Needs the `fs` capability.
+
 ### `rename`
 
 ```text

@@ -1,0 +1,33 @@
+fn main() {
+    print(42.to_str())
+    print((-7).to_str())
+    print(u8(200).to_str())
+    print(u64(18446744073709551615).to_str())
+    print((2.5).to_str())
+    print(float(3).to_str())
+    print(f32(0.5).to_str())
+    print('x'.to_str())
+    print('é'.to_str())
+    print(true.to_str())
+    print(false.to_str())
+    let n = 12
+    print(n.to_str() == "{n}")
+    let f = 0.1 + 0.2
+    print(f.to_str() == "{f}")
+    let words = [1, 2, 3].map(fn(x) => x.to_str())
+    print(words.join("-"))
+}
+// expect: 42
+// expect: -7
+// expect: 200
+// expect: 18446744073709551615
+// expect: 2.5
+// expect: 3.0
+// expect: 0.5
+// expect: x
+// expect: é
+// expect: true
+// expect: false
+// expect: true
+// expect: true
+// expect: 1-2-3

@@ -1,0 +1,89 @@
+// caps: fs, os
+// `fs.copy_tree(from, to)`: a folder with everything in it. A missing `to` is made (with its
+// parents); a folder that exists is merged into, files replacing files of the same name.
+import fs
+import os
+import path
+
+/// The `fs.Error` variant of a failed result, or why it is not one.
+fn kind(r: Result[()]) -> str {
+    match r {
+        ok(_) => return "ok"
+        err(e) => match e.as[fs.Error]() {
+            some(k) => return "{k}"
+            none => return "not an fs.Error"
+        }
+    }
+}
+
+fn main() -> Result[()] {
+    let root = path.join(os.temp_dir(), "copy_tree")
+    let src = path.join(root, "src")
+    fs.create_dir(path.join(src, "sub/deep"))?
+    fs.create_dir(path.join(src, "empty"))?
+    fs.write(path.join(src, "a.txt"), "a")?
+    fs.write(path.join(src, "sub/b.txt"), "b")?
+    fs.write(path.join(src, "sub/deep/c.txt"), "c")?
+
+    // A new destination, below folders that do not exist yet.
+    let fresh = path.join(root, "out/x/fresh")
+    fs.copy_tree(src, fresh)?
+    print(fs.walk(fresh)? == fs.walk(src)?)
+    print(fs.walk(fresh)?)
+    print(fs.read(path.join(fresh, "sub/deep/c.txt"))?)
+    print(fs.is_dir(path.join(fresh, "empty")))
+
+    // An existing destination is merged into: same names are replaced, others stay.
+    let merged = path.join(root, "merged")
+    fs.create_dir(path.join(merged, "sub"))?
+    fs.write(path.join(merged, "a.txt"), "old")?
+    fs.write(path.join(merged, "keep.txt"), "keep")?
+    fs.write(path.join(merged, "sub/b.txt"), "old")?
+    fs.copy_tree(src, merged)?
+    print(fs.read(path.join(merged, "a.txt"))?)
+    print(fs.read(path.join(merged, "sub/b.txt"))?)
+    print(fs.read(path.join(merged, "keep.txt"))?)
+    print(fs.walk(merged)?)
+    // Again: nothing changes, nothing fails.
+    fs.copy_tree(src, merged)?
+    print(fs.walk(merged)?.len())
+    // The source is left as it was.
+    print(fs.walk(src)?)
+
+    // What is refused.
+    print(kind(fs.copy_tree(path.join(root, "nope"), path.join(root, "o1"))))
+    print(kind(fs.copy_tree(path.join(src, "a.txt"), path.join(root, "o2"))))
+    print(kind(fs.copy_tree(src, path.join(src, "a.txt"))))
+    print(kind(fs.copy_tree(src, path.join(src, "inside/copy"))))
+    print(kind(fs.copy_tree(src, src)))
+    // A `..` in the part of the destination that does not exist yet is worked out, too.
+    print(kind(fs.copy_tree(src, path.join(src, "new/../x"))))
+    print(kind(fs.copy_tree(src, path.join(src, "new/.."))))
+    print(fs.exists(path.join(src, "new")) || fs.exists(path.join(src, "x")))
+    print(fs.exists(path.join(src, "inside")))
+    print(fs.exists(path.join(root, "o1")) || fs.exists(path.join(root, "o2")))
+
+    fs.remove_tree(root)?
+    return ok(())
+}
+
+// expect: true
+// expect: ["a.txt", "empty", "sub", "sub/b.txt", "sub/deep", "sub/deep/c.txt"]
+// expect: c
+// expect: true
+// expect: a
+// expect: b
+// expect: keep
+// expect: ["a.txt", "empty", "keep.txt", "sub", "sub/b.txt", "sub/deep", "sub/deep/c.txt"]
+// expect: 7
+// expect: ["a.txt", "empty", "sub", "sub/b.txt", "sub/deep", "sub/deep/c.txt"]
+// expect: NotFound
+// expect: NotADirectory
+// expect: NotADirectory
+// expect: Other
+// expect: Other
+// expect: Other
+// expect: Other
+// expect: false
+// expect: false
+// expect: false

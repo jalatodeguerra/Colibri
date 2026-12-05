@@ -120,6 +120,16 @@ impl Checker<'_> {
                     .map(builtin),
             ),
         }
+        if matches!(ty, Ty::Int(_) | Ty::Float | Ty::F32 | Ty::Char | Ty::Bool) {
+            out.push(Member {
+                name: "to_str".into(),
+                kind: MemberKind::Method,
+                detail: "fn to_str() -> str".into(),
+                public: true,
+                package: None,
+                deprecated: false,
+            });
+        }
         if !out.iter().any(|m| m.name == "clone") && !matches!(ty, Ty::Dyn(..)) {
             out.push(Member {
                 name: "clone".into(),

@@ -615,8 +615,8 @@ impl FnCtx<'_, '_> {
         self.mk(call, Ty::Bool, span)
     }
 
-    /// No method of that name was found: `clone` and `show` every type has, anything else is
-    /// an error.
+    /// No method of that name was found: `clone` and `show` every type has, `to_str` the
+    /// numbers, `char` and `bool`; anything else is an error.
     fn no_such_method(
         &mut self,
         recv: Expr,
@@ -651,7 +651,25 @@ impl FnCtx<'_, '_> {
                 return self.error_expr(span);
             }
             "clone" => return self.check_clone(recv, args, span),
-            "show" if args.is_empty() => {
+            // `to_str()` on the printable scalars is `"{x}"`: the same text, as a call that fits
+            // in a `map(..)` chain.
+            "to_str"
+                if !args.is_empty()
+                    && (recv_ty.is_number() || matches!(recv_ty, Ty::Char | Ty::Bool)) =>
+            {
+                self.check_args_loosely(args);
+                self.ck.report(Diagnostic::error(
+                    format!("`to_str` takes no arguments, found {}", args.len()),
+                    span,
+                ));
+                return self.error_expr(span);
+            }
+            "show" | "to_str"
+                if args.is_empty()
+                    && (name.name == "show"
+                        || recv_ty.is_number()
+                        || matches!(recv_ty, Ty::Char | Ty::Bool)) =>
+            {
                 let call = hir::ExprKind::Call(Box::new(hir::Call {
                     callee: Callee::Intrinsic(Intrinsic::Show),
                     type_args: Vec::new(),
@@ -736,26 +754,6 @@ impl FnCtx<'_, '_> {
                         name.span,
                     )
                     .with_hint(hint),
-                );
-            }
-            Ty::Char => {
-                let hint = crate::suggest::foreign_method_hint(&name.name, "char")
-                    .or_else(|| {
-                        crate::suggest::closest(
-                            &name.name,
-                            crate::builtins::CHAR_METHODS.iter().copied(),
-                        )
-                        .map(|s| format!("did you mean `{s}`?"))
-                    })
-                    .unwrap_or_else(|| {
-                        format!(
-                            "its methods are: {}",
-                            crate::builtins::CHAR_METHODS.join(", ")
-                        )
-                    });
-                self.ck.report(
-                    Diagnostic::error(format!("`char` has no method `{}`", name.name), name.span)
-                        .with_hint(hint),
                 );
             }
             other => {

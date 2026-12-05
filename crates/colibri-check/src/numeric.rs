@@ -274,11 +274,15 @@ impl FnCtx<'_, '_> {
         let (Some(sig), Some(num)) = (num_sig(recv_ty, &name.name), Num::of(recv_ty)) else {
             self.check_args_loosely(args);
             let shown = self.show(recv_ty);
-            let candidates = if matches!(recv_ty, Ty::Int(_)) {
+            let candidates: Vec<&str> = if matches!(recv_ty, Ty::Int(_)) {
                 INT_METHODS
             } else {
                 FLOAT_METHODS
-            };
+            }
+            .iter()
+            .copied()
+            .chain(["to_str"])
+            .collect();
             // Conversions are calls named after the target type, not methods.
             let conversion = matches!(
                 name.name.as_str(),

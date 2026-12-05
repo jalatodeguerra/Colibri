@@ -883,3 +883,52 @@ fn colibri_doc_refuses_a_folder_with_pages_it_did_not_write() {
 fn colibri_command() -> std::process::Command {
     std::process::Command::new(env!("CARGO_BIN_EXE_colibri"))
 }
+
+/// The words of the `text` blocks right after the heading `## Reserved words` of the tour, one
+/// list per block, up to the next heading.
+fn reserved_word_lists() -> Vec<Vec<String>> {
+    let text = std::fs::read_to_string(guide().join("tour.md")).unwrap();
+    let after = text
+        .split("\n## Reserved words\n")
+        .nth(1)
+        .expect("the tour has a `## Reserved words` section");
+    let section = after.split("\n## ").next().unwrap();
+    blocks_of("tour.md", section)
+        .into_iter()
+        .filter(|b| b.lang == "text")
+        .map(|b| b.code.split_whitespace().map(str::to_string).collect())
+        .collect()
+}
+
+/// The reserved words of the guide are the keywords of the lexer: a word added to the language
+/// without the guide, or the other way round, is caught here.
+#[test]
+fn the_reserved_words_of_the_guide_are_the_keywords_of_the_lexer() {
+    let lists = reserved_word_lists();
+    assert_eq!(
+        lists.len(),
+        2,
+        "the section has a block of the words in use and one of the words reserved but unused"
+    );
+    let mut listed: Vec<&str> = lists.iter().flatten().map(String::as_str).collect();
+    let count = listed.len();
+    listed.sort();
+    listed.dedup();
+    assert_eq!(listed.len(), count, "a word is listed twice: {lists:?}");
+    let mut keywords: Vec<&str> = colibri_syntax::TokenKind::keywords().collect();
+    keywords.sort();
+    assert_eq!(
+        listed,
+        keywords,
+        "the list in guide/tour.md (`## Reserved words`) and the keywords of colibri-syntax differ: \
+         missing from the guide: {:?}; not keywords: {:?}",
+        keywords
+            .iter()
+            .filter(|k| !listed.contains(k))
+            .collect::<Vec<_>>(),
+        listed
+            .iter()
+            .filter(|k| !keywords.contains(k))
+            .collect::<Vec<_>>(),
+    );
+}

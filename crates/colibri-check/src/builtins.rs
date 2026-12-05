@@ -333,6 +333,22 @@ pub(crate) const CHAR_METHODS: &[&str] = &[
     "to_lower",
 ];
 
+/// What a mistyped method of a `char` is matched against: its methods and `to_str`, which the
+/// checker handles itself (like `show`) for the scalars.
+const CHAR_HINT_METHODS: &[&str] = &[
+    "is_digit",
+    "is_numeric",
+    "is_alphabetic",
+    "is_alphanumeric",
+    "is_whitespace",
+    "is_uppercase",
+    "is_lowercase",
+    "is_ascii",
+    "to_upper",
+    "to_lower",
+    "to_str",
+];
+
 fn char_sig(name: &str) -> Option<Sig> {
     let (op, ret) = match name {
         "is_digit" => (Builtin::CharIsDigit, Ty::Bool),
@@ -938,7 +954,7 @@ impl FnCtx<'_, '_> {
         let mut fresh = || self.infer.fresh(crate::infer::VarKind::General);
         let (sig, candidates) = match &recv_ty {
             Ty::Str => (str_sig(&name.name), STR_METHODS),
-            Ty::Char => (char_sig(&name.name), CHAR_METHODS),
+            Ty::Char => (char_sig(&name.name), CHAR_HINT_METHODS),
             Ty::Dyn(ITER, a) if a.len() == 1 => {
                 (iter_sig(&a[0], &name.name, &mut fresh), ITER_METHODS)
             }
