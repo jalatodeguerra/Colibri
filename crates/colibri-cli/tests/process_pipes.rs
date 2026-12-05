@@ -253,3 +253,92 @@ fn main() -> Result[()] {
     assert_eq!(got, "false\nline none\ntrue\ntrue\ntrue\n", "{got}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_slow_reader_gets_every_line_although_try_wait_sees_the_end_first() {
+    let dir = folder("slow");
+    let got = run_script(
+        &dir,
+        r#"import process
+
+fn count(s: process.Stream) -> Result[int] {
+    let mut n = 0
+    while true {
+        let _line = s.read_line()? or { break }
+        n += 1
+        // Slower than the program: it has ended long before the last line is read.
+        wait(0.001)
+    }
+    return ok(n)
+}
+
+fn main() -> Result[()] {
+    let mut o = process.options()
+    o.piped = true
+    let child = process.spawn_with("EXE", ["run", "SERVER"], o)?
+    let stdin = child.stdin()?
+    let r = go count(child.stdout()?)
+    for i in 1..=100 {
+        stdin.write_line("{{\"id\": {i}, \"method\": \"m\"}}")?
+    }
+    stdin.close()
+    let mut res = child.try_wait()?
+    while res == none {
+        wait(0.001)
+        res = child.try_wait()?
+    }
+    // The output was the handle's: none of it is in the result, all of it reaches the reader.
+    print(res.expect("ended").stdout.len())
+    print(r.join()?)
+    return ok(())
+}
+"#,
+    );
+    assert_eq!(got, "0\n100\n", "{got}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Writes 3 MiB on standard output, more than a `Stream` leaves unread.
+const BIG: &str = r#"fn main() {
+    let line = "x".repeat(1023)
+    for i in 0..3072 {
+        print(line)
+    }
+}
+"#;
+
+#[test]
+fn unread_output_holds_the_program_back_until_join_lifts_the_limit() {
+    let dir = folder("big");
+    let big = dir.join("big.colibri");
+    fs::write(&big, BIG).unwrap();
+    let got = run_script(
+        &dir,
+        &r#"import process
+
+fn main() -> Result[()] {
+    let mut o = process.options()
+    o.piped = true
+    let child = process.spawn_with("EXE", ["run", "BIGFILE"], o)?
+    let stdout = child.stdout()?
+    // Nobody reads: the program waits once 1 MiB is unread, so it does not end.
+    wait(1.0)
+    print(child.try_wait()? == none)
+    // `join` lets it go on (nothing could read meanwhile), and the handle still has it all.
+    let out = child.join()?
+    print(out.status)
+    print(out.stdout.len())
+    let mut total = 0
+    while true {
+        let line = stdout.read_line()? or { break }
+        total += line.len() + 1
+    }
+    print(total)
+    return ok(())
+}
+"#
+        .replace("BIGFILE", &string_contents(&big)),
+    );
+    assert_eq!(got, "true\n0\n0\n3145728\n", "{got}");
+    let _ = fs::remove_dir_all(&dir);
+}

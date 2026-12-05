@@ -35,8 +35,9 @@
 //!   The timeout of the module covers connecting and the head only, never the body, which may go
 //!   on for as long as the server likes (a read that waits is ended by `close` or by cancelling
 //!   its coroutine). Chunked bodies are decoded, so a read sees the data and not the framing.
-//!   The body is read by a thread of its own into a buffer that holds at most 256 KiB (the
-//!   server is slowed down by the operating system while nobody reads), and the coroutine that
+//!   The body is read by a thread of its own into a buffer that holds 256 KiB (the server is
+//!   slowed down by the operating system while nobody reads; a read that needs more at once,
+//!   such as a longer line, lets it grow to what it needs), and the coroutine that
 //!   reads suspends until data is there, as for `net` and `process` pipes (see `feed`).
 //!
 //! A call runs the request on a background thread (`Ctx::run_async`, ARCHITECTURE §22). Inside

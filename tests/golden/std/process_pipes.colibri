@@ -32,8 +32,9 @@ fn main() -> Result[()] {
     stdin.write_line("a;b")?
     print(stdout.read_until(";".to_bytes(), 100)?.expect("a piece").to_str_lossy())
     print(line(stdout)?)
-    // The program is alive, and it ends when its input does. The error output that nobody
-    // read is in the result; what was read is not.
+    // The program is alive, and it ends when its input does. Both outputs were taken as
+    // `Stream`s, so they are the handles' and not in the result: what is unread of the error
+    // output is still there to read after `join`.
     print(child.try_wait()? == none)
     stdin.close()
     stdin.close()
@@ -44,7 +45,8 @@ fn main() -> Result[()] {
     let out = child.join()?
     print(out.status)
     print(out.stdout.len())
-    print(out.stderr.len() > 0)
+    print(out.stderr.len())
+    print(line(stderr)?)
     print(stdout.read_line()?)
     print(stdout.read(10)?.len())
     stdout.close()
@@ -88,7 +90,8 @@ fn main() -> Result[()] {
 // expect: true
 // expect: 0
 // expect: 0
-// expect: true
+// expect: 0
+// expect: log:two
 // expect: none
 // expect: 0
 // expect: cannot read from the stdout of `sh`: it was closed (do not use a stream after `close()`)

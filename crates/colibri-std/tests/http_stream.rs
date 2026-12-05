@@ -331,6 +331,54 @@ fn other_coroutines_run_while_a_read_waits_and_the_timeout_is_for_the_head_only(
     assert_eq!(out, "some(\"first\")\nfalse\ntrue\nsecond\n");
 }
 
+/// A head and a body of `len` bytes with that `content-length`.
+fn sized(body: &[u8]) -> Piece {
+    let mut out = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+    out.extend_from_slice(body);
+    Piece::Bytes(out)
+}
+
+#[test]
+fn a_line_longer_than_the_buffer_is_read_whole() {
+    // 400 KB is more than the 256 KiB the body thread keeps unread and less than the 1 MiB
+    // line limit: the reader must let the thread go past its buffer, or both wait for ever.
+    let mut body = b"data: ".to_vec();
+    body.extend(std::iter::repeat_n(b'x', 400_000));
+    body.extend_from_slice(b"\n\nend\n");
+    let base = serve(vec![sized(&body)]);
+    let out = run(
+        &base,
+        r#"
+    let r = http.get_stream("{base}/stream") or panic("open")
+    print((r.body.read_line() or panic("a")).expect("line").len())
+    print(r.body.read_line() or panic("b"))
+    print(r.body.read_line() or panic("c"))
+    print(r.body.read_line() or panic("d"))
+"#,
+    );
+    assert_eq!(out, "400006\nsome(\"\")\nsome(\"end\")\nnone\n");
+}
+
+#[test]
+fn read_exact_and_read_until_wait_for_more_than_the_buffer_holds() {
+    let mut body = vec![b'a'; 300_000];
+    body.extend(std::iter::repeat_n(b'b', 300_000));
+    body.extend_from_slice(b";rest");
+    let base = serve(vec![sized(&body)]);
+    let out = run(
+        &base,
+        r#"
+    let r = http.get_stream("{base}/stream") or panic("open")
+    let a = r.body.read_exact(300000) or panic("a")
+    print(a.len())
+    let b = r.body.read_until(";".to_bytes(), 1000000) or panic("b")
+    print(b.expect("piece").len())
+    print(r.body.read_line() or panic("c"))
+"#,
+    );
+    assert_eq!(out, "300000\n300000\nsome(\"rest\")\n");
+}
+
 #[test]
 fn request_stream_sends_the_method_headers_and_body() {
     let base = serve(Vec::new());

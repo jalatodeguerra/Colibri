@@ -112,7 +112,7 @@ The standard input of a program started with `Options.piped`, as a `Stdin`. Any 
 fn stdout(self) -> Result[Stream]
 ```
 
-The standard output of a program started with `Options.piped`, as a `Stream` to read while the program runs. What the handle has taken is not in the `Output` that `try_wait`, `join` and `kill` give: they hold only what was never read, and once one of them has given the output the stream is at its end. A program whose output nobody reads keeps it in memory until then. `Error.NotPiped` for a program started without `piped`.
+The standard output of a program started with `Options.piped`, as a `Stream` to read while the program runs. From the first call on, the output is the handle's: the `Output` that `try_wait`, `join` and `kill` give has none of it (its `stdout` is empty), and the handle reads it to the end, also after the program was collected. A program whose taken output is not read waits once 1 MiB of it is unread, as on a pipe nobody reads, except while `join` or `kill` waits for it (nothing can read then); read the stream, or `close` it to throw the output away. An output whose handle was never taken is kept in memory for the `Output`. `Error.NotPiped` for a program started without `piped`.
 
 #### `Child.stderr`
 
@@ -128,7 +128,7 @@ The standard error of a program started with `Options.piped`, as a `Stream`; see
 fn kill(self) -> Result[Output]
 ```
 
-Ends the program now (fine if it ended already) and gives its `Output` so far. It returns as soon as the program is dead: a program it started in turn that still holds the output pipes (`sh -c 'sleep 30'` where the shell forks) does not hold it up, and what that one writes later is lost (it may be ended by SIGPIPE). With `Options.group` on Unix the whole process group is ended, such programs included; without it only the program itself. Once `try_wait` or `join` has collected the program it does nothing. For a program started with `Options.piped` the `Stdin` is closed and the `Stream`s are at their end from then on, and reads that were waiting return `none`.
+Ends the program now (fine if it ended already) and gives its `Output` so far. It returns as soon as the program is dead: a program it started in turn that still holds the output pipes (`sh -c 'sleep 30'` where the shell forks) does not hold it up, and what that one writes later is lost (it may be ended by SIGPIPE). With `Options.group` on Unix the whole process group is ended, such programs included; without it only the program itself. Once `try_wait` or `join` has collected the program it does nothing. For a program started with `Options.piped` the `Stdin` is closed, and a `Stream` reads what the program wrote before it died and then `none`.
 
 #### `Child.kill_bytes`
 

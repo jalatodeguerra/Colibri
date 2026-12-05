@@ -12,9 +12,11 @@
 //! `read_line`, `read`, `read_exact`, `read_until`, `set_line_limit` and `close`. They are
 //! coroutine-friendly on every system: a read suspends its coroutine until the data is there (the
 //! threads that already read the pipes into buffers wake it, see `feed`), and a write suspends
-//! until the thread that owns the input pipe has put the data in it. What a `Stream` has taken is
-//! not in the `Output` that `try_wait`, `join` and `kill` give. `join` closes the input before
-//! it waits, and the end of the program and `kill` close it too; `kill` also ends the streams.
+//! until the thread that owns the input pipe has put the data in it. Once a `Stream` was taken,
+//! that output is the handle's: the `Output` that `try_wait`, `join` and `kill` give has none of
+//! it, and the program waits while 1 MiB of it is unread (`PIPE_BUFFER`), except while `join` or
+//! `kill` waits. `join` closes the input before it waits, and the end of the program and `kill`
+//! close it too; `kill` also ends the streams after what was written before.
 //!
 //! `shell(line)` hands the line to the system's shell: `sh -c` on Unix, `cmd /D /S /C "line"` on
 //! Windows (so `%VAR%` and `&` there, `$VAR` and `;` elsewhere: a script that must run on both
@@ -519,6 +521,11 @@ fn read_loop<R: Read>(mut pipe: R, feed: &Feed) {
     }
 }
 
+/// How much of the output of a `piped` program a `Stream` handle leaves unread before the
+/// program waits for it (as it would on a pipe nobody reads). `join`, `kill` and dropping the
+/// `Child` lift it, since nothing can read meanwhile.
+const PIPE_BUFFER: usize = 1 << 20;
+
 /// The standard output and error of a program, read on two threads that fill [`Feed`]s.
 ///
 /// Normally the readers end when the pipes reach their end, which is when the last process
@@ -528,8 +535,9 @@ fn read_loop<R: Read>(mut pipe: R, feed: &Feed) {
 /// that a grandchild that keeps a pipe open neither delays the caller nor keeps a thread and
 /// a descriptor of ours. Dropping `Pipes` ends the readers the same way, without waiting.
 ///
-/// The feeds are what the handles of a `piped` child (`Child.stdout()`) read from, so what a
-/// handle has taken is not in what `take`, `finish` and `stop` give.
+/// The feeds are what the handles of a `piped` child (`Child.stdout()`) read from. A feed that
+/// a handle was given for is the handle's: `take`, `finish` and `stop` give nothing of it, and
+/// the handle reads it to its end.
 struct Pipes {
     out: Arc<Feed>,
     err: Arc<Feed>,
@@ -848,6 +856,14 @@ struct Piped {
     err: Arc<Feed>,
 }
 
+impl Piped {
+    /// Lets the readers of the output go past `PIPE_BUFFER`.
+    fn uncap(&self) {
+        self.out.uncap();
+        self.err.uncap();
+    }
+}
+
 /// What a write to the standard input of a program is told by the thread that owns the pipe.
 enum WriteFail {
     /// The program does not read any more.
@@ -1057,11 +1073,13 @@ impl Child {
             return Ok(done.clone());
         }
         // A program that waits for the end of its input would never end: as in Python's
-        // `communicate`, the input is closed first (after the writes already called).
+        // `communicate`, the input is closed first (after the writes already called). And no
+        // coroutine can read while this waits: the program must not wait for one.
         if let Some(piped) = &self.piped {
             piped
                 .stdin
                 .close("the program is being waited for with `join`");
+            piped.uncap();
         }
         match self.proc.wait() {
             Ok(status) => Ok(self.finish(status)),
@@ -1081,6 +1099,7 @@ impl Child {
         }
         if let Some(piped) = &self.piped {
             piped.stdin.close("the program was killed");
+            piped.uncap();
         }
         match self.proc.kill_tree() {
             Ok(status) => {
@@ -1099,6 +1118,7 @@ impl Drop for Child {
         if self.done.is_none() {
             if let Some(piped) = &self.piped {
                 piped.stdin.close("the Child was dropped");
+                piped.uncap();
             }
             let _ = self.proc.kill_tree();
         }
@@ -1115,16 +1135,26 @@ impl Child {
         })
     }
 
+    /// A handle for `which`: from now on what is unread is the handle's (not the `Output`'s),
+    /// and the program waits while `PIPE_BUFFER` bytes of it are unread, unless the program is
+    /// over or being joined or killed.
     fn stream(&self, which: &'static str) -> Result<Stream, TypedError> {
         let piped = self.handles(which)?;
+        let feed = Arc::clone(if which == "stdout" {
+            &piped.out
+        } else {
+            &piped.err
+        });
+        let cap = if self.done.is_some() {
+            None
+        } else {
+            Some(PIPE_BUFFER)
+        };
+        feed.own(cap);
         Ok(Stream {
             program: self.program.clone(),
             which,
-            feed: Arc::clone(if which == "stdout" {
-                &piped.out
-            } else {
-                &piped.err
-            }),
+            feed,
         })
     }
 }

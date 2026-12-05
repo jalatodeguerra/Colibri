@@ -17,7 +17,13 @@
 //!
 //! A feed with a `cap` makes its producer wait while that many bytes are unread (so the sender
 //! is held back by the operating system, as with a pipe or a socket nobody reads); one without
-//! keeps everything until it is read or taken.
+//! keeps everything until it is read or taken. A reader that waits for more than the cap lets in
+//! (a line or a `read_exact` longer than the buffer) is "starved": the producer then goes past
+//! the cap until a read returns, so the reader's own limit (`line_limit`, `n`, `max`) bounds the
+//! buffer, and nothing waits for the other side for ever.
+//!
+//! A reader that is cancelled while it waits takes its waker out of the feed (a hook on its
+//! token), so a loop that reads with a timeout by cancelling leaves nothing behind.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -48,10 +54,20 @@ pub(crate) struct Inner {
     closed: bool,
     /// Nobody reads any more: what the producer pushes is dropped.
     detached: bool,
+    /// How many unread bytes make the producer wait; `None` for no limit.
+    cap: Option<usize>,
+    /// A handle of the script reads this stream: what is unread is the handle's, and
+    /// `take_all` leaves it there.
+    owned: bool,
+    /// A reader waits for more than `cap` lets in: the producer pushes past the cap until a
+    /// read returns (or the reader gives up).
+    starved: bool,
     /// Bumped by every change a waiter may care about, so that a waiter that looked and then
     /// registers can tell that it missed one.
     version: u64,
-    wakers: Vec<Waker>,
+    /// The number the next waiter gets, so that a cancelled one can take its waker out.
+    next_waiter: u64,
+    wakers: Vec<(u64, Waker)>,
 }
 
 impl Inner {
@@ -62,6 +78,9 @@ impl Inner {
 
     /// Takes the first `n` unread bytes (`n` at most `available().len()`).
     pub(crate) fn take(&mut self, n: usize) -> Vec<u8> {
+        if n == 0 {
+            return Vec::new();
+        }
         let out = self.data[self.head..self.head + n].to_vec();
         self.head += n;
         if self.head == self.data.len() {
@@ -80,7 +99,6 @@ pub(crate) struct Feed {
     inner: Mutex<Inner>,
     /// Signalled by every change: for the threads that wait for the end and for room.
     changed: Condvar,
-    cap: Option<usize>,
     /// The most bytes `read_line` takes before its end of line.
     pub(crate) line_limit: AtomicUsize,
 }
@@ -95,11 +113,14 @@ impl Feed {
                 failure: None,
                 closed: false,
                 detached: false,
+                cap,
+                owned: false,
+                starved: false,
                 version: 0,
+                next_waiter: 0,
                 wakers: Vec::new(),
             }),
             changed: Condvar::new(),
-            cap,
             line_limit: AtomicUsize::new(MAX_LINE),
         })
     }
@@ -114,19 +135,36 @@ impl Feed {
         let wakers = std::mem::take(&mut g.wakers);
         drop(g);
         self.changed.notify_all();
-        for waker in wakers {
+        for (_, waker) in wakers {
             waker();
         }
+    }
+
+    /// Takes the waker of waiter `id` out (its read was cancelled). If a reader was starved it
+    /// may have been this one: the flag is cleared and the others look again (and set it again
+    /// if they need it), so the producer is held back by the cap once more.
+    fn forget_waiter(&self, id: u64) {
+        let mut g = self.lock();
+        let Some(i) = g.wakers.iter().position(|(w, _)| *w == id) else {
+            return;
+        };
+        // Dropped after the lock is released: dropping a completer posts to the scheduler.
+        let gone = g.wakers.swap_remove(i);
+        if g.starved {
+            g.starved = false;
+            self.wake(g);
+        } else {
+            drop(g);
+        }
+        drop(gone);
     }
 
     /// Adds what arrived. With a `cap`, waits first while that much is unread (and nobody has
     /// detached). Called by the producing thread.
     pub(crate) fn push(&self, bytes: &[u8]) {
         let mut g = self.lock();
-        if let Some(cap) = self.cap {
-            while !g.detached && g.available().len() >= cap {
-                g = self.changed.wait(g).unwrap_or_else(PoisonError::into_inner);
-            }
+        while !g.detached && !g.starved && g.cap.is_some_and(|cap| g.available().len() >= cap) {
+            g = self.changed.wait(g).unwrap_or_else(PoisonError::into_inner);
         }
         if g.detached {
             return;
@@ -177,9 +215,29 @@ impl Feed {
         self.lock().ended
     }
 
-    /// Gives all that is unread.
+    /// A handle of the script reads the stream from now on: `take_all` leaves what is unread
+    /// to it, and the producer waits while `cap` bytes are unread.
+    pub(crate) fn own(&self, cap: Option<usize>) {
+        let mut g = self.lock();
+        g.owned = true;
+        g.cap = cap;
+    }
+
+    /// Lifts the cap: for a reader that cannot run any more (the interpreter thread waits for
+    /// the end of the stream), so the producer must not wait for it.
+    pub(crate) fn uncap(&self) {
+        let mut g = self.lock();
+        g.cap = None;
+        drop(g);
+        self.changed.notify_all();
+    }
+
+    /// Gives all that is unread, or nothing when a handle owns the stream (it reads the rest).
     pub(crate) fn take_all(&self) -> Vec<u8> {
         let mut g = self.lock();
+        if g.owned {
+            return Vec::new();
+        }
         let n = g.available().len();
         let out = g.take(n);
         drop(g);
@@ -250,7 +308,7 @@ pub(crate) type Mapper<'a> = &'a dyn Fn(Fail) -> TypedError;
 /// tells a registration that something changed since the look, and it then resumes at once.
 pub(crate) fn read_with<T>(
     cx: &mut Ctx,
-    feed: &Feed,
+    feed: &Arc<Feed>,
     err: Mapper<'_>,
     mut step: impl FnMut(&mut Inner) -> Result<Step<T>, Fail>,
 ) -> Result<T, TypedError> {
@@ -261,24 +319,55 @@ pub(crate) fn read_with<T>(
                 return Err(err(Fail::Closed));
             }
             match step(&mut g) {
-                Ok(Step::Done(value)) => {
-                    drop(g);
-                    // Room for a producer that waited for it.
-                    feed.changed.notify_all();
-                    return Ok(value);
+                Ok(Step::Wait) => {
+                    // The buffer is as full as the cap lets it be and this is not enough: the
+                    // producer must go on, or both sides wait for each other.
+                    if !g.starved && g.cap.is_some_and(|cap| g.available().len() >= cap) {
+                        g.starved = true;
+                        g.version += 1;
+                        let seen = g.version;
+                        drop(g);
+                        feed.changed.notify_all();
+                        seen
+                    } else {
+                        g.version
+                    }
                 }
-                Ok(Step::Wait) => g.version,
-                Err(fail) => return Err(err(fail)),
+                looked => {
+                    // Whatever the outcome, bytes may have been taken (a line that is not text
+                    // is): room for a producer that waited. A starved reader is one no more,
+                    // and the other waiters look again in case they are.
+                    g.starved = false;
+                    feed.wake(g);
+                    return match looked {
+                        Ok(Step::Done(value)) => Ok(value),
+                        Ok(Step::Wait) => unreachable!("handled above"),
+                        Err(fail) => Err(err(fail)),
+                    };
+                }
             }
         };
         let waiting = cx.try_await_completion::<()>(|completer| {
+            let token = Arc::clone(completer.token());
             let mut g = feed.lock();
             if g.version != seen {
                 drop(g);
                 completer.complete(());
-            } else {
-                g.wakers.push(Box::new(move || completer.complete(())));
+                return Ok(());
             }
+            let id = g.next_waiter;
+            g.next_waiter += 1;
+            g.wakers
+                .push((id, Box::new(move || completer.complete(()))));
+            drop(g);
+            // A cancel takes the waker out at once (it runs now if the token is cancelled
+            // already); a waker that was called meanwhile is simply not found.
+            let weak = Arc::downgrade(feed);
+            token.on_cancel(move || {
+                if let Some(feed) = weak.upgrade() {
+                    feed.forget_waiter(id);
+                }
+            });
             Ok(())
         });
         match waiting {
@@ -302,7 +391,7 @@ fn at_end<T>(g: &Inner, end: T) -> Result<Step<T>, Fail> {
 /// no end of line is a line.
 pub(crate) fn read_line(
     cx: &mut Ctx,
-    feed: &Feed,
+    feed: &Arc<Feed>,
     err: Mapper<'_>,
 ) -> Result<Option<String>, TypedError> {
     read_with(cx, feed, err, |g| {
@@ -342,7 +431,7 @@ pub(crate) fn read_line(
 /// Up to `max` bytes, as soon as there is at least one; `None` at the end of the stream.
 pub(crate) fn read_some(
     cx: &mut Ctx,
-    feed: &Feed,
+    feed: &Arc<Feed>,
     max: usize,
     err: Mapper<'_>,
 ) -> Result<Option<Vec<u8>>, TypedError> {
@@ -364,7 +453,7 @@ pub(crate) fn read_some(
 /// Exactly `n` bytes, or `Short` if the stream ends first (what is there stays readable).
 pub(crate) fn read_exact(
     cx: &mut Ctx,
-    feed: &Feed,
+    feed: &Arc<Feed>,
     n: usize,
     err: Mapper<'_>,
 ) -> Result<Vec<u8>, TypedError> {
@@ -387,7 +476,7 @@ pub(crate) fn read_exact(
 /// end of the stream with nothing pending, and `TooLong` when `max` bytes pass without it.
 pub(crate) fn read_until(
     cx: &mut Ctx,
-    feed: &Feed,
+    feed: &Arc<Feed>,
     delim: &[u8],
     max: usize,
     err: Mapper<'_>,
@@ -453,6 +542,46 @@ mod tests {
         assert_eq!(feed.take_all().len(), 10);
         producer.join().unwrap();
         assert_eq!(feed.take_all(), vec![1; 5]);
+    }
+
+    #[test]
+    fn a_starved_reader_lets_the_producer_past_the_cap() {
+        let feed = Feed::new(Some(10));
+        feed.push(&[0; 10]);
+        // What `read_with` does when a read needs more than the cap lets in.
+        feed.lock().starved = true;
+        feed.changed.notify_all();
+        let producer = {
+            let feed = Arc::clone(&feed);
+            std::thread::spawn(move || feed.push(&[1; 5]))
+        };
+        producer.join().unwrap();
+        assert_eq!(feed.lock().available().len(), 15);
+    }
+
+    #[test]
+    fn a_forgotten_waiter_is_gone_and_unstarves_the_feed() {
+        let feed = Feed::new(Some(1));
+        let called = Arc::new(AtomicUsize::new(0));
+        {
+            let mut g = feed.lock();
+            g.starved = true;
+            for id in 0..3 {
+                let called = Arc::clone(&called);
+                g.wakers.push((
+                    id,
+                    Box::new(move || {
+                        called.fetch_add(1, Ordering::SeqCst);
+                    }),
+                ));
+            }
+        }
+        feed.forget_waiter(1);
+        // The others were woken to look again; the forgotten one was not called.
+        assert_eq!(called.load(Ordering::SeqCst), 2);
+        let g = feed.lock();
+        assert!(!g.starved);
+        assert!(g.wakers.is_empty());
     }
 
     #[test]
