@@ -448,6 +448,7 @@ fn a_config_replaces_the_world() {
             args: vec!["one".to_string()],
             env: EnvSource::Fixed(BTreeMap::from([("K".to_string(), "v".to_string())])),
             temp_dir: Some("/somewhere".into()),
+            program_dir: None,
             seed: Some(5),
             stdin: Some(Box::new(Cursor::new("a\nb"))),
             local_offset: None,
@@ -1727,4 +1728,22 @@ fn cpu_count_is_at_least_one_and_what_the_system_reports() {
     let expected = std::thread::available_parallelism().map_or(1, |n| n.get());
     assert_eq!(out.contents(), format!("{expected}\n"));
     assert!(expected >= 1);
+}
+
+#[test]
+fn program_dir_is_what_the_host_says_and_an_error_when_it_says_nothing() {
+    let source = "import os\nfn main() {\n    match os.program_dir() {\n        ok(d) => print(\"dir {d}\")\n        err(e) => print(\"{e.as[os.Error]().expect(\"typed\") == os.Error.NotFound}\")\n    }\n}\n";
+    let (mut vm, out) = vm_with(StdConfig::default(), &[colibri::Cap::Os]);
+    run(&mut vm, source).unwrap();
+    assert_eq!(out.contents(), "true\n");
+    let dir = std::env::temp_dir().join("app");
+    let config = StdConfig {
+        program_dir: Some(dir.clone()),
+        ..StdConfig::default()
+    };
+    let (mut vm, out) = vm_with(config, &[colibri::Cap::Os]);
+    run(&mut vm, source).unwrap();
+    let shown = out.contents();
+    let shown = shown.trim_end().strip_prefix("dir ").expect("a folder");
+    assert_eq!(std::path::Path::new(shown).file_name(), dir.file_name());
 }

@@ -443,6 +443,11 @@ The program is checked first, and nothing is written if it does not check. `--re
 package folder. Files named under `[build] assets` in `colibri.toml` go inside, and `import assets`
 reads them there.
 
+The files that are not packed (a `ui/` folder next to the program, say) are found with
+`os.program_dir()`, which is the folder of the executable; `os.exe_path()` is the executable
+itself. Under `colibri run` and `colibri test` the same call gives the package folder (or the
+folder of the script), whatever the current folder is.
+
 **Another platform.** By default the executable is for the platform of the `colibri` that wrote it.
 For another one, give a `colibri` of that platform and the same version (from its release; nothing is
 downloaded) and name it:

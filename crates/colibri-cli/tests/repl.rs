@@ -502,3 +502,10 @@ fn a_function_value_of_generic_code_that_reads_its_type_does_not_block_later_dec
         "= ok([1]) : Result[List[int]]\n= 3 : int\n= ok(4) : Result[int]\n= 4 : int\n"
     );
 }
+
+#[test]
+fn the_repl_has_no_program_folder() {
+    let (out, err) = repl("import os\nos.program_dir().is_err()\n");
+    assert_eq!(out, "= true : bool\n");
+    assert_eq!(err, "");
+}

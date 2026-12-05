@@ -617,6 +617,7 @@ pub fn build_program_vm(args: LaunchArgs) -> Result<colibri_runtime::Vm, String>
     let config = colibri_std::StdConfig {
         args: args.args,
         assets: Some(crate::assets::for_entry(&program)),
+        program_dir: crate::assets::program_dir(&program),
         stdin: Some(Box::new(io::empty())),
         ..colibri_std::StdConfig::default()
     };

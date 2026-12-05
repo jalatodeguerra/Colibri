@@ -48,6 +48,12 @@ pub fn package_root(entry: &Path) -> PathBuf {
     }
 }
 
+/// What `os.program_dir()` is for the program that starts at `entry`: the package folder or the
+/// folder of the script, as an absolute path (so that it does not move with the current folder).
+pub fn program_dir(entry: &Path) -> Option<PathBuf> {
+    std::path::absolute(package_root(entry)).ok()
+}
+
 /// The patterns `[build] assets` of the manifest in `root`: none if there is no manifest or it
 /// has none. `Err` is why the manifest cannot be read (which the loader reports in full, so a
 /// run does not print it twice).

@@ -35,6 +35,14 @@ pub(crate) fn temp_dir_of(cx: &mut Ctx) -> std::path::PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
+fn kind_of(e: &std::io::Error) -> Kind {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => Kind::NotFound,
+        std::io::ErrorKind::PermissionDenied => Kind::PermissionDenied,
+        _ => Kind::Other,
+    }
+}
+
 fn exit(cx: &mut Ctx, code: i64) -> colibri_runtime::Never {
     let Ok(code) = i32::try_from(code) else {
         cx.raise(format!("os.exit: {code} is not an exit code"));
@@ -98,18 +106,41 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             crate::fs::script_path(&temp_dir_of(cx))
         }),
     )?;
+    // The running executable: the process's own, whatever program it runs (for `colibri run`,
+    // that is `colibri`).
+    needs(
+        Cap::Os,
+        m.register_fn_named("exe_path", [], || {
+            std::env::current_exe()
+                .map(|p| crate::fs::script_path(&p))
+                .map_err(|e| {
+                    kind_of(&e).error(format!(
+                        "cannot find the running executable: {}",
+                        crate::fs::reason(&e)
+                    ))
+                })
+        }),
+    )?;
+    // The folder the host says the program lives in; an error when it does not say.
+    needs(
+        Cap::Os,
+        m.register_fn_named("program_dir", [], |cx: &mut Ctx| {
+            match cx.state_mut::<State>().and_then(|s| s.program_dir.clone()) {
+                Some(dir) => Ok(crate::fs::script_path(&dir)),
+                None => Err(Kind::NotFound.error(
+                    "this program has no folder of its own (it was not started from a script, a package or an executable)"
+                        .to_string(),
+                )),
+            }
+        }),
+    )?;
     needs(
         Cap::Os,
         m.register_fn_named("cwd", [], || {
             std::env::current_dir()
                 .map(|p| crate::fs::script_path(&p))
                 .map_err(|e| {
-                    let kind = match e.kind() {
-                        std::io::ErrorKind::NotFound => Kind::NotFound,
-                        std::io::ErrorKind::PermissionDenied => Kind::PermissionDenied,
-                        _ => Kind::Other,
-                    };
-                    kind.error(format!(
+                    kind_of(&e).error(format!(
                         "cannot find the current folder: {}",
                         crate::fs::reason(&e)
                     ))
