@@ -1385,7 +1385,7 @@ fn every_failing_module_declares_its_error_enum_and_keeps_the_erased_signatures(
         ),
         (
             "process",
-            "enum Error { NotFound, PermissionDenied, Failed, Cancelled, InvalidDirectory, Other }",
+            "enum Error { NotFound, PermissionDenied, Failed, Cancelled, InvalidDirectory, InvalidOptions, NotPiped, Closed, BrokenPipe, LineTooLong, InvalidData, UnexpectedEnd, Other }",
         ),
         ("os", "enum Error { NotFound, PermissionDenied, Other }"),
         ("io", "enum Error { InvalidData, Other }"),

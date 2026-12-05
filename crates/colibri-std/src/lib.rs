@@ -43,6 +43,8 @@ mod deflate;
 mod docs;
 mod errors;
 #[cfg(not(target_family = "wasm"))]
+mod feed;
+#[cfg(not(target_family = "wasm"))]
 mod fs;
 #[cfg(not(target_family = "wasm"))]
 mod fsfile;
