@@ -115,8 +115,8 @@ impl Machine {
             return Err(self.panic(fiber, span, message));
         }
         let core = &self.core;
-        let unwinding = fiber.is_unwinding();
-        match inner.hold(&|| core.cancel_due(unwinding)) {
+        let shielded = fiber.cancel_shielded();
+        match inner.hold(&|| core.cancel_due(shielded)) {
             Ok(held) => Ok(held),
             // The `Vm` was asked to stop while the lock was taken: as a `join` that is stopped.
             Err(_) => Err(self.cancel_unwind(fiber, span)),

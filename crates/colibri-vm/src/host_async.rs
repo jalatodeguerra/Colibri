@@ -230,8 +230,8 @@ impl Machine {
                     } else {
                         None
                     };
-                    let unwinding = fiber.is_unwinding();
-                    self.drive(deadline, true, unwinding, &mut |me| {
+                    let shielded = fiber.cancel_shielded();
+                    self.drive(deadline, true, shielded, &mut |me| {
                         me.core.sched.ext().is_completed(op)
                     })
                 };

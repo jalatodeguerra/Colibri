@@ -69,3 +69,14 @@ fn a_sleep_with_a_handle_and_no_cancel_sleeps_its_time() {
     assert!(start.elapsed() >= Duration::from_millis(150));
     assert_eq!(out.contents(), "woke\n");
 }
+
+#[test]
+fn a_sleep_in_a_defer_of_the_cancel_sleeps_its_time() {
+    // The `defer`s of the cancel's own unwinding run to their end, as a `wait` there does.
+    let started = Instant::now();
+    let out = cancelled_promptly(
+        "import time\nfn main() {\n    defer {\n        time.sleep(0.3)\n        print(\"slept\")\n    }\n    let mut i = 0\n    while true {\n        i += 1\n    }\n}\n",
+    );
+    assert_eq!(out, "slept\n");
+    assert!(started.elapsed() >= Duration::from_millis(400));
+}

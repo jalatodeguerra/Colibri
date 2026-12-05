@@ -481,16 +481,16 @@ impl Machine {
                 .then(|| self.core.sched.clock_now() + DRIVE_POLL);
             let driven = {
                 let _waiting = self.waiting_scope();
-                let unwinding = fiber.is_unwinding();
+                let shielded = fiber.cancel_shielded();
                 self.drive_main(fiber, span, what, deadline, &mut |it| {
-                    chan.has_done(id) || it.core.cancel_due(unwinding)
+                    chan.has_done(id) || it.core.cancel_due(shielded)
                 })
             };
             self.settle_refusal(fiber, span, driven)?;
             if chan.has_done(id) {
                 return Ok(());
             }
-            if self.core.cancel_due(fiber.is_unwinding()) {
+            if self.core.cancel_due(fiber.cancel_shielded()) {
                 return Err(self.cancel_unwind(fiber, span));
             }
         }
@@ -510,7 +510,7 @@ impl Machine {
             if chan.has_done(ticket.id) {
                 return Ok(());
             }
-            if self.core.cancel_due(fiber.is_unwinding()) {
+            if self.core.cancel_due(fiber.cancel_shielded()) {
                 return Err(self.cancel_unwind(fiber, span));
             }
             if cfg!(target_family = "wasm") {
@@ -772,16 +772,16 @@ impl Machine {
             let driven = {
                 let _waiting = self.waiting_scope();
                 let cell = Arc::clone(cell);
-                let unwinding = fiber.is_unwinding();
+                let shielded = fiber.cancel_shielded();
                 self.drive_main(fiber, span, "task.select", until, &mut |it| {
-                    cell.winner().is_some() || it.core.cancel_due(unwinding)
+                    cell.winner().is_some() || it.core.cancel_due(shielded)
                 })
             };
             self.settle_refusal(fiber, span, driven)?;
             if cell.winner().is_some() {
                 return Ok(());
             }
-            if self.core.cancel_due(fiber.is_unwinding()) {
+            if self.core.cancel_due(fiber.cancel_shielded()) {
                 return Err(self.cancel_unwind(fiber, span));
             }
             if deadline.is_some_and(|d| self.core.sched.clock_now() >= d) {
@@ -802,7 +802,7 @@ impl Machine {
             if cell.winner().is_some() {
                 return Ok(());
             }
-            if self.core.cancel_due(fiber.is_unwinding()) {
+            if self.core.cancel_due(fiber.cancel_shielded()) {
                 return Err(self.cancel_unwind(fiber, span));
             }
             let mut step = BLOCK_POLL;

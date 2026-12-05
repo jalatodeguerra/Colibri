@@ -22,7 +22,10 @@ use colibri_core::external::Waker;
 ///   is given up), and the sleep of [`Vm::run_event_loop`](crate::Vm::run_event_loop).
 /// - The program unwinds as after a panic that it cannot catch: its `defer` statements and
 ///   `Drop` hooks run, and they run to their end (a `defer` that waits or works a while is not
-///   cut short by the same cancel).
+///   cut short by the same cancel). A second [`CancelHandle::cancel`] of the same run stops
+///   them too, so that a `defer` that never ends cannot keep a cancelled run going. Only the
+///   cancel's own unwinding is shielded: the `defer`s of a panic, or of a coroutine that
+///   [`Vm::cancel_coroutines`](crate::Vm::cancel_coroutines) ends, stop at the first cancel.
 /// - A cancel inside a callback (a host function calling back into the script) ends the whole
 ///   run, not only the callback: the callback returns `Err(Error::Cancelled)` to the host
 ///   function, and the script that called the host function stops as the host function
@@ -48,16 +51,36 @@ use colibri_core::external::Waker;
 pub struct CancelHandle {
     state: Arc<HostCancel>,
     waker: Waker,
+    /// Given by `Ctx::cancel_handle` in a `defer` of the cancel's own unwinding: `wait` ends
+    /// only for a second cancel.
+    shielded: bool,
 }
 
 impl CancelHandle {
     pub(crate) fn new(state: Arc<HostCancel>, waker: Waker) -> Self {
-        CancelHandle { state, waker }
+        CancelHandle {
+            state,
+            waker,
+            shielded: false,
+        }
+    }
+
+    pub(crate) fn shielded(mut self, shielded: bool) -> Self {
+        self.shielded = shielded;
+        self
     }
 
     /// Cancels the run in progress: whether there was one (an already cancelled run counts).
     /// It does not wait for the run to end, and it may be called more than once and from any
     /// thread. With no run in progress it does nothing.
+    ///
+    /// The first cancel of a run lets the `defer`s it unwinds through run to their end; a
+    /// second cancel of the same run stops those too, at their next safepoint, wait or host
+    /// return (a watchdog that cancels again after a grace of its own choosing ends even a
+    /// `defer` that never ends).
+    ///
+    /// `true` says that a run was in progress, not that it will return `Cancelled`: a run that
+    /// ends before its next safepoint, wait or host return ends as it would have.
     pub fn cancel(&self) -> bool {
         let cancelled = self.state.request();
         if cancelled {
@@ -81,7 +104,7 @@ impl CancelHandle {
     /// or for its whole timeout) instead of sleeping, and the run then ends when it returns.
     /// [`Ctx::cancel_handle`](crate::Ctx::cancel_handle) gives the handle inside a host function.
     pub fn wait(&self, timeout: Duration) -> bool {
-        self.state.wait(timeout)
+        self.state.wait_due(timeout, self.shielded)
     }
 }
 

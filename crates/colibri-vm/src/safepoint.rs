@@ -54,8 +54,9 @@ impl Machine {
                     // A pool's stop is the same unwinding as an exhausted budget (with its grace
                     // for the `defer`s; the worker knows from its flag that it was a
                     // cancellation). The host's cancellation is a panic of its own, and the
-                    // `defer`s and drops it runs are not stopped by it again.
-                    SafepointKind::Cancel if self.core.cancel_due(fiber.is_unwinding()) => {
+                    // `defer`s and drops it runs are not stopped by it again, unless the host
+                    // cancels a second time.
+                    SafepointKind::Cancel if self.core.cancel_due(fiber.cancel_shielded()) => {
                         let span = fiber.frames.last().map_or_else(
                             || colibri_syntax::Span::new(colibri_syntax::FileId(0), 0, 0),
                             |f| f.span(),

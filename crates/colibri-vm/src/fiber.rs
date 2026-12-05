@@ -122,14 +122,21 @@ pub(crate) struct CoEntry {
 }
 
 impl VmFiber {
-    /// Takes the failure the pad of frame `idx` is running for.
-    /// Whether a frame of this fiber is running its pad: the `defer`s and drops of a panic or
-    /// a cancellation on its way out (and anything they call).
+    /// Whether a frame of this fiber is running its pad for the host's cancel (the `defer`s and
+    /// drops of the cancel's own unwinding, and anything they call), which that cancel lets
+    /// finish (`Core::cancel_due`). A pad for a panic or a coroutine's cancellation is not.
     #[inline]
-    pub(crate) fn is_unwinding(&self) -> bool {
+    pub fn cancel_shielded(&self) -> bool {
         !self.unwinding.is_empty()
+            && self.unwinding.iter().any(|(_, ctl)| {
+                matches!(&**ctl, colibri_core::ctl::Ctl::Panic(info)
+                    if info.budget
+                        && info.memory.is_none()
+                        && info.message == colibri_core::cancel::CANCELLED_MESSAGE)
+            })
     }
 
+    /// Takes the failure the pad of frame `idx` is running for.
     pub(crate) fn take_unwinding(&mut self, idx: usize) -> Option<Box<colibri_core::ctl::Ctl>> {
         match self.unwinding.last() {
             Some(&(i, _)) if i as usize == idx => self.unwinding.pop().map(|(_, c)| c),

@@ -406,3 +406,183 @@ fn a_real_budget_overrun_is_still_budget_exhausted() {
         "{err:?}"
     );
 }
+
+/// A `while true` loop of `name` (a statement for a source written with `\n` and 4-space
+/// indents at depth `indent`).
+fn spin(indent: usize) -> String {
+    let pad = " ".repeat(indent * 4);
+    format!("{pad}let mut i = 0\n{pad}while true {{\n{pad}    i += 1\n{pad}}}\n")
+}
+
+#[test]
+fn a_defer_that_never_ends_is_stopped_by_a_second_cancel() {
+    let (mut vm, out) = vm_out(&format!(
+        "fn main() {{\n    defer {{\n        print(\"cleaning\")\n{}    }}\n{}}}\n",
+        spin(2),
+        spin(1)
+    ));
+    let handle = vm.cancel_handle();
+    let watchdog = {
+        let handle = handle.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let start = Instant::now();
+            while !handle.cancel() && start.elapsed() < PROMPT {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // The first cancel lets the `defer` run; it never ends, so the run goes on.
+            std::thread::sleep(Duration::from_millis(300));
+            let still_running = handle.is_running();
+            assert!(handle.cancel(), "a second cancel of the same run counts");
+            still_running
+        })
+    };
+    let start = Instant::now();
+    let err = vm.run_main().unwrap_err();
+    assert!(
+        watchdog.join().unwrap(),
+        "the first cancel stopped the defer"
+    );
+    assert!(matches!(err, colibri::Error::Cancelled { .. }), "{err:?}");
+    assert!(start.elapsed() < PROMPT, "took {:?}", start.elapsed());
+    assert_eq!(out.contents(), "cleaning\n");
+    // The next run starts clean.
+    let mut vm = vm_out("fn main() {\n    defer print(\"d\")\n}\n").0;
+    let handle = vm.cancel_handle();
+    vm.run_main().unwrap();
+    assert!(!handle.is_running() && !handle.is_cancelled());
+}
+
+#[test]
+fn a_cancel_during_a_panics_unwinding_does_not_wait_for_its_defers() {
+    let (mut vm, out) = vm_out(&format!(
+        "fn main() {{\n    defer {{\n        wait({LONG})\n        print(\"defer done\")\n    }}\n    panic(\"boom\")\n}}\n"
+    ));
+    let handle = vm.cancel_handle();
+    let thread = cancel_later(&handle, Duration::from_millis(100));
+    let start = Instant::now();
+    let err = vm.run_main().unwrap_err();
+    thread.join().unwrap();
+    // Only the cancel's own unwinding is shielded from it: a panic's is not.
+    assert!(start.elapsed() < PROMPT, "took {:?}", start.elapsed());
+    assert!(matches!(err, colibri::Error::Cancelled { .. }), "{err:?}");
+    assert_eq!(out.contents(), "");
+}
+
+#[test]
+fn cancel_coroutines_with_a_defer_that_never_ends_is_cancelled() {
+    let (mut vm, out) = vm_out(&format!(
+        "fn bad() {{\n    defer {{\n        print(\"cleaning\")\n{}    }}\n    wait({LONG})\n}}\nfn main() {{\n    go bad()\n}}\n",
+        spin(2)
+    ));
+    let handle = vm.cancel_handle();
+    vm.run_main().unwrap();
+    assert_eq!(vm.coroutine_count(), 1);
+    let thread = cancel_later(&handle, Duration::from_millis(100));
+    let start = Instant::now();
+    // A coroutine's cancellation is not the host's: its `defer` stops at the first cancel.
+    vm.cancel_coroutines();
+    thread.join().unwrap();
+    assert!(start.elapsed() < PROMPT, "took {:?}", start.elapsed());
+    assert_eq!(vm.coroutine_count(), 0);
+    assert_eq!(out.contents(), "cleaning\n");
+}
+
+#[test]
+fn a_cancel_whose_wake_a_tick_drained_still_ends_the_event_loop() {
+    // The cancel lands while a coroutine runs a long builtin (no safepoint, no host return);
+    // the coroutine then polls a thread task, which drains the cancel's wake, and parks for a
+    // long time. The loop must not sleep that time out.
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+    let ready_tx = std::sync::Mutex::new(ready_tx);
+    let mut vm = colibri::Vm::builder()
+        .stdout(Box::new(colibri::SharedBuffer::new()))
+        .build();
+    vm.register_fn("ready", move || {
+        let _ = ready_tx.lock().unwrap().send(());
+    })
+    .unwrap();
+    vm.load_source(
+        "a.colibri",
+        &format!(
+            "fn one() -> int {{\n    return 1\n}}\nfn a() {{\n    let t = task.run(fn() => one())\n    wait(0.05)\n    ready()\n    let s = \"ab\".repeat(60000000)\n    let _ = t.done()\n    wait({LONG})\n    print(\"woke {{s.len()}}\")\n}}\nfn main() {{\n    go a()\n}}\n"
+        ),
+    )
+    .unwrap();
+    let handle = vm.cancel_handle();
+    vm.run_main().unwrap();
+    let thread = {
+        let handle = handle.clone();
+        std::thread::spawn(move || {
+            ready_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            handle.cancel()
+        })
+    };
+    let start = Instant::now();
+    let err = vm.run_event_loop().unwrap_err();
+    assert!(thread.join().unwrap(), "the cancel came while the loop ran");
+    assert!(matches!(err, colibri::Error::Cancelled { .. }), "{err:?}");
+    assert!(start.elapsed() < PROMPT, "took {:?}", start.elapsed());
+}
+
+fn failing_callback_vm(how: &'static str) -> colibri::Vm {
+    let mut vm = colibri::Vm::builder()
+        .stdout(Box::new(colibri::SharedBuffer::new()))
+        .build();
+    vm.register_fn(
+        "call_it",
+        move |cx: &mut colibri::Ctx, f: colibri::Callback<(), ()>| {
+            let result = f.call(cx, ());
+            match how {
+                "panic" => result.expect("callback"),
+                _ => {
+                    if let Err(e) = result {
+                        cx.raise(format!("callback failed: {e}"));
+                    }
+                }
+            }
+        },
+    )
+    .unwrap();
+    vm.load_source(
+        "a.colibri",
+        &format!(
+            "fn main() {{\n    call_it(fn() {{\n{}    }})\n    print(\"after\")\n}}\n",
+            spin(2)
+        ),
+    )
+    .unwrap();
+    vm
+}
+
+#[test]
+fn a_host_function_that_fails_after_a_cancelled_callback_ends_the_run_as_a_cancellation() {
+    for how in ["panic", "raise"] {
+        let mut vm = failing_callback_vm(how);
+        let handle = vm.cancel_handle();
+        let thread = cancel_later(&handle, Duration::from_millis(100));
+        let err = vm.run_main().unwrap_err();
+        thread.join().unwrap();
+        assert!(
+            matches!(err, colibri::Error::Cancelled { .. }),
+            "{how}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn join_result_does_not_turn_the_cancel_into_a_value() {
+    let (mut vm, out) = vm_out(&format!(
+        "fn spin() -> int {{\n{}    return i\n}}\nfn main() {{\n    let h = go spin()\n    let r = h.join_result()\n    print(\"got {{r}}\")\n    wait({LONG})\n}}\n",
+        spin(1)
+    ));
+    let handle = vm.cancel_handle();
+    let thread = cancel_later(&handle, Duration::from_millis(100));
+    let start = Instant::now();
+    let err = vm.run_main().unwrap_err();
+    thread.join().unwrap();
+    assert!(matches!(err, colibri::Error::Cancelled { .. }), "{err:?}");
+    assert!(start.elapsed() < PROMPT, "took {:?}", start.elapsed());
+    assert_eq!(out.contents(), "");
+}

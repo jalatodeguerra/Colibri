@@ -47,9 +47,9 @@ pub trait Engine: Sized {
     fn fiber_state(fiber: &Self::Fiber) -> &FiberState;
     fn fiber_state_mut(fiber: &mut Self::Fiber) -> &mut FiberState;
 
-    /// Whether the fiber is running the `defer`s and drops of an unwinding (a panic or a
-    /// cancellation on its way out). The host's cancellation lets those finish.
-    fn fiber_unwinding(_fiber: &Self::Fiber) -> bool {
+    /// Whether the fiber is running the `defer`s and drops of the host cancel's own unwinding,
+    /// which that cancel lets finish (see `Core::cancel_due`).
+    fn fiber_cancel_shielded(_fiber: &Self::Fiber) -> bool {
         false
     }
 

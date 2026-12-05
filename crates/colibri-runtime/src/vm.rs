@@ -2473,6 +2473,9 @@ impl Vm {
             let Some(delay) = self.engine.next_wake(poll) else {
                 return self.collect_failure();
             };
+            // Again before the sleep: the tick may have drained the cancel's wake (a coroutine
+            // that polled a task), and a cancel after this check posts a wake of its own.
+            self.cancelled_between_ticks()?;
             self.engine.core_mut().sched.clock_sleep(delay);
         }
     }
@@ -2491,11 +2494,13 @@ impl Vm {
         let _run = self.event_loop_run();
         let mut last = self.engine.core_mut().sched.clock_now();
         loop {
+            // Before the hook, so that a cancel that came during the sleep is not delivered
+            // inside a reload or a restarted `main`.
+            self.cancelled_between_ticks()?;
             between_ticks(self)?;
             if self.engine.core().sched.coroutine_count() == 0 {
                 return self.collect_failure();
             }
-            self.cancelled_between_ticks()?;
             let now = self.engine.core_mut().sched.clock_now();
             let dt = (now - last).max(0.0);
             last = now;
@@ -2507,6 +2512,8 @@ impl Vm {
                 }
                 None => max_sleep,
             };
+            // As in `run_event_loop_polling`: the tick may have drained the cancel's wake.
+            self.cancelled_between_ticks()?;
             self.engine.core_mut().sched.clock_sleep(delay);
         }
     }

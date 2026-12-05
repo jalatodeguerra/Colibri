@@ -124,12 +124,20 @@ impl Core {
         self.host_cancel.as_ref().is_some_and(|c| c.requested())
     }
 
+    /// Whether the host's cancel is due for code that is `shielded` or not: see
+    /// [`HostCancel::due`](crate::cancel::HostCancel::due).
+    pub fn host_cancel_due(&self, shielded: bool) -> bool {
+        self.host_cancel.as_ref().is_some_and(|c| c.due(shielded))
+    }
+
     /// Whether code must stop now: the flag of a pool (or `Vm::stop_handle`) is set, or the host
-    /// cancelled the run and the code is not cleaning up after it. `unwinding` is whether the
-    /// fiber is running the `defer`s and drops of an unwinding: those run to their end (as
-    /// after a panic), so a `defer` that waits or works a while still does its job.
-    pub fn cancel_due(&self, unwinding: bool) -> bool {
-        self.cancelled_flag() || (!unwinding && self.host_cancel_requested())
+    /// cancelled the run and the code is not shielded from it. `shielded` is whether the fiber
+    /// runs the `defer`s and drops of the cancel's own unwinding: those run to their end (as
+    /// after a panic), so a `defer` that waits or works a while still does its job, unless the
+    /// host cancels a second time. An unwinding for any other reason (a panic, a coroutine's
+    /// cancellation) is not shielded.
+    pub fn cancel_due(&self, shielded: bool) -> bool {
+        self.cancelled_flag() || self.host_cancel_due(shielded)
     }
 
     /// Whether a flag was given to [`Core::set_cancel_flag`]: this engine is a worker of a pool,

@@ -256,8 +256,8 @@ impl Engine for Machine {
     }
 
     #[inline]
-    fn fiber_unwinding(fiber: &VmFiber) -> bool {
-        fiber.is_unwinding()
+    fn fiber_cancel_shielded(fiber: &VmFiber) -> bool {
+        fiber.cancel_shielded()
     }
 
     #[inline]

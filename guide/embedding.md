@@ -513,7 +513,12 @@ fn main() {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(100));
         // `cancel` says whether a run was in progress; it is false until `run_main` starts.
-        while !handle.cancel() {
+        // The loop only waits for that start, and gives up after a second: a watchdog that
+        // kept trying would cancel whatever run came next.
+        for _ in 0..100 {
+            if handle.cancel() {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     });
@@ -545,13 +550,19 @@ What it does depends on what the `Vm` is doing:
   `wait(30)` (`location` is `None` then: nothing was running).
 
 The script's `defer` statements and `Drop` hooks run as the cancel unwinds it, and they run to
-their end: a `defer` that waits, or that works for a while, is not cut short by the cancel that
-started the unwind.
+their end: a `defer` that waits (also in `time.sleep`), or that works for a while, is not cut short
+by the cancel that started the unwind. A second `handle.cancel()` of the same run stops them too,
+at their next safepoint, wait or host return, so a watchdog that cancels again after a grace of
+its own ends even a `defer` that never ends. Only the cancel's own unwinding is shielded: the
+`defer`s of a panic that was already unwinding, or of coroutines that `vm.cancel_coroutines()`
+ends, stop at the first cancel.
 
 A cancel is for the run in progress: the outermost entry from the host, or a `run_event_loop` with
 its ticks. `handle.cancel()` returns whether there was one. A cancel made while nothing runs, or
 one that loses the race with the end of the run, does nothing; it never ends a later run, so a
-host can cancel "whatever is running" without cleaning up after it. The `Vm` stays usable: the
+host can cancel "whatever is running" without cleaning up after it. `true` from `cancel()` means
+a run was in progress, not that it will return `Cancelled`: a run that ends before its next
+safepoint, wait or host return ends as it would have. The `Vm` stays usable: the
 next `run_main`, `call` or `run_event_loop` starts clean. `handle.is_running()` and
 `handle.is_cancelled()` say whether a run is in progress and whether it was cancelled.
 
