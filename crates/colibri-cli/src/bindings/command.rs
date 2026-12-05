@@ -156,7 +156,9 @@ pub fn write_interfaces_with(
         }
         let mut report = Report::default();
         for (b, text) in found.iter().zip(texts) {
-            let same = std::fs::read_to_string(&b.interface).is_ok_and(|old| old == text);
+            // A checkout with `core.autocrlf` has CRLF: the same text, so not a difference.
+            let same = std::fs::read_to_string(&b.interface)
+                .is_ok_and(|old| old.replace("\r\n", "\n") == text.replace("\r\n", "\n"));
             if same {
                 continue;
             }

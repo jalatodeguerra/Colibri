@@ -51,8 +51,20 @@ pub fn create(dir: &Path) -> Result<(), String> {
         dir.join("colibri.toml"),
         &format!("[package]\nname = \"{name}\"\n"),
     )?;
+    write(dir.join(".gitattributes"), GITATTRIBUTES)?;
     write(dir.join("main.colibri"), MAIN)
 }
+
+/// What git must not turn into CRLF on Windows (`core.autocrlf`): the sources and the files
+/// `colibri` writes and compares as text (a `.cbi` that differs only by line ends is not stale,
+/// but the checkout should not show as modified either).
+const GITATTRIBUTES: &str = "\
+*.colibri text eol=lf
+*.cbi text eol=lf
+colibri.toml text eol=lf
+colibri.lock text eol=lf
+colibri.rust.lock text eol=lf
+";
 
 /// Runs the command; the exit code is 1 when the package could not be created.
 pub fn run(dir: &Path) -> ExitCode {

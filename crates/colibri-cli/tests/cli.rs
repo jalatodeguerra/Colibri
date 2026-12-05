@@ -784,6 +784,14 @@ fn new_creates_a_package_that_checks_runs_and_passes_its_tests() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(dir.join("colibri.toml").is_file());
     assert!(dir.join("main.colibri").is_file());
+    // Line ends of the files `colibri` compares stay LF in a Windows checkout.
+    let attributes = std::fs::read_to_string(dir.join(".gitattributes")).unwrap();
+    for pattern in ["*.colibri", "*.cbi", "colibri.toml"] {
+        assert!(
+            attributes.contains(&format!("{pattern} text eol=lf")),
+            "{attributes}"
+        );
+    }
     let manifest = std::fs::read_to_string(dir.join("colibri.toml")).unwrap();
     assert!(manifest.contains("name = \"hello_app\""), "{manifest}");
 

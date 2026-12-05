@@ -399,6 +399,13 @@ fn bindings_writes_the_interface_and_check_compares() {
     );
     // Fresh: passes and changes nothing.
     assert!(command::bindings(&env, &args(true)).unwrap());
+    // The same text with CRLF line ends (a Windows checkout with `core.autocrlf`) is not stale,
+    // and is not rewritten.
+    let crlf = text.replace('\n', "\r\n");
+    fs::write(&cbi, &crlf).unwrap();
+    assert!(command::bindings(&env, &args(true)).unwrap());
+    assert!(command::bindings(&env, &args(false)).unwrap());
+    assert_eq!(fs::read_to_string(&cbi).unwrap(), crlf);
     // Stale: fails and is not touched.
     fs::write(&cbi, "old\n").unwrap();
     assert!(!command::bindings(&env, &args(true)).unwrap());
