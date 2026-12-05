@@ -912,7 +912,7 @@ The handler after `or` may be one `return`, `break` or `continue` instead of a b
 without the error name: `let n = parse(s) or return err("bad number")`, `let n = parse(s) or continue`,
 `let n = parse(s) or |e| return err("bad number: {e}")`. A bare `return` is for a function that
 returns `()`; any other needs its value, as everywhere. It is the same as the block with that one
-statement, and `colibri fmt` writes it as the block.
+statement, and `colibri fmt` keeps whichever form you wrote.
 
 ## Panics and `defer`
 
