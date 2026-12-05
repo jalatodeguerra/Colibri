@@ -451,7 +451,6 @@ impl Scheduler {
             let ext = &mut self.ext;
             self.clock.sleep_idle(seconds, &mut |d| ext.wait(d));
         }
-        }
     }
 
     /// Whether some pending operation is work of the program: one that is not only the wait of a
