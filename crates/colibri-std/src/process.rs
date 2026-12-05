@@ -77,6 +77,9 @@ error_kind!(
         InvalidData,
         /// `read_exact` met the end of the stream before it had `n` bytes.
         UnexpectedEnd,
+        /// A read of a `Stream` took longer than `set_timeout` allows (nothing was taken, and the
+        /// stream is still usable).
+        Timeout,
         Other,
     }
 );
@@ -1019,9 +1022,14 @@ impl Stream {
             Fail::Short { want, have } => Kind::UnexpectedEnd.error(format!(
                 "cannot {action} the {what}: wanted {want} bytes, the stream ended after {have} (they stay readable with `read`)"
             )),
-            Fail::Broken(why) | Fail::Wait(why) => {
-                Kind::Other.error(format!("cannot {action} the {what}: {why}"))
+            Fail::Broken(cut) => {
+                Kind::Other.error(format!("cannot {action} the {what}: {}", cut.why))
             }
+            Fail::Wait(why) => Kind::Other.error(format!("cannot {action} the {what}: {why}")),
+            Fail::TimedOut(limit) => Kind::Timeout.error(format!(
+                "cannot {action} the {what}: did not finish within {} seconds (see `set_timeout`; the stream is still usable)",
+                limit.as_secs_f64()
+            )),
         }
     }
 }
@@ -1302,6 +1310,17 @@ impl HostType for Stream {
                     "process.Stream.set_line_limit: {bytes} is not a line limit (use 1 to {} bytes)",
                     feed::MAX_EXACT
                 )),
+            },
+        );
+        // Seconds each later read may take altogether, counted from the call; `0` for no limit.
+        // A read that runs out ends with `Timeout` and takes nothing; the stream stays usable.
+        d.method(
+            "set_timeout",
+            ["seconds"],
+            |cx: &mut Ctx, this: &Stream, seconds: f64| {
+                if let Err(why) = this.feed.set_timeout(seconds) {
+                    cx.raise(format!("process.Stream.set_timeout: {why}"));
+                }
             },
         );
         // Gives up reading: what is unread is dropped, and what the program writes from now on

@@ -31,7 +31,8 @@ fn main() -> Result[()] {
     let again = http.get_stream(url)?
     let mut total = 0
     while true {
-        let piece = again.body.read_chunk(8)? or { break }
+        let piece = again.body.read(8)?
+        if piece.len() == 0 { break }
         total += piece.len()
     }
     print(total)

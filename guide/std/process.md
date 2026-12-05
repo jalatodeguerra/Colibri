@@ -30,6 +30,7 @@ enum Error {
     LineTooLong
     InvalidData
     UnexpectedEnd
+    Timeout
     Other
 }
 ```
@@ -48,6 +49,7 @@ Why a program could not be run. A program that runs and exits with a status othe
 - `LineTooLong`: `read_line` found no end of line in the first mebibyte (`set_line_limit` changes that), or `read_until` found no delimiter within its limit.
 - `InvalidData`: `read_line` got a line that is not UTF-8 text. The line is gone from the stream; read binary output with `read`.
 - `UnexpectedEnd`: `read_exact` met the end of the stream before it had `n` bytes.
+- `Timeout`: A read of a `Stream` took longer than its `set_timeout` (the stream is still usable).
 - `Other`: Any other failure.
 
 ### `Child`
@@ -200,8 +202,7 @@ Like `write`, with bytes.
 fn write_line(self, text: str) -> Result[()]
 ```
 
-Writes `text` and a `
-` as one write, so that lines written by different coroutines never mix.
+Writes `text` and a `\n` as one write, so that lines written by different coroutines never mix.
 
 #### `Stdin.close`
 
@@ -217,7 +218,7 @@ The program reads the end of its input once the writes called before have been t
 class Stream {}
 ```
 
-The standard output or error of a program started with `Options.piped`, from `Child.stdout` and `Child.stderr`. Reads wait without blocking the other coroutines: the coroutine suspends until the line or the bytes are there. A read takes bytes off the stream only when it returns, so a coroutine cancelled while it waits has taken nothing. When several coroutines read one stream, which of them gets the next line is not specified. There is no timeout: use `task.select` or cancel the coroutine.
+The standard output or error of a program started with `Options.piped`, from `Child.stdout` and `Child.stderr`. Reads wait without blocking the other coroutines: the coroutine suspends until the line or the bytes are there. A read takes bytes off the stream only when it returns, so a coroutine cancelled while it waits has taken nothing. When several coroutines read one stream, which of them gets the next line is not specified. Reads have no time limit unless `set_timeout` sets one. A coroutine that waits in a read keeps the program alive after `main` returns, as one that waits on a `net.Conn` does: `close()` the stream, end the program (`kill`), or cancel the coroutine to end it.
 
 #### `Stream.read_line`
 
@@ -225,9 +226,7 @@ The standard output or error of a program started with `Options.piped`, from `Ch
 fn read_line(self) -> Result[Option[str]]
 ```
 
-The next line without its `
-` or `
-`, or `none` at the end of the stream (the program ended and everything it started that kept the pipe). A last line with no end of line is a line. `Error.LineTooLong` when a line passes the limit and `Error.InvalidData` for one that is not UTF-8 (the line is dropped).
+The next line without its `\n` or `\r\n`, or `none` at the end of the stream (the program ended and everything it started that kept the pipe). A last line with no end of line is a line. `Error.LineTooLong` when a line passes the limit and `Error.InvalidData` for one that is not UTF-8 (the line is dropped).
 
 #### `Stream.read`
 
@@ -260,6 +259,14 @@ fn set_line_limit(self, bytes: int)
 ```
 
 The most bytes `read_line` takes before its end of line (1 MiB at first), read at each look of a call.
+
+#### `Stream.set_timeout`
+
+```text
+fn set_timeout(self, seconds: float)
+```
+
+Seconds each later read may take altogether, counted from the call; `0` for no limit (the start). A read that runs out ends with `Error.Timeout` and takes nothing: the stream stays usable. Like `net.Conn.set_timeout`.
 
 #### `Stream.close`
 

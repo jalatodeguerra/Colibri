@@ -34,7 +34,7 @@ enum Error {
 
 Why a request failed. A response with any status, `404` and `500` included, is not an error: its status is data.
 
-- `Timeout`: The request took longer than the timeout.
+- `Timeout`: The request took longer than the timeout, or a read of a `Body` took longer than its `set_timeout` (the body is still usable then).
 - `Connect`: The connection was refused or could not be made.
 - `Dns`: The name of the host did not resolve.
 - `Tls`: The secure connection could not be made.
@@ -42,8 +42,8 @@ Why a request failed. A response with any status, `404` and `500` included, is n
 - `TooLarge`: The body of the response is over the limit of 64 MiB.
 - `Closed`: A `Body` used after `close()`.
 - `LineTooLong`: `Body.read_line` found no end of line in the first mebibyte (`set_line_limit` changes that), or `read_until` found no delimiter within its limit.
-- `InvalidData`: `Body.read_line` got a line that is not UTF-8 text. The line is gone from the body; read binary data with `read_chunk`.
-- `UnexpectedEnd`: `Body.read_exact` met the end of the body before it had `n` bytes.
+- `InvalidData`: `Body.read_line` got a line that is not UTF-8 text. The line is gone from the body; read binary data with `read`.
+- `UnexpectedEnd`: `Body.read_exact` met the end of the body before it had `n` bytes, or the connection ended before the body did (a body cut short: what arrived is read first).
 - `Other`: Anything else, such as a bad method or header.
 
 ### `Response`
@@ -84,7 +84,7 @@ What a request got back, with the body as it arrived.
 class Body {}
 ```
 
-The body of a streamed response. A read waits without blocking the other coroutines: the coroutine suspends until the line or the bytes are there, and a coroutine cancelled while it waits has taken nothing. Chunked transfer coding is decoded and a `content-length` respected, so a read sees the data and never the framing. The body is read from the connection by a thread of its own into a buffer of 256 KiB, so a server that sends faster than the script reads is held back by the operating system; a read that needs more at once (a longer line, a bigger `read_exact`) lets the buffer grow to what it needs. The timeout of `set_timeout` covers connecting and the head, never the body: a body may go on as long as the server likes. When several coroutines read one body, which of them gets the next line is not specified. A `Body` that is dropped or closed lets the connection go the next time the server sends something (a server that sends nothing keeps it until it ends or times out).
+The body of a streamed response. A read waits without blocking the other coroutines: the coroutine suspends until the line or the bytes are there, and a coroutine cancelled while it waits has taken nothing. Chunked transfer coding is decoded and a `content-length` respected, so a read sees the data and never the framing. The body is read from the connection by a thread of its own into a buffer of 256 KiB, so a server that sends faster than the script reads is held back by the operating system; a read that needs more at once (a longer line, a bigger `read_exact`) lets the buffer grow to what it needs. The timeout of `set_timeout` covers connecting and the head, never the body: a body may go on as long as the server likes. When several coroutines read one body, which of them gets the next line is not specified. Every stream has an agent and connection of its own: a `Body` that is closed or dropped shuts the connection down at once, also while the server is silent. A coroutine that waits in a read of a body keeps the program alive after `main` returns, as one that waits on a `net.Conn` does: `close()` the body or cancel the coroutine to end it. Reads have no time limit unless `set_timeout` sets one.
 
 #### `Body.read_line`
 
@@ -92,15 +92,15 @@ The body of a streamed response. A read waits without blocking the other corouti
 fn read_line(self) -> Result[Option[str]]
 ```
 
-The next line without its `\n` or `\r\n`, or `none` at the end of the body. A last line with no end of line is a line. `Error.LineTooLong` when a line passes the limit and `Error.InvalidData` for one that is not UTF-8 (the line is dropped). If the connection fails before the end of the body, what arrived is read first and then the read is an `Error.Connect`.
+The next line without its `\n` or `\r\n`, or `none` at the end of the body. A last line with no end of line is a line. `Error.LineTooLong` when a line passes the limit and `Error.InvalidData` for one that is not UTF-8 (the line is dropped). If the connection fails before the end of the body, what arrived is read first and then the read fails: `Error.UnexpectedEnd` when the body was cut short, `Error.Timeout` or `Error.Tls` for those causes, and `Error.Connect` for a connection that was reset.
 
-#### `Body.read_chunk`
+#### `Body.read`
 
 ```text
-fn read_chunk(self, max: int) -> Result[Option[Bytes]]
+fn read(self, n: int) -> Result[Bytes]
 ```
 
-Up to `max` bytes, as soon as at least one has arrived (the pieces are not those of the chunked coding), or `none` at the end of the body.
+Up to `n` bytes, as soon as at least one has arrived (the pieces are not those of the chunked coding); empty bytes at the end of the body, as `net.Conn.read`.
 
 #### `Body.read_exact`
 
@@ -108,7 +108,7 @@ Up to `max` bytes, as soon as at least one has arrived (the pieces are not those
 fn read_exact(self, n: int) -> Result[Bytes]
 ```
 
-Exactly `n` bytes, or `Error.UnexpectedEnd` when the body ends first (what arrived stays readable with `read_chunk`).
+Exactly `n` bytes, or `Error.UnexpectedEnd` when the body ends first (what arrived stays readable with `read`).
 
 #### `Body.read_until`
 
@@ -126,13 +126,21 @@ fn set_line_limit(self, bytes: int)
 
 The most bytes `read_line` takes before its end of line (1 MiB at first), read at each look of a call.
 
+#### `Body.set_timeout`
+
+```text
+fn set_timeout(self, seconds: float)
+```
+
+Seconds each later read may take altogether, counted from the call; `0` for no limit (the start). A read that runs out ends with `Error.Timeout` and takes nothing: the body stays usable. Like `net.Conn.set_timeout`.
+
 #### `Body.close`
 
 ```text
 fn close(self)
 ```
 
-Gives up the rest of the body: what is unread is dropped, reads that wait end with `Error.Closed`, and the connection is let go. Never waits; closing twice is fine.
+Gives up the rest of the body: what is unread is dropped, reads that wait end with `Error.Closed`, and the connection is shut down at once, even if the server is silent. Never waits; closing twice is fine.
 
 ### `StreamResponse`
 

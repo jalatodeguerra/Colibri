@@ -5,6 +5,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -177,17 +178,17 @@ fn events_are_read_before_the_server_has_finished() {
         }
     }
     print(r.body.read_line() or panic("end"))
-    print(r.body.read_chunk(10) or panic("end"))
+    print(r.body.read(10) or panic("r"))
 "#,
     );
     assert_eq!(
         out,
-        "200\ntext/event-stream\nchunked\nsome(\"data: one\")\nsome(\"\")\nsome(\"data: two\")\nsome(\"\")\nsome(\"data: three\")\nsome(\"\")\nnone\nnone\n"
+        "200\ntext/event-stream\nchunked\nsome(\"data: one\")\nsome(\"\")\nsome(\"data: two\")\nsome(\"\")\nsome(\"data: three\")\nsome(\"\")\nnone\nb\"\"\n"
     );
 }
 
 #[test]
-fn a_line_is_whole_whatever_the_chunks_are_and_a_read_chunk_gives_what_has_come() {
+fn a_line_is_whole_whatever_the_chunks_are_and_a_read_gives_what_has_come() {
     let base = serve(vec![
         bytes(&format!("{CHUNKED_HEAD}{}", chunk("da"))),
         bytes(&chunk("ta: x\nrest")),
@@ -201,8 +202,8 @@ fn a_line_is_whole_whatever_the_chunks_are_and_a_read_chunk_gives_what_has_come(
     http.get("{base}/next") or panic("next")
     print(r.body.read_line() or panic("a"))
     // What has arrived of the next line, as soon as there is some.
-    let first = r.body.read_chunk(100) or panic("b")
-    print(first.expect("some").to_str_lossy())
+    let first = r.body.read(100) or panic("b")
+    print(first.to_str_lossy())
     http.get("{base}/next") or panic("next")
     print(r.body.read_exact(1) or panic("c"))
     print(r.body.read_line() or panic("d"))
@@ -229,17 +230,14 @@ fn a_content_length_body_arrives_in_pieces() {
         r#"
     let r = http.get_stream("{base}/stream") or panic("open")
     print(r.headers["content-length"])
-    print(r.body.read_chunk(100) or panic("a"))
+    print(r.body.read(100) or panic("r"))
     http.get("{base}/next") or panic("next")
     print(r.body.read_until("hi".to_bytes(), 100) or panic("b"))
-    print(r.body.read_chunk(100) or panic("c"))
-    print(r.body.read_chunk(100) or panic("d"))
+    print(r.body.read(100) or panic("r"))
+    print(r.body.read(100) or panic("r"))
 "#,
     );
-    assert_eq!(
-        out,
-        "10\nsome(b\"abcd\")\nsome(b\"efg\")\nsome(b\"j\")\nnone\n"
-    );
+    assert_eq!(out, "10\nb\"abcd\"\nsome(b\"efg\")\nb\"j\"\nb\"\"\n");
 }
 
 #[test]
@@ -263,7 +261,7 @@ fn a_body_cut_short_is_read_to_the_cut_and_then_an_error() {
     }
 "#,
     );
-    assert_eq!(out, "some(\"hello\")\nsome(Connect)\ntrue\n");
+    assert_eq!(out, "some(\"hello\")\nsome(UnexpectedEnd)\ntrue\n");
 }
 
 #[test]
@@ -413,4 +411,116 @@ fn streaming_needs_the_net_capability() {
         .and_then(|()| vm.run_main().map(|_| ()))
         .expect_err("refused without the capability");
     assert!(err.render(false).contains("net"), "{}", err.render(false));
+}
+
+#[test]
+fn a_read_with_a_timeout_ends_with_timeout_and_the_body_stays_usable() {
+    let base = serve(vec![
+        bytes(&format!("{CHUNKED_HEAD}{}", chunk("one\n"))),
+        bytes(&format!("{}0\r\n\r\n", chunk("two\n"))),
+    ]);
+    let out = run(
+        &base,
+        r#"
+    let r = http.get_stream("{base}/stream") or panic("open")
+    r.body.set_timeout(0.2)
+    print(r.body.read_line() or panic("a"))
+    // The server waits for `/next`: nothing arrives within the timeout.
+    match r.body.read_line() {
+        ok(_) => print("line?")
+        err(e) => {
+            print(e.as[http.Error]())
+            print(e.message().contains("set_timeout"))
+        }
+    }
+    match r.body.read_exact(3) {
+        ok(_) => print("bytes?")
+        err(e) => print(e.as[http.Error]())
+    }
+    // Nothing was taken, and the body goes on when the server does.
+    http.get("{base}/next") or panic("next")
+    r.body.set_timeout(0.0)
+    print(r.body.read_line() or panic("b"))
+    print(r.body.read(10) or panic("r"))
+"#,
+    );
+    assert_eq!(
+        out,
+        "some(\"one\")\nsome(Timeout)\ntrue\nsome(Timeout)\nsome(\"two\")\nb\"\"\n"
+    );
+}
+
+/// A server whose `/idle` sends one event and then goes quiet, counting how many of its
+/// connections the client has closed (`/closed` tells the count); returns the base URL.
+fn serve_idle() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+    let port = listener.local_addr().unwrap().port();
+    let closed = Arc::new(AtomicUsize::new(0));
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let closed = Arc::clone(&closed);
+            thread::spawn(move || {
+                let Some((line, _)) = read_request(&mut stream) else {
+                    return;
+                };
+                if line == "GET /idle" {
+                    let head = format!("{CHUNKED_HEAD}{}", chunk("data: hi\n\n"));
+                    if stream.write_all(head.as_bytes()).is_err() {
+                        return;
+                    }
+                    // Silent from now on: it only watches for the client to go away.
+                    let mut buf = [0u8; 64];
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+                    if matches!(stream.read(&mut buf), Ok(0) | Err(_)) {
+                        closed.fetch_add(1, Ordering::SeqCst);
+                    }
+                } else {
+                    let body = closed.load(Ordering::SeqCst).to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+        }
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+#[test]
+fn closing_an_idle_body_lets_the_connection_go_at_once() {
+    let base = serve_idle();
+    // The server sends nothing more, and the script stays alive for the whole check: the close
+    // is seen because the client shut it down, not because the process ended.
+    let out = run(
+        &base,
+        r#"
+    let r = http.get_stream("{base}/idle") or panic("open")
+    print(r.body.read_line() or panic("a"))
+    print(http.get("{base}/closed").expect("count").body)
+    r.body.close()
+    wait(0.5)
+    print(http.get("{base}/closed").expect("count").body)
+"#,
+    );
+    assert_eq!(out, "some(\"data: hi\")\n0\n1\n");
+}
+
+#[test]
+fn dropping_an_idle_body_lets_the_connection_go_at_once() {
+    let base = serve_idle();
+    let out = run(
+        &base,
+        r#"
+    let open_and_forget = fn() {
+        let r = http.get_stream("{base}/idle") or panic("open")
+        print(r.body.read_line() or panic("a"))
+    }
+    open_and_forget()
+    wait(0.5)
+    print(http.get("{base}/closed").expect("count").body)
+"#,
+    );
+    assert_eq!(out, "some(\"data: hi\")\n1\n");
 }

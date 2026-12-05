@@ -342,3 +342,44 @@ fn main() -> Result[()] {
     assert_eq!(got, "true\n0\n0\n3145728\n", "{got}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_read_with_a_timeout_ends_with_timeout_and_the_stream_stays_usable() {
+    let dir = folder("timeout");
+    let got = run_script(
+        &dir,
+        r#"import process
+
+fn main() -> Result[()] {
+    let mut o = process.options()
+    o.piped = true
+    let child = process.spawn_with("EXE", ["run", "SERVER"], o)?
+    let out = child.stdout()?
+    out.set_timeout(0.2)
+    // The server is waiting for a request: nothing to read.
+    match out.read_line() {
+        ok(_) => print("line?")
+        err(e) => print(e.as[process.Error]())
+    }
+    // Nothing was taken: the answer to a later request is read whole.
+    child.stdin()?.write_line("\{\"id\": 7, \"method\": \"m\"\}")?
+    out.set_timeout(0.0)
+    print(out.read_line()?)
+    out.set_timeout(0.1)
+    match out.read_exact(5) {
+        ok(_) => print("bytes?")
+        err(e) => print(e.as[process.Error]())
+    }
+    child.stdin()?.write_line("quit")?
+    child.join()?
+    return ok(())
+}
+"#,
+    );
+    assert_eq!(
+        got,
+        "some(Timeout)\nsome(\"{\\\"id\\\":7,\\\"result\\\":\\\"echo:m\\\"}\")\nsome(Timeout)\n",
+        "{got}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

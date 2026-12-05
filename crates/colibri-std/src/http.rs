@@ -30,8 +30,8 @@
 //!   it for the rest of the program (`0` means no timeout).
 //! * `http.get_stream(url)` and `http.request_stream(method, url, headers, body)` return as soon as
 //!   the status line and the headers are in, with a `StreamResponse`: `status`, `headers`, and
-//!   `body`, a `Body` to read while the rest arrives (`read_line`, `read_chunk`, `read_exact`,
-//!   `read_until`, `close`). It is for Server-Sent Events and other bodies that do not end soon.
+//!   `body`, a `Body` to read while the rest arrives (`read_line`, `read`, `read_exact`,
+//!   `read_until`, `set_timeout`, `close`). It is for Server-Sent Events and other bodies that do not end soon.
 //!   The timeout of the module covers connecting and the head only, never the body, which may go
 //!   on for as long as the server likes (a read that waits is ended by `close` or by cancelling
 //!   its coroutine). Chunked bodies are decoded, so a read sees the data and not the framing.
@@ -48,7 +48,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use colibri_runtime::{
@@ -57,7 +57,7 @@ use colibri_runtime::{
 };
 
 use crate::errors::error_kind;
-use crate::feed::{self, Fail, Feed};
+use crate::feed::{self, Cut, CutKind, Fail, Feed};
 use crate::needs;
 use crate::values::value_struct;
 
@@ -78,9 +78,10 @@ error_kind!(
         /// that), or `read_until` found no delimiter within its limit.
         LineTooLong,
         /// `read_line` got a line that is not UTF-8 text (the line is gone from the stream;
-        /// read binary data with `read_chunk`).
+        /// read binary data with `read`).
         InvalidData,
-        /// `read_exact` met the end of the body before it had `n` bytes.
+        /// `read_exact` met the end of the body before it had `n` bytes, or the connection ended
+        /// before the body did (it is cut short).
         UnexpectedEnd,
         Other,
     }
@@ -358,6 +359,8 @@ struct Opened {
     status: i64,
     headers: BTreeMap<String, String>,
     body: ureq::Body,
+    /// The agent that made the request, for this stream alone (see [`Body`]).
+    agent: ureq::Agent,
 }
 
 /// Sends the request and reads the head of the answer. The timeout covers resolving,
@@ -396,7 +399,28 @@ fn open_with(
         status: i64::from(response.status().as_u16()),
         headers: header_map(&response),
         body: response.into_body(),
+        agent: agent.clone(),
     })
+}
+
+/// What kind of cut an error that ended a body is.
+fn cut_kind(e: &std::io::Error) -> CutKind {
+    // ureq wraps what the connection said in its own error; the truncation is the `io::Error`
+    // inside it.
+    let inner = e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<ureq::Error>());
+    let eof = e.kind() == std::io::ErrorKind::UnexpectedEof
+        || matches!(inner, Some(ureq::Error::Io(io)) if io.kind() == std::io::ErrorKind::UnexpectedEof);
+    if eof {
+        return CutKind::UnexpectedEnd;
+    }
+    match classify_io(e) {
+        Kind::Timeout => CutKind::Timeout,
+        Kind::Tls => CutKind::Tls,
+        Kind::Connect => CutKind::Connect,
+        _ => CutKind::Other,
+    }
 }
 
 /// Reads the body on a thread of its own, into `feed`, until it ends, fails, or nobody reads
@@ -415,8 +439,10 @@ fn pump(body: ureq::Body, feed: &Feed) {
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => {
-                let kind = classify_io(&e);
-                return feed.end(Some(format!("{e} ({kind:?})")));
+                return feed.end(Some(Cut {
+                    kind: cut_kind(&e),
+                    why: e.to_string(),
+                }));
             }
         }
     }
@@ -532,13 +558,30 @@ impl IntoColibri for StreamResponse {
 pub(crate) struct Body {
     request: String,
     feed: Arc<Feed>,
+    /// The agent of this stream alone, which holds its connection: shutting it down wakes the
+    /// thread that waits for the server, so the connection is let go at once, idle or not.
+    agent: Mutex<Option<ureq::Agent>>,
+}
+
+impl Body {
+    /// Gives up the rest of the body and lets the connection go now.
+    fn release(&self) {
+        self.feed.close();
+        let agent = self
+            .agent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(agent) = agent {
+            agent.shutdown();
+        }
+    }
 }
 
 impl Drop for Body {
     fn drop(&mut self) {
-        // The last reference is gone: nobody reads, so the connection is let go at the next
-        // data (the thread cannot be woken while it waits for the server).
-        self.feed.close();
+        // The last reference is gone: nobody reads any more.
+        self.release();
     }
 }
 
@@ -553,14 +596,25 @@ impl Body {
                 "cannot {action} {what}: no end within {limit} bytes (see `set_line_limit`)"
             )),
             Fail::NotText => Kind::InvalidData.error(format!(
-                "cannot {action} {what}: the line is not UTF-8 text (read binary data with `read_chunk`)"
+                "cannot {action} {what}: the line is not UTF-8 text (read binary data with `read`)"
             )),
             Fail::Short { want, have } => Kind::UnexpectedEnd.error(format!(
-                "cannot {action} {what}: wanted {want} bytes, the body ended after {have} (they stay readable with `read_chunk`)"
+                "cannot {action} {what}: wanted {want} bytes, the body ended after {have} (they stay readable with `read`)"
             )),
-            Fail::Broken(why) => {
-                Kind::Connect.error(format!("cannot {action} {what}: it was cut short: {why}"))
+            Fail::Broken(Cut { kind, why }) => {
+                let kind = match kind {
+                    CutKind::UnexpectedEnd => Kind::UnexpectedEnd,
+                    CutKind::Timeout => Kind::Timeout,
+                    CutKind::Tls => Kind::Tls,
+                    CutKind::Connect => Kind::Connect,
+                    CutKind::Other => Kind::Other,
+                };
+                kind.error(format!("cannot {action} {what}: it was cut short: {why}"))
             }
+            Fail::TimedOut(limit) => Kind::Timeout.error(format!(
+                "cannot {action} {what}: did not finish within {} seconds (see `set_timeout`; the body is still usable)",
+                limit.as_secs_f64()
+            )),
             Fail::Wait(why) => Kind::Other.error(format!("cannot {action} {what}: {why}")),
         }
     }
@@ -584,16 +638,13 @@ impl HostType for Body {
         d.method("read_line", [], |cx: &mut Ctx, this: &Body| {
             feed::read_line(cx, &this.feed, &|f| this.error("read from", f))
         });
-        // Up to `max` bytes as soon as at least one is there, or `none` at the end of the body.
-        d.method(
-            "read_chunk",
-            ["max"],
-            |cx: &mut Ctx, this: &Body, max: i64| {
-                let max = this.count(max)?;
-                feed::read_some(cx, &this.feed, max, &|f| this.error("read from", f))
-                    .map(|o| o.map(Bytes))
-            },
-        );
+        // Up to `n` bytes as soon as at least one is there; empty bytes at the end of the body
+        // (as `net.Conn.read`).
+        d.method("read", ["n"], |cx: &mut Ctx, this: &Body, n: i64| {
+            let n = this.count(n)?;
+            feed::read_some(cx, &this.feed, n, &|f| this.error("read from", f))
+                .map(|b| Bytes(b.unwrap_or_default()))
+        });
         // Exactly `n` bytes, or `UnexpectedEnd` when the body ends first.
         d.method("read_exact", ["n"], |cx: &mut Ctx, this: &Body, n: i64| {
             let n = this.count(n)?;
@@ -652,9 +703,21 @@ impl HostType for Body {
                 )),
             },
         );
+        // Seconds each later read may take altogether, counted from the call; `0` for no limit.
+        // A read that runs out ends with `Timeout` and takes nothing; the body stays usable.
+        d.method(
+            "set_timeout",
+            ["seconds"],
+            |cx: &mut Ctx, this: &Body, seconds: f64| {
+                if let Err(why) = this.feed.set_timeout(seconds) {
+                    cx.raise(format!("http.Body.set_timeout: {why}"));
+                }
+            },
+        );
         // Gives up the rest of the body: what is unread is dropped, reads that wait end with
-        // `Closed`, and the connection is let go. Never waits; closing twice is fine.
-        d.method("close", [], |this: &Body| this.feed.close());
+        // `Closed`, and the connection is shut down at once, even while the server is silent.
+        // Never waits; closing twice is fine.
+        d.method("close", [], |this: &Body| this.release());
     }
 }
 
@@ -672,7 +735,12 @@ fn run_stream(
         .map_or(Some(DEFAULT_TIMEOUT), |s| s.timeout);
     let request = format!("{method} {url}");
     let (m, u, h) = (method.to_string(), url.to_string(), headers.clone());
-    let opened = cx.run_async(move || open_with(agents(), timeout, &m, &u, &h, body))?;
+    // An agent of its own: shutting it down on `close` or drop is what lets the connection go
+    // while the server is silent.
+    let opened = cx.run_async(move || {
+        let own = Agents::new(ureq::Proxy::try_from_env());
+        open_with(&own, timeout, &m, &u, &h, body)
+    })?;
     let feed = Feed::new(Some(STREAM_BUFFER));
     let reader = Arc::clone(&feed);
     // The thread starts here and not in the job: a coroutine cancelled while it waited for the
@@ -691,6 +759,7 @@ fn run_stream(
         body: Body {
             request: format!("{method} {url}"),
             feed,
+            agent: Mutex::new(Some(opened.agent)),
         },
     })
 }

@@ -25,11 +25,12 @@
 //! A reader that is cancelled while it waits takes its waker out of the feed (a hook on its
 //! token), so a loop that reads with a timeout by cancelling leaves nothing behind.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
-use colibri_runtime::{CancelToken, Ctx, Incomplete, TypedError};
+use colibri_runtime::{CancelToken, Completer, Ctx, Incomplete, TypedError};
 
 type Waker = Box<dyn FnOnce() + Send>;
 
@@ -42,6 +43,25 @@ pub(crate) const MAX_EXACT: usize = 1 << 30;
 /// The longest delimiter `read_until` takes.
 pub(crate) const MAX_DELIM: usize = 1024;
 
+/// What cut a stream short, so that each module can give it the variant of its own `Error`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CutKind {
+    /// The connection ended before the body did (a `content-length` that was not reached, a
+    /// chunked body with no last chunk).
+    UnexpectedEnd,
+    Timeout,
+    Tls,
+    Connect,
+    Other,
+}
+
+/// How a stream was cut short: what kind of failure it was, and the words for it.
+#[derive(Clone, Debug)]
+pub(crate) struct Cut {
+    pub(crate) kind: CutKind,
+    pub(crate) why: String,
+}
+
 /// What is buffered, and how the stream stands.
 pub(crate) struct Inner {
     data: Vec<u8>,
@@ -49,7 +69,7 @@ pub(crate) struct Inner {
     /// No more bytes will come (the pipe or the body ended).
     ended: bool,
     /// What ended the stream when it was not the normal end.
-    failure: Option<String>,
+    failure: Option<Cut>,
     /// The script closed its handle.
     closed: bool,
     /// Nobody reads any more: what the producer pushes is dropped.
@@ -101,6 +121,8 @@ pub(crate) struct Feed {
     changed: Condvar,
     /// The most bytes `read_line` takes before its end of line.
     pub(crate) line_limit: AtomicUsize,
+    /// Nanoseconds each read may take altogether; 0 means no timeout.
+    timeout_ns: AtomicU64,
 }
 
 impl Feed {
@@ -122,11 +144,41 @@ impl Feed {
             }),
             changed: Condvar::new(),
             line_limit: AtomicUsize::new(MAX_LINE),
+            timeout_ns: AtomicU64::new(0),
         })
     }
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sets the time each later read may take, from its call to its result; `0` for no limit.
+    /// `Err` with the words for a value that is not a number of seconds.
+    pub(crate) fn set_timeout(&self, seconds: f64) -> Result<(), String> {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return Err(format!(
+                "{seconds} is not a number of seconds (it must be finite and not negative; 0 means no timeout)"
+            ));
+        }
+        let ns = Duration::try_from_secs_f64(seconds).map_or(u64::MAX, |d| {
+            u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+        });
+        // A timeout too small to measure would turn the limit off: round up.
+        let ns = if seconds > 0.0 { ns.max(1) } else { 0 };
+        self.timeout_ns.store(ns, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// The limit a read called now has: how long it may take, and when that is over.
+    fn limit(&self) -> Option<(Duration, Instant)> {
+        let ns = self.timeout_ns.load(Ordering::SeqCst);
+        if ns == 0 {
+            return None;
+        }
+        let timeout = Duration::from_nanos(ns);
+        Instant::now()
+            .checked_add(timeout)
+            .map(|deadline| (timeout, deadline))
     }
 
     /// Wakes every waiter, after the lock is released.
@@ -174,7 +226,7 @@ impl Feed {
     }
 
     /// Marks the end of the stream; `failure` says what cut it short, if something did.
-    pub(crate) fn end(&self, failure: Option<String>) {
+    pub(crate) fn end(&self, failure: Option<Cut>) {
         let mut g = self.lock();
         if g.ended {
             return;
@@ -295,23 +347,121 @@ pub(crate) enum Fail {
     NotText,
     /// `read_exact` met the end after `have` of `want` bytes.
     Short { want: usize, have: usize },
-    /// The stream was cut short by this error (after all that arrived before it was read).
-    Broken(String),
+    /// The stream was cut short by this (after all that arrived before it was read).
+    Broken(Cut),
+    /// The read took longer than `set_timeout` allows; nothing was taken, and the stream is
+    /// still usable.
+    TimedOut(Duration),
     /// The wait could not be made (the runtime refused it).
     Wait(String),
 }
 
 pub(crate) type Mapper<'a> = &'a dyn Fn(Fail) -> TypedError;
 
+/// Wakes a waiting read at its deadline. One thread serves every feed, and starts with the first
+/// read that has a timeout.
+struct Timers {
+    state: Mutex<TimerState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct TimerState {
+    next: u64,
+    due: BTreeMap<(Instant, u64), Waker>,
+}
+
+type TimerKey = (Instant, u64);
+
+fn timers() -> &'static Timers {
+    static TIMERS: OnceLock<&'static Timers> = OnceLock::new();
+    TIMERS.get_or_init(|| {
+        let timers: &'static Timers = Box::leak(Box::new(Timers {
+            state: Mutex::new(TimerState::default()),
+            changed: Condvar::new(),
+        }));
+        // Never joined: it ends with the process, and holds nothing that must be released.
+        let _ = std::thread::Builder::new()
+            .name("colibri-feed-timers".into())
+            .spawn(move || timers.run());
+        timers
+    })
+}
+
+impl Timers {
+    fn lock(&self) -> MutexGuard<'_, TimerState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn add(&self, at: Instant, waker: Waker) -> TimerKey {
+        let mut g = self.lock();
+        let key = (at, g.next);
+        g.next += 1;
+        g.due.insert(key, waker);
+        drop(g);
+        self.changed.notify_all();
+        key
+    }
+
+    fn cancel(&self, key: TimerKey) {
+        // Dropped after the lock is released (a waker holds a completer).
+        let gone = self.lock().due.remove(&key);
+        drop(gone);
+    }
+
+    fn run(&self) {
+        let mut g = self.lock();
+        loop {
+            let now = Instant::now();
+            match g.due.first_key_value().map(|(k, _)| *k) {
+                Some(key) if key.0 <= now => {
+                    let waker = g.due.remove(&key);
+                    drop(g);
+                    if let Some(waker) = waker {
+                        waker();
+                    }
+                    g = self.lock();
+                }
+                Some(key) => {
+                    g = self
+                        .changed
+                        .wait_timeout(g, key.0 - now)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+                None => {
+                    g = self.changed.wait(g).unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+        }
+    }
+}
+
+/// A completer that the feed's waker and the deadline's timer share: whichever comes first
+/// completes the wait.
+type Shared = Arc<Mutex<Option<Completer<()>>>>;
+
+fn fire(shared: &Shared) {
+    let completer = shared.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(completer) = completer {
+        completer.complete(());
+    }
+}
+
 /// Runs `step` on the buffer until it is done, suspending the coroutine whenever it says to
 /// wait. The look and the registration of the waker are not one step, so a version number
 /// tells a registration that something changed since the look, and it then resumes at once.
+/// With a timeout set (`Feed::set_timeout`) the wait ends at the deadline, counted from the
+/// call, after one more look.
 pub(crate) fn read_with<T>(
     cx: &mut Ctx,
     feed: &Arc<Feed>,
     err: Mapper<'_>,
     mut step: impl FnMut(&mut Inner) -> Result<Step<T>, Fail>,
 ) -> Result<T, TypedError> {
+    let limit = feed.limit();
+    // This call raised `starved`, and must lower it when it gives up.
+    let mut starving = false;
     loop {
         let seen = {
             let mut g = feed.lock();
@@ -320,10 +470,21 @@ pub(crate) fn read_with<T>(
             }
             match step(&mut g) {
                 Ok(Step::Wait) => {
+                    if let Some((timeout, deadline)) = limit
+                        && Instant::now() >= deadline
+                    {
+                        // Nothing was taken. Others may be starved by what this one asked.
+                        if starving {
+                            g.starved = false;
+                        }
+                        feed.wake(g);
+                        return Err(err(Fail::TimedOut(timeout)));
+                    }
                     // The buffer is as full as the cap lets it be and this is not enough: the
                     // producer must go on, or both sides wait for each other.
                     if !g.starved && g.cap.is_some_and(|cap| g.available().len() >= cap) {
                         g.starved = true;
+                        starving = true;
                         g.version += 1;
                         let seen = g.version;
                         drop(g);
@@ -347,6 +508,8 @@ pub(crate) fn read_with<T>(
                 }
             }
         };
+        let mut timer = None;
+        let mut waiter = None;
         let waiting = cx.try_await_completion::<()>(|completer| {
             let token = Arc::clone(completer.token());
             let mut g = feed.lock();
@@ -355,21 +518,36 @@ pub(crate) fn read_with<T>(
                 completer.complete(());
                 return Ok(());
             }
+            let shared: Shared = Arc::new(Mutex::new(Some(completer)));
             let id = g.next_waiter;
             g.next_waiter += 1;
-            g.wakers
-                .push((id, Box::new(move || completer.complete(()))));
+            waiter = Some(id);
+            let on_data = Arc::clone(&shared);
+            g.wakers.push((id, Box::new(move || fire(&on_data))));
             drop(g);
-            // A cancel takes the waker out at once (it runs now if the token is cancelled
-            // already); a waker that was called meanwhile is simply not found.
+            if let Some((_, deadline)) = limit {
+                timer = Some(timers().add(deadline, Box::new(move || fire(&shared))));
+            }
+            // A cancel takes the waker (and the timer) out at once (it runs now if the token is
+            // cancelled already); a waker that was called meanwhile is simply not found.
             let weak = Arc::downgrade(feed);
             token.on_cancel(move || {
                 if let Some(feed) = weak.upgrade() {
                     feed.forget_waiter(id);
                 }
+                if let Some(key) = timer {
+                    timers().cancel(key);
+                }
             });
             Ok(())
         });
+        if let Some(key) = timer {
+            timers().cancel(key);
+            // Woken by the deadline: the waker is still in the feed.
+            if let Some(id) = waiter {
+                feed.forget_waiter(id);
+            }
+        }
         match waiting {
             Ok(()) => {}
             Err(Incomplete::NotStarted(m) | Incomplete::Dropped(m)) => {
