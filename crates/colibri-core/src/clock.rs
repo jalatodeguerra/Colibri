@@ -31,6 +31,16 @@ pub trait Clock {
     fn sleep_cancellable(&mut self, seconds: f64, _wake: &mut dyn FnMut(Duration) -> bool) {
         self.sleep(seconds);
     }
+    /// Waits for up to `seconds` while the only background operations are not work of the
+    /// program (a coroutine that waits for the events of a host object that owns threads, which
+    /// `Ctx::run_async_background` or a channel the host feeds says): nothing the program waits
+    /// for is outstanding, so a fake clock moves on as it does with no operation at all, and
+    /// does not wait for real time. The default is for fake clocks: it is `sleep`. A clock of
+    /// real time overrides it with what it does in `sleep_interruptible`, so that a completion
+    /// still ends the wait early.
+    fn sleep_idle(&mut self, seconds: f64, _wake: &mut dyn FnMut(Duration) -> bool) {
+        self.sleep(seconds);
+    }
 }
 
 /// The wall clock.
@@ -69,6 +79,9 @@ impl Clock for SystemClock {
     fn sleep_cancellable(&mut self, seconds: f64, wake: &mut dyn FnMut(Duration) -> bool) {
         self.sleep_interruptible(seconds, wake);
     }
+    fn sleep_idle(&mut self, seconds: f64, wake: &mut dyn FnMut(Duration) -> bool) {
+        self.sleep_interruptible(seconds, wake);
+    }
 }
 
 /// The wall clock of the web build: a [`SourceClock`] on the `host_now_real` import.
@@ -91,6 +104,9 @@ impl Clock for SystemClock {
         self.0.sleep(seconds);
     }
     fn sleep_interruptible(&mut self, seconds: f64, wake: &mut dyn FnMut(Duration) -> bool) {
+        self.0.sleep_interruptible(seconds, wake);
+    }
+    fn sleep_idle(&mut self, seconds: f64, wake: &mut dyn FnMut(Duration) -> bool) {
         self.0.sleep_interruptible(seconds, wake);
     }
 }

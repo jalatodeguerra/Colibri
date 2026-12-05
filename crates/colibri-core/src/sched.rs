@@ -424,16 +424,44 @@ impl Scheduler {
     }
 
     fn sleep_on_clock(&mut self, seconds: f64) {
-        let ext = &mut self.ext;
-        if ext.has_pending() {
-            // Background operations are running: a completion ends the sleep early.
+        if !self.ext.has_pending() {
+            if self.cancel_wakes {
+                // A host holds a cancel handle: a clock that really blocks waits so that the
+                // cancel can end the sleep.
+                let ext = &mut self.ext;
+                self.clock.sleep_cancellable(seconds, &mut |d| ext.wait(d));
+            } else {
+                self.clock.sleep(seconds);
+            }
+        } else if self.waits_for_external_work() {
+            // The program waits for background work: a completion ends the sleep early, and a
+            // fake clock does not move meanwhile (what the program does at a fake time must not
+            // depend on how long the work really takes).
+            let ext = &mut self.ext;
             self.clock
                 .sleep_interruptible(seconds, &mut |d| ext.wait(d));
-        } else if self.cancel_wakes {
-            self.clock.sleep_cancellable(seconds, &mut |d| ext.wait(d));
         } else {
-            self.clock.sleep(seconds);
+            // Operations are pending but only as background (a host object's thread that a
+            // coroutine listens to): they are not work the program waits for, so a fake clock
+            // moves on as if there were none. A real clock still wakes on a completion (and on a
+            // cancel, which goes through the same waker).
+            let ext = &mut self.ext;
+            self.clock.sleep_idle(seconds, &mut |d| ext.wait(d));
         }
+        }
+    }
+
+    /// Whether some pending operation is work of the program: one that is not only the wait of a
+    /// suspended coroutine for something that is not work (see `waits_in_background`). The main
+    /// fiber's own wait for an operation counts, as do operations nobody is parked on.
+    fn waits_for_external_work(&self) -> bool {
+        let background = self
+            .entries
+            .iter()
+            .filter(|e| e.state == State::Suspended && e.id >= self.floor)
+            .filter(|e| matches!(e.wake, Wake::External(op) if self.waits_in_background(e.id, op)))
+            .count();
+        self.ext.pending_count() > background
     }
 
     /// The coroutine `id` waits in a channel operation (it is about to park on the operation).
