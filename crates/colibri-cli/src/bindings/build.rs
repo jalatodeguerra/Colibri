@@ -854,18 +854,19 @@ fn run_cargo(
     Err(message)
 }
 
-/// Refuses a lock with two `colibri-runtime` packages: values of one runtime are not those of
-/// the other, so a binding would never meet the engine.
+/// Refuses a lock with two packages of one engine crate (`colibri-runtime`, `colibri-std`, ...):
+/// values of one runtime are not those of the other, so a binding would never meet the engine.
 fn check_one_runtime(lock: &str) -> Result<(), String> {
-    let count = lock
-        .lines()
-        .filter(|l| l.trim() == "name = \"colibri-runtime\"")
-        .count();
-    if count > 1 {
-        return Err(
-            "the Rust bindings of this project build two copies of `colibri-runtime`, so they could never meet the engine\n  a binding crate must name `colibri-runtime = \"0.1\"` (not a path, a git url or another version); the runner patches it to its own"
-                .to_string(),
-        );
+    for name in super::r#gen::ENGINE_CRATES {
+        let count = lock
+            .lines()
+            .filter(|l| l.trim() == format!("name = \"{name}\""))
+            .count();
+        if count > 1 {
+            return Err(format!(
+                "the Rust bindings of this project build two copies of `{name}`, so they could never meet the engine\n  a binding crate must name `{name} = \"0.1\"` (not a path, a git url or another version); the runner patches it to its own"
+            ));
+        }
     }
     Ok(())
 }
@@ -1068,6 +1069,22 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("colibri-runtime = \"0.1\""), "{message}");
+        // The other engine crates are held to one copy too.
+        for name in [
+            "colibri-std",
+            "colibri-syntax",
+            "colibri-core",
+            "colibri-check",
+        ] {
+            let one = format!("[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+            assert!(check_one_runtime(&one).is_ok());
+            let message = check_one_runtime(&format!("{one}\n{one}")).unwrap_err();
+            assert!(
+                message.contains(&format!("two copies of `{name}`")),
+                "{message}"
+            );
+            assert!(message.contains(&format!("{name} = \"0.1\"")), "{message}");
+        }
     }
 
     #[test]

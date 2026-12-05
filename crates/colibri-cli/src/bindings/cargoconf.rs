@@ -2,10 +2,12 @@
 //! project, so that `cargo build`, `cargo test`, `cargo check` and rust-analyzer work in the crate
 //! on its own.
 //!
-//! A binding crate names `colibri-runtime = "0.1"`, which is not on crates.io: the runner patches
-//! that name to the engine source (`[patch.crates-io]` in its generated `Cargo.toml`). This file is
-//! the same patch for cargo runs in the crate's folder. The text comes from the same function as
-//! the runner's, so the crate and the runner build one runtime.
+//! A binding crate names `colibri-runtime = "0.1"`, which is not on crates.io, and may name the
+//! other engine crates the same way (`colibri-std`, `colibri-syntax`, ...: see
+//! [`r#gen::ENGINE_CRATES`]): the runner patches those names to the engine source
+//! (`[patch.crates-io]` in its generated `Cargo.toml`). This file is the same patch, for the
+//! engine crates this crate names, for cargo runs in the crate's folder. The lines come from the
+//! same function as the runner's, so the crate and the runner build one copy of each.
 //!
 //! A file that is not ours is never changed. The patch holds the path of the engine source of this
 //! machine, so a file with a path in it says that it is not for a repository.
@@ -35,9 +37,10 @@ pub enum Outcome {
     Failed(String),
 }
 
-/// The text of the file for `engine`.
-pub fn text_for(engine: &Engine) -> Result<String, String> {
-    let patch = r#gen::runtime_patch(engine)?;
+/// The text of the file for `engine`, patching the engine crates `names` (`colibri-runtime`
+/// first: see [`r#gen::engine_crates_named`]).
+pub fn text_for(engine: &Engine, names: &[&str]) -> Result<String, String> {
+    let patch = r#gen::engine_patch(engine, names)?;
     let machine = match engine {
         Engine::Path(_) => {
             "# It holds the path of the Colibri source on this machine, so do not commit it (put\n# `.cargo/config.toml` in `.gitignore`); `colibri bindings` rewrites it when that moves.\n"
@@ -49,26 +52,45 @@ pub fn text_for(engine: &Engine) -> Result<String, String> {
     Ok(format!(
         "{MARK}: do not edit.\n\
          # Lets `cargo build`, `cargo test` and rust-analyzer work in this crate on its own. It names\n\
-         # `colibri-runtime = \"0.1\"`, which is not on crates.io; `colibri` patches that name to its\n\
-         # engine when it builds the project runner, and this is the same patch.\n\
+         # `colibri-runtime = \"0.1\"` (and maybe `colibri-std`, ...), which are not on crates.io;\n\
+         # `colibri` patches those names to its engine when it builds the project runner, and\n\
+         # this is the same patch.\n\
          {machine}\n[patch.crates-io]\n{patch}"
     ))
 }
 
-/// Whether `text` is TOML that patches `colibri-runtime` already.
-fn patches_runtime(text: &str) -> bool {
-    let Ok(parsed) = DeTable::parse(text) else {
-        return false;
-    };
-    field(parsed.get_ref(), "patch")
-        .and_then(DeValue::as_table)
-        .and_then(|p| field(p, "crates-io"))
-        .and_then(DeValue::as_table)
-        .is_some_and(|t| field(t, "colibri-runtime").is_some())
+/// The crates among `names` that `text` (TOML) does not patch in `[patch.crates-io]`; all of
+/// them when it is not TOML.
+fn unpatched<'a>(text: &str, names: &[&'a str]) -> Vec<&'a str> {
+    let patched = DeTable::parse(text).ok().and_then(|parsed| {
+        field(parsed.get_ref(), "patch")
+            .and_then(DeValue::as_table)
+            .and_then(|p| field(p, "crates-io"))
+            .and_then(DeValue::as_table)
+            .map(|t| {
+                t.iter()
+                    .map(|(k, _)| k.get_ref().as_ref().to_string())
+                    .collect::<Vec<String>>()
+            })
+    });
+    let patched = patched.unwrap_or_default();
+    names
+        .iter()
+        .copied()
+        .filter(|n| !patched.iter().any(|p| p == n))
+        .collect()
 }
 
-/// Puts `text` in `<crate_dir>/.cargo/config.toml`, unless a file of the user's is there.
-pub fn write_for(crate_dir: &Path, text: &str) -> Outcome {
+/// Whether `text` is TOML that patches `colibri-runtime` already.
+#[cfg(test)]
+fn patches_runtime(text: &str) -> bool {
+    unpatched(text, &["colibri-runtime"]).is_empty()
+}
+
+/// Puts `text` in `<crate_dir>/.cargo/config.toml`, unless a file of the user's is there. `names`
+/// are the engine crates `text` patches: a file of the user's that patches them all is left
+/// without a word, and one that misses some is told which lines to add.
+pub fn write_for(crate_dir: &Path, text: &str, names: &[&str]) -> Outcome {
     let folder = crate_dir.join(".cargo");
     let path = folder.join("config.toml");
     // Cargo also reads the older name, and `config.toml` wins when both are there.
@@ -94,7 +116,8 @@ pub fn write_for(crate_dir: &Path, text: &str) -> Outcome {
                 Err(e) => Outcome::Failed(e),
             };
         }
-        if patches_runtime(&old) {
+        let missing = unpatched(&old, names);
+        if missing.is_empty() {
             return Outcome::Kept {
                 path: found,
                 advice: String::new(),
@@ -102,9 +125,14 @@ pub fn write_for(crate_dir: &Path, text: &str) -> Outcome {
         }
         // Merging text into someone's TOML would mangle their comments and order: say what to add.
         let body = text.split_once("[patch.crates-io]").map_or("", |(_, b)| b);
+        let lines: String = body
+            .lines()
+            .filter(|l| missing.iter().any(|m| l.starts_with(&format!("{m} = "))))
+            .map(|l| format!("\n{l}"))
+            .collect();
         return Outcome::Kept {
             advice: format!(
-                "`cargo` cannot build this crate on its own; add this to it\n[patch.crates-io]{body}"
+                "`cargo` cannot build this crate on its own; add this to it\n[patch.crates-io]{lines}"
             ),
             path: found,
         };
@@ -119,14 +147,6 @@ pub fn write_for(crate_dir: &Path, text: &str) -> Outcome {
 /// crate (not one inside a git checkout in the cache, and not a registry or git crate) gets its
 /// file. A problem is a line, never an error: the runner does not need these files.
 pub fn write_all(engine: &Engine, bindings: &[ProjectBinding]) -> Vec<String> {
-    let text = match text_for(engine) {
-        Ok(text) => text,
-        Err(e) => {
-            return vec![format!(
-                "warning: no `.cargo/config.toml` for the binding crates: {e}"
-            )];
-        }
-    };
     // A folder of Colibri is a path of this machine; a commit reads the same everywhere.
     let hint = match engine {
         Engine::Path(_) => " (machine-specific: keep it out of git)",
@@ -145,7 +165,17 @@ pub fn write_all(engine: &Engine, bindings: &[ProjectBinding]) -> Vec<String> {
             if seen.contains(&dir) {
                 continue;
             }
-            match write_for(&dir, &text) {
+            let names = r#gen::engine_crates_named(&dir);
+            let text = match text_for(engine, &names) {
+                Ok(text) => text,
+                Err(e) => {
+                    lines.push(format!(
+                        "warning: no `.cargo/config.toml` for the binding crates: {e}"
+                    ));
+                    return lines;
+                }
+            };
+            match write_for(&dir, &text, &names) {
                 Outcome::Written(path) => lines.push(format!("{}: written{hint}", path.display())),
                 Outcome::Unchanged => {}
                 Outcome::Kept { advice, .. } if advice.is_empty() => {}
@@ -173,44 +203,71 @@ mod tests {
         dir
     }
 
+    const RT: &[&str] = &["colibri-runtime"];
+
     fn path_engine() -> Engine {
         Engine::Path(std::env::temp_dir().join("colibri-src"))
     }
 
     #[test]
     fn the_file_patches_the_runtime_as_the_runner_does_and_says_what_it_holds() {
-        let text = text_for(&path_engine()).unwrap();
+        let text = text_for(&path_engine(), &["colibri-runtime"]).unwrap();
         assert!(text.starts_with(MARK));
         assert!(text.contains("[patch.crates-io]\ncolibri-runtime = { path = "));
         assert!(patches_runtime(&text));
+        assert!(!text.contains("\ncolibri-std = "), "{text}");
         assert!(text.contains("do not commit it"));
         let git = Engine::Git {
             url: "https://example.org/colibri".to_string(),
             rev: "abc123".to_string(),
         };
-        let text = text_for(&git).unwrap();
+        let text = text_for(&git, &["colibri-runtime"]).unwrap();
         assert!(text.contains(
             "colibri-runtime = { git = \"https://example.org/colibri\", rev = \"abc123\" }"
         ));
         assert!(!text.contains("do not commit it"));
         // The runner's own manifest holds the same patch line.
         let generated = r#gen::generate(&git, &[]).unwrap().cargo_toml;
-        assert!(generated.contains(&r#gen::runtime_patch(&git).unwrap()));
+        assert!(generated.contains(&r#gen::engine_patch(&git, &["colibri-runtime"]).unwrap()));
+    }
+
+    #[test]
+    fn the_file_patches_every_engine_crate_the_crate_names_and_the_runner_patches_them_all() {
+        let names = ["colibri-runtime", "colibri-std", "colibri-syntax"];
+        let text = text_for(&path_engine(), &names).unwrap();
+        for name in names {
+            assert!(
+                text.contains(&format!("\n{name} = {{ path = ")),
+                "{name}: {text}"
+            );
+        }
+        assert!(!text.contains("colibri-check"), "{text}");
+        assert!(unpatched(&text, &names).is_empty());
+        assert_eq!(unpatched(&text, &["colibri-core"]), ["colibri-core"]);
+        // The runner's manifest patches each of them with the very same lines.
+        let generated = r#gen::generate(&path_engine(), &[]).unwrap().cargo_toml;
+        for name in r#gen::ENGINE_CRATES {
+            assert!(
+                generated.contains(&r#gen::patch_line(&path_engine(), name).unwrap()),
+                "{name}: {generated}"
+            );
+        }
+        assert!(generated.contains(&r#gen::engine_patch(&path_engine(), &names).unwrap()));
     }
 
     #[test]
     fn a_new_file_is_written_and_an_old_one_of_ours_follows_the_engine() {
         let crate_dir = dir("ours");
-        let first = text_for(&path_engine()).unwrap();
+        let first = text_for(&path_engine(), RT).unwrap();
         let file = crate_dir.join(".cargo").join("config.toml");
         assert_eq!(
-            write_for(&crate_dir, &first),
+            write_for(&crate_dir, &first, RT),
             Outcome::Written(file.clone())
         );
-        assert_eq!(write_for(&crate_dir, &first), Outcome::Unchanged);
-        let moved = text_for(&Engine::Path(std::env::temp_dir().join("moved"))).unwrap();
+        assert_eq!(write_for(&crate_dir, &first, RT), Outcome::Unchanged);
+        let moved = text_for(&Engine::Path(std::env::temp_dir().join("moved")), RT).unwrap();
         assert_eq!(
-            write_for(&crate_dir, &moved),
+            write_for(&crate_dir, &moved, RT),
             Outcome::Written(file.clone())
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), moved);
@@ -219,14 +276,14 @@ mod tests {
 
     #[test]
     fn a_file_of_the_users_is_never_changed() {
-        let text = text_for(&path_engine()).unwrap();
+        let text = text_for(&path_engine(), RT).unwrap();
         // One without the patch: kept, with the lines to add.
         let crate_dir = dir("theirs");
         let file = crate_dir.join(".cargo").join("config.toml");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let mine = "# mine\n[build]\njobs = 2\n";
         std::fs::write(&file, mine).unwrap();
-        match write_for(&crate_dir, &text) {
+        match write_for(&crate_dir, &text, RT) {
             Outcome::Kept { path, advice } => {
                 assert_eq!(path, file);
                 assert!(
@@ -242,7 +299,7 @@ mod tests {
             "[patch.crates-io]\ncolibri-runtime = { path = \"../../crates/colibri-runtime\" }\n";
         std::fs::write(&file, patched).unwrap();
         assert_eq!(
-            write_for(&crate_dir, &text),
+            write_for(&crate_dir, &text, RT),
             Outcome::Kept {
                 path: file.clone(),
                 advice: String::new()
@@ -252,19 +309,56 @@ mod tests {
         // The older file name counts as the user's too, and no `config.toml` is added beside it.
         std::fs::remove_file(&file).unwrap();
         std::fs::write(file.with_file_name("config"), mine).unwrap();
-        assert!(matches!(write_for(&crate_dir, &text), Outcome::Kept { .. }));
+        assert!(matches!(
+            write_for(&crate_dir, &text, RT),
+            Outcome::Kept { .. }
+        ));
         assert!(!file.exists());
         let _ = std::fs::remove_dir_all(&crate_dir);
     }
 
     #[test]
+    fn a_users_file_that_patches_only_some_of_the_crates_is_told_the_missing_lines() {
+        let names = ["colibri-runtime", "colibri-std"];
+        let text = text_for(&path_engine(), &names).unwrap();
+        let crate_dir = dir("some");
+        let file = crate_dir.join(".cargo").join("config.toml");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mine =
+            "[patch.crates-io]\ncolibri-runtime = { path = \"../../crates/colibri-runtime\" }\n";
+        std::fs::write(&file, mine).unwrap();
+        match write_for(&crate_dir, &text, &names) {
+            Outcome::Kept { advice, .. } => {
+                assert!(advice.contains("colibri-std = { path = "), "{advice}");
+                assert!(!advice.contains("colibri-runtime"), "{advice}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), mine);
+        // With both patched there is nothing to say.
+        let both = format!("{mine}colibri-std = {{ path = \"../../crates/colibri-std\" }}\n");
+        std::fs::write(&file, both).unwrap();
+        assert_eq!(
+            write_for(&crate_dir, &text, &names),
+            Outcome::Kept {
+                path: file,
+                advice: String::new()
+            }
+        );
+        let _ = std::fs::remove_dir_all(&crate_dir);
+    }
+
+    #[test]
     fn a_file_that_is_not_toml_is_kept_not_overwritten() {
-        let text = text_for(&path_engine()).unwrap();
+        let text = text_for(&path_engine(), RT).unwrap();
         let crate_dir = dir("broken");
         let file = crate_dir.join(".cargo").join("config.toml");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "= not toml [").unwrap();
-        assert!(matches!(write_for(&crate_dir, &text), Outcome::Kept { .. }));
+        assert!(matches!(
+            write_for(&crate_dir, &text, RT),
+            Outcome::Kept { .. }
+        ));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "= not toml [");
         let _ = std::fs::remove_dir_all(&crate_dir);
     }
@@ -283,10 +377,16 @@ mod tests {
         );
         write("main.colibri", "fn main() {}\n");
         for key in ["first", "second"] {
+            // The first crate names `colibri-std` too.
+            let more = if key == "first" {
+                "colibri-std = \"0.1\"\n"
+            } else {
+                ""
+            };
             write(
                 &format!("{key}/Cargo.toml"),
                 &format!(
-                    "[package]\nname = \"{key}-crate\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ncolibri-runtime = \"0.1\"\n"
+                    "[package]\nname = \"{key}-crate\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ncolibri-runtime = \"0.1\"\n{more}"
                 ),
             );
         }
@@ -305,6 +405,7 @@ mod tests {
         assert!(lines[1].contains("[patch.crates-io]"), "{lines:?}");
         let first = std::fs::read_to_string(root.join("first/.cargo/config.toml")).unwrap();
         assert!(patches_runtime(&first));
+        assert!(first.contains("\ncolibri-std = { path = "), "{first}");
         assert_eq!(
             std::fs::read_to_string(root.join("second/.cargo/config.toml")).unwrap(),
             "[build]\njobs = 2\n"

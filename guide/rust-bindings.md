@@ -236,6 +236,35 @@ at the Colibri source; `colibri bindings` writes the same patch for you, in
 colibri-runtime = { path = "/home/me/src/colibri/crates/colibri-runtime" }
 ```
 
+A binding that embeds the engine (a `Vm` of its own inside the crate) needs more than the runtime:
+the standard library to install into it, the parser to split a console's entries. It names those
+crates the same way, `"0.1"` and nothing else:
+
+```toml
+[dependencies]
+colibri-runtime = { version = "0.1", default-features = false }
+colibri-std = "0.1"
+colibri-syntax = "0.1"
+```
+
+The runner patches each of these engine crates to the same Colibri source as `colibri-runtime`:
+`colibri-runtime`, `colibri-std`, `colibri-syntax`, `colibri-core`, `colibri-check`,
+`colibri-bind` and `colibri-pack`. They all have the version of the Colibri workspace (`0.1.x`), so
+`"0.1"` matches, and the binding, the runner and `colibri` build one copy of each. (Naming them by a
+`path` to a checkout, even the same checkout, is how two copies of one crate end up in the lock
+when the two paths reach the tree in different ways, through a symlink for one: cargo does not
+canonicalise them and fails with "package collision in the lockfile".) `colibri` refuses a `path`
+or `git` dependency on any of them, as for `colibri-runtime`, and a lock with two copies of one.
+The `.cargo/config.toml` of a crate patches `colibri-runtime` and the engine crates that crate
+(or a crate it depends on by path) names, so `colibri bindings` writes for the example above:
+
+```toml
+[patch.crates-io]
+colibri-runtime = { path = "/home/me/src/colibri/crates/colibri-runtime" }
+colibri-std = { path = "/home/me/src/colibri/crates/colibri-std" }
+colibri-syntax = { path = "/home/me/src/colibri/crates/colibri-syntax" }
+```
+
 With that file `cargo build`, `cargo test`, `cargo check`, `cargo clippy` and rust-analyzer work in
 the crate (start them in the crate's folder: cargo reads `.cargo/` from where it starts, so a
 workspace root above the crate does not see it). The source is the one the runner is built from:
@@ -247,8 +276,8 @@ you update Colibri or move the checkout).
   (`.cargo/config.toml` in `.gitignore`). With a commit instead of a folder the text is the same on
   every machine and may be committed.
 - A `.cargo/config.toml` (or `.cargo/config`) that you wrote yourself is never changed. If it has a
-  `colibri-runtime` patch already, nothing happens; if it has none, `colibri bindings` prints a
-  note with the lines to add.
+  patch for each of those crates already, nothing happens; if it misses some, `colibri bindings`
+  prints a note with the lines to add.
 - The crates that are `path =` crates get the file: those of your own project and those of a
   package you depend on by path (`vendor/sqlite`), but not crates inside a git dependency, and
   `colibri bindings --check` writes nothing. For a package of your own that you keep in git, keep
