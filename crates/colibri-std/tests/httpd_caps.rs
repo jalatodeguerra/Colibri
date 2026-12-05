@@ -14,7 +14,7 @@ fn check(source: &str, caps: colibri::CapSet) -> String {
 }
 
 #[test]
-fn httpd_needs_net_and_os_and_nothing_else() {
+fn httpd_needs_net_and_clock_and_nothing_else() {
     let serve = "import httpd\nfn main() -> Result[()] {\n    return httpd.serve(\"127.0.0.1:0\", fn(r) => ok(httpd.text(200, \"x\")))\n}\n";
     let text = check(serve, colibri::CapSet::none());
     assert!(

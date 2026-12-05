@@ -183,12 +183,18 @@ fn modules() -> Vec<Module> {
                 }
             }
         }
-        caps.sort();
         let spread = if caps.is_empty() {
             Spread::None
         } else {
+            // What the module's own calls need, not everything its imports could: said by hand.
+            caps = through_imports(source.name)
+                .2
+                .iter()
+                .map(|c| c.to_string())
+                .collect();
             Spread::ThroughImports
         };
+        caps.sort();
         out.push(Module {
             name: source.name.to_string(),
             caps,
@@ -204,12 +210,14 @@ fn modules() -> Vec<Module> {
 /// What a module written in Colibri needs, said exactly: a short tag for the index and a
 /// sentence for the page. The checker asks for a capability where a call is written, and the
 /// calls inside such a module are not visible in its interface, so this is written by hand and
-/// checked against the checker by a test in `colibri-std` (`httpd_needs_net_and_os_and_nothing_else`).
-fn through_imports(module: &str) -> (&'static str, &'static str) {
+/// checked against the checker by a test in `colibri-std` (`httpd_needs_net_and_clock_and_nothing_else`):
+/// the tag, the sentence, and the capabilities the module needs.
+fn through_imports(module: &str) -> (&'static str, &'static str, &'static [&'static str]) {
     match module {
         "httpd" => (
             "to import",
-            "`listen` starts listening with `net.listen` (`net`), and every response reads the clock for its `Date` header with `time.unix` (`clock`, which `os` implies). The checker looks at the whole module, so a program that imports `httpd` needs a host that grants `net` and `clock` (or `os`), even if it only builds responses.",
+            "`listen` starts listening with `net.listen` (`net`), and every response reads the clock for its `Date` header with `time.unix` (`clock`, which `os` implies). The checker looks at the whole module, so a program that imports `httpd` needs a host that grants `net` and `clock` (or `os` instead of `clock`), even if it only builds responses.",
+            &["clock", "net"],
         ),
         other => panic!("doccmd::through_imports has no description for `{other}`"),
     }

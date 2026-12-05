@@ -16,7 +16,7 @@ One page for each module of the standard library. A page lists the constants, ty
 | [`hash`](hash.md) | SHA-256 of text and of `Bytes`. | Rust | nothing |
 | [`hex`](hex.md) | Hexadecimal encoding and decoding of text and of `Bytes`. | Rust | nothing |
 | [`http`](http.md) | A blocking HTTP client that does not block other coroutines. | Rust | `net` |
-| [`httpd`](httpd.md) | An HTTP/1.1 server written in Colibri on top of `net`: a router, request bodies, streamed responses, limits and timeouts, and a graceful stop. | Colibri | `clock`, `net`, `os` (to import) |
+| [`httpd`](httpd.md) | An HTTP/1.1 server written in Colibri on top of `net`: a router, request bodies, streamed responses, limits and timeouts, and a graceful stop. | Colibri | `clock`, `net` (to import) |
 | [`io`](io.md) | Standard input and output. | Rust | `os` (some functions) |
 | [`json`](json.md) | JSON: `encode`, typed `decode[T]`, and `Value` for a document of unknown shape. | Rust | nothing |
 | [`log`](log.md) | Leveled messages (`debug`, `info`, `warn`, `error`) to standard error, as `[LEVEL] message key=value`, with optional fields and an optional UTC timestamp. The minimum level is `info`; `set_level` changes it, and so does the environment variable `COLIBRI_LOG` (`COLIBRI_LOG=debug,time`). Levels are given by name, as text. | Rust | nothing |
