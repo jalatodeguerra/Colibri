@@ -55,6 +55,13 @@ impl HostType for Runner {
         });
         // Waits for an event from the thread that nothing in the test ever sends: a wait that
         // is not work of the program (a poller registration).
+        // The same wait, which ends after a moment with a result.
+        d.method("event_soon", [], |cx: &mut Ctx, _this: &Runner| {
+            cx.run_async_background(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                7_i64
+            })
+        });
         d.method("next_event", [], |cx: &mut Ctx, this: &Runner| {
             let stop = Arc::clone(&this.stop);
             cx.run_async_background(move || {
@@ -82,22 +89,27 @@ fn run(source: &str) -> (f64, Duration, String) {
     (time.get(), real, out.contents())
 }
 
-/// The case of the issue: a host object that owns a thread exists, nothing waits on it.
+/// A host object with a thread exists and a coroutine is parked on its background wait (an
+/// event that never comes). That is not work the program waits for, so the fake clock jumps;
+/// before the fix the loop waited for real time without moving the clock (and hung).
 #[test]
-fn a_live_host_object_with_a_thread_does_not_make_wait_take_real_time() {
-    let (fake, real, _) = run("fn main() {\n    let r = Runner.start()\n    wait(5.0)\n}\n");
-    assert!((fake - 5.0).abs() < 1e-6, "fake time {fake}");
-    assert!(real < Duration::from_secs(2), "took {real:?}");
-}
-
-/// A coroutine parked on the object's background wait (the thread's event that never comes) is
-/// not work the program waits for, so the fake clock still jumps.
-#[test]
-fn a_background_wait_on_a_host_object_does_not_make_wait_take_real_time() {
+fn a_background_wait_on_a_host_thread_does_not_make_wait_take_real_time() {
     let (fake, real, out) = run(
         "fn watch(r: Runner) {\n    r.next_event()\n}\nfn main() {\n    let r = Runner.start()\n    let w = go watch(r)\n    wait(5.0)\n    print(\"waited\")\n    w.cancel()\n}\n",
     );
     assert_eq!(out, "waited\n");
     assert!((fake - 5.0).abs() < 1e-6, "fake time {fake}");
     assert!(real < Duration::from_secs(2), "took {real:?}");
+}
+
+/// `main` that joins a coroutine parked in a background wait waits for it: the fake clock must
+/// not be sent to infinity (and the loop must not spin) meanwhile.
+#[test]
+fn joining_a_background_wait_keeps_the_fake_clock_finite() {
+    let (fake, real, out) = run(
+        "fn watch(r: Runner) -> int {\n    return r.event_soon()\n}\nfn main() {\n    let r = Runner.start()\n    let w = go watch(r)\n    print(w.join())\n}\n",
+    );
+    assert_eq!(out, "7\n");
+    assert!(fake.is_finite() && fake < 1.0, "fake time {fake}");
+    assert!(real >= Duration::from_millis(250), "took {real:?}");
 }

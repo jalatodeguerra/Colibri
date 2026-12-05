@@ -1466,7 +1466,7 @@ const TOML: Table = &[
     ),
     (
         "encode",
-        "Writes a struct, a `Map[str, V]` or a `json.Value` table as a TOML document, with the rules of `json.encode`: field names or their `@rename`, `@skip` and `@skip_none`, enums, `Option` and `json.Value` work the same, and `toml.decode` reads the text back. The document is a table, so a value of another kind (a number, a string, a list) is an `Error.Unsupported`, as is a `none` inside a list, a `nan` or an infinity, an integer that does not fit 64 bits, a class, and a `Map` whose keys are not `str`. A `none` field of a table is left out (TOML has no null; `decode` reads the missing key as `none`). A date or time is a string, as `parse` and `decode` read it, so it is written quoted.",
+        "Writes a struct, a `Map[str, V]` or a `json.Value` table as a TOML document, with the rules of `json.encode`: field names or their `@rename`, `@skip` and `@skip_none`, enums, `Option` and `json.Value` work the same, and `toml.decode` reads the text back. The document is a table, so a value of another kind (a number, a string, a list) is an `Error.Unsupported`, as is a `none` inside a list, a `nan` or an infinity, an integer that does not fit 64 bits, a class, and a `Map` whose keys are not `str`. A `none` field of a table is left out (TOML has no null; `decode` reads the missing key as `none`). A date or time read by `parse` is a string, so it is written as a quoted string, not as a TOML date (a document read and written back changes the type of such a value). A `datetime.DateTime` is a struct and becomes a table of its fields (`year`, `month`, ...), which `decode` reads back, not a TOML date.",
     ),
     (
         "pretty",

@@ -501,9 +501,10 @@ design the code to take the time it needs as a parameter.
 `colibri test` reads the machine's clock, so a `wait` takes real time whether or not the test holds
 host objects (a binding class that owns threads changes nothing). A program that embeds Colibri and
 runs its tests on a fake clock (`VmBuilder::clock`) sees the clock jump at once at a `wait`, with one
-exception that is on purpose: while the program waits for external work (a call that runs on a
-background thread, such as `process.run`, or a poller registration that a coroutine or the main
-fiber waits on), the fake clock stands still and the wait takes real time, so that what the program
-does at a given fake time does not depend on how long the work really takes. A coroutine that only
-listens for the events of a host object (`Ctx::run_async_background`, or a channel the host feeds)
-is not that: it does not keep the clock from jumping.
+exception that is on purpose:
+while the program waits for external work (a `run_async` call such as `process.run`, the main
+fiber's own wait for an operation, or `main` joining a coroutine that waits in the background),
+the fake clock stands still and the wait takes real time, so that what the program does at a
+given fake time does not depend on how long the work really takes. A coroutine that only listens
+for the events of a host object (`Ctx::run_async_background`, or a channel the host feeds) while
+`main` waits for something else is not that: it does not keep the clock from jumping.

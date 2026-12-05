@@ -433,7 +433,10 @@ impl Scheduler {
             } else {
                 self.clock.sleep(seconds);
             }
-        } else if self.waits_for_external_work() {
+        } else if seconds.is_infinite() || self.waits_for_external_work() {
+            // (An infinite delay means that only a completion can wake the program, for
+            // instance `main` joining a coroutine that waits in the background: a fake clock
+            // must not be told to sleep forever.)
             // The program waits for background work: a completion ends the sleep early, and a
             // fake clock does not move meanwhile (what the program does at a fake time must not
             // depend on how long the work really takes).

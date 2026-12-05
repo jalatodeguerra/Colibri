@@ -12,8 +12,9 @@ pub trait Clock {
     fn sleep(&mut self, seconds: f64);
     /// Waits for up to `seconds`, but returns early when `wake(timeout)` reports that an
     /// external operation finished (`wake` blocks for up to `timeout` real time and says
-    /// whether something arrived). The event loop calls this instead of `sleep` while
-    /// background operations are pending (ARCHITECTURE section 22). The default is for fake
+    /// whether something arrived). The event loop calls this instead of `sleep` while the
+    /// program waits for background work, an operation that is work of the program
+    /// (ARCHITECTURE section 22; see `sleep_idle` for operations that are not). The default is for fake
     /// clocks: it waits for real time and **does not move the clock**, so what a program
     /// does at a given fake time does not depend on how long an operation really takes (a
     /// coroutine that counts `wait(0.01)` while a program runs sees the same count every
@@ -36,8 +37,10 @@ pub trait Clock {
     /// `Ctx::run_async_background` or a channel the host feeds says): nothing the program waits
     /// for is outstanding, so a fake clock moves on as it does with no operation at all, and
     /// does not wait for real time. The default is for fake clocks: it is `sleep`. A clock of
-    /// real time overrides it with what it does in `sleep_interruptible`, so that a completion
-    /// still ends the wait early.
+    /// real time **must** override it with what it does in `sleep_interruptible` (as `SystemClock`
+    /// does; a clock that wraps another should forward it), or a completion would not end the
+    /// wait early and the whole timer would be slept. It is never called with an infinite
+    /// `seconds`.
     fn sleep_idle(&mut self, seconds: f64, _wake: &mut dyn FnMut(Duration) -> bool) {
         self.sleep(seconds);
     }

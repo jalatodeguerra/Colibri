@@ -17,8 +17,8 @@
 //!   tree becomes TOML. What TOML cannot hold is an error: a document that is not a table, a
 //!   `none` (or a `null`) inside a list, a number JSON has no word for (`nan`, an infinity) or
 //!   an integer that does not fit 64 bits. A `none` field of a table is left out, as TOML has
-//!   no null (and `decode` reads an absent key as `none`). A date is a string, as `parse` reads
-//!   it. `pretty` puts the items of a list on lines of their own.
+//!   no null (and `decode` reads an absent key as `none`). A date read by `parse` is a
+//!   string and is written as one (quoted); a `datetime.DateTime` is a struct and becomes a table. `pretty` puts the items of a list on lines of their own.
 //!
 //! The `toml` crate reads the text and writes it (its `serde` feature is used only for its own
 //! `Table` and `Value` types).
