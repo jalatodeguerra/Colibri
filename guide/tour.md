@@ -907,6 +907,12 @@ Postfix `?` binds tightest, and `or` binds looser than every other binary operat
 `cache.get(k) or disk.load(k) or 0`. An unused `Result` is a warning; `let _ = f()` says it is
 on purpose. A function that returns `Result[()]` and reaches its end returns `ok(())`.
 
+The handler after `or` may be one `return`, `break` or `continue` instead of a block, with or
+without the error name: `let n = parse(s) or return err("bad number")`, `let n = parse(s) or continue`,
+`let n = parse(s) or |e| return err("bad number: {e}")`. A bare `return` is for a function that
+returns `()`; any other needs its value, as everywhere. It is the same as the block with that one
+statement, and `colibri fmt` writes it as the block.
+
 ## Panics and `defer`
 
 A panic is for bugs: an index out of range, a division by zero, overflow, a failed `.expect`.

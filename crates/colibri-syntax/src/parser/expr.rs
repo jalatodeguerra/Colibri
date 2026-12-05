@@ -242,6 +242,18 @@ impl Parser<'_> {
 
     /// After `lhs or`: a handler block, `|e| { ... }` or a fallback value.
     fn parse_or_rest(&mut self, start: u32, lhs: Expr) -> PResult<Expr> {
+        // `or return x`, `or break`, `or continue`: the handler is a block of that one statement.
+        if self.at_jump() {
+            let handler = self.parse_jump_block()?;
+            return Ok(self.make_expr(
+                start,
+                ExprKind::OrHandler {
+                    lhs: Box::new(lhs),
+                    binding: None,
+                    handler,
+                },
+            ));
+        }
         if self.at(&TokenKind::LBrace) {
             let handler = self.parse_block()?;
             return Ok(self.make_expr(
@@ -256,10 +268,14 @@ impl Parser<'_> {
         if self.eat(&TokenKind::Pipe) {
             let binding = self.expect_ident("an error name between `|` bars")?;
             self.expect(&TokenKind::Pipe)?;
-            let handler = self.parse_block_for(
-                "`or |name|` binding",
-                "the handler is a block: `or |e| { ... }`",
-            )?;
+            let handler = if self.at_jump() {
+                self.parse_jump_block()?
+            } else {
+                self.parse_block_for(
+                    "`or |name|` binding",
+                    "the handler is a block: `or |e| { ... }`, or one `return`, `break` or `continue`",
+                )?
+            };
             return Ok(self.make_expr(
                 start,
                 ExprKind::OrHandler {
@@ -277,6 +293,25 @@ impl Parser<'_> {
                 rhs: Box::new(rhs),
             },
         ))
+    }
+
+    fn at_jump(&self) -> bool {
+        matches!(
+            self.kind(),
+            TokenKind::Return | TokenKind::Break | TokenKind::Continue
+        )
+    }
+
+    /// One `return`, `break` or `continue` statement as the block of an `or` handler.
+    fn parse_jump_block(&mut self) -> PResult<Block> {
+        let start = self.start();
+        let (stmt, _) = self.parse_stmt()?;
+        Ok(Block {
+            id: self.id(),
+            span: self.span_from(start),
+            stmts: vec![stmt],
+            tail: None,
+        })
     }
 
     fn parse_unary(&mut self) -> PResult<Expr> {

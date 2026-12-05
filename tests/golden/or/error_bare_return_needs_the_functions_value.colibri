@@ -1,0 +1,10 @@
+import str
+
+fn double(s: str) -> int {
+    let n = str.parse_int(s) or return // error: `return` needs a value of type `int`
+    return n * 2
+}
+
+fn main() {
+    print(double("2"))
+}

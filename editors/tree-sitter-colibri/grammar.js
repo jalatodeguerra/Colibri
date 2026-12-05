@@ -571,10 +571,19 @@ module.exports = grammar({
           choice(
             field('fallback', $._expression),
             field('handler', $.block),
-            seq('|', field('binding', $.identifier), '|', field('handler', $.block)),
+            field('handler', $._or_jump),
+            seq(
+              '|',
+              field('binding', $.identifier),
+              '|',
+              field('handler', choice($.block, $._or_jump)),
+            ),
           ),
         ),
       ),
+
+    // `or return x`, `or break`, `or continue`: one statement as the handler.
+    _or_jump: ($) => choice($.return_statement, $.break_statement, $.continue_statement),
 
     unary_expression: ($) =>
       prec(PREC.unary, seq(field('operator', choice('-', '!', '~', 'not')), field('operand', $._expression))),
