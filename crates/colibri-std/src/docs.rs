@@ -816,7 +816,7 @@ const PROCESS: Table = &[
     ),
     (
         "Error.Cancelled",
-        "The program was stopped because the coroutine waiting for it was cancelled.",
+        "The program was stopped because the coroutine waiting for it was cancelled. Only the program itself is ended, and with `Options.group` its process group too.",
     ),
     (
         "Error.InvalidDirectory",
@@ -825,12 +825,12 @@ const PROCESS: Table = &[
     ("Error.Other", "Any other failure."),
     (
         "Child",
-        "A running program, from `spawn`. A `Child` that is dropped before the program ended kills it.",
+        "A running program, from `spawn`. A `Child` that is dropped before the program ended kills it (the program, and with `Options.group` its whole group), and so is one still alive when this program ends. The `_bytes` methods give the same as the others with `BytesOutput`.",
     ),
     ("Child.id", "The number the system gives the process."),
     (
         "Child.try_wait",
-        "`none` while the program runs, and its `Output` once it ended. Poll it with `wait(0.01)` between calls so that other coroutines run.",
+        "`none` while the program runs, and while a program it started still holds its output pipes; then its `Output` once it ended. It never waits. Poll it with `wait(0.01)` between calls so that other coroutines run.",
     ),
     (
         "Child.join",
@@ -838,11 +838,23 @@ const PROCESS: Table = &[
     ),
     (
         "Child.kill",
-        "Ends the program now (fine if it ended already) and gives its `Output` so far.",
+        "Ends the program now (fine if it ended already) and gives its `Output` so far. It returns as soon as the program is dead: a program it started in turn that still holds the output pipes (`sh -c 'sleep 30'` where the shell forks) does not hold it up, and what that one writes later is lost (it may be ended by SIGPIPE). With `Options.group` on Unix the whole process group is ended, such programs included; without it only the program itself. Once `try_wait` or `join` has collected the program it does nothing.",
+    ),
+    (
+        "Child.try_wait_bytes",
+        "Like `try_wait`, with the output as `BytesOutput`.",
+    ),
+    (
+        "Child.join_bytes",
+        "Like `join`, with the output as `BytesOutput`.",
+    ),
+    (
+        "Child.kill_bytes",
+        "Like `kill`, with the output as `BytesOutput`.",
     ),
     (
         "Output",
-        "What a finished program left behind. Text that is not valid UTF-8 is replaced by U+FFFD.",
+        "What a finished program left behind. Text that is not valid UTF-8 is replaced by U+FFFD; use `run_bytes` (or the `_bytes` methods of `Child`) to get the bytes.",
     ),
     (
         "Output.status",
@@ -854,6 +866,22 @@ const PROCESS: Table = &[
     ),
     (
         "Output.stderr",
+        "What the program wrote to its standard error.",
+    ),
+    (
+        "BytesOutput",
+        "What a finished program left behind, as the bytes it wrote: nothing is replaced, so output that is not UTF-8 (a compressed stream, a picture) arrives as it was written. From `run_bytes` and `run_bytes_with`, and the `_bytes` methods of `Child`.",
+    ),
+    (
+        "BytesOutput.status",
+        "The exit code, as in `Output.status`.",
+    ),
+    (
+        "BytesOutput.stdout",
+        "What the program wrote to its standard output.",
+    ),
+    (
+        "BytesOutput.stderr",
         "What the program wrote to its standard error.",
     ),
     (
@@ -873,14 +901,23 @@ const PROCESS: Table = &[
         "Text to give the program on its standard input, which is closed after it.",
     ),
     (
+        "Options.group",
+        "Start the program in a session and process group of its own (Unix), so that `Child.kill`, dropping the `Child` and cancelling the coroutine that waits in `run` end it together with everything it started, `sh -c 'a; b &'` included, also a background job that outlives the program itself while it holds the output pipes. The default is `false`: the program stays in the group and session of this one, so Ctrl-C at the terminal reaches it, and only the program itself is ended. A `group` program does not get the terminal's Ctrl-C and has no controlling terminal (as with Python's `start_new_session`): one that opens `/dev/tty` fails instead of hanging. Under `colibri run` (a program that embeds the language keeps its signals and ends the children itself), when SIGINT or SIGTERM ends this program, the groups of its live `group` children are killed first (the program may also ask for the signal with `os.interrupted` and end them itself). Programs that leave the group on their own (a daemon that calls `setsid`), and members left over once the pipes were closed and the program was collected, are out of reach. On Windows this has no effect yet and only the program itself is ended. `Options` gained this field: build one with `options()`, a literal `Options { ... }` must name `group` too.",
+    ),
+    (
         "options",
-        "Empty `Options`: no folder, no extra variables, no input.",
+        "Empty `Options`: no folder, no extra variables, no input, no group.",
     ),
     (
         "run",
-        "Runs the program with its arguments and waits for it, collecting its output. Inside a coroutine only that coroutine waits, and cancelling it kills the program. No shell reads the arguments.",
+        "Runs the program with its arguments and waits for it, collecting its output. Inside a coroutine only that coroutine waits, and cancelling it kills the program (only the program itself, unless `Options.group` is set, see `run_with`). A coroutine that still waits in `run` when `main` returns keeps this program alive until that program ends (a thread task blocked in `run` does too, which is a known limitation). No shell reads the arguments. Text that is not UTF-8 is replaced; `run_bytes` keeps it.",
     ),
     ("run_with", "Like `run`, with `Options`."),
+    (
+        "run_bytes",
+        "Like `run`, with the output as `BytesOutput`: the bytes the program wrote, none replaced.",
+    ),
+    ("run_bytes_with", "Like `run_bytes`, with `Options`."),
     (
         "output",
         "Runs the program and gives what it wrote to standard output. A status other than 0 is `Error.Failed`, with the status and what the program wrote to standard error in the message.",

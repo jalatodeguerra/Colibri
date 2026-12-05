@@ -552,3 +552,51 @@ fn main() -> Result[()] {
     );
     assert_eq!(status.code(), Some(0), "stderr: {stderr}");
 }
+
+/// Whether no live process has this number (a zombie nobody collects counts as gone).
+fn process_is_gone(pid: &str) -> bool {
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .expect("ps runs");
+    let state = String::from_utf8_lossy(&out.stdout);
+    let state = state.trim();
+    state.is_empty() || state.starts_with('Z')
+}
+
+/// A program that runs `sleep` in a group of its own (`Options.group`) does not get the Ctrl-C of
+/// the terminal, so the signal that ends the program ends the group first.
+#[test]
+fn a_signal_that_ends_the_program_ends_the_groups_of_its_children() {
+    let mut p = start(
+        "group-children",
+        r#"import process
+
+fn main() {
+    let mut o = process.options()
+    o.group = true
+    let c = process.spawn_with("sleep", ["60"], o) or |e| { panic(e.message()) }
+    print("pid {c.id()}")
+    print("ready")
+    wait(120.0)
+}
+"#,
+    );
+    p.wait_for_line("ready");
+    let pid = p.seen[0]
+        .strip_prefix("pid ")
+        .expect("a pid line")
+        .to_string();
+    assert!(!process_is_gone(&pid), "the child should be running");
+    p.send(libc::SIGINT);
+    let (_, status, stderr) = p.end();
+    assert!(!status.success(), "stderr: {stderr}");
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while !process_is_gone(&pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the child of the program is still running"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

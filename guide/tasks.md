@@ -117,7 +117,7 @@ failed: the task `<closure in main>` panicked: division by zero
 `done()` says whether a task has ended, and `try_join()` gives its result if it is there and
 `none` if not, without waiting. A result can be taken once. Dropping a `Task` without joining it
 **detaches** it: it carries on, and its result is thrown away. There is no `cancel`, and a task
-that has not ended when the program ends is stopped.
+that has not ended when the program ends is stopped. (Known limitation: a task that is blocked in `wait` or in a call that waits on something outside, such as `process.run`, is not interrupted; the program ends when that call returns.)
 
 ## A task has its own objects
 
