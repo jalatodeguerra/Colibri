@@ -10,6 +10,9 @@ fn main() {
     print("n {m[\"k\"]:>4}|")
     print("c {'\"'} {"nested {f("deep")}"}")
     print("""t {f(\"k\")} {f("q")}""")
+    print("a {f("x\"y")} b")
+    print("{'\"'}{"\""}")
+    print("m {f("p\"q")} {f(\"r\")} {'\"'}")
 }
 
 // expect: plain k and escaped k
@@ -17,3 +20,6 @@ fn main() {
 // expect: n    3|
 // expect: c " nested deep
 // expect: t k q
+// expect: a x"y b
+// expect: ""
+// expect: m p"q r "
