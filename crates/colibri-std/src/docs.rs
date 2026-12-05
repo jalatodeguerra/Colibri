@@ -326,6 +326,10 @@ const OS: Table = &[
         "The number of threads this program can run at once, at least 1: what the system lets the process use (the CPU affinity and the container's CPU limit), which can be less than the machine has. A program that starts tasks for a fixed amount of work can size its pool from it.",
     ),
     (
+        "pid",
+        "The id of the running process, as the operating system numbers it (the same number `ps` or the task manager shows), for a PID file or a log line. It works on every system and needs no capability. A program started by `process` has its own id, which `Child.id()` gives.",
+    ),
+    (
         "platform",
         "The name of the system the program runs on: `\"linux\"`, `\"macos\"`, `\"windows\"` and so on.",
     ),

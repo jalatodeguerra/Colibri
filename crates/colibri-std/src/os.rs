@@ -165,6 +165,9 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     plain(m.register_fn_named("cpu_count", [], || {
         std::thread::available_parallelism().map_or(1, |n| i64::try_from(n.get()).unwrap_or(1))
     }))?;
+    // The id of this process. Like `platform` and `args` it tells the program nothing about the
+    // machine that it could not find out otherwise, so it needs no capability.
+    plain(m.register_fn_named("pid", [], || i64::from(std::process::id())))?;
     // "linux", "macos", "windows", ...
     plain(m.register_fn_named("platform", [], || std::env::consts::OS.to_string()))?;
     // (Before `exit`, whose `!` result must come last in the interface text.)
