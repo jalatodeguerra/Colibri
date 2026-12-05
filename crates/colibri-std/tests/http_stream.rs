@@ -315,12 +315,20 @@ fn other_coroutines_run_while_a_read_waits_and_the_timeout_is_for_the_head_only(
             wait(0.01)
         }
     })()
+    // How fast the ticker runs with no read pending, on this machine and right now: a loaded
+    // CI runner can sleep far past 10 ms, so the pace during the read is compared with this
+    // instead of with a fixed count.
+    wait(0.25)
+    let alone = ticks
     let reader = go (fn() -> str {
         return r.body.read_line().expect("line").expect("some")
     })()
     wait(0.5)
     print(reader.done())
-    print(ticks > 10)
+    // This window is twice as long as the baseline one, so the same pace gives twice the
+    // baseline count; a quarter of that pace still shows that the timers ran during the read.
+    let during = ticks - alone
+    print(during > 1 && during * 2 >= alone)
     http.get("{base}/next") or panic("next")
     print(reader.join())
     ticker.cancel()
