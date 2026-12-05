@@ -72,6 +72,7 @@ A number type's name converts to it: `int(3.9)` is `3`, and `u8(n)` panics when 
 | `checked_add(o)`, `checked_sub(o)`, `checked_mul(o)`, `checked_div(o)` | integers | `T?`, `none` on overflow or division by zero |
 | `sqrt()`, `floor()`, `ceil()`, `round()` | floats | `round` rounds half away from zero |
 | `is_nan()` | floats | whether the value is not a number |
+| `to_str()` | all numbers, `char`, `bool` | the text `"{x}"` gives, as a `str`: `42.to_str()` is `"42"` |
 
 ```colibri
 fn main() {
@@ -83,6 +84,7 @@ fn main() {
     print((2.5).round())
     print(float.NAN.is_nan())
     print(7.min(9))
+    print([1, 2, 3].map(fn(n) => n.to_str()).join("+"))
 }
 ```
 
@@ -95,6 +97,7 @@ none
 3.0
 true
 7
+1+2+3
 ```
 
 ## `str`
@@ -136,6 +139,7 @@ A `char` is one Unicode scalar value, and has these methods:
 | `is_uppercase()`, `is_lowercase()` | the case of a letter |
 | `is_ascii()` | the code point is below 128 |
 | `to_upper()`, `to_lower()` | the character in the other case, as a `str`, because it may take more than one character (`'ß'.to_upper()` is `"SS"`) |
+| `to_str()` | the character as a one-character `str` |
 
 To go between a `char` and its number (its Unicode code point), use
 `str.ord(c) -> int` and `str.chr(code) -> char?`; `chr` gives `none` for a number that is not a

@@ -615,8 +615,8 @@ impl FnCtx<'_, '_> {
         self.mk(call, Ty::Bool, span)
     }
 
-    /// No method of that name was found: `clone` and `show` every type has, anything else is
-    /// an error.
+    /// No method of that name was found: `clone` and `show` every type has, `to_str` the
+    /// numbers, `char` and `bool`; anything else is an error.
     fn no_such_method(
         &mut self,
         recv: Expr,
@@ -651,7 +651,14 @@ impl FnCtx<'_, '_> {
                 return self.error_expr(span);
             }
             "clone" => return self.check_clone(recv, args, span),
-            "show" if args.is_empty() => {
+            // `to_str()` on the printable scalars is `"{x}"`: the same text, as a call that fits
+            // in a `map(..)` chain.
+            "show" | "to_str"
+                if args.is_empty()
+                    && (name.name == "show"
+                        || recv_ty.is_number()
+                        || matches!(recv_ty, Ty::Char | Ty::Bool)) =>
+            {
                 let call = hir::ExprKind::Call(Box::new(hir::Call {
                     callee: Callee::Intrinsic(Intrinsic::Show),
                     type_args: Vec::new(),
@@ -743,14 +750,17 @@ impl FnCtx<'_, '_> {
                     .or_else(|| {
                         crate::suggest::closest(
                             &name.name,
-                            crate::builtins::CHAR_METHODS.iter().copied(),
+                            crate::builtins::CHAR_METHODS
+                                .iter()
+                                .copied()
+                                .chain(["to_str"]),
                         )
                         .map(|s| format!("did you mean `{s}`?"))
                     })
                     .unwrap_or_else(|| {
                         format!(
                             "its methods are: {}",
-                            crate::builtins::CHAR_METHODS.join(", ")
+                            [crate::builtins::CHAR_METHODS.join(", "), "to_str".into()].join(", ")
                         )
                     });
                 self.ck.report(
