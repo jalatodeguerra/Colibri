@@ -1,0 +1,14 @@
+// caps: clock
+// `clock` alone is enough to read the wall clock: `time.unix`, `datetime.now` and `datetime.now_local`.
+import datetime
+import time
+
+fn main() {
+    print(time.unix())
+    print(datetime.to_iso(datetime.now()))
+    print(datetime.to_unix(datetime.now_local()))
+}
+
+// expect: 1700000000.0
+// expect: 2023-11-14T22:13:20Z
+// expect: 1700000000.0

@@ -69,6 +69,7 @@ extern crate self as colibri_runtime;
 
 mod buffer;
 mod callback;
+mod cancel;
 mod cap;
 mod class;
 mod convert;
@@ -89,6 +90,7 @@ mod vm;
 
 pub use buffer::{SharedBuffer, SyncBuffer};
 pub use callback::Callback;
+pub use cancel::CancelHandle;
 pub use cap::{Cap, CapSet};
 pub use class::{HostMethod, HostMethodMut, HostType, TypeBuilder};
 /// Exports a Rust struct, enum, `impl` block or function to Colibri (EMBEDDING §2).

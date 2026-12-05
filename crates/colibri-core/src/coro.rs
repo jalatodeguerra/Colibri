@@ -286,11 +286,14 @@ pub trait Sched: Engine {
     /// Runs the event loop on the main fiber, as the loop after `main` does (ticks with the
     /// time elapsed on the clock, sleeping until the next wake or a completion), until `done`
     /// holds or the clock reaches `deadline`. With `report`, a coroutine's failure ends the
-    /// wait with that panic unless `done` holds. Always ticks once first.
+    /// wait with that panic unless `done` holds. Always ticks once first. `shielded` is
+    /// whether the waiter runs the `defer`s of the host cancel's own unwinding, which that
+    /// cancel lets finish (see `Core::cancel_due`).
     fn drive(
         &mut self,
         deadline: Option<f64>,
         report: bool,
+        shielded: bool,
         done: &mut dyn FnMut(&mut Self) -> bool,
     ) -> Drive {
         let mut last = self.core_mut().sched.clock_now();
@@ -306,6 +309,9 @@ pub trait Sched: Engine {
             }
             if report && let Err(TickError::Failure(info)) = self.core_mut().sched.take_failures() {
                 return Drive::Failure(info);
+            }
+            if self.core_mut().cancel_due(shielded) {
+                return Drive::Cancelled;
             }
             let s = &mut self.core_mut().sched;
             let now = s.clock_now();
@@ -335,9 +341,11 @@ pub trait Sched: Engine {
         done: &mut dyn FnMut(&mut Self) -> bool,
     ) -> Eval<()> {
         self.check_drive(fiber, span, what)?;
-        match self.drive(deadline, true, done) {
+        let shielded = Self::fiber_cancel_shielded(fiber);
+        match self.drive(deadline, true, shielded, done) {
             Drive::Done => Ok(()),
             Drive::Failure(info) => Err(Ctl::Panic(info)),
+            Drive::Cancelled => Err(self.cancel_unwind(fiber, span)),
             Drive::Stuck => {
                 let message = format!(
                     "`{what}` on the main fiber would wait forever: no coroutine is left that a clock or a completion could wake"
@@ -373,6 +381,17 @@ pub trait Sched: Engine {
             DONE => {
                 let v = h.field(H_RESULT).unwrap_or(Value::Unit);
                 return Ok(if as_result { ok_variant(v) } else { v });
+            }
+            // The target most likely ended for the host's cancel, which no script may take for a
+            // value: the joiner stops too, rather than see `err(..)` and go on.
+            _ if self
+                .core()
+                .host_cancel_due(Self::fiber_cancel_shielded(fiber)) =>
+            {
+                if status == PANICKED {
+                    self.core_mut().sched.forget_failure_of(handle_id(h));
+                }
+                return Err(self.cancel_unwind(fiber, span));
             }
             PANICKED => {
                 let name = handle_name(h);

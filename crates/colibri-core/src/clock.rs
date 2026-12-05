@@ -23,6 +23,14 @@ pub trait Clock {
     fn sleep_interruptible(&mut self, _seconds: f64, wake: &mut dyn FnMut(Duration) -> bool) {
         wake(Duration::from_millis(20));
     }
+    /// Waits for up to `seconds` like `sleep`, but a clock that really blocks the thread waits
+    /// through `wake(timeout)` instead, so that another thread can end the wait (a host's
+    /// cancellation). The event loop calls this when a host asked for a cancel handle and no
+    /// operation is pending. The default is for clocks that do not block (a fake one just
+    /// moves forward): it is `sleep`.
+    fn sleep_cancellable(&mut self, seconds: f64, _wake: &mut dyn FnMut(Duration) -> bool) {
+        self.sleep(seconds);
+    }
 }
 
 /// The wall clock.
@@ -57,6 +65,9 @@ impl Clock for SystemClock {
         if seconds > 0.0 {
             wake(clamp_sleep(seconds));
         }
+    }
+    fn sleep_cancellable(&mut self, seconds: f64, wake: &mut dyn FnMut(Duration) -> bool) {
+        self.sleep_interruptible(seconds, wake);
     }
 }
 

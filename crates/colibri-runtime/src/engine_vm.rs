@@ -76,6 +76,10 @@ macro_rules! host_cx {
                 self.shared().1.host_depth()
             }
 
+            fn cancel_shielded(&self) -> bool {
+                self.shared().1.cancel_shielded()
+            }
+
             fn release(&mut self, value: CoreValue) {
                 self.parts().0.release(value);
             }

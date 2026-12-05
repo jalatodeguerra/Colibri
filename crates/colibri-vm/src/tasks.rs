@@ -130,8 +130,8 @@ impl Machine {
             }
             // The `Vm` was asked to stop (a pool shutting down, a host's watchdog): a join that
             // waits for a task that cannot end is not left waiting.
-            if self.core.cancelled() {
-                return Err(self.budget_exhausted(fiber, span));
+            if self.core.cancel_due(fiber.cancel_shielded()) {
+                return Err(self.cancel_unwind(fiber, span));
             }
             // Nobody has started it, and a worker is the one waiting: run it here. Only the main
             // fiber of an isolate with no coroutines does: the inline task would set the
@@ -160,8 +160,9 @@ impl Machine {
                         .polls_while_waiting()
                         .then(|| self.core.sched.clock_now() + crate::chan::DRIVE_POLL);
                     let _waiting = self.waiting_scope();
+                    let shielded = fiber.cancel_shielded();
                     let driven = self.drive_main(fiber, span, "join", deadline, &mut |it| {
-                        it.core.task_poll(op) == TaskPoll::Finished || it.core.cancelled()
+                        it.core.task_poll(op) == TaskPoll::Finished || it.core.cancel_due(shielded)
                     });
                     self.settle_refusal(fiber, span, driven)?;
                 } else {
@@ -181,7 +182,9 @@ impl Machine {
     /// Blocks the thread until the task `op` has finished: the one place a wait cannot let other
     /// code run (a `Drop` hook, a host callback, native code that calls user code).
     fn block_on_task(&mut self, fiber: &mut VmFiber, op: u64, span: Span) -> Result<(), Ctl> {
-        while self.core.task_poll(op) == TaskPoll::Running && !self.core.cancelled() {
+        while self.core.task_poll(op) == TaskPoll::Running
+            && !self.core.cancel_due(fiber.cancel_shielded())
+        {
             self.make_room(fiber, span)?;
             let _waiting = self.waiting_scope();
             self.core.sched.ext().wait(Duration::from_millis(50));

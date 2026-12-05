@@ -1,0 +1,49 @@
+// caps: net, os
+// A chunked response from `httpd` read by line and by chunk, with `request_stream` sending a
+// body. The lines are the server's, not the chunks'.
+import http
+import httpd
+
+fn app(r: httpd.Request) -> Result[httpd.Response] {
+    let who = r.body().expect("body").to_str_lossy()
+    return ok(httpd.stream(200, "text/plain", fn(w: httpd.BodyWriter) -> Result[()] {
+        w.write_str("hello ")?
+        w.write_str("{who}\nsecond")?
+        w.write_str(" line\n")?
+        w.write_str("last, no newline")?
+        return ok(())
+    }))
+}
+
+fn main() -> Result[()] {
+    let server = httpd.listen("127.0.0.1:0")?
+    let handler = app
+    let serving = go server.serve(handler)
+    let url = "http://{server.addr()}/"
+    let r = http.request_stream("POST", url, {"content-type": "text/plain"}, "world")?
+    print(r.status)
+    print(r.headers["transfer-encoding"])
+    while true {
+        let line = r.body.read_line()? or { break }
+        print("[{line}]")
+    }
+    // The same by chunk: whatever the bytes add up to.
+    let again = http.get_stream(url)?
+    let mut total = 0
+    while true {
+        let piece = again.body.read(8)?
+        if piece.len() == 0 { break }
+        total += piece.len()
+    }
+    print(total)
+    server.stop(1.0)
+    serving.join()?
+    return ok(())
+}
+
+// expect: 200
+// expect: chunked
+// expect: [hello world]
+// expect: [second line]
+// expect: [last, no newline]
+// expect: 35

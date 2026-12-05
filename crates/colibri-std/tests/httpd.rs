@@ -2092,7 +2092,7 @@ fn a_host_that_grants_no_net_gets_a_compile_error_that_names_the_capability_and_
 fn a_host_that_grants_no_os_gets_a_compile_error_for_the_clock_of_the_date_header() {
     let text = load_error_with(&[colibri::Cap::Net]);
     assert!(
-        text.contains("`time.unix` needs the `os` capability"),
+        text.contains("`time.unix` needs the `clock` capability"),
         "{text}"
     );
     assert!(!text.contains("`net.listen`"), "{text}");

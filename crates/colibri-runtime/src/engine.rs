@@ -44,6 +44,10 @@ pub(crate) trait HostCx {
     /// How many host functions are running, one inside another, on this fiber.
     fn host_depth(&self) -> u32;
 
+    /// Whether this fiber runs the `defer`s of the host cancel's own unwinding, which that
+    /// cancel lets finish (`Core::cancel_due`).
+    fn cancel_shielded(&self) -> bool;
+
     /// Lets go of a value the host owns, so a `Drop` hook it was the last owner of can run.
     fn release(&mut self, value: CoreValue);
 

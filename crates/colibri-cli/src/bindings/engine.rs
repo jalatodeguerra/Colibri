@@ -1,6 +1,7 @@
 //! Where a project runner gets the engine crates from. Colibri is not on a registry, so the
-//! generated workspace names a source tree or a git commit for `colibri-lang` and patches
-//! `colibri-runtime` (which binding crates name as `"0.1"`) to the same place.
+//! generated workspace names a source tree or a git commit for `colibri-lang` and patches the
+//! engine crates (`colibri-runtime`, `colibri-std`, ...: the ones binding crates name as `"0.1"`)
+//! to the same place.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

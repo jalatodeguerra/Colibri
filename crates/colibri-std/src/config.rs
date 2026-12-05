@@ -20,6 +20,14 @@ pub trait Clock {
     fn unix_seconds(&mut self) -> f64;
     /// Blocks for `seconds` (not negative, finite).
     fn sleep(&mut self, seconds: f64);
+    /// Blocks for `seconds` like [`Clock::sleep`], but through `wake(timeout)`, which blocks for
+    /// at most `timeout` and says whether the wait must end now (the host cancelled the run:
+    /// `time.sleep` passes [`colibri_runtime::CancelHandle::wait`]). The default is for clocks
+    /// that do not block (a fake one just moves forward): it is `sleep`.
+    fn sleep_or_wake(&mut self, seconds: f64, wake: &mut dyn FnMut(std::time::Duration) -> bool) {
+        let _ = wake;
+        self.sleep(seconds);
+    }
 }
 
 /// The machine's clocks. This is the default.
@@ -66,11 +74,29 @@ impl Clock for SystemClock {
     }
 
     fn sleep(&mut self, seconds: f64) {
-        // `from_secs_f64` panics on a value too large to represent.
-        let wait =
-            Duration::try_from_secs_f64(seconds).unwrap_or(Duration::from_secs(u64::MAX / 4));
-        std::thread::sleep(wait);
+        std::thread::sleep(sleep_duration(seconds));
     }
+
+    fn sleep_or_wake(&mut self, seconds: f64, wake: &mut dyn FnMut(Duration) -> bool) {
+        let wait = sleep_duration(seconds);
+        let Some(deadline) = Instant::now().checked_add(wait) else {
+            wake(wait);
+            return;
+        };
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || wake(left) {
+                return;
+            }
+        }
+    }
+}
+
+/// `seconds` (not negative, finite) as a `Duration`; one too large to represent is a very long
+/// time (`from_secs_f64` would panic).
+#[cfg(not(target_family = "wasm"))]
+fn sleep_duration(seconds: f64) -> Duration {
+    Duration::try_from_secs_f64(seconds).unwrap_or(Duration::from_secs(u64::MAX / 4))
 }
 
 #[cfg(target_family = "wasm")]

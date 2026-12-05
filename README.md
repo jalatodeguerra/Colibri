@@ -589,7 +589,7 @@ fn main() -> Result[()] {
   is tested as a function.
 
 What is not built: TLS (https), HTTP/2, `Upgrade` and WebSockets, and compression. `httpd` needs
-the `net` and `os` capabilities (the clock of the `Date` header), which `colibri run` grants.
+the `net` and `clock` capabilities (the clock of the `Date` header; `os` implies `clock`), which `colibri run` grants.
 [`examples/scripts/notes`](examples/scripts/notes/notes.colibri) is a small JSON API with a
 router, a body, `fail`, a streamed export and a graceful stop.
 

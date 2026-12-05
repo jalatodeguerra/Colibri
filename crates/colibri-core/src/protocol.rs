@@ -170,6 +170,25 @@ pub trait Protocol: Engine {
         Err(self.budget_exhausted(fiber, span))
     }
 
+    /// The unwinding of code that must stop (`Core::cancel_due`): the host's
+    /// cancellation is a panic of its own ([`crate::cancel::CANCELLED_MESSAGE`]) that the program
+    /// cannot catch and that leaves the budget alone, so the `defer`s run as after any panic; a
+    /// pool's stop (or `Vm::stop_handle`) is an exhausted budget, as it always was.
+    #[cold]
+    #[inline(never)]
+    fn cancel_unwind(&mut self, fiber: &mut Self::Fiber, span: Span) -> Ctl {
+        if self.core().cancelled_flag() || !self.core().host_cancel_requested() {
+            return self.budget_exhausted(fiber, span);
+        }
+        match self.panic(fiber, span, crate::cancel::CANCELLED_MESSAGE) {
+            Ctl::Panic(mut info) => {
+                info.budget = true;
+                Ctl::Panic(info)
+            }
+            other => other,
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn budget_exhausted(&mut self, fiber: &mut Self::Fiber, span: Span) -> Ctl {

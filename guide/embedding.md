@@ -18,6 +18,7 @@ program built the way this page describes.
 - [Errors and panics](#errors-and-panics)
 - [Capabilities](#capabilities)
 - [Budgets and the memory limit](#budgets-and-the-memory-limit)
+- [Cancelling a run](#cancelling-a-run)
 - [Coroutines and `tick`](#coroutines-and-tick)
 - [The standard library](#the-standard-library)
 - [Thread tasks in an embedded program](#thread-tasks-in-an-embedded-program)
@@ -321,6 +322,7 @@ Every entry returns `Result<_, colibri::Error>`. The variants that matter in pra
 | `MainReturnedErr { message }` | `main` returned `err(..)` |
 | `FnNotFound`, `SignatureMismatch` | `get_fn` found no such function, or the Rust types do not match |
 | `BudgetExhausted { .. }`, `MemoryLimit { .. }` | the limits below |
+| `Cancelled { .. }` | the host cancelled the run with a `CancelHandle` ([below](#cancelling-a-run)) |
 
 A panic leaves the `Vm` usable: the next call works. The script's state (module-level `let mut`s,
 host objects) is whatever it was when the panic happened, so a host that cares can reload.
@@ -363,7 +365,11 @@ Warnings (an unused `mut`, say) do not stop a load: `vm.warnings()` lists them, 
 
 A script can only reach what the host allows. Anything that touches the world outside the
 program is tagged with a capability: `Cap::Fs` for the file system, `Cap::Os` for processes, the
-environment and the wall clock, `Cap::Net` for the network and `Cap::Ffi` for `extern` blocks. A
+environment and sleeping, `Cap::Clock` for reading the wall clock (`time.unix`, `datetime.now`),
+`Cap::Net` for the network and `Cap::Ffi` for `extern` blocks. Granting `Cap::Os` grants
+`Cap::Clock` too, so a host that allowed `Os` still reads the clock; a sandbox that wants the
+time and nothing else grants `Clock` alone. (`time.now` and `time.monotonic`, which count from
+the start of the program, need no capability.) A
 `Vm` starts with none, and a script that uses the standard library's `fs`, `process`, `http` or
 `net` then fails to **check**, at the call, with a message that names the capability, so the failure
 is at load time and not halfway through a run. `VmBuilder::allow(cap)` grants one,
@@ -487,6 +493,91 @@ waiting on threads at once, shared by the main `Vm` and its task workers: defaul
 fails at once with a panic that names the limit, see [tasks](tasks.md#the-limit-on-background-operations)),
 and `feature("name")` and `release()`, which decide `@when` conditions as `--feature` and
 `--release` do.
+
+## Cancelling a run
+
+A block the user cancels, or one that runs too long, is stopped from another thread with a
+`CancelHandle`. `vm.cancel_handle()` gives it (take it before the run; it is `Send`, `Sync` and
+`Clone`, and the same handle comes back every time), and `handle.cancel()` ends what the `Vm` is
+doing with `Error::Cancelled`. That is not `BudgetExhausted`, which stays for a program that really
+used up its budget, so the host does not have to remember separately that it cancelled.
+
+```rust
+use colibri_runtime as colibri;
+use std::time::Duration;
+
+fn main() {
+    let mut vm = colibri::Vm::builder().build();
+    vm.load_source("main.colibri", "fn main() {\n    wait(30)\n}\n").unwrap();
+    let handle = vm.cancel_handle();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        // `cancel` says whether a run was in progress; it is false until `run_main` starts.
+        // The loop only waits for that start, and gives up after a second: a watchdog that
+        // kept trying would cancel whatever run came next.
+        for _ in 0..100 {
+            if handle.cancel() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    // Ends after about 100 ms, not after 30 seconds.
+    assert!(matches!(vm.run_main(), Err(colibri::Error::Cancelled { .. })));
+}
+```
+
+What it does depends on what the `Vm` is doing:
+
+- **Running code** (a loop in `main`, a callback, a coroutine inside a `tick`) stops at the next
+  safepoint, every few thousand steps, and unwinds like a panic that the script cannot catch. The
+  entry that was running (`run_main`, `call`, `tick`, `load_source`) returns
+  `Err(Error::Cancelled { location, stack, .. })`, with the place where the script stopped.
+- **Waiting** ends at once, without waiting for its time: `wait(seconds)` on the main fiber or in
+  a coroutine, a `join`, a channel receive or send, a `select`, a `Mutex` lock, a host call that
+  waits for a background operation (`Ctx::run_async`; the operation is given up as a cancelled
+  waiter's is), and the sleep of the event loop. `time.sleep` of the standard library ends at once
+  too.
+- **A host function that blocks** its own thread is not interrupted, but the run ends as soon as
+  it returns, whatever it returned. A host function that waits should wait on
+  `cx.cancel_handle()` (`handle.wait(timeout)` blocks until the run is cancelled or the time
+  passes, and says which) instead of sleeping, as `time.sleep` does.
+- **A callback** (a host function calling back into the script) that is cancelled returns
+  `Err(Error::Cancelled)` to the host function, and the whole run ends, not only the callback:
+  the script that called the host function stops as it returns, even if it swallowed the error.
+- **The event loop.** `run_event_loop` (and `run_event_loop_polling`) returns
+  `Err(Error::Cancelled)` as soon as the cancel arrives, also when every coroutine is asleep in a
+  `wait(30)` (`location` is `None` then: nothing was running).
+
+The script's `defer` statements and `Drop` hooks run as the cancel unwinds it, and they run to
+their end: a `defer` that waits (also in `time.sleep`), or that works for a while, is not cut short
+by the cancel that started the unwind. A second `handle.cancel()` of the same run stops them too,
+at their next safepoint, wait or host return, so a watchdog that cancels again after a grace of
+its own ends even a `defer` that never ends. Only the cancel's own unwinding is shielded: the
+`defer`s of a panic that was already unwinding, or of coroutines that `vm.cancel_coroutines()`
+ends, stop at the first cancel.
+
+A cancel is for the run in progress: the outermost entry from the host, or a `run_event_loop` with
+its ticks. `handle.cancel()` returns whether there was one. A cancel made while nothing runs, or
+one that loses the race with the end of the run, does nothing; it never ends a later run, so a
+host can cancel "whatever is running" without cleaning up after it. `true` from `cancel()` means
+a run was in progress, not that it will return `Cancelled`: a run that ends before its next
+safepoint, wait or host return ends as it would have. The `Vm` stays usable: the
+next `run_main`, `call` or `run_event_loop` starts clean. `handle.is_running()` and
+`handle.is_cancelled()` say whether a run is in progress and whether it was cancelled.
+
+What a cancelled run leaves behind:
+
+- **Coroutines** that it started and that were waiting stay alive, as after a panic: a later
+  `tick` or `run_event_loop` resumes them. `vm.cancel_coroutines()` (or `vm.shutdown()`) ends
+  them, running their `defer`s. The coroutine that was running when the cancel came is unwound
+  with the run.
+- **Thread tasks** (`task.run`) are not stopped: a `join` on one is cancelled, but the task runs
+  on its worker thread until it ends, or until `vm.shutdown()` (or dropping the `Vm`) stops the
+  pool.
+
+`Vm::stop_handle()`, which older embedders use (`#[doc(hidden)]`), still works as it did, side by
+side with a `CancelHandle`: it reports `BudgetExhausted` and does not wake waits.
 
 ## Coroutines and `tick`
 

@@ -98,6 +98,21 @@ impl<'a> Ctx<'a> {
         self.eng.core_mut().remove_state::<T>()
     }
 
+    /// The `Vm`'s [`crate::CancelHandle`], if the host took one ([`crate::Vm::cancel_handle`]):
+    /// a host function that blocks waits on [`crate::CancelHandle::wait`] instead of sleeping,
+    /// so that a cancel ends the wait (and the run, when the function returns). `None` in a
+    /// thread task's `Vm` and when the host took no handle.
+    ///
+    /// The handle is for the call in progress: called from a `defer` that the cancel's own
+    /// unwinding runs, its `wait` does not end for that cancel (the `defer` runs to its end,
+    /// as a `wait(seconds)` there does), only for a second one.
+    pub fn cancel_handle(&mut self) -> Option<crate::CancelHandle> {
+        let shielded = self.eng.cancel_shielded();
+        let core = self.eng.core_mut();
+        let state = std::sync::Arc::clone(core.host_cancel()?);
+        Some(crate::CancelHandle::new(state, core.sched.ext().waker()).shielded(shielded))
+    }
+
     /// How many host functions are running, one inside another (at least 1 inside a host
     /// function).
     pub fn host_depth(&self) -> u32 {
@@ -535,6 +550,14 @@ pub(crate) fn panic_error(core: &colibri_core::Core, info: PanicInfo) -> Error {
         })
         .collect();
     if info.budget {
+        // The host's cancellation unwinds as a panic of its own that the program cannot catch.
+        if info.memory.is_none() && info.message == colibri_core::cancel::CANCELLED_MESSAGE {
+            return Error::Cancelled {
+                location,
+                stack,
+                notes: info.notes,
+            };
+        }
         if let Some(limit) = info.memory {
             return Error::MemoryLimit {
                 limit,

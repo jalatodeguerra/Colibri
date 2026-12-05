@@ -327,6 +327,23 @@ impl Drop for Pool {
     }
 }
 
+/// The id a [`Waker`] posts: no operation has it, so it completes nothing and only ends a wait.
+const WAKE_ID: u64 = u64::MAX;
+
+/// Ends a wait for background operations from any thread ([`Externals::wait`] returns at once),
+/// whether or not anything completed: what a host's cancellation uses to cut a sleep short.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct Waker(mpsc::Sender<u64>);
+
+impl Waker {
+    /// Wakes the waiter. One wake that nobody waits for is kept, and ends the next wait early;
+    /// a waiter checks what it waited for and goes back to waiting.
+    pub fn wake(&self) {
+        let _ = self.0.send(WAKE_ID);
+    }
+}
+
 /// Background operations: pool threads that post their id here when they finish.
 #[doc(hidden)]
 pub struct Externals {
@@ -397,6 +414,11 @@ impl Externals {
     /// Whether `op` was marked with [`Externals::mark_background`].
     pub fn is_background(&self, op: u64) -> bool {
         self.background.contains(&op)
+    }
+
+    /// A handle that ends [`Externals::wait`] early from another thread.
+    pub fn waker(&self) -> Waker {
+        Waker(self.tx.clone())
     }
 
     fn note(&mut self, id: u64) {

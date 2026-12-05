@@ -42,8 +42,8 @@ fn is_web() -> bool {
 }
 
 /// What a program for this platform may use. The tool trusts what it checks (EMBEDDING §5), so
-/// everything is granted; a page has no files, network or foreign functions to grant, and its
-/// clocks need `os`.
+/// everything is granted; a page has no files, network or foreign functions to grant, so it gets
+/// `os` (which implies `clock`, for its clocks).
 fn granted() -> colibri::CapSet {
     if is_web() {
         std::iter::once(colibri::Cap::Os).collect()

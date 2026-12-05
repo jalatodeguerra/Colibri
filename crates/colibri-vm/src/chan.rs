@@ -481,16 +481,17 @@ impl Machine {
                 .then(|| self.core.sched.clock_now() + DRIVE_POLL);
             let driven = {
                 let _waiting = self.waiting_scope();
+                let shielded = fiber.cancel_shielded();
                 self.drive_main(fiber, span, what, deadline, &mut |it| {
-                    chan.has_done(id) || it.core.cancelled()
+                    chan.has_done(id) || it.core.cancel_due(shielded)
                 })
             };
             self.settle_refusal(fiber, span, driven)?;
             if chan.has_done(id) {
                 return Ok(());
             }
-            if self.core.cancelled() {
-                return Err(self.budget_exhausted(fiber, span));
+            if self.core.cancel_due(fiber.cancel_shielded()) {
+                return Err(self.cancel_unwind(fiber, span));
             }
         }
     }
@@ -509,8 +510,8 @@ impl Machine {
             if chan.has_done(ticket.id) {
                 return Ok(());
             }
-            if self.core.cancelled() {
-                return Err(self.budget_exhausted(fiber, span));
+            if self.core.cancel_due(fiber.cancel_shielded()) {
+                return Err(self.cancel_unwind(fiber, span));
             }
             if cfg!(target_family = "wasm") {
                 // The page's only thread: nothing could ever wake it.
@@ -771,16 +772,17 @@ impl Machine {
             let driven = {
                 let _waiting = self.waiting_scope();
                 let cell = Arc::clone(cell);
+                let shielded = fiber.cancel_shielded();
                 self.drive_main(fiber, span, "task.select", until, &mut |it| {
-                    cell.winner().is_some() || it.core.cancelled()
+                    cell.winner().is_some() || it.core.cancel_due(shielded)
                 })
             };
             self.settle_refusal(fiber, span, driven)?;
             if cell.winner().is_some() {
                 return Ok(());
             }
-            if self.core.cancelled() {
-                return Err(self.budget_exhausted(fiber, span));
+            if self.core.cancel_due(fiber.cancel_shielded()) {
+                return Err(self.cancel_unwind(fiber, span));
             }
             if deadline.is_some_and(|d| self.core.sched.clock_now() >= d) {
                 return Ok(());
@@ -800,8 +802,8 @@ impl Machine {
             if cell.winner().is_some() {
                 return Ok(());
             }
-            if self.core.cancelled() {
-                return Err(self.budget_exhausted(fiber, span));
+            if self.core.cancel_due(fiber.cancel_shielded()) {
+                return Err(self.cancel_unwind(fiber, span));
             }
             let mut step = BLOCK_POLL;
             if let Some(d) = deadline {

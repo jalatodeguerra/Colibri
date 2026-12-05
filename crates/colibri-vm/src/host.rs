@@ -290,7 +290,22 @@ impl Machine {
         result: Result<Value, HostFault>,
     ) -> Eval {
         fiber.state.host_depth -= 1;
+        // The host cancelled the run while the function ran (it blocked, or a callback it made
+        // was cancelled and it went on, failed or panicked): the cancel takes effect as it
+        // returns, whatever it returned, not thousands of steps later. Only the host's cancel:
+        // a pool that stops lets the task in progress go on to its next safepoint, as before.
+        // The memory limit and a coroutine's cancellation keep their own unwinding.
+        let host_cancel_due = self.core.host_cancel_due(fiber.cancel_shielded());
         let outcome = match result {
+            Ok(v) if host_cancel_due => {
+                self.release(v);
+                Err(self.cancel_unwind(fiber, span))
+            }
+            Err(HostFault::Panic(_) | HostFault::Message(_) | HostFault::Failure(_))
+                if host_cancel_due =>
+            {
+                Err(self.cancel_unwind(fiber, span))
+            }
             Ok(v) => match self
                 .core
                 .host_result_mismatch(id.0 as usize, body, type_args, &v)

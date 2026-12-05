@@ -107,14 +107,53 @@ impl Core {
         self.cancel = flag;
     }
 
+    /// Gives this engine the host's cancellation (`Vm::cancel_handle`): an outermost entry is a
+    /// run of it, and a cancel requested while it is in progress ends it at the next safepoint
+    /// of the kind `Cancel`, wait or host call (see [`Core::cancel_due`]).
+    pub fn set_host_cancel(&mut self, cancel: Option<std::sync::Arc<crate::cancel::HostCancel>>) {
+        self.host_cancel = cancel;
+    }
+
+    /// The host's cancellation, if it asked for one.
+    pub fn host_cancel(&self) -> Option<&std::sync::Arc<crate::cancel::HostCancel>> {
+        self.host_cancel.as_ref()
+    }
+
+    /// Whether the host cancelled the run in progress.
+    pub fn host_cancel_requested(&self) -> bool {
+        self.host_cancel.as_ref().is_some_and(|c| c.requested())
+    }
+
+    /// Whether the host's cancel is due for code that is `shielded` or not: see
+    /// [`HostCancel::due`](crate::cancel::HostCancel::due).
+    pub fn host_cancel_due(&self, shielded: bool) -> bool {
+        self.host_cancel.as_ref().is_some_and(|c| c.due(shielded))
+    }
+
+    /// Whether code must stop now: the flag of a pool (or `Vm::stop_handle`) is set, or the host
+    /// cancelled the run and the code is not shielded from it. `shielded` is whether the fiber
+    /// runs the `defer`s and drops of the cancel's own unwinding: those run to their end (as
+    /// after a panic), so a `defer` that waits or works a while still does its job, unless the
+    /// host cancels a second time. An unwinding for any other reason (a panic, a coroutine's
+    /// cancellation) is not shielded.
+    pub fn cancel_due(&self, shielded: bool) -> bool {
+        self.cancelled_flag() || self.host_cancel_due(shielded)
+    }
+
     /// Whether a flag was given to [`Core::set_cancel_flag`]: this engine is a worker of a pool,
     /// which stops it when the pool ends.
     pub fn has_cancel_flag(&self) -> bool {
         self.cancel.is_some()
     }
 
-    /// Whether the flag given to [`Core::set_cancel_flag`] is set.
+    /// Whether the flag given to [`Core::set_cancel_flag`] is set, or the host cancelled the
+    /// run in progress (whether or not the code is cleaning up: see [`Core::cancel_due`]).
     pub fn cancelled(&self) -> bool {
+        self.cancelled_flag() || self.host_cancel_requested()
+    }
+
+    /// Whether the flag given to [`Core::set_cancel_flag`] is set.
+    pub fn cancelled_flag(&self) -> bool {
         self.cancel
             .as_ref()
             .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))

@@ -8,7 +8,7 @@ Dates, times and their formatting.
 import datetime
 ```
 
-Some functions of this module need the `os` capability, and each of them says so.
+Some functions of this module need the `clock` capability, and each of them says so.
 
 Back to the [standard library index](README.md).
 
@@ -100,7 +100,7 @@ fn now() -> DateTime
 
 The current time in UTC.
 
-Needs the `os` capability.
+Needs the `clock` capability.
 
 ### `now_local`
 
@@ -110,7 +110,7 @@ fn now_local() -> DateTime
 
 The current time with the offset of the local time zone.
 
-Needs the `os` capability.
+Needs the `clock` capability.
 
 ### `new`
 
