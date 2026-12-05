@@ -643,7 +643,7 @@ const JSON: Table = &[
     ),
     (
         "encode",
-        "Writes any value as compact JSON text. A struct is an object with its field names (`@rename` changes one, `@skip` leaves one out), a `Map[str, V]` is an object, a list is an array, and an `enum` variant without data is its name as a string.",
+        "Writes any value as compact JSON text. A struct is an object with its field names (`@rename` changes one, `@skip` leaves one out, `@skip_none` leaves an optional one out while it is `none`), a `Map[str, V]` is an object, a list is an array, and an `enum` variant without data is its name as a string.",
     ),
     ("pretty", "Like `encode`, indented over several lines."),
     ("parse", "Reads JSON text into a `Value` without a type."),

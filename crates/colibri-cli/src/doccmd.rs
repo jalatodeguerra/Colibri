@@ -423,7 +423,7 @@ greeting
 {"type":"greeting","text":"hi"}
 ```
 
-`@skip` leaves a field out of the JSON altogether.
+`@skip` leaves a field out of the JSON altogether. `@skip_none` is for an optional field: while it is `none` the key is absent (without the attribute an optional field is written as `null`), and when it has a value the field is written as usual. Decoding reads an absent key as `none` either way. `@skip_none` goes with `@rename` in either order: `@skip_none @rename("type") kind: str?`.
 "#,
 )];
 

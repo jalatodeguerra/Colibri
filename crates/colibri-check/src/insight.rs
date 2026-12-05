@@ -418,6 +418,7 @@ impl Checker<'_> {
                 default: None,
                 rename: None,
                 skip: false,
+                skip_none: false,
             }),
             _ => None,
         }

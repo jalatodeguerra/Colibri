@@ -289,6 +289,9 @@ pub struct FieldDef {
     pub rename: Option<String>,
     /// `@skip`: serializers neither write the field nor read it (it takes its default).
     pub skip: bool,
+    /// `@skip_none`: serializers leave the field out when it is `none` (the key is absent), and
+    /// read an absent key as `none`, as they always did for an optional field.
+    pub skip_none: bool,
 }
 
 impl FieldDef {

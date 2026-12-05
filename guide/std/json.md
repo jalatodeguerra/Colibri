@@ -34,7 +34,7 @@ greeting
 {"type":"greeting","text":"hi"}
 ```
 
-`@skip` leaves a field out of the JSON altogether.
+`@skip` leaves a field out of the JSON altogether. `@skip_none` is for an optional field: while it is `none` the key is absent (without the attribute an optional field is written as `null`), and when it has a value the field is written as usual. Decoding reads an absent key as `none` either way. `@skip_none` goes with `@rename` in either order: `@skip_none @rename("type") kind: str?`.
 
 ## Types
 
@@ -238,7 +238,7 @@ The entries of a map, or `none` for another kind.
 fn encode[T](value: T) -> Result[str]
 ```
 
-Writes any value as compact JSON text. A struct is an object with its field names (`@rename` changes one, `@skip` leaves one out), a `Map[str, V]` is an object, a list is an array, and an `enum` variant without data is its name as a string.
+Writes any value as compact JSON text. A struct is an object with its field names (`@rename` changes one, `@skip` leaves one out, `@skip_none` leaves an optional one out while it is `none`), a `Map[str, V]` is an object, a list is an array, and an `enum` variant without data is its name as a string.
 
 ### `pretty`
 

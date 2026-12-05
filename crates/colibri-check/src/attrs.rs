@@ -30,7 +30,7 @@ impl Checker<'_> {
             AttrSite::Member => (" on a method", "`@deprecated(\"msg\")`"),
             AttrSite::Field => (
                 " on a field",
-                "`@rename(\"key\")`, `@skip` and `@deprecated(\"msg\")`",
+                "`@rename(\"key\")`, `@skip`, `@skip_none` and `@deprecated(\"msg\")`",
             ),
             AttrSite::ExternFn => (" on an extern function", "`@deprecated(\"msg\")`"),
         };

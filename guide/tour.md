@@ -1672,7 +1672,7 @@ Things to know:
 ## Bytes and JSON
 
 `Bytes` is an immutable byte string that needs no import, and `BytesBuilder` builds one. `json`
-encodes any value and decodes into a type, with `@rename` and `@skip` attributes for the shape of
+encodes any value and decodes into a type, with `@rename`, `@skip` and `@skip_none` attributes for the shape of
 the document; `json.Value` is for a document of unknown shape.
 
 ```colibri

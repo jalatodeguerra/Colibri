@@ -588,6 +588,7 @@ mod tests {
             default: None,
             rename: None,
             skip: false,
+            skip_none: false,
         }
     }
 

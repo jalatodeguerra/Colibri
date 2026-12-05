@@ -615,7 +615,7 @@ impl<'a> Checker<'a> {
             let (ty, weak) = self.with_depr_ctx(&[DeprKey::Type(id), key], |ck| {
                 ck.resolve_field_type(&f.ty, is_class)
             });
-            let (rename, skip) = self.field_attrs(f, &ty, key);
+            let (rename, skip, skip_none) = self.field_attrs(f, &ty, key);
             fields.push(FieldDef {
                 name: f.name.name.clone(),
                 ty,
@@ -624,6 +624,7 @@ impl<'a> Checker<'a> {
                 default: None,
                 rename,
                 skip,
+                skip_none,
             });
             defaults.push(f.default.as_ref());
             field_public.push(f.public || host);
@@ -638,12 +639,18 @@ impl<'a> Checker<'a> {
         self.type_extra[id.0 as usize].field_public = field_public;
     }
 
-    /// Reads `@rename("key")` and `@skip` on a field (DESIGN §7.5); anything else is not
+    /// Reads `@rename("key")`, `@skip` and `@skip_none` on a field (DESIGN §7.5); anything else is not
     /// supported on a field. A skipped field must be buildable without the JSON: it needs a
     /// default value or an optional type (it is `none`).
-    fn field_attrs(&mut self, f: &'a ast::Field, ty: &Ty, key: DeprKey) -> (Option<String>, bool) {
+    fn field_attrs(
+        &mut self,
+        f: &'a ast::Field,
+        ty: &Ty,
+        key: DeprKey,
+    ) -> (Option<String>, bool, bool) {
         let mut rename: Option<String> = None;
         let mut skip = false;
+        let mut skip_none = false;
         for attr in &f.attrs {
             match attr.name.name.as_str() {
                 "rename" => match attr.args.as_slice() {
@@ -671,6 +678,15 @@ impl<'a> Checker<'a> {
                     }
                     skip = true;
                 }
+                "skip_none" => {
+                    if !attr.args.is_empty() {
+                        self.report(Diagnostic::error(
+                            "`@skip_none` takes no arguments",
+                            attr.span,
+                        ));
+                    }
+                    skip_none = true;
+                }
                 "deprecated" => {}
                 _ => self.unknown_attribute(attr, AttrSite::Field),
             }
@@ -697,7 +713,25 @@ impl<'a> Checker<'a> {
                 f.name.span,
             ));
         }
-        (rename, skip)
+        if skip_none && !skip && !matches!(ty, Ty::Option(_)) {
+            self.report(
+                Diagnostic::error(
+                    format!(
+                        "the `@skip_none` field `{}` is not optional, so it is never `none`",
+                        f.name.name
+                    ),
+                    f.name.span,
+                )
+                .with_hint(format!("make the type optional: `{}: T?`", f.name.name)),
+            );
+        }
+        if skip_none && skip {
+            self.report(Diagnostic::error(
+                "a `@skip` field is never written, so `@skip_none` does nothing on it",
+                f.name.span,
+            ));
+        }
+        (rename, skip, skip_none)
     }
 
     /// Two fields that serialize under the same key would overwrite each other.
@@ -749,6 +783,7 @@ impl<'a> Checker<'a> {
                             default: None,
                             rename: None,
                             skip: false,
+                            skip_none: false,
                         })
                         .collect();
                     (fields, false)
@@ -772,6 +807,7 @@ impl<'a> Checker<'a> {
                             default: None,
                             rename: None,
                             skip: false,
+                            skip_none: false,
                         });
                     }
                     (fields, true)
