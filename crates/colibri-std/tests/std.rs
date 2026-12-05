@@ -1381,7 +1381,7 @@ fn every_failing_module_declares_its_error_enum_and_keeps_the_erased_signatures(
         ),
         (
             "http",
-            "enum Error { Timeout, Connect, Dns, Tls, InvalidUrl, TooLarge, Other }",
+            "enum Error { Timeout, Connect, Dns, Tls, InvalidUrl, TooLarge, Closed, LineTooLong, InvalidData, UnexpectedEnd, Other }",
         ),
         (
             "process",

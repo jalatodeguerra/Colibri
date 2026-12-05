@@ -28,6 +28,16 @@
 //!   instead of leaving without the proxy.
 //! * Timeouts: 30 seconds for a whole request by default; `http.set_timeout(seconds)` changes
 //!   it for the rest of the program (`0` means no timeout).
+//! * `http.get_stream(url)` and `http.request_stream(method, url, headers, body)` return as soon as
+//!   the status line and the headers are in, with a `StreamResponse`: `status`, `headers`, and
+//!   `body`, a `Body` to read while the rest arrives (`read_line`, `read_chunk`, `read_exact`,
+//!   `read_until`, `close`). It is for Server-Sent Events and other bodies that do not end soon.
+//!   The timeout of the module covers connecting and the head only, never the body, which may go
+//!   on for as long as the server likes (a read that waits is ended by `close` or by cancelling
+//!   its coroutine). Chunked bodies are decoded, so a read sees the data and not the framing.
+//!   The body is read by a thread of its own into a buffer that holds at most 256 KiB (the
+//!   server is slowed down by the operating system while nobody reads), and the coroutine that
+//!   reads suspends until data is there, as for `net` and `process` pipes (see `feed`).
 //!
 //! A call runs the request on a background thread (`Ctx::run_async`, ARCHITECTURE §22). Inside
 //! a coroutine only that coroutine waits: the others keep running and several requests
@@ -37,12 +47,16 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use colibri_runtime::{Bytes, Cap, Ctx, Error, TypedError, Vm};
+use colibri_runtime::{
+    Bytes, Cap, Ctx, Cx, Error, HostType, IntoColibri, TypeBuilder, TypeDesc, TypeRegistry,
+    TypedError, Value, Vm,
+};
 
 use crate::errors::error_kind;
+use crate::feed::{self, Fail, Feed};
 use crate::needs;
 use crate::values::value_struct;
 
@@ -57,6 +71,16 @@ error_kind!(
         Tls,
         InvalidUrl,
         TooLarge,
+        /// A `Body` used after `close()` (or after the response was dropped and its body with it).
+        Closed,
+        /// `read_line` found no end of line in the first mebibyte (`set_line_limit` changes
+        /// that), or `read_until` found no delimiter within its limit.
+        LineTooLong,
+        /// `read_line` got a line that is not UTF-8 text (the line is gone from the stream;
+        /// read binary data with `read_chunk`).
+        InvalidData,
+        /// `read_exact` met the end of the body before it had `n` bytes.
+        UnexpectedEnd,
         Other,
     }
 );
@@ -303,6 +327,100 @@ fn agents() -> &'static Agents {
     AGENTS.get_or_init(|| Agents::new(ureq::Proxy::try_from_env()))
 }
 
+/// The headers of a response as the script sees them: names lowercased, a header sent several
+/// times joined.
+fn header_map(response: &ureq::http::Response<ureq::Body>) -> BTreeMap<String, String> {
+    let mut out_headers: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in response.headers() {
+        let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+        let name = name.as_str().to_ascii_lowercase();
+        // Joining with a comma is how HTTP says "the same header several times", except for
+        // `Set-Cookie`, which is not a list: its values have commas of their own.
+        let separator = if name == "set-cookie" { "\n" } else { ", " };
+        out_headers
+            .entry(name)
+            .and_modify(|old| {
+                old.push_str(separator);
+                old.push_str(&value);
+            })
+            .or_insert(value);
+    }
+    out_headers
+}
+
+/// How much of a streamed body is kept unread before the thread that reads the connection
+/// waits for the script.
+const STREAM_BUFFER: usize = 256 << 10;
+
+/// A response whose head has arrived and whose body is still coming.
+struct Opened {
+    status: i64,
+    headers: BTreeMap<String, String>,
+    body: ureq::Body,
+}
+
+/// Sends the request and reads the head of the answer. The timeout covers resolving,
+/// connecting, sending and waiting for the head, and never the body.
+fn open_with(
+    agents: &Agents,
+    timeout: Option<Duration>,
+    method: &str,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    body: Option<Vec<u8>>,
+) -> Result<Opened, TypedError> {
+    let fail = |kind: Kind, e: &dyn std::fmt::Display| {
+        kind.error(format!("http: {method} {url} failed: {e}"))
+    };
+    let mut builder = ureq::http::Request::builder().method(method).uri(url);
+    for (name, value) in headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    let request = builder
+        .body(body.unwrap_or_default())
+        .map_err(|e| fail(classify_build(&e), &e))?;
+    let agent = agents.for_uri(request.uri());
+    let request = agent
+        .configure_request(request)
+        .timeout_global(None)
+        .timeout_resolve(timeout)
+        .timeout_connect(timeout)
+        .timeout_send_request(timeout)
+        .timeout_send_body(timeout)
+        .timeout_recv_response(timeout)
+        .timeout_recv_body(None)
+        .build();
+    let response = agent.run(request).map_err(|e| fail(classify(&e), &e))?;
+    Ok(Opened {
+        status: i64::from(response.status().as_u16()),
+        headers: header_map(&response),
+        body: response.into_body(),
+    })
+}
+
+/// Reads the body on a thread of its own, into `feed`, until it ends, fails, or nobody reads
+/// any more. Dropping the reader closes the connection.
+fn pump(body: ureq::Body, feed: &Feed) {
+    let mut reader = body.into_reader();
+    let mut chunk = vec![0u8; 16 << 10];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return feed.end(None),
+            Ok(n) => {
+                feed.push(&chunk[..n]);
+                if feed.is_detached() {
+                    return;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                let kind = classify_io(&e);
+                return feed.end(Some(format!("{e} ({kind:?})")));
+            }
+        }
+    }
+}
+
 fn perform(
     timeout: Option<Duration>,
     method: &str,
@@ -339,21 +457,7 @@ fn perform_with(
         .build();
     let mut response = agent.run(request).map_err(|e| fail(classify(&e), &e))?;
     let status = i64::from(response.status().as_u16());
-    let mut out_headers: BTreeMap<String, String> = BTreeMap::new();
-    for (name, value) in response.headers() {
-        let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
-        let name = name.as_str().to_ascii_lowercase();
-        // Joining with a comma is how HTTP says "the same header several times", except for
-        // `Set-Cookie`, which is not a list: its values have commas of their own.
-        let separator = if name == "set-cookie" { "\n" } else { ", " };
-        out_headers
-            .entry(name)
-            .and_modify(|old| {
-                old.push_str(separator);
-                old.push_str(&value);
-            })
-            .or_insert(value);
-    }
+    let out_headers = header_map(&response);
     let mut bytes = Vec::new();
     response
         .body_mut()
@@ -391,6 +495,203 @@ fn run(
     // into a Colibri value.
     cx.reserve_memory(raw.body.len().saturating_mul(2));
     Ok(raw)
+}
+
+/// The answer to `http.get_stream` and `http.request_stream`: the head, and the body to read.
+struct StreamResponse {
+    status: i64,
+    headers: BTreeMap<String, String>,
+    body: Body,
+}
+
+// By hand: the body is a host object, which only goes into a struct, never out of one.
+impl IntoColibri for StreamResponse {
+    fn ty(reg: &mut TypeRegistry) -> TypeDesc {
+        let fields = vec![
+            ("status", <i64 as IntoColibri>::ty(reg)),
+            (
+                "headers",
+                <BTreeMap<String, String> as IntoColibri>::ty(reg),
+            ),
+            ("body", <Body as IntoColibri>::ty(reg)),
+        ];
+        reg.define_struct("StreamResponse", fields)
+    }
+    fn into_colibri(self, cx: &mut Cx<'_>) -> Value {
+        let fields = vec![
+            self.status.into_colibri(cx),
+            self.headers.into_colibri(cx),
+            self.body.into_colibri(cx),
+        ];
+        cx.new_struct("StreamResponse", fields)
+    }
+}
+
+/// The body of a streamed response: `StreamResponse.body`.
+pub(crate) struct Body {
+    request: String,
+    feed: Arc<Feed>,
+}
+
+impl Drop for Body {
+    fn drop(&mut self) {
+        // The last reference is gone: nobody reads, so the connection is let go at the next
+        // data (the thread cannot be woken while it waits for the server).
+        self.feed.close();
+    }
+}
+
+impl Body {
+    fn error(&self, action: &str, fail: Fail) -> TypedError {
+        let what = format!("the body of {}", self.request);
+        match fail {
+            Fail::Closed => Kind::Closed.error(format!(
+                "cannot {action} {what}: it was closed (do not use a body after `close()`)"
+            )),
+            Fail::TooLong(limit) => Kind::LineTooLong.error(format!(
+                "cannot {action} {what}: no end within {limit} bytes (see `set_line_limit`)"
+            )),
+            Fail::NotText => Kind::InvalidData.error(format!(
+                "cannot {action} {what}: the line is not UTF-8 text (read binary data with `read_chunk`)"
+            )),
+            Fail::Short { want, have } => Kind::UnexpectedEnd.error(format!(
+                "cannot {action} {what}: wanted {want} bytes, the body ended after {have} (they stay readable with `read_chunk`)"
+            )),
+            Fail::Broken(why) => {
+                Kind::Connect.error(format!("cannot {action} {what}: it was cut short: {why}"))
+            }
+            Fail::Wait(why) => Kind::Other.error(format!("cannot {action} {what}: {why}")),
+        }
+    }
+
+    fn count(&self, n: i64) -> Result<usize, TypedError> {
+        usize::try_from(n).map_err(|_| {
+            Kind::Other.error(format!(
+                "cannot read from the body of {}: {n} is not a number of bytes",
+                self.request
+            ))
+        })
+    }
+}
+
+impl HostType for Body {
+    const NAME: &'static str = "Body";
+
+    fn describe(d: &mut TypeBuilder<Self>) {
+        d.show(|b| format!("<Body of {}>", b.request));
+        // The next line without its `\n` or `\r\n`, or `none` at the end of the body.
+        d.method("read_line", [], |cx: &mut Ctx, this: &Body| {
+            feed::read_line(cx, &this.feed, &|f| this.error("read from", f))
+        });
+        // Up to `max` bytes as soon as at least one is there, or `none` at the end of the body.
+        d.method(
+            "read_chunk",
+            ["max"],
+            |cx: &mut Ctx, this: &Body, max: i64| {
+                let max = this.count(max)?;
+                feed::read_some(cx, &this.feed, max, &|f| this.error("read from", f))
+                    .map(|o| o.map(Bytes))
+            },
+        );
+        // Exactly `n` bytes, or `UnexpectedEnd` when the body ends first.
+        d.method("read_exact", ["n"], |cx: &mut Ctx, this: &Body, n: i64| {
+            let n = this.count(n)?;
+            if n > feed::MAX_EXACT {
+                return Err(Kind::Other.error(format!(
+                    "cannot read from the body of {}: {n} bytes at once is too many (read in pieces of at most {})",
+                    this.request,
+                    feed::MAX_EXACT
+                )));
+            }
+            feed::read_exact(cx, &this.feed, n, &|f| this.error("read from", f)).map(Bytes)
+        });
+        // The bytes before the next `delim`, which is taken off the body with them; `none` at
+        // the end of the body with nothing pending.
+        d.method(
+            "read_until",
+            ["delim", "max"],
+            |cx: &mut Ctx, this: &Body, delim: Bytes, max: i64| {
+                if delim.0.is_empty() || delim.0.len() > feed::MAX_DELIM {
+                    return Err(Kind::Other.error(format!(
+                        "cannot read from the body of {}: the delimiter has {} bytes (use 1 to {})",
+                        this.request,
+                        delim.0.len(),
+                        feed::MAX_DELIM
+                    )));
+                }
+                let max = match usize::try_from(max) {
+                    Ok(m) if m <= feed::MAX_EXACT => m,
+                    _ => {
+                        return Err(Kind::Other.error(format!(
+                            "cannot read from the body of {}: {max} is not a limit for the bytes before the delimiter (use 0 to {})",
+                            this.request,
+                            feed::MAX_EXACT
+                        )));
+                    }
+                };
+                feed::read_until(cx, &this.feed, &delim.0, max, &|f| {
+                    this.error("read from", f)
+                })
+                .map(|o| o.map(Bytes))
+            },
+        );
+        // The most bytes `read_line` takes before its end of line.
+        d.method(
+            "set_line_limit",
+            ["bytes"],
+            |cx: &mut Ctx, this: &Body, bytes: i64| match usize::try_from(bytes) {
+                Ok(n) if (1..=feed::MAX_EXACT).contains(&n) => {
+                    this.feed
+                        .line_limit
+                        .store(n, std::sync::atomic::Ordering::SeqCst);
+                }
+                _ => cx.raise(format!(
+                    "http.Body.set_line_limit: {bytes} is not a line limit (use 1 to {} bytes)",
+                    feed::MAX_EXACT
+                )),
+            },
+        );
+        // Gives up the rest of the body: what is unread is dropped, reads that wait end with
+        // `Closed`, and the connection is let go. Never waits; closing twice is fine.
+        d.method("close", [], |this: &Body| this.feed.close());
+    }
+}
+
+/// Sends the request on a background thread and returns when the head is in; the body is then
+/// read by a thread of its own.
+fn run_stream(
+    cx: &mut Ctx,
+    method: &str,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    body: Option<Vec<u8>>,
+) -> Result<StreamResponse, TypedError> {
+    let timeout = cx
+        .state_mut::<HttpState>()
+        .map_or(Some(DEFAULT_TIMEOUT), |s| s.timeout);
+    let request = format!("{method} {url}");
+    let (m, u, h) = (method.to_string(), url.to_string(), headers.clone());
+    let opened = cx.run_async(move || open_with(agents(), timeout, &m, &u, &h, body))?;
+    let feed = Feed::new(Some(STREAM_BUFFER));
+    let reader = Arc::clone(&feed);
+    // The thread starts here and not in the job: a coroutine cancelled while it waited for the
+    // head drops the `Opened` unread, which closes the connection, and nothing is left running.
+    std::thread::Builder::new()
+        .name("colibri-http-body".into())
+        .spawn(move || pump(opened.body, &reader))
+        .map_err(|e| {
+            Kind::Other.error(format!(
+                "http: {request} failed: cannot start the thread that reads the body: {e}"
+            ))
+        })?;
+    Ok(StreamResponse {
+        status: opened.status,
+        headers: opened.headers,
+        body: Body {
+            request: format!("{method} {url}"),
+            feed,
+        },
+    })
 }
 
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
@@ -475,6 +776,34 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
                 let method = check_method(&method)?;
                 let body = if data.is_empty() { None } else { Some(data.0) };
                 run(cx, &method, &url, &headers, body).map(BytesResponse::from)
+            },
+        ),
+    )?;
+    // The streaming calls: they return when the head is in, and the body is read as it comes.
+    m.register_type::<Body>()?;
+    needs(
+        Cap::Net,
+        m.register_fn_named("get_stream", ["url"], |cx: &mut Ctx, url: String| {
+            run_stream(cx, "GET", &url, &BTreeMap::new(), None)
+        }),
+    )?;
+    needs(
+        Cap::Net,
+        m.register_fn_named(
+            "request_stream",
+            ["method", "url", "headers", "body"],
+            |cx: &mut Ctx,
+             method: String,
+             url: String,
+             headers: BTreeMap<String, String>,
+             body: String| {
+                let method = check_method(&method)?;
+                let body = if body.is_empty() {
+                    None
+                } else {
+                    Some(body.into_bytes())
+                };
+                run_stream(cx, &method, &url, &headers, body)
             },
         ),
     )?;

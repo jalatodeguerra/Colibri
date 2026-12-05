@@ -739,6 +739,19 @@ const HTTP: Table = &[
         "Error.TooLarge",
         "The body of the response is over the limit of 64 MiB.",
     ),
+    ("Error.Closed", "A `Body` used after `close()`."),
+    (
+        "Error.LineTooLong",
+        "`Body.read_line` found no end of line in the first mebibyte (`set_line_limit` changes that), or `read_until` found no delimiter within its limit.",
+    ),
+    (
+        "Error.InvalidData",
+        "`Body.read_line` got a line that is not UTF-8 text. The line is gone from the body; read binary data with `read_chunk`.",
+    ),
+    (
+        "Error.UnexpectedEnd",
+        "`Body.read_exact` met the end of the body before it had `n` bytes.",
+    ),
     (
         "Error.Other",
         "Anything else, such as a bad method or header.",
@@ -764,6 +777,44 @@ const HTTP: Table = &[
     ("BytesResponse.headers", "The headers, as in `Response`."),
     ("BytesResponse.body", "The body, byte for byte."),
     (
+        "StreamResponse",
+        "What `get_stream` and `request_stream` give back as soon as the head of the answer is in: the status and headers, and the body to read while it arrives.",
+    ),
+    ("StreamResponse.status", "The status code, such as `200`."),
+    ("StreamResponse.headers", "The headers, as in `Response`."),
+    (
+        "StreamResponse.body",
+        "The body, from which to read while the server is still sending (Server-Sent Events, a streamed model answer, a long poll).",
+    ),
+    (
+        "Body",
+        "The body of a streamed response. A read waits without blocking the other coroutines: the coroutine suspends until the line or the bytes are there, and a coroutine cancelled while it waits has taken nothing. Chunked transfer coding is decoded and a `content-length` respected, so a read sees the data and never the framing. The body is read from the connection by a thread of its own into a buffer of at most 256 KiB, so a server that sends faster than the script reads is held back by the operating system. The timeout of `set_timeout` covers connecting and the head, never the body: a body may go on as long as the server likes. When several coroutines read one body, which of them gets the next line is not specified. A `Body` that is dropped or closed lets the connection go the next time the server sends something (a server that sends nothing keeps it until it ends or times out).",
+    ),
+    (
+        "Body.read_line",
+        "The next line without its `\\n` or `\\r\\n`, or `none` at the end of the body. A last line with no end of line is a line. `Error.LineTooLong` when a line passes the limit and `Error.InvalidData` for one that is not UTF-8 (the line is dropped). If the connection fails before the end of the body, what arrived is read first and then the read is an `Error.Connect`.",
+    ),
+    (
+        "Body.read_chunk",
+        "Up to `max` bytes, as soon as at least one has arrived (the pieces are not those of the chunked coding), or `none` at the end of the body.",
+    ),
+    (
+        "Body.read_exact",
+        "Exactly `n` bytes, or `Error.UnexpectedEnd` when the body ends first (what arrived stays readable with `read_chunk`).",
+    ),
+    (
+        "Body.read_until",
+        "The bytes before the next `delim`, which is taken off the body with them; `none` at the end of the body with nothing pending; `Error.LineTooLong` when `max` bytes pass without it. For events that end with a blank line: `read_until(\"\\n\\n\".to_bytes(), 65536)`.",
+    ),
+    (
+        "Body.set_line_limit",
+        "The most bytes `read_line` takes before its end of line (1 MiB at first), read at each look of a call.",
+    ),
+    (
+        "Body.close",
+        "Gives up the rest of the body: what is unread is dropped, reads that wait end with `Error.Closed`, and the connection is let go. Never waits; closing twice is fine.",
+    ),
+    (
         "get",
         "Gets the URL. Redirects are followed, up to 10. The proxy settings of the process (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`) are used; a request to `localhost`, `127.0.0.1` or `::1` never goes through a proxy, so it can reach the machine itself only: a redirect from it to another host is an error (`Error.Other`) and not followed. Waits without blocking other coroutines.",
     ),
@@ -778,6 +829,14 @@ const HTTP: Table = &[
     ),
     ("get_bytes", "Gets the URL, with the body as `Bytes`."),
     (
+        "get_stream",
+        "Gets the URL and returns when the status and headers are in, with a `StreamResponse` whose `body` is read while it arrives: `let r = http.get_stream(url)?` and then `r.body.read_line()?` for each line of a Server-Sent Events stream. Redirects, the proxy and the loopback rules are those of `get`. Waits without blocking other coroutines. The timeout covers the head and not the body.",
+    ),
+    (
+        "request_stream",
+        "Like `request`, with the answer streamed as in `get_stream`.",
+    ),
+    (
         "request_bytes",
         "Like `request`, with the body sent and received as `Bytes`.",
     ),
@@ -787,7 +846,7 @@ const HTTP: Table = &[
     ),
     (
         "set_timeout",
-        "Sets the time one whole request may take, from connecting to the last byte, for the rest of the program. The default is 30 seconds, and `0` means no timeout.",
+        "Sets the time one whole request may take, from connecting to the last byte, for the rest of the program. The default is 30 seconds, and `0` means no timeout. For `get_stream` and `request_stream` it covers connecting and the head of the answer, and never the body.",
     ),
 ];
 

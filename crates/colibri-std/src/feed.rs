@@ -167,6 +167,12 @@ impl Feed {
         self.wake(g);
     }
 
+    /// Whether nobody reads any more (the handle was closed, or the stream was ended for good):
+    /// the producer can stop at its next chance.
+    pub(crate) fn is_detached(&self) -> bool {
+        self.lock().detached
+    }
+
     pub(crate) fn is_ended(&self) -> bool {
         self.lock().ended
     }
