@@ -15,7 +15,7 @@ colibri-pack = { path = "../colibri-pack" }
 libm = "0.2.16"
 # Pattern matching for `regex` (no unsafe, no C).
 regex = { version = "1.12", default-features = false, features = ["std", "unicode", "perf"] }
-toml = { version = "1.2.1", default-features = false, features = ["parse", "preserve_order"] }
+toml = { version = "1.2.1", default-features = false, features = ["parse", "display", "serde", "preserve_order"] }
 # The modules that reach the machine (`http`, `net`, `process`, `fs`, `os`) are not in the web
 # build (`target_family = "wasm"`), and neither are the crates only they use.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
