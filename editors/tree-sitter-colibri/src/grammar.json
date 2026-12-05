@@ -3103,6 +3103,10 @@
         },
         {
           "type": "SYMBOL",
+          "name": "escaped_string_literal"
+        },
+        {
+          "type": "SYMBOL",
           "name": "raw_string_literal"
         },
         {
@@ -3130,6 +3134,38 @@
           "name": "identifier"
         }
       ]
+    },
+    "escaped_string_literal": {
+      "type": "TOKEN",
+      "content": {
+        "type": "SEQ",
+        "members": [
+          {
+            "type": "STRING",
+            "value": "\\\""
+          },
+          {
+            "type": "REPEAT",
+            "content": {
+              "type": "CHOICE",
+              "members": [
+                {
+                  "type": "PATTERN",
+                  "value": "[^\\\\\\n]"
+                },
+                {
+                  "type": "PATTERN",
+                  "value": "\\\\[^\"\\n]"
+                }
+              ]
+            }
+          },
+          {
+            "type": "STRING",
+            "value": "\\\""
+          }
+        ]
+      }
     },
     "self": {
       "type": "STRING",
@@ -3915,6 +3951,14 @@
                 }
               },
               {
+                "type": "FIELD",
+                "name": "handler",
+                "content": {
+                  "type": "SYMBOL",
+                  "name": "_or_jump"
+                }
+              },
+              {
                 "type": "SEQ",
                 "members": [
                   {
@@ -3937,8 +3981,17 @@
                     "type": "FIELD",
                     "name": "handler",
                     "content": {
-                      "type": "SYMBOL",
-                      "name": "block"
+                      "type": "CHOICE",
+                      "members": [
+                        {
+                          "type": "SYMBOL",
+                          "name": "block"
+                        },
+                        {
+                          "type": "SYMBOL",
+                          "name": "_or_jump"
+                        }
+                      ]
                     }
                   }
                 ]
@@ -3947,6 +4000,23 @@
           }
         ]
       }
+    },
+    "_or_jump": {
+      "type": "CHOICE",
+      "members": [
+        {
+          "type": "SYMBOL",
+          "name": "return_statement"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "break_statement"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "continue_statement"
+        }
+      ]
     },
     "unary_expression": {
       "type": "PREC",
