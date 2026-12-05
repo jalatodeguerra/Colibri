@@ -99,6 +99,14 @@ crate wrapping two others.
 Such a package needs a project runner: the `colibri` you installed plus your binding crates,
 built by cargo once and kept in a cache. You do not call the runner yourself.
 
+## Crates that bring a window or a dialog
+
+A binding that opens windows or dialogs depends on a GUI stack, and two of them can ask for the same
+native library. For a window made with `tao` 0.38 and a folder dialog from `rfd`, use `rfd` 0.18 or
+later: 0.15 to 0.17 with the `gtk3` feature clash with the GTK that `tao` 0.38 uses (both declare
+`links = "gtk-3"`, which cargo allows once). Cargo says so when it resolves the crate, so it shows
+at `cargo check` and not only in the runner.
+
 ## Waiting without blocking other coroutines
 
 A host function that waits for something (the next event of a window, a message from a socket, a
@@ -186,7 +194,16 @@ fn main() {
 token that is cancelled when the waiting coroutine is, so a thread that holds a child process or a
 socket can end it instead of waiting for nothing. The call blocks the thread, as a plain wait
 would, where nothing else could run anyway (inside a `Drop` hook or a callback; `cx.can_suspend()`
-says which). A panic in the closure becomes a Colibri panic of the caller. At most 1,024 such
+says which). A panic in the closure becomes a Colibri panic of the caller.
+
+A coroutine that waits in `run_async` is a coroutine that has not finished, so after `main` returns
+the run lasts until the work does, as it does for any other wait. A program that wants to end
+meanwhile `cancel()`s the coroutine (or ends with `os.exit`): the coroutine ends at once, its
+Rust frames unwind, and the result of the work is discarded. A plain `run_async` cannot stop the
+thread, which finishes in the background without holding up the program or the `Vm`; use
+`run_async_cancellable` when the work can notice the token and stop (kill the child, close the
+socket). A thread task that blocks in a host function is waited for at the end of the program
+([tasks](tasks.md)), so put a wait of that kind in a coroutine. At most 1,024 such
 operations run at once by default.
 
 ## Building the crate on its own

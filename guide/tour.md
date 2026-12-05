@@ -55,7 +55,7 @@ line with the operator (`let c = a -`) or wrap the expression in parentheses to 
 
 A file with `fn main()` is a program. A file with no `main` is a script, whose top-level
 statements run from the top down. `main` may return `Result[()]`; an `err` prints the error and
-exits with code 1. After `main` returns, the run lasts until every coroutine has finished.
+exits with code 1. After `main` returns, the run lasts until every coroutine has finished: one that waits for a timer, a subprocess, a socket or a host function's background work keeps the program running until that is over. To end the program earlier, `cancel()` the coroutines (the wait ends at once and the coroutine unwinds, running its `defer`s) or call `os.exit`.
 
 ```colibri
 fn main() -> Result[()] {
