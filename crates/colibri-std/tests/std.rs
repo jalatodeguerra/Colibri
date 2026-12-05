@@ -132,7 +132,19 @@ const GATED: &[(&str, &str, &str, colibri::Cap)] = &[
     ("os", "os.temp_dir", "os.temp_dir()", colibri::Cap::Os),
     ("os", "os.cwd", "os.cwd()", colibri::Cap::Os),
     ("time", "time.sleep", "time.sleep(0.0)", colibri::Cap::Os),
-    ("time", "time.unix", "time.unix()", colibri::Cap::Os),
+    ("time", "time.unix", "time.unix()", colibri::Cap::Clock),
+    (
+        "datetime",
+        "datetime.now",
+        "datetime.now()",
+        colibri::Cap::Clock,
+    ),
+    (
+        "datetime",
+        "datetime.now_local",
+        "datetime.now_local()",
+        colibri::Cap::Clock,
+    ),
     ("io", "io.read_line", "io.read_line()", colibri::Cap::Os),
     ("io", "io.read_all", "io.read_all()", colibri::Cap::Os),
     (
@@ -173,10 +185,10 @@ fn every_gated_function_is_refused_without_its_capability() {
 #[test]
 fn the_other_capability_does_not_help() {
     for (module, _, call, cap) in GATED {
-        // Everything but the one needed.
+        // Everything but the one needed (`Os` implies `Clock`, so it is no "other" for it).
         let others: Vec<colibri::Cap> = [colibri::Cap::Fs, colibri::Cap::Os, colibri::Cap::Net]
             .into_iter()
-            .filter(|c| c != cap)
+            .filter(|c| c != cap && !(*cap == colibri::Cap::Clock && *c == colibri::Cap::Os))
             .collect();
         let (mut vm, _) = vm(&others);
         let source = format!("import {module}\nfn main() {{\n    let _ = {call}\n}}\n");
@@ -1746,4 +1758,23 @@ fn program_dir_is_what_the_host_says_and_an_error_when_it_says_nothing() {
     let shown = out.contents();
     let shown = shown.trim_end().strip_prefix("dir ").expect("a folder");
     assert_eq!(std::path::Path::new(shown).file_name(), dir.file_name());
+}
+
+#[test]
+fn the_clock_is_its_own_capability_and_os_implies_it() {
+    let source = "import time\nimport datetime\nfn main() {\n    print(time.unix() > 0.0)\n    print(datetime.now().year > 2000)\n}\n";
+    // `Clock` alone reads the clock, and does not open the rest of `os`.
+    let (mut v, out) = vm(&[colibri::Cap::Clock]);
+    run(&mut v, source).unwrap();
+    assert_eq!(out.contents(), "true\ntrue\n");
+    let (mut v2, _) = vm(&[colibri::Cap::Clock]);
+    let err = compile_error(&mut v2, "import os\nfn main() {\n    let _ = os.cwd()\n}\n");
+    assert!(err.contains("`os.cwd` needs the `os` capability"), "{err}");
+    // `Os` keeps reading the clock, as it did before `Clock` existed.
+    let (mut v3, out3) = vm(&[colibri::Cap::Os]);
+    run(&mut v3, source).unwrap();
+    assert_eq!(out3.contents(), "true\ntrue\n");
+    // With neither, it is refused.
+    let (mut v4, _) = vm(&[colibri::Cap::Fs]);
+    assert!(compile_error(&mut v4, source).contains("`time.unix` needs the `clock` capability"));
 }

@@ -209,7 +209,7 @@ fn through_imports(module: &str) -> (&'static str, &'static str) {
     match module {
         "httpd" => (
             "to import",
-            "`listen` starts listening with `net.listen` (`net`), and every response reads the clock for its `Date` header with `time.unix` (`os`). The checker looks at the whole module, so a program that imports `httpd` needs a host that grants both, even if it only builds responses.",
+            "`listen` starts listening with `net.listen` (`net`), and every response reads the clock for its `Date` header with `time.unix` (`clock`, which `os` implies). The checker looks at the whole module, so a program that imports `httpd` needs a host that grants `net` and `clock` (or `os`), even if it only builds responses.",
         ),
         other => panic!("doccmd::through_imports has no description for `{other}`"),
     }
@@ -1116,7 +1116,7 @@ mod tests {
     fn what_needs_a_capability_is_said_per_function() {
         let pages = std_pages();
         let page = |n: &str| &pages.iter().find(|(p, _)| p == n).unwrap().1;
-        // `datetime.now` needs `os`, `datetime.parse` does not.
+        // `datetime.now` needs `clock`, `datetime.parse` does not.
         assert!(page("datetime.md").contains("Some functions of this module need"));
         assert!(page("time.md").contains("Some functions of this module need"));
         assert!(page("math.md").find("Needs the").is_none());

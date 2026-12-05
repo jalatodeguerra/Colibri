@@ -19,9 +19,10 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             i64::try_from(s.clock.monotonic_nanos()).unwrap_or(i64::MAX)
         })
     }))?;
-    // Wall-clock seconds since 1970, which is machine state: it needs the `os` capability.
+    // Wall-clock seconds since 1970, which is machine state: it needs the `clock` capability
+    // (which `os` implies).
     needs(
-        Cap::Os,
+        Cap::Clock,
         m.register_fn_named("unix", [], |cx: &mut Ctx| {
             cx.state_mut::<State>()
                 .map_or(0.0, |s| s.clock.unix_seconds())

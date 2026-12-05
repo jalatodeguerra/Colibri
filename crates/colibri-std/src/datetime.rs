@@ -843,16 +843,16 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     m.register_const_float("DAY", 86_400.0)?;
     m.register_const_float("WEEK", 604_800.0)?;
 
-    // The wall clock is machine state, so reading it needs `os` (like `time.unix`).
+    // The wall clock is machine state, so reading it needs `clock` (like `time.unix`; `os` implies it).
     needs(
-        Cap::Os,
+        Cap::Clock,
         m.register_fn_named("now", [], |cx: &mut Ctx| {
             let nanos = wall_clock(cx);
             DateTime::from_unix_nanos(nanos, 0).unwrap_or_else(|| out_of_range(cx, "now"))
         }),
     )?;
     needs(
-        Cap::Os,
+        Cap::Clock,
         m.register_fn_named("now_local", [], |cx: &mut Ctx| {
             let nanos = wall_clock(cx);
             let secs = i64::try_from(nanos.div_euclid(NANOS)).unwrap_or(0);

@@ -363,7 +363,11 @@ Warnings (an unused `mut`, say) do not stop a load: `vm.warnings()` lists them, 
 
 A script can only reach what the host allows. Anything that touches the world outside the
 program is tagged with a capability: `Cap::Fs` for the file system, `Cap::Os` for processes, the
-environment and the wall clock, `Cap::Net` for the network and `Cap::Ffi` for `extern` blocks. A
+environment and sleeping, `Cap::Clock` for reading the wall clock (`time.unix`, `datetime.now`),
+`Cap::Net` for the network and `Cap::Ffi` for `extern` blocks. Granting `Cap::Os` grants
+`Cap::Clock` too, so a host that allowed `Os` still reads the clock; a sandbox that wants the
+time and nothing else grants `Clock` alone. (`time.now` and `time.monotonic`, which count from
+the start of the program, need no capability.) A
 `Vm` starts with none, and a script that uses the standard library's `fs`, `process`, `http` or
 `net` then fails to **check**, at the call, with a message that names the capability, so the failure
 is at load time and not halfway through a run. `VmBuilder::allow(cap)` grants one,

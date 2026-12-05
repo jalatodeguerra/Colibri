@@ -10,17 +10,22 @@ use std::fmt;
 pub enum Cap {
     /// The file system.
     Fs,
-    /// The operating system: processes, the environment, wall-clock time and sleeping.
+    /// The operating system: processes, the environment and sleeping. Granting it grants
+    /// [`Cap::Clock`] too, so a host that allowed `Os` keeps reading the clock.
     Os,
     /// The network.
     Net,
     /// Foreign functions: `extern` blocks.
     Ffi,
+    /// Reading the wall clock (`time.unix`, `datetime.now`). It is its own capability so a
+    /// sandbox can let scripts read the time without processes or the environment.
+    /// [`Cap::Os`] implies it: [`CapSet::insert`] adds `Clock` along with `Os`.
+    Clock,
 }
 
 impl Cap {
     /// Every capability.
-    pub const ALL: [Cap; 4] = [Cap::Fs, Cap::Os, Cap::Net, Cap::Ffi];
+    pub const ALL: [Cap; 5] = [Cap::Fs, Cap::Os, Cap::Net, Cap::Ffi, Cap::Clock];
 
     /// The name used in interface files (`@requires(fs)`) and messages.
     pub fn name(self) -> &'static str {
@@ -29,6 +34,7 @@ impl Cap {
             Cap::Os => "os",
             Cap::Net => "net",
             Cap::Ffi => "ffi",
+            Cap::Clock => "clock",
         }
     }
 
@@ -58,8 +64,12 @@ impl CapSet {
         Cap::ALL.into_iter().collect()
     }
 
+    /// Adds a capability. [`Cap::Os`] brings [`Cap::Clock`] with it.
     pub fn insert(&mut self, cap: Cap) {
         self.0 |= cap.bit();
+        if cap == Cap::Os {
+            self.0 |= Cap::Clock.bit();
+        }
     }
 
     pub fn contains(&self, cap: Cap) -> bool {
@@ -98,5 +108,12 @@ mod tests {
         assert!(set.contains(Cap::Net) && !set.contains(Cap::Fs));
         assert_eq!(CapSet::all().iter().count(), Cap::ALL.len());
         assert_eq!(set.iter().map(Cap::name).collect::<Vec<_>>(), ["net"]);
+        // `Clock` alone does not grant `Os`; `Os` grants `Clock`.
+        let mut clock = CapSet::none();
+        clock.insert(Cap::Clock);
+        assert!(clock.contains(Cap::Clock) && !clock.contains(Cap::Os));
+        let mut os = CapSet::none();
+        os.insert(Cap::Os);
+        assert!(os.contains(Cap::Os) && os.contains(Cap::Clock));
     }
 }

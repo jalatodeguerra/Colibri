@@ -34,7 +34,7 @@ pub const INTERFACE_FORMAT: u32 = 1;
 pub const DEFAULT_MODULE: &str = "host";
 
 /// The capabilities a host item can require (`@requires(cap)`), by their interface names.
-pub const CAPABILITY_NAMES: &[&str] = &["fs", "os", "net", "ffi"];
+pub const CAPABILITY_NAMES: &[&str] = &["fs", "os", "net", "ffi", "clock"];
 
 /// FNV-1a, 64 bits. Stable across Rust versions and platforms (unlike `DefaultHasher`).
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -142,9 +142,14 @@ impl HostEnv {
         self.web
     }
 
-    /// Grants a capability by its interface name (`fs`, `os`, `net`, `ffi`).
+    /// Grants a capability by its interface name (`fs`, `os`, `net`, `ffi`, `clock`).
+    /// `os` grants `clock` too (reading the clock is part of what `os` allowed before `clock`
+    /// existed).
     pub fn grant(&mut self, cap: &str) {
         self.granted.insert(cap.to_string());
+        if cap == "os" {
+            self.granted.insert("clock".to_string());
+        }
     }
 
     /// Grants every capability, including ones added later.

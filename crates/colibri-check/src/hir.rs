@@ -158,7 +158,7 @@ pub struct HostFnDef {
     pub type_params: Vec<crate::types::ParamId>,
     /// Whether the function reads the type arguments of its calls (`@typed`).
     pub typed: bool,
-    /// The capability the function needs (`fs`, `os`, `net`, `ffi`), if any.
+    /// The capability the function needs (`fs`, `os`, `net`, `ffi`, `clock`), if any.
     pub requires: Option<String>,
     /// For a function declared in an `extern "C"` block: the C function it calls. The host
     /// does not provide it; the runtime binds it to the library at load time.

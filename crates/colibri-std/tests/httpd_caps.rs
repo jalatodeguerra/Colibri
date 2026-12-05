@@ -1,5 +1,5 @@
 //! What `import httpd` asks the host for, which the reference (`guide/std/httpd.md`) states: a
-//! module needs `net` (it listens) and `os` (the `Date` header reads the clock), and nothing else.
+//! module needs `net` (it listens) and `clock` (the `Date` header reads the clock), and nothing else.
 
 use colibri_runtime as colibri;
 
@@ -22,7 +22,7 @@ fn httpd_needs_net_and_os_and_nothing_else() {
         "{text}"
     );
     assert!(
-        text.contains("`time.unix` needs the `os` capability"),
+        text.contains("`time.unix` needs the `clock` capability"),
         "{text}"
     );
     assert_eq!(text.matches("Error:").count(), 2, "{text}");
@@ -36,4 +36,9 @@ fn httpd_needs_net_and_os_and_nothing_else() {
     both.insert(colibri::Cap::Net);
     both.insert(colibri::Cap::Os);
     assert_eq!(check(build, both), "");
+    // `Os` implies `Clock`, but the clock alone is enough for the `Date` header.
+    let mut net_clock = colibri::CapSet::none();
+    net_clock.insert(colibri::Cap::Net);
+    net_clock.insert(colibri::Cap::Clock);
+    assert_eq!(check(build, net_clock), "");
 }
