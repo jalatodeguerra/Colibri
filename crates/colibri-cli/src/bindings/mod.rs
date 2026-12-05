@@ -6,6 +6,7 @@
 //! and the isolates of thread tasks) registers the table. Nothing here calls cargo.
 
 pub mod build;
+pub mod cargoconf;
 pub mod command;
 pub mod engine;
 pub mod r#gen;

@@ -111,6 +111,9 @@ A `str` is immutable UTF-8 text. Indexes and lengths count bytes, and `s[a..b]` 
 | `chars()`, `bytes()` | iterators over the characters and over the bytes |
 | `contains(sub)`, `starts_with(prefix)`, `ends_with(suffix)` | tests |
 | `find(sub)`, `rfind(sub)` | the byte index of the first or last match, `int?` |
+| `find_from(sub, start)` | like `find`, from byte `start` on; the index counts from the start of the whole string. `none` when `start` is negative, past the end or inside a character |
+| `is_char_boundary(i)` | whether byte `i` is at the start of a character, or is `0` or `len()`; `false` for a negative `i` or one past the end |
+| `get(range)` | `s[a..b]` as `str?` for a range value (`s.get(1..3)`): `none` instead of a panic when an end is out of range, the range is backwards, or an end is inside a character |
 | `split(sep)` | `List[str]` |
 | `split_once(sep)`, `rsplit_once(sep)` | `(str, str)?`, split at the first or last `sep` |
 | `trim()`, `trim_start()`, `trim_end()` | a new string without the white space around, at the start or at the end |

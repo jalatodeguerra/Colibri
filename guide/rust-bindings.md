@@ -10,7 +10,8 @@ native = { path = "native/" }
 
 ## Writing a binding crate
 
-A binding is an ordinary Rust crate that depends on `colibri-runtime`. It marks the Rust functions
+A binding is a Rust crate that depends on `colibri-runtime` (and builds on its own, once cargo knows
+where that is: see [Building the crate on its own](#building-the-crate-on-its-own)). It marks the Rust functions
 and types it offers with `#[colibri::export]` and gathers them in one `#[colibri::module]`
 function at the crate root. (The same attributes expose Rust to a program that [embeds
 Colibri](embedding.md#exporting-rust-types) itself; this page is about the package side.)
@@ -21,7 +22,7 @@ name = "native"
 edition = "2024"
 
 [dependencies]
-colibri-runtime = "0.1"
+colibri-runtime = { version = "0.1", default-features = false }
 ```
 
 ```rust
@@ -98,6 +99,174 @@ crate wrapping two others.
 Such a package needs a project runner: the `colibri` you installed plus your binding crates,
 built by cargo once and kept in a cache. You do not call the runner yourself.
 
+## Crates that bring a window or a dialog
+
+A binding that opens windows or dialogs depends on a GUI stack, and two of them can ask for the same
+native library. For a window made with `tao` 0.38 and a folder dialog from `rfd`, use `rfd` 0.18 or
+later: 0.15 to 0.17 with the `gtk3` feature clash with the GTK that `tao` 0.38 uses (both declare
+`links = "gtk-3"`, which cargo allows once). Cargo says so when it resolves the crate, so it shows
+at `cargo check` and not only in the runner.
+
+## Waiting without blocking other coroutines
+
+A host function that waits for something (the next event of a window, a message from a socket, a
+subprocess) must not just block: the whole program, every other coroutine included, would stand
+still. Give the waiting to `Ctx::run_async`. It runs a closure on a background thread and returns
+what the closure returns; meanwhile the calling coroutine is suspended, and the others (and the
+event loop, when the caller is `main`) keep running. It is also better than polling, because the
+program sleeps until the thread has the answer.
+
+A function takes `cx: &mut colibri::Ctx` (after the receiver, for a method) to get it. The closure
+must be `Send + 'static` and must not touch a Colibri value or the `Vm`, so move into it what it
+needs (a clone of an `Arc`, a channel) and not a borrow of `self`. Take `&self`, not `&mut self`,
+in a method that waits: other coroutines may call methods of the same object while this one waits,
+and a `&mut self` borrow held for the whole wait would make those calls fail. This binding offers a
+queue of events: `next` waits for the following one and `send` puts one in.
+
+```rust
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+
+use colibri_runtime as colibri;
+
+#[colibri::export]
+pub struct Events {
+    tx: Sender<String>,
+    rx: Arc<Mutex<Receiver<String>>>,
+}
+
+#[colibri::export]
+impl Events {
+    pub fn new() -> Events {
+        let (tx, rx) = channel();
+        Events { tx, rx: Arc::new(Mutex::new(rx)) }
+    }
+
+    pub fn send(&self, event: String) {
+        let _ = self.tx.send(event);
+    }
+
+    /// Waits for the next event; `none` if the queue can never deliver one again.
+    pub fn next(&self, cx: &mut colibri::Ctx) -> Option<String> {
+        let rx = Arc::clone(&self.rx);
+        cx.run_async(move || rx.lock().ok()?.recv().ok())
+    }
+}
+
+#[colibri::module]
+fn events(m: &mut colibri::Module<'_>) -> Result<(), colibri::Error> {
+    m.add_class::<Events>()?;
+    Ok(())
+}
+
+// What the guide's tests do to show it: register the module the way the project runner does and
+// run a script. The script's `main` goes on while the coroutine waits.
+fn main() -> Result<(), colibri::Error> {
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
+    __colibri_binding::register(&mut vm, "events")?;
+    vm.load_source(
+        "main.colibri",
+        r#"
+import events
+
+fn waiter(e: events.Events) {
+    print("waiting")
+    print(e.next())
+}
+
+fn main() {
+    let e = events.Events.new()
+    go waiter(e)
+    print("main goes on")
+    e.send("hello")
+}
+"#,
+    )?;
+    vm.run_main()?;
+    vm.run_event_loop()?;
+    assert_eq!(out.contents(), "waiting\nmain goes on\nsome(\"hello\")\n");
+    Ok(())
+}
+```
+
+`Ctx::run_async_cancellable` is the same for work that can stop early: the closure is given a
+token that is cancelled when the waiting coroutine is, so a thread that holds a child process or a
+socket can end it instead of waiting for nothing. The call blocks the thread, as a plain wait
+would, where nothing else could run anyway (inside a `Drop` hook or a callback; `cx.can_suspend()`
+says which). A panic in the closure becomes a Colibri panic of the caller.
+
+A coroutine that waits in `run_async` is a coroutine that has not finished, so after `main` returns
+the run lasts until the work does, as it does for any other wait. A program that wants to end
+meanwhile `cancel()`s the coroutine (or ends with `os.exit`): the coroutine ends at once, its
+Rust frames unwind, and the result of the work is discarded. A plain `run_async` cannot stop the
+thread, which finishes in the background without holding up the program or the `Vm`; use
+`run_async_cancellable` when the work can notice the token and stop (kill the child, close the
+socket). A thread task that blocks in a host function is waited for at the end of the program
+([tasks](tasks.md)), so put a wait of that kind in a coroutine. At most 1,024 such
+operations run at once by default.
+
+Some waits are not work the program needs: a native folder dialog that the user may never close, a
+connection that waits for the next event. `Ctx::run_async_background` is `run_async` for those. A
+coroutine blocked in it does not keep the program alive: when `main` has returned and every other
+coroutine has finished (or waits like this one), the run ends, the coroutine is cancelled (its
+Rust frames unwind) and the thread of the closure is abandoned, as for a cancelled `run_async`. In
+every other way it is `run_async`: the other coroutines run meanwhile, a cancel works the same, and a
+`main` that joins the coroutine, or waits in the call itself, still waits for the work, since the run
+is not over while `main` runs. Once `main` has returned, a coroutine that joins it does not keep the
+program alive either: when nothing else is left, both are cancelled, and the code after the `join`
+does not run. It is opt-in; a plain `run_async` is waited for
+as described above. It does not help a thread task, which is waited for at the end of the program
+either way. A wait whose result arrives on its own can use the other way instead: a `StrChannel`
+that the host feeds (a thread sends into it) and a Colibri coroutine that receives from it. A
+coroutine that only receives from such a channel does not keep the program alive either, and
+nothing needs to be cancelled or abandoned.
+
+## Building the crate on its own
+
+The crate names `colibri-runtime = "0.1"`, and that crate is not on crates.io (Colibri is not
+published there). Written like this, and never as a `path` or `git` dependency (`colibri` refuses
+those, since they would build a second runtime beside the runner's), `cargo build` in the crate's
+folder cannot find it. The project runner solves it with a `[patch.crates-io]` that points the name
+at the Colibri source; `colibri bindings` writes the same patch for you, in
+`.cargo/config.toml` next to each binding crate of your project:
+
+```toml
+[patch.crates-io]
+colibri-runtime = { path = "/home/me/src/colibri/crates/colibri-runtime" }
+```
+
+With that file `cargo build`, `cargo test`, `cargo check`, `cargo clippy` and rust-analyzer work in
+the crate (start them in the crate's folder: cargo reads `.cargo/` from where it starts, so a
+workspace root above the crate does not see it). The source is the one the runner is built from:
+`COLIBRI_SOURCE`, else the tree your `colibri` was built from, else a commit of Colibri's
+repository, and the file follows it each time you run `colibri bindings` (run it again after
+you update Colibri or move the checkout).
+
+- The path is absolute and belongs to your machine, so keep `.cargo/config.toml` out of git
+  (`.cargo/config.toml` in `.gitignore`). With a commit instead of a folder the text is the same on
+  every machine and may be committed.
+- A `.cargo/config.toml` (or `.cargo/config`) that you wrote yourself is never changed. If it has a
+  `colibri-runtime` patch already, nothing happens; if it has none, `colibri bindings` prints a
+  note with the lines to add.
+- The crates that are `path =` crates get the file: those of your own project and those of a
+  package you depend on by path (`vendor/sqlite`), but not crates inside a git dependency, and
+  `colibri bindings --check` writes nothing. For a package of your own that you keep in git, keep
+  the file out of it too. `colibri bindings` says so when it writes one for a path engine.
+- The runner does not read these files, and neither a `.cargo` folder nor the `Cargo.lock` that
+  cargo writes in the crate counts as an edit of it: the runner is not rebuilt for them.
+- A binding crate writes `default-features = false` for `colibri-runtime`, as the manifest above
+  does. That leaves out the C FFI (`extern` blocks in scripts), which brings in `libffi`, a C
+  library with its own build: with it, `cargo check --target x86_64-pc-windows-msvc` from Linux
+  stops in `libffi-sys`, and without it the crate (a binding never needs the FFI; it is the
+  scripts that do) checks for any target your Rust has. The program does not lose anything: the
+  runner is built with `colibri`'s own features, where the FFI is on, and cargo takes the union
+  of the features, so a script of the project can still use `extern` blocks. Cargo, not
+  `colibri`, decides this, so the same holds for a crate that leaves the line as `"0.1"`: it
+  runs the same, it only keeps `libffi` in its own build.
+- A repository that has several binding crates and a fixed place for Colibri can commit a
+  relative path instead (`examples/bindings/native/.cargo/config.toml` does).
+
 ## An example you can depend on: `sqlite`
 
 [`packages/sqlite`](../packages/sqlite) is a package of this kind that is meant to be used: SQLite
@@ -120,7 +289,9 @@ the project imports `sqlite`, not `sqlite_native`.
 ## Commands that build Rust
 
 `colibri bindings` builds the runner and writes the interface files (`native.cbi`, one for each
-key) next to the manifest. Commit them. `colibri bindings --check` fails if one is out of date. It
+key) next to the manifest, and the `.cargo/config.toml` of each binding crate
+([above](#building-the-crate-on-its-own), where it says which to keep out of git). Commit the
+`.cbi` files. `colibri bindings --check` fails if one is out of date. It
 builds the runner to ask it for the interfaces, so it needs Rust (a CI job that runs it needs the
 toolchain, unlike `colibri check`).
 

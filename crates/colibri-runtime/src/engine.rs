@@ -99,6 +99,18 @@ impl dyn HostCx + '_ {
         self.core_mut().sched.collect(pending, waited)
     }
 
+    /// [`Self::await_external_with`] for an operation that does not keep the program alive: a
+    /// coroutine that waits for it is cancelled when the rest of the program has ended.
+    pub(crate) fn await_external_in_background<R: Send + 'static>(
+        &mut self,
+        work: impl FnOnce(&CancelToken) -> R + Send + 'static,
+    ) -> Result<R, ExternalError> {
+        let pending = self.core_mut().sched.submit_work(work)?;
+        self.core_mut().sched.ext().mark_background(pending.op);
+        let waited = self.wait_for_completion(pending.op, &pending.token)?;
+        self.core_mut().sched.collect(pending, waited)
+    }
+
     /// Waits for an operation that some other thread completes (see
     /// `colibri_core::external::Completer`).
     pub(crate) fn await_completion<R: Send + 'static>(

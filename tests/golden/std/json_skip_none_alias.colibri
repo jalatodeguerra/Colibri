@@ -1,0 +1,19 @@
+// `@skip_none` takes a field whose type is an alias of an optional type.
+import json
+
+type Label = str?
+
+struct Tag {
+    id: int
+    @skip_none label: Label
+}
+
+fn main() {
+    print(json.encode(Tag { id: 1, label: none }).expect("encodes"))
+    print(json.encode(Tag { id: 2, label: some("x") }).expect("encodes"))
+    print(json.decode[Tag](r"""{"id": 3}""").expect("decodes").label.is_none())
+}
+
+// expect: {"id":1}
+// expect: {"id":2,"label":"x"}
+// expect: true

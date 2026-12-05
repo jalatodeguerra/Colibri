@@ -178,7 +178,7 @@ fn package_of(text: &str, shown: &str) -> Result<String, String> {
     }
     if let Some(how) = names_runtime_by_path_or_git(table) {
         return Err(format!(
-            "`{shown}/Cargo.toml` names `colibri-runtime` by {how}, which would build a second copy of the runtime next to the runner's; write `colibri-runtime = \"0.1\"` and the runner patches it to its own"
+            "`{shown}/Cargo.toml` names `colibri-runtime` by {how}, which would build a second copy of the runtime next to the runner's; write `colibri-runtime = \"0.1\"` (or `{{ version = \"0.1\", default-features = false }}`) and the runner patches it to its own"
         ));
     }
     Ok(name.to_string())
@@ -327,24 +327,7 @@ fn cargo_toml(engine: &Engine, crates: &[&BindingCrate]) -> Result<String, Strin
         let _ = writeln!(out, "{} = {}", alias(c), dependency_table(c)?);
     }
     out.push_str("\n# Binding crates name `colibri-runtime = \"0.1\"`; this is the one runtime they get.\n[patch.crates-io]\n");
-    match engine {
-        Engine::Path(root) => {
-            let runtime = member_path(root, "colibri-runtime");
-            let _ = writeln!(
-                out,
-                "colibri-runtime = {{ path = {} }}",
-                quote_path(&runtime)?
-            );
-        }
-        Engine::Git { url, rev } => {
-            let _ = writeln!(
-                out,
-                "colibri-runtime = {{ git = {}, rev = {} }}",
-                quote(url),
-                quote(rev)
-            );
-        }
-    }
+    out.push_str(&runtime_patch(engine)?);
     // `colibri run` builds `colibri-run`, `colibri build` builds `release` (as `colibri` itself
     // is built). A binding's panic must reach the host boundary, so both unwind.
     out.push_str(
@@ -352,6 +335,23 @@ fn cargo_toml(engine: &Engine, crates: &[&BindingCrate]) -> Result<String, Strin
          [profile.release]\nlto = \"fat\"\ncodegen-units = 1\nstrip = true\npanic = \"unwind\"\n",
     );
     Ok(out)
+}
+
+/// The line that patches `colibri-runtime` to the engine source: the one in the runner's
+/// `[patch.crates-io]`, and in the `.cargo/config.toml` of a binding crate (see
+/// [`super::cargoconf`]), so that both build the same runtime.
+pub(super) fn runtime_patch(engine: &Engine) -> Result<String, String> {
+    Ok(match engine {
+        Engine::Path(root) => {
+            let runtime = member_path(root, "colibri-runtime");
+            format!("colibri-runtime = {{ path = {} }}\n", quote_path(&runtime)?)
+        }
+        Engine::Git { url, rev } => format!(
+            "colibri-runtime = {{ git = {}, rev = {} }}\n",
+            quote(url),
+            quote(rev)
+        ),
+    })
 }
 
 /// `<root>/crates/<member>`, always joined with `/` (cargo reads it on every platform).

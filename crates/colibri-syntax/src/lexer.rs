@@ -16,9 +16,30 @@ pub fn lex(file: FileId, src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
         tokens: Vec::new(),
         diags: Vec::new(),
         hole_depth: 0,
+        escaped_quotes: Vec::new(),
     };
     lexer.run();
     (lexer.tokens, lexer.diags)
+}
+
+/// The byte offsets of the `\"` pairs that open or close a string written with escaped quotes
+/// in the text of an interpolation hole (`f(\"k\")` has two). Only the hole's own level counts:
+/// a `\"` inside a plain nested string or a char literal is not one of them.
+pub(crate) fn escaped_quote_offsets(file: FileId, hole: &str) -> Vec<usize> {
+    let closed = format!("{hole}}}");
+    let mut lexer = Lexer {
+        file,
+        src: &closed,
+        pos: 0,
+        tokens: Vec::new(),
+        diags: Vec::new(),
+        hole_depth: 0,
+        escaped_quotes: Vec::new(),
+    };
+    // A hole that does not scan to its end is reported when it is lexed; the quotes found up to
+    // there are still the ones to rewrite.
+    let _ = lexer.scan_hole(true);
+    lexer.escaped_quotes
 }
 
 fn is_ident_start(c: char) -> bool {
@@ -54,6 +75,9 @@ struct Lexer<'a> {
     /// How many interpolation holes deep the scan is (strings inside holes
     /// inside strings ...).
     hole_depth: u32,
+    /// Offsets of the escaped quotes `skip_escaped_string` met at the top level of a hole scan
+    /// (only `escaped_quote_offsets` reads them).
+    escaped_quotes: Vec<usize>,
 }
 
 /// Holes nested deeper than this are reported as unterminated, so hostile
@@ -739,6 +763,9 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                 }
                 '"' => self.skip_nested_string(multi)?,
+                // `\"k\"`: a string whose quotes are escaped, as they are in the string around
+                // the hole (see `hole_quotes` in `lib.rs`, which asks `escaped_quote_offsets`).
+                '\\' if self.rest().starts_with("\\\"") => self.skip_escaped_string(multi)?,
                 '\'' => self.skip_char_literal(),
                 ':' if depth == 0 => {
                     // The rest up to the closing `}` is the format spec.
@@ -781,6 +808,30 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                     self.scan_hole(multi)?;
                 }
+                '\n' if !multi => return None,
+                c => self.pos += c.len_utf8(),
+            }
+        }
+    }
+
+    /// Skips a string literal written with escaped quotes inside a hole (`pos` at the `\` of
+    /// its opening `\"`), up to and including the closing `\"`. `None` if it never closes.
+    fn skip_escaped_string(&mut self, multi: bool) -> Option<()> {
+        let top = self.hole_depth == 1;
+        if top {
+            self.escaped_quotes.push(self.pos);
+        }
+        self.pos += 2;
+        loop {
+            match self.peek()? {
+                '\\' if self.rest().starts_with("\\\"") => {
+                    if top {
+                        self.escaped_quotes.push(self.pos);
+                    }
+                    self.pos += 2;
+                    return Some(());
+                }
+                '\\' => self.skip_escape(),
                 '\n' if !multi => return None,
                 c => self.pos += c.len_utf8(),
             }

@@ -1,0 +1,13 @@
+struct A {
+    @skip_none n: int // error: the `@skip_none` field `n` is not optional, so it is never `none`
+}
+
+struct B {
+    @skip @skip_none m: int? // error: a `@skip` field is never written, so `@skip_none` does nothing on it
+}
+
+struct C {
+    @skip_none(1) o: int? // error: `@skip_none` takes no arguments
+}
+
+fn main() {}

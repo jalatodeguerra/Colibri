@@ -58,7 +58,7 @@ Needs the `os` capability.
 fn set_env(name: str, value: str)
 ```
 
-Sets a variable for this program and for the programs it starts. It never changes the environment of the process itself.
+Sets a variable for this program: `os.env` and `os.vars` give the new value from then on, and the programs it starts (`process`) get it. It changes the program's own view only: the environment of the operating-system process, which other programs and the shell that started it see, is not touched, and a thread task does not see it: it starts from the environment of the process, not from the `set_env` calls of the code that started it.
 
 Needs the `os` capability.
 
@@ -77,6 +77,26 @@ fn temp_dir() -> str
 ```
 
 The folder for temporary files.
+
+Needs the `os` capability.
+
+### `exe_path`
+
+```text
+fn exe_path() -> Result[str]
+```
+
+The path of the running executable, as the system reports it (a link is followed on Linux). It is the process's own file, whatever the program is: for a program started with `colibri run` or `colibri test` it is the `colibri` tool itself (or the project runner it delegates to), and for an application that embeds the language it is the application. For the folder of the program use `program_dir`, which is also the executable's folder in a program made by `colibri build` (that executable is the program). An error if the system cannot say.
+
+Needs the `os` capability.
+
+### `program_dir`
+
+```text
+fn program_dir() -> Result[str]
+```
+
+The folder the program lives in, as an absolute path, so that it can load files that sit next to it whatever `cwd` is. What it is depends on how the program was started: `colibri run` and `colibri test` of a package give the package folder, of a script the folder that holds the script; an executable made by `colibri build` gives the folder of the executable (the sources are inside it, not on disk); a thread task sees the same folder as `main`. A program without a folder gets `os.Error.NotFound`: the REPL, and an application that embeds the language and did not set `StdConfig.program_dir`. Files that `[build] assets` lists are read with `assets`, which also works in a built executable; `program_dir` is for the files that are not packed.
 
 Needs the `os` capability.
 

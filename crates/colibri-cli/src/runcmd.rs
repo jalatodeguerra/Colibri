@@ -58,13 +58,14 @@ pub fn build_run_vm(
     track_leaks: bool,
     out: Box<dyn io::Write + Send>,
 ) -> colibri::Vm {
-    crate::build_vm_with_assets(
+    crate::build_vm_in(
         crate::vm_builder()
             .allow_all()
             .track_leaks(track_leaks)
             .stdout_shared(out),
         args,
         Some(crate::assets::factory_for_entry(file)),
+        crate::assets::program_dir(file),
     )
 }
 
@@ -86,7 +87,13 @@ pub fn run_pack(pack: crate::pack::Pack, file: std::fs::File, args: Vec<String>)
             },
         })
     };
-    let mut vm = crate::build_vm_with_assets(crate::vm_builder().allow_all(), args, Some(assets));
+    // A built program lives where its executable is; the sources are inside it.
+    // (`current_exe` may be a link, as on macOS: the real folder is the one that counts.)
+    let dir = std::env::current_exe().ok().and_then(|exe| {
+        let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+        crate::assets::real_dir(exe.parent()?)
+    });
+    let mut vm = crate::build_vm_in(crate::vm_builder().allow_all(), args, Some(assets), dir);
     let color = io::stderr().is_terminal();
     vm.on_warnings(move |report| eprint!("{}", report.render(color)));
     let loaded = match &start {

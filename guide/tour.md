@@ -55,7 +55,7 @@ line with the operator (`let c = a -`) or wrap the expression in parentheses to 
 
 A file with `fn main()` is a program. A file with no `main` is a script, whose top-level
 statements run from the top down. `main` may return `Result[()]`; an `err` prints the error and
-exits with code 1. After `main` returns, the run lasts until every coroutine has finished.
+exits with code 1. After `main` returns, the run lasts until every coroutine has finished: one that waits for a timer, a subprocess, a socket or a host function's background work keeps the program running until that is over. To end the program earlier, `cancel()` the coroutines (the wait ends at once and the coroutine unwinds, running its `defer`s) or call `os.exit`.
 
 ```colibri
 fn main() -> Result[()] {
@@ -219,7 +219,8 @@ none
 ## Strings
 
 A `str` is immutable UTF-8. `{expr}` interpolates any value that can be shown, with an optional
-format after `:`. `{{` and `}}` are literal braces. Raw strings (`r"..."`, `r#"..."#`) do not
+format after `:`. `{{` and `}}` are literal braces, and so are the escapes `\{` and `\}`, which read better
+when the text is JSON-like: `"\{\"id\": {id}\}"` is `{"id": 5}` for an `id` of 5. A hole may hold string literals: `"{name("k")}"`, and also `"{name(\"k\")}"` with the quotes escaped like the ones around it (the string inside such a hole holds no other `\"`). Raw strings (`r"..."`, `r#"..."#`) do not
 interpolate or escape, and `"""` strings span lines. Indexing a string by integer is not
 allowed; slice by byte range or iterate `chars()`.
 
@@ -906,6 +907,12 @@ error: loading nope: cannot read `nope`: no such file or directory
 Postfix `?` binds tightest, and `or` binds looser than every other binary operator and chains:
 `cache.get(k) or disk.load(k) or 0`. An unused `Result` is a warning; `let _ = f()` says it is
 on purpose. A function that returns `Result[()]` and reaches its end returns `ok(())`.
+
+The handler after `or` may be one `return`, `break` or `continue` instead of a block, with or
+without the error name: `let n = parse(s) or return err("bad number")`, `let n = parse(s) or continue`,
+`let n = parse(s) or |e| return err("bad number: {e}")`. A bare `return` is for a function that
+returns `()`; any other needs its value, as everywhere. It is the same as the block with that one
+statement, and `colibri fmt` keeps whichever form you wrote.
 
 ## Panics and `defer`
 
@@ -1666,7 +1673,7 @@ Things to know:
 ## Bytes and JSON
 
 `Bytes` is an immutable byte string that needs no import, and `BytesBuilder` builds one. `json`
-encodes any value and decodes into a type, with `@rename` and `@skip` attributes for the shape of
+encodes any value and decodes into a type, with `@rename`, `@skip` and `@skip_none` attributes for the shape of
 the document; `json.Value` is for a document of unknown shape.
 
 ```colibri

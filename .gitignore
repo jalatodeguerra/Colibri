@@ -3,3 +3,8 @@ examples/apps/sitegen/example/public/
 examples/apps/linkbox/*.db*
 examples/apps/logscan/logscan
 examples/apps/sitegen/example/content/generated/
+# What `cargo check` in a binding crate of the example writes (the project's lock is colibri.rust.lock).
+/examples/bindings/native/Cargo.lock
+# What `colibri bindings` and `cargo` write in the sqlite package's crate when it is used by path.
+/packages/sqlite/native/.cargo/
+/packages/sqlite/native/Cargo.lock

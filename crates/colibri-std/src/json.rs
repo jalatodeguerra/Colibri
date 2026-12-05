@@ -372,6 +372,11 @@ fn shape_hint(v: &VariantDef) -> String {
     }
 }
 
+/// Whether `v` is the `none` of an `Option`.
+fn is_none(v: &Value) -> bool {
+    matches!(v.kind(), ValueKind::Enum { ty, payload, .. } if ty == OPTION_TYPE && payload.is_empty())
+}
+
 /// The name of a struct or enum, for messages.
 fn type_name(defs: &[TypeDef], id: TypeId) -> String {
     defs.get(id.0 as usize)
@@ -462,11 +467,12 @@ impl Encoder<'_, '_> {
             ValueKind::Struct { ty, fields } => {
                 let def = self.defs.get(ty.0 as usize);
                 // `(key, skipped)` of each field; `@rename` gives the key, `@skip` leaves it out.
-                let keys: Vec<(String, bool)> = def
+                // `@skip_none` leaves the field out too while its value is `none`.
+                let keys: Vec<(String, bool, bool)> = def
                     .map(|d| {
                         d.fields()
                             .iter()
-                            .map(|f| (f.key().to_string(), f.skip))
+                            .map(|f| (f.key().to_string(), f.skip, f.skip_none))
                             .collect()
                     })
                     .unwrap_or_default();
@@ -479,8 +485,8 @@ impl Encoder<'_, '_> {
                 let pairs: Vec<(String, Value)> = keys
                     .into_iter()
                     .zip(fields)
-                    .filter(|((_, skipped), _)| !skipped)
-                    .map(|((key, _), v)| (key, v))
+                    .filter(|((_, skipped, skip_none), v)| !skipped && !(*skip_none && is_none(v)))
+                    .map(|((key, _, _), v)| (key, v))
                     .collect();
                 self.sequence(('{', '}'), pairs, level, |e, (name, v), l| {
                     e.key(&name);

@@ -62,6 +62,18 @@ pub fn bindings(env: &Env, args: &Args<'_>) -> Result<bool, String> {
     if let Some(out) = args.output {
         copy_runner(&runner, out)?;
     }
+    // The crates' own `.cargo/config.toml`, so that cargo and rust-analyzer work in them. Only a
+    // command that writes: `--check` leaves the project alone.
+    if !args.check {
+        match super::engine::resolve(&env.engine) {
+            Ok(engine) => {
+                for line in super::cargoconf::write_all(&engine, &found) {
+                    eprintln!("{line}");
+                }
+            }
+            Err(e) => eprintln!("warning: no `.cargo/config.toml` for the binding crates: {e}"),
+        }
+    }
     // Asked live: what this command says is what the runner says now, whatever was kept before.
     let report = write_interfaces_with(&runner, &found, args.check, true)?;
     for path in &report.changed {
@@ -144,7 +156,9 @@ pub fn write_interfaces_with(
         }
         let mut report = Report::default();
         for (b, text) in found.iter().zip(texts) {
-            let same = std::fs::read_to_string(&b.interface).is_ok_and(|old| old == text);
+            // A checkout with `core.autocrlf` has CRLF: the same text, so not a difference.
+            let same = std::fs::read_to_string(&b.interface)
+                .is_ok_and(|old| old.replace("\r\n", "\n") == text.replace("\r\n", "\n"));
             if same {
                 continue;
             }

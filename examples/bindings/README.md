@@ -8,6 +8,7 @@ A package whose Colibri program calls a Rust crate of its own (`native/`), which
 |------|------------|
 | `colibri.toml` | the package; `native = { path = "native/" }` under `[rust-dependencies]` |
 | `native/` | the Rust crate (`#[colibri::export]` functions and the `Table` class) |
+| `native/.cargo/config.toml` | patches `colibri-runtime` to this repository's source, so that `cargo check`, `cargo test` and rust-analyzer work in `native/` (a project of your own gets one from `colibri bindings`) |
 | `native.cbi` | the interface of `native`, written by `colibri bindings`; commit it, so that `colibri check` and editors need no Rust |
 | `colibri.rust.lock` | the crate versions cargo chose for the runner; commit it |
 | `main.colibri` | prints an aligned table of mixed-script text (`expected.txt` is its output) |

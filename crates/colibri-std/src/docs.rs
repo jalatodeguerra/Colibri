@@ -233,7 +233,7 @@ const FS: Table = &[
     ),
     (
         "rename",
-        "Moves `from` to `to`, a file or a folder. Whether an existing `to` is replaced is up to the system.",
+        "Moves `from` to `to`, a file or a folder. When `from` is a file and `to` is an existing file, `to` is replaced, on Linux, macOS and Windows alike (Windows asks for `MOVEFILE_REPLACE_EXISTING`, which the standard library does), so writing a temporary file next to the target and renaming it over the target is how to save a file in one step: a reader sees the old file or the new one. Keep both in the same folder, or at least on the same volume: a move between volumes is an error, it does not copy. What is not promised: a file over an existing folder, or a folder over a non-empty folder, is an error, and a folder over an empty folder depends on the system. A file that another program holds open may refuse to be replaced on Windows (`fs.Error.PermissionDenied`).",
     ),
     ("open", "Opens a file for reading, piece by piece."),
     (
@@ -301,7 +301,7 @@ const OS: Table = &[
     ),
     (
         "set_env",
-        "Sets a variable for this program and for the programs it starts. It never changes the environment of the process itself.",
+        "Sets a variable for this program: `os.env` and `os.vars` give the new value from then on, and the programs it starts (`process`) get it. It changes the program's own view only: the environment of the operating-system process, which other programs and the shell that started it see, is not touched, and a thread task does not see it: it starts from the environment of the process, not from the `set_env` calls of the code that started it.",
     ),
     (
         "args",
@@ -309,6 +309,14 @@ const OS: Table = &[
     ),
     ("temp_dir", "The folder for temporary files."),
     ("cwd", "The current folder."),
+    (
+        "exe_path",
+        "The path of the running executable, as the system reports it (a link is followed on Linux). It is the process's own file, whatever the program is: for a program started with `colibri run` or `colibri test` it is the `colibri` tool itself (or the project runner it delegates to), and for an application that embeds the language it is the application. For the folder of the program use `program_dir`, which is also the executable's folder in a program made by `colibri build` (that executable is the program). An error if the system cannot say.",
+    ),
+    (
+        "program_dir",
+        "The folder the program lives in, as an absolute path, so that it can load files that sit next to it whatever `cwd` is. What it is depends on how the program was started: `colibri run` and `colibri test` of a package give the package folder, of a script the folder that holds the script; an executable made by `colibri build` gives the folder of the executable (the sources are inside it, not on disk); a thread task sees the same folder as `main`. A program without a folder gets `os.Error.NotFound`: the REPL, and an application that embeds the language and did not set `StdConfig.program_dir`. Files that `[build] assets` lists are read with `assets`, which also works in a built executable; `program_dir` is for the files that are not packed.",
+    ),
     (
         "cpu_count",
         "The number of threads this program can run at once, at least 1: what the system lets the process use (the CPU affinity and the container's CPU limit), which can be less than the machine has. A program that starts tasks for a fixed amount of work can size its pool from it.",
@@ -635,7 +643,7 @@ const JSON: Table = &[
     ),
     (
         "encode",
-        "Writes any value as compact JSON text. A struct is an object with its field names (`@rename` changes one, `@skip` leaves one out), a `Map[str, V]` is an object, a list is an array, and an `enum` variant without data is its name as a string.",
+        "Writes any value as compact JSON text. A struct is an object with its field names (`@rename` changes one, `@skip` leaves one out, `@skip_none` leaves an optional one out while it is `none`), a `Map[str, V]` is an object, a list is an array, and an `enum` variant without data is its name as a string.",
     ),
     ("pretty", "Like `encode`, indented over several lines."),
     ("parse", "Reads JSON text into a `Value` without a type."),

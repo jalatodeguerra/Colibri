@@ -1011,3 +1011,33 @@ fn thread_tasks_channels_and_shared_format_like_any_call() {
         "fn main() {\n    let t = task.run(fn() { print(1) })\n    let ch = Channel[int](capacity: 4)\n    let s = Shared([1, 2])\n    for x in ch { print(x) }\n    let r: Result[int]? = t.try_join()\n}\n",
     );
 }
+
+#[test]
+fn a_handler_after_or_keeps_the_form_it_was_written_in() {
+    // Bare: no braces in the source, none in the output.
+    check(
+        "fn f()->int{\nlet n=g() or return   0\nlet m=g() or |e| return   1\nfor x in xs{\nlet a=h() or continue\nlet b=h() or |e|  break\n}\nn+m}\n",
+        "fn f() -> int {\n    let n = g() or return 0\n    let m = g() or |e| return 1\n    for x in xs {\n        let a = h() or continue\n        let b = h() or |e| break\n    }\n    n + m\n}\n",
+    );
+    // Braced: the block stays a block, even with just one statement.
+    check(
+        "fn f()->int{\nlet n=g() or{return 0}\nlet m=g() or |e|{return 1}\nn+m}\n",
+        "fn f() -> int {\n    let n = g() or { return 0 }\n    let m = g() or |e| { return 1 }\n    n + m\n}\n",
+    );
+}
+
+#[test]
+fn a_bare_or_return_keeps_its_trailing_comment() {
+    check(
+        "fn f()->int{\nlet n=g() or return 0 // keep me\nn}\n",
+        "fn f() -> int {\n    let n = g() or return 0 // keep me\n    n\n}\n",
+    );
+    check(
+        "fn f()->int{\nlet n=g() or |e| return 0   // keep me\nn}\n",
+        "fn f() -> int {\n    let n = g() or |e| return 0 // keep me\n    n\n}\n",
+    );
+    check(
+        "fn f()->int{\nlet n=g() or {\nreturn 0 // keep me\n}\nn}\n",
+        "fn f() -> int {\n    let n = g() or {\n        return 0 // keep me\n    }\n    n\n}\n",
+    );
+}

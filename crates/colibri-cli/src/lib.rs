@@ -29,6 +29,7 @@ pub mod testcmd;
 pub mod watch;
 pub mod webbuild;
 
+use std::path::PathBuf;
 use std::thread;
 
 #[doc(hidden)]
@@ -84,8 +85,20 @@ pub fn build_vm_with_assets(
     args: Vec<String>,
     assets: Option<colibri_std::Factory<Box<dyn colibri_std::AssetSource>>>,
 ) -> colibri_runtime::Vm {
+    build_vm_in(builder, args, assets, None)
+}
+
+/// [`build_vm_with_assets`] for a program that lives in `program_dir` (what `os.program_dir()`
+/// returns; `None` for a program with no folder).
+pub fn build_vm_in(
+    builder: colibri_runtime::VmBuilder,
+    args: Vec<String>,
+    assets: Option<colibri_std::Factory<Box<dyn colibri_std::AssetSource>>>,
+    program_dir: Option<PathBuf>,
+) -> colibri_runtime::Vm {
     let config = colibri_std::StdConfig {
         args,
+        program_dir,
         assets: assets.as_ref().map(|make| make()),
         // The command line tool is the program's process: `os.interrupted()` may take the
         // process's Ctrl-C and `SIGTERM`. (A library user's `Vm` leaves them to the host.)

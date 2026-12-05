@@ -53,6 +53,7 @@ fn field(name: &str) -> colibri_check::hir::FieldDef {
         default: None,
         rename: None,
         skip: false,
+        skip_none: false,
     }
 }
 

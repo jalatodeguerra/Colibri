@@ -68,7 +68,7 @@ stop_watch() {
 cleanup() {
   stop_watch || true
   if [ -f "$WORK/ticker.original" ]; then cp "$WORK/ticker.original" "$HERE/ticker.colibri"; fi
-  rm -f "$HERE/ticker.colibri.saving"
+  rm -f "$HERE/ticker.colibri.saving" "$HERE/native/Cargo.lock"
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -92,6 +92,9 @@ step "colibri bindings --check (builds the runner the first time)"
 start=$(date +%s)
 "$COLIBRI" bindings --check
 echo "runner ready after $(( $(date +%s) - start )) s"
+
+step "the binding crate builds on its own (native/.cargo/config.toml patches colibri-runtime)"
+(cd native && CARGO_TARGET_DIR="$WORK/native-target" cargo check)
 
 step "colibri fmt --check"
 "$COLIBRI" fmt --check .

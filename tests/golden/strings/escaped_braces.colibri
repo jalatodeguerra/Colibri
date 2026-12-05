@@ -1,0 +1,20 @@
+// `\{` and `\}` are literal braces in a normal string, next to `{{` and `}}`.
+fn main() {
+    let x = 5
+    let name = "ann"
+    print("\{ {x} \}")
+    print("\{\"name\": \"{name}\", \"n\": {x}\}")
+    print("one \{ alone")
+    print("""
+    \{"x": {x}\}
+    """)
+    print("{{x}} \{x\} {x}")
+    print("\{".len())
+}
+
+// expect: { 5 }
+// expect: {"name": "ann", "n": 5}
+// expect: one { alone
+// expect: {"x": 5}
+// expect: {x} {x} 5
+// expect: 1

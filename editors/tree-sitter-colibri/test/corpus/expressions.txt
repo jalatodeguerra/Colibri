@@ -182,3 +182,38 @@ let f = none
   (let_declaration
     (identifier)
     (none)))
+
+==================
+or with a bare return, break or continue
+==================
+
+let a = f() or return 0
+let b = f() or |e| break
+let c = f() or continue
+
+---
+
+(source_file
+  (let_declaration
+    (identifier)
+    (or_expression
+      (call_expression
+        (identifier)
+        (arguments))
+      (return_statement
+        (integer_literal))))
+  (let_declaration
+    (identifier)
+    (or_expression
+      (call_expression
+        (identifier)
+        (arguments))
+      (identifier)
+      (break_statement)))
+  (let_declaration
+    (identifier)
+    (or_expression
+      (call_expression
+        (identifier)
+        (arguments))
+      (continue_statement))))

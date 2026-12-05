@@ -92,6 +92,9 @@ const STR_METHODS: &[&str] = &[
     "replace",
     "find",
     "rfind",
+    "find_from",
+    "is_char_boundary",
+    "get",
     "split_once",
     "rsplit_once",
     "pad_left",
@@ -293,6 +296,21 @@ fn str_sig(name: &str) -> Option<Sig> {
         ),
         "find" => sig(Builtin::StrFind, vec![("sub", text)], optional(Ty::INT)),
         "rfind" => sig(Builtin::StrRFind, vec![("sub", text)], optional(Ty::INT)),
+        "find_from" => sig(
+            Builtin::StrFindFrom,
+            vec![("sub", text), ("start", Ty::INT)],
+            optional(Ty::INT),
+        ),
+        "is_char_boundary" => sig(
+            Builtin::StrIsCharBoundary,
+            vec![("index", Ty::INT)],
+            Ty::Bool,
+        ),
+        "get" => sig(
+            Builtin::StrGet,
+            vec![("range", Ty::Range(Box::new(Ty::INT)))],
+            optional(Ty::Str),
+        ),
         "split_once" => sig(
             Builtin::StrSplitOnce,
             vec![("sep", text)],

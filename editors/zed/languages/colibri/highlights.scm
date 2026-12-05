@@ -70,6 +70,7 @@
 (none) @constant.builtin
 (none_pattern) @constant.builtin
 (string_literal) @string
+(escaped_string_literal) @string
 (string_content) @string
 (raw_string_literal) @string
 (char_literal) @string

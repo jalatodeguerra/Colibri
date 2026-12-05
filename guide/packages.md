@@ -17,16 +17,18 @@ the [tour](tour.md#modules-and-packages) has the short version.
 
 ## A new package
 
-`colibri new NAME` makes the folder `NAME` (it must not exist, or be empty) with a manifest and a
-`main.colibri` that has a test in it:
+`colibri new NAME` makes the folder `NAME` (it must not exist, or be empty) with a manifest, a
+`main.colibri` that has a test in it, and a `.gitattributes` that keeps `*.colibri`, `*.cbi` and the
+manifest and lock files with LF line ends in a Windows checkout (`core.autocrlf` would turn them
+into CRLF, which a `.cbi` can do without but a diff cannot):
 
 ```console
 $ colibri new hello
 Created the package in `hello`.
 Try:  cd hello && colibri run && colibri test
 $ cd hello
-$ ls
-colibri.toml  main.colibri
+$ ls -A
+.gitattributes  colibri.toml  main.colibri
 $ cat colibri.toml
 [package]
 name = "hello"

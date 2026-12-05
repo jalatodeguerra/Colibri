@@ -1844,7 +1844,14 @@ impl<'a> Fmt<'a> {
                 if let Some(b) = binding {
                     parts.push(text(format!("|{}| ", b.name)));
                 }
-                parts.push(self.block(handler));
+                // `or return x` written without braces (the parser makes a block of that one
+                // statement whose span is the statement's) keeps its bare form.
+                match handler.stmts.as_slice() {
+                    [only] if handler.tail.is_none() && handler.span == only.span => {
+                        parts.push(self.stmt(only));
+                    }
+                    _ => parts.push(self.block(handler)),
+                }
                 concat(parts)
             }
             ExprKind::Call { .. }

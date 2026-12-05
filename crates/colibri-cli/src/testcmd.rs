@@ -47,6 +47,7 @@ pub fn build_test_vm(options: &Options, captured: &colibri::SyncBuffer) -> colib
     let assets = crate::assets::factory_for_entry(&options.path);
     let config = colibri_std::StdConfig {
         assets: Some(assets()),
+        program_dir: crate::assets::program_dir(&options.path),
         ..colibri_std::StdConfig::default()
     };
     let mut worker = colibri_std::WorkerStd::from_config(&config).with_assets(move || assets());

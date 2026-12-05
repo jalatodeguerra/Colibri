@@ -341,6 +341,9 @@ pub struct Externals {
     tokens: HashMap<u64, Arc<CancelToken>>,
     /// Finished, not yet collected by the waiter.
     completed: HashSet<u64>,
+    /// The operations in `pending` whose waiter does not keep the program alive: at the end of
+    /// the program the waiter is cancelled and the work is left behind.
+    background: HashSet<u64>,
 }
 
 impl Externals {
@@ -372,6 +375,7 @@ impl Externals {
             pending: HashSet::new(),
             tokens: HashMap::new(),
             completed: HashSet::new(),
+            background: HashSet::new(),
         }
     }
 
@@ -379,6 +383,20 @@ impl Externals {
     pub fn forget(&mut self, id: u64) {
         self.pending.remove(&id);
         self.tokens.remove(&id);
+        self.background.remove(&id);
+    }
+
+    /// Marks the operation `op` as one that does not keep the program alive while its waiter
+    /// waits for it (the scheduler's `waits_in_background`).
+    pub fn mark_background(&mut self, op: u64) {
+        if self.pending.contains(&op) {
+            self.background.insert(op);
+        }
+    }
+
+    /// Whether `op` was marked with [`Externals::mark_background`].
+    pub fn is_background(&self, op: u64) -> bool {
+        self.background.contains(&op)
     }
 
     fn note(&mut self, id: u64) {

@@ -10,6 +10,32 @@ import json
 
 Back to the [standard library index](README.md).
 
+## A field named `type`
+
+Many JSON messages have a `type` field, and `type` is a keyword in Colibri, so it cannot be the name of a field. `@rename("type")` gives the field another name in Colibri (`kind` here) and keeps `type` as the JSON key, for decoding and for encoding:
+
+```colibri
+import json
+
+struct Message {
+    @rename("type") kind: str
+    text: str
+}
+
+fn main() {
+    let m = json.decode[Message](r"""{"type": "greeting", "text": "hi"}""").expect("decodes")
+    print(m.kind)
+    print(json.encode(m).expect("encodes"))
+}
+```
+
+```output
+greeting
+{"type":"greeting","text":"hi"}
+```
+
+`@skip` leaves a field out of the JSON altogether. `@skip_none` is for an optional field: while it is `none` the key is absent (without the attribute an optional field is written as `null`), and when it has a value the field is written as usual. Decoding reads an absent key as `none` either way. `@skip_none` goes with `@rename` in either order: `@skip_none @rename("type") kind: str?`. The field's type has to be optional where it is declared (an alias of `X?` counts); a field of a generic struct whose type is a type parameter, `@skip_none v: T`, is refused even if `T` is an optional type where the struct is used.
+
 ## Types
 
 ### `Error`
@@ -212,7 +238,7 @@ The entries of a map, or `none` for another kind.
 fn encode[T](value: T) -> Result[str]
 ```
 
-Writes any value as compact JSON text. A struct is an object with its field names (`@rename` changes one, `@skip` leaves one out), a `Map[str, V]` is an object, a list is an array, and an `enum` variant without data is its name as a string.
+Writes any value as compact JSON text. A struct is an object with its field names (`@rename` changes one, `@skip` leaves one out, `@skip_none` leaves an optional one out while it is `none`), a `Map[str, V]` is an object, a list is an array, and an `enum` variant without data is its name as a string.
 
 ### `pretty`
 

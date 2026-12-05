@@ -399,6 +399,13 @@ fn bindings_writes_the_interface_and_check_compares() {
     );
     // Fresh: passes and changes nothing.
     assert!(command::bindings(&env, &args(true)).unwrap());
+    // The same text with CRLF line ends (a Windows checkout with `core.autocrlf`) is not stale,
+    // and is not rewritten.
+    let crlf = text.replace('\n', "\r\n");
+    fs::write(&cbi, &crlf).unwrap();
+    assert!(command::bindings(&env, &args(true)).unwrap());
+    assert!(command::bindings(&env, &args(false)).unwrap());
+    assert_eq!(fs::read_to_string(&cbi).unwrap(), crlf);
     // Stale: fails and is not touched.
     fs::write(&cbi, "old\n").unwrap();
     assert!(!command::bindings(&env, &args(true)).unwrap());
@@ -409,6 +416,58 @@ fn bindings_writes_the_interface_and_check_compares() {
     // The cargo calls: the `--check` without a lock builds (it cannot write the lock it
     // resolved, so the next call does not find that runner), the write builds, the rest hit.
     assert_eq!(p.calls().len(), 2);
+}
+
+#[test]
+fn bindings_writes_the_cargo_config_of_the_crate_and_the_runner_stays_valid() {
+    let p = Project::new("cargo-config");
+    let env = p.env(&[]);
+    let args = |check| Args {
+        path: &p.root,
+        release: false,
+        output: None,
+        check,
+        deps: DepFlags::default(),
+    };
+    let config = p.real_root().join("native/.cargo/config.toml");
+    // `--check` writes nothing.
+    command::bindings(&env, &args(true)).unwrap();
+    assert!(!config.exists());
+    command::bindings(&env, &args(false)).unwrap();
+    let text = fs::read_to_string(&config).unwrap();
+    assert!(
+        text.contains("[patch.crates-io]\ncolibri-runtime = { path = ")
+            && text.contains("colibri-runtime"),
+        "{text}"
+    );
+    // The patch is the one the runner's own manifest has.
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("colibri-runtime = "))
+        .unwrap();
+    let manifests = fs::read_dir(p.root.join("cache/runners")).unwrap();
+    let runner_manifest: String = manifests
+        .filter_map(Result::ok)
+        .filter_map(|e| fs::read_to_string(e.path().join("Cargo.toml")).ok())
+        .collect();
+    assert!(runner_manifest.contains(line), "{runner_manifest}");
+    // What cargo leaves in the crate when it works there (the file above, a lock of its own) is
+    // not an edit of the crate: the runner is not built again for it.
+    let calls = p.calls().len();
+    p.write(
+        "native/Cargo.lock",
+        "# written by a cargo run in the crate\n",
+    );
+    let again = p.ensure(&env, RUN).unwrap();
+    assert!(
+        !again.built,
+        "a `.cargo` folder or a `Cargo.lock` counts as an edit of the crate"
+    );
+    assert_eq!(p.calls().len(), calls);
+    // A file of the user's is kept.
+    fs::write(&config, "[build]\njobs = 1\n").unwrap();
+    command::bindings(&env, &args(false)).unwrap();
+    assert_eq!(fs::read_to_string(&config).unwrap(), "[build]\njobs = 1\n");
 }
 
 #[test]

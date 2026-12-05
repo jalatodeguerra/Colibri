@@ -183,13 +183,13 @@ const POSITIONS: &[(&str, &str, &str)] = &[
     ("stmt", "{A}\nprint(1)", ""),
     (
         "field",
-        "struct S {\n    {A}\n    x: int = 0\n}\nfn main() { {USE} }",
-        "let s = S { x: 1 }\nprint(s.x)",
+        "struct S {\n    {A}\n    x: int? = none\n}\nfn main() { {USE} }",
+        "let s = S { x: some(1) }\nprint(s.x)",
     ),
     (
         "class_field",
-        "class S {\n    {A}\n    x: int = 0\n}\nfn main() { {USE} }",
-        "let s = S { x: 1 }\nprint(s.x)",
+        "class S {\n    {A}\n    x: int? = none\n}\nfn main() { {USE} }",
+        "let s = S { x: some(1) }\nprint(s.x)",
     ),
     (
         "variant",
@@ -260,6 +260,7 @@ const ATTRIBUTES: &[&str] = &[
     "link(\"m\")",
     "rename(\"k\")",
     "skip",
+    "skip_none",
     "foo",
     "inline",
     "module",
@@ -315,7 +316,7 @@ fn reads(attr: &str, position: &str) -> bool {
     match attr {
         "repr(C)" => position == "struct",
         "link(\"m\")" => position == "extern",
-        "rename(\"k\")" | "skip" => position == "field" || position == "class_field",
+        "rename(\"k\")" | "skip" | "skip_none" => position == "field" || position == "class_field",
         _ => false,
     }
 }

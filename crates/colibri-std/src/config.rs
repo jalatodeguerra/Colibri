@@ -264,6 +264,12 @@ pub struct StdConfig {
     pub env: EnvSource,
     /// What `os.temp_dir()` returns; the system's temporary folder if `None`.
     pub temp_dir: Option<PathBuf>,
+    /// What `os.program_dir()` returns: the folder the program lives in (the package folder, or
+    /// the folder of the script; the executable's folder for a built program). The host decides:
+    /// `colibri run` and `colibri test` give the program's own folder, `colibri build`'s
+    /// executables their own. `None` (the default, and the REPL) means the program has no folder,
+    /// and `os.program_dir()` is `os.Error.NotFound`. Give an absolute path.
+    pub program_dir: Option<PathBuf>,
     /// The seed of the generator behind `rand.int(..)` and friends. `None` seeds it from the
     /// system clock, so every run differs until the script calls `rand.seed(n)`.
     pub seed: Option<u64>,
@@ -292,6 +298,7 @@ impl Default for StdConfig {
             args: Vec::new(),
             env: EnvSource::Process,
             temp_dir: None,
+            program_dir: None,
             seed: None,
             stdin: None,
             local_offset: None,
@@ -322,6 +329,7 @@ pub struct WorkerStd {
     args: Vec<String>,
     env: EnvSource,
     temp_dir: Option<PathBuf>,
+    program_dir: Option<PathBuf>,
     seed: Option<u64>,
     local_offset: Option<i32>,
     web: bool,
@@ -338,6 +346,7 @@ impl WorkerStd {
             args: config.args.clone(),
             env: config.env.clone(),
             temp_dir: config.temp_dir.clone(),
+            program_dir: config.program_dir.clone(),
             seed: config.seed,
             local_offset: config.local_offset,
             web: config.web,
@@ -390,6 +399,7 @@ impl WorkerStd {
             args: self.args.clone(),
             env: self.env.clone(),
             temp_dir: self.temp_dir.clone(),
+            program_dir: self.program_dir.clone(),
             seed: self.seed,
             stdin: Some(Box::new(std::io::empty())),
             local_offset: self.local_offset,
@@ -421,6 +431,7 @@ pub(crate) struct State {
     /// `os.set_env` writes here, never to the process: reads see it first.
     pub env_overrides: BTreeMap<String, String>,
     pub temp_dir: Option<PathBuf>,
+    pub program_dir: Option<PathBuf>,
     pub stdin: Option<Box<dyn BufRead>>,
     /// Where `io.eprint` and `io.eprintln` write, when a host has taken it (`set_stderr`).
     pub stderr: Option<Box<dyn std::io::Write>>,
@@ -447,6 +458,7 @@ impl State {
             env: config.env,
             env_overrides: BTreeMap::new(),
             temp_dir: config.temp_dir,
+            program_dir: config.program_dir,
             stdin: config.stdin,
             stderr: None,
             local_offset: config.local_offset,
@@ -472,6 +484,7 @@ mod tests {
             args: vec!["a".to_string()],
             env: EnvSource::Fixed(BTreeMap::from([("K".to_string(), "v".to_string())])),
             temp_dir: Some(PathBuf::from("/tmp/t")),
+            program_dir: Some(PathBuf::from("/app")),
             seed: Some(7),
             stdin: Some(Box::new(std::io::Cursor::new("main input\n"))),
             local_offset: Some(3600),
@@ -483,6 +496,7 @@ mod tests {
         assert_eq!(first.args, ["a"]);
         assert!(matches!(&first.env, EnvSource::Fixed(m) if m["K"] == "v"));
         assert_eq!(first.temp_dir, Some(PathBuf::from("/tmp/t")));
+        assert_eq!(first.program_dir, Some(PathBuf::from("/app")));
         assert_eq!(first.local_offset, Some(3600));
         // The worker's clock is the one the host chose.
         let mut clock = first.clock;

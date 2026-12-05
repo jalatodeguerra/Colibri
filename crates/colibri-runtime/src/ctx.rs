@@ -183,6 +183,42 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// [`Ctx::run_async`] for a wait that is not work of the program: a coroutine blocked in it
+    /// does **not** keep the program alive. When `main` has returned and every other coroutine
+    /// has finished or waits like this, the event loop ends, the coroutine is cancelled (the
+    /// host function unwinds, its destructors run) and `work` is left behind: its thread is
+    /// abandoned, and the program does not wait for it. Use it for what only the user or the
+    /// outside world ends and that the program does not need once it is done, such as a native
+    /// folder dialog or a connection that waits for the next event.
+    ///
+    /// It does not change how the program behaves otherwise: until then the coroutine is
+    /// suspended and the others run, a cancel of it is handled as for `run_async`, and a `main`
+    /// that joins it, or that itself waits in this call, still waits for the work (the run is
+    /// not over while `main` runs). Once `main` has returned, a coroutine that joins it waits
+    /// the same way and does not keep the program alive either: when nothing else is left, both
+    /// are cancelled. It does not help a thread task: a pool shutdown waits for its
+    /// workers. For a result that arrives on its own, a [`crate::StrChannel`] that the host
+    /// feeds is the other way: a coroutine that only receives from it does not keep the program
+    /// alive either.
+    pub fn run_async_background<R: Send + 'static>(
+        &mut self,
+        work: impl FnOnce() -> R + Send + 'static,
+    ) -> R {
+        match self.eng.await_external_in_background(move |_| work()) {
+            Ok(r) => r,
+            Err(colibri_core::external::ExternalError::Cancelled) => {
+                std::panic::resume_unwind(Box::new(RaisedCancel))
+            }
+            Err(colibri_core::external::ExternalError::Failure(info)) => {
+                std::panic::resume_unwind(Box::new(RaisedFailure(info)))
+            }
+            Err(
+                colibri_core::external::ExternalError::Failed(message)
+                | colibri_core::external::ExternalError::CannotStart(message),
+            ) => self.raise(message),
+        }
+    }
+
     /// Whether other coroutines keep running while [`Ctx::run_async`] (or
     /// [`Ctx::run_async_cancellable`]) waits: `true` in a coroutine and on the main fiber where
     /// it may run the event loop, `false` inside a `Drop` hook, a host function's callback, or a `Show`, `Eq`,

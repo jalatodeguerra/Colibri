@@ -127,6 +127,50 @@ pub trait StrOps: Engine {
                 text.rfind(&*need(self, fiber)?)
                     .map(|i| Value::Int(i as i64)),
             ),
+            Builtin::StrFindFrom => {
+                let (Some(Value::Int(start)), sub) = (args.get(2), need(self, fiber)?) else {
+                    return Err(self.internal(fiber, span, "ill-typed `find_from`"));
+                };
+                // A `start` that is no position of the string finds nothing, as `get` does.
+                let found = usize::try_from(*start)
+                    .ok()
+                    .filter(|&i| text.is_char_boundary(i))
+                    .and_then(|i| text[i..].find(&*sub).map(|at| Value::Int((i + at) as i64)));
+                self.core().option(found)
+            }
+            Builtin::StrIsCharBoundary => {
+                let Some(Value::Int(i)) = args.get(1) else {
+                    return Err(self.internal(fiber, span, "ill-typed `is_char_boundary`"));
+                };
+                Value::Bool(usize::try_from(*i).is_ok_and(|i| text.is_char_boundary(i)))
+            }
+            Builtin::StrGet => {
+                let Some(Value::Range(r)) = args.get(1) else {
+                    return Err(self.internal(fiber, span, "ill-typed `get`"));
+                };
+                let end = if r.inclusive {
+                    r.end.saturating_add(1)
+                } else {
+                    r.end
+                };
+                let bounds = usize::try_from(r.start)
+                    .ok()
+                    .zip(usize::try_from(end).ok())
+                    .filter(|&(lo, hi)| {
+                        lo <= hi
+                            && hi <= text.len()
+                            && text.is_char_boundary(lo)
+                            && text.is_char_boundary(hi)
+                    });
+                match bounds {
+                    Some((lo, hi)) => {
+                        let n = crate::builtin::bytes_steps(hi - lo);
+                        self.charge_bulk(fiber, span, n, Builtin::StrGet, hi - lo)?;
+                        self.core().option(Some(Value::str(&text[lo..hi])))
+                    }
+                    None => self.core().option(None),
+                }
+            }
             Builtin::StrSplitOnce | Builtin::StrRSplitOnce => {
                 let sep = need(self, fiber)?;
                 if sep.is_empty() {

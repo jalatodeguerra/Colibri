@@ -43,6 +43,13 @@ impl Dir {
         self.exec(cmd)
     }
 
+    /// `colibri args..` started in the folder `cwd` of this one.
+    fn colibri_from(&self, cwd: &str, args: &[&str]) -> Out {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_colibri"));
+        cmd.args(args).current_dir(self.path(cwd));
+        self.exec(cmd)
+    }
+
     /// A built executable of this folder, with `args`.
     fn built(&self, exe: &str, args: &[&str]) -> Out {
         let mut cmd = Command::new(self.path(exe));
@@ -51,9 +58,10 @@ impl Dir {
     }
 
     fn exec(&self, mut cmd: Command) -> Out {
-        git_env(&mut cmd, &self.path("gitconfig"))
-            .current_dir(&self.0)
-            .env("COLIBRI_HOME", self.path("home"));
+        if cmd.get_current_dir().is_none() {
+            cmd.current_dir(&self.0);
+        }
+        git_env(&mut cmd, &self.path("gitconfig")).env("COLIBRI_HOME", self.path("home"));
         let out = common::output_of(&mut cmd).expect("the program runs");
         Out {
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -545,4 +553,79 @@ fn a_git_dependency_is_inside_the_built_program() {
     };
     same(&run, &built);
     assert!(!dir.path("nowhere").exists());
+}
+
+const WHERE: &str = r#"import os
+
+fn main() {
+    print(os.program_dir().expect("a program folder"))
+    print(os.exe_path().expect("an executable"))
+}
+
+test "where it lives" {
+    print(os.program_dir().expect("a program folder"))
+}
+"#;
+
+/// The same place, whatever the spelling: `/tmp` may be a link, and Windows adds prefixes.
+fn same_place(printed: &str, expected: &Path) {
+    let printed = fs::canonicalize(printed).unwrap_or_else(|e| panic!("`{printed}`: {e}"));
+    assert_eq!(printed, fs::canonicalize(expected).unwrap());
+}
+
+#[test]
+fn the_program_folder_is_where_the_program_is_not_where_it_runs_from() {
+    let dir = Dir::new("program-dir");
+    dir.write("app/colibri.toml", "[package]\nname = \"app\"\n");
+    dir.write("app/main.colibri", WHERE);
+    dir.write("scripts/tool.colibri", WHERE);
+    dir.write("elsewhere/keep", "");
+    // A package folder, from another folder, by a relative path.
+    for (cwd, target, folder) in [
+        (".", "app", "app"),
+        ("elsewhere", "../app", "app"),
+        ("elsewhere", "./../app/", "app"),
+        ("elsewhere", "../scripts/tool.colibri", "scripts"),
+    ] {
+        let out = dir.colibri_from(cwd, &["run", target]);
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        let lines: Vec<&str> = out.stdout.lines().collect();
+        same_place(lines[0], &dir.path(folder));
+        // `colibri` itself is the running executable; the script's folder is not its folder.
+        same_place(lines[1], Path::new(env!("CARGO_BIN_EXE_colibri")));
+        assert!(Path::new(lines[0]).is_absolute(), "{}", lines[0]);
+        // Clean: the folder itself, not a way to it.
+        assert!(!lines[0].contains(".."), "{}", lines[0]);
+        assert!(!lines[0].ends_with(['/', '\\']), "{}", lines[0]);
+    }
+    // The tests of a package see the same folder.
+    let out = dir.colibri_from("elsewhere", &["test", "../app", "--nocapture"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let line = out
+        .stdout
+        .lines()
+        .find(|l| l.contains("app"))
+        .expect("printed");
+    same_place(line.trim(), &dir.path("app"));
+}
+
+#[test]
+fn a_built_program_lives_where_its_executable_is() {
+    let dir = Dir::new("built-dir");
+    dir.write("src/main.colibri", WHERE);
+    build(&dir, "src/main.colibri", "where_bin");
+    fs::create_dir_all(dir.path("bin")).unwrap();
+    fs::rename(
+        dir.path(&exe("where_bin")),
+        dir.path(&format!("bin/{}", exe("where_bin"))),
+    )
+    .unwrap();
+    // Started from another folder: the executable's folder, not this one.
+    let mut cmd = Command::new(dir.path(&format!("bin/{}", exe("where_bin"))));
+    cmd.current_dir(dir.path("src"));
+    let out = dir.exec(cmd);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let lines: Vec<&str> = out.stdout.lines().collect();
+    same_place(lines[0], &dir.path("bin"));
+    same_place(lines[1], &dir.path(&format!("bin/{}", exe("where_bin"))));
 }
