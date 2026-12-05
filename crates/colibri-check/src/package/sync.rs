@@ -598,13 +598,13 @@ fn resolved_from_ancestor(path: &Path) -> PathBuf {
     }
 }
 
-#[cfg(test)]
+// The one test needs symlinks made the Unix way.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
     /// A missing folder under a root that is reached through a link (on Windows CI, a short
     /// name such as `RUNNER~1` behaves the same way) is still inside that root.
-    #[cfg(unix)]
     #[test]
     fn a_missing_path_under_a_linked_root_is_inside_it() {
         let base = std::env::temp_dir().join(format!("colibri-inside-{}", std::process::id()));

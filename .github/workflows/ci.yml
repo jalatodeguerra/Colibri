@@ -169,7 +169,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
+      # The `lint` job runs clippy on Linux only, so code behind `cfg(windows)` or `cfg(not(unix))`
+      # was never linted: an unused `mut` on Windows reached a user's build. Linux is covered there.
+      - name: Clippy, warnings as errors (macOS, Windows)
+        if: ${{ matrix.os != 'ubuntu-latest' }}
+        run: cargo clippy --workspace --all-targets -- -D warnings
       # Every crate runs even after one fails, so a run shows all that is broken on a system.
       # GitHub keeps only the last 5000 lines of a job log: `.github/scripts/ci-test.sh` prints a summary
       # of the failures at the very end, so a failure in the middle of the output is not lost.
