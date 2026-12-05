@@ -716,6 +716,10 @@ const REGEX: Table = &[
     ("Regex.split", "The pieces of `s` between the matches."),
     ("Regex.pattern", "The text the pattern was made from."),
     ("compile", "Compiles a pattern."),
+    (
+        "escape",
+        "`text` with every regex metacharacter backslash-escaped, so that a pattern made from it matches `text` literally, as Rust `regex::escape` does.",
+    ),
 ];
 
 const HTTP: Table = &[

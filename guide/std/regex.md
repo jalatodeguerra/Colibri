@@ -171,3 +171,11 @@ fn compile(pattern: str) -> Result[Regex]
 ```
 
 Compiles a pattern.
+
+### `escape`
+
+```text
+fn escape(text: str) -> str
+```
+
+`text` with every regex metacharacter backslash-escaped, so that a pattern made from it matches `text` literally, as Rust `regex::escape` does.

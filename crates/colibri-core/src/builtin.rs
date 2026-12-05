@@ -139,6 +139,8 @@ pub fn work_of(op: Builtin, recv: Option<&Value>) -> Option<usize> {
             | B::StrFind
             | B::StrRFind
             | B::StrFindFrom
+            | B::StrIsAscii
+            | B::StrCharCount
             | B::StrSplitOnce
             | B::StrRSplitOnce
             | B::StrPadLeft
@@ -465,6 +467,8 @@ pub trait Builtins: Engine {
             | Builtin::StrFindFrom
             | Builtin::StrIsCharBoundary
             | Builtin::StrGet
+            | Builtin::StrIsAscii
+            | Builtin::StrCharCount
             | Builtin::StrSplitOnce
             | Builtin::StrRSplitOnce
             | Builtin::StrPadLeft

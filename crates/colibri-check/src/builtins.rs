@@ -95,6 +95,8 @@ const STR_METHODS: &[&str] = &[
     "find_from",
     "is_char_boundary",
     "get",
+    "is_ascii",
+    "char_count",
     "split_once",
     "rsplit_once",
     "pad_left",
@@ -311,6 +313,8 @@ fn str_sig(name: &str) -> Option<Sig> {
             vec![("range", Ty::Range(Box::new(Ty::INT)))],
             optional(Ty::Str),
         ),
+        "is_ascii" => sig(Builtin::StrIsAscii, vec![], Ty::Bool),
+        "char_count" => sig(Builtin::StrCharCount, vec![], Ty::INT),
         "split_once" => sig(
             Builtin::StrSplitOnce,
             vec![("sep", text)],
