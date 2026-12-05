@@ -127,6 +127,11 @@ pub fn write_all(engine: &Engine, bindings: &[ProjectBinding]) -> Vec<String> {
             )];
         }
     };
+    // A folder of Colibri is a path of this machine; a commit reads the same everywhere.
+    let hint = match engine {
+        Engine::Path(_) => " (machine-specific: keep it out of git)",
+        Engine::Git { .. } => "",
+    };
     let mut lines = Vec::new();
     let mut seen: Vec<PathBuf> = Vec::new();
     for b in bindings.iter().filter(|b| !b.from_git) {
@@ -141,7 +146,7 @@ pub fn write_all(engine: &Engine, bindings: &[ProjectBinding]) -> Vec<String> {
                 continue;
             }
             match write_for(&dir, &text) {
-                Outcome::Written(path) => lines.push(format!("{}: written", path.display())),
+                Outcome::Written(path) => lines.push(format!("{}: written{hint}", path.display())),
                 Outcome::Unchanged => {}
                 Outcome::Kept { advice, .. } if advice.is_empty() => {}
                 Outcome::Kept { path, advice } => lines.push(format!(
@@ -290,7 +295,10 @@ mod tests {
         let (_, found) = super::super::build::project(&root).unwrap();
         let lines = write_all(&path_engine(), &found);
         assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(lines[0].ends_with("config.toml: written"), "{lines:?}");
+        assert!(
+            lines[0].ends_with("config.toml: written (machine-specific: keep it out of git)"),
+            "{lines:?}"
+        );
         assert!(lines[0].contains("first"), "{lines:?}");
         assert!(lines[1].starts_with("note: "), "{lines:?}");
         assert!(lines[1].contains("second"), "{lines:?}");

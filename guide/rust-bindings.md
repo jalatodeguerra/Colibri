@@ -233,8 +233,10 @@ you update Colibri or move the checkout).
 - A `.cargo/config.toml` (or `.cargo/config`) that you wrote yourself is never changed. If it has a
   `colibri-runtime` patch already, nothing happens; if it has none, `colibri bindings` prints a
   note with the lines to add.
-- Only the crates of your own project (`path =` crates) get the file, not crates inside a git
-  dependency, and `colibri bindings --check` writes nothing.
+- The crates that are `path =` crates get the file: those of your own project and those of a
+  package you depend on by path (`vendor/sqlite`), but not crates inside a git dependency, and
+  `colibri bindings --check` writes nothing. For a package of your own that you keep in git, keep
+  the file out of it too. `colibri bindings` says so when it writes one for a path engine.
 - The runner does not read these files, and neither a `.cargo` folder nor the `Cargo.lock` that
   cargo writes in the crate counts as an edit of it: the runner is not rebuilt for them.
 - A binding crate writes `default-features = false` for `colibri-runtime`, as the manifest above
@@ -272,7 +274,8 @@ the project imports `sqlite`, not `sqlite_native`.
 
 `colibri bindings` builds the runner and writes the interface files (`native.cbi`, one for each
 key) next to the manifest, and the `.cargo/config.toml` of each binding crate
-([above](#building-the-crate-on-its-own)). Commit them. `colibri bindings --check` fails if one is out of date. It
+([above](#building-the-crate-on-its-own), where it says which to keep out of git). Commit the
+`.cbi` files. `colibri bindings --check` fails if one is out of date. It
 builds the runner to ask it for the interfaces, so it needs Rust (a CI job that runs it needs the
 toolchain, unlike `colibri check`).
 
