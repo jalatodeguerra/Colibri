@@ -301,7 +301,7 @@ const OS: Table = &[
     ),
     (
         "set_env",
-        "Sets a variable for this program: `os.env` and `os.vars` give the new value from then on, and the programs it starts (`process`) get it. It changes the program's own view only: the environment of the operating-system process, which other programs and the shell that started it see, is not touched, and a thread task has its own copy.",
+        "Sets a variable for this program: `os.env` and `os.vars` give the new value from then on, and the programs it starts (`process`) get it. It changes the program's own view only: the environment of the operating-system process, which other programs and the shell that started it see, is not touched, and a thread task does not see it: it starts from the environment of the process, not from the `set_env` calls of the code that started it.",
     ),
     (
         "args",
