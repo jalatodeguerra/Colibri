@@ -171,7 +171,7 @@ fn type_hover(analysis: &Analysis, path: &Path, offset: usize) -> Option<HoverTe
 
 /// The completions at a byte offset of `text`, the document `path`: `latest` is the analysis
 /// of the document as it is, `good` the last one that had types, with its text, and `buffers`
-/// the unsaved texts the program is read from.
+/// the unsaved texts the program is read from (and nothing from the disk when `settings.sealed`).
 pub fn completions(
     path: &Path,
     text: &str,
@@ -194,7 +194,12 @@ pub fn completions(
             let repaired = completion::repair(text, &ctx)?;
             let mut buffers = buffers.clone();
             buffers.insert(path.to_path_buf(), repaired.clone());
-            let (analysis, _) = analyze(path, &Overlay::new(&buffers), settings);
+            let overlay = if settings.sealed {
+                Overlay::sealed(&buffers)
+            } else {
+                Overlay::new(&buffers)
+            };
+            let (analysis, _) = analyze(path, &overlay, settings);
             let env = Env {
                 path,
                 analysis: &analysis,

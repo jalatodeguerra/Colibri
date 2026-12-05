@@ -118,3 +118,62 @@ fn host_functions_are_visible_to_entries() {
     );
     assert!(r.vm().coroutine_resumptions() == 0);
 }
+
+#[test]
+fn a_failed_entry_keeps_the_pieces_before_the_failing_one() {
+    let (mut r, out) = repl();
+    // `let` after a statement starts a new piece: the first two run and stay.
+    assert!(r.eval("let a1 = 1\nprint(a1)\nlet b1 = nope").is_err());
+    assert_eq!(out.contents(), "1\n");
+    assert_eq!(r.eval("a1").unwrap().as_deref(), Some("= 1 : int"));
+    assert!(r.eval("b1").is_err(), "the failing piece defined nothing");
+}
+
+#[test]
+fn warnings_come_first_in_eval_and_in_the_output_when_there_is_no_sink() {
+    let (mut r, _) = repl();
+    r.eval("@deprecated(\"old\")\nfn old() -> int => 1")
+        .unwrap();
+    let out = r.eval_full("old()").unwrap();
+    assert!(out.notes.contains("deprecated"), "{}", out.notes);
+    assert_eq!(out.value.unwrap().to_string(), "= 1 : int");
+    let text = r.eval("old()").unwrap().unwrap();
+    assert!(
+        text.contains("deprecated") && text.ends_with("= 1 : int"),
+        "{text}"
+    );
+    assert!(text.find("deprecated").unwrap() < text.find("= 1").unwrap());
+}
+
+#[test]
+fn a_warning_sink_gets_warnings_before_the_entry_runs() {
+    let out = colibri::SharedBuffer::new();
+    let vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
+    let mut r = colibri::Repl::new(vm).unwrap();
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (seen2, out2) = (seen.clone(), out.clone());
+    r.set_warning_sink(move |text| seen2.borrow_mut().push((text.to_string(), out2.contents())));
+    r.eval("@deprecated(\"old\")\nfn old() => print(\"ran\")")
+        .unwrap();
+    let full = r.eval_full("old()").unwrap();
+    assert_eq!(full.notes, "");
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].0.contains("deprecated"));
+    assert_eq!(seen[0].1, "", "the warning came before the entry printed");
+    assert_eq!(out.contents(), "ran\n");
+}
+
+#[test]
+fn a_coroutine_that_panics_is_reported_by_run_due_not_lost() {
+    let (mut r, _) = repl();
+    r.eval("fn boom() {\n  let xs: List[int] = []\n  print(xs[3])\n}")
+        .unwrap();
+    assert_eq!(r.eval("let c = go boom()").unwrap_or(None), None);
+    let e = r.run_due().unwrap_err();
+    assert!(
+        e.to_string().contains("panic") || e.to_string().contains("index"),
+        "{e}"
+    );
+    assert!(r.run_due().is_ok());
+}

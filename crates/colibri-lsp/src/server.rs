@@ -198,6 +198,7 @@ impl<'c> Server<'c> {
                 interfaces,
                 root,
                 root_shown,
+                sealed: false,
             },
             docs: HashMap::new(),
             buffers: HashMap::new(),

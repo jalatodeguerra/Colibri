@@ -24,7 +24,7 @@ fn host() -> Analysis {
     Analysis::new(options)
 }
 
-fn labels(items: &[colibri_lsp::CompletionItem]) -> Vec<&str> {
+fn labels(items: &[colibri_lsp::Completion]) -> Vec<&str> {
     items.iter().map(|i| i.label.as_str()).collect()
 }
 
@@ -81,6 +81,8 @@ fn an_interface_can_come_from_a_file() {
     let mut missing = Analysis::new(Options::new().interface_file(dir.join("none.cbi")));
     let _ = missing.diagnostics("print(1)\n");
     assert_eq!(missing.interface_problems().len(), 1);
+    // The disk is not looked at otherwise: the script is not a file of any folder.
+    let _ = &mut missing;
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -159,4 +161,35 @@ fn positions_convert_between_bytes_and_utf16() {
     assert_eq!(position_of(src, at), (1, 2));
     assert_eq!(offset_at(src, 1, 2), at);
     assert_eq!(offset_at(src, 9, 0), src.len());
+}
+
+#[test]
+fn positions_with_crlf_never_fall_between_cr_and_lf() {
+    let src = "a😀b\r\nfoo\r\n";
+    let cr = src.find('\r').unwrap();
+    assert_eq!(position_of(src, cr), (0, 4));
+    assert_eq!(position_of(src, cr + 1), (0, 4));
+    assert_eq!(position_of(src, cr + 2), (1, 0));
+    assert_eq!(offset_at(src, 0, 99), cr);
+    assert_eq!(offset_at(src, 1, 99), src.rfind('\r').unwrap());
+    // Analysis answers over CRLF text.
+    let mut a = Analysis::new(Options::new());
+    let text = "let x: int = \"no\"\r\nprint(x)\r\n";
+    let ds = a.diagnostics(text);
+    assert_eq!(&text[ds[0].range.clone()], "\"no\"");
+    let h = a.hover(text, text.rfind('x').unwrap()).unwrap();
+    assert!(h.markdown.contains("int"));
+    let def = a.definition(text, text.rfind('x').unwrap()).unwrap();
+    assert_eq!(&text[def], "x");
+}
+
+#[test]
+fn completions_are_plain_values() {
+    let mut a = Analysis::new(Options::new());
+    let src = "fn double(n: int) -> int => n * 2\nlet y = dou";
+    let items = a.completions(src, src.len());
+    let item = items.iter().find(|i| i.label == "double").unwrap();
+    assert_eq!(item.kind, colibri_lsp::CompletionKind::Function);
+    assert_eq!(item.detail.as_deref(), Some("fn double(n: int) -> int"));
+    assert!(!item.deprecated);
 }

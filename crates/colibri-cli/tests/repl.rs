@@ -509,3 +509,47 @@ fn the_repl_has_no_program_folder() {
     assert_eq!(out, "= true : bool\n");
     assert_eq!(err, "");
 }
+
+/// Stdout and stderr in one stream, in the order they were written.
+fn repl_merged(input: &str) -> String {
+    use std::io::Read;
+    let (mut reader, writer) = std::io::pipe().expect("pipe");
+    let mut child = colibri_command()
+        .arg("repl")
+        .stdin(Stdio::piped())
+        .stdout(writer.try_clone().expect("clone"))
+        .stderr(writer)
+        .spawn()
+        .expect("colibri starts");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input.as_bytes())
+        .expect("input");
+    let mut text = String::new();
+    reader.read_to_string(&mut text).expect("output");
+    child.wait().expect("colibri ends");
+    text
+}
+
+#[test]
+fn warnings_then_output_then_value_then_coroutines() {
+    let input = "@deprecated(\"old\")\nfn h() -> int {\n  print(\"h ran\")\n  return 3\n}\n\
+        fn work() {\n  wait(0.0)\n  print(\"coroutine ran\")\n  panic(\"in coroutine\")\n}\n\
+        fn start() -> int {\n  let c = go work()\n  return 7\n}\n\
+        start()\nh()\n";
+    let text = repl_merged(input);
+    let at = |needle: &str| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("{needle}: {text}"))
+    };
+    // `start()`: its value, then the coroutine it started.
+    assert!(at("= 7 : int") < at("coroutine ran"), "{text}");
+    assert!(at("coroutine ran") < at("deprecated"), "{text}");
+    // `h()`: the warning, the output, then the value.
+    assert!(at("deprecated") < at("h ran"), "{text}");
+    assert!(at("h ran") < at("= 3 : int"), "{text}");
+    // The coroutine's panic is shown after what came before it.
+    assert!(at("coroutine ran") < at("in coroutine"), "{text}");
+}

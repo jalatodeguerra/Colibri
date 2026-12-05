@@ -9,7 +9,6 @@
 //! console widget, a terminal) to show. Reading lines, history and `:commands` are the host's.
 
 use std::fmt;
-use std::time::Instant;
 
 use colibri_syntax::ast::{BindKind, ItemKind, PatKind, StmtKind, TopLevel};
 use colibri_syntax::{FileId, parse_file};
@@ -20,8 +19,12 @@ use crate::{Diagnostic, Error, Report, SessionCheck, SessionError, Vm};
 /// The name of the module-level value that holds the result of an expression entry.
 const LAST: &str = "__last";
 
+/// Where warnings go as they are found.
+type Sink = Box<dyn FnMut(&str)>;
+
 /// An embeddable REPL session over a [`Vm`]: entries keep their declarations, bindings and
-/// locals between calls, as in `colibri repl`.
+/// locals between calls, as in `colibri repl`. Like the `Vm`, it is not `Send`: keep it on the
+/// thread that made it.
 ///
 /// ```
 /// use colibri_runtime::{Repl, Vm};
@@ -39,15 +42,18 @@ pub struct Repl {
     /// Numbers the `__entry_N` functions that keep an entry's closures alive.
     entries: u32,
     color: bool,
-    last_tick: Instant,
+    last_tick: f64,
     /// Text for the host's stderr: warnings, notes and errors of the entry being run.
     notes: String,
+    /// Where warnings go the moment they are found, if the host set one.
+    sink: Option<Sink>,
     /// The value of the entry being run, when it is an expression.
     value: Option<ReplValue>,
 }
 
 /// The value of an expression entry: [`fmt::Display`] is `= value : type`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ReplValue {
     /// The value as Colibri prints it (a string is quoted).
     pub value: String,
@@ -63,15 +69,20 @@ impl fmt::Display for ReplValue {
 
 /// What a successful entry produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ReplOutput {
     /// The value, when the entry was one expression that has one.
     pub value: Option<ReplValue>,
-    /// Rendered warnings and notes about the entry (empty when there are none).
+    /// Rendered warnings and notes about the entry (empty when there are none, or when a
+    /// [`Repl::set_warning_sink`] took them).
     pub notes: String,
 }
 
-/// Why an entry was not taken: the rendered diagnostics (warnings first), ending in a line
-/// break. The session is as it was before the entry.
+/// Why an entry (or a piece of one) was not taken: the rendered diagnostics, ending in a line
+/// break. An entry runs top to bottom in pieces (a `let` that follows a statement starts a new
+/// one), so the pieces before the failing one stay: what they defined is still there and what
+/// they printed or did to existing values stays done. Only the failing piece, and the ones
+/// after it, are dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplError {
     message: String,
@@ -81,14 +92,6 @@ impl ReplError {
     /// The rendered text, with its final line break.
     pub fn rendered(&self) -> &str {
         &self.message
-    }
-}
-
-impl From<Error> for ReplError {
-    fn from(e: Error) -> ReplError {
-        ReplError {
-            message: e.render(false),
-        }
     }
 }
 
@@ -147,12 +150,14 @@ impl Repl {
     /// module the VM was built with can be imported by later entries.
     pub fn new(mut vm: Vm) -> Result<Repl, Error> {
         vm.session_start()?;
+        let last_tick = vm.clock_now();
         Ok(Repl {
             vm,
             items: Vec::new(),
             entries: 0,
             color: false,
-            last_tick: Instant::now(),
+            last_tick,
+            sink: None,
             notes: String::new(),
             value: None,
         })
@@ -163,7 +168,23 @@ impl Repl {
         self.color = color;
     }
 
-    /// The `Vm` the session runs in.
+    /// Where warnings (and the note that `load` ignores statements) go the moment they are
+    /// found, before the entry's code runs, so that they come before what the entry prints, as
+    /// in `colibri repl`. Without it they are in [`ReplOutput::notes`] (and `eval` puts them
+    /// before the value).
+    pub fn set_warning_sink(&mut self, sink: impl FnMut(&str) + 'static) {
+        self.sink = Some(Box::new(sink));
+    }
+
+    fn emit(&mut self, text: &str) {
+        match &mut self.sink {
+            Some(sink) => sink(text),
+            None => self.notes.push_str(text),
+        }
+    }
+
+    /// The `Vm` the session runs in. Do not call its `session_*` functions: the session would
+    /// no longer match what `Repl` holds (use [`Repl::reset`]).
     pub fn vm(&self) -> &Vm {
         &self.vm
     }
@@ -196,17 +217,25 @@ impl Repl {
     /// Runs the event loop until every coroutine has finished.
     pub fn run_event_loop(&mut self) -> Result<(), Error> {
         let result = self.vm.run_event_loop();
-        self.last_tick = Instant::now();
+        self.last_tick = self.vm.clock_now();
         result
     }
 
     /// Evaluates one entry. The value of an entry that is one expression comes back as
     /// `= value : type`, the way `colibri repl` prints it; any other entry gives `None`. The
-    /// warnings of a successful entry are dropped (use [`Repl::eval_full`] to get them).
-    /// A failure leaves the session as it was before the entry, but for what the entry's
-    /// statements did to values that already existed.
+    /// entry's warnings (when no [`Repl::set_warning_sink`] took them) come first in the text,
+    /// so an entry with only warnings gives `Some(warnings)`. Coroutines that are due do not run
+    /// here: call [`Repl::run_due`] afterwards.
+    ///
+    /// An entry runs top to bottom in pieces, and a failure stops it where it is: the pieces
+    /// before the failing one stay (see [`ReplError`]); the failing piece changes nothing.
     pub fn eval(&mut self, input: &str) -> Result<Option<String>, ReplError> {
-        Ok(self.eval_full(input)?.value.map(|v| v.to_string()))
+        let out = self.eval_full(input)?;
+        let mut text = out.notes;
+        if let Some(v) = out.value {
+            text.push_str(&v.to_string());
+        }
+        Ok((!text.is_empty()).then_some(text))
     }
 
     /// [`Repl::eval`] with the value split in its parts and the warnings kept.
@@ -223,7 +252,6 @@ impl Repl {
                 }
             }
         }
-        self.settle();
         self.finish(ok)
     }
 
@@ -277,23 +305,30 @@ impl Repl {
         }
     }
 
-    /// Runs the coroutines that are due now (on the real time that passed since the last
-    /// entry) without sleeping, until none is. A coroutine that keeps asking to run on the
-    /// next tick (`wait(0.0)` in a loop) is left for the next entry.
-    fn settle(&mut self) {
-        let dt = self.last_tick.elapsed().as_secs_f64();
-        self.last_tick = Instant::now();
-        let mut dt = dt;
+    /// Runs the coroutines that are due now (on the time that passed on the `Vm`'s clock since
+    /// the last call) without sleeping, until none is. A coroutine that keeps asking to run on
+    /// the next tick (`wait(0.0)` in a loop) is left for the next call. A console calls this
+    /// after each entry (`colibri repl` does, once it has shown the value), or on a timer. A
+    /// coroutine that fails comes back as the error, rendered; the rest still run.
+    pub fn run_due(&mut self) -> Result<(), ReplError> {
+        let now = self.vm.clock_now();
+        let mut dt = (now - self.last_tick).max(0.0);
+        self.last_tick = now;
+        let mut failed = String::new();
         for _ in 0..100 {
             let before = self.vm.coroutine_resumptions();
             if let Err(e) = self.vm.tick(dt) {
-                let text = e.render(self.color);
-                self.notes.push_str(&text);
+                failed.push_str(&e.render(self.color));
             }
             dt = 0.0;
             if self.vm.coroutine_resumptions() == before {
                 break;
             }
+        }
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(ReplError { message: failed })
         }
     }
 
@@ -310,10 +345,11 @@ impl Repl {
         }
         if load {
             if parts.statements > 0 {
-                self.notes.push_str(&format!(
+                let note = format!(
                     "note: ignored {} top-level statement(s) of the file\n",
                     parts.statements
-                ));
+                );
+                self.emit(&note);
             }
             parts.script.clear();
             parts.expr = None;
@@ -399,7 +435,7 @@ impl Repl {
                 let mut reinit2 = reinit.clone();
                 reinit2.push(LAST.to_string());
                 self.show_warnings(&check, &built);
-                if !self.commit(check, &reinit2, &replaced, &built) {
+                if !self.commit(check, &reinit2, &replaced) {
                     return false;
                 }
                 self.items = with;
@@ -452,7 +488,7 @@ impl Repl {
             entry_fn = true;
         }
         self.show_warnings(&check, &built);
-        if !self.commit(check, &reinit, &replaced, &built) {
+        if !self.commit(check, &reinit, &replaced) {
             return false;
         }
         self.items = items;
@@ -479,13 +515,7 @@ impl Repl {
     }
 
     /// Puts a checked entry to work; whether it was taken.
-    fn commit(
-        &mut self,
-        check: SessionCheck,
-        reinit: &[String],
-        replaced: &[String],
-        _built: &Built,
-    ) -> bool {
+    fn commit(&mut self, check: SessionCheck, reinit: &[String], replaced: &[String]) -> bool {
         let reinit: Vec<&str> = reinit.iter().map(String::as_str).collect();
         let replaced: Vec<&str> = replaced.iter().map(String::as_str).collect();
         match self.vm.session_commit(check, &reinit, &replaced) {
@@ -536,7 +566,7 @@ impl Repl {
         if !report.diagnostics.is_empty() {
             {
                 let text = report.render(self.color);
-                self.notes.push_str(&text);
+                self.emit(&text);
             }
         }
     }
@@ -793,9 +823,9 @@ fn split(text: &str) -> Parts {
     let mut prev = 0usize;
     let mut last_expr = None;
     for top in &file.items {
-        let (end, is_item) = match top {
-            TopLevel::Item(i) => (i.span.end as usize, true),
-            TopLevel::Stmt(s) => (s.span.end as usize, false),
+        let end = match top {
+            TopLevel::Item(i) => i.span.end as usize,
+            TopLevel::Stmt(s) => s.span.end as usize,
         };
         let end = end.min(text.len());
         // A chunk starts after the separator of the one before (a newline or `;`).
@@ -842,7 +872,6 @@ fn split(text: &str) -> Parts {
                 last_expr = matches!(stmt.kind, StmtKind::Expr(_)).then(|| chunk.clone());
             }
         }
-        let _ = is_item;
     }
     if parts.statements == 1 {
         parts.expr = last_expr;

@@ -10,7 +10,7 @@
 //! The analysis behind hover, completion and diagnostics is also a library, [`Analysis`], for a
 //! host that shows Colibri code of its own (a notes app, a console) and has no editor to speak
 //! the protocol to it. It takes the host's `.cbi` interfaces, byte offsets into the source text,
-//! and returns plain types (and `lsp_types::CompletionItem`, which has no positions). The
+//! and returns plain types. The
 //! server calls the same functions and only converts positions and URIs.
 
 mod analysis;
@@ -24,7 +24,7 @@ mod server;
 mod symbols;
 
 pub use library::{
-    Analysis, CompletionItem, Diagnostic, Hover, Interface, Options, Related, Severity, offset_at,
-    position_of,
+    Analysis, Completion, CompletionKind, Diagnostic, Hover, Interface, Options, Related, Severity,
+    offset_at, position_of,
 };
 pub use server::{Config, DEBOUNCE, EXIT_WAIT, run_stdio, serve};

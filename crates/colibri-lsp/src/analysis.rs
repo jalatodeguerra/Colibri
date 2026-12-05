@@ -54,6 +54,8 @@ pub struct Overlay<'a> {
     entries: HashMap<PathBuf, Vec<String>>,
     /// The canonical form of the paths asked about so far.
     resolved: RefCell<HashMap<PathBuf, PathBuf>>,
+    /// Whether what is not a buffer is read from the disk. Off, the buffers are all there is.
+    disk: bool,
 }
 
 impl<'a> Overlay<'a> {
@@ -78,6 +80,15 @@ impl<'a> Overlay<'a> {
             buffers,
             entries,
             resolved: RefCell::new(HashMap::new()),
+            disk: true,
+        }
+    }
+
+    /// Only the buffers: no file on the disk is read, or looked for.
+    pub fn sealed(buffers: &'a HashMap<PathBuf, String>) -> Overlay<'a> {
+        Overlay {
+            disk: false,
+            ..Overlay::new(buffers)
         }
     }
 
@@ -107,28 +118,30 @@ impl SourceFs for Overlay<'_> {
         COUNTERS.with(|c| c.files_read.set(c.files_read.get() + 1));
         match self.buffer(path) {
             Some(text) => Ok(text.clone()),
-            None => DiskFs.read(path),
+            None if self.disk => DiskFs.read(path),
+            None => Err(format!("cannot read {}", path.display())),
         }
     }
 
     fn read_prefix(&self, path: &Path, n: usize) -> Option<Vec<u8>> {
         match self.buffer(path) {
             Some(text) => Some(text.as_bytes()[..n.min(text.len())].to_vec()),
-            None => DiskFs.read_prefix(path, n),
+            None if self.disk => DiskFs.read_prefix(path, n),
+            None => None,
         }
     }
 
     fn is_file(&self, path: &Path) -> bool {
-        self.buffer(path).is_some() || DiskFs.is_file(path)
+        self.buffer(path).is_some() || (self.disk && DiskFs.is_file(path))
     }
 
     fn is_dir(&self, path: &Path) -> bool {
-        DiskFs.is_dir(path)
+        (self.disk && DiskFs.is_dir(path))
             || (!self.entries.is_empty() && self.entries.contains_key(&self.resolve(path)))
     }
 
     fn is_symlink(&self, path: &Path) -> bool {
-        self.buffer(path).is_none() && DiskFs.is_symlink(path)
+        self.disk && self.buffer(path).is_none() && DiskFs.is_symlink(path)
     }
 
     fn canonical(&self, path: &Path) -> PathBuf {
@@ -136,7 +149,11 @@ impl SourceFs for Overlay<'_> {
     }
 
     fn list(&self, dir: &Path) -> Vec<String> {
-        let mut names = DiskFs.list(dir);
+        let mut names = if self.disk {
+            DiskFs.list(dir)
+        } else {
+            Vec::new()
+        };
         if !self.entries.is_empty()
             && let Some(more) = self.entries.get(&self.resolve(dir))
         {
@@ -551,6 +568,8 @@ pub struct Settings {
     pub root: Option<PathBuf>,
     /// The same folder as the client wrote it (what URIs of files under it are built from).
     pub root_shown: Option<PathBuf>,
+    /// Whether nothing is read from the disk but what the buffers hold (the library).
+    pub sealed: bool,
 }
 
 /// A package folder starts from a `main.colibri`, or from a `lib.colibri` when it has none (a

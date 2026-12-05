@@ -112,6 +112,7 @@ impl Session {
         let vm = crate::build_vm(crate::vm_builder().allow_all(), Vec::new());
         let mut repl = Repl::new(vm)?;
         repl.set_color(color);
+        repl.set_warning_sink(|text| eprint!("{text}"));
         Ok(Session { repl, color })
     }
 
@@ -173,6 +174,11 @@ impl Session {
     fn entry(&mut self, text: &str) {
         let result = self.repl.eval_full(text);
         show(result);
+        // Then the coroutines that are due: what they print comes after the value.
+        let _ = io::stdout().flush();
+        if let Err(e) = self.repl.run_due() {
+            eprint!("{}", e.rendered());
+        }
         let _ = io::stdout().flush();
     }
 }

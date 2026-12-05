@@ -2435,6 +2435,11 @@ impl Vm {
         self.engine.core_mut().flush();
     }
 
+    /// The time on the [`VmBuilder::clock`], which works on the web too (`Instant` does not).
+    pub(crate) fn clock_now(&mut self) -> f64 {
+        self.engine.core_mut().sched.clock_now()
+    }
+
     /// Runs the event loop until no coroutine is alive, or until every live one waits for an
     /// event that nothing in the loop can cause: what `colibri run` does after `main`. In the
     /// second case (every live coroutine waits for a signal nobody emits, or in `join`,

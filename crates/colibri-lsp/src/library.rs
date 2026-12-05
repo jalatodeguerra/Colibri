@@ -26,7 +26,8 @@
 //! whose editor counts lines and UTF-16 units.
 //!
 //! The source is checked as one script (`script.colibri`) of its own: it can use the standard
-//! library and the host modules the interfaces describe, and nothing else.
+//! library and the host modules the interfaces describe, and nothing else (no file on the disk
+//! is looked at but the interface files, which are read when the `Analysis` is made).
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -41,10 +42,7 @@ use crate::analysis::{self as checker, Overlay, Settings, canon};
 use crate::convert::LineIndex;
 use crate::query;
 
-/// A completion item: [`lsp_types::CompletionItem`], re-exported. It carries a label, kind,
-/// detail, documentation and the text to insert, and no position, so it is the same in every
-/// offset convention.
-pub use lsp_types::CompletionItem;
+use lsp_types::{CompletionItem, CompletionItemKind, CompletionItemTag};
 
 /// An interface (`.cbi`) that describes a host's modules and functions, as
 /// `Vm::interface_text` writes it.
@@ -52,12 +50,14 @@ pub use lsp_types::CompletionItem;
 pub enum Interface {
     /// The text of the interface.
     Text(String),
-    /// A file to read it from, when the analysis needs it.
+    /// A file to read it from, when the analysis needs it. A relative path is relative to the
+    /// process's current directory (the server resolves it against the workspace folder).
     File(PathBuf),
 }
 
 /// What an [`Analysis`] is told about the host.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Options {
     /// The host's interfaces: the same `.cbi` files the server gets in its
     /// `initializationOptions`.
@@ -96,13 +96,80 @@ impl Options {
 
 /// How serious a [`Diagnostic`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Severity {
+    /// The source does not check.
     Error,
+    /// The source checks, but something is likely wrong (unused code, a deprecated name).
     Warning,
+}
+
+/// What a [`Completion`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CompletionKind {
+    Keyword,
+    Variable,
+    Function,
+    Method,
+    Field,
+    Module,
+    Struct,
+    Class,
+    Enum,
+    EnumMember,
+    Interface,
+    TypeParameter,
+    Other,
+}
+
+/// One thing that can be written at a place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Completion {
+    /// The name, which is also what to insert.
+    pub label: String,
+    pub kind: CompletionKind,
+    /// The signature or type, when there is one.
+    pub detail: Option<String>,
+    /// A deprecated name: an editor shows it struck through.
+    pub deprecated: bool,
+    /// What to sort by (the best matches have the smallest).
+    pub sort_text: String,
+}
+
+impl Completion {
+    fn from_item(item: CompletionItem) -> Completion {
+        let kind = match item.kind {
+            Some(k) if k == CompletionItemKind::KEYWORD => CompletionKind::Keyword,
+            Some(k) if k == CompletionItemKind::VARIABLE => CompletionKind::Variable,
+            Some(k) if k == CompletionItemKind::FUNCTION => CompletionKind::Function,
+            Some(k) if k == CompletionItemKind::METHOD => CompletionKind::Method,
+            Some(k) if k == CompletionItemKind::FIELD => CompletionKind::Field,
+            Some(k) if k == CompletionItemKind::MODULE => CompletionKind::Module,
+            Some(k) if k == CompletionItemKind::STRUCT => CompletionKind::Struct,
+            Some(k) if k == CompletionItemKind::CLASS => CompletionKind::Class,
+            Some(k) if k == CompletionItemKind::ENUM => CompletionKind::Enum,
+            Some(k) if k == CompletionItemKind::ENUM_MEMBER => CompletionKind::EnumMember,
+            Some(k) if k == CompletionItemKind::INTERFACE => CompletionKind::Interface,
+            Some(k) if k == CompletionItemKind::TYPE_PARAMETER => CompletionKind::TypeParameter,
+            _ => CompletionKind::Other,
+        };
+        Completion {
+            sort_text: item.sort_text.unwrap_or_else(|| item.label.clone()),
+            label: item.label,
+            kind,
+            detail: item.detail,
+            deprecated: item
+                .tags
+                .is_some_and(|t| t.contains(&CompletionItemTag::DEPRECATED)),
+        }
+    }
 }
 
 /// A diagnostic of the source that was checked.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Diagnostic {
     /// The bytes it is about.
     pub range: Range<usize>,
@@ -119,6 +186,7 @@ pub struct Diagnostic {
 
 /// Another place a [`Diagnostic`] points to.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Related {
     pub range: Range<usize>,
     pub message: String,
@@ -126,6 +194,7 @@ pub struct Related {
 
 /// What hover shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Hover {
     /// Markdown: a `colibri` code block with the type or signature, and a deprecation note.
     pub markdown: String,
@@ -160,12 +229,13 @@ fn virtual_root() -> PathBuf {
 }
 
 impl Analysis {
-    /// An analysis that knows the standard library and `options`' interfaces. Nothing is read
-    /// until the first question.
+    /// An analysis that knows the standard library and `options`' interfaces. Interface files are
+    /// read now.
     pub fn new(options: Options) -> Analysis {
         let root = virtual_root();
         let mut buffers = HashMap::new();
         let mut interfaces = Vec::new();
+        let mut problems = Vec::new();
         for (n, interface) in options.interfaces.into_iter().enumerate() {
             match interface {
                 Interface::Text(text) => {
@@ -173,7 +243,14 @@ impl Analysis {
                     buffers.insert(path.clone(), text);
                     interfaces.push(path);
                 }
-                Interface::File(path) => interfaces.push(path),
+                Interface::File(path) => match std::fs::read_to_string(&path) {
+                    Ok(text) => {
+                        let path = canon(&path);
+                        buffers.insert(path.clone(), text);
+                        interfaces.push(path);
+                    }
+                    Err(e) => problems.push(format!("{}: {e}", path.display())),
+                },
             }
         }
         Analysis {
@@ -182,12 +259,13 @@ impl Analysis {
                 interfaces,
                 root: None,
                 root_shown: None,
+                sealed: true,
             },
             buffers,
             doc: canon(&root.join("script.colibri")),
             latest: None,
             good: None,
-            problems: Vec::new(),
+            problems,
         }
     }
 
@@ -206,7 +284,7 @@ impl Analysis {
         }
         self.buffers.insert(self.doc.clone(), source.to_string());
         let (analysis, problems) =
-            checker::analyze(&self.doc, &Overlay::new(&self.buffers), &self.settings);
+            checker::analyze(&self.doc, &Overlay::sealed(&self.buffers), &self.settings);
         for (path, message) in problems {
             let shown = format!("{}: {message}", path.display());
             if !self.problems.contains(&shown) {
@@ -273,7 +351,7 @@ impl Analysis {
     /// What can be written at `offset`: names in scope, members after a `.`, variants after
     /// `.` where an enum is expected. Works while the source does not check (a half-typed line
     /// is the usual case).
-    pub fn completions(&mut self, source: &str, offset: usize) -> Vec<CompletionItem> {
+    pub fn completions(&mut self, source: &str, offset: usize) -> Vec<Completion> {
         let analysis = self.check(source);
         let good = self.good.as_ref().map(|(t, a)| (t.as_str(), &**a));
         query::completions(
@@ -286,6 +364,9 @@ impl Analysis {
             &self.settings,
         )
         .unwrap_or_default()
+        .into_iter()
+        .map(Completion::from_item)
+        .collect()
     }
 }
 
