@@ -292,3 +292,52 @@ fn main() {
         o.native
     );
 }
+
+/// The instructions that came with the interpreter tuning and the collection changes (inline class
+/// objects and their fields, fused struct field updates, `ReturnCopy`, int-key maps, range iterator
+/// methods) are not compiled: native code hands each one to the interpreter at its pc and takes the
+/// frame back at the next back edge. The result, the trace and every budget failure stay the
+/// interpreter's.
+#[test]
+fn instructions_native_code_does_not_compile_are_handed_back_at_their_pc() {
+    let src = "class Node {
+    value: int
+    next: Node?
+}
+struct P { x: int, f: float }
+fn pick(p: P) -> P => p
+fn main() {
+    let mut sum = 0
+    for i in 0..60 { sum += i % 3 }
+    let mut head: Node? = none
+    let mut p = P { x: 0, f: 0.5 }
+    let mut m: Map[int, int] = {:}
+    for i in 0..60 {
+        sum += i % 7
+        let k = i * 3 - 1
+        head = some(Node { value: k, next: head })
+        p.x += i % 5
+        p.f *= 1.0
+        m[i % 8] = i
+    }
+    let q = pick(p)
+    let mut cur = head
+    while let some(n) = cur {
+        sum += n.value % 11
+        cur = n.next
+    }
+    print(sum + q.x + m[3] + (0..10).sum())
+    print(q.f)
+}
+";
+    let (o, stats) = compare(src, None, 10_000);
+    assert!(o.panic.is_none(), "{:?}", o.panic);
+    assert!(stats.compiled > 1 && stats.entries > 1, "{stats:?}");
+    // The loops' entries run their scalar part and end at an instruction native code does not
+    // compile.
+    assert!(stats.entries > 10 && stats.deopts > 10, "{stats:?}");
+    let steps = o.steps;
+    for budget in (1..steps).step_by(7).chain([steps - 1, steps]) {
+        compare(src, Some(budget), 10_000);
+    }
+}
