@@ -708,6 +708,51 @@ fn main() {
 }
 ```
 
+## An interactive console
+
+`colibri repl` keeps a session between entries: declarations and `let` bindings stay defined, an
+expression entry shows its value and type, and a failed entry changes nothing. A host that has a
+console of its own (an editor pane, a debug window) gets the same session from `colibri::Repl`
+instead of porting it. `Repl::new(vm)` starts a session on a `Vm` (build the `Vm` with the host
+functions and modules the console should reach), and `eval(entry)` runs one entry:
+
+- an entry that is one expression gives `Some("= 3 : int")`; any other entry gives `None`;
+- an error comes back as a `ReplError` whose text is the rendered diagnostics, pointing into what
+  was typed. The session is as it was before the entry;
+- `eval_full` gives the value in parts (`ReplValue { value, ty }`) and the warnings of the entry;
+- `Repl::is_complete(text)` says whether the text typed so far is a whole entry, for a console
+  that reads line by line and keeps reading while a bracket, a string or a trailing operator is
+  open (`colibri repl` also submits on an empty line);
+- `type_of(expr)`, `load(source)`, `reset()` and `run_event_loop()` are `:type`, `:load`, `:reset`
+  and `:run`. Reading lines, history and the `:commands` are yours: nothing is printed by the
+  `Repl`, and what the script `print`s goes where the `Vm`'s `stdout` goes.
+
+Entries also run the coroutines that are due, on the real time since the previous entry, so a
+`wait` started in one entry advances in the next.
+
+```rust
+use colibri_runtime as colibri;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut vm = colibri::Vm::builder().build();
+    vm.register_fn("host_answer", || 42i64)?;
+    let mut repl = colibri::Repl::new(vm)?;
+
+    assert_eq!(repl.eval("let x = host_answer()")?, None);
+    assert_eq!(repl.eval("x + 1")?.as_deref(), Some("= 43 : int"));
+
+    // A line that leaves a bracket open continues on the next one.
+    assert!(!colibri::Repl::is_complete("fn twice(n: int) -> int {"));
+    repl.eval("fn twice(n: int) -> int {\n  return n * 2\n}")?;
+    assert_eq!(repl.eval("twice(x)")?.as_deref(), Some("= 84 : int"));
+
+    // An error leaves the session alone.
+    assert!(repl.eval("x + \"a\"").is_err());
+    assert_eq!(repl.eval("x")?.as_deref(), Some("= 42 : int"));
+    Ok(())
+}
+```
+
 ## Interface files
 
 `colibri check` and the editor know nothing of the functions you registered, so a script that calls
