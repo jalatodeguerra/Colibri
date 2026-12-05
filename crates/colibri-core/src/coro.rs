@@ -307,6 +307,9 @@ pub trait Sched: Engine {
             if report && let Err(TickError::Failure(info)) = self.core_mut().sched.take_failures() {
                 return Drive::Failure(info);
             }
+            if self.core_mut().cancelled() {
+                return Drive::Cancelled;
+            }
             let s = &mut self.core_mut().sched;
             let now = s.clock_now();
             let mut delay = match (s.next_wake_with(0.001, true), deadline) {
@@ -338,6 +341,7 @@ pub trait Sched: Engine {
         match self.drive(deadline, true, done) {
             Drive::Done => Ok(()),
             Drive::Failure(info) => Err(Ctl::Panic(info)),
+            Drive::Cancelled => Err(self.budget_exhausted(fiber, span)),
             Drive::Stuck => {
                 let message = format!(
                     "`{what}` on the main fiber would wait forever: no coroutine is left that a clock or a completion could wake"

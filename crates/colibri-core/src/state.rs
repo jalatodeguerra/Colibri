@@ -38,6 +38,8 @@ pub struct Core {
     pub safepoint_due: bool,
     /// Set by the pool of a worker's `Vm` to stop the entry that runs (`SafepointKind::Cancel`).
     pub(crate) cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// `cancel` is the host's own flag (`Vm::cancel_handle`), not a pool's.
+    pub(crate) host_cancel: bool,
     /// How many times a map or set key was looked up by scanning the stored keys.
     pub key_scans: u64,
     /// The user-defined types, which `Show` and drop tracing need for names.
@@ -100,6 +102,7 @@ impl Core {
             safepoints: crate::safepoint::Safepoints::default(),
             safepoint_due: false,
             cancel: None,
+            host_cancel: false,
             key_scans: 0,
             types: Rc::from(Vec::new()),
             dispatch: Tables::default(),

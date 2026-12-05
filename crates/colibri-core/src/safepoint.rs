@@ -107,6 +107,28 @@ impl Core {
         self.cancel = flag;
     }
 
+    /// Marks the flag given to [`Core::set_cancel_flag`] as the host's own (`Vm::cancel_handle`),
+    /// not a pool's: the cancellation that ends a run is then reported as such and the flag is
+    /// cleared when it has been (see [`Core::take_host_cancel`]).
+    pub fn set_host_cancel(&mut self, on: bool) {
+        self.host_cancel = on;
+    }
+
+    /// Whether the host's cancel flag is set and has not been taken yet.
+    pub fn host_cancel_requested(&self) -> bool {
+        self.host_cancel && self.cancelled()
+    }
+
+    /// Takes a pending cancellation of the host: whether there was one. The flag is cleared, so
+    /// a cancel ends one run only.
+    pub fn take_host_cancel(&self) -> bool {
+        self.host_cancel
+            && self
+                .cancel
+                .as_ref()
+                .is_some_and(|f| f.swap(false, std::sync::atomic::Ordering::AcqRel))
+    }
+
     /// Whether a flag was given to [`Core::set_cancel_flag`]: this engine is a worker of a pool,
     /// which stops it when the pool ends.
     pub fn has_cancel_flag(&self) -> bool {

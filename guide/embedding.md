@@ -18,6 +18,7 @@ program built the way this page describes.
 - [Errors and panics](#errors-and-panics)
 - [Capabilities](#capabilities)
 - [Budgets and the memory limit](#budgets-and-the-memory-limit)
+- [Cancelling a run](#cancelling-a-run)
 - [Coroutines and `tick`](#coroutines-and-tick)
 - [The standard library](#the-standard-library)
 - [Thread tasks in an embedded program](#thread-tasks-in-an-embedded-program)
@@ -321,6 +322,7 @@ Every entry returns `Result<_, colibri::Error>`. The variants that matter in pra
 | `MainReturnedErr { message }` | `main` returned `err(..)` |
 | `FnNotFound`, `SignatureMismatch` | `get_fn` found no such function, or the Rust types do not match |
 | `BudgetExhausted { .. }`, `MemoryLimit { .. }` | the limits below |
+| `Cancelled { .. }` | the host cancelled the run with a `CancelHandle` ([below](#cancelling-a-run)) |
 
 A panic leaves the `Vm` usable: the next call works. The script's state (module-level `let mut`s,
 host objects) is whatever it was when the panic happened, so a host that cares can reload.
@@ -491,6 +493,56 @@ waiting on threads at once, shared by the main `Vm` and its task workers: defaul
 fails at once with a panic that names the limit, see [tasks](tasks.md#the-limit-on-background-operations)),
 and `feature("name")` and `release()`, which decide `@when` conditions as `--feature` and
 `--release` do.
+
+## Cancelling a run
+
+A block the user cancels, or one that runs too long, is stopped from another thread with a
+`CancelHandle`. `vm.cancel_handle()` gives it (take it before the run; it is `Send`, `Sync` and
+`Clone`, and the same handle comes back every time), and `handle.cancel()` ends what the `Vm` is
+doing with `Error::Cancelled`. That is not `BudgetExhausted`, which stays for a program that really
+used up its budget, so the host does not have to remember separately that it cancelled.
+
+```rust
+use colibri_runtime as colibri;
+use std::time::Duration;
+
+fn main() {
+    let mut vm = colibri::Vm::builder().build();
+    vm.load_source("main.colibri", "fn main() {\n    wait(30)\n}\n").unwrap();
+    let handle = vm.cancel_handle();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        handle.cancel();
+    });
+    // Ends after about 100 ms, not after 30 seconds.
+    assert!(matches!(vm.run_main(), Err(colibri::Error::Cancelled { .. })));
+}
+```
+
+What it does depends on what the `Vm` is doing:
+
+- **Running code** (a loop in `main`, a callback, a coroutine inside a `tick`) stops at the next
+  safepoint, every few thousand steps, and unwinds like a panic: its `defer` statements and `Drop`
+  hooks run. The entry that was running (`run_main`, `call`, `tick`, `load_source`) returns
+  `Err(Error::Cancelled { location, stack, .. })`, with the place where the script stopped.
+- **Waiting** ends at once, without waiting for its time: `wait(seconds)` on the main fiber, a
+  `join`, a channel receive or send, a `select`, a host call that waits for a background operation
+  (`Ctx::run_async`; the operation is given up as a cancelled waiter's is), and the sleep of the
+  event loop. During `run_main` such a wait ends the call with `Err(Error::Cancelled)`.
+- **The event loop.** `run_event_loop` (and `run_event_loop_polling`) returns
+  `Err(Error::Cancelled)` as soon as the cancel arrives, also when every coroutine is asleep in a
+  `wait(30)` (`location` is `None` then: nothing was running). The coroutines that are alive stay
+  alive, as after a panic in the loop; `vm.cancel_coroutines()` or `vm.shutdown()` ends them,
+  running their `defer`s.
+
+A cancel is taken by the run it ends, and the `Vm` stays usable: the next `run_main`, `call` or
+`run_event_loop` is not cancelled. A cancel that arrives while nothing runs is kept and ends the
+next run at once, so a host that cancels "whatever is running" should call `handle.reset()` before
+it starts the next block (or only cancel a run it knows is in progress). `handle.is_cancelled()`
+says whether one is pending. `time.sleep` and a host function that blocks its own thread are not
+interrupted; the cancel takes effect when they return. `Vm::stop_handle()`, which older embedders
+use (`#[doc(hidden)]`), still works as it did: it reports `BudgetExhausted` and does not wake
+waits.
 
 ## Coroutines and `tick`
 

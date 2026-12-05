@@ -193,6 +193,8 @@ pub struct Scheduler {
     pub(crate) clock: Box<dyn Clock>,
     /// Whether `clock_sleep` measures the real time it takes (a time profile asks for it).
     pub(crate) measure_idle: bool,
+    /// Whether a host can end a sleep from another thread (it asked for a cancel handle).
+    pub(crate) cancel_wakes: bool,
     /// The real nanoseconds spent in `clock_sleep` since `measure_idle` was turned on.
     pub(crate) idle_nanos: u64,
     /// The coroutines waiting for each signal, in wait order.
@@ -231,6 +233,7 @@ impl Scheduler {
             stack_size: DEFAULT_COROUTINE_STACK,
             clock: Box::new(SystemClock::new()),
             measure_idle: false,
+            cancel_wakes: false,
             idle_nanos: 0,
             signals: IdMap::default(),
             joiners: IdMap::default(),
@@ -414,14 +417,22 @@ impl Scheduler {
         self.idle_nanos
     }
 
+    /// Lets a [`crate::external::Waker`] of the background operations end a sleep on the clock
+    /// (a host's cancellation).
+    pub fn set_cancel_wakes(&mut self, on: bool) {
+        self.cancel_wakes = on;
+    }
+
     fn sleep_on_clock(&mut self, seconds: f64) {
-        if !self.ext.has_pending() {
-            self.clock.sleep(seconds);
-        } else {
+        let ext = &mut self.ext;
+        if ext.has_pending() {
             // Background operations are running: a completion ends the sleep early.
-            let ext = &mut self.ext;
             self.clock
                 .sleep_interruptible(seconds, &mut |d| ext.wait(d));
+        } else if self.cancel_wakes {
+            self.clock.sleep_cancellable(seconds, &mut |d| ext.wait(d));
+        } else {
+            self.clock.sleep(seconds);
         }
     }
 
@@ -964,6 +975,9 @@ pub fn signal_id(v: &Value) -> Option<u64> {
 pub enum Drive {
     Done,
     Failure(Box<PanicInfo>),
+    /// The host cancelled the run (or the pool stopped the task): the wait ends with the
+    /// unwinding of an exhausted budget.
+    Cancelled,
     /// Nothing is scheduled that could end the wait.
     Stuck,
 }

@@ -535,6 +535,15 @@ pub(crate) fn panic_error(core: &colibri_core::Core, info: PanicInfo) -> Error {
         })
         .collect();
     if info.budget {
+        // A budget panic while the host's cancel flag is set is the cancellation (the unwinding
+        // is the same): the flag is taken, so the cancel ends this one run.
+        if info.memory.is_none() && core.take_host_cancel() {
+            return Error::Cancelled {
+                location,
+                stack,
+                notes: info.notes,
+            };
+        }
         if let Some(limit) = info.memory {
             return Error::MemoryLimit {
                 limit,

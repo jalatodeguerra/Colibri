@@ -425,6 +425,7 @@ impl VmBuilder {
             cfg: self.cfg,
             stats: Arc::clone(&stats),
             worker_launch: None,
+            cancel: None,
             track_leaks: self.track_leaks,
             worker_leaks: Vec::new(),
             launch,
@@ -490,6 +491,8 @@ pub struct Vm {
     stats: Arc<PoolStats>,
     /// On a worker's `Vm`: where the tasks it starts are queued.
     worker_launch: Option<Rc<WorkerLaunch>>,
+    /// The handle [`Vm::cancel_handle`] gave out (there is one per `Vm`).
+    cancel: Option<crate::CancelHandle>,
     /// Whether the leak detector is on (the builder's `track_leaks`).
     track_leaks: bool,
     /// What the workers' isolates leaked, reported when the pool shut down at [`Vm::shutdown`].
@@ -2357,11 +2360,49 @@ impl Vm {
         self.engine.core().sched.waiter_count()
     }
 
+    /// A handle that cancels the run from another thread: for a block the user cancelled, or
+    /// one that runs too long. [`CancelHandle::cancel`] ends what the `Vm` is doing with
+    /// [`Error::Cancelled`] (not [`Error::BudgetExhausted`], which stays for a real budget
+    /// overrun), and ends a wait at once: a `wait(seconds)`, a channel receive, a `join`, a
+    /// host call that waits for a background operation, and the sleep of the event loop. See
+    /// [`CancelHandle`] for what each kind of run returns. Take the handle before the run it
+    /// is for; the same handle is given every time.
+    pub fn cancel_handle(&mut self) -> crate::CancelHandle {
+        if let Some(handle) = &self.cancel {
+            return handle.clone();
+        }
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let core = self.engine.core_mut();
+        core.set_cancel_flag(Some(Arc::clone(&flag)));
+        core.set_host_cancel(true);
+        core.sched.set_cancel_wakes(true);
+        if let Some(every) = std::num::NonZeroU32::new(4096) {
+            core.want_safepoints(colibri_core::safepoint::SafepointKind::Cancel, every);
+        }
+        let handle = crate::CancelHandle::new(flag, core.sched.ext().waker());
+        self.cancel = Some(handle.clone());
+        handle
+    }
+
+    /// The error of a cancel that arrived while the event loop was not running code (asleep, or
+    /// between ticks), and takes the cancel.
+    fn cancelled_between_ticks(&self) -> Result<(), Error> {
+        if self.engine.core().take_host_cancel() {
+            return Err(Error::Cancelled {
+                location: None,
+                stack: Vec::new(),
+                notes: Vec::new(),
+            });
+        }
+        Ok(())
+    }
+
     /// A flag that stops the program from another thread: once it is set, the program ends at its
     /// next safepoint, or in the `join` or channel wait it is in, with `Error::BudgetExhausted`
     /// (what an exhausted instruction budget gives). A `wait(seconds)`, `time.sleep` or other
-    /// timer wait does not observe the flag: it ends when its time is up. For a host's watchdog;
-    /// call it before running.
+    /// timer wait does not observe the flag: it ends when its time is up. Superseded by
+    /// [`Vm::cancel_handle`], which is public, reports [`Error::Cancelled`] and wakes waits; this
+    /// stays for hosts that use it. Call it before running.
     #[doc(hidden)]
     pub fn stop_handle(&mut self) -> Arc<std::sync::atomic::AtomicBool> {
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2392,6 +2433,9 @@ impl Vm {
     /// signal, a `join` or a `join_all` are woken by the event and not polled),
     /// 1 ms by default ([`Vm::run_event_loop_polling`]). A panic in a coroutine ends the loop
     /// with that error; the remaining coroutines stay alive (and are cancelled at shutdown).
+    ///
+    /// A [`CancelHandle::cancel`] ends the loop at once, even in a sleep, with
+    /// [`Error::Cancelled`]; the coroutines stay alive as after a panic.
     pub fn run_event_loop(&mut self) -> Result<(), Error> {
         self.run_event_loop_polling(0.001)
     }
@@ -2405,6 +2449,7 @@ impl Vm {
             if self.engine.core().sched.coroutine_count() == 0 {
                 return self.collect_failure();
             }
+            self.cancelled_between_ticks()?;
             let now = self.engine.core_mut().sched.clock_now();
             let dt = (now - last).max(0.0);
             last = now;
@@ -2433,6 +2478,7 @@ impl Vm {
             if self.engine.core().sched.coroutine_count() == 0 {
                 return self.collect_failure();
             }
+            self.cancelled_between_ticks()?;
             let now = self.engine.core_mut().sched.clock_now();
             let dt = (now - last).max(0.0);
             last = now;

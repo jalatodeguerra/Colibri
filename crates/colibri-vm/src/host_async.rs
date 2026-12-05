@@ -18,6 +18,7 @@ use colibri_check::types::Ty;
 use colibri_core::coro::Sched;
 use colibri_core::ctl::Ctl;
 use colibri_core::external::{CancelToken, Completer, ExternalError, Waited};
+use colibri_core::prelude::Protocol as _;
 use colibri_core::sched::{Drive, Wake};
 use colibri_core::value::Value;
 use colibri_syntax::Span;
@@ -236,6 +237,20 @@ impl Machine {
                 if let Drive::Failure(info) = driven {
                     self.cancel_completion(op, token);
                     outcome = Err(ExternalError::Failure(info));
+                    break;
+                }
+                if matches!(driven, Drive::Cancelled) {
+                    // The host (or the pool) stopped the run: give the operation up and
+                    // unwind like an exhausted budget.
+                    self.cancel_completion(op, token);
+                    let span = fiber.frames.last().map_or_else(
+                        || colibri_syntax::Span::new(colibri_syntax::FileId(0), 0, 0),
+                        |f| f.span(),
+                    );
+                    outcome = match self.budget_exhausted(fiber, span) {
+                        Ctl::Panic(info) => Err(ExternalError::Failure(info)),
+                        _ => Err(ExternalError::Cancelled),
+                    };
                     break;
                 }
                 if deadline.is_none() || self.core.sched.ext().is_completed(op) {
