@@ -1073,6 +1073,13 @@ pub enum Builtin {
     StrFind,
     /// `s.rfind(sub)`: the byte offset of the last match, as `int?`.
     StrRFind,
+    /// `s.find_from(sub, start)`: the byte offset in the whole string of the first match at or
+    /// after `start`, as `int?`; `none` when `start` is out of range or not on a boundary.
+    StrFindFrom,
+    /// `s.is_char_boundary(i)`: whether byte `i` starts a character, or is `0` or the length.
+    StrIsCharBoundary,
+    /// `s.get(range)`: the slice of a range value, or `none` where `s[range]` would panic.
+    StrGet,
     /// `s.split_once(sep)`: `(before, after)` at the first `sep`, as `(str, str)?`.
     StrSplitOnce,
     /// `s.rsplit_once(sep)`: the same at the last `sep`.

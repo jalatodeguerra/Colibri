@@ -1,0 +1,26 @@
+fn main() {
+    let s = "héllo"
+    print(s.is_char_boundary(0))
+    print(s.is_char_boundary(1))
+    print(s.is_char_boundary(2))
+    print(s.is_char_boundary(3))
+    print(s.is_char_boundary(6))
+    print(s.is_char_boundary(7))
+    print(s.is_char_boundary(-1))
+    print("".is_char_boundary(0))
+    print("".is_char_boundary(1))
+    print("日".is_char_boundary(1))
+    print("日".is_char_boundary(3))
+}
+
+// expect: true
+// expect: true
+// expect: false
+// expect: true
+// expect: true
+// expect: false
+// expect: false
+// expect: true
+// expect: false
+// expect: false
+// expect: true
