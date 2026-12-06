@@ -731,10 +731,43 @@ fn a_reload_while_the_caller_is_compiled_sends_its_calls_to_the_new_body() {
     assert_eq!(off, "pre 10\ntotal 310\nagain 406\n");
     assert_eq!(on, off, "{stats:?}");
     assert!(stats.compiled > 0 && stats.entries > 0, "{stats:?}");
-    // Two direct calls before the patch is not what the test needs; one after it is: the compiled
-    // frame is the old one, and its call site holds a cache from before the reload.
+    // The table is filled before the patch (`again` makes direct calls). After it, `again` is new
+    // code with empty call-site caches, so this test covers the table; a call-site cache that
+    // outlives the patch is the next test's.
     let (_, unpatched) = reload_run(NativeMode::Always, false);
     assert!(stressed() || unpatched.fast_calls >= 1, "{unpatched:?}");
+}
+
+/// What a worker that is compiled before a patch, and goes on in its old code after it, adds up.
+#[cfg(feature = "native")]
+fn old_frame_run(mode: colibri_vm::NativeMode) -> (String, colibri_vm::NativeStats) {
+    let src = "fn step(i: int) -> int => i + 1\nfn worker() {\n    let mut total = 0\n    for round in 0..3 {\n        for i in 0..50 {\n            if round == 0 && i == 1 { print(\"inner\") }\n            total += step(i)\n        }\n        if round == 0 { print(\"outer\") }\n        if round == 1 { total += nap(1) }\n    }\n    print(\"total {total}\")\n}\nfn main() {\n    let _c = go worker()\n}\n";
+    let (mut m, p, out) = load(src, 200);
+    m.set_native(mode);
+    m.set_host_fn(NAP, nap_impl());
+    run_main(&mut m, &p).expect("main");
+    assert_eq!(m.coroutine_slots_live(), 1, "the worker is parked in `nap`");
+    let patched = check_with(&src.replace("i + 1", "i + 100"), HOST);
+    m.patch(&patched).expect("same host functions");
+    finish(&mut m);
+    (out.text(), m.native_stats())
+}
+
+/// Hot reload under a compiled frame: the worker's old code is entered again after the patch, with
+/// a call site that cached the old `step` before it (the old chunk is gone with the old program).
+/// The prints leave native code in round 0 so that the interpreter takes both back edges and the
+/// code has an entry at each loop head before the patch: round 1 fills the cache, and round 2, after
+/// the patch, runs that same code (a missing entry would compile new code, with empty caches).
+#[cfg(feature = "native")]
+#[test]
+fn a_compiled_frame_from_before_a_reload_calls_the_new_body() {
+    use colibri_vm::NativeMode;
+    let (off, _) = old_frame_run(NativeMode::Off);
+    let (on, stats) = old_frame_run(NativeMode::Always);
+    // Rounds 0 and 1 call the old `step` (i + 1), round 2 the new one (i + 100); `nap` gives 10.
+    assert_eq!(off, "inner\nouter\ntotal 8785\n");
+    assert_eq!(on, off, "{stats:?}");
+    assert!(stressed() || stats.fast_calls >= 100, "{stats:?}");
 }
 
 /// Compiled recursion inside a host callback on a coroutine's small host stack: the native stack
