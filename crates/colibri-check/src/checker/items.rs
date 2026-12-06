@@ -314,6 +314,15 @@ impl<'a> Checker<'a> {
             );
             return false;
         }
+        // A program's own function shadows one of the prelude's public functions (`assert_ne`,
+        // `assert_ok`, ..), as it can shadow the compiler's `assert`, `assert_eq` and `compare`.
+        // The prelude's own helpers (`__..`) live under a key no program can write.
+        if !prelude::in_prelude(span)
+            && let Some(ValueRef::Fn(f)) = self.values.get(name).copied()
+            && prelude::in_prelude(self.fns[f.0 as usize].name_span)
+        {
+            self.values.remove(name);
+        }
         if let Some(prev) = self.values.get(name).copied() {
             let prev_span = match prev {
                 ValueRef::Fn(f) => self.fns[f.0 as usize].name_span,

@@ -1,0 +1,20 @@
+// expect: 2
+// expect: 4
+// expect: 3
+// expect: 4
+// expect: ok
+
+// A program's own function can take the name of `assert_ne`, `assert_ok`, `assert_err` or
+// `assert_near`, as it can for `assert_eq` and `compare`.
+fn assert_ok(x: int) -> int { return x + 1 }
+fn assert_near(a: int) -> int { return a * 2 }
+fn assert_ne(a: int) -> int { return a * 3 }
+fn assert_err(a: int) -> int { return a * 4 }
+
+fn main() {
+    print(assert_ok(1))
+    print(assert_near(2))
+    print(assert_ne(1))
+    print(assert_err(1))
+    print("ok")
+}
