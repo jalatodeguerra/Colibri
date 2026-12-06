@@ -607,7 +607,7 @@ pub(crate) unsafe extern "C" fn rt_list_set_at(
 ) -> u32 {
     guarded(ctx, 0, |c| {
         // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
+        let (_, fiber, base) = unsafe { parts(c) };
         let Some(k) = Kind::from_u32(kind) else {
             return 0;
         };
@@ -617,7 +617,7 @@ pub(crate) unsafe extern "C" fn rt_list_set_at(
         let list = Rc::clone(list);
         match list.assign(idx, k.value(bits)) {
             Ok(old) => {
-                release_old(c, machine, fiber, old, pc + 1);
+                release_old(c, old, pc + 1);
                 1
             }
             Err(_) => 0,
@@ -637,7 +637,7 @@ pub(crate) unsafe extern "C" fn rt_list_set_at_mem(
 ) -> u32 {
     guarded(ctx, 0, |c| {
         // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
+        let (_, fiber, base) = unsafe { parts(c) };
         let Some(Value::List(list)) = fiber.regs.get(base + l_reg as usize) else {
             return 0;
         };
@@ -645,7 +645,7 @@ pub(crate) unsafe extern "C" fn rt_list_set_at_mem(
         let new_val = std::mem::replace(&mut fiber.regs[base + v_reg as usize], Value::Unit);
         match list.assign(idx, new_val) {
             Ok(old) => {
-                release_old(c, machine, fiber, old, pc + 1);
+                release_old(c, old, pc + 1);
                 1
             }
             Err((_, unplaced)) => {
@@ -1034,10 +1034,10 @@ pub(crate) unsafe extern "C" fn rt_store_local_mem(
             return 1;
         }
         // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
+        let (_, fiber, base) = unsafe { parts(c) };
         let val = std::mem::replace(&mut fiber.regs[base + s_reg as usize], Value::Unit);
         let old = std::mem::replace(&mut fiber.regs[base + l_reg as usize], val);
-        release_old(c, machine, fiber, old, pc + 1);
+        release_old(c, old, pc + 1);
         1
     })
 }
@@ -1061,31 +1061,61 @@ pub(crate) unsafe extern "C" fn rt_drop_inert(ctx: *mut NativeCtx, reg: u32) -> 
 pub(crate) unsafe extern "C" fn rt_drop_release(ctx: *mut NativeCtx, reg: u32, pc: u32) -> u32 {
     guarded(ctx, 0, |c| {
         // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
+        let (_, fiber, base) = unsafe { parts(c) };
         let old = std::mem::replace(&mut fiber.regs[base + reg as usize], Value::Unit);
-        release_old(c, machine, fiber, old, pc + 1);
+        release_old(c, old, pc + 1);
         1
     })
 }
 
-/// Releases an overwritten/dropped value, keeping `c.left`, `c.hooks_pending`, and `c.stamp` synced.
-fn release_old(
-    c: &mut NativeCtx,
-    machine: &mut Machine,
-    fiber: &mut crate::fiber::VmFiber,
-    old: Value,
-    next_pc: u32,
-) {
-    if !is_scalar_value(&old) {
-        if let Some(f) = fiber.frames.last_mut() {
-            f.pc = next_pc;
-        }
-        machine.core.budget.left = c.left;
-        machine.release(old);
-        c.left = machine.core.budget.left;
-        c.hooks_pending = u64::from(!machine.core.hook_panics.is_empty());
-        c.stamp = machine.fast_stamp();
+/// Whether letting go of `v` can run user code: only the last reference to a container does (a
+/// `Drop` hook, the death of a handle, a host object's free). Mirrors `Release::release`, which
+/// returns early for everything else; a value this does not name runs nothing either.
+fn release_runs_code(v: &Value) -> bool {
+    match v {
+        Value::Struct(rc) => Rc::strong_count(rc) == 1,
+        Value::Tuple(rc) => Rc::strong_count(rc) == 1,
+        Value::Enum(rc) => Rc::strong_count(rc) == 1,
+        Value::List(rc) => Rc::strong_count(rc) == 1,
+        Value::Map(rc) => Rc::strong_count(rc) == 1,
+        Value::Set(rc) => Rc::strong_count(rc) == 1,
+        Value::Obj(rc) | Value::SomeObj(rc) => Rc::strong_count(rc) == 1,
+        Value::Host(rc) => Rc::strong_count(rc) == 1,
+        Value::Dyn(rc) => Rc::strong_count(rc) == 1,
+        Value::Closure(rc) => Rc::strong_count(rc) == 1,
+        Value::Cell(rc) => Rc::strong_count(rc) == 1,
+        Value::Iter(rc) => Rc::strong_count(rc) == 1,
+        _ => false,
     }
+}
+
+/// Releases an overwritten/dropped value, keeping `c.left`, `c.hooks_pending`, and `c.stamp` synced.
+///
+/// A release that can run user code (a `Drop` hook, a host free) first turns every native frame
+/// record into a real frame: the hook may observe the stack, a panic it raises is traced from it,
+/// and the pc written here must land on the frame that is running, which a record is not.
+/// Anything that cannot (a string, a scalar, a container someone else still holds) is just
+/// dropped.
+fn release_old(c: &mut NativeCtx, old: Value, next_pc: u32) {
+    if !release_runs_code(&old) {
+        drop(old);
+        return;
+    }
+    materialise(c);
+    // SAFETY: as in `rt_entry`; the references are made after `materialise` used the same
+    // pointers, and no reference from before it is used again.
+    let (machine, fiber, _) = unsafe { parts(c) };
+    if let Some(f) = fiber.frames.last_mut() {
+        f.pc = next_pc;
+    }
+    machine.core.budget.left = c.left;
+    machine.release(old);
+    c.left = machine.core.budget.left;
+    c.hooks_pending = u64::from(!machine.core.hook_panics.is_empty());
+    c.stamp = machine.fast_stamp();
+    // A hook ran: what a push may use (the register file, the depth) may have changed.
+    // SAFETY: as above.
+    unsafe { refresh_limit(c) };
 }
 
 /// `l.<idx> = scalar(kind, bits)` on a local `Value::Struct`, using copy-on-write (`Rc::make_mut`).
@@ -1121,7 +1151,7 @@ pub(crate) unsafe extern "C" fn rt_set_field(
             return 0;
         };
         let old = std::mem::replace(&mut Rc::make_mut(st).fields[idx as usize], new_val);
-        release_old(c, machine, fiber, old, pc + 1);
+        release_old(c, old, pc + 1);
         1
     })
 }
@@ -1154,7 +1184,7 @@ pub(crate) unsafe extern "C" fn rt_set_field_mem(
             return 0;
         };
         let old = std::mem::replace(&mut Rc::make_mut(st).fields[idx as usize], new_val);
-        release_old(c, machine, fiber, old, pc + 1);
+        release_old(c, old, pc + 1);
         1
     })
 }
@@ -1286,7 +1316,7 @@ pub(crate) unsafe extern "C" fn rt_place_set_field(
 ) -> u32 {
     guarded(ctx, 0, |c| {
         // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
+        let (_, fiber, base) = unsafe { parts(c) };
         let Some(k) = Kind::from_u32(kind) else {
             return 0;
         };
@@ -1300,7 +1330,7 @@ pub(crate) unsafe extern "C" fn rt_place_set_field(
         let Ok(old) = obj.set_field(idx as usize, k.value(bits)) else {
             return 0;
         };
-        release_old(c, machine, fiber, old, pc + 2);
+        release_old(c, old, pc + 2);
         1
     })
 }
@@ -1315,7 +1345,7 @@ pub(crate) unsafe extern "C" fn rt_place_set_field_mem(
 ) -> u32 {
     guarded(ctx, 0, |c| {
         // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
+        let (_, fiber, base) = unsafe { parts(c) };
         let Value::Obj(obj) = &fiber.regs[base + o_reg as usize] else {
             return 0;
         };
@@ -1326,7 +1356,7 @@ pub(crate) unsafe extern "C" fn rt_place_set_field_mem(
         let new_val = std::mem::replace(&mut fiber.regs[base + v_reg as usize], Value::Unit);
         match obj.set_field(idx as usize, new_val) {
             Ok(old) => {
-                release_old(c, machine, fiber, old, pc + 2);
+                release_old(c, old, pc + 2);
                 1
             }
             Err(val) => {
@@ -1471,7 +1501,7 @@ pub(crate) unsafe extern "C" fn rt_map_set_at(
             }
         };
         if let Some(old) = old {
-            release_old(c, machine, fiber, old, pc + 1);
+            release_old(c, old, pc + 1);
         }
         1
     })
@@ -1525,7 +1555,7 @@ pub(crate) unsafe extern "C" fn rt_map_insert(
             return 0;
         };
         if let Some(old) = old {
-            release_old(c, machine, fiber, old, pc + 1);
+            release_old(c, old, pc + 1);
         }
         1
     })
