@@ -136,6 +136,10 @@ pub struct Vm {
     pub(super) stats: Arc<PoolStats>,
     /// On a worker's `Vm`: where the tasks it starts are queued.
     pub(super) worker_launch: Option<Rc<WorkerLaunch>>,
+    /// The handle [`Vm::cancel_handle`] gave out (there is one per `Vm`).
+    pub(super) cancel: Option<crate::CancelHandle>,
+    /// The flag [`Vm::stop_handle`] gave out (there is one per `Vm`).
+    pub(super) stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Whether the leak detector is on (the builder's `track_leaks`).
     pub(super) track_leaks: bool,
     /// What the workers' isolates leaked, reported when the pool shut down at [`Vm::shutdown`].

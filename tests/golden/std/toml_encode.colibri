@@ -1,0 +1,107 @@
+// `toml.encode` and `toml.pretty` write structs, maps and `json.Value` tables, with the rules of `json.encode`;
+// `toml.decode` reads the text back.
+import toml
+
+enum Mode { Fast, Slow }
+
+struct Server {
+    host: str
+    port: int
+    @rename("tls-enabled") tls: bool
+    @skip secret: str = ""
+    @skip_none name: str?
+    note: str?
+    mode: Mode
+}
+
+struct Config {
+    title: str
+    ratio: float
+    tags: List[str]
+    server: Server
+    servers: List[Server]
+    limits: Map[str, int]
+}
+
+fn main() {
+    let s = Server { host: "a.example", port: 80, tls: false, secret: "x", name: none, note: none, mode: Mode.Fast }
+    let c = Config { title: "t \"q\"\n", ratio: 1.5, tags: ["a", "b"], server: s, servers: [s, s], limits: {"x": 1, "y": 2} }
+    let text = toml.encode(c).expect("encodes")
+    print(text)
+    print(toml.pretty(c).expect("encodes"))
+    let back = toml.decode[Config](text).expect("decodes")
+    print(back.server.host)
+    print(back.servers.len())
+    print(toml.encode(back).expect("encodes") == text)
+    let v = toml.parse("a = 1\nb = [1, \"two\", 3.5]\n[t]\nx = true\n").expect("parses")
+    print(toml.encode(v).expect("encodes"))
+}
+
+// expect: title = """
+// expect: t "q"
+// expect: """
+// expect: ratio = 1.5
+// expect: tags = ["a", "b"]
+// expect:
+// expect: [server]
+// expect: host = "a.example"
+// expect: port = 80
+// expect: tls-enabled = false
+// expect: mode = "Fast"
+// expect:
+// expect: [[servers]]
+// expect: host = "a.example"
+// expect: port = 80
+// expect: tls-enabled = false
+// expect: mode = "Fast"
+// expect:
+// expect: [[servers]]
+// expect: host = "a.example"
+// expect: port = 80
+// expect: tls-enabled = false
+// expect: mode = "Fast"
+// expect:
+// expect: [limits]
+// expect: x = 1
+// expect: y = 2
+// expect:
+// expect: title = """
+// expect: t "q"
+// expect: """
+// expect: ratio = 1.5
+// expect: tags = [
+// expect:     "a",
+// expect:     "b",
+// expect: ]
+// expect:
+// expect: [server]
+// expect: host = "a.example"
+// expect: port = 80
+// expect: tls-enabled = false
+// expect: mode = "Fast"
+// expect:
+// expect: [[servers]]
+// expect: host = "a.example"
+// expect: port = 80
+// expect: tls-enabled = false
+// expect: mode = "Fast"
+// expect:
+// expect: [[servers]]
+// expect: host = "a.example"
+// expect: port = 80
+// expect: tls-enabled = false
+// expect: mode = "Fast"
+// expect:
+// expect: [limits]
+// expect: x = 1
+// expect: y = 2
+// expect:
+// expect: a.example
+// expect: 2
+// expect: true
+// expect: a = 1
+// expect: b = [1, "two", 3.5]
+// expect:
+// expect: [t]
+// expect: x = true
+// expect:

@@ -15,13 +15,13 @@ colibri-pack = { path = "../colibri-pack" }
 libm = "0.2.16"
 # Pattern matching for `regex` (no unsafe, no C).
 regex = { version = "1.12", default-features = false, features = ["std", "unicode", "perf"] }
-toml = { version = "1.2.1", default-features = false, features = ["parse", "preserve_order"] }
+toml = { version = "1.2.1", default-features = false, features = ["parse", "display", "serde", "preserve_order"] }
 # The modules that reach the machine (`http`, `net`, `process`, `fs`, `os`) are not in the web
 # build (`target_family = "wasm"`), and neither are the crates only they use.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 # A small blocking HTTP client for `http`: rustls with the bundled webpki roots, so a build
 # needs no system TLS library.
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 # Only to recognise a TLS failure that ureq wraps in an `io::Error` (`http.Error.Tls`); the
 # features are those ureq already turns on.
 rustls = { version = "0.23", default-features = false }

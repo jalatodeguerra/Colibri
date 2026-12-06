@@ -69,6 +69,7 @@ extern crate self as colibri_runtime;
 
 mod buffer;
 mod callback;
+mod cancel;
 mod cap;
 mod class;
 mod convert;
@@ -82,6 +83,8 @@ mod host;
 mod iface;
 mod reload;
 mod render;
+mod repl;
+mod repl_input;
 #[doc(hidden)]
 pub mod tasks;
 mod types;
@@ -89,6 +92,7 @@ mod vm;
 
 pub use buffer::{SharedBuffer, SyncBuffer};
 pub use callback::Callback;
+pub use cancel::CancelHandle;
 pub use cap::{Cap, CapSet};
 pub use class::{HostMethod, HostMethodMut, HostType, TypeBuilder};
 /// Exports a Rust struct, enum, `impl` block or function to Colibri (EMBEDDING §2).
@@ -218,6 +222,7 @@ pub use host::{HostFault, HostFn, Plain, RawHostFn, Registration, WithCtx};
 pub use iface::Interface;
 pub use reload::{ReloadOptions, ReloadOutcome};
 pub use render::{render_diagnostic, render_diagnostics};
+pub use repl::{Repl, ReplError, ReplOutput, ReplValue};
 pub use types::{SigDesc, TypeDesc, TypeRegistry};
 pub use vm::{
     DEFAULT_MAX_BACKGROUND_OPERATIONS, DEFAULT_MAX_CALL_DEPTH, HostModule, Module, SessionCheck,

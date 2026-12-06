@@ -115,6 +115,20 @@ pub enum Error {
         /// buffer, which is not an endless loop.
         notes: Vec<String>,
     },
+    /// The host cancelled the run through a [`CancelHandle`](crate::CancelHandle) (EMBEDDING
+    /// §5). The program unwound like an exhausted budget (its `defer` statements and `Drop`
+    /// hooks ran) and the `Vm` stays usable. It is not [`Error::BudgetExhausted`]: that one means
+    /// the program used up the instruction budget the host set.
+    #[non_exhaustive]
+    Cancelled {
+        /// Where the script was when it stopped; `None` when it was waiting in the event loop
+        /// ([`Vm::run_event_loop`](crate::Vm::run_event_loop)) and nothing was running.
+        location: Option<Location>,
+        /// The Colibri call stack, innermost first.
+        stack: Vec<StackFrame>,
+        /// Further panics that `defer` statements raised while the program unwound.
+        notes: Vec<String>,
+    },
     /// The `Vm`'s memory limit was passed (EMBEDDING §5). The program unwound like a panic (its
     /// `defer` statements and `Drop` hooks ran, with a little extra memory for them, 1 MiB) and
     /// the `Vm` stays usable.
@@ -166,6 +180,16 @@ impl Error {
                 notes,
             } => render_trace(
                 "error: the instruction budget is exhausted\n".to_string(),
+                location,
+                stack,
+                notes,
+            ),
+            Error::Cancelled {
+                location,
+                stack,
+                notes,
+            } => render_trace(
+                "error: the run was cancelled\n".to_string(),
                 location,
                 stack,
                 notes,
@@ -278,6 +302,10 @@ impl fmt::Display for Error {
             Error::BudgetExhausted { location, .. } => match location {
                 Some(at) => write!(f, "the instruction budget is exhausted (at {at})"),
                 None => f.write_str("the instruction budget is exhausted"),
+            },
+            Error::Cancelled { location, .. } => match location {
+                Some(at) => write!(f, "the run was cancelled (at {at})"),
+                None => f.write_str("the run was cancelled"),
             },
             Error::MemoryLimit { limit, location, .. } => {
                 let text = colibri_core::mem::limit_message(*limit);

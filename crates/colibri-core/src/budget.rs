@@ -291,6 +291,9 @@ pub struct Entry {
     /// Where an entry that is dropped without having ended says so (see [`Core::begin_entry`]).
     lost: Rc<Cell<u32>>,
     ended: bool,
+    /// An outermost entry is a run that the host's cancellation can end (see
+    /// [`crate::cancel::HostCancel::enter`]); the run is over when this goes, even by an unwind.
+    run: Option<crate::cancel::RunGuard>,
 }
 
 impl Entry {
@@ -348,6 +351,11 @@ impl Core {
             self.settle_lost_entries();
         }
         let outermost = self.budget.depth == 0;
+        let run = if outermost {
+            self.host_cancel.as_ref().map(|c| c.enter())
+        } else {
+            None
+        };
         let mem = if outermost {
             self.budget.arm(self.safepoints.progress);
             self.arm_memory_limit();
@@ -361,6 +369,7 @@ impl Core {
             mem,
             lost: Rc::clone(&self.lost_entries),
             ended: false,
+            run,
         }
     }
 
@@ -381,6 +390,7 @@ impl Core {
             self.rest_memory_limit();
             let guard = std::mem::replace(&mut entry.mem, EntryGuard::inert());
             self.mem.leave(guard);
+            entry.run = None;
         }
     }
 

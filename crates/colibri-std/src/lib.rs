@@ -11,8 +11,8 @@
 //! the program, see [`sources`].
 //!
 //! Modules that reach outside the program are tagged with a capability (`fs` needs
-//! [`Cap::Fs`]; `http` and `net` need [`Cap::Net`]; the environment, `exit`, `sleep`, reading stdin and the wall clock need
-//! [`Cap::Os`]); a host that did not grant it gets a compile error at the use.
+//! [`Cap::Fs`]; `http` and `net` need [`Cap::Net`]; the environment, `exit`, `sleep` and reading stdin need
+//! [`Cap::Os`]; the wall clock needs [`Cap::Clock`], which `Os` implies); a host that did not grant it gets a compile error at the use.
 //!
 //! Everything that depends on the world (the clock, the environment, the program's arguments,
 //! standard input, the temporary folder, the default random seed) goes through [`StdConfig`],
@@ -42,6 +42,8 @@ mod datetime;
 mod deflate;
 mod docs;
 mod errors;
+#[cfg(not(target_family = "wasm"))]
+mod feed;
 #[cfg(not(target_family = "wasm"))]
 mod fs;
 #[cfg(not(target_family = "wasm"))]

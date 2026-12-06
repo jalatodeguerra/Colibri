@@ -129,6 +129,9 @@ jobs:
           components: miri
       - uses: Swatinem/rust-cache@v2
       - run: "cargo miri test -p colibri-core --lib mem::"
+      # The helpers that native code calls (`colibri-vm/src/native/driver.rs`): Rust stands in for the
+      # machine code, since Miri cannot run it. About two minutes under Miri.
+      - run: "cargo miri test -p colibri-vm --features native --lib native::driver"
 
   # The web runner (`colibri.wasm`, `colibri.js`): built for the web and run in node, on a fake
   # `requestAnimationFrame` and `setTimeout` with a virtual clock, with golden programs from
@@ -250,9 +253,12 @@ jobs:
           done
 
   # The native tier (`--features native`, off by default, so no other job builds it): clippy, the VM
-  # tests, the golden suite with every program forced onto native code (`COLIBRI_TEST_NATIVE`, read
-  # only with `native-test-env`; the suite fails if it compiled nothing), and the size of a release
-  # `colibri` with the tier, on each system.
+  # tests, the golden suite and the runtime's budget, coroutine, leak, memory-limit, debugger and
+  # host-boundary tests with every program forced onto native code (`COLIBRI_TEST_NATIVE`, read only
+  # with `native-test-env`; the golden suite fails if it compiled nothing or if the compiler
+  # panicked), the same under an exit stress (`COLIBRI_TEST_NATIVE_STRESS=n`: native code leaves for
+  # the interpreter every n instructions, so that every exit pc is taken), the differential fuzzers,
+  # and the size of a release `colibri` with the tier, on each system.
   native:
     strategy:
       fail-fast: false
@@ -265,6 +271,14 @@ jobs:
         shell: bash
     env:
       NATIVE_FEATURES: colibri-vm/native,colibri-vm/native-test-env,colibri-lang/native,colibri-lang/native-test-env
+      # The runtime test files that run with every chunk compiled (`mutated_programs` is slow in a
+      # debug build and runs in the release steps; `native_diff` sets the mode itself and runs
+      # once, in the release fuzz step).
+      RUNTIME_NATIVE_TESTS: >-
+        --test budget --test coroutines --test leaks --test memory_limit --test memory_panic
+        --test memory_used --test task_run_memory --test shared_memory --test channels_memory
+        --test worker_memory --test debugger --test host_boundary --test arith_fuzz --test reload
+        --test callbacks
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -276,10 +290,62 @@ jobs:
         run: bash .github/scripts/ci-test.sh cargo test -p colibri-vm --features native-test-env --no-fail-fast
       - name: VM tests with every chunk compiled
         run: COLIBRI_TEST_NATIVE=always bash .github/scripts/ci-test.sh cargo test -p colibri-vm --features native-test-env --no-fail-fast
+      - name: VM tests with every chunk compiled and an exit every instruction, and every seventh
+        run: |
+          for n in 1 7; do
+            COLIBRI_TEST_NATIVE=always COLIBRI_TEST_NATIVE_STRESS=$n bash .github/scripts/ci-test.sh cargo test -p colibri-vm --features native-test-env --no-fail-fast
+          done
       - name: Golden tests with every program on native code
         run: COLIBRI_TEST_NATIVE=always bash .github/scripts/ci-test.sh cargo test -p colibri-lang --features native-test-env --test golden
+      - name: Golden tests with an exit every instruction, and every seventh
+        run: |
+          for n in 1 7; do
+            COLIBRI_TEST_NATIVE=always COLIBRI_TEST_NATIVE_STRESS=$n bash .github/scripts/ci-test.sh cargo test -p colibri-lang --features native-test-env --test golden
+          done
       - name: Golden tests with the tier in auto mode
         run: COLIBRI_TEST_NATIVE=auto bash .github/scripts/ci-test.sh cargo test -p colibri-lang --features native-test-env --test golden
+      # The budget's numbers, the coroutines, the leak checks, the memory limits, the debugger and the
+      # host boundary (the lying host) are what native code must not change.
+      - name: Runtime tests with every chunk compiled
+        run: COLIBRI_TEST_NATIVE=always bash .github/scripts/ci-test.sh cargo test -p colibri-runtime --features native-test-env --no-fail-fast $RUNTIME_NATIVE_TESTS
+      - name: Runtime tests with an exit every instruction, and every seventh
+        run: |
+          for n in 1 7; do
+            COLIBRI_TEST_NATIVE=always COLIBRI_TEST_NATIVE_STRESS=$n bash .github/scripts/ci-test.sh cargo test -p colibri-runtime --features native-test-env --no-fail-fast $RUNTIME_NATIVE_TESTS
+          done
+      - name: Budget tests with every chunk compiled, under safepoint slices
+        run: |
+          for slice in 1 7; do
+            COLIBRI_TEST_NATIVE=always COLIBRI_TEST_SLICE=$slice bash .github/scripts/ci-test.sh cargo test -p colibri-runtime --features native-test-env --test budget
+          done
+      # Release builds take the unchecked paths of the VM, and compile Cranelift's own checks out.
+      - name: VM, golden and runtime tests with every chunk compiled, in release
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: |
+          export COLIBRI_TEST_NATIVE=always
+          bash .github/scripts/ci-test.sh cargo test --release -p colibri-vm --features native-test-env --no-fail-fast
+          bash .github/scripts/ci-test.sh cargo test --release -p colibri-lang --features native-test-env --test golden
+          bash .github/scripts/ci-test.sh cargo test --release -p colibri-runtime --features native-test-env --no-fail-fast --test mutated_programs $RUNTIME_NATIVE_TESTS
+      # Generated programs and mutated golden programs, interpreter against native code, longer than
+      # the unit tests run them (a failure prints its seed and its program; see `native_diff.rs`).
+      - name: Differential fuzz, interpreter against native code
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: |
+          COLIBRI_NATIVE_FUZZ_ITERS=1500 bash .github/scripts/ci-test.sh cargo test --release -p colibri-vm --features native-test-env --test native_diff
+          COLIBRI_NATIVE_DIFF_STRIDE=1 bash .github/scripts/ci-test.sh cargo test --release -p colibri-runtime --features native-test-env --test native_diff
+      # Thread tasks run on worker threads that each have their own machine and compile for
+      # themselves (the Cancel slices every 4,096 steps end native code in mid-loop): code memory
+      # per thread, and Apple's instruction-cache and write-protect rules, are what this is for. Bounded in time.
+      - name: Thread-task stress on native code (macOS arm64)
+        if: ${{ !cancelled() && matrix.os == 'macos-latest' }}
+        timeout-minutes: 25
+        run: |
+          for round in 1 2 3; do
+            for n in 0 3; do
+              COLIBRI_TEST_NATIVE=always COLIBRI_TEST_NATIVE_STRESS=$n bash .github/scripts/ci-test.sh cargo test -p colibri-runtime --features native-test-env --no-fail-fast --test task_run --test worker_pool --test pool_hardening --test task_run_memory --test worker_memory --test shared_memory --test channels
+              COLIBRI_TEST_NATIVE=always COLIBRI_TEST_NATIVE_STRESS=$n bash .github/scripts/ci-test.sh cargo test -p colibri-lang --features native-test-env --test golden -- tasks/
+            done
+          done
       - name: Size of colibri with and without the tier
         env:
           EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}

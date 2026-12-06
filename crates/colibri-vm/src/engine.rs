@@ -256,6 +256,11 @@ impl Engine for Machine {
     }
 
     #[inline]
+    fn fiber_cancel_shielded(fiber: &VmFiber) -> bool {
+        fiber.cancel_shielded()
+    }
+
+    #[inline]
     fn safepoint(&mut self, fiber: &mut VmFiber) -> Eval<()> {
         Machine::safepoint(self, fiber)
     }

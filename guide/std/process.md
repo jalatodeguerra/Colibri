@@ -23,6 +23,14 @@ enum Error {
     Failed
     Cancelled
     InvalidDirectory
+    InvalidOptions
+    NotPiped
+    Closed
+    BrokenPipe
+    LineTooLong
+    InvalidData
+    UnexpectedEnd
+    Timeout
     Other
 }
 ```
@@ -34,6 +42,14 @@ Why a program could not be run. A program that runs and exits with a status othe
 - `Failed`: `output` ran a program that ended with a status other than 0.
 - `Cancelled`: The program was stopped because the coroutine waiting for it was cancelled. Only the program itself is ended, and with `Options.group` its process group too.
 - `InvalidDirectory`: The working folder (`options.cwd`) is missing or is not a folder.
+- `InvalidOptions`: Options that do not go together: `piped` and `input` both ask for the program's standard input.
+- `NotPiped`: `stdin`, `stdout` or `stderr` of a `Child` that was not started with `Options.piped`.
+- `Closed`: A `Stdin` or `Stream` used after it was closed here, or (`Stdin`) after the program was killed, collected with `join` or `try_wait`, or its `Child` was dropped.
+- `BrokenPipe`: Writing to a program that does not read its input any more: it ended, or closed its standard input.
+- `LineTooLong`: `read_line` found no end of line in the first mebibyte (`set_line_limit` changes that), or `read_until` found no delimiter within its limit.
+- `InvalidData`: `read_line` got a line that is not UTF-8 text. The line is gone from the stream; read binary output with `read`.
+- `UnexpectedEnd`: `read_exact` met the end of the stream before it had `n` bytes.
+- `Timeout`: A read of a `Stream` took longer than its `set_timeout` (the stream is still usable).
 - `Other`: Any other failure.
 
 ### `Child`
@@ -84,13 +100,37 @@ fn join_bytes(self) -> Result[BytesOutput]
 
 Like `join`, with the output as `BytesOutput`.
 
+#### `Child.stdin`
+
+```text
+fn stdin(self) -> Result[Stdin]
+```
+
+The standard input of a program started with `Options.piped`, as a `Stdin`. Any number of calls give handles to the same pipe. `Error.NotPiped` for a program started without `piped`. `join` closes it before it waits (a program that reads its input to the end would never end otherwise), and so do the end of the program and `kill`.
+
+#### `Child.stdout`
+
+```text
+fn stdout(self) -> Result[Stream]
+```
+
+The standard output of a program started with `Options.piped`, as a `Stream` to read while the program runs. From the first call on, the output is the handle's: the `Output` that `try_wait`, `join` and `kill` give has none of it (its `stdout` is empty), and the handle reads it to the end, also after the program was collected. A program whose taken output is not read waits once 1 MiB of it is unread, as on a pipe nobody reads, except while `join` or `kill` waits for it (nothing can read then); read the stream, or `close` it to throw the output away. An output whose handle was never taken is kept in memory for the `Output`. `Error.NotPiped` for a program started without `piped`.
+
+#### `Child.stderr`
+
+```text
+fn stderr(self) -> Result[Stream]
+```
+
+The standard error of a program started with `Options.piped`, as a `Stream`; see `stdout`.
+
 #### `Child.kill`
 
 ```text
 fn kill(self) -> Result[Output]
 ```
 
-Ends the program now (fine if it ended already) and gives its `Output` so far. It returns as soon as the program is dead: a program it started in turn that still holds the output pipes (`sh -c 'sleep 30'` where the shell forks) does not hold it up, and what that one writes later is lost (it may be ended by SIGPIPE). With `Options.group` on Unix the whole process group is ended, such programs included; without it only the program itself. Once `try_wait` or `join` has collected the program it does nothing.
+Ends the program now (fine if it ended already) and gives its `Output` so far. It returns as soon as the program is dead: a program it started in turn that still holds the output pipes (`sh -c 'sleep 30'` where the shell forks) does not hold it up, and what that one writes later is lost (it may be ended by SIGPIPE). With `Options.group` on Unix the whole process group is ended, such programs included; without it only the program itself. Once `try_wait` or `join` has collected the program it does nothing. For a program started with `Options.piped` the `Stdin` is closed, and a `Stream` reads what the program wrote before it died and then `none`.
 
 #### `Child.kill_bytes`
 
@@ -132,6 +172,110 @@ What a finished program left behind, as the bytes it wrote: nothing is replaced,
 - `stdout`: What the program wrote to its standard output.
 - `stderr`: What the program wrote to its standard error.
 
+### `Stdin`
+
+```text
+class Stdin {}
+```
+
+The standard input of a program started with `Options.piped`, from `Child.stdin`. Writes never block the other coroutines: a write that finds the pipe full (the program is not reading) suspends its coroutine until the program has taken the data. Writes are made in the order they were called. Cancelling a coroutine that waits in a write does not take the write back: the data is still delivered.
+
+#### `Stdin.write`
+
+```text
+fn write(self, text: str) -> Result[()]
+```
+
+Writes all of `text` and returns when the program has taken it. `Error.BrokenPipe` if the program no longer reads, `Error.Closed` after `close`.
+
+#### `Stdin.write_bytes`
+
+```text
+fn write_bytes(self, data: Bytes) -> Result[()]
+```
+
+Like `write`, with bytes.
+
+#### `Stdin.write_line`
+
+```text
+fn write_line(self, text: str) -> Result[()]
+```
+
+Writes `text` and a `\n` as one write, so that lines written by different coroutines never mix.
+
+#### `Stdin.close`
+
+```text
+fn close(self)
+```
+
+The program reads the end of its input once the writes called before have been taken. Never waits and never fails; closing twice is fine, and a later write is `Error.Closed`.
+
+### `Stream`
+
+```text
+class Stream {}
+```
+
+The standard output or error of a program started with `Options.piped`, from `Child.stdout` and `Child.stderr`. Reads wait without blocking the other coroutines: the coroutine suspends until the line or the bytes are there. A read takes bytes off the stream only when it returns, so a coroutine cancelled while it waits has taken nothing. When several coroutines read one stream, which of them gets the next line is not specified. Reads have no time limit unless `set_timeout` sets one. A coroutine that waits in a read keeps the program alive after `main` returns, as one that waits on a `net.Conn` does: `close()` the stream, end the program (`kill`), or cancel the coroutine to end it.
+
+#### `Stream.read_line`
+
+```text
+fn read_line(self) -> Result[Option[str]]
+```
+
+The next line without its `\n` or `\r\n`, or `none` at the end of the stream (the program ended and everything it started that kept the pipe). A last line with no end of line is a line. `Error.LineTooLong` when a line passes the limit and `Error.InvalidData` for one that is not UTF-8 (the line is dropped).
+
+#### `Stream.read`
+
+```text
+fn read(self, n: int) -> Result[Bytes]
+```
+
+Up to `n` bytes: waits until at least one is there, and gives empty bytes at the end of the stream.
+
+#### `Stream.read_exact`
+
+```text
+fn read_exact(self, n: int) -> Result[Bytes]
+```
+
+Exactly `n` bytes, or `Error.UnexpectedEnd` when the stream ends first (what arrived stays readable with `read`).
+
+#### `Stream.read_until`
+
+```text
+fn read_until(self, delim: Bytes, max: int) -> Result[Option[Bytes]]
+```
+
+The bytes before the next `delim`, which is taken off the stream with them; `none` at the end of the stream with nothing pending; `Error.LineTooLong` when `max` bytes pass without it.
+
+#### `Stream.set_line_limit`
+
+```text
+fn set_line_limit(self, bytes: int)
+```
+
+The most bytes `read_line` takes before its end of line (1 MiB at first), read at each look of a call.
+
+#### `Stream.set_timeout`
+
+```text
+fn set_timeout(self, seconds: float)
+```
+
+Seconds each later read may take altogether, counted from the call; `0` for no limit (the start). A read that runs out ends with `Error.Timeout` and takes nothing: the stream stays usable. Like `net.Conn.set_timeout`.
+
+#### `Stream.close`
+
+```text
+fn close(self)
+```
+
+Gives up reading: what is unread is dropped and what the program writes from now on is read and thrown away, so it is never held up by a reader that is gone. Reads that wait end with `Error.Closed`. Never waits; closing twice is fine.
+
 ### `Options`
 
 ```text
@@ -140,6 +284,7 @@ struct Options {
     env: Map[str, str]
     input: Option[str]
     group: bool
+    piped: bool
 }
 ```
 
@@ -149,6 +294,7 @@ How to start a program beyond its name and arguments. Get an empty one from `opt
 - `env`: Variables to set for the program, on top of the environment of this program.
 - `input`: Text to give the program on its standard input, which is closed after it.
 - `group`: Start the program in a session and process group of its own (Unix), so that `Child.kill`, dropping the `Child` and cancelling the coroutine that waits in `run` end it together with everything it started, `sh -c 'a; b &'` included, also a background job that outlives the program itself while it holds the output pipes. The default is `false`: the program stays in the group and session of this one, so Ctrl-C at the terminal reaches it, and only the program itself is ended. A `group` program does not get the terminal's Ctrl-C and has no controlling terminal (as with Python's `start_new_session`): one that opens `/dev/tty` fails instead of hanging. Under `colibri run` (a program that embeds the language keeps its signals and ends the children itself), when SIGINT or SIGTERM ends this program, the groups of its live `group` children are killed first (the program may also ask for the signal with `os.interrupted` and end them itself). Programs that leave the group on their own (a daemon that calls `setsid`), and members left over once the pipes were closed and the program was collected, are out of reach. On Windows this has no effect yet and only the program itself is ended. `Options` gained this field: build one with `options()`, a literal `Options { ... }` must name `group` too.
+- `piped`: Keep the program's standard input, output and error open as handles, for talking to a program that stays alive (a language server, an MCP server): `Child.stdin()`, `Child.stdout()` and `Child.stderr()`. `spawn_with` only: `run` collects everything anyway. It is an error (`Error.InvalidOptions`) together with `input`. `Options` gained this field: build one with `options()`, a literal `Options { ... }` must name `piped` too.
 
 ## Functions
 
@@ -158,7 +304,7 @@ How to start a program beyond its name and arguments. Get an empty one from `opt
 fn options() -> Options
 ```
 
-Empty `Options`: no folder, no extra variables, no input, no group.
+Empty `Options`: no folder, no extra variables, no input, no group, not piped.
 
 Needs the `os` capability.
 

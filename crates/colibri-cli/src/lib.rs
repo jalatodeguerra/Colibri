@@ -21,7 +21,6 @@ pub mod pack;
 pub mod platform;
 pub mod profilecmd;
 pub mod repl;
-mod repl_input;
 pub mod runcmd;
 mod runner;
 pub mod supervise;

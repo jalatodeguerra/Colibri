@@ -8,7 +8,7 @@ Clocks and sleeping. `sleep` holds the whole thread until it ends; in a coroutin
 import time
 ```
 
-Some functions of this module need the `os` capability, and each of them says so.
+Some functions of this module need the `os` and `clock` capabilities, and each of them says so.
 
 Back to the [standard library index](README.md).
 
@@ -38,7 +38,7 @@ fn unix() -> float
 
 The wall clock: seconds since 1 January 1970 UTC. It can jump when the system's clock is set, so measure intervals with `now`.
 
-Needs the `os` capability.
+Needs the `clock` capability.
 
 ### `sleep`
 

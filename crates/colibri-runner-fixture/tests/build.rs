@@ -451,6 +451,21 @@ fn bindings_writes_the_cargo_config_of_the_crate_and_the_runner_stays_valid() {
         .filter_map(|e| fs::read_to_string(e.path().join("Cargo.toml")).ok())
         .collect();
     assert!(runner_manifest.contains(line), "{runner_manifest}");
+    // The runner patches every engine crate a binding may name, and the crate's file only the
+    // ones that crate names (this one names the runtime alone).
+    for name in [
+        "colibri-std",
+        "colibri-syntax",
+        "colibri-check",
+        "colibri-bind",
+        "colibri-pack",
+    ] {
+        assert!(
+            runner_manifest.contains(&format!("\n{name} = {{ path = ")),
+            "{name}: {runner_manifest}"
+        );
+        assert!(!text.contains(&format!("\n{name} = ")), "{name}: {text}");
+    }
     // What cargo leaves in the crate when it works there (the file above, a lock of its own) is
     // not an edit of the crate: the runner is not built again for it.
     let calls = p.calls().len();

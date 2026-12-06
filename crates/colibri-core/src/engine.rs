@@ -47,6 +47,12 @@ pub trait Engine: Sized {
     fn fiber_state(fiber: &Self::Fiber) -> &FiberState;
     fn fiber_state_mut(fiber: &mut Self::Fiber) -> &mut FiberState;
 
+    /// Whether the fiber is running the `defer`s and drops of the host cancel's own unwinding,
+    /// which that cancel lets finish (see `Core::cancel_due`).
+    fn fiber_cancel_shielded(_fiber: &Self::Fiber) -> bool {
+        false
+    }
+
     // ---- positions and panics ----
 
     /// Records `span` as where the running call is: the position of its frame in the stack

@@ -18,6 +18,7 @@ program built the way this page describes.
 - [Errors and panics](#errors-and-panics)
 - [Capabilities](#capabilities)
 - [Budgets and the memory limit](#budgets-and-the-memory-limit)
+- [Cancelling a run](#cancelling-a-run)
 - [Coroutines and `tick`](#coroutines-and-tick)
 - [The standard library](#the-standard-library)
 - [Thread tasks in an embedded program](#thread-tasks-in-an-embedded-program)
@@ -321,6 +322,7 @@ Every entry returns `Result<_, colibri::Error>`. The variants that matter in pra
 | `MainReturnedErr { message }` | `main` returned `err(..)` |
 | `FnNotFound`, `SignatureMismatch` | `get_fn` found no such function, or the Rust types do not match |
 | `BudgetExhausted { .. }`, `MemoryLimit { .. }` | the limits below |
+| `Cancelled { .. }` | the host cancelled the run with a `CancelHandle` ([below](#cancelling-a-run)) |
 
 A panic leaves the `Vm` usable: the next call works. The script's state (module-level `let mut`s,
 host objects) is whatever it was when the panic happened, so a host that cares can reload.
@@ -363,7 +365,11 @@ Warnings (an unused `mut`, say) do not stop a load: `vm.warnings()` lists them, 
 
 A script can only reach what the host allows. Anything that touches the world outside the
 program is tagged with a capability: `Cap::Fs` for the file system, `Cap::Os` for processes, the
-environment and the wall clock, `Cap::Net` for the network and `Cap::Ffi` for `extern` blocks. A
+environment and sleeping, `Cap::Clock` for reading the wall clock (`time.unix`, `datetime.now`),
+`Cap::Net` for the network and `Cap::Ffi` for `extern` blocks. Granting `Cap::Os` grants
+`Cap::Clock` too, so a host that allowed `Os` still reads the clock; a sandbox that wants the
+time and nothing else grants `Clock` alone. (`time.now` and `time.monotonic`, which count from
+the start of the program, need no capability.) A
 `Vm` starts with none, and a script that uses the standard library's `fs`, `process`, `http` or
 `net` then fails to **check**, at the call, with a message that names the capability, so the failure
 is at load time and not halfway through a run. `VmBuilder::allow(cap)` grants one,
@@ -487,6 +493,91 @@ waiting on threads at once, shared by the main `Vm` and its task workers: defaul
 fails at once with a panic that names the limit, see [tasks](tasks.md#the-limit-on-background-operations)),
 and `feature("name")` and `release()`, which decide `@when` conditions as `--feature` and
 `--release` do.
+
+## Cancelling a run
+
+A block the user cancels, or one that runs too long, is stopped from another thread with a
+`CancelHandle`. `vm.cancel_handle()` gives it (take it before the run; it is `Send`, `Sync` and
+`Clone`, and the same handle comes back every time), and `handle.cancel()` ends what the `Vm` is
+doing with `Error::Cancelled`. That is not `BudgetExhausted`, which stays for a program that really
+used up its budget, so the host does not have to remember separately that it cancelled.
+
+```rust
+use colibri_runtime as colibri;
+use std::time::Duration;
+
+fn main() {
+    let mut vm = colibri::Vm::builder().build();
+    vm.load_source("main.colibri", "fn main() {\n    wait(30)\n}\n").unwrap();
+    let handle = vm.cancel_handle();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        // `cancel` says whether a run was in progress; it is false until `run_main` starts.
+        // The loop only waits for that start, and gives up after a second: a watchdog that
+        // kept trying would cancel whatever run came next.
+        for _ in 0..100 {
+            if handle.cancel() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    // Ends after about 100 ms, not after 30 seconds.
+    assert!(matches!(vm.run_main(), Err(colibri::Error::Cancelled { .. })));
+}
+```
+
+What it does depends on what the `Vm` is doing:
+
+- **Running code** (a loop in `main`, a callback, a coroutine inside a `tick`) stops at the next
+  safepoint, every few thousand steps, and unwinds like a panic that the script cannot catch. The
+  entry that was running (`run_main`, `call`, `tick`, `load_source`) returns
+  `Err(Error::Cancelled { location, stack, .. })`, with the place where the script stopped.
+- **Waiting** ends at once, without waiting for its time: `wait(seconds)` on the main fiber or in
+  a coroutine, a `join`, a channel receive or send, a `select`, a `Mutex` lock, a host call that
+  waits for a background operation (`Ctx::run_async`; the operation is given up as a cancelled
+  waiter's is), and the sleep of the event loop. `time.sleep` of the standard library ends at once
+  too.
+- **A host function that blocks** its own thread is not interrupted, but the run ends as soon as
+  it returns, whatever it returned. A host function that waits should wait on
+  `cx.cancel_handle()` (`handle.wait(timeout)` blocks until the run is cancelled or the time
+  passes, and says which) instead of sleeping, as `time.sleep` does.
+- **A callback** (a host function calling back into the script) that is cancelled returns
+  `Err(Error::Cancelled)` to the host function, and the whole run ends, not only the callback:
+  the script that called the host function stops as it returns, even if it swallowed the error.
+- **The event loop.** `run_event_loop` (and `run_event_loop_polling`) returns
+  `Err(Error::Cancelled)` as soon as the cancel arrives, also when every coroutine is asleep in a
+  `wait(30)` (`location` is `None` then: nothing was running).
+
+The script's `defer` statements and `Drop` hooks run as the cancel unwinds it, and they run to
+their end: a `defer` that waits (also in `time.sleep`), or that works for a while, is not cut short
+by the cancel that started the unwind. A second `handle.cancel()` of the same run stops them too,
+at their next safepoint, wait or host return, so a watchdog that cancels again after a grace of
+its own ends even a `defer` that never ends. Only the cancel's own unwinding is shielded: the
+`defer`s of a panic that was already unwinding, or of coroutines that `vm.cancel_coroutines()`
+ends, stop at the first cancel.
+
+A cancel is for the run in progress: the outermost entry from the host, or a `run_event_loop` with
+its ticks. `handle.cancel()` returns whether there was one. A cancel made while nothing runs, or
+one that loses the race with the end of the run, does nothing; it never ends a later run, so a
+host can cancel "whatever is running" without cleaning up after it. `true` from `cancel()` means
+a run was in progress, not that it will return `Cancelled`: a run that ends before its next
+safepoint, wait or host return ends as it would have. The `Vm` stays usable: the
+next `run_main`, `call` or `run_event_loop` starts clean. `handle.is_running()` and
+`handle.is_cancelled()` say whether a run is in progress and whether it was cancelled.
+
+What a cancelled run leaves behind:
+
+- **Coroutines** that it started and that were waiting stay alive, as after a panic: a later
+  `tick` or `run_event_loop` resumes them. `vm.cancel_coroutines()` (or `vm.shutdown()`) ends
+  them, running their `defer`s. The coroutine that was running when the cancel came is unwound
+  with the run.
+- **Thread tasks** (`task.run`) are not stopped: a `join` on one is cancelled, but the task runs
+  on its worker thread until it ends, or until `vm.shutdown()` (or dropping the `Vm`) stops the
+  pool.
+
+`Vm::stop_handle()`, which older embedders use (`#[doc(hidden)]`), still works as it did, side by
+side with a `CancelHandle`: it reports `BudgetExhausted` and does not wake waits.
 
 ## Coroutines and `tick`
 
@@ -617,6 +708,58 @@ fn main() {
 }
 ```
 
+## An interactive console
+
+`colibri repl` keeps a session between entries: declarations and `let` bindings stay defined, an
+expression entry shows its value and type. A host that has a
+console of its own (an editor pane, a debug window) gets the same session from `colibri::Repl`
+instead of porting it. `Repl::new(vm)` starts a session on a `Vm` (build the `Vm` with the host
+functions and modules the console should reach), and `eval(entry)` runs one entry:
+
+- an entry that is one expression gives `Some("= 3 : int")`; any other entry gives `None`;
+- an error comes back as a `ReplError` whose text is the rendered diagnostics, pointing into what
+  was typed. An entry runs top to bottom in pieces (a `let` that follows a statement starts a new
+  one, so that it sees what the statement did), and a failure stops it there: the pieces before
+  keep what they defined and did, and only the failing piece is dropped;
+- warnings are in `ReplOutput::notes` and come first in `eval`'s text; `set_warning_sink` gets them
+  as soon as they are found, before the entry runs, which is how `colibri repl` orders its output;
+- coroutines that are due do not run inside `eval`: call `run_due()` after each entry (or on a
+  timer), once you have shown the value. A coroutine that panics comes back as its error;
+- `eval_full` gives the value in parts (`ReplValue { value, ty }`) and the warnings of the entry;
+- `Repl::is_complete(text)` says whether the text typed so far is a whole entry, for a console
+  that reads line by line and keeps reading while a bracket, a string or a trailing operator is
+  open (`colibri repl` also submits on an empty line);
+- `type_of(expr)`, `load(source)`, `reset()` and `run_event_loop()` are `:type`, `:load`, `:reset`
+  and `:run`. Reading lines, history and the `:commands` are yours: nothing is printed by the
+  `Repl`, and what the script `print`s goes where the `Vm`'s `stdout` goes.
+
+`run_due` runs the coroutines that are due on the `Vm`'s clock since the previous call, so a
+`wait` started in one entry advances later. A `Repl` is not `Send`, and the `Vm` it holds must not
+be given `session_*` calls by hand (`reset` starts over).
+
+```rust
+use colibri_runtime as colibri;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut vm = colibri::Vm::builder().build();
+    vm.register_fn("host_answer", || 42i64)?;
+    let mut repl = colibri::Repl::new(vm)?;
+
+    assert_eq!(repl.eval("let x = host_answer()")?, None);
+    assert_eq!(repl.eval("x + 1")?.as_deref(), Some("= 43 : int"));
+
+    // A line that leaves a bracket open continues on the next one.
+    assert!(!colibri::Repl::is_complete("fn twice(n: int) -> int {"));
+    repl.eval("fn twice(n: int) -> int {\n  return n * 2\n}")?;
+    assert_eq!(repl.eval("twice(x)")?.as_deref(), Some("= 84 : int"));
+
+    // An error leaves what was defined before it alone.
+    assert!(repl.eval("x + \"a\"").is_err());
+    assert_eq!(repl.eval("x")?.as_deref(), Some("= 42 : int"));
+    Ok(())
+}
+```
+
 ## Interface files
 
 `colibri check` and the editor know nothing of the functions you registered, so a script that calls
@@ -638,6 +781,25 @@ fn main() -> Result<(), colibri::Error> {
     Ok(())
 }
 ```
+
+## Completions and diagnostics in your own editor
+
+A host that shows Colibri code (a notes app, a console with its own input box) can ask the
+language server's analysis directly, without running the protocol over an in-memory connection.
+The `colibri-lsp` crate has `colibri_lsp::Analysis`: `Analysis::new(Options::new()
+.interface_text(vm.interface_text()))` takes the host's interfaces (the same `.cbi` text that
+[`colibri check --interface`](#interface-files) and the server's `initializationOptions` take;
+`interface_file(path)` reads one from disk, and a host module has its own text,
+`vm.module("physics").interface_text()`), and then `diagnostics(source)`, `hover(source, offset)`,
+`definition(source, offset)` and `completions(source, offset)` answer about a source text that
+is checked as one script. The last text is kept, so the four questions about one text check it
+once. `interface_problems()` lists interfaces that could not be read.
+
+Offsets are **byte offsets into the UTF-8 source** everywhere, in and out (an offset inside a
+character is moved back to its start). `position_of(source, offset)` and `offset_at(source, line,
+column)` convert to and from the zero-based line and UTF-16 column the protocol and most editor
+widgets count. The results are plain Rust types (`Diagnostic`, `Hover`, `Completion`) with no protocol type in
+them. `colibri lsp` uses the same functions.
 
 ## Running a script's tests from the host
 

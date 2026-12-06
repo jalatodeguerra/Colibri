@@ -62,6 +62,16 @@ Sets a variable for this program: `os.env` and `os.vars` give the new value from
 
 Needs the `os` capability.
 
+### `unset_env`
+
+```text
+fn unset_env(name: str)
+```
+
+Removes a variable for this program, as `set_env` sets one: `os.env` gives `none` and `os.vars` leaves it out from then on, and the programs it starts (`process`) do not get it, even when the process's own environment has it (a later `set_env` brings it back). It changes the program's own view only: the environment of the operating-system process is not touched, and a thread task does not see it. Unsetting a variable that is not set does nothing.
+
+Needs the `os` capability.
+
 ### `args`
 
 ```text
@@ -117,6 +127,14 @@ fn cpu_count() -> int
 ```
 
 The number of threads this program can run at once, at least 1: what the system lets the process use (the CPU affinity and the container's CPU limit), which can be less than the machine has. A program that starts tasks for a fixed amount of work can size its pool from it.
+
+### `pid`
+
+```text
+fn pid() -> int
+```
+
+The id of the running process, as the operating system numbers it (the same number `ps` or the task manager shows), for a PID file or a log line. It works on every system and needs no capability. A program started by `process` has its own id, which `Child.id()` gives.
 
 ### `platform`
 

@@ -38,8 +38,9 @@ use crate::analysis::{
     Analysis, Overlay, Pending, Reader, Settings, Spec, analyze, analyze_in, canon,
     collect_workspace_files, coverage,
 };
-use crate::completion::{self, Env, Kind};
+use crate::completion::Env;
 use crate::convert::{LineIndex, path_to_uri, uri_to_path};
+use crate::query;
 use crate::rename;
 use crate::resolve::{DefInfo, DefKind, Resolution, Target};
 use crate::signature;
@@ -231,6 +232,7 @@ impl<'c> Server<'c> {
                 interfaces,
                 roots,
                 roots_shown,
+                sealed: false,
             },
             docs: HashMap::new(),
             buffers: HashMap::new(),
@@ -795,14 +797,12 @@ impl<'c> Server<'c> {
                 index.range(span.start as usize, span.end as usize),
             ))
         };
-        analysis
-            .diagnostics
-            .iter()
-            .filter(|d| d.span.file == file)
-            .filter_map(|d| {
-                let loc = location(d.span)?;
-                let related: Vec<DiagnosticRelatedInformation> = d
-                    .labels
+        query::notes(analysis, file)
+            .into_iter()
+            .filter_map(|note| {
+                let loc = location(note.span)?;
+                let related: Vec<DiagnosticRelatedInformation> = note
+                    .related
                     .iter()
                     .filter_map(|(span, text)| {
                         Some(DiagnosticRelatedInformation {
@@ -811,34 +811,22 @@ impl<'c> Server<'c> {
                         })
                     })
                     .collect();
-                let mut message = d.message.clone();
-                if let Some(hint) = &d.hint {
-                    message.push_str("\nhint: ");
-                    message.push_str(hint);
+                let mut tags = Vec::new();
+                if note.unnecessary {
+                    tags.push(DiagnosticTag::UNNECESSARY);
+                }
+                if note.deprecated {
+                    tags.push(DiagnosticTag::DEPRECATED);
                 }
                 Some(Diagnostic {
                     range: loc.range,
-                    severity: Some(match d.severity {
+                    severity: Some(match note.severity {
                         Severity::Error => DiagnosticSeverity::ERROR,
                         Severity::Warning => DiagnosticSeverity::WARNING,
                     }),
                     source: Some("colibri".to_string()),
-                    // Unused code is shown faded, deprecated names struck through.
-                    tags: {
-                        let warning = d.severity == Severity::Warning;
-                        let mut tags = Vec::new();
-                        if warning
-                            && (d.message.starts_with("unused variable")
-                                || d.message.starts_with("unused import"))
-                        {
-                            tags.push(DiagnosticTag::UNNECESSARY);
-                        }
-                        if warning && is_deprecation_warning(&d.message) {
-                            tags.push(DiagnosticTag::DEPRECATED);
-                        }
-                        (!tags.is_empty()).then_some(tags)
-                    },
-                    message,
+                    tags: (!tags.is_empty()).then_some(tags),
+                    message: note.message,
                     related_information: (!related.is_empty()).then_some(related),
                     ..Diagnostic::default()
                 })
@@ -955,41 +943,17 @@ impl<'c> Server<'c> {
         let path = key(&at.text_document.uri);
         let doc = self.source_doc(&path)?;
         let offset = LineIndex::new(&doc.text).offset(at.position);
-        let none = || Some(CompletionResponse::Array(Vec::new()));
-        let Some(ctx) = completion::context(&doc.text, offset) else {
-            return none();
-        };
         let good = self.good.get(&path).map(|(t, a)| (&**t, &**a));
-        let items = match &ctx.kind {
-            Kind::Member {
-                receiver,
-                line_start,
-            } => {
-                // The file does not parse at the cursor: check it with the dot and the word
-                // taken out, so that the receiver is an expression of its own.
-                let repaired = completion::repair(&doc.text, &ctx)?;
-                let mut buffers = self.buffers.clone();
-                buffers.insert(path.clone(), Arc::from(repaired.as_str()));
-                let (analysis, _) = analyze(&path, &Overlay::new(&buffers), &self.settings);
-                let env = Env {
-                    path: &path,
-                    analysis: &analysis,
-                    text: &repaired,
-                    good,
-                };
-                completion::member_items(&env, *receiver, *line_start)
-            }
-            Kind::DotVariant | Kind::Ident => {
-                let analysis = self.latest.get(&path)?;
-                let env = Env {
-                    path: &path,
-                    analysis,
-                    text: &doc.text,
-                    good,
-                };
-                completion::ident_items(&env, offset, &ctx)
-            }
-        };
+        let latest = self.latest.get(&path).map(|a| &**a);
+        let items = query::completions(
+            &path,
+            &doc.text,
+            offset,
+            latest,
+            good,
+            &self.buffers,
+            &self.settings,
+        )?;
         Some(CompletionResponse::Array(items))
     }
 
@@ -1506,154 +1470,39 @@ impl<'c> Server<'c> {
         }))
     }
 
-    /// The fact at a position of a document: its analysis, the file, the byte offset, and the fact.
-    fn fact_at(
-        &self,
-        p: &lsp_types::TextDocumentPositionParams,
-    ) -> Option<(
-        Rc<Analysis>,
-        colibri_syntax::FileId,
-        u32,
-        colibri_check::insight::Fact,
-    )> {
-        let path = key(&p.text_document.uri);
-        if !is_source(&path) {
-            return None;
-        }
-        let analysis = self.latest.get(&path)?.clone();
-        let file = analysis.file_of(&path)?;
-        let text = analysis.sources.text(file);
-        let offset = analysis.line_index(file).offset(p.position);
-        let (start, word) = word_at(text, offset);
-        let fact = analysis.insight.at(file, start, word)?.clone();
-        Some((analysis, file, offset as u32, fact))
-    }
-
-    /// Hover on a type name the checker has no fact for (one written in an annotation, such
-    /// as `kind: fs.Error`): what the name denotes.
-    fn type_hover(&self, p: &lsp_types::TextDocumentPositionParams) -> Option<Hover> {
-        let path = key(&p.text_document.uri);
-        if !is_source(&path) {
-            return None;
-        }
-        let analysis = self.latest.get(&path)?.clone();
-        let file = analysis.file_of(&path)?;
-        let offset = analysis.line_index(file).offset(p.position) as u32;
-        let res = analysis.resolved();
-        let occ = &res.occs[rename::occ_at(res, file, offset)?];
-        let mut doc = None;
-        let shown = match &occ.target {
-            Target::Def(d) => {
-                let info = res.defs.get(d)?;
-                if info.kind != DefKind::Type {
-                    return None;
-                }
-                doc = analysis.doc_comment(*d);
-                let items = analysis.program.files.get(info.module)?.items.iter();
-                let keyword = items.filter_map(|top| match top {
-                    colibri_syntax::ast::TopLevel::Item(i) => Some(&i.kind),
-                    colibri_syntax::ast::TopLevel::Stmt(_) => None,
-                });
-                let mut word = "type";
-                for kind in keyword {
-                    use colibri_syntax::ast::{ItemKind, StructKind};
-                    match kind {
-                        ItemKind::Struct(s) if s.name.span == *d => {
-                            word = if s.kind == StructKind::Class {
-                                "class"
-                            } else {
-                                "struct"
-                            };
-                        }
-                        ItemKind::Enum(e) if e.name.span == *d => word = "enum",
-                        ItemKind::Interface(i) if i.name.span == *d => word = "interface",
-                        _ => {}
-                    }
-                }
-                format!("{word} {}", info.name)
-            }
-            Target::External(name) => {
-                let name = name.strip_prefix("std.").unwrap_or(name);
-                let last = name.rsplit('.').next()?;
-                if !last.chars().next()?.is_uppercase() {
-                    return None;
-                }
-                name.to_string()
-            }
-        };
-        let span = occ.span;
-        let index = analysis.line_index(file);
-        let mut value = format!("```colibri\n{shown}\n```");
-        if let Some(doc) = doc {
-            value.push_str("\n\n---\n\n");
-            value.push_str(doc);
-        }
-        Some(Hover {
-            contents: HoverContents::Markup(MarkupContent {
-                kind: MarkupKind::Markdown,
-                value,
-            }),
-            range: Some(index.range(span.start as usize, span.end as usize)),
-        })
-    }
-
     fn hover(&self, p: lsp_types::HoverParams) -> Option<Hover> {
-        let Some((analysis, file, offset, fact)) =
-            self.fact_at(&p.text_document_position_params)
-        else {
-            return self.type_hover(&p.text_document_position_params);
-        };
+        let at = &p.text_document_position_params;
+        let path = key(&at.text_document.uri);
+        if !is_source(&path) {
+            return None;
+        }
+        let analysis = self.latest.get(&path)?;
+        let file = analysis.file_of(&path)?;
         let index = analysis.line_index(file);
-        let mut value = format!("```colibri\n{}\n```", fact.text);
-        if let Some(message) = fact.def.and_then(|d| analysis.insight.deprecation(d)) {
-            value.push_str("\n\n**Deprecated**");
-            if !message.is_empty() {
-                value.push_str(&format!(": {message}"));
-            }
-        }
-        if let Some(doc) = hover_doc(&analysis, file, &fact, offset) {
-            value.push_str("\n\n---\n\n");
-            value.push_str(&doc);
-        }
+        let found = query::hover(analysis, &path, index.offset(at.position))?;
         Some(Hover {
             contents: HoverContents::Markup(MarkupContent {
                 kind: MarkupKind::Markdown,
-                value,
+                value: found.markdown,
             }),
-            range: Some(index.range(fact.span.start as usize, fact.span.end as usize)),
+            range: Some(index.range(found.start, found.end)),
         })
     }
 
     fn definition(&self, p: lsp_types::GotoDefinitionParams) -> Option<GotoDefinitionResponse> {
-        let pos = &p.text_document_position_params;
-        let (analysis, def) = if let Some((analysis, _, _, fact)) = self.fact_at(pos)
-            && let Some(def) = fact.def
-        {
-            (analysis, def)
-        } else {
-            let path = key(&pos.text_document.uri);
-            if !is_source(&path) {
-                return None;
-            }
-            let analysis = self.latest.get(&path)?.clone();
-            let file = analysis.file_of(&path)?;
-            let offset = analysis.line_index(file).offset(pos.position) as u32;
-            let res = analysis.resolved();
-            let occ = &res.occs[rename::occ_at(res, file, offset)?];
-            let Target::Def(def) = occ.target else {
-                return None;
-            };
-            (analysis, def)
-        };
-        // A standard module written in Colibri is not a file the client can open.
-        if !analysis.sources.contains(def.file) || analysis.is_std_file(def.file) {
+        let at = &p.text_document_position_params;
+        let path = key(&at.text_document.uri);
+        if !is_source(&path) {
             return None;
         }
-        let path = analysis.path_of(def.file);
-        let index = analysis.line_index(def.file);
+        let analysis = self.latest.get(&path)?;
+        let file = analysis.file_of(&path)?;
+        let offset = analysis.line_index(file).offset(at.position);
+        let target = query::definition(analysis, &path, offset)?;
+        let index = analysis.line_index(target.file);
         Some(GotoDefinitionResponse::Scalar(Location::new(
-            self.uri_of(&path)?,
-            index.range(def.start as usize, def.end as usize),
+            self.uri_of(&target.path)?,
+            index.range(target.start, target.end),
         )))
     }
 }
@@ -1757,125 +1606,6 @@ fn collect_file_symbols(
     }
 }
 
-fn lookup_std_doc(module: &str, key: &str) -> Option<&'static str> {
-    colibri_std::docs(module)
-        .iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, doc)| *doc)
-}
-
-fn std_doc_from_external(ext: &str) -> Option<&'static str> {
-    let rest = ext.strip_prefix("std.")?;
-    let (module, key) = rest.split_once('.')?;
-    lookup_std_doc(module, key)
-}
-
-fn std_receiver_type(
-    analysis: &Analysis,
-    res: &Resolution,
-    file: FileId,
-    text: &str,
-    offset: usize,
-) -> Option<String> {
-    let (word_start, _) = word_at(text, offset);
-    let before_word = text[..word_start as usize].trim_end();
-    let before_dot = before_word.strip_suffix('.')?;
-    if before_dot.ends_with('.') {
-        return None;
-    }
-    let receiver_end = before_dot.trim_end().len();
-    if receiver_end > 0
-        && let Some(occ_idx) = rename::occ_at(res, file, (receiver_end - 1) as u32)
-    {
-        match &res.occs[occ_idx].target {
-            Target::External(ext) => {
-                if let Some(rest) = ext.strip_prefix("std.") {
-                    return Some(rest.to_string());
-                }
-            }
-            Target::Def(decl) => {
-                if let Some(ty) = analysis.insight.binding_type(*decl) {
-                    let base = ty.trim_end_matches('?').split('[').next().unwrap_or(ty);
-                    return Some(base.to_string());
-                }
-            }
-        }
-    }
-    let recv_start = completion::receiver_start(text, receiver_end)?;
-    let ty = analysis
-        .insight
-        .type_at(colibri_syntax::Span::new(
-            file,
-            recv_start as u32,
-            receiver_end as u32,
-        ))
-        .or_else(|| {
-            let raw = text.get(recv_start..receiver_end)?;
-            let inner = raw.strip_prefix('(')?.strip_suffix(')')?;
-            let lead = inner.len() - inner.trim_start().len();
-            let s = recv_start + 1 + lead;
-            let e = s + inner.trim().len();
-            analysis
-                .insight
-                .type_at(colibri_syntax::Span::new(file, s as u32, e as u32))
-        })
-        .or_else(|| {
-            let pos = receiver_end.checked_sub(1)?;
-            let (ws, word) = word_at(text, pos);
-            let fact = analysis.insight.at(file, ws, word)?;
-            if fact.span.end as usize != receiver_end {
-                return None;
-            }
-            Some(fact.text.split_once(": ").map_or(fact.text.as_str(), |(_, t)| t))
-        })?;
-    let base = ty.trim_end_matches('?').split('[').next().unwrap_or(ty);
-    Some(base.to_string())
-}
-
-fn hover_doc(
-    analysis: &Analysis,
-    file: FileId,
-    fact: &colibri_check::insight::Fact,
-    offset: u32,
-) -> Option<String> {
-    if let Some(def) = fact.def {
-        return analysis.doc_comment(def).map(str::to_string);
-    }
-    // Rust stdlib items have no source span (`fact.def` is `None`).
-    // Ignore bare expression types unless it is a named item or module-level constant (`let ...`).
-    if fact.name.is_none() && !fact.text.starts_with("let ") {
-        return None;
-    }
-    let res = analysis.resolved();
-    if let Some(occ_idx) = rename::occ_at(res, file, offset)
-        && let Target::External(ext) = &res.occs[occ_idx].target
-        && let Some(doc) = std_doc_from_external(ext)
-    {
-        return Some(doc.to_string());
-    }
-    if let Some(name) = &fact.name
-        && !fact.text.starts_with("fn ")
-        && !fact.text.starts_with("let ")
-        && let Some((lhs, _)) = fact.text.split_once(": ")
-        && let Some((module, rest)) = lhs.split_once('.')
-        && rest.ends_with(&format!(".{name}"))
-        && let Some(doc) = lookup_std_doc(module, rest)
-    {
-        return Some(doc.to_string());
-    }
-    if let Some(member) = &fact.name {
-        let text = analysis.sources.text(file);
-        if let Some(ty_name) = std_receiver_type(analysis, res, file, text, offset as usize)
-            && let Some((module, ty)) = ty_name.split_once('.')
-        {
-            let key = format!("{ty}.{member}");
-            if let Some(doc) = lookup_std_doc(module, &key) {
-                return Some(doc.to_string());
-            }
-        }
-    }
-    None
-}
 
 /// The edits of `by_file` (by canonical path: start, end and text) in the files of
 /// `analysis`, as edits of that reading.
@@ -2120,27 +1850,6 @@ fn refuse_if_left_out(
     Ok(())
 }
 
-/// The identifier around a byte offset: where it starts (or `offset` if there is none) and
-/// the word.
-fn word_at(text: &str, offset: usize) -> (u32, &str) {
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let mut offset = offset.min(text.len());
-    while !text.is_char_boundary(offset) {
-        offset -= 1;
-    }
-    let start = text[..offset]
-        .char_indices()
-        .rev()
-        .take_while(|(_, c)| is_word(*c))
-        .last()
-        .map_or(offset, |(i, _)| i);
-    let end = text[offset..]
-        .char_indices()
-        .find(|(_, c)| !is_word(*c))
-        .map_or(text.len(), |(i, _)| offset + i);
-    (start as u32, &text[start..end])
-}
-
 /// The interface files named by the client's initialization options
 /// (`{"interfaces": ["engine.cbi"]}`, or the same under a `colibri` key), relative paths taken
 /// from the workspace folder.
@@ -2170,26 +1879,9 @@ fn interface_paths(options: Option<&Value>, root: Option<&Path>) -> Vec<PathBuf>
         .collect()
 }
 
-/// Whether `message` is the checker's warning about a use of a `@deprecated` item.
-fn is_deprecation_warning(message: &str) -> bool {
-    message.starts_with('`')
-        && (message.ends_with("` is deprecated") || message.contains("` is deprecated: "))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_word_under_the_cursor() {
-        let text = "let ab_1 = é+x";
-        assert_eq!(word_at(text, 5), (4, "ab_1"));
-        assert_eq!(word_at(text, 8), (4, "ab_1"));
-        assert_eq!(word_at(text, 9), (9, ""));
-        let e = text.find('é').unwrap();
-        assert_eq!(word_at(text, e), (e as u32, "é"));
-        assert_eq!(word_at(text, text.len()), (text.len() as u32 - 1, "x"));
-    }
 
     #[test]
     fn interface_options() {

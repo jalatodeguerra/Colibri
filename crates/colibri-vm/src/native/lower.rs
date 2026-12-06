@@ -86,6 +86,8 @@ struct Lower<'a, 'b> {
     off_exit: i32,
     off_scratch: i32,
     off_hooks: i32,
+    #[cfg_attr(not(feature = "native-test-env"), allow(dead_code))]
+    instr: Instrument,
 }
 
 fn var_slot(k: Kind) -> usize {
@@ -96,12 +98,23 @@ fn var_slot(k: Kind) -> usize {
     }
 }
 
+/// What the test builds ask of the compiler (`native-test-env`): code that counts the
+/// instructions it starts, and code that leaves for the interpreter every few instructions.
+/// Both are off in every other build.
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(not(feature = "native-test-env"), allow(dead_code))]
+pub(crate) struct Instrument {
+    pub on: bool,
+    pub stress: bool,
+}
+
 pub(crate) fn compile(
     chunk: &Rc<Chunk>,
     jit: &Rc<JitHandle>,
     entries: &[(u32, Vec<Option<Kind>>)],
     refused_before: &[u32],
     arities: &[u16],
+    instr: Instrument,
 ) -> Result<NativeCode, Declined> {
     let mut an = Analysis::new(chunk, arities);
     // The entries worth having, with their states.
@@ -200,6 +213,7 @@ pub(crate) fn compile(
             off_exit: std::mem::offset_of!(NativeCtx, exit_idx) as i32,
             off_scratch: std::mem::offset_of!(NativeCtx, scratch) as i32,
             off_hooks: std::mem::offset_of!(NativeCtx, hooks_pending) as i32,
+            instr,
         };
         lw.prologue(entryv, &descs);
         lw.body();
@@ -233,7 +247,7 @@ pub(crate) fn compile(
         _calls: calls,
         refused: std::cell::RefCell::new(refused),
         snapshots,
-        _jit: Rc::clone(jit),
+        _jit: Some(Rc::clone(jit)),
     })
 }
 
@@ -480,6 +494,42 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.def_var(self.bv, nb);
     }
 
+    /// The test instrumentation before the instruction at `pc`: counts it, and leaves at it when
+    /// the exit stress says so (the interpreter then runs it, as for any exit at its pc). With a
+    /// stress of n, an entry runs n instructions and leaves at the next one: n = 1 still runs one
+    /// instruction natively, so that the exits are not all at entry pcs.
+    #[cfg(feature = "native-test-env")]
+    fn instrument(&mut self, pc: usize, pre: &State) {
+        let off = std::mem::offset_of!(NativeCtx, insns) as i32;
+        let n = self
+            .b
+            .ins()
+            .load(I64, MemFlagsData::trusted(), self.ctx, off);
+        let n = self.b.ins().iadd_imm_s(n, 1);
+        self.b
+            .ins()
+            .store(MemFlagsData::trusted(), n, self.ctx, off);
+        if self.instr.stress {
+            let off_left = std::mem::offset_of!(NativeCtx, stress_left) as i32;
+            let off_every = std::mem::offset_of!(NativeCtx, stress_every) as i32;
+            let left = self
+                .b
+                .ins()
+                .load(I64, MemFlagsData::trusted(), self.ctx, off_left);
+            let every = self
+                .b
+                .ins()
+                .load(I64, MemFlagsData::trusted(), self.ctx, off_every);
+            let next = self.b.ins().iadd_imm_s(left, -1);
+            let hit = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, next, 0);
+            let keep = self.b.ins().select(hit, every, next);
+            self.b
+                .ins()
+                .store(MemFlagsData::trusted(), keep, self.ctx, off_left);
+            self.guard(hit, pc, pre, false);
+        }
+    }
+
     // ---- calls of helpers ----
 
     fn helper(&mut self, sig: SigRef, addr: usize, args: &[Value]) -> Value {
@@ -562,7 +612,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                 self.b.switch_to_block(blk);
                 open = true;
             }
-            debug_assert!(open, "an instruction native code reaches has no block");
+            debug_assert!(
+                open,
+                "an instruction native code reaches has no block: {pc} {:?}",
+                self.an.ops[pc]
+            );
             let step = self.an.step(pc, &pre);
             open = self.op(pc, &pre, &step);
             // An instruction that falls through to a leader jumps there at the top of the next
@@ -583,6 +637,10 @@ impl<'a, 'b> Lower<'a, 'b> {
         if let Some(why) = step.exit {
             self.exit_now(pc, pre, matches!(why, Why::Unsupported | Why::Kind));
             return false;
+        }
+        #[cfg(feature = "native-test-env")]
+        if self.instr.on {
+            self.instrument(pc, pre);
         }
         for &(r, k) in &step.loads {
             self.load(pc, pre, r, k);

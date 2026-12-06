@@ -95,7 +95,7 @@ impl Machine {
     /// value (scalars left behind own nothing and are harmless). The parameters are the
     /// caller's, and the result register has been taken already.
     #[inline]
-    fn check_window(fiber: &VmFiber, base: usize, chunk: &Chunk) {
+    pub(crate) fn check_window(fiber: &VmFiber, base: usize, chunk: &Chunk) {
         if cfg!(debug_assertions) {
             let window = &fiber.regs[base + chunk.nparams as usize..base + chunk.nregs as usize];
             for (i, v) in window.iter().enumerate() {

@@ -42,6 +42,13 @@ impl<'a> LineIndex<'a> {
         while !self.text.is_char_boundary(offset) {
             offset -= 1;
         }
+        // Between the `\r` and the `\n` of a line break is the end of the line's text.
+        if offset > 0
+            && self.text.as_bytes()[offset - 1] == b'\r'
+            && self.text[offset..].starts_with('\n')
+        {
+            offset -= 1;
+        }
         let line = self.starts.partition_point(|&s| s <= offset) - 1;
         let units: usize = self.text[self.starts[line]..offset]
             .chars()
@@ -70,7 +77,11 @@ impl<'a> LineIndex<'a> {
             .starts
             .get(pos.line as usize + 1)
             .map_or(self.text.len(), |&e| e - 1);
-        let line = &self.text[start..line_end.max(start)];
+        let mut line = &self.text[start..line_end.max(start)];
+        // A line break of `\r\n` is not part of the line's text.
+        if pos.line as usize + 1 < self.starts.len() {
+            line = line.strip_suffix('\r').unwrap_or(line);
+        }
         let mut units = 0u32;
         for (i, c) in line.char_indices() {
             if units >= pos.character {
@@ -214,6 +225,10 @@ mod tests {
         let index = LineIndex::new("a\r\nb");
         assert_eq!(index.position(3), Position::new(1, 0));
         assert_eq!(index.offset(Position::new(1, 1)), 4);
+        // No offset is between the `\r` and the `\n`, and a column past the end of a line
+        // stops before the `\r`.
+        assert_eq!(index.position(2), Position::new(0, 1));
+        assert_eq!(index.offset(Position::new(0, 99)), 1);
     }
 
     #[test]

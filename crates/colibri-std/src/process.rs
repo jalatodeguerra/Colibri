@@ -6,6 +6,18 @@
 //! coroutines keep running). A program that cannot be started is an `err`; one that runs and
 //! exits with a non-zero status is an `Output` with that `status`.
 //!
+//! `spawn_with` with `Options.piped` keeps the program's three pipes open for a script to use
+//! while it runs (a language server, an MCP server): `Child.stdin()` has `write`, `write_bytes`,
+//! `write_line` and `close`; `Child.stdout()` and `Child.stderr()` are `Stream`s with
+//! `read_line`, `read`, `read_exact`, `read_until`, `set_line_limit` and `close`. They are
+//! coroutine-friendly on every system: a read suspends its coroutine until the data is there (the
+//! threads that already read the pipes into buffers wake it, see `feed`), and a write suspends
+//! until the thread that owns the input pipe has put the data in it. Once a `Stream` was taken,
+//! that output is the handle's: the `Output` that `try_wait`, `join` and `kill` give has none of
+//! it, and the program waits while 1 MiB of it is unread (`PIPE_BUFFER`), except while `join` or
+//! `kill` waits. `join` closes the input before it waits, and the end of the program and `kill`
+//! close it too; `kill` also ends the streams after what was written before.
+//!
 //! `shell(line)` hands the line to the system's shell: `sh -c` on Unix, `cmd /D /S /C "line"` on
 //! Windows (so `%VAR%` and `&` there, `$VAR` and `;` elsewhere: a script that must run on both
 //! starts its programs with `run`, whose arguments no shell reads). On Windows the line is
@@ -21,14 +33,17 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child as OsChild, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use colibri_runtime::{Bytes, CancelToken, Cap, Ctx, Error, HostType, TypeBuilder, TypedError, Vm};
+use colibri_runtime::{
+    Bytes, CancelToken, Cap, Ctx, Error, HostType, Incomplete, TypeBuilder, TypedError, Vm,
+};
 
 use crate::config::{EnvSource, State};
 use crate::errors::error_kind;
+use crate::feed::{self, Fail, Feed};
 use crate::fs::reason;
 use crate::needs;
 use crate::values::value_struct;
@@ -45,6 +60,27 @@ error_kind!(
         Cancelled,
         /// The working folder (`options.cwd`) is missing or is not a folder.
         InvalidDirectory,
+        /// Options that do not go together (`piped` with `input`).
+        InvalidOptions,
+        /// `stdin`, `stdout` or `stderr` of a `Child` that was not started with `piped`.
+        NotPiped,
+        /// A handle (`Stdin`, `Stream`) used after it was closed here, after the program was
+        /// killed or collected (`stdin`), or after it was dropped.
+        Closed,
+        /// Writing to a program that no longer reads its input: it ended, or closed its
+        /// standard input.
+        BrokenPipe,
+        /// `read_line` found no end of line in the first mebibyte (`set_line_limit` changes
+        /// that), or `read_until` found no delimiter within its limit.
+        LineTooLong,
+        /// `read_line` got a line that is not UTF-8 text (the line is gone from the stream;
+        /// read binary output with `read`).
+        InvalidData,
+        /// `read_exact` met the end of the stream before it had `n` bytes.
+        UnexpectedEnd,
+        /// A read of a `Stream` took longer than `set_timeout` allows (nothing was taken, and the
+        /// stream is still usable).
+        Timeout,
         Other,
     }
 );
@@ -123,6 +159,7 @@ pub(crate) struct Options {
     pub env: BTreeMap<String, String>,
     pub input: Option<String>,
     pub group: bool,
+    pub piped: bool,
 }
 
 value_struct!(Options {
@@ -130,6 +167,7 @@ value_struct!(Options {
     env: BTreeMap<String, String>,
     input: Option<String>,
     group: bool,
+    piped: bool,
 });
 
 fn status_code(status: ExitStatus) -> i64 {
@@ -152,7 +190,7 @@ fn text(bytes: Vec<u8>) -> String {
 
 /// The command, with the environment of this program: the process's own (or the fixed one the
 /// `Vm` was built with, and nothing of the host's) plus whatever
-/// `os.set_env` changed, then the options' own variables on top. A fixed environment on Windows
+/// `os.set_env` and `os.unset_env` changed, then the options' own variables on top. A fixed environment on Windows
 /// still gets the few system variables from the host (see [`system_variables`]).
 ///
 /// `raw` is text appended to the command line exactly as it is, after the arguments, with no
@@ -186,7 +224,12 @@ fn command(
             cmd.envs(system_variables(vars, |name| std::env::var_os(name)));
             cmd.envs(vars);
         }
-        cmd.envs(&state.env_overrides);
+        for (name, value) in &state.env_overrides {
+            match value {
+                Some(v) => cmd.env(name, v),
+                None => cmd.env_remove(name),
+            };
+        }
     }
     cmd.envs(&opts.env);
     #[cfg(unix)]
@@ -207,7 +250,7 @@ fn command(
             });
         }
     }
-    cmd.stdin(if opts.input.is_some() {
+    cmd.stdin(if opts.input.is_some() || opts.piped {
         Stdio::piped()
     } else {
         // Never the script's own standard input: a program that reads it would steal it.
@@ -262,7 +305,10 @@ fn start_error(program: &str, e: &std::io::Error) -> TypedError {
 
 /// Writes the input on its own thread (a program may write a lot before it reads) and closes
 /// the pipe.
-fn feed(stdin: Option<std::process::ChildStdin>, input: Option<String>) -> Option<JoinHandle<()>> {
+fn feed_input(
+    stdin: Option<std::process::ChildStdin>,
+    input: Option<String>,
+) -> Option<JoinHandle<()>> {
     let (mut stdin, input) = (stdin?, input?);
     Some(std::thread::spawn(move || {
         // A program that stops reading early is not an error.
@@ -444,21 +490,6 @@ fn check_output(cx: &mut Ctx, program: &str, raw: &Raw) -> Result<(), TypedError
     }
     Ok(())
 }
-
-/// One of a program's output pipes, read by a thread of its own into a buffer.
-struct Reader {
-    buf: Arc<Mutex<Vec<u8>>>,
-    ended: Arc<(Mutex<bool>, Condvar)>,
-}
-
-fn set_ended(ended: &(Mutex<bool>, Condvar)) {
-    *ended
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-    ended.1.notify_all();
-}
-
 /// How long `Pipes::stop` waits for a reader that has no way to be woken (Windows): it gets
 /// this long to hand over what is already in the pipe.
 #[cfg(not(unix))]
@@ -469,13 +500,17 @@ const STOP_GRACE: Duration = Duration::from_millis(200);
 #[cfg(unix)]
 const STOP_BUDGET: usize = 1 << 20;
 
-fn append_capped(
-    buf: &Mutex<Vec<u8>>,
+fn push_capped(
+    feed: &Feed,
     chunk: &[u8],
-    cap: usize,
+    cap: Option<usize>,
     total: &AtomicUsize,
     overflowed: &AtomicBool,
 ) -> bool {
+    let Some(cap) = cap else {
+        feed.push(chunk);
+        return true;
+    };
     let mut take = 0usize;
     let _ = total.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
         let room = cap.saturating_sub(cur);
@@ -483,9 +518,7 @@ fn append_capped(
         Some(cur + take)
     });
     if take > 0 {
-        buf.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend_from_slice(&chunk[..take]);
+        feed.push(&chunk[..take]);
     }
     if take < chunk.len() {
         overflowed.store(true, Ordering::Relaxed);
@@ -502,8 +535,8 @@ fn append_capped(
 fn read_loop<R: Read + std::os::fd::AsRawFd>(
     mut pipe: R,
     wake: Option<Arc<std::io::PipeReader>>,
-    buf: &Mutex<Vec<u8>>,
-    cap: usize,
+    feed: &Feed,
+    cap: Option<usize>,
     total: &AtomicUsize,
     overflowed: &AtomicBool,
 ) {
@@ -542,7 +575,7 @@ fn read_loop<R: Read + std::os::fd::AsRawFd>(
             match pipe.read(&mut chunk) {
                 Ok(0) => return,
                 Ok(n) => {
-                    if !append_capped(buf, &chunk[..n], cap, total, overflowed) {
+                    if !push_capped(feed, &chunk[..n], cap, total, overflowed) {
                         return;
                     }
                     if stopping {
@@ -564,8 +597,8 @@ fn read_loop<R: Read + std::os::fd::AsRawFd>(
 #[cfg(not(unix))]
 fn read_loop<R: Read>(
     mut pipe: R,
-    buf: &Mutex<Vec<u8>>,
-    cap: usize,
+    feed: &Feed,
+    cap: Option<usize>,
     total: &AtomicUsize,
     overflowed: &AtomicBool,
 ) {
@@ -574,7 +607,7 @@ fn read_loop<R: Read>(
         match pipe.read(&mut chunk) {
             Ok(0) | Err(_) => return,
             Ok(n) => {
-                if !append_capped(buf, &chunk[..n], cap, total, overflowed) {
+                if !push_capped(feed, &chunk[..n], cap, total, overflowed) {
                     return;
                 }
             }
@@ -582,7 +615,12 @@ fn read_loop<R: Read>(
     }
 }
 
-/// The standard output and error of a program, read on two threads that fill buffers.
+/// How much of the output of a `piped` program a `Stream` handle leaves unread before the
+/// program waits for it (as it would on a pipe nobody reads). `join`, `kill` and dropping the
+/// `Child` lift it, since nothing can read meanwhile.
+const PIPE_BUFFER: usize = 1 << 20;
+
+/// The standard output and error of a program, read on two threads that fill [`Feed`]s.
 ///
 /// Normally the readers end when the pipes reach their end, which is when the last process
 /// that holds the write end (the program and everything it started that kept it) is gone:
@@ -590,9 +628,13 @@ fn read_loop<R: Read>(
 /// have, and on Unix first lets them take what is in the pipes at that moment and end, so
 /// that a grandchild that keeps a pipe open neither delays the caller nor keeps a thread and
 /// a descriptor of ours. Dropping `Pipes` ends the readers the same way, without waiting.
+///
+/// The feeds are what the handles of a `piped` child (`Child.stdout()`) read from. A feed that
+/// a handle was given for is the handle's: `take`, `finish` and `stop` give nothing of it, and
+/// the handle reads it to its end.
 struct Pipes {
-    out: Reader,
-    err: Reader,
+    out: Arc<Feed>,
+    err: Arc<Feed>,
     overflowed: Arc<AtomicBool>,
     /// The write end of the readers' wake pipe: closing it wakes them.
     #[cfg(unix)]
@@ -603,7 +645,7 @@ impl Pipes {
     fn start(
         stdout: Option<std::process::ChildStdout>,
         stderr: Option<std::process::ChildStderr>,
-        cap: usize,
+        cap: Option<usize>,
     ) -> Pipes {
         let total = Arc::new(AtomicUsize::new(0));
         let overflowed = Arc::new(AtomicBool::new(false));
@@ -645,74 +687,32 @@ impl Pipes {
 
     /// Whether both pipes have reached their end (nobody holds them any more); never waits.
     fn all_ended(&self) -> bool {
-        [&self.out, &self.err].iter().all(|r| {
-            *r.ended
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        })
+        self.out.is_ended() && self.err.is_ended()
     }
 
     /// Waits until both pipes have ended, or `token` is cancelled (then gives `false`).
     fn wait_ended_unless(&self, token: &CancelToken) -> bool {
-        for r in [&self.out, &self.err] {
-            let mut ended = r
-                .ended
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while !*ended {
-                if token.is_cancelled() {
-                    return false;
-                }
-                ended = r
-                    .ended
-                    .1
-                    .wait_timeout(ended, Duration::from_millis(10))
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .0;
-            }
-        }
-        true
+        self.out.wait_ended_unless(token) && self.err.wait_ended_unless(token)
     }
 
     fn take(&self) -> (Vec<u8>, Vec<u8>, bool) {
-        let take = |r: &Reader| {
-            std::mem::take(
-                &mut *r
-                    .buf
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            )
-        };
         (
-            take(&self.out),
-            take(&self.err),
+            self.out.take_all(),
+            self.err.take_all(),
             self.overflowed.load(Ordering::Relaxed),
         )
     }
 
     /// Waits until both pipes have ended and gives what they carried.
     fn finish(self) -> (Vec<u8>, Vec<u8>, bool) {
-        for r in [&self.out, &self.err] {
-            let mut ended = r
-                .ended
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while !*ended {
-                ended = r
-                    .ended
-                    .1
-                    .wait(ended)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-        }
+        self.out.wait_ended();
+        self.err.wait_ended();
         self.take()
     }
 
     /// Gives what the pipes carried so far, for a program that is dead whose pipes may still
-    /// be held by others, and lets the readers go.
+    /// be held by others, and lets the readers go. Whatever a handle was waiting for is
+    /// answered with the end of the stream.
     #[cfg_attr(not(unix), allow(unused_mut))]
     fn stop(mut self) -> (Vec<u8>, Vec<u8>, bool) {
         #[cfg(unix)]
@@ -721,74 +721,64 @@ impl Pipes {
             // The readers end at once, whether or not the pipes are held; the limit is only
             // for a reader that could not get a wake pipe.
             let limit = Duration::from_secs(5);
-            for r in [&self.out, &self.err] {
-                wait_ended(r, limit);
+            for feed in [&self.out, &self.err] {
+                feed.wait_ended_for(limit);
             }
         }
         #[cfg(not(unix))]
-        for r in [&self.out, &self.err] {
-            wait_ended(r, STOP_GRACE);
+        for feed in [&self.out, &self.err] {
+            feed.wait_ended_for(STOP_GRACE);
         }
-        self.take()
+        let taken = self.take();
+        // A reader that could not be woken (Windows, a survivor holding the pipe) never marks
+        // the end: do it, so that nobody waits for it.
+        self.out.end_for_good();
+        self.err.end_for_good();
+        taken
     }
-}
-
-fn wait_ended(r: &Reader, limit: Duration) {
-    let ended = r
-        .ended
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _ = r
-        .ended
-        .1
-        .wait_timeout_while(ended, limit, |ended| !*ended)
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
 }
 
 #[cfg(unix)]
 fn spawn_reader<R: Read + std::os::fd::AsRawFd + Send + 'static>(
     pipe: Option<R>,
     wake: Option<Arc<std::io::PipeReader>>,
-    cap: usize,
+    cap: Option<usize>,
     total: Arc<AtomicUsize>,
     overflowed: Arc<AtomicBool>,
-) -> Reader {
-    let buf = Arc::new(Mutex::new(Vec::new()));
-    let ended = Arc::new((Mutex::new(false), Condvar::new()));
+) -> Arc<Feed> {
+    let feed = Feed::new(None);
     match pipe {
-        None => set_ended(&ended),
+        None => feed.end(None),
         Some(pipe) => {
-            let (b, e) = (Arc::clone(&buf), Arc::clone(&ended));
+            let f = Arc::clone(&feed);
             std::thread::spawn(move || {
-                read_loop(pipe, wake, &b, cap, &total, &overflowed);
-                set_ended(&e);
+                read_loop(pipe, wake, &f, cap, &total, &overflowed);
+                f.end(None);
             });
         }
     }
-    Reader { buf, ended }
+    feed
 }
 
 #[cfg(not(unix))]
 fn spawn_reader<R: Read + Send + 'static>(
     pipe: Option<R>,
-    cap: usize,
+    cap: Option<usize>,
     total: Arc<AtomicUsize>,
     overflowed: Arc<AtomicBool>,
-) -> Reader {
-    let buf = Arc::new(Mutex::new(Vec::new()));
-    let ended = Arc::new((Mutex::new(false), Condvar::new()));
+) -> Arc<Feed> {
+    let feed = Feed::new(None);
     match pipe {
-        None => set_ended(&ended),
+        None => feed.end(None),
         Some(pipe) => {
-            let (b, e) = (Arc::clone(&buf), Arc::clone(&ended));
+            let f = Arc::clone(&feed);
             std::thread::spawn(move || {
-                read_loop(pipe, &b, cap, &total, &overflowed);
-                set_ended(&e);
+                read_loop(pipe, &f, cap, &total, &overflowed);
+                f.end(None);
             });
         }
     }
-    Reader { buf, ended }
+    feed
 }
 
 /// A program a background operation waits for. The operation and whoever cancels it (the
@@ -932,9 +922,9 @@ fn run_to_end(
             guard.child.stderr.take(),
         )
     };
-    let feeder = feed(stdin, opts.input.clone());
+    let feeder = feed_input(stdin, opts.input.clone());
     // Dropped (and the readers with it) when the wait is cancelled.
-    let pipes = Pipes::start(stdout, stderr, cap);
+    let pipes = Pipes::start(stdout, stderr, Some(cap));
     let status = wait_for(&child, program, Some(&pipes), token)?;
     if let Some(feeder) = feeder {
         let _ = feeder.join();
@@ -988,6 +978,190 @@ pub(crate) struct Child {
     feeder: Option<JoinHandle<()>>,
     pipes: Option<Pipes>,
     done: Option<Raw>,
+    /// The handles of a program started with `Options.piped`.
+    piped: Option<Piped>,
+}
+
+/// The live ends of a `piped` program: what `stdin()`, `stdout()` and `stderr()` hand out.
+struct Piped {
+    stdin: Arc<StdinPipe>,
+    out: Arc<Feed>,
+    err: Arc<Feed>,
+}
+
+impl Piped {
+    /// Lets the readers of the output go past `PIPE_BUFFER`.
+    fn uncap(&self) {
+        self.out.uncap();
+        self.err.uncap();
+    }
+}
+
+/// What a write to the standard input of a program is told by the thread that owns the pipe.
+enum WriteFail {
+    /// The program does not read any more.
+    Broken(String),
+    Other(String),
+}
+
+enum Job {
+    /// Writes all of the data and tells the caller how it went.
+    Write(Vec<u8>, Box<dyn FnOnce(Result<(), WriteFail>) + Send>),
+    /// Closes the pipe (after every write that was called before).
+    Close,
+}
+
+/// The standard input of a `piped` program. A thread owns the pipe and does the blocking
+/// writes, in the order they were called; a coroutine that writes suspends until its data is
+/// in the pipe, which is when the program has read enough of what came before (a pipe takes
+/// some tens of kibibytes before a write waits for the reader).
+struct StdinPipe {
+    program: String,
+    /// `None` once closed, with the reason (`close()`, the program ended, it was killed).
+    jobs: Mutex<Result<std::sync::mpsc::Sender<Job>, &'static str>>,
+}
+
+impl StdinPipe {
+    fn start(program: &str, stdin: std::process::ChildStdin) -> Arc<StdinPipe> {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let started = std::thread::Builder::new()
+            .name("colibri-child-stdin".into())
+            .spawn(move || {
+                let mut stdin = stdin;
+                let mut broken: Option<String> = None;
+                for job in rx {
+                    match job {
+                        Job::Close => break,
+                        Job::Write(data, done) => {
+                            if let Some(why) = &broken {
+                                done(Err(WriteFail::Broken(why.clone())));
+                                continue;
+                            }
+                            match stdin.write_all(&data).and_then(|()| stdin.flush()) {
+                                Ok(()) => done(Ok(())),
+                                Err(e) => {
+                                    let why = reason(&e);
+                                    let fail = if e.kind() == std::io::ErrorKind::BrokenPipe {
+                                        broken = Some(why.clone());
+                                        WriteFail::Broken(why)
+                                    } else {
+                                        WriteFail::Other(why)
+                                    };
+                                    done(Err(fail));
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        let jobs = match started {
+            Ok(_) => Ok(tx),
+            Err(_) => Err("no thread could be started for it"),
+        };
+        Arc::new(StdinPipe {
+            program: program.to_string(),
+            jobs: Mutex::new(jobs),
+        })
+    }
+
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Result<std::sync::mpsc::Sender<Job>, &'static str>> {
+        self.jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Ends the input after the writes already called; the first reason stays. Never waits.
+    fn close(&self, why: &'static str) {
+        let mut jobs = self.lock();
+        if let Ok(tx) = &*jobs {
+            let _ = tx.send(Job::Close);
+            *jobs = Err(why);
+        }
+    }
+
+    fn closed_error(&self, why: &str, action: &str) -> TypedError {
+        Kind::Closed.error(format!(
+            "cannot {action} the standard input of `{}`: it was closed ({why})",
+            self.program
+        ))
+    }
+
+    fn write(&self, cx: &mut Ctx, data: Vec<u8>) -> Result<(), TypedError> {
+        let tx = match &*self.lock() {
+            Ok(tx) => tx.clone(),
+            Err(why) => return Err(self.closed_error(why, "write to")),
+        };
+        if data.is_empty() {
+            return Ok(());
+        }
+        let outcome = cx.try_await_completion::<Result<(), WriteFail>>(move |completer| {
+            tx.send(Job::Write(data, Box::new(move |r| completer.complete(r))))
+                .map_err(|_| "the writer of the input ended".to_string())
+        });
+        let broken = |why: &str| {
+            Kind::BrokenPipe.error(format!(
+                "cannot write to the standard input of `{}`: the program does not read it any more ({why})",
+                self.program
+            ))
+        };
+        match outcome {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(WriteFail::Broken(why))) => Err(broken(&why)),
+            Ok(Err(WriteFail::Other(why))) => Err(Kind::Other.error(format!(
+                "cannot write to the standard input of `{}`: {why}",
+                self.program
+            ))),
+            Err(Incomplete::NotStarted(why)) => Err(broken(&why)),
+            Err(Incomplete::Dropped(why)) => Err(Kind::Other.error(format!(
+                "cannot write to the standard input of `{}`: {why}",
+                self.program
+            ))),
+        }
+    }
+}
+
+/// The standard input of a program started with `Options.piped`: `Child.stdin()`.
+pub(crate) struct Stdin {
+    pipe: Arc<StdinPipe>,
+}
+
+/// The standard output or error of a program started with `Options.piped`:
+/// `Child.stdout()` and `Child.stderr()`.
+pub(crate) struct Stream {
+    program: String,
+    which: &'static str,
+    feed: Arc<Feed>,
+}
+
+impl Stream {
+    /// The error a failed read of this stream is.
+    fn error(&self, action: &str, fail: Fail) -> TypedError {
+        let what = format!("{} of `{}`", self.which, self.program);
+        match fail {
+            Fail::Closed => Kind::Closed.error(format!(
+                "cannot {action} the {what}: it was closed (do not use a stream after `close()`)"
+            )),
+            Fail::TooLong(limit) => Kind::LineTooLong.error(format!(
+                "cannot {action} the {what}: no end within {limit} bytes (see `set_line_limit`)"
+            )),
+            Fail::NotText => Kind::InvalidData.error(format!(
+                "cannot {action} the {what}: the line is not UTF-8 text (read binary output with `read`)"
+            )),
+            Fail::Short { want, have } => Kind::UnexpectedEnd.error(format!(
+                "cannot {action} the {what}: wanted {want} bytes, the stream ended after {have} (they stay readable with `read`)"
+            )),
+            Fail::Broken(cut) => {
+                Kind::Other.error(format!("cannot {action} the {what}: {}", cut.why))
+            }
+            Fail::Wait(why) => Kind::Other.error(format!("cannot {action} the {what}: {why}")),
+            Fail::TimedOut(limit) => Kind::Timeout.error(format!(
+                "cannot {action} the {what}: did not finish within {} seconds (see `set_timeout`; the stream is still usable)",
+                limit.as_secs_f64()
+            )),
+        }
+    }
 }
 
 impl Child {
@@ -1015,6 +1189,10 @@ impl Child {
             overflowed,
         };
         self.done = Some(output.clone());
+        // The program is over: nothing reads its input any more.
+        if let Some(piped) = &self.piped {
+            piped.stdin.close("the program ended");
+        }
         output
     }
 
@@ -1039,6 +1217,15 @@ impl Child {
         if let Some(done) = &self.done {
             return Ok(done.clone());
         }
+        // A program that waits for the end of its input would never end: as in Python's
+        // `communicate`, the input is closed first (after the writes already called). And no
+        // coroutine can read while this waits: the program must not wait for one.
+        if let Some(piped) = &self.piped {
+            piped
+                .stdin
+                .close("the program is being waited for with `join`");
+            piped.uncap();
+        }
         match self.proc.wait() {
             Ok(status) => Ok(self.finish(status)),
             Err(e) => Err(self.wait_error(&e)),
@@ -1054,6 +1241,10 @@ impl Child {
     fn kill(&mut self) -> Result<Raw, TypedError> {
         if let Some(done) = &self.done {
             return Ok(done.clone());
+        }
+        if let Some(piped) = &self.piped {
+            piped.stdin.close("the program was killed");
+            piped.uncap();
         }
         match self.proc.kill_tree() {
             Ok(status) => {
@@ -1071,8 +1262,46 @@ impl Child {
 impl Drop for Child {
     fn drop(&mut self) {
         if self.done.is_none() {
+            if let Some(piped) = &self.piped {
+                piped.stdin.close("the Child was dropped");
+                piped.uncap();
+            }
             let _ = self.proc.kill_tree();
         }
+    }
+}
+
+impl Child {
+    fn handles(&self, what: &str) -> Result<&Piped, TypedError> {
+        self.piped.as_ref().ok_or_else(|| {
+            Kind::NotPiped.error(format!(
+                "cannot get the {what} of `{}`: it was not started with `Options.piped` (set `piped` on the options of `spawn_with`)",
+                self.program
+            ))
+        })
+    }
+
+    /// A handle for `which`: from now on what is unread is the handle's (not the `Output`'s),
+    /// and the program waits while `PIPE_BUFFER` bytes of it are unread, unless the program is
+    /// over or being joined or killed.
+    fn stream(&self, which: &'static str) -> Result<Stream, TypedError> {
+        let piped = self.handles(which)?;
+        let feed = Arc::clone(if which == "stdout" {
+            &piped.out
+        } else {
+            &piped.err
+        });
+        let cap = if self.done.is_some() {
+            None
+        } else {
+            Some(PIPE_BUFFER)
+        };
+        feed.own(cap);
+        Ok(Stream {
+            program: self.program.clone(),
+            which,
+            feed,
+        })
     }
 }
 
@@ -1126,6 +1355,15 @@ impl HostType for Child {
                 Ok(raw.bytes())
             },
         );
+        // The ends of the pipes of a program started with `Options.piped`.
+        d.method("stdin", [], |this: &Child| -> Result<Stdin, TypedError> {
+            let piped = this.handles("stdin")?;
+            Ok(Stdin {
+                pipe: Arc::clone(&piped.stdin),
+            })
+        });
+        d.method("stdout", [], |this: &Child| this.stream("stdout"));
+        d.method("stderr", [], |this: &Child| this.stream("stderr"));
         // Ends it now (fine if it already ended) and gives its output so far.
         d.method_mut(
             "kill",
@@ -1146,6 +1384,156 @@ impl HostType for Child {
             },
         );
     }
+}
+
+impl HostType for Stdin {
+    const NAME: &'static str = "Stdin";
+
+    fn describe(d: &mut TypeBuilder<Self>) {
+        d.show(|s| format!("<Stdin of {}>", s.pipe.program));
+        // Writes all of `text` and returns when the program has taken it (it waits for the
+        // program to read when the pipe is full; other coroutines run meanwhile).
+        d.method(
+            "write",
+            ["text"],
+            |cx: &mut Ctx, this: &Stdin, text: String| this.pipe.write(cx, text.into_bytes()),
+        );
+        d.method(
+            "write_bytes",
+            ["data"],
+            |cx: &mut Ctx, this: &Stdin, data: Bytes| this.pipe.write(cx, data.0),
+        );
+        // `text` and a `\n`, in one write, so that lines of two coroutines do not mix.
+        d.method(
+            "write_line",
+            ["text"],
+            |cx: &mut Ctx, this: &Stdin, text: String| {
+                let mut line = text.into_bytes();
+                line.push(b'\n');
+                this.pipe.write(cx, line)
+            },
+        );
+        // The program reads the end of its input after the writes called before. Never waits;
+        // closing twice is fine.
+        d.method("close", [], |this: &Stdin| {
+            this.pipe.close("`close()` was called")
+        });
+    }
+}
+
+impl HostType for Stream {
+    const NAME: &'static str = "Stream";
+
+    fn describe(d: &mut TypeBuilder<Self>) {
+        d.show(|s| format!("<Stream {} of {}>", s.which, s.program));
+        // The next line without its `\n` or `\r\n`, or `none` at the end of the stream.
+        d.method("read_line", [], |cx: &mut Ctx, this: &Stream| {
+            let res = feed::read_line(cx, &this.feed, &|f| this.error("read from", f));
+            if let Ok(Some(ref line)) = res {
+                cx.reserve_memory(line.len());
+            }
+            res
+        });
+        // Up to `n` bytes: waits until at least one is there, and gives empty bytes at the end
+        // of the stream.
+        d.method(
+            "read",
+            ["n"],
+            |cx: &mut Ctx, this: &Stream, n: i64| -> Result<Bytes, TypedError> {
+                let n = count(this, n)?;
+                let bytes = feed::read_some(cx, &this.feed, n, &|f| this.error("read from", f))?
+                    .unwrap_or_default();
+                cx.reserve_memory(bytes.len());
+                Ok(Bytes(bytes))
+            },
+        );
+        // Exactly `n` bytes, or `UnexpectedEnd` when the stream ends first.
+        d.method("read_exact", ["n"], |cx: &mut Ctx, this: &Stream, n: i64| {
+            let n = count(this, n)?;
+            if n > feed::MAX_EXACT {
+                return Err(Kind::Other.error(format!(
+                    "cannot read from the {} of `{}`: {n} bytes at once is too many (read in pieces of at most {})",
+                    this.which, this.program, feed::MAX_EXACT
+                )));
+            }
+            let bytes = feed::read_exact(cx, &this.feed, n, &|f| this.error("read from", f))?;
+            cx.reserve_memory(bytes.len());
+            Ok(Bytes(bytes))
+        });
+        // The bytes before the next `delim`, which is taken off the stream with them; `none`
+        // at the end of the stream with nothing pending.
+        d.method(
+            "read_until",
+            ["delim", "max"],
+            |cx: &mut Ctx, this: &Stream, delim: Bytes, max: i64| {
+                if delim.0.is_empty() || delim.0.len() > feed::MAX_DELIM {
+                    return Err(Kind::Other.error(format!(
+                        "cannot read from the {} of `{}`: the delimiter has {} bytes (use 1 to {})",
+                        this.which,
+                        this.program,
+                        delim.0.len(),
+                        feed::MAX_DELIM
+                    )));
+                }
+                let max = match usize::try_from(max) {
+                    Ok(m) if m <= feed::MAX_EXACT => m,
+                    _ => {
+                        return Err(Kind::Other.error(format!(
+                            "cannot read from the {} of `{}`: {max} is not a limit for the bytes before the delimiter (use 0 to {})",
+                            this.which, this.program, feed::MAX_EXACT
+                        )));
+                    }
+                };
+                let res = feed::read_until(cx, &this.feed, &delim.0, max, &|f| {
+                    this.error("read from", f)
+                })?;
+                if let Some(ref bytes) = res {
+                    cx.reserve_memory(bytes.len());
+                }
+                Ok(res.map(Bytes))
+            },
+        );
+        // The most bytes `read_line` takes before its end of line.
+        d.method(
+            "set_line_limit",
+            ["bytes"],
+            |cx: &mut Ctx, this: &Stream, bytes: i64| match usize::try_from(bytes) {
+                Ok(n) if (1..=feed::MAX_EXACT).contains(&n) => {
+                    this.feed
+                        .line_limit
+                        .store(n, std::sync::atomic::Ordering::SeqCst);
+                }
+                _ => cx.raise(format!(
+                    "process.Stream.set_line_limit: {bytes} is not a line limit (use 1 to {} bytes)",
+                    feed::MAX_EXACT
+                )),
+            },
+        );
+        // Seconds each later read may take altogether, counted from the call; `0` for no limit.
+        // A read that runs out ends with `Timeout` and takes nothing; the stream stays usable.
+        d.method(
+            "set_timeout",
+            ["seconds"],
+            |cx: &mut Ctx, this: &Stream, seconds: f64| {
+                if let Err(why) = this.feed.set_timeout(seconds) {
+                    cx.raise(format!("process.Stream.set_timeout: {why}"));
+                }
+            },
+        );
+        // Gives up reading: what is unread is dropped, and what the program writes from now on
+        // is read and thrown away, so it is never held up. Reads that wait end with `Closed`.
+        // Never waits; closing twice is fine.
+        d.method("close", [], |this: &Stream| this.feed.close());
+    }
+}
+
+fn count(this: &Stream, n: i64) -> Result<usize, TypedError> {
+    usize::try_from(n).map_err(|_| {
+        Kind::Other.error(format!(
+            "cannot read from the {} of `{}`: {n} is not a number of bytes",
+            this.which, this.program
+        ))
+    })
 }
 
 /// What `shell` starts: the program, its ordinary arguments and the raw tail of the command
@@ -1205,6 +1593,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     Kind::declare(vm)?;
     let mut m = vm.std_module("process");
     m.register_type::<Child>()?;
+    m.register_type::<Stdin>()?;
+    m.register_type::<Stream>()?;
     // An empty `Options`: set the fields you need (`let mut o = process.options()`).
     needs(
         Cap::Os,
@@ -1321,18 +1711,38 @@ fn spawn(
     opts: &Options,
 ) -> Result<Child, TypedError> {
     check_folder(&program, opts)?;
-    let cap = capture_cap(cx);
+    if opts.piped && opts.input.is_some() {
+        return Err(Kind::InvalidOptions.error(format!(
+            "cannot run `{program}`: `piped` and `input` both want its standard input (write the input with `Child.stdin()` instead)"
+        )));
+    }
+    let cap = if opts.piped {
+        None
+    } else {
+        Some(capture_cap(cx))
+    };
     let mut child = command(cx, &program, args, None, opts, true)
         .spawn()
         .map_err(|e| start_error(&program, &e))?;
-    let feeder = feed(child.stdin.take(), opts.input.clone());
+    let stdin = child.stdin.take();
+    let (feeder, stdin) = if opts.piped {
+        (None, stdin)
+    } else {
+        (feed_input(stdin, opts.input.clone()), None)
+    };
     let pipes = Pipes::start(child.stdout.take(), child.stderr.take(), cap);
+    let piped = stdin.map(|stdin| Piped {
+        stdin: StdinPipe::start(&program, stdin),
+        out: Arc::clone(&pipes.out),
+        err: Arc::clone(&pipes.err),
+    });
     Ok(Child {
         program,
         proc: Proc::new(child, opts.group),
         feeder,
         pipes: Some(pipes),
         done: None,
+        piped,
     })
 }
 

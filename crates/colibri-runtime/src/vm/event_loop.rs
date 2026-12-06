@@ -16,6 +16,8 @@ use crate::types::TypeDesc;
 #[cfg(doc)]
 use super::VmBuilder;
 use super::{EntryRun, EntryStage, Vm};
+#[cfg(doc)]
+use crate::CancelHandle;
 
 impl Vm {
     /// Calls `fn main()` if the program defines it. A `main` that returns `Result[()]` and
@@ -205,19 +207,68 @@ impl Vm {
         self.engine.core().sched.waiter_count()
     }
 
+    /// A handle that cancels the run in progress from another thread: for a block the user
+    /// cancelled, or one that runs too long. [`CancelHandle::cancel`] ends the run with
+    /// [`Error::Cancelled`] (not [`Error::BudgetExhausted`], which stays for a real budget
+    /// overrun), and ends a wait at once: a `wait(seconds)`, `time.sleep`, a channel receive, a
+    /// `join`, a host call that waits for a background operation, and the sleep of the event
+    /// loop. A cancel only counts while a run is in progress, so a late one never ends the next
+    /// run. See [`CancelHandle`] for what each kind of run returns and what a cancelled run
+    /// leaves behind. The same handle is given every time.
+    pub fn cancel_handle(&mut self) -> crate::CancelHandle {
+        if let Some(handle) = &self.cancel {
+            return handle.clone();
+        }
+        let state = colibri_core::cancel::HostCancel::new();
+        let core = self.engine.core_mut();
+        core.set_host_cancel(Some(Arc::clone(&state)));
+        core.sched.set_cancel_wakes(true);
+        if let Some(every) = std::num::NonZeroU32::new(4096) {
+            core.want_safepoints(colibri_core::safepoint::SafepointKind::Cancel, every);
+        }
+        let handle = crate::CancelHandle::new(state, core.sched.ext().waker());
+        self.cancel = Some(handle.clone());
+        handle
+    }
+
+    /// The event loop is a run of its own around its ticks, so that a cancel while it sleeps
+    /// between them counts.
+    fn event_loop_run(&self) -> Option<colibri_core::cancel::RunGuard> {
+        self.engine.core().host_cancel().map(|c| c.enter())
+    }
+
+    /// The error of a cancel that arrived while the event loop was not running code (asleep, or
+    /// between ticks).
+    fn cancelled_between_ticks(&self) -> Result<(), Error> {
+        if self.engine.core().host_cancel_requested() {
+            return Err(Error::Cancelled {
+                location: None,
+                stack: Vec::new(),
+                notes: Vec::new(),
+            });
+        }
+        Ok(())
+    }
+
     /// A flag that stops the program from another thread: once it is set, the program ends at its
     /// next safepoint, or in the `join` or channel wait it is in, with `Error::BudgetExhausted`
     /// (what an exhausted instruction budget gives). A `wait(seconds)`, `time.sleep` or other
-    /// timer wait does not observe the flag: it ends when its time is up. For a host's watchdog;
-    /// call it before running.
+    /// timer wait does not observe the flag: it ends when its time is up. Superseded by
+    /// [`Vm::cancel_handle`], which is public, reports [`Error::Cancelled`] and wakes waits; this
+    /// stays for hosts that use it, and the two work side by side (the flag is not the cancel
+    /// handle's). The same flag is given every time. Call it before running.
     #[doc(hidden)]
     pub fn stop_handle(&mut self) -> Arc<std::sync::atomic::AtomicBool> {
+        if let Some(flag) = &self.stop {
+            return Arc::clone(flag);
+        }
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let core = self.engine.core_mut();
         core.set_cancel_flag(Some(Arc::clone(&flag)));
         if let Some(every) = std::num::NonZeroU32::new(4096) {
             core.want_safepoints(colibri_core::safepoint::SafepointKind::Cancel, every);
         }
+        self.stop = Some(Arc::clone(&flag));
         flag
     }
 
@@ -226,6 +277,11 @@ impl Vm {
     pub fn cancel_coroutines(&mut self) {
         self.engine.cancel_all_coroutines();
         self.engine.core_mut().flush();
+    }
+
+    /// The time on the [`VmBuilder::clock`], which works on the web too (`Instant` does not).
+    pub(crate) fn clock_now(&mut self) -> f64 {
+        self.engine.core_mut().sched.clock_now()
     }
 
     /// Runs the event loop until no coroutine is alive, or until every live one waits for an
@@ -240,6 +296,10 @@ impl Vm {
     /// signal, a `join` or a `join_all` are woken by the event and not polled),
     /// 1 ms by default ([`Vm::run_event_loop_polling`]). A panic in a coroutine ends the loop
     /// with that error; the remaining coroutines stay alive (and are cancelled at shutdown).
+    ///
+    /// A [`CancelHandle::cancel`] ends the loop at once, even in a sleep, with
+    /// [`Error::Cancelled`]; the coroutines that were waiting stay alive as after a panic
+    /// ([`Vm::cancel_coroutines`] ends them).
     pub fn run_event_loop(&mut self) -> Result<(), Error> {
         self.run_event_loop_polling(0.001)
     }
@@ -253,11 +313,13 @@ impl Vm {
                 "event loop polling interval must be positive, got {poll}"
             )));
         }
+        let _run = self.event_loop_run();
         let mut last = self.engine.core_mut().sched.clock_now();
         loop {
             if self.engine.core().sched.coroutine_count() == 0 {
                 return self.collect_failure();
             }
+            self.cancelled_between_ticks()?;
             let now = self.engine.core_mut().sched.clock_now();
             let dt = (now - last).max(0.0);
             last = now;
@@ -265,6 +327,9 @@ impl Vm {
             let Some(delay) = self.engine.next_wake(poll) else {
                 return self.collect_failure();
             };
+            // Again before the sleep: the tick may have drained the cancel's wake (a coroutine
+            // that polled a task), and a cancel after this check posts a wake of its own.
+            self.cancelled_between_ticks()?;
             self.engine.core_mut().sched.clock_sleep(delay);
         }
     }
@@ -290,8 +355,12 @@ impl Vm {
                 "event loop max_sleep must be positive, got {max_sleep}"
             )));
         }
+        let _run = self.event_loop_run();
         let mut last = self.engine.core_mut().sched.clock_now();
         loop {
+            // Before the hook, so that a cancel that came during the sleep is not delivered
+            // inside a reload or a restarted `main`.
+            self.cancelled_between_ticks()?;
             between_ticks(self)?;
             if self.engine.core().sched.coroutine_count() == 0 {
                 return self.collect_failure();
@@ -307,6 +376,8 @@ impl Vm {
                 }
                 None => max_sleep,
             };
+            // As in `run_event_loop_polling`: the tick may have drained the cancel's wake.
+            self.cancelled_between_ticks()?;
             self.engine.core_mut().sched.clock_sleep(delay);
         }
     }

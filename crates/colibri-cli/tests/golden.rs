@@ -191,6 +191,13 @@ fn main() {
     {
         let t = colibri_lang::native_totals();
         eprintln!("native tier over the golden suite: {t:?}");
+        if cfg!(feature = "native-test-env") && t.panicked != 0 {
+            eprintln!(
+                "error: the native compiler panicked {} time(s) on golden programs",
+                t.panicked
+            );
+            std::process::exit(101);
+        }
         if cfg!(feature = "native-test-env") && (t.compiled == 0 || t.entries == 0) {
             eprintln!("error: COLIBRI_TEST_NATIVE is set but no golden program ran natively");
             std::process::exit(101);

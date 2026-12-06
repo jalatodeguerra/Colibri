@@ -673,6 +673,32 @@ pub(crate) fn encode_jv(value: &Jv, cx: Option<&mut Ctx>) -> Result<String, Stri
     Ok(out)
 }
 
+/// What other formats (`toml`) use to share this encoder: the value written as compact JSON and
+/// read back as an untyped tree, so `@rename`, `@skip`, `@skip_none`, enums and `json.Value`
+/// follow the same rules as in `json.encode`. The error is the message, with a `json:` prefix.
+pub(crate) fn encode_tree(cx: &mut Ctx, value: &Value) -> Result<Jv, String> {
+    let mut e = Encoder {
+        defs: cx.type_defs_shared(),
+        cx: Some(cx),
+        indent: None,
+        out: String::new(),
+        nodes: 0,
+        next_reserve: 64 * 1024,
+    };
+    e.value(value, 0)?;
+    let out = e.out;
+    if let Some(cx) = e.cx {
+        cx.reserve_memory(out.len());
+    }
+    let json = Parser {
+        text: &out,
+        pos: 0,
+        finite: false,
+    }
+    .document()?;
+    Jv::from_json(&json).map_err(|e| e.message)
+}
+
 // ---- decoding ----
 
 #[derive(Clone, Copy)]

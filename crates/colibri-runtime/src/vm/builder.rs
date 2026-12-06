@@ -337,6 +337,8 @@ impl VmBuilder {
             cfg: self.cfg,
             stats: Arc::clone(&stats),
             worker_launch: None,
+            cancel: None,
+            stop: None,
             track_leaks: self.track_leaks,
             worker_leaks: Vec::new(),
             launch,

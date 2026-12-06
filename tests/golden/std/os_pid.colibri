@@ -1,0 +1,11 @@
+// The id of the process is the host's to give, like the arguments: no capability.
+import os
+
+fn main() {
+    let pid = os.pid()
+    print(pid > 0)
+    print(pid == os.pid())
+}
+
+// expect: true
+// expect: true

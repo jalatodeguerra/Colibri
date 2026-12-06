@@ -38,6 +38,22 @@ fn parse(text: str) -> Result[json.Value]
 
 Reads TOML text into a `json.Value`, the same tree type as for JSON, so it is read with `get`, `at` and the `as_` methods.
 
+### `encode`
+
+```text
+fn encode[T](value: T) -> Result[str]
+```
+
+Writes a struct, a `Map[str, V]` or a `json.Value` table as a TOML document, with the rules of `json.encode`: field names or their `@rename`, `@skip` and `@skip_none`, enums, `Option` and `json.Value` work the same, and `toml.decode` reads the text back. The document is a table, so a value of another kind (a number, a string, a list) is an `Error.Unsupported`, as is a `none` inside a list, a `nan` or an infinity, an integer that does not fit 64 bits, a class, and a `Map` whose keys are not `str`. A `none` field of a table is left out (TOML has no null; `decode` reads the missing key as `none`). A date or time read by `parse` is a string, so it is written as a quoted string, not as a TOML date (a document read and written back changes the type of such a value). A `datetime.DateTime` is a struct and becomes a table of its fields (`year`, `month`, ...), which `decode` reads back, not a TOML date.
+
+### `pretty`
+
+```text
+fn pretty[T](value: T) -> Result[str]
+```
+
+Like `encode`, with the items of a list on lines of their own.
+
 ### `decode`
 
 ```text
@@ -45,11 +61,3 @@ fn decode[T](text: str) -> Result[T]
 ```
 
 Reads TOML text as a value of the type `T`, with the rules of `json.decode`: `toml.decode[Config](text)`.
-
-### `encode`
-
-```text
-fn encode(value: json.Value) -> Result[str]
-```
-
-Writes a `json.Value` map as TOML text. Returns `Error.Unsupported` if the root is not a map or if any value is `null` or a non-finite float.

@@ -62,6 +62,10 @@ pub struct Options {
     /// Compile for a debugger (`Machine::set_debug`), with none attached.
     #[doc(hidden)] // testing only, no stability promise
     pub debug: bool,
+    /// Exit stress for the native tier (`native-test-env` builds): native code leaves for the
+    /// interpreter every this many instructions (0: never).
+    #[doc(hidden)] // testing only, no stability promise
+    pub native_stress: u32,
 }
 
 impl Default for Options {
@@ -73,6 +77,7 @@ impl Default for Options {
             no_leaf: false,
             safepoint_slice: None,
             debug: false,
+            native_stress: 0,
         }
     }
 }
@@ -93,6 +98,15 @@ impl Write for Shared {
 /// Reads and checks one source text, as the runtime's `load_source` does for a program with
 /// no host modules. `Err` holds the error diagnostics, one per line.
 pub(crate) fn check_source(src: &str) -> Result<(Program, SourceMap), String> {
+    check_source_with_stack_budget(src, DEFAULT_STACK_BUDGET)
+}
+
+/// [`check_source`] with another budget of native stack for the checker: Miri's stack addresses
+/// are not a stack, so the driver tests of the native tier lift it.
+pub(crate) fn check_source_with_stack_budget(
+    src: &str,
+    stack_budget: usize,
+) -> Result<(Program, SourceMap), String> {
     let mut fs = MemoryFs::new();
     fs.insert("main.colibri", src);
     let mut sources = SourceMap::new();
@@ -111,7 +125,7 @@ pub(crate) fn check_source(src: &str) -> Result<(Program, SourceMap), String> {
             &loaded.inputs(),
             &loaded.packages,
             &HostEnv::new(),
-            DEFAULT_STACK_BUDGET,
+            stack_budget,
             CheckOptions::default(),
         );
         diagnostics.extend(checked.diagnostics);
@@ -186,6 +200,13 @@ pub fn run_source_native(
     }
     if let Some(mode) = mode {
         machine.set_native(mode);
+    }
+    #[cfg(feature = "native-test-env")]
+    {
+        machine.set_native_instrument(true);
+        if options.native_stress > 0 {
+            machine.set_native_stress(options.native_stress);
+        }
     }
     machine.leaf_off = options.no_leaf;
     machine.set_debug(options.debug);

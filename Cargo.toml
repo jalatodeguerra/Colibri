@@ -55,3 +55,12 @@ opt-level = "z"
 opt-level = "z"
 [profile.web.package.colibri-check]
 opt-level = "z"
+
+# The native tier compiles in the test builds too (`--features native`): Cranelift unoptimised makes
+# every compile ten times slower, and the native tests compile a lot. Only built with the feature.
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+[profile.dev.package.cranelift-frontend]
+opt-level = 2
+[profile.dev.package.regalloc2]
+opt-level = 2

@@ -10,16 +10,23 @@
 //!   field names, `@rename`, `@skip`, defaults, `Option`, enums (a variant with data is a table
 //!   with one key) and `json.Value` fields work the same, and a date or time reads into a
 //!   `str`. A key that is not a field of the struct is ignored.
-//! - `toml.encode(value: json.Value) -> Result[str]`: serializes a `json.Value` map as TOML
-//!   text, refusing non-map roots, `null`, and non-finite floats with `toml.Error.Unsupported`.
+//! - `toml.encode(value) -> Result[str]` and `toml.pretty(value)`: a struct, a `Map[str, V]` or a
+//!   `json.Value` table as a TOML document. The value is first written the way `json.encode`
+//!   writes it (the same `@rename`, `@skip`, `@skip_none`, enums and `json.Value`), then the
+//!   tree becomes TOML. What TOML cannot hold is an error: a document that is not a table, a
+//!   `none` (or a `null`) inside a list, a number JSON has no word for (`nan`, an infinity) or
+//!   an integer that does not fit 64 bits. A `none` field of a table is left out, as TOML has
+//!   no null (and `decode` reads an absent key as `none`). A date read by `parse` is a
+//!   string and is written as one (quoted); a `datetime.DateTime` is a struct and becomes a table. `pretty` puts the items of a list on lines of their own.
 //!
-//! The `toml` crate (`parse` feature only, so no serde) reads the text.
+//! The `toml` crate reads the text and writes it (its `serde` feature is used only for its own
+//! `Table` and `Value` types).
 
 use colibri_runtime::{Ctx, Error, Vm};
 use toml::de::{DeTable, DeValue};
 
 use crate::errors::error_kind;
-use crate::json::{Jv, decode_tree};
+use crate::json::{Jv, decode_tree, encode_tree};
 use crate::plain;
 
 error_kind!(
@@ -76,223 +83,93 @@ fn read(text: &str) -> Result<Jv, colibri_runtime::TypedError> {
     table_value(table.get_ref()).map_err(|m| Kind::Mismatch.error(m))
 }
 
-const MAX_DEPTH: usize = 128;
-const MAX_NODES: usize = 1_000_000;
-
-fn is_bare_key(key: &str) -> bool {
-    !key.is_empty()
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+/// The tree as a TOML value. `path` is where we are, for the messages.
+fn to_toml(v: &Jv, path: &mut Vec<String>) -> Result<toml::Value, String> {
+    let at = |path: &[String]| {
+        if path.is_empty() {
+            "the document".to_string()
+        } else {
+            format!("`{}`", path.join("."))
+        }
+    };
+    Ok(match v {
+        Jv::Null => {
+            return Err(format!(
+                "toml: {} is `none`: TOML has no null, so a list cannot hold it",
+                at(path)
+            ));
+        }
+        Jv::Bool(b) => toml::Value::Boolean(*b),
+        Jv::Int(i) => toml::Value::Integer(*i),
+        Jv::Big(digits) => {
+            return Err(format!(
+                "toml: {} is {digits}, which does not fit the 64-bit integers of TOML",
+                at(path)
+            ));
+        }
+        Jv::Float(f) => toml::Value::Float(*f),
+        Jv::Str(s) => toml::Value::String(s.to_string()),
+        Jv::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                path.push(i.to_string());
+                out.push(to_toml(item, path)?);
+                path.pop();
+            }
+            toml::Value::Array(out)
+        }
+        Jv::Map(entries) => toml::Value::Table(to_table(entries, path)?),
+    })
 }
 
-fn write_basic_string(out: &mut String, s: &str) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\r' => out.push_str("\\r"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+/// A table; the entries that are `none` are left out.
+fn to_table(entries: &[(String, Jv)], path: &mut Vec<String>) -> Result<toml::Table, String> {
+    let mut table = toml::Table::new();
+    for (key, item) in entries {
+        if matches!(item, Jv::Null) {
+            continue;
         }
+        path.push(key.clone());
+        let v = to_toml(item, path)?;
+        path.pop();
+        table.insert(key.clone(), v);
     }
-    out.push('"');
+    Ok(table)
 }
 
-fn write_key(out: &mut String, key: &str) {
-    if is_bare_key(key) {
-        out.push_str(key);
-    } else {
-        write_basic_string(out, key);
-    }
-}
-
-fn is_table_array(v: &Jv) -> bool {
-    matches!(v, Jv::List(items) if !items.is_empty() && items.iter().all(|item| matches!(item, Jv::Map(_))))
-}
-
-struct TomlEncoder<'a, 'b> {
-    cx: Option<&'a mut Ctx<'b>>,
-    out: String,
-    nodes: usize,
-    next_reserve: usize,
-}
-
-impl TomlEncoder<'_, '_> {
-    fn visit(&mut self) -> Result<(), String> {
-        self.nodes += 1;
-        if self.nodes > MAX_NODES {
-            return Err("toml: the value has too many elements to encode".into());
-        }
-        if self.out.len() >= self.next_reserve {
-            if let Some(cx) = self.cx.as_deref_mut() {
-                cx.reserve_memory(self.out.len());
-            }
-            self.next_reserve = self.out.len().saturating_add(64 * 1024);
-        }
-        Ok(())
-    }
-
-    fn write_header(&mut self, prefix: &[String], array: bool) {
-        if !self.out.is_empty() {
-            self.out.push('\n');
-        }
-        self.out.push_str(if array { "[[" } else { "[" });
-        for (i, seg) in prefix.iter().enumerate() {
-            if i > 0 {
-                self.out.push('.');
-            }
-            write_key(&mut self.out, seg);
-        }
-        self.out.push_str(if array { "]]\n" } else { "]\n" });
-    }
-
-    fn write_inline_value(&mut self, v: &Jv, depth: usize) -> Result<(), String> {
-        if depth > MAX_DEPTH {
-            return Err("toml: the value is nested too deeply".into());
-        }
-        self.visit()?;
-        match v {
-            Jv::Null => return Err("toml: cannot encode null (TOML has no null value)".into()),
-            Jv::Bool(b) => self.out.push_str(if *b { "true" } else { "false" }),
-            Jv::Int(i) => self.out.push_str(&i.to_string()),
-            Jv::Big(digits) => match digits.parse::<i64>() {
-                Ok(i) => self.out.push_str(&i.to_string()),
-                Err(_) => {
-                    return Err(format!(
-                        "toml: the integer {digits} does not fit in 64 bits"
-                    ));
-                }
-            },
-            Jv::Float(f) => {
-                if !f.is_finite() {
-                    return Err(format!("toml: cannot encode {f}"));
-                }
-                self.out.push_str(&format!("{f:?}"));
-            }
-            Jv::Str(s) => write_basic_string(&mut self.out, s),
-            Jv::List(items) => {
-                self.out.push('[');
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        self.out.push_str(", ");
-                    }
-                    self.write_inline_value(item, depth + 1)?;
-                }
-                self.out.push(']');
-            }
-            Jv::Map(entries) => {
-                let mut seen = std::collections::HashSet::with_capacity(entries.len());
-                self.out.push('{');
-                if !entries.is_empty() {
-                    self.out.push(' ');
-                    for (i, (k, item)) in entries.iter().enumerate() {
-                        if !seen.insert(k.as_str()) {
-                            return Err(format!("toml: duplicate key `{k}`"));
-                        }
-                        if i > 0 {
-                            self.out.push_str(", ");
-                        }
-                        write_key(&mut self.out, k);
-                        self.out.push_str(" = ");
-                        self.write_inline_value(item, depth + 1)?;
-                    }
-                    self.out.push(' ');
-                }
-                self.out.push('}');
-            }
-        }
-        Ok(())
-    }
-
-    fn write_table(
-        &mut self,
-        entries: &[(String, Jv)],
-        prefix: &[String],
-        depth: usize,
-    ) -> Result<(), String> {
-        if depth > MAX_DEPTH {
-            return Err("toml: the value is nested too deeply".into());
-        }
-        self.visit()?;
-        let mut seen = std::collections::HashSet::with_capacity(entries.len());
-        for (k, _) in entries {
-            if !seen.insert(k.as_str()) {
-                return Err(format!("toml: duplicate key `{k}`"));
-            }
-        }
-
-        let mut subtables: Vec<(&str, &Jv)> = Vec::new();
-        for (k, v) in entries {
-            match v {
-                Jv::Map(_) => subtables.push((k, v)),
-                _ if is_table_array(v) => subtables.push((k, v)),
-                _ => {
-                    write_key(&mut self.out, k);
-                    self.out.push_str(" = ");
-                    self.write_inline_value(v, depth + 1)?;
-                    self.out.push('\n');
-                }
-            }
-        }
-
-        for (k, v) in subtables {
-            let mut next_prefix = prefix.to_vec();
-            next_prefix.push(k.to_string());
-            match v {
-                Jv::Map(sub) => {
-                    let has_direct = sub
-                        .iter()
-                        .any(|(_, sv)| !matches!(sv, Jv::Map(_)) && !is_table_array(sv));
-                    if sub.is_empty() || has_direct {
-                        self.write_header(&next_prefix, false);
-                    }
-                    self.write_table(sub, &next_prefix, depth + 1)?;
-                }
-                Jv::List(items) => {
-                    for item in items.iter() {
-                        let Jv::Map(sub) = item else {
-                            unreachable!("is_table_array checked all items are Map");
-                        };
-                        self.write_header(&next_prefix, true);
-                        self.write_table(sub, &next_prefix, depth + 1)?;
-                    }
-                }
-                _ => unreachable!(),
-            }
-        }
-        Ok(())
-    }
-}
-
-fn encode(value: &Jv, cx: Option<&mut Ctx>) -> Result<String, colibri_runtime::TypedError> {
-    let Jv::Map(entries) = value else {
+fn write(
+    cx: &mut Ctx,
+    value: &colibri_runtime::Value,
+    pretty: bool,
+) -> Result<String, colibri_runtime::TypedError> {
+    let tree = encode_tree(cx, value).map_err(|m| {
+        Kind::Unsupported.error(
+            m.replacen("json:", "toml:", 1)
+                .replace("JSON has no such number", "`toml.encode` does not write it")
+                .replace("a Map becomes an object", "a Map becomes a table"),
+        )
+    })?;
+    let Jv::Map(entries) = &tree else {
         return Err(Kind::Unsupported.error(format!(
-            "toml: cannot encode a {} as a TOML document (the root must be a map)",
-            value.kind()
+            "toml: a TOML document is a table, but this value is {}: wrap it in a struct or a `Map[str, V]`",
+            match &tree {
+                Jv::Null => "`none`",
+                Jv::Bool(_) => "a bool",
+                Jv::Int(_) | Jv::Big(_) | Jv::Float(_) => "a number",
+                Jv::Str(_) => "a string",
+                _ => "a list",
+            }
         )));
     };
-    let mut enc = TomlEncoder {
-        cx,
-        out: String::new(),
-        nodes: 0,
-        next_reserve: 64 * 1024,
+    let table = to_table(entries, &mut Vec::new()).map_err(|m| Kind::Unsupported.error(m))?;
+    let text = if pretty {
+        toml::to_string_pretty(&table)
+    } else {
+        toml::to_string(&table)
     };
-    enc.write_table(entries, &[], 0)
-        .map_err(|m| Kind::Unsupported.error(m))?;
-    let out = enc.out;
-    if let Some(cx) = enc.cx {
-        cx.reserve_memory(out.len());
-    }
-    Ok(out)
+    let text = text.map_err(|e| Kind::Unsupported.error(format!("toml: {e}")))?;
+    cx.reserve_memory(text.len());
+    Ok(text)
 }
 
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
@@ -301,6 +178,17 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     // `parse` returns the `json.Value` of the json module: one tree type for every format.
     m.uses("std.json")?;
     plain(m.register_fn_named("parse", ["text"], |text: String| read(&text)))?;
+    // fn encode[T](value: T) -> Result[str]
+    plain(m.register_fn_named(
+        "encode",
+        ["value"],
+        |cx: &mut Ctx, value: colibri_runtime::Value| write(cx, &value, false),
+    ))?;
+    plain(m.register_fn_named(
+        "pretty",
+        ["value"],
+        |cx: &mut Ctx, value: colibri_runtime::Value| write(cx, &value, true),
+    ))?;
     m.register_fn_named("decode", ["text"], |cx: &mut Ctx, text: String| {
         let tree = read(&text)?;
         decode_tree(cx, &tree).map_err(|(unsupported, m)| {
@@ -315,11 +203,6 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         })
     })?
     .typed()?;
-    plain(m.register_fn_named(
-        "encode",
-        ["value"],
-        |cx: &mut Ctx, value: Jv| encode(&value, Some(cx)),
-    ))?;
     Ok(())
 }
 
@@ -328,6 +211,11 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    fn encode_map(entries: &[(String, Jv)]) -> Result<String, colibri_runtime::TypedError> {
+        let table = to_table(entries, &mut Vec::new()).map_err(|m| Kind::Unsupported.error(m))?;
+        toml::to_string(&table).map_err(|e| Kind::Unsupported.error(format!("toml: {e}")))
+    }
 
     #[test]
     fn round_trips_complex_documents() {
@@ -367,43 +255,31 @@ name = "second"
 weight = 20
 "#;
         let parsed = read(sample).unwrap();
-        let encoded = encode(&parsed, None).unwrap();
+        let Jv::Map(entries) = &parsed else {
+            panic!("expected map");
+        };
+        let encoded = encode_map(entries).unwrap();
         let reparsed = read(&encoded).unwrap();
         assert_eq!(parsed, reparsed, "encoded:\n{encoded}");
     }
 
     #[test]
-    fn rejects_non_map_root_null_and_non_finite_floats() {
-        for bad_root in [
-            Jv::Null,
-            Jv::Bool(true),
-            Jv::Int(1),
-            Jv::Float(1.5),
-            Jv::Str("hi".into()),
-            Jv::List(Arc::new(vec![])),
-        ] {
-            assert!(encode(&bad_root, None).is_err(), "{bad_root:?}");
-        }
+    fn omits_null_table_entries_and_rejects_null_in_list_and_big_ints() {
+        let with_null = vec![("a".into(), Jv::Null), ("b".into(), Jv::Int(1))];
+        let text = encode_map(&with_null).unwrap();
+        assert_eq!(text, "b = 1\n");
 
-        let with_null = Jv::Map(Arc::new(vec![("a".into(), Jv::Null)]));
-        assert!(encode(&with_null, None).is_err());
+        let nested_null = vec![("arr".into(), Jv::List(Arc::new(vec![Jv::Int(1), Jv::Null])))];
+        assert!(encode_map(&nested_null).is_err());
 
-        let nested_null = Jv::Map(Arc::new(vec![(
-            "arr".into(),
-            Jv::List(Arc::new(vec![Jv::Int(1), Jv::Null])),
-        )]));
-        assert!(encode(&nested_null, None).is_err());
-
-        for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let v = Jv::Map(Arc::new(vec![("f".into(), Jv::Float(non_finite))]));
-            assert!(encode(&v, None).is_err(), "{non_finite}");
-        }
+        let big_int = vec![("n".into(), Jv::Big("18446744073709551615".into()))];
+        assert!(encode_map(&big_int).is_err());
     }
 
     #[test]
     fn encodes_empty_map_and_subtable_before_scalar_keys() {
         let empty = Jv::Map(Arc::new(vec![]));
-        let text = encode(&empty, None).unwrap();
+        let text = encode_map(&[]).unwrap();
         assert_eq!(text, "");
         assert_eq!(read(&text).unwrap(), empty);
 
@@ -415,7 +291,10 @@ weight = 20
             ),
             ("top".into(), Jv::Int(2)),
         ]));
-        let encoded = encode(&ordered, None).unwrap();
+        let Jv::Map(entries) = &ordered else {
+            panic!("expected map");
+        };
+        let encoded = encode_map(entries).unwrap();
         assert_eq!(read(&encoded).unwrap(), ordered);
     }
 }

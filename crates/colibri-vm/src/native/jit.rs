@@ -5,7 +5,9 @@ use std::cell::RefCell;
 
 use cranelift_codegen::Context;
 use cranelift_frontend::FunctionBuilderContext;
-use cranelift_jit::{ArenaMemoryProvider, JITBuilder, JITModule};
+#[cfg(not(windows))]
+use cranelift_jit::ArenaMemoryProvider;
+use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::Module;
 
 use super::CODE_CAP;
@@ -40,7 +42,12 @@ impl JitHandle {
         ];
         let mut builder = JITBuilder::with_flags(&flags, cranelift_module::default_libcall_names())
             .map_err(|e| e.to_string())?;
+        // Windows commits what `ArenaMemoryProvider` reserves, so it gets an arena that commits
+        // as it places code (`jit_win.rs`); everywhere else reserving costs nothing.
+        #[cfg(not(windows))]
         let arena = ArenaMemoryProvider::new_with_size(CODE_CAP).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        let arena = super::jit_win::WinArena::new(CODE_CAP).map_err(|e| e.to_string())?;
         builder.memory_provider(Box::new(arena));
         let module = JITModule::new(builder);
         let ctx = module.make_context();

@@ -27,6 +27,14 @@ pub trait SourceFs {
     fn canonical(&self, path: &Path) -> PathBuf {
         normalize(path)
     }
+    /// Whether `path`, which need not exist, is `root` or below it, with both named the way
+    /// this file system names them. The default compares [`SourceFs::canonical`] forms: right
+    /// for files in memory, whose paths are only text. The disk resolves links and short names
+    /// of what exists, and must not resolve a path in memory against the current folder (a
+    /// packed program's checkouts are in memory only).
+    fn inside(&self, path: &Path, root: &Path) -> bool {
+        self.canonical(path).starts_with(self.canonical(root))
+    }
     /// How diagnostics and stack traces name the file at `path`. For files on disk it is the
     /// path the tool built, shown the system's way (`dir\\lib.colibri` on Windows). Files that
     /// a host named keep the name it gave them (see [`MemoryFs`]).
@@ -128,6 +136,10 @@ impl SourceFs for RecordingFs<'_> {
         self.inner.canonical(path)
     }
 
+    fn inside(&self, path: &Path, root: &Path) -> bool {
+        self.inner.inside(path, root)
+    }
+
     fn display_name(&self, path: &Path) -> String {
         self.inner.display_name(path)
     }
@@ -172,6 +184,10 @@ impl SourceFs for DiskFs {
 
     fn canonical(&self, path: &Path) -> PathBuf {
         canonical_path(path)
+    }
+
+    fn inside(&self, path: &Path, root: &Path) -> bool {
+        super::sync::inside(path, root)
     }
 
     fn list(&self, dir: &Path) -> Vec<String> {

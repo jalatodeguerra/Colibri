@@ -193,6 +193,8 @@ pub struct Scheduler {
     pub(crate) clock: Box<dyn Clock>,
     /// Whether `clock_sleep` measures the real time it takes (a time profile asks for it).
     pub(crate) measure_idle: bool,
+    /// Whether a host can end a sleep from another thread (it asked for a cancel handle).
+    pub(crate) cancel_wakes: bool,
     /// The real nanoseconds spent in `clock_sleep` since `measure_idle` was turned on.
     pub(crate) idle_nanos: u64,
     /// The coroutines waiting for each signal, in wait order.
@@ -231,6 +233,7 @@ impl Scheduler {
             stack_size: DEFAULT_COROUTINE_STACK,
             clock: Box::new(SystemClock::new()),
             measure_idle: false,
+            cancel_wakes: false,
             idle_nanos: 0,
             signals: IdMap::default(),
             joiners: IdMap::default(),
@@ -414,15 +417,53 @@ impl Scheduler {
         self.idle_nanos
     }
 
+    /// Lets a [`crate::external::Waker`] of the background operations end a sleep on the clock
+    /// (a host's cancellation).
+    pub fn set_cancel_wakes(&mut self, on: bool) {
+        self.cancel_wakes = on;
+    }
+
     fn sleep_on_clock(&mut self, seconds: f64) {
         if !self.ext.has_pending() {
-            self.clock.sleep(seconds);
-        } else {
-            // Background operations are running: a completion ends the sleep early.
+            if self.cancel_wakes {
+                // A host holds a cancel handle: a clock that really blocks waits so that the
+                // cancel can end the sleep.
+                let ext = &mut self.ext;
+                self.clock.sleep_cancellable(seconds, &mut |d| ext.wait(d));
+            } else {
+                self.clock.sleep(seconds);
+            }
+        } else if seconds.is_infinite() || self.waits_for_external_work() {
+            // (An infinite delay means that only a completion can wake the program, for
+            // instance `main` joining a coroutine that waits in the background: a fake clock
+            // must not be told to sleep forever.)
+            // The program waits for background work: a completion ends the sleep early, and a
+            // fake clock does not move meanwhile (what the program does at a fake time must not
+            // depend on how long the work really takes).
             let ext = &mut self.ext;
             self.clock
                 .sleep_interruptible(seconds, &mut |d| ext.wait(d));
+        } else {
+            // Operations are pending but only as background (a host object's thread that a
+            // coroutine listens to): they are not work the program waits for, so a fake clock
+            // moves on as if there were none. A real clock still wakes on a completion (and on a
+            // cancel, which goes through the same waker).
+            let ext = &mut self.ext;
+            self.clock.sleep_idle(seconds, &mut |d| ext.wait(d));
         }
+    }
+
+    /// Whether some pending operation is work of the program: one that is not only the wait of a
+    /// suspended coroutine for something that is not work (see `waits_in_background`). The main
+    /// fiber's own wait for an operation counts, as do operations nobody is parked on.
+    fn waits_for_external_work(&self) -> bool {
+        let background = self
+            .entries
+            .iter()
+            .filter(|e| e.state == State::Suspended && e.id >= self.floor)
+            .filter(|e| matches!(e.wake, Wake::External(op) if self.waits_in_background(e.id, op)))
+            .count();
+        self.ext.pending_count() > background
     }
 
     /// The coroutine `id` waits in a channel operation (it is about to park on the operation).
@@ -964,6 +1005,9 @@ pub fn signal_id(v: &Value) -> Option<u64> {
 pub enum Drive {
     Done,
     Failure(Box<PanicInfo>),
+    /// The host cancelled the run (or the pool stopped the task): the wait ends with the
+    /// unwinding of an exhausted budget.
+    Cancelled,
     /// Nothing is scheduled that could end the wait.
     Stuck,
 }

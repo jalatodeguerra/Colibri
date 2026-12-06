@@ -128,11 +128,29 @@ const GATED: &[(&str, &str, &str, colibri::Cap)] = &[
         "os.set_env(\"A\", \"b\")",
         colibri::Cap::Os,
     ),
+    (
+        "os",
+        "os.unset_env",
+        "os.unset_env(\"A\")",
+        colibri::Cap::Os,
+    ),
     ("os", "os.exit", "os.exit(0)", colibri::Cap::Os),
     ("os", "os.temp_dir", "os.temp_dir()", colibri::Cap::Os),
     ("os", "os.cwd", "os.cwd()", colibri::Cap::Os),
     ("time", "time.sleep", "time.sleep(0.0)", colibri::Cap::Os),
-    ("time", "time.unix", "time.unix()", colibri::Cap::Os),
+    ("time", "time.unix", "time.unix()", colibri::Cap::Clock),
+    (
+        "datetime",
+        "datetime.now",
+        "datetime.now()",
+        colibri::Cap::Clock,
+    ),
+    (
+        "datetime",
+        "datetime.now_local",
+        "datetime.now_local()",
+        colibri::Cap::Clock,
+    ),
     ("io", "io.read_line", "io.read_line()", colibri::Cap::Os),
     ("io", "io.read_all", "io.read_all()", colibri::Cap::Os),
     (
@@ -173,10 +191,10 @@ fn every_gated_function_is_refused_without_its_capability() {
 #[test]
 fn the_other_capability_does_not_help() {
     for (module, _, call, cap) in GATED {
-        // Everything but the one needed.
+        // Everything but the one needed (`Os` implies `Clock`, so it is no "other" for it).
         let others: Vec<colibri::Cap> = [colibri::Cap::Fs, colibri::Cap::Os, colibri::Cap::Net]
             .into_iter()
-            .filter(|c| c != cap)
+            .filter(|c| c != cap && !(*cap == colibri::Cap::Clock && *c == colibri::Cap::Os))
             .collect();
         let (mut vm, _) = vm(&others);
         let source = format!("import {module}\nfn main() {{\n    let _ = {call}\n}}\n");
@@ -765,6 +783,43 @@ fn a_child_of_a_fixed_environment_gets_that_environment_and_nothing_of_the_hosts
     let mut vars: Vec<&str> = contents.lines().filter(|l| !l.is_empty()).collect();
     vars.sort_unstable();
     assert_eq!(vars, ["K=fixed", "L=overridden", "M=option"]);
+}
+
+// Unix only: `/usr/bin/env` lists the child's environment. A variable the program unset is not in it, whether the process or the fixed environment has it, and a later `set_env` brings it back.
+#[cfg(unix)]
+#[test]
+fn a_child_does_not_see_an_unset_variable() {
+    let (mut vm, out) = vm_with(
+        StdConfig {
+            env: EnvSource::Fixed(BTreeMap::from([
+                ("K".to_string(), "kept".to_string()),
+                ("L".to_string(), "dropped".to_string()),
+            ])),
+            ..StdConfig::default()
+        },
+        &[colibri::Cap::Os],
+    );
+    run(
+        &mut vm,
+        "import process\nimport os\nfn main() {\n    os.unset_env(\"L\")\n    os.unset_env(\"PATH\")\n    print(os.env(\"L\"))\n    let r = process.run(\"/usr/bin/env\", []) or |e| { panic(e.message()) }\n    print(r.stdout)\n    os.set_env(\"L\", \"back\")\n    let r = process.run(\"/usr/bin/env\", []) or |e| { panic(e.message()) }\n    print(r.stdout)\n}\n",
+    )
+    .unwrap();
+    let contents = out.contents();
+    let mut parts = contents.split("\n\n");
+    assert_eq!(parts.next().unwrap(), "none\nK=kept");
+    assert_eq!(parts.next().unwrap().trim_end(), "K=kept\nL=back");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_child_of_the_process_environment_does_not_see_an_unset_variable() {
+    let (mut vm, out) = vm(&[colibri::Cap::Os]);
+    run(
+        &mut vm,
+        "import process\nimport os\nfn main() {\n    print(os.env(\"HOME\") != none)\n    os.unset_env(\"HOME\")\n    print(os.env(\"HOME\"))\n    print(os.vars().contains_key(\"HOME\"))\n    let r = process.shell(\"echo [$HOME]\") or |e| { panic(e.message()) }\n    print(r.stdout)\n}\n",
+    )
+    .unwrap();
+    assert_eq!(out.contents(), "true\nnone\nfalse\n[]\n\n");
 }
 
 // Unix only: a signal that ends a program exists only on Unix (Windows has exit codes only).
@@ -1381,11 +1436,11 @@ fn every_failing_module_declares_its_error_enum_and_keeps_the_erased_signatures(
         ),
         (
             "http",
-            "enum Error { Timeout, Connect, Dns, Tls, InvalidUrl, TooLarge, Other }",
+            "enum Error { Timeout, Connect, Dns, Tls, InvalidUrl, TooLarge, Closed, LineTooLong, InvalidData, UnexpectedEnd, Other }",
         ),
         (
             "process",
-            "enum Error { NotFound, PermissionDenied, Failed, Cancelled, InvalidDirectory, Other }",
+            "enum Error { NotFound, PermissionDenied, Failed, Cancelled, InvalidDirectory, InvalidOptions, NotPiped, Closed, BrokenPipe, LineTooLong, InvalidData, UnexpectedEnd, Timeout, Other }",
         ),
         ("os", "enum Error { NotFound, PermissionDenied, Other }"),
         ("io", "enum Error { InvalidData, Other }"),
@@ -1919,11 +1974,12 @@ fn main() -> Result[()] {
     let encoded = toml.encode(doc)?
     let reparsed = toml.parse(encoded)?
     print(doc == reparsed)
+    print(toml.encode(json.Value.map({"a": json.Value.null()}))? == "")
 
     for bad in [
         json.Value.int(1),
         json.Value.null(),
-        json.Value.map({"a": json.Value.null()}),
+        json.Value.map({"a": json.Value.list([json.Value.null()])}),
         json.Value.map({"f": json.Value.float(math.sqrt(-1.0))}),
         json.Value.map({"f": json.Value.float(1.0 / 0.0)}),
     ] {
@@ -1937,6 +1993,25 @@ fn main() -> Result[()] {
     .unwrap_or_else(|e| panic!("{}", e.render(false)));
     assert_eq!(
         out.contents(),
-        "true\ntrue\ntrue\ntrue\ntrue\ntrue\n"
+        "true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n"
     );
+}
+
+#[test]
+fn the_clock_is_its_own_capability_and_os_implies_it() {
+    let source = "import time\nimport datetime\nfn main() {\n    print(time.unix() > 0.0)\n    print(datetime.now().year > 2000)\n}\n";
+    // `Clock` alone reads the clock, and does not open the rest of `os`.
+    let (mut v, out) = vm(&[colibri::Cap::Clock]);
+    run(&mut v, source).unwrap();
+    assert_eq!(out.contents(), "true\ntrue\n");
+    let (mut v2, _) = vm(&[colibri::Cap::Clock]);
+    let err = compile_error(&mut v2, "import os\nfn main() {\n    let _ = os.cwd()\n}\n");
+    assert!(err.contains("`os.cwd` needs the `os` capability"), "{err}");
+    // `Os` keeps reading the clock, as it did before `Clock` existed.
+    let (mut v3, out3) = vm(&[colibri::Cap::Os]);
+    run(&mut v3, source).unwrap();
+    assert_eq!(out3.contents(), "true\ntrue\n");
+    // With neither, it is refused.
+    let (mut v4, _) = vm(&[colibri::Cap::Fs]);
+    assert!(compile_error(&mut v4, source).contains("`time.unix` needs the `clock` capability"));
 }

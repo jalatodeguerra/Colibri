@@ -26,6 +26,7 @@ fn run_sliced(
             no_leaf,
             safepoint_slice: slice,
             debug: false,
+            native_stress: 0,
         },
     )
 }
