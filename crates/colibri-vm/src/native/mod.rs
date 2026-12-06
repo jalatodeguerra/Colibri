@@ -70,6 +70,16 @@ pub(crate) const EXIT: u32 = 0;
 pub(crate) const THROW: u32 = 1;
 pub(crate) const RETURNED: u32 = 2;
 
+/// The entry index of the scalar entry of a compiled chunk (`NativeCode::fast`): a caller in
+/// native code passes it, with the arguments in machine registers.
+pub(crate) const FAST_ENTRY: u32 = 0x7fff_fffe;
+/// Most parameters a chunk's scalar entry takes (the others would travel on the machine stack).
+pub(crate) const MAX_FAST_PARAMS: usize = 3;
+
+/// The machine function of a compiled chunk: the context, the entry (an index into `entries`, or
+/// `FAST_ENTRY`) and the scalar entry's arguments (raw payloads, unused by the other entries).
+pub(crate) type NativeFn = extern "C" fn(*mut NativeCtx, u32, i64, i64, i64) -> u32;
+
 /// What `rt_call` returns to native code.
 pub(crate) const CALL_RETURNED: u32 = 0;
 pub(crate) const CALL_RERUN: u32 = 1;
@@ -141,13 +151,19 @@ impl Kind {
 pub(crate) struct NativeCtx {
     pub machine: *mut Machine,
     pub fiber: *mut VmFiber,
-    /// `&mut machine.core.budget.left`.
-    pub budget: *mut i64,
+    /// The budget counter (`machine.core.budget.left`) for as long as native code runs: copied
+    /// in when the activation begins and back when it ends (`run_native`), so that native code
+    /// reads and writes it with one access. Whatever else reads the machine's counter meanwhile
+    /// (`rt_check_hooks`) is given it first.
+    pub left: i64,
     /// Whether `Drop` hooks left panics to fold (cannot change while only native code runs).
     pub hooks_pending: u64,
     /// The exit that the last `EXIT` or `THROW` return describes (an index into the table of
     /// the code that returned it).
     pub exit_idx: u64,
+    /// Whether the exit that `exit_idx` names left its frame after a call that had been made (the
+    /// frame is the one below the frame that was settled last: see `settle`).
+    pub exit_after_call: u64,
     /// Test instrumentation (`native-test-env`): instructions started, the countdown to the next
     /// forced exit, and the distance between forced exits (0: none).
     pub insns: u64,
@@ -155,6 +171,19 @@ pub(crate) struct NativeCtx {
     pub stress_every: i64,
     pub scratch: [MaybeUninit<i64>; SCRATCH],
     // Rust only from here on.
+    /// The index of the frame whose exit was written back last: when a frame leaves after the
+    /// call of a callee that left, the frame is the one below.
+    pub cursor: usize,
+    /// Calls of the scalar entry made in this activation.
+    pub fast_calls: u64,
+    /// What a table entry (and a call site's copy of one) must be stamped with to be current
+    /// (`Machine::fast_stamp`).
+    pub stamp: u64,
+    /// The native stack positions a call may be made from: `stack_lo` up to `stack_lo +
+    /// stack_span` (half the budget either side of the fiber's base). Native code tests its own
+    /// stack pointer before it calls through the scalar entry.
+    pub stack_lo: u64,
+    pub stack_span: u64,
     /// What the frame that returned last was an entry from Rust with.
     pub entry_value: Option<Value>,
     /// The failure a `THROW` carries.
@@ -173,21 +202,29 @@ impl NativeCtx {
         let stress_every = i64::from(machine.native.stress_every);
         #[cfg(not(feature = "native-test-env"))]
         let stress_every = 0;
+        let stamp = machine.fast_stamp();
+        let half = machine.native_stack_budget / 2;
+        let stack_base = fiber.stack_base;
+        let stack_lo = stack_base.saturating_sub(half);
+        let stack_span = stack_base.saturating_add(half) - stack_lo;
+        let left = machine.core.budget.left;
         let machine_ptr = std::ptr::from_mut(machine);
-        // Derived from the raw pointer that native code and the helpers go on using, so that no
-        // later use of `machine` invalidates it.
-        // SAFETY: `machine_ptr` was just made from a live `&mut Machine`.
-        let budget = unsafe { &raw mut (*machine_ptr).core.budget.left };
         NativeCtx {
-            budget,
+            left,
             hooks_pending,
             machine: machine_ptr,
             fiber: std::ptr::from_mut(fiber),
             exit_idx: 0,
+            exit_after_call: 0,
             insns: 0,
             stress_left: stress_every,
             stress_every,
             scratch: [const { MaybeUninit::uninit() }; SCRATCH],
+            cursor: 0,
+            fast_calls: 0,
+            stamp,
+            stack_lo: stack_lo as u64,
+            stack_span: stack_span as u64,
             entry_value: None,
             pending: None,
             panic: None,
@@ -228,6 +265,13 @@ pub(crate) struct CallDesc {
     pub base: u16,
     /// The registers at `base` and above that native code holds and the callee reads.
     pub flush: Box<[(u16, Kind)]>,
+    /// The table's entry for the callee as of the last call through this site, and valid for as
+    /// long as its stamp is the context's (`NativeCtx::stamp`). Only an entry whose signature is
+    /// the one this call expects is kept here.
+    pub cache: Cell<FastSlot>,
+    /// The signature of the scalar entry this call expects (`fast_sig`), 0 when its arguments
+    /// are not all held by native code (the call is then always made through `rt_call`).
+    pub sig: u64,
 }
 
 /// What the driver does when native code returns `EXIT` or `THROW` through this exit.
@@ -241,10 +285,75 @@ pub(crate) struct ExitDesc {
     pub flush: Box<[(u16, Kind)]>,
 }
 
+/// The scalar entry of a compiled function: its parameters arrive in machine registers, and its
+/// result leaves through the context's first scratch slot (the frame is still the VM's: the
+/// caller pushes it, the callee pops it).
+#[derive(Debug)]
+pub(crate) struct FastInfo {
+    /// What the entry was compiled for (`fast_sig`).
+    pub sig: u64,
+    /// The kinds of the parameters, to compile the chunk again with the same entry.
+    pub params: Vec<Kind>,
+    /// Deopt exits of frames that were entered here; past `DEOPT_LIMIT` the entry is not used.
+    pub deopts: Cell<u32>,
+}
+
+/// The signature of a scalar entry: the number of parameters, the kind of each, the kind of the
+/// result. Callers and callees compute it separately and the table compares them on every call.
+pub(crate) fn fast_sig(params: &[Kind], ret: Kind) -> u64 {
+    let mut sig = params.len() as u64;
+    for (i, k) in params.iter().enumerate() {
+        sig |= (*k as u64) << (4 + 4 * i);
+    }
+    sig | (ret as u64) << 32
+}
+
+/// The kind a value of the type `ty` has, when the type says it is one native code holds.
+pub(crate) fn kind_of_ty(ty: &colibri_check::types::Ty) -> Option<Kind> {
+    use colibri_check::types::{IntTy, Ty};
+    match ty {
+        Ty::Int(IntTy::U64) => None,
+        Ty::Int(_) => Some(Kind::Int),
+        Ty::Float => Some(Kind::Float),
+        Ty::Bool => Some(Kind::Bool),
+        Ty::Unit => Some(Kind::Unit),
+        _ => None,
+    }
+}
+
+/// What the analysis needs to know of a function that a chunk calls.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FnSig {
+    /// The parameter count: a call reads only that many registers.
+    pub arity: u16,
+    /// The kind the type says its result has (a prediction: the call checks it).
+    pub ret: Option<Kind>,
+}
+
+/// One entry of the table of scalar entries, indexed by function number: what a call needs to
+/// push the callee's frame and enter it. `stamp` is the machine's epoch plus one when the entry
+/// is valid for the program that is loaded now, and 0 when it is empty.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FastSlot {
+    pub stamp: u64,
+    pub sig: u64,
+    pub func: usize,
+    /// The callee's chunk. Kept alive by `Machine::fns` for as long as the stamp is current.
+    pub chunk: usize,
+    /// Steps a call charges (the call's and the callee's first `Step`).
+    pub steps: i64,
+    /// The pc the callee's frame starts at.
+    pub start: u32,
+    /// The registers of the callee's window.
+    pub nregs: u32,
+}
+
 /// A compiled chunk: its machine code, and the tables that the code refers to by index or by
 /// address (each descriptor is boxed, so its address is stable).
 pub(crate) struct NativeCode {
-    pub func: extern "C" fn(*mut NativeCtx, u32) -> u32,
+    pub func: NativeFn,
+    /// The scalar entry, when the chunk has one that may be used.
+    pub fast: Option<FastInfo>,
     #[allow(clippy::vec_box)] // the boxes keep the addresses native code holds
     pub entries: Vec<Box<EntryDesc>>,
     pub exits: Vec<ExitDesc>,
@@ -329,6 +438,12 @@ pub(crate) struct NativeState {
     full: bool,
     /// Why the compiler declined the last chunk it declined (for reports and tests).
     pub last_decline: Option<String>,
+    /// The scalar entries of the functions of the loaded program, by function number, filled as
+    /// calls ask for them (`Machine::fast_fill`) and emptied when the program changes.
+    pub fast: Vec<FastSlot>,
+    /// Counts the changes to what the table says (an entry's code replaced or no longer to be
+    /// used, the program changed): every entry and every call site's copy made before is stale.
+    pub fast_gen: u32,
     pub stats: NativeStats,
     /// Compile with the test instrumentation (an instruction counter, forced exits).
     #[cfg(feature = "native-test-env")]
@@ -348,6 +463,7 @@ mod totals {
     pub static DEOPTS: AtomicU64 = AtomicU64::new(0);
     pub static DECLINED: AtomicU64 = AtomicU64::new(0);
     pub static INSNS: AtomicU64 = AtomicU64::new(0);
+    pub static FAST_CALLS: AtomicU64 = AtomicU64::new(0);
     pub static PANICKED: AtomicU64 = AtomicU64::new(0);
 
     pub fn add(s: &super::NativeStats) {
@@ -357,6 +473,7 @@ mod totals {
         DEOPTS.fetch_add(s.deopts, Relaxed);
         DECLINED.fetch_add(s.declined, Relaxed);
         INSNS.fetch_add(s.insns, Relaxed);
+        FAST_CALLS.fetch_add(s.fast_calls, Relaxed);
         PANICKED.fetch_add(s.panicked, Relaxed);
     }
 }
@@ -384,6 +501,7 @@ pub fn native_totals() -> NativeStats {
             deopts: totals::DEOPTS.load(Relaxed),
             declined: totals::DECLINED.load(Relaxed),
             insns: totals::INSNS.load(Relaxed),
+            fast_calls: totals::FAST_CALLS.load(Relaxed),
             panicked: totals::PANICKED.load(Relaxed),
         }
     }
@@ -418,6 +536,8 @@ impl NativeState {
             off: false,
             full: false,
             last_decline: None,
+            fast: Vec::new(),
+            fast_gen: 0,
             stats: NativeStats::default(),
             // Code is instrumented when a suite asks for native code through the environment.
             #[cfg(feature = "native-test-env")]
@@ -434,6 +554,13 @@ impl NativeState {
     pub(crate) fn new_generation(&mut self) {
         self.jit = None;
         self.full = false;
+        self.forget_fast();
+    }
+
+    /// Empties the table of scalar entries: what it holds belongs to code tables that are gone.
+    pub(crate) fn forget_fast(&mut self) {
+        self.fast.clear();
+        self.fast_gen = self.fast_gen.wrapping_add(1);
     }
 }
 
@@ -459,7 +586,7 @@ fn has_loop(chunk: &Chunk) -> bool {
 /// Whether an instruction is one that native code enters at (a function start or a loop head):
 /// only for the counter's sake.
 #[inline]
-fn start_pc(chunk: &Chunk) -> u32 {
+pub(crate) fn start_pc(chunk: &Chunk) -> u32 {
     u32::from(matches!(chunk.code[0].get(), Op::Step { .. }))
 }
 
@@ -583,6 +710,10 @@ impl Machine {
             match self.native_compile(fiber, &chunk, pc, code.as_deref()) {
                 Some(new) => {
                     let new = Rc::new(new);
+                    // The code the table cached is replaced by this one.
+                    if code.as_deref().is_some_and(|c| c.fast.is_some()) {
+                        self.fast_stale();
+                    }
                     *n.code.borrow_mut() = Some(Rc::clone(&new));
                     Some(new)
                 }
@@ -659,11 +790,15 @@ impl Machine {
             }
         }
         let handle = Rc::clone(self.native.jit.as_ref()?);
-        let arities: Vec<u16> = self
+        let sigs: Vec<FnSig> = self
             .fns
             .iter()
-            .map(|s| u16::try_from(s.body.param_count).unwrap_or(u16::MAX))
+            .map(|s| FnSig {
+                arity: u16::try_from(s.body.param_count).unwrap_or(u16::MAX),
+                ret: kind_of_ty(&s.body.ret),
+            })
             .collect();
+        let fast = self.fast_request(chunk, pc, &entries, previous);
         #[cfg(feature = "native-test-env")]
         let instr = lower::Instrument {
             on: self.native.instrument,
@@ -673,7 +808,7 @@ impl Machine {
         let instr = lower::Instrument::default();
         let result = colibri_core::mem::unaccounted(|| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                lower::compile(chunk, &handle, &entries, &refused, &arities, instr)
+                lower::compile(chunk, &handle, &entries, &refused, &sigs, fast.as_ref(), instr)
             }))
         });
         match result {
@@ -699,13 +834,103 @@ impl Machine {
         }
     }
 
+    /// What the scalar entry of `chunk` would be, when it is a function that may have one: a
+    /// plain function of up to `MAX_FAST_PARAMS` parameters whose parameters and result are of
+    /// kinds native code holds. The parameters' kinds are those the frame has at a function
+    /// start, or those of the entry that a recompile already carries.
+    fn fast_request(
+        &self,
+        chunk: &Rc<Chunk>,
+        pc: u32,
+        entries: &[(u32, Vec<Option<Kind>>)],
+        previous: Option<&NativeCode>,
+    ) -> Option<lower::FastRequest> {
+        let nparams = usize::from(chunk.nparams);
+        if nparams > MAX_FAST_PARAMS {
+            return None;
+        }
+        let f = self
+            .fns
+            .iter()
+            .position(|s| s.chunk.get().is_some_and(|c| Rc::ptr_eq(c, chunk)))?;
+        let body = &self.fns[f].body;
+        if body.mutates_self {
+            return None;
+        }
+        let ret = kind_of_ty(&body.ret)?;
+        let params: Vec<Kind> = match previous.and_then(|p| p.fast.as_ref()) {
+            Some(info) => info.params.clone(),
+            None if pc == start_pc(chunk) => {
+                let (_, kinds) = entries.iter().find(|(p, _)| *p == pc)?;
+                kinds.get(..nparams)?.iter().copied().collect::<Option<Vec<_>>>()?
+            }
+            None => return None,
+        };
+        Some(lower::FastRequest { params, ret })
+    }
+
+    /// The table's entry for function `f`, made from its compiled chunk when it is not there
+    /// (or is from another program). `None` when the function has no scalar entry that may be
+    /// used: not compiled, no entry, or too many deopts.
+    pub(crate) fn fast_fill(&mut self, f: usize) -> Option<FastSlot> {
+        let stamp = self.fast_stamp();
+        let slot = {
+            let chunk = self.fns.get(f)?.chunk.get()?;
+            let code = chunk.native.code.borrow();
+            let code = code.as_ref()?;
+            let info = code.fast.as_ref()?;
+            let (mut steps, mut start) = (1i64, 0u32);
+            if let Op::Step { n } = chunk.code[0].get() {
+                steps += i64::from(n);
+                start = 1;
+            }
+            if info.deopts.get() > DEOPT_LIMIT
+                || start >= chunk.verified_len
+                || chunk.hidden
+                || chunk.debug.is_some()
+            {
+                return None;
+            }
+            FastSlot {
+                stamp,
+                sig: info.sig,
+                func: code.func as usize,
+                chunk: Rc::as_ptr(chunk) as usize,
+                steps,
+                start,
+                nregs: u32::from(chunk.nregs),
+            }
+        };
+        if self.native.fast.len() < self.fns.len() {
+            self.native.fast.resize(self.fns.len(), FastSlot::default());
+        }
+        self.native.fast[f] = slot;
+        Some(slot)
+    }
+
+    /// What a table entry has to match to be current: the epoch of the loaded program and the
+    /// count of changes to the table. Never 0, which an empty entry has.
+    #[inline]
+    pub(crate) fn fast_stamp(&self) -> u64 {
+        (1 << 63) | (u64::from(self.epoch) << 32) | u64::from(self.native.fast_gen)
+    }
+
+    /// Something the table says is no longer so (the code of an entry was replaced, or may not be
+    /// entered any more): every entry, and every call site's copy of one, is made again when
+    /// next asked for.
+    pub(crate) fn fast_stale(&mut self) {
+        self.native.fast_gen = self.native.fast_gen.wrapping_add(1);
+    }
+
     /// Runs native code for the top frame from entry `entry`.
     fn run_native(&mut self, fiber: &mut VmFiber, code: &Rc<NativeCode>, entry: u32) -> Enter {
         self.native.stats.entries += 1;
         let code = Rc::clone(code);
         let mut ctx = NativeCtx::new(self, fiber);
         let status = activate(&mut ctx, &code, entry);
+        self.core.budget.left = ctx.left;
         self.native.stats.insns += ctx.insns;
+        self.native.stats.fast_calls += ctx.fast_calls;
         // A panic a helper caught is re-raised whatever the status says (a failing tag check
         // reports a plain `EXIT`).
         if let Some(p) = ctx.panic.take() {
@@ -739,12 +964,33 @@ pub(crate) fn activate(ctx: &mut NativeCtx, code: &NativeCode, entry: u32) -> u3
     // SAFETY: `ctx.fiber` points at the fiber of the `exec` that is running native code; nothing
     // else uses it while native code runs.
     let frame_idx = unsafe { (*ctx.fiber).frames.len() - 1 };
-    let status = (code.func)(std::ptr::from_mut(ctx), entry);
+    let status = (code.func)(std::ptr::from_mut(ctx), entry, 0, 0, 0);
     if status == RETURNED {
         return RETURNED;
     }
     // SAFETY: as above.
     let (machine, fiber) = unsafe { (&mut *ctx.machine, &mut *ctx.fiber) };
+    write_back(
+        ctx,
+        machine,
+        fiber,
+        code,
+        frame_idx,
+        &code.entries[entry as usize].deopts,
+    );
+    status
+}
+
+/// Writes the registers that the exit `ctx.exit_idx` of `code` names into frame `frame_idx`, sets
+/// the frame's pc, and counts a deopt on `deopts`. The frame is the one that ran `code`.
+pub(crate) fn write_back(
+    ctx: &mut NativeCtx,
+    machine: &mut Machine,
+    fiber: &mut VmFiber,
+    code: &NativeCode,
+    frame_idx: usize,
+    deopts: &Cell<u32>,
+) {
     let desc = &code.exits[ctx.exit_idx as usize];
     let base = fiber.frames[frame_idx].base as usize;
     for (i, &(reg, kind)) in desc.flush.iter().enumerate() {
@@ -755,8 +1001,7 @@ pub(crate) fn activate(ctx: &mut NativeCtx, code: &NativeCode, entry: u32) -> u3
     }
     if desc.deopt {
         machine.native.stats.deopts += 1;
-        let e = &code.entries[entry as usize].deopts;
-        e.set(e.get() + 1);
+        deopts.set(deopts.get() + 1);
     }
-    status
+    ctx.cursor = frame_idx;
 }

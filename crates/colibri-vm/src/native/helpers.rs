@@ -14,15 +14,15 @@ use colibri_core::stack_position;
 use colibri_core::value::Value;
 
 use super::{
-    CALL_EXITED, CALL_RERUN, CALL_RETURNED, CALL_THREW, CallDesc, EntryDesc, Kind, NativeCtx,
-    RETURNED, THROW, activate,
+    CALL_EXITED, CALL_RERUN, CALL_RETURNED, CALL_THREW, CallDesc, DEOPT_LIMIT, EntryDesc, Kind,
+    NativeCtx, RETURNED, THROW, activate, write_back,
 };
 use crate::bytecode::Op;
 use crate::fiber::is_scalar_value;
 use crate::machine::Machine;
 
 /// Runs `f` on the context, turning a Rust panic into `fail` with the panic parked.
-fn guarded(ctx: *mut NativeCtx, fail: u32, f: impl FnOnce(&mut NativeCtx) -> u32) -> u32 {
+fn guarded<R>(ctx: *mut NativeCtx, fail: R, f: impl FnOnce(&mut NativeCtx) -> R) -> R {
     // SAFETY: native code passes the context it was given, which lives on the stack of the
     // `exec` that entered it, and nothing else uses it meanwhile.
     let c = unsafe { &mut *ctx };
@@ -110,7 +110,11 @@ pub(crate) unsafe extern "C" fn rt_check_hooks(ctx: *mut NativeCtx) -> u32 {
             return 0;
         }
         c.hooks_pending = 0;
-        match machine.fold_hook_panics(Ok(Value::Unit)) {
+        // What the folding does may read or charge the machine's counter.
+        machine.core.budget.left = c.left;
+        let folded = machine.fold_hook_panics(Ok(Value::Unit));
+        c.left = machine.core.budget.left;
+        match folded {
             Ok(_) => 0,
             Err(ctl) => {
                 c.pending = Some(ctl);
@@ -160,14 +164,12 @@ pub(crate) unsafe extern "C" fn rt_call(ctx: *mut NativeCtx, desc: *const CallDe
         {
             return CALL_RERUN;
         }
-        // SAFETY: `c.budget` is `machine.core.budget.left`; native code stored its counter there
-        // before the call.
-        let left = unsafe { *c.budget };
+        // Native code stored its counter in the context before the call.
+        let left = c.left;
         if left - steps < 0 {
             return CALL_RERUN;
         }
-        // SAFETY: as above.
-        unsafe { *c.budget = left - steps };
+        c.left = left - steps;
         // The caller's frame stands after the call while the callee runs, as in the interpreter.
         if let Some(top) = fiber.frames.last_mut() {
             top.pc = desc.pc + 1;
@@ -184,6 +186,199 @@ pub(crate) unsafe extern "C" fn rt_call(ctx: *mut NativeCtx, desc: *const CallDe
             THROW => CALL_THREW,
             _ => CALL_EXITED,
         }
+    })
+}
+
+/// What `rt_push` returns when it failed with a panic (parked in the context): no function has
+/// this address.
+pub(crate) const PUSH_PANICKED: usize = 1;
+
+/// A call of the function `desc.f` through its scalar entry: when the table has an entry for it
+/// whose signature is the one the call expects, and the depth and the budget allow the call,
+/// charges it as `push_call` does, pushes the callee's frame (the caller's pc stands after the
+/// call) and returns the address of the entry. (The native stack was tested by the caller.) The
+/// arguments travel in registers: nothing of them is written to the frame, and a callee that
+/// leaves writes its own parameters back. Returns 0 when nothing was done (the call is then made
+/// through `rt_call` or by the interpreter), `PUSH_PANICKED` when a helper panicked.
+///
+/// This is the hot path of a call, and nothing on it can panic: the table is read with `get`,
+/// the frame stack and the register file are only used when they have room (otherwise the slow
+/// path, which grows them and is guarded, takes over), and the arithmetic cannot overflow
+/// (depths and counts are far from the limits of `usize`, and the budget is tested before it is
+/// charged). So it is not wrapped in `catch_unwind`, which would make it save every register.
+pub(crate) unsafe extern "C" fn rt_push(ctx: *mut NativeCtx, desc: *const CallDesc) -> usize {
+    // SAFETY: as in `rt_entry`.
+    let (c, desc) = unsafe { (&mut *ctx, &*desc) };
+    // SAFETY: the pointers of `c` are those of the running `exec`.
+    let (machine, fiber) = unsafe { (&mut *c.machine, &mut *c.fiber) };
+    let slot = desc.cache.get();
+    if slot.stamp != c.stamp {
+        return push_slow(ctx, desc);
+    }
+    let len = fiber.frames.len();
+    if len - fiber.hidden >= machine.max_depth {
+        return 0;
+    }
+    // Native code stored its counter in the context before the call.
+    let left = c.left;
+    if left - slot.steps < 0 {
+        return 0;
+    }
+    let full = len == fiber.frames.capacity();
+    let regs_len = fiber.regs.len();
+    let Some(top) = fiber.frames.last_mut() else {
+        return 0;
+    };
+    let new_base = top.base as usize + usize::from(desc.base);
+    // Room for the callee's window and its frame: otherwise the slow path makes it.
+    if regs_len < new_base + slot.nregs as usize || full {
+        return push_slow(ctx, desc);
+    }
+    top.pc = desc.pc + 1;
+    let ret = top.base + u32::from(desc.d);
+    c.left = left - slot.steps;
+    // SAFETY: `slot.chunk` is the address of the chunk that `machine.fns[f]` holds an `Rc` of
+    // (`fast_fill` took it from there, and the table is emptied whenever the code tables change,
+    // which is when the stamp changes): the count is raised for the `Rc` made here.
+    let callee = unsafe {
+        let ptr = slot.chunk as *const crate::bytecode::Chunk;
+        Rc::increment_strong_count(ptr);
+        Rc::from_raw(ptr)
+    };
+    fiber.frames.push(crate::fiber::Frame {
+        chunk: callee,
+        pc: slot.start,
+        base: new_base as u32,
+        ret,
+        kind: crate::fiber::FrameKind::Colibri,
+        noted: None,
+        temps_mark: fiber.temps.len() as u32,
+    });
+    c.fast_calls += 1;
+    slot.func
+}
+
+/// `rt_push` when the table has no current entry for the function, or the frame stack or the
+/// register file must grow: fills the entry and grows what is needed (which may panic, so this
+/// is guarded), then makes the call as `rt_push` does.
+#[cold]
+#[inline(never)]
+fn push_slow(ctx: *mut NativeCtx, desc: &CallDesc) -> usize {
+    guarded(ctx, PUSH_PANICKED, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, base) = unsafe { parts(c) };
+        let f = desc.f as usize;
+        let stamp = machine.fast_stamp();
+        let slot = match machine.native.fast.get(f) {
+            Some(s) if s.stamp == stamp => *s,
+            _ => match machine.fast_fill(f) {
+                Some(s) => s,
+                None => return 0,
+            },
+        };
+        if slot.sig != desc.sig {
+            return 0;
+        }
+        // The context may predate a change of the table: it only gets to use what it was
+        // stamped with.
+        if stamp == c.stamp {
+            desc.cache.set(slot);
+        }
+        if fiber.visible_depth() >= machine.max_depth {
+            return 0;
+        }
+        let left = c.left;
+        if left - slot.steps < 0 {
+            return 0;
+        }
+        c.left = left - slot.steps;
+        if let Some(top) = fiber.frames.last_mut() {
+            top.pc = desc.pc + 1;
+        }
+        // SAFETY: as in `rt_push`.
+        let callee = unsafe {
+            let ptr = slot.chunk as *const crate::bytecode::Chunk;
+            Rc::increment_strong_count(ptr);
+            Rc::from_raw(ptr)
+        };
+        Machine::push_frame(
+            fiber,
+            callee,
+            base + usize::from(desc.base),
+            base + usize::from(desc.d),
+            slot.start,
+        );
+        c.fast_calls += 1;
+        slot.func
+    })
+}
+
+/// `Return` from a frame that was entered through the scalar entry: pops it. The result is in
+/// the first scratch slot, where the caller reads it; nothing is written to the register file.
+/// Nothing on this path can panic (a frame is there, and dropping its chunk's `Rc` only counts),
+/// except the debug check of the window, so only a build with assertions guards it.
+pub(crate) unsafe extern "C" fn rt_pop_fast(ctx: *mut NativeCtx) -> u32 {
+    #[cfg(debug_assertions)]
+    {
+        guarded(ctx, THROW, |c| {
+            // SAFETY: as in `rt_entry`.
+            let (_, fiber, base) = unsafe { parts(c) };
+            if let Some(top) = fiber.frames.last() {
+                Machine::check_window(fiber, base, &top.chunk);
+            }
+            let frame = fiber.frames.pop().expect("a frame to pop");
+            debug_assert!(!frame.chunk.hidden, "a hidden chunk has no scalar entry");
+            debug_assert!(
+                fiber.temps.len() == frame.temps_mark as usize,
+                "held temporaries outlive their frame"
+            );
+            RETURNED
+        })
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        // SAFETY: as in `rt_entry`.
+        let fiber = unsafe { &mut *(*ctx).fiber };
+        // A frame that was pushed by `rt_push` is there; the frame owns nothing but its chunk.
+        let _ = fiber.frames.pop();
+        RETURNED
+    }
+}
+
+/// A callee that was entered through its scalar entry left (`EXIT` or `THROW`): writes its
+/// registers into its frame, which the exit it left through describes, and sets its pc. Called
+/// by its caller, in native code, before the caller writes its own registers out.
+pub(crate) unsafe extern "C" fn rt_settle(ctx: *mut NativeCtx) -> u32 {
+    guarded(ctx, THROW, |c| {
+        // A panic leaves every frame as it is.
+        if c.panic.is_some() {
+            return 0;
+        }
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, _) = unsafe { parts(c) };
+        let idx = if c.exit_after_call != 0 {
+            c.cursor.wrapping_sub(1)
+        } else {
+            fiber.frames.len().wrapping_sub(1)
+        };
+        let Some(code) = fiber
+            .frames
+            .get(idx)
+            .and_then(|f| f.chunk.native.code.borrow().clone())
+        else {
+            return 0;
+        };
+        let Some(info) = code.fast.as_ref() else {
+            return 0;
+        };
+        write_back(c, machine, fiber, &code, idx, &info.deopts);
+        if info.deopts.get() > DEOPT_LIMIT {
+            // No more calls through this entry: the table forgets it, and what is still
+            // running (it is unwinding) is given the new stamp.
+            machine.fast_stale();
+            c.stamp = machine.fast_stamp();
+        }
+        0
     })
 }
 

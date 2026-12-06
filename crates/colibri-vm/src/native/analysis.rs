@@ -18,7 +18,7 @@
 //! declined: the interpreter runs it. That is conservative, and rare in code a compiler emits.
 
 use crate::bytecode::{Chunk, Op, Site};
-use crate::native::{Kind, MAX_REGS};
+use crate::native::{FnSig, Kind, MAX_REGS};
 use colibri_core::value::Value;
 
 pub(crate) type Reg = u16;
@@ -293,6 +293,8 @@ pub(crate) struct Analysis<'a> {
     pub live_in: Vec<Bits>,
     /// The state before each instruction native code reaches, `None` for the others.
     pub pre: Vec<Option<State>>,
+    /// The signatures of the functions of the program, by function number.
+    pub sigs: &'a [FnSig],
 }
 
 /// Why a chunk is declined.
@@ -300,9 +302,11 @@ pub(crate) struct Analysis<'a> {
 pub(crate) struct Declined(pub &'static str);
 
 impl<'a> Analysis<'a> {
-    /// `arities[f]` is the parameter count of function `f`: a `Call` reads only that many registers
-    /// from its base (the registers above hold whatever an earlier call left there).
-    pub(crate) fn new(chunk: &'a Chunk, arities: &[u16]) -> Analysis<'a> {
+    /// `sigs[f].arity` is the parameter count of function `f`: a `Call` reads only that many
+    /// registers from its base (the registers above hold whatever an earlier call left there).
+    /// `sigs[f].ret` is the kind its result is expected to have, which the result of a call is
+    /// taken to have (the lowering checks it where the result does not arrive in a register).
+    pub(crate) fn new(chunk: &'a Chunk, sigs: &'a [FnSig]) -> Analysis<'a> {
         let ops: Vec<Op> = chunk.real_code().iter().map(std::cell::Cell::get).collect();
         let nregs = usize::from(chunk.nregs);
         let mut a = Analysis {
@@ -311,13 +315,15 @@ impl<'a> Analysis<'a> {
             pre: vec![None; ops.len()],
             ops,
             nregs,
+            sigs,
         };
-        a.liveness(arities);
+        a.liveness();
         a
     }
 
     /// Backward liveness over every instruction.
-    fn liveness(&mut self, arities: &[u16]) {
+    fn liveness(&mut self) {
+        let arities: Vec<u16> = self.sigs.iter().map(|s| s.arity).collect();
         let n = self.ops.len();
         let all = Bits::all(self.nregs);
         let mut live: Vec<Bits> = vec![Bits::new(); n + 1];
@@ -632,7 +638,7 @@ impl<'a> Analysis<'a> {
                 }
             }
             Op::Call { d, base, site } => {
-                let Some(Site::Call(_)) = self.chunk.sites.get(usize::from(site)) else {
+                let Some(Site::Call(f)) = self.chunk.sites.get(usize::from(site)) else {
                     return exit(Why::Unsupported);
                 };
                 if !ok(d) || usize::from(base) > n {
@@ -642,6 +648,13 @@ impl<'a> Analysis<'a> {
                     st.set(r as Reg, Slot::MEM);
                 }
                 st.set(d, Slot::MEM);
+                // A result of a kind native code holds is in a variable after the call, whichever
+                // way the call was made (when it came back through the register file, the lowering
+                // loads it and leaves the chunk if the tag is another). Dead, it is forgotten at
+                // the join.
+                if let Some(k) = self.sigs.get(f.0 as usize).and_then(|s| s.ret) {
+                    st.def(d, k);
+                }
                 // The state on the edge is the one after the call returned.
                 Step {
                     exit: None,
@@ -687,6 +700,18 @@ impl<'a> Analysis<'a> {
             }
         }
         (st, preload)
+    }
+
+    /// The state at the scalar entry of a function whose parameters have the kinds `params`: they
+    /// are in variables, and memory is behind them (the caller wrote nothing to the frame).
+    pub(crate) fn fast_entry_state(&self, pc: usize, params: &[Kind]) -> State {
+        let mut st = State::mem(self.nregs);
+        for (r, k) in params.iter().enumerate() {
+            if r < self.nregs && self.live_in[pc].has(r as Reg) {
+                st.set(r as Reg, Slot::var(*k, true));
+            }
+        }
+        st
     }
 
     /// The state that crosses an edge into `target`: registers dead there are forgotten.

@@ -26,7 +26,7 @@ use super::helpers::{
 };
 use super::{
     CALL_RERUN, CALL_RETURNED, CallDesc, EXIT, Enter, EntryDesc, ExitDesc, Kind, NativeCode,
-    NativeCtx, RETURNED, activate, start_pc,
+    NativeCtx, NativeFn, RETURNED, activate, start_pc,
 };
 use crate::bytecode::Chunk;
 use crate::fiber::{FrameKind, VmFiber};
@@ -55,7 +55,7 @@ fn chunk(m: &Machine, p: &Program, name: &str) -> Rc<Chunk> {
 
 /// Code whose machine function is Rust, with one entry at `pc`.
 fn code(
-    func: extern "C" fn(*mut NativeCtx, u32) -> u32,
+    func: NativeFn,
     pc: u32,
     exits: Vec<ExitDesc>,
 ) -> Rc<NativeCode> {
@@ -73,6 +73,7 @@ fn code(
             deopts: Cell::new(0),
         })],
         exits: all,
+        fast: None,
         _calls: Vec::new(),
         refused: Default::default(),
         snapshots: Vec::new(),
@@ -99,7 +100,7 @@ thread_local! {
 }
 
 /// `add`, compiled: loads its parameters at entry, adds, returns.
-extern "C" fn fake_add(ctx: *mut NativeCtx, _entry: u32) -> u32 {
+extern "C" fn fake_add(ctx: *mut NativeCtx, _entry: u32, _a: i64, _b: i64, _c: i64) -> u32 {
     let desc = EntryDesc {
         pc: 1,
         preload: Box::new([(0, Kind::Int), (1, Kind::Int)]),
@@ -117,7 +118,7 @@ extern "C" fn fake_add(ctx: *mut NativeCtx, _entry: u32) -> u32 {
 
 /// `main`, compiled: calls `add(3, 4)` through `rt_call`, loads the result from the register
 /// file (which the callee's frame push moved), and returns it.
-extern "C" fn fake_main(ctx: *mut NativeCtx, _entry: u32) -> u32 {
+extern "C" fn fake_main(ctx: *mut NativeCtx, _entry: u32, _a: i64, _b: i64, _c: i64) -> u32 {
     let (f, base, d) = PLAN.get();
     let desc = CallDesc {
         pc: 0,
@@ -125,6 +126,8 @@ extern "C" fn fake_main(ctx: *mut NativeCtx, _entry: u32) -> u32 {
         d,
         base,
         flush: Box::new([(base, Kind::Int), (base + 1, Kind::Int)]),
+        cache: Default::default(),
+        sig: 0,
     };
     // SAFETY: as in `fake_add`.
     unsafe {
@@ -171,31 +174,33 @@ fn a_refused_call_charges_nothing_and_pushes_nothing(m: &mut Machine, p: &Progra
         d: 0,
         base,
         flush: Box::new([(base, Kind::Int), (base + 1, Kind::Int)]),
+        cache: Default::default(),
+        sig: 0,
     };
     let mut ctx = NativeCtx::new(m, &mut fiber);
     ctx.put(0, 3);
     ctx.put(1, 4);
     // SAFETY: `ctx` is live and used through this pointer only while the helper runs.
     let ctx_ptr = &raw mut ctx;
-    let budget = unsafe { *(*ctx_ptr).budget };
+    let budget = unsafe { (*ctx_ptr).left };
     let depth = unsafe { (*(*ctx_ptr).machine).max_depth };
     // No native code for the callee.
     assert_eq!(unsafe { rt_call(ctx_ptr, &raw const desc) }, CALL_RERUN);
     // With code, but a budget that cannot pay the call.
     *add.native.code.borrow_mut() = Some(code(fake_add, start_pc(&add), Vec::new()));
-    unsafe { *(*ctx_ptr).budget = 0 };
+    unsafe { (*ctx_ptr).left = 0 };
     assert_eq!(unsafe { rt_call(ctx_ptr, &raw const desc) }, CALL_RERUN);
     assert_eq!(
-        unsafe { *(*ctx_ptr).budget },
+        unsafe { (*ctx_ptr).left },
         0,
         "a refused call charges nothing"
     );
     // With the budget, but a depth limit that is reached.
-    unsafe { *(*ctx_ptr).budget = budget };
+    unsafe { (*ctx_ptr).left = budget };
     unsafe { (*(*ctx_ptr).machine).max_depth = 1 };
     assert_eq!(unsafe { rt_call(ctx_ptr, &raw const desc) }, CALL_RERUN);
     assert_eq!(
-        unsafe { *(*ctx_ptr).budget },
+        unsafe { (*ctx_ptr).left },
         budget,
         "nor does a refused depth"
     );
@@ -253,22 +258,22 @@ fn the_helpers_test_tags_and_never_touch_a_boxed_value(m: &mut Machine, p: &Prog
     assert!(matches!(&fiber.regs[1], Value::Str(s) if &**s == "boxed"));
 }
 
-fn fake_return_mem_copy(ctx: *mut NativeCtx, _entry: u32) -> u32 {
+extern "C" fn fake_return_mem_copy(ctx: *mut NativeCtx, _entry: u32, _a: i64, _b: i64, _c: i64) -> u32 {
     // SAFETY: as in `fake_add`.
     unsafe { rt_return_mem(ctx, 1, 1) }
 }
 
 /// `ReturnCopy` of a boxed register hands the entry a second owner and leaves the frame's.
 fn a_return_of_a_boxed_register_copies_or_moves_it(m: &mut Machine, p: &Program) {
-    extern "C" fn copy(ctx: *mut NativeCtx, e: u32) -> u32 {
-        fake_return_mem_copy(ctx, e)
+    extern "C" fn copy(ctx: *mut NativeCtx, e: u32, a: i64, b: i64, c: i64) -> u32 {
+        fake_return_mem_copy(ctx, e, a, b, c)
     }
-    extern "C" fn take(ctx: *mut NativeCtx, _e: u32) -> u32 {
+    extern "C" fn take(ctx: *mut NativeCtx, _e: u32, _a: i64, _b: i64, _c: i64) -> u32 {
         // SAFETY: as in `fake_add`.
         unsafe { rt_return_mem(ctx, 1, 0) }
     }
     for (func, keeps) in [
-        (copy as extern "C" fn(*mut NativeCtx, u32) -> u32, true),
+        (copy as NativeFn, true),
         (take, false),
     ] {
         // `ReturnCopy` is for a parameter, which the caller owns: `add`'s frame has two.
@@ -290,7 +295,7 @@ fn a_return_of_a_boxed_register_copies_or_moves_it(m: &mut Machine, p: &Program)
 /// A helper that fails by panicking parks the panic; whoever entered native code raises it once
 /// the native frame is gone, whatever status the code returned.
 fn a_panic_in_a_helper_is_parked_and_raised_by_the_entry(m: &mut Machine, p: &Program) {
-    extern "C" fn bad(ctx: *mut NativeCtx, _entry: u32) -> u32 {
+    extern "C" fn bad(ctx: *mut NativeCtx, _entry: u32, _a: i64, _b: i64, _c: i64) -> u32 {
         // SAFETY: as in `fake_add`. The register does not exist: the helper's index panics.
         let ok = unsafe { rt_load(ctx, 1_000_000, Kind::Int as u32) };
         assert_eq!(ok, 0);
@@ -311,7 +316,7 @@ fn a_panic_in_a_helper_is_parked_and_raised_by_the_entry(m: &mut Machine, p: &Pr
 /// An exit writes the registers native code held into the frame that was running, sets its pc,
 /// and counts a deopt on the entry.
 fn an_exit_writes_back_registers_and_the_pc(m: &mut Machine, p: &Program) {
-    extern "C" fn leave(ctx: *mut NativeCtx, _entry: u32) -> u32 {
+    extern "C" fn leave(ctx: *mut NativeCtx, _entry: u32, _a: i64, _b: i64, _c: i64) -> u32 {
         // SAFETY: as in `fake_add`: the exit table of the code has an exit 1 with two registers.
         unsafe {
             (*ctx).put(0, 42);

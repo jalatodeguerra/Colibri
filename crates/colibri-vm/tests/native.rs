@@ -109,6 +109,20 @@ fn a_recursion_stays_in_native_code_from_one_entry() {
     ran_natively(stats, "fib");
 }
 
+/// Calls from compiled code to compiled code go through the scalar entry: the arguments and the
+/// result travel in registers, and only the frame is the VM's. fib(12) makes 465 calls; the first
+/// is made by the code that is not compiled yet, the other 464 by compiled code.
+#[test]
+fn a_recursion_calls_through_the_scalar_entry() {
+    let (o, stats) = compare(FIB, None, 10_000);
+    assert_eq!(o.stdout, "144\n");
+    if !stressed() {
+        assert_eq!(stats.fast_calls, 464, "{stats:?}");
+        assert_eq!(stats.entries, 1, "{stats:?}");
+    }
+    ran_natively(stats, "fib");
+}
+
 /// The budget runs out at the same instruction, with the same steps used, wherever it is cut:
 /// before a loop's back edge, inside a callee, at a call. Every budget around the total.
 #[test]
