@@ -85,6 +85,7 @@ pub(crate) const CALL_RETURNED: u32 = 0;
 pub(crate) const CALL_RERUN: u32 = 1;
 pub(crate) const CALL_EXITED: u32 = 2;
 pub(crate) const CALL_THREW: u32 = 3;
+pub(crate) const CALL_RETURNED_SCALAR: u32 = 4;
 
 /// The kinds a native register can have (the lattice of the analysis, without its top).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -263,6 +264,8 @@ pub(crate) struct CallDesc {
     pub f: u32,
     pub d: u16,
     pub base: u16,
+    /// Expected scalar return `Kind` (`0` = leave in memory / unused; `1..=4` = `Kind`).
+    pub ret_kind: u8,
     /// The registers at `base` and above that native code holds and the callee reads.
     pub flush: Box<[(u16, Kind)]>,
     /// The table's entry for the callee as of the last call through this site, and valid for as
@@ -272,6 +275,13 @@ pub(crate) struct CallDesc {
     /// The signature of the scalar entry this call expects (`fast_sig`), 0 when its arguments
     /// are not all held by native code (the call is then always made through `rt_call`).
     pub sig: u64,
+}
+
+/// Scalar registers flushed from `NativeCtx::scratch` into frame memory before a helper reads a
+/// register slice or aggregate field list.
+#[derive(Debug)]
+pub(crate) struct FlushDesc {
+    pub flush: Box<[(u16, Kind)]>,
 }
 
 /// What the driver does when native code returns `EXIT` or `THROW` through this exit.
@@ -328,6 +338,9 @@ pub(crate) struct FnSig {
     pub arity: u16,
     /// The kind the type says its result has (a prediction: the call checks it).
     pub ret: Option<Kind>,
+    /// Whether the function may write back `r0` on return (`mut self` or mutable first param),
+    /// excluding it from register-only fast calls.
+    pub mut_r0: bool,
 }
 
 /// One entry of the table of scalar entries, indexed by function number: what a call needs to
@@ -360,6 +373,9 @@ pub(crate) struct NativeCode {
     /// Kept alive: native code holds their addresses.
     #[allow(clippy::vec_box)]
     pub _calls: Vec<Box<CallDesc>>,
+    /// Kept alive: native code holds their addresses.
+    #[allow(clippy::vec_box)]
+    pub _flushes: Vec<Box<FlushDesc>>,
     /// Entries the compiler found not worth having (they leave at once): not asked for again.
     pub refused: RefCell<Vec<u32>>,
     /// The kinds each entry was compiled for, to compile again with one more entry.
@@ -413,6 +429,12 @@ pub(crate) struct ChunkNative {
     pub hot: Cell<u32>,
     pub phase: Cell<Phase>,
     pub compiles: Cell<u8>,
+    pub has_code: Cell<bool>,
+    /// Loop/entry PCs that will never run natively again (refused, hit `DEOPT_LIMIT`, or
+    /// declined after `MAX_COMPILES`), checked in O(1) without borrowing `code`.
+    pub dead_pcs: Cell<[u32; 8]>,
+    pub dead_len: Cell<u8>,
+    pub dead_extra: RefCell<Vec<u32>>,
     pub code: RefCell<Option<Rc<NativeCode>>>,
 }
 
@@ -422,7 +444,51 @@ impl Default for ChunkNative {
             hot: Cell::new(0),
             phase: Cell::new(Phase::Cold),
             compiles: Cell::new(0),
+            has_code: Cell::new(false),
+            dead_pcs: Cell::new([0; 8]),
+            dead_len: Cell::new(0),
+            dead_extra: RefCell::new(Vec::new()),
             code: RefCell::new(None),
+        }
+    }
+}
+
+impl ChunkNative {
+    #[inline(always)]
+    fn is_dead_pc(&self, pc: u32) -> bool {
+        let len = self.dead_len.get();
+        if len == 0 {
+            return false;
+        }
+        let pcs = self.dead_pcs.get();
+        let count = (len as usize).min(pcs.len());
+        if pcs[..count].contains(&pc) {
+            return true;
+        }
+        if len as usize > pcs.len() {
+            return self.dead_extra.borrow().contains(&pc);
+        }
+        false
+    }
+
+    #[cold]
+    fn mark_dead_pc(&self, pc: u32) {
+        let len = self.dead_len.get() as usize;
+        let mut pcs = self.dead_pcs.get();
+        let count = len.min(pcs.len());
+        if pcs[..count].contains(&pc) {
+            return;
+        }
+        if len < pcs.len() {
+            pcs[len] = pc;
+            self.dead_pcs.set(pcs);
+            self.dead_len.set((len + 1) as u8);
+        } else {
+            self.dead_len.set((pcs.len() + 1) as u8);
+            let mut extra = self.dead_extra.borrow_mut();
+            if !extra.contains(&pc) {
+                extra.push(pc);
+            }
         }
     }
 }
@@ -583,6 +649,31 @@ fn has_loop(chunk: &Chunk) -> bool {
     (0..ops.len()).any(|pc| analysis::landing(&ops, pc, &ops[pc]).is_some())
 }
 
+/// Whether the chunk calls itself directly (`Op::Call` targeting `chunk.fn_id`).
+fn has_self_call(chunk: &Chunk) -> bool {
+    let Some(self_id) = chunk.fn_id else {
+        return false;
+    };
+    chunk.real_code().iter().any(|cell| {
+        matches!(
+            cell.get(),
+            Op::Call { site, .. }
+                if matches!(
+                    chunk.sites.get(usize::from(site)),
+                    Some(crate::bytecode::Site::Call(f)) if *f == self_id
+                )
+        )
+    })
+}
+
+/// Whether `chunk` may write back `r0` to its caller on return (`mut self` or mutable first
+/// parameter).
+#[inline]
+pub(crate) fn mutates_r0(chunk: &Chunk) -> bool {
+    let body = &chunk.body;
+    body.param_count > 0 && (body.mutates_self || body.locals.first().is_some_and(|l| l.mutable))
+}
+
 /// Whether an instruction is one that native code enters at (a function start or a loop head):
 /// only for the counter's sake.
 #[inline]
@@ -632,24 +723,28 @@ impl Machine {
     /// loop's state.
     #[inline(always)]
     pub(crate) fn native_wants(&self, chunk: &Chunk, pc: usize, back_edge: bool) -> bool {
-        if chunk.native.phase.get() == Phase::Failed {
+        let n = &chunk.native;
+        if n.phase.get() == Phase::Failed {
             return false;
         }
         if self.native.mode == NativeMode::Off
             || self.native.off
             || self.native.full
+            || self.debug.is_some()
+            || self.rc.is_some()
+            || self.profiler.is_some()
             || (!back_edge && pc != start_pc(chunk) as usize)
         {
             return false;
         }
-        if self.native.mode == NativeMode::Auto
-            && chunk.native.hot.get() < THRESHOLD - 1
-            && chunk.native.code.borrow().is_none()
-        {
-            chunk.native.hot.set(chunk.native.hot.get() + 1);
-            return false;
+        if !n.has_code.get() {
+            if self.native.mode == NativeMode::Auto && n.hot.get() < THRESHOLD - 1 {
+                n.hot.set(n.hot.get() + 1);
+                return false;
+            }
+            return true;
         }
-        true
+        !n.is_dead_pc(pc as u32)
     }
 
     /// Offers the top frame, which stands at a function start or has just taken a loop's back
@@ -669,6 +764,7 @@ impl Machine {
             || self.native.full
             || self.debug.is_some()
             || self.rc.is_some()
+            || self.profiler.is_some()
             || (!back_edge && pc != start_pc(&chunk))
         {
             return Enter::Stay;
@@ -681,6 +777,7 @@ impl Machine {
             }
             // An entry that was refused, or that deopts too often, is not asked for again.
             if code.knows(pc) {
+                n.mark_dead_pc(pc);
                 return Enter::Stay;
             }
         }
@@ -691,6 +788,7 @@ impl Machine {
             return Enter::Stay;
         }
         if n.compiles.get() >= MAX_COMPILES {
+            n.mark_dead_pc(pc);
             return Enter::Stay;
         }
         // Compiling is not the program's work: what it allocates (the analysis, the descriptors,
@@ -715,13 +813,17 @@ impl Machine {
                         self.fast_stale();
                     }
                     *n.code.borrow_mut() = Some(Rc::clone(&new));
+                    n.has_code.set(true);
                     Some(new)
                 }
                 None => {
                     self.native.stats.declined += 1;
                     match &code {
                         // The code we have keeps what it has; this entry is not worth one.
-                        Some(c) => c.refused.borrow_mut().push(pc),
+                        Some(c) => {
+                            c.refused.borrow_mut().push(pc);
+                            n.mark_dead_pc(pc);
+                        }
                         None => n.phase.set(Phase::Failed),
                     }
                     None
@@ -733,7 +835,14 @@ impl Machine {
             .and_then(|c| c.entry_at(pc).map(|e| (c, e)))
         {
             Some((code, entry)) => self.run_native(fiber, code, entry),
-            None => Enter::Stay,
+            None => {
+                if let Some(c) = &tier_up
+                    && c.knows(pc)
+                {
+                    n.mark_dead_pc(pc);
+                }
+                Enter::Stay
+            }
         }
     }
 
@@ -748,8 +857,9 @@ impl Machine {
             && usize::from(chunk.nregs) <= MAX_REGS
             // A call from native code goes through a helper that costs more than the
             // interpreter's own call, and so does every entry from the interpreter: only a loop
-            // earns its compile when the tier decides by itself (`always` is for tests).
-            && (self.native.mode != NativeMode::Auto || has_loop(chunk))
+            // or a recursive self-call earns its compile when the tier decides by itself (`always`
+            // is for tests).
+            && (self.native.mode != NativeMode::Auto || has_loop(chunk) || has_self_call(chunk))
     }
 
     /// Compiles `chunk` with an entry at `pc` (and at its function start), plus the entries of
@@ -796,6 +906,8 @@ impl Machine {
             .map(|s| FnSig {
                 arity: u16::try_from(s.body.param_count).unwrap_or(u16::MAX),
                 ret: kind_of_ty(&s.body.ret),
+                mut_r0: s.body.param_count > 0
+                    && (s.body.mutates_self || s.body.locals.first().is_some_and(|l| l.mutable)),
             })
             .collect();
         let fast = self.fast_request(chunk, pc, &entries, previous);
@@ -854,7 +966,7 @@ impl Machine {
         previous: Option<&NativeCode>,
     ) -> Option<lower::FastRequest> {
         let nparams = usize::from(chunk.nparams);
-        if nparams > MAX_FAST_PARAMS {
+        if nparams > MAX_FAST_PARAMS || mutates_r0(chunk) {
             return None;
         }
         let f = self
@@ -862,9 +974,6 @@ impl Machine {
             .iter()
             .position(|s| s.chunk.get().is_some_and(|c| Rc::ptr_eq(c, chunk)))?;
         let body = &self.fns[f].body;
-        if body.mutates_self {
-            return None;
-        }
         let ret = kind_of_ty(&body.ret)?;
         let params: Vec<Kind> = match previous.and_then(|p| p.fast.as_ref()) {
             Some(info) => info.params.clone(),
@@ -900,6 +1009,7 @@ impl Machine {
                 || start >= chunk.verified_len
                 || chunk.hidden
                 || chunk.debug.is_some()
+                || mutates_r0(chunk)
             {
                 return None;
             }
@@ -982,14 +1092,14 @@ pub(crate) fn activate(ctx: &mut NativeCtx, code: &NativeCode, entry: u32) -> u3
     }
     // SAFETY: as above.
     let (machine, fiber) = unsafe { (&mut *ctx.machine, &mut *ctx.fiber) };
-    write_back(
-        ctx,
-        machine,
-        fiber,
-        code,
-        frame_idx,
-        &code.entries[entry as usize].deopts,
-    );
+    let deopts = &code.entries[entry as usize].deopts;
+    write_back(ctx, machine, fiber, code, frame_idx, deopts);
+    if deopts.get() > DEOPT_LIMIT {
+        fiber.frames[frame_idx]
+            .chunk
+            .native
+            .mark_dead_pc(code.entries[entry as usize].pc);
+    }
     status
 }
 
@@ -1016,4 +1126,126 @@ pub(crate) fn write_back(
         deopts.set(deopts.get() + 1);
     }
     ctx.cursor = frame_idx;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use colibri_check::hir::Block;
+    use colibri_check::types::Ty;
+    use colibri_syntax::{FileId, Span};
+
+    fn dummy_chunk() -> Chunk {
+        let span = Span::new(FileId(0), 0, 0);
+        let body = Rc::new(colibri_check::hir::Body {
+            name: "test".to_string(),
+            span,
+            param_count: 0,
+            locals: Vec::new(),
+            block: Block {
+                locals: Vec::new(),
+                stmts: Vec::new(),
+                tail: None,
+                ty: Ty::Unit,
+                span,
+            },
+            ret: Ty::Unit,
+            mutates_self: false,
+            captures: Vec::new(),
+        });
+        Chunk {
+            fn_id: None,
+            body,
+            code: Box::new([Cell::new(Op::ReturnUnit)]),
+            spans: Box::new([span]),
+            consts: Box::new([]),
+            sites: Box::new([]),
+            unwind: Box::new([]),
+            nregs: 1,
+            nparams: 0,
+            hidden: false,
+            debug: None,
+            leaf: None,
+            verified_len: 1,
+            native: Box::default(),
+        }
+    }
+
+    #[test]
+    fn native_wants_respects_dead_pcs_even_past_inline_cap() {
+        let chunk = dummy_chunk();
+        chunk.native.has_code.set(true);
+        for pc in 0..12 {
+            assert!(!chunk.native.is_dead_pc(pc));
+            chunk.native.mark_dead_pc(pc);
+            assert!(chunk.native.is_dead_pc(pc));
+        }
+        assert!(!chunk.native.is_dead_pc(99));
+    }
+
+    #[test]
+    fn native_wants_skips_when_profiler_or_dead_pc() {
+        let mut machine = Machine::new(Box::new(std::io::sink()), 64);
+        machine.set_native(NativeMode::Always);
+        let chunk = dummy_chunk();
+
+        assert!(machine.native_wants(&chunk, 0, false));
+
+        chunk.native.has_code.set(true);
+        chunk.native.mark_dead_pc(10);
+        assert!(!machine.native_wants(&chunk, 10, true));
+        assert!(machine.native_wants(&chunk, 11, true));
+
+        machine.start_profile(crate::profile::ProfileWeight::Steps);
+        assert!(!machine.native_wants(&chunk, 0, false));
+        assert!(!machine.native_wants(&chunk, 11, true));
+    }
+
+    #[test]
+    fn native_may_compile_in_auto_accepts_self_recursive_chunks() {
+        use crate::bytecode::Site;
+        use colibri_check::hir::FnId;
+
+        let mut machine = Machine::new(Box::new(std::io::sink()), 64);
+        machine.set_native(NativeMode::Auto);
+
+        // Non-looping, non-recursive chunk is declined in Auto.
+        let plain = dummy_chunk();
+        assert!(!has_self_call(&plain));
+        assert!(!machine.native_may_compile(&plain));
+
+        // Chunk calling another function is still declined in Auto.
+        let mut non_self = dummy_chunk();
+        non_self.fn_id = Some(FnId(1));
+        non_self.code = Box::new([
+            Cell::new(Op::Call {
+                d: 0,
+                base: 0,
+                site: 0,
+            }),
+            Cell::new(Op::ReturnUnit),
+        ]);
+        non_self.spans = Box::new([Span::new(FileId(0), 0, 0); 2]);
+        non_self.sites = Box::new([Site::Call(FnId(2))]);
+        non_self.verified_len = 2;
+        assert!(!has_self_call(&non_self));
+        assert!(!machine.native_may_compile(&non_self));
+
+        // Self-recursive chunk is accepted in Auto.
+        let mut self_rec = dummy_chunk();
+        self_rec.fn_id = Some(FnId(1));
+        self_rec.code = Box::new([
+            Cell::new(Op::Call {
+                d: 0,
+                base: 0,
+                site: 0,
+            }),
+            Cell::new(Op::ReturnUnit),
+        ]);
+        self_rec.spans = Box::new([Span::new(FileId(0), 0, 0); 2]);
+        self_rec.sites = Box::new([Site::Call(FnId(1))]);
+        self_rec.verified_len = 2;
+        assert!(has_self_call(&self_rec));
+        assert!(machine.native_may_compile(&self_rec));
+    }
 }

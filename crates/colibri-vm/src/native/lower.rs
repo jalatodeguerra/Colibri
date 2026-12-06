@@ -1,12 +1,13 @@
 //! Lowering: a verified chunk to a Cranelift function.
 //!
-//! The function is `extern "C" fn(ctx: *mut NativeCtx, entry: u32) -> u32`. Every register that
-//! the analysis proves a kind of has a Cranelift variable of that kind (`Int` and `Float` 64 bits,
-//! `Bool` 8); Cranelift builds the SSA form. The budget counter is one more variable.
+//! The function is `extern "C" fn(ctx: *mut NativeCtx, entry: u32, a0: i64, a1: i64, a2: i64) -> u32`.
+//! Every register that the analysis proves a kind of has a Cranelift variable of that kind (`Int`
+//! and `Float` 64 bits, `Bool` 8); Cranelift builds the SSA form. The budget counter is one more
+//! variable.
 //!
 //! Exits are emitted at the end, each in a cold block of its own: they store the registers the
 //! analysis says are dirty and live into the context's scratch area, the budget into the
-//! machine's counter, the index of the exit's descriptor into the context, and return a status.
+//! context's counter, the index of the exit's descriptor into the context, and return a status.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -23,12 +24,13 @@ use cranelift_module::{Linkage, Module};
 use super::analysis::{Analysis, Reg, Slot, State, Step, Why, landing};
 use super::helpers;
 use super::{
-    CALL_EXITED, CALL_RERUN, CALL_RETURNED, CallDesc, EXIT, EntryDesc, ExitDesc, FAST_ENTRY,
-    FastInfo, FnSig, Kind, MAX_FAST_PARAMS, MAX_REGS, NativeCode, NativeCtx, NativeFn, RETURNED,
-    THROW, fast_sig, start_pc,
+    CALL_EXITED, CALL_RERUN, CALL_RETURNED, CALL_RETURNED_SCALAR, CallDesc, EXIT, EntryDesc,
+    ExitDesc, FAST_ENTRY, FastInfo, FlushDesc, FnSig, Kind, MAX_FAST_PARAMS, MAX_REGS, NativeCode,
+    NativeCtx, NativeFn, RETURNED, THROW, fast_sig, mutates_r0, start_pc,
 };
 use crate::bytecode::{Chunk, Op, Site};
 use crate::native::jit::JitHandle;
+use colibri_check::hir::{CmpOp, Lit, Operand};
 use colibri_core::value::Value as CoValue;
 
 /// Why a chunk is not compiled.
@@ -74,6 +76,19 @@ struct Sigs {
     settle: SigRef,
     /// The machine function of a compiled chunk, for a call through its scalar entry.
     fast: SigRef,
+    list_get: SigRef,
+    list_set: SigRef,
+    list_set_mem: SigRef,
+    list_push: SigRef,
+    get_field: SigRef,
+    get_global: SigRef,
+    set_field: SigRef,
+    field_arith: SigRef,
+    map_get: SigRef,
+    map_set: SigRef,
+    for_list: SigRef,
+    str_concat: SigRef,
+    new_agg: SigRef,
 }
 
 struct Lower<'a, 'b> {
@@ -95,6 +110,8 @@ struct Lower<'a, 'b> {
     // Boxed: native code holds the descriptors' addresses, which must not move.
     #[allow(clippy::vec_box)]
     calls: Vec<Box<CallDesc>>,
+    #[allow(clippy::vec_box)]
+    flushes: Vec<Box<FlushDesc>>,
     pending: Vec<Pending>,
     /// Offsets of the fields of `NativeCtx` that native code reads and writes.
     off_budget: i32,
@@ -187,7 +204,7 @@ pub(crate) fn compile(
     ctx.func.name = UserFuncName::user(0, n);
 
     let frontend = module.target_config();
-    let (exits, calls) = {
+    let (exits, calls, flushes) = {
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
         let entry_block = b.create_block();
         b.append_block_params_for_function_params(entry_block);
@@ -211,6 +228,34 @@ pub(crate) fn compile(
             pop: imp(&mut b, &sig_of(&sig, &[I64], Some(I32))),
             settle: imp(&mut b, &sig_of(&sig, &[I64], Some(I32))),
             fast: imp(&mut b, &sig),
+            list_get: imp(&mut b, &sig_of(&sig, &[I64, I32, I64, I32, I32], Some(I32))),
+            list_set: imp(
+                &mut b,
+                &sig_of(&sig, &[I64, I32, I64, I32, I64, I32], Some(I32)),
+            ),
+            list_set_mem: imp(&mut b, &sig_of(&sig, &[I64, I32, I64, I32, I32], Some(I32))),
+            list_push: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I64], Some(I32))),
+            get_field: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I32, I32], Some(I32))),
+            get_global: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I32], Some(I32))),
+            set_field: imp(
+                &mut b,
+                &sig_of(&sig, &[I64, I32, I32, I32, I64, I32], Some(I32)),
+            ),
+            field_arith: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I32, I64], Some(I32))),
+            map_get: imp(
+                &mut b,
+                &sig_of(&sig, &[I64, I32, I32, I64, I32, I32], Some(I32)),
+            ),
+            map_set: imp(
+                &mut b,
+                &sig_of(&sig, &[I64, I32, I32, I64, I32, I64, I32], Some(I32)),
+            ),
+            for_list: imp(
+                &mut b,
+                &sig_of(&sig, &[I64, I32, I64, I32, I32, I64], Some(I32)),
+            ),
+            str_concat: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I32, I64], Some(I32))),
+            new_agg: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I64], Some(I32))),
         };
         let nregs = an.nregs;
         let mut vars = Vec::with_capacity(nregs);
@@ -236,6 +281,7 @@ pub(crate) fn compile(
                 flush: Box::new([]),
             }],
             calls: Vec::new(),
+            flushes: Vec::new(),
             pending: Vec::new(),
             off_budget: std::mem::offset_of!(NativeCtx, left) as i32,
             off_exit: std::mem::offset_of!(NativeCtx, exit_idx) as i32,
@@ -249,9 +295,9 @@ pub(crate) fn compile(
         lw.body();
         lw.emit_pending();
         lw.b.seal_all_blocks();
-        let (exits, calls) = (lw.exits, lw.calls);
+        let (exits, calls, flushes) = (lw.exits, lw.calls, lw.flushes);
         lw.b.finalize(frontend);
-        (exits, calls)
+        (exits, calls, flushes)
     };
 
     let id = module
@@ -267,8 +313,7 @@ pub(crate) fn compile(
         .map_err(|e| Declined::Other(e.to_string()))?;
     let ptr = module.get_finalized_function(id);
     // SAFETY: `ptr` is the finalized function that was just defined with the signature of
-    // `NativeFn`; it stays valid while `jit` (kept in the
-    // returned `NativeCode`) is alive.
+    // `NativeFn`; it stays valid while `jit` (kept in the returned `NativeCode`) is alive.
     let func: NativeFn = unsafe { std::mem::transmute(ptr) };
     Ok(NativeCode {
         func,
@@ -280,6 +325,7 @@ pub(crate) fn compile(
         entries: descs,
         exits,
         _calls: calls,
+        _flushes: flushes,
         refused: std::cell::RefCell::new(refused),
         snapshots,
         _jit: Some(Rc::clone(jit)),
@@ -652,7 +698,7 @@ impl<'a, 'b> Lower<'a, 'b> {
     fn body(&mut self) {
         let n = self.an.ops.len();
         // Where a block starts: every branch target, every entry, and every instruction after one
-        // that has two ways on.
+        // that has two ways on (or jumps unconditionally, even with zero offset).
         let mut leader = vec![false; n];
         for pc in 0..n {
             let Some(pre) = &self.an.pre[pc] else {
@@ -660,7 +706,10 @@ impl<'a, 'b> Lower<'a, 'b> {
             };
             let step = self.an.step(pc, pre);
             for (t, _) in &step.edges {
-                if *t != pc + 1 || step.edges.len() > 1 {
+                if *t != pc + 1
+                    || step.edges.len() > 1
+                    || matches!(self.an.ops[pc], Op::Jmp { .. } | Op::Loop { .. })
+                {
                     leader[*t] = true;
                 }
             }
@@ -742,14 +791,490 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let v = self.iconst(I8, i64::from(*x));
                     self.def_b(d, v);
                 }
+                CoValue::Str(_) => {
+                    let ctx = self.ctx;
+                    let dr = self.iconst(I32, i64::from(d));
+                    let kv = self.iconst(I32, i64::from(k));
+                    let ok = self.helper(
+                        self.sigs.load,
+                        helpers::rt_load_k_mem as *const () as usize,
+                        &[ctx, dr, kv],
+                    );
+                    let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                    self.guard(bad, pc, pre, true);
+                }
                 _ => {}
             },
             Op::Copy { d, s } | Op::Move { d, s } => {
-                if d != s
-                    && let Some(k) = pre.get(s).kind()
-                {
-                    let v = self.payload(s, k);
-                    self.def_payload(d, k, v);
+                if d != s {
+                    if let Some(k) = pre.get(s).kind() {
+                        let v = self.payload(s, k);
+                        self.def_payload(d, k, v);
+                    } else {
+                        let ctx = self.ctx;
+                        let dr = self.iconst(I32, i64::from(d));
+                        let sr = self.iconst(I32, i64::from(s));
+                        let func = if matches!(op, Op::Copy { .. }) {
+                            helpers::rt_copy_mem as *const () as usize
+                        } else {
+                            helpers::rt_move_mem as *const () as usize
+                        };
+                        let ok = self.helper(self.sigs.load, func, &[ctx, dr, sr]);
+                        let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                        self.guard(bad, pc, pre, true);
+                    }
+                }
+            }
+            Op::StoreLocal { l, s } => {
+                if l != s {
+                    let s_kind = pre
+                        .get(s)
+                        .kind()
+                        .or_else(|| step.loads.iter().find(|x| x.0 == s).map(|x| x.1));
+                    if let Some(kind) = s_kind {
+                        if pre.get(l).kind().is_none() {
+                            let ctx = self.ctx;
+                            let reg = self.iconst(I32, i64::from(l));
+                            let ok = self.helper(
+                                self.sigs.drop,
+                                helpers::rt_drop as *const () as usize,
+                                &[ctx, reg],
+                            );
+                            let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                            self.guard(bad, pc, pre, true);
+                        }
+                        let v = self.payload(s, kind);
+                        self.def_payload(l, kind, v);
+                    } else {
+                        self.store_budget();
+                        let ctx = self.ctx;
+                        let lr = self.iconst(I32, i64::from(l));
+                        let sr = self.iconst(I32, i64::from(s));
+                        let pcv = self.iconst(I32, pc as i64);
+                        let ok = self.helper(
+                            self.sigs.get_global,
+                            helpers::rt_store_local_mem as *const () as usize,
+                            &[ctx, lr, sr, pcv],
+                        );
+                        self.load_budget();
+                        let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                        self.guard(bad, pc, pre, true);
+                    }
+                }
+            }
+            Op::GetGlobal { d, g } => {
+                let expected = self.an.infer_dst_kind(pc, d);
+                let ctx = self.ctx;
+                let gv = self.iconst(I32, i64::from(g));
+                let dr = self.iconst(I32, i64::from(d));
+                let ek = self.iconst(I32, expected.map_or(0, |k| k as i64));
+                let ok = self.helper(
+                    self.sigs.get_global,
+                    helpers::rt_get_global as *const () as usize,
+                    &[ctx, gv, dr, ek],
+                );
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+                if let Some(k) = expected {
+                    let bits = self.load_scratch(0);
+                    self.def_payload(d, k, bits);
+                }
+            }
+            Op::ListLen { d, l } | Op::StrLen { d, s: l } => {
+                let ctx = self.ctx;
+                let reg = self.iconst(I32, i64::from(l));
+                let func = if matches!(op, Op::ListLen { .. }) {
+                    helpers::rt_list_len as *const () as usize
+                } else {
+                    helpers::rt_str_len as *const () as usize
+                };
+                let ok = self.helper(self.sigs.drop, func, &[ctx, reg]);
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+                let len = self.load_scratch(0);
+                self.def_i(d, len);
+            }
+            Op::ListGetAt { d, l, i } => {
+                let expected = self.an.infer_dst_kind(pc, d);
+                let idx = self.use_i(i);
+                let ctx = self.ctx;
+                let lr = self.iconst(I32, i64::from(l));
+                let dr = self.iconst(I32, i64::from(d));
+                let ek = self.iconst(I32, expected.map_or(0, |k| k as i64));
+                let ok = self.helper(
+                    self.sigs.list_get,
+                    helpers::rt_list_get_at as *const () as usize,
+                    &[ctx, lr, idx, dr, ek],
+                );
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+                if let Some(k) = expected {
+                    let bits = self.load_scratch(0);
+                    self.def_payload(d, k, bits);
+                }
+            }
+            Op::ListSetAt { l, i, v } => {
+                self.store_budget();
+                let idx = self.use_i(i);
+                let ctx = self.ctx;
+                let lr = self.iconst(I32, i64::from(l));
+                let pcv = self.iconst(I32, pc as i64);
+                let v_kind = pre
+                    .get(v)
+                    .kind()
+                    .or_else(|| step.loads.iter().find(|x| x.0 == v).map(|x| x.1));
+                let ok = if let Some(k) = v_kind {
+                    let bits = self.payload(v, k);
+                    let kv = self.iconst(I32, k as i64);
+                    self.helper(
+                        self.sigs.list_set,
+                        helpers::rt_list_set_at as *const () as usize,
+                        &[ctx, lr, idx, kv, bits, pcv],
+                    )
+                } else {
+                    let vr = self.iconst(I32, i64::from(v));
+                    self.helper(
+                        self.sigs.list_set_mem,
+                        helpers::rt_list_set_at_mem as *const () as usize,
+                        &[ctx, lr, idx, vr, pcv],
+                    )
+                };
+                self.load_budget();
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+            }
+            Op::ListPush { l, v } | Op::ListPushMove { l, v } => {
+                let ctx = self.ctx;
+                let lr = self.iconst(I32, i64::from(l));
+                let ok = if let Some(k) = pre.get(v).kind() {
+                    let bits = self.payload(v, k);
+                    let kv = self.iconst(I32, k as i64);
+                    self.helper(
+                        self.sigs.list_push,
+                        helpers::rt_list_push as *const () as usize,
+                        &[ctx, lr, kv, bits],
+                    )
+                } else {
+                    let vr = self.iconst(I32, i64::from(v));
+                    let func = if matches!(op, Op::ListPushMove { .. }) {
+                        helpers::rt_list_push_move_mem as *const () as usize
+                    } else {
+                        helpers::rt_list_push_mem as *const () as usize
+                    };
+                    self.helper(self.sigs.load, func, &[ctx, lr, vr])
+                };
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+            }
+            Op::GetField { d, s, idx } | Op::ObjGet { d, o: s, idx } => {
+                let expected = self.an.infer_dst_kind(pc, d);
+                let ctx = self.ctx;
+                let sr = self.iconst(I32, i64::from(s));
+                let fi = self.iconst(I32, i64::from(idx));
+                let dr = self.iconst(I32, i64::from(d));
+                let ek = self.iconst(I32, expected.map_or(0, |k| k as i64));
+                let func = if matches!(op, Op::GetField { .. }) {
+                    helpers::rt_get_field as *const () as usize
+                } else {
+                    helpers::rt_obj_get as *const () as usize
+                };
+                let ok = self.helper(self.sigs.get_field, func, &[ctx, sr, fi, dr, ek]);
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+                if let Some(k) = expected {
+                    let bits = self.load_scratch(0);
+                    self.def_payload(d, k, bits);
+                }
+            }
+            Op::GetPath { d, s, site } => {
+                let expected = self.an.infer_dst_kind(pc, d);
+                let ctx = self.ctx;
+                let sr = self.iconst(I32, i64::from(s));
+                let sv = self.iconst(I32, i64::from(site));
+                let dr = self.iconst(I32, i64::from(d));
+                let ek = self.iconst(I32, expected.map_or(0, |k| k as i64));
+                let ok = self.helper(
+                    self.sigs.get_field,
+                    helpers::rt_get_path as *const () as usize,
+                    &[ctx, sr, sv, dr, ek],
+                );
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+                if let Some(k) = expected {
+                    let bits = self.load_scratch(0);
+                    self.def_payload(d, k, bits);
+                }
+            }
+            Op::Unpack { d, s, i } => {
+                let expected = self.an.infer_dst_kind(pc, d);
+                let ctx = self.ctx;
+                let sr = self.iconst(I32, i64::from(s));
+                let iv = self.iconst(I32, i64::from(i));
+                let dr = self.iconst(I32, i64::from(d));
+                let ek = self.iconst(I32, expected.map_or(0, |k| k as i64));
+                let ok = self.helper(
+                    self.sigs.get_field,
+                    helpers::rt_unpack as *const () as usize,
+                    &[ctx, sr, iv, dr, ek],
+                );
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+                if let Some(k) = expected {
+                    let bits = self.load_scratch(0);
+                    self.def_payload(d, k, bits);
+                }
+            }
+            Op::UnpackMove { l, s, i } => {
+                let expected = self.an.infer_dst_kind(pc + 1, l);
+                let ctx = self.ctx;
+                let sr = self.iconst(I32, i64::from(s));
+                let iv = self.iconst(I32, i64::from(i));
+                let lr = self.iconst(I32, i64::from(l));
+                let ek = self.iconst(I32, expected.map_or(0, |k| k as i64));
+                let ok = self.helper(
+                    self.sigs.get_field,
+                    helpers::rt_unpack as *const () as usize,
+                    &[ctx, sr, iv, lr, ek],
+                );
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+                if let Some(k) = expected {
+                    let bits = self.load_scratch(0);
+                    self.def_payload(l, k, bits);
+                }
+                let next = self.block(pc + 2);
+                self.b.ins().jump(next, &[]);
+                return false;
+            }
+            Op::SetField { l, s, idx } => {
+                self.store_budget();
+                let ctx = self.ctx;
+                let lr = self.iconst(I32, i64::from(l));
+                let fi = self.iconst(I32, i64::from(idx));
+                let pcv = self.iconst(I32, pc as i64);
+                let ok = if let Some(k) = pre.get(s).kind() {
+                    let bits = self.payload(s, k);
+                    let kv = self.iconst(I32, k as i64);
+                    self.helper(
+                        self.sigs.set_field,
+                        helpers::rt_set_field as *const () as usize,
+                        &[ctx, lr, fi, kv, bits, pcv],
+                    )
+                } else {
+                    let sr = self.iconst(I32, i64::from(s));
+                    self.helper(
+                        self.sigs.get_field,
+                        helpers::rt_set_field_mem as *const () as usize,
+                        &[ctx, lr, fi, sr, pcv],
+                    )
+                };
+                self.load_budget();
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+            }
+            Op::FieldAddI { idx, l, b }
+            | Op::FieldSubI { idx, l, b }
+            | Op::FieldMulI { idx, l, b } => {
+                let op_kind = match op {
+                    Op::FieldAddI { .. } => 0,
+                    Op::FieldSubI { .. } => 1,
+                    _ => 2,
+                };
+                let rhs = self.use_i(b);
+                let ctx = self.ctx;
+                let lr = self.iconst(I32, i64::from(l));
+                let fi = self.iconst(I32, i64::from(idx));
+                let okind = self.iconst(I32, op_kind);
+                let ok = self.helper(
+                    self.sigs.field_arith,
+                    helpers::rt_field_arith_i as *const () as usize,
+                    &[ctx, lr, fi, okind, rhs],
+                );
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+            }
+            Op::FieldAddF { idx, l, b }
+            | Op::FieldSubF { idx, l, b }
+            | Op::FieldMulF { idx, l, b }
+            | Op::FieldDivF { idx, l, b } => {
+                let op_kind = match op {
+                    Op::FieldAddF { .. } => 0,
+                    Op::FieldSubF { .. } => 1,
+                    Op::FieldMulF { .. } => 2,
+                    _ => 3,
+                };
+                let f = self.use_f(b);
+                let rhs = self.b.ins().bitcast(I64, MemFlagsData::new(), f);
+                let ctx = self.ctx;
+                let lr = self.iconst(I32, i64::from(l));
+                let fi = self.iconst(I32, i64::from(idx));
+                let okind = self.iconst(I32, op_kind);
+                let ok = self.helper(
+                    self.sigs.field_arith,
+                    helpers::rt_field_arith_f as *const () as usize,
+                    &[ctx, lr, fi, okind, rhs],
+                );
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+            }
+            Op::PlaceGet { d, a, .. } => {
+                let idx = self
+                    .an
+                    .place_field_idx(pc)
+                    .expect("PlaceGet field index checked by analysis");
+                let expected = self.an.infer_dst_kind(pc + 1, d);
+                let ctx = self.ctx;
+                let ar = self.iconst(I32, i64::from(a));
+                let fi = self.iconst(I32, i64::from(idx));
+                let dr = self.iconst(I32, i64::from(d));
+                let ek = self.iconst(I32, expected.map_or(0, |k| k as i64));
+                let ok = self.helper(
+                    self.sigs.get_field,
+                    helpers::rt_place_get_field as *const () as usize,
+                    &[ctx, ar, fi, dr, ek],
+                );
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+                if let Some(k) = expected {
+                    let bits = self.load_scratch(0);
+                    self.def_payload(d, k, bits);
+                }
+                let next = self.block(pc + 2);
+                self.b.ins().jump(next, &[]);
+                return false;
+            }
+            Op::PlaceSet { a, v, .. } => {
+                let idx = self
+                    .an
+                    .place_field_idx(pc)
+                    .expect("PlaceSet field index checked by analysis");
+                self.store_budget();
+                let ctx = self.ctx;
+                let ar = self.iconst(I32, i64::from(a));
+                let fi = self.iconst(I32, i64::from(idx));
+                let pcv = self.iconst(I32, pc as i64);
+                let ok = if let Some(k) = pre.get(v).kind() {
+                    let bits = self.payload(v, k);
+                    let kv = self.iconst(I32, k as i64);
+                    self.helper(
+                        self.sigs.set_field,
+                        helpers::rt_place_set_field as *const () as usize,
+                        &[ctx, ar, fi, kv, bits, pcv],
+                    )
+                } else {
+                    let vr = self.iconst(I32, i64::from(v));
+                    self.helper(
+                        self.sigs.get_field,
+                        helpers::rt_place_set_field_mem as *const () as usize,
+                        &[ctx, ar, fi, vr, pcv],
+                    )
+                };
+                self.load_budget();
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+                let next = self.block(pc + 2);
+                self.b.ins().jump(next, &[]);
+                return false;
+            }
+            Op::MapGetAt { d, m, k } => {
+                let expected = self.an.infer_dst_kind(pc, d);
+                let ctx = self.ctx;
+                let mr = self.iconst(I32, i64::from(m));
+                let dr = self.iconst(I32, i64::from(d));
+                let ek = self.iconst(I32, expected.map_or(0, |kd| kd as i64));
+                let ok = if let Some(kk) = pre.get(k).kind() {
+                    let k_bits = self.payload(k, kk);
+                    let kkv = self.iconst(I32, kk as i64);
+                    self.helper(
+                        self.sigs.map_get,
+                        helpers::rt_map_get_at as *const () as usize,
+                        &[ctx, mr, kkv, k_bits, dr, ek],
+                    )
+                } else {
+                    let kr = self.iconst(I32, i64::from(k));
+                    self.helper(
+                        self.sigs.get_field,
+                        helpers::rt_map_get_at_mem as *const () as usize,
+                        &[ctx, mr, kr, dr, ek],
+                    )
+                };
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+                if let Some(kd) = expected {
+                    let bits = self.load_scratch(0);
+                    self.def_payload(d, kd, bits);
+                }
+            }
+            Op::MapSetAt { m, k, v } | Op::MapInsert { m, k, v } => {
+                self.store_budget();
+                let ctx = self.ctx;
+                let mr = self.iconst(I32, i64::from(m));
+                let (kkv, k_arg) = match pre.get(k).kind() {
+                    Some(kk) => (self.iconst(I32, kk as i64), self.payload(k, kk)),
+                    None => (self.iconst(I32, 0), self.iconst(I64, i64::from(k))),
+                };
+                let (vkv, v_arg) = match pre.get(v).kind() {
+                    Some(vk) => (self.iconst(I32, vk as i64), self.payload(v, vk)),
+                    None => (self.iconst(I32, 0), self.iconst(I64, i64::from(v))),
+                };
+                let pcv = self.iconst(I32, pc as i64);
+                let func = if matches!(op, Op::MapSetAt { .. }) {
+                    helpers::rt_map_set_at as *const () as usize
+                } else {
+                    helpers::rt_map_insert as *const () as usize
+                };
+                let ok = self.helper(
+                    self.sigs.map_set,
+                    func,
+                    &[ctx, mr, kkv, k_arg, vkv, v_arg, pcv],
+                );
+                self.load_budget();
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+            }
+            Op::NewMap { d } => {
+                let ctx = self.ctx;
+                let dr = self.iconst(I32, i64::from(d));
+                let ok = self.helper(
+                    self.sigs.drop,
+                    helpers::rt_new_map as *const () as usize,
+                    &[ctx, dr],
+                );
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+            }
+            Op::HoldIter { r } => {
+                let ctx = self.ctx;
+                let rr = self.iconst(I32, i64::from(r));
+                let ok = self.helper(
+                    self.sigs.drop,
+                    helpers::rt_hold_iter as *const () as usize,
+                    &[ctx, rr],
+                );
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+            }
+            Op::Unhold => {
+                let ctx = self.ctx;
+                let ok = self.helper(
+                    self.sigs.hooks,
+                    helpers::rt_unhold as *const () as usize,
+                    &[ctx],
+                );
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+            }
+            Op::DropInert { r } => {
+                if pre.get(r).kind().is_none() {
+                    let ctx = self.ctx;
+                    let rr = self.iconst(I32, i64::from(r));
+                    let ok = self.helper(
+                        self.sigs.drop,
+                        helpers::rt_drop_inert as *const () as usize,
+                        &[ctx, rr],
+                    );
+                    let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                    self.guard(bad, pc, pre, true);
                 }
             }
             Op::Drop { r } => self.drop_regs(pc, pre, r),
@@ -985,6 +1510,376 @@ impl<'a, 'b> Lower<'a, 'b> {
                 self.b.ins().jump(fall, &[]);
                 return false;
             }
+            Op::ForListNext { d, a } => {
+                let idx = self.use_i(a + 1);
+                let expected = self.an.infer_dst_kind(pc + 1, d);
+                let ctx = self.ctx;
+                let ar = self.iconst(I32, i64::from(a));
+                let dr = self.iconst(I32, i64::from(d));
+                let ek = self.iconst(I32, expected.map_or(0, |k| k as i64));
+                let budget = self.b.use_var(self.bv);
+                let st = self.helper(
+                    self.sigs.for_list,
+                    helpers::rt_for_list_next as *const () as usize,
+                    &[ctx, ar, idx, dr, ek, budget],
+                );
+                let is_item = self.b.ins().icmp_imm_s(IntCC::Equal, st, 2);
+                let item_blk = self.b.create_block();
+                let non_item = self.b.create_block();
+                self.b.ins().brif(is_item, item_blk, &[], non_item, &[]);
+
+                self.b.switch_to_block(item_blk);
+                let nb = self.b.ins().iadd_imm_s(budget, -1);
+                self.b.def_var(self.bv, nb);
+                let next_idx = self.b.ins().iadd_imm_s(idx, 1);
+                self.def_i(a + 1, next_idx);
+                if let Some(k) = expected {
+                    let bits = self.load_scratch(0);
+                    self.def_payload(d, k, bits);
+                }
+                let body_blk = self.block(pc + 2);
+                self.b.ins().jump(body_blk, &[]);
+
+                self.b.switch_to_block(non_item);
+                let is_end = self.b.ins().icmp_imm_s(IntCC::Equal, st, 1);
+                let end_blk = self.block(pc + 1);
+                let fail_blk = self.b.create_block();
+                self.b.set_cold_block(fail_blk);
+                self.b.ins().brif(is_end, end_blk, &[], fail_blk, &[]);
+
+                self.b.switch_to_block(fail_blk);
+                let is_budget = self.b.ins().icmp_imm_s(IntCC::Equal, st, 3);
+                let flush = self.flush_of(pre, pc);
+                let budget_exit = self.exit_block(pc as u32, false, flush.clone(), EXIT);
+                let deopt_exit = self.exit_block(pc as u32, true, flush, EXIT);
+                self.b
+                    .ins()
+                    .brif(is_budget, budget_exit, &[], deopt_exit, &[]);
+                return false;
+            }
+            Op::StrConcat { d, base, n } => {
+                let flush_ptr = self.prepare_flush(
+                    pre,
+                    (usize::from(base)..usize::from(base) + usize::from(n)).map(|r| r as Reg),
+                );
+                self.store_budget();
+                let ctx = self.ctx;
+                let dr = self.iconst(I32, i64::from(d));
+                let br = self.iconst(I32, i64::from(base));
+                let nv = self.iconst(I32, i64::from(n));
+                let st = self.helper(
+                    self.sigs.str_concat,
+                    helpers::rt_str_concat as *const () as usize,
+                    &[ctx, dr, br, nv, flush_ptr],
+                );
+                self.load_budget();
+                let is_ok = self.b.ins().icmp_imm_s(IntCC::Equal, st, 1);
+                let cont = self.b.create_block();
+                let fail = self.b.create_block();
+                self.b.set_cold_block(fail);
+                self.b.ins().brif(is_ok, cont, &[], fail, &[]);
+
+                self.b.switch_to_block(fail);
+                let is_budget = self.b.ins().icmp_imm_s(IntCC::Equal, st, 2);
+                let flush_exit = self.flush_of(pre, pc);
+                let budget_exit = self.exit_block(pc as u32, false, flush_exit.clone(), EXIT);
+                let deopt_exit = self.exit_block(pc as u32, true, flush_exit, EXIT);
+                self.b
+                    .ins()
+                    .brif(is_budget, budget_exit, &[], deopt_exit, &[]);
+
+                self.b.switch_to_block(cont);
+            }
+            Op::NewStruct { d, site } => {
+                let regs = match self.an.chunk.sites.get(usize::from(site)) {
+                    Some(Site::Struct(_, regs)) => regs.to_vec(),
+                    _ => unreachable!("the analysis checked the site"),
+                };
+                let flush_ptr = self.prepare_flush(pre, regs);
+                let ctx = self.ctx;
+                let dr = self.iconst(I32, i64::from(d));
+                let sv = self.iconst(I32, i64::from(site));
+                let ok = self.helper(
+                    self.sigs.new_agg,
+                    helpers::rt_new_struct as *const () as usize,
+                    &[ctx, dr, sv, flush_ptr],
+                );
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+            }
+            Op::NewObject { d, site } => {
+                let regs = match self.an.chunk.sites.get(usize::from(site)) {
+                    Some(Site::Object(_, regs)) => regs.to_vec(),
+                    _ => unreachable!("the analysis checked the site"),
+                };
+                let flush_ptr = self.prepare_flush(pre, regs);
+                let ctx = self.ctx;
+                let dr = self.iconst(I32, i64::from(d));
+                let sv = self.iconst(I32, i64::from(site));
+                let pcv = self.iconst(I32, pc as i64);
+                let ok = self.helper(
+                    self.sigs.str_concat,
+                    helpers::rt_new_object as *const () as usize,
+                    &[ctx, dr, sv, pcv, flush_ptr],
+                );
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+            }
+            Op::NewVariant { d, site } => {
+                let regs = match self.an.chunk.sites.get(usize::from(site)) {
+                    Some(Site::Variant(_, _, regs)) => regs.to_vec(),
+                    _ => unreachable!("the analysis checked the site"),
+                };
+                let flush_ptr = self.prepare_flush(pre, regs);
+                let ctx = self.ctx;
+                let dr = self.iconst(I32, i64::from(d));
+                let sv = self.iconst(I32, i64::from(site));
+                let ok = self.helper(
+                    self.sigs.new_agg,
+                    helpers::rt_new_variant as *const () as usize,
+                    &[ctx, dr, sv, flush_ptr],
+                );
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+            }
+            Op::NewTuple { d, site } | Op::NewList { d, site } => {
+                let regs = match self.an.chunk.sites.get(usize::from(site)) {
+                    Some(Site::Regs(regs)) => regs.to_vec(),
+                    _ => unreachable!("the analysis checked the site"),
+                };
+                let flush_ptr = self.prepare_flush(pre, regs);
+                let ctx = self.ctx;
+                let dr = self.iconst(I32, i64::from(d));
+                let sv = self.iconst(I32, i64::from(site));
+                let func = if matches!(op, Op::NewTuple { .. }) {
+                    helpers::rt_new_tuple as *const () as usize
+                } else {
+                    helpers::rt_new_list as *const () as usize
+                };
+                let ok = self.helper(self.sigs.new_agg, func, &[ctx, dr, sv, flush_ptr]);
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+            }
+            Op::TestVariant { r, v } => {
+                let ctx = self.ctx;
+                let rr = self.iconst(I32, i64::from(r));
+                let vv = self.iconst(I32, i64::from(v));
+                let res = self.helper(
+                    self.sigs.load,
+                    helpers::rt_test_variant as *const () as usize,
+                    &[ctx, rr, vv],
+                );
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, res, 0);
+                self.guard(bad, pc, pre, true);
+                let hit = self.b.ins().icmp_imm_s(IntCC::Equal, res, 2);
+                let (fail_blk, ok_blk) = (self.block(step.edges[0].0), self.block(step.edges[1].0));
+                self.b.ins().brif(hit, ok_blk, &[], fail_blk, &[]);
+                return false;
+            }
+            Op::TestInt { r, k } => {
+                let x = self.use_i(r);
+                let hit = self.b.ins().icmp_imm_s(IntCC::Equal, x, i64::from(k));
+                let (fail_blk, ok_blk) = (self.block(step.edges[0].0), self.block(step.edges[1].0));
+                self.b.ins().brif(hit, ok_blk, &[], fail_blk, &[]);
+                return false;
+            }
+            Op::TestLit { r, site } => {
+                enum Plan {
+                    Int(i64),
+                    Bool(bool),
+                    Unit,
+                    Mem,
+                }
+                let plan = match self.an.chunk.sites.get(usize::from(site)) {
+                    Some(Site::Lit(Lit::Int(k))) => Plan::Int(*k),
+                    Some(Site::Lit(Lit::Bool(b))) => Plan::Bool(*b),
+                    Some(Site::Lit(Lit::Unit)) => Plan::Unit,
+                    Some(Site::Lit(Lit::Str(_) | Lit::U64(_) | Lit::Char(_))) => Plan::Mem,
+                    _ => unreachable!("the analysis checked the site"),
+                };
+                let (fail_blk, ok_blk) = (self.block(step.edges[0].0), self.block(step.edges[1].0));
+                match plan {
+                    Plan::Int(k) => {
+                        let x = self.use_i(r);
+                        let hit = self.b.ins().icmp_imm_s(IntCC::Equal, x, k);
+                        self.b.ins().brif(hit, ok_blk, &[], fail_blk, &[]);
+                    }
+                    Plan::Bool(b) => {
+                        let x = self.use_b(r);
+                        let hit = self.b.ins().icmp_imm_s(IntCC::Equal, x, i64::from(b));
+                        self.b.ins().brif(hit, ok_blk, &[], fail_blk, &[]);
+                    }
+                    Plan::Unit => {
+                        self.b.ins().jump(ok_blk, &[]);
+                    }
+                    Plan::Mem => {
+                        let ctx = self.ctx;
+                        let rr = self.iconst(I32, i64::from(r));
+                        let sv = self.iconst(I32, i64::from(site));
+                        let res = self.helper(
+                            self.sigs.load,
+                            helpers::rt_test_lit as *const () as usize,
+                            &[ctx, rr, sv],
+                        );
+                        let bad = self.b.ins().icmp_imm_s(IntCC::Equal, res, 0);
+                        self.guard(bad, pc, pre, true);
+                        let hit = self.b.ins().icmp_imm_s(IntCC::Equal, res, 2);
+                        self.b.ins().brif(hit, ok_blk, &[], fail_blk, &[]);
+                    }
+                }
+                return false;
+            }
+            Op::TestRange { r, site } => {
+                enum Plan {
+                    Int(Option<i64>, Option<i64>, bool),
+                    Mem,
+                }
+                let plan = match self.an.chunk.sites.get(usize::from(site)) {
+                    Some(Site::Range { lo, hi, inclusive })
+                        if (lo.is_some() || hi.is_some())
+                            && lo.as_ref().is_none_or(|l| matches!(l, Lit::Int(_)))
+                            && hi.as_ref().is_none_or(|l| matches!(l, Lit::Int(_))) =>
+                    {
+                        let lo_v = match lo {
+                            Some(Lit::Int(x)) => Some(*x),
+                            _ => None,
+                        };
+                        let hi_v = match hi {
+                            Some(Lit::Int(x)) => Some(*x),
+                            _ => None,
+                        };
+                        Plan::Int(lo_v, hi_v, *inclusive)
+                    }
+                    Some(Site::Range { .. }) => Plan::Mem,
+                    _ => unreachable!("the analysis checked the site"),
+                };
+                let (fail_blk, ok_blk) = (self.block(step.edges[0].0), self.block(step.edges[1].0));
+                match plan {
+                    Plan::Int(lo, hi, inclusive) => {
+                        let x = self.use_i(r);
+                        let above = lo.map(|v| {
+                            self.b
+                                .ins()
+                                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, x, v)
+                        });
+                        let below = hi.map(|v| {
+                            let cc = if inclusive {
+                                IntCC::SignedLessThanOrEqual
+                            } else {
+                                IntCC::SignedLessThan
+                            };
+                            self.b.ins().icmp_imm_s(cc, x, v)
+                        });
+                        let hit = match (above, below) {
+                            (Some(a), Some(b)) => self.b.ins().band(a, b),
+                            (Some(a), None) => a,
+                            (None, Some(b)) => b,
+                            (None, None) => unreachable!("at least one range bound present"),
+                        };
+                        self.b.ins().brif(hit, ok_blk, &[], fail_blk, &[]);
+                    }
+                    Plan::Mem => {
+                        let ctx = self.ctx;
+                        let rr = self.iconst(I32, i64::from(r));
+                        let sv = self.iconst(I32, i64::from(site));
+                        let res = self.helper(
+                            self.sigs.load,
+                            helpers::rt_test_range as *const () as usize,
+                            &[ctx, rr, sv],
+                        );
+                        let bad = self.b.ins().icmp_imm_s(IntCC::Equal, res, 0);
+                        self.guard(bad, pc, pre, true);
+                        let hit = self.b.ins().icmp_imm_s(IntCC::Equal, res, 2);
+                        self.b.ins().brif(hit, ok_blk, &[], fail_blk, &[]);
+                    }
+                }
+                return false;
+            }
+            Op::Binary { d, a, b } => {
+                if self.an.binary_concat_op(pc) {
+                    self.store_budget();
+                    let ctx = self.ctx;
+                    let dr = self.iconst(I32, i64::from(d));
+                    let ar = self.iconst(I32, i64::from(a));
+                    let br = self.iconst(I32, i64::from(b));
+                    let st = self.helper(
+                        self.sigs.get_global,
+                        helpers::rt_str_concat2 as *const () as usize,
+                        &[ctx, dr, ar, br],
+                    );
+                    self.load_budget();
+                    let is_ok = self.b.ins().icmp_imm_s(IntCC::Equal, st, 1);
+                    let cont = self.b.create_block();
+                    let fail = self.b.create_block();
+                    self.b.set_cold_block(fail);
+                    self.b.ins().brif(is_ok, cont, &[], fail, &[]);
+
+                    self.b.switch_to_block(fail);
+                    let is_budget = self.b.ins().icmp_imm_s(IntCC::Equal, st, 2);
+                    let flush_exit = self.flush_of(pre, pc);
+                    let budget_exit = self.exit_block(pc as u32, false, flush_exit.clone(), EXIT);
+                    let deopt_exit = self.exit_block(pc as u32, true, flush_exit, EXIT);
+                    self.b
+                        .ins()
+                        .brif(is_budget, budget_exit, &[], deopt_exit, &[]);
+
+                    self.b.switch_to_block(cont);
+                    let next = self.block(pc + 2);
+                    self.b.ins().jump(next, &[]);
+                    return false;
+                }
+                let (cmp, operand) = self
+                    .an
+                    .binary_cmp_op(pc)
+                    .expect("Binary op checked by analysis");
+                match operand {
+                    Operand::Bool => {
+                        let (x, y) = (self.use_b(a), self.use_b(b));
+                        let cc = match cmp {
+                            CmpOp::Eq => IntCC::Equal,
+                            CmpOp::Ne => IntCC::NotEqual,
+                            CmpOp::Lt => IntCC::UnsignedLessThan,
+                            CmpOp::Le => IntCC::UnsignedLessThanOrEqual,
+                            CmpOp::Gt => IntCC::UnsignedGreaterThan,
+                            CmpOp::Ge => IntCC::UnsignedGreaterThanOrEqual,
+                        };
+                        let r = self.b.ins().icmp(cc, x, y);
+                        self.def_b(d, r);
+                    }
+                    Operand::Unit => {
+                        let v = matches!(cmp, CmpOp::Eq | CmpOp::Le | CmpOp::Ge);
+                        let r = self.iconst(I8, i64::from(v));
+                        self.def_b(d, r);
+                    }
+                    Operand::Str => {
+                        let op_code = match cmp {
+                            CmpOp::Eq => 0,
+                            CmpOp::Ne => 1,
+                            CmpOp::Lt => 2,
+                            CmpOp::Le => 3,
+                            CmpOp::Gt => 4,
+                            CmpOp::Ge => 5,
+                        };
+                        let ctx = self.ctx;
+                        let ar = self.iconst(I32, i64::from(a));
+                        let br = self.iconst(I32, i64::from(b));
+                        let cc = self.iconst(I32, op_code);
+                        let res = self.helper(
+                            self.sigs.get_global,
+                            helpers::rt_str_cmp as *const () as usize,
+                            &[ctx, ar, br, cc],
+                        );
+                        let bad = self.b.ins().icmp_imm_s(IntCC::Equal, res, 0);
+                        self.guard(bad, pc, pre, true);
+                        let bval = self.b.ins().icmp_imm_s(IntCC::Equal, res, 2);
+                        self.def_b(d, bval);
+                    }
+                    _ => unreachable!("unsupported Binary operand"),
+                }
+                let next = self.block(pc + 2);
+                self.b.ins().jump(next, &[]);
+                return false;
+            }
             Op::Call { d, base, site } => {
                 let Some(Site::Call(f)) = self.an.chunk.sites.get(usize::from(site)) else {
                     unreachable!("the analysis checked the site")
@@ -1006,6 +1901,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                     self.fast_return(pc, pre, Some(s), rk);
                     self.b.switch_to_block(regular);
                 }
+                self.flush_r0_before_return(pre);
                 self.store_budget();
                 let ctx = self.ctx;
                 let st = if let Some(k) = pre
@@ -1046,6 +1942,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                     self.fast_return(pc, pre, None, rk);
                     self.b.switch_to_block(regular);
                 }
+                self.flush_r0_before_return(pre);
                 self.store_budget();
                 let ctx = self.ctx;
                 let kind = self.iconst(I32, Kind::Unit as i64);
@@ -1061,6 +1958,26 @@ impl<'a, 'b> Lower<'a, 'b> {
             _ => unreachable!("the analysis made {op:?} an exit"),
         }
         true
+    }
+
+    /// Flushes dirty scalar `r0` to `fiber.regs[base + 0]` before returning when the chunk may
+    /// write back `r0` to its caller (`mut self` or mutable first parameter).
+    fn flush_r0_before_return(&mut self, pre: &State) {
+        if mutates_r0(self.an.chunk) && self.an.nregs > 0 {
+            let s0 = pre.get(0);
+            if let Some(k0) = s0.kind()
+                && s0.dirty()
+            {
+                let ctx = self.ctx;
+                let payload0 = self.payload(0, k0);
+                let kind0 = self.iconst(I32, k0 as i64);
+                let _ = self.helper(
+                    self.sigs.ret,
+                    helpers::rt_flush_r0 as *const () as usize,
+                    &[ctx, kind0, payload0],
+                );
+            }
+        }
     }
 
     /// Loads register `r` of kind `k` from the frame, and leaves native code at `pc` when the tag
@@ -1080,19 +1997,22 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.def_payload(r, k, v);
     }
 
-    /// A drop of register `r`: free when native code holds it, a helper when it is in memory
-    /// (which leaves native code when the value is not a scalar).
+    /// A drop of register `r`: free when native code holds it, or releases frame memory and syncs
+    /// budget/hooks when it is in memory.
     fn drop_regs(&mut self, pc: usize, pre: &State, r: Reg) {
         if pre.get(r).kind().is_some() {
             return;
         }
+        self.store_budget();
         let ctx = self.ctx;
         let reg = self.iconst(I32, i64::from(r));
+        let pcv = self.iconst(I32, pc as i64);
         let ok = self.helper(
-            self.sigs.drop,
-            helpers::rt_drop as *const () as usize,
-            &[ctx, reg],
+            self.sigs.load,
+            helpers::rt_drop_release as *const () as usize,
+            &[ctx, reg, pcv],
         );
+        self.load_budget();
         let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
         self.guard(bad, pc, pre, true);
     }
@@ -1115,6 +2035,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             helpers::rt_check_hooks as *const () as usize,
             &[ctx],
         );
+        self.load_budget();
         let failed = self.b.ins().icmp_imm_s(IntCC::NotEqual, st, 0);
         // The instruction finished and failed: the frame goes on past it.
         let post = step.edges.first().map_or(pre, |e| &e.1);
@@ -1129,6 +2050,34 @@ impl<'a, 'b> Lower<'a, 'b> {
         let throw = self.exit_block((pc + 1) as u32, false, flush, THROW);
         self.b.ins().brif(failed, throw, &[], cont, &[]);
         self.b.switch_to_block(cont);
+    }
+
+    /// Stores dirty scalar registers from `regs` into `NativeCtx::scratch` and returns a pointer
+    /// to a boxed [`FlushDesc`] (or `0` when no register needed flushing).
+    fn prepare_flush(&mut self, pre: &State, regs: impl IntoIterator<Item = Reg>) -> Value {
+        let mut flush = Vec::new();
+        for r in regs {
+            let s = pre.get(r);
+            if let Some(k) = s.kind()
+                && s.dirty()
+                && !flush.iter().any(|&(x, _)| x == r)
+            {
+                flush.push((r, k));
+            }
+        }
+        if flush.is_empty() {
+            return self.iconst(I64, 0);
+        }
+        for (i, &(r, k)) in flush.iter().enumerate() {
+            let v = self.payload(r, k);
+            self.store_scratch(i, v);
+        }
+        let desc = Box::new(FlushDesc {
+            flush: flush.into_boxed_slice(),
+        });
+        let ptr = std::ptr::from_ref::<FlushDesc>(&*desc) as usize as i64;
+        self.flushes.push(desc);
+        self.iconst(I64, ptr)
     }
 
     /// `Return` in a function entered through its scalar entry: the result (`s`, or `()` when
@@ -1178,21 +2127,28 @@ impl<'a, 'b> Lower<'a, 'b> {
         // The kind the result is expected to have (the analysis defined `d` with it), and whether
         // anything reads it.
         let kret = fsig.and_then(|s| s.ret);
+        let mut_r0 = fsig.is_some_and(|s| s.mut_r0);
         let arity = fsig.map_or(0, |s| usize::from(s.arity));
-        let result_live = self.an.live_in.get(pc + 1).is_some_and(|l| l.has(d));
-        // A call through the scalar entry needs every argument in a variable.
-        let fast = kret.and_then(|rk| {
-            if arity > MAX_FAST_PARAMS || usize::from(base) + arity > self.an.nregs {
-                return None;
-            }
-            let mut args = Vec::new();
-            for i in 0..arity {
-                let r = base + i as Reg;
-                args.push((r, pre.get(r).kind()?));
-            }
-            let kinds: Vec<Kind> = args.iter().map(|a| a.1).collect();
-            Some((fast_sig(&kinds, rk), args))
-        });
+        let ret_kind = self.an.call_ret_kind(pc, d, f);
+        // A call through the scalar entry needs every argument in a variable, and must not
+        // write back `r0` on return (`mut self` / mutable first parameter callers read
+        // `fiber.regs[callee_base + 0]`).
+        let fast = if mut_r0 {
+            None
+        } else {
+            kret.and_then(|rk| {
+                if arity > MAX_FAST_PARAMS || usize::from(base) + arity > self.an.nregs {
+                    return None;
+                }
+                let mut args = Vec::new();
+                for i in 0..arity {
+                    let r = base + i as Reg;
+                    args.push((r, pre.get(r).kind()?));
+                }
+                let kinds: Vec<Kind> = args.iter().map(|a| a.1).collect();
+                Some((fast_sig(&kinds, rk), args))
+            })
+        };
         // What the callee reads: the dirty registers from `base` up.
         let mut flush = Vec::new();
         for r in usize::from(base)..self.an.nregs {
@@ -1216,6 +2172,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             f,
             d,
             base,
+            ret_kind: ret_kind.map_or(0, |k| k as u8),
             flush: flush.clone().into_boxed_slice(),
             cache: std::cell::Cell::new(super::FastSlot::default()),
             sig: fast.as_ref().map_or(0, |f| f.0),
@@ -1294,7 +2251,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             self.b.ins().brif(ok, returned, &[], left, &[]);
 
             self.b.switch_to_block(returned);
-            if result_live {
+            if ret_kind.is_some() {
                 let v = self.load_scratch(0);
                 self.def_payload(d, rk, v);
             }
@@ -1336,10 +2293,15 @@ impl<'a, 'b> Lower<'a, 'b> {
         // The callee charged the budget (and so did what it called).
         self.load_budget();
         let cont = self.b.create_block();
+        let ok_code = if ret_kind.is_some() {
+            CALL_RETURNED_SCALAR
+        } else {
+            CALL_RETURNED
+        };
         let is_ret = self
             .b
             .ins()
-            .icmp_imm_s(IntCC::Equal, st, i64::from(CALL_RETURNED));
+            .icmp_imm_s(IntCC::Equal, st, i64::from(ok_code));
         let other = self.b.create_block();
         self.b.set_cold_block(other);
         self.b.ins().brif(is_ret, cont, &[], other, &[]);
@@ -1355,28 +2317,35 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.set_cold_block(more);
         self.b.ins().brif(is_rerun, rerun, &[], more, &[]);
         self.b.switch_to_block(more);
+        if ret_kind.is_some() {
+            // The callee returned cleanly, but the return value's tag did not match `ret_kind`:
+            // deopt at `pc + 1`, leaving `fiber.regs[caller_base + d]` untouched.
+            let is_mismatch = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, st, i64::from(CALL_RETURNED));
+            let after_mismatch: Vec<(Reg, Kind)> = after
+                .iter()
+                .copied()
+                .filter(|&(r, _)| r != d && self.an.live_in.get(pc + 1).is_some_and(|l| l.has(r)))
+                .collect();
+            let mismatch = self.exit_block((pc + 1) as u32, true, after_mismatch, EXIT);
+            let uncaught = self.b.create_block();
+            self.b.set_cold_block(uncaught);
+            self.b.ins().brif(is_mismatch, mismatch, &[], uncaught, &[]);
+            self.b.switch_to_block(uncaught);
+        }
         let is_exit = self
             .b
             .ins()
             .icmp_imm_s(IntCC::Equal, st, i64::from(CALL_EXITED));
         self.b.ins().brif(is_exit, exited, &[], threw, &[]);
 
-        // Made: the result is in the register file. A result of the kind the analysis gave `d`
-        // is loaded; when it is another, the call is done and the frame goes on after it.
+        // Made: the scalar result is already in `scratch[0]` when `ret_kind` is `Some`.
         self.b.switch_to_block(cont);
-        if result_live && let Some(rk) = kret {
-            let reg = self.iconst(I32, i64::from(d));
-            let kind = self.iconst(I32, rk as i64);
-            let ok = self.helper(
-                self.sigs.load,
-                helpers::rt_load as *const () as usize,
-                &[ctx, reg, kind],
-            );
-            let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
-            let leave = self.exit_block((pc + 1) as u32, true, after, EXIT);
-            let fine = self.b.create_block();
-            self.b.ins().brif(bad, leave, &[], fine, &[]);
-            self.b.switch_to_block(fine);
+        if let Some(rk) = ret_kind
+            && rk != Kind::Unit
+        {
             let v = self.load_scratch(0);
             self.def_payload(d, rk, v);
         }
