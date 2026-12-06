@@ -129,8 +129,13 @@ fn a_recursion_calls_through_the_scalar_entry() {
 fn the_budget_runs_out_at_the_same_place_natively() {
     for src in [LOOP, FIB] {
         let (base, _) = compare(src, None, 10_000);
+        let mut direct = 0;
         for budget in 0..=base.steps + 2 {
-            compare(src, Some(budget), 10_000);
+            direct += compare(src, Some(budget), 10_000).1.fast_calls;
+        }
+        // Some of the cuts fall in a callee that compiled code entered directly (FIB), none in LOOP.
+        if src == FIB && !stressed() {
+            assert!(direct > 0, "no budget cut met a direct call");
         }
     }
 }
@@ -144,8 +149,114 @@ fn the_depth_limit_holds_for_native_callees() {
 }
 fn main() { print(down(200)) }
 ";
+    let mut direct = 0;
     for depth in [3, 10, 50, 199, 200, 205, 10_000] {
-        compare(src, None, depth);
+        direct += compare(src, None, depth).1.fast_calls;
+    }
+    // The register file and the frame stack grow as calls go deeper, and a call that has to grow
+    // them is made by the slow path, which has a depth check of its own. A first run that went
+    // deeper in frames with wider windows leaves the room, so that the limit is met by the direct
+    // path (a check there that lets one frame too many through is seen only now).
+    let warm = "fn fat(n: int) -> int {
+    if n == 0 { return 0 }
+    let a = n + 1
+    let b = a * 2
+    let c = b + a
+    let d = c - b
+    let e = d + c
+    return fat(n - 1) + e - e
+}
+fn down(n: int) -> int {
+    if n == 0 { return 0 }
+    return 1 + down(n - 1)
+}
+fn main() { print(fat(40)); print(down(200)) }
+";
+    for depth in [45, 50, 60, 100, 150] {
+        direct += compare(warm, None, depth).1.fast_calls;
+    }
+    if !stressed() {
+        assert!(direct > 0, "no depth limit was met by a direct call");
+    }
+}
+
+/// Exits and panics two and three compiled frames deep, in callees that were entered directly, with
+/// live locals that the normal path overwrites after the call and `defer`s that read them: every
+/// frame is written back (the callee's before its caller's), at the pc of the instruction that left.
+#[test]
+fn an_exit_or_panic_in_a_directly_entered_callee_unwinds_every_compiled_frame() {
+    // `leaf` panics (a division) or does something native code does not do (a string, an exit
+    // that gives the frame back and lets the interpreter finish it) when told to.
+    let src = "fn leaf(x: int, mode: int) -> int {
+    let mut k = x + 1
+    defer print(\"leaf k={k}\")
+    if mode == 1 { return 10 / (x - x) }
+    if mode == 2 { print(\"s{k}\") }
+    k = k + 5
+    return k
+}
+fn mid(x: int, mode: int) -> int {
+    let mut j = x * 2
+    defer print(\"mid j={j}\")
+    let r = leaf(x, mode)
+    j = j + 100
+    return r + j
+}
+fn top(x: int, mode: int) -> int {
+    let mut i = x * 3
+    defer print(\"top i={i}\")
+    let r = mid(x, mode)
+    i = i + 1000
+    return r + i
+}
+fn main() {
+    let mut t = 0
+    for n in 0..20 { t += top(n, 0) }
+    print(t)
+    print(top(3, 2))
+    print(top(4, 1))
+}
+";
+    let (o, stats) = compare(src, None, 10_000);
+    assert!(o.panic.is_some(), "the last call panics");
+    if !stressed() {
+        // main -> top is made by code that is native but main's loop: top, mid and leaf are all
+        // entered from compiled code.
+        assert!(stats.fast_calls >= 40, "{stats:?}");
+        assert!(stats.exits > 0, "{stats:?}");
+    }
+    // Two and three frames deep at every budget around the exit as well.
+    let (base, _) = compare(src, None, 10_000);
+    for budget in (0..=base.steps + 2).step_by(3) {
+        compare(src, Some(budget), 10_000);
+    }
+}
+
+/// A callee that leaves native code on every call (an instruction native code does not do) is
+/// entered directly until its record of exits passes the limit; after that the table refuses it and
+/// calls to it take the ordinary path. The results never change, and the count is exact.
+#[test]
+fn a_callee_that_keeps_exiting_is_blacklisted_for_direct_calls() {
+    let src = "fn leaf(x: int) -> int {
+    let mut a = x
+    for i in 0..3 { a += i }
+    let s = \"{a}\"
+    return a + s.len()
+}
+fn main() {
+    let mut t = 0
+    for n in 0..300 { t += leaf(n) }
+    print(t)
+}
+";
+    let (o, stats) = compare(src, None, 10_000);
+    assert!(o.panic.is_none(), "{:?}", o.panic);
+    if !stressed() {
+        // Without the table's refusal all 299 calls after the first would be direct.
+        assert!(
+            stats.fast_calls > 0 && stats.fast_calls <= 150,
+            "a callee that always exits kept being entered directly: {stats:?}"
+        );
     }
 }
 

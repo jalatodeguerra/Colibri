@@ -24,8 +24,8 @@ use super::analysis::{Analysis, Reg, Slot, State, Step, Why, landing};
 use super::helpers;
 use super::{
     CALL_EXITED, CALL_RERUN, CALL_RETURNED, CallDesc, EXIT, EntryDesc, ExitDesc, FAST_ENTRY,
-    FastInfo, FnSig, Kind, MAX_FAST_PARAMS, MAX_REGS, NativeCode, NativeFn, NativeCtx, RETURNED, THROW,
-    fast_sig, start_pc,
+    FastInfo, FnSig, Kind, MAX_FAST_PARAMS, MAX_REGS, NativeCode, NativeCtx, NativeFn, RETURNED,
+    THROW, fast_sig, start_pc,
 };
 use crate::bytecode::{Chunk, Op, Site};
 use crate::native::jit::JitHandle;
@@ -592,12 +592,7 @@ impl<'a, 'b> Lower<'a, 'b> {
 
     // ---- the function ----
 
-    fn prologue(
-        &mut self,
-        entry: Value,
-        descs: &[Box<EntryDesc>],
-        fast: Option<(usize, &[Kind])>,
-    ) {
+    fn prologue(&mut self, entry: Value, descs: &[Box<EntryDesc>], fast: Option<(usize, &[Kind])>) {
         // The budget counter lives in a variable from here to the exit.
         self.load_budget();
         // The scalar entry: the parameters arrive in registers (as payloads), nothing is loaded
@@ -1002,10 +997,10 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let fast_blk = self.b.create_block();
                     let regular = self.b.create_block();
                     let entry = self.entryv;
-                    let is_fast = self
-                        .b
-                        .ins()
-                        .icmp_imm_s(IntCC::Equal, entry, i64::from(FAST_ENTRY));
+                    let is_fast =
+                        self.b
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, entry, i64::from(FAST_ENTRY));
                     self.b.ins().brif(is_fast, fast_blk, &[], regular, &[]);
                     self.b.switch_to_block(fast_blk);
                     self.fast_return(pc, pre, Some(s), rk);
@@ -1042,10 +1037,10 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let fast_blk = self.b.create_block();
                     let regular = self.b.create_block();
                     let entry = self.entryv;
-                    let is_fast = self
-                        .b
-                        .ins()
-                        .icmp_imm_s(IntCC::Equal, entry, i64::from(FAST_ENTRY));
+                    let is_fast =
+                        self.b
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, entry, i64::from(FAST_ENTRY));
                     self.b.ins().brif(is_fast, fast_blk, &[], regular, &[]);
                     self.b.switch_to_block(fast_blk);
                     self.fast_return(pc, pre, None, rk);
@@ -1184,11 +1179,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         // anything reads it.
         let kret = fsig.and_then(|s| s.ret);
         let arity = fsig.map_or(0, |s| usize::from(s.arity));
-        let result_live = self
-            .an
-            .live_in
-            .get(pc + 1)
-            .is_some_and(|l| l.has(d));
+        let result_live = self.an.live_in.get(pc + 1).is_some_and(|l| l.has(d));
         // A call through the scalar entry needs every argument in a variable.
         let fast = kret.and_then(|rk| {
             if arity > MAX_FAST_PARAMS || usize::from(base) + arity > self.an.nregs {

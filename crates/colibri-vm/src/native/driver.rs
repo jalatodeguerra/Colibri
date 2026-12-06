@@ -22,11 +22,12 @@ use colibri_check::hir::{FnId, Program};
 use colibri_core::value::Value;
 
 use super::helpers::{
-    rt_call, rt_check_hooks, rt_drop, rt_entry, rt_load, rt_return, rt_return_mem,
+    rt_call, rt_check_hooks, rt_drop, rt_entry, rt_load, rt_pop_fast, rt_push, rt_return,
+    rt_return_mem, rt_settle,
 };
 use super::{
-    CALL_RERUN, CALL_RETURNED, CallDesc, EXIT, Enter, EntryDesc, ExitDesc, Kind, NativeCode,
-    NativeCtx, NativeFn, RETURNED, activate, start_pc,
+    CALL_RERUN, CALL_RETURNED, CallDesc, EXIT, Enter, EntryDesc, ExitDesc, FAST_ENTRY, FastInfo,
+    Kind, NativeCode, NativeCtx, NativeFn, RETURNED, activate, fast_sig, start_pc,
 };
 use crate::bytecode::Chunk;
 use crate::fiber::{FrameKind, VmFiber};
@@ -54,11 +55,7 @@ fn chunk(m: &Machine, p: &Program, name: &str) -> Rc<Chunk> {
 }
 
 /// Code whose machine function is Rust, with one entry at `pc`.
-fn code(
-    func: NativeFn,
-    pc: u32,
-    exits: Vec<ExitDesc>,
-) -> Rc<NativeCode> {
+fn code(func: NativeFn, pc: u32, exits: Vec<ExitDesc>) -> Rc<NativeCode> {
     let mut all = vec![ExitDesc {
         pc: u32::MAX,
         deopt: false,
@@ -258,7 +255,13 @@ fn the_helpers_test_tags_and_never_touch_a_boxed_value(m: &mut Machine, p: &Prog
     assert!(matches!(&fiber.regs[1], Value::Str(s) if &**s == "boxed"));
 }
 
-extern "C" fn fake_return_mem_copy(ctx: *mut NativeCtx, _entry: u32, _a: i64, _b: i64, _c: i64) -> u32 {
+extern "C" fn fake_return_mem_copy(
+    ctx: *mut NativeCtx,
+    _entry: u32,
+    _a: i64,
+    _b: i64,
+    _c: i64,
+) -> u32 {
     // SAFETY: as in `fake_add`.
     unsafe { rt_return_mem(ctx, 1, 1) }
 }
@@ -272,10 +275,7 @@ fn a_return_of_a_boxed_register_copies_or_moves_it(m: &mut Machine, p: &Program)
         // SAFETY: as in `fake_add`.
         unsafe { rt_return_mem(ctx, 1, 0) }
     }
-    for (func, keeps) in [
-        (copy as NativeFn, true),
-        (take, false),
-    ] {
+    for (func, keeps) in [(copy as NativeFn, true), (take, false)] {
         // `ReturnCopy` is for a parameter, which the caller owns: `add`'s frame has two.
         let add = chunk(m, p, "add");
         let mut fiber = fiber_for(m, &add);
@@ -350,6 +350,171 @@ fn an_exit_writes_back_registers_and_the_pc(m: &mut Machine, p: &Program) {
     );
 }
 
+/// `code` with a scalar entry for two integers and an integer result.
+fn fast_code(func: NativeFn, pc: u32, exits: Vec<ExitDesc>) -> Rc<NativeCode> {
+    let c = code(func, pc, exits);
+    let mut c = Rc::try_unwrap(c).unwrap_or_else(|_| unreachable!("a new Rc"));
+    c.fast = Some(FastInfo {
+        sig: fast_sig(&[Kind::Int, Kind::Int], Kind::Int),
+        params: vec![Kind::Int, Kind::Int],
+        deopts: Cell::new(0),
+    });
+    Rc::new(c)
+}
+
+/// The call of `add` that compiled code makes through the table: the call site, with the
+/// signature it expects.
+fn fast_desc(f: FnId, base: u16, d: u16) -> CallDesc {
+    CallDesc {
+        pc: 0,
+        f: f.0,
+        d,
+        base,
+        flush: Box::new([(base, Kind::Int), (base + 1, Kind::Int)]),
+        cache: Default::default(),
+        sig: fast_sig(&[Kind::Int, Kind::Int], Kind::Int),
+    }
+}
+
+/// Makes the call a compiled caller makes: `rt_push` gives the callee's machine function, which
+/// is called with the arguments in registers.
+///
+/// # Safety
+/// `ctx` is live and used through this pointer only.
+unsafe fn call_fast(ctx: *mut NativeCtx, desc: &CallDesc, a: i64, b: i64) -> u32 {
+    // SAFETY: `ctx` is live (the caller's contract).
+    let fp = unsafe { rt_push(ctx, desc) };
+    assert!(fp > 1, "the call was refused: {fp}");
+    // SAFETY: `fp` is the address of an `extern "C"` function of the `NativeFn` type, which
+    // `fast_fill` took from the callee's code.
+    let f: NativeFn = unsafe { std::mem::transmute(std::ptr::with_exposed_provenance::<()>(fp)) };
+    f(ctx, FAST_ENTRY, a, b, 0)
+}
+
+extern "C" fn fake_add_fast(ctx: *mut NativeCtx, entry: u32, a: i64, b: i64, _c: i64) -> u32 {
+    assert_eq!(entry, FAST_ENTRY);
+    // SAFETY: as in `fake_add`.
+    unsafe {
+        (*ctx).put(0, a.wrapping_add(b));
+        rt_pop_fast(ctx)
+    }
+}
+
+extern "C" fn fake_main_fast(ctx: *mut NativeCtx, _entry: u32, _a: i64, _b: i64, _c: i64) -> u32 {
+    let (f, base, d) = PLAN.get();
+    let desc = fast_desc(FnId(f), base, d);
+    // SAFETY: as in `fake_add`.
+    unsafe {
+        assert_eq!(call_fast(ctx, &desc, 3, 4), RETURNED);
+        // A second call through the same site is made from the copy the site kept.
+        assert_eq!(call_fast(ctx, &desc, 30, 40), RETURNED);
+        assert_eq!((*ctx).get(0), 70);
+        assert_eq!((*ctx).fast_calls, 2);
+        rt_return(ctx, Kind::Int as u32, 70)
+    }
+}
+
+/// A call through the table pushes the callee's frame, the callee pops it and leaves the result in
+/// the first scratch slot; the register file may move in between (the first push grows it).
+fn a_call_through_the_table_pushes_and_pops_the_callee_frame(m: &mut Machine, p: &Program) {
+    let (main, add) = (chunk(m, p, "main"), chunk(m, p, "add"));
+    *add.native.code.borrow_mut() = Some(fast_code(fake_add_fast, start_pc(&add), Vec::new()));
+    let callee = p.fn_by_name("add").unwrap();
+    PLAN.set((callee.0, main.nregs - 2, 0));
+    let mut fiber = fiber_for(m, &main);
+    let c = code(fake_main_fast, 0, Vec::new());
+    match m.run_native(&mut fiber, &c, 0) {
+        Enter::Done(Value::Int(70)) => {}
+        other => panic!("not the result: {:?}", matches!(other, Enter::Done(_))),
+    }
+    assert!(fiber.frames.is_empty());
+    assert_eq!(m.native.stats.fast_calls, 2);
+    m.native.stats.fast_calls = 0;
+    *add.native.code.borrow_mut() = None;
+    m.native.forget_fast();
+}
+
+thread_local! {
+    /// How many frames deep `fake_add_nested` is.
+    static NESTING: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The second `add` of a chain: calls a third through the table, which exits; settles it; then
+/// exits itself, after its call.
+extern "C" fn fake_add_nested(ctx: *mut NativeCtx, entry: u32, _a: i64, _b: i64, _c: i64) -> u32 {
+    assert_eq!(entry, FAST_ENTRY);
+    // SAFETY: as in `fake_add`.
+    unsafe {
+        if NESTING.get() != 0 {
+            // The leaf: leaves through exit 1.
+            (*ctx).put(0, 42);
+            (*ctx).exit_idx = 1;
+            (*ctx).exit_after_call = 0;
+            return EXIT;
+        }
+        NESTING.set(1);
+        let callee = FnId(PLAN.get().0);
+        let desc = fast_desc(callee, 1, 0);
+        let st = call_fast(ctx, &desc, 1, 2);
+        assert_eq!(st, EXIT);
+        rt_settle(ctx);
+        (*ctx).put(0, 55);
+        (*ctx).exit_idx = 2;
+        (*ctx).exit_after_call = 1;
+        EXIT
+    }
+}
+
+extern "C" fn fake_main_nested(ctx: *mut NativeCtx, _entry: u32, _a: i64, _b: i64, _c: i64) -> u32 {
+    let (f, base, d) = PLAN.get();
+    let desc = fast_desc(FnId(f), base, d);
+    // SAFETY: as in `fake_add`.
+    unsafe {
+        let st = call_fast(ctx, &desc, 1, 2);
+        assert_eq!(st, EXIT);
+        rt_settle(ctx);
+        (*ctx).put(0, 7);
+        (*ctx).exit_idx = 1;
+        (*ctx).exit_after_call = 1;
+        EXIT
+    }
+}
+
+/// Three compiled frames, the innermost two entered through the table: the innermost leaves, its
+/// caller settles it into its frame, leaves in turn, and its caller settles that one (which is the
+/// frame before the one that is on top) before the entry settles its own. Every frame has its
+/// registers and its pc, and each deopt is counted on the entry that was left.
+fn a_chain_of_exits_settles_every_frame_from_the_inside_out(m: &mut Machine, p: &Program) {
+    let (main, add) = (chunk(m, p, "main"), chunk(m, p, "add"));
+    let exit = |pc: u32| ExitDesc {
+        pc,
+        deopt: true,
+        flush: Box::new([(0, Kind::Int)]),
+    };
+    let add_code = fast_code(fake_add_nested, start_pc(&add), vec![exit(1), exit(1)]);
+    *add.native.code.borrow_mut() = Some(Rc::clone(&add_code));
+    let callee = p.fn_by_name("add").unwrap();
+    PLAN.set((callee.0, main.nregs - 2, 0));
+    NESTING.set(0);
+    let mut fiber = fiber_for(m, &main);
+    let c = code(fake_main_nested, 0, vec![exit(0)]);
+    assert!(matches!(m.run_native(&mut fiber, &c, 0), Enter::Resume));
+    // `add`'s second frame is its first's callee: the leaf is the one that ran first.
+    assert_eq!(fiber.frames.len(), 3);
+    let base = |i: usize| fiber.frames[i].base as usize;
+    assert!(matches!(fiber.regs[base(0)], Value::Int(7)));
+    assert!(matches!(fiber.regs[base(1)], Value::Int(55)));
+    assert!(matches!(fiber.regs[base(2)], Value::Int(42)));
+    assert_eq!((fiber.frames[1].pc, fiber.frames[2].pc), (1, 1));
+    assert_eq!(fiber.frames[0].pc, 0);
+    let info = add_code.fast.as_ref().unwrap();
+    assert_eq!(info.deopts.get(), 2);
+    assert_eq!(c.entries[0].deopts.get(), 1);
+    drop(fiber);
+    *add.native.code.borrow_mut() = None;
+    m.native.forget_fast();
+}
+
 /// Every scenario, over one machine.
 #[test]
 fn the_helpers_drive_clean() {
@@ -360,4 +525,6 @@ fn the_helpers_drive_clean() {
     a_return_of_a_boxed_register_copies_or_moves_it(&mut m, &p);
     a_panic_in_a_helper_is_parked_and_raised_by_the_entry(&mut m, &p);
     an_exit_writes_back_registers_and_the_pc(&mut m, &p);
+    a_call_through_the_table_pushes_and_pops_the_callee_frame(&mut m, &p);
+    a_chain_of_exits_settles_every_frame_from_the_inside_out(&mut m, &p);
 }

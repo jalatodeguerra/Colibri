@@ -684,6 +684,98 @@ fn a_patch_with_the_same_host_functions_lets_the_parked_call_finish_on_its_old_b
     assert_eq!(int(&v), 8, "a new call runs the new body");
 }
 
+/// What the reload test's worker adds up, and the counters of the native tier.
+#[cfg(feature = "native")]
+fn reload_run(mode: colibri_vm::NativeMode, patch: bool) -> (String, colibri_vm::NativeStats) {
+    let src = "fn step(i: int) -> int => i + 1\nfn worker() {\n    let mut total = step(0) + step(0) + step(0)\n    for i in 0..4 {\n        total += step(i)\n        let v = nap(1)\n        total += v - 10\n    }\n    print(\"total {total}\")\n}\nfn again() -> int {\n    let mut t = 0\n    for i in 0..4 { t += step(i) }\n    return t\n}\nfn main() {\n    let _c = go worker()\n}\n";
+    let (mut m, p, out) = load(src, 200);
+    m.set_native(mode);
+    m.set_host_fn(NAP, nap_impl());
+    run_main(&mut m, &p).expect("main");
+    assert_eq!(m.coroutine_slots_live(), 1, "the worker is parked in `nap`");
+    // A compiled caller before the patch: `again` makes the table's entry for `step`.
+    let mut fiber = VmFiber::new();
+    let again = p.fn_by_name("again").expect("again");
+    let pre = m.call(&mut fiber, again, vec![]).expect("again runs");
+    if patch {
+        // `step` gets a new body while the worker is parked.
+        let patched = check_with(&src.replace("i + 1", "i + 100"), HOST);
+        m.patch(&patched).expect("same host functions");
+    }
+    finish(&mut m);
+    // A new call of compiled code after the patch: `again` is compiled in the new generation, and
+    // its call of `step` goes through the table that the first call filled.
+    let v = m.call(&mut fiber, again, vec![]).expect("again runs");
+    (
+        format!("pre {}\n{}again {}\n", int(&pre), out.text(), int(&v)),
+        m.native_stats(),
+    )
+}
+
+/// Hot reload while a caller is compiled: a call from compiled code to a function whose body was
+/// swapped runs the new body (a table that outlived the reload would enter the old compiled
+/// code). `again` makes the table's entry for `step` before the patch and is called again after it.
+#[cfg(feature = "native")]
+#[test]
+fn a_reload_while_the_caller_is_compiled_sends_its_calls_to_the_new_body() {
+    use colibri_vm::NativeMode;
+    let (off, _) = reload_run(NativeMode::Off, true);
+    let (on, stats) = reload_run(NativeMode::Always, true);
+    assert_eq!(off, "pre 10\ntotal 310\nagain 406\n");
+    assert_eq!(on, off, "{stats:?}");
+    assert!(stats.compiled > 0 && stats.entries > 0, "{stats:?}");
+    // Two direct calls before the patch is not what the test needs; one after it is: the compiled
+    // frame is the old one, and its call site holds a cache from before the reload.
+    let (_, unpatched) = reload_run(NativeMode::Always, false);
+    assert!(unpatched.fast_calls >= 1, "{unpatched:?}");
+}
+
+/// Compiled recursion inside a host callback on a coroutine's small host stack: the native stack
+/// check measures that stack, and a call that does not fit it is made on heap frames instead, with
+/// the interpreter's result.
+#[cfg(feature = "native")]
+#[test]
+fn deep_compiled_recursion_in_a_host_callback_on_a_small_host_stack_gives_the_same_result() {
+    use colibri_vm::NativeMode;
+    let src = "fn down(n: int) -> int {\n    if n == 0 { return 0 }\n    return 1 + down(n - 1)\n}\nfn worker() {\n    dive(30000)\n}\nfn main() {\n    let c = go worker()\n    let r = c.join_result()\n    print(\"{r.is_err()}\")\n}\n";
+    let run = |mode: NativeMode| {
+        let (mut m, p, out) = load(src, 1_000_000);
+        m.set_native(mode);
+        m.set_native_stack_budget(1 << 40);
+        let down = p.fn_by_name("down").expect("down");
+        let result = Rc::new(RefCell::new(None));
+        let r2 = Rc::clone(&result);
+        m.set_host_fn(
+            DIVE,
+            Rc::new(
+                move |m: &mut Machine,
+                      f: &mut VmFiber,
+                      args: Vec<Value>|
+                      -> Result<Value, HostFault> {
+                    match m.call(f, down, vec![args[0].clone()]) {
+                        Ok(v) => {
+                            *r2.borrow_mut() = Some(int(&v));
+                            Ok(Value::Unit)
+                        }
+                        Err(e) => Err(HostFault::Message(e.message)),
+                    }
+                },
+            ),
+        );
+        run_main(&mut m, &p).expect("main");
+        let r = *result.borrow();
+        (out.text(), r, m.native_stats())
+    };
+    let (off_out, off_result, _) = run(NativeMode::Off);
+    let (on_out, on_result, stats) = run(NativeMode::Always);
+    assert_eq!((on_out, on_result), (off_out, off_result), "{stats:?}");
+    assert_eq!(on_result, Some(30000));
+    // Most calls were direct, and the stack ran out several times: each time the native frames
+    // were left and the interpreter went on with heap frames.
+    assert!(stats.fast_calls > 0 && stats.entries > 0, "{stats:?}");
+    assert!(stats.exits > 0, "the host stack never ran out: {stats:?}");
+}
+
 // ---- issue 93: a switch at the deepest point a stack has reached ----
 
 /// How many 16-byte steps [`at_depth`] sweeps: one page.

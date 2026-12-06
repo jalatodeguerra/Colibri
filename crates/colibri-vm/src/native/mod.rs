@@ -808,7 +808,15 @@ impl Machine {
         let instr = lower::Instrument::default();
         let result = colibri_core::mem::unaccounted(|| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                lower::compile(chunk, &handle, &entries, &refused, &sigs, fast.as_ref(), instr)
+                lower::compile(
+                    chunk,
+                    &handle,
+                    &entries,
+                    &refused,
+                    &sigs,
+                    fast.as_ref(),
+                    instr,
+                )
             }))
         });
         match result {
@@ -862,7 +870,11 @@ impl Machine {
             Some(info) => info.params.clone(),
             None if pc == start_pc(chunk) => {
                 let (_, kinds) = entries.iter().find(|(p, _)| *p == pc)?;
-                kinds.get(..nparams)?.iter().copied().collect::<Option<Vec<_>>>()?
+                kinds
+                    .get(..nparams)?
+                    .iter()
+                    .copied()
+                    .collect::<Option<Vec<_>>>()?
             }
             None => return None,
         };
