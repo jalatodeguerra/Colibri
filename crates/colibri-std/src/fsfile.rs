@@ -191,7 +191,7 @@ fn text_of(line: Vec<u8>, path: &str) -> Result<String, TypedError> {
 enum LineRead {
     Eof,
     Line(String),
-    OverBudget(usize),
+    OverBudget,
 }
 
 impl Inner {
@@ -246,7 +246,7 @@ impl Inner {
                 {
                     let room = limit.saturating_sub(line.len());
                     r.consume(room);
-                    return Ok(LineRead::OverBudget(limit));
+                    return Ok(LineRead::OverBudget);
                 }
                 line.extend_from_slice(&buf[..take]);
                 r.consume(take);
@@ -259,7 +259,7 @@ impl Inner {
             {
                 let room = limit.saturating_sub(line.len());
                 r.consume(room);
-                return Ok(LineRead::OverBudget(limit));
+                return Ok(LineRead::OverBudget);
             }
             line.extend_from_slice(buf);
             r.consume(take);
@@ -447,8 +447,8 @@ impl HostType for File {
                     cx.reserve_memory(line.len().saturating_mul(2));
                     Ok(Some(line))
                 }
-                LineRead::OverBudget(limit) => {
-                    cx.reserve_memory(limit.saturating_mul(2));
+                LineRead::OverBudget => {
+                    cx.reserve_memory(usize::MAX);
                     Err(Kind::Other.error("cannot read line: memory limit exceeded"))
                 }
             }

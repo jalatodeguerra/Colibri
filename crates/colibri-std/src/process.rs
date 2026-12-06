@@ -471,6 +471,7 @@ fn check_output(cx: &mut Ctx, program: &str, raw: &Raw) -> Result<(), TypedError
                 MAX_OUTPUT >> 20
             )));
         }
+        cx.reserve_memory(usize::MAX);
         return Err(Kind::Other.error(format!(
             "`{program}` wrote more than {} bytes of output",
             raw.cap

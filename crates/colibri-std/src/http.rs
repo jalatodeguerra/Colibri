@@ -983,7 +983,11 @@ fn run_with_agents(
     let raw =
         cx.run_async(move || perform_with(&agents, cfg, mem_cap, &method, &url, &headers, body))?;
     // The body was read on another thread, outside the `Vm`'s account; it is about to be copied
-    // into a Colibri value.
+    // into a Colibri value. If it hit `mem_cap` (clamped by VM headroom), always trigger the
+    // memory limit even if headroom grew slightly during `run_async`.
+    if mem_cap.is_some_and(|c| raw.body.len() >= c) {
+        cx.reserve_memory(usize::MAX);
+    }
     cx.reserve_memory(raw.body.len().saturating_mul(2));
     Ok(raw)
 }
