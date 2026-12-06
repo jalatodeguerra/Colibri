@@ -957,6 +957,8 @@ pub enum NumMethod {
     Ceil,
     Round,
     IsNan,
+    /// Integers and floats: `x.clamp(lo, hi)`.
+    Clamp,
 }
 
 /// Methods and constructors of `str`, `List`, `Map` and `Set` (DESIGN §5.2, §5.3), plus the
@@ -995,6 +997,8 @@ pub enum Builtin {
     MapKeys,
     MapValues,
     MapClear,
+    /// `m.extend(other)`: adds every entry of `other` into `m` in place.
+    MapExtend,
     SetLen,
     SetIsEmpty,
     SetAdd,
@@ -1040,9 +1044,12 @@ pub enum Builtin {
     /// `xs.zip(ys)`: pairs up to the shorter list.
     ListZip,
     ListFlatMap,
+    ListFilterMap,
+    ListTryMap,
     /// `xs.sorted()`: a sorted copy.
     ListSorted,
     ListSortedBy,
+    ListSortedByKey,
     /// `xs.dedup()`: removes consecutive equal elements in place.
     ListDedup,
     ListChunks,
@@ -1100,6 +1107,12 @@ pub enum Builtin {
     StrTrimStart,
     /// `s.trim_end()`: without the white space at the end.
     StrTrimEnd,
+    /// `s.trim_matches(chars)`: without any leading or trailing character in `chars`.
+    StrTrimMatches,
+    /// `s.trim_start_matches(chars)`: without any leading character in `chars`.
+    StrTrimStartMatches,
+    /// `s.trim_end_matches(chars)`: without any trailing character in `chars`.
+    StrTrimEndMatches,
     /// `s.strip_prefix(p)`: the rest after `p`, as `str?`.
     StrStripPrefix,
     /// `s.strip_suffix(p)`: the start before `p`, as `str?`.
@@ -1142,6 +1155,11 @@ pub enum Builtin {
     BytesStartsWith,
     BytesEndsWith,
     BytesFind,
+    /// `b.rfind(sub)`: the byte offset of the last match, as `int?`.
+    BytesRFind,
+    /// `b.find_from(sub, start)`: the byte offset in `b` of the first match at or after `start`,
+    /// as `int?`; `none` when `start` is out of range.
+    BytesFindFrom,
     BytesContains,
     /// `BytesBuilder()`
     BytesBuilderNew,
@@ -1194,13 +1212,18 @@ pub enum Builtin {
     OptionExpect,
     OptionMap,
     OptionAndThen,
+    /// `opt.flatten()`: unwraps one level of `T??` to `T?`.
+    OptionFlatten,
     // ---- Result (DESIGN §10) ----
     ResultIsOk,
     ResultIsErr,
     /// `r.expect(msg)`: the value, or a panic with `msg` and the error.
     ResultExpect,
     ResultMap,
+    ResultMapErr,
     ResultAndThen,
+    /// `r.flatten()`: unwraps one level of `Result[Result[T, E], E]` to `Result[T, E]`.
+    ResultFlatten,
     /// `r.ok() -> T?`
     ResultOk,
     /// `r.err() -> E?`

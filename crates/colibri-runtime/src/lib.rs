@@ -93,7 +93,7 @@ pub use cap::{Cap, CapSet};
 pub use class::{HostMethod, HostMethodMut, HostType, TypeBuilder};
 /// Exports a Rust struct, enum, `impl` block or function to Colibri (EMBEDDING §2).
 ///
-/// * `#[colibri::export(value)]` on a `Copy` struct with `pub` fields, or on an enum without
+/// * `#[colibri::export(value)]` on a struct with `pub` fields, or on an enum without
 ///   payloads: a Colibri `struct` or `enum`, converted by value.
 /// * `#[colibri::export]` on a struct: an opaque host class ([`HostType`]).
 /// * `#[colibri::export] impl Name { .. }`: its `pub fn`s become the class's methods (`&self`,
@@ -148,16 +148,7 @@ pub use class::{HostMethod, HostMethodMut, HostType, TypeBuilder};
 /// # }
 /// ```
 ///
-/// A `value` struct must be `Copy` (the macro asserts it) and every field `pub`:
-///
-/// ```compile_fail
-/// use colibri_runtime as colibri;
-///
-/// #[colibri::export(value)]
-/// pub struct NotCopy {
-///     pub name: String,
-/// }
-/// ```
+/// Every field of a `value` struct must be `pub`:
 ///
 /// ```compile_fail
 /// use colibri_runtime as colibri;

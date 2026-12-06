@@ -32,6 +32,17 @@ pub struct Options {
     pub profile_rc: bool,
 }
 
+/// Additional options for `colibri test` (`--fail-fast`, `--list`, `--exact`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExtraOptions {
+    /// Stop running remaining tests after the first failure.
+    pub fail_fast: bool,
+    /// Print matching test names (one per line) and exit without running any test.
+    pub list: bool,
+    /// Match `filter` against the exact `module::name` instead of substring.
+    pub exact: bool,
+}
+
 /// The `Vm` of `colibri test`: what the tests print (and what the workers of their thread tasks
 /// print) is collected in `captured`, unless `--nocapture` lets it through to the terminal. What
 /// they write with `io.eprint` and `io.eprintln` is collected there too, so that a passing test
@@ -66,13 +77,18 @@ pub fn build_test_vm(options: &Options, captured: &colibri::SyncBuffer) -> colib
 /// Runs the tests and prints the report to stdout; the exit code is 1 if the program does not
 /// compile or any test fails.
 pub fn run(options: &Options) -> ExitCode {
+    run_with(options, ExtraOptions::default())
+}
+
+/// Runs the tests with additional CLI options (`--fail-fast`, `--list`, `--exact`).
+pub fn run_with(options: &Options, extra: ExtraOptions) -> ExitCode {
     let stderr_color = io::stderr().is_terminal();
     if let Err(code) = crate::depscmd::prepare(&options.path, options.deps) {
         return code;
     }
     let captured = colibri::SyncBuffer::new();
     let mut vm = build_test_vm(options, &captured);
-    if options.profile_rc {
+    if !extra.list && options.profile_rc {
         // Before the load: the counting is part of the code that gets compiled.
         crate::profilecmd::start_rc(&mut vm);
     }
@@ -81,7 +97,9 @@ pub fn run(options: &Options) -> ExitCode {
         return ExitCode::from(1);
     }
     // After loading: checking the program is not the tests' time.
-    if let Some(profile) = &options.profile {
+    if !extra.list
+        && let Some(profile) = &options.profile
+    {
         crate::profilecmd::start(&mut vm, profile);
     }
     let warnings = vm.render_warnings(stderr_color);
@@ -108,14 +126,23 @@ pub fn run(options: &Options) -> ExitCode {
     let all: Vec<colibri::TestInfo> = vm.tests().into_iter().filter(|t| t.root).collect();
     let selected: Vec<&colibri::TestInfo> = all
         .iter()
-        .filter(|t| {
-            options
-                .filter
-                .as_ref()
-                .is_none_or(|f| full_name(t).contains(f.as_str()))
+        .filter(|t| match options.filter.as_deref() {
+            None => true,
+            Some(f) if extra.exact => full_name(t) == f,
+            Some(f) => full_name(t).contains(f),
         })
         .collect();
     let filtered_out = all.len() - selected.len();
+
+    if extra.list {
+        let mut out = io::stdout();
+        for test in &selected {
+            let _ = writeln!(out, "{}", full_name(test));
+        }
+        let _ = out.flush();
+        drop(vm);
+        return ExitCode::SUCCESS;
+    }
 
     let color = io::stdout().is_terminal();
     let mut out = io::stdout();
@@ -160,6 +187,9 @@ pub fn run(options: &Options) -> ExitCode {
             }
         }
         let _ = out.flush();
+        if extra.fail_fast && !failures.is_empty() {
+            break;
+        }
     }
     if !failures.is_empty() {
         let _ = writeln!(out, "\nfailures:");

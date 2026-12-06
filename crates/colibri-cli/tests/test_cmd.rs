@@ -813,3 +813,92 @@ fn run_with_dashes_first_is_not_fooled_by_an_option_value_of_the_same_word() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert_eq!(stdout(&out).trim(), "x|y", "{}", stderr(&out));
 }
+
+#[test]
+fn list_prints_matching_test_names_without_running_them() {
+    let source = "\
+test \"alpha\" {
+    panic(\"must not run\")
+}
+
+test \"alpha two\" {
+    print(\"must not print\")
+}
+
+test \"beta\" {
+    assert(false)
+}
+";
+    let out = test_script("list-all", source, &["--list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "t::alpha\nt::alpha two\nt::beta\n",
+        "{}",
+        stdout(&out)
+    );
+
+    let out = test_script("list-filter", source, &["--list", "--filter", "alpha"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "t::alpha\nt::alpha two\n");
+
+    let out = test_script(
+        "list-exact",
+        source,
+        &["--list", "--filter", "t::alpha", "--exact"],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "t::alpha\n");
+}
+
+#[test]
+fn exact_matches_only_the_full_test_name() {
+    let source = "\
+test \"alpha\" {
+    assert(true)
+}
+
+test \"alpha two\" {
+    assert(false)
+}
+";
+    let out = test_script("exact-match", source, &["--filter", "t::alpha", "--exact"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let text = stdout(&out);
+    assert!(text.contains("test t::alpha ... ok"), "{text}");
+    assert!(!text.contains("alpha two"), "{text}");
+    assert!(text.contains("1 passed, 0 failed (1 filtered out)"), "{text}");
+
+    // Partial substring does not match with --exact.
+    let out = test_script("exact-miss", source, &["--filter", "alpha", "--exact"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(stdout(&out).contains("0 passed, 0 failed (2 filtered out)"));
+}
+
+#[test]
+fn fail_fast_stops_after_the_first_failure() {
+    let source = "\
+test \"first\" {
+    assert(true)
+}
+
+test \"second\" {
+    assert(false)
+}
+
+test \"third\" {
+    print(\"third should not run\")
+    assert(true)
+}
+";
+    for flag in ["--fail-fast", "-x"] {
+        let out = test_script("fail-fast", source, &[flag]);
+        assert_eq!(out.status.code(), Some(1), "{flag}: {}", stdout(&out));
+        let text = stdout(&out);
+        assert!(text.contains("test t::first ... ok"), "{text}");
+        assert!(text.contains("test t::second ... FAILED"), "{text}");
+        assert!(!text.contains("t::third"), "{text}");
+        assert!(!text.contains("third should not run"), "{text}");
+        assert!(text.trim_end().ends_with("1 passed, 1 failed"), "{text}");
+    }
+}

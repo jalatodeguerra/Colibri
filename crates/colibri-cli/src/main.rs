@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use colibri_lang::cliargs::{BuildFlags, ReplArgs, RunArgs, TestArgs};
+use colibri_lang::cliargs::{BuildFlags, FmtArgs, NewArgs, ReplArgs, RunArgs, TestArgs, TestExtraArgs};
 use colibri_lang::depscmd::{self, DepFlags};
 use colibri_lang::on_big_stack;
 
@@ -91,17 +91,16 @@ enum Command {
     },
     /// Format Colibri source files in place (`-` formats stdin to stdout)
     Fmt {
-        /// Files or directories; defaults to the current directory
-        paths: Vec<PathBuf>,
-        /// Change nothing; exit with 1 and list the files that would be reformatted
-        #[arg(long)]
-        check: bool,
+        #[command(flatten)]
+        args: FmtArgs,
     },
     /// Run the `test "name" { .. }` blocks of a script or package (the current folder by
     /// default); a failing test does not stop the others
     Test {
         #[command(flatten)]
         args: colibri_lang::cliargs::TestArgs,
+        #[command(flatten)]
+        extra: TestExtraArgs,
         #[command(flatten)]
         runner: colibri_lang::cliargs::RunnerFlag,
     },
@@ -117,10 +116,10 @@ enum Command {
         deps: DepFlags,
     },
     /// Create a new package in a folder named after it: a `colibri.toml`, a `main.colibri`
-    /// that prints a greeting, and a test
+    /// (or `lib.colibri` with `--lib`) that prints a greeting, and a test
     New {
-        /// The package name, which is also the folder (an existing folder must be empty)
-        name: PathBuf,
+        #[command(flatten)]
+        args: NewArgs,
     },
     /// Start an interactive session: type statements, expressions and declarations; values
     /// and declarations persist (`:help` lists the commands; input piped to stdin is read
@@ -230,7 +229,7 @@ fn main() -> ExitCode {
     // level per dependency in a chain, which a git dependency someone else controls can make
     // long). `new` only checks a name and writes a template.
     let command = match cli.command {
-        Command::New { name } => return colibri_lang::newcmd::run(&name),
+        Command::New { args } => return colibri_lang::newcmd::run(&args.name, args.lib),
         other => other,
     };
     on_big_stack(move || match command {
@@ -343,6 +342,12 @@ fn main() -> ExitCode {
                     build,
                     deps,
                 },
+            extra:
+                TestExtraArgs {
+                    fail_fast,
+                    list,
+                    exact,
+                },
             runner,
         } => {
             let file = file.unwrap_or_else(|| PathBuf::from("."));
@@ -351,21 +356,28 @@ fn main() -> ExitCode {
             }
             colibri_lang::set_build_cfg(build.cfg());
             colibri_lang::set_native(build.native_mode());
-            colibri_lang::testcmd::run(&colibri_lang::testcmd::Options {
-                path: file,
-                filter,
-                budget,
-                nocapture,
-                leaks,
-                deps,
-                profile: profile
-                    .map(|f| colibri_lang::profilecmd::Options::new(&f, profile_weight)),
-                profile_rc,
-            })
+            colibri_lang::testcmd::run_with(
+                &colibri_lang::testcmd::Options {
+                    path: file,
+                    filter,
+                    budget,
+                    nocapture,
+                    leaks,
+                    deps,
+                    profile: profile
+                        .map(|f| colibri_lang::profilecmd::Options::new(&f, profile_weight)),
+                    profile_rc,
+                },
+                colibri_lang::testcmd::ExtraOptions {
+                    fail_fast,
+                    list,
+                    exact,
+                },
+            )
         }
         Command::Update { names, path, deps } => depscmd::update(&path, names, deps),
         Command::New { .. } => unreachable!("`new` runs before the big stack is made"),
-        Command::Fmt { paths, check } => colibri_lang::fmt::run(&paths, check),
+        Command::Fmt { args } => colibri_lang::fmt::run(&args.paths, args.check, args.diff),
         Command::Repl {
             args: ReplArgs { build },
             runner,

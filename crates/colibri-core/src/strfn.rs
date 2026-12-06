@@ -260,6 +260,11 @@ pub trait StrOps: Engine {
             Builtin::StrTrim => Value::str(text.trim()),
             Builtin::StrTrimStart => Value::str(text.trim_start()),
             Builtin::StrTrimEnd => Value::str(text.trim_end()),
+            Builtin::StrTrimMatches => Value::str(trim_matches(text, need(self, fiber)?)),
+            Builtin::StrTrimStartMatches => {
+                Value::str(trim_start_matches(text, need(self, fiber)?))
+            }
+            Builtin::StrTrimEndMatches => Value::str(trim_end_matches(text, need(self, fiber)?)),
             Builtin::StrStripPrefix => self
                 .core()
                 .option(text.strip_prefix(need(self, fiber)?).map(Value::str)),
@@ -433,3 +438,73 @@ pub trait StrOps: Engine {
 }
 
 impl<E: Engine> StrOps for E {}
+
+fn trim_matches<'a>(text: &'a str, chars: &str) -> &'a str {
+    if chars.is_empty() {
+        return text;
+    }
+    if chars.is_ascii() {
+        let mask = ascii_mask(chars);
+        text.trim_matches(|c: char| c.is_ascii() && (mask & (1u128 << (c as u32))) != 0)
+    } else {
+        text.trim_matches(|c| chars.contains(c))
+    }
+}
+
+fn trim_start_matches<'a>(text: &'a str, chars: &str) -> &'a str {
+    if chars.is_empty() {
+        return text;
+    }
+    if chars.is_ascii() {
+        let mask = ascii_mask(chars);
+        text.trim_start_matches(|c: char| c.is_ascii() && (mask & (1u128 << (c as u32))) != 0)
+    } else {
+        text.trim_start_matches(|c| chars.contains(c))
+    }
+}
+
+fn trim_end_matches<'a>(text: &'a str, chars: &str) -> &'a str {
+    if chars.is_empty() {
+        return text;
+    }
+    if chars.is_ascii() {
+        let mask = ascii_mask(chars);
+        text.trim_end_matches(|c: char| c.is_ascii() && (mask & (1u128 << (c as u32))) != 0)
+    } else {
+        text.trim_end_matches(|c| chars.contains(c))
+    }
+}
+
+fn ascii_mask(chars: &str) -> u128 {
+    let mut mask = 0u128;
+    for b in chars.bytes() {
+        mask |= 1u128 << b;
+    }
+    mask
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_matches_strips_any_char_in_set() {
+        assert_eq!(trim_matches("--==hello==--", "-="), "hello");
+        assert_eq!(trim_start_matches("--==hello==--", "-="), "hello==--");
+        assert_eq!(trim_end_matches("--==hello==--", "-="), "--==hello");
+        assert_eq!(trim_matches("xxxyyyxxx", "xy"), "");
+        assert_eq!(trim_matches("hello", ""), "hello");
+        assert_eq!(trim_start_matches("", "abc"), "");
+        assert_eq!(trim_end_matches("abc", "xyz"), "abc");
+    }
+
+    #[test]
+    fn trim_matches_handles_utf8_chars() {
+        assert_eq!(trim_matches("αβhelloβα", "αβ"), "hello");
+        assert_eq!(trim_start_matches("αβhelloβα", "αβ"), "helloβα");
+        assert_eq!(trim_end_matches("αβhelloβα", "αβ"), "αβhello");
+        assert_eq!(trim_matches("🦀✨rust✨🦀", "🦀✨"), "rust");
+        // Does not confuse multi-byte UTF-8 with ASCII or partial bytes.
+        assert_eq!(trim_matches("αhelloβ", "a"), "αhelloβ");
+    }
+}

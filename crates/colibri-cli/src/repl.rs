@@ -24,6 +24,7 @@ line submits what is there.
 
   :help           this text
   :type <expr>    the type of an expression, without running it
+  :vars           list the variables in this session and their types
   :load <file>    load the declarations of a file (top-level statements are ignored)
   :run            run the event loop until every coroutine has finished
   :reset          forget everything and start a new session
@@ -126,11 +127,30 @@ fn piped_loop(session: &mut Session) {
     }
 }
 
+fn history_path() -> Option<std::path::PathBuf> {
+    if !io::stdin().is_terminal() {
+        return None;
+    }
+    if let Some(home) = std::env::var_os("COLIBRI_HOME").filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(home).join("repl_history"));
+    }
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME");
+    home.filter(|v| !v.is_empty())
+        .map(|d| std::path::PathBuf::from(d).join(".colibri").join("repl_history"))
+}
+
 fn interactive_loop(session: &mut Session) {
     let Ok(mut editor) = rustyline::DefaultEditor::new() else {
         piped_loop(session);
         return;
     };
+    let history = history_path();
+    if let Some(path) = &history {
+        let _ = editor.load_history(path);
+    }
     let mut pending = String::new();
     loop {
         let prompt = if pending.is_empty() {
@@ -143,7 +163,7 @@ fn interactive_loop(session: &mut Session) {
                 if pending.is_empty() && line.trim_start().starts_with(':') {
                     let _ = editor.add_history_entry(line.as_str());
                     if !session.command(line.trim()) {
-                        return;
+                        break;
                     }
                     continue;
                 }
@@ -157,8 +177,14 @@ fn interactive_loop(session: &mut Session) {
             }
             // Ctrl-C drops what was being typed.
             Err(rustyline::error::ReadlineError::Interrupted) => pending.clear(),
-            Err(_) => return,
+            Err(_) => break,
         }
+    }
+    if let Some(path) = &history {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = editor.save_history(path);
     }
 }
 
@@ -191,6 +217,7 @@ impl Session {
                 Err(e) => eprint!("{}", e.render(self.color)),
             },
             ":type" | ":t" => self.type_of(rest),
+            ":vars" => self.list_vars(),
             ":load" | ":l" => self.load(rest),
             ":run" => {
                 let result = self.vm.run_event_loop();
@@ -219,6 +246,40 @@ impl Session {
                 None => eprintln!("error: no type"),
             },
             Err(e) => eprint!("{}", self.render_error(&e, &built)),
+        }
+    }
+
+    fn list_vars(&mut self) {
+        let mut names = Vec::new();
+        for item in &self.items {
+            if let Some(name) = item.key.as_deref().and_then(|k| k.strip_prefix("val:"))
+                && name != LAST
+                && !names.contains(&name)
+            {
+                names.push(name);
+            }
+        }
+        if names.is_empty() {
+            println!("(no variables)");
+            return;
+        }
+        let built = build(&self.items, "");
+        let check = match self.vm.session_check(&built.source) {
+            Ok(c) => c,
+            Err(e) => {
+                eprint!("{}", self.render_error(&e, &built));
+                return;
+            }
+        };
+        let mut any = false;
+        for name in names {
+            if let Some(ty) = check.global_type(name) {
+                println!("{name}: {ty}");
+                any = true;
+            }
+        }
+        if !any {
+            println!("(no variables)");
         }
     }
 

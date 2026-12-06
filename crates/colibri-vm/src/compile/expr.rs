@@ -1,8 +1,8 @@
 //! Expressions.
 
 use colibri_check::hir::{
-    Anchor, Arg, ArithOp, BinOp, Callee, CmpOp, Coercion, Expr, ExprKind, Intrinsic, Lit, Num,
-    Operand, UnOp, UserOp,
+    Anchor, Arg, ArithOp, BinOp, BitOp, Callee, CmpOp, Coercion, Expr, ExprKind, Intrinsic, Lit,
+    Num, Operand, UnOp, UserOp,
 };
 use colibri_check::types::{IntTy, Ty};
 use colibri_syntax::Span;
@@ -78,11 +78,94 @@ fn unshown_int(part: &Expr) -> &Expr {
     }
 }
 
+/// Evaluates pure compile-time constant expressions. Overflowing integer operations,
+/// division/modulo by zero, and non-finite float results are never folded so runtime traps and
+/// IEEE edge values keep their exact runtime behavior and source lines.
+fn eval_const(e: &Expr) -> Option<Lit> {
+    match &e.kind {
+        ExprKind::Lit(lit) => match lit {
+            Lit::Int(_) if matches!(e.ty, Ty::Int(IntTy::I64)) => Some(lit.clone()),
+            Lit::Float(_) if matches!(e.ty, Ty::Float) => Some(lit.clone()),
+            Lit::Bool(_) if matches!(e.ty, Ty::Bool) => Some(lit.clone()),
+            _ => None,
+        },
+        ExprKind::Unary(op, x) => match (op, eval_const(x)?) {
+            (UnOp::Neg(Num::Int(IntTy::I64)), Lit::Int(i)) => i.checked_neg().map(Lit::Int),
+            (UnOp::Neg(Num::Float), Lit::Float(f)) => {
+                let res = -f;
+                res.is_finite().then_some(Lit::Float(res))
+            }
+            (UnOp::Not, Lit::Bool(b)) => Some(Lit::Bool(!b)),
+            (UnOp::BitNot(IntTy::I64), Lit::Int(i)) => Some(Lit::Int(!i)),
+            _ => None,
+        },
+        ExprKind::Binary(op, l, r) => match (op, eval_const(l)?, eval_const(r)?) {
+            (BinOp::Arith(ao, Num::Int(IntTy::I64)), Lit::Int(a), Lit::Int(b)) => {
+                colibri_core::ops::int_arith(*ao, a, b).ok().map(Lit::Int)
+            }
+            (BinOp::Bit(bo, IntTy::I64), Lit::Int(a), Lit::Int(b)) => match bo {
+                BitOp::And => Some(Lit::Int(a & b)),
+                BitOp::Or => Some(Lit::Int(a | b)),
+                BitOp::Xor => Some(Lit::Int(a ^ b)),
+                BitOp::Shl | BitOp::Shr => None,
+            },
+            (BinOp::Arith(ao, Num::Float), Lit::Float(a), Lit::Float(b)) => {
+                let res = match ao {
+                    ArithOp::Add => a + b,
+                    ArithOp::Sub => a - b,
+                    ArithOp::Mul => a * b,
+                    ArithOp::Div => a / b,
+                    ArithOp::Rem => a % b,
+                };
+                res.is_finite().then_some(Lit::Float(res))
+            }
+            (BinOp::Cmp(c, Operand::Int(IntTy::I64)), Lit::Int(a), Lit::Int(b)) => {
+                let res = match c {
+                    CmpOp::Eq => a == b,
+                    CmpOp::Ne => a != b,
+                    CmpOp::Lt => a < b,
+                    CmpOp::Le => a <= b,
+                    CmpOp::Gt => a > b,
+                    CmpOp::Ge => a >= b,
+                };
+                Some(Lit::Bool(res))
+            }
+            (BinOp::Cmp(c, Operand::Bool), Lit::Bool(a), Lit::Bool(b)) => {
+                let res = match c {
+                    CmpOp::Eq => a == b,
+                    CmpOp::Ne => a != b,
+                    CmpOp::Lt => !a && b,
+                    CmpOp::Le => a <= b,
+                    CmpOp::Gt => a && !b,
+                    CmpOp::Ge => a >= b,
+                };
+                Some(Lit::Bool(res))
+            }
+            _ => None,
+        },
+        ExprKind::And(l, r) => match (eval_const(l)?, eval_const(r)?) {
+            (Lit::Bool(a), Lit::Bool(b)) => Some(Lit::Bool(a && b)),
+            _ => None,
+        },
+        ExprKind::Or(l, r) => match (eval_const(l)?, eval_const(r)?) {
+            (Lit::Bool(a), Lit::Bool(b)) => Some(Lit::Bool(a || b)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 impl FnCompiler<'_> {
     /// Evaluates `e` and puts its value, owned, in `dst`. `dst` must be a temporary or a local
     /// that holds no value (see [`dst_safe`] for writing into a live local).
     pub(super) fn expr(&mut self, e: &Expr, dst: Reg) {
         let span = e.span;
+        if !matches!(&e.kind, ExprKind::Lit(_))
+            && let Some(lit) = eval_const(e)
+        {
+            self.lit(&lit, dst, span);
+            return;
+        }
         match &e.kind {
             ExprKind::Lit(lit) => self.lit(lit, dst, span),
             ExprKind::Read(place) => self.read_place(place, dst, span),
@@ -412,48 +495,85 @@ impl FnCompiler<'_> {
                 self.free_window(w, span);
                 return;
             }
-            BinOp::Arith(ao, Num::Int(IntTy::I64))
-                if matches!(ao, ArithOp::Add | ArithOp::Sub)
-                    && matches!(&r.kind, ExprKind::Lit(Lit::Int(k)) if imm16(ao, *k).is_some()) =>
-            {
-                let ExprKind::Lit(Lit::Int(k)) = &r.kind else {
-                    unreachable!()
-                };
-                let i = imm16(ao, *k).unwrap_or(0);
-                let a = self.operand(l, false);
-                self.emit(Op::AddIK { d: dst, a, i }, span);
-                self.free(a, span);
-                return;
+            BinOp::Arith(ArithOp::Add, Num::Int(IntTy::I64)) => {
+                if matches!(eval_const(r), Some(Lit::Int(0))) {
+                    self.emit_identity(l, dst, span);
+                    return;
+                }
+                if matches!(eval_const(l), Some(Lit::Int(0))) {
+                    self.emit_identity(r, dst, span);
+                    return;
+                }
+                if let Some(Lit::Int(k)) = eval_const(r)
+                    && let Some(i) = imm16(ArithOp::Add, k)
+                {
+                    let a = self.operand(l, false);
+                    self.emit(Op::AddIK { d: dst, a, i }, span);
+                    self.free(a, span);
+                    return;
+                }
+            }
+            BinOp::Arith(ArithOp::Sub, Num::Int(IntTy::I64)) => {
+                if matches!(eval_const(r), Some(Lit::Int(0))) {
+                    self.emit_identity(l, dst, span);
+                    return;
+                }
+                if let Some(Lit::Int(k)) = eval_const(r)
+                    && let Some(i) = imm16(ArithOp::Sub, k)
+                {
+                    let a = self.operand(l, false);
+                    self.emit(Op::AddIK { d: dst, a, i }, span);
+                    self.free(a, span);
+                    return;
+                }
             }
             BinOp::Arith(ao, Num::Int(IntTy::I64))
-                if matches!(ao, ArithOp::Mul | ArithOp::Div | ArithOp::Rem)
-                    && matches!(&r.kind, ExprKind::Lit(Lit::Int(k))
-                        if i16::try_from(*k).is_ok()
-                            && (ao == ArithOp::Mul || !matches!(*k, 0 | -1))) =>
+                if matches!(ao, ArithOp::Mul | ArithOp::Div | ArithOp::Rem) =>
             {
-                let ExprKind::Lit(Lit::Int(k)) = &r.kind else {
-                    unreachable!()
-                };
-                let i = i16::try_from(*k).unwrap_or(1);
-                let a = self.operand(l, false);
-                let op = match ao {
-                    ArithOp::Mul => Op::MulIK { d: dst, a, i },
-                    ArithOp::Div => Op::DivIK { d: dst, a, i },
-                    _ => Op::RemIK { d: dst, a, i },
-                };
-                self.emit(op, span);
-                self.free(a, span);
-                return;
+                if ao == ArithOp::Mul {
+                    if matches!(eval_const(r), Some(Lit::Int(1))) {
+                        self.emit_identity(l, dst, span);
+                        return;
+                    }
+                    if matches!(eval_const(l), Some(Lit::Int(1))) {
+                        self.emit_identity(r, dst, span);
+                        return;
+                    }
+                } else if ao == ArithOp::Div && matches!(eval_const(r), Some(Lit::Int(1))) {
+                    self.emit_identity(l, dst, span);
+                    return;
+                }
+                if let Some(Lit::Int(k)) = eval_const(r)
+                    && let Ok(i) = i16::try_from(k)
+                    && (ao == ArithOp::Mul || !matches!(k, 0 | -1))
+                {
+                    let a = self.operand(l, false);
+                    let op = match ao {
+                        ArithOp::Mul => Op::MulIK { d: dst, a, i },
+                        ArithOp::Div => Op::DivIK { d: dst, a, i },
+                        _ => Op::RemIK { d: dst, a, i },
+                    };
+                    self.emit(op, span);
+                    self.free(a, span);
+                    return;
+                }
+            }
+            BinOp::Bit(BitOp::Or | BitOp::Xor, IntTy::I64) => {
+                if matches!(eval_const(r), Some(Lit::Int(0))) {
+                    self.emit_identity(l, dst, span);
+                    return;
+                }
+                if matches!(eval_const(l), Some(Lit::Int(0))) {
+                    self.emit_identity(r, dst, span);
+                    return;
+                }
             }
             BinOp::Cmp(c, Operand::Int(ty))
                 if matches!(c, CmpOp::Eq | CmpOp::Ne)
                     && ty != IntTy::U64
-                    && matches!(&r.kind, ExprKind::Lit(Lit::Int(k)) if i16::try_from(*k).is_ok()) =>
+                    && let Some(Lit::Int(k)) = eval_const(r)
+                    && let Ok(i) = i16::try_from(k) =>
             {
-                let ExprKind::Lit(Lit::Int(k)) = &r.kind else {
-                    unreachable!()
-                };
-                let i = i16::try_from(*k).unwrap_or(0);
                 let a = self.operand(l, false);
                 let op = if c == CmpOp::Eq {
                     Op::EqIK { d: dst, a, i }
@@ -521,6 +641,19 @@ impl FnCompiler<'_> {
         }
     }
 
+    /// Emits `inner` into `dst` for an algebraic identity, preserving the `dst_safe` invariant
+    /// when `dst` is a live local and `inner` is not `dst_safe`.
+    fn emit_identity(&mut self, inner: &Expr, dst: Reg, span: Span) {
+        if dst_safe(inner) {
+            self.expr(inner, dst);
+        } else {
+            let t = self.alloc_for(&inner.ty);
+            self.expr(inner, t);
+            self.emit(Op::Copy { d: dst, s: t }, span);
+            self.free(t, span);
+        }
+    }
+
     /// `l && r` (`and`) and `l || r`: the left value is the result when it decides.
     fn logic(&mut self, and: bool, l: &Expr, r: &Expr, dst: Reg, span: Span) {
         self.expr(l, dst);
@@ -533,5 +666,110 @@ impl FnCompiler<'_> {
         self.emit_to(op, span, end);
         self.expr(r, dst);
         self.bind(end);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Options, compile_source, run_source_with};
+
+    fn dis(src: &str, name: &str) -> String {
+        compile_source(src)
+            .expect("compiles")
+            .into_iter()
+            .find(|(n, _)| n == name)
+            .expect("function exists")
+            .1
+    }
+
+    #[test]
+    fn folds_pure_constants_and_leaves_overflows_and_non_finite_floats() {
+        let src = "fn ints() -> int => (2 + 3) * 4 - (10 / 2) + (7 % 3) + ((6 & 3) | (1 ^ 3))
+fn floats() -> float => -(1.5 + 2.25) * 2.0
+fn bools() -> bool => !(1 == 2) && (3 < 4 && 4 <= 4) || (true != true)
+";
+        let d_int = dis(src, "ints");
+        assert!(d_int.contains("LoadInt r0 18"), "{d_int}");
+        assert!(!d_int.contains("AddI"), "{d_int}");
+        assert!(!d_int.contains("MulI"), "{d_int}");
+
+        let d_flt = dis(src, "floats");
+        assert!(d_flt.contains("LoadK r0"), "{d_flt}");
+        assert!(!d_flt.contains("AddF"), "{d_flt}");
+        assert!(!d_flt.contains("MulF"), "{d_flt}");
+        assert!(!d_flt.contains("NegF"), "{d_flt}");
+
+        let d_bool = dis(src, "bools");
+        assert!(d_bool.contains("LoadBool r0 true"), "{d_bool}");
+        assert!(!d_bool.contains("JmpIf"), "{d_bool}");
+
+        let out = run_source_with(
+            &format!("{src}fn main() {{ print(ints())\n print(floats())\n print(bools()) }}\n"),
+            &Options::default(),
+        );
+        assert_eq!(out.panic, None);
+        assert_eq!(out.stdout, "18\n-7.5\ntrue\n");
+
+        // Overflowing constant expressions must NOT be folded, so they trap at runtime at their line.
+        let ov_src = "fn main() {
+    let a = 9223372036854775807 + 1
+    print(a)
+}";
+        let ov_dis = dis(ov_src, "main");
+        assert!(ov_dis.contains("AddIK"), "{ov_dis}");
+        let ov = run_source_with(ov_src, &Options::default());
+        assert_eq!(ov.panic.as_deref(), Some("integer overflow"));
+        assert_eq!(ov.trace[0].1, 2);
+
+        let neg_min_src = "fn main() {
+    let m = -(-9223372036854775807 - 1)
+    print(m)
+}";
+        let neg_min = run_source_with(neg_min_src, &Options::default());
+        assert_eq!(neg_min.panic.as_deref(), Some("integer overflow"));
+        assert_eq!(neg_min.trace[0].1, 2);
+
+        // Non-finite floats are not folded.
+        let nan_src = "fn nan_val() -> float => 0.0 / 0.0\nfn inf_val() -> float => 1.0 / 0.0\n";
+        assert!(dis(nan_src, "nan_val").contains("DivF"));
+        assert!(dis(nan_src, "inf_val").contains("DivF"));
+    }
+
+    #[test]
+    fn simplifies_safe_int_identities_preserving_side_effects_and_dst_safety() {
+        let src = "fn id_ops(x: int) -> int {
+    let a = x + 0
+    let b = 0 + a
+    let c = b - 0
+    let d = c * 1
+    let e = 1 * d
+    let f = e / 1
+    let g = f | 0
+    let h = 0 | g
+    let i = h ^ 0
+    return 0 ^ i
+}
+fn live_dst(mut x: int, cond: bool) -> int {
+    x = (if cond { x + 5 } else { x + 9 }) + 0
+    return x
+}
+fn side_effect(x: int) -> int {
+    print(\"ran\")
+    return x
+}
+fn main() {
+    print(id_ops(42))
+    print(live_dst(10, true))
+    print(live_dst(10, false))
+    print(side_effect(7) * 0)
+}
+";
+        let d = dis(src, "id_ops");
+        for op in ["AddI", "SubI", "MulI", "DivI", "Binary"] {
+            assert!(!d.contains(op), "unexpected {op} in:\n{d}");
+        }
+        let out = run_source_with(src, &Options::default());
+        assert_eq!(out.panic, None);
+        assert_eq!(out.stdout, "42\n15\n19\nran\n0\n");
     }
 }

@@ -27,11 +27,12 @@ const INT_METHODS: &[&str] = &[
     "abs",
     "min",
     "max",
+    "clamp",
     "pow",
 ];
 /// The methods of `float` and `f32`.
 const FLOAT_METHODS: &[&str] = &[
-    "abs", "sqrt", "floor", "ceil", "round", "min", "max", "is_nan",
+    "abs", "sqrt", "floor", "ceil", "round", "min", "max", "clamp", "is_nan",
 ];
 
 /// A method of a number type with its types filled in for one receiver.
@@ -78,6 +79,11 @@ fn num_sig(ty: &Ty, name: &str) -> Option<NumSig> {
             "abs" if int.is_signed() => unary(M::Abs),
             "min" => same(M::Min),
             "max" => same(M::Max),
+            "clamp" => NumSig {
+                method: M::Clamp,
+                params: vec![("lo", ty.clone()), ("hi", ty.clone())],
+                ret: ty.clone(),
+            },
             "pow" => NumSig {
                 method: M::Pow,
                 params: vec![("exp", Ty::INT)],
@@ -93,6 +99,11 @@ fn num_sig(ty: &Ty, name: &str) -> Option<NumSig> {
             "round" => unary(M::Round),
             "min" => same(M::Min),
             "max" => same(M::Max),
+            "clamp" => NumSig {
+                method: M::Clamp,
+                params: vec![("lo", ty.clone()), ("hi", ty.clone())],
+                ret: ty.clone(),
+            },
             "is_nan" => NumSig {
                 method: M::IsNan,
                 params: Vec::new(),

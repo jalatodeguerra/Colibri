@@ -3,7 +3,7 @@
 //! would pass any comparison).
 #![cfg(feature = "native")]
 
-use colibri_vm::{NativeMode, NativeStats, Options, Outcome, run_source_native};
+use colibri_vm::{NativeMode, NativeStats, Options, Outcome, compile_source, run_source_native};
 
 const LOOP: &str = "fn main() {
     let mut sum = 0
@@ -57,6 +57,17 @@ fn compare(src: &str, budget: Option<u64>, depth: usize) -> (Outcome, NativeStat
         &format!("budget {budget:?}, depth {depth}: {src}"),
     );
     (on, stats)
+}
+
+fn compare_auto(src: &str, budget: Option<u64>, depth: usize) -> (Outcome, NativeStats) {
+    let (off, _) = run(src, NativeMode::Off, budget, depth);
+    let (auto, stats) = run(src, NativeMode::Auto, budget, depth);
+    same(
+        &off,
+        &auto,
+        &format!("auto, budget {budget:?}, depth {depth}: {src}"),
+    );
+    (auto, stats)
 }
 
 /// Native code compiled and ran, and never gave a frame back for a reason of its own: a test that
@@ -341,3 +352,305 @@ fn main() {
         compare(src, Some(budget), 10_000);
     }
 }
+
+/// Float `NaN` comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`) match IEEE 754 / Rust `f64`
+/// semantics in both `Always` and `Auto`, for `NaN` vs finite and `NaN` vs `NaN`.
+#[test]
+fn float_nan_comparisons_match_the_interpreter() {
+    let src = "fn cmp_all(a: float, b: float) -> int {
+    let mut mask = 0
+    if a < b  { mask += 1 }
+    if a <= b { mask += 2 }
+    if a > b  { mask += 4 }
+    if a >= b { mask += 8 }
+    if a == b { mask += 16 }
+    if a != b { mask += 32 }
+    return mask
+}
+fn test_cmp() -> int {
+    let zero = 0.0
+    let nan = zero / zero
+    let one = 1.0
+    let c1 = cmp_all(nan, one)
+    let c2 = cmp_all(one, nan)
+    let c3 = cmp_all(nan, nan)
+    let c4 = cmp_all(one, one)
+    let c5 = cmp_all(1.0, 2.0)
+    return c1 + c2 * 100 + c3 * 10000 + c4 * 1000000 + c5 * 100000000
+}
+fn loop_nan(n: int) -> int {
+    let zero = 0.0
+    let nan = zero / zero
+    let mut acc = 0
+    for i in 0..n {
+        let x = if i % 2 == 0 { nan } else { 1.5 }
+        let y = if i % 3 == 0 { nan } else { 2.5 }
+        if x < y  { acc += 1 }
+        if x <= y { acc += 2 }
+        if x > y  { acc += 4 }
+        if x >= y { acc += 8 }
+        if x == y { acc += 16 }
+        if x != y { acc += 32 }
+    }
+    return acc
+}
+fn main() {
+    print(test_cmp())
+    print(loop_nan(1200))
+}
+";
+    let (o, stats) = compare(src, None, 10_000);
+    assert!(o.stdout.starts_with("3526323232\n"), "{}", o.stdout);
+    assert_eq!(o.panic, None);
+    ran_natively(stats, "float NaN comparisons (Always)");
+
+    let (_, auto_stats) = compare_auto(src, None, 10_000);
+    ran_natively(auto_stats, "float NaN comparisons (Auto)");
+}
+
+/// `ForRangeNextIncl` ending at `i64::MAX` must stop at `i64::MAX` without stepping past it or
+/// overflowing, in both `Always` and `Auto`, and under arbitrary budget cuts.
+#[test]
+fn for_range_next_incl_at_i64_max_does_not_overflow() {
+    let small = "fn count_incl(start: int, end: int) -> int {
+    let mut count = 0
+    for i in start..=end {
+        count += 1
+        if i == end { count += 10 }
+    }
+    return count
+}
+fn run_edges() -> int {
+    let max = 9223372036854775807
+    let a = count_incl(max - 2, max)
+    let b = count_incl(max, max)
+    let c = count_incl(max, max - 1)
+    return a * 10000 + b * 100 + c
+}
+fn main() {
+    print(run_edges())
+}
+";
+    let (o, stats) = compare(small, None, 10_000);
+    assert_eq!(o.stdout, "131100\n");
+    assert_eq!(o.panic, None);
+    ran_natively(stats, "inclusive range at i64::MAX");
+    for budget in 0..=o.steps + 2 {
+        compare(small, Some(budget), 10_000);
+    }
+
+    let hot = "fn count_hot() -> int {
+    let max = 9223372036854775807
+    let mut count = 0
+    for i in (max - 1200)..=max {
+        count += 1
+        if i == max { count += 100 }
+    }
+    return count
+}
+fn main() {
+    print(count_hot())
+}
+";
+    let (o, _) = compare(hot, None, 10_000);
+    assert_eq!(o.stdout, "1301\n");
+    let (_, auto_stats) = compare_auto(hot, None, 10_000);
+    ran_natively(auto_stats, "hot inclusive range at i64::MAX (Auto)");
+}
+
+/// `NativeMode::Auto` compiles and enters hot recursive functions (`fib(18)` and `fib(20)`),
+/// while cold functions called only 5 times stay in the interpreter.
+#[test]
+fn auto_threshold_and_recursion() {
+    for (n, expected) in [(18, "2584\n"), (20, "6765\n")] {
+        let src = format!(
+            "fn fib(n: int) -> int {{
+    if n < 2 {{ return n }}
+    return fib(n - 1) + fib(n - 2)
+}}
+fn main() {{ print(fib({n})) }}
+"
+        );
+        let (o, auto_stats) = compare_auto(&src, None, 10_000);
+        assert_eq!(o.stdout, expected);
+        assert_eq!(o.panic, None);
+        ran_natively(auto_stats, &format!("auto fib({n})"));
+    }
+
+    let cold_src = "fn cold_loop(n: int) -> int {
+    let mut s = 0
+    for i in 0..n { s += i }
+    return s
+}
+fn cold_rec(n: int) -> int {
+    if n <= 0 { return 1 }
+    return n + cold_rec(n - 1)
+}
+fn main() {
+    let mut total = 0
+    total += cold_loop(5)
+    total += cold_loop(5)
+    total += cold_loop(5)
+    total += cold_loop(5)
+    total += cold_loop(5)
+    total += cold_rec(2)
+    total += cold_rec(2)
+    total += cold_rec(2)
+    total += cold_rec(2)
+    total += cold_rec(2)
+    print(total)
+}
+";
+    let (o, auto_stats) = compare_auto(cold_src, None, 10_000);
+    assert_eq!(o.stdout, "70\n");
+    assert_eq!(
+        auto_stats.compiled, 0,
+        "cold functions must not compile: {auto_stats:?}"
+    );
+    assert_eq!(
+        auto_stats.entries, 0,
+        "cold functions must not enter native: {auto_stats:?}"
+    );
+}
+
+/// A hot loop whose entry deopts past `DEOPT_LIMIT` (64) disables that entry cleanly and finishes
+/// in the interpreter with identical output, trace, and steps.
+#[test]
+fn deopt_limit_exhaustion_disables_entry_cleanly() {
+    let src_always = "fn work(n: int, xs: List[int]) -> int {
+    let mut sum = 0
+    for i in 0..n {
+        let a = i + 1
+        let b = a * 2
+        sum += b
+        xs.push(i)
+    }
+    return sum + xs.len()
+}
+fn main() {
+    print(work(150, []))
+}
+";
+    let (o, stats) = compare(src_always, None, 10_000);
+    assert_eq!(o.panic, None);
+    assert!(stats.compiled > 0, "{stats:?}");
+    // Entry 0 (start of `work`) deopts once; entry 1 (loop head) deopts DEOPT_LIMIT + 1 = 65
+    // times before being marked dead, rather than deopting on all 149 back edges.
+    assert_eq!(stats.deopts, 66, "{stats:?}");
+    assert_eq!(stats.entries, 66, "{stats:?}");
+
+    let src_auto = src_always.replace("work(150, [])", "work(1200, [])");
+    let (o, auto_stats) = compare_auto(&src_auto, None, 10_000);
+    assert_eq!(o.panic, None);
+    assert!(auto_stats.compiled > 0, "{auto_stats:?}");
+    assert_eq!(auto_stats.deopts, 65, "{auto_stats:?}");
+    assert_eq!(auto_stats.entries, 65, "{auto_stats:?}");
+}
+
+/// A native hot loop calling a callee that spawns `go` and suspends with `wait(0.0)` / `join()`,
+/// both on the main fiber and inside a coroutine, produces identical output, trace, and steps.
+#[test]
+fn native_hot_loop_with_coroutines_matches_interpreter() {
+    let src_small = "fn worker(n: int) -> int {
+    let mut s = 0
+    for i in 0..n { s += i }
+    wait(0.0)
+    return s + 1
+}
+fn spawn_and_join(n: int) -> int {
+    let c = go worker(n)
+    wait(0.0)
+    return c.join()
+}
+fn coro_loop(iters: int) -> int {
+    let mut acc = 0
+    for i in 0..iters {
+        acc += spawn_and_join(10 + (i % 5))
+    }
+    return acc
+}
+fn main() {
+    let mut total = 0
+    for i in 0..20 {
+        total += spawn_and_join(8 + (i % 4))
+    }
+    let h = go coro_loop(20)
+    print(total + h.join())
+}
+";
+    let (o, stats) = compare(src_small, None, 10_000);
+    assert_eq!(o.panic, None);
+    assert!(stats.compiled > 0 && stats.entries > 0, "{stats:?}");
+    let steps = o.steps;
+    for budget in (0..=steps).step_by(25).chain([steps - 1, steps]) {
+        compare(src_small, Some(budget), 10_000);
+    }
+
+    let src_auto = src_small.replace("for i in 0..20", "for i in 0..1100");
+    let (o, auto_stats) = compare_auto(&src_auto, None, 10_000);
+    assert_eq!(o.panic, None);
+    assert!(
+        auto_stats.compiled > 0 && auto_stats.entries > 0,
+        "{auto_stats:?}"
+    );
+}
+
+/// Native code running `Op::DropN` with mixed scalar and boxed (string/class/enum) registers,
+/// including `Drop` hooks and or-pattern failures that leave captured slots `Unit`, matches the
+/// interpreter on output, panic, trace, and steps.
+#[test]
+fn native_drop_n_with_mixed_scalar_and_boxed_registers() {
+    let src = "class Boxed { v: int }
+impl Drop for Boxed {
+    fn drop(self) {
+        if self.v < 0 { print(\"neg {self.v}\") }
+    }
+}
+enum Tri {
+    Mk(Boxed, int, Boxed)
+}
+fn drop_mix(n: int) -> int {
+    let mut sum = 0
+    let mut f = 1.25
+    let mut flag = true
+    let tag = \"ok\"
+    for i in 0..n {
+        sum += i
+        f += 0.5
+        flag = !flag
+        let a = Boxed { v: i }
+        let b = (i, tag)
+        let c = Boxed { v: i + 1 }
+        let t = Tri.Mk(Boxed { v: i + 2 }, i % 3, Boxed { v: i + 3 })
+        let matched = match t {
+            Tri.Mk(x, 0, y) | Tri.Mk(x, 1, y) => x.v + y.v
+            Tri.Mk(x, _, y) => x.v + y.v + 10
+        }
+        sum += a.v + b.0 + c.v + matched
+    }
+    if flag { return sum + int(f) }
+    return sum
+}
+fn main() {
+    print(drop_mix(1200))
+}
+";
+    let compiled = compile_source(src).expect("compiles");
+    let dis = compiled
+        .into_iter()
+        .find(|(name, _)| name == "drop_mix")
+        .expect("drop_mix")
+        .1;
+    assert!(dis.contains("DropN "), "expected Op::DropN in:\n{dis}");
+
+    let (o, stats) = compare(src, None, 10_000);
+    assert_eq!(o.panic, None);
+    assert!(stats.compiled > 0 && stats.entries > 0, "{stats:?}");
+
+    let (_, auto_stats) = compare_auto(src, None, 10_000);
+    assert!(
+        auto_stats.compiled > 0 && auto_stats.entries > 0,
+        "{auto_stats:?}"
+    );
+}
+

@@ -361,6 +361,26 @@ fn __list_flat_map[T, U](xs: List[T], f: fn(T) -> List[U]) -> List[U] {
     }
     return out
 }
+fn __list_filter_map[T, U](xs: List[T], f: fn(T) -> U?) -> List[U] {
+    let mut out: List[U] = []
+    for x in xs {
+        match f(x) {
+            some(v) => out.push(v)
+            none => {}
+        }
+    }
+    return out
+}
+fn __list_try_map[T, U, E](xs: List[T], f: fn(T) -> Result[U, E]) -> Result[List[U], E] {
+    let mut out: List[U] = []
+    for x in xs {
+        match f(x) {
+            ok(v) => out.push(v)
+            err(e) => return err(e)
+        }
+    }
+    return ok(out)
+}
 // The loop of core's `merge_order`: runs of `width` elements are merged, the right element going
 // first only when the left is strictly greater, so the comparator is asked in the same order.
 fn __merge_order[T](items: List[T], f: fn(T, T) -> int) -> List[int] {
@@ -493,6 +513,15 @@ fn __list_sort_by_key[T, K: Ord](xs: List[T], f: fn(T) -> K) {
 fn __list_sorted_by[T](xs: List[T], f: fn(T, T) -> int) -> List[T] {
     let order = __sort_order(xs, f)
     return xs.__pick(order)
+}
+fn __list_sorted_by_key[T, K: Ord](xs: List[T], f: fn(T) -> K) -> List[T] {
+    let order = __key_order(xs, f)
+    return xs.__pick(order)
+}
+fn __map_extend[K: Hash + Eq, V](m: Map[K, V], other: Map[K, V]) {
+    for (k, v) in other.entries() {
+        m.insert(k, v)
+    }
 }
 fn __iter_to_list[T](it: Iter[T]) -> List[T] {
     let mut out: List[T] = []
@@ -634,15 +663,33 @@ fn __option_and_then[T, U](o: T?, f: fn(T) -> U?) -> U? {
         none => return none
     }
 }
+fn __option_flatten[T](o: T??) -> T? {
+    match o {
+        some(inner) => return inner
+        none => return none
+    }
+}
 fn __result_map[T, U, E](r: Result[T, E], f: fn(T) -> U) -> Result[U, E] {
     match r {
         ok(v) => return ok(f(v))
         err(e) => return err(e)
     }
 }
+fn __result_map_err[T, E, F](r: Result[T, E], f: fn(E) -> F) -> Result[T, F] {
+    match r {
+        ok(v) => return ok(v)
+        err(e) => return err(f(e))
+    }
+}
 fn __result_and_then[T, U, E](r: Result[T, E], f: fn(T) -> Result[U, E]) -> Result[U, E] {
     match r {
         ok(v) => return f(v)
+        err(e) => return err(e)
+    }
+}
+fn __result_flatten[T, E](r: Result[Result[T, E], E]) -> Result[T, E] {
+    match r {
+        ok(inner) => return inner
         err(e) => return err(e)
     }
 }
@@ -660,9 +707,13 @@ pub(crate) const BUILTIN_FNS: &[(Builtin, &str)] = &[
     (Builtin::ListFold, "__list_fold"),
     (Builtin::ListForEach, "__list_for_each"),
     (Builtin::ListFlatMap, "__list_flat_map"),
+    (Builtin::ListFilterMap, "__list_filter_map"),
+    (Builtin::ListTryMap, "__list_try_map"),
     (Builtin::ListSortBy, "__list_sort_by"),
     (Builtin::ListSortByKey, "__list_sort_by_key"),
     (Builtin::ListSortedBy, "__list_sorted_by"),
+    (Builtin::ListSortedByKey, "__list_sorted_by_key"),
+    (Builtin::MapExtend, "__map_extend"),
     (Builtin::IterToList, "__iter_to_list"),
     (Builtin::IterCount, "__iter_count"),
     (Builtin::IterAny, "__iter_any"),
@@ -686,8 +737,11 @@ pub(crate) const BUILTIN_FNS: &[(Builtin, &str)] = &[
     (Builtin::IterJoin, "__iter_join"),
     (Builtin::OptionMap, "__option_map"),
     (Builtin::OptionAndThen, "__option_and_then"),
+    (Builtin::OptionFlatten, "__option_flatten"),
     (Builtin::ResultMap, "__result_map"),
+    (Builtin::ResultMapErr, "__result_map_err"),
     (Builtin::ResultAndThen, "__result_and_then"),
+    (Builtin::ResultFlatten, "__result_flatten"),
 ];
 
 /// The parsed prelude.

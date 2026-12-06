@@ -361,13 +361,10 @@ fn runner_for(launch: &serde_json::Value, out: &Output) -> Result<Option<PathBuf
         rebuilding: false,
     };
     let sink_out = std::sync::Arc::clone(out);
-    build::set_progress(Some(Box::new(move |line| output_event(&sink_out, line))));
-    let built = build::ensure_runner(&env, &root, &found, options);
-    if let Ok(runner) = &built {
-        delegate::say_interfaces(runner);
-    }
-    build::set_progress(None);
-    Ok(Some(built?.path))
+    let _progress = build::push_progress(Box::new(move |line| output_event(&sink_out, line)));
+    let built = build::ensure_runner(&env, &root, &found, options)?;
+    delegate::say_interfaces(&built);
+    Ok(Some(built.path))
 }
 
 /// Reads requests up to `launch`, then serves the session here or in the project runner.

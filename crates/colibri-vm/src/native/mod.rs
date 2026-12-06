@@ -462,6 +462,23 @@ fn has_loop(chunk: &Chunk) -> bool {
     (0..ops.len()).any(|pc| analysis::landing(&ops, pc, &ops[pc]).is_some())
 }
 
+/// Whether the chunk calls itself directly (`Op::Call` targeting `chunk.fn_id`).
+fn has_self_call(chunk: &Chunk) -> bool {
+    let Some(self_id) = chunk.fn_id else {
+        return false;
+    };
+    chunk.real_code().iter().any(|cell| {
+        matches!(
+            cell.get(),
+            Op::Call { site, .. }
+                if matches!(
+                    chunk.sites.get(usize::from(site)),
+                    Some(crate::bytecode::Site::Call(f)) if *f == self_id
+                )
+        )
+    })
+}
+
 /// Whether an instruction is one that native code enters at (a function start or a loop head):
 /// only for the counter's sake.
 #[inline]
@@ -623,8 +640,9 @@ impl Machine {
             && usize::from(chunk.nregs) <= MAX_REGS
             // A call from native code goes through a helper that costs more than the
             // interpreter's own call, and so does every entry from the interpreter: only a loop
-            // earns its compile when the tier decides by itself (`always` is for tests).
-            && (self.native.mode != NativeMode::Auto || has_loop(chunk))
+            // or a recursive self-call earns its compile when the tier decides by itself (`always`
+            // is for tests).
+            && (self.native.mode != NativeMode::Auto || has_loop(chunk) || has_self_call(chunk))
     }
 
     /// Compiles `chunk` with an entry at `pc` (and at its function start), plus the entries of
@@ -841,5 +859,53 @@ mod tests {
         machine.start_profile(crate::profile::ProfileWeight::Steps);
         assert!(!machine.native_wants(&chunk, 0, false));
         assert!(!machine.native_wants(&chunk, 11, true));
+    }
+
+    #[test]
+    fn native_may_compile_in_auto_accepts_self_recursive_chunks() {
+        use crate::bytecode::Site;
+        use colibri_check::hir::FnId;
+
+        let mut machine = Machine::new(Box::new(std::io::sink()), 64);
+        machine.set_native(NativeMode::Auto);
+
+        // Non-looping, non-recursive chunk is declined in Auto.
+        let plain = dummy_chunk();
+        assert!(!has_self_call(&plain));
+        assert!(!machine.native_may_compile(&plain));
+
+        // Chunk calling another function is still declined in Auto.
+        let mut non_self = dummy_chunk();
+        non_self.fn_id = Some(FnId(1));
+        non_self.code = Box::new([
+            Cell::new(Op::Call {
+                d: 0,
+                base: 0,
+                site: 0,
+            }),
+            Cell::new(Op::ReturnUnit),
+        ]);
+        non_self.spans = Box::new([Span::new(FileId(0), 0, 0); 2]);
+        non_self.sites = Box::new([Site::Call(FnId(2))]);
+        non_self.verified_len = 2;
+        assert!(!has_self_call(&non_self));
+        assert!(!machine.native_may_compile(&non_self));
+
+        // Self-recursive chunk is accepted in Auto.
+        let mut self_rec = dummy_chunk();
+        self_rec.fn_id = Some(FnId(1));
+        self_rec.code = Box::new([
+            Cell::new(Op::Call {
+                d: 0,
+                base: 0,
+                site: 0,
+            }),
+            Cell::new(Op::ReturnUnit),
+        ]);
+        self_rec.spans = Box::new([Span::new(FileId(0), 0, 0); 2]);
+        self_rec.sites = Box::new([Site::Call(FnId(1))]);
+        self_rec.verified_len = 2;
+        assert!(has_self_call(&self_rec));
+        assert!(machine.native_may_compile(&self_rec));
     }
 }

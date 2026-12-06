@@ -1200,3 +1200,86 @@ fn args_check_reports_the_unknown_option_of_the_command_line() {
         "{stderr}"
     );
 }
+
+#[test]
+fn new_creates_gitignore_and_supports_lib_and_dot() {
+    let root = std::env::temp_dir().join(format!("colibri-cli-new-ux-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+
+    // `colibri new --lib <dir>` creates lib.colibri + .gitignore and passes check/test.
+    let lib_dir = root.join("my_lib");
+    std::fs::create_dir_all(&root).unwrap();
+    let out = colibri(&["new", "--lib", lib_dir.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(lib_dir.join("colibri.toml").is_file());
+    assert!(lib_dir.join("lib.colibri").is_file());
+    assert!(!lib_dir.join("main.colibri").exists());
+    let gitignore = std::fs::read_to_string(lib_dir.join(".gitignore")).unwrap();
+    assert_eq!(gitignore, "target/\n.cargo/config.toml\n");
+    let lib_src = std::fs::read_to_string(lib_dir.join("lib.colibri")).unwrap();
+    assert!(lib_src.contains("pub fn "), "{lib_src}");
+    let out = colibri(&["check", lib_dir.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let out = colibri(&["test", lib_dir.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+
+    // `colibri new .` derives package name from cwd and allows non-conflicting existing files.
+    let dot_dir = root.join("dot_pkg");
+    std::fs::create_dir_all(&dot_dir).unwrap();
+    std::fs::write(dot_dir.join("README.md"), "# dot_pkg\n").unwrap();
+    std::fs::write(dot_dir.join(".gitignore"), "custom/\n").unwrap();
+    let out = colibri_command()
+        .args(["new", "."])
+        .current_dir(&dot_dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let manifest = std::fs::read_to_string(dot_dir.join("colibri.toml")).unwrap();
+    assert!(manifest.contains("name = \"dot_pkg\""), "{manifest}");
+    assert!(dot_dir.join("main.colibri").is_file());
+    assert_eq!(
+        std::fs::read_to_string(dot_dir.join(".gitignore")).unwrap(),
+        "custom/\n"
+    );
+    let out = colibri(&["test", dot_dir.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+
+    // Refuses to overwrite existing package files.
+    let out = colibri_command()
+        .args(["new", "."])
+        .current_dir(&dot_dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fmt_diff_prints_unified_diff_without_modifying_files() {
+    let dir = temp_dir("diff");
+    let messy = write(&dir, "messy.colibri", MESSY);
+    let tidy = write(&dir, "tidy.colibri", TIDY);
+
+    let out = colibri(&[
+        "fmt",
+        "--diff",
+        messy.to_str().unwrap(),
+        tidy.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--- "), "{stdout}");
+    assert!(stdout.contains("+++ "), "{stdout}");
+    assert!(stdout.contains("-  print(1);  print(2)"), "{stdout}");
+    assert!(stdout.contains("+    print(1)"), "{stdout}");
+    assert!(stdout.contains("+    print(2)"), "{stdout}");
+    assert!(!stdout.contains("tidy.colibri"), "{stdout}");
+    assert_eq!(std::fs::read_to_string(&messy).unwrap(), MESSY);
+
+    // Exits 0 and prints nothing when already formatted.
+    let out = colibri(&["fmt", "--diff", tidy.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stdout.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}

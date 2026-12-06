@@ -191,6 +191,14 @@ pub fn method(m: NumMethod, num: Num, args: &[Value]) -> Result<Value, Trap> {
                 NumMethod::Round => Value::Float(x.round()),
                 NumMethod::Min => Value::Float(x.min(float_arg(args, 1)?)),
                 NumMethod::Max => Value::Float(x.max(float_arg(args, 1)?)),
+                NumMethod::Clamp => {
+                    let lo = float_arg(args, 1)?;
+                    let hi = float_arg(args, 2)?;
+                    if lo > hi || lo.is_nan() || hi.is_nan() {
+                        return Err(format!("clamp: the range {lo}..{hi} is empty"));
+                    }
+                    Value::Float(x.clamp(lo, hi))
+                }
                 NumMethod::IsNan => Value::Bool(x.is_nan()),
                 _ => return Err("an ill-typed float method".to_string()),
             })
@@ -200,7 +208,7 @@ pub fn method(m: NumMethod, num: Num, args: &[Value]) -> Result<Value, Trap> {
                 Some(Value::F32(x)) => *x,
                 _ => return Err("an ill-typed f32 method".to_string()),
             };
-            let other = || match args.get(1) {
+            let f32_arg = |i: usize| match args.get(i) {
                 Some(Value::F32(y)) => Ok(*y),
                 _ => Err("an ill-typed f32 method".to_string()),
             };
@@ -210,8 +218,16 @@ pub fn method(m: NumMethod, num: Num, args: &[Value]) -> Result<Value, Trap> {
                 NumMethod::Floor => Value::F32(x.floor()),
                 NumMethod::Ceil => Value::F32(x.ceil()),
                 NumMethod::Round => Value::F32(x.round()),
-                NumMethod::Min => Value::F32(x.min(other()?)),
-                NumMethod::Max => Value::F32(x.max(other()?)),
+                NumMethod::Min => Value::F32(x.min(f32_arg(1)?)),
+                NumMethod::Max => Value::F32(x.max(f32_arg(1)?)),
+                NumMethod::Clamp => {
+                    let lo = f32_arg(1)?;
+                    let hi = f32_arg(2)?;
+                    if lo > hi || lo.is_nan() || hi.is_nan() {
+                        return Err(format!("clamp: the range {lo}..{hi} is empty"));
+                    }
+                    Value::F32(x.clamp(lo, hi))
+                }
                 NumMethod::IsNan => Value::Bool(x.is_nan()),
                 _ => return Err("an ill-typed f32 method".to_string()),
             })
@@ -260,6 +276,14 @@ fn int_method(m: NumMethod, ty: IntTy, args: &[Value]) -> Result<Value, Trap> {
         NumMethod::Abs => make(checked(ty, a.checked_abs())?),
         NumMethod::Min => make(a.min(other()?)),
         NumMethod::Max => make(a.max(other()?)),
+        NumMethod::Clamp => {
+            let lo = other()?;
+            let hi = args.get(2).and_then(int_of).ok_or_else(ill)?;
+            if lo > hi {
+                return Err(format!("clamp: the range {lo}..{hi} is empty"));
+            }
+            make(a.clamp(lo, hi))
+        }
         NumMethod::Pow => {
             let exp = other()?;
             if exp < 0 {
@@ -373,6 +397,116 @@ mod tests {
         assert_eq!(
             method(NumMethod::WrappingSub, u8_, &sub),
             Ok(Value::Int(251))
+        );
+    }
+
+    #[test]
+    fn clamp_handles_ranges_traps_and_nans() {
+        assert_eq!(
+            method(
+                NumMethod::Clamp,
+                Num::INT,
+                &[Value::Int(5), Value::Int(0), Value::Int(10)]
+            ),
+            Ok(Value::Int(5))
+        );
+        assert_eq!(
+            method(
+                NumMethod::Clamp,
+                Num::INT,
+                &[Value::Int(-3), Value::Int(0), Value::Int(10)]
+            ),
+            Ok(Value::Int(0))
+        );
+        assert_eq!(
+            method(
+                NumMethod::Clamp,
+                Num::INT,
+                &[Value::Int(25), Value::Int(0), Value::Int(10)]
+            ),
+            Ok(Value::Int(10))
+        );
+        assert_eq!(
+            method(
+                NumMethod::Clamp,
+                Num::Int(IntTy::U64),
+                &[Value::U64(u64::MAX), Value::U64(10), Value::U64(100)]
+            ),
+            Ok(Value::U64(100))
+        );
+        assert!(
+            method(
+                NumMethod::Clamp,
+                Num::INT,
+                &[Value::Int(5), Value::Int(10), Value::Int(0)]
+            )
+            .is_err()
+        );
+
+        assert_eq!(
+            method(
+                NumMethod::Clamp,
+                Num::Float,
+                &[Value::Float(1.5), Value::Float(0.0), Value::Float(1.0)]
+            ),
+            Ok(Value::Float(1.0))
+        );
+        assert_eq!(
+            method(
+                NumMethod::Clamp,
+                Num::Float,
+                &[Value::Float(-0.5), Value::Float(0.0), Value::Float(1.0)]
+            ),
+            Ok(Value::Float(0.0))
+        );
+        match method(
+            NumMethod::Clamp,
+            Num::Float,
+            &[Value::Float(f64::NAN), Value::Float(0.0), Value::Float(1.0)],
+        ) {
+            Ok(Value::Float(v)) => assert!(v.is_nan()),
+            other => panic!("expected NaN, got {other:?}"),
+        }
+        assert!(
+            method(
+                NumMethod::Clamp,
+                Num::Float,
+                &[Value::Float(0.5), Value::Float(2.0), Value::Float(1.0)]
+            )
+            .is_err()
+        );
+        assert!(
+            method(
+                NumMethod::Clamp,
+                Num::Float,
+                &[Value::Float(0.5), Value::Float(f64::NAN), Value::Float(1.0)]
+            )
+            .is_err()
+        );
+        assert!(
+            method(
+                NumMethod::Clamp,
+                Num::Float,
+                &[Value::Float(0.5), Value::Float(0.0), Value::Float(f64::NAN)]
+            )
+            .is_err()
+        );
+
+        assert_eq!(
+            method(
+                NumMethod::Clamp,
+                Num::F32,
+                &[Value::F32(3.5), Value::F32(1.0), Value::F32(2.0)]
+            ),
+            Ok(Value::F32(2.0))
+        );
+        assert!(
+            method(
+                NumMethod::Clamp,
+                Num::F32,
+                &[Value::F32(1.0), Value::F32(2.0), Value::F32(1.0)]
+            )
+            .is_err()
         );
     }
 }

@@ -324,6 +324,29 @@ pub struct TypeRegistry {
     /// bare type name that the default module does not declare means the one named module
     /// that does (see [`TypeRegistry::define_as`]).
     pub(crate) host_side: bool,
+    /// Incremental undo state captured while a registration transaction is active, so failed
+    /// registrations roll back in O(changes) instead of cloning the whole registry on every call.
+    undo: Option<RegistryUndo>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RegistryUndo {
+    rust_names_added: Vec<AnyTypeId>,
+    moved_owners: Vec<(usize, Option<String>)>,
+    aliases_before_move: Option<Vec<(String, String, usize, String)>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct RegistryCheckpoint {
+    decls_len: usize,
+    events_len: usize,
+    classes_len: usize,
+    aliases_len: usize,
+    conflicts_len: usize,
+    moved: bool,
+    last_class: Option<usize>,
+    current_module: Option<String>,
+    prev_undo: Option<RegistryUndo>,
 }
 
 impl TypeRegistry {
@@ -331,13 +354,72 @@ impl TypeRegistry {
         Self::default()
     }
 
+    /// Starts an undoable edit on this registry. Pair with [`TypeRegistry::commit`] or
+    /// [`TypeRegistry::rollback`].
+    pub(crate) fn checkpoint(&mut self) -> RegistryCheckpoint {
+        let prev_undo = self.undo.replace(RegistryUndo::default());
+        RegistryCheckpoint {
+            decls_len: self.decls.len(),
+            events_len: self.events.len(),
+            classes_len: self.classes.len(),
+            aliases_len: self.aliases.len(),
+            conflicts_len: self.conflicts.len(),
+            moved: self.moved.get(),
+            last_class: self.last_class,
+            current_module: self.current_module.clone(),
+            prev_undo,
+        }
+    }
+
+    pub(crate) fn commit(&mut self, cp: RegistryCheckpoint) {
+        self.current_module = cp.current_module;
+        let current = self.undo.take();
+        self.undo = cp.prev_undo;
+        if let (Some(outer), Some(inner)) = (&mut self.undo, current) {
+            outer.rust_names_added.extend(inner.rust_names_added);
+            if outer.aliases_before_move.is_none() {
+                outer.aliases_before_move = inner.aliases_before_move;
+            }
+            outer.moved_owners.extend(inner.moved_owners);
+        }
+    }
+
+    pub(crate) fn rollback(&mut self, cp: RegistryCheckpoint) {
+        if let Some(undo) = self.undo.take() {
+            if let Some(aliases) = undo.aliases_before_move {
+                self.aliases = aliases;
+            }
+            for (j, old_owner) in undo.moved_owners.into_iter().rev() {
+                self.decl_modules[j] = old_owner;
+            }
+            for id in undo.rust_names_added {
+                self.rust_names.remove(&id);
+            }
+        }
+        self.decls.truncate(cp.decls_len);
+        self.decl_modules.truncate(cp.decls_len);
+        self.decl_scope.truncate(cp.decls_len);
+        self.decl_rust.truncate(cp.decls_len);
+        self.events.truncate(cp.events_len);
+        self.classes.truncate(cp.classes_len);
+        self.aliases.truncate(cp.aliases_len);
+        self.conflicts.truncate(cp.conflicts_len);
+        self.moved.set(cp.moved);
+        self.last_class = cp.last_class;
+        self.current_module = cp.current_module;
+        self.undo = cp.prev_undo;
+    }
+
     /// Tells the name of the Rust type `id` (`std::any::type_name`), so that a message about
     /// two different Rust types with one Colibri name can name both. What
     /// `#[colibri::export(value)]` does before it describes the type.
     pub fn name_rust_type(&mut self, id: AnyTypeId, name: &str) {
-        self.rust_names
-            .entry(id)
-            .or_insert_with(|| name.to_string());
+        if let std::collections::hash_map::Entry::Vacant(e) = self.rust_names.entry(id) {
+            e.insert(name.to_string());
+            if let Some(undo) = &mut self.undo {
+                undo.rust_names_added.push(id);
+            }
+        }
     }
 
     /// How a message names the Rust type `id`.
@@ -636,6 +718,12 @@ impl TypeRegistry {
         } else {
             // The type moves to `current`; the module that had it names it by an alias like
             // any other, and so does every alias that pointed at the old owner.
+            if let Some(undo) = &mut self.undo {
+                if undo.aliases_before_move.is_none() {
+                    undo.aliases_before_move = Some(self.aliases.clone());
+                }
+                undo.moved_owners.push((j, self.decl_modules[j].clone()));
+            }
             self.decl_modules[j] = (new_owner != DEFAULT_MODULE).then(|| new_owner.clone());
             for a in self.aliases.iter_mut().filter(|a| a.2 == j) {
                 a.3 = new_owner.clone();
@@ -1046,5 +1134,43 @@ mod tests {
         reg.define_struct("V", vec![("y", TypeDesc::F32)]);
         assert_eq!(reg.conflicts.len(), 1);
         assert_eq!(reg.decls.len(), 1);
+    }
+
+    #[test]
+    fn checkpoint_rollback_restores_moved_owners_aliases_and_rust_names() {
+        struct Shared;
+        struct Extra;
+
+        let mut reg = TypeRegistry::new();
+        reg.current_module = Some("zeta".to_string());
+        reg.name_rust_type(AnyTypeId::of::<Shared>(), "Shared");
+        reg.define_struct_of(AnyTypeId::of::<Shared>(), "Shared", vec![]);
+        reg.current_module = None;
+        assert_eq!(reg.owner_of(0), "zeta");
+        assert!(reg.aliases.is_empty());
+        assert!(!reg.moved.get());
+
+        // An edit that moves the owner to `alpha`, adds an extra type, and hits a conflict.
+        let cp = reg.checkpoint();
+        reg.current_module = Some("alpha".to_string());
+        reg.name_rust_type(AnyTypeId::of::<Shared>(), "Shared");
+        reg.define_struct_of(AnyTypeId::of::<Shared>(), "Shared", vec![]);
+        reg.name_rust_type(AnyTypeId::of::<Extra>(), "Extra");
+        reg.define_struct_of(AnyTypeId::of::<Extra>(), "Extra", vec![]);
+        reg.conflicts.push("boom".to_string());
+        assert_eq!(reg.owner_of(0), "alpha");
+        assert!(reg.moved.get());
+        assert_eq!(reg.decls.len(), 2);
+
+        reg.rollback(cp);
+        assert_eq!(reg.owner_of(0), "zeta");
+        assert!(reg.aliases.is_empty());
+        assert!(!reg.moved.get());
+        assert_eq!(reg.decls.len(), 1);
+        assert_eq!(reg.events.len(), 1);
+        assert!(reg.conflicts.is_empty());
+        assert!(reg.current_module.is_none());
+        assert!(reg.rust_names.contains_key(&AnyTypeId::of::<Shared>()));
+        assert!(!reg.rust_names.contains_key(&AnyTypeId::of::<Extra>()));
     }
 }

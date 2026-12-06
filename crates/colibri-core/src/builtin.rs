@@ -101,6 +101,8 @@ pub fn work_of(op: Builtin, recv: Option<&Value>) -> Option<usize> {
             | B::ListSort
             | B::ListSortBy
             | B::ListSortByKey
+            | B::ListFilterMap
+            | B::ListTryMap
             | B::ListMin
             | B::ListMax
             | B::ListSum
@@ -108,6 +110,7 @@ pub fn work_of(op: Builtin, recv: Option<&Value>) -> Option<usize> {
             | B::ListZip
             | B::ListSorted
             | B::ListSortedBy
+            | B::ListSortedByKey
             | B::ListDedup
             | B::ListChunks
             | B::ListWindows
@@ -131,6 +134,9 @@ pub fn work_of(op: Builtin, recv: Option<&Value>) -> Option<usize> {
             | B::StrTrim
             | B::StrTrimStart
             | B::StrTrimEnd
+            | B::StrTrimMatches
+            | B::StrTrimStartMatches
+            | B::StrTrimEndMatches
             | B::StrStripPrefix
             | B::StrStripSuffix
             | B::StrLines
@@ -150,6 +156,8 @@ pub fn work_of(op: Builtin, recv: Option<&Value>) -> Option<usize> {
             | B::BytesToStr
             | B::BytesToStrLossy
             | B::BytesFind
+            | B::BytesRFind
+            | B::BytesFindFrom
             | B::BytesContains
             | B::StrToBytes
     );
@@ -322,9 +330,13 @@ pub trait Builtins: Engine {
             | Builtin::ListFold
             | Builtin::ListForEach
             | Builtin::ListFlatMap
+            | Builtin::ListFilterMap
+            | Builtin::ListTryMap
             | Builtin::ListSortBy
             | Builtin::ListSortByKey
             | Builtin::ListSortedBy
+            | Builtin::ListSortedByKey
+            | Builtin::MapExtend
             | Builtin::IterToList
             | Builtin::IterCount
             | Builtin::IterAny
@@ -348,8 +360,11 @@ pub trait Builtins: Engine {
             | Builtin::IterJoin
             | Builtin::OptionMap
             | Builtin::OptionAndThen
+            | Builtin::OptionFlatten
             | Builtin::ResultMap
-            | Builtin::ResultAndThen => {
+            | Builtin::ResultMapErr
+            | Builtin::ResultAndThen
+            | Builtin::ResultFlatten => {
                 return Err(self.internal(
                     fiber,
                     span,
@@ -385,6 +400,8 @@ pub trait Builtins: Engine {
             | Builtin::BytesStartsWith
             | Builtin::BytesEndsWith
             | Builtin::BytesFind
+            | Builtin::BytesRFind
+            | Builtin::BytesFindFrom
             | Builtin::BytesContains => return self.bytes_op(fiber, op, args, span),
             Builtin::BytesBuilderPush
             | Builtin::BytesBuilderPushBytes
@@ -455,6 +472,9 @@ pub trait Builtins: Engine {
             | Builtin::StrTrim
             | Builtin::StrTrimStart
             | Builtin::StrTrimEnd
+            | Builtin::StrTrimMatches
+            | Builtin::StrTrimStartMatches
+            | Builtin::StrTrimEndMatches
             | Builtin::StrStripPrefix
             | Builtin::StrStripSuffix
             | Builtin::StrRepeat

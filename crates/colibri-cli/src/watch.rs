@@ -68,7 +68,7 @@ pub fn run(file: &Path, args: Vec<String>) -> ExitCode {
                     "waiting for a change"
                 }
             };
-            vm.cancel_coroutines();
+            vm.teardown_run();
             note(ended);
         }
         // Whatever ended the program, an edit starts it again from fresh module state.

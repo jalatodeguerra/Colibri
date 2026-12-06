@@ -32,7 +32,7 @@ use crate::tasks::{
     Launch, LineWriter, PendingTask, PoolStats, ProgramImage, SharedOut, Submission, TaskDone,
     TaskFailure, TaskPool, WorkerCfg, WorkerLaunch, WorkerOut, WorkerSetup,
 };
-use crate::types::{SigDesc, TypeDesc, TypeRegistry};
+use crate::types::{RegistryCheckpoint, SigDesc, TypeDesc, TypeRegistry};
 use colibri_core::leaks::Leak;
 use colibri_core::taskrun::TaskSpawner;
 
@@ -556,6 +556,33 @@ impl Drop for BulkGuard<'_> {
     }
 }
 
+/// Rolls a `TypeRegistry` back to its checkpoint if `describe` panics before disarming.
+struct RegistryGuard<'a> {
+    reg: &'a mut TypeRegistry,
+    cp: Option<RegistryCheckpoint>,
+}
+
+impl<'a> RegistryGuard<'a> {
+    fn begin(reg: &'a mut TypeRegistry, module: &str) -> Self {
+        let cp = reg.checkpoint();
+        reg.current_module = (module != DEFAULT_MODULE).then(|| module.to_string());
+        RegistryGuard { reg, cp: Some(cp) }
+    }
+
+    fn disarm(mut self) -> RegistryCheckpoint {
+        self.reg.current_module = None;
+        self.cp.take().expect("checkpoint taken once")
+    }
+}
+
+impl Drop for RegistryGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(cp) = self.cp.take() {
+            self.reg.rollback(cp);
+        }
+    }
+}
+
 impl Drop for Vm {
     fn drop(&mut self) {
         // The engine goes after this, and shuts the program down: the handle must be let go
@@ -958,44 +985,51 @@ impl Vm {
                 "the module `{module}` already has an item with this name"
             )));
         }
-        // Describe into a copy, so a failed registration leaves nothing behind.
-        let mut registry = self.registry.clone();
-        registry.current_module = (module != DEFAULT_MODULE).then(|| module.to_string());
-        let sig = describe(&mut registry);
-        registry.current_module = None;
-        if let Some(conflict) = registry.conflicts.first() {
-            return Err(fail(conflict.clone()));
-        }
-        if let Some(names) = &names
-            && names.len() != sig.params.len()
-        {
-            return Err(fail(format!(
-                "the function takes {} parameter(s) but {} name(s) were given",
-                sig.params.len(),
-                names.len()
-            )));
-        }
-        self.host_fns.push(HostFnEntry {
-            module: module.to_string(),
-            name: name.to_string(),
-            sig,
-            raw,
-            requires: None,
-            positional: names.is_none(),
-            names,
-            typed: false,
-            deprecated: None,
-            no_await: false,
-        });
-        let before = std::mem::replace(&mut self.registry, registry);
+        // Edit in place under a checkpoint, so a failed (or panicking) registration rolls
+        // back without cloning the whole registry on every call.
+        let cp = {
+            let guard = RegistryGuard::begin(&mut self.registry, module);
+            let sig = describe(guard.reg);
+            let cp = guard.disarm();
+            if let Some(conflict) = self.registry.conflicts.first() {
+                let message = conflict.clone();
+                self.registry.rollback(cp);
+                return Err(fail(message));
+            }
+            if let Some(names) = &names
+                && names.len() != sig.params.len()
+            {
+                let message = format!(
+                    "the function takes {} parameter(s) but {} name(s) were given",
+                    sig.params.len(),
+                    names.len()
+                );
+                self.registry.rollback(cp);
+                return Err(fail(message));
+            }
+            self.host_fns.push(HostFnEntry {
+                module: module.to_string(),
+                name: name.to_string(),
+                sig,
+                raw,
+                requires: None,
+                positional: names.is_none(),
+                names,
+                typed: false,
+                deprecated: None,
+                no_await: false,
+            });
+            cp
+        };
         let added = self.note_module(module);
         // Whatever the names or types, what is printed must read back.
         if let Err(message) = self.validate_registration(module) {
             self.host_fns.pop();
-            self.registry = before;
+            self.registry.rollback(cp);
             self.forget_module(module, added);
             return Err(fail(message));
         }
+        self.registry.commit(cp);
         let index = self.host_fns.len() - 1;
         Ok(Registration { vm: self, index })
     }
@@ -1054,21 +1088,25 @@ impl Vm {
             return Err(Error::AlreadyLoaded);
         }
         Self::check_module_name(module).map_err(fail)?;
-        let mut registry = self.registry.clone();
-        registry.current_module = (module != DEFAULT_MODULE).then(|| module.to_string());
-        describe(&mut registry);
-        registry.current_module = None;
-        if let Some(conflict) = registry.conflicts.first() {
-            return Err(fail(conflict.clone()));
-        }
-        let before = std::mem::replace(&mut self.registry, registry);
+        let cp = {
+            let guard = RegistryGuard::begin(&mut self.registry, module);
+            describe(guard.reg);
+            let cp = guard.disarm();
+            if let Some(conflict) = self.registry.conflicts.first() {
+                let message = conflict.clone();
+                self.registry.rollback(cp);
+                return Err(fail(message));
+            }
+            cp
+        };
         let added = self.note_module(module);
         // Whatever the names, what is printed must read back.
         if let Err(message) = self.validate_registration(module) {
-            self.registry = before;
+            self.registry.rollback(cp);
             self.forget_module(module, added);
             return Err(fail(message));
         }
+        self.registry.commit(cp);
         Ok(())
     }
 
@@ -1115,17 +1153,26 @@ impl Vm {
                 short(used)
             )));
         }
-        let before = self.registry.clone();
-        match self.registry.uses.iter_mut().find(|(m, _)| m == user) {
-            Some((_, list)) => list.push(used.to_string()),
-            None => self
-                .registry
-                .uses
-                .push((user.to_string(), vec![used.to_string()])),
-        }
+        let pushed_entry = match self.registry.uses.iter_mut().find(|(m, _)| m == user) {
+            Some((_, list)) => {
+                list.push(used.to_string());
+                false
+            }
+            None => {
+                self.registry
+                    .uses
+                    .push((user.to_string(), vec![used.to_string()]));
+                true
+            }
+        };
         let added = self.note_module(user);
         if let Err(message) = self.validate_registration(user) {
-            self.registry = before;
+            if pushed_entry {
+                self.registry.uses.pop();
+            } else if let Some((_, list)) = self.registry.uses.iter_mut().find(|(m, _)| m == user)
+            {
+                list.pop();
+            }
             self.forget_module(user, added);
             return Err(fail(message));
         }
@@ -2736,6 +2783,17 @@ impl Vm {
     /// is gone afterwards, and function handles with it.
     pub fn shutdown(&mut self) {
         self.reload = None;
+        self.teardown_run();
+    }
+
+    /// Tears down the current program run — cancelling coroutines, draining worker tasks, and
+    /// releasing module-level values in reverse initialisation order — while keeping the reload
+    /// watch state (`reload_changed` / `reload_changed_with`) intact so callers like watch mode
+    /// can free open resources while idling for edits and hot-reload afterward.
+    pub fn teardown_run(&mut self) {
+        if let Some(r) = self.reload.as_mut() {
+            r.fingerprint = None;
+        }
         self.launch.set_image(None);
         if self.track_leaks {
             // The leak detector runs in every isolate, and a worker's report comes to this `Vm`

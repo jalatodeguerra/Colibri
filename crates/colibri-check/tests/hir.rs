@@ -702,13 +702,20 @@ fn the_closure_built_ins_have_a_body_written_in_colibri() {
         Builtin::ListFold,
         Builtin::ListForEach,
         Builtin::ListFlatMap,
+        Builtin::ListFilterMap,
+        Builtin::ListTryMap,
         Builtin::ListSortBy,
         Builtin::ListSortByKey,
         Builtin::ListSortedBy,
+        Builtin::ListSortedByKey,
+        Builtin::MapExtend,
         Builtin::OptionMap,
         Builtin::OptionAndThen,
+        Builtin::OptionFlatten,
         Builtin::ResultMap,
+        Builtin::ResultMapErr,
         Builtin::ResultAndThen,
+        Builtin::ResultFlatten,
     ] {
         assert!(listed.contains(&b), "{b:?} has no prelude function");
     }
@@ -939,4 +946,168 @@ fn main() {
     );
     assert!(checked.program.is_some());
 }
+
+#[test]
+fn phase_3_3_builtins_typecheck_with_inference_and_checks() {
+    let src = "\
+struct Item {
+    name: str
+    score: int
+}
+
+fn parse_even(n: int) -> int? {
+    if n % 2 == 0 { return some(n / 2) }
+    return none
+}
+
+fn check_pos(n: int) -> Result[int, str] {
+    if n > 0 { return ok(n) }
+    return err(\"non-positive\")
+}
+
+fn main() {
+    // Result.map_err & Result.flatten
+    let r1: Result[int, str] = err(404).map_err(fn(code) => \"err:{code}\")
+    let r2: Result[Result[int, str], str] = ok(ok(1))
+    let r3: Result[int, str] = r2.flatten()
+    let r4: Result[int, str] = ok(ok(2)).flatten()
+    let r_inferred = err(\"boom\")
+    let r5: Result[int, str] = r_inferred.flatten()
+
+    // Option.flatten
+    let o1: int?? = some(some(10))
+    let o2: int? = o1.flatten()
+    let o_inferred = none
+    let o3: int? = o_inferred.flatten()
+
+    // List.sorted_by_key, filter_map, try_map
+    let items = [Item { name: \"b\", score: 2 }, Item { name: \"a\", score: 1 }]
+    let sorted = items.sorted_by_key(fn(it) => it.score)
+    let evens: List[int] = [1, 2, 3, 4].filter_map(parse_even)
+    let positives: Result[List[int], str] = [1, 2, 3].try_map(check_pos)
+
+    // Map.extend
+    let m1 = {\"a\": 1}
+    let m2 = {\"b\": 2}
+    m1.extend(m2)
+
+    // Bytes.find_from & Bytes.rfind
+    let b = \"abcabc\".to_bytes()
+    let pat = \"bc\".to_bytes()
+    let i1: int? = b.find_from(pat, 2)
+    let i2: int? = b.rfind(pat)
+
+    // str.trim_*_matches
+    let s1: str = \"--hi--\".trim_matches(\"-\")
+    let s2: str = \"--hi--\".trim_start_matches(\"-\")
+    let s3: str = \"--hi--\".trim_end_matches(\"-\")
+
+    // int/float/u8/f32 clamp
+    let c1: int = 15.clamp(0, 10)
+    let c2: float = 1.5.clamp(0.0, 1.0)
+    let c3: u8 = u8(200).clamp(u8(10), u8(100))
+    let c4: f32 = f32(3.0).clamp(f32(0.0), f32(2.0))
+
+    print(r1)
+    print(r3)
+    print(r4)
+    print(r5)
+    print(o2)
+    print(o3)
+    print(sorted.len())
+    print(evens.len())
+    print(positives)
+    print(m1.len())
+    print(i1)
+    print(i2)
+    print(s1 + s2 + s3)
+    print(c1 + int(c3))
+    print(c2 + float(c4))
+}
+";
+    let (prog, messages) = check(src);
+    assert!(messages.is_empty(), "{messages:?}");
+    let prog = prog.expect("program checks");
+
+    // Verify Result.flatten, Option.flatten, Map.extend, etc. resolved to the expected Builtins.
+    let main = body_of(&prog, "main");
+    let mut calls: Vec<Builtin> = Vec::new();
+    fn collect_calls(b: &Block, out: &mut Vec<Builtin>) {
+        fn walk_expr(e: &Expr, out: &mut Vec<Builtin>) {
+            match &e.kind {
+                ExprKind::Call(c) => {
+                    if let Callee::Intrinsic(Intrinsic::Builtin(op)) = c.callee {
+                        out.push(op);
+                    }
+                    for arg in &c.args {
+                        if let Arg::Value(v) = arg {
+                            walk_expr(v, out);
+                        }
+                    }
+                }
+                ExprKind::Binary(_, a, b) => {
+                    walk_expr(a, out);
+                    walk_expr(b, out);
+                }
+                _ => {}
+            }
+        }
+        for s in &b.stmts {
+            match &s.kind {
+                StmtKind::Let { init, .. } | StmtKind::Expr(init) => walk_expr(init, out),
+                _ => {}
+            }
+        }
+    }
+    collect_calls(&main.block, &mut calls);
+    for expected in [
+        Builtin::ResultMapErr,
+        Builtin::ResultFlatten,
+        Builtin::OptionFlatten,
+        Builtin::ListSortedByKey,
+        Builtin::ListFilterMap,
+        Builtin::ListTryMap,
+        Builtin::MapExtend,
+        Builtin::BytesFindFrom,
+        Builtin::BytesRFind,
+        Builtin::StrTrimMatches,
+        Builtin::StrTrimStartMatches,
+        Builtin::StrTrimEndMatches,
+    ] {
+        assert!(calls.contains(&expected), "missing {expected:?} in {calls:?}");
+    }
+}
+
+#[test]
+fn flatten_and_map_extend_and_sorted_by_key_reject_invalid_types() {
+    // Non-nested Result cannot call flatten.
+    let (p, msgs) = check("fn main() {\n    let r: Result[int, str] = ok(1)\n    print(r.flatten())\n}\n");
+    assert!(p.is_none());
+    assert!(msgs.iter().any(|m| m.contains("no method `flatten`")), "{msgs:?}");
+
+    // Mismatched Result error types cannot flatten.
+    let (p, msgs) = check(
+        "fn main() {\n    let inner: Result[int, int] = ok(1)\n    let outer: Result[Result[int, int], str] = ok(inner)\n    print(outer.flatten())\n}\n",
+    );
+    assert!(p.is_none());
+    assert!(msgs.iter().any(|m| m.contains("matching error types")), "{msgs:?}");
+
+    // Non-nested Option cannot call flatten.
+    let (p, msgs) = check("fn main() {\n    let o: int? = some(1)\n    print(o.flatten())\n}\n");
+    assert!(p.is_none());
+    assert!(msgs.iter().any(|m| m.contains("no method `flatten`")), "{msgs:?}");
+
+    // Const map cannot be mutated with extend.
+    let (p, msgs) = check("const M: Map[str, int] = {\"a\": 1}\nfn main() {\n    M.extend({\"b\": 2})\n}\n");
+    assert!(p.is_none());
+    assert!(msgs.iter().any(|m| m.contains("constant")), "{msgs:?}");
+
+    // sorted_by_key requires Ord key.
+    let (p, msgs) = check(
+        "struct NoOrd { xs: List[int] }\nfn main() {\n    let xs = [1, 2]\n    print(xs.sorted_by_key(fn(n) => NoOrd { xs: [n] }))\n}\n",
+    );
+    assert!(p.is_none());
+    assert!(msgs.iter().any(|m| m.contains("ordered with `<`")), "{msgs:?}");
+}
+
 

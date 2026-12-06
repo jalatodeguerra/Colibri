@@ -191,15 +191,8 @@ fn export_struct(options: &Options, paths: &Paths, item: ItemStruct) -> Result<T
     let text = name.unraw().to_string();
     let field_texts: Vec<String> = names.iter().map(|n| n.unraw().to_string()).collect();
     let indices: Vec<usize> = (0..names.len()).collect();
-    let copy_check = quote_spanned! {name.span()=>
-        const _: fn() = || {
-            fn assert_copy<T: ::core::marker::Copy>() {}
-            assert_copy::<#name>();
-        };
-    };
     Ok(quote! {
         #item
-        #copy_check
         impl #private::RefParam for #name {
             type Owned = #name;
         }
@@ -937,16 +930,26 @@ mod tests {
     }
 
     #[test]
-    fn a_value_struct_converts_field_by_field_and_asserts_copy() {
+    fn a_value_struct_converts_field_by_field_without_requiring_copy() {
         let out = run(
             "value",
             "#[derive(Clone, Copy)] pub struct Vec3 { pub x: f32, pub y: f32 }",
         );
         assert!(out.contains("define_struct"), "{out}");
-        assert!(out.contains("assert_copy"), "{out}");
+        assert!(!out.contains("assert_copy"), "{out}");
         assert!(out.contains("new_struct"), "{out}");
         assert!(out.contains("colibri_runtime"), "{out}");
         assert!(!out.contains("compile_error"), "{out}");
+
+        let non_copy = run(
+            "value",
+            "#[derive(Clone)] pub struct Config { pub host: String, pub ports: Vec<i64>, pub label: Option<String> }",
+        );
+        assert!(non_copy.contains("define_struct_of"), "{non_copy}");
+        assert!(non_copy.contains("new_struct_of"), "{non_copy}");
+        assert!(non_copy.contains("RefParam for Config"), "{non_copy}");
+        assert!(!non_copy.contains("assert_copy"), "{non_copy}");
+        assert!(!non_copy.contains("compile_error"), "{non_copy}");
     }
 
     #[test]
@@ -1245,6 +1248,8 @@ mod tests {
     fn value_types_and_enums_can_be_borrowed() {
         let out = run("value", "#[derive(Clone, Copy)] struct P { pub x: f32 }");
         assert!(out.contains("RefParam for P"), "{out}");
+        let non_copy = run("value", "struct Config { pub host: String }");
+        assert!(non_copy.contains("RefParam for Config"), "{non_copy}");
         let out = run("value", "enum E { A }");
         assert!(out.contains("RefParam for E"), "{out}");
     }

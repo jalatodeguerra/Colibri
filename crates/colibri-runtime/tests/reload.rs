@@ -752,3 +752,104 @@ fn an_edit_that_changes_what_a_closure_captures_restarts() {
         other => panic!("expected a restart, got {other:?}"),
     }
 }
+
+#[test]
+fn teardown_run_drops_module_handles_and_allows_reload_afterward() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Handle {
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl colibri::HostType for Handle {
+        const NAME: &'static str = "Handle";
+        fn describe(d: &mut colibri::TypeBuilder<'_, Self>) {
+            d.method("ping", [], |_: &Handle| 1i64);
+        }
+    }
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let dir = tree(
+        "teardown-run",
+        &[(
+            "a.colibri",
+            "let h = open()\nfn waiter() {\n    wait(10.0)\n}\nfn main() {\n    go waiter()\n    print(\"v1:{h.ping()}\")\n}\n",
+        )],
+    );
+    let _cleanup = RemoveOnDrop(dir.clone());
+
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
+    let drops_for_fn = Arc::clone(&drops);
+    vm.register_fn("open", move || Handle {
+        drops: Arc::clone(&drops_for_fn),
+    })
+    .unwrap();
+
+    vm.load_file(dir.join("a.colibri")).unwrap();
+    vm.run_main().unwrap();
+    assert_eq!(out.contents(), "v1:1\n");
+    assert_eq!(vm.host_object_count(), 1);
+    assert_eq!(vm.coroutine_count(), 1);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+    // Tearing down the run frees module-level handles and cancels coroutines without
+    // clearing reload watch state.
+    vm.teardown_run();
+    assert_eq!(vm.coroutine_count(), 0);
+    assert_eq!(vm.host_object_count(), 0);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+    // No edit yet -> still Unchanged.
+    assert!(matches!(
+        vm.reload_changed_with(ReloadOptions {
+            force_restart: true,
+        })
+        .unwrap(),
+        ReloadOutcome::Unchanged
+    ));
+
+    // Edit the file on disk and reload afterward.
+    write(
+        &dir,
+        "a.colibri",
+        "let h = open()\nfn waiter() {\n    wait(10.0)\n}\nfn main() {\n    print(\"v2:{h.ping()}\")\n}\n",
+    );
+    match vm
+        .reload_changed_with(ReloadOptions {
+            force_restart: true,
+        })
+        .unwrap()
+    {
+        ReloadOutcome::Restarted { .. } => {}
+        other => panic!("expected Restarted after teardown_run, got {other:?}"),
+    }
+    vm.run_main().unwrap();
+    assert_eq!(out.contents(), "v1:1\nv2:1\n");
+    assert_eq!(vm.host_object_count(), 1);
+
+    // Full shutdown drops the new handle and clears reload state.
+    vm.shutdown();
+    assert_eq!(vm.host_object_count(), 0);
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+    write(
+        &dir,
+        "a.colibri",
+        "let h = open()\nfn main() {\n    print(\"v3\")\n}\n",
+    );
+    assert!(matches!(
+        vm.reload_changed_with(ReloadOptions {
+            force_restart: true,
+        })
+        .unwrap(),
+        ReloadOutcome::Unchanged
+    ));
+}
+

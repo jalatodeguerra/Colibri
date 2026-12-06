@@ -471,3 +471,136 @@ print(version())
     r.unwrap();
     assert_eq!(out, "true\ntrue\nv1\n");
 }
+
+#[colibri::export(value)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Endpoint {
+    pub host: String,
+    pub payload: colibri::Bytes,
+}
+
+#[colibri::export(value)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    pub host: String,
+    pub ports: Vec<i64>,
+    pub label: Option<String>,
+    pub endpoint: Endpoint,
+}
+
+#[colibri::export(value)]
+#[derive(Debug, PartialEq)]
+pub struct NoCloneNote {
+    pub title: String,
+    pub tags: Vec<String>,
+}
+
+#[colibri::export]
+pub fn echo_config(cfg: Config) -> Config {
+    cfg
+}
+
+#[colibri::export]
+pub fn summarize_config(cfg: &Config) -> String {
+    let ports: Vec<String> = cfg.ports.iter().map(ToString::to_string).collect();
+    let label = cfg.label.as_deref().unwrap_or("<none>");
+    format!(
+        "{}:[{}]:{}:{}:{}",
+        cfg.host,
+        ports.join(","),
+        label,
+        cfg.endpoint.host,
+        cfg.endpoint.payload.len()
+    )
+}
+
+#[colibri::export]
+pub fn format_note(note: NoCloneNote) -> String {
+    format!("{}:{}", note.title, note.tags.join("/"))
+}
+
+#[test]
+fn non_copy_value_structs_round_trip_mutate_and_check_interface() {
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
+    echo_config::register(&mut vm).unwrap();
+    summarize_config::register(&mut vm).unwrap();
+    format_note::register(&mut vm).unwrap();
+
+    let text = vm.interface_text();
+    assert!(
+        text.contains("struct Endpoint { host: str, payload: Bytes }\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("struct Config { host: str, ports: List[int], label: Option[str], endpoint: Endpoint }\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("struct NoCloneNote { title: str, tags: List[str] }\n"),
+        "{text}"
+    );
+
+    let iface = Interface::from_text("cfg.cbi", &text).unwrap();
+    assert_eq!(iface.canonical_text(), text);
+
+    vm.load_source(
+        "cfg.colibri",
+        r#"
+fn build(host: str, port: int) -> Config {
+    return Config {
+        host: host,
+        ports: [port, port + 1],
+        label: some("primary"),
+        endpoint: Endpoint { host: "127.0.0.1", payload: "hi".to_bytes() },
+    }
+}
+
+fn bump(mut cfg: Config, extra: int) -> Config {
+    cfg.host = "updated.local"
+    cfg.ports.push(extra)
+    cfg.label = none
+    return echo_config(cfg)
+}
+
+fn main() {
+    let c = build("api.local", 8080)
+    print(summarize_config(c))
+    let updated = bump(c, 9090)
+    print(summarize_config(updated))
+    print(format_note(NoCloneNote { title: "hello", tags: ["a", "b"] }))
+}
+"#,
+    )
+    .unwrap_or_else(|e| panic!("{}", e.render(false)));
+    vm.run_main().unwrap();
+    assert_eq!(
+        out.contents(),
+        "api.local:[8080,8081]:primary:127.0.0.1:2\nupdated.local:[8080,8081,9090]:<none>:127.0.0.1:2\nhello:a/b\n"
+    );
+
+    let bump = vm.get_fn::<(Config, i64), Config>("bump").unwrap();
+    let input = Config {
+        host: "rust.local".to_string(),
+        ports: vec![80, 443],
+        label: Some("prod".to_string()),
+        endpoint: Endpoint {
+            host: "10.0.0.1".to_string(),
+            payload: colibri::Bytes(vec![1, 2, 3]),
+        },
+    };
+    let returned = bump.call(&mut vm, (input, 8443)).unwrap();
+    assert_eq!(
+        returned,
+        Config {
+            host: "updated.local".to_string(),
+            ports: vec![80, 443, 8443],
+            label: None,
+            endpoint: Endpoint {
+                host: "10.0.0.1".to_string(),
+                payload: colibri::Bytes(vec![1, 2, 3]),
+            },
+        }
+    );
+}
+
