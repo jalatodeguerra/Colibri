@@ -5047,12 +5047,12 @@ fn std_source_modules_hover_and_complete_but_have_no_location_and_no_rename() {
     let (l, col) = pos_of(text, "vec2(3");
     assert_eq!(
         hover_text(&c.hover(&file, l, col)),
-        "```colibri\nfn std.vec.vec2(x: float, y: float) -> vec2\n```"
+        "```colibri\nfn std.vec.vec2(x: float, y: float) -> vec2\n```\n\n---\n\n`vec2(x, y, ..)`: an untyped literal, an `f32` or a `float` is accepted, rounded to `f32`."
     );
     let (l, col) = pos_of(text, "len()");
     assert_eq!(
         hover_text(&c.hover(&file, l, col)),
-        "```colibri\nfn std.vec.vec2.len(self) -> f32\n```"
+        "```colibri\nfn std.vec.vec2.len(self) -> f32\n```\n\n---\n\nThe length, the square root of `len_sq`."
     );
     let (l, col) = pos_of(text, "x + n");
     assert_eq!(
@@ -5107,5 +5107,202 @@ fn std_source_modules_hover_and_complete_but_have_no_location_and_no_rename() {
             "{err}"
         );
     }
+    c.shutdown();
+}
+
+#[test]
+fn hover_shows_doc_comments_and_stdlib_docs() {
+    let dir = temp_dir("hover_docs");
+    let file = dir.join("a.colibri");
+    let src = "\
+import fs
+import math
+import rand
+
+/// A 2D point.
+struct Point {
+    /// Horizontal coordinate.
+    x: float
+    y: float
+}
+
+impl Point {
+    /// Scales the point by `k`.
+    fn scale(self, k: float) -> Point => Point { x: self.x * k, y: self.y * k }
+}
+
+/// Computes the sum of two ints.
+fn add(a: int, b: int) -> int => a + b
+
+fn take(p: Point) -> float => p.x
+
+fn main() {
+    let p = Point { x: 1.0, y: 2.0 }
+    let q = p.scale(2.0)
+    let total = add(1, 2)
+    let root = math.sqrt(4.0)
+    let pi = math.PI
+    let stat = fs.stat(\".\").expect(\"stat\")
+    let sz = stat.size
+    let fs_err = fs.Error.NotFound
+    let rng = rand.Rng.new(1)
+    let n = rng.int(0, 10)
+    print(\"{take(q)} {total} {root} {pi} {sz} {fs_err} {n}\")
+}
+";
+    let mut c = Client::start(Some(&dir), Value::Null);
+    c.open(&file, src);
+    assert!(c.diags(&file).is_empty(), "{:?}", c.diags(&file));
+
+    let shown = |c: &mut Client, needle: &str| {
+        let (l, col) = pos_of(src, needle);
+        hover_text(&c.hover(&file, l, col))
+    };
+
+    // User doc comments: function, struct literal, type annotation, field, method.
+    assert_eq!(
+        shown(&mut c, "add(1"),
+        "```colibri\nfn add(a: int, b: int) -> int\n```\n\n---\n\nComputes the sum of two ints."
+    );
+    assert_eq!(
+        shown(&mut c, "Point { x: 1.0"),
+        "```colibri\nstruct Point\n```\n\n---\n\nA 2D point."
+    );
+    assert_eq!(
+        shown(&mut c, "Point) -> float"),
+        "```colibri\nstruct Point\n```\n\n---\n\nA 2D point."
+    );
+    assert_eq!(
+        shown(&mut c, "x\n\nfn main"),
+        "```colibri\nx: float\n```\n\n---\n\nHorizontal coordinate."
+    );
+    assert_eq!(
+        shown(&mut c, "scale(2.0)"),
+        "```colibri\nfn Point.scale(self, k: float) -> Point\n```\n\n---\n\nScales the point by `k`."
+    );
+
+    // Rust stdlib docs: function, constant, field, enum variant, associated fn, method.
+    assert_eq!(
+        shown(&mut c, "sqrt(4.0)"),
+        "```colibri\nfn sqrt(x: float) -> float\n```\n\n---\n\nThe square root of `x`; `nan` for a negative number."
+    );
+    assert_eq!(
+        shown(&mut c, "PI\n"),
+        "```colibri\nlet PI: float\n```\n\n---\n\nThe ratio of a circle's circumference to its diameter."
+    );
+    assert_eq!(
+        shown(&mut c, "size\n"),
+        "```colibri\nsize: int\n```\n\n---\n\nThe size in bytes."
+    );
+    assert_eq!(
+        shown(&mut c, "NotFound"),
+        "```colibri\nfs.Error.NotFound: fs.Error\n```\n\n---\n\nThe file or folder is not there."
+    );
+    assert_eq!(
+        shown(&mut c, "new(1)"),
+        "```colibri\nfn Rng.new(seed: int) -> rand.Rng\n```\n\n---\n\nA generator for `seed`. Any seed is fine, zero included."
+    );
+    assert_eq!(
+        shown(&mut c, "int(0, 10)"),
+        "```colibri\nfn Rng.int(self, lo: int, hi: int) -> int\n```\n\n---\n\nAn `int` from `lo` up to but not including `hi`. An empty range (`lo` not below `hi`) is a panic."
+    );
+
+    c.shutdown();
+}
+
+#[test]
+fn completion_handles_char_literals_escaped_backslashes_and_line_comment_stars() {
+    let dir = temp_dir("complete_edge_cases");
+    let file = dir.join("a.colibri");
+    let mut c = Client::start(Some(&dir), Value::Null);
+
+    // Char-literal member completion: `'a'.|`
+    let char_src = "fn main() {\n    'a'.\n}\n";
+    c.open(&file, char_src);
+    let items = c.complete_after(&file, char_src, "'a'.");
+    let names = labels(&items);
+    assert!(names.contains(&"to_str") && names.contains(&"clone"), "{names:?}");
+
+    // String ending with an escaped backslash: `"\\".|`
+    let slash_src = "fn main() {\n    \"\\\\\".\n}\n";
+    c.change(&file, slash_src);
+    let items = c.complete_after(&file, slash_src, "\"\\\\\".");
+    let names = labels(&items);
+    assert!(names.contains(&"len") && names.contains(&"contains"), "{names:?}");
+
+    // `/*` inside a `//` line comment does not suppress completion on the next line.
+    let comment_src = "fn main() {\n    let local_val = 1\n    // /*\n    loc\n}\n";
+    c.change(&file, comment_src);
+    let items = c.complete_after(&file, comment_src, "    loc");
+    let names = labels(&items);
+    assert!(names.contains(&"local_val"), "{names:?}");
+
+    c.shutdown();
+}
+
+#[test]
+fn qualified_struct_and_enum_patterns_resolve_for_definition_and_references() {
+    let dir = temp_dir("qualified_patterns");
+    let m_src = "\
+pub struct Point { pub x: int, pub y: int }
+pub enum Color { Red, Blue }
+";
+    let m_file = write(&dir, "m.colibri", m_src);
+    let main_src = "\
+import m
+
+fn inspect_point(p: m.Point) -> int {
+    match p {
+        m.Point { x, y } => return x + y
+    }
+}
+
+fn inspect_color(c: m.Color) -> int {
+    match c {
+        m.Color.Red => return 1
+        m.Color.Blue => return 2
+    }
+}
+
+fn main() {
+    let pt = m.Point { x: 1, y: 2 }
+    print(\"{inspect_point(pt)} {inspect_color(m.Color.Red)}\")
+}
+";
+    let main_file = write(&dir, "main.colibri", main_src);
+    let mut c = Client::start(Some(&dir), Value::Null);
+    c.open(&main_file, main_src);
+    assert!(c.diags(&main_file).is_empty(), "{:?}", c.diags(&main_file));
+
+    // Go-to-definition from `m.Point { x, y }` pattern.
+    let (l, col) = pos_of(main_src, "Point { x, y }");
+    let (pl, pc) = pos_of(m_src, "Point {");
+    assert_eq!(
+        location(&c.definition(&main_file, l, col)),
+        (uri(&m_file), pl as u64, pc as u64, pc as u64 + 5)
+    );
+
+    // Go-to-definition from `m.Color.Red` pattern (`Color` and `Red`).
+    let (l, col) = pos_of(main_src, "Color.Red =>");
+    let (cl, cc) = pos_of(m_src, "Color {");
+    assert_eq!(
+        location(&c.definition(&main_file, l, col)),
+        (uri(&m_file), cl as u64, cc as u64, cc as u64 + 5)
+    );
+    let (l, col) = pos_of(main_src, "Red =>");
+    let (rl, rc) = pos_of(m_src, "Red,");
+    assert_eq!(
+        location(&c.definition(&main_file, l, col)),
+        (uri(&m_file), rl as u64, rc as u64, rc as u64 + 3)
+    );
+
+    // References to `Color.Red` find declaration, pattern use, and expression use.
+    let refs = c.references(&main_file, pos_of(main_src, "Red =>"), true);
+    assert_eq!(refs.len(), 3, "{refs:?}");
+
+    // References to `Point` find declaration, type annotation, pattern, and struct literal.
+    let refs = c.references(&main_file, pos_of(main_src, "Point { x, y }"), true);
+    assert_eq!(refs.len(), 4, "{refs:?}");
+
     c.shutdown();
 }

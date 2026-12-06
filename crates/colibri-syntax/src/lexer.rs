@@ -1,6 +1,5 @@
 //! The lexer (DESIGN §3, §12): source text to raw tokens, newlines included.
 
-use crate::token::OPERATORS;
 use crate::{Diagnostic, FileId, Span, StrLit, StrPart, Token, TokenKind};
 
 /// Lexes `src` into raw tokens (with `Newline`, without implicit terminators).
@@ -226,17 +225,94 @@ impl<'a> Lexer<'a> {
 
     fn operator(&mut self) {
         let start = self.pos;
-        let rest = self.rest();
-        if let Some((text, kind)) = OPERATORS.iter().find(|(text, _)| rest.starts_with(text)) {
-            self.pos += text.len();
-            self.push(kind.clone(), start);
-        } else if let Some(c) = self.bump() {
-            self.error(Diagnostic::error(
-                format!("unexpected character `{}`", c.escape_debug()),
-                self.span(start, self.pos),
-            ));
-            self.push(TokenKind::Error, start);
-        }
+        let bytes = self.rest().as_bytes();
+        let (len, kind) = match bytes.first().copied() {
+            Some(b'(') => (1, TokenKind::LParen),
+            Some(b')') => (1, TokenKind::RParen),
+            Some(b'[') => (1, TokenKind::LBracket),
+            Some(b']') => (1, TokenKind::RBracket),
+            Some(b'{') => (1, TokenKind::LBrace),
+            Some(b'}') => (1, TokenKind::RBrace),
+            Some(b',') => (1, TokenKind::Comma),
+            Some(b':') => (1, TokenKind::Colon),
+            Some(b';') => (1, TokenKind::Semi),
+            Some(b'?') => (1, TokenKind::Question),
+            Some(b'@') => (1, TokenKind::At),
+            Some(b'~') => (1, TokenKind::Tilde),
+            Some(b'.') => match bytes.get(1) {
+                Some(b'.') if bytes.get(2) == Some(&b'=') => (3, TokenKind::DotDotEq),
+                Some(b'.') => (2, TokenKind::DotDot),
+                _ => (1, TokenKind::Dot),
+            },
+            Some(b'-') => match bytes.get(1) {
+                Some(b'>') => (2, TokenKind::Arrow),
+                Some(b'=') => (2, TokenKind::MinusEq),
+                _ => (1, TokenKind::Minus),
+            },
+            Some(b'=') => match bytes.get(1) {
+                Some(b'=') => (2, TokenKind::EqEq),
+                Some(b'>') => (2, TokenKind::FatArrow),
+                _ => (1, TokenKind::Eq),
+            },
+            Some(b'!') => match bytes.get(1) {
+                Some(b'=') => (2, TokenKind::NotEq),
+                _ => (1, TokenKind::Bang),
+            },
+            Some(b'<') => match bytes.get(1) {
+                Some(b'<') if bytes.get(2) == Some(&b'=') => (3, TokenKind::ShlEq),
+                Some(b'<') => (2, TokenKind::Shl),
+                Some(b'=') => (2, TokenKind::LtEq),
+                _ => (1, TokenKind::Lt),
+            },
+            Some(b'>') => match bytes.get(1) {
+                Some(b'>') if bytes.get(2) == Some(&b'=') => (3, TokenKind::ShrEq),
+                Some(b'>') => (2, TokenKind::Shr),
+                Some(b'=') => (2, TokenKind::GtEq),
+                _ => (1, TokenKind::Gt),
+            },
+            Some(b'+') => match bytes.get(1) {
+                Some(b'=') => (2, TokenKind::PlusEq),
+                _ => (1, TokenKind::Plus),
+            },
+            Some(b'*') => match bytes.get(1) {
+                Some(b'=') => (2, TokenKind::StarEq),
+                _ => (1, TokenKind::Star),
+            },
+            Some(b'/') => match bytes.get(1) {
+                Some(b'=') => (2, TokenKind::SlashEq),
+                _ => (1, TokenKind::Slash),
+            },
+            Some(b'%') => match bytes.get(1) {
+                Some(b'=') => (2, TokenKind::PercentEq),
+                _ => (1, TokenKind::Percent),
+            },
+            Some(b'&') => match bytes.get(1) {
+                Some(b'&') => (2, TokenKind::AndAnd),
+                Some(b'=') => (2, TokenKind::AmpEq),
+                _ => (1, TokenKind::Amp),
+            },
+            Some(b'|') => match bytes.get(1) {
+                Some(b'|') => (2, TokenKind::OrOr),
+                Some(b'=') => (2, TokenKind::PipeEq),
+                _ => (1, TokenKind::Pipe),
+            },
+            Some(b'^') => match bytes.get(1) {
+                Some(b'=') => (2, TokenKind::CaretEq),
+                _ => (1, TokenKind::Caret),
+            },
+            _ => {
+                if let Some(c) = self.bump() {
+                    self.error(Diagnostic::error(
+                        format!("unexpected character `{}`", c.escape_debug()),
+                        self.span(start, self.pos),
+                    ));
+                    self.push(TokenKind::Error, start);
+                }
+                return;
+            }
+        };
+        self.pos += len;
+        self.push(kind, start);
     }
 
     // ---- numbers ----

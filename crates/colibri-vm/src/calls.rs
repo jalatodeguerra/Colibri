@@ -316,6 +316,14 @@ impl Machine {
             return Err(self.internal(fiber, span, "an interface call without its site"));
         };
         let at = base + usize::from(a);
+        let key = match &fiber.regs[at] {
+            Value::Dyn(dv) => Some(IcKey::Impl(dv.impl_id)),
+            other => runtime_key(other).map(IcKey::Type),
+        };
+        let cached = s
+            .cache
+            .get()
+            .filter(|e| e.epoch == self.epoch && Some(e.key) == key);
         let current = std::mem::replace(&mut fiber.regs[at], Value::Unit);
         let (impl_id, inner) = match current {
             Value::Dyn(mut rc) => {
@@ -337,7 +345,11 @@ impl Machine {
                 (Some(id), inner)
             }
             other => {
-                let id = self.impl_for(&other, s.iface);
+                let id = if cached.is_some() {
+                    None
+                } else {
+                    self.impl_for(&other, s.iface)
+                };
                 (id, other)
             }
         };
@@ -353,7 +365,21 @@ impl Machine {
             return Ok(());
         }
         Self::put_reg(fiber, at + 1, inner);
-        let Some(f) = self.target_of(impl_id, s.method) else {
+        let target = match cached {
+            Some(e) => e.target,
+            None => {
+                let target = self.target_of(impl_id, s.method);
+                if let Some(key) = key {
+                    s.cache.set(Some(IcEntry {
+                        epoch: self.epoch,
+                        key,
+                        target,
+                    }));
+                }
+                target
+            }
+        };
+        let Some(f) = target else {
             return Err(self.internal(fiber, span, "a derived method that changes its receiver"));
         };
         let callee = self.callee_chunk(fiber, chunk, pc, f)?;
@@ -433,18 +459,23 @@ impl Machine {
     ) -> Result<(), Ctl> {
         let span = chunk.spans[pc - 1];
         let at = base + usize::from(a);
-        let Value::Dyn(rc) = std::mem::replace(&mut fiber.regs[at], Value::Unit) else {
+        let Value::Dyn(mut rc) = std::mem::replace(&mut fiber.regs[at], Value::Unit) else {
             return Err(self.internal(fiber, span, "not an interface value"));
         };
         let impl_id = rc.impl_id;
-        let inner = match Rc::try_unwrap(rc) {
-            Ok(mut dv) => std::mem::replace(&mut dv.val, Value::Unit),
-            Err(rc) => rc.val.clone(),
+        // Reuse the DynVal shell in-place when uniquely owned, matching `op_call_iface_inout`.
+        let inner = match Rc::get_mut(&mut rc) {
+            Some(dv) => std::mem::replace(&mut dv.val, Value::Unit),
+            None => {
+                let inner = rc.val.clone();
+                rc = Rc::new(DynVal {
+                    impl_id,
+                    val: Value::Unit,
+                });
+                inner
+            }
         };
-        fiber.regs[at] = Value::Dyn(Rc::new(DynVal {
-            impl_id,
-            val: Value::Unit,
-        }));
+        fiber.regs[at] = Value::Dyn(rc);
         let wr = base + usize::from(w);
         Self::put_reg(fiber, wr, inner);
         let Some(f) = self.target_of(Some(impl_id), 0) else {

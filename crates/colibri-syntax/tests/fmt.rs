@@ -1041,3 +1041,46 @@ fn a_bare_or_return_keeps_its_trailing_comment() {
         "fn f() -> int {\n    let n = g() or {\n        return 0 // keep me\n    }\n    n\n}\n",
     );
 }
+
+#[test]
+fn commented_empty_maps_and_units_preserve_comments() {
+    check("let m = { /* c */ : }", "let m = {/* c */ :}\n");
+    check(
+        "let m = {\n    // c\n    :\n}",
+        "let m = {\n    // c\n    :\n}\n",
+    );
+    check("let u = ( /* c */ )", "let u = (\n    /* c */\n)\n");
+    check("let u = (\n    // c\n)", "let u = (\n    // c\n)\n");
+    check(
+        "fn f() -> ( /* c */ ) {\n    (\n        /* c2 */\n    )\n}",
+        "fn f() -> (\n    /* c */\n) {\n    (\n        /* c2 */\n    )\n}\n",
+    );
+    check(
+        "match x {\n    ( /* c */ ) => 1\n    B => 2\n}",
+        "match x {\n    (\n        /* c */\n    ) => 1\n    B => 2\n}\n",
+    );
+}
+
+#[test]
+fn struct_update_with_comment_between_dots_and_base_preserves_comments() {
+    let out = fmt("let q = Point { x: 1, .. /* c */ p }");
+    assert!(out.contains("/* c */"), "{out}");
+    assert!(out.contains("..p"), "{out}");
+    check(&out, &out);
+
+    let multiline = fmt("let q = Point {\n    x: 1,\n    .. /* c */ p,\n}");
+    assert!(multiline.contains("/* c */"), "{multiline}");
+    assert!(multiline.contains("..p,"), "{multiline}");
+    check(&multiline, &multiline);
+}
+
+#[test]
+fn module_call_followed_by_method_keeps_module_call_as_chain_head() {
+    let payload = "a_long_payload_value_that_makes_the_whole_call_exceed_the_100_column_line_width";
+    let src = format!("fs.write(path, {payload}).expect(\"seed\")");
+    assert!(src.len() > 100);
+    check(
+        &src,
+        &format!("fs.write(path, {payload})\n    .expect(\"seed\")\n"),
+    );
+}

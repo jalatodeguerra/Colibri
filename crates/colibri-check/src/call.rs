@@ -1,6 +1,8 @@
 //! Checking calls: resolving the callee, matching arguments to parameters (named and default
 //! arguments become positional), and keeping evaluation order stable.
 
+use std::rc::Rc;
+
 use colibri_syntax::ast::{self, ExprKind};
 use colibri_syntax::{Diagnostic, Span};
 
@@ -125,15 +127,8 @@ impl FnCtx<'_, '_> {
             ExprKind::Field { name, .. } => {
                 matches!(name.name.as_str(), "is" | "as")
                     // `p.cast[u8]()` on a `ptr[T]`, unless some struct has a field `cast`.
-                    || (name.name == "cast"
-                        && !self
-                            .ck
-                            .types
-                            .iter()
-                            .any(|t| t.fields().iter().any(|f| f.name == "cast")))
-                    || self.ck.methods.iter().any(|((_, n), f)| {
-                        n == &name.name && !self.ck.fns[f.0 as usize].generics.is_empty()
-                    })
+                    || (name.name == "cast" && !self.ck.has_cast_field)
+                    || self.ck.generic_method_names.contains(&name.name)
             }
             _ => false,
         }
@@ -768,28 +763,19 @@ impl FnCtx<'_, '_> {
         span: Span,
     ) -> Expr {
         self.add_dep(Dep::Fn(f), span);
-        let info = &self.ck.fns[f.0 as usize];
-        let (name, params, ret, poisoned, generics, self_ty, host) = (
-            info.name.clone(),
-            info.params.clone(),
-            info.ret.clone(),
-            info.is_poisoned(),
-            info.generics.clone(),
-            info.self_ty.clone(),
-            info.host.clone(),
-        );
-        if poisoned {
+        let info = Rc::clone(&self.ck.fns[f.0 as usize]);
+        if info.is_poisoned() {
             self.check_args_loosely(args);
             return self.error_expr(span);
         }
-        if let Some(host) = &host {
-            let module = &self.ck.mods[self.ck.fns[f.0 as usize].module.0 as usize];
+        if let Some(host) = &info.host {
+            let module = &self.ck.mods[info.module.0 as usize];
             // A function of a named module reads as it is written: `fs.read`.
             let shown = if module.kind == crate::modules::ModKind::Host {
                 let short = module.name.rsplit('.').next().unwrap_or(&module.name);
-                format!("{short}.{name}")
+                format!("{short}.{}", info.name)
             } else {
-                name.clone()
+                info.name.clone()
             };
             self.check_host_capability(&shown, host, span);
             if host.positional
@@ -798,27 +784,45 @@ impl FnCtx<'_, '_> {
                 self.check_args_loosely(args);
                 self.ck.report(
                     Diagnostic::error(
-                        format!("`{name}` takes positional arguments only"),
+                        format!("`{}` takes positional arguments only", info.name),
                         named.value.span,
                     )
                     .with_hint("a host function registered as a closure has unnamed parameters"),
                 );
-                return self.error_expr_typed(span, ret);
+                return self.error_expr_typed(span, info.ret.clone());
             }
         }
-        let outer = generics.len() - self.own_generic_count(f);
-        let Some((type_args, map)) = self.instantiate(&generics, outer, explicit, &name, span)
+        let outer = info.generics.len() - self.own_generic_count(f);
+        let Some((type_args, map)) =
+            self.instantiate(&info.generics, outer, explicit, &info.name, span)
         else {
             self.check_args_loosely(args);
             return self.error_expr(span);
         };
-        if let (Some(owner), Some(self_ty)) = (&owner, &self_ty) {
+        if let (Some(owner), Some(self_ty)) = (&owner, &info.self_ty) {
             let _ = self.infer.unify(&self_ty.subst(&map), owner);
         }
-        let params: Vec<ParamInfo<'_>> = params.into_iter().map(|p| subst_param(p, &map)).collect();
-        let ret = ret.subst(&map);
-        self.too_many_hint = self.with_variant_hint(f, &name, params.len(), args);
-        let bound = self.bind_args(&name, &params, args, span, 0);
+        let subst_params: Vec<ParamInfo<'_>>;
+        let params: &[ParamInfo<'_>] = if map.is_empty() {
+            &info.params
+        } else {
+            subst_params = info
+                .params
+                .iter()
+                .map(|p| ParamInfo {
+                    name: p.name.clone(),
+                    ty: p.ty.subst(&map),
+                    span: p.span,
+                    default: p.default,
+                    mutable: p.mutable,
+                    module: p.module,
+                })
+                .collect();
+            &subst_params
+        };
+        let ret = info.ret.subst(&map);
+        self.too_many_hint = self.with_variant_hint(f, &info.name, params.len(), args);
+        let bound = self.bind_args(&info.name, params, args, span, 0);
         self.too_many_hint = None;
         let Some(bound) = bound else {
             return self.error_expr_typed(span, ret);
@@ -831,10 +835,10 @@ impl FnCtx<'_, '_> {
                 && self.is_plain_struct(&place.ty)
             {
                 self.passed_to_mut_param
-                    .insert((self.frame_id, l), (name.clone(), arg.expr.span));
+                    .insert((self.frame_id, l), (info.name.clone(), arg.expr.span));
             }
         }
-        let callee = match host {
+        let callee = match &info.host {
             Some(host) => Callee::Host(host.id),
             None => Callee::Fn(f),
         };
@@ -1283,6 +1287,32 @@ impl FnCtx<'_, '_> {
     /// Returns the argument expressions in parameter order and the statements that fill the
     /// temporaries (with the locals they declare).
     pub(crate) fn order_args(&mut self, bound: Vec<Bound>) -> (Vec<Expr>, Vec<Stmt>, Vec<LocalId>) {
+        // Fast path: when explicit arguments are already in strictly increasing source order and
+        // precede all defaults, evaluation order equals parameter order and no hoisting is needed.
+        let mut in_order = true;
+        let mut seen_default = false;
+        let mut prev_source: Option<usize> = None;
+        for b in &bound {
+            match b.source {
+                Some(s) => {
+                    if seen_default || prev_source.is_some_and(|p| p >= s) {
+                        in_order = false;
+                        break;
+                    }
+                    prev_source = Some(s);
+                }
+                None => {
+                    seen_default = true;
+                }
+            }
+        }
+        if in_order {
+            return (
+                bound.into_iter().map(|b| b.expr).collect(),
+                Vec::new(),
+                Vec::new(),
+            );
+        }
         // The evaluation rank each argument should have.
         let explicit = bound.iter().filter(|b| b.source.is_some()).count();
         let mut default_rank = explicit;

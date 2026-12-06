@@ -241,12 +241,14 @@ pub trait Release: Engine {
                 push_children(work, &mut items);
             }
             Value::Map(rc) if Rc::strong_count(&rc) == 1 => {
-                let mut flat: Vec<Value> = rc
-                    .take_all()
-                    .into_iter()
-                    .flat_map(|(k, v)| [k, v])
-                    .collect();
-                push_children(work, &mut flat);
+                for (k, v) in rc.take_all().into_iter().rev() {
+                    if is_container(&v) {
+                        work.push(v);
+                    }
+                    if is_container(&k) {
+                        work.push(k);
+                    }
+                }
             }
             Value::Set(rc) if Rc::strong_count(&rc) == 1 => {
                 let mut items = rc.take_all();

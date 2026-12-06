@@ -105,26 +105,26 @@ pub trait StrOps: Engine {
             return Err(self.internal(fiber, span, "a string method on a non-string"));
         };
         let text: &str = s;
-        let other = match args.get(1) {
-            Some(Value::Str(o)) => Some(Rc::clone(o)),
+        let other: Option<&str> = match args.get(1) {
+            Some(Value::Str(o)) => Some(o),
             _ => None,
         };
-        let need = |this: &Self, fiber: &mut Self::Fiber| match &other {
-            Some(o) => Ok(Rc::clone(o)),
+        let need = |this: &Self, fiber: &mut Self::Fiber| match other {
+            Some(o) => Ok(o),
             None => Err(this.internal(fiber, span, "ill-typed string method")),
         };
         Ok(match op {
             Builtin::StrChars => Value::Iter(IterObj::chars(Rc::clone(s))),
             Builtin::StrBytes => Value::Iter(IterObj::bytes(Rc::clone(s))),
-            Builtin::StrContains => Value::Bool(text.contains(&*need(self, fiber)?)),
-            Builtin::StrStartsWith => Value::Bool(text.starts_with(&*need(self, fiber)?)),
-            Builtin::StrEndsWith => Value::Bool(text.ends_with(&*need(self, fiber)?)),
+            Builtin::StrContains => Value::Bool(text.contains(need(self, fiber)?)),
+            Builtin::StrStartsWith => Value::Bool(text.starts_with(need(self, fiber)?)),
+            Builtin::StrEndsWith => Value::Bool(text.ends_with(need(self, fiber)?)),
             Builtin::StrFind => self.core().option(
-                text.find(&*need(self, fiber)?)
+                text.find(need(self, fiber)?)
                     .map(|i| Value::Int(i as i64)),
             ),
             Builtin::StrRFind => self.core().option(
-                text.rfind(&*need(self, fiber)?)
+                text.rfind(need(self, fiber)?)
                     .map(|i| Value::Int(i as i64)),
             ),
             Builtin::StrFindFrom => {
@@ -135,7 +135,7 @@ pub trait StrOps: Engine {
                 let found = usize::try_from(*start)
                     .ok()
                     .filter(|&i| text.is_char_boundary(i))
-                    .and_then(|i| text[i..].find(&*sub).map(|at| Value::Int((i + at) as i64)));
+                    .and_then(|i| text[i..].find(sub).map(|at| Value::Int((i + at) as i64)));
                 self.core().option(found)
             }
             Builtin::StrIsCharBoundary => {
@@ -183,9 +183,9 @@ pub trait StrOps: Engine {
                     ));
                 }
                 let found = if op == Builtin::StrSplitOnce {
-                    text.split_once(&*sep)
+                    text.split_once(sep)
                 } else {
-                    text.rsplit_once(&*sep)
+                    text.rsplit_once(sep)
                 };
                 self.core()
                     .option(found.map(|(a, b)| Value::tuple(vec![Value::str(a), Value::str(b)])))
@@ -238,7 +238,7 @@ pub trait StrOps: Engine {
                 // separator byte can make about 56 bytes. Count the pieces first, when there is a
                 // limit to ask.
                 if self.core().memory_limit().is_some() {
-                    let pieces = text.matches(&*sep).count() + 1;
+                    let pieces = text.matches(sep).count() + 1;
                     self.mem_reserve(
                         fiber,
                         span,
@@ -254,7 +254,7 @@ pub trait StrOps: Engine {
                     (Some(c), None) if c.is_ascii() => {
                         Value::list(text.split(c).map(Value::str).collect())
                     }
-                    _ => Value::list(text.split(&*sep).map(Value::str).collect()),
+                    _ => Value::list(text.split(sep).map(Value::str).collect()),
                 }
             }
             Builtin::StrTrim => Value::str(text.trim()),
@@ -262,10 +262,10 @@ pub trait StrOps: Engine {
             Builtin::StrTrimEnd => Value::str(text.trim_end()),
             Builtin::StrStripPrefix => self
                 .core()
-                .option(text.strip_prefix(&*need(self, fiber)?).map(Value::str)),
+                .option(text.strip_prefix(need(self, fiber)?).map(Value::str)),
             Builtin::StrStripSuffix => self
                 .core()
-                .option(text.strip_suffix(&*need(self, fiber)?).map(Value::str)),
+                .option(text.strip_suffix(need(self, fiber)?).map(Value::str)),
             Builtin::StrLines => {
                 // Every line is a `Value` and an `Rc<str>` with its prefix, as for `split`.
                 if self.core().memory_limit().is_some() {
@@ -307,7 +307,7 @@ pub trait StrOps: Engine {
             Builtin::StrToUpper => Value::str(&text.to_uppercase()),
             Builtin::StrToLower => Value::str(&text.to_lowercase()),
             Builtin::StrReplace => {
-                let (Some(from), Some(Value::Str(to))) = (other.as_ref(), args.get(2)) else {
+                let (Some(from), Some(Value::Str(to))) = (other, args.get(2)) else {
                     return Err(self.internal(fiber, span, "ill-typed `replace`"));
                 };
                 if from.is_empty() {
@@ -323,7 +323,7 @@ pub trait StrOps: Engine {
                     // The result, and the `Rc<str>` made from it.
                     self.mem_reserve(fiber, span, size.saturating_mul(2))?;
                 }
-                let replaced = text.replace(&**from, to);
+                let replaced = text.replace(from, to);
                 // What was built is what is charged, so a call with no match stays cheap.
                 // The bigger of what was scanned and what was built.
                 let bytes = replaced.len().max(text.len());

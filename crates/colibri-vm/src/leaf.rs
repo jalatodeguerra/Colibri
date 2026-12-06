@@ -28,6 +28,8 @@ use crate::machine::Machine;
 
 /// Registers a leaf program may use.
 const MAX_REGS: usize = 256;
+/// Small stack register file size for typical leaf closures (128 bytes instead of 2 KiB).
+const SMALL_REGS: usize = 16;
 
 /// The scalar kinds of the typed form.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -293,6 +295,7 @@ enum Ins {
 #[derive(Debug)]
 pub(crate) struct Leaf {
     code: Box<[Ins]>,
+    nregs: u16,
     nparams: u8,
     params: [Param; 2],
     ret: Ret,
@@ -302,8 +305,8 @@ pub(crate) struct Leaf {
     max_body_steps: u32,
 }
 
-/// Raw register file: a `u8` indexes it without a bounds check.
-type Regs = [i64; MAX_REGS];
+/// Raw register slice: every index was verified in `Leaf::build`.
+type Regs = [i64];
 
 #[inline(always)]
 fn fl(x: i64) -> f64 {
@@ -393,8 +396,16 @@ impl Leaf {
         }
         let reach = reachable(body)?;
         let mut kinds = Kinds::new(MAX_REGS);
-        let reg =
-            |r: u16| -> Option<usize> { (usize::from(r) < MAX_REGS).then_some(usize::from(r)) };
+        let mut used_regs = nparams;
+        let mut reg = |r: u16| -> Option<usize> {
+            let r = usize::from(r);
+            if r < MAX_REGS {
+                used_regs = used_regs.max(r + 1);
+                Some(r)
+            } else {
+                None
+            }
+        };
         // Pass 1: the kinds. Every operation says what it needs of its operands and gives.
         let mut returns = Vec::new();
         for (j, op) in body.iter().enumerate() {
@@ -813,6 +824,7 @@ impl Leaf {
         }
         Some(Leaf {
             code: code.into_boxed_slice(),
+            nregs: used_regs as u16,
             nparams: nparams as u8,
             params,
             ret,
@@ -1167,9 +1179,36 @@ impl Machine {
         which: Builtin,
         init: Option<Value>,
     ) -> Option<(LeafResult, u64, u64)> {
+        if usize::from(leaf.nregs) <= SMALL_REGS {
+            let mut r = [0i64; SMALL_REGS];
+            Self::leaf_loop_with(list, leaf, which, init, &mut r)
+        } else {
+            Self::leaf_loop_large(list, leaf, which, init)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn leaf_loop_large(
+        list: &Rc<ListObj>,
+        leaf: &Leaf,
+        which: Builtin,
+        init: Option<Value>,
+    ) -> Option<(LeafResult, u64, u64)> {
+        let mut r = [0i64; MAX_REGS];
+        Self::leaf_loop_with(list, leaf, which, init, &mut r)
+    }
+
+    #[inline(always)]
+    fn leaf_loop_with<const N: usize>(
+        list: &Rc<ListObj>,
+        leaf: &Leaf,
+        which: Builtin,
+        init: Option<Value>,
+        r: &mut [i64; N],
+    ) -> Option<(LeafResult, u64, u64)> {
         // The loop holds the list as the prelude's `for` does.
         let _hold = list.iter_hold();
-        let mut r: Regs = [0; MAX_REGS];
         let mut extra = 0u64;
         list.with(|items| {
             let mut calls = 0u64;
@@ -1177,8 +1216,8 @@ impl Machine {
                 Builtin::ListMap => {
                     let mut out = Vec::with_capacity(items.len());
                     for item in items {
-                        let st = leaf.load(0, item, &mut r)?;
-                        let raw = leaf.run(&mut r, [st, None], &mut extra)?;
+                        let st = leaf.load(0, item, r)?;
+                        let raw = leaf.run(r, [st, None], &mut extra)?;
                         out.push(leaf.boxed(raw, [item, item], [st, None])?);
                     }
                     calls = items.len() as u64;
@@ -1187,8 +1226,8 @@ impl Machine {
                 Builtin::ListFilter => {
                     let mut out = Vec::new();
                     for item in items {
-                        let st = leaf.load(0, item, &mut r)?;
-                        let raw = leaf.run(&mut r, [st, None], &mut extra)?;
+                        let st = leaf.load(0, item, r)?;
+                        let raw = leaf.run(r, [st, None], &mut extra)?;
                         if leaf.truth(raw, item, [st, None])? {
                             out.push(item.dup());
                         }
@@ -1200,8 +1239,8 @@ impl Machine {
                     let any = which == Builtin::ListAny;
                     let mut found = !any;
                     for item in items {
-                        let st = leaf.load(0, item, &mut r)?;
-                        let raw = leaf.run(&mut r, [st, None], &mut extra)?;
+                        let st = leaf.load(0, item, r)?;
+                        let raw = leaf.run(r, [st, None], &mut extra)?;
                         calls += 1;
                         if leaf.truth(raw, item, [st, None])? == any {
                             found = any;
@@ -1213,8 +1252,8 @@ impl Machine {
                 Builtin::ListFind | Builtin::ListFindIndex => {
                     let mut hit = None;
                     for (i, item) in items.iter().enumerate() {
-                        let st = leaf.load(0, item, &mut r)?;
-                        let raw = leaf.run(&mut r, [st, None], &mut extra)?;
+                        let st = leaf.load(0, item, r)?;
+                        let raw = leaf.run(r, [st, None], &mut extra)?;
                         calls += 1;
                         if leaf.truth(raw, item, [st, None])? {
                             hit = Some(if which == Builtin::ListFind {
@@ -1247,8 +1286,8 @@ impl Machine {
                     }
                     for item in items {
                         r[0] = acc;
-                        let st = leaf.load(1, item, &mut r)?;
-                        acc = leaf.run(&mut r, [None, st], &mut extra)?;
+                        let st = leaf.load(1, item, r)?;
+                        acc = leaf.run(r, [None, st], &mut extra)?;
                     }
                     calls = items.len() as u64;
                     LeafResult::Value(match leaf.ret {

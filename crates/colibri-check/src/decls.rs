@@ -630,6 +630,9 @@ impl<'a> Checker<'a> {
             field_public.push(f.public || host);
         }
         self.check_field_keys(&fields);
+        if !self.has_cast_field && fields.iter().any(|f| f.name == "cast") {
+            self.has_cast_field = true;
+        }
         self.types[id.0 as usize].kind = if is_class {
             TypeDefKind::Class { fields }
         } else {
@@ -1127,6 +1130,9 @@ impl<'a> Checker<'a> {
                 );
             }
             None => {
+                if !self.fns[id.0 as usize].generics.is_empty() {
+                    self.generic_method_names.insert(name.name.clone());
+                }
                 self.methods.insert((owner, name.name.clone()), id);
             }
         }

@@ -214,7 +214,7 @@ impl FnCtx<'_, '_> {
     /// Reserves the function id of a closure's lifted body.
     fn new_closure_fn(&mut self, span: Span) -> FnId {
         let id = FnId(self.ck.fns.len() as u32);
-        self.ck.fns.push(FnInfo {
+        self.ck.fns.push(std::rc::Rc::new(FnInfo {
             name: format!("<closure in {}>", self.name),
             name_span: span,
             span,
@@ -230,7 +230,7 @@ impl FnCtx<'_, '_> {
             host: None,
             module: self.ck.cur_mod,
             public: false,
-        });
+        }));
         id
     }
 
@@ -509,7 +509,7 @@ impl FnCtx<'_, '_> {
                     module: BASE,
                 })
                 .collect();
-            let info = &mut self.ck.fns[d.f.0 as usize];
+            let info = std::rc::Rc::make_mut(&mut self.ck.fns[d.f.0 as usize]);
             let body = Body {
                 name: info.name.clone(),
                 span: d.span,

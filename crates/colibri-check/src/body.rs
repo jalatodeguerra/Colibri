@@ -1,7 +1,7 @@
 //! Checking one body (a function, an initialiser or the script): scopes, blocks and
 //! statements. Expressions are in [`crate::expr`], calls in [`crate::call`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use colibri_syntax::ast::{self, AssignOp, BindKind, ExprKind, PatKind, StmtKind};
 use colibri_syntax::{Diagnostic, Span};
@@ -856,22 +856,20 @@ impl<'c, 'a> FnCtx<'c, 'a> {
         self.settle_sends();
         self.settle_dyns();
         let obligations = std::mem::take(&mut self.obligations);
-        let mut seen: Vec<(Ty, crate::types::TypeId, Span)> = Vec::new();
+        let mut seen: HashSet<(Ty, crate::types::TypeId, Span)> = HashSet::new();
         for ob in obligations {
             let ty = self.infer.finalize(&ob.ty).0;
             let args: Vec<Ty> = ob.args.iter().map(|a| self.infer.finalize(a).0).collect();
-            let key = (ty.clone(), ob.iface, ob.span);
-            if seen.contains(&key) {
+            if !seen.insert((ty.clone(), ob.iface, ob.span)) {
                 continue;
             }
-            seen.push(key);
             self.ck.check_obligation(&Obligation { ty, args, ..ob });
         }
     }
 
     fn settle_dyns(&mut self) {
         let checks = std::mem::take(&mut self.dyn_checks);
-        let mut seen: Vec<(Ty, crate::types::TypeId, Vec<Ty>, Span)> = Vec::new();
+        let mut seen: HashSet<(Ty, crate::types::TypeId, Vec<Ty>, Span)> = HashSet::new();
         for (ty, iface, args, span) in checks {
             let (ty, ty_unresolved) = self.infer.finalize(&ty);
             let mut args_unresolved = false;
@@ -886,11 +884,9 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             if ty_unresolved || args_unresolved || ty.is_error() || args.iter().any(Ty::is_error) {
                 continue;
             }
-            let key = (ty.clone(), iface, args.clone(), span);
-            if seen.contains(&key) {
+            if !seen.insert((ty.clone(), iface, args.clone(), span)) {
                 continue;
             }
-            seen.push(key);
             if let Err(blame) = self.ck.env().implements(&ty, iface, &args) {
                 self.report_dyn_mismatch(&ty, iface, &args, &blame, span);
             }

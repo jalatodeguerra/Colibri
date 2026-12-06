@@ -48,10 +48,16 @@ const FIBER_POOL_CAP: usize = 16;
 /// `Gone`). A finished coroutine's slot goes on the free list for the next start. The scheduler
 /// keeps the slot index of each coroutine (an `EngineSlot`) and hands it back at every
 /// resumption.
+enum FiberSlot {
+    Stored(Box<VmFiber>),
+    Running,
+    Free,
+}
+
 #[doc(hidden)]
 #[derive(Default)]
 pub struct FiberSlab {
-    slots: Vec<Option<Box<VmFiber>>>,
+    slots: Vec<FiberSlot>,
     free: Vec<u32>,
     /// Fibers of coroutines that ran to their end, emptied, ready for the next start. Boxed
     /// so that a fiber moves in and out of the slab as a pointer, never by value.
@@ -70,14 +76,14 @@ impl FiberSlab {
         match self.free.pop() {
             Some(index) => {
                 debug_assert!(
-                    self.slots[index as usize].is_none(),
+                    matches!(self.slots[index as usize], FiberSlot::Free),
                     "a free slot holds a fiber"
                 );
-                self.slots[index as usize] = Some(fiber);
+                self.slots[index as usize] = FiberSlot::Stored(fiber);
                 index
             }
             None => {
-                self.slots.push(Some(fiber));
+                self.slots.push(FiberSlot::Stored(fiber));
                 (self.slots.len() - 1) as u32
             }
         }
@@ -87,26 +93,41 @@ impl FiberSlab {
     /// is running, or ended).
     #[inline]
     pub fn take(&mut self, slot: u32) -> Option<Box<VmFiber>> {
-        self.slots.get_mut(slot as usize)?.take()
+        let entry = self.slots.get_mut(slot as usize)?;
+        match std::mem::replace(entry, FiberSlot::Running) {
+            FiberSlot::Stored(fiber) => Some(fiber),
+            other => {
+                *entry = other;
+                None
+            }
+        }
     }
 
     /// Puts the fiber of a coroutine that paused back into its slot.
     #[inline]
     pub fn put_back(&mut self, slot: u32, fiber: Box<VmFiber>) {
         let place = &mut self.slots[slot as usize];
-        debug_assert!(place.is_none(), "a slot got a second fiber");
-        *place = Some(fiber);
+        debug_assert!(
+            matches!(place, FiberSlot::Running),
+            "a slot got a second fiber"
+        );
+        *place = FiberSlot::Stored(fiber);
     }
 
     /// The coroutine of `slot` ran to its end and its fiber is gone: the slot is free. In debug
     /// builds a slot that still holds a fiber, or that is already free, is a bug here.
     #[inline]
     pub fn free(&mut self, slot: u32) {
+        let place = &mut self.slots[slot as usize];
         debug_assert!(
-            self.slots[slot as usize].is_none(),
+            !matches!(place, FiberSlot::Stored(_)),
             "a fiber slot was freed while it still holds a fiber"
         );
-        debug_assert!(!self.free.contains(&slot), "a fiber slot was freed twice");
+        debug_assert!(
+            !matches!(place, FiberSlot::Free),
+            "a fiber slot was freed twice"
+        );
+        *place = FiberSlot::Free;
         self.free.push(slot);
     }
 
@@ -122,7 +143,10 @@ impl FiberSlab {
 
     /// The fibers of the paused coroutines.
     pub fn stored(&self) -> impl Iterator<Item = &VmFiber> {
-        self.slots.iter().filter_map(|s| s.as_deref())
+        self.slots.iter().filter_map(|s| match s {
+            FiberSlot::Stored(f) => Some(&**f),
+            _ => None,
+        })
     }
 
     /// How many slots are in use: started and not yet freed, whether the fiber is stored or out
@@ -143,7 +167,9 @@ impl FiberSlab {
 
     /// Whether no fiber is stored (none paused, none left over).
     pub fn is_empty(&self) -> bool {
-        self.slots.iter().all(Option::is_none)
+        self.slots
+            .iter()
+            .all(|s| !matches!(s, FiberSlot::Stored(_)))
     }
 
     /// Drops every stored fiber and empties the slab. What a fiber still holds is plain data

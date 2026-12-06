@@ -274,9 +274,15 @@ impl<'a> Parser<'a> {
     pub(crate) fn found_span(&self) -> Span {
         let span = self.tok().span;
         if span.is_empty() {
-            let end = self.src.len() as u32;
-            let start = span.start.min(end);
-            Span::new(self.file, start, (start + 1).min(end))
+            let mut start = (span.start as usize).min(self.src.len());
+            while start > 0 && !self.src.is_char_boundary(start) {
+                start -= 1;
+            }
+            let end = self.src[start..]
+                .chars()
+                .next()
+                .map_or(start, |c| start + c.len_utf8());
+            Span::new(self.file, start as u32, end as u32)
         } else {
             span
         }
@@ -597,4 +603,36 @@ impl Brackets {
 pub(crate) fn is_keyword(kind: &TokenKind) -> bool {
     kind.fixed_text()
         .is_some_and(|text| TokenKind::keyword(text).is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SourceMap;
+
+    #[test]
+    fn found_span_widens_empty_span_on_utf8_char_boundary() {
+        let src = "😀";
+        let mut map = SourceMap::new();
+        let file = map.add_file("utf8.colibri", src);
+        let tokens = vec![Token {
+            kind: TokenKind::Semi,
+            span: Span::new(file, 0, 0),
+        }];
+        let parser = Parser::new(file, src, tokens);
+        let span = parser.found_span();
+        assert_eq!(span, Span::new(file, 0, 4));
+        assert_eq!(map.slice(span), "😀");
+        assert_eq!(map.line_col(file, span.end), (1, 2));
+
+        // Even an empty span pointing inside a multi-byte character stays on valid boundaries.
+        let inner_tokens = vec![Token {
+            kind: TokenKind::Semi,
+            span: Span::new(file, 2, 2),
+        }];
+        let inner_parser = Parser::new(file, src, inner_tokens);
+        let inner_span = inner_parser.found_span();
+        assert_eq!(inner_span, Span::new(file, 0, 4));
+        assert_eq!(map.slice(inner_span), "😀");
+    }
 }

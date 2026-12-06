@@ -31,8 +31,7 @@ fn main() -> Result[()] {
     let base = "http://{given[0]}"
     for text in given[1..] {
         let body = json.encode(NewNote { text: text })?
-        let r = http
-            .request("POST", "{base}/notes", {"Content-Type": "application/json"}, body)
+        let r = http.request("POST", "{base}/notes", {"Content-Type": "application/json"}, body)
             .context("cannot reach the server")?
         if r.status != 201 {
             return err(error("the server answered {r.status}: {r.body.trim()}"))

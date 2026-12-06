@@ -1417,8 +1417,14 @@ impl<'a> Loader<'a> {
     /// The full name of the standard module written in Colibri that `path` names (`vec` and
     /// `std.vec` are `std.vec`), if there is one.
     fn std_source_name(&self, path: &[&str]) -> Option<String> {
-        let provided: Vec<String> = self.std_sources.iter().map(|(n, _)| n.clone()).collect();
-        std_module(path, &provided)
+        let name = match path {
+            ["std", name] => *name,
+            [name] => *name,
+            _ => return None,
+        };
+        self.std_sources.iter().find_map(|(n, _)| {
+            (n.strip_prefix(crate::host::STD_PREFIX) == Some(name)).then(|| n.clone())
+        })
     }
 
     /// The module of the embedded standard source `name`, parsed on the first import.

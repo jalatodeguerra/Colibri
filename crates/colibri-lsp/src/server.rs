@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use colibri_check::DEFAULT_STACK_BUDGET;
@@ -34,7 +35,7 @@ use crate::analysis::{
 use crate::completion::{self, Env, Kind};
 use crate::convert::{LineIndex, path_to_uri, uri_to_path};
 use crate::rename;
-use crate::resolve::{DefInfo, DefKind, Resolution, Target, resolve};
+use crate::resolve::{DefInfo, DefKind, Resolution, Target};
 use crate::symbols::document_symbols;
 
 type BoxError = Box<dyn Error + Send + Sync>;
@@ -110,8 +111,16 @@ pub fn serve(connection: Connection, config: Config) -> Result<(), BoxError> {
         "serverInfo": ServerInfo { name: "colibri".to_string(), version: Some(env!("CARGO_PKG_VERSION").to_string()) },
     });
     let (id, params) = connection.initialize_start()?;
+    let params: InitializeParams = match serde_json::from_value(params) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = connection.sender.send(
+                Response::new_err(id, ErrorCode::InvalidParams as i32, e.to_string()).into(),
+            );
+            return Err(e.into());
+        }
+    };
     connection.initialize_finish(id, result)?;
-    let params: InitializeParams = serde_json::from_value(params)?;
     let mut server = Server::new(&connection, config, &params);
     server.run().map_err(Into::into)
 }
@@ -146,7 +155,7 @@ const CANCEL_REQUEST: &str = "$/cancelRequest";
 /// An open document.
 struct Doc {
     uri: Uri,
-    text: String,
+    text: Arc<str>,
 }
 
 struct Server<'c> {
@@ -154,13 +163,13 @@ struct Server<'c> {
     settings: Settings,
     /// Open documents by normalised path.
     docs: HashMap<PathBuf, Doc>,
-    /// Text of the open documents, as the loader reads it.
-    buffers: HashMap<PathBuf, String>,
+    /// Text of the open documents, as the loader reads it (shared `Arc<str>` with `docs`).
+    buffers: HashMap<PathBuf, Arc<str>>,
     /// The latest analysis that includes each file.
     latest: HashMap<PathBuf, Rc<Analysis>>,
     /// The latest analysis of each open document whose program had types, with the text it
     /// was made from: what completion falls back on while the file does not check.
-    good: HashMap<PathBuf, (String, Rc<Analysis>)>,
+    good: HashMap<PathBuf, (Arc<str>, Rc<Analysis>)>,
     /// The files each open document's package published diagnostics for.
     published: HashMap<PathBuf, HashSet<PathBuf>>,
     /// Interface files already reported as unreadable, so the message is sent once.
@@ -467,11 +476,29 @@ impl<'c> Server<'c> {
     }
 
     fn remember_good(&mut self, doc: &Path, analysis: &Rc<Analysis>) {
-        if !analysis.insight.facts().is_empty()
-            && let Some(text) = self.buffers.get(doc)
-        {
+        if analysis.insight.facts().is_empty() {
+            return;
+        }
+        if let Some(text) = self.buffers.get(doc) {
             self.good
-                .insert(doc.to_path_buf(), (text.clone(), analysis.clone()));
+                .insert(doc.to_path_buf(), (Arc::clone(text), analysis.clone()));
+        }
+        // Share this clean package snapshot with other open documents of the same package
+        // instead of pinning distinct full-package snapshots in `good`.
+        if !analysis.program.has_errors() {
+            let owned: Vec<(PathBuf, Arc<str>)> = self
+                .good
+                .keys()
+                .filter(|p| p.as_path() != doc && analysis.owns(p))
+                .filter_map(|p| {
+                    let buf = self.buffers.get(p)?;
+                    let file = analysis.file_of(p)?;
+                    (analysis.sources.text(file) == &**buf).then(|| (p.clone(), Arc::clone(buf)))
+                })
+                .collect();
+            for (other, text) in owned {
+                self.good.insert(other, (text, analysis.clone()));
+            }
         }
     }
 
@@ -541,9 +568,29 @@ impl<'c> Server<'c> {
                 if let Ok(p) =
                     serde_json::from_value::<lsp_types::DidChangeTextDocumentParams>(note.params)
                 {
-                    // Full synchronisation: the last change is the whole text.
-                    if let Some(change) = p.content_changes.into_iter().last() {
-                        for path in self.set_text(p.text_document.uri, change.text) {
+                    let path = key(&p.text_document.uri);
+                    let mut text: Option<String> = None;
+                    for change in p.content_changes {
+                        match change.range {
+                            None => text = Some(change.text),
+                            Some(range) => {
+                                if text.is_none() {
+                                    let Some(doc) = self.docs.get(&path) else {
+                                        continue;
+                                    };
+                                    text = Some(doc.text.to_string());
+                                }
+                                if let Some(cur) = text.as_mut() {
+                                    let index = LineIndex::new(cur);
+                                    let start = index.offset(range.start);
+                                    let end = index.offset(range.end).max(start);
+                                    cur.replace_range(start..end, &change.text);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(text) = text {
+                        for path in self.set_text(p.text_document.uri, text) {
                             self.schedule(path);
                         }
                     }
@@ -555,7 +602,7 @@ impl<'c> Server<'c> {
                 {
                     // The buffer is what was saved; a save can still change what imports read.
                     if let Some(doc) = self.docs.get(&key(&p.text_document.uri)) {
-                        let (uri, text) = (doc.uri.clone(), doc.text.clone());
+                        let (uri, text) = (doc.uri.clone(), Arc::clone(&doc.text));
                         let paths = self.set_text(uri, text);
                         self.analyse_now(paths);
                     }
@@ -574,9 +621,10 @@ impl<'c> Server<'c> {
 
     /// Records the new text of a document and returns the documents to analyse for it (the
     /// document itself when it is Colibri source); the caller decides when.
-    fn set_text(&mut self, uri: Uri, text: String) -> Vec<PathBuf> {
+    fn set_text(&mut self, uri: Uri, text: impl Into<Arc<str>>) -> Vec<PathBuf> {
         let path = key(&uri);
-        self.buffers.insert(path.clone(), text.clone());
+        let text: Arc<str> = text.into();
+        self.buffers.insert(path.clone(), Arc::clone(&text));
         self.docs.insert(path.clone(), Doc { uri, text });
         if is_source(&path) {
             return vec![path];
@@ -589,9 +637,17 @@ impl<'c> Server<'c> {
 
     fn close(&mut self, path: &Path) {
         self.dirty.retain(|p| p != path);
+        if self.dirty.is_empty() {
+            self.due = None;
+        }
         self.docs.remove(path);
         self.buffers.remove(path);
         self.good.remove(path);
+        if self.docs.is_empty() {
+            self.reported.clear();
+        } else {
+            self.reported.remove(path);
+        }
         let closing = self.latest.get(path).cloned();
         let files = self.published.remove(path).unwrap_or_default();
         let still: HashSet<&PathBuf> = self.published.values().flatten().collect();
@@ -635,7 +691,9 @@ impl<'c> Server<'c> {
     fn check(&mut self, doc: &Path) -> Rc<Analysis> {
         let overlay = Overlay::new(&self.buffers);
         let (analysis, problems) = analyze(doc, &overlay, &self.settings);
+        let mut current_problems = HashSet::new();
         for (path, message) in problems {
+            current_problems.insert(path.clone());
             if self.reported.insert(path.clone()) {
                 self.log(format!(
                     "colibri: cannot use the interface file {}: {message}",
@@ -643,6 +701,15 @@ impl<'c> Server<'c> {
                 ));
             }
         }
+        self.reported.retain(|p| {
+            current_problems.contains(p)
+                || (!self.settings.interfaces.contains(p)
+                    && !analysis
+                        .program
+                        .rust_bindings
+                        .iter()
+                        .any(|b| b.interface == *p))
+        });
         let analysis = Rc::new(analysis);
         self.remember_good(doc, &analysis);
         let mut now = HashSet::new();
@@ -692,7 +759,7 @@ impl<'c> Server<'c> {
                 return None;
             }
             let path = analysis.path_of(span.file);
-            let index = LineIndex::new(sources.text(span.file));
+            let index = analysis.line_index(span.file);
             Some(Location::new(
                 self.uri_of(&path)?,
                 index.range(span.start as usize, span.end as usize),
@@ -834,7 +901,7 @@ impl<'c> Server<'c> {
         let doc = self.source_doc(&path)?;
         // A file with syntax errors is left alone.
         let formatted = format_source(&path.to_string_lossy(), &doc.text).ok()?;
-        if formatted == doc.text {
+        if formatted.as_str() == doc.text.as_ref() {
             return Some(Vec::new());
         }
         let range = LineIndex::new(&doc.text).whole();
@@ -859,7 +926,7 @@ impl<'c> Server<'c> {
         let Some(ctx) = completion::context(&doc.text, offset) else {
             return none();
         };
-        let good = self.good.get(&path).map(|(t, a)| (t.as_str(), &**a));
+        let good = self.good.get(&path).map(|(t, a)| (&**t, &**a));
         let items = match &ctx.kind {
             Kind::Member {
                 receiver,
@@ -869,7 +936,7 @@ impl<'c> Server<'c> {
                 // taken out, so that the receiver is an expression of its own.
                 let repaired = completion::repair(&doc.text, &ctx)?;
                 let mut buffers = self.buffers.clone();
-                buffers.insert(path.clone(), repaired.clone());
+                buffers.insert(path.clone(), Arc::from(repaired.as_str()));
                 let (analysis, _) = analyze(&path, &Overlay::new(&buffers), &self.settings);
                 let env = Env {
                     path: &path,
@@ -927,7 +994,7 @@ impl<'c> Server<'c> {
             return None;
         }
         let path = analysis.path_of(span.file);
-        let index = LineIndex::new(analysis.sources.text(span.file));
+        let index = analysis.line_index(span.file);
         Some(Location::new(
             self.uri_of(&path)?,
             index.range(span.start as usize, span.end as usize),
@@ -950,7 +1017,8 @@ impl<'c> Server<'c> {
         let include = p.context.include_declaration;
         let mut seen: HashSet<(String, u32, u32, u32, u32)> = HashSet::new();
         let mut out: Vec<Location> = Vec::new();
-        for (analysis, res) in &pkg.parts {
+        for analysis in &pkg.parts {
+            let res = analysis.resolved();
             for o in res
                 .occs
                 .iter()
@@ -992,7 +1060,8 @@ impl<'c> Server<'c> {
             return Err("there is no name to rename here".to_string());
         };
         pkg.refuse_if_broken(&path)?;
-        let (analysis, res) = &pkg.parts[0];
+        let analysis = &pkg.parts[0];
+        let res = analysis.resolved();
         let at = pkg.at.expect("a name has an occurrence");
         let plan = rename::plan(
             analysis,
@@ -1003,13 +1072,15 @@ impl<'c> Server<'c> {
         )?;
         pkg.refuse_if_incomplete(plan.info)?;
         pkg.refuse_if_left_out(plan.info, self.settings.root.as_deref())?;
-        for (a, r) in &pkg.parts[1..] {
+        for a in &pkg.parts[1..] {
+            let r = a.resolved();
             if let Some(o) = rename::occ_of_meaning(a, r, what) {
                 rename::plan(a, r, o, &pkg.editable, self.settings.root.as_deref())?;
             }
         }
         let span = res.occs[at].span;
-        let range = LineIndex::new(analysis.sources.text(span.file))
+        let range = analysis
+            .line_index(span.file)
             .range(span.start as usize, span.end as usize);
         Ok(Some(
             lsp_types::PrepareRenameResponse::RangeWithPlaceholder {
@@ -1028,7 +1099,8 @@ impl<'c> Server<'c> {
         };
         let path = key(&p.text_document_position.text_document.uri);
         pkg.refuse_if_broken(&path)?;
-        let (analysis, res) = &pkg.parts[0];
+        let analysis = &pkg.parts[0];
+        let res = analysis.resolved();
         let plan = rename::plan(
             analysis,
             res,
@@ -1047,7 +1119,8 @@ impl<'c> Server<'c> {
         // the same span in each reading that reads the file).
         let mut per_analysis: Vec<Option<Vec<rename::Edit>>> = Vec::new();
         let mut by_place: HashMap<(PathBuf, u32, u32), String> = HashMap::new();
-        for (a, r) in &pkg.parts {
+        for a in &pkg.parts {
+            let r = a.resolved();
             let Some(o) = rename::occ_of_meaning(a, r, &what) else {
                 per_analysis.push(None);
                 continue;
@@ -1066,21 +1139,21 @@ impl<'c> Server<'c> {
         let edited: HashSet<PathBuf> = by_place.keys().map(|k| k.0.clone()).collect();
         let before_overlay = Overlay::new(&self.buffers);
         let reader = Reader::new(&before_overlay, &self.settings);
-        let mut extra: Vec<(Rc<Analysis>, Resolution)> = Vec::new();
+        let mut extra: Vec<Rc<Analysis>> = Vec::new();
         if pkg.local {
             // The same file read as a script, when the document is read as a module.
             let own = Spec::File(path.clone());
-            if pkg.parts[0].0.spec != own
+            if pkg.parts[0].spec != own
                 && let Ok(a) = reader.analyze(&own, true)
             {
-                extra.push((Rc::new(a), Resolution::default()));
+                extra.push(Rc::new(a));
             }
         }
         for pending in std::mem::take(&mut pkg.rest) {
             if pending.paths().iter().any(|f| edited.contains(f)) {
                 let a = Rc::new(pending.check(&self.settings));
-                let res = resolve(&a, None);
-                extra.push((a, res));
+                let _ = a.resolved();
+                extra.push(a);
             }
         }
         if !pkg.local {
@@ -1088,7 +1161,7 @@ impl<'c> Server<'c> {
                 .parts
                 .iter()
                 .chain(extra.iter())
-                .map(|(a, r)| (&**a, r))
+                .map(|a| (&**a, a.resolved()))
                 .collect();
             let root = self.settings.root.as_deref();
             if let Some(message) = rename::conflicting_reading(&all, &what, &old_name, root) {
@@ -1126,7 +1199,7 @@ impl<'c> Server<'c> {
                 .parts
                 .iter()
                 .chain(extra.iter())
-                .find_map(|(a, _)| {
+                .find_map(|a| {
                     let f = a.file_of(file_path)?;
                     Some(a.sources.text(f).to_string())
                 })
@@ -1140,7 +1213,7 @@ impl<'c> Server<'c> {
             for (start, end, new) in list.iter() {
                 text.replace_range(*start as usize..*end as usize, new);
             }
-            buffers.insert(file_path.clone(), text);
+            buffers.insert(file_path.clone(), Arc::from(text));
         }
 
         // Read every reading again, with the edits applied.
@@ -1149,7 +1222,7 @@ impl<'c> Server<'c> {
         let root = self.settings.root.as_deref();
         let held = pkg.parts.len();
         let mut parts_after: Vec<Analysis> = Vec::new();
-        for (before, _) in pkg.parts.iter().chain(extra.iter()) {
+        for before in pkg.parts.iter().chain(extra.iter()) {
             let again = after_reader.analyze(&before.spec, true).map_err(|e| {
                 format!(
                     "renaming to `{}` would leave `{}` unreadable ({}): not renamed",
@@ -1183,7 +1256,7 @@ impl<'c> Server<'c> {
         // whether or not it has errors elsewhere. (A local variable is used in one file, and
         // its other readings are not resolved.)
         let compared = if pkg.local { held } else { parts_after.len() };
-        for (i, ((before, res), after)) in pkg
+        for (i, (before, after)) in pkg
             .parts
             .iter()
             .chain(extra.iter())
@@ -1208,11 +1281,12 @@ impl<'c> Server<'c> {
                     .into_iter()
                     .filter(|e| !have.contains(&e.span)),
             );
-            let after_res = resolve(after, None);
+            let res = before.resolved();
+            let after_res = after.resolved();
             let shift = rename::Shift::new(before, &edits);
             rename::compare(
                 (before, res),
-                (after, &after_res),
+                (after, after_res),
                 &shift,
                 self.settings.root.as_deref(),
             )?;
@@ -1243,13 +1317,14 @@ impl<'c> Server<'c> {
         }))
     }
 
-    /// The fact at a position of a document: its analysis, the file, the fact and the text.
+    /// The fact at a position of a document: its analysis, the file, the byte offset, and the fact.
     fn fact_at(
         &self,
         p: &lsp_types::TextDocumentPositionParams,
     ) -> Option<(
         Rc<Analysis>,
         colibri_syntax::FileId,
+        u32,
         colibri_check::insight::Fact,
     )> {
         let path = key(&p.text_document.uri);
@@ -1259,10 +1334,10 @@ impl<'c> Server<'c> {
         let analysis = self.latest.get(&path)?.clone();
         let file = analysis.file_of(&path)?;
         let text = analysis.sources.text(file);
-        let offset = LineIndex::new(text).offset(p.position);
+        let offset = analysis.line_index(file).offset(p.position);
         let (start, word) = word_at(text, offset);
         let fact = analysis.insight.at(file, start, word)?.clone();
-        Some((analysis, file, fact))
+        Some((analysis, file, offset as u32, fact))
     }
 
     /// Hover on a type name the checker has no fact for (one written in an annotation, such
@@ -1274,16 +1349,17 @@ impl<'c> Server<'c> {
         }
         let analysis = self.latest.get(&path)?.clone();
         let file = analysis.file_of(&path)?;
-        let text = analysis.sources.text(file);
-        let offset = LineIndex::new(text).offset(p.position) as u32;
-        let res = resolve(&analysis, None);
-        let occ = &res.occs[rename::occ_at(&res, file, offset)?];
+        let offset = analysis.line_index(file).offset(p.position) as u32;
+        let res = analysis.resolved();
+        let occ = &res.occs[rename::occ_at(res, file, offset)?];
+        let mut doc = None;
         let shown = match &occ.target {
             Target::Def(d) => {
                 let info = res.defs.get(d)?;
                 if info.kind != DefKind::Type {
                     return None;
                 }
+                doc = analysis.doc_comment(*d);
                 let items = analysis.program.files.get(info.module)?.items.iter();
                 let keyword = items.filter_map(|top| match top {
                     colibri_syntax::ast::TopLevel::Item(i) => Some(&i.kind),
@@ -1317,27 +1393,38 @@ impl<'c> Server<'c> {
             }
         };
         let span = occ.span;
-        let index = LineIndex::new(text);
+        let index = analysis.line_index(file);
+        let mut value = format!("```colibri\n{shown}\n```");
+        if let Some(doc) = doc {
+            value.push_str("\n\n---\n\n");
+            value.push_str(doc);
+        }
         Some(Hover {
             contents: HoverContents::Markup(MarkupContent {
                 kind: MarkupKind::Markdown,
-                value: format!("```colibri\n{shown}\n```"),
+                value,
             }),
             range: Some(index.range(span.start as usize, span.end as usize)),
         })
     }
 
     fn hover(&self, p: lsp_types::HoverParams) -> Option<Hover> {
-        let Some((analysis, file, fact)) = self.fact_at(&p.text_document_position_params) else {
+        let Some((analysis, file, offset, fact)) =
+            self.fact_at(&p.text_document_position_params)
+        else {
             return self.type_hover(&p.text_document_position_params);
         };
-        let index = LineIndex::new(analysis.sources.text(file));
+        let index = analysis.line_index(file);
         let mut value = format!("```colibri\n{}\n```", fact.text);
         if let Some(message) = fact.def.and_then(|d| analysis.insight.deprecation(d)) {
             value.push_str("\n\n**Deprecated**");
             if !message.is_empty() {
                 value.push_str(&format!(": {message}"));
             }
+        }
+        if let Some(doc) = hover_doc(&analysis, file, &fact, offset) {
+            value.push_str("\n\n---\n\n");
+            value.push_str(&doc);
         }
         Some(Hover {
             contents: HoverContents::Markup(MarkupContent {
@@ -1349,19 +1436,157 @@ impl<'c> Server<'c> {
     }
 
     fn definition(&self, p: lsp_types::GotoDefinitionParams) -> Option<GotoDefinitionResponse> {
-        let (analysis, _, fact) = self.fact_at(&p.text_document_position_params)?;
-        let def = fact.def?;
+        let pos = &p.text_document_position_params;
+        let (analysis, def) = if let Some((analysis, _, _, fact)) = self.fact_at(pos)
+            && let Some(def) = fact.def
+        {
+            (analysis, def)
+        } else {
+            let path = key(&pos.text_document.uri);
+            if !is_source(&path) {
+                return None;
+            }
+            let analysis = self.latest.get(&path)?.clone();
+            let file = analysis.file_of(&path)?;
+            let offset = analysis.line_index(file).offset(pos.position) as u32;
+            let res = analysis.resolved();
+            let occ = &res.occs[rename::occ_at(res, file, offset)?];
+            let Target::Def(def) = occ.target else {
+                return None;
+            };
+            (analysis, def)
+        };
         // A standard module written in Colibri is not a file the client can open.
         if !analysis.sources.contains(def.file) || analysis.is_std_file(def.file) {
             return None;
         }
         let path = analysis.path_of(def.file);
-        let index = LineIndex::new(analysis.sources.text(def.file));
+        let index = analysis.line_index(def.file);
         Some(GotoDefinitionResponse::Scalar(Location::new(
             self.uri_of(&path)?,
             index.range(def.start as usize, def.end as usize),
         )))
     }
+}
+
+fn lookup_std_doc(module: &str, key: &str) -> Option<&'static str> {
+    colibri_std::docs(module)
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, doc)| *doc)
+}
+
+fn std_doc_from_external(ext: &str) -> Option<&'static str> {
+    let rest = ext.strip_prefix("std.")?;
+    let (module, key) = rest.split_once('.')?;
+    lookup_std_doc(module, key)
+}
+
+fn std_receiver_type(
+    analysis: &Analysis,
+    res: &Resolution,
+    file: FileId,
+    text: &str,
+    offset: usize,
+) -> Option<String> {
+    let (word_start, _) = word_at(text, offset);
+    let before_word = text[..word_start as usize].trim_end();
+    let before_dot = before_word.strip_suffix('.')?;
+    if before_dot.ends_with('.') {
+        return None;
+    }
+    let receiver_end = before_dot.trim_end().len();
+    if receiver_end > 0
+        && let Some(occ_idx) = rename::occ_at(res, file, (receiver_end - 1) as u32)
+    {
+        match &res.occs[occ_idx].target {
+            Target::External(ext) => {
+                if let Some(rest) = ext.strip_prefix("std.") {
+                    return Some(rest.to_string());
+                }
+            }
+            Target::Def(decl) => {
+                if let Some(ty) = analysis.insight.binding_type(*decl) {
+                    let base = ty.trim_end_matches('?').split('[').next().unwrap_or(ty);
+                    return Some(base.to_string());
+                }
+            }
+        }
+    }
+    let recv_start = completion::receiver_start(text, receiver_end)?;
+    let ty = analysis
+        .insight
+        .type_at(colibri_syntax::Span::new(
+            file,
+            recv_start as u32,
+            receiver_end as u32,
+        ))
+        .or_else(|| {
+            let raw = text.get(recv_start..receiver_end)?;
+            let inner = raw.strip_prefix('(')?.strip_suffix(')')?;
+            let lead = inner.len() - inner.trim_start().len();
+            let s = recv_start + 1 + lead;
+            let e = s + inner.trim().len();
+            analysis
+                .insight
+                .type_at(colibri_syntax::Span::new(file, s as u32, e as u32))
+        })
+        .or_else(|| {
+            let pos = receiver_end.checked_sub(1)?;
+            let (ws, word) = word_at(text, pos);
+            let fact = analysis.insight.at(file, ws, word)?;
+            if fact.span.end as usize != receiver_end {
+                return None;
+            }
+            Some(fact.text.split_once(": ").map_or(fact.text.as_str(), |(_, t)| t))
+        })?;
+    let base = ty.trim_end_matches('?').split('[').next().unwrap_or(ty);
+    Some(base.to_string())
+}
+
+fn hover_doc(
+    analysis: &Analysis,
+    file: FileId,
+    fact: &colibri_check::insight::Fact,
+    offset: u32,
+) -> Option<String> {
+    if let Some(def) = fact.def {
+        return analysis.doc_comment(def).map(str::to_string);
+    }
+    // Rust stdlib items have no source span (`fact.def` is `None`).
+    // Ignore bare expression types unless it is a named item or module-level constant (`let ...`).
+    if fact.name.is_none() && !fact.text.starts_with("let ") {
+        return None;
+    }
+    let res = analysis.resolved();
+    if let Some(occ_idx) = rename::occ_at(res, file, offset)
+        && let Target::External(ext) = &res.occs[occ_idx].target
+        && let Some(doc) = std_doc_from_external(ext)
+    {
+        return Some(doc.to_string());
+    }
+    if let Some(name) = &fact.name
+        && !fact.text.starts_with("fn ")
+        && !fact.text.starts_with("let ")
+        && let Some((lhs, _)) = fact.text.split_once(": ")
+        && let Some((module, rest)) = lhs.split_once('.')
+        && rest.ends_with(&format!(".{name}"))
+        && let Some(doc) = lookup_std_doc(module, rest)
+    {
+        return Some(doc.to_string());
+    }
+    if let Some(member) = &fact.name {
+        let text = analysis.sources.text(file);
+        if let Some(ty_name) = std_receiver_type(analysis, res, file, text, offset as usize)
+            && let Some((module, ty)) = ty_name.split_once('.')
+        {
+            let key = format!("{ty}.{member}");
+            if let Some(doc) = lookup_std_doc(module, &key) {
+                return Some(doc.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// The edits of `by_file` (by canonical path: start, end and text) in the files of
@@ -1383,11 +1608,11 @@ fn edits_in(
     out
 }
 
-/// The readings of a package, what each resolves to, and the name at a cursor.
+/// The readings of a package and the name at a cursor.
 struct Package {
     /// The readings that can hold the name at the cursor, checked; the first is the
     /// document's own.
-    parts: Vec<(Rc<Analysis>, Resolution)>,
+    parts: Vec<Rc<Analysis>>,
     /// The other readings, loaded but not checked: none holds the declaration.
     rest: Vec<Pending>,
     /// The occurrence of the name at the cursor in the first analysis.
@@ -1405,20 +1630,14 @@ struct Package {
 impl Package {
     /// The package as far as the analysis of the document goes.
     fn new(
-        analyses: Vec<Rc<Analysis>>,
+        parts: Vec<Rc<Analysis>>,
         path: &Path,
         position: lsp_types::Position,
     ) -> Option<Package> {
-        let parts: Vec<(Rc<Analysis>, Resolution)> = analyses
-            .into_iter()
-            .map(|a| {
-                let res = resolve(&a, None);
-                (a, res)
-            })
-            .collect();
-        let (first, res) = parts.first()?;
+        let first = parts.first()?;
+        let res = first.resolved();
         let file = first.file_of(path)?;
-        let offset = LineIndex::new(first.sources.text(file)).offset(position) as u32;
+        let offset = first.line_index(file).offset(position) as u32;
         let at = rename::occ_at(res, file, offset);
         let what = at.map(|i| rename::meaning(first, &res.occs[i].target));
         let local = at.is_some_and(|i| {
@@ -1447,8 +1666,8 @@ impl Package {
             // A name from the prelude or a dependency has no file: any reading may use it.
             if decl.as_ref().is_none_or(|d| pending.holds(d)) {
                 let a = Rc::new(pending.check(settings));
-                let res = resolve(&a, None);
-                self.parts.push((a, res));
+                let _ = a.resolved();
+                self.parts.push(a);
             } else {
                 self.rest.push(pending);
             }
@@ -1466,7 +1685,7 @@ impl Package {
     /// would miss them. `doc` is the document the rename starts from.
     fn refuse_if_broken(&self, doc: &Path) -> Result<(), String> {
         let only = self.local.then_some(doc);
-        for (analysis, _) in &self.parts {
+        for analysis in &self.parts {
             refuse_if_broken(&analysis.sources, &analysis.program, only)?;
         }
         for pending in &self.rest {
@@ -1483,7 +1702,7 @@ impl Package {
         if self.local {
             return Ok(());
         }
-        for (analysis, _) in &self.parts {
+        for analysis in &self.parts {
             refuse_if_left_out(&analysis.sources, &analysis.program, &info.name, root)?;
         }
         for pending in &self.rest {

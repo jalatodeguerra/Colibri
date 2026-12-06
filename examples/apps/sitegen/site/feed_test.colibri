@@ -10,10 +10,9 @@ fn page(source: str, text: str) -> content.Page {
 }
 
 fn site_with(posts: List[content.Page], limit: int) -> context.Site {
-    let cfg = config
-        .parse(
-            "title = \"T & Co\"\nbase_url = \"https://x.org\"\nauthor = \"Ana\"\nfeed_limit = {limit}\n",
-        )
+    let cfg = config.parse(
+        "title = \"T & Co\"\nbase_url = \"https://x.org\"\nauthor = \"Ana\"\nfeed_limit = {limit}\n",
+    )
         .expect("config")
     return context.site_of(cfg, posts)
 }

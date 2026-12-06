@@ -26,7 +26,7 @@ use colibri_syntax::{FileId, Span, TokenKind, lex};
 use lsp_types::{CompletionItem, CompletionItemKind, CompletionItemTag};
 
 use crate::analysis::Analysis;
-use crate::resolve::{DefKind, ModRef, Target, resolve};
+use crate::resolve::{DefKind, ModRef, Target, scope_at};
 
 /// What the cursor is in.
 #[derive(Debug, PartialEq, Eq)]
@@ -107,10 +107,40 @@ fn in_string_or_comment(text: &str, offset: usize) -> bool {
             prev_end = e;
         }
     }
-    // Plain comments are not tokens: look for one in the text since the last token.
+    // Plain comments are not tokens: scan the text since the last token, keeping `//`
+    // line comments and nested `/* ... */` block comments separate.
     let gap = &text[prev_end.min(offset)..offset];
-    let line_gap = gap.rsplit('\n').next().unwrap_or(gap);
-    line_gap.contains("//") || gap.rfind("/*") > gap.rfind("*/")
+    let bytes = gap.as_bytes();
+    let mut i = 0;
+    let mut in_line = false;
+    let mut block_depth = 0usize;
+    while i < bytes.len() {
+        if in_line {
+            if bytes[i] == b'\n' {
+                in_line = false;
+            }
+            i += 1;
+        } else if block_depth > 0 {
+            if bytes[i..].starts_with(b"/*") {
+                block_depth += 1;
+                i += 2;
+            } else if bytes[i..].starts_with(b"*/") {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if bytes[i..].starts_with(b"//") {
+            in_line = true;
+            i += 2;
+        } else if bytes[i..].starts_with(b"/*") {
+            block_depth = 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    in_line || block_depth > 0
 }
 
 /// Where the cursor is: `None` where nothing should be offered (in a string, a comment or a
@@ -186,9 +216,20 @@ pub fn context(text: &str, offset: usize) -> Option<Ctx> {
     })
 }
 
+/// Whether the character at `idx` is preceded by an even number of backslashes (so it is not escaped).
+fn is_unescaped(chars: &[(usize, char)], idx: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut k = idx;
+    while k > 0 && chars[k - 1].1 == '\\' {
+        backslashes += 1;
+        k -= 1;
+    }
+    backslashes.is_multiple_of(2)
+}
+
 /// The start of the expression that ends at `end`, as far as a chain of calls, indexing,
 /// fields and brackets goes: `a.b(c)[0]?` .
-fn receiver_start(text: &str, end: usize) -> Option<usize> {
+pub(crate) fn receiver_start(text: &str, end: usize) -> Option<usize> {
     let chars: Vec<(usize, char)> = text[..end].char_indices().collect();
     let mut i = chars.len();
     loop {
@@ -209,14 +250,15 @@ fn receiver_start(text: &str, end: usize) -> Option<usize> {
                 }
                 i = j;
             }
-            '"' => {
+            '"' | '\'' => {
+                let quote = c;
                 let mut j = i - 1;
                 loop {
                     if j == 0 {
                         return None;
                     }
                     j -= 1;
-                    if chars[j].1 == '"' && (j == 0 || chars[j - 1].1 != '\\') {
+                    if chars[j].1 == quote && is_unescaped(&chars, j) {
                         break;
                     }
                 }
@@ -268,7 +310,7 @@ fn matching_open(chars: &[(usize, char)], close: usize) -> Option<usize> {
                 // Skip a string, backwards.
                 while i > 0 {
                     i -= 1;
-                    if chars[i].1 == '"' && (i == 0 || chars[i - 1].1 != '\\') {
+                    if chars[i].1 == '"' && is_unescaped(chars, i) {
                         break;
                     }
                 }
@@ -482,14 +524,18 @@ impl Env<'_> {
         }
         let file = analysis.file_of(self.path)?;
         let at = old_position(old, self.text, range.0);
-        let res = resolve(analysis, Some((file, at as u32)));
-        let decl = res
-            .scope
+        let res = analysis.resolved();
+        let scope = scope_at(analysis, file, at as u32);
+        let module_scope = analysis
+            .module_of(file)
+            .map(|m| res.module_scope_of(m))
+            .unwrap_or(&[]);
+        let decl = scope
             .iter()
             .find(|l| l.name == name)
             .map(|l| l.span)
             .or_else(|| {
-                res.module_scope
+                module_scope
                     .iter()
                     .find(|(n, k, _)| n == name && *k == DefKind::Global)
                     .map(|(_, _, s)| *s)
@@ -623,7 +669,12 @@ fn member_items_of(env: &Env<'_>, receiver: (usize, usize)) -> Vec<CompletionIte
     let is_name = !text.is_empty() && text.chars().all(is_word);
     let in_type = in_type_position(env.text, receiver.0);
     if is_name {
-        let res = resolve(env.analysis, Some((file, receiver.0 as u32)));
+        let res = env.analysis.resolved();
+        let module_scope = env
+            .analysis
+            .module_of(file)
+            .map(|m| res.module_scope_of(m))
+            .unwrap_or(&[]);
         let span = Span::new(file, receiver.0 as u32, receiver.1 as u32);
         let def = res
             .occs
@@ -636,7 +687,7 @@ fn member_items_of(env: &Env<'_>, receiver: (usize, usize)) -> Vec<CompletionIte
             // Not recorded where the text does not check (a type position, an arm): the
             // imported modules in scope there.
             .or_else(|| {
-                res.module_scope
+                module_scope
                     .iter()
                     .find(|(n, k, _)| n == text && *k == DefKind::Module)
                     .map(|(_, _, s)| *s)
@@ -683,8 +734,13 @@ fn member_items_of(env: &Env<'_>, receiver: (usize, usize)) -> Vec<CompletionIte
         && name.chars().all(is_word)
     {
         // `module.Type.`: the variants and associated functions of a type of a module.
-        let res = resolve(env.analysis, Some((file, receiver.0 as u32)));
-        return qualified_type_items(env, &res, module, name);
+        let res = env.analysis.resolved();
+        let module_scope = env
+            .analysis
+            .module_of(file)
+            .map(|m| res.module_scope_of(m))
+            .unwrap_or(&[]);
+        return qualified_type_items(env, res, module_scope, module, name);
     }
     let package = env.package();
     env.members_at(receiver)
@@ -793,11 +849,11 @@ fn module_items(env: &Env<'_>, target: &ModRef, types_only: bool) -> Vec<Complet
 fn qualified_type_items(
     env: &Env<'_>,
     res: &crate::resolve::Resolution,
+    module_scope: &[(String, DefKind, Span)],
     module: &str,
     name: &str,
 ) -> Vec<CompletionItem> {
-    let Some(target) = res
-        .module_scope
+    let Some(target) = module_scope
         .iter()
         .find(|(n, k, _)| n == module && *k == DefKind::Module)
         .and_then(|(_, _, s)| res.module_refs.get(s))
@@ -1030,7 +1086,7 @@ fn match_scrutinee(text: &str, at: usize) -> Option<(usize, usize)> {
             '"' => {
                 while i > 0 {
                     i -= 1;
-                    if chars[i].1 == '"' && (i == 0 || chars[i - 1].1 != '\\') {
+                    if chars[i].1 == '"' && is_unescaped(&chars, i) {
                         break;
                     }
                 }
@@ -1063,7 +1119,7 @@ fn arm_variants(env: &Env<'_>, word_start: usize) -> Vec<CompletionItem> {
     };
     let name = ty.trim_end_matches('?');
     let name = name.split('[').next().unwrap_or(name);
-    let res = resolve(analysis, None);
+    let res = analysis.resolved();
     let detail = details(analysis);
     let Some((&def, _)) = res
         .defs
@@ -1093,7 +1149,13 @@ pub fn ident_items(env: &Env<'_>, offset: usize, ctx: &Ctx) -> Vec<CompletionIte
     let Some(file) = env.file() else {
         return Vec::new();
     };
-    let res = resolve(env.analysis, Some((file, offset as u32)));
+    let res = env.analysis.resolved();
+    let scope = scope_at(env.analysis, file, offset as u32);
+    let module_scope = env
+        .analysis
+        .module_of(file)
+        .map(|m| res.module_scope_of(m))
+        .unwrap_or(&[]);
     // After a bare dot the arm starts at the dot.
     let arm_at = if ctx.kind == Kind::DotVariant {
         ctx.word.0.saturating_sub(1)
@@ -1107,7 +1169,7 @@ pub fn ident_items(env: &Env<'_>, offset: usize, ctx: &Ctx) -> Vec<CompletionIte
     let mut out = variants;
     let detail = details(env.analysis);
     let mut seen = std::collections::HashSet::new();
-    for l in &res.scope {
+    for l in &scope {
         if seen.insert(l.name.clone()) {
             out.push(item(
                 &l.name,
@@ -1117,7 +1179,7 @@ pub fn ident_items(env: &Env<'_>, offset: usize, ctx: &Ctx) -> Vec<CompletionIte
             ));
         }
     }
-    for (name, kind, span) in &res.module_scope {
+    for (name, kind, span) in module_scope {
         if seen.insert(name.clone()) {
             out.push(deprecated_if(
                 item(name, def_kind(*kind), detail.get(span).cloned(), "2"),
@@ -1188,6 +1250,11 @@ mod tests {
             ("\"s\".|", "\"s\""),
             ("xs\n    .map(f)\n    .|", "xs\n    .map(f)"),
             ("p.pos.x.|", "p.pos.x"),
+            ("'a'.|", "'a'"),
+            ("'\\\\'.|", "'\\\\'"),
+            ("'\\''.|", "'\\''"),
+            ("\"\\\\\".|", "\"\\\\\""),
+            ("f(\"\\\\\").|", "f(\"\\\\\")"),
         ] {
             let clean = src.replace('|', "");
             let Kind::Member { receiver, .. } = ctx_at(src).unwrap().kind else {
@@ -1218,6 +1285,11 @@ mod tests {
         assert!(ctx_at("let a = 1 // hel|lo").is_none());
         assert!(ctx_at("/* a\n b| */ let a = 1").is_none());
         assert!(ctx_at("/// doc| text\nfn f() {}").is_none());
+        // `/*` inside a `//` line comment does not suppress completion on the next line.
+        assert!(ctx_at("// /*\nlet a = pri|").is_some());
+        assert!(ctx_at("// /*\na.|").is_some());
+        assert!(ctx_at("/* /* inner */ outer | */").is_none());
+        assert!(ctx_at("/* // */ let a = pri|").is_some());
         // The end of a raw string that is finished is code again; an unfinished one is not.
         assert!(ctx_at("let a = r#\"x\"#|").is_some());
         assert!(ctx_at("let a = r\"x\"|").is_some());

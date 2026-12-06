@@ -58,8 +58,7 @@ pub fn current(db: sqlite.Database) -> Result[int] {
     db.exec_batch(
         "create table if not exists schema_version (version integer primary key, name text not null, applied_at integer not null)",
     )?
-    let row = db
-        .query_one("select max(version) as v from schema_version")?
+    let row = db.query_one("select max(version) as v from schema_version")?
         .expect("an aggregate row")
     return ok(row.get_opt_int("v")? or 0)
 }
@@ -79,12 +78,11 @@ pub fn migrate(db: sqlite.Database, now: int) -> Result[int] {
         if m.version <= have {
             continue
         }
-        db
-            .transaction(fn(tx) -> Result[(), sqlite.DbError] {
-                tx.exec_batch(m.sql)?
-                tx.execute("insert into schema_version (version, name, applied_at) values (?, ?, ?)", [.Int(m.version), .Str(m.name), .Int(now)])?
-                return ok(())
-            })
+        db.transaction(fn(tx) -> Result[(), sqlite.DbError] {
+            tx.exec_batch(m.sql)?
+            tx.execute("insert into schema_version (version, name, applied_at) values (?, ?, ?)", [.Int(m.version), .Str(m.name), .Int(now)])?
+            return ok(())
+        })
             .context("migration {m.version} ({m.name}) failed")?
         log.info_with("migration applied", {"version": "{m.version}", "name": m.name})
         applied += 1
@@ -107,10 +105,9 @@ test "a database at an older version only gets the missing migrations" {
     let db = sqlite.open_memory().expect("open")
     let first = all()[0]
     db.exec_batch(first.sql).expect("v1")
-    db
-        .exec_batch(
-            "create table schema_version (version integer primary key, name text not null, applied_at integer not null)",
-        )
+    db.exec_batch(
+        "create table schema_version (version integer primary key, name text not null, applied_at integer not null)",
+    )
         .expect("table")
     db.execute("insert into schema_version values (1, 'links', 5)").expect("row")
     assert_eq(migrate(db, 100).expect("migrate"), all().len() - 1)

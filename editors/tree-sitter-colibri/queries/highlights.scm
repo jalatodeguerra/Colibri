@@ -51,7 +51,7 @@
 (call_expression function: (builtin_constructor) @function.builtin)
 
 ((call_expression function: (identifier) @function.builtin)
-  (#match? @function.builtin "^(print|panic|assert|assert_eq|wait|wait_until|wait_real|wait_for)$"))
+  (#match? @function.builtin "^(print|panic|assert|assert_eq|wait|wait_until|wait_real|wait_for|compare|error)$"))
 
 ((call_expression function: (identifier) @type)
   (#match? @type "^[A-Z]"))

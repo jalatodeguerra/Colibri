@@ -72,15 +72,22 @@ impl<'a> RecordingFs<'a> {
     /// The files read, in the order they were first read, each once (a file read again keeps
     /// the text of its last read). Two spellings of one path (`a/./b`, `a/b`) are one file.
     pub fn into_files(self) -> Vec<Recorded> {
-        let mut out: Vec<(PathBuf, Recorded)> = Vec::new();
+        let mut out: Vec<Recorded> = Vec::new();
+        let mut index: std::collections::HashMap<PathBuf, usize> =
+            std::collections::HashMap::new();
         for read in self.reads.into_inner() {
             let key = normalize(&read.path);
-            match out.iter_mut().find(|(k, _)| *k == key) {
-                Some(slot) => slot.1 = read,
-                None => out.push((key, read)),
+            match index.entry(key) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    out[*e.get()] = read;
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(out.len());
+                    out.push(read);
+                }
             }
         }
-        out.into_iter().map(|(_, r)| r).collect()
+        out
     }
 }
 

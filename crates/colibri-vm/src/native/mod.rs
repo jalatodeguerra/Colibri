@@ -283,6 +283,12 @@ pub(crate) struct ChunkNative {
     pub hot: Cell<u32>,
     pub phase: Cell<Phase>,
     pub compiles: Cell<u8>,
+    pub has_code: Cell<bool>,
+    /// Loop/entry PCs that will never run natively again (refused, hit `DEOPT_LIMIT`, or
+    /// declined after `MAX_COMPILES`), checked in O(1) without borrowing `code`.
+    pub dead_pcs: Cell<[u32; 8]>,
+    pub dead_len: Cell<u8>,
+    pub dead_extra: RefCell<Vec<u32>>,
     pub code: RefCell<Option<Rc<NativeCode>>>,
 }
 
@@ -292,7 +298,51 @@ impl Default for ChunkNative {
             hot: Cell::new(0),
             phase: Cell::new(Phase::Cold),
             compiles: Cell::new(0),
+            has_code: Cell::new(false),
+            dead_pcs: Cell::new([0; 8]),
+            dead_len: Cell::new(0),
+            dead_extra: RefCell::new(Vec::new()),
             code: RefCell::new(None),
+        }
+    }
+}
+
+impl ChunkNative {
+    #[inline(always)]
+    fn is_dead_pc(&self, pc: u32) -> bool {
+        let len = self.dead_len.get();
+        if len == 0 {
+            return false;
+        }
+        let pcs = self.dead_pcs.get();
+        let count = (len as usize).min(pcs.len());
+        if pcs[..count].contains(&pc) {
+            return true;
+        }
+        if len as usize > pcs.len() {
+            return self.dead_extra.borrow().contains(&pc);
+        }
+        false
+    }
+
+    #[cold]
+    fn mark_dead_pc(&self, pc: u32) {
+        let len = self.dead_len.get() as usize;
+        let mut pcs = self.dead_pcs.get();
+        let count = len.min(pcs.len());
+        if pcs[..count].contains(&pc) {
+            return;
+        }
+        if len < pcs.len() {
+            pcs[len] = pc;
+            self.dead_pcs.set(pcs);
+            self.dead_len.set((len + 1) as u8);
+        } else {
+            self.dead_len.set((pcs.len() + 1) as u8);
+            let mut extra = self.dead_extra.borrow_mut();
+            if !extra.contains(&pc) {
+                extra.push(pc);
+            }
         }
     }
 }
@@ -443,24 +493,28 @@ impl Machine {
     /// loop's state.
     #[inline(always)]
     pub(crate) fn native_wants(&self, chunk: &Chunk, pc: usize, back_edge: bool) -> bool {
-        if chunk.native.phase.get() == Phase::Failed {
+        let n = &chunk.native;
+        if n.phase.get() == Phase::Failed {
             return false;
         }
         if self.native.mode == NativeMode::Off
             || self.native.off
             || self.native.full
+            || self.debug.is_some()
+            || self.rc.is_some()
+            || self.profiler.is_some()
             || (!back_edge && pc != start_pc(chunk) as usize)
         {
             return false;
         }
-        if self.native.mode == NativeMode::Auto
-            && chunk.native.hot.get() < THRESHOLD - 1
-            && chunk.native.code.borrow().is_none()
-        {
-            chunk.native.hot.set(chunk.native.hot.get() + 1);
-            return false;
+        if !n.has_code.get() {
+            if self.native.mode == NativeMode::Auto && n.hot.get() < THRESHOLD - 1 {
+                n.hot.set(n.hot.get() + 1);
+                return false;
+            }
+            return true;
         }
-        true
+        !n.is_dead_pc(pc as u32)
     }
 
     /// Offers the top frame, which stands at a function start or has just taken a loop's back
@@ -480,6 +534,7 @@ impl Machine {
             || self.native.full
             || self.debug.is_some()
             || self.rc.is_some()
+            || self.profiler.is_some()
             || (!back_edge && pc != start_pc(&chunk))
         {
             return Enter::Stay;
@@ -492,6 +547,7 @@ impl Machine {
             }
             // An entry that was refused, or that deopts too often, is not asked for again.
             if code.knows(pc) {
+                n.mark_dead_pc(pc);
                 return Enter::Stay;
             }
         }
@@ -502,6 +558,7 @@ impl Machine {
             return Enter::Stay;
         }
         if n.compiles.get() >= MAX_COMPILES {
+            n.mark_dead_pc(pc);
             return Enter::Stay;
         }
         // Compiling is not the program's work: what it allocates (the analysis, the descriptors,
@@ -522,13 +579,17 @@ impl Machine {
                 Some(new) => {
                     let new = Rc::new(new);
                     *n.code.borrow_mut() = Some(Rc::clone(&new));
+                    n.has_code.set(true);
                     Some(new)
                 }
                 None => {
                     self.native.stats.declined += 1;
                     match &code {
                         // The code we have keeps what it has; this entry is not worth one.
-                        Some(c) => c.refused.borrow_mut().push(pc),
+                        Some(c) => {
+                            c.refused.borrow_mut().push(pc);
+                            n.mark_dead_pc(pc);
+                        }
                         None => n.phase.set(Phase::Failed),
                     }
                     None
@@ -540,7 +601,14 @@ impl Machine {
             .and_then(|c| c.entry_at(pc).map(|e| (c, e)))
         {
             Some((code, entry)) => self.run_native(fiber, code, entry),
-            None => Enter::Stay,
+            None => {
+                if let Some(c) = &tier_up
+                    && c.knows(pc)
+                {
+                    n.mark_dead_pc(pc);
+                }
+                Enter::Stay
+            }
         }
     }
 
@@ -690,7 +758,88 @@ pub(crate) fn activate(ctx: &mut NativeCtx, code: &NativeCode, entry: u32) -> u3
     if desc.deopt {
         machine.native.stats.deopts += 1;
         let e = &code.entries[entry as usize].deopts;
-        e.set(e.get() + 1);
+        let count = e.get() + 1;
+        e.set(count);
+        if count > DEOPT_LIMIT {
+            fiber.frames[frame_idx]
+                .chunk
+                .native
+                .mark_dead_pc(code.entries[entry as usize].pc);
+        }
     }
     status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use colibri_check::hir::Block;
+    use colibri_check::types::Ty;
+    use colibri_syntax::{FileId, Span};
+
+    fn dummy_chunk() -> Chunk {
+        let span = Span::new(FileId(0), 0, 0);
+        let body = Rc::new(colibri_check::hir::Body {
+            name: "test".to_string(),
+            span,
+            param_count: 0,
+            locals: Vec::new(),
+            block: Block {
+                locals: Vec::new(),
+                stmts: Vec::new(),
+                tail: None,
+                ty: Ty::Unit,
+                span,
+            },
+            ret: Ty::Unit,
+            mutates_self: false,
+            captures: Vec::new(),
+        });
+        Chunk {
+            fn_id: None,
+            body,
+            code: Box::new([Cell::new(Op::ReturnUnit)]),
+            spans: Box::new([span]),
+            consts: Box::new([]),
+            sites: Box::new([]),
+            unwind: Box::new([]),
+            nregs: 1,
+            nparams: 0,
+            hidden: false,
+            debug: None,
+            leaf: None,
+            verified_len: 1,
+            native: Box::default(),
+        }
+    }
+
+    #[test]
+    fn native_wants_respects_dead_pcs_even_past_inline_cap() {
+        let chunk = dummy_chunk();
+        chunk.native.has_code.set(true);
+        for pc in 0..12 {
+            assert!(!chunk.native.is_dead_pc(pc));
+            chunk.native.mark_dead_pc(pc);
+            assert!(chunk.native.is_dead_pc(pc));
+        }
+        assert!(!chunk.native.is_dead_pc(99));
+    }
+
+    #[test]
+    fn native_wants_skips_when_profiler_or_dead_pc() {
+        let mut machine = Machine::new(Box::new(std::io::sink()), 64);
+        machine.set_native(NativeMode::Always);
+        let chunk = dummy_chunk();
+
+        assert!(machine.native_wants(&chunk, 0, false));
+
+        chunk.native.has_code.set(true);
+        chunk.native.mark_dead_pc(10);
+        assert!(!machine.native_wants(&chunk, 10, true));
+        assert!(machine.native_wants(&chunk, 11, true));
+
+        machine.start_profile(crate::profile::ProfileWeight::Steps);
+        assert!(!machine.native_wants(&chunk, 0, false));
+        assert!(!machine.native_wants(&chunk, 11, true));
+    }
 }

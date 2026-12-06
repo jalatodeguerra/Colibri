@@ -1,23 +1,39 @@
 //! Conversions between the compiler's view of a file (byte offsets, file names) and the
 //! protocol's (UTF-16 positions, URIs).
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use lsp_types::{Position, Range, Uri};
 
+/// Line-start byte offsets of a text, suitable for caching across requests.
+pub fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
+    starts
+}
+
 /// Line starts of a text, to convert between byte offsets and LSP positions. A position's
 /// character is a count of UTF-16 code units, whatever the file's encoding.
 pub struct LineIndex<'a> {
     text: &'a str,
-    starts: Vec<usize>,
+    starts: Cow<'a, [usize]>,
 }
 
 impl<'a> LineIndex<'a> {
     pub fn new(text: &'a str) -> Self {
-        let mut starts = vec![0];
-        starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
-        LineIndex { text, starts }
+        LineIndex {
+            text,
+            starts: Cow::Owned(line_starts(text)),
+        }
+    }
+
+    pub fn with_starts(text: &'a str, starts: &'a [usize]) -> Self {
+        LineIndex {
+            text,
+            starts: Cow::Borrowed(starts),
+        }
     }
 
     /// The position of a byte offset (clamped to the text, and to a character boundary).
@@ -88,10 +104,13 @@ pub fn path_to_uri(path: &Path) -> Option<Uri> {
 /// A Unix path keeps its leading `/`, and a name such as `/c:/x` is an ordinary one there.
 fn uri_to_path_text(uri: &str, windows: bool) -> String {
     let (authority, rest) = match uri.strip_prefix("file://") {
-        Some(after_scheme) => match after_scheme.find('/') {
-            Some(i) => (&after_scheme[..i], &after_scheme[i..]),
-            None => (after_scheme, ""),
-        },
+        Some(after_scheme) => {
+            let without_frag_query = after_scheme.split(['?', '#']).next().unwrap_or(after_scheme);
+            match without_frag_query.find('/') {
+                Some(i) => (&without_frag_query[..i], &without_frag_query[i..]),
+                None => (without_frag_query, ""),
+            }
+        }
         None => ("", uri.split_once(':').map_or(uri, |(_, rest)| rest)),
     };
     let decoded = percent_decode(rest);
@@ -227,6 +246,23 @@ mod tests {
         // On Unix the same text is an ordinary absolute path.
         assert_eq!(uri_to_path_text("file:///c%3A/dir", false), "/c:/dir");
         assert_eq!(uri_to_path_text("file:///a/b", false), "/a/b");
+        // Query and fragment are stripped on file URIs, while percent-encoded `?`/`#` stay.
+        assert_eq!(
+            uri_to_path_text("file:///a/b.colibri?foo=1#L10", false),
+            "/a/b.colibri"
+        );
+        assert_eq!(
+            uri_to_path_text("file:///a/b.colibri#L10", false),
+            "/a/b.colibri"
+        );
+        assert_eq!(
+            uri_to_path_text("file:///a/b%231%3F2.colibri?q=1", false),
+            "/a/b#1?2.colibri"
+        );
+        assert_eq!(
+            uri_to_path_text("file:///C:/dir/a.colibri?x=1#L2", true),
+            "C:/dir/a.colibri"
+        );
         // Other schemes: the part after the scheme, as a key.
         assert_eq!(uri_to_path_text("untitled:Untitled-1", true), "Untitled-1");
     }

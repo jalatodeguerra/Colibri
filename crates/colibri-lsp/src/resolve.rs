@@ -115,12 +115,21 @@ pub struct Resolution {
     /// The names the module at the cursor can use without a qualifier: its own items, imported
     /// names and imported modules.
     pub module_scope: Vec<(String, DefKind, Span)>,
+    /// Per-module `module_scope`, indexed by module index.
+    pub module_scopes: Vec<Vec<(String, DefKind, Span)>>,
     pub occs: Vec<Occ>,
     pub defs: HashMap<Span, DefInfo>,
     /// Member names (`p.x`, `p.m()`, `.V`) the checker did not resolve.
     pub unresolved: Vec<(Span, String)>,
     /// The locals and parameters in scope at the cursor, innermost first.
     pub scope: Vec<Local>,
+}
+
+impl Resolution {
+    /// The names `module` can use without a qualifier.
+    pub fn module_scope_of(&self, module: usize) -> &[(String, DefKind, Span)] {
+        self.module_scopes.get(module).map_or(&[], Vec::as_slice)
+    }
 }
 
 // ---- what a module declares ----
@@ -138,6 +147,8 @@ struct ModScope {
     values: HashMap<String, (Span, DefKind)>,
     types: HashMap<String, Span>,
     modules: HashMap<String, (Span, ModTarget)>,
+    /// Qualified external target names for unaliased host `ImportKind::Names` (`import math.{sqrt}`).
+    externals: HashMap<String, String>,
 }
 
 #[derive(Default, Clone)]
@@ -236,6 +247,54 @@ pub fn resolve(a: &Analysis, cursor: Option<(FileId, u32)>) -> Resolution {
     w.finish()
 }
 
+/// The locals and parameters in scope at `offset` of `file`, innermost first.
+pub fn scope_at(a: &Analysis, file: FileId, offset: u32) -> Vec<Local> {
+    let Some(module) = a.module_of(file) else {
+        return Vec::new();
+    };
+    let mut w = Walker {
+        a,
+        res: Resolution::default(),
+        mods: vec![ModScope::default(); a.program.files.len()],
+        types: HashMap::new(),
+        fns: HashMap::new(),
+        alias: HashMap::new(),
+        private_fns: Default::default(),
+        refs: HashMap::new(),
+        callees: HashMap::new(),
+        decl_spans: HashMap::new(),
+        frozen: true,
+        cursor: Some((file, offset)),
+        module,
+        locals: vec![HashMap::new()],
+        generics: Vec::new(),
+        self_ty: None,
+        rebind: None,
+    };
+    let items = &a.program.files[module].items;
+    for (idx, top) in items.iter().enumerate() {
+        let next_start = items.get(idx + 1).map(|next| match next {
+            TopLevel::Item(i) => i.span.start,
+            TopLevel::Stmt(s) => s.span.start,
+        });
+        match top {
+            TopLevel::Item(item) => {
+                if item.span.start <= offset
+                    && (offset <= item.span.end || next_start.is_none_or(|ns| offset < ns))
+                {
+                    w.walk_item(item);
+                }
+            }
+            TopLevel::Stmt(s) => {
+                if s.span.start <= offset {
+                    w.walk_stmt(s);
+                }
+            }
+        }
+    }
+    w.res.scope
+}
+
 impl Walker<'_> {
     fn finish(mut self) -> Resolution {
         for (span, info) in &self.types {
@@ -270,26 +329,32 @@ impl Walker<'_> {
             list.sort_by_key(|m| m.span.start);
             self.res.type_members.insert(*span, list);
         }
+        self.res.module_scopes = self
+            .mods
+            .iter()
+            .map(|scope| {
+                let mut names: Vec<(String, DefKind, Span)> = Vec::new();
+                names.extend(scope.values.iter().map(|(n, (s, k))| (n.clone(), *k, *s)));
+                names.extend(
+                    scope
+                        .types
+                        .iter()
+                        .map(|(n, s)| (n.clone(), DefKind::Type, *s)),
+                );
+                names.extend(
+                    scope
+                        .modules
+                        .iter()
+                        .map(|(n, (s, _))| (n.clone(), DefKind::Module, *s)),
+                );
+                names.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.start.cmp(&b.2.start)));
+                names
+            })
+            .collect();
         if let Some((file, _)) = self.cursor
             && let Some(m) = self.a.module_of(file)
         {
-            let scope = &self.mods[m];
-            let mut names: Vec<(String, DefKind, Span)> = Vec::new();
-            names.extend(scope.values.iter().map(|(n, (s, k))| (n.clone(), *k, *s)));
-            names.extend(
-                scope
-                    .types
-                    .iter()
-                    .map(|(n, s)| (n.clone(), DefKind::Type, *s)),
-            );
-            names.extend(
-                scope
-                    .modules
-                    .iter()
-                    .map(|(n, (s, _))| (n.clone(), DefKind::Module, *s)),
-            );
-            names.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.start.cmp(&b.2.start)));
-            self.res.module_scope = names;
+            self.res.module_scope = self.res.module_scope_of(m).to_vec();
         }
         self.res
     }
@@ -497,18 +562,25 @@ impl<'a> Walker<'a> {
                 }
                 ast::ImportKind::Names(names) => {
                     for n in names {
-                        let (value, ty, external) = match &target {
+                        let (value, ty, host_is_val, host_is_ty, external) = match &target {
                             ModTarget::Source(i) => (
                                 self.mods[*i].values.get(&n.name.name).copied(),
                                 self.mods[*i].types.get(&n.name.name).copied(),
+                                false,
+                                false,
                                 None,
                             ),
-                            ModTarget::Host(m) => (
-                                None,
-                                None,
-                                Some(Target::External(format!("{m}.{}", n.name.name))),
-                            ),
-                            ModTarget::Failed => (None, None, None),
+                            ModTarget::Host(m) => {
+                                let (hv, ht) = self.host_item_kinds(m, &n.name.name);
+                                (
+                                    None,
+                                    None,
+                                    hv,
+                                    ht,
+                                    Some(Target::External(format!("{m}.{}", n.name.name))),
+                                )
+                            }
+                            ModTarget::Failed => (None, None, false, false, None),
                         };
                         let named = value
                             .map(|v| Target::Def(v.0))
@@ -522,10 +594,14 @@ impl<'a> Walker<'a> {
                                 let k = self.def(alias, DefKind::ImportAlias, module);
                                 self.occ(alias.span, Target::Def(k), true);
                                 let scope = &mut self.mods[module];
-                                scope
-                                    .values
-                                    .insert(alias.name.clone(), (k, DefKind::ImportAlias));
-                                scope.types.insert(alias.name.clone(), k);
+                                if value.is_some() || host_is_val {
+                                    scope
+                                        .values
+                                        .insert(alias.name.clone(), (k, DefKind::ImportAlias));
+                                }
+                                if ty.is_some() || host_is_ty {
+                                    scope.types.insert(alias.name.clone(), k);
+                                }
                             }
                             None => {
                                 let scope = &mut self.mods[module];
@@ -534,6 +610,11 @@ impl<'a> Walker<'a> {
                                 }
                                 if let Some(t) = ty {
                                     scope.types.insert(n.name.name.clone(), t);
+                                }
+                                if let ModTarget::Host(m) = &target {
+                                    scope
+                                        .externals
+                                        .insert(n.name.name.clone(), format!("{m}.{}", n.name.name));
                                 }
                             }
                         }
@@ -590,6 +671,31 @@ impl<'a> Walker<'a> {
                 }
             }
         }
+    }
+
+    fn host_item_kinds(&self, module: &str, name: &str) -> (bool, bool) {
+        let mut is_val = false;
+        let mut is_ty = false;
+        for file in self.a.host.module_syntax(module) {
+            for item in items_of(file) {
+                match &item.kind {
+                    ItemKind::Fn(f) if f.name.name == name => is_val = true,
+                    ItemKind::Binding(b) => {
+                        let mut ids = Vec::new();
+                        binding_names(&b.pat, &mut ids);
+                        if ids.iter().any(|id| id.name == name) {
+                            is_val = true;
+                        }
+                    }
+                    ItemKind::Struct(s) if s.name.name == name => is_ty = true,
+                    ItemKind::Enum(e) if e.name.name == name => is_ty = true,
+                    ItemKind::Interface(i) if i.name.name == name => is_ty = true,
+                    ItemKind::TypeAlias(t) if t.name.name == name => is_ty = true,
+                    _ => {}
+                }
+            }
+        }
+        (is_val, is_ty)
     }
 
     /// The type a path in a type expression names, if it is a type of the program.
@@ -927,11 +1033,12 @@ impl<'a> Walker<'a> {
                             self.self_ty.map(Target::Def)
                         } else if let Some(g) = self.lookup_generic(&one.name) {
                             Some(Target::Def(g))
+                        } else if let Some(d) = self.mods[self.module].types.get(&one.name) {
+                            Some(Target::Def(*d))
+                        } else if let Some(ext) = self.mods[self.module].externals.get(&one.name) {
+                            Some(Target::External(ext.clone()))
                         } else {
-                            Some(self.mods[self.module].types.get(&one.name).map_or_else(
-                                || Target::External(one.name.clone()),
-                                |d| Target::Def(*d),
-                            ))
+                            Some(Target::External(one.name.clone()))
                         };
                         if let Some(t) = target {
                             self.occ(one.span, t, false);
@@ -1174,6 +1281,61 @@ impl<'a> Walker<'a> {
                     self.unresolved(name);
                 }
             }
+            ([m, ty, name], false) => {
+                let module = self.mods[self.module].modules.get(&m.name).cloned();
+                match module {
+                    Some((key, target)) => {
+                        self.occ(m.span, Target::Def(key), false);
+                        match target {
+                            ModTarget::Source(i) => {
+                                match self.mods[i].types.get(&ty.name).copied() {
+                                    Some(t) => {
+                                        self.occ(ty.span, Target::Def(t), false);
+                                        let v = self
+                                            .types
+                                            .get(&t)
+                                            .and_then(|info| info.variants.get(&name.name))
+                                            .copied();
+                                        match v {
+                                            Some(v) => self.occ(name.span, Target::Def(v), false),
+                                            None => self.unresolved(name),
+                                        }
+                                    }
+                                    None => {
+                                        self.occ(
+                                            ty.span,
+                                            Target::External(ty.name.clone()),
+                                            false,
+                                        );
+                                        self.unresolved(name);
+                                    }
+                                }
+                            }
+                            ModTarget::Host(h) => {
+                                self.occ(
+                                    ty.span,
+                                    Target::External(format!("{h}.{}", ty.name)),
+                                    false,
+                                );
+                                self.occ(
+                                    name.span,
+                                    Target::External(format!("{h}.{}.{}", ty.name, name.name)),
+                                    false,
+                                );
+                            }
+                            ModTarget::Failed => {
+                                self.unresolved(ty);
+                                self.unresolved(name);
+                            }
+                        }
+                    }
+                    None => {
+                        self.occ(m.span, Target::External(m.name.clone()), false);
+                        self.unresolved(ty);
+                        self.unresolved(name);
+                    }
+                }
+            }
             (segments, _) => {
                 for s in segments {
                     self.unresolved(s);
@@ -1195,6 +1357,45 @@ impl<'a> Walker<'a> {
                     }
                     None => {
                         self.occ(name.span, Target::External(name.name.clone()), false);
+                        None
+                    }
+                }
+            }
+            [m, ty] => {
+                let module = self.mods[self.module].modules.get(&m.name).cloned();
+                match module {
+                    Some((key, target)) => {
+                        self.occ(m.span, Target::Def(key), false);
+                        match target {
+                            ModTarget::Source(i) => {
+                                match self.mods[i].types.get(&ty.name).copied() {
+                                    Some(t) => {
+                                        self.occ(ty.span, Target::Def(t), false);
+                                        Some(t)
+                                    }
+                                    None => {
+                                        self.occ(
+                                            ty.span,
+                                            Target::External(ty.name.clone()),
+                                            false,
+                                        );
+                                        None
+                                    }
+                                }
+                            }
+                            ModTarget::Host(h) => {
+                                self.occ(
+                                    ty.span,
+                                    Target::External(format!("{h}.{}", ty.name)),
+                                    false,
+                                );
+                                None
+                            }
+                            ModTarget::Failed => None,
+                        }
+                    }
+                    None => {
+                        self.occ(m.span, Target::External(m.name.clone()), false);
                         None
                     }
                 }
@@ -1226,6 +1427,10 @@ impl<'a> Walker<'a> {
         if let Some((k, target)) = self.mods[self.module].modules.get(&id.name).cloned() {
             self.occ(id.span, Target::Def(k), false);
             return (PathRes::Module(target), Some(k));
+        }
+        if let Some(ext) = self.mods[self.module].externals.get(&id.name) {
+            self.occ(id.span, Target::External(ext.clone()), false);
+            return (PathRes::Value, None);
         }
         self.occ(id.span, Target::External(id.name.clone()), false);
         (PathRes::Value, None)

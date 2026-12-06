@@ -345,7 +345,10 @@ impl Machine {
         // is not folded.
         macro_rules! fold_step {
             () => {{
-                if let Op::Step { n } = chunk.ops()[pc].get() {
+                // SAFETY: `pc` is at most `real` (after fallthrough or a verified jump) and the
+                // code ends in `PAD` traps, so `pc < chunk.code.len()`.
+                #[allow(unsafe_code)]
+                if let Op::Step { n } = unsafe { chunk.fetch(pc) } {
                     pc += 1;
                     charge!(n);
                 }
@@ -990,11 +993,34 @@ impl Machine {
                     sync!();
                     tri!(self.op_place(fiber, &chunk, base, pc, op));
                 }
-                Op::ListGetAt { .. } | Op::ListSetAt { .. } => {
+                Op::ListGetAt { d, l, i } => {
+                    if let (Value::List(list), Value::Int(idx)) = (
+                        &fiber.regs[base + usize::from(l)],
+                        &fiber.regs[base + usize::from(i)],
+                    ) && let Ok(idx) = usize::try_from(*idx)
+                        && let Some(v) = list.at(idx)
+                    {
+                        Self::put_reg(fiber, base + usize::from(d), v);
+                    } else {
+                        sync!();
+                        tri!(self.op_elem(fiber, &chunk, base, pc, op));
+                    }
+                }
+                Op::ListSetAt { .. } => {
                     sync!();
                     tri!(self.op_elem(fiber, &chunk, base, pc, op));
                 }
-                Op::MapGetAt { .. } | Op::MapSetAt { .. } => {
+                Op::MapGetAt { d, m, k } => {
+                    if let Value::Map(map) = &fiber.regs[base + usize::from(m)]
+                        && let Some(Some(v)) = map.get_plain(&fiber.regs[base + usize::from(k)])
+                    {
+                        Self::put_reg(fiber, base + usize::from(d), v);
+                    } else {
+                        sync!();
+                        tri!(self.op_map_at(fiber, &chunk, base, pc, op));
+                    }
+                }
+                Op::MapSetAt { .. } => {
                     sync!();
                     tri!(self.op_map_at(fiber, &chunk, base, pc, op));
                 }
@@ -1133,10 +1159,10 @@ impl Machine {
                 Op::Unpack { d, s, i } => {
                     let i = usize::from(i);
                     let part = match rd!(s) {
-                        Value::Enum(e) => e.payload.get(i).cloned(),
+                        Value::Enum(e) => e.payload.get(i).map(Value::dup),
                         Value::SomeObj(o) if i == 0 => Some(Value::Obj(Rc::clone(o))),
-                        Value::Tuple(items) => items.get(i).cloned(),
-                        Value::Struct(st) => st.fields.get(i).cloned(),
+                        Value::Tuple(items) => items.get(i).map(Value::dup),
+                        Value::Struct(st) => st.fields.get(i).map(Value::dup),
                         Value::Obj(o) => o.field(i),
                         _ => None,
                     };
@@ -1149,10 +1175,10 @@ impl Machine {
                 Op::UnpackMove { l, s, i } => {
                     let i = usize::from(i);
                     let part = match rd!(s) {
-                        Value::Enum(e) => e.payload.get(i).cloned(),
+                        Value::Enum(e) => e.payload.get(i).map(Value::dup),
                         Value::SomeObj(o) if i == 0 => Some(Value::Obj(Rc::clone(o))),
-                        Value::Tuple(items) => items.get(i).cloned(),
-                        Value::Struct(st) => st.fields.get(i).cloned(),
+                        Value::Tuple(items) => items.get(i).map(Value::dup),
+                        Value::Struct(st) => st.fields.get(i).map(Value::dup),
                         Value::Obj(o) => o.field(i),
                         _ => None,
                     };

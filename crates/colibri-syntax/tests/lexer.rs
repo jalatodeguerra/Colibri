@@ -891,3 +891,17 @@ fn open_range_and_never_type_terminate_at_newline() {
     );
     assert_eq!(toks("if !\ncond {}"), "if ! Ident(cond) { } Semi");
 }
+
+#[test]
+fn operators_followed_by_multibyte_utf8_do_not_panic_or_mislex() {
+    assert_eq!(
+        raw("x.é +é =é <<é ..é"),
+        "Ident(x) . Ident(é) + Ident(é) = Ident(é) << Ident(é) .. Ident(é)"
+    );
+    assert_eq!(
+        raw(
+            "<<= >>= ..= .. -> => == != <= >= << >> += -= *= /= %= &= |= ^= && || ( ) [ ] { } , . : ; = < > + - * / % ! ? @ | & ^ ~"
+        ),
+        "<<= >>= ..= .. -> => == != <= >= << >> += -= *= /= %= &= |= ^= && || ( ) [ ] { } , . : Semi = < > + - * / % ! ? @ | & ^ ~"
+    );
+}
