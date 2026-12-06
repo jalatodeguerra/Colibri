@@ -28,8 +28,12 @@
 //! `unsafe` lives in this module and is commented where it is used.
 
 mod analysis;
+#[cfg(test)]
+mod driver;
 mod helpers;
 mod jit;
+#[cfg(windows)]
+mod jit_win;
 mod lower;
 
 use std::any::Any;
@@ -252,8 +256,9 @@ pub(crate) struct NativeCode {
     /// The kinds each entry was compiled for, to compile again with one more entry.
     pub snapshots: Vec<(u32, Vec<Option<Kind>>)>,
     /// Keeps the machine code alive: the module is freed when the last chunk of its generation
-    /// (and every running activation) lets go.
-    _jit: Rc<jit::JitHandle>,
+    /// (and every running activation) lets go. `None` only in the driver tests, whose "native
+    /// code" is Rust.
+    _jit: Option<Rc<jit::JitHandle>>,
 }
 
 impl std::fmt::Debug for NativeCode {

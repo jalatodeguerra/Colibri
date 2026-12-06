@@ -226,7 +226,7 @@ pub(crate) fn compile(
         _calls: calls,
         refused: std::cell::RefCell::new(refused),
         snapshots,
-        _jit: Rc::clone(jit),
+        _jit: Some(Rc::clone(jit)),
     })
 }
 
