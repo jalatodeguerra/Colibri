@@ -456,12 +456,24 @@ impl Checker<'_> {
                         }
                         ImportKind::Names(names) => {
                             for n in names {
-                                let bound = n.alias.as_ref().unwrap_or(&n.name);
-                                if !bound.name.starts_with('_') && !used.0.contains(&bound.name) {
+                                let (name, span) = if n.name.name == "self" && n.alias.is_none() {
+                                    (
+                                        import
+                                            .path
+                                            .last()
+                                            .map(|l| l.name.as_str())
+                                            .unwrap_or("self"),
+                                        n.name.span,
+                                    )
+                                } else {
+                                    let bound = n.alias.as_ref().unwrap_or(&n.name);
+                                    (bound.name.as_str(), bound.span)
+                                };
+                                if !name.starts_with('_') && !used.0.contains(name) {
                                     found.push(
                                         Diagnostic::warning(
-                                            format!("unused import `{}` from `{path}`", bound.name),
-                                            bound.span,
+                                            format!("unused import `{name}` from `{path}`"),
+                                            span,
                                         )
                                         .with_hint("remove it from the import list"),
                                     );

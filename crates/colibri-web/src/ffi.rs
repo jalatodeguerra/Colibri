@@ -123,3 +123,13 @@ pub extern "C" fn colibri_next_deadline() -> f64 {
 pub extern "C" fn colibri_exit_code() -> i32 {
     RUNNER.with(|slot| slot.borrow().as_ref().map_or(1, Runner::exit_code))
 }
+
+/// Stops any running program (cancelling coroutines and running shutdown hooks) and frees the runner.
+#[unsafe(no_mangle)]
+pub extern "C" fn colibri_stop() {
+    RUNNER.with(|slot| {
+        if let Some(mut runner) = slot.borrow_mut().take() {
+            runner.stop();
+        }
+    });
+}

@@ -2,11 +2,11 @@
 
 use super::{PResult, Parser};
 use crate::ast::*;
-use crate::{Diagnostic, StrPart, TokenKind};
+use crate::{Diagnostic, Span, StrPart, TokenKind};
 
 enum FieldOrRest {
     Field(FieldPat),
-    Rest,
+    Rest(Span),
 }
 
 impl Parser<'_> {
@@ -254,16 +254,39 @@ impl Parser<'_> {
             return Ok(self.make_pat(start, kind));
         }
         if self.at(&TokenKind::LBrace) {
-            let mut rest = false;
             let items = self.parse_braced("fields", |p| p.parse_field_pat())?;
             let mut fields = Vec::new();
-            for item in items {
+            let mut rest_at: Option<(usize, Span)> = None;
+            let count = items.len();
+            for (i, item) in items.into_iter().enumerate() {
                 match item {
                     FieldOrRest::Field(f) => fields.push(f),
-                    FieldOrRest::Rest => rest = true,
+                    FieldOrRest::Rest(dots) => {
+                        if rest_at.is_some() {
+                            self.report(Diagnostic::error(
+                                "a struct pattern takes only one `..`",
+                                dots,
+                            ));
+                        } else {
+                            rest_at = Some((i, dots));
+                        }
+                    }
                 }
             }
-            let kind = PatKind::Struct { path, fields, rest };
+            if let Some((i, dots)) = rest_at
+                && i + 1 != count
+                && fields.len() + 1 == count
+            {
+                self.report(
+                    Diagnostic::error("`..` must be the last item of a struct pattern", dots)
+                        .with_hint("move `..` to the end of the braces: `Point { x, .. }`"),
+                );
+            }
+            let kind = PatKind::Struct {
+                path,
+                fields,
+                rest: rest_at.is_some(),
+            };
             return Ok(self.make_pat(start, kind));
         }
         if !path.leading_dot && path.segments.len() == 1 {
@@ -279,11 +302,12 @@ impl Parser<'_> {
 
     /// `x`, `x: pat` or `..` in a struct pattern.
     fn parse_field_pat(&mut self) -> PResult<FieldOrRest> {
-        if self.eat(&TokenKind::DotDot) {
-            return Ok(FieldOrRest::Rest);
+        if self.at(&TokenKind::DotDot) {
+            let span = self.bump().span;
+            return Ok(FieldOrRest::Rest(span));
         }
         let start = self.start();
-        let name = self.expect_ident("a field name")?;
+        let name = self.expect_field_ident("a field name")?;
         if self.eat(&TokenKind::Colon) {
             let pat = self.parse_pat()?;
             Ok(FieldOrRest::Field(FieldPat {
@@ -292,6 +316,17 @@ impl Parser<'_> {
                 pat,
             }))
         } else {
+            if matches!(name.name.as_str(), "ok" | "err" | "some" | "none") {
+                let diag = Diagnostic::error(
+                    format!("`{}` cannot be used as a shorthand field pattern", name.name),
+                    name.span,
+                )
+                .with_hint(format!(
+                    "`{}` is reserved as a variable name; write `{}: pat`",
+                    name.name, name.name
+                ));
+                return self.fail(diag);
+            }
             let pat = self.make_pat(start, PatKind::Ident(name.clone()));
             Ok(FieldOrRest::Field(FieldPat {
                 name,

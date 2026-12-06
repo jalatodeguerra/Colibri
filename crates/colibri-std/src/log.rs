@@ -56,6 +56,16 @@ impl Level {
         }
     }
 
+    fn upper_name(self) -> &'static str {
+        match self {
+            Level::Debug => "DEBUG",
+            Level::Info => "INFO",
+            Level::Warn => "WARN",
+            Level::Error => "ERROR",
+            Level::Off => "OFF",
+        }
+    }
+
     fn parse(text: &str) -> Option<Level> {
         match text.trim().to_ascii_lowercase().as_str() {
             "debug" => Some(Level::Debug),
@@ -106,7 +116,8 @@ fn parse_env(text: &str) -> (Option<Level>, bool, Vec<String>, usize) {
 }
 
 /// The days since 1970 and the time of day of `unix` seconds, as `2026-01-02T03:04:05.678Z`.
-fn timestamp(unix: f64) -> String {
+fn write_timestamp(out: &mut String, unix: f64) {
+    use std::fmt::Write;
     let ms = if unix.is_finite() {
         (unix * 1000.0).floor() as i64
     } else {
@@ -115,55 +126,62 @@ fn timestamp(unix: f64) -> String {
     let days = ms.div_euclid(86_400_000);
     let in_day = ms.rem_euclid(86_400_000);
     let (y, m, d) = crate::datetime::civil_from_days(days);
-    format!(
+    let _ = write!(
+        out,
         "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
         in_day / 3_600_000,
         in_day / 60_000 % 60,
         in_day / 1000 % 60,
         in_day % 1000
-    )
+    );
 }
 
 /// A message on one line: a line break or another control character is written as an escape,
 /// so that a message cannot make a line of its own (forge a `[ERROR]` line).
-fn escape_message(message: &str) -> String {
-    let mut out = String::with_capacity(message.len());
+fn write_escaped(out: &mut String, message: &str) {
+    use std::fmt::Write;
+    if message.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        out.push_str(message);
+        return;
+    }
     for c in message.chars() {
         match c {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
             c => out.push(c),
         }
     }
-    out
 }
 
-fn field_key(key: &str) -> String {
+fn write_field_key(out: &mut String, key: &str) {
     if key.is_empty() {
-        return "_".to_string();
+        out.push('_');
+        return;
     }
-    key.chars()
-        .map(|c| {
-            if c == '=' || c.is_whitespace() || c.is_control() {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect()
+    for c in key.chars() {
+        if c == '=' || c.is_whitespace() || c.is_control() {
+            out.push('_');
+        } else {
+            out.push(c);
+        }
+    }
 }
 
-fn field_value(value: &str) -> String {
+fn write_field_value(out: &mut String, value: &str) {
+    use std::fmt::Write;
     let plain = !value.is_empty()
         && value
             .chars()
             .all(|c| !(c == '"' || c == '=' || c == '\\' || c.is_whitespace() || c.is_control()));
     if plain {
-        return value.to_string();
+        out.push_str(value);
+        return;
     }
-    let mut out = String::from("\"");
+    out.push('"');
     for c in value.chars() {
         match c {
             '"' => out.push_str("\\\""),
@@ -171,12 +189,13 @@ fn field_value(value: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
             c => out.push(c),
         }
     }
     out.push('"');
-    out
 }
 
 fn format_line(
@@ -185,20 +204,22 @@ fn format_line(
     message: &str,
     fields: &[(String, String)],
 ) -> String {
-    let mut line = String::new();
+    let fields_len: usize = fields.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
+    let cap = (if time.is_some() { 25 } else { 0 }) + 8 + message.len() + fields_len + 1;
+    let mut line = String::with_capacity(cap);
     if let Some(unix) = time {
-        line.push_str(&timestamp(unix));
+        write_timestamp(&mut line, unix);
         line.push(' ');
     }
     line.push('[');
-    line.push_str(&level.name().to_ascii_uppercase());
+    line.push_str(level.upper_name());
     line.push_str("] ");
-    line.push_str(&escape_message(message));
+    write_escaped(&mut line, message);
     for (k, v) in fields {
         line.push(' ');
-        line.push_str(&field_key(k));
+        write_field_key(&mut line, k);
         line.push('=');
-        line.push_str(&field_value(v));
+        write_field_value(&mut line, v);
     }
     line.push('\n');
     line
@@ -370,6 +391,24 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
 mod tests {
     use super::*;
 
+    fn timestamp(unix: f64) -> String {
+        let mut out = String::new();
+        write_timestamp(&mut out, unix);
+        out
+    }
+
+    fn field_key(key: &str) -> String {
+        let mut out = String::new();
+        write_field_key(&mut out, key);
+        out
+    }
+
+    fn field_value(value: &str) -> String {
+        let mut out = String::new();
+        write_field_value(&mut out, value);
+        out
+    }
+
     #[test]
     fn the_time_is_utc_with_milliseconds() {
         assert_eq!(timestamp(0.0), "1970-01-01T00:00:00.000Z");
@@ -387,6 +426,22 @@ mod tests {
         assert_eq!(field_value("say \"hi\"\n"), "\"say \\\"hi\\\"\\n\"");
         assert_eq!(field_value("back\\slash"), "\"back\\\\slash\"");
         assert_eq!(field_key("a b=c"), "a_b_c");
+    }
+
+    #[test]
+    fn format_line_writes_timestamp_level_escaped_message_and_fields() {
+        let fields = vec![
+            ("req id".to_string(), "42".to_string()),
+            ("msg".to_string(), "a b\n".to_string()),
+        ];
+        assert_eq!(
+            format_line(Some(0.0), Level::Warn, "hello\nworld\x07", &fields),
+            "1970-01-01T00:00:00.000Z [WARN] hello\\nworld\\u{7} req_id=42 msg=\"a b\\n\"\n"
+        );
+        assert_eq!(
+            format_line(None, Level::Info, "plain ascii", &[]),
+            "[INFO] plain ascii\n"
+        );
     }
 
     #[test]

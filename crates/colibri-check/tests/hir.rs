@@ -815,3 +815,128 @@ fn the_prelude_iterator_adapter_classes_fill_the_ids_up_to_iter_last_type() {
         assert!(name(id).starts_with("__Iter"), "{id}: {}", name(id));
     }
 }
+
+#[test]
+fn ok_err_some_none_fields_and_named_args_typecheck() {
+    let src = "\
+struct ApiStatus {
+    ok: bool
+    err: str?
+    some: int
+    none: bool
+}
+enum Event {
+    Status(ok: bool, err: str?)
+}
+fn inspect(s: ApiStatus) -> Event {
+    let _pair = (s.some, s.none)
+    match s {
+        ApiStatus { ok: true, err: none, .. } => return Event.Status(ok: true, err: none)
+        ApiStatus { ok: true, err: some(msg), .. } => return Event.Status(ok: false, err: some(msg))
+        ApiStatus { ok: false, .. } => return Event.Status(ok: false, err: s.err)
+    }
+}
+fn main() {
+    let s = ApiStatus { ok: true, err: none, some: 1, none: false }
+    let _ev = inspect(s)
+}
+";
+    let (program, messages) = check(src);
+    assert!(messages.is_empty(), "{messages:?}");
+    assert!(program.is_some());
+}
+
+#[test]
+fn extended_or_handlers_typecheck_without_unused_warnings() {
+    let src = "\
+fn load(flag: bool) -> Result[int, str] {
+    if flag { return ok(42) } else { return err(\"bad\") }
+}
+fn default_val(e: str) -> int => e.len()
+fn run(flag: bool) -> int {
+    let a = load(flag) or |_| { return 0 }
+    let b = load(flag) or |e| => default_val(e)
+    let c = load(flag) or |_| => 7
+    return a + b + c
+}
+fn main() {
+    print(run(true))
+}
+";
+    let (program, messages) = check(src);
+    assert!(messages.is_empty(), "{messages:?}");
+    assert!(program.is_some());
+
+    // `or |_|` on an Option still rejects with a clear error because Option has no error value.
+    let bad_opt = "\
+fn maybe() -> int? => none
+fn main() {
+    let x = maybe() or |_| => 0
+    print(x)
+}
+";
+    let (bad_prog, bad_msgs) = check(bad_opt);
+    assert!(bad_prog.is_none());
+    assert!(
+        bad_msgs
+            .iter()
+            .any(|m| m.contains("`or |_|` needs a `Result`")),
+        "{bad_msgs:?}"
+    );
+}
+
+#[test]
+fn import_braced_self_and_self_alias_resolve_module_and_members() {
+    use std::path::Path;
+    use colibri_check::package::{Entry, MemoryFs, load};
+    use colibri_syntax::SourceMap;
+
+    let mut fs = MemoryFs::new();
+    fs.insert(
+        "app/model.colibri",
+        "\
+pub struct Point { x: int, y: int }
+pub fn origin() -> Point => Point { x: 0, y: 0 }
+pub fn helper() -> int => 9
+",
+    );
+    fs.insert(
+        "app/other.colibri",
+        "\
+pub fn value() -> int => 1
+",
+    );
+    fs.insert(
+        "app/main.colibri",
+        "\
+import model.{self, Point}
+import other.{self as o, value}
+
+fn main() {
+    let p: Point = model.origin()
+    let q: model.Point = Point { x: 1, y: value() }
+    let n = model.helper() + o.value() + p.x + q.y
+    print(n)
+}
+",
+    );
+    let mut sources = SourceMap::new();
+    let loaded = load(&fs, &mut sources, Entry::File(Path::new("app/main.colibri")), &[])
+        .expect("loads");
+    assert!(!loaded.has_errors(), "{:?}", loaded.diagnostics);
+    let inputs = loaded.inputs();
+    let host = colibri_check::HostEnv::new();
+    let checked = colibri_check::check_modules(
+        &inputs,
+        &loaded.packages,
+        &host,
+        colibri_check::DEFAULT_STACK_BUDGET,
+    );
+    assert!(
+        checked.diagnostics.is_empty(),
+        "{:?}",
+        checked.diagnostics
+    );
+    assert!(checked.program.is_some());
+}
+

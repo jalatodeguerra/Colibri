@@ -315,6 +315,11 @@ fn open_end(e: &Expr) -> bool {
         ExprKind::Binary { rhs, .. } | ExprKind::Or { rhs, .. } => open_end(rhs),
         ExprKind::Unary { expr, .. } | ExprKind::Go(expr) => open_end(expr),
         ExprKind::Closure(c) => matches!(&*c.body, FnBody::Expr(b) if open_end(b)),
+        ExprKind::OrHandler { handler, .. } => match (handler.stmts.as_slice(), &handler.tail) {
+            ([only], None) if handler.span == only.span => stmt_open_end(only),
+            ([], Some(tail)) if handler.span == tail.span => open_end(tail),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -1895,11 +1900,15 @@ impl<'a> Fmt<'a> {
                 if let Some(b) = binding {
                     parts.push(text(format!("|{}| ", b.name)));
                 }
-                // `or return x` written without braces (the parser makes a block of that one
-                // statement whose span is the statement's) keeps its bare form.
-                match handler.stmts.as_slice() {
-                    [only] if handler.tail.is_none() && handler.span == only.span => {
+                // `or return x` and `or |e| => x` written without braces (the parser makes a
+                // block whose span equals the inner statement/expression's) keep their bare form.
+                match (handler.stmts.as_slice(), &handler.tail) {
+                    ([only], None) if handler.span == only.span => {
                         parts.push(self.stmt(only));
+                    }
+                    ([], Some(tail)) if handler.span == tail.span => {
+                        parts.push(text("=> "));
+                        parts.push(self.expr(tail));
                     }
                     _ => parts.push(self.block(handler)),
                 }

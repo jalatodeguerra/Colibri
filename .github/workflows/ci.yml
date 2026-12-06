@@ -9,6 +9,9 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -120,7 +123,7 @@ jobs:
       - uses: actions/checkout@v4
       # A dated nightly, so that a new one cannot turn the job red by itself; move it forward
       # now and then (it must have the miri component).
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@nightly
         with:
           toolchain: nightly-2026-11-02
           components: miri

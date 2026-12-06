@@ -55,6 +55,31 @@ pub fn set_progress(sink: Option<Progress>) {
     *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = sink;
 }
 
+/// Restores the previous progress sink when dropped, so panics cannot leak it.
+#[must_use = "dropping the guard immediately restores the previous progress sink"]
+pub struct ProgressGuard {
+    slot: &'static std::sync::Mutex<Option<Progress>>,
+    prev: Option<Progress>,
+}
+
+impl ProgressGuard {
+    fn set(slot: &'static std::sync::Mutex<Option<Progress>>, sink: Option<Progress>) -> Self {
+        let prev = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), sink);
+        ProgressGuard { slot, prev }
+    }
+}
+
+impl Drop for ProgressGuard {
+    fn drop(&mut self) {
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = self.prev.take();
+    }
+}
+
+/// Sets the progress sink for the lifetime of the returned guard.
+pub fn push_progress(sink: Progress) -> ProgressGuard {
+    ProgressGuard::set(&PROGRESS, Some(sink))
+}
+
 fn progress_sink() -> bool {
     PROGRESS.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
@@ -422,8 +447,16 @@ struct BuildLock(Option<std::fs::File>);
 
 impl BuildLock {
     /// Takes the lock without waiting if it is free; else says (through `say`) that another build
-    /// holds it, and waits.
+    /// holds it, and waits (stopping if `CANCELLED` is set).
     fn acquire(runners: &Path, say: &mut dyn FnMut(&str)) -> Result<BuildLock, String> {
+        Self::acquire_until(runners, &CANCELLED, say)
+    }
+
+    fn acquire_until(
+        runners: &Path,
+        cancelled: &std::sync::atomic::AtomicBool,
+        say: &mut dyn FnMut(&str),
+    ) -> Result<BuildLock, String> {
         use std::fs::TryLockError;
         std::fs::create_dir_all(runners)
             .map_err(|e| format!("cannot create `{}`: {e}", runners.display()))?;
@@ -434,25 +467,37 @@ impl BuildLock {
             .write(true)
             .open(&path)
             .map_err(|e| format!("cannot open `{}`: {e}", path.display()))?;
-        match file.try_lock() {
-            Ok(()) => Ok(BuildLock(Some(file))),
-            Err(TryLockError::WouldBlock) => {
-                say(&format!(
-                    "waiting for another Colibri build ({})",
-                    path.display()
-                ));
-                file.lock()
-                    .map_err(|e| format!("cannot lock `{}`: {e}", path.display()))?;
-                Ok(BuildLock(Some(file)))
+        let mut announced = false;
+        loop {
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(
+                    "the Rust bindings of this project could not be built (cargo was stopped)"
+                        .to_string(),
+                );
             }
-            Err(TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
-                say(&format!(
-                    "warning: the file system of `{}` cannot lock files: building without the lock, so two builds at once may disturb each other",
-                    path.display()
-                ));
-                Ok(BuildLock(None))
+            match file.try_lock() {
+                Ok(()) => return Ok(BuildLock(Some(file))),
+                Err(TryLockError::WouldBlock) => {
+                    if !announced {
+                        say(&format!(
+                            "waiting for another Colibri build ({})",
+                            path.display()
+                        ));
+                        announced = true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+                    say(&format!(
+                        "warning: the file system of `{}` cannot lock files: building without the lock, so two builds at once may disturb each other",
+                        path.display()
+                    ));
+                    return Ok(BuildLock(None));
+                }
+                Err(TryLockError::Error(e)) => {
+                    return Err(format!("cannot lock `{}`: {e}", path.display()));
+                }
             }
-            Err(TryLockError::Error(e)) => Err(format!("cannot lock `{}`: {e}", path.display())),
         }
     }
 }
@@ -879,18 +924,43 @@ fn temp_name(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+fn create_temp(path: &Path) -> std::io::Result<(std::fs::File, PathBuf)> {
+    let mut last = None;
+    for _ in 0..16 {
+        let tmp = temp_name(path);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => return Ok((file, tmp)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.expect("at least one attempt was made"))
+}
+
 /// Writes `text` to `path` through a temporary file in the same folder, unless it holds that
 /// already: a reader never sees half a file, and an untouched file keeps its time.
 pub fn write_if_changed(path: &Path, text: &str) -> Result<bool, String> {
     if std::fs::read_to_string(path).is_ok_and(|old| old == text) {
         return Ok(false);
     }
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create `{}`: {e}", parent.display()))?;
     }
-    let tmp = temp_name(path);
-    std::fs::write(&tmp, text).map_err(|e| format!("cannot write `{}`: {e}", tmp.display()))?;
+    let (mut file, tmp) =
+        create_temp(path).map_err(|e| format!("cannot write `{}`: {e}", path.display()))?;
+    let wrote = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(e) = wrote {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write `{}`: {e}", tmp.display()));
+    }
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("cannot write `{}`: {e}", path.display())
@@ -1112,6 +1182,64 @@ mod lock_tests {
         drop(second);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn cancelling_while_waiting_for_the_build_lock_returns_without_hanging() {
+        let dir = std::env::temp_dir().join(format!("colibri-lock-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = BuildLock::acquire(&dir, &mut |_| {}).unwrap();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let trigger = std::sync::Arc::clone(&cancel);
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            trigger.store(true, Ordering::SeqCst);
+        });
+        let err = BuildLock::acquire_until(&dir, &cancel, &mut |_| {})
+            .err()
+            .expect("cancelled acquisition must fail");
+        killer.join().unwrap();
+        assert!(err.contains("stopped"), "{err}");
+        drop(first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_guard_restores_previous_sink_even_on_panic() {
+        static SLOT: std::sync::Mutex<Option<Progress>> = std::sync::Mutex::new(None);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = std::sync::Arc::clone(&calls);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = ProgressGuard::set(
+                &SLOT,
+                Some(Box::new(move |_| {
+                    c.fetch_add(1, Ordering::Relaxed);
+                })),
+            );
+            assert!(SLOT.lock().unwrap().is_some());
+            panic!("boom");
+        }));
+        assert!(res.is_err());
+        assert!(SLOT.lock().unwrap().is_none());
+        assert_eq!(std::sync::Arc::strong_count(&calls), 1);
+    }
+
+    #[test]
+    fn write_if_changed_writes_new_content_and_skips_identical() {
+        let dir = std::env::temp_dir().join(format!("colibri-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("sub/file.txt");
+        assert!(write_if_changed(&file, "hello").unwrap());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello");
+        assert!(!write_if_changed(&file, "hello").unwrap());
+        assert!(write_if_changed(&file, "world").unwrap());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "world");
+        let entries: Vec<_> = std::fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, ["file.txt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -1164,10 +1292,24 @@ fn stopped_code(code: i32) -> bool {
 fn end_build(child: &mut std::process::Child, own_group: bool) {
     #[cfg(unix)]
     if own_group {
+        let pgid = -(child.id() as libc::pid_t);
         // SAFETY: `kill` with a negative pid signals the group cargo leads, of which the child
         // that is not yet waited for is the leader (so the id is not reused).
         unsafe {
-            libc::kill(-(child.id() as libc::pid_t), libc::SIGTERM);
+            libc::kill(pgid, libc::SIGTERM);
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < until {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            // SAFETY: the child has not been reaped yet, so its process group id is still valid.
+            unsafe {
+                libc::kill(pgid, libc::SIGKILL);
+            }
         }
         return;
     }

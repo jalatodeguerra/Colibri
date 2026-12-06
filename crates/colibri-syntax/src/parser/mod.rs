@@ -414,6 +414,23 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Parses an identifier or one of `ok`, `err`, `some`, `none` where a
+    /// struct field or named call argument is expected.
+    pub(crate) fn expect_field_ident(&mut self, what: &str) -> PResult<Ident> {
+        match self.kind().clone() {
+            TokenKind::Ident(name) => {
+                let span = self.bump().span;
+                Ok(Ident { name, span })
+            }
+            ref kind @ (TokenKind::Ok | TokenKind::Err | TokenKind::Some | TokenKind::None) => {
+                let name = kind.fixed_text().unwrap_or_default().to_string();
+                let span = self.bump().span;
+                Ok(Ident { name, span })
+            }
+            _ => self.expect_ident(what),
+        }
+    }
+
     // ---- recovery ----
 
     /// Skips to the end of the current statement: past the next `Semi`, or up
@@ -603,6 +620,15 @@ impl Brackets {
 pub(crate) fn is_keyword(kind: &TokenKind) -> bool {
     kind.fixed_text()
         .is_some_and(|text| TokenKind::keyword(text).is_some())
+}
+
+/// Whether `kind` may name a field or a named call argument (`Ident`, or one of
+/// `ok`, `err`, `some`, `none`).
+pub(crate) fn is_field_ident(kind: &TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Ident(_) | TokenKind::Ok | TokenKind::Err | TokenKind::Some | TokenKind::None
+    )
 }
 
 #[cfg(test)]

@@ -185,9 +185,11 @@ fn live_interfaces(runner: &Runner, fresh: bool) -> Result<PathBuf, String> {
     } else if dir.is_dir() {
         return Ok(dir);
     }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let scratch = runner
         .path
-        .with_file_name(format!("interfaces-{}", std::process::id()));
+        .with_file_name(format!("interfaces-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
     let asked = ask_runner(runner, &scratch);
     // A regular file (or a link) where the folder belongs would make the move fail every time.
@@ -252,11 +254,24 @@ fn ask_runner(runner: &Runner, scratch: &Path) -> Result<(), String> {
 }
 
 fn copy_runner(runner: &Runner, out: &Path) -> Result<(), String> {
-    let tmp = out.with_extension("tmp-colibri");
-    std::fs::copy(&runner.path, &tmp)
-        .map_err(|e| format!("cannot write `{}`: {e}", out.display()))?;
-    std::fs::rename(&tmp, out).map_err(|e| {
+    let cannot = |e: std::io::Error| format!("cannot write `{}`: {e}", out.display());
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(cannot)?;
+    }
+    let mut source = std::fs::File::open(&runner.path)
+        .map_err(|e| format!("cannot read the runner `{}`: {e}", runner.path.display()))?;
+    let permissions = source.metadata().map_err(cannot)?.permissions();
+    let (mut file, tmp) = crate::buildcmd::create_temp(out).map_err(cannot)?;
+    let result = (|| {
+        std::io::copy(&mut source, &mut file)?;
+        file.set_permissions(permissions)?;
+        file.sync_all()
+    })()
+    .map_err(cannot);
+    drop(file);
+    let result = result.and_then(|()| std::fs::rename(&tmp, out).map_err(cannot));
+    if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        format!("cannot write `{}`: {e}", out.display())
-    })
+    }
+    result
 }

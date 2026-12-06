@@ -1084,3 +1084,22 @@ fn module_call_followed_by_method_keeps_module_call_as_chain_head() {
         &format!("fs.write(path, {payload})\n    .expect(\"seed\")\n"),
     );
 }
+
+#[test]
+fn phase_3_1_surface_syntax_formats_and_roundtrips() {
+    check(
+        "struct ApiStatus{ok:bool,err:str?}\nfn check_it(s:ApiStatus)->bool{log(ok:s.ok,err:s.err)\nmatch s{ApiStatus{ok:true,err:none}=>true,ApiStatus{ok:false,..}=>false}}\n",
+        "struct ApiStatus { ok: bool, err: str? }\nfn check_it(s: ApiStatus) -> bool {\n    log(ok: s.ok, err: s.err)\n    match s {\n        ApiStatus { ok: true, err: none } => true\n        ApiStatus { ok: false, .. }       => false\n    }\n}\n",
+    );
+
+    check(
+        "fn f()->int{\nlet a=load() or |_|{return 0}\nlet b=load() or |e|=>default_val(e)\nlet c=load() or |_|=>0\na+b+c}\n",
+        "fn f() -> int {\n    let a = load() or |_| { return 0 }\n    let b = load() or |e| => default_val(e)\n    let c = load() or |_| => 0\n    a + b + c\n}\n",
+    );
+
+    check(
+        "import model.{self,A,B}\nimport other.{self as o,C}\n",
+        "import model.{self, A, B}\nimport other.{self as o, C}\n",
+    );
+}
+

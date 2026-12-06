@@ -43,6 +43,7 @@ fn ends_statement(kind: &TokenKind, prev: Option<&TokenKind>) -> bool {
             prev,
             Option::Some(Arrow | Eq | Colon | As | Weak)
         ))
+        || (matches!(kind, Ok | Err | Some) && matches!(prev, Option::Some(Dot)))
 }
 
 /// Whether a line starting with `kind` (followed by `next`) continues the

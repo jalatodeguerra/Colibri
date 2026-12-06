@@ -1270,7 +1270,8 @@ they have.
 
 - Speed (in progress): the goal is to beat CPython 3.13 on every program in
   [`benchmarks/`](benchmarks/README.md); the VM is now ahead of it on all eight programs
-  there.
+  there, and an experimental off-by-default Cranelift native tier (`--features native`) is
+  in progress.
 
 **Later:**
 
@@ -1278,7 +1279,7 @@ they have.
   domain sockets in `net`: none of them is built yet.
 - Rust bindings in web builds.
 
-**Not planned:** a JIT, exceptions, inheritance, macros, `async`/`await` and a package registry
+**Not planned:** exceptions, inheritance, macros, `async`/`await` and a package registry
 in v1.
 
 ## Examples

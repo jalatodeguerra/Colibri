@@ -1859,3 +1859,149 @@ fn interpolation_holes_with_raw_multiline_and_comments_parse() {
         ("\"{x /* } /* } */ */}\"", "(str (interp x))"),
     ]);
 }
+
+#[test]
+fn ok_err_some_none_work_as_field_and_arg_names_while_staying_reserved_locals() {
+    check(&[
+        (
+            "struct ApiStatus {\n    ok: bool\n    err: str?\n}\nclass Boxed {\n    some: int\n    none: bool\n}",
+            "(struct ApiStatus (ok : bool) (err : str?))\n(class Boxed (some : int) (none : bool))",
+        ),
+        (
+            "let s = ApiStatus { ok: true, err: none }",
+            "(let s (struct ApiStatus (ok (bool true)) (err none)))",
+        ),
+        (
+            "let x = s.ok\nlet y = s.err\nlet z = s.some\nlet w = s.none",
+            "(let x (field s ok))\n(let y (field s err))\n(let z (field s some))\n(let w (field s none))",
+        ),
+        (
+            "match s {\n    ApiStatus { ok: true, err: none } => 1\n    ApiStatus { ok: false, .. } => 2\n}",
+            "(match s (arm (struct ApiStatus (ok (lit true)) (err none)) (int 1)) (arm (struct ApiStatus (ok (lit false)) ..) (int 2)))",
+        ),
+        (
+            "record(ok: true, err: none, some: 1, none: false)",
+            "(call record ok=(bool true) err=none some=(int 1) none=(bool false))",
+        ),
+        (
+            "enum E {\n    Status(ok: bool, err: str?)\n}",
+            "(enum E (Status (ok : bool) (err : str?)))",
+        ),
+    ]);
+
+    for bad in [
+        "let err = 1",
+        "let ok = 1",
+        "let some = 1",
+        "let x = f() or |err| { return 0 }",
+    ] {
+        let d = one_error(bad);
+        assert!(
+            d.message.contains("reserved") || d.hint.as_deref().unwrap_or("").contains("reserved"),
+            "{bad}: message={:?}, hint={:?}",
+            d.message,
+            d.hint
+        );
+    }
+
+    for bad_shorthand in [
+        "let s = ApiStatus { ok }",
+        "match s { ApiStatus { err } => 1 }",
+    ] {
+        let d = one_error(bad_shorthand);
+        assert!(d.message.contains("shorthand"), "{bad_shorthand}: {}", d.message);
+    }
+}
+
+#[test]
+fn or_handler_supports_wildcard_and_arrow_expr_bodies() {
+    check(&[
+        (
+            "let a = load() or |_| { return 0 }",
+            "(let a (or-handler (call load) |_| (block (return (int 0)))))",
+        ),
+        (
+            "let b = load() or |e| => default_val(e)",
+            "(let b (or-handler (call load) |e| (=> (call default_val e))))",
+        ),
+        (
+            "let c = load() or |_| => 0",
+            "(let c (or-handler (call load) |_| (=> (int 0))))",
+        ),
+    ]);
+}
+
+#[test]
+fn struct_pattern_rejects_duplicate_or_non_trailing_rest() {
+    let d1 = one_error("match p { Point { .., x } => 1 }");
+    assert!(d1.message.contains("last item"), "{}", d1.message);
+
+    let d2 = one_error("match p { Point { .., .. } => 1 }");
+    assert!(d2.message.contains("only one `..`"), "{}", d2.message);
+}
+
+#[test]
+fn struct_literal_hints_in_headers_cover_empty_single_shorthand_and_update() {
+    for src in [
+        "if p == Empty {} { return 1 }",
+        "if p == Point { x } { return 1 }",
+        "while p == Point { ..q } { break }",
+        "if s == ApiStatus { ok: true } { return 1 }",
+    ] {
+        let d = one_error(src);
+        assert_eq!(d.message, "struct literals are not allowed here", "{src}");
+        assert!(
+            d.hint.as_deref().unwrap_or("").contains("parentheses"),
+            "{src}: {:?}",
+            d.hint
+        );
+    }
+}
+
+#[test]
+fn arrow_brace_block_hints_work_for_edge_cases_and_fn_decls() {
+    for src in [
+        "let f = fn(x) => { foo(); let y: int = 1 }",
+        "let f = fn(x) => { 'o: while c {} }",
+        "let f = fn(x) => {}",
+    ] {
+        let d = one_error(src);
+        assert!(d.message.contains("`=>`"), "{src}: {}", d.message);
+        assert!(
+            d.hint.as_deref().unwrap_or("").contains("fn(x) { ... }"),
+            "{src}: {:?}",
+            d.hint
+        );
+        assert_eq!(pointed_at(src, &d), "{", "{src}");
+    }
+
+    for src in [
+        "fn f() -> int => { return 1 }",
+        "fn f(x: int) => { foo(); let y: int = 1 }",
+        "fn f() => {}",
+    ] {
+        let d = one_error(src);
+        assert!(d.message.contains("`=>`"), "{src}: {}", d.message);
+        assert!(
+            d.hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("fn name(...) { ... }"),
+            "{src}: {:?}",
+            d.hint
+        );
+        assert_eq!(pointed_at(src, &d), "{", "{src}");
+    }
+}
+
+#[test]
+fn import_braces_allow_self_and_self_alias() {
+    check(&[
+        ("import model.{self, A, B}", "(import model {self, A, B})"),
+        (
+            "import model.{self as m, A}",
+            "(import model {self as m, A})",
+        ),
+    ]);
+}
+

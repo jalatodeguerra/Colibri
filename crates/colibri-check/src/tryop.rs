@@ -519,7 +519,9 @@ impl FnCtx<'_, '_> {
             "`or` handles the failure of a `Result` or an `Option`",
         ) else {
             self.push_scope();
-            if let Some(id) = binding {
+            if let Some(id) = binding
+                && id.name != "_"
+            {
                 self.declare(&id.name, id.span, Ty::Error, LocalKind::Let);
             }
             self.check_block(handler, BlockMode::Stmts);
@@ -545,7 +547,10 @@ impl FnCtx<'_, '_> {
         let ok_arm = self.success_arm(&kind, &scrutinee_ty, None, span);
 
         self.push_scope();
-        let named = binding.map_or(ErrorBinding::No, ErrorBinding::Named);
+        let named = match binding {
+            Some(id) if id.name != "_" => ErrorBinding::Named(id),
+            _ => ErrorBinding::No,
+        };
         let (fail_pat, _) = self.failure_pat(&kind, &scrutinee_ty, named, span);
         let block = self.check_block(handler, BlockMode::Value(Some(&t)));
         self.require_handler_value(&block, &t);

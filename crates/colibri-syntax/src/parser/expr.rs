@@ -266,15 +266,45 @@ impl Parser<'_> {
             ));
         }
         if self.eat(&TokenKind::Pipe) {
-            let binding = self.expect_ident("an error name between `|` bars")?;
-            self.expect(&TokenKind::Pipe)?;
-            let handler = if self.at_jump() {
-                self.parse_jump_block()?
+            let binding = if self.at(&TokenKind::Underscore) {
+                let span = self.bump().span;
+                Ident {
+                    name: "_".to_string(),
+                    span,
+                }
             } else {
-                self.parse_block_for(
-                    "`or |name|` binding",
-                    "the handler is a block: `or |e| { ... }`, or one `return`, `break` or `continue`",
-                )?
+                self.expect_ident("an error name or `_` between `|` bars")?
+            };
+            let arrow_without_space =
+                self.at(&TokenKind::PipeEq) && *self.nth(1) == TokenKind::Gt;
+            let handler = if arrow_without_space {
+                self.bump();
+                self.bump();
+                let expr = self.parse_expr()?;
+                Block {
+                    id: self.id(),
+                    span: expr.span,
+                    stmts: Vec::new(),
+                    tail: Some(Box::new(expr)),
+                }
+            } else {
+                self.expect(&TokenKind::Pipe)?;
+                if self.at_jump() {
+                    self.parse_jump_block()?
+                } else if self.eat(&TokenKind::FatArrow) {
+                    let expr = self.parse_expr()?;
+                    Block {
+                        id: self.id(),
+                        span: expr.span,
+                        stmts: Vec::new(),
+                        tail: Some(Box::new(expr)),
+                    }
+                } else {
+                    self.parse_block_for(
+                        "`or |name|` binding",
+                        "the handler is a block: `or |e| { ... }`, an expression `or |e| => expr`, or one `return`, `break` or `continue`",
+                    )?
+                }
             };
             return Ok(self.make_expr(
                 start,
@@ -465,8 +495,8 @@ impl Parser<'_> {
     fn parse_args(&mut self) -> PResult<Vec<Arg>> {
         self.with_struct_mode(false, |p| {
             p.parse_comma_list(&TokenKind::RParen, |p| {
-                if matches!(p.kind(), TokenKind::Ident(_)) && *p.nth(1) == TokenKind::Colon {
-                    let name = p.expect_ident("an argument name")?;
+                if super::is_field_ident(p.kind()) && *p.nth(1) == TokenKind::Colon {
+                    let name = p.expect_field_ident("an argument name")?;
                     p.bump();
                     let value = p.parse_expr()?;
                     Ok(Arg {
@@ -577,13 +607,39 @@ impl Parser<'_> {
         }
     }
 
-    /// Whether the `{` at the cursor starts `{ name: ...` or `{ name, ...`,
-    /// which a block cannot.
+    /// Whether the `{` at the cursor starts a struct literal body inside a
+    /// header (`if`/`while`/`for`/`match`) rather than the construct's own block:
+    /// `{ name: ... }`, `{ name, ... }`, `{} {`, `{ name } {`, or `{ ..base } {`.
     fn looks_like_struct_body(&self) -> bool {
-        // `{ ..base }` is not looked for: where a struct literal is not allowed it is a block
-        // (`if c { ..n } else { 1..n }`), and where one is allowed the literal parser reads it.
-        matches!(self.nth(1), TokenKind::Ident(_))
+        if super::is_field_ident(self.nth(1))
             && matches!(self.nth(2), TokenKind::Colon | TokenKind::Comma)
+        {
+            return true;
+        }
+        if matches!(self.nth(1), TokenKind::RBrace) && matches!(self.nth(2), TokenKind::LBrace) {
+            return true;
+        }
+        if super::is_field_ident(self.nth(1))
+            && matches!(self.nth(2), TokenKind::RBrace)
+            && matches!(self.nth(3), TokenKind::LBrace)
+        {
+            return true;
+        }
+        if matches!(self.nth(1), TokenKind::DotDot) {
+            let mut i = 2;
+            let mut depth = 1usize;
+            while depth > 0 {
+                match self.nth(i) {
+                    TokenKind::LBrace => depth += 1,
+                    TokenKind::RBrace => depth -= 1,
+                    TokenKind::Eof => return false,
+                    _ => {}
+                }
+                i += 1;
+            }
+            return matches!(self.nth(i), TokenKind::LBrace);
+        }
+        false
     }
 
     /// `Type { name: value, shorthand, ..base }` after the type name `path`.
@@ -599,7 +655,7 @@ impl Parser<'_> {
                 let value = p.parse_expr()?;
                 return Ok(StructItem::Base(dots.span, value));
             }
-            let name = p.expect_ident("a field name")?;
+            let name = p.expect_field_ident("a field name")?;
             if p.eat(&TokenKind::Colon) {
                 let value = p.parse_expr()?;
                 return Ok(StructItem::Field(FieldInit {
@@ -614,6 +670,17 @@ impl Parser<'_> {
                     p.found_span(),
                 )
                 .with_hint(format!("field values are written `{}: value`", name.name));
+                return p.fail(diag);
+            }
+            if matches!(name.name.as_str(), "ok" | "err" | "some" | "none") {
+                let diag = Diagnostic::error(
+                    format!("`{}` cannot be used as a shorthand field name", name.name),
+                    name.span,
+                )
+                .with_hint(format!(
+                    "`{}` is reserved as a variable name; write `{}: value`",
+                    name.name, name.name
+                ));
                 return p.fail(diag);
             }
             let value = Expr {
@@ -907,23 +974,25 @@ impl Parser<'_> {
         Ok(self.make_expr(start, ExprKind::Closure(closure)))
     }
 
-    /// At a `{` after a closure's `=>`: whether its contents are statements and not map
-    /// entries. It is so when the first thing is a statement keyword, or when no `:` sits
-    /// directly inside the braces (a map entry always has one). `{}` and `{:}` are maps.
-    fn brace_is_block(&self) -> bool {
+    /// At a `{` after a function or closure `=>`: whether its contents are statements and not map
+    /// entries. It is so when `{}` is empty, when a statement keyword or label starts a statement,
+    /// or when no `:` sits directly inside the braces before `;` or `}`. `{:}` is an empty map.
+    pub(crate) fn brace_is_block(&self) -> bool {
         let mut i = 1;
         while *self.nth(i) == TokenKind::Semi {
             i += 1;
         }
         match self.nth(i) {
-            TokenKind::RBrace | TokenKind::Colon | TokenKind::Eof => return false,
-            TokenKind::Let
+            TokenKind::Colon | TokenKind::Eof => return false,
+            TokenKind::RBrace
+            | TokenKind::Let
             | TokenKind::Return
             | TokenKind::For
             | TokenKind::While
             | TokenKind::Break
             | TokenKind::Continue
-            | TokenKind::Defer => return true,
+            | TokenKind::Defer
+            | TokenKind::Label(_) => return true,
             _ => {}
         }
         let mut depth = 1usize;
@@ -938,6 +1007,19 @@ impl Parser<'_> {
                     if depth == 0 {
                         return true;
                     }
+                }
+                TokenKind::Semi
+                | TokenKind::Let
+                | TokenKind::Return
+                | TokenKind::For
+                | TokenKind::While
+                | TokenKind::Break
+                | TokenKind::Continue
+                | TokenKind::Defer
+                | TokenKind::Label(_)
+                    if depth == 1 =>
+                {
+                    return true;
                 }
                 TokenKind::Colon if depth == 1 => return false,
                 TokenKind::Eof => return false,

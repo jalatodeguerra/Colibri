@@ -523,7 +523,12 @@ pub fn dump_expr(e: &Expr) -> String {
                 binding
                     .as_ref()
                     .map_or("_".to_string(), |b| format!("|{}|", b.name)),
-                dump_block(handler),
+                match (handler.stmts.as_slice(), &handler.tail) {
+                    ([], Some(tail)) if handler.span == tail.span => {
+                        format!("(=> {})", dump_expr(tail))
+                    }
+                    _ => dump_block(handler),
+                },
             ],
         ),
         ExprKind::Try(inner) => list("try", vec![dump_expr(inner)]),

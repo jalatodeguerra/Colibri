@@ -198,7 +198,13 @@ fn names_of(item: &Item) -> Vec<String> {
             ast::ImportKind::Alias(a) => vec![a.name.clone()],
             ast::ImportKind::Names(names) => names
                 .iter()
-                .map(|n| n.alias.as_ref().unwrap_or(&n.name).name.clone())
+                .map(|n| {
+                    if n.name.name == "self" && n.alias.is_none() {
+                        imp.path.last().map(|i| i.name.clone()).unwrap_or_default()
+                    } else {
+                        n.alias.as_ref().unwrap_or(&n.name).name.clone()
+                    }
+                })
                 .collect(),
         },
         ItemKind::Extern(block) => block.items.iter().flat_map(names_of).collect(),

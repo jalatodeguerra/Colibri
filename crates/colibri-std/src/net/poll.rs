@@ -100,7 +100,7 @@ pub(super) struct Cell {
 
 struct CellState {
     wake: Option<Wake>,
-    cleanups: Vec<Cleanup>,
+    cleanups: Vec<(Option<u64>, Cleanup)>,
 }
 
 impl Cell {
@@ -125,6 +125,16 @@ impl Cell {
     /// happens) if another party resolved it first. Never call it with a lock held that a
     /// clean-up takes (the table of the poller, the state of a queue of turns).
     pub(super) fn fire(&self, why: Why) -> bool {
+        self.fire_skip(why, None)
+    }
+
+    /// Resolves the cell from the poller after waiter `skip_id` has already been removed under
+    /// the table lock, skipping that waiter's redundant table-removal clean-up.
+    fn fire_from_poller(&self, why: Why, skip_id: u64) -> bool {
+        self.fire_skip(why, Some(skip_id))
+    }
+
+    fn fire_skip(&self, why: Why, skip_id: Option<u64>) -> bool {
         let (wake, cleanups) = {
             let mut st = lock(&self.state);
             match st.wake.take() {
@@ -135,7 +145,10 @@ impl Cell {
         // A clean-up that panics must not keep the callback from running (the waiter would never
         // wake): run everything, then pass the first panic on.
         let mut panic = None;
-        for cleanup in cleanups {
+        for (tag, cleanup) in cleanups {
+            if skip_id.is_some() && tag == skip_id {
+                continue;
+            }
             if let Err(p) = catch_unwind(AssertUnwindSafe(cleanup)) {
                 panic.get_or_insert(p);
             }
@@ -159,11 +172,21 @@ impl Cell {
     /// It may be called with a lock held that the clean-up itself takes, because it only takes
     /// the lock of the cell (and `fire` never holds that one while it runs clean-ups).
     pub(super) fn on_resolve(&self, cleanup: impl FnOnce() + Send + 'static) -> bool {
+        self.push_cleanup(None, cleanup)
+    }
+
+    /// Like `on_resolve`, tagged with the poller waiter id so the poller can skip running it
+    /// when it has already removed that waiter under its table lock.
+    fn on_poller_resolve(&self, id: u64, cleanup: impl FnOnce() + Send + 'static) -> bool {
+        self.push_cleanup(Some(id), cleanup)
+    }
+
+    fn push_cleanup(&self, tag: Option<u64>, cleanup: impl FnOnce() + Send + 'static) -> bool {
         let mut st = lock(&self.state);
         if st.wake.is_none() {
             return false;
         }
-        st.cleanups.push(Box::new(cleanup));
+        st.cleanups.push((tag, Box::new(cleanup)));
         true
     }
 }
@@ -210,8 +233,8 @@ struct Reg {
     raw: u64,
     /// The waiters (by id) that wait for the socket to become readable and writable. At most
     /// one each: the queues of turns of the objects allow one read and one write at a time.
-    read: Option<usize>,
-    write: Option<usize>,
+    read: Option<u64>,
+    write: Option<u64>,
 }
 
 struct Waiter {
@@ -233,22 +256,25 @@ enum Halt {
 
 struct Table {
     halt: Option<Halt>,
-    /// The next key of a registration or a waiter (one counter, never reused; a `usize` because
-    /// it travels through the system's poller as an event's user data).
-    next: usize,
+    /// The next key of a waiter (64-bit, never reused, avoiding 32-bit wraparound).
+    next: u64,
+    /// The next key of a registration (`usize` because it travels through the system's poller
+    /// as an event's user data, and never `usize::MAX` which `polling` reserves for notify).
+    next_reg: usize,
     regs: HashMap<usize, Reg>,
     by_raw: HashMap<u64, usize>,
-    waiters: HashMap<usize, Waiter>,
+    waiters: HashMap<u64, Waiter>,
     /// `(deadline, waiter)` of the waiters with a deadline, plus stale entries of waiters that
     /// ended another way (skipped when they come up; the heap is rebuilt when they outnumber the
     /// live ones).
-    heap: BinaryHeap<Reverse<(Instant, usize)>>,
+    heap: BinaryHeap<Reverse<(Instant, u64)>>,
     live_deadlines: usize,
     /// The deadline the thread is sleeping towards (`None`: no deadline, or not asleep yet): an
     /// arm with an earlier deadline wakes it so that it plans again.
     planned: Option<Instant>,
-    /// Cells to resolve once the lock is released.
-    to_fire: Vec<(Arc<Cell>, Why)>,
+    /// Cells to resolve once the lock is released, with an optional waiter id whose poller
+    /// removal clean-up can be skipped because the waiter was already removed under the lock.
+    to_fire: Vec<(Arc<Cell>, Why, Option<u64>)>,
     /// What is dropped once the lock is released. The rule: a socket is dropped under the lock
     /// (right after its registration is deleted), so that whoever resolved a wait can rely on
     /// the descriptor being released when its `fire` has returned (`close()` promises that a
@@ -256,6 +282,18 @@ struct Table {
     /// the poller. Everything that can run arbitrary code when it drops (a cell, with its
     /// callback and clean-ups) goes here and is dropped after the lock.
     trash: Vec<Arc<Cell>>,
+}
+
+impl Table {
+    fn alloc_reg_key(&mut self) -> usize {
+        loop {
+            let k = self.next_reg;
+            self.next_reg = self.next_reg.wrapping_add(1);
+            if k != usize::MAX && !self.regs.contains_key(&k) {
+                return k;
+            }
+        }
+    }
 }
 
 struct Shared {
@@ -305,6 +343,21 @@ pub(super) fn fire_all(to_fire: Vec<(Arc<Cell>, Why)>) -> Option<Box<dyn std::an
     panic
 }
 
+fn fire_all_tagged(
+    to_fire: Vec<(Arc<Cell>, Why, Option<u64>)>,
+) -> Option<Box<dyn std::any::Any + Send>> {
+    let mut panic = None;
+    for (cell, why, skip_id) in to_fire {
+        if let Err(p) = catch_unwind(AssertUnwindSafe(|| match skip_id {
+            Some(id) => cell.fire_from_poller(why, id),
+            None => cell.fire(why),
+        })) {
+            panic.get_or_insert(p);
+        }
+    }
+    panic
+}
+
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Table> {
         lock(&self.table)
@@ -320,7 +373,7 @@ impl Shared {
         let trash = std::mem::take(&mut table.trash);
         drop(table);
         drop(trash);
-        fire_all(to_fire)
+        fire_all_tagged(to_fire)
     }
 
     /// As `unlock_and_fire` for a caller that is not the poller thread: a panic of a callback
@@ -338,7 +391,7 @@ impl Shared {
     /// Takes a waiter out of the table, and its socket's registration along with it when it was
     /// the last waiter there. Idempotent: the id of a waiter that is gone does nothing. The
     /// waiter's cell is thrown away (dropped after the unlock).
-    fn remove_waiter(&self, t: &mut Table, id: usize) {
+    fn remove_waiter(&self, t: &mut Table, id: u64) {
         let Some(waiter) = t.waiters.remove(&id) else {
             return;
         };
@@ -397,7 +450,7 @@ impl Shared {
             for id in ids.into_iter().flatten() {
                 if let Some(w) = t.waiters.remove(&id) {
                     self.ended(t, &w);
-                    t.to_fire.push((w.cell, Why::Ready));
+                    t.to_fire.push((w.cell, Why::Ready, Some(id)));
                 }
             }
             let reg = t.regs.remove(&key).expect("looked up above");
@@ -419,7 +472,7 @@ impl Shared {
             }
             t.heap.pop();
             if live && let Some(cell) = t.waiters.get(&id).map(|w| Arc::clone(&w.cell)) {
-                t.to_fire.push((cell, Why::TimedOut));
+                t.to_fire.push((cell, Why::TimedOut, Some(id)));
                 self.remove_waiter(t, id);
             }
         }
@@ -442,7 +495,7 @@ impl Shared {
         for id in ids {
             if let Some(w) = t.waiters.remove(&id) {
                 self.ended(t, &w);
-                t.to_fire.push((w.cell, Why::Ready));
+                t.to_fire.push((w.cell, Why::Ready, Some(id)));
             }
         }
         // The one shot is used up whatever came: arm what is left, or delete.
@@ -514,11 +567,16 @@ impl Shared {
                 std::mem::take(&mut t.trash),
             )
         };
-        let cells = to_fire
+        let cells: Vec<_> = to_fire
             .into_iter()
-            .chain(waiters.into_values().map(|w| (w.cell, Why::Failed)));
+            .chain(
+                waiters
+                    .into_iter()
+                    .map(|(id, w)| (w.cell, Why::Failed, Some(id))),
+            )
+            .collect();
         // A callback that panics here is lost with the thread; the others still run.
-        let _ = fire_all(cells.collect());
+        let _ = fire_all_tagged(cells);
         drop(trash);
     }
 }
@@ -567,6 +625,7 @@ impl Poller {
             table: Mutex::new(Table {
                 halt: None,
                 next: 0,
+                next_reg: 0,
                 regs: HashMap::new(),
                 by_raw: HashMap::new(),
                 waiters: HashMap::new(),
@@ -684,8 +743,7 @@ impl Poller {
                 k
             }
             None => {
-                let k = t.next;
-                t.next += 1;
+                let k = t.alloc_reg_key();
                 let event = polling::Event::new(k, dir == Dir::Read, dir == Dir::Write);
                 // SAFETY: the table owns `source` (an `Arc`) from here until the registration
                 // is deleted. Every path that removes a `Reg` from the table calls `delete`
@@ -719,7 +777,7 @@ impl Poller {
         let wake = self.note_deadline(&mut t, id, deadline);
         // Only now, with nothing that can fail left, does the cell learn how to remove this
         // wait. If it was resolved in between, the wait is taken out again.
-        if !cell.on_resolve(self.removal(id)) {
+        if !cell.on_poller_resolve(id, self.removal(id)) {
             self.shared.remove_waiter(&mut t, id);
             self.shared.unlock_and_fire_here(t);
             return Ok(());
@@ -733,7 +791,7 @@ impl Poller {
     }
 
     /// The clean-up that takes the wait `id` out of the table when its cell is resolved.
-    fn removal(&self, id: usize) -> impl FnOnce() + Send + use<> {
+    fn removal(&self, id: u64) -> impl FnOnce() + Send + use<> {
         let weak = Arc::downgrade(&self.shared);
         move || {
             if let Some(shared) = weak.upgrade() {
@@ -767,7 +825,7 @@ impl Poller {
             },
         );
         let wake = self.note_deadline(&mut t, id, Some(deadline));
-        if !cell.on_resolve(self.removal(id)) {
+        if !cell.on_poller_resolve(id, self.removal(id)) {
             self.shared.remove_waiter(&mut t, id);
             self.shared.unlock_and_fire_here(t);
             return Ok(());
@@ -781,7 +839,7 @@ impl Poller {
 
     /// Records the deadline of a new waiter; whether the thread must be woken to plan again
     /// (the deadline is earlier than the one it sleeps towards, or it sleeps without one).
-    fn note_deadline(&self, t: &mut Table, id: usize, deadline: Option<Instant>) -> bool {
+    fn note_deadline(&self, t: &mut Table, id: u64, deadline: Option<Instant>) -> bool {
         let Some(deadline) = deadline else {
             return false;
         };
@@ -2026,5 +2084,50 @@ mod tests {
             client.join().unwrap();
         }
         eprintln!("poller test: the closer won {closed} of 4000 rounds");
+    }
+
+    #[test]
+    fn waiter_ids_above_u32_max_work_without_wraparound() {
+        let p = poller();
+        p.shared.lock().next = u64::from(u32::MAX) + 1;
+        let (a, mut b) = pair();
+        let (cell, rx) = cell();
+        p.arm(&a, Dir::Read, None, &cell).unwrap();
+        assert_eq!(p.counts(), (1, 1));
+        assert!(p.shared.lock().waiters.contains_key(&(u64::from(u32::MAX) + 1)));
+        b.write_all(b"x").unwrap();
+        assert_eq!(expect(&rx), Why::Ready);
+        assert_clean(&p, &a);
+    }
+
+    #[test]
+    fn fire_from_poller_skips_matching_poller_cleanup_only() {
+        let ran_other = Arc::new(AtomicUsize::new(0));
+        let ran_poller_same = Arc::new(AtomicUsize::new(0));
+        let ran_poller_other = Arc::new(AtomicUsize::new(0));
+        let (cell, rx) = cell();
+        {
+            let ran = Arc::clone(&ran_other);
+            assert!(cell.on_resolve(move || {
+                ran.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        {
+            let ran = Arc::clone(&ran_poller_same);
+            assert!(cell.on_poller_resolve(42, move || {
+                ran.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        {
+            let ran = Arc::clone(&ran_poller_other);
+            assert!(cell.on_poller_resolve(99, move || {
+                ran.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        assert!(cell.fire_from_poller(Why::Ready, 42));
+        assert_eq!(expect(&rx), Why::Ready);
+        assert_eq!(ran_other.load(Ordering::SeqCst), 1);
+        assert_eq!(ran_poller_same.load(Ordering::SeqCst), 0);
+        assert_eq!(ran_poller_other.load(Ordering::SeqCst), 1);
     }
 }

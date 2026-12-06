@@ -191,14 +191,22 @@ fn parse(
     }
 }
 
-/// A field is quoted when it has to be: it holds the separator, a quote, CR or LF, or it is
-/// the first field of the text and starts with U+FEFF (a reader would take that for a byte
-/// order mark and drop it).
-fn quote(field: &str, sep: char, first: bool) -> String {
+/// Writes a field, quoting it only when it has to be: it holds the separator, a quote, CR or
+/// LF, or it is the first field of the text and starts with U+FEFF (a reader would take that for
+/// a byte order mark and drop it).
+fn write_field(out: &mut String, field: &str, sep: char, first: bool) {
     if field.contains([sep, '"', '\r', '\n']) || (first && field.starts_with('\u{feff}')) {
-        format!("\"{}\"", field.replace('"', "\"\""))
+        out.push('"');
+        let mut rest = field;
+        while let Some(idx) = rest.find('"') {
+            out.push_str(&rest[..idx]);
+            out.push_str("\"\"");
+            rest = &rest[idx + 1..];
+        }
+        out.push_str(rest);
+        out.push('"');
     } else {
-        field.to_string()
+        out.push_str(field);
     }
 }
 
@@ -210,13 +218,13 @@ fn write<'a>(records: impl IntoIterator<Item = Vec<&'a str>>, sep: char) -> Stri
             // A record of one empty field, or of none, is `""`, so it is not a blank line
             // (which a reader skips). `[]` reads back as `[""]`: CSV cannot tell them apart.
             [] | [""] => out.push_str("\"\""),
-            _ => {
-                let fields: Vec<String> = record
-                    .iter()
-                    .enumerate()
-                    .map(|(i, f)| quote(f, sep, first_record && i == 0))
-                    .collect();
-                out.push_str(&fields.join(&sep.to_string()));
+            fields => {
+                for (i, f) in fields.iter().enumerate() {
+                    if i > 0 {
+                        out.push(sep);
+                    }
+                    write_field(&mut out, f, sep, first_record && i == 0);
+                }
             }
         }
         first_record = false;
@@ -522,5 +530,18 @@ mod tests {
             "plain,\"a,b\",\"q\"\"q\",\"multi\nline\",\r\n\"\"\r\nx,\r\n"
         );
         assert_eq!(p(&text), data);
+    }
+
+    #[test]
+    fn direct_write_handles_bom_quotes_and_custom_separators() {
+        let data = rows(&[
+            &["\u{feff}first", "a\"\"b", "c;d"],
+            &["\u{feff}second", "plain"],
+            &[],
+        ]);
+        assert_eq!(
+            write_lists(&data, ';'),
+            "\"\u{feff}first\";\"a\"\"\"\"b\";\"c;d\"\r\n\u{feff}second;plain\r\n\"\"\r\n"
+        );
     }
 }

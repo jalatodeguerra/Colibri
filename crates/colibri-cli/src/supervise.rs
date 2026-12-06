@@ -460,6 +460,16 @@ impl Guard {
     fn adopt(&self, _child: &Child) {}
 }
 
+#[cfg(unix)]
+impl Drop for Guard {
+    fn drop(&mut self) {
+        // SAFETY: `self.read` is an open file descriptor owned by this `Guard`.
+        unsafe {
+            libc::close(self.read);
+        }
+    }
+}
+
 #[cfg(windows)]
 struct Guard {
     job: windows_sys::Win32::Foundation::HANDLE,
@@ -468,6 +478,7 @@ struct Guard {
 #[cfg(windows)]
 impl Guard {
     fn new() -> std::io::Result<Guard> {
+        use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::JobObjects::{
             CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -488,7 +499,9 @@ impl Guard {
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             );
             if ok == 0 {
-                return Err(std::io::Error::last_os_error());
+                let err = std::io::Error::last_os_error();
+                CloseHandle(job);
+                return Err(err);
             }
             Ok(Guard { job })
         }
@@ -503,6 +516,16 @@ impl Guard {
         // SAFETY: both handles are valid; a failure leaves the runner outside the job.
         unsafe {
             AssignProcessToJobObject(self.job, child.as_raw_handle());
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Guard {
+    fn drop(&mut self) {
+        // SAFETY: `self.job` is a valid job handle owned by this `Guard`.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.job);
         }
     }
 }
