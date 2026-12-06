@@ -473,29 +473,29 @@ fn print_const(init: &ast::Expr) -> String {
     }
 }
 
+/// The text of a default value. `is_valid_default` has accepted it by now (every interface
+/// is validated when it is read), so it is one of the literals below; a default it would let
+/// through that is not printed here is a bug to find, not a `0` to write into the interface.
 fn print_default(expr: &ast::Expr) -> String {
+    const VALIDATED: &str = "an interface default is validated before it is printed";
     match &expr.kind {
         ExprKind::Int(v) => v.to_string(),
-        ExprKind::Float(v) => float_literal(*v).unwrap_or_else(|| "0.0".to_string()),
+        ExprKind::Float(v) => float_literal(*v).expect(VALIDATED),
         ExprKind::Bool(b) => b.to_string(),
-        ExprKind::Str(_) => crate::ffi::plain_string(expr)
-            .map(|s| format!("\"{}\"", escape_text(&s)))
-            .unwrap_or_else(|| "\"\"".to_string()),
+        ExprKind::Str(_) => {
+            let s = crate::ffi::plain_string(expr).expect(VALIDATED);
+            format!("\"{}\"", escape_text(&s))
+        }
         ExprKind::None => "none".to_string(),
         ExprKind::Unary {
             op: ast::UnOp::Neg,
             expr: inner,
         } => match &inner.kind {
             ExprKind::Int(v) => format!("-{v}"),
-            ExprKind::Float(v) => {
-                format!(
-                    "-{}",
-                    float_literal(*v).unwrap_or_else(|| "0.0".to_string())
-                )
-            }
-            _ => "0".to_string(),
+            ExprKind::Float(v) => format!("-{}", float_literal(*v).expect(VALIDATED)),
+            _ => unreachable!("{VALIDATED}"),
         },
-        _ => "0".to_string(),
+        _ => unreachable!("{VALIDATED}"),
     }
 }
 
