@@ -186,8 +186,12 @@ fn main() -> Result<(), colibri::Error> {
 
 `#[colibri::export]` makes a Rust type a Colibri type.
 
-- On a struct with `pub` fields that is `Copy`, `#[colibri::export(value)]` makes a Colibri
-  `struct`, which crosses by value: each crossing converts the fields.
+- On a struct with `pub` fields, `#[colibri::export(value)]` makes a Colibri `struct`, which
+  crosses by value: each crossing converts the fields. The struct need not be `Copy`;
+  every field must be a type that converts (numbers, `String`, `Vec`, `Option`, another
+  exported value type, ...). An exported `impl` of a value type has `&self` methods and
+  associated functions only: a `&mut self` method is an error when the program is built,
+  because the script holds a copy, not the Rust object.
 - On a fieldless enum, `#[colibri::export(value)]` makes a Colibri `enum`.
 - On any other type, `#[colibri::export]` makes a *host class*: an object that stays in Rust, and
   that the script holds by reference and cannot look inside. `#[colibri::export] impl` on it

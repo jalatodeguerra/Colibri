@@ -1163,7 +1163,25 @@ fn describe_member(
             } else {
                 (format_ident!("method"), quote!(&Self))
             };
+            // A value type is copied in and out of the script, so there is no object for a
+            // `&mut self` method to change: refuse it when the program is built, not when the
+            // script calls it.
+            let private = &paths.private;
+            let refuse_on_value = mutable.then(|| {
+                quote! {
+                    #(#cfgs)*
+                    {
+                        const {
+                            ::core::assert!(
+                                !<Self as #private::ExportTarget>::IS_VALUE,
+                                "`&mut self` methods are not supported on a `#[colibri::export(value)]` type: take `&self` and return the new value, or export it as a host class"
+                            );
+                        }
+                    }
+                }
+            });
             quote! {
+                #refuse_on_value
                 #(#cfgs)*
                 d.#method(#name, [#(#names),*], |#ctx_param __colibri_this: #this_ty, #(#pats: #types),*| {
                     Self::#ident(__colibri_this, #ctx_arg #(#args),*)
@@ -1890,6 +1908,22 @@ mod tests {
     }
 
     #[test]
+    fn a_mutable_receiver_is_checked_at_build_time_against_a_value_type() {
+        let shared = run("", "impl World { pub fn pos(&self) -> f32 { 0.0 } }");
+        assert!(!shared.contains("IS_VALUE"), "{shared}");
+        let mutable = run("", "impl World { pub fn step(&mut self, dt: f32) {} }");
+        assert!(mutable.contains(":: core :: assert !"), "{mutable}");
+        assert!(
+            mutable.contains(":: colibri_runtime :: __private :: ExportTarget > :: IS_VALUE"),
+            "{mutable}"
+        );
+        assert!(
+            mutable.contains("methods are not supported on a `#[colibri::export(value)]` type"),
+            "{mutable}"
+        );
+    }
+
+    #[test]
     fn method_parameter_named_this_uses_hygienic_receiver() {
         let out = run(
             "",
@@ -1908,7 +1942,8 @@ mod tests {
             ImplItem::Fn(f) => f,
             other => panic!("expected fn, got {}", quote!(#other)),
         };
-        assert_eq!(describe_fn.block.stmts.len(), 2);
+        // `f`, then the build-time check of `g` (`&mut self`) and `g`.
+        assert_eq!(describe_fn.block.stmts.len(), 3);
         let rendered = quote!(#describe_fn).to_string();
         assert!(
             rendered.contains("| __colibri_this : & Self , this : i64 |"),
