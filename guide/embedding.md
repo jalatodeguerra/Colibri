@@ -322,7 +322,7 @@ Every entry returns `Result<_, colibri::Error>`. The variants that matter in pra
 | `MainReturnedErr { message }` | `main` returned `err(..)` |
 | `FnNotFound`, `SignatureMismatch` | `get_fn` found no such function, or the Rust types do not match |
 | `BudgetExhausted { .. }`, `MemoryLimit { .. }` | the limits below |
-| `Cancelled { .. }` | the host cancelled the run with a `CancelHandle` ([below](#cancelling-a-run)) |
+| `Cancelled { .. }` | the host cancelled the run with a `CancelHandle` ([below](#cancelling-a-run)); `Error::cancelled()` builds the same error for a host that stops a run itself |
 
 A panic leaves the `Vm` usable: the next call works. The script's state (module-level `let mut`s,
 host objects) is whatever it was when the panic happened, so a host that cares can reload.
@@ -717,8 +717,14 @@ instead of porting it. `Repl::new(vm)` starts a session on a `Vm` (build the `Vm
 functions and modules the console should reach), and `eval(entry)` runs one entry:
 
 - an entry that is one expression gives `Some("= 3 : int")`; any other entry gives `None`;
-- an error comes back as a `ReplError` whose text is the rendered diagnostics, pointing into what
-  was typed. An entry runs top to bottom in pieces (a `let` that follows a statement starts a new
+- an error comes back as a `ReplError` whose `rendered()` text (and `Display`) is the rendered
+  diagnostics, pointing into what was typed. To point at the entry in your own UI, it also has
+  `kind()` (`Incomplete`, `Syntax`, `Check`, `Runtime` or `Cancelled`, a `#[non_exhaustive]`
+  enum: an entry that is not whole yet, text that does not parse, a refusal of the checker, a
+  failure while it ran, a run the host cancelled), `message()` (the first error's message, one
+  line, with no place or prefix) and `span()` (`Some((line, column))`, both 1-based and in the
+  text you passed, or `None` when the error is not at a place of it). A host that stops a run
+  itself, between steps, reports the engine's own error with `Error::cancelled()`. An entry runs top to bottom in pieces (a `let` that follows a statement starts a new
   one, so that it sees what the statement did), and a failure stops it there: the pieces before
   keep what they defined and did, and only the failing piece is dropped;
 - warnings are in `ReplOutput::notes` and come first in `eval`'s text; `set_warning_sink` gets them

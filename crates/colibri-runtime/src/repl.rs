@@ -49,7 +49,23 @@ pub struct Repl {
     sink: Option<Sink>,
     /// The value of the entry being run, when it is an expression.
     value: Option<ReplValue>,
+    /// The first failure of the entry being run, in parts.
+    failure: Option<Failure>,
+    /// The text of the entry being run, and the piece of it that is being checked.
+    entry: String,
+    piece: std::ops::Range<usize>,
 }
+
+/// A failure in parts, before it gets its rendered text.
+struct Failure {
+    kind: ReplErrorKind,
+    message: String,
+    span: Option<(u32, u32)>,
+}
+
+/// `(offset in the block of text, offset in the piece of the entry, length)`: where a block of
+/// the program text that the checker sees came from, to point an error back at what was typed.
+type Origin = (usize, usize, usize);
 
 /// The value of an expression entry: [`fmt::Display`] is `= value : type`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,26 +94,76 @@ pub struct ReplOutput {
     pub notes: String,
 }
 
+/// What kind of failure a [`ReplError`] is: where in the life of an entry it went wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ReplErrorKind {
+    /// The text is not a whole entry yet (an open bracket, a trailing operator, attributes with
+    /// no item): a console reads another line ([`Repl::is_complete`] says the same before the
+    /// entry is run). Nothing ran.
+    Incomplete,
+    /// The text does not parse (or has a lexical error, such as an unterminated string). Nothing
+    /// ran.
+    Syntax,
+    /// The text parses, but the checker refused it (a type error, an unknown name, a name that
+    /// cannot be redefined) or the session could not take it. Nothing ran.
+    Check,
+    /// The entry ran and failed: a panic, an exhausted instruction budget or memory limit, a
+    /// `defer` that failed, or a coroutine ([`Repl::run_due`]) that failed.
+    Runtime,
+    /// The host cancelled the run through a [`CancelHandle`](crate::CancelHandle)
+    /// ([`Error::Cancelled`]).
+    Cancelled,
+}
+
 /// Why an entry (or a piece of one) was not taken: the rendered diagnostics, ending in a line
-/// break. An entry runs top to bottom in pieces (a `let` that follows a statement starts a new
+/// break ([`ReplError::rendered`]), and the same in parts for a host that points at the entry in
+/// its own UI: the [`kind`](ReplError::kind), the [`message`](ReplError::message) of the first
+/// error and its [`span`](ReplError::span). (Errors have no code in Colibri, so there is none to
+/// give.) An entry runs top to bottom in pieces (a `let` that follows a statement starts a new
 /// one), so the pieces before the failing one stay: what they defined is still there and what
 /// they printed or did to existing values stays done. Only the failing piece, and the ones
 /// after it, are dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplError {
+    kind: ReplErrorKind,
     message: String,
+    span: Option<(u32, u32)>,
+    rendered: String,
 }
 
 impl ReplError {
     /// The rendered text, with its final line break.
     pub fn rendered(&self) -> &str {
+        &self.rendered
+    }
+
+    /// What kind of failure it is.
+    pub fn kind(&self) -> ReplErrorKind {
+        self.kind
+    }
+
+    /// The message of the first error alone: one line, without the place, the source snippet,
+    /// the `error:` or `panic:` prefix, the stack or the notes. For a failure of the checker it
+    /// is the diagnostic's message; for a panic, the panic's message.
+    pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// Where the first error is in the text passed to [`Repl::eval`], [`Repl::eval_full`],
+    /// [`Repl::load`] or [`Repl::type_of`]: 1-based `(line, column)`, the column counted in
+    /// characters. `None` when the error is not at a place of that text: a failure of a
+    /// coroutine ([`Repl::run_due`]), a panic in code of an earlier entry, or a refusal of the
+    /// whole entry (a type that is defined again). A runtime failure in an entry that has
+    /// closures has no place either.
+    pub fn span(&self) -> Option<(u32, u32)> {
+        self.span
     }
 }
 
 impl fmt::Display for ReplError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.message.trim_end())
+        f.write_str(self.rendered.trim_end())
     }
 }
 
@@ -124,6 +190,9 @@ struct Item {
     fresh: bool,
     /// Typed in the entry being checked, not in an earlier one: only its warnings are shown.
     new: bool,
+    /// Where `text` came from in the piece being checked (empty for what is not typed, and for
+    /// what an earlier entry typed).
+    map: Vec<Origin>,
 }
 
 /// An entry split into declarations and top-level statements.
@@ -133,6 +202,10 @@ struct Parts {
     /// The one statement of the entry when it is an expression.
     expr: Option<String>,
     statements: usize,
+    /// Where each chunk of `script` came from in the piece.
+    script_map: Vec<Origin>,
+    /// Where `expr` starts in the piece.
+    expr_off: usize,
 }
 
 /// The source of a check, and how to show its diagnostics.
@@ -143,6 +216,18 @@ struct Built {
     /// The ranges of `source` that this entry typed (a subset of what `segments` covers).
     new_ranges: Vec<(usize, usize)>,
     shown: String,
+    /// `(start in source, length, offset in the piece)` of the typed text.
+    origins: Vec<(usize, usize, usize)>,
+}
+
+impl Built {
+    /// The offset in the piece of the entry that `at`, an offset in `source`, is at.
+    fn piece_offset(&self, at: usize) -> Option<usize> {
+        self.origins
+            .iter()
+            .find(|&&(from, len, _)| at >= from && at <= from + len)
+            .map(|&(from, _, piece)| piece + (at - from))
+    }
 }
 
 impl Repl {
@@ -160,6 +245,9 @@ impl Repl {
             sink: None,
             notes: String::new(),
             value: None,
+            failure: None,
+            entry: String::new(),
+            piece: 0..0,
         })
     }
 
@@ -240,12 +328,17 @@ impl Repl {
 
     /// [`Repl::eval`] with the value split in its parts and the warnings kept.
     pub fn eval_full(&mut self, input: &str) -> Result<ReplOutput, ReplError> {
-        self.begin();
+        self.begin(input, 0..input.len());
         let mut ok = true;
         if !input.trim().is_empty() {
             let pieces = pieces(input);
             let last = pieces.len() - 1;
             for (i, piece) in pieces.into_iter().enumerate() {
+                let start = (piece.as_ptr() as usize)
+                    .checked_sub(input.as_ptr() as usize)
+                    .filter(|s| s + piece.len() <= input.len())
+                    .unwrap_or(0);
+                self.piece = start..start + piece.len();
                 if !self.eval_piece(piece, false, i == last) {
                     ok = false;
                     break;
@@ -258,33 +351,32 @@ impl Repl {
     /// Loads the declarations of source text, as `:load` does: top-level statements are
     /// ignored (the notes say how many).
     pub fn load(&mut self, source: &str) -> Result<ReplOutput, ReplError> {
-        self.begin();
+        self.begin(source, 0..source.len());
         let ok = self.eval_piece(source, true, false);
         self.finish(ok)
     }
 
     /// The type of an expression, without running it.
     pub fn type_of(&mut self, expr: &str) -> Result<String, ReplError> {
-        self.begin();
+        self.begin(expr, 0..expr.len());
         let mut items = self.items.clone();
-        upsert(&mut items, last_item(expr, "__type"));
-        let built = build(&items, "");
+        let lead = expr.len() - expr.trim_start().len();
+        upsert(&mut items, last_item(expr, "__type", Some(lead)));
+        let built = build(&items, "", &[]);
         let mut ty = None;
         match self.vm.session_check(&built.source) {
             Ok(check) => match check.global_type("__type") {
                 Some(t) => ty = Some(t),
-                None => self.notes.push_str("error: no type\n"),
+                None => {
+                    self.notes.push_str("error: no type\n");
+                    self.set_failure(ReplErrorKind::Check, "no type", None);
+                }
             },
-            Err(e) => {
-                let text = self.render_error(&e, &built);
-                self.notes.push_str(&text);
-            }
+            Err(e) => self.report_check(&e, &built),
         }
         match ty {
             Some(t) => Ok(t),
-            None => Err(ReplError {
-                message: std::mem::take(&mut self.notes),
-            }),
+            None => Err(self.error()),
         }
     }
 
@@ -303,12 +395,25 @@ impl Repl {
         if names.is_empty() {
             return Ok(Vec::new());
         }
-        let built = build(&self.items, "");
+        let built = build(&self.items, "", &[]);
         let check = self
             .vm
             .session_check(&built.source)
-            .map_err(|e| ReplError {
-                message: self.render_error(&e, &built),
+            .map_err(|e| {
+                let message = match &e {
+                    Error::Compile(report) => report
+                        .diagnostics
+                        .iter()
+                        .find(|d| d.is_error())
+                        .map_or_else(|| e.to_string(), |d| d.message.clone()),
+                    other => other.to_string(),
+                };
+                ReplError {
+                    kind: ReplErrorKind::Check,
+                    message: first_line(&message),
+                    span: None,
+                    rendered: self.render_error(&e, &built),
+                }
             })?;
         let mut vars = Vec::new();
         for name in names {
@@ -319,9 +424,102 @@ impl Repl {
         Ok(vars)
     }
 
-    fn begin(&mut self) {
+    fn begin(&mut self, entry: &str, piece: std::ops::Range<usize>) {
         self.notes.clear();
         self.value = None;
+        self.failure = None;
+        self.entry = entry.to_string();
+        self.piece = piece;
+    }
+
+    /// Records the first failure of the entry. `at` is where it is in the piece being checked.
+    fn set_failure(&mut self, kind: ReplErrorKind, message: &str, at: Option<usize>) {
+        if self.failure.is_some() {
+            return;
+        }
+        let span = at.map(|at| self.line_col(self.piece.start + at));
+        self.failure = Some(Failure {
+            kind,
+            message: first_line(message),
+            span,
+        });
+    }
+
+    /// 1-based `(line, column in characters)` of a byte offset of the entry.
+    fn line_col(&self, at: usize) -> (u32, u32) {
+        let mut at = at.min(self.entry.len());
+        while !self.entry.is_char_boundary(at) {
+            at -= 1;
+        }
+        let before = &self.entry[..at];
+        let line = before.matches('\n').count() + 1;
+        let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+        (line as u32, col as u32)
+    }
+
+    /// [`ReplErrorKind::Incomplete`] when the piece being checked is not a whole entry yet,
+    /// else [`ReplErrorKind::Syntax`].
+    fn text_kind(&self) -> ReplErrorKind {
+        match self.entry.get(self.piece.clone()) {
+            Some(piece) if !is_complete(piece) => ReplErrorKind::Incomplete,
+            _ => ReplErrorKind::Syntax,
+        }
+    }
+
+    /// The failure of the entry, with the text collected for it.
+    fn error(&mut self) -> ReplError {
+        let rendered = std::mem::take(&mut self.notes);
+        let failure = self.failure.take().unwrap_or_else(|| Failure {
+            kind: ReplErrorKind::Check,
+            message: first_line(rendered.trim_start_matches("error: ")),
+            span: None,
+        });
+        ReplError {
+            kind: failure.kind,
+            message: failure.message,
+            span: failure.span,
+            rendered,
+        }
+    }
+
+    /// A failed check: the rendered diagnostics go to the notes, the first error to the failure.
+    fn report_check(&mut self, error: &Error, built: &Built) {
+        let text = self.render_error(error, built);
+        self.notes.push_str(&text);
+        let Error::Compile(report) = error else {
+            self.set_failure(ReplErrorKind::Check, &error.to_string(), None);
+            return;
+        };
+        let Some(first) = report.diagnostics.iter().find(|d| d.is_error()) else {
+            self.set_failure(ReplErrorKind::Check, &error.to_string(), None);
+            return;
+        };
+        // The checker does not run on text that does not parse, so a parse error means the
+        // whole report is about the text.
+        let (_, parsed) = parse_file(FileId(0), &built.source);
+        let kind = if parsed.iter().any(|d| d.is_error()) {
+            self.text_kind()
+        } else {
+            ReplErrorKind::Check
+        };
+        let at = (report.sources.name(first.span.file) == "<repl>")
+            .then(|| built.piece_offset(first.span.start as usize))
+            .flatten();
+        self.set_failure(kind, &first.message, at);
+    }
+
+    /// A run that failed: the error as the failure of the entry.
+    fn report_run(&mut self, error: &Error, built: &Built) {
+        let kind = if matches!(error, Error::Cancelled { .. }) {
+            ReplErrorKind::Cancelled
+        } else {
+            ReplErrorKind::Runtime
+        };
+        let at = location_of(error)
+            .filter(|l| l.file == "<repl>")
+            .and_then(|l| offset_of(&built.source, l.line, l.column))
+            .and_then(|at| built.piece_offset(at));
+        self.set_failure(kind, &error_message(error), at);
     }
 
     fn finish(&mut self, ok: bool) -> Result<ReplOutput, ReplError> {
@@ -332,7 +530,8 @@ impl Repl {
                 notes,
             })
         } else {
-            Err(ReplError { message: notes })
+            self.notes = notes;
+            Err(self.error())
         }
     }
 
@@ -346,28 +545,44 @@ impl Repl {
         let mut dt = (now - self.last_tick).max(0.0);
         self.last_tick = now;
         let mut failed = String::new();
+        let mut first: Option<ReplError> = None;
         for _ in 0..100 {
             let before = self.vm.coroutine_resumptions();
             if let Err(e) = self.vm.tick(dt) {
-                failed.push_str(&e.render(self.color));
+                let rendered = e.render(self.color);
+                failed.push_str(&rendered);
+                first.get_or_insert_with(|| ReplError {
+                    kind: if matches!(e, Error::Cancelled { .. }) {
+                        ReplErrorKind::Cancelled
+                    } else {
+                        ReplErrorKind::Runtime
+                    },
+                    message: first_line(&error_message(&e)),
+                    span: None,
+                    rendered,
+                });
             }
             dt = 0.0;
             if self.vm.coroutine_resumptions() == before {
                 break;
             }
         }
-        if failed.is_empty() {
-            Ok(())
-        } else {
-            Err(ReplError { message: failed })
+        match first {
+            None => Ok(()),
+            Some(first) => Err(ReplError {
+                rendered: failed,
+                ..first
+            }),
         }
     }
 
     /// Checks and runs `text`; whether it was taken. With `echo`, an entry that is one
     /// expression keeps its value in `self.value`.
     fn eval_piece(&mut self, text: &str, load: bool, echo: bool) -> bool {
-        if let Some(why) = dangling_attributes(text) {
+        if let Some((why, at)) = dangling_attributes(text) {
             self.notes.push_str(&format!("error: {why}\n"));
+            let kind = self.text_kind();
+            self.set_failure(kind, &why, Some(at));
             return false;
         }
         let mut parts = split(text);
@@ -383,6 +598,7 @@ impl Repl {
                 self.emit(&note);
             }
             parts.script.clear();
+            parts.script_map.clear();
             parts.expr = None;
         }
         let mut items: Vec<Item> = self.items.clone();
@@ -409,9 +625,11 @@ impl Repl {
             };
             let key = item.key.clone().unwrap_or_default();
             if let Some(name) = key.strip_prefix("type:") {
-                self.notes.push_str(&format!(
-                    "error: `{name}` is already defined; types cannot be redefined (`:reset` starts over)\n"
-                ));
+                let why = format!(
+                    "`{name}` is already defined; types cannot be redefined (`:reset` starts over)"
+                );
+                self.notes.push_str(&format!("error: {why}\n"));
+                self.set_failure(ReplErrorKind::Check, &why, None);
                 return false;
             }
             if key.starts_with("import:") {
@@ -434,9 +652,11 @@ impl Repl {
                     .or_else(|| key.strip_prefix("val:"))
                     .unwrap_or(&key);
                 let cond = item.cond.as_ref().map_or(String::new(), |c| c.attr.clone());
-                self.notes.push_str(&format!(
-                    "error: `{name}` would no longer exist: the new definition is left out here by `{cond}` (its condition is false here), and a definition replaces every stored one of its name unless both have a `@when`; the old definition is kept\n"
-                ));
+                let why = format!(
+                    "`{name}` would no longer exist: the new definition is left out here by `{cond}` (its condition is false here), and a definition replaces every stored one of its name unless both have a `@when`; the old definition is kept"
+                );
+                self.notes.push_str(&format!("error: {why}\n"));
+                self.set_failure(ReplErrorKind::Check, &why, None);
                 return false;
             }
             // Only a definition whose condition holds is part of the program, so only it
@@ -458,20 +678,21 @@ impl Repl {
         // An expression entry: `let __last = (expr)` gives its type and value in one go.
         if let Some(expr) = &parts.expr {
             let mut with = items.clone();
-            upsert(&mut with, last_item(expr, LAST));
-            let built = build(&with, "");
+            upsert(&mut with, last_item(expr, LAST, Some(parts.expr_off)));
+            let built = build(&with, "", &[]);
             if let Ok(check) = self.vm.session_check(&built.source)
                 && !matches!(check.global_type(LAST).as_deref(), Some("()" | "!") | None)
             {
                 let mut reinit2 = reinit.clone();
                 reinit2.push(LAST.to_string());
                 self.show_warnings(&check, &built);
-                if !self.commit(check, &reinit2, &replaced) {
+                if !self.commit(check, &reinit2, &replaced, &built) {
                     return false;
                 }
                 self.items = with;
                 for item in &mut self.items {
                     item.new = false;
+                    item.map.clear();
                 }
                 if let Some((value, ty)) = self.vm.session_display(LAST) {
                     self.value = Some(ReplValue { value, ty });
@@ -481,14 +702,11 @@ impl Repl {
         }
         // Declarations and statements.
         let mut script = parts.script;
-        let mut built = build(&items, &script);
+        let mut built = build(&items, &script, &parts.script_map);
         let mut check = match self.vm.session_check(&built.source) {
             Ok(c) => c,
             Err(e) => {
-                {
-                    let text = self.render_error(&e, &built);
-                    self.notes.push_str(&text);
-                }
+                self.report_check(&e, &built);
                 return false;
             }
         };
@@ -497,34 +715,46 @@ impl Repl {
             // The closures of the statements outlive the entry, so their code stays in the
             // program as a function that is never called again.
             let n = self.entries + 1;
+            let body = locals_only(&script);
+            let head = format!("fn __entry_{n}() {{\n");
+            // The statements keep their places while the body is the script as typed (a
+            // `const` is rewritten as a `let`, which moves what follows it).
+            let map = if body == script {
+                parts
+                    .script_map
+                    .iter()
+                    .map(|&(at, piece, len)| (head.len() + at, piece, len))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             items.push(Item {
                 key: None,
                 cond: None,
-                text: format!("fn __entry_{n}() {{\n{}\n}}", locals_only(&script)),
+                text: format!("{head}{body}\n}}"),
                 fresh: true,
                 new: true,
+                map,
             });
             script = format!("__entry_{n}()");
-            built = build(&items, &script);
+            built = build(&items, &script, &[]);
             check = match self.vm.session_check(&built.source) {
                 Ok(c) => c,
                 Err(e) => {
-                    {
-                        let text = self.render_error(&e, &built);
-                        self.notes.push_str(&text);
-                    }
+                    self.report_check(&e, &built);
                     return false;
                 }
             };
             entry_fn = true;
         }
         self.show_warnings(&check, &built);
-        if !self.commit(check, &reinit, &replaced) {
+        if !self.commit(check, &reinit, &replaced, &built) {
             return false;
         }
         self.items = items;
         for item in &mut self.items {
             item.new = false;
+            item.map.clear();
         }
         if entry_fn {
             self.entries += 1;
@@ -546,13 +776,20 @@ impl Repl {
     }
 
     /// Puts a checked entry to work; whether it was taken.
-    fn commit(&mut self, check: SessionCheck, reinit: &[String], replaced: &[String]) -> bool {
+    fn commit(
+        &mut self,
+        check: SessionCheck,
+        reinit: &[String],
+        replaced: &[String],
+        built: &Built,
+    ) -> bool {
         let reinit: Vec<&str> = reinit.iter().map(String::as_str).collect();
         let replaced: Vec<&str> = replaced.iter().map(String::as_str).collect();
         match self.vm.session_commit(check, &reinit, &replaced) {
             Ok(()) => true,
             Err(SessionError::Conflict(why)) => {
                 self.notes.push_str(&format!("error: {why}\n"));
+                self.set_failure(ReplErrorKind::Check, &why, None);
                 false
             }
             Err(SessionError::Failed(e)) => {
@@ -560,6 +797,7 @@ impl Repl {
                     let text = e.render(self.color);
                     self.notes.push_str(&text);
                 }
+                self.report_run(&e, built);
                 false
             }
         }
@@ -663,12 +901,16 @@ impl Repl {
     }
 }
 
-/// `let name = (expr)` as the item that holds an expression entry.
-fn last_item(expr: &str, name: &str) -> Item {
+/// `let name = (expr)` as the item that holds an expression entry. `at` is where `expr.trim()`
+/// starts in the piece of the entry.
+fn last_item(expr: &str, name: &str, at: Option<usize>) -> Item {
+    let head = format!("let {name} = (\n");
+    let expr = expr.trim();
     Item {
         key: Some(format!("val:{name}")),
         cond: None,
-        text: format!("let {name} = (\n{}\n)", expr.trim()),
+        map: at.map(|at| (head.len(), at, expr.len())).into_iter().collect(),
+        text: format!("{head}{expr}\n)"),
         fresh: true,
         new: true,
     }
@@ -709,11 +951,15 @@ fn locals_only(script: &str) -> String {
 
 /// The program text: the entry's statements first (so that their positions are the ones the
 /// user typed), then the declarations.
-fn build(items: &[Item], script: &str) -> Built {
+fn build(items: &[Item], script: &str, script_map: &[Origin]) -> Built {
     let mut source = String::new();
     let mut shown = String::new();
     let mut segments = Vec::new();
     let mut new_ranges = Vec::new();
+    let mut origins: Vec<(usize, usize, usize)> = script_map
+        .iter()
+        .map(|&(at, piece, len)| (at, len, piece))
+        .collect();
     if !script.is_empty() {
         new_ranges.push((0, script.len()));
         segments.push((0, script.len(), 0));
@@ -722,6 +968,11 @@ fn build(items: &[Item], script: &str) -> Built {
     }
     for item in items {
         source.push('\n');
+        origins.extend(
+            item.map
+                .iter()
+                .map(|&(at, piece, len)| (source.len() + at, len, piece)),
+        );
         if item.fresh {
             shown.push('\n');
             segments.push((source.len(), source.len() + item.text.len(), shown.len()));
@@ -737,6 +988,7 @@ fn build(items: &[Item], script: &str) -> Built {
         segments,
         new_ranges,
         shown,
+        origins,
     }
 }
 
@@ -777,7 +1029,7 @@ fn pieces(text: &str) -> Vec<&str> {
 /// The parser's complaint when `text` ends in attributes with no item after them. Such an entry
 /// is refused: built into the session program, the attributes would attach to the first
 /// declaration that follows.
-fn dangling_attributes(text: &str) -> Option<String> {
+fn dangling_attributes(text: &str) -> Option<(String, usize)> {
     let (_, diagnostics) = parse_file(FileId(0), text);
     diagnostics
         .into_iter()
@@ -785,7 +1037,50 @@ fn dangling_attributes(text: &str) -> Option<String> {
             d.message
                 .starts_with("expected an item after the attributes")
         })
-        .map(|d| d.message)
+        .map(|d| (d.message, d.span.start as usize))
+}
+
+/// The first line of a message.
+fn first_line(message: &str) -> String {
+    message.lines().next().unwrap_or_default().to_string()
+}
+
+/// The place an error of a run points at, if it has one.
+fn location_of(error: &Error) -> Option<&crate::Location> {
+    match error {
+        Error::Panic { location, .. }
+        | Error::BudgetExhausted { location, .. }
+        | Error::Cancelled { location, .. }
+        | Error::MemoryLimit { location, .. } => location.as_ref(),
+        _ => None,
+    }
+}
+
+/// What an error of a run says, without the place, the stack and the prefix.
+fn error_message(error: &Error) -> String {
+    match error {
+        Error::Panic { message, .. }
+        | Error::MainReturnedErr { message }
+        | Error::TestReturnedErr { message } => message.clone(),
+        Error::Cancelled { .. } => "the run was cancelled".to_string(),
+        Error::BudgetExhausted { .. } => "the instruction budget is exhausted".to_string(),
+        Error::MemoryLimit { limit, .. } => colibri_core::mem::limit_message(*limit),
+        other => other.to_string(),
+    }
+}
+
+/// The byte offset of a 1-based line and column (in characters) of `text`.
+fn offset_of(text: &str, line: u32, column: u32) -> Option<usize> {
+    let mut start = 0usize;
+    for _ in 1..line {
+        start += text[start..].find('\n')? + 1;
+    }
+    let rest = &text[start..];
+    let col = column.checked_sub(1)? as usize;
+    match rest.char_indices().nth(col) {
+        Some((i, _)) => Some(start + i),
+        None => (rest.chars().count() == col).then_some(text.len()),
+    }
 }
 
 /// The `@when(..)` condition of an item, if it has one.
@@ -841,6 +1136,8 @@ fn split(text: &str) -> Parts {
         script: text.trim().to_string(),
         expr: None,
         statements: 1,
+        script_map: vec![(0, text.len() - text.trim_start().len(), text.trim().len())],
+        expr_off: 0,
     };
     if diagnostics.iter().any(|d| d.is_error()) {
         return whole(text);
@@ -850,9 +1147,12 @@ fn split(text: &str) -> Parts {
         script: String::new(),
         expr: None,
         statements: 0,
+        script_map: Vec::new(),
+        expr_off: 0,
     };
     let mut prev = 0usize;
     let mut last_expr = None;
+    let mut last_off = 0usize;
     for top in &file.items {
         let end = match top {
             TopLevel::Item(i) => i.span.end as usize,
@@ -860,10 +1160,10 @@ fn split(text: &str) -> Parts {
         };
         let end = end.min(text.len());
         // A chunk starts after the separator of the one before (a newline or `;`).
-        let chunk = text[prev.min(end)..end]
-            .trim_start_matches(|c: char| c == ';' || c.is_whitespace())
-            .trim_end()
-            .to_string();
+        let raw = &text[prev.min(end)..end];
+        let trimmed = raw.trim_start_matches(|c: char| c == ';' || c.is_whitespace());
+        let chunk_at = prev.min(end) + (raw.len() - trimmed.len());
+        let chunk = trimmed.trim_end().to_string();
         prev = end;
         match top {
             TopLevel::Item(item) => {
@@ -889,6 +1189,7 @@ fn split(text: &str) -> Parts {
                 parts.items.push(Item {
                     key,
                     cond: condition,
+                    map: vec![(0, chunk_at, chunk.len())],
                     text: chunk,
                     fresh: true,
                     new: true,
@@ -899,13 +1200,16 @@ fn split(text: &str) -> Parts {
                 if !parts.script.is_empty() {
                     parts.script.push('\n');
                 }
+                parts.script_map.push((parts.script.len(), chunk_at, chunk.len()));
                 parts.script.push_str(&chunk);
                 last_expr = matches!(stmt.kind, StmtKind::Expr(_)).then(|| chunk.clone());
+                last_off = chunk_at;
             }
         }
     }
     if parts.statements == 1 {
         parts.expr = last_expr;
+        parts.expr_off = last_off;
     }
     parts
 }

@@ -163,6 +163,20 @@ pub enum Error {
 const TRACE_EDGE: usize = 12;
 
 impl Error {
+    /// The error of a run the host stopped: [`Error::Cancelled`] with no location, no stack and
+    /// no notes, exactly what the engine returns when a cancel arrives while nothing was running
+    /// code (between the ticks of [`Vm::run_event_loop`](crate::Vm::run_event_loop)). For a host
+    /// that stops a run itself between steps, before it calls into the `Vm`, and wants to report
+    /// the very error a cancelled run gives (a run cancelled inside code also has the place and
+    /// the stack, which only the engine knows).
+    pub fn cancelled() -> Error {
+        Error::Cancelled {
+            location: None,
+            stack: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
     /// A human-readable form: rendered diagnostics for compile errors, `panic: message` and a
     /// stack trace for panics, the message for the rest.
     pub fn render(&self, color: bool) -> String {
