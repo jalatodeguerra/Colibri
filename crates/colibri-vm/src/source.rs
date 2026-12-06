@@ -98,6 +98,15 @@ impl Write for Shared {
 /// Reads and checks one source text, as the runtime's `load_source` does for a program with
 /// no host modules. `Err` holds the error diagnostics, one per line.
 pub(crate) fn check_source(src: &str) -> Result<(Program, SourceMap), String> {
+    check_source_with_stack_budget(src, DEFAULT_STACK_BUDGET)
+}
+
+/// [`check_source`] with another budget of native stack for the checker: Miri's stack addresses
+/// are not a stack, so the driver tests of the native tier lift it.
+pub(crate) fn check_source_with_stack_budget(
+    src: &str,
+    stack_budget: usize,
+) -> Result<(Program, SourceMap), String> {
     let mut fs = MemoryFs::new();
     fs.insert("main.colibri", src);
     let mut sources = SourceMap::new();
@@ -116,7 +125,7 @@ pub(crate) fn check_source(src: &str) -> Result<(Program, SourceMap), String> {
             &loaded.inputs(),
             &loaded.packages,
             &HostEnv::new(),
-            DEFAULT_STACK_BUDGET,
+            stack_budget,
             CheckOptions::default(),
         );
         diagnostics.extend(checked.diagnostics);

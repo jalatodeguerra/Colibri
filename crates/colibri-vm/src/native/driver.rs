@@ -31,15 +31,19 @@ use super::{
 use crate::bytecode::Chunk;
 use crate::fiber::{FrameKind, VmFiber};
 use crate::machine::Machine;
-use crate::source::check_source;
+use crate::source::check_source_with_stack_budget;
 
 const SRC: &str = "fn add(a: int, b: int) -> int => a + b
 fn main() { print(add(3, 4)) }
 ";
 
 fn machine() -> (Machine, Program) {
-    let (program, _) = check_source(SRC).expect("the program checks");
+    // Under Miri a local's address is not a place on a stack, so every comparison of stack
+    // positions (the checker's budget, the machine's) is lifted.
+    let (program, _) =
+        check_source_with_stack_budget(SRC, usize::MAX / 4).expect("the program checks");
     let mut m = Machine::new(Box::new(std::io::sink()), 1000);
+    m.set_native_stack_budget(usize::MAX / 4);
     m.load(&program);
     (m, program)
 }
