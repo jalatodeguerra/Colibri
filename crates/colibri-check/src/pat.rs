@@ -1019,7 +1019,8 @@ impl FnCtx<'_, '_> {
         } else {
             let given = given_args.len();
             let wrong_arity = if rest {
-                given > expected_args
+                // `..` ignores the other values; a variant without data has none to ignore.
+                given > expected_args || expected_args == 0
             } else {
                 given != expected_args
             };
