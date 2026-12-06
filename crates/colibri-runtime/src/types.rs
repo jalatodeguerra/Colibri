@@ -301,6 +301,8 @@ pub struct TypeRegistry {
     /// registrations are one Colibri type only when this is the same `TypeId`. `None` for a
     /// declaration made from interface text (`define_struct`), which is never shared.
     pub(crate) decl_rust: Vec<Option<AnyTypeId>>,
+    /// Documentation lines (`/// ...`) for each declaration, parallel to `decls`.
+    pub(crate) decl_docs: Vec<Option<String>>,
     /// The names of the Rust types in `decl_rust` that were told (`std::any::type_name`), for
     /// the messages that say which two types collided.
     pub(crate) rust_names: std::collections::HashMap<AnyTypeId, String>,
@@ -315,6 +317,8 @@ pub struct TypeRegistry {
     pub(crate) current_module: Option<String>,
     /// The host classes described through [`HostType`], with their methods.
     pub(crate) classes: Vec<ClassEntry>,
+    /// Inherent methods and static functions registered on value structs/enums.
+    pub(crate) value_methods: Vec<ValueMethodsEntry>,
     /// The modules whose types each module's signatures may name (`HostModule::uses`), by
     /// module name.
     pub(crate) uses: Vec<(String, Vec<String>)>,
@@ -341,6 +345,7 @@ pub(crate) struct RegistryCheckpoint {
     decls_len: usize,
     events_len: usize,
     classes_len: usize,
+    value_methods_len: usize,
     aliases_len: usize,
     conflicts_len: usize,
     moved: bool,
@@ -362,6 +367,7 @@ impl TypeRegistry {
             decls_len: self.decls.len(),
             events_len: self.events.len(),
             classes_len: self.classes.len(),
+            value_methods_len: self.value_methods.len(),
             aliases_len: self.aliases.len(),
             conflicts_len: self.conflicts.len(),
             moved: self.moved.get(),
@@ -400,8 +406,10 @@ impl TypeRegistry {
         self.decl_modules.truncate(cp.decls_len);
         self.decl_scope.truncate(cp.decls_len);
         self.decl_rust.truncate(cp.decls_len);
+        self.decl_docs.truncate(cp.decls_len);
         self.events.truncate(cp.events_len);
         self.classes.truncate(cp.classes_len);
+        self.value_methods.truncate(cp.value_methods_len);
         self.aliases.truncate(cp.aliases_len);
         self.conflicts.truncate(cp.conflicts_len);
         self.moved.set(cp.moved);
@@ -682,6 +690,7 @@ impl TypeRegistry {
         self.decl_modules.push(self.current_module.clone());
         self.decl_scope.push(self.current_module.clone());
         self.decl_rust.push(rust);
+        self.decl_docs.push(None);
         self.events.push((current.clone(), self.decls.len() - 1));
         current
     }
@@ -1044,6 +1053,12 @@ impl TypeRegistry {
             false,
             None,
         );
+        if let Some(doc) = T::DOC
+            && let Some(i) = self.find_decl(&current, name)
+            && self.decl_docs[i].is_none()
+        {
+            self.decl_docs[i] = Some(doc.to_string());
+        }
         // Entered before its methods are described, so a method that mentions the class itself
         // (or a class that mentions this one) finds it already there.
         let index = self.classes.len();
@@ -1063,6 +1078,116 @@ impl TypeRegistry {
         self.last_class = Some(index);
         TypeDesc::Host(name.to_string())
     }
+
+    /// Attaches documentation to the declaration for Rust type `rust` (used by
+    /// `#[colibri::export(value)]`).
+    #[doc(hidden)]
+    pub fn set_doc_of(&mut self, rust: AnyTypeId, doc: &str) {
+        if let Some(i) = self.decl_rust.iter().position(|r| *r == Some(rust))
+            && self.decl_docs[i].is_none()
+        {
+            self.decl_docs[i] = Some(doc.to_string());
+        }
+    }
+
+    pub(crate) fn value_methods_of(&self, decl_index: usize) -> &[MethodEntry] {
+        let Some(Some(any)) = self.decl_rust.get(decl_index) else {
+            return &[];
+        };
+        self.value_methods
+            .iter()
+            .find(|v| v.any == *any)
+            .map(|v| v.methods.as_slice())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn find_value_method(
+        &self,
+        module: &str,
+        type_name: &str,
+        method: &str,
+    ) -> Option<&MethodEntry> {
+        let idx = self.decls.iter().enumerate().position(|(i, d)| {
+            d.name() == type_name && self.owner_of(i) == module && self.decl_rust[i].is_some()
+        })?;
+        self.value_methods_of(idx)
+            .iter()
+            .find(|m| m.name == method)
+    }
+
+    fn prepare_value_methods(
+        &mut self,
+        any: AnyTypeId,
+        describe_ty: fn(&mut TypeRegistry) -> TypeDesc,
+    ) -> Option<(usize, String)> {
+        let current = self.current().to_string();
+        if self.value_methods.iter().any(|v| v.any == any) {
+            if let Some(j) = self.decl_rust.iter().position(|r| *r == Some(any)) {
+                let owner = self.owner_of(j);
+                if owner != current {
+                    self.conflicts.push(format!(
+                        "the value type `{}` belongs to `{owner}`, which owns it: register its methods in `{owner}`",
+                        self.decls[j].name()
+                    ));
+                }
+            }
+            return None;
+        }
+        let _ = describe_ty(self);
+        if !self.conflicts.is_empty() {
+            return None;
+        }
+        let Some(j) = self.decl_rust.iter().position(|r| *r == Some(any)) else {
+            self.conflicts.push(
+                "methods can only be registered for a `#[colibri::export(value)]` struct or enum"
+                    .to_string(),
+            );
+            return None;
+        };
+        let owner = self.owner_of(j).to_string();
+        if owner != current {
+            self.conflicts.push(format!(
+                "the value type `{}` belongs to `{owner}`, which owns it: register its methods in `{owner}`",
+                self.decls[j].name()
+            ));
+            return None;
+        }
+        let type_name = self.decls[j].name().to_string();
+        let index = self.value_methods.len();
+        self.value_methods.push(ValueMethodsEntry {
+            any,
+            methods: Vec::new(),
+        });
+        Some((index, type_name))
+    }
+
+    pub(crate) fn define_exported_value_methods<
+        T: crate::class::ExportedMethods + crate::FromColibri + crate::IntoColibri,
+    >(
+        &mut self,
+    ) {
+        let any = AnyTypeId::of::<T>();
+        let Some((index, _)) = self.prepare_value_methods(any, <T as crate::IntoColibri>::ty) else {
+            return;
+        };
+        let mut builder = crate::class::ExportBuilder::<T>::new(self);
+        T::describe_methods(&mut builder);
+        self.value_methods[index].methods = builder.finish();
+    }
+
+    pub(crate) fn define_value_methods_with<T: crate::FromColibri + crate::IntoColibri + 'static>(
+        &mut self,
+        describe: impl FnOnce(&mut crate::class::ValueBuilder<'_, T>),
+    ) {
+        let any = AnyTypeId::of::<T>();
+        let Some((index, type_name)) = self.prepare_value_methods(any, <T as crate::IntoColibri>::ty)
+        else {
+            return;
+        };
+        let mut builder = crate::class::ValueBuilder::<T>::new(self, type_name);
+        describe(&mut builder);
+        self.value_methods[index].methods = builder.finish();
+    }
 }
 
 /// A host class: its Rust type and its methods, in the order they were described.
@@ -1077,7 +1202,14 @@ pub(crate) struct ClassEntry {
     pub hooks: crate::class::ClassHooks,
 }
 
-/// A method or static function of a host class.
+/// Inherent methods and static functions registered on a value struct or enum.
+#[derive(Clone, Debug)]
+pub(crate) struct ValueMethodsEntry {
+    pub any: AnyTypeId,
+    pub methods: Vec<MethodEntry>,
+}
+
+/// A method or static function of a host class or value type.
 #[derive(Clone)]
 pub(crate) struct MethodEntry {
     pub name: String,
@@ -1089,6 +1221,10 @@ pub(crate) struct MethodEntry {
     pub raw: RawHostFn,
     /// Never suspends its caller (`TypeBuilder::no_await`).
     pub no_await: bool,
+    /// Documentation lines (`/// ...`) emitted in `.cbi` output (excluded from ABI hash).
+    pub doc: Option<String>,
+    /// Literal default values, parallel to `params`.
+    pub defaults: Vec<Option<crate::iface::DefaultValue>>,
 }
 
 impl std::fmt::Debug for MethodEntry {

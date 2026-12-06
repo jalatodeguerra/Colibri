@@ -1283,3 +1283,55 @@ fn fmt_diff_prints_unified_diff_without_modifying_files() {
     assert!(out.stdout.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn clean_removes_project_cache_and_supports_dry_run() {
+    let dir = temp_dir("clean");
+    write(&dir, "colibri.toml", "[package]\nname = \"clean_demo\"\n");
+    write(&dir, "src/main.colibri", "fn main() {}\n");
+    let cache_file = write(&dir, ".colibri/runners/data.bin", "1234567890");
+    let cache_dir = dir.join(".colibri");
+
+    // `--dry-run` reports what would be removed without deleting anything.
+    let out = colibri(&["clean", "--dry-run", dir.join("src").to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("would remove"), "{stdout}");
+    assert!(stdout.contains("10 bytes"), "{stdout}");
+    assert!(cache_file.is_file());
+
+    // Without `--dry-run`, removes `.colibri` and reports freed bytes.
+    let out = colibri_command()
+        .args(["clean"])
+        .current_dir(dir.join("src"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("removed"), "{stdout}");
+    assert!(stdout.contains("10 bytes freed"), "{stdout}");
+    assert!(!cache_dir.exists());
+
+    // Running again when `.colibri` is absent exits 0 cleanly.
+    let out = colibri(&["clean", dir.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("nothing to clean"), "{stdout}");
+
+    // Refuses to remove `.colibri` when it is a symlink.
+    #[cfg(unix)]
+    {
+        let target = dir.join("real_target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), "keep").unwrap();
+        std::os::unix::fs::symlink(&target, &cache_dir).unwrap();
+        let out = colibri(&["clean", dir.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("symbolic link"), "{stderr}");
+        assert!(target.join("keep.txt").is_file());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

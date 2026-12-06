@@ -1216,10 +1216,10 @@ impl<'a> Walker<'a> {
                 }
                 self.rebind = outer;
             }
-            PatKind::Variant { path, args } => {
+            PatKind::Variant { path, args, .. } => {
                 self.variant_path(path);
                 for a in args.iter().flatten() {
-                    self.walk_pat(a, kind);
+                    self.walk_pat(&a.pat, kind);
                 }
             }
             PatKind::Struct { path, fields, .. } => {

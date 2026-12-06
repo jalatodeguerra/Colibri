@@ -1421,15 +1421,38 @@ impl<'a> Fmt<'a> {
                 let hi = hi.as_ref().map_or("", |l| self.slice(l.span));
                 text(format!("{lo}{}{hi}", if *inclusive { "..=" } else { ".." }))
             }
-            PatKind::Variant { path, args } => {
+            PatKind::Variant { path, args, rest } => {
                 let mut parts = vec![Self::path(path)];
                 if let Some(args) = args {
                     let close = p.span.end.saturating_sub(1);
                     let open_c = self.open_comments(close);
-                    let items = args
+                    let mut items: Vec<Doc> = args
                         .iter()
-                        .map(|a| self.element(a.span.start, a.span.end, |f| f.pat(a)))
+                        .map(|a| {
+                            self.element(a.span.start, a.span.end, |f| {
+                                let pat = f.pat(&a.pat);
+                                match &a.name {
+                                    Some(n) => concat(vec![text(format!("{}: ", n.name)), pat]),
+                                    None => pat,
+                                }
+                            })
+                        })
                         .collect();
+                    if *rest {
+                        let min_start = args
+                            .last()
+                            .map_or_else(|| self.find_open(close) + 1, |a| a.span.end);
+                        let dots = self.toks[self.tok_from(min_start)..]
+                            .iter()
+                            .take_while(|t| t.start < close)
+                            .find(|t| t.kind == TokenKind::DotDot)
+                            .map(|t| (t.start, t.end));
+                        let doc = match dots {
+                            Some((s, e)) => self.element(s, e, |_| text("..")),
+                            None => text(".."),
+                        };
+                        items.push(doc);
+                    }
                     parts.push(self.list(PAREN, close, items, open_c));
                 }
                 concat(parts)

@@ -169,6 +169,23 @@ impl Registration<'_> {
         self.vm.set_typed(self.index)?;
         Ok(self)
     }
+
+    /// Attaches a documentation comment to the function, emitted as `///` lines in the
+    /// generated `.cbi` interface file (and excluded from the ABI hash).
+    pub fn doc(self, doc: impl Into<String>) -> Self {
+        self.vm.set_doc(self.index, doc.into());
+        self
+    }
+
+    /// Sets a literal default value for parameter `param` in the generated `.cbi` interface.
+    pub fn default(
+        self,
+        param: &str,
+        value: impl Into<crate::iface::DefaultValue>,
+    ) -> Result<Self, Error> {
+        self.vm.set_default(self.index, param, value.into())?;
+        Ok(self)
+    }
 }
 
 /// The text of a panic payload.

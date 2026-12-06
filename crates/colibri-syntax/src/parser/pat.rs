@@ -9,6 +9,11 @@ enum FieldOrRest {
     Rest(Span),
 }
 
+enum VariantArgOrRest {
+    Arg(VariantPatArg),
+    Rest(Span),
+}
+
 impl Parser<'_> {
     pub(crate) fn make_pat(&mut self, start: u32, kind: PatKind) -> Pat {
         Pat {
@@ -246,10 +251,39 @@ impl Parser<'_> {
             segments,
         };
         if self.eat(&TokenKind::LParen) {
-            let args = self.parse_comma_list(&TokenKind::RParen, |p| p.parse_pat())?;
+            let items =
+                self.parse_comma_list(&TokenKind::RParen, |p| p.parse_variant_pat_arg())?;
+            let mut args = Vec::new();
+            let mut rest_at: Option<(usize, Span)> = None;
+            let count = items.len();
+            for (i, item) in items.into_iter().enumerate() {
+                match item {
+                    VariantArgOrRest::Arg(a) => args.push(a),
+                    VariantArgOrRest::Rest(dots) => {
+                        if rest_at.is_some() {
+                            self.report(Diagnostic::error(
+                                "a variant pattern takes only one `..`",
+                                dots,
+                            ));
+                        } else {
+                            rest_at = Some((i, dots));
+                        }
+                    }
+                }
+            }
+            if let Some((i, dots)) = rest_at
+                && i + 1 != count
+                && args.len() + 1 == count
+            {
+                self.report(
+                    Diagnostic::error("`..` must be the last item of a variant pattern", dots)
+                        .with_hint("move `..` to the end of the parentheses: `Variant(x, ..)`"),
+                );
+            }
             let kind = PatKind::Variant {
                 path,
                 args: Some(args),
+                rest: rest_at.is_some(),
             };
             return Ok(self.make_pat(start, kind));
         }
@@ -297,7 +331,49 @@ impl Parser<'_> {
                 .unwrap_or_else(|| unreachable!());
             return Ok(self.make_pat(start, PatKind::Ident(name)));
         }
-        Ok(self.make_pat(start, PatKind::Variant { path, args: None }))
+        Ok(self.make_pat(
+            start,
+            PatKind::Variant {
+                path,
+                args: None,
+                rest: false,
+            },
+        ))
+    }
+
+    /// `pat`, `name: pat` or `..` in an enum variant pattern.
+    fn parse_variant_pat_arg(&mut self) -> PResult<VariantArgOrRest> {
+        if self.at(&TokenKind::DotDot)
+            && !matches!(
+                self.nth(1),
+                TokenKind::Minus
+                    | TokenKind::Int(_)
+                    | TokenKind::Float(_)
+                    | TokenKind::Char(_)
+                    | TokenKind::Str(_)
+            )
+        {
+            let span = self.bump().span;
+            return Ok(VariantArgOrRest::Rest(span));
+        }
+        if super::is_field_ident(self.kind()) && *self.nth(1) == TokenKind::Colon {
+            let name = self.expect_field_ident("a field name")?;
+            self.bump();
+            let pat = self.parse_pat()?;
+            let span = name.span.to(pat.span);
+            return Ok(VariantArgOrRest::Arg(VariantPatArg {
+                name: Some(name),
+                pat,
+                span,
+            }));
+        }
+        let pat = self.parse_pat()?;
+        let span = pat.span;
+        Ok(VariantArgOrRest::Arg(VariantPatArg {
+            name: None,
+            pat,
+            span,
+        }))
     }
 
     /// `x`, `x: pat` or `..` in a struct pattern.

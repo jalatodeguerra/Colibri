@@ -8,12 +8,215 @@
 use std::path::Path;
 
 use colibri_check::HostEnv;
-use colibri_check::host::{DEFAULT_MODULE, body_hash, float_literal, header_line_with};
+use colibri_check::host::{
+    DEFAULT_MODULE, body_hash, escape_text, float_literal, header_line_with, signed_float_literal,
+};
 
 use crate::cap::Cap;
 use crate::error::Error;
 use crate::host::RawHostFn;
-use crate::types::{SigDesc, TypeDecl, TypeRegistry};
+use crate::types::{MethodEntry, SigDesc, TypeDecl, TypeDesc, TypeRegistry};
+
+/// A literal default value for a host function or method parameter in an interface (`.cbi`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum DefaultValue {
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    None,
+}
+
+impl DefaultValue {
+    pub(crate) fn format_cbi(&self) -> String {
+        match self {
+            DefaultValue::Int(v) => v.to_string(),
+            DefaultValue::UInt(v) => v.to_string(),
+            DefaultValue::Float(v) => signed_float_literal(*v).unwrap_or_else(|| "0.0".to_string()),
+            DefaultValue::Bool(b) => b.to_string(),
+            DefaultValue::Str(s) => format!("\"{}\"", escape_text(s)),
+            DefaultValue::None => "none".to_string(),
+        }
+    }
+
+    pub(crate) fn check_compatible(&self, ty: &TypeDesc) -> Result<(), String> {
+        match self {
+            DefaultValue::Int(v) => match ty {
+                TypeDesc::Int => Ok(()),
+                TypeDesc::I8 => i8::try_from(*v)
+                    .map(|_| ())
+                    .map_err(|_| format!("default `{v}` does not fit in `i8`")),
+                TypeDesc::I16 => i16::try_from(*v)
+                    .map(|_| ())
+                    .map_err(|_| format!("default `{v}` does not fit in `i16`")),
+                TypeDesc::I32 => i32::try_from(*v)
+                    .map(|_| ())
+                    .map_err(|_| format!("default `{v}` does not fit in `i32`")),
+                TypeDesc::U8 => u8::try_from(*v)
+                    .map(|_| ())
+                    .map_err(|_| format!("default `{v}` does not fit in `u8`")),
+                TypeDesc::U16 => u16::try_from(*v)
+                    .map(|_| ())
+                    .map_err(|_| format!("default `{v}` does not fit in `u16`")),
+                TypeDesc::U32 => u32::try_from(*v)
+                    .map(|_| ())
+                    .map_err(|_| format!("default `{v}` does not fit in `u32`")),
+                TypeDesc::U64 => u64::try_from(*v)
+                    .map(|_| ())
+                    .map_err(|_| format!("default `{v}` does not fit in `u64`")),
+                _ => Err(format!(
+                    "default integer `{v}` does not match parameter type `{ty}`"
+                )),
+            },
+            DefaultValue::UInt(v) => match ty {
+                TypeDesc::U64 => Ok(()),
+                TypeDesc::Int => i64::try_from(*v)
+                    .map(|_| ())
+                    .map_err(|_| format!("default `{v}` does not fit in `int`")),
+                TypeDesc::I8 => i8::try_from(*v)
+                    .map(|_| ())
+                    .map_err(|_| format!("default `{v}` does not fit in `i8`")),
+                TypeDesc::I16 => i16::try_from(*v)
+                    .map(|_| ())
+                    .map_err(|_| format!("default `{v}` does not fit in `i16`")),
+                TypeDesc::I32 => i32::try_from(*v)
+                    .map(|_| ())
+                    .map_err(|_| format!("default `{v}` does not fit in `i32`")),
+                TypeDesc::U8 => u8::try_from(*v)
+                    .map(|_| ())
+                    .map_err(|_| format!("default `{v}` does not fit in `u8`")),
+                TypeDesc::U16 => u16::try_from(*v)
+                    .map(|_| ())
+                    .map_err(|_| format!("default `{v}` does not fit in `u16`")),
+                TypeDesc::U32 => u32::try_from(*v)
+                    .map(|_| ())
+                    .map_err(|_| format!("default `{v}` does not fit in `u32`")),
+                _ => Err(format!(
+                    "default integer `{v}` does not match parameter type `{ty}`"
+                )),
+            },
+            DefaultValue::Float(v) => match ty {
+                TypeDesc::Float | TypeDesc::F32 => {
+                    if signed_float_literal(*v).is_none() {
+                        return Err(
+                            "default float must be a finite plain decimal literal".to_string()
+                        );
+                    }
+                    if matches!(ty, TypeDesc::F32) && !(*v as f32).is_finite() {
+                        return Err("default float does not fit in `f32`".to_string());
+                    }
+                    Ok(())
+                }
+                _ => Err(format!("default float does not match parameter type `{ty}`")),
+            },
+            DefaultValue::Bool(b) => match ty {
+                TypeDesc::Bool => Ok(()),
+                _ => Err(format!(
+                    "default bool `{b}` does not match parameter type `{ty}`"
+                )),
+            },
+            DefaultValue::Str(_) => match ty {
+                TypeDesc::Str => Ok(()),
+                _ => Err(format!("default string does not match parameter type `{ty}`")),
+            },
+            DefaultValue::None => match ty {
+                TypeDesc::Option(_) => Ok(()),
+                _ => Err(format!("default `none` does not match parameter type `{ty}`")),
+            },
+        }
+    }
+}
+
+impl From<i8> for DefaultValue {
+    fn from(v: i8) -> Self {
+        DefaultValue::Int(i64::from(v))
+    }
+}
+
+impl From<i16> for DefaultValue {
+    fn from(v: i16) -> Self {
+        DefaultValue::Int(i64::from(v))
+    }
+}
+
+impl From<i32> for DefaultValue {
+    fn from(v: i32) -> Self {
+        DefaultValue::Int(i64::from(v))
+    }
+}
+
+impl From<i64> for DefaultValue {
+    fn from(v: i64) -> Self {
+        DefaultValue::Int(v)
+    }
+}
+
+impl From<u8> for DefaultValue {
+    fn from(v: u8) -> Self {
+        DefaultValue::Int(i64::from(v))
+    }
+}
+
+impl From<u16> for DefaultValue {
+    fn from(v: u16) -> Self {
+        DefaultValue::Int(i64::from(v))
+    }
+}
+
+impl From<u32> for DefaultValue {
+    fn from(v: u32) -> Self {
+        DefaultValue::Int(i64::from(v))
+    }
+}
+
+impl From<u64> for DefaultValue {
+    fn from(v: u64) -> Self {
+        DefaultValue::UInt(v)
+    }
+}
+
+impl From<f32> for DefaultValue {
+    fn from(v: f32) -> Self {
+        let parsed = format!("{v:?}")
+            .parse::<f64>()
+            .unwrap_or_else(|_| f64::from(v));
+        DefaultValue::Float(parsed)
+    }
+}
+
+impl From<f64> for DefaultValue {
+    fn from(v: f64) -> Self {
+        DefaultValue::Float(v)
+    }
+}
+
+impl From<bool> for DefaultValue {
+    fn from(v: bool) -> Self {
+        DefaultValue::Bool(v)
+    }
+}
+
+impl From<&str> for DefaultValue {
+    fn from(v: &str) -> Self {
+        DefaultValue::Str(v.to_string())
+    }
+}
+
+impl From<String> for DefaultValue {
+    fn from(v: String) -> Self {
+        DefaultValue::Str(v)
+    }
+}
+
+impl<T: Into<DefaultValue>> From<Option<T>> for DefaultValue {
+    fn from(v: Option<T>) -> Self {
+        match v {
+            Some(inner) => inner.into(),
+            None => DefaultValue::None,
+        }
+    }
+}
 
 /// A registered host function.
 pub(crate) struct HostFnEntry {
@@ -33,6 +236,10 @@ pub(crate) struct HostFnEntry {
     pub deprecated: Option<String>,
     /// The function never waits for anything outside the program (`Registration::no_await`).
     pub no_await: bool,
+    /// Documentation lines (`/// ...`) emitted in `.cbi` output (excluded from ABI hash).
+    pub doc: Option<String>,
+    /// Literal default values, parallel to `sig.params`.
+    pub defaults: Vec<Option<DefaultValue>>,
 }
 
 /// A registered constant of a module (`math.PI`).
@@ -41,6 +248,7 @@ pub(crate) struct ConstEntry {
     pub module: String,
     pub name: String,
     pub value: ConstValue,
+    pub doc: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -59,8 +267,59 @@ pub(crate) struct Rendered {
 use colibri_check::host::GENERATED;
 
 /// The placeholder name of the `i`th parameter of a closure.
-fn param_name(i: usize) -> char {
+pub(crate) fn param_name(i: usize) -> char {
     char::from(b'a' + (i as u8 % 26))
+}
+
+fn push_doc(out: &mut String, indent: &str, doc: Option<&str>) {
+    let Some(doc) = doc else { return };
+    for line in doc.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        out.push_str(indent);
+        if line.is_empty() {
+            out.push_str("///\n");
+        } else {
+            out.push_str("/// ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+}
+
+fn render_methods(
+    body: &mut String,
+    reg: &TypeRegistry,
+    module: &str,
+    name: &str,
+    methods: &[MethodEntry],
+) {
+    if methods.is_empty() {
+        return;
+    }
+    body.push_str(&format!("impl {name} {{\n"));
+    for m in methods {
+        push_doc(body, "    ", m.doc.as_deref());
+        let mut params: Vec<String> = Vec::new();
+        if m.has_self {
+            params.push("self".to_string());
+        }
+        for (idx, (n, t)) in m.params.iter().zip(&m.sig.params).enumerate() {
+            let ty = reg.spelled(module, module, t);
+            match m.defaults.get(idx).and_then(Option::as_ref) {
+                Some(d) => params.push(format!("{n}: {ty} = {}", d.format_cbi())),
+                None => params.push(format!("{n}: {ty}")),
+            }
+        }
+        body.push_str(&format!("    fn {}({})", m.name, params.join(", ")));
+        if m.sig.ret != TypeDesc::Unit {
+            body.push_str(&format!(
+                " -> {}",
+                reg.spelled(module, module, &m.sig.ret)
+            ));
+        }
+        body.push('\n');
+    }
+    body.push_str("}\n");
 }
 
 /// Prints the canonical interface of the types and functions of one module: the types in the
@@ -74,6 +333,7 @@ pub(crate) fn render(
 ) -> Rendered {
     let mut body = String::new();
     for c in consts.iter().filter(|c| c.module == module) {
+        push_doc(&mut body, "", c.doc.as_deref());
         match c.value {
             ConstValue::Int(v) => body.push_str(&format!("const {}: int = {v}\n", c.name)),
             ConstValue::Float(v) => {
@@ -91,6 +351,11 @@ pub(crate) fn render(
     let order = reg.local_orders(module);
     own.sort_by_key(|i| order.get(i).copied().unwrap_or(usize::MAX));
     for i in own {
+        push_doc(
+            &mut body,
+            "",
+            reg.decl_docs.get(i).and_then(|d| d.as_deref()),
+        );
         let decl = &reg.decls[i];
         match decl {
             TypeDecl::Struct { name, fields } => {
@@ -105,6 +370,7 @@ pub(crate) fn render(
                         .collect();
                     body.push_str(&format!("struct {name} {{ {} }}\n", fields.join(", ")));
                 }
+                render_methods(&mut body, reg, module, name, reg.value_methods_of(i));
             }
             TypeDecl::Enum {
                 name,
@@ -117,6 +383,7 @@ pub(crate) fn render(
                     "{attr}enum {name} {{ {} }}\n",
                     variants.join(", ")
                 ));
+                render_methods(&mut body, reg, module, name, reg.value_methods_of(i));
             }
             TypeDecl::Class { name } => {
                 body.push_str(&format!("@host class {name} {{}}\n"));
@@ -128,30 +395,7 @@ pub(crate) fn render(
                     })
                     .map(|c| c.methods.as_slice())
                     .unwrap_or_default();
-                if !methods.is_empty() {
-                    body.push_str(&format!("impl {name} {{\n"));
-                    for m in methods {
-                        let mut params: Vec<String> = Vec::new();
-                        if m.has_self {
-                            params.push("self".to_string());
-                        }
-                        params.extend(
-                            m.params
-                                .iter()
-                                .zip(&m.sig.params)
-                                .map(|(n, t)| format!("{n}: {}", reg.spelled(module, module, t))),
-                        );
-                        body.push_str(&format!("    fn {}({})", m.name, params.join(", ")));
-                        if m.sig.ret != crate::types::TypeDesc::Unit {
-                            body.push_str(&format!(
-                                " -> {}",
-                                reg.spelled(module, module, &m.sig.ret)
-                            ));
-                        }
-                        body.push('\n');
-                    }
-                    body.push_str("}\n");
-                }
+                render_methods(&mut body, reg, module, name, methods);
             }
         }
     }
@@ -172,6 +416,7 @@ pub(crate) fn render(
     }
     let mut caps: Vec<Cap> = Vec::new();
     for f in fns.iter().filter(|f| f.module == module) {
+        push_doc(&mut body, "", f.doc.as_deref());
         let mut line = String::new();
         if let Some(cap) = f.requires {
             line.push_str(&format!("@requires({cap}) "));
@@ -185,14 +430,14 @@ pub(crate) fn render(
             } else {
                 line.push_str(&format!(
                     "@deprecated(\"{}\") ",
-                    colibri_check::host::escape_text(message)
+                    escape_text(message)
                 ));
             }
         }
         if f.positional {
             line.push_str("@positional ");
         }
-        let sig = crate::types::SigDesc {
+        let sig = SigDesc {
             params: f
                 .sig
                 .params
@@ -212,9 +457,15 @@ pub(crate) fn render(
             .params
             .iter()
             .enumerate()
-            .map(|(i, t)| match &f.names {
-                Some(names) => format!("{}: {t}", names[i]),
-                None => format!("{}: {t}", param_name(i)),
+            .map(|(i, t)| {
+                let pname = match &f.names {
+                    Some(names) => names[i].clone(),
+                    None => param_name(i).to_string(),
+                };
+                match f.defaults.get(i).and_then(Option::as_ref) {
+                    Some(d) => format!("{pname}: {t} = {}", d.format_cbi()),
+                    None => format!("{pname}: {t}"),
+                }
             })
             .collect();
         let generics = if generics.is_empty() {
@@ -223,7 +474,7 @@ pub(crate) fn render(
             format!("[{}]", generics.join(", "))
         };
         line.push_str(&format!("fn {}{generics}({})", f.name, params.join(", ")));
-        if sig.ret != crate::types::TypeDesc::Unit {
+        if sig.ret != TypeDesc::Unit {
             line.push_str(&format!(" -> {}", sig.ret));
         }
         body.push_str(&line);
@@ -329,6 +580,7 @@ mod tests {
     use crate::types::TypeDesc;
 
     fn entry(name: &str, params: Vec<TypeDesc>, ret: TypeDesc, cap: Option<Cap>) -> HostFnEntry {
+        let defaults = vec![None; params.len()];
         HostFnEntry {
             module: DEFAULT_MODULE.to_string(),
             name: name.to_string(),
@@ -340,6 +592,8 @@ mod tests {
             typed: false,
             deprecated: None,
             no_await: false,
+            doc: None,
+            defaults,
         }
     }
 
@@ -393,4 +647,41 @@ mod tests {
         assert!(write_if_changed(&path, "two").unwrap());
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn rendered_docs_do_not_change_abi_hash_and_defaults_round_trip() {
+        let mut reg_plain = TypeRegistry::new();
+        reg_plain.define_struct("V", vec![("x", TypeDesc::Int)]);
+        let mut reg_doc = reg_plain.clone();
+        reg_doc.decl_docs[0] = Some("A value.".to_string());
+
+        let mut f_plain = entry("f", vec![TypeDesc::Int, TypeDesc::Option(Box::new(TypeDesc::Str))], TypeDesc::Int, None);
+        f_plain.positional = false;
+        f_plain.names = Some(vec!["x".to_string(), "tag".to_string()]);
+        f_plain.defaults = vec![Some(DefaultValue::Int(-3)), Some(DefaultValue::None)];
+
+        let f_doc = HostFnEntry {
+            module: f_plain.module.clone(),
+            name: f_plain.name.clone(),
+            sig: f_plain.sig.clone(),
+            raw: f_plain.raw.clone(),
+            requires: f_plain.requires,
+            positional: f_plain.positional,
+            names: f_plain.names.clone(),
+            typed: f_plain.typed,
+            deprecated: f_plain.deprecated.clone(),
+            no_await: f_plain.no_await,
+            doc: Some("Adds something.\n\nDetails.".to_string()),
+            defaults: f_plain.defaults.clone(),
+        };
+
+        let plain = render(&reg_plain, &[f_plain], &[], DEFAULT_MODULE);
+        let documented = render(&reg_doc, &[f_doc], &[], DEFAULT_MODULE);
+        assert_eq!(plain.hash, documented.hash);
+        assert!(documented.text.contains("/// A value.\nstruct V { x: int }\n"));
+        assert!(documented.text.contains("/// Adds something.\n///\n/// Details.\nfn f(x: int = -3, tag: Option[str] = none) -> int\n"));
+        let parsed = HostEnv::from_text(&documented.text).unwrap();
+        assert_eq!(parsed.canonical_texts(), [documented.text]);
+    }
 }
+

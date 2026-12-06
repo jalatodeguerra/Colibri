@@ -345,10 +345,10 @@ impl Mentions {
             | PatKind::Error => {}
             // A bare name may be a unit variant or a constant, so it counts as a mention.
             PatKind::Ident(id) => self.name(&id.name),
-            PatKind::Variant { path, args } => {
+            PatKind::Variant { path, args, .. } => {
                 path.segments.iter().for_each(|s| self.name(&s.name));
                 if let Some(a) = args {
-                    a.iter().for_each(|p| self.pat(p));
+                    a.iter().for_each(|arg| self.pat(&arg.pat));
                 }
             }
             PatKind::Some(p) | PatKind::Ok(p) | PatKind::Err(p) => self.pat(p),

@@ -32,7 +32,7 @@ pub struct Options {
     pub profile_rc: bool,
 }
 
-/// Additional options for `colibri test` (`--fail-fast`, `--list`, `--exact`).
+/// Additional options for `colibri test` (`--fail-fast`, `--list`, `--exact`, `--json`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExtraOptions {
     /// Stop running remaining tests after the first failure.
@@ -41,6 +41,8 @@ pub struct ExtraOptions {
     pub list: bool,
     /// Match `filter` against the exact `module::name` instead of substring.
     pub exact: bool,
+    /// Emit test results and timings as JSON instead of human-readable text.
+    pub json: bool,
 }
 
 /// The `Vm` of `colibri test`: what the tests print (and what the workers of their thread tasks
@@ -136,8 +138,29 @@ pub fn run_with(options: &Options, extra: ExtraOptions) -> ExitCode {
 
     if extra.list {
         let mut out = io::stdout();
-        for test in &selected {
-            let _ = writeln!(out, "{}", full_name(test));
+        if extra.json {
+            let tests: Vec<serde_json::Value> = selected
+                .iter()
+                .map(|test| {
+                    serde_json::json!({
+                        "name": full_name(test),
+                        "file": test.file,
+                    })
+                })
+                .collect();
+            let payload = serde_json::json!({
+                "tests": tests,
+                "filtered_out": filtered_out,
+            });
+            let _ = writeln!(
+                out,
+                "{}",
+                serde_json::to_string_pretty(&payload).unwrap_or_default()
+            );
+        } else {
+            for test in &selected {
+                let _ = writeln!(out, "{}", full_name(test));
+            }
         }
         let _ = out.flush();
         drop(vm);
@@ -146,18 +169,25 @@ pub fn run_with(options: &Options, extra: ExtraOptions) -> ExitCode {
 
     let color = io::stdout().is_terminal();
     let mut out = io::stdout();
-    let _ = writeln!(
-        out,
-        "running {} test{}",
-        selected.len(),
-        if selected.len() == 1 { "" } else { "s" }
-    );
+    if !extra.json {
+        let _ = writeln!(
+            out,
+            "running {} test{}",
+            selected.len(),
+            if selected.len() == 1 { "" } else { "s" }
+        );
+    }
+    let suite_start = std::time::Instant::now();
     let mut seen = leakcmd::Seen::default();
     let mut passed = 0usize;
+    let mut failed = 0usize;
     let mut failures: Vec<(String, String, String)> = Vec::new();
+    let mut json_tests: Vec<serde_json::Value> = Vec::new();
     for test in selected {
         let name = full_name(test);
+        let test_start = std::time::Instant::now();
         let result = vm.run_test(test.id);
+        let duration_ms = round_ms(test_start.elapsed());
         let output = captured.take();
         // A cycle a test leaks stays leaked, so only the ones it added are its own.
         let leaked = options
@@ -169,29 +199,64 @@ pub fn run_with(options: &Options, extra: ExtraOptions) -> ExitCode {
         }
         match result {
             Ok(()) if matches!(&leaked, Some((LeakMode::Error, _))) => {
-                let _ = writeln!(out, "test {name} ... {}", paint("FAILED", "31", color));
+                failed += 1;
                 let found = leaked.map(|(_, f)| f).unwrap_or_default();
-                failures.push((
-                    name,
-                    output,
-                    leakcmd::render(&found, LeakMode::Error, false),
-                ));
+                let details = leakcmd::render(&found, LeakMode::Error, false);
+                if extra.json {
+                    json_tests.push(json_test_entry(
+                        &name,
+                        &test.file,
+                        "failed",
+                        duration_ms,
+                        Some(&details),
+                        &output,
+                    ));
+                } else {
+                    let _ = writeln!(out, "test {name} ... {}", paint("FAILED", "31", color));
+                    failures.push((name, output, details));
+                }
             }
             Ok(()) => {
                 passed += 1;
-                let _ = writeln!(out, "test {name} ... {}", paint("ok", "32", color));
+                if extra.json {
+                    json_tests.push(json_test_entry(
+                        &name,
+                        &test.file,
+                        "ok",
+                        duration_ms,
+                        None,
+                        &output,
+                    ));
+                } else {
+                    let _ = writeln!(out, "test {name} ... {}", paint("ok", "32", color));
+                }
             }
             Err(e) => {
-                let _ = writeln!(out, "test {name} ... {}", paint("FAILED", "31", color));
-                failures.push((name, output, describe(&e, color)));
+                failed += 1;
+                if extra.json {
+                    let details = describe(&e, false);
+                    json_tests.push(json_test_entry(
+                        &name,
+                        &test.file,
+                        "failed",
+                        duration_ms,
+                        Some(&details),
+                        &output,
+                    ));
+                } else {
+                    let _ = writeln!(out, "test {name} ... {}", paint("FAILED", "31", color));
+                    failures.push((name, output, describe(&e, color)));
+                }
             }
         }
-        let _ = out.flush();
-        if extra.fail_fast && !failures.is_empty() {
+        if !extra.json {
+            let _ = out.flush();
+        }
+        if extra.fail_fast && failed > 0 {
             break;
         }
     }
-    if !failures.is_empty() {
+    if !extra.json && !failures.is_empty() {
         let _ = writeln!(out, "\nfailures:");
         for (name, output, details) in &failures {
             let _ = writeln!(out, "\n---- {name} ----");
@@ -210,12 +275,30 @@ pub fn run_with(options: &Options, extra: ExtraOptions) -> ExitCode {
     if options.profile_rc {
         crate::profilecmd::finish_rc(&mut vm);
     }
-    let failed = failures.len();
-    let mut summary = format!("\n{passed} passed, {failed} failed");
-    if filtered_out > 0 {
-        summary.push_str(&format!(" ({filtered_out} filtered out)"));
+    if extra.json {
+        let duration_ms = round_ms(suite_start.elapsed());
+        let payload = serde_json::json!({
+            "tests": json_tests,
+            "summary": {
+                "passed": passed,
+                "failed": failed,
+                "total": passed + failed,
+                "filtered_out": filtered_out,
+                "duration_ms": duration_ms,
+            }
+        });
+        let _ = writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        );
+    } else {
+        let mut summary = format!("\n{passed} passed, {failed} failed");
+        if filtered_out > 0 {
+            summary.push_str(&format!(" ({filtered_out} filtered out)"));
+        }
+        let _ = writeln!(out, "{summary}");
     }
-    let _ = writeln!(out, "{summary}");
     let _ = out.flush();
     drop(vm);
     if failed == 0 {
@@ -223,6 +306,33 @@ pub fn run_with(options: &Options, extra: ExtraOptions) -> ExitCode {
     } else {
         ExitCode::from(1)
     }
+}
+
+fn round_ms(elapsed: std::time::Duration) -> f64 {
+    (elapsed.as_secs_f64() * 1_000_000.0).round() / 1_000.0
+}
+
+fn json_test_entry(
+    name: &str,
+    file: &str,
+    status: &str,
+    duration_ms: f64,
+    error: Option<&str>,
+    output: &str,
+) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert("name".to_string(), serde_json::Value::from(name));
+    map.insert("file".to_string(), serde_json::Value::from(file));
+    map.insert("status".to_string(), serde_json::Value::from(status));
+    map.insert("duration_ms".to_string(), serde_json::Value::from(duration_ms));
+    map.insert(
+        "error".to_string(),
+        error.map_or(serde_json::Value::Null, serde_json::Value::from),
+    );
+    if !output.is_empty() {
+        map.insert("output".to_string(), serde_json::Value::from(output));
+    }
+    serde_json::Value::Object(map)
 }
 
 /// `module::name`, what the report shows and `--filter` matches.

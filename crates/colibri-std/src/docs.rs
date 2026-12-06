@@ -868,6 +868,79 @@ const HTTP: Table = &[
         "The same response with its body as text, replacing bytes that are not UTF-8.",
     ),
     (
+        "Options",
+        "Per-request options for `Client.request` and `Client.request_stream`. Get an empty one from `options` and set the fields you need.",
+    ),
+    (
+        "Options.headers",
+        "Headers to send with this request; entries here override default headers of the `Client` with the same name (case-insensitively).",
+    ),
+    ("Options.body", "The request body as text (empty sends no body)."),
+    (
+        "Options.timeout",
+        "Optional timeout in seconds for this request alone (`none` uses the client's timeout; `0.0` means no timeout).",
+    ),
+    (
+        "Client",
+        "A reusable HTTP client with a connection pool of its own, optional base URL, default headers, and request limits. Create one with `client`. Methods wait without blocking other coroutines.",
+    ),
+    (
+        "Client.set_base_url",
+        "Sets the base URL joined onto relative paths passed to `get`, `post`, `request`, `get_stream` and `request_stream` (an empty string clears it). Full `http://` or `https://` URLs are used as given.",
+    ),
+    (
+        "Client.set_header",
+        "Sets a default header sent with every request on this client (case-insensitively replacing any earlier default header with the same name). Per-request headers override it.",
+    ),
+    (
+        "Client.remove_header",
+        "Removes a default header by name (case-insensitively). Does nothing if absent.",
+    ),
+    (
+        "Client.set_timeout",
+        "Sets the default timeout in seconds for requests on this client (30 seconds at first; `0` means no timeout). For `get_stream` and `request_stream` it covers connecting and the head only.",
+    ),
+    (
+        "Client.set_max_redirects",
+        "Sets the maximum number of redirects followed per request (10 at first; `0` disables following redirects and returns the redirect response as data).",
+    ),
+    (
+        "Client.set_max_bytes",
+        "Sets the maximum response body size in bytes for buffered requests (`get`, `post`, `request`; 64 MiB at first). Larger bodies fail with `Error.TooLarge`.",
+    ),
+    (
+        "Client.set_allow_loopback",
+        "Controls whether requests (and redirects or DNS resolutions) may target loopback addresses (`localhost`, `127.0.0.0/8`, `::1`); `true` by default.",
+    ),
+    (
+        "Client.get",
+        "Gets `path_or_url` (joined onto `base_url` if relative) using the client's default headers, timeout and limits.",
+    ),
+    (
+        "Client.post",
+        "Posts `body` to `path_or_url`, adding `Content-Type: text/plain; charset=utf-8` unless the client already has a default `Content-Type` header.",
+    ),
+    (
+        "Client.request",
+        "Sends a request with `method`, `path_or_url`, and per-request `Options` (headers merged on top of defaults, body, and optional timeout override).",
+    ),
+    (
+        "Client.get_stream",
+        "Gets `path_or_url` and returns a `StreamResponse` as soon as the status and headers arrive.",
+    ),
+    (
+        "Client.request_stream",
+        "Like `request`, returning a `StreamResponse` as soon as the head arrives.",
+    ),
+    (
+        "client",
+        "Creates a new `Client` with its own connection pool and default settings.",
+    ),
+    (
+        "options",
+        "Empty `Options`: no headers, empty body, no timeout override.",
+    ),
+    (
         "set_timeout",
         "Sets the time one whole request may take, from connecting to the last byte, for the rest of the program. The default is 30 seconds, and `0` means no timeout. For `get_stream` and `request_stream` it covers connecting and the head of the answer, and never the body.",
     ),

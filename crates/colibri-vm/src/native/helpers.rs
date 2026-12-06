@@ -10,6 +10,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
+use colibri_core::release::Release;
 use colibri_core::stack_position;
 use colibri_core::value::Value;
 
@@ -281,7 +282,7 @@ pub(crate) unsafe extern "C" fn rt_list_push_mem(
     })
 }
 
-/// Reads scalar field `idx` of `Value::Struct` at `s_reg`.
+/// Reads field `idx` of `Value::Struct` at `s_reg`.
 pub(crate) unsafe extern "C" fn rt_get_field(
     ctx: *mut NativeCtx,
     s_reg: u32,
@@ -298,22 +299,23 @@ pub(crate) unsafe extern "C" fn rt_get_field(
         let Some(field) = st.fields.get(idx as usize) else {
             return 0;
         };
-        let Some(k) = Kind::of(field) else {
-            return 0;
-        };
         if expected_kind != 0 {
+            let Some(k) = Kind::of(field) else {
+                return 0;
+            };
             if Kind::from_u32(expected_kind) != Some(k) {
                 return 0;
             }
             c.put(0, k.bits(field));
         } else {
-            Machine::put_reg(fiber, base + d_reg as usize, field.dup());
+            let val = field.dup();
+            Machine::put_reg(fiber, base + d_reg as usize, val);
         }
         1
     })
 }
 
-/// Reads scalar field `idx` of `Value::Obj` at `o_reg`.
+/// Reads field `idx` of `Value::Obj` at `o_reg`.
 pub(crate) unsafe extern "C" fn rt_obj_get(
     ctx: *mut NativeCtx,
     o_reg: u32,
@@ -330,10 +332,10 @@ pub(crate) unsafe extern "C" fn rt_obj_get(
         let Some(field) = obj.field(idx as usize) else {
             return 0;
         };
-        let Some(k) = Kind::of(&field) else {
-            return 0;
-        };
         if expected_kind != 0 {
+            let Some(k) = Kind::of(&field) else {
+                return 0;
+            };
             if Kind::from_u32(expected_kind) != Some(k) {
                 return 0;
             }
@@ -378,6 +380,586 @@ pub(crate) unsafe extern "C" fn rt_get_global(
             Machine::put_reg(fiber, base + d_reg as usize, val.dup());
         }
         1
+    })
+}
+
+/// Loads constant `k` (e.g. a `Value::Str`) directly into frame memory at `d_reg`.
+pub(crate) unsafe extern "C" fn rt_load_k_mem(
+    ctx: *mut NativeCtx,
+    d_reg: u32,
+    k: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, base) = unsafe { parts(c) };
+        let val = {
+            let Some(top) = fiber.frames.last() else {
+                return 0;
+            };
+            let Some(v) = top.chunk.consts.get(k as usize) else {
+                return 0;
+            };
+            v.dup()
+        };
+        Machine::put_reg(fiber, base + d_reg as usize, val);
+        1
+    })
+}
+
+/// `d_reg = s_reg.dup()` for a register in frame memory.
+pub(crate) unsafe extern "C" fn rt_copy_mem(
+    ctx: *mut NativeCtx,
+    d_reg: u32,
+    s_reg: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, base) = unsafe { parts(c) };
+        let val = fiber.regs[base + s_reg as usize].dup();
+        Machine::put_reg(fiber, base + d_reg as usize, val);
+        1
+    })
+}
+
+/// `d_reg = take(s_reg)` for a register in frame memory (leaving `Value::Unit` in `s_reg`).
+pub(crate) unsafe extern "C" fn rt_move_mem(
+    ctx: *mut NativeCtx,
+    d_reg: u32,
+    s_reg: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, base) = unsafe { parts(c) };
+        let val = std::mem::replace(&mut fiber.regs[base + s_reg as usize], Value::Unit);
+        Machine::put_reg(fiber, base + d_reg as usize, val);
+        1
+    })
+}
+
+/// `l_reg = take(s_reg)` for registers in frame memory, releasing any replaced boxed value.
+pub(crate) unsafe extern "C" fn rt_store_local_mem(
+    ctx: *mut NativeCtx,
+    l_reg: u32,
+    s_reg: u32,
+    pc: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        if l_reg == s_reg {
+            return 1;
+        }
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, base) = unsafe { parts(c) };
+        let val = std::mem::replace(&mut fiber.regs[base + s_reg as usize], Value::Unit);
+        let old = std::mem::replace(&mut fiber.regs[base + l_reg as usize], val);
+        release_old(c, machine, fiber, old, pc + 1);
+        1
+    })
+}
+
+/// Drops a `Str`, `Bytes`, or scalar register in frame memory without running `release`.
+pub(crate) unsafe extern "C" fn rt_drop_inert(ctx: *mut NativeCtx, reg: u32) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, base) = unsafe { parts(c) };
+        let slot = &mut fiber.regs[base + reg as usize];
+        if matches!(slot, Value::Str(_) | Value::Bytes(_)) || is_scalar_value(slot) {
+            *slot = Value::Unit;
+            1
+        } else {
+            0
+        }
+    })
+}
+
+/// Drops a register in frame memory, releasing any boxed value and syncing budget/hooks.
+pub(crate) unsafe extern "C" fn rt_drop_release(
+    ctx: *mut NativeCtx,
+    reg: u32,
+    pc: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, base) = unsafe { parts(c) };
+        let old = std::mem::replace(&mut fiber.regs[base + reg as usize], Value::Unit);
+        release_old(c, machine, fiber, old, pc + 1);
+        1
+    })
+}
+
+/// Releases an overwritten/dropped value, keeping `c.budget` and `c.hooks_pending` synced.
+fn release_old(
+    c: &mut NativeCtx,
+    machine: &mut Machine,
+    fiber: &mut crate::fiber::VmFiber,
+    old: Value,
+    next_pc: u32,
+) {
+    if !is_scalar_value(&old) {
+        if let Some(f) = fiber.frames.last_mut() {
+            f.pc = next_pc;
+        }
+        machine.core.budget.left = c.budget;
+        machine.release(old);
+        c.budget = machine.core.budget.left;
+        c.hooks_pending = u64::from(!machine.core.hook_panics.is_empty());
+    }
+}
+
+/// `l.<idx> = scalar(kind, bits)` on a local `Value::Struct`, using copy-on-write (`Rc::make_mut`).
+/// Exits cleanly (`0`) if `l` is not a struct, `idx` is out of bounds, or a shared struct would
+/// clone while a `memory_limit` is active.
+pub(crate) unsafe extern "C" fn rt_set_field(
+    ctx: *mut NativeCtx,
+    l_reg: u32,
+    idx: u32,
+    kind: u32,
+    bits: i64,
+    pc: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, base) = unsafe { parts(c) };
+        let Some(k) = Kind::from_u32(kind) else {
+            return 0;
+        };
+        let ok = match &fiber.regs[base + l_reg as usize] {
+            Value::Struct(st) => {
+                (idx as usize) < st.fields.len()
+                    && ((Rc::strong_count(st) == 1 && Rc::weak_count(st) == 0)
+                        || machine.core.memory_limit().is_none())
+            }
+            _ => false,
+        };
+        if !ok {
+            return 0;
+        }
+        let new_val = k.value(bits);
+        let Value::Struct(st) = &mut fiber.regs[base + l_reg as usize] else {
+            return 0;
+        };
+        let old = std::mem::replace(&mut Rc::make_mut(st).fields[idx as usize], new_val);
+        release_old(c, machine, fiber, old, pc + 1);
+        1
+    })
+}
+
+/// `rt_set_field` when the value register `s_reg` is in frame memory (`Slot::MEM`).
+pub(crate) unsafe extern "C" fn rt_set_field_mem(
+    ctx: *mut NativeCtx,
+    l_reg: u32,
+    idx: u32,
+    s_reg: u32,
+    pc: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, base) = unsafe { parts(c) };
+        let ok = match &fiber.regs[base + l_reg as usize] {
+            Value::Struct(st) => {
+                (idx as usize) < st.fields.len()
+                    && ((Rc::strong_count(st) == 1 && Rc::weak_count(st) == 0)
+                        || machine.core.memory_limit().is_none())
+            }
+            _ => false,
+        };
+        if !ok {
+            return 0;
+        }
+        let new_val = std::mem::replace(&mut fiber.regs[base + s_reg as usize], Value::Unit);
+        let Value::Struct(st) = &mut fiber.regs[base + l_reg as usize] else {
+            fiber.regs[base + s_reg as usize] = new_val;
+            return 0;
+        };
+        let old = std::mem::replace(&mut Rc::make_mut(st).fields[idx as usize], new_val);
+        release_old(c, machine, fiber, old, pc + 1);
+        1
+    })
+}
+
+/// `l.<idx> op= rhs` for `int` struct fields (`op_kind`: 0 = add, 1 = sub, 2 = mul).
+/// Returns `0` untouched on type mismatch, OOB, overflow, or shared-clone under `memory_limit`.
+pub(crate) unsafe extern "C" fn rt_field_arith_i(
+    ctx: *mut NativeCtx,
+    l_reg: u32,
+    idx: u32,
+    op_kind: u32,
+    rhs: i64,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, base) = unsafe { parts(c) };
+        let next = match &fiber.regs[base + l_reg as usize] {
+            Value::Struct(st) => {
+                let Some(Value::Int(x)) = st.fields.get(idx as usize) else {
+                    return 0;
+                };
+                let val = match op_kind {
+                    0 => x.checked_add(rhs),
+                    1 => x.checked_sub(rhs),
+                    2 => x.checked_mul(rhs),
+                    _ => None,
+                };
+                let Some(v) = val else {
+                    return 0;
+                };
+                if (Rc::strong_count(st) > 1 || Rc::weak_count(st) > 0)
+                    && machine.core.memory_limit().is_some()
+                {
+                    return 0;
+                }
+                v
+            }
+            _ => return 0,
+        };
+        let Value::Struct(st) = &mut fiber.regs[base + l_reg as usize] else {
+            return 0;
+        };
+        Rc::make_mut(st).fields[idx as usize] = Value::Int(next);
+        1
+    })
+}
+
+/// `l.<idx> op= rhs` for `float` struct fields (`op_kind`: 0 = add, 1 = sub, 2 = mul, 3 = div).
+pub(crate) unsafe extern "C" fn rt_field_arith_f(
+    ctx: *mut NativeCtx,
+    l_reg: u32,
+    idx: u32,
+    op_kind: u32,
+    rhs_bits: i64,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, base) = unsafe { parts(c) };
+        let rhs = f64::from_bits(rhs_bits as u64);
+        let next = match &fiber.regs[base + l_reg as usize] {
+            Value::Struct(st) => {
+                let Some(Value::Float(x)) = st.fields.get(idx as usize) else {
+                    return 0;
+                };
+                if (Rc::strong_count(st) > 1 || Rc::weak_count(st) > 0)
+                    && machine.core.memory_limit().is_some()
+                {
+                    return 0;
+                }
+                match op_kind {
+                    0 => *x + rhs,
+                    1 => *x - rhs,
+                    2 => *x * rhs,
+                    3 => *x / rhs,
+                    _ => return 0,
+                }
+            }
+            _ => return 0,
+        };
+        let Value::Struct(st) = &mut fiber.regs[base + l_reg as usize] else {
+            return 0;
+        };
+        Rc::make_mut(st).fields[idx as usize] = Value::Float(next);
+        1
+    })
+}
+
+/// Reads field `idx` of `Value::Obj` at `o_reg` (supporting both scalar and memory destinations).
+pub(crate) unsafe extern "C" fn rt_place_get_field(
+    ctx: *mut NativeCtx,
+    o_reg: u32,
+    idx: u32,
+    d_reg: u32,
+    expected_kind: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, base) = unsafe { parts(c) };
+        let Value::Obj(obj) = &fiber.regs[base + o_reg as usize] else {
+            return 0;
+        };
+        let Some(field) = obj.field(idx as usize) else {
+            return 0;
+        };
+        if expected_kind != 0 {
+            let Some(k) = Kind::of(&field) else {
+                return 0;
+            };
+            if Kind::from_u32(expected_kind) != Some(k) {
+                return 0;
+            }
+            c.put(0, k.bits(&field));
+        } else {
+            Machine::put_reg(fiber, base + d_reg as usize, field);
+        }
+        1
+    })
+}
+
+/// Writes scalar `(kind, bits)` into field `idx` of `Value::Obj` at `o_reg`, respecting `is_frozen`
+/// and releasing any overwritten non-scalar value.
+pub(crate) unsafe extern "C" fn rt_place_set_field(
+    ctx: *mut NativeCtx,
+    o_reg: u32,
+    idx: u32,
+    kind: u32,
+    bits: i64,
+    pc: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, base) = unsafe { parts(c) };
+        let Some(k) = Kind::from_u32(kind) else {
+            return 0;
+        };
+        let Value::Obj(obj) = &fiber.regs[base + o_reg as usize] else {
+            return 0;
+        };
+        if obj.is_frozen() {
+            return 0;
+        }
+        let obj = Rc::clone(obj);
+        let Ok(old) = obj.set_field(idx as usize, k.value(bits)) else {
+            return 0;
+        };
+        release_old(c, machine, fiber, old, pc + 2);
+        1
+    })
+}
+
+/// `rt_place_set_field` when the value register `v_reg` is in frame memory (`Slot::MEM`).
+pub(crate) unsafe extern "C" fn rt_place_set_field_mem(
+    ctx: *mut NativeCtx,
+    o_reg: u32,
+    idx: u32,
+    v_reg: u32,
+    pc: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, base) = unsafe { parts(c) };
+        let Value::Obj(obj) = &fiber.regs[base + o_reg as usize] else {
+            return 0;
+        };
+        if obj.is_frozen() {
+            return 0;
+        }
+        let obj = Rc::clone(obj);
+        let new_val = std::mem::replace(&mut fiber.regs[base + v_reg as usize], Value::Unit);
+        match obj.set_field(idx as usize, new_val) {
+            Ok(old) => {
+                release_old(c, machine, fiber, old, pc + 2);
+                1
+            }
+            Err(val) => {
+                fiber.regs[base + v_reg as usize] = val;
+                0
+            }
+        }
+    })
+}
+
+/// Shared lookup logic for `rt_map_get_at` and `rt_map_get_at_mem`.
+fn map_get_finish(
+    c: &mut NativeCtx,
+    fiber: &mut crate::fiber::VmFiber,
+    base: usize,
+    m_reg: u32,
+    key: &Value,
+    d_reg: u32,
+    expected_kind: u32,
+) -> u32 {
+    let Value::Map(map) = &fiber.regs[base + m_reg as usize] else {
+        return 0;
+    };
+    let found = match map.get_plain(key) {
+        Some(opt) => opt,
+        None => {
+            let v = map.get(key);
+            if colibri_core::compare::take_gave_up() {
+                return 0;
+            }
+            v
+        }
+    };
+    let Some(val) = found else {
+        return 0;
+    };
+    if expected_kind != 0 {
+        let Some(k) = Kind::of(&val) else {
+            return 0;
+        };
+        if Kind::from_u32(expected_kind) != Some(k) {
+            return 0;
+        }
+        c.put(0, k.bits(&val));
+    } else {
+        Machine::put_reg(fiber, base + d_reg as usize, val);
+    }
+    1
+}
+
+/// Reads `m[k]` when key `k` is in a Cranelift variable (`k_kind`, `k_bits`).
+pub(crate) unsafe extern "C" fn rt_map_get_at(
+    ctx: *mut NativeCtx,
+    m_reg: u32,
+    k_kind: u32,
+    k_bits: i64,
+    d_reg: u32,
+    expected_kind: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, base) = unsafe { parts(c) };
+        let Some(kk) = Kind::from_u32(k_kind) else {
+            return 0;
+        };
+        let key = kk.value(k_bits);
+        map_get_finish(c, fiber, base, m_reg, &key, d_reg, expected_kind)
+    })
+}
+
+/// Reads `m[k]` when key `k` is in frame memory (`k_reg`).
+pub(crate) unsafe extern "C" fn rt_map_get_at_mem(
+    ctx: *mut NativeCtx,
+    m_reg: u32,
+    k_reg: u32,
+    d_reg: u32,
+    expected_kind: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, base) = unsafe { parts(c) };
+        let key = fiber.regs[base + k_reg as usize].dup();
+        map_get_finish(c, fiber, base, m_reg, &key, d_reg, expected_kind)
+    })
+}
+
+/// Inserts or updates `m[k] = v` for `int` or `str` keys (`insert_plain`).
+/// `k_kind == 0` means `k_arg` is a register index in frame memory; otherwise `(k_kind, k_arg)`
+/// is a scalar payload. Likewise for `(v_kind, v_arg)`.
+/// Exits cleanly (`0`) untouched on guard violation, frozen map, non-plain key, or active `memory_limit`.
+pub(crate) unsafe extern "C" fn rt_map_set_at(
+    ctx: *mut NativeCtx,
+    m_reg: u32,
+    k_kind: u32,
+    k_arg: i64,
+    v_kind: u32,
+    v_arg: i64,
+    pc: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, base) = unsafe { parts(c) };
+        if machine.core.memory_limit().is_some() {
+            return 0;
+        }
+        let Some(Value::Map(map)) = fiber.regs.get(base + m_reg as usize) else {
+            return 0;
+        };
+        let map = Rc::clone(map);
+        let key_val = if k_kind != 0 {
+            let Some(kk) = Kind::from_u32(k_kind) else {
+                return 0;
+            };
+            kk.value(k_arg)
+        } else {
+            let k_slot = &fiber.regs[base + k_arg as usize];
+            if !matches!(k_slot, Value::Int(_) | Value::Str(_)) {
+                return 0;
+            }
+            k_slot.dup()
+        };
+        if !matches!(key_val, Value::Int(_) | Value::Str(_)) {
+            return 0;
+        }
+        let old = if v_kind != 0 {
+            let Some(vk) = Kind::from_u32(v_kind) else {
+                return 0;
+            };
+            let Ok(old) = map.insert_plain(&key_val, vk.value(v_arg)) else {
+                return 0;
+            };
+            old
+        } else {
+            let v_idx = base + v_arg as usize;
+            let value = std::mem::replace(&mut fiber.regs[v_idx], Value::Unit);
+            match map.insert_plain(&key_val, value) {
+                Ok(old) => old,
+                Err(unplaced) => {
+                    fiber.regs[v_idx] = unplaced;
+                    return 0;
+                }
+            }
+        };
+        if let Some(old) = old {
+            release_old(c, machine, fiber, old, pc + 1);
+        }
+        1
+    })
+}
+
+/// Pushes an iteration guard token for the collection in `reg`.
+pub(crate) unsafe extern "C" fn rt_hold_iter(ctx: *mut NativeCtx, reg: u32) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, base) = unsafe { parts(c) };
+        let token = match &fiber.regs[base + reg as usize] {
+            Value::List(l) => l.iter_hold(),
+            Value::Map(m) => m.iter_hold(),
+            Value::Set(s) => s.iter_hold(),
+            _ => return 0,
+        };
+        fiber.holds.push(token);
+        1
+    })
+}
+
+/// Pops the newest guard token from `fiber.holds`.
+pub(crate) unsafe extern "C" fn rt_unhold(ctx: *mut NativeCtx) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, _) = unsafe { parts(c) };
+        u32::from(fiber.holds.pop().is_some())
+    })
+}
+
+/// Advances `for x in list` at `a_reg` and index `idx`.
+/// Returns:
+/// - `0`: deopt (not a list, or `expected_kind` mismatch)
+/// - `1`: end of list (nothing mutated, no budget charged)
+/// - `2`: item produced (into `scratch[0]` if `expected_kind != 0`, else `d_reg`)
+/// - `3`: item exists but `budget <= 0` (nothing mutated; exit to interpreter at `pc`)
+pub(crate) unsafe extern "C" fn rt_for_list_next(
+    ctx: *mut NativeCtx,
+    a_reg: u32,
+    idx: i64,
+    d_reg: u32,
+    expected_kind: u32,
+    budget: i64,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, base) = unsafe { parts(c) };
+        let Value::List(list) = &fiber.regs[base + a_reg as usize] else {
+            return 0;
+        };
+        let Some(item) = usize::try_from(idx).ok().and_then(|u| list.at(u)) else {
+            return 1;
+        };
+        if budget <= 0 {
+            drop(item);
+            return 3;
+        }
+        if expected_kind != 0 {
+            let Some(k) = Kind::of(&item) else {
+                drop(item);
+                return 0;
+            };
+            if Kind::from_u32(expected_kind) != Some(k) {
+                drop(item);
+                return 0;
+            }
+            c.put(0, k.bits(&item));
+        } else {
+            Machine::put_reg(fiber, base + d_reg as usize, item);
+        }
+        2
     })
 }
 

@@ -610,6 +610,14 @@ fn every_kind_of_pattern() {
         ("Shape.Point", "(path Shape.Point)"),
         ("Rect(w, h)", "(variant Rect w h)"),
         ("Rect(_, h)", "(variant Rect _ h)"),
+        ("Move(dx: 0, dy: y)", "(variant Move (dx (lit 0)) (dy y))"),
+        (".Move(dy: 10, dx: x)", "(variant .Move (dy (lit 10)) (dx x))"),
+        ("Cmd.Move(dx: 1, ..)", "(variant Cmd.Move (dx (lit 1)) ..)"),
+        (".Tuple(a, ..)", "(variant .Tuple a ..)"),
+        ("Move(..)", "(variant Move ..)"),
+        ("Move(..10, 0)", "(variant Move (range .. _ 10) (lit 0))"),
+        ("Move(ok: x, some: none)", "(variant Move (ok x) (some none))"),
+        ("Move(ok(x), some(y))", "(variant Move (ok x) (some y))"),
         ("some(x)", "(some x)"),
         ("none", "none"),
         ("ok(v)", "(ok v)"),
@@ -632,6 +640,25 @@ fn every_kind_of_pattern() {
     for (src, expected) in cases {
         assert_eq!(pat(src), expected, "pattern {src}");
     }
+}
+
+#[test]
+fn variant_pattern_rest_must_be_last_and_single() {
+    let (_, diags) = parse_dump("match x { Move(.., y) => 1 }");
+    assert_eq!(diags.len(), 1, "{diags:#?}");
+    assert_eq!(
+        diags[0].message,
+        "`..` must be the last item of a variant pattern"
+    );
+    let (_, diags) = parse_dump("match x { Move(dx: 0, .., dy: 1) => 1 }");
+    assert_eq!(diags.len(), 1, "{diags:#?}");
+    assert_eq!(
+        diags[0].message,
+        "`..` must be the last item of a variant pattern"
+    );
+    let (_, diags) = parse_dump("match x { Move(.., ..) => 1 }");
+    assert_eq!(diags.len(), 1, "{diags:#?}");
+    assert_eq!(diags[0].message, "a variant pattern takes only one `..`");
 }
 
 #[test]

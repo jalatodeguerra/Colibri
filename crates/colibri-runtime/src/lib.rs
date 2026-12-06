@@ -94,7 +94,9 @@ pub use buffer::{SharedBuffer, SyncBuffer};
 pub use callback::Callback;
 pub use cancel::CancelHandle;
 pub use cap::{Cap, CapSet};
-pub use class::{HostMethod, HostMethodMut, HostType, TypeBuilder};
+pub use class::{
+    HostMethod, HostMethodMut, HostType, TypeBuilder, ValueBuilder, ValueMethod, ValueMethodOwned,
+};
 /// Exports a Rust struct, enum, `impl` block or function to Colibri (EMBEDDING §2).
 ///
 /// * `#[colibri::export(value)]` on a struct with `pub` fields, or on an enum without
@@ -219,7 +221,7 @@ pub use error::{Error, Location, Report, StackFrame};
 pub use func::Fn;
 pub use handle::{Handle, Ref, RefMut};
 pub use host::{HostFault, HostFn, Plain, RawHostFn, Registration, WithCtx};
-pub use iface::Interface;
+pub use iface::{DefaultValue, Interface};
 pub use reload::{ReloadOptions, ReloadOutcome};
 pub use render::{render_diagnostic, render_diagnostics};
 pub use repl::{Repl, ReplError, ReplOutput, ReplValue};
@@ -256,11 +258,15 @@ use std::path::Path;
 /// VM, which is why the macro only goes through this module (EMBEDDING §0 C).
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::class::{ExportedMethods, HostType, TypeBuilder};
+    pub use crate::class::{
+        ExportBuilder, ExportReceiver, ExportTarget, ExportedMethods, HostType, TypeBuilder,
+        host_borrow_mut, host_borrow_shared, value_borrow_mut, value_borrow_shared,
+    };
     pub use crate::convert::{FromColibri, IntoColibri, Value};
     pub use crate::ctx::Cx;
     pub use crate::error::Error;
     pub use crate::handle::{MutParam, RefParam};
+    pub use crate::host::HostFault;
     pub use crate::types::{TypeDesc, TypeRegistry};
 
     use crate::{HostFn, HostModule, Registration, Vm};
@@ -303,6 +309,21 @@ pub mod __private {
         f: F,
     ) -> Result<(), Error> {
         module.register_fn_named(name, params, f).map(|_| ())
+    }
+
+    /// Registers an exported function into a module with its doc comment.
+    pub fn register_exported_in_doc<M, F: HostFn<M>, const N: usize>(
+        module: &mut HostModule<'_>,
+        name: &str,
+        params: [&str; N],
+        f: F,
+        doc: &str,
+    ) -> Result<(), Error> {
+        module
+            .register_fn_named(name, params, f)
+            .map(|r| {
+                let _ = r.doc(doc);
+            })
     }
 
     /// The `i`th field of a struct value, or the error that says what was wrong.

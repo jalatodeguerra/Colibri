@@ -281,6 +281,20 @@ value_struct!(Response {
     body: String,
 });
 
+/// Per-request options for `Client.request` and `Client.request_stream`.
+#[derive(Clone, Debug, Default)]
+struct Options {
+    headers: BTreeMap<String, String>,
+    body: String,
+    timeout: Option<f64>,
+}
+
+value_struct!(Options {
+    headers: BTreeMap<String, String>,
+    body: String,
+    timeout: Option<f64>,
+});
+
 /// The answer to `http.get_bytes` and `http.request_bytes`: the body as it arrived.
 #[derive(Clone)]
 struct BytesResponse {
@@ -315,8 +329,8 @@ impl From<Raw> for BytesResponse {
     }
 }
 
-/// The two agents requests go through, so connections to the same host are kept and reused.
-/// Neither has a timeout of its own: each request sets it.
+/// The agents requests go through, so connections to the same host are kept and reused.
+/// None has a timeout of its own: each request sets it.
 #[derive(Clone)]
 struct Agents {
     /// Uses the proxy the environment names (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and
@@ -324,12 +338,14 @@ struct Agents {
     proxied: ureq::Agent,
     /// Never uses a proxy: for the machine's own address.
     direct: ureq::Agent,
+    /// Refuses loopback addresses (also after DNS resolution and redirects).
+    no_loopback: ureq::Agent,
 }
 
 impl Agents {
-    /// The agents for `proxy`: what the environment gave for the first, none for the second.
-    /// Both follow redirects with ureq's own rules; the second can only reach the machine
-    /// itself (see [`LoopbackOnly`]).
+    /// The agents for `proxy`: what the environment gave for `proxied` and `no_loopback`, none for
+    /// `direct`. All follow redirects with ureq's own rules; `direct` can only reach the machine
+    /// itself (see [`LoopbackOnly`]), and `no_loopback` refuses it (see [`NoLoopback`]).
     fn new(proxy: Option<ureq::Proxy>) -> Agents {
         let config = |proxy| {
             ureq::Agent::config_builder()
@@ -340,19 +356,26 @@ impl Agents {
                 .build()
         };
         Agents {
-            proxied: config(proxy).into(),
+            proxied: config(proxy.clone()).into(),
             direct: ureq::Agent::with_parts(
                 config(None),
                 ureq::unversioned::transport::DefaultConnector::default(),
                 LoopbackOnly,
             ),
+            no_loopback: ureq::Agent::with_parts(
+                config(proxy),
+                ureq::unversioned::transport::DefaultConnector::default(),
+                NoLoopback,
+            ),
         }
     }
 
-    /// The agent for a request to `uri`: a request to the machine itself never goes through a
-    /// proxy: it could not reach it, and the request has no business with it.
-    fn for_uri(&self, uri: &ureq::http::Uri) -> &ureq::Agent {
-        if uri.host().is_some_and(is_loopback) {
+    /// The agent for a request to `uri`: when `allow_loopback` is false, refuses loopback;
+    /// otherwise a request to the machine itself never goes through a proxy.
+    fn for_uri(&self, uri: &ureq::http::Uri, allow_loopback: bool) -> &ureq::Agent {
+        if !allow_loopback {
+            &self.no_loopback
+        } else if uri.host().is_some_and(is_loopback) {
             &self.direct
         } else {
             &self.proxied
@@ -402,6 +425,44 @@ impl ureq::unversioned::resolver::Resolver for LoopbackOnly {
             .resolve(uri, config, timeout)?;
         let mut only = self.empty();
         for addr in found.iter().filter(|a| a.ip().to_canonical().is_loopback()) {
+            only.push(*addr);
+        }
+        if only.is_empty() {
+            Err(refuse())
+        } else {
+            Ok(only)
+        }
+    }
+}
+
+/// The resolver used when `Client.set_allow_loopback(false)` is active: refuses loopback hosts and
+/// any name that resolves to a loopback address (including via redirects).
+#[derive(Debug)]
+struct NoLoopback;
+
+impl ureq::unversioned::resolver::Resolver for NoLoopback {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let host = uri.host().unwrap_or_default();
+        let refuse = || {
+            ureq::Error::Io(std::io::Error::other(format!(
+                "requests to loopback address `{host}` are not allowed"
+            )))
+        };
+        if is_loopback(host) {
+            return Err(refuse());
+        }
+        let found = ureq::unversioned::resolver::DefaultResolver::default()
+            .resolve(uri, config, timeout)?;
+        let mut only = self.empty();
+        for addr in found.iter() {
+            if addr.ip().to_canonical().is_loopback() {
+                return Err(refuse());
+            }
             only.push(*addr);
         }
         if only.is_empty() {
@@ -489,11 +550,31 @@ struct Opened {
     agent: ureq::Agent,
 }
 
+/// Per-request configuration applied on top of an [`Agents`] pool.
+#[derive(Clone, Copy)]
+struct RequestCfg {
+    timeout: Option<Duration>,
+    max_redirects: u32,
+    max_bytes: u64,
+    allow_loopback: bool,
+}
+
+impl RequestCfg {
+    fn with_timeout(timeout: Option<Duration>) -> Self {
+        RequestCfg {
+            timeout,
+            max_redirects: 10,
+            max_bytes: MAX_BODY,
+            allow_loopback: true,
+        }
+    }
+}
+
 /// Sends the request and reads the head of the answer. The timeout covers resolving,
 /// connecting, sending and waiting for the head, and never the body.
 fn open_with(
     agents: &Agents,
-    timeout: Option<Duration>,
+    cfg: RequestCfg,
     method: &str,
     url: &str,
     headers: &BTreeMap<String, String>,
@@ -510,16 +591,26 @@ fn open_with(
     let request = builder
         .body(body.unwrap_or_default())
         .map_err(|e| fail(classify_build(&e), &e))?;
-    let agent = agents.for_uri(request.uri());
+    if !cfg.allow_loopback && request.uri().host().is_some_and(is_loopback) {
+        return Err(fail(
+            Kind::Other,
+            &format!(
+                "requests to loopback address `{}` are not allowed",
+                request.uri().host().unwrap_or_default()
+            ),
+        ));
+    }
+    let agent = agents.for_uri(request.uri(), cfg.allow_loopback);
     let request = agent
         .configure_request(request)
         .timeout_global(None)
-        .timeout_resolve(timeout)
-        .timeout_connect(timeout)
-        .timeout_send_request(timeout)
-        .timeout_send_body(timeout)
-        .timeout_recv_response(timeout)
+        .timeout_resolve(cfg.timeout)
+        .timeout_connect(cfg.timeout)
+        .timeout_send_request(cfg.timeout)
+        .timeout_send_body(cfg.timeout)
+        .timeout_recv_response(cfg.timeout)
         .timeout_recv_body(None)
+        .max_redirects(cfg.max_redirects)
         .build();
     let response = agent.run(request).map_err(|e| fail(classify(&e), &e))?;
     Ok(Opened {
@@ -577,7 +668,7 @@ fn pump(body: ureq::Body, feed: &Feed) {
 
 fn perform_with(
     agents: &Agents,
-    timeout: Option<Duration>,
+    cfg: RequestCfg,
     body_cap: Option<usize>,
     method: &str,
     url: &str,
@@ -595,18 +686,29 @@ fn perform_with(
     let request = builder
         .body(body.unwrap_or_default())
         .map_err(|e| fail(classify_build(&e), &e))?;
+    if !cfg.allow_loopback && request.uri().host().is_some_and(is_loopback) {
+        return Err(fail(
+            Kind::Other,
+            &format!(
+                "requests to loopback address `{}` are not allowed",
+                request.uri().host().unwrap_or_default()
+            ),
+        ));
+    }
     // The timeout is the request's own, so one agent serves every setting.
-    let agent = agents.for_uri(request.uri());
+    let agent = agents.for_uri(request.uri(), cfg.allow_loopback);
     let request = agent
         .configure_request(request)
-        .timeout_global(timeout)
+        .timeout_global(cfg.timeout)
+        .max_redirects(cfg.max_redirects)
         .build();
     let mut response = agent.run(request).map_err(|e| fail(classify(&e), &e))?;
     let status = i64::from(response.status().as_u16());
     let out_headers = header_map(&response);
+    let hard_limit = cfg.max_bytes.saturating_add(1);
     let take_limit = match body_cap {
-        Some(c) if (c as u64) <= MAX_BODY => c as u64,
-        _ => MAX_BODY + 1,
+        Some(c) if (c as u64) <= cfg.max_bytes => c as u64,
+        _ => hard_limit,
     };
     let mut bytes = Vec::new();
     response
@@ -615,17 +717,44 @@ fn perform_with(
         .take(take_limit)
         .read_to_end(&mut bytes)
         .map_err(|e| fail(classify_io(&e), &e))?;
-    if bytes.len() as u64 > MAX_BODY {
-        return Err(fail(
-            Kind::TooLarge,
-            &format!("the response body is over {} MiB", MAX_BODY >> 20),
-        ));
+    if bytes.len() as u64 > cfg.max_bytes {
+        let msg = if cfg.max_bytes == MAX_BODY {
+            format!("the response body is over {} MiB", MAX_BODY >> 20)
+        } else {
+            format!("the response body is over {} bytes", cfg.max_bytes)
+        };
+        return Err(fail(Kind::TooLarge, &msg));
     }
     Ok(Raw {
         status,
         headers: out_headers,
         body: bytes,
     })
+}
+
+fn run_with_agents(
+    cx: &mut Ctx,
+    agents: Agents,
+    cfg: RequestCfg,
+    method: &str,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    body: Option<Vec<u8>>,
+) -> Result<Raw, TypedError> {
+    let probe_cap = usize::try_from(cfg.max_bytes)
+        .unwrap_or(usize::MAX)
+        .min(MAX_BODY as usize)
+        .saturating_mul(2);
+    let mem_cap = reserve_headroom(cx, probe_cap).map(|h| (h / 2).saturating_add(1));
+    let (method, url, headers) = (method.to_string(), url.to_string(), headers.clone());
+    // On a background thread: inside a coroutine only this coroutine waits.
+    let raw = cx.run_async(move || {
+        perform_with(&agents, cfg, mem_cap, &method, &url, &headers, body)
+    })?;
+    // The body was read on another thread, outside the `Vm`'s account; it is about to be copied
+    // into a Colibri value.
+    cx.reserve_memory(raw.body.len().saturating_mul(2));
+    Ok(raw)
 }
 
 fn run(
@@ -635,8 +764,6 @@ fn run(
     headers: &BTreeMap<String, String>,
     body: Option<Vec<u8>>,
 ) -> Result<Raw, TypedError> {
-    let mem_cap = reserve_headroom(cx, (MAX_BODY as usize).saturating_mul(2))
-        .map(|h| (h / 2).saturating_add(1));
     let proxy_env = cx
         .state_mut::<State>()
         .map_or_else(ProxyEnv::empty, |s| ProxyEnv::from_state(s));
@@ -654,15 +781,15 @@ fn run(
         }
         None => (Some(DEFAULT_TIMEOUT), Agents::new(proxy_env.to_proxy())),
     };
-    let (method, url, headers) = (method.to_string(), url.to_string(), headers.clone());
-    // On a background thread: inside a coroutine only this coroutine waits.
-    let raw = cx.run_async(move || {
-        perform_with(&agents, timeout, mem_cap, &method, &url, &headers, body)
-    })?;
-    // The body was read on another thread, outside the `Vm`'s account; it is about to be copied
-    // into a Colibri value.
-    cx.reserve_memory(raw.body.len().saturating_mul(2));
-    Ok(raw)
+    run_with_agents(
+        cx,
+        agents,
+        RequestCfg::with_timeout(timeout),
+        method,
+        url,
+        headers,
+        body,
+    )
 }
 
 /// The answer to `http.get_stream` and `http.request_stream`: the head, and the body to read.
@@ -879,19 +1006,15 @@ impl HostType for Body {
 
 /// Sends the request on a background thread and returns when the head is in; the body is then
 /// read by a thread of its own.
-fn run_stream(
+fn run_stream_with_cfg(
     cx: &mut Ctx,
+    proxy_env: ProxyEnv,
+    cfg: RequestCfg,
     method: &str,
     url: &str,
     headers: &BTreeMap<String, String>,
     body: Option<Vec<u8>>,
 ) -> Result<StreamResponse, TypedError> {
-    let proxy_env = cx
-        .state_mut::<State>()
-        .map_or_else(ProxyEnv::empty, |s| ProxyEnv::from_state(s));
-    let timeout = cx
-        .state_mut::<HttpState>()
-        .map_or(Some(DEFAULT_TIMEOUT), |s| s.timeout);
     let safe_url = redact_url(url);
     let request = format!("{method} {safe_url}");
     let request_err = request.clone();
@@ -900,7 +1023,7 @@ fn run_stream(
     // while the server is silent.
     let opened = cx.run_async(move || {
         let own = Agents::new(proxy_env.to_proxy());
-        open_with(&own, timeout, &m, &u, &h, body)
+        open_with(&own, cfg, &m, &u, &h, body)
     })?;
     let feed = Feed::new(Some(STREAM_BUFFER));
     let reader = Arc::clone(&feed);
@@ -923,6 +1046,344 @@ fn run_stream(
             agent: Mutex::new(Some(opened.agent)),
         },
     })
+}
+
+fn run_stream(
+    cx: &mut Ctx,
+    method: &str,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    body: Option<Vec<u8>>,
+) -> Result<StreamResponse, TypedError> {
+    let proxy_env = cx
+        .state_mut::<State>()
+        .map_or_else(ProxyEnv::empty, |s| ProxyEnv::from_state(s));
+    let timeout = cx
+        .state_mut::<HttpState>()
+        .map_or(Some(DEFAULT_TIMEOUT), |s| s.timeout);
+    run_stream_with_cfg(
+        cx,
+        proxy_env,
+        RequestCfg::with_timeout(timeout),
+        method,
+        url,
+        headers,
+        body,
+    )
+}
+
+fn check_timeout(cx: &mut Ctx, site: &str, seconds: f64) -> Option<Duration> {
+    if !seconds.is_finite() || seconds < 0.0 {
+        cx.raise(format!(
+            "{site}: {seconds} is not a number of seconds (it must be finite and not negative; 0 means no timeout)"
+        ));
+    }
+    (seconds > 0.0).then(|| Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX))
+}
+
+fn resolve_url(base: Option<&str>, path_or_url: &str) -> String {
+    if path_or_url
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || path_or_url
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        return path_or_url.to_string();
+    }
+    match base {
+        Some(base) => {
+            if path_or_url.is_empty() {
+                base.to_string()
+            } else if path_or_url.starts_with(['?', '#']) {
+                format!("{base}{path_or_url}")
+            } else {
+                format!(
+                    "{}/{}",
+                    base.trim_end_matches('/'),
+                    path_or_url.trim_start_matches('/')
+                )
+            }
+        }
+        None => path_or_url.to_string(),
+    }
+}
+
+fn merge_headers(
+    defaults: &BTreeMap<String, String>,
+    overrides: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut merged = BTreeMap::new();
+    for (k, v) in defaults {
+        if !overrides.keys().any(|ok| ok.eq_ignore_ascii_case(k)) {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in overrides {
+        merged.insert(k.clone(), v.clone());
+    }
+    merged
+}
+
+struct ClientConfig {
+    base_url: Option<String>,
+    headers: BTreeMap<String, String>,
+    timeout: Option<Duration>,
+    max_redirects: u32,
+    max_bytes: u64,
+    allow_loopback: bool,
+    agents: Option<(ProxyEnv, Agents)>,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        ClientConfig {
+            base_url: None,
+            headers: BTreeMap::new(),
+            timeout: Some(DEFAULT_TIMEOUT),
+            max_redirects: 10,
+            max_bytes: MAX_BODY,
+            allow_loopback: true,
+            agents: None,
+        }
+    }
+}
+
+/// A reusable HTTP client with its own connection pool, base URL, default headers and limits.
+pub(crate) struct Client {
+    inner: Mutex<ClientConfig>,
+}
+
+impl Client {
+    fn new() -> Self {
+        Client {
+            inner: Mutex::new(ClientConfig::default()),
+        }
+    }
+
+    fn snapshot_for_request(
+        &self,
+        cx: &mut Ctx,
+        path_or_url: &str,
+        extra_headers: &BTreeMap<String, String>,
+        override_timeout: Option<f64>,
+        with_agents: bool,
+    ) -> (
+        ProxyEnv,
+        Option<Agents>,
+        RequestCfg,
+        String,
+        BTreeMap<String, String>,
+    ) {
+        let override_timeout =
+            override_timeout.map(|s| check_timeout(cx, "http.Options.timeout", s));
+        let proxy_env = cx
+            .state_mut::<State>()
+            .map_or_else(ProxyEnv::empty, |s| ProxyEnv::from_state(s));
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let agents = if with_agents {
+            let built = match &inner.agents {
+                Some((cached_env, agents)) if *cached_env == proxy_env => agents.clone(),
+                _ => {
+                    let built = Agents::new(proxy_env.to_proxy());
+                    inner.agents = Some((proxy_env.clone(), built.clone()));
+                    built
+                }
+            };
+            Some(built)
+        } else {
+            None
+        };
+        let url = resolve_url(inner.base_url.as_deref(), path_or_url);
+        let headers = merge_headers(&inner.headers, extra_headers);
+        let cfg = RequestCfg {
+            timeout: override_timeout.unwrap_or(inner.timeout),
+            max_redirects: inner.max_redirects,
+            max_bytes: inner.max_bytes,
+            allow_loopback: inner.allow_loopback,
+        };
+        drop(inner);
+        (proxy_env, agents, cfg, url, headers)
+    }
+
+    fn run_request(
+        &self,
+        cx: &mut Ctx,
+        method: &str,
+        path_or_url: &str,
+        opts: &Options,
+    ) -> Result<Raw, TypedError> {
+        let (_, agents, cfg, url, headers) =
+            self.snapshot_for_request(cx, path_or_url, &opts.headers, opts.timeout, true);
+        let body = (!opts.body.is_empty()).then(|| opts.body.as_bytes().to_vec());
+        run_with_agents(
+            cx,
+            agents.expect("requested agents"),
+            cfg,
+            method,
+            &url,
+            &headers,
+            body,
+        )
+    }
+
+    fn run_post(&self, cx: &mut Ctx, path_or_url: &str, body: String) -> Result<Raw, TypedError> {
+        let mut extra = BTreeMap::new();
+        {
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if !inner
+                .headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("content-type"))
+            {
+                extra = content_type("text/plain; charset=utf-8");
+            }
+        }
+        let (_, agents, cfg, url, headers) =
+            self.snapshot_for_request(cx, path_or_url, &extra, None, true);
+        run_with_agents(
+            cx,
+            agents.expect("requested agents"),
+            cfg,
+            "POST",
+            &url,
+            &headers,
+            Some(body.into_bytes()),
+        )
+    }
+
+    fn run_stream_request(
+        &self,
+        cx: &mut Ctx,
+        method: &str,
+        path_or_url: &str,
+        opts: &Options,
+    ) -> Result<StreamResponse, TypedError> {
+        let (proxy_env, _, cfg, url, headers) =
+            self.snapshot_for_request(cx, path_or_url, &opts.headers, opts.timeout, false);
+        let body = (!opts.body.is_empty()).then(|| opts.body.as_bytes().to_vec());
+        run_stream_with_cfg(cx, proxy_env, cfg, method, &url, &headers, body)
+    }
+}
+
+impl HostType for Client {
+    const NAME: &'static str = "Client";
+
+    fn describe(d: &mut TypeBuilder<Self>) {
+        d.show(|c| {
+            let inner = c.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            match &inner.base_url {
+                Some(base) => format!("<Client {base}>"),
+                None => "<Client>".to_string(),
+            }
+        });
+        d.method("set_base_url", ["url"], |this: &Client, url: String| {
+            let mut inner = this.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.base_url = (!url.is_empty()).then_some(url);
+        })
+        .no_await();
+        d.method(
+            "set_header",
+            ["name", "value"],
+            |this: &Client, name: String, value: String| {
+                let mut inner = this.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                inner.headers.retain(|k, _| !k.eq_ignore_ascii_case(&name));
+                inner.headers.insert(name, value);
+            },
+        )
+        .no_await();
+        d.method(
+            "remove_header",
+            ["name"],
+            |this: &Client, name: String| {
+                let mut inner = this.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                inner.headers.retain(|k, _| !k.eq_ignore_ascii_case(&name));
+            },
+        )
+        .no_await();
+        d.method(
+            "set_timeout",
+            ["seconds"],
+            |cx: &mut Ctx, this: &Client, seconds: f64| {
+                let timeout = check_timeout(cx, "http.Client.set_timeout", seconds);
+                let mut inner = this.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                inner.timeout = timeout;
+            },
+        )
+        .no_await();
+        d.method(
+            "set_max_redirects",
+            ["n"],
+            |cx: &mut Ctx, this: &Client, n: i64| {
+                let Ok(n) = u32::try_from(n) else {
+                    cx.raise(format!(
+                        "http.Client.set_max_redirects: {n} is not a redirect limit (use 0 or more)"
+                    ));
+                };
+                let mut inner = this.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                inner.max_redirects = n;
+            },
+        )
+        .no_await();
+        d.method(
+            "set_max_bytes",
+            ["n"],
+            |cx: &mut Ctx, this: &Client, n: i64| {
+                let Ok(n) = u64::try_from(n) else {
+                    cx.raise(format!(
+                        "http.Client.set_max_bytes: {n} is not a byte limit (use 0 or more)"
+                    ));
+                };
+                let mut inner = this.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                inner.max_bytes = n;
+            },
+        )
+        .no_await();
+        d.method("set_allow_loopback", ["on"], |this: &Client, on: bool| {
+            let mut inner = this.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.allow_loopback = on;
+        })
+        .no_await();
+        d.method(
+            "get",
+            ["path_or_url"],
+            |cx: &mut Ctx, this: &Client, path_or_url: String| {
+                this.run_request(cx, "GET", &path_or_url, &Options::default())
+                    .map(Response::from)
+            },
+        );
+        d.method(
+            "post",
+            ["path_or_url", "body"],
+            |cx: &mut Ctx, this: &Client, path_or_url: String, body: String| {
+                this.run_post(cx, &path_or_url, body).map(Response::from)
+            },
+        );
+        d.method(
+            "request",
+            ["method", "path_or_url", "opts"],
+            |cx: &mut Ctx, this: &Client, method: String, path_or_url: String, opts: Options| {
+                let method = check_method(&method)?;
+                this.run_request(cx, &method, &path_or_url, &opts)
+                    .map(Response::from)
+            },
+        );
+        d.method(
+            "get_stream",
+            ["path_or_url"],
+            |cx: &mut Ctx, this: &Client, path_or_url: String| {
+                this.run_stream_request(cx, "GET", &path_or_url, &Options::default())
+            },
+        );
+        d.method(
+            "request_stream",
+            ["method", "path_or_url", "opts"],
+            |cx: &mut Ctx, this: &Client, method: String, path_or_url: String, opts: Options| {
+                let method = check_method(&method)?;
+                this.run_stream_request(cx, &method, &path_or_url, &opts)
+            },
+        );
+    }
 }
 
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
@@ -1051,17 +1512,21 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             }
         }),
     )?;
+    // A reusable client with its own connection pool, base URL, headers and limits.
+    m.register_type::<Client>()?;
+    needs(
+        Cap::Net,
+        m.register_fn_named("client", [], Client::new),
+    )?;
+    needs(
+        Cap::Net,
+        m.register_fn_named("options", [], Options::default),
+    )?;
     // Gated like the rest of the module, so `import http` never needs a second look.
     needs(
         Cap::Net,
         m.register_fn_named("set_timeout", ["seconds"], |cx: &mut Ctx, seconds: f64| {
-            if !seconds.is_finite() || seconds < 0.0 {
-                cx.raise(format!(
-                    "http.set_timeout: {seconds} is not a number of seconds (it must be finite and not negative; 0 means no timeout)"
-                ));
-            }
-            let timeout = (seconds > 0.0)
-                .then(|| Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX));
+            let timeout = check_timeout(cx, "http.set_timeout", seconds);
             if let Some(state) = cx.state_mut::<HttpState>() {
                 state.timeout = timeout;
             }
@@ -1166,7 +1631,7 @@ mod tests {
     fn get_through(agents: &Agents, url: &str) -> Result<Raw, TypedError> {
         perform_with(
             agents,
-            Some(Duration::from_secs(20)),
+            RequestCfg::with_timeout(Some(Duration::from_secs(20))),
             None,
             "GET",
             url,
@@ -1361,5 +1826,46 @@ mod tests {
         assert!(!msg.contains("alice"), "{msg}");
         assert!(!msg.contains("hunter2"), "{msg}");
         assert!(msg.contains("http://127.0.0.1:1/secret"), "{msg}");
+    }
+
+    #[test]
+    fn client_resolves_base_url_and_merges_headers() {
+        assert_eq!(
+            resolve_url(Some("https://api.example.com/v1/"), "/items"),
+            "https://api.example.com/v1/items"
+        );
+        assert_eq!(
+            resolve_url(Some("https://api.example.com/v1"), "items"),
+            "https://api.example.com/v1/items"
+        );
+        assert_eq!(
+            resolve_url(Some("https://api.example.com/items"), "?page=2"),
+            "https://api.example.com/items?page=2"
+        );
+        assert_eq!(
+            resolve_url(Some("https://api.example.com/v1"), "http://other.test/a"),
+            "http://other.test/a"
+        );
+        assert_eq!(
+            resolve_url(None, "https://example.com/x"),
+            "https://example.com/x"
+        );
+
+        let defaults = BTreeMap::from([
+            ("Authorization".to_string(), "Bearer old".to_string()),
+            ("X-Default".to_string(), "1".to_string()),
+        ]);
+        let overrides = BTreeMap::from([
+            ("authorization".to_string(), "Bearer new".to_string()),
+            ("X-Req".to_string(), "2".to_string()),
+        ]);
+        let merged = merge_headers(&defaults, &overrides);
+        assert_eq!(merged.get("X-Default").map(String::as_str), Some("1"));
+        assert_eq!(
+            merged.get("authorization").map(String::as_str),
+            Some("Bearer new")
+        );
+        assert!(!merged.contains_key("Authorization"));
+        assert_eq!(merged.get("X-Req").map(String::as_str), Some("2"));
     }
 }

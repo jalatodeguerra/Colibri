@@ -464,6 +464,7 @@ impl Vm {
                 self.registry.rollback(cp);
                 return Err(fail(message));
             }
+            let defaults = vec![None; sig.params.len()];
             self.host_fns.push(HostFnEntry {
                 module: module.to_string(),
                 name: name.to_string(),
@@ -475,6 +476,8 @@ impl Vm {
                 typed: false,
                 deprecated: None,
                 no_await: false,
+                doc: None,
+                defaults,
             });
             cp
         };
@@ -496,6 +499,47 @@ impl Vm {
     /// along; one that a registered signature mentions is registered automatically.
     pub fn register_type<T: crate::IntoColibri>(&mut self) -> Result<(), Error> {
         self.register_type_in::<T>(DEFAULT_MODULE)
+    }
+
+    /// Registers the exported methods and static functions of a `#[colibri::export(value)]`
+    /// struct or enum (`#[colibri::export] impl ValueType { .. }`) into the default `host`
+    /// module, along with the type itself.
+    pub fn register_value_methods<
+        T: crate::class::ExportedMethods + crate::FromColibri + crate::IntoColibri,
+    >(
+        &mut self,
+    ) -> Result<(), Error> {
+        self.register_value_methods_in::<T>(DEFAULT_MODULE)
+    }
+
+    /// Registers methods and static functions for a `#[colibri::export(value)]` struct or enum
+    /// into the default `host` module using a [`crate::ValueBuilder`].
+    pub fn register_value_methods_with<T: crate::FromColibri + crate::IntoColibri + 'static>(
+        &mut self,
+        describe: impl FnOnce(&mut crate::class::ValueBuilder<'_, T>),
+    ) -> Result<(), Error> {
+        self.register_value_methods_with_in::<T>(DEFAULT_MODULE, describe)
+    }
+
+    fn register_value_methods_in<
+        T: crate::class::ExportedMethods + crate::FromColibri + crate::IntoColibri,
+    >(
+        &mut self,
+        module: &str,
+    ) -> Result<(), Error> {
+        self.describe_in(module, std::any::type_name::<T>(), |reg| {
+            reg.define_exported_value_methods::<T>();
+        })
+    }
+
+    fn register_value_methods_with_in<T: crate::FromColibri + crate::IntoColibri + 'static>(
+        &mut self,
+        module: &str,
+        describe: impl FnOnce(&mut crate::class::ValueBuilder<'_, T>),
+    ) -> Result<(), Error> {
+        self.describe_in(module, std::any::type_name::<T>(), |reg| {
+            reg.define_value_methods_with::<T>(describe);
+        })
     }
 
     fn register_type_in<T: crate::IntoColibri>(&mut self, module: &str) -> Result<(), Error> {
@@ -725,6 +769,20 @@ impl Vm {
                 )?;
             }
         }
+        for vm in &reg.value_methods {
+            let Some(idx) = reg.decl_rust.iter().position(|r| *r == Some(vm.any)) else {
+                continue;
+            };
+            let module = reg.owner_of(idx);
+            let type_name = reg.decls[idx].name();
+            for m in &vm.methods {
+                check(
+                    module,
+                    &m.sig,
+                    &format!("the method `{type_name}.{}`", m.name),
+                )?;
+            }
+        }
         for (i, d) in reg.decls.iter().enumerate() {
             if let crate::types::TypeDecl::Struct { name, fields } = d {
                 let module = reg.decl_scope[i].as_deref().unwrap_or(DEFAULT_MODULE);
@@ -782,12 +840,17 @@ impl Vm {
             return Some((entry.raw.clone(), entry.requires, marked(entry)));
         }
         let (class, method) = name.split_once('.')?;
-        let class =
-            self.registry.classes.iter().find(|c| {
-                c.name == class && c.module.as_deref().unwrap_or(DEFAULT_MODULE) == module
-            })?;
-        let method = class.methods.iter().find(|m| m.name == method)?;
-        Some((method.raw.clone(), None, pure || method.no_await))
+        if let Some(found) = self
+            .registry
+            .classes
+            .iter()
+            .find(|c| c.name == class && c.module.as_deref().unwrap_or(DEFAULT_MODULE) == module)
+            .and_then(|c| c.methods.iter().find(|m| m.name == method))
+        {
+            return Some((found.raw.clone(), None, pure || found.no_await));
+        }
+        let found = self.registry.find_value_method(module, class, method)?;
+        Some((found.raw.clone(), None, pure || found.no_await))
     }
 
     pub(crate) fn set_typed(&mut self, index: usize) -> Result<(), Error> {
@@ -852,6 +915,7 @@ impl Vm {
             module: module.to_string(),
             name: name.to_string(),
             value,
+            doc: None,
         });
         let added = self.note_module(module);
         if let Err(message) = self.validate_registration(module) {
@@ -878,6 +942,52 @@ impl Vm {
         if let Some(entry) = self.host_fns.get_mut(index) {
             entry.requires = Some(cap);
         }
+    }
+
+    pub(crate) fn set_doc(&mut self, index: usize, doc: String) {
+        if let Some(entry) = self.host_fns.get_mut(index) {
+            entry.doc = Some(doc);
+        }
+    }
+
+    pub(crate) fn set_default(
+        &mut self,
+        index: usize,
+        param: &str,
+        value: crate::iface::DefaultValue,
+    ) -> Result<(), Error> {
+        let Some(entry) = self.host_fns.get(index) else {
+            return Ok(());
+        };
+        let fn_name = entry.name.clone();
+        let module = entry.module.clone();
+        let fail = |message: String| Error::Registration {
+            name: fn_name.clone(),
+            message,
+        };
+        if self.program.is_some() && !self.bulk {
+            return Err(Error::AlreadyLoaded);
+        }
+        let pos = match &entry.names {
+            Some(names) => names.iter().position(|n| n == param),
+            None => (0..entry.sig.params.len()).find(|&i| {
+                let mut buf = [0u8; 4];
+                crate::iface::param_name(i).encode_utf8(&mut buf) == param
+            }),
+        };
+        let Some(pos) = pos else {
+            return Err(fail(format!("unknown parameter `{param}`")));
+        };
+        value
+            .check_compatible(&entry.sig.params[pos])
+            .map_err(|msg| fail(format!("parameter `{param}`: {msg}")))?;
+        let old = self.host_fns[index].defaults[pos].clone();
+        self.host_fns[index].defaults[pos] = Some(value);
+        if let Err(message) = self.validate_registration(&module) {
+            self.host_fns[index].defaults[pos] = old;
+            return Err(fail(message));
+        }
+        Ok(())
     }
 
     // ---- interface files ----
@@ -1056,6 +1166,39 @@ impl HostModule<'_> {
     pub fn register_type<T: crate::IntoColibri>(&mut self) -> Result<(), Error> {
         self.guard()?;
         self.vm.register_type_in::<T>(&self.name)
+    }
+
+    /// Registers the exported methods and static functions of a `#[colibri::export(value)]`
+    /// struct or enum (`#[colibri::export] impl ValueType { .. }`) into this module, along with
+    /// the type itself.
+    pub fn register_value_methods<
+        T: crate::class::ExportedMethods + crate::FromColibri + crate::IntoColibri,
+    >(
+        &mut self,
+    ) -> Result<(), Error> {
+        self.guard()?;
+        self.vm.register_value_methods_in::<T>(&self.name)
+    }
+
+    /// Like [`HostModule::register_value_methods`], under the name a binding crate uses
+    /// (`m.add_value_methods::<Vec3>()?`).
+    pub fn add_value_methods<
+        T: crate::class::ExportedMethods + crate::FromColibri + crate::IntoColibri,
+    >(
+        &mut self,
+    ) -> Result<(), Error> {
+        self.register_value_methods::<T>()
+    }
+
+    /// Registers methods and static functions for a `#[colibri::export(value)]` struct or enum
+    /// into this module using a [`crate::ValueBuilder`].
+    pub fn register_value_methods_with<T: crate::FromColibri + crate::IntoColibri + 'static>(
+        &mut self,
+        describe: impl FnOnce(&mut crate::class::ValueBuilder<'_, T>),
+    ) -> Result<(), Error> {
+        self.guard()?;
+        self.vm
+            .register_value_methods_with_in::<T>(&self.name, describe)
     }
 
     /// Declares that this module's interface names types of the module `module` (`std.json`

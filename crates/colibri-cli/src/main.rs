@@ -8,6 +8,8 @@ use colibri_lang::cliargs::{BuildFlags, FmtArgs, NewArgs, ReplArgs, RunArgs, Tes
 use colibri_lang::depscmd::{self, DepFlags};
 use colibri_lang::on_big_stack;
 
+mod clean;
+
 // The system allocator is a large share of the time of the allocation-heavy programs (`objs`, `strings`,
 // `map`); mimalloc is faster. Only the binary chooses: a library cannot pick an allocator for its host.
 #[cfg(not(target_family = "wasm"))]
@@ -101,6 +103,9 @@ enum Command {
         args: colibri_lang::cliargs::TestArgs,
         #[command(flatten)]
         extra: TestExtraArgs,
+        /// Output test results and timings as JSON
+        #[arg(long, conflicts_with = "nocapture")]
+        json: bool,
         #[command(flatten)]
         runner: colibri_lang::cliargs::RunnerFlag,
     },
@@ -148,6 +153,14 @@ enum Command {
         check: bool,
         #[command(flatten)]
         deps: DepFlags,
+    },
+    /// Remove cached Colibri build artifacts (`.colibri`) from a project
+    Clean {
+        /// A package folder or file inside one (the current folder by default)
+        path: Option<PathBuf>,
+        /// Show what would be removed and how many bytes would be freed without deleting anything
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Run the language server (LSP) on stdin and stdout
     Lsp,
@@ -348,6 +361,7 @@ fn main() -> ExitCode {
                     list,
                     exact,
                 },
+            json,
             runner,
         } => {
             let file = file.unwrap_or_else(|| PathBuf::from("."));
@@ -372,6 +386,7 @@ fn main() -> ExitCode {
                     fail_fast,
                     list,
                     exact,
+                    json,
                 },
             )
         }
@@ -407,6 +422,7 @@ fn main() -> ExitCode {
             check,
             deps,
         }),
+        Command::Clean { path, dry_run } => clean::run(path.as_deref(), dry_run),
         Command::Lsp => lsp(),
         Command::Debug => colibri_lang::debugcmd::run(),
         Command::Doc { std, check } => colibri_lang::doccmd::run(&std, check),

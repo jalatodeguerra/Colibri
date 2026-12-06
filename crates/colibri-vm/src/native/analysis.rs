@@ -17,7 +17,7 @@
 //! Where a dirty register that is live meets another kind (or memory) at a join, the chunk is
 //! declined: the interpreter runs it. That is conservative, and rare in code a compiler emits.
 
-use crate::bytecode::{Chunk, Op, Site};
+use crate::bytecode::{AnchorKind, Chunk, Op, Site};
 use crate::native::{Kind, MAX_REGS};
 use colibri_core::value::Value;
 
@@ -192,7 +192,32 @@ pub(crate) fn ud(op: &Op) -> Option<Ud> {
         Op::ListGetAt { d, l, i } => Ud::new(&[l, i], &[d]),
         Op::ListSetAt { l, i, v } => Ud::new(&[l, i, v], &[v]),
         Op::ListPush { l, v } => Ud::new(&[l, v], &[]),
-        Op::Drop { r } | Op::DropCheck { r } => Ud::new(&[r], &[r]),
+        Op::SetField { l, s, .. } => {
+            if l != s {
+                Ud::new(&[l, s], &[s])
+            } else {
+                Ud::new(&[l, s], &[])
+            }
+        }
+        Op::FieldAddF { l, b, .. }
+        | Op::FieldSubF { l, b, .. }
+        | Op::FieldMulF { l, b, .. }
+        | Op::FieldDivF { l, b, .. }
+        | Op::FieldAddI { l, b, .. }
+        | Op::FieldSubI { l, b, .. }
+        | Op::FieldMulI { l, b, .. } => Ud::new(&[l, b], &[]),
+        Op::MapGetAt { d, m, k } => Ud::new(&[m, k], &[d]),
+        Op::MapSetAt { m, k, v } => {
+            if v != m && v != k {
+                Ud::new(&[m, k, v], &[v])
+            } else {
+                Ud::new(&[m, k, v], &[])
+            }
+        }
+        Op::HoldIter { r } => Ud::new(&[r], &[]),
+        Op::Unhold => Ud::new(&[], &[]),
+        Op::ForListNext { d, a } => Ud::new(&[a, a.saturating_add(1)], &[d, a.saturating_add(1)]),
+        Op::DropInert { r } | Op::Drop { r } | Op::DropCheck { r } => Ud::new(&[r], &[r]),
         Op::DropN { r, n } => {
             let mut u = Ud::new(&[], &[]);
             // Registers `r..r+n` are all read and written; liveness only has room for two
@@ -295,6 +320,13 @@ fn live_succs(ops: &[Op], pc: usize, op: &Op, out: &mut Vec<usize>) {
         | Op::Trap
         | Op::Unsupported { .. } => {}
         Op::Jmp { off } => out.push((pc as i64 + 1 + i64::from(*off)) as usize),
+        Op::ForListNext { .. } => {
+            out.push(pc + 1);
+            out.push(pc + 2);
+        }
+        Op::PlaceGet { .. } | Op::PlaceSet { .. } => {
+            out.push(pc + 2);
+        }
         _ => {
             out.push(pc + 1);
             if let Some(off) = op.jump_offset() {
@@ -364,6 +396,17 @@ impl<'a> Analysis<'a> {
             changed = false;
             for pc in (0..n).rev() {
                 let mut ud_pc = ud(&self.ops[pc]);
+                if ud_pc.is_none() && self.place_field_idx(pc).is_some() {
+                    ud_pc = match self.ops[pc] {
+                        Op::PlaceGet { d, a, .. } => Some(Ud::new(&[a], &[d])),
+                        Op::PlaceSet { a, v, .. } => Some(if v != a {
+                            Ud::new(&[a, v], &[v])
+                        } else {
+                            Ud::new(&[a, v], &[])
+                        }),
+                        _ => None,
+                    };
+                }
                 if let (Some(u), Op::Call { base, site, .. }) = (ud_pc.as_mut(), self.ops[pc])
                     && let Some(Site::Call(f)) = self.chunk.sites.get(usize::from(site))
                     && let Some(&n) = arities.get(f.0 as usize)
@@ -450,6 +493,22 @@ impl<'a> Analysis<'a> {
                 None
             }
         })
+    }
+
+    pub(crate) fn place_field_idx(&self, pc: usize) -> Option<u16> {
+        let Op::Site { site } = self.ops.get(pc + 1).copied()? else {
+            return None;
+        };
+        let Site::Place(p) = self.chunk.sites.get(usize::from(site))? else {
+            return None;
+        };
+        if let AnchorKind::Field(idx) = p.anchor
+            && p.path.is_empty()
+        {
+            Some(idx)
+        } else {
+            None
+        }
     }
 
     /// Best-effort static prediction of the `Kind` produced into `d` by an untyped load/get op.
@@ -631,22 +690,26 @@ impl<'a> Analysis<'a> {
                 done!()
             }
             Op::LoadK { d, k } if ok(d) => {
-                let kind = match self.chunk.consts.get(k as usize) {
-                    Some(Value::Int(_)) => Kind::Int,
-                    Some(Value::Float(_)) => Kind::Float,
-                    Some(Value::Bool(_)) => Kind::Bool,
-                    Some(Value::Unit) => Kind::Unit,
+                match self.chunk.consts.get(k as usize) {
+                    Some(Value::Int(_)) => st.def(d, Kind::Int),
+                    Some(Value::Float(_)) => st.def(d, Kind::Float),
+                    Some(Value::Bool(_)) => st.def(d, Kind::Bool),
+                    Some(Value::Unit) => st.def(d, Kind::Unit),
+                    Some(Value::Str(_)) => st.set(d, Slot::MEM),
                     _ => return exit(Why::Unsupported),
-                };
-                st.def(d, kind);
+                }
                 done!()
             }
             Op::Copy { d, s } | Op::Move { d, s } if ok(d) && ok(s) => {
-                let Some(kind) = st.get(s).kind() else {
-                    return exit(Why::Unsupported);
-                };
-                if d != s {
-                    st.def(d, kind);
+                if let Some(kind) = st.get(s).kind() {
+                    if d != s {
+                        st.def(d, kind);
+                        if matches!(op, Op::Move { .. }) {
+                            st.def(s, Kind::Unit);
+                        }
+                    }
+                } else if d != s {
+                    st.set(d, Slot::MEM);
                     if matches!(op, Op::Move { .. }) {
                         st.def(s, Kind::Unit);
                     }
@@ -655,23 +718,32 @@ impl<'a> Analysis<'a> {
             }
             Op::StoreLocal { l, s } if ok(l) && ok(s) => {
                 let kind = match st.get(s).kind() {
-                    Some(k) => k,
+                    Some(k) => Some(k),
                     None => {
-                        let Some(k) = st
+                        if let Some(k) = st
                             .get(l)
                             .kind()
                             .filter(|k| *k != Kind::Unit)
                             .or_else(|| self.local_kind(l))
-                        else {
-                            return exit(Why::Unsupported);
-                        };
-                        rd!(s, k);
-                        k
+                        {
+                            rd!(s, k);
+                            Some(k)
+                        } else {
+                            None
+                        }
                     }
                 };
                 if l != s {
-                    st.def(l, kind);
-                    st.def(s, Kind::Unit);
+                    match kind {
+                        Some(k) => {
+                            st.def(l, k);
+                            st.def(s, Kind::Unit);
+                        }
+                        None => {
+                            st.set(l, Slot::MEM);
+                            st.def(s, Kind::Unit);
+                        }
+                    }
                 }
                 done!()
             }
@@ -732,7 +804,102 @@ impl<'a> Analysis<'a> {
                 }
                 done!()
             }
-            Op::Drop { r } | Op::DropCheck { r } if ok(r) => {
+            Op::SetField { l, s, .. }
+                if ok(l) && ok(s) && l != s && st.get(l).kind().is_none() =>
+            {
+                if st.get(s).kind().is_some() {
+                    st.def(s, Kind::Unit);
+                } else {
+                    st.set(s, Slot::MEM);
+                }
+                done!()
+            }
+            Op::FieldAddI { l, b, .. }
+            | Op::FieldSubI { l, b, .. }
+            | Op::FieldMulI { l, b, .. }
+                if ok(l) && ok(b) && l != b && st.get(l).kind().is_none() =>
+            {
+                rd!(b, Kind::Int);
+                done!()
+            }
+            Op::FieldAddF { l, b, .. }
+            | Op::FieldSubF { l, b, .. }
+            | Op::FieldMulF { l, b, .. }
+            | Op::FieldDivF { l, b, .. }
+                if ok(l) && ok(b) && l != b && st.get(l).kind().is_none() =>
+            {
+                rd!(b, Kind::Float);
+                done!()
+            }
+            Op::PlaceGet { d, a, .. }
+                if ok(d)
+                    && ok(a)
+                    && d != a
+                    && st.get(a).kind().is_none()
+                    && pc + 2 < self.ops.len()
+                    && self.place_field_idx(pc).is_some() =>
+            {
+                match self.infer_dst_kind(pc + 1, d) {
+                    Some(k) => st.def(d, k),
+                    None => st.set(d, Slot::MEM),
+                }
+                Step {
+                    exit: None,
+                    loads,
+                    edges: vec![(pc + 2, st)],
+                }
+            }
+            Op::PlaceSet { a, v, .. }
+                if ok(a)
+                    && ok(v)
+                    && v != a
+                    && st.get(a).kind().is_none()
+                    && pc + 2 < self.ops.len()
+                    && self.place_field_idx(pc).is_some() =>
+            {
+                if st.get(v).kind().is_some() {
+                    st.def(v, Kind::Unit);
+                } else {
+                    st.set(v, Slot::MEM);
+                }
+                Step {
+                    exit: None,
+                    loads,
+                    edges: vec![(pc + 2, st)],
+                }
+            }
+            Op::MapGetAt { d, m, k }
+                if ok(d)
+                    && ok(m)
+                    && ok(k)
+                    && d != m
+                    && (d != k || st.get(k).kind().is_some())
+                    && st.get(m).kind().is_none() =>
+            {
+                match self.infer_dst_kind(pc, d) {
+                    Some(kd) => st.def(d, kd),
+                    None => st.set(d, Slot::MEM),
+                }
+                done!()
+            }
+            Op::MapSetAt { m, k, v }
+                if ok(m)
+                    && ok(k)
+                    && ok(v)
+                    && v != m
+                    && (v != k || st.get(v).kind().is_some())
+                    && st.get(m).kind().is_none() =>
+            {
+                if st.get(v).kind().is_some() {
+                    st.def(v, Kind::Unit);
+                } else {
+                    st.set(v, Slot::MEM);
+                }
+                done!()
+            }
+            Op::HoldIter { r } if ok(r) && st.get(r).kind().is_none() => done!(),
+            Op::Unhold => done!(),
+            Op::DropInert { r } | Op::Drop { r } | Op::DropCheck { r } if ok(r) => {
                 if st.get(r).kind().is_some() {
                     st.def(r, Kind::Unit);
                 }
@@ -874,6 +1041,29 @@ impl<'a> Analysis<'a> {
                     exit: None,
                     loads,
                     edges: vec![(pc + 1, out), (t, back)],
+                }
+            }
+            Op::ForListNext { d, a }
+                if ok(d)
+                    && ok(a)
+                    && a.checked_add(1).is_some_and(ok)
+                    && d != a
+                    && d != a + 1
+                    && pc + 2 < self.ops.len()
+                    && st.get(a).kind().is_none() =>
+            {
+                rd!(a + 1, Kind::Int);
+                let out = st.clone();
+                let mut body = st;
+                body.def(a + 1, Kind::Int);
+                match self.infer_dst_kind(pc + 1, d) {
+                    Some(k) => body.def(d, k),
+                    None => body.set(d, Slot::MEM),
+                }
+                Step {
+                    exit: None,
+                    loads,
+                    edges: vec![(pc + 1, out), (pc + 2, body)],
                 }
             }
             Op::Call { d, base, site } => {

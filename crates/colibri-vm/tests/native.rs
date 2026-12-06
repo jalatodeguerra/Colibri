@@ -542,12 +542,12 @@ fn deopt_limit_exhaustion_disables_entry_cleanly() {
         let a = i + 1
         let b = a * 2
         sum += b
-        m[i % 16] = i
+        if m.contains_key(i % 16) { sum += 1 }
     }
     return sum + m.len()
 }
 fn main() {
-    print(work(150, {:}))
+    print(work(150, {0: 1, 3: 2}))
 }
 ";
     let (o, stats) = compare(src_always, None, 10_000);
@@ -560,7 +560,7 @@ fn main() {
         assert_eq!(stats.entries, 66, "{stats:?}");
     }
 
-    let src_auto = src_always.replace("work(150, {:})", "work(1200, {:})");
+    let src_auto = src_always.replace("work(150,", "work(1200,");
     let (o, auto_stats) = compare_auto(&src_auto, None, 10_000);
     assert_eq!(o.panic, None);
     assert!(auto_stats.compiled > 0, "{auto_stats:?}");
@@ -1168,4 +1168,405 @@ fn main() {
     assert!(o.panic.is_none(), "{:?}", o.panic);
     assert_eq!(stats.panicked, 0, "the compiler panicked: {stats:?}");
     assert!(stats.entries > 0, "{stats:?}");
+}
+
+#[test]
+fn struct_and_class_field_writes_and_arith_run_natively() {
+    let src_small = "struct Pt { x: int, f: float, ok: bool, label: str }
+class Counter { val: int, f: float, tag: str }
+fn run_fields(n: int, mut p: Pt, c: Counter) -> int {
+    let q = p
+    for i in 0..n {
+        p.x += 3
+        p.x -= 1
+        p.x *= 2
+        if p.x > 1000 { p.x = i % 7 }
+        p.f += 1.5
+        p.f -= 0.5
+        p.f *= 2.0
+        p.f /= 2.0
+        if i % 2 == 0 {
+            p.ok = true
+            p.label = \"even\"
+        } else {
+            p.ok = false
+            p.label = \"odd\"
+        }
+        c.val += 2
+        c.val = c.val + 1
+        c.f += 0.25
+        c.tag = \"cur\"
+    }
+    let mut bonus = 0
+    if p.ok { bonus += 1 }
+    if q.ok { bonus += 10 }
+    if p.f > q.f { bonus += 100 }
+    if c.f > 1.0 { bonus += 1000 }
+    return p.x + p.label.len() + q.x + q.label.len() + c.val + c.tag.len() + bonus
+}
+fn main() {
+    let _g: Map[int, int] = {:}
+    let p = Pt { x: 1, f: 2.0, ok: true, label: \"init\" }
+    let c = Counter { val: 5, f: 1.0, tag: \"a\" }
+    print(run_fields(20, p, c))
+}
+";
+    let compiled = compile_source(src_small).expect("compiles");
+    let dis = compiled
+        .into_iter()
+        .find(|(name, _)| name == "run_fields")
+        .expect("run_fields")
+        .1;
+    for expected in [
+        "SetField ",
+        "FieldAddI ",
+        "FieldSubI ",
+        "FieldMulI ",
+        "FieldAddF ",
+        "FieldSubF ",
+        "FieldMulF ",
+        "FieldDivF ",
+        "PlaceGet ",
+        "PlaceSet ",
+    ] {
+        assert!(dis.contains(expected), "expected {expected} in:\n{dis}");
+    }
+
+    let (o, stats) = compare(src_small, None, 10_000);
+    assert_eq!(o.panic, None);
+    ran_natively(stats, "run_fields Always");
+    if !stressed() {
+        assert_eq!(stats.exits, 0, "{stats:?}\n{dis}");
+    }
+    for budget in (0..=o.steps + 2).step_by(17).chain([o.steps - 1, o.steps]) {
+        compare(src_small, Some(budget), 10_000);
+    }
+
+    let src_auto = src_small.replace("run_fields(20,", "run_fields(1200,");
+    let (o, auto_stats) = compare_auto(&src_auto, None, 10_000);
+    assert_eq!(o.panic, None);
+    ran_natively(auto_stats, "run_fields Auto");
+
+    // Integer overflow on FieldAddI / FieldSubI / FieldMulI traps identically to the interpreter
+    // (both unshared and shared/COW structs).
+    let max_i = "9223372036854775807";
+    let min_i = "(-9223372036854775807 - 1)";
+    for (init, op_expr) in [
+        (max_i, "p.x += 1"),
+        (max_i, "p.x += delta"),
+        (min_i, "p.x -= 1"),
+        (max_i, "p.x *= 2"),
+    ] {
+        let ov_src = format!(
+            "struct BoxI {{ x: int }}
+fn step(mut p: BoxI, delta: int) -> int {{
+    let _alias = p
+    for i in 0..3 {{
+        {op_expr}
+    }}
+    return p.x + _alias.x
+}}
+fn main() {{
+    print(step(BoxI {{ x: {init} }}, 1))
+}}
+"
+        );
+        let (o, stats) = compare(&ov_src, None, 10_000);
+        assert!(stats.compiled > 0 && stats.entries > 0, "{op_expr}: {stats:?}");
+        assert!(o.panic.is_some(), "expected overflow panic for {op_expr}");
+    }
+
+    // Overwriting a struct or class field holding a Drop-hook object releases it and folds hook
+    // panics at statement end identically to the interpreter.
+    let drop_src = "class Item { id: int }
+impl Drop for Item {
+    fn drop(self) {
+        if self.id == 2 { panic(\"field_drop_boom\") }
+        print(\"drop {self.id}\")
+    }
+}
+struct SBox { it: Item }
+class CBox { it: Item }
+fn work(mut s: SBox, c: CBox) -> int {
+    s.it = Item { id: 10 }
+    c.it = Item { id: 20 }
+    return s.it.id + c.it.id
+}
+fn main() {
+    print(work(SBox { it: Item { id: 1 } }, CBox { it: Item { id: 3 } }))
+}
+";
+    let (o, _) = compare(drop_src, None, 10_000);
+    assert_eq!(o.panic, None);
+
+    let drop_panic_src = drop_src.replace("id: 1 }", "id: 2 }");
+    let (o, _) = compare(&drop_panic_src, None, 10_000);
+    assert_eq!(o.panic.as_deref(), Some("field_drop_boom"));
+}
+
+#[test]
+fn map_get_and_set_run_natively_and_match_interpreter() {
+    let src_small = "fn bench_maps(
+    n: int,
+    mi: Map[int, int],
+    msi: Map[str, int],
+    mis: Map[int, str],
+    mss: Map[str, str],
+) -> int {
+    let mut total = 0
+    for i in 0..n {
+        let k = i % 8
+        mi[k] = i * 2
+        mi[k] = mi[k] + 1
+        total += mi[k]
+
+        msi[\"k\"] = i
+        msi[\"k\"] = msi[\"k\"] + 3
+        total += msi[\"k\"]
+
+        mis[k] = \"val\"
+        mis[k] = \"updated\"
+        total += mis[k].len()
+
+        let sk = \"key\"
+        mss[sk] = \"alpha\"
+        mss[sk] = \"beta\"
+        total += mss[sk].len()
+    }
+    return total
+}
+fn main() {
+    print(bench_maps(40, {:}, {:}, {:}, {:}))
+}
+";
+    let compiled = compile_source(src_small).expect("compiles");
+    let dis = compiled
+        .into_iter()
+        .find(|(name, _)| name == "bench_maps")
+        .expect("bench_maps")
+        .1;
+    assert!(dis.contains("MapSetAt "), "expected MapSetAt:\n{dis}");
+    assert!(dis.contains("MapGetAt "), "expected MapGetAt:\n{dis}");
+
+    let (o, stats) = compare(src_small, None, 10_000);
+    assert_eq!(o.panic, None);
+    ran_natively(stats, "bench_maps Always");
+    if !stressed() {
+        assert_eq!(stats.exits, 0, "{stats:?}\n{dis}");
+    }
+    for budget in (0..=o.steps + 2).step_by(23).chain([o.steps - 1, o.steps]) {
+        compare(src_small, Some(budget), 10_000);
+    }
+
+    let src_auto = src_small.replace("bench_maps(40,", "bench_maps(1200,");
+    let (o, auto_stats) = compare_auto(&src_auto, None, 10_000);
+    assert_eq!(o.panic, None);
+    ran_natively(auto_stats, "bench_maps Auto");
+
+    // Missing key and iteration-guard panics must match the interpreter cleanly.
+    for panic_src in [
+        "fn miss_int(m: Map[int, int]) -> int => m[999]\nfn main() { print(miss_int({1: 2})) }\n",
+        "fn miss_str(m: Map[str, int]) -> int => m[\"missing\"]\nfn main() { print(miss_str({\"a\": 1})) }\n",
+        "fn guarded_map(m: Map[int, int]) -> int {\n    for _ in m {\n        m[1] = 2\n    }\n    return m.len()\n}\nfn main() { print(guarded_map({1: 0})) }\n",
+    ] {
+        let (o, _) = compare(panic_src, None, 10_000);
+        assert!(o.panic.is_some(), "expected panic for {panic_src}");
+    }
+
+    // Overwriting a Drop-hook value in a map runs the hook and propagates hook panics.
+    let hook_src = "class Bomb { id: int }
+impl Drop for Bomb {
+    fn drop(self) {
+        if self.id == 1 { panic(\"map_hook_boom\") }
+    }
+}
+fn overwrite_hook(m: Map[str, Bomb]) -> int {
+    m[\"k\"] = Bomb { id: 2 }
+    return m.len()
+}
+fn main() {
+    print(overwrite_hook({\"k\": Bomb { id: 1 }}))
+}
+";
+    let (o, _) = compare(hook_src, None, 10_000);
+    assert_eq!(o.panic.as_deref(), Some("map_hook_boom"));
+}
+
+#[test]
+fn for_list_next_int_float_str_runs_natively() {
+    let src_small = "fn sum_ints(xs: List[int], stop_at: int) -> int {
+    let mut acc = 0
+    for x in xs {
+        if x == stop_at {
+            break
+        }
+        acc += x
+    }
+    return acc
+}
+fn sum_floats(fs: List[float], stop_at: float) -> float {
+    let mut acc = 0.0
+    for f in fs {
+        if f == stop_at {
+            break
+        }
+        acc += f
+    }
+    return acc
+}
+fn sum_strs(ss: List[str], stop_len: int) -> int {
+    let mut acc = 0
+    for s in ss {
+        if s.len() == stop_len {
+            break
+        }
+        acc += s.len()
+    }
+    return acc
+}
+fn nested_lists(xs: List[int], fs: List[float], ss: List[str]) -> int {
+    let mut acc = 0
+    let mut facc = 0.0
+    for x in xs {
+        for f in fs {
+            facc += f
+            acc += x
+        }
+        for s in ss {
+            if s.len() == 0 {
+                continue
+            }
+            acc += s.len()
+        }
+    }
+    if facc > 1.0 { acc += 1 }
+    return acc
+}
+fn build_ints(n: int) -> List[int] {
+    let mut xs: List[int] = []
+    for i in 0..n { xs.push(i) }
+    return xs
+}
+fn build_floats(n: int) -> List[float] {
+    let mut fs: List[float] = []
+    let mut fv = 0.0
+    for i in 0..n {
+        fs.push(fv)
+        fv += 0.5
+    }
+    return fs
+}
+fn main() {
+    let ints_many = build_ints(80)
+    let floats_many = build_floats(80)
+    let strs_many = [\"aa\", \"bbb\", \"c\", \"dddd\", \"ee\", \"fff\", \"gggg\", \"stop\", \"hhhhh\", \"ii\", \"jjj\", \"kkkk\"]
+    let a = sum_ints([], -1) + sum_ints([42], -1) + sum_ints(ints_many, -1) + sum_ints(ints_many, 15)
+    let bf = sum_floats([], -1.0) + sum_floats([1.5], -1.0) + sum_floats(floats_many, -1.0) + sum_floats(floats_many, 5.0)
+    let c = sum_strs([], 99) + sum_strs([\"solo\"], 99) + sum_strs(strs_many, 99) + sum_strs(strs_many, 4)
+    let d = nested_lists([1, 2, 3], [1.0, 2.0], [\"a\", \"\", \"bc\"])
+    let mut bonus = 0
+    if bf > 10.0 { bonus = 1 }
+    print(a + c + d + bonus)
+}
+";
+    let compiled = compile_source(src_small).expect("compiles");
+    for fname in ["sum_ints", "sum_floats", "sum_strs", "nested_lists"] {
+        let dis = compiled
+            .iter()
+            .find(|(name, _)| name == fname)
+            .unwrap_or_else(|| panic!("missing {fname}"))
+            .1
+            .as_str();
+        assert!(dis.contains("ForListNext "), "expected ForListNext in {fname}:\n{dis}");
+        assert!(dis.contains("HoldIter "), "expected HoldIter in {fname}:\n{dis}");
+        assert!(dis.contains("Unhold"), "expected Unhold in {fname}:\n{dis}");
+    }
+
+    let (o, stats) = compare(src_small, None, 10_000);
+    assert_eq!(o.panic, None);
+    ran_natively(stats, "for_list_next Always");
+    if !stressed() {
+        assert_eq!(stats.exits, 0, "{stats:?}");
+    }
+
+    // Also test a long (80-item) List[str] loop with early break.
+    let long_str_src = "fn sum_strs(ss: List[str], stop_at: str) -> int {
+    let mut acc = 0
+    for s in ss {
+        if s == stop_at { break }
+        acc += s.len()
+    }
+    return acc
+}
+fn main() {
+    let mut ss: List[str] = []
+    for i in 0..80 {
+        if i == 30 { ss.push(\"stop\") } else { ss.push(\"item\") }
+    }
+    print(sum_strs(ss, \"z\") + sum_strs(ss, \"stop\"))
+}
+";
+    let (o, _) = compare(long_str_src, None, 10_000);
+    assert_eq!(o.panic, None);
+
+    // Pure `for x in list` helper with tight full budget sweep to exercise ForListNext budget cuts.
+    let small_sweep = "fn work(empty: List[int], xs: List[int], fs: List[float], ss: List[str]) -> int {
+    let mut t = 0
+    let mut ft = 0.0
+    for _ in empty { t += 1000 }
+    for x in xs { t += x }
+    for f in fs { ft += f }
+    for s in ss { t += s.len() }
+    if ft > 1.0 { t += 1 }
+    return t
+}
+fn main() {
+    print(work([], [1, 2, 3, 4], [1.5, 2.5], [\"ab\", \"cde\"]))
+}
+";
+    let (base, s_stats) = compare(small_sweep, None, 10_000);
+    assert_eq!(base.panic, None);
+    ran_natively(s_stats, "small_sweep");
+    if !stressed() {
+        assert_eq!(s_stats.exits, 0, "{s_stats:?}");
+    }
+    for budget in 0..=base.steps + 2 {
+        compare(small_sweep, Some(budget), 10_000);
+    }
+
+    // Exit stress on `for x in list` across `List[int]`, `List[float]`, and `List[str]`.
+    let (off, _) = run(small_sweep, NativeMode::Off, None, 10_000);
+    for every in [1, 2, 3, 7] {
+        let stress_opts = Options {
+            native_stress: every,
+            ..opts(None, 10_000)
+        };
+        let o = run_source_native(small_sweep, &stress_opts, Some(NativeMode::Always));
+        same(&off, &o, &format!("for_list stress every {every}"));
+    }
+
+    // `NativeMode::Auto` via outer hot loop calling `for x in list` functions.
+    let src_auto = "fn sum_all(xs: List[int], fs: List[float], ss: List[str]) -> int {
+    let mut s = 0
+    let mut ft = 0.0
+    for x in xs { s += x }
+    for f in fs { ft += f }
+    for st in ss { s += st.len() }
+    if ft > 1.0 { s += 1 }
+    return s
+}
+fn main() {
+    let mut total = 0
+    let xs = [1, 2, 3, 4]
+    let fs = [1.0, 2.0, 3.0]
+    let ss = [\"hi\", \"there\"]
+    for i in 0..1200 {
+        total += sum_all(xs, fs, ss) + i % 3
+    }
+    print(total)
+}
+";
+    let (o, auto_stats) = compare_auto(src_auto, None, 10_000);
+    assert_eq!(o.panic, None);
+    ran_natively(auto_stats, "for_list Auto");
 }

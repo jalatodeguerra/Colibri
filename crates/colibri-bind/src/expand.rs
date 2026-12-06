@@ -135,12 +135,37 @@ fn no_generics(generics: &syn::Generics, what: &str) -> Result<()> {
     ))
 }
 
+fn extract_doc(attrs: &[syn::Attribute]) -> Option<String> {
+    let mut lines = Vec::new();
+    for attr in attrs {
+        if !attr.path().is_ident("doc") {
+            continue;
+        }
+        let syn::Meta::NameValue(nv) = &attr.meta else {
+            continue;
+        };
+        let syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(s),
+            ..
+        }) = &nv.value
+        else {
+            continue;
+        };
+        let text = s.value().replace("\r\n", "\n");
+        for line in text.split('\n') {
+            lines.push(line.strip_prefix(' ').unwrap_or(line).to_string());
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 // ---- structs and enums ----
 
 fn export_struct(options: &Options, paths: &Paths, item: ItemStruct) -> Result<TokenStream> {
     no_generics(&item.generics, "an exported struct")?;
     let name = &item.ident;
     let private = &paths.private;
+    let doc = extract_doc(&item.attrs);
     if options.value.is_none() {
         // An opaque host class: `describe` takes its methods from the exported `impl`.
         let describe = if options.no_methods.is_some() {
@@ -148,16 +173,36 @@ fn export_struct(options: &Options, paths: &Paths, item: ItemStruct) -> Result<T
         } else {
             quote! {
                 fn describe(d: &mut #private::TypeBuilder<'_, Self>) {
-                    <Self as #private::ExportedMethods>::describe_methods(d);
+                    d.export(|__colibri_d| <Self as #private::ExportedMethods>::describe_methods(__colibri_d));
                 }
             }
         };
+        let doc_const = doc.as_ref().map(|d| {
+            quote! { const DOC: ::core::option::Option<&'static str> = ::core::option::Option::Some(#d); }
+        });
         let text = name.unraw().to_string();
         return Ok(quote! {
             #item
             impl #private::HostType for #name {
                 const NAME: &'static str = #text;
+                #doc_const
                 #describe
+            }
+            impl #private::ExportTarget for #name {
+                const NAME: &'static str = #text;
+                const IS_VALUE: bool = false;
+                fn borrow_shared(
+                    cx: &mut #private::Cx<'_>,
+                    value: &#private::Value,
+                ) -> ::core::result::Result<#private::ExportReceiver<Self>, #private::HostFault> {
+                    #private::host_borrow_shared::<Self>(cx, value, #text)
+                }
+                fn borrow_mut(
+                    cx: &mut #private::Cx<'_>,
+                    value: &#private::Value,
+                ) -> ::core::result::Result<#private::ExportReceiver<Self>, #private::HostFault> {
+                    #private::host_borrow_mut::<Self>(cx, value, #text)
+                }
             }
         });
     }
@@ -191,6 +236,9 @@ fn export_struct(options: &Options, paths: &Paths, item: ItemStruct) -> Result<T
     let text = name.unraw().to_string();
     let field_texts: Vec<String> = names.iter().map(|n| n.unraw().to_string()).collect();
     let indices: Vec<usize> = (0..names.len()).collect();
+    let set_doc = doc.as_ref().map(|d| {
+        quote! { reg.set_doc_of(::core::any::TypeId::of::<#name>(), #d); }
+    });
     Ok(quote! {
         #item
         impl #private::RefParam for #name {
@@ -202,7 +250,9 @@ fn export_struct(options: &Options, paths: &Paths, item: ItemStruct) -> Result<T
                     #((#field_texts, <#types as #private::IntoColibri>::ty(reg))),*
                 ];
                 reg.name_rust_type(::core::any::TypeId::of::<#name>(), ::core::any::type_name::<#name>());
-                reg.define_struct_of(::core::any::TypeId::of::<#name>(), #text, fields)
+                let desc = reg.define_struct_of(::core::any::TypeId::of::<#name>(), #text, fields);
+                #set_doc
+                desc
             }
             fn into_colibri(self, cx: &mut #private::Cx<'_>) -> #private::Value {
                 let fields = ::std::vec![
@@ -226,6 +276,22 @@ fn export_struct(options: &Options, paths: &Paths, item: ItemStruct) -> Result<T
                         cx,
                     )?),*
                 })
+            }
+        }
+        impl #private::ExportTarget for #name {
+            const NAME: &'static str = #text;
+            const IS_VALUE: bool = true;
+            fn borrow_shared(
+                cx: &mut #private::Cx<'_>,
+                value: &#private::Value,
+            ) -> ::core::result::Result<#private::ExportReceiver<Self>, #private::HostFault> {
+                #private::value_borrow_shared::<Self>(cx, value)
+            }
+            fn borrow_mut(
+                _cx: &mut #private::Cx<'_>,
+                _value: &#private::Value,
+            ) -> ::core::result::Result<#private::ExportReceiver<Self>, #private::HostFault> {
+                #private::value_borrow_mut::<Self>(#text)
             }
         }
     })
@@ -266,6 +332,10 @@ fn export_enum(options: &Options, paths: &Paths, item: ItemEnum) -> Result<Token
         }
         variants.push(&v.ident);
     }
+    let doc = extract_doc(&item.attrs);
+    let set_doc = doc.as_ref().map(|d| {
+        quote! { reg.set_doc_of(::core::any::TypeId::of::<#name>(), #d); }
+    });
     let text = name.unraw().to_string();
     let variant_texts: Vec<String> = variants.iter().map(|v| v.unraw().to_string()).collect();
     let indices: Vec<u32> = (0..variants.len() as u32).collect();
@@ -277,7 +347,9 @@ fn export_enum(options: &Options, paths: &Paths, item: ItemEnum) -> Result<Token
         impl #private::IntoColibri for #name {
             fn ty(reg: &mut #private::TypeRegistry) -> #private::TypeDesc {
                 reg.name_rust_type(::core::any::TypeId::of::<#name>(), ::core::any::type_name::<#name>());
-                reg.define_enum_of(::core::any::TypeId::of::<#name>(), #text, &[#(#variant_texts),*])
+                let desc = reg.define_enum_of(::core::any::TypeId::of::<#name>(), #text, &[#(#variant_texts),*]);
+                #set_doc
+                desc
             }
             fn into_colibri(self, cx: &mut #private::Cx<'_>) -> #private::Value {
                 let index: u32 = match self {
@@ -300,6 +372,22 @@ fn export_enum(options: &Options, paths: &Paths, item: ItemEnum) -> Result<Token
                         ::std::format!("expected a `{}` value, got variant {:?}", #text, other),
                     )),
                 }
+            }
+        }
+        impl #private::ExportTarget for #name {
+            const NAME: &'static str = #text;
+            const IS_VALUE: bool = true;
+            fn borrow_shared(
+                cx: &mut #private::Cx<'_>,
+                value: &#private::Value,
+            ) -> ::core::result::Result<#private::ExportReceiver<Self>, #private::HostFault> {
+                #private::value_borrow_shared::<Self>(cx, value)
+            }
+            fn borrow_mut(
+                _cx: &mut #private::Cx<'_>,
+                _value: &#private::Value,
+            ) -> ::core::result::Result<#private::ExportReceiver<Self>, #private::HostFault> {
+                #private::value_borrow_mut::<Self>(#text)
             }
         }
     })
@@ -592,7 +680,7 @@ fn export_impl(options: &Options, paths: &Paths, item: ItemImpl) -> Result<Token
         #item
         impl #private::ExportedMethods for #self_ty {
             #[allow(unused_variables)]
-            fn describe_methods(d: &mut #private::TypeBuilder<'_, Self>) {
+            fn describe_methods(d: &mut #private::ExportBuilder<'_, Self>) {
                 #(#describe)*
             }
         }
@@ -610,6 +698,7 @@ fn describe_member(
         .iter()
         .filter(|attr| attr.path().is_ident("cfg"))
         .collect();
+    let doc_chain = extract_doc(&f.attrs).map(|doc| quote!(.doc(#doc)));
     let name = &e.name;
     let ident = &e.ident;
     let names = e.param_names();
@@ -628,7 +717,7 @@ fn describe_member(
             #(#cfgs)*
             d.static_fn(#name, [#(#names),*], |#ctx_param #(#pats: #types),*| {
                 Self::#ident(#ctx_arg #(#args),*)
-            });
+            })#doc_chain;
         },
         Some(mutable) => {
             let (method, this_ty) = if mutable {
@@ -640,7 +729,7 @@ fn describe_member(
                 #(#cfgs)*
                 d.#method(#name, [#(#names),*], |#ctx_param __colibri_this: #this_ty, #(#pats: #types),*| {
                     Self::#ident(__colibri_this, #ctx_arg #(#args),*)
-                });
+                })#doc_chain;
             }
         }
     })
@@ -717,6 +806,16 @@ fn export_fn(options: &Options, item: ItemFn) -> Result<TokenStream> {
             use super::*;
         )
     });
+    let (reg_call, exp_call) = match extract_doc(&item.attrs) {
+        Some(doc) => (
+            quote!(#runtime::__private::register_exported(vm, #name, [#(#names),*], #callee).map(|r| r.doc(#doc))),
+            quote!(#runtime::__private::register_exported_in_doc(module, #name, [#(#names),*], #callee, #doc)),
+        ),
+        None => (
+            quote!(#runtime::__private::register_exported(vm, #name, [#(#names),*], #callee)),
+            quote!(#runtime::__private::register_exported_in(module, #name, [#(#names),*], #callee)),
+        ),
+    };
     Ok(quote! {
         #item
         #[allow(non_camel_case_types, dead_code)]
@@ -726,13 +825,13 @@ fn export_fn(options: &Options, item: ItemFn) -> Result<TokenStream> {
             pub fn register(
                 vm: &mut #runtime::Vm,
             ) -> ::core::result::Result<#runtime::Registration<'_>, #runtime::Error> {
-                #runtime::__private::register_exported(vm, #name, [#(#names),*], #callee)
+                #reg_call
             }
             /// Registers the function into a module: `module.add_fn(name::export)?`.
             pub fn export(
                 module: &mut #runtime::HostModule<'_>,
             ) -> ::core::result::Result<(), #runtime::Error> {
-                #runtime::__private::register_exported_in(module, #name, [#(#names),*], #callee)
+                #exp_call
             }
         }
     })
@@ -1514,4 +1613,69 @@ mod tests {
             "{mod_out}"
         );
     }
+
+    #[test]
+    fn doc_comments_propagate_to_exported_items_and_methods() {
+        let out = run(
+            "",
+            r#"
+            /// A point in 2D space.
+            #[colibri::export(value)]
+            pub struct Pt { pub x: f32, pub y: f32 }
+            "#,
+        );
+        // Note: attributes inside the snippet are parsed as part of the struct item.
+        let _ = out;
+
+        let fn_out = run(
+            "",
+            "/// Adds two numbers.\n///\n/// Returns their sum.\npub fn add(a: i64, b: i64) -> i64 { a + b }",
+        );
+        assert!(
+            fn_out.contains(". doc (\"Adds two numbers.\\n\\nReturns their sum.\")"),
+            "{fn_out}"
+        );
+        assert!(
+            fn_out.contains("register_exported_in_doc"),
+            "{fn_out}"
+        );
+
+        let impl_out = run(
+            "",
+            "impl Pt {\n/// Builds a point.\npub fn origin() -> Pt { Pt { x: 0.0, y: 0.0 } }\n/// Length.\npub fn len(&self) -> f32 { 0.0 }\n}",
+        );
+        assert!(
+            impl_out.contains("ExportBuilder"),
+            "{impl_out}"
+        );
+        assert!(
+            impl_out.contains(". doc (\"Builds a point.\")"),
+            "{impl_out}"
+        );
+        assert!(
+            impl_out.contains(". doc (\"Length.\")"),
+            "{impl_out}"
+        );
+
+        let class_out = run("", "/// World state.\npub struct World;");
+        assert!(
+            class_out.contains("const DOC : :: core :: option :: Option < & 'static str > = :: core :: option :: Option :: Some (\"World state.\")"),
+            "{class_out}"
+        );
+        assert!(
+            class_out.contains("impl :: colibri_runtime :: __private :: ExportTarget for World"),
+            "{class_out}"
+        );
+
+        let val_out = run("value", "/// A 2D vector.\npub struct Vec2 { pub x: f32, pub y: f32 }");
+        assert!(
+            val_out.contains("set_doc_of"),
+            "{val_out}"
+        );
+        assert!(
+            val_out.contains("impl :: colibri_runtime :: __private :: ExportTarget for Vec2"),
+            "{val_out}"
+        );
+    }
 }
+

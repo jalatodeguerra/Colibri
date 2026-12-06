@@ -632,6 +632,18 @@ fn patterns() {
 }
 
 #[test]
+fn variant_patterns_with_named_fields_and_rest() {
+    check(
+        "match cmd { .Move(dx:0,dy:y) => y, .Move(dx:1,..) => 100, .Tuple(a,..) => a, .Move(..) => 0 }",
+        "match cmd {\n    .Move(dx: 0, dy: y) => y\n    .Move(dx: 1, ..)    => 100\n    .Tuple(a, ..)       => a\n    .Move(..)           => 0\n}\n",
+    );
+    check(
+        "match cmd {\n    .Move(\n        dx: 0,\n        // ignore rest\n        ..,\n    ) => 1\n    .Move(/* any */ ..) => 2\n}\n",
+        "match cmd {\n    .Move(\n        dx: 0,\n        // ignore rest\n        ..,\n    ) => 1\n    .Move(/* any */ ..) => 2\n}\n",
+    );
+}
+
+#[test]
 fn strings_are_left_alone() {
     check(
         "let s = \"hello {name} {x+1:.2}\"\nlet r = r\"raw {x}\"",

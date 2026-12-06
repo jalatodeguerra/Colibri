@@ -152,10 +152,18 @@ pub(crate) fn borrow_receiver<T: HostType>(
     value: &Value,
     exclusive: bool,
 ) -> Result<HostGuard, HostFault> {
+    borrow_host_receiver::<T>(cx, value, T::NAME, exclusive)
+}
+
+pub(crate) fn borrow_host_receiver<T: 'static>(
+    cx: &Ctx<'_>,
+    value: &Value,
+    name: &'static str,
+    exclusive: bool,
+) -> Result<HostGuard, HostFault> {
     let Inner::Host(r) = &value.0 else {
         return Err(HostFault::Panic(format!(
-            "internal error: the receiver is not a `{}` object",
-            T::NAME
+            "internal error: the receiver is not a `{name}` object",
         )));
     };
     cx.eng

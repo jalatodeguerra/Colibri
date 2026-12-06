@@ -363,3 +363,143 @@ fn a_deprecated_alias_in_an_interface_warns_where_it_is_used() {
         "{warnings:?}"
     );
 }
+
+#[test]
+fn doc_comments_in_interfaces_are_accepted_round_trip_and_do_not_change_abi_hash() {
+    let plain_body = "\
+const LIMIT: int = 10
+struct Vec2 { x: f32, y: f32 }
+impl Vec2 {
+    fn new(x: f32, y: f32) -> Vec2
+    fn len(self) -> f32
+}
+enum Mode { Fast, Safe }
+@host class World {}
+impl World {
+    @requires(fs) fn save(self, path: str)
+}
+@positional fn spawn(a: f32) -> Vec2
+";
+    let documented_body = "\
+/// Maximum item count.
+const LIMIT: int = 10
+/// A 2D vector.
+///
+/// Used by physics.
+struct Vec2 { x: f32, y: f32 }
+impl Vec2 {
+    /// Constructs a vector.
+    fn new(x: f32, y: f32) -> Vec2
+    /// Euclidean length.
+    fn len(self) -> f32
+}
+/// Simulation mode.
+enum Mode { Fast, Safe }
+/// Physics world.
+@host class World {}
+impl World {
+    /// Saves the world to disk.
+    @requires(fs) fn save(self, path: str)
+}
+/// Spawns a vector.
+@positional fn spawn(a: f32) -> Vec2
+";
+    let edited_doc_body = documented_body.replace("Euclidean length.", "Updated doc line.");
+
+    assert_eq!(body_hash(plain_body), body_hash(documented_body));
+    assert_eq!(body_hash(plain_body), body_hash(&edited_doc_body));
+
+    let doc_text = format!(
+        "{}\n{}\n{documented_body}",
+        colibri_check::host::GENERATED,
+        header_line("host", &body_hash(plain_body), &["fs".to_string()])
+    );
+    let env = HostEnv::from_text(&doc_text).expect("documented interface parses");
+    assert_eq!(env.canonical_texts(), [doc_text]);
+
+    // Ordinary `//` (and `////`) comments in the body still affect the hash.
+    assert_ne!(
+        body_hash(plain_body),
+        body_hash(&format!("//// note\n{plain_body}"))
+    );
+}
+
+#[test]
+fn value_struct_impl_methods_in_interface_typecheck_and_lower_to_host_callees() {
+    let body = "\
+struct Vec3 { x: f32, y: f32, z: f32 }
+impl Vec3 {
+    fn new(x: f32, y: f32, z: f32) -> Vec3
+    fn dot(self, other: Vec3) -> f32
+    fn scaled(self, factor: f32) -> Vec3
+}
+";
+    let env = HostEnv::from_text(&interface(body)).expect("value struct impl parses");
+    let (program, errors) = check(
+        "fn f() -> f32 {\n    let a = Vec3.new(1.0, 2.0, 3.0)\n    let b = a.scaled(2.0)\n    return a.dot(other: b)\n}\n",
+        &env,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    let p = program.expect("checks");
+    let names: Vec<&str> = p.host_fns.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(names, ["Vec3.new", "Vec3.dot", "Vec3.scaled"]);
+
+    let f = p.fn_by_name("f").unwrap();
+    let body_hir = &p.fns[f.0 as usize].body;
+    let StmtKind::Let { init, .. } = &body_hir.block.stmts[1].kind else {
+        panic!("expected let");
+    };
+    let ExprKind::Call(call) = &init.kind else {
+        panic!("expected call");
+    };
+    assert_eq!(call.callee, Callee::Host(HostFnId(2)));
+    assert_eq!(call.args.len(), 2);
+
+    // `mut self` is rejected on host value struct methods in `.cbi`.
+    let bad_mut = HostEnv::from_text(&interface(
+        "struct V { x: f32 }\nimpl V {\n    fn bump(mut self)\n}\n",
+    ));
+    assert!(bad_mut.is_err());
+
+    // `impl` on an undeclared type is rejected.
+    let bad_missing = HostEnv::from_text(&interface("impl Missing {\n    fn f()\n}\n"));
+    assert!(bad_missing.is_err());
+}
+
+#[test]
+fn default_parameter_values_in_interface_round_trip_and_check_calls() {
+    let body = "\
+struct V { x: int }
+impl V {
+    fn make(x: int = 10) -> V
+    fn add(self, delta: int = -2) -> int
+}
+fn greet(name: str = \"world\", excited: bool = false, scale: float = 1.5, tag: Option[str] = none) -> str
+";
+    let full = format!(
+        "{}\n{}\n{body}",
+        colibri_check::host::GENERATED,
+        header_line("host", &body_hash(body), &[])
+    );
+    let env = HostEnv::from_text(&full).expect("interface with defaults parses");
+    assert_eq!(env.canonical_texts(), [full]);
+
+    let (program, errors) = check(
+        "fn f() -> int {\n    let v = V.make()\n    let _s = greet()\n    let _s2 = greet(excited: true)\n    return v.add()\n}\n",
+        &env,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    let p = program.expect("checks");
+    assert_eq!(p.host_fns.len(), 3);
+
+    // Non-literal default expressions are refused in `.cbi`.
+    for bad in [
+        "fn f(a: int = 1 + 2)\n",
+        "fn f(a: str = \"hi {1}\")\n",
+        "fn f(a: float = 1e300)\n",
+    ] {
+        let err = HostEnv::from_text(&interface(bad)).unwrap_err();
+        assert!(err.contains("must be a literal"), "{bad}: {err}");
+    }
+}
+

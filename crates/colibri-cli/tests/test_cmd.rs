@@ -902,3 +902,68 @@ test \"third\" {
         assert!(text.trim_end().ends_with("1 passed, 1 failed"), "{text}");
     }
 }
+
+#[test]
+fn json_outputs_passing_and_failing_tests_with_timings() {
+    let pass_dir = folder("json-pass", PACKAGE);
+    let out = colibri(&["test", "--json", pass_dir.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{}{}", stdout(&out), stderr(&out));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stdout(&out)).expect("valid JSON on passing run");
+    let tests = parsed["tests"].as_array().expect("tests array");
+    assert_eq!(tests.len(), 4);
+    for t in tests {
+        assert_eq!(t["status"], "ok");
+        assert!(t["error"].is_null());
+        assert!(t["file"].as_str().is_some_and(|f| !f.is_empty()));
+        assert!(t["duration_ms"].as_f64().is_some_and(|d| d >= 0.0));
+    }
+    assert_eq!(parsed["summary"]["passed"], 4);
+    assert_eq!(parsed["summary"]["failed"], 0);
+    assert_eq!(parsed["summary"]["total"], 4);
+    assert_eq!(parsed["summary"]["filtered_out"], 0);
+    assert!(
+        parsed["summary"]["duration_ms"]
+            .as_f64()
+            .is_some_and(|d| d >= 0.0)
+    );
+
+    // Mixed passing and failing tests with quotes/newlines in messages.
+    let source = "\
+test \"passes \\\"cleanly\\\"\" {
+    assert(true)
+}
+
+test \"fails with quotes\" {
+    print(\"captured line\")
+    panic(\"boom \\\"here\\\"\\nline2\")
+}
+";
+    let out = test_script("json-fail", source, &["--json"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stdout(&out)).expect("valid JSON on failing run");
+    let tests = parsed["tests"].as_array().expect("tests array");
+    assert_eq!(tests.len(), 2);
+    assert_eq!(tests[0]["name"], "t::passes \"cleanly\"");
+    assert_eq!(tests[0]["status"], "ok");
+    assert!(tests[0]["error"].is_null());
+    assert_eq!(tests[1]["name"], "t::fails with quotes");
+    assert_eq!(tests[1]["status"], "failed");
+    let err = tests[1]["error"].as_str().expect("error string");
+    assert!(err.contains("boom \"here\"\nline2"), "{err}");
+    assert!(!err.contains("\x1b["), "no ANSI escapes in JSON: {err}");
+    assert_eq!(tests[1]["output"], "captured line\n");
+    assert_eq!(parsed["summary"]["passed"], 1);
+    assert_eq!(parsed["summary"]["failed"], 1);
+    assert_eq!(parsed["summary"]["total"], 2);
+
+    // Filter + --list --json
+    let out = test_script("json-list", source, &["--list", "--json", "--filter", "passes"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let listed: serde_json::Value =
+        serde_json::from_str(&stdout(&out)).expect("valid JSON on list");
+    assert_eq!(listed["tests"].as_array().map(Vec::len), Some(1));
+    assert_eq!(listed["filtered_out"], 1);
+}
+

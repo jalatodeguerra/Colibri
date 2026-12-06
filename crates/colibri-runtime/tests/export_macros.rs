@@ -242,7 +242,7 @@ fn the_interface_text_has_the_class_its_impl_and_real_names() {
     for wanted in [
         "struct Vec3 { x: f32, y: f32, z: f32 }\n",
         "enum Material { Wood, Steel }\n",
-        "@host class World {}\nimpl World {\n    fn new(gravity: Vec3) -> World\n    fn step(self, dt: f32)\n    fn position(self, body: RigidBody) -> Vec3\n    fn depth(self) -> u32\n    fn time(self) -> f32\n    fn describe(self, label: str, weights: List[f32], offset: Vec3) -> str\n    fn describe_owned(self, label: str, weights: List[f32], offset: Vec3) -> str\n    fn push(self, body: RigidBody, by: f32)\n    fn same_time(self, other: World) -> bool\n    fn swap_with(self, other: World)\n    fn find(self, which: int) -> Option[RigidBody]\n}\n",
+        "@host class World {}\nimpl World {\n    fn new(gravity: Vec3) -> World\n    fn step(self, dt: f32)\n    fn position(self, body: RigidBody) -> Vec3\n    fn depth(self) -> u32\n    fn time(self) -> f32\n    /// Borrows the same kinds of parameter the DESIGN lists, one of each.\n    fn describe(self, label: str, weights: List[f32], offset: Vec3) -> str\n    /// Same interface text as `describe`, with owned parameters.\n    fn describe_owned(self, label: str, weights: List[f32], offset: Vec3) -> str\n    /// `&self` and `&mut` of the same object conflict.\n    fn push(self, body: RigidBody, by: f32)\n    /// `&self` and a shared `&World` of the same object do not conflict.\n    fn same_time(self, other: World) -> bool\n    fn swap_with(self, other: World)\n    fn find(self, which: int) -> Option[RigidBody]\n}\n",
         "@host class RigidBody {}\nimpl RigidBody {\n    fn new(pos: Vec3, mass: f32, material: Material) -> RigidBody\n    fn mass(self) -> f32\n    fn material(self) -> Material\n}\n",
         "fn spawn_body(x: f32, y: f32, z: f32) -> RigidBody\n",
         "fn total_mass(first: RigidBody, second: RigidBody) -> f32\n",
@@ -603,4 +603,161 @@ fn main() {
         }
     );
 }
+
+/// A 2D point exported by value with methods.
+#[colibri::export(value)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Point2 {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[colibri::export]
+impl Point2 {
+    /// Builds a point at `(x, y)`.
+    pub fn new(x: f32, y: f32) -> Point2 {
+        Point2 { x, y }
+    }
+
+    /// Translates the point by `(dx, dy)`.
+    pub fn translated(&self, dx: f32, dy: f32) -> Point2 {
+        Point2 {
+            x: self.x + dx,
+            y: self.y + dy,
+        }
+    }
+
+    /// Squared Euclidean length.
+    pub fn len_sq(&self) -> f32 {
+        self.x * self.x + self.y * self.y
+    }
+}
+
+/// Computes a greeting with optional defaults.
+#[colibri::export]
+pub fn format_greeting(who: &str, times: i64, prefix: Option<String>) -> String {
+    let head = prefix.unwrap_or_else(|| "hi".to_string());
+    let repeated: Vec<&str> = std::iter::repeat_n(who, times.max(0) as usize).collect();
+    format!("{head}: {}", repeated.join(","))
+}
+
+#[test]
+fn value_struct_methods_and_doc_comments_work_end_to_end() {
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
+    vm.register_value_methods::<Point2>().unwrap();
+    format_greeting::register(&mut vm)
+        .unwrap()
+        .default("times", 2_i64)
+        .unwrap()
+        .default("prefix", None::<String>)
+        .unwrap();
+
+    let text = vm.interface_text();
+    assert!(text.contains("/// A 2D point exported by value with methods.\nstruct Point2"), "{text}");
+    assert!(text.contains("/// Builds a point at `(x, y)`.\n    fn new(x: f32, y: f32) -> Point2"), "{text}");
+    assert!(text.contains("/// Translates the point by `(dx, dy)`.\n    fn translated(self, dx: f32, dy: f32) -> Point2"), "{text}");
+    assert!(text.contains("/// Computes a greeting with optional defaults.\nfn format_greeting(who: str, times: int = 2, prefix: Option[str] = none) -> str"), "{text}");
+
+    let iface = Interface::from_text("points.cbi", &text).unwrap();
+    assert_eq!(iface.canonical_text(), text);
+
+    vm.load_source(
+        "points.colibri",
+        r#"
+fn main() {
+    let p = Point2.new(3.0, 4.0)
+    let q = p.translated(1.0, dy: -2.0)
+    print("{p.len_sq()} {q.x} {q.y}")
+    print(format_greeting("colibri"))
+    print(format_greeting("rust", prefix: some("yo"), times: 1))
+}
+"#,
+    )
+    .unwrap_or_else(|e| panic!("{}", e.render(false)));
+    vm.run_main().unwrap();
+    assert_eq!(out.contents(), "25.0 4.0 2.0\nhi: colibri,colibri\nyo: rust\n");
+}
+
+#[test]
+fn value_struct_methods_in_named_module_and_manual_value_builder_with_defaults() {
+    #[colibri::export(value)]
+    #[derive(Clone, Debug, PartialEq)]
+    struct CounterVal {
+        pub count: i64,
+    }
+
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
+    {
+        let mut m = vm.module("geom");
+        m.register_value_methods::<Point2>().unwrap();
+        m.register_value_methods_with::<CounterVal>(|d| {
+            d.static_fn("make", ["count"], |count: i64| CounterVal { count })
+                .default("count", 5_i64)
+                .doc("Creates a counter value.");
+            d.method("add", ["delta"], |this: &CounterVal, delta: i64| this.count + delta)
+                .default("delta", 10_i64);
+            d.method_owned("double", [], |this: CounterVal| CounterVal {
+                count: this.count * 2,
+            });
+        })
+        .unwrap();
+    }
+
+    let text = vm.module("geom").interface_text();
+    let iface = Interface::from_text("geom.cbi", &text).unwrap();
+    assert_eq!(iface.canonical_text(), text);
+
+    vm.load_source(
+        "use_geom.colibri",
+        r#"
+import geom
+
+fn main() {
+    let p = geom.Point2.new(1.0, 2.0)
+    let c = geom.CounterVal.make().double()
+    print("{p.len_sq()} {c.add()}")
+}
+"#,
+    )
+    .unwrap_or_else(|e| panic!("{}", e.render(false)));
+    vm.run_main().unwrap();
+    assert_eq!(out.contents(), "5.0 20\n");
+}
+
+#[test]
+fn mut_self_on_value_struct_and_invalid_defaults_fail_cleanly() {
+    #[colibri::export(value)]
+    #[derive(Clone, Copy)]
+    struct BadVal {
+        pub n: i64,
+    }
+
+    #[colibri::export]
+    impl BadVal {
+        pub fn bump(&mut self) {
+            self.n += 1;
+        }
+    }
+
+    let mut vm = colibri::Vm::new();
+    let err = vm.register_value_methods::<BadVal>().unwrap_err();
+    assert!(
+        matches!(err, colibri::Error::Registration { ref message, .. } if message.contains("&mut self")),
+        "unexpected error: {err:?}"
+    );
+
+    let bad_default = vm
+        .register_fn_named("f", ["x"], |x: i8| x)
+        .unwrap()
+        .default("x", 999_i64)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(bad_default, colibri::Error::Registration { ref message, .. } if message.contains("does not fit in `i8`")),
+        "unexpected error: {bad_default:?}"
+    );
+}
+
 
