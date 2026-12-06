@@ -617,3 +617,32 @@ fn main() {
         }
     }
 }
+
+/// No tag is assumed (plan section 6, rule 1): erased generic code runs with other kinds in the
+/// same registers than the call it was compiled for, and native code that trusted the first
+/// call's tags would take a string for an int. The second call leaves at the entry, as a deopt,
+/// and the interpreter runs it.
+#[test]
+fn a_register_of_another_kind_than_the_code_was_compiled_for_is_not_trusted() {
+    let src = "fn pick[T](x: T, y: T, n: int) -> T {
+    let mut a = x
+    let mut k = 0
+    for i in 0..n { k += i }
+    if k > 100 { a = y }
+    return a
+}
+fn main() {
+    print(pick(1, 2, 5))
+    print(pick(\"s\", \"t\", 5))
+    print(pick(7, 8, 50))
+    print(pick(1.5, 2.5, 50))
+    print(pick(true, false, 5))
+}
+";
+    let (o, stats) = compare(src, None, 10_000);
+    assert_eq!(o.stdout, "1\ns\n8\n2.5\ntrue\n");
+    assert!(stats.entries > 0 && stats.deopts > 0, "{stats:?}");
+    for budget in 0..=o.steps + 1 {
+        compare(src, Some(budget), 10_000);
+    }
+}
