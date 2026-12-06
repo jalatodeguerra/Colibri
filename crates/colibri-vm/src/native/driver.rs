@@ -26,8 +26,9 @@ use super::helpers::{
     rt_return_mem, rt_settle,
 };
 use super::{
-    CALL_RERUN, CALL_RETURNED, CallDesc, EXIT, Enter, EntryDesc, ExitDesc, FAST_ENTRY, FastInfo,
-    Kind, NativeCode, NativeCtx, NativeFn, RETURNED, activate, fast_sig, start_pc,
+    CALL_RERUN, CALL_RETURNED, CALL_RETURNED_SCALAR, CallDesc, EXIT, Enter, EntryDesc, ExitDesc,
+    FAST_ENTRY, FastInfo, Kind, NativeCode, NativeCtx, NativeFn, RETURNED, activate, fast_sig,
+    start_pc,
 };
 use crate::bytecode::Chunk;
 use crate::fiber::{FrameKind, VmFiber};
@@ -72,6 +73,7 @@ fn code(func: NativeFn, pc: u32, exits: Vec<ExitDesc>) -> Rc<NativeCode> {
         exits: all,
         fast: None,
         _calls: Vec::new(),
+        _flushes: Vec::new(),
         refused: Default::default(),
         snapshots: Vec::new(),
         _jit: None,
@@ -122,6 +124,7 @@ extern "C" fn fake_main(ctx: *mut NativeCtx, _entry: u32, _a: i64, _b: i64, _c: 
         f,
         d,
         base,
+        ret_kind: 0,
         flush: Box::new([(base, Kind::Int), (base + 1, Kind::Int)]),
         cache: Default::default(),
         sig: 0,
@@ -158,6 +161,80 @@ fn a_call_through_the_helpers_survives_the_register_file_moving(m: &mut Machine,
     *add.native.code.borrow_mut() = None;
 }
 
+fn a_scalar_call_returns_payload_directly_and_falls_back_on_mismatch(m: &mut Machine, p: &Program) {
+    extern "C" fn fake_main_scalar(
+        ctx: *mut NativeCtx,
+        _entry: u32,
+        _a: i64,
+        _b: i64,
+        _c: i64,
+    ) -> u32 {
+        let (f, base, d) = PLAN.get();
+        let desc = CallDesc {
+            pc: 0,
+            f,
+            d,
+            base,
+            ret_kind: Kind::Int as u8,
+            flush: Box::new([(base, Kind::Int), (base + 1, Kind::Int)]),
+            cache: Default::default(),
+            sig: 0,
+        };
+        // SAFETY: as in `fake_add`.
+        unsafe {
+            (*ctx).put(0, 10);
+            (*ctx).put(1, 20);
+            let st = rt_call(ctx, &raw const desc);
+            assert_eq!(st, CALL_RETURNED_SCALAR);
+            let v = (*ctx).get(0);
+            rt_return(ctx, Kind::Int as u32, v)
+        }
+    }
+    extern "C" fn fake_main_mismatch(
+        ctx: *mut NativeCtx,
+        _entry: u32,
+        _a: i64,
+        _b: i64,
+        _c: i64,
+    ) -> u32 {
+        let (f, base, d) = PLAN.get();
+        let desc = CallDesc {
+            pc: 0,
+            f,
+            d,
+            base,
+            ret_kind: Kind::Float as u8,
+            flush: Box::new([(base, Kind::Int), (base + 1, Kind::Int)]),
+            cache: Default::default(),
+            sig: 0,
+        };
+        // SAFETY: as in `fake_add`.
+        unsafe {
+            (*ctx).put(0, 10);
+            (*ctx).put(1, 20);
+            let st = rt_call(ctx, &raw const desc);
+            assert_eq!(st, CALL_RETURNED);
+            assert_eq!(rt_load(ctx, u32::from(d), Kind::Int as u32), 1);
+            let v = (*ctx).get(0);
+            rt_return(ctx, Kind::Int as u32, v)
+        }
+    }
+    let (main, add) = (chunk(m, p, "main"), chunk(m, p, "add"));
+    *add.native.code.borrow_mut() = Some(code(fake_add, start_pc(&add), Vec::new()));
+    let callee = p.fn_by_name("add").unwrap();
+    PLAN.set((callee.0, main.nregs - 2, 0));
+    for func in [fake_main_scalar as NativeFn, fake_main_mismatch] {
+        let mut fiber = fiber_for(m, &main);
+        let c = code(func, 0, Vec::new());
+        match m.run_native(&mut fiber, &c, 0) {
+            Enter::Done(Value::Int(30)) => {}
+            other => panic!("unexpected result: {:?}", matches!(other, Enter::Done(_))),
+        }
+        assert!(fiber.frames.is_empty());
+    }
+    *add.native.code.borrow_mut() = None;
+}
+
 /// `rt_call` that is refused (no code, no budget, no depth) has done nothing but write the
 /// arguments: no frame, no charge.
 fn a_refused_call_charges_nothing_and_pushes_nothing(m: &mut Machine, p: &Program) {
@@ -170,6 +247,7 @@ fn a_refused_call_charges_nothing_and_pushes_nothing(m: &mut Machine, p: &Progra
         f: callee.0,
         d: 0,
         base,
+        ret_kind: 0,
         flush: Box::new([(base, Kind::Int), (base + 1, Kind::Int)]),
         cache: Default::default(),
         sig: 0,
@@ -370,6 +448,7 @@ fn fast_desc(f: FnId, base: u16, d: u16) -> CallDesc {
         f: f.0,
         d,
         base,
+        ret_kind: 0,
         flush: Box::new([(base, Kind::Int), (base + 1, Kind::Int)]),
         cache: Default::default(),
         sig: fast_sig(&[Kind::Int, Kind::Int], Kind::Int),
@@ -520,6 +599,7 @@ fn a_chain_of_exits_settles_every_frame_from_the_inside_out(m: &mut Machine, p: 
 fn the_helpers_drive_clean() {
     let (mut m, p) = machine();
     a_call_through_the_helpers_survives_the_register_file_moving(&mut m, &p);
+    a_scalar_call_returns_payload_directly_and_falls_back_on_mismatch(&mut m, &p);
     a_refused_call_charges_nothing_and_pushes_nothing(&mut m, &p);
     the_helpers_test_tags_and_never_touch_a_boxed_value(&mut m, &p);
     a_return_of_a_boxed_register_copies_or_moves_it(&mut m, &p);
