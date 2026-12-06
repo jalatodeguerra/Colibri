@@ -21,6 +21,7 @@ tests/golden/messages/names_reserved_err.colibri
 tests/golden/messages/names_reserved_ok.colibri
 tests/golden/messages/names_reserved_param.colibri
 tests/golden/messages/names_reserved_some.colibri
+tests/golden/messages/or_handler_block_after_arrow.colibri
 tests/golden/messages/syntax_and_or_words.colibri
 tests/golden/messages/syntax_elif.colibri
 tests/golden/messages/syntax_field_named_own.colibri
