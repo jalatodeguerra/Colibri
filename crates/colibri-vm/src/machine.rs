@@ -51,6 +51,10 @@ pub struct NativeStats {
     /// instrumentation, see `Machine::set_native_instrument`; an instruction that then left
     /// native code at its own pc, to be run again by the interpreter, is counted too).
     pub insns: u64,
+    /// Calls from native code to native code through the scalar entry (the callee's frame was
+    /// pushed and popped by helpers, and its arguments and result never touched the register
+    /// file).
+    pub fast_calls: u64,
 }
 
 /// Whether this build has the native tier.

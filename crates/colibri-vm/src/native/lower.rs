@@ -23,8 +23,9 @@ use cranelift_module::{Linkage, Module};
 use super::analysis::{Analysis, Reg, Slot, State, Step, Why, landing};
 use super::helpers;
 use super::{
-    CALL_EXITED, CALL_RERUN, CALL_RETURNED, CallDesc, EXIT, EntryDesc, ExitDesc, Kind, MAX_REGS,
-    NativeCode, NativeCtx, THROW,
+    CALL_EXITED, CALL_RERUN, CALL_RETURNED, CallDesc, EXIT, EntryDesc, ExitDesc, FAST_ENTRY,
+    FastInfo, FnSig, Kind, MAX_FAST_PARAMS, MAX_REGS, NativeCode, NativeCtx, NativeFn, RETURNED,
+    THROW, fast_sig, start_pc,
 };
 use crate::bytecode::{Chunk, Op, Site};
 use crate::native::jit::JitHandle;
@@ -50,6 +51,14 @@ struct Pending {
     desc: usize,
     flush: Vec<(Reg, Kind)>,
     status: u32,
+    after_call: bool,
+}
+
+/// The scalar entry a chunk is compiled with: the kinds of its parameters and of its result.
+#[derive(Clone, Debug)]
+pub(crate) struct FastRequest {
+    pub params: Vec<Kind>,
+    pub ret: Kind,
 }
 
 struct Sigs {
@@ -60,12 +69,24 @@ struct Sigs {
     ret: SigRef,
     ret_mem: SigRef,
     hooks: SigRef,
+    push: SigRef,
+    pop: SigRef,
+    settle: SigRef,
+    /// The machine function of a compiled chunk, for a call through its scalar entry.
+    fast: SigRef,
 }
 
 struct Lower<'a, 'b> {
     b: FunctionBuilder<'b>,
     an: &'a Analysis<'a>,
     ctx: Value,
+    /// The entry index the function was called with.
+    entryv: Value,
+    /// The arguments of the scalar entry.
+    fast_args: [Value; MAX_FAST_PARAMS],
+    /// The kind of the result, when the function has a scalar entry (a `Return` then has a way
+    /// to deliver it in the context).
+    fast_ret: Option<Kind>,
     vars: Vec<[Variable; 3]>,
     bv: Variable,
     blocks: HashMap<usize, Block>,
@@ -78,6 +99,8 @@ struct Lower<'a, 'b> {
     /// Offsets of the fields of `NativeCtx` that native code reads and writes.
     off_budget: i32,
     off_exit: i32,
+    off_after: i32,
+    off_stack_lo: i32,
     off_scratch: i32,
     off_hooks: i32,
     #[cfg_attr(not(feature = "native-test-env"), allow(dead_code))]
@@ -107,10 +130,11 @@ pub(crate) fn compile(
     jit: &Rc<JitHandle>,
     entries: &[(u32, Vec<Option<Kind>>)],
     refused_before: &[u32],
-    arities: &[u16],
+    sigs: &[FnSig],
+    fast: Option<&FastRequest>,
     instr: Instrument,
 ) -> Result<NativeCode, Declined> {
-    let mut an = Analysis::new(chunk, arities);
+    let mut an = Analysis::new(chunk, sigs);
     // The entries worth having, with their states.
     let mut states = Vec::new();
     let mut descs: Vec<Box<EntryDesc>> = Vec::new();
@@ -130,6 +154,16 @@ pub(crate) fn compile(
         }));
         snapshots.push((*pc, kinds.clone()));
     }
+    // The scalar entry: its parameters arrive in variables, at the function's first instruction.
+    let start = start_pc(chunk) as usize;
+    let fast = fast.filter(|req| {
+        let st = an.fast_entry_state(start, &req.params);
+        let worth = profitable(&an, start, &st);
+        if worth {
+            states.push((start, st));
+        }
+        worth
+    });
     if states.is_empty() {
         return Err(Declined::Other("no entry that is worth it".into()));
     }
@@ -143,6 +177,9 @@ pub(crate) fn compile(
     let mut sig = module.make_signature();
     sig.params.push(AbiParam::new(I64));
     sig.params.push(AbiParam::new(I32));
+    for _ in 0..MAX_FAST_PARAMS {
+        sig.params.push(AbiParam::new(I64));
+    }
     sig.returns.push(AbiParam::new(I32));
     ctx.func.signature = sig.clone();
     let n = jit.counter.get();
@@ -157,6 +194,11 @@ pub(crate) fn compile(
         b.switch_to_block(entry_block);
         let ctxv = b.block_params(entry_block)[0];
         let entryv = b.block_params(entry_block)[1];
+        let fast_args = [
+            b.block_params(entry_block)[2],
+            b.block_params(entry_block)[3],
+            b.block_params(entry_block)[4],
+        ];
         let sigs = Sigs {
             entry: imp(&mut b, &sig_of(&sig, &[I64, I64], Some(I32))),
             load: imp(&mut b, &sig_of(&sig, &[I64, I32, I32], Some(I32))),
@@ -165,6 +207,10 @@ pub(crate) fn compile(
             ret: imp(&mut b, &sig_of(&sig, &[I64, I32, I64], Some(I32))),
             ret_mem: imp(&mut b, &sig_of(&sig, &[I64, I32, I32], Some(I32))),
             hooks: imp(&mut b, &sig_of(&sig, &[I64], Some(I32))),
+            push: imp(&mut b, &sig_of(&sig, &[I64, I64], Some(I64))),
+            pop: imp(&mut b, &sig_of(&sig, &[I64], Some(I32))),
+            settle: imp(&mut b, &sig_of(&sig, &[I64], Some(I32))),
+            fast: imp(&mut b, &sig),
         };
         let nregs = an.nregs;
         let mut vars = Vec::with_capacity(nregs);
@@ -176,6 +222,9 @@ pub(crate) fn compile(
             b,
             an: &an,
             ctx: ctxv,
+            entryv,
+            fast_args,
+            fast_ret: fast.map(|r| r.ret),
             vars,
             bv,
             blocks: HashMap::new(),
@@ -188,13 +237,15 @@ pub(crate) fn compile(
             }],
             calls: Vec::new(),
             pending: Vec::new(),
-            off_budget: std::mem::offset_of!(NativeCtx, budget) as i32,
+            off_budget: std::mem::offset_of!(NativeCtx, left) as i32,
             off_exit: std::mem::offset_of!(NativeCtx, exit_idx) as i32,
+            off_after: std::mem::offset_of!(NativeCtx, exit_after_call) as i32,
+            off_stack_lo: std::mem::offset_of!(NativeCtx, stack_lo) as i32,
             off_scratch: std::mem::offset_of!(NativeCtx, scratch) as i32,
             off_hooks: std::mem::offset_of!(NativeCtx, hooks_pending) as i32,
             instr,
         };
-        lw.prologue(entryv, &descs);
+        lw.prologue(entryv, &descs, fast.map(|r| (start, r.params.as_slice())));
         lw.body();
         lw.emit_pending();
         lw.b.seal_all_blocks();
@@ -215,12 +266,17 @@ pub(crate) fn compile(
         .finalize_definitions()
         .map_err(|e| Declined::Other(e.to_string()))?;
     let ptr = module.get_finalized_function(id);
-    // SAFETY: `ptr` is the finalized function that was just defined with the signature
-    // `extern "C" fn(*mut NativeCtx, u32) -> u32`; it stays valid while `jit` (kept in the
+    // SAFETY: `ptr` is the finalized function that was just defined with the signature of
+    // `NativeFn`; it stays valid while `jit` (kept in the
     // returned `NativeCode`) is alive.
-    let func: extern "C" fn(*mut NativeCtx, u32) -> u32 = unsafe { std::mem::transmute(ptr) };
+    let func: NativeFn = unsafe { std::mem::transmute(ptr) };
     Ok(NativeCode {
         func,
+        fast: fast.map(|r| FastInfo {
+            sig: fast_sig(&r.params, r.ret),
+            params: r.params.clone(),
+            deopts: std::cell::Cell::new(0),
+        }),
         entries: descs,
         exits,
         _calls: calls,
@@ -380,20 +436,17 @@ impl<'a, 'b> Lower<'a, 'b> {
     // ---- the budget ----
 
     fn store_budget(&mut self) {
-        let p = self
-            .b
-            .ins()
-            .load(I64, MemFlagsData::trusted(), self.ctx, self.off_budget);
         let v = self.b.use_var(self.bv);
-        self.b.ins().store(MemFlagsData::trusted(), v, p, 0);
+        self.b
+            .ins()
+            .store(MemFlagsData::trusted(), v, self.ctx, self.off_budget);
     }
 
     fn load_budget(&mut self) {
-        let p = self
+        let v = self
             .b
             .ins()
             .load(I64, MemFlagsData::trusted(), self.ctx, self.off_budget);
-        let v = self.b.ins().load(I64, MemFlagsData::trusted(), p, 0);
         self.b.def_var(self.bv, v);
     }
 
@@ -416,6 +469,18 @@ impl<'a, 'b> Lower<'a, 'b> {
 
     /// A cold block that leaves native code with `status`, the frame going on at `pc`.
     fn exit_block(&mut self, pc: u32, deopt: bool, flush: Vec<(Reg, Kind)>, status: u32) -> Block {
+        self.exit_block_after(pc, deopt, flush, status, false)
+    }
+
+    /// An exit block; `after_call` when the frame leaves because a callee it called left.
+    fn exit_block_after(
+        &mut self,
+        pc: u32,
+        deopt: bool,
+        flush: Vec<(Reg, Kind)>,
+        status: u32,
+        after_call: bool,
+    ) -> Block {
         let block = self.b.create_block();
         self.b.set_cold_block(block);
         let desc = self.exits.len();
@@ -429,6 +494,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             desc,
             flush,
             status,
+            after_call,
         });
         block
     }
@@ -446,6 +512,10 @@ impl<'a, 'b> Lower<'a, 'b> {
             self.b
                 .ins()
                 .store(MemFlagsData::trusted(), idx, self.ctx, self.off_exit);
+            let after = self.iconst(I64, i64::from(p.after_call));
+            self.b
+                .ins()
+                .store(MemFlagsData::trusted(), after, self.ctx, self.off_after);
             let st = self.iconst(I32, i64::from(p.status));
             self.b.ins().return_(&[st]);
         }
@@ -522,9 +592,30 @@ impl<'a, 'b> Lower<'a, 'b> {
 
     // ---- the function ----
 
-    fn prologue(&mut self, entry: Value, descs: &[Box<EntryDesc>]) {
+    fn prologue(&mut self, entry: Value, descs: &[Box<EntryDesc>], fast: Option<(usize, &[Kind])>) {
         // The budget counter lives in a variable from here to the exit.
         self.load_budget();
+        // The scalar entry: the parameters arrive in registers (as payloads), nothing is loaded
+        // from the frame.
+        if let Some((start, params)) = fast {
+            let blk = self.b.create_block();
+            let rest = self.b.create_block();
+            let is_fast = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, entry, i64::from(FAST_ENTRY));
+            self.b.ins().brif(is_fast, blk, &[], rest, &[]);
+            self.b.switch_to_block(blk);
+            for (r, &k) in params.iter().enumerate() {
+                if self.an.live_in[start].has(r as Reg) {
+                    let a = self.fast_args[r];
+                    self.def_payload(r as Reg, k, a);
+                }
+            }
+            let t = self.block(start);
+            self.b.ins().jump(t, &[]);
+            self.b.switch_to_block(rest);
+        }
         let mut switch = Switch::new();
         let mut stubs = Vec::new();
         for i in 0..descs.len() {
@@ -902,6 +993,19 @@ impl<'a, 'b> Lower<'a, 'b> {
             }
             Op::Return { s } | Op::ReturnCopy { s } => {
                 let copy = matches!(op, Op::ReturnCopy { .. });
+                if let Some(rk) = self.fast_ret {
+                    let fast_blk = self.b.create_block();
+                    let regular = self.b.create_block();
+                    let entry = self.entryv;
+                    let is_fast =
+                        self.b
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, entry, i64::from(FAST_ENTRY));
+                    self.b.ins().brif(is_fast, fast_blk, &[], regular, &[]);
+                    self.b.switch_to_block(fast_blk);
+                    self.fast_return(pc, pre, Some(s), rk);
+                    self.b.switch_to_block(regular);
+                }
                 self.store_budget();
                 let ctx = self.ctx;
                 let st = if let Some(k) = pre
@@ -929,6 +1033,19 @@ impl<'a, 'b> Lower<'a, 'b> {
                 return false;
             }
             Op::ReturnUnit => {
+                if let Some(rk) = self.fast_ret {
+                    let fast_blk = self.b.create_block();
+                    let regular = self.b.create_block();
+                    let entry = self.entryv;
+                    let is_fast =
+                        self.b
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, entry, i64::from(FAST_ENTRY));
+                    self.b.ins().brif(is_fast, fast_blk, &[], regular, &[]);
+                    self.b.switch_to_block(fast_blk);
+                    self.fast_return(pc, pre, None, rk);
+                    self.b.switch_to_block(regular);
+                }
                 self.store_budget();
                 let ctx = self.ctx;
                 let kind = self.iconst(I32, Kind::Unit as i64);
@@ -1014,7 +1131,68 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.switch_to_block(cont);
     }
 
+    /// `Return` in a function entered through its scalar entry: the result (`s`, or `()` when
+    /// `None`) goes to the context's first scratch slot, and the frame is popped by a helper
+    /// that writes nothing to the register file. A result that is not of the kind the entry
+    /// promised (it never is, for checked code) leaves at the return, to be made by the
+    /// interpreter. Ends the current block.
+    fn fast_return(&mut self, pc: usize, pre: &State, s: Option<Reg>, rk: Kind) {
+        match s {
+            Some(s) => match pre.get(s).kind() {
+                Some(k) if k == rk => {
+                    let v = self.payload(s, k);
+                    self.store_scratch(0, v);
+                }
+                Some(_) => {
+                    self.exit_now(pc, pre, true);
+                    return;
+                }
+                None => {
+                    // In memory: tag-tested, like every value that enters native code.
+                    self.load(pc, pre, s, rk);
+                    let v = self.payload(s, rk);
+                    self.store_scratch(0, v);
+                }
+            },
+            None if rk != Kind::Unit => {
+                self.exit_now(pc, pre, true);
+                return;
+            }
+            None => {}
+        }
+        self.store_budget();
+        let ctx = self.ctx;
+        let inst = {
+            let f = self
+                .b
+                .ins()
+                .iconst(I64, helpers::rt_pop_fast as *const () as usize as i64);
+            self.b.ins().call_indirect(self.sigs.pop, f, &[ctx])
+        };
+        let st = self.b.inst_results(inst)[0];
+        self.b.ins().return_(&[st]);
+    }
+
     fn call(&mut self, pc: usize, pre: &State, d: Reg, base: Reg, f: u32) {
+        let fsig = self.an.sigs.get(f as usize).copied();
+        // The kind the result is expected to have (the analysis defined `d` with it), and whether
+        // anything reads it.
+        let kret = fsig.and_then(|s| s.ret);
+        let arity = fsig.map_or(0, |s| usize::from(s.arity));
+        let result_live = self.an.live_in.get(pc + 1).is_some_and(|l| l.has(d));
+        // A call through the scalar entry needs every argument in a variable.
+        let fast = kret.and_then(|rk| {
+            if arity > MAX_FAST_PARAMS || usize::from(base) + arity > self.an.nregs {
+                return None;
+            }
+            let mut args = Vec::new();
+            for i in 0..arity {
+                let r = base + i as Reg;
+                args.push((r, pre.get(r).kind()?));
+            }
+            let kinds: Vec<Kind> = args.iter().map(|a| a.1).collect();
+            Some((fast_sig(&kinds, rk), args))
+        });
         // What the callee reads: the dirty registers from `base` up.
         let mut flush = Vec::new();
         for r in usize::from(base)..self.an.nregs {
@@ -1025,21 +1203,130 @@ impl<'a, 'b> Lower<'a, 'b> {
                 flush.push((r as Reg, k));
             }
         }
-        for (i, &(r, k)) in flush.iter().enumerate() {
-            let v = self.payload(r, k);
-            self.store_scratch(i, v);
-        }
+        // Every dirty register below the window, from the state before the call: the landing pad of
+        // the call may read one that the normal path redefines before reading it (a `defer`).
+        let after: Vec<(Reg, Kind)> = (0..usize::from(base).min(self.an.nregs))
+            .filter_map(|r| {
+                let s = pre.get(r as Reg);
+                s.kind().filter(|_| s.dirty()).map(|k| (r as Reg, k))
+            })
+            .collect();
         let desc = Box::new(CallDesc {
             pc: pc as u32,
             f,
             d,
             base,
-            flush: flush.into_boxed_slice(),
+            flush: flush.clone().into_boxed_slice(),
+            cache: std::cell::Cell::new(super::FastSlot::default()),
+            sig: fast.as_ref().map_or(0, |f| f.0),
         });
         let desc_ptr = std::ptr::from_ref::<CallDesc>(&*desc) as usize as i64;
         self.calls.push(desc);
-        self.store_budget();
+        let join = self.b.create_block();
+        // The callee left its frame for the interpreter, or threw: this frame goes on after the
+        // call, and does not write back what is at or above the callee's window.
+        let exited = self.exit_block_after((pc + 1) as u32, false, after.clone(), EXIT, true);
+        let threw = self.exit_block_after((pc + 1) as u32, false, after.clone(), THROW, true);
+        let slow = self.b.create_block();
         let ctx = self.ctx;
+
+        if let (Some((_, args)), Some(rk)) = (&fast, kret) {
+            let mut vals = Vec::new();
+            for &(r, k) in args {
+                vals.push(self.payload(r, k));
+            }
+            while vals.len() < MAX_FAST_PARAMS {
+                vals.push(self.iconst(I64, 0));
+            }
+            // The native stack: a call is made only from within half the budget either side of
+            // where the fiber began, as `rt_call` tests; beyond it the interpreter goes on with
+            // heap frames.
+            let sp = self.b.ins().get_stack_pointer(I64);
+            let lo = self
+                .b
+                .ins()
+                .load(I64, MemFlagsData::trusted(), ctx, self.off_stack_lo);
+            let span = self
+                .b
+                .ins()
+                .load(I64, MemFlagsData::trusted(), ctx, self.off_stack_lo + 8);
+            let off = self.b.ins().isub(sp, lo);
+            let near = self.b.ins().icmp(IntCC::UnsignedGreaterThan, off, span);
+            let room = self.b.create_block();
+            let refused = self.b.create_block();
+            self.b.set_cold_block(refused);
+            let fp_slot = self.b.create_block();
+            self.b.append_block_param(fp_slot, I64);
+            let zero = self.iconst(I64, 0);
+            self.b.ins().brif(near, fp_slot, &[zero.into()], room, &[]);
+            self.b.switch_to_block(room);
+            self.store_budget();
+            let dp = self.iconst(I64, desc_ptr);
+            let fpv = self.helper(
+                self.sigs.push,
+                helpers::rt_push as *const () as usize,
+                &[ctx, dp],
+            );
+            self.b.ins().jump(fp_slot, &[fpv.into()]);
+            self.b.switch_to_block(fp_slot);
+            let fp = self.b.block_params(fp_slot)[0];
+            let go = self.b.create_block();
+            let usable = self.b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, fp, 1);
+            self.b.ins().brif(usable, go, &[], refused, &[]);
+
+            self.b.switch_to_block(go);
+            let entry = self.iconst(I32, i64::from(FAST_ENTRY));
+            let inst = self.b.ins().call_indirect(
+                self.sigs.fast,
+                fp,
+                &[ctx, entry, vals[0], vals[1], vals[2]],
+            );
+            let st = self.b.inst_results(inst)[0];
+            // The callee charged the budget (and so did what it called).
+            self.load_budget();
+            let returned = self.b.create_block();
+            let left = self.b.create_block();
+            self.b.set_cold_block(left);
+            let ok = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, st, i64::from(RETURNED));
+            self.b.ins().brif(ok, returned, &[], left, &[]);
+
+            self.b.switch_to_block(returned);
+            if result_live {
+                let v = self.load_scratch(0);
+                self.def_payload(d, rk, v);
+            }
+            self.b.ins().jump(join, &[]);
+
+            // The callee left or threw, with its registers still in the context: it is written
+            // into its frame before this one's go out.
+            self.b.switch_to_block(left);
+            let _ = self.helper(
+                self.sigs.settle,
+                helpers::rt_settle as *const () as usize,
+                &[ctx],
+            );
+            let is_exit = self.b.ins().icmp_imm_s(IntCC::Equal, st, i64::from(EXIT));
+            self.b.ins().brif(is_exit, exited, &[], threw, &[]);
+
+            // Not made (0), or a helper panicked (1).
+            self.b.switch_to_block(refused);
+            let panicked = self.b.ins().icmp_imm_s(IntCC::Equal, fp, 1);
+            let fail = self.exit_block(u32::MAX, false, Vec::new(), THROW);
+            self.b.ins().brif(panicked, fail, &[], slow, &[]);
+        } else {
+            self.b.ins().jump(slow, &[]);
+        }
+
+        // The call through the frame helpers: the interpreter's own entry of the callee.
+        self.b.switch_to_block(slow);
+        for (i, &(r, k)) in flush.iter().enumerate() {
+            let v = self.payload(r, k);
+            self.store_scratch(i, v);
+        }
+        self.store_budget();
         let dp = self.iconst(I64, desc_ptr);
         let st = self.helper(
             self.sigs.call,
@@ -1068,24 +1355,33 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.set_cold_block(more);
         self.b.ins().brif(is_rerun, rerun, &[], more, &[]);
         self.b.switch_to_block(more);
-        // The callee left its frame for the interpreter, or threw: this frame goes on after the
-        // call, and does not write back what is at or above the callee's window.
-        // Every dirty register below the window, from the state before the call: the landing pad of
-        // the call may read one that the normal path redefines before reading it (a `defer`).
-        let after: Vec<(Reg, Kind)> = (0..usize::from(base).min(self.an.nregs))
-            .filter_map(|r| {
-                let s = pre.get(r as Reg);
-                s.kind().filter(|_| s.dirty()).map(|k| (r as Reg, k))
-            })
-            .collect();
-        let exited = self.exit_block((pc + 1) as u32, false, after.clone(), EXIT);
-        let threw = self.exit_block((pc + 1) as u32, false, after, THROW);
         let is_exit = self
             .b
             .ins()
             .icmp_imm_s(IntCC::Equal, st, i64::from(CALL_EXITED));
         self.b.ins().brif(is_exit, exited, &[], threw, &[]);
+
+        // Made: the result is in the register file. A result of the kind the analysis gave `d`
+        // is loaded; when it is another, the call is done and the frame goes on after it.
         self.b.switch_to_block(cont);
+        if result_live && let Some(rk) = kret {
+            let reg = self.iconst(I32, i64::from(d));
+            let kind = self.iconst(I32, rk as i64);
+            let ok = self.helper(
+                self.sigs.load,
+                helpers::rt_load as *const () as usize,
+                &[ctx, reg, kind],
+            );
+            let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+            let leave = self.exit_block((pc + 1) as u32, true, after, EXIT);
+            let fine = self.b.create_block();
+            self.b.ins().brif(bad, leave, &[], fine, &[]);
+            self.b.switch_to_block(fine);
+            let v = self.load_scratch(0);
+            self.def_payload(d, rk, v);
+        }
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(join);
     }
 }
 
