@@ -530,6 +530,7 @@ impl<'a> Fmt<'a> {
                     }
                     ([], Some(tail)) if handler.span == tail.span => {
                         parts.push(text("=> "));
+                        parts.push(self.take_leading(tail.span.start));
                         parts.push(self.expr(tail));
                     }
                     _ => parts.push(self.block(handler)),
@@ -650,7 +651,7 @@ impl<'a> Fmt<'a> {
             let last_arm = i + 1 == arms.len();
             let joined = run.is_some()
                 && !self.gap_blank(prev_end, arm.span.start)
-                && !self.has_comment_between(prev_end, arm.span.start);
+                && !self.has_own_line_comment_between(prev_end, arm.span.start);
             if !joined {
                 run = None;
             }

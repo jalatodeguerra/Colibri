@@ -5,7 +5,8 @@ use colibri_runtime as colibri;
 
 // A memory limit needs the counting allocator.
 #[global_allocator]
-static ALLOC: colibri::CountingAlloc<std::alloc::System> = colibri::CountingAlloc(std::alloc::System);
+static ALLOC: colibri::CountingAlloc<std::alloc::System> =
+    colibri::CountingAlloc(std::alloc::System);
 
 fn run(source: &str) -> String {
     let out = colibri::SharedBuffer::new();
@@ -379,7 +380,8 @@ fn main() {
 
 #[test]
 fn shared_dag_hits_node_limit_instead_of_hanging() {
-    let out = run_limited(r#"import json
+    let out = run_limited(
+        r#"import json
 
 enum Tree { Leaf(int), Node(Tree, Tree) }
 
@@ -408,7 +410,8 @@ fn main() {
     print(json.encode(t).is_err())
     print(json.pretty(t).is_err())
 }
-"#);
+"#,
+    );
     assert_eq!(out, "true\ntrue\ntrue\ntrue\ntrue\n");
 
     // Two distinct 40-level shared DAGs fail cleanly on `==` and `.hash()` instead of hanging.
@@ -467,7 +470,10 @@ fn main() {
 "#;
     assert_eq!(run(src), "true\ntrue\ntrue\ntrue\ntrue\ntrue\n");
     // The cap is still there under a limit.
-    let out = run_limited(&src.replace("print(", "print(true || ").replace("true || (json.encode(a) or \"\").len() > 1000000", "json.encode(a).is_err()"));
+    let out = run_limited(&src.replace("print(", "print(true || ").replace(
+        "true || (json.encode(a) or \"\").len() > 1000000",
+        "json.encode(a).is_err()",
+    ));
     assert!(out.starts_with("true\n"), "{out}");
 }
 

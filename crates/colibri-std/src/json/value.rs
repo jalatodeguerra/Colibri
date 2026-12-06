@@ -99,7 +99,8 @@ impl std::fmt::Debug for Jv {
 impl PartialEq for Jv {
     /// Structural equality (see the module docs), with a loop and an explicit stack.
     fn eq(&self, other: &Jv) -> bool {
-        self.eq_checked(other, usize::MAX).unwrap_or_else(|m| panic!("{m}"))
+        self.eq_checked(other, usize::MAX)
+            .unwrap_or_else(|m| panic!("{m}"))
     }
 }
 
@@ -498,7 +499,8 @@ impl HostType for Jv {
         // class can customise both (`TypeBuilder::show` and `eq`).
         d.show(|this: &Jv| this.show());
         d.eq_cx(|cx: &Ctx, a: &Jv, b: &Jv| {
-            a.eq_checked(b, super::node_cap(cx)).unwrap_or_else(|m| panic!("{m}"))
+            a.eq_checked(b, super::node_cap(cx))
+                .unwrap_or_else(|m| panic!("{m}"))
         });
         d.hash_cx(|cx: &Ctx, this: &Jv| this.hash64(super::node_cap(cx)));
         // The compact JSON text, as `json.encode(v)` writes it.
