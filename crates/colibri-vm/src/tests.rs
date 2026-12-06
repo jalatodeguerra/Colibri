@@ -262,7 +262,7 @@ fn shapes(version: &str) -> String {
 fn cache_of(chunk: &crate::bytecode::Chunk) -> Option<crate::bytecode::IcEntry> {
     use crate::bytecode::Site;
     chunk.sites.iter().find_map(|s| match s {
-        Site::Iface(i) => Some(i.cache.get()),
+        Site::Iface(i) => Some(i.cache.iter().find_map(std::cell::Cell::get)),
         _ => None,
     })?
 }

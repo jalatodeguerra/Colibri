@@ -517,18 +517,18 @@ fn main() {
 /// in the interpreter with identical output, trace, and steps.
 #[test]
 fn deopt_limit_exhaustion_disables_entry_cleanly() {
-    let src_always = "fn work(n: int, xs: List[int]) -> int {
+    let src_always = "fn work(n: int, m: Map[int, int]) -> int {
     let mut sum = 0
     for i in 0..n {
         let a = i + 1
         let b = a * 2
         sum += b
-        xs.push(i)
+        m[i % 16] = i
     }
-    return sum + xs.len()
+    return sum + m.len()
 }
 fn main() {
-    print(work(150, []))
+    print(work(150, {:}))
 }
 ";
     let (o, stats) = compare(src_always, None, 10_000);
@@ -539,7 +539,7 @@ fn main() {
     assert_eq!(stats.deopts, 66, "{stats:?}");
     assert_eq!(stats.entries, 66, "{stats:?}");
 
-    let src_auto = src_always.replace("work(150, [])", "work(1200, [])");
+    let src_auto = src_always.replace("work(150, {:})", "work(1200, {:})");
     let (o, auto_stats) = compare_auto(&src_auto, None, 10_000);
     assert_eq!(o.panic, None);
     assert!(auto_stats.compiled > 0, "{auto_stats:?}");
@@ -652,5 +652,173 @@ fn main() {
         auto_stats.compiled > 0 && auto_stats.entries > 0,
         "{auto_stats:?}"
     );
+}
+
+#[test]
+fn hot_list_operations_run_natively_and_match_interpreter() {
+    let src_small = "fn bench_lists(n: int, xs: List[int], fs: List[float], bs: List[bool]) -> int {
+    let mut fv = 0.5
+    for i in 0..n {
+        xs.push(i * 2)
+        fs.push(fv)
+        fv += 0.25
+        bs.push(i % 2 == 0)
+    }
+    let m = xs.len()
+    for i in 0..m {
+        xs[i] = xs[i] + 1
+        fs[i] = fs[i] + 1.25
+        bs[i] = !bs[i]
+    }
+    let mut acc = 0
+    let mut facc = 0.0
+    for i in 0..xs.len() {
+        let v = xs[i]
+        let f = fs[i]
+        if bs[i] {
+            acc += v
+            facc += f
+        } else {
+            acc += v + 1
+        }
+    }
+    if facc > 10.0 {
+        acc += 1
+    }
+    return acc + xs.len() + fs.len() + bs.len()
+}
+fn main() {
+    print(bench_lists(60, [], [], []))
+}
+";
+    let compiled = compile_source(src_small).expect("compiles");
+    let dis = compiled
+        .into_iter()
+        .find(|(name, _)| name == "bench_lists")
+        .expect("bench_lists")
+        .1;
+    assert!(dis.contains("ListPush "), "expected Op::ListPush:\n{dis}");
+    assert!(dis.contains("ListLen "), "expected Op::ListLen:\n{dis}");
+    assert!(dis.contains("ListGetAt "), "expected Op::ListGetAt:\n{dis}");
+    assert!(dis.contains("ListSetAt "), "expected Op::ListSetAt:\n{dis}");
+
+    let (o, stats) = compare(src_small, None, 10_000);
+    assert_eq!(o.panic, None);
+    assert!(stats.compiled > 0, "{stats:?}\n{dis}");
+    ran_natively(stats, "bench_lists Always");
+    for budget in (0..=o.steps + 2).step_by(13).chain([o.steps - 1, o.steps]) {
+        compare(src_small, Some(budget), 10_000);
+    }
+
+    let src_auto = src_small.replace("bench_lists(60", "bench_lists(1200");
+    let (o, auto_stats) = compare_auto(&src_auto, None, 10_000);
+    assert_eq!(o.panic, None);
+    ran_natively(auto_stats, "bench_lists Auto");
+
+    // Out-of-bounds and guard panics must exit cleanly at the failing instruction's PC.
+    for panic_src in [
+        "fn get_oob(xs: List[int], idx: int) -> int {\n    let mut s = 0\n    for i in 0..idx {\n        s += xs[i]\n    }\n    return s\n}\nfn main() { print(get_oob([1, 2, 3], 5)) }\n",
+        "fn get_neg(xs: List[int]) -> int => xs[-1]\nfn main() { print(get_neg([1, 2, 3])) }\n",
+        "fn set_oob(xs: List[int], idx: int) -> int {\n    for i in 0..idx {\n        xs[i] = i\n    }\n    return xs.len()\n}\nfn main() { print(set_oob([1, 2], 5)) }\n",
+        "fn set_neg(xs: List[int]) -> int {\n    xs[-1] = 9\n    return xs.len()\n}\nfn main() { print(set_neg([1, 2])) }\n",
+        "fn push_guarded(xs: List[int]) -> int {\n    for _ in xs {\n        xs.push(1)\n    }\n    return xs.len()\n}\nfn main() { print(push_guarded([1, 2])) }\n",
+        "fn set_guarded(xs: List[int]) -> int {\n    for _ in xs {\n        xs[0] = 9\n    }\n    return xs[0]\n}\nfn main() { print(set_guarded([1, 2])) }\n",
+    ] {
+        let (o, _) = compare(panic_src, None, 10_000);
+        assert!(o.panic.is_some(), "expected panic for {panic_src}");
+    }
+}
+
+#[test]
+fn hot_fields_strlen_globals_and_store_local_run_natively() {
+    let src_small = "const SCALE: int = 3
+let FACTOR: int = 5
+struct Pt { x: int, y: float, ok: bool }
+class Node { val: int, weight: float, active: bool }
+fn pick_second[T](a: T, b: T, n: int) -> T {
+    let mut cur = a
+    for i in 0..n {
+        if i % 2 == 0 {
+            cur = b
+        } else {
+            cur = a
+        }
+    }
+    return cur
+}
+fn compute(n: int, p: Pt, node: Node, label: str) -> int {
+    let mut total = 0
+    let mut f = 0.0
+    for i in 0..n {
+        let mut cur = i + SCALE + FACTOR
+        cur = cur + p.x + node.val + label.len()
+        if p.ok && node.active {
+            f += p.y + node.weight
+        }
+        total += cur
+    }
+    return total + int(f) + pick_second(1, 2, n)
+}
+fn main() {
+    let p = Pt { x: 7, y: 1.5, ok: true }
+    let node = Node { val: 11, weight: 2.5, active: true }
+    print(compute(60, p, node, \"colibri\"))
+}
+";
+    let compiled = compile_source(src_small).expect("compiles");
+    let dis = compiled
+        .iter()
+        .find(|(name, _)| name == "compute")
+        .expect("compute")
+        .1
+        .clone();
+    let pick_dis = compiled
+        .iter()
+        .find(|(name, _)| name == "pick_second")
+        .expect("pick_second")
+        .1
+        .clone();
+    assert!(dis.contains("GetField "), "expected Op::GetField:\n{dis}");
+    assert!(dis.contains("ObjGet "), "expected Op::ObjGet:\n{dis}");
+    assert!(dis.contains("StrLen "), "expected Op::StrLen:\n{dis}");
+    assert!(dis.contains("GetGlobal "), "expected Op::GetGlobal:\n{dis}");
+    assert!(
+        pick_dis.contains("StoreLocal "),
+        "expected Op::StoreLocal:\n{pick_dis}"
+    );
+
+    let (o, stats) = compare(src_small, None, 10_000);
+    assert_eq!(o.panic, None);
+    ran_natively(stats, "compute Always");
+    for budget in (0..=o.steps + 2).step_by(9).chain([o.steps - 1, o.steps]) {
+        compare(src_small, Some(budget), 10_000);
+    }
+
+    let src_auto = src_small.replace("compute(60", "compute(1200");
+    let (o, auto_stats) = compare_auto(&src_auto, None, 10_000);
+    assert_eq!(o.panic, None);
+    ran_natively(auto_stats, "compute Auto");
+
+    // Non-scalar elements/fields/globals cleanly exit to the interpreter and match output/steps.
+    let mixed = "const TAG: str = \"go\"
+struct BoxS { s: str, n: int }
+class BoxC { s: str, n: int }
+fn mix(n: int, xs: List[str], bs: BoxS, bc: BoxC) -> int {
+    let mut acc = 0
+    for i in 0..n {
+        let a = xs[i % xs.len()]
+        let b = bs.s
+        let c = bc.s
+        let g = TAG
+        acc += a.len() + b.len() + c.len() + g.len() + bs.n + bc.n
+    }
+    return acc
+}
+fn main() {
+    print(mix(80, [\"ab\", \"cde\"], BoxS { s: \"xy\", n: 2 }, BoxC { s: \"z\", n: 3 }))
+}
+";
+    let (o, _) = compare(mixed, None, 10_000);
+    assert_eq!(o.panic, None);
 }
 

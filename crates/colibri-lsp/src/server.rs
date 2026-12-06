@@ -8,35 +8,42 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use colibri_check::DEFAULT_STACK_BUDGET;
-use colibri_check::package::{DroppedKind, Loaded, normalize};
-use colibri_syntax::{FileId, Severity, SourceMap, format_source};
+use colibri_check::package::{DroppedKind, Loaded, SourceFs, normalize};
+use colibri_syntax::ast::{BindKind, ItemKind, PatKind, StructKind, TopLevel};
+use colibri_syntax::{FileId, Severity, SourceMap, format_source, parse_file};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::notification::{
     DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument,
     LogMessage, Notification as _, PublishDiagnostics, ShowMessage,
 };
 use lsp_types::request::{
-    Completion, DocumentSymbolRequest, Formatting, GotoDefinition, HoverRequest,
-    PrepareRenameRequest, References, Rename, Request as _,
+    CodeActionRequest, Completion, DocumentSymbolRequest, Formatting, GotoDefinition,
+    HoverRequest, PrepareRenameRequest, References, Rename, Request as _, SignatureHelpRequest,
+    WorkspaceSymbolRequest,
 };
 use lsp_types::{
-    CompletionOptions, CompletionResponse, Diagnostic, DiagnosticRelatedInformation,
-    DiagnosticSeverity, DiagnosticTag, DocumentSymbolResponse, GotoDefinitionResponse, Hover,
-    HoverContents, HoverProviderCapability, InitializeParams, Location, LogMessageParams,
-    MarkupContent, MarkupKind, MessageType, OneOf, PublishDiagnosticsParams, RenameOptions,
-    ServerCapabilities, ServerInfo, ShowMessageParams, TextDocumentSyncCapability,
+    CodeActionProviderCapability, CompletionOptions, CompletionResponse, Diagnostic,
+    DiagnosticRelatedInformation, DiagnosticSeverity, DiagnosticTag, DocumentSymbolResponse,
+    GotoDefinitionResponse, Hover, HoverContents, HoverProviderCapability, InitializeParams,
+    Location, LogMessageParams, MarkupContent, MarkupKind, MessageType, OneOf,
+    PublishDiagnosticsParams, RenameOptions, ServerCapabilities, ServerInfo, ShowMessageParams,
+    SignatureHelpOptions, SymbolInformation, SymbolKind, TextDocumentSyncCapability,
     TextDocumentSyncKind, TextEdit, Uri, WorkDoneProgressOptions, WorkspaceEdit,
+    WorkspaceSymbolResponse,
 };
 use serde_json::Value;
 
+use crate::actions;
 use crate::analysis::{
-    Analysis, Overlay, Pending, Reader, Settings, Spec, analyze, analyze_in, canon, coverage,
+    Analysis, Overlay, Pending, Reader, Settings, Spec, analyze, analyze_in, canon,
+    collect_workspace_files, coverage,
 };
 use crate::completion::{self, Env, Kind};
 use crate::convert::{LineIndex, path_to_uri, uri_to_path};
 use crate::rename;
 use crate::resolve::{DefInfo, DefKind, Resolution, Target};
-use crate::symbols::document_symbols;
+use crate::signature;
+use crate::symbols::{document_symbols, pattern_names};
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -104,6 +111,13 @@ pub fn serve(connection: Connection, config: Config) -> Result<(), BoxError> {
             trigger_characters: Some(vec![".".to_string()]),
             ..CompletionOptions::default()
         }),
+        signature_help_provider: Some(SignatureHelpOptions {
+            trigger_characters: Some(vec!["(".to_string(), ",".to_string()]),
+            retrigger_characters: Some(vec![",".to_string()]),
+            ..SignatureHelpOptions::default()
+        }),
+        workspace_symbol_provider: Some(OneOf::Left(true)),
+        code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
         ..ServerCapabilities::default()
     };
     let result = serde_json::json!({
@@ -139,6 +153,8 @@ fn is_document_request(method: &str) -> bool {
         GotoDefinition::METHOD,
         DocumentSymbolRequest::METHOD,
         Completion::METHOD,
+        SignatureHelpRequest::METHOD,
+        CodeActionRequest::METHOD,
         References::METHOD,
         PrepareRenameRequest::METHOD,
         Rename::METHOD,
@@ -189,24 +205,32 @@ struct Server<'c> {
 
 impl<'c> Server<'c> {
     fn new(connection: &'c Connection, config: Config, params: &InitializeParams) -> Self {
-        #[allow(deprecated)]
-        let root = params
-            .workspace_folders
-            .as_ref()
-            .and_then(|f| f.first())
-            .map(|f| uri_to_path(&f.uri))
-            .or_else(|| params.root_uri.as_ref().map(uri_to_path))
-            .map(|p| normalize(&p));
-        let interfaces = interface_paths(params.initialization_options.as_ref(), root.as_deref());
-        let root_shown = root.clone();
-        let root = root.map(|r| canon(&r));
+        let roots_shown: Vec<PathBuf> = match params.workspace_folders.as_ref() {
+            Some(folders) if !folders.is_empty() => folders
+                .iter()
+                .map(|f| normalize(&uri_to_path(&f.uri)))
+                .collect(),
+            _ => {
+                #[allow(deprecated)]
+                params
+                    .root_uri
+                    .as_ref()
+                    .map(|u| vec![normalize(&uri_to_path(u))])
+                    .unwrap_or_default()
+            }
+        };
+        let interfaces = interface_paths(
+            params.initialization_options.as_ref(),
+            roots_shown.first().map(PathBuf::as_path),
+        );
+        let roots: Vec<PathBuf> = roots_shown.iter().map(|r| canon(r)).collect();
         Server {
             connection,
             settings: Settings {
                 stack_budget: config.stack_budget,
                 interfaces,
-                root,
-                root_shown,
+                roots,
+                roots_shown,
             },
             docs: HashMap::new(),
             buffers: HashMap::new(),
@@ -731,7 +755,13 @@ impl<'c> Server<'c> {
         if let Some(doc) = self.docs.get(path) {
             return Some(doc.uri.clone());
         }
-        if let (Some(root), Some(shown)) = (&self.settings.root, &self.settings.root_shown)
+        if let Some((root, shown)) = self
+            .settings
+            .roots
+            .iter()
+            .zip(&self.settings.roots_shown)
+            .filter(|(r, _)| path.starts_with(r))
+            .max_by_key(|(r, _)| r.components().count())
             && let Ok(rest) = path.strip_prefix(root)
         {
             return path_to_uri(&shown.join(rest));
@@ -838,6 +868,9 @@ impl<'c> Server<'c> {
             GotoDefinition::METHOD => self.reply(params, Self::definition),
             DocumentSymbolRequest::METHOD => self.reply(params, Self::document_symbol),
             Completion::METHOD => self.reply(params, Self::completion),
+            SignatureHelpRequest::METHOD => self.reply(params, Self::signature_help),
+            WorkspaceSymbolRequest::METHOD => self.reply(params, Self::workspace_symbol),
+            CodeActionRequest::METHOD => self.reply(params, Self::code_action),
             References::METHOD => self.reply_refusable(params, Self::references),
             PrepareRenameRequest::METHOD => self.reply_refusable(params, Self::prepare_rename),
             Rename::METHOD => self.reply_refusable(params, Self::rename),
@@ -960,6 +993,123 @@ impl<'c> Server<'c> {
         Some(CompletionResponse::Array(items))
     }
 
+    fn signature_help(&self, p: lsp_types::SignatureHelpParams) -> Option<lsp_types::SignatureHelp> {
+        let at = &p.text_document_position_params;
+        let path = key(&at.text_document.uri);
+        let doc = self.source_doc(&path)?;
+        let analysis = self.latest.get(&path)?;
+        let offset = LineIndex::new(&doc.text).offset(at.position);
+        let good = self.good.get(&path).map(|(t, a)| (&**t, &**a));
+        let env = Env {
+            path: &path,
+            analysis,
+            text: &doc.text,
+            good,
+        };
+        signature::signature_help(&env, &self.buffers, &self.settings, offset)
+    }
+
+    fn workspace_symbol(
+        &self,
+        p: lsp_types::WorkspaceSymbolParams,
+    ) -> Option<WorkspaceSymbolResponse> {
+        const WORKSPACE_SYMBOL_CAP: usize = 200;
+        let query = p.query.to_lowercase();
+        let mut out: Vec<SymbolInformation> = Vec::new();
+        let mut seen_files: HashSet<PathBuf> = HashSet::new();
+
+        let mut latest_sorted: Vec<(&PathBuf, &Rc<Analysis>)> = self.latest.iter().collect();
+        latest_sorted.sort_by_key(|(a, _)| *a);
+        let mut seen_ptr: HashSet<*const Analysis> = HashSet::new();
+        for (_, analysis) in latest_sorted {
+            if !seen_ptr.insert(Rc::as_ptr(analysis)) {
+                continue;
+            }
+            for (idx, file) in analysis.program.files.iter().enumerate() {
+                let fid = file.span.file;
+                if analysis.is_std_file(fid) || !analysis.sources.contains(fid) {
+                    continue;
+                }
+                let path = analysis.path_of(fid);
+                let is_dep = analysis
+                    .program
+                    .metas
+                    .get(idx)
+                    .is_some_and(|m| m.dependency);
+                if is_dep && !self.settings.contains(&path) {
+                    continue;
+                }
+                if !seen_files.insert(path.clone()) {
+                    continue;
+                }
+                let Some(uri) = self.uri_of(&path) else {
+                    continue;
+                };
+                let index = analysis.line_index(fid);
+                let text = analysis.sources.text(fid);
+                collect_file_symbols(
+                    file,
+                    text,
+                    &index,
+                    &uri,
+                    &query,
+                    WORKSPACE_SYMBOL_CAP,
+                    &mut out,
+                );
+                if out.len() >= WORKSPACE_SYMBOL_CAP {
+                    return Some(WorkspaceSymbolResponse::Flat(out));
+                }
+            }
+        }
+
+        if !self.settings.roots.is_empty() {
+            let overlay = Overlay::new(&self.buffers);
+            for root in &self.settings.roots {
+                for path in collect_workspace_files(&overlay, root) {
+                    if !seen_files.insert(path.clone()) {
+                        continue;
+                    }
+                    let Ok(text) = overlay.read(&path) else {
+                        continue;
+                    };
+                    let (file, _) = parse_file(FileId(0), &text);
+                    let Some(uri) = self.uri_of(&path) else {
+                        continue;
+                    };
+                    let index = LineIndex::new(&text);
+                    collect_file_symbols(
+                        &file,
+                        &text,
+                        &index,
+                        &uri,
+                        &query,
+                        WORKSPACE_SYMBOL_CAP,
+                        &mut out,
+                    );
+                    if out.len() >= WORKSPACE_SYMBOL_CAP {
+                        return Some(WorkspaceSymbolResponse::Flat(out));
+                    }
+                }
+            }
+        }
+
+        Some(WorkspaceSymbolResponse::Flat(out))
+    }
+
+    fn code_action(&self, p: lsp_types::CodeActionParams) -> Option<lsp_types::CodeActionResponse> {
+        let path = key(&p.text_document.uri);
+        let _doc = self.source_doc(&path)?;
+        let analysis = self.latest.get(&path)?;
+        let file = analysis.file_of(&path)?;
+        Some(actions::code_actions(
+            analysis,
+            file,
+            &p.text_document.uri,
+            p.range,
+            &p.context,
+        ))
+    }
+
     /// Every way the files around a document are read (see [`coverage`]), what every name
     /// resolves to in each reading that can hold the name at the cursor, and the meaning of
     /// the name at the cursor (`None` where there is no name). What references and rename
@@ -1048,6 +1198,25 @@ impl<'c> Server<'c> {
         Ok(Some(out))
     }
 
+    fn root_for_occ(
+        &self,
+        analysis: &Analysis,
+        res: &Resolution,
+        occ: usize,
+        fallback: &Path,
+    ) -> Option<&Path> {
+        if let Target::Def(d) = &res.occs[occ].target
+            && let Some(info) = res.defs.get(d)
+            && let Some(f) = analysis.program.files.get(info.module)
+        {
+            let file = analysis.path_of(f.span.file);
+            if let Some(matched) = self.settings.matching_root(&file) {
+                return Some(matched);
+            }
+        }
+        self.settings.root_for(fallback)
+    }
+
     fn prepare_rename(
         &self,
         p: lsp_types::TextDocumentPositionParams,
@@ -1068,14 +1237,20 @@ impl<'c> Server<'c> {
             res,
             at,
             &pkg.editable,
-            self.settings.root.as_deref(),
+            self.root_for_occ(analysis, res, at, &path),
         )?;
         pkg.refuse_if_incomplete(plan.info)?;
-        pkg.refuse_if_left_out(plan.info, self.settings.root.as_deref())?;
+        pkg.refuse_if_left_out(plan.info, self.settings.root_for(&path))?;
         for a in &pkg.parts[1..] {
             let r = a.resolved();
             if let Some(o) = rename::occ_of_meaning(a, r, what) {
-                rename::plan(a, r, o, &pkg.editable, self.settings.root.as_deref())?;
+                rename::plan(
+                    a,
+                    r,
+                    o,
+                    &pkg.editable,
+                    self.root_for_occ(a, r, o, &path),
+                )?;
             }
         }
         let span = res.occs[at].span;
@@ -1101,15 +1276,16 @@ impl<'c> Server<'c> {
         pkg.refuse_if_broken(&path)?;
         let analysis = &pkg.parts[0];
         let res = analysis.resolved();
+        let at = pkg.at.expect("a name has an occurrence");
         let plan = rename::plan(
             analysis,
             res,
-            pkg.at.expect("a name has an occurrence"),
+            at,
             &pkg.editable,
-            self.settings.root.as_deref(),
+            self.root_for_occ(analysis, res, at, &path),
         )?;
         pkg.refuse_if_incomplete(plan.info)?;
-        pkg.refuse_if_left_out(plan.info, self.settings.root.as_deref())?;
+        pkg.refuse_if_left_out(plan.info, self.settings.root_for(&path))?;
         rename::check_new_name(plan.info, &p.new_name)?;
         let old_name = plan.info.name.clone();
         if p.new_name == old_name {
@@ -1125,7 +1301,13 @@ impl<'c> Server<'c> {
                 per_analysis.push(None);
                 continue;
             };
-            let plan = rename::plan(a, r, o, &pkg.editable, self.settings.root.as_deref())?;
+            let plan = rename::plan(
+                a,
+                r,
+                o,
+                &pkg.editable,
+                self.root_for_occ(a, r, o, &path),
+            )?;
             let edits = rename::edits(a, r, &plan, &p.new_name)?;
             for e in &edits {
                 let key = (rename::path_of(a, e.span.file), e.span.start, e.span.end);
@@ -1163,7 +1345,7 @@ impl<'c> Server<'c> {
                 .chain(extra.iter())
                 .map(|a| (&**a, a.resolved()))
                 .collect();
-            let root = self.settings.root.as_deref();
+            let root = self.settings.root_for(&path);
             if let Some(message) = rename::conflicting_reading(&all, &what, &old_name, root) {
                 return Err(message);
             }
@@ -1178,19 +1360,25 @@ impl<'c> Server<'c> {
                 .or_default()
                 .push((*start, *end, text.clone()));
         }
-        // A rename edits the files of the open folder and no others, judged by canonical path
-        // (a link inside the folder to a folder outside it does not make that one inside),
+        // A rename edits the files of the open folders and no others, judged by canonical path
+        // (a link inside a folder to a folder outside it does not make that one inside),
         // with one exception: the document the rename was asked in. A local variable or a
-        // private item of an open file outside the folder is used in that file only, so
+        // private item of an open file outside the folders is used in that file only, so
         // renaming it edits that file and nothing else. An item that other files can name is
         // refused earlier when it is declared outside, and a rename that would edit any other
         // file outside is refused here.
-        if let Some(root) = &self.settings.root
-            && let Some(outside) = by_file.keys().find(|f| !f.starts_with(root) && **f != path)
+        if !self.settings.roots.is_empty()
+            && let Some(outside) = by_file
+                .keys()
+                .find(|f| !self.settings.contains(f) && **f != path)
         {
+            let nearest = self
+                .settings
+                .root_for(outside)
+                .unwrap_or(&self.settings.roots[0]);
             return Err(rename::outside_folder_message(
                 &rename::shown(None, outside),
-                &rename::shown(None, root),
+                &rename::shown(None, nearest),
             ));
         }
         let mut sources: HashMap<PathBuf, String> = HashMap::new();
@@ -1219,7 +1407,7 @@ impl<'c> Server<'c> {
         // Read every reading again, with the edits applied.
         let overlay = Overlay::new(&buffers);
         let after_reader = Reader::new(&overlay, &self.settings);
-        let root = self.settings.root.as_deref();
+        let root = self.settings.root_for(&path);
         let held = pkg.parts.len();
         let mut parts_after: Vec<Analysis> = Vec::new();
         for before in pkg.parts.iter().chain(extra.iter()) {
@@ -1243,11 +1431,12 @@ impl<'c> Server<'c> {
             if let Some((file, message)) =
                 rename::added_error(before, &again, &old_name, &p.new_name)
             {
+                let file_root = self.settings.root_for(&file);
                 return Err(format!(
                     "renaming to `{}` would break the program ({}): {}: {message}",
                     p.new_name,
                     rename::describe(&before.spec, root),
-                    rename::shown(root, &file),
+                    rename::shown(file_root, &file),
                 ));
             }
             parts_after.push(again);
@@ -1288,7 +1477,7 @@ impl<'c> Server<'c> {
                 (before, res),
                 (after, after_res),
                 &shift,
-                self.settings.root.as_deref(),
+                self.settings.root_for(&path),
             )?;
         }
 
@@ -1298,7 +1487,7 @@ impl<'c> Server<'c> {
         for (file_path, list) in &by_file {
             let Some(uri) = self.uri_of(file_path) else {
                 return Err(rename::no_address_message(&rename::shown(
-                    self.settings.root.as_deref(),
+                    self.settings.root_for(file_path),
                     file_path,
                 )));
             };
@@ -1466,6 +1655,105 @@ impl<'c> Server<'c> {
             self.uri_of(&path)?,
             index.range(def.start as usize, def.end as usize),
         )))
+    }
+}
+
+fn collect_file_symbols(
+    file: &colibri_syntax::ast::File,
+    text: &str,
+    index: &LineIndex<'_>,
+    uri: &Uri,
+    query: &str,
+    cap: usize,
+    out: &mut Vec<SymbolInformation>,
+) {
+    let mut push = |name: &str, kind: SymbolKind, span: colibri_syntax::Span, container: Option<String>| {
+        if out.len() >= cap || name.is_empty() {
+            return;
+        }
+        if !query.is_empty() && !name.to_lowercase().contains(query) {
+            return;
+        }
+        #[allow(deprecated)]
+        out.push(SymbolInformation {
+            name: name.to_string(),
+            kind,
+            tags: None,
+            deprecated: None,
+            location: Location::new(
+                uri.clone(),
+                index.range(span.start as usize, span.end as usize),
+            ),
+            container_name: container,
+        });
+    };
+
+    for top in &file.items {
+        let TopLevel::Item(item) = top else { continue };
+        match &item.kind {
+            ItemKind::Fn(f) => push(&f.name.name, SymbolKind::FUNCTION, f.name.span, None),
+            ItemKind::Struct(s) => {
+                let kind = match s.kind {
+                    StructKind::Struct => SymbolKind::STRUCT,
+                    StructKind::Class => SymbolKind::CLASS,
+                };
+                push(&s.name.name, kind, s.name.span, None);
+            }
+            ItemKind::Enum(e) => push(&e.name.name, SymbolKind::ENUM, e.name.span, None),
+            ItemKind::Interface(i) => {
+                push(&i.name.name, SymbolKind::INTERFACE, i.name.span, None);
+                for m in &i.items {
+                    if let ItemKind::Fn(f) = &m.kind {
+                        let kind = if f.receiver.is_some() {
+                            SymbolKind::METHOD
+                        } else {
+                            SymbolKind::FUNCTION
+                        };
+                        push(&f.name.name, kind, f.name.span, Some(i.name.name.clone()));
+                    }
+                }
+            }
+            ItemKind::Impl(imp) => {
+                let target = text
+                    .get(imp.target.span.start as usize..imp.target.span.end as usize)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                for m in &imp.items {
+                    if let ItemKind::Fn(f) = &m.kind {
+                        let kind = if f.receiver.is_some() {
+                            SymbolKind::METHOD
+                        } else {
+                            SymbolKind::FUNCTION
+                        };
+                        push(&f.name.name, kind, f.name.span, target.clone());
+                    }
+                }
+            }
+            ItemKind::TypeAlias(t) => push(&t.name.name, SymbolKind::CLASS, t.name.span, None),
+            ItemKind::Binding(b) => {
+                let kind = match b.kind {
+                    BindKind::Const => SymbolKind::CONSTANT,
+                    BindKind::Let | BindKind::Var => SymbolKind::VARIABLE,
+                };
+                let mut names = Vec::new();
+                match &b.pat.kind {
+                    PatKind::Ident(id) => names.push((id.name.clone(), id.span)),
+                    _ => pattern_names(&b.pat, &mut names),
+                }
+                for (name, span) in names {
+                    push(&name, kind, span, None);
+                }
+            }
+            ItemKind::Extern(block) => {
+                for m in &block.items {
+                    if let ItemKind::Fn(f) = &m.kind {
+                        push(&f.name.name, SymbolKind::FUNCTION, f.name.span, None);
+                    }
+                }
+            }
+            ItemKind::Import(_) | ItemKind::Test(_) | ItemKind::Error => {}
+        }
     }
 }
 

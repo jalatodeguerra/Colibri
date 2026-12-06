@@ -202,12 +202,7 @@ impl FnCompiler<'_> {
         let Ok(argc) = u16::try_from(args.len() + usize::from(receiver.is_some())) else {
             return self.fail("a call with too many arguments");
         };
-        let site = self.add_site(Site::Iface(Box::new(IfaceSite {
-            iface,
-            method,
-            argc,
-            cache: std::cell::Cell::new(None),
-        })));
+        let site = self.add_site(Site::Iface(Box::new(IfaceSite::new(iface, method, argc))));
         if let Some(place) = receiver {
             return self.call_iface_on_place(site, args, place, &e.ty, dst, span);
         }

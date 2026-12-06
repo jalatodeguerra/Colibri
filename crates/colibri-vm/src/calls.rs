@@ -250,12 +250,9 @@ impl Machine {
             Value::Dyn(dv) => Some(IcKey::Impl(dv.impl_id)),
             other => runtime_key(other).map(IcKey::Type),
         };
-        let cached = s
-            .cache
-            .get()
-            .filter(|e| e.epoch == self.epoch && Some(e.key) == key);
+        let cached = key.and_then(|k| s.lookup(self.epoch, k));
         let target = match cached {
-            Some(e) => e.target,
+            Some(target) => target,
             None => {
                 let impl_id = match &fiber.regs[at] {
                     Value::Dyn(dv) => Some(dv.impl_id),
@@ -266,11 +263,11 @@ impl Machine {
                 };
                 let target = self.target_of(impl_id, s.method);
                 if let Some(key) = key {
-                    s.cache.set(Some(IcEntry {
+                    s.insert(IcEntry {
                         epoch: self.epoch,
                         key,
                         target,
-                    }));
+                    });
                 }
                 target
             }
@@ -316,10 +313,7 @@ impl Machine {
             Value::Dyn(dv) => Some(IcKey::Impl(dv.impl_id)),
             other => runtime_key(other).map(IcKey::Type),
         };
-        let cached = s
-            .cache
-            .get()
-            .filter(|e| e.epoch == self.epoch && Some(e.key) == key);
+        let cached = key.and_then(|k| s.lookup(self.epoch, k));
         let current = std::mem::replace(&mut fiber.regs[at], Value::Unit);
         let (impl_id, inner) = match current {
             Value::Dyn(mut rc) => {
@@ -362,15 +356,15 @@ impl Machine {
         }
         Self::put_reg(fiber, at + 1, inner);
         let target = match cached {
-            Some(e) => e.target,
+            Some(target) => target,
             None => {
                 let target = self.target_of(impl_id, s.method);
                 if let Some(key) = key {
-                    s.cache.set(Some(IcEntry {
+                    s.insert(IcEntry {
                         epoch: self.epoch,
                         key,
                         target,
-                    }));
+                    });
                 }
                 target
             }
@@ -557,7 +551,7 @@ mod tests {
     use colibri_check::types::IntTy;
     use colibri_core::value::Value;
 
-    use crate::bytecode::{Chunk, OpIcEntry, Site};
+    use crate::bytecode::{Chunk, IcEntry, IcKey, OpIcEntry, Site};
     use crate::fiber::VmFiber;
     use crate::machine::Machine;
     use crate::source::check_source;
@@ -712,5 +706,144 @@ fn call_keep() -> int => keep()
             "{}",
             err.message
         );
+    }
+
+    fn iface_cache_of(chunk: &Chunk) -> ([Option<IcEntry>; 4], u8) {
+        chunk
+            .sites
+            .iter()
+            .find_map(|s| match s {
+                Site::Iface(i) => Some((std::array::from_fn(|k| i.cache[k].get()), i.next.get())),
+                _ => None,
+            })
+            .expect("chunk has an IfaceSite")
+    }
+
+    #[test]
+    fn interface_ic_caches_3_types_without_misses_and_invalidates_on_patch() {
+        let src = |bonus: i64| {
+            format!(
+                "interface Shape {{ fn area(self) -> int }}
+interface Bump {{ fn bump(mut self, d: int) -> int }}
+struct Square {{ side: int }}
+struct Rect {{ w: int, h: int }}
+struct Tri {{ b: int }}
+class Circle {{ r: int }}
+impl Shape for Square {{ fn area(self) -> int => self.side * self.side + {bonus} }}
+impl Shape for Rect {{ fn area(self) -> int => self.w * self.h + {bonus} }}
+impl Shape for Circle {{ fn area(self) -> int => 3 * self.r * self.r + {bonus} }}
+impl Bump for Square {{ fn bump(mut self, d: int) -> int {{ self.side += d; return self.side + {bonus} }} }}
+impl Bump for Rect {{ fn bump(mut self, d: int) -> int {{ self.w += d; return self.w + {bonus} }} }}
+impl Bump for Tri {{ fn bump(mut self, d: int) -> int {{ self.b += d; return self.b + {bonus} }} }}
+fn get_area[T: Shape](s: T) -> int => s.area()
+fn bump_it[T: Bump](mut s: T, d: int) -> int => s.bump(d)
+fn run_all(n: int) -> int {{
+    let sq = Square {{ side: n }}
+    let rc = Rect {{ w: n, h: n + 1 }}
+    let ci = Circle {{ r: n }}
+    return get_area(sq) + get_area(rc) + get_area(ci)
+}}
+fn run_bump(n: int) -> int {{
+    let sq = Square {{ side: n }}
+    let rc = Rect {{ w: n, h: n + 1 }}
+    let tr = Tri {{ b: n }}
+    return bump_it(sq, 1) + bump_it(rc, 2) + bump_it(tr, 3)
+}}
+"
+            )
+        };
+        let (p1, _) = check_source(&src(0)).expect("p1 checks");
+        let mut m = Machine::new(Box::new(Out::default()), 100);
+        m.load(&p1);
+        let mut fiber = VmFiber::new();
+        let get_area = p1.fn_by_name("get_area").expect("get_area");
+        let bump_it = p1.fn_by_name("bump_it").expect("bump_it");
+        let run_all = p1.fn_by_name("run_all").expect("run_all");
+        let run_bump = p1.fn_by_name("run_bump").expect("run_bump");
+
+        // Warmup with 3 distinct concrete types populates 3 slots in both CallBound & CallIfaceInout.
+        let r = m.call(&mut fiber, run_all, vec![Value::Int(2)]).expect("runs");
+        assert!(matches!(r, Value::Int(22)), "{r:?}");
+        let rb = m.call(&mut fiber, run_bump, vec![Value::Int(2)]).expect("runs");
+        assert!(matches!(rb, Value::Int(12)), "{rb:?}");
+
+        let old_area = m.chunk_of(get_area).expect("exists").expect("compiles");
+        let old_bump = m.chunk_of(bump_it).expect("exists").expect("compiles");
+        let (warm_slots, warm_next) = iface_cache_of(&old_area);
+        let (warm_bump_slots, warm_bump_next) = iface_cache_of(&old_bump);
+        assert_eq!(warm_next, 0);
+        assert_eq!(warm_bump_next, 0);
+        let populated: Vec<_> = warm_slots.iter().flatten().collect();
+        assert_eq!(populated.len(), 3, "{warm_slots:?}");
+        assert!(warm_slots[3].is_none());
+        assert_eq!(warm_bump_slots.iter().flatten().count(), 3);
+        assert!(warm_bump_slots[3].is_none());
+        // All 3 keys and targets are distinct and match the current epoch.
+        assert!(populated.iter().all(|e| e.epoch == m.epoch));
+        assert_ne!(populated[0].key, populated[1].key);
+        assert_ne!(populated[1].key, populated[2].key);
+        assert_ne!(populated[0].key, populated[2].key);
+
+        // Subsequent calls across all 3 types hit the 3 cached slots without replacements/misses.
+        for n in [3, 4, 5] {
+            let expected = n * n + n * (n + 1) + 3 * n * n;
+            let r = m.call(&mut fiber, run_all, vec![Value::Int(n)]).expect("runs");
+            assert!(matches!(r, Value::Int(x) if x == expected), "{r:?}");
+            assert_eq!(iface_cache_of(&old_area), (warm_slots, 0));
+
+            let rb = m
+                .call(&mut fiber, run_bump, vec![Value::Int(n)])
+                .expect("runs");
+            assert!(matches!(rb, Value::Int(x) if x == 3 * n + 6), "{rb:?}");
+            assert_eq!(iface_cache_of(&old_bump), (warm_bump_slots, 0));
+        }
+
+        // Patching bumps `epoch`: new chunks start empty, and pre-patch chunks refresh in place.
+        let (p2, _) = check_source(&src(100)).expect("p2 checks");
+        m.patch(&p2).expect("patches");
+        assert_ne!(populated[0].epoch, m.epoch);
+        let fresh_area = m.chunk_of(get_area).expect("exists").expect("compiles");
+        assert_eq!(iface_cache_of(&fresh_area), ([None; 4], 0));
+
+        let r = m
+            .call(&mut fiber, run_all, vec![Value::Int(2)])
+            .expect("runs patched");
+        assert!(matches!(r, Value::Int(322)), "{r:?}");
+        let (fresh_slots, _) = iface_cache_of(&fresh_area);
+        assert_eq!(fresh_slots.iter().flatten().count(), 3);
+        assert!(fresh_slots.iter().flatten().all(|e| e.epoch == m.epoch));
+
+        // Running the pre-patch `old_area` chunk against patched impls refreshes stale slots in place.
+        let type_ids: Vec<_> = populated
+            .iter()
+            .map(|e| match e.key {
+                IcKey::Type(TypeKey::Adt(id)) => id,
+                other => panic!("expected Adt key, got {other:?}"),
+            })
+            .collect();
+        let sq = Value::Struct(Rc::new(colibri_core::value::StructVal {
+            ty: type_ids[0],
+            fields: vec![Value::Int(2)].into(),
+        }));
+        let rc = Value::Struct(Rc::new(colibri_core::value::StructVal {
+            ty: type_ids[1],
+            fields: vec![Value::Int(2), Value::Int(3)].into(),
+        }));
+        let ci = Value::Obj(colibri_core::value::ClassObj::new(
+            type_ids[2],
+            vec![Value::Int(2)],
+        ));
+        for (recv, expected) in [(sq, 104), (rc, 106), (ci, 112)] {
+            let res = m.enter(&mut fiber, Rc::clone(&old_area), vec![recv]).0;
+            assert!(
+                matches!(res, Ok(Value::Int(v)) if v == expected),
+                "{res:?} != {expected}"
+            );
+        }
+        let (refreshed_slots, refreshed_next) = iface_cache_of(&old_area);
+        assert_eq!(refreshed_next, 0);
+        assert_eq!(refreshed_slots.iter().flatten().count(), 3);
+        assert!(refreshed_slots[3].is_none());
+        assert!(refreshed_slots.iter().flatten().all(|e| e.epoch == m.epoch));
     }
 }

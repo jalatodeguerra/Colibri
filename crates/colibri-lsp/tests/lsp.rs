@@ -41,6 +41,20 @@ impl Client {
     }
 
     fn start_with(root: Option<&Path>, options: Value, config: Config) -> Client {
+        let roots: Vec<&Path> = root.into_iter().collect();
+        Client::start_with_roots(root, &roots, options, config)
+    }
+
+    fn start_folders(roots: &[&Path], options: Value) -> Client {
+        Client::start_with_roots(None, roots, options, Config::default())
+    }
+
+    fn start_with_roots(
+        root_uri: Option<&Path>,
+        workspace_folders: &[&Path],
+        options: Value,
+        config: Config,
+    ) -> Client {
         let (server_side, conn) = Connection::memory();
         let server = std::thread::spawn(move || {
             serve(server_side, config).expect("the server runs");
@@ -55,19 +69,28 @@ impl Client {
             shown: Vec::new(),
             server: Some(server),
         };
-        let root_uri = root.map(uri);
-        let init = client.request(
-            "initialize",
-            json!({
-                "processId": null,
-                "rootUri": root_uri,
-                "capabilities": {},
-                "initializationOptions": options,
-            }),
-        );
+        let root_uri = root_uri.map(uri);
+        let folders: Vec<Value> = workspace_folders
+            .iter()
+            .enumerate()
+            .map(|(i, p)| json!({"uri": uri(p), "name": format!("ws{i}")}))
+            .collect();
+        let mut init_params = json!({
+            "processId": null,
+            "rootUri": root_uri,
+            "capabilities": {},
+            "initializationOptions": options,
+        });
+        if !folders.is_empty() {
+            init_params["workspaceFolders"] = Value::Array(folders);
+        }
+        let init = client.request("initialize", init_params);
         assert_eq!(init["serverInfo"]["name"], "colibri");
         assert_eq!(init["capabilities"]["hoverProvider"], true);
         assert_eq!(init["capabilities"]["definitionProvider"], true);
+        assert_eq!(init["capabilities"]["workspaceSymbolProvider"], true);
+        assert_eq!(init["capabilities"]["codeActionProvider"], true);
+        assert!(init["capabilities"]["signatureHelpProvider"].is_object());
         client.init = init;
         client.notify("initialized", json!({}));
         client
@@ -222,6 +245,37 @@ impl Client {
             "textDocument/documentSymbol",
             json!({"textDocument": {"uri": uri(path)}}),
         )
+    }
+
+    fn signature_help(&mut self, path: &Path, pos: (u32, u32)) -> Value {
+        self.request(
+            "textDocument/signatureHelp",
+            json!({"textDocument": {"uri": uri(path)}, "position": {"line": pos.0, "character": pos.1}}),
+        )
+    }
+
+    fn workspace_symbols(&mut self, query: &str) -> Vec<Value> {
+        self.request("workspace/symbol", json!({"query": query}))
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn code_actions(&mut self, path: &Path, start: (u32, u32), end: (u32, u32)) -> Vec<Value> {
+        self.request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": {"uri": uri(path)},
+                "range": {
+                    "start": {"line": start.0, "character": start.1},
+                    "end": {"line": end.0, "character": end.1},
+                },
+                "context": {"diagnostics": []}
+            }),
+        )
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
     }
 
     fn shutdown(mut self) {
@@ -1100,7 +1154,7 @@ fn a_dependency_packages_binding_is_read_and_a_stray_interface_is_not() {
 fn unknown_requests_get_an_error_and_the_server_survives() {
     let mut c = Client::start(None, Value::Null);
     let err = c
-        .request_raw("textDocument/codeAction", json!({}))
+        .request_raw("colibri/unknownRequest", json!({}))
         .unwrap_err();
     assert_eq!(err["code"], -32601);
     // Hover in a document that was never opened is just empty.
@@ -5306,3 +5360,351 @@ fn main() {
 
     c.shutdown();
 }
+
+#[test]
+fn signature_help_covers_user_functions_methods_stdlib_and_nesting() {
+    let dir = temp_dir("sig_help");
+    let file = dir.join("main.colibri");
+    let src = "\
+import fs
+import math
+
+struct Point { x: float, y: float }
+
+impl Point {
+    /// Scales the point by `k`.
+    fn scale(self, k: float) -> Point => Point { x: self.x * k, y: self.y * k }
+}
+
+/// Adds two integers.
+fn add(a: int, b: int) -> int => a + b
+
+fn foo(x: int, y: int) -> int => x * y
+
+fn main() {
+    let p = Point { x: 1.0, y: 2.0 }
+    let total = add(foo(1, 2), 3)
+    let q = p.scale(2.0)
+    let c = math.clamp(5, 0, 10)
+    let r = fs.read(\"a.txt\") or \"\"
+    print(\"{total} {q.x} {c} {r}\")
+}
+";
+    let mut c = Client::start(Some(&dir), Value::Null);
+    c.open(&file, src);
+    assert!(c.diags(&file).is_empty(), "{:?}", c.diags(&file));
+
+    // User function with `///` doc, activeParameter 0 vs 1 across nested `foo(1, 2)`.
+    let sh0 = c.signature_help(&file, pos_after(src, "let total = add("));
+    assert_eq!(sh0["activeParameter"], 0, "{sh0}");
+    let sig0 = &sh0["signatures"][0];
+    assert_eq!(sig0["label"], "fn add(a: int, b: int) -> int");
+    assert_eq!(sig0["parameters"], json!([{"label": "a: int"}, {"label": "b: int"}]));
+    assert!(
+        sig0["documentation"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("Adds two integers.")
+    );
+
+    let sh_nested = c.signature_help(&file, pos_after(src, "foo(1, "));
+    assert_eq!(sh_nested["activeParameter"], 1, "{sh_nested}");
+    assert_eq!(
+        sh_nested["signatures"][0]["label"],
+        "fn foo(x: int, y: int) -> int"
+    );
+
+    let sh1 = c.signature_help(&file, pos_after(src, "add(foo(1, 2), "));
+    assert_eq!(sh1["activeParameter"], 1, "{sh1}");
+    assert_eq!(sh1["signatures"][0]["label"], "fn add(a: int, b: int) -> int");
+
+    // Method call on `Point` (with `self` stripped and `///` doc).
+    let sh_method = c.signature_help(&file, pos_after(src, "p.scale("));
+    assert_eq!(sh_method["activeParameter"], 0, "{sh_method}");
+    assert_eq!(
+        sh_method["signatures"][0]["parameters"],
+        json!([{"label": "k: float"}])
+    );
+    assert!(
+        sh_method["signatures"][0]["documentation"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("Scales the point by `k`.")
+    );
+
+    // Stdlib calls: `math.clamp` and `fs.read`.
+    let sh_clamp = c.signature_help(&file, pos_after(src, "math.clamp(5, 0, "));
+    assert_eq!(sh_clamp["activeParameter"], 2, "{sh_clamp}");
+    assert_eq!(
+        sh_clamp["signatures"][0]["parameters"],
+        json!([{"label": "x: int"}, {"label": "lo: int"}, {"label": "hi: int"}])
+    );
+    assert!(
+        !sh_clamp["signatures"][0]["documentation"]["value"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+
+    let sh_fs = c.signature_help(&file, pos_after(src, "fs.read(\"a"));
+    assert_eq!(sh_fs["activeParameter"], 0, "{sh_fs}");
+    assert_eq!(
+        sh_fs["signatures"][0]["parameters"],
+        json!([{"label": "path: str"}])
+    );
+    assert!(
+        !sh_fs["signatures"][0]["documentation"]["value"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Unclosed calls while actively typing (`add(foo(1, 2), |`, `p.scale(|`, `math.clamp(5, |`).
+    let typing = "\
+import math
+
+struct Point { x: float, y: float }
+
+impl Point {
+    /// Scales the point by `k`.
+    fn scale(self, k: float) -> Point => Point { x: self.x * k, y: self.y * k }
+}
+
+/// Adds two integers.
+fn add(a: int, b: int) -> int => a + b
+
+fn foo(x: int, y: int) -> int => x * y
+
+fn main() {
+    let p = Point { x: 1.0, y: 2.0 }
+    add(foo(1, 2), 
+}
+";
+    c.change(&file, typing);
+    let sh_unclosed = c.signature_help(&file, pos_after(typing, "add(foo(1, 2), "));
+    assert_eq!(sh_unclosed["activeParameter"], 1, "{sh_unclosed}");
+    assert_eq!(
+        sh_unclosed["signatures"][0]["label"],
+        "fn add(a: int, b: int) -> int"
+    );
+
+    let typing_method = typing.replace("add(foo(1, 2), ", "p.scale(");
+    c.change(&file, &typing_method);
+    let sh_unclosed_method = c.signature_help(&file, pos_after(&typing_method, "p.scale("));
+    assert_eq!(sh_unclosed_method["activeParameter"], 0, "{sh_unclosed_method}");
+    assert_eq!(
+        sh_unclosed_method["signatures"][0]["parameters"],
+        json!([{"label": "k: float"}])
+    );
+    assert!(
+        sh_unclosed_method["signatures"][0]["documentation"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("Scales the point by `k`.")
+    );
+
+    let typing_std = typing.replace("add(foo(1, 2), ", "math.clamp(5, ");
+    c.change(&file, &typing_std);
+    let sh_unclosed_std = c.signature_help(&file, pos_after(&typing_std, "math.clamp(5, "));
+    assert_eq!(sh_unclosed_std["activeParameter"], 1, "{sh_unclosed_std}");
+    assert_eq!(
+        sh_unclosed_std["signatures"][0]["parameters"],
+        json!([{"label": "x: int"}, {"label": "lo: int"}, {"label": "hi: int"}])
+    );
+
+    c.shutdown();
+}
+
+#[test]
+fn workspace_symbol_searches_across_package_files_case_insensitively() {
+    let dir = temp_dir("ws_symbols");
+    write(&dir, "colibri.toml", "[package]\nname = \"demo\"\n");
+    let main_src = "\
+import model
+
+const APP_VERSION = 1
+
+fn run_app() {
+    let p = model.Point { x: 1, y: 2 }
+    print(p.sum_coords())
+}
+";
+    let model_src = "\
+pub struct Point { pub x: int, pub y: int }
+
+impl Point {
+    pub fn sum_coords(self) -> int => self.x + self.y
+}
+
+pub enum Status { Ok, Err }
+
+pub interface Named {
+    fn label(self) -> str
+}
+
+pub type Count = int
+";
+    let extra_src = "pub fn helper_util() -> int => 42\n";
+    let main_file = write(&dir, "main.colibri", main_src);
+    let model_file = write(&dir, "model.colibri", model_src);
+    let extra_file = write(&dir, "extra.colibri", extra_src);
+
+    let mut c = Client::start(Some(&dir), Value::Null);
+    c.open(&main_file, main_src);
+    assert!(c.diags(&main_file).is_empty(), "{:?}", c.diags(&main_file));
+
+    let all = c.workspace_symbols("");
+    let names: Vec<&str> = all
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    for expected in [
+        "APP_VERSION",
+        "run_app",
+        "Point",
+        "sum_coords",
+        "Status",
+        "Named",
+        "label",
+        "Count",
+        "helper_util",
+    ] {
+        assert!(names.contains(&expected), "missing {expected} in {names:?}");
+    }
+    // No synthetic `<std>` files leak into workspace symbols.
+    assert!(
+        all.iter()
+            .all(|s| !s["location"]["uri"].as_str().unwrap().contains("<std>"))
+    );
+
+    // Case-insensitive substring match across files.
+    let points = c.workspace_symbols("POINT");
+    assert_eq!(points.len(), 1, "{points:?}");
+    assert_eq!(points[0]["name"], "Point");
+    assert_eq!(points[0]["location"]["uri"], uri(&model_file));
+
+    let coords = c.workspace_symbols("COORD");
+    assert_eq!(coords.len(), 1, "{coords:?}");
+    assert_eq!(coords[0]["name"], "sum_coords");
+    assert_eq!(coords[0]["containerName"], "Point");
+
+    let helpers = c.workspace_symbols("helper");
+    assert_eq!(helpers.len(), 1, "{helpers:?}");
+    assert_eq!(helpers[0]["name"], "helper_util");
+    assert_eq!(helpers[0]["location"]["uri"], uri(&extra_file));
+
+    c.shutdown();
+}
+
+#[test]
+fn code_action_offers_quick_fixes_for_unused_variable_mut_and_result() {
+    let dir = temp_dir("code_actions");
+    let file = dir.join("a.colibri");
+    let src = "\
+fn fallible() -> Result[int] => ok(1)
+
+fn main() {
+    let unused_var = 1
+    let mut no_assign = 2
+    print(no_assign)
+    fallible()
+}
+";
+    let mut c = Client::start(Some(&dir), Value::Null);
+    c.open(&file, src);
+    let diags = c.diags(&file);
+    assert_eq!(diags.len(), 3, "{diags:?}");
+
+    // Unused variable -> Prefix with `_`.
+    let var_pos = pos_of(src, "unused_var");
+    let actions = c.code_actions(&file, var_pos, pos_after(src, "unused_var"));
+    let fix_var = actions
+        .iter()
+        .find(|a| a["title"] == "Prefix `unused_var` with `_`")
+        .unwrap_or_else(|| panic!("no unused variable quick fix in {actions:?}"));
+    assert_eq!(fix_var["kind"], "quickfix");
+    let after_var = apply_edits(&fix_var["edit"], &file, src);
+    assert!(after_var.contains("let _unused_var = 1"), "{after_var}");
+
+    // Unused `mut` -> Remove `mut`.
+    let mut_pos = pos_of(src, "no_assign");
+    let actions = c.code_actions(&file, mut_pos, pos_after(src, "no_assign"));
+    let fix_mut = actions
+        .iter()
+        .find(|a| a["title"] == "Remove `mut`")
+        .unwrap_or_else(|| panic!("no unused mut quick fix in {actions:?}"));
+    assert_eq!(fix_mut["kind"], "quickfix");
+    let after_mut = apply_edits(&fix_mut["edit"], &file, src);
+    assert!(after_mut.contains("    let no_assign = 2"), "{after_mut}");
+
+    // Unused `Result` -> Ignore with `let _ = ...`.
+    let res_pos = pos_of(src, "fallible()\n");
+    let actions = c.code_actions(&file, res_pos, (res_pos.0, res_pos.1 + 10));
+    let fix_res = actions
+        .iter()
+        .find(|a| a["title"] == "Ignore with `let _ = ...`")
+        .unwrap_or_else(|| panic!("no unused Result quick fix in {actions:?}"));
+    assert_eq!(fix_res["kind"], "quickfix");
+    let after_res = apply_edits(&fix_res["edit"], &file, src);
+    assert!(after_res.contains("    let _ = fallible()"), "{after_res}");
+
+    // Applying all three fixes resolves every warning.
+    let fixed = apply_edits(&fix_res["edit"], &file, &after_mut);
+    let fixed = apply_edits(&fix_var["edit"], &file, &fixed);
+    c.change(&file, &fixed);
+    assert!(c.diags(&file).is_empty(), "{:?}", c.diags(&file));
+
+    c.shutdown();
+}
+
+#[test]
+fn multi_root_workspace_folders_allow_rename_across_second_folder() {
+    let top = temp_dir("multi_root");
+    let ws1 = top.join("ws1");
+    let ws2 = top.join("ws2");
+
+    write(
+        &ws1,
+        "colibri.toml",
+        "[package]\nname = \"app1\"\n\n[dependencies]\nutil = { path = \"../ws2\" }\n",
+    );
+    let main1_src = "import util\n\nfn main() {\n    print(util.compute(10))\n}\n";
+    let main1 = write(&ws1, "main.colibri", main1_src);
+
+    write(&ws2, "colibri.toml", "[package]\nname = \"util\"\n");
+    let util_src = "pub fn compute(x: int) -> int => x + 1\n";
+    let util_file = write(&ws2, "lib.colibri", util_src);
+    let helper2_src = "import lib\n\npub fn doubled() -> int => lib.compute(5) * 2\n";
+    let helper2 = write(&ws2, "helper.colibri", helper2_src);
+
+    let mut c = Client::start_folders(&[&ws1, &ws2], Value::Null);
+    c.open(&util_file, util_src);
+    c.open(&main1, main1_src);
+
+    // Rename inside the second workspace folder (`ws2`) and across its dependent in `ws1`.
+    let edit = c
+        .rename(&util_file, pos_of(util_src, "compute(x"), "calc")
+        .expect("rename across multi-root folders succeeds");
+    assert_eq!(
+        apply_edits(&edit, &util_file, util_src),
+        util_src.replace("compute", "calc")
+    );
+    assert_eq!(
+        apply_edits(&edit, &helper2, helper2_src),
+        helper2_src.replace("compute", "calc")
+    );
+    assert_eq!(
+        apply_edits(&edit, &main1, main1_src),
+        main1_src.replace("compute", "calc")
+    );
+
+    // Workspace symbols also span both workspace folders.
+    let syms = c.workspace_symbols("");
+    let names: Vec<&str> = syms.iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"main"), "{names:?}");
+    assert!(names.contains(&"compute"), "{names:?}");
+    assert!(names.contains(&"doubled"), "{names:?}");
+
+    c.shutdown();
+}
+

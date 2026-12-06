@@ -689,10 +689,32 @@ pub struct Settings {
     pub stack_budget: usize,
     /// Interface (`.cbi`) files named by the client.
     pub interfaces: Vec<PathBuf>,
-    /// The folder the client opened, if any, as a canonical path.
-    pub root: Option<PathBuf>,
-    /// The same folder as the client wrote it (what URIs of files under it are built from).
-    pub root_shown: Option<PathBuf>,
+    /// The workspace folders the client opened, as canonical paths.
+    pub roots: Vec<PathBuf>,
+    /// The same folders as the client wrote them (what URIs of files under them are built from).
+    pub roots_shown: Vec<PathBuf>,
+}
+
+impl Settings {
+    /// The deepest open workspace folder containing `path`, falling back to `roots.first()`.
+    pub fn root_for(&self, path: &Path) -> Option<&Path> {
+        self.matching_root(path)
+            .or_else(|| self.roots.first().map(PathBuf::as_path))
+    }
+
+    /// The deepest open workspace folder containing `path`, if any.
+    pub fn matching_root(&self, path: &Path) -> Option<&Path> {
+        self.roots
+            .iter()
+            .filter(|r| path.starts_with(r))
+            .max_by_key(|r| r.components().count())
+            .map(PathBuf::as_path)
+    }
+
+    /// Whether `path` lies inside any open workspace folder.
+    pub fn contains(&self, path: &Path) -> bool {
+        self.roots.iter().any(|r| path.starts_with(r))
+    }
 }
 
 /// A package folder starts from a `main.colibri`, or from a `lib.colibri` when it has none (a
@@ -824,6 +846,15 @@ fn source_files(fs: &dyn SourceFs, dir: &Path, walk: &mut Walk) -> Result<(), ()
     Ok(())
 }
 
+/// Collects up to `FILE_CAP` `.colibri` source files under `dir` (canonical paths).
+pub fn collect_workspace_files(fs: &dyn SourceFs, dir: &Path) -> Vec<PathBuf> {
+    let mut walk = Walk::default();
+    if source_files(fs, dir, &mut walk).is_err() {
+        walk.files.truncate(FILE_CAP);
+    }
+    walk.files
+}
+
 /// The folders under `dir` (itself included) that hold a `colibri.toml`; no skipped folders,
 /// no links. `Err` after `FOLDER_CAP` folders.
 fn manifest_dirs(
@@ -853,10 +884,8 @@ fn manifest_dirs(
 /// hold scripts, going up from `doc`'s own (a file higher up that imports `doc` can only
 /// be found there).
 fn script_root(fs: &dyn SourceFs, doc: &Path, settings: &Settings) -> PathBuf {
-    if let Some(root) = &settings.root
-        && doc.starts_with(root)
-    {
-        return root.clone();
+    if let Some(root) = settings.matching_root(doc) {
+        return root.to_path_buf();
     }
     let mut top = doc.parent().map(Path::to_path_buf).unwrap_or_default();
     while let Some(up) = top.parent() {
@@ -930,15 +959,10 @@ pub fn coverage(first: &Analysis, doc: &Path, reader: &Reader<'_>) -> Result<Cov
         true,
     )];
     if let Some(package) = &dir {
-        // The world of a rename: the workspace folder, and the package's own folder (which
-        // holds the packages nested in it, even when the workspace folder is not above it).
-        let mut worlds: Vec<&Path> = Vec::new();
-        worlds.extend(settings.root.as_deref());
-        if settings
-            .root
-            .as_deref()
-            .is_none_or(|root| !package.starts_with(root))
-        {
+        // The world of a rename: the workspace folders, and the package's own folder (which
+        // holds the packages nested in it, even when no workspace folder is above it).
+        let mut worlds: Vec<&Path> = settings.roots.iter().map(PathBuf::as_path).collect();
+        if !settings.contains(package) {
             worlds.push(package);
         }
         let mut found = Vec::new();
@@ -959,10 +983,10 @@ pub fn coverage(first: &Analysis, doc: &Path, reader: &Reader<'_>) -> Result<Cov
             editable.push(package.clone());
         }
     }
-    if let Some(root) = &settings.root
+    if let Some(root) = settings.root_for(&doc)
         && !tops.iter().any(|(t, _)| t == root)
     {
-        tops.push((root.clone(), false));
+        tops.push((root.to_path_buf(), false));
     }
     let mut walk = Walk::default();
     let mut specs: Vec<Spec> = Vec::new();

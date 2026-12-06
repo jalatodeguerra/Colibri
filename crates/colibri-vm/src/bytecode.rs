@@ -1165,15 +1165,69 @@ pub enum IcKey {
     Type(TypeKey),
 }
 
-/// An interface method call: the cache lives in the chunk's site, so it dies with the chunk,
-/// and its entry names the load of the program it was made for, so a chunk that a running frame
-/// keeps across a patch never uses an entry of the old tables.
+/// An interface method call: the 4-entry polymorphic inline cache lives in the chunk's site, so it
+/// dies with the chunk, and its entries name the load of the program they were made for, so a
+/// chunk that a running frame keeps across a patch never uses an entry of the old tables.
 #[derive(Debug, Clone)]
 pub struct IfaceSite {
     pub iface: TypeId,
     pub method: u32,
     pub argc: u16,
-    pub cache: Cell<Option<IcEntry>>,
+    pub cache: [Cell<Option<IcEntry>>; 4],
+    pub next: Cell<u8>,
+}
+
+impl IfaceSite {
+    pub fn new(iface: TypeId, method: u32, argc: u16) -> Self {
+        IfaceSite {
+            iface,
+            method,
+            argc,
+            cache: [const { Cell::new(None) }; 4],
+            next: Cell::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn lookup(&self, epoch: u32, key: IcKey) -> Option<Option<FnId>> {
+        for slot in &self.cache {
+            if let Some(entry) = slot.get()
+                && entry.epoch == epoch
+                && entry.key == key
+            {
+                return Some(entry.target);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn insert(&self, entry: IcEntry) {
+        for slot in &self.cache {
+            if let Some(existing) = slot.get()
+                && existing.key == entry.key
+            {
+                slot.set(Some(entry));
+                return;
+            }
+        }
+        for slot in &self.cache {
+            match slot.get() {
+                None => {
+                    slot.set(Some(entry));
+                    return;
+                }
+                Some(existing) if existing.epoch != entry.epoch => {
+                    slot.set(Some(entry));
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let idx = usize::from(self.next.get()) & 3;
+        self.cache[idx].set(Some(entry));
+        self.next.set(((idx + 1) & 3) as u8);
+    }
 }
 
 /// What an operator call site remembers: the function found for one pair of operand type heads,

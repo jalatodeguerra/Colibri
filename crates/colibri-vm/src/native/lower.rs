@@ -60,6 +60,12 @@ struct Sigs {
     ret: SigRef,
     ret_mem: SigRef,
     hooks: SigRef,
+    list_get: SigRef,
+    list_set: SigRef,
+    list_set_mem: SigRef,
+    list_push: SigRef,
+    get_field: SigRef,
+    get_global: SigRef,
 }
 
 struct Lower<'a, 'b> {
@@ -152,6 +158,21 @@ pub(crate) fn compile(
             ret: imp(&mut b, &sig_of(&sig, &[I64, I32, I64], Some(I32))),
             ret_mem: imp(&mut b, &sig_of(&sig, &[I64, I32, I32], Some(I32))),
             hooks: imp(&mut b, &sig_of(&sig, &[I64], Some(I32))),
+            list_get: imp(
+                &mut b,
+                &sig_of(&sig, &[I64, I32, I64, I32, I32], Some(I32)),
+            ),
+            list_set: imp(
+                &mut b,
+                &sig_of(&sig, &[I64, I32, I64, I32, I64], Some(I32)),
+            ),
+            list_set_mem: imp(&mut b, &sig_of(&sig, &[I64, I32, I64, I32], Some(I32))),
+            list_push: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I64], Some(I32))),
+            get_field: imp(
+                &mut b,
+                &sig_of(&sig, &[I64, I32, I32, I32, I32], Some(I32)),
+            ),
+            get_global: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I32], Some(I32))),
         };
         let nregs = an.nregs;
         let mut vars = Vec::with_capacity(nregs);
@@ -598,6 +619,148 @@ impl<'a, 'b> Lower<'a, 'b> {
                 {
                     let v = self.payload(s, k);
                     self.def_payload(d, k, v);
+                }
+            }
+            Op::StoreLocal { l, s } => {
+                if l != s {
+                    let kind = pre
+                        .get(s)
+                        .kind()
+                        .or_else(|| step.loads.iter().find(|x| x.0 == s).map(|x| x.1))
+                        .expect("StoreLocal source kind");
+                    if pre.get(l).kind().is_none() {
+                        let ctx = self.ctx;
+                        let reg = self.iconst(I32, i64::from(l));
+                        let ok = self.helper(
+                            self.sigs.drop,
+                            helpers::rt_drop as *const () as usize,
+                            &[ctx, reg],
+                        );
+                        let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                        self.guard(bad, pc, pre, true);
+                    }
+                    let v = self.payload(s, kind);
+                    self.def_payload(l, kind, v);
+                }
+            }
+            Op::GetGlobal { d, g } => {
+                let expected = self.an.infer_dst_kind(pc, d);
+                let ctx = self.ctx;
+                let gv = self.iconst(I32, i64::from(g));
+                let dr = self.iconst(I32, i64::from(d));
+                let ek = self.iconst(I32, expected.map_or(0, |k| k as i64));
+                let ok = self.helper(
+                    self.sigs.get_global,
+                    helpers::rt_get_global as *const () as usize,
+                    &[ctx, gv, dr, ek],
+                );
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+                if let Some(k) = expected {
+                    let bits = self.load_scratch(0);
+                    self.def_payload(d, k, bits);
+                }
+            }
+            Op::ListLen { d, l } | Op::StrLen { d, s: l } => {
+                let ctx = self.ctx;
+                let reg = self.iconst(I32, i64::from(l));
+                let func = if matches!(op, Op::ListLen { .. }) {
+                    helpers::rt_list_len as *const () as usize
+                } else {
+                    helpers::rt_str_len as *const () as usize
+                };
+                let ok = self.helper(self.sigs.drop, func, &[ctx, reg]);
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+                let len = self.load_scratch(0);
+                self.def_i(d, len);
+            }
+            Op::ListGetAt { d, l, i } => {
+                let expected = self.an.infer_dst_kind(pc, d);
+                let idx = self.use_i(i);
+                let ctx = self.ctx;
+                let lr = self.iconst(I32, i64::from(l));
+                let dr = self.iconst(I32, i64::from(d));
+                let ek = self.iconst(I32, expected.map_or(0, |k| k as i64));
+                let ok = self.helper(
+                    self.sigs.list_get,
+                    helpers::rt_list_get_at as *const () as usize,
+                    &[ctx, lr, idx, dr, ek],
+                );
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+                if let Some(k) = expected {
+                    let bits = self.load_scratch(0);
+                    self.def_payload(d, k, bits);
+                }
+            }
+            Op::ListSetAt { l, i, v } => {
+                let idx = self.use_i(i);
+                let ctx = self.ctx;
+                let lr = self.iconst(I32, i64::from(l));
+                let v_kind = pre
+                    .get(v)
+                    .kind()
+                    .or_else(|| step.loads.iter().find(|x| x.0 == v).map(|x| x.1));
+                let ok = if let Some(k) = v_kind {
+                    let bits = self.payload(v, k);
+                    let kv = self.iconst(I32, k as i64);
+                    self.helper(
+                        self.sigs.list_set,
+                        helpers::rt_list_set_at as *const () as usize,
+                        &[ctx, lr, idx, kv, bits],
+                    )
+                } else {
+                    let vr = self.iconst(I32, i64::from(v));
+                    self.helper(
+                        self.sigs.list_set_mem,
+                        helpers::rt_list_set_at_mem as *const () as usize,
+                        &[ctx, lr, idx, vr],
+                    )
+                };
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+            }
+            Op::ListPush { l, v } => {
+                let ctx = self.ctx;
+                let lr = self.iconst(I32, i64::from(l));
+                let ok = if let Some(k) = pre.get(v).kind() {
+                    let bits = self.payload(v, k);
+                    let kv = self.iconst(I32, k as i64);
+                    self.helper(
+                        self.sigs.list_push,
+                        helpers::rt_list_push as *const () as usize,
+                        &[ctx, lr, kv, bits],
+                    )
+                } else {
+                    let vr = self.iconst(I32, i64::from(v));
+                    self.helper(
+                        self.sigs.load,
+                        helpers::rt_list_push_mem as *const () as usize,
+                        &[ctx, lr, vr],
+                    )
+                };
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+            }
+            Op::GetField { d, s, idx } | Op::ObjGet { d, o: s, idx } => {
+                let expected = self.an.infer_dst_kind(pc, d);
+                let ctx = self.ctx;
+                let sr = self.iconst(I32, i64::from(s));
+                let fi = self.iconst(I32, i64::from(idx));
+                let dr = self.iconst(I32, i64::from(d));
+                let ek = self.iconst(I32, expected.map_or(0, |k| k as i64));
+                let func = if matches!(op, Op::GetField { .. }) {
+                    helpers::rt_get_field as *const () as usize
+                } else {
+                    helpers::rt_obj_get as *const () as usize
+                };
+                let ok = self.helper(self.sigs.get_field, func, &[ctx, sr, fi, dr, ek]);
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+                if let Some(k) = expected {
+                    let bits = self.load_scratch(0);
+                    self.def_payload(d, k, bits);
                 }
             }
             Op::Drop { r } => self.drop_regs(pc, pre, r),

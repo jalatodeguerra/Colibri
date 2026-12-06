@@ -576,7 +576,7 @@ struct Typed<'a> {
 }
 
 /// The declaration texts the checker recorded, by the span of the declared name.
-fn details(analysis: &Analysis) -> HashMap<Span, String> {
+pub(crate) fn details(analysis: &Analysis) -> HashMap<Span, String> {
     analysis
         .insight
         .facts()

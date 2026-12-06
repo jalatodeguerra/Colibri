@@ -159,9 +159,13 @@ impl Ud {
 
 pub(crate) fn ud(op: &Op) -> Option<Ud> {
     Some(match *op {
-        Op::Step { .. } | Op::CheckHooks | Op::Jmp { .. } | Op::Loop { .. } | Op::ReturnUnit => {
-            Ud::new(&[], &[])
-        }
+        Op::Step { .. }
+        | Op::CheckHooks
+        | Op::FoldHooks
+        | Op::Resume
+        | Op::Jmp { .. }
+        | Op::Loop { .. }
+        | Op::ReturnUnit => Ud::new(&[], &[]),
         Op::LoadUnit { d }
         | Op::LoadBool { d, .. }
         | Op::LoadInt { d, .. }
@@ -173,6 +177,21 @@ pub(crate) fn ud(op: &Op) -> Option<Ud> {
                 Ud::new(&[s], &[d])
             }
         }
+        Op::StoreLocal { l, s } => {
+            if l != s {
+                Ud::new(&[s], &[l, s])
+            } else {
+                Ud::new(&[s], &[])
+            }
+        }
+        Op::GetGlobal { d, .. } => Ud::new(&[], &[d]),
+        Op::ListLen { d, l } | Op::GetField { d, s: l, .. } | Op::ObjGet { d, o: l, .. } => {
+            Ud::new(&[l], &[d])
+        }
+        Op::StrLen { d, s } => Ud::new(&[s], &[d]),
+        Op::ListGetAt { d, l, i } => Ud::new(&[l, i], &[d]),
+        Op::ListSetAt { l, i, v } => Ud::new(&[l, i, v], &[v]),
+        Op::ListPush { l, v } => Ud::new(&[l, v], &[]),
         Op::Drop { r } | Op::DropCheck { r } => Ud::new(&[r], &[r]),
         Op::DropN { r, n } => {
             let mut u = Ud::new(&[], &[]);
@@ -411,6 +430,153 @@ impl<'a> Analysis<'a> {
         }
     }
 
+    fn ty_kind(ty: &colibri_check::types::Ty) -> Option<Kind> {
+        use colibri_check::types::{IntTy, Ty};
+        match ty {
+            Ty::Int(IntTy::U64) => None,
+            Ty::Int(_) => Some(Kind::Int),
+            Ty::Float => Some(Kind::Float),
+            Ty::Bool => Some(Kind::Bool),
+            Ty::Unit => Some(Kind::Unit),
+            _ => None,
+        }
+    }
+
+    fn local_kind(&self, r: Reg) -> Option<Kind> {
+        self.chunk.body.locals.get(usize::from(r)).and_then(|l| {
+            if l.storage == colibri_check::hir::Storage::Slot {
+                Self::ty_kind(&l.ty)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Best-effort static prediction of the `Kind` produced into `d` by an untyped load/get op.
+    /// Runtime helpers still tag-check against this `Kind` and exit cleanly on mismatch.
+    pub(crate) fn infer_dst_kind(&self, pc: usize, d: Reg) -> Option<Kind> {
+        if let Some(k) = self.local_kind(d) {
+            return Some(k);
+        }
+        let mut cur = d;
+        for idx in (pc + 1)..(pc + 17).min(self.ops.len()) {
+            let op = self.ops[idx];
+            match op {
+                Op::Copy { d: dst, s } | Op::Move { d: dst, s } if s == cur => {
+                    if let Some(k) = self.local_kind(dst) {
+                        return Some(k);
+                    }
+                    if dst != cur {
+                        cur = dst;
+                    }
+                    continue;
+                }
+                Op::StoreLocal { l, s } if s == cur => {
+                    return self.local_kind(l);
+                }
+                Op::AddI { a, b, .. }
+                | Op::SubI { a, b, .. }
+                | Op::MulI { a, b, .. }
+                | Op::DivI { a, b, .. }
+                | Op::RemI { a, b, .. }
+                | Op::LtI { a, b, .. }
+                | Op::LeI { a, b, .. }
+                | Op::EqI { a, b, .. }
+                | Op::NeI { a, b, .. }
+                | Op::JmpNotLtI { a, b, .. }
+                | Op::JmpNotLeI { a, b, .. }
+                | Op::JmpNotEqI { a, b, .. }
+                | Op::JmpNotNeI { a, b, .. }
+                    if a == cur || b == cur =>
+                {
+                    return Some(Kind::Int);
+                }
+                Op::AddIK { a, .. }
+                | Op::MulIK { a, .. }
+                | Op::DivIK { a, .. }
+                | Op::RemIK { a, .. }
+                | Op::EqIK { a, .. }
+                | Op::NeIK { a, .. }
+                | Op::NegI { a, .. }
+                | Op::JmpNotLtIK { a, .. }
+                | Op::JmpNotLeIK { a, .. }
+                | Op::JmpNotGtIK { a, .. }
+                | Op::JmpNotGeIK { a, .. }
+                | Op::JmpNotEqIK { a, .. }
+                | Op::JmpNotNeIK { a, .. }
+                    if a == cur =>
+                {
+                    return Some(Kind::Int);
+                }
+                Op::ForRangeNext { i, end, .. } | Op::ForRangeNextIncl { i, end, .. }
+                    if i == cur || end == cur =>
+                {
+                    return Some(Kind::Int);
+                }
+                Op::ListGetAt { i, .. } | Op::ListSetAt { i, .. } if i == cur => {
+                    return Some(Kind::Int);
+                }
+                Op::FieldAddI { b, .. } | Op::FieldSubI { b, .. } | Op::FieldMulI { b, .. }
+                    if b == cur =>
+                {
+                    return Some(Kind::Int);
+                }
+                Op::AddF { a, b, .. }
+                | Op::SubF { a, b, .. }
+                | Op::MulF { a, b, .. }
+                | Op::DivF { a, b, .. }
+                | Op::LtF { a, b, .. }
+                | Op::LeF { a, b, .. }
+                | Op::EqF { a, b, .. }
+                | Op::NeF { a, b, .. }
+                    if a == cur || b == cur =>
+                {
+                    return Some(Kind::Float);
+                }
+                Op::NegF { a, .. } if a == cur => return Some(Kind::Float),
+                Op::FieldAddF { b, .. }
+                | Op::FieldSubF { b, .. }
+                | Op::FieldMulF { b, .. }
+                | Op::FieldDivF { b, .. }
+                | Op::AddFieldF { b, .. }
+                | Op::SubFieldF { b, .. }
+                | Op::MulFieldF { b, .. }
+                | Op::DivFieldF { b, .. }
+                | Op::FieldAddMulF { b, .. }
+                | Op::FieldSubMulF { b, .. }
+                    if b == cur =>
+                {
+                    return Some(Kind::Float);
+                }
+                Op::Not { a, .. } if a == cur => return Some(Kind::Bool),
+                Op::JmpIf { r, .. } | Op::JmpIfNot { r, .. } if r == cur => {
+                    return Some(Kind::Bool);
+                }
+                Op::Return { s } | Op::ReturnCopy { s } if s == cur => {
+                    return Self::ty_kind(&self.chunk.body.ret);
+                }
+                _ => {}
+            }
+            let Some(u) = ud(&op) else {
+                break;
+            };
+            if op.jump_offset().is_some()
+                || matches!(
+                    op,
+                    Op::Return { .. } | Op::ReturnCopy { .. } | Op::ReturnUnit | Op::Call { .. }
+                )
+            {
+                break;
+            }
+            if u.uses.iter().flatten().any(|&r| r == cur)
+                || u.defs.iter().flatten().any(|&r| r == cur)
+            {
+                break;
+            }
+        }
+        None
+    }
+
     /// What the instruction at `pc` does from state `pre`.
     pub(crate) fn step(&self, pc: usize, pre: &State) -> Step {
         let op = self.ops[pc];
@@ -484,6 +650,85 @@ impl<'a> Analysis<'a> {
                     if matches!(op, Op::Move { .. }) {
                         st.def(s, Kind::Unit);
                     }
+                }
+                done!()
+            }
+            Op::StoreLocal { l, s } if ok(l) && ok(s) => {
+                let kind = match st.get(s).kind() {
+                    Some(k) => k,
+                    None => {
+                        let Some(k) = st
+                            .get(l)
+                            .kind()
+                            .filter(|k| *k != Kind::Unit)
+                            .or_else(|| self.local_kind(l))
+                        else {
+                            return exit(Why::Unsupported);
+                        };
+                        rd!(s, k);
+                        k
+                    }
+                };
+                if l != s {
+                    st.def(l, kind);
+                    st.def(s, Kind::Unit);
+                }
+                done!()
+            }
+            Op::GetGlobal { d, .. } if ok(d) => {
+                match self.infer_dst_kind(pc, d) {
+                    Some(k) => st.def(d, k),
+                    None => st.set(d, Slot::MEM),
+                }
+                done!()
+            }
+            Op::ListLen { d, l } if ok(d) && ok(l) && d != l && st.get(l).kind().is_none() => {
+                st.def(d, Kind::Int);
+                done!()
+            }
+            Op::StrLen { d, s } if ok(d) && ok(s) && d != s && st.get(s).kind().is_none() => {
+                st.def(d, Kind::Int);
+                done!()
+            }
+            Op::ListGetAt { d, l, i }
+                if ok(d) && ok(l) && d != l && st.get(l).kind().is_none() =>
+            {
+                rd!(i, Kind::Int);
+                match self.infer_dst_kind(pc, d) {
+                    Some(k) => st.def(d, k),
+                    None => st.set(d, Slot::MEM),
+                }
+                done!()
+            }
+            Op::ListSetAt { l, i, v }
+                if ok(l) && ok(v) && v != l && st.get(l).kind().is_none() =>
+            {
+                rd!(i, Kind::Int);
+                if st.get(v).kind().is_some() {
+                    st.def(v, Kind::Unit);
+                } else {
+                    st.set(v, Slot::MEM);
+                }
+                done!()
+            }
+            Op::ListPush { l, v } if ok(l) && ok(v) && v != l && st.get(l).kind().is_none() => {
+                done!()
+            }
+            Op::GetField { d, s, .. }
+                if ok(d) && ok(s) && d != s && st.get(s).kind().is_none() =>
+            {
+                match self.infer_dst_kind(pc, d) {
+                    Some(k) => st.def(d, k),
+                    None => st.set(d, Slot::MEM),
+                }
+                done!()
+            }
+            Op::ObjGet { d, o, .. }
+                if ok(d) && ok(o) && d != o && st.get(o).kind().is_none() =>
+            {
+                match self.infer_dst_kind(pc, d) {
+                    Some(k) => st.def(d, k),
+                    None => st.set(d, Slot::MEM),
                 }
                 done!()
             }

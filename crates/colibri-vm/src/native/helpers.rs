@@ -100,6 +100,287 @@ pub(crate) unsafe extern "C" fn rt_drop(ctx: *mut NativeCtx, reg: u32) -> u32 {
     })
 }
 
+/// Reads the length of `Value::List` at `reg` into scratch slot 0: 1 on success, 0 on mismatch.
+pub(crate) unsafe extern "C" fn rt_list_len(ctx: *mut NativeCtx, reg: u32) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, base) = unsafe { parts(c) };
+        let Value::List(list) = &fiber.regs[base + reg as usize] else {
+            return 0;
+        };
+        c.put(0, list.len() as i64);
+        1
+    })
+}
+
+/// Reads the byte length of `Value::Str` at `reg` into scratch slot 0: 1 on success, 0 on mismatch.
+pub(crate) unsafe extern "C" fn rt_str_len(ctx: *mut NativeCtx, reg: u32) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, base) = unsafe { parts(c) };
+        let Value::Str(text) = &fiber.regs[base + reg as usize] else {
+            return 0;
+        };
+        c.put(0, text.len() as i64);
+        1
+    })
+}
+
+/// Reads a scalar element of `Value::List` at `l_reg` and index `idx`. When `expected_kind != 0`,
+/// checks that the element matches that `Kind` and writes its bits to scratch slot 0. When
+/// `expected_kind == 0`, writes any scalar (`Kind::of`) `Value` directly to `d_reg`. Returns 0 on
+/// OOB, negative index, or non-scalar/unexpected tag without modifying state.
+pub(crate) unsafe extern "C" fn rt_list_get_at(
+    ctx: *mut NativeCtx,
+    l_reg: u32,
+    idx: i64,
+    d_reg: u32,
+    expected_kind: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, base) = unsafe { parts(c) };
+        let Value::List(list) = &fiber.regs[base + l_reg as usize] else {
+            return 0;
+        };
+        let found = list.with(|items| {
+            let u = usize::try_from(idx).ok()?;
+            let elem = items.get(u)?;
+            let k = Kind::of(elem)?;
+            Some((k, k.bits(elem)))
+        });
+        let Some((k, bits)) = found else {
+            return 0;
+        };
+        if expected_kind != 0 {
+            if Kind::from_u32(expected_kind) != Some(k) {
+                return 0;
+            }
+            c.put(0, bits);
+        } else {
+            Machine::put_reg(fiber, base + d_reg as usize, k.value(bits));
+        }
+        1
+    })
+}
+
+/// Writes scalar `(kind, bits)` into `Value::List` at `l_reg` at index `idx` when in bounds,
+/// unguarded, and the replaced old element is a scalar. Returns 0 otherwise without modifying state.
+pub(crate) unsafe extern "C" fn rt_list_set_at(
+    ctx: *mut NativeCtx,
+    l_reg: u32,
+    idx: i64,
+    kind: u32,
+    bits: i64,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, base) = unsafe { parts(c) };
+        let Some(k) = Kind::from_u32(kind) else {
+            return 0;
+        };
+        let Value::List(list) = &fiber.regs[base + l_reg as usize] else {
+            return 0;
+        };
+        let new_val = k.value(bits);
+        match list.update(idx, true, |slot| {
+            if is_scalar_value(slot) {
+                std::mem::forget(std::mem::replace(slot, new_val));
+                true
+            } else {
+                false
+            }
+        }) {
+            Ok(true) => 1,
+            Ok(false) | Err(_) => 0,
+        }
+    })
+}
+
+/// `rt_list_set_at` when the value register `v_reg` is in frame memory (`Slot::MEM`): moves the
+/// scalar out of `v_reg` (leaving `Value::Unit`) on success, or returns 0 untouched.
+pub(crate) unsafe extern "C" fn rt_list_set_at_mem(
+    ctx: *mut NativeCtx,
+    l_reg: u32,
+    idx: i64,
+    v_reg: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, base) = unsafe { parts(c) };
+        let val_slot = &fiber.regs[base + v_reg as usize];
+        let Some(k) = Kind::of(val_slot) else {
+            return 0;
+        };
+        let new_val = k.value(k.bits(val_slot));
+        let Value::List(list) = &fiber.regs[base + l_reg as usize] else {
+            return 0;
+        };
+        match list.update(idx, true, |slot| {
+            if is_scalar_value(slot) {
+                std::mem::forget(std::mem::replace(slot, new_val));
+                true
+            } else {
+                false
+            }
+        }) {
+            Ok(true) => {
+                fiber.regs[base + v_reg as usize] = Value::Unit;
+                1
+            }
+            Ok(false) | Err(_) => 0,
+        }
+    })
+}
+
+/// Pushes scalar `(kind, bits)` onto `Value::List` at `l_reg` when unguarded and no memory limit
+/// is active. Returns 0 otherwise without modifying state.
+pub(crate) unsafe extern "C" fn rt_list_push(
+    ctx: *mut NativeCtx,
+    l_reg: u32,
+    kind: u32,
+    bits: i64,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, base) = unsafe { parts(c) };
+        if machine.core.memory_limit().is_some() {
+            return 0;
+        }
+        let Some(k) = Kind::from_u32(kind) else {
+            return 0;
+        };
+        let Value::List(list) = &fiber.regs[base + l_reg as usize] else {
+            return 0;
+        };
+        u32::from(list.push(k.value(bits)).is_ok())
+    })
+}
+
+/// `rt_list_push` when the value register `v_reg` is in frame memory (`Slot::MEM`).
+pub(crate) unsafe extern "C" fn rt_list_push_mem(
+    ctx: *mut NativeCtx,
+    l_reg: u32,
+    v_reg: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, base) = unsafe { parts(c) };
+        if machine.core.memory_limit().is_some() {
+            return 0;
+        }
+        let val_slot = &fiber.regs[base + v_reg as usize];
+        let Some(k) = Kind::of(val_slot) else {
+            return 0;
+        };
+        let val = k.value(k.bits(val_slot));
+        let Value::List(list) = &fiber.regs[base + l_reg as usize] else {
+            return 0;
+        };
+        u32::from(list.push(val).is_ok())
+    })
+}
+
+/// Reads scalar field `idx` of `Value::Struct` at `s_reg`.
+pub(crate) unsafe extern "C" fn rt_get_field(
+    ctx: *mut NativeCtx,
+    s_reg: u32,
+    idx: u32,
+    d_reg: u32,
+    expected_kind: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, base) = unsafe { parts(c) };
+        let Value::Struct(st) = &fiber.regs[base + s_reg as usize] else {
+            return 0;
+        };
+        let Some(field) = st.fields.get(idx as usize) else {
+            return 0;
+        };
+        let Some(k) = Kind::of(field) else {
+            return 0;
+        };
+        if expected_kind != 0 {
+            if Kind::from_u32(expected_kind) != Some(k) {
+                return 0;
+            }
+            c.put(0, k.bits(field));
+        } else {
+            Machine::put_reg(fiber, base + d_reg as usize, field.dup());
+        }
+        1
+    })
+}
+
+/// Reads scalar field `idx` of `Value::Obj` at `o_reg`.
+pub(crate) unsafe extern "C" fn rt_obj_get(
+    ctx: *mut NativeCtx,
+    o_reg: u32,
+    idx: u32,
+    d_reg: u32,
+    expected_kind: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, base) = unsafe { parts(c) };
+        let Value::Obj(obj) = &fiber.regs[base + o_reg as usize] else {
+            return 0;
+        };
+        let Some(field) = obj.field(idx as usize) else {
+            return 0;
+        };
+        let Some(k) = Kind::of(&field) else {
+            return 0;
+        };
+        if expected_kind != 0 {
+            if Kind::from_u32(expected_kind) != Some(k) {
+                return 0;
+            }
+            c.put(0, k.bits(&field));
+        } else {
+            Machine::put_reg(fiber, base + d_reg as usize, field);
+        }
+        1
+    })
+}
+
+/// Reads scalar global `g` when initialized and scalar.
+pub(crate) unsafe extern "C" fn rt_get_global(
+    ctx: *mut NativeCtx,
+    g: u32,
+    d_reg: u32,
+    expected_kind: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, base) = unsafe { parts(c) };
+        if machine
+            .uninit
+            .get(g as usize)
+            .and_then(|o| o.as_ref())
+            .is_some()
+        {
+            return 0;
+        }
+        let Some(val) = machine.globals.get(g as usize) else {
+            return 0;
+        };
+        let Some(k) = Kind::of(val) else {
+            return 0;
+        };
+        if expected_kind != 0 {
+            if Kind::from_u32(expected_kind) != Some(k) {
+                return 0;
+            }
+            c.put(0, k.bits(val));
+        } else {
+            Machine::put_reg(fiber, base + d_reg as usize, val.dup());
+        }
+        1
+    })
+}
+
 /// The statement-end check: folds the panics of `Drop` hooks. 0 when there were none or they
 /// folded to nothing, `THROW` when the statement fails (the failure is in the context).
 pub(crate) unsafe extern "C" fn rt_check_hooks(ctx: *mut NativeCtx) -> u32 {
@@ -321,5 +602,71 @@ mod tests {
         assert_eq!(ctx.entry_value, Some(Value::Int(99)));
         assert_eq!(ctx.budget, 42);
         assert_eq!(machine.core.budget.left, 42);
+    }
+
+    #[test]
+    fn collection_and_global_helpers_respect_guards_limits_and_tags() {
+        let mut machine = Machine::new(Box::new(std::io::sink()), 64);
+        machine.globals = vec![Value::Int(123), Value::str("hi")];
+        machine.uninit = vec![Some(Rc::from("uninit_g")), None];
+
+        let list = colibri_core::value::ListObj::new(vec![Value::Int(10), Value::str("s")]);
+        let mut fiber = VmFiber::new();
+        fiber.regs = vec![Value::List(Rc::clone(&list)), Value::Unit];
+        fiber.frames.push(Frame {
+            chunk: dummy_chunk(),
+            pc: 0,
+            base: 0,
+            ret: 0,
+            kind: FrameKind::NativeEntry,
+            noted: None,
+            temps_mark: 0,
+        });
+
+        {
+            let mut ctx = NativeCtx::new(&mut machine, &mut fiber);
+            // Uninitialized global cleanly returns 0 without touching destination.
+            assert_eq!(
+                unsafe { rt_get_global(&raw mut ctx, 0, 1, Kind::Int as u32) },
+                0
+            );
+            // Non-scalar global cleanly returns 0.
+            assert_eq!(
+                unsafe { rt_get_global(&raw mut ctx, 1, 1, 0) },
+                0
+            );
+
+            // ListSetAt refuses to overwrite a non-scalar element (preserves "s").
+            assert_eq!(
+                unsafe { rt_list_set_at(&raw mut ctx, 0, 1, Kind::Int as u32, 99) },
+                0
+            );
+            assert_eq!(list.get(1), Ok(Value::str("s")));
+
+            // ListPush succeeds when unguarded and no memory_limit is active.
+            assert_eq!(
+                unsafe { rt_list_push(&raw mut ctx, 0, Kind::Int as u32, 7) },
+                1
+            );
+            assert_eq!(list.len(), 3);
+
+            // Guarded list rejects ListPush without mutating.
+            let token = list.iter_hold();
+            assert_eq!(
+                unsafe { rt_list_push(&raw mut ctx, 0, Kind::Int as u32, 8) },
+                0
+            );
+            drop(token);
+            assert_eq!(list.len(), 3);
+        }
+
+        // Active memory_limit causes rt_list_push to exit cleanly to the interpreter.
+        machine.core.set_memory_limit(Some(1024 * 1024));
+        let mut ctx = NativeCtx::new(&mut machine, &mut fiber);
+        assert_eq!(
+            unsafe { rt_list_push(&raw mut ctx, 0, Kind::Int as u32, 9) },
+            0
+        );
+        assert_eq!(list.len(), 3);
     }
 }
