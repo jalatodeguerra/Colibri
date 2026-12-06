@@ -4,9 +4,9 @@
 //! macro writes uses only paths below `colibri_runtime::__private`, so an engine other than the
 //! VM can provide the same names.
 //!
-//! * `#[colibri::export(value)]` on a struct with only `pub` fields, all convertible, and
-//!   `Copy`: a Colibri `struct`, converted field by field each time it crosses. On an enum
-//!   without payloads: a Colibri `enum`.
+//! * `#[colibri::export(value)]` on a struct with only `pub` fields, all convertible: a
+//!   Colibri `struct`, converted field by field each time it crosses. On an enum without
+//!   payloads: a Colibri `enum`.
 //! * `#[colibri::export]` on a struct: an opaque host class (`HostType`). Its methods come from
 //!   `#[colibri::export] impl Name { ... }`; write `#[colibri::export(no_methods)]` for a class
 //!   without any.

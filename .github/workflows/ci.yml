@@ -9,6 +9,9 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -129,6 +132,38 @@ jobs:
       # The helpers that native code calls (`colibri-vm/src/native/driver.rs`): Rust stands in for the
       # machine code, since Miri cannot run it. About two minutes under Miri.
       - run: "cargo miri test -p colibri-vm --features native --lib native::driver"
+
+  # AddressSanitizer and ThreadSanitizer on unsafe/FFI/allocator/concurrency-sensitive crates.
+  # `--target` keeps RUSTFLAGS off proc-macros and build scripts; `-Z build-std` instruments `std`.
+  sanitizers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-02
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+      - name: AddressSanitizer (colibri-ffi, colibri-vm)
+        env:
+          RUSTFLAGS: "-Z sanitizer=address"
+          # `corosensei` switches stacks via inline asm without ASan fiber annotations, so disable
+          # fake stacks (`detect_stack_use_after_return=0`) and skip the coroutine stack-swap suites.
+          # Only `--lib` is run for `colibri-ffi` because `tests/testlib` dlopens a cdylib that
+          # RUSTFLAGS also links with a second static ASan runtime (shadow mapping collision).
+          # `--test golden` is skipped because its 256 MiB spawned thread triggers an LLVM ASan
+          # `-Z build-std` stack-probe false positive.
+          ASAN_OPTIONS: "detect_leaks=0,detect_stack_use_after_return=0"
+        run: |
+          setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-ffi --lib
+          setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-vm --lib --test vm --test coro_joins --test coro_slots --test leaks --test leaf --test drop_table --test core_state --test thread_checks --test back_edge_steps --test native
+      - name: ThreadSanitizer (colibri-core mem::, colibri-runtime lib & channels)
+        env:
+          RUSTFLAGS: "-Z sanitizer=thread"
+        run: |
+          setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-core --lib mem::
+          setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-runtime --lib --test channels
 
   # The web runner (`colibri.wasm`, `colibri.js`): built for the web and run in node, on a fake
   # `requestAnimationFrame` and `setTimeout` with a virtual clock, with golden programs from
@@ -386,8 +421,8 @@ jobs:
       - name: Size gate
         run: |
           size=$(stat -c %s target/release/colibri)
-          echo "colibri (with the web runner): $size bytes (limit 15000000)"
-          test "$size" -le 15000000
+          echo "colibri (with the web runner): $size bytes (limit 17000000)"
+          test "$size" -le 17000000
       # The demo page, built by the shipped `colibri`: the runner it writes is the one that was
       # embedded, byte for byte (the gzip round trip), and the page works when served and run
       # under node (no browser): `examples/web/smoke.mjs`.

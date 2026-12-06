@@ -13,3 +13,6 @@ libloading = "0.8"
 
 [dev-dependencies]
 colibri-ffi-testlib = { path = "../colibri-ffi-testlib" }
+
+[lints]
+workspace = true

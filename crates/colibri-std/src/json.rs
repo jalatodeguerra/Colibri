@@ -59,6 +59,10 @@ error_kind!(
 /// would otherwise never end).
 const MAX_DEPTH: usize = 128;
 
+/// Maximum logical nodes visited when encoding, comparing, hashing or converting a value, so a
+/// shallow shared DAG (`2^N` logical nodes) cannot hang or OOM.
+pub(crate) const MAX_NODES: usize = 1_000_000;
+
 // ---- the text ----
 
 #[derive(Debug, Clone, PartialEq)]
@@ -336,6 +340,8 @@ struct Encoder<'a, 'b> {
     /// Spaces per level, or `None` for the compact form.
     indent: Option<usize>,
     out: String,
+    nodes: usize,
+    next_reserve: usize,
 }
 
 fn escape(out: &mut String, s: &str) {
@@ -424,12 +430,27 @@ impl Encoder<'_, '_> {
         }
     }
 
+    fn visit(&mut self) -> Result<(), String> {
+        self.nodes += 1;
+        if self.nodes > MAX_NODES {
+            return Err("json: the value has too many elements to encode".into());
+        }
+        if self.out.len() >= self.next_reserve {
+            if let Some(cx) = self.cx.as_deref_mut() {
+                cx.reserve_memory(self.out.len());
+            }
+            self.next_reserve = self.out.len().saturating_add(64 * 1024);
+        }
+        Ok(())
+    }
+
     fn value(&mut self, v: &Value, level: usize) -> Result<(), String> {
         if level > MAX_DEPTH {
             return Err(
                 "json: the value is nested too deeply (does a list or map hold itself?)".into(),
             );
         }
+        self.visit()?;
         match v.kind() {
             ValueKind::Unit => self.out.push_str("null"),
             ValueKind::Bool(b) => self.out.push_str(if b { "true" } else { "false" }),
@@ -578,6 +599,7 @@ impl Encoder<'_, '_> {
         if level > MAX_DEPTH {
             return Err("json: the value is nested too deeply".into());
         }
+        self.visit()?;
         match v {
             Jv::Null => self.out.push_str("null"),
             Jv::Bool(b) => self.out.push_str(if *b { "true" } else { "false" }),
@@ -622,21 +644,33 @@ fn encode(cx: &mut Ctx, value: &Value, indent: Option<usize>) -> Result<String, 
         cx: Some(cx),
         indent,
         out: String::new(),
+        nodes: 0,
+        next_reserve: 64 * 1024,
     };
     e.value(value, 0).map_err(|m| Kind::Unsupported.error(m))?;
-    Ok(e.out)
+    let out = e.out;
+    if let Some(cx) = e.cx {
+        cx.reserve_memory(out.len());
+    }
+    Ok(out)
 }
 
 /// A `json.Value` as compact JSON text, for the formats that convert to it.
-pub(crate) fn encode_jv(value: &Jv) -> Result<String, String> {
+pub(crate) fn encode_jv(value: &Jv, cx: Option<&mut Ctx>) -> Result<String, String> {
     let mut e = Encoder {
         defs: Rc::from(Vec::new()),
-        cx: None,
+        cx,
         indent: None,
         out: String::new(),
+        nodes: 0,
+        next_reserve: 64 * 1024,
     };
     e.jv(value, 0)?;
-    Ok(e.out)
+    let out = e.out;
+    if let Some(cx) = e.cx {
+        cx.reserve_memory(out.len());
+    }
+    Ok(out)
 }
 
 /// What other formats (`toml`) use to share this encoder: the value written as compact JSON and
@@ -648,10 +682,16 @@ pub(crate) fn encode_tree(cx: &mut Ctx, value: &Value) -> Result<Jv, String> {
         cx: Some(cx),
         indent: None,
         out: String::new(),
+        nodes: 0,
+        next_reserve: 64 * 1024,
     };
     e.value(value, 0)?;
+    let out = e.out;
+    if let Some(cx) = e.cx {
+        cx.reserve_memory(out.len());
+    }
     let json = Parser {
-        text: &e.out,
+        text: &out,
         pos: 0,
         finite: false,
     }
@@ -660,6 +700,57 @@ pub(crate) fn encode_tree(cx: &mut Ctx, value: &Value) -> Result<Jv, String> {
 }
 
 // ---- decoding ----
+
+#[derive(Clone, Copy)]
+enum PathSeg<'a> {
+    Root,
+    Field(&'a str),
+    Index(usize),
+}
+
+#[derive(Clone, Copy)]
+struct At<'a> {
+    parent: Option<&'a At<'a>>,
+    seg: PathSeg<'a>,
+}
+
+impl<'a> At<'a> {
+    const ROOT: Self = At {
+        parent: None,
+        seg: PathSeg::Root,
+    };
+
+    fn field(&'a self, name: &'a str) -> Self {
+        At {
+            parent: Some(self),
+            seg: PathSeg::Field(name),
+        }
+    }
+
+    fn index(&'a self, idx: usize) -> Self {
+        At {
+            parent: Some(self),
+            seg: PathSeg::Index(idx),
+        }
+    }
+
+    fn fmt_to(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(parent) = self.parent {
+            parent.fmt_to(f)?;
+        }
+        match self.seg {
+            PathSeg::Root => f.write_str("$"),
+            PathSeg::Field(name) => write!(f, ".{name}"),
+            PathSeg::Index(i) => write!(f, "[{i}]"),
+        }
+    }
+}
+
+impl std::fmt::Display for At<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.fmt_to(f)
+    }
+}
 
 struct Decoder<'a, 'b> {
     defs: Rc<[TypeDef]>,
@@ -735,14 +826,14 @@ impl Decoder<'_, '_> {
         message
     }
 
-    fn mismatch<T>(&self, at: &str, expected: &str, got: &Json) -> Result<T, String> {
+    fn mismatch<T>(&self, at: &At<'_>, expected: &str, got: &Json) -> Result<T, String> {
         Err(format!(
             "json: at `{at}`: expected {expected}, found {}",
             found(got)
         ))
     }
 
-    fn decode(&mut self, json: &Json, ty: &Ty, at: &str) -> Result<Value, String> {
+    fn decode(&mut self, json: &Json, ty: &Ty, at: &At<'_>) -> Result<Value, String> {
         match ty {
             Ty::Int(int) => self.int(json, *int, at),
             Ty::Float | Ty::F32 => {
@@ -754,11 +845,17 @@ impl Decoder<'_, '_> {
                     .ok()
                     .filter(|v: &f64| v.is_finite())
                     .ok_or_else(|| format!("json: at `{at}`: the number {text} is out of range"))?;
-                Ok(if *ty == Ty::F32 {
-                    Value::f32(value as f32)
+                if *ty == Ty::F32 {
+                    let narrowed = value as f32;
+                    if !narrowed.is_finite() {
+                        return Err(format!(
+                            "json: at `{at}`: the number {text} is out of range"
+                        ));
+                    }
+                    Ok(Value::f32(narrowed))
                 } else {
-                    Value::float(value)
-                })
+                    Ok(Value::float(value))
+                }
             }
             Ty::Bool => match json {
                 Json::Bool(b) => Ok(Value::bool(*b)),
@@ -788,7 +885,7 @@ impl Decoder<'_, '_> {
                 };
                 let mut out = Vec::with_capacity(items.len());
                 for (i, item) in items.iter().enumerate() {
-                    out.push(self.decode(item, inner, &format!("{at}[{i}]"))?);
+                    out.push(self.decode(item, inner, &at.index(i))?);
                 }
                 Ok(Value::list(out))
             }
@@ -805,7 +902,7 @@ impl Decoder<'_, '_> {
                 }
                 let mut out = Vec::with_capacity(items.len());
                 for (i, (item, t)) in items.iter().zip(tys).enumerate() {
-                    out.push(self.decode(item, t, &format!("{at}[{i}]"))?);
+                    out.push(self.decode(item, t, &at.index(i))?);
                 }
                 Ok(Value::tuple(out))
             }
@@ -822,7 +919,7 @@ impl Decoder<'_, '_> {
                 };
                 let mut out = Vec::with_capacity(entries.len());
                 for (k, v) in entries {
-                    out.push((Value::str(k), self.decode(v, value, &format!("{at}.{k}"))?));
+                    out.push((Value::str(k), self.decode(v, value, &at.field(k))?));
                 }
                 Ok(Value::map(out))
             }
@@ -842,7 +939,7 @@ impl Decoder<'_, '_> {
         }
     }
 
-    fn int(&self, json: &Json, int: IntTy, at: &str) -> Result<Value, String> {
+    fn int(&self, json: &Json, int: IntTy, at: &At<'_>) -> Result<Value, String> {
         let what = if int == IntTy::I64 {
             "an int".to_string()
         } else {
@@ -875,7 +972,7 @@ impl Decoder<'_, '_> {
         id: TypeId,
         def: &TypeDef,
         variants: &[VariantDef],
-        at: &str,
+        at: &At<'_>,
     ) -> Result<Value, String> {
         let allowed = || {
             variants
@@ -922,7 +1019,7 @@ impl Decoder<'_, '_> {
                     return Err(unknown(name));
                 };
                 let variant = &variants[i];
-                let here = format!("{at}.{name}");
+                let here = at.field(name);
                 if variant.fields.is_empty() {
                     return Err(format!(
                         "json: at `{at}`: the variant `{name}` of `{}` carries no data, write it as the string \"{name}\"",
@@ -939,9 +1036,10 @@ impl Decoder<'_, '_> {
                         );
                     };
                     for field in &variant.fields {
-                        let at_field = format!("{here}.{}", field.name);
                         match fields.iter().find(|(k, _)| *k == field.name) {
-                            Some((_, v)) => values.push(self.decode(v, &field.ty, &at_field)?),
+                            Some((_, v)) => {
+                                values.push(self.decode(v, &field.ty, &here.field(&field.name))?)
+                            }
                             None if matches!(field.ty, Ty::Option(_)) => {
                                 values.push(Value::option(None));
                             }
@@ -971,7 +1069,7 @@ impl Decoder<'_, '_> {
                         ));
                     }
                     for (n, (item, field)) in items.iter().zip(&variant.fields).enumerate() {
-                        values.push(self.decode(item, &field.ty, &format!("{here}[{n}]"))?);
+                        values.push(self.decode(item, &field.ty, &here.index(n))?);
                     }
                 }
                 Ok(Value::new_enum(id, i as u32, values))
@@ -995,7 +1093,7 @@ impl Decoder<'_, '_> {
         }
     }
 
-    fn adt(&mut self, json: &Json, id: TypeId, args: &[Ty], at: &str) -> Result<Value, String> {
+    fn adt(&mut self, json: &Json, id: TypeId, args: &[Ty], at: &At<'_>) -> Result<Value, String> {
         let defs = Rc::clone(&self.defs);
         let Some(def) = defs.get(id.0 as usize) else {
             return Err(self.unsupported(format!("json: at `{at}`: cannot decode this type")));
@@ -1048,7 +1146,7 @@ impl Decoder<'_, '_> {
                 let mut values = Vec::with_capacity(fields.len());
                 for field in fields {
                     let key = field.key();
-                    let here = format!("{at}.{key}");
+                    let here = at.field(key);
                     // A skipped field is never read: it takes its default (or `none`).
                     let given = if field.skip {
                         None
@@ -1140,7 +1238,7 @@ fn decode_json(cx: &mut Ctx, json: &Json) -> Result<Value, (bool, String)> {
         unsupported: false,
     };
     decoder
-        .decode(json, &ty, "$")
+        .decode(json, &ty, &At::ROOT)
         .map_err(|m| (decoder.unsupported, m))
 }
 
@@ -1299,5 +1397,19 @@ mod tests {
         let mut out = String::new();
         escape(&mut out, "a\"b\\c\n\u{1}é");
         assert_eq!(out, "\"a\\\"b\\\\c\\n\\u0001é\"");
+    }
+
+    #[test]
+    fn borrowed_path_renders_identically_to_eager_paths() {
+        let root = At::ROOT;
+        assert_eq!(root.to_string(), "$");
+        let f = root.field("items");
+        let idx = f.index(3);
+        let nested = idx.field("name");
+        let nested_idx = nested.index(12);
+        assert_eq!(f.to_string(), "$.items");
+        assert_eq!(idx.to_string(), "$.items[3]");
+        assert_eq!(nested.to_string(), "$.items[3].name");
+        assert_eq!(nested_idx.to_string(), "$.items[3].name[12]");
     }
 }

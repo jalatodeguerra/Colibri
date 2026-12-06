@@ -313,6 +313,25 @@ impl<'a> Checker<'a> {
                 }
                 ImportKind::Names(names) => {
                     for n in names {
+                        if n.name.name == "self" {
+                            if let Some(alias) = n.alias.clone().or_else(|| {
+                                imp.import.path.last().map(|last| ast::Ident {
+                                    name: last.name.clone(),
+                                    span: n.name.span,
+                                })
+                            }) {
+                                self.bind_module_alias(&alias, imp.target, &path);
+                                for (name, exp) in self.sorted_type_exports(imp.target) {
+                                    if self.can_see(imp.target, exp.public) {
+                                        self.insert_type(
+                                            &format!("{}.{name}", alias.name),
+                                            exp.target,
+                                        );
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         let bound = n.alias.as_ref().unwrap_or(&n.name);
                         let found = self.mods[imp.target.0 as usize]
                             .exports
@@ -373,11 +392,47 @@ impl<'a> Checker<'a> {
                     }
                 }
                 ImportKind::Names(names) => {
-                    if let Some(last) = imp.import.path.last() {
+                    let binds_default_module_name = names
+                        .iter()
+                        .any(|n| n.name.name == "self" && n.alias.is_none());
+                    if !binds_default_module_name && let Some(last) = imp.import.path.last() {
                         self.names_only_modules
                             .insert((self.cur_mod, last.name.clone()), path.clone());
                     }
                     for n in names {
+                        if n.name.name == "self" {
+                            if let Some(alias) = n.alias.clone().or_else(|| {
+                                imp.import.path.last().map(|last| ast::Ident {
+                                    name: last.name.clone(),
+                                    span: n.name.span,
+                                })
+                            }) {
+                                if let Some(&ValueRef::Fn(_) | &ValueRef::Global(_)) =
+                                    self.values.get(&alias.name)
+                                    && self.mod_aliases.get(&alias.name) == Some(&imp.target)
+                                {
+                                    let existing = self.describe_name(&alias.name);
+                                    let new =
+                                        format!("the module `{path}` imported as `{}`", alias.name);
+                                    self.report_ambiguous(&alias.name, alias.span, &existing, &new);
+                                }
+                                let mut exports: Vec<(String, ValueRef, bool)> = self.mods
+                                    [imp.target.0 as usize]
+                                    .exports
+                                    .values
+                                    .iter()
+                                    .map(|(n, e)| (n.clone(), e.target, e.public))
+                                    .collect();
+                                exports.sort_by(|a, b| a.0.cmp(&b.0));
+                                for (name, target, public) in exports {
+                                    if self.can_see(imp.target, public) {
+                                        self.values
+                                            .insert(format!("{}.{name}", alias.name), target);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         let bound = n.alias.as_ref().unwrap_or(&n.name);
                         let value = self.mods[imp.target.0 as usize]
                             .exports

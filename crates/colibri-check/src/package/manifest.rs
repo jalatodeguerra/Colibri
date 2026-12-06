@@ -1196,14 +1196,14 @@ fn check_rust_clashes(
 /// Where a repository url leads: to somewhere on the network, or to a folder of this machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UrlKind {
-    /// `https://`, `ssh://`, `git://` or `user@host:path`.
+    /// `https://`, `ssh://` or `user@host:path`.
     Remote,
     /// `file://` or an absolute path.
     Local,
 }
 
 /// What kind of url `url` is, or why it is not one the tool takes: a url with an allowed
-/// scheme (`https`, `ssh`, `git`, `file`), an scp-like `user@host:path`, or an absolute path.
+/// scheme (`https`, `ssh`, `file`), an scp-like `user@host:path`, or an absolute path.
 /// Anything else (`r4`, `sub/repo`, `.git`) would be read relative to the folder the tool
 /// happens to run in.
 pub fn classify_url(url: &str) -> Result<UrlKind, String> {
@@ -1243,7 +1243,7 @@ fn classify(url: &str) -> Result<UrlKind, (String, Option<&'static str>)> {
     if is_absolute_path(url) {
         return Ok(UrlKind::Local);
     }
-    if let Some((user_host, path)) = url.split_once(':')
+    if let Some((user_host, path)) = split_scp(url)
         && let Some((user, host)) = user_host.split_once('@')
         && !user.is_empty()
         && !host.is_empty()
@@ -1255,13 +1255,31 @@ fn classify(url: &str) -> Result<UrlKind, (String, Option<&'static str>)> {
     }
     Err((
         format!(
-            "`{}` is not a git url: write an `https://`, `ssh://`, `git://` or `file://` url, `user@host:path`, or an absolute path",
+            "`{}` is not a git url: write an `https://`, `ssh://` or `file://` url, `user@host:path`, or an absolute path",
             super::git::redact_url(url)
         ),
         Some(
             "a relative path would mean a different place from each folder the tool is started in; for a folder inside this repository use `path`",
         ),
     ))
+}
+
+/// Splits an scp-like `user@host:path` address without splitting inside a bracketed IPv6 host
+/// such as `git@[::1]:me/repo.git`.
+fn split_scp(url: &str) -> Option<(&str, &str)> {
+    let at = url.find('@')?;
+    let after_at = &url[at + 1..];
+    if after_at.starts_with('[') {
+        let close = after_at.find(']')?;
+        let rest = &after_at[close + 1..];
+        if !rest.starts_with(':') {
+            return None;
+        }
+        let colon = at + 1 + close + 1;
+        Some((&url[..colon], &url[colon + 1..]))
+    } else {
+        url.split_once(':')
+    }
 }
 
 /// Whether an `ssh` url or an scp-like `user@host:path` has a part that `ssh` (or the remote
@@ -1282,8 +1300,9 @@ fn option_like(url: &str) -> Option<&'static str> {
             return None;
         }
         let authority = rest.split('/').next().unwrap_or("");
-        let host_port = authority.rsplit('@').next().unwrap_or("");
-        if dashed(authority) || dashed(host_port) {
+        let decoded_authority = percent_decode(authority);
+        let host_port = decoded_authority.rsplit('@').next().unwrap_or("");
+        if dashed(authority) || dashed(&decoded_authority) || dashed(host_port) {
             return Some(HOST);
         }
         // `host:port`, the port after the last `:` outside brackets.
@@ -1293,12 +1312,17 @@ fn option_like(url: &str) -> Option<&'static str> {
         {
             return Some(PORT);
         }
+        if let Some((_, path)) = rest.split_once('/')
+            && percent_decode(path).starts_with('-')
+        {
+            return Some(PATH);
+        }
         return None;
     }
     if is_absolute_path(url) {
         return None;
     }
-    let (user_host, path) = url.split_once(':')?;
+    let (user_host, path) = split_scp(url)?;
     let (_, host) = user_host.split_once('@')?;
     if dashed(user_host) || dashed(host) {
         return Some(HOST);
@@ -1307,7 +1331,7 @@ fn option_like(url: &str) -> Option<&'static str> {
 }
 
 /// `text` with its `%XX` escapes undone (an escape that is not valid stays as written).
-fn percent_decode(text: &str) -> String {
+pub(super) fn percent_decode(text: &str) -> String {
     let b = text.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -1348,7 +1372,7 @@ fn bad_url(url: &str, span: Span) -> Option<Diagnostic> {
     if let Some(problem) = super::git::transport_problem(url) {
         return Some(
             Diagnostic::error(problem, span)
-                .with_hint("use an `https://`, `ssh://`, `git://` or `file://` url, or a path"),
+                .with_hint("use an `https://`, `ssh://` or `file://` url, or a path"),
         );
     }
     if url.starts_with('-') || url.chars().any(|c| c.is_control() || c == ' ') {
@@ -1709,7 +1733,6 @@ mod tests {
         for (url, kind) in [
             ("https://example.com/r.git", UrlKind::Remote),
             ("ssh://git@host/r", UrlKind::Remote),
-            ("git://host/r", UrlKind::Remote),
             ("git@host:me/r.git", UrlKind::Remote),
             ("file:///srv/r", UrlKind::Local),
             ("/srv/r", UrlKind::Local),
@@ -1728,6 +1751,7 @@ mod tests {
             "u@-oProxy:p",
             "u@host:",
             "https://",
+            "git://host/r",
             "x/y:z",
         ] {
             let e = classify_url(bad).unwrap_err();
@@ -1736,6 +1760,12 @@ mod tests {
                 "{bad}: {e}"
             );
         }
+        let git_err = dep_errs("foo = { git = \"git://host/r\" }");
+        assert_eq!(git_err.len(), 1);
+        assert!(
+            git_err[0].contains("unencrypted") && git_err[0].contains("unauthenticated"),
+            "{git_err:?}"
+        );
         for bad in ["r4", "sub/repo", ".git", "..\\x"] {
             let e = dep_errs(&format!(
                 "foo = {{ git = \"{}\" }}",
@@ -1747,10 +1777,13 @@ mod tests {
 
     #[test]
     fn an_ssh_or_scp_url_that_looks_like_an_option_is_refused() {
+        assert!(option_like("ssh://host/-oProxyCommand=foo").is_some());
         for bad in [
             "ssh://-oProxyCommand=x/r",
             "ssh://-oProxyCommand=x",
             "ssh://git@-oProxyCommand=x/r",
+            "ssh://host/-oProxyCommand=foo",
+            "ssh://git@host/-r",
             "SSH://-v@host/r",
             "u@h:-oProxyCommand=x",
             "git@-host:r.git",
@@ -1766,7 +1799,7 @@ mod tests {
             assert!(d[0].contains("not a git url"), "{bad}: {d:?}");
         }
         for ok in [
-            "ssh://git@host/-r",
+            "ssh://git@host/me/-r",
             "ssh://git@host:22/r",
             "git@host:me/-r.git",
             "https://host/-x",
@@ -1781,7 +1814,10 @@ mod tests {
             "ssh://[-oProxyCommand=x]/r",
             "ssh://%2doProxyCommand=x/r",
             "ssh://git@%2DoProxyCommand=x/r",
+            "ssh://git%40-oProxyCommand=id/repo",
+            "ssh://host/%2doProxyCommand=foo",
             "git@[-oProxyCommand=x]:r",
+            "git@[::1]:-oProxyCommand=id",
             "git@%2doProxyCommand=x:r",
             "u@h:%2doProxyCommand=x",
         ] {
@@ -1793,6 +1829,20 @@ mod tests {
             let d = dep_errs(&format!("foo = {{ git = \"{bad}\" }}"));
             assert_eq!(d.len(), 1, "{bad}: {d:?}");
         }
+        let cred_errs = dep_errs("foo = { git = \"ssh://user%3apass%40host/repo\" }");
+        assert_eq!(cred_errs.len(), 1, "{cred_errs:?}");
+        assert!(
+            cred_errs[0].contains("user name and password")
+                && !cred_errs[0].contains("user:pass")
+                && !cred_errs[0].contains("user%3apass"),
+            "{cred_errs:?}"
+        );
+        assert!(crate::package::git::userinfo_problem("ssh://user%3apass%40host/repo").is_some());
+        let redacted = crate::package::git::redact_url("ssh://user%3apass%40host/repo");
+        assert!(
+            !redacted.contains("user:pass") && !redacted.contains("user%3apass"),
+            "{redacted}"
+        );
         for bad in ["ssh://h:-p/r", "ssh://git@h:-oX/r", "ssh://h:2a2/r"] {
             let e = classify_url(bad).unwrap_err();
             assert!(e.contains("the port is not a number"), "{bad}: {e}");
@@ -1801,6 +1851,7 @@ mod tests {
             "ssh://h:22/r",
             "ssh://git@h:2222/r",
             "ssh://[::1]:22/r",
+            "git@[::1]:me/repo.git",
             "ssh://h/r",
         ] {
             assert!(classify_url(ok).is_ok(), "{ok}");

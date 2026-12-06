@@ -94,10 +94,12 @@ pub use buffer::{SharedBuffer, SyncBuffer};
 pub use callback::Callback;
 pub use cancel::CancelHandle;
 pub use cap::{Cap, CapSet};
-pub use class::{HostMethod, HostMethodMut, HostType, TypeBuilder};
+pub use class::{
+    HostMethod, HostMethodMut, HostType, TypeBuilder, ValueBuilder, ValueMethod, ValueMethodOwned,
+};
 /// Exports a Rust struct, enum, `impl` block or function to Colibri (EMBEDDING §2).
 ///
-/// * `#[colibri::export(value)]` on a `Copy` struct with `pub` fields, or on an enum without
+/// * `#[colibri::export(value)]` on a struct with `pub` fields, or on an enum without
 ///   payloads: a Colibri `struct` or `enum`, converted by value.
 /// * `#[colibri::export]` on a struct: an opaque host class ([`HostType`]).
 /// * `#[colibri::export] impl Name { .. }`: its `pub fn`s become the class's methods (`&self`,
@@ -152,16 +154,7 @@ pub use class::{HostMethod, HostMethodMut, HostType, TypeBuilder};
 /// # }
 /// ```
 ///
-/// A `value` struct must be `Copy` (the macro asserts it) and every field `pub`:
-///
-/// ```compile_fail
-/// use colibri_runtime as colibri;
-///
-/// #[colibri::export(value)]
-/// pub struct NotCopy {
-///     pub name: String,
-/// }
-/// ```
+/// Every field of a `value` struct must be `pub`:
 ///
 /// ```compile_fail
 /// use colibri_runtime as colibri;
@@ -228,11 +221,11 @@ pub use error::{Error, Location, Report, StackFrame};
 pub use func::Fn;
 pub use handle::{Handle, Ref, RefMut};
 pub use host::{HostFault, HostFn, Plain, RawHostFn, Registration, WithCtx};
-pub use iface::Interface;
+pub use iface::{DefaultValue, Interface};
 pub use reload::{ReloadOptions, ReloadOutcome};
 pub use render::{render_diagnostic, render_diagnostics};
 pub use repl::{Repl, ReplError, ReplOutput, ReplValue};
-pub use types::{SigDesc, TypeDesc, TypeRegistry};
+pub use types::{EnumVariantDesc, SigDesc, TypeDesc, TypeRegistry, VariantPayloadDesc};
 pub use vm::{
     DEFAULT_MAX_BACKGROUND_OPERATIONS, DEFAULT_MAX_CALL_DEPTH, HostModule, Module, SessionCheck,
     SessionError, TestInfo, Vm, VmBuilder,
@@ -265,12 +258,17 @@ use std::path::Path;
 /// VM, which is why the macro only goes through this module (EMBEDDING §0 C).
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::class::{ExportedMethods, HostType, TypeBuilder};
+    pub use crate::class::{
+        ExportBuilder, ExportReceiver, ExportTarget, ExportedMethods, HostType, TypeBuilder,
+        host_borrow_mut, host_borrow_shared, value_borrow_mut, value_borrow_shared,
+    };
     pub use crate::convert::{FromColibri, IntoColibri, Value};
     pub use crate::ctx::Cx;
     pub use crate::error::Error;
     pub use crate::handle::{MutParam, RefParam};
-    pub use crate::types::{TypeDesc, TypeRegistry};
+    pub use crate::host::HostFault;
+    pub use crate::iface::DefaultValue;
+    pub use crate::types::{EnumVariantDesc, TypeDesc, TypeRegistry, VariantPayloadDesc};
 
     use crate::{HostFn, HostModule, Registration, Vm};
 
@@ -314,11 +312,67 @@ pub mod __private {
         module.register_fn_named(name, params, f).map(|_| ())
     }
 
+    /// Registers an exported function into a module with its doc comment.
+    pub fn register_exported_in_doc<M, F: HostFn<M>, const N: usize>(
+        module: &mut HostModule<'_>,
+        name: &str,
+        params: [&str; N],
+        f: F,
+        doc: &str,
+    ) -> Result<(), Error> {
+        module.register_fn_named(name, params, f).map(|r| {
+            let _ = r.doc(doc);
+        })
+    }
+
     /// The `i`th field of a struct value, or the error that says what was wrong.
     pub fn field(value: &Value, i: usize, type_name: &str) -> Result<Value, Error> {
         value.field(i).ok_or_else(|| {
             Error::Convert(format!(
                 "expected a `{type_name}` struct with a field at position {i}"
+            ))
+        })
+    }
+
+    /// Constructs an enum value with optional payload values in declaration order.
+    pub fn make_enum_val(
+        cx: &Cx<'_>,
+        rust: std::any::TypeId,
+        name: &str,
+        variant: u32,
+        payload: Vec<Value>,
+    ) -> Value {
+        cx.new_variant_payload_of(rust, name, variant, payload)
+    }
+
+    /// Verifies that an enum value has the expected payload field count.
+    pub fn check_enum_arity(
+        value: &Value,
+        expected: usize,
+        type_name: &str,
+        variant_name: &str,
+    ) -> Result<(), Error> {
+        match value.variant_payload_len() {
+            Some(got) if got == expected => Ok(()),
+            Some(got) => Err(Error::Convert(format!(
+                "expected `{type_name}.{variant_name}` with {expected} field(s), got {got}"
+            ))),
+            None => Err(Error::Convert(format!(
+                "expected a `{type_name}` enum value"
+            ))),
+        }
+    }
+
+    /// The `i`th payload field of an enum value, or the error that says what was wrong.
+    pub fn enum_field(
+        value: &Value,
+        i: usize,
+        type_name: &str,
+        variant_name: &str,
+    ) -> Result<Value, Error> {
+        value.variant_field(i).ok_or_else(|| {
+            Error::Convert(format!(
+                "expected `{type_name}.{variant_name}` with a payload field at position {i}"
             ))
         })
     }

@@ -27,7 +27,7 @@ cranelift-jit = { version = "=0.138.0", optional = true, default-features = fals
 
 # `madvise`, to give a pooled stack's deep pages back to the system (Unix only).
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [features]
 # Calls into C libraries (`extern` blocks, `ptr[T]`): libffi and dlopen. Without it, a program
@@ -44,3 +44,6 @@ native = [
 # Test suites only: a machine starts in the mode `COLIBRI_TEST_NATIVE` names (`always`, `auto`), so that
 # a suite can run everything it has natively. The library reads no environment variable without it.
 native-test-env = ["native"]
+
+[lints]
+workspace = true

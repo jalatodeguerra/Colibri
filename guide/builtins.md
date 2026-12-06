@@ -29,6 +29,10 @@ An optional result, `T?`, is `none` when there is nothing to return.
 | `panic(message) -> !` | ends the program (or the test) with a message and a stack trace; a panic in a coroutine ends the program too, unless a `join_result` receives it |
 | `assert(condition)`, `assert(condition, message)` | panics when the condition is false |
 | `assert_eq(left, right)` | panics when the two are not equal, and shows both |
+| `assert_ne(left, right)`, `assert_ne(left, right, message)` | panics when the two are equal, and shows both |
+| `assert_ok(result) -> T`, `assert_ok(result, message) -> T` | returns the value of an `ok` `Result`, or panics with the error |
+| `assert_err(result) -> E`, `assert_err(result, message) -> E` | returns the error of an `err` `Result`, or panics with the value |
+| `assert_near(actual, expected)`, `assert_near(actual, expected, eps, message)` | panics when two `float` values differ by more than `eps` (default `0.000001`) or either is `NaN` |
 | `compare(a, b) -> int` | -1, 0 or 1 for two values of an ordered type (tuples work too) |
 | `error(message) -> Error` | an `Error` made from a message |
 | `some(x)`, `none`, `ok(x)`, `err(e)` | the cases of `T?` and `Result` |
@@ -41,6 +45,12 @@ An optional result, `T?`, is `none` when there is nothing to return.
 fn main() {
     assert(1 < 2)
     assert_eq(1 + 1, 2)
+    assert_ne(1, 2)
+    assert_near(0.1 + 0.2, 0.3)
+    let r_ok: Result[int, str] = ok(42)
+    let r_err: Result[int, str] = err("nope")
+    print(assert_ok(r_ok))
+    print(assert_err(r_err))
     print(compare(1, 2))
     print(compare("b", "a"))
     print(compare((1, "z"), (1, "a")))
@@ -50,6 +60,8 @@ fn main() {
 ```
 
 ```output
+42
+nope
 -1
 1
 1
@@ -66,6 +78,7 @@ A number type's name converts to it: `int(3.9)` is `3`, and `u8(n)` panics when 
 |--------|----|--------------|
 | `abs()` | signed integers, floats | absolute value (panics for the smallest integer) |
 | `min(other)`, `max(other)` | all numbers | the smaller or the larger of the two |
+| `clamp(lo, hi)` | all numbers | `self` clamped between `lo` and `hi` (panics if `lo > hi` or either bound is `NaN`) |
 | `pow(exp: int)` | integers | power; panics on overflow |
 | `wrapping_add(o)`, `wrapping_sub(o)`, `wrapping_mul(o)` | integers | wrap around instead of panicking |
 | `saturating_add(o)`, `saturating_sub(o)`, `saturating_mul(o)` | integers | stop at the limit |
@@ -84,6 +97,8 @@ fn main() {
     print((2.5).round())
     print(float.NAN.is_nan())
     print(7.min(9))
+    print(15.clamp(0, 10))
+    print(3.5.clamp(0.0, 2.5))
     print([1, 2, 3].map(fn(n) => n.to_str()).join("+"))
 }
 ```
@@ -97,6 +112,8 @@ none
 3.0
 true
 7
+10
+2.5
 1+2+3
 ```
 
@@ -119,6 +136,7 @@ A `str` is immutable UTF-8 text. Indexes and lengths count bytes, and `s[a..b]` 
 | `split(sep)` | `List[str]` |
 | `split_once(sep)`, `rsplit_once(sep)` | `(str, str)?`, split at the first or last `sep` |
 | `trim()`, `trim_start()`, `trim_end()` | a new string without the white space around, at the start or at the end |
+| `trim_matches(chars)`, `trim_start_matches(chars)`, `trim_end_matches(chars)` | a new string without any leading or trailing character that appears in `chars` |
 | `to_upper()`, `to_lower()` | a new string |
 | `strip_prefix(prefix)`, `strip_suffix(suffix)` | the text without `prefix` at its start (or `suffix` at its end), `str?`; `none` when it does not have it |
 | `repeat(times)` | the text written `times` times; a negative count is a panic |
@@ -192,6 +210,9 @@ fn main() {
     print("héllo".len())
     print("  hi ".trim().to_upper())
     print(s.starts_with("a-"))
+    print("///hi///".trim_matches("/"))
+    print("///hi///".trim_start_matches("/"))
+    print("///hi///".trim_end_matches("/"))
 }
 ```
 
@@ -205,6 +226,9 @@ a+b+c
 6
 HI
 true
+hi
+hi///
+///hi
 ```
 
 ## `StrBuilder`
@@ -238,7 +262,7 @@ ab42
 
 A growable array. Assigning a list shares it. `xs[i]` panics when `i` is out of range. A few
 methods need something of `T`: `sort`, `min`, `max` need `Ord`, `contains`, `index_of` and
-`dedup` need `Eq`, `sum` needs numbers and `join` needs strings.
+`dedup` need `Eq`, `sum` needs numbers and `join` needs strings or characters.
 
 | Method | What it does |
 |--------|--------------|
@@ -249,11 +273,12 @@ methods need something of `T`: `sort`, `min`, `max` need `Ord`, `contains`, `ind
 | `first() -> T?`, `last() -> T?`, `get(index) -> T?` | safe reads |
 | `contains(item)`, `index_of(item) -> int?` | search by `==` |
 | `find(f) -> T?`, `find_index(f) -> int?`, `any(f)`, `all(f)` | search by a test |
-| `map(f) -> List[U]`, `filter(f)`, `flat_map(f)` | new lists |
+| `map(f) -> List[U]`, `filter(f)`, `flat_map(f)`, `filter_map(f) -> List[U]` | new lists (`filter_map` keeps the `some` results) |
+| `try_map(f) -> Result[List[U], E]` | map with `f: fn(T) -> Result[U, E]`, stopping at the first `err` |
 | `retain(f)` | keep the elements `f` accepts, in place |
 | `fold(init, f) -> U`, `for_each(f)` | walk the list |
 | `sort()`, `sort_by(f)`, `sort_by_key(f)` | sort in place (stable); `f` of two elements gives an `int`, a key function gives anything ordered |
-| `sorted()`, `sorted_by(f)` | a sorted copy |
+| `sorted()`, `sorted_by(f)`, `sorted_by_key(f)` | a sorted copy (stable) |
 | `reverse()`, `dedup()` | in place; `dedup` drops neighbours that are equal |
 | `min() -> T?`, `max() -> T?`, `sum() -> T`, `join(sep) -> str` | reductions |
 | `zip(other) -> List[(T, U)]` | pairs |
@@ -281,6 +306,7 @@ fn main() {
     print(xs.min())
     print(xs.max())
     print(["b", "a"].join("+"))
+    print(['a', 'b', 'c'].join("-"))
     print(xs.zip(["a", "b", "c", "d"]))
     print(xs.chunks(3))
     print(xs.windows(3))
@@ -297,6 +323,9 @@ fn main() {
     xs.for_each(fn(x) {
         print(x)
     })
+    print(["apple", "hi", "cat"].sorted_by_key(fn(w) => w.len()))
+    print([1, 2, 3, 4].filter_map(fn(x) => if x % 2 == 0 { some(x * 10) } else { none }))
+    print([1, 2].try_map(fn(x) -> Result[int, str] => ok(x + 1)))
 }
 ```
 
@@ -316,6 +345,7 @@ false
 some(1)
 some(9)
 b+a
+a-b-c
 [(1, "a"), (2, "b"), (4, "c"), (9, "d")]
 [[1, 2, 4], [9]]
 [[1, 2, 4], [2, 4, 9]]
@@ -328,6 +358,9 @@ none
 2
 1
 7
+["hi", "cat", "apple"]
+[20, 40]
+ok([2, 3])
 ```
 
 ## `Map[K, V]`
@@ -341,6 +374,8 @@ a map shares it. `m[k]` panics when the key is missing; `m[k] = v` adds or repla
 | `get(key) -> V?`, `get_or(key, default) -> V` | reads that do not panic |
 | `contains_key(key)` | whether the key is there |
 | `insert(key, value)` | the same as `m[key] = value` |
+| `extend(other)` | add all entries from `other` into this map, overwriting existing keys |
+| `update(key, default, f)` | update `key` with `f` in place, starting from `default` when absent (`m[key] = f(m.get_or(key, default))`) |
 | `remove(key) -> V?` | removes the key and gives its value |
 | `keys() -> List[K]`, `values() -> List[V]` | copies, in order |
 | `entries() -> List[(K, V)]` | the pairs, in order |
@@ -364,6 +399,10 @@ fn main() {
     }
     m.clear()
     print(m.is_empty())
+    m.extend({"a": 1, "b": 2})
+    m.update("a", 0, fn(n) => n + 10)
+    m.update("z", 0, fn(n) => n + 1)
+    print(m)
 }
 ```
 
@@ -379,6 +418,7 @@ some(1)
 b=2
 c=3
 true
+{"a": 11, "b": 2, "z": 1}
 ```
 
 ## `Set[T]`
@@ -479,10 +519,10 @@ methods (also on your own type that implements `Iter[T]`):
 | `map(f)`, `filter(f)`, `take(n)`, `skip(n)` | **lazy**: a new `Iter` that does its work only as the items are asked for |
 | `take_while(f)`, `skip_while(f)` | lazy: the leading items for which `f` holds, or the rest after them |
 | `zip(other)`, `chain(other)` (`other` is any iterator, list or range) | lazy: `Iter[(T, U)]` pairs (ends with the shorter side), or this iterator's items and then `other`'s |
-| `flat_map(f)` | lazy: `f` gives a `List[U]` for each item, and the items of those lists come one after the other |
+| `flat_map(f)` | lazy: `f` gives a `List[U]` or `Iter[U]` for each item, and its items come one after the other |
 | `enumerate()` | lazy: `Iter[(int, T)]` |
 | `to_list()`, `count()`, `last()` | **eager**: use up the iterator, giving a `List[T]`, the number of items, or the final item (`T?`) |
-| `sum()`, `min()`, `max()`, `join(sep)` | eager: as on a list (`sum` of `int` or `float`, `min` and `max` give `T?` and need ordered items, `join` is for `Iter[str]`); `sum`, `min` and `max` read one item at a time and keep no list; an empty iterator gives `0` (`0.0` for floats), `none`, `none`, `""` |
+| `sum()`, `min()`, `max()`, `join(sep)` | eager: as on a list (`sum` of `int` or `float`, `min` and `max` give `T?` and need ordered items, `join` is for `Iter[str]` or `Iter[char]`); `sum`, `min` and `max` read one item at a time and keep no list; an empty iterator gives `0` (`0.0` for floats), `none`, `none`, `""` |
 | `for_each(f)` | eager: calls `f` on each item |
 | `any(f)`, `all(f)`, `find(f)`, `fold(init, f)` | eager: they stop early where they can (`any` at the first `true`, `all` at the first `false`, `find` at the first match) |
 
@@ -492,8 +532,8 @@ costs nothing until it is read. An eager method reads what is left, so a second 
 iterator sees an iterator that is already spent. An adapter holds the iterator it was made from and
 reads from it, and nothing else should read from it meanwhile. `skip`, `zip`, `chain` and `take_while` stay at the end once what they read has ended and do not ask it again; `map`, `filter`, `take`, `skip_while` and `flat_map` pass each call on to their source. `take_while` stops reading at the
 first item that fails and stays finished; `skip_while` tests only the leading items; `zip` asks the
-left side first and does not ask the right once the left has ended; `flat_map` keeps the iterator
-over the list `f` gave until it is spent, so it holds that list as a `for` loop does. Ranges have
+left side first and does not ask the right once the left has ended; `flat_map` keeps the inner
+iterator `f` gave (or over the list `f` gave) until it is spent. Ranges have
 all of these too, see [Ranges](#ranges).
 
 Budget: each item read costs the steps of the reads and calls made for it, as in a `for` loop; making
@@ -513,6 +553,7 @@ fn main() {
     print("hello world".chars().filter(fn(c) => c != 'o').take(5).to_list())
     print([3, 8, 5].iter().any(fn(x) => x > 7))
     print([3, 8, 5].iter().fold(0, fn(a, x) => a + x))
+    print(["ab", "cd"].iter().flat_map(fn(s) => s.chars()).join("-"))
 }
 ```
 
@@ -523,6 +564,7 @@ fn main() {
 ['h', 'e', 'l', 'l', ' ']
 true
 16
+a-b-c-d
 ```
 
 ## `Bytes` and `BytesBuilder`
@@ -536,7 +578,8 @@ true
 | `get(index) -> u8?`, `slice(start, end)` | reads; `b[a..b]` slices too |
 | `iter()`, `to_list() -> List[u8]` | the bytes |
 | `to_str() -> Result[str]`, `to_str_lossy() -> str` | decode UTF-8, or replace what is not |
-| `starts_with(b)`, `ends_with(b)`, `contains(b)`, `find(b) -> int?` | search |
+| `starts_with(b)`, `ends_with(b)`, `contains(b)` | tests |
+| `find(b) -> int?`, `rfind(b) -> int?`, `find_from(b, start) -> int?` | byte index of first match, last match, or first match from byte `start` (`none` if `start < 0` or past the end) |
 
 `BytesBuilder` has `push(byte)`, `push_bytes(b)`, `push_str(s)`, `len()`, `is_empty()`,
 `clear()` and `to_bytes()`.
@@ -555,6 +598,10 @@ fn main() {
     out.push_str("hi")
     out.push_bytes(b)
     print(out.to_bytes())
+    let hay = "ab--ab--ab".to_bytes()
+    let needle = "ab".to_bytes()
+    print(hay.find_from(needle, 3))
+    print(hay.rfind(needle))
 }
 ```
 
@@ -566,6 +613,8 @@ true
 hi�
 some(1)
 b"\xcahihi\xff"
+some(4)
+some(8)
 ```
 
 ## Optionals, `Result` and `Error`
@@ -575,9 +624,12 @@ b"\xcahihi\xff"
 | `T?` | `is_some()`, `is_none()` | tests |
 | `T?` | `expect(msg) -> T` | the value, or a panic with the message |
 | `T?` | `map(f) -> U?`, `and_then(f) -> U?` | change the value; `f` of `and_then` returns an optional |
+| `T??` | `flatten() -> T?` | unwrap one layer of optional (`some(none)` becomes `none`) |
 | `Result[T]` | `is_ok()`, `is_err()` | tests |
 | `Result[T]` | `expect(msg) -> T` | the value, or a panic with the message |
 | `Result[T]` | `map(f)`, `and_then(f)` | change the value; `f` of `and_then` returns a `Result` |
+| `Result[T, E]` | `map_err(f) -> Result[T, F]` | transform the error value with `f(e)` when `err`, keeping `ok` untouched |
+| `Result[Result[T, E], E]` | `flatten() -> Result[T, E]` | unwrap one layer of `Result` (both layers must share the same error type) |
 | `Result[T]` | `ok() -> T?`, `err() -> Error?` | one side as an optional |
 | `Result[T]` | `context(msg) -> Result[T]` | wrap an error with a message |
 | `Error` | `message() -> str` | the message of this error alone, without the errors it wraps (`"{e}"` shows the whole chain) |
@@ -602,6 +654,12 @@ fn main() {
     print(e.message())
     print(e.cause())
     print(e.is[str]())
+    let nested_opt: int?? = some(some(9))
+    print(nested_opt.flatten())
+    let nested_res: Result[Result[int, str], str] = ok(err("inner"))
+    print(nested_res.flatten())
+    let r_err: Result[int, str] = err("boom")
+    print(r_err.map_err(fn(s) => s.len()))
 }
 ```
 
@@ -617,6 +675,9 @@ true
 outer
 some(inner)
 true
+some(9)
+err("inner")
+err(4)
 ```
 
 ## `Coroutine`, `CoGroup` and `Signal`

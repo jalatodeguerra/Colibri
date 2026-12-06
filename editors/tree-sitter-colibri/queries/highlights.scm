@@ -36,6 +36,7 @@
 (field_declaration name: (identifier) @property)
 (field_initializer name: (identifier) @property)
 (field_pattern name: (identifier) @property)
+(variant_field_pattern name: (identifier) @property)
 (parameter name: (identifier) @variable.parameter)
 (const_declaration pattern: (identifier) @constant)
 (import_declaration path: (identifier) @namespace)
@@ -51,7 +52,7 @@
 (call_expression function: (builtin_constructor) @function.builtin)
 
 ((call_expression function: (identifier) @function.builtin)
-  (#match? @function.builtin "^(print|panic|assert|assert_eq|wait|wait_until|wait_real|wait_for)$"))
+  (#match? @function.builtin "^(print|panic|assert|assert_eq|assert_ne|assert_ok|assert_err|assert_near|wait|wait_until|wait_real|wait_for|compare|error)$"))
 
 ((call_expression function: (identifier) @type)
   (#match? @type "^[A-Z]"))

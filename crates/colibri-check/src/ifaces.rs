@@ -57,7 +57,7 @@ pub(crate) fn mentions(ty: &Ty, p: ParamId) -> bool {
     match ty {
         Ty::Param(q, _) => *q == p,
         Ty::Tuple(ts) | Ty::Adt(_, ts) | Ty::Dyn(_, ts) => ts.iter().any(|t| mentions(t, p)),
-        Ty::List(t) | Ty::Set(t) | Ty::Option(t) | Ty::Ptr(t) => mentions(t, p),
+        Ty::List(t) | Ty::Set(t) | Ty::Option(t) | Ty::Range(t) | Ty::Ptr(t) => mentions(t, p),
         Ty::Map(a, b) => mentions(a, p) || mentions(b, p),
         Ty::Fn(ps, r) => ps.iter().any(|t| mentions(t, p)) || mentions(r, p),
         _ => false,
@@ -720,6 +720,9 @@ impl<'a> Checker<'a> {
         }
         if let Some(&id) = self.derived_impls.get(&(key, iface)) {
             return Some(id);
+        }
+        if crate::types::is_operator(iface) {
+            return None;
         }
         let methods = self.types[iface.0 as usize].iface_methods().len();
         let id = ImplId(self.impls.len() as u32);

@@ -482,6 +482,18 @@ impl Core {
         self.memlimit.state != MemState::Dead && !self.mem.would_exceed(bytes as u64)
     }
 
+    /// Remaining bytes available under the memory limit, or `None` if no limit is set.
+    #[inline]
+    pub fn mem_headroom(&self) -> Option<usize> {
+        self.memlimit.limit?;
+        if self.memlimit.state == MemState::Dead {
+            return Some(0);
+        }
+        self.mem
+            .headroom()
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+    }
+
     /// Whether the memory safepoint must fail: the account passed its limit, or the grace of an
     /// earlier failure of this entry is used up.
     #[inline]

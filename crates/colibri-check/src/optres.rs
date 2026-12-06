@@ -11,17 +11,19 @@ use colibri_syntax::ast;
 use colibri_syntax::{Diagnostic, Span};
 
 use crate::body::FnCtx;
-use crate::builtins::{Fresh, Sig, func, optional, sig};
+use crate::builtins::{Fresh, Need, Sig, func, optional, sig};
 use crate::call::Receiver;
 use crate::hir::{self, Builtin, Callee, Coercion, ErrorConv, Expr, Intrinsic};
 use crate::infer::VarKind;
 use crate::traits::{Source, key_of};
 use crate::types::{ERROR_TYPE, INTO_ERROR, RESULT_TYPE, Ty, VARIANT_ERR, VARIANT_OK};
 
-pub(crate) const OPTION_METHODS: &[&str] =
-    &["is_some", "is_none", "expect", "map", "and_then", "clone"];
+pub(crate) const OPTION_METHODS: &[&str] = &[
+    "is_some", "is_none", "expect", "map", "and_then", "flatten", "clone",
+];
 pub(crate) const RESULT_METHODS: &[&str] = &[
-    "is_ok", "is_err", "expect", "map", "and_then", "ok", "err", "context", "clone",
+    "is_ok", "is_err", "expect", "map", "map_err", "and_then", "flatten", "ok", "err", "context",
+    "clone",
 ];
 pub(crate) const ERROR_METHODS: &[&str] =
     &["message", "context", "cause", "is[T]", "as[T]", "clone"];
@@ -62,6 +64,19 @@ pub(crate) fn option_sig(t: &Ty, name: &str, fresh: Fresh<'_>) -> Option<Sig> {
                 optional(u),
             )
         }
+        "flatten" => match t {
+            Ty::Option(inner) => sig(Builtin::OptionFlatten, vec![], optional((**inner).clone())),
+            _ => {
+                let u = fresh();
+                Sig {
+                    need: Need::OptionFlatten {
+                        inner: t.clone(),
+                        out: u.clone(),
+                    },
+                    ..sig(Builtin::OptionFlatten, vec![], optional(u))
+                }
+            }
+        },
         _ => return None,
     })
 }
@@ -80,6 +95,14 @@ pub(crate) fn result_sig(t: &Ty, e: &Ty, name: &str, fresh: Fresh<'_>) -> Option
                 result_ty(u, e.clone()),
             )
         }
+        "map_err" => {
+            let f = fresh();
+            sig(
+                Builtin::ResultMapErr,
+                vec![("f", func(vec![e.clone()], f.clone()))],
+                result_ty(t.clone(), f),
+            )
+        }
         "and_then" => {
             let u = fresh();
             sig(
@@ -88,6 +111,33 @@ pub(crate) fn result_sig(t: &Ty, e: &Ty, name: &str, fresh: Fresh<'_>) -> Option
                 result_ty(u, e.clone()),
             )
         }
+        "flatten" => match t {
+            Ty::Adt(RESULT_TYPE, inner) if inner.len() == 2 => Sig {
+                need: Need::ResultFlatten {
+                    ok_ty: t.clone(),
+                    inner_e: Some(inner[1].clone()),
+                    outer_e: e.clone(),
+                    out_t: inner[0].clone(),
+                },
+                ..sig(
+                    Builtin::ResultFlatten,
+                    vec![],
+                    result_ty(inner[0].clone(), e.clone()),
+                )
+            },
+            _ => {
+                let u = fresh();
+                Sig {
+                    need: Need::ResultFlatten {
+                        ok_ty: t.clone(),
+                        inner_e: None,
+                        outer_e: e.clone(),
+                        out_t: u.clone(),
+                    },
+                    ..sig(Builtin::ResultFlatten, vec![], result_ty(u, e.clone()))
+                }
+            }
+        },
         "ok" => sig(Builtin::ResultOk, vec![], optional(t.clone())),
         "err" => sig(Builtin::ResultErr, vec![], optional(e.clone())),
         // The receiver has been converted to `Result[T, Error]` by `prepare_receiver`.

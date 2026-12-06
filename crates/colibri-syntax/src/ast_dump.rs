@@ -523,7 +523,12 @@ pub fn dump_expr(e: &Expr) -> String {
                 binding
                     .as_ref()
                     .map_or("_".to_string(), |b| format!("|{}|", b.name)),
-                dump_block(handler),
+                match (handler.stmts.as_slice(), &handler.tail) {
+                    ([], Some(tail)) if handler.span == tail.span => {
+                        format!("(=> {})", dump_expr(tail))
+                    }
+                    _ => dump_block(handler),
+                },
             ],
         ),
         ExprKind::Try(inner) => list("try", vec![dump_expr(inner)]),
@@ -643,10 +648,16 @@ pub fn dump_pat(p: &Pat) -> String {
                 hi.as_ref().map_or("_".to_string(), lit_str),
             ],
         ),
-        PatKind::Variant { path, args } => match args {
+        PatKind::Variant { path, args, rest } => match args {
             Some(args) => {
                 let mut parts = vec![path_str(path)];
-                parts.extend(args.iter().map(dump_pat));
+                parts.extend(args.iter().map(|a| match &a.name {
+                    Some(name) => format!("({} {})", name.name, dump_pat(&a.pat)),
+                    None => dump_pat(&a.pat),
+                }));
+                if *rest {
+                    parts.push("..".to_string());
+                }
                 list("variant", parts)
             }
             None => list("path", vec![path_str(path)]),

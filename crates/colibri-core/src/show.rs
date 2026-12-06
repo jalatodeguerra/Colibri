@@ -561,6 +561,7 @@ mod tests {
                 params: Vec::new(),
                 module: None,
                 open: false,
+                shared_host: false,
                 kind: TypeDefKind::Struct {
                     fields: vec![field("name"), field("hp")],
                 },
@@ -571,6 +572,7 @@ mod tests {
                 params: Vec::new(),
                 module: None,
                 open: false,
+                shared_host: false,
                 kind: TypeDefKind::Enum {
                     variants: vec![
                         variant("Circle", vec![field("radius")], true),
@@ -585,6 +587,7 @@ mod tests {
                 params: Vec::new(),
                 module: None,
                 open: false,
+                shared_host: false,
                 kind: TypeDefKind::Struct {
                     fields: vec![field("next")],
                 },

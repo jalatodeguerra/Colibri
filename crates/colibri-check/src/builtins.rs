@@ -26,7 +26,7 @@ use crate::types::{
 
 /// What a method needs of the element type beyond its signature.
 #[derive(Clone)]
-enum Need {
+pub(crate) enum Need {
     Nothing,
     /// `==` on the element (`contains`, `index_of`).
     Eq(Ty),
@@ -36,6 +36,18 @@ enum Need {
     Number(Ty),
     /// Strings (`join`).
     Text(Ty),
+    /// `Option.flatten` when the inner type is an inference variable.
+    OptionFlatten {
+        inner: Ty,
+        out: Ty,
+    },
+    /// `Result.flatten`: `ok_ty` must be `Result[T, E]` with matching error type `E`.
+    ResultFlatten {
+        ok_ty: Ty,
+        inner_e: Option<Ty>,
+        outer_e: Ty,
+        out_t: Ty,
+    },
 }
 
 /// A method of a built-in type with its types filled in for one receiver.
@@ -43,7 +55,7 @@ pub(crate) struct Sig {
     pub op: Builtin,
     pub params: Vec<(&'static str, Ty)>,
     pub ret: Ty,
-    need: Need,
+    pub(crate) need: Need,
 }
 
 pub(crate) fn sig(op: Builtin, params: Vec<(&'static str, Ty)>, ret: Ty) -> Sig {
@@ -74,6 +86,9 @@ pub(crate) type Fresh<'a> = &'a mut dyn FnMut() -> Ty;
 const STR_METHODS: &[&str] = &[
     "trim_start",
     "trim_end",
+    "trim_matches",
+    "trim_start_matches",
+    "trim_end_matches",
     "strip_prefix",
     "strip_suffix",
     "repeat",
@@ -119,6 +134,8 @@ const BYTES_METHODS: &[&str] = &[
     "starts_with",
     "ends_with",
     "find",
+    "rfind",
+    "find_from",
     "contains",
     "clone",
 ];
@@ -167,8 +184,11 @@ const LIST_METHODS: &[&str] = &[
     "join",
     "zip",
     "flat_map",
+    "filter_map",
+    "try_map",
     "sorted",
     "sorted_by",
+    "sorted_by_key",
     "dedup",
     "chunks",
     "windows",
@@ -186,6 +206,8 @@ const MAP_METHODS: &[&str] = &[
     "values",
     "entries",
     "clear",
+    "extend",
+    "update",
     "iter",
     "enumerate",
     "clone",
@@ -277,6 +299,9 @@ fn str_sig(name: &str) -> Option<Sig> {
         "trim" => sig(Builtin::StrTrim, vec![], Ty::Str),
         "trim_start" => sig(Builtin::StrTrimStart, vec![], Ty::Str),
         "trim_end" => sig(Builtin::StrTrimEnd, vec![], Ty::Str),
+        "trim_matches" => sig(Builtin::StrTrimMatches, vec![("chars", text)], Ty::Str),
+        "trim_start_matches" => sig(Builtin::StrTrimStartMatches, vec![("chars", text)], Ty::Str),
+        "trim_end_matches" => sig(Builtin::StrTrimEndMatches, vec![("chars", text)], Ty::Str),
         "strip_prefix" => sig(
             Builtin::StrStripPrefix,
             vec![("prefix", text)],
@@ -455,7 +480,7 @@ fn iter_sig(elem: &Ty, name: &str, fresh: Fresh<'_>) -> Option<Sig> {
             let u = fresh();
             sig(
                 Builtin::IterFlatMap,
-                vec![("f", func(vec![t.clone()], Ty::List(Box::new(u.clone()))))],
+                vec![("f", func(vec![t.clone()], iter_of(u.clone())))],
                 iter_of(u),
             )
         }
@@ -529,6 +554,12 @@ fn bytes_sig(name: &str) -> Option<Sig> {
         "starts_with" => sig(Builtin::BytesStartsWith, vec![("prefix", bytes)], Ty::Bool),
         "ends_with" => sig(Builtin::BytesEndsWith, vec![("suffix", bytes)], Ty::Bool),
         "find" => sig(Builtin::BytesFind, vec![("sub", bytes)], optional(Ty::INT)),
+        "rfind" => sig(Builtin::BytesRFind, vec![("sub", bytes)], optional(Ty::INT)),
+        "find_from" => sig(
+            Builtin::BytesFindFrom,
+            vec![("sub", bytes), ("start", Ty::INT)],
+            optional(Ty::INT),
+        ),
         "contains" => sig(Builtin::BytesContains, vec![("sub", bytes)], Ty::Bool),
         _ => return None,
     })
@@ -661,6 +692,17 @@ fn list_sig(elem: &Ty, name: &str, fresh: Fresh<'_>) -> Option<Sig> {
             vec![("f", func(vec![t.clone(), t], Ty::INT))],
             list,
         ),
+        "sorted_by_key" => {
+            let k = fresh();
+            Sig {
+                need: Need::Ord(k.clone()),
+                ..sig(
+                    Builtin::ListSortedByKey,
+                    vec![("f", func(vec![t], k))],
+                    list,
+                )
+            }
+        }
         "zip" => {
             let u = fresh();
             sig(
@@ -675,6 +717,26 @@ fn list_sig(elem: &Ty, name: &str, fresh: Fresh<'_>) -> Option<Sig> {
                 Builtin::ListFlatMap,
                 vec![("f", func(vec![t], Ty::List(Box::new(u.clone()))))],
                 Ty::List(Box::new(u)),
+            )
+        }
+        "filter_map" => {
+            let u = fresh();
+            sig(
+                Builtin::ListFilterMap,
+                vec![("f", func(vec![t], optional(u.clone())))],
+                Ty::List(Box::new(u)),
+            )
+        }
+        "try_map" => {
+            let u = fresh();
+            let e = fresh();
+            sig(
+                Builtin::ListTryMap,
+                vec![(
+                    "f",
+                    func(vec![t], crate::optres::result_ty(u.clone(), e.clone())),
+                )],
+                crate::optres::result_ty(Ty::List(Box::new(u)), e),
             )
         }
         // Only the prelude may call these (see `check_builtin_method`).
@@ -776,6 +838,20 @@ fn map_sig(key: &Ty, value: &Ty, name: &str) -> Option<Sig> {
         "keys" => sig(Builtin::MapKeys, vec![], Ty::List(Box::new(k))),
         "values" => sig(Builtin::MapValues, vec![], Ty::List(Box::new(v))),
         "clear" => sig(Builtin::MapClear, vec![], Ty::Unit),
+        "extend" => sig(
+            Builtin::MapExtend,
+            vec![("other", Ty::Map(Box::new(k.clone()), Box::new(v.clone())))],
+            Ty::Unit,
+        ),
+        "update" => sig(
+            Builtin::MapUpdate,
+            vec![
+                ("key", k),
+                ("default", v.clone()),
+                ("f", func(vec![v.clone()], v)),
+            ],
+            Ty::Unit,
+        ),
         "iter" => sig(
             Builtin::Iter,
             vec![],
@@ -963,6 +1039,14 @@ impl FnCtx<'_, '_> {
             let item = a[0].clone();
             return Ok(self.check_iter_pair(recv, item, name, args, span));
         }
+        // `it.flat_map(f)` accepts `f` returning either `List[U]` or `Iter[U]`.
+        if let Ty::Dyn(ITER, a) = &recv_ty
+            && a.len() == 1
+            && name.name == "flat_map"
+        {
+            let item = a[0].clone();
+            return Ok(self.check_iter_flat_map(recv, item, args, span));
+        }
         // A method of `Iter[int]` that a range does not have itself acts on `r.iter()`.
         if matches!(recv_ty, Ty::Range(_))
             && !name.name.starts_with("__")
@@ -1068,7 +1152,7 @@ impl FnCtx<'_, '_> {
         }
         if let Need::Ord(elem) = &sig.need
             && matches!(recv_ty, Ty::List(_))
-            && name.name != "sort_by_key"
+            && !matches!(name.name.as_str(), "sort_by_key" | "sorted_by_key")
             && !self.supports_ord(elem)
         {
             self.check_args_loosely(args);
@@ -1180,7 +1264,10 @@ impl FnCtx<'_, '_> {
             }
             Need::Text(ty) => {
                 let t = self.infer.shallow(ty);
-                if matches!(t, Ty::Str | Ty::Error) || self.infer.unify(&t, &Ty::Str).is_ok() {
+                if crate::prelude::in_prelude(at)
+                    || matches!(t, Ty::Str | Ty::Char | Ty::Error)
+                    || self.infer.unify(&t, &Ty::Str).is_ok()
+                {
                     return true;
                 }
                 let shown = self.show(&t);
@@ -1189,9 +1276,109 @@ impl FnCtx<'_, '_> {
                         format!("`join` needs {} of `str`, but this is {} of `{shown}`", a(what), a(what)),
                         at,
                     )
-                    .with_hint("turn the elements into strings first: `xs.map(fn(x) => \"{x}\").join(\", \")`"),
+                    .with_hint("turn the elements into strings first: `xs.map(fn(x) => \"{x}\").join(\", \")` (or use `List[char]` / `Iter[char]`)"),
                 );
                 false
+            }
+            Need::OptionFlatten { inner, out } => {
+                let t = self.infer.shallow(inner);
+                match t {
+                    Ty::Option(elem) => {
+                        let _ = self.infer.unify(&elem, out);
+                        true
+                    }
+                    Ty::Infer(_) | Ty::Error => {
+                        let expected = optional(out.clone());
+                        if self.infer.unify(inner, &expected).is_ok() {
+                            true
+                        } else {
+                            let shown = self.show(&optional(t));
+                            self.ck.report(
+                                Diagnostic::error(format!("`{shown}` has no method `flatten`"), at)
+                                    .with_hint(
+                                        "`flatten` can only be called on nested optionals `T??`",
+                                    ),
+                            );
+                            false
+                        }
+                    }
+                    other => {
+                        let shown = self.show(&optional(other));
+                        self.ck.report(
+                            Diagnostic::error(format!("`{shown}` has no method `flatten`"), at)
+                                .with_hint(
+                                    "`flatten` can only be called on nested optionals `T??`",
+                                ),
+                        );
+                        false
+                    }
+                }
+            }
+            Need::ResultFlatten {
+                ok_ty,
+                inner_e,
+                outer_e,
+                out_t,
+            } => {
+                let resolved_inner_e = if let Some(ie) = inner_e {
+                    ie.clone()
+                } else {
+                    let t = self.infer.shallow(ok_ty);
+                    match t {
+                        Ty::Adt(RESULT_TYPE, args) if args.len() == 2 => {
+                            let _ = self.infer.unify(&args[0], out_t);
+                            args[1].clone()
+                        }
+                        Ty::Infer(_) | Ty::Error => {
+                            let expected = crate::optres::result_ty(out_t.clone(), outer_e.clone());
+                            if self.infer.unify(ok_ty, &expected).is_ok() {
+                                return true;
+                            }
+                            let shown = self
+                                .show(&crate::optres::result_ty(ok_ty.clone(), outer_e.clone()));
+                            self.ck.report(
+                                Diagnostic::error(
+                                    format!("`{shown}` has no method `flatten`"),
+                                    at,
+                                )
+                                .with_hint(
+                                    "`flatten` can only be called on nested results `Result[Result[T, E], E]`",
+                                ),
+                            );
+                            return false;
+                        }
+                        other => {
+                            let shown =
+                                self.show(&crate::optres::result_ty(other, outer_e.clone()));
+                            self.ck.report(
+                                Diagnostic::error(
+                                    format!("`{shown}` has no method `flatten`"),
+                                    at,
+                                )
+                                .with_hint(
+                                    "`flatten` can only be called on nested results `Result[Result[T, E], E]`",
+                                ),
+                            );
+                            return false;
+                        }
+                    }
+                };
+                if self.infer.unify(&resolved_inner_e, outer_e).is_ok() {
+                    true
+                } else {
+                    let inner_shown = self.show(&resolved_inner_e);
+                    let outer_shown = self.show(outer_e);
+                    self.ck.report(
+                        Diagnostic::error(
+                            format!(
+                                "`flatten` needs matching error types: inner has `{inner_shown}`, outer has `{outer_shown}`"
+                            ),
+                            at,
+                        )
+                        .with_hint("convert one of the error types with `map_err` first"),
+                    );
+                    false
+                }
             }
         }
     }
@@ -1251,6 +1438,84 @@ impl FnCtx<'_, '_> {
         }));
         self.mk(call, ty, span)
     }
+
+    /// `it.flat_map(f)` on an `Iter[T]`: accepts a callback returning either `List[U]` or `Iter[U]`.
+    fn check_iter_flat_map(&mut self, recv: Expr, item: Ty, args: &[ast::Arg], span: Span) -> Expr {
+        let [arg] = args else {
+            self.check_args_loosely(args);
+            self.ck.report(Diagnostic::error(
+                format!(
+                    "`flat_map` takes one function, found {} arguments",
+                    args.len()
+                ),
+                span,
+            ));
+            return self.error_expr_typed(span, iter_of(Ty::Error));
+        };
+        if let Some(n) = &arg.name
+            && n.name != "f"
+        {
+            self.check_args_loosely(args);
+            self.ck.report(
+                Diagnostic::error(
+                    format!("`flat_map` has no parameter named `{}`", n.name),
+                    n.span,
+                )
+                .with_hint("its parameters are: f"),
+            );
+            return self.error_expr_typed(span, iter_of(Ty::Error));
+        }
+        let ret_var = self.infer.fresh(crate::infer::VarKind::General);
+        let want = func(vec![item.clone()], ret_var.clone());
+        let f_expr = self.check_expr(&arg.value, Some(&want));
+        let f_ty = self.infer.shallow(&f_expr.ty);
+        if f_ty.is_error() {
+            return self.error_expr_typed(span, iter_of(Ty::Error));
+        }
+        let Ty::Fn(_, actual_ret) = f_ty else {
+            let shown = self.show_defaulted(&f_ty);
+            let param_shown = self.show(&item);
+            self.ck.report(Diagnostic::error(
+                format!(
+                    "`flat_map` needs a function `fn({param_shown}) -> List[U]` or `fn({param_shown}) -> Iter[U]`, found `{shown}`"
+                ),
+                arg.value.span,
+            ));
+            return self.error_expr_typed(span, iter_of(Ty::Error));
+        };
+        let want_with_ret = func(vec![item], (*actual_ret).clone());
+        if !self.expect(&f_expr, &want_with_ret, None) {
+            return self.error_expr_typed(span, iter_of(Ty::Error));
+        }
+        let _ = self.infer.unify(&ret_var, &actual_ret);
+        let ret_ty = self.infer.shallow(&actual_ret);
+        let (op, elem) = match ret_ty {
+            Ty::Error => return self.error_expr_typed(span, iter_of(Ty::Error)),
+            Ty::List(elem) => (Builtin::IterFlatMapList, *elem),
+            Ty::Dyn(id, mut a) if id == ITER && a.len() == 1 => (Builtin::IterFlatMap, a.remove(0)),
+            Ty::Infer(_)
+                if self.infer.unbound_kind(&ret_ty) == Some(crate::infer::VarKind::General) =>
+            {
+                let u = self.infer.fresh(crate::infer::VarKind::General);
+                let _ = self.infer.unify(&ret_ty, &iter_of(u.clone()));
+                (Builtin::IterFlatMap, u)
+            }
+            other => {
+                let shown = self.show_defaulted(&other);
+                self.ck.report(
+                    Diagnostic::error(
+                        format!(
+                            "`flat_map` needs a function returning `List[U]` or `Iter[U]`, found `{shown}`"
+                        ),
+                        arg.value.span,
+                    )
+                    .with_hint("return a list `[x]` or an iterator `x.iter()` from the callback"),
+                );
+                return self.error_expr_typed(span, iter_of(Ty::Error));
+            }
+        };
+        self.builtin_call(op, vec![recv, f_expr], iter_of(elem), span)
+    }
 }
 
 /// The built-ins that change their receiver in place.
@@ -1272,6 +1537,8 @@ fn changes_receiver(op: Builtin) -> bool {
             | Builtin::MapInsert
             | Builtin::MapRemove
             | Builtin::MapClear
+            | Builtin::MapExtend
+            | Builtin::MapUpdate
             | Builtin::SetAdd
             | Builtin::SetRemove
             | Builtin::SetClear

@@ -177,3 +177,32 @@ fn a_coroutine_that_panics_is_reported_by_run_due_not_lost() {
     );
     assert!(r.run_due().is_ok());
 }
+
+#[test]
+fn vars_lists_bindings_and_excludes_last() {
+    let (mut r, _) = repl();
+    assert_eq!(r.vars().unwrap(), Vec::<(String, String)>::new());
+    r.eval("let x = 42").unwrap();
+    r.eval("let mut s = \"hi\"").unwrap();
+    r.eval("const XS = [1, 2]").unwrap();
+    r.eval("1 + 2").unwrap();
+    assert_eq!(
+        r.vars().unwrap(),
+        vec![
+            ("x".to_string(), "int".to_string()),
+            ("s".to_string(), "str".to_string()),
+            ("XS".to_string(), "List[int]".to_string()),
+        ]
+    );
+    r.eval("let x = \"redefined\"").unwrap();
+    assert_eq!(
+        r.vars().unwrap(),
+        vec![
+            ("x".to_string(), "str".to_string()),
+            ("s".to_string(), "str".to_string()),
+            ("XS".to_string(), "List[int]".to_string()),
+        ]
+    );
+    r.reset().unwrap();
+    assert_eq!(r.vars().unwrap(), Vec::<(String, String)>::new());
+}

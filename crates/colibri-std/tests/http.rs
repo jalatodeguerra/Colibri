@@ -506,3 +506,63 @@ fn bytes_are_sent_as_they_are() {
         "true\nb\"\\x00\\xff\\x80\\n\\r\\x00\"\n0\nPOST text/x-bytes|hi\n{\"status\":\nhttp: `no way` is not an HTTP method\n"
     );
 }
+
+#[test]
+fn per_vm_proxy_isolation_respects_fixed_env_and_set_env() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+
+    let proxy_url = format!("http://127.0.0.1:{port}");
+    let run_with_env = |env: colibri_std::EnvSource, script: &str| {
+        let mut vm = colibri::Vm::builder()
+            .stdout(Box::new(std::io::sink()))
+            .allow(colibri::Cap::Net)
+            .allow(colibri::Cap::Os)
+            .build();
+        colibri_std::install_with(
+            &mut vm,
+            colibri_std::StdConfig {
+                env,
+                ..colibri_std::StdConfig::default()
+            },
+        )
+        .unwrap();
+        vm.load_source("app/main.colibri", script).unwrap();
+        vm.run_main().unwrap();
+    };
+
+    // VM 1 uses a Fixed env with HTTP_PROXY set: request goes to the proxy listener.
+    run_with_env(
+        colibri_std::EnvSource::Fixed(BTreeMap::from([("HTTP_PROXY".into(), proxy_url.clone())])),
+        "import http\nfn main() {\n    let _ = http.get(\"http://app.test:8080/a\")\n}\n",
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // VM 2 uses an empty Fixed env: it must not reuse VM 1's cached Agents.
+    run_with_env(
+        colibri_std::EnvSource::Fixed(BTreeMap::new()),
+        "import http\nfn main() {\n    let _ = http.get(\"http://nonexistent.invalid/a\")\n}\n",
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // VM 3 uses os.set_env("HTTP_PROXY", ...) before requesting: it picks up the override.
+    run_with_env(
+        colibri_std::EnvSource::Fixed(BTreeMap::new()),
+        &format!(
+            "import http\nimport os\nfn main() {{\n    os.set_env(\"HTTP_PROXY\", \"{proxy_url}\")\n    let _ = http.get(\"http://app.test:8080/b\")\n}}\n"
+        ),
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}

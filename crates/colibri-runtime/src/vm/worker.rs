@@ -139,21 +139,17 @@ impl Vm {
     fn check_worker_interface(&self, image: &ProgramImage) -> Result<(), String> {
         for module in self.module_names() {
             let own = self.rendered_module(&module).text;
-            let main = image
+            let main_items: Vec<(Option<&str>, &str)> = image
                 .iface
                 .iter()
                 .find(|(m, _)| *m == module)
-                .map(|(_, text)| text.as_str());
-            for line in own.lines().filter(|l| !l.trim().is_empty()) {
-                // The comment and the header (which carries the hash of what follows) are
-                // not declarations.
-                if line.starts_with("//") || line.starts_with("@interface(") {
-                    continue;
-                }
-                if !main.is_some_and(|text| text.lines().any(|l| l == line)) {
+                .map(|(_, text)| interface_items(text))
+                .unwrap_or_default();
+            for item in interface_items(&own) {
+                if !main_items.contains(&item) {
                     return Err(format!(
                         "worker_setup registers `{}` in the module `{module}`, which the main isolate does not declare in that form: the worker's interface must be part of the main one",
-                        line.trim()
+                        item.1.trim()
                     ));
                 }
             }
@@ -296,23 +292,44 @@ impl Vm {
         }
         // Everything the task allocates, the rebuilt arguments and the result's portable form
         // included, is charged to the parent's account.
+        struct TaskGuard<'a> {
+            vm: &'a mut Vm,
+            entry_account: Option<colibri_core::mem::EntryGuard>,
+        }
+        impl Drop for TaskGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(account) = self.entry_account.take() {
+                    self.vm.engine.core_mut().mem.leave(account);
+                }
+                if let Some(launch) = &self.vm.worker_launch {
+                    launch.leave();
+                }
+            }
+        }
         let entry_account = self.engine.core_mut().mem.enter();
-        let restore = self.engine.core_mut().enter_task_scope(serial);
-        self.engine.free_dead_shared_copies();
-        let outcome = self.run_task_in(entry);
-        restore(self.engine.core_mut());
+        let mut guard = TaskGuard {
+            vm: self,
+            entry_account: Some(entry_account),
+        };
+        let restore = guard.vm.engine.core_mut().enter_task_scope(serial);
+        guard.vm.engine.free_dead_shared_copies();
+        let outcome = guard.vm.run_task_in(entry);
+        restore(guard.vm.engine.core_mut());
         // A coroutine the task left must not run inside the next task of this isolate (nor hold
         // memory of the parent's account): it is cancelled, newest first, its `defer`s run, as
         // at the end of a program. The budget and the limit it runs under are the task's own,
         // renewed, so that a task that used them up still cleans up.
         {
-            let core = self.engine.core_mut();
+            let core = guard.vm.engine.core_mut();
             core.set_instruction_budget(budget);
             core.set_memory_limit(account.1);
         }
-        self.cancel_coroutines();
-        self.engine.core_mut().mem.leave(entry_account);
-        self.engine.core_mut().flush();
+        guard.vm.cancel_coroutines();
+        if let Some(account) = guard.entry_account.take() {
+            guard.vm.engine.core_mut().mem.leave(account);
+        }
+        guard.vm.engine.core_mut().flush();
+        drop(guard);
         match outcome {
             // The pool asked: the budget's unwinding was a cancellation.
             Err(TaskFailure::BudgetExhausted) if self.engine.core().cancelled() => {
@@ -390,4 +407,105 @@ impl Vm {
 enum Run {
     Call(colibri_check::hir::FnId, Vec<Portable>),
     Closure(Portable),
+}
+
+fn interface_items(text: &str) -> Vec<(Option<&str>, &str)> {
+    let mut items = Vec::new();
+    let mut enclosing: Option<&str> = None;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("@interface(") {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("impl ")
+            && let Some(ty) = rest.strip_suffix('{')
+        {
+            enclosing = Some(ty.trim());
+            items.push((None, raw));
+            continue;
+        }
+        if trimmed == "}" && enclosing.is_some() {
+            enclosing = None;
+            items.push((None, raw));
+            continue;
+        }
+        items.push((enclosing, raw));
+    }
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_interface_skips_indented_method_docs_and_rejects_swapped_methods() {
+        struct AlphaMain;
+        impl crate::HostType for AlphaMain {
+            const NAME: &'static str = "Alpha";
+            fn describe(d: &mut crate::TypeBuilder<'_, Self>) {
+                d.method("ping", [], |_: &AlphaMain| 1_i64)
+                    .doc("Doc on main only");
+            }
+        }
+        struct BetaMain;
+        impl crate::HostType for BetaMain {
+            const NAME: &'static str = "Beta";
+            fn describe(d: &mut crate::TypeBuilder<'_, Self>) {
+                d.method("pong", [], |_: &BetaMain| 2_i64);
+            }
+        }
+
+        let mut main = Vm::builder().build();
+        main.register_type::<AlphaMain>().unwrap();
+        main.register_type::<BetaMain>().unwrap();
+        main.load_source("a.colibri", "fn main() {}\n").unwrap();
+        let image = main.program_image().expect("loaded program image");
+
+        // Worker with different doc comment on an indented method must still match.
+        struct AlphaOk;
+        impl crate::HostType for AlphaOk {
+            const NAME: &'static str = "Alpha";
+            fn describe(d: &mut crate::TypeBuilder<'_, Self>) {
+                d.method("ping", [], |_: &AlphaOk| 1_i64)
+                    .doc("Different indented doc");
+            }
+        }
+        struct BetaOk;
+        impl crate::HostType for BetaOk {
+            const NAME: &'static str = "Beta";
+            fn describe(d: &mut crate::TypeBuilder<'_, Self>) {
+                d.method("pong", [], |_: &BetaOk| 2_i64);
+            }
+        }
+        let mut ok_worker = Vm::builder().build();
+        ok_worker.register_type::<AlphaOk>().unwrap();
+        ok_worker.register_type::<BetaOk>().unwrap();
+        ok_worker
+            .check_worker_interface(&image)
+            .expect("indented doc comments must not affect interface subset check");
+
+        // Worker swapping methods across two classes must be rejected.
+        struct AlphaBad;
+        impl crate::HostType for AlphaBad {
+            const NAME: &'static str = "Alpha";
+            fn describe(d: &mut crate::TypeBuilder<'_, Self>) {
+                d.method("pong", [], |_: &AlphaBad| 1_i64);
+            }
+        }
+        struct BetaBad;
+        impl crate::HostType for BetaBad {
+            const NAME: &'static str = "Beta";
+            fn describe(d: &mut crate::TypeBuilder<'_, Self>) {
+                d.method("ping", [], |_: &BetaBad| 2_i64);
+            }
+        }
+        let mut bad_worker = Vm::builder().build();
+        bad_worker.register_type::<AlphaBad>().unwrap();
+        bad_worker.register_type::<BetaBad>().unwrap();
+        let err = bad_worker
+            .check_worker_interface(&image)
+            .expect_err("swapped methods between Alpha and Beta must be rejected");
+        assert!(err.contains("worker_setup registers"), "{err}");
+    }
 }

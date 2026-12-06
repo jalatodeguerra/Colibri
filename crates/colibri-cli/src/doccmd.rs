@@ -20,7 +20,7 @@ use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
-use colibri_syntax::ast::{FnBody, Item, ItemKind, StructDecl, TopLevel, TypeKind};
+use colibri_syntax::ast::{FnBody, Item, ItemKind, Pat, PatKind, StructDecl, TopLevel, TypeKind};
 use colibri_syntax::{Diagnostic, FileId, parse_file, parse_interface_file};
 
 /// The name of the index page.
@@ -52,7 +52,10 @@ const SUMMARIES: &[(&str, &str)] = &[
         "gzip",
         "gzip compression and decompression of `Bytes` and of files. The decompressing functions stop at a limit on the size of the result (256 MiB, or the `max_bytes` of the `_up_to` form), so a small file that expands without bound is `gzip.Error.TooLarge`. The functions on files need `fs`; those on `Bytes` need nothing.",
     ),
-    ("hash", "SHA-256 of text and of `Bytes`."),
+    (
+        "hash",
+        "SHA-256 and HMAC-SHA-256 digests of `Bytes`, and `constant_time_eq`.",
+    ),
     (
         "hex",
         "Hexadecimal encoding and decoding of text and of `Bytes`.",
@@ -97,7 +100,7 @@ const SUMMARIES: &[(&str, &str)] = &[
     ),
     (
         "toml",
-        "`toml.parse` into a `json.Value`, and typed `toml.decode[T]`.",
+        "`toml.parse` into a `json.Value`, typed `toml.decode[T]`, and `toml.encode` / `toml.pretty`.",
     ),
     (
         "url",
@@ -269,14 +272,7 @@ fn with_docs_of(module: &str, table: &[(&str, &str)], text: &str) -> String {
         match &item.kind {
             ItemKind::Fn(d) => want(d.name.name.clone(), at, false, ""),
             ItemKind::TypeAlias(d) => want(d.name.name.clone(), at, false, ""),
-            ItemKind::Binding(_) => {
-                let name = text[item.span.start as usize..]
-                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                    .filter(|w| !w.is_empty())
-                    .nth(1)
-                    .unwrap_or("");
-                want(name.to_string(), at, false, "");
-            }
+            ItemKind::Binding(b) => want(binding_name(&b.pat), at, false, ""),
             ItemKind::Struct(d) => {
                 want(d.name.name.clone(), at, false, "");
                 for f in &d.fields {
@@ -355,27 +351,126 @@ fn spread_of(text: &str) -> (Spread, bool) {
     (spread, methods_need)
 }
 
-/// The capabilities named by the `@interface(..)` header line, and the text with that line
-/// blanked out (so that offsets stay where they were).
-fn split_header(text: &str) -> (Vec<String>, String) {
-    let mut caps = Vec::new();
-    let mut out = String::new();
+/// The byte span `(start, end)` of the `@interface(..)` header in `text`, if any.
+fn find_interface_header(text: &str) -> Option<(usize, usize)> {
+    let mut offset = 0;
     for line in text.split_inclusive('\n') {
-        if line.trim_start().starts_with("@interface(") {
-            if let Some(start) = line.find("caps = [") {
-                let rest = &line[start + "caps = [".len()..];
-                let list = rest.split(']').next().unwrap_or("");
-                caps = list
-                    .split(',')
-                    .map(|c| c.trim().trim_matches('"').to_string())
-                    .filter(|c| !c.is_empty())
-                    .collect();
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("@interface(") {
+            let start = offset + (line.len() - trimmed.len());
+            let open = start + "@interface".len();
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut escape = false;
+            let mut in_comment = false;
+            for (rel, ch) in text[open..].char_indices() {
+                if in_comment {
+                    if ch == '\n' {
+                        in_comment = false;
+                    }
+                    continue;
+                }
+                if in_str {
+                    if escape {
+                        escape = false;
+                    } else if ch == '\\' {
+                        escape = true;
+                    } else if ch == '"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                if ch == '/' && text[open + rel..].starts_with("//") {
+                    in_comment = true;
+                    continue;
+                }
+                match ch {
+                    '"' => in_str = true,
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((start, open + rel + 1));
+                        }
+                    }
+                    _ => {}
+                }
             }
-            out.extend(line.chars().map(|c| if c == '\n' { '\n' } else { ' ' }));
-        } else {
-            out.push_str(line);
+            return Some((start, offset + line.len()));
+        }
+        offset += line.len();
+    }
+    None
+}
+
+/// The byte index of the closing `"` in `s` (after the opening `"`), respecting `\` escapes.
+fn find_string_end(s: &str) -> Option<usize> {
+    let mut escape = false;
+    for (i, ch) in s.char_indices() {
+        if escape {
+            escape = false;
+        } else if ch == '\\' {
+            escape = true;
+        } else if ch == '"' {
+            return Some(i);
         }
     }
+    None
+}
+
+/// The capabilities named by the `@interface(..)` header, and the text with that header
+/// blanked out (so that offsets stay where they were).
+fn split_header(text: &str) -> (Vec<String>, String) {
+    let Some((start, end)) = find_interface_header(text) else {
+        return (Vec::new(), text.to_string());
+    };
+    let args = text[start..end]
+        .strip_prefix("@interface(")
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or("");
+    let mut caps = Vec::new();
+    let mut rest = args.trim();
+    while !rest.is_empty() {
+        let Some((key, after)) = rest.split_once('=') else {
+            break;
+        };
+        let key = key.trim();
+        let after = after.trim_start();
+        let (value, tail) = if let Some(inner) = after.strip_prefix('[') {
+            let Some(close) = inner.find(']') else {
+                break;
+            };
+            (&after[..close + 2], &inner[close + 1..])
+        } else if let Some(inner) = after.strip_prefix('"') {
+            let Some(close) = find_string_end(inner) else {
+                break;
+            };
+            (&after[..close + 2], &inner[close + 1..])
+        } else {
+            let close = after.find(',').unwrap_or(after.len());
+            (&after[..close], &after[close..])
+        };
+        if key == "caps" {
+            let inner = value
+                .trim()
+                .strip_prefix('[')
+                .and_then(|v| v.strip_suffix(']'))
+                .unwrap_or("");
+            caps = inner
+                .split(',')
+                .map(|c| c.trim().trim_matches('"').to_string())
+                .filter(|c| !c.is_empty())
+                .collect();
+            break;
+        }
+        rest = tail.trim_start().strip_prefix(',').unwrap_or(tail).trim();
+    }
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..start]);
+    for b in text[start..end].bytes() {
+        out.push(if b == b'\n' { '\n' } else { ' ' });
+    }
+    out.push_str(&text[end..]);
     (caps, out)
 }
 
@@ -791,6 +886,14 @@ fn module_page(m: &Module) -> String {
     out
 }
 
+fn binding_name(pat: &Pat) -> String {
+    match &pat.kind {
+        PatKind::Ident(ident) => ident.name.clone(),
+        PatKind::Bind { name, .. } => name.name.clone(),
+        _ => String::new(),
+    }
+}
+
 fn name_of(item: &Item) -> String {
     match &item.kind {
         ItemKind::Fn(d) => d.name.name.clone(),
@@ -798,21 +901,16 @@ fn name_of(item: &Item) -> String {
         ItemKind::Enum(d) => d.name.name.clone(),
         ItemKind::Interface(d) => d.name.name.clone(),
         ItemKind::TypeAlias(d) => d.name.name.clone(),
+        ItemKind::Binding(b) => binding_name(&b.pat),
         _ => String::new(),
     }
 }
 
 fn render_item(out: &mut String, page: &Page, item: &Item, by_type: &BTreeMap<String, TypeEntry>) {
     match &item.kind {
-        ItemKind::Binding(_) => {
+        ItemKind::Binding(b) => {
             let head = page.head(item, item.span.end);
-            // `const PI: float = 3.14` -> the name is the word after the keyword.
-            let name = head
-                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .filter(|w| !w.is_empty())
-                .nth(1)
-                .unwrap_or("")
-                .to_string();
+            let name = binding_name(&b.pat);
             let _ = writeln!(out, "### `{name}`\n");
             code(out, &head);
             notes(out, page, item);
@@ -1048,16 +1146,46 @@ pub fn run(dir: &Path, check: bool) -> ExitCode {
         if read_page(&path).as_deref() == Some(text.as_str()) {
             continue;
         }
-        if let Err(e) = fs::write(&path, text) {
+        if let Err(e) = write_atomic(&path, text) {
             eprintln!("error: cannot write `{}`: {e}", path.display());
             return ExitCode::from(1);
         }
     }
     // A page of a module that no longer exists is removed.
     for extra in extra_files(dir, &pages) {
-        let _ = fs::remove_file(dir.join(extra));
+        let path = dir.join(extra);
+        if let Err(e) = fs::remove_file(&path) {
+            eprintln!("error: cannot remove `{}`: {e}", path.display());
+            return ExitCode::from(1);
+        }
     }
     ExitCode::SUCCESS
+}
+
+/// Writes `text` to `path` via a unique temporary file in the same directory and `rename`.
+fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("page");
+    let pid = std::process::id();
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+    let res = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.flush()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// A page on disk, with the line ends of a checkout on Windows turned back into `\n`.
@@ -1192,5 +1320,63 @@ mod tests {
         // The check is the same for a new function of a real module, which fails the build
         // until it is documented.
         let _ = with_docs_of("demo", &[("a", "Doc.")], "fn a()\nfn b()\n");
+    }
+
+    #[test]
+    fn pub_and_attributed_bindings_keep_their_names_in_docs_and_pages() {
+        let src = "pub const PUB_LIMIT: int = 10\n@deprecated(\"use NEW\") const OLD_LIMIT: int = 5\n@deprecated(\"old\") pub const BOTH: int = 1\n";
+        let documented = with_docs_of(
+            "demo",
+            &[
+                ("PUB_LIMIT", "Public limit."),
+                ("OLD_LIMIT", "Old limit."),
+                ("BOTH", "Both."),
+            ],
+            src,
+        );
+        assert!(
+            documented.contains("/// Public limit.\npub const PUB_LIMIT: int = 10"),
+            "{documented}"
+        );
+        assert!(
+            documented
+                .contains("/// Old limit.\n@deprecated(\"use NEW\") const OLD_LIMIT: int = 5"),
+            "{documented}"
+        );
+        assert!(
+            documented.contains("/// Both.\n@deprecated(\"old\") pub const BOTH: int = 1"),
+            "{documented}"
+        );
+
+        let page = page_of(&documented);
+        assert!(page.contains("### `PUB_LIMIT`"), "{page}");
+        assert!(page.contains("### `OLD_LIMIT`"), "{page}");
+        assert!(page.contains("### `BOTH`"), "{page}");
+
+        let source_page = module_page(&Module {
+            name: "demo_src".to_string(),
+            caps: Vec::new(),
+            origin: Origin::Source(
+                "/// Public limit.\npub const PUB_LIMIT: int = 10\n/// Both.\n@deprecated(\"old\") pub const BOTH: int = 1\n".to_string(),
+            ),
+            spread: Spread::None,
+            methods_need: false,
+        });
+        assert!(source_page.contains("### `PUB_LIMIT`"), "{source_page}");
+        assert!(source_page.contains("### `BOTH`"), "{source_page}");
+        assert!(!source_page.contains("### `const`"), "{source_page}");
+    }
+
+    #[test]
+    fn multiline_interface_header_is_split_and_parsed() {
+        let src = "@interface(\n    format = 1,\n    module = \"fs\",\n    hash = \"abc\",\n    caps = [\n        \"fs\",\n        \"os\",\n    ],\n)\nfn read(path: str) -> str\n";
+        let (caps, stripped) = split_header(src);
+        assert_eq!(caps, vec!["fs", "os"]);
+        assert_eq!(stripped.len(), src.len());
+        assert_eq!(stripped.lines().count(), src.lines().count());
+        assert!(!stripped.contains("@interface"));
+        let (file, diags) = parse_interface_file(FileId(0), &stripped);
+        assert!(!diags.iter().any(Diagnostic::is_error), "{diags:?}");
+        assert_eq!(file.items.len(), 1);
     }
 }

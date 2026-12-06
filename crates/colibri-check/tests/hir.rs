@@ -702,13 +702,24 @@ fn the_closure_built_ins_have_a_body_written_in_colibri() {
         Builtin::ListFold,
         Builtin::ListForEach,
         Builtin::ListFlatMap,
+        Builtin::ListFilterMap,
+        Builtin::ListTryMap,
         Builtin::ListSortBy,
         Builtin::ListSortByKey,
         Builtin::ListSortedBy,
+        Builtin::ListSortedByKey,
+        Builtin::MapExtend,
+        Builtin::MapUpdate,
+        Builtin::IterFlatMap,
+        Builtin::IterFlatMapList,
+        Builtin::IterJoin,
         Builtin::OptionMap,
         Builtin::OptionAndThen,
+        Builtin::OptionFlatten,
         Builtin::ResultMap,
+        Builtin::ResultMapErr,
         Builtin::ResultAndThen,
+        Builtin::ResultFlatten,
     ] {
         assert!(listed.contains(&b), "{b:?} has no prelude function");
     }
@@ -814,4 +825,722 @@ fn the_prelude_iterator_adapter_classes_fill_the_ids_up_to_iter_last_type() {
     for id in ITER_MAP_TYPE.0..=ITER_LAST_TYPE.0 {
         assert!(name(id).starts_with("__Iter"), "{id}: {}", name(id));
     }
+}
+
+#[test]
+fn ok_err_some_none_fields_and_named_args_typecheck() {
+    let src = "\
+struct ApiStatus {
+    ok: bool
+    err: str?
+    some: int
+    none: bool
+}
+enum Event {
+    Status(ok: bool, err: str?)
+}
+fn inspect(s: ApiStatus) -> Event {
+    let _pair = (s.some, s.none)
+    match s {
+        ApiStatus { ok: true, err: none, .. } => return Event.Status(ok: true, err: none)
+        ApiStatus { ok: true, err: some(msg), .. } => return Event.Status(ok: false, err: some(msg))
+        ApiStatus { ok: false, .. } => return Event.Status(ok: false, err: s.err)
+    }
+}
+fn main() {
+    let s = ApiStatus { ok: true, err: none, some: 1, none: false }
+    let _ev = inspect(s)
+}
+";
+    let (program, messages) = check(src);
+    assert!(messages.is_empty(), "{messages:?}");
+    assert!(program.is_some());
+}
+
+#[test]
+fn extended_or_handlers_typecheck_without_unused_warnings() {
+    let src = "\
+fn load(flag: bool) -> Result[int, str] {
+    if flag { return ok(42) } else { return err(\"bad\") }
+}
+fn default_val(e: str) -> int => e.len()
+fn run(flag: bool) -> int {
+    let a = load(flag) or |_| { return 0 }
+    let b = load(flag) or |e| => default_val(e)
+    let c = load(flag) or |_| => 7
+    return a + b + c
+}
+fn main() {
+    print(run(true))
+}
+";
+    let (program, messages) = check(src);
+    assert!(messages.is_empty(), "{messages:?}");
+    assert!(program.is_some());
+
+    // `or |_|` on an Option still rejects with a clear error because Option has no error value.
+    let bad_opt = "\
+fn maybe() -> int? => none
+fn main() {
+    let x = maybe() or |_| => 0
+    print(x)
+}
+";
+    let (bad_prog, bad_msgs) = check(bad_opt);
+    assert!(bad_prog.is_none());
+    assert!(
+        bad_msgs
+            .iter()
+            .any(|m| m.contains("`or |_|` needs a `Result`")),
+        "{bad_msgs:?}"
+    );
+}
+
+#[test]
+fn import_braced_self_and_self_alias_resolve_module_and_members() {
+    use colibri_check::package::{Entry, MemoryFs, load};
+    use colibri_syntax::SourceMap;
+    use std::path::Path;
+
+    let mut fs = MemoryFs::new();
+    fs.insert(
+        "app/model.colibri",
+        "\
+pub struct Point { x: int, y: int }
+pub fn origin() -> Point => Point { x: 0, y: 0 }
+pub fn helper() -> int => 9
+",
+    );
+    fs.insert(
+        "app/other.colibri",
+        "\
+pub fn value() -> int => 1
+",
+    );
+    fs.insert(
+        "app/main.colibri",
+        "\
+import model.{self, Point}
+import other.{self as o, value}
+
+fn main() {
+    let p: Point = model.origin()
+    let q: model.Point = Point { x: 1, y: value() }
+    let n = model.helper() + o.value() + p.x + q.y
+    print(n)
+}
+",
+    );
+    let mut sources = SourceMap::new();
+    let loaded = load(
+        &fs,
+        &mut sources,
+        Entry::File(Path::new("app/main.colibri")),
+        &[],
+    )
+    .expect("loads");
+    assert!(!loaded.has_errors(), "{:?}", loaded.diagnostics);
+    let inputs = loaded.inputs();
+    let host = colibri_check::HostEnv::new();
+    let checked = colibri_check::check_modules(
+        &inputs,
+        &loaded.packages,
+        &host,
+        colibri_check::DEFAULT_STACK_BUDGET,
+    );
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    assert!(checked.program.is_some());
+}
+
+#[test]
+fn phase_3_3_builtins_typecheck_with_inference_and_checks() {
+    let src = "\
+struct Item {
+    name: str
+    score: int
+}
+
+fn parse_even(n: int) -> int? {
+    if n % 2 == 0 { return some(n / 2) }
+    return none
+}
+
+fn check_pos(n: int) -> Result[int, str] {
+    if n > 0 { return ok(n) }
+    return err(\"non-positive\")
+}
+
+fn main() {
+    // Result.map_err & Result.flatten
+    let r1: Result[int, str] = err(404).map_err(fn(code) => \"err:{code}\")
+    let r2: Result[Result[int, str], str] = ok(ok(1))
+    let r3: Result[int, str] = r2.flatten()
+    let r4: Result[int, str] = ok(ok(2)).flatten()
+    let r_inferred = err(\"boom\")
+    let r5: Result[int, str] = r_inferred.flatten()
+
+    // Option.flatten
+    let o1: int?? = some(some(10))
+    let o2: int? = o1.flatten()
+    let o_inferred = none
+    let o3: int? = o_inferred.flatten()
+
+    // List.sorted_by_key, filter_map, try_map
+    let items = [Item { name: \"b\", score: 2 }, Item { name: \"a\", score: 1 }]
+    let sorted = items.sorted_by_key(fn(it) => it.score)
+    let evens: List[int] = [1, 2, 3, 4].filter_map(parse_even)
+    let positives: Result[List[int], str] = [1, 2, 3].try_map(check_pos)
+
+    // Map.extend
+    let m1 = {\"a\": 1}
+    let m2 = {\"b\": 2}
+    m1.extend(m2)
+
+    // Bytes.find_from & Bytes.rfind
+    let b = \"abcabc\".to_bytes()
+    let pat = \"bc\".to_bytes()
+    let i1: int? = b.find_from(pat, 2)
+    let i2: int? = b.rfind(pat)
+
+    // str.trim_*_matches
+    let s1: str = \"--hi--\".trim_matches(\"-\")
+    let s2: str = \"--hi--\".trim_start_matches(\"-\")
+    let s3: str = \"--hi--\".trim_end_matches(\"-\")
+
+    // int/float/u8/f32 clamp
+    let c1: int = 15.clamp(0, 10)
+    let c2: float = 1.5.clamp(0.0, 1.0)
+    let c3: u8 = u8(200).clamp(u8(10), u8(100))
+    let c4: f32 = f32(3.0).clamp(f32(0.0), f32(2.0))
+
+    print(r1)
+    print(r3)
+    print(r4)
+    print(r5)
+    print(o2)
+    print(o3)
+    print(sorted.len())
+    print(evens.len())
+    print(positives)
+    print(m1.len())
+    print(i1)
+    print(i2)
+    print(s1 + s2 + s3)
+    print(c1 + int(c3))
+    print(c2 + float(c4))
+}
+";
+    let (prog, messages) = check(src);
+    assert!(messages.is_empty(), "{messages:?}");
+    let prog = prog.expect("program checks");
+
+    // Verify Result.flatten, Option.flatten, Map.extend, etc. resolved to the expected Builtins.
+    let main = body_of(&prog, "main");
+    let mut calls: Vec<Builtin> = Vec::new();
+    fn collect_calls(b: &Block, out: &mut Vec<Builtin>) {
+        fn walk_expr(e: &Expr, out: &mut Vec<Builtin>) {
+            match &e.kind {
+                ExprKind::Call(c) => {
+                    if let Callee::Intrinsic(Intrinsic::Builtin(op)) = c.callee {
+                        out.push(op);
+                    }
+                    for arg in &c.args {
+                        if let Arg::Value(v) = arg {
+                            walk_expr(v, out);
+                        }
+                    }
+                }
+                ExprKind::Binary(_, a, b) => {
+                    walk_expr(a, out);
+                    walk_expr(b, out);
+                }
+                _ => {}
+            }
+        }
+        for s in &b.stmts {
+            match &s.kind {
+                StmtKind::Let { init, .. } | StmtKind::Expr(init) => walk_expr(init, out),
+                _ => {}
+            }
+        }
+    }
+    collect_calls(&main.block, &mut calls);
+    for expected in [
+        Builtin::ResultMapErr,
+        Builtin::ResultFlatten,
+        Builtin::OptionFlatten,
+        Builtin::ListSortedByKey,
+        Builtin::ListFilterMap,
+        Builtin::ListTryMap,
+        Builtin::MapExtend,
+        Builtin::BytesFindFrom,
+        Builtin::BytesRFind,
+        Builtin::StrTrimMatches,
+        Builtin::StrTrimStartMatches,
+        Builtin::StrTrimEndMatches,
+    ] {
+        assert!(
+            calls.contains(&expected),
+            "missing {expected:?} in {calls:?}"
+        );
+    }
+}
+
+#[test]
+fn map_update_char_join_and_iter_flat_map_typecheck_and_reject_invalid() {
+    let src = "\
+fn expand_iter(n: int) -> Iter[int] => (0..n).iter()
+fn expand_list(n: int) -> List[int] => [n, n * 10]
+
+fn main() {
+    let m = {:}
+    m.update(\"a\", 0, fn(n) => n + 1)
+    m.update(key: \"b\", default: 10, f: fn(n) => n + 5)
+
+    let chars: List[char] = ['a', 'b', 'c']
+    let s1: str = chars.join(\"-\")
+    let s2: str = \"xyz\".chars().join(\"\")
+
+    let a: List[int] = [1, 2].iter().flat_map(fn(n) => (0..n).iter()).to_list()
+    let b: List[int] = [1, 2].iter().flat_map(fn(n) => [n, n]).to_list()
+    let c: List[int] = [1, 2].iter().flat_map(expand_iter).to_list()
+    let d: List[int] = [1, 2].iter().flat_map(expand_list).to_list()
+    let e: List[int] = (1..3).flat_map(fn(n) => (0..n).iter()).to_list()
+    let f: str = [\"ab\", \"cd\"].iter().flat_map(fn(s) => s.chars()).join(\":\")
+
+    print(\"{s1} {s2} {f}\")
+    print(m.len() + a.len() + b.len() + c.len() + d.len() + e.len())
+}
+";
+    let (prog, messages) = check(src);
+    assert!(messages.is_empty(), "{messages:?}");
+    let prog = prog.expect("program checks");
+
+    let main = body_of(&prog, "main");
+    let mut calls: Vec<Builtin> = Vec::new();
+    fn collect_calls_all(b: &Block, out: &mut Vec<Builtin>) {
+        fn walk_expr(e: &Expr, out: &mut Vec<Builtin>) {
+            match &e.kind {
+                ExprKind::Call(c) => {
+                    if let Callee::Intrinsic(Intrinsic::Builtin(op)) = c.callee {
+                        out.push(op);
+                    }
+                    for arg in &c.args {
+                        if let Arg::Value(v) = arg {
+                            walk_expr(v, out);
+                        }
+                    }
+                }
+                ExprKind::Binary(_, a, b) => {
+                    walk_expr(a, out);
+                    walk_expr(b, out);
+                }
+                _ => {}
+            }
+        }
+        for s in &b.stmts {
+            match &s.kind {
+                StmtKind::Let { init, .. } | StmtKind::Expr(init) => walk_expr(init, out),
+                _ => {}
+            }
+        }
+    }
+    collect_calls_all(&main.block, &mut calls);
+    for expected in [
+        Builtin::MapUpdate,
+        Builtin::ListJoin,
+        Builtin::IterJoin,
+        Builtin::IterFlatMap,
+        Builtin::IterFlatMapList,
+    ] {
+        assert!(
+            calls.contains(&expected),
+            "missing {expected:?} in {calls:?}"
+        );
+    }
+
+    // Const map cannot be mutated with update.
+    let (p, msgs) = check(
+        "const M: Map[str, int] = {\"a\": 1}\nfn main() {\n    M.update(\"a\", 0, fn(n) => n + 1)\n}\n",
+    );
+    assert!(p.is_none());
+    assert!(msgs.iter().any(|m| m.contains("constant")), "{msgs:?}");
+
+    // Map.update rejects mismatched default or closure type.
+    let (p, msgs) = check(
+        "fn main() {\n    let m: Map[str, int] = {:}\n    m.update(\"a\", \"bad\", fn(n) => n)\n}\n",
+    );
+    assert!(p.is_none());
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("expected `int`, found `str`")),
+        "{msgs:?}"
+    );
+
+    // List[int].join and Iter[int].join still fail with the expected message.
+    let (p, msgs) = check("fn main() {\n    let _ = [1, 2].join(\",\")\n}\n");
+    assert!(p.is_none());
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("`join` needs a list of `str`, but this is a list of `{integer}`")),
+        "{msgs:?}"
+    );
+    let (p, msgs) = check(
+        "fn main() {\n    let xs: List[int] = [1, 2]\n    let _ = xs.iter().join(\",\")\n}\n",
+    );
+    assert!(p.is_none());
+    assert!(
+        msgs.iter()
+            .any(|m| m
+                .contains("`join` needs an iterator of `str`, but this is an iterator of `int`")),
+        "{msgs:?}"
+    );
+
+    // Iter.flat_map rejects callbacks returning neither List[U] nor Iter[U].
+    let (p, msgs) =
+        check("fn main() {\n    let _ = [1, 2].iter().flat_map(fn(x) => x + 1).to_list()\n}\n");
+    assert!(p.is_none());
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("returning `List[U]` or `Iter[U]`")),
+        "{msgs:?}"
+    );
+    let (p, msgs) = check("fn main() {\n    let _ = [1, 2].iter().flat_map(42).to_list()\n}\n");
+    assert!(p.is_none());
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("`flat_map` needs a function")),
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn flatten_and_map_extend_and_sorted_by_key_reject_invalid_types() {
+    // Non-nested Result cannot call flatten.
+    let (ast, parse_diags) = parse_file(
+        FileId(0),
+        "fn main() {\n    let r: Result[int, str] = ok(1)\n    print(r.flatten())\n}\n",
+    );
+    assert!(parse_diags.is_empty(), "{parse_diags:?}");
+    let checked = colibri_check::check(&ast);
+    assert!(checked.program.is_none());
+    assert!(
+        checked
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("no method `flatten`")
+                && d.hint
+                    .as_deref()
+                    .is_some_and(|h| h.contains("nested results"))),
+        "{:?}",
+        checked.diagnostics
+    );
+
+    // Mismatched Result error types cannot flatten.
+    let (p, msgs) = check(
+        "fn main() {\n    let inner: Result[int, int] = ok(1)\n    let outer: Result[Result[int, int], str] = ok(inner)\n    print(outer.flatten())\n}\n",
+    );
+    assert!(p.is_none());
+    assert!(
+        msgs.iter().any(|m| m.contains("matching error types")),
+        "{msgs:?}"
+    );
+
+    // Non-nested Option cannot call flatten.
+    let (ast, parse_diags) = parse_file(
+        FileId(0),
+        "fn main() {\n    let o: int? = some(1)\n    print(o.flatten())\n}\n",
+    );
+    assert!(parse_diags.is_empty(), "{parse_diags:?}");
+    let checked = colibri_check::check(&ast);
+    assert!(checked.program.is_none());
+    assert!(
+        checked
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("no method `flatten`")
+                && d.hint
+                    .as_deref()
+                    .is_some_and(|h| h.contains("nested optionals"))),
+        "{:?}",
+        checked.diagnostics
+    );
+
+    // Const map cannot be mutated with extend.
+    let (p, msgs) =
+        check("const M: Map[str, int] = {\"a\": 1}\nfn main() {\n    M.extend({\"b\": 2})\n}\n");
+    assert!(p.is_none());
+    assert!(msgs.iter().any(|m| m.contains("constant")), "{msgs:?}");
+
+    // sorted_by_key requires Ord key.
+    let (p, msgs) = check(
+        "struct NoOrd { xs: List[int] }\nfn main() {\n    let xs = [1, 2]\n    print(xs.sorted_by_key(fn(n) => NoOrd { xs: [n] }))\n}\n",
+    );
+    assert!(p.is_none());
+    assert!(
+        msgs.iter().any(|m| m.contains("ordered with `<`")),
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn direct_closure_field_calls_work_and_methods_take_precedence() {
+    let src = "\
+interface Runnable {
+    fn run(self, x: int) -> int
+}
+
+struct Worker {
+    cb: fn(int) -> int
+}
+
+impl Worker {
+    fn invoke(self, x: int) -> int => self.cb(x)
+}
+
+class Sender {
+    send: fn(str) -> int
+}
+
+impl Sender {
+    fn emit(self, out: str) -> int => self.send(out)
+}
+
+struct Router {
+    handler: fn(str) -> int
+}
+
+struct Holder[T] {
+    cb: T
+}
+
+struct ShadowInherent {
+    ping: fn(int) -> int
+}
+
+impl ShadowInherent {
+    fn ping(self, x: int) -> int => x + 100
+}
+
+struct ShadowIface {
+    run: fn(int) -> int
+}
+
+impl Runnable for ShadowIface {
+    fn run(self, x: int) -> int => x + 200
+}
+
+fn main() {
+    let w = Worker { cb: fn(x: int) => x * 2 }
+    let s = Sender { send: fn(msg: str) => msg.len() }
+    let r = Router { handler: fn(req: str) => req.len() + 1 }
+    let h = Holder { cb: fn(x: int) => x + 1 }
+    let si = ShadowInherent { ping: fn(x: int) => x }
+    let sf = ShadowIface { run: fn(x: int) => x }
+
+    let a: int = w.invoke(21)
+    let b: int = s.emit(\"hi\")
+    let c: int = r.handler(\"req\")
+    let d: int = h.cb(42)
+    let e: int = si.ping(1)
+    let f: int = sf.run(2)
+    print(a + b + c + d + e + f)
+}
+";
+    let p = program(src);
+
+    // `self.cb(x)` in Worker.invoke lowers to `Callee::Value` with field read as arg 0.
+    let invoke = body_of(&p, "Worker.invoke");
+    let ExprKind::Call(call) = &tail(&invoke).kind else {
+        panic!("expected call in Worker.invoke");
+    };
+    assert_eq!(call.callee, Callee::Value);
+    assert!(matches!(
+        &call.args[0],
+        Arg::Value(Expr { kind: ExprKind::Read(place), .. })
+            if place.path == [ValueProj::Field(FieldIdx(0))]
+    ));
+
+    // `self.send(out)` in Sender.emit lowers to `Callee::Value` with `ClassField` read as arg 0.
+    let emit = body_of(&p, "Sender.emit");
+    let ExprKind::Call(call) = &tail(&emit).kind else {
+        panic!("expected call in Sender.emit");
+    };
+    assert_eq!(call.callee, Callee::Value);
+    assert!(matches!(
+        &call.args[0],
+        Arg::Value(Expr { kind: ExprKind::Read(place), .. })
+            if matches!(place.anchor, Anchor::ClassField(_, FieldIdx(0)))
+    ));
+
+    // In `main`, `r.handler("req")` and `h.cb(42)` lower to `Callee::Value`, while
+    // `si.ping(1)` and `sf.run(2)` call the inherent / interface methods (`Callee::Fn`).
+    let main = body_of(&p, "main");
+    let callees: Vec<&Callee> = main
+        .block
+        .stmts
+        .iter()
+        .filter_map(|st| match &st.kind {
+            StmtKind::Let {
+                init:
+                    Expr {
+                        kind: ExprKind::Call(c),
+                        ..
+                    },
+                ..
+            } => Some(&c.callee),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(callees.len(), 6, "{callees:?}");
+    assert!(matches!(callees[0], Callee::Fn(_))); // w.invoke
+    assert!(matches!(callees[1], Callee::Fn(_))); // s.emit
+    assert_eq!(*callees[2], Callee::Value); // r.handler
+    assert_eq!(*callees[3], Callee::Value); // h.cb
+    assert!(matches!(callees[4], Callee::Fn(_))); // si.ping (inherent beats field)
+    assert!(matches!(callees[5], Callee::Fn(_))); // sf.run (interface beats field)
+}
+
+#[test]
+fn direct_closure_field_calls_respect_private_field_visibility() {
+    use colibri_check::package::{Entry, MemoryFs, load};
+    use colibri_syntax::SourceMap;
+    use std::path::Path;
+
+    let mut fs = MemoryFs::new();
+    fs.insert("dep/colibri.toml", "[package]\nname = \"dep\"\n");
+    fs.insert(
+        "dep/lib.colibri",
+        "\
+pub struct Router {
+    handler: fn(int) -> int
+    pub pub_handler: fn(int) -> int
+}
+
+pub fn make_router() -> Router => Router {
+    handler: fn(x: int) => x + 1,
+    pub_handler: fn(x: int) => x + 2,
+}
+",
+    );
+    fs.insert(
+        "app/colibri.toml",
+        "[package]\nname = \"app\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    fs.insert(
+        "app/main.colibri",
+        "\
+import dep
+
+fn main() {
+    let r = dep.make_router()
+    let ok_val = r.pub_handler(10)
+    let bad_val = r.handler(10)
+    print(ok_val + bad_val)
+}
+",
+    );
+
+    let mut sources = SourceMap::new();
+    let loaded = load(
+        &fs,
+        &mut sources,
+        Entry::File(Path::new("app/main.colibri")),
+        &[],
+    )
+    .expect("loads");
+    assert!(!loaded.has_errors(), "{:?}", loaded.diagnostics);
+    let inputs = loaded.inputs();
+    let host = colibri_check::HostEnv::new();
+    let checked = colibri_check::check_modules(
+        &inputs,
+        &loaded.packages,
+        &host,
+        colibri_check::DEFAULT_STACK_BUDGET,
+    );
+    assert!(checked.program.is_none());
+    let errors: Vec<&str> = checked
+        .diagnostics
+        .iter()
+        .filter(|d| d.is_error())
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(
+        errors,
+        ["the field `handler` of `Router` is private to the package `dep`"],
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn prelude_testing_helpers_typecheck_and_reject_invalid_args() {
+    let src = "\
+fn main() {
+    assert_ne(1, 2)
+    assert_ne(\"a\", \"b\", \"must differ\")
+    assert_ne(1, 2, message: \"must differ\")
+
+    let r_ok1: Result[int, str] = ok(42)
+    let r_ok2: Result[str, str] = ok(\"hi\")
+    let r_ok3: Result[int, str] = ok(7)
+    let v: int = assert_ok(r_ok1)
+    let v2: str = assert_ok(r_ok2, \"expected ok\")
+    let v3: int = assert_ok(r_ok3, message: \"expected ok\")
+
+    let r_err1: Result[int, str] = err(\"boom\")
+    let r_err2: Result[str, int] = err(404)
+    let r_err3: Result[int, str] = err(\"x\")
+    let e: str = assert_err(r_err1)
+    let e2: int = assert_err(r_err2, \"expected err\")
+    let e3: str = assert_err(r_err3, message: \"expected err\")
+
+    assert_near(1.0, 1.0000001)
+    assert_near(1.0, 1.05, 0.1)
+    assert_near(1.0, 1.05, eps: 0.1, message: \"close\")
+    assert_near(1.0, 1.0000001, message: \"close\")
+
+    print(v + v3 + e2)
+    print(v2 + e + e3)
+}
+";
+    let p = program(src);
+    let main = body_of(&p, "main");
+    let mut prelude_calls = Vec::new();
+    for st in &main.block.stmts {
+        let expr = match &st.kind {
+            StmtKind::Expr(e) | StmtKind::Let { init: e, .. } => e,
+            _ => continue,
+        };
+        if let ExprKind::Call(c) = &expr.kind
+            && let Callee::Fn(f) = c.callee
+        {
+            let fdef = &p.fns[f.0 as usize];
+            if colibri_check::is_prelude_span(fdef.span) {
+                prelude_calls.push(fdef.name.as_str());
+            }
+        }
+    }
+    assert!(prelude_calls.contains(&"assert_ne"), "{prelude_calls:?}");
+    assert!(prelude_calls.contains(&"assert_ok"), "{prelude_calls:?}");
+    assert!(prelude_calls.contains(&"assert_err"), "{prelude_calls:?}");
+    assert!(prelude_calls.contains(&"assert_near"), "{prelude_calls:?}");
+
+    // Negative cases: non-Eq for assert_ne, non-Result for assert_ok/err, non-float for assert_near.
+    let (bad, msgs) = check(
+        "struct NoEq { f: fn() }\nfn main() {\n    let a = NoEq { f: fn() {} }\n    assert_ne(a, a)\n}\n",
+    );
+    assert!(bad.is_none());
+    assert!(msgs.iter().any(|m| m.contains("Eq")), "{msgs:?}");
+
+    let (bad, msgs) = check("fn main() {\n    let _ = assert_ok(1)\n}\n");
+    assert!(bad.is_none());
+    assert!(msgs.iter().any(|m| m.contains("Result")), "{msgs:?}");
+
+    let (bad, msgs) = check("fn main() {\n    let _ = assert_err(1)\n}\n");
+    assert!(bad.is_none());
+    assert!(msgs.iter().any(|m| m.contains("Result")), "{msgs:?}");
+
+    let (bad, msgs) = check("fn main() {\n    assert_near(\"a\", \"b\")\n}\n");
+    assert!(bad.is_none());
+    assert!(msgs.iter().any(|m| m.contains("float")), "{msgs:?}");
 }

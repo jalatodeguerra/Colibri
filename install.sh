@@ -52,7 +52,11 @@ fi
 os=$(uname -s)
 arch=$(uname -m)
 case $os in
-  Linux) os_part=unknown-linux-gnu ;;
+  Linux)
+    if ldd --version 2>&1 | grep -qi musl; then
+      die "prebuilt Linux binaries currently require glibc (musl libc detected); build from source with 'cargo install --path crates/colibri-cli'"
+    fi
+    os_part=unknown-linux-gnu ;;
   Darwin) os_part=apple-darwin ;;
   *) die "no release of colibri for $os (Windows: use install.ps1)" ;;
 esac
@@ -80,9 +84,9 @@ fetch() { # fetch URL FILE
     file://*) cp "${1#file://}" "$2" ;;
     *)
       if command -v curl > /dev/null 2>&1; then
-        curl -fsSL --retry 3 -o "$2" "$1"
+        curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$2" "$1"
       elif command -v wget > /dev/null 2>&1; then
-        wget -q -O "$2" "$1"
+        wget -q --https-only --tries=3 -O "$2" "$1"
       else
         die "neither curl nor wget is installed"
       fi ;;
@@ -100,17 +104,24 @@ sha256_of() {
 }
 
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT INT TERM
+STAGED=
+cleanup() {
+  rm -rf "$TMP"
+  [ -z "$STAGED" ] || rm -f "$STAGED"
+}
+trap 'cleanup' EXIT
+trap 'cleanup; trap - EXIT; exit 130' INT
+trap 'cleanup; trap - EXIT; exit 143' TERM
 
 say "Fetching the checksums of the release ($URL)"
 fetch "$URL/SHA256SUMS" "$TMP/SHA256SUMS" || die "cannot fetch $URL/SHA256SUMS (is there such a release?)"
 
 # The archive of this target: `colibri-<version>-<target>.tar.gz`. The checksum file names it, so
 # the latest release needs no version number here.
-line=$(grep -E " \*?colibri-[^ /]*-$TARGET\.tar\.gz\$" "$TMP/SHA256SUMS" | head -n 1 || true)
+line=$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+\*?colibri-[^ /]*-${TARGET}\.tar\.gz\$" "$TMP/SHA256SUMS" | head -n 1 || true)
 [ -n "$line" ] || die "this release has no archive for $TARGET"
-want=$(printf '%s' "$line" | cut -d ' ' -f 1)
-name=$(printf '%s' "$line" | sed 's/^[^ ]*  *\**//')
+want=$(printf '%s' "$line" | sed 's/[[:space:]].*//' | tr '[:upper:]' '[:lower:]')
+name=$(printf '%s' "$line" | sed 's/^[^[:space:]]*[[:space:]][[:space:]]*\**//')
 
 say "Downloading $name"
 fetch "$URL/$name" "$TMP/$name" || die "cannot fetch $URL/$name"
@@ -119,15 +130,19 @@ got=$(sha256_of "$TMP/$name")
 say "Checksum verified"
 
 mkdir "$TMP/unpacked"
-tar -xzf "$TMP/$name" -C "$TMP/unpacked"
+tar --no-same-owner -xzf "$TMP/$name" -C "$TMP/unpacked"
 bin=$(find "$TMP/unpacked" -type f -name colibri | head -n 1)
 [ -n "$bin" ] || die "the archive has no colibri in it"
 
 mkdir -p "$DIR"
 # Copy to a new name and rename, so that a running colibri is replaced, not overwritten.
-cp "$bin" "$DIR/colibri.new"
-chmod 755 "$DIR/colibri.new"
-mv -f "$DIR/colibri.new" "$DIR/colibri"
+STAGED=$(mktemp "$DIR/.colibri.new.XXXXXX")
+if ! cp "$bin" "$STAGED" || ! chmod 755 "$STAGED" || ! mv -f "$STAGED" "$DIR/colibri"; then
+  rm -f "$STAGED"
+  STAGED=
+  die "failed to install colibri to $DIR/colibri"
+fi
+STAGED=
 say "Installed $("$DIR/colibri" --version) to $DIR/colibri"
 
 case ":${PATH:-}:" in

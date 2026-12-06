@@ -15,7 +15,7 @@ colibri-pack = { path = "../colibri-pack" }
 libm = "0.2.16"
 # Pattern matching for `regex` (no unsafe, no C).
 regex = { version = "1.12", default-features = false, features = ["std", "unicode", "perf"] }
-toml = { version = "1.2.1", default-features = false, features = ["parse", "display", "serde", "preserve_order"] }
+toml = { workspace = true, features = ["parse", "display", "serde", "preserve_order"] }
 # The modules that reach the machine (`http`, `net`, `process`, `fs`, `os`) are not in the web
 # build (`target_family = "wasm"`), and neither are the crates only they use.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
@@ -32,24 +32,27 @@ socket2 = { version = "0.6", features = ["all"] }
 # kqueue, or the AFD driver interface on Windows) and is woken from other threads.
 polling = "3"
 # `memmem` for `net.Conn.read_until`: a linear search for a delimiter of several bytes.
-memchr = "2.8.3"
+memchr = { workspace = true }
 # Raw deflate for `gzip` and `zip`: pure Rust, no unsafe, no C.
-miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+miniz_oxide = { workspace = true }
 
 # The machine's time zone for `datetime.now_local` (`localtime_r`), on Unix only.
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 # `SO_EXCLUSIVEADDRUSE` (`setsockopt`) for the listeners of `net` on Windows, and the time zone
 # conversion behind the local time of `datetime` (`SystemTimeToTzSpecificLocalTime`).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", default-features = false, features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_Console", "Win32_System_Time"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_Console", "Win32_System_Time"] }
 
 # `GetProcessTimes`, for the idle-CPU test of `net` (`getrusage` is the call on Unix), and a
 # snapshot of the process's threads, for the idle-threads test (`/proc/self/task` is the way on
 # Linux).
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", default-features = false, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
 
 [dev-dependencies]
 colibri-syntax = { path = "../colibri-syntax" }
+
+[lints]
+workspace = true

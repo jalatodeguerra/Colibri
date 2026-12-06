@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 use crate::bindings::{self, Binding};
-use crate::cliargs::{ReplArgs, RunArgs, RunnerFlag, TestArgs};
+use crate::cliargs::{ReplArgs, RunArgs, RunnerFlag, TestArgs, TestExtraArgs};
 use crate::on_big_stack;
 
 #[derive(Parser)]
@@ -37,6 +37,11 @@ enum Command {
     Test {
         #[command(flatten)]
         args: TestArgs,
+        #[command(flatten)]
+        extra: TestExtraArgs,
+        /// Output test results and timings as JSON
+        #[arg(long, conflicts_with = "nocapture")]
+        json: bool,
         #[command(flatten)]
         runner: RunnerFlag,
     },
@@ -155,24 +160,41 @@ pub fn runner_main(table: &'static [Binding]) -> ExitCode {
                     build,
                     deps,
                 },
+            extra:
+                TestExtraArgs {
+                    fail_fast,
+                    list,
+                    exact,
+                },
+            json,
         } => {
             crate::set_build_cfg(build.cfg());
-            crate::testcmd::run(&crate::testcmd::Options {
-                path: file.unwrap_or_else(|| PathBuf::from(".")),
-                filter,
-                budget,
-                nocapture,
-                leaks,
-                deps,
-                profile: profile.map(|f| crate::profilecmd::Options::new(&f, profile_weight)),
-                profile_rc,
-            })
+            crate::set_native(build.native_mode());
+            crate::testcmd::run_with(
+                &crate::testcmd::Options {
+                    path: file.unwrap_or_else(|| PathBuf::from(".")),
+                    filter,
+                    budget,
+                    nocapture,
+                    leaks,
+                    deps,
+                    profile: profile.map(|f| crate::profilecmd::Options::new(&f, profile_weight)),
+                    profile_rc,
+                },
+                crate::testcmd::ExtraOptions {
+                    fail_fast,
+                    list,
+                    exact,
+                    json,
+                },
+            )
         }
         Command::Repl {
             args: ReplArgs { build },
             runner: _,
         } => {
             crate::set_build_cfg(build.cfg());
+            crate::set_native(build.native_mode());
             crate::repl::run()
         }
         Command::Debug => crate::debugcmd::run_local(),
@@ -206,4 +228,55 @@ fn write_interfaces(dir: &std::path::Path, table: &[Binding]) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cliargs::NativeArg;
+
+    #[test]
+    fn runner_cli_parses_test_extra_flags_json_and_native() {
+        let cli = Cli::try_parse_from([
+            "colibri-project-runner",
+            "test",
+            "--json",
+            "--list",
+            "--exact",
+            "-x",
+            "--native=off",
+        ])
+        .expect("runner test flags should parse");
+        match cli.command {
+            Command::Test {
+                args, extra, json, ..
+            } => {
+                assert!(json);
+                assert!(extra.list);
+                assert!(extra.exact);
+                assert!(extra.fail_fast);
+                assert_eq!(args.build.native, Some(NativeArg::Off));
+                assert_eq!(
+                    args.build.native_mode(),
+                    Some(colibri_runtime::NativeMode::Off)
+                );
+            }
+            _ => panic!("expected Command::Test"),
+        }
+
+        // `--json` conflicts with `--nocapture`, matching `colibri test`.
+        assert!(
+            Cli::try_parse_from(["colibri-project-runner", "test", "--json", "--nocapture"])
+                .is_err()
+        );
+
+        let repl = Cli::try_parse_from(["colibri-project-runner", "repl", "--native=off"])
+            .expect("runner repl --native=off should parse");
+        match repl.command {
+            Command::Repl { args, .. } => {
+                assert_eq!(args.build.native, Some(NativeArg::Off));
+            }
+            _ => panic!("expected Command::Repl"),
+        }
+    }
 }

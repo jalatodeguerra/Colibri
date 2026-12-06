@@ -45,7 +45,10 @@ pub fn run(file: &Path, args: Vec<String>) -> ExitCode {
     let mut ready = match vm.load_path(file) {
         Ok(()) => true,
         Err(e) => match watcher.failed(&mut vm, &e) {
-            Some(code) => return code,
+            Some(code) => {
+                vm.shutdown();
+                return exit_with(code);
+            }
             None => {
                 note("waiting for a change");
                 false
@@ -59,11 +62,13 @@ pub fn run(file: &Path, args: Vec<String>) -> ExitCode {
                 Ok(()) => "the program ended; waiting for a change",
                 Err(e) => {
                     if let Some(code) = watcher.failed(&mut vm, &e) {
-                        return code;
+                        vm.shutdown();
+                        return exit_with(code);
                     }
                     "waiting for a change"
                 }
             };
+            vm.teardown_run();
             note(ended);
         }
         // Whatever ended the program, an edit starts it again from fresh module state.
@@ -77,7 +82,8 @@ pub fn run(file: &Path, args: Vec<String>) -> ExitCode {
                 Ok(outcome) => ready = watcher.outcome(&vm, outcome),
                 Err(e) => {
                     if let Some(code) = watcher.failed(&mut vm, &e) {
-                        return code;
+                        vm.shutdown();
+                        return exit_with(code);
                     }
                 }
             }
@@ -141,11 +147,11 @@ impl Watcher {
     }
 
     /// Prints an error. `Some(code)` when the program asked to end the process (`os.exit`).
-    fn failed(&mut self, vm: &mut Vm, error: &Error) -> Option<ExitCode> {
+    fn failed(&mut self, vm: &mut Vm, error: &Error) -> Option<i32> {
         match error {
             Error::Panic { .. } => {
                 if let Some(code) = colibri_std::exit_code(vm) {
-                    return Some(ExitCode::from(code as u8));
+                    return Some(code);
                 }
                 eprint!("{}", error.render(self.color));
             }
@@ -160,6 +166,18 @@ impl Watcher {
         }
         None
     }
+}
+
+#[cfg(unix)]
+fn exit_with(code: i32) -> ExitCode {
+    ExitCode::from(code as u8)
+}
+
+#[cfg(windows)]
+fn exit_with(code: i32) -> ExitCode {
+    // The code as the system has it (a 32 bit number); `ExitCode` has 8 bits, so the process
+    // leaves with `exit` instead.
+    std::process::exit(code)
 }
 
 fn note(text: &str) {

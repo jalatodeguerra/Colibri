@@ -502,7 +502,7 @@ impl OrderedMap {
             }
             unreachable!("the index names a removed entry");
         }
-        self.insert_new(hash, found.unwrap_err(), key.clone(), value);
+        self.insert_new(hash, found.unwrap_err(), key.dup(), value);
         Ok(None)
     }
 

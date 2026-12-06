@@ -649,6 +649,13 @@ pub struct FieldPat {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct VariantPatArg {
+    pub name: Option<Ident>,
+    pub pat: Pat,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum PatKind {
     /// `_`
     Wild,
@@ -662,11 +669,12 @@ pub enum PatKind {
         hi: Option<PatLit>,
         inclusive: bool,
     },
-    /// `Shape.Circle`, `.Circle` (no arguments) or `Circle(r)`, `.Circle(r)`
-    /// (with `args`).
+    /// `Shape.Circle`, `.Circle` (no arguments) or `Circle(r)`, `.Circle(r)`,
+    /// `Move(dx: 0, ..)` (with `args` and optional trailing `..`).
     Variant {
         path: PatPath,
-        args: Option<Vec<Pat>>,
+        args: Option<Vec<VariantPatArg>>,
+        rest: bool,
     },
     Some(Box<Pat>),
     None,

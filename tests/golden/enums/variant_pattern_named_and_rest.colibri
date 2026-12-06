@@ -1,0 +1,70 @@
+enum Cmd {
+    Move(dx: int, dy: int)
+    Resize(w: int, h: int, keep: bool)
+    Tuple(int, int, int)
+}
+
+enum Wrapper {
+    One(item: Cmd, tag: str)
+    Empty
+}
+
+fn eval(cmd: Cmd) -> int {
+    return match cmd {
+        .Move(dx: 0, dy: y)           => y
+        .Move(dy: 10, dx: x)          => x
+        .Move(dx: 1, ..)              => 100
+        .Move(dx, ..)                 => dx
+        .Resize(w: 800, ..)           => 800
+        .Resize(keep: true, w: w, ..) => w
+        .Resize(..)                   => 0
+        .Tuple(0, ..)                 => -1
+        .Tuple(a, ..)                 => a
+    }
+}
+
+fn describe(w: Wrapper) -> str {
+    return match w {
+        .One(tag: t, item: .Move(dy: 5, ..))    => "{t}:dy5"
+        .One(item: .Resize(keep: true, ..), ..) => "keep"
+        .One(..)                                => "other"
+        .Empty                                  => "empty"
+    }
+}
+
+fn main() {
+    print(eval(.Move(dx: 0, dy: 7)))
+    print(eval(.Move(dx: 4, dy: 10)))
+    print(eval(.Move(dx: 1, dy: 99)))
+    print(eval(.Move(dx: 3, dy: 2)))
+    print(eval(.Resize(w: 800, h: 600, keep: false)))
+    print(eval(.Resize(w: 640, h: 480, keep: true)))
+    print(eval(.Resize(w: 320, h: 240, keep: false)))
+    print(eval(.Tuple(0, 2, 3)))
+    print(eval(.Tuple(9, 2, 3)))
+
+    print(describe(.One(item: .Move(dx: 2, dy: 5), tag: "m")))
+    print(describe(.One(item: .Resize(w: 10, h: 20, keep: true), tag: "r")))
+    print(describe(.One(item: .Tuple(1, 2, 3), tag: "t")))
+    print(describe(.Empty))
+
+    let c: Cmd = .Resize(w: 42, h: 10, keep: false)
+    if let .Resize(w: width, ..) = c {
+        print(width)
+    }
+}
+
+// expect: 7
+// expect: 4
+// expect: 100
+// expect: 3
+// expect: 800
+// expect: 640
+// expect: 0
+// expect: -1
+// expect: 9
+// expect: m:dy5
+// expect: keep
+// expect: other
+// expect: empty
+// expect: 42

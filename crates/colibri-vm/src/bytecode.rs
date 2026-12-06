@@ -1121,11 +1121,8 @@ pub enum Site {
     },
     /// An interface method call, with its inline cache.
     Iface(Box<IfaceSite>),
-    Operator {
-        iface: TypeId,
-        rhs: Option<TypeKey>,
-        argc: u16,
-    },
+    /// An operator call through a bound, with its inline cache.
+    Operator(Box<OperatorSite>),
     /// A literal pattern.
     Lit(Lit),
     /// A range pattern; a missing bound is open.
@@ -1168,15 +1165,89 @@ pub enum IcKey {
     Type(TypeKey),
 }
 
-/// An interface method call: the cache lives in the chunk's site, so it dies with the chunk,
-/// and its entry names the load of the program it was made for, so a chunk that a running frame
-/// keeps across a patch never uses an entry of the old tables.
+/// An interface method call: the 4-entry polymorphic inline cache lives in the chunk's site, so it
+/// dies with the chunk, and its entries name the load of the program they were made for, so a
+/// chunk that a running frame keeps across a patch never uses an entry of the old tables.
 #[derive(Debug, Clone)]
 pub struct IfaceSite {
     pub iface: TypeId,
     pub method: u32,
     pub argc: u16,
-    pub cache: Cell<Option<IcEntry>>,
+    pub cache: [Cell<Option<IcEntry>>; 4],
+    pub next: Cell<u8>,
+}
+
+impl IfaceSite {
+    pub fn new(iface: TypeId, method: u32, argc: u16) -> Self {
+        IfaceSite {
+            iface,
+            method,
+            argc,
+            cache: [const { Cell::new(None) }; 4],
+            next: Cell::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn lookup(&self, epoch: u32, key: IcKey) -> Option<Option<FnId>> {
+        for slot in &self.cache {
+            if let Some(entry) = slot.get()
+                && entry.epoch == epoch
+                && entry.key == key
+            {
+                return Some(entry.target);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn insert(&self, entry: IcEntry) {
+        for slot in &self.cache {
+            if let Some(existing) = slot.get()
+                && existing.key == entry.key
+            {
+                slot.set(Some(entry));
+                return;
+            }
+        }
+        for slot in &self.cache {
+            match slot.get() {
+                None => {
+                    slot.set(Some(entry));
+                    return;
+                }
+                Some(existing) if existing.epoch != entry.epoch => {
+                    slot.set(Some(entry));
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let idx = usize::from(self.next.get()) & 3;
+        self.cache[idx].set(Some(entry));
+        self.next.set(((idx + 1) & 3) as u8);
+    }
+}
+
+/// What an operator call site remembers: the function found for one pair of operand type heads,
+/// valid for one load of the program (`epoch`). `target == None` caches a built-in primitive
+/// operator (`int + int`, `-int`, `str + str`, etc.).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpIcEntry {
+    pub epoch: u32,
+    pub left: TypeKey,
+    pub right: Option<TypeKey>,
+    pub target: Option<FnId>,
+}
+
+/// An operator call through a bound, with a monomorphic inline cache.
+#[derive(Debug, Clone)]
+pub struct OperatorSite {
+    pub iface: TypeId,
+    pub rhs: Option<TypeKey>,
+    pub argc: u16,
+    pub cache: Cell<Option<OpIcEntry>>,
 }
 
 /// The offset operand of a jump, whichever width it has.
@@ -1662,6 +1733,14 @@ impl Chunk {
                     self.body.name, self.nregs
                 ));
             }
+            if let Op::DivIK { i, .. } | Op::RemIK { i, .. } = op
+                && (i == 0 || i == -1)
+            {
+                return Err(format!(
+                    "`{}` divides by {i} in an immediate division at instruction {pc}",
+                    self.body.name
+                ));
+            }
         }
         Ok(())
     }
@@ -2017,7 +2096,7 @@ impl Chunk {
             Some(Site::Coerce(c)) => format!("{c:?}"),
             Some(Site::Closure { f, captures }) => format!("fn#{} {captures:?}", f.0),
             Some(Site::Iface(i)) => format!("iface#{}.{}", i.iface.0, i.method),
-            Some(Site::Operator { iface, .. }) => format!("operator iface#{}", iface.0),
+            Some(Site::Operator(op)) => format!("operator iface#{}", op.iface.0),
             Some(Site::Struct(ty, regs)) => format!("struct#{} {}", ty.0, regs_text(regs)),
             Some(Site::Object(ty, regs)) => format!("class#{} {}", ty.0, regs_text(regs)),
             Some(Site::Variant(ty, v, regs)) => {
@@ -2051,4 +2130,77 @@ impl Chunk {
 fn regs_text(regs: &[Reg]) -> String {
     let list: Vec<String> = regs.iter().map(|r| format!("r{r}")).collect();
     format!("[{}]", list.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use colibri_check::hir::Block;
+    use colibri_syntax::FileId;
+
+    fn test_chunk(ops: Vec<Op>) -> Chunk {
+        let span = Span::new(FileId(0), 0, 0);
+        let body = Rc::new(Body {
+            name: "test".to_string(),
+            span,
+            param_count: 0,
+            locals: Vec::new(),
+            block: Block {
+                locals: Vec::new(),
+                stmts: Vec::new(),
+                tail: None,
+                ty: Ty::Unit,
+                span,
+            },
+            ret: Ty::Unit,
+            mutates_self: false,
+            captures: Vec::new(),
+        });
+        let n = ops.len();
+        Chunk {
+            fn_id: None,
+            body,
+            code: ops.into_iter().map(Cell::new).collect(),
+            spans: vec![span; n].into_boxed_slice(),
+            consts: Box::new([]),
+            sites: Box::new([]),
+            unwind: Box::new([]),
+            nregs: 2,
+            nparams: 0,
+            hidden: false,
+            debug: None,
+            leaf: None,
+            verified_len: 0,
+            #[cfg(feature = "native")]
+            native: Box::default(),
+        }
+    }
+
+    #[test]
+    fn verify_registers_rejects_div_and_rem_by_zero_or_minus_one() {
+        for bad in [
+            Op::DivIK { d: 0, a: 1, i: 0 },
+            Op::DivIK { d: 0, a: 1, i: -1 },
+            Op::RemIK { d: 0, a: 1, i: 0 },
+            Op::RemIK { d: 0, a: 1, i: -1 },
+        ] {
+            let chunk = test_chunk(vec![bad, Op::ReturnUnit]);
+            assert!(
+                chunk.verify_registers().is_err(),
+                "{bad:?} should fail verification"
+            );
+        }
+        for good in [
+            Op::DivIK { d: 0, a: 1, i: 2 },
+            Op::DivIK { d: 0, a: 1, i: -2 },
+            Op::RemIK { d: 0, a: 1, i: 3 },
+            Op::RemIK { d: 0, a: 1, i: -3 },
+        ] {
+            let chunk = test_chunk(vec![good, Op::ReturnUnit]);
+            assert!(
+                chunk.verify_registers().is_ok(),
+                "{good:?} should pass verification"
+            );
+        }
+    }
 }

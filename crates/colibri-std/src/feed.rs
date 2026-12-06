@@ -76,6 +76,11 @@ pub(crate) struct Inner {
     detached: bool,
     /// How many unread bytes make the producer wait; `None` for no limit.
     cap: Option<usize>,
+    /// Remaining VM memory headroom when a memory limit is active; bounds background buffering
+    /// even while a reader is starved.
+    mem_cap: Option<usize>,
+    /// Set by `uncap()` (e.g. `Child.join` / `Child.kill`), when no coroutine can read.
+    uncapped: bool,
     /// A handle of the script reads this stream: what is unread is the handle's, and
     /// `take_all` leaves it there.
     owned: bool,
@@ -126,7 +131,12 @@ pub(crate) struct Feed {
 }
 
 impl Feed {
+    #[cfg(test)]
     pub(crate) fn new(cap: Option<usize>) -> Arc<Feed> {
+        Self::new_with_mem_cap(cap, None)
+    }
+
+    pub(crate) fn new_with_mem_cap(cap: Option<usize>, mem_cap: Option<usize>) -> Arc<Feed> {
         Arc::new(Feed {
             inner: Mutex::new(Inner {
                 data: Vec::new(),
@@ -136,6 +146,8 @@ impl Feed {
                 closed: false,
                 detached: false,
                 cap,
+                mem_cap,
+                uncapped: false,
                 owned: false,
                 starved: false,
                 version: 0,
@@ -211,15 +223,23 @@ impl Feed {
         drop(gone);
     }
 
-    /// Adds what arrived. With a `cap`, waits first while that much is unread (and nobody has
-    /// detached). Called by the producing thread.
+    /// Adds what arrived. With a `cap` (or `mem_cap`), waits first while that much is unread
+    /// (and nobody has detached). Called by the producing thread.
     pub(crate) fn push(&self, bytes: &[u8]) {
         let mut g = self.lock();
-        while !g.detached && !g.starved && g.cap.is_some_and(|cap| g.available().len() >= cap) {
+        loop {
+            if g.detached {
+                return;
+            }
+            if g.uncapped && g.mem_cap.is_some_and(|mc| g.available().len() >= mc) {
+                return;
+            }
+            let over_cap = !g.starved && g.cap.is_some_and(|cap| g.available().len() >= cap);
+            let over_mem = !g.uncapped && g.mem_cap.is_some_and(|mc| g.available().len() >= mc);
+            if !over_cap && !over_mem {
+                break;
+            }
             g = self.changed.wait(g).unwrap_or_else(PoisonError::into_inner);
-        }
-        if g.detached {
-            return;
         }
         g.data.extend_from_slice(bytes);
         self.wake(g);
@@ -267,6 +287,10 @@ impl Feed {
         self.lock().ended
     }
 
+    pub(crate) fn is_owned(&self) -> bool {
+        self.lock().owned
+    }
+
     /// A handle of the script reads the stream from now on: `take_all` leaves what is unread
     /// to it, and the producer waits while `cap` bytes are unread.
     pub(crate) fn own(&self, cap: Option<usize>) {
@@ -280,6 +304,7 @@ impl Feed {
     pub(crate) fn uncap(&self) {
         let mut g = self.lock();
         g.cap = None;
+        g.uncapped = true;
         drop(g);
         self.changed.notify_all();
     }
@@ -463,14 +488,25 @@ pub(crate) fn read_with<T>(
     // This call raised `starved`, and must lower it when it gives up.
     let mut starving = false;
     loop {
-        let seen = {
+        let headroom = cx.memory_headroom();
+        let seen_or_exceeded = {
             let mut g = feed.lock();
             if g.closed {
                 return Err(err(Fail::Closed));
             }
+            g.mem_cap = headroom;
             match step(&mut g) {
                 Ok(Step::Wait) => {
-                    if let Some((timeout, deadline)) = limit
+                    if let Some(mc) = headroom
+                        && g.available().len() >= mc
+                    {
+                        let need = g.available().len().saturating_add(1);
+                        if starving {
+                            g.starved = false;
+                        }
+                        feed.wake(g);
+                        Err(need)
+                    } else if let Some((timeout, deadline)) = limit
                         && Instant::now() >= deadline
                     {
                         // Nothing was taken. Others may be starved by what this one asked.
@@ -479,19 +515,18 @@ pub(crate) fn read_with<T>(
                         }
                         feed.wake(g);
                         return Err(err(Fail::TimedOut(timeout)));
-                    }
-                    // The buffer is as full as the cap lets it be and this is not enough: the
-                    // producer must go on, or both sides wait for each other.
-                    if !g.starved && g.cap.is_some_and(|cap| g.available().len() >= cap) {
+                    } else if !g.starved && g.cap.is_some_and(|cap| g.available().len() >= cap) {
+                        // The buffer is as full as the cap lets it be and this is not enough: the
+                        // producer must go on, or both sides wait for each other.
                         g.starved = true;
                         starving = true;
                         g.version += 1;
                         let seen = g.version;
                         drop(g);
                         feed.changed.notify_all();
-                        seen
+                        Ok(seen)
                     } else {
-                        g.version
+                        Ok(g.version)
                     }
                 }
                 looked => {
@@ -506,6 +541,13 @@ pub(crate) fn read_with<T>(
                         Err(fail) => Err(err(fail)),
                     };
                 }
+            }
+        };
+        let seen = match seen_or_exceeded {
+            Ok(seen) => seen,
+            Err(need) => {
+                cx.reserve_memory(need);
+                continue;
             }
         };
         let mut timer = None;
@@ -635,6 +677,7 @@ pub(crate) fn read_exact(
     n: usize,
     err: Mapper<'_>,
 ) -> Result<Vec<u8>, TypedError> {
+    cx.reserve_memory(n);
     read_with(cx, feed, err, |g| {
         let have = g.available().len();
         if have >= n {

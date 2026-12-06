@@ -159,6 +159,13 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Remaining bytes available under the `Vm`'s memory limit, or `None` when no limit is set.
+    /// Useful for bounding allocations or reads performed on a background thread before calling
+    /// [`Ctx::reserve_memory`].
+    pub fn memory_headroom(&self) -> Option<usize> {
+        self.eng.core().mem_headroom()
+    }
+
     /// Runs `work` on a background thread and returns its result, **without blocking the
     /// other coroutines**: inside a coroutine, the coroutine is suspended until the thread has
     /// finished and the scheduler resumes it on a later tick (the event loop sleeps until a
@@ -453,6 +460,25 @@ impl<'a> Ctx<'a> {
         Value(colibri_core::value::Value::variant(ty, variant, Vec::new()))
     }
 
+    /// [`Ctx::new_variant_of`] with payload values in declaration order.
+    pub fn new_variant_payload_of(
+        &self,
+        rust: std::any::TypeId,
+        name: &str,
+        variant: u32,
+        payload: Vec<Value>,
+    ) -> Value {
+        let ty = match self.eng.core().host_class(rust) {
+            Some(id) => id,
+            None => self.host_type(name),
+        };
+        Value(colibri_core::value::Value::variant(
+            ty,
+            variant,
+            colibri_core::value::exact(payload.into_iter().map(|v| v.0)),
+        ))
+    }
+
     /// A struct value of the type `name` that the host module `module` (`std.http`, `jobs`;
     /// `host` is the default one) declares.
     ///
@@ -478,6 +504,19 @@ impl<'a> Ctx<'a> {
     pub fn new_variant(&self, name: &str, variant: u32) -> Value {
         let ty = self.host_type(name);
         Value(colibri_core::value::Value::variant(ty, variant, Vec::new()))
+    }
+
+    /// A value of the enum `name`: its `variant`th variant with payload values in declaration order.
+    ///
+    /// # Panics
+    /// As [`Ctx::new_struct`].
+    pub fn new_variant_payload(&self, name: &str, variant: u32, payload: Vec<Value>) -> Value {
+        let ty = self.host_type(name);
+        Value(colibri_core::value::Value::variant(
+            ty,
+            variant,
+            colibri_core::value::exact(payload.into_iter().map(|v| v.0)),
+        ))
     }
 
     /// Lets go of a value the host owns, so a `Drop` hook it was the last owner of can run.

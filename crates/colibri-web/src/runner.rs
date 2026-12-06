@@ -24,6 +24,10 @@ pub const NATIVE_STACK_BUDGET: usize = STACK_SIZE - 2 * 1024 * 1024;
 /// Exit code of a program that panicked (what `colibri run` gives).
 pub const EXIT_PANIC: i32 = 101;
 
+/// Instruction budget per host entry (`start_entry` / `tick`), so an infinite loop cannot
+/// freeze the page forever.
+pub const INSTRUCTION_BUDGET: u64 = 10_000_000;
+
 /// Where a run stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -59,7 +63,7 @@ impl Write for OutWriter {
 
 /// A program that is running.
 pub struct Runner {
-    vm: Vm,
+    vm: Option<Vm>,
     sink: Rc<std::cell::RefCell<Box<dyn Sink>>>,
     state: State,
     code: i32,
@@ -71,37 +75,49 @@ impl Runner {
     /// [`State::Failed`] (the reason is already on the error stream); this never fails otherwise.
     pub fn start(bytes: &[u8], sink: Box<dyn Sink>) -> Runner {
         let sink = Rc::new(std::cell::RefCell::new(sink));
+        let pack = match Pack::from_bytes(bytes) {
+            Ok(pack) => pack,
+            Err(message) => {
+                sink.borrow_mut()
+                    .stderr(format!("error: {message}\n").as_bytes());
+                return Runner {
+                    vm: None,
+                    sink,
+                    state: State::Failed,
+                    code: 1,
+                };
+            }
+        };
         let mut runner = Runner {
-            // Replaced once the pack is read; nothing runs in this one.
-            vm: Vm::builder().stdout(Box::new(std::io::sink())).build(),
+            vm: Some(Runner::build_vm(&pack, bytes, &sink)),
             sink: Rc::clone(&sink),
             state: State::Running,
             code: 0,
         };
-        let pack = match Pack::from_bytes(bytes) {
-            Ok(pack) => pack,
-            Err(message) => {
-                runner.fail_text(&format!("error: {message}\n"), 1);
-                return runner;
-            }
-        };
-        runner.vm = Runner::build_vm(&pack, bytes, &sink);
         let (fs, start) = pack.file_system();
         let report = Rc::clone(&sink);
-        runner.vm.on_warnings(move |warnings| {
-            report
-                .borrow_mut()
-                .stderr(warnings.render(false).as_bytes());
-        });
-        let loaded = match &start {
-            Start::File(path) => runner
-                .vm
-                .load_from_deferred(&fs, Entry::File(std::path::Path::new(path))),
-            Start::Package(dir) => runner
-                .vm
-                .load_from_deferred(&fs, Entry::Package(std::path::Path::new(dir))),
+        if let Some(vm) = runner.vm.as_mut() {
+            vm.on_warnings(move |warnings| {
+                report
+                    .borrow_mut()
+                    .stderr(warnings.render(false).as_bytes());
+            });
+        }
+        let loaded = {
+            let Some(vm) = runner.vm.as_mut() else {
+                return runner;
+            };
+            match &start {
+                Start::File(path) => {
+                    vm.load_from_deferred(&fs, Entry::File(std::path::Path::new(path)))
+                }
+                Start::Package(dir) => {
+                    vm.load_from_deferred(&fs, Entry::Package(std::path::Path::new(dir)))
+                }
+            }
+            .and_then(|()| vm.start_entry())
         };
-        match loaded.and_then(|()| runner.vm.start_entry()) {
+        match loaded {
             Ok(()) => runner.settle(),
             Err(error) => runner.fail(&error),
         }
@@ -116,6 +132,7 @@ impl Runner {
             .stdout(Box::new(OutWriter(Rc::clone(sink))))
             .build_cfg(pack.cfg.clone())
             .native_stack_budget(NATIVE_STACK_BUDGET)
+            .instruction_budget(INSTRUCTION_BUDGET)
             .allow(Cap::Os)
             .build();
         // The assets stay in a copy of the pack's bytes, as natively they stay in the file.
@@ -136,8 +153,11 @@ impl Runner {
         if self.state != State::Running {
             return self.state;
         }
+        let Some(vm) = self.vm.as_mut() else {
+            return self.state;
+        };
         // A negative or NaN `dt` (a host clock that stepped back) moves no time: `Vm::tick` ignores it.
-        match self.vm.tick(dt) {
+        match vm.tick(dt) {
             Ok(()) => self.settle(),
             Err(error) => self.fail(&error),
         }
@@ -150,7 +170,10 @@ impl Runner {
         if self.state != State::Running {
             return -1.0;
         }
-        self.vm.next_wake(0.0).map_or(-1.0, |seconds| {
+        let Some(vm) = self.vm.as_mut() else {
+            return -1.0;
+        };
+        vm.next_wake(0.0).map_or(-1.0, |seconds| {
             // Never a negative number or a NaN: `-1` means "nothing".
             if seconds.is_nan() || seconds < 0.0 {
                 0.0
@@ -169,20 +192,39 @@ impl Runner {
         self.code
     }
 
+    /// Stops a running program early, cancelling its coroutines and shutting down its VM.
+    pub fn stop(&mut self) {
+        if self.state == State::Running {
+            self.state = State::Failed;
+            self.code = 1;
+            self.finish();
+        }
+    }
+
     /// After a start or a tick: moves the entry on, notes a failure, decides whether the program
     /// is over.
     fn settle(&mut self) {
-        let entry_over = match self.vm.entry_step() {
+        let entry_over = {
+            let Some(vm) = self.vm.as_mut() else {
+                return;
+            };
+            vm.entry_step()
+        };
+        let entry_over = match entry_over {
             Ok(over) => over,
             Err(error) => return self.fail(&error),
         };
-        if let Err(error) = self.vm.take_coroutine_failure() {
+        let failure = self.vm.as_mut().map(|vm| vm.take_coroutine_failure());
+        if let Some(Err(error)) = failure {
             return self.fail(&error);
         }
         // Over: `main` has returned and nothing is left that a timer could wake (a coroutine that
         // waits for a signal nobody can emit is cancelled at the end, as in `colibri run`).
-        let nothing_due = self.vm.next_wake(0.0).is_none();
-        if entry_over && (self.vm.coroutine_count() == 0 || nothing_due) {
+        let (nothing_due, coroutine_count) = match self.vm.as_mut() {
+            Some(vm) => (vm.next_wake(0.0).is_none(), vm.coroutine_count()),
+            None => return,
+        };
+        if entry_over && (coroutine_count == 0 || nothing_due) {
             self.state = State::Done;
             self.finish();
         } else if nothing_due {
@@ -214,7 +256,15 @@ impl Runner {
     /// The end of the program: the coroutines are cancelled and the module-level values die, so
     /// that their `Drop` hooks print what they print.
     fn finish(&mut self) {
-        self.vm.shutdown();
+        if let Some(mut vm) = self.vm.take() {
+            vm.shutdown();
+        }
+    }
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
@@ -283,5 +333,75 @@ mod tests {
         let left = runner.next_deadline();
         assert!((left - 500.0).abs() < 1e-6, "{left}");
         assert_eq!(runner.tick(0.5), State::Done);
+    }
+
+    fn source_pack(source: &str) -> Vec<u8> {
+        colibri_pack::Pack {
+            name: "t".to_string(),
+            start: Start::File("main.colibri".to_string()),
+            cfg: colibri_runtime::BuildCfg::default(),
+            files: vec![colibri_pack::PackFile {
+                kind: colibri_pack::Kind::Source,
+                path: "main.colibri".to_string(),
+                name: "main.colibri".to_string(),
+                data: source.as_bytes().to_vec(),
+            }],
+            assets: Vec::new(),
+            assets_at: 0,
+        }
+        .append_held(0)
+        .unwrap()
+    }
+
+    struct Capture(Rc<RefCell<String>>, Rc<RefCell<String>>);
+
+    impl Sink for Capture {
+        fn stdout(&mut self, text: &[u8]) {
+            self.0.borrow_mut().push_str(&String::from_utf8_lossy(text));
+        }
+        fn stderr(&mut self, text: &[u8]) {
+            self.1.borrow_mut().push_str(&String::from_utf8_lossy(text));
+        }
+    }
+
+    #[test]
+    fn an_infinite_loop_stops_when_the_instruction_budget_runs_out() {
+        let bytes = source_pack("fn main() {\n    while true {}\n}\n");
+        let err = Rc::new(RefCell::new(String::new()));
+        let runner = Runner::start(&bytes, Box::new(Lines(Rc::clone(&err))));
+        assert_eq!(runner.state(), State::Failed);
+        assert_eq!(runner.exit_code(), 1);
+        assert!(
+            err.borrow().contains("instruction budget"),
+            "{}",
+            err.borrow()
+        );
+    }
+
+    #[test]
+    fn a_finite_loop_finishes_within_the_instruction_budget() {
+        let bytes = source_pack(
+            "fn main() {\n    let mut sum = 0\n    for i in 0..10000 {\n        sum += i\n    }\n    print(sum)\n}\n",
+        );
+        let out = Rc::new(RefCell::new(String::new()));
+        let err = Rc::new(RefCell::new(String::new()));
+        let runner = Runner::start(&bytes, Box::new(Capture(Rc::clone(&out), Rc::clone(&err))));
+        assert_eq!(runner.state(), State::Done, "{}", err.borrow());
+        assert_eq!(runner.exit_code(), 0);
+        assert_eq!(&*out.borrow(), "49995000\n");
+    }
+
+    #[test]
+    fn stop_shuts_down_a_running_program_and_runs_defers() {
+        let bytes = source_pack("fn main() {\n    defer print(\"bye\")\n    wait(10.0)\n}\n");
+        let out = Rc::new(RefCell::new(String::new()));
+        let err = Rc::new(RefCell::new(String::new()));
+        let mut runner = Runner::start(&bytes, Box::new(Capture(Rc::clone(&out), Rc::clone(&err))));
+        assert_eq!(runner.state(), State::Running);
+        runner.stop();
+        assert_eq!(runner.state(), State::Failed);
+        assert_eq!(runner.exit_code(), 1);
+        assert_eq!(runner.next_deadline(), -1.0);
+        assert_eq!(&*out.borrow(), "bye\n");
     }
 }

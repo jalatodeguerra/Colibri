@@ -244,6 +244,7 @@ dependencies = [
  "colibri-syntax",
  "libc",
  "mimalloc",
+ "miniz_oxide",
  "rustyline",
  "serde_json",
  "toml",

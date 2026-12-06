@@ -1,0 +1,34 @@
+// allow: unused
+enum Cmd {
+    Move(dx: int, dy: int)
+    Tuple(int, int)
+}
+
+fn main() {
+    let c = Cmd.Move(dx: 1, dy: 2)
+    let _a = match c {
+        .Move(dz: 0, ..) => 1 // error: `Cmd.Move` has no field `dz`
+        _ => 0
+    }
+    let _b = match c {
+        .Move(dx: 0, dx: 1) => 1 // error: the field `dx` appears twice in this pattern
+        _ => 0
+    }
+    let _c = match c {
+        .Move(dx: 0) => 1 // error: this pattern does not mention `dy`
+        _ => 0
+    }
+    let _d = match c {
+        .Move(0, dy: 1) => 1 // error: cannot mix positional and named fields in a variant pattern
+        _ => 0
+    }
+    let _e = match c {
+        .Tuple(x: 0, ..) => 1 // error: `Cmd.Tuple` does not have named fields
+        _ => 0
+    }
+    let _f = match c {
+        .Tuple(1, 2, 3, ..) => 1 // error: `Cmd.Tuple` carries 2 values, but the pattern has 3
+        _ => 0
+    }
+}
+

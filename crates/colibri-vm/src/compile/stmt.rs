@@ -26,6 +26,19 @@ enum Each {
     Iter,
 }
 
+/// Whether `s` unconditionally exits the enclosing block so no later statement or tail in the
+/// same block can execute.
+fn stmt_diverges(s: &Stmt) -> bool {
+    match &s.kind {
+        StmtKind::Return(_) | StmtKind::Break(_) | StmtKind::Continue(_) => true,
+        StmtKind::Expr(e) => e.ty == Ty::Never,
+        StmtKind::Let { init, .. }
+        | StmtKind::LetPat { init, .. }
+        | StmtKind::Assign { rhs: init, .. } => init.ty == Ty::Never,
+        StmtKind::InitGlobal { .. } | StmtKind::Defer(_) => false,
+    }
+}
+
 impl FnCompiler<'_> {
     /// The whole body.
     pub(super) fn function(&mut self) {
@@ -89,30 +102,40 @@ impl FnCompiler<'_> {
         let depth = self.cleanup_depth();
         let mut scope = self.begin_scope();
         self.push_fold();
+        let mut diverged = false;
         for s in &b.stmts {
+            if diverged {
+                // Keep debug scope live-from positions past the end of the block so skipped
+                // `let` bindings never appear as live at earlier statements.
+                self.note_declared(&mut scope, s);
+                continue;
+            }
             self.stmt(s);
             self.note_declared(&mut scope, s);
+            diverged = stmt_diverges(s);
         }
-        match &b.tail {
-            Some(tail) => {
-                self.mark_tail(tail.span);
-                let m = self.mark();
-                match dst {
-                    Some(d) => self.expr(tail, d),
-                    None => self.expr_discard(tail),
+        if !diverged {
+            match &b.tail {
+                Some(tail) => {
+                    self.mark_tail(tail.span);
+                    let m = self.mark();
+                    match dst {
+                        Some(d) => self.expr(tail, d),
+                        None => self.expr_discard(tail),
+                    }
+                    self.end_group(m, tail.span);
                 }
-                self.end_group(m, tail.span);
-            }
-            None => {
-                // A block that cannot end normally (it returns or breaks) has no value.
-                if let Some(d) = dst
-                    && b.ty != Ty::Never
-                {
-                    self.emit(Op::LoadUnit { d }, b.span);
+                None => {
+                    // A block that cannot end normally (it returns or breaks) has no value.
+                    if let Some(d) = dst
+                        && b.ty != Ty::Never
+                    {
+                        self.emit(Op::LoadUnit { d }, b.span);
+                    }
                 }
             }
         }
-        if b.ty == Ty::Never {
+        if b.ty == Ty::Never || diverged {
             // The block cannot end normally: its exits (`return`, `break`) already dropped.
             self.truncate_stack(depth);
         } else {
@@ -757,5 +780,163 @@ impl FnCompiler<'_> {
         }
         self.free(t, span);
         self.back_edge(head, span);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::debug::{DebugView, Debugger, Locator, Resume, Stop};
+    use crate::fiber::VmFiber;
+    use crate::machine::Machine;
+    use crate::source::check_source;
+    use crate::{Options, compile_source, run_source_with};
+
+    fn dis(src: &str, name: &str) -> String {
+        compile_source(src)
+            .expect("compiles")
+            .into_iter()
+            .find(|(n, _)| n == name)
+            .expect("function exists")
+            .1
+    }
+
+    #[test]
+    fn prunes_dead_statements_after_return_break_continue_and_never_preserving_defer() {
+        let src = "fn after_ret() -> int {
+    defer { print(\"deferred\") }
+    return 7
+    let dead = 99
+    print(dead)
+    defer { print(\"dead_defer\") }
+    return dead
+}
+fn after_loop_exit(xs: List[int]) -> int {
+    let mut sum = 0
+    for x in xs {
+        if x < 0 {
+            break
+            print(999)
+        }
+        if x == 0 {
+            continue
+            print(888)
+        }
+        sum += x
+    }
+    return sum
+}
+fn after_never() -> int {
+    panic(\"boom\")
+    let after = 123
+    print(after)
+    return after
+}
+fn main() {
+    print(after_ret())
+    print(after_loop_exit([1, 0, 2, -1, 5]))
+}
+";
+        let d_ret = dis(src, "after_ret");
+        assert!(!d_ret.contains("99"), "{d_ret}");
+        assert!(!d_ret.contains("dead_defer"), "{d_ret}");
+        // Only the live Return (for `7`) and the function's trailing ReturnUnit remain.
+        assert_eq!(d_ret.matches("Return ").count(), 1, "{d_ret}");
+
+        let d_loop = dis(src, "after_loop_exit");
+        assert!(!d_loop.contains("999"), "{d_loop}");
+        assert!(!d_loop.contains("888"), "{d_loop}");
+
+        let d_never = dis(src, "after_never");
+        assert!(!d_never.contains("123"), "{d_never}");
+        assert!(!d_never.contains("Print"), "{d_never}");
+
+        let out = run_source_with(src, &Options::default());
+        assert_eq!(out.panic, None);
+        assert_eq!(out.stdout, "deferred\n7\n3\n");
+
+        let boom = run_source_with(&format!("{src}\n"), &Options::default());
+        assert_eq!(boom.panic, None);
+        let boom_only = run_source_with(
+            "fn after_never() -> int {\n    panic(\"boom\")\n    let after = 123\n    print(after)\n    return after\n}\nfn main() { print(after_never()) }\n",
+            &Options::default(),
+        );
+        assert_eq!(boom_only.panic.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn pruned_dead_code_keeps_debug_scopes_and_stmts_valid() {
+        struct NoopDbg;
+        impl Debugger for NoopDbg {
+            fn stopped(&mut self, _: &mut DebugView<'_>, _: &Stop) -> Resume {
+                Resume::Continue
+            }
+        }
+        struct Lines(colibri_syntax::SourceMap);
+        impl Locator for Lines {
+            fn line(&self, span: colibri_syntax::Span) -> Option<u32> {
+                if colibri_check::is_prelude_span(span) || span.file.0 >= self.0.next_file_id().0 {
+                    None
+                } else {
+                    Some(self.0.line_col(span.file, span.start).0)
+                }
+            }
+            fn file(&self, span: colibri_syntax::Span) -> Option<String> {
+                (span.file.0 < self.0.next_file_id().0).then(|| self.0.name(span.file).to_string())
+            }
+        }
+
+        let src = "fn f() -> int {
+    let live = 1
+    return live
+    let dead = 99
+    print(dead)
+    return dead
+}
+";
+        let (program, sources) = check_source(src).expect("checks");
+        let buf: Rc<RefCell<Vec<u8>>> = Rc::default();
+        struct Out(Rc<RefCell<Vec<u8>>>);
+        impl std::io::Write for Out {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut m = Machine::new(Box::new(Out(buf)), 100);
+        m.set_debugger(Box::new(NoopDbg), Rc::new(Lines(sources)));
+        m.load(&program);
+        let f = program.fn_by_name("f").expect("f");
+        let chunk = m.chunk_of(f).expect("exists").expect("compiles in debug");
+        assert!(chunk.verified_len > 0);
+        // Only the 2 reachable statements (`let live = 1` and `return live`) are listed.
+        assert_eq!(chunk.stmts().len(), 2, "{:?}", chunk.stmts());
+        // The skipped `dead` local has `live_from >= scope.end`, so it is never shown as live.
+        let scope = chunk.scopes().first().expect("scope");
+        let dead_id = program.fns[f.0 as usize]
+            .body
+            .locals
+            .iter()
+            .position(|l| l.name == "dead")
+            .expect("dead local") as u32;
+        let dead_live_from = scope
+            .locals
+            .iter()
+            .find(|(id, _)| id.0 == dead_id)
+            .expect("in scope")
+            .1;
+        assert!(
+            dead_live_from >= scope.end,
+            "dead local live_from={dead_live_from}, scope={:?}",
+            (scope.start, scope.end)
+        );
+        let mut fiber = VmFiber::new();
+        let res = m.call(&mut fiber, f, vec![]).expect("runs");
+        assert!(matches!(res, colibri_core::value::Value::Int(1)));
     }
 }

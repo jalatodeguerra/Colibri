@@ -2,7 +2,7 @@
 
 # `toml`
 
-`toml.parse` into a `json.Value`, and typed `toml.decode[T]`.
+`toml.parse` into a `json.Value`, typed `toml.decode[T]`, and `toml.encode` / `toml.pretty`.
 
 ```colibri
 import toml
@@ -26,7 +26,7 @@ Why a toml call failed.
 
 - `Syntax`: The text is not TOML.
 - `Mismatch`: The TOML is fine but is not a value of the type asked for.
-- `Unsupported`: The type cannot be read from TOML: a class, a function.
+- `Unsupported`: The type or value cannot be read from or written to TOML: a class, a function, `null`, a non-finite float, or a non-map root.
 
 ## Functions
 

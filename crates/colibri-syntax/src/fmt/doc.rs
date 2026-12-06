@@ -41,8 +41,8 @@ pub(crate) enum Doc {
     Shared(Rc<Doc>, bool),
     /// A document that the enclosing groups measure as if it were flat, whatever mode they
     /// are in (a function's return type: the parameters break before it does). Printed like a
-    /// group: flat if it fits, broken otherwise.
-    Unit(Box<Doc>),
+    /// group: flat if it fits, broken otherwise. `.1` is whether it is forced.
+    Unit(Box<Doc>, bool),
     /// The separator of a filled list: a space if the next item (`.0` columns wide, with the
     /// comma that follows it) still fits on the line, a line break otherwise. Flat: a space.
     FillSep(usize),
@@ -78,7 +78,8 @@ pub(crate) fn broken_group(doc: Doc) -> Doc {
 
 /// A document the enclosing groups measure flat (see [`Doc::Unit`]).
 pub(crate) fn unit(doc: Doc) -> Doc {
-    Doc::Unit(Box::new(doc))
+    let forced = doc.forced();
+    Doc::Unit(Box::new(doc), forced)
 }
 
 pub(crate) fn if_break(broken: Doc, flat: Doc) -> Doc {
@@ -107,7 +108,7 @@ impl Doc {
             Doc::Indent(d) => d.forced(),
             Doc::Group(_, broken) => *broken,
             Doc::Shared(_, forced) => *forced,
-            Doc::Unit(d) => d.forced(),
+            Doc::Unit(_, forced) => *forced,
             Doc::Either(first, fallback) => first.forced() && fallback.forced(),
             Doc::Nil
             | Doc::Text(_)
@@ -174,7 +175,7 @@ fn fits(first: Cmd<'_>, rest: &[Cmd<'_>], mut remaining: isize) -> bool {
             }
             Doc::Concat(parts) => stack.extend(parts.iter().rev().map(|d| (mode, d))),
             Doc::Shared(d, _) => stack.push((mode, d)),
-            Doc::Unit(d) => stack.push((Mode::Flat, d)),
+            Doc::Unit(d, _) => stack.push((Mode::Flat, d)),
             Doc::Indent(d) => stack.push((mode, d)),
             Doc::FillSep(_) => {
                 if mode == Mode::Break {
@@ -249,14 +250,14 @@ pub(crate) fn render(doc: &Doc, width: usize) -> String {
                 mode,
                 doc: d,
             }),
-            Doc::Unit(d) => {
+            Doc::Unit(d, forced) => {
                 let flat = Cmd {
                     indent,
                     mode: Mode::Flat,
                     doc: d,
                 };
                 if mode == Mode::Flat
-                    || (!d.forced() && fits(flat, &cmds, width as isize - column as isize))
+                    || (!*forced && fits(flat, &cmds, width as isize - column as isize))
                 {
                     cmds.push(flat);
                 } else {

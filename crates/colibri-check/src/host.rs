@@ -46,9 +46,32 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Whether a line of an interface body is a `///` doc comment (`////` is an ordinary comment).
+fn is_doc_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("///") && !trimmed.starts_with("////")
+}
+
+/// Strips `///` doc comment lines from an interface body so adding or editing docs never changes
+/// the ABI hash.
+fn strip_doc_lines(body: &str) -> std::borrow::Cow<'_, str> {
+    if !body.lines().any(is_doc_line) {
+        return std::borrow::Cow::Borrowed(body);
+    }
+    let mut out = String::with_capacity(body.len());
+    for line in body.split_inclusive('\n') {
+        if !is_doc_line(line) {
+            out.push_str(line);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// The hash of a canonical interface body, as written in the header: sixteen hex digits.
+/// `///` doc comment lines are excluded so adding or editing docs does not change the ABI hash.
 pub fn body_hash(body: &str) -> String {
-    format!("{:016x}", fnv1a64(body.as_bytes()))
+    let stripped = strip_doc_lines(body);
+    format!("{:016x}", fnv1a64(stripped.as_bytes()))
 }
 
 /// The header line of an interface file.
@@ -323,14 +346,30 @@ fn print_attr_list(attrs: &[ast::Attr], out: &mut String) {
     }
 }
 
+fn print_doc(doc: Option<&str>, indent: &str, out: &mut String) {
+    let Some(doc) = doc else { return };
+    for line in doc.split('\n') {
+        out.push_str(indent);
+        if line.is_empty() {
+            out.push_str("///\n");
+        } else {
+            out.push_str("/// ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+}
+
 fn print_item(item: &ast::Item, out: &mut String) {
     match &item.kind {
         ItemKind::Fn(decl) => {
+            print_doc(item.doc.as_deref(), "", out);
             print_attrs(item, out);
             print_fn(decl, out);
             out.push('\n');
         }
         ItemKind::Struct(s) => {
+            print_doc(item.doc.as_deref(), "", out);
             print_attrs(item, out);
             let fields: Vec<String> = s
                 .fields
@@ -338,7 +377,15 @@ fn print_item(item: &ast::Item, out: &mut String) {
                 .map(|f| {
                     let mut text = String::new();
                     print_attr_list(&f.attrs, &mut text);
-                    format!("{text}{}: {}", f.name.name, print_type(&f.ty))
+                    match &f.default {
+                        Some(default) => format!(
+                            "{text}{}: {} = {}",
+                            f.name.name,
+                            print_type(&f.ty),
+                            print_default(default)
+                        ),
+                        None => format!("{text}{}: {}", f.name.name, print_type(&f.ty)),
+                    }
                 })
                 .collect();
             let word = match s.kind {
@@ -356,12 +403,31 @@ fn print_item(item: &ast::Item, out: &mut String) {
             }
         }
         ItemKind::TypeAlias(t) => {
+            print_doc(item.doc.as_deref(), "", out);
             print_attrs(item, out);
             out.push_str(&format!("type {} = {}\n", t.name.name, print_type(&t.ty)));
         }
         ItemKind::Enum(e) => {
+            print_doc(item.doc.as_deref(), "", out);
             print_attrs(item, out);
-            let variants: Vec<&str> = e.variants.iter().map(|v| v.name.name.as_str()).collect();
+            let variants: Vec<String> = e
+                .variants
+                .iter()
+                .map(|v| match &v.payload {
+                    ast::VariantPayload::Unit => v.name.name.clone(),
+                    ast::VariantPayload::Positional(tys) => {
+                        let types: Vec<String> = tys.iter().map(print_type).collect();
+                        format!("{}({})", v.name.name, types.join(", "))
+                    }
+                    ast::VariantPayload::Named(fields) => {
+                        let fields: Vec<String> = fields
+                            .iter()
+                            .map(|f| format!("{}: {}", f.name.name, print_type(&f.ty)))
+                            .collect();
+                        format!("{}({})", v.name.name, fields.join(", "))
+                    }
+                })
+                .collect();
             out.push_str(&format!(
                 "enum {} {{ {} }}\n",
                 e.name.name,
@@ -370,6 +436,7 @@ fn print_item(item: &ast::Item, out: &mut String) {
         }
         ItemKind::Binding(b) => {
             if let (PatKind::Ident(name), Some(ty)) = (&b.pat.kind, &b.ty) {
+                print_doc(item.doc.as_deref(), "", out);
                 print_attrs(item, out);
                 out.push_str(&format!(
                     "const {}: {} = {}\n",
@@ -380,9 +447,11 @@ fn print_item(item: &ast::Item, out: &mut String) {
             }
         }
         ItemKind::Impl(decl) => {
+            print_doc(item.doc.as_deref(), "", out);
             out.push_str(&format!("impl {} {{\n", print_type(&decl.target)));
             for member in &decl.items {
                 if let ItemKind::Fn(f) = &member.kind {
+                    print_doc(member.doc.as_deref(), "    ", out);
                     out.push_str("    ");
                     print_attrs(member, out);
                     print_fn(f, out);
@@ -404,6 +473,32 @@ fn print_const(init: &ast::Expr) -> String {
     }
 }
 
+fn print_default(expr: &ast::Expr) -> String {
+    match &expr.kind {
+        ExprKind::Int(v) => v.to_string(),
+        ExprKind::Float(v) => float_literal(*v).unwrap_or_else(|| "0.0".to_string()),
+        ExprKind::Bool(b) => b.to_string(),
+        ExprKind::Str(_) => crate::ffi::plain_string(expr)
+            .map(|s| format!("\"{}\"", escape_text(&s)))
+            .unwrap_or_else(|| "\"\"".to_string()),
+        ExprKind::None => "none".to_string(),
+        ExprKind::Unary {
+            op: ast::UnOp::Neg,
+            expr: inner,
+        } => match &inner.kind {
+            ExprKind::Int(v) => format!("-{v}"),
+            ExprKind::Float(v) => {
+                format!(
+                    "-{}",
+                    float_literal(*v).unwrap_or_else(|| "0.0".to_string())
+                )
+            }
+            _ => "0".to_string(),
+        },
+        _ => "0".to_string(),
+    }
+}
+
 fn print_fn(decl: &ast::FnDecl, out: &mut String) {
     let mut params: Vec<String> = Vec::new();
     if let Some(r) = decl.receiver {
@@ -411,7 +506,14 @@ fn print_fn(decl: &ast::FnDecl, out: &mut String) {
     }
     for p in &decl.params {
         let ty = p.ty.as_ref().map_or("?".to_string(), print_type);
-        params.push(format!("{}: {ty}", p.name.name));
+        match &p.default {
+            Some(default) => params.push(format!(
+                "{}: {ty} = {}",
+                p.name.name,
+                print_default(default)
+            )),
+            None => params.push(format!("{}: {ty}", p.name.name)),
+        }
     }
     let generics = if decl.generics.is_empty() {
         String::new()
@@ -593,6 +695,17 @@ pub fn float_literal(value: f64) -> Option<String> {
         .then_some(text)
 }
 
+/// Like [`float_literal`], also accepting negative finite plain decimals (for parameter defaults).
+pub fn signed_float_literal(value: f64) -> Option<String> {
+    if value == 0.0 && value.is_finite() {
+        Some("0.0".to_string())
+    } else if value < 0.0 {
+        float_literal(-value).map(|s| format!("-{s}"))
+    } else {
+        float_literal(value)
+    }
+}
+
 /// Reads `format = 1, module = "host", hash = "..", caps = ["fs"]`.
 fn parse_header(args: &str) -> Result<InterfaceHeader, String> {
     let mut format = None;
@@ -698,20 +811,36 @@ fn validate(file: &ast::File) -> Result<(), (u32, String)> {
                 if decl.receiver.is_some() {
                     return Err((item.span.start, "only methods have a receiver".into()));
                 }
+                validate_fn_params(decl)?;
             }
             ItemKind::Struct(s) => match s.kind {
                 ast::StructKind::Struct => {
                     check_attrs(item, &["deprecated"])?;
                     for field in &s.fields {
                         check_attr_list(&field.attrs, &["deprecated"])?;
+                        if let Some(default) = &field.default
+                            && !is_valid_default(default)
+                        {
+                            return Err((
+                                default.span.start,
+                                "a field default in an interface must be a literal (`int`, `float`, `bool`, `str`, or `none`)".into(),
+                            ));
+                        }
                     }
                 }
                 ast::StructKind::Class => {
                     check_attrs(item, &["host", "deprecated"])?;
-                    if !item.attrs.iter().any(|a| a.name.name == "host") {
+                    let host_count = item.attrs.iter().filter(|a| a.name.name == "host").count();
+                    if host_count == 0 {
                         return Err((
                             item.span.start,
                             "a class here must be a `@host class`".into(),
+                        ));
+                    }
+                    if host_count > 1 {
+                        return Err((
+                            item.span.start,
+                            "a class takes at most one `@host` attribute".into(),
                         ));
                     }
                     if !s.fields.is_empty() || !s.generics.is_empty() {
@@ -722,7 +851,38 @@ fn validate(file: &ast::File) -> Result<(), (u32, String)> {
                     }
                 }
             },
-            ItemKind::Enum(_) => check_attrs(item, &["module", "deprecated"])?,
+            ItemKind::Enum(e) => {
+                check_attrs(item, &["module", "deprecated"])?;
+                let is_module = item.attrs.iter().any(|a| a.name.name == "module");
+                for v in &e.variants {
+                    match &v.payload {
+                        ast::VariantPayload::Unit => {}
+                        ast::VariantPayload::Positional(tys) => {
+                            if is_module {
+                                return Err((
+                                    v.span.start,
+                                    "a `@module` enum cannot carry variant payloads".into(),
+                                ));
+                            }
+                            if tys.is_empty() {
+                                return Err((
+                                    v.span.start,
+                                    "an enum variant with parentheses must have at least one field"
+                                        .into(),
+                                ));
+                            }
+                        }
+                        ast::VariantPayload::Named(_) => {
+                            if is_module {
+                                return Err((
+                                    v.span.start,
+                                    "a `@module` enum cannot carry variant payloads".into(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             // `type Pos = physics.Pos`: this module's name for a type another module declares
             // (the same Rust type registered by two modules), or `type Pos = Pos` for the
             // default module's.
@@ -760,7 +920,7 @@ fn validate(file: &ast::File) -> Result<(), (u32, String)> {
                 if decl.interface.is_some() || !decl.generics.is_empty() {
                     return Err((
                         item.span.start,
-                        "an interface `impl` block holds the methods of a `@host class` only"
+                        "an interface `impl` block holds inherent methods of a host type only"
                             .into(),
                     ));
                 }
@@ -770,12 +930,12 @@ fn validate(file: &ast::File) -> Result<(), (u32, String)> {
                     }
                     _ => "",
                 };
-                if !is_host_class(file, target) {
+                let Some(target_kind) = impl_target_kind(file, target) else {
                     return Err((
                         decl.target.span.start,
-                        "an `impl` block in an interface belongs to a `@host class` declared in the same file".into(),
+                        "an `impl` block in an interface belongs to a `@host class`, `struct`, or `enum` declared in the same file".into(),
                     ));
-                }
+                };
                 for member in &decl.items {
                     check_attrs(member, &["requires", "deprecated"])?;
                     let ItemKind::Fn(f) = &member.kind else {
@@ -788,17 +948,21 @@ fn validate(file: &ast::File) -> Result<(), (u32, String)> {
                         return Err((member.span.start, "an interface method has no body".into()));
                     }
                     if f.receiver.is_some_and(|r| r.mutable) {
-                        return Err((
-                            member.span.start,
-                            "a method of a host class takes a plain `self`".into(),
-                        ));
+                        let msg = match target_kind {
+                            ImplTarget::HostClass => {
+                                "a method of a host class takes a plain `self`"
+                            }
+                            ImplTarget::ValueType => "a host value method takes a plain `self`",
+                        };
+                        return Err((member.span.start, msg.into()));
                     }
-                    if f.name.name == "alive" {
+                    if target_kind == ImplTarget::HostClass && f.name.name == "alive" {
                         return Err((
                             f.name.span.start,
                             "`alive` is built into every host class".into(),
                         ));
                     }
+                    validate_fn_params(f)?;
                 }
             }
             _ => {
@@ -813,19 +977,65 @@ fn validate(file: &ast::File) -> Result<(), (u32, String)> {
     Ok(())
 }
 
-/// Whether `name` is a `@host class` of `file`.
-fn is_host_class(file: &ast::File, name: &str) -> bool {
-    file.items.iter().any(|top| match top {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImplTarget {
+    HostClass,
+    ValueType,
+}
+
+/// Whether `name` is a `@host class`, `struct`, or `enum` of `file`.
+fn impl_target_kind(file: &ast::File, name: &str) -> Option<ImplTarget> {
+    file.items.iter().find_map(|top| match top {
         TopLevel::Item(item) => match &item.kind {
-            ItemKind::Struct(s) => {
-                s.kind == ast::StructKind::Class
-                    && s.name.name == name
-                    && item.attrs.iter().any(|a| a.name.name == "host")
-            }
+            ItemKind::Struct(s) if s.name.name == name => match s.kind {
+                ast::StructKind::Class if item.attrs.iter().any(|a| a.name.name == "host") => {
+                    Some(ImplTarget::HostClass)
+                }
+                ast::StructKind::Struct => Some(ImplTarget::ValueType),
+                ast::StructKind::Class => None,
+            },
+            ItemKind::Enum(e) if e.name.name == name => Some(ImplTarget::ValueType),
+            _ => None,
+        },
+        TopLevel::Stmt(_) => None,
+    })
+}
+
+fn is_valid_default(expr: &ast::Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::None => true,
+        ExprKind::Float(v) => float_literal(*v).is_some(),
+        ExprKind::Str(_) => crate::ffi::plain_string(expr).is_some(),
+        ExprKind::Unary {
+            op: ast::UnOp::Neg,
+            expr: inner,
+        } => match &inner.kind {
+            ExprKind::Int(v) => *v <= (i64::MAX as u64) + 1,
+            ExprKind::Float(v) => float_literal(*v).is_some() && *v > 0.0,
             _ => false,
         },
-        TopLevel::Stmt(_) => false,
-    })
+        _ => false,
+    }
+}
+
+fn validate_fn_params(decl: &ast::FnDecl) -> Result<(), (u32, String)> {
+    for p in &decl.params {
+        if p.mutable {
+            return Err((
+                p.span.start,
+                "an interface parameter cannot be `mut`".into(),
+            ));
+        }
+        if let Some(default) = &p.default
+            && !is_valid_default(default)
+        {
+            return Err((
+                default.span.start,
+                "a parameter default in an interface must be a literal (`int`, `float`, `bool`, `str`, or `none`)".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_attrs(item: &ast::Item, allowed: &[&str]) -> Result<(), (u32, String)> {
@@ -867,11 +1077,34 @@ fn check_attr_list(attrs: &[ast::Attr], allowed: &[&str]) -> Result<(), (u32, St
                     "`@deprecated` takes at most one argument, a plain string".to_string(),
                 ));
             }
+        } else if name == "host" {
+            let valid = match attr.args.as_slice() {
+                [] => true,
+                [arg] => matches!(&arg.kind, ExprKind::Ident(id) if id.name == "shared"),
+                _ => false,
+            };
+            if !valid {
+                return Err((
+                    attr.span.start,
+                    "`@host` takes no arguments or `shared` (`@host(shared)`)".to_string(),
+                ));
+            }
         } else if !attr.args.is_empty() {
             return Err((attr.span.start, format!("`@{name}` takes no arguments")));
         }
     }
     Ok(())
+}
+
+/// Whether a host class declaration carries `@host(shared)`.
+pub(crate) fn is_shared_host(item: &ast::Item) -> bool {
+    item.attrs.iter().any(|a| {
+        a.name.name == "host"
+            && matches!(
+                a.args.as_slice(),
+                [arg] if matches!(&arg.kind, ExprKind::Ident(id) if id.name == "shared")
+            )
+    })
 }
 
 /// The capability a function item requires, if it has `@requires(cap)`.

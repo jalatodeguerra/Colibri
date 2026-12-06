@@ -288,6 +288,37 @@ impl Repl {
         }
     }
 
+    /// The module-level bindings currently in the session, in definition order, as
+    /// `(name, type)` pairs (excluding the internal last-expression binding).
+    pub fn vars(&self) -> Result<Vec<(String, String)>, ReplError> {
+        let mut names = Vec::new();
+        for item in &self.items {
+            if let Some(name) = item.key.as_deref().and_then(|k| k.strip_prefix("val:"))
+                && name != LAST
+                && !names.contains(&name)
+            {
+                names.push(name);
+            }
+        }
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let built = build(&self.items, "");
+        let check = self
+            .vm
+            .session_check(&built.source)
+            .map_err(|e| ReplError {
+                message: self.render_error(&e, &built),
+            })?;
+        let mut vars = Vec::new();
+        for name in names {
+            if let Some(ty) = check.global_type(name) {
+                vars.push((name.to_string(), ty));
+            }
+        }
+        Ok(vars)
+    }
+
     fn begin(&mut self) {
         self.notes.clear();
         self.value = None;

@@ -186,6 +186,44 @@ pub struct TestArgs {
     pub deps: DepFlags,
 }
 
+/// Extra flags of `colibri test` (kept separate from [`TestArgs`] so project runners keep
+/// sharing [`TestArgs`]).
+#[derive(clap::Args, Clone, Copy, Debug, Default)]
+pub struct TestExtraArgs {
+    /// Stop running remaining tests after the first failure
+    #[arg(short = 'x', long)]
+    pub fail_fast: bool,
+    /// Print the matching test names (one per line) and exit without running them
+    #[arg(long)]
+    pub list: bool,
+    /// Match `--filter` against the exact test name instead of a substring
+    #[arg(long)]
+    pub exact: bool,
+}
+
+/// The arguments of `new`.
+#[derive(clap::Args, Clone, Debug)]
+pub struct NewArgs {
+    /// The package name, which is also the folder (use `.` for the current folder)
+    pub name: PathBuf,
+    /// Create a library package (`lib.colibri`) instead of an application (`main.colibri`)
+    #[arg(long)]
+    pub lib: bool,
+}
+
+/// The arguments of `fmt`.
+#[derive(clap::Args, Clone, Debug, Default)]
+pub struct FmtArgs {
+    /// Files or directories; defaults to the current directory
+    pub paths: Vec<PathBuf>,
+    /// Change nothing; exit with 1 and list the files that would be reformatted
+    #[arg(long)]
+    pub check: bool,
+    /// Change nothing; print a unified diff for each file that would be reformatted and exit with 1
+    #[arg(long)]
+    pub diff: bool,
+}
+
 /// The arguments of `repl`.
 #[derive(clap::Args, Clone, Debug)]
 pub struct ReplArgs {

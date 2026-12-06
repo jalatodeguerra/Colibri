@@ -217,3 +217,71 @@ let c = f() or continue
         (identifier)
         (arguments))
       (continue_statement))))
+
+==================
+or arrow handlers and keyword field names
+==================
+
+let a = f() or |e| => e.len() + 1
+let b = f() or |_| => 99
+let c = f() or |_| { return 0 }
+let d = ApiStatus { ok: true, err: none }
+let e = g(ok: 1, some: 2)
+
+---
+
+(source_file
+  (let_declaration
+    (identifier)
+    (or_expression
+      (call_expression
+        (identifier)
+        (arguments))
+      (identifier)
+      (binary_expression
+        (call_expression
+          (field_expression
+            (identifier)
+            (field_identifier))
+          (arguments))
+        (integer_literal))))
+  (let_declaration
+    (identifier)
+    (or_expression
+      (call_expression
+        (identifier)
+        (arguments))
+      (wildcard_pattern)
+      (integer_literal)))
+  (let_declaration
+    (identifier)
+    (or_expression
+      (call_expression
+        (identifier)
+        (arguments))
+      (wildcard_pattern)
+      (block
+        (return_statement
+          (integer_literal)))))
+  (let_declaration
+    (identifier)
+    (struct_expression
+      (identifier)
+      (field_initializer_list
+        (field_initializer
+          (identifier)
+          (boolean_literal))
+        (field_initializer
+          (identifier)
+          (none)))))
+  (let_declaration
+    (identifier)
+    (call_expression
+      (identifier)
+      (arguments
+        (argument
+          (identifier)
+          (integer_literal))
+        (argument
+          (identifier)
+          (integer_literal))))))

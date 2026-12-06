@@ -608,9 +608,61 @@ fn format_query<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Stri
         .join("&")
 }
 
+fn parse_query_map(text: &str) -> Result<StrMap, TypedError> {
+    let pairs = parse_query(text)?;
+    let mut seen: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(pairs.len());
+    let mut out: Vec<(String, String)> = Vec::with_capacity(pairs.len());
+    for (k, v) in &pairs {
+        if seen.insert(k.as_str()) {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    Ok(StrMap(out))
+}
+
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     Kind::declare(vm)?;
     let mut m = vm.std_module("url");
+    m.register_value_methods_with::<Url>(|d| {
+        d.method("format", [], |u: &Url| format(u));
+        d.method("query_params", [], |u: &Url| match &u.query {
+            Some(q) => parse_query(q),
+            None => Ok(Vec::new()),
+        });
+        d.method("query_map", [], |u: &Url| match &u.query {
+            Some(q) => parse_query_map(q),
+            None => Ok(StrMap(Vec::new())),
+        });
+        d.method(
+            "query_param",
+            ["name"],
+            |u: &Url, name: String| -> Option<String> {
+                let q = u.query.as_deref()?;
+                for pair in q.split('&').filter(|pair| !pair.is_empty()) {
+                    let (raw_key, raw_val) = pair.split_once('=').unwrap_or((pair, ""));
+                    if let Ok(key) = decode_text(raw_key, true)
+                        && key == name
+                    {
+                        return decode_text(raw_val, true).ok();
+                    }
+                }
+                None
+            },
+        );
+        d.method_owned("with_path", ["path"], |u: Url, path: String| Url {
+            path,
+            ..u
+        });
+        d.method_owned("with_query", ["query"], |u: Url, query: Option<String>| {
+            Url { query, ..u }
+        });
+        d.method_owned(
+            "with_fragment",
+            ["fragment"],
+            |u: Url, fragment: Option<String>| Url { fragment, ..u },
+        );
+    })?;
     plain(m.register_fn_named("parse", ["text"], |text: String| parse(&text)))?;
     plain(m.register_fn_named("format", ["url"], |u: Url| format(&u)))?;
     plain(m.register_fn_named(
@@ -645,13 +697,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     plain(m.register_fn_named("parse_query", ["text"], |text: String| parse_query(&text)))?;
     plain(
         m.register_fn_named("parse_query_map", ["text"], |text: String| {
-            let mut out: Vec<(String, String)> = Vec::new();
-            for (k, v) in parse_query(&text)? {
-                if !out.iter().any(|(seen, _)| *seen == k) {
-                    out.push((k, v));
-                }
-            }
-            Ok::<_, TypedError>(StrMap(out))
+            parse_query_map(&text)
         }),
     )?;
     plain(
@@ -925,5 +971,21 @@ mod tests {
             format_query([("a b", "c&d"), ("é", "")]),
             "a+b=c%26d&%C3%A9="
         );
+    }
+
+    #[test]
+    fn parse_query_map_handles_many_keys_in_linear_time() {
+        let n = 10_000;
+        let query: String = (0..n)
+            .map(|i| format!("k{i}={i}"))
+            .chain(std::iter::once("k0=duplicate".to_string()))
+            .collect::<Vec<_>>()
+            .join("&");
+        let started = std::time::Instant::now();
+        let map = parse_query_map(&query).unwrap();
+        assert_eq!(map.0.len(), n);
+        // The first value of a repeated key stays.
+        assert_eq!(map.0[0], ("k0".to_string(), "0".to_string()));
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
     }
 }

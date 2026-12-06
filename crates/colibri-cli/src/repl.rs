@@ -18,6 +18,7 @@ line submits what is there.
 
   :help           this text
   :type <expr>    the type of an expression, without running it
+  :vars           list the variables in this session and their types
   :load <file>    load the declarations of a file (top-level statements are ignored)
   :run            run the event loop until every coroutine has finished
   :reset          forget everything and start a new session
@@ -66,11 +67,33 @@ fn piped_loop(session: &mut Session) {
     }
 }
 
+fn history_path() -> Option<std::path::PathBuf> {
+    if !io::stdin().is_terminal() {
+        return None;
+    }
+    if let Some(home) = std::env::var_os("COLIBRI_HOME").filter(|v| !v.is_empty()) {
+        return Some(std::path::PathBuf::from(home).join("repl_history"));
+    }
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME");
+    home.filter(|v| !v.is_empty()).map(|d| {
+        std::path::PathBuf::from(d)
+            .join(".colibri")
+            .join("repl_history")
+    })
+}
+
 fn interactive_loop(session: &mut Session) {
     let Ok(mut editor) = rustyline::DefaultEditor::new() else {
         piped_loop(session);
         return;
     };
+    let history = history_path();
+    if let Some(path) = &history {
+        let _ = editor.load_history(path);
+    }
     let mut pending = String::new();
     loop {
         let prompt = if pending.is_empty() {
@@ -83,7 +106,7 @@ fn interactive_loop(session: &mut Session) {
                 if pending.is_empty() && line.trim_start().starts_with(':') {
                     let _ = editor.add_history_entry(line.as_str());
                     if !session.command(line.trim()) {
-                        return;
+                        break;
                     }
                     continue;
                 }
@@ -97,8 +120,14 @@ fn interactive_loop(session: &mut Session) {
             }
             // Ctrl-C drops what was being typed.
             Err(rustyline::error::ReadlineError::Interrupted) => pending.clear(),
-            Err(_) => return,
+            Err(_) => break,
         }
+    }
+    if let Some(path) = &history {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = editor.save_history(path);
     }
 }
 
@@ -128,6 +157,7 @@ impl Session {
                 Err(e) => eprint!("{}", e.render(self.color)),
             },
             ":type" | ":t" => self.type_of(rest),
+            ":vars" => self.list_vars(),
             ":load" | ":l" => self.load(rest),
             ":run" => {
                 if let Err(e) = self.repl.run_event_loop() {
@@ -147,6 +177,18 @@ impl Session {
         }
         match self.repl.type_of(expr) {
             Ok(ty) => println!("{ty}"),
+            Err(e) => eprint!("{}", e.rendered()),
+        }
+    }
+
+    fn list_vars(&mut self) {
+        match self.repl.vars() {
+            Ok(vars) if vars.is_empty() => println!("(no variables)"),
+            Ok(vars) => {
+                for (name, ty) in vars {
+                    println!("{name}: {ty}");
+                }
+            }
             Err(e) => eprint!("{}", e.rendered()),
         }
     }

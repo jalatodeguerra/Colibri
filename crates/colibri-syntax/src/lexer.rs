@@ -1,6 +1,5 @@
 //! The lexer (DESIGN §3, §12): source text to raw tokens, newlines included.
 
-use crate::token::OPERATORS;
 use crate::{Diagnostic, FileId, Span, StrLit, StrPart, Token, TokenKind};
 
 /// Lexes `src` into raw tokens (with `Newline`, without implicit terminators).
@@ -226,17 +225,94 @@ impl<'a> Lexer<'a> {
 
     fn operator(&mut self) {
         let start = self.pos;
-        let rest = self.rest();
-        if let Some((text, kind)) = OPERATORS.iter().find(|(text, _)| rest.starts_with(text)) {
-            self.pos += text.len();
-            self.push(kind.clone(), start);
-        } else if let Some(c) = self.bump() {
-            self.error(Diagnostic::error(
-                format!("unexpected character `{}`", c.escape_debug()),
-                self.span(start, self.pos),
-            ));
-            self.push(TokenKind::Error, start);
-        }
+        let bytes = self.rest().as_bytes();
+        let (len, kind) = match bytes.first().copied() {
+            Some(b'(') => (1, TokenKind::LParen),
+            Some(b')') => (1, TokenKind::RParen),
+            Some(b'[') => (1, TokenKind::LBracket),
+            Some(b']') => (1, TokenKind::RBracket),
+            Some(b'{') => (1, TokenKind::LBrace),
+            Some(b'}') => (1, TokenKind::RBrace),
+            Some(b',') => (1, TokenKind::Comma),
+            Some(b':') => (1, TokenKind::Colon),
+            Some(b';') => (1, TokenKind::Semi),
+            Some(b'?') => (1, TokenKind::Question),
+            Some(b'@') => (1, TokenKind::At),
+            Some(b'~') => (1, TokenKind::Tilde),
+            Some(b'.') => match bytes.get(1) {
+                Some(b'.') if bytes.get(2) == Some(&b'=') => (3, TokenKind::DotDotEq),
+                Some(b'.') => (2, TokenKind::DotDot),
+                _ => (1, TokenKind::Dot),
+            },
+            Some(b'-') => match bytes.get(1) {
+                Some(b'>') => (2, TokenKind::Arrow),
+                Some(b'=') => (2, TokenKind::MinusEq),
+                _ => (1, TokenKind::Minus),
+            },
+            Some(b'=') => match bytes.get(1) {
+                Some(b'=') => (2, TokenKind::EqEq),
+                Some(b'>') => (2, TokenKind::FatArrow),
+                _ => (1, TokenKind::Eq),
+            },
+            Some(b'!') => match bytes.get(1) {
+                Some(b'=') => (2, TokenKind::NotEq),
+                _ => (1, TokenKind::Bang),
+            },
+            Some(b'<') => match bytes.get(1) {
+                Some(b'<') if bytes.get(2) == Some(&b'=') => (3, TokenKind::ShlEq),
+                Some(b'<') => (2, TokenKind::Shl),
+                Some(b'=') => (2, TokenKind::LtEq),
+                _ => (1, TokenKind::Lt),
+            },
+            Some(b'>') => match bytes.get(1) {
+                Some(b'>') if bytes.get(2) == Some(&b'=') => (3, TokenKind::ShrEq),
+                Some(b'>') => (2, TokenKind::Shr),
+                Some(b'=') => (2, TokenKind::GtEq),
+                _ => (1, TokenKind::Gt),
+            },
+            Some(b'+') => match bytes.get(1) {
+                Some(b'=') => (2, TokenKind::PlusEq),
+                _ => (1, TokenKind::Plus),
+            },
+            Some(b'*') => match bytes.get(1) {
+                Some(b'=') => (2, TokenKind::StarEq),
+                _ => (1, TokenKind::Star),
+            },
+            Some(b'/') => match bytes.get(1) {
+                Some(b'=') => (2, TokenKind::SlashEq),
+                _ => (1, TokenKind::Slash),
+            },
+            Some(b'%') => match bytes.get(1) {
+                Some(b'=') => (2, TokenKind::PercentEq),
+                _ => (1, TokenKind::Percent),
+            },
+            Some(b'&') => match bytes.get(1) {
+                Some(b'&') => (2, TokenKind::AndAnd),
+                Some(b'=') => (2, TokenKind::AmpEq),
+                _ => (1, TokenKind::Amp),
+            },
+            Some(b'|') => match bytes.get(1) {
+                Some(b'|') => (2, TokenKind::OrOr),
+                Some(b'=') => (2, TokenKind::PipeEq),
+                _ => (1, TokenKind::Pipe),
+            },
+            Some(b'^') => match bytes.get(1) {
+                Some(b'=') => (2, TokenKind::CaretEq),
+                _ => (1, TokenKind::Caret),
+            },
+            _ => {
+                if let Some(c) = self.bump() {
+                    self.error(Diagnostic::error(
+                        format!("unexpected character `{}`", c.escape_debug()),
+                        self.span(start, self.pos),
+                    ));
+                    self.push(TokenKind::Error, start);
+                }
+                return;
+            }
+        };
+        self.pos += len;
+        self.push(kind, start);
     }
 
     // ---- numbers ----
@@ -733,7 +809,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn scan_hole_inner(&mut self, multi: bool) -> Option<HoleEnd> {
-        let mut depth = 0usize;
+        let mut delims: Vec<char> = Vec::new();
         let mut semi = false;
         loop {
             let here = self.pos;
@@ -742,32 +818,64 @@ impl<'a> Lexer<'a> {
                     semi = true;
                     self.pos += 1;
                 }
-                '(' | '[' | '{' => {
-                    depth += 1;
+                c @ ('(' | '[' | '{') => {
+                    delims.push(c);
                     self.pos += 1;
                 }
-                ')' | ']' => {
-                    depth = depth.saturating_sub(1);
+                ')' => {
+                    if delims.last() == Some(&'(') {
+                        delims.pop();
+                    }
                     self.pos += 1;
                 }
-                '}' if depth == 0 => {
+                ']' => {
+                    if delims.last() == Some(&'[') {
+                        delims.pop();
+                    }
                     self.pos += 1;
-                    return Some(HoleEnd {
-                        expr_end: here,
-                        spec: None,
-                        semi,
-                    });
                 }
                 '}' => {
-                    depth -= 1;
-                    self.pos += 1;
+                    while matches!(delims.last(), Some('(' | '[')) {
+                        delims.pop();
+                    }
+                    if delims.pop() == Some('{') {
+                        self.pos += 1;
+                    } else {
+                        self.pos += 1;
+                        return Some(HoleEnd {
+                            expr_end: here,
+                            spec: None,
+                            semi,
+                        });
+                    }
                 }
-                '"' => self.skip_nested_string(multi)?,
+                '/' if self.rest().starts_with("//") => {
+                    let len = self.rest().find('\n').unwrap_or(self.rest().len());
+                    self.pos += len;
+                }
+                '/' if self.rest().starts_with("/*") => self.skip_block_comment(multi)?,
+                '"' => {
+                    let nested_multi = self.rest().starts_with("\"\"\"");
+                    self.skip_nested_string(multi, nested_multi)?;
+                }
                 // `\"k\"`: a string whose quotes are escaped, as they are in the string around
                 // the hole (see `hole_quotes` in `lib.rs`, which asks `escaped_quote_offsets`).
                 '\\' if self.rest().starts_with("\\\"") => self.skip_escaped_string(multi)?,
                 '\'' => self.skip_char_literal(),
-                ':' if depth == 0 => {
+                'r' if self.rest().starts_with("r\"") => {
+                    let nested_multi = self.rest().starts_with("r\"\"\"");
+                    self.skip_nested_raw_string(multi, nested_multi)?;
+                }
+                'r' if self.raw_hashes().is_some() => {
+                    let hashes = self.raw_hashes().unwrap_or(0);
+                    self.skip_nested_hashed_raw_string(multi, hashes)?;
+                }
+                c if is_ident_start(c) => {
+                    while matches!(self.peek(), Some(c) if is_ident_continue(c)) {
+                        self.bump();
+                    }
+                }
+                ':' if delims.is_empty() => {
                     // The rest up to the closing `}` is the format spec.
                     self.pos += 1;
                     let spec_start = self.pos;
@@ -792,23 +900,81 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Skips a string literal inside a hole (`pos` at its opening `"`),
-    /// including holes nested in it. `None` if it never closes.
-    fn skip_nested_string(&mut self, multi: bool) -> Option<()> {
-        self.pos += 1;
+    fn skip_block_comment(&mut self, multi: bool) -> Option<()> {
+        self.pos += 2;
+        let mut depth = 1usize;
+        while depth > 0 {
+            if self.rest().starts_with("/*") {
+                depth += 1;
+                self.pos += 2;
+            } else if self.rest().starts_with("*/") {
+                depth -= 1;
+                self.pos += 2;
+            } else {
+                let c = self.bump()?;
+                if c == '\n' && !multi {
+                    return None;
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn skip_nested_raw_string(&mut self, outer_multi: bool, nested_multi: bool) -> Option<()> {
+        if nested_multi {
+            self.pos += 4;
+            let end = self.rest().find("\"\"\"")?;
+            if !outer_multi && self.rest()[..end].contains('\n') {
+                return None;
+            }
+            self.pos += end + 3;
+            return Some(());
+        }
+        self.pos += 2;
         loop {
             match self.peek()? {
                 '"' => {
                     self.pos += 1;
                     return Some(());
                 }
+                '\n' => return None,
+                c => self.pos += c.len_utf8(),
+            }
+        }
+    }
+
+    fn skip_nested_hashed_raw_string(&mut self, outer_multi: bool, hashes: usize) -> Option<()> {
+        self.pos += 1 + hashes + 1;
+        let closer = format!("\"{}", "#".repeat(hashes));
+        let end = self.rest().find(&closer)?;
+        if !outer_multi && self.rest()[..end].contains('\n') {
+            return None;
+        }
+        self.pos += end + closer.len();
+        Some(())
+    }
+
+    /// Skips a string literal inside a hole (`pos` at its opening `"` or `"""`),
+    /// including holes nested in it. `None` if it never closes.
+    fn skip_nested_string(&mut self, outer_multi: bool, nested_multi: bool) -> Option<()> {
+        self.pos += if nested_multi { 3 } else { 1 };
+        loop {
+            match self.peek()? {
+                '"' if !nested_multi => {
+                    self.pos += 1;
+                    return Some(());
+                }
+                '"' if nested_multi && self.rest().starts_with("\"\"\"") => {
+                    self.pos += 3;
+                    return Some(());
+                }
                 '\\' => self.skip_escape(),
                 '{' if self.rest().starts_with("{{") => self.pos += 2,
                 '{' => {
                     self.pos += 1;
-                    self.scan_hole(multi)?;
+                    self.scan_hole(outer_multi && nested_multi)?;
                 }
-                '\n' if !multi => return None,
+                '\n' if !(outer_multi && nested_multi) => return None,
                 c => self.pos += c.len_utf8(),
             }
         }

@@ -278,6 +278,7 @@ dependencies = [
  "libc",
  "libtest-mimic",
  "mimalloc",
+ "miniz_oxide",
  "rustyline",
  "serde_json",
  "toml",

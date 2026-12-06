@@ -1562,6 +1562,36 @@ impl Reader {
         want.min(self.data.len().max(GROW_STEP))
     }
 
+    /// How many new bytes `make_room` is about to reserve in `self.data`.
+    fn room_growth(&self, want: usize) -> usize {
+        let chunk = if want == 0 {
+            READ_UNKNOWN
+        } else {
+            want.min(READ_STEP)
+        };
+        let (len, pos) = if self.pos == self.data.len() {
+            (0, 0)
+        } else {
+            (self.data.len(), self.pos)
+        };
+        if want > 0 {
+            let effective_len = len - pos;
+            let spare = self.data.capacity().saturating_sub(effective_len);
+            if spare < chunk {
+                let step = want.min(effective_len.max(GROW_STEP));
+                let additional = want.min(step.saturating_add(chunk));
+                return effective_len
+                    .saturating_add(additional)
+                    .saturating_sub(self.data.capacity());
+            }
+            0
+        } else if self.data.capacity().saturating_sub(len) < chunk {
+            chunk.max(self.data.capacity())
+        } else {
+            0
+        }
+    }
+
     /// Makes room for the next read of up to `chunk` bytes. `want` is how many more bytes a
     /// `read_exact` waits for (0 when unknown). The room grows with what has arrived, not with
     /// what is asked for: a peer that announces a gigabyte and sends one byte holds one step of
@@ -1995,6 +2025,13 @@ impl Shared {
             let Some(sock) = self.sock.get() else {
                 return Err(self.closed_error(action, None));
             };
+            let growth = {
+                let r = self.lock_reader();
+                r.room_growth(want)
+            };
+            if growth > 0 {
+                cx.reserve_memory(growth);
+            }
             let read = {
                 let mut r = self.lock_reader();
                 let read = r.read_from(&mut &*sock, want);
@@ -2606,12 +2643,16 @@ impl HostType for Conn {
             // The limit is read at each look, so a `set_line_limit` made while this call waits
             // applies from its next look.
             let (a, b) = (Arc::clone(&this.sh), Arc::clone(&this.sh));
-            on_read(
+            let res = on_read(
                 cx,
                 this,
                 move |r| line_probe(r, &a.peer, a.line_limit.load(Ordering::SeqCst)),
                 move |r| take_line(r, &b.peer, b.line_limit.load(Ordering::SeqCst)),
-            )
+            );
+            if let Ok(Some(ref line)) = res {
+                cx.reserve_memory(line.len());
+            }
+            res
         });
         // The bytes before the next `delim`, which is taken off the stream with them; `none`
         // at the end of the stream with nothing pending; `LineTooLong` when `max` bytes

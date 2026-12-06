@@ -141,6 +141,8 @@ pub trait BytesOps: Engine {
             Builtin::BytesStartsWith
             | Builtin::BytesEndsWith
             | Builtin::BytesFind
+            | Builtin::BytesRFind
+            | Builtin::BytesFindFrom
             | Builtin::BytesContains => {
                 let Some(o) = other else {
                     return Err(self.internal(fiber, span, "ill-typed `Bytes` method"));
@@ -148,6 +150,16 @@ pub trait BytesOps: Engine {
                 match op {
                     Builtin::BytesStartsWith => Value::Bool(b.starts_with(&o)),
                     Builtin::BytesEndsWith => Value::Bool(b.ends_with(&o)),
+                    Builtin::BytesRFind => self
+                        .core()
+                        .option(rfind(b, &o).map(|i| Value::Int(i as i64))),
+                    Builtin::BytesFindFrom => {
+                        let Some(start) = int_arg(2) else {
+                            return Err(self.internal(fiber, span, "ill-typed `find_from`"));
+                        };
+                        self.core()
+                            .option(find_from(b, &o, start).map(|i| Value::Int(i as i64)))
+                    }
                     _ => {
                         let at = find(b, &o);
                         if op == Builtin::BytesContains {
@@ -234,9 +246,20 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     memchr::memmem::find(hay, needle)
 }
 
+fn rfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    memchr::memmem::rfind(hay, needle)
+}
+
+fn find_from(hay: &[u8], needle: &[u8], start: i64) -> Option<usize> {
+    usize::try_from(start)
+        .ok()
+        .filter(|&i| i <= hay.len())
+        .and_then(|i| find(&hay[i..], needle).map(|at| i + at))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::find;
+    use super::{find, find_from, rfind};
 
     #[test]
     fn find_gives_the_first_offset_or_nothing() {
@@ -249,6 +272,30 @@ mod tests {
         assert_eq!(find(b"", b""), Some(0));
         assert_eq!(find(b"", b"a"), None);
         assert_eq!(find(&[0, 255, 0, 255, 7], &[255, 7]), Some(3));
+    }
+
+    #[test]
+    fn rfind_and_find_from_handle_offsets_and_edge_cases() {
+        assert_eq!(rfind(b"abcabc", b"c"), Some(5));
+        assert_eq!(rfind(b"abcabc", b"abc"), Some(3));
+        assert_eq!(rfind(b"abcabc", b"x"), None);
+        assert_eq!(rfind(b"abc", b""), Some(3));
+        assert_eq!(rfind(b"", b""), Some(0));
+        assert_eq!(rfind(b"", b"a"), None);
+        assert_eq!(rfind(&[1, 2, 1, 2, 3], &[1, 2]), Some(2));
+
+        assert_eq!(find_from(b"abcabc", b"abc", 0), Some(0));
+        assert_eq!(find_from(b"abcabc", b"abc", 1), Some(3));
+        assert_eq!(find_from(b"abcabc", b"abc", 3), Some(3));
+        assert_eq!(find_from(b"abcabc", b"abc", 4), None);
+        assert_eq!(find_from(b"abcabc", b"abc", -1), None);
+        assert_eq!(find_from(b"abcabc", b"abc", 100), None);
+        assert_eq!(find_from(b"abc", b"", 3), Some(3));
+        assert_eq!(find_from(b"abc", b"", 4), None);
+        assert_eq!(find_from(b"abc", b"c", 3), None);
+        assert_eq!(find_from(b"", b"", 0), Some(0));
+        assert_eq!(find_from(b"", b"", -1), None);
+        assert_eq!(find_from(b"", b"", 1), None);
     }
 
     #[test]

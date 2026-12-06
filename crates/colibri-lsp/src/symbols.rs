@@ -277,8 +277,8 @@ pub fn pattern_names(pat: &Pat, out: &mut Vec<(String, Span)>) {
         // Every alternative binds the same names.
         PatKind::Or(ps) => ps.iter().take(1).for_each(|p| pattern_names(p, out)),
         PatKind::Variant { args, .. } => {
-            for p in args.iter().flatten() {
-                pattern_names(p, out);
+            for a in args.iter().flatten() {
+                pattern_names(&a.pat, out);
             }
         }
         PatKind::Struct { fields, .. } => fields.iter().for_each(|f| pattern_names(&f.pat, out)),

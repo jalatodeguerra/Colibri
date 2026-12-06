@@ -1,5 +1,6 @@
 //! Places: locals and globals with an empty path (reads, assignments, `op=`).
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use colibri_check::hir::ArithOp;
@@ -11,7 +12,7 @@ use colibri_syntax::Span;
 
 use super::expr::{dst_safe, writes_locals};
 use super::{FnCompiler, Item, Kind, is_scalar, kind_of};
-use crate::bytecode::{AnchorKind, Op, PlaceSite, Reg, Site};
+use crate::bytecode::{AnchorKind, Op, OperatorSite, PlaceSite, Reg, Site};
 
 /// A place whose anchor operands have been evaluated, once, into registers that live to the end
 /// of the statement (ARCHITECTURE §4): `a` and `b` are what the instructions of
@@ -450,11 +451,12 @@ impl FnCompiler<'_> {
                 );
             }
             UserOp::Bound { iface, rhs } => {
-                let site = self.add_site(Site::Operator {
+                let site = self.add_site(Site::Operator(Box::new(OperatorSite {
                     iface,
                     rhs,
                     argc: 2,
-                });
+                    cache: Cell::new(None),
+                })));
                 self.emit(
                     Op::CallOperator {
                         d: t,

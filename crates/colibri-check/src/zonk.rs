@@ -3,38 +3,39 @@
 
 use colibri_syntax::{Diagnostic, Span};
 
+use crate::checker::Checker;
 use crate::hir::{
-    Anchor, Arg, BinOp, BitOp, Block, Builtin, Callee, CaptureMode, Expr, ExprKind, ForBinding,
-    ForSource, Intrinsic, Lit, LocalInfo, Num, Operand, Pat, PatKind, Place, Stmt, StmtKind,
-    Storage, UnOp,
+    Anchor, Arg, BinOp, BitOp, Block, Builtin, Callee, CaptureMode, Coercion, Expr, ExprKind,
+    ForBinding, ForSource, Intrinsic, Lit, LocalInfo, Num, Operand, Pat, PatKind, Place, Stmt,
+    StmtKind, Storage, UnOp,
 };
 use crate::infer::InferCtx;
 use crate::insight::{RawFact, Target, expr_facts, type_fact};
-use crate::types::{IntTy, Ty};
+use crate::traits::Source;
+use crate::types::{IntTy, Ty, is_operator};
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn zonk_body(
+    ck: &mut Checker<'_>,
     infer: &mut InferCtx,
     block: &mut Block,
     locals: &mut [LocalInfo],
     diags: &mut Vec<Diagnostic>,
     had_errors: bool,
-    facts: Option<&mut Vec<RawFact>>,
     param_count: usize,
 ) {
     let mut z = Zonker {
+        ck,
         infer,
         diags,
         reported_unresolved: false,
         had_errors,
         storage: Vec::new(),
-        facts,
         locals: Vec::new(),
     };
     for local in locals.iter_mut() {
         z.ty(&mut local.ty, local.span);
     }
-    if z.facts.is_some() {
+    if z.ck.facts.is_some() {
         z.locals = locals
             .iter()
             .enumerate()
@@ -47,7 +48,7 @@ pub(crate) fn zonk_body(
                 (l.name.clone(), binding, l.span, l.ty.clone())
             })
             .collect();
-        if let Some(out) = z.facts.as_deref_mut() {
+        if let Some(out) = z.ck.facts.as_mut() {
             for (name, binding, span, ty) in &z.locals {
                 if name != "<temp>" && !ty.is_error() {
                     out.push(RawFact {
@@ -67,7 +68,8 @@ pub(crate) fn zonk_body(
     z.block(block);
 }
 
-struct Zonker<'a> {
+struct Zonker<'a, 'b> {
+    ck: &'a mut Checker<'b>,
     infer: &'a mut InferCtx,
     diags: &'a mut Vec<Diagnostic>,
     /// Whether an unresolved type was already reported in this body: the others are the same
@@ -77,8 +79,6 @@ struct Zonker<'a> {
     had_errors: bool,
     /// How each local of the body is stored, to give captures of cell variables their mode.
     storage: Vec<Storage>,
-    /// Where to record what each expression is (see [`crate::insight`]), when asked to.
-    facts: Option<&'a mut Vec<RawFact>>,
     /// Name, mutability, declaration and type of each local, kept only when recording.
     locals: Vec<(String, &'static str, Span, Ty)>,
 }
@@ -135,7 +135,7 @@ fn resolve_binop(op: BinOp, operand: &Ty) -> BinOp {
     }
 }
 
-impl Zonker<'_> {
+impl Zonker<'_, '_> {
     fn ty(&mut self, ty: &mut Ty, span: Span) {
         let (resolved, unresolved) = self.infer.finalize(ty);
         if unresolved && !self.reported_unresolved && !self.had_errors {
@@ -318,7 +318,7 @@ impl Zonker<'_> {
 
     fn expr(&mut self, e: &mut Expr) {
         self.ty(&mut e.ty, e.span);
-        if let Some(out) = self.facts.as_deref_mut() {
+        if let Some(out) = self.ck.facts.as_mut() {
             type_fact(e, out);
         }
         match &mut e.kind {
@@ -439,10 +439,42 @@ impl Zonker<'_> {
                     self.expr(v);
                 }
             }
-            ExprKind::ToWeak(inner)
-            | ExprKind::FromWeak(inner)
-            | ExprKind::Go(inner)
-            | ExprKind::Coerce(inner, _) => self.expr(inner),
+            ExprKind::ToWeak(inner) | ExprKind::FromWeak(inner) | ExprKind::Go(inner) => {
+                self.expr(inner)
+            }
+            ExprKind::Coerce(inner, how) => {
+                self.expr(inner);
+                if matches!(how, Coercion::ToDyn(_) | Coercion::ToDynBound(_))
+                    && let Ty::Dyn(iface, args) = &e.ty
+                    && !inner.ty.is_error()
+                    && !matches!(inner.ty, Ty::Never)
+                    && !args.iter().any(Ty::is_error)
+                {
+                    match self.ck.env().implements(&inner.ty, *iface, args) {
+                        Ok(Source::User(id)) => *how = Coercion::ToDyn(id),
+                        Ok(Source::Bound) => *how = Coercion::ToDynBound(*iface),
+                        Ok(Source::Derived) if !is_operator(*iface) => {
+                            if let Some(id) = self.ck.impl_of(&inner.ty, *iface) {
+                                *how = Coercion::ToDyn(id);
+                            }
+                        }
+                        Ok(Source::Dyn) => {
+                            let span = e.span;
+                            let inner_expr = std::mem::replace(
+                                inner.as_mut(),
+                                Expr {
+                                    kind: ExprKind::Error,
+                                    ty: Ty::Error,
+                                    span,
+                                },
+                            );
+                            *e = inner_expr;
+                            e.span = span;
+                        }
+                        Ok(Source::Derived) | Err(_) => {}
+                    }
+                }
+            }
             ExprKind::GoIn(group, call) => {
                 self.expr(group);
                 self.expr(call);
@@ -478,7 +510,7 @@ impl Zonker<'_> {
             }
             ExprKind::Error => {}
         }
-        if let Some(out) = self.facts.as_deref_mut() {
+        if let Some(out) = self.ck.facts.as_mut() {
             let locals = &self.locals;
             let lookup = |id: crate::hir::LocalId| locals.get(id.0 as usize).cloned();
             expr_facts(e, &lookup, out);

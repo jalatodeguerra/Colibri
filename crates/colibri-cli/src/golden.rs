@@ -138,14 +138,15 @@ const HELP_MARK: &str = "\nhelp: ";
 /// Whether a wanted text matches a located message: a help text (`\nhelp: ...`) is matched
 /// against the help line, and a message text only against the message before it.
 fn wanted_in(located: &str, wanted: &str) -> bool {
-    if wanted.starts_with(HELP_MARK) {
-        located.contains(wanted)
-    } else {
-        located
-            .split(HELP_MARK)
-            .next()
-            .unwrap_or("")
-            .contains(wanted)
+    let (actual_msg, actual_help) = match located.split_once(HELP_MARK) {
+        Some((m, h)) => (m, Some(h)),
+        None => (located, None),
+    };
+    match wanted.split_once(HELP_MARK) {
+        Some((want_msg, want_help)) => {
+            actual_msg.contains(want_msg) && actual_help.is_some_and(|h| h.contains(want_help))
+        }
+        None => actual_msg.contains(wanted),
     }
 }
 
@@ -155,8 +156,10 @@ fn wanted_in(located: &str, wanted: &str) -> bool {
 fn push_with_help(out: &mut Vec<(usize, String)>, line: usize, text: &str) {
     match text.split_once("// help:") {
         Some((message, help)) => {
-            out.push((line, message.trim().to_string()));
-            out.push((line, format!("{HELP_MARK}{}", help.trim())));
+            out.push((
+                line,
+                format!("{}{HELP_MARK}{}", message.trim(), help.trim()),
+            ));
         }
         None => out.push((line, text.trim().to_string())),
     }
@@ -195,7 +198,10 @@ pub fn parse_directives(source: &str) -> Directives {
                         .collect(),
                 );
             } else if let Some(v) = comment.strip_prefix("leaks:") {
-                d.leaks.extend(parse_leaks(v));
+                match parse_leaks(v) {
+                    Ok(leaks) => d.leaks.extend(leaks),
+                    Err(problem) => d.malformed.push(format!("line {}: {problem}", i + 1)),
+                }
             } else if let Some(v) = comment.strip_prefix("allow:") {
                 if header && v.trim() == "unused" {
                     d.allow_unused = true;
@@ -228,11 +234,16 @@ pub fn parse_directives(source: &str) -> Directives {
                     )),
                 }
             } else if let Some(v) = comment.strip_prefix("caps:") {
-                d.caps.extend(
-                    v.split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty()),
-                );
+                for cap in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if colibri::Cap::ALL.iter().any(|c| c.name() == cap) {
+                        d.caps.push(cap.to_string());
+                    } else {
+                        d.malformed.push(format!(
+                            "line {}: `// caps:` names an unknown capability `{cap}`",
+                            i + 1
+                        ));
+                    }
+                }
             } else {
                 rest = &rest[pos + 2..];
                 continue;
@@ -243,8 +254,10 @@ pub fn parse_directives(source: &str) -> Directives {
     d
 }
 
+const MAX_LEAK_REPEAT: usize = 10_000;
+
 /// The objects a `// leaks:` directive names: `Node, Node` or `Node x2`.
-fn parse_leaks(text: &str) -> Vec<String> {
+fn parse_leaks(text: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for item in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let counted = item.rsplit_once(" x").and_then(|(name, n)| {
@@ -252,11 +265,16 @@ fn parse_leaks(text: &str) -> Vec<String> {
             Some((name.trim(), n))
         });
         match counted {
+            Some((_, n)) if n > MAX_LEAK_REPEAT => {
+                return Err(format!(
+                    "`// leaks:` repeat count {n} exceeds the maximum of {MAX_LEAK_REPEAT}"
+                ));
+            }
             Some((name, n)) => out.extend(std::iter::repeat_n(name.to_string(), n)),
             None => out.push(item.to_string()),
         }
     }
-    out
+    Ok(out)
 }
 
 /// A position in a golden test: the file (relative to the test's folder; empty for a test that
@@ -481,9 +499,8 @@ fn golden_vm(
         builder = builder.feature(feature);
     }
     for cap in caps {
-        match colibri::Cap::ALL.into_iter().find(|c| c.name() == cap) {
-            Some(cap) => builder = builder.allow(cap),
-            None => panic!("`// caps:` names an unknown capability `{cap}`"),
+        if let Some(cap) = colibri::Cap::ALL.into_iter().find(|c| c.name() == cap) {
+            builder = builder.allow(cap);
         }
     }
     // A fake clock that never sleeps: the event loop jumps to the next due wake.
@@ -743,24 +760,30 @@ pub fn check_package(p: &PackageDirectives, outcome: &Outcome) -> Result<(), Str
     match outcome {
         Outcome::CompileErrors { errors, warnings } => {
             let mut problems = Vec::new();
+            let mut used = vec![false; errors.len()];
             for (file, line, text) in &errors_wanted {
-                if !errors
-                    .iter()
-                    .any(|(f, l, m)| f == file && l == line && wanted_in(m, text))
-                {
+                if let Some(idx) = errors.iter().enumerate().position(|(i, (f, l, m))| {
+                    !used[i] && f == file && l == line && wanted_in(m, text)
+                }) {
+                    used[idx] = true;
+                } else {
                     problems.push(format!(
                         "expected error on {} containing {text:?}",
                         at(file, *line)
                     ));
                 }
             }
-            for (file, line, msg) in errors {
-                if !errors_wanted
-                    .iter()
-                    .any(|(f, l, t)| f == file && l == line && wanted_in(msg, t))
-                {
-                    problems.push(format!("unexpected error on {}: {msg}", at(file, *line)));
+            for (i, (file, line, msg)) in errors.iter().enumerate() {
+                if used[i] {
+                    continue;
                 }
+                if errors_wanted
+                    .iter()
+                    .any(|(f, l, text)| f == file && l == line && wanted_in(msg, text))
+                {
+                    continue;
+                }
+                problems.push(format!("unexpected error on {}: {msg}", at(file, *line)));
             }
             problems.extend(compare_warnings(&warnings_wanted, &allow_unused, warnings));
             finish(problems)
@@ -870,27 +893,35 @@ fn compare_warnings(
         }
     };
     let mut problems = Vec::new();
+    let mut used = vec![false; actual.len()];
     for (file, line, text) in expected {
-        if !actual
+        if let Some(idx) = actual
             .iter()
-            .any(|(f, l, m)| f == file && l == line && wanted_in(m, text))
+            .enumerate()
+            .position(|(i, (f, l, m))| !used[i] && f == file && l == line && wanted_in(m, text))
         {
+            used[idx] = true;
+        } else {
             problems.push(format!(
                 "expected warning on {} containing {text:?}",
                 at(file, *line)
             ));
         }
     }
-    for (file, line, msg) in actual {
+    for (i, (file, line, msg)) in actual.iter().enumerate() {
+        if used[i] {
+            continue;
+        }
+        if expected
+            .iter()
+            .any(|(f, l, text)| f == file && l == line && wanted_in(msg, text))
+        {
+            continue;
+        }
         if is_unused_code_lint(msg) && allow_unused.contains(&file.as_str()) {
             continue;
         }
-        if !expected
-            .iter()
-            .any(|(f, l, t)| f == file && l == line && wanted_in(msg, t))
-        {
-            problems.push(format!("unexpected warning on {}: {msg}", at(file, *line)));
-        }
+        problems.push(format!("unexpected warning on {}: {msg}", at(file, *line)));
     }
     problems
 }
@@ -1220,5 +1251,53 @@ mod tests {
         assert!(check(&d, &both).is_ok());
         let no_warning = errors(&[(1, "bad thing")]);
         assert!(check(&d, &no_warning).is_err());
+    }
+
+    #[test]
+    fn identical_errors_and_warnings_match_one_to_one() {
+        let one_err = parse_directives("a // error: boom\n");
+        let two_actual = errors(&[(1, "boom"), (1, "boom")]);
+        // One inline directive can cover two matching errors on the same line (e.g. two bad args),
+        // but a distinct unexpected error on the same line still fails.
+        assert!(check(&one_err, &two_actual).is_ok());
+        assert!(check(&one_err, &errors(&[(1, "boom"), (1, "other")])).is_err());
+        let mut two_expected = parse_directives("a // error: boom\n");
+        two_expected.errors.push((1, "boom".to_string()));
+        assert!(check(&two_expected, &two_actual).is_ok());
+        // Two expectations cannot both be satisfied by a single actual diagnostic.
+        assert!(check(&two_expected, &errors(&[(1, "boom")])).is_err());
+
+        let mut one_warn = parse_directives("a // warning: odd\n");
+        assert!(check(&one_warn, &compiled_with(&[(1, "odd"), (1, "other")])).is_err());
+        one_warn.warnings.push((1, "odd".to_string()));
+        assert!(check(&one_warn, &compiled_with(&[(1, "odd"), (1, "odd")])).is_ok());
+        assert!(check(&one_warn, &compiled_with(&[(1, "odd")])).is_err());
+    }
+
+    #[test]
+    fn error_with_help_counts_as_one_diagnostic_and_checks_both_parts() {
+        let d = parse_directives("a // error: bad call // help: try bar\n");
+        assert_eq!(d.errors.len(), 1);
+        assert!(check(&d, &errors(&[(1, "bad call\nhelp: try bar")])).is_ok());
+        assert!(check(&d, &errors(&[(1, "bad call")])).is_err());
+        assert!(check(&d, &errors(&[(1, "bad call\nhelp: try baz")])).is_err());
+    }
+
+    #[test]
+    fn unknown_caps_and_excessive_leaks_become_malformed_directives() {
+        let bad_cap = parse_directives("// caps: bogus\nfn main() {}\n");
+        assert!(bad_cap.caps.is_empty());
+        assert_eq!(bad_cap.malformed.len(), 1);
+        assert!(bad_cap.malformed[0].contains("unknown capability"));
+        let outcome = run_golden(
+            Path::new("bad_cap.colibri"),
+            "// caps: bogus\nfn main() {}\n",
+        );
+        assert!(check(&bad_cap, &outcome).is_err());
+
+        let big_leaks = parse_directives("// leaks: Node x10001\nfn main() {}\n");
+        assert!(big_leaks.leaks.is_empty());
+        assert_eq!(big_leaks.malformed.len(), 1);
+        assert!(big_leaks.malformed[0].contains("exceeds the maximum"));
     }
 }

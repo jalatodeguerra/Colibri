@@ -261,3 +261,85 @@ for x in items { print(x) }
           (arguments
             (argument
               (identifier))))))))
+
+==================
+named and rest enum variant patterns
+==================
+
+match cmd {
+    .Move(dx: 0, dy: y) => y
+    .Move(dx: 1, ..) => 100
+    .Resize(..) => 0
+    .Tuple(0, ..) => -1
+    .Status(ok: true, err: _) => 1
+}
+if let ApiStatus { ok: true, .. } = st { print(1) }
+
+---
+
+(source_file
+  (expression_statement
+    (match_expression
+      (identifier)
+      (match_block
+        (match_arm
+          (variant_pattern
+            (pattern_path
+              (identifier))
+            (variant_field_pattern
+              (identifier)
+              (integer_literal))
+            (variant_field_pattern
+              (identifier)
+              (identifier)))
+          (identifier))
+        (match_arm
+          (variant_pattern
+            (pattern_path
+              (identifier))
+            (variant_field_pattern
+              (identifier)
+              (integer_literal))
+            (rest_pattern))
+          (integer_literal))
+        (match_arm
+          (variant_pattern
+            (pattern_path
+              (identifier))
+            (rest_pattern))
+          (integer_literal))
+        (match_arm
+          (variant_pattern
+            (pattern_path
+              (identifier))
+            (integer_literal)
+            (rest_pattern))
+          (unary_expression
+            (integer_literal)))
+        (match_arm
+          (variant_pattern
+            (pattern_path
+              (identifier))
+            (variant_field_pattern
+              (identifier)
+              (boolean_literal))
+            (variant_field_pattern
+              (identifier)
+              (wildcard_pattern)))
+          (integer_literal)))))
+  (expression_statement
+    (if_let_expression
+      (struct_pattern
+        (identifier)
+        (field_pattern
+          (identifier)
+          (boolean_literal))
+        (rest_pattern))
+      (identifier)
+      (block
+        (expression_statement
+          (call_expression
+            (identifier)
+            (arguments
+              (argument
+                (integer_literal)))))))))

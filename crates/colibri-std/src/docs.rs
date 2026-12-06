@@ -148,6 +148,11 @@ const FS: Table = &[
         "Moves to `pos` bytes from the start of the file. A file opened for appending cannot seek.",
     ),
     (
+        "File.seek_end",
+        "Moves to `offset` bytes from the end of the file and returns the new position. A file opened for appending cannot seek.",
+    ),
+    ("File.len", "The size of the open file in bytes."),
+    (
         "File.position",
         "The number of bytes from the start of the file where the next read or write happens.",
     ),
@@ -446,7 +451,7 @@ const MATH: Table = &[
 const RAND: Table = &[
     (
         "Rng",
-        "A random number generator of your own, independent of the one the module's functions share. The same seed gives the same sequence on every system and in every release.",
+        "A random number generator of your own, independent of the one the module's functions share. The same seed gives the same sequence on every system and in every release. `rand` is a fast, non-cryptographic PRNG (not for passwords, keys, or security tokens).",
     ),
     (
         "Rng.new",
@@ -698,7 +703,7 @@ const REGEX: Table = &[
     ("Match.end", "The offset after its last byte."),
     (
         "Regex",
-        "A compiled pattern, from `compile`. The syntax is the one of the Rust `regex` crate; it takes time linear in the text and has no look-around and no back-references. Copies of a `Regex` share it. A `Regex` cannot be sent to a task: compile the pattern inside the task, once for each task.",
+        "A compiled pattern, from `compile`. The syntax is the one of the Rust `regex` crate; it takes time linear in the text and has no look-around and no back-references. Copies of a `Regex` share it, and compiled patterns are thread-safe: a `Regex` can be captured by `task.run`, returned from a task, sent through a `Channel`, or stored in `Shared` without recompiling.",
     ),
     (
         "Regex.is_match",
@@ -860,16 +865,174 @@ const HTTP: Table = &[
         "The same response with its body as text, replacing bytes that are not UTF-8.",
     ),
     (
+        "Options",
+        "Per-request options for `Client.request` and `Client.request_stream`. Get an empty one from `options` and set the fields you need.",
+    ),
+    (
+        "Options.headers",
+        "Headers to send with this request; entries here override default headers of the `Client` with the same name (case-insensitively).",
+    ),
+    (
+        "Options.body",
+        "The request body as text (empty sends no body).",
+    ),
+    (
+        "Options.timeout",
+        "Optional timeout in seconds for this request alone (`none` uses the client's timeout; `0.0` means no timeout).",
+    ),
+    (
+        "Client",
+        "A reusable HTTP client with a connection pool of its own, optional base URL, default headers, and request limits. Create one with `client`. Methods wait without blocking other coroutines.",
+    ),
+    (
+        "Client.set_base_url",
+        "Sets the base URL joined onto relative paths passed to `get`, `post`, `request`, `get_stream` and `request_stream` (an empty string clears it). Full `http://` or `https://` URLs are used as given.",
+    ),
+    (
+        "Client.set_header",
+        "Sets a default header sent with every request on this client (case-insensitively replacing any earlier default header with the same name). Per-request headers override it.",
+    ),
+    (
+        "Client.remove_header",
+        "Removes a default header by name (case-insensitively). Does nothing if absent.",
+    ),
+    (
+        "Client.set_timeout",
+        "Sets the default timeout in seconds for requests on this client (30 seconds at first; `0` means no timeout). For `get_stream` and `request_stream` it covers connecting and the head only.",
+    ),
+    (
+        "Client.set_max_redirects",
+        "Sets the maximum number of redirects followed per request (10 at first; `0` disables following redirects and returns the redirect response as data).",
+    ),
+    (
+        "Client.set_max_bytes",
+        "Sets the maximum response body size in bytes for buffered requests (`get`, `post`, `request`; 64 MiB at first). Larger bodies fail with `Error.TooLarge`.",
+    ),
+    (
+        "Client.set_allow_loopback",
+        "Controls whether requests (and redirects or DNS resolutions) may target loopback addresses (`localhost`, `127.0.0.0/8`, `::1`); `true` by default.",
+    ),
+    (
+        "Client.get",
+        "Gets `path_or_url` (joined onto `base_url` if relative) using the client's default headers, timeout and limits.",
+    ),
+    (
+        "Client.post",
+        "Posts `body` to `path_or_url`, adding `Content-Type: text/plain; charset=utf-8` unless the client already has a default `Content-Type` header.",
+    ),
+    (
+        "Client.request",
+        "Sends a request with `method`, `path_or_url`, and per-request `Options` (headers merged on top of defaults, body, and optional timeout override).",
+    ),
+    (
+        "Client.get_stream",
+        "Gets `path_or_url` and returns a `StreamResponse` as soon as the status and headers arrive.",
+    ),
+    (
+        "Client.request_stream",
+        "Like `request`, returning a `StreamResponse` as soon as the head arrives.",
+    ),
+    (
+        "client",
+        "Creates a new `Client` with its own connection pool and default settings.",
+    ),
+    (
+        "options",
+        "Empty `Options`: no headers, empty body, no timeout override.",
+    ),
+    (
         "set_timeout",
         "Sets the time one whole request may take, from connecting to the last byte, for the rest of the program. The default is 30 seconds, and `0` means no timeout. For `get_stream` and `request_stream` it covers connecting and the head of the answer, and never the body.",
     ),
 ];
 
 const ARGS: Table = &[
-    ("Error", "Why `check` refused the arguments."),
+    ("Error", "Why `check` or `Parser` refused the arguments."),
     (
         "Error.UnknownOption",
-        "An option that the program does not know.",
+        "An option that the program does not know (from `check`).",
+    ),
+    (
+        "Error.UnknownFlag",
+        "A flag or option that the parser does not recognize.",
+    ),
+    (
+        "Error.MissingValue",
+        "An option that takes a value was given without one.",
+    ),
+    (
+        "Error.MissingRequired",
+        "A required option was not provided.",
+    ),
+    (
+        "Error.InvalidInt",
+        "An integer option's value could not be parsed as an integer.",
+    ),
+    (
+        "Error.InvalidFloat",
+        "A float option's value could not be parsed as a number.",
+    ),
+    (
+        "Error.TooManyArgs",
+        "Too many positional arguments were provided.",
+    ),
+    ("Error.Other", "Any other argument parsing failure."),
+    (
+        "Parsed",
+        "The parsed command-line arguments returned by `Parser.parse` and `Parser.parse_args`.",
+    ),
+    ("Parsed.flag", "Whether the boolean flag `name` was set."),
+    (
+        "Parsed.option",
+        "The string value of option `name` (or its non-empty default), or `none` if omitted.",
+    ),
+    (
+        "Parsed.int_option",
+        "The integer value of option `name` (or its non-zero default), or `none` if omitted.",
+    ),
+    (
+        "Parsed.positionals",
+        "The positional arguments in order, including everything after `--`.",
+    ),
+    (
+        "Parsed.help_requested",
+        "Whether `-h` or `--help` was given.",
+    ),
+    (
+        "Parser",
+        "A declarative command-line argument parser, created with `parser`. Configure flags, options and positionals, then call `parse` or `parse_args`.",
+    ),
+    (
+        "Parser.flag",
+        "Declares a boolean flag (`--name`, and optionally `-short`).",
+    ),
+    (
+        "Parser.option",
+        "Declares an optional string option (`--name VAL`, `--name=VAL`, and optionally `-short VAL`), with an optional non-empty `default`.",
+    ),
+    (
+        "Parser.required_option",
+        "Declares a required string option (`--name VAL`, `--name=VAL`, and optionally `-short VAL`). Missing it is `Error.MissingRequired` unless help is requested.",
+    ),
+    (
+        "Parser.int_option",
+        "Declares an integer option (`--name N`, `--name=N`, and optionally `-short N`), with an optional non-zero `default`. Non-integer values fail with `Error.InvalidInt`.",
+    ),
+    (
+        "Parser.positional",
+        "Declares a named positional argument for `help_text` formatting.",
+    ),
+    (
+        "Parser.help_text",
+        "Generates formatted `Usage: ...`, `Arguments:` and `Options:` help text, automatically including `-h, --help`.",
+    ),
+    (
+        "Parser.parse",
+        "Parses an explicit argument list (`argv`), handling `--flag`, `-f`, combined boolean short flags like `-vf`, `--opt val`, `--opt=val`, `-o val`, `--`, and `-h`/`--help`.",
+    ),
+    (
+        "Parser.parse_args",
+        "Parses the program's own arguments (the same list `args.list()` returns).",
     ),
     (
         "check",
@@ -894,6 +1057,10 @@ const ARGS: Table = &[
     (
         "positional_with",
         "Like `positional`, with the options that take the next word as their value when it is written after a space (`--out file`) listed in `value_options`.",
+    ),
+    (
+        "parser",
+        "Creates a new declarative `Parser` with program `name` and optional `about` description.",
     ),
 ];
 
@@ -1296,6 +1463,44 @@ const DATETIME: Table = &[
         "DateTime.offset",
         "The seconds east of UTC the other fields are written in: `3600` for UTC+1, `0` for UTC.",
     ),
+    (
+        "DateTime.to_iso",
+        "The time as ISO 8601, `2026-01-02T03:04:05Z` or with an offset such as `+02:00`, and with a fraction of a second when there is one.",
+    ),
+    (
+        "DateTime.format",
+        "Writes the time as the pattern says, with the specifiers of `datetime.format`. An unknown specifier is a panic.",
+    ),
+    (
+        "DateTime.to_unix",
+        "Seconds since 1 January 1970 UTC, with the fraction.",
+    ),
+    ("DateTime.to_utc", "The same moment written in UTC."),
+    (
+        "DateTime.to_local",
+        "The same moment written with the offset of the local time zone.",
+    ),
+    (
+        "DateTime.with_offset",
+        "The same moment written with an offset of `seconds` east of UTC. The offset must be less than a day either way (at most 86399 seconds); a larger one is a panic.",
+    ),
+    (
+        "DateTime.add_seconds",
+        "The time `seconds` later (earlier for a negative number), with the same offset.",
+    ),
+    (
+        "DateTime.add_days",
+        "The time `days` days (of 86,400 seconds) later (earlier for a negative number), with the same offset.",
+    ),
+    (
+        "DateTime.diff",
+        "The seconds from `other` to `self`: positive when `self` is later.",
+    ),
+    (
+        "DateTime.weekday",
+        "The day of the week: 1 is Monday and 7 is Sunday.",
+    ),
+    ("DateTime.day_of_year", "The day of the year, from 1."),
     ("now", "The current time in UTC."),
     (
         "now_local",
@@ -1404,6 +1609,18 @@ const HASH: Table = &[
         "sha256_hex",
         "The SHA-256 digest of `data` as 64 lower-case hexadecimal digits.",
     ),
+    (
+        "hmac_sha256",
+        "The HMAC-SHA-256 authentication code (RFC 2104) of `data` under `key`, 32 bytes.",
+    ),
+    (
+        "hmac_sha256_hex",
+        "The HMAC-SHA-256 authentication code of `data` under `key` as 64 lower-case hexadecimal digits.",
+    ),
+    (
+        "constant_time_eq",
+        "Whether `a` and `b` hold the same bytes, comparing every byte without stopping early when their lengths match.",
+    ),
 ];
 
 const CSV: Table = &[
@@ -1422,7 +1639,7 @@ const CSV: Table = &[
     ),
     (
         "parse",
-        "Reads CSV text (RFC 4180) as a list of records, each a list of fields. Line ends can be CRLF, LF or a lone CR, quoted fields may hold separators, doubled quotes and line breaks, and blank lines are skipped.",
+        "Reads CSV text (RFC 4180) as a list of records, each a list of fields, using `separator` (`,` by default; one character such as `\";\"` or `\"\\t\"`). Line ends can be CRLF, LF or a lone CR, quoted fields may hold separators, doubled quotes and line breaks, and blank lines are skipped.",
     ),
     (
         "parse_with",
@@ -1430,7 +1647,7 @@ const CSV: Table = &[
     ),
     (
         "parse_rows",
-        "Reads CSV text whose first record is the header, as one map for each other record from column name to field.",
+        "Reads CSV text whose first record is the header, using `separator` (`,` by default), as one map for each other record from column name to field.",
     ),
     ("parse_rows_with", "Like `parse_rows`, with the separator."),
     (
@@ -1454,7 +1671,7 @@ const TOML: Table = &[
     ),
     (
         "Error.Unsupported",
-        "The type cannot be read from TOML: a class, a function.",
+        "The type or value cannot be read from or written to TOML: a class, a function, `null`, a non-finite float, or a non-map root.",
     ),
     (
         "parse",
@@ -1506,29 +1723,41 @@ const LOG: Table = &[
         "Error.InvalidLevel",
         "The level is not `debug`, `info`, `warn` or `error` (or `off`, for the minimum).",
     ),
-    ("debug", "Logs a message at the `debug` level, the lowest."),
+    (
+        "debug",
+        "Logs a message at the `debug` level, the lowest, with optional `key=value` `fields` (`none` by default).",
+    ),
     (
         "debug_with",
         "Logs at the `debug` level with `key=value` fields after the message.",
     ),
-    ("info", "Logs a message at the `info` level."),
+    (
+        "info",
+        "Logs a message at the `info` level, with optional `key=value` `fields` (`none` by default).",
+    ),
     (
         "info_with",
         "Logs at the `info` level with `key=value` fields after the message.",
     ),
-    ("warn", "Logs a message at the `warn` level."),
+    (
+        "warn",
+        "Logs a message at the `warn` level, with optional `key=value` `fields` (`none` by default).",
+    ),
     (
         "warn_with",
         "Logs at the `warn` level with `key=value` fields after the message.",
     ),
-    ("error", "Logs a message at the `error` level, the highest."),
+    (
+        "error",
+        "Logs a message at the `error` level, the highest, with optional `key=value` `fields` (`none` by default).",
+    ),
     (
         "error_with",
         "Logs at the `error` level with `key=value` fields after the message.",
     ),
     (
         "log",
-        "Logs at the level given by name. An unknown level is `Error.InvalidLevel`.",
+        "Logs at the level given by name, with optional `key=value` `fields` (`none` by default). An unknown level is `Error.InvalidLevel`.",
     ),
     ("log_with", "Like `log`, with fields."),
     (
@@ -1575,6 +1804,34 @@ const URL: Table = &[
     ("Url.path", "The path; it can be empty."),
     ("Url.query", "The query without its `?`, or `none`."),
     ("Url.fragment", "The fragment without its `#`, or `none`."),
+    (
+        "Url.format",
+        "Writes this `Url` back as text. It does not encode: a part that would not read back is `Error.Syntax`, so `url.encode` the parts first.",
+    ),
+    (
+        "Url.query_params",
+        "Parses the query into decoded `(key, value)` pairs in order, or an empty list when there is no query.",
+    ),
+    (
+        "Url.query_map",
+        "Parses the query into a `Map` (keeping the first value for repeated keys), or an empty `Map` when there is no query.",
+    ),
+    (
+        "Url.query_param",
+        "The decoded value of the first query parameter named `name`, or `none` when absent.",
+    ),
+    (
+        "Url.with_path",
+        "A copy of this `Url` with `path` replaced.",
+    ),
+    (
+        "Url.with_query",
+        "A copy of this `Url` with `query` replaced (pass `none` to clear it).",
+    ),
+    (
+        "Url.with_fragment",
+        "A copy of this `Url` with `fragment` replaced (pass `none` to clear it).",
+    ),
     (
         "parse",
         "Reads an absolute URL, one with a scheme, following RFC 3986 strictly. A space, a non-ASCII character or a `%` without two hex digits is `Error.Syntax`.",
@@ -1645,15 +1902,15 @@ const GZIP: Table = &[
     ("Error.Other", "Any other failure to read or write a file."),
     (
         "compress",
-        "The gzip data of `data`, at level 6. The header holds no time and no name, so the same bytes always give the same output.",
+        "The gzip data of `data`, at `level` (from 0, stored, to 9; 6 by default; an out-of-range level is a panic). The header holds no time and no name, so the same bytes always give the same output.",
     ),
     (
         "compress_level",
-        "Like `compress` at a level from 0 (stored, not compressed) to 9.",
+        "Like `compress` at a level from 0 (stored, not compressed) to 9, returning `Error.Argument` if out of range.",
     ),
     (
         "decompress",
-        "The bytes inside gzip data, or inside several gzip members one after the other. The result may be at most 256 MiB, or the data is `Error.TooLarge`.",
+        "The bytes inside gzip data, or inside several gzip members one after the other. The result may be at most `max_bytes` (256 MiB by default), or the data is `Error.TooLarge`.",
     ),
     (
         "decompress_up_to",
@@ -1665,7 +1922,7 @@ const GZIP: Table = &[
     ),
     (
         "decompress_file",
-        "Decompresses the file `from` into the file `to`, with the limit of `decompress`.",
+        "Decompresses the file `from` into the file `to`, with a limit of `max_bytes` (256 MiB by default).",
     ),
     (
         "decompress_file_up_to",
@@ -1725,7 +1982,7 @@ const ZIP: Table = &[
     ),
     (
         "read",
-        "The content of the entry with that name (the last, when several have it), checked against its CRC-32. An entry that expands to more than 256 MiB is `Error.TooLarge`.",
+        "The content of the entry with that name (the last, when several have it), checked against its CRC-32. An entry that expands to more than `max_bytes` (256 MiB by default) is `Error.TooLarge`.",
     ),
     (
         "read_up_to",
@@ -1736,14 +1993,17 @@ const ZIP: Table = &[
         "An archive of the members. The names are checked as `extract_file` checks them, and the times are fixed, so the same members give the same archive.",
     ),
     ("list_file", "Like `list`, for the archive in a file."),
-    ("read_file", "Like `read`, for the archive in a file."),
+    (
+        "read_file",
+        "Like `read`, for the archive in a file, with a limit of `max_bytes` (256 MiB by default).",
+    ),
     (
         "read_file_up_to",
         "Like `read_up_to`, for the archive in a file.",
     ),
     (
         "extract_file",
-        "Writes every entry of the archive in the file below `folder`, which is made when it is missing. All the names are checked before anything is written; one that is empty, absolute, has a `..` part or a backslash, or is a name Windows cannot keep is `Error.Unsafe`. Nothing is written through a symbolic link. All the entries together may expand to at most 256 MiB.",
+        "Writes every entry of the archive in the file below `folder`, which is made when it is missing. All the names are checked before anything is written; one that is empty, absolute, has a `..` part or a backslash, or is a name Windows cannot keep is `Error.Unsafe`. Nothing is written through a symbolic link. All the entries together may expand to at most `max_bytes` (256 MiB by default).",
     ),
     (
         "extract_file_up_to",

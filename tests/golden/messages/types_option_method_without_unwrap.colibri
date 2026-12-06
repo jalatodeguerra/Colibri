@@ -1,4 +1,4 @@
 fn main() {
     let o: str? = some("a")
-    print(o.len())  // error: `str?` has no method `len` // help: the value may be `none`: unwrap it first (`if let some(v) = x`, `x or default`, `x.expect("message")`) to call `len`; an optional itself has: is_some, is_none, expect, map, and_then, clone
+    print(o.len())  // error: `str?` has no method `len` // help: the value may be `none`: unwrap it first (`if let some(v) = x`, `x or default`, `x.expect("message")`) to call `len`; an optional itself has: is_some, is_none, expect, map, and_then, flatten, clone
 }

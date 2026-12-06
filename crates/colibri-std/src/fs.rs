@@ -63,14 +63,21 @@ fn unix_seconds(time: std::time::SystemTime) -> f64 {
 /// Every entry below `dir`, as paths relative to `root` with `/` separators. Symlinks are
 /// listed but never entered, so a link cycle cannot loop.
 fn walk_into(root: &Path, dir: &Path, out: &mut Vec<String>) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let rel = path.strip_prefix(root).unwrap_or(&path);
-        let parts: Vec<_> = rel.iter().map(|p| p.to_string_lossy()).collect();
-        out.push(parts.join("/"));
-        if entry.file_type()?.is_dir() {
-            walk_into(root, &path, out)?;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let mut subdirs = Vec::new();
+        for entry in std::fs::read_dir(&cur)? {
+            let entry = entry?;
+            let path = entry.path();
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            let parts: Vec<_> = rel.iter().map(|p| p.to_string_lossy()).collect();
+            out.push(parts.join("/"));
+            if entry.file_type()?.is_dir() {
+                subdirs.push(path);
+            }
+        }
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
         }
     }
     Ok(())
@@ -377,12 +384,17 @@ fn copy_tree(from: &str, to: &str) -> Result<(), TypedError> {
             "cannot copy `{from}`: not a folder (use `fs.copy` for a file)"
         )));
     }
-    if let Ok(existing) = std::fs::metadata(dst)
-        && !existing.is_dir()
-    {
-        return Err(Kind::NotADirectory.error(format!(
-            "cannot copy `{from}` to `{to}`: `{to}` is not a folder"
-        )));
+    if let Ok(existing) = std::fs::symlink_metadata(dst) {
+        if existing.file_type().is_symlink() {
+            return Err(Kind::NotADirectory.error(format!(
+                "cannot copy `{from}` to `{to}`: `{to}` is a symbolic link"
+            )));
+        }
+        if !existing.is_dir() {
+            return Err(Kind::NotADirectory.error(format!(
+                "cannot copy `{from}` to `{to}`: `{to}` is not a folder"
+            )));
+        }
     }
     if resolved_for_compare(dst).starts_with(resolved_for_compare(src)) {
         return Err(Kind::Other.error(format!(
@@ -392,33 +404,61 @@ fn copy_tree(from: &str, to: &str) -> Result<(), TypedError> {
     copy_dir(src, dst)
 }
 
+enum CopyItem {
+    Dir {
+        src: std::path::PathBuf,
+        dst: std::path::PathBuf,
+    },
+    Entry {
+        entry: Box<std::fs::DirEntry>,
+        dst: std::path::PathBuf,
+    },
+}
+
 fn copy_dir(src: &Path, dst: &Path) -> Result<(), TypedError> {
-    let shown = script_path(src);
-    std::fs::create_dir_all(dst).map_err(|e| fail("create the folder", &script_path(dst), &e))?;
-    let mut entries = Vec::new();
-    for entry in std::fs::read_dir(src).map_err(|e| fail("list", &shown, &e))? {
-        entries.push(entry.map_err(|e| fail("list", &shown, &e))?);
-    }
-    // In name order, so the same tree fails at the same entry on every system.
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        let from_text = script_path(&from);
-        let kind = entry
-            .file_type()
-            .map_err(|e| fail("copy", &from_text, &e))?;
-        if kind.is_symlink() {
-            copy_link(&from, &to)?;
-        } else if kind.is_dir() {
-            clear_link(&to)?;
-            copy_dir(&from, &to)?;
-        } else if kind.is_file() {
-            copy_file(&from, &to)?;
-        } else {
-            return Err(Kind::Other.error(format!(
-                "cannot copy `{from_text}`: it is not a file, a folder or a symbolic link"
-            )));
+    let mut stack = vec![CopyItem::Dir {
+        src: src.to_path_buf(),
+        dst: dst.to_path_buf(),
+    }];
+    while let Some(item) = stack.pop() {
+        match item {
+            CopyItem::Dir { src, dst } => {
+                let shown = script_path(&src);
+                std::fs::create_dir_all(&dst)
+                    .map_err(|e| fail("create the folder", &script_path(&dst), &e))?;
+                let mut entries = Vec::new();
+                for entry in std::fs::read_dir(&src).map_err(|e| fail("list", &shown, &e))? {
+                    entries.push(entry.map_err(|e| fail("list", &shown, &e))?);
+                }
+                // In name order, so the same tree fails at the same entry on every system.
+                entries.sort_by_key(|entry| entry.file_name());
+                for entry in entries.into_iter().rev() {
+                    let to = dst.join(entry.file_name());
+                    stack.push(CopyItem::Entry {
+                        entry: Box::new(entry),
+                        dst: to,
+                    });
+                }
+            }
+            CopyItem::Entry { entry, dst: to } => {
+                let from = entry.path();
+                let from_text = script_path(&from);
+                let kind = entry
+                    .file_type()
+                    .map_err(|e| fail("copy", &from_text, &e))?;
+                if kind.is_symlink() {
+                    copy_link(&from, &to)?;
+                } else if kind.is_dir() {
+                    clear_link(&to)?;
+                    stack.push(CopyItem::Dir { src: from, dst: to });
+                } else if kind.is_file() {
+                    copy_file(&from, &to)?;
+                } else {
+                    return Err(Kind::Other.error(format!(
+                        "cannot copy `{from_text}`: it is not a file, a folder or a symbolic link"
+                    )));
+                }
+            }
         }
     }
     Ok(())
@@ -444,6 +484,31 @@ fn copy_link(from: &Path, to: &Path) -> Result<(), TypedError> {
     // What the link pointed at in the source decides, on Windows, which kind of link it is.
     let to_dir = std::fs::metadata(from).is_ok_and(|m| m.is_dir());
     make_symlink(&target, to, to_dir).map_err(|e| symlink_error(&to_text, &e))
+}
+
+fn validate_temp_prefix(prefix: &str) -> Result<(), TypedError> {
+    if prefix.contains(['/', '\\']) {
+        return Err(Kind::Other.error(format!(
+            "cannot make a temporary folder: the prefix `{prefix}` has a path separator"
+        )));
+    }
+    if prefix.contains(':') {
+        return Err(Kind::Other.error(format!(
+            "cannot make a temporary folder: the prefix `{prefix}` has a `:`"
+        )));
+    }
+    if prefix.contains("..") {
+        return Err(Kind::Other.error(format!(
+            "cannot make a temporary folder: the prefix `{prefix}` has `..`"
+        )));
+    }
+    if prefix.chars().any(char::is_control) {
+        return Err(Kind::Other.error(format!(
+            "cannot make a temporary folder: the prefix `{}` has a control character",
+            prefix.escape_debug()
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
@@ -511,11 +576,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         "make_temp_dir",
         ["prefix"],
         |cx: &mut Ctx, prefix: String| {
-            if prefix.contains(['/', '\\']) {
-                return Err(Kind::Other.error(format!(
-                    "cannot make a temporary folder: the prefix `{prefix}` has a path separator"
-                )));
-            }
+            validate_temp_prefix(&prefix)?;
             let base = crate::os::temp_dir_of(cx);
             let mut last = None;
             for _ in 0..100 {
@@ -587,10 +648,15 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             }
             let magnitude = std::time::Duration::from_secs_f64(seconds.abs());
             let time = if seconds >= 0.0 {
-                std::time::UNIX_EPOCH + magnitude
+                std::time::UNIX_EPOCH.checked_add(magnitude)
             } else {
-                std::time::UNIX_EPOCH - magnitude
-            };
+                std::time::UNIX_EPOCH.checked_sub(magnitude)
+            }
+            .ok_or_else(|| {
+                Kind::Other.error(format!(
+                    "cannot set the time of `{path}`: {seconds} is not a usable time"
+                ))
+            })?;
             let file = open_for_times(&path).map_err(|e| fail_set(&e))?;
             file.set_modified(time).map_err(|e| fail_set(&e))
         }
@@ -678,5 +744,31 @@ mod tests {
             shown.contains("AlreadyExists") && !shown.contains("Developer Mode"),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn make_temp_dir_prefix_rejects_drive_prefixes_traversal_and_control_chars() {
+        for bad in ["C:evil", "c:", "a..b", "..", "a\0b", "a\nb", "a/b", "a\\b"] {
+            assert!(super::validate_temp_prefix(bad).is_err(), "{bad:?}");
+        }
+        assert!(super::validate_temp_prefix("job-").is_ok());
+        assert!(super::validate_temp_prefix("").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_refuses_a_symbolic_link_destination() {
+        let base = std::env::temp_dir().join(format!("colibri-copy-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (src, outside, dst_link) = (base.join("src"), base.join("outside"), base.join("dst"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(src.join("a.txt"), "hello").unwrap();
+        std::os::unix::fs::symlink(&outside, &dst_link).unwrap();
+
+        let err = super::copy_tree(src.to_str().unwrap(), dst_link.to_str().unwrap()).unwrap_err();
+        assert!(format!("{err:?}").contains("symbolic link"), "{err:?}");
+        assert!(!outside.join("a.txt").exists());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

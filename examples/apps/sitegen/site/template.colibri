@@ -467,8 +467,7 @@ fn apply_filters(tname: str, line: int, value: str, filters: List[Filter]) -> Re
             v = v.to_lower()
         } else if f.name == "date" {
             if v != "" {
-                let dt = datetime
-                    .parse_iso(v + "T00:00:00Z")
+                let dt = datetime.parse_iso(v + "T00:00:00Z")
                     .context("{tname}:{line}: `{v}` is not a date")?
                 v = datetime.format(dt, f.arg)
             }

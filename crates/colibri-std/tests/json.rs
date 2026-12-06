@@ -358,3 +358,80 @@ fn main() {
 "#);
     assert_eq!(out, "true\ntrue\ntrue\nfalse\ntrue\nsome(1)\nend\n");
 }
+
+#[test]
+fn shared_dag_hits_node_limit_instead_of_hanging() {
+    let out = run(r#"import json
+
+enum Tree { Leaf(int), Node(Tree, Tree) }
+
+fn build_jv(levels: int) -> json.Value {
+    let mut v = json.Value.int(1)
+    for _ in 0..levels {
+        v = json.Value.list([v, v])
+    }
+    return v
+}
+
+fn build_tree(levels: int) -> Tree {
+    let mut t = Tree.Leaf(1)
+    for _ in 0..levels {
+        t = Tree.Node(t, t)
+    }
+    return t
+}
+
+fn main() {
+    let d = build_jv(40)
+    print(json.encode(d).is_err())
+    print(json.pretty(d).is_err())
+    print(d.to_json().is_err())
+    let t = build_tree(40)
+    print(json.encode(t).is_err())
+    print(json.pretty(t).is_err())
+}
+"#);
+    assert_eq!(out, "true\ntrue\ntrue\ntrue\ntrue\n");
+
+    // Two distinct 40-level shared DAGs fail cleanly on `==` and `.hash()` instead of hanging.
+    for expr in ["a == b", "a.equals(b)", "a.hash() == 0"] {
+        let mut vm = colibri::Vm::builder()
+            .stdout(Box::new(std::io::sink()))
+            .build();
+        colibri_std::install(&mut vm).expect("installs");
+        let src = format!(
+            r#"import json
+fn build(levels: int) -> json.Value {{
+    let mut v = json.Value.int(1)
+    for _ in 0..levels {{
+        v = json.Value.list([v, v])
+    }}
+    return v
+}}
+fn main() {{
+    let a = build(40)
+    let b = build(40)
+    print({expr})
+}}
+"#
+        );
+        vm.load_source("app/main.colibri", &src).unwrap();
+        let err = vm.run_main().expect_err("exceeds MAX_NODES").render(false);
+        assert!(err.contains("too many elements"), "{expr}: {err}");
+    }
+}
+
+#[test]
+fn decode_rejects_f32_overflow() {
+    let out = run(r#"import json
+struct F { x: f32 }
+fn main() {
+    print(json.decode[f32]("1e300").is_err())
+    print(json.decode[f32]("-1e300").is_err())
+    print(json.decode[f32]("3.5e38").is_err())
+    print(json.decode[F](r"""{"x": 1e300}""").is_err())
+    print(json.decode[f32]("1.5").expect("ok"))
+}
+"#);
+    assert_eq!(out, "true\ntrue\ntrue\ntrue\n1.5\n");
+}

@@ -1,10 +1,10 @@
 //! Checking the package a document belongs to, with unsaved buffers laid over the files on
 //! disk, and keeping what hover and definition need.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 
 use colibri_check::HostEnv;
 use colibri_check::insight::Insight;
@@ -12,6 +12,7 @@ use colibri_check::package::{
     DiskFs, Entry, LIB_FILE, LoadError, LoadOptions, Loaded, MAIN_FILE, SourceFs,
     is_hidden_or_cache, load_with, normalize, skipped_folder, try_canonical_path,
 };
+use colibri_syntax::ast::{ItemKind, PatKind, TopLevel};
 use colibri_syntax::{Diagnostic, FileId, SourceMap, Span};
 
 /// The manifest's file name.
@@ -49,7 +50,7 @@ pub fn canon(path: &Path) -> PathBuf {
 /// its buffer); the folders the buffers are in are indexed, so a listing or a folder test does
 /// not scan the buffers.
 pub struct Overlay<'a> {
-    buffers: &'a HashMap<PathBuf, String>,
+    buffers: &'a HashMap<PathBuf, Arc<str>>,
     /// For each folder above a buffer: the names of its entries that hold or are a buffer.
     entries: HashMap<PathBuf, Vec<String>>,
     /// The canonical form of the paths asked about so far.
@@ -60,7 +61,7 @@ pub struct Overlay<'a> {
 
 impl<'a> Overlay<'a> {
     /// `buffers` is keyed by canonical path.
-    pub fn new(buffers: &'a HashMap<PathBuf, String>) -> Overlay<'a> {
+    pub fn new(buffers: &'a HashMap<PathBuf, Arc<str>>) -> Overlay<'a> {
         let mut entries: HashMap<PathBuf, Vec<String>> = HashMap::new();
         for path in buffers.keys() {
             let mut cur = path.as_path();
@@ -85,7 +86,7 @@ impl<'a> Overlay<'a> {
     }
 
     /// Only the buffers: no file on the disk is read, or looked for.
-    pub fn sealed(buffers: &'a HashMap<PathBuf, String>) -> Overlay<'a> {
+    pub fn sealed(buffers: &'a HashMap<PathBuf, Arc<str>>) -> Overlay<'a> {
         Overlay {
             disk: false,
             ..Overlay::new(buffers)
@@ -105,7 +106,7 @@ impl<'a> Overlay<'a> {
     }
 
     /// The text of the buffer that is `path`, if there is one.
-    fn buffer(&self, path: &Path) -> Option<&String> {
+    fn buffer(&self, path: &Path) -> Option<&Arc<str>> {
         if self.buffers.is_empty() {
             return None;
         }
@@ -117,7 +118,7 @@ impl SourceFs for Overlay<'_> {
     fn read(&self, path: &Path) -> Result<String, String> {
         COUNTERS.with(|c| c.files_read.set(c.files_read.get() + 1));
         match self.buffer(path) {
-            Some(text) => Ok(text.clone()),
+            Some(text) => Ok(text.to_string()),
             None if self.disk => DiskFs.read(path),
             None => Err(format!("cannot read {}", path.display())),
         }
@@ -205,7 +206,7 @@ pub struct Analysis {
     /// check.
     pub program: Loaded,
     /// What the host provides (the standard library's modules and the client's interfaces).
-    pub host: Rc<HostEnv>,
+    pub host: Arc<HostEnv>,
     /// How the program was read.
     pub spec: Spec,
     /// The canonical path of each file, by `FileId`.
@@ -216,6 +217,9 @@ pub struct Analysis {
     /// not on disk, so no URI names them, nothing is published for them and nothing in them
     /// is edited.
     std_files: HashSet<FileId>,
+    resolved: OnceCell<crate::resolve::Resolution>,
+    line_starts: Vec<OnceCell<Vec<usize>>>,
+    docs: OnceCell<HashMap<Span, String>>,
 }
 
 /// How much work the server on this thread has done: what the tests that bound the cost of a
@@ -244,7 +248,7 @@ impl Analysis {
         diagnostics: Vec<Diagnostic>,
         insight: Insight,
         program: Loaded,
-        host: Rc<HostEnv>,
+        host: Arc<HostEnv>,
         spec: Spec,
     ) -> Analysis {
         COUNTERS.with(|c| c.analyses.set(c.analyses.get() + 1));
@@ -264,6 +268,7 @@ impl Analysis {
             .filter(|(_, meta)| meta.std)
             .map(|(file, _)| file.span.file)
             .collect();
+        let line_starts = (0..canon.len()).map(|_| OnceCell::new()).collect();
         Analysis {
             sources,
             diagnostics,
@@ -274,7 +279,35 @@ impl Analysis {
             canon,
             by_path,
             std_files,
+            resolved: OnceCell::new(),
+            line_starts,
+            docs: OnceCell::new(),
         }
+    }
+
+    /// The resolved name index for this program, built once per analysis.
+    pub fn resolved(&self) -> &crate::resolve::Resolution {
+        self.resolved
+            .get_or_init(|| crate::resolve::resolve(self, None))
+    }
+
+    /// Cached line index for `file`.
+    pub fn line_index(&self, file: FileId) -> crate::convert::LineIndex<'_> {
+        let text = self.sources.text(file);
+        if let Some(cell) = self.line_starts.get(file.0 as usize) {
+            let starts = cell.get_or_init(|| crate::convert::line_starts(text));
+            crate::convert::LineIndex::with_starts(text, starts)
+        } else {
+            crate::convert::LineIndex::new(text)
+        }
+    }
+
+    /// The `///` doc comment attached to the declaration whose identifier is at `def`, if any.
+    pub fn doc_comment(&self, def: Span) -> Option<&str> {
+        self.docs
+            .get_or_init(|| collect_docs(&self.program))
+            .get(&def)
+            .map(String::as_str)
     }
 
     /// Every file of the program that is on disk (or a buffer), with its canonical path.
@@ -353,9 +386,99 @@ fn empty_program() -> Loaded {
     }
 }
 
+/// Collects `///` doc comments from all AST declarations, keyed by identifier `Span`.
+fn collect_docs(program: &Loaded) -> HashMap<Span, String> {
+    let mut out = HashMap::new();
+    for file in &program.files {
+        for top in &file.items {
+            let TopLevel::Item(item) = top else { continue };
+            match &item.kind {
+                ItemKind::Fn(f) => {
+                    if let Some(doc) = &item.doc {
+                        out.insert(f.name.span, doc.clone());
+                    }
+                }
+                ItemKind::Struct(s) => {
+                    if let Some(doc) = &item.doc {
+                        out.insert(s.name.span, doc.clone());
+                    }
+                    for field in &s.fields {
+                        if let Some(doc) = &field.doc {
+                            out.insert(field.name.span, doc.clone());
+                        }
+                    }
+                }
+                ItemKind::Enum(e) => {
+                    if let Some(doc) = &item.doc {
+                        out.insert(e.name.span, doc.clone());
+                    }
+                    for variant in &e.variants {
+                        if let Some(doc) = &variant.doc {
+                            out.insert(variant.name.span, doc.clone());
+                        }
+                    }
+                }
+                ItemKind::Interface(i) => {
+                    if let Some(doc) = &item.doc {
+                        out.insert(i.name.span, doc.clone());
+                    }
+                    for m in &i.items {
+                        if let ItemKind::Fn(f) = &m.kind
+                            && let Some(doc) = &m.doc
+                        {
+                            out.insert(f.name.span, doc.clone());
+                        }
+                    }
+                }
+                ItemKind::Impl(imp) => {
+                    for m in &imp.items {
+                        if let ItemKind::Fn(f) = &m.kind
+                            && let Some(doc) = &m.doc
+                        {
+                            out.insert(f.name.span, doc.clone());
+                        }
+                    }
+                }
+                ItemKind::TypeAlias(t) => {
+                    if let Some(doc) = &item.doc {
+                        out.insert(t.name.span, doc.clone());
+                    }
+                }
+                ItemKind::Binding(b) => {
+                    if let Some(doc) = &item.doc {
+                        match &b.pat.kind {
+                            PatKind::Ident(id) => {
+                                out.insert(id.span, doc.clone());
+                            }
+                            _ => {
+                                let mut names = Vec::new();
+                                crate::symbols::pattern_names(&b.pat, &mut names);
+                                for (_, span) in names {
+                                    out.insert(span, doc.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                ItemKind::Extern(block) => {
+                    for m in &block.items {
+                        if let ItemKind::Fn(f) = &m.kind
+                            && let Some(doc) = &m.doc
+                        {
+                            out.insert(f.name.span, doc.clone());
+                        }
+                    }
+                }
+                ItemKind::Import(_) | ItemKind::Test(_) | ItemKind::Error => {}
+            }
+        }
+    }
+    out
+}
+
 /// The canonical text of the standard library's interfaces, built once.
 fn std_interface_texts() -> &'static [String] {
-    static TEXTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    static TEXTS: OnceLock<Vec<String>> = OnceLock::new();
     TEXTS.get_or_init(|| {
         colibri_std::interfaces()
             .iter()
@@ -364,24 +487,37 @@ fn std_interface_texts() -> &'static [String] {
     })
 }
 
+type StdHostCache = (Arc<HostEnv>, Vec<(PathBuf, String)>, Vec<String>);
+
+/// The parsed standard library host environment, built once for the whole process.
+fn std_host_env() -> &'static StdHostCache {
+    static STD: OnceLock<StdHostCache> = OnceLock::new();
+    STD.get_or_init(|| {
+        let mut env = HostEnv::new();
+        let mut problems = Vec::new();
+        for text in std_interface_texts() {
+            match HostEnv::from_text(text) {
+                Ok(one) => env.merge(one),
+                Err(message) => problems.push((PathBuf::from("<std>"), message)),
+            }
+        }
+        env.grant_all();
+        let modules = env.named_modules();
+        (Arc::new(env), problems, modules)
+    })
+}
+
 /// Reads the interface files the client configured. The interfaces of Rust bindings are not
 /// here: they are read after the load, for the keys the packages declare ([`Reader::load`]). The
 /// tool trusts what it checks, so every capability is granted, as `colibri check` does.
 pub fn host_env(settings: &Settings, fs: &dyn SourceFs, _package_dir: Option<&Path>) -> Hosts {
-    let paths: Vec<PathBuf> = settings.interfaces.clone();
-    let mut env = HostEnv::new();
-    let mut problems = Vec::new();
-    // The standard library is always there, as for `colibri check`.
-    for text in std_interface_texts() {
-        match HostEnv::from_text(text) {
+    let (std_env, std_problems, _) = std_host_env();
+    let mut env = (**std_env).clone();
+    let mut problems = std_problems.clone();
+    for path in &settings.interfaces {
+        match fs.read(path).and_then(|text| HostEnv::from_text(&text)) {
             Ok(one) => env.merge(one),
-            Err(message) => problems.push((PathBuf::from("<std>"), message)),
-        }
-    }
-    for path in paths {
-        match fs.read(&path).and_then(|text| HostEnv::from_text(&text)) {
-            Ok(one) => env.merge(one),
-            Err(message) => problems.push((path, message)),
+            Err(message) => problems.push((path.clone(), message)),
         }
     }
     env.grant_all();
@@ -402,13 +538,13 @@ pub struct Pending {
     pub spec: Spec,
     sources: SourceMap,
     loaded: Loaded,
-    env: Rc<HostEnv>,
+    env: Arc<HostEnv>,
     /// The canonical path of each module, as in `loaded.files`.
     paths: Vec<PathBuf>,
 }
 
 impl Pending {
-    fn new(spec: Spec, sources: SourceMap, loaded: Loaded, env: Rc<HostEnv>) -> Pending {
+    fn new(spec: Spec, sources: SourceMap, loaded: Loaded, env: Arc<HostEnv>) -> Pending {
         let paths = loaded
             .files
             .iter()
@@ -463,7 +599,7 @@ impl Pending {
 }
 
 /// A host environment with the names of its named modules.
-type HostChoice = (Rc<HostEnv>, Vec<String>);
+type HostChoice = (Arc<HostEnv>, Vec<String>);
 
 /// Loads programs through one file system, with the host environments built once.
 pub struct Reader<'a> {
@@ -488,15 +624,23 @@ impl<'a> Reader<'a> {
         self.problems.borrow().clone()
     }
 
-    fn env_for(&self, package_dir: Option<&Path>) -> (Rc<HostEnv>, Vec<String>) {
+    fn env_for(&self, package_dir: Option<&Path>) -> (Arc<HostEnv>, Vec<String>) {
         let key = package_dir.map(Path::to_path_buf);
         if let Some(found) = self.envs.borrow().get(&key) {
             return found.clone();
         }
-        let Hosts { env, problems } = host_env(self.settings, self.fs, package_dir);
-        self.problems.borrow_mut().extend(problems);
-        let modules = env.named_modules();
-        let made = (Rc::new(env), modules);
+        let made = if self.settings.interfaces.is_empty() {
+            let (std_env, std_problems, modules) = std_host_env();
+            self.problems
+                .borrow_mut()
+                .extend(std_problems.iter().cloned());
+            (Arc::clone(std_env), modules.clone())
+        } else {
+            let Hosts { env, problems } = host_env(self.settings, self.fs, package_dir);
+            self.problems.borrow_mut().extend(problems);
+            let modules = env.named_modules();
+            (Arc::new(env), modules)
+        };
         self.envs.borrow_mut().insert(key, made.clone());
         made
     }
@@ -534,7 +678,7 @@ impl<'a> Reader<'a> {
     /// `env` with the interface of each Rust binding key the loaded packages declare (the root's
     /// and every dependency's): `<key>.cbi` next to the manifest that declares it, as `colibri
     /// check` reads it. No other `.cbi` is a binding. A file that cannot be read is a problem.
-    fn with_binding_interfaces(&self, loaded: &Loaded, env: Rc<HostEnv>) -> Rc<HostEnv> {
+    fn with_binding_interfaces(&self, loaded: &Loaded, env: Arc<HostEnv>) -> Arc<HostEnv> {
         let mut merged: Option<HostEnv> = None;
         for binding in &loaded.rust_bindings {
             if !self.fs.is_file(&binding.interface) {
@@ -555,7 +699,7 @@ impl<'a> Reader<'a> {
         match merged {
             Some(mut e) => {
                 e.grant_all();
-                Rc::new(e)
+                Arc::new(e)
             }
             None => env,
         }
@@ -572,12 +716,34 @@ pub struct Settings {
     pub stack_budget: usize,
     /// Interface (`.cbi`) files named by the client.
     pub interfaces: Vec<PathBuf>,
-    /// The folder the client opened, if any, as a canonical path.
-    pub root: Option<PathBuf>,
-    /// The same folder as the client wrote it (what URIs of files under it are built from).
-    pub root_shown: Option<PathBuf>,
+    /// The workspace folders the client opened, as canonical paths.
+    pub roots: Vec<PathBuf>,
+    /// The same folders as the client wrote them (what URIs of files under them are built from).
+    pub roots_shown: Vec<PathBuf>,
     /// Whether nothing is read from the disk but what the buffers hold (the library).
     pub sealed: bool,
+}
+
+impl Settings {
+    /// The deepest open workspace folder containing `path`, falling back to `roots.first()`.
+    pub fn root_for(&self, path: &Path) -> Option<&Path> {
+        self.matching_root(path)
+            .or_else(|| self.roots.first().map(PathBuf::as_path))
+    }
+
+    /// The deepest open workspace folder containing `path`, if any.
+    pub fn matching_root(&self, path: &Path) -> Option<&Path> {
+        self.roots
+            .iter()
+            .filter(|r| path.starts_with(r))
+            .max_by_key(|r| r.components().count())
+            .map(PathBuf::as_path)
+    }
+
+    /// Whether `path` lies inside any open workspace folder.
+    pub fn contains(&self, path: &Path) -> bool {
+        self.roots.iter().any(|r| path.starts_with(r))
+    }
 }
 
 /// A package folder starts from a `main.colibri`, or from a `lib.colibri` when it has none (a
@@ -709,6 +875,51 @@ fn source_files(fs: &dyn SourceFs, dir: &Path, walk: &mut Walk) -> Result<(), ()
     Ok(())
 }
 
+/// Whether the workspace symbol walk skips `dir` (`name`): `.git`, `target`, `node_modules`,
+/// and hidden or cache-tagged directories, while descending into nested subpackages.
+fn skipped_workspace_folder(fs: &dyn SourceFs, name: &str, path: &Path) -> bool {
+    name == "target" || name == "node_modules" || is_hidden_or_cache(fs, name, path)
+}
+
+/// Recursively collects `.colibri` files under `dir` for workspace-wide symbol search,
+/// descending into nested subpackages that contain `colibri.toml`. `Err` past `FILE_CAP`.
+fn workspace_files(fs: &dyn SourceFs, dir: &Path, walk: &mut Walk) -> Result<(), ()> {
+    if !walk.seen_dirs.insert(dir.to_path_buf()) {
+        return Ok(());
+    }
+    for name in fs.list(dir) {
+        let path = dir.join(&name);
+        if fs.is_dir(&path) {
+            if !fs.is_symlink(&path) && !skipped_workspace_folder(fs, &name, &path) {
+                workspace_files(fs, &path, walk)?;
+            }
+        } else if name.ends_with(".colibri") {
+            let c = if fs.is_symlink(&path) {
+                canon(&path)
+            } else {
+                path
+            };
+            if walk.seen_files.insert(c.clone()) {
+                walk.files.push(c);
+            }
+        }
+        if walk.files.len() > FILE_CAP {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+/// Collects up to `FILE_CAP` `.colibri` source files under `dir` (canonical paths).
+pub fn collect_workspace_files(fs: &dyn SourceFs, dir: &Path) -> Vec<PathBuf> {
+    let mut walk = Walk::default();
+    let root = fs.canonical(dir);
+    if workspace_files(fs, &root, &mut walk).is_err() {
+        walk.files.truncate(FILE_CAP);
+    }
+    walk.files
+}
+
 /// The folders under `dir` (itself included) that hold a `colibri.toml`; no skipped folders,
 /// no links. `Err` after `FOLDER_CAP` folders.
 fn manifest_dirs(
@@ -738,10 +949,8 @@ fn manifest_dirs(
 /// hold scripts, going up from `doc`'s own (a file higher up that imports `doc` can only
 /// be found there).
 fn script_root(fs: &dyn SourceFs, doc: &Path, settings: &Settings) -> PathBuf {
-    if let Some(root) = &settings.root
-        && doc.starts_with(root)
-    {
-        return root.clone();
+    if let Some(root) = settings.matching_root(doc) {
+        return root.to_path_buf();
     }
     let mut top = doc.parent().map(Path::to_path_buf).unwrap_or_default();
     while let Some(up) = top.parent() {
@@ -815,15 +1024,10 @@ pub fn coverage(first: &Analysis, doc: &Path, reader: &Reader<'_>) -> Result<Cov
         true,
     )];
     if let Some(package) = &dir {
-        // The world of a rename: the workspace folder, and the package's own folder (which
-        // holds the packages nested in it, even when the workspace folder is not above it).
-        let mut worlds: Vec<&Path> = Vec::new();
-        worlds.extend(settings.root.as_deref());
-        if settings
-            .root
-            .as_deref()
-            .is_none_or(|root| !package.starts_with(root))
-        {
+        // The world of a rename: the workspace folders, and the package's own folder (which
+        // holds the packages nested in it, even when no workspace folder is above it).
+        let mut worlds: Vec<&Path> = settings.roots.iter().map(PathBuf::as_path).collect();
+        if !settings.contains(package) {
             worlds.push(package);
         }
         let mut found = Vec::new();
@@ -844,10 +1048,10 @@ pub fn coverage(first: &Analysis, doc: &Path, reader: &Reader<'_>) -> Result<Cov
             editable.push(package.clone());
         }
     }
-    if let Some(root) = &settings.root
+    if let Some(root) = settings.root_for(&doc)
         && !tops.iter().any(|(t, _)| t == root)
     {
-        tops.push((root.clone(), false));
+        tops.push((root.to_path_buf(), false));
     }
     let mut walk = Walk::default();
     let mut specs: Vec<Spec> = Vec::new();

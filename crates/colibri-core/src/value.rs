@@ -43,7 +43,7 @@ pub enum Value {
     /// The buffer of a `BytesBuilder`: the field of its object, never visible to Colibri code.
     ByteBuf(Rc<RefCell<Vec<u8>>>),
     Struct(Rc<StructVal>),
-    Tuple(Rc<[Value]>),
+    Tuple(Rc<TupleVal>),
     /// Enums are immutable (a payload is not a place), so sharing is unobservable.
     Enum(Rc<EnumVal>),
     List(Rc<ListObj>),
@@ -227,6 +227,37 @@ pub struct EnumVal {
     pub payload: Payload,
 }
 
+/// The elements of a tuple value.
+#[derive(Debug, PartialEq)]
+pub struct TupleVal(pub Box<[Value]>);
+
+impl Clone for TupleVal {
+    #[inline]
+    fn clone(&self) -> Self {
+        let mut items = Vec::with_capacity(self.0.len());
+        for v in &self.0 {
+            items.push(v.dup());
+        }
+        TupleVal(items.into_boxed_slice())
+    }
+}
+
+impl std::ops::Deref for TupleVal {
+    type Target = [Value];
+
+    #[inline]
+    fn deref(&self) -> &[Value] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for TupleVal {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [Value] {
+        &mut self.0
+    }
+}
+
 impl Value {
     /// `clone`, with every plain scalar (no reference count, nothing to drop) copied inline: a
     /// register copy of an integer or a float is the commonest clone there is, and the derived
@@ -266,7 +297,7 @@ impl Value {
 
     #[inline]
     pub fn tuple(items: Vec<Value>) -> Value {
-        Value::Tuple(Rc::from(items))
+        Value::Tuple(Rc::new(TupleVal(items.into_boxed_slice())))
     }
 
     #[inline]
@@ -375,9 +406,10 @@ fn drop_children<A: smallvec::Array<Item = Value>>(children: &mut SmallVec<A>) {
     drop_deep(std::mem::take(children));
 }
 
-/// The part of [`drop_children`] for children that own composites.
+/// The part of [`drop_children`] (and `TupleVal` / `DynVal` drops) for children that own
+/// composites.
 #[cold]
-fn drop_deep<A: smallvec::Array<Item = Value>>(children: SmallVec<A>) {
+fn drop_deep<I: IntoIterator<Item = Value>>(children: I) {
     let depth = DROP_DEPTH.with(Cell::get);
     if depth < MAX_DROP_DEPTH {
         DROP_DEPTH.with(|d| d.set(depth + 1));
@@ -385,7 +417,7 @@ fn drop_deep<A: smallvec::Array<Item = Value>>(children: SmallVec<A>) {
         DROP_DEPTH.with(|d| d.set(depth));
         return;
     }
-    let mut work: Vec<Value> = children.into_vec();
+    let mut work: Vec<Value> = children.into_iter().collect();
     while let Some(value) = work.pop() {
         dismantle(value, &mut work);
     }
@@ -441,6 +473,22 @@ impl Drop for EnumVal {
     }
 }
 
+impl Drop for TupleVal {
+    fn drop(&mut self) {
+        if self.0.iter().any(Value::is_composite) {
+            drop_deep(Vec::from(std::mem::take(&mut self.0)));
+        }
+    }
+}
+
+impl Drop for DynVal {
+    fn drop(&mut self) {
+        if self.val.is_composite() {
+            drop_deep(Some(std::mem::replace(&mut self.val, Value::Unit)));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,6 +508,24 @@ mod tests {
         let mut v = Value::Unit;
         for _ in 0..200_000 {
             v = Value::tuple(vec![Value::strukt(TypeId(0), vec![v])]);
+        }
+        drop(v);
+    }
+
+    #[test]
+    fn dropping_a_very_deep_tuple_chain_does_not_overflow_the_stack() {
+        let mut v = Value::Unit;
+        for _ in 0..20_000 {
+            v = Value::tuple(vec![v]);
+        }
+        drop(v);
+    }
+
+    #[test]
+    fn dropping_a_very_deep_dyn_chain_does_not_overflow_the_stack() {
+        let mut v = Value::Unit;
+        for i in 0..20_000 {
+            v = Value::Dyn(Rc::new(DynVal { impl_id: i, val: v }));
         }
         drop(v);
     }

@@ -45,10 +45,48 @@ async function load(source, fetchFn, what) {
   throw new Error(`the ${what} must be a URL or bytes`);
 }
 
+/**
+ * Compiles and instantiates the wasm module: streams from a URL when `instantiateStreaming` is
+ * available (falling back to `arrayBuffer()` + `instantiate` on MIME/streaming errors), or loads
+ * bytes / a pre-compiled `WebAssembly.Module`.
+ */
+async function instantiateWasm(source, fetchFn, imports) {
+  if (source instanceof WebAssembly.Module) {
+    return WebAssembly.instantiate(source, imports);
+  }
+  if (typeof source === "string" || source instanceof URL) {
+    const response = await fetchFn(source);
+    if (!response.ok) {
+      throw new Error(`cannot load the runner (${source}): ${response.status}`);
+    }
+    if (
+      typeof WebAssembly.instantiateStreaming === "function" &&
+      typeof response.clone === "function"
+    ) {
+      try {
+        const { instance } = await WebAssembly.instantiateStreaming(response.clone(), imports);
+        return instance;
+      } catch {
+        // Wrong MIME type or streaming failure: fall back to arrayBuffer + instantiate.
+      }
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return (await WebAssembly.instantiate(bytes, imports)).instance;
+  }
+  const bytes = await load(source, fetchFn, "runner");
+  return (await WebAssembly.instantiate(bytes, imports)).instance;
+}
+
 /** A function that takes text, from what the caller gave: a function, an element, or nothing. */
 function textSink(target) {
   if (typeof target === "function") return target;
   if (target && typeof target === "object" && "textContent" in target) {
+    const doc = target.ownerDocument ?? globalThis.document;
+    if (typeof target.appendChild === "function" && typeof doc?.createTextNode === "function") {
+      return (text) => {
+        target.appendChild(doc.createTextNode(text));
+      };
+    }
     return (text) => {
       target.textContent += text;
     };
@@ -132,13 +170,8 @@ export async function start(options) {
     con?.error(text.replace(/\n$/, ""));
   });
 
-  const [wasmBytes, packBytes] = await Promise.all([
-    load(options.wasm, fetchFn, "runner"),
-    load(options.pack, fetchFn, "program"),
-  ]);
-
   let memory = null;
-  const view = (ptr, len) => new Uint8Array(memory.buffer, ptr, len);
+  const view = (ptr, len) => new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0);
   const imports = {
     env: {
       host_write: (fd, ptr, len) => (fd === 2 ? errText : outText)(view(ptr, len)),
@@ -148,13 +181,17 @@ export async function start(options) {
       host_random: (ptr, len) => random(view(ptr, len)),
     },
   };
-  const instance = wasmBytes instanceof WebAssembly.Module
-    ? await WebAssembly.instantiate(wasmBytes, imports)
-    : (await WebAssembly.instantiate(wasmBytes, imports)).instance;
+  const [instance, packBytes] = await Promise.all([
+    instantiateWasm(options.wasm, fetchFn, imports),
+    load(options.pack, fetchFn, "program"),
+  ]);
   const x = instance.exports;
   memory = x.memory;
 
   let over = false;
+  let trapped = false;
+  let inTick = false;
+  let stopPending = false;
   let timer = null; // { kind: "frame" | "timer", id }
   let last = now();
   let ticks = 0;
@@ -165,15 +202,37 @@ export async function start(options) {
     abandon = reject;
   });
 
+  function finishStop() {
+    if (!trapped && typeof x.colibri_stop === "function") {
+      try {
+        x.colibri_stop();
+      } catch {
+        trapped = true;
+      }
+    }
+    outText.flush();
+    errText.flush();
+    options.onState?.("failed");
+    finish({ state: "failed", exitCode: 1 });
+  }
+
   /** Ends the loop; the caller says how. */
   const conclude = (state, exitCode) => {
     if (over) return;
     over = true;
     cancelPending();
+    const code = exitCode ?? x.colibri_exit_code();
+    if (!trapped && typeof x.colibri_stop === "function") {
+      try {
+        x.colibri_stop();
+      } catch {
+        trapped = true;
+      }
+    }
     outText.flush();
     errText.flush();
     options.onState?.(names[state]);
-    finish({ state: names[state], exitCode: exitCode ?? x.colibri_exit_code() });
+    finish({ state: names[state], exitCode: code });
   };
 
   /**
@@ -182,6 +241,7 @@ export async function start(options) {
    * passes through the module's frames.
    */
   const lost = (error) => {
+    trapped = true;
     if (over) return;
     over = true;
     cancelPending();
@@ -221,7 +281,8 @@ export async function start(options) {
       conclude(STATE.failed, 1);
       return;
     }
-    if (delay <= FRAME_MS && raf) {
+    const hidden = typeof document !== "undefined" && document.hidden;
+    if (delay <= FRAME_MS && raf && !hidden) {
       timer = { kind: "frame", id: raf(onWake) };
     } else {
       // Rounded up: a timer that fires a hair early would find nothing due and ask again.
@@ -239,22 +300,43 @@ export async function start(options) {
     const dt = Math.max(0, (at - last) / 1000);
     last = at;
     ticks += 1;
-    const state = guarded(() => x.colibri_tick(dt));
+    inTick = true;
+    let state;
+    try {
+      state = guarded(() => x.colibri_tick(dt));
+    } finally {
+      inTick = false;
+    }
+    if (stopPending) {
+      stopPending = false;
+      finishStop();
+      return;
+    }
     if (state === null) return;
     if (state !== STATE.running) conclude(state);
     else schedule();
   }
 
   // The program starts here and runs to its first `wait`; the pack is copied by the module.
-  const ptr = x.colibri_alloc(packBytes.length);
-  view(ptr, packBytes.length).set(packBytes);
-  options.onState?.("running");
-  last = now();
-  const first = guarded(() => x.colibri_start(ptr, packBytes.length));
-  guarded(() => x.colibri_free(ptr, packBytes.length));
-  if (first !== null) {
-    if (first !== STATE.running) conclude(first);
-    else schedule();
+  const ptr = guarded(() => x.colibri_alloc(packBytes.length));
+  if (ptr !== null) {
+    try {
+      view(ptr, packBytes.length).set(packBytes);
+    } catch (error) {
+      lost(error);
+    }
+    if (!over) {
+      options.onState?.("running");
+      last = now();
+      const first = guarded(() => x.colibri_start(ptr, packBytes.length));
+      if (first !== null) {
+        const freed = guarded(() => x.colibri_free(ptr, packBytes.length));
+        if (freed !== null && !over) {
+          if (first !== STATE.running) conclude(first);
+          else schedule();
+        }
+      }
+    }
   }
 
   return {
@@ -264,8 +346,11 @@ export async function start(options) {
       if (over) return;
       over = true;
       cancelPending();
-      options.onState?.("failed");
-      finish({ state: "failed", exitCode: 1 });
+      if (inTick) {
+        stopPending = true;
+        return;
+      }
+      finishStop();
     },
     /** How many ticks the loop made (for tests). */
     get tickCount() {

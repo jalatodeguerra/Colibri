@@ -220,7 +220,7 @@ impl IntTy {
 }
 
 /// A Colibri type.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Ty {
     Int(IntTy),
     /// `float` (`f64`).
@@ -427,7 +427,7 @@ impl fmt::Display for Shown<'_> {
 }
 
 /// A function's signature as the host sees it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FnSig {
     pub params: Vec<Ty>,
     pub ret: Ty,

@@ -1,0 +1,58 @@
+// expect: err(4)
+// expect: ok(10)
+// expect: err("fail")
+// expect: some(7)
+// expect: none
+// expect: ["hi", "cat", "apple"]
+// expect: [2, 4]
+// expect: ok([2, 4])
+// expect: err("neg")
+// expect: 3
+// expect: some(4)
+// expect: some(8)
+// expect: hello
+// expect: hello///
+// expect: ///hello
+// expect: 10 0 5 2.5
+
+fn main() {
+    let r1: Result[int, str] = err("boom")
+    print(r1.map_err(fn(e) => e.len()))
+
+    let nested_ok: Result[Result[int, str], str] = ok(ok(10))
+    let nested_err: Result[Result[int, str], str] = ok(err("fail"))
+    print(nested_ok.flatten())
+    print(nested_err.flatten())
+
+    let o1: int?? = some(some(7))
+    let o2: int?? = some(none)
+    print(o1.flatten())
+    print(o2.flatten())
+
+    let words = ["apple", "hi", "cat"]
+    print(words.sorted_by_key(fn(w) => w.len()))
+
+    let nums = [1, 2, 3, 4]
+    print(nums.filter_map(fn(n) => if n % 2 == 0 { some(n) } else { none }))
+
+    let doubled = [1, 2].try_map(fn(n) -> Result[int, str] => ok(n * 2))
+    let failed = [1, -2, 3].try_map(fn(n) -> Result[int, str] => if n < 0 { err("neg") } else { ok(n) })
+    print(doubled)
+    print(failed)
+
+    let m = {"a": 1}
+    m.extend({"b": 2, "c": 3})
+    m.extend(m)
+    print(m.len())
+
+    let b = "ab--ab--ab".to_bytes()
+    let needle = "ab".to_bytes()
+    print(b.find_from(needle, 3))
+    print(b.rfind(needle))
+
+    print("///hello///".trim_matches("/"))
+    print("///hello///".trim_start_matches("/"))
+    print("///hello///".trim_end_matches("/"))
+
+    print("{20.clamp(0, 10)} {(-5).clamp(0, 10)} {5.clamp(0, 10)} {3.5.clamp(0.0, 2.5)}")
+}

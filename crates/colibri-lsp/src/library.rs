@@ -33,6 +33,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use colibri_check::DEFAULT_STACK_BUDGET;
 use colibri_syntax::Severity as CheckSeverity;
@@ -209,13 +210,13 @@ pub struct Hover {
 pub struct Analysis {
     settings: Settings,
     /// The interfaces given as text, and the text being analysed, by canonical path.
-    buffers: HashMap<PathBuf, String>,
+    buffers: HashMap<PathBuf, Arc<str>>,
     doc: PathBuf,
     /// The last text checked, and the result.
-    latest: Option<(String, Rc<checker::Analysis>)>,
+    latest: Option<(Arc<str>, Rc<checker::Analysis>)>,
     /// The last result that had types, with its text: what completion falls back on while the
     /// source does not check.
-    good: Option<(String, Rc<checker::Analysis>)>,
+    good: Option<(Arc<str>, Rc<checker::Analysis>)>,
     problems: Vec<String>,
 }
 
@@ -240,13 +241,13 @@ impl Analysis {
             match interface {
                 Interface::Text(text) => {
                     let path = canon(&root.join(format!("interface-{n}.cbi")));
-                    buffers.insert(path.clone(), text);
+                    buffers.insert(path.clone(), Arc::from(text));
                     interfaces.push(path);
                 }
                 Interface::File(path) => match std::fs::read_to_string(&path) {
                     Ok(text) => {
                         let path = canon(&path);
-                        buffers.insert(path.clone(), text);
+                        buffers.insert(path.clone(), Arc::from(text));
                         interfaces.push(path);
                     }
                     Err(e) => problems.push(format!("{}: {e}", path.display())),
@@ -257,8 +258,8 @@ impl Analysis {
             settings: Settings {
                 stack_budget: options.stack_budget,
                 interfaces,
-                root: None,
-                root_shown: None,
+                roots: Vec::new(),
+                roots_shown: Vec::new(),
                 sealed: true,
             },
             buffers,
@@ -278,11 +279,12 @@ impl Analysis {
     /// Checks `source`, unless it is the text checked last.
     fn check(&mut self, source: &str) -> Rc<checker::Analysis> {
         if let Some((text, analysis)) = &self.latest
-            && text == source
+            && &**text == source
         {
             return analysis.clone();
         }
-        self.buffers.insert(self.doc.clone(), source.to_string());
+        let source: Arc<str> = Arc::from(source);
+        self.buffers.insert(self.doc.clone(), Arc::clone(&source));
         let (analysis, problems) =
             checker::analyze(&self.doc, &Overlay::sealed(&self.buffers), &self.settings);
         for (path, message) in problems {
@@ -293,9 +295,9 @@ impl Analysis {
         }
         let analysis = Rc::new(analysis);
         if !analysis.insight.facts().is_empty() {
-            self.good = Some((source.to_string(), analysis.clone()));
+            self.good = Some((Arc::clone(&source), analysis.clone()));
         }
-        self.latest = Some((source.to_string(), analysis.clone()));
+        self.latest = Some((source, analysis.clone()));
         analysis
     }
 
@@ -353,7 +355,7 @@ impl Analysis {
     /// is the usual case).
     pub fn completions(&mut self, source: &str, offset: usize) -> Vec<Completion> {
         let analysis = self.check(source);
-        let good = self.good.as_ref().map(|(t, a)| (t.as_str(), &**a));
+        let good = self.good.as_ref().map(|(t, a)| (&**t, &**a));
         query::completions(
             &self.doc,
             source,

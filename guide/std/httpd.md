@@ -179,6 +179,15 @@ fn header(self, name: str, value: str) -> Response
 
 Sets a header and returns the response, so that calls chain.
 
+#### `Response.add_header`
+
+```text
+fn add_header(self, name: str, value: str) -> Response
+```
+
+Adds a header without replacing existing ones of the same name (such as `Set-Cookie`), and
+returns the response, so that calls chain.
+
 ### `BodyWriter`
 
 ```text

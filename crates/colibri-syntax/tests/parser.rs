@@ -610,6 +610,20 @@ fn every_kind_of_pattern() {
         ("Shape.Point", "(path Shape.Point)"),
         ("Rect(w, h)", "(variant Rect w h)"),
         ("Rect(_, h)", "(variant Rect _ h)"),
+        ("Move(dx: 0, dy: y)", "(variant Move (dx (lit 0)) (dy y))"),
+        (
+            ".Move(dy: 10, dx: x)",
+            "(variant .Move (dy (lit 10)) (dx x))",
+        ),
+        ("Cmd.Move(dx: 1, ..)", "(variant Cmd.Move (dx (lit 1)) ..)"),
+        (".Tuple(a, ..)", "(variant .Tuple a ..)"),
+        ("Move(..)", "(variant Move ..)"),
+        ("Move(..10, 0)", "(variant Move (range .. _ 10) (lit 0))"),
+        (
+            "Move(ok: x, some: none)",
+            "(variant Move (ok x) (some none))",
+        ),
+        ("Move(ok(x), some(y))", "(variant Move (ok x) (some y))"),
         ("some(x)", "(some x)"),
         ("none", "none"),
         ("ok(v)", "(ok v)"),
@@ -632,6 +646,25 @@ fn every_kind_of_pattern() {
     for (src, expected) in cases {
         assert_eq!(pat(src), expected, "pattern {src}");
     }
+}
+
+#[test]
+fn variant_pattern_rest_must_be_last_and_single() {
+    let (_, diags) = parse_dump("match x { Move(.., y) => 1 }");
+    assert_eq!(diags.len(), 1, "{diags:#?}");
+    assert_eq!(
+        diags[0].message,
+        "`..` must be the last item of a variant pattern"
+    );
+    let (_, diags) = parse_dump("match x { Move(dx: 0, .., dy: 1) => 1 }");
+    assert_eq!(diags.len(), 1, "{diags:#?}");
+    assert_eq!(
+        diags[0].message,
+        "`..` must be the last item of a variant pattern"
+    );
+    let (_, diags) = parse_dump("match x { Move(.., ..) => 1 }");
+    assert_eq!(diags.len(), 1, "{diags:#?}");
+    assert_eq!(diags[0].message, "a variant pattern takes only one `..`");
 }
 
 #[test]
@@ -1712,4 +1745,357 @@ fn a_stray_closer_after_a_closure_arrow_brace_does_not_panic() {
         let (_, diags) = parse_dump(src);
         assert!(!diags.is_empty(), "{src}");
     }
+}
+
+#[test]
+fn deeply_nested_malformed_index_expr_completes_quickly() {
+    let src = "a[".repeat(45) + "+";
+    let start = std::time::Instant::now();
+    let (_, diags) = parse_dump(&src);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "took {:?}",
+        start.elapsed()
+    );
+    assert!(!diags.is_empty());
+
+    check(&[
+        ("foo[!]", "(index foo (ty !))"),
+        ("foo[weak Node]", "(index foo (ty weak Node))"),
+        ("foo[fn(int) -> int]", "(index foo (ty fn(int) -> int))"),
+        ("foo[[u8; 4]]", "(index foo (ty [u8; (int 4)]))"),
+        ("foo[fn(x) => x]", "(index foo (closure (params x) (=> x)))"),
+    ]);
+}
+
+#[test]
+fn expr_to_type_converts_path_generic_and_optional_exprs() {
+    let (file, diags) = parse_file(F, "game.sub.Thing[int]?");
+    assert!(diags.is_empty(), "{diags:#?}");
+    let TopLevel::Stmt(stmt) = &file.items[0] else {
+        panic!("expected stmt");
+    };
+    let StmtKind::Expr(expr) = &stmt.kind else {
+        panic!("expected expr");
+    };
+    let ty = colibri_syntax::expr_to_type(expr).expect("expr_to_type should succeed");
+    assert!(matches!(
+        ty.kind,
+        colibri_syntax::ast::TypeKind::Optional(_)
+    ));
+
+    let (file2, diags2) = parse_file(F, "1 + 2");
+    assert!(diags2.is_empty(), "{diags2:#?}");
+    let TopLevel::Stmt(stmt2) = &file2.items[0] else {
+        panic!("expected stmt");
+    };
+    let StmtKind::Expr(expr2) = &stmt2.kind else {
+        panic!("expected expr");
+    };
+    assert!(colibri_syntax::expr_to_type(expr2).is_none());
+}
+
+#[test]
+fn excessive_optional_types_and_as_patterns_hit_depth_limit() {
+    let ty_src = format!("let x: int{}", "?".repeat(200));
+    let (_, ty_diags) = parse_dump(&ty_src);
+    assert!(
+        ty_diags
+            .iter()
+            .any(|d| d.message == "this is nested too deeply"),
+        "{ty_diags:#?}"
+    );
+
+    let pat_src = format!("match x {{ _ {} => 1 }}", "as a ".repeat(200));
+    let (_, pat_diags) = parse_dump(&pat_src);
+    assert!(
+        pat_diags
+            .iter()
+            .any(|d| d.message == "this is nested too deeply"),
+        "{pat_diags:#?}"
+    );
+}
+
+#[test]
+fn open_range_and_never_type_terminate_at_newline() {
+    check(&[
+        (
+            "let r = 0..\nprint(r)",
+            "(let r (range .. (int 0) _))\n(call print r)",
+        ),
+        (
+            "interface Fatal {\n  fn abort(self) -> !\n  fn status(self) -> int\n}",
+            "(interface Fatal (fn abort (params self) -> !) (fn status (params self) -> int))",
+        ),
+        (
+            "type Bottom = !\nfn main() {}",
+            "(type Bottom = !)\n(fn main (params) (block))",
+        ),
+    ]);
+}
+
+#[test]
+fn test_without_quotes_reports_helpful_diagnostic() {
+    let d = one_error("test my_test {}");
+    assert!(
+        d.message.contains("a test name in quotes after `test`"),
+        "{}",
+        d.message
+    );
+}
+
+#[test]
+fn impl_on_array_type_parses() {
+    check(&[
+        (
+            "impl [u8; 4] { fn len(self) -> int { return 4 } }",
+            "(impl [u8; (int 4)] (fn len (params self) -> int (block (return (int 4)))))",
+        ),
+        (
+            "impl [[u8; 4]; 2] { fn len(self) -> int { return 2 } }",
+            "(impl [[u8; (int 4)]; (int 2)] (fn len (params self) -> int (block (return (int 2)))))",
+        ),
+        (
+            "impl[T = [u8; 4]] Foo { fn f(self) {} }",
+            "(impl [T = [u8; (int 4)]] Foo (fn f (params self) (block)))",
+        ),
+    ]);
+}
+
+#[test]
+fn discarded_const_is_a_top_level_stmt_with_const_kind() {
+    let (file, diags) = parse_file(F, "const _ = 1");
+    assert!(diags.is_empty(), "{diags:#?}");
+    assert_eq!(file.items.len(), 1);
+    let TopLevel::Stmt(stmt) = &file.items[0] else {
+        panic!("expected TopLevel::Stmt, got {:?}", file.items[0]);
+    };
+    let StmtKind::Let(binding) = &stmt.kind else {
+        panic!("expected StmtKind::Let, got {:?}", stmt.kind);
+    };
+    assert_eq!(binding.kind, colibri_syntax::ast::BindKind::Const);
+    assert!(matches!(
+        binding.pat.kind,
+        colibri_syntax::ast::PatKind::Wild
+    ));
+}
+
+#[test]
+fn interpolation_holes_with_raw_multiline_and_comments_parse() {
+    check(&[
+        (r#""{r"\"}""#, r#"(str (interp (str "\\")))"#),
+        (r##""{r#"a}b"#}""##, r#"(str (interp (str "a}b")))"#),
+        (r#""{r"""a}b"""}""#, r#"(str (interp (str "a}b")))"#),
+        (r#""{"""a}}b"""}""#, r#"(str (interp (str "a}b")))"#),
+        (
+            r#""{"""a{x}b"""}""#,
+            r#"(str (interp (str "a" (interp x) "b")))"#,
+        ),
+        ("\"\"\"\n  {x // }\n  }\n\"\"\"", "(str (interp x))"),
+        ("\"{x /* } /* } */ */}\"", "(str (interp x))"),
+    ]);
+}
+
+#[test]
+fn ok_err_some_none_work_as_field_and_arg_names_while_staying_reserved_locals() {
+    check(&[
+        (
+            "struct ApiStatus {\n    ok: bool\n    err: str?\n}\nclass Boxed {\n    some: int\n    none: bool\n}",
+            "(struct ApiStatus (ok : bool) (err : str?))\n(class Boxed (some : int) (none : bool))",
+        ),
+        (
+            "let s = ApiStatus { ok: true, err: none }",
+            "(let s (struct ApiStatus (ok (bool true)) (err none)))",
+        ),
+        (
+            "let x = s.ok\nlet y = s.err\nlet z = s.some\nlet w = s.none",
+            "(let x (field s ok))\n(let y (field s err))\n(let z (field s some))\n(let w (field s none))",
+        ),
+        (
+            "match s {\n    ApiStatus { ok: true, err: none } => 1\n    ApiStatus { ok: false, .. } => 2\n}",
+            "(match s (arm (struct ApiStatus (ok (lit true)) (err none)) (int 1)) (arm (struct ApiStatus (ok (lit false)) ..) (int 2)))",
+        ),
+        (
+            "record(ok: true, err: none, some: 1, none: false)",
+            "(call record ok=(bool true) err=none some=(int 1) none=(bool false))",
+        ),
+        (
+            "enum E {\n    Status(ok: bool, err: str?)\n}",
+            "(enum E (Status (ok : bool) (err : str?)))",
+        ),
+    ]);
+
+    for bad in [
+        "let err = 1",
+        "let ok = 1",
+        "let some = 1",
+        "let x = f() or |err| { return 0 }",
+    ] {
+        let d = one_error(bad);
+        assert!(
+            d.message.contains("reserved") || d.hint.as_deref().unwrap_or("").contains("reserved"),
+            "{bad}: message={:?}, hint={:?}",
+            d.message,
+            d.hint
+        );
+    }
+
+    for bad_shorthand in [
+        "let s = ApiStatus { ok }",
+        "match s { ApiStatus { err } => 1 }",
+    ] {
+        let d = one_error(bad_shorthand);
+        assert!(
+            d.message.contains("shorthand"),
+            "{bad_shorthand}: {}",
+            d.message
+        );
+    }
+}
+
+#[test]
+fn or_handler_supports_wildcard_and_arrow_expr_bodies() {
+    check(&[
+        (
+            "let a = load() or |_| { return 0 }",
+            "(let a (or-handler (call load) |_| (block (return (int 0)))))",
+        ),
+        (
+            "let b = load() or |e| => default_val(e)",
+            "(let b (or-handler (call load) |e| (=> (call default_val e))))",
+        ),
+        (
+            "let c = load() or |_| => 0",
+            "(let c (or-handler (call load) |_| (=> (int 0))))",
+        ),
+    ]);
+}
+
+#[test]
+fn struct_pattern_rejects_duplicate_or_non_trailing_rest() {
+    let d1 = one_error("match p { Point { .., x } => 1 }");
+    assert!(d1.message.contains("last item"), "{}", d1.message);
+
+    let d2 = one_error("match p { Point { .., .. } => 1 }");
+    assert!(d2.message.contains("only one `..`"), "{}", d2.message);
+}
+
+#[test]
+fn struct_literal_hints_in_headers_cover_empty_single_shorthand_and_update() {
+    for src in [
+        "if p == Empty {} { return 1 }",
+        "if p == Point { x } { return 1 }",
+        "while p == Point { ..q } { break }",
+        "if s == ApiStatus { ok: true } { return 1 }",
+    ] {
+        let d = one_error(src);
+        assert_eq!(d.message, "struct literals are not allowed here", "{src}");
+        assert!(
+            d.hint.as_deref().unwrap_or("").contains("parentheses"),
+            "{src}: {:?}",
+            d.hint
+        );
+    }
+}
+
+#[test]
+fn arrow_brace_block_hints_work_for_edge_cases_and_fn_decls() {
+    for src in [
+        "let f = fn(x) => { foo(); let y: int = 1 }",
+        "let f = fn(x) => { 'o: while c {} }",
+        "let f = fn(x) => {}",
+    ] {
+        let d = one_error(src);
+        assert!(d.message.contains("`=>`"), "{src}: {}", d.message);
+        assert!(
+            d.hint.as_deref().unwrap_or("").contains("fn(x) { ... }"),
+            "{src}: {:?}",
+            d.hint
+        );
+        assert_eq!(pointed_at(src, &d), "{", "{src}");
+    }
+
+    for src in [
+        "fn f() -> int => { return 1 }",
+        "fn f(x: int) => { foo(); let y: int = 1 }",
+        "fn f() => {}",
+    ] {
+        let d = one_error(src);
+        assert!(d.message.contains("`=>`"), "{src}: {}", d.message);
+        assert!(
+            d.hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("fn name(...) { ... }"),
+            "{src}: {:?}",
+            d.hint
+        );
+        assert_eq!(pointed_at(src, &d), "{", "{src}");
+    }
+}
+
+#[test]
+fn import_braces_allow_self_and_self_alias() {
+    check(&[
+        ("import model.{self, A, B}", "(import model {self, A, B})"),
+        (
+            "import model.{self as m, A}",
+            "(import model {self as m, A})",
+        ),
+    ]);
+}
+
+#[test]
+fn multiline_struct_update_and_prefix_bang_do_not_split_at_newline() {
+    check(&[
+        (
+            "Point { x: 1, ..\n base }",
+            "(struct Point (x (int 1)) (.. base))",
+        ),
+        (
+            "Point {\n x: 1\n ..\n base\n}",
+            "(struct Point (x (int 1)) (.. base))",
+        ),
+        ("let x = !\n cond", "(let x (unary ! cond))"),
+        ("let r = ..\n 10", "(let r (range .. _ (int 10)))"),
+    ]);
+}
+
+#[test]
+fn deeply_nested_tuple_type_index_parses_in_linear_time() {
+    let mut ty = String::from("int");
+    for _ in 0..35 {
+        ty = format!("(B[{ty}], !)");
+    }
+    let src = format!("A[{ty}]");
+    let start = std::time::Instant::now();
+    let (_, diags) = parse_dump(&src);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(1),
+        "took {:?}",
+        start.elapsed()
+    );
+    assert!(diags.is_empty(), "{diags:#?}");
+
+    let mut arr_ty = String::from("int");
+    for _ in 0..35 {
+        arr_ty = format!("(B[[int; {arr_ty}]], !)");
+    }
+    let arr_src = format!("A[{arr_src_inner}]", arr_src_inner = arr_ty);
+    let start = std::time::Instant::now();
+    let _ = parse_dump(&arr_src);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(1),
+        "took {:?}",
+        start.elapsed()
+    );
+
+    check(&[
+        ("A[(int, !)]", "(index A (ty (int, !)))"),
+        (
+            "A[(fn(int) -> int, !)]",
+            "(index A (ty (fn(int) -> int, !)))",
+        ),
+        ("A[([u8; 4], int)]", "(index A (ty ([u8; (int 4)], int)))"),
+    ]);
 }

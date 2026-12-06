@@ -345,10 +345,10 @@ impl Mentions {
             | PatKind::Error => {}
             // A bare name may be a unit variant or a constant, so it counts as a mention.
             PatKind::Ident(id) => self.name(&id.name),
-            PatKind::Variant { path, args } => {
+            PatKind::Variant { path, args, .. } => {
                 path.segments.iter().for_each(|s| self.name(&s.name));
                 if let Some(a) = args {
-                    a.iter().for_each(|p| self.pat(p));
+                    a.iter().for_each(|arg| self.pat(&arg.pat));
                 }
             }
             PatKind::Some(p) | PatKind::Ok(p) | PatKind::Err(p) => self.pat(p),
@@ -456,12 +456,24 @@ impl Checker<'_> {
                         }
                         ImportKind::Names(names) => {
                             for n in names {
-                                let bound = n.alias.as_ref().unwrap_or(&n.name);
-                                if !bound.name.starts_with('_') && !used.0.contains(&bound.name) {
+                                let (name, span) = if n.name.name == "self" && n.alias.is_none() {
+                                    (
+                                        import
+                                            .path
+                                            .last()
+                                            .map(|l| l.name.as_str())
+                                            .unwrap_or("self"),
+                                        n.name.span,
+                                    )
+                                } else {
+                                    let bound = n.alias.as_ref().unwrap_or(&n.name);
+                                    (bound.name.as_str(), bound.span)
+                                };
+                                if !name.starts_with('_') && !used.0.contains(name) {
                                     found.push(
                                         Diagnostic::warning(
-                                            format!("unused import `{}` from `{path}`", bound.name),
-                                            bound.span,
+                                            format!("unused import `{name}` from `{path}`"),
+                                            span,
                                         )
                                         .with_hint("remove it from the import list"),
                                     );

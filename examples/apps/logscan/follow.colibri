@@ -202,8 +202,7 @@ test "a truncated file is read again from the start" {
     let dir = tmp_dir()
     defer fs.remove_tree(dir)
     let path = "{dir}/trunc.log"
-    fs
-        .write(path, jl(1, "info", "a long first line that is cut away by the rewrite"))
+    fs.write(path, jl(1, "info", "a long first line that is cut away by the rewrite"))
         .expect("seed")
     let w = go rewrite(path)
     let seen: List[str] = []

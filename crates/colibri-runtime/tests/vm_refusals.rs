@@ -483,3 +483,27 @@ fn a_group_released_by_the_host_then_another_entry() {
         "the refusal was lost: run_main {_first:?}, other {second:?}, event loop {failure:?}"
     );
 }
+
+#[test]
+fn failed_install_clears_program_image_and_invalid_event_loop_intervals_error() {
+    let mut vm = colibri::Vm::new();
+    let err = vm
+        .load_source("bad_init.colibri", "let x = 1 / 0\nfn main() {}\n")
+        .unwrap_err();
+    assert!(matches!(err, colibri::Error::Panic { .. }), "{err:?}");
+    assert!(vm.program_image().is_none());
+
+    for bad_poll in [0.0, -0.001, f64::NAN] {
+        assert!(vm.run_event_loop_polling(bad_poll).is_err());
+        assert!(
+            vm.run_event_loop_watching(bad_poll, 0.01, |_| Ok(()))
+                .is_err()
+        );
+    }
+    for bad_max_sleep in [0.0, -0.01, f64::NAN] {
+        assert!(
+            vm.run_event_loop_watching(0.001, bad_max_sleep, |_| Ok(()))
+                .is_err()
+        );
+    }
+}

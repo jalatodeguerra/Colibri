@@ -178,3 +178,61 @@ fn two_levels_in_the_environment_are_reported() {
         "[WARN] log: COLIBRI_LOG names 2 levels, the last one (`info`) is used\n"
     );
 }
+
+#[test]
+fn default_fields_parameter_works_with_and_without_fields() {
+    let mut check_vm = colibri::Vm::builder().build();
+    colibri_std::install(&mut check_vm).expect("installs");
+    let iface = check_vm.std_module("log").interface_text();
+    for name in ["debug", "info", "warn", "error"] {
+        assert!(
+            iface.contains(&format!(
+                "fn {name}(message: str, fields: Option[Map[str, str]] = none)"
+            )),
+            "missing default fields on `{name}`:\n{iface}"
+        );
+    }
+    assert!(
+        iface.contains(
+            "fn log(level: str, message: str, fields: Option[Map[str, str]] = none) -> Result[()]"
+        ),
+        "missing default fields on `log`:\n{iface}"
+    );
+
+    let (out, err) = run(
+        &[],
+        r#"import log
+
+fn main() -> Result[()] {
+    log.set_level("debug")?
+    log.debug("d0")
+    log.debug("d1", some({"k": "1"}))
+    log.info("started")
+    log.info("listening", some({"port": "8080", "host": "127.0.0.1"}))
+    log.warn("careful", fields: some({"retry": "true"}))
+    log.error("boom", none)
+    log.error("boom2", some({"code": "500"}))
+    log.log("info", "plain")?
+    log.log("warn", "with", some({"a": "b"}))?
+    log.log("error", "named", fields: some({"x": "y"}))?
+    log.info_with("compat", {"legacy": "yes"})
+    return ok(())
+}
+"#,
+    );
+    assert_eq!(out, "");
+    assert_eq!(
+        err,
+        "[DEBUG] d0\n\
+         [DEBUG] d1 k=1\n\
+         [INFO] started\n\
+         [INFO] listening port=8080 host=127.0.0.1\n\
+         [WARN] careful retry=true\n\
+         [ERROR] boom\n\
+         [ERROR] boom2 code=500\n\
+         [INFO] plain\n\
+         [WARN] with a=b\n\
+         [ERROR] named x=y\n\
+         [INFO] compat legacy=yes\n"
+    );
+}

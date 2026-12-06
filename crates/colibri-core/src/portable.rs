@@ -66,7 +66,9 @@ use crate::closure::{Captured, CellObj, ClosureObj};
 use crate::heap::{ClassObj, ListObj, MapObj, SetObj};
 use crate::ordered::OrderedMap;
 use crate::state::Core;
-use crate::value::{DynVal, EnumVal, ObjFields, Payload, RangeVal, StructFields, StructVal, Value};
+use crate::value::{
+    DynVal, EnumVal, ObjFields, Payload, RangeVal, StructFields, StructVal, TupleVal, Value,
+};
 
 // ---- the portable form ----
 
@@ -184,6 +186,12 @@ pub struct WeakRef {
 pub trait CrossesAsIs: Send + Sync + fmt::Debug {
     /// The value this handle stands for on the receiving thread.
     fn materialise(&self, core: &mut Core) -> Value;
+
+    /// Like [`CrossesAsIs::materialise`], returning the class name if the handle cannot be
+    /// materialised on the receiving thread.
+    fn try_materialise(&self, core: &mut Core) -> Result<Value, &'static str> {
+        Ok(self.materialise(core))
+    }
 
     /// What the handle names, as an address: two handles with the same address are the same
     /// thing (of the same Rust type), and a graph that reaches it twice crosses it once. The
@@ -364,12 +372,30 @@ pub trait SendEnv {
     fn crosses_as_is(&self, _v: &Value) -> Option<Arc<dyn CrossesAsIs>> {
         None
     }
+
+    /// Seam for `@host(shared)` host objects: returns `Ok(Some(handle))` when shared, `Ok(None)`
+    /// when the host type is not shared, or `Err(msg)` when a shared object cannot be extracted
+    /// right now (for example, it is already destroyed or exclusively borrowed).
+    fn extract_host(
+        &self,
+        _r: &crate::hostheap::HostRef,
+    ) -> Result<Option<Arc<dyn CrossesAsIs>>, String> {
+        Ok(None)
+    }
 }
 
 /// A copy that knows no program: types are shown as `type#N`.
 pub struct Unnamed;
 
 impl SendEnv for Unnamed {}
+
+/// Closure signature used by [`SharedHostExtractor`].
+pub type SharedHostExtractorFn =
+    Box<dyn Fn(&Core, &crate::hostheap::HostRef) -> Result<Option<Arc<dyn CrossesAsIs>>, String>>;
+
+/// Hook stored in [`Core`] host state (`Core::insert_state`) by `colibri-runtime` so
+/// `@host(shared)` host objects can cross threads through [`Portable::Handle`].
+pub struct SharedHostExtractor(pub SharedHostExtractorFn);
 
 impl SendEnv for Core {
     fn reserve(&self, bytes: usize) -> bool {
@@ -383,7 +409,25 @@ impl SendEnv for Core {
         if let Some(mutex) = self.mutex_of(v) {
             return Some(Arc::new(crate::mutex::MutexHandle(mutex)));
         }
-        Some(Arc::new(crate::shared::SharedHandle(self.shared_of(v)?)))
+        if let Some(shared) = self.shared_of(v) {
+            return Some(Arc::new(crate::shared::SharedHandle(shared)));
+        }
+        None
+    }
+
+    fn extract_host(
+        &self,
+        r: &crate::hostheap::HostRef,
+    ) -> Result<Option<Arc<dyn CrossesAsIs>>, String> {
+        if let Some(extractor) = self
+            .host
+            .state
+            .get(&std::any::TypeId::of::<SharedHostExtractor>())
+            .and_then(|b| b.downcast_ref::<SharedHostExtractor>())
+        {
+            return (extractor.0)(self, r);
+        }
+        Ok(None)
     }
 
     fn type_name(&self, ty: TypeId) -> String {
@@ -434,6 +478,13 @@ impl SendEnv for ProgramEnv<'_> {
         SendEnv::crosses_as_is(self.core, v)
     }
 
+    fn extract_host(
+        &self,
+        r: &crate::hostheap::HostRef,
+    ) -> Result<Option<Arc<dyn CrossesAsIs>>, String> {
+        SendEnv::extract_host(self.core, r)
+    }
+
     fn type_name(&self, ty: TypeId) -> String {
         SendEnv::type_name(self.core, ty)
     }
@@ -464,6 +515,9 @@ impl SendEnv for ProgramEnv<'_> {
 pub enum Refused {
     /// A host object, by the name of its type.
     Host(String),
+    /// A shared host object could not be sent right now (for example, it was destroyed or
+    /// exclusively borrowed).
+    HostError(String),
     Iterator,
     Coroutine,
     CoGroup,
@@ -496,6 +550,9 @@ impl fmt::Display for NotSendable {
             Refused::MemoryLimit => f.write_str(
                 " is too large to send to another thread: copying it would pass the memory limit",
             ),
+            Refused::HostError(msg) => {
+                write!(f, " cannot be sent to another thread: {msg}")
+            }
             other => {
                 f.write_str(" is ")?;
                 match other {
@@ -505,7 +562,9 @@ impl fmt::Display for NotSendable {
                     Refused::CoGroup => f.write_str("a `CoGroup`")?,
                     Refused::Signal => f.write_str("a `Signal`")?,
                     Refused::Task => f.write_str("a `Task`")?,
-                    Refused::TooDeep | Refused::MemoryLimit => unreachable!("matched above"),
+                    Refused::TooDeep | Refused::MemoryLimit | Refused::HostError(_) => {
+                        unreachable!("matched above")
+                    }
                 }
                 f.write_str(", which cannot be sent to another thread")
             }
@@ -831,6 +890,19 @@ impl ToPortable<'_> {
                 if let Some(handle) = self.handle(v) {
                     return Ok(handle);
                 }
+                match self.env.extract_host(r) {
+                    Ok(Some(handle)) => {
+                        let key = (handle.kind(), handle.address());
+                        if let Some(&id) = self.handles.get(&key) {
+                            return Ok(Portable::Ref(id));
+                        }
+                        let id = self.fresh_id();
+                        self.handles.insert(key, id);
+                        return Ok(Portable::Handle { id, handle });
+                    }
+                    Ok(None) => {}
+                    Err(msg) => return Err(self.refuse(Refused::HostError(msg))),
+                }
                 return Err(self.refuse(Refused::Host(self.env.type_name(r.ty))));
             }
             Value::Iter(_) => return Err(self.refuse(Refused::Iterator)),
@@ -863,7 +935,7 @@ impl ToPortable<'_> {
     }
 
     #[inline(never)]
-    fn tuple_node(&mut self, items: &Rc<[Value]>) -> Result<Portable, NotSendable> {
+    fn tuple_node(&mut self, items: &Rc<TupleVal>) -> Result<Portable, NotSendable> {
         let addr = Rc::as_ptr(items) as *const u8 as usize;
         self.value_node(addr, Rc::strong_count(items), |me, id| {
             Ok(Portable::Tuple {
@@ -1068,6 +1140,8 @@ pub enum RebuildError {
     MemoryLimit,
     /// A `Ref` names an object that the graph never defines: not a graph [`to_portable`] made.
     Malformed,
+    /// A `@host(shared)` handle could not be materialised on the receiving isolate.
+    Unavailable(&'static str),
 }
 
 impl fmt::Display for RebuildError {
@@ -1078,6 +1152,10 @@ impl fmt::Display for RebuildError {
                 f.write_str("the value is too large to receive: it would pass the memory limit")
             }
             RebuildError::Malformed => f.write_str("the value received is not a valid graph"),
+            RebuildError::Unavailable(name) => write!(
+                f,
+                "the shared host class `{name}` is not available on this thread (register it in `worker_setup`)"
+            ),
         }
     }
 }
@@ -1222,7 +1300,9 @@ impl Rebuild<'_> {
                 None => return Err(RebuildError::Malformed),
             },
             Portable::Handle { id, handle } => {
-                let v = handle.materialise(self.core);
+                let v = handle
+                    .try_materialise(self.core)
+                    .map_err(RebuildError::Unavailable)?;
                 self.built.insert(*id, v.clone());
                 v
             }
@@ -1258,7 +1338,7 @@ impl Rebuild<'_> {
         for p in items.iter_mut() {
             out.push(self.value(p)?);
         }
-        let v = Value::Tuple(Rc::from(out));
+        let v = Value::tuple(out);
         self.register(id, &v);
         Ok(v)
     }
@@ -1430,16 +1510,18 @@ impl Rebuild<'_> {
     /// class object is dropped without being released. User `Drop` hooks do not run, because no
     /// program has seen these objects.
     fn abandon(&mut self) {
+        let built = std::mem::take(&mut self.built);
         let mut taken: Vec<Value> = Vec::new();
-        for v in self.built.values() {
+        let mut hosts: Vec<Rc<crate::hostheap::HostRef>> = Vec::new();
+        for v in built.into_values() {
             match v {
                 Value::Obj(o) => {
                     // A channel handle made for the copy lets go of its channel.
-                    if let Some(id) = crate::chan::chan_id_of(o) {
+                    if let Some(id) = crate::chan::chan_id_of(&o) {
                         self.core.chan_died(id);
-                    } else if let Some(id) = crate::shared::shared_id_of(o) {
+                    } else if let Some(id) = crate::shared::shared_id_of(&o) {
                         self.core.shared_died(id);
-                    } else if let Some(id) = crate::mutex::mutex_id_of(o) {
+                    } else if let Some(id) = crate::mutex::mutex_id_of(&o) {
                         self.core.mutex_died(id);
                     }
                     taken.extend(o.take_fields());
@@ -1448,13 +1530,18 @@ impl Rebuild<'_> {
                 Value::Map(m) => taken.extend(m.take_all().into_iter().flat_map(|(k, v)| [k, v])),
                 Value::Set(s) => taken.extend(s.take_all()),
                 Value::Cell(c) => taken.push(c.take()),
+                Value::Host(r) => hosts.push(r),
                 _ => {}
             }
         }
         // Every object that can be changed is in `built`, so each has been flagged released before
         // anything it held is dropped.
         drop(taken);
-        self.built.clear();
+        for r in hosts {
+            if Rc::strong_count(&r) == 1 {
+                self.core.free_host_object(&r);
+            }
+        }
     }
 }
 

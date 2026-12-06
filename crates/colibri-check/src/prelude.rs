@@ -110,7 +110,7 @@ class __IterChain[T] {
 }
 class __IterFlatMap[T, U] {
     src: Iter[T]
-    f: fn(T) -> List[U]
+    f: fn(T) -> Iter[U]
     cur: Iter[U]?
 }
 class __IterTakeWhile[T] {
@@ -226,7 +226,7 @@ impl[T, U] Iter[U] for __IterFlatMap[T, U] {
                 }
                 none => {
                     match self.src.next() {
-                        some(x) => self.cur = some((self.f)(x).iter())
+                        some(x) => self.cur = some((self.f)(x))
                         none => return none
                     }
                 }
@@ -361,6 +361,26 @@ fn __list_flat_map[T, U](xs: List[T], f: fn(T) -> List[U]) -> List[U] {
     }
     return out
 }
+fn __list_filter_map[T, U](xs: List[T], f: fn(T) -> U?) -> List[U] {
+    let mut out: List[U] = []
+    for x in xs {
+        match f(x) {
+            some(v) => out.push(v)
+            none => {}
+        }
+    }
+    return out
+}
+fn __list_try_map[T, U, E](xs: List[T], f: fn(T) -> Result[U, E]) -> Result[List[U], E] {
+    let mut out: List[U] = []
+    for x in xs {
+        match f(x) {
+            ok(v) => out.push(v)
+            err(e) => return err(e)
+        }
+    }
+    return ok(out)
+}
 // The loop of core's `merge_order`: runs of `width` elements are merged, the right element going
 // first only when the left is strictly greater, so the comparator is asked in the same order.
 fn __merge_order[T](items: List[T], f: fn(T, T) -> int) -> List[int] {
@@ -494,6 +514,19 @@ fn __list_sorted_by[T](xs: List[T], f: fn(T, T) -> int) -> List[T] {
     let order = __sort_order(xs, f)
     return xs.__pick(order)
 }
+fn __list_sorted_by_key[T, K: Ord](xs: List[T], f: fn(T) -> K) -> List[T] {
+    let order = __key_order(xs, f)
+    return xs.__pick(order)
+}
+fn __map_extend[K: Hash + Eq, V](m: Map[K, V], other: Map[K, V]) {
+    for (k, v) in other.entries() {
+        m.insert(k, v)
+    }
+}
+fn __map_update[K: Hash + Eq, V](m: Map[K, V], key: K, default: V, f: fn(V) -> V) {
+    let cur = m.get_or(key, default)
+    m.insert(key, f(cur))
+}
 fn __iter_to_list[T](it: Iter[T]) -> List[T] {
     let mut out: List[T] = []
     for x in it {
@@ -557,8 +590,11 @@ fn __iter_skip[T](it: Iter[T], n: int) -> Iter[T] {
 fn __iter_chain[T](it: Iter[T], other: Iter[T]) -> Iter[T] {
     return __IterChain { first: it, second: other, on_first: true }
 }
-fn __iter_flat_map[T, U](it: Iter[T], f: fn(T) -> List[U]) -> Iter[U] {
+fn __iter_flat_map[T, U](it: Iter[T], f: fn(T) -> Iter[U]) -> Iter[U] {
     return __IterFlatMap { src: it, f: f, cur: none }
+}
+fn __iter_flat_map_list[T, U](it: Iter[T], f: fn(T) -> List[U]) -> Iter[U] {
+    return __IterFlatMap { src: it, f: fn(x: T) -> Iter[U] => f(x).iter(), cur: none }
 }
 fn __iter_take_while[T](it: Iter[T], f: fn(T) -> bool) -> Iter[T] {
     return __IterTakeWhile { src: it, f: f, done: false }
@@ -619,7 +655,7 @@ fn __iter_max[T: Ord](it: Iter[T]) -> T? {
     }
     return best
 }
-fn __iter_join(it: Iter[str], sep: str) -> str {
+fn __iter_join[T](it: Iter[T], sep: str) -> str {
     return __iter_to_list(it).join(sep)
 }
 fn __option_map[T, U](o: T?, f: fn(T) -> U) -> U? {
@@ -634,16 +670,72 @@ fn __option_and_then[T, U](o: T?, f: fn(T) -> U?) -> U? {
         none => return none
     }
 }
+fn __option_flatten[T](o: T??) -> T? {
+    match o {
+        some(inner) => return inner
+        none => return none
+    }
+}
 fn __result_map[T, U, E](r: Result[T, E], f: fn(T) -> U) -> Result[U, E] {
     match r {
         ok(v) => return ok(f(v))
         err(e) => return err(e)
     }
 }
+fn __result_map_err[T, E, F](r: Result[T, E], f: fn(E) -> F) -> Result[T, F] {
+    match r {
+        ok(v) => return ok(v)
+        err(e) => return err(f(e))
+    }
+}
 fn __result_and_then[T, U, E](r: Result[T, E], f: fn(T) -> Result[U, E]) -> Result[U, E] {
     match r {
         ok(v) => return f(v)
         err(e) => return err(e)
+    }
+}
+fn __result_flatten[T, E](r: Result[Result[T, E], E]) -> Result[T, E] {
+    match r {
+        ok(inner) => return inner
+        err(e) => return err(e)
+    }
+}
+fn assert_ne[T: Eq](left: T, right: T, message: str = "") {
+    if left == right {
+        if message == "" {
+            panic("assertion failed: both sides equal {left}")
+        }
+        panic(message)
+    }
+}
+fn assert_ok[T, E](result: Result[T, E], message: str = "") -> T {
+    match result {
+        ok(v) => return v
+        err(e) => {
+            if message == "" {
+                panic("assertion failed: expected ok, got err({e})")
+            }
+            panic("{message}: got err({e})")
+        }
+    }
+}
+fn assert_err[T, E](result: Result[T, E], message: str = "") -> E {
+    match result {
+        ok(v) => {
+            if message == "" {
+                panic("assertion failed: expected err, got ok({v})")
+            }
+            panic("{message}: got ok({v})")
+        }
+        err(e) => return e
+    }
+}
+fn assert_near(actual: float, expected: float, eps: float = 0.000001, message: str = "") {
+    if !(eps >= 0.0) || !((actual - expected).abs() <= eps) {
+        if message == "" {
+            panic("assertion failed: {actual} is not within {eps} of {expected}")
+        }
+        panic("{message}: {actual} is not within {eps} of {expected}")
     }
 }
 "#;
@@ -660,9 +752,14 @@ pub(crate) const BUILTIN_FNS: &[(Builtin, &str)] = &[
     (Builtin::ListFold, "__list_fold"),
     (Builtin::ListForEach, "__list_for_each"),
     (Builtin::ListFlatMap, "__list_flat_map"),
+    (Builtin::ListFilterMap, "__list_filter_map"),
+    (Builtin::ListTryMap, "__list_try_map"),
     (Builtin::ListSortBy, "__list_sort_by"),
     (Builtin::ListSortByKey, "__list_sort_by_key"),
     (Builtin::ListSortedBy, "__list_sorted_by"),
+    (Builtin::ListSortedByKey, "__list_sorted_by_key"),
+    (Builtin::MapExtend, "__map_extend"),
+    (Builtin::MapUpdate, "__map_update"),
     (Builtin::IterToList, "__iter_to_list"),
     (Builtin::IterCount, "__iter_count"),
     (Builtin::IterAny, "__iter_any"),
@@ -676,6 +773,7 @@ pub(crate) const BUILTIN_FNS: &[(Builtin, &str)] = &[
     (Builtin::IterSkip, "__iter_skip"),
     (Builtin::IterChain, "__iter_chain"),
     (Builtin::IterFlatMap, "__iter_flat_map"),
+    (Builtin::IterFlatMapList, "__iter_flat_map_list"),
     (Builtin::IterTakeWhile, "__iter_take_while"),
     (Builtin::IterSkipWhile, "__iter_skip_while"),
     (Builtin::IterForEach, "__iter_for_each"),
@@ -686,8 +784,11 @@ pub(crate) const BUILTIN_FNS: &[(Builtin, &str)] = &[
     (Builtin::IterJoin, "__iter_join"),
     (Builtin::OptionMap, "__option_map"),
     (Builtin::OptionAndThen, "__option_and_then"),
+    (Builtin::OptionFlatten, "__option_flatten"),
     (Builtin::ResultMap, "__result_map"),
+    (Builtin::ResultMapErr, "__result_map_err"),
     (Builtin::ResultAndThen, "__result_and_then"),
+    (Builtin::ResultFlatten, "__result_flatten"),
 ];
 
 /// The parsed prelude.
@@ -741,4 +842,43 @@ pub(crate) fn in_prelude(span: Span) -> bool {
 /// of the closure built-ins. An engine reports a position there as the call of the built-in.
 pub fn is_prelude_span(span: Span) -> bool {
     in_prelude(span)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn assert_near_rejects_nan_eps_in_prelude_body() {
+        let (ast, diags) = colibri_syntax::parse_file(
+            colibri_syntax::FileId(0),
+            "fn main() {\n    assert_near(1.0, 9999.0, 0.0 / 0.0)\n}\n",
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+        let checked = crate::check(&ast);
+        assert!(
+            checked.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            checked.diagnostics
+        );
+        let program = checked.program.expect("program");
+        let body = &program
+            .fns
+            .iter()
+            .find(|f| f.name == "assert_near")
+            .expect("assert_near fn")
+            .body;
+        // Verify the lowered `if` condition checks `!(eps >= 0.0) || !((actual - expected).abs() <= eps)`
+        // rather than `> eps` (which silently evaluated to false for NaN eps).
+        let Some(crate::hir::StmtKind::Expr(if_expr)) = body.block.stmts.first().map(|s| &s.kind)
+        else {
+            panic!("expected if stmt in assert_near: {:?}", body.block.stmts);
+        };
+        let crate::hir::ExprKind::If { cond, .. } = &if_expr.kind else {
+            panic!("expected If expr: {:?}", if_expr.kind);
+        };
+        assert!(
+            matches!(cond.kind, crate::hir::ExprKind::Or(..)),
+            "expected `!(eps >= 0.0) || !((actual - expected).abs() <= eps)`, got {:?}",
+            cond.kind
+        );
+    }
 }

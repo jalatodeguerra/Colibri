@@ -14,11 +14,10 @@ test "a link can be created and read back with its tags" {
     let dir = testutil.temp_dir()
     defer testutil.cleanup(dir)
     let s = store.open(path.join(dir, "links.db"), 1000).expect("open")
-    let made = s
-        .create(
-            NewLink { url: "https://a.example/", title: "A", note: "n", tags: ["web", "rust"] },
-            1000,
-        )
+    let made = s.create(
+        NewLink { url: "https://a.example/", title: "A", note: "n", tags: ["web", "rust"] },
+        1000,
+    )
         .expect("create")
     assert_eq(made.id, 1)
     assert_eq(made.tags, ["rust", "web"])
@@ -100,44 +99,40 @@ test "delete removes the link and the tags only it used" {
 
 fn seeded() -> store.Store {
     let s = store.open(":memory:", 1).expect("open")
-    s
-        .create(
-            NewLink {
-                url: "https://rust-lang.org/",
-                title: "Rust",
-                note: "a language",
-                tags: ["lang", "systems"],
-            },
-            10,
-        )
+    s.create(
+        NewLink {
+            url: "https://rust-lang.org/",
+            title: "Rust",
+            note: "a language",
+            tags: ["lang", "systems"],
+        },
+        10,
+    )
         .expect("1")
-    s
-        .create(
-            NewLink {
-                url: "https://go.dev/",
-                title: "Go",
-                note: "another language",
-                tags: ["lang"],
-            },
-            20,
-        )
+    s.create(
+        NewLink {
+            url: "https://go.dev/",
+            title: "Go",
+            note: "another language",
+            tags: ["lang"],
+        },
+        20,
+    )
         .expect("2")
-    s
-        .create(
-            NewLink {
-                url: "https://sqlite.org/",
-                title: "SQLite 100%",
-                note: "a database",
-                tags: ["db", "systems"],
-            },
-            30,
-        )
+    s.create(
+        NewLink {
+            url: "https://sqlite.org/",
+            title: "SQLite 100%",
+            note: "a database",
+            tags: ["db", "systems"],
+        },
+        30,
+    )
         .expect("3")
-    s
-        .create(
-            NewLink { url: "https://example.com/a_b", title: "Underscore", note: "", tags: [] },
-            40,
-        )
+    s.create(
+        NewLink { url: "https://example.com/a_b", title: "Underscore", note: "", tags: [] },
+        40,
+    )
         .expect("4")
     return s
 }

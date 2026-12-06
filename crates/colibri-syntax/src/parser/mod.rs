@@ -12,6 +12,8 @@ mod pat;
 mod stmt;
 mod ty;
 
+pub use expr::expr_to_type;
+
 use crate::ast::{File, Ident, NodeId};
 use crate::{Diagnostic, FileId, Span, Token, TokenKind};
 
@@ -49,6 +51,7 @@ pub(crate) struct Snapshot {
     pos: usize,
     diags: usize,
     last_error: Option<u32>,
+    next_id: u32,
 }
 
 pub(crate) struct Parser<'a> {
@@ -202,6 +205,7 @@ impl<'a> Parser<'a> {
             pos: self.pos,
             diags: self.diags.len(),
             last_error: self.last_error,
+            next_id: self.next_id,
         }
     }
 
@@ -210,6 +214,38 @@ impl<'a> Parser<'a> {
         self.pos = snapshot.pos;
         self.diags.truncate(snapshot.diags);
         self.last_error = snapshot.last_error;
+        self.next_id = snapshot.next_id;
+    }
+
+    /// Whether the `[` at the cursor has a `;` at bracket depth 1 before its
+    /// matching `]` (array type syntax `[T; N]`).
+    pub(crate) fn bracket_has_semi(&self) -> bool {
+        self.bracket_has_semi_at(0)
+    }
+
+    /// Whether the `[` at `start` tokens ahead has a `;` at bracket depth 1
+    /// before its matching `]`.
+    pub(crate) fn bracket_has_semi_at(&self, start: usize) -> bool {
+        if *self.nth(start) != TokenKind::LBracket {
+            return false;
+        }
+        let mut i = start + 1;
+        let mut depth = 1usize;
+        loop {
+            match self.nth(i) {
+                TokenKind::LBracket | TokenKind::LParen | TokenKind::LBrace => depth += 1,
+                TokenKind::RBracket | TokenKind::RParen | TokenKind::RBrace => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                TokenKind::Semi if depth == 1 => return true,
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+            i += 1;
+        }
     }
 
     /// Runs `f` one nesting level deeper, failing past [`MAX_DEPTH`].
@@ -244,9 +280,15 @@ impl<'a> Parser<'a> {
     pub(crate) fn found_span(&self) -> Span {
         let span = self.tok().span;
         if span.is_empty() {
-            let end = self.src.len() as u32;
-            let start = span.start.min(end);
-            Span::new(self.file, start, (start + 1).min(end))
+            let mut start = (span.start as usize).min(self.src.len());
+            while start > 0 && !self.src.is_char_boundary(start) {
+                start -= 1;
+            }
+            let end = self.src[start..]
+                .chars()
+                .next()
+                .map_or(start, |c| start + c.len_utf8());
+            Span::new(self.file, start as u32, end as u32)
         } else {
             span
         }
@@ -375,6 +417,23 @@ impl<'a> Parser<'a> {
                 self.fail(diag)
             }
             _ => self.unexpected(what),
+        }
+    }
+
+    /// Parses an identifier or one of `ok`, `err`, `some`, `none` where a
+    /// struct field or named call argument is expected.
+    pub(crate) fn expect_field_ident(&mut self, what: &str) -> PResult<Ident> {
+        match self.kind().clone() {
+            TokenKind::Ident(name) => {
+                let span = self.bump().span;
+                Ok(Ident { name, span })
+            }
+            ref kind @ (TokenKind::Ok | TokenKind::Err | TokenKind::Some | TokenKind::None) => {
+                let name = kind.fixed_text().unwrap_or_default().to_string();
+                let span = self.bump().span;
+                Ok(Ident { name, span })
+            }
+            _ => self.expect_ident(what),
         }
     }
 
@@ -567,4 +626,45 @@ impl Brackets {
 pub(crate) fn is_keyword(kind: &TokenKind) -> bool {
     kind.fixed_text()
         .is_some_and(|text| TokenKind::keyword(text).is_some())
+}
+
+/// Whether `kind` may name a field or a named call argument (`Ident`, or one of
+/// `ok`, `err`, `some`, `none`).
+pub(crate) fn is_field_ident(kind: &TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Ident(_) | TokenKind::Ok | TokenKind::Err | TokenKind::Some | TokenKind::None
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SourceMap;
+
+    #[test]
+    fn found_span_widens_empty_span_on_utf8_char_boundary() {
+        let src = "😀";
+        let mut map = SourceMap::new();
+        let file = map.add_file("utf8.colibri", src);
+        let tokens = vec![Token {
+            kind: TokenKind::Semi,
+            span: Span::new(file, 0, 0),
+        }];
+        let parser = Parser::new(file, src, tokens);
+        let span = parser.found_span();
+        assert_eq!(span, Span::new(file, 0, 4));
+        assert_eq!(map.slice(span), "😀");
+        assert_eq!(map.line_col(file, span.end), (1, 2));
+
+        // Even an empty span pointing inside a multi-byte character stays on valid boundaries.
+        let inner_tokens = vec![Token {
+            kind: TokenKind::Semi,
+            span: Span::new(file, 2, 2),
+        }];
+        let inner_parser = Parser::new(file, src, inner_tokens);
+        let inner_span = inner_parser.found_span();
+        assert_eq!(inner_span, Span::new(file, 0, 4));
+        assert_eq!(map.slice(inner_span), "😀");
+    }
 }

@@ -618,3 +618,52 @@ fn a_function_that_needs_its_type_arguments_cannot_be_called_from_the_host() {
     assert!(!err.to_string().contains("at run time"), "{err}");
     vm.run_main().unwrap();
 }
+
+#[test]
+fn bulk_registration_with_many_functions_and_rollback_leaves_registry_clean() {
+    #[derive(Clone)]
+    struct Item;
+    impl colibri::HostType for Item {
+        const NAME: &'static str = "Item";
+        fn describe(d: &mut colibri::TypeBuilder<'_, Self>) {
+            d.static_fn("make", [], || Item);
+            d.method("id", [], |_: &Item| 42i64);
+        }
+    }
+
+    struct DuplicateItem;
+    impl colibri::HostType for DuplicateItem {
+        const NAME: &'static str = "Item";
+        fn describe(d: &mut colibri::TypeBuilder<'_, Self>) {
+            d.method("id", [], |_: &DuplicateItem| 99i64);
+        }
+    }
+
+    fn register_many(vm: &mut colibri::Vm) -> Result<(), colibri::Error> {
+        let mut m = vm.std_module("many");
+        m.register_type::<Item>()?;
+        for i in 0..80 {
+            let name = format!("f{i}");
+            m.register_fn_named(&name, ["x"], move |x: i64| x + i)?;
+        }
+        // Attempting a conflicting registration inside bulk rolls back only that call.
+        let err = m.register_type::<DuplicateItem>().unwrap_err();
+        assert!(
+            err.to_string().contains("two different Rust types"),
+            "{err}"
+        );
+        // Subsequent registrations in the same bulk module still succeed.
+        m.register_fn_named("after_err", ["x"], |x: i64| x * 3)?;
+        Ok(())
+    }
+
+    let (mut vm, out) = vm();
+    vm.lazy_std_module("many", register_many);
+    vm.load_source(
+        "a.colibri",
+        "import many\nfn main() {\n    print(many.f0(1))\n    print(many.f79(1))\n    print(many.after_err(4))\n    print(many.Item.make().id())\n}\n",
+    )
+    .unwrap();
+    vm.run_main().unwrap();
+    assert_eq!(out.contents(), "1\n80\n12\n42\n");
+}

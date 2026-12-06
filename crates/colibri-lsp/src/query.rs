@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use colibri_syntax::{FileId, Severity};
 use lsp_types::CompletionItem;
@@ -11,7 +12,7 @@ use lsp_types::CompletionItem;
 use crate::analysis::{Analysis, Overlay, Settings, analyze};
 use crate::completion::{self, Env, Kind};
 use crate::rename;
-use crate::resolve::{DefKind, Target, resolve};
+use crate::resolve::{DefKind, Resolution, Target};
 
 /// A diagnostic of a file with its places as spans, before they are given a protocol.
 pub struct Note {
@@ -62,15 +63,20 @@ pub struct HoverText {
 
 /// Hover at a byte offset of the file `path` of `analysis`.
 pub fn hover(analysis: &Analysis, path: &Path, offset: usize) -> Option<HoverText> {
-    let Some((_, fact)) = fact_at(analysis, path, offset) else {
+    let Some((file, fact)) = fact_at(analysis, path, offset) else {
         return type_hover(analysis, path, offset);
     };
+    let byte_offset = clamp_offset(analysis.sources.text(file), offset) as u32;
     let mut value = format!("```colibri\n{}\n```", fact.text);
     if let Some(message) = fact.def.and_then(|d| analysis.insight.deprecation(d)) {
         value.push_str("\n\n**Deprecated**");
         if !message.is_empty() {
             value.push_str(&format!(": {message}"));
         }
+    }
+    if let Some(doc) = hover_doc(analysis, file, &fact, byte_offset) {
+        value.push_str("\n\n---\n\n");
+        value.push_str(&doc);
     }
     Some(HoverText {
         markdown: value,
@@ -90,8 +96,20 @@ pub struct Definition {
 /// The definition of the name at a byte offset. Nothing for a standard module written in
 /// Colibri (it is not a file anyone can open).
 pub fn definition(analysis: &Analysis, path: &Path, offset: usize) -> Option<Definition> {
-    let (_, fact) = fact_at(analysis, path, offset)?;
-    let def = fact.def?;
+    let def = if let Some((_, fact)) = fact_at(analysis, path, offset)
+        && let Some(def) = fact.def
+    {
+        def
+    } else {
+        let file = analysis.file_of(path)?;
+        let byte_offset = clamp_offset(analysis.sources.text(file), offset) as u32;
+        let res = analysis.resolved();
+        let occ = &res.occs[rename::occ_at(res, file, byte_offset)?];
+        let Target::Def(def) = occ.target else {
+            return None;
+        };
+        def
+    };
     if !analysis.sources.contains(def.file) || analysis.is_std_file(def.file) {
         return None;
     }
@@ -120,15 +138,17 @@ fn fact_at(
 /// as `kind: fs.Error`): what the name denotes.
 fn type_hover(analysis: &Analysis, path: &Path, offset: usize) -> Option<HoverText> {
     let file = analysis.file_of(path)?;
-    let offset = offset as u32;
-    let res = resolve(analysis, None);
-    let occ = &res.occs[rename::occ_at(&res, file, offset)?];
+    let offset = clamp_offset(analysis.sources.text(file), offset) as u32;
+    let res = analysis.resolved();
+    let occ = &res.occs[rename::occ_at(res, file, offset)?];
+    let mut doc = None;
     let shown = match &occ.target {
         Target::Def(d) => {
             let info = res.defs.get(d)?;
             if info.kind != DefKind::Type {
                 return None;
             }
+            doc = analysis.doc_comment(*d);
             let items = analysis.program.files.get(info.module)?.items.iter();
             let keyword = items.filter_map(|top| match top {
                 colibri_syntax::ast::TopLevel::Item(i) => Some(&i.kind),
@@ -162,11 +182,148 @@ fn type_hover(analysis: &Analysis, path: &Path, offset: usize) -> Option<HoverTe
         }
     };
     let span = occ.span;
+    let mut markdown = format!("```colibri\n{shown}\n```");
+    if let Some(doc) = doc {
+        markdown.push_str("\n\n---\n\n");
+        markdown.push_str(doc);
+    }
     Some(HoverText {
-        markdown: format!("```colibri\n{shown}\n```"),
+        markdown,
         start: span.start as usize,
         end: span.end as usize,
     })
+}
+
+fn clamp_offset(text: &str, offset: usize) -> usize {
+    let mut offset = offset.min(text.len());
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
+fn lookup_std_doc(module: &str, key: &str) -> Option<&'static str> {
+    colibri_std::docs(module)
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, doc)| *doc)
+}
+
+fn std_doc_from_external(ext: &str) -> Option<&'static str> {
+    let rest = ext.strip_prefix("std.")?;
+    let (module, key) = rest.split_once('.')?;
+    lookup_std_doc(module, key)
+}
+
+fn std_receiver_type(
+    analysis: &Analysis,
+    res: &Resolution,
+    file: FileId,
+    text: &str,
+    offset: usize,
+) -> Option<String> {
+    let (word_start, _) = word_at(text, offset);
+    let before_word = text[..word_start as usize].trim_end();
+    let before_dot = before_word.strip_suffix('.')?;
+    if before_dot.ends_with('.') {
+        return None;
+    }
+    let receiver_end = before_dot.trim_end().len();
+    if receiver_end > 0
+        && let Some(occ_idx) = rename::occ_at(res, file, (receiver_end - 1) as u32)
+    {
+        match &res.occs[occ_idx].target {
+            Target::External(ext) => {
+                if let Some(rest) = ext.strip_prefix("std.") {
+                    return Some(rest.to_string());
+                }
+            }
+            Target::Def(decl) => {
+                if let Some(ty) = analysis.insight.binding_type(*decl) {
+                    let base = ty.trim_end_matches('?').split('[').next().unwrap_or(ty);
+                    return Some(base.to_string());
+                }
+            }
+        }
+    }
+    let recv_start = completion::receiver_start(text, receiver_end)?;
+    let ty = analysis
+        .insight
+        .type_at(colibri_syntax::Span::new(
+            file,
+            recv_start as u32,
+            receiver_end as u32,
+        ))
+        .or_else(|| {
+            let raw = text.get(recv_start..receiver_end)?;
+            let inner = raw.strip_prefix('(')?.strip_suffix(')')?;
+            let lead = inner.len() - inner.trim_start().len();
+            let s = recv_start + 1 + lead;
+            let e = s + inner.trim().len();
+            analysis
+                .insight
+                .type_at(colibri_syntax::Span::new(file, s as u32, e as u32))
+        })
+        .or_else(|| {
+            let pos = receiver_end.checked_sub(1)?;
+            let (ws, word) = word_at(text, pos);
+            let fact = analysis.insight.at(file, ws, word)?;
+            if fact.span.end as usize != receiver_end {
+                return None;
+            }
+            Some(
+                fact.text
+                    .split_once(": ")
+                    .map_or(fact.text.as_str(), |(_, t)| t),
+            )
+        })?;
+    let base = ty.trim_end_matches('?').split('[').next().unwrap_or(ty);
+    Some(base.to_string())
+}
+
+fn hover_doc(
+    analysis: &Analysis,
+    file: FileId,
+    fact: &colibri_check::insight::Fact,
+    offset: u32,
+) -> Option<String> {
+    if let Some(def) = fact.def {
+        return analysis.doc_comment(def).map(str::to_string);
+    }
+    // Rust stdlib items have no source span (`fact.def` is `None`).
+    // Ignore bare expression types unless it is a named item or module-level constant (`let ...`).
+    if fact.name.is_none() && !fact.text.starts_with("let ") {
+        return None;
+    }
+    let res = analysis.resolved();
+    if let Some(occ_idx) = rename::occ_at(res, file, offset)
+        && let Target::External(ext) = &res.occs[occ_idx].target
+        && let Some(doc) = std_doc_from_external(ext)
+    {
+        return Some(doc.to_string());
+    }
+    if let Some(name) = &fact.name
+        && !fact.text.starts_with("fn ")
+        && !fact.text.starts_with("let ")
+        && let Some((lhs, _)) = fact.text.split_once(": ")
+        && let Some((module, rest)) = lhs.split_once('.')
+        && rest.ends_with(&format!(".{name}"))
+        && let Some(doc) = lookup_std_doc(module, rest)
+    {
+        return Some(doc.to_string());
+    }
+    if let Some(member) = &fact.name {
+        let text = analysis.sources.text(file);
+        if let Some(ty_name) = std_receiver_type(analysis, res, file, text, offset as usize)
+            && let Some((module, ty)) = ty_name.split_once('.')
+        {
+            let key = format!("{ty}.{member}");
+            if let Some(doc) = lookup_std_doc(module, &key) {
+                return Some(doc.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// The completions at a byte offset of `text`, the document `path`: `latest` is the analysis
@@ -178,7 +335,7 @@ pub fn completions(
     offset: usize,
     latest: Option<&Analysis>,
     good: Option<(&str, &Analysis)>,
-    buffers: &HashMap<PathBuf, String>,
+    buffers: &HashMap<PathBuf, Arc<str>>,
     settings: &Settings,
 ) -> Option<Vec<CompletionItem>> {
     let Some(ctx) = completion::context(text, offset) else {
@@ -193,7 +350,7 @@ pub fn completions(
             // taken out, so that the receiver is an expression of its own.
             let repaired = completion::repair(text, &ctx)?;
             let mut buffers = buffers.clone();
-            buffers.insert(path.to_path_buf(), repaired.clone());
+            buffers.insert(path.to_path_buf(), Arc::from(repaired.as_str()));
             let overlay = if settings.sealed {
                 Overlay::sealed(&buffers)
             } else {

@@ -32,7 +32,7 @@ use crate::tasks::{
     Launch, LineWriter, PendingTask, PoolStats, ProgramImage, SharedOut, Submission, TaskDone,
     TaskFailure, TaskPool, WorkerCfg, WorkerLaunch, WorkerOut, WorkerSetup,
 };
-use crate::types::{SigDesc, TypeDesc, TypeRegistry};
+use crate::types::{RegistryCheckpoint, SigDesc, TypeDesc, TypeRegistry};
 use colibri_core::leaks::Leak;
 use colibri_core::taskrun::TaskSpawner;
 
@@ -562,6 +562,33 @@ impl Drop for BulkGuard<'_> {
     }
 }
 
+/// Rolls a `TypeRegistry` back to its checkpoint if `describe` panics before disarming.
+struct RegistryGuard<'a> {
+    reg: &'a mut TypeRegistry,
+    cp: Option<RegistryCheckpoint>,
+}
+
+impl<'a> RegistryGuard<'a> {
+    fn begin(reg: &'a mut TypeRegistry, module: &str) -> Self {
+        let cp = reg.checkpoint();
+        reg.current_module = (module != DEFAULT_MODULE).then(|| module.to_string());
+        RegistryGuard { reg, cp: Some(cp) }
+    }
+
+    fn disarm(mut self) -> RegistryCheckpoint {
+        self.reg.current_module = None;
+        self.cp.take().expect("checkpoint taken once")
+    }
+}
+
+impl Drop for RegistryGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(cp) = self.cp.take() {
+            self.reg.rollback(cp);
+        }
+    }
+}
+
 impl Drop for Vm {
     fn drop(&mut self) {
         // The engine goes after this, and shuts the program down: the handle must be let go
@@ -964,44 +991,54 @@ impl Vm {
                 "the module `{module}` already has an item with this name"
             )));
         }
-        // Describe into a copy, so a failed registration leaves nothing behind.
-        let mut registry = self.registry.clone();
-        registry.current_module = (module != DEFAULT_MODULE).then(|| module.to_string());
-        let sig = describe(&mut registry);
-        registry.current_module = None;
-        if let Some(conflict) = registry.conflicts.first() {
-            return Err(fail(conflict.clone()));
-        }
-        if let Some(names) = &names
-            && names.len() != sig.params.len()
-        {
-            return Err(fail(format!(
-                "the function takes {} parameter(s) but {} name(s) were given",
-                sig.params.len(),
-                names.len()
-            )));
-        }
-        self.host_fns.push(HostFnEntry {
-            module: module.to_string(),
-            name: name.to_string(),
-            sig,
-            raw,
-            requires: None,
-            positional: names.is_none(),
-            names,
-            typed: false,
-            deprecated: None,
-            no_await: false,
-        });
-        let before = std::mem::replace(&mut self.registry, registry);
+        // Edit in place under a checkpoint, so a failed (or panicking) registration rolls
+        // back without cloning the whole registry on every call.
+        let cp = {
+            let guard = RegistryGuard::begin(&mut self.registry, module);
+            let sig = describe(guard.reg);
+            let cp = guard.disarm();
+            if let Some(conflict) = self.registry.conflicts.first() {
+                let message = conflict.clone();
+                self.registry.rollback(cp);
+                return Err(fail(message));
+            }
+            if let Some(names) = &names
+                && names.len() != sig.params.len()
+            {
+                let message = format!(
+                    "the function takes {} parameter(s) but {} name(s) were given",
+                    sig.params.len(),
+                    names.len()
+                );
+                self.registry.rollback(cp);
+                return Err(fail(message));
+            }
+            let defaults = vec![None; sig.params.len()];
+            self.host_fns.push(HostFnEntry {
+                module: module.to_string(),
+                name: name.to_string(),
+                sig,
+                raw,
+                requires: None,
+                positional: names.is_none(),
+                names,
+                typed: false,
+                deprecated: None,
+                no_await: false,
+                doc: None,
+                defaults,
+            });
+            cp
+        };
         let added = self.note_module(module);
         // Whatever the names or types, what is printed must read back.
         if let Err(message) = self.validate_registration(module) {
             self.host_fns.pop();
-            self.registry = before;
+            self.registry.rollback(cp);
             self.forget_module(module, added);
             return Err(fail(message));
         }
+        self.registry.commit(cp);
         let index = self.host_fns.len() - 1;
         Ok(Registration { vm: self, index })
     }
@@ -1011,6 +1048,47 @@ impl Vm {
     /// along; one that a registered signature mentions is registered automatically.
     pub fn register_type<T: crate::IntoColibri>(&mut self) -> Result<(), Error> {
         self.register_type_in::<T>(DEFAULT_MODULE)
+    }
+
+    /// Registers the exported methods and static functions of a `#[colibri::export(value)]`
+    /// struct or enum (`#[colibri::export] impl ValueType { .. }`) into the default `host`
+    /// module, along with the type itself.
+    pub fn register_value_methods<
+        T: crate::class::ExportedMethods + crate::FromColibri + crate::IntoColibri,
+    >(
+        &mut self,
+    ) -> Result<(), Error> {
+        self.register_value_methods_in::<T>(DEFAULT_MODULE)
+    }
+
+    /// Registers methods and static functions for a `#[colibri::export(value)]` struct or enum
+    /// into the default `host` module using a [`crate::ValueBuilder`].
+    pub fn register_value_methods_with<T: crate::FromColibri + crate::IntoColibri + 'static>(
+        &mut self,
+        describe: impl FnOnce(&mut crate::class::ValueBuilder<'_, T>),
+    ) -> Result<(), Error> {
+        self.register_value_methods_with_in::<T>(DEFAULT_MODULE, describe)
+    }
+
+    fn register_value_methods_in<
+        T: crate::class::ExportedMethods + crate::FromColibri + crate::IntoColibri,
+    >(
+        &mut self,
+        module: &str,
+    ) -> Result<(), Error> {
+        self.describe_in(module, std::any::type_name::<T>(), |reg| {
+            reg.define_exported_value_methods::<T>();
+        })
+    }
+
+    fn register_value_methods_with_in<T: crate::FromColibri + crate::IntoColibri + 'static>(
+        &mut self,
+        module: &str,
+        describe: impl FnOnce(&mut crate::class::ValueBuilder<'_, T>),
+    ) -> Result<(), Error> {
+        self.describe_in(module, std::any::type_name::<T>(), |reg| {
+            reg.define_value_methods_with::<T>(describe);
+        })
     }
 
     fn register_type_in<T: crate::IntoColibri>(&mut self, module: &str) -> Result<(), Error> {
@@ -1060,21 +1138,25 @@ impl Vm {
             return Err(Error::AlreadyLoaded);
         }
         Self::check_module_name(module).map_err(fail)?;
-        let mut registry = self.registry.clone();
-        registry.current_module = (module != DEFAULT_MODULE).then(|| module.to_string());
-        describe(&mut registry);
-        registry.current_module = None;
-        if let Some(conflict) = registry.conflicts.first() {
-            return Err(fail(conflict.clone()));
-        }
-        let before = std::mem::replace(&mut self.registry, registry);
+        let cp = {
+            let guard = RegistryGuard::begin(&mut self.registry, module);
+            describe(guard.reg);
+            let cp = guard.disarm();
+            if let Some(conflict) = self.registry.conflicts.first() {
+                let message = conflict.clone();
+                self.registry.rollback(cp);
+                return Err(fail(message));
+            }
+            cp
+        };
         let added = self.note_module(module);
         // Whatever the names, what is printed must read back.
         if let Err(message) = self.validate_registration(module) {
-            self.registry = before;
+            self.registry.rollback(cp);
             self.forget_module(module, added);
             return Err(fail(message));
         }
+        self.registry.commit(cp);
         Ok(())
     }
 
@@ -1121,17 +1203,25 @@ impl Vm {
                 short(used)
             )));
         }
-        let before = self.registry.clone();
-        match self.registry.uses.iter_mut().find(|(m, _)| m == user) {
-            Some((_, list)) => list.push(used.to_string()),
-            None => self
-                .registry
-                .uses
-                .push((user.to_string(), vec![used.to_string()])),
-        }
+        let pushed_entry = match self.registry.uses.iter_mut().find(|(m, _)| m == user) {
+            Some((_, list)) => {
+                list.push(used.to_string());
+                false
+            }
+            None => {
+                self.registry
+                    .uses
+                    .push((user.to_string(), vec![used.to_string()]));
+                true
+            }
+        };
         let added = self.note_module(user);
         if let Err(message) = self.validate_registration(user) {
-            self.registry = before;
+            if pushed_entry {
+                self.registry.uses.pop();
+            } else if let Some((_, list)) = self.registry.uses.iter_mut().find(|(m, _)| m == user) {
+                list.pop();
+            }
             self.forget_module(user, added);
             return Err(fail(message));
         }
@@ -1228,16 +1318,57 @@ impl Vm {
                 )?;
             }
         }
+        for vm in &reg.value_methods {
+            let Some(idx) = reg.decl_rust.iter().position(|r| *r == Some(vm.any)) else {
+                continue;
+            };
+            let module = vm.scope.as_deref().unwrap_or(DEFAULT_MODULE);
+            let type_name = reg.decls[idx].name();
+            for m in &vm.methods {
+                check(
+                    module,
+                    &m.sig,
+                    &format!("the method `{type_name}.{}`", m.name),
+                )?;
+            }
+        }
         for (i, d) in reg.decls.iter().enumerate() {
-            if let crate::types::TypeDecl::Struct { name, fields } = d {
-                let module = reg.decl_scope[i].as_deref().unwrap_or(DEFAULT_MODULE);
-                for (field, ty) in fields {
-                    let sig = crate::types::SigDesc {
-                        params: vec![ty.clone()],
-                        ret: crate::types::TypeDesc::Unit,
-                    };
-                    check(module, &sig, &format!("the field `{name}.{field}`"))?;
+            let module = reg.decl_scope[i].as_deref().unwrap_or(DEFAULT_MODULE);
+            match d {
+                crate::types::TypeDecl::Struct { name, fields, .. } => {
+                    for (field, ty) in fields {
+                        let sig = crate::types::SigDesc {
+                            params: vec![ty.clone()],
+                            ret: crate::types::TypeDesc::Unit,
+                        };
+                        check(module, &sig, &format!("the field `{name}.{field}`"))?;
+                    }
                 }
+                crate::types::TypeDecl::Enum { name, variants, .. } => {
+                    for v in variants {
+                        let check_ty = |ty: &TypeDesc| {
+                            let sig = crate::types::SigDesc {
+                                params: vec![ty.clone()],
+                                ret: crate::types::TypeDesc::Unit,
+                            };
+                            check(module, &sig, &format!("the variant `{name}.{}`", v.name))
+                        };
+                        match &v.payload {
+                            crate::types::VariantPayloadDesc::Unit => {}
+                            crate::types::VariantPayloadDesc::Positional(tys) => {
+                                for ty in tys {
+                                    check_ty(ty)?;
+                                }
+                            }
+                            crate::types::VariantPayloadDesc::Named(fields) => {
+                                for (_, ty) in fields {
+                                    check_ty(ty)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                crate::types::TypeDecl::Class { .. } => {}
             }
         }
         Ok(())
@@ -1293,12 +1424,17 @@ impl Vm {
             return Some((entry.raw.clone(), entry.requires, marked(entry)));
         }
         let (class, method) = name.split_once('.')?;
-        let class =
-            self.registry.classes.iter().find(|c| {
-                c.name == class && c.module.as_deref().unwrap_or(DEFAULT_MODULE) == module
-            })?;
-        let method = class.methods.iter().find(|m| m.name == method)?;
-        Some((method.raw.clone(), None, pure || method.no_await))
+        if let Some(found) = self
+            .registry
+            .classes
+            .iter()
+            .find(|c| c.name == class && c.module.as_deref().unwrap_or(DEFAULT_MODULE) == module)
+            .and_then(|c| c.methods.iter().find(|m| m.name == method))
+        {
+            return Some((found.raw.clone(), None, pure || found.no_await));
+        }
+        let found = self.registry.find_value_method(module, class, method)?;
+        Some((found.raw.clone(), None, pure || found.no_await))
     }
 
     pub(crate) fn set_typed(&mut self, index: usize) -> Result<(), Error> {
@@ -1363,6 +1499,7 @@ impl Vm {
             module: module.to_string(),
             name: name.to_string(),
             value,
+            doc: None,
         });
         let added = self.note_module(module);
         if let Err(message) = self.validate_registration(module) {
@@ -1389,6 +1526,52 @@ impl Vm {
         if let Some(entry) = self.host_fns.get_mut(index) {
             entry.requires = Some(cap);
         }
+    }
+
+    pub(crate) fn set_doc(&mut self, index: usize, doc: String) {
+        if let Some(entry) = self.host_fns.get_mut(index) {
+            entry.doc = Some(doc);
+        }
+    }
+
+    pub(crate) fn set_default(
+        &mut self,
+        index: usize,
+        param: &str,
+        value: crate::iface::DefaultValue,
+    ) -> Result<(), Error> {
+        let Some(entry) = self.host_fns.get(index) else {
+            return Ok(());
+        };
+        let fn_name = entry.name.clone();
+        let module = entry.module.clone();
+        let fail = |message: String| Error::Registration {
+            name: fn_name.clone(),
+            message,
+        };
+        if self.program.is_some() && !self.bulk {
+            return Err(Error::AlreadyLoaded);
+        }
+        let pos = match &entry.names {
+            Some(names) => names.iter().position(|n| n == param),
+            None => (0..entry.sig.params.len()).find(|&i| {
+                let mut buf = [0u8; 4];
+                crate::iface::param_name(i).encode_utf8(&mut buf) == param
+            }),
+        };
+        let Some(pos) = pos else {
+            return Err(fail(format!("unknown parameter `{param}`")));
+        };
+        value
+            .check_compatible(&entry.sig.params[pos])
+            .map_err(|msg| fail(format!("parameter `{param}`: {msg}")))?;
+        let old = self.host_fns[index].defaults[pos].clone();
+        self.host_fns[index].defaults[pos] = Some(value);
+        if let Err(message) = self.validate_registration(&module) {
+            self.host_fns[index].defaults[pos] = old;
+            return Err(fail(message));
+        }
+        Ok(())
     }
 
     /// Sets what runs around every thread task of this isolate, so that the task sees the same
@@ -1588,6 +1771,55 @@ impl Vm {
                     hash: wrap("hash", &c.hooks.hash),
                 },
             );
+        }
+        let mut shared_classes = HashMap::new();
+        for c in &self.registry.classes {
+            let Some(hooks) = c.shared else {
+                continue;
+            };
+            let module = c.module.as_deref().unwrap_or(DEFAULT_MODULE);
+            let Some(ty) = self.engine.core().host_type_in(module, &c.name) else {
+                continue;
+            };
+            shared_classes.insert(
+                ty,
+                SharedClassInfo {
+                    any: c.any,
+                    module: module.to_string(),
+                    hooks,
+                },
+            );
+        }
+        if shared_classes.is_empty() {
+            self.engine
+                .core_mut()
+                .remove_state::<colibri_core::portable::SharedHostExtractor>();
+        } else {
+            self.engine
+                .core_mut()
+                .insert_state(colibri_core::portable::SharedHostExtractor(Box::new(
+                    move |core, r| {
+                        let Some(info) = shared_classes.get(&r.ty) else {
+                            return Ok(None);
+                        };
+                        let guard = core
+                            .host_borrow(None, r.index, r.generation, info.any, false)
+                            .map_err(|err| err.message())?;
+                        let Some((addr, payload)) = (info.hooks.extract)(&guard) else {
+                            return Err(format!(
+                                "`{}` could not be extracted for another thread",
+                                info.hooks.name
+                            ));
+                        };
+                        Ok(Some(Arc::new(SharedHostHandle {
+                            any: info.any,
+                            module: info.module.clone(),
+                            addr,
+                            payload,
+                            hooks: info.hooks,
+                        })))
+                    },
+                )));
         }
     }
 
@@ -1982,6 +2214,7 @@ impl Vm {
         self.install_host_classes();
         if let Err(error) = self.install_host_fns(&program) {
             self.launch.set_program(None);
+            self.drain_and_cancel();
             self.epoch += 1;
             self.engine.shutdown();
             self.engine.core_mut().set_owner(
@@ -2008,6 +2241,7 @@ impl Vm {
             Err(info) => {
                 self.launch.set_program(None);
                 let error = panic_error(self.engine.core(), *info);
+                self.drain_and_cancel();
                 self.epoch += 1;
                 self.engine.shutdown();
                 self.engine.core_mut().set_owner(
@@ -2154,6 +2388,7 @@ impl Vm {
         } else {
             None
         };
+        self.drain_and_cancel();
         self.teardown();
         if let Some(r) = self.reload.as_mut() {
             r.fingerprint = None;
@@ -2364,12 +2599,12 @@ impl Vm {
     }
 
     /// A handle that cancels the run in progress from another thread: for a block the user
-    /// cancelled, or one that runs too long. [`CancelHandle::cancel`] ends the run with
+    /// cancelled, or one that runs too long. [`crate::CancelHandle::cancel`] ends the run with
     /// [`Error::Cancelled`] (not [`Error::BudgetExhausted`], which stays for a real budget
     /// overrun), and ends a wait at once: a `wait(seconds)`, `time.sleep`, a channel receive, a
     /// `join`, a host call that waits for a background operation, and the sleep of the event
     /// loop. A cancel only counts while a run is in progress, so a late one never ends the next
-    /// run. See [`CancelHandle`] for what each kind of run returns and what a cancelled run
+    /// run. See [`crate::CancelHandle`] for what each kind of run returns and what a cancelled run
     /// leaves behind. The same handle is given every time.
     pub fn cancel_handle(&mut self) -> crate::CancelHandle {
         if let Some(handle) = &self.cancel {
@@ -2453,7 +2688,7 @@ impl Vm {
     /// 1 ms by default ([`Vm::run_event_loop_polling`]). A panic in a coroutine ends the loop
     /// with that error; the remaining coroutines stay alive (and are cancelled at shutdown).
     ///
-    /// A [`CancelHandle::cancel`] ends the loop at once, even in a sleep, with
+    /// A [`crate::CancelHandle::cancel`] ends the loop at once, even in a sleep, with
     /// [`Error::Cancelled`]; the coroutines that were waiting stay alive as after a panic
     /// ([`Vm::cancel_coroutines`] ends them).
     pub fn run_event_loop(&mut self) -> Result<(), Error> {
@@ -2464,6 +2699,11 @@ impl Vm {
     /// there the clock cannot sleep (see `colibri_core::clock::SourceClock`), so this would spin
     /// until the next timer is due; a web host calls [`Vm::tick`] from its own timers.
     pub fn run_event_loop_polling(&mut self, poll: f64) -> Result<(), Error> {
+        if poll <= 0.0 || poll.is_nan() {
+            return Err(Error::Internal(format!(
+                "event loop polling interval must be positive, got {poll}"
+            )));
+        }
         let _run = self.event_loop_run();
         let mut last = self.engine.core_mut().sched.clock_now();
         loop {
@@ -2496,6 +2736,16 @@ impl Vm {
         max_sleep: f64,
         mut between_ticks: impl FnMut(&mut Vm) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        if poll <= 0.0 || poll.is_nan() {
+            return Err(Error::Internal(format!(
+                "event loop polling interval must be positive, got {poll}"
+            )));
+        }
+        if max_sleep <= 0.0 || max_sleep.is_nan() {
+            return Err(Error::Internal(format!(
+                "event loop max_sleep must be positive, got {max_sleep}"
+            )));
+        }
         let _run = self.event_loop_run();
         let mut last = self.engine.core_mut().sched.clock_now();
         loop {
@@ -2794,14 +3044,31 @@ impl Vm {
     /// is gone afterwards, and function handles with it.
     pub fn shutdown(&mut self) {
         self.reload = None;
+        self.teardown_run();
+    }
+
+    pub(crate) fn drain_and_cancel(&mut self) {
         self.launch.set_image(None);
         if self.track_leaks {
             // The leak detector runs in every isolate, and a worker's report comes to this `Vm`
             // when its thread ends: the pool shuts down (what runs is cancelled), and what the
-            // workers found is kept for `find_leaks`. The pool does not start again.
+            // workers found is kept for `find_leaks`.
             self.worker_leaks
                 .extend(self.launch.pool().shutdown_and_collect_leaks());
+        } else {
+            self.launch.pool().drain_and_cancel();
         }
+    }
+
+    /// Tears down the current program run — cancelling coroutines, draining worker tasks, and
+    /// releasing module-level values in reverse initialisation order — while keeping the reload
+    /// watch state (`reload_changed` / `reload_changed_with`) intact so callers like watch mode
+    /// can free open resources while idling for edits and hot-reload afterward.
+    pub fn teardown_run(&mut self) {
+        if let Some(r) = self.reload.as_mut() {
+            r.fingerprint = None;
+        }
+        self.drain_and_cancel();
         self.teardown();
     }
 
@@ -3150,6 +3417,39 @@ impl HostModule<'_> {
         self.vm.register_type_in::<T>(&self.name)
     }
 
+    /// Registers the exported methods and static functions of a `#[colibri::export(value)]`
+    /// struct or enum (`#[colibri::export] impl ValueType { .. }`) into this module, along with
+    /// the type itself.
+    pub fn register_value_methods<
+        T: crate::class::ExportedMethods + crate::FromColibri + crate::IntoColibri,
+    >(
+        &mut self,
+    ) -> Result<(), Error> {
+        self.guard()?;
+        self.vm.register_value_methods_in::<T>(&self.name)
+    }
+
+    /// Like [`HostModule::register_value_methods`], under the name a binding crate uses
+    /// (`m.add_value_methods::<Vec3>()?`).
+    pub fn add_value_methods<
+        T: crate::class::ExportedMethods + crate::FromColibri + crate::IntoColibri,
+    >(
+        &mut self,
+    ) -> Result<(), Error> {
+        self.register_value_methods::<T>()
+    }
+
+    /// Registers methods and static functions for a `#[colibri::export(value)]` struct or enum
+    /// into this module using a [`crate::ValueBuilder`].
+    pub fn register_value_methods_with<T: crate::FromColibri + crate::IntoColibri + 'static>(
+        &mut self,
+        describe: impl FnOnce(&mut crate::class::ValueBuilder<'_, T>),
+    ) -> Result<(), Error> {
+        self.guard()?;
+        self.vm
+            .register_value_methods_with_in::<T>(&self.name, describe)
+    }
+
     /// Declares that this module's interface names types of the module `module` (`std.json`
     /// for the standard library's, as [`Vm::module`] and [`Vm::std_module`] name them): a
     /// function or method of this module may then take or return its classes (a class that
@@ -3275,6 +3575,50 @@ fn refuse_unregistered_bindings(
         }
     }
     loaded.diagnostics.extend(problems);
+}
+
+#[derive(Clone)]
+struct SharedClassInfo {
+    any: std::any::TypeId,
+    module: String,
+    hooks: crate::class::SharedHooks,
+}
+
+struct SharedHostHandle {
+    any: std::any::TypeId,
+    module: String,
+    addr: usize,
+    payload: Arc<dyn std::any::Any + Send + Sync>,
+    hooks: crate::class::SharedHooks,
+}
+
+impl std::fmt::Debug for SharedHostHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedHostHandle")
+            .field("module", &self.module)
+            .field("name", &self.hooks.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl colibri_core::portable::CrossesAsIs for SharedHostHandle {
+    fn try_materialise(&self, core: &mut colibri_core::Core) -> Result<InterpValue, &'static str> {
+        let ty = core.host_class(self.any).ok_or(self.hooks.name)?;
+        let obj = (self.hooks.install)(&self.payload).ok_or(self.hooks.name)?;
+        Ok(core.host_new_object(ty, self.any, self.hooks.name, obj))
+    }
+
+    fn materialise(&self, core: &mut colibri_core::Core) -> InterpValue {
+        self.try_materialise(core).unwrap_or_else(|name| {
+            panic!(
+                "the shared host class `{name}` is not available on this thread (register it in `worker_setup`)"
+            )
+        })
+    }
+
+    fn address(&self) -> usize {
+        self.addr
+    }
 }
 
 #[cfg(test)]

@@ -128,6 +128,22 @@ fn seek(self, pos: int) -> Result[()]
 
 Moves to `pos` bytes from the start of the file. A file opened for appending cannot seek.
 
+#### `File.seek_end`
+
+```text
+fn seek_end(self, offset: int) -> Result[int]
+```
+
+Moves to `offset` bytes from the end of the file and returns the new position. A file opened for appending cannot seek.
+
+#### `File.len`
+
+```text
+fn len(self) -> Result[int]
+```
+
+The size of the open file in bytes.
+
 #### `File.position`
 
 ```text
