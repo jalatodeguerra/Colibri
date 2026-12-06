@@ -245,13 +245,14 @@ crates the same way, `"0.1"` and nothing else:
 colibri-runtime = { version = "0.1", default-features = false }
 colibri-std = "0.1"
 colibri-syntax = "0.1"
+colibri-lsp = "0.1"
 ```
 
 The crates a binding may depend on are the ones an embedder uses: `colibri-runtime` (the
 embedding API), `colibri-std` (the standard library), `colibri-syntax` (source map, diagnostics
 and parser), `colibri-check` (the checker), `colibri-bind` (the export macros, which
-`colibri-runtime` re-exports as `colibri::export`) and `colibri-pack` (the pack format). The
-runner patches each of them to the same Colibri source as `colibri-runtime`. The other crates of
+`colibri-runtime` re-exports as `colibri::export`), `colibri-pack` (the pack format) and
+`colibri-lsp` (the language server's library API, `colibri_lsp::Analysis`). The runner patches each of them to the same Colibri source as `colibri-runtime`. The other crates of
 the engine are internal to it (`colibri-core`, `colibri-vm`, and `colibri-ffi`, which a binding
 reaches through the runtime's `ffi` feature): `colibri` refuses a binding crate that names one of
 them, however it names it. The supported crates all have the version of the Colibri workspace (`0.1.x`), so

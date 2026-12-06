@@ -1164,6 +1164,7 @@ mod tests {
             "colibri-check",
             "colibri-bind",
             "colibri-pack",
+            "colibri-lsp",
         ] {
             let one = format!("[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
             assert!(check_one_runtime(&one).is_ok());

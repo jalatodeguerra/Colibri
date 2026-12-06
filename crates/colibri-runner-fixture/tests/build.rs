@@ -459,6 +459,7 @@ fn bindings_writes_the_cargo_config_of_the_crate_and_the_runner_stays_valid() {
         "colibri-check",
         "colibri-bind",
         "colibri-pack",
+        "colibri-lsp",
     ] {
         assert!(
             runner_manifest.contains(&format!("\n{name} = {{ path = ")),

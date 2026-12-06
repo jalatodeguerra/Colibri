@@ -256,6 +256,21 @@ mod tests {
     }
 
     #[test]
+    fn a_crate_naming_colibri_lsp_by_version_gets_it_patched() {
+        let names = ["colibri-runtime", "colibri-lsp"];
+        let text = text_for(&path_engine(), &names).unwrap();
+        assert!(text.contains("\ncolibri-lsp = { path = "), "{text}");
+        assert!(text.contains("/crates/colibri-lsp"), "{text}");
+        assert!(unpatched(&text, &names).is_empty());
+        assert_eq!(unpatched(&text, &["colibri-lsp"]), [] as [&str; 0]);
+        let without = text_for(&path_engine(), &["colibri-runtime"]).unwrap();
+        assert_eq!(unpatched(&without, &["colibri-lsp"]), ["colibri-lsp"]);
+        // The runner's manifest patches it with the very same line.
+        let generated = r#gen::generate(&path_engine(), &[]).unwrap().cargo_toml;
+        assert!(generated.contains(&r#gen::patch_line(&path_engine(), "colibri-lsp").unwrap()));
+    }
+
+    #[test]
     fn a_new_file_is_written_and_an_old_one_of_ours_follows_the_engine() {
         let crate_dir = dir("ours");
         let first = text_for(&path_engine(), RT).unwrap();

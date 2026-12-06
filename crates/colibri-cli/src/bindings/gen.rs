@@ -182,7 +182,7 @@ fn package_of(text: &str, shown: &str) -> Result<String, String> {
     }
     if let Some(internal) = names_internal_engine_crate(table) {
         return Err(format!(
-            "`{shown}/Cargo.toml` names `{internal}`, which is internal to the engine; a binding depends on `colibri-runtime = \"0.1\"` (and `colibri-std`, `colibri-syntax`, `colibri-check`, `colibri-bind` or `colibri-pack`) instead"
+            "`{shown}/Cargo.toml` names `{internal}`, which is internal to the engine; a binding depends on `colibri-runtime = \"0.1\"` (and `colibri-std`, `colibri-syntax`, `colibri-check`, `colibri-bind`, `colibri-pack` or `colibri-lsp`) instead"
         ));
     }
     if let Some((engine, how)) = names_engine_crate_by_path_or_git(table) {
@@ -357,8 +357,8 @@ pub(super) fn engine_crates_named(dir: &Path) -> Vec<&'static str> {
 /// matches the workspace's `0.1.x`): the runner and the crate's `.cargo/config.toml` patch each
 /// to the engine source, so that the binding, the runner and `colibri` build one copy of each.
 /// These are the crates an embedder can depend on: the embedding API, the standard library, the
-/// parser and checker, the export macros and the pack format. `colibri-runtime` first: a binding
-/// always names it.
+/// parser and checker, the export macros, the pack format and the language server's library
+/// API (`colibri_lsp::Analysis`). `colibri-runtime` first: a binding always names it.
 pub(super) const ENGINE_CRATES: &[&str] = &[
     "colibri-runtime",
     "colibri-std",
@@ -366,6 +366,7 @@ pub(super) const ENGINE_CRATES: &[&str] = &[
     "colibri-check",
     "colibri-bind",
     "colibri-pack",
+    "colibri-lsp",
 ];
 
 /// The engine crates that `colibri-runtime` is built from and that a binding crate must not name
@@ -684,13 +685,14 @@ mod tests {
     }
 
     /// The engine crates a binding may name, spelled out (not read from `ENGINE_CRATES`).
-    const PATCHED: [&str; 6] = [
+    const PATCHED: [&str; 7] = [
         "colibri-runtime",
         "colibri-std",
         "colibri-syntax",
         "colibri-check",
         "colibri-bind",
         "colibri-pack",
+        "colibri-lsp",
     ];
 
     fn path_patches() -> String {
