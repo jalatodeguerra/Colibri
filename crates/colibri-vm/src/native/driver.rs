@@ -625,6 +625,8 @@ unsafe fn push_records(ctx: *mut NativeCtx, descs: &[Box<CallDesc>]) {
 
 /// What the scenarios below need: `add` with a scalar entry in the table, and descriptors for two
 /// nested calls of it.
+// The descriptors are boxed: the records point at them, and `NativeCode` keeps them boxed.
+#[allow(clippy::vec_box)]
 fn records_setup(m: &mut Machine, p: &Program) -> (Rc<Chunk>, Rc<Chunk>, Vec<Box<CallDesc>>) {
     let (main, add) = (chunk(m, p, "main"), chunk(m, p, "add"));
     *add.native.code.borrow_mut() = Some(fast_code(fake_add_fast, start_pc(&add), Vec::new()));

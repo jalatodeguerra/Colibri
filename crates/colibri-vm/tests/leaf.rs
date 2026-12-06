@@ -27,6 +27,7 @@ fn run_sliced(
             safepoint_slice: slice,
             debug: false,
             native_stress: 0,
+            profile: false,
         },
     )
 }
