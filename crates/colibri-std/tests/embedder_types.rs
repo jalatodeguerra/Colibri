@@ -1,6 +1,10 @@
 //! The types of a host module are that module's own: an embedder's `Child`, `Response` or
 //! `Stat` (in the default module or in a module of its own) coexists with the standard
 //! library's, whichever is registered first.
+//!
+//! The tests that name `http.Response` need the `http` feature; without it the types they use
+//! are left unused.
+#![cfg_attr(not(feature = "http"), allow(dead_code))]
 
 use colibri_runtime::{self as colibri, Cap, HostType, TypeBuilder};
 
@@ -35,7 +39,9 @@ fn vm() -> (colibri::Vm, colibri::SharedBuffer) {
     (vm, out)
 }
 
-/// What a program that uses both the embedder's types and the library's does.
+/// What a program that uses both the embedder's types and the library's does (with `http`,
+/// so only in a build that has it).
+#[cfg(feature = "http")]
 const PROGRAM: &str = r#"
 import process
 import fs
@@ -74,6 +80,7 @@ fn register_embedder(vm: &mut colibri::Vm) {
     game.register_type::<GameStat>().unwrap();
 }
 
+#[cfg(feature = "http")]
 fn check(register_first: bool) {
     let (mut vm, out) = vm();
     if register_first {
@@ -92,11 +99,13 @@ fn check(register_first: bool) {
     );
 }
 
+#[cfg(feature = "http")]
 #[test]
 fn embedder_types_registered_before_the_library_coexist_with_its_own() {
     check(true);
 }
 
+#[cfg(feature = "http")]
 #[test]
 fn embedder_types_registered_after_the_library_coexist_with_its_own() {
     check(false);
@@ -120,10 +129,12 @@ fn a_type_is_named_by_its_module_in_messages() {
 }
 
 /// An embedder's struct that is field for field the library's `http.Response`.
+#[cfg(feature = "http")]
 struct MyShape {
     status: i64,
 }
 
+#[cfg(feature = "http")]
 impl colibri::IntoColibri for MyShape {
     fn ty(reg: &mut colibri::TypeRegistry) -> colibri::TypeDesc {
         let status = <i64 as colibri::IntoColibri>::ty(reg);
@@ -144,6 +155,7 @@ impl colibri::IntoColibri for MyShape {
     }
 }
 
+#[cfg(feature = "http")]
 #[test]
 fn an_embedder_struct_identical_to_a_std_struct_is_still_its_own() {
     let (mut vm, out) = vm();

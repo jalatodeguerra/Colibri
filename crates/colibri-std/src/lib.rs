@@ -30,6 +30,15 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # Features
+//!
+//! `http` (on by default) is the `http` module, a blocking HTTP and HTTPS client. It is the one
+//! part that needs TLS (`ureq` and `rustls`, and through them `ring`, which compiles C). With
+//! `default-features = false` the module is not built: `import http` is the error of any module
+//! that does not exist, [`MODULES`] and [`interfaces`] leave it out, and the tree has no TLS crate,
+//! so a crate that embeds the standard library can `cargo check` for another system without that
+//! system's C toolchain. `net` and `httpd` (plain TCP) stay.
 
 mod args;
 mod assets;
@@ -52,7 +61,7 @@ mod fsfile;
 mod gzip;
 mod hash;
 mod hex;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), feature = "http"))]
 mod http;
 #[cfg(not(target_family = "wasm"))]
 mod io;
@@ -94,11 +103,21 @@ pub use docs::docs;
 pub use rand::Rng;
 
 /// The modules of the standard library built so far, in the order they are registered.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), feature = "http"))]
 pub const MODULES: &[&str] = &[
     "io", "fs", "path", "os", "math", "rand", "time", "str", "json", "regex", "http", "args",
     "process", "net", "datetime", "base64", "hex", "hash", "csv", "toml", "assets", "log", "url",
     "gzip", "zip",
+];
+
+/// The modules of the standard library built so far, in the order they are registered: without
+/// the `http` feature, the list leaves `http` out (an `import http` is the compile error that
+/// an unknown module is).
+#[cfg(all(not(target_family = "wasm"), not(feature = "http")))]
+pub const MODULES: &[&str] = &[
+    "io", "fs", "path", "os", "math", "rand", "time", "str", "json", "regex", "args", "process",
+    "net", "datetime", "base64", "hex", "hash", "csv", "toml", "assets", "log", "url", "gzip",
+    "zip",
 ];
 
 /// The modules of a web build (`os == "web"`, and the only ones the web runner is built with):
@@ -201,7 +220,7 @@ pub fn install_with(vm: &mut Vm, config: StdConfig) -> Result<(), Error> {
         ("str", strs::register),
         ("json", json::register),
         ("regex", re::register),
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(all(not(target_family = "wasm"), feature = "http"))]
         ("http", http::register),
         ("args", args::register),
         #[cfg(not(target_family = "wasm"))]
@@ -372,8 +391,11 @@ mod tests {
             );
         }
         for name in WEB_MODULES.iter().chain(refused) {
+            // Without the `http` feature the module is not built, and the loader still
+            // refuses it on the web by name.
+            let left_out = *name == "http" && !cfg!(feature = "http");
             assert!(
-                MODULES.contains(name) || sources().iter().any(|s| s.name == *name),
+                MODULES.contains(name) || sources().iter().any(|s| s.name == *name) || left_out,
                 "`{name}` is no standard module"
             );
         }

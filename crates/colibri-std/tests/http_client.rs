@@ -1,5 +1,7 @@
 //! Integration tests for `http.Client` and `http.Options` against local `TcpListener` servers.
 
+#![cfg(feature = "http")]
+
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};

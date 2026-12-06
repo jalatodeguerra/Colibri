@@ -513,6 +513,7 @@ fn hmac_big(data: Bytes) -> int {
     );
 }
 
+#[cfg(feature = "http")]
 #[test]
 fn http_set_max_bytes_cannot_exceed_memory_limit() {
     use std::io::{Read, Write};

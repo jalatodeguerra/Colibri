@@ -10,8 +10,10 @@ repository.workspace = true
 colibri-runtime = { path = "../colibri-runtime", default-features = false }
 colibri-pack = { path = "../colibri-pack" }
 colibri-syntax = { path = "../colibri-syntax" }
-colibri-std = { path = "../colibri-std" }
-colibri-lsp = { path = "../colibri-lsp" }
+# `http`: the CLI gives scripts the network client (the feature is on by default; named so that
+# it stays on whatever the default is).
+colibri-std = { path = "../colibri-std", features = ["http"] }
+colibri-lsp = { path = "../colibri-lsp", features = ["http"] }
 colibri-dap = { path = "../colibri-dap" }
 serde_json = { workspace = true }
 toml = { workspace = true, features = ["parse", "preserve_order"] }

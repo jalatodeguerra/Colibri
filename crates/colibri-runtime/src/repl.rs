@@ -396,25 +396,22 @@ impl Repl {
             return Ok(Vec::new());
         }
         let built = build(&self.items, "", &[]);
-        let check = self
-            .vm
-            .session_check(&built.source)
-            .map_err(|e| {
-                let message = match &e {
-                    Error::Compile(report) => report
-                        .diagnostics
-                        .iter()
-                        .find(|d| d.is_error())
-                        .map_or_else(|| e.to_string(), |d| d.message.clone()),
-                    other => other.to_string(),
-                };
-                ReplError {
-                    kind: ReplErrorKind::Check,
-                    message: first_line(&message),
-                    span: None,
-                    rendered: self.render_error(&e, &built),
-                }
-            })?;
+        let check = self.vm.session_check(&built.source).map_err(|e| {
+            let message = match &e {
+                Error::Compile(report) => report
+                    .diagnostics
+                    .iter()
+                    .find(|d| d.is_error())
+                    .map_or_else(|| e.to_string(), |d| d.message.clone()),
+                other => other.to_string(),
+            };
+            ReplError {
+                kind: ReplErrorKind::Check,
+                message: first_line(&message),
+                span: None,
+                rendered: self.render_error(&e, &built),
+            }
+        })?;
         let mut vars = Vec::new();
         for name in names {
             if let Some(ty) = check.global_type(name) {
@@ -909,7 +906,10 @@ fn last_item(expr: &str, name: &str, at: Option<usize>) -> Item {
     Item {
         key: Some(format!("val:{name}")),
         cond: None,
-        map: at.map(|at| (head.len(), at, expr.len())).into_iter().collect(),
+        map: at
+            .map(|at| (head.len(), at, expr.len()))
+            .into_iter()
+            .collect(),
         text: format!("{head}{expr}\n)"),
         fresh: true,
         new: true,
@@ -1200,7 +1200,9 @@ fn split(text: &str) -> Parts {
                 if !parts.script.is_empty() {
                     parts.script.push('\n');
                 }
-                parts.script_map.push((parts.script.len(), chunk_at, chunk.len()));
+                parts
+                    .script_map
+                    .push((parts.script.len(), chunk_at, chunk.len()));
                 parts.script.push_str(&chunk);
                 last_expr = matches!(stmt.kind, StmtKind::Expr(_)).then(|| chunk.clone());
                 last_off = chunk_at;

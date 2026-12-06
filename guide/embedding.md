@@ -636,6 +636,24 @@ call it, or calls `install_with` and a `StdConfig` that decides what the clock, 
 the environment and the random seed look like to scripts (which makes a test hermetic). The
 built-in types, `List`, `Map`, `str` and the rest, need no installation.
 
+**Without the network client.** `colibri-std` has one cargo feature, `http`, on by default: the
+`http` module (a blocking HTTP and HTTPS client). It is the only part of the standard library that
+needs TLS, and with it come `ureq`, `rustls` and `ring`, which compiles C: a crate that embeds
+`colibri-std` cannot `cargo check --target x86_64-pc-windows-msvc` from Linux without that
+system's C toolchain. A host that gives scripts no `http` writes
+
+```toml
+colibri-std = { version = "0.1", default-features = false }
+colibri-lsp = { version = "0.1", default-features = false }  # if it embeds `colibri_lsp::Analysis` too
+```
+
+and gets the rest of the standard library, `net` and `httpd` (plain TCP) included, with no TLS
+crate in its tree. `import http` is then the error of any module that does not exist (the same as
+in a web build, where the modules that reach the machine are left out), and `colibri_std::MODULES`
+and `colibri_std::interfaces()` do not list it. The `colibri` tool and the project runners keep the
+feature on. (`cargo tree -p colibri-std --no-default-features` shows the tree without it; CI keeps it free of `ureq`,
+`rustls` and `ring`.)
+
 The process's signals stay with the host. A script's `os.interrupted()` (a channel of Ctrl-C and
 `SIGTERM`, see [the tools](tools.md#stopping-a-program-ctrl-c-and-sigterm)) installs no handler
 unless the config says `signals: colibri_std::SignalMode::Process`, which is what the `colibri`

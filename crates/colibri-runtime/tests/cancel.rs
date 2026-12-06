@@ -597,7 +597,10 @@ fn error_cancelled_is_the_error_the_engine_gives_between_ticks() {
     let engine = vm.run_event_loop().unwrap_err();
     thread.join().unwrap();
     let host = colibri::Error::cancelled();
-    assert!(matches!(engine, colibri::Error::Cancelled { .. }), "{engine:?}");
+    assert!(
+        matches!(engine, colibri::Error::Cancelled { .. }),
+        "{engine:?}"
+    );
     assert!(matches!(host, colibri::Error::Cancelled { .. }), "{host:?}");
     // Same place (none), same stack (empty), same notes (none).
     assert_eq!(format!("{engine:?}"), format!("{host:?}"));

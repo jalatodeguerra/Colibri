@@ -3,6 +3,8 @@
 //! has read what came before, so a client that waited for the whole body would hang (the test
 //! gives up after a while and fails).
 
+#![cfg(feature = "http")]
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};

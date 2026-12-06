@@ -24,6 +24,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # An embedder that turns `colibri-std`'s `http` feature off (`default-features = false`) must
+      # get the standard library with no TLS: `ureq`, `rustls` and `ring` (which compiles C, so that
+      # `cargo check --target x86_64-pc-windows-msvc` fails on Linux without a Windows C toolchain)
+      # are only behind that feature. This keeps it that way.
+      - name: colibri-std without its `http` feature
+        run: |
+          cargo check -p colibri-std --no-default-features
+          cargo clippy -p colibri-std --no-default-features --all-targets -- -D warnings
+          cargo test -p colibri-std --no-default-features --test no_http
+          # `colibri-lsp` (its library API, `colibri_lsp::Analysis`) forwards the feature.
+          cargo check -p colibri-lsp --no-default-features
+          for crate in colibri-std colibri-lsp; do
+            if cargo tree -p "$crate" --no-default-features -e normal | grep -E ' (ureq|rustls[a-z-]*|ring|aws-[a-z-]+) v[0-9]'; then
+              echo "::error::$crate without its http feature still depends on a TLS crate"
+              exit 1
+            fi
+          done
 
   # The VS Code extension, as it ships: the manifest is checked (the debugger it contributes,
   # against the launch attributes the adapter reads), the client is bundled with esbuild and

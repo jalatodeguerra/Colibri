@@ -43,8 +43,10 @@ pub(crate) const MAX_EXACT: usize = 1 << 30;
 /// The longest delimiter `read_until` takes.
 pub(crate) const MAX_DELIM: usize = 1024;
 
-/// What cut a stream short, so that each module can give it the variant of its own `Error`.
+/// What cut a stream short, so that each module can give it the variant of its own `Error`. (Only
+/// the `http` module reads the kind.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "http"), allow(dead_code))]
 pub(crate) enum CutKind {
     /// The connection ended before the body did (a `content-length` that was not reached, a
     /// chunked body with no last chunk).
@@ -58,6 +60,7 @@ pub(crate) enum CutKind {
 /// How a stream was cut short: what kind of failure it was, and the words for it.
 #[derive(Clone, Debug)]
 pub(crate) struct Cut {
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
     pub(crate) kind: CutKind,
     pub(crate) why: String,
 }
@@ -279,6 +282,7 @@ impl Feed {
 
     /// Whether nobody reads any more (the handle was closed, or the stream was ended for good):
     /// the producer can stop at its next chance.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
     pub(crate) fn is_detached(&self) -> bool {
         self.lock().detached
     }

@@ -240,7 +240,9 @@ fn a_parse_error_is_syntax_with_its_place() {
 #[test]
 fn a_type_error_is_check_with_the_place_in_the_entry_and_nothing_ran() {
     let (mut r, out) = repl();
-    let e = r.eval("fn id(x: int) -> int { return x }\nlet n: int = \"s\"\nprint(\"ran\")").unwrap_err();
+    let e = r
+        .eval("fn id(x: int) -> int { return x }\nlet n: int = \"s\"\nprint(\"ran\")")
+        .unwrap_err();
     assert_eq!(e.kind(), Kind::Check, "{e}");
     assert_eq!(e.message(), "expected `int`, found `str`");
     assert_eq!(e.span(), Some((2, 14)), "{e}");
@@ -265,9 +267,7 @@ fn the_place_is_in_the_entry_not_in_its_piece() {
     let (mut r, _) = repl();
     // The second `let` after a statement starts a second piece: its error is on line 3 of the
     // entry, not line 1 of the piece.
-    let e = r
-        .eval("let a = 1\nprint(a)\nlet b: str = 5")
-        .unwrap_err();
+    let e = r.eval("let a = 1\nprint(a)\nlet b: str = 5").unwrap_err();
     assert_eq!(e.kind(), Kind::Check, "{e}");
     assert_eq!(e.span(), Some((3, 14)), "{e}");
     // The first piece stays.

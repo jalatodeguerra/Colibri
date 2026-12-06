@@ -6,6 +6,16 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["http"]
+# The `http` module, a blocking HTTP and HTTPS client. It is the only module that needs TLS: it
+# pulls in `ureq` and `rustls`, and through them `ring`, which compiles C (a crate that embeds
+# `colibri-std` with this feature cannot `cargo check` for another OS, such as
+# `x86_64-pc-windows-msvc` from Linux, without that OS's C toolchain). An embedder that does not
+# give scripts the network client writes `default-features = false`: `import http` is then the
+# plain "no module" error, as on the web, and `net` and `httpd` (plain TCP) stay.
+http = ["dep:ureq", "dep:rustls"]
+
 [dependencies]
 colibri-runtime = { path = "../colibri-runtime", default-features = false }
 # The pack format, for `PackAssets`: the assets of a built program (or of a page) are read from it.
@@ -17,14 +27,15 @@ libm = "0.2.16"
 regex = { version = "1.12", default-features = false, features = ["std", "unicode", "perf"] }
 toml = { workspace = true, features = ["parse", "display", "serde", "preserve_order"] }
 # The modules that reach the machine (`http`, `net`, `process`, `fs`, `os`) are not in the web
-# build (`target_family = "wasm"`), and neither are the crates only they use.
+# build (`target_family = "wasm"`), and neither are the crates only they use. (`ureq` and
+# `rustls` are for the `http` feature.)
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 # A small blocking HTTP client for `http`: rustls with the bundled webpki roots, so a build
 # needs no system TLS library.
-ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+ureq = { version = "3.5", default-features = false, features = ["rustls"], optional = true }
 # Only to recognise a TLS failure that ureq wraps in an `io::Error` (`http.Error.Tls`); the
 # features are those ureq already turns on.
-rustls = { version = "0.23", default-features = false }
+rustls = { version = "0.23", default-features = false, optional = true }
 # TCP sockets for `net`: creating them with close-on-exec set at once, the non-blocking
 # `connect`, `SO_REUSEADDR`, `IPV6_V6ONLY` and the listen backlog behave the same on every system.
 socket2 = { version = "0.6", features = ["all"] }
