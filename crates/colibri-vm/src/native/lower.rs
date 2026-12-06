@@ -477,7 +477,9 @@ impl<'a, 'b> Lower<'a, 'b> {
     }
 
     /// The test instrumentation before the instruction at `pc`: counts it, and leaves at it when
-    /// the exit stress says so (the interpreter then runs it, as for any exit at its pc).
+    /// the exit stress says so (the interpreter then runs it, as for any exit at its pc). With a
+    /// stress of n, an entry runs n instructions and leaves at the next one: n = 1 still runs one
+    /// instruction natively, so that the exits are not all at entry pcs.
     #[cfg(feature = "native-test-env")]
     fn instrument(&mut self, pc: usize, pre: &State) {
         let off = std::mem::offset_of!(NativeCtx, insns) as i32;
@@ -501,10 +503,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 .ins()
                 .load(I64, MemFlagsData::trusted(), self.ctx, off_every);
             let next = self.b.ins().iadd_imm_s(left, -1);
-            let hit = self
-                .b
-                .ins()
-                .icmp_imm_s(IntCC::SignedLessThanOrEqual, next, 0);
+            let hit = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, next, 0);
             let keep = self.b.ins().select(hit, every, next);
             self.b
                 .ins()

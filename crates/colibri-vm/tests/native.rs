@@ -609,6 +609,13 @@ fn main() {
             );
             // Forced exits are not deopts, and they are what makes most of the entries.
             assert!(o.native.entries >= 1, "{:?}", o.native);
+            // An entry runs `every` instructions before the forced exit, so native code does
+            // more than leave at the pc it entered at (which would test no exit pc but those).
+            assert!(
+                o.native.insns > o.native.entries,
+                "every {every}: {:?}",
+                o.native
+            );
             if every == 1 && !src.contains("fn div") {
                 assert!(o.native.entries > 10, "every {every}: {:?}", o.native);
             }
