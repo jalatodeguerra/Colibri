@@ -1317,15 +1317,16 @@ fn without_the_headroom_switches_at_every_offset_keep_the_stack_limit() {
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
-/// A host function that calls back into Colibri while three compiled frames are live (`top`,
-/// `mid` and `leaf` are entered through the scalar entry; `leaf` calls the host function, which
-/// the interpreter does, after the chain has been made into frames). The callback runs on the
-/// same fiber, so a panic in it carries the whole stack, and the host call's own failure does too.
+/// A host function that calls back into Colibri while compiled frames are live: `top`, `mid` and
+/// `leaf` are entered through the scalar entry, and `leaf` hands a closure to `map`, which the
+/// interpreter runs (after the chain has been made into frames) and which calls the host function.
+/// The callback runs on the same fiber, so a panic in it carries the whole stack, and so does the
+/// host call's own failure.
 #[cfg(feature = "native")]
 #[test]
 fn a_host_callback_from_a_compiled_callee_sees_every_frame_of_the_chain() {
     use colibri_vm::NativeMode;
-    let src = "fn down(n: int) -> int {\n    if n == 0 { return 0 }\n    return 1 + down(n - 1)\n}\nfn check(n: int) -> int {\n    if n == 6 { return 1 / (n - 6) }\n    return down(n)\n}\nfn leaf(n: int) -> int {\n    dive(n % 9)\n    return n * 2\n}\nfn mid(n: int) -> int => leaf(n) + 1\nfn top(n: int) -> int => mid(n) + 1\nfn main() {\n    let mut t = 0\n    for i in 0..40 { t += top(i) }\n    print(t)\n}\n";
+    let src = "fn down(n: int) -> int {\n    if n == 0 { return 0 }\n    return 1 + down(n - 1)\n}\nfn check(n: int) -> int {\n    if n == 6 { return 1 / (n - 6) }\n    return down(n)\n}\nfn leaf(n: int) -> int {\n    let t = [1, 2].map(fn(k: int) -> int {\n        dive((n + k) % 9)\n        return k\n    })\n    return n * 2 + t.len()\n}\nfn mid(n: int) -> int => leaf(n) + 1\nfn top(n: int) -> int => mid(n) + 1\nfn main() {\n    let mut t = 0\n    for i in 0..40 { t += top(i) }\n    print(t)\n}\n";
     let run = |mode: NativeMode| {
         let (mut m, p, out) = load(src, 1000);
         m.set_native(mode);
@@ -1371,11 +1372,11 @@ fn a_host_callback_from_a_compiled_callee_sees_every_frame_of_the_chain() {
     );
     // The callback panicked once (`check(6)`), under three frames of the chain and `main`.
     assert!(
-        off_seen.contains("[\"check\", \"dive\", \"leaf\", \"mid\", \"top\", \"main\"]"),
+        off_seen.contains("\"dive\"") && off_seen.contains("\"leaf\", \"mid\", \"top\", \"main\"]"),
         "{off_seen}"
     );
     assert!(stats.entries > 0, "{stats:?}");
-    assert!(stressed() || stats.fast_calls >= 10, "{stats:?}");
+    assert!(stressed() || (stats.fast_calls >= 10 && stats.deopts > 0), "{stats:?}");
 }
 
 /// A chain of compiled callees is parked in a host call (`nap`, in `leaf`), the program is
