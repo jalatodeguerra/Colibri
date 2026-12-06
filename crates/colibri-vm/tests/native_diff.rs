@@ -356,7 +356,7 @@ impl Gen {
         for (name, n, rec) in g.fns.clone() {
             let args: Vec<String> = (0..n)
                 .map(|j| match g.rng.below(4) {
-                    _ if rec && j == n - 1 => format!("i % 3"),
+                    _ if rec && j == n - 1 => "i % 3".to_string(),
                     0 => format!("i + {j}"),
                     1 => format!("(i * 7 + {j}) % 13"),
                     2 => format!("{}", g.rng.below(9)),

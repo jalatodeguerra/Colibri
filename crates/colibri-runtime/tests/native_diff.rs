@@ -111,7 +111,7 @@ fn mutated_golden_programs_run_the_same_natively() {
         }
         for variant in variants {
             seen += 1;
-            if seen % stride != 0 {
+            if !seen.is_multiple_of(stride) {
                 continue;
             }
             let interpreted = run(&variant, colibri::NativeMode::Off);

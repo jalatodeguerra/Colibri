@@ -86,14 +86,6 @@ fn small(n: int) -> int {
     return xs.len()
 }
 
-fn count(n: int) -> int {
-    let mut s = 0
-    for i in 0..n {
-        s += i % 7
-    }
-    return s
-}
-
 fn grow(n: int) -> int {
     let mut xs: List[int] = []
     for i in 0..n {
@@ -179,6 +171,14 @@ fn interpolate(n: int) -> int {
     let s = "x".pad_left(n)
     let t = "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}"
     return t.len()
+}
+
+fn count(n: int) -> int {
+    let mut s = 0
+    for i in 0..n {
+        s += i % 7
+    }
+    return s
 }
 "#;
 
