@@ -212,7 +212,11 @@ pub(crate) unsafe extern "C" fn rt_return_mem(ctx: *mut NativeCtx, reg: u32, cop
 
 fn pop(c: &mut NativeCtx, v: Value) -> u32 {
     // SAFETY: as in `rt_entry`.
-    let (machine, fiber, _) = unsafe { parts(c) };
+    let (machine, fiber, base) = unsafe { parts(c) };
+    // The interpreter's own debug check, which a native return would otherwise skip.
+    if let Some(top) = fiber.frames.last() {
+        Machine::check_window(fiber, base, &top.chunk);
+    }
     if let Some(v) = machine.pop_frame(fiber, v) {
         c.entry_value = Some(v);
     }

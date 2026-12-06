@@ -172,14 +172,35 @@ fn interpolate(n: int) -> int {
     let t = "{s}{s}{s}{s}{s}{s}{s}{s}{s}{s}"
     return t.len()
 }
+
+fn count(n: int) -> int {
+    let mut s = 0
+    for i in 0..n {
+        s += i % 7
+    }
+    return s
+}
 "#;
 
 fn vm(limit: Option<u64>) -> (colibri::Vm, colibri::SharedBuffer) {
+    vm_with(limit, None)
+}
+
+fn vm_with(
+    limit: Option<u64>,
+    native: Option<colibri::NativeMode>,
+) -> (colibri::Vm, colibri::SharedBuffer) {
     let out = colibri::SharedBuffer::new();
     let mut b = colibri::Vm::builder().stdout(Box::new(out.clone()));
     if let Some(limit) = limit {
         b = b.memory_limit(limit);
     }
+    #[cfg(feature = "native")]
+    if let Some(mode) = native {
+        b = b.native(mode);
+    }
+    #[cfg(not(feature = "native"))]
+    let _ = native;
     let mut vm = b.build();
     vm.register_fn("stash", |n: i64| {
         STASH.with(|s| s.borrow_mut().push(vec![1u8; n as usize]));
@@ -831,4 +852,35 @@ fn every_reserve_site_refuses_before_it_allocates() {
             used(&vm)
         );
     }
+}
+
+/// Compiling for the native tier is not the program's work: what Cranelift allocates at tier-up is
+/// outside the program's account, so that when a chunk gets hot cannot decide whether a run stays
+/// under its limit. `count` allocates nothing, so a limit a few KiB above the `Vm`'s own
+/// bookkeeping is far below what compiling it takes.
+#[cfg(feature = "native")]
+#[test]
+fn compiling_for_the_native_tier_is_not_charged_to_the_program() {
+    let (plain, _) = vm_with(None, None);
+    let limit = used(&plain) + 8 * 1024;
+    let (mut tight, _) = vm_with(Some(limit), None);
+    assert_eq!(call(&mut tight, "count", 50000).unwrap(), 149997);
+    let before = colibri::native_totals();
+    let (mut native, _) = vm_with(Some(limit), Some(colibri::NativeMode::Always));
+    // The first call compiles `count`, the second runs the code.
+    for _ in 0..2 {
+        assert_eq!(
+            call(&mut native, "count", 50000).unwrap(),
+            149997,
+            "limit {limit}"
+        );
+    }
+    drop(native);
+    #[cfg(feature = "native-test-env")]
+    {
+        let after = colibri::native_totals();
+        assert!(after.compiled > before.compiled && after.entries > before.entries);
+    }
+    #[cfg(not(feature = "native-test-env"))]
+    let _ = before;
 }

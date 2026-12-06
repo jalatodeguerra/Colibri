@@ -51,12 +51,22 @@ fn compare(src: &str, budget: Option<u64>, depth: usize) -> (Outcome, NativeStat
         "native=off does nothing native"
     );
     let (on, stats) = run(src, NativeMode::Always, budget, depth);
+    // The compiler never panics: a panic is caught and turns the tier off, which a comparison of
+    // results would not see.
+    assert_eq!(stats.panicked, 0, "the compiler panicked: {src}");
     same(
         &off,
         &on,
         &format!("budget {budget:?}, depth {depth}: {src}"),
     );
     (on, stats)
+}
+
+/// Whether the exit stress is on for the whole run (`COLIBRI_TEST_NATIVE_STRESS`, the CI step that
+/// forces an exit every few instructions). It changes what the counters of the tier say by design
+/// (entries and exits are many more), so a test that pins a counter checks the results only.
+fn stressed() -> bool {
+    std::env::var_os("COLIBRI_TEST_NATIVE_STRESS").is_some()
 }
 
 /// Native code compiled and ran, and never gave a frame back for a reason of its own: a test that
@@ -76,8 +86,11 @@ fn a_loop_and_a_recursion_run_natively_with_the_interpreters_result() {
     assert_eq!(o.stdout, "897\n");
     // The loop runs natively and leaves once, at the `print` after it (an instruction native code
     // does not do).
-    assert!(stats.compiled > 0 && stats.entries == 1, "{stats:?}");
-    assert_eq!((stats.exits, stats.deopts), (1, 1), "{stats:?}");
+    assert!(stats.compiled > 0 && stats.entries >= 1, "{stats:?}");
+    if !stressed() {
+        assert_eq!(stats.entries, 1, "{stats:?}");
+        assert_eq!((stats.exits, stats.deopts), (1, 1), "{stats:?}");
+    }
     let (o, stats) = compare(FIB, None, 10_000);
     assert_eq!(o.stdout, "144\n");
     ran_natively(stats, "fib");
@@ -90,7 +103,9 @@ fn a_loop_and_a_recursion_run_natively_with_the_interpreters_result() {
 fn a_recursion_stays_in_native_code_from_one_entry() {
     let (o, stats) = compare(FIB, None, 10_000);
     assert_eq!(o.stdout, "144\n");
-    assert_eq!(stats.entries, 1, "every call left native code");
+    if !stressed() {
+        assert_eq!(stats.entries, 1, "every call left native code");
+    }
     ran_natively(stats, "fib");
 }
 
@@ -263,7 +278,9 @@ fn main() {
 ";
     let o = run_source_native(src, &opts(None, 10_000), Some(NativeMode::Auto));
     assert!(!o.compile_error, "{:?}", o.panic);
-    assert_eq!(o.native.entries, 3, "{:?}", o.native);
+    if !stressed() {
+        assert_eq!(o.native.entries, 3, "{:?}", o.native);
+    }
 }
 
 /// A parameter that the loop moved out of has other kinds in the loop than at the function start;
@@ -335,9 +352,336 @@ fn main() {
     assert!(stats.compiled > 1 && stats.entries > 1, "{stats:?}");
     // The loops' entries run their scalar part and end at an instruction native code does not
     // compile.
-    assert!(stats.entries > 10 && stats.deopts > 10, "{stats:?}");
+    if !stressed() {
+        assert!(stats.entries > 10 && stats.deopts > 10, "{stats:?}");
+    }
     let steps = o.steps;
     for budget in (1..steps).step_by(7).chain([steps - 1, steps]) {
         compare(src, Some(budget), 10_000);
     }
+}
+
+// ---- the exit-pc table of the plan (section 4), one test per row ----
+
+/// Every budget from 0 to the total and two past it gives what the interpreter gives. Returns how
+/// many of the runs had native code end the window itself (an exit that is not a deopt: the
+/// budget guard, the call helper) and how many ended in a panic, so that a test can say that the
+/// sweep reached the exit it is about.
+fn sweep(src: &str, depth: usize) -> (usize, usize) {
+    let (base, _) = compare(src, None, depth);
+    assert!(base.panic.is_none(), "{:?}", base.panic);
+    let (mut cuts, mut panics) = (0, 0);
+    for budget in 0..=base.steps + 2 {
+        let (o, stats) = compare(src, Some(budget), depth);
+        cuts += usize::from(stats.exits > stats.deopts);
+        panics += usize::from(o.panic.is_some());
+    }
+    (cuts, panics)
+}
+
+/// Two counted loops, one inclusive.
+const RANGES: &str = "fn up(n: int) -> int {
+    let mut s = 0
+    for i in 0..n { s += i }
+    return s
+}
+fn incl(n: int) -> int {
+    let mut s = 0
+    for i in 0..=n { s += i * 2 }
+    return s
+}
+fn main() {
+    print(up(9))
+    print(incl(9))
+}
+";
+
+/// Row `ForRangeNext[Incl]`: the edge tests the budget before it commits `i + 1`, and an exit
+/// leaves the old `i` in the frame for the interpreter, which runs the whole instruction again.
+/// The budget ends at N and at N - 1 on the edge, and everywhere between.
+#[test]
+fn a_range_edge_that_cannot_be_paid_leaves_with_the_old_counter() {
+    let src = RANGES;
+    let asm = colibri_vm::compile_source(src).unwrap();
+    let text: String = asm.iter().map(|(_, d)| d.as_str()).collect();
+    assert!(text.contains("ForRangeNext "), "{text}");
+    assert!(text.contains("ForRangeNextIncl"), "{text}");
+    let (cuts, panics) = sweep(src, 10_000);
+    // Both loops are cut by native code, at many different edges.
+    assert!(cuts > 20, "{cuts} cuts");
+    assert!(panics > 20, "{panics} panics");
+}
+
+/// Every integer comparison form as a branch (a `JmpNot*` with a folded `Step`).
+const BRANCHES: &str = "fn pick(a: int, b: int) -> int {
+    let mut r = 0
+    if a < b { r += 1 }
+    if a <= b { r += 2 }
+    if a == b { r += 4 }
+    if a != b { r += 8 }
+    if a < 5 { r += 16 }
+    if a <= 6 { r += 32 }
+    if a > 2 { r += 64 }
+    if a >= 3 { r += 128 }
+    if a == 4 { r += 256 }
+    if a != 1 { r += 512 }
+    return r
+}
+fn main() {
+    let mut t = 0
+    for i in 0..8 { t += pick(i, 4) }
+    print(t)
+}
+";
+
+/// Row `JmpNot*` with the folded `Step`: native code does not fold, the `Step` after the branch is
+/// an instruction of its own, and a budget that cannot pay it leaves at the `Step` (never past it,
+/// or the charge would be lost). Every comparison form, every budget.
+#[test]
+fn a_budget_that_ends_at_a_folded_step_leaves_at_the_step() {
+    let src = BRANCHES;
+    let asm = colibri_vm::compile_source(src).unwrap();
+    let text: String = asm.iter().map(|(_, d)| d.as_str()).collect();
+    for op in [
+        "JmpNotLtI ",
+        "JmpNotLeI ",
+        "JmpNotEqI ",
+        "JmpNotNeI ",
+        "JmpNotLtIK",
+        "JmpNotGeIK",
+    ] {
+        assert!(text.contains(op), "no {op} in {text}");
+    }
+    let (cuts, panics) = sweep(src, 10_000);
+    assert!(cuts > 50, "{cuts} cuts");
+    assert!(panics > 50, "{panics} panics");
+}
+
+/// Row `Call`: native code tests the budget and the depth first, charges nothing, and leaves at
+/// the `Call` pc, where the interpreter makes the call (or fails it). Every depth around the
+/// recursion's, with every budget.
+#[test]
+fn a_call_the_budget_or_the_depth_refuses_is_made_by_the_interpreter() {
+    let src = "fn down(n: int) -> int {
+    if n == 0 { return 0 }
+    return 1 + down(n - 1)
+}
+fn main() { print(down(6)) }
+";
+    for depth in [2, 3, 5, 6, 7, 8, 10_000] {
+        let (base, _) = compare(src, None, depth);
+        for budget in 0..=base.steps + 2 {
+            compare(src, Some(budget), depth);
+        }
+    }
+    // With room for it, the recursion is native, and a tight budget cuts it inside a callee.
+    let (cuts, panics) = sweep(src, 10_000);
+    assert!(cuts > 10, "{cuts} cuts");
+    assert!(panics > 10, "{panics} panics");
+}
+
+/// Three native frames; the innermost leaves for the interpreter at its `print`.
+const NESTED: &str = "fn leaf(mut a: int, mut b: int) -> int {
+    a = a * 3
+    b = b + 100
+    let c = a - b
+    a = a + c
+    print(\"leaf {a} {b}\")
+    a = a + b
+    return a + 1
+}
+fn mid(x: int) -> int {
+    let k = x + 1
+    let r = leaf(k, x)
+    return r + k
+}
+fn top(x: int) -> int {
+    let a = x * 2
+    let b = a + 3
+    let r = mid(x)
+    return a + b + r
+}
+fn main() {
+    let mut t = 0
+    for i in 0..4 { t += top(i) }
+    print(t)
+}
+";
+
+/// Row "a caller whose callee exited": the caller goes on after its `Call` (never at it, which
+/// would make the call twice) and writes back nothing at or above the callee's window, which
+/// holds the callee's own registers now. `leaf` changes its parameters and leaves for the
+/// interpreter at the `print` (an instruction native code does not do); two native frames are
+/// below it. The same with every budget, where the callee leaves at a charge instead.
+#[test]
+fn a_caller_goes_on_after_its_call_when_the_callee_left() {
+    let src = NESTED;
+    let (o, stats) = compare(src, None, 10_000);
+    assert!(o.panic.is_none(), "{:?}", o.panic);
+    assert!(stats.entries > 0 && stats.compiled > 0, "{stats:?}");
+    if !stressed() {
+        // `leaf` leaves at its print in each of the four calls, and so do the two frames above it.
+        assert!(stats.deopts >= 4, "{stats:?}");
+    }
+    let (cuts, _) = sweep(src, 10_000);
+    assert!(cuts > 20, "{cuts} cuts");
+}
+
+/// Row `DivI`/`RemI`: zero and `i64::MIN / -1` known only at run time, in a loop and two native
+/// frames down, with the operands coming from arithmetic that native code does itself. A trap
+/// would end the process (the hardware's own fault), so a pass says native code tested first.
+#[test]
+fn division_edges_hold_in_loops_and_two_frames_down() {
+    let prog = |body: &str| {
+        format!(
+            "fn div(a: int, b: int) -> int => a / b
+fn rem(a: int, b: int) -> int => a % b
+fn pair(a: int, b: int) -> int {{
+    let q = div(a, b)
+    let r = rem(a, b)
+    return q % 1000 + r
+}}
+fn main() {{
+    let min = -9223372036854775807 - 1
+    let mut t = 0
+    for i in 0..3 {{
+        t += pair({body})
+        print(t)
+    }}
+}}
+"
+        )
+    };
+    // These fail, as in the interpreter.
+    for body in [
+        "min, 0 - 1",
+        "min, 7 - 7",
+        "5, i - i",
+        "min + i, i - i - 1",
+        "min, 0 - 1 - i",
+    ] {
+        let (o, stats) = compare(&prog(body), None, 10_000);
+        assert!(stats.compiled > 0 && stats.entries > 0, "{body}: {stats:?}");
+        assert!(o.panic.is_some(), "{body} must fail: {:?}", o.stdout);
+    }
+    // These do not, and give the same numbers.
+    for body in [
+        "min + 1, 0 - 1",
+        "min, 1 + i",
+        "min, 2",
+        "40 + i, 7 - i",
+        "min + i, 5",
+    ] {
+        let (o, stats) = compare(&prog(body), None, 10_000);
+        assert!(o.panic.is_none(), "{body}: {:?}", o.panic);
+        assert!(stats.compiled > 0 && stats.entries > 0, "{body}: {stats:?}");
+    }
+    let src = prog("min + i, 1 + i");
+    sweep(&src, 10_000);
+}
+
+/// Exit stress: native code leaves for the interpreter at the instruction it is about to run,
+/// every 1, 2, 3 or 7 instructions, in every kind of place (loop edges, calls, branches, returns,
+/// divisions), and nothing a program can see changes, with and without a budget that cuts it.
+#[test]
+fn forced_exits_every_few_instructions_change_nothing() {
+    let division = "fn div(a: int, b: int) -> int => a / b
+fn main() {
+    let mut t = 0
+    for i in 1..20 { t += div(1000, i) + 1000 % i }
+    print(t)
+    print(div(t, t - t))
+}
+";
+    for src in [LOOP, FIB, RANGES, BRANCHES, NESTED, division] {
+        let (off, _) = run(src, NativeMode::Off, None, 10_000);
+        for every in [1, 2, 3, 7] {
+            let stress = |budget: Option<u64>| Options {
+                native_stress: every,
+                ..opts(budget, 10_000)
+            };
+            let o = run_source_native(src, &stress(None), Some(NativeMode::Always));
+            same(&off, &o, &format!("every {every}: {src}"));
+            assert!(
+                o.native.exits > 0 && o.native.insns > 0 && o.native.compiled > 0,
+                "every {every}: {:?}",
+                o.native
+            );
+            // Forced exits are not deopts, and they are what makes most of the entries.
+            assert!(o.native.entries >= 1, "{:?}", o.native);
+            // An entry runs `every` instructions before the forced exit, so native code does
+            // more than leave at the pc it entered at (which would test no exit pc but those).
+            assert!(
+                o.native.insns > o.native.entries,
+                "every {every}: {:?}",
+                o.native
+            );
+            if every == 1 && !src.contains("fn div") {
+                assert!(o.native.entries > 10, "every {every}: {:?}", o.native);
+            }
+            for budget in (0..=off.steps + 1).step_by(11) {
+                let (cut, _) = run(src, NativeMode::Off, Some(budget), 10_000);
+                let o = run_source_native(src, &stress(Some(budget)), Some(NativeMode::Always));
+                same(&cut, &o, &format!("every {every}, budget {budget}: {src}"));
+            }
+        }
+    }
+}
+
+/// No tag is assumed (plan section 6, rule 1): erased generic code runs with other kinds in the
+/// same registers than the call it was compiled for, and native code that trusted the first
+/// call's tags would take a string for an int. The second call leaves at the entry, as a deopt,
+/// and the interpreter runs it.
+#[test]
+fn a_register_of_another_kind_than_the_code_was_compiled_for_is_not_trusted() {
+    let src = "fn pick[T](x: T, y: T, n: int) -> T {
+    let mut a = x
+    let mut k = 0
+    for i in 0..n { k += i }
+    if k > 100 { a = y }
+    return a
+}
+fn main() {
+    print(pick(1, 2, 5))
+    print(pick(\"s\", \"t\", 5))
+    print(pick(7, 8, 50))
+    print(pick(1.5, 2.5, 50))
+    print(pick(true, false, 5))
+}
+";
+    let (o, stats) = compare(src, None, 10_000);
+    assert_eq!(o.stdout, "1\ns\n8\n2.5\ntrue\n");
+    assert!(stats.entries > 0 && stats.deopts > 0, "{stats:?}");
+    for budget in 0..=o.steps + 1 {
+        compare(src, Some(budget), 10_000);
+    }
+}
+
+/// The analysis keeps the states it gave an instruction the first time it was reached. When the
+/// state of the instruction before it grows (a value that came back from a call at the loop's
+/// head is no scalar any more), that instruction becomes an exit and the code after it is not
+/// reachable, but the old state said it was: the lowering then met an instruction with a state and
+/// no block, which panicked in the compiler (and turned the tier off for the machine).
+/// Found by `native_diff.rs`.
+#[test]
+fn code_that_only_a_stale_state_reached_does_not_stop_the_compiler() {
+    let src = "fn g(a: int, b: int) -> int { return a + b + 1 }
+fn f(mut p0: int, mut p1: int) -> int {
+    for i in 0..p0 % 9 {
+        p1 = g(p0, i)
+    }
+    p0 = 8
+    let v = p1
+    return (p0 % 1000) * (v % 1000)
+}
+fn main() {
+    let mut t = 0
+    for i in 0..24 { t = (t + f(i, 1)) % 100000 }
+    print(t)
+}
+";
+    let (o, stats) = compare(src, None, 10_000);
+    assert!(o.panic.is_none(), "{:?}", o.panic);
+    assert_eq!(stats.panicked, 0, "the compiler panicked: {stats:?}");
+    assert!(stats.entries > 0, "{stats:?}");
 }

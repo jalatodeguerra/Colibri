@@ -28,8 +28,12 @@
 //! `unsafe` lives in this module and is commented where it is used.
 
 mod analysis;
+#[cfg(test)]
+mod driver;
 mod helpers;
 mod jit;
+#[cfg(windows)]
+mod jit_win;
 mod lower;
 
 use std::any::Any;
@@ -144,6 +148,11 @@ pub(crate) struct NativeCtx {
     /// The exit that the last `EXIT` or `THROW` return describes (an index into the table of
     /// the code that returned it).
     pub exit_idx: u64,
+    /// Test instrumentation (`native-test-env`): instructions started, the countdown to the next
+    /// forced exit, and the distance between forced exits (0: none).
+    pub insns: u64,
+    pub stress_left: i64,
+    pub stress_every: i64,
     pub scratch: [MaybeUninit<i64>; SCRATCH],
     // Rust only from here on.
     /// What the frame that returned last was an entry from Rust with.
@@ -160,6 +169,10 @@ pub(crate) const SCRATCH: usize = MAX_REGS;
 impl NativeCtx {
     fn new(machine: &mut Machine, fiber: &mut VmFiber) -> NativeCtx {
         let hooks_pending = u64::from(!machine.core.hook_panics.is_empty());
+        #[cfg(feature = "native-test-env")]
+        let stress_every = i64::from(machine.native.stress_every);
+        #[cfg(not(feature = "native-test-env"))]
+        let stress_every = 0;
         let machine_ptr = std::ptr::from_mut(machine);
         // Derived from the raw pointer that native code and the helpers go on using, so that no
         // later use of `machine` invalidates it.
@@ -171,6 +184,9 @@ impl NativeCtx {
             machine: machine_ptr,
             fiber: std::ptr::from_mut(fiber),
             exit_idx: 0,
+            insns: 0,
+            stress_left: stress_every,
+            stress_every,
             scratch: [const { MaybeUninit::uninit() }; SCRATCH],
             entry_value: None,
             pending: None,
@@ -240,8 +256,9 @@ pub(crate) struct NativeCode {
     /// The kinds each entry was compiled for, to compile again with one more entry.
     pub snapshots: Vec<(u32, Vec<Option<Kind>>)>,
     /// Keeps the machine code alive: the module is freed when the last chunk of its generation
-    /// (and every running activation) lets go.
-    _jit: Rc<jit::JitHandle>,
+    /// (and every running activation) lets go. `None` only in the driver tests, whose "native
+    /// code" is Rust.
+    _jit: Option<Rc<jit::JitHandle>>,
 }
 
 impl std::fmt::Debug for NativeCode {
@@ -313,6 +330,12 @@ pub(crate) struct NativeState {
     /// Why the compiler declined the last chunk it declined (for reports and tests).
     pub last_decline: Option<String>,
     pub stats: NativeStats,
+    /// Compile with the test instrumentation (an instruction counter, forced exits).
+    #[cfg(feature = "native-test-env")]
+    pub instrument: bool,
+    /// Force an exit every this many instructions of native code (0: never).
+    #[cfg(feature = "native-test-env")]
+    pub stress_every: u32,
 }
 
 #[cfg(feature = "native-test-env")]
@@ -324,6 +347,8 @@ mod totals {
     pub static EXITS: AtomicU64 = AtomicU64::new(0);
     pub static DEOPTS: AtomicU64 = AtomicU64::new(0);
     pub static DECLINED: AtomicU64 = AtomicU64::new(0);
+    pub static INSNS: AtomicU64 = AtomicU64::new(0);
+    pub static PANICKED: AtomicU64 = AtomicU64::new(0);
 
     pub fn add(s: &super::NativeStats) {
         COMPILED.fetch_add(s.compiled, Relaxed);
@@ -331,6 +356,8 @@ mod totals {
         EXITS.fetch_add(s.exits, Relaxed);
         DEOPTS.fetch_add(s.deopts, Relaxed);
         DECLINED.fetch_add(s.declined, Relaxed);
+        INSNS.fetch_add(s.insns, Relaxed);
+        PANICKED.fetch_add(s.panicked, Relaxed);
     }
 }
 
@@ -356,6 +383,8 @@ pub fn native_totals() -> NativeStats {
             exits: totals::EXITS.load(Relaxed),
             deopts: totals::DEOPTS.load(Relaxed),
             declined: totals::DECLINED.load(Relaxed),
+            insns: totals::INSNS.load(Relaxed),
+            panicked: totals::PANICKED.load(Relaxed),
         }
     }
     #[cfg(not(feature = "native-test-env"))]
@@ -377,6 +406,12 @@ impl NativeState {
         };
         #[cfg(not(feature = "native-test-env"))]
         let mode = NativeMode::Off;
+        // `COLIBRI_TEST_NATIVE_STRESS=n` forces an exit every n native instructions (exit stress).
+        #[cfg(feature = "native-test-env")]
+        let stress_every = std::env::var("COLIBRI_TEST_NATIVE_STRESS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0);
         NativeState {
             mode,
             jit: None,
@@ -384,6 +419,11 @@ impl NativeState {
             full: false,
             last_decline: None,
             stats: NativeStats::default(),
+            // Code is instrumented when a suite asks for native code through the environment.
+            #[cfg(feature = "native-test-env")]
+            instrument: mode != NativeMode::Off || stress_every > 0,
+            #[cfg(feature = "native-test-env")]
+            stress_every,
         }
     }
 }
@@ -428,6 +468,24 @@ impl Machine {
     /// `native` feature this module is not built and the mode does nothing.
     pub fn set_native(&mut self, mode: NativeMode) {
         self.native.mode = mode;
+    }
+
+    /// Test instrumentation of code compiled from now on (`native-test-env` only): count the
+    /// instructions native code starts (`NativeStats::insns`).
+    #[doc(hidden)]
+    #[cfg(feature = "native-test-env")]
+    pub fn set_native_instrument(&mut self, on: bool) {
+        self.native.instrument = on || self.native.stress_every > 0;
+    }
+
+    /// Exit stress (`native-test-env` only): native code compiled from now on leaves for the
+    /// interpreter, at the instruction it is about to run, every `every` instructions (0: never),
+    /// counted across the frames of one entry. Observable behaviour must not change.
+    #[doc(hidden)]
+    #[cfg(feature = "native-test-env")]
+    pub fn set_native_stress(&mut self, every: u32) {
+        self.native.stress_every = every;
+        self.native.instrument |= every > 0;
     }
 
     /// Why the compiler declined the last chunk it declined.
@@ -606,9 +664,16 @@ impl Machine {
             .iter()
             .map(|s| u16::try_from(s.body.param_count).unwrap_or(u16::MAX))
             .collect();
+        #[cfg(feature = "native-test-env")]
+        let instr = lower::Instrument {
+            on: self.native.instrument,
+            stress: self.native.stress_every > 0,
+        };
+        #[cfg(not(feature = "native-test-env"))]
+        let instr = lower::Instrument::default();
         let result = colibri_core::mem::unaccounted(|| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                lower::compile(chunk, &handle, &entries, &refused, &arities)
+                lower::compile(chunk, &handle, &entries, &refused, &arities, instr)
             }))
         });
         match result {
@@ -627,6 +692,7 @@ impl Machine {
             Err(_) => {
                 // The compiler or the code loader panicked (the cache flush of an aarch64
                 // sandbox, say): no native code for this machine.
+                self.native.stats.panicked += 1;
                 self.native.off = true;
                 None
             }
@@ -639,6 +705,7 @@ impl Machine {
         let code = Rc::clone(code);
         let mut ctx = NativeCtx::new(self, fiber);
         let status = activate(&mut ctx, &code, entry);
+        self.native.stats.insns += ctx.insns;
         // A panic a helper caught is re-raised whatever the status says (a failing tag check
         // reports a plain `EXIT`).
         if let Some(p) = ctx.panic.take() {

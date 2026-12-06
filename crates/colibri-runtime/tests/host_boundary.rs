@@ -524,3 +524,82 @@ fn a_host_result_of_the_wrong_kind_is_a_panic_when_passed_to_a_function_that_cop
     assert_clean_lie_panic(&outcome);
     assert!(!outcome.contains("in g"), "{outcome}");
 }
+
+/// The lying host again, now after the loop that calls it has run natively for a while: `lie`
+/// answers with ints for six trips and then with the object it was given, for the `int` the
+/// script holds in a register native code keeps in a variable. The panic, its trace and the output
+/// are those of the interpreter (a native tag check of the register, or the boundary's check of
+/// the result, whichever comes first, never a crash or a wrong number).
+#[cfg(feature = "native")]
+#[test]
+fn a_lying_host_after_native_trips_is_the_same_panic_as_in_the_interpreter() {
+    let source = "class Res { name: str }
+impl Drop for Res {
+    fn drop(self) { print(\"drop {self.name}\") }
+}
+fn bump(n: int) -> int {
+    let k = n * 2
+    return k - n + 1
+}
+fn main() {
+    keep(Res { name: \"z\" })
+    let mut n = 0
+    for i in 0..12 {
+        let a = i * 3
+        let b = a + 1
+        let c = b - a
+        n = lie(c + i - 1)
+        n = bump(n)
+        print(\"n {n}\")
+    }
+    print(\"after {n}\")
+}
+";
+    let run = |mode: colibri::NativeMode| {
+        let out = colibri::SharedBuffer::new();
+        let mut vm = colibri::Vm::builder()
+            .max_call_depth(1000)
+            .native(mode)
+            .stdout(Box::new(out.clone()))
+            .build();
+        let stash: Rc<std::cell::RefCell<Option<Value>>> = Rc::default();
+        let put = Rc::clone(&stash);
+        vm.register_fn("keep", move |v: Value| {
+            *put.borrow_mut() = Some(v);
+        })
+        .unwrap();
+        let calls = Cell::new(0);
+        vm.register_fn("lie", move |x: Value| -> Value {
+            calls.set(calls.get() + 1);
+            if calls.get() <= 6 {
+                return x;
+            }
+            drop(x);
+            stash.borrow_mut().take().expect("keep first")
+        })
+        .unwrap();
+        let result = vm
+            .load_source("a.colibri", source)
+            .and_then(|()| vm.run_main());
+        describe(&out.contents(), result)
+    };
+    let before = colibri::native_totals();
+    let interpreted = run(colibri::NativeMode::Off);
+    let native = run(colibri::NativeMode::Always);
+    assert_eq!(interpreted, native);
+    assert!(
+        native.contains(
+            "panic `host function `lie` returned a `Res` object where `int` was expected`"
+        ),
+        "{native}"
+    );
+    assert!(!native.contains("after"), "{native}");
+    #[cfg(feature = "native-test-env")]
+    {
+        let after = colibri::native_totals();
+        assert!(after.compiled > before.compiled, "{before:?} {after:?}");
+        assert!(after.entries >= before.entries + 3, "{before:?} {after:?}");
+    }
+    #[cfg(not(feature = "native-test-env"))]
+    let _ = before;
+}
