@@ -28,6 +28,7 @@ use super::{
     ExitDesc, FAST_ENTRY, FastInfo, FlushDesc, FnSig, Kind, MAX_FAST_PARAMS, MAX_REGS, NativeCode,
     NativeCtx, NativeFn, RETURNED, THROW, fast_sig, mutates_r0, start_pc,
 };
+use super::NativeRec;
 use crate::bytecode::{Chunk, Op, Site};
 use crate::native::jit::JitHandle;
 use colibri_check::hir::{CmpOp, Lit, Operand};
@@ -108,6 +109,9 @@ struct Lower<'a, 'b> {
     fast_ret: Option<Kind>,
     vars: Vec<[Variable; 3]>,
     bv: Variable,
+    /// The absolute window base of the frame this function runs, for the callee's base of a
+    /// call (a call site adds its own offset).
+    basev: Variable,
     blocks: HashMap<usize, Block>,
     sigs: Sigs,
     exits: Vec<ExitDesc>,
@@ -124,6 +128,12 @@ struct Lower<'a, 'b> {
     off_stack_lo: i32,
     off_scratch: i32,
     off_hooks: i32,
+    off_stamp: i32,
+    off_rec_buf: i32,
+    off_rec_top: i32,
+    off_rec_limit: i32,
+    off_regs_len: i32,
+    off_entry_base: i32,
     #[cfg_attr(not(feature = "native-test-env"), allow(dead_code))]
     instr: Instrument,
 }
@@ -276,6 +286,7 @@ pub(crate) fn compile(
             vars.push([b.declare_var(I64), b.declare_var(F64), b.declare_var(I8)]);
         }
         let bv = b.declare_var(I64);
+        let basev = b.declare_var(I64);
         let mut lw = Lower {
             b,
             an: &an,
@@ -285,6 +296,7 @@ pub(crate) fn compile(
             fast_ret: fast.map(|r| r.ret),
             vars,
             bv,
+            basev,
             blocks: HashMap::new(),
             sigs,
             // Exit 0 is the one that leaves everything as it is (a helper that failed).
@@ -302,6 +314,12 @@ pub(crate) fn compile(
             off_stack_lo: std::mem::offset_of!(NativeCtx, stack_lo) as i32,
             off_scratch: std::mem::offset_of!(NativeCtx, scratch) as i32,
             off_hooks: std::mem::offset_of!(NativeCtx, hooks_pending) as i32,
+            off_stamp: std::mem::offset_of!(NativeCtx, stamp) as i32,
+            off_rec_buf: std::mem::offset_of!(NativeCtx, rec_buf) as i32,
+            off_rec_top: std::mem::offset_of!(NativeCtx, rec_top) as i32,
+            off_rec_limit: std::mem::offset_of!(NativeCtx, rec_limit) as i32,
+            off_regs_len: std::mem::offset_of!(NativeCtx, regs_len) as i32,
+            off_entry_base: std::mem::offset_of!(NativeCtx, entry_base) as i32,
             instr,
         };
         lw.prologue(entryv, &descs, fast.map(|r| (start, r.params.as_slice())));
@@ -678,10 +696,28 @@ impl<'a, 'b> Lower<'a, 'b> {
                     self.def_payload(r as Reg, k, a);
                 }
             }
+            // The caller pushed a record for this frame: its base is the record's.
+            let top = self
+                .b
+                .ins()
+                .load(I64, MemFlagsData::trusted(), self.ctx, self.off_rec_top);
+            let base = self.b.ins().load(
+                I64,
+                MemFlagsData::trusted(),
+                top,
+                std::mem::offset_of!(NativeRec, base) as i32 - REC_SIZE,
+            );
+            self.b.def_var(self.basev, base);
             let t = self.block(start);
             self.b.ins().jump(t, &[]);
             self.b.switch_to_block(rest);
         }
+        // Any other entry is of the frame the activation began in, which is a real one.
+        let base = self
+            .b
+            .ins()
+            .load(I64, MemFlagsData::trusted(), self.ctx, self.off_entry_base);
+        self.b.def_var(self.basev, base);
         let mut switch = Switch::new();
         let mut stubs = Vec::new();
         for i in 0..descs.len() {
@@ -2139,6 +2175,29 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
         self.store_budget();
         let ctx = self.ctx;
+        // The frame is a record (nothing looked at the frames since the call): drop it. When it
+        // was made into a real frame, the helper pops that.
+        let top = self
+            .b
+            .ins()
+            .load(I64, MemFlagsData::trusted(), ctx, self.off_rec_top);
+        let buf = self
+            .b
+            .ins()
+            .load(I64, MemFlagsData::trusted(), ctx, self.off_rec_buf);
+        let recorded = self.b.create_block();
+        let real = self.b.create_block();
+        self.b.set_cold_block(real);
+        let has = self.b.ins().icmp(IntCC::NotEqual, top, buf);
+        self.b.ins().brif(has, recorded, &[], real, &[]);
+        self.b.switch_to_block(recorded);
+        let below = self.b.ins().iadd_imm_s(top, -i64::from(REC_SIZE));
+        self.b
+            .ins()
+            .store(MemFlagsData::trusted(), below, ctx, self.off_rec_top);
+        let done = self.iconst(I32, i64::from(RETURNED));
+        self.b.ins().return_(&[done]);
+        self.b.switch_to_block(real);
         let inst = {
             let f = self
                 .b
@@ -2148,6 +2207,120 @@ impl<'a, 'b> Lower<'a, 'b> {
         };
         let st = self.b.inst_results(inst)[0];
         self.b.ins().return_(&[st]);
+    }
+
+    /// The push of a call through the scalar entry: when the site's cached entry is current and
+    /// the record buffer, the callee's window and the budget have room, writes the native frame
+    /// record (what `rt_push` does in Rust), charges the call, and gives the address of the
+    /// callee's machine function; anything else is `rt_push`'s to decide (it returns 0 when the
+    /// call is not to be made this way, 1 when it panicked).
+    fn push_record(&mut self, desc_ptr: i64, cache_ptr: i64, desc_base: i64) -> Value {
+        use super::FastSlot;
+        let ctx = self.ctx;
+        let slow = self.b.create_block();
+        self.b.set_cold_block(slow);
+        let join = self.b.create_block();
+        self.b.append_block_param(join, I64);
+        let cache = self.iconst(I64, cache_ptr);
+        let flags = MemFlagsData::trusted();
+        // The entry belongs to the program and the table that this activation was made for.
+        let stamp = self.b.ins().load(
+            I64,
+            flags,
+            cache,
+            std::mem::offset_of!(FastSlot, stamp) as i32,
+        );
+        let current = self
+            .b
+            .ins()
+            .load(I64, flags, ctx, self.off_stamp);
+        let next = self.b.create_block();
+        let stale = self.b.ins().icmp(IntCC::NotEqual, stamp, current);
+        self.b.ins().brif(stale, slow, &[], next, &[]);
+        self.b.switch_to_block(next);
+        // Room in the record buffer (and under the depth limit).
+        let top = self.b.ins().load(I64, flags, ctx, self.off_rec_top);
+        let limit = self.b.ins().load(I64, flags, ctx, self.off_rec_limit);
+        let full = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, top, limit);
+        let next = self.b.create_block();
+        self.b.ins().brif(full, slow, &[], next, &[]);
+        self.b.switch_to_block(next);
+        // The callee's window is in the register file.
+        let base = self.b.use_var(self.basev);
+        let new_base = self.b.ins().iadd_imm_s(base, desc_base);
+        let nregs = self.b.ins().load(
+            I32,
+            flags,
+            cache,
+            std::mem::offset_of!(FastSlot, nregs) as i32,
+        );
+        let nregs = self.b.ins().uextend(I64, nregs);
+        let need = self.b.ins().iadd(new_base, nregs);
+        let have = self.b.ins().load(I64, flags, ctx, self.off_regs_len);
+        let short = self.b.ins().icmp(IntCC::UnsignedGreaterThan, need, have);
+        let next = self.b.create_block();
+        self.b.ins().brif(short, slow, &[], next, &[]);
+        self.b.switch_to_block(next);
+        // The charge: the budget must pay for the call and the callee's first step.
+        let steps = self.b.ins().load(
+            I64,
+            flags,
+            cache,
+            std::mem::offset_of!(FastSlot, steps) as i32,
+        );
+        let left = self.b.use_var(self.bv);
+        let after = self.b.ins().isub(left, steps);
+        let broke = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, after, 0);
+        let next = self.b.create_block();
+        self.b.ins().brif(broke, slow, &[], next, &[]);
+        self.b.switch_to_block(next);
+        // The record.
+        let chunk = self.b.ins().load(
+            I64,
+            flags,
+            cache,
+            std::mem::offset_of!(FastSlot, chunk) as i32,
+        );
+        let func = self.b.ins().load(
+            I64,
+            flags,
+            cache,
+            std::mem::offset_of!(FastSlot, func) as i32,
+        );
+        self.b
+            .ins()
+            .store(flags, chunk, top, std::mem::offset_of!(NativeRec, chunk) as i32);
+        let dp = self.iconst(I64, desc_ptr);
+        self.b
+            .ins()
+            .store(flags, dp, top, std::mem::offset_of!(NativeRec, desc) as i32);
+        self.b
+            .ins()
+            .store(flags, new_base, top, std::mem::offset_of!(NativeRec, base) as i32);
+        let above = self.b.ins().iadd_imm_s(top, i64::from(REC_SIZE));
+        self.b.ins().store(flags, above, ctx, self.off_rec_top);
+        // The callee starts from the charged counter.
+        self.b.ins().store(flags, after, ctx, self.off_budget);
+        #[cfg(feature = "native-test-env")]
+        {
+            let off = std::mem::offset_of!(NativeCtx, fast_calls) as i32;
+            let n = self.b.ins().load(I64, flags, ctx, off);
+            let n = self.b.ins().iadd_imm_s(n, 1);
+            self.b.ins().store(flags, n, ctx, off);
+        }
+        self.b.ins().jump(join, &[func.into()]);
+        // Everything else: the helper.
+        self.b.switch_to_block(slow);
+        self.store_budget();
+        let dp = self.iconst(I64, desc_ptr);
+        let fp = self.helper(
+            self.sigs.push,
+            helpers::rt_push as *const () as usize,
+            &[ctx, dp],
+        );
+        self.b.ins().jump(join, &[fp.into()]);
+        self.b.switch_to_block(join);
+        self.b.block_params(join)[0]
     }
 
     fn call(&mut self, pc: usize, pre: &State, d: Reg, base: Reg, f: u32) {
@@ -2206,6 +2379,8 @@ impl<'a, 'b> Lower<'a, 'b> {
             sig: fast.as_ref().map_or(0, |f| f.0),
         });
         let desc_ptr = std::ptr::from_ref::<CallDesc>(&*desc) as usize as i64;
+        let cache_ptr = std::ptr::from_ref(&desc.cache) as usize as i64;
+        let desc_base = i64::from(base);
         self.calls.push(desc);
         let join = self.b.create_block();
         // The callee left its frame for the interpreter, or threw: this frame goes on after the
@@ -2231,10 +2406,12 @@ impl<'a, 'b> Lower<'a, 'b> {
                 .b
                 .ins()
                 .load(I64, MemFlagsData::trusted(), ctx, self.off_stack_lo);
-            let span = self
-                .b
-                .ins()
-                .load(I64, MemFlagsData::trusted(), ctx, self.off_stack_lo + 8);
+            let span = self.b.ins().load(
+                I64,
+                MemFlagsData::trusted(),
+                ctx,
+                std::mem::offset_of!(NativeCtx, stack_span) as i32,
+            );
             let off = self.b.ins().isub(sp, lo);
             let near = self.b.ins().icmp(IntCC::UnsignedGreaterThan, off, span);
             let room = self.b.create_block();
@@ -2245,14 +2422,8 @@ impl<'a, 'b> Lower<'a, 'b> {
             let zero = self.iconst(I64, 0);
             self.b.ins().brif(near, fp_slot, &[zero.into()], room, &[]);
             self.b.switch_to_block(room);
-            self.store_budget();
-            let dp = self.iconst(I64, desc_ptr);
-            let fpv = self.helper(
-                self.sigs.push,
-                helpers::rt_push as *const () as usize,
-                &[ctx, dp],
-            );
-            self.b.ins().jump(fp_slot, &[fpv.into()]);
+            let fp = self.push_record(desc_ptr, cache_ptr, desc_base);
+            self.b.ins().jump(fp_slot, &[fp.into()]);
             self.b.switch_to_block(fp_slot);
             let fp = self.b.block_params(fp_slot)[0];
             let go = self.b.create_block();
@@ -2383,3 +2554,6 @@ impl<'a, 'b> Lower<'a, 'b> {
 }
 
 const _: () = assert!(MAX_REGS <= 1024);
+
+/// The size of a native frame record.
+const REC_SIZE: i32 = std::mem::size_of::<NativeRec>() as i32;
