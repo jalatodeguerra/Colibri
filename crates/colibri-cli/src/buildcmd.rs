@@ -339,6 +339,9 @@ impl colibri::SourceFs for Substituted<'_> {
     fn canonical(&self, path: &Path) -> PathBuf {
         self.inner.canonical(path)
     }
+    fn inside(&self, path: &Path, root: &Path) -> bool {
+        self.inner.inside(path, root)
+    }
     fn display_name(&self, path: &Path) -> String {
         self.inner.display_name(path)
     }

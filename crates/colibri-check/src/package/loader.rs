@@ -14,7 +14,7 @@ use super::lock::{self, LOCK_FILE, Lock};
 use super::manifest::{
     self, Features, GitSource, Manifest, RustSource, Source, feature_name_problem,
 };
-use super::sync::{in_dir, inside, package_dir};
+use super::sync::{in_dir, package_dir};
 use super::toml;
 use super::{
     BUILT_IN_NAMESPACES, Dropped, DroppedKind, ImportTarget, LIB_FILE, Loaded, MAIN_FILE,
@@ -690,7 +690,7 @@ impl<'a> Loader<'a> {
                             continue;
                         }
                         if let Some(root) = &git_root
-                            && !inside(&dep_dir, root)
+                            && !self.fs.inside(&dep_dir, root)
                         {
                             self.diags.push(leaves_repository_diagnostic(
                                 self.fs, &dep.name, &dep_dir, *path_span,
@@ -703,7 +703,8 @@ impl<'a> Loader<'a> {
                         Ok(checkout) => {
                             let package = package_dir(&checkout, source.dir.as_deref());
                             if let Some(dir) = &source.dir
-                                && (!self.fs.is_dir(&package) || !inside(&package, &checkout))
+                                && (!self.fs.is_dir(&package)
+                                    || !self.fs.inside(&package, &checkout))
                             {
                                 self.diags.push(
                                     Diagnostic::error(
@@ -816,7 +817,7 @@ impl<'a> Loader<'a> {
             if let (Some(root), RustSource::Path { path }) = (git_root, &r.source) {
                 let crate_dir = normalize(&dir.join(path));
                 if leaves_repository(root, dir, path)
-                    || (self.fs.is_dir(&crate_dir) && !inside(&crate_dir, root))
+                    || (self.fs.is_dir(&crate_dir) && !self.fs.inside(&crate_dir, root))
                 {
                     self.diags.push(
                         Diagnostic::error(
@@ -2072,6 +2073,10 @@ mod tests {
         fn is_symlink(&self, path: &Path) -> bool {
             self.guard(path);
             self.0.is_symlink(path)
+        }
+        fn inside(&self, path: &Path, root: &Path) -> bool {
+            self.guard(path);
+            self.0.inside(path, root)
         }
         fn canonical(&self, path: &Path) -> PathBuf {
             self.guard(path);
