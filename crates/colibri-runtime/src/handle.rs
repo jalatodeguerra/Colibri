@@ -216,8 +216,16 @@ fn remove<T: HostType>(interp: &mut dyn HostCx, h: Handle<T>) -> Result<Option<T
     }
 }
 
-fn is_alive<T>(interp: &dyn HostCx, h: Handle<T>) -> bool {
-    h.vm == interp.core().vm_id() && interp.core().host_alive(h.index, h.generation)
+fn is_alive<T: HostType>(interp: &dyn HostCx, h: Handle<T>) -> bool {
+    if h.vm != interp.core().vm_id() {
+        return false;
+    }
+    matches!(
+        interp
+            .core()
+            .host_borrow(None, h.index, h.generation, AnyTypeId::of::<T>(), false),
+        Ok(_) | Err(HostBorrowError::InUse { .. })
+    )
 }
 
 impl crate::Vm {
@@ -342,9 +350,18 @@ impl<T: HostType> FromColibri for Handle<T> {
         reg.define_host_type::<T>()
     }
     fn from_colibri(value: &Value, cx: &mut Cx<'_>) -> Result<Self, Error> {
-        match &value.0 {
-            Inner::Host(r) => Ok(Handle::new(r.index, r.generation, cx.eng.core().vm_id())),
-            other => Err(wrong(&TypeDesc::Host(T::NAME.to_string()), other)),
+        let Inner::Host(r) = &value.0 else {
+            return Err(wrong(&TypeDesc::Host(T::NAME.to_string()), &value.0));
+        };
+        match cx
+            .eng
+            .core()
+            .host_borrow(None, r.index, r.generation, AnyTypeId::of::<T>(), false)
+        {
+            Ok(_) | Err(HostBorrowError::InUse { .. } | HostBorrowError::Dead { .. }) => {
+                Ok(Handle::new(r.index, r.generation, cx.eng.core().vm_id()))
+            }
+            Err(e) => Err(borrow_error(e)),
         }
     }
 }
@@ -425,4 +442,59 @@ impl<T: HostType> RefParam for T {
 
 impl<T: HostType> MutParam for T {
     type Owned = RefMut<T>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Caller, TypeBuilder, Vm};
+
+    struct Alpha;
+    impl HostType for Alpha {
+        const NAME: &'static str = "Alpha";
+        fn describe(_: &mut TypeBuilder<'_, Self>) {}
+    }
+
+    struct Beta;
+    impl HostType for Beta {
+        const NAME: &'static str = "Beta";
+        fn describe(_: &mut TypeBuilder<'_, Self>) {}
+    }
+
+    #[test]
+    fn handle_from_colibri_and_is_alive_reject_wrong_host_class() {
+        let mut vm = Vm::new();
+        vm.register_type::<Alpha>().unwrap();
+        vm.register_type::<Beta>().unwrap();
+        vm.load_source("test.colibri", "fn main() {}\n").unwrap();
+        let alpha = vm.insert(Alpha);
+        let wrong_handle: Handle<Beta> = Handle::new(alpha.index(), alpha.generation(), alpha.vm);
+
+        assert!(vm.is_alive(alpha));
+        assert!(!vm.is_alive(wrong_handle));
+
+        let mut cx = vm.ctx();
+        let val = alpha.into_colibri(&mut cx);
+        assert!(Handle::<Alpha>::from_colibri(&val, &mut cx).is_ok());
+        let err = Handle::<Beta>::from_colibri(&val, &mut cx).unwrap_err();
+        assert!(
+            matches!(err, Error::HostObject(ref m) if m.contains("not the Rust type")),
+            "unexpected error: {err:?}"
+        );
+        cx.release(val);
+
+        let guard = vm.get_mut(alpha).unwrap();
+        assert!(vm.is_alive(alpha));
+        assert!(!vm.is_alive(wrong_handle));
+        let mut cx = vm.ctx();
+        let val = alpha.into_colibri(&mut cx);
+        assert!(Handle::<Alpha>::from_colibri(&val, &mut cx).is_ok());
+        assert!(Handle::<Beta>::from_colibri(&val, &mut cx).is_err());
+        cx.release(val);
+        drop(guard);
+
+        vm.remove(alpha).unwrap();
+        assert!(!vm.is_alive(alpha));
+        assert!(!vm.is_alive(wrong_handle));
+    }
 }

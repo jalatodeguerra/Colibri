@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use colibri_runtime as colibri;
@@ -96,11 +96,18 @@ fn internal_ms(name: &str) -> Option<Duration> {
 /// Where an end of the session stands.
 #[derive(Default)]
 struct EndState {
-    /// The VM thread has taken up an end (it answers, and ends the program): no watchdog is
-    /// armed from now on, so a long `defer` is never cut.
+    /// The VM thread has taken up the current end (it answers, and ends the program): no watchdog
+    /// is armed from now on, so a long `defer` is never cut — unless a `disconnect` arrives after
+    /// `terminate` and has not been taken up yet.
     acked: bool,
+    /// Counts armed watchdogs so a stale watchdog (e.g. from an already-acked `terminate`) cannot
+    /// fire after a subsequent `disconnect` re-arms the grace period.
+    generation: u64,
     /// The watchdog is ending the process: the VM thread must not answer.
     exiting: bool,
+    /// `serve()` has exited cleanly: pending watchdog threads must wake and return without calling
+    /// `std::process::exit(0)`.
+    done: bool,
 }
 
 /// Shared by the reader thread and the VM thread: how a session ends when the program does not
@@ -109,6 +116,7 @@ struct EndState {
 struct Ending {
     pause: Mutex<Option<colibri::debug::PauseHandle>>,
     state: Mutex<EndState>,
+    done_cv: Condvar,
     /// Without a debugger nothing answers while the program runs: no grace is given then.
     no_debug: AtomicBool,
     /// The program is running (not between the steps of a session).
@@ -116,7 +124,33 @@ struct Ending {
     out: Arc<Mutex<Out>>,
 }
 
+/// Ensures [`Ending::finish`] runs whenever `serve()` returns (or unwinds).
+struct FinishOnDrop(Arc<Ending>);
+
+impl Drop for FinishOnDrop {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
 impl Ending {
+    /// Marks the session as finished cleanly and wakes any sleeping watchdog threads.
+    fn finish(&self) {
+        let mut state = self.state.lock().expect("the end state");
+        state.done = true;
+        self.done_cv.notify_all();
+    }
+
+    /// Sleeps up to `duration` unless `done` is set, returning `true` if the session finished.
+    fn wait_or_done(&self, duration: Duration) -> bool {
+        let state = self.state.lock().expect("the end state");
+        let (state, _) = self
+            .done_cv
+            .wait_timeout_while(state, duration, |s| !s.done)
+            .expect("the end state");
+        state.done
+    }
+
     /// The VM thread takes up the end of the session. False if the watchdog has it: the
     /// process is about to end and the caller must not write anything.
     fn ack(&self) -> bool {
@@ -137,33 +171,63 @@ impl Ending {
         }
     }
 
+    /// Arms a new watchdog generation if appropriate, returning `None` if no watchdog should run.
+    fn arm(&self, reply: Option<&(i64, String)>) -> Option<u64> {
+        let mut state = self.state.lock().expect("the end state");
+        if state.done || state.exiting {
+            return None;
+        }
+        let is_disconnect = matches!(reply, Some((_, cmd)) if cmd == "disconnect");
+        if is_disconnect {
+            // `ack()` from an earlier `terminate` must not disable the grace watchdog for a
+            // subsequent `disconnect` if a `defer` block hangs.
+            state.acked = false;
+        } else if state.acked || (reply.is_none() && state.generation > 0) {
+            return None;
+        }
+        state.generation += 1;
+        Some(state.generation)
+    }
+
     /// `reply`: the request to answer if the watchdog has to end the session.
     fn begin(self: &Arc<Self>, reply: Option<(i64, String)>) {
-        if self.state.lock().expect("the end state").acked {
+        let Some(generation) = self.arm(reply.as_ref()) else {
             return;
-        }
+        };
         if let Some(handle) = self.pause.lock().expect("the pause handle").as_ref() {
             handle.pause();
         }
         let me = Arc::clone(self);
         std::thread::spawn(move || {
             let blind = me.no_debug.load(Ordering::Acquire) && me.running.load(Ordering::Acquire);
-            if !blind {
-                std::thread::sleep(grace());
+            if !blind && me.wait_or_done(grace()) {
+                return;
             }
-            me.end_session(reply, || std::process::exit(0));
+            me.end_session_at(Some(generation), reply, || std::process::exit(0));
         });
     }
 
     /// The input ended: besides [`Ending::begin`]'s watchdog, which only a program the VM thread
     /// has not taken up fears, a second one ends the process after [`long_grace`] whatever
     /// happens, so a `defer` that never returns cannot leave the adapter orphaned. When the
-    /// session ends by itself the process exits first and this thread goes with it.
+    /// session ends by itself, [`Ending::finish`] wakes this thread and it returns without exiting.
     fn begin_for_end_of_input(self: &Arc<Self>) {
+        if self.state.lock().expect("the end state").done {
+            return;
+        }
         self.begin(None);
         let me = Arc::clone(self);
         std::thread::spawn(move || {
-            std::thread::sleep(long_grace());
+            if me.wait_or_done(long_grace()) {
+                return;
+            }
+            {
+                let mut state = me.state.lock().expect("the end state");
+                if state.done || state.exiting {
+                    return;
+                }
+                state.exiting = true;
+            }
             me.out.lock().expect("the output").closed = true;
             std::process::exit(0);
         });
@@ -173,10 +237,24 @@ impl Ending {
     /// `terminated` for a `terminate`, closes the output, and calls `exit` while still holding
     /// the output (a frame the VM thread was writing is finished first, and none starts after).
     /// Returns false, doing nothing, when the VM thread has the end.
+    #[cfg(test)]
     fn end_session(&self, reply: Option<(i64, String)>, exit: impl FnOnce()) -> bool {
+        self.end_session_at(None, reply, exit)
+    }
+
+    fn end_session_at(
+        &self,
+        expected_gen: Option<u64>,
+        reply: Option<(i64, String)>,
+        exit: impl FnOnce(),
+    ) -> bool {
         {
             let mut state = self.state.lock().expect("the end state");
-            if state.acked || state.exiting {
+            if state.done
+                || state.acked
+                || state.exiting
+                || expected_gen.is_some_and(|g| g != state.generation)
+            {
                 return false;
             }
             state.exiting = true;
@@ -441,10 +519,12 @@ pub fn serve(
     let ending = Arc::new(Ending {
         pause: Mutex::new(None),
         state: Mutex::new(EndState::default()),
+        done_cv: Condvar::new(),
         no_debug: AtomicBool::new(false),
         running: AtomicBool::new(false),
         out: Arc::clone(&out),
     });
+    let _finish_ending = FinishOnDrop(Arc::clone(&ending));
     let reader_ending = Arc::clone(&ending);
     std::thread::spawn(move || read_loop(input, tx, reader_ending));
     let state = Rc::new(RefCell::new(State {
@@ -959,7 +1039,7 @@ impl State {
         let line = if self.lines_start_at_1 {
             line
         } else {
-            line + 1
+            line.saturating_add(1)
         };
         u32::try_from(line.max(0)).unwrap_or(0)
     }
@@ -1469,6 +1549,9 @@ impl Debugger for Adapter {
                         },
                     );
                     st.answer(&request, handled);
+                    if st.disconnected {
+                        return;
+                    }
                 }
                 Ok(Incoming::Malformed(why)) => st.report_malformed(&why),
                 Ok(Incoming::Broken(why)) => st.report_broken(&why),
@@ -1556,6 +1639,7 @@ mod ending_tests {
         let ending = Arc::new(Ending {
             pause: Mutex::new(None),
             state: Mutex::new(EndState::default()),
+            done_cv: Condvar::new(),
             no_debug: AtomicBool::new(false),
             running: AtomicBool::new(false),
             out,
@@ -1613,5 +1697,92 @@ mod ending_tests {
         assert_eq!(written.len(), 2);
         assert_eq!(written[0]["type"], "response");
         assert_eq!(written[1]["event"], "terminated");
+    }
+
+    #[test]
+    fn terminate_ack_does_not_disable_subsequent_disconnect_watchdog() {
+        let (ending, sink) = ending();
+        let g1 = ending
+            .arm(Some(&(1, "terminate".into())))
+            .expect("terminate arms");
+        assert!(ending.ack());
+        assert!(!ending.end_session_at(Some(g1), Some((1, "terminate".into())), || panic!("exit")));
+        let g2 = ending
+            .arm(Some(&(2, "disconnect".into())))
+            .expect("disconnect must arm after terminate ack");
+        assert!(
+            !ending.end_session_at(Some(g1), Some((1, "terminate".into())), || panic!("stale")),
+            "stale terminate watchdog must not fire"
+        );
+        let mut exited = false;
+        assert!(ending.end_session_at(Some(g2), Some((2, "disconnect".into())), || exited = true));
+        assert!(exited);
+        let written = messages(&sink);
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0]["request_seq"], 2);
+        assert_eq!(written[0]["command"], "disconnect");
+    }
+
+    #[test]
+    fn clean_ending_wakes_watchdogs_without_exiting() {
+        let (ending, _sink) = ending();
+        let e2 = Arc::clone(&ending);
+        let handle = std::thread::spawn(move || e2.wait_or_done(Duration::from_secs(30)));
+        std::thread::sleep(Duration::from_millis(10));
+        ending.finish();
+        assert!(handle.join().unwrap());
+        assert!(!ending.end_session(Some((3, "disconnect".into())), || panic!("must not exit")));
+
+        // `serve()` cleanly exits and drops `FinishOnDrop` even when EOF triggers end-of-input.
+        let mut input = Vec::new();
+        write_message(
+            &mut input,
+            &json!({"seq": 1, "type": "request", "command": "initialize", "arguments": {}}),
+        )
+        .unwrap();
+        write_message(
+            &mut input,
+            &json!({"seq": 2, "type": "request", "command": "disconnect", "arguments": {}}),
+        )
+        .unwrap();
+        let sink = Sink::default();
+        let code = serve(io::Cursor::new(input), sink.clone(), |_| {
+            unreachable!("no launch")
+        });
+        assert_eq!(code, 0);
+        let written = messages(&sink);
+        assert_eq!(written.len(), 2);
+        assert_eq!(written[1]["command"], "disconnect");
+    }
+
+    #[test]
+    fn lines_from_client_saturates_at_i64_max() {
+        let (ending, sink) = ending();
+        let (_tx, rx) = mpsc::channel();
+        let st = State {
+            out: Arc::clone(&ending.out),
+            ending,
+            stop_serial: 0,
+            no_debug: false,
+            rx,
+            initialized: false,
+            launched: false,
+            lines_start_at_1: false,
+            columns_start_at_1: false,
+            files: Vec::new(),
+            stop_on_entry: false,
+            watch: false,
+            entry_pending: false,
+            end_requested: false,
+            disconnected: false,
+            break_on_panic: false,
+            frames: Vec::new(),
+            launcher: None,
+            attempted: false,
+            program: PathBuf::new(),
+        };
+        assert_eq!(st.lines_from_client(i64::MAX), 0);
+        assert_eq!(st.lines_from_client(41), 42);
+        drop(sink);
     }
 }

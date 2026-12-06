@@ -59,6 +59,10 @@ error_kind!(
 /// would otherwise never end).
 const MAX_DEPTH: usize = 128;
 
+/// Maximum logical nodes visited when encoding, comparing, hashing or converting a value, so a
+/// shallow shared DAG (`2^N` logical nodes) cannot hang or OOM.
+pub(crate) const MAX_NODES: usize = 1_000_000;
+
 // ---- the text ----
 
 #[derive(Debug, Clone, PartialEq)]
@@ -336,6 +340,8 @@ struct Encoder<'a, 'b> {
     /// Spaces per level, or `None` for the compact form.
     indent: Option<usize>,
     out: String,
+    nodes: usize,
+    next_reserve: usize,
 }
 
 fn escape(out: &mut String, s: &str) {
@@ -424,12 +430,27 @@ impl Encoder<'_, '_> {
         }
     }
 
+    fn visit(&mut self) -> Result<(), String> {
+        self.nodes += 1;
+        if self.nodes > MAX_NODES {
+            return Err("json: the value has too many elements to encode".into());
+        }
+        if self.out.len() >= self.next_reserve {
+            if let Some(cx) = self.cx.as_deref_mut() {
+                cx.reserve_memory(self.out.len());
+            }
+            self.next_reserve = self.out.len().saturating_add(64 * 1024);
+        }
+        Ok(())
+    }
+
     fn value(&mut self, v: &Value, level: usize) -> Result<(), String> {
         if level > MAX_DEPTH {
             return Err(
                 "json: the value is nested too deeply (does a list or map hold itself?)".into(),
             );
         }
+        self.visit()?;
         match v.kind() {
             ValueKind::Unit => self.out.push_str("null"),
             ValueKind::Bool(b) => self.out.push_str(if b { "true" } else { "false" }),
@@ -578,6 +599,7 @@ impl Encoder<'_, '_> {
         if level > MAX_DEPTH {
             return Err("json: the value is nested too deeply".into());
         }
+        self.visit()?;
         match v {
             Jv::Null => self.out.push_str("null"),
             Jv::Bool(b) => self.out.push_str(if *b { "true" } else { "false" }),
@@ -622,21 +644,33 @@ fn encode(cx: &mut Ctx, value: &Value, indent: Option<usize>) -> Result<String, 
         cx: Some(cx),
         indent,
         out: String::new(),
+        nodes: 0,
+        next_reserve: 64 * 1024,
     };
     e.value(value, 0).map_err(|m| Kind::Unsupported.error(m))?;
-    Ok(e.out)
+    let out = e.out;
+    if let Some(cx) = e.cx {
+        cx.reserve_memory(out.len());
+    }
+    Ok(out)
 }
 
 /// A `json.Value` as compact JSON text, for the formats that convert to it.
-pub(crate) fn encode_jv(value: &Jv) -> Result<String, String> {
+pub(crate) fn encode_jv(value: &Jv, cx: Option<&mut Ctx>) -> Result<String, String> {
     let mut e = Encoder {
         defs: Rc::from(Vec::new()),
-        cx: None,
+        cx,
         indent: None,
         out: String::new(),
+        nodes: 0,
+        next_reserve: 64 * 1024,
     };
     e.jv(value, 0)?;
-    Ok(e.out)
+    let out = e.out;
+    if let Some(cx) = e.cx {
+        cx.reserve_memory(out.len());
+    }
+    Ok(out)
 }
 
 // ---- decoding ----
@@ -734,11 +768,15 @@ impl Decoder<'_, '_> {
                     .ok()
                     .filter(|v: &f64| v.is_finite())
                     .ok_or_else(|| format!("json: at `{at}`: the number {text} is out of range"))?;
-                Ok(if *ty == Ty::F32 {
-                    Value::f32(value as f32)
+                if *ty == Ty::F32 {
+                    let narrowed = value as f32;
+                    if !narrowed.is_finite() {
+                        return Err(format!("json: at `{at}`: the number {text} is out of range"));
+                    }
+                    Ok(Value::f32(narrowed))
                 } else {
-                    Value::float(value)
-                })
+                    Ok(Value::float(value))
+                }
             }
             Ty::Bool => match json {
                 Json::Bool(b) => Ok(Value::bool(*b)),

@@ -188,6 +188,36 @@ fn text_of(line: Vec<u8>, path: &str) -> Result<String, TypedError> {
     })
 }
 
+enum LineRead {
+    Eof,
+    Line(String),
+    OverBudget(usize),
+}
+
+fn can_reserve(cx: &mut Ctx, bytes: usize) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cx.reserve_memory(bytes);
+    }))
+    .is_ok()
+}
+
+fn reserve_headroom(cx: &mut Ctx, max_cap: usize) -> Option<usize> {
+    if can_reserve(cx, max_cap) {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = max_cap;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if can_reserve(cx, mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Some(lo)
+}
+
 impl Inner {
     fn reader(&mut self, path: &str) -> Result<&mut BufReader<std::fs::File>, TypedError> {
         match &mut self.state {
@@ -217,17 +247,47 @@ impl Inner {
         Some(text_of(line, path).map(Some))
     }
 
-    fn read_line(&mut self, path: &str) -> Result<Option<String>, TypedError> {
+    fn read_line(&mut self, path: &str, max_bytes: Option<usize>) -> Result<LineRead, TypedError> {
         let r = self.reader(path)?;
         let mut line = Vec::new();
-        let n = r
-            .read_until(b'\n', &mut line)
-            .map_err(|e| fail("read", path, &e))?;
-        if n == 0 {
-            return Ok(None);
+        loop {
+            let buf = match r.fill_buf() {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(fail("read", path, &e)),
+            };
+            if buf.is_empty() {
+                if line.is_empty() {
+                    return Ok(LineRead::Eof);
+                }
+                strip_eol(&mut line);
+                return text_of(line, path).map(LineRead::Line);
+            }
+            if let Some(at) = buf.iter().position(|&b| b == b'\n') {
+                let take = at + 1;
+                if let Some(limit) = max_bytes
+                    && line.len().saturating_add(take) > limit
+                {
+                    let room = limit.saturating_sub(line.len());
+                    r.consume(room);
+                    return Ok(LineRead::OverBudget(limit));
+                }
+                line.extend_from_slice(&buf[..take]);
+                r.consume(take);
+                strip_eol(&mut line);
+                return text_of(line, path).map(LineRead::Line);
+            }
+            let take = buf.len();
+            if let Some(limit) = max_bytes
+                && line.len().saturating_add(take) >= limit
+            {
+                let room = limit.saturating_sub(line.len());
+                r.consume(room);
+                return Ok(LineRead::OverBudget(limit));
+            }
+            line.extend_from_slice(buf);
+            r.consume(take);
         }
-        strip_eol(&mut line);
-        text_of(line, path).map(Some)
     }
 
     fn read(&mut self, path: &str, n: u64) -> Result<Bytes, TypedError> {
@@ -367,9 +427,23 @@ impl HostType for File {
         // that is not valid UTF-8 is an error (the file is not text: use `read`).
         d.method("read_line", [], |cx: &mut Ctx, this: &File| {
             if let Some(done) = inline(&this.shared, |g| g.buffered_line(&this.path)) {
+                if let Ok(Some(ref line)) = done {
+                    cx.reserve_memory(line.len().saturating_mul(2));
+                }
                 return done;
             }
-            on_handle(cx, this, |g, path| g.read_line(path))
+            let max_bytes = reserve_headroom(cx, usize::MAX / 2).map(|h| (h / 2).saturating_add(1));
+            match on_handle(cx, this, move |g, path| g.read_line(path, max_bytes))? {
+                LineRead::Eof => Ok(None),
+                LineRead::Line(line) => {
+                    cx.reserve_memory(line.len().saturating_mul(2));
+                    Ok(Some(line))
+                }
+                LineRead::OverBudget(limit) => {
+                    cx.reserve_memory(limit.saturating_mul(2));
+                    Err(Kind::Other.error("cannot read line: memory limit exceeded"))
+                }
+            }
         });
         // Up to `n` bytes: fewer only at the end of the file, and none at the end.
         d.method("read", ["n"], |cx: &mut Ctx, this: &File, n: i64| {

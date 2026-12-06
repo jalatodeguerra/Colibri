@@ -242,3 +242,55 @@ fn find_fn_is_for_optional_hooks() {
         Err(colibri::Error::NotLoaded)
     ));
 }
+
+#[test]
+fn a_callback_panic_in_from_colibri_still_releases_return_value() {
+    struct PanicReturn;
+    impl colibri::FromColibri for PanicReturn {
+        fn ty(reg: &mut colibri::TypeRegistry) -> colibri::TypeDesc {
+            <colibri::Value as colibri::FromColibri>::ty(reg)
+        }
+        fn from_colibri(_: &colibri::Value, _: &mut colibri::Cx<'_>) -> Result<Self, colibri::Error> {
+            panic!("boom during conversion")
+        }
+    }
+
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
+    vm.insert_state(None::<colibri::Callback<(), PanicReturn>>);
+    vm.register_fn(
+        "save",
+        |cx: &mut colibri::Ctx, cb: colibri::Callback<(), PanicReturn>| {
+            *cx.state_mut::<Option<colibri::Callback<(), PanicReturn>>>()
+                .unwrap() = Some(cb);
+        },
+    )
+    .unwrap();
+    vm.load_source(
+        "game.colibri",
+        r#"
+class Res { label: str }
+
+impl Drop for Res {
+    fn drop(self) { print("drop {self.label}") }
+}
+
+fn setup() {
+    save(fn() => Res { label: "ret" })
+}
+"#,
+    )
+    .unwrap();
+    vm.get_fn::<(), ()>("setup")
+        .unwrap()
+        .call(&mut vm, ())
+        .unwrap();
+    let cb = vm
+        .state_mut::<Option<colibri::Callback<(), PanicReturn>>>()
+        .unwrap()
+        .take()
+        .unwrap();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb.call(&mut vm, ())));
+    assert!(res.is_err());
+    assert_eq!(out.contents(), "drop ret\n");
+}

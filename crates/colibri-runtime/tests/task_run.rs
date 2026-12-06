@@ -798,3 +798,71 @@ fn main() {
         }
     }
 }
+
+#[test]
+fn vm_shutdown_cancels_tasks_and_allows_a_second_program_to_run_tasks() {
+    within_a_minute(|| {
+        for track_leaks in [false, true] {
+            let (started_tx, started_rx) = mpsc::channel::<()>();
+            let started_tx = Arc::new(Mutex::new(started_tx));
+            let mut vm = colibri::Vm::builder()
+                .worker_threads(1)
+                .track_leaks(track_leaks)
+                .worker_setup({
+                    let started_tx = Arc::clone(&started_tx);
+                    move |vm| {
+                        let started_tx = Arc::clone(&started_tx);
+                        vm.register_fn("started", move || {
+                            let _ = started_tx.lock().unwrap().send(());
+                        })
+                        .unwrap();
+                    }
+                })
+                .build();
+            vm.register_fn("started", || {}).unwrap();
+            vm.load_source(
+                "first.colibri",
+                r#"
+fn spin_forever() {
+    started()
+    let mut n = 0
+    while true {
+        n += 1
+    }
+}
+
+fn main() {
+    let _detached = task.run(spin_forever)
+}
+"#,
+            )
+            .unwrap();
+            vm.run_main().unwrap();
+            started_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the worker task started");
+
+            // `shutdown()` cancels and drains the pool even when `track_leaks` is false,
+            // without permanently closing it.
+            vm.shutdown();
+            assert!(vm.program_image().is_none());
+
+            let out = Out::default();
+            vm.load_source(
+                "second.colibri",
+                r#"
+fn main() {
+    let v = task.run(fn() => 42).join().expect("second task")
+    if v != 42 {
+        panic("unexpected {v}")
+    }
+}
+"#,
+            )
+            .unwrap();
+            let _ = out;
+            vm.run_main().unwrap();
+            vm.run_event_loop().unwrap();
+        }
+    });
+}

@@ -208,50 +208,61 @@ pub fn measure(r: &mut impl Read) -> std::io::Result<(u64, u64)> {
     }
 }
 
-fn put_str(out: &mut Vec<u8>, s: &str) {
-    out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+fn put_str(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
+    let len = u32::try_from(s.len())
+        .map_err(|_| "the program's data is too large (a string is over 4 GiB)".to_string())?;
+    out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(s.as_bytes());
+    Ok(())
 }
 
 impl Pack {
     /// The head of the payload: everything but the assets' bytes.
     #[doc(hidden)]
-    pub fn encode_head(&self) -> Vec<u8> {
+    pub fn encode_head(&self) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
-        out.extend_from_slice(&(self.files.len() as u32).to_le_bytes());
-        put_str(&mut out, &self.name);
+        let files_len = u32::try_from(self.files.len())
+            .map_err(|_| "the program has too many source files".to_string())?;
+        out.extend_from_slice(&files_len.to_le_bytes());
+        put_str(&mut out, &self.name)?;
         match &self.start {
             Start::File(p) => {
                 out.push(0);
-                put_str(&mut out, p);
+                put_str(&mut out, p)?;
             }
             Start::Package(p) => {
                 out.push(1);
-                put_str(&mut out, p);
+                put_str(&mut out, p)?;
             }
         }
-        put_str(&mut out, &self.cfg.os);
-        put_str(&mut out, &self.cfg.arch);
+        put_str(&mut out, &self.cfg.os)?;
+        put_str(&mut out, &self.cfg.arch)?;
         out.push(u8::from(self.cfg.debug));
         out.push(u8::from(self.cfg.no_default_features));
-        out.extend_from_slice(&(self.cfg.features.len() as u32).to_le_bytes());
+        let features_len = u32::try_from(self.cfg.features.len())
+            .map_err(|_| "the program has too many features".to_string())?;
+        out.extend_from_slice(&features_len.to_le_bytes());
         for f in &self.cfg.features {
-            put_str(&mut out, f);
+            put_str(&mut out, f)?;
         }
         for file in &self.files {
             out.push(file.kind.code());
-            put_str(&mut out, &file.path);
-            put_str(&mut out, &file.name);
-            out.extend_from_slice(&(file.data.len() as u64).to_le_bytes());
+            put_str(&mut out, &file.path)?;
+            put_str(&mut out, &file.name)?;
+            let data_len = u64::try_from(file.data.len())
+                .map_err(|_| "a source file is too large".to_string())?;
+            out.extend_from_slice(&data_len.to_le_bytes());
             out.extend_from_slice(&file.data);
         }
-        out.extend_from_slice(&(self.assets.len() as u32).to_le_bytes());
+        let assets_len = u32::try_from(self.assets.len())
+            .map_err(|_| "the program has too many assets".to_string())?;
+        out.extend_from_slice(&assets_len.to_le_bytes());
         for asset in &self.assets {
-            put_str(&mut out, &asset.path);
+            put_str(&mut out, &asset.path)?;
             out.extend_from_slice(&asset.len.to_le_bytes());
             out.extend_from_slice(&asset.sum.to_le_bytes());
         }
-        out
+        Ok(out)
     }
 
     /// Writes the payload and the trailer that follows it, for a runner of `runner_len` bytes.
@@ -265,17 +276,23 @@ impl Pack {
         disk: &mut dyn FnMut(&PackAsset, &mut dyn Write) -> Result<(), String>,
     ) -> Result<(), String> {
         let io = |e: std::io::Error| e.to_string();
-        let head = self.encode_head();
-        let head_len = (head.len() as u64).to_le_bytes();
+        let head = self.encode_head()?;
+        let head_len_u64 =
+            u64::try_from(head.len()).map_err(|_| "the program's head is too large".to_string())?;
+        let head_len = head_len_u64.to_le_bytes();
         let mut sum = Fnv::new();
         sum.update(&head_len);
         sum.update(&head);
-        let mut payload_len = 16 + head.len() as u64;
+        let mut payload_len = 16u64
+            .checked_add(head_len_u64)
+            .ok_or_else(|| "the program's payload is too large".to_string())?;
         out.write_all(&head_len).map_err(io)?;
         out.write_all(&head).map_err(io)?;
         out.write_all(&sum.finish().to_le_bytes()).map_err(io)?;
         for asset in &self.assets {
-            payload_len += asset.len;
+            payload_len = payload_len
+                .checked_add(asset.len)
+                .ok_or_else(|| "the program's payload is too large".to_string())?;
             match &asset.data {
                 AssetData::Held(bytes) => out.write_all(bytes).map_err(io)?,
                 AssetData::Disk { .. } => disk(asset, out)?,
@@ -620,5 +637,31 @@ mod tests {
         })
         .unwrap();
         assert_eq!(Pack::from_bytes(&out).unwrap().assets.len(), 1);
+    }
+
+    #[test]
+    fn payload_length_overflow_is_rejected_without_panicking() {
+        let mut pack = sample();
+        pack.assets = vec![
+            PackAsset {
+                path: "a.bin".to_string(),
+                len: u64::MAX - 10,
+                sum: 0,
+                data: AssetData::Disk {
+                    root: PathBuf::from("."),
+                },
+            },
+            PackAsset {
+                path: "b.bin".to_string(),
+                len: 100,
+                sum: 0,
+                data: AssetData::Disk {
+                    root: PathBuf::from("."),
+                },
+            },
+        ];
+        let mut out = Vec::new();
+        let err = pack.write_with(&mut out, 0, &mut |_, _| Ok(())).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
     }
 }

@@ -25,15 +25,33 @@ impl Parse for Options {
         let mut options = Options::default();
         while !input.is_empty() {
             if input.peek(Token![crate]) {
-                input.parse::<Token![crate]>()?;
+                let kw = input.parse::<Token![crate]>()?;
+                if options.runtime.is_some() {
+                    return Err(Error::new(kw.span(), "duplicate `crate` option"));
+                }
                 input.parse::<Token![=]>()?;
                 options.runtime = Some(input.parse()?);
             } else {
                 let word: Ident = input.parse()?;
                 match word.to_string().as_str() {
-                    "value" => options.value = Some(word.span()),
-                    "no_methods" => options.no_methods = Some(word.span()),
-                    "nested" => options.nested = Some(word.span()),
+                    "value" => {
+                        if options.value.is_some() {
+                            return Err(Error::new(word.span(), "duplicate `value` option"));
+                        }
+                        options.value = Some(word.span());
+                    }
+                    "no_methods" => {
+                        if options.no_methods.is_some() {
+                            return Err(Error::new(word.span(), "duplicate `no_methods` option"));
+                        }
+                        options.no_methods = Some(word.span());
+                    }
+                    "nested" => {
+                        if options.nested.is_some() {
+                            return Err(Error::new(word.span(), "duplicate `nested` option"));
+                        }
+                        options.nested = Some(word.span());
+                    }
                     other => {
                         return Err(Error::new(
                             word.span(),
@@ -80,7 +98,7 @@ pub fn export(args: TokenStream, item: TokenStream) -> TokenStream {
             Item::Struct(s) => export_struct(&options, &paths, s),
             Item::Enum(e) => export_enum(&options, &paths, e),
             Item::Impl(i) => export_impl(&options, &paths, i),
-            Item::Fn(f) => export_fn(&options, &paths, f, &runtime),
+            Item::Fn(f) => export_fn(&options, f),
             other => Err(Error::new_spanned(
                 other,
                 "`#[colibri::export]` goes on a struct, an enum, an `impl` block or a function",
@@ -331,7 +349,7 @@ fn lower(paths: &Paths, ident: &Ident, ty: &Type) -> Result<Lowered> {
             arg: quote!(#ident),
         });
     };
-    let elem = &*r.elem;
+    let elem = strip(&r.elem);
     let span = ty.span();
     if r.mutability.is_some() {
         if matches!(elem, Type::Slice(_)) || matches!(elem, Type::Path(p) if p.path.is_ident("str"))
@@ -407,20 +425,55 @@ fn check_output(sig: &Signature) -> Result<()> {
     Ok(())
 }
 
-fn is_ctx(ty: &Type) -> bool {
+fn is_ctx(ty: &Type, runtime: Option<&syn::Path>) -> bool {
     let Type::Reference(r) = strip(ty) else {
         return false;
     };
     if r.mutability.is_none() {
         return false;
     }
-    match &*r.elem {
-        Type::Path(p) => p.path.segments.last().is_some_and(|s| s.ident == "Ctx"),
-        _ => false,
+    let Type::Path(p) = strip(&r.elem) else {
+        return false;
+    };
+    if p.qself.is_some() {
+        return false;
     }
+    let segs: Vec<&syn::PathSegment> = p.path.segments.iter().collect();
+    let Some(last) = segs.last() else {
+        return false;
+    };
+    if last.ident != "Ctx" {
+        return false;
+    }
+    if segs.len() == 1 {
+        return p.path.leading_colon.is_none();
+    }
+    let prev = &segs[segs.len() - 2].ident;
+    if prev == "colibri" || prev == "colibri_runtime" {
+        return true;
+    }
+    if let Some(rt) = runtime {
+        let rt_segs: Vec<&syn::PathSegment> = rt.segments.iter().collect();
+        let prefix = &segs[..segs.len() - 1];
+        let is_relative_prefix = prefix.len() > rt_segs.len()
+            && matches!(
+                prefix[0].ident.to_string().as_str(),
+                "crate" | "super" | "self"
+            );
+        if !rt_segs.is_empty()
+            && (prefix.len() == rt_segs.len() || is_relative_prefix)
+            && prefix[prefix.len() - rt_segs.len()..]
+                .iter()
+                .zip(rt_segs.iter())
+                .all(|(a, b)| a.ident == b.ident)
+        {
+            return true;
+        }
+    }
+    false
 }
 
-fn analyse(sig: &Signature, allow_receiver: bool) -> Result<Exported> {
+fn analyse(sig: &Signature, allow_receiver: bool, runtime: Option<&syn::Path>) -> Result<Exported> {
     let what = format!("`{}`", sig.ident);
     if let Some(span) = sig.asyncness.map(|t| t.span) {
         return Err(Error::new(
@@ -486,7 +539,10 @@ fn analyse(sig: &Signature, allow_receiver: bool) -> Result<Exported> {
                     ));
                 }
                 let first_after_receiver = i == usize::from(receiver.is_some());
-                if first_after_receiver && is_ctx(&typed.ty) && ctx.is_none() {
+                if first_after_receiver
+                    && is_ctx(&typed.ty, runtime)
+                    && ctx.is_none()
+                {
                     ctx = Some((pat.ident.clone(), (*typed.ty).clone()));
                 } else {
                     params.push((pat.ident.clone(), (*typed.ty).clone()));
@@ -537,7 +593,7 @@ fn export_impl(options: &Options, paths: &Paths, item: ItemImpl) -> Result<Token
         if !matches!(f.vis, Visibility::Public(_)) {
             continue;
         }
-        describe.push(describe_member(paths, f)?);
+        describe.push(describe_member(paths, f, options.runtime.as_ref())?);
     }
     Ok(quote! {
         #item
@@ -550,8 +606,17 @@ fn export_impl(options: &Options, paths: &Paths, item: ItemImpl) -> Result<Token
     })
 }
 
-fn describe_member(paths: &Paths, f: &ImplItemFn) -> Result<TokenStream> {
-    let e = analyse(&f.sig, true)?;
+fn describe_member(
+    paths: &Paths,
+    f: &ImplItemFn,
+    runtime: Option<&syn::Path>,
+) -> Result<TokenStream> {
+    let e = analyse(&f.sig, true, runtime)?;
+    let cfgs: Vec<&syn::Attribute> = f
+        .attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("cfg"))
+        .collect();
     let name = &e.name;
     let ident = &e.ident;
     let names = e.param_names();
@@ -567,6 +632,7 @@ fn describe_member(paths: &Paths, f: &ImplItemFn) -> Result<TokenStream> {
     let ctx_arg = e.ctx.as_ref().map(|(n, _)| quote!(#n,));
     Ok(match e.receiver {
         None => quote! {
+            #(#cfgs)*
             d.static_fn(#name, [#(#names),*], |#ctx_param #(#pats: #types),*| {
                 Self::#ident(#ctx_arg #(#args),*)
             });
@@ -578,25 +644,51 @@ fn describe_member(paths: &Paths, f: &ImplItemFn) -> Result<TokenStream> {
                 (format_ident!("method"), quote!(&Self))
             };
             quote! {
-                d.#method(#name, [#(#names),*], |#ctx_param this: #this_ty, #(#pats: #types),*| {
-                    Self::#ident(this, #ctx_arg #(#args),*)
+                #(#cfgs)*
+                d.#method(#name, [#(#names),*], |#ctx_param __colibri_this: #this_ty, #(#pats: #types),*| {
+                    Self::#ident(__colibri_this, #ctx_arg #(#args),*)
                 });
             }
         }
     })
 }
 
-fn export_fn(
-    options: &Options,
-    paths: &Paths,
-    item: ItemFn,
-    runtime: &TokenStream,
-) -> Result<TokenStream> {
+/// How `options.runtime` is spelled inside a generated child module, and whether that child
+/// module needs `use super::*;` for a bare relative path like `my_rt`.
+fn submodule_runtime(runtime: Option<&syn::Path>) -> (TokenStream, bool) {
+    let Some(path) = runtime else {
+        return (quote!(::colibri_runtime), false);
+    };
+    if path.leading_colon.is_some()
+        || path
+            .segments
+            .first()
+            .is_some_and(|s| s.ident == "crate")
+    {
+        return (quote!(#path), false);
+    }
+    if path
+        .segments
+        .first()
+        .is_some_and(|s| s.ident == "super")
+    {
+        return (quote!(super::#path), false);
+    }
+    if path.segments.first().is_some_and(|s| s.ident == "self") {
+        let mut rewritten = path.clone();
+        let first = rewritten.segments.first_mut().expect("checked first");
+        first.ident = Ident::new("super", first.ident.span());
+        return (quote!(#rewritten), false);
+    }
+    (quote!(#path), true)
+}
+
+fn export_fn(options: &Options, item: ItemFn) -> Result<TokenStream> {
     only_value_allowed(options, "a function")?;
     if let Some(span) = options.no_methods {
         return Err(Error::new(span, "`no_methods` is for a host class"));
     }
-    let e = analyse(&item.sig, false)?;
+    let e = analyse(&item.sig, false, options.runtime.as_ref())?;
     let name = &e.name;
     let ident = &e.ident;
     let vis = &item.vis;
@@ -606,28 +698,32 @@ fn export_fn(
         .params
         .iter()
         .any(|(_, t)| matches!(strip(t), Type::Reference(_)));
+    let (runtime, needs_super_import) = submodule_runtime(options.runtime.as_ref());
+    let submod_paths = Paths {
+        private: quote!(#runtime::__private),
+    };
     // A function with reference parameters is called through a closure that owns them.
-    let (imports, callee) = if has_refs {
+    let callee = if has_refs {
         let lowered = e
             .params
             .iter()
-            .map(|(n, t)| lower(paths, n, t))
+            .map(|(n, t)| lower(&submod_paths, n, t))
             .collect::<Result<Vec<_>>>()?;
         let pats: Vec<&TokenStream> = lowered.iter().map(|l| &l.pat).collect();
         let types: Vec<&TokenStream> = lowered.iter().map(|l| &l.ty).collect();
         let args: Vec<&TokenStream> = lowered.iter().map(|l| &l.arg).collect();
         let ctx_param = e.ctx.as_ref().map(|(n, t)| quote!(#n: #t,));
         let ctx_arg = e.ctx.as_ref().map(|(n, _)| quote!(#n,));
-        (
-            quote!(
-                #[allow(unused_imports)]
-                use super::*;
-            ),
-            quote!(|#ctx_param #(#pats: #types),*| super::#ident(#ctx_arg #(#args),*)),
-        )
+        quote!(|#ctx_param #(#pats: #types),*| super::#ident(#ctx_arg #(#args),*))
     } else {
-        (quote!(), quote!(super::#ident))
+        quote!(super::#ident)
     };
+    let imports = (has_refs || needs_super_import).then(|| {
+        quote!(
+            #[allow(unused_imports)]
+            use super::*;
+        )
+    });
     Ok(quote! {
         #item
         #[allow(non_camel_case_types, dead_code)]
@@ -674,11 +770,7 @@ pub fn module(args: TokenStream, item: TokenStream) -> TokenStream {
                 "`#[colibri::module]` goes on a function: `fn name(m: &mut colibri::Module<'_>) -> Result<(), colibri::Error>`",
             )
         })?;
-        let runtime = match &options.runtime {
-            Some(path) => quote!(#path),
-            None => quote!(::colibri_runtime),
-        };
-        module_fn(item, &runtime, nested)
+        module_fn(item, options.runtime.as_ref(), nested)
     });
     match result {
         Ok(tokens) => tokens,
@@ -700,7 +792,7 @@ fn last_segment(ty: &Type) -> Option<&syn::PathSegment> {
     }
 }
 
-fn module_fn(item: ItemFn, runtime: &TokenStream, nested: bool) -> Result<TokenStream> {
+fn module_fn(item: ItemFn, runtime: Option<&syn::Path>, nested: bool) -> Result<TokenStream> {
     let sig = &item.sig;
     let ident = &sig.ident;
     if let Some(t) = &sig.asyncness {
@@ -789,6 +881,13 @@ fn module_fn(item: ItemFn, runtime: &TokenStream, nested: bool) -> Result<TokenS
             };
         }
     });
+    let (submod_runtime, needs_super_import) = submodule_runtime(runtime);
+    let imports = needs_super_import.then(|| {
+        quote! {
+            #[allow(unused_imports)]
+            use super::*;
+        }
+    });
     Ok(quote! {
         #item
         #root_check
@@ -796,16 +895,17 @@ fn module_fn(item: ItemFn, runtime: &TokenStream, nested: bool) -> Result<TokenS
         /// registers the binding under the import name the manifest chose.
         #[doc(hidden)]
         pub mod __colibri_binding {
+            #imports
             /// The Rust name of the binding function. Informational: the import name is the
             /// manifest key.
             pub const NAME: &str = #name;
             /// Registers the binding's module under `name` in `vm`. A second registration
             /// under the same name is an error.
             pub fn register(
-                vm: &mut #runtime::Vm,
+                vm: &mut #submod_runtime::Vm,
                 name: &str,
-            ) -> ::core::result::Result<(), #runtime::Error> {
-                #runtime::__private::run_binding(vm, #name, name, super::#ident)
+            ) -> ::core::result::Result<(), #submod_runtime::Error> {
+                #submod_runtime::__private::run_binding(vm, #name, name, super::#ident)
             }
         }
     })
@@ -900,7 +1000,7 @@ mod tests {
         );
         assert!(out.contains("[\"n\"]"), "{out}");
         assert!(out.contains("cx : & mut colibri :: Ctx"), "{out}");
-        assert!(out.contains("Self :: spawn (this , cx , n)"), "{out}");
+        assert!(out.contains("Self :: spawn (__colibri_this , cx , n)"), "{out}");
     }
 
     #[test]
@@ -1085,7 +1185,7 @@ mod tests {
             out.contains("text : < str as :: colibri_runtime :: __private :: RefParam > :: Owned"),
             "{out}"
         );
-        assert!(out.contains("Self :: say (this , & text)"), "{out}");
+        assert!(out.contains("Self :: say (__colibri_this , & text)"), "{out}");
         assert!(out.contains("[\"text\"]"), "{out}");
         assert!(!out.contains("compile_error"), "{out}");
     }
@@ -1100,7 +1200,7 @@ mod tests {
             out.contains("< [f32] as :: colibri_runtime :: __private :: RefParam > :: Owned"),
             "{out}"
         );
-        assert!(out.contains("Self :: sum (this , & xs)"), "{out}");
+        assert!(out.contains("Self :: sum (__colibri_this , & xs)"), "{out}");
     }
 
     #[test]
@@ -1113,10 +1213,10 @@ mod tests {
             out.contains("body : < Body as :: colibri_runtime :: __private :: RefParam > :: Owned"),
             "{out}"
         );
-        assert!(out.contains("Self :: pos (this , & body)"), "{out}");
+        assert!(out.contains("Self :: pos (__colibri_this , & body)"), "{out}");
         assert!(out.contains("mut body : < Body as :: colibri_runtime :: __private :: MutParam > :: Owned , by : f32"), "{out}");
         assert!(
-            out.contains("Self :: push (this , & mut body , by)"),
+            out.contains("Self :: push (__colibri_this , & mut body , by)"),
             "{out}"
         );
     }
@@ -1153,7 +1253,7 @@ mod tests {
     fn a_context_is_still_not_a_parameter() {
         let out = run("", "impl W { pub fn f(&self, cx: &mut Ctx, s: &str) {} }");
         assert!(out.contains("[\"s\"]"), "{out}");
-        assert!(out.contains("Self :: f (this , cx , & s)"), "{out}");
+        assert!(out.contains("Self :: f (__colibri_this , cx , & s)"), "{out}");
     }
 
     #[test]
@@ -1196,5 +1296,217 @@ mod tests {
         let out = error_of("", "impl W { pub fn f(&self, s: &mut str) {} }");
         assert!(out.contains("`&mut str` or `&mut [T]`"), "{out}");
         assert!(error_of("", "fn f(s: &mut [i64]) {}").contains("`&mut str` or `&mut [T]`"));
+        assert!(
+            error_of("", "impl W { pub fn f(&self, s: &mut (str)) {} }")
+                .contains("`&mut str` or `&mut [T]`")
+        );
+        assert!(
+            error_of("", "fn f(s: &mut ([i64])) {}").contains("`&mut str` or `&mut [T]`")
+        );
+    }
+
+    #[test]
+    fn method_parameter_named_this_uses_hygienic_receiver() {
+        let out = run(
+            "",
+            "impl W { pub fn f(&self, this: i64) {} pub fn g(&mut self, cx: &mut Ctx, this: &str) {} }",
+        );
+        let file: syn::File = syn::parse_str(&out).expect("valid Rust");
+        let export_impl = file
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Impl(imp) if imp.trait_.is_some() => Some(imp),
+                _ => None,
+            })
+            .expect("ExportedMethods impl");
+        let describe_fn = match &export_impl.items[0] {
+            ImplItem::Fn(f) => f,
+            other => panic!("expected fn, got {}", quote!(#other)),
+        };
+        assert_eq!(describe_fn.block.stmts.len(), 2);
+        let rendered = quote!(#describe_fn).to_string();
+        assert!(
+            rendered.contains("| __colibri_this : & Self , this : i64 |"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Self :: f (__colibri_this , this)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("| cx : & mut Ctx , __colibri_this : & mut Self , this :"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Self :: g (__colibri_this , cx , & this)"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn cfg_attributes_on_impl_methods_propagate_to_registration() {
+        let out = run(
+            "",
+            "impl W { #[cfg(unix)] pub fn foo(&self) {} #[cfg(feature = \"extra\")] #[cfg(not(windows))] pub fn bar() {} }",
+        );
+        let file: syn::File = syn::parse_str(&out).expect("valid Rust");
+        let export_impl = file
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Impl(imp) if imp.trait_.is_some() => Some(imp),
+                _ => None,
+            })
+            .expect("ExportedMethods impl");
+        let describe_fn = match &export_impl.items[0] {
+            ImplItem::Fn(f) => f,
+            other => panic!("expected fn, got {}", quote!(#other)),
+        };
+        assert_eq!(describe_fn.block.stmts.len(), 2);
+
+        let syn::Stmt::Expr(syn::Expr::MethodCall(call_foo), Some(_)) = &describe_fn.block.stmts[0]
+        else {
+            let stmt = &describe_fn.block.stmts[0];
+            panic!("expected method call stmt: {}", quote!(#stmt));
+        };
+        assert_eq!(call_foo.method, "method");
+        assert_eq!(call_foo.attrs.len(), 1);
+        assert!(call_foo.attrs[0].path().is_ident("cfg"));
+        assert!(
+            quote!(#call_foo).to_string().contains("# [cfg (unix)]"),
+            "{}",
+            quote!(#call_foo)
+        );
+
+        let syn::Stmt::Expr(syn::Expr::MethodCall(call_bar), Some(_)) = &describe_fn.block.stmts[1]
+        else {
+            let stmt = &describe_fn.block.stmts[1];
+            panic!("expected static_fn call stmt: {}", quote!(#stmt));
+        };
+        assert_eq!(call_bar.method, "static_fn");
+        assert_eq!(call_bar.attrs.len(), 2);
+        assert!(call_bar.attrs.iter().all(|a| a.path().is_ident("cfg")));
+    }
+
+    #[test]
+    fn is_ctx_rejects_unrelated_paths_and_accepts_colibri_paths() {
+        // Unrelated multi-segment path is kept as a regular parameter, not treated as Ctx.
+        let unrelated = run("", "impl W { pub fn f(&self, cx: &mut my_app::Ctx) {} }");
+        assert!(unrelated.contains("[\"cx\"]"), "{unrelated}");
+        assert!(
+            unrelated.contains("MutParam > :: Owned"),
+            "{unrelated}"
+        );
+        let unrelated_paren = run("", "fn f(cx: &mut (my_app::Ctx)) {}");
+        assert!(unrelated_paren.contains("[\"cx\"]"), "{unrelated_paren}");
+
+        // Valid Ctx spellings (including parenthesised) are stripped from script params.
+        for (args, sig) in [
+            ("", "fn f(cx: &mut Ctx, a: i64) {}"),
+            ("", "fn f(cx: &mut colibri::Ctx, a: i64) {}"),
+            ("", "fn f(cx: &mut colibri_runtime::Ctx, a: i64) {}"),
+            ("", "fn f(cx: &mut ::colibri_runtime::Ctx, a: i64) {}"),
+            ("", "fn f(cx: &mut (colibri::Ctx), a: i64) {}"),
+            ("crate = my_rt", "fn f(cx: &mut my_rt::Ctx, a: i64) {}"),
+            (
+                "crate = my_engine::rt",
+                "fn f(cx: &mut my_engine::rt::Ctx, a: i64) {}",
+            ),
+        ] {
+            let out = run(args, sig);
+            assert!(out.contains("[\"a\"]"), "{sig}: {out}");
+            assert!(!out.contains("[\"cx\""), "{sig}: {out}");
+        }
+    }
+
+    #[test]
+    fn duplicate_macro_options_return_an_error() {
+        assert!(error_of("value, value", "struct S { pub x: i64 }").contains("duplicate `value`"));
+        assert!(error_of("no_methods, no_methods", "struct S;").contains("duplicate `no_methods`"));
+        assert!(
+            error_of("crate = a, crate = b", "struct S;").contains("duplicate `crate`")
+        );
+        assert!(
+            error_of("value, crate = a, value", "struct S { pub x: i64 }")
+                .contains("duplicate `value`")
+        );
+
+        let mod_dup_crate = module_run(
+            "crate = a, crate = b",
+            "fn p(m: &mut Module<'_>) -> Result<(), Error> { Ok(()) }",
+        );
+        assert!(mod_dup_crate.contains("compile_error"), "{mod_dup_crate}");
+        assert!(mod_dup_crate.contains("duplicate `crate`"), "{mod_dup_crate}");
+
+        let mod_dup_nested = module_run(
+            "nested, nested",
+            "fn p(m: &mut Module<'_>) -> Result<(), Error> { Ok(()) }",
+        );
+        assert!(mod_dup_nested.contains("compile_error"), "{mod_dup_nested}");
+        assert!(
+            mod_dup_nested.contains("duplicate `nested`"),
+            "{mod_dup_nested}"
+        );
+    }
+
+    #[test]
+    fn relative_crate_path_resolves_inside_generated_submodules() {
+        let out = run("crate = my_rt", "pub fn plain(a: i64) {}");
+        let file: syn::File = syn::parse_str(&out).expect("valid Rust");
+        let submod = file
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Mod(m) if m.ident == "plain" => Some(m),
+                _ => None,
+            })
+            .expect("generated module `plain`");
+        let items = &submod.content.as_ref().expect("inline mod").1;
+        assert!(
+            items.iter().any(|i| matches!(
+                i,
+                Item::Use(u) if quote!(#u).to_string().contains("use super :: *")
+            )),
+            "{out}"
+        );
+        let mod_tokens = quote!(#submod).to_string();
+        assert!(mod_tokens.contains("my_rt :: Vm"), "{mod_tokens}");
+        assert!(
+            mod_tokens.contains("my_rt :: __private :: register_exported"),
+            "{mod_tokens}"
+        );
+
+        // `self::` and `super::` prefixes are shifted for the child module.
+        let self_out = run("crate = self::my_rt", "pub fn plain(a: i64) {}");
+        assert!(self_out.contains("super :: my_rt :: Vm"), "{self_out}");
+        let super_out = run("crate = super::my_rt", "pub fn plain(a: i64) {}");
+        assert!(
+            super_out.contains("super :: super :: my_rt :: Vm"),
+            "{super_out}"
+        );
+
+        // `#[colibri::module(crate = my_rt)]` also brings `super::*` into `__colibri_binding`.
+        let mod_out = module_run(
+            "crate = my_rt",
+            "fn tools(m: &mut my_rt::Module<'_>) -> Result<(), my_rt::Error> { Ok(()) }",
+        );
+        let mod_file: syn::File = syn::parse_str(&mod_out).expect("valid Rust");
+        let binding_mod = mod_file
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Mod(m) if m.ident == "__colibri_binding" => Some(m),
+                _ => None,
+            })
+            .expect("generated module `__colibri_binding`");
+        let binding_items = &binding_mod.content.as_ref().expect("inline mod").1;
+        assert!(
+            binding_items.iter().any(|i| matches!(
+                i,
+                Item::Use(u) if quote!(#u).to_string().contains("use super :: *")
+            )),
+            "{mod_out}"
+        );
     }
 }

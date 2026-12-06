@@ -79,11 +79,25 @@ impl<A: Args, R: FromColibri> Callback<A, R> {
         if self.shared.module.is_some() {
             cx.module = self.shared.module.clone();
         }
-        let args = args.into_values(&mut cx);
-        let value = cx.call_value(&Value(f), args)?;
-        let result = R::from_colibri(&value, &mut cx);
+        let f = Value(f);
+        let call_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let args = args.into_values(&mut cx);
+            cx.call_value(&f, args)
+        }));
+        cx.release(f);
+        let value = match call_outcome {
+            Ok(Ok(value)) => value,
+            Ok(Err(err)) => return Err(err),
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            R::from_colibri(&value, &mut cx)
+        }));
         cx.release(value);
-        result
+        match result {
+            Ok(r) => r,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 }
 

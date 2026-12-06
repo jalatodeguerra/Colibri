@@ -151,6 +151,10 @@ pub fn read_from<R: Read + Seek>(file: &mut R) -> Result<Option<Pack>, String> {
     if head_len > len - 16 {
         return Err(damaged("the head is longer than the data"));
     }
+    const MAX_HEAD_LEN: u64 = 64 * 1024 * 1024;
+    if head_len > MAX_HEAD_LEN {
+        return Err(damaged("the head is too large"));
+    }
     let mut head =
         vec![0u8; usize::try_from(head_len + 16).map_err(|_| "the program is too large")?];
     head[..8].copy_from_slice(&head_len.to_le_bytes());
@@ -163,18 +167,19 @@ pub fn read_from<R: Read + Seek>(file: &mut R) -> Result<Option<Pack>, String> {
 /// The pack at the end of the running executable, with the open file the assets are read from,
 /// if it is a built program.
 ///
-/// An executable that cannot be found or opened (a path that is not readable because the file
-/// is executable-only, a system without `/proc`, a file replaced after it started) is taken
-/// for the ordinary tool, and the program's arguments are then read as `colibri`'s. That is
-/// the choice that cannot make the tool itself unusable: a plain `colibri` has no marker to
-/// tell it from a built program that cannot read itself, and it must start everywhere.
+/// Failing to locate or open the running executable (for example an execute-only binary without
+/// read permission) returns an error so a built program cannot silently fall through to CLI
+/// argument parsing; an ordinary `colibri` binary can open itself, finds no pack marker, and
+/// returns `Ok(None)`.
 pub fn read_own() -> Result<Option<(Pack, File)>, String> {
-    let Ok(exe) = std::env::current_exe() else {
-        return Ok(None);
-    };
-    let Ok(mut file) = File::open(exe) else {
-        return Ok(None);
-    };
+    let exe =
+        std::env::current_exe().map_err(|e| format!("cannot locate the running executable: {e}"))?;
+    let mut file = File::open(&exe).map_err(|e| {
+        format!(
+            "cannot open the running executable `{}`: {e}",
+            exe.display()
+        )
+    })?;
     Ok(read_from(&mut file)?.map(|pack| (pack, file)))
 }
 
@@ -384,7 +389,7 @@ mod tests {
         let mut pack = sample();
         pack.files.truncate(1);
         pack.assets.clear();
-        let mut body = pack.encode_head();
+        let mut body = pack.encode_head().unwrap();
         body.truncate(body.len() - 4);
         let at = body.len() - pack.files[0].data.len() - 8;
         body[at..at + 8].copy_from_slice(&(1u64 << 63).to_le_bytes());
@@ -402,7 +407,7 @@ mod tests {
         for kind in [1u8, 9] {
             let mut pack = sample();
             pack.assets.clear();
-            let mut body = pack.encode_head();
+            let mut body = pack.encode_head().unwrap();
             body.truncate(body.len() - 4);
             let at = body.len()
                 - pack
@@ -446,7 +451,7 @@ mod tests {
         );
         let mut pack = sample();
         pack.assets[0].len = u64::MAX;
-        let mut head = pack.encode_head();
+        let mut head = pack.encode_head().unwrap();
         let mut framed = (head.len() as u64).to_le_bytes().to_vec();
         framed.append(&mut head);
         let sum = checksum(&framed);
@@ -563,5 +568,57 @@ mod tests {
         assert_eq!(portable(Path::new("")).unwrap(), "");
         let joined: std::path::PathBuf = ["a", "b"].iter().collect();
         assert_eq!(portable(&joined).unwrap(), "a/b");
+    }
+
+    #[test]
+    fn a_head_exceeding_the_sanity_cap_is_refused_before_allocating() {
+        struct SparsePack {
+            pos: u64,
+            size: u64,
+            head_len: u64,
+        }
+        impl Read for SparsePack {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let tail_start = self.size - TRAILER_LEN as u64;
+                let mut trailer = [0u8; TRAILER_LEN];
+                trailer[..12].copy_from_slice(MAGIC);
+                trailer[12..20].copy_from_slice(&0u64.to_le_bytes());
+                trailer[20..28].copy_from_slice(&tail_start.to_le_bytes());
+                trailer[28..32].copy_from_slice(&VERSION.to_le_bytes());
+                let head_bytes = self.head_len.to_le_bytes();
+                let mut n = 0;
+                while n < buf.len() && self.pos < self.size {
+                    let b = if self.pos < 8 {
+                        head_bytes[self.pos as usize]
+                    } else if self.pos >= tail_start {
+                        trailer[(self.pos - tail_start) as usize]
+                    } else {
+                        0
+                    };
+                    buf[n] = b;
+                    n += 1;
+                    self.pos += 1;
+                }
+                Ok(n)
+            }
+        }
+        impl Seek for SparsePack {
+            fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+                let next = match to {
+                    SeekFrom::Start(p) => p,
+                    SeekFrom::End(d) => (self.size as i64 + d) as u64,
+                    SeekFrom::Current(d) => (self.pos as i64 + d) as u64,
+                };
+                self.pos = next;
+                Ok(next)
+            }
+        }
+        let mut fake = SparsePack {
+            pos: 0,
+            size: 66 * 1024 * 1024,
+            head_len: 65 * 1024 * 1024,
+        };
+        let err = read_from(&mut fake).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
     }
 }

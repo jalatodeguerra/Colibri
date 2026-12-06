@@ -55,6 +55,8 @@ import fs
 import json
 import gzip
 import zip
+import regex
+import csv
 
 fn repeat(n: int) -> int {
     let s = str.repeat("x", n)
@@ -96,6 +98,23 @@ fn read_all(path: str) -> int {
     }
 }
 
+fn read_line(path: str) -> int {
+    match fs.open(path) {
+        ok(f) => {
+            match f.read_line() {
+                ok(line) => {
+                    match line {
+                        some(s) => return s.len()
+                        none => return 0
+                    }
+                }
+                err(_) => return -1
+            }
+        }
+        err(_) => return -1
+    }
+}
+
 fn gunzip(data: Bytes) -> int {
     match gzip.decompress(data) {
         ok(b) => return b.len()
@@ -113,6 +132,30 @@ fn unzip(data: Bytes, name: str) -> int {
 fn decode(text: str) -> int {
     match json.decode[List[int]](text) {
         ok(xs) => return xs.len()
+        err(_) => return -1
+    }
+}
+
+fn encode_big(n: int) -> int {
+    let mut xs: List[str] = []
+    let s = "0123456789abcdef"
+    for _ in 0..n {
+        xs.push(s)
+    }
+    match json.encode(xs) {
+        ok(text) => return text.len()
+        err(_) => return -1
+    }
+}
+
+fn regex_replace_all(s: str, rep: str) -> int {
+    let r = regex.compile("a").expect("r")
+    return r.replace_all(s, rep).len()
+}
+
+fn parse_csv(text: str) -> int {
+    match csv.parse(text) {
+        ok(rows) => return rows.len()
         err(_) => return -1
     }
 }
@@ -323,4 +366,75 @@ fn zip_read_of_a_bomb_asks_for_the_declared_size_first() {
         let biggest = BIGGEST.with(Cell::get);
         assert!(biggest < 8 * MIB as usize, "it allocated {biggest} bytes");
     }
+}
+
+#[test]
+fn regex_replace_all_stops_under_memory_limit() {
+    let mut vm = vm();
+    BIGGEST.with(|b| b.set(0));
+    // 20,000 * 1,000 = 20 MiB output from 21 KB input.
+    let res = vm
+        .get_fn::<(String, String), i64>("regex_replace_all")
+        .unwrap()
+        .call(&mut vm, ("a".repeat(20_000), "x".repeat(1_000)));
+    assert!(
+        matches!(res, Err(colibri::Error::MemoryLimit { limit, .. }) if limit == 8 * MIB),
+        "{res:?}"
+    );
+    let biggest = BIGGEST.with(Cell::get);
+    assert!(biggest < 8 * MIB as usize, "it allocated {biggest} bytes");
+    assert_eq!(
+        vm.get_fn::<(String, String), i64>("regex_replace_all")
+            .unwrap()
+            .call(&mut vm, ("aba".to_string(), "xy".to_string()))
+            .unwrap(),
+        5
+    );
+}
+
+#[test]
+fn file_read_line_fails_before_reading_huge_line() {
+    let dir = std::env::temp_dir().join(format!("colibri-memlimit-line-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let big = dir.join("big_line.txt");
+    std::fs::write(&big, vec![b'a'; 6 << 20]).unwrap();
+    let small = dir.join("small_line.txt");
+    std::fs::write(&small, "hello\nworld\n").unwrap();
+    let mut vm = vm();
+    BIGGEST.with(|b| b.set(0));
+    let res = call_text(&mut vm, "read_line", big.to_string_lossy().into_owned());
+    refused(res, BIGGEST.with(Cell::get));
+    assert_eq!(
+        call_text(&mut vm, "read_line", small.to_string_lossy().into_owned()).unwrap(),
+        5
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn json_encode_fails_under_memory_limit() {
+    let mut vm = vm();
+    BIGGEST.with(|b| b.set(0));
+    let res = call_int(&mut vm, "encode_big", 250_000);
+    assert!(
+        matches!(res, Err(colibri::Error::MemoryLimit { limit, .. }) if limit == 8 * MIB),
+        "{res:?}"
+    );
+    let biggest = BIGGEST.with(Cell::get);
+    assert!(biggest < 8 * MIB as usize, "it allocated {biggest} bytes");
+    assert!(call_int(&mut vm, "encode_big", 10).unwrap() > 0);
+}
+
+#[test]
+fn csv_parse_fails_before_allocating_millions_of_fields() {
+    let mut vm = vm();
+    let text = ",".repeat(1_500_000);
+    BIGGEST.with(|b| b.set(0));
+    let res = call_text(&mut vm, "parse_csv", text);
+    assert!(
+        matches!(res, Err(colibri::Error::MemoryLimit { limit, .. }) if limit == 8 * MIB),
+        "{res:?}"
+    );
+    assert_eq!(call_text(&mut vm, "parse_csv", "a,b\n1,2".to_string()).unwrap(), 2);
 }

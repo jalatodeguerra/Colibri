@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child as OsChild, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -94,6 +95,7 @@ struct Raw {
     status: i64,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    overflowed: bool,
 }
 
 impl Raw {
@@ -400,6 +402,49 @@ impl Drop for Proc {
     }
 }
 
+/// Maximum combined stdout + stderr captured from one child process by default.
+const MAX_OUTPUT: usize = 64 << 20;
+
+fn can_reserve(cx: &mut Ctx, bytes: usize) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cx.reserve_memory(bytes);
+    }))
+    .is_ok()
+}
+
+fn reserve_headroom(cx: &mut Ctx, max_cap: usize) -> Option<usize> {
+    if can_reserve(cx, max_cap) {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = max_cap;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if can_reserve(cx, mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Some(lo)
+}
+
+fn capture_cap(cx: &mut Ctx) -> usize {
+    reserve_headroom(cx, MAX_OUTPUT.saturating_mul(2))
+        .map_or(MAX_OUTPUT, |h| MAX_OUTPUT.min((h / 2).saturating_add(1)))
+}
+
+fn check_output(cx: &mut Ctx, program: &str, raw: &Raw) -> Result<(), TypedError> {
+    cx.reserve_memory(raw.stdout.len().saturating_add(raw.stderr.len()).saturating_mul(2));
+    if raw.overflowed {
+        return Err(Kind::Other.error(format!(
+            "`{program}` wrote more than {} MiB of output",
+            MAX_OUTPUT >> 20
+        )));
+    }
+    Ok(())
+}
+
 /// One of a program's output pipes, read by a thread of its own into a buffer.
 struct Reader {
     buf: Arc<Mutex<Vec<u8>>>,
@@ -424,6 +469,31 @@ const STOP_GRACE: Duration = Duration::from_millis(200);
 #[cfg(unix)]
 const STOP_BUDGET: usize = 1 << 20;
 
+fn append_capped(
+    buf: &Mutex<Vec<u8>>,
+    chunk: &[u8],
+    cap: usize,
+    total: &AtomicUsize,
+    overflowed: &AtomicBool,
+) -> bool {
+    let mut take = 0usize;
+    let _ = total.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        let room = cap.saturating_sub(cur);
+        take = chunk.len().min(room);
+        Some(cur + take)
+    });
+    if take > 0 {
+        buf.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(&chunk[..take]);
+    }
+    if take < chunk.len() {
+        overflowed.store(true, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
 /// The read loop of a pipe. On Unix it waits with `poll` for the pipe and for `wake`, a pipe
 /// of ours whose write end is closed by `Pipes::stop` (or by dropping the `Pipes`): the reader
 /// then takes what is in the pipe now and ends, closing its end, even when a grandchild still
@@ -433,6 +503,9 @@ fn read_loop<R: Read + std::os::fd::AsRawFd>(
     mut pipe: R,
     wake: Option<Arc<std::io::PipeReader>>,
     buf: &Mutex<Vec<u8>>,
+    cap: usize,
+    total: &AtomicUsize,
+    overflowed: &AtomicBool,
 ) {
     use std::os::fd::AsRawFd;
     let mut chunk = vec![0u8; 64 * 1024];
@@ -469,9 +542,9 @@ fn read_loop<R: Read + std::os::fd::AsRawFd>(
             match pipe.read(&mut chunk) {
                 Ok(0) => return,
                 Ok(n) => {
-                    buf.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .extend_from_slice(&chunk[..n]);
+                    if !append_capped(buf, &chunk[..n], cap, total, overflowed) {
+                        return;
+                    }
                     if stopping {
                         budget = budget.saturating_sub(n);
                         if budget == 0 {
@@ -489,15 +562,22 @@ fn read_loop<R: Read + std::os::fd::AsRawFd>(
 }
 
 #[cfg(not(unix))]
-fn read_loop<R: Read>(mut pipe: R, buf: &Mutex<Vec<u8>>) {
+fn read_loop<R: Read>(
+    mut pipe: R,
+    buf: &Mutex<Vec<u8>>,
+    cap: usize,
+    total: &AtomicUsize,
+    overflowed: &AtomicBool,
+) {
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
         match pipe.read(&mut chunk) {
             Ok(0) | Err(_) => return,
-            Ok(n) => buf
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                if !append_capped(buf, &chunk[..n], cap, total, overflowed) {
+                    return;
+                }
+            }
         }
     }
 }
@@ -513,6 +593,7 @@ fn read_loop<R: Read>(mut pipe: R, buf: &Mutex<Vec<u8>>) {
 struct Pipes {
     out: Reader,
     err: Reader,
+    overflowed: Arc<AtomicBool>,
     /// The write end of the readers' wake pipe: closing it wakes them.
     #[cfg(unix)]
     wake: Option<std::io::PipeWriter>,
@@ -522,7 +603,10 @@ impl Pipes {
     fn start(
         stdout: Option<std::process::ChildStdout>,
         stderr: Option<std::process::ChildStderr>,
+        cap: usize,
     ) -> Pipes {
+        let total = Arc::new(AtomicUsize::new(0));
+        let overflowed = Arc::new(AtomicBool::new(false));
         #[cfg(unix)]
         let (wake_reader, wake) = match std::io::pipe() {
             Ok((r, w)) => (Some(Arc::new(r)), Some(w)),
@@ -530,14 +614,30 @@ impl Pipes {
         };
         #[cfg(unix)]
         let (out, err) = (
-            spawn_reader(stdout, wake_reader.clone()),
-            spawn_reader(stderr, wake_reader),
+            spawn_reader(
+                stdout,
+                wake_reader.clone(),
+                cap,
+                Arc::clone(&total),
+                Arc::clone(&overflowed),
+            ),
+            spawn_reader(
+                stderr,
+                wake_reader,
+                cap,
+                total,
+                Arc::clone(&overflowed),
+            ),
         );
         #[cfg(not(unix))]
-        let (out, err) = (spawn_reader(stdout), spawn_reader(stderr));
+        let (out, err) = (
+            spawn_reader(stdout, cap, Arc::clone(&total), Arc::clone(&overflowed)),
+            spawn_reader(stderr, cap, total, Arc::clone(&overflowed)),
+        );
         Pipes {
             out,
             err,
+            overflowed,
             #[cfg(unix)]
             wake,
         }
@@ -576,7 +676,7 @@ impl Pipes {
         true
     }
 
-    fn take(&self) -> (Vec<u8>, Vec<u8>) {
+    fn take(&self) -> (Vec<u8>, Vec<u8>, bool) {
         let take = |r: &Reader| {
             std::mem::take(
                 &mut *r
@@ -585,11 +685,15 @@ impl Pipes {
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             )
         };
-        (take(&self.out), take(&self.err))
+        (
+            take(&self.out),
+            take(&self.err),
+            self.overflowed.load(Ordering::Relaxed),
+        )
     }
 
     /// Waits until both pipes have ended and gives what they carried.
-    fn finish(self) -> (Vec<u8>, Vec<u8>) {
+    fn finish(self) -> (Vec<u8>, Vec<u8>, bool) {
         for r in [&self.out, &self.err] {
             let mut ended = r
                 .ended
@@ -610,7 +714,7 @@ impl Pipes {
     /// Gives what the pipes carried so far, for a program that is dead whose pipes may still
     /// be held by others, and lets the readers go.
     #[cfg_attr(not(unix), allow(unused_mut))]
-    fn stop(mut self) -> (Vec<u8>, Vec<u8>) {
+    fn stop(mut self) -> (Vec<u8>, Vec<u8>, bool) {
         #[cfg(unix)]
         {
             self.wake = None;
@@ -646,6 +750,9 @@ fn wait_ended(r: &Reader, limit: Duration) {
 fn spawn_reader<R: Read + std::os::fd::AsRawFd + Send + 'static>(
     pipe: Option<R>,
     wake: Option<Arc<std::io::PipeReader>>,
+    cap: usize,
+    total: Arc<AtomicUsize>,
+    overflowed: Arc<AtomicBool>,
 ) -> Reader {
     let buf = Arc::new(Mutex::new(Vec::new()));
     let ended = Arc::new((Mutex::new(false), Condvar::new()));
@@ -654,7 +761,7 @@ fn spawn_reader<R: Read + std::os::fd::AsRawFd + Send + 'static>(
         Some(pipe) => {
             let (b, e) = (Arc::clone(&buf), Arc::clone(&ended));
             std::thread::spawn(move || {
-                read_loop(pipe, wake, &b);
+                read_loop(pipe, wake, &b, cap, &total, &overflowed);
                 set_ended(&e);
             });
         }
@@ -663,7 +770,12 @@ fn spawn_reader<R: Read + std::os::fd::AsRawFd + Send + 'static>(
 }
 
 #[cfg(not(unix))]
-fn spawn_reader<R: Read + Send + 'static>(pipe: Option<R>) -> Reader {
+fn spawn_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    cap: usize,
+    total: Arc<AtomicUsize>,
+    overflowed: Arc<AtomicBool>,
+) -> Reader {
     let buf = Arc::new(Mutex::new(Vec::new()));
     let ended = Arc::new((Mutex::new(false), Condvar::new()));
     match pipe {
@@ -671,7 +783,7 @@ fn spawn_reader<R: Read + Send + 'static>(pipe: Option<R>) -> Reader {
         Some(pipe) => {
             let (b, e) = (Arc::clone(&buf), Arc::clone(&ended));
             std::thread::spawn(move || {
-                read_loop(pipe, &b);
+                read_loop(pipe, &b, cap, &total, &overflowed);
                 set_ended(&e);
             });
         }
@@ -807,6 +919,7 @@ fn run_to_end(
     mut cmd: Command,
     program: &str,
     opts: &Options,
+    cap: usize,
     token: &CancelToken,
 ) -> Result<Raw, TypedError> {
     let child = spawn_shared(&mut cmd, program, opts.group, token)?;
@@ -821,16 +934,17 @@ fn run_to_end(
     };
     let feeder = feed(stdin, opts.input.clone());
     // Dropped (and the readers with it) when the wait is cancelled.
-    let pipes = Pipes::start(stdout, stderr);
+    let pipes = Pipes::start(stdout, stderr, cap);
     let status = wait_for(&child, program, Some(&pipes), token)?;
     if let Some(feeder) = feeder {
         let _ = feeder.join();
     }
-    let (stdout, stderr) = pipes.finish();
+    let (stdout, stderr, overflowed) = pipes.finish();
     Ok(Raw {
         status: status_code(status),
         stdout,
         stderr,
+        overflowed,
     })
 }
 
@@ -845,9 +959,14 @@ fn run(
     opts: &Options,
 ) -> Result<Raw, TypedError> {
     check_folder(program, opts)?;
+    let cap = capture_cap(cx);
     let cmd = command(cx, program, args, raw, opts, true);
-    let (program, opts) = (program.to_string(), opts.clone());
-    cx.run_async_cancellable(move |token| run_to_end(cmd, &program, &opts, token))
+    let (program_owned, opts) = (program.to_string(), opts.clone());
+    let out = cx.run_async_cancellable(move |token| {
+        run_to_end(cmd, &program_owned, &opts, cap, token)
+    })?;
+    check_output(cx, program, &out)?;
+    Ok(out)
 }
 
 /// `run` without capturing: the program shares this one's standard output and error.
@@ -878,15 +997,22 @@ impl Child {
         if let Some(feeder) = self.feeder.take() {
             let _ = feeder.join();
         }
-        let (stdout, stderr) = self.pipes.take().map(Pipes::finish).unwrap_or_default();
-        self.record(status, stdout, stderr)
+        let (stdout, stderr, overflowed) = self.pipes.take().map(Pipes::finish).unwrap_or_default();
+        self.record(status, stdout, stderr, overflowed)
     }
 
-    fn record(&mut self, status: ExitStatus, stdout: Vec<u8>, stderr: Vec<u8>) -> Raw {
+    fn record(
+        &mut self,
+        status: ExitStatus,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        overflowed: bool,
+    ) -> Raw {
         let output = Raw {
             status: status_code(status),
             stdout,
             stderr,
+            overflowed,
         };
         self.done = Some(output.clone());
         output
@@ -933,8 +1059,9 @@ impl Child {
             Ok(status) => {
                 // The input thread may be stuck on a pipe a survivor holds open: let it go.
                 self.feeder = None;
-                let (stdout, stderr) = self.pipes.take().map(Pipes::stop).unwrap_or_default();
-                Ok(self.record(status, stdout, stderr))
+                let (stdout, stderr, overflowed) =
+                    self.pipes.take().map(Pipes::stop).unwrap_or_default();
+                Ok(self.record(status, stdout, stderr, overflowed))
             }
             Err(e) => Err(self.wait_error(&e)),
         }
@@ -956,24 +1083,68 @@ impl HostType for Child {
         // The operating system's process number.
         d.method("id", [], |this: &Child| i64::from(this.proc.child.id()));
         // `none` while it still runs; its output (the same every time) once it ended.
-        d.method_mut("try_wait", [], |this: &mut Child| {
-            this.try_wait().map(|o| o.map(Raw::text))
-        });
-        d.method_mut("try_wait_bytes", [], |this: &mut Child| {
-            this.try_wait().map(|o| o.map(Raw::bytes))
-        });
+        d.method_mut(
+            "try_wait",
+            [],
+            |cx: &mut Ctx, this: &mut Child| -> Result<Option<Output>, TypedError> {
+                let Some(raw) = this.try_wait()? else {
+                    return Ok(None);
+                };
+                check_output(cx, &this.program, &raw)?;
+                Ok(Some(raw.text()))
+            },
+        );
+        d.method_mut(
+            "try_wait_bytes",
+            [],
+            |cx: &mut Ctx, this: &mut Child| -> Result<Option<BytesOutput>, TypedError> {
+                let Some(raw) = this.try_wait()? else {
+                    return Ok(None);
+                };
+                check_output(cx, &this.program, &raw)?;
+                Ok(Some(raw.bytes()))
+            },
+        );
         // Blocks until it ends. Other coroutines do not run meanwhile (a host object stays
         // borrowed while it waits): poll `try_wait` with `wait(0.01)` between calls to let
         // them, or use `run`.
-        d.method_mut("join", [], |this: &mut Child| this.wait().map(Raw::text));
-        d.method_mut("join_bytes", [], |this: &mut Child| {
-            this.wait().map(Raw::bytes)
-        });
+        d.method_mut(
+            "join",
+            [],
+            |cx: &mut Ctx, this: &mut Child| -> Result<Output, TypedError> {
+                let raw = this.wait()?;
+                check_output(cx, &this.program, &raw)?;
+                Ok(raw.text())
+            },
+        );
+        d.method_mut(
+            "join_bytes",
+            [],
+            |cx: &mut Ctx, this: &mut Child| -> Result<BytesOutput, TypedError> {
+                let raw = this.wait()?;
+                check_output(cx, &this.program, &raw)?;
+                Ok(raw.bytes())
+            },
+        );
         // Ends it now (fine if it already ended) and gives its output so far.
-        d.method_mut("kill", [], |this: &mut Child| this.kill().map(Raw::text));
-        d.method_mut("kill_bytes", [], |this: &mut Child| {
-            this.kill().map(Raw::bytes)
-        });
+        d.method_mut(
+            "kill",
+            [],
+            |cx: &mut Ctx, this: &mut Child| -> Result<Output, TypedError> {
+                let raw = this.kill()?;
+                check_output(cx, &this.program, &raw)?;
+                Ok(raw.text())
+            },
+        );
+        d.method_mut(
+            "kill_bytes",
+            [],
+            |cx: &mut Ctx, this: &mut Child| -> Result<BytesOutput, TypedError> {
+                let raw = this.kill()?;
+                check_output(cx, &this.program, &raw)?;
+                Ok(raw.bytes())
+            },
+        );
     }
 }
 
@@ -1150,11 +1321,12 @@ fn spawn(
     opts: &Options,
 ) -> Result<Child, TypedError> {
     check_folder(&program, opts)?;
+    let cap = capture_cap(cx);
     let mut child = command(cx, &program, args, None, opts, true)
         .spawn()
         .map_err(|e| start_error(&program, &e))?;
     let feeder = feed(child.stdin.take(), opts.input.clone());
-    let pipes = Pipes::start(child.stdout.take(), child.stderr.take());
+    let pipes = Pipes::start(child.stdout.take(), child.stderr.take(), cap);
     Ok(Child {
         program,
         proc: Proc::new(child, opts.group),

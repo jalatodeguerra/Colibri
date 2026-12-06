@@ -296,23 +296,44 @@ impl Vm {
         }
         // Everything the task allocates, the rebuilt arguments and the result's portable form
         // included, is charged to the parent's account.
+        struct TaskGuard<'a> {
+            vm: &'a mut Vm,
+            entry_account: Option<colibri_core::mem::EntryGuard>,
+        }
+        impl Drop for TaskGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(account) = self.entry_account.take() {
+                    self.vm.engine.core_mut().mem.leave(account);
+                }
+                if let Some(launch) = &self.vm.worker_launch {
+                    launch.leave();
+                }
+            }
+        }
         let entry_account = self.engine.core_mut().mem.enter();
-        let restore = self.engine.core_mut().enter_task_scope(serial);
-        self.engine.free_dead_shared_copies();
-        let outcome = self.run_task_in(entry);
-        restore(self.engine.core_mut());
+        let mut guard = TaskGuard {
+            vm: self,
+            entry_account: Some(entry_account),
+        };
+        let restore = guard.vm.engine.core_mut().enter_task_scope(serial);
+        guard.vm.engine.free_dead_shared_copies();
+        let outcome = guard.vm.run_task_in(entry);
+        restore(guard.vm.engine.core_mut());
         // A coroutine the task left must not run inside the next task of this isolate (nor hold
         // memory of the parent's account): it is cancelled, newest first, its `defer`s run, as
         // at the end of a program. The budget and the limit it runs under are the task's own,
         // renewed, so that a task that used them up still cleans up.
         {
-            let core = self.engine.core_mut();
+            let core = guard.vm.engine.core_mut();
             core.set_instruction_budget(budget);
             core.set_memory_limit(account.1);
         }
-        self.cancel_coroutines();
-        self.engine.core_mut().mem.leave(entry_account);
-        self.engine.core_mut().flush();
+        guard.vm.cancel_coroutines();
+        if let Some(account) = guard.entry_account.take() {
+            guard.vm.engine.core_mut().mem.leave(account);
+        }
+        guard.vm.engine.core_mut().flush();
+        drop(guard);
         match outcome {
             // The pool asked: the budget's unwinding was a cancellation.
             Err(TaskFailure::BudgetExhausted) if self.engine.core().cancelled() => {

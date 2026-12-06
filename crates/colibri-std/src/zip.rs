@@ -894,7 +894,12 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         },
     ))?;
     plain(
-        m.register_fn_named("pack", ["members"], |members: Vec<Member>| {
+        m.register_fn_named("pack", ["members"], |cx: &mut Ctx, members: Vec<Member>| {
+            let estimate = members
+                .iter()
+                .map(|m| m.data.len().saturating_add(m.name.len()).saturating_add(80))
+                .fold(22usize, usize::saturating_add);
+            cx.reserve_memory(estimate);
             pack(&members).map(Bytes)
         }),
     )?;

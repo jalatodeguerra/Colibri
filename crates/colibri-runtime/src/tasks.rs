@@ -76,13 +76,28 @@ impl LineWriter {
     }
 }
 
+/// Maximum buffered bytes in [`LineWriter`] before forcing a flush of a partial line.
+const LINE_WRITER_CAP: usize = 1024 * 1024;
+
 impl Write for LineWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.pending.extend_from_slice(buf);
-        if let Some(end) = self.pending.iter().rposition(|b| *b == b'\n') {
+        let flush_end = if let Some(end) = self.pending.iter().rposition(|b| *b == b'\n') {
+            if self.pending.len() - (end + 1) >= LINE_WRITER_CAP {
+                Some(self.pending.len() - 1)
+            } else {
+                Some(end)
+            }
+        } else if self.pending.len() >= LINE_WRITER_CAP {
+            Some(self.pending.len() - 1)
+        } else {
+            None
+        };
+        if let Some(end) = flush_end {
             let mut out = lock(&self.out);
-            out.write_all(&self.pending[..=end])?;
+            let res = out.write_all(&self.pending[..=end]);
             self.pending.drain(..=end);
+            res?;
         }
         Ok(buf.len())
     }
@@ -90,8 +105,9 @@ impl Write for LineWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         let mut out = lock(&self.out);
         if !self.pending.is_empty() {
-            out.write_all(&self.pending)?;
+            let res = out.write_all(&self.pending);
             self.pending.clear();
+            res?;
         }
         out.flush()
     }
@@ -337,11 +353,15 @@ pub(crate) struct Submission {
 struct Queue {
     jobs: VecDeque<Job>,
     closed: bool,
+    draining: bool,
+    active: usize,
+    epoch: u64,
 }
 
 pub(crate) struct Shared {
     queue: Mutex<Queue>,
     wake: Condvar,
+    drained: Condvar,
     /// The key of the next job.
     next_key: AtomicU64,
     /// Set when the pool shuts down: the task that runs stops at its next safepoint, like the
@@ -392,14 +412,17 @@ impl Shared {
     }
 
     fn make_room(self: &Arc<Self>, caller_waits: bool) -> Result<(), String> {
+        let needs_room = |queue: &Queue| {
+            !queue.closed
+                && !queue.draining
+                && !queue.jobs.is_empty()
+                && self.idle.load(Ordering::SeqCst) == 0
+                && self.blocked.load(Ordering::SeqCst) + usize::from(caller_waits)
+                    >= self.stats.alive.load(Ordering::SeqCst)
+        };
         {
             let queue = lock(&self.queue);
-            if queue.closed
-                || queue.jobs.is_empty()
-                || self.idle.load(Ordering::SeqCst) > 0
-                || self.blocked.load(Ordering::SeqCst) + usize::from(caller_waits)
-                    < self.stats.alive.load(Ordering::SeqCst)
-            {
+            if !needs_room(&queue) {
                 return Ok(());
             }
         }
@@ -414,8 +437,11 @@ impl Shared {
                 i += 1;
             }
         }
-        if lock(&self.queue).closed {
-            return Ok(());
+        {
+            let queue = lock(&self.queue);
+            if !needs_room(&queue) {
+                return Ok(());
+            }
         }
         if extras.len() >= self.cfg.max_extra {
             // Threads that wait for background operations are not stuck: those end by
@@ -461,11 +487,11 @@ impl Shared {
         self.next_key.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Queues a job and wakes a thread. A closed queue (the `Vm` is going away) refuses it.
+    /// Queues a job and wakes a thread. A closed or draining queue refuses it.
     fn enqueue(&self, job: Job) -> Result<(), TaskFailure> {
         {
             let mut queue = lock(&self.queue);
-            if queue.closed {
+            if queue.closed || queue.draining {
                 return Err(TaskFailure::Cancelled);
             }
             queue.jobs.push_back(job);
@@ -512,8 +538,12 @@ impl TaskPool {
                 queue: Mutex::new(Queue {
                     jobs: VecDeque::new(),
                     closed: false,
+                    draining: false,
+                    active: 0,
+                    epoch: 0,
                 }),
                 wake: Condvar::new(),
+                drained: Condvar::new(),
                 next_key: AtomicU64::new(1),
                 cancel: Arc::new(AtomicBool::new(false)),
                 idle: AtomicUsize::new(0),
@@ -624,6 +654,38 @@ impl TaskPool {
         self.shared.wake.notify_all();
     }
 
+    /// Cancels and drops any queued tasks, asks running tasks to stop at their next safepoint,
+    /// and waits for all in-flight tasks and temporary threads to finish without closing the pool.
+    /// Permanent worker threads stay alive for another program loaded on the same `Vm`.
+    pub(crate) fn drain_and_cancel(&mut self) {
+        self.shared.cancel.store(true, Ordering::Release);
+        let dropped = {
+            let mut queue = lock(&self.shared.queue);
+            queue.draining = true;
+            queue.epoch = queue.epoch.wrapping_add(1);
+            std::mem::take(&mut queue.jobs)
+        };
+        drop(dropped);
+        self.shared.wake.notify_all();
+        {
+            let mut queue = lock(&self.shared.queue);
+            while queue.active > 0 {
+                queue = self
+                    .shared
+                    .drained
+                    .wait(queue)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+        let extras = std::mem::take(&mut *lock(&self.shared.extras));
+        for handle in extras {
+            let _ = handle.join();
+            self.stats.joined.fetch_add(1, Ordering::SeqCst);
+        }
+        lock(&self.shared.queue).draining = false;
+        self.shared.cancel.store(false, Ordering::Release);
+    }
+
     /// Closes the pool and waits for every thread to end. A task that is running is **cancelled**:
     /// it stops at its next safepoint (a few thousand steps), reports [`TaskFailure::Cancelled`],
     /// and its thread drops the worker `Vm` and ends. No thread is left behind, and none is
@@ -632,6 +694,10 @@ impl TaskPool {
     pub(crate) fn shutdown_and_collect_leaks(&mut self) -> Vec<colibri_core::leaks::Leak> {
         self.shared.collect_leaks.store(true, Ordering::SeqCst);
         self.shutdown();
+        // Reset pool state so a subsequent program loaded on the same `Vm` can still run tasks.
+        self.shared.collect_leaks.store(false, Ordering::SeqCst);
+        self.shared.cancel.store(false, Ordering::Release);
+        lock(&self.shared.queue).closed = false;
         std::mem::take(&mut *lock(&self.shared.leaks))
     }
 
@@ -806,6 +872,13 @@ impl WorkerLaunch {
         *self.now.borrow_mut() = Some((Arc::clone(image), hash, serial));
         self.started.set(0);
     }
+
+    /// Clears the running-task record when the task ends or unwinds, so idle workers do not pin
+    /// `Arc<ProgramImage>`.
+    pub(crate) fn leave(&self) {
+        *self.now.borrow_mut() = None;
+        self.started.set(0);
+    }
 }
 
 impl WorkerLaunch {
@@ -932,6 +1005,18 @@ fn worker_main(shared: &Arc<Shared>, cfg: &WorkerCfg, stats: &PoolStats, tempora
     }
 }
 
+struct ActiveGuard<'a>(&'a Shared);
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        let mut queue = lock(&self.0.queue);
+        queue.active -= 1;
+        if queue.active == 0 {
+            self.0.drained.notify_all();
+        }
+    }
+}
+
 /// The jobs of a pool thread, until the pool closes.
 fn worker_loop(
     shared: &Arc<Shared>,
@@ -945,13 +1030,23 @@ fn worker_loop(
     let mut failed: Option<(Arc<ProgramImage>, u64, String)> = None;
     // The count of `Shared`s that died that this thread has acted on.
     let mut swept = 0;
+    let mut seen_epoch = 0u64;
     loop {
+        let mut queue = lock(&shared.queue);
         let job = loop {
-            let mut queue = lock(&shared.queue);
             if queue.closed {
                 return;
             }
+            if queue.epoch != seen_epoch {
+                seen_epoch = queue.epoch;
+                drop(queue);
+                *isolate = None;
+                failed = None;
+                queue = lock(&shared.queue);
+                continue;
+            }
             if let Some(job) = queue.jobs.pop_front() {
+                queue.active += 1;
                 break job;
             }
             if temporary {
@@ -967,6 +1062,7 @@ fn worker_loop(
                 if let Some((vm, _, _)) = isolate.as_mut() {
                     let _ = catch_unwind(AssertUnwindSafe(|| vm.sweep_when_idle()));
                 }
+                queue = lock(&shared.queue);
                 continue;
             }
             shared.idle.fetch_add(1, Ordering::SeqCst);
@@ -975,8 +1071,9 @@ fn worker_loop(
                 .wait(queue)
                 .unwrap_or_else(PoisonError::into_inner);
             shared.idle.fetch_sub(1, Ordering::SeqCst);
-            drop(queue);
         };
+        drop(queue);
+        let _active = ActiveGuard(shared);
         let Job {
             image,
             hash,
@@ -1165,5 +1262,55 @@ mod tests {
         assert_eq!(calls.lock().unwrap().len(), 2);
         one.flush().unwrap();
         assert_eq!(calls.lock().unwrap().last().unwrap(), "tail");
+    }
+
+    #[test]
+    fn line_writer_caps_partial_line_and_drains_on_error() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let sink: SharedOut = Arc::new(Mutex::new(Box::new(Calls(Arc::clone(&calls)))));
+        let mut writer = LineWriter::new(sink);
+
+        let chunk = vec![b'a'; LINE_WRITER_CAP];
+        writer.write_all(&chunk).unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(calls.lock().unwrap()[0].len(), LINE_WRITER_CAP);
+        assert!(writer.pending.is_empty());
+
+        struct FailingOut {
+            fail: Arc<AtomicBool>,
+            written: Arc<Mutex<Vec<u8>>>,
+        }
+        impl Write for FailingOut {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "broken",
+                    ));
+                }
+                self.written.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let fail = Arc::new(AtomicBool::new(true));
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let out: SharedOut = Arc::new(Mutex::new(Box::new(FailingOut {
+            fail: Arc::clone(&fail),
+            written: Arc::clone(&written),
+        })));
+        let mut writer = LineWriter::new(out);
+        assert!(writer.write_all(b"first\n").is_err());
+        assert!(writer.pending.is_empty());
+        writer.write_all(b"partial").unwrap();
+        assert!(writer.flush().is_err());
+        assert!(writer.pending.is_empty());
+
+        fail.store(false, Ordering::SeqCst);
+        writer.write_all(b"second\n").unwrap();
+        assert_eq!(*written.lock().unwrap(), b"second\n");
     }
 }

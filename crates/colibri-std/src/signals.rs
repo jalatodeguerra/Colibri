@@ -259,19 +259,35 @@ mod sys {
 
     fn setup() -> Result<(), String> {
         let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: `fds` has room for the two descriptors `pipe` writes.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(format!(
-                "cannot make the signal pipe: {}",
-                std::io::Error::last_os_error()
-            ));
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `fds` has room for the two descriptors `pipe2` writes.
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+                return Err(format!(
+                    "cannot make the signal pipe: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // SAFETY: `fds` has room for the two descriptors `pipe` writes.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return Err(format!(
+                    "cannot make the signal pipe: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            // SAFETY: both are descriptors this function just made.
+            unsafe {
+                for fd in fds {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+            }
         }
         let [read_fd, write_fd] = fds;
-        // SAFETY: both are descriptors this function just made.
+        // SAFETY: `write_fd` is a descriptor this function just made.
         unsafe {
-            for fd in [read_fd, write_fd] {
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
             // A full pipe must not block the handler.
             let flags = libc::fcntl(write_fd, libc::F_GETFL);
             libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);

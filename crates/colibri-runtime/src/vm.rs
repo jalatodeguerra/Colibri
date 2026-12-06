@@ -1975,6 +1975,7 @@ impl Vm {
         self.launch.set_program(Some(Rc::clone(&program)));
         self.install_host_classes();
         if let Err(error) = self.install_host_fns(&program) {
+            self.launch.set_image(None);
             self.launch.set_program(None);
             self.epoch += 1;
             self.engine.shutdown();
@@ -2000,6 +2001,7 @@ impl Vm {
                 Ok(())
             }
             Err(info) => {
+                self.launch.set_image(None);
                 self.launch.set_program(None);
                 let error = panic_error(self.engine.core(), *info);
                 self.epoch += 1;
@@ -2400,6 +2402,11 @@ impl Vm {
     /// there the clock cannot sleep (see `colibri_core::clock::SourceClock`), so this would spin
     /// until the next timer is due; a web host calls [`Vm::tick`] from its own timers.
     pub fn run_event_loop_polling(&mut self, poll: f64) -> Result<(), Error> {
+        if poll <= 0.0 || poll.is_nan() {
+            return Err(Error::Internal(format!(
+                "event loop polling interval must be positive, got {poll}"
+            )));
+        }
         let mut last = self.engine.core_mut().sched.clock_now();
         loop {
             if self.engine.core().sched.coroutine_count() == 0 {
@@ -2427,6 +2434,16 @@ impl Vm {
         max_sleep: f64,
         mut between_ticks: impl FnMut(&mut Vm) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        if poll <= 0.0 || poll.is_nan() {
+            return Err(Error::Internal(format!(
+                "event loop polling interval must be positive, got {poll}"
+            )));
+        }
+        if max_sleep <= 0.0 || max_sleep.is_nan() {
+            return Err(Error::Internal(format!(
+                "event loop max_sleep must be positive, got {max_sleep}"
+            )));
+        }
         let mut last = self.engine.core_mut().sched.clock_now();
         loop {
             between_ticks(self)?;
@@ -2723,9 +2740,11 @@ impl Vm {
         if self.track_leaks {
             // The leak detector runs in every isolate, and a worker's report comes to this `Vm`
             // when its thread ends: the pool shuts down (what runs is cancelled), and what the
-            // workers found is kept for `find_leaks`. The pool does not start again.
+            // workers found is kept for `find_leaks`.
             self.worker_leaks
                 .extend(self.launch.pool().shutdown_and_collect_leaks());
+        } else {
+            self.launch.pool().drain_and_cancel();
         }
         self.teardown();
     }

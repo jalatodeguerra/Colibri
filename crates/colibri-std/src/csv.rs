@@ -27,7 +27,7 @@
 
 use std::collections::HashMap;
 
-use colibri_runtime::{Error, TypedError, Vm};
+use colibri_runtime::{Ctx, Error, TypedError, Vm};
 
 use crate::errors::error_kind;
 use crate::plain;
@@ -59,9 +59,15 @@ fn separator(sep: &str) -> Result<char, TypedError> {
 }
 
 /// Reads records. `Err` is a complete message.
-fn parse(text: &str, sep: char) -> Result<Vec<Vec<String>>, String> {
+fn parse(
+    text: &str,
+    sep: char,
+    reserve: &mut dyn FnMut(usize),
+) -> Result<Vec<Vec<String>>, String> {
+    reserve(text.len().saturating_mul(4));
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut records: Vec<Vec<String>> = Vec::new();
+    let mut total_fields = 0usize;
     let mut chars = text.chars().peekable();
     let (mut line, mut column) = (1usize, 1usize);
     let fail = |line: usize, column: usize, what: &str| {
@@ -145,6 +151,10 @@ fn parse(text: &str, sep: char) -> Result<Vec<Vec<String>>, String> {
                 }
             }
             record.push(field);
+            total_fields += 1;
+            if total_fields & 1023 == 0 {
+                reserve(1024 * 64);
+            }
             match chars.peek().copied() {
                 Some(c) if c == sep => {
                     chars.next();
@@ -171,6 +181,11 @@ fn parse(text: &str, sep: char) -> Result<Vec<Vec<String>>, String> {
             records.push(record);
         }
         if at_end || chars.peek().is_none() {
+            reserve(
+                total_fields
+                    .saturating_mul(64)
+                    .saturating_add(records.len().saturating_mul(64)),
+            );
             return Ok(records);
         }
     }
@@ -210,21 +225,27 @@ fn write<'a>(records: impl IntoIterator<Item = Vec<&'a str>>, sep: char) -> Stri
     out
 }
 
-fn parse_rows(text: &str, sep: char) -> Result<Vec<Row>, TypedError> {
-    let mut records = parse(text, sep)
-        .map_err(|m| Kind::Syntax.error(m))?
-        .into_iter();
+fn parse_rows(
+    text: &str,
+    sep: char,
+    reserve: &mut dyn FnMut(usize),
+) -> Result<Vec<Row>, TypedError> {
+    let parsed = parse(text, sep, reserve).map_err(|m| Kind::Syntax.error(m))?;
+    let mut records = parsed.into_iter();
     let Some(header) = records.next() else {
         return Ok(Vec::new());
     };
     let mut seen = std::collections::HashSet::with_capacity(header.len());
+    let mut header_bytes = 0usize;
     for name in &header {
+        header_bytes = header_bytes.saturating_add(name.len());
         if !seen.insert(name.as_str()) {
             return Err(Kind::Shape.error(format!(
                 "csv: the column `{name}` appears twice in the header"
             )));
         }
     }
+    reserve(records.len().saturating_mul(header_bytes.saturating_add(header.len().saturating_mul(64))));
     records
         .enumerate()
         .map(|(n, record)| {
@@ -273,21 +294,29 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     Kind::declare(vm)?;
     let mut m = vm.std_module("csv");
     let syntax = |m: String| Kind::Syntax.error(m);
-    plain(m.register_fn_named("parse", ["text"], move |text: String| {
-        parse(&text, ',').map_err(syntax)
-    }))?;
+    plain(
+        m.register_fn_named("parse", ["text"], move |cx: &mut Ctx, text: String| {
+            parse(&text, ',', &mut |n| cx.reserve_memory(n)).map_err(syntax)
+        }),
+    )?;
     plain(m.register_fn_named(
         "parse_with",
         ["text", "separator"],
-        move |text: String, sep: String| parse(&text, separator(&sep)?).map_err(syntax),
+        move |cx: &mut Ctx, text: String, sep: String| {
+            parse(&text, separator(&sep)?, &mut |n| cx.reserve_memory(n)).map_err(syntax)
+        },
     ))?;
-    plain(m.register_fn_named("parse_rows", ["text"], |text: String| {
-        parse_rows(&text, ',')
-    }))?;
+    plain(
+        m.register_fn_named("parse_rows", ["text"], |cx: &mut Ctx, text: String| {
+            parse_rows(&text, ',', &mut |n| cx.reserve_memory(n))
+        }),
+    )?;
     plain(m.register_fn_named(
         "parse_rows_with",
         ["text", "separator"],
-        |text: String, sep: String| parse_rows(&text, separator(&sep)?),
+        |cx: &mut Ctx, text: String, sep: String| {
+            parse_rows(&text, separator(&sep)?, &mut |n| cx.reserve_memory(n))
+        },
     ))?;
     plain(
         m.register_fn_named("write", ["records"], |records: Vec<Vec<String>>| {
@@ -321,7 +350,7 @@ mod tests {
     use super::*;
 
     fn p(text: &str) -> Vec<Vec<String>> {
-        parse(text, ',').unwrap()
+        parse(text, ',', &mut |_| {}).unwrap()
     }
 
     fn rows(r: &[&[&str]]) -> Vec<Vec<String>> {
@@ -360,24 +389,27 @@ mod tests {
 
     #[test]
     fn syntax_errors_say_where() {
-        let e = parse("a,b\n1,\"x", ',').unwrap_err();
+        let e = parse("a,b\n1,\"x", ',', &mut |_| {}).unwrap_err();
         assert!(
             e.contains("line 2, column 3") && e.contains("never closed"),
             "{e}"
         );
-        let e = parse("a,b\"c\n", ',').unwrap_err();
+        let e = parse("a,b\"c\n", ',', &mut |_| {}).unwrap_err();
         assert!(e.contains("line 1, column 4"), "{e}");
-        let e = parse("\"a\"b\n", ',').unwrap_err();
+        let e = parse("\"a\"b\n", ',', &mut |_| {}).unwrap_err();
         assert!(e.contains("line 1, column 4"), "{e}");
     }
 
     #[test]
     fn other_separators() {
         assert_eq!(
-            parse("a;b\n\"c;d\";e", ';').unwrap(),
+            parse("a;b\n\"c;d\";e", ';', &mut |_| {}).unwrap(),
             rows(&[&["a", "b"], &["c;d", "e"]])
         );
-        assert_eq!(parse("a\tb", '\t').unwrap(), rows(&[&["a", "b"]]));
+        assert_eq!(
+            parse("a\tb", '\t', &mut |_| {}).unwrap(),
+            rows(&[&["a", "b"]])
+        );
         assert!(separator("").is_err());
         assert!(separator("ab").is_err());
         assert!(separator("\"").is_err());
@@ -394,7 +426,7 @@ mod tests {
             ("\"a\r\r\nb\nc\"x", 4),
             ("a\r\"b\r\nc\"x", 3),
         ] {
-            let e = parse(text, ',').unwrap_err();
+            let e = parse(text, ',', &mut |_| {}).unwrap_err();
             assert!(
                 e.contains(&format!("line {line}, column 3")),
                 "{text:?}: {e}"
@@ -410,9 +442,9 @@ mod tests {
         let header: Vec<String> = (0..n).map(|i| format!("c{i}")).collect();
         let text = format!("{}\n{}\n", header.join(","), vec!["x"; n].join(","));
         let started = std::time::Instant::now();
-        assert_eq!(parse_rows(&text, ',').unwrap().len(), 1);
+        assert_eq!(parse_rows(&text, ',', &mut |_| {}).unwrap().len(), 1);
         let dup = format!("{},c0\n", header.join(","));
-        assert!(parse_rows(&dup, ',').is_err());
+        assert!(parse_rows(&dup, ',', &mut |_| {}).is_err());
         let row = Row(header
             .iter()
             .map(|h| (h.clone(), "v".to_string()))
@@ -460,7 +492,11 @@ mod tests {
                     d.insert(0, vec!["head".to_string()]);
                 }
                 let text = write_lists(&d, sep);
-                assert_eq!(parse(&text, sep).unwrap(), d, "separator {sep:?}");
+                assert_eq!(
+                    parse(&text, sep, &mut |_| {}).unwrap(),
+                    d,
+                    "separator {sep:?}"
+                );
             }
         }
         // A BOM at the start is quoted; one in a later record is not needed.

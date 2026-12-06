@@ -37,13 +37,14 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use colibri_runtime::{Bytes, Cap, Ctx, Error, TypedError, Vm};
 
+use crate::config::State;
 use crate::errors::error_kind;
 use crate::needs;
+use crate::os::lookup;
 use crate::values::value_struct;
 
 error_kind!(
@@ -142,9 +143,94 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The largest response body read, in bytes.
 const MAX_BODY: u64 = 64 << 20;
 
-/// What `http.set_timeout` changes.
+/// The proxy environment variables read from a VM's [`State`], cached alongside its [`Agents`].
+#[derive(Clone, PartialEq, Eq)]
+struct ProxyEnv {
+    all: Option<String>,
+    all_lower: Option<String>,
+    https: Option<String>,
+    https_lower: Option<String>,
+    http: Option<String>,
+    http_lower: Option<String>,
+    no_proxy: Option<String>,
+    no_proxy_lower: Option<String>,
+}
+
+impl ProxyEnv {
+    fn from_state(state: &State) -> ProxyEnv {
+        ProxyEnv {
+            all: lookup(state, "ALL_PROXY"),
+            all_lower: lookup(state, "all_proxy"),
+            https: lookup(state, "HTTPS_PROXY"),
+            https_lower: lookup(state, "https_proxy"),
+            http: lookup(state, "HTTP_PROXY"),
+            http_lower: lookup(state, "http_proxy"),
+            no_proxy: lookup(state, "NO_PROXY"),
+            no_proxy_lower: lookup(state, "no_proxy"),
+        }
+    }
+
+    fn empty() -> ProxyEnv {
+        ProxyEnv {
+            all: None,
+            all_lower: None,
+            https: None,
+            https_lower: None,
+            http: None,
+            http_lower: None,
+            no_proxy: None,
+            no_proxy_lower: None,
+        }
+    }
+
+    fn to_proxy(&self) -> Option<ureq::Proxy> {
+        let no_proxy = self.no_proxy.as_deref().or(self.no_proxy_lower.as_deref());
+        for raw in [
+            self.all.as_deref(),
+            self.all_lower.as_deref(),
+            self.https.as_deref(),
+            self.https_lower.as_deref(),
+            self.http.as_deref(),
+            self.http_lower.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let Ok(proxy) = ureq::Proxy::new(raw) else {
+                continue;
+            };
+            let Some(np) = no_proxy.filter(|s| !s.is_empty()) else {
+                return Some(proxy);
+            };
+            let mut builder = ureq::Proxy::builder(proxy.protocol())
+                .host(proxy.host())
+                .port(proxy.port())
+                .resolve_target(proxy.resolve_target());
+            if let Some(user) = proxy.username() {
+                builder = builder.username(user);
+                if let Some(pass) = proxy.password() {
+                    builder = builder.password(pass);
+                }
+            }
+            for entry in np.split(',') {
+                let entry = entry.trim();
+                if !entry.is_empty() {
+                    builder = builder.no_proxy(entry);
+                }
+            }
+            if let Ok(built) = builder.build() {
+                return Some(built);
+            }
+        }
+        None
+    }
+}
+
+/// Per-VM `http` state: the request timeout and the connection-pooling agents built from this
+/// VM's environment.
 struct HttpState {
     timeout: Option<Duration>,
+    agents: Option<(ProxyEnv, Agents)>,
 }
 
 /// What a request got back, before it is given a shape for the script.
@@ -204,6 +290,7 @@ impl From<Raw> for BytesResponse {
 
 /// The two agents requests go through, so connections to the same host are kept and reused.
 /// Neither has a timeout of its own: each request sets it.
+#[derive(Clone)]
 struct Agents {
     /// Uses the proxy the environment names (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and
     /// `NO_PROXY` for the hosts to go to directly), if any.
@@ -255,7 +342,7 @@ fn is_loopback(host: &str) -> bool {
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
-        return ip.is_loopback();
+        return ip.to_canonical().is_loopback();
     }
     let host = host.to_ascii_lowercase();
     host == "localhost" || host.ends_with(".localhost")
@@ -287,7 +374,7 @@ impl ureq::unversioned::resolver::Resolver for LoopbackOnly {
         let found = ureq::unversioned::resolver::DefaultResolver::default()
             .resolve(uri, config, timeout)?;
         let mut only = self.empty();
-        for addr in found.iter().filter(|a| a.ip().is_loopback()) {
+        for addr in found.iter().filter(|a| a.ip().to_canonical().is_loopback()) {
             only.push(*addr);
         }
         if only.is_empty() {
@@ -298,31 +385,61 @@ impl ureq::unversioned::resolver::Resolver for LoopbackOnly {
     }
 }
 
-fn agents() -> &'static Agents {
-    static AGENTS: OnceLock<Agents> = OnceLock::new();
-    AGENTS.get_or_init(|| Agents::new(ureq::Proxy::try_from_env()))
+/// Strips `userinfo@` from a URL before placing it in an error message so credentials are never
+/// leaked in logs or error strings.
+fn redact_url(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let auth_start = scheme_end + 3;
+    let rest = &url[auth_start..];
+    let auth_end = auth_start + rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &url[auth_start..auth_end];
+    let Some(at_rel) = authority.rfind('@') else {
+        return url.to_string();
+    };
+    let mut out = String::with_capacity(url.len() - (at_rel + 1));
+    out.push_str(&url[..auth_start]);
+    out.push_str(&url[auth_start + at_rel + 1..]);
+    out
 }
 
-fn perform(
-    timeout: Option<Duration>,
-    method: &str,
-    url: &str,
-    headers: &BTreeMap<String, String>,
-    body: Option<Vec<u8>>,
-) -> Result<Raw, TypedError> {
-    perform_with(agents(), timeout, method, url, headers, body)
+fn can_reserve(cx: &mut Ctx, bytes: usize) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cx.reserve_memory(bytes);
+    }))
+    .is_ok()
+}
+
+fn reserve_headroom(cx: &mut Ctx, max_cap: usize) -> Option<usize> {
+    if can_reserve(cx, max_cap) {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = max_cap;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if can_reserve(cx, mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Some(lo)
 }
 
 fn perform_with(
     agents: &Agents,
     timeout: Option<Duration>,
+    body_cap: Option<usize>,
     method: &str,
     url: &str,
     headers: &BTreeMap<String, String>,
     body: Option<Vec<u8>>,
 ) -> Result<Raw, TypedError> {
+    let safe_url = redact_url(url);
     let fail = |kind: Kind, e: &dyn std::fmt::Display| {
-        kind.error(format!("http: {method} {url} failed: {e}"))
+        kind.error(format!("http: {method} {safe_url} failed: {e}"))
     };
     let mut builder = ureq::http::Request::builder().method(method).uri(url);
     for (name, value) in headers {
@@ -354,11 +471,15 @@ fn perform_with(
             })
             .or_insert(value);
     }
+    let take_limit = match body_cap {
+        Some(c) if (c as u64) <= MAX_BODY => c as u64,
+        _ => MAX_BODY + 1,
+    };
     let mut bytes = Vec::new();
     response
         .body_mut()
         .as_reader()
-        .take(MAX_BODY + 1)
+        .take(take_limit)
         .read_to_end(&mut bytes)
         .map_err(|e| fail(classify_io(&e), &e))?;
     if bytes.len() as u64 > MAX_BODY {
@@ -381,12 +502,30 @@ fn run(
     headers: &BTreeMap<String, String>,
     body: Option<Vec<u8>>,
 ) -> Result<Raw, TypedError> {
-    let timeout = cx
-        .state_mut::<HttpState>()
-        .map_or(Some(DEFAULT_TIMEOUT), |s| s.timeout);
+    let mem_cap = reserve_headroom(cx, (MAX_BODY as usize).saturating_mul(2))
+        .map(|h| (h / 2).saturating_add(1));
+    let proxy_env = cx
+        .state_mut::<State>()
+        .map_or_else(ProxyEnv::empty, |s| ProxyEnv::from_state(s));
+    let (timeout, agents) = match cx.state_mut::<HttpState>() {
+        Some(state) => {
+            let agents = match &state.agents {
+                Some((cached_env, agents)) if *cached_env == proxy_env => agents.clone(),
+                _ => {
+                    let built = Agents::new(proxy_env.to_proxy());
+                    state.agents = Some((proxy_env, built.clone()));
+                    built
+                }
+            };
+            (state.timeout, agents)
+        }
+        None => (Some(DEFAULT_TIMEOUT), Agents::new(proxy_env.to_proxy())),
+    };
     let (method, url, headers) = (method.to_string(), url.to_string(), headers.clone());
     // On a background thread: inside a coroutine only this coroutine waits.
-    let raw = cx.run_async(move || perform(timeout, &method, &url, &headers, body))?;
+    let raw = cx.run_async(move || {
+        perform_with(&agents, timeout, mem_cap, &method, &url, &headers, body)
+    })?;
     // The body was read on another thread, outside the `Vm`'s account; it is about to be copied
     // into a Colibri value.
     cx.reserve_memory(raw.body.len().saturating_mul(2));
@@ -397,6 +536,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     Kind::declare(vm)?;
     vm.insert_state(HttpState {
         timeout: Some(DEFAULT_TIMEOUT),
+        agents: None,
     });
     let mut m = vm.std_module("http");
     // The text calls: the body goes in as text and comes back as lossy text.
@@ -481,7 +621,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     // A `BytesResponse` as a `Response`: the body decoded as text, lossily.
     needs(
         Cap::Net,
-        m.register_fn_named("to_text", ["response"], |response: BytesResponse| {
+        m.register_fn_named("to_text", ["response"], |cx: &mut Ctx, response: BytesResponse| {
+            cx.reserve_memory(response.body.len().saturating_mul(2));
             Response {
                 status: response.status,
                 headers: response.headers,
@@ -605,6 +746,7 @@ mod tests {
         perform_with(
             agents,
             Some(Duration::from_secs(20)),
+            None,
             "GET",
             url,
             &BTreeMap::new(),
@@ -623,6 +765,8 @@ mod tests {
             "127.1.2.3",
             "[::1]",
             "[0:0:0:0:0:0:0:1]",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:127.1.2.3]",
         ] {
             assert!(is_loopback(host), "{host}");
         }
@@ -770,5 +914,31 @@ mod tests {
             );
             first.trim().to_string()
         })
+    }
+
+    #[test]
+    fn url_credentials_are_redacted_in_errors() {
+        assert_eq!(
+            redact_url("http://user:secret@example.com/path?q=1"),
+            "http://example.com/path?q=1"
+        );
+        assert_eq!(
+            redact_url("https://token@api.example.com:8443/v1"),
+            "https://api.example.com:8443/v1"
+        );
+        assert_eq!(
+            redact_url("http://example.com/user@host?email=a@b"),
+            "http://example.com/user@host?email=a@b"
+        );
+        assert_eq!(redact_url("not a url"), "not a url");
+
+        let agents = Agents::new(None);
+        let err = get_through(&agents, "http://alice:hunter2@127.0.0.1:1/secret")
+            .err()
+            .expect("connection refused");
+        let msg = err.message();
+        assert!(!msg.contains("alice"), "{msg}");
+        assert!(!msg.contains("hunter2"), "{msg}");
+        assert!(msg.contains("http://127.0.0.1:1/secret"), "{msg}");
     }
 }
