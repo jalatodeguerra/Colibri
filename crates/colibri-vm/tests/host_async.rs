@@ -684,6 +684,13 @@ fn a_patch_with_the_same_host_functions_lets_the_parked_call_finish_on_its_old_b
     assert_eq!(int(&v), 8, "a new call runs the new body");
 }
 
+/// Whether the exit stress is on (`COLIBRI_TEST_NATIVE_STRESS`): native code then leaves after a
+/// few instructions, so the counters of direct calls and exits say nothing.
+#[cfg(feature = "native")]
+fn stressed() -> bool {
+    std::env::var_os("COLIBRI_TEST_NATIVE_STRESS").is_some()
+}
+
 /// What the reload test's worker adds up, and the counters of the native tier.
 #[cfg(feature = "native")]
 fn reload_run(mode: colibri_vm::NativeMode, patch: bool) -> (String, colibri_vm::NativeStats) {
@@ -727,7 +734,7 @@ fn a_reload_while_the_caller_is_compiled_sends_its_calls_to_the_new_body() {
     // Two direct calls before the patch is not what the test needs; one after it is: the compiled
     // frame is the old one, and its call site holds a cache from before the reload.
     let (_, unpatched) = reload_run(NativeMode::Always, false);
-    assert!(unpatched.fast_calls >= 1, "{unpatched:?}");
+    assert!(stressed() || unpatched.fast_calls >= 1, "{unpatched:?}");
 }
 
 /// Compiled recursion inside a host callback on a coroutine's small host stack: the native stack
@@ -772,8 +779,11 @@ fn deep_compiled_recursion_in_a_host_callback_on_a_small_host_stack_gives_the_sa
     assert_eq!(on_result, Some(30000));
     // Most calls were direct, and the stack ran out several times: each time the native frames
     // were left and the interpreter went on with heap frames.
-    assert!(stats.fast_calls > 0 && stats.entries > 0, "{stats:?}");
-    assert!(stats.exits > 0, "the host stack never ran out: {stats:?}");
+    assert!(stats.entries > 0, "{stats:?}");
+    assert!(
+        stressed() || (stats.fast_calls > 0 && stats.exits > 0),
+        "the host stack never ran out: {stats:?}"
+    );
 }
 
 // ---- issue 93: a switch at the deepest point a stack has reached ----
