@@ -304,6 +304,10 @@ const OS: Table = &[
         "Sets a variable for this program: `os.env` and `os.vars` give the new value from then on, and the programs it starts (`process`) get it. It changes the program's own view only: the environment of the operating-system process, which other programs and the shell that started it see, is not touched, and a thread task does not see it: it starts from the environment of the process, not from the `set_env` calls of the code that started it.",
     ),
     (
+        "unset_env",
+        "Removes a variable for this program, as `set_env` sets one: `os.env` gives `none` and `os.vars` leaves it out from then on, and the programs it starts (`process`) do not get it, even when the process's own environment has it (a later `set_env` brings it back). It changes the program's own view only: the environment of the operating-system process is not touched, and a thread task does not see it. Unsetting a variable that is not set does nothing.",
+    ),
+    (
         "args",
         "The arguments of the program: what the host handed it, in order. The module `args` has a parser for them.",
     ),
@@ -320,6 +324,10 @@ const OS: Table = &[
     (
         "cpu_count",
         "The number of threads this program can run at once, at least 1: what the system lets the process use (the CPU affinity and the container's CPU limit), which can be less than the machine has. A program that starts tasks for a fixed amount of work can size its pool from it.",
+    ),
+    (
+        "pid",
+        "The id of the running process, as the operating system numbers it (the same number `ps` or the task manager shows), for a PID file or a log line. It works on every system and needs no capability. A program started by `process` has its own id, which `Child.id()` gives.",
     ),
     (
         "platform",
@@ -1455,6 +1463,14 @@ const TOML: Table = &[
     (
         "decode",
         "Reads TOML text as a value of the type `T`, with the rules of `json.decode`: `toml.decode[Config](text)`.",
+    ),
+    (
+        "encode",
+        "Writes a struct, a `Map[str, V]` or a `json.Value` table as a TOML document, with the rules of `json.encode`: field names or their `@rename`, `@skip` and `@skip_none`, enums, `Option` and `json.Value` work the same, and `toml.decode` reads the text back. The document is a table, so a value of another kind (a number, a string, a list) is an `Error.Unsupported`, as is a `none` inside a list, a `nan` or an infinity, an integer that does not fit 64 bits, a class, and a `Map` whose keys are not `str`. A `none` field of a table is left out (TOML has no null; `decode` reads the missing key as `none`). A date or time read by `parse` is a string, so it is written as a quoted string, not as a TOML date (a document read and written back changes the type of such a value). A `datetime.DateTime` is a struct and becomes a table of its fields (`year`, `month`, ...), which `decode` reads back, not a TOML date.",
+    ),
+    (
+        "pretty",
+        "Like `encode`, with the items of a list on lines of their own.",
     ),
 ];
 

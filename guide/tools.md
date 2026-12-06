@@ -114,7 +114,10 @@ the language client, and a debugger. It needs `colibri` on your `PATH` (or the s
 The Zed extension in [`editors/zed`](../editors/zed/README.md) has highlighting and the language
 client. Any other editor with an LSP client can run `colibri lsp` as the server for `.colibri`
 files. For a program that is embedded in a Rust
-host, the extension's `colibri.interfaces` setting lists the host's `.cbi` files.
+host, the extension's `colibri.interfaces` setting lists the host's `.cbi` files. A host that
+wants completions, hover and diagnostics in its own editor widget, with no protocol, uses the
+analysis as a library (`colibri_lsp::Analysis`; see
+[Embedding](embedding.md#completions-and-diagnostics-in-your-own-editor)).
 
 ## The REPL
 

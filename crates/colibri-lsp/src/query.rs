@@ -1,0 +1,265 @@
+//! What the language server answers about one document, at the level of byte offsets and with
+//! no protocol in it: the server turns positions and URIs around these functions, and
+//! [`crate::Analysis`] hands them to a host as they are.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use colibri_syntax::{FileId, Severity};
+use lsp_types::CompletionItem;
+
+use crate::analysis::{Analysis, Overlay, Settings, analyze};
+use crate::completion::{self, Env, Kind};
+use crate::rename;
+use crate::resolve::{DefKind, Target, resolve};
+
+/// A diagnostic of a file with its places as spans, before they are given a protocol.
+pub struct Note {
+    pub span: colibri_syntax::Span,
+    pub severity: Severity,
+    /// The message, with the hint after it.
+    pub message: String,
+    /// Unused code, shown faded.
+    pub unnecessary: bool,
+    /// A use of a deprecated name, shown struck through.
+    pub deprecated: bool,
+    pub related: Vec<(colibri_syntax::Span, String)>,
+}
+
+/// The diagnostics of `analysis` that are in `file`.
+pub fn notes(analysis: &Analysis, file: FileId) -> Vec<Note> {
+    analysis
+        .diagnostics
+        .iter()
+        .filter(|d| d.span.file == file)
+        .map(|d| {
+            let mut message = d.message.clone();
+            if let Some(hint) = &d.hint {
+                message.push_str("\nhint: ");
+                message.push_str(hint);
+            }
+            let warning = d.severity == Severity::Warning;
+            Note {
+                span: d.span,
+                severity: d.severity,
+                message,
+                unnecessary: warning
+                    && (d.message.starts_with("unused variable")
+                        || d.message.starts_with("unused import")),
+                deprecated: warning && is_deprecation_warning(&d.message),
+                related: d.labels.clone(),
+            }
+        })
+        .collect()
+}
+
+/// What hover shows: Markdown, and the bytes of the text it is about.
+pub struct HoverText {
+    pub markdown: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Hover at a byte offset of the file `path` of `analysis`.
+pub fn hover(analysis: &Analysis, path: &Path, offset: usize) -> Option<HoverText> {
+    let Some((_, fact)) = fact_at(analysis, path, offset) else {
+        return type_hover(analysis, path, offset);
+    };
+    let mut value = format!("```colibri\n{}\n```", fact.text);
+    if let Some(message) = fact.def.and_then(|d| analysis.insight.deprecation(d)) {
+        value.push_str("\n\n**Deprecated**");
+        if !message.is_empty() {
+            value.push_str(&format!(": {message}"));
+        }
+    }
+    Some(HoverText {
+        markdown: value,
+        start: fact.span.start as usize,
+        end: fact.span.end as usize,
+    })
+}
+
+/// Where a name is defined.
+pub struct Definition {
+    pub file: FileId,
+    pub path: PathBuf,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// The definition of the name at a byte offset. Nothing for a standard module written in
+/// Colibri (it is not a file anyone can open).
+pub fn definition(analysis: &Analysis, path: &Path, offset: usize) -> Option<Definition> {
+    let (_, fact) = fact_at(analysis, path, offset)?;
+    let def = fact.def?;
+    if !analysis.sources.contains(def.file) || analysis.is_std_file(def.file) {
+        return None;
+    }
+    Some(Definition {
+        file: def.file,
+        path: analysis.path_of(def.file),
+        start: def.start as usize,
+        end: def.end as usize,
+    })
+}
+
+/// The fact at a byte offset of a file: the file and the fact.
+fn fact_at(
+    analysis: &Analysis,
+    path: &Path,
+    offset: usize,
+) -> Option<(FileId, colibri_check::insight::Fact)> {
+    let file = analysis.file_of(path)?;
+    let text = analysis.sources.text(file);
+    let (start, word) = word_at(text, offset);
+    let fact = analysis.insight.at(file, start, word)?.clone();
+    Some((file, fact))
+}
+
+/// Hover on a type name the checker has no fact for (one written in an annotation, such
+/// as `kind: fs.Error`): what the name denotes.
+fn type_hover(analysis: &Analysis, path: &Path, offset: usize) -> Option<HoverText> {
+    let file = analysis.file_of(path)?;
+    let offset = offset as u32;
+    let res = resolve(analysis, None);
+    let occ = &res.occs[rename::occ_at(&res, file, offset)?];
+    let shown = match &occ.target {
+        Target::Def(d) => {
+            let info = res.defs.get(d)?;
+            if info.kind != DefKind::Type {
+                return None;
+            }
+            let items = analysis.program.files.get(info.module)?.items.iter();
+            let keyword = items.filter_map(|top| match top {
+                colibri_syntax::ast::TopLevel::Item(i) => Some(&i.kind),
+                colibri_syntax::ast::TopLevel::Stmt(_) => None,
+            });
+            let mut word = "type";
+            for kind in keyword {
+                use colibri_syntax::ast::{ItemKind, StructKind};
+                match kind {
+                    ItemKind::Struct(s) if s.name.span == *d => {
+                        word = if s.kind == StructKind::Class {
+                            "class"
+                        } else {
+                            "struct"
+                        };
+                    }
+                    ItemKind::Enum(e) if e.name.span == *d => word = "enum",
+                    ItemKind::Interface(i) if i.name.span == *d => word = "interface",
+                    _ => {}
+                }
+            }
+            format!("{word} {}", info.name)
+        }
+        Target::External(name) => {
+            let name = name.strip_prefix("std.").unwrap_or(name);
+            let last = name.rsplit('.').next()?;
+            if !last.chars().next()?.is_uppercase() {
+                return None;
+            }
+            name.to_string()
+        }
+    };
+    let span = occ.span;
+    Some(HoverText {
+        markdown: format!("```colibri\n{shown}\n```"),
+        start: span.start as usize,
+        end: span.end as usize,
+    })
+}
+
+/// The completions at a byte offset of `text`, the document `path`: `latest` is the analysis
+/// of the document as it is, `good` the last one that had types, with its text, and `buffers`
+/// the unsaved texts the program is read from (and nothing from the disk when `settings.sealed`).
+pub fn completions(
+    path: &Path,
+    text: &str,
+    offset: usize,
+    latest: Option<&Analysis>,
+    good: Option<(&str, &Analysis)>,
+    buffers: &HashMap<PathBuf, String>,
+    settings: &Settings,
+) -> Option<Vec<CompletionItem>> {
+    let Some(ctx) = completion::context(text, offset) else {
+        return Some(Vec::new());
+    };
+    let items = match &ctx.kind {
+        Kind::Member {
+            receiver,
+            line_start,
+        } => {
+            // The file does not parse at the cursor: check it with the dot and the word
+            // taken out, so that the receiver is an expression of its own.
+            let repaired = completion::repair(text, &ctx)?;
+            let mut buffers = buffers.clone();
+            buffers.insert(path.to_path_buf(), repaired.clone());
+            let overlay = if settings.sealed {
+                Overlay::sealed(&buffers)
+            } else {
+                Overlay::new(&buffers)
+            };
+            let (analysis, _) = analyze(path, &overlay, settings);
+            let env = Env {
+                path,
+                analysis: &analysis,
+                text: &repaired,
+                good,
+            };
+            completion::member_items(&env, *receiver, *line_start)
+        }
+        Kind::DotVariant | Kind::Ident => {
+            let env = Env {
+                path,
+                analysis: latest?,
+                text,
+                good,
+            };
+            completion::ident_items(&env, offset, &ctx)
+        }
+    };
+    Some(items)
+}
+
+/// The identifier around a byte offset: where it starts (or `offset` if there is none) and
+/// the word.
+pub fn word_at(text: &str, offset: usize) -> (u32, &str) {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut offset = offset.min(text.len());
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let start = text[..offset]
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| is_word(*c))
+        .last()
+        .map_or(offset, |(i, _)| i);
+    let end = text[offset..]
+        .char_indices()
+        .find(|(_, c)| !is_word(*c))
+        .map_or(text.len(), |(i, _)| offset + i);
+    (start as u32, &text[start..end])
+}
+
+/// Whether `message` is the checker's warning about a use of a `@deprecated` item.
+fn is_deprecation_warning(message: &str) -> bool {
+    message.starts_with('`')
+        && (message.ends_with("` is deprecated") || message.contains("` is deprecated: "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_word_under_the_cursor() {
+        let text = "let ab_1 = é+x";
+        assert_eq!(word_at(text, 5), (4, "ab_1"));
+        assert_eq!(word_at(text, 8), (4, "ab_1"));
+        assert_eq!(word_at(text, 9), (9, ""));
+        let e = text.find('é').unwrap();
+        assert_eq!(word_at(text, e), (e as u32, "é"));
+        assert_eq!(word_at(text, text.len()), (text.len() as u32 - 1, "x"));
+    }
+}

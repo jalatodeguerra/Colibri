@@ -128,6 +128,12 @@ const GATED: &[(&str, &str, &str, colibri::Cap)] = &[
         "os.set_env(\"A\", \"b\")",
         colibri::Cap::Os,
     ),
+    (
+        "os",
+        "os.unset_env",
+        "os.unset_env(\"A\")",
+        colibri::Cap::Os,
+    ),
     ("os", "os.exit", "os.exit(0)", colibri::Cap::Os),
     ("os", "os.temp_dir", "os.temp_dir()", colibri::Cap::Os),
     ("os", "os.cwd", "os.cwd()", colibri::Cap::Os),
@@ -777,6 +783,43 @@ fn a_child_of_a_fixed_environment_gets_that_environment_and_nothing_of_the_hosts
     let mut vars: Vec<&str> = contents.lines().filter(|l| !l.is_empty()).collect();
     vars.sort_unstable();
     assert_eq!(vars, ["K=fixed", "L=overridden", "M=option"]);
+}
+
+// Unix only: `/usr/bin/env` lists the child's environment. A variable the program unset is not in it, whether the process or the fixed environment has it, and a later `set_env` brings it back.
+#[cfg(unix)]
+#[test]
+fn a_child_does_not_see_an_unset_variable() {
+    let (mut vm, out) = vm_with(
+        StdConfig {
+            env: EnvSource::Fixed(BTreeMap::from([
+                ("K".to_string(), "kept".to_string()),
+                ("L".to_string(), "dropped".to_string()),
+            ])),
+            ..StdConfig::default()
+        },
+        &[colibri::Cap::Os],
+    );
+    run(
+        &mut vm,
+        "import process\nimport os\nfn main() {\n    os.unset_env(\"L\")\n    os.unset_env(\"PATH\")\n    print(os.env(\"L\"))\n    let r = process.run(\"/usr/bin/env\", []) or |e| { panic(e.message()) }\n    print(r.stdout)\n    os.set_env(\"L\", \"back\")\n    let r = process.run(\"/usr/bin/env\", []) or |e| { panic(e.message()) }\n    print(r.stdout)\n}\n",
+    )
+    .unwrap();
+    let contents = out.contents();
+    let mut parts = contents.split("\n\n");
+    assert_eq!(parts.next().unwrap(), "none\nK=kept");
+    assert_eq!(parts.next().unwrap().trim_end(), "K=kept\nL=back");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_child_of_the_process_environment_does_not_see_an_unset_variable() {
+    let (mut vm, out) = vm(&[colibri::Cap::Os]);
+    run(
+        &mut vm,
+        "import process\nimport os\nfn main() {\n    print(os.env(\"HOME\") != none)\n    os.unset_env(\"HOME\")\n    print(os.env(\"HOME\"))\n    print(os.vars().contains_key(\"HOME\"))\n    let r = process.shell(\"echo [$HOME]\") or |e| { panic(e.message()) }\n    print(r.stdout)\n}\n",
+    )
+    .unwrap();
+    assert_eq!(out.contents(), "true\nnone\nfalse\n[]\n\n");
 }
 
 // Unix only: a signal that ends a program exists only on Unix (Windows has exit codes only).

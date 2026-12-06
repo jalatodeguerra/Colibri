@@ -708,6 +708,58 @@ fn main() {
 }
 ```
 
+## An interactive console
+
+`colibri repl` keeps a session between entries: declarations and `let` bindings stay defined, an
+expression entry shows its value and type. A host that has a
+console of its own (an editor pane, a debug window) gets the same session from `colibri::Repl`
+instead of porting it. `Repl::new(vm)` starts a session on a `Vm` (build the `Vm` with the host
+functions and modules the console should reach), and `eval(entry)` runs one entry:
+
+- an entry that is one expression gives `Some("= 3 : int")`; any other entry gives `None`;
+- an error comes back as a `ReplError` whose text is the rendered diagnostics, pointing into what
+  was typed. An entry runs top to bottom in pieces (a `let` that follows a statement starts a new
+  one, so that it sees what the statement did), and a failure stops it there: the pieces before
+  keep what they defined and did, and only the failing piece is dropped;
+- warnings are in `ReplOutput::notes` and come first in `eval`'s text; `set_warning_sink` gets them
+  as soon as they are found, before the entry runs, which is how `colibri repl` orders its output;
+- coroutines that are due do not run inside `eval`: call `run_due()` after each entry (or on a
+  timer), once you have shown the value. A coroutine that panics comes back as its error;
+- `eval_full` gives the value in parts (`ReplValue { value, ty }`) and the warnings of the entry;
+- `Repl::is_complete(text)` says whether the text typed so far is a whole entry, for a console
+  that reads line by line and keeps reading while a bracket, a string or a trailing operator is
+  open (`colibri repl` also submits on an empty line);
+- `type_of(expr)`, `load(source)`, `reset()` and `run_event_loop()` are `:type`, `:load`, `:reset`
+  and `:run`. Reading lines, history and the `:commands` are yours: nothing is printed by the
+  `Repl`, and what the script `print`s goes where the `Vm`'s `stdout` goes.
+
+`run_due` runs the coroutines that are due on the `Vm`'s clock since the previous call, so a
+`wait` started in one entry advances later. A `Repl` is not `Send`, and the `Vm` it holds must not
+be given `session_*` calls by hand (`reset` starts over).
+
+```rust
+use colibri_runtime as colibri;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut vm = colibri::Vm::builder().build();
+    vm.register_fn("host_answer", || 42i64)?;
+    let mut repl = colibri::Repl::new(vm)?;
+
+    assert_eq!(repl.eval("let x = host_answer()")?, None);
+    assert_eq!(repl.eval("x + 1")?.as_deref(), Some("= 43 : int"));
+
+    // A line that leaves a bracket open continues on the next one.
+    assert!(!colibri::Repl::is_complete("fn twice(n: int) -> int {"));
+    repl.eval("fn twice(n: int) -> int {\n  return n * 2\n}")?;
+    assert_eq!(repl.eval("twice(x)")?.as_deref(), Some("= 84 : int"));
+
+    // An error leaves what was defined before it alone.
+    assert!(repl.eval("x + \"a\"").is_err());
+    assert_eq!(repl.eval("x")?.as_deref(), Some("= 42 : int"));
+    Ok(())
+}
+```
+
 ## Interface files
 
 `colibri check` and the editor know nothing of the functions you registered, so a script that calls
@@ -729,6 +781,25 @@ fn main() -> Result<(), colibri::Error> {
     Ok(())
 }
 ```
+
+## Completions and diagnostics in your own editor
+
+A host that shows Colibri code (a notes app, a console with its own input box) can ask the
+language server's analysis directly, without running the protocol over an in-memory connection.
+The `colibri-lsp` crate has `colibri_lsp::Analysis`: `Analysis::new(Options::new()
+.interface_text(vm.interface_text()))` takes the host's interfaces (the same `.cbi` text that
+[`colibri check --interface`](#interface-files) and the server's `initializationOptions` take;
+`interface_file(path)` reads one from disk, and a host module has its own text,
+`vm.module("physics").interface_text()`), and then `diagnostics(source)`, `hover(source, offset)`,
+`definition(source, offset)` and `completions(source, offset)` answer about a source text that
+is checked as one script. The last text is kept, so the four questions about one text check it
+once. `interface_problems()` lists interfaces that could not be read.
+
+Offsets are **byte offsets into the UTF-8 source** everywhere, in and out (an offset inside a
+character is moved back to its start). `position_of(source, offset)` and `offset_at(source, line,
+column)` convert to and from the zero-based line and UTF-16 column the protocol and most editor
+widgets count. The results are plain Rust types (`Diagnostic`, `Hover`, `Completion`) with no protocol type in
+them. `colibri lsp` uses the same functions.
 
 ## Running a script's tests from the host
 

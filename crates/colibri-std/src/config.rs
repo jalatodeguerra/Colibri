@@ -454,8 +454,9 @@ pub(crate) struct State {
     pub clock: Box<dyn Clock>,
     pub args: Vec<String>,
     pub env: EnvSource,
-    /// `os.set_env` writes here, never to the process: reads see it first.
-    pub env_overrides: BTreeMap<String, String>,
+    /// `os.set_env` and `os.unset_env` write here, never to the process: reads see it first. `None`
+    /// is a variable that was unset, hidden whatever the process or the fixed environment has.
+    pub env_overrides: BTreeMap<String, Option<String>>,
     pub temp_dir: Option<PathBuf>,
     pub program_dir: Option<PathBuf>,
     pub stdin: Option<Box<dyn BufRead>>,
