@@ -807,6 +807,17 @@ column)` convert to and from the zero-based line and UTF-16 column the protocol 
 widgets count. The results are plain Rust types (`Diagnostic`, `Hover`, `Completion`) with no protocol type in
 them. `colibri lsp` uses the same functions.
 
+A `Completion` has the `label` shown in the list, the `kind` (the protocol's kinds, `Constant` and
+`Value` among them, so icons match an editor's), the `detail`, `sort_text`, `deprecated`, and
+`insert_text` with `insert_format` (`PlainText` or `Snippet`) for the text to insert when it is not
+the label (`None` means the label; the server offers plain names today, so it is `None` until it
+offers more). An `Analysis` is `Send`: make it on one thread and use it on another (not at the
+same time), or keep it behind a `Mutex`. Checking recurses with the nesting of the source and
+counts the native stack it uses: it stops with a diagnostic at `Options::stack_budget` (1 MiB by
+default, which every thread has), so a UI thread is safe with the default; to check deeper
+programs raise the budget and run on a thread with that much stack to spare (`colibri` checks on a
+256 MiB thread with a 240 MiB budget).
+
 ## Running a script's tests from the host
 
 A script's `test "name" { ... }` blocks are skipped when it runs, and `colibri test` cannot know

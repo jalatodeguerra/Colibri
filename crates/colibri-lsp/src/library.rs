@@ -32,7 +32,6 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use colibri_check::DEFAULT_STACK_BUDGET;
@@ -43,7 +42,7 @@ use crate::analysis::{self as checker, Overlay, Settings, canon};
 use crate::convert::LineIndex;
 use crate::query;
 
-use lsp_types::{CompletionItem, CompletionItemKind, CompletionItemTag};
+use lsp_types::{CompletionItem, CompletionItemKind, CompletionItemTag, InsertTextFormat};
 
 /// An interface (`.cbi`) that describes a host's modules and functions, as
 /// `Vm::interface_text` writes it.
@@ -105,15 +104,22 @@ pub enum Severity {
     Warning,
 }
 
-/// What a [`Completion`] is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a [`Completion`] is: the kinds of the language server protocol, so that a host's icons
+/// are the ones an editor shows. The server itself offers `Keyword`, `Variable`, `Function`,
+/// `Method`, `Field`, `Module`, `Struct`, `Class`, `Enum`, `EnumMember`, `Interface` and
+/// `TypeParameter`; the others are kept when an item carries them, and a kind the protocol adds
+/// later is `Other`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum CompletionKind {
+    Text,
     Keyword,
     Variable,
     Function,
     Method,
+    Constructor,
     Field,
+    Property,
     Module,
     Struct,
     Class,
@@ -121,14 +127,36 @@ pub enum CompletionKind {
     EnumMember,
     Interface,
     TypeParameter,
+    Constant,
+    Value,
+    Unit,
+    Event,
+    Operator,
+    Reference,
+    Snippet,
+    File,
+    Folder,
+    Color,
     Other,
+}
+
+/// How the text a [`Completion`] inserts is to be read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InsertFormat {
+    /// Inserted as it is.
+    #[default]
+    PlainText,
+    /// A snippet: `$1`, `${1:name}` and `$0` are tab stops and placeholders, as in the language
+    /// server protocol.
+    Snippet,
 }
 
 /// One thing that can be written at a place.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Completion {
-    /// The name, which is also what to insert.
+    /// The name shown in the list.
     pub label: String,
     pub kind: CompletionKind,
     /// The signature or type, when there is one.
@@ -137,25 +165,56 @@ pub struct Completion {
     pub deprecated: bool,
     /// What to sort by (the best matches have the smallest).
     pub sort_text: String,
+    /// The text to insert when it is not the label (the protocol's `insertText`: a call with its
+    /// parentheses, a snippet). `None`: insert the label.
+    pub insert_text: Option<String>,
+    /// How `insert_text` is to be read (the protocol's `insertTextFormat`).
+    pub insert_format: InsertFormat,
+}
+
+/// The protocol's kinds and the library's.
+const KINDS: &[(CompletionItemKind, CompletionKind)] = &[
+    (CompletionItemKind::TEXT, CompletionKind::Text),
+    (CompletionItemKind::KEYWORD, CompletionKind::Keyword),
+    (CompletionItemKind::VARIABLE, CompletionKind::Variable),
+    (CompletionItemKind::FUNCTION, CompletionKind::Function),
+    (CompletionItemKind::METHOD, CompletionKind::Method),
+    (CompletionItemKind::CONSTRUCTOR, CompletionKind::Constructor),
+    (CompletionItemKind::FIELD, CompletionKind::Field),
+    (CompletionItemKind::PROPERTY, CompletionKind::Property),
+    (CompletionItemKind::MODULE, CompletionKind::Module),
+    (CompletionItemKind::STRUCT, CompletionKind::Struct),
+    (CompletionItemKind::CLASS, CompletionKind::Class),
+    (CompletionItemKind::ENUM, CompletionKind::Enum),
+    (CompletionItemKind::ENUM_MEMBER, CompletionKind::EnumMember),
+    (CompletionItemKind::INTERFACE, CompletionKind::Interface),
+    (
+        CompletionItemKind::TYPE_PARAMETER,
+        CompletionKind::TypeParameter,
+    ),
+    (CompletionItemKind::CONSTANT, CompletionKind::Constant),
+    (CompletionItemKind::VALUE, CompletionKind::Value),
+    (CompletionItemKind::UNIT, CompletionKind::Unit),
+    (CompletionItemKind::EVENT, CompletionKind::Event),
+    (CompletionItemKind::OPERATOR, CompletionKind::Operator),
+    (CompletionItemKind::REFERENCE, CompletionKind::Reference),
+    (CompletionItemKind::SNIPPET, CompletionKind::Snippet),
+    (CompletionItemKind::FILE, CompletionKind::File),
+    (CompletionItemKind::FOLDER, CompletionKind::Folder),
+    (CompletionItemKind::COLOR, CompletionKind::Color),
+];
+
+impl CompletionKind {
+    /// The library's kind for a protocol kind.
+    fn of(kind: Option<CompletionItemKind>) -> CompletionKind {
+        kind.and_then(|k| KINDS.iter().find(|(lsp, _)| *lsp == k))
+            .map_or(CompletionKind::Other, |&(_, kind)| kind)
+    }
 }
 
 impl Completion {
     fn from_item(item: CompletionItem) -> Completion {
-        let kind = match item.kind {
-            Some(k) if k == CompletionItemKind::KEYWORD => CompletionKind::Keyword,
-            Some(k) if k == CompletionItemKind::VARIABLE => CompletionKind::Variable,
-            Some(k) if k == CompletionItemKind::FUNCTION => CompletionKind::Function,
-            Some(k) if k == CompletionItemKind::METHOD => CompletionKind::Method,
-            Some(k) if k == CompletionItemKind::FIELD => CompletionKind::Field,
-            Some(k) if k == CompletionItemKind::MODULE => CompletionKind::Module,
-            Some(k) if k == CompletionItemKind::STRUCT => CompletionKind::Struct,
-            Some(k) if k == CompletionItemKind::CLASS => CompletionKind::Class,
-            Some(k) if k == CompletionItemKind::ENUM => CompletionKind::Enum,
-            Some(k) if k == CompletionItemKind::ENUM_MEMBER => CompletionKind::EnumMember,
-            Some(k) if k == CompletionItemKind::INTERFACE => CompletionKind::Interface,
-            Some(k) if k == CompletionItemKind::TYPE_PARAMETER => CompletionKind::TypeParameter,
-            _ => CompletionKind::Other,
-        };
+        let kind = CompletionKind::of(item.kind);
         Completion {
             sort_text: item.sort_text.unwrap_or_else(|| item.label.clone()),
             label: item.label,
@@ -164,6 +223,12 @@ impl Completion {
             deprecated: item
                 .tags
                 .is_some_and(|t| t.contains(&CompletionItemTag::DEPRECATED)),
+            insert_text: item.insert_text,
+            insert_format: if item.insert_text_format == Some(InsertTextFormat::SNIPPET) {
+                InsertFormat::Snippet
+            } else {
+                InsertFormat::PlainText
+            },
         }
     }
 }
@@ -206,17 +271,25 @@ pub struct Hover {
 /// The analysis of one source text after another, with the host's interfaces known.
 ///
 /// The last text is kept, so asking for diagnostics, hover and completions of the same text
-/// checks it once. It is not `Send`: keep it on the thread that made it.
+/// checks it once.
+///
+/// An `Analysis` is `Send` (it can be made on one thread and used on another, one thread at a
+/// time; it is not `Sync`), so a host can keep it behind a lock or hand it to a worker thread.
+///
+/// Checking recurses with the nesting of the source, so it counts the native stack it uses and
+/// stops with a diagnostic at [`Options::stack_budget`], 1 MiB by default, which any thread has.
+/// To check deeper programs raise the budget and run on a thread with that much stack to spare
+/// (`colibri` itself checks on a 256 MiB thread with a budget of 240 MiB).
 pub struct Analysis {
     settings: Settings,
     /// The interfaces given as text, and the text being analysed, by canonical path.
     buffers: HashMap<PathBuf, Arc<str>>,
     doc: PathBuf,
     /// The last text checked, and the result.
-    latest: Option<(Arc<str>, Rc<checker::Analysis>)>,
+    latest: Option<(Arc<str>, Arc<checker::Analysis>)>,
     /// The last result that had types, with its text: what completion falls back on while the
     /// source does not check.
-    good: Option<(Arc<str>, Rc<checker::Analysis>)>,
+    good: Option<(Arc<str>, Arc<checker::Analysis>)>,
     problems: Vec<String>,
 }
 
@@ -277,7 +350,7 @@ impl Analysis {
     }
 
     /// Checks `source`, unless it is the text checked last.
-    fn check(&mut self, source: &str) -> Rc<checker::Analysis> {
+    fn check(&mut self, source: &str) -> Arc<checker::Analysis> {
         if let Some((text, analysis)) = &self.latest
             && &**text == source
         {
@@ -293,7 +366,7 @@ impl Analysis {
                 self.problems.push(shown);
             }
         }
-        let analysis = Rc::new(analysis);
+        let analysis = Arc::new(analysis);
         if !analysis.insight.facts().is_empty() {
             self.good = Some((Arc::clone(&source), analysis.clone()));
         }
@@ -392,4 +465,74 @@ pub fn position_of(source: &str, offset: usize) -> (u32, u32) {
 /// past the last line, the end of the text).
 pub fn offset_at(source: &str, line: u32, column: u32) -> usize {
     LineIndex::new(source).offset(Position::new(line, column))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(kind: CompletionItemKind) -> CompletionItem {
+        CompletionItem {
+            label: "x".to_string(),
+            kind: Some(kind),
+            ..CompletionItem::default()
+        }
+    }
+
+    /// The protocol numbers its kinds 1 to 25: each is a kind of the library, and no two share
+    /// one (a host's icons follow the kind).
+    #[test]
+    fn every_protocol_kind_keeps_its_own_kind() {
+        let mut seen = std::collections::HashSet::new();
+        for n in 1..=25 {
+            let kind: CompletionItemKind = serde_json::from_value(serde_json::json!(n)).unwrap();
+            let got = Completion::from_item(item(kind)).kind;
+            assert_ne!(got, CompletionKind::Other, "protocol kind {n}");
+            assert!(seen.insert(got), "protocol kind {n} shares {got:?}");
+        }
+        assert_eq!(
+            Completion::from_item(item(CompletionItemKind::CONSTANT)).kind,
+            CompletionKind::Constant
+        );
+        assert_eq!(
+            Completion::from_item(item(CompletionItemKind::VALUE)).kind,
+            CompletionKind::Value
+        );
+        // A kind the protocol does not have (yet), or none, is `Other`.
+        let later: CompletionItemKind = serde_json::from_value(serde_json::json!(99)).unwrap();
+        assert_eq!(
+            Completion::from_item(item(later)).kind,
+            CompletionKind::Other
+        );
+        let none = CompletionItem {
+            label: "x".to_string(),
+            ..CompletionItem::default()
+        };
+        assert_eq!(Completion::from_item(none).kind, CompletionKind::Other);
+    }
+
+    #[test]
+    fn insert_text_and_its_format_come_from_the_item() {
+        let plain = Completion::from_item(item(CompletionItemKind::FUNCTION));
+        assert_eq!(plain.insert_text, None);
+        assert_eq!(plain.insert_format, InsertFormat::PlainText);
+        let call = CompletionItem {
+            label: "double".to_string(),
+            insert_text: Some("double(${1:n})$0".to_string()),
+            insert_text_format: Some(InsertTextFormat::SNIPPET),
+            ..item(CompletionItemKind::FUNCTION)
+        };
+        let call = Completion::from_item(call);
+        assert_eq!(call.label, "double");
+        assert_eq!(call.insert_text.as_deref(), Some("double(${1:n})$0"));
+        assert_eq!(call.insert_format, InsertFormat::Snippet);
+        let text = CompletionItem {
+            insert_text: Some("x()".to_string()),
+            insert_text_format: Some(InsertTextFormat::PLAIN_TEXT),
+            ..item(CompletionItemKind::FUNCTION)
+        };
+        let text = Completion::from_item(text);
+        assert_eq!(text.insert_text.as_deref(), Some("x()"));
+        assert_eq!(text.insert_format, InsertFormat::PlainText);
+    }
 }

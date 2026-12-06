@@ -1,7 +1,7 @@
 //! Checking the package a document belongs to, with unsaved buffers laid over the files on
 //! disk, and keeping what hover and definition need.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -217,9 +217,9 @@ pub struct Analysis {
     /// not on disk, so no URI names them, nothing is published for them and nothing in them
     /// is edited.
     std_files: HashSet<FileId>,
-    resolved: OnceCell<crate::resolve::Resolution>,
-    line_starts: Vec<OnceCell<Vec<usize>>>,
-    docs: OnceCell<HashMap<Span, String>>,
+    resolved: OnceLock<crate::resolve::Resolution>,
+    line_starts: Vec<OnceLock<Vec<usize>>>,
+    docs: OnceLock<HashMap<Span, String>>,
 }
 
 /// How much work the server on this thread has done: what the tests that bound the cost of a
@@ -268,7 +268,7 @@ impl Analysis {
             .filter(|(_, meta)| meta.std)
             .map(|(file, _)| file.span.file)
             .collect();
-        let line_starts = (0..canon.len()).map(|_| OnceCell::new()).collect();
+        let line_starts = (0..canon.len()).map(|_| OnceLock::new()).collect();
         Analysis {
             sources,
             diagnostics,
@@ -279,9 +279,9 @@ impl Analysis {
             canon,
             by_path,
             std_files,
-            resolved: OnceCell::new(),
+            resolved: OnceLock::new(),
             line_starts,
-            docs: OnceCell::new(),
+            docs: OnceLock::new(),
         }
     }
 

@@ -27,7 +27,7 @@ mod signature;
 mod symbols;
 
 pub use library::{
-    Analysis, Completion, CompletionKind, Diagnostic, Hover, Interface, Options, Related, Severity,
-    offset_at, position_of,
+    Analysis, Completion, CompletionKind, Diagnostic, Hover, InsertFormat, Interface, Options,
+    Related, Severity, offset_at, position_of,
 };
 pub use server::{Config, DEBOUNCE, EXIT_WAIT, run_stdio, serve};
