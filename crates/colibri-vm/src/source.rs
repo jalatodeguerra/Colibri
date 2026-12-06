@@ -62,6 +62,10 @@ pub struct Options {
     /// Compile for a debugger (`Machine::set_debug`), with none attached.
     #[doc(hidden)] // testing only, no stability promise
     pub debug: bool,
+    /// Exit stress for the native tier (`native-test-env` builds): native code leaves for the
+    /// interpreter every this many instructions (0: never).
+    #[doc(hidden)] // testing only, no stability promise
+    pub native_stress: u32,
 }
 
 impl Default for Options {
@@ -73,6 +77,7 @@ impl Default for Options {
             no_leaf: false,
             safepoint_slice: None,
             debug: false,
+            native_stress: 0,
         }
     }
 }
@@ -186,6 +191,13 @@ pub fn run_source_native(
     }
     if let Some(mode) = mode {
         machine.set_native(mode);
+    }
+    #[cfg(feature = "native-test-env")]
+    {
+        machine.set_native_instrument(true);
+        if options.native_stress > 0 {
+            machine.set_native_stress(options.native_stress);
+        }
     }
     machine.leaf_off = options.no_leaf;
     machine.set_debug(options.debug);
