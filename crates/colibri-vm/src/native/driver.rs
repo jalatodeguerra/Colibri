@@ -838,6 +838,46 @@ fn a_call_and_a_return_through_the_helpers_find_the_frames_of_the_records(
     records_teardown(m, &add);
 }
 
+
+thread_local! {
+    /// The address of the call descriptor `leave_with_a_record` pushes a record for.
+    static LEFT_DESC: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Native code that leaves with a record pending (compiled code settles every record on the way
+/// out; this is what the activation's net is for).
+extern "C" fn leave_with_a_record(ctx: *mut NativeCtx, _e: u32, _a: i64, _b: i64, _c: i64) -> u32 {
+    // SAFETY: as in `fake_add`; the descriptor is kept by the code that is running.
+    unsafe {
+        let desc = &*(LEFT_DESC.get() as *const CallDesc);
+        assert!(rt_push(ctx, desc) > 1);
+        (*ctx).exit_idx = 1;
+    }
+    EXIT
+}
+
+/// An activation that ends with a record pending makes its frame: nothing is lost from the stack
+/// the interpreter goes on with.
+fn an_activation_that_ends_with_a_record_makes_its_frame(m: &mut Machine, p: &Program) {
+    let (main, add, mut descs) = records_setup(m, p);
+    let mut fiber = fiber_for(m, &main);
+    let exit = ExitDesc {
+        pc: 1,
+        deopt: false,
+        flush: Box::new([]),
+    };
+    let mut c = code(leave_with_a_record, 0, vec![exit]);
+    let desc = descs.remove(0);
+    LEFT_DESC.set(&raw const *desc as usize);
+    Rc::get_mut(&mut c).expect("a new Rc")._calls.push(desc);
+    assert!(matches!(m.run_native(&mut fiber, &c, 0), Enter::Resume));
+    assert_eq!(fiber.frames.len(), 2, "the record became the callee's frame");
+    assert_eq!(fiber.frames[0].pc, 1, "after the call");
+    assert!(Rc::ptr_eq(&fiber.frames[1].chunk, &add));
+    drop(fiber);
+    records_teardown(m, &add);
+}
+
 /// Every scenario, over one machine.
 #[test]
 fn the_helpers_drive_clean() {
@@ -856,4 +896,5 @@ fn the_helpers_drive_clean() {
     a_pending_hook_panic_is_raised_with_the_frames_made(&mut m, &p);
     a_release_that_can_run_user_code_makes_the_frames_first(&mut m, &p);
     a_call_and_a_return_through_the_helpers_find_the_frames_of_the_records(&mut m, &p);
+    an_activation_that_ends_with_a_record_makes_its_frame(&mut m, &p);
 }

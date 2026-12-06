@@ -1316,3 +1316,95 @@ fn without_the_headroom_switches_at_every_offset_keep_the_stack_limit() {
     ));
     assert!(problems.is_empty(), "{problems:#?}");
 }
+
+/// A host function that calls back into Colibri while three compiled frames are live (`top`,
+/// `mid` and `leaf` are entered through the scalar entry; `leaf` calls the host function, which
+/// the interpreter does, after the chain has been made into frames). The callback runs on the
+/// same fiber, so a panic in it carries the whole stack, and the host call's own failure does too.
+#[cfg(feature = "native")]
+#[test]
+fn a_host_callback_from_a_compiled_callee_sees_every_frame_of_the_chain() {
+    use colibri_vm::NativeMode;
+    let src = "fn down(n: int) -> int {\n    if n == 0 { return 0 }\n    return 1 + down(n - 1)\n}\nfn check(n: int) -> int {\n    if n == 6 { return 1 / (n - 6) }\n    return down(n)\n}\nfn leaf(n: int) -> int {\n    dive(n % 9)\n    return n * 2\n}\nfn mid(n: int) -> int => leaf(n) + 1\nfn top(n: int) -> int => mid(n) + 1\nfn main() {\n    let mut t = 0\n    for i in 0..40 { t += top(i) }\n    print(t)\n}\n";
+    let run = |mode: NativeMode| {
+        let (mut m, p, out) = load(src, 1000);
+        m.set_native(mode);
+        let check = p.fn_by_name("check").expect("check");
+        let seen = Rc::new(RefCell::new(String::new()));
+        let s2 = Rc::clone(&seen);
+        m.set_host_fn(
+            DIVE,
+            Rc::new(
+                move |m: &mut Machine,
+                      f: &mut VmFiber,
+                      args: Vec<Value>|
+                      -> Result<Value, HostFault> {
+                    match m.call(f, check, vec![args[0].clone()]) {
+                        Ok(_) => Ok(Value::Unit),
+                        Err(e) => {
+                            let frames: Vec<String> =
+                                e.stack.iter().map(|t| t.function.clone()).collect();
+                            s2.borrow_mut().push_str(&format!("{} {frames:?}", e.message));
+                            Err(HostFault::Message(e.message))
+                        }
+                    }
+                },
+            ),
+        );
+        let mut fiber = VmFiber::new();
+        let failure = m
+            .call(&mut fiber, p.fn_by_name("main").expect("main"), vec![])
+            .err()
+            .map(|e| {
+                let frames: Vec<String> = e.stack.iter().map(|t| t.function.clone()).collect();
+                format!("{} {frames:?}", e.message)
+            });
+        let seen = seen.borrow().clone();
+        (out.text(), failure, seen, m.native_stats())
+    };
+    let (off_out, off_fail, off_seen, _) = run(NativeMode::Off);
+    let (on_out, on_fail, on_seen, stats) = run(NativeMode::Always);
+    assert_eq!(
+        (&on_out, &on_fail, &on_seen),
+        (&off_out, &off_fail, &off_seen),
+        "{stats:?}"
+    );
+    // The callback panicked once (`check(6)`), under three frames of the chain and `main`.
+    assert!(
+        off_seen.contains("[\"check\", \"dive\", \"leaf\", \"mid\", \"top\", \"main\"]"),
+        "{off_seen}"
+    );
+    assert!(stats.entries > 0, "{stats:?}");
+    assert!(stressed() || stats.fast_calls >= 10, "{stats:?}");
+}
+
+/// A chain of compiled callees is parked in a host call (`nap`, in `leaf`), the program is
+/// patched, and the chain goes on: its frames keep the old chunks, and the calls it makes after
+/// the patch run the new bodies. The chain is compiled before it parks (the first calls do not
+/// wait), so its frames are made from records when `leaf` leaves for the host call.
+#[cfg(feature = "native")]
+fn parked_chain_run(mode: colibri_vm::NativeMode) -> (String, colibri_vm::NativeStats) {
+    let src = "fn leaf(i: int) -> int {\n    let mut v = 10\n    if i == 5 { v = nap(1) }\n    return v + i + 1\n}\nfn mid(i: int) -> int => leaf(i) + 2\nfn top(i: int) -> int => mid(i) + 3\nfn worker() {\n    let mut total = 0\n    for round in 0..3 {\n        for i in 0..20 { total += top(i) }\n        print(\"round {round} {total}\")\n    }\n}\nfn main() {\n    let _c = go worker()\n}\n";
+    let (mut m, p, out) = load(src, 200);
+    m.set_native(mode);
+    m.set_host_fn(NAP, nap_impl());
+    run_main(&mut m, &p).expect("main");
+    assert_eq!(m.coroutine_slots_live(), 1, "the worker is parked in `nap`");
+    // `leaf` and `top` get new bodies while the chain is parked inside the old `leaf`.
+    let patched = check_with(&src.replace("v + i + 1", "v + i + 100").replace("mid(i) + 3", "mid(i) + 300"), HOST);
+    m.patch(&patched).expect("same host functions");
+    finish(&mut m);
+    (out.text(), m.native_stats())
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn a_chain_of_compiled_callees_parked_in_a_host_call_survives_a_reload() {
+    use colibri_vm::NativeMode;
+    let (off, _) = parked_chain_run(NativeMode::Off);
+    let (on, stats) = parked_chain_run(NativeMode::Always);
+    assert_eq!(on, off, "{stats:?}");
+    assert!(off.contains("round 2"), "{off}");
+    assert!(stats.entries > 0, "{stats:?}");
+    assert!(stressed() || stats.fast_calls >= 20, "{stats:?}");
+}

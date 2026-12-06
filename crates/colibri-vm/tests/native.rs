@@ -2690,3 +2690,73 @@ fn main() {
         assert!(on.native.entries > 0, "{:?}", on.native);
     }
 }
+
+/// A profiler samples the stack of real frames, and a compiled callee that has only a record has
+/// none: a profiled run never enters native code (the tier's policy, pinned here), and its
+/// samples are the interpreter's, `main;top;mid;leaf` and the lines they were at.
+#[test]
+fn a_profiled_run_enters_no_native_code_and_samples_the_whole_chain() {
+    let src = "fn leaf(n: int) -> int {
+    let mut a = 0
+    for i in 0..n { a += i % 3 }
+    return a
+}
+fn mid(n: int) -> int => leaf(n) + leaf(n + 1)
+fn top(n: int) -> int => mid(n) + mid(n + 2)
+fn main() {
+    let mut t = 0
+    for i in 0..60 { t += top(i) }
+    print(t)
+}
+";
+    let o = Options {
+        profile: true,
+        ..Options::default()
+    };
+    let off = run_source_native(src, &o, Some(NativeMode::Off));
+    let on = run_source_native(src, &o, Some(NativeMode::Always));
+    same(&off, &on, "profiled");
+    assert_eq!(off.profile, on.profile);
+    assert!(
+        off.profile
+            .iter()
+            .any(|(stack, _, _)| stack.ends_with(&["top".into(), "mid".into(), "leaf".into()])),
+        "{:?}",
+        off.profile
+    );
+    assert_eq!(on.native.entries, 0, "{:?}", on.native);
+    // Without the profiler the same program does run natively.
+    let plain = run_source_native(src, &Options::default(), Some(NativeMode::Always));
+    assert!(plain.native.entries > 0, "{:?}", plain.native);
+}
+
+/// A coroutine is started, and joined, by a compiled callee three frames deep: `go` and `join` are
+/// instructions native code leaves for, so the coroutine and the parked chain are made from
+/// frames, and a panic in the coroutine reaches the chain with its trace.
+#[test]
+fn coroutines_started_and_joined_inside_a_chain_of_compiled_callees() {
+    let src = "fn work(n: int) -> int {
+    if n == 11 { return 10 / (n - 11) }
+    return n * 3
+}
+fn leaf(n: int) -> int {
+    let c = go work(n)
+    return c.join() + 1
+}
+fn mid(n: int) -> int => leaf(n) + 1
+fn top(n: int) -> int => mid(n) + 1
+fn main() {
+    let mut t = 0
+    for i in 0..30 { t += top(i) }
+    print(t)
+}
+";
+    let (o, stats) = compare(src, None, 10_000);
+    assert!(o.panic.is_some(), "the coroutine panics at 11");
+    assert!(stats.entries > 0, "{stats:?}");
+    assert!(stressed() || stats.fast_calls >= 10, "{stats:?}");
+    let (off, _) = run(src, NativeMode::Off, None, 10_000);
+    for budget in (1..=off.steps + 1).step_by(7) {
+        compare(src, Some(budget), 10_000);
+    }
+}
