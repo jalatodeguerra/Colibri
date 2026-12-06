@@ -106,11 +106,14 @@ pub(crate) unsafe extern "C" fn rt_check_hooks(ctx: *mut NativeCtx) -> u32 {
     guarded(ctx, THROW, |c| {
         // SAFETY: as in `rt_entry`.
         let (machine, _, _) = unsafe { parts(c) };
+        machine.core.budget.left = c.budget;
         if machine.core.hook_panics.is_empty() {
             return 0;
         }
         c.hooks_pending = 0;
-        match machine.fold_hook_panics(Ok(Value::Unit)) {
+        let res = machine.fold_hook_panics(Ok(Value::Unit));
+        c.budget = machine.core.budget.left;
+        match res {
             Ok(_) => 0,
             Err(ctl) => {
                 c.pending = Some(ctl);
@@ -130,6 +133,7 @@ pub(crate) unsafe extern "C" fn rt_call(ctx: *mut NativeCtx, desc: *const CallDe
         // SAFETY: as in `rt_entry`.
         let desc = unsafe { &*desc };
         let (machine, fiber, base) = unsafe { parts(c) };
+        machine.core.budget.left = c.budget;
         for (i, &(reg, kind)) in desc.flush.iter().enumerate() {
             Machine::put_reg(fiber, base + usize::from(reg), kind.value(c.get(i)));
         }
@@ -139,9 +143,11 @@ pub(crate) unsafe extern "C" fn rt_call(ctx: *mut NativeCtx, desc: *const CallDe
             .and_then(|s| s.chunk.get())
             .map(Rc::clone)
         else {
+            c.budget = machine.core.budget.left;
             return CALL_RERUN;
         };
         let Some(code) = callee.native.code.borrow().clone() else {
+            c.budget = machine.core.budget.left;
             return CALL_RERUN;
         };
         let (mut steps, mut start) = (1i64, 0u32);
@@ -150,6 +156,7 @@ pub(crate) unsafe extern "C" fn rt_call(ctx: *mut NativeCtx, desc: *const CallDe
             start = 1;
         }
         let Some(entry) = code.entry_at(start) else {
+            c.budget = machine.core.budget.left;
             return CALL_RERUN;
         };
         if start >= callee.verified_len
@@ -158,16 +165,16 @@ pub(crate) unsafe extern "C" fn rt_call(ctx: *mut NativeCtx, desc: *const CallDe
             || fiber.visible_depth() >= machine.max_depth
             || stack_position().abs_diff(fiber.stack_base) > machine.native_stack_budget / 2
         {
+            c.budget = machine.core.budget.left;
             return CALL_RERUN;
         }
-        // SAFETY: `c.budget` is `machine.core.budget.left`; native code stored its counter there
-        // before the call.
-        let left = unsafe { *c.budget };
+        let left = machine.core.budget.left;
         if left - steps < 0 {
+            c.budget = left;
             return CALL_RERUN;
         }
-        // SAFETY: as above.
-        unsafe { *c.budget = left - steps };
+        machine.core.budget.left = left - steps;
+        c.budget = left - steps;
         // The caller's frame stands after the call while the callee runs, as in the interpreter.
         if let Some(top) = fiber.frames.last_mut() {
             top.pc = desc.pc + 1;
@@ -179,7 +186,11 @@ pub(crate) unsafe extern "C" fn rt_call(ctx: *mut NativeCtx, desc: *const CallDe
             base + usize::from(desc.d),
             start,
         );
-        match activate(c, &code, entry) {
+        let status = activate(c, &code, entry);
+        // SAFETY: `c.machine` points at the running `Machine`; `activate` already synced
+        // `machine.core.budget.left = c.budget`, so reload `c.budget` cleanly.
+        c.budget = unsafe { (*c.machine).core.budget.left };
+        match status {
             RETURNED => CALL_RETURNED,
             THROW => CALL_THREW,
             _ => CALL_EXITED,
@@ -213,8 +224,102 @@ pub(crate) unsafe extern "C" fn rt_return_mem(ctx: *mut NativeCtx, reg: u32, cop
 fn pop(c: &mut NativeCtx, v: Value) -> u32 {
     // SAFETY: as in `rt_entry`.
     let (machine, fiber, _) = unsafe { parts(c) };
+    machine.core.budget.left = c.budget;
     if let Some(v) = machine.pop_frame(fiber, v) {
         c.entry_value = Some(v);
     }
+    c.budget = machine.core.budget.left;
     RETURNED
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bytecode::Chunk;
+    use crate::fiber::{Frame, FrameKind, VmFiber};
+    use colibri_check::hir::{Block, Body};
+    use colibri_check::types::Ty;
+    use colibri_core::ctl::PanicInfo;
+    use colibri_syntax::{FileId, Span};
+
+    fn dummy_chunk() -> Rc<Chunk> {
+        let span = Span::new(FileId(0), 0, 0);
+        let body = Rc::new(Body {
+            name: "test".to_string(),
+            span,
+            param_count: 0,
+            locals: Vec::new(),
+            block: Block {
+                locals: Vec::new(),
+                stmts: Vec::new(),
+                tail: None,
+                ty: Ty::Unit,
+                span,
+            },
+            ret: Ty::Unit,
+            mutates_self: false,
+            captures: Vec::new(),
+        });
+        Rc::new(Chunk {
+            fn_id: None,
+            body,
+            code: Box::new([]),
+            spans: Box::new([]),
+            consts: Box::new([]),
+            sites: Box::new([]),
+            unwind: Box::new([]),
+            nregs: 0,
+            nparams: 0,
+            hidden: false,
+            debug: None,
+            leaf: None,
+            verified_len: 0,
+            native: Box::default(),
+        })
+    }
+
+    #[test]
+    fn native_ctx_budget_syncs_across_helpers() {
+        let mut machine = Machine::new(Box::new(std::io::sink()), 64);
+        machine.core.budget.left = 100;
+        let mut fiber = VmFiber::new();
+        fiber.frames.push(Frame {
+            chunk: dummy_chunk(),
+            pc: 0,
+            base: 0,
+            ret: 0,
+            kind: FrameKind::NativeEntry,
+            noted: None,
+            temps_mark: 0,
+        });
+
+        let mut ctx = NativeCtx::new(&mut machine, &mut fiber);
+        assert_eq!(ctx.budget, 100);
+
+        // Simulate native code spending budget and calling `rt_check_hooks` with a pending panic.
+        ctx.budget = 77;
+        // SAFETY: `ctx.machine` points to `machine`; `ctx` is not borrowed elsewhere here.
+        unsafe {
+            (*ctx.machine).core.hook_panics.push(PanicInfo {
+                message: "hook".to_string(),
+                span: Span::new(FileId(0), 0, 0),
+                stack: Vec::new(),
+                notes: Vec::new(),
+                budget: false,
+                memory: None,
+                debug_serial: 0,
+            });
+        }
+        let st = unsafe { rt_check_hooks(&raw mut ctx) };
+        assert_eq!(st, THROW);
+        assert_eq!(ctx.budget, 77);
+
+        // Simulate `rt_return` syncing `ctx.budget` into `machine.core.budget.left`.
+        ctx.budget = 42;
+        let st = unsafe { rt_return(&raw mut ctx, Kind::Int as u32, 99) };
+        assert_eq!(st, RETURNED);
+        assert_eq!(ctx.entry_value, Some(Value::Int(99)));
+        assert_eq!(ctx.budget, 42);
+        assert_eq!(machine.core.budget.left, 42);
+    }
 }

@@ -66,7 +66,9 @@ use crate::closure::{Captured, CellObj, ClosureObj};
 use crate::heap::{ClassObj, ListObj, MapObj, SetObj};
 use crate::ordered::OrderedMap;
 use crate::state::Core;
-use crate::value::{DynVal, EnumVal, ObjFields, Payload, RangeVal, StructFields, StructVal, Value};
+use crate::value::{
+    DynVal, EnumVal, ObjFields, Payload, RangeVal, StructFields, StructVal, TupleVal, Value,
+};
 
 // ---- the portable form ----
 
@@ -863,7 +865,7 @@ impl ToPortable<'_> {
     }
 
     #[inline(never)]
-    fn tuple_node(&mut self, items: &Rc<[Value]>) -> Result<Portable, NotSendable> {
+    fn tuple_node(&mut self, items: &Rc<TupleVal>) -> Result<Portable, NotSendable> {
         let addr = Rc::as_ptr(items) as *const u8 as usize;
         self.value_node(addr, Rc::strong_count(items), |me, id| {
             Ok(Portable::Tuple {
@@ -1258,7 +1260,7 @@ impl Rebuild<'_> {
         for p in items.iter_mut() {
             out.push(self.value(p)?);
         }
-        let v = Value::Tuple(Rc::from(out));
+        let v = Value::tuple(out);
         self.register(id, &v);
         Ok(v)
     }

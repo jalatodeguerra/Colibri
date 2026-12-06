@@ -389,7 +389,7 @@ fn lookup(tag: u64) -> Option<&'static Slot> {
     // SAFETY: a chunk is leaked with `FIRST << chunk` initialised slots and `locate` keeps the
     // offset inside it; slots are never freed or moved.
     let slot = unsafe { &*base.add(offset) };
-    (slot.generation.load(Ordering::Relaxed) == (tag >> 32) as u32).then_some(slot)
+    (slot.generation.load(Ordering::Acquire) == (tag >> 32) as u32).then_some(slot)
 }
 
 /// Charges `bytes` to the account of `tag` and raises `over` when that passes its limit.

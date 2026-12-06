@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 
 use colibri_syntax::FileId;
 
-use super::fs::{canonical_path, leaves_repository, normalize};
+use super::fs::{DiskFs, SourceFs, canonical_path, leaves_repository, normalize};
 use super::git::{self, Git};
 use super::loader::MANIFEST_FILE;
 use super::lock::{self, LOCK_FILE, Lock, LockEntry};
-use super::manifest::{self, GitSource, Source, UrlKind, classify_url};
+use super::manifest::{self, GitSource, RustSource, Source, UrlKind, classify_url};
 use super::toml;
 
 /// Which locked dependencies to resolve again, as `colibri update` does.
@@ -149,11 +149,48 @@ fn sync_in(
                 "`{LOCK_FILE}` needs to change, but `--locked` was given: run `colibri update` or `colibri check` without it"
             ));
         }
-        std::fs::write(&lock_path, text)
+        write_atomic(&lock_path, text.as_bytes())
             .map_err(|e| format!("cannot write `{}`: {e}", lock_path.display()))?;
         s.report.lock_written = true;
     }
     Ok(s.report)
+}
+
+fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(LOCK_FILE);
+    let pid = std::process::id();
+    let mut attempt = 0u64;
+    let (tmp_path, file) = loop {
+        let candidate = dir.join(format!(".{file_name}.tmp.{pid}.{attempt}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let write_res = {
+        let mut file = file;
+        file.write_all(contents).and_then(|()| file.sync_all())
+    };
+    if let Err(e) = write_res.and_then(|()| std::fs::rename(&tmp_path, path)) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn list<'a>(names: impl Iterator<Item = &'a str>) -> String {
@@ -193,7 +230,7 @@ impl Sync<'_> {
     /// the path dependencies of the same tree) is not in the lock, or is locked for another
     /// url or another revision. Nothing is fetched.
     fn check_locked(&self, dir: &Path, seen: &mut HashSet<PathBuf>) -> Result<(), String> {
-        if !seen.insert(normalize(dir)) {
+        if !seen.insert(canonical_path(dir)) {
             return Ok(());
         }
         let Ok(text) = std::fs::read_to_string(dir.join(MANIFEST_FILE)) else {
@@ -266,6 +303,25 @@ impl Sync<'_> {
                 return Ok(());
             }
         };
+        for r in &manifest.rust_dependencies {
+            if let RustSource::Git { url, .. } = &r.source {
+                let kind = classify_url(url).map_err(|e| {
+                    format!("the Rust dependency `{}` of `{}`: {e}", r.name, manifest.name)
+                })?;
+                if let Some(from) = origin
+                    && from.kind == UrlKind::Remote
+                    && kind == UrlKind::Local
+                {
+                    return Err(format!(
+                        "the package `{}`, fetched from `{}`, has the Rust dependency `{}` at the local repository `{}`: a package from a remote url may not use a local path or a `file://` url",
+                        manifest.name,
+                        git::redact_url(&from.url),
+                        r.name,
+                        git::redact_url(url)
+                    ));
+                }
+            }
+        }
         for dep in &manifest.dependencies {
             // A manifest that could not be read makes the sync incomplete: nothing more is
             // resolved or fetched.
@@ -573,27 +629,41 @@ pub(super) fn package_dir(checkout: &Path, dir: Option<&str>) -> PathBuf {
 
 /// Whether `path` is inside `root`, links resolved where they exist.
 pub(super) fn inside(path: &Path, root: &Path) -> bool {
-    resolved_from_ancestor(path).starts_with(canonical_path(root))
+    inside_fs(&DiskFs, path, root)
 }
 
-/// `path` with its longest existing ancestor resolved and the rest put back on top, so a path
-/// that is not there compares in the same form as its resolved root. Windows resolves a short
-/// name such as `RUNNER~1` to the long one, and a link resolves to its target: neither would
-/// match the plain text of a missing path below it.
-fn resolved_from_ancestor(path: &Path) -> PathBuf {
+/// Whether `path` is inside `root`, links resolved through `fs` where they exist.
+/// Returns `false` if `path` or any existing ancestor along it is a dangling symbolic link.
+pub(super) fn inside_fs(fs: &dyn SourceFs, path: &Path, root: &Path) -> bool {
+    let Some(resolved) = resolved_from_ancestor_fs(fs, path) else {
+        return false;
+    };
+    resolved.starts_with(fs.canonical(root))
+}
+
+/// `path` with its longest existing ancestor resolved through `fs` and the rest put back on top,
+/// so a path that is not there compares in the same form as its resolved root. Windows resolves
+/// a short name such as `RUNNER~1` to the long one, and a link resolves to its target: neither
+/// would match the plain text of a missing path below it. Returns `None` if `path` or an
+/// ancestor is a dangling symbolic link whose target cannot be verified.
+fn resolved_from_ancestor_fs(fs: &dyn SourceFs, path: &Path) -> Option<PathBuf> {
     let plain = normalize(path);
     let mut base = plain.as_path();
     let mut rest = Vec::new();
     loop {
-        if let Ok(resolved) = super::fs::try_canonical_path(base) {
-            return rest.iter().rev().fold(resolved, |at, name| at.join(name));
+        if fs.is_dir(base) || fs.is_file(base) {
+            let resolved = fs.canonical(base);
+            return Some(rest.iter().rev().fold(resolved, |at, name| at.join(name)));
+        }
+        if fs.is_symlink(base) {
+            return None;
         }
         match (base.file_name(), base.parent()) {
             (Some(name), Some(parent)) => {
                 rest.push(name.to_os_string());
                 base = parent;
             }
-            _ => return plain,
+            _ => return Some(fs.canonical(path)),
         }
     }
 }

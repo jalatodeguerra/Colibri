@@ -193,7 +193,13 @@ mod enabled {
                     };
                     let mut vals = Vec::with_capacity(args.len());
                     for (ty, v) in ptys.iter().zip(&args) {
-                        vals.push(machine.to_val(*ty, v).map_err(fault)?);
+                        match machine.to_val(*ty, v) {
+                            Ok(val) => vals.push(val),
+                            Err(e) => {
+                                machine.release_all(args);
+                                return Err(fault(e));
+                            }
+                        }
                     }
                     machine.release_all(args);
                     // What the program printed so far comes before anything C writes.

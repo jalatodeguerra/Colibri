@@ -423,10 +423,10 @@ fn is_device_name(part: &str) -> bool {
 }
 
 /// The parts of an entry name, checked. Every part must be one plain name on every system: not
-/// empty, not `.` or `..`, with no `:` (a drive, or a stream of a file on Windows), `\`, NUL or
-/// control character, not ending in `.` or a space (Windows drops them) and not a device
-/// name. A name that starts with `/` is absolute. One `/` at the end is allowed (a folder).
-/// This is a check of the text and gives the same answer on every system.
+/// empty, not `.` or `..`, with no `:` (a drive, or a stream of a file on Windows), `\`, `<`, `>`,
+/// `"`, `|`, `?`, `*`, NUL or control character, not ending in `.` or a space (Windows drops
+/// them) and not a device name. A name that starts with `/` is absolute. One `/` at the end is
+/// allowed (a folder). This is a check of the text and gives the same answer on every system.
 fn safe_parts(name: &str) -> Result<Vec<String>, String> {
     if name.is_empty() {
         return Err("the name is empty".into());
@@ -445,11 +445,14 @@ fn safe_parts(name: &str) -> Result<Vec<String>, String> {
         }
         if let Some(c) = part
             .chars()
-            .find(|&c| matches!(c, ':' | '\\') || c.is_control())
+            .find(|&c| matches!(c, ':' | '\\' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control())
         {
             return Err(match c {
                 ':' => "a `:` could name a drive or a stream on Windows".to_string(),
                 '\\' => "a `\\` is a separator on Windows".to_string(),
+                '<' | '>' | '"' | '|' | '?' | '*' => {
+                    format!("`{c}` is not allowed in a file name on Windows")
+                }
                 _ => "the name has a control character".to_string(),
             });
         }
@@ -471,8 +474,16 @@ fn unsafe_name(name: &str, why: &str) -> TypedError {
     ))
 }
 
-/// Refuses a path whose existing parts under `root` include a symbolic link.
+/// Refuses `root` itself or any existing prefix of `parts` under `root` that is a symbolic link.
 fn check_no_links(root: &Path, parts: &[String]) -> Result<(), TypedError> {
+    if let Ok(meta) = std::fs::symlink_metadata(root)
+        && meta.file_type().is_symlink()
+    {
+        return Err(Kind::Unsafe.error(format!(
+            "zip: `{}` is a symbolic link, nothing is written through it",
+            root.display()
+        )));
+    }
     let mut at = root.to_path_buf();
     for part in parts {
         at.push(part);
@@ -490,6 +501,91 @@ fn check_no_links(root: &Path, parts: &[String]) -> Result<(), TypedError> {
     Ok(())
 }
 
+fn ensure_dir_no_links(root: &Path, parts: &[String]) -> Result<(), TypedError> {
+    if let Ok(meta) = std::fs::symlink_metadata(root)
+        && meta.file_type().is_symlink()
+    {
+        return Err(Kind::Unsafe.error(format!(
+            "zip: `{}` is a symbolic link, nothing is written through it",
+            root.display()
+        )));
+    }
+    let mut at = root.to_path_buf();
+    for part in parts {
+        at.push(part);
+        match std::fs::create_dir(&at) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = std::fs::symlink_metadata(&at)
+                    .map_err(|err| io_error("create the folder", &at.to_string_lossy(), &err))?;
+                if meta.file_type().is_symlink() {
+                    return Err(Kind::Unsafe.error(format!(
+                        "zip: `{}` is a symbolic link, nothing is written through it",
+                        at.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(io_error("create the folder", &at.to_string_lossy(), &e));
+                }
+            }
+            Err(e) => return Err(io_error("create the folder", &at.to_string_lossy(), &e)),
+        }
+    }
+    Ok(())
+}
+
+fn write_extracted_file(target: &Path, body: &[u8], shown: &str) -> Result<(), TypedError> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let symlink_err = || {
+            Kind::Unsafe.error(format!(
+                "zip: `{shown}` is a symbolic link, nothing is written through it"
+            ))
+        };
+        let mut create_new = std::fs::OpenOptions::new();
+        create_new
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW);
+        let mut file = match create_new.open(target) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = std::fs::symlink_metadata(target)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(symlink_err());
+                }
+                let mut overwrite = std::fs::OpenOptions::new();
+                overwrite
+                    .write(true)
+                    .truncate(true)
+                    .custom_flags(libc::O_NOFOLLOW);
+                match overwrite.open(target) {
+                    Ok(f) => f,
+                    Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(symlink_err()),
+                    Err(e) => return Err(io_error("write", shown, &e)),
+                }
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(symlink_err()),
+            Err(e) => return Err(io_error("write", shown, &e)),
+        };
+        file.write_all(body).map_err(|e| io_error("write", shown, &e))
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(meta) = std::fs::symlink_metadata(target)
+            && meta.file_type().is_symlink()
+        {
+            return Err(Kind::Unsafe.error(format!(
+                "zip: `{shown}` is a symbolic link, nothing is written through it"
+            )));
+        }
+        std::fs::write(target, body).map_err(|e| io_error("write", shown, &e))
+    }
+}
+
 fn extract(
     data: &[u8],
     folder: &str,
@@ -500,6 +596,14 @@ fn extract(
     // Everything is checked before the first byte is written: the names, the sizes and the
     // folders that are there already.
     let root = Path::new(folder);
+    if let Ok(meta) = std::fs::symlink_metadata(root)
+        && meta.file_type().is_symlink()
+    {
+        return Err(Kind::Unsafe.error(format!(
+            "zip: `{}` is a symbolic link, nothing is written through it",
+            root.display()
+        )));
+    }
     let mut targets = Vec::with_capacity(entries.len());
     let mut declared = 0u64;
     for raw in &entries {
@@ -512,23 +616,31 @@ fn extract(
         return Err(too_large(limit));
     }
     std::fs::create_dir_all(root).map_err(|e| io_error("create the folder", folder, &e))?;
+    if std::fs::symlink_metadata(root)
+        .map_err(|e| io_error("create the folder", folder, &e))?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(Kind::Unsafe.error(format!(
+            "zip: `{}` is a symbolic link, nothing is written through it",
+            root.display()
+        )));
+    }
     let mut budget = limit;
     for (raw, parts) in entries.iter().zip(&targets) {
         let mut target = root.to_path_buf();
         target.extend(parts);
         let shown = target.to_string_lossy().into_owned();
         if raw.is_dir() {
-            std::fs::create_dir_all(&target)
-                .map_err(|e| io_error("create the folder", &shown, &e))?;
+            ensure_dir_no_links(root, parts)?;
             continue;
         }
         let body = contents(data, raw, budget, reserve)?;
         budget -= body.len() as u64;
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| io_error("create the folder", &parent.to_string_lossy(), &e))?;
+        if parts.len() > 1 {
+            ensure_dir_no_links(root, &parts[..parts.len() - 1])?;
         }
-        std::fs::write(&target, &body).map_err(|e| io_error("write", &shown, &e))?;
+        write_extracted_file(&target, &body, &shown)?;
     }
     Ok(())
 }
@@ -554,7 +666,14 @@ impl Writer {
         if self.count >= 65534 {
             return Err(big("an archive of more than 65534 entries"));
         }
-        if u32::try_from(data.len()).is_err() || self.out.len() > (u32::MAX / 2) as usize {
+        let name_bytes = name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len())
+            .map_err(|_| unsupported("an entry name longer than 65535 bytes"))?;
+        if u32::try_from(data.len()).is_err()
+            || (self.out.len() as u64)
+                .checked_add(data.len() as u64)
+                .is_none_or(|n| n > u64::from(u32::MAX))
+        {
             return Err(big("an archive of this size"));
         }
         let (method, packed) = if data.is_empty() {
@@ -567,9 +686,19 @@ impl Writer {
                 (0, data.to_vec())
             }
         };
+        let entry_bytes = 30u64 + u64::from(name_len) + packed.len() as u64;
+        let central_bytes = 46u64 + u64::from(name_len);
+        if (self.out.len() as u64)
+            .checked_add(entry_bytes)
+            .is_none_or(|n| n > u64::from(u32::MAX))
+            || (self.central.len() as u64)
+                .checked_add(central_bytes)
+                .is_none_or(|n| n > u64::from(u32::MAX))
+        {
+            return Err(big("an archive of this size"));
+        }
         let (crc, size, csize) = (crc32(0, data), data.len() as u32, packed.len() as u32);
         let offset = self.out.len() as u32;
-        let name_bytes = name.as_bytes();
         let version: u16 = if method == 8 { 20 } else { 10 };
         // Bit 11: the name is UTF-8.
         let flags: u16 = 0x0800;
@@ -581,7 +710,7 @@ impl Writer {
         for v in [crc, csize, size] {
             o.extend_from_slice(&v.to_le_bytes());
         }
-        o.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        o.extend_from_slice(&name_len.to_le_bytes());
         o.extend_from_slice(&0u16.to_le_bytes());
         o.extend_from_slice(name_bytes);
         o.extend_from_slice(&packed);
@@ -594,7 +723,7 @@ impl Writer {
         for v in [crc, csize, size] {
             c.extend_from_slice(&v.to_le_bytes());
         }
-        c.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        c.extend_from_slice(&name_len.to_le_bytes());
         // Extra, comment, disk, internal attributes.
         for _ in 0..4 {
             c.extend_from_slice(&0u16.to_le_bytes());
@@ -613,9 +742,12 @@ impl Writer {
 
     fn finish(mut self) -> Result<Vec<u8>, TypedError> {
         let at = self.out.len();
-        if at
-            .checked_add(self.central.len())
-            .is_none_or(|n| n > (u32::MAX / 2) as usize)
+        if u32::try_from(at).is_err()
+            || u32::try_from(self.central.len()).is_err()
+            || (at as u64)
+                .checked_add(self.central.len() as u64)
+                .and_then(|n| n.checked_add(22))
+                .is_none_or(|n| n > u64::from(u32::MAX))
         {
             return Err(unsupported("an archive of this size (it needs Zip64)"));
         }
@@ -658,43 +790,42 @@ fn add_path(
     w: &mut Writer,
     path: &Path,
     name: &str,
-    top: bool,
     reserve: &mut dyn FnMut(usize),
 ) -> Result<(), TypedError> {
-    let shown = path.to_string_lossy().into_owned();
-    let meta = if top {
-        std::fs::metadata(path)
-    } else {
-        std::fs::symlink_metadata(path)
-    }
-    .map_err(|e| io_error("look at", &shown, &e))?;
-    if meta.file_type().is_symlink() {
-        return Err(unsupported(format!(
-            "the symbolic link `{shown}` in a folder"
-        )));
-    }
-    if meta.is_dir() {
-        w.add(&format!("{name}/"), &[], true)?;
-        let mut names = Vec::new();
-        for entry in std::fs::read_dir(path).map_err(|e| io_error("list", &shown, &e))? {
-            let entry = entry.map_err(|e| io_error("list", &shown, &e))?;
-            names.push(entry.file_name().to_string_lossy().into_owned());
-        }
-        names.sort();
-        for child in names {
-            let entry = format!("{name}/{child}");
+    let mut stack = vec![(path.to_path_buf(), name.to_string(), false)];
+    while let Some((cur_path, cur_name, check_name)) = stack.pop() {
+        if check_name {
             // A file this module could not extract again is not put in the archive.
-            safe_parts(&entry).map_err(|why| unsafe_name(&entry, &why))?;
-            add_path(w, &path.join(&child), &entry, false, reserve)?;
+            safe_parts(&cur_name).map_err(|why| unsafe_name(&cur_name, &why))?;
         }
-    } else if meta.is_file() {
-        reserve((meta.len() as usize).saturating_mul(2));
-        let data = std::fs::read(path).map_err(|e| io_error("read", &shown, &e))?;
-        w.add(name, &data, false)?;
-    } else {
-        return Err(unsupported(format!(
-            "`{shown}`, which is neither a file nor a folder"
-        )));
+        let shown = cur_path.to_string_lossy().into_owned();
+        let meta = std::fs::symlink_metadata(&cur_path).map_err(|e| io_error("look at", &shown, &e))?;
+        if meta.file_type().is_symlink() {
+            return Err(unsupported(format!(
+                "the symbolic link `{shown}` in a folder"
+            )));
+        }
+        if meta.is_dir() {
+            w.add(&format!("{cur_name}/"), &[], true)?;
+            let mut names = Vec::new();
+            for entry in std::fs::read_dir(&cur_path).map_err(|e| io_error("list", &shown, &e))? {
+                let entry = entry.map_err(|e| io_error("list", &shown, &e))?;
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+            names.sort();
+            for child in names.into_iter().rev() {
+                let entry = format!("{cur_name}/{child}");
+                stack.push((cur_path.join(&child), entry, true));
+            }
+        } else if meta.is_file() {
+            reserve((meta.len() as usize).saturating_mul(2));
+            let data = std::fs::read(&cur_path).map_err(|e| io_error("read", &shown, &e))?;
+            w.add(&cur_name, &data, false)?;
+        } else {
+            return Err(unsupported(format!(
+                "`{shown}`, which is neither a file nor a folder"
+            )));
+        }
     }
     Ok(())
 }
@@ -706,11 +837,22 @@ fn create(
     reserve: &mut dyn FnMut(usize),
 ) -> Result<(), TypedError> {
     let mut w = Writer::new();
+    let root = Path::new(folder);
     for name in names {
         let parts = safe_parts(name).map_err(|why| unsafe_name(name, &why))?;
-        let mut path = Path::new(folder).to_path_buf();
-        path.extend(&parts);
-        add_path(&mut w, &path, &parts.join("/"), true, reserve)?;
+        let mut path = root.to_path_buf();
+        for part in &parts {
+            path.push(part);
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && meta.file_type().is_symlink()
+            {
+                return Err(unsupported(format!(
+                    "the symbolic link `{}` in a folder",
+                    path.display()
+                )));
+            }
+        }
+        add_path(&mut w, &path, &parts.join("/"), reserve)?;
     }
     let bytes = w.finish()?;
     std::fs::write(archive, bytes).map_err(|e| io_error("write", archive, &e))
@@ -951,6 +1093,12 @@ mod tests {
             "a/COM\u{b9}",
             "LPT\u{b2}.txt",
             "com\u{b3} ",
+            "a<b",
+            "a>b",
+            "a\"b",
+            "a|b",
+            "a?b",
+            "a*b",
         ] {
             assert!(parts(bad).is_err(), "{bad:?}");
         }
@@ -1187,6 +1335,78 @@ mod tests {
             "deep"
         );
         assert_eq!(std::fs::read_to_string(out.join("top.txt")).unwrap(), "top");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_refuses_a_top_level_or_intermediate_symbolic_link() {
+        let base = scratch("create_symlink");
+        let (src, outside) = (base.join("src"), base.join("outside"));
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), src.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, src.join("dir_link")).unwrap();
+        let archive = base.join("out.zip");
+
+        for bad in ["link.txt", "dir_link", "dir_link/secret.txt"] {
+            let err = create(
+                archive.to_str().unwrap(),
+                src.to_str().unwrap(),
+                &[bad.into()],
+                &mut |_| {},
+            )
+            .unwrap_err();
+            assert!(format!("{err:?}").contains("Unsupported"), "{bad}: {err:?}");
+            assert!(!archive.exists(), "{bad} should not create an archive");
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_refuses_when_root_is_a_symbolic_link() {
+        let base = scratch("extract_root_symlink");
+        let outside = base.join("outside");
+        let link = base.join("link");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let archive = pack(&[member("evil.txt", b"pwned")]).unwrap();
+        let err = extract(&archive, link.to_str().unwrap(), u64::MAX, &mut |_| {}).unwrap_err();
+        assert!(format!("{err:?}").contains("Unsafe"), "{err:?}");
+        assert!(!outside.join("evil.txt").exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn writer_refuses_entry_names_longer_than_u16_max() {
+        let long_name = "a".repeat(usize::from(u16::MAX) + 1);
+        let err = pack(&[member(&long_name, b"x")]).unwrap_err();
+        assert!(format!("{err:?}").contains("Unsupported"), "{err:?}");
+    }
+
+    #[test]
+    fn create_handles_a_deep_directory_tree_iteratively() {
+        let base = scratch("deep_tree");
+        let src = base.join("src");
+        let mut cur = src.join("d");
+        for i in 0..120 {
+            cur = cur.join(format!("l{i}"));
+        }
+        std::fs::create_dir_all(&cur).unwrap();
+        std::fs::write(cur.join("leaf.txt"), "ok").unwrap();
+        let archive = base.join("deep.zip");
+        create(
+            archive.to_str().unwrap(),
+            src.to_str().unwrap(),
+            &["d".into()],
+            &mut |_| {},
+        )
+        .unwrap();
+        let data = std::fs::read(&archive).unwrap();
+        let entries = read_directory(&data).unwrap();
+        assert!(entries.last().unwrap().name.ends_with("/leaf.txt"));
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

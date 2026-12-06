@@ -438,7 +438,7 @@ impl Machine {
         };
         let impl_id = rc.impl_id;
         let inner = match Rc::try_unwrap(rc) {
-            Ok(dv) => dv.val,
+            Ok(mut dv) => std::mem::replace(&mut dv.val, Value::Unit),
             Err(rc) => rc.val.clone(),
         };
         fiber.regs[at] = Value::Dyn(Rc::new(DynVal {

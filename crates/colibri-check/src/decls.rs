@@ -969,10 +969,11 @@ impl<'a> Checker<'a> {
             return;
         }
         let mut seen = Vec::new();
+        let mut active = Vec::new();
         let contains = def
             .fields()
             .iter()
-            .any(|f| self.contains_by_value(&f.ty, id, 0, &mut seen));
+            .any(|f| self.contains_by_value(&f.ty, id, &mut active, &mut seen));
         if contains {
             let (name, span) = (def.name.clone(), def.span);
             self.report(
@@ -986,34 +987,46 @@ impl<'a> Checker<'a> {
     /// Whether a value of `ty` holds a struct of `target` inside itself, by value: directly, in
     /// a tuple, or in the fields of a struct. A generic struct is looked at with its arguments
     /// filled in (`Wrap[Bad]` has the field `x: Bad`), so `struct Bad { w: Wrap[Bad] }` counts.
-    fn contains_by_value(&self, ty: &Ty, target: TypeId, depth: usize, seen: &mut Vec<Ty>) -> bool {
+    fn contains_by_value(
+        &self,
+        ty: &Ty,
+        target: TypeId,
+        active: &mut Vec<TypeId>,
+        seen: &mut Vec<Ty>,
+    ) -> bool {
         // Instantiating a generic struct can keep producing new types (`P[T]` holding `Q[P[T]]`
-        // holding `P[Q[P[T]]]` ...); no sensible declaration nests this deep. This counts how
-        // deep the walk is, not how many types it has seen: a struct with many fields is wide,
-        // not deep.
-        const DEPTH: usize = 32;
+        // holding `P[Q[P[T]]]` ...); cap how many times the same generic struct may repeat with
+        // distinct arguments along one active path, above the parser's nesting limit.
+        const POLY_DEPTH: usize = 128;
         match ty {
             Ty::Tuple(items) => items
                 .iter()
-                .any(|t| self.contains_by_value(t, target, depth, seen)),
+                .any(|t| self.contains_by_value(t, target, active, seen)),
             Ty::Adt(id, _) if *id == target => true,
             // A class is held by reference, so it never makes a struct infinite.
             Ty::Adt(id, _) if self.types[id.0 as usize].is_class() => false,
             Ty::Adt(id, args) => {
                 // The same instantiation twice is either a cycle that does not pass through
                 // `target` or work already done.
-                if seen.contains(ty) || depth >= DEPTH {
+                if seen.contains(ty) {
                     return false;
                 }
+                if active.iter().filter(|&&i| i == *id).count() >= POLY_DEPTH {
+                    return true;
+                }
                 seen.push(ty.clone());
+                active.push(*id);
                 let def = &self.types[id.0 as usize];
                 let map = Self::param_map_of(def, args);
                 // Kept in `seen` afterwards: a type that was looked at and did not lead to
                 // `target` will not do so the second time either, and looking again would
                 // make a wide generic declaration cost exponentially.
-                def.fields()
+                let found = def
+                    .fields()
                     .iter()
-                    .any(|f| self.contains_by_value(&f.ty.subst(&map), target, depth + 1, seen))
+                    .any(|f| self.contains_by_value(&f.ty.subst(&map), target, active, seen));
+                active.pop();
+                found
             }
             _ => false,
         }

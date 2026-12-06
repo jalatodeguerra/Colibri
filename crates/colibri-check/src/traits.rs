@@ -153,11 +153,20 @@ pub(crate) fn match_ty(
     }
 }
 
+const MAX_TRAIT_DEPTH: usize = 64;
+
+#[derive(Default)]
+struct Visit {
+    derive: Vec<(TypeId, TypeId, Vec<Ty>)>,
+    user: Vec<(ImplId, Ty, Vec<Ty>)>,
+}
+
 impl Env<'_> {
     /// Whether `ty` implements the interface `iface[args]`. On failure, the innermost type
     /// that does not (the type itself, or a field, element or argument inside it).
     pub fn implements(&self, ty: &Ty, iface: TypeId, args: &[Ty]) -> Result<Source, Ty> {
-        self.implements_in(ty, iface, args, &mut Vec::new())
+        let mut visit = Visit::default();
+        self.implements_in(ty, iface, args, &mut visit, 0)
     }
 
     fn implements_in(
@@ -165,8 +174,12 @@ impl Env<'_> {
         ty: &Ty,
         iface: TypeId,
         args: &[Ty],
-        visiting: &mut Vec<TypeId>,
+        visit: &mut Visit,
+        depth: usize,
     ) -> Result<Source, Ty> {
+        if depth >= MAX_TRAIT_DEPTH {
+            return Err(ty.clone());
+        }
         match ty {
             // An unresolved or erroneous type is not blamed; it was or will be reported.
             Ty::Infer(_) | Ty::Error | Ty::Never => return Ok(Source::Derived),
@@ -177,7 +190,7 @@ impl Env<'_> {
         // Every type has `Show` and `Clone`: each concrete type derives them (§7.4).
         if iface == SHOW || iface == CLONE {
             return if self.user_impl_for(ty, iface).is_some() {
-                self.user(ty, iface, args, visiting)
+                self.user(ty, iface, args, visit, depth)
             } else if iface == CLONE
                 && matches!(ty, Ty::Adt(id, _) if self.types.get(id.0 as usize).is_some_and(TypeDef::is_host_class))
             {
@@ -188,15 +201,15 @@ impl Env<'_> {
             };
         }
         if is_operator(iface) {
-            return self.operator_implements(ty, iface, args);
+            return self.operator_implements(ty, iface, args, visit, depth);
         }
         if self.user_impl_for(ty, iface).is_some() {
-            return self.user(ty, iface, args, visiting);
+            return self.user(ty, iface, args, visit, depth);
         }
         match iface {
-            EQ => self.derive_with(ty, iface, visiting, Self::eq_part),
-            ORD => self.derive_with(ty, iface, visiting, Self::ord_part),
-            HASH => self.derive_with(ty, iface, visiting, Self::hash_part),
+            EQ => self.derive_with(ty, iface, visit, depth, Self::eq_part),
+            ORD => self.derive_with(ty, iface, visit, depth, Self::ord_part),
+            HASH => self.derive_with(ty, iface, visit, depth, Self::hash_part),
             ITERABLE => self.iterable_builtin(ty, args),
             // `str` and `Error` convert to `Error` on their own (DESIGN §10.1).
             INTO_ERROR
@@ -268,12 +281,13 @@ impl Env<'_> {
         ty: &Ty,
         iface: TypeId,
         args: &[Ty],
-        visiting: &mut Vec<TypeId>,
+        visit: &mut Visit,
+        depth: usize,
     ) -> Result<Source, Ty> {
         let Some(id) = self.user_impl_for(ty, iface) else {
             return Err(ty.clone());
         };
-        self.user_with(id, ty, args, visiting)
+        self.user_with(id, ty, args, visit, depth)
     }
 
     /// Whether `ty` implements an operator interface: by one of the impls written for its head
@@ -281,7 +295,14 @@ impl Env<'_> {
     /// those are derived, so `T: Add` accepts `int`, `float`, `f32`, `u64` and `str`. The
     /// narrow integer types are not: generic code reaches the operator through the runtime type
     /// of the values, which for them carries no width.
-    fn operator_implements(&self, ty: &Ty, iface: TypeId, args: &[Ty]) -> Result<Source, Ty> {
+    fn operator_implements(
+        &self,
+        ty: &Ty,
+        iface: TypeId,
+        args: &[Ty],
+        visit: &mut Visit,
+        depth: usize,
+    ) -> Result<Source, Ty> {
         // A narrow integer is refused before any impl is consulted (see `check_obligation`).
         if matches!(ty, Ty::Int(t) if !matches!(t, IntTy::I64 | IntTy::U64)) {
             return Err(ty.clone());
@@ -296,7 +317,7 @@ impl Env<'_> {
             None => Vec::new(),
         };
         for id in ids {
-            if let Ok(source) = self.user_with(id, ty, args, &mut Vec::new()) {
+            if let Ok(source) = self.user_with(id, ty, args, visit, depth) {
                 return Ok(source);
             }
         }
@@ -422,8 +443,12 @@ impl Env<'_> {
         id: ImplId,
         ty: &Ty,
         args: &[Ty],
-        visiting: &mut Vec<TypeId>,
+        visit: &mut Visit,
+        depth: usize,
     ) -> Result<Source, Ty> {
+        if depth >= MAX_TRAIT_DEPTH {
+            return Err(ty.clone());
+        }
         let info = &self.impls[id.0 as usize];
         let params: Vec<ParamId> = info.generics.iter().map(|g| g.id).collect();
         let mut subst = Vec::new();
@@ -439,16 +464,29 @@ impl Env<'_> {
         if !agree {
             return Err(ty.clone());
         }
-        for g in &info.generics {
+        if visit
+            .user
+            .iter()
+            .any(|(i, t, a)| *i == id && t == ty && a.as_slice() == args)
+        {
+            return Ok(Source::User(id));
+        }
+        visit.user.push((id, ty.clone(), args.to_vec()));
+        let mut res = Ok(Source::User(id));
+        'bounds: for g in &info.generics {
             let Some((_, arg)) = subst.iter().find(|(q, _)| *q == g.id) else {
                 continue;
             };
             for b in &g.bounds {
                 let bargs: Vec<Ty> = b.args.iter().map(|a| a.subst(&subst)).collect();
-                self.implements_in(arg, b.iface, &bargs, visiting)?;
+                if let Err(blame) = self.implements_in(arg, b.iface, &bargs, visit, depth + 1) {
+                    res = Err(blame);
+                    break 'bounds;
+                }
             }
         }
-        Ok(Source::User(id))
+        visit.user.pop();
+        res
     }
 
     /// Derives `iface` from the parts of `ty` (DESIGN §7.4). `part` decides the leaf cases and
@@ -457,29 +495,40 @@ impl Env<'_> {
         &self,
         ty: &Ty,
         iface: TypeId,
-        visiting: &mut Vec<TypeId>,
+        visit: &mut Visit,
+        depth: usize,
         part: fn(&Self, &Ty) -> Part,
     ) -> Result<Source, Ty> {
+        if depth >= MAX_TRAIT_DEPTH {
+            return Err(ty.clone());
+        }
         let inner = match part(self, ty) {
             Part::Ok => return Ok(Source::Derived),
             Part::Fail => return Err(ty.clone()),
             Part::Inside(inner) => inner,
             Part::Fields(id, targs) => {
-                if visiting.contains(&id) {
+                if visit
+                    .derive
+                    .iter()
+                    .any(|(i, d, a)| *i == iface && *d == id && *a == targs)
+                {
                     return Ok(Source::Derived);
                 }
-                visiting.push(id);
+                visit.derive.push((iface, id, targs.clone()));
                 let result = self
                     .field_types(id, &targs)
                     .into_iter()
-                    .try_for_each(|f| self.implements_in(&f, iface, &[], visiting).map(|_| ()));
-                visiting.pop();
+                    .try_for_each(|f| {
+                        self.implements_in(&f, iface, &[], visit, depth + 1)
+                            .map(|_| ())
+                    });
+                visit.derive.pop();
                 result?;
                 return Ok(Source::Derived);
             }
         };
         for t in &inner {
-            self.implements_in(t, iface, &[], visiting)?;
+            self.implements_in(t, iface, &[], visit, depth + 1)?;
         }
         Ok(Source::Derived)
     }

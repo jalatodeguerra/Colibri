@@ -66,8 +66,19 @@ impl CType {
     pub fn align(&self) -> usize {
         match self {
             CType::Void => 1,
+            CType::Bool => std::mem::align_of::<bool>(),
+            CType::I8 => std::mem::align_of::<i8>(),
+            CType::U8 => std::mem::align_of::<u8>(),
+            CType::I16 => std::mem::align_of::<i16>(),
+            CType::U16 => std::mem::align_of::<u16>(),
+            CType::I32 => std::mem::align_of::<i32>(),
+            CType::U32 => std::mem::align_of::<u32>(),
+            CType::I64 => std::mem::align_of::<i64>(),
+            CType::U64 => std::mem::align_of::<u64>(),
+            CType::F32 => std::mem::align_of::<f32>(),
+            CType::F64 => std::mem::align_of::<f64>(),
+            CType::Ptr | CType::CStr => std::mem::align_of::<*const ()>(),
             CType::Struct(s) => s.align,
-            other => other.size(),
         }
     }
 
@@ -103,6 +114,12 @@ impl CType {
                 if s.fields.is_empty() || s.size == 0 {
                     return Err(format!(
                         "the struct `{}` has no fields, so it cannot be passed by value",
+                        s.name
+                    ));
+                }
+                if s.fields.contains(&CType::Void) {
+                    return Err(format!(
+                        "the struct `{}` has a `void` field, which cannot be passed by value",
                         s.name
                     ));
                 }
@@ -156,16 +173,20 @@ pub enum Val {
     Struct(Vec<Val>),
 }
 
+#[repr(align(16))]
+#[derive(Clone, Copy)]
+struct Align16(#[allow(dead_code)] [u8; 16]);
+
 /// Zeroed, 16-byte aligned storage: every C type is at most that aligned here.
 struct Buf {
-    words: Vec<u128>,
+    words: Vec<Align16>,
     len: usize,
 }
 
 impl Buf {
     fn new(len: usize) -> Buf {
         Buf {
-            words: vec![0; len.div_ceil(16).max(1)],
+            words: vec![Align16([0; 16]); len.div_ceil(16).max(1)],
             len,
         }
     }
@@ -201,6 +222,7 @@ fn as_i64(v: &Val) -> Option<i64> {
 /// in `keep` until the call returns.
 fn encode(ty: &CType, v: &Val, out: &mut [u8], keep: &mut Vec<CString>) -> Result<(), String> {
     match (ty, v) {
+        (CType::Void, Val::Void) => {}
         (CType::Bool, Val::Bool(b)) => out[0] = u8::from(*b),
         (CType::F32, Val::F32(f)) => put(out, &f.to_ne_bytes()),
         (CType::F64, Val::F64(f)) => put(out, &f.to_ne_bytes()),
@@ -234,31 +256,27 @@ fn encode(ty: &CType, v: &Val, out: &mut [u8], keep: &mut Vec<CString>) -> Resul
     Ok(())
 }
 
-fn read_word(bytes: &[u8]) -> u64 {
-    let mut word = [0u8; 8];
-    word[..bytes.len()].copy_from_slice(bytes);
-    u64::from_ne_bytes(word)
-}
-
 /// Reads a `ty` from `bytes`, which holds it in memory layout (a struct field, or a value
 /// read through a pointer). Strings are copied out.
 fn decode(ty: &CType, bytes: &[u8]) -> Result<Val, String> {
     Ok(match ty {
         CType::Void => Val::Void,
         CType::Bool => Val::Bool(bytes[0] != 0),
-        CType::I8 => Val::Int(i64::from(bytes[0] as i8)),
+        CType::I8 => Val::Int(i64::from(i8::from_ne_bytes([bytes[0]]))),
         CType::U8 => Val::Int(i64::from(bytes[0])),
-        CType::I16 => Val::Int(i64::from(read_word(&bytes[..2]) as u16 as i16)),
-        CType::U16 => Val::Int(i64::from(read_word(&bytes[..2]) as u16)),
-        CType::I32 => Val::Int(i64::from(read_word(&bytes[..4]) as u32 as i32)),
-        CType::U32 => Val::Int(i64::from(read_word(&bytes[..4]) as u32)),
-        CType::I64 => Val::Int(read_word(&bytes[..8]) as i64),
-        CType::U64 => Val::UInt(read_word(&bytes[..8])),
-        CType::F32 => Val::F32(f32::from_bits(read_word(&bytes[..4]) as u32)),
-        CType::F64 => Val::F64(f64::from_bits(read_word(&bytes[..8]))),
-        CType::Ptr => Val::Ptr(read_word(&bytes[..size_of::<usize>()]) as usize),
+        CType::I16 => Val::Int(i64::from(i16::from_ne_bytes(bytes[..2].try_into().unwrap()))),
+        CType::U16 => Val::Int(i64::from(u16::from_ne_bytes(bytes[..2].try_into().unwrap()))),
+        CType::I32 => Val::Int(i64::from(i32::from_ne_bytes(bytes[..4].try_into().unwrap()))),
+        CType::U32 => Val::Int(i64::from(u32::from_ne_bytes(bytes[..4].try_into().unwrap()))),
+        CType::I64 => Val::Int(i64::from_ne_bytes(bytes[..8].try_into().unwrap())),
+        CType::U64 => Val::UInt(u64::from_ne_bytes(bytes[..8].try_into().unwrap())),
+        CType::F32 => Val::F32(f32::from_ne_bytes(bytes[..4].try_into().unwrap())),
+        CType::F64 => Val::F64(f64::from_ne_bytes(bytes[..8].try_into().unwrap())),
+        CType::Ptr => Val::Ptr(usize::from_ne_bytes(
+            bytes[..size_of::<usize>()].try_into().unwrap(),
+        )),
         CType::CStr => {
-            let addr = read_word(&bytes[..size_of::<usize>()]) as usize;
+            let addr = usize::from_ne_bytes(bytes[..size_of::<usize>()].try_into().unwrap());
             if addr == 0 {
                 Val::Str(None)
             } else {
@@ -281,23 +299,40 @@ fn decode(ty: &CType, bytes: &[u8]) -> Result<Val, String> {
     })
 }
 
-/// The result of a call: libffi widens small integers to a full machine word.
+/// The result of a call: libffi widens small integers to `ffi_arg` / `ffi_sarg`.
 fn decode_return(ty: &CType, buf: &Buf) -> Result<Val, String> {
+    use libffi::raw::{ffi_arg, ffi_sarg};
+
     let bytes = buf.bytes();
+    let arg_size = size_of::<ffi_arg>();
     Ok(match ty {
-        CType::Bool => Val::Bool(read_word(&bytes[..8]) as u8 != 0),
-        t if t.is_int() => {
-            let w = read_word(&bytes[..8]);
-            match t {
-                CType::I8 => Val::Int(i64::from(w as u8 as i8)),
-                CType::U8 => Val::Int(i64::from(w as u8)),
-                CType::I16 => Val::Int(i64::from(w as u16 as i16)),
-                CType::U16 => Val::Int(i64::from(w as u16)),
-                CType::I32 => Val::Int(i64::from(w as u32 as i32)),
-                CType::U32 => Val::Int(i64::from(w as u32)),
-                CType::I64 => Val::Int(w as i64),
-                _ => Val::UInt(w),
-            }
+        CType::Bool => {
+            let w = ffi_arg::from_ne_bytes(bytes[..arg_size].try_into().unwrap());
+            Val::Bool((w as u8) != 0)
+        }
+        CType::I8 => {
+            let w = ffi_sarg::from_ne_bytes(bytes[..arg_size].try_into().unwrap());
+            Val::Int(i64::from(w as i8))
+        }
+        CType::U8 => {
+            let w = ffi_arg::from_ne_bytes(bytes[..arg_size].try_into().unwrap());
+            Val::Int(i64::from(w as u8))
+        }
+        CType::I16 => {
+            let w = ffi_sarg::from_ne_bytes(bytes[..arg_size].try_into().unwrap());
+            Val::Int(i64::from(w as i16))
+        }
+        CType::U16 => {
+            let w = ffi_arg::from_ne_bytes(bytes[..arg_size].try_into().unwrap());
+            Val::Int(i64::from(w as u16))
+        }
+        CType::I32 => {
+            let w = ffi_sarg::from_ne_bytes(bytes[..arg_size].try_into().unwrap());
+            Val::Int(i64::from(w as i32))
+        }
+        CType::U32 => {
+            let w = ffi_arg::from_ne_bytes(bytes[..arg_size].try_into().unwrap());
+            Val::Int(i64::from(w as u32))
         }
         other => decode(other, bytes)?,
     })
@@ -322,6 +357,9 @@ impl Function {
         params: Vec<CType>,
         ret: CType,
     ) -> Result<Function, String> {
+        if params.contains(&CType::Void) {
+            return Err(format!("`{symbol}` cannot have a `void` parameter"));
+        }
         let address = library.symbol(symbol)?;
         let args = params
             .iter()
@@ -394,13 +432,51 @@ impl Function {
     }
 }
 
+fn validate_layout(ty: &CType) -> Result<(), String> {
+    if let CType::Struct(s) = ty {
+        if s.offsets.len() != s.fields.len() {
+            return Err(format!(
+                "invalid layout for struct `{}`: {} fields but {} offsets",
+                s.name,
+                s.fields.len(),
+                s.offsets.len()
+            ));
+        }
+        for (fty, &off) in s.fields.iter().zip(&s.offsets) {
+            let end = off.checked_add(fty.size()).ok_or_else(|| {
+                format!(
+                    "invalid layout for struct `{}`: field offset {off} + size {} overflows",
+                    s.name,
+                    fty.size()
+                )
+            })?;
+            if end > s.size {
+                return Err(format!(
+                    "invalid layout for struct `{}`: field at {off}..{end} exceeds struct size {}",
+                    s.name, s.size
+                ));
+            }
+            validate_layout(fty)?;
+        }
+    }
+    Ok(())
+}
+
 /// Reads a value of type `ty` from memory.
 ///
 /// # Safety
 /// `addr` must point to `ty.size()` readable bytes.
 pub unsafe fn read_memory(ty: &CType, addr: usize) -> Result<Val, String> {
-    // SAFETY: the caller promises the bytes are readable.
-    let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, ty.size()) };
+    if addr == 0 {
+        return Err("cannot read through a null pointer".to_string());
+    }
+    validate_layout(ty)?;
+    let size = ty.size();
+    if size == 0 {
+        return decode(ty, &[]);
+    }
+    // SAFETY: `addr` is non-null and the caller promises `size` readable bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, size) };
     decode(ty, bytes)
 }
 
@@ -410,15 +486,23 @@ pub unsafe fn read_memory(ty: &CType, addr: usize) -> Result<Val, String> {
 /// # Safety
 /// `addr` must point to `ty.size()` writable bytes.
 pub unsafe fn write_memory(ty: &CType, v: &Val, addr: usize) -> Result<(), String> {
+    if addr == 0 {
+        return Err("cannot write through a null pointer".to_string());
+    }
+    validate_layout(ty)?;
     if contains_cstr(ty) {
         return Err("a `cstr` cannot be written through a pointer".to_string());
     }
-    let mut buf = Buf::new(ty.size());
+    let size = ty.size();
     let mut keep = Vec::new();
+    if size == 0 {
+        return encode(ty, v, &mut [], &mut keep);
+    }
+    let mut buf = Buf::new(size);
     encode(ty, v, buf.bytes_mut(), &mut keep)?;
-    // SAFETY: the caller promises the bytes are writable.
+    // SAFETY: `addr` is non-null and the caller promises `size` writable bytes.
     unsafe {
-        std::ptr::copy_nonoverlapping(buf.bytes().as_ptr(), addr as *mut u8, ty.size());
+        std::ptr::copy_nonoverlapping(buf.bytes().as_ptr(), addr as *mut u8, size);
     }
     Ok(())
 }
@@ -436,9 +520,213 @@ fn contains_cstr(ty: &CType) -> bool {
 /// # Safety
 /// `addr` must point to a NUL-terminated string.
 pub unsafe fn read_cstring(addr: usize) -> Result<String, String> {
-    // SAFETY: the caller promises a terminated string.
+    if addr == 0 {
+        return Err("cannot read through a null pointer".to_string());
+    }
+    // SAFETY: `addr` is non-null and the caller promises a terminated string.
     let c = unsafe { CStr::from_ptr(addr as *const std::ffi::c_char) };
     c.to_str()
         .map(str::to_string)
         .map_err(|_| "the C string is not valid UTF-8".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_struct() -> CType {
+        CType::Struct(Rc::new(CStruct {
+            name: "Empty".to_string(),
+            fields: vec![],
+            offsets: vec![],
+            size: 0,
+            align: 1,
+        }))
+    }
+
+    #[test]
+    fn null_pointer_rejected_by_memory_helpers() {
+        unsafe {
+            assert!(
+                read_memory(&CType::I32, 0)
+                    .unwrap_err()
+                    .contains("null pointer")
+            );
+            assert!(
+                read_memory(&CType::Void, 0)
+                    .unwrap_err()
+                    .contains("null pointer")
+            );
+            assert!(
+                read_memory(&empty_struct(), 0)
+                    .unwrap_err()
+                    .contains("null pointer")
+            );
+            assert!(
+                write_memory(&CType::I32, &Val::Int(1), 0)
+                    .unwrap_err()
+                    .contains("null pointer")
+            );
+            assert!(
+                write_memory(&CType::Void, &Val::Void, 0)
+                    .unwrap_err()
+                    .contains("null pointer")
+            );
+            assert!(
+                write_memory(&empty_struct(), &Val::Struct(vec![]), 0)
+                    .unwrap_err()
+                    .contains("null pointer")
+            );
+            assert!(read_cstring(0).unwrap_err().contains("null pointer"));
+        }
+    }
+
+    #[test]
+    fn zero_size_memory_read_and_write_do_not_dereference() {
+        let non_null = 1usize;
+        unsafe {
+            assert_eq!(read_memory(&CType::Void, non_null), Ok(Val::Void));
+            assert_eq!(
+                read_memory(&empty_struct(), non_null),
+                Ok(Val::Struct(vec![]))
+            );
+            assert_eq!(write_memory(&CType::Void, &Val::Void, non_null), Ok(()));
+            assert_eq!(
+                write_memory(&empty_struct(), &Val::Struct(vec![]), non_null),
+                Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_cstruct_layouts_are_rejected_in_memory_helpers() {
+        let mut buf = [0u8; 16];
+        let addr = buf.as_mut_ptr() as usize;
+
+        let mismatched_len = CType::Struct(Rc::new(CStruct {
+            name: "Mismatch".to_string(),
+            fields: vec![CType::I32, CType::I32],
+            offsets: vec![0],
+            size: 8,
+            align: 4,
+        }));
+        unsafe {
+            assert!(read_memory(&mismatched_len, addr).is_err());
+            assert!(
+                write_memory(
+                    &mismatched_len,
+                    &Val::Struct(vec![Val::Int(1), Val::Int(2)]),
+                    addr,
+                )
+                .is_err()
+            );
+        }
+
+        let out_of_bounds = CType::Struct(Rc::new(CStruct {
+            name: "OutOfBounds".to_string(),
+            fields: vec![CType::I32],
+            offsets: vec![2],
+            size: 4,
+            align: 4,
+        }));
+        unsafe {
+            assert!(read_memory(&out_of_bounds, addr).is_err());
+            assert!(
+                write_memory(&out_of_bounds, &Val::Struct(vec![Val::Int(1)]), addr).is_err()
+            );
+        }
+
+        let overflow = CType::Struct(Rc::new(CStruct {
+            name: "Overflow".to_string(),
+            fields: vec![CType::I32],
+            offsets: vec![usize::MAX],
+            size: 8,
+            align: 4,
+        }));
+        unsafe {
+            assert!(read_memory(&overflow, addr).is_err());
+            assert!(write_memory(&overflow, &Val::Struct(vec![Val::Int(1)]), addr).is_err());
+        }
+
+        let nested_bad = CType::Struct(Rc::new(CStruct {
+            name: "Outer".to_string(),
+            fields: vec![out_of_bounds],
+            offsets: vec![0],
+            size: 4,
+            align: 4,
+        }));
+        unsafe {
+            assert!(read_memory(&nested_bad, addr).is_err());
+            assert!(
+                write_memory(
+                    &nested_bad,
+                    &Val::Struct(vec![Val::Struct(vec![Val::Int(1)])]),
+                    addr,
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn void_parameter_is_rejected_in_function_new() {
+        let mut libs = Libraries::new();
+        let process = unsafe { libs.get(None) }.expect("process handle");
+        let err = Function::new(&process, "strlen", vec![CType::Void], CType::Void)
+            .err()
+            .unwrap();
+        assert!(err.contains("void"), "{err}");
+    }
+
+    #[test]
+    fn align_uses_platform_alignment_and_buf_is_16_byte_aligned() {
+        assert_eq!(CType::Void.align(), 1);
+        assert_eq!(CType::Bool.align(), std::mem::align_of::<bool>());
+        assert_eq!(CType::I8.align(), std::mem::align_of::<i8>());
+        assert_eq!(CType::U8.align(), std::mem::align_of::<u8>());
+        assert_eq!(CType::I16.align(), std::mem::align_of::<i16>());
+        assert_eq!(CType::U16.align(), std::mem::align_of::<u16>());
+        assert_eq!(CType::I32.align(), std::mem::align_of::<i32>());
+        assert_eq!(CType::U32.align(), std::mem::align_of::<u32>());
+        assert_eq!(CType::I64.align(), std::mem::align_of::<i64>());
+        assert_eq!(CType::U64.align(), std::mem::align_of::<u64>());
+        assert_eq!(CType::F32.align(), std::mem::align_of::<f32>());
+        assert_eq!(CType::F64.align(), std::mem::align_of::<f64>());
+        assert_eq!(CType::Ptr.align(), std::mem::align_of::<*const ()>());
+        assert_eq!(CType::CStr.align(), std::mem::align_of::<*const ()>());
+
+        let buf = Buf::new(1);
+        assert_eq!(buf.bytes().as_ptr() as usize % 16, 0);
+        assert!(std::mem::align_of::<Align16>() >= 16);
+    }
+
+    #[test]
+    fn decode_return_handles_widened_ffi_args_and_64bit_ints() {
+        use libffi::raw::{ffi_arg, ffi_sarg};
+
+        let arg_size = size_of::<ffi_arg>();
+        let mut buf = Buf::new(16);
+
+        buf.bytes_mut()[..arg_size].copy_from_slice(&(-5 as ffi_sarg).to_ne_bytes());
+        assert_eq!(decode_return(&CType::I8, &buf), Ok(Val::Int(-5)));
+        assert_eq!(decode_return(&CType::I16, &buf), Ok(Val::Int(-5)));
+        assert_eq!(decode_return(&CType::I32, &buf), Ok(Val::Int(-5)));
+
+        buf.bytes_mut()[..arg_size].copy_from_slice(&(0x1234_5678u32 as ffi_arg).to_ne_bytes());
+        assert_eq!(decode_return(&CType::U8, &buf), Ok(Val::Int(0x78)));
+        assert_eq!(decode_return(&CType::U16, &buf), Ok(Val::Int(0x5678)));
+        assert_eq!(decode_return(&CType::U32, &buf), Ok(Val::Int(0x1234_5678)));
+        assert_eq!(decode_return(&CType::Bool, &buf), Ok(Val::Bool(true)));
+
+        buf.bytes_mut()[..arg_size].copy_from_slice(&(0 as ffi_arg).to_ne_bytes());
+        assert_eq!(decode_return(&CType::Bool, &buf), Ok(Val::Bool(false)));
+
+        buf.bytes_mut()[..8].copy_from_slice(&(-123_456_789_012i64).to_ne_bytes());
+        assert_eq!(
+            decode_return(&CType::I64, &buf),
+            Ok(Val::Int(-123_456_789_012))
+        );
+        buf.bytes_mut()[..8].copy_from_slice(&u64::MAX.to_ne_bytes());
+        assert_eq!(decode_return(&CType::U64, &buf), Ok(Val::UInt(u64::MAX)));
+    }
 }

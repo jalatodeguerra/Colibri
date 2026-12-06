@@ -96,6 +96,7 @@ pub(crate) struct Frame {
     scope_floor: usize,
     pub loops: Vec<LoopFrame>,
     pub next_loop: u32,
+    pub broken_loops: Vec<u32>,
     pub ret: Option<(Ty, Option<Span>)>,
     defer_depth: u32,
     pub captures: Vec<CaptureRec>,
@@ -112,6 +113,7 @@ impl Frame {
             scope_floor: 0,
             loops: Vec::new(),
             next_loop: 0,
+            broken_loops: Vec::new(),
             ret,
             defer_depth: 0,
             captures: Vec::new(),
@@ -165,8 +167,8 @@ pub(crate) struct FnCtx<'c, 'a> {
     scope_floor: usize,
     pub loops: Vec<LoopFrame>,
     pub next_loop: u32,
-    /// Ids of loops some `break` leaves (a `while true` without one never ends). Ids are per
-    /// frame, so a closure's loop can mark an outer id: that only makes the answer cautious.
+    /// Ids of loops in the current frame that some `break` leaves (a `while true` without one
+    /// never ends). Saved and restored in [`Self::swap_frame`].
     broken_loops: Vec<u32>,
     /// The declared return type and its span; `None` where `return` is not allowed.
     pub(crate) ret: Option<(Ty, Option<Span>)>,
@@ -209,6 +211,8 @@ pub(crate) struct FnCtx<'c, 'a> {
     pub(crate) diverging_rets: Vec<Ty>,
     /// Types that must be sendable to another thread, decided with the bounds.
     pub(crate) send_checks: Vec<crate::sendable::SendCheck>,
+    /// Interface coercions whose type or arguments had inference variables, re-checked at settle.
+    pub(crate) dyn_checks: Vec<(Ty, crate::types::TypeId, Vec<Ty>, Span)>,
     /// `ch.send(v)` calls whose value must be a visible copy if it is not plain data.
     pub(crate) fresh_sends: Vec<crate::sendable::FreshSend>,
     /// The thread boundaries met so far, each with the range of bound obligations its argument
@@ -338,6 +342,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             generic_calls: Vec::new(),
             diverging_rets: Vec::new(),
             send_checks: Vec::new(),
+            dyn_checks: Vec::new(),
             fresh_sends: Vec::new(),
             pending_sites: Vec::new(),
             unsafe_depth: 0,
@@ -654,6 +659,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
         std::mem::swap(&mut self.scope_floor, &mut other.scope_floor);
         std::mem::swap(&mut self.loops, &mut other.loops);
         std::mem::swap(&mut self.next_loop, &mut other.next_loop);
+        std::mem::swap(&mut self.broken_loops, &mut other.broken_loops);
         std::mem::swap(&mut self.ret, &mut other.ret);
         std::mem::swap(&mut self.defer_depth, &mut other.defer_depth);
         std::mem::swap(&mut self.captures, &mut other.captures);
@@ -848,6 +854,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             }
         }
         self.settle_sends();
+        self.settle_dyns();
         let obligations = std::mem::take(&mut self.obligations);
         let mut seen: Vec<(Ty, crate::types::TypeId, Span)> = Vec::new();
         for ob in obligations {
@@ -859,6 +866,34 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             }
             seen.push(key);
             self.ck.check_obligation(&Obligation { ty, args, ..ob });
+        }
+    }
+
+    fn settle_dyns(&mut self) {
+        let checks = std::mem::take(&mut self.dyn_checks);
+        let mut seen: Vec<(Ty, crate::types::TypeId, Vec<Ty>, Span)> = Vec::new();
+        for (ty, iface, args, span) in checks {
+            let (ty, ty_unresolved) = self.infer.finalize(&ty);
+            let mut args_unresolved = false;
+            let args: Vec<Ty> = args
+                .into_iter()
+                .map(|a| {
+                    let (a, u) = self.infer.finalize(&a);
+                    args_unresolved |= u;
+                    a
+                })
+                .collect();
+            if ty_unresolved || args_unresolved || ty.is_error() || args.iter().any(Ty::is_error) {
+                continue;
+            }
+            let key = (ty.clone(), iface, args.clone(), span);
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            if let Err(blame) = self.ck.env().implements(&ty, iface, &args) {
+                self.report_dyn_mismatch(&ty, iface, &args, &blame, span);
+            }
         }
     }
 
@@ -1707,6 +1742,20 @@ impl<'c, 'a> FnCtx<'c, 'a> {
         self.whole_assign_target = false;
         let place = place?;
         let weak = self.is_weak_place(&place);
+        if weak && op != AssignOp::Assign {
+            self.check_expr(value, None);
+            let name = &place.display;
+            self.ck.report(
+                Diagnostic::error(
+                    format!("cannot use compound assignment on the weak field `{name}`"),
+                    span,
+                )
+                .with_hint(format!(
+                    "`{name}` is a weak reference and reads as an optional value; unwrap it first and assign with `=`"
+                )),
+            );
+            return None;
+        }
         let place_ty = place.ty.clone();
         // `p += v` on a user type is `p = p + v` through its operator impl.
         let user_iface = match op {

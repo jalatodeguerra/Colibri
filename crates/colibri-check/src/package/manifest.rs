@@ -1196,14 +1196,14 @@ fn check_rust_clashes(
 /// Where a repository url leads: to somewhere on the network, or to a folder of this machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UrlKind {
-    /// `https://`, `ssh://`, `git://` or `user@host:path`.
+    /// `https://`, `ssh://` or `user@host:path`.
     Remote,
     /// `file://` or an absolute path.
     Local,
 }
 
 /// What kind of url `url` is, or why it is not one the tool takes: a url with an allowed
-/// scheme (`https`, `ssh`, `git`, `file`), an scp-like `user@host:path`, or an absolute path.
+/// scheme (`https`, `ssh`, `file`), an scp-like `user@host:path`, or an absolute path.
 /// Anything else (`r4`, `sub/repo`, `.git`) would be read relative to the folder the tool
 /// happens to run in.
 pub fn classify_url(url: &str) -> Result<UrlKind, String> {
@@ -1255,7 +1255,7 @@ fn classify(url: &str) -> Result<UrlKind, (String, Option<&'static str>)> {
     }
     Err((
         format!(
-            "`{}` is not a git url: write an `https://`, `ssh://`, `git://` or `file://` url, `user@host:path`, or an absolute path",
+            "`{}` is not a git url: write an `https://`, `ssh://` or `file://` url, `user@host:path`, or an absolute path",
             super::git::redact_url(url)
         ),
         Some(
@@ -1292,6 +1292,11 @@ fn option_like(url: &str) -> Option<&'static str> {
             && !port.bytes().all(|b| b.is_ascii_digit())
         {
             return Some(PORT);
+        }
+        if let Some((_, path)) = rest.split_once('/')
+            && percent_decode(path).starts_with('-')
+        {
+            return Some(PATH);
         }
         return None;
     }
@@ -1348,7 +1353,7 @@ fn bad_url(url: &str, span: Span) -> Option<Diagnostic> {
     if let Some(problem) = super::git::transport_problem(url) {
         return Some(
             Diagnostic::error(problem, span)
-                .with_hint("use an `https://`, `ssh://`, `git://` or `file://` url, or a path"),
+                .with_hint("use an `https://`, `ssh://` or `file://` url, or a path"),
         );
     }
     if url.starts_with('-') || url.chars().any(|c| c.is_control() || c == ' ') {
@@ -1709,7 +1714,6 @@ mod tests {
         for (url, kind) in [
             ("https://example.com/r.git", UrlKind::Remote),
             ("ssh://git@host/r", UrlKind::Remote),
-            ("git://host/r", UrlKind::Remote),
             ("git@host:me/r.git", UrlKind::Remote),
             ("file:///srv/r", UrlKind::Local),
             ("/srv/r", UrlKind::Local),
@@ -1728,6 +1732,7 @@ mod tests {
             "u@-oProxy:p",
             "u@host:",
             "https://",
+            "git://host/r",
             "x/y:z",
         ] {
             let e = classify_url(bad).unwrap_err();
@@ -1736,6 +1741,12 @@ mod tests {
                 "{bad}: {e}"
             );
         }
+        let git_err = dep_errs("foo = { git = \"git://host/r\" }");
+        assert_eq!(git_err.len(), 1);
+        assert!(
+            git_err[0].contains("unencrypted") && git_err[0].contains("unauthenticated"),
+            "{git_err:?}"
+        );
         for bad in ["r4", "sub/repo", ".git", "..\\x"] {
             let e = dep_errs(&format!(
                 "foo = {{ git = \"{}\" }}",
@@ -1747,10 +1758,13 @@ mod tests {
 
     #[test]
     fn an_ssh_or_scp_url_that_looks_like_an_option_is_refused() {
+        assert!(option_like("ssh://host/-oProxyCommand=foo").is_some());
         for bad in [
             "ssh://-oProxyCommand=x/r",
             "ssh://-oProxyCommand=x",
             "ssh://git@-oProxyCommand=x/r",
+            "ssh://host/-oProxyCommand=foo",
+            "ssh://git@host/-r",
             "SSH://-v@host/r",
             "u@h:-oProxyCommand=x",
             "git@-host:r.git",
@@ -1766,7 +1780,7 @@ mod tests {
             assert!(d[0].contains("not a git url"), "{bad}: {d:?}");
         }
         for ok in [
-            "ssh://git@host/-r",
+            "ssh://git@host/me/-r",
             "ssh://git@host:22/r",
             "git@host:me/-r.git",
             "https://host/-x",
@@ -1781,6 +1795,7 @@ mod tests {
             "ssh://[-oProxyCommand=x]/r",
             "ssh://%2doProxyCommand=x/r",
             "ssh://git@%2DoProxyCommand=x/r",
+            "ssh://host/%2doProxyCommand=foo",
             "git@[-oProxyCommand=x]:r",
             "git@%2doProxyCommand=x:r",
             "u@h:%2doProxyCommand=x",

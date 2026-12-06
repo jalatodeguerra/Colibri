@@ -15,7 +15,7 @@ enum Frame {
 }
 
 /// Whether a newline after this token ends a statement (Go's rule).
-fn ends_statement(kind: &TokenKind) -> bool {
+fn ends_statement(kind: &TokenKind, prev: Option<&TokenKind>) -> bool {
     use TokenKind::*;
     matches!(
         kind,
@@ -37,7 +37,12 @@ fn ends_statement(kind: &TokenKind) -> bool {
             | Break
             | Continue
             | Question
-    )
+            | DotDot
+    ) || (*kind == Bang
+        && matches!(
+            prev,
+            Option::Some(Arrow | Eq | Colon | As | Weak)
+        ))
 }
 
 /// Whether a line starting with `kind` (followed by `next`) continues the
@@ -72,6 +77,7 @@ pub fn insert_terminators(tokens: Vec<Token>) -> Vec<Token> {
     // Index in `out` of a `Semi` inserted for a newline that no significant
     // token has followed yet; withdrawn if the next line continues this one.
     let mut inserted: Option<usize> = None;
+    let mut prev_kind: Option<TokenKind> = None;
 
     let mut tokens = tokens.into_iter().peekable();
     while let Some(tok) = tokens.next() {
@@ -114,7 +120,8 @@ pub fn insert_terminators(tokens: Vec<Token>) -> Vec<Token> {
                     TokenKind::RBrace => while frames.pop() == Some(Frame::Inert) {},
                     _ => {}
                 }
-                can_end = ends_statement(&tok.kind);
+                can_end = ends_statement(&tok.kind, prev_kind.as_ref());
+                prev_kind = Some(tok.kind.clone());
                 out.push(tok);
             }
         }

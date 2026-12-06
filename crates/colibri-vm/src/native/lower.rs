@@ -366,20 +366,17 @@ impl<'a, 'b> Lower<'a, 'b> {
     // ---- the budget ----
 
     fn store_budget(&mut self) {
-        let p = self
-            .b
-            .ins()
-            .load(I64, MemFlagsData::trusted(), self.ctx, self.off_budget);
         let v = self.b.use_var(self.bv);
-        self.b.ins().store(MemFlagsData::trusted(), v, p, 0);
+        self.b
+            .ins()
+            .store(MemFlagsData::trusted(), v, self.ctx, self.off_budget);
     }
 
     fn load_budget(&mut self) {
-        let p = self
+        let v = self
             .b
             .ins()
             .load(I64, MemFlagsData::trusted(), self.ctx, self.off_budget);
-        let v = self.b.ins().load(I64, MemFlagsData::trusted(), p, 0);
         self.b.def_var(self.bv, v);
     }
 
@@ -940,6 +937,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             helpers::rt_check_hooks as *const () as usize,
             &[ctx],
         );
+        self.load_budget();
         let failed = self.b.ins().icmp_imm_s(IntCC::NotEqual, st, 0);
         // The instruction finished and failed: the frame goes on past it.
         let post = step.edges.first().map_or(pre, |e| &e.1);

@@ -12,9 +12,10 @@ use super::fs::{SourceFs, leaves_repository, normalize};
 use super::git;
 use super::lock::{self, LOCK_FILE, Lock};
 use super::manifest::{
-    self, Features, GitSource, Manifest, RustSource, Source, feature_name_problem,
+    self, Features, GitSource, Manifest, RustSource, Source, UrlKind, classify_url,
+    feature_name_problem,
 };
-use super::sync::{in_dir, inside, package_dir};
+use super::sync::{in_dir, inside_fs, package_dir};
 use super::toml;
 use super::{
     BUILT_IN_NAMESPACES, Dropped, DroppedKind, ImportTarget, LIB_FILE, Loaded, MAIN_FILE,
@@ -354,7 +355,7 @@ pub fn load_with(
         });
     }
     let tree = loader
-        .load_tree(&root, require_manifest, false, None)
+        .load_tree(&root, require_manifest, false, None, None)
         .map_err(|message| LoadError {
             path: fs.display_name(&root.join(MANIFEST_FILE)),
             message,
@@ -434,7 +435,7 @@ pub fn declares_rust_bindings(
     let mut sources = SourceMap::new();
     let mut loader = Loader::new(fs, &mut sources, &[], cfg);
     loader
-        .load_tree(dir, true, false, None)
+        .load_tree(dir, true, false, None, None)
         .map_err(|message| LoadError {
             path: fs.display_name(&dir.join(MANIFEST_FILE)),
             message,
@@ -591,8 +592,9 @@ impl<'a> Loader<'a> {
         require_manifest: bool,
         is_dep: bool,
         git_root: Option<PathBuf>,
+        remote_url: Option<String>,
     ) -> Result<usize, String> {
-        let key = normalize(dir);
+        let key = self.fs.canonical(dir);
         if let Some(&t) = self.trees_by_dir.get(&key) {
             return Ok(t);
         }
@@ -614,7 +616,7 @@ impl<'a> Loader<'a> {
                 display_dir(self.fs, dir)
             ));
         }
-        let folder_name = key
+        let folder_name = normalize(dir)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .filter(|n| !n.is_empty())
@@ -657,9 +659,9 @@ impl<'a> Loader<'a> {
         });
         self.trees_by_dir.insert(key, tree);
         if let Some((m, _)) = &manifest {
-            self.check_rust_dependencies(tree, dir, m, git_root.as_deref());
+            self.check_rust_dependencies(tree, dir, m, git_root.as_deref(), remote_url.as_deref());
             for dep in &m.dependencies {
-                let (dep_dir, dep_root, span) = match &dep.source {
+                let (dep_dir, dep_root, dep_remote, span) = match &dep.source {
                     Source::Path { path, path_span } => {
                         let dep_dir = normalize(&dir.join(path));
                         // A package from git is judged by the text of its path first: no
@@ -690,42 +692,69 @@ impl<'a> Loader<'a> {
                             continue;
                         }
                         if let Some(root) = &git_root
-                            && !inside(&dep_dir, root)
+                            && !inside_fs(self.fs, &dep_dir, root)
                         {
                             self.diags.push(leaves_repository_diagnostic(
                                 self.fs, &dep.name, &dep_dir, *path_span,
                             ));
                             continue;
                         }
-                        (dep_dir, git_root.clone(), *path_span)
+                        (dep_dir, git_root.clone(), remote_url.clone(), *path_span)
                     }
-                    Source::Git(source) => match self.git_checkout(&dep.name, source) {
-                        Ok(checkout) => {
-                            let package = package_dir(&checkout, source.dir.as_deref());
-                            if let Some(dir) = &source.dir
-                                && (!self.fs.is_dir(&package) || !inside(&package, &checkout))
-                            {
-                                self.diags.push(
-                                    Diagnostic::error(
-                                        format!(
-                                            "the git dependency `{}` has no folder `{dir}` in its repository",
-                                            dep.name
-                                        ),
-                                        source.url_span,
-                                    )
-                                    .with_hint("`dir` is relative to the root of the repository, at the locked commit and not above it; the case of the letters counts (git is case-sensitive, a macOS or Windows disk may not be)"),
-                                );
-                                continue;
-                            }
-                            (package, Some(checkout), source.url_span)
-                        }
-                        Err(diag) => {
-                            self.diags.push(diag);
+                    Source::Git(source) => {
+                        if let Some(from_url) = &remote_url
+                            && classify_url(&source.url) == Ok(UrlKind::Local)
+                        {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "the package `{}`, fetched from `{}`, depends on `{}` at the local repository `{}`",
+                                        m.name,
+                                        git::redact_url(from_url),
+                                        dep.name,
+                                        git::redact_url(&source.url)
+                                    ),
+                                    source.url_span,
+                                )
+                                .with_hint("a package from a remote url may not use a local path or a `file://` url"),
+                            );
                             continue;
                         }
-                    },
+                        match self.git_checkout(&dep.name, source) {
+                            Ok(checkout) => {
+                                let package = package_dir(&checkout, source.dir.as_deref());
+                                if let Some(dir) = &source.dir
+                                    && (!self.fs.is_dir(&package)
+                                        || !inside_fs(self.fs, &package, &checkout))
+                                {
+                                    self.diags.push(
+                                        Diagnostic::error(
+                                            format!(
+                                                "the git dependency `{}` has no folder `{dir}` in its repository",
+                                                dep.name
+                                            ),
+                                            source.url_span,
+                                        )
+                                        .with_hint("`dir` is relative to the root of the repository, at the locked commit and not above it; the case of the letters counts (git is case-sensitive, a macOS or Windows disk may not be)"),
+                                    );
+                                    continue;
+                                }
+                                let dep_remote = if classify_url(&source.url) == Ok(UrlKind::Remote)
+                                {
+                                    Some(source.url.clone())
+                                } else {
+                                    remote_url.clone()
+                                };
+                                (package, Some(checkout), dep_remote, source.url_span)
+                            }
+                            Err(diag) => {
+                                self.diags.push(diag);
+                                continue;
+                            }
+                        }
+                    }
                 };
-                match self.load_tree(&dep_dir, true, true, dep_root) {
+                match self.load_tree(&dep_dir, true, true, dep_root, dep_remote) {
                     Ok(t) => {
                         if self.trees[t]
                             .manifest_name
@@ -779,6 +808,7 @@ impl<'a> Loader<'a> {
         if self.trees[0].allow_ffi.contains(&name) {
             return;
         }
+        self.trees[t].ffi = false;
         let root = &self.trees[0];
         let root_manifest = root.root.join(MANIFEST_FILE);
         self.diags.push(
@@ -808,15 +838,34 @@ impl<'a> Loader<'a> {
         dir: &Path,
         m: &Manifest,
         git_root: Option<&Path>,
+        remote_url: Option<&str>,
     ) {
         let from_git = git_root.is_some();
         for r in &m.rust_dependencies {
+            if let (Some(from_url), RustSource::Git { url, .. }) = (remote_url, &r.source)
+                && classify_url(url) == Ok(UrlKind::Local)
+            {
+                self.diags.push(
+                    Diagnostic::error(
+                        format!(
+                            "the package `{}`, fetched from `{}`, has the Rust dependency `{}` at the local repository `{}`",
+                            m.name,
+                            git::redact_url(from_url),
+                            r.name,
+                            git::redact_url(url)
+                        ),
+                        r.span,
+                    )
+                    .with_hint("a package from a remote url may not use a local path or a `file://` url"),
+                );
+                continue;
+            }
             // A crate of a package from git stays inside the repository, as its path
             // dependencies do: the text of the path is judged first, then where it really is.
             if let (Some(root), RustSource::Path { path }) = (git_root, &r.source) {
                 let crate_dir = normalize(&dir.join(path));
                 if leaves_repository(root, dir, path)
-                    || (self.fs.is_dir(&crate_dir) && !inside(&crate_dir, root))
+                    || !inside_fs(self.fs, &crate_dir, root)
                 {
                     self.diags.push(
                         Diagnostic::error(
@@ -1113,6 +1162,12 @@ impl<'a> Loader<'a> {
             .fs
             .cache_root()
             .map_err(|m| Diagnostic::error(m, span))?;
+        if let Err(why) = git::validate_commit(&entry.commit) {
+            return Err(Diagnostic::error(
+                format!("the git dependency `{name}` in `{LOCK_FILE}`: {why}"),
+                span,
+            ));
+        }
         let dir = git::checkout_dir(&cache, &entry.url, &entry.commit);
         if !self.fs.is_file(&dir.join(git::COMPLETE_MARKER)) {
             return Err(Diagnostic::error(
@@ -2111,7 +2166,7 @@ mod tests {
             let mut loader = Loader::new(&fs, &mut sources, &[], BuildCfg::default());
             let root = PathBuf::from("/cache/repo");
             loader
-                .load_tree(Path::new("/cache/repo/pkg"), true, true, Some(root))
+                .load_tree(Path::new("/cache/repo/pkg"), true, true, Some(root), None)
                 .unwrap();
             let said: Vec<String> = loader.diags.iter().map(|d| d.message.clone()).collect();
             assert_eq!(said.len(), 1, "{rel}: {said:?}");
@@ -2148,6 +2203,7 @@ mod tests {
                     true,
                     true,
                     Some(PathBuf::from("/cache/repo")),
+                    None,
                 )
                 .unwrap();
             let said: Vec<String> = loader.diags.iter().map(|d| d.message.clone()).collect();
@@ -2322,5 +2378,143 @@ mod tests {
         );
         let (l, _) = load_mem(&[("m.colibri", "import mem\n")], &[]);
         assert_eq!(l.diagnostics[0].message, "no module `mem`");
+    }
+
+    #[test]
+    fn remote_git_package_cannot_use_local_repo_in_rust_dependencies() {
+        for local_url in ["file:///tmp/private-crate", "/tmp/private-crate"] {
+            let mut mem = MemoryFs::new();
+            mem.insert(
+                "/cache/repo/pkg/colibri.toml",
+                format!(
+                    "[package]\nname = \"pkg\"\n\n[rust-dependencies]\nnat = {{ git = '{local_url}', crate = 'c' }}\n"
+                ),
+            );
+            mem.insert("/cache/repo/pkg/nat.cbi", "");
+            let mut sources = SourceMap::new();
+            let mut loader = Loader::new(&mem, &mut sources, &[], BuildCfg::default());
+            loader
+                .load_tree(
+                    Path::new("/cache/repo/pkg"),
+                    true,
+                    true,
+                    Some(PathBuf::from("/cache/repo")),
+                    Some("https://example.com/pkg.git".to_string()),
+                )
+                .unwrap();
+            let said: Vec<String> = loader.diags.iter().map(|d| d.message.clone()).collect();
+            assert!(
+                said.iter()
+                    .any(|m| m.contains("at the local repository") && m.contains("pkg")),
+                "{local_url}: {said:?}"
+            );
+            assert!(loader.rust_bindings.is_empty(), "{local_url}");
+        }
+
+        // A local git package (`remote_url: None`) may still reference a local repo.
+        let mut mem = MemoryFs::new();
+        mem.insert(
+            "/cache/repo/pkg/colibri.toml",
+            "[package]\nname = \"pkg\"\n\n[rust-dependencies]\nnat = { git = 'file:///tmp/local-crate', crate = 'c' }\n",
+        );
+        mem.insert("/cache/repo/pkg/nat.cbi", "");
+        let mut sources = SourceMap::new();
+        let mut loader = Loader::new(&mem, &mut sources, &[], BuildCfg::default());
+        loader
+            .load_tree(
+                Path::new("/cache/repo/pkg"),
+                true,
+                true,
+                Some(PathBuf::from("/cache/repo")),
+                None,
+            )
+            .unwrap();
+        assert!(loader.diags.is_empty(), "{:?}", loader.diags);
+        assert_eq!(loader.rust_bindings.len(), 1);
+    }
+
+    #[test]
+    fn disallowed_git_dependency_has_ffi_revoked() {
+        let mut mem = MemoryFs::new();
+        mem.insert(
+            "/app/colibri.toml",
+            "[package]\nname = \"app\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        );
+        mem.insert("/app/main.colibri", "import dep\n");
+        mem.insert(
+            "/dep/colibri.toml",
+            "[package]\nname = \"dep\"\nffi = true\n",
+        );
+        mem.insert("/dep/lib.colibri", "");
+        let mut sources = SourceMap::new();
+        let mut loader = Loader::new(&mem, &mut sources, &[], BuildCfg::default());
+        let root_tree = loader
+            .load_tree(Path::new("/app"), true, false, None, None)
+            .unwrap();
+        // Simulate the dependency having been loaded from git without root allow-ffi.
+        let dep_tree = loader.trees[root_tree].deps[0].1;
+        loader.trees[dep_tree].from_git = true;
+        loader.check_ffi_allowed(
+            root_tree,
+            dep_tree,
+            Span::new(FileId(0), 0, 0),
+        );
+        assert!(!loader.trees[dep_tree].ffi);
+        assert!(
+            loader
+                .diags
+                .iter()
+                .any(|d| d.message.contains("has not allowed it"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_ancestor_cycle_and_dangling_rust_path_are_handled_safely() {
+        use crate::package::fs::DiskFs;
+        let base = std::env::temp_dir().join(format!("colibri-loader-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pkg = base.join("pkg");
+        let sub = pkg.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(
+            pkg.join("colibri.toml"),
+            "[package]\nname = \"pkg\"\n[dependencies]\ncycle = { path = \"sub/back\" }\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&pkg, sub.join("back")).unwrap();
+
+        let mut sources = SourceMap::new();
+        let mut loader = Loader::new(&DiskFs, &mut sources, &[], BuildCfg::default());
+        let t = loader.load_tree(&pkg, true, false, None, None).unwrap();
+        assert_eq!(loader.trees[t].deps[0].1, t);
+
+        // Dangling symlink in RustSource::Path of a git package is rejected.
+        let git_pkg = base.join("git_pkg");
+        std::fs::create_dir_all(&git_pkg).unwrap();
+        std::fs::write(
+            git_pkg.join("colibri.toml"),
+            "[package]\nname = \"git_pkg\"\n[rust-dependencies]\nnat = { path = \"dangling\" }\n",
+        )
+        .unwrap();
+        std::fs::write(git_pkg.join("nat.cbi"), "").unwrap();
+        std::os::unix::fs::symlink(base.join("outside_missing"), git_pkg.join("dangling")).unwrap();
+
+        let mut sources = SourceMap::new();
+        let mut loader = Loader::new(&DiskFs, &mut sources, &[], BuildCfg::default());
+        loader
+            .load_tree(&git_pkg, true, true, Some(git_pkg.clone()), None)
+            .unwrap();
+        assert!(
+            loader
+                .diags
+                .iter()
+                .any(|d| d.message.contains("leaves the git repository")),
+            "{:?}",
+            loader.diags
+        );
+        assert!(loader.rust_bindings.is_empty());
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

@@ -177,7 +177,7 @@ impl Rebuild<'_> {
         for p in items {
             out.push(self.value_ref(p)?);
         }
-        let v = Value::Tuple(Rc::from(out));
+        let v = Value::tuple(out);
         self.register(id, &v);
         Ok(v)
     }

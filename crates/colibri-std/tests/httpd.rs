@@ -2432,3 +2432,192 @@ fn a_field_line_over_its_limit_is_a_431_before_its_end_arrives() {
     assert_eq!(w.read().status, 414);
     assert_eq!(server.finish().seen, Vec::<String>::new());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Security regressions
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn server_name_with_crlf_or_control_characters_is_refused_before_listening() {
+    for bad in [
+        r#""bad\r\nX-Injected: 1""#,
+        r#""bad\nvalue""#,
+        r#""bad\rvalue""#,
+        r#""bad\0value""#,
+        r#""bad\u{7f}value""#,
+        r#""café""#,
+    ] {
+        let out = colibri::SharedBuffer::new();
+        let mut vm = colibri::Vm::builder()
+            .stdout(Box::new(out.clone()))
+            .allow(colibri::Cap::Net)
+            .allow(colibri::Cap::Os)
+            .build();
+        colibri_std::install(&mut vm).expect("installs");
+        let source = format!(
+            "import httpd\nfn main() {{\n    let res = httpd.listen(\"127.0.0.1:0\", httpd.Options {{ server_name: {bad} }})\n    match res {{\n        ok(s) => {{ s.stop(0.0); print(\"ok\") }}\n        err(e) => print(e.message())\n    }}\n}}\n"
+        );
+        vm.load_source("app/main.colibri", &source).unwrap();
+        vm.run_main().unwrap();
+        let printed = out.contents();
+        assert!(
+            printed.contains("server_name"),
+            "{bad}: expected server_name error, got {printed:?}"
+        );
+    }
+}
+
+#[test]
+fn bare_lf_in_request_line_or_headers_is_refused_and_nothing_after_it_is_handled() {
+    let server = Server::hello();
+    let cases: [(&str, &[u8]); 4] = [
+        ("bare LF after request line", b"GET / HTTP/1.1\nHost: test\r\n\r\n"),
+        (
+            "bare LF inside header field",
+            b"GET / HTTP/1.1\r\nHost: test\nX-Smuggled: 1\r\n\r\n",
+        ),
+        (
+            "leading bare LF before request line",
+            b"\n\r\nGET / HTTP/1.1\r\nHost: test\r\n\r\n",
+        ),
+        (
+            "bare LF after last header before CRLF",
+            b"GET / HTTP/1.1\r\nHost: test\r\n\n\r\n",
+        ),
+    ];
+    for (name, raw) in cases {
+        rejects(&server, name, raw, 400);
+    }
+    assert_eq!(server.finish().seen, Vec::<String>::new());
+}
+
+#[test]
+fn a_head_paused_past_half_the_header_timeout_does_not_get_a_full_second_timeout() {
+    // Previously `conn.set_timeout` was not updated with the remaining header deadline, so a
+    // line sent at 0.6 s under a 1.0 s header_timeout waited another full 1.0 s (1.6 s total).
+    let server = Server::app("httpd.Options { header_timeout: 1.0 }");
+    let mut w = server.connect();
+    let started = Instant::now();
+    w.send("GET / HTTP/1.1\r\nHost: test\r\n");
+    thread::sleep(Duration::from_millis(600));
+    w.send("X-Late: 1\r\n");
+    let r = w.read();
+    let waited = started.elapsed();
+    assert_eq!(r.status, 408);
+    assert!(r.says_close());
+    assert!(waited >= Duration::from_millis(900), "too early: {waited:?}");
+    assert!(
+        waited < Duration::from_millis(1500),
+        "2x header_timeout bypass: {waited:?}"
+    );
+    w.expect_silent_close();
+    assert_eq!(server.finish().seen, Vec::<String>::new());
+}
+
+#[test]
+fn c1_control_characters_in_request_target_are_refused_while_utf8_is_kept() {
+    let server = Server::hello();
+    rejects(
+        &server,
+        "C1 U+0080 in target",
+        b"GET /a\xc2\x80b HTTP/1.1\r\nHost: test\r\n\r\n",
+        400,
+    );
+    rejects(
+        &server,
+        "C1 CSI U+009B in target",
+        b"GET /a\xc2\x9bb HTTP/1.1\r\nHost: test\r\n\r\n",
+        400,
+    );
+    rejects(
+        &server,
+        "C1 U+009F in target",
+        b"GET /a\xc2\x9fb HTTP/1.1\r\nHost: test\r\n\r\n",
+        400,
+    );
+    let mut w = server.connect();
+    let r = w.call("GET /caf\u{00e9} HTTP/1.1\r\nHost: test\r\n\r\n");
+    assert_eq!(r.status, 404);
+    drop(w);
+    assert_eq!(server.finish().seen, ["GET /café"]);
+}
+
+#[test]
+fn set_body_limit_refuses_a_negative_limit() {
+    let mut vm = colibri::Vm::builder()
+        .stdout(Box::new(std::io::sink()))
+        .allow(colibri::Cap::Net)
+        .allow(colibri::Cap::Os)
+        .build();
+    colibri_std::install(&mut vm).expect("installs");
+    vm.load_source(
+        "app/main.colibri",
+        "import httpd\nfn main() {\n    let req = httpd.test_request(\"POST\", \"/\")\n    req.set_body_limit(-1)\n}\n",
+    )
+    .unwrap();
+    let err = vm.run_main().unwrap_err();
+    match err {
+        colibri::Error::Panic { message, .. } => {
+            assert!(message.contains("non-negative limit"), "{message}");
+        }
+        other => panic!("expected panic, got {other:?}"),
+    }
+}
+
+#[test]
+fn server_logs_sanitize_control_characters() {
+    let (addr_tx, addr_rx) = mpsc::channel::<String>();
+    let (done_tx, done) = mpsc::channel();
+    thread::spawn(move || {
+        let err_buf = colibri::SharedBuffer::new();
+        let mut vm = colibri::Vm::builder()
+            .stdout(Box::new(std::io::sink()))
+            .allow(colibri::Cap::Net)
+            .allow(colibri::Cap::Os)
+            .build();
+        colibri_std::install(&mut vm).expect("installs");
+        colibri_std::set_stderr(&mut vm, Box::new(err_buf.clone()));
+        let started = addr_tx.clone();
+        vm.register_fn("publish", move |addr: String| {
+            let _ = started.send(addr);
+        })
+        .unwrap();
+        let source = r#"import httpd
+
+fn main() -> Result[()] {
+    let server = httpd.listen("127.0.0.1:0")?
+    publish(server.addr())
+    return server.serve(fn(r: httpd.Request) -> Result[httpd.Response] {
+        if r.path == "/__stop" {
+            server.stop(1.0)
+            return ok(httpd.text(200, "stopping\n"))
+        }
+        return err(error("boom\r\nFORGED\u{1b}[31m\u{9b}red"))
+    })
+}
+"#;
+        let res = vm
+            .load_source("app/main.colibri", source)
+            .and_then(|()| vm.run_main())
+            .and_then(|()| vm.run_event_loop())
+            .map(|()| err_buf.contents())
+            .map_err(|e| e.render(false));
+        let _ = done_tx.send(res);
+    });
+    let addr = addr_rx.recv_timeout(EVENT).unwrap();
+    let mut w = Wire::connect(&addr);
+    assert_eq!(w.call(get("/boom")).status, 500);
+    assert_eq!(
+        w.call(request("POST", "/__stop", &["Content-Length: 0"], b""))
+            .status,
+        200
+    );
+    drop(w);
+    let logged = done.recv_timeout(CEILING).unwrap().unwrap();
+    assert_eq!(logged.lines().count(), 1, "{logged:?}");
+    assert!(!logged.contains('\r'), "{logged:?}");
+    assert!(!logged.contains('\x1b'), "{logged:?}");
+    assert!(!logged.contains('\u{9b}'), "{logged:?}");
+    assert!(logged.contains("boom??FORGED?[31m?red"), "{logged:?}");
+}
+

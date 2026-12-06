@@ -1747,3 +1747,105 @@ fn program_dir_is_what_the_host_says_and_an_error_when_it_says_nothing() {
     let shown = shown.trim_end().strip_prefix("dir ").expect("a folder");
     assert_eq!(std::path::Path::new(shown).file_name(), dir.file_name());
 }
+
+#[test]
+fn make_temp_dir_rejects_drive_prefix_traversal_and_control_chars() {
+    let base = std::env::temp_dir().join(format!(
+        "colibri-mkdtemp-bad-{}-{:x}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder()
+        .stdout(Box::new(out.clone()))
+        .allow(colibri::Cap::Fs)
+        .allow(colibri::Cap::Os)
+        .build();
+    colibri_std::install_with(
+        &mut vm,
+        StdConfig {
+            temp_dir: Some(base.clone()),
+            ..StdConfig::default()
+        },
+    )
+    .unwrap();
+    let res = run(
+        &mut vm,
+        "import fs\nfn main() {\n    for p in [\"C:evil\", \"c:\", \"..\", \"a..b\", \"a\\0b\", \"a\\nb\"] {\n        print(fs.make_temp_dir(p).is_err())\n    }\n}\n",
+    );
+    let _ = std::fs::remove_dir_all(&base);
+    res.unwrap();
+    assert_eq!(out.contents(), "true\ntrue\ntrue\ntrue\ntrue\ntrue\n");
+}
+
+#[test]
+fn set_modified_far_before_epoch_never_panics() {
+    let scratch = Scratch::new("set-modified");
+    let file = scratch.0.join("f.txt");
+    std::fs::write(&file, "x").unwrap();
+    let path = colibri_text(&file.to_string_lossy().replace('\\', "/"));
+    let (mut vm, out) = vm(&[colibri::Cap::Fs]);
+    run(
+        &mut vm,
+        &format!(
+            "import fs\nfn main() {{\n    let r = fs.set_modified(\"{path}\", -1.0e11)\n    print(r.is_ok() || r.is_err())\n}}\n"
+        ),
+    )
+    .unwrap();
+    assert_eq!(out.contents(), "true\n");
+}
+
+#[test]
+fn zip_rejects_windows_illegal_chars_and_overlong_names_through_vm() {
+    let (mut vm, out) = vm(&[]);
+    run(
+        &mut vm,
+        r#"import str
+import zip
+
+fn main() {
+    for bad in ["a<b", "a>b", "a\"b", "a|b", "a?b", "a*b"] {
+        let r = zip.pack([zip.Member { name: bad, data: Bytes() }])
+        print(r.is_err())
+    }
+    let long = str.repeat("a", 65536)
+    let r = zip.pack([zip.Member { name: long, data: Bytes() }])
+    print(r.is_err())
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        out.contents(),
+        "true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n"
+    );
+}
+
+#[test]
+fn fs_walk_and_copy_tree_handle_deep_trees_iteratively() {
+    let scratch = Scratch::new("deep-fs");
+    let src = scratch.0.join("src");
+    let mut cur = src.clone();
+    for i in 0..120 {
+        cur = cur.join(format!("d{i}"));
+    }
+    std::fs::create_dir_all(&cur).unwrap();
+    std::fs::write(cur.join("leaf.txt"), "ok").unwrap();
+    let dst = scratch.0.join("dst");
+    let src_s = colibri_text(&src.to_string_lossy().replace('\\', "/"));
+    let dst_s = colibri_text(&dst.to_string_lossy().replace('\\', "/"));
+    let (mut vm, out) = vm(&[colibri::Cap::Fs]);
+    run(
+        &mut vm,
+        &format!(
+            "import fs\nfn main() -> Result[()] {{\n    fs.copy_tree(\"{src_s}\", \"{dst_s}\")?\n    let walked = fs.walk(\"{dst_s}\")?\n    print(walked.len())\n    print(walked[walked.len() - 1].ends_with(\"/leaf.txt\"))\n    return ok(())\n}}\n"
+        ),
+    )
+    .unwrap();
+    assert_eq!(out.contents(), "121\ntrue\n");
+}
+

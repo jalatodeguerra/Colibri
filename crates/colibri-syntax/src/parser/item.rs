@@ -53,9 +53,9 @@ impl Parser<'_> {
             | TokenKind::Extern
             | TokenKind::Type
             | TokenKind::At
-            | TokenKind::Pub => true,
+            | TokenKind::Pub
+            | TokenKind::Test => true,
             TokenKind::Fn => matches!(self.nth(1), TokenKind::Ident(_)),
-            TokenKind::Test => matches!(self.nth(1), TokenKind::Str(_)),
             _ => false,
         }
     }
@@ -553,10 +553,14 @@ impl Parser<'_> {
 
     /// `impl Type`, `impl Iface for Type` and `impl[T] Iface for List[T]`.
     ///
-    /// A `[` directly after `impl` always opens generic parameters.
+    /// A `[` directly after `impl` opens generic parameters unless it is an array type `[T; N]`.
     fn parse_impl(&mut self) -> PResult<ImplDecl> {
         self.bump();
-        let generics = self.parse_generics_opt()?;
+        let generics = if self.at(&TokenKind::LBracket) && !self.bracket_has_semi() {
+            self.parse_generics_opt()?
+        } else {
+            Vec::new()
+        };
         let first = self.parse_type()?;
         let (interface, target) = if self.eat(&TokenKind::For) {
             (Some(first), self.parse_type()?)

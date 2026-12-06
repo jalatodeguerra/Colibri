@@ -390,7 +390,7 @@ pub trait IterOps: Engine {
         };
         let impl_id = rc.impl_id;
         let inner = match Rc::try_unwrap(rc) {
-            Ok(d) => d.val,
+            Ok(mut d) => std::mem::replace(&mut d.val, Value::Unit),
             Err(rc) => rc.val.clone(),
         };
         if let Value::Iter(obj) = &inner {

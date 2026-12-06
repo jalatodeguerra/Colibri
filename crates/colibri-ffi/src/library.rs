@@ -12,7 +12,6 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::path::Path;
 use std::rc::Rc;
 
 /// An open shared library, or the process itself.
@@ -23,6 +22,10 @@ pub struct Library {
     /// the handle of the program finds only what the program exports).
     #[cfg(windows)]
     whole_process: bool,
+    /// Pinned module handles returned by `GetModuleHandleExA` so functions resolved from
+    /// other loaded modules stay valid for as long as this `Library` exists.
+    #[cfg(windows)]
+    pinned: std::sync::Mutex<Vec<loaded::PinnedModule>>,
 }
 
 impl Library {
@@ -41,8 +44,12 @@ impl Library {
         }
         #[cfg(windows)]
         if self.whole_process
-            && let Some(address) = loaded::symbol(symbol)
+            && let Some((address, pinned)) = loaded::symbol(symbol)
         {
+            let mut guard = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.iter().any(|m| m.raw() == pinned.raw()) {
+                guard.push(pinned);
+            }
             return Ok(address);
         }
         Err(format!(
@@ -58,10 +65,18 @@ impl Library {
 mod loaded {
     use std::ffi::{CString, c_char, c_void};
 
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn FreeLibrary(module: *mut c_void) -> i32;
         fn GetCurrentProcess() -> *mut c_void;
         fn GetModuleHandleA(name: *const c_char) -> *mut c_void;
+        fn GetModuleHandleExA(
+            flags: u32,
+            module_name: *const c_char,
+            module: *mut *mut c_void,
+        ) -> i32;
         fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *const c_void;
         fn K32EnumProcessModules(
             process: *mut c_void,
@@ -69,6 +84,28 @@ mod loaded {
             bytes: u32,
             needed: *mut u32,
         ) -> i32;
+    }
+
+    pub struct PinnedModule(*mut c_void);
+
+    // SAFETY: Windows `HMODULE` handles are process-global and may be released on any thread.
+    unsafe impl Send for PinnedModule {}
+
+    impl PinnedModule {
+        pub fn raw(&self) -> *mut c_void {
+            self.0
+        }
+    }
+
+    impl Drop for PinnedModule {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was obtained from `GetModuleHandleExA` with its reference count incremented.
+                unsafe {
+                    FreeLibrary(self.0);
+                }
+            }
+        }
     }
 
     /// The C runtime libraries, asked before the rest: system libraries such as `ntdll`
@@ -117,26 +154,45 @@ mod loaded {
         Vec::new()
     }
 
-    /// The address of `symbol` in the first loaded module that exports it.
-    pub fn symbol(symbol: &str) -> Option<*const c_void> {
+    fn pin_address(address: *const c_void) -> Option<PinnedModule> {
+        let mut module = std::ptr::null_mut();
+        // SAFETY: `address` came from `GetProcAddress`; `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS`
+        // looks up the defining module and increments its reference count so it stays mapped.
+        let ok = unsafe {
+            GetModuleHandleExA(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                address.cast::<c_char>(),
+                &mut module,
+            )
+        };
+        (ok != 0 && !module.is_null()).then_some(PinnedModule(module))
+    }
+
+    /// The address of `symbol` in the first loaded module that exports it, along with a
+    /// reference-counted handle keeping the defining module alive.
+    pub fn symbol(symbol: &str) -> Option<(*const c_void, PinnedModule)> {
         let name = CString::new(symbol).ok()?;
         for runtime in C_RUNTIME {
             // SAFETY: the name is a NUL-terminated string; the call only looks the module up.
             let module = unsafe { GetModuleHandleA(runtime.as_ptr()) };
-            if let Some(address) = in_module(module, &name) {
-                return Some(address);
+            if let Some(address) = in_module(module, &name)
+                && let Some(pinned) = pin_address(address)
+            {
+                return Some((address, pinned));
             }
         }
-        modules()
-            .into_iter()
-            .find_map(|module| in_module(module, &name))
+        modules().into_iter().find_map(|module| {
+            let address = in_module(module, &name)?;
+            let pinned = pin_address(address)?;
+            Some((address, pinned))
+        })
     }
 }
 
 /// The libraries a program opened, so each is loaded once.
 #[derive(Default)]
 pub struct Libraries {
-    open: HashMap<String, Rc<Library>>,
+    open: HashMap<Option<String>, Rc<Library>>,
 }
 
 impl Libraries {
@@ -150,7 +206,7 @@ impl Libraries {
     /// Opening a library runs its initialisers, which are native code that nothing here can
     /// check. The caller must trust the library `name` finds, as it trusts any code it links to.
     pub unsafe fn get(&mut self, name: Option<&str>) -> Result<Rc<Library>, String> {
-        let key = name.unwrap_or("").to_string();
+        let key = name.map(str::to_string);
         if let Some(lib) = self.open.get(&key) {
             return Ok(Rc::clone(lib));
         }
@@ -176,6 +232,8 @@ fn process() -> Result<Library, String> {
         inner,
         #[cfg(windows)]
         whole_process: true,
+        #[cfg(windows)]
+        pinned: std::sync::Mutex::new(Vec::new()),
     })
 }
 
@@ -196,6 +254,8 @@ fn open(name: &str) -> Result<Library, String> {
                     inner,
                     #[cfg(windows)]
                     whole_process: false,
+                    #[cfg(windows)]
+                    pinned: std::sync::Mutex::new(Vec::new()),
                 });
             }
             Err(_) => tried.push(candidate),
@@ -209,6 +269,8 @@ fn open(name: &str) -> Result<Library, String> {
             inner: lib.inner,
             #[cfg(windows)]
             whole_process: true,
+            #[cfg(windows)]
+            pinned: lib.pinned,
         });
     }
     tried.dedup();
@@ -219,14 +281,19 @@ fn open(name: &str) -> Result<Library, String> {
     ))
 }
 
-const LIB_EXTENSIONS: [&str; 3] = [".so", ".dylib", ".dll"];
-
 /// The file names to try for `@link("name")`, most likely first.
 fn candidates(name: &str) -> Vec<String> {
+    let is_dll = if cfg!(windows) {
+        name.len() >= 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".dll")
+    } else {
+        name.ends_with(".dll")
+    };
     let looks_like_path = name.contains('/')
         || name.contains('\\')
-        || LIB_EXTENSIONS.iter().any(|e| name.contains(e))
-        || Path::new(name).extension().is_some_and(|e| e == "so");
+        || name.ends_with(".so")
+        || name.contains(".so.")
+        || name.ends_with(".dylib")
+        || is_dll;
     if looks_like_path {
         return vec![name.to_string()];
     }
@@ -317,5 +384,28 @@ mod tests {
             .err()
             .unwrap_or_default();
         assert!(e.contains("cannot load the library `definitely_not_a_library_xyz`"));
+    }
+
+    #[test]
+    fn library_name_containing_so_substring_is_not_treated_as_path() {
+        let c = candidates("foo.socket");
+        assert_ne!(c, ["foo.socket"]);
+        assert!(
+            c.iter()
+                .any(|f| f.contains("libfoo.socket") || f.contains("foo.socket.dll")),
+            "{c:?}"
+        );
+        assert_eq!(candidates("libm.so.6"), ["libm.so.6"]);
+        assert_eq!(candidates("foo.dylib"), ["foo.dylib"]);
+        assert_eq!(candidates("foo.dll"), ["foo.dll"]);
+    }
+
+    #[test]
+    fn process_and_empty_library_name_do_not_collide_in_cache() {
+        let mut libs = Libraries::new();
+        let proc1 = unsafe { libs.get(None) }.expect("process handle");
+        let proc2 = unsafe { libs.get(None) }.expect("cached process handle");
+        assert!(Rc::ptr_eq(&proc1, &proc2));
+        assert!(unsafe { libs.get(Some("")) }.is_err());
     }
 }

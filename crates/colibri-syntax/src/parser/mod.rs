@@ -12,6 +12,8 @@ mod pat;
 mod stmt;
 mod ty;
 
+pub use expr::expr_to_type;
+
 use crate::ast::{File, Ident, NodeId};
 use crate::{Diagnostic, FileId, Span, Token, TokenKind};
 
@@ -49,6 +51,7 @@ pub(crate) struct Snapshot {
     pos: usize,
     diags: usize,
     last_error: Option<u32>,
+    next_id: u32,
 }
 
 pub(crate) struct Parser<'a> {
@@ -202,6 +205,7 @@ impl<'a> Parser<'a> {
             pos: self.pos,
             diags: self.diags.len(),
             last_error: self.last_error,
+            next_id: self.next_id,
         }
     }
 
@@ -210,6 +214,32 @@ impl<'a> Parser<'a> {
         self.pos = snapshot.pos;
         self.diags.truncate(snapshot.diags);
         self.last_error = snapshot.last_error;
+        self.next_id = snapshot.next_id;
+    }
+
+    /// Whether the `[` at the cursor has a `;` at bracket depth 1 before its
+    /// matching `]` (array type syntax `[T; N]`).
+    pub(crate) fn bracket_has_semi(&self) -> bool {
+        if !self.at(&TokenKind::LBracket) {
+            return false;
+        }
+        let mut i = 1;
+        let mut depth = 1usize;
+        loop {
+            match self.nth(i) {
+                TokenKind::LBracket | TokenKind::LParen | TokenKind::LBrace => depth += 1,
+                TokenKind::RBracket | TokenKind::RParen | TokenKind::RBrace => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                TokenKind::Semi if depth == 1 => return true,
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+            i += 1;
+        }
     }
 
     /// Runs `f` one nesting level deeper, failing past [`MAX_DEPTH`].

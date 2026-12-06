@@ -26,9 +26,19 @@ impl Parser<'_> {
             return Ok(self.make_type(start, TypeKind::Weak(Box::new(inner))));
         }
         let mut ty = self.parse_type_atom()?;
-        while self.eat(&TokenKind::Question) {
+        let saved_depth = self.depth;
+        while self.at(&TokenKind::Question) {
+            if self.depth >= super::MAX_DEPTH {
+                self.depth = saved_depth;
+                let diag = Diagnostic::error("this is nested too deeply", self.found_span())
+                    .with_hint("split the code into smaller pieces");
+                return self.fail(diag);
+            }
+            self.depth += 1;
+            self.bump();
             ty = self.make_type(start, TypeKind::Optional(Box::new(ty)));
         }
+        self.depth = saved_depth;
         Ok(ty)
     }
 

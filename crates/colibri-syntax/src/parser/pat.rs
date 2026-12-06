@@ -25,8 +25,23 @@ impl Parser<'_> {
     pub(crate) fn parse_pat(&mut self) -> PResult<Pat> {
         let start = self.start();
         let mut pat = self.parse_pat_or()?;
-        while self.eat(&TokenKind::As) {
-            let name = self.expect_ident("a name after `as`")?;
+        let saved_depth = self.depth;
+        while self.at(&TokenKind::As) {
+            if self.depth >= super::MAX_DEPTH {
+                self.depth = saved_depth;
+                let diag = Diagnostic::error("this is nested too deeply", self.found_span())
+                    .with_hint("split the code into smaller pieces");
+                return self.fail(diag);
+            }
+            self.depth += 1;
+            self.bump();
+            let name = match self.expect_ident("a name after `as`") {
+                Ok(name) => name,
+                Err(err) => {
+                    self.depth = saved_depth;
+                    return Err(err);
+                }
+            };
             pat = self.make_pat(
                 start,
                 PatKind::Bind {
@@ -35,6 +50,7 @@ impl Parser<'_> {
                 },
             );
         }
+        self.depth = saved_depth;
         Ok(pat)
     }
 

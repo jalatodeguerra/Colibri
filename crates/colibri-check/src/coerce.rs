@@ -57,25 +57,13 @@ impl FnCtx<'_, '_> {
     /// implement the interface.
     pub fn make_dyn(&mut self, value: Expr, iface: TypeId, args: Vec<Ty>) -> Expr {
         let ty = self.infer.resolve(&value.ty);
+        let args: Vec<Ty> = args.iter().map(|a| self.infer.resolve(a)).collect();
         let result = Ty::Dyn(iface, args.clone());
         let span = value.span;
         let source = self.ck.env().implements(&ty, iface, &args);
         let coercion = match source {
             Err(blame) => {
-                let (shown, name) = (self.show(&ty), self.show(&result));
-                let blamed = self.show(&blame);
-                let message = if blame == ty {
-                    format!("`{shown}` does not implement `{name}`")
-                } else {
-                    format!("`{shown}` does not implement `{name}` because `{blamed}` does not")
-                };
-                let mut diag = Diagnostic::error(message, span);
-                diag = diag.with_hint(if matches!(ty, Ty::Dyn(..)) {
-                    "an interface value cannot be converted to another interface".to_string()
-                } else {
-                    format!("add `impl {name} for {shown} {{ ... }}` to use it as a `{name}`")
-                });
-                self.ck.report(diag);
+                self.report_dyn_mismatch(&ty, iface, &args, &blame, span);
                 return self.mk(hir::ExprKind::Error, result, span);
             }
             Ok(Source::Bound) => Coercion::ToDynBound(iface),
@@ -86,11 +74,40 @@ impl FnCtx<'_, '_> {
                 None => Coercion::ToDynBound(iface),
             },
         };
+        if crate::derive::has_infer(&ty) || args.iter().any(crate::derive::has_infer) {
+            self.dyn_checks
+                .push((value.ty.clone(), iface, args, span));
+        }
         self.mk(
             hir::ExprKind::Coerce(Box::new(value), coercion),
             result,
             span,
         )
+    }
+
+    pub(crate) fn report_dyn_mismatch(
+        &mut self,
+        ty: &Ty,
+        iface: TypeId,
+        args: &[Ty],
+        blame: &Ty,
+        span: Span,
+    ) {
+        let result = Ty::Dyn(iface, args.to_vec());
+        let (shown, name) = (self.show(ty), self.show(&result));
+        let blamed = self.show(blame);
+        let message = if blame == ty {
+            format!("`{shown}` does not implement `{name}`")
+        } else {
+            format!("`{shown}` does not implement `{name}` because `{blamed}` does not")
+        };
+        let mut diag = Diagnostic::error(message, span);
+        diag = diag.with_hint(if matches!(ty, Ty::Dyn(..)) {
+            "an interface value cannot be converted to another interface".to_string()
+        } else {
+            format!("add `impl {name} for {shown} {{ ... }}` to use it as a `{name}`")
+        });
+        self.ck.report(diag);
     }
 
     /// `value as Type`: converts to an interface type.

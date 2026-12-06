@@ -492,23 +492,89 @@ impl Parser<'_> {
     }
 
     fn parse_index_arg(&mut self) -> PResult<IndexArg> {
+        if self.starts_type_unambiguously() {
+            return Ok(IndexArg::Type(self.parse_type()?));
+        }
         let ends_arg = |p: &Self| matches!(p.kind(), TokenKind::Comma | TokenKind::RBracket);
         let before = self.snapshot();
-        if let Ok(expr) = self.parse_expr()
-            && ends_arg(self)
+        let expr_res = self.parse_expr();
+        if ends_arg(self)
+            && let Ok(expr) = expr_res
         {
             return Ok(IndexArg::Expr(expr));
         }
+        let expr_diags = self.diags.split_off(before.diags);
+        let after_expr = self.snapshot();
         self.restore(before);
-        let before = self.snapshot();
         if let Ok(ty) = self.parse_type()
             && ends_arg(self)
         {
             return Ok(IndexArg::Type(ty));
         }
-        // Neither reading works: report the expression's problem.
-        self.restore(before);
-        Ok(IndexArg::Expr(self.parse_expr()?))
+        // Neither reading works: restore the first expression parse's result and diagnostics.
+        self.restore(after_expr);
+        self.diags.extend(expr_diags);
+        expr_res.map(IndexArg::Expr)
+    }
+
+    fn starts_type_unambiguously(&self) -> bool {
+        match self.kind() {
+            TokenKind::Weak => true,
+            TokenKind::Bang => {
+                matches!(
+                    self.nth(1),
+                    TokenKind::Comma | TokenKind::RBracket | TokenKind::Question
+                )
+            }
+            TokenKind::LBracket => self.bracket_has_semi(),
+            TokenKind::Fn => self.fn_type_without_body(),
+            _ => false,
+        }
+    }
+
+    fn fn_type_without_body(&self) -> bool {
+        if *self.nth(1) != TokenKind::LParen {
+            return false;
+        }
+        let mut i = 2;
+        let mut depth = 1usize;
+        while depth > 0 {
+            match self.nth(i) {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                    if depth == 1 && *self.nth(i) != TokenKind::RParen {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+        loop {
+            match self.nth(i) {
+                TokenKind::LParen | TokenKind::LBracket => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket => {
+                    if depth == 0 {
+                        return *self.nth(i) == TokenKind::RBracket;
+                    }
+                    depth -= 1;
+                }
+                TokenKind::LBrace | TokenKind::RBrace => return false,
+                TokenKind::FatArrow if depth == 0 => return false,
+                TokenKind::Ident(w)
+                    if depth == 0 && w == "use" && *self.nth(i + 1) == TokenKind::LParen =>
+                {
+                    return false;
+                }
+                TokenKind::Comma if depth == 0 => return true,
+                TokenKind::Semi if depth == 0 => return false,
+                TokenKind::Eof => return false,
+                _ => {}
+            }
+            i += 1;
+        }
     }
 
     /// Whether the `{` at the cursor starts `{ name: ...` or `{ name, ...`,
@@ -523,7 +589,7 @@ impl Parser<'_> {
     /// `Type { name: value, shorthand, ..base }` after the type name `path`.
     fn parse_struct_lit(&mut self, path: Expr) -> PResult<ExprKind> {
         let span = path.span;
-        let Some(ty) = self.expr_to_type(path) else {
+        let Some(ty) = expr_to_type(&path) else {
             let diag = Diagnostic::error("expected a type name before `{`", span);
             return self.fail(diag);
         };
@@ -594,51 +660,6 @@ impl Parser<'_> {
             Box::new(value)
         });
         Ok(ExprKind::StructLit { ty, fields, base })
-    }
-
-    /// Reinterprets a path-like expression as a type (for struct literals).
-    fn expr_to_type(&mut self, expr: Expr) -> Option<TypeExpr> {
-        let span = expr.span;
-        let kind = match expr.kind {
-            ExprKind::Ident(name) => TypeKind::Named {
-                path: vec![name],
-                args: Vec::new(),
-            },
-            ExprKind::Field { base, name } => match self.expr_to_type(*base)?.kind {
-                TypeKind::Named { mut path, args } if args.is_empty() => {
-                    path.push(name);
-                    TypeKind::Named { path, args }
-                }
-                _ => return None,
-            },
-            ExprKind::Index { base, args } => match self.expr_to_type(*base)?.kind {
-                TypeKind::Named { path, args: none } if none.is_empty() => {
-                    let args = args
-                        .into_iter()
-                        .map(|arg| match arg {
-                            IndexArg::Type(ty) => Some(ty),
-                            IndexArg::Expr(e) => self.expr_to_type(e),
-                        })
-                        .collect::<Option<Vec<_>>>()?;
-                    TypeKind::Named { path, args }
-                }
-                _ => return None,
-            },
-            ExprKind::Tuple(items) => TypeKind::Tuple(
-                items
-                    .into_iter()
-                    .map(|e| self.expr_to_type(e))
-                    .collect::<Option<Vec<_>>>()?,
-            ),
-            ExprKind::Try(inner) => TypeKind::Optional(Box::new(self.expr_to_type(*inner)?)),
-            ExprKind::Paren(inner) => return self.expr_to_type(*inner),
-            _ => return None,
-        };
-        Some(TypeExpr {
-            id: self.id(),
-            span,
-            kind,
-        })
     }
 
     // ---- primary expressions ----
@@ -1139,6 +1160,52 @@ impl Parser<'_> {
             Err(Failed) => self.error_expr(span),
         }
     }
+}
+
+/// Reinterprets a path-like expression as a type (for struct literals and
+/// generic type arguments).
+pub fn expr_to_type(expr: &Expr) -> Option<TypeExpr> {
+    let span = expr.span;
+    let kind = match &expr.kind {
+        ExprKind::Ident(name) => TypeKind::Named {
+            path: vec![name.clone()],
+            args: Vec::new(),
+        },
+        ExprKind::Field { base, name } => match expr_to_type(base)?.kind {
+            TypeKind::Named { mut path, args } if args.is_empty() => {
+                path.push(name.clone());
+                TypeKind::Named { path, args }
+            }
+            _ => return None,
+        },
+        ExprKind::Index { base, args } => match expr_to_type(base)?.kind {
+            TypeKind::Named { path, args: none } if none.is_empty() => {
+                let args = args
+                    .iter()
+                    .map(|arg| match arg {
+                        IndexArg::Type(ty) => Some(ty.clone()),
+                        IndexArg::Expr(e) => expr_to_type(e),
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                TypeKind::Named { path, args }
+            }
+            _ => return None,
+        },
+        ExprKind::Tuple(items) => TypeKind::Tuple(
+            items
+                .iter()
+                .map(expr_to_type)
+                .collect::<Option<Vec<_>>>()?,
+        ),
+        ExprKind::Try(inner) => TypeKind::Optional(Box::new(expr_to_type(inner)?)),
+        ExprKind::Paren(inner) => return expr_to_type(inner),
+        _ => return None,
+    };
+    Some(TypeExpr {
+        id: expr.id,
+        span,
+        kind,
+    })
 }
 
 /// One item between the braces of a struct literal.

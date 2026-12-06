@@ -132,6 +132,27 @@ mod freeze_tests {
         let Value::List(l) = &inner else { panic!() };
         assert!(l.guard().check().is_err());
     }
+
+    #[test]
+    #[should_panic(expected = "too many concurrent iterations")]
+    fn guard_token_iteration_cannot_overflow_into_frozen_bit() {
+        let guard = Guard::new("list");
+        guard.iterations.set(FROZEN - 1);
+        let _token = GuardToken::new(&guard, Hold::Iteration, None);
+    }
+
+    #[test]
+    fn frozen_guard_stays_frozen_after_iteration_token_drops() {
+        let guard = Guard::new("list");
+        guard.freeze();
+        assert!(guard.is_frozen());
+        {
+            let _token = GuardToken::new(&guard, Hold::Iteration, None);
+            assert!(guard.is_frozen());
+        }
+        assert!(guard.is_frozen());
+        assert!(guard.check().is_err());
+    }
 }
 
 /// Counts the live iterations and places of one collection.
@@ -182,7 +203,7 @@ impl Guard {
     pub(crate) fn freeze(&self) {
         let held = self.iterations.get();
         if held & FROZEN == 0 {
-            self.iterations.set((held + 1) | FROZEN);
+            self.iterations.set(held.saturating_add(1) | FROZEN);
         }
     }
 
@@ -231,9 +252,23 @@ pub struct GuardToken {
 impl GuardToken {
     fn new(guard: &Rc<Guard>, hold: Hold, name: Option<&str>) -> GuardToken {
         match hold {
-            Hold::Iteration => guard.iterations.set(guard.iterations.get() + 1),
+            Hold::Iteration => {
+                let held = guard.iterations.get();
+                assert!(
+                    held & !FROZEN < FROZEN - 1,
+                    "too many concurrent iterations on {}",
+                    guard.what
+                );
+                guard.iterations.set(held + 1);
+            }
             Hold::Place => {
-                guard.places.set(guard.places.get() + 1);
+                guard.places.set(
+                    guard
+                        .places
+                        .get()
+                        .checked_add(1)
+                        .expect("too many concurrent place holds"),
+                );
                 if let Some(name) = name {
                     *guard.place_name.borrow_mut() = Rc::from(name);
                 }

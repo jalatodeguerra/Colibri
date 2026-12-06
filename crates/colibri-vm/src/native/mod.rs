@@ -137,8 +137,8 @@ impl Kind {
 pub(crate) struct NativeCtx {
     pub machine: *mut Machine,
     pub fiber: *mut VmFiber,
-    /// `&mut machine.core.budget.left`.
-    pub budget: *mut i64,
+    /// Working copy of `machine.core.budget.left` while native code runs.
+    pub budget: i64,
     /// Whether `Drop` hooks left panics to fold (cannot change while only native code runs).
     pub hooks_pending: u64,
     /// The exit that the last `EXIT` or `THROW` return describes (an index into the table of
@@ -160,15 +160,11 @@ pub(crate) const SCRATCH: usize = MAX_REGS;
 impl NativeCtx {
     fn new(machine: &mut Machine, fiber: &mut VmFiber) -> NativeCtx {
         let hooks_pending = u64::from(!machine.core.hook_panics.is_empty());
-        let machine_ptr = std::ptr::from_mut(machine);
-        // Derived from the raw pointer that native code and the helpers go on using, so that no
-        // later use of `machine` invalidates it.
-        // SAFETY: `machine_ptr` was just made from a live `&mut Machine`.
-        let budget = unsafe { &raw mut (*machine_ptr).core.budget.left };
+        let budget = machine.core.budget.left;
         NativeCtx {
             budget,
             hooks_pending,
-            machine: machine_ptr,
+            machine: std::ptr::from_mut(machine),
             fiber: std::ptr::from_mut(fiber),
             exit_idx: 0,
             scratch: [const { MaybeUninit::uninit() }; SCRATCH],
@@ -639,6 +635,8 @@ impl Machine {
         let code = Rc::clone(code);
         let mut ctx = NativeCtx::new(self, fiber);
         let status = activate(&mut ctx, &code, entry);
+        // Write `ctx.budget` back on every exit path (ok, deopt, throw, or helper panic).
+        self.core.budget.left = ctx.budget;
         // A panic a helper caught is re-raised whatever the status says (a failing tag check
         // reports a plain `EXIT`).
         if let Some(p) = ctx.panic.take() {
@@ -673,6 +671,9 @@ pub(crate) fn activate(ctx: &mut NativeCtx, code: &NativeCode, entry: u32) -> u3
     // else uses it while native code runs.
     let frame_idx = unsafe { (*ctx.fiber).frames.len() - 1 };
     let status = (code.func)(std::ptr::from_mut(ctx), entry);
+    // SAFETY: `ctx.machine` points at the running `Machine` and native code wrote its current
+    // counter to `ctx.budget` before returning.
+    unsafe { (*ctx.machine).core.budget.left = ctx.budget; }
     if status == RETURNED {
         return RETURNED;
     }

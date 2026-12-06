@@ -989,20 +989,45 @@ fn windows_shell_tail(line: &str) -> String {
     format!("/D /S /C \"{line}\"")
 }
 
-fn shell_command(line: &str, windows: bool) -> ShellCommand {
+fn windows_shell_program(comspec: Option<&std::ffi::OsStr>) -> String {
+    if let Some(path) = comspec.filter(|v| !v.is_empty()) {
+        return path.to_string_lossy().into_owned();
+    }
+    let default = r"C:\Windows\System32\cmd.exe";
+    if !cfg!(windows) || std::path::Path::new(default).exists() {
+        default.to_string()
+    } else {
+        "cmd.exe".to_string()
+    }
+}
+
+fn shell_command_with(
+    line: &str,
+    windows: bool,
+    comspec: Option<&std::ffi::OsStr>,
+) -> ShellCommand {
     if windows {
         (
-            "cmd".to_string(),
+            windows_shell_program(comspec),
             Vec::new(),
             Some(windows_shell_tail(line)),
         )
     } else {
         (
-            "sh".to_string(),
+            "/bin/sh".to_string(),
             vec!["-c".to_string(), line.to_string()],
             None,
         )
     }
+}
+
+fn shell_command(line: &str, windows: bool) -> ShellCommand {
+    let comspec = if windows {
+        std::env::var_os("ComSpec")
+    } else {
+        None
+    };
+    shell_command_with(line, windows, comspec.as_deref())
 }
 
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
@@ -1177,17 +1202,37 @@ mod tests {
     #[test]
     fn the_shell_line_is_unchanged_on_unix_and_one_raw_argument_on_windows() {
         assert_eq!(
-            shell_command("echo \"a b\" & x", false),
+            shell_command_with("echo \"a b\" & x", false, None),
             (
-                "sh".to_string(),
+                "/bin/sh".to_string(),
                 vec!["-c".to_string(), "echo \"a b\" & x".to_string()],
                 None
             )
         );
         assert_eq!(
-            shell_command("echo \"a b\" & x", true),
+            shell_command_with("echo \"a b\" & x", true, None),
             (
-                "cmd".to_string(),
+                r"C:\Windows\System32\cmd.exe".to_string(),
+                Vec::new(),
+                Some("/D /S /C \"echo \"a b\" & x\"".to_string())
+            )
+        );
+        assert_eq!(
+            shell_command_with(
+                "echo \"a b\" & x",
+                true,
+                Some(std::ffi::OsStr::new(r"D:\Win\System32\cmd.exe")),
+            ),
+            (
+                r"D:\Win\System32\cmd.exe".to_string(),
+                Vec::new(),
+                Some("/D /S /C \"echo \"a b\" & x\"".to_string())
+            )
+        );
+        assert_eq!(
+            shell_command_with("echo \"a b\" & x", true, Some(std::ffi::OsStr::new(""))),
+            (
+                r"C:\Windows\System32\cmd.exe".to_string(),
                 Vec::new(),
                 Some("/D /S /C \"echo \"a b\" & x\"".to_string())
             )

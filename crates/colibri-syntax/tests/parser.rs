@@ -1713,3 +1713,149 @@ fn a_stray_closer_after_a_closure_arrow_brace_does_not_panic() {
         assert!(!diags.is_empty(), "{src}");
     }
 }
+
+#[test]
+fn deeply_nested_malformed_index_expr_completes_quickly() {
+    let src = "a[".repeat(45) + "+";
+    let start = std::time::Instant::now();
+    let (_, diags) = parse_dump(&src);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "took {:?}",
+        start.elapsed()
+    );
+    assert!(!diags.is_empty());
+
+    check(&[
+        ("foo[!]", "(index foo (ty !))"),
+        ("foo[weak Node]", "(index foo (ty weak Node))"),
+        ("foo[fn(int) -> int]", "(index foo (ty fn(int) -> int))"),
+        ("foo[[u8; 4]]", "(index foo (ty [u8; (int 4)]))"),
+        (
+            "foo[fn(x) => x]",
+            "(index foo (closure (params x) (=> x)))",
+        ),
+    ]);
+}
+
+#[test]
+fn expr_to_type_converts_path_generic_and_optional_exprs() {
+    let (file, diags) = parse_file(F, "game.sub.Thing[int]?");
+    assert!(diags.is_empty(), "{diags:#?}");
+    let TopLevel::Stmt(stmt) = &file.items[0] else {
+        panic!("expected stmt");
+    };
+    let StmtKind::Expr(expr) = &stmt.kind else {
+        panic!("expected expr");
+    };
+    let ty = colibri_syntax::expr_to_type(expr).expect("expr_to_type should succeed");
+    assert!(matches!(ty.kind, colibri_syntax::ast::TypeKind::Optional(_)));
+
+    let (file2, diags2) = parse_file(F, "1 + 2");
+    assert!(diags2.is_empty(), "{diags2:#?}");
+    let TopLevel::Stmt(stmt2) = &file2.items[0] else {
+        panic!("expected stmt");
+    };
+    let StmtKind::Expr(expr2) = &stmt2.kind else {
+        panic!("expected expr");
+    };
+    assert!(colibri_syntax::expr_to_type(expr2).is_none());
+}
+
+#[test]
+fn excessive_optional_types_and_as_patterns_hit_depth_limit() {
+    let ty_src = format!("let x: int{}", "?".repeat(200));
+    let (_, ty_diags) = parse_dump(&ty_src);
+    assert!(
+        ty_diags
+            .iter()
+            .any(|d| d.message == "this is nested too deeply"),
+        "{ty_diags:#?}"
+    );
+
+    let pat_src = format!("match x {{ _ {} => 1 }}", "as a ".repeat(200));
+    let (_, pat_diags) = parse_dump(&pat_src);
+    assert!(
+        pat_diags
+            .iter()
+            .any(|d| d.message == "this is nested too deeply"),
+        "{pat_diags:#?}"
+    );
+}
+
+#[test]
+fn open_range_and_never_type_terminate_at_newline() {
+    check(&[
+        (
+            "let r = 0..\nprint(r)",
+            "(let r (range .. (int 0) _))\n(call print r)",
+        ),
+        (
+            "interface Fatal {\n  fn abort(self) -> !\n  fn status(self) -> int\n}",
+            "(interface Fatal (fn abort (params self) -> !) (fn status (params self) -> int))",
+        ),
+        (
+            "type Bottom = !\nfn main() {}",
+            "(type Bottom = !)\n(fn main (params) (block))",
+        ),
+    ]);
+}
+
+#[test]
+fn test_without_quotes_reports_helpful_diagnostic() {
+    let d = one_error("test my_test {}");
+    assert!(
+        d.message.contains("a test name in quotes after `test`"),
+        "{}",
+        d.message
+    );
+}
+
+#[test]
+fn impl_on_array_type_parses() {
+    check(&[
+        (
+            "impl [u8; 4] { fn len(self) -> int { return 4 } }",
+            "(impl [u8; (int 4)] (fn len (params self) -> int (block (return (int 4)))))",
+        ),
+        (
+            "impl [[u8; 4]; 2] { fn len(self) -> int { return 2 } }",
+            "(impl [[u8; (int 4)]; (int 2)] (fn len (params self) -> int (block (return (int 2)))))",
+        ),
+        (
+            "impl[T = [u8; 4]] Foo { fn f(self) {} }",
+            "(impl [T = [u8; (int 4)]] Foo (fn f (params self) (block)))",
+        ),
+    ]);
+}
+
+#[test]
+fn discarded_const_is_a_top_level_stmt_with_const_kind() {
+    let (file, diags) = parse_file(F, "const _ = 1");
+    assert!(diags.is_empty(), "{diags:#?}");
+    assert_eq!(file.items.len(), 1);
+    let TopLevel::Stmt(stmt) = &file.items[0] else {
+        panic!("expected TopLevel::Stmt, got {:?}", file.items[0]);
+    };
+    let StmtKind::Let(binding) = &stmt.kind else {
+        panic!("expected StmtKind::Let, got {:?}", stmt.kind);
+    };
+    assert_eq!(binding.kind, colibri_syntax::ast::BindKind::Const);
+    assert!(matches!(binding.pat.kind, colibri_syntax::ast::PatKind::Wild));
+}
+
+#[test]
+fn interpolation_holes_with_raw_multiline_and_comments_parse() {
+    check(&[
+        (r#""{r"\"}""#, r#"(str (interp (str "\\")))"#),
+        (r##""{r#"a}b"#}""##, r#"(str (interp (str "a}b")))"#),
+        (r#""{r"""a}b"""}""#, r#"(str (interp (str "a}b")))"#),
+        (r#""{"""a}}b"""}""#, r#"(str (interp (str "a}b")))"#),
+        (
+            r#""{"""a{x}b"""}""#,
+            r#"(str (interp (str "a" (interp x) "b")))"#,
+        ),
+        ("\"\"\"\n  {x // }\n  }\n\"\"\"", "(str (interp x))"),
+        ("\"{x /* } /* } */ */}\"", "(str (interp x))"),
+    ]);
+}
