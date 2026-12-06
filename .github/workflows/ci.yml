@@ -150,17 +150,18 @@ jobs:
           RUSTFLAGS: "-Z sanitizer=address"
           # `corosensei` switches stacks via inline asm without ASan fiber annotations, so disable
           # fake stacks (`detect_stack_use_after_return=0`) and skip the coroutine stack-swap suites.
-          # `verify_asan_link_order=0` lets `colibri-ffi --test testlib` dlopen its C test cdylib.
-          ASAN_OPTIONS: "detect_leaks=0,detect_stack_use_after_return=0,verify_asan_link_order=0"
+          # Only `--lib` is run for `colibri-ffi` because `tests/testlib` dlopens a cdylib that
+          # RUSTFLAGS also links with a second static ASan runtime (shadow mapping collision).
+          ASAN_OPTIONS: "detect_leaks=0,detect_stack_use_after_return=0"
         run: |
-          cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-ffi
-          cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-vm --lib --test vm --test golden --test coro_joins --test coro_slots --test leaks --test leaf --test drop_table --test core_state --test thread_checks --test back_edge_steps --test native
+          setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-ffi --lib
+          setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-vm --lib --test vm --test golden --test coro_joins --test coro_slots --test leaks --test leaf --test drop_table --test core_state --test thread_checks --test back_edge_steps --test native
       - name: ThreadSanitizer (colibri-core mem::, colibri-runtime task_run & channels)
         env:
           RUSTFLAGS: "-Z sanitizer=thread"
         run: |
-          cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-core --lib mem::
-          cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-runtime --test task_run --test channels
+          setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-core --lib mem::
+          setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-runtime --test task_run --test channels
 
   # The web runner (`colibri.wasm`, `colibri.js`): built for the web and run in node, on a fake
   # `requestAnimationFrame` and `setTimeout` with a virtual clock, with golden programs from

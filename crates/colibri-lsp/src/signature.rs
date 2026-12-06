@@ -1380,8 +1380,13 @@ mod tests {
         let mut vm = colibri_runtime::Vm::builder().build();
         vm.module("engine").register_type::<Entity>().unwrap();
 
-        let cbi_path = PathBuf::from("/virtual/engine.cbi");
-        let doc_path = PathBuf::from("/virtual/main.colibri");
+        let root = crate::analysis::canon(&if cfg!(windows) {
+            PathBuf::from(r"C:\__colibri_sig_test__")
+        } else {
+            PathBuf::from("/__colibri_sig_test__")
+        });
+        let cbi_path = crate::analysis::canon(&root.join("engine.cbi"));
+        let doc_path = crate::analysis::canon(&root.join("main.colibri"));
         let src_with_cursor = "import engine\nfn main() {\n    let e = engine.Entity.spawn(10, |\"hero\")\n    e.heal(5)\n}\n";
         let spawn_offset = src_with_cursor.find('|').unwrap();
         let src = src_with_cursor.replace('|', "");
@@ -1397,8 +1402,8 @@ mod tests {
         let settings = Settings {
             stack_budget: colibri_check::DEFAULT_STACK_BUDGET,
             interfaces: vec![cbi_path],
-            roots: vec![PathBuf::from("/virtual")],
-            roots_shown: vec![PathBuf::from("/virtual")],
+            roots: vec![root.clone()],
+            roots_shown: vec![root],
             sealed: true,
         };
         let overlay = Overlay::sealed(&buffers);
@@ -1446,7 +1451,12 @@ mod tests {
 
     #[test]
     fn assert_near_and_new_assert_builtins_have_fallback_signatures() {
-        let doc_path = PathBuf::from("/virtual/main.colibri");
+        let root = crate::analysis::canon(&if cfg!(windows) {
+            PathBuf::from(r"C:\__colibri_sig_test__")
+        } else {
+            PathBuf::from("/__colibri_sig_test__")
+        });
+        let doc_path = crate::analysis::canon(&root.join("main.colibri"));
         let src_with_cursor = "fn main() {\n    assert_near(1.0, |\n}\n";
         let offset = src_with_cursor.find('|').unwrap();
         let src = src_with_cursor.replace('|', "");
@@ -1457,8 +1467,8 @@ mod tests {
         let settings = Settings {
             stack_budget: colibri_check::DEFAULT_STACK_BUDGET,
             interfaces: Vec::new(),
-            roots: vec![PathBuf::from("/virtual")],
-            roots_shown: vec![PathBuf::from("/virtual")],
+            roots: vec![root.clone()],
+            roots_shown: vec![root],
             sealed: true,
         };
         let overlay = Overlay::sealed(&buffers);
