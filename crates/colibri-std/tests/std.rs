@@ -1849,3 +1849,94 @@ fn fs_walk_and_copy_tree_handle_deep_trees_iteratively() {
     assert_eq!(out.contents(), "121\ntrue\n");
 }
 
+#[test]
+fn hash_hmac_sha256_and_constant_time_eq_match_rfc4231_through_vm() {
+    let (mut vm, out) = vm(&[]);
+    run(
+        &mut vm,
+        r#"import hash
+import hex
+
+fn main() -> Result[()] {
+    // RFC 4231 Test Case 1
+    let k1 = hex.decode("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")?
+    let d1 = "Hi There".to_bytes()
+    let mac1 = hash.hmac_sha256(k1, d1)
+    let hex1 = hash.hmac_sha256_hex(k1, d1)
+    print(mac1.len())
+    print(hex1)
+    print(hex.encode(mac1) == hex1)
+
+    // RFC 4231 Test Case 2
+    print(hash.hmac_sha256_hex("Jefe".to_bytes(), "what do ya want for nothing?".to_bytes()))
+
+    // RFC 4231 Test Case 6 (key > 64 bytes)
+    let long_key = BytesBuilder()
+    for _ in 0..131 {
+        long_key.push(170)
+    }
+    print(hash.hmac_sha256_hex(
+        long_key.to_bytes(),
+        "Test Using Larger Than Block-Size Key - Hash Key First".to_bytes(),
+    ))
+
+    // constant_time_eq
+    let expected = hex.decode(hex1)?
+    let bad = hex.decode("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff8")?
+    print(hash.constant_time_eq(mac1, expected))
+    print(hash.constant_time_eq(mac1, bad))
+    print(hash.constant_time_eq(mac1, "short".to_bytes()))
+    return ok(())
+}
+"#,
+    )
+    .unwrap_or_else(|e| panic!("{}", e.render(false)));
+    assert_eq!(
+        out.contents(),
+        "32\n\
+         b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7\n\
+         true\n\
+         5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843\n\
+         60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54\n\
+         true\n\
+         false\n\
+         false\n"
+    );
+}
+
+#[test]
+fn toml_encode_round_trips_and_refuses_invalid_values() {
+    let (mut vm, out) = vm(&[]);
+    run(
+        &mut vm,
+        r#"import json
+import math
+import toml
+
+fn main() -> Result[()] {
+    let src = "title = \"Colibri\"\ncount = 7\nratio = 2.5\n[server]\nhost = \"127.0.0.1\"\n[[items]]\nname = \"a\"\n[[items]]\nname = \"b\"\n"
+    let doc = toml.parse(src)?
+    let encoded = toml.encode(doc)?
+    let reparsed = toml.parse(encoded)?
+    print(doc == reparsed)
+
+    for bad in [
+        json.Value.int(1),
+        json.Value.null(),
+        json.Value.map({"a": json.Value.null()}),
+        json.Value.map({"f": json.Value.float(math.sqrt(-1.0))}),
+        json.Value.map({"f": json.Value.float(1.0 / 0.0)}),
+    ] {
+        let e = toml.encode(bad).err().expect("refused")
+        print(e.as[toml.Error]().expect("toml.Error") == toml.Error.Unsupported)
+    }
+    return ok(())
+}
+"#,
+    )
+    .unwrap_or_else(|e| panic!("{}", e.render(false)));
+    assert_eq!(
+        out.contents(),
+        "true\ntrue\ntrue\ntrue\ntrue\ntrue\n"
+    );
+}

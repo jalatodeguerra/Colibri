@@ -1,0 +1,34 @@
+// expect: true none
+// expect: 42 99
+// expect: 43
+// expect: 7 boom
+
+struct ApiStatus {
+    ok: bool
+    err: str?
+}
+
+struct Holder[T] {
+    cb: T
+}
+
+fn ok_val() -> Result[int, str] => ok(7)
+fn err_val() -> Result[int, str] => err("boom")
+
+fn main() {
+    let st = ApiStatus { ok: true, err: none }
+    print("{st.ok} {st.err}")
+
+    let a = err_val() or |e| => e.len() + 38
+    let b = err_val() or |_| => 99
+    print("{a} {b}")
+
+    let h = Holder { cb: fn(x: int) => x + 1 }
+    print(h.cb(42))
+
+    assert_ne(1, 2)
+    let v = assert_ok(ok_val())
+    let e = assert_err(err_val())
+    assert_near(0.1 + 0.2, 0.3)
+    print("{v} {e}")
+}

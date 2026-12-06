@@ -1,9 +1,12 @@
-//! `hash`: SHA-256, written in this file (about 60 lines, checked against the FIPS 180-2 and
-//! NIST test vectors below) so the standard library takes no crate for it.
+//! `hash`: SHA-256 and HMAC-SHA-256, written in this file (checked against the FIPS 180-2,
+//! NIST, and RFC 4231 test vectors below) so the standard library takes no crate for them.
 //!
 //! `sha256(data: Bytes) -> Bytes` gives the 32 bytes of the digest, `sha256_hex(data: Bytes) ->
-//! str` the same as 64 lowercase hex digits. Hash text with `s.to_bytes()`. Nothing here can
-//! fail, so the module has no `Error`.
+//! str` the same as 64 lowercase hex digits. `hmac_sha256(key: Bytes, data: Bytes) -> Bytes` and
+//! `hmac_sha256_hex(key: Bytes, data: Bytes) -> str` compute RFC 2104 HMAC-SHA-256, and
+//! `constant_time_eq(a: Bytes, b: Bytes) -> bool` compares byte slices without early exit when
+//! their lengths match. Hash text with `s.to_bytes()`. Nothing here can fail, so the module
+//! has no `Error`.
 
 use colibri_runtime::{Bytes, Error, Vm};
 
@@ -79,6 +82,43 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// The HMAC-SHA-256 authentication code of `data` under `key` (RFC 2104).
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut k_pad = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        k_pad[..32].copy_from_slice(&sha256(key));
+    } else {
+        k_pad[..key.len()].copy_from_slice(key);
+    }
+
+    let mut inner = Vec::with_capacity(BLOCK + data.len());
+    for b in k_pad {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(data);
+    let inner_digest = sha256(&inner);
+
+    let mut outer = [0u8; BLOCK + 32];
+    for (dst, b) in outer[..BLOCK].iter_mut().zip(k_pad) {
+        *dst = b ^ 0x5c;
+    }
+    outer[BLOCK..].copy_from_slice(&inner_digest);
+    sha256(&outer)
+}
+
+/// Constant-time comparison of `a` and `b` when their lengths match.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     let mut m = vm.std_module("hash");
     plain(m.register_fn_named("sha256", ["data"], |data: Bytes| {
@@ -87,6 +127,21 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     plain(m.register_fn_named("sha256_hex", ["data"], |data: Bytes| {
         hex_lower(&sha256(&data))
     }))?;
+    plain(m.register_fn_named(
+        "hmac_sha256",
+        ["key", "data"],
+        |key: Bytes, data: Bytes| Bytes(hmac_sha256(&key, &data).to_vec()),
+    ))?;
+    plain(m.register_fn_named(
+        "hmac_sha256_hex",
+        ["key", "data"],
+        |key: Bytes, data: Bytes| hex_lower(&hmac_sha256(&key, &data)),
+    ))?;
+    plain(m.register_fn_named(
+        "constant_time_eq",
+        ["a", "b"],
+        |a: Bytes, b: Bytes| constant_time_eq(&a, &b),
+    ))?;
     Ok(())
 }
 
@@ -138,5 +193,62 @@ mod tests {
             digest(&[b'a'; 64]),
             "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
         );
+    }
+
+    #[test]
+    fn rfc4231_hmac_sha256_test_vectors() {
+        let mac = |key: &[u8], data: &[u8]| hex_lower(&hmac_sha256(key, data));
+        // Test Case 1
+        assert_eq!(
+            mac(&[0x0b; 20], b"Hi There"),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // Test Case 2
+        assert_eq!(
+            mac(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // Test Case 3
+        assert_eq!(
+            mac(&[0xaa; 20], &[0xdd; 50]),
+            "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+        );
+        // Test Case 4
+        let key4: Vec<u8> = (0x01..=0x19).collect();
+        assert_eq!(
+            mac(&key4, &[0xcd; 50]),
+            "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"
+        );
+        // Test Case 5 (full 32-byte digest; RFC 4231 truncates to 16 bytes)
+        assert_eq!(
+            mac(&[0x0c; 20], b"Test With Truncation"),
+            "a3b6167473100ee06e0c796c2955552bfa6f7c0a6a8aef8b93f860aab0cd20c5"
+        );
+        // Test Case 6 (key > 64 bytes)
+        assert_eq!(
+            mac(
+                &[0xaa; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            ),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+        // Test Case 7 (key > 64 bytes and data > 64 bytes)
+        assert_eq!(
+            mac(
+                &[0xaa; 131],
+                b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."
+            ),
+            "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"
+        );
+    }
+
+    #[test]
+    fn constant_time_eq_behaves_correctly() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secreT"));
+        assert!(!constant_time_eq(b"secret", b"xecret"));
+        assert!(!constant_time_eq(b"short", b"longer"));
+        assert!(!constant_time_eq(b"", b"\0"));
     }
 }

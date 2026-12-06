@@ -12,7 +12,7 @@ use colibri_core::item_of;
 use colibri_core::prelude::*;
 use colibri_core::value::{DynVal, Value};
 
-use crate::bytecode::{Chunk, IcEntry, IcKey, Site};
+use crate::bytecode::{Chunk, IcEntry, IcKey, OpIcEntry, Site};
 use crate::fiber::VmFiber;
 use crate::machine::Machine;
 
@@ -52,23 +52,19 @@ impl Machine {
 
     /// The chunk of a closure's lifted body, checked to expect the closure's captures. A closure
     /// of the current generation whose body is compiled (every call but the first) is found with
-    /// one table read.
+    /// one table read. Note that `Machine::patch` swaps function bodies without advancing
+    /// `core.generation()`, so `captures_match` cannot be skipped within a generation.
     #[inline]
     pub(crate) fn closure_chunk(&mut self, c: &ClosureObj) -> Result<Rc<Chunk>, String> {
-        let hit = if c.generation == self.core.generation() {
-            self.fns.get(c.f.0 as usize).and_then(|s| s.chunk.get())
-        } else {
-            None
-        };
-        let chunk = match hit {
-            Some(chunk) => Rc::clone(chunk),
-            None => return self.closure_chunk_slow(c),
-        };
-        if Self::captures_match(&chunk, c) {
-            Ok(chunk)
-        } else {
-            Err("a closure does not match its body".to_string())
+        if c.generation == self.core.generation()
+            && let Some(chunk) = self.fns.get(c.f.0 as usize).and_then(|s| s.chunk.get())
+        {
+            if Self::captures_match(chunk, c) {
+                return Ok(Rc::clone(chunk));
+            }
+            return Err("a closure does not match its body".to_string());
         }
+        self.closure_chunk_slow(c)
     }
 
     #[inline]
@@ -415,19 +411,42 @@ impl Machine {
         [d, a, site]: [u16; 3],
     ) -> Result<(), Ctl> {
         let span = chunk.spans[pc - 1];
-        let Site::Operator { iface, rhs, argc } = &chunk.sites[usize::from(site)] else {
+        let Site::Operator(s) = &chunk.sites[usize::from(site)] else {
             return Err(self.internal(fiber, span, "an operator without its site"));
         };
         let at = base + usize::from(a);
-        let end = at + usize::from(*argc);
-        match self.operator_target(*iface, *rhs, &fiber.regs[at..end]) {
+        let end = at + usize::from(s.argc);
+        let values = &fiber.regs[at..end];
+        let left = values.first().and_then(runtime_key);
+        let right = s.rhs.or_else(|| values.get(1).and_then(runtime_key));
+        let cached = left.and_then(|l| {
+            s.cache
+                .get()
+                .filter(|e| e.epoch == self.epoch && e.left == l && e.right == right)
+        });
+        let target = match cached {
+            Some(e) => e.target,
+            None => {
+                let target = self.operator_target(s.iface, s.rhs, values);
+                if let Some(l) = left {
+                    s.cache.set(Some(OpIcEntry {
+                        epoch: self.epoch,
+                        left: l,
+                        right,
+                        target,
+                    }));
+                }
+                target
+            }
+        };
+        match target {
             Some(f) => {
                 let callee = self.callee_chunk(fiber, chunk, pc, f)?;
                 self.push_call(fiber, callee, at, base + usize::from(d), chunk, pc)
             }
             None => {
                 let values: Vec<Value> = fiber.regs[at..end].to_vec();
-                let result = self.builtin_operator(fiber, *iface, values, span)?;
+                let result = self.builtin_operator(fiber, s.iface, values, span)?;
                 Self::put_reg(fiber, base + usize::from(d), result);
                 Ok(())
             }
@@ -526,5 +545,172 @@ pub(crate) fn closure_message(msg: &str) -> String {
         msg.to_string()
     } else {
         format!("internal error: {msg}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use colibri_check::hir::TypeKey;
+    use colibri_check::types::IntTy;
+    use colibri_core::value::Value;
+
+    use crate::bytecode::{Chunk, OpIcEntry, Site};
+    use crate::fiber::VmFiber;
+    use crate::machine::Machine;
+    use crate::source::check_source;
+
+    #[derive(Clone, Default)]
+    struct Out(Rc<RefCell<Vec<u8>>>);
+
+    impl std::io::Write for Out {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn op_cache_of(chunk: &Chunk) -> Option<OpIcEntry> {
+        chunk.sites.iter().find_map(|s| match s {
+            Site::Operator(op) => Some(op.cache.get()),
+            _ => None,
+        })?
+    }
+
+    #[test]
+    fn operator_ic_hits_switches_types_and_invalidates_on_patch() {
+        let src = |op: &str| {
+            format!(
+                "struct V {{ x: int }}
+impl Add for V {{ fn add(self, o: V) -> V => V {{ x: self.x {op} o.x }} }}
+fn combine[T: Add](a: T, b: T) -> T => a + b
+fn sum_v(a: int, b: int) -> int => combine(V {{ x: a }}, V {{ x: b }}).x
+fn sum_i(a: int, b: int) -> int => combine(a, b)
+"
+            )
+        };
+        let (p1, _) = check_source(&src("+")).expect("checks");
+        let mut m = Machine::new(Box::new(Out::default()), 100);
+        m.load(&p1);
+        let mut fiber = VmFiber::new();
+        let combine = p1.fn_by_name("combine").expect("combine");
+        let sum_v = p1.fn_by_name("sum_v").expect("sum_v");
+        let sum_i = p1.fn_by_name("sum_i").expect("sum_i");
+
+        // First call with `V` populates the operator IC.
+        let r = m
+            .call(&mut fiber, sum_v, vec![Value::Int(2), Value::Int(3)])
+            .expect("runs");
+        assert!(matches!(r, Value::Int(5)), "{r:?}");
+        let old = m.chunk_of(combine).expect("exists").expect("compiles");
+        let first = op_cache_of(&old).expect("populated IC");
+        assert_eq!(first.epoch, m.epoch);
+        assert!(matches!(first.left, TypeKey::Adt(_)));
+        assert_eq!(first.right, Some(first.left));
+        assert!(first.target.is_some());
+
+        // Second call with `V` hits the same entry.
+        let r = m
+            .call(&mut fiber, sum_v, vec![Value::Int(4), Value::Int(6)])
+            .expect("runs");
+        assert!(matches!(r, Value::Int(10)), "{r:?}");
+        assert_eq!(op_cache_of(&old), Some(first));
+
+        // Polymorphic call with `int` replaces the monomorphic IC with a built-in (`target: None`).
+        let r = m
+            .call(&mut fiber, sum_i, vec![Value::Int(10), Value::Int(20)])
+            .expect("runs");
+        assert!(matches!(r, Value::Int(30)), "{r:?}");
+        let int_entry = op_cache_of(&old).expect("int IC");
+        assert_eq!(int_entry.epoch, m.epoch);
+        assert_eq!(int_entry.left, TypeKey::Int(IntTy::I64));
+        assert_eq!(int_entry.right, Some(TypeKey::Int(IntTy::I64)));
+        assert_eq!(int_entry.target, None);
+
+        // Calling with `V` again restores the `V` entry.
+        let r = m
+            .call(&mut fiber, sum_v, vec![Value::Int(2), Value::Int(3)])
+            .expect("runs");
+        assert!(matches!(r, Value::Int(5)), "{r:?}");
+        assert_eq!(op_cache_of(&old), Some(first));
+
+        // Hot-reload patch bumps `epoch`: new chunk starts empty, old chunk refreshes its entry.
+        let (p2, _) = check_source(&src("*")).expect("checks");
+        m.patch(&p2).expect("patches");
+        assert_ne!(first.epoch, m.epoch);
+        let fresh = m.chunk_of(combine).expect("exists").expect("compiles");
+        assert!(op_cache_of(&fresh).is_none());
+
+        let r = m
+            .call(&mut fiber, sum_v, vec![Value::Int(2), Value::Int(3)])
+            .expect("runs patched");
+        assert!(matches!(r, Value::Int(6)), "{r:?}");
+        let fresh_entry = op_cache_of(&fresh).expect("fresh IC");
+        assert_eq!(fresh_entry.epoch, m.epoch);
+
+        // Running the pre-patch `combine` chunk with two `V`s refreshes its stale IC to `m.epoch`.
+        let v_type_id = match first.left {
+            TypeKey::Adt(id) => id,
+            other => panic!("expected Adt, got {other:?}"),
+        };
+        let mk_v = |x: i64| {
+            Value::Struct(Rc::new(colibri_core::value::StructVal {
+                ty: v_type_id,
+                fields: vec![Value::Int(x)].into(),
+            }))
+        };
+        let old_res = m.enter(&mut fiber, Rc::clone(&old), vec![mk_v(3), mk_v(4)]).0;
+        let Value::Struct(st) = old_res.expect("old chunk runs") else {
+            panic!("expected struct");
+        };
+        assert!(matches!(st.fields[0], Value::Int(12)));
+        let refreshed = op_cache_of(&old).expect("refreshed IC");
+        assert_eq!(refreshed.epoch, m.epoch);
+    }
+
+    #[test]
+    fn closure_chunk_still_catches_capture_mismatch_after_patch() {
+        let v1 = "
+let mut keep: fn() -> int = fn() => 0
+fn setup(a: int) {
+    keep = fn() => a + 1
+}
+fn call_keep() -> int => keep()
+";
+        let v2 = "
+let mut keep: fn() -> int = fn() => 0
+fn setup(a: int) {
+    let b = a + 1
+    let c = a + 2
+    keep = fn() => b + c
+}
+fn call_keep() -> int => keep()
+";
+        let (p1, _) = check_source(v1).expect("v1 checks");
+        let (p2, _) = check_source(v2).expect("v2 checks");
+        let mut m = Machine::new(Box::new(Out::default()), 100);
+        m.load(&p1);
+        let mut fiber = VmFiber::new();
+        m.run_module(&mut fiber).expect("module runs");
+        m.call(&mut fiber, p1.fn_by_name("setup").unwrap(), vec![Value::Int(10)])
+            .expect("setup runs");
+        let call_keep = p1.fn_by_name("call_keep").unwrap();
+        let r = m.call(&mut fiber, call_keep, vec![]).expect("v1 runs");
+        assert!(matches!(r, Value::Int(11)), "{r:?}");
+
+        m.patch(&p2).expect("patch succeeds with same declarations");
+        let err = m
+            .call(&mut fiber, call_keep, vec![])
+            .expect_err("capture mismatch after patch must error");
+        assert!(
+            err.message.contains("a closure does not match its body"),
+            "{}",
+            err.message
+        );
     }
 }

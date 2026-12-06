@@ -26,7 +26,7 @@ Why a toml call failed.
 
 - `Syntax`: The text is not TOML.
 - `Mismatch`: The TOML is fine but is not a value of the type asked for.
-- `Unsupported`: The type cannot be read from TOML: a class, a function.
+- `Unsupported`: The type or value cannot be read from or written to TOML: a class, a function, `null`, a non-finite float, or a non-map root.
 
 ## Functions
 
@@ -45,3 +45,11 @@ fn decode[T](text: str) -> Result[T]
 ```
 
 Reads TOML text as a value of the type `T`, with the rules of `json.decode`: `toml.decode[Config](text)`.
+
+### `encode`
+
+```text
+fn encode(value: json.Value) -> Result[str]
+```
+
+Writes a `json.Value` map as TOML text. Returns `Error.Unsupported` if the root is not a map or if any value is `null` or a non-finite float.

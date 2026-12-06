@@ -5,8 +5,7 @@ import config.{Config}
 import httpd
 import json
 import migrations
-import model
-import model.{Invalid, Link, LinkPatch, NewLink, Query}
+import model.{self, Invalid, Link, LinkPatch, NewLink, Query}
 import page
 import sqlite
 import store.{Store}
@@ -87,7 +86,6 @@ fn require_token(app: App, r: httpd.Request) -> Result[()] {
 }
 
 // The body of a write request as text, after checking that it is JSON and not too large.
-// (This cannot be `read_json[T]`: `json.decode[T]` needs a concrete type where it is called.)
 fn read_body(r: httpd.Request) -> Result[str] {
     let kind = (r.header("Content-Type") or "").to_lower()
     if !kind.starts_with("application/json") {
@@ -101,14 +99,9 @@ fn bad_json(e: Error) -> Error {
     return httpd.fail(400, "the body is not the JSON this route expects: {e}")
 }
 
-fn read_new(r: httpd.Request) -> Result[NewLink] {
+fn read_json[T](r: httpd.Request) -> Result[T] {
     let text = read_body(r)?
-    return ok(json.decode[NewLink](text) or |e| { return err(bad_json(e)) })
-}
-
-fn read_patch(r: httpd.Request) -> Result[LinkPatch] {
-    let text = read_body(r)?
-    return ok(json.decode[LinkPatch](text) or |e| { return err(bad_json(e)) })
+    return json.decode[T](text).map_err(bad_json)
 }
 
 fn link_id(r: httpd.Request) -> Result[int] {
@@ -187,10 +180,8 @@ pub fn get_link(app: App, r: httpd.Request) -> Result[httpd.Response] {
 
 pub fn create_link(app: App, r: httpd.Request) -> Result[httpd.Response] {
     require_token(app, r)?
-    let input = model.clean_new(read_new(r)?)?
-    let made = app.store.create(input, app.clock()) or |e| {
-        return err(taken_or(e, input.url))
-    }
+    let input = model.clean_new(read_json[NewLink](r)?)?
+    let made = app.store.create(input, app.clock()).map_err(fn(e) => taken_or(e, input.url))?
     let reply = httpd.json(201, made)?
     return ok(reply.header("Location", api_url(app, "/{made.id}")))
 }
@@ -209,10 +200,10 @@ fn taken_or(e: Error, address: str) -> Error {
 pub fn replace_link(app: App, r: httpd.Request) -> Result[httpd.Response] {
     require_token(app, r)?
     let id = link_id(r)?
-    let input = model.clean_new(read_new(r)?)?
-    let changed = app.store.replace(id, input, app.clock()) or |e| {
-        return err(taken_or(e, input.url))
-    }
+    let input = model.clean_new(read_json[NewLink](r)?)?
+    let changed = app.store
+        .replace(id, input, app.clock())
+        .map_err(fn(e) => taken_or(e, input.url))?
     let link = changed or {
         return err(not_found(id))
     }
@@ -222,14 +213,14 @@ pub fn replace_link(app: App, r: httpd.Request) -> Result[httpd.Response] {
 pub fn patch_link(app: App, r: httpd.Request) -> Result[httpd.Response] {
     require_token(app, r)?
     let id = link_id(r)?
-    let patch = read_patch(r)?
+    let patch = read_json[LinkPatch](r)?
     let old = app.store.get(id)? or {
         return err(not_found(id))
     }
     let input = model.apply_patch(old, patch)?
-    let changed = app.store.replace(id, input, app.clock()) or |e| {
-        return err(taken_or(e, input.url))
-    }
+    let changed = app.store
+        .replace(id, input, app.clock())
+        .map_err(fn(e) => taken_or(e, input.url))?
     let link = changed or {
         return err(not_found(id))
     }

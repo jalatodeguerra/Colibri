@@ -693,6 +693,44 @@ fn __result_flatten[T, E](r: Result[Result[T, E], E]) -> Result[T, E] {
         err(e) => return err(e)
     }
 }
+fn assert_ne[T: Eq](left: T, right: T, message: str = "") {
+    if left == right {
+        if message == "" {
+            panic("assertion failed: both sides equal {left}")
+        }
+        panic(message)
+    }
+}
+fn assert_ok[T, E](result: Result[T, E], message: str = "") -> T {
+    match result {
+        ok(v) => return v
+        err(e) => {
+            if message == "" {
+                panic("assertion failed: expected ok, got err({e})")
+            }
+            panic("{message}: got err({e})")
+        }
+    }
+}
+fn assert_err[T, E](result: Result[T, E], message: str = "") -> E {
+    match result {
+        ok(v) => {
+            if message == "" {
+                panic("assertion failed: expected err, got ok({v})")
+            }
+            panic("{message}: got ok({v})")
+        }
+        err(e) => return e
+    }
+}
+fn assert_near(actual: float, expected: float, eps: float = 0.000001, message: str = "") {
+    if actual.is_nan() || expected.is_nan() || (actual - expected).abs() > eps {
+        if message == "" {
+            panic("assertion failed: {actual} is not within {eps} of {expected}")
+        }
+        panic("{message}: {actual} is not within {eps} of {expected}")
+    }
+}
 "#;
 
 /// The closure built-ins and the prelude function that stands for each.

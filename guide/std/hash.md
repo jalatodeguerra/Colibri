@@ -27,3 +27,27 @@ fn sha256_hex(data: Bytes) -> str
 ```
 
 The SHA-256 digest of `data` as 64 lower-case hexadecimal digits.
+
+### `hmac_sha256`
+
+```text
+fn hmac_sha256(key: Bytes, data: Bytes) -> Bytes
+```
+
+The HMAC-SHA-256 authentication code (RFC 2104) of `data` under `key`, 32 bytes.
+
+### `hmac_sha256_hex`
+
+```text
+fn hmac_sha256_hex(key: Bytes, data: Bytes) -> str
+```
+
+The HMAC-SHA-256 authentication code of `data` under `key` as 64 lower-case hexadecimal digits.
+
+### `constant_time_eq`
+
+```text
+fn constant_time_eq(a: Bytes, b: Bytes) -> bool
+```
+
+Whether `a` and `b` hold the same bytes, comparing every byte without stopping early when their lengths match.

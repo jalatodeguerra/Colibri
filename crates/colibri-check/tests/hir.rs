@@ -1110,4 +1110,263 @@ fn flatten_and_map_extend_and_sorted_by_key_reject_invalid_types() {
     assert!(msgs.iter().any(|m| m.contains("ordered with `<`")), "{msgs:?}");
 }
 
+#[test]
+fn direct_closure_field_calls_work_and_methods_take_precedence() {
+    let src = "\
+interface Runnable {
+    fn run(self, x: int) -> int
+}
 
+struct Worker {
+    cb: fn(int) -> int
+}
+
+impl Worker {
+    fn invoke(self, x: int) -> int => self.cb(x)
+}
+
+class Sender {
+    send: fn(str) -> int
+}
+
+impl Sender {
+    fn emit(self, out: str) -> int => self.send(out)
+}
+
+struct Router {
+    handler: fn(str) -> int
+}
+
+struct Holder[T] {
+    cb: T
+}
+
+struct ShadowInherent {
+    ping: fn(int) -> int
+}
+
+impl ShadowInherent {
+    fn ping(self, x: int) -> int => x + 100
+}
+
+struct ShadowIface {
+    run: fn(int) -> int
+}
+
+impl Runnable for ShadowIface {
+    fn run(self, x: int) -> int => x + 200
+}
+
+fn main() {
+    let w = Worker { cb: fn(x: int) => x * 2 }
+    let s = Sender { send: fn(msg: str) => msg.len() }
+    let r = Router { handler: fn(req: str) => req.len() + 1 }
+    let h = Holder { cb: fn(x: int) => x + 1 }
+    let si = ShadowInherent { ping: fn(x: int) => x }
+    let sf = ShadowIface { run: fn(x: int) => x }
+
+    let a: int = w.invoke(21)
+    let b: int = s.emit(\"hi\")
+    let c: int = r.handler(\"req\")
+    let d: int = h.cb(42)
+    let e: int = si.ping(1)
+    let f: int = sf.run(2)
+    print(a + b + c + d + e + f)
+}
+";
+    let p = program(src);
+
+    // `self.cb(x)` in Worker.invoke lowers to `Callee::Value` with field read as arg 0.
+    let invoke = body_of(&p, "Worker.invoke");
+    let ExprKind::Call(call) = &tail(&invoke).kind else {
+        panic!("expected call in Worker.invoke");
+    };
+    assert_eq!(call.callee, Callee::Value);
+    assert!(matches!(
+        &call.args[0],
+        Arg::Value(Expr { kind: ExprKind::Read(place), .. })
+            if place.path == [ValueProj::Field(FieldIdx(0))]
+    ));
+
+    // `self.send(out)` in Sender.emit lowers to `Callee::Value` with `ClassField` read as arg 0.
+    let emit = body_of(&p, "Sender.emit");
+    let ExprKind::Call(call) = &tail(&emit).kind else {
+        panic!("expected call in Sender.emit");
+    };
+    assert_eq!(call.callee, Callee::Value);
+    assert!(matches!(
+        &call.args[0],
+        Arg::Value(Expr { kind: ExprKind::Read(place), .. })
+            if matches!(place.anchor, Anchor::ClassField(_, FieldIdx(0)))
+    ));
+
+    // In `main`, `r.handler("req")` and `h.cb(42)` lower to `Callee::Value`, while
+    // `si.ping(1)` and `sf.run(2)` call the inherent / interface methods (`Callee::Fn`).
+    let main = body_of(&p, "main");
+    let callees: Vec<&Callee> = main
+        .block
+        .stmts
+        .iter()
+        .filter_map(|st| match &st.kind {
+            StmtKind::Let {
+                init: Expr {
+                    kind: ExprKind::Call(c),
+                    ..
+                },
+                ..
+            } => Some(&c.callee),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(callees.len(), 6, "{callees:?}");
+    assert!(matches!(callees[0], Callee::Fn(_))); // w.invoke
+    assert!(matches!(callees[1], Callee::Fn(_))); // s.emit
+    assert_eq!(*callees[2], Callee::Value); // r.handler
+    assert_eq!(*callees[3], Callee::Value); // h.cb
+    assert!(matches!(callees[4], Callee::Fn(_))); // si.ping (inherent beats field)
+    assert!(matches!(callees[5], Callee::Fn(_))); // sf.run (interface beats field)
+}
+
+#[test]
+fn direct_closure_field_calls_respect_private_field_visibility() {
+    use std::path::Path;
+    use colibri_check::package::{Entry, MemoryFs, load};
+    use colibri_syntax::SourceMap;
+
+    let mut fs = MemoryFs::new();
+    fs.insert("dep/colibri.toml", "[package]\nname = \"dep\"\n");
+    fs.insert(
+        "dep/lib.colibri",
+        "\
+pub struct Router {
+    handler: fn(int) -> int
+    pub pub_handler: fn(int) -> int
+}
+
+pub fn make_router() -> Router => Router {
+    handler: fn(x: int) => x + 1,
+    pub_handler: fn(x: int) => x + 2,
+}
+",
+    );
+    fs.insert(
+        "app/colibri.toml",
+        "[package]\nname = \"app\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    fs.insert(
+        "app/main.colibri",
+        "\
+import dep
+
+fn main() {
+    let r = dep.make_router()
+    let ok_val = r.pub_handler(10)
+    let bad_val = r.handler(10)
+    print(ok_val + bad_val)
+}
+",
+    );
+
+    let mut sources = SourceMap::new();
+    let loaded = load(
+        &fs,
+        &mut sources,
+        Entry::File(Path::new("app/main.colibri")),
+        &[],
+    )
+    .expect("loads");
+    assert!(!loaded.has_errors(), "{:?}", loaded.diagnostics);
+    let inputs = loaded.inputs();
+    let host = colibri_check::HostEnv::new();
+    let checked = colibri_check::check_modules(
+        &inputs,
+        &loaded.packages,
+        &host,
+        colibri_check::DEFAULT_STACK_BUDGET,
+    );
+    assert!(checked.program.is_none());
+    let errors: Vec<&str> = checked
+        .diagnostics
+        .iter()
+        .filter(|d| d.is_error())
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(
+        errors,
+        ["the field `handler` of `Router` is private to the package `dep`"],
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn prelude_testing_helpers_typecheck_and_reject_invalid_args() {
+    let src = "\
+fn main() {
+    assert_ne(1, 2)
+    assert_ne(\"a\", \"b\", \"must differ\")
+    assert_ne(1, 2, message: \"must differ\")
+
+    let r_ok1: Result[int, str] = ok(42)
+    let r_ok2: Result[str, str] = ok(\"hi\")
+    let r_ok3: Result[int, str] = ok(7)
+    let v: int = assert_ok(r_ok1)
+    let v2: str = assert_ok(r_ok2, \"expected ok\")
+    let v3: int = assert_ok(r_ok3, message: \"expected ok\")
+
+    let r_err1: Result[int, str] = err(\"boom\")
+    let r_err2: Result[str, int] = err(404)
+    let r_err3: Result[int, str] = err(\"x\")
+    let e: str = assert_err(r_err1)
+    let e2: int = assert_err(r_err2, \"expected err\")
+    let e3: str = assert_err(r_err3, message: \"expected err\")
+
+    assert_near(1.0, 1.0000001)
+    assert_near(1.0, 1.05, 0.1)
+    assert_near(1.0, 1.05, eps: 0.1, message: \"close\")
+    assert_near(1.0, 1.0000001, message: \"close\")
+
+    print(v + v3 + e2)
+    print(v2 + e + e3)
+}
+";
+    let p = program(src);
+    let main = body_of(&p, "main");
+    let mut prelude_calls = Vec::new();
+    for st in &main.block.stmts {
+        let expr = match &st.kind {
+            StmtKind::Expr(e) | StmtKind::Let { init: e, .. } => e,
+            _ => continue,
+        };
+        if let ExprKind::Call(c) = &expr.kind
+            && let Callee::Fn(f) = c.callee
+        {
+            let fdef = &p.fns[f.0 as usize];
+            if colibri_check::is_prelude_span(fdef.span) {
+                prelude_calls.push(fdef.name.as_str());
+            }
+        }
+    }
+    assert!(prelude_calls.contains(&"assert_ne"), "{prelude_calls:?}");
+    assert!(prelude_calls.contains(&"assert_ok"), "{prelude_calls:?}");
+    assert!(prelude_calls.contains(&"assert_err"), "{prelude_calls:?}");
+    assert!(prelude_calls.contains(&"assert_near"), "{prelude_calls:?}");
+
+    // Negative cases: non-Eq for assert_ne, non-Result for assert_ok/err, non-float for assert_near.
+    let (bad, msgs) = check(
+        "struct NoEq { f: fn() }\nfn main() {\n    let a = NoEq { f: fn() {} }\n    assert_ne(a, a)\n}\n",
+    );
+    assert!(bad.is_none());
+    assert!(msgs.iter().any(|m| m.contains("Eq")), "{msgs:?}");
+
+    let (bad, msgs) = check("fn main() {\n    let _ = assert_ok(1)\n}\n");
+    assert!(bad.is_none());
+    assert!(msgs.iter().any(|m| m.contains("Result")), "{msgs:?}");
+
+    let (bad, msgs) = check("fn main() {\n    let _ = assert_err(1)\n}\n");
+    assert!(bad.is_none());
+    assert!(msgs.iter().any(|m| m.contains("Result")), "{msgs:?}");
+
+    let (bad, msgs) = check("fn main() {\n    assert_near(\"a\", \"b\")\n}\n");
+    assert!(bad.is_none());
+    assert!(msgs.iter().any(|m| m.contains("float")), "{msgs:?}");
+}

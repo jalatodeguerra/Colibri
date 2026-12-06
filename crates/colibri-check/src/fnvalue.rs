@@ -176,7 +176,8 @@ impl FnCtx<'_, '_> {
             return Err(recv);
         };
         let map = crate::checker::Checker::param_map_of(def, &targs);
-        if !matches!(field.ty.subst(&map), Ty::Fn(..)) || field.weak {
+        let field_ty = self.infer.shallow(&field.ty.subst(&map));
+        if !matches!(field_ty, Ty::Fn(..)) || field.weak {
             return Err(recv);
         }
         let field_expr = self.field_value(recv, base, name, name.span);

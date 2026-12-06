@@ -1121,11 +1121,8 @@ pub enum Site {
     },
     /// An interface method call, with its inline cache.
     Iface(Box<IfaceSite>),
-    Operator {
-        iface: TypeId,
-        rhs: Option<TypeKey>,
-        argc: u16,
-    },
+    /// An operator call through a bound, with its inline cache.
+    Operator(Box<OperatorSite>),
     /// A literal pattern.
     Lit(Lit),
     /// A range pattern; a missing bound is open.
@@ -1177,6 +1174,26 @@ pub struct IfaceSite {
     pub method: u32,
     pub argc: u16,
     pub cache: Cell<Option<IcEntry>>,
+}
+
+/// What an operator call site remembers: the function found for one pair of operand type heads,
+/// valid for one load of the program (`epoch`). `target == None` caches a built-in primitive
+/// operator (`int + int`, `-int`, `str + str`, etc.).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpIcEntry {
+    pub epoch: u32,
+    pub left: TypeKey,
+    pub right: Option<TypeKey>,
+    pub target: Option<FnId>,
+}
+
+/// An operator call through a bound, with a monomorphic inline cache.
+#[derive(Debug, Clone)]
+pub struct OperatorSite {
+    pub iface: TypeId,
+    pub rhs: Option<TypeKey>,
+    pub argc: u16,
+    pub cache: Cell<Option<OpIcEntry>>,
 }
 
 /// The offset operand of a jump, whichever width it has.
@@ -2025,7 +2042,7 @@ impl Chunk {
             Some(Site::Coerce(c)) => format!("{c:?}"),
             Some(Site::Closure { f, captures }) => format!("fn#{} {captures:?}", f.0),
             Some(Site::Iface(i)) => format!("iface#{}.{}", i.iface.0, i.method),
-            Some(Site::Operator { iface, .. }) => format!("operator iface#{}", iface.0),
+            Some(Site::Operator(op)) => format!("operator iface#{}", op.iface.0),
             Some(Site::Struct(ty, regs)) => format!("struct#{} {}", ty.0, regs_text(regs)),
             Some(Site::Object(ty, regs)) => format!("class#{} {}", ty.0, regs_text(regs)),
             Some(Site::Variant(ty, v, regs)) => {

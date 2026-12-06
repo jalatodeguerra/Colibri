@@ -227,6 +227,13 @@ impl Response {
         self.headers.set(name, value)
         return self
     }
+
+    /// Adds a header without replacing existing ones of the same name (such as `Set-Cookie`), and
+    /// returns the response, so that calls chain.
+    pub fn add_header(self, name: str, value: str) -> Response {
+        self.headers.add(name, value)
+        return self
+    }
 }
 
 fn no_note(message: str) {}

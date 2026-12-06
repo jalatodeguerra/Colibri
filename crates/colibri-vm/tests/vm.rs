@@ -159,28 +159,30 @@ fn string_temporaries_are_dropped_right_after_their_use_and_locals_at_return() {
 }";
     let expected = "\
 0000  Step 2
-0001  LoadK r3 k0 (\"x\")
-0002  Binary r2 r0 r3
-0003    site Concat
-0004  DropInert r3
-0005  LoadK r4 k1 (\"v\")
-0006  Copy r5 r2
-0007  Copy r6 r1
-0008  StrConcat r3 base=r4 n=3
-0009  DropInert r5
-0010  DropInert r4
-0011  DropInert r2
-0012  Return r3
-0013  ReturnUnit
-0014  Drop r5
-0015  Drop r4
-0016  Drop r2
-0017  Jmp -> 0020
-0018  Drop r3
-0019  Jmp -> 0017
-0020  Resume
-unwind [0002, 0004) -> 0018
-unwind [0008, 0009) -> 0014
+0001  Copy r3 r0
+0002  LoadK r4 k0 (\"x\")
+0003  StrConcat r2 base=r3 n=2
+0004  DropInert r4
+0005  DropInert r3
+0006  LoadK r4 k1 (\"v\")
+0007  Copy r5 r2
+0008  Copy r6 r1
+0009  StrConcat r3 base=r4 n=3
+0010  DropInert r5
+0011  DropInert r4
+0012  DropInert r2
+0013  Return r3
+0014  ReturnUnit
+0015  Drop r5
+0016  Drop r4
+0017  Drop r2
+0018  Jmp -> 0022
+0019  Drop r4
+0020  Drop r3
+0021  Jmp -> 0018
+0022  Resume
+unwind [0003, 0004) -> 0019
+unwind [0009, 0010) -> 0015
 ";
     assert_eq!(dis(src, "f"), expected);
 }
@@ -193,31 +195,33 @@ fn a_shown_part_of_a_string_is_dropped_right_after_its_use() {
 }";
     let expected = "\
 0000  Step 2
-0001  LoadK r3 k0 (\"x\")
-0002  Binary r2 r0 r3
-0003    site Concat
-0004  DropInert r3
-0005  LoadK r4 k1 (\"v\")
-0006  Copy r5 r2
-0007  Show r6 r1
-0008  StrConcat r3 base=r4 n=3
-0009  DropInert r6
-0010  DropInert r5
-0011  DropInert r4
-0012  DropInert r2
-0013  Return r3
-0014  ReturnUnit
-0015  Drop r6
-0016  Drop r5
-0017  Drop r4
-0018  Drop r2
-0019  Jmp -> 0022
-0020  Drop r3
-0021  Jmp -> 0019
-0022  Resume
-unwind [0002, 0004) -> 0020
-unwind [0007, 0008) -> 0016
-unwind [0008, 0009) -> 0015
+0001  Copy r3 r0
+0002  LoadK r4 k0 (\"x\")
+0003  StrConcat r2 base=r3 n=2
+0004  DropInert r4
+0005  DropInert r3
+0006  LoadK r4 k1 (\"v\")
+0007  Copy r5 r2
+0008  Show r6 r1
+0009  StrConcat r3 base=r4 n=3
+0010  DropInert r6
+0011  DropInert r5
+0012  DropInert r4
+0013  DropInert r2
+0014  Return r3
+0015  ReturnUnit
+0016  Drop r6
+0017  Drop r5
+0018  Drop r4
+0019  Drop r2
+0020  Jmp -> 0024
+0021  Drop r4
+0022  Drop r3
+0023  Jmp -> 0020
+0024  Resume
+unwind [0003, 0004) -> 0021
+unwind [0008, 0009) -> 0017
+unwind [0009, 0010) -> 0016
 ";
     assert_eq!(dis(src, "f"), expected);
 }

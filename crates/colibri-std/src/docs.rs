@@ -148,6 +148,14 @@ const FS: Table = &[
         "Moves to `pos` bytes from the start of the file. A file opened for appending cannot seek.",
     ),
     (
+        "File.seek_end",
+        "Moves to `offset` bytes from the end of the file and returns the new position. A file opened for appending cannot seek.",
+    ),
+    (
+        "File.len",
+        "The size of the open file in bytes.",
+    ),
+    (
         "File.position",
         "The number of bytes from the start of the file where the next read or write happens.",
     ),
@@ -438,7 +446,7 @@ const MATH: Table = &[
 const RAND: Table = &[
     (
         "Rng",
-        "A random number generator of your own, independent of the one the module's functions share. The same seed gives the same sequence on every system and in every release.",
+        "A random number generator of your own, independent of the one the module's functions share. The same seed gives the same sequence on every system and in every release. `rand` is a fast, non-cryptographic PRNG (not for passwords, keys, or security tokens).",
     ),
     (
         "Rng.new",
@@ -1233,6 +1241,18 @@ const HASH: Table = &[
         "sha256_hex",
         "The SHA-256 digest of `data` as 64 lower-case hexadecimal digits.",
     ),
+    (
+        "hmac_sha256",
+        "The HMAC-SHA-256 authentication code (RFC 2104) of `data` under `key`, 32 bytes.",
+    ),
+    (
+        "hmac_sha256_hex",
+        "The HMAC-SHA-256 authentication code of `data` under `key` as 64 lower-case hexadecimal digits.",
+    ),
+    (
+        "constant_time_eq",
+        "Whether `a` and `b` hold the same bytes, comparing every byte without stopping early when their lengths match.",
+    ),
 ];
 
 const CSV: Table = &[
@@ -1283,7 +1303,7 @@ const TOML: Table = &[
     ),
     (
         "Error.Unsupported",
-        "The type cannot be read from TOML: a class, a function.",
+        "The type or value cannot be read from or written to TOML: a class, a function, `null`, a non-finite float, or a non-map root.",
     ),
     (
         "parse",
@@ -1292,6 +1312,10 @@ const TOML: Table = &[
     (
         "decode",
         "Reads TOML text as a value of the type `T`, with the rules of `json.decode`: `toml.decode[Config](text)`.",
+    ),
+    (
+        "encode",
+        "Writes a `json.Value` map as TOML text. Returns `Error.Unsupported` if the root is not a map or if any value is `null` or a non-finite float.",
     ),
 ];
 

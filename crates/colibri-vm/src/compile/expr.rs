@@ -1,5 +1,7 @@
 //! Expressions.
 
+use std::cell::Cell;
+
 use colibri_check::hir::{
     Anchor, Arg, ArithOp, BinOp, BitOp, Callee, CmpOp, Coercion, Expr, ExprKind, Intrinsic, Lit,
     Num, Operand, UnOp, UserOp,
@@ -8,7 +10,7 @@ use colibri_check::types::{IntTy, Ty};
 use colibri_syntax::Span;
 
 use super::{FnCompiler, Kind, kind_of};
-use crate::bytecode::{Op, Reg, Site};
+use crate::bytecode::{Op, OperatorSite, Reg, Site};
 use colibri_core::value::Value;
 
 /// Whether evaluating `e` may assign a local of the running frame. Conservative: anything that
@@ -432,11 +434,12 @@ impl FnCompiler<'_> {
             }
             UnOp::User(UserOp::Bound { iface, rhs }) => {
                 let w = self.eval_window(0, &[x], false);
-                let site = self.add_site(Site::Operator {
+                let site = self.add_site(Site::Operator(Box::new(OperatorSite {
                     iface,
                     rhs,
                     argc: 1,
-                });
+                    cache: Cell::new(None),
+                })));
                 self.emit(
                     Op::CallOperator {
                         d: dst,
@@ -479,16 +482,30 @@ impl FnCompiler<'_> {
             }
             BinOp::User(UserOp::Bound { iface, rhs }) => {
                 let w = self.eval_window(0, &[l, r], false);
-                let site = self.add_site(Site::Operator {
+                let site = self.add_site(Site::Operator(Box::new(OperatorSite {
                     iface,
                     rhs,
                     argc: 2,
-                });
+                    cache: Cell::new(None),
+                })));
                 self.emit(
                     Op::CallOperator {
                         d: dst,
                         base: w.base,
                         site,
+                    },
+                    span,
+                );
+                self.free_window(w, span);
+                return;
+            }
+            BinOp::Concat if l.ty == Ty::Str && r.ty == Ty::Str => {
+                let w = self.eval_window(0, &[l, r], false);
+                self.emit(
+                    Op::StrConcat {
+                        d: dst,
+                        base: w.base,
+                        n: 2,
                     },
                     span,
                 );
@@ -771,5 +788,30 @@ fn main() {
         let out = run_source_with(src, &Options::default());
         assert_eq!(out.panic, None);
         assert_eq!(out.stdout, "42\n15\n19\nran\n0\n");
+    }
+
+    #[test]
+    fn lowers_str_add_to_str_concat_and_keeps_bytes_binary() {
+        let src = "fn add_str(a: str, b: str) -> str => a + b
+fn add_bytes(a: Bytes, b: Bytes) -> Bytes => a + b
+fn main() {
+    print(add_str(\"hel\", \"lo\"))
+    let x = \"ab\".to_bytes()
+    let y = \"cd\".to_bytes()
+    print(add_bytes(x, y).len())
+}
+";
+        let d_str = dis(src, "add_str");
+        assert!(d_str.contains("StrConcat"), "{d_str}");
+        assert!(!d_str.contains("Binary"), "{d_str}");
+
+        let d_bytes = dis(src, "add_bytes");
+        assert!(d_bytes.contains("Binary"), "{d_bytes}");
+        assert!(d_bytes.contains("site Concat"), "{d_bytes}");
+        assert!(!d_bytes.contains("StrConcat"), "{d_bytes}");
+
+        let out = run_source_with(src, &Options::default());
+        assert_eq!(out.panic, None);
+        assert_eq!(out.stdout, "hello\n4\n");
     }
 }

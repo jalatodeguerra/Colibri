@@ -350,6 +350,34 @@ impl Inner {
         result.map(|_| ()).map_err(|e| fail("seek in", path, &e))
     }
 
+    fn seek_end(&mut self, path: &str, offset: i64) -> Result<u64, TypedError> {
+        if self.append {
+            return Err(Kind::WrongMode.error(format!(
+                "cannot seek in `{path}`: it was opened for appending, so every write goes to the end"
+            )));
+        }
+        let result = match &mut self.state {
+            State::Reader(r) => r.seek(SeekFrom::End(offset)),
+            State::Writer(w) => w.seek(SeekFrom::End(offset)),
+            State::Closed => return Err(closed("seek in", path)),
+        };
+        result.map_err(|e| fail("seek in", path, &e))
+    }
+
+    fn len(&mut self, path: &str) -> Result<u64, TypedError> {
+        let meta = match &mut self.state {
+            State::Reader(r) => r.get_ref().metadata(),
+            State::Writer(w) => {
+                if !w.buffer().is_empty() {
+                    w.flush().map_err(|e| fail("write to", path, &e))?;
+                }
+                w.get_ref().metadata()
+            }
+            State::Closed => return Err(closed("look at", path)),
+        };
+        meta.map(|m| m.len()).map_err(|e| fail("look at", path, &e))
+    }
+
     fn position(&mut self, path: &str) -> Result<u64, TypedError> {
         let result = match &mut self.state {
             State::Reader(r) => r.stream_position(),
@@ -495,6 +523,16 @@ impl HostType for File {
                 )));
             };
             on_handle(cx, this, move |g, path| g.seek(path, pos))
+        });
+        // Moves to `offset` bytes from the end of the file and returns the new position.
+        d.method("seek_end", ["offset"], |cx: &mut Ctx, this: &File, offset: i64| {
+            let at = on_handle(cx, this, move |g, path| g.seek_end(path, offset))?;
+            i64::try_from(at).map_err(|_| Kind::Other.error("the position is too big"))
+        });
+        // The size of the open file in bytes.
+        d.method("len", [], |cx: &mut Ctx, this: &File| {
+            let len = on_handle(cx, this, |g, path| g.len(path))?;
+            i64::try_from(len).map_err(|_| Kind::Other.error("the file is too big"))
         });
         // Bytes from the start of the file: where the next read or write happens.
         d.method("position", [], |cx: &mut Ctx, this: &File| {

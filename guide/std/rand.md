@@ -18,7 +18,7 @@ Back to the [standard library index](README.md).
 class Rng {}
 ```
 
-A random number generator of your own, independent of the one the module's functions share. The same seed gives the same sequence on every system and in every release.
+A random number generator of your own, independent of the one the module's functions share. The same seed gives the same sequence on every system and in every release. `rand` is a fast, non-cryptographic PRNG (not for passwords, keys, or security tokens).
 
 #### `Rng.new`
 

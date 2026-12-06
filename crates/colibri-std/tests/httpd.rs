@@ -282,6 +282,13 @@ fn app(r: httpd.Request, seen: Seen, server: httpd.Server) -> Result[httpd.Respo
         seen.release.emit()
         return ok(httpd.text(200, "ok\n"))
     }
+    if r.path == "/cookies" {
+        return ok(
+            httpd.text(200, "ok\n")
+                .add_header("Set-Cookie", "a=1; Path=/")
+                .add_header("Set-Cookie", "b=2; HttpOnly"),
+        )
+    }
     return ok(httpd.text(404, "no such thing\n"))
 }
 "#;
@@ -2619,5 +2626,24 @@ fn main() -> Result[()] {
     assert!(!logged.contains('\x1b'), "{logged:?}");
     assert!(!logged.contains('\u{9b}'), "{logged:?}");
     assert!(logged.contains("boom??FORGED?[31m?red"), "{logged:?}");
+}
+
+#[test]
+fn add_header_sends_multiple_set_cookie_headers_on_the_wire() {
+    let server = Server::app("httpd.Options {}");
+    let mut w = server.connect();
+    let r = w.call(get("/cookies"));
+    assert_eq!(r.status, 200);
+    assert_eq!(r.text(), "ok\n");
+    assert_eq!(r.count("set-cookie"), 2, "{:?}", r.headers);
+    let cookies: Vec<&str> = r
+        .headers
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case("set-cookie"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(cookies, ["a=1; Path=/", "b=2; HttpOnly"]);
+    drop(w);
+    assert_eq!(server.finish().seen, ["GET /cookies"]);
 }
 
