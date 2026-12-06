@@ -22,8 +22,8 @@ use colibri_check::hir::{FnId, Program};
 use colibri_core::value::Value;
 
 use super::helpers::{
-    rt_call, rt_check_hooks, rt_drop, rt_entry, rt_load, rt_pop_fast, rt_push, rt_return,
-    rt_return_mem, rt_settle,
+    materialise, pending_records, rt_call, rt_check_hooks, rt_drop, rt_drop_release, rt_entry,
+    rt_load, rt_pop_fast, rt_push, rt_return, rt_return_mem, rt_settle, rt_store_local_mem,
 };
 use super::{
     CALL_RERUN, CALL_RETURNED, CALL_RETURNED_SCALAR, CallDesc, EXIT, Enter, EntryDesc, ExitDesc,
@@ -594,6 +594,245 @@ fn a_chain_of_exits_settles_every_frame_from_the_inside_out(m: &mut Machine, p: 
     m.native.forget_fast();
 }
 
+
+/// The fiber and the machine of a context, for a scenario that looks at them between helpers.
+///
+/// # Safety
+/// `cp` is live, and nothing else uses the fiber while the reference is.
+unsafe fn fib<'a>(cp: *mut NativeCtx) -> &'a mut VmFiber {
+    // SAFETY: the caller's contract.
+    unsafe { &mut *(*cp).fiber }
+}
+
+/// # Safety
+/// As `fib`.
+unsafe fn mach<'a>(cp: *mut NativeCtx) -> &'a mut Machine {
+    // SAFETY: the caller's contract.
+    unsafe { &mut *(*cp).machine }
+}
+
+/// A context over a fresh fiber of `main` with one record per descriptor, pushed through the table
+/// as compiled code does (the first callee's window starts at `main`'s last two registers).
+///
+/// # Safety
+/// `ctx` is live and used through this pointer only.
+unsafe fn push_records(ctx: *mut NativeCtx, descs: &[Box<CallDesc>]) {
+    for d in descs {
+        // SAFETY: `ctx` is live (the caller's contract); the descriptors outlive the records.
+        let fp = unsafe { rt_push(ctx, &raw const **d) };
+        assert!(fp > 1, "the call was refused: {fp}");
+    }
+}
+
+/// What the scenarios below need: `add` with a scalar entry in the table, and descriptors for two
+/// nested calls of it.
+fn records_setup(m: &mut Machine, p: &Program) -> (Rc<Chunk>, Rc<Chunk>, Vec<Box<CallDesc>>) {
+    let (main, add) = (chunk(m, p, "main"), chunk(m, p, "add"));
+    *add.native.code.borrow_mut() = Some(fast_code(fake_add_fast, start_pc(&add), Vec::new()));
+    let callee = p.fn_by_name("add").unwrap();
+    let descs = vec![
+        Box::new(fast_desc(callee, main.nregs - 2, 0)),
+        Box::new(fast_desc(callee, 1, 0)),
+    ];
+    (main, add, descs)
+}
+
+fn records_teardown(m: &mut Machine, add: &Chunk) {
+    *add.native.code.borrow_mut() = None;
+    m.native.forget_fast();
+}
+
+/// `materialise` makes a frame of every record, oldest first, with the pc a caller stands at
+/// while its callee runs (after its call), and the callee's own start pc.
+fn materialise_makes_the_frames_of_the_records(m: &mut Machine, p: &Program) {
+    let (main, add, descs) = records_setup(m, p);
+    let mut fiber = fiber_for(m, &main);
+    let mut ctx = NativeCtx::new(m, &mut fiber);
+    let cp = &raw mut ctx;
+    // SAFETY (all of this block): `ctx` is live, and used through `cp` only.
+    unsafe {
+        push_records(cp, &descs);
+        assert_eq!(pending_records(&*cp), 2);
+        assert_eq!(fib(cp).frames.len(), 1);
+        materialise(&mut *cp);
+        assert_eq!(pending_records(&*cp), 0);
+        let frames = &fib(cp).frames;
+        assert_eq!(frames.len(), 3);
+        // The entry and the first callee stand after the call they made; the last is at its start.
+        assert_eq!((frames[0].pc, frames[1].pc), (1, 1));
+        assert_eq!(frames[2].pc, start_pc(&add));
+        assert_eq!(frames[1].base, u32::from(main.nregs - 2));
+        assert_eq!(frames[2].base, u32::from(main.nregs - 1));
+        assert!(Rc::ptr_eq(&frames[1].chunk, &add));
+        // The window is the callee's room in the register file.
+        assert!(fib(cp).regs.len() >= frames[2].base as usize + usize::from(add.nregs));
+        // Nothing left: a second call does nothing.
+        materialise(&mut *cp);
+        assert_eq!(fib(cp).frames.len(), 3);
+    }
+    drop(ctx);
+    drop(fiber);
+    records_teardown(m, &add);
+}
+
+/// A panic in a helper while records are pending makes their frames before it is parked: whoever
+/// raises it again finds the stack.
+fn a_panic_in_a_helper_makes_the_frames_of_the_records(m: &mut Machine, p: &Program) {
+    let (main, add, descs) = records_setup(m, p);
+    let mut fiber = fiber_for(m, &main);
+    let mut ctx = NativeCtx::new(m, &mut fiber);
+    let cp = &raw mut ctx;
+    // SAFETY (all of this block): as above.
+    unsafe {
+        push_records(cp, &descs);
+        // The register does not exist: the helper's index panics.
+        assert_eq!(rt_load(cp, 1_000_000, Kind::Int as u32), 0);
+        assert!((*cp).panic.take().is_some());
+        assert_eq!(pending_records(&*cp), 0);
+        assert_eq!(fib(cp).frames.len(), 3);
+    }
+    drop(ctx);
+    drop(fiber);
+    records_teardown(m, &add);
+}
+
+/// The statement-end check with a hook panic pending raises it with the frames made.
+fn a_pending_hook_panic_is_raised_with_the_frames_made(m: &mut Machine, p: &Program) {
+    use colibri_core::ctl::PanicInfo;
+    use colibri_syntax::{FileId, Span};
+    let (main, add, descs) = records_setup(m, p);
+    let mut fiber = fiber_for(m, &main);
+    let mut ctx = NativeCtx::new(m, &mut fiber);
+    let cp = &raw mut ctx;
+    // SAFETY (all of this block): as above.
+    unsafe {
+        push_records(cp, &descs);
+        mach(cp).core.hook_panics.push(PanicInfo {
+            message: "hook".to_string(),
+            span: Span::new(FileId(0), 0, 0),
+            stack: Vec::new(),
+            notes: Vec::new(),
+            budget: false,
+            memory: None,
+            debug_serial: 0,
+        });
+        assert_eq!(rt_check_hooks(cp), super::THROW);
+        assert!((*cp).pending.take().is_some());
+        assert_eq!(pending_records(&*cp), 0);
+        assert_eq!(fib(cp).frames.len(), 3);
+        // Nothing pending: the check is free and makes nothing.
+        let n = fib(cp).frames.len();
+        assert_eq!(rt_check_hooks(cp), 0);
+        assert_eq!(fib(cp).frames.len(), n);
+    }
+    drop(ctx);
+    drop(fiber);
+    records_teardown(m, &add);
+}
+
+/// Letting go of a value that can run a `Drop` hook (the last reference to a container) makes the
+/// frames first and writes the pc on the frame that runs; a string, or a container someone else
+/// holds, runs nothing and leaves the records alone.
+fn a_release_that_can_run_user_code_makes_the_frames_first(m: &mut Machine, p: &Program) {
+    let (main, add, descs) = records_setup(m, p);
+    let mut fiber = fiber_for(m, &main);
+    let mut ctx = NativeCtx::new(m, &mut fiber);
+    let cp = &raw mut ctx;
+    // SAFETY (all of this block): as above.
+    unsafe {
+        push_records(cp, &descs[..1]);
+        let base = fib(cp).frames.len();
+        assert_eq!(base, 1);
+        let at = |c: *mut NativeCtx| {
+            // The callee's window: where its registers are.
+            (*(*c).rec_top.sub(1)).base
+        };
+        let rb = at(cp);
+        // A string, and a list that another register holds too: nothing to run.
+        fib(cp).regs[rb] = Value::str("inert");
+        assert_eq!(rt_drop_release(cp, 0, 4), 1);
+        let shared = Value::list(vec![Value::Int(1)]);
+        fib(cp).regs[rb + 1] = shared.clone();
+        fib(cp).regs[rb] = shared;
+        assert_eq!(rt_drop_release(cp, 0, 4), 1);
+        assert_eq!(pending_records(&*cp), 1, "nothing ran: no frames made");
+        assert_eq!(fib(cp).frames.len(), 1);
+        // The last reference to a list: it may hold objects with hooks.
+        fib(cp).regs[rb + 1] = Value::Unit;
+        fib(cp).regs[rb] = Value::list(vec![Value::Int(2)]);
+        assert_eq!(rt_drop_release(cp, 0, 4), 1);
+        assert_eq!(pending_records(&*cp), 0, "user code may have run: frames made");
+        assert_eq!(fib(cp).frames.len(), 2);
+        assert_eq!(fib(cp).frames[1].pc, 5, "the pc of the running frame");
+        assert_eq!(fib(cp).frames[0].pc, 1, "its caller stands after its call");
+        // `StoreLocal` over a boxed local replaces and releases the old value the same way.
+        fib(cp).regs[rb + 1] = Value::list(vec![Value::Int(3)]);
+        fib(cp).regs[rb + 2] = Value::list(vec![Value::Int(4)]);
+        push_records(cp, &descs[1..]);
+        assert_eq!(pending_records(&*cp), 1);
+        let rb2 = at(cp);
+        assert_eq!(rb2, rb + 1);
+        fib(cp).regs[rb2] = Value::list(vec![Value::Int(5)]);
+        fib(cp).regs[rb2 + 1] = Value::list(vec![Value::Int(6)]);
+        assert_eq!(rt_store_local_mem(cp, 0, 1, 9), 1);
+        assert_eq!(pending_records(&*cp), 0);
+        assert_eq!(fib(cp).frames.len(), 3);
+        assert_eq!(fib(cp).frames[2].pc, 10);
+    }
+    drop(ctx);
+    drop(fiber);
+    records_teardown(m, &add);
+}
+
+/// A call made through `rt_call` while records are pending goes on top of their frames; a return
+/// through the ordinary helper pops the top frame, which a record is made into first.
+fn a_call_and_a_return_through_the_helpers_find_the_frames_of_the_records(
+    m: &mut Machine,
+    p: &Program,
+) {
+    let (main, add, descs) = records_setup(m, p);
+    let mut fiber = fiber_for(m, &main);
+    let mut ctx = NativeCtx::new(m, &mut fiber);
+    let cp = &raw mut ctx;
+    // SAFETY (all of this block): as above.
+    unsafe {
+        // A return of the record's frame by the helper that pops a real one.
+        push_records(cp, &descs[..1]);
+        (*cp).put(0, 0);
+        assert_eq!(rt_return(cp, Kind::Int as u32, 11), RETURNED);
+        assert_eq!(pending_records(&*cp), 0);
+        assert_eq!(fib(cp).frames.len(), 1, "the callee's frame was the one popped");
+        // The caller gets the value in its result register, where the record said.
+        let ret = usize::from(descs[0].d);
+        assert!(matches!(fib(cp).regs[ret], Value::Int(11)));
+        // A call by `rt_call` over a pending record: the record's frame stays below it.
+        push_records(cp, &descs[..1]);
+        let callee = FnId(descs[0].f);
+        let call = CallDesc {
+            pc: 3,
+            f: callee.0,
+            d: 0,
+            base: 1,
+            ret_kind: 0,
+            flush: Box::new([(1, Kind::Int), (2, Kind::Int)]),
+            cache: Default::default(),
+            sig: 0,
+        };
+        (*cp).put(0, 3);
+        (*cp).put(1, 4);
+        // `add`'s code is the scalar one: its entry at the function start runs `fake_add_fast`,
+        // which asserts the scalar entry. A plain call needs the code of `fake_add`.
+        *add.native.code.borrow_mut() = Some(code(fake_add, start_pc(&add), Vec::new()));
+        assert_eq!(rt_call(cp, &raw const call), CALL_RETURNED);
+        assert_eq!(pending_records(&*cp), 0, "the record became a frame under the call");
+        assert_eq!(fib(cp).frames.len(), 2);
+        assert_eq!(fib(cp).frames[1].pc, 4, "after the call that `add` made");
+    }
+    drop(ctx);
+    drop(fiber);
+    records_teardown(m, &add);
+}
+
 /// Every scenario, over one machine.
 #[test]
 fn the_helpers_drive_clean() {
@@ -607,4 +846,9 @@ fn the_helpers_drive_clean() {
     an_exit_writes_back_registers_and_the_pc(&mut m, &p);
     a_call_through_the_table_pushes_and_pops_the_callee_frame(&mut m, &p);
     a_chain_of_exits_settles_every_frame_from_the_inside_out(&mut m, &p);
+    materialise_makes_the_frames_of_the_records(&mut m, &p);
+    a_panic_in_a_helper_makes_the_frames_of_the_records(&mut m, &p);
+    a_pending_hook_panic_is_raised_with_the_frames_made(&mut m, &p);
+    a_release_that_can_run_user_code_makes_the_frames_first(&mut m, &p);
+    a_call_and_a_return_through_the_helpers_find_the_frames_of_the_records(&mut m, &p);
 }

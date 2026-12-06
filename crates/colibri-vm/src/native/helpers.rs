@@ -74,7 +74,7 @@ unsafe fn top_base(c: &NativeCtx, f: &crate::fiber::VmFiber) -> usize {
 
 /// The number of frames that only have a record.
 #[inline]
-fn pending_records(c: &NativeCtx) -> usize {
+pub(crate) fn pending_records(c: &NativeCtx) -> usize {
     // SAFETY: both point into (or one past) the same buffer.
     unsafe { c.rec_top.offset_from(c.rec_buf) as usize }
 }
@@ -1102,6 +1102,10 @@ fn release_old(c: &mut NativeCtx, old: Value, next_pc: u32) {
         return;
     }
     materialise(c);
+    debug_assert!(
+        pending_records(c) == 0,
+        "user code is about to run with native frame records pending"
+    );
     // SAFETY: as in `rt_entry`; the references are made after `materialise` used the same
     // pointers, and no reference from before it is used again.
     let (machine, fiber, _) = unsafe { parts(c) };
