@@ -75,6 +75,7 @@ pub(crate) const CALL_RETURNED: u32 = 0;
 pub(crate) const CALL_RERUN: u32 = 1;
 pub(crate) const CALL_EXITED: u32 = 2;
 pub(crate) const CALL_THREW: u32 = 3;
+pub(crate) const CALL_RETURNED_SCALAR: u32 = 4;
 
 /// The kinds a native register can have (the lattice of the analysis, without its top).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -224,7 +225,16 @@ pub(crate) struct CallDesc {
     pub f: u32,
     pub d: u16,
     pub base: u16,
+    /// Expected scalar return `Kind` (`0` = leave in memory / unused; `1..=4` = `Kind`).
+    pub ret_kind: u8,
     /// The registers at `base` and above that native code holds and the callee reads.
+    pub flush: Box<[(u16, Kind)]>,
+}
+
+/// Scalar registers flushed from `NativeCtx::scratch` into frame memory before a helper reads a
+/// register slice or aggregate field list.
+#[derive(Debug)]
+pub(crate) struct FlushDesc {
     pub flush: Box<[(u16, Kind)]>,
 }
 
@@ -249,6 +259,9 @@ pub(crate) struct NativeCode {
     /// Kept alive: native code holds their addresses.
     #[allow(clippy::vec_box)]
     pub _calls: Vec<Box<CallDesc>>,
+    /// Kept alive: native code holds their addresses.
+    #[allow(clippy::vec_box)]
+    pub _flushes: Vec<Box<FlushDesc>>,
     /// Entries the compiler found not worth having (they leave at once): not asked for again.
     pub refused: RefCell<Vec<u32>>,
     /// The kinds each entry was compiled for, to compile again with one more entry.
@@ -748,6 +761,11 @@ impl Machine {
             .iter()
             .map(|s| u16::try_from(s.body.param_count).unwrap_or(u16::MAX))
             .collect();
+        let ret_kinds: Vec<Option<Kind>> = self
+            .fns
+            .iter()
+            .map(|s| analysis::Analysis::ty_kind(&s.body.ret))
+            .collect();
         #[cfg(feature = "native-test-env")]
         let instr = lower::Instrument {
             on: self.native.instrument,
@@ -757,7 +775,15 @@ impl Machine {
         let instr = lower::Instrument::default();
         let result = colibri_core::mem::unaccounted(|| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                lower::compile(chunk, &handle, &entries, &refused, &arities, instr)
+                lower::compile(
+                    chunk,
+                    &handle,
+                    &entries,
+                    &refused,
+                    &arities,
+                    &ret_kinds,
+                    instr,
+                )
             }))
         });
         match result {

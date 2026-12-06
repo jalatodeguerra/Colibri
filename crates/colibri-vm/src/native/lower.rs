@@ -23,11 +23,12 @@ use cranelift_module::{Linkage, Module};
 use super::analysis::{Analysis, Reg, Slot, State, Step, Why, landing};
 use super::helpers;
 use super::{
-    CALL_EXITED, CALL_RERUN, CALL_RETURNED, CallDesc, EXIT, EntryDesc, ExitDesc, Kind, MAX_REGS,
-    NativeCode, NativeCtx, THROW,
+    CALL_EXITED, CALL_RERUN, CALL_RETURNED, CALL_RETURNED_SCALAR, CallDesc, EXIT, EntryDesc,
+    ExitDesc, FlushDesc, Kind, MAX_REGS, NativeCode, NativeCtx, THROW,
 };
 use crate::bytecode::{Chunk, Op, Site};
 use crate::native::jit::JitHandle;
+use colibri_check::hir::{CmpOp, Operand};
 use colibri_core::value::Value as CoValue;
 
 /// Why a chunk is not compiled.
@@ -71,6 +72,8 @@ struct Sigs {
     map_get: SigRef,
     map_set: SigRef,
     for_list: SigRef,
+    str_concat: SigRef,
+    new_agg: SigRef,
 }
 
 struct Lower<'a, 'b> {
@@ -85,6 +88,8 @@ struct Lower<'a, 'b> {
     // Boxed: native code holds the descriptors' addresses, which must not move.
     #[allow(clippy::vec_box)]
     calls: Vec<Box<CallDesc>>,
+    #[allow(clippy::vec_box)]
+    flushes: Vec<Box<FlushDesc>>,
     pending: Vec<Pending>,
     /// Offsets of the fields of `NativeCtx` that native code reads and writes.
     off_budget: i32,
@@ -119,9 +124,10 @@ pub(crate) fn compile(
     entries: &[(u32, Vec<Option<Kind>>)],
     refused_before: &[u32],
     arities: &[u16],
+    ret_kinds: &[Option<Kind>],
     instr: Instrument,
 ) -> Result<NativeCode, Declined> {
-    let mut an = Analysis::new(chunk, arities);
+    let mut an = Analysis::new(chunk, arities, ret_kinds);
     // The entries worth having, with their states.
     let mut states = Vec::new();
     let mut descs: Vec<Box<EntryDesc>> = Vec::new();
@@ -161,7 +167,7 @@ pub(crate) fn compile(
     ctx.func.name = UserFuncName::user(0, n);
 
     let frontend = module.target_config();
-    let (exits, calls) = {
+    let (exits, calls, flushes) = {
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
         let entry_block = b.create_block();
         b.append_block_params_for_function_params(entry_block);
@@ -211,6 +217,8 @@ pub(crate) fn compile(
                 &mut b,
                 &sig_of(&sig, &[I64, I32, I64, I32, I32, I64], Some(I32)),
             ),
+            str_concat: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I32, I64], Some(I32))),
+            new_agg: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I64], Some(I32))),
         };
         let nregs = an.nregs;
         let mut vars = Vec::with_capacity(nregs);
@@ -233,6 +241,7 @@ pub(crate) fn compile(
                 flush: Box::new([]),
             }],
             calls: Vec::new(),
+            flushes: Vec::new(),
             pending: Vec::new(),
             off_budget: std::mem::offset_of!(NativeCtx, budget) as i32,
             off_exit: std::mem::offset_of!(NativeCtx, exit_idx) as i32,
@@ -244,9 +253,9 @@ pub(crate) fn compile(
         lw.body();
         lw.emit_pending();
         lw.b.seal_all_blocks();
-        let (exits, calls) = (lw.exits, lw.calls);
+        let (exits, calls, flushes) = (lw.exits, lw.calls, lw.flushes);
         lw.b.finalize(frontend);
-        (exits, calls)
+        (exits, calls, flushes)
     };
 
     let id = module
@@ -270,6 +279,7 @@ pub(crate) fn compile(
         entries: descs,
         exits,
         _calls: calls,
+        _flushes: flushes,
         refused: std::cell::RefCell::new(refused),
         snapshots,
         _jit: Some(Rc::clone(jit)),
@@ -1378,11 +1388,132 @@ impl<'a, 'b> Lower<'a, 'b> {
                 self.b.ins().brif(is_budget, budget_exit, &[], deopt_exit, &[]);
                 return false;
             }
+            Op::StrConcat { d, base, n } => {
+                let flush_ptr = self.prepare_flush(
+                    pre,
+                    (usize::from(base)..usize::from(base) + usize::from(n)).map(|r| r as Reg),
+                );
+                self.store_budget();
+                let ctx = self.ctx;
+                let dr = self.iconst(I32, i64::from(d));
+                let br = self.iconst(I32, i64::from(base));
+                let nv = self.iconst(I32, i64::from(n));
+                let st = self.helper(
+                    self.sigs.str_concat,
+                    helpers::rt_str_concat as *const () as usize,
+                    &[ctx, dr, br, nv, flush_ptr],
+                );
+                self.load_budget();
+                let is_ok = self.b.ins().icmp_imm_s(IntCC::Equal, st, 1);
+                let cont = self.b.create_block();
+                let fail = self.b.create_block();
+                self.b.set_cold_block(fail);
+                self.b.ins().brif(is_ok, cont, &[], fail, &[]);
+
+                self.b.switch_to_block(fail);
+                let is_budget = self.b.ins().icmp_imm_s(IntCC::Equal, st, 2);
+                let flush_exit = self.flush_of(pre, pc);
+                let budget_exit = self.exit_block(pc as u32, false, flush_exit.clone(), EXIT);
+                let deopt_exit = self.exit_block(pc as u32, true, flush_exit, EXIT);
+                self.b
+                    .ins()
+                    .brif(is_budget, budget_exit, &[], deopt_exit, &[]);
+
+                self.b.switch_to_block(cont);
+            }
+            Op::NewStruct { d, site } => {
+                let regs = match self.an.chunk.sites.get(usize::from(site)) {
+                    Some(Site::Struct(_, regs)) => regs.to_vec(),
+                    _ => unreachable!("the analysis checked the site"),
+                };
+                let flush_ptr = self.prepare_flush(pre, regs);
+                let ctx = self.ctx;
+                let dr = self.iconst(I32, i64::from(d));
+                let sv = self.iconst(I32, i64::from(site));
+                let ok = self.helper(
+                    self.sigs.new_agg,
+                    helpers::rt_new_struct as *const () as usize,
+                    &[ctx, dr, sv, flush_ptr],
+                );
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+            }
+            Op::NewList { d, site } => {
+                let regs = match self.an.chunk.sites.get(usize::from(site)) {
+                    Some(Site::Regs(regs)) => regs.to_vec(),
+                    _ => unreachable!("the analysis checked the site"),
+                };
+                let flush_ptr = self.prepare_flush(pre, regs);
+                let ctx = self.ctx;
+                let dr = self.iconst(I32, i64::from(d));
+                let sv = self.iconst(I32, i64::from(site));
+                let ok = self.helper(
+                    self.sigs.new_agg,
+                    helpers::rt_new_list as *const () as usize,
+                    &[ctx, dr, sv, flush_ptr],
+                );
+                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                self.guard(bad, pc, pre, true);
+            }
+            Op::Binary { d, a, b } => {
+                let (cmp, operand) = self
+                    .an
+                    .binary_cmp_op(pc)
+                    .expect("Binary op checked by analysis");
+                match operand {
+                    Operand::Bool => {
+                        let (x, y) = (self.use_b(a), self.use_b(b));
+                        let cc = match cmp {
+                            CmpOp::Eq => IntCC::Equal,
+                            CmpOp::Ne => IntCC::NotEqual,
+                            CmpOp::Lt => IntCC::UnsignedLessThan,
+                            CmpOp::Le => IntCC::UnsignedLessThanOrEqual,
+                            CmpOp::Gt => IntCC::UnsignedGreaterThan,
+                            CmpOp::Ge => IntCC::UnsignedGreaterThanOrEqual,
+                        };
+                        let r = self.b.ins().icmp(cc, x, y);
+                        self.def_b(d, r);
+                    }
+                    Operand::Unit => {
+                        let v = matches!(cmp, CmpOp::Eq | CmpOp::Le | CmpOp::Ge);
+                        let r = self.iconst(I8, i64::from(v));
+                        self.def_b(d, r);
+                    }
+                    Operand::Str => {
+                        let op_code = match cmp {
+                            CmpOp::Eq => 0,
+                            CmpOp::Ne => 1,
+                            CmpOp::Lt => 2,
+                            CmpOp::Le => 3,
+                            CmpOp::Gt => 4,
+                            CmpOp::Ge => 5,
+                        };
+                        let ctx = self.ctx;
+                        let ar = self.iconst(I32, i64::from(a));
+                        let br = self.iconst(I32, i64::from(b));
+                        let cc = self.iconst(I32, op_code);
+                        let res = self.helper(
+                            self.sigs.get_global,
+                            helpers::rt_str_cmp as *const () as usize,
+                            &[ctx, ar, br, cc],
+                        );
+                        let bad = self.b.ins().icmp_imm_s(IntCC::Equal, res, 0);
+                        self.guard(bad, pc, pre, true);
+                        let bval = self.b.ins().icmp_imm_s(IntCC::Equal, res, 2);
+                        self.def_b(d, bval);
+                    }
+                    _ => unreachable!("unsupported Binary operand"),
+                }
+                let next = self.block(pc + 2);
+                self.b.ins().jump(next, &[]);
+                return false;
+            }
             Op::Call { d, base, site } => {
                 let Some(Site::Call(f)) = self.an.chunk.sites.get(usize::from(site)) else {
                     unreachable!("the analysis checked the site")
                 };
-                self.call(pc, pre, d, base, f.0);
+                let post = &step.edges[0].1;
+                self.call(pc, pre, post, d, base, f.0);
             }
             Op::Return { s } | Op::ReturnCopy { s } => {
                 let copy = matches!(op, Op::ReturnCopy { .. });
@@ -1502,7 +1633,35 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.switch_to_block(cont);
     }
 
-    fn call(&mut self, pc: usize, pre: &State, d: Reg, base: Reg, f: u32) {
+    /// Stores dirty scalar registers from `regs` into `NativeCtx::scratch` and returns a pointer
+    /// to a boxed [`FlushDesc`] (or `0` when no register needed flushing).
+    fn prepare_flush(&mut self, pre: &State, regs: impl IntoIterator<Item = Reg>) -> Value {
+        let mut flush = Vec::new();
+        for r in regs {
+            let s = pre.get(r);
+            if let Some(k) = s.kind()
+                && s.dirty()
+                && !flush.iter().any(|&(x, _)| x == r)
+            {
+                flush.push((r, k));
+            }
+        }
+        if flush.is_empty() {
+            return self.iconst(I64, 0);
+        }
+        for (i, &(r, k)) in flush.iter().enumerate() {
+            let v = self.payload(r, k);
+            self.store_scratch(i, v);
+        }
+        let desc = Box::new(FlushDesc {
+            flush: flush.into_boxed_slice(),
+        });
+        let ptr = std::ptr::from_ref::<FlushDesc>(&*desc) as usize as i64;
+        self.flushes.push(desc);
+        self.iconst(I64, ptr)
+    }
+
+    fn call(&mut self, pc: usize, pre: &State, post: &State, d: Reg, base: Reg, f: u32) {
         // What the callee reads: the dirty registers from `base` up.
         let mut flush = Vec::new();
         for r in usize::from(base)..self.an.nregs {
@@ -1517,11 +1676,13 @@ impl<'a, 'b> Lower<'a, 'b> {
             let v = self.payload(r, k);
             self.store_scratch(i, v);
         }
+        let ret_kind = self.an.call_ret_kind(pc, d, f);
         let desc = Box::new(CallDesc {
             pc: pc as u32,
             f,
             d,
             base,
+            ret_kind: ret_kind.map_or(0, |k| k as u8),
             flush: flush.into_boxed_slice(),
         });
         let desc_ptr = std::ptr::from_ref::<CallDesc>(&*desc) as usize as i64;
@@ -1537,10 +1698,15 @@ impl<'a, 'b> Lower<'a, 'b> {
         // The callee charged the budget (and so did what it called).
         self.load_budget();
         let cont = self.b.create_block();
+        let ok_code = if ret_kind.is_some() {
+            CALL_RETURNED_SCALAR
+        } else {
+            CALL_RETURNED
+        };
         let is_ret = self
             .b
             .ins()
-            .icmp_imm_s(IntCC::Equal, st, i64::from(CALL_RETURNED));
+            .icmp_imm_s(IntCC::Equal, st, i64::from(ok_code));
         let other = self.b.create_block();
         self.b.set_cold_block(other);
         self.b.ins().brif(is_ret, cont, &[], other, &[]);
@@ -1556,6 +1722,20 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.set_cold_block(more);
         self.b.ins().brif(is_rerun, rerun, &[], more, &[]);
         self.b.switch_to_block(more);
+        if ret_kind.is_some() {
+            // The callee returned cleanly, but the return value's tag did not match `ret_kind`:
+            // deopt at `pc + 1`, leaving `fiber.regs[caller_base + d]` untouched.
+            let is_mismatch = self
+                .b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, st, i64::from(CALL_RETURNED));
+            let mismatch_flush = self.flush_of(post, pc + 1);
+            let mismatch = self.exit_block((pc + 1) as u32, true, mismatch_flush, EXIT);
+            let uncaught = self.b.create_block();
+            self.b.set_cold_block(uncaught);
+            self.b.ins().brif(is_mismatch, mismatch, &[], uncaught, &[]);
+            self.b.switch_to_block(uncaught);
+        }
         // The callee left its frame for the interpreter, or threw: this frame goes on after the
         // call, and does not write back what is at or above the callee's window.
         // Every dirty register below the window, from the state before the call: the landing pad of
@@ -1574,6 +1754,12 @@ impl<'a, 'b> Lower<'a, 'b> {
             .icmp_imm_s(IntCC::Equal, st, i64::from(CALL_EXITED));
         self.b.ins().brif(is_exit, exited, &[], threw, &[]);
         self.b.switch_to_block(cont);
+        if let Some(k) = ret_kind
+            && k != Kind::Unit
+        {
+            let bits = self.load_scratch(0);
+            self.def_payload(d, k, bits);
+        }
     }
 }
 

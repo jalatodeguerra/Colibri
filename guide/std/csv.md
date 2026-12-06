@@ -33,10 +33,10 @@ Why a csv call failed.
 ### `parse`
 
 ```text
-fn parse(text: str) -> Result[List[List[str]]]
+fn parse(text: str, separator: str = ",") -> Result[List[List[str]]]
 ```
 
-Reads CSV text (RFC 4180) as a list of records, each a list of fields. Line ends can be CRLF, LF or a lone CR, quoted fields may hold separators, doubled quotes and line breaks, and blank lines are skipped.
+Reads CSV text (RFC 4180) as a list of records, each a list of fields, using `separator` (`,` by default; one character such as `";"` or `"\t"`). Line ends can be CRLF, LF or a lone CR, quoted fields may hold separators, doubled quotes and line breaks, and blank lines are skipped.
 
 ### `parse_with`
 
@@ -49,10 +49,10 @@ Like `parse`, with the separator, one character such as `";"` or `"\t"`.
 ### `parse_rows`
 
 ```text
-fn parse_rows(text: str) -> Result[List[Map[str, str]]]
+fn parse_rows(text: str, separator: str = ",") -> Result[List[Map[str, str]]]
 ```
 
-Reads CSV text whose first record is the header, as one map for each other record from column name to field.
+Reads CSV text whose first record is the header, using `separator` (`,` by default), as one map for each other record from column name to field.
 
 ### `parse_rows_with`
 

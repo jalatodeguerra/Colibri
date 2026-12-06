@@ -999,6 +999,8 @@ pub enum Builtin {
     MapClear,
     /// `m.extend(other)`: adds every entry of `other` into `m` in place.
     MapExtend,
+    /// `m.update(key, default, f)`: replaces `m[key]` with `f(m.get_or(key, default))`.
+    MapUpdate,
     SetLen,
     SetIsEmpty,
     SetAdd,
@@ -1197,6 +1199,7 @@ pub enum Builtin {
     IterSkip,
     IterChain,
     IterFlatMap,
+    IterFlatMapList,
     IterTakeWhile,
     IterSkipWhile,
     IterForEach,

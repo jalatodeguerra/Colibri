@@ -87,10 +87,10 @@ The entries of an archive, in the order they are stored.
 ### `read`
 
 ```text
-fn read(data: Bytes, name: str) -> Result[Bytes]
+fn read(data: Bytes, name: str, max_bytes: int = 268435456) -> Result[Bytes]
 ```
 
-The content of the entry with that name (the last, when several have it), checked against its CRC-32. An entry that expands to more than 256 MiB is `Error.TooLarge`.
+The content of the entry with that name (the last, when several have it), checked against its CRC-32. An entry that expands to more than `max_bytes` (256 MiB by default) is `Error.TooLarge`.
 
 ### `read_up_to`
 
@@ -121,10 +121,10 @@ Needs the `fs` capability.
 ### `read_file`
 
 ```text
-fn read_file(path: str, name: str) -> Result[Bytes]
+fn read_file(path: str, name: str, max_bytes: int = 268435456) -> Result[Bytes]
 ```
 
-Like `read`, for the archive in a file.
+Like `read`, for the archive in a file, with a limit of `max_bytes` (256 MiB by default).
 
 Needs the `fs` capability.
 
@@ -141,10 +141,10 @@ Needs the `fs` capability.
 ### `extract_file`
 
 ```text
-fn extract_file(path: str, folder: str) -> Result[()]
+fn extract_file(path: str, folder: str, max_bytes: int = 268435456) -> Result[()]
 ```
 
-Writes every entry of the archive in the file below `folder`, which is made when it is missing. All the names are checked before anything is written; one that is empty, absolute, has a `..` part or a backslash, or is a name Windows cannot keep is `Error.Unsafe`. Nothing is written through a symbolic link. All the entries together may expand to at most 256 MiB.
+Writes every entry of the archive in the file below `folder`, which is made when it is missing. All the names are checked before anything is written; one that is empty, absolute, has a `..` part or a backslash, or is a name Windows cannot keep is `Error.Unsafe`. Nothing is written through a symbolic link. All the entries together may expand to at most `max_bytes` (256 MiB by default).
 
 Needs the `fs` capability.
 

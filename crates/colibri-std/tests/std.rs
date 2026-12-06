@@ -2015,3 +2015,329 @@ fn the_clock_is_its_own_capability_and_os_implies_it() {
     let (mut v4, _) = vm(&[colibri::Cap::Fs]);
     assert!(compile_error(&mut v4, source).contains("`time.unix` needs the `clock` capability"));
 }
+
+#[test]
+fn datetime_value_methods_work_and_match_module_functions() {
+    let config = StdConfig {
+        clock: Box::new(ManualClock::new(0.0)),
+        local_offset: Some(-3600),
+        ..StdConfig::default()
+    };
+    let (mut vm, out) = vm_with(config, &[]);
+    let iface = vm.std_module("datetime").interface_text();
+    assert!(iface.contains("impl DateTime {"), "{iface}");
+    for sig in [
+        "fn to_iso(self) -> str",
+        "fn format(self, pattern: str) -> str",
+        "fn to_unix(self) -> float",
+        "fn to_utc(self) -> DateTime",
+        "fn to_local(self) -> DateTime",
+        "fn with_offset(self, seconds: int) -> DateTime",
+        "fn add_seconds(self, seconds: float) -> DateTime",
+        "fn add_days(self, days: int) -> DateTime",
+        "fn diff(self, other: DateTime) -> float",
+        "fn weekday(self) -> int",
+        "fn day_of_year(self) -> int",
+    ] {
+        assert!(iface.contains(sig), "missing `{sig}` in:\n{iface}");
+    }
+    let docs = colibri_std::docs("datetime");
+    for key in [
+        "DateTime.to_iso",
+        "DateTime.format",
+        "DateTime.to_unix",
+        "DateTime.to_utc",
+        "DateTime.to_local",
+        "DateTime.with_offset",
+        "DateTime.add_seconds",
+        "DateTime.add_days",
+        "DateTime.diff",
+        "DateTime.weekday",
+        "DateTime.day_of_year",
+    ] {
+        assert!(docs.iter().any(|(k, _)| *k == key), "missing doc `{key}`");
+    }
+
+    run(
+        &mut vm,
+        r#"import datetime
+
+fn main() -> Result[()] {
+    let dt = datetime.new(2024, 2, 28, 23, 30, 0)?
+    print(dt.to_iso())
+    print(dt.format("%Y-%m-%d %H:%M:%S"))
+    print(dt.format(pattern: "%F"))
+    print(dt.to_unix())
+    print(dt.weekday())
+    print(dt.day_of_year())
+
+    let shifted = dt.with_offset(3600)
+    print(shifted.to_iso())
+    print(shifted.to_utc() == dt)
+    print(dt.to_local().to_iso())
+    print(dt.with_offset(seconds: -18000).to_iso())
+
+    let next_day = dt.add_days(2)
+    print(next_day.to_iso())
+    print(next_day.add_days(days: -1).to_iso())
+
+    let later = dt.add_seconds(1800.5)
+    print(later.to_iso())
+    print(later.diff(dt))
+    print(dt.diff(other: later))
+    print(dt.add_days(1).add_seconds(seconds: 1800.0).to_utc().to_iso())
+    return ok(())
+}
+"#,
+    )
+    .unwrap_or_else(|e| panic!("{}", e.render(false)));
+    assert_eq!(
+        out.contents(),
+        "2024-02-28T23:30:00Z\n\
+         2024-02-28 23:30:00\n\
+         2024-02-28\n\
+         1709163000.0\n\
+         3\n\
+         59\n\
+         2024-02-29T00:30:00+01:00\n\
+         true\n\
+         2024-02-28T22:30:00-01:00\n\
+         2024-02-28T18:30:00-05:00\n\
+         2024-03-01T23:30:00Z\n\
+         2024-02-29T23:30:00Z\n\
+         2024-02-29T00:00:00.5Z\n\
+         1800.5\n\
+         -1800.5\n\
+         2024-03-01T00:00:00Z\n"
+    );
+}
+
+#[test]
+fn url_value_methods_work_and_transform_immutably() {
+    let (mut vm, out) = vm(&[]);
+    let iface = vm.std_module("url").interface_text();
+    assert!(iface.contains("impl Url {"), "{iface}");
+    for sig in [
+        "fn format(self) -> Result[str]",
+        "fn query_params(self) -> Result[List[(str, str)]]",
+        "fn query_map(self) -> Result[Map[str, str]]",
+        "fn query_param(self, name: str) -> Option[str]",
+        "fn with_path(self, path: str) -> Url",
+        "fn with_query(self, query: Option[str]) -> Url",
+        "fn with_fragment(self, fragment: Option[str]) -> Url",
+    ] {
+        assert!(iface.contains(sig), "missing `{sig}` in:\n{iface}");
+    }
+    let docs = colibri_std::docs("url");
+    for key in [
+        "Url.format",
+        "Url.query_params",
+        "Url.query_map",
+        "Url.query_param",
+        "Url.with_path",
+        "Url.with_query",
+        "Url.with_fragment",
+    ] {
+        assert!(docs.iter().any(|(k, _)| *k == key), "missing doc `{key}`");
+    }
+
+    run(
+        &mut vm,
+        r#"import url
+
+fn main() -> Result[()] {
+    let u = url.parse("https://example.com/v1/items?page=2&tag=a+b&tag=c#top")?
+    print(u.format()?)
+    print(u.query_params()?)
+    print(u.query_map()?)
+    print(u.query_param("page"))
+    print(u.query_param(name: "tag"))
+    print(u.query_param("missing"))
+
+    let bare = url.parse("https://example.com")?
+    print(bare.query_params()?)
+    print(bare.query_map()?)
+    print(bare.query_param("x"))
+
+    let u2 = u.with_path("/v2/users")
+    print(u2.format()?)
+    let u3 = u2.with_query(some("q=rust"))
+    print(u3.format()?)
+    let u4 = u3.with_fragment(fragment: none)
+    print(u4.format()?)
+    let u5 = u4.with_path(path: "/clean").with_query(query: none).with_fragment(some("end"))
+    print(u5.format()?)
+    // Original value is unchanged.
+    print(u.format()?)
+    return ok(())
+}
+"#,
+    )
+    .unwrap_or_else(|e| panic!("{}", e.render(false)));
+    assert_eq!(
+        out.contents(),
+        "https://example.com/v1/items?page=2&tag=a+b&tag=c#top\n\
+         [(\"page\", \"2\"), (\"tag\", \"a b\"), (\"tag\", \"c\")]\n\
+         {\"page\": \"2\", \"tag\": \"a b\"}\n\
+         some(\"2\")\n\
+         some(\"a b\")\n\
+         none\n\
+         []\n\
+         {:}\n\
+         none\n\
+         https://example.com/v2/users?page=2&tag=a+b&tag=c#top\n\
+         https://example.com/v2/users?q=rust#top\n\
+         https://example.com/v2/users?q=rust\n\
+         https://example.com/clean#end\n\
+         https://example.com/v1/items?page=2&tag=a+b&tag=c#top\n"
+    );
+}
+
+#[test]
+fn csv_gzip_zip_default_parameters_work_omitted_positional_and_named() {
+    let scratch = Scratch::new("defaults");
+    let dir = colibri_text(&scratch.0.to_string_lossy().replace('\\', "/"));
+    let (mut vm, out) = vm(&[colibri::Cap::Fs]);
+
+    let csv_iface = vm.std_module("csv").interface_text();
+    assert!(
+        csv_iface.contains("fn parse(text: str, separator: str = \",\") -> Result[List[List[str]]]"),
+        "{csv_iface}"
+    );
+    assert!(
+        csv_iface.contains(
+            "fn parse_rows(text: str, separator: str = \",\") -> Result[List[Map[str, str]]]"
+        ),
+        "{csv_iface}"
+    );
+
+    let gzip_iface = vm.std_module("gzip").interface_text();
+    assert!(
+        gzip_iface.contains("fn compress(data: Bytes, level: int = 6) -> Bytes"),
+        "{gzip_iface}"
+    );
+    assert!(
+        gzip_iface.contains("fn decompress(data: Bytes, max_bytes: int = 268435456) -> Result[Bytes]"),
+        "{gzip_iface}"
+    );
+    assert!(
+        gzip_iface.contains(
+            "@requires(fs) fn decompress_file(from: str, to: str, max_bytes: int = 268435456) -> Result[()]"
+        ),
+        "{gzip_iface}"
+    );
+
+    let zip_iface = vm.std_module("zip").interface_text();
+    assert!(
+        zip_iface.contains("fn read(data: Bytes, name: str, max_bytes: int = 268435456) -> Result[Bytes]"),
+        "{zip_iface}"
+    );
+    assert!(
+        zip_iface.contains(
+            "@requires(fs) fn read_file(path: str, name: str, max_bytes: int = 268435456) -> Result[Bytes]"
+        ),
+        "{zip_iface}"
+    );
+    assert!(
+        zip_iface.contains(
+            "@requires(fs) fn extract_file(path: str, folder: str, max_bytes: int = 268435456) -> Result[()]"
+        ),
+        "{zip_iface}"
+    );
+
+    run(
+        &mut vm,
+        &format!(
+            r#"import csv
+import fs
+import gzip
+import zip
+
+fn main() -> Result[()] {{
+    // csv.parse & csv.parse_rows: omitted, positional, named
+    print(csv.parse("a,b\n1,2")?)
+    print(csv.parse("a;b\n1;2", ";")?)
+    print(csv.parse("a\tb\n1\t2", separator: "\t")?)
+    print(csv.parse("a,b", ";;").err().expect("bad sep").as[csv.Error]() == some(csv.Error.Separator))
+    print(csv.parse_rows("k,v\nx,1")?)
+    print(csv.parse_rows("k;v\nx;1", ";")?)
+    print(csv.parse_rows("k|v\nx|1", separator: "|")?)
+
+    // gzip.compress, gzip.decompress, gzip.decompress_file
+    let raw = "hello default parameters, hello default parameters!".to_bytes()
+    let c_def = gzip.compress(raw)
+    let c_pos = gzip.compress(raw, 0)
+    let c_nam = gzip.compress(raw, level: 9)
+    print(c_def == gzip.compress_level(raw, 6)?)
+    print(c_pos.len() > c_nam.len())
+    print(gzip.decompress(c_def)? == raw)
+    print(gzip.decompress(c_pos, 1000)? == raw)
+    print(gzip.decompress(c_nam, max_bytes: 1000)? == raw)
+    print(gzip.decompress(c_def, max_bytes: 5).err().expect("too large").as[gzip.Error]() == some(gzip.Error.TooLarge))
+
+    let gz_path = "{dir}/sample.gz"
+    let out1 = "{dir}/out1.txt"
+    let out2 = "{dir}/out2.txt"
+    let out3 = "{dir}/out3.txt"
+    fs.write_bytes(gz_path, c_def)?
+    gzip.decompress_file(gz_path, out1)?
+    gzip.decompress_file(gz_path, out2, 1000)?
+    print(fs.read_bytes(out1)? == raw && fs.read_bytes(out2)? == raw)
+    print(gzip.decompress_file(gz_path, out3, max_bytes: 5).err().expect("too large").as[gzip.Error]() == some(gzip.Error.TooLarge))
+
+    // zip.read, zip.read_file, zip.extract_file
+    let archive = zip.pack([zip.Member {{ name: "hi.txt", data: "hello zip".to_bytes() }}])?
+    print(zip.read(archive, "hi.txt")?.to_str()?)
+    print(zip.read(archive, "hi.txt", 100)?.to_str()?)
+    print(zip.read(archive, "hi.txt", max_bytes: 100)?.to_str()?)
+    print(zip.read(archive, "hi.txt", max_bytes: 3).err().expect("too large").as[zip.Error]() == some(zip.Error.TooLarge))
+
+    let zip_path = "{dir}/sample.zip"
+    fs.write_bytes(zip_path, archive)?
+    print(zip.read_file(zip_path, "hi.txt")?.to_str()?)
+    print(zip.read_file(zip_path, "hi.txt", 100)?.to_str()?)
+    print(zip.read_file(zip_path, "hi.txt", max_bytes: 3).err().expect("too large").as[zip.Error]() == some(zip.Error.TooLarge))
+
+    let ext1 = "{dir}/ext1"
+    let ext2 = "{dir}/ext2"
+    let ext3 = "{dir}/ext3"
+    zip.extract_file(zip_path, ext1)?
+    zip.extract_file(zip_path, ext2, 100)?
+    print(fs.read("{dir}/ext1/hi.txt")? == "hello zip" && fs.read("{dir}/ext2/hi.txt")? == "hello zip")
+    print(zip.extract_file(zip_path, ext3, max_bytes: 3).err().expect("too large").as[zip.Error]() == some(zip.Error.TooLarge))
+
+    return ok(())
+}}
+"#
+        ),
+    )
+    .unwrap_or_else(|e| panic!("{}", e.render(false)));
+    assert_eq!(
+        out.contents(),
+        "[[\"a\", \"b\"], [\"1\", \"2\"]]\n\
+         [[\"a\", \"b\"], [\"1\", \"2\"]]\n\
+         [[\"a\", \"b\"], [\"1\", \"2\"]]\n\
+         true\n\
+         [{\"k\": \"x\", \"v\": \"1\"}]\n\
+         [{\"k\": \"x\", \"v\": \"1\"}]\n\
+         [{\"k\": \"x\", \"v\": \"1\"}]\n\
+         true\n\
+         true\n\
+         true\n\
+         true\n\
+         true\n\
+         true\n\
+         true\n\
+         true\n\
+         hello zip\n\
+         hello zip\n\
+         hello zip\n\
+         true\n\
+         hello zip\n\
+         hello zip\n\
+         true\n\
+         true\n\
+         true\n"
+    );
+}
+

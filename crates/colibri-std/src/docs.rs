@@ -1377,6 +1377,44 @@ const DATETIME: Table = &[
         "DateTime.offset",
         "The seconds east of UTC the other fields are written in: `3600` for UTC+1, `0` for UTC.",
     ),
+    (
+        "DateTime.to_iso",
+        "The time as ISO 8601, `2026-01-02T03:04:05Z` or with an offset such as `+02:00`, and with a fraction of a second when there is one.",
+    ),
+    (
+        "DateTime.format",
+        "Writes the time as the pattern says, with the specifiers of `datetime.format`. An unknown specifier is a panic.",
+    ),
+    (
+        "DateTime.to_unix",
+        "Seconds since 1 January 1970 UTC, with the fraction.",
+    ),
+    ("DateTime.to_utc", "The same moment written in UTC."),
+    (
+        "DateTime.to_local",
+        "The same moment written with the offset of the local time zone.",
+    ),
+    (
+        "DateTime.with_offset",
+        "The same moment written with an offset of `seconds` east of UTC. The offset must be less than a day either way (at most 86399 seconds); a larger one is a panic.",
+    ),
+    (
+        "DateTime.add_seconds",
+        "The time `seconds` later (earlier for a negative number), with the same offset.",
+    ),
+    (
+        "DateTime.add_days",
+        "The time `days` days (of 86,400 seconds) later (earlier for a negative number), with the same offset.",
+    ),
+    (
+        "DateTime.diff",
+        "The seconds from `other` to `self`: positive when `self` is later.",
+    ),
+    (
+        "DateTime.weekday",
+        "The day of the week: 1 is Monday and 7 is Sunday.",
+    ),
+    ("DateTime.day_of_year", "The day of the year, from 1."),
     ("now", "The current time in UTC."),
     (
         "now_local",
@@ -1515,7 +1553,7 @@ const CSV: Table = &[
     ),
     (
         "parse",
-        "Reads CSV text (RFC 4180) as a list of records, each a list of fields. Line ends can be CRLF, LF or a lone CR, quoted fields may hold separators, doubled quotes and line breaks, and blank lines are skipped.",
+        "Reads CSV text (RFC 4180) as a list of records, each a list of fields, using `separator` (`,` by default; one character such as `\";\"` or `\"\\t\"`). Line ends can be CRLF, LF or a lone CR, quoted fields may hold separators, doubled quotes and line breaks, and blank lines are skipped.",
     ),
     (
         "parse_with",
@@ -1523,7 +1561,7 @@ const CSV: Table = &[
     ),
     (
         "parse_rows",
-        "Reads CSV text whose first record is the header, as one map for each other record from column name to field.",
+        "Reads CSV text whose first record is the header, using `separator` (`,` by default), as one map for each other record from column name to field.",
     ),
     ("parse_rows_with", "Like `parse_rows`, with the separator."),
     (
@@ -1669,6 +1707,34 @@ const URL: Table = &[
     ("Url.query", "The query without its `?`, or `none`."),
     ("Url.fragment", "The fragment without its `#`, or `none`."),
     (
+        "Url.format",
+        "Writes this `Url` back as text. It does not encode: a part that would not read back is `Error.Syntax`, so `url.encode` the parts first.",
+    ),
+    (
+        "Url.query_params",
+        "Parses the query into decoded `(key, value)` pairs in order, or an empty list when there is no query.",
+    ),
+    (
+        "Url.query_map",
+        "Parses the query into a `Map` (keeping the first value for repeated keys), or an empty `Map` when there is no query.",
+    ),
+    (
+        "Url.query_param",
+        "The decoded value of the first query parameter named `name`, or `none` when absent.",
+    ),
+    (
+        "Url.with_path",
+        "A copy of this `Url` with `path` replaced.",
+    ),
+    (
+        "Url.with_query",
+        "A copy of this `Url` with `query` replaced (pass `none` to clear it).",
+    ),
+    (
+        "Url.with_fragment",
+        "A copy of this `Url` with `fragment` replaced (pass `none` to clear it).",
+    ),
+    (
         "parse",
         "Reads an absolute URL, one with a scheme, following RFC 3986 strictly. A space, a non-ASCII character or a `%` without two hex digits is `Error.Syntax`.",
     ),
@@ -1738,15 +1804,15 @@ const GZIP: Table = &[
     ("Error.Other", "Any other failure to read or write a file."),
     (
         "compress",
-        "The gzip data of `data`, at level 6. The header holds no time and no name, so the same bytes always give the same output.",
+        "The gzip data of `data`, at `level` (from 0, stored, to 9; 6 by default; an out-of-range level is a panic). The header holds no time and no name, so the same bytes always give the same output.",
     ),
     (
         "compress_level",
-        "Like `compress` at a level from 0 (stored, not compressed) to 9.",
+        "Like `compress` at a level from 0 (stored, not compressed) to 9, returning `Error.Argument` if out of range.",
     ),
     (
         "decompress",
-        "The bytes inside gzip data, or inside several gzip members one after the other. The result may be at most 256 MiB, or the data is `Error.TooLarge`.",
+        "The bytes inside gzip data, or inside several gzip members one after the other. The result may be at most `max_bytes` (256 MiB by default), or the data is `Error.TooLarge`.",
     ),
     (
         "decompress_up_to",
@@ -1758,7 +1824,7 @@ const GZIP: Table = &[
     ),
     (
         "decompress_file",
-        "Decompresses the file `from` into the file `to`, with the limit of `decompress`.",
+        "Decompresses the file `from` into the file `to`, with a limit of `max_bytes` (256 MiB by default).",
     ),
     (
         "decompress_file_up_to",
@@ -1818,7 +1884,7 @@ const ZIP: Table = &[
     ),
     (
         "read",
-        "The content of the entry with that name (the last, when several have it), checked against its CRC-32. An entry that expands to more than 256 MiB is `Error.TooLarge`.",
+        "The content of the entry with that name (the last, when several have it), checked against its CRC-32. An entry that expands to more than `max_bytes` (256 MiB by default) is `Error.TooLarge`.",
     ),
     (
         "read_up_to",
@@ -1829,14 +1895,17 @@ const ZIP: Table = &[
         "An archive of the members. The names are checked as `extract_file` checks them, and the times are fixed, so the same members give the same archive.",
     ),
     ("list_file", "Like `list`, for the archive in a file."),
-    ("read_file", "Like `read`, for the archive in a file."),
+    (
+        "read_file",
+        "Like `read`, for the archive in a file, with a limit of `max_bytes` (256 MiB by default).",
+    ),
     (
         "read_file_up_to",
         "Like `read_up_to`, for the archive in a file.",
     ),
     (
         "extract_file",
-        "Writes every entry of the archive in the file below `folder`, which is made when it is missing. All the names are checked before anything is written; one that is empty, absolute, has a `..` part or a backslash, or is a name Windows cannot keep is `Error.Unsafe`. Nothing is written through a symbolic link. All the entries together may expand to at most 256 MiB.",
+        "Writes every entry of the archive in the file below `folder`, which is made when it is missing. All the names are checked before anything is written; one that is empty, absolute, has a `..` part or a backslash, or is a name Windows cannot keep is `Error.Unsafe`. Nothing is written through a symbolic link. All the entries together may expand to at most `max_bytes` (256 MiB by default).",
     ),
     (
         "extract_file_up_to",

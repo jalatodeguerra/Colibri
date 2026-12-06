@@ -303,9 +303,14 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     let mut m = vm.std_module("csv");
     let syntax = |m: String| Kind::Syntax.error(m);
     plain(
-        m.register_fn_named("parse", ["text"], move |cx: &mut Ctx, text: String| {
-            parse(&text, ',', &mut |n| cx.reserve_memory(n)).map_err(syntax)
-        }),
+        m.register_fn_named(
+            "parse",
+            ["text", "separator"],
+            move |cx: &mut Ctx, text: String, sep: String| {
+                parse(&text, separator(&sep)?, &mut |n| cx.reserve_memory(n)).map_err(syntax)
+            },
+        )?
+        .default("separator", ","),
     )?;
     plain(m.register_fn_named(
         "parse_with",
@@ -315,9 +320,14 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         },
     ))?;
     plain(
-        m.register_fn_named("parse_rows", ["text"], |cx: &mut Ctx, text: String| {
-            parse_rows(&text, ',', &mut |n| cx.reserve_memory(n))
-        }),
+        m.register_fn_named(
+            "parse_rows",
+            ["text", "separator"],
+            |cx: &mut Ctx, text: String, sep: String| {
+                parse_rows(&text, separator(&sep)?, &mut |n| cx.reserve_memory(n))
+            },
+        )?
+        .default("separator", ","),
     )?;
     plain(m.register_fn_named(
         "parse_rows_with",

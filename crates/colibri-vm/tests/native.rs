@@ -1570,3 +1570,180 @@ fn main() {
     assert_eq!(o.panic, None);
     ran_natively(auto_stats, "for_list Auto");
 }
+
+#[test]
+fn fast_scalar_call_returns_run_natively_with_zero_exits() {
+    let src_small = "fn fib(n: int) -> int {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+fn add_mul(a: int, b: int) -> int => (a + b) * 3
+fn step_f(x: float, y: float) -> float => x * 1.25 + y
+fn flip_b(a: bool, b: bool) -> bool => a != b
+fn touch_unit(x: int) {
+    let _y = x + 1
+}
+fn id_gen[T](x: T) -> T => x
+fn bench_calls(n: int) -> int {
+    let mut total = fib(12)
+    let mut f = 1.0
+    let mut flag = false
+    for i in 0..n {
+        let a = add_mul(i, i + 1)
+        let b = id_gen(i % 7) + id_gen(i % 5)
+        f = step_f(f, 0.5)
+        if f > 100.0 { f = 1.5 }
+        flag = flip_b(flag, i % 2 == 0)
+        touch_unit(i)
+        if flag {
+            total += a + b
+        } else {
+            total += a - b
+        }
+    }
+    if f > 0.0 { total += 1 }
+    return total
+}
+fn main() {
+    print(bench_calls(40))
+}
+";
+    let (o, stats) = compare(src_small, None, 10_000);
+    assert_eq!(o.panic, None);
+    ran_natively(stats, "fast scalar call returns Always");
+    if !stressed() {
+        assert_eq!(stats.deopts, 0, "{stats:?}");
+        assert!(
+            stats.exits <= 1,
+            "expected at most one cold-callee handoff exit: {stats:?}"
+        );
+    }
+
+    // Budget sweep across recursive fib + multi-call loop.
+    for budget in (0..=o.steps + 2).step_by(19).chain([o.steps - 1, o.steps]) {
+        compare(src_small, Some(budget), 10_000);
+    }
+
+    // NativeMode::Auto compiles and runs both the hot loop and recursive fib.
+    let src_auto = src_small.replace("bench_calls(40)", "bench_calls(1200)");
+    let (o, auto_stats) = compare_auto(&src_auto, None, 10_000);
+    assert_eq!(o.panic, None);
+    ran_natively(auto_stats, "fast scalar call returns Auto");
+
+    // Exit stress compatibility.
+    let (off, _) = run(src_small, NativeMode::Off, None, 10_000);
+    for every in [1, 2, 3, 7] {
+        let stress_opts = Options {
+            native_stress: every,
+            ..opts(None, 10_000)
+        };
+        let o = run_source_native(src_small, &stress_opts, Some(NativeMode::Always));
+        same(&off, &o, &format!("fast_calls stress every {every}"));
+    }
+}
+
+#[test]
+fn str_concat_new_struct_new_list_and_eq_run_natively() {
+    let src_small = "struct Pair { a: int, b: int, label: str }
+fn make_and_check(n: int, prefix: str, target: str) -> int {
+    let mut acc = 0
+    let mut eq_flag = true
+    let pad = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"
+    for i in 0..n {
+        let joined = prefix + \"-\" + target
+        let interp = \"v={i}:{joined}\"
+        let p = Pair { a: i, b: i * 2 + 1, label: interp }
+        let xs = [p.a, p.b, p.label.len()]
+        let ss = [joined, prefix]
+        acc += xs[0] + xs[1] + xs[2] + ss.len()
+        if joined == target {
+            acc += 10
+        }
+        if p.label != \"never\" {
+            acc += 1
+        }
+        if prefix < target {
+            acc += 2
+        }
+        let b1 = i % 2 == 0
+        let b2 = i % 3 == 0
+        if b1 == eq_flag && b2 != eq_flag {
+            acc += 3
+        }
+        eq_flag = !eq_flag
+        if i % 10 == 0 {
+            let big = pad + interp
+            acc += big.len()
+        }
+    }
+    return acc
+}
+fn main() {
+    print(make_and_check(30, \"col\", \"bri\"))
+}
+";
+    let compiled = compile_source(src_small).expect("compiles");
+    let dis = compiled
+        .into_iter()
+        .find(|(name, _)| name == "make_and_check")
+        .expect("make_and_check")
+        .1;
+    assert!(dis.contains("StrConcat "), "expected StrConcat in:\n{dis}");
+    assert!(dis.contains("NewStruct "), "expected NewStruct in:\n{dis}");
+    assert!(dis.contains("NewList "), "expected NewList in:\n{dis}");
+    assert!(dis.contains("Binary "), "expected Binary in:\n{dis}");
+
+    let (o, stats) = compare(src_small, None, 10_000);
+    assert_eq!(o.panic, None);
+    ran_natively(stats, "str_concat/struct/list/eq Always");
+    if !stressed() {
+        assert_eq!(stats.exits, 0, "{stats:?}\n{dis}");
+    }
+
+    // Budget sweep covering StrConcat bytes_steps cuts, NewStruct, NewList, and Binary.
+    for budget in (0..=o.steps + 2).step_by(17).chain([o.steps - 1, o.steps]) {
+        compare(src_small, Some(budget), 10_000);
+    }
+
+    // Tight full sweep on long StrConcat (>= 64 bytes) to hit exact bytes_steps boundary.
+    let long_concat = "fn build(n: int) -> int {
+    let chunk = \"abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ01\"
+    let mut total = 0
+    for i in 0..n {
+        let s = chunk + \"-{i}\"
+        total += s.len()
+    }
+    return total
+}
+fn main() {
+    print(build(12))
+}
+";
+    let (base_long, long_stats) = compare(long_concat, None, 10_000);
+    assert_eq!(base_long.panic, None);
+    ran_natively(long_stats, "long_concat");
+    if !stressed() {
+        assert_eq!(long_stats.exits, 0, "{long_stats:?}");
+    }
+    for budget in 0..=base_long.steps + 2 {
+        compare(long_concat, Some(budget), 10_000);
+    }
+
+    // NativeMode::Auto parity.
+    let src_auto = src_small.replace("make_and_check(30,", "make_and_check(1200,");
+    let (o, auto_stats) = compare_auto(&src_auto, None, 10_000);
+    assert_eq!(o.panic, None);
+    ran_natively(auto_stats, "str_concat/struct/list/eq Auto");
+
+    // Exit stress compatibility.
+    let (off, _) = run(src_small, NativeMode::Off, None, 10_000);
+    for every in [1, 2, 3, 7] {
+        let stress_opts = Options {
+            native_stress: every,
+            ..opts(None, 10_000)
+        };
+        let o = run_source_native(src_small, &stress_opts, Some(NativeMode::Always));
+        same(&off, &o, &format!("str_struct_list stress every {every}"));
+    }
+}
+

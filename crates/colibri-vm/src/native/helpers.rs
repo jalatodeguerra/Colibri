@@ -12,13 +12,13 @@ use std::rc::Rc;
 
 use colibri_core::release::Release;
 use colibri_core::stack_position;
-use colibri_core::value::Value;
+use colibri_core::value::{StructFields, Value};
 
 use super::{
-    CALL_EXITED, CALL_RERUN, CALL_RETURNED, CALL_THREW, CallDesc, EntryDesc, Kind, NativeCtx,
-    RETURNED, THROW, activate,
+    CALL_EXITED, CALL_RERUN, CALL_RETURNED, CALL_RETURNED_SCALAR, CALL_THREW, CallDesc, EntryDesc,
+    FlushDesc, Kind, NativeCtx, RETURNED, THROW, activate,
 };
-use crate::bytecode::Op;
+use crate::bytecode::{Op, Site};
 use crate::fiber::is_scalar_value;
 use crate::machine::Machine;
 
@@ -124,6 +124,166 @@ pub(crate) unsafe extern "C" fn rt_str_len(ctx: *mut NativeCtx, reg: u32) -> u32
         };
         c.put(0, text.len() as i64);
         1
+    })
+}
+
+/// Writes flushed scalar registers from `c.scratch` into `fiber.regs`.
+///
+/// SAFETY: `flush` is either null or points to a boxed `FlushDesc` kept alive by `NativeCode`.
+unsafe fn apply_flush(
+    c: &NativeCtx,
+    fiber: &mut crate::fiber::VmFiber,
+    base: usize,
+    flush: *const FlushDesc,
+) {
+    if flush.is_null() {
+        return;
+    }
+    // SAFETY: caller guarantees `flush` is a valid `FlushDesc` pointer for the running code.
+    let desc = unsafe { &*flush };
+    for (i, &(reg, kind)) in desc.flush.iter().enumerate() {
+        Machine::put_reg(fiber, base + usize::from(reg), kind.value(c.get(i)));
+    }
+}
+
+/// Concatenates `a_reg..a_reg + n` (`Value::Str` and `Value::Int`) into `d_reg`.
+/// Returns `1` on success, `2` if `c.budget` cannot pay `bytes_steps(len)`, or `0` untouched on
+/// active `memory_limit` or unsupported operand tag.
+pub(crate) unsafe extern "C" fn rt_str_concat(
+    ctx: *mut NativeCtx,
+    d_reg: u32,
+    a_reg: u32,
+    n: u32,
+    flush: *const FlushDesc,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, base) = unsafe { parts(c) };
+        if machine.core.memory_limit().is_some() {
+            return 0;
+        }
+        // SAFETY: `flush` is null or a `FlushDesc` kept alive by `NativeCode`.
+        unsafe { apply_flush(c, fiber, base, flush) };
+        let mut out = std::mem::take(&mut machine.scratch);
+        out.clear();
+        for i in 0..n as usize {
+            let at = base + a_reg as usize + i;
+            match &fiber.regs[at] {
+                Value::Str(s) => out.push_str(s),
+                Value::Int(x) => crate::unchecked::push_int(&mut out, *x),
+                _ => {
+                    machine.scratch = out;
+                    return 0;
+                }
+            }
+        }
+        let steps = i64::try_from(colibri_core::bytes_steps(out.len())).unwrap_or(i64::MAX);
+        if c.budget.saturating_sub(steps) < 0 {
+            machine.scratch = out;
+            return 2;
+        }
+        c.budget -= steps;
+        let text: Rc<str> = Rc::from(out.as_str());
+        machine.scratch = out;
+        Machine::put_reg(fiber, base + d_reg as usize, Value::Str(text));
+        1
+    })
+}
+
+/// Constructs a `Value::Struct` from `Site::Struct(ty, regs)` at `site` into `d_reg`.
+/// Returns `0` untouched when a `memory_limit` is active.
+pub(crate) unsafe extern "C" fn rt_new_struct(
+    ctx: *mut NativeCtx,
+    d_reg: u32,
+    site: u32,
+    flush: *const FlushDesc,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, base) = unsafe { parts(c) };
+        if machine.core.memory_limit().is_some() {
+            return 0;
+        }
+        // SAFETY: `flush` is null or a `FlushDesc` kept alive by `NativeCode`.
+        unsafe { apply_flush(c, fiber, base, flush) };
+        let (ty, fields) = {
+            let Some(top) = fiber.frames.last() else {
+                return 0;
+            };
+            let Some(Site::Struct(ty, regs)) = top.chunk.sites.get(site as usize) else {
+                return 0;
+            };
+            let mut fields = StructFields::with_capacity(regs.len());
+            for &r in regs.iter() {
+                fields.push(fiber.regs[base + usize::from(r)].dup());
+            }
+            (*ty, fields)
+        };
+        Machine::put_reg(fiber, base + d_reg as usize, Value::strukt(ty, fields));
+        1
+    })
+}
+
+/// Constructs a `Value::List` from `Site::Regs(regs)` at `site` into `d_reg`.
+/// Returns `0` untouched when a `memory_limit` is active.
+pub(crate) unsafe extern "C" fn rt_new_list(
+    ctx: *mut NativeCtx,
+    d_reg: u32,
+    site: u32,
+    flush: *const FlushDesc,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, base) = unsafe { parts(c) };
+        if machine.core.memory_limit().is_some() {
+            return 0;
+        }
+        // SAFETY: `flush` is null or a `FlushDesc` kept alive by `NativeCode`.
+        unsafe { apply_flush(c, fiber, base, flush) };
+        let items = {
+            let Some(top) = fiber.frames.last() else {
+                return 0;
+            };
+            let Some(Site::Regs(regs)) = top.chunk.sites.get(site as usize) else {
+                return 0;
+            };
+            regs.iter()
+                .map(|&r| fiber.regs[base + usize::from(r)].dup())
+                .collect::<Vec<_>>()
+        };
+        Machine::put_reg(fiber, base + d_reg as usize, Value::list(items));
+        1
+    })
+}
+
+/// Compares two `Value::Str` registers (`a_reg`, `b_reg`) according to `cmp_op`
+/// (0: Eq, 1: Ne, 2: Lt, 3: Le, 4: Gt, 5: Ge).
+/// Returns `0` on non-`Str` (untouched), `1` for `false`, `2` for `true`.
+pub(crate) unsafe extern "C" fn rt_str_cmp(
+    ctx: *mut NativeCtx,
+    a_reg: u32,
+    b_reg: u32,
+    cmp_op: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, base) = unsafe { parts(c) };
+        let (Value::Str(a), Value::Str(b)) = (
+            &fiber.regs[base + a_reg as usize],
+            &fiber.regs[base + b_reg as usize],
+        ) else {
+            return 0;
+        };
+        let res = match cmp_op {
+            0 => **a == **b,
+            1 => **a != **b,
+            2 => **a < **b,
+            3 => **a <= **b,
+            4 => **a > **b,
+            5 => **a >= **b,
+            _ => return 0,
+        };
+        if res { 2 } else { 1 }
     })
 }
 
@@ -1054,7 +1214,21 @@ pub(crate) unsafe extern "C" fn rt_call(ctx: *mut NativeCtx, desc: *const CallDe
         // `machine.core.budget.left = c.budget`, so reload `c.budget` cleanly.
         c.budget = unsafe { (*c.machine).core.budget.left };
         match status {
-            RETURNED => CALL_RETURNED,
+            RETURNED => {
+                if desc.ret_kind != 0 {
+                    // SAFETY: `c.fiber` points at the running `VmFiber`; the callee popped its
+                    // frame, so the caller's frame is on top again.
+                    let (_, fiber, caller_base) = unsafe { parts(c) };
+                    let v = &fiber.regs[caller_base + usize::from(desc.d)];
+                    if let Some(k) = Kind::from_u32(u32::from(desc.ret_kind))
+                        && Kind::of(v) == Some(k)
+                    {
+                        c.put(0, k.bits(v));
+                        return CALL_RETURNED_SCALAR;
+                    }
+                }
+                CALL_RETURNED
+            }
             THROW => CALL_THREW,
             _ => CALL_EXITED,
         }
@@ -1109,7 +1283,7 @@ mod tests {
     use colibri_core::ctl::PanicInfo;
     use colibri_syntax::{FileId, Span};
 
-    fn dummy_chunk() -> Rc<Chunk> {
+    fn dummy_chunk_with_sites(sites: Box<[Site]>) -> Rc<Chunk> {
         let span = Span::new(FileId(0), 0, 0);
         let body = Rc::new(Body {
             name: "test".to_string(),
@@ -1133,7 +1307,7 @@ mod tests {
             code: Box::new([]),
             spans: Box::new([]),
             consts: Box::new([]),
-            sites: Box::new([]),
+            sites,
             unwind: Box::new([]),
             nregs: 0,
             nparams: 0,
@@ -1143,6 +1317,10 @@ mod tests {
             verified_len: 0,
             native: Box::default(),
         })
+    }
+
+    fn dummy_chunk() -> Rc<Chunk> {
+        dummy_chunk_with_sites(Box::new([]))
     }
 
     #[test]
@@ -1254,5 +1432,102 @@ mod tests {
             0
         );
         assert_eq!(list.len(), 3);
+    }
+
+    #[test]
+    fn str_concat_struct_list_and_str_cmp_helpers_respect_limits_and_tags() {
+        let mut machine = Machine::new(Box::new(std::io::sink()), 64);
+        machine.core.budget.left = 10;
+
+        let chunk = dummy_chunk_with_sites(Box::new([
+            Site::Struct(colibri_check::types::TypeId(0), Box::new([0, 1])),
+            Site::Regs(Box::new([0, 1])),
+        ]));
+
+        let mut fiber = VmFiber::new();
+        fiber.regs = vec![
+            Value::str("alpha"),
+            Value::Int(42),
+            Value::str("beta"),
+            Value::Unit,
+            Value::Unit,
+            Value::Unit,
+            Value::Str(Rc::from("x".repeat(70).as_str())),
+        ];
+        fiber.frames.push(Frame {
+            chunk,
+            pc: 0,
+            base: 0,
+            ret: 0,
+            kind: FrameKind::NativeEntry,
+            noted: None,
+            temps_mark: 0,
+        });
+
+        {
+            let mut ctx = NativeCtx::new(&mut machine, &mut fiber);
+            assert_eq!(
+                unsafe { rt_str_cmp(&raw mut ctx, 0, 2, 0) },
+                1,
+                "alpha == beta is false"
+            );
+            assert_eq!(
+                unsafe { rt_str_cmp(&raw mut ctx, 0, 2, 2) },
+                2,
+                "alpha < beta is true"
+            );
+            assert_eq!(
+                unsafe { rt_str_cmp(&raw mut ctx, 0, 1, 0) },
+                0,
+                "non-str operand exits"
+            );
+
+            assert_eq!(
+                unsafe { rt_str_concat(&raw mut ctx, 3, 0, 2, std::ptr::null()) },
+                1
+            );
+            assert_eq!(fiber.regs[3], Value::str("alpha42"));
+            assert_eq!(
+                unsafe { rt_new_struct(&raw mut ctx, 4, 0, std::ptr::null()) },
+                1
+            );
+            assert_eq!(
+                unsafe { rt_new_list(&raw mut ctx, 5, 1, std::ptr::null()) },
+                1
+            );
+
+            // Long StrConcat (>= 64 bytes) with 0 budget returns 2 untouched.
+            ctx.budget = 0;
+            fiber.regs[3] = Value::Unit;
+            assert_eq!(
+                unsafe { rt_str_concat(&raw mut ctx, 3, 6, 1, std::ptr::null()) },
+                2
+            );
+            assert_eq!(fiber.regs[3], Value::Unit);
+        }
+        assert!(matches!(&fiber.regs[4], Value::Struct(s) if s.fields.len() == 2));
+        assert!(matches!(&fiber.regs[5], Value::List(l) if l.len() == 2));
+
+        // Memory limit causes all three allocating helpers to exit 0 untouched.
+        machine.core.set_memory_limit(Some(1024 * 1024));
+        fiber.regs[3] = Value::Unit;
+        fiber.regs[4] = Value::Unit;
+        fiber.regs[5] = Value::Unit;
+        let mut ctx = NativeCtx::new(&mut machine, &mut fiber);
+        assert_eq!(
+            unsafe { rt_str_concat(&raw mut ctx, 3, 0, 2, std::ptr::null()) },
+            0
+        );
+        assert_eq!(
+            unsafe { rt_new_struct(&raw mut ctx, 4, 0, std::ptr::null()) },
+            0
+        );
+        assert_eq!(
+            unsafe { rt_new_list(&raw mut ctx, 5, 1, std::ptr::null()) },
+            0
+        );
+        assert_eq!(fiber.regs[3], Value::Unit);
+        assert_eq!(fiber.regs[4], Value::Unit);
+        assert_eq!(fiber.regs[5], Value::Unit);
     }
 }

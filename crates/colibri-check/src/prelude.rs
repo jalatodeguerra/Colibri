@@ -110,7 +110,7 @@ class __IterChain[T] {
 }
 class __IterFlatMap[T, U] {
     src: Iter[T]
-    f: fn(T) -> List[U]
+    f: fn(T) -> Iter[U]
     cur: Iter[U]?
 }
 class __IterTakeWhile[T] {
@@ -226,7 +226,7 @@ impl[T, U] Iter[U] for __IterFlatMap[T, U] {
                 }
                 none => {
                     match self.src.next() {
-                        some(x) => self.cur = some((self.f)(x).iter())
+                        some(x) => self.cur = some((self.f)(x))
                         none => return none
                     }
                 }
@@ -523,6 +523,10 @@ fn __map_extend[K: Hash + Eq, V](m: Map[K, V], other: Map[K, V]) {
         m.insert(k, v)
     }
 }
+fn __map_update[K: Hash + Eq, V](m: Map[K, V], key: K, default: V, f: fn(V) -> V) {
+    let cur = m.get_or(key, default)
+    m.insert(key, f(cur))
+}
 fn __iter_to_list[T](it: Iter[T]) -> List[T] {
     let mut out: List[T] = []
     for x in it {
@@ -586,8 +590,11 @@ fn __iter_skip[T](it: Iter[T], n: int) -> Iter[T] {
 fn __iter_chain[T](it: Iter[T], other: Iter[T]) -> Iter[T] {
     return __IterChain { first: it, second: other, on_first: true }
 }
-fn __iter_flat_map[T, U](it: Iter[T], f: fn(T) -> List[U]) -> Iter[U] {
+fn __iter_flat_map[T, U](it: Iter[T], f: fn(T) -> Iter[U]) -> Iter[U] {
     return __IterFlatMap { src: it, f: f, cur: none }
+}
+fn __iter_flat_map_list[T, U](it: Iter[T], f: fn(T) -> List[U]) -> Iter[U] {
+    return __IterFlatMap { src: it, f: fn(x: T) -> Iter[U] => f(x).iter(), cur: none }
 }
 fn __iter_take_while[T](it: Iter[T], f: fn(T) -> bool) -> Iter[T] {
     return __IterTakeWhile { src: it, f: f, done: false }
@@ -648,7 +655,7 @@ fn __iter_max[T: Ord](it: Iter[T]) -> T? {
     }
     return best
 }
-fn __iter_join(it: Iter[str], sep: str) -> str {
+fn __iter_join[T](it: Iter[T], sep: str) -> str {
     return __iter_to_list(it).join(sep)
 }
 fn __option_map[T, U](o: T?, f: fn(T) -> U) -> U? {
@@ -752,6 +759,7 @@ pub(crate) const BUILTIN_FNS: &[(Builtin, &str)] = &[
     (Builtin::ListSortedBy, "__list_sorted_by"),
     (Builtin::ListSortedByKey, "__list_sorted_by_key"),
     (Builtin::MapExtend, "__map_extend"),
+    (Builtin::MapUpdate, "__map_update"),
     (Builtin::IterToList, "__iter_to_list"),
     (Builtin::IterCount, "__iter_count"),
     (Builtin::IterAny, "__iter_any"),
@@ -765,6 +773,7 @@ pub(crate) const BUILTIN_FNS: &[(Builtin, &str)] = &[
     (Builtin::IterSkip, "__iter_skip"),
     (Builtin::IterChain, "__iter_chain"),
     (Builtin::IterFlatMap, "__iter_flat_map"),
+    (Builtin::IterFlatMapList, "__iter_flat_map_list"),
     (Builtin::IterTakeWhile, "__iter_take_while"),
     (Builtin::IterSkipWhile, "__iter_skip_while"),
     (Builtin::IterForEach, "__iter_for_each"),

@@ -27,7 +27,7 @@
 //!   `parse_query_map` gives a `Map` of the same, and the first value of a repeated key
 //!   stays. `format_query(pairs)` and `format_query_map(map)` write them back with `encode_form`.
 
-use colibri_runtime::{Bytes, Error, TypedError, Vm};
+use colibri_runtime::{Bytes, Ctx, Error, TypedError, Vm};
 
 use crate::errors::error_kind;
 use crate::plain;
@@ -624,6 +624,41 @@ fn parse_query_map(text: &str) -> Result<StrMap, TypedError> {
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     Kind::declare(vm)?;
     let mut m = vm.std_module("url");
+    m.register_value_methods_with::<Url>(|d| {
+        d.method("format", [], |u: &Url| format(u));
+        d.method("query_params", [], |u: &Url| match &u.query {
+            Some(q) => parse_query(q),
+            None => Ok(Vec::new()),
+        });
+        d.method("query_map", [], |u: &Url| match &u.query {
+            Some(q) => parse_query_map(q),
+            None => Ok(StrMap(Vec::new())),
+        });
+        d.method(
+            "query_param",
+            ["name"],
+            |cx: &mut Ctx, u: &Url, name: String| -> Option<String> {
+                let q = u.query.as_deref()?;
+                let pairs = parse_query(q)
+                    .unwrap_or_else(|e| cx.raise(format!("Url.query_param: {}", e.message())));
+                pairs.into_iter().find(|(k, _)| *k == name).map(|(_, v)| v)
+            },
+        );
+        d.method_owned("with_path", ["path"], |u: Url, path: String| Url {
+            path,
+            ..u
+        });
+        d.method_owned(
+            "with_query",
+            ["query"],
+            |u: Url, query: Option<String>| Url { query, ..u },
+        );
+        d.method_owned(
+            "with_fragment",
+            ["fragment"],
+            |u: Url, fragment: Option<String>| Url { fragment, ..u },
+        );
+    })?;
     plain(m.register_fn_named("parse", ["text"], |text: String| parse(&text)))?;
     plain(m.register_fn_named("format", ["url"], |u: Url| format(&u)))?;
     plain(m.register_fn_named(

@@ -879,13 +879,17 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     plain(m.register_fn_named("list", ["data"], |data: Bytes| {
         read_directory(&data).map(|e| e.iter().map(entry_of).collect::<Vec<_>>())
     }))?;
-    plain(m.register_fn_named(
-        "read",
-        ["data", "name"],
-        |cx: &mut Ctx, data: Bytes, name: String| {
-            read_entry(&data, &name, DEFAULT_LIMIT, &mut |n| cx.reserve_memory(n)).map(Bytes)
-        },
-    ))?;
+    plain(
+        m.register_fn_named(
+            "read",
+            ["data", "name", "max_bytes"],
+            |cx: &mut Ctx, data: Bytes, name: String, max: i64| {
+                read_entry(&data, &name, limit_arg(max)?, &mut |n| cx.reserve_memory(n))
+                    .map(Bytes)
+            },
+        )?
+        .default("max_bytes", DEFAULT_LIMIT as i64),
+    )?;
     plain(m.register_fn_named(
         "read_up_to",
         ["data", "name", "max_bytes"],
@@ -914,12 +918,14 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         Cap::Fs,
         m.register_fn_named(
             "read_file",
-            ["path", "name"],
-            |cx: &mut Ctx, path: String, name: String| {
+            ["path", "name", "max_bytes"],
+            |cx: &mut Ctx, path: String, name: String, max: i64| {
+                let limit = limit_arg(max)?;
                 let data = read_file(cx, &path)?;
-                read_entry(&data, &name, DEFAULT_LIMIT, &mut |n| cx.reserve_memory(n)).map(Bytes)
+                read_entry(&data, &name, limit, &mut |n| cx.reserve_memory(n)).map(Bytes)
             },
-        ),
+        )?
+        .default("max_bytes", DEFAULT_LIMIT as i64),
     )?;
     needs(
         Cap::Fs,
@@ -937,12 +943,14 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         Cap::Fs,
         m.register_fn_named(
             "extract_file",
-            ["path", "folder"],
-            |cx: &mut Ctx, path: String, folder: String| {
+            ["path", "folder", "max_bytes"],
+            |cx: &mut Ctx, path: String, folder: String, max: i64| {
+                let limit = limit_arg(max)?;
                 let data = read_file(cx, &path)?;
-                extract(&data, &folder, DEFAULT_LIMIT, &mut |n| cx.reserve_memory(n))
+                extract(&data, &folder, limit, &mut |n| cx.reserve_memory(n))
             },
-        ),
+        )?
+        .default("max_bytes", DEFAULT_LIMIT as i64),
     )?;
     needs(
         Cap::Fs,

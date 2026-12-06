@@ -77,9 +77,9 @@ fn fib_uses_fused_compare_and_a_window_that_starts_at_the_arguments() {
 0004  Return r1
 0005  Step 1
 0006  AddIK r3 r0 -1
-0007  Call r2 base=r3 fn#1
+0007  Call r2 base=r3 fn#0
 0008  AddIK r4 r0 -2
-0009  Call r3 base=r4 fn#1
+0009  Call r3 base=r4 fn#0
 0010  AddI r1 r2 r3
 0011  Return r1
 0012  ReturnUnit
@@ -242,7 +242,7 @@ fn run() {
 0002  NewStruct r0 struct#35 [r1]
 0003  LoadInt r3 3
 0004  Move r2 r0
-0005  Call r1 base=r2 fn#1
+0005  Call r1 base=r2 fn#0
 0006  Move r0 r2
 0007  DropCheck r0
 0008  ReturnUnit
@@ -278,7 +278,7 @@ fn elem(xs: List[P], i: int) {
 0002  PlaceHold r0
 0003    site Elem[]
 0004  ListGetAt r3 r0[r1]
-0005  Call r2 base=r3 fn#1
+0005  Call r2 base=r3 fn#0
 0006  PlaceSet r0 r1 r3
 0007    site Elem[] unguarded
 0008  Unhold
@@ -443,12 +443,12 @@ print(get())";
 0002  InitGlobal g0 r0
 0003  CallInit r0 base=r1 g1
 0004  InitGlobal g1 r0
-0005  Call r0 base=r1 fn#1
+0005  Call r0 base=r1 fn#0
 0006  Print r0
 0007  CheckGlobal g0
 0008  LoadInt r0 5
 0009  SetGlobal g0 r0
-0010  Call r0 base=r1 fn#1
+0010  Call r0 base=r1 fn#0
 0011  Print r0
 0012  ReturnUnit
 "
@@ -471,11 +471,11 @@ fn run() -> int => two(mk(P { x: 1 }, 3), 4)";
 0000  LoadInt r3 1
 0001  NewStruct r2 struct#35 [r3]
 0002  LoadInt r3 3
-0003  Call r1 base=r2 fn#1
+0003  Call r1 base=r2 fn#0
 0004  LoadInt r3 4
 0005  Copy r4 r1
 0006  Copy r5 r3
-0007  Call r0 base=r4 fn#2
+0007  Call r0 base=r4 fn#1
 0008  Drop r4
 0009  Drop r1
 0010  DropCheck r2

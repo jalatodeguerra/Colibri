@@ -337,6 +337,7 @@ pub trait Builtins: Engine {
             | Builtin::ListSortedBy
             | Builtin::ListSortedByKey
             | Builtin::MapExtend
+            | Builtin::MapUpdate
             | Builtin::IterToList
             | Builtin::IterCount
             | Builtin::IterAny
@@ -350,6 +351,7 @@ pub trait Builtins: Engine {
             | Builtin::IterSkip
             | Builtin::IterChain
             | Builtin::IterFlatMap
+            | Builtin::IterFlatMapList
             | Builtin::IterTakeWhile
             | Builtin::IterSkipWhile
             | Builtin::IterForEach

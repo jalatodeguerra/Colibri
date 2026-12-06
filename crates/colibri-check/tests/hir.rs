@@ -709,6 +709,10 @@ fn the_closure_built_ins_have_a_body_written_in_colibri() {
         Builtin::ListSortedBy,
         Builtin::ListSortedByKey,
         Builtin::MapExtend,
+        Builtin::MapUpdate,
+        Builtin::IterFlatMap,
+        Builtin::IterFlatMapList,
+        Builtin::IterJoin,
         Builtin::OptionMap,
         Builtin::OptionAndThen,
         Builtin::OptionFlatten,
@@ -1076,6 +1080,121 @@ fn main() {
     ] {
         assert!(calls.contains(&expected), "missing {expected:?} in {calls:?}");
     }
+}
+
+#[test]
+fn map_update_char_join_and_iter_flat_map_typecheck_and_reject_invalid() {
+    let src = "\
+fn expand_iter(n: int) -> Iter[int] => (0..n).iter()
+fn expand_list(n: int) -> List[int] => [n, n * 10]
+
+fn main() {
+    let m = {:}
+    m.update(\"a\", 0, fn(n) => n + 1)
+    m.update(key: \"b\", default: 10, f: fn(n) => n + 5)
+
+    let chars: List[char] = ['a', 'b', 'c']
+    let s1: str = chars.join(\"-\")
+    let s2: str = \"xyz\".chars().join(\"\")
+
+    let a: List[int] = [1, 2].iter().flat_map(fn(n) => (0..n).iter()).to_list()
+    let b: List[int] = [1, 2].iter().flat_map(fn(n) => [n, n]).to_list()
+    let c: List[int] = [1, 2].iter().flat_map(expand_iter).to_list()
+    let d: List[int] = [1, 2].iter().flat_map(expand_list).to_list()
+    let e: List[int] = (1..3).flat_map(fn(n) => (0..n).iter()).to_list()
+    let f: str = [\"ab\", \"cd\"].iter().flat_map(fn(s) => s.chars()).join(\":\")
+
+    print(\"{s1} {s2} {f}\")
+    print(m.len() + a.len() + b.len() + c.len() + d.len() + e.len())
+}
+";
+    let (prog, messages) = check(src);
+    assert!(messages.is_empty(), "{messages:?}");
+    let prog = prog.expect("program checks");
+
+    let main = body_of(&prog, "main");
+    let mut calls: Vec<Builtin> = Vec::new();
+    fn collect_calls_all(b: &Block, out: &mut Vec<Builtin>) {
+        fn walk_expr(e: &Expr, out: &mut Vec<Builtin>) {
+            match &e.kind {
+                ExprKind::Call(c) => {
+                    if let Callee::Intrinsic(Intrinsic::Builtin(op)) = c.callee {
+                        out.push(op);
+                    }
+                    for arg in &c.args {
+                        if let Arg::Value(v) = arg {
+                            walk_expr(v, out);
+                        }
+                    }
+                }
+                ExprKind::Binary(_, a, b) => {
+                    walk_expr(a, out);
+                    walk_expr(b, out);
+                }
+                _ => {}
+            }
+        }
+        for s in &b.stmts {
+            match &s.kind {
+                StmtKind::Let { init, .. } | StmtKind::Expr(init) => walk_expr(init, out),
+                _ => {}
+            }
+        }
+    }
+    collect_calls_all(&main.block, &mut calls);
+    for expected in [
+        Builtin::MapUpdate,
+        Builtin::ListJoin,
+        Builtin::IterJoin,
+        Builtin::IterFlatMap,
+        Builtin::IterFlatMapList,
+    ] {
+        assert!(calls.contains(&expected), "missing {expected:?} in {calls:?}");
+    }
+
+    // Const map cannot be mutated with update.
+    let (p, msgs) = check(
+        "const M: Map[str, int] = {\"a\": 1}\nfn main() {\n    M.update(\"a\", 0, fn(n) => n + 1)\n}\n",
+    );
+    assert!(p.is_none());
+    assert!(msgs.iter().any(|m| m.contains("constant")), "{msgs:?}");
+
+    // Map.update rejects mismatched default or closure type.
+    let (p, msgs) = check(
+        "fn main() {\n    let m: Map[str, int] = {:}\n    m.update(\"a\", \"bad\", fn(n) => n)\n}\n",
+    );
+    assert!(p.is_none());
+    assert!(msgs.iter().any(|m| m.contains("expected `int`, found `str`")), "{msgs:?}");
+
+    // List[int].join and Iter[int].join still fail with the expected message.
+    let (p, msgs) = check("fn main() {\n    let _ = [1, 2].join(\",\")\n}\n");
+    assert!(p.is_none());
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("`join` needs a list of `str`, but this is a list of `{integer}`")),
+        "{msgs:?}"
+    );
+    let (p, msgs) = check("fn main() {\n    let xs: List[int] = [1, 2]\n    let _ = xs.iter().join(\",\")\n}\n");
+    assert!(p.is_none());
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("`join` needs an iterator of `str`, but this is an iterator of `int`")),
+        "{msgs:?}"
+    );
+
+    // Iter.flat_map rejects callbacks returning neither List[U] nor Iter[U].
+    let (p, msgs) = check(
+        "fn main() {\n    let _ = [1, 2].iter().flat_map(fn(x) => x + 1).to_list()\n}\n",
+    );
+    assert!(p.is_none());
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("returning `List[U]` or `Iter[U]`")),
+        "{msgs:?}"
+    );
+    let (p, msgs) = check("fn main() {\n    let _ = [1, 2].iter().flat_map(42).to_list()\n}\n");
+    assert!(p.is_none());
+    assert!(msgs.iter().any(|m| m.contains("`flat_map` needs a function")), "{msgs:?}");
 }
 
 #[test]

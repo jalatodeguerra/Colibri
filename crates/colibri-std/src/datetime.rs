@@ -811,14 +811,23 @@ fn system_offset(_unix: i64) -> i64 {
 }
 
 fn out_of_range(cx: &mut Ctx, what: &str) -> ! {
+    out_of_range_at(cx, &format!("datetime.{what}"))
+}
+
+fn out_of_range_at(cx: &mut Ctx, who: &str) -> ! {
     cx.raise(format!(
-        "datetime.{what}: the result is outside the years {MIN_YEAR} to {MAX_YEAR}"
+        "{who}: the result is outside the years {MIN_YEAR} to {MAX_YEAR}"
     ))
 }
 
 fn check_dt(cx: &mut Ctx, what: &str, dt: DateTime) -> DateTime {
-    dt.validated()
-        .unwrap_or_else(|e| cx.raise(format!("datetime.{what}: {e}")))
+    check_dt_at(cx, &format!("datetime.{what}"), &dt)
+}
+
+fn check_dt_at(cx: &mut Ctx, who: &str, dt: &DateTime) -> DateTime {
+    dt.clone()
+        .validated()
+        .unwrap_or_else(|e| cx.raise(format!("{who}: {e}")))
 }
 
 /// Unix seconds as a float to nanoseconds: the whole seconds and the fraction apart, so that
@@ -829,14 +838,49 @@ fn unix_float_nanos(seconds: f64) -> i128 {
 }
 
 /// Seconds to nanoseconds, rejecting what is not a time span.
-fn span_nanos(cx: &mut Ctx, what: &str, seconds: f64) -> i128 {
+fn span_nanos(cx: &mut Ctx, who: &str, seconds: f64) -> i128 {
     let nanos = (seconds * 1e9).round();
     if !seconds.is_finite() || nanos.abs() > 4e20 {
         cx.raise(format!(
-            "datetime.{what}: {seconds} is not a number of seconds that fits a date (it must be finite and within about 10000 years)"
+            "{who}: {seconds} is not a number of seconds that fits a date (it must be finite and within about 10000 years)"
         ));
     }
     nanos as i128
+}
+
+fn dt_to_local(cx: &mut Ctx, who: &str, dt: &DateTime) -> DateTime {
+    let dt = check_dt_at(cx, who, dt);
+    let nanos = dt.unix_nanos();
+    let secs = i64::try_from(nanos.div_euclid(NANOS)).unwrap_or(0);
+    let offset = cx
+        .state_mut::<State>()
+        .map_or(0, |s| local_offset_at(s, secs));
+    DateTime::from_unix_nanos(nanos, offset).unwrap_or_else(|| out_of_range_at(cx, who))
+}
+
+fn dt_with_offset(cx: &mut Ctx, who: &str, dt: &DateTime, seconds: i64) -> DateTime {
+    let dt = check_dt_at(cx, who, dt);
+    if seconds.unsigned_abs() > MAX_OFFSET as u64 {
+        cx.raise(format!(
+            "{who}: the offset {seconds} is not within a day (86399 seconds either way)"
+        ));
+    }
+    DateTime::from_unix_nanos(dt.unix_nanos(), seconds)
+        .unwrap_or_else(|| out_of_range_at(cx, who))
+}
+
+fn dt_add_seconds(cx: &mut Ctx, who: &str, dt: &DateTime, seconds: f64) -> DateTime {
+    let dt = check_dt_at(cx, who, dt);
+    let span = span_nanos(cx, who, seconds);
+    DateTime::from_unix_nanos(dt.unix_nanos() + span, dt.offset)
+        .unwrap_or_else(|| out_of_range_at(cx, who))
+}
+
+fn dt_add_days(cx: &mut Ctx, who: &str, dt: &DateTime, days: i64) -> DateTime {
+    let dt = check_dt_at(cx, who, dt);
+    let span = i128::from(days) * 86_400 * NANOS;
+    DateTime::from_unix_nanos(dt.unix_nanos() + span, dt.offset)
+        .unwrap_or_else(|| out_of_range_at(cx, who))
 }
 
 /// The wall clock as (whole seconds, nanoseconds).
@@ -854,6 +898,66 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     m.register_const_float("HOUR", 3600.0)?;
     m.register_const_float("DAY", 86_400.0)?;
     m.register_const_float("WEEK", 604_800.0)?;
+
+    m.register_value_methods_with::<DateTime>(|d| {
+        d.method("to_iso", [], |cx: &mut Ctx, dt: &DateTime| {
+            to_iso(&check_dt_at(cx, "DateTime.to_iso", dt))
+        });
+        d.method(
+            "format",
+            ["pattern"],
+            |cx: &mut Ctx, dt: &DateTime, pattern: String| {
+                format(dt, &pattern)
+                    .unwrap_or_else(|e| cx.raise(format!("DateTime.format: {e}")))
+            },
+        );
+        d.method("to_unix", [], |cx: &mut Ctx, dt: &DateTime| {
+            check_dt_at(cx, "DateTime.to_unix", dt).unix_nanos() as f64 / 1e9
+        });
+        d.method("to_utc", [], |cx: &mut Ctx, dt: &DateTime| {
+            let dt = check_dt_at(cx, "DateTime.to_utc", dt);
+            DateTime::from_unix_nanos(dt.unix_nanos(), 0).unwrap_or(dt)
+        });
+        d.method("to_local", [], |cx: &mut Ctx, dt: &DateTime| {
+            dt_to_local(cx, "DateTime.to_local", dt)
+        });
+        d.method(
+            "with_offset",
+            ["seconds"],
+            |cx: &mut Ctx, dt: &DateTime, seconds: i64| {
+                dt_with_offset(cx, "DateTime.with_offset", dt, seconds)
+            },
+        );
+        d.method(
+            "add_seconds",
+            ["seconds"],
+            |cx: &mut Ctx, dt: &DateTime, seconds: f64| {
+                dt_add_seconds(cx, "DateTime.add_seconds", dt, seconds)
+            },
+        );
+        d.method(
+            "add_days",
+            ["days"],
+            |cx: &mut Ctx, dt: &DateTime, days: i64| {
+                dt_add_days(cx, "DateTime.add_days", dt, days)
+            },
+        );
+        d.method(
+            "diff",
+            ["other"],
+            |cx: &mut Ctx, a: &DateTime, b: DateTime| {
+                let a = check_dt_at(cx, "DateTime.diff", a);
+                let b = check_dt_at(cx, "DateTime.diff", &b);
+                (a.unix_nanos() - b.unix_nanos()) as f64 / 1e9
+            },
+        );
+        d.method("weekday", [], |cx: &mut Ctx, dt: &DateTime| {
+            check_dt_at(cx, "DateTime.weekday", dt).weekday()
+        });
+        d.method("day_of_year", [], |cx: &mut Ctx, dt: &DateTime| {
+            check_dt_at(cx, "DateTime.day_of_year", dt).day_of_year()
+        });
+    })?;
 
     // The wall clock is machine state, so reading it needs `clock` (like `time.unix`; `os` implies it).
     needs(
@@ -918,37 +1022,21 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     )?;
     plain(
         m.register_fn_named("to_local", ["dt"], |cx: &mut Ctx, dt: DateTime| {
-            let dt = check_dt(cx, "to_local", dt);
-            let nanos = dt.unix_nanos();
-            let secs = i64::try_from(nanos.div_euclid(NANOS)).unwrap_or(0);
-            let offset = cx
-                .state_mut::<State>()
-                .map_or(0, |s| local_offset_at(s, secs));
-            DateTime::from_unix_nanos(nanos, offset).unwrap_or_else(|| out_of_range(cx, "to_local"))
+            dt_to_local(cx, "datetime.to_local", &dt)
         }),
     )?;
     plain(m.register_fn_named(
         "with_offset",
         ["dt", "seconds"],
         |cx: &mut Ctx, dt: DateTime, seconds: i64| {
-            let dt = check_dt(cx, "with_offset", dt);
-            if seconds.unsigned_abs() > MAX_OFFSET as u64 {
-                cx.raise(format!(
-                    "datetime.with_offset: the offset {seconds} is not within a day (86399 seconds either way)"
-                ));
-            }
-            DateTime::from_unix_nanos(dt.unix_nanos(), seconds)
-                .unwrap_or_else(|| out_of_range(cx, "with_offset"))
+            dt_with_offset(cx, "datetime.with_offset", &dt, seconds)
         },
     ))?;
     plain(m.register_fn_named(
         "add",
         ["dt", "seconds"],
         |cx: &mut Ctx, dt: DateTime, seconds: f64| {
-            let dt = check_dt(cx, "add", dt);
-            let span = span_nanos(cx, "add", seconds);
-            DateTime::from_unix_nanos(dt.unix_nanos() + span, dt.offset)
-                .unwrap_or_else(|| out_of_range(cx, "add"))
+            dt_add_seconds(cx, "datetime.add", &dt, seconds)
         },
     ))?;
     // Seconds from `b` to `a`: positive when `a` is later.

@@ -196,18 +196,32 @@ fn write_file(path: &str, data: &[u8]) -> Result<(), TypedError> {
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     Kind::declare(vm)?;
     let mut m = vm.std_module("gzip");
-    plain(m.register_fn_named("compress", ["data"], |data: Bytes| {
-        Bytes(compress(&data, LEVEL))
-    }))?;
+    plain(
+        m.register_fn_named(
+            "compress",
+            ["data", "level"],
+            |cx: &mut Ctx, data: Bytes, level: i64| {
+                let level =
+                    level_arg(level).unwrap_or_else(|e| cx.raise(e.message().to_string()));
+                Bytes(compress(&data, level))
+            },
+        )?
+        .default("level", i64::from(LEVEL)),
+    )?;
     plain(m.register_fn_named(
         "compress_level",
         ["data", "level"],
         |data: Bytes, level: i64| Ok::<_, TypedError>(Bytes(compress(&data, level_arg(level)?))),
     ))?;
     plain(
-        m.register_fn_named("decompress", ["data"], |cx: &mut Ctx, data: Bytes| {
-            decompress(&data, DEFAULT_LIMIT, &mut |n| cx.reserve_memory(n)).map(Bytes)
-        }),
+        m.register_fn_named(
+            "decompress",
+            ["data", "max_bytes"],
+            |cx: &mut Ctx, data: Bytes, max: i64| {
+                decompress(&data, limit_arg(max)?, &mut |n| cx.reserve_memory(n)).map(Bytes)
+            },
+        )?
+        .default("max_bytes", DEFAULT_LIMIT as i64),
     )?;
     plain(m.register_fn_named(
         "decompress_up_to",
@@ -231,15 +245,17 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         Cap::Fs,
         m.register_fn_named(
             "decompress_file",
-            ["from", "to"],
-            |cx: &mut Ctx, from: String, to: String| {
+            ["from", "to", "max_bytes"],
+            |cx: &mut Ctx, from: String, to: String, max: i64| {
+                let limit = limit_arg(max)?;
                 let data = read_file(cx, &from)?;
                 write_file(
                     &to,
-                    &decompress(&data, DEFAULT_LIMIT, &mut |n| cx.reserve_memory(n))?,
+                    &decompress(&data, limit, &mut |n| cx.reserve_memory(n))?,
                 )
             },
-        ),
+        )?
+        .default("max_bytes", DEFAULT_LIMIT as i64),
     )?;
     needs(
         Cap::Fs,

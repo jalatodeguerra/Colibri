@@ -204,6 +204,7 @@ const MAP_METHODS: &[&str] = &[
     "entries",
     "clear",
     "extend",
+    "update",
     "iter",
     "enumerate",
     "clone",
@@ -488,7 +489,7 @@ fn iter_sig(elem: &Ty, name: &str, fresh: Fresh<'_>) -> Option<Sig> {
             let u = fresh();
             sig(
                 Builtin::IterFlatMap,
-                vec![("f", func(vec![t.clone()], Ty::List(Box::new(u.clone()))))],
+                vec![("f", func(vec![t.clone()], iter_of(u.clone())))],
                 iter_of(u),
             )
         }
@@ -851,6 +852,15 @@ fn map_sig(key: &Ty, value: &Ty, name: &str) -> Option<Sig> {
             vec![("other", Ty::Map(Box::new(k.clone()), Box::new(v.clone())))],
             Ty::Unit,
         ),
+        "update" => sig(
+            Builtin::MapUpdate,
+            vec![
+                ("key", k),
+                ("default", v.clone()),
+                ("f", func(vec![v.clone()], v)),
+            ],
+            Ty::Unit,
+        ),
         "iter" => sig(
             Builtin::Iter,
             vec![],
@@ -1037,6 +1047,14 @@ impl FnCtx<'_, '_> {
         {
             let item = a[0].clone();
             return Ok(self.check_iter_pair(recv, item, name, args, span));
+        }
+        // `it.flat_map(f)` accepts `f` returning either `List[U]` or `Iter[U]`.
+        if let Ty::Dyn(ITER, a) = &recv_ty
+            && a.len() == 1
+            && name.name == "flat_map"
+        {
+            let item = a[0].clone();
+            return Ok(self.check_iter_flat_map(recv, item, args, span));
         }
         // A method of `Iter[int]` that a range does not have itself acts on `r.iter()`.
         if matches!(recv_ty, Ty::Range(_))
@@ -1255,7 +1273,10 @@ impl FnCtx<'_, '_> {
             }
             Need::Text(ty) => {
                 let t = self.infer.shallow(ty);
-                if matches!(t, Ty::Str | Ty::Error) || self.infer.unify(&t, &Ty::Str).is_ok() {
+                if crate::prelude::in_prelude(at)
+                    || matches!(t, Ty::Str | Ty::Char | Ty::Error)
+                    || self.infer.unify(&t, &Ty::Str).is_ok()
+                {
                     return true;
                 }
                 let shown = self.show(&t);
@@ -1264,7 +1285,7 @@ impl FnCtx<'_, '_> {
                         format!("`join` needs {} of `str`, but this is {} of `{shown}`", a(what), a(what)),
                         at,
                     )
-                    .with_hint("turn the elements into strings first: `xs.map(fn(x) => \"{x}\").join(\", \")`"),
+                    .with_hint("turn the elements into strings first: `xs.map(fn(x) => \"{x}\").join(\", \")` (or use `List[char]` / `Iter[char]`)"),
                 );
                 false
             }
@@ -1434,6 +1455,92 @@ impl FnCtx<'_, '_> {
         }));
         self.mk(call, ty, span)
     }
+
+    /// `it.flat_map(f)` on an `Iter[T]`: accepts a callback returning either `List[U]` or `Iter[U]`.
+    fn check_iter_flat_map(
+        &mut self,
+        recv: Expr,
+        item: Ty,
+        args: &[ast::Arg],
+        span: Span,
+    ) -> Expr {
+        let [arg] = args else {
+            self.check_args_loosely(args);
+            self.ck.report(Diagnostic::error(
+                format!(
+                    "`flat_map` takes one function, found {} arguments",
+                    args.len()
+                ),
+                span,
+            ));
+            return self.error_expr_typed(span, iter_of(Ty::Error));
+        };
+        if let Some(n) = &arg.name
+            && n.name != "f"
+        {
+            self.check_args_loosely(args);
+            self.ck.report(
+                Diagnostic::error(
+                    format!("`flat_map` has no parameter named `{}`", n.name),
+                    n.span,
+                )
+                .with_hint("its parameters are: f"),
+            );
+            return self.error_expr_typed(span, iter_of(Ty::Error));
+        }
+        let ret_var = self.infer.fresh(crate::infer::VarKind::General);
+        let want = func(vec![item.clone()], ret_var.clone());
+        let f_expr = self.check_expr(&arg.value, Some(&want));
+        let f_ty = self.infer.shallow(&f_expr.ty);
+        if f_ty.is_error() {
+            return self.error_expr_typed(span, iter_of(Ty::Error));
+        }
+        let Ty::Fn(_, actual_ret) = f_ty else {
+            let shown = self.show_defaulted(&f_ty);
+            let param_shown = self.show(&item);
+            self.ck.report(Diagnostic::error(
+                format!(
+                    "`flat_map` needs a function `fn({param_shown}) -> List[U]` or `fn({param_shown}) -> Iter[U]`, found `{shown}`"
+                ),
+                arg.value.span,
+            ));
+            return self.error_expr_typed(span, iter_of(Ty::Error));
+        };
+        let want_with_ret = func(vec![item], (*actual_ret).clone());
+        if !self.expect(&f_expr, &want_with_ret, None) {
+            return self.error_expr_typed(span, iter_of(Ty::Error));
+        }
+        let _ = self.infer.unify(&ret_var, &actual_ret);
+        let ret_ty = self.infer.shallow(&actual_ret);
+        let (op, elem) = match ret_ty {
+            Ty::Error => return self.error_expr_typed(span, iter_of(Ty::Error)),
+            Ty::List(elem) => (Builtin::IterFlatMapList, *elem),
+            Ty::Dyn(id, mut a) if id == ITER && a.len() == 1 => {
+                (Builtin::IterFlatMap, a.remove(0))
+            }
+            Ty::Infer(_)
+                if self.infer.unbound_kind(&ret_ty) == Some(crate::infer::VarKind::General) =>
+            {
+                let u = self.infer.fresh(crate::infer::VarKind::General);
+                let _ = self.infer.unify(&ret_ty, &iter_of(u.clone()));
+                (Builtin::IterFlatMap, u)
+            }
+            other => {
+                let shown = self.show_defaulted(&other);
+                self.ck.report(
+                    Diagnostic::error(
+                        format!(
+                            "`flat_map` needs a function returning `List[U]` or `Iter[U]`, found `{shown}`"
+                        ),
+                        arg.value.span,
+                    )
+                    .with_hint("return a list `[x]` or an iterator `x.iter()` from the callback"),
+                );
+                return self.error_expr_typed(span, iter_of(Ty::Error));
+            }
+        };
+        self.builtin_call(op, vec![recv, f_expr], iter_of(elem), span)
+    }
 }
 
 /// The built-ins that change their receiver in place.
@@ -1456,6 +1563,7 @@ fn changes_receiver(op: Builtin) -> bool {
             | Builtin::MapRemove
             | Builtin::MapClear
             | Builtin::MapExtend
+            | Builtin::MapUpdate
             | Builtin::SetAdd
             | Builtin::SetRemove
             | Builtin::SetClear

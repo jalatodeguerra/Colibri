@@ -25,8 +25,8 @@ use super::helpers::{
     rt_call, rt_check_hooks, rt_drop, rt_entry, rt_load, rt_return, rt_return_mem,
 };
 use super::{
-    CALL_RERUN, CALL_RETURNED, CallDesc, EXIT, Enter, EntryDesc, ExitDesc, Kind, NativeCode,
-    NativeCtx, RETURNED, activate, start_pc,
+    CALL_RERUN, CALL_RETURNED, CALL_RETURNED_SCALAR, CallDesc, EXIT, Enter, EntryDesc, ExitDesc,
+    Kind, NativeCode, NativeCtx, RETURNED, activate, start_pc,
 };
 use crate::bytecode::Chunk;
 use crate::fiber::{FrameKind, VmFiber};
@@ -74,6 +74,7 @@ fn code(
         })],
         exits: all,
         _calls: Vec::new(),
+        _flushes: Vec::new(),
         refused: Default::default(),
         snapshots: Vec::new(),
         _jit: None,
@@ -124,6 +125,7 @@ extern "C" fn fake_main(ctx: *mut NativeCtx, _entry: u32) -> u32 {
         f,
         d,
         base,
+        ret_kind: 0,
         flush: Box::new([(base, Kind::Int), (base + 1, Kind::Int)]),
     };
     // SAFETY: as in `fake_add`.
@@ -170,6 +172,7 @@ fn a_refused_call_charges_nothing_and_pushes_nothing(m: &mut Machine, p: &Progra
         f: callee.0,
         d: 0,
         base,
+        ret_kind: 0,
         flush: Box::new([(base, Kind::Int), (base + 1, Kind::Int)]),
     };
     let mut ctx = NativeCtx::new(m, &mut fiber);
@@ -206,6 +209,70 @@ fn a_refused_call_charges_nothing_and_pushes_nothing(m: &mut Machine, p: &Progra
     // The arguments were written into the window the callee would have had.
     assert!(matches!(fiber.regs[usize::from(base)], Value::Int(3)));
     assert!(matches!(fiber.regs[usize::from(base) + 1], Value::Int(4)));
+}
+
+fn a_scalar_call_returns_payload_directly_and_falls_back_on_mismatch(
+    m: &mut Machine,
+    p: &Program,
+) {
+    extern "C" fn fake_main_scalar(ctx: *mut NativeCtx, _entry: u32) -> u32 {
+        let (f, base, d) = PLAN.get();
+        let desc = CallDesc {
+            pc: 0,
+            f,
+            d,
+            base,
+            ret_kind: Kind::Int as u8,
+            flush: Box::new([(base, Kind::Int), (base + 1, Kind::Int)]),
+        };
+        // SAFETY: as in `fake_add`.
+        unsafe {
+            (*ctx).put(0, 10);
+            (*ctx).put(1, 20);
+            let st = rt_call(ctx, &raw const desc);
+            assert_eq!(st, CALL_RETURNED_SCALAR);
+            let v = (*ctx).get(0);
+            rt_return(ctx, Kind::Int as u32, v)
+        }
+    }
+    extern "C" fn fake_main_mismatch(ctx: *mut NativeCtx, _entry: u32) -> u32 {
+        let (f, base, d) = PLAN.get();
+        let desc = CallDesc {
+            pc: 0,
+            f,
+            d,
+            base,
+            ret_kind: Kind::Float as u8,
+            flush: Box::new([(base, Kind::Int), (base + 1, Kind::Int)]),
+        };
+        // SAFETY: as in `fake_add`.
+        unsafe {
+            (*ctx).put(0, 10);
+            (*ctx).put(1, 20);
+            let st = rt_call(ctx, &raw const desc);
+            assert_eq!(st, CALL_RETURNED);
+            assert_eq!(rt_load(ctx, u32::from(d), Kind::Int as u32), 1);
+            let v = (*ctx).get(0);
+            rt_return(ctx, Kind::Int as u32, v)
+        }
+    }
+    let (main, add) = (chunk(m, p, "main"), chunk(m, p, "add"));
+    *add.native.code.borrow_mut() = Some(code(fake_add, start_pc(&add), Vec::new()));
+    let callee = p.fn_by_name("add").unwrap();
+    PLAN.set((callee.0, main.nregs - 2, 0));
+    for func in [
+        fake_main_scalar as extern "C" fn(*mut NativeCtx, u32) -> u32,
+        fake_main_mismatch,
+    ] {
+        let mut fiber = fiber_for(m, &main);
+        let c = code(func, 0, Vec::new());
+        match m.run_native(&mut fiber, &c, 0) {
+            Enter::Done(Value::Int(30)) => {}
+            other => panic!("unexpected result: {:?}", matches!(other, Enter::Done(_))),
+        }
+        assert!(fiber.frames.is_empty());
+    }
+    *add.native.code.borrow_mut() = None;
 }
 
 /// The tag tests: `rt_entry` and `rt_load` take only the kind they were compiled for and change
@@ -350,6 +417,7 @@ fn an_exit_writes_back_registers_and_the_pc(m: &mut Machine, p: &Program) {
 fn the_helpers_drive_clean() {
     let (mut m, p) = machine();
     a_call_through_the_helpers_survives_the_register_file_moving(&mut m, &p);
+    a_scalar_call_returns_payload_directly_and_falls_back_on_mismatch(&mut m, &p);
     a_refused_call_charges_nothing_and_pushes_nothing(&mut m, &p);
     the_helpers_test_tags_and_never_touch_a_boxed_value(&mut m, &p);
     a_return_of_a_boxed_register_copies_or_moves_it(&mut m, &p);
