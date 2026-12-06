@@ -656,7 +656,7 @@ const JSON: Table = &[
     ),
     (
         "encode",
-        "Writes any value as compact JSON text. A struct is an object with its field names (`@rename` changes one, `@skip` leaves one out, `@skip_none` leaves an optional one out while it is `none`), a `Map[str, V]` is an object, a list is an array, and an `enum` variant without data is its name as a string.",
+        "Writes any value as compact JSON text. A struct is an object with its field names (`@rename` changes one, `@skip` leaves one out, `@skip_none` leaves an optional one out while it is `none`), a `Map[str, V]` is an object, a list is an array, and an `enum` variant without data is its name as a string. When the host sets a memory limit on the `Vm`, a value of more than 1,000,000 elements (counted as written, so a list that holds the same list twice counts both) is an `Error.Unsupported` for `encode` and `pretty`, and the same cap applies to `==`, `hash` and `Value.equals` on a `json.Value`; with no memory limit there is no cap.",
     ),
     ("pretty", "Like `encode`, indented over several lines."),
     ("parse", "Reads JSON text into a `Value` without a type."),

@@ -271,6 +271,12 @@ impl<'r, T: HostType> TypeBuilder<'r, T> {
     /// A `Map` key or `Set` element of such a class is found by this equality, by a scan of
     /// the keys: lookups are linear in the size of the collection, as for a user-written `Eq`.
     pub fn eq<F: Fn(&T, &T) -> bool + 'static>(&mut self, f: F) -> &mut Self {
+        self.eq_cx(move |_, a, b| f(a, b))
+    }
+
+    /// [`TypeBuilder::eq`] for a closure that also reads the context (for example
+    /// [`Ctx::memory_headroom`], to bound its work only under a memory limit).
+    pub fn eq_cx<F: Fn(&Ctx<'_>, &T, &T) -> bool + 'static>(&mut self, f: F) -> &mut Self {
         if self.hooks.eq.is_some() {
             self.problems
                 .push(format!("`{}` customises its `==` twice", T::NAME));
@@ -286,7 +292,7 @@ impl<'r, T: HostType> TypeBuilder<'r, T> {
             let (Some(x), Some(y)) = (left.downcast_ref::<T>(), right.downcast_ref::<T>()) else {
                 return Err(missing_object(T::NAME));
             };
-            let same = f(x, y);
+            let same = f(cx, x, y);
             drop(left);
             drop(right);
             Ok(same.into_colibri(cx))
@@ -302,6 +308,11 @@ impl<'r, T: HostType> TypeBuilder<'r, T> {
     /// `Map` key or `Set` element never uses it (those are found by `==`). Has no effect on a
     /// class without [`TypeBuilder::eq`]. The closure must not run script code.
     pub fn hash<F: Fn(&T) -> u64 + 'static>(&mut self, f: F) -> &mut Self {
+        self.hash_cx(move |_, this| f(this))
+    }
+
+    /// [`TypeBuilder::hash`] for a closure that also reads the context.
+    pub fn hash_cx<F: Fn(&Ctx<'_>, &T) -> u64 + 'static>(&mut self, f: F) -> &mut Self {
         if self.hooks.hash.is_some() {
             self.problems
                 .push(format!("`{}` customises its `hash` twice", T::NAME));
@@ -315,7 +326,7 @@ impl<'r, T: HostType> TypeBuilder<'r, T> {
             let this = guard
                 .downcast_ref::<T>()
                 .ok_or_else(|| missing_object(T::NAME))?;
-            let number = f(this) as i64;
+            let number = f(cx, this) as i64;
             drop(guard);
             Ok(number.into_colibri(cx))
         }));
