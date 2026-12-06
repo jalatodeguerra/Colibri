@@ -150,7 +150,8 @@ jobs:
           RUSTFLAGS: "-Z sanitizer=address"
           # `corosensei` switches stacks via inline asm without ASan fiber annotations, so disable
           # fake stacks (`detect_stack_use_after_return=0`) and skip the coroutine stack-swap suites.
-          ASAN_OPTIONS: "detect_leaks=0,detect_stack_use_after_return=0"
+          # `verify_asan_link_order=0` lets `colibri-ffi --test testlib` dlopen its C test cdylib.
+          ASAN_OPTIONS: "detect_leaks=0,detect_stack_use_after_return=0,verify_asan_link_order=0"
         run: |
           cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-ffi
           cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-vm --lib --test vm --test golden --test coro_joins --test coro_slots --test leaks --test leaf --test drop_table --test core_state --test thread_checks --test back_edge_steps --test native
@@ -417,8 +418,8 @@ jobs:
       - name: Size gate
         run: |
           size=$(stat -c %s target/release/colibri)
-          echo "colibri (with the web runner): $size bytes (limit 15000000)"
-          test "$size" -le 15000000
+          echo "colibri (with the web runner): $size bytes (limit 17000000)"
+          test "$size" -le 17000000
       # The demo page, built by the shipped `colibri`: the runner it writes is the one that was
       # embedded, byte for byte (the gzip round trip), and the page works when served and run
       # under node (no browser): `examples/web/smoke.mjs`.

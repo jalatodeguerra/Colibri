@@ -410,7 +410,7 @@ enum CopyItem {
         dst: std::path::PathBuf,
     },
     Entry {
-        entry: std::fs::DirEntry,
+        entry: Box<std::fs::DirEntry>,
         dst: std::path::PathBuf,
     },
 }
@@ -434,7 +434,10 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<(), TypedError> {
                 entries.sort_by_key(|entry| entry.file_name());
                 for entry in entries.into_iter().rev() {
                     let to = dst.join(entry.file_name());
-                    stack.push(CopyItem::Entry { entry, dst: to });
+                    stack.push(CopyItem::Entry {
+                        entry: Box::new(entry),
+                        dst: to,
+                    });
                 }
             }
             CopyItem::Entry { entry, dst: to } => {
