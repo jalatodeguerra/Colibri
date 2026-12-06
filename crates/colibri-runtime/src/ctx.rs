@@ -159,6 +159,13 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Remaining bytes available under the `Vm`'s memory limit, or `None` when no limit is set.
+    /// Useful for bounding allocations or reads performed on a background thread before calling
+    /// [`Ctx::reserve_memory`].
+    pub fn memory_headroom(&self) -> Option<usize> {
+        self.eng.core().mem_headroom()
+    }
+
     /// Runs `work` on a background thread and returns its result, **without blocking the
     /// other coroutines**: inside a coroutine, the coroutine is suspended until the thread has
     /// finished and the scheduler resumes it on a later tick (the event loop sleeps until a

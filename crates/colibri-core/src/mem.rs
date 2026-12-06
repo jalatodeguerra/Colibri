@@ -710,6 +710,17 @@ impl MemAccount {
         limit != i64::MAX && used.saturating_add(extra) > limit.max(0) as u64
     }
 
+    /// Remaining bytes before the account's limit would be exceeded, or `None` when unlimited.
+    pub fn headroom(&self) -> Option<u64> {
+        let slot = lookup(self.tag)?;
+        let limit = slot.limit.load(Ordering::Relaxed);
+        if limit == i64::MAX {
+            return None;
+        }
+        let used = slot.measured().max(0) as u64;
+        Some((limit.max(0) as u64).saturating_sub(used))
+    }
+
     /// Whether an allocation went past the limit since it was set or cleared.
     #[inline]
     pub fn over(&self) -> bool {
