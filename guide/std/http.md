@@ -220,7 +220,7 @@ Sets the maximum response body size in bytes for buffered requests (`get`, `post
 fn set_allow_loopback(self, on: bool)
 ```
 
-Controls whether requests (and redirects or DNS resolutions) may target loopback addresses (`localhost`, `127.0.0.0/8`, `::1`); `true` by default.
+Controls whether requests (and redirects or DNS resolutions) may target loopback addresses (`localhost`, `127.0.0.0/8`, `::1`) and the unspecified address (`0.0.0.0`, `::`, and the legacy IPv4 spellings of them); `true` by default. With `false` a request to one of those is refused, also after a redirect and when a proxy is set. This is not protection against server-side request forgery (SSRF): it does not block private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`) or link-local addresses such as the cloud metadata address `169.254.169.254`. A program that fetches URLs chosen by someone else must check the address itself, or run where the network does not reach such hosts.
 
 #### `Client.get`
 
