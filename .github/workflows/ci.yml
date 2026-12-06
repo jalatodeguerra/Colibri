@@ -269,12 +269,13 @@ jobs:
     env:
       NATIVE_FEATURES: colibri-vm/native,colibri-vm/native-test-env,colibri-lang/native,colibri-lang/native-test-env
       # The runtime test files that run with every chunk compiled (`mutated_programs` is slow in a
-      # debug build and runs in the release steps).
+      # debug build and runs in the release steps; `native_diff` sets the mode itself and runs
+      # once, in the release fuzz step).
       RUNTIME_NATIVE_TESTS: >-
         --test budget --test coroutines --test leaks --test memory_limit --test memory_panic
         --test memory_used --test task_run_memory --test shared_memory --test channels_memory
         --test worker_memory --test debugger --test host_boundary --test arith_fuzz --test reload
-        --test callbacks --test native_diff
+        --test callbacks
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
