@@ -555,6 +555,75 @@ fn a_git_dependency_is_inside_the_built_program() {
     assert!(!dir.path("nowhere").exists());
 }
 
+/// Issue 190: a git dependency in a folder of its repository (`dir`), with a path dependency
+/// beside it, runs from the built program. Its checkout is in memory there: whether the
+/// package is inside the repository is a question about those paths, not about the disk.
+#[test]
+fn a_git_dependency_in_a_folder_of_its_repository_runs_from_the_built_program() {
+    let dir = Dir::new("gitdep-dir");
+    let repo = dir.path("repo");
+    fs::create_dir_all(repo.join("packages/greet")).unwrap();
+    fs::create_dir_all(repo.join("packages/words")).unwrap();
+    git(&dir, &repo, &["init", "--quiet", "-b", "main"]);
+    fs::write(
+        repo.join("packages/greet/colibri.toml"),
+        "[package]\nname = \"greet\"\n\n[dependencies]\nwords = { path = \"../words\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("packages/greet/lib.colibri"),
+        "import words\n\npub fn version() -> str => words.where()\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("packages/words/colibri.toml"),
+        "[package]\nname = \"words\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("packages/words/lib.colibri"),
+        "pub fn where() -> str => \"from a folder of the repository\"\n",
+    )
+    .unwrap();
+    git(&dir, &repo, &["add", "--all"]);
+    git(&dir, &repo, &["commit", "--quiet", "-m", "first"]);
+    let url = repo.to_string_lossy().replace('\\', "/");
+    dir.write(
+        "app/colibri.toml",
+        &format!(
+            "[package]\nname = \"app\"\n\n[dependencies]\ngreet = {{ git = \"{url}\", dir = \"packages/greet\" }}\n"
+        ),
+    );
+    dir.write(
+        "app/main.colibri",
+        "import greet\n\nfn main() {\n    print(greet.version())\n}\n",
+    );
+    let first = dir.colibri(&["run", "app"]);
+    assert_eq!(first.code, 0, "{}", first.stderr);
+    assert!(first.stdout.contains("from a folder of the repository"));
+    let made = dir.colibri(&["build", "app", "-o", &exe("gdapp")]);
+    assert_eq!(made.code, 0, "{}", made.stderr);
+    fs::remove_dir_all(dir.path("repo")).unwrap();
+    fs::remove_dir_all(dir.path("app")).unwrap();
+    fs::remove_dir_all(dir.path("home")).unwrap();
+    let mut cmd = Command::new(dir.path(&exe("gdapp")));
+    cmd.env_remove("COLIBRI_HOME")
+        .env("HOME", dir.path("nowhere"))
+        .env("XDG_CACHE_HOME", dir.path("nowhere"))
+        .env("LOCALAPPDATA", dir.path("nowhere"))
+        .current_dir(&dir.0);
+    let out = common::output_of(&mut cmd).unwrap();
+    assert_eq!(
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).trim()
+        ),
+        (Some(0), "from a folder of the repository"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 const WHERE: &str = r#"import os
 
 fn main() {

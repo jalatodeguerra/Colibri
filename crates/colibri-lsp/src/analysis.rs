@@ -148,6 +148,14 @@ impl SourceFs for Overlay<'_> {
         self.resolve(path)
     }
 
+    fn inside(&self, path: &Path, root: &Path) -> bool {
+        if self.disk {
+            DiskFs.inside(path, root)
+        } else {
+            self.resolve(path).starts_with(self.resolve(root))
+        }
+    }
+
     fn list(&self, dir: &Path) -> Vec<String> {
         let mut names = if self.disk {
             DiskFs.list(dir)
