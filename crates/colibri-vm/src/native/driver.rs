@@ -9,6 +9,9 @@
 //! context and raised again only after the native frames are gone. The same tests run without
 //! Miri as ordinary unit tests.
 //!
+//! Loading a program costs Miri minutes (the checker and the prelude), so every scenario runs in one
+//! test, over one machine; each scenario leaves the machine as it found it.
+//!
 //! CI: the `miri` job runs `cargo miri test -p colibri-vm --features native --lib native::driver`.
 
 use std::cell::Cell;
@@ -131,17 +134,15 @@ extern "C" fn fake_main(ctx: *mut NativeCtx, _entry: u32) -> u32 {
     }
 }
 
-#[test]
-fn a_call_through_the_helpers_survives_the_register_file_moving() {
-    let (mut m, p) = machine();
-    let (main, add) = (chunk(&m, &p, "main"), chunk(&m, &p, "add"));
+fn a_call_through_the_helpers_survives_the_register_file_moving(m: &mut Machine, p: &Program) {
+    let (main, add) = (chunk(m, p, "main"), chunk(m, p, "add"));
     *add.native.code.borrow_mut() = Some(code(fake_add, start_pc(&add), Vec::new()));
     let callee = p.fn_by_name("add").unwrap();
     // The arguments sit at the top of main's window, so the callee's window runs past it and the
     // push grows (moves) the register file.
     PLAN.set((callee.0, main.nregs - 2, 0));
-    let mut fiber = fiber_for(&mut m, &main);
-    let before = fiber.regs.as_ptr();
+    let mut fiber = fiber_for(m, &main);
+    let entries = m.native.stats.entries;
     let c = code(fake_main, 0, Vec::new());
     match m.run_native(&mut fiber, &c, 0) {
         Enter::Done(Value::Int(7)) => {}
@@ -149,19 +150,16 @@ fn a_call_through_the_helpers_survives_the_register_file_moving() {
     }
     assert!(fiber.frames.is_empty());
     assert!(fiber.regs.len() > usize::from(main.nregs));
-    // Not a claim about the allocator, only that the test had the chance to see a stale pointer.
-    let _ = before;
-    assert_eq!(m.native.stats.entries, 1);
+    assert_eq!(m.native.stats.entries, entries + 1);
+    *add.native.code.borrow_mut() = None;
 }
 
 /// `rt_call` that is refused (no code, no budget, no depth) has done nothing but write the
 /// arguments: no frame, no charge.
-#[test]
-fn a_refused_call_charges_nothing_and_pushes_nothing() {
-    let (mut m, p) = machine();
-    let (main, add) = (chunk(&m, &p, "main"), chunk(&m, &p, "add"));
+fn a_refused_call_charges_nothing_and_pushes_nothing(m: &mut Machine, p: &Program) {
+    let (main, add) = (chunk(m, p, "main"), chunk(m, p, "add"));
     let callee = p.fn_by_name("add").unwrap();
-    let mut fiber = fiber_for(&mut m, &main);
+    let mut fiber = fiber_for(m, &main);
     let base = main.nregs - 2;
     let desc = CallDesc {
         pc: 0,
@@ -170,12 +168,13 @@ fn a_refused_call_charges_nothing_and_pushes_nothing() {
         base,
         flush: Box::new([(base, Kind::Int), (base + 1, Kind::Int)]),
     };
-    let mut ctx = NativeCtx::new(&mut m, &mut fiber);
+    let mut ctx = NativeCtx::new(m, &mut fiber);
     ctx.put(0, 3);
     ctx.put(1, 4);
     // SAFETY: `ctx` is live and used through this pointer only while the helper runs.
     let ctx_ptr = &raw mut ctx;
     let budget = unsafe { *(*ctx_ptr).budget };
+    let depth = unsafe { (*(*ctx_ptr).machine).max_depth };
     // No native code for the callee.
     assert_eq!(unsafe { rt_call(ctx_ptr, &raw const desc) }, CALL_RERUN);
     // With code, but a budget that cannot pay the call.
@@ -196,7 +195,9 @@ fn a_refused_call_charges_nothing_and_pushes_nothing() {
         budget,
         "nor does a refused depth"
     );
+    unsafe { (*(*ctx_ptr).machine).max_depth = depth };
     drop(ctx);
+    *add.native.code.borrow_mut() = None;
     assert_eq!(fiber.frames.len(), 1);
     // The arguments were written into the window the callee would have had.
     assert!(matches!(fiber.regs[usize::from(base)], Value::Int(3)));
@@ -206,15 +207,13 @@ fn a_refused_call_charges_nothing_and_pushes_nothing() {
 /// The tag tests: `rt_entry` and `rt_load` take only the kind they were compiled for and change
 /// nothing when it is another; `rt_drop` clears a scalar and leaves a boxed value to the
 /// interpreter.
-#[test]
-fn the_helpers_test_tags_and_never_touch_a_boxed_value() {
-    let (mut m, p) = machine();
-    let main = chunk(&m, &p, "main");
-    let mut fiber = fiber_for(&mut m, &main);
+fn the_helpers_test_tags_and_never_touch_a_boxed_value(m: &mut Machine, p: &Program) {
+    let main = chunk(m, p, "main");
+    let mut fiber = fiber_for(m, &main);
     fiber.regs[0] = Value::Float(1.5);
     fiber.regs[1] = Value::str("boxed");
     fiber.regs[2] = Value::Int(9);
-    let mut ctx = NativeCtx::new(&mut m, &mut fiber);
+    let mut ctx = NativeCtx::new(m, &mut fiber);
     let ctx_ptr = &raw mut ctx;
     let entry = |preload: Vec<(u16, Kind)>| EntryDesc {
         pc: 0,
@@ -256,8 +255,7 @@ fn fake_return_mem_copy(ctx: *mut NativeCtx, _entry: u32) -> u32 {
 }
 
 /// `ReturnCopy` of a boxed register hands the entry a second owner and leaves the frame's.
-#[test]
-fn a_return_of_a_boxed_register_copies_or_moves_it() {
+fn a_return_of_a_boxed_register_copies_or_moves_it(m: &mut Machine, p: &Program) {
     extern "C" fn copy(ctx: *mut NativeCtx, e: u32) -> u32 {
         fake_return_mem_copy(ctx, e)
     }
@@ -269,10 +267,9 @@ fn a_return_of_a_boxed_register_copies_or_moves_it() {
         (copy as extern "C" fn(*mut NativeCtx, u32) -> u32, true),
         (take, false),
     ] {
-        let (mut m, p) = machine();
         // `ReturnCopy` is for a parameter, which the caller owns: `add`'s frame has two.
-        let add = chunk(&m, &p, "add");
-        let mut fiber = fiber_for(&mut m, &add);
+        let add = chunk(m, p, "add");
+        let mut fiber = fiber_for(m, &add);
         fiber.regs[1] = Value::str("kept");
         let c = code(func, 0, Vec::new());
         let Enter::Done(Value::Str(s)) = m.run_native(&mut fiber, &c, 0) else {
@@ -288,8 +285,7 @@ fn a_return_of_a_boxed_register_copies_or_moves_it() {
 
 /// A helper that fails by panicking parks the panic; whoever entered native code raises it once
 /// the native frame is gone, whatever status the code returned.
-#[test]
-fn a_panic_in_a_helper_is_parked_and_raised_by_the_entry() {
+fn a_panic_in_a_helper_is_parked_and_raised_by_the_entry(m: &mut Machine, p: &Program) {
     extern "C" fn bad(ctx: *mut NativeCtx, _entry: u32) -> u32 {
         // SAFETY: as in `fake_add`. The register does not exist: the helper's index panics.
         let ok = unsafe { rt_load(ctx, 1_000_000, Kind::Int as u32) };
@@ -298,9 +294,8 @@ fn a_panic_in_a_helper_is_parked_and_raised_by_the_entry() {
         assert!(unsafe { (*ctx).panic.is_some() });
         EXIT
     }
-    let (mut m, p) = machine();
-    let main = chunk(&m, &p, "main");
-    let mut fiber = fiber_for(&mut m, &main);
+    let main = chunk(m, p, "main");
+    let mut fiber = fiber_for(m, &main);
     let c = code(bad, 0, Vec::new());
     let raised = catch_unwind(AssertUnwindSafe(|| {
         let _ = m.run_native(&mut fiber, &c, 0);
@@ -311,8 +306,7 @@ fn a_panic_in_a_helper_is_parked_and_raised_by_the_entry() {
 
 /// An exit writes the registers native code held into the frame that was running, sets its pc,
 /// and counts a deopt on the entry.
-#[test]
-fn an_exit_writes_back_registers_and_the_pc() {
+fn an_exit_writes_back_registers_and_the_pc(m: &mut Machine, p: &Program) {
     extern "C" fn leave(ctx: *mut NativeCtx, _entry: u32) -> u32 {
         // SAFETY: as in `fake_add`: the exit table of the code has an exit 1 with two registers.
         unsafe {
@@ -322,24 +316,39 @@ fn an_exit_writes_back_registers_and_the_pc() {
         }
         EXIT
     }
-    let (mut m, p) = machine();
-    let main = chunk(&m, &p, "main");
-    let mut fiber = fiber_for(&mut m, &main);
+    let main = chunk(m, p, "main");
+    let mut fiber = fiber_for(m, &main);
     let exit = ExitDesc {
         pc: 1,
         deopt: true,
         flush: Box::new([(0, Kind::Int), (1, Kind::Float)]),
     };
+    let (exits, deopts) = (m.native.stats.exits, m.native.stats.deopts);
     let c = code(leave, 0, vec![exit]);
     assert!(matches!(m.run_native(&mut fiber, &c, 0), Enter::Resume));
     assert!(matches!(fiber.regs[0], Value::Int(42)));
     assert!(matches!(fiber.regs[1], Value::Float(x) if x == 1.25));
     assert_eq!(fiber.frames[0].pc, 1);
-    assert_eq!((m.native.stats.exits, m.native.stats.deopts), (1, 1));
+    assert_eq!(
+        (m.native.stats.exits - exits, m.native.stats.deopts - deopts),
+        (1, 1)
+    );
     assert_eq!(c.entries[0].deopts.get(), 1);
     // `activate` leaves a returned frame alone.
     let _ = (
         activate as fn(&mut NativeCtx, &NativeCode, u32) -> u32,
         RETURNED,
     );
+}
+
+/// Every scenario, over one machine.
+#[test]
+fn the_helpers_drive_clean() {
+    let (mut m, p) = machine();
+    a_call_through_the_helpers_survives_the_register_file_moving(&mut m, &p);
+    a_refused_call_charges_nothing_and_pushes_nothing(&mut m, &p);
+    the_helpers_test_tags_and_never_touch_a_boxed_value(&mut m, &p);
+    a_return_of_a_boxed_register_copies_or_moves_it(&mut m, &p);
+    a_panic_in_a_helper_is_parked_and_raised_by_the_entry(&mut m, &p);
+    an_exit_writes_back_registers_and_the_pc(&mut m, &p);
 }

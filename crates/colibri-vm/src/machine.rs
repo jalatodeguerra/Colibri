@@ -45,6 +45,8 @@ pub struct NativeStats {
     pub deopts: u64,
     /// Chunks the compiler declined.
     pub declined: u64,
+    /// Compilations that panicked (the tier is off for the machine afterwards). Always a bug.
+    pub panicked: u64,
     /// Instructions native code started (counted only by code compiled with the test
     /// instrumentation, see `Machine::set_native_instrument`; an instruction that then left
     /// native code at its own pc, to be run again by the interpreter, is counted too).

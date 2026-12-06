@@ -51,6 +51,9 @@ fn compare(src: &str, budget: Option<u64>, depth: usize) -> (Outcome, NativeStat
         "native=off does nothing native"
     );
     let (on, stats) = run(src, NativeMode::Always, budget, depth);
+    // The compiler never panics: a panic is caught and turns the tier off, which a comparison of
+    // results would not see.
+    assert_eq!(stats.panicked, 0, "the compiler panicked: {src}");
     same(
         &off,
         &on,
@@ -645,4 +648,33 @@ fn main() {
     for budget in 0..=o.steps + 1 {
         compare(src, Some(budget), 10_000);
     }
+}
+
+/// The analysis keeps the states it gave an instruction the first time it was reached. When the
+/// state of the instruction before it grows (a value that came back from a call at the loop's
+/// head is no scalar any more), that instruction becomes an exit and the code after it is not
+/// reachable, but the old state said it was: the lowering then met an instruction with a state and
+/// no block, which panicked in the compiler (and turned the tier off for the machine).
+/// Found by `native_diff.rs`.
+#[test]
+fn code_that_only_a_stale_state_reached_does_not_stop_the_compiler() {
+    let src = "fn g(a: int, b: int) -> int { return a + b + 1 }
+fn f(mut p0: int, mut p1: int) -> int {
+    for i in 0..p0 % 9 {
+        p1 = g(p0, i)
+    }
+    p0 = 8
+    let v = p1
+    return (p0 % 1000) * (v % 1000)
+}
+fn main() {
+    let mut t = 0
+    for i in 0..24 { t = (t + f(i, 1)) % 100000 }
+    print(t)
+}
+";
+    let (o, stats) = compare(src, None, 10_000);
+    assert!(o.panic.is_none(), "{:?}", o.panic);
+    assert_eq!(stats.panicked, 0, "the compiler panicked: {stats:?}");
+    assert!(stats.entries > 0, "{stats:?}");
 }

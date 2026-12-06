@@ -348,6 +348,7 @@ mod totals {
     pub static DEOPTS: AtomicU64 = AtomicU64::new(0);
     pub static DECLINED: AtomicU64 = AtomicU64::new(0);
     pub static INSNS: AtomicU64 = AtomicU64::new(0);
+    pub static PANICKED: AtomicU64 = AtomicU64::new(0);
 
     pub fn add(s: &super::NativeStats) {
         COMPILED.fetch_add(s.compiled, Relaxed);
@@ -356,6 +357,7 @@ mod totals {
         DEOPTS.fetch_add(s.deopts, Relaxed);
         DECLINED.fetch_add(s.declined, Relaxed);
         INSNS.fetch_add(s.insns, Relaxed);
+        PANICKED.fetch_add(s.panicked, Relaxed);
     }
 }
 
@@ -382,6 +384,7 @@ pub fn native_totals() -> NativeStats {
             deopts: totals::DEOPTS.load(Relaxed),
             declined: totals::DECLINED.load(Relaxed),
             insns: totals::INSNS.load(Relaxed),
+            panicked: totals::PANICKED.load(Relaxed),
         }
     }
     #[cfg(not(feature = "native-test-env"))]
@@ -689,6 +692,7 @@ impl Machine {
             Err(_) => {
                 // The compiler or the code loader panicked (the cache flush of an aarch64
                 // sandbox, say): no native code for this machine.
+                self.native.stats.panicked += 1;
                 self.native.off = true;
                 None
             }

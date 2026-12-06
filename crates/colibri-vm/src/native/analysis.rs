@@ -754,6 +754,24 @@ impl<'a> Analysis<'a> {
                 }
             }
         }
+        // A state that came from an instruction whose own state grew afterwards (so that it no
+        // longer goes on, because it is an exit now) is stale: nothing reaches that code. Lowering
+        // needs "has a state" to mean "control gets here", so what the final states do not reach
+        // loses its state.
+        let mut reached = vec![false; self.ops.len()];
+        let mut stack: Vec<usize> = entries.iter().map(|e| e.0).collect();
+        while let Some(pc) = stack.pop() {
+            if std::mem::replace(&mut reached[pc], true) {
+                continue;
+            }
+            let pre = self.pre[pc].clone().expect("a state");
+            stack.extend(self.step(pc, &pre).edges.into_iter().map(|(t, _)| t));
+        }
+        for (pc, reached) in reached.into_iter().enumerate() {
+            if !reached {
+                self.pre[pc] = None;
+            }
+        }
         Ok(())
     }
 }

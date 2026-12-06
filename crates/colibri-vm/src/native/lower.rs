@@ -595,7 +595,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                 self.b.switch_to_block(blk);
                 open = true;
             }
-            debug_assert!(open, "an instruction native code reaches has no block");
+            debug_assert!(
+                open,
+                "an instruction native code reaches has no block: {pc} {:?}",
+                self.an.ops[pc]
+            );
             let step = self.an.step(pc, &pre);
             open = self.op(pc, &pre, &step);
             // An instruction that falls through to a leader jumps there at the top of the next
