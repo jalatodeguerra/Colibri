@@ -8,3 +8,6 @@ repository.workspace = true
 
 [dependencies]
 colibri-runtime = { path = "../colibri-runtime", default-features = false }
+
+[lints]
+workspace = true

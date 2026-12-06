@@ -823,10 +823,17 @@ fn validate(file: &ast::File) -> Result<(), (u32, String)> {
                 }
                 ast::StructKind::Class => {
                     check_attrs(item, &["host", "deprecated"])?;
-                    if !item.attrs.iter().any(|a| a.name.name == "host") {
+                    let host_count = item.attrs.iter().filter(|a| a.name.name == "host").count();
+                    if host_count == 0 {
                         return Err((
                             item.span.start,
                             "a class here must be a `@host class`".into(),
+                        ));
+                    }
+                    if host_count > 1 {
+                        return Err((
+                            item.span.start,
+                            "a class takes at most one `@host` attribute".into(),
                         ));
                     }
                     if !s.fields.is_empty() || !s.generics.is_empty() {
@@ -1062,11 +1069,34 @@ fn check_attr_list(attrs: &[ast::Attr], allowed: &[&str]) -> Result<(), (u32, St
                     "`@deprecated` takes at most one argument, a plain string".to_string(),
                 ));
             }
+        } else if name == "host" {
+            let valid = match attr.args.as_slice() {
+                [] => true,
+                [arg] => matches!(&arg.kind, ExprKind::Ident(id) if id.name == "shared"),
+                _ => false,
+            };
+            if !valid {
+                return Err((
+                    attr.span.start,
+                    "`@host` takes no arguments or `shared` (`@host(shared)`)".to_string(),
+                ));
+            }
         } else if !attr.args.is_empty() {
             return Err((attr.span.start, format!("`@{name}` takes no arguments")));
         }
     }
     Ok(())
+}
+
+/// Whether a host class declaration carries `@host(shared)`.
+pub(crate) fn is_shared_host(item: &ast::Item) -> bool {
+    item.attrs.iter().any(|a| {
+        a.name.name == "host"
+            && matches!(
+                a.args.as_slice(),
+                [arg] if matches!(&arg.kind, ExprKind::Ident(id) if id.name == "shared")
+            )
+    })
 }
 
 /// The capability a function item requires, if it has `@requires(cap)`.

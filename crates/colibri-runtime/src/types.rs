@@ -297,7 +297,7 @@ pub(crate) enum TypeDecl {
         local: bool,
     },
     /// A class of host objects. Its methods are in [`TypeRegistry::classes`].
-    Class { name: String },
+    Class { name: String, shared: bool },
 }
 
 impl TypeDecl {
@@ -310,7 +310,7 @@ impl TypeDecl {
         match self {
             TypeDecl::Struct { name, .. }
             | TypeDecl::Enum { name, .. }
-            | TypeDecl::Class { name } => name,
+            | TypeDecl::Class { name, .. } => name,
         }
     }
 }
@@ -1259,6 +1259,7 @@ impl TypeRegistry {
         self.define_as(
             TypeDecl::Class {
                 name: name.to_string(),
+                shared: false,
             },
             false,
             None,
@@ -1278,12 +1279,22 @@ impl TypeRegistry {
             module: self.current_module.clone(),
             methods: Vec::new(),
             hooks: crate::class::ClassHooks::default(),
+            shared: None,
         });
         let mut builder = TypeBuilder::<T>::new(self);
         T::describe(&mut builder);
-        let (methods, hooks) = builder.finish();
+        let (methods, hooks, shared) = builder.finish();
         self.classes[index].methods = methods;
         self.classes[index].hooks = hooks;
+        self.classes[index].shared = shared;
+        if shared.is_some()
+            && let Some(i) = self.find_decl(&current, name)
+            && let TypeDecl::Class {
+                shared: is_shared, ..
+            } = &mut self.decls[i]
+        {
+            *is_shared = true;
+        }
         // Set last: the classes its methods mention were described (and noted) on the way.
         self.last_class = Some(index);
         TypeDesc::Host(name.to_string())
@@ -1410,6 +1421,8 @@ pub(crate) struct ClassEntry {
     pub methods: Vec<MethodEntry>,
     /// The `Show` text and `==` of its objects, when the class customises them.
     pub hooks: crate::class::ClassHooks,
+    /// Present when the class called [`TypeBuilder::shared`] (`@host(shared)`).
+    pub shared: Option<crate::class::SharedHooks>,
 }
 
 /// Inherent methods and static functions registered on a value struct or enum.

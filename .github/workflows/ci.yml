@@ -129,9 +129,38 @@ jobs:
           components: miri
       - uses: Swatinem/rust-cache@v2
       - run: "cargo miri test -p colibri-core --lib mem::"
+      - run: "cargo miri test -p colibri-core --lib heap::"
+      - run: "cargo miri test -p colibri-core --lib value::"
+      - run: "cargo miri test -p colibri-core --lib ordered::"
       # The helpers that native code calls (`colibri-vm/src/native/driver.rs`): Rust stands in for the
       # machine code, since Miri cannot run it. About two minutes under Miri.
       - run: "cargo miri test -p colibri-vm --features native --lib native::driver"
+
+  # AddressSanitizer and ThreadSanitizer on unsafe/FFI/allocator/concurrency-sensitive crates.
+  # `--target` keeps RUSTFLAGS off proc-macros and build scripts; `-Z build-std` instruments `std`.
+  sanitizers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-11-02
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+      - name: AddressSanitizer (colibri-ffi, colibri-vm)
+        env:
+          RUSTFLAGS: "-Z sanitizer=address"
+          ASAN_OPTIONS: "detect_leaks=0"
+        run: |
+          cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-ffi
+          cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-vm
+      - name: ThreadSanitizer (colibri-core mem::, colibri-runtime task_run & channels)
+        env:
+          RUSTFLAGS: "-Z sanitizer=thread"
+        run: |
+          cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-core --lib mem::
+          cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-runtime --test task_run --test channels
 
   # The web runner (`colibri.wasm`, `colibri.js`): built for the web and run in node, on a fake
   # `requestAnimationFrame` and `setTimeout` with a virtual clock, with golden programs from

@@ -88,6 +88,8 @@ impl<'a> Checker<'a> {
                             StructKind::Class if host => TypeDefKind::HostClass,
                             StructKind::Class => TypeDefKind::Class { fields },
                         };
+                        self.types[id.0 as usize].shared_host =
+                            host && s.kind == StructKind::Class && crate::host::is_shared_host(item);
                         self.note_repr_attrs(id, item, s.kind == StructKind::Class);
                         self.declare_deprecation(DeprKey::Type(id), &s.name.name, &item.attrs);
                     }
@@ -311,6 +313,7 @@ impl<'a> Checker<'a> {
             // What a named host module declares is that module's own.
             module: self.declaring_host_module(),
             open: false,
+            shared_host: false,
             kind: TypeDefKind::Struct { fields: Vec::new() },
         });
         self.type_extra.push(TypeExtra {

@@ -236,6 +236,9 @@ pub struct TypeDef {
     /// (`@module enum Error`): it is *open*, the module may add variants, so a `match` outside
     /// it needs a catch-all arm (DESIGN §10.2).
     pub open: bool,
+    /// A host class marked `@host(shared)`: its values are immutable `Send + Sync` handles that
+    /// may cross thread boundaries (`task.run`, `Channel`, `Shared`, `Mutex`).
+    pub shared_host: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -375,6 +378,11 @@ impl TypeDef {
     /// A class of the embedding program.
     pub fn is_host_class(&self) -> bool {
         matches!(self.kind, TypeDefKind::HostClass)
+    }
+
+    /// A host class marked `@host(shared)` that can safely cross thread boundaries.
+    pub fn is_shared_host_class(&self) -> bool {
+        self.shared_host && matches!(self.kind, TypeDefKind::HostClass)
     }
 }
 

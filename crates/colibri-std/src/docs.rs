@@ -706,7 +706,7 @@ const REGEX: Table = &[
     ("Match.end", "The offset after its last byte."),
     (
         "Regex",
-        "A compiled pattern, from `compile`. The syntax is the one of the Rust `regex` crate; it takes time linear in the text and has no look-around and no back-references. Copies of a `Regex` share it. A `Regex` cannot be sent to a task: compile the pattern inside the task, once for each task.",
+        "A compiled pattern, from `compile`. The syntax is the one of the Rust `regex` crate; it takes time linear in the text and has no look-around and no back-references. Copies of a `Regex` share it, and compiled patterns are thread-safe: a `Regex` can be captured by `task.run`, returned from a task, sent through a `Channel`, or stored in `Shared` without recompiling.",
     ),
     (
         "Regex.is_match",

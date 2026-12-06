@@ -8,8 +8,10 @@
 //! into the script that reaches the same object finds the borrow and panics with a defined
 //! message instead of aliasing a `&mut`.
 
+use std::any::Any;
 use std::marker::PhantomData;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use colibri_core::host::HostFault;
 use colibri_core::hostheap::HostGuard;
@@ -135,8 +137,31 @@ pub struct TypeBuilder<'r, T: HostType> {
     reg: &'r mut TypeRegistry,
     methods: Vec<MethodEntry>,
     hooks: ClassHooks,
+    shared: Option<SharedHooks>,
+    has_mut_method: bool,
     problems: Vec<String>,
     _class: PhantomData<fn(T)>,
+}
+
+pub(crate) type SharedPayload = Arc<dyn Any + Send + Sync>;
+pub(crate) type SharedExtractFn = fn(&HostGuard) -> Option<(usize, SharedPayload)>;
+pub(crate) type SharedInstallFn = fn(&SharedPayload) -> Option<Box<dyn Any>>;
+
+/// Hooks for a `@host(shared)` host class that can cross thread boundaries (`task.run`,
+/// `Channel`, `Shared`, `Mutex`).
+#[derive(Clone, Copy)]
+pub(crate) struct SharedHooks {
+    pub name: &'static str,
+    pub extract: SharedExtractFn,
+    pub install: SharedInstallFn,
+}
+
+impl std::fmt::Debug for SharedHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedHooks")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a class customises beyond its methods: the text `print` and `"{x}"` give for an
@@ -160,21 +185,62 @@ impl std::fmt::Debug for ClassHooks {
     }
 }
 
+fn extract_shared<T: Send + Sync + Clone + 'static>(
+    guard: &HostGuard,
+) -> Option<(usize, Arc<dyn Any + Send + Sync>)> {
+    let this = guard.downcast_ref::<T>()?;
+    let addr = (this as *const T).cast::<()>() as usize;
+    Some((addr, Arc::new(this.clone())))
+}
+
+fn install_shared<T: Send + Sync + Clone + 'static>(
+    arc: &Arc<dyn Any + Send + Sync>,
+) -> Option<Box<dyn Any>> {
+    let this = arc.downcast_ref::<T>()?;
+    Some(Box::new(this.clone()))
+}
+
 impl<'r, T: HostType> TypeBuilder<'r, T> {
     pub(crate) fn new(reg: &'r mut TypeRegistry) -> Self {
         TypeBuilder {
             reg,
             methods: Vec::new(),
             hooks: ClassHooks::default(),
+            shared: None,
+            has_mut_method: false,
             problems: Vec::new(),
             _class: PhantomData,
         }
     }
 
     /// The methods collected, after reporting every problem to the registry.
-    pub(crate) fn finish(self) -> (Vec<MethodEntry>, ClassHooks) {
+    pub(crate) fn finish(self) -> (Vec<MethodEntry>, ClassHooks, Option<SharedHooks>) {
         self.reg.conflicts.extend(self.problems);
-        (self.methods, self.hooks)
+        (self.methods, self.hooks, self.shared)
+    }
+
+    /// Marks this host class as thread-shareable (`@host(shared)`): values of the class can
+    /// cross to thread tasks (`task.run`), through `Channel[T]`, and into `Shared[T]` and
+    /// `Mutex[T]` without cloning or losing host-type identity.
+    ///
+    /// Shared host classes cannot have `&mut self` methods (`TypeBuilder::method_mut`), so
+    /// concurrent threads can only invoke `&self` methods on the shared value.
+    pub fn shared(&mut self) -> &mut Self
+    where
+        T: Send + Sync + Clone,
+    {
+        if self.has_mut_method && self.shared.is_none() {
+            self.problems.push(format!(
+                "the shared host class `{}` cannot have `&mut self` methods",
+                T::NAME
+            ));
+        }
+        self.shared = Some(SharedHooks {
+            name: T::NAME,
+            extract: extract_shared::<T>,
+            install: install_shared::<T>,
+        });
+        self
     }
 
     /// The text of an object of the class for `print(x)`, `"{x}"` and every other place a
@@ -298,6 +364,13 @@ impl<'r, T: HostType> TypeBuilder<'r, T> {
         params: [&str; N],
         f: F,
     ) -> &mut Self {
+        if self.shared.is_some() && !self.has_mut_method {
+            self.problems.push(format!(
+                "the shared host class `{}` cannot have `&mut self` methods",
+                T::NAME
+            ));
+        }
+        self.has_mut_method = true;
         let sig = F::sig(self.reg);
         self.add(name, &params, sig, true, f.into_raw());
         self
@@ -336,6 +409,15 @@ impl<'r, T: HostType> TypeBuilder<'r, T> {
     {
         let mut eb = ExportBuilder::<T>::new(self.reg);
         f(&mut eb);
+        if eb.has_mut_method {
+            if self.shared.is_some() && !self.has_mut_method {
+                self.problems.push(format!(
+                    "the shared host class `{}` cannot have `&mut self` methods",
+                    <T as HostType>::NAME
+                ));
+            }
+            self.has_mut_method = true;
+        }
         self.methods.extend(eb.methods);
         self.problems.extend(eb.problems);
     }
@@ -567,6 +649,7 @@ impl<'r, T: FromColibri + IntoColibri + 'static> ValueBuilder<'r, T> {
 pub struct ExportBuilder<'r, T: ExportTarget> {
     reg: &'r mut TypeRegistry,
     methods: Vec<MethodEntry>,
+    has_mut_method: bool,
     problems: Vec<String>,
     _target: PhantomData<fn(T)>,
 }
@@ -576,6 +659,7 @@ impl<'r, T: ExportTarget> ExportBuilder<'r, T> {
         ExportBuilder {
             reg,
             methods: Vec::new(),
+            has_mut_method: false,
             problems: Vec::new(),
             _target: PhantomData,
         }
@@ -643,6 +727,7 @@ impl<'r, T: ExportTarget> ExportBuilder<'r, T> {
             ));
             return self;
         }
+        self.has_mut_method = true;
         let sig = F::sig(self.reg);
         add_method_entry(
             &mut self.methods,

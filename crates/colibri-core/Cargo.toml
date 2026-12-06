@@ -10,5 +10,8 @@ publish = false
 [dependencies]
 colibri-syntax = { path = "../colibri-syntax" }
 colibri-check = { path = "../colibri-check" }
-memchr = "2.8.3"
+memchr = { workspace = true }
 smallvec = "1.15"
+
+[lints]
+workspace = true

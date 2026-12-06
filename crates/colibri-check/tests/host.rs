@@ -597,4 +597,115 @@ fn main() {
     assert!(empty_err.contains("at least one field"), "{empty_err}");
 }
 
+#[test]
+fn shared_host_classes_round_trip_and_reject_invalid_host_args() {
+    let body = "\
+@host class Plain {}\n\
+@host(shared) class SharedPattern {}\n\
+impl SharedPattern {\n    fn compile(s: str) -> SharedPattern\n    fn matches(self, text: str) -> bool\n}\n\
+";
+    let full = format!(
+        "{}\n{}\n{body}",
+        colibri_check::host::GENERATED,
+        header_line("host", &body_hash(body), &[])
+    );
+    let env = HostEnv::from_text(&full).expect("@host(shared) parses");
+    assert_eq!(env.canonical_texts(), [full]);
 
+    // Plain `@host class` keeps the exact same ABI hash as before, while `@host(shared)` differs.
+    let plain_only = "@host class SharedPattern {}\n";
+    let shared_only = "@host(shared) class SharedPattern {}\n";
+    assert_ne!(body_hash(plain_only), body_hash(shared_only));
+
+    for bad in [
+        "@host(foo) class Bad {}\n",
+        "@host(\"shared\") class Bad {}\n",
+        "@host(shared, extra) class Bad {}\n",
+        "@host @host(shared) class Bad {}\n",
+    ] {
+        assert!(HostEnv::from_text(&interface(bad)).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn shared_host_classes_are_sendable_while_plain_host_classes_are_refused() {
+    let body = "\
+@host class Conn {}\n\
+impl Conn {\n    fn open() -> Conn\n}\n\
+@host(shared) class Pattern {}\n\
+impl Pattern {\n    fn compile(s: str) -> Pattern\n    fn matches(self, text: str) -> bool\n}\n\
+struct Bundle { pat: Pattern }\n\
+struct BadBundle { conn: Conn }\n\
+";
+    let env = HostEnv::from_text(&interface(body)).expect("interface parses");
+
+    // Capturing, returning, Channel[Pattern], ch.send without clone, Shared, and Mutex all check.
+    let (program, errors) = check(
+        r#"
+fn main() -> Result[()] {
+    let pat = Pattern.compile("abc")
+    let t = task.run(fn() -> Pattern {
+        let _ok = pat.matches("abcdef")
+        return pat
+    })
+    let back = t.join()?
+    let ch = Channel[Pattern]()
+    ch.send(back)
+    let _recv = ch.recv()
+    let ch_struct = Channel[Bundle]()
+    ch_struct.send(Bundle { pat: pat })
+    let s = Shared(pat)
+    let t2 = task.run(fn() => s.get().matches("abc"))
+    let _r2 = t2.join()?
+    let m = Mutex(pat)
+    let _r3 = m.get().matches("abc")
+    return ok(())
+}
+"#,
+        &env,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    let program = program.expect("checks");
+    let pat_def = program
+        .types
+        .iter()
+        .find(|t| t.name == "Pattern")
+        .expect("Pattern type");
+    assert!(pat_def.is_shared_host_class());
+    let conn_def = program
+        .types
+        .iter()
+        .find(|t| t.name == "Conn")
+        .expect("Conn type");
+    assert!(!conn_def.is_shared_host_class());
+
+    // Plain `@host class Conn` is still refused at every thread boundary.
+    for (src, wanted) in [
+        (
+            "fn main() {\n    let c = Conn.open()\n    let _t = task.run(fn() => c)\n}\n",
+            "`closure.c` is a `Conn`, which cannot be sent to another thread",
+        ),
+        (
+            "fn main() {\n    let _t = task.run(fn() => Conn.open())\n}\n",
+            "the result of the task is a `Conn`, which cannot be sent to another thread",
+        ),
+        (
+            "fn main() {\n    let _ch = Channel[Conn]()\n}\n",
+            "the element type of the channel is a `Conn`, which cannot be sent to another thread",
+        ),
+        (
+            "fn main() {\n    let _s = Shared(Conn.open())\n}\n",
+            "the value of a `Shared` is a `Conn`, which cannot be sent to another thread",
+        ),
+        (
+            "fn main() {\n    let _b = Shared(BadBundle { conn: Conn.open() })\n}\n",
+            "`BadBundle.conn` is a `Conn`, which cannot be sent to another thread",
+        ),
+    ] {
+        let (_, errors) = check(src, &env);
+        assert!(
+            errors.iter().any(|e| e.contains(wanted)),
+            "wanted `{wanted}` for {src:?}: {errors:?}"
+        );
+    }
+}

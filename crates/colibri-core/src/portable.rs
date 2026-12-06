@@ -373,6 +373,14 @@ pub struct Unnamed;
 
 impl SendEnv for Unnamed {}
 
+/// Closure signature used by [`SharedHostExtractor`].
+pub type SharedHostExtractorFn =
+    Box<dyn Fn(&Core, &crate::hostheap::HostRef) -> Option<Arc<dyn CrossesAsIs>>>;
+
+/// Hook stored in [`Core`] host state (`Core::insert_state`) by `colibri-runtime` so
+/// `@host(shared)` host objects can cross threads through [`Portable::Handle`].
+pub struct SharedHostExtractor(pub SharedHostExtractorFn);
+
 impl SendEnv for Core {
     fn reserve(&self, bytes: usize) -> bool {
         Core::mem_reserve(self, bytes)
@@ -385,7 +393,19 @@ impl SendEnv for Core {
         if let Some(mutex) = self.mutex_of(v) {
             return Some(Arc::new(crate::mutex::MutexHandle(mutex)));
         }
-        Some(Arc::new(crate::shared::SharedHandle(self.shared_of(v)?)))
+        if let Some(shared) = self.shared_of(v) {
+            return Some(Arc::new(crate::shared::SharedHandle(shared)));
+        }
+        if let Value::Host(r) = v
+            && let Some(extractor) = self
+                .host
+                .state
+                .get(&std::any::TypeId::of::<SharedHostExtractor>())
+                .and_then(|b| b.downcast_ref::<SharedHostExtractor>())
+        {
+            return (extractor.0)(self, r);
+        }
+        None
     }
 
     fn type_name(&self, ty: TypeId) -> String {
@@ -1432,16 +1452,18 @@ impl Rebuild<'_> {
     /// class object is dropped without being released. User `Drop` hooks do not run, because no
     /// program has seen these objects.
     fn abandon(&mut self) {
+        let built = std::mem::take(&mut self.built);
         let mut taken: Vec<Value> = Vec::new();
-        for v in self.built.values() {
+        let mut hosts: Vec<Rc<crate::hostheap::HostRef>> = Vec::new();
+        for v in built.into_values() {
             match v {
                 Value::Obj(o) => {
                     // A channel handle made for the copy lets go of its channel.
-                    if let Some(id) = crate::chan::chan_id_of(o) {
+                    if let Some(id) = crate::chan::chan_id_of(&o) {
                         self.core.chan_died(id);
-                    } else if let Some(id) = crate::shared::shared_id_of(o) {
+                    } else if let Some(id) = crate::shared::shared_id_of(&o) {
                         self.core.shared_died(id);
-                    } else if let Some(id) = crate::mutex::mutex_id_of(o) {
+                    } else if let Some(id) = crate::mutex::mutex_id_of(&o) {
                         self.core.mutex_died(id);
                     }
                     taken.extend(o.take_fields());
@@ -1450,13 +1472,18 @@ impl Rebuild<'_> {
                 Value::Map(m) => taken.extend(m.take_all().into_iter().flat_map(|(k, v)| [k, v])),
                 Value::Set(s) => taken.extend(s.take_all()),
                 Value::Cell(c) => taken.push(c.take()),
+                Value::Host(r) => hosts.push(r),
                 _ => {}
             }
         }
         // Every object that can be changed is in `built`, so each has been flagged released before
         // anything it held is dropped.
         drop(taken);
-        self.built.clear();
+        for r in hosts {
+            if Rc::strong_count(&r) == 1 {
+                self.core.free_host_object(&r);
+            }
+        }
     }
 }
 

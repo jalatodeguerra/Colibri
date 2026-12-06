@@ -65,7 +65,8 @@ impl IntoColibri for Match {
 }
 
 /// A compiled pattern (`regex.Regex` in scripts).
-struct Regex(regex::Regex);
+#[derive(Clone)]
+struct Regex(std::sync::Arc<regex::Regex>);
 
 /// The groups of one match (`regex.Captures`): group 0 is the whole match.
 struct Captures {
@@ -189,6 +190,7 @@ impl HostType for Regex {
     const NAME: &'static str = "Regex";
 
     fn describe(d: &mut TypeBuilder<'_, Self>) {
+        d.shared();
         d.method("is_match", ["s"], |this: &Regex, s: String| {
             this.0.is_match(&s)
         });
@@ -264,7 +266,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             let compiled = regex::RegexBuilder::new(&pattern)
                 .size_limit(10 << 20)
                 .build()
-                .map(Regex)
+                .map(|r| Regex(std::sync::Arc::new(r)))
                 .map_err(|e| {
                     let kind = match e {
                         regex::Error::CompiledTooBig(_) => Kind::TooBig,

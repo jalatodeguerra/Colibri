@@ -237,6 +237,9 @@ impl Checker<'_> {
                     return Ok(());
                 };
                 if matches!(def.kind, TypeDefKind::HostClass) {
+                    if def.shared_host {
+                        return Ok(());
+                    }
                     return refuse(self, path, Refusal::Host(def.display_name().into_owned()));
                 }
                 // A type that holds itself (a list of its own kind) is looked at once, and one
@@ -363,7 +366,8 @@ impl Checker<'_> {
                     .zip(args.iter().cloned())
                     .collect();
                 match &def.kind {
-                    TypeDefKind::Class { .. } | TypeDefKind::HostClass => true,
+                    TypeDefKind::Class { .. } => true,
+                    TypeDefKind::HostClass => !def.shared_host,
                     TypeDefKind::Struct { fields } => fields
                         .iter()
                         .any(|f| self.holds_ref_walk(&f.ty.subst(&map), done)),
@@ -590,6 +594,7 @@ mod tests {
             params: Vec::new(),
             module: None,
             open: false,
+            shared_host: false,
             kind: TypeDefKind::Struct {
                 fields: vec![
                     FieldDef {

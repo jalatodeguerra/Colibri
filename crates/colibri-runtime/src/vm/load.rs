@@ -109,6 +109,48 @@ impl Vm {
                 },
             );
         }
+        let mut shared_classes = HashMap::new();
+        for c in &self.registry.classes {
+            let Some(hooks) = c.shared else {
+                continue;
+            };
+            let module = c.module.as_deref().unwrap_or(DEFAULT_MODULE);
+            let Some(ty) = self.engine.core().host_type_in(module, &c.name) else {
+                continue;
+            };
+            shared_classes.insert(
+                ty,
+                SharedClassInfo {
+                    any: c.any,
+                    module: module.to_string(),
+                    hooks,
+                },
+            );
+        }
+        if shared_classes.is_empty() {
+            self.engine
+                .core_mut()
+                .remove_state::<colibri_core::portable::SharedHostExtractor>();
+        } else {
+            self.engine
+                .core_mut()
+                .insert_state(colibri_core::portable::SharedHostExtractor(Box::new(
+                    move |core, r| {
+                        let info = shared_classes.get(&r.ty)?;
+                        let guard = core
+                            .host_borrow(None, r.index, r.generation, info.any, false)
+                            .ok()?;
+                        let (addr, payload) = (info.hooks.extract)(&guard)?;
+                        Some(Arc::new(SharedHostHandle {
+                            any: info.any,
+                            module: info.module.clone(),
+                            addr,
+                            payload,
+                            hooks: info.hooks,
+                        }))
+                    },
+                )));
+        }
     }
 
     /// Installs the host functions the program uses. One whose capability was not granted
@@ -779,3 +821,47 @@ fn refuse_unregistered_bindings(
     }
     loaded.diagnostics.extend(problems);
 }
+
+#[derive(Clone)]
+struct SharedClassInfo {
+    any: std::any::TypeId,
+    module: String,
+    hooks: crate::class::SharedHooks,
+}
+
+struct SharedHostHandle {
+    any: std::any::TypeId,
+    module: String,
+    addr: usize,
+    payload: Arc<dyn std::any::Any + Send + Sync>,
+    hooks: crate::class::SharedHooks,
+}
+
+impl std::fmt::Debug for SharedHostHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedHostHandle")
+            .field("module", &self.module)
+            .field("name", &self.hooks.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl colibri_core::portable::CrossesAsIs for SharedHostHandle {
+    fn materialise(&self, core: &mut colibri_core::Core) -> InterpValue {
+        let Some(ty) = core
+            .host_class(self.any)
+            .or_else(|| core.host_type_in(&self.module, self.hooks.name))
+        else {
+            return InterpValue::Unit;
+        };
+        let Some(obj) = (self.hooks.install)(&self.payload) else {
+            return InterpValue::Unit;
+        };
+        core.host_new_object(ty, self.any, self.hooks.name, obj)
+    }
+
+    fn address(&self) -> usize {
+        self.addr
+    }
+}
+

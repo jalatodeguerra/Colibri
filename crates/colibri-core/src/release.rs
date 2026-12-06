@@ -636,6 +636,7 @@ mod tests {
             kind: colibri_check::hir::TypeDefKind::Class { fields: Vec::new() },
             module: None,
             open: false,
+            shared_host: false,
         }
     }
 

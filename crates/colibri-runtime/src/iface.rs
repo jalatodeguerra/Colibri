@@ -420,8 +420,9 @@ pub(crate) fn render(
                 ));
                 render_methods(&mut body, reg, module, name, reg.value_methods_of(i));
             }
-            TypeDecl::Class { name } => {
-                body.push_str(&format!("@host class {name} {{}}\n"));
+            TypeDecl::Class { name, shared } => {
+                let attr = if *shared { "@host(shared)" } else { "@host" };
+                body.push_str(&format!("{attr} class {name} {{}}\n"));
                 let methods = reg
                     .classes
                     .iter()
@@ -762,6 +763,56 @@ mod tests {
         );
         let parsed = HostEnv::from_text(&rendered.text).unwrap();
         assert_eq!(parsed.canonical_texts(), [rendered.text]);
+    }
+
+    #[test]
+    fn shared_host_class_renders_and_rejects_mut_methods() {
+        #[derive(Clone)]
+        struct SharedToken(std::sync::Arc<str>);
+        impl crate::HostType for SharedToken {
+            const NAME: &'static str = "SharedToken";
+            fn describe(d: &mut crate::TypeBuilder<'_, Self>) {
+                d.shared();
+                d.method("text", [], |this: &SharedToken| this.0.to_string());
+            }
+        }
+
+        struct BadSharedMut(i64);
+        impl Clone for BadSharedMut {
+            fn clone(&self) -> Self {
+                BadSharedMut(self.0)
+            }
+        }
+        impl crate::HostType for BadSharedMut {
+            const NAME: &'static str = "BadSharedMut";
+            fn describe(d: &mut crate::TypeBuilder<'_, Self>) {
+                d.shared();
+                d.method_mut("bump", [], |this: &mut BadSharedMut| this.0 += 1);
+            }
+        }
+
+        let mut reg = TypeRegistry::new();
+        reg.define_host_type::<SharedToken>();
+        assert!(reg.conflicts.is_empty(), "{:?}", reg.conflicts);
+        let rendered = render(&reg, &[], &[], DEFAULT_MODULE);
+        assert!(
+            rendered.text.contains("@host(shared) class SharedToken {}\n"),
+            "{}",
+            rendered.text
+        );
+        let parsed = HostEnv::from_text(&rendered.text).unwrap();
+        assert_eq!(parsed.canonical_texts(), [rendered.text]);
+
+        let mut bad_reg = TypeRegistry::new();
+        bad_reg.define_host_type::<BadSharedMut>();
+        assert!(
+            bad_reg
+                .conflicts
+                .iter()
+                .any(|c| c.contains("cannot have `&mut self` methods")),
+            "{:?}",
+            bad_reg.conflicts
+        );
     }
 }
 
