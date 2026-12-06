@@ -66,6 +66,8 @@ pub(crate) struct FastRequest {
 struct Sigs {
     entry: SigRef,
     load: SigRef,
+    /// `load` plus the chunk the helper reads its constant or site from.
+    load_chunk: SigRef,
     drop: SigRef,
     call: SigRef,
     ret: SigRef,
@@ -81,6 +83,7 @@ struct Sigs {
     list_set_mem: SigRef,
     list_push: SigRef,
     get_field: SigRef,
+    get_path: SigRef,
     get_global: SigRef,
     set_field: SigRef,
     field_arith: SigRef,
@@ -89,6 +92,7 @@ struct Sigs {
     for_list: SigRef,
     str_concat: SigRef,
     new_agg: SigRef,
+    new_obj: SigRef,
 }
 
 struct Lower<'a, 'b> {
@@ -219,6 +223,7 @@ pub(crate) fn compile(
         let sigs = Sigs {
             entry: imp(&mut b, &sig_of(&sig, &[I64, I64], Some(I32))),
             load: imp(&mut b, &sig_of(&sig, &[I64, I32, I32], Some(I32))),
+            load_chunk: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I64], Some(I32))),
             drop: imp(&mut b, &sig_of(&sig, &[I64, I32], Some(I32))),
             call: imp(&mut b, &sig_of(&sig, &[I64, I64], Some(I32))),
             ret: imp(&mut b, &sig_of(&sig, &[I64, I32, I64], Some(I32))),
@@ -236,6 +241,7 @@ pub(crate) fn compile(
             list_set_mem: imp(&mut b, &sig_of(&sig, &[I64, I32, I64, I32, I32], Some(I32))),
             list_push: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I64], Some(I32))),
             get_field: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I32, I32], Some(I32))),
+            get_path: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I32, I32, I64], Some(I32))),
             get_global: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I32], Some(I32))),
             set_field: imp(
                 &mut b,
@@ -255,7 +261,11 @@ pub(crate) fn compile(
                 &sig_of(&sig, &[I64, I32, I64, I32, I32, I64], Some(I32)),
             ),
             str_concat: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I32, I64], Some(I32))),
-            new_agg: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I64], Some(I32))),
+            new_agg: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I64, I64], Some(I32))),
+            new_obj: imp(
+                &mut b,
+                &sig_of(&sig, &[I64, I32, I32, I32, I64, I64], Some(I32)),
+            ),
         };
         let nregs = an.nregs;
         let mut vars = Vec::with_capacity(nregs);
@@ -395,6 +405,13 @@ impl<'a, 'b> Lower<'a, 'b> {
 
     fn iconst(&mut self, ty: cranelift_codegen::ir::Type, v: i64) -> Value {
         self.b.ins().iconst(ty, v)
+    }
+
+    /// The address of the chunk being compiled, for helpers that read its constants and sites.
+    /// The chunk owns the code (`chunk.native`), so it outlives every call of it.
+    fn chunk_ptr(&mut self) -> Value {
+        let p = std::ptr::from_ref(self.an.chunk) as usize as i64;
+        self.b.ins().iconst(I64, p)
     }
 
     // ---- reading and writing registers ----
@@ -795,10 +812,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let ctx = self.ctx;
                     let dr = self.iconst(I32, i64::from(d));
                     let kv = self.iconst(I32, i64::from(k));
+                    let cp = self.chunk_ptr();
                     let ok = self.helper(
-                        self.sigs.load,
+                        self.sigs.load_chunk,
                         helpers::rt_load_k_mem as *const () as usize,
-                        &[ctx, dr, kv],
+                        &[ctx, dr, kv, cp],
                     );
                     let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
                     self.guard(bad, pc, pre, true);
@@ -993,10 +1011,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let sv = self.iconst(I32, i64::from(site));
                 let dr = self.iconst(I32, i64::from(d));
                 let ek = self.iconst(I32, expected.map_or(0, |k| k as i64));
+                let cp = self.chunk_ptr();
                 let ok = self.helper(
-                    self.sigs.get_field,
+                    self.sigs.get_path,
                     helpers::rt_get_path as *const () as usize,
-                    &[ctx, sr, sv, dr, ek],
+                    &[ctx, sr, sv, dr, ek, cp],
                 );
                 let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
                 self.guard(bad, pc, pre, true);
@@ -1599,10 +1618,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let ctx = self.ctx;
                 let dr = self.iconst(I32, i64::from(d));
                 let sv = self.iconst(I32, i64::from(site));
+                let cp = self.chunk_ptr();
                 let ok = self.helper(
                     self.sigs.new_agg,
                     helpers::rt_new_struct as *const () as usize,
-                    &[ctx, dr, sv, flush_ptr],
+                    &[ctx, dr, sv, flush_ptr, cp],
                 );
                 let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
                 self.guard(bad, pc, pre, true);
@@ -1617,10 +1637,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let dr = self.iconst(I32, i64::from(d));
                 let sv = self.iconst(I32, i64::from(site));
                 let pcv = self.iconst(I32, pc as i64);
+                let cp = self.chunk_ptr();
                 let ok = self.helper(
-                    self.sigs.str_concat,
+                    self.sigs.new_obj,
                     helpers::rt_new_object as *const () as usize,
-                    &[ctx, dr, sv, pcv, flush_ptr],
+                    &[ctx, dr, sv, pcv, flush_ptr, cp],
                 );
                 let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
                 self.guard(bad, pc, pre, true);
@@ -1634,10 +1655,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let ctx = self.ctx;
                 let dr = self.iconst(I32, i64::from(d));
                 let sv = self.iconst(I32, i64::from(site));
+                let cp = self.chunk_ptr();
                 let ok = self.helper(
                     self.sigs.new_agg,
                     helpers::rt_new_variant as *const () as usize,
-                    &[ctx, dr, sv, flush_ptr],
+                    &[ctx, dr, sv, flush_ptr, cp],
                 );
                 let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
                 self.guard(bad, pc, pre, true);
@@ -1656,7 +1678,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                 } else {
                     helpers::rt_new_list as *const () as usize
                 };
-                let ok = self.helper(self.sigs.new_agg, func, &[ctx, dr, sv, flush_ptr]);
+                let cp = self.chunk_ptr();
+                let ok = self.helper(self.sigs.new_agg, func, &[ctx, dr, sv, flush_ptr, cp]);
                 let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
                 self.guard(bad, pc, pre, true);
             }
@@ -1716,10 +1739,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let ctx = self.ctx;
                         let rr = self.iconst(I32, i64::from(r));
                         let sv = self.iconst(I32, i64::from(site));
+                        let cp = self.chunk_ptr();
                         let res = self.helper(
-                            self.sigs.load,
+                            self.sigs.load_chunk,
                             helpers::rt_test_lit as *const () as usize,
-                            &[ctx, rr, sv],
+                            &[ctx, rr, sv, cp],
                         );
                         let bad = self.b.ins().icmp_imm_s(IntCC::Equal, res, 0);
                         self.guard(bad, pc, pre, true);
@@ -1782,10 +1806,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let ctx = self.ctx;
                         let rr = self.iconst(I32, i64::from(r));
                         let sv = self.iconst(I32, i64::from(site));
+                        let cp = self.chunk_ptr();
                         let res = self.helper(
-                            self.sigs.load,
+                            self.sigs.load_chunk,
                             helpers::rt_test_range as *const () as usize,
-                            &[ctx, rr, sv],
+                            &[ctx, rr, sv, cp],
                         );
                         let bad = self.b.ins().icmp_imm_s(IntCC::Equal, res, 0);
                         self.guard(bad, pc, pre, true);

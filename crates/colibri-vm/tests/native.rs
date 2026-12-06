@@ -2375,3 +2375,146 @@ fn main() {
     assert_eq!(o.stdout, "19200\n");
     ran_natively(auto_stats, "M1 List[str] + str global Auto");
 }
+
+/// The helpers that read a site or a constant of the running chunk (struct, list, tuple, variant
+/// and object construction, projection paths, literal and range tests, string constants) must use
+/// the chunk the code was compiled from, not the chunk of the top VM frame. Each callee here is
+/// entered through the scalar entry and uses the shape at a low site or constant index, while its
+/// caller has a different one at the same index.
+#[test]
+fn site_and_constant_helpers_in_fast_called_callees_use_their_own_chunk() {
+    let src = "struct A { x: int, y: int }
+struct B { u: int, v: int }
+class C { n: int, s: str }
+enum E { P(int), Q }
+const CH: char = 'm'
+fn mk_struct(n: int) -> int {
+    let p = B { u: n, v: 2 }
+    return p.u * 10 + p.v
+}
+fn mk_list(n: int) -> int {
+    let l = [n, 1, 2]
+    return l.len() + n
+}
+fn mk_tuple(n: int) -> int {
+    let t = (n, 7)
+    return t.0 + t.1
+}
+fn mk_variant(n: int) -> int {
+    let e = E.Q
+    return match e {
+        E.P(k) => k + n
+        E.Q => n
+    }
+}
+fn mk_object(n: int) -> int {
+    let o = C { n: n, s: \"obj\" }
+    return o.n + o.s.len()
+}
+fn path(n: int) -> int {
+    let p = ((n, 3), 4)
+    return p.0.1 + p.1
+}
+fn lit(n: int) -> int {
+    let w = \"b\"
+    return match w {
+        \"a\" => 1
+        \"b\" => n % 5
+        _ => 3
+    }
+}
+fn range(n: int) -> int {
+    let f = CH
+    return match f {
+        'a'..'f' => 1
+        'f'..'s' => n % 3
+        _ => 4
+    }
+}
+fn const_k(n: int) -> int {
+    let t = \"abcdef\"
+    return t.len() + n
+}
+fn main() {
+    let u = \"x\"
+    let a = A { x: 5, y: 7 }
+    let c = C { n: 1, s: \"zz\" }
+    let l = [u, u]
+    let t = (u, 1)
+    let e = E.P(3)
+    let q = ((u, 1), 2)
+    let mut s = match u {
+        \"y\" => 1000
+        _ => match 'b' {
+            'x'..'z' => 1
+            _ => 0
+        }
+    }
+    for i in 0..300 {
+        s += mk_struct(i) + mk_list(i) + mk_tuple(i) + mk_variant(i) + mk_object(i)
+        s += path(i) + lit(i) + range(i) + const_k(i)
+    }
+    print(s + a.x + a.y + c.n + c.s.len() + l.len() + t.1 + q.1 + u.len())
+    print(match e {
+        E.P(k) => k
+        E.Q => 0
+    })
+}
+";
+    let (o, stats) = compare(src, None, 10_000);
+    assert_eq!(o.panic, None);
+    // The loop leaves once, at the `print` after it; the nine callees are all called natively
+    // (299 calls each, the first being made by code that is not compiled yet).
+    assert!(stats.compiled >= 10 && stats.entries > 0, "{stats:?}");
+    if !stressed() {
+        assert_eq!(stats.fast_calls, 9 * 299, "{stats:?}");
+        assert_eq!((stats.exits, stats.deopts), (1, 1), "{stats:?}");
+    }
+}
+
+/// Drop hooks fired from helpers (field overwrite, list set, local store, drop) inside a callee
+/// that was entered through the scalar entry, with hooks that spend budget and one that panics:
+/// every budget gives the interpreter's output, panic, trace and step count.
+#[test]
+fn drop_hooks_in_helpers_of_a_fast_called_callee_match_at_every_budget() {
+    let src = "class D { n: int }
+impl Drop for D {
+    fn drop(self) {
+        let mut k = 0
+        for i in 0..3 { k += i }
+        if self.n == 9 { panic(\"boom {self.n}\") }
+        print(\"d{self.n}\")
+    }
+}
+struct H { d: D, x: int }
+fn work(n: int) -> int {
+    let mut h = H { d: D { n: 0 }, x: 0 }
+    let xs = [D { n: 100 }]
+    let mut s = 0
+    for i in 0..n {
+        h.d = D { n: i }
+        xs[0] = D { n: i + 50 }
+        h.x += i
+        s += h.x
+    }
+    return s
+}
+fn top(n: int) -> int => work(n) + 1
+fn main() {
+    print(top(6))
+    print(top(12))
+}
+";
+    let (off, _) = run(src, NativeMode::Off, None, 10_000);
+    let mut entries = 0;
+    for budget in 1..=off.steps + 1 {
+        let (full, _) = run(src, NativeMode::Off, Some(budget), 10_000);
+        let (on, stats) = run(src, NativeMode::Always, Some(budget), 10_000);
+        assert_eq!(stats.panicked, 0, "the compiler panicked at budget {budget}");
+        same(&full, &on, &format!("Always, budget {budget}"));
+        let (auto, _) = run(src, NativeMode::Auto, Some(budget), 10_000);
+        same(&full, &auto, &format!("Auto, budget {budget}"));
+        entries += stats.entries;
+    }
+    assert!(entries > 0, "native code never ran");
+}

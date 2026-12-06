@@ -22,7 +22,7 @@ use super::{
     CALL_EXITED, CALL_RERUN, CALL_RETURNED, CALL_RETURNED_SCALAR, CALL_THREW, CallDesc,
     DEOPT_LIMIT, EntryDesc, FlushDesc, Kind, NativeCtx, RETURNED, THROW, activate, write_back,
 };
-use crate::bytecode::{Op, Site};
+use crate::bytecode::{Chunk, Op, Site};
 use crate::fiber::is_scalar_value;
 use crate::machine::Machine;
 
@@ -236,6 +236,7 @@ pub(crate) unsafe extern "C" fn rt_new_struct(
     d_reg: u32,
     site: u32,
     flush: *const FlushDesc,
+    chunk: *const Chunk,
 ) -> u32 {
     guarded(ctx, 0, |c| {
         // SAFETY: as in `rt_entry`.
@@ -246,10 +247,10 @@ pub(crate) unsafe extern "C" fn rt_new_struct(
         // SAFETY: `flush` is null or a `FlushDesc` kept alive by `NativeCode`.
         unsafe { apply_flush(c, fiber, base, flush) };
         let (ty, fields) = {
-            let Some(top) = fiber.frames.last() else {
-                return 0;
-            };
-            let Some(Site::Struct(ty, regs)) = top.chunk.sites.get(site as usize) else {
+            // SAFETY: `chunk` is the chunk this code was compiled from; its `NativeCode` is
+            // what is running, so the chunk is alive.
+            let top = unsafe { &*chunk };
+            let Some(Site::Struct(ty, regs)) = top.sites.get(site as usize) else {
                 return 0;
             };
             let mut fields = StructFields::with_capacity(regs.len());
@@ -270,6 +271,7 @@ pub(crate) unsafe extern "C" fn rt_new_list(
     d_reg: u32,
     site: u32,
     flush: *const FlushDesc,
+    chunk: *const Chunk,
 ) -> u32 {
     guarded(ctx, 0, |c| {
         // SAFETY: as in `rt_entry`.
@@ -280,10 +282,10 @@ pub(crate) unsafe extern "C" fn rt_new_list(
         // SAFETY: `flush` is null or a `FlushDesc` kept alive by `NativeCode`.
         unsafe { apply_flush(c, fiber, base, flush) };
         let items = {
-            let Some(top) = fiber.frames.last() else {
-                return 0;
-            };
-            let Some(Site::Regs(regs)) = top.chunk.sites.get(site as usize) else {
+            // SAFETY: `chunk` is the chunk this code was compiled from; its `NativeCode` is
+            // what is running, so the chunk is alive.
+            let top = unsafe { &*chunk };
+            let Some(Site::Regs(regs)) = top.sites.get(site as usize) else {
                 return 0;
             };
             regs.iter()
@@ -302,6 +304,7 @@ pub(crate) unsafe extern "C" fn rt_new_tuple(
     d_reg: u32,
     site: u32,
     flush: *const FlushDesc,
+    chunk: *const Chunk,
 ) -> u32 {
     guarded(ctx, 0, |c| {
         // SAFETY: as in `rt_entry`.
@@ -312,10 +315,10 @@ pub(crate) unsafe extern "C" fn rt_new_tuple(
         // SAFETY: `flush` is null or a `FlushDesc` kept alive by `NativeCode`.
         unsafe { apply_flush(c, fiber, base, flush) };
         let items = {
-            let Some(top) = fiber.frames.last() else {
-                return 0;
-            };
-            let Some(Site::Regs(regs)) = top.chunk.sites.get(site as usize) else {
+            // SAFETY: `chunk` is the chunk this code was compiled from; its `NativeCode` is
+            // what is running, so the chunk is alive.
+            let top = unsafe { &*chunk };
+            let Some(Site::Regs(regs)) = top.sites.get(site as usize) else {
                 return 0;
             };
             regs.iter()
@@ -335,6 +338,7 @@ pub(crate) unsafe extern "C" fn rt_new_variant(
     d_reg: u32,
     site: u32,
     flush: *const FlushDesc,
+    chunk: *const Chunk,
 ) -> u32 {
     guarded(ctx, 0, |c| {
         // SAFETY: as in `rt_entry`.
@@ -345,10 +349,10 @@ pub(crate) unsafe extern "C" fn rt_new_variant(
         // SAFETY: `flush` is null or a `FlushDesc` kept alive by `NativeCode`.
         unsafe { apply_flush(c, fiber, base, flush) };
         let value = {
-            let Some(top) = fiber.frames.last() else {
-                return 0;
-            };
-            let Some(Site::Variant(ty, variant, regs)) = top.chunk.sites.get(site as usize) else {
+            // SAFETY: `chunk` is the chunk this code was compiled from; its `NativeCode` is
+            // what is running, so the chunk is alive.
+            let top = unsafe { &*chunk };
+            let Some(Site::Variant(ty, variant, regs)) = top.sites.get(site as usize) else {
                 return 0;
             };
             if regs.is_empty() && *ty == OPTION_TYPE && *variant == VARIANT_NONE {
@@ -381,6 +385,7 @@ pub(crate) unsafe extern "C" fn rt_new_object(
     site: u32,
     pc: u32,
     flush: *const FlushDesc,
+    chunk: *const Chunk,
 ) -> u32 {
     guarded(ctx, 0, |c| {
         // SAFETY: as in `rt_entry`.
@@ -391,17 +396,17 @@ pub(crate) unsafe extern "C" fn rt_new_object(
         // SAFETY: `flush` is null or a `FlushDesc` kept alive by `NativeCode`.
         unsafe { apply_flush(c, fiber, base, flush) };
         let (ty, fields, span) = {
-            let Some(top) = fiber.frames.last() else {
-                return 0;
-            };
-            let Some(Site::Object(ty, regs)) = top.chunk.sites.get(site as usize) else {
+            // SAFETY: `chunk` is the chunk this code was compiled from; its `NativeCode` is
+            // what is running, so the chunk is alive.
+            let top = unsafe { &*chunk };
+            let Some(Site::Object(ty, regs)) = top.sites.get(site as usize) else {
                 return 0;
             };
             let mut fields = ObjFields::with_capacity(regs.len());
             for &r in regs.iter() {
                 fields.push(fiber.regs[base + usize::from(r)].dup());
             }
-            (*ty, fields, top.chunk.spans.get(pc as usize).copied())
+            (*ty, fields, top.spans.get(pc as usize).copied())
         };
         let obj = ClassObj::new_exact(ty, fields);
         machine.core.track_object(&obj, span);
@@ -707,14 +712,14 @@ pub(crate) unsafe extern "C" fn rt_get_path(
     site: u32,
     d_reg: u32,
     expected_kind: u32,
+    chunk: *const Chunk,
 ) -> u32 {
     guarded(ctx, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts(c) };
-        let Some(top) = fiber.frames.last() else {
-            return 0;
-        };
-        let Some(Site::Path(path)) = top.chunk.sites.get(site as usize) else {
+        // SAFETY: as in `rt_new_struct`.
+        let top = unsafe { &*chunk };
+        let Some(Site::Path(path)) = top.sites.get(site as usize) else {
             return 0;
         };
         let root = &fiber.regs[base + s_reg as usize];
@@ -795,14 +800,18 @@ pub(crate) unsafe extern "C" fn rt_test_variant(ctx: *mut NativeCtx, r_reg: u32,
 
 /// Tests whether `r_reg` matches `Site::Lit(lit)` at `site`.
 /// Returns `0` on missing site, `1` on mismatch, `2` on match.
-pub(crate) unsafe extern "C" fn rt_test_lit(ctx: *mut NativeCtx, r_reg: u32, site: u32) -> u32 {
+pub(crate) unsafe extern "C" fn rt_test_lit(
+    ctx: *mut NativeCtx,
+    r_reg: u32,
+    site: u32,
+    chunk: *const Chunk,
+) -> u32 {
     guarded(ctx, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts(c) };
-        let Some(top) = fiber.frames.last() else {
-            return 0;
-        };
-        let Some(Site::Lit(lit)) = top.chunk.sites.get(site as usize) else {
+        // SAFETY: as in `rt_new_struct`.
+        let top = unsafe { &*chunk };
+        let Some(Site::Lit(lit)) = top.sites.get(site as usize) else {
             return 0;
         };
         if lit_matches(lit, &fiber.regs[base + r_reg as usize]) {
@@ -815,14 +824,18 @@ pub(crate) unsafe extern "C" fn rt_test_lit(ctx: *mut NativeCtx, r_reg: u32, sit
 
 /// Tests whether `r_reg` lies in `Site::Range { lo, hi, inclusive }` at `site`.
 /// Returns `0` on missing site, `1` on mismatch, `2` on match.
-pub(crate) unsafe extern "C" fn rt_test_range(ctx: *mut NativeCtx, r_reg: u32, site: u32) -> u32 {
+pub(crate) unsafe extern "C" fn rt_test_range(
+    ctx: *mut NativeCtx,
+    r_reg: u32,
+    site: u32,
+    chunk: *const Chunk,
+) -> u32 {
     guarded(ctx, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts(c) };
-        let Some(top) = fiber.frames.last() else {
-            return 0;
-        };
-        let Some(Site::Range { lo, hi, inclusive }) = top.chunk.sites.get(site as usize) else {
+        // SAFETY: as in `rt_new_struct`.
+        let top = unsafe { &*chunk };
+        let Some(Site::Range { lo, hi, inclusive }) = top.sites.get(site as usize) else {
             return 0;
         };
         if range_matches(
@@ -875,15 +888,19 @@ pub(crate) unsafe extern "C" fn rt_get_global(
 }
 
 /// Loads constant `k` (e.g. a `Value::Str`) directly into frame memory at `d_reg`.
-pub(crate) unsafe extern "C" fn rt_load_k_mem(ctx: *mut NativeCtx, d_reg: u32, k: u32) -> u32 {
+pub(crate) unsafe extern "C" fn rt_load_k_mem(
+    ctx: *mut NativeCtx,
+    d_reg: u32,
+    k: u32,
+    chunk: *const Chunk,
+) -> u32 {
     guarded(ctx, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts(c) };
         let val = {
-            let Some(top) = fiber.frames.last() else {
-                return 0;
-            };
-            let Some(v) = top.chunk.consts.get(k as usize) else {
+            // SAFETY: as in `rt_new_struct`.
+            let top = unsafe { &*chunk };
+            let Some(v) = top.consts.get(k as usize) else {
                 return 0;
             };
             v.dup()
@@ -2029,6 +2046,7 @@ mod tests {
             Site::Regs(Box::new([0, 1])),
         ]));
 
+        let cp = Rc::as_ptr(&chunk);
         let mut fiber = VmFiber::new();
         fiber.regs = vec![
             Value::str("alpha"),
@@ -2040,7 +2058,7 @@ mod tests {
             Value::Str(Rc::from("x".repeat(70).as_str())),
         ];
         fiber.frames.push(Frame {
-            chunk,
+            chunk: Rc::clone(&chunk),
             pc: 0,
             base: 0,
             ret: 0,
@@ -2073,11 +2091,11 @@ mod tests {
             );
             assert_eq!(fiber.regs[3], Value::str("alpha42"));
             assert_eq!(
-                unsafe { rt_new_struct(&raw mut ctx, 4, 0, std::ptr::null()) },
+                unsafe { rt_new_struct(&raw mut ctx, 4, 0, std::ptr::null(), cp) },
                 1
             );
             assert_eq!(
-                unsafe { rt_new_list(&raw mut ctx, 5, 1, std::ptr::null()) },
+                unsafe { rt_new_list(&raw mut ctx, 5, 1, std::ptr::null(), cp) },
                 1
             );
 
@@ -2104,11 +2122,11 @@ mod tests {
             0
         );
         assert_eq!(
-            unsafe { rt_new_struct(&raw mut ctx, 4, 0, std::ptr::null()) },
+            unsafe { rt_new_struct(&raw mut ctx, 4, 0, std::ptr::null(), cp) },
             0
         );
         assert_eq!(
-            unsafe { rt_new_list(&raw mut ctx, 5, 1, std::ptr::null()) },
+            unsafe { rt_new_list(&raw mut ctx, 5, 1, std::ptr::null(), cp) },
             0
         );
         assert_eq!(fiber.regs[3], Value::Unit);
@@ -2140,6 +2158,7 @@ mod tests {
             Site::Variant(OPTION_TYPE, VARIANT_SOME, Box::new([7])),
         ]));
 
+        let cp = Rc::as_ptr(&chunk);
         let mut fiber = VmFiber::new();
         fiber.regs = vec![
             Value::Int(7),
@@ -2154,7 +2173,7 @@ mod tests {
             Value::Unit,
         ];
         fiber.frames.push(Frame {
-            chunk,
+            chunk: Rc::clone(&chunk),
             pc: 0,
             base: 0,
             ret: 0,
@@ -2166,23 +2185,23 @@ mod tests {
         {
             let mut ctx = NativeCtx::new(&mut machine, &mut fiber);
             assert_eq!(
-                unsafe { rt_new_variant(&raw mut ctx, 3, 0, std::ptr::null()) },
+                unsafe { rt_new_variant(&raw mut ctx, 3, 0, std::ptr::null(), cp) },
                 1
             );
             assert_eq!(
-                unsafe { rt_new_variant(&raw mut ctx, 4, 1, std::ptr::null()) },
+                unsafe { rt_new_variant(&raw mut ctx, 4, 1, std::ptr::null(), cp) },
                 1
             );
             assert_eq!(
-                unsafe { rt_new_variant(&raw mut ctx, 5, 2, std::ptr::null()) },
+                unsafe { rt_new_variant(&raw mut ctx, 5, 2, std::ptr::null(), cp) },
                 1
             );
             assert_eq!(
-                unsafe { rt_new_tuple(&raw mut ctx, 6, 3, std::ptr::null()) },
+                unsafe { rt_new_tuple(&raw mut ctx, 6, 3, std::ptr::null(), cp) },
                 1
             );
             assert_eq!(
-                unsafe { rt_new_object(&raw mut ctx, 7, 4, 0, std::ptr::null()) },
+                unsafe { rt_new_object(&raw mut ctx, 7, 4, 0, std::ptr::null(), cp) },
                 1
             );
             assert_eq!(unsafe { rt_new_map(&raw mut ctx, 8) }, 1);
@@ -2207,13 +2226,13 @@ mod tests {
             assert_eq!(unsafe { rt_unpack(&raw mut ctx, 5, 1, 9, 0) }, 1);
             assert_eq!(fiber.regs[9], Value::str("hi"));
             fiber.regs[9] = Value::Unit;
-            assert_eq!(unsafe { rt_get_path(&raw mut ctx, 6, 5, 9, 0) }, 1);
+            assert_eq!(unsafe { rt_get_path(&raw mut ctx, 6, 5, 9, 0, cp) }, 1);
             assert_eq!(fiber.regs[9], Value::str("hi"));
             fiber.regs[9] = Value::Unit;
 
             // `some(obj)` collapses to `Value::SomeObj` and passes `TestVariant(SOME)` & `Unpack`.
             assert_eq!(
-                unsafe { rt_new_variant(&raw mut ctx, 9, 8, std::ptr::null()) },
+                unsafe { rt_new_variant(&raw mut ctx, 9, 8, std::ptr::null(), cp) },
                 1
             );
             assert_eq!(unsafe { rt_test_variant(&raw mut ctx, 9, VARIANT_SOME) }, 2);
@@ -2222,9 +2241,9 @@ mod tests {
             assert_eq!(unsafe { rt_unpack(&raw mut ctx, 9, 0, 3, 0) }, 1);
 
             // `TestLit` & `TestRange` on memory registers.
-            assert_eq!(unsafe { rt_test_lit(&raw mut ctx, 1, 6) }, 2);
-            assert_eq!(unsafe { rt_test_lit(&raw mut ctx, 0, 6) }, 1);
-            assert_eq!(unsafe { rt_test_range(&raw mut ctx, 2, 7) }, 2);
+            assert_eq!(unsafe { rt_test_lit(&raw mut ctx, 1, 6, cp) }, 2);
+            assert_eq!(unsafe { rt_test_lit(&raw mut ctx, 0, 6, cp) }, 1);
+            assert_eq!(unsafe { rt_test_range(&raw mut ctx, 2, 7, cp) }, 2);
         }
         assert!(matches!(&fiber.regs[9], Value::SomeObj(_)));
         assert!(matches!(&fiber.regs[3], Value::Obj(_)));
@@ -2250,15 +2269,15 @@ mod tests {
         {
             let mut ctx = NativeCtx::new(&mut machine, &mut fiber);
             assert_eq!(
-                unsafe { rt_new_variant(&raw mut ctx, 3, 1, std::ptr::null()) },
+                unsafe { rt_new_variant(&raw mut ctx, 3, 1, std::ptr::null(), cp) },
                 0
             );
             assert_eq!(
-                unsafe { rt_new_tuple(&raw mut ctx, 4, 3, std::ptr::null()) },
+                unsafe { rt_new_tuple(&raw mut ctx, 4, 3, std::ptr::null(), cp) },
                 0
             );
             assert_eq!(
-                unsafe { rt_new_object(&raw mut ctx, 5, 4, 0, std::ptr::null()) },
+                unsafe { rt_new_object(&raw mut ctx, 5, 4, 0, std::ptr::null(), cp) },
                 0
             );
             assert_eq!(unsafe { rt_new_map(&raw mut ctx, 6) }, 0);
