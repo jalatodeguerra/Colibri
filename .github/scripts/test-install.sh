@@ -102,6 +102,11 @@ grep -v "$TARGET" "$REL/latest/download/SHA256SUMS" > "$nt/latest/download/SHA25
 if COLIBRI_INSTALL_BASE=file://$nt run_install --dir "$WORK/d6"; then fail "installed with no archive for the target"; fi
 grep -q "no archive for $TARGET" "$WORK/out.txt" || fail "no 'no archive' message"
 
+echo "== a download that is not https is refused before any request"
+if COLIBRI_INSTALL_BASE=http://localhost.invalid/releases run_install --dir "$WORK/d7"; then fail "downloaded over plain http"; fi
+grep -q 'not an https' "$WORK/out.txt" || fail "no 'not https' message"
+test ! -e "$WORK/d7/colibri" || fail "a colibri was installed from a plain http URL"
+
 echo "== options"
 if run_install --bogus; then fail "accepted an unknown option"; fi
 run_install --help | true
