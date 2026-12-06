@@ -721,6 +721,9 @@ impl<'a> Checker<'a> {
         if let Some(&id) = self.derived_impls.get(&(key, iface)) {
             return Some(id);
         }
+        if crate::types::is_operator(iface) {
+            return None;
+        }
         let methods = self.types[iface.0 as usize].iface_methods().len();
         let id = ImplId(self.impls.len() as u32);
         self.impls.push(ImplInfo {

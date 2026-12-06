@@ -44,6 +44,8 @@ struct Request {
     seq: i64,
     command: String,
     args: Value,
+    /// Watchdog generation armed for this request (`disconnect` or `terminate`), if any.
+    end_gen: Option<u64>,
 }
 
 enum Incoming {
@@ -52,8 +54,8 @@ enum Incoming {
     Malformed(String),
     /// The input cannot be followed any more; the session ends (`Closed` comes next).
     Broken(String),
-    /// The input ended.
-    Closed,
+    /// The input ended, with the watchdog generation armed for EOF if any.
+    Closed(Option<u64>),
 }
 
 /// How long the VM thread has to take up an end of the session (`disconnect`, `terminate`, the
@@ -96,13 +98,14 @@ fn internal_ms(name: &str) -> Option<Duration> {
 /// Where an end of the session stands.
 #[derive(Default)]
 struct EndState {
-    /// The VM thread has taken up the current end (it answers, and ends the program): no watchdog
-    /// is armed from now on, so a long `defer` is never cut — unless a `disconnect` arrives after
-    /// `terminate` and has not been taken up yet.
-    acked: bool,
     /// Counts armed watchdogs so a stale watchdog (e.g. from an already-acked `terminate`) cannot
     /// fire after a subsequent `disconnect` re-arms the grace period.
     generation: u64,
+    /// Highest watchdog generation that the VM thread has taken up (it answers, and ends the
+    /// program): a watchdog for generation `g` only fires if `acked_gen < g` (and
+    /// `g == generation`), so an earlier `terminate`'s ack cannot mask a `disconnect` armed
+    /// before or after it.
+    acked_gen: u64,
     /// The watchdog is ending the process: the VM thread must not answer.
     exiting: bool,
     /// `serve()` has exited cleanly: pending watchdog threads must wake and return without calling
@@ -151,20 +154,22 @@ impl Ending {
         state.done
     }
 
-    /// The VM thread takes up the end of the session. False if the watchdog has it: the
-    /// process is about to end and the caller must not write anything.
-    fn ack(&self) -> bool {
+    /// The VM thread takes up the end of the session for `end_gen`. False if the watchdog has it:
+    /// the process is about to end and the caller must not write anything.
+    fn ack(&self, end_gen: Option<u64>) -> bool {
         let mut state = self.state.lock().expect("the end state");
         if state.exiting {
             return false;
         }
-        state.acked = true;
+        if let Some(g) = end_gen {
+            state.acked_gen = state.acked_gen.max(g);
+        }
         true
     }
 
     /// [`Ending::ack`], and if the watchdog won, waits for the end of the process.
-    fn ack_or_wait(&self) {
-        if !self.ack() {
+    fn ack_or_wait(&self, end_gen: Option<u64>) {
+        if !self.ack(end_gen) {
             loop {
                 std::thread::park();
             }
@@ -178,11 +183,10 @@ impl Ending {
             return None;
         }
         let is_disconnect = matches!(reply, Some((_, cmd)) if cmd == "disconnect");
-        if is_disconnect {
-            // `ack()` from an earlier `terminate` must not disable the grace watchdog for a
-            // subsequent `disconnect` if a `defer` block hangs.
-            state.acked = false;
-        } else if state.acked || (reply.is_none() && state.generation > 0) {
+        if !is_disconnect
+            && ((state.generation > 0 && state.acked_gen >= state.generation)
+                || (reply.is_none() && state.generation > 0))
+        {
             return None;
         }
         state.generation += 1;
@@ -190,10 +194,9 @@ impl Ending {
     }
 
     /// `reply`: the request to answer if the watchdog has to end the session.
-    fn begin(self: &Arc<Self>, reply: Option<(i64, String)>) {
-        let Some(generation) = self.arm(reply.as_ref()) else {
-            return;
-        };
+    /// Returns the watchdog generation armed, if any.
+    fn begin(self: &Arc<Self>, reply: Option<(i64, String)>) -> Option<u64> {
+        let generation = self.arm(reply.as_ref())?;
         if let Some(handle) = self.pause.lock().expect("the pause handle").as_ref() {
             handle.pause();
         }
@@ -205,17 +208,18 @@ impl Ending {
             }
             me.end_session_at(Some(generation), reply, || std::process::exit(0));
         });
+        Some(generation)
     }
 
     /// The input ended: besides [`Ending::begin`]'s watchdog, which only a program the VM thread
     /// has not taken up fears, a second one ends the process after [`long_grace`] whatever
     /// happens, so a `defer` that never returns cannot leave the adapter orphaned. When the
     /// session ends by itself, [`Ending::finish`] wakes this thread and it returns without exiting.
-    fn begin_for_end_of_input(self: &Arc<Self>) {
+    fn begin_for_end_of_input(self: &Arc<Self>) -> Option<u64> {
         if self.state.lock().expect("the end state").done {
-            return;
+            return None;
         }
-        self.begin(None);
+        let end_gen = self.begin(None);
         let me = Arc::clone(self);
         std::thread::spawn(move || {
             if me.wait_or_done(long_grace()) {
@@ -231,6 +235,7 @@ impl Ending {
             me.out.lock().expect("the output").closed = true;
             std::process::exit(0);
         });
+        end_gen
     }
 
     /// The watchdog's action, if the VM thread has not taken up the end: answers the request, says
@@ -251,9 +256,9 @@ impl Ending {
         {
             let mut state = self.state.lock().expect("the end state");
             if state.done
-                || state.acked
                 || state.exiting
-                || expected_gen.is_some_and(|g| g != state.generation)
+                || expected_gen.is_some_and(|g| g != state.generation || state.acked_gen >= g)
+                || (expected_gen.is_none() && state.acked_gen >= state.generation.max(1))
             {
                 return false;
             }
@@ -265,6 +270,7 @@ impl Ending {
                 seq,
                 command: command.clone(),
                 args: Value::Null,
+                end_gen: expected_gen,
             };
             out.respond(&request, Ok(Value::Null));
             if command == "terminate" {
@@ -282,9 +288,10 @@ fn read_loop(mut input: impl BufRead, tx: mpsc::Sender<Incoming>, ending: Arc<En
     loop {
         let item = match read_message(&mut input) {
             Ok(value) => match request_of(&value) {
-                Ok(request) => {
+                Ok(mut request) => {
                     if request.command == "disconnect" || request.command == "terminate" {
-                        ending.begin(Some((request.seq, request.command.clone())));
+                        request.end_gen =
+                            ending.begin(Some((request.seq, request.command.clone())));
                     }
                     Incoming::Request(request)
                 }
@@ -292,14 +299,14 @@ fn read_loop(mut input: impl BufRead, tx: mpsc::Sender<Incoming>, ending: Arc<En
             },
             Err(ReadError::Malformed(why)) => Incoming::Malformed(why),
             Err(ReadError::Eof) => {
-                ending.begin_for_end_of_input();
-                let _ = tx.send(Incoming::Closed);
+                let end_gen = ending.begin_for_end_of_input();
+                let _ = tx.send(Incoming::Closed(end_gen));
                 return;
             }
             Err(ReadError::Fatal(why)) => {
-                ending.begin_for_end_of_input();
+                let end_gen = ending.begin_for_end_of_input();
                 let _ = tx.send(Incoming::Broken(why));
-                let _ = tx.send(Incoming::Closed);
+                let _ = tx.send(Incoming::Closed(end_gen));
                 return;
             }
         };
@@ -326,6 +333,7 @@ fn request_of(value: &Value) -> Result<Request, String> {
         seq,
         command: command.to_string(),
         args: value.get("arguments").cloned().unwrap_or(Value::Null),
+        end_gen: None,
     })
 }
 
@@ -568,12 +576,12 @@ fn run_session(state: &Rc<RefCell<State>>) {
                 state.borrow().report_broken(&why);
                 continue;
             }
-            Ok(Incoming::Closed) | Err(_) => return,
+            Ok(Incoming::Closed(_)) | Err(_) => return,
         };
         match request.command.as_str() {
             "disconnect" | "terminate" => {
                 let st = state.borrow_mut();
-                st.ending.ack_or_wait();
+                st.ending.ack_or_wait(request.end_gen);
                 st.reply(&request, Ok(Value::Null));
                 if request.command == "disconnect" {
                     return;
@@ -587,6 +595,9 @@ fn run_session(state: &Rc<RefCell<State>>) {
             }
             "launch" => match launch(state, &request) {
                 Ok(launched) => {
+                    if state.borrow().disconnected {
+                        return;
+                    }
                     vm = Some(launched);
                     let st = state.borrow();
                     st.reply(&request, Ok(Value::Null));
@@ -598,6 +609,9 @@ fn run_session(state: &Rc<RefCell<State>>) {
                 // A request that could not be used: the client may try again.
                 Err(Failed::Request(why)) => state.borrow().reply(&request, Err(why)),
                 Err(Failed::Program(why)) => {
+                    if state.borrow().disconnected {
+                        return;
+                    }
                     let st = state.borrow();
                     st.reply(&request, Err(why));
                     st.out
@@ -716,17 +730,17 @@ fn after_program(state: &Rc<RefCell<State>>) {
                 state.borrow().report_broken(&why);
                 continue;
             }
-            Ok(Incoming::Closed) | Err(_) => return,
+            Ok(Incoming::Closed(_)) | Err(_) => return,
         };
         let mut st = state.borrow_mut();
         match request.command.as_str() {
             "disconnect" => {
-                st.ending.ack_or_wait();
+                st.ending.ack_or_wait(request.end_gen);
                 st.reply(&request, Ok(Value::Null));
                 return;
             }
             "terminate" => {
-                st.ending.ack_or_wait();
+                st.ending.ack_or_wait(request.end_gen);
                 st.reply(&request, Ok(Value::Null));
             }
             "threads" => st.reply(&request, Ok(json!({"threads": []}))),
@@ -912,7 +926,10 @@ fn parse_hit_condition(text: &str) -> Result<HitCondition, String> {
     match op {
         "" | "=" | "==" => Ok(HitCondition::Equals(n)),
         ">=" => Ok(HitCondition::AtLeast(n)),
-        ">" => Ok(HitCondition::AtLeast(n + 1)),
+        ">" => n
+            .checked_add(1)
+            .map(HitCondition::AtLeast)
+            .ok_or_else(|| format!("the hit count `{text}` is too large")),
         "%" => Ok(HitCondition::MultipleOf(n)),
         _ => Err(format!(
             "the hit count `{text}` is not supported (use N, == N, >= N, > N or % N)"
@@ -1135,7 +1152,7 @@ impl State {
                 }
             },
             "terminate" | "disconnect" => {
-                self.ending.ack_or_wait();
+                self.ending.ack_or_wait(request.end_gen);
                 self.end_requested = true;
                 self.disconnected = request.command == "disconnect";
                 match ctl {
@@ -1528,8 +1545,12 @@ impl Debugger for Adapter {
                 }
                 Ok(Incoming::Malformed(why)) => st.report_malformed(&why),
                 Ok(Incoming::Broken(why)) => st.report_broken(&why),
-                Ok(Incoming::Closed) | Err(_) => {
-                    st.go_away();
+                Ok(Incoming::Closed(end_gen)) => {
+                    st.go_away(end_gen);
+                    return Resume::Terminate;
+                }
+                Err(_) => {
+                    st.go_away(None);
                     return Resume::Terminate;
                 }
             }
@@ -1556,8 +1577,13 @@ impl Debugger for Adapter {
                 Ok(Incoming::Malformed(why)) => st.report_malformed(&why),
                 Ok(Incoming::Broken(why)) => st.report_broken(&why),
                 Err(TryRecvError::Empty) => return,
-                Ok(Incoming::Closed) | Err(TryRecvError::Disconnected) => {
-                    st.go_away();
+                Ok(Incoming::Closed(end_gen)) => {
+                    st.go_away(end_gen);
+                    view.pause_handle().pause();
+                    return;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    st.go_away(None);
                     view.pause_handle().pause();
                     return;
                 }
@@ -1603,8 +1629,8 @@ impl State {
     }
 
     /// The client went away: the program is ended, and nothing more is sent.
-    fn go_away(&mut self) {
-        self.ending.ack_or_wait();
+    fn go_away(&mut self, end_gen: Option<u64>) {
+        self.ending.ack_or_wait(end_gen);
         self.end_requested = true;
         self.disconnected = true;
         self.out.lock().expect("the output").closed = true;
@@ -1672,7 +1698,7 @@ mod ending_tests {
             held = ending.out.try_lock().is_err();
         });
         assert!(fired && held);
-        assert!(!ending.ack(), "the VM thread must not answer");
+        assert!(!ending.ack(Some(1)), "the VM thread must not answer");
         assert!(!ending.end_session(Some((7, "disconnect".into())), || {}));
         let written = messages(&sink);
         assert_eq!(written.len(), 1);
@@ -1683,7 +1709,7 @@ mod ending_tests {
     #[test]
     fn when_the_vm_thread_has_the_end_the_watchdog_does_nothing() {
         let (ending, sink) = ending();
-        assert!(ending.ack());
+        assert!(ending.ack(Some(1)));
         assert!(!ending.end_session(Some((1, "terminate".into())), || panic!("exit")));
         assert!(messages(&sink).is_empty());
         assert!(!ending.out.lock().unwrap().closed);
@@ -1705,7 +1731,7 @@ mod ending_tests {
         let g1 = ending
             .arm(Some(&(1, "terminate".into())))
             .expect("terminate arms");
-        assert!(ending.ack());
+        assert!(ending.ack(Some(g1)));
         assert!(!ending.end_session_at(Some(g1), Some((1, "terminate".into())), || panic!("exit")));
         let g2 = ending
             .arm(Some(&(2, "disconnect".into())))
@@ -1716,6 +1742,37 @@ mod ending_tests {
         );
         let mut exited = false;
         assert!(ending.end_session_at(Some(g2), Some((2, "disconnect".into())), || exited = true));
+        assert!(exited);
+        let written = messages(&sink);
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0]["request_seq"], 2);
+        assert_eq!(written[0]["command"], "disconnect");
+    }
+
+    #[test]
+    fn terminate_ack_after_disconnect_armed_does_not_disable_disconnect_watchdog() {
+        // Both `terminate` (gen 1) and `disconnect` (gen 2) arrive before the VM drains `rx`,
+        // then the VM processes only `terminate` (acking gen 1) and returns `Resume::Terminate`
+        // without draining `disconnect`. Watchdog gen 2 must still fire for `disconnect`.
+        let (ending, sink) = ending();
+        let g1 = ending
+            .arm(Some(&(1, "terminate".into())))
+            .expect("terminate arms");
+        let g2 = ending
+            .arm(Some(&(2, "disconnect".into())))
+            .expect("disconnect arms");
+        assert_eq!(g1, 1);
+        assert_eq!(g2, 2);
+        assert!(ending.ack(Some(g1)));
+        assert!(
+            !ending.end_session_at(Some(g1), Some((1, "terminate".into())), || panic!("stale")),
+            "stale terminate watchdog must not fire"
+        );
+        let mut exited = false;
+        assert!(
+            ending.end_session_at(Some(g2), Some((2, "disconnect".into())), || exited = true),
+            "disconnect watchdog gen=2 must not be masked by terminate ack gen=1"
+        );
         assert!(exited);
         let written = messages(&sink);
         assert_eq!(written.len(), 1);
@@ -1784,5 +1841,20 @@ mod ending_tests {
         assert_eq!(st.lines_from_client(i64::MAX), 0);
         assert_eq!(st.lines_from_client(41), 42);
         drop(sink);
+    }
+
+    #[test]
+    fn parse_hit_condition_rejects_u64_max_strict_greater_without_overflow() {
+        let err = parse_hit_condition("> 18446744073709551615")
+            .expect_err("`> u64::MAX` must error cleanly instead of overflowing");
+        assert!(err.contains("too large"), "{err}");
+        assert_eq!(
+            parse_hit_condition("> 18446744073709551614").unwrap(),
+            HitCondition::AtLeast(u64::MAX)
+        );
+        assert_eq!(
+            parse_hit_condition(">= 18446744073709551615").unwrap(),
+            HitCondition::AtLeast(u64::MAX)
+        );
     }
 }

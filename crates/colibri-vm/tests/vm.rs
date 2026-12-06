@@ -1066,3 +1066,33 @@ fn count(ws: List[str], p: str) -> int {
     assert!(pieces.contains("Builtin(StrSplit)"), "{pieces}");
     assert!(!pieces.contains("CheckHooks"), "{pieces}");
 }
+
+#[test]
+fn leaf_unread_struct_field_past_small_regs() {
+    let src = "struct Pair { a: int, b: int }
+fn main() {
+    let items = [Pair { a: 1, b: 99 }, Pair { a: 2, b: 88 }]
+    let out = items.map(fn(p: Pair) -> int {
+        let v0 = 1
+        let v1 = 2
+        let v2 = 3
+        let v3 = 4
+        let v4 = 5
+        let v5 = 6
+        let v6 = 7
+        let v7 = 8
+        let v8 = 9
+        let v9 = 10
+        let v10 = 11
+        let v11 = 12
+        let v12 = 13
+        let v13 = 14
+        let v14 = 15
+        let _unread = p.b
+        return p.a + v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11 + v12 + v13 + v14
+    })
+    print(out[0])
+    print(out[1])
+}";
+    assert_eq!(run_ok(src), "121\n122\n");
+}

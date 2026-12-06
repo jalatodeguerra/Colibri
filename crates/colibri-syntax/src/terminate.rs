@@ -14,8 +14,36 @@ enum Frame {
     Active,
 }
 
+/// Whether `kind` (preceded by `prev`) can end a primary/postfix expression.
+fn is_expr_end(kind: &TokenKind, prev: Option<&TokenKind>) -> bool {
+    use TokenKind::*;
+    matches!(
+        kind,
+        Ident(_)
+            | Underscore
+            | Int(_)
+            | Float(_)
+            | Char(_)
+            | Str(_)
+            | True
+            | False
+            | None
+            | SelfKw
+            | RParen
+            | RBracket
+            | RBrace
+            | Question
+            | Bang
+    ) || (matches!(kind, Ok | Err | Some) && matches!(prev, Option::Some(Dot)))
+}
+
 /// Whether a newline after this token ends a statement (Go's rule).
-fn ends_statement(kind: &TokenKind, prev: Option<&TokenKind>) -> bool {
+fn ends_statement(
+    kind: &TokenKind,
+    prev: Option<&TokenKind>,
+    prev_prev: Option<&TokenKind>,
+    in_type_alias: bool,
+) -> bool {
     use TokenKind::*;
     matches!(
         kind,
@@ -37,12 +65,11 @@ fn ends_statement(kind: &TokenKind, prev: Option<&TokenKind>) -> bool {
             | Break
             | Continue
             | Question
-            | DotDot
-    ) || (*kind == Bang
-        && matches!(
-            prev,
-            Option::Some(Arrow | Eq | Colon | As | Weak)
-        ))
+    ) || (*kind == DotDot && prev.is_some_and(|p| is_expr_end(p, prev_prev)))
+        || (*kind == Bang
+            && (prev.is_some_and(|p| is_expr_end(p, prev_prev))
+                || matches!(prev, Option::Some(Arrow | Colon | As | Weak))
+                || (prev == Option::Some(&Eq) && in_type_alias)))
         || (matches!(kind, Ok | Err | Some) && matches!(prev, Option::Some(Dot)))
 }
 
@@ -79,6 +106,9 @@ pub fn insert_terminators(tokens: Vec<Token>) -> Vec<Token> {
     // token has followed yet; withdrawn if the next line continues this one.
     let mut inserted: Option<usize> = None;
     let mut prev_kind: Option<TokenKind> = None;
+    let mut prev_prev_kind: Option<TokenKind> = None;
+    let mut pre_semi: Option<(Option<TokenKind>, Option<TokenKind>, bool)> = None;
+    let mut in_type_alias = false;
 
     let mut tokens = tokens.into_iter().peekable();
     while let Some(tok) = tokens.next() {
@@ -89,6 +119,10 @@ pub fn insert_terminators(tokens: Vec<Token>) -> Vec<Token> {
                     inserted = Some(out.len());
                     out.push(implicit_semi(tok.span.start, tok.span));
                     can_end = false;
+                    pre_semi = Some((prev_kind.clone(), prev_prev_kind.clone(), in_type_alias));
+                    prev_prev_kind = prev_kind.take();
+                    prev_kind = Some(TokenKind::Semi);
+                    in_type_alias = false;
                 }
             }
             TokenKind::DocComment(_) => out.push(tok),
@@ -104,8 +138,32 @@ pub fn insert_terminators(tokens: Vec<Token>) -> Vec<Token> {
                     && let Some(i) = inserted
                 {
                     out.remove(i);
+                    if let Some((pk, ppk, ita)) = pre_semi.take() {
+                        prev_kind = pk;
+                        prev_prev_kind = ppk;
+                        in_type_alias = ita;
+                    }
                 }
                 inserted = None;
+                pre_semi = None;
+                if tok.kind == TokenKind::Type
+                    && matches!(
+                        prev_kind,
+                        None | Some(
+                            TokenKind::Semi
+                                | TokenKind::LBrace
+                                | TokenKind::RBrace
+                                | TokenKind::Pub
+                        )
+                    )
+                {
+                    in_type_alias = true;
+                } else if matches!(
+                    tok.kind,
+                    TokenKind::Semi | TokenKind::LBrace | TokenKind::RBrace
+                ) {
+                    in_type_alias = false;
+                }
                 match tok.kind {
                     TokenKind::LParen | TokenKind::LBracket => frames.push(Frame::Inert),
                     TokenKind::LBrace => frames.push(Frame::Active),
@@ -121,7 +179,13 @@ pub fn insert_terminators(tokens: Vec<Token>) -> Vec<Token> {
                     TokenKind::RBrace => while frames.pop() == Some(Frame::Inert) {},
                     _ => {}
                 }
-                can_end = ends_statement(&tok.kind, prev_kind.as_ref());
+                can_end = ends_statement(
+                    &tok.kind,
+                    prev_kind.as_ref(),
+                    prev_prev_kind.as_ref(),
+                    in_type_alias,
+                );
+                prev_prev_kind = prev_kind.take();
                 prev_kind = Some(tok.kind.clone());
                 out.push(tok);
             }

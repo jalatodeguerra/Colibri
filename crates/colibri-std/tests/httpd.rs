@@ -2478,7 +2478,10 @@ fn server_name_with_crlf_or_control_characters_is_refused_before_listening() {
 fn bare_lf_in_request_line_or_headers_is_refused_and_nothing_after_it_is_handled() {
     let server = Server::hello();
     let cases: [(&str, &[u8]); 4] = [
-        ("bare LF after request line", b"GET / HTTP/1.1\nHost: test\r\n\r\n"),
+        (
+            "bare LF after request line",
+            b"GET / HTTP/1.1\nHost: test\r\n\r\n",
+        ),
         (
             "bare LF inside header field",
             b"GET / HTTP/1.1\r\nHost: test\nX-Smuggled: 1\r\n\r\n",
@@ -2512,7 +2515,10 @@ fn a_head_paused_past_half_the_header_timeout_does_not_get_a_full_second_timeout
     let waited = started.elapsed();
     assert_eq!(r.status, 408);
     assert!(r.says_close());
-    assert!(waited >= Duration::from_millis(900), "too early: {waited:?}");
+    assert!(
+        waited >= Duration::from_millis(900),
+        "too early: {waited:?}"
+    );
     assert!(
         waited < Duration::from_millis(1500),
         "2x header_timeout bypass: {waited:?}"
@@ -2646,4 +2652,3 @@ fn add_header_sends_multiple_set_cookie_headers_on_the_wire() {
     drop(w);
     assert_eq!(server.finish().seen, ["GET /cookies"]);
 }
-

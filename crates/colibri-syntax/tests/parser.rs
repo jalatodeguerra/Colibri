@@ -611,12 +611,18 @@ fn every_kind_of_pattern() {
         ("Rect(w, h)", "(variant Rect w h)"),
         ("Rect(_, h)", "(variant Rect _ h)"),
         ("Move(dx: 0, dy: y)", "(variant Move (dx (lit 0)) (dy y))"),
-        (".Move(dy: 10, dx: x)", "(variant .Move (dy (lit 10)) (dx x))"),
+        (
+            ".Move(dy: 10, dx: x)",
+            "(variant .Move (dy (lit 10)) (dx x))",
+        ),
         ("Cmd.Move(dx: 1, ..)", "(variant Cmd.Move (dx (lit 1)) ..)"),
         (".Tuple(a, ..)", "(variant .Tuple a ..)"),
         ("Move(..)", "(variant Move ..)"),
         ("Move(..10, 0)", "(variant Move (range .. _ 10) (lit 0))"),
-        ("Move(ok: x, some: none)", "(variant Move (ok x) (some none))"),
+        (
+            "Move(ok: x, some: none)",
+            "(variant Move (ok x) (some none))",
+        ),
         ("Move(ok(x), some(y))", "(variant Move (ok x) (some y))"),
         ("some(x)", "(some x)"),
         ("none", "none"),
@@ -1758,10 +1764,7 @@ fn deeply_nested_malformed_index_expr_completes_quickly() {
         ("foo[weak Node]", "(index foo (ty weak Node))"),
         ("foo[fn(int) -> int]", "(index foo (ty fn(int) -> int))"),
         ("foo[[u8; 4]]", "(index foo (ty [u8; (int 4)]))"),
-        (
-            "foo[fn(x) => x]",
-            "(index foo (closure (params x) (=> x)))",
-        ),
+        ("foo[fn(x) => x]", "(index foo (closure (params x) (=> x)))"),
     ]);
 }
 
@@ -1776,7 +1779,10 @@ fn expr_to_type_converts_path_generic_and_optional_exprs() {
         panic!("expected expr");
     };
     let ty = colibri_syntax::expr_to_type(expr).expect("expr_to_type should succeed");
-    assert!(matches!(ty.kind, colibri_syntax::ast::TypeKind::Optional(_)));
+    assert!(matches!(
+        ty.kind,
+        colibri_syntax::ast::TypeKind::Optional(_)
+    ));
 
     let (file2, diags2) = parse_file(F, "1 + 2");
     assert!(diags2.is_empty(), "{diags2:#?}");
@@ -1868,7 +1874,10 @@ fn discarded_const_is_a_top_level_stmt_with_const_kind() {
         panic!("expected StmtKind::Let, got {:?}", stmt.kind);
     };
     assert_eq!(binding.kind, colibri_syntax::ast::BindKind::Const);
-    assert!(matches!(binding.pat.kind, colibri_syntax::ast::PatKind::Wild));
+    assert!(matches!(
+        binding.pat.kind,
+        colibri_syntax::ast::PatKind::Wild
+    ));
 }
 
 #[test]
@@ -1936,7 +1945,11 @@ fn ok_err_some_none_work_as_field_and_arg_names_while_staying_reserved_locals() 
         "match s { ApiStatus { err } => 1 }",
     ] {
         let d = one_error(bad_shorthand);
-        assert!(d.message.contains("shorthand"), "{bad_shorthand}: {}", d.message);
+        assert!(
+            d.message.contains("shorthand"),
+            "{bad_shorthand}: {}",
+            d.message
+        );
     }
 }
 
@@ -2032,3 +2045,57 @@ fn import_braces_allow_self_and_self_alias() {
     ]);
 }
 
+#[test]
+fn multiline_struct_update_and_prefix_bang_do_not_split_at_newline() {
+    check(&[
+        (
+            "Point { x: 1, ..\n base }",
+            "(struct Point (x (int 1)) (.. base))",
+        ),
+        (
+            "Point {\n x: 1\n ..\n base\n}",
+            "(struct Point (x (int 1)) (.. base))",
+        ),
+        ("let x = !\n cond", "(let x (unary ! cond))"),
+        ("let r = ..\n 10", "(let r (range .. _ (int 10)))"),
+    ]);
+}
+
+#[test]
+fn deeply_nested_tuple_type_index_parses_in_linear_time() {
+    let mut ty = String::from("int");
+    for _ in 0..35 {
+        ty = format!("(B[{ty}], !)");
+    }
+    let src = format!("A[{ty}]");
+    let start = std::time::Instant::now();
+    let (_, diags) = parse_dump(&src);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(1),
+        "took {:?}",
+        start.elapsed()
+    );
+    assert!(diags.is_empty(), "{diags:#?}");
+
+    let mut arr_ty = String::from("int");
+    for _ in 0..35 {
+        arr_ty = format!("(B[[int; {arr_ty}]], !)");
+    }
+    let arr_src = format!("A[{arr_src_inner}]", arr_src_inner = arr_ty);
+    let start = std::time::Instant::now();
+    let _ = parse_dump(&arr_src);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(1),
+        "took {:?}",
+        start.elapsed()
+    );
+
+    check(&[
+        ("A[(int, !)]", "(index A (ty (int, !)))"),
+        (
+            "A[(fn(int) -> int, !)]",
+            "(index A (ty (fn(int) -> int, !)))",
+        ),
+        ("A[([u8; 4], int)]", "(index A (ty ([u8; (int 4)], int)))"),
+    ]);
+}

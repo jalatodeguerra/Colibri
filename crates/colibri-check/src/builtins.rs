@@ -37,7 +37,10 @@ pub(crate) enum Need {
     /// Strings (`join`).
     Text(Ty),
     /// `Option.flatten` when the inner type is an inference variable.
-    OptionFlatten { inner: Ty, out: Ty },
+    OptionFlatten {
+        inner: Ty,
+        out: Ty,
+    },
     /// `Result.flatten`: `ok_ty` must be `Result[T, E]` with matching error type `E`.
     ResultFlatten {
         ok_ty: Ty,
@@ -296,21 +299,9 @@ fn str_sig(name: &str) -> Option<Sig> {
         "trim" => sig(Builtin::StrTrim, vec![], Ty::Str),
         "trim_start" => sig(Builtin::StrTrimStart, vec![], Ty::Str),
         "trim_end" => sig(Builtin::StrTrimEnd, vec![], Ty::Str),
-        "trim_matches" => sig(
-            Builtin::StrTrimMatches,
-            vec![("chars", text)],
-            Ty::Str,
-        ),
-        "trim_start_matches" => sig(
-            Builtin::StrTrimStartMatches,
-            vec![("chars", text)],
-            Ty::Str,
-        ),
-        "trim_end_matches" => sig(
-            Builtin::StrTrimEndMatches,
-            vec![("chars", text)],
-            Ty::Str,
-        ),
+        "trim_matches" => sig(Builtin::StrTrimMatches, vec![("chars", text)], Ty::Str),
+        "trim_start_matches" => sig(Builtin::StrTrimStartMatches, vec![("chars", text)], Ty::Str),
+        "trim_end_matches" => sig(Builtin::StrTrimEndMatches, vec![("chars", text)], Ty::Str),
         "strip_prefix" => sig(
             Builtin::StrStripPrefix,
             vec![("prefix", text)],
@@ -1303,13 +1294,10 @@ impl FnCtx<'_, '_> {
                         } else {
                             let shown = self.show(&optional(t));
                             self.ck.report(
-                                Diagnostic::error(
-                                    format!("`{shown}` has no method `flatten`"),
-                                    at,
-                                )
-                                .with_hint(
-                                    "`flatten` can only be called on nested optionals `T??`",
-                                ),
+                                Diagnostic::error(format!("`{shown}` has no method `flatten`"), at)
+                                    .with_hint(
+                                        "`flatten` can only be called on nested optionals `T??`",
+                                    ),
                             );
                             false
                         }
@@ -1342,15 +1330,12 @@ impl FnCtx<'_, '_> {
                             args[1].clone()
                         }
                         Ty::Infer(_) | Ty::Error => {
-                            let expected =
-                                crate::optres::result_ty(out_t.clone(), outer_e.clone());
+                            let expected = crate::optres::result_ty(out_t.clone(), outer_e.clone());
                             if self.infer.unify(ok_ty, &expected).is_ok() {
                                 return true;
                             }
-                            let shown = self.show(&crate::optres::result_ty(
-                                ok_ty.clone(),
-                                outer_e.clone(),
-                            ));
+                            let shown = self
+                                .show(&crate::optres::result_ty(ok_ty.clone(), outer_e.clone()));
                             self.ck.report(
                                 Diagnostic::error(
                                     format!("`{shown}` has no method `flatten`"),
@@ -1363,10 +1348,8 @@ impl FnCtx<'_, '_> {
                             return false;
                         }
                         other => {
-                            let shown = self.show(&crate::optres::result_ty(
-                                other,
-                                outer_e.clone(),
-                            ));
+                            let shown =
+                                self.show(&crate::optres::result_ty(other, outer_e.clone()));
                             self.ck.report(
                                 Diagnostic::error(
                                     format!("`{shown}` has no method `flatten`"),
@@ -1457,13 +1440,7 @@ impl FnCtx<'_, '_> {
     }
 
     /// `it.flat_map(f)` on an `Iter[T]`: accepts a callback returning either `List[U]` or `Iter[U]`.
-    fn check_iter_flat_map(
-        &mut self,
-        recv: Expr,
-        item: Ty,
-        args: &[ast::Arg],
-        span: Span,
-    ) -> Expr {
+    fn check_iter_flat_map(&mut self, recv: Expr, item: Ty, args: &[ast::Arg], span: Span) -> Expr {
         let [arg] = args else {
             self.check_args_loosely(args);
             self.ck.report(Diagnostic::error(
@@ -1515,9 +1492,7 @@ impl FnCtx<'_, '_> {
         let (op, elem) = match ret_ty {
             Ty::Error => return self.error_expr_typed(span, iter_of(Ty::Error)),
             Ty::List(elem) => (Builtin::IterFlatMapList, *elem),
-            Ty::Dyn(id, mut a) if id == ITER && a.len() == 1 => {
-                (Builtin::IterFlatMap, a.remove(0))
-            }
+            Ty::Dyn(id, mut a) if id == ITER && a.len() == 1 => (Builtin::IterFlatMap, a.remove(0)),
             Ty::Infer(_)
                 if self.infer.unbound_kind(&ret_ty) == Some(crate::infer::VarKind::General) =>
             {

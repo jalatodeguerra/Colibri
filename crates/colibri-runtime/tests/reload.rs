@@ -853,3 +853,89 @@ fn teardown_run_drops_module_handles_and_allows_reload_afterward() {
     ));
 }
 
+#[test]
+fn restart_drains_worker_tasks_before_reloading() {
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct WorkerState(Arc<AtomicUsize>);
+    impl Drop for WorkerState {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    let started_tx = Arc::new(Mutex::new(started_tx));
+    let dir = tree(
+        "restart-drains-workers",
+        &[(
+            "a.colibri",
+            r#"
+fn spin_forever() {
+    started()
+    let mut n = 0
+    while true {
+        n += 1
+    }
+}
+
+fn main() {
+    let _detached = task.run(spin_forever)
+}
+"#,
+        )],
+    );
+    let _cleanup = RemoveOnDrop(dir.clone());
+
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder()
+        .stdout(Box::new(out.clone()))
+        .worker_threads(1)
+        .worker_setup({
+            let drops = Arc::clone(&drops);
+            let started_tx = Arc::clone(&started_tx);
+            move |vm| {
+                vm.insert_state(WorkerState(Arc::clone(&drops)));
+                let started_tx = Arc::clone(&started_tx);
+                vm.register_fn("started", move || {
+                    let _ = started_tx.lock().unwrap().send(());
+                })
+                .unwrap();
+            }
+        })
+        .build();
+    vm.register_fn("started", || {}).unwrap();
+
+    vm.load_file(dir.join("a.colibri")).unwrap();
+    vm.run_main().unwrap();
+    started_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("worker started");
+
+    write(
+        &dir,
+        "a.colibri",
+        "fn main() {\n    print(task.run(fn() => 7).join())\n}\n",
+    );
+    match vm
+        .reload_changed_with(ReloadOptions {
+            force_restart: true,
+        })
+        .unwrap()
+    {
+        ReloadOutcome::Restarted { .. } => {}
+        other => panic!("expected Restarted, got {other:?}"),
+    }
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        1,
+        "restart must cancel prior worker tasks and drop their cached isolates"
+    );
+    vm.run_main().unwrap();
+    assert_eq!(out.contents(), "ok(7)\n");
+}

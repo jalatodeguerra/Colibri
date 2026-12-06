@@ -799,12 +799,12 @@ impl<'c, 'a> FnCtx<'c, 'a> {
         // Types left open by an earlier mistake in this body are not worth a second error.
         let had_errors = self.ck.error_count() > self.errors_at_start;
         zonk::zonk_body(
+            self.ck,
             &mut self.infer,
             &mut block,
             &mut self.locals,
             &mut diags,
             had_errors,
-            self.ck.facts.as_mut(),
             param_count as usize,
         );
         let ret = self.infer.finalize(&ret).0;
@@ -887,8 +887,16 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             if !seen.insert((ty.clone(), iface, args.clone(), span)) {
                 continue;
             }
-            if let Err(blame) = self.ck.env().implements(&ty, iface, &args) {
-                self.report_dyn_mismatch(&ty, iface, &args, &blame, span);
+            match self.ck.env().implements(&ty, iface, &args) {
+                Ok(crate::traits::Source::Derived)
+                    if crate::types::is_operator(iface) && !matches!(ty, Ty::Never) =>
+                {
+                    self.report_dyn_mismatch(&ty, iface, &args, &ty, span);
+                }
+                Err(blame) => {
+                    self.report_dyn_mismatch(&ty, iface, &args, &blame, span);
+                }
+                Ok(_) => {}
             }
         }
     }

@@ -151,10 +151,7 @@ const FS: Table = &[
         "File.seek_end",
         "Moves to `offset` bytes from the end of the file and returns the new position. A file opened for appending cannot seek.",
     ),
-    (
-        "File.len",
-        "The size of the open file in bytes.",
-    ),
+    ("File.len", "The size of the open file in bytes."),
     (
         "File.position",
         "The number of bytes from the start of the file where the next read or write happens.",
@@ -875,7 +872,10 @@ const HTTP: Table = &[
         "Options.headers",
         "Headers to send with this request; entries here override default headers of the `Client` with the same name (case-insensitively).",
     ),
-    ("Options.body", "The request body as text (empty sends no body)."),
+    (
+        "Options.body",
+        "The request body as text (empty sends no body).",
+    ),
     (
         "Options.timeout",
         "Optional timeout in seconds for this request alone (`none` uses the client's timeout; `0.0` means no timeout).",
@@ -981,10 +981,7 @@ const ARGS: Table = &[
         "Parsed",
         "The parsed command-line arguments returned by `Parser.parse` and `Parser.parse_args`.",
     ),
-    (
-        "Parsed.flag",
-        "Whether the boolean flag `name` was set.",
-    ),
+    ("Parsed.flag", "Whether the boolean flag `name` was set."),
     (
         "Parsed.option",
         "The string value of option `name` (or its non-empty default), or `none` if omitted.",

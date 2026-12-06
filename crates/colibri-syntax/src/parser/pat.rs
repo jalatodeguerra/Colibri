@@ -251,8 +251,7 @@ impl Parser<'_> {
             segments,
         };
         if self.eat(&TokenKind::LParen) {
-            let items =
-                self.parse_comma_list(&TokenKind::RParen, |p| p.parse_variant_pat_arg())?;
+            let items = self.parse_comma_list(&TokenKind::RParen, |p| p.parse_variant_pat_arg())?;
             let mut args = Vec::new();
             let mut rest_at: Option<(usize, Span)> = None;
             let count = items.len();
@@ -394,7 +393,10 @@ impl Parser<'_> {
         } else {
             if matches!(name.name.as_str(), "ok" | "err" | "some" | "none") {
                 let diag = Diagnostic::error(
-                    format!("`{}` cannot be used as a shorthand field pattern", name.name),
+                    format!(
+                        "`{}` cannot be used as a shorthand field pattern",
+                        name.name
+                    ),
                     name.span,
                 )
                 .with_hint(format!(

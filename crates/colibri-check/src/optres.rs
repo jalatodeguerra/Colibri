@@ -66,7 +66,7 @@ pub(crate) fn option_sig(t: &Ty, name: &str, fresh: Fresh<'_>) -> Option<Sig> {
         }
         "flatten" => match t {
             Ty::Option(inner) => sig(Builtin::OptionFlatten, vec![], optional((**inner).clone())),
-            Ty::Infer(_) | Ty::Error => {
+            _ => {
                 let u = fresh();
                 Sig {
                     need: Need::OptionFlatten {
@@ -76,7 +76,6 @@ pub(crate) fn option_sig(t: &Ty, name: &str, fresh: Fresh<'_>) -> Option<Sig> {
                     ..sig(Builtin::OptionFlatten, vec![], optional(u))
                 }
             }
-            _ => return None,
         },
         _ => return None,
     })
@@ -126,7 +125,7 @@ pub(crate) fn result_sig(t: &Ty, e: &Ty, name: &str, fresh: Fresh<'_>) -> Option
                     result_ty(inner[0].clone(), e.clone()),
                 )
             },
-            Ty::Infer(_) | Ty::Error => {
+            _ => {
                 let u = fresh();
                 Sig {
                     need: Need::ResultFlatten {
@@ -138,7 +137,6 @@ pub(crate) fn result_sig(t: &Ty, e: &Ty, name: &str, fresh: Fresh<'_>) -> Option
                     ..sig(Builtin::ResultFlatten, vec![], result_ty(u, e.clone()))
                 }
             }
-            _ => return None,
         },
         "ok" => sig(Builtin::ResultOk, vec![], optional(t.clone())),
         "err" => sig(Builtin::ResultErr, vec![], optional(e.clone())),

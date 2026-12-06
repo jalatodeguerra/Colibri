@@ -111,7 +111,9 @@ impl DefaultValue {
                     }
                     Ok(())
                 }
-                _ => Err(format!("default float does not match parameter type `{ty}`")),
+                _ => Err(format!(
+                    "default float does not match parameter type `{ty}`"
+                )),
             },
             DefaultValue::Bool(b) => match ty {
                 TypeDesc::Bool => Ok(()),
@@ -121,11 +123,15 @@ impl DefaultValue {
             },
             DefaultValue::Str(_) => match ty {
                 TypeDesc::Str => Ok(()),
-                _ => Err(format!("default string does not match parameter type `{ty}`")),
+                _ => Err(format!(
+                    "default string does not match parameter type `{ty}`"
+                )),
             },
             DefaultValue::None => match ty {
                 TypeDesc::Option(_) => Ok(()),
-                _ => Err(format!("default `none` does not match parameter type `{ty}`")),
+                _ => Err(format!(
+                    "default `none` does not match parameter type `{ty}`"
+                )),
             },
         }
     }
@@ -292,6 +298,7 @@ fn push_doc(out: &mut String, indent: &str, doc: Option<&str>) {
 fn render_methods(
     body: &mut String,
     reg: &TypeRegistry,
+    scope: &str,
     module: &str,
     name: &str,
     methods: &[MethodEntry],
@@ -307,7 +314,7 @@ fn render_methods(
             params.push("self".to_string());
         }
         for (idx, (n, t)) in m.params.iter().zip(&m.sig.params).enumerate() {
-            let ty = reg.spelled(module, module, t);
+            let ty = reg.spelled(scope, module, t);
             match m.defaults.get(idx).and_then(Option::as_ref) {
                 Some(d) => params.push(format!("{n}: {ty} = {}", d.format_cbi())),
                 None => params.push(format!("{n}: {ty}")),
@@ -315,10 +322,7 @@ fn render_methods(
         }
         body.push_str(&format!("    fn {}({})", m.name, params.join(", ")));
         if m.sig.ret != TypeDesc::Unit {
-            body.push_str(&format!(
-                " -> {}",
-                reg.spelled(module, module, &m.sig.ret)
-            ));
+            body.push_str(&format!(" -> {}", reg.spelled(scope, module, &m.sig.ret)));
         }
         body.push('\n');
     }
@@ -384,7 +388,10 @@ pub(crate) fn render(
                         .collect();
                     body.push_str(&format!("struct {name} {{ {} }}\n", fields.join(", ")));
                 }
-                render_methods(&mut body, reg, module, name, reg.value_methods_of(i));
+                if let Some(vm) = reg.value_methods_entry_of(i) {
+                    let vm_scope = vm.scope.as_deref().unwrap_or(DEFAULT_MODULE);
+                    render_methods(&mut body, reg, vm_scope, module, name, &vm.methods);
+                }
             }
             TypeDecl::Enum {
                 name,
@@ -418,7 +425,10 @@ pub(crate) fn render(
                     "{attr}enum {name} {{ {} }}\n",
                     rendered_variants.join(", ")
                 ));
-                render_methods(&mut body, reg, module, name, reg.value_methods_of(i));
+                if let Some(vm) = reg.value_methods_entry_of(i) {
+                    let vm_scope = vm.scope.as_deref().unwrap_or(DEFAULT_MODULE);
+                    render_methods(&mut body, reg, vm_scope, module, name, &vm.methods);
+                }
             }
             TypeDecl::Class { name, shared } => {
                 let attr = if *shared { "@host(shared)" } else { "@host" };
@@ -431,7 +441,7 @@ pub(crate) fn render(
                     })
                     .map(|c| c.methods.as_slice())
                     .unwrap_or_default();
-                render_methods(&mut body, reg, module, name, methods);
+                render_methods(&mut body, reg, module, module, name, methods);
             }
         }
     }
@@ -464,10 +474,7 @@ pub(crate) fn render(
             if message.is_empty() {
                 line.push_str("@deprecated ");
             } else {
-                line.push_str(&format!(
-                    "@deprecated(\"{}\") ",
-                    escape_text(message)
-                ));
+                line.push_str(&format!("@deprecated(\"{}\") ", escape_text(message)));
             }
         }
         if f.positional {
@@ -691,7 +698,12 @@ mod tests {
         let mut reg_doc = reg_plain.clone();
         reg_doc.decl_docs[0] = Some("A value.".to_string());
 
-        let mut f_plain = entry("f", vec![TypeDesc::Int, TypeDesc::Option(Box::new(TypeDesc::Str))], TypeDesc::Int, None);
+        let mut f_plain = entry(
+            "f",
+            vec![TypeDesc::Int, TypeDesc::Option(Box::new(TypeDesc::Str))],
+            TypeDesc::Int,
+            None,
+        );
         f_plain.positional = false;
         f_plain.names = Some(vec!["x".to_string(), "tag".to_string()]);
         f_plain.defaults = vec![Some(DefaultValue::Int(-3)), Some(DefaultValue::None)];
@@ -714,7 +726,11 @@ mod tests {
         let plain = render(&reg_plain, &[f_plain], &[], DEFAULT_MODULE);
         let documented = render(&reg_doc, &[f_doc], &[], DEFAULT_MODULE);
         assert_eq!(plain.hash, documented.hash);
-        assert!(documented.text.contains("/// A value.\nstruct V { x: int }\n"));
+        assert!(
+            documented
+                .text
+                .contains("/// A value.\nstruct V { x: int }\n")
+        );
         assert!(documented.text.contains("/// Adds something.\n///\n/// Details.\nfn f(x: int = -3, tag: Option[str] = none) -> int\n"));
         let parsed = HostEnv::from_text(&documented.text).unwrap();
         assert_eq!(parsed.canonical_texts(), [documented.text]);
@@ -732,7 +748,11 @@ mod tests {
                 ("port", TypeDesc::Int, Some(DefaultValue::from(8080_i64))),
                 ("offset", TypeDesc::Int, Some(DefaultValue::from(-5_i64))),
                 ("tls", TypeDesc::Bool, Some(DefaultValue::from(false))),
-                ("tag", TypeDesc::Option(Box::new(TypeDesc::Str)), Some(DefaultValue::None)),
+                (
+                    "tag",
+                    TypeDesc::Option(Box::new(TypeDesc::Str)),
+                    Some(DefaultValue::None),
+                ),
             ],
         );
         reg.define_data_enum(
@@ -740,10 +760,7 @@ mod tests {
             vec![
                 EnumVariantDesc::unit("Quit"),
                 EnumVariantDesc::positional("Move", vec![TypeDesc::Int, TypeDesc::Int]),
-                EnumVariantDesc::named(
-                    "Resize",
-                    vec![("w", TypeDesc::Int), ("h", TypeDesc::Int)],
-                ),
+                EnumVariantDesc::named("Resize", vec![("w", TypeDesc::Int), ("h", TypeDesc::Int)]),
             ],
         );
         let rendered = render(&reg, &[], &[], DEFAULT_MODULE);
@@ -796,7 +813,9 @@ mod tests {
         assert!(reg.conflicts.is_empty(), "{:?}", reg.conflicts);
         let rendered = render(&reg, &[], &[], DEFAULT_MODULE);
         assert!(
-            rendered.text.contains("@host(shared) class SharedToken {}\n"),
+            rendered
+                .text
+                .contains("@host(shared) class SharedToken {}\n"),
             "{}",
             rendered.text
         );
@@ -815,4 +834,3 @@ mod tests {
         );
     }
 }
-

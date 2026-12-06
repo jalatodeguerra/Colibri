@@ -1702,6 +1702,10 @@
           {
             "type": "identifier",
             "named": true
+          },
+          {
+            "type": "self",
+            "named": true
           }
         ]
       }
@@ -2107,6 +2111,10 @@
           {
             "type": "identifier",
             "named": true
+          },
+          {
+            "type": "wildcard_pattern",
+            "named": true
           }
         ]
       },
@@ -2124,6 +2132,10 @@
         "multiple": false,
         "required": false,
         "types": [
+          {
+            "type": "_expression",
+            "named": true
+          },
           {
             "type": "block",
             "named": true
@@ -2836,6 +2848,32 @@
     }
   },
   {
+    "type": "variant_field_pattern",
+    "named": true,
+    "fields": {
+      "name": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "identifier",
+            "named": true
+          }
+        ]
+      },
+      "pattern": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "_pattern",
+            "named": true
+          }
+        ]
+      }
+    }
+  },
+  {
     "type": "variant_pattern",
     "named": true,
     "fields": {
@@ -2860,6 +2898,14 @@
       "types": [
         {
           "type": "_pattern",
+          "named": true
+        },
+        {
+          "type": "rest_pattern",
+          "named": true
+        },
+        {
+          "type": "variant_field_pattern",
           "named": true
         }
       ]

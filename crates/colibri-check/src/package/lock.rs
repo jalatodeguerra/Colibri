@@ -501,5 +501,15 @@ mod tests {
             "{rendered}"
         );
         assert_eq!(Lock::parse(FileId(0), &rendered).unwrap(), lock);
+
+        let quoted = quote("bell\x07esc\x1b");
+        let cfg = toml::read_config(FileId(0), &format!("k = {quoted}\n"), LOCK_FILE);
+        let tables = cfg
+            .tables
+            .expect("toml parses \\uXXXX escapes from lock::quote");
+        assert_eq!(
+            tables[0].entries[0].value.kind,
+            ValueKind::Str("bell\x07esc\x1b".into())
+        );
     }
 }

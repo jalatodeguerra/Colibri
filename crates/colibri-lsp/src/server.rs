@@ -17,8 +17,8 @@ use lsp_types::notification::{
     LogMessage, Notification as _, PublishDiagnostics, ShowMessage,
 };
 use lsp_types::request::{
-    CodeActionRequest, Completion, DocumentSymbolRequest, Formatting, GotoDefinition,
-    HoverRequest, PrepareRenameRequest, References, Rename, Request as _, SignatureHelpRequest,
+    CodeActionRequest, Completion, DocumentSymbolRequest, Formatting, GotoDefinition, HoverRequest,
+    PrepareRenameRequest, References, Rename, Request as _, SignatureHelpRequest,
     WorkspaceSymbolRequest,
 };
 use lsp_types::{
@@ -129,9 +129,9 @@ pub fn serve(connection: Connection, config: Config) -> Result<(), BoxError> {
     let params: InitializeParams = match serde_json::from_value(params) {
         Ok(p) => p,
         Err(e) => {
-            let _ = connection.sender.send(
-                Response::new_err(id, ErrorCode::InvalidParams as i32, e.to_string()).into(),
-            );
+            let _ = connection
+                .sender
+                .send(Response::new_err(id, ErrorCode::InvalidParams as i32, e.to_string()).into());
             return Err(e.into());
         }
     };
@@ -211,7 +211,8 @@ impl<'c> Server<'c> {
                 .iter()
                 .map(|f| normalize(&uri_to_path(&f.uri)))
                 .collect(),
-            _ => {
+            _ =>
+            {
                 #[allow(deprecated)]
                 params
                     .root_uri
@@ -696,18 +697,24 @@ impl<'c> Server<'c> {
                 }
             }
         }
-        // Other open documents may have imported this one: they see the file on disk now.
+        // Other open documents may have imported this one, or read this manifest/interface:
+        // they see the file on disk now.
         let mut again = taken_over;
-        again.extend(
-            self.docs
-                .keys()
-                .filter(|other| {
-                    self.latest
-                        .get(*other)
-                        .is_some_and(|a| a.file_of(path).is_some())
-                })
-                .cloned(),
-        );
+        if !is_source(path) {
+            self.good.clear();
+            again.extend(self.docs.keys().filter(|p| is_source(p)).cloned());
+        } else {
+            again.extend(
+                self.docs
+                    .keys()
+                    .filter(|other| {
+                        self.latest
+                            .get(*other)
+                            .is_some_and(|a| a.file_of(path).is_some())
+                    })
+                    .cloned(),
+            );
+        }
         again.sort();
         again.dedup();
         self.analyse_now(again);
@@ -957,7 +964,10 @@ impl<'c> Server<'c> {
         Some(CompletionResponse::Array(items))
     }
 
-    fn signature_help(&self, p: lsp_types::SignatureHelpParams) -> Option<lsp_types::SignatureHelp> {
+    fn signature_help(
+        &self,
+        p: lsp_types::SignatureHelpParams,
+    ) -> Option<lsp_types::SignatureHelp> {
         let at = &p.text_document_position_params;
         let path = key(&at.text_document.uri);
         let doc = self.source_doc(&path)?;
@@ -1208,13 +1218,7 @@ impl<'c> Server<'c> {
         for a in &pkg.parts[1..] {
             let r = a.resolved();
             if let Some(o) = rename::occ_of_meaning(a, r, what) {
-                rename::plan(
-                    a,
-                    r,
-                    o,
-                    &pkg.editable,
-                    self.root_for_occ(a, r, o, &path),
-                )?;
+                rename::plan(a, r, o, &pkg.editable, self.root_for_occ(a, r, o, &path))?;
             }
         }
         let span = res.occs[at].span;
@@ -1265,13 +1269,7 @@ impl<'c> Server<'c> {
                 per_analysis.push(None);
                 continue;
             };
-            let plan = rename::plan(
-                a,
-                r,
-                o,
-                &pkg.editable,
-                self.root_for_occ(a, r, o, &path),
-            )?;
+            let plan = rename::plan(a, r, o, &pkg.editable, self.root_for_occ(a, r, o, &path))?;
             let edits = rename::edits(a, r, &plan, &p.new_name)?;
             for e in &edits {
                 let key = (rename::path_of(a, e.span.file), e.span.start, e.span.end);
@@ -1516,26 +1514,27 @@ fn collect_file_symbols(
     cap: usize,
     out: &mut Vec<SymbolInformation>,
 ) {
-    let mut push = |name: &str, kind: SymbolKind, span: colibri_syntax::Span, container: Option<String>| {
-        if out.len() >= cap || name.is_empty() {
-            return;
-        }
-        if !query.is_empty() && !name.to_lowercase().contains(query) {
-            return;
-        }
-        #[allow(deprecated)]
-        out.push(SymbolInformation {
-            name: name.to_string(),
-            kind,
-            tags: None,
-            deprecated: None,
-            location: Location::new(
-                uri.clone(),
-                index.range(span.start as usize, span.end as usize),
-            ),
-            container_name: container,
-        });
-    };
+    let mut push =
+        |name: &str, kind: SymbolKind, span: colibri_syntax::Span, container: Option<String>| {
+            if out.len() >= cap || name.is_empty() {
+                return;
+            }
+            if !query.is_empty() && !name.to_lowercase().contains(query) {
+                return;
+            }
+            #[allow(deprecated)]
+            out.push(SymbolInformation {
+                name: name.to_string(),
+                kind,
+                tags: None,
+                deprecated: None,
+                location: Location::new(
+                    uri.clone(),
+                    index.range(span.start as usize, span.end as usize),
+                ),
+                container_name: container,
+            });
+        };
 
     for top in &file.items {
         let TopLevel::Item(item) = top else { continue };
@@ -1605,7 +1604,6 @@ fn collect_file_symbols(
         }
     }
 }
-
 
 /// The edits of `by_file` (by canonical path: start, end and text) in the files of
 /// `analysis`, as edits of that reading.

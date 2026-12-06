@@ -468,7 +468,10 @@ impl Leaf {
                         && kinds.set(reg(b)?, K::Float)
                 }
                 Op::Not { d, a } => kinds.set(reg(d)?, K::Bool) && kinds.set(reg(a)?, K::Bool),
-                Op::GetField { s, .. } => kinds.set(reg(s)?, K::Struct),
+                Op::GetField { d, s, .. } => {
+                    reg(d)?;
+                    kinds.set(reg(s)?, K::Struct)
+                }
                 Op::Jmp { off } => forward(j, i64::from(off), body.len()).is_some(),
                 Op::JmpIf { r, off } | Op::JmpIfNot { r, off } => {
                     kinds.set(reg(r)?, K::Bool) && forward(j, i64::from(off), body.len()).is_some()

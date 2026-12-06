@@ -220,10 +220,16 @@ impl<'a> Parser<'a> {
     /// Whether the `[` at the cursor has a `;` at bracket depth 1 before its
     /// matching `]` (array type syntax `[T; N]`).
     pub(crate) fn bracket_has_semi(&self) -> bool {
-        if !self.at(&TokenKind::LBracket) {
+        self.bracket_has_semi_at(0)
+    }
+
+    /// Whether the `[` at `start` tokens ahead has a `;` at bracket depth 1
+    /// before its matching `]`.
+    pub(crate) fn bracket_has_semi_at(&self, start: usize) -> bool {
+        if *self.nth(start) != TokenKind::LBracket {
             return false;
         }
-        let mut i = 1;
+        let mut i = start + 1;
         let mut depth = 1usize;
         loop {
             match self.nth(i) {

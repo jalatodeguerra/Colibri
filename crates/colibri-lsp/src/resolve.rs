@@ -612,9 +612,10 @@ impl<'a> Walker<'a> {
                                     scope.types.insert(n.name.name.clone(), t);
                                 }
                                 if let ModTarget::Host(m) = &target {
-                                    scope
-                                        .externals
-                                        .insert(n.name.name.clone(), format!("{m}.{}", n.name.name));
+                                    scope.externals.insert(
+                                        n.name.name.clone(),
+                                        format!("{m}.{}", n.name.name),
+                                    );
                                 }
                             }
                         }
@@ -1302,11 +1303,7 @@ impl<'a> Walker<'a> {
                                         }
                                     }
                                     None => {
-                                        self.occ(
-                                            ty.span,
-                                            Target::External(ty.name.clone()),
-                                            false,
-                                        );
+                                        self.occ(ty.span, Target::External(ty.name.clone()), false);
                                         self.unresolved(name);
                                     }
                                 }
@@ -1374,11 +1371,7 @@ impl<'a> Walker<'a> {
                                         Some(t)
                                     }
                                     None => {
-                                        self.occ(
-                                            ty.span,
-                                            Target::External(ty.name.clone()),
-                                            false,
-                                        );
+                                        self.occ(ty.span, Target::External(ty.name.clone()), false);
                                         None
                                     }
                                 }

@@ -324,7 +324,10 @@ fn json_test_entry(
     map.insert("name".to_string(), serde_json::Value::from(name));
     map.insert("file".to_string(), serde_json::Value::from(file));
     map.insert("status".to_string(), serde_json::Value::from(status));
-    map.insert("duration_ms".to_string(), serde_json::Value::from(duration_ms));
+    map.insert(
+        "duration_ms".to_string(),
+        serde_json::Value::from(duration_ms),
+    );
     map.insert(
         "error".to_string(),
         error.map_or(serde_json::Value::Null, serde_json::Value::from),

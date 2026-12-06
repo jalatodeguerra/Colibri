@@ -121,6 +121,66 @@ impl HostType for Captures {
     }
 }
 
+fn expanded_len(cap: &regex::Captures<'_>, replacement: &str) -> usize {
+    let bytes = replacement.as_bytes();
+    let mut len = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel) = bytes[i..].iter().position(|&b| b == b'$') else {
+            len = len.saturating_add(bytes.len() - i);
+            break;
+        };
+        len = len.saturating_add(rel);
+        i += rel;
+        if bytes.get(i + 1) == Some(&b'$') {
+            len = len.saturating_add(1);
+            i += 2;
+            continue;
+        }
+        if bytes.get(i + 1) == Some(&b'{') {
+            let start = i + 2;
+            if let Some(close_rel) = bytes[start..].iter().position(|&b| b == b'}')
+                && let Ok(name) = std::str::from_utf8(&bytes[start..start + close_rel])
+            {
+                let m = match name.parse::<usize>() {
+                    Ok(idx) => cap.get(idx),
+                    Err(_) => cap.name(name),
+                };
+                if let Some(m) = m {
+                    len = len.saturating_add(m.len());
+                }
+                i = start + close_rel + 1;
+                continue;
+            }
+            len = len.saturating_add(1);
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        while bytes
+            .get(end)
+            .is_some_and(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_'))
+        {
+            end += 1;
+        }
+        if end == i + 1 {
+            len = len.saturating_add(1);
+            i += 1;
+            continue;
+        }
+        let name = std::str::from_utf8(&bytes[i + 1..end]).unwrap_or_default();
+        let m = match name.parse::<usize>() {
+            Ok(idx) => cap.get(idx),
+            Err(_) => cap.name(name),
+        };
+        if let Some(m) = m {
+            len = len.saturating_add(m.len());
+        }
+        i = end;
+    }
+    len
+}
+
 fn replace_bounded(
     cx: &mut Ctx,
     re: &regex::Regex,
@@ -169,10 +229,10 @@ fn replace_bounded(
     for (i, cap) in it {
         let m = cap.get(0).expect("capture 0 always exists");
         let gap = m.start() - last_match;
-        let est = gap.saturating_add(replacement.len());
-        if new.len().saturating_add(est) >= next_check {
-            cx.reserve_memory(new.len().saturating_add(est));
-            next_check = new.len().saturating_add(est).saturating_add(64 * 1024);
+        let needed = gap.saturating_add(expanded_len(&cap, replacement));
+        if new.len().saturating_add(needed) >= next_check {
+            cx.reserve_memory(new.len().saturating_add(needed));
+            next_check = new.len().saturating_add(needed).saturating_add(64 * 1024);
         }
         new.push_str(&s[last_match..m.start()]);
         cap.expand(replacement, &mut new);
@@ -197,20 +257,24 @@ impl HostType for Regex {
         d.method("find", ["s"], |this: &Regex, s: String| {
             this.0.find(&s).map(Match::of)
         });
-        d.method("find_all", ["s"], |cx: &mut Ctx, this: &Regex, s: String| {
-            let mut out = Vec::new();
-            for m in this.0.find_iter(&s) {
-                let item = Match::of(m);
-                if (out.len() + 1) & 1023 == 0 {
-                    cx.reserve_memory((64 * 1024usize).saturating_add(item.text.len()));
-                } else if item.text.len() > 1024 {
-                    cx.reserve_memory(item.text.len());
+        d.method(
+            "find_all",
+            ["s"],
+            |cx: &mut Ctx, this: &Regex, s: String| {
+                let mut out = Vec::new();
+                for m in this.0.find_iter(&s) {
+                    let item = Match::of(m);
+                    if (out.len() + 1) & 1023 == 0 {
+                        cx.reserve_memory((64 * 1024usize).saturating_add(item.text.len()));
+                    } else if item.text.len() > 1024 {
+                        cx.reserve_memory(item.text.len());
+                    }
+                    out.push(item);
                 }
-                out.push(item);
-            }
-            cx.reserve_memory(out.len().saturating_mul(64));
-            out
-        });
+                cx.reserve_memory(out.len().saturating_mul(64));
+                out
+            },
+        );
         d.method("captures", ["s"], |this: &Regex, s: String| {
             let caps = this.0.captures(&s)?;
             Some(Captures {

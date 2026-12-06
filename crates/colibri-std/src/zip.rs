@@ -443,10 +443,9 @@ fn safe_parts(name: &str) -> Result<Vec<String>, String> {
             ".." => return Err("the name goes up out of the folder with `..`".into()),
             _ => {}
         }
-        if let Some(c) = part
-            .chars()
-            .find(|&c| matches!(c, ':' | '\\' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control())
-        {
+        if let Some(c) = part.chars().find(|&c| {
+            matches!(c, ':' | '\\' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control()
+        }) {
             return Err(match c {
                 ':' => "a `:` could name a drive or a stream on Windows".to_string(),
                 '\\' => "a `\\` is a separator on Windows".to_string(),
@@ -571,7 +570,8 @@ fn write_extracted_file(target: &Path, body: &[u8], shown: &str) -> Result<(), T
             Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(symlink_err()),
             Err(e) => return Err(io_error("write", shown, &e)),
         };
-        file.write_all(body).map_err(|e| io_error("write", shown, &e))
+        file.write_all(body)
+            .map_err(|e| io_error("write", shown, &e))
     }
     #[cfg(not(unix))]
     {
@@ -799,7 +799,8 @@ fn add_path(
             safe_parts(&cur_name).map_err(|why| unsafe_name(&cur_name, &why))?;
         }
         let shown = cur_path.to_string_lossy().into_owned();
-        let meta = std::fs::symlink_metadata(&cur_path).map_err(|e| io_error("look at", &shown, &e))?;
+        let meta =
+            std::fs::symlink_metadata(&cur_path).map_err(|e| io_error("look at", &shown, &e))?;
         if meta.file_type().is_symlink() {
             return Err(unsupported(format!(
                 "the symbolic link `{shown}` in a folder"
@@ -818,7 +819,11 @@ fn add_path(
                 stack.push((cur_path.join(&child), entry, true));
             }
         } else if meta.is_file() {
-            reserve((meta.len() as usize).saturating_mul(2));
+            reserve(
+                usize::try_from(meta.len())
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(2),
+            );
             let data = std::fs::read(&cur_path).map_err(|e| io_error("read", &shown, &e))?;
             w.add(&cur_name, &data, false)?;
         } else {
@@ -884,8 +889,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             "read",
             ["data", "name", "max_bytes"],
             |cx: &mut Ctx, data: Bytes, name: String, max: i64| {
-                read_entry(&data, &name, limit_arg(max)?, &mut |n| cx.reserve_memory(n))
-                    .map(Bytes)
+                read_entry(&data, &name, limit_arg(max)?, &mut |n| cx.reserve_memory(n)).map(Bytes)
             },
         )?
         .default("max_bytes", DEFAULT_LIMIT as i64),

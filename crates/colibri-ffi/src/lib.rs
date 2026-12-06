@@ -264,10 +264,18 @@ fn decode(ty: &CType, bytes: &[u8]) -> Result<Val, String> {
         CType::Bool => Val::Bool(bytes[0] != 0),
         CType::I8 => Val::Int(i64::from(i8::from_ne_bytes([bytes[0]]))),
         CType::U8 => Val::Int(i64::from(bytes[0])),
-        CType::I16 => Val::Int(i64::from(i16::from_ne_bytes(bytes[..2].try_into().unwrap()))),
-        CType::U16 => Val::Int(i64::from(u16::from_ne_bytes(bytes[..2].try_into().unwrap()))),
-        CType::I32 => Val::Int(i64::from(i32::from_ne_bytes(bytes[..4].try_into().unwrap()))),
-        CType::U32 => Val::Int(i64::from(u32::from_ne_bytes(bytes[..4].try_into().unwrap()))),
+        CType::I16 => Val::Int(i64::from(i16::from_ne_bytes(
+            bytes[..2].try_into().unwrap(),
+        ))),
+        CType::U16 => Val::Int(i64::from(u16::from_ne_bytes(
+            bytes[..2].try_into().unwrap(),
+        ))),
+        CType::I32 => Val::Int(i64::from(i32::from_ne_bytes(
+            bytes[..4].try_into().unwrap(),
+        ))),
+        CType::U32 => Val::Int(i64::from(u32::from_ne_bytes(
+            bytes[..4].try_into().unwrap(),
+        ))),
         CType::I64 => Val::Int(i64::from_ne_bytes(bytes[..8].try_into().unwrap())),
         CType::U64 => Val::UInt(u64::from_ne_bytes(bytes[..8].try_into().unwrap())),
         CType::F32 => Val::F32(f32::from_ne_bytes(bytes[..4].try_into().unwrap())),
@@ -631,9 +639,7 @@ mod tests {
         }));
         unsafe {
             assert!(read_memory(&out_of_bounds, addr).is_err());
-            assert!(
-                write_memory(&out_of_bounds, &Val::Struct(vec![Val::Int(1)]), addr).is_err()
-            );
+            assert!(write_memory(&out_of_bounds, &Val::Struct(vec![Val::Int(1)]), addr).is_err());
         }
 
         let overflow = CType::Struct(Rc::new(CStruct {

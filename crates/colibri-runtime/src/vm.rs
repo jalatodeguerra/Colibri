@@ -1219,8 +1219,7 @@ impl Vm {
         if let Err(message) = self.validate_registration(user) {
             if pushed_entry {
                 self.registry.uses.pop();
-            } else if let Some((_, list)) = self.registry.uses.iter_mut().find(|(m, _)| m == user)
-            {
+            } else if let Some((_, list)) = self.registry.uses.iter_mut().find(|(m, _)| m == user) {
                 list.pop();
             }
             self.forget_module(user, added);
@@ -1323,7 +1322,7 @@ impl Vm {
             let Some(idx) = reg.decl_rust.iter().position(|r| *r == Some(vm.any)) else {
                 continue;
             };
-            let module = reg.owner_of(idx);
+            let module = vm.scope.as_deref().unwrap_or(DEFAULT_MODULE);
             let type_name = reg.decls[idx].name();
             for m in &vm.methods {
                 check(
@@ -1800,18 +1799,25 @@ impl Vm {
                 .core_mut()
                 .insert_state(colibri_core::portable::SharedHostExtractor(Box::new(
                     move |core, r| {
-                        let info = shared_classes.get(&r.ty)?;
+                        let Some(info) = shared_classes.get(&r.ty) else {
+                            return Ok(None);
+                        };
                         let guard = core
                             .host_borrow(None, r.index, r.generation, info.any, false)
-                            .ok()?;
-                        let (addr, payload) = (info.hooks.extract)(&guard)?;
-                        Some(Arc::new(SharedHostHandle {
+                            .map_err(|err| err.message())?;
+                        let Some((addr, payload)) = (info.hooks.extract)(&guard) else {
+                            return Err(format!(
+                                "`{}` could not be extracted for another thread",
+                                info.hooks.name
+                            ));
+                        };
+                        Ok(Some(Arc::new(SharedHostHandle {
                             any: info.any,
                             module: info.module.clone(),
                             addr,
                             payload,
                             hooks: info.hooks,
-                        }))
+                        })))
                     },
                 )));
         }
@@ -2207,8 +2213,8 @@ impl Vm {
         self.launch.set_program(Some(Rc::clone(&program)));
         self.install_host_classes();
         if let Err(error) = self.install_host_fns(&program) {
-            self.launch.set_image(None);
             self.launch.set_program(None);
+            self.drain_and_cancel();
             self.epoch += 1;
             self.engine.shutdown();
             self.engine.core_mut().set_owner(
@@ -2233,9 +2239,9 @@ impl Vm {
                 Ok(())
             }
             Err(info) => {
-                self.launch.set_image(None);
                 self.launch.set_program(None);
                 let error = panic_error(self.engine.core(), *info);
+                self.drain_and_cancel();
                 self.epoch += 1;
                 self.engine.shutdown();
                 self.engine.core_mut().set_owner(
@@ -2382,6 +2388,7 @@ impl Vm {
         } else {
             None
         };
+        self.drain_and_cancel();
         self.teardown();
         if let Some(r) = self.reload.as_mut() {
             r.fingerprint = None;
@@ -3040,14 +3047,7 @@ impl Vm {
         self.teardown_run();
     }
 
-    /// Tears down the current program run — cancelling coroutines, draining worker tasks, and
-    /// releasing module-level values in reverse initialisation order — while keeping the reload
-    /// watch state (`reload_changed` / `reload_changed_with`) intact so callers like watch mode
-    /// can free open resources while idling for edits and hot-reload afterward.
-    pub fn teardown_run(&mut self) {
-        if let Some(r) = self.reload.as_mut() {
-            r.fingerprint = None;
-        }
+    pub(crate) fn drain_and_cancel(&mut self) {
         self.launch.set_image(None);
         if self.track_leaks {
             // The leak detector runs in every isolate, and a worker's report comes to this `Vm`
@@ -3058,6 +3058,17 @@ impl Vm {
         } else {
             self.launch.pool().drain_and_cancel();
         }
+    }
+
+    /// Tears down the current program run — cancelling coroutines, draining worker tasks, and
+    /// releasing module-level values in reverse initialisation order — while keeping the reload
+    /// watch state (`reload_changed` / `reload_changed_with`) intact so callers like watch mode
+    /// can free open resources while idling for edits and hot-reload afterward.
+    pub fn teardown_run(&mut self) {
+        if let Some(r) = self.reload.as_mut() {
+            r.fingerprint = None;
+        }
+        self.drain_and_cancel();
         self.teardown();
     }
 
@@ -3591,17 +3602,18 @@ impl std::fmt::Debug for SharedHostHandle {
 }
 
 impl colibri_core::portable::CrossesAsIs for SharedHostHandle {
+    fn try_materialise(&self, core: &mut colibri_core::Core) -> Result<InterpValue, &'static str> {
+        let ty = core.host_class(self.any).ok_or(self.hooks.name)?;
+        let obj = (self.hooks.install)(&self.payload).ok_or(self.hooks.name)?;
+        Ok(core.host_new_object(ty, self.any, self.hooks.name, obj))
+    }
+
     fn materialise(&self, core: &mut colibri_core::Core) -> InterpValue {
-        let Some(ty) = core
-            .host_class(self.any)
-            .or_else(|| core.host_type_in(&self.module, self.hooks.name))
-        else {
-            return InterpValue::Unit;
-        };
-        let Some(obj) = (self.hooks.install)(&self.payload) else {
-            return InterpValue::Unit;
-        };
-        core.host_new_object(ty, self.any, self.hooks.name, obj)
+        self.try_materialise(core).unwrap_or_else(|name| {
+            panic!(
+                "the shared host class `{name}` is not available on this thread (register it in `worker_setup`)"
+            )
+        })
     }
 
     fn address(&self) -> usize {

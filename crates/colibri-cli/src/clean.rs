@@ -1,12 +1,10 @@
-//! `colibri clean [--dry-run] [path]`: removes the project's `.colibri` cache directory.
+//! `colibri clean [--dry-run] [path]`: removes cached runner build artifacts for a Colibri project.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const CACHE_DIR: &str = ".colibri";
-
-/// Removes `.colibri` from the project containing `path` (or the current directory).
+/// Removes cached runner build artifacts for the project containing `path` (or the current directory).
 pub fn run(path: Option<&Path>, dry_run: bool) -> ExitCode {
     let root = match project_root(path) {
         Ok(root) => root,
@@ -15,11 +13,26 @@ pub fn run(path: Option<&Path>, dry_run: bool) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let cache_dir = root.join(CACHE_DIR);
+    let cache_root = match colibri_runtime::cache_root() {
+        Ok(cache) => cache,
+        Err(message) => {
+            eprintln!("error: {message}");
+            return ExitCode::from(1);
+        }
+    };
+    let cache_dir =
+        match colibri_lang::bindings::build::project_runner_dir(&cache_root.join("runners"), &root)
+        {
+            Ok(dir) => dir,
+            Err(message) => {
+                eprintln!("error: {message}");
+                return ExitCode::from(1);
+            }
+        };
     let meta = match std::fs::symlink_metadata(&cache_dir) {
         Ok(meta) => meta,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            println!("nothing to clean in `{}`", root.display());
+            println!("nothing to clean for `{}`", root.display());
             return ExitCode::SUCCESS;
         }
         Err(e) => {
@@ -68,7 +81,7 @@ pub fn run(path: Option<&Path>, dry_run: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Finds the nearest ancestor containing `colibri.toml`, falling back to `path` (or `.`).
+/// Finds the nearest ancestor containing `colibri.toml`, or returns an error if none exists.
 fn project_root(path: Option<&Path>) -> Result<PathBuf, String> {
     let start_dir = match path {
         Some(p) => {
@@ -90,7 +103,11 @@ fn project_root(path: Option<&Path>) -> Result<PathBuf, String> {
             return Ok(dir.to_path_buf());
         }
     }
-    Ok(start_dir)
+    Err(format!(
+        "`{}` is not inside a Colibri project (no `{}` found in it or any parent folder)",
+        abs.display(),
+        colibri_runtime::MANIFEST_FILE
+    ))
 }
 
 /// Sums file sizes inside `root` iteratively without following symbolic links.
@@ -158,6 +175,18 @@ mod tests {
             project_root(Some(&file)).unwrap(),
             std::path::absolute(&base).unwrap()
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_root_errors_outside_a_project() {
+        let base =
+            std::env::temp_dir().join(format!("colibri-clean-no-manifest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join(".colibri")).unwrap();
+        let err = project_root(Some(&base)).unwrap_err();
+        assert!(err.contains("colibri.toml"), "{err}");
+        assert!(base.join(".colibri").is_dir());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

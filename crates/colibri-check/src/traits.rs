@@ -515,13 +515,10 @@ impl Env<'_> {
                     return Ok(Source::Derived);
                 }
                 visit.derive.push((iface, id, targs.clone()));
-                let result = self
-                    .field_types(id, &targs)
-                    .into_iter()
-                    .try_for_each(|f| {
-                        self.implements_in(&f, iface, &[], visit, depth + 1)
-                            .map(|_| ())
-                    });
+                let result = self.field_types(id, &targs).into_iter().try_for_each(|f| {
+                    self.implements_in(&f, iface, &[], visit, depth + 1)
+                        .map(|_| ())
+                });
                 visit.derive.pop();
                 result?;
                 return Ok(Source::Derived);

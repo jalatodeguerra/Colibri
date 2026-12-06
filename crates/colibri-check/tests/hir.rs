@@ -898,9 +898,9 @@ fn main() {
 
 #[test]
 fn import_braced_self_and_self_alias_resolve_module_and_members() {
-    use std::path::Path;
     use colibri_check::package::{Entry, MemoryFs, load};
     use colibri_syntax::SourceMap;
+    use std::path::Path;
 
     let mut fs = MemoryFs::new();
     fs.insert(
@@ -932,8 +932,13 @@ fn main() {
 ",
     );
     let mut sources = SourceMap::new();
-    let loaded = load(&fs, &mut sources, Entry::File(Path::new("app/main.colibri")), &[])
-        .expect("loads");
+    let loaded = load(
+        &fs,
+        &mut sources,
+        Entry::File(Path::new("app/main.colibri")),
+        &[],
+    )
+    .expect("loads");
     assert!(!loaded.has_errors(), "{:?}", loaded.diagnostics);
     let inputs = loaded.inputs();
     let host = colibri_check::HostEnv::new();
@@ -943,11 +948,7 @@ fn main() {
         &host,
         colibri_check::DEFAULT_STACK_BUDGET,
     );
-    assert!(
-        checked.diagnostics.is_empty(),
-        "{:?}",
-        checked.diagnostics
-    );
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
     assert!(checked.program.is_some());
 }
 
@@ -1078,7 +1079,10 @@ fn main() {
         Builtin::StrTrimStartMatches,
         Builtin::StrTrimEndMatches,
     ] {
-        assert!(calls.contains(&expected), "missing {expected:?} in {calls:?}");
+        assert!(
+            calls.contains(&expected),
+            "missing {expected:?} in {calls:?}"
+        );
     }
 }
 
@@ -1149,7 +1153,10 @@ fn main() {
         Builtin::IterFlatMap,
         Builtin::IterFlatMapList,
     ] {
-        assert!(calls.contains(&expected), "missing {expected:?} in {calls:?}");
+        assert!(
+            calls.contains(&expected),
+            "missing {expected:?} in {calls:?}"
+        );
     }
 
     // Const map cannot be mutated with update.
@@ -1164,7 +1171,11 @@ fn main() {
         "fn main() {\n    let m: Map[str, int] = {:}\n    m.update(\"a\", \"bad\", fn(n) => n)\n}\n",
     );
     assert!(p.is_none());
-    assert!(msgs.iter().any(|m| m.contains("expected `int`, found `str`")), "{msgs:?}");
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("expected `int`, found `str`")),
+        "{msgs:?}"
+    );
 
     // List[int].join and Iter[int].join still fail with the expected message.
     let (p, msgs) = check("fn main() {\n    let _ = [1, 2].join(\",\")\n}\n");
@@ -1174,18 +1185,20 @@ fn main() {
             .any(|m| m.contains("`join` needs a list of `str`, but this is a list of `{integer}`")),
         "{msgs:?}"
     );
-    let (p, msgs) = check("fn main() {\n    let xs: List[int] = [1, 2]\n    let _ = xs.iter().join(\",\")\n}\n");
+    let (p, msgs) = check(
+        "fn main() {\n    let xs: List[int] = [1, 2]\n    let _ = xs.iter().join(\",\")\n}\n",
+    );
     assert!(p.is_none());
     assert!(
         msgs.iter()
-            .any(|m| m.contains("`join` needs an iterator of `str`, but this is an iterator of `int`")),
+            .any(|m| m
+                .contains("`join` needs an iterator of `str`, but this is an iterator of `int`")),
         "{msgs:?}"
     );
 
     // Iter.flat_map rejects callbacks returning neither List[U] nor Iter[U].
-    let (p, msgs) = check(
-        "fn main() {\n    let _ = [1, 2].iter().flat_map(fn(x) => x + 1).to_list()\n}\n",
-    );
+    let (p, msgs) =
+        check("fn main() {\n    let _ = [1, 2].iter().flat_map(fn(x) => x + 1).to_list()\n}\n");
     assert!(p.is_none());
     assert!(
         msgs.iter()
@@ -1194,30 +1207,68 @@ fn main() {
     );
     let (p, msgs) = check("fn main() {\n    let _ = [1, 2].iter().flat_map(42).to_list()\n}\n");
     assert!(p.is_none());
-    assert!(msgs.iter().any(|m| m.contains("`flat_map` needs a function")), "{msgs:?}");
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("`flat_map` needs a function")),
+        "{msgs:?}"
+    );
 }
 
 #[test]
 fn flatten_and_map_extend_and_sorted_by_key_reject_invalid_types() {
     // Non-nested Result cannot call flatten.
-    let (p, msgs) = check("fn main() {\n    let r: Result[int, str] = ok(1)\n    print(r.flatten())\n}\n");
-    assert!(p.is_none());
-    assert!(msgs.iter().any(|m| m.contains("no method `flatten`")), "{msgs:?}");
+    let (ast, parse_diags) = parse_file(
+        FileId(0),
+        "fn main() {\n    let r: Result[int, str] = ok(1)\n    print(r.flatten())\n}\n",
+    );
+    assert!(parse_diags.is_empty(), "{parse_diags:?}");
+    let checked = colibri_check::check(&ast);
+    assert!(checked.program.is_none());
+    assert!(
+        checked
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("no method `flatten`")
+                && d.hint
+                    .as_deref()
+                    .is_some_and(|h| h.contains("nested results"))),
+        "{:?}",
+        checked.diagnostics
+    );
 
     // Mismatched Result error types cannot flatten.
     let (p, msgs) = check(
         "fn main() {\n    let inner: Result[int, int] = ok(1)\n    let outer: Result[Result[int, int], str] = ok(inner)\n    print(outer.flatten())\n}\n",
     );
     assert!(p.is_none());
-    assert!(msgs.iter().any(|m| m.contains("matching error types")), "{msgs:?}");
+    assert!(
+        msgs.iter().any(|m| m.contains("matching error types")),
+        "{msgs:?}"
+    );
 
     // Non-nested Option cannot call flatten.
-    let (p, msgs) = check("fn main() {\n    let o: int? = some(1)\n    print(o.flatten())\n}\n");
-    assert!(p.is_none());
-    assert!(msgs.iter().any(|m| m.contains("no method `flatten`")), "{msgs:?}");
+    let (ast, parse_diags) = parse_file(
+        FileId(0),
+        "fn main() {\n    let o: int? = some(1)\n    print(o.flatten())\n}\n",
+    );
+    assert!(parse_diags.is_empty(), "{parse_diags:?}");
+    let checked = colibri_check::check(&ast);
+    assert!(checked.program.is_none());
+    assert!(
+        checked
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("no method `flatten`")
+                && d.hint
+                    .as_deref()
+                    .is_some_and(|h| h.contains("nested optionals"))),
+        "{:?}",
+        checked.diagnostics
+    );
 
     // Const map cannot be mutated with extend.
-    let (p, msgs) = check("const M: Map[str, int] = {\"a\": 1}\nfn main() {\n    M.extend({\"b\": 2})\n}\n");
+    let (p, msgs) =
+        check("const M: Map[str, int] = {\"a\": 1}\nfn main() {\n    M.extend({\"b\": 2})\n}\n");
     assert!(p.is_none());
     assert!(msgs.iter().any(|m| m.contains("constant")), "{msgs:?}");
 
@@ -1226,7 +1277,10 @@ fn flatten_and_map_extend_and_sorted_by_key_reject_invalid_types() {
         "struct NoOrd { xs: List[int] }\nfn main() {\n    let xs = [1, 2]\n    print(xs.sorted_by_key(fn(n) => NoOrd { xs: [n] }))\n}\n",
     );
     assert!(p.is_none());
-    assert!(msgs.iter().any(|m| m.contains("ordered with `<`")), "{msgs:?}");
+    assert!(
+        msgs.iter().any(|m| m.contains("ordered with `<`")),
+        "{msgs:?}"
+    );
 }
 
 #[test]
@@ -1328,10 +1382,11 @@ fn main() {
         .iter()
         .filter_map(|st| match &st.kind {
             StmtKind::Let {
-                init: Expr {
-                    kind: ExprKind::Call(c),
-                    ..
-                },
+                init:
+                    Expr {
+                        kind: ExprKind::Call(c),
+                        ..
+                    },
                 ..
             } => Some(&c.callee),
             _ => None,
@@ -1348,9 +1403,9 @@ fn main() {
 
 #[test]
 fn direct_closure_field_calls_respect_private_field_visibility() {
-    use std::path::Path;
     use colibri_check::package::{Entry, MemoryFs, load};
     use colibri_syntax::SourceMap;
+    use std::path::Path;
 
     let mut fs = MemoryFs::new();
     fs.insert("dep/colibri.toml", "[package]\nname = \"dep\"\n");

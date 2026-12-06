@@ -864,9 +864,7 @@ impl<'a> Loader<'a> {
             // dependencies do: the text of the path is judged first, then where it really is.
             if let (Some(root), RustSource::Path { path }) = (git_root, &r.source) {
                 let crate_dir = normalize(&dir.join(path));
-                if leaves_repository(root, dir, path)
-                    || !self.fs.inside(&crate_dir, root)
-                {
+                if leaves_repository(root, dir, path) || !self.fs.inside(&crate_dir, root) {
                     self.diags.push(
                         Diagnostic::error(
                             format!(
@@ -2464,11 +2462,7 @@ mod tests {
         // Simulate the dependency having been loaded from git without root allow-ffi.
         let dep_tree = loader.trees[root_tree].deps[0].1;
         loader.trees[dep_tree].from_git = true;
-        loader.check_ffi_allowed(
-            root_tree,
-            dep_tree,
-            Span::new(FileId(0), 0, 0),
-        );
+        loader.check_ffi_allowed(root_tree, dep_tree, Span::new(FileId(0), 0, 0));
         assert!(!loader.trees[dep_tree].ffi);
         assert!(
             loader

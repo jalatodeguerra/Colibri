@@ -104,7 +104,10 @@ pub(super) fn validate_commit(commit: &str) -> Result<(), String> {
     if matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit()) {
         Ok(())
     } else {
-        Err(format!("`{}` is not a valid commit hash", commit.escape_debug()))
+        Err(format!(
+            "`{}` is not a valid commit hash",
+            commit.escape_debug()
+        ))
     }
 }
 
@@ -1201,17 +1204,13 @@ fn at_escapes_to_at(value: &str) -> String {
 }
 
 fn credential_like_as_is(value: &str, url: bool) -> bool {
+    if url || value.contains("://") {
+        return userinfo_problem(value).is_some();
+    }
     if !value.contains('@') {
         return false;
     }
-    if url {
-        return userinfo_problem(value).is_some();
-    }
-    if value.contains("://") {
-        userinfo_problem(value).is_some()
-    } else {
-        scp_credential_like(value)
-    }
+    scp_credential_like(value)
 }
 
 /// `url` as it may be shown: when it has credentials in it (or anything else wrong before the
@@ -1227,7 +1226,15 @@ pub fn redact_url(url: &str) -> String {
             let start = url[start..end].find("://").map_or(start, |i| start + i + 3);
             format!("{}***{}", &url[..start], &url[end..])
         }
-        None => redact(url),
+        None => {
+            if let Some((scheme, rest)) = url.split_once("://") {
+                let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+                if let Some(at) = rest[..auth_end].to_ascii_lowercase().rfind("%40") {
+                    return format!("{scheme}://***{}", &rest[at..]);
+                }
+            }
+            redact(url)
+        }
     }
 }
 
@@ -1309,22 +1316,34 @@ pub(super) fn userinfo_problem(url: &str) -> Option<&'static str> {
     const NO_CREDENTIALS: &str =
         "credentials and `@` are not allowed in this url; use a git credential helper";
     const ONLY_USER: &str = "only a plain user name (letters, digits, `.`, `_`, `-`) and one `@` are allowed before the host; use a git credential helper or an ssh key for anything else";
-    if !url.contains('@') {
-        return None;
-    }
     let ssh_form = |rest: &str| {
         let (user, _) = rest.split_once('@')?;
         let ok = is_plain_user(user) && rest.matches('@').count() == 1;
         (!ok).then_some(ONLY_USER)
     };
     if let Some((scheme, rest)) = url.split_once("://") {
-        return if scheme.eq_ignore_ascii_case("ssh") {
-            ssh_form(rest)
-        } else {
-            Some(NO_CREDENTIALS)
-        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let decoded_auth = super::manifest::percent_decode(authority);
+        if scheme.eq_ignore_ascii_case("ssh") {
+            if decoded_auth.contains('@') {
+                if let Some(problem) = ssh_form(&decoded_auth) {
+                    return Some(problem);
+                }
+                if let Some((_, tail)) = rest.split_once(['/', '?', '#'])
+                    && tail.contains('@')
+                {
+                    return Some(ONLY_USER);
+                }
+                return None;
+            }
+            if rest.contains('@') {
+                return ssh_form(rest);
+            }
+            return None;
+        }
+        return (rest.contains('@') || decoded_auth.contains('@')).then_some(NO_CREDENTIALS);
     }
-    if super::manifest::is_absolute_path(url) {
+    if !url.contains('@') || super::manifest::is_absolute_path(url) {
         return None;
     }
     ssh_form(url)
@@ -1646,6 +1665,8 @@ mod tests {
             "ssh://git@host/r@v1.git",
             "ssh://u:p@ss@host/r.git",
             "ssh://a/b@host/r.git",
+            "ssh://user%3apass%40host/repo",
+            "https://user%3apass%40host/repo",
             "u:s3cret@host:r.git",
             "u:p@ss@host:r.git",
             "a/b@host:r.git",

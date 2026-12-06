@@ -486,12 +486,12 @@ impl FnCtx<'_, '_> {
     pub(crate) fn finish_closures(&mut self, diags: &mut Vec<Diagnostic>, had_errors: bool) {
         for mut d in std::mem::take(&mut self.done) {
             zonk::zonk_body(
+                self.ck,
                 &mut self.infer,
                 &mut d.block,
                 &mut d.frame.locals,
                 diags,
                 had_errors,
-                self.ck.facts.as_mut(),
                 d.param_count as usize,
             );
             let ret = self.infer.finalize(&d.ret).0;

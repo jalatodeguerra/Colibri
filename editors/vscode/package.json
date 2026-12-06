@@ -114,20 +114,6 @@
                 "type": "boolean",
                 "description": "Reload the program when its source files change while its coroutines run (as `colibri run --watch` does). Breakpoints stay where they were set.",
                 "default": false
-              },
-              "runner": {
-                "type": "string",
-                "description": "Path to a project runner built for a package with Rust dependencies (resolved relative to `cwd`)."
-              },
-              "noDefaultFeatures": {
-                "type": "boolean",
-                "description": "Disable the package's default features from `colibri.toml` (`--no-default-features`).",
-                "default": false
-              },
-              "release": {
-                "type": "boolean",
-                "description": "Use release mode (`--release`).",
-                "default": false
               }
             }
           }

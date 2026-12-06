@@ -2092,8 +2092,13 @@ enum Line {
 /// refused. Only CRLF ends a line (bare LF is not accepted as a line end). A timeout is `Gone`
 /// unless `timeout_answers`, a line over the limit is 414 (431 for a field line, `field`) and a
 /// line that is not UTF-8 is 400.
-fn read_head_line(conn: net.Conn, o: Options, timeout_answers: bool, field: bool) -> Line {
-    let max = if field { o.max_header_bytes } else { o.max_request_line }
+fn read_head_line(
+    conn: net.Conn,
+    o: Options,
+    timeout_answers: bool,
+    field: bool,
+    max: int,
+) -> Line {
     let got = conn.read_until(CRLF, max) or |e| {
         if let some(ne) = e.as[net.Error]() {
             return match ne {
@@ -2814,7 +2819,13 @@ impl Server {
                 }
                 conn.set_timeout(left)
             }
-            let line = read_head_line(conn, self.options, false, false)
+            let line = read_head_line(
+                conn,
+                self.options,
+                false,
+                false,
+                self.options.max_request_line,
+            )
             match line {
                 Text(t) => {
                     if !t.is_empty() {
@@ -2840,10 +2851,6 @@ impl Server {
             state.phase = .Idle
             let wait_limit = if first { o.header_timeout } else { o.idle_timeout }
             conn.set_timeout(wait_limit)
-            // A line longer than the limit is refused (414) as soon as the bytes show it, and is
-            // not buffered further: the request line has `max_request_line`, a field line
-            // (below) has `max_header_bytes`.
-            conn.set_line_limit(o.max_request_line)
             first = false
             let parser = head_parser(self.grammar, o)
             let started = self.request_line(conn, parser, wait_limit)
@@ -2869,7 +2876,6 @@ impl Server {
             // The rest of the head has `header_timeout` altogether (0 is none): each read gets what
             // is left of it, so no sequence of lines extends the deadline.
             conn.set_timeout(o.header_timeout)
-            conn.set_line_limit(o.max_header_bytes)
             let deadline = time.now() + o.header_timeout
             let mut ended = false
             while !ended {
@@ -2885,7 +2891,8 @@ impl Server {
                     }
                     conn.set_timeout(remaining)
                 }
-                let line = read_head_line(conn, o, true, true)
+                let budget = (o.max_header_bytes - parser.field_bytes).max(0)
+                let line = read_head_line(conn, o, true, true, budget)
                 match line {
                     Text(t) => {
                         ended = parser.field_line(t) or |r| {

@@ -150,9 +150,9 @@ pub trait BytesOps: Engine {
                 match op {
                     Builtin::BytesStartsWith => Value::Bool(b.starts_with(&o)),
                     Builtin::BytesEndsWith => Value::Bool(b.ends_with(&o)),
-                    Builtin::BytesRFind => {
-                        self.core().option(rfind(b, &o).map(|i| Value::Int(i as i64)))
-                    }
+                    Builtin::BytesRFind => self
+                        .core()
+                        .option(rfind(b, &o).map(|i| Value::Int(i as i64))),
                     Builtin::BytesFindFrom => {
                         let Some(start) = int_arg(2) else {
                             return Err(self.internal(fiber, span, "ill-typed `find_from`"));

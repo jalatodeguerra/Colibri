@@ -631,7 +631,9 @@ impl<'a> Reader<'a> {
         }
         let made = if self.settings.interfaces.is_empty() {
             let (std_env, std_problems, modules) = std_host_env();
-            self.problems.borrow_mut().extend(std_problems.iter().cloned());
+            self.problems
+                .borrow_mut()
+                .extend(std_problems.iter().cloned());
             (Arc::clone(std_env), modules.clone())
         } else {
             let Hosts { env, problems } = host_env(self.settings, self.fs, package_dir);
@@ -873,10 +875,46 @@ fn source_files(fs: &dyn SourceFs, dir: &Path, walk: &mut Walk) -> Result<(), ()
     Ok(())
 }
 
+/// Whether the workspace symbol walk skips `dir` (`name`): `.git`, `target`, `node_modules`,
+/// and hidden or cache-tagged directories, while descending into nested subpackages.
+fn skipped_workspace_folder(fs: &dyn SourceFs, name: &str, path: &Path) -> bool {
+    name == "target" || name == "node_modules" || is_hidden_or_cache(fs, name, path)
+}
+
+/// Recursively collects `.colibri` files under `dir` for workspace-wide symbol search,
+/// descending into nested subpackages that contain `colibri.toml`. `Err` past `FILE_CAP`.
+fn workspace_files(fs: &dyn SourceFs, dir: &Path, walk: &mut Walk) -> Result<(), ()> {
+    if !walk.seen_dirs.insert(dir.to_path_buf()) {
+        return Ok(());
+    }
+    for name in fs.list(dir) {
+        let path = dir.join(&name);
+        if fs.is_dir(&path) {
+            if !fs.is_symlink(&path) && !skipped_workspace_folder(fs, &name, &path) {
+                workspace_files(fs, &path, walk)?;
+            }
+        } else if name.ends_with(".colibri") {
+            let c = if fs.is_symlink(&path) {
+                canon(&path)
+            } else {
+                path
+            };
+            if walk.seen_files.insert(c.clone()) {
+                walk.files.push(c);
+            }
+        }
+        if walk.files.len() > FILE_CAP {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
 /// Collects up to `FILE_CAP` `.colibri` source files under `dir` (canonical paths).
 pub fn collect_workspace_files(fs: &dyn SourceFs, dir: &Path) -> Vec<PathBuf> {
     let mut walk = Walk::default();
-    if source_files(fs, dir, &mut walk).is_err() {
+    let root = fs.canonical(dir);
+    if workspace_files(fs, &root, &mut walk).is_err() {
         walk.files.truncate(FILE_CAP);
     }
     walk.files

@@ -68,14 +68,8 @@ pub trait HostType: Sized + 'static {
 pub trait ExportTarget: Sized + 'static {
     const NAME: &'static str;
     const IS_VALUE: bool;
-    fn borrow_shared(
-        cx: &mut Ctx<'_>,
-        value: &Value,
-    ) -> Result<ExportReceiver<Self>, HostFault>;
-    fn borrow_mut(
-        cx: &mut Ctx<'_>,
-        value: &Value,
-    ) -> Result<ExportReceiver<Self>, HostFault>;
+    fn borrow_shared(cx: &mut Ctx<'_>, value: &Value) -> Result<ExportReceiver<Self>, HostFault>;
+    fn borrow_mut(cx: &mut Ctx<'_>, value: &Value) -> Result<ExportReceiver<Self>, HostFault>;
 }
 
 #[doc(hidden)]

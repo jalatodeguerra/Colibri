@@ -96,7 +96,10 @@ fn quick_fix_for(
     {
         return Some((
             format!("Prefix `{name}` with `_`"),
-            TextEdit::new(Range::new(diag_range.start, diag_range.start), "_".to_string()),
+            TextEdit::new(
+                Range::new(diag_range.start, diag_range.start),
+                "_".to_string(),
+            ),
         ));
     }
 

@@ -304,9 +304,12 @@ impl Repl {
             return Ok(Vec::new());
         }
         let built = build(&self.items, "");
-        let check = self.vm.session_check(&built.source).map_err(|e| ReplError {
-            message: self.render_error(&e, &built),
-        })?;
+        let check = self
+            .vm
+            .session_check(&built.source)
+            .map_err(|e| ReplError {
+                message: self.render_error(&e, &built),
+            })?;
         let mut vars = Vec::new();
         for name in names {
             if let Some(ty) = check.global_type(name) {

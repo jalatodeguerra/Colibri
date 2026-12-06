@@ -407,7 +407,11 @@ impl Parser {
             };
             rows.push((help_label, "Print help".to_string()));
         }
-        let opt_width = rows.iter().map(|(l, _)| l.chars().count()).max().unwrap_or(0);
+        let opt_width = rows
+            .iter()
+            .map(|(l, _)| l.chars().count())
+            .max()
+            .unwrap_or(0);
         for (label, desc) in rows {
             if desc.is_empty() {
                 let _ = write!(out, "\n  {label}");
@@ -462,9 +466,9 @@ impl Parser {
                     };
                     match &spec.kind {
                         OptionKind::Flag => {
-                            return Err(Kind::Other.error(format!(
-                                "flag `--{name}` does not take a value"
-                            )));
+                            return Err(
+                                Kind::Other.error(format!("flag `--{name}` does not take a value"))
+                            );
                         }
                         OptionKind::Str { .. } => {
                             options.insert(spec.name.clone(), val.to_string());
@@ -487,9 +491,8 @@ impl Parser {
                         }
                         OptionKind::Str { .. } | OptionKind::Int { .. } => {
                             if i >= argv.len() || argv[i] == "--" {
-                                return Err(Kind::MissingValue.error(format!(
-                                    "option `--{long}` requires a value"
-                                )));
+                                return Err(Kind::MissingValue
+                                    .error(format!("option `--{long}` requires a value")));
                             }
                             let val = &argv[i];
                             i += 1;
@@ -529,18 +532,15 @@ impl Parser {
                 };
                 match &spec.kind {
                     OptionKind::Flag => {
-                        return Err(Kind::Other.error(format!(
-                            "flag `-{s}` does not take a value"
-                        )));
+                        return Err(Kind::Other.error(format!("flag `-{s}` does not take a value")));
                     }
                     OptionKind::Str { .. } => {
                         options.insert(spec.name.clone(), val.to_string());
                     }
                     OptionKind::Int { .. } => {
                         let parsed = val.parse::<i64>().map_err(|_| {
-                            Kind::InvalidInt.error(format!(
-                                "option `-{s}` expects an integer, got `{val}`"
-                            ))
+                            Kind::InvalidInt
+                                .error(format!("option `-{s}` expects an integer, got `{val}`"))
                         })?;
                         int_options.insert(spec.name.clone(), parsed);
                     }
@@ -555,9 +555,8 @@ impl Parser {
                         }
                         OptionKind::Str { .. } | OptionKind::Int { .. } => {
                             if i >= argv.len() || argv[i] == "--" {
-                                return Err(Kind::MissingValue.error(format!(
-                                    "option `-{short}` requires a value"
-                                )));
+                                return Err(Kind::MissingValue
+                                    .error(format!("option `-{short}` requires a value")));
                             }
                             let val = &argv[i];
                             i += 1;
@@ -613,10 +612,8 @@ impl Parser {
                 if matches!(spec.kind, OptionKind::Str { required: true, .. })
                     && !options.contains_key(&spec.name)
                 {
-                    return Err(Kind::MissingRequired.error(format!(
-                        "missing required option `--{}`",
-                        spec.name
-                    )));
+                    return Err(Kind::MissingRequired
+                        .error(format!("missing required option `--{}`", spec.name)));
                 }
             }
         }
@@ -765,9 +762,11 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         },
     ))?;
     plain(
-        m.register_fn_named("parser", ["name", "about"], |name: String, about: String| {
-            Parser::new(name, about)
-        })?
+        m.register_fn_named(
+            "parser",
+            ["name", "about"],
+            |name: String, about: String| Parser::new(name, about),
+        )?
         .default("about", ""),
     )?;
     Ok(())
@@ -850,7 +849,12 @@ mod tests {
     #[test]
     fn parser_parses_flags_options_ints_positionals_and_help() {
         let mut p = Parser::new("tool".into(), "A small CLI tool".into());
-        p.add_option("verbose".into(), "v".into(), "Verbose".into(), OptionKind::Flag);
+        p.add_option(
+            "verbose".into(),
+            "v".into(),
+            "Verbose".into(),
+            OptionKind::Flag,
+        );
         p.add_option("force".into(), "f".into(), "Force".into(), OptionKind::Flag);
         p.add_option(
             "out".into(),
@@ -893,8 +897,14 @@ mod tests {
             .unwrap();
         assert!(parsed.flags["verbose"]);
         assert!(parsed.flags["force"]);
-        assert_eq!(parsed.options.get("config").map(String::as_str), Some("app.toml"));
-        assert_eq!(parsed.options.get("out").map(String::as_str), Some("res.txt"));
+        assert_eq!(
+            parsed.options.get("config").map(String::as_str),
+            Some("app.toml")
+        );
+        assert_eq!(
+            parsed.options.get("out").map(String::as_str),
+            Some("res.txt")
+        );
         assert_eq!(parsed.int_options.get("count").copied(), Some(-5));
         assert_eq!(parsed.positionals, ["main.colibri", "--raw"]);
         assert!(!parsed.help_requested);

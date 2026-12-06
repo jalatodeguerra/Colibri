@@ -271,7 +271,11 @@ fn std_receiver_type(
             if fact.span.end as usize != receiver_end {
                 return None;
             }
-            Some(fact.text.split_once(": ").map_or(fact.text.as_str(), |(_, t)| t))
+            Some(
+                fact.text
+                    .split_once(": ")
+                    .map_or(fact.text.as_str(), |(_, t)| t),
+            )
         })?;
     let base = ty.trim_end_matches('?').split('[').next().unwrap_or(ty);
     Some(base.to_string())

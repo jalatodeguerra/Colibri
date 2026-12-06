@@ -116,7 +116,10 @@ pub fn path_to_uri(path: &Path) -> Option<Uri> {
 fn uri_to_path_text(uri: &str, windows: bool) -> String {
     let (authority, rest) = match uri.strip_prefix("file://") {
         Some(after_scheme) => {
-            let without_frag_query = after_scheme.split(['?', '#']).next().unwrap_or(after_scheme);
+            let without_frag_query = after_scheme
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(after_scheme);
             match without_frag_query.find('/') {
                 Some(i) => (&without_frag_query[..i], &without_frag_query[i..]),
                 None => (without_frag_query, ""),

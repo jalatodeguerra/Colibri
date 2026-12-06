@@ -145,6 +145,7 @@ fn base_url_joining_and_get_post_request() {
     print((c.post("/echo", "hi") or panic("p1")).body)
     c.set_header("Content-Type", "application/json")
     print((c.post("/echo", "json-body") or panic("p2")).body)
+    c.remove_header("Content-Type")
     c.set_base_url("{base}/items")
     print((c.get("?page=3") or panic("g4")).body)
 "#,
@@ -337,4 +338,137 @@ fn client_and_options_need_net_capability() {
             "{err}"
         );
     }
+}
+
+#[test]
+fn loopback_blocks_unspecified_and_legacy_ipv4_literals() {
+    let base = spawn_server(|mut stream| {
+        let Some(_req) = read_request(&mut stream) else {
+            return;
+        };
+        write_response(&mut stream, "200 OK", "", "reached");
+    });
+    let port = base.rsplit(':').next().unwrap().to_string();
+    let out = run(
+        &[("port", &port)],
+        r#"
+    let c = http.client()
+    c.set_allow_loopback(false)
+    let targets = [
+        "http://0.0.0.0:{port}/",
+        "http://[::]:{port}/",
+        "http://[::ffff:0.0.0.0]:{port}/",
+        "http://[::ffff:127.0.0.1]:{port}/",
+        "http://127.1:{port}/",
+        "http://2130706433:{port}/",
+        "http://0x7f000001:{port}/",
+        "http://localhost:{port}/",
+        "http://sub.localhost:{port}/",
+    ]
+    for target in targets {
+        let e = c.get(target).err().expect("blocked {target}")
+        assert(e.message().contains("loopback") || e.message().contains("unspecified"), e.message())
+    }
+    print("all-blocked")
+"#,
+    );
+    assert_eq!(out, "all-blocked\n");
+}
+
+#[test]
+fn proxied_loopback_and_redirect_rejected() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    if let Ok(proxy_port) = std::env::var("COLIBRI_TEST_PROXY_PORT") {
+        let out = run(
+            &[("port", &proxy_port)],
+            r#"
+    let c = http.client()
+    c.set_allow_loopback(false)
+    for target in [
+        "http://127.1:{port}/",
+        "http://2130706433:{port}/",
+        "http://0x7f000001:{port}/",
+        "http://0.0.0.0:{port}/",
+        "http://[::]:{port}/",
+        "http://93.184.216.34/redir",
+    ] {
+        let e = c.get(target).err().expect("blocked {target}")
+        assert(e.message().contains("loopback") || e.message().contains("unspecified"), e.message())
+    }
+    print("proxy-blocked")
+"#,
+        );
+        assert_eq!(out, "proxy-blocked\n");
+        return;
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("binds proxy");
+    let proxy_port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    listener.set_nonblocking(true).unwrap();
+
+    let srv = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    hits_srv.fetch_add(1, Ordering::Relaxed);
+                    let read_head = |s: &mut std::net::TcpStream| -> Vec<u8> {
+                        let mut acc = Vec::new();
+                        let mut tmp = [0u8; 512];
+                        while !acc.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match s.read(&mut tmp) {
+                                Ok(0) | Err(_) => break,
+                                Ok(k) => acc.extend_from_slice(&tmp[..k]),
+                            }
+                        }
+                        acc
+                    };
+                    let head = read_head(&mut stream);
+                    if head.starts_with(b"CONNECT ") {
+                        let _ = stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+                        let _ = stream.flush();
+                        let _ = read_head(&mut stream);
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{proxy_port}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let exe = std::env::current_exe().expect("test exe");
+    let status = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "proxied_loopback_and_redirect_rejected",
+            "--nocapture",
+        ])
+        .env("HTTP_PROXY", format!("http://127.0.0.1:{proxy_port}"))
+        .env("COLIBRI_TEST_PROXY_PORT", proxy_port.to_string())
+        .status()
+        .expect("runs child");
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+    assert!(status.success(), "proxied loopback child failed: {status}");
+    // Only the initial `93.184.216.34/redir` request reaches the proxy; direct loopback
+    // literals and the 302 redirect to `127.0.0.1` are all blocked before connecting.
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
 }

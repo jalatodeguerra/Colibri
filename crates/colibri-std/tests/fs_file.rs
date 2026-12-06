@@ -1136,4 +1136,3 @@ fn main() -> Result[()] {{
          append seek_end: true\n"
     );
 }
-

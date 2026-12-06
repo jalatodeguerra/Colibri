@@ -2,7 +2,7 @@
 
 # `toml`
 
-`toml.parse` into a `json.Value`, and typed `toml.decode[T]`.
+`toml.parse` into a `json.Value`, typed `toml.decode[T]`, and `toml.encode` / `toml.pretty`.
 
 ```colibri
 import toml

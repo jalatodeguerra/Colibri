@@ -78,8 +78,11 @@ fn history_path() -> Option<std::path::PathBuf> {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
     #[cfg(not(windows))]
     let home = std::env::var_os("HOME");
-    home.filter(|v| !v.is_empty())
-        .map(|d| std::path::PathBuf::from(d).join(".colibri").join("repl_history"))
+    home.filter(|v| !v.is_empty()).map(|d| {
+        std::path::PathBuf::from(d)
+            .join(".colibri")
+            .join("repl_history")
+    })
 }
 
 fn interactive_loop(session: &mut Session) {

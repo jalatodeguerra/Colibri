@@ -172,8 +172,8 @@ pub fn read_from<R: Read + Seek>(file: &mut R) -> Result<Option<Pack>, String> {
 /// argument parsing; an ordinary `colibri` binary can open itself, finds no pack marker, and
 /// returns `Ok(None)`.
 pub fn read_own() -> Result<Option<(Pack, File)>, String> {
-    let exe =
-        std::env::current_exe().map_err(|e| format!("cannot locate the running executable: {e}"))?;
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot locate the running executable: {e}"))?;
     let mut file = File::open(&exe).map_err(|e| {
         format!(
             "cannot open the running executable `{}`: {e}",

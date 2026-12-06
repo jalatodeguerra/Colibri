@@ -29,6 +29,10 @@ An optional result, `T?`, is `none` when there is nothing to return.
 | `panic(message) -> !` | ends the program (or the test) with a message and a stack trace; a panic in a coroutine ends the program too, unless a `join_result` receives it |
 | `assert(condition)`, `assert(condition, message)` | panics when the condition is false |
 | `assert_eq(left, right)` | panics when the two are not equal, and shows both |
+| `assert_ne(left, right)`, `assert_ne(left, right, message)` | panics when the two are equal, and shows both |
+| `assert_ok(result) -> T`, `assert_ok(result, message) -> T` | returns the value of an `ok` `Result`, or panics with the error |
+| `assert_err(result) -> E`, `assert_err(result, message) -> E` | returns the error of an `err` `Result`, or panics with the value |
+| `assert_near(actual, expected)`, `assert_near(actual, expected, eps, message)` | panics when two `float` values differ by more than `eps` (default `0.000001`) or either is `NaN` |
 | `compare(a, b) -> int` | -1, 0 or 1 for two values of an ordered type (tuples work too) |
 | `error(message) -> Error` | an `Error` made from a message |
 | `some(x)`, `none`, `ok(x)`, `err(e)` | the cases of `T?` and `Result` |
@@ -41,6 +45,12 @@ An optional result, `T?`, is `none` when there is nothing to return.
 fn main() {
     assert(1 < 2)
     assert_eq(1 + 1, 2)
+    assert_ne(1, 2)
+    assert_near(0.1 + 0.2, 0.3)
+    let r_ok: Result[int, str] = ok(42)
+    let r_err: Result[int, str] = err("nope")
+    print(assert_ok(r_ok))
+    print(assert_err(r_err))
     print(compare(1, 2))
     print(compare("b", "a"))
     print(compare((1, "z"), (1, "a")))
@@ -50,6 +60,8 @@ fn main() {
 ```
 
 ```output
+42
+nope
 -1
 1
 1

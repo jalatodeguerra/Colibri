@@ -30,7 +30,9 @@ fn main() {
     let (program, errors) = check(src);
     assert!(program.is_none(), "expected error, got compiled program");
     assert!(
-        errors.iter().any(|m| m.contains("Map") && m.contains("float")),
+        errors
+            .iter()
+            .any(|m| m.contains("Map") && m.contains("float")),
         "{errors:?}"
     );
 
@@ -47,7 +49,9 @@ fn main() {
     let (program, errors) = check(src_rev);
     assert!(program.is_none(), "expected error, got compiled program");
     assert!(
-        errors.iter().any(|m| m.contains("Map") && m.contains("float")),
+        errors
+            .iter()
+            .any(|m| m.contains("Map") && m.contains("float")),
         "{errors:?}"
     );
 }
@@ -174,4 +178,113 @@ fn main() {
     let (program, errors) = check(src);
     assert!(errors.is_empty(), "{errors:?}");
     assert!(program.is_some());
+}
+
+#[test]
+fn deferred_dyn_coercion_selects_matching_operator_impl() {
+    use colibri_check::hir::{Arg, Coercion, ExprKind, StmtKind, TypeKey};
+    use colibri_check::types::{ADD, Ty};
+
+    fn find_to_dyn(expr: &colibri_check::hir::Expr) -> Vec<colibri_check::hir::Coercion> {
+        let mut out = Vec::new();
+        match &expr.kind {
+            ExprKind::Coerce(inner, c) => {
+                out.push(*c);
+                out.extend(find_to_dyn(inner));
+            }
+            ExprKind::Call(call) => {
+                for a in &call.args {
+                    if let Arg::Value(v) = a {
+                        out.extend(find_to_dyn(v));
+                    }
+                }
+            }
+            ExprKind::Block(b) => {
+                for s in &b.stmts {
+                    if let StmtKind::Let { init, .. } | StmtKind::Expr(init) = &s.kind {
+                        out.extend(find_to_dyn(init));
+                    }
+                }
+                if let Some(t) = &b.tail {
+                    out.extend(find_to_dyn(t));
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    let src = "\
+struct Box { n: int }
+impl Add[int, int] for Box {
+    fn add(self, other: int) -> int => self.n + other
+}
+impl Add[str, int] for Box {
+    fn add(self, other: str) -> int => self.n
+}
+fn call_add[R](a: Add[R, int], rhs: R) -> int => a.add(rhs)
+fn run() -> int => call_add(Box { n: 10 }, \"hello\")
+";
+    let (program, errors) = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+    let program = program.expect("program");
+    let run_fn = program.fn_by_name("run").expect("run");
+    let run_body = &program.fns[run_fn.0 as usize].body;
+    let coercions = find_to_dyn(run_body.block.tail.as_deref().expect("tail"));
+    let [Coercion::ToDyn(id)] = coercions.as_slice() else {
+        panic!("expected single ToDyn coercion, got {coercions:?}");
+    };
+    let imp = &program.impls[id.0 as usize];
+    assert_eq!(imp.iface, ADD);
+    assert_eq!(imp.rhs, Some(TypeKey::Str));
+    assert_eq!(imp.iface_args, [Ty::Str, Ty::INT]);
+    assert!(!imp.derived);
+
+    // Also test an inferred receiver coerced to an operator interface (`as Add[str, int]`):
+    // must resolve to `Coercion::ToDyn(add_str_id)` rather than leaving `ToDynBound(ADD)`.
+    let inferred_src = "\
+struct Box { n: int }
+impl Add[int, int] for Box {
+    fn add(self, other: int) -> int => self.n + other
+}
+impl Add[str, int] for Box {
+    fn add(self, other: str) -> int => self.n
+}
+fn run() -> int {
+    let mut opt = none
+    opt = some(Box { n: 10 })
+    let d = opt.expect(\"x\") as Add[str, int]
+    return d.add(\"hello\")
+}
+";
+    let (program, errors) = check(inferred_src);
+    assert!(errors.is_empty(), "{errors:?}");
+    let program = program.expect("program");
+    let run_fn = program.fn_by_name("run").expect("run");
+    let run_body = &program.fns[run_fn.0 as usize].body;
+    let mut found = Vec::new();
+    for s in &run_body.block.stmts {
+        if let StmtKind::Let { init, .. } = &s.kind {
+            found.extend(find_to_dyn(init));
+        }
+    }
+    let [Coercion::ToDyn(id)] = found.as_slice() else {
+        panic!("expected resolved ToDyn coercion, got {found:?}");
+    };
+    let imp = &program.impls[id.0 as usize];
+    assert_eq!(imp.iface, ADD);
+    assert_eq!(imp.rhs, Some(TypeKey::Str));
+    assert_eq!(imp.iface_args, [Ty::Str, Ty::INT]);
+    assert!(!imp.derived);
+
+    // Built-in primitives do not have a derived dynamic `Add` ImplDef fabricated.
+    let prim_src = "\
+fn run() -> int {
+    let d = 1 as Add[int, int]
+    return d.add(2)
+}
+";
+    let (program, errors) = check(prim_src);
+    assert!(program.is_none(), "expected error, got compiled program");
+    assert!(!errors.is_empty());
 }

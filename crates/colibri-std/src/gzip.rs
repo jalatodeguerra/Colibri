@@ -201,8 +201,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             "compress",
             ["data", "level"],
             |cx: &mut Ctx, data: Bytes, level: i64| {
-                let level =
-                    level_arg(level).unwrap_or_else(|e| cx.raise(e.message().to_string()));
+                let level = level_arg(level).unwrap_or_else(|e| cx.raise(e.message().to_string()));
                 Bytes(compress(&data, level))
             },
         )?

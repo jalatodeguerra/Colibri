@@ -1877,10 +1877,7 @@ fn main() {
 "#,
     )
     .unwrap();
-    assert_eq!(
-        out.contents(),
-        "true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n"
-    );
+    assert_eq!(out.contents(), "true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n");
 }
 
 #[test]
@@ -1994,10 +1991,7 @@ fn main() -> Result[()] {
 "#,
     )
     .unwrap_or_else(|e| panic!("{}", e.render(false)));
-    assert_eq!(
-        out.contents(),
-        "true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n"
-    );
+    assert_eq!(out.contents(), "true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n");
 }
 
 #[test]
@@ -2172,6 +2166,10 @@ fn main() -> Result[()] {
     print(u5.format()?)
     // Original value is unchanged.
     print(u.format()?)
+    let bad = url.parse("https://example.com/?a=1&bad=%FF")?
+    assert(bad.query_param("a") == some("1"))
+    assert(bad.query_param("bad") == none)
+    assert(bad.query_param("missing") == none)
     return ok(())
 }
 "#,
@@ -2204,7 +2202,8 @@ fn csv_gzip_zip_default_parameters_work_omitted_positional_and_named() {
 
     let csv_iface = vm.std_module("csv").interface_text();
     assert!(
-        csv_iface.contains("fn parse(text: str, separator: str = \",\") -> Result[List[List[str]]]"),
+        csv_iface
+            .contains("fn parse(text: str, separator: str = \",\") -> Result[List[List[str]]]"),
         "{csv_iface}"
     );
     assert!(
@@ -2220,7 +2219,8 @@ fn csv_gzip_zip_default_parameters_work_omitted_positional_and_named() {
         "{gzip_iface}"
     );
     assert!(
-        gzip_iface.contains("fn decompress(data: Bytes, max_bytes: int = 268435456) -> Result[Bytes]"),
+        gzip_iface
+            .contains("fn decompress(data: Bytes, max_bytes: int = 268435456) -> Result[Bytes]"),
         "{gzip_iface}"
     );
     assert!(
@@ -2232,7 +2232,9 @@ fn csv_gzip_zip_default_parameters_work_omitted_positional_and_named() {
 
     let zip_iface = vm.std_module("zip").interface_text();
     assert!(
-        zip_iface.contains("fn read(data: Bytes, name: str, max_bytes: int = 268435456) -> Result[Bytes]"),
+        zip_iface.contains(
+            "fn read(data: Bytes, name: str, max_bytes: int = 268435456) -> Result[Bytes]"
+        ),
         "{zip_iface}"
     );
     assert!(
@@ -2343,4 +2345,3 @@ fn main() -> Result[()] {{
          true\n"
     );
 }
-

@@ -8,7 +8,7 @@
 //! their lengths match. Hash text with `s.to_bytes()`. Nothing here can fail, so the module
 //! has no `Error`.
 
-use colibri_runtime::{Bytes, Error, Vm};
+use colibri_runtime::{Bytes, Ctx, Error, Vm};
 
 use crate::bytes::hex_lower;
 use crate::plain;
@@ -121,27 +121,42 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     let mut m = vm.std_module("hash");
-    plain(m.register_fn_named("sha256", ["data"], |data: Bytes| {
-        Bytes(sha256(&data).to_vec())
-    }))?;
-    plain(m.register_fn_named("sha256_hex", ["data"], |data: Bytes| {
-        hex_lower(&sha256(&data))
-    }))?;
+    plain(
+        m.register_fn_named("sha256", ["data"], |cx: &mut Ctx, data: Bytes| {
+            cx.reserve_memory(32);
+            Bytes(sha256(&data).to_vec())
+        }),
+    )?;
+    plain(
+        m.register_fn_named("sha256_hex", ["data"], |cx: &mut Ctx, data: Bytes| {
+            cx.reserve_memory(64);
+            hex_lower(&sha256(&data))
+        }),
+    )?;
     plain(m.register_fn_named(
         "hmac_sha256",
         ["key", "data"],
-        |key: Bytes, data: Bytes| Bytes(hmac_sha256(&key, &data).to_vec()),
+        |cx: &mut Ctx, key: Bytes, data: Bytes| {
+            // Account for inner (64 + data.len()) + outer (96) + output (32).
+            let need = data.len().saturating_add(192);
+            cx.reserve_memory(need);
+            Bytes(hmac_sha256(&key, &data).to_vec())
+        },
     ))?;
     plain(m.register_fn_named(
         "hmac_sha256_hex",
         ["key", "data"],
-        |key: Bytes, data: Bytes| hex_lower(&hmac_sha256(&key, &data)),
+        |cx: &mut Ctx, key: Bytes, data: Bytes| {
+            let need = data.len().saturating_add(256);
+            cx.reserve_memory(need);
+            hex_lower(&hmac_sha256(&key, &data))
+        },
     ))?;
-    plain(m.register_fn_named(
-        "constant_time_eq",
-        ["a", "b"],
-        |a: Bytes, b: Bytes| constant_time_eq(&a, &b),
-    ))?;
+    plain(
+        m.register_fn_named("constant_time_eq", ["a", "b"], |a: Bytes, b: Bytes| {
+            constant_time_eq(&a, &b)
+        }),
+    )?;
     Ok(())
 }
 

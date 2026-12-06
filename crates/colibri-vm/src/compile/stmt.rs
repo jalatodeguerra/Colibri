@@ -857,10 +857,7 @@ fn main() {
         assert_eq!(out.panic, None);
         assert_eq!(out.stdout, "deferred\n7\n3\n");
 
-        let boom = run_source_with(
-            &format!("{src}\n"),
-            &Options::default(),
-        );
+        let boom = run_source_with(&format!("{src}\n"), &Options::default());
         assert_eq!(boom.panic, None);
         let boom_only = run_source_with(
             "fn after_never() -> int {\n    panic(\"boom\")\n    let after = 123\n    print(after)\n    return after\n}\nfn main() { print(after_never()) }\n",
@@ -880,17 +877,14 @@ fn main() {
         struct Lines(colibri_syntax::SourceMap);
         impl Locator for Lines {
             fn line(&self, span: colibri_syntax::Span) -> Option<u32> {
-                if colibri_check::is_prelude_span(span)
-                    || span.file.0 >= self.0.next_file_id().0
-                {
+                if colibri_check::is_prelude_span(span) || span.file.0 >= self.0.next_file_id().0 {
                     None
                 } else {
                     Some(self.0.line_col(span.file, span.start).0)
                 }
             }
             fn file(&self, span: colibri_syntax::Span) -> Option<String> {
-                (span.file.0 < self.0.next_file_id().0)
-                    .then(|| self.0.name(span.file).to_string())
+                (span.file.0 < self.0.next_file_id().0).then(|| self.0.name(span.file).to_string())
             }
         }
 

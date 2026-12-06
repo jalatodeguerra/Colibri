@@ -130,6 +130,9 @@ impl Jv {
                     if x.len() != y.len() {
                         return Ok(false);
                     }
+                    if visited.saturating_add(stack.len()).saturating_add(x.len()) > MAX_NODES {
+                        return Err("json: the value has too many elements to compare".into());
+                    }
                     stack.extend(x.iter().zip(y.iter()));
                 }
                 (Jv::Map(x), Jv::Map(y)) => {
@@ -138,6 +141,9 @@ impl Jv {
                     }
                     if x.len() != y.len() {
                         return Ok(false);
+                    }
+                    if visited.saturating_add(stack.len()).saturating_add(x.len()) > MAX_NODES {
+                        return Err("json: the value has too many elements to compare".into());
                     }
                     // The keys are distinct, so equal lengths and every key of `x` found in
                     // `y` make the key sets equal.
@@ -205,12 +211,26 @@ impl Jv {
                 }),
                 Jv::Str(s) => node(path, 5, |h| s.hash(h)),
                 Jv::List(items) => {
+                    if visited
+                        .saturating_add(stack.len())
+                        .saturating_add(items.len())
+                        > MAX_NODES
+                    {
+                        return Err("json: the value has too many elements to hash".into());
+                    }
                     for (i, item) in items.iter().enumerate() {
                         stack.push((item, step(path, |h| i.hash(h))));
                     }
                     node(path, 6, |h| items.len().hash(h))
                 }
                 Jv::Map(entries) => {
+                    if visited
+                        .saturating_add(stack.len())
+                        .saturating_add(entries.len())
+                        > MAX_NODES
+                    {
+                        return Err("json: the value has too many elements to hash".into());
+                    }
                     for (key, value) in entries.iter() {
                         stack.push((value, step(path, |h| key.hash(h))));
                     }

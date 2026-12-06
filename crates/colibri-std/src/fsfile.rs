@@ -194,30 +194,6 @@ enum LineRead {
     OverBudget(usize),
 }
 
-fn can_reserve(cx: &mut Ctx, bytes: usize) -> bool {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        cx.reserve_memory(bytes);
-    }))
-    .is_ok()
-}
-
-fn reserve_headroom(cx: &mut Ctx, max_cap: usize) -> Option<usize> {
-    if can_reserve(cx, max_cap) {
-        return None;
-    }
-    let mut lo = 0usize;
-    let mut hi = max_cap;
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if can_reserve(cx, mid) {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    Some(lo)
-}
-
 impl Inner {
     fn reader(&mut self, path: &str) -> Result<&mut BufReader<std::fs::File>, TypedError> {
         match &mut self.state {
@@ -290,20 +266,24 @@ impl Inner {
         }
     }
 
-    fn read(&mut self, path: &str, n: u64) -> Result<Bytes, TypedError> {
+    fn read(&mut self, path: &str, n: u64, cap: Option<u64>) -> Result<Bytes, TypedError> {
         let r = self.reader(path)?;
         let mut out = Vec::new();
-        r.take(n)
+        let limit = cap.map_or(n, |c| n.min(c));
+        r.take(limit)
             .read_to_end(&mut out)
             .map_err(|e| fail("read", path, &e))?;
         Ok(Bytes(out))
     }
 
-    fn read_all(&mut self, path: &str) -> Result<Bytes, TypedError> {
+    fn read_all(&mut self, path: &str, cap: Option<u64>) -> Result<Bytes, TypedError> {
         let r = self.reader(path)?;
         let mut out = Vec::new();
-        r.read_to_end(&mut out)
-            .map_err(|e| fail("read", path, &e))?;
+        match cap {
+            Some(limit) => r.take(limit).read_to_end(&mut out),
+            None => r.read_to_end(&mut out),
+        }
+        .map_err(|e| fail("read", path, &e))?;
         Ok(Bytes(out))
     }
 
@@ -460,7 +440,7 @@ impl HostType for File {
                 }
                 return done;
             }
-            let max_bytes = reserve_headroom(cx, usize::MAX / 2).map(|h| (h / 2).saturating_add(1));
+            let max_bytes = cx.memory_headroom().map(|h| (h / 2).saturating_add(1));
             match on_handle(cx, this, move |g, path| g.read_line(path, max_bytes))? {
                 LineRead::Eof => Ok(None),
                 LineRead::Line(line) => {
@@ -483,13 +463,23 @@ impl HostType for File {
             };
             // At most the file: a whole-file read is what it can come to.
             crate::fs::reserve_file_up_to(cx, &this.path, n);
-            on_handle(cx, this, move |g, path| g.read(path, n))
+            let mem_cap = cx.memory_headroom().map(|h| (h as u64).saturating_add(1));
+            let bytes = on_handle(cx, this, move |g, path| g.read(path, n, mem_cap))?;
+            cx.reserve_memory(bytes.len());
+            Ok(bytes)
         });
         // Everything from the current position to the end of the file.
-        d.method("read_all", [], |cx: &mut Ctx, this: &File| {
-            crate::fs::reserve_file(cx, &this.path);
-            on_handle(cx, this, |g, path| g.read_all(path))
-        });
+        d.method(
+            "read_all",
+            [],
+            |cx: &mut Ctx, this: &File| -> std::result::Result<colibri_runtime::Bytes, colibri_runtime::TypedError> {
+                crate::fs::reserve_file(cx, &this.path);
+                let mem_cap = cx.memory_headroom().map(|h| (h as u64).saturating_add(1));
+                let bytes = on_handle(cx, this, move |g, path| g.read_all(path, mem_cap))?;
+                cx.reserve_memory(bytes.len());
+                Ok(bytes)
+            },
+        );
         d.method(
             "write",
             ["text"],
@@ -525,10 +515,14 @@ impl HostType for File {
             on_handle(cx, this, move |g, path| g.seek(path, pos))
         });
         // Moves to `offset` bytes from the end of the file and returns the new position.
-        d.method("seek_end", ["offset"], |cx: &mut Ctx, this: &File, offset: i64| {
-            let at = on_handle(cx, this, move |g, path| g.seek_end(path, offset))?;
-            i64::try_from(at).map_err(|_| Kind::Other.error("the position is too big"))
-        });
+        d.method(
+            "seek_end",
+            ["offset"],
+            |cx: &mut Ctx, this: &File, offset: i64| {
+                let at = on_handle(cx, this, move |g, path| g.seek_end(path, offset))?;
+                i64::try_from(at).map_err(|_| Kind::Other.error("the position is too big"))
+            },
+        );
         // The size of the open file in bytes.
         d.method("len", [], |cx: &mut Ctx, this: &File| {
             let len = on_handle(cx, this, |g, path| g.len(path))?;

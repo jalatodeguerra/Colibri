@@ -1040,7 +1040,7 @@ impl Machine {
                         Self::put_reg(fiber, base + usize::from(d), v);
                     } else {
                         sync!();
-                        tri!(self.op_map_at(fiber, &chunk, base, pc, op));
+                        tri!(self.op_elem(fiber, &chunk, base, pc, op));
                     }
                 }
                 Op::MapSetAt { m, k, v } => {
@@ -2212,10 +2212,7 @@ fn main() {
 ";
         let out = run_source_with(ok_src, &Options::default());
         assert_eq!(out.panic, None);
-        assert_eq!(
-            out.stdout,
-            "10 200 300\ny z\ndrop 1\nafter\n8 9\ndrop 2\n"
-        );
+        assert_eq!(out.stdout, "10 200 300\ny z\ndrop 1\nafter\n8 9\ndrop 2\n");
 
         let hook_panic_src = "class Bomb {
     id: int

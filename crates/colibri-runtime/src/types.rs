@@ -274,7 +274,10 @@ impl EnumVariantDesc {
         EnumVariantDesc {
             name: name.into(),
             payload: VariantPayloadDesc::Named(
-                fields.into_iter().map(|(n, t)| (n.to_string(), t)).collect(),
+                fields
+                    .into_iter()
+                    .map(|(n, t)| (n.to_string(), t))
+                    .collect(),
             ),
         }
     }
@@ -874,10 +877,7 @@ impl TypeRegistry {
                                 VariantPayloadDesc::Positional(tys.iter().map(map_ty).collect())
                             }
                             VariantPayloadDesc::Named(fields) => VariantPayloadDesc::Named(
-                                fields
-                                    .iter()
-                                    .map(|(n, t)| (n.clone(), map_ty(t)))
-                                    .collect(),
+                                fields.iter().map(|(n, t)| (n.clone(), map_ty(t))).collect(),
                             ),
                         },
                     })
@@ -983,10 +983,7 @@ impl TypeRegistry {
                                             self.qualify(t1, a_module) == self.qualify(t2, b_module)
                                         })
                                 }
-                                (
-                                    VariantPayloadDesc::Named(na),
-                                    VariantPayloadDesc::Named(nb),
-                                ) => {
+                                (VariantPayloadDesc::Named(na), VariantPayloadDesc::Named(nb)) => {
                                     na.len() == nb.len()
                                         && na.iter().zip(nb).all(|((n1, t1), (n2, t2))| {
                                             n1 == n2
@@ -1164,10 +1161,7 @@ impl TypeRegistry {
         name: &str,
         variants: &[&str],
     ) -> TypeDesc {
-        let variants = variants
-            .iter()
-            .map(|v| EnumVariantDesc::unit(*v))
-            .collect();
+        let variants = variants.iter().map(|v| EnumVariantDesc::unit(*v)).collect();
         self.define_data_enum_for(rust, name, variants)
     }
 
@@ -1196,10 +1190,7 @@ impl TypeRegistry {
         let home = self.define(
             TypeDecl::Enum {
                 name: name.to_string(),
-                variants: variants
-                    .iter()
-                    .map(|v| EnumVariantDesc::unit(*v))
-                    .collect(),
+                variants: variants.iter().map(|v| EnumVariantDesc::unit(*v)).collect(),
                 local: true,
             },
             None,
@@ -1311,13 +1302,15 @@ impl TypeRegistry {
         }
     }
 
-    pub(crate) fn value_methods_of(&self, decl_index: usize) -> &[MethodEntry] {
+    pub(crate) fn value_methods_entry_of(&self, decl_index: usize) -> Option<&ValueMethodsEntry> {
         let Some(Some(any)) = self.decl_rust.get(decl_index) else {
-            return &[];
+            return None;
         };
-        self.value_methods
-            .iter()
-            .find(|v| v.any == *any)
+        self.value_methods.iter().find(|v| v.any == *any)
+    }
+
+    pub(crate) fn value_methods_of(&self, decl_index: usize) -> &[MethodEntry] {
+        self.value_methods_entry_of(decl_index)
             .map(|v| v.methods.as_slice())
             .unwrap_or_default()
     }
@@ -1331,9 +1324,7 @@ impl TypeRegistry {
         let idx = self.decls.iter().enumerate().position(|(i, d)| {
             d.name() == type_name && self.owner_of(i) == module && self.decl_rust[i].is_some()
         })?;
-        self.value_methods_of(idx)
-            .iter()
-            .find(|m| m.name == method)
+        self.value_methods_of(idx).iter().find(|m| m.name == method)
     }
 
     fn prepare_value_methods(
@@ -1350,7 +1341,15 @@ impl TypeRegistry {
                         "the value type `{}` belongs to `{owner}`, which owns it: register its methods in `{owner}`",
                         self.decls[j].name()
                     ));
+                } else {
+                    self.conflicts.push(format!(
+                        "methods for the value type `{}` have already been registered in `{current}`",
+                        self.decls[j].name()
+                    ));
                 }
+            } else {
+                self.conflicts
+                    .push("methods for this value type have already been registered".to_string());
             }
             return None;
         }
@@ -1377,6 +1376,7 @@ impl TypeRegistry {
         let index = self.value_methods.len();
         self.value_methods.push(ValueMethodsEntry {
             any,
+            scope: self.current_module.clone(),
             methods: Vec::new(),
         });
         Some((index, type_name))
@@ -1388,7 +1388,8 @@ impl TypeRegistry {
         &mut self,
     ) {
         let any = AnyTypeId::of::<T>();
-        let Some((index, _)) = self.prepare_value_methods(any, <T as crate::IntoColibri>::ty) else {
+        let Some((index, _)) = self.prepare_value_methods(any, <T as crate::IntoColibri>::ty)
+        else {
             return;
         };
         let mut builder = crate::class::ExportBuilder::<T>::new(self);
@@ -1396,12 +1397,15 @@ impl TypeRegistry {
         self.value_methods[index].methods = builder.finish();
     }
 
-    pub(crate) fn define_value_methods_with<T: crate::FromColibri + crate::IntoColibri + 'static>(
+    pub(crate) fn define_value_methods_with<
+        T: crate::FromColibri + crate::IntoColibri + 'static,
+    >(
         &mut self,
         describe: impl FnOnce(&mut crate::class::ValueBuilder<'_, T>),
     ) {
         let any = AnyTypeId::of::<T>();
-        let Some((index, type_name)) = self.prepare_value_methods(any, <T as crate::IntoColibri>::ty)
+        let Some((index, type_name)) =
+            self.prepare_value_methods(any, <T as crate::IntoColibri>::ty)
         else {
             return;
         };
@@ -1429,6 +1433,8 @@ pub(crate) struct ClassEntry {
 #[derive(Clone, Debug)]
 pub(crate) struct ValueMethodsEntry {
     pub any: AnyTypeId,
+    /// The module whose scope the method signatures were written from (`None` is `host`).
+    pub scope: Option<String>,
     pub methods: Vec<MethodEntry>,
 }
 

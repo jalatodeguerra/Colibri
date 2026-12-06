@@ -306,7 +306,10 @@ impl Sync<'_> {
         for r in &manifest.rust_dependencies {
             if let RustSource::Git { url, .. } = &r.source {
                 let kind = classify_url(url).map_err(|e| {
-                    format!("the Rust dependency `{}` of `{}`: {e}", r.name, manifest.name)
+                    format!(
+                        "the Rust dependency `{}` of `{}`: {e}",
+                        r.name, manifest.name
+                    )
                 })?;
                 if let Some(from) = origin
                     && from.kind == UrlKind::Remote

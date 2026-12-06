@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use colibri_lang::cliargs::{BuildFlags, FmtArgs, NewArgs, ReplArgs, RunArgs, TestArgs, TestExtraArgs};
+use colibri_lang::cliargs::{
+    BuildFlags, FmtArgs, NewArgs, ReplArgs, RunArgs, TestArgs, TestExtraArgs,
+};
 use colibri_lang::depscmd::{self, DepFlags};
 use colibri_lang::on_big_stack;
 
@@ -154,7 +156,7 @@ enum Command {
         #[command(flatten)]
         deps: DepFlags,
     },
-    /// Remove cached Colibri build artifacts (`.colibri`) from a project
+    /// Remove cached Colibri runner build artifacts for a project
     Clean {
         /// A package folder or file inside one (the current folder by default)
         path: Option<PathBuf>,

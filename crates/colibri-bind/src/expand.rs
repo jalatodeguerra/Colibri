@@ -255,10 +255,9 @@ fn parse_default_expr(expr: &syn::Expr) -> Result<FieldDefault> {
                 ..
             }) => {
                 check_int_suffix(i)?;
-                let n: u64 = i
-                    .base10_digits()
-                    .parse()
-                    .map_err(|_| Error::new_spanned(expr, "integer default does not fit in `i64`"))?;
+                let n: u64 = i.base10_digits().parse().map_err(|_| {
+                    Error::new_spanned(expr, "integer default does not fit in `i64`")
+                })?;
                 let v = i64::try_from(-(n as i128)).map_err(|_| {
                     Error::new_spanned(expr, "integer default does not fit in `i64`")
                 })?;
@@ -287,12 +286,12 @@ fn parse_default_expr(expr: &syn::Expr) -> Result<FieldDefault> {
         syn::Expr::Path(p) if p.qself.is_none() && p.path.is_ident("none") => {
             Ok(FieldDefault::None)
         }
-        syn::Expr::Path(p) if p.qself.is_none() && p.path.is_ident("None") => Err(
-            Error::new_spanned(
+        syn::Expr::Path(p) if p.qself.is_none() && p.path.is_ident("None") => {
+            Err(Error::new_spanned(
                 expr,
                 "write `none` (lowercase) for an optional field default in `#[colibri(default = none)]`",
-            ),
-        ),
+            ))
+        }
         _ => Err(Error::new_spanned(
             expr,
             "a field default must be a literal (`int`, `float`, `bool`, `str`, or `none`)",
@@ -423,7 +422,7 @@ fn export_struct(options: &Options, paths: &Paths, mut item: ItemStruct) -> Resu
     if let Some(span) = options.no_methods {
         return Err(Error::new(
             span,
-            "`no_methods` is for a host class, and a `value` struct has no methods",
+            "`no_methods` is for a host class, not a `value` struct",
         ));
     }
     let Fields::Named(fields) = &mut item.fields else {
@@ -517,6 +516,7 @@ fn export_struct(options: &Options, paths: &Paths, mut item: ItemStruct) -> Resu
                 value: &#private::Value,
                 cx: &mut #private::Cx<'_>,
             ) -> ::core::result::Result<Self, #private::Error> {
+                let _depth = #private::Value::enter_convert_depth()?;
                 ::core::result::Result::Ok(#name {
                     #(#names: <#types as #private::FromColibri>::from_colibri(
                         &#private::field(value, #indices, #text)?,
@@ -571,7 +571,7 @@ fn export_enum(options: &Options, paths: &Paths, item: ItemEnum) -> Result<Token
     if let Some(span) = options.no_methods {
         return Err(Error::new(
             span,
-            "`no_methods` is for a host class, and a `value` enum has no methods",
+            "`no_methods` is for a host class, not a `value` enum",
         ));
     }
     no_generics(&item.generics, "an exported enum")?;
@@ -611,8 +611,10 @@ fn export_enum(options: &Options, paths: &Paths, item: ItemEnum) -> Result<Token
     let all_unit = variants.iter().all(|(_, shape)| shape.is_unit_like());
 
     let (ty_body, into_body, from_arms) = if all_unit {
-        let variant_texts: Vec<String> =
-            variants.iter().map(|(v, _)| v.unraw().to_string()).collect();
+        let variant_texts: Vec<String> = variants
+            .iter()
+            .map(|(v, _)| v.unraw().to_string())
+            .collect();
         let mut into_arms = Vec::new();
         let mut from_arms = Vec::new();
         for (idx, (v_ident, shape)) in variants.iter().enumerate() {
@@ -621,7 +623,9 @@ fn export_enum(options: &Options, paths: &Paths, item: ItemEnum) -> Result<Token
             let (pat, ctor) = match shape {
                 VariantShape::Unit => (quote!(#name::#v_ident), quote!(#name::#v_ident)),
                 VariantShape::EmptyTuple => (quote!(#name::#v_ident()), quote!(#name::#v_ident())),
-                VariantShape::EmptyNamed => (quote!(#name::#v_ident {}), quote!(#name::#v_ident {})),
+                VariantShape::EmptyNamed => {
+                    (quote!(#name::#v_ident {}), quote!(#name::#v_ident {}))
+                }
                 VariantShape::Tuple(_) | VariantShape::Named(_) => unreachable!(),
             };
             into_arms.push(quote! { #pat => #index, });
@@ -688,8 +692,9 @@ fn export_enum(options: &Options, paths: &Paths, item: ItemEnum) -> Result<Token
                 }
                 VariantShape::Tuple(tys) => {
                     let arity = tys.len();
-                    let bindings: Vec<Ident> =
-                        (0..arity).map(|i| format_ident!("__colibri_f{i}")).collect();
+                    let bindings: Vec<Ident> = (0..arity)
+                        .map(|i| format_ident!("__colibri_f{i}"))
+                        .collect();
                     let field_indices: Vec<usize> = (0..arity).collect();
                     variant_descs.push(quote! {
                         #private::EnumVariantDesc::positional(
@@ -723,8 +728,9 @@ fn export_enum(options: &Options, paths: &Paths, item: ItemEnum) -> Result<Token
                     let f_texts: Vec<String> =
                         f_idents.iter().map(|id| id.unraw().to_string()).collect();
                     let f_tys: Vec<&Type> = fields.iter().map(|(_, ty)| *ty).collect();
-                    let bindings: Vec<Ident> =
-                        (0..arity).map(|i| format_ident!("__colibri_f{i}")).collect();
+                    let bindings: Vec<Ident> = (0..arity)
+                        .map(|i| format_ident!("__colibri_f{i}"))
+                        .collect();
                     let field_indices: Vec<usize> = (0..arity).collect();
                     variant_descs.push(quote! {
                         #private::EnumVariantDesc::named(
@@ -800,6 +806,7 @@ fn export_enum(options: &Options, paths: &Paths, item: ItemEnum) -> Result<Token
                 value: &#private::Value,
                 cx: &mut #private::Cx<'_>,
             ) -> ::core::result::Result<Self, #private::Error> {
+                let _depth = #private::Value::enter_convert_depth()?;
                 match value.variant_index() {
                     #(#from_arms)*
                     other => ::core::result::Result::Err(#private::Error::Convert(
@@ -1054,10 +1061,7 @@ fn analyse(sig: &Signature, allow_receiver: bool, runtime: Option<&syn::Path>) -
                     ));
                 }
                 let first_after_receiver = i == usize::from(receiver.is_some());
-                if first_after_receiver
-                    && is_ctx(&typed.ty, runtime)
-                    && ctx.is_none()
-                {
+                if first_after_receiver && is_ctx(&typed.ty, runtime) && ctx.is_none() {
                     ctx = Some((pat.ident.clone(), (*typed.ty).clone()));
                 } else {
                     params.push((pat.ident.clone(), (*typed.ty).clone()));
@@ -1175,19 +1179,10 @@ fn submodule_runtime(runtime: Option<&syn::Path>) -> (TokenStream, bool) {
     let Some(path) = runtime else {
         return (quote!(::colibri_runtime), false);
     };
-    if path.leading_colon.is_some()
-        || path
-            .segments
-            .first()
-            .is_some_and(|s| s.ident == "crate")
-    {
+    if path.leading_colon.is_some() || path.segments.first().is_some_and(|s| s.ident == "crate") {
         return (quote!(#path), false);
     }
-    if path
-        .segments
-        .first()
-        .is_some_and(|s| s.ident == "super")
-    {
+    if path.segments.first().is_some_and(|s| s.ident == "super") {
         return (quote!(super::#path), false);
     }
     if path.segments.first().is_some_and(|s| s.ident == "self") {
@@ -1537,8 +1532,14 @@ mod tests {
 
         assert!(error_of("value", "enum E { A = 3 }").contains("cannot give its variants numbers"));
         assert!(error_of("", "enum E { A }").contains("exported by value"));
-        assert!(error_of("value", "enum E { #[colibri(default = 1)] A(i64) }").contains("not supported on enum variants"));
-        assert!(error_of("value", "enum E { A(#[colibri(default = 1)] i64) }").contains("not supported on enum variant fields"));
+        assert!(
+            error_of("value", "enum E { #[colibri(default = 1)] A(i64) }")
+                .contains("not supported on enum variants")
+        );
+        assert!(
+            error_of("value", "enum E { A(#[colibri(default = 1)] i64) }")
+                .contains("not supported on enum variant fields")
+        );
     }
 
     #[test]
@@ -1571,7 +1572,10 @@ mod tests {
         );
         assert!(out.contains("[\"n\"]"), "{out}");
         assert!(out.contains("cx : & mut colibri :: Ctx"), "{out}");
-        assert!(out.contains("Self :: spawn (__colibri_this , cx , n)"), "{out}");
+        assert!(
+            out.contains("Self :: spawn (__colibri_this , cx , n)"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -1756,7 +1760,10 @@ mod tests {
             out.contains("text : < str as :: colibri_runtime :: __private :: RefParam > :: Owned"),
             "{out}"
         );
-        assert!(out.contains("Self :: say (__colibri_this , & text)"), "{out}");
+        assert!(
+            out.contains("Self :: say (__colibri_this , & text)"),
+            "{out}"
+        );
         assert!(out.contains("[\"text\"]"), "{out}");
         assert!(!out.contains("compile_error"), "{out}");
     }
@@ -1784,7 +1791,10 @@ mod tests {
             out.contains("body : < Body as :: colibri_runtime :: __private :: RefParam > :: Owned"),
             "{out}"
         );
-        assert!(out.contains("Self :: pos (__colibri_this , & body)"), "{out}");
+        assert!(
+            out.contains("Self :: pos (__colibri_this , & body)"),
+            "{out}"
+        );
         assert!(out.contains("mut body : < Body as :: colibri_runtime :: __private :: MutParam > :: Owned , by : f32"), "{out}");
         assert!(
             out.contains("Self :: push (__colibri_this , & mut body , by)"),
@@ -1826,7 +1836,10 @@ mod tests {
     fn a_context_is_still_not_a_parameter() {
         let out = run("", "impl W { pub fn f(&self, cx: &mut Ctx, s: &str) {} }");
         assert!(out.contains("[\"s\"]"), "{out}");
-        assert!(out.contains("Self :: f (__colibri_this , cx , & s)"), "{out}");
+        assert!(
+            out.contains("Self :: f (__colibri_this , cx , & s)"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -1873,9 +1886,7 @@ mod tests {
             error_of("", "impl W { pub fn f(&self, s: &mut (str)) {} }")
                 .contains("`&mut str` or `&mut [T]`")
         );
-        assert!(
-            error_of("", "fn f(s: &mut ([i64])) {}").contains("`&mut str` or `&mut [T]`")
-        );
+        assert!(error_of("", "fn f(s: &mut ([i64])) {}").contains("`&mut str` or `&mut [T]`"));
     }
 
     #[test]
@@ -1967,10 +1978,7 @@ mod tests {
         // Unrelated multi-segment path is kept as a regular parameter, not treated as Ctx.
         let unrelated = run("", "impl W { pub fn f(&self, cx: &mut my_app::Ctx) {} }");
         assert!(unrelated.contains("[\"cx\"]"), "{unrelated}");
-        assert!(
-            unrelated.contains("MutParam > :: Owned"),
-            "{unrelated}"
-        );
+        assert!(unrelated.contains("MutParam > :: Owned"), "{unrelated}");
         let unrelated_paren = run("", "fn f(cx: &mut (my_app::Ctx)) {}");
         assert!(unrelated_paren.contains("[\"cx\"]"), "{unrelated_paren}");
 
@@ -1997,9 +2005,7 @@ mod tests {
     fn duplicate_macro_options_return_an_error() {
         assert!(error_of("value, value", "struct S { pub x: i64 }").contains("duplicate `value`"));
         assert!(error_of("no_methods, no_methods", "struct S;").contains("duplicate `no_methods`"));
-        assert!(
-            error_of("crate = a, crate = b", "struct S;").contains("duplicate `crate`")
-        );
+        assert!(error_of("crate = a, crate = b", "struct S;").contains("duplicate `crate`"));
         assert!(
             error_of("value, crate = a, value", "struct S { pub x: i64 }")
                 .contains("duplicate `value`")
@@ -2010,7 +2016,10 @@ mod tests {
             "fn p(m: &mut Module<'_>) -> Result<(), Error> { Ok(()) }",
         );
         assert!(mod_dup_crate.contains("compile_error"), "{mod_dup_crate}");
-        assert!(mod_dup_crate.contains("duplicate `crate`"), "{mod_dup_crate}");
+        assert!(
+            mod_dup_crate.contains("duplicate `crate`"),
+            "{mod_dup_crate}"
+        );
 
         let mod_dup_nested = module_run(
             "nested, nested",
@@ -2104,27 +2113,18 @@ mod tests {
             fn_out.contains(". doc (\"Adds two numbers.\\n\\nReturns their sum.\")"),
             "{fn_out}"
         );
-        assert!(
-            fn_out.contains("register_exported_in_doc"),
-            "{fn_out}"
-        );
+        assert!(fn_out.contains("register_exported_in_doc"), "{fn_out}");
 
         let impl_out = run(
             "",
             "impl Pt {\n/// Builds a point.\npub fn origin() -> Pt { Pt { x: 0.0, y: 0.0 } }\n/// Length.\npub fn len(&self) -> f32 { 0.0 }\n}",
         );
-        assert!(
-            impl_out.contains("ExportBuilder"),
-            "{impl_out}"
-        );
+        assert!(impl_out.contains("ExportBuilder"), "{impl_out}");
         assert!(
             impl_out.contains(". doc (\"Builds a point.\")"),
             "{impl_out}"
         );
-        assert!(
-            impl_out.contains(". doc (\"Length.\")"),
-            "{impl_out}"
-        );
+        assert!(impl_out.contains(". doc (\"Length.\")"), "{impl_out}");
 
         let class_out = run("", "/// World state.\npub struct World;");
         assert!(
@@ -2136,11 +2136,11 @@ mod tests {
             "{class_out}"
         );
 
-        let val_out = run("value", "/// A 2D vector.\npub struct Vec2 { pub x: f32, pub y: f32 }");
-        assert!(
-            val_out.contains("set_doc_of"),
-            "{val_out}"
+        let val_out = run(
+            "value",
+            "/// A 2D vector.\npub struct Vec2 { pub x: f32, pub y: f32 }",
         );
+        assert!(val_out.contains("set_doc_of"), "{val_out}");
         assert!(
             val_out.contains("impl :: colibri_runtime :: __private :: ExportTarget for Vec2"),
             "{val_out}"
@@ -2204,12 +2204,18 @@ mod tests {
 
         // Invalid `#[colibri(...)]` usages produce clear compile errors.
         assert!(
-            error_of("value", "pub struct S { #[colibri(default = 1 + 2)] pub x: i64 }")
-                .contains("must be a literal")
+            error_of(
+                "value",
+                "pub struct S { #[colibri(default = 1 + 2)] pub x: i64 }"
+            )
+            .contains("must be a literal")
         );
         assert!(
-            error_of("value", "pub struct S { #[colibri(default = None)] pub x: Option<i64> }")
-                .contains("lowercase")
+            error_of(
+                "value",
+                "pub struct S { #[colibri(default = None)] pub x: Option<i64> }"
+            )
+            .contains("lowercase")
         );
         assert!(
             error_of("value", "pub struct S { #[colibri(foo = 1)] pub x: i64 }")
@@ -2228,5 +2234,3 @@ mod tests {
         );
     }
 }
-
-

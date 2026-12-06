@@ -66,10 +66,7 @@ fn diff_ops<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<DiffOp> {
         prefix += 1;
     }
     let mut suffix = 0usize;
-    while suffix + prefix < m
-        && suffix + prefix < n
-        && a[m - 1 - suffix] == b[n - 1 - suffix]
-    {
+    while suffix + prefix < m && suffix + prefix < n && a[m - 1 - suffix] == b[n - 1 - suffix] {
         suffix += 1;
     }
 
@@ -351,7 +348,10 @@ mod tests {
 
     #[test]
     fn unified_diff_is_empty_for_identical_text() {
-        assert_eq!(unified_diff("a.colibri", "fn main() {}\n", "fn main() {}\n"), "");
+        assert_eq!(
+            unified_diff("a.colibri", "fn main() {}\n", "fn main() {}\n"),
+            ""
+        );
     }
 
     #[test]

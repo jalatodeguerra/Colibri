@@ -193,7 +193,11 @@ mod tests {
         assert_eq!(gunzip(&with_fhcrc).unwrap(), b"abcde");
 
         with_fhcrc[10] ^= 1;
-        assert!(gunzip(&with_fhcrc).unwrap_err().contains("header check sum"));
+        assert!(
+            gunzip(&with_fhcrc)
+                .unwrap_err()
+                .contains("header check sum")
+        );
     }
 
     #[test]

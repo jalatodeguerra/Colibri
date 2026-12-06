@@ -1759,9 +1759,13 @@ impl<'a> Checker<'a> {
             keys.push(DeprKey::Type(*t));
         }
         let (body, deps) = self.with_depr_ctx(&keys, |ck| {
-            FnCtx::new(ck, info.name.clone(), Some((info.ret.clone(), info.ret_span)))
-                .mutating_self(mutates_self)
-                .check_fn_body(decl, &info.params, &info.ret, info.ret_span, info.span)
+            FnCtx::new(
+                ck,
+                info.name.clone(),
+                Some((info.ret.clone(), info.ret_span)),
+            )
+            .mutating_self(mutates_self)
+            .check_fn_body(decl, &info.params, &info.ret, info.ret_span, info.span)
         });
         self.self_ty = saved;
         self.leave_generics(mark);
@@ -2188,11 +2192,7 @@ impl<'a> Checker<'a> {
         FnReach { queue, hits }
     }
 
-    fn reconstruct_reach_path(
-        reach: &FnReach,
-        idx: usize,
-        root_span: Span,
-    ) -> Vec<(Dep, Span)> {
+    fn reconstruct_reach_path(reach: &FnReach, idx: usize, root_span: Span) -> Vec<(Dep, Span)> {
         let mut path = Vec::new();
         let mut at = Some(idx);
         while let Some(k) = at {

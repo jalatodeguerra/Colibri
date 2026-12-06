@@ -586,13 +586,18 @@ fn main() {
         &env,
     );
     assert!(
-        errors.iter().any(|e| e.contains("Move") || e.contains("Resize")),
+        errors
+            .iter()
+            .any(|e| e.contains("Move") || e.contains("Resize")),
         "{errors:?}"
     );
 
     // `@module` enums cannot carry payloads, and empty `()` payloads are rejected.
     let mod_err = HostEnv::from_text(&interface("@module enum Error { Bad(int) }\n")).unwrap_err();
-    assert!(mod_err.contains("cannot carry variant payloads"), "{mod_err}");
+    assert!(
+        mod_err.contains("cannot carry variant payloads"),
+        "{mod_err}"
+    );
     let empty_err = HostEnv::from_text(&interface("enum E { Empty() }\n")).unwrap_err();
     assert!(empty_err.contains("at least one field"), "{empty_err}");
 }

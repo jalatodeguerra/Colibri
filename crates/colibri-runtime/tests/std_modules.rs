@@ -648,7 +648,10 @@ fn bulk_registration_with_many_functions_and_rollback_leaves_registry_clean() {
         }
         // Attempting a conflicting registration inside bulk rolls back only that call.
         let err = m.register_type::<DuplicateItem>().unwrap_err();
-        assert!(err.to_string().contains("two different Rust types"), "{err}");
+        assert!(
+            err.to_string().contains("two different Rust types"),
+            "{err}"
+        );
         // Subsequent registrations in the same bulk module still succeed.
         m.register_fn_named("after_err", ["x"], |x: i64| x * 3)?;
         Ok(())
@@ -664,4 +667,3 @@ fn bulk_registration_with_many_functions_and_rollback_leaves_registry_clean() {
     vm.run_main().unwrap();
     assert_eq!(out.contents(), "1\n80\n12\n42\n");
 }
-

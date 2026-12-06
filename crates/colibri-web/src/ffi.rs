@@ -1,6 +1,6 @@
 //! The C ABI of `colibri.wasm` (see the crate docs). One program runs at a time, on one thread.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use crate::runner::{Runner, Sink, State};
 
@@ -32,6 +32,7 @@ impl Sink for HostSink {
 
 thread_local! {
     static RUNNER: RefCell<Option<Runner>> = const { RefCell::new(None) };
+    static STOP_REQUESTED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn code(state: State) -> i32 {
@@ -85,6 +86,7 @@ pub unsafe extern "C" fn colibri_start(ptr: *const u8, len: usize) -> i32 {
     report_panics();
     // Before the first table of any program exists (see the function).
     colibri_std::seed_table_hash();
+    STOP_REQUESTED.with(|flag| flag.set(false));
     // An empty pack may come with a null pointer, which a slice must not have.
     let bytes: &[u8] = if len == 0 || ptr.is_null() {
         &[]
@@ -92,44 +94,70 @@ pub unsafe extern "C" fn colibri_start(ptr: *const u8, len: usize) -> i32 {
         // SAFETY: the host wrote `len` bytes at `ptr`.
         unsafe { std::slice::from_raw_parts(ptr, len) }
     };
-    let runner = Runner::start(bytes, Box::new(HostSink));
+    let mut runner = Runner::start(bytes, Box::new(HostSink));
+    if STOP_REQUESTED.with(|flag| flag.replace(false)) {
+        runner.stop();
+        return code(State::Failed);
+    }
     let state = runner.state();
-    RUNNER.with(|slot| *slot.borrow_mut() = Some(runner));
+    RUNNER.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = Some(runner);
+        }
+    });
     code(state)
 }
 
 /// `dt` seconds have passed: runs the coroutines that are due.
 #[unsafe(no_mangle)]
 pub extern "C" fn colibri_tick(dt: f64) -> i32 {
-    RUNNER.with(|slot| {
-        slot.borrow_mut()
-            .as_mut()
-            .map_or(code(State::Failed), |runner| code(runner.tick(dt)))
-    })
+    STOP_REQUESTED.with(|flag| flag.set(false));
+    let state = RUNNER.with(|slot| {
+        slot.try_borrow_mut()
+            .ok()
+            .and_then(|mut guard| guard.as_mut().map(|runner| runner.tick(dt)))
+    });
+    if STOP_REQUESTED.with(|flag| flag.replace(false)) {
+        colibri_stop();
+        return code(State::Failed);
+    }
+    code(state.unwrap_or(State::Failed))
 }
 
 /// Milliseconds until the next tick is needed, `0` for one that is due now, `-1` for none.
 #[unsafe(no_mangle)]
 pub extern "C" fn colibri_next_deadline() -> f64 {
     RUNNER.with(|slot| {
-        slot.borrow_mut()
-            .as_mut()
-            .map_or(-1.0, |runner| runner.next_deadline())
+        slot.try_borrow_mut()
+            .ok()
+            .and_then(|mut guard| guard.as_mut().map(Runner::next_deadline))
+            .unwrap_or(-1.0)
     })
 }
 
 /// `0` for a program that ended normally, `101` after a panic, `1` after another failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn colibri_exit_code() -> i32 {
-    RUNNER.with(|slot| slot.borrow().as_ref().map_or(1, Runner::exit_code))
+    RUNNER.with(|slot| {
+        slot.try_borrow()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(Runner::exit_code))
+            .unwrap_or(1)
+    })
 }
 
 /// Stops any running program (cancelling coroutines and running shutdown hooks) and frees the runner.
 #[unsafe(no_mangle)]
 pub extern "C" fn colibri_stop() {
-    RUNNER.with(|slot| {
-        if let Some(mut runner) = slot.borrow_mut().take() {
-            runner.stop();
+    RUNNER.with(|slot| match slot.try_borrow_mut() {
+        Ok(mut guard) => {
+            if let Some(mut runner) = guard.take() {
+                drop(guard);
+                runner.stop();
+            }
+        }
+        Err(_) => {
+            STOP_REQUESTED.with(|flag| flag.set(true));
         }
     });
 }

@@ -236,4 +236,3 @@ fn main() -> Result[()] {
          [INFO] compat legacy=yes\n"
     );
 }
-

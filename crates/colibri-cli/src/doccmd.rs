@@ -20,9 +20,7 @@ use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
-use colibri_syntax::ast::{
-    FnBody, Item, ItemKind, Pat, PatKind, StructDecl, TopLevel, TypeKind,
-};
+use colibri_syntax::ast::{FnBody, Item, ItemKind, Pat, PatKind, StructDecl, TopLevel, TypeKind};
 use colibri_syntax::{Diagnostic, FileId, parse_file, parse_interface_file};
 
 /// The name of the index page.
@@ -54,7 +52,10 @@ const SUMMARIES: &[(&str, &str)] = &[
         "gzip",
         "gzip compression and decompression of `Bytes` and of files. The decompressing functions stop at a limit on the size of the result (256 MiB, or the `max_bytes` of the `_up_to` form), so a small file that expands without bound is `gzip.Error.TooLarge`. The functions on files need `fs`; those on `Bytes` need nothing.",
     ),
-    ("hash", "SHA-256 of text and of `Bytes`."),
+    (
+        "hash",
+        "SHA-256 and HMAC-SHA-256 digests of `Bytes`, and `constant_time_eq`.",
+    ),
     (
         "hex",
         "Hexadecimal encoding and decoding of text and of `Bytes`.",
@@ -99,7 +100,7 @@ const SUMMARIES: &[(&str, &str)] = &[
     ),
     (
         "toml",
-        "`toml.parse` into a `json.Value`, and typed `toml.decode[T]`.",
+        "`toml.parse` into a `json.Value`, typed `toml.decode[T]`, and `toml.encode` / `toml.pretty`.",
     ),
     (
         "url",
@@ -1167,10 +1168,7 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("page");
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("page");
     let pid = std::process::id();
     let seq = NEXT.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
@@ -1341,7 +1339,8 @@ mod tests {
             "{documented}"
         );
         assert!(
-            documented.contains("/// Old limit.\n@deprecated(\"use NEW\") const OLD_LIMIT: int = 5"),
+            documented
+                .contains("/// Old limit.\n@deprecated(\"use NEW\") const OLD_LIMIT: int = 5"),
             "{documented}"
         );
         assert!(

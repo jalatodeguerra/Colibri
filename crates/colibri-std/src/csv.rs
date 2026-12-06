@@ -210,9 +210,14 @@ fn write_field(out: &mut String, field: &str, sep: char, first: bool) {
     }
 }
 
-fn write<'a>(records: impl IntoIterator<Item = Vec<&'a str>>, sep: char) -> String {
+fn write<'a>(
+    records: impl IntoIterator<Item = Vec<&'a str>>,
+    sep: char,
+    reserve: &mut dyn FnMut(usize),
+) -> String {
     let mut out = String::new();
     let mut first_record = true;
+    let mut next_check = 64 * 1024usize;
     for record in records {
         match record.as_slice() {
             // A record of one empty field, or of none, is `""`, so it is not a blank line
@@ -223,6 +228,13 @@ fn write<'a>(records: impl IntoIterator<Item = Vec<&'a str>>, sep: char) -> Stri
                     if i > 0 {
                         out.push(sep);
                     }
+                    if out.len().saturating_add(f.len().saturating_mul(2)) >= next_check {
+                        reserve(out.len().saturating_add(f.len().saturating_mul(2)));
+                        next_check = out
+                            .len()
+                            .saturating_add(f.len().saturating_mul(2))
+                            .saturating_add(64 * 1024);
+                    }
                     write_field(&mut out, f, sep, first_record && i == 0);
                 }
             }
@@ -230,6 +242,7 @@ fn write<'a>(records: impl IntoIterator<Item = Vec<&'a str>>, sep: char) -> Stri
         first_record = false;
         out.push_str("\r\n");
     }
+    reserve(out.len());
     out
 }
 
@@ -253,7 +266,11 @@ fn parse_rows(
             )));
         }
     }
-    reserve(records.len().saturating_mul(header_bytes.saturating_add(header.len().saturating_mul(64))));
+    reserve(
+        records
+            .len()
+            .saturating_mul(header_bytes.saturating_add(header.len().saturating_mul(64))),
+    );
     records
         .enumerate()
         .map(|(n, record)| {
@@ -270,7 +287,19 @@ fn parse_rows(
         .collect()
 }
 
-fn write_rows(header: &[String], rows: &[Row], sep: char) -> String {
+fn write_rows(
+    header: &[String],
+    rows: &[Row],
+    sep: char,
+    reserve: &mut dyn FnMut(usize),
+) -> String {
+    let total_rows = rows.len().saturating_add(1);
+    let cells = total_rows.saturating_mul(header.len());
+    let ptr_bytes = cells
+        .saturating_mul(std::mem::size_of::<&str>())
+        .saturating_add(total_rows.saturating_mul(std::mem::size_of::<Vec<&str>>()));
+    let min_out = total_rows.saturating_mul(header.len().saturating_add(1));
+    reserve(ptr_bytes.saturating_add(min_out));
     let mut records: Vec<Vec<&str>> = vec![header.iter().map(String::as_str).collect()];
     for row in rows {
         // One hash lookup per header cell instead of a scan of the row.
@@ -286,15 +315,26 @@ fn write_rows(header: &[String], rows: &[Row], sep: char) -> String {
                 .collect(),
         );
     }
-    write(records, sep)
+    write(records, sep, reserve)
 }
 
-fn write_lists(records: &[Vec<String>], sep: char) -> String {
+fn write_lists(records: &[Vec<String>], sep: char, reserve: &mut dyn FnMut(usize)) -> String {
+    let cells: usize = records.iter().map(Vec::len).sum();
+    reserve(
+        cells
+            .saturating_mul(std::mem::size_of::<&str>())
+            .saturating_add(
+                records
+                    .len()
+                    .saturating_mul(std::mem::size_of::<Vec<&str>>()),
+            ),
+    );
     write(
         records
             .iter()
             .map(|r| r.iter().map(String::as_str).collect()),
         sep,
+        reserve,
     )
 }
 
@@ -336,28 +376,36 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             parse_rows(&text, separator(&sep)?, &mut |n| cx.reserve_memory(n))
         },
     ))?;
-    plain(
-        m.register_fn_named("write", ["records"], |records: Vec<Vec<String>>| {
-            write_lists(&records, ',')
-        }),
-    )?;
+    plain(m.register_fn_named(
+        "write",
+        ["records"],
+        |cx: &mut Ctx, records: Vec<Vec<String>>| {
+            write_lists(&records, ',', &mut |n| cx.reserve_memory(n))
+        },
+    ))?;
     plain(m.register_fn_named(
         "write_with",
         ["records", "separator"],
-        |records: Vec<Vec<String>>, sep: String| {
-            Ok::<_, TypedError>(write_lists(&records, separator(&sep)?))
+        |cx: &mut Ctx, records: Vec<Vec<String>>, sep: String| {
+            Ok::<_, TypedError>(write_lists(&records, separator(&sep)?, &mut |n| {
+                cx.reserve_memory(n)
+            }))
         },
     ))?;
     plain(m.register_fn_named(
         "write_rows",
         ["header", "rows"],
-        |header: Vec<String>, rows: Vec<Row>| write_rows(&header, &rows, ','),
+        |cx: &mut Ctx, header: Vec<String>, rows: Vec<Row>| {
+            write_rows(&header, &rows, ',', &mut |n| cx.reserve_memory(n))
+        },
     ))?;
     plain(m.register_fn_named(
         "write_rows_with",
         ["header", "rows", "separator"],
-        |header: Vec<String>, rows: Vec<Row>, sep: String| {
-            Ok::<_, TypedError>(write_rows(&header, &rows, separator(&sep)?))
+        |cx: &mut Ctx, header: Vec<String>, rows: Vec<Row>, sep: String| {
+            Ok::<_, TypedError>(write_rows(&header, &rows, separator(&sep)?, &mut |n| {
+                cx.reserve_memory(n)
+            }))
         },
     ))?;
     Ok(())
@@ -467,7 +515,7 @@ mod tests {
             .iter()
             .map(|h| (h.clone(), "v".to_string()))
             .collect());
-        let out = write_rows(&header, &[row], ',');
+        let out = write_rows(&header, &[row], ',', &mut |_| {});
         assert!(out.ends_with(&format!("{}\r\n", vec!["v"; n].join(","))));
         assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
     }
@@ -509,7 +557,7 @@ mod tests {
                 if later {
                     d.insert(0, vec!["head".to_string()]);
                 }
-                let text = write_lists(&d, sep);
+                let text = write_lists(&d, sep, &mut |_| {});
                 assert_eq!(
                     parse(&text, sep, &mut |_| {}).unwrap(),
                     d,
@@ -519,12 +567,12 @@ mod tests {
         }
         // A BOM at the start is quoted; one in a later record is not needed.
         assert_eq!(
-            write_lists(&rows(&[&["\u{feff}a"]]), ','),
+            write_lists(&rows(&[&["\u{feff}a"]]), ',', &mut |_| {}),
             "\"\u{feff}a\"\r\n"
         );
         // No fields is written like one empty field.
-        assert_eq!(write_lists(&[vec![]], ','), "\"\"\r\n");
-        assert_eq!(p(&write_lists(&[vec![]], ',')), rows(&[&[""]]));
+        assert_eq!(write_lists(&[vec![]], ',', &mut |_| {}), "\"\"\r\n");
+        assert_eq!(p(&write_lists(&[vec![]], ',', &mut |_| {})), rows(&[&[""]]));
     }
 
     #[test]
@@ -534,7 +582,7 @@ mod tests {
             &[""],
             &["x", ""],
         ]);
-        let text = write_lists(&data, ',');
+        let text = write_lists(&data, ',', &mut |_| {});
         assert_eq!(
             text,
             "plain,\"a,b\",\"q\"\"q\",\"multi\nline\",\r\n\"\"\r\nx,\r\n"
@@ -550,7 +598,7 @@ mod tests {
             &[],
         ]);
         assert_eq!(
-            write_lists(&data, ';'),
+            write_lists(&data, ';', &mut |_| {}),
             "\"\u{feff}first\";\"a\"\"\"\"b\";\"c;d\"\r\n\u{feff}second;plain\r\n\"\"\r\n"
         );
     }

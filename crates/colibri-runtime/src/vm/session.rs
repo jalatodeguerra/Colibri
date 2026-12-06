@@ -56,6 +56,7 @@ impl Vm {
     /// Starts (or restarts) a session: an empty program is loaded.
     pub fn session_start(&mut self) -> Result<(), Error> {
         self.reload = None;
+        self.drain_and_cancel();
         self.teardown();
         // Later entries may import anything: have every module registered, so the host types
         // keep their places as the session grows.

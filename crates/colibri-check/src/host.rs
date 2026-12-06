@@ -488,7 +488,10 @@ fn print_default(expr: &ast::Expr) -> String {
         } => match &inner.kind {
             ExprKind::Int(v) => format!("-{v}"),
             ExprKind::Float(v) => {
-                format!("-{}", float_literal(*v).unwrap_or_else(|| "0.0".to_string()))
+                format!(
+                    "-{}",
+                    float_literal(*v).unwrap_or_else(|| "0.0".to_string())
+                )
             }
             _ => "0".to_string(),
         },
@@ -504,7 +507,11 @@ fn print_fn(decl: &ast::FnDecl, out: &mut String) {
     for p in &decl.params {
         let ty = p.ty.as_ref().map_or("?".to_string(), print_type);
         match &p.default {
-            Some(default) => params.push(format!("{}: {ty} = {}", p.name.name, print_default(default))),
+            Some(default) => params.push(format!(
+                "{}: {ty} = {}",
+                p.name.name,
+                print_default(default)
+            )),
             None => params.push(format!("{}: {ty}", p.name.name)),
         }
     }
@@ -860,7 +867,8 @@ fn validate(file: &ast::File) -> Result<(), (u32, String)> {
                             if tys.is_empty() {
                                 return Err((
                                     v.span.start,
-                                    "an enum variant with parentheses must have at least one field".into(),
+                                    "an enum variant with parentheses must have at least one field"
+                                        .into(),
                                 ));
                             }
                         }
@@ -941,7 +949,9 @@ fn validate(file: &ast::File) -> Result<(), (u32, String)> {
                     }
                     if f.receiver.is_some_and(|r| r.mutable) {
                         let msg = match target_kind {
-                            ImplTarget::HostClass => "a method of a host class takes a plain `self`",
+                            ImplTarget::HostClass => {
+                                "a method of a host class takes a plain `self`"
+                            }
                             ImplTarget::ValueType => "a host value method takes a plain `self`",
                         };
                         return Err((member.span.start, msg.into()));
@@ -978,9 +988,7 @@ fn impl_target_kind(file: &ast::File, name: &str) -> Option<ImplTarget> {
     file.items.iter().find_map(|top| match top {
         TopLevel::Item(item) => match &item.kind {
             ItemKind::Struct(s) if s.name.name == name => match s.kind {
-                ast::StructKind::Class
-                    if item.attrs.iter().any(|a| a.name.name == "host") =>
-                {
+                ast::StructKind::Class if item.attrs.iter().any(|a| a.name.name == "host") => {
                     Some(ImplTarget::HostClass)
                 }
                 ast::StructKind::Struct => Some(ImplTarget::ValueType),

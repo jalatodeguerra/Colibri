@@ -395,9 +395,7 @@ impl<'a> Checker<'a> {
                     let binds_default_module_name = names
                         .iter()
                         .any(|n| n.name.name == "self" && n.alias.is_none());
-                    if !binds_default_module_name
-                        && let Some(last) = imp.import.path.last()
-                    {
+                    if !binds_default_module_name && let Some(last) = imp.import.path.last() {
                         self.names_only_modules
                             .insert((self.cur_mod, last.name.clone()), path.clone());
                     }
@@ -414,10 +412,8 @@ impl<'a> Checker<'a> {
                                     && self.mod_aliases.get(&alias.name) == Some(&imp.target)
                                 {
                                     let existing = self.describe_name(&alias.name);
-                                    let new = format!(
-                                        "the module `{path}` imported as `{}`",
-                                        alias.name
-                                    );
+                                    let new =
+                                        format!("the module `{path}` imported as `{}`", alias.name);
                                     self.report_ambiguous(&alias.name, alias.span, &existing, &new);
                                 }
                                 let mut exports: Vec<(String, ValueRef, bool)> = self.mods

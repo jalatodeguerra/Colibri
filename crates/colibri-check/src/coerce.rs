@@ -60,6 +60,7 @@ impl FnCtx<'_, '_> {
         let args: Vec<Ty> = args.iter().map(|a| self.infer.resolve(a)).collect();
         let result = Ty::Dyn(iface, args.clone());
         let span = value.span;
+        let has_infer = crate::derive::has_infer(&ty) || args.iter().any(crate::derive::has_infer);
         let source = self.ck.env().implements(&ty, iface, &args);
         let coercion = match source {
             Err(blame) => {
@@ -69,14 +70,23 @@ impl FnCtx<'_, '_> {
             Ok(Source::Bound) => Coercion::ToDynBound(iface),
             Ok(Source::Dyn) => return value,
             Ok(Source::User(id)) => Coercion::ToDyn(id),
+            Ok(Source::Derived) if has_infer => Coercion::ToDynBound(iface),
             Ok(Source::Derived) => match self.ck.impl_of(&ty, iface) {
                 Some(id) => Coercion::ToDyn(id),
-                None => Coercion::ToDynBound(iface),
+                None => {
+                    if crate::types::is_operator(iface)
+                        && !ty.is_error()
+                        && !matches!(ty, Ty::Never)
+                    {
+                        self.report_dyn_mismatch(&ty, iface, &args, &ty, span);
+                        return self.mk(hir::ExprKind::Error, result, span);
+                    }
+                    Coercion::ToDynBound(iface)
+                }
             },
         };
-        if crate::derive::has_infer(&ty) || args.iter().any(crate::derive::has_infer) {
-            self.dyn_checks
-                .push((value.ty.clone(), iface, args, span));
+        if has_infer {
+            self.dyn_checks.push((value.ty.clone(), iface, args, span));
         }
         self.mk(
             hir::ExprKind::Coerce(Box::new(value), coercion),

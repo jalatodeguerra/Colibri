@@ -119,14 +119,12 @@ pub trait StrOps: Engine {
             Builtin::StrContains => Value::Bool(text.contains(need(self, fiber)?)),
             Builtin::StrStartsWith => Value::Bool(text.starts_with(need(self, fiber)?)),
             Builtin::StrEndsWith => Value::Bool(text.ends_with(need(self, fiber)?)),
-            Builtin::StrFind => self.core().option(
-                text.find(need(self, fiber)?)
-                    .map(|i| Value::Int(i as i64)),
-            ),
-            Builtin::StrRFind => self.core().option(
-                text.rfind(need(self, fiber)?)
-                    .map(|i| Value::Int(i as i64)),
-            ),
+            Builtin::StrFind => self
+                .core()
+                .option(text.find(need(self, fiber)?).map(|i| Value::Int(i as i64))),
+            Builtin::StrRFind => self
+                .core()
+                .option(text.rfind(need(self, fiber)?).map(|i| Value::Int(i as i64))),
             Builtin::StrFindFrom => {
                 let (Some(Value::Int(start)), sub) = (args.get(2), need(self, fiber)?) else {
                     return Err(self.internal(fiber, span, "ill-typed `find_from`"));

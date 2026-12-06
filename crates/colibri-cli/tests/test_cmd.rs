@@ -867,7 +867,10 @@ test \"alpha two\" {
     let text = stdout(&out);
     assert!(text.contains("test t::alpha ... ok"), "{text}");
     assert!(!text.contains("alpha two"), "{text}");
-    assert!(text.contains("1 passed, 0 failed (1 filtered out)"), "{text}");
+    assert!(
+        text.contains("1 passed, 0 failed (1 filtered out)"),
+        "{text}"
+    );
 
     // Partial substring does not match with --exact.
     let out = test_script("exact-miss", source, &["--filter", "alpha", "--exact"]);
@@ -907,7 +910,13 @@ test \"third\" {
 fn json_outputs_passing_and_failing_tests_with_timings() {
     let pass_dir = folder("json-pass", PACKAGE);
     let out = colibri(&["test", "--json", pass_dir.to_str().unwrap()]);
-    assert_eq!(out.status.code(), Some(0), "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
     let parsed: serde_json::Value =
         serde_json::from_str(&stdout(&out)).expect("valid JSON on passing run");
     let tests = parsed["tests"].as_array().expect("tests array");
@@ -959,11 +968,14 @@ test \"fails with quotes\" {
     assert_eq!(parsed["summary"]["total"], 2);
 
     // Filter + --list --json
-    let out = test_script("json-list", source, &["--list", "--json", "--filter", "passes"]);
+    let out = test_script(
+        "json-list",
+        source,
+        &["--list", "--json", "--filter", "passes"],
+    );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let listed: serde_json::Value =
         serde_json::from_str(&stdout(&out)).expect("valid JSON on list");
     assert_eq!(listed["tests"].as_array().map(Vec::len), Some(1));
     assert_eq!(listed["filtered_out"], 1);
 }
-

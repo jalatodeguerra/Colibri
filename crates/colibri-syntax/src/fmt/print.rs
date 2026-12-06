@@ -1494,7 +1494,20 @@ impl<'a> Fmt<'a> {
                     })
                     .collect();
                 if *rest {
-                    items.push(text(".."));
+                    let min_start = fields.last().map_or_else(
+                        || self.find_open(close) + 1,
+                        |fp| fp.pat.span.end.max(fp.name.span.end),
+                    );
+                    let dots = self.toks[self.tok_from(min_start)..]
+                        .iter()
+                        .take_while(|t| t.start < close)
+                        .find(|t| t.kind == TokenKind::DotDot)
+                        .map(|t| (t.start, t.end));
+                    let doc = match dots {
+                        Some((s, e)) => self.element(s, e, |_| text("..")),
+                        None => text(".."),
+                    };
+                    items.push(doc);
                 }
                 let list = self.list(PADDED_BRACE, close, items, open_c);
                 concat(vec![Self::path(path), text(" "), list])

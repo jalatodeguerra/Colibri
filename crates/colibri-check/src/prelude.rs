@@ -731,7 +731,7 @@ fn assert_err[T, E](result: Result[T, E], message: str = "") -> E {
     }
 }
 fn assert_near(actual: float, expected: float, eps: float = 0.000001, message: str = "") {
-    if actual.is_nan() || expected.is_nan() || (actual - expected).abs() > eps {
+    if !(eps >= 0.0) || !((actual - expected).abs() <= eps) {
         if message == "" {
             panic("assertion failed: {actual} is not within {eps} of {expected}")
         }
@@ -842,4 +842,43 @@ pub(crate) fn in_prelude(span: Span) -> bool {
 /// of the closure built-ins. An engine reports a position there as the call of the built-in.
 pub fn is_prelude_span(span: Span) -> bool {
     in_prelude(span)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn assert_near_rejects_nan_eps_in_prelude_body() {
+        let (ast, diags) = colibri_syntax::parse_file(
+            colibri_syntax::FileId(0),
+            "fn main() {\n    assert_near(1.0, 9999.0, 0.0 / 0.0)\n}\n",
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+        let checked = crate::check(&ast);
+        assert!(
+            checked.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            checked.diagnostics
+        );
+        let program = checked.program.expect("program");
+        let body = &program
+            .fns
+            .iter()
+            .find(|f| f.name == "assert_near")
+            .expect("assert_near fn")
+            .body;
+        // Verify the lowered `if` condition checks `!(eps >= 0.0) || !((actual - expected).abs() <= eps)`
+        // rather than `> eps` (which silently evaluated to false for NaN eps).
+        let Some(crate::hir::StmtKind::Expr(if_expr)) = body.block.stmts.first().map(|s| &s.kind)
+        else {
+            panic!("expected if stmt in assert_near: {:?}", body.block.stmts);
+        };
+        let crate::hir::ExprKind::If { cond, .. } = &if_expr.kind else {
+            panic!("expected If expr: {:?}", if_expr.kind);
+        };
+        assert!(
+            matches!(cond.kind, crate::hir::ExprKind::Or(..)),
+            "expected `!(eps >= 0.0) || !((actual - expected).abs() <= eps)`, got {:?}",
+            cond.kind
+        );
+    }
 }

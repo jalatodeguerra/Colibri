@@ -320,11 +320,9 @@ pub mod __private {
         f: F,
         doc: &str,
     ) -> Result<(), Error> {
-        module
-            .register_fn_named(name, params, f)
-            .map(|r| {
-                let _ = r.doc(doc);
-            })
+        module.register_fn_named(name, params, f).map(|r| {
+            let _ = r.doc(doc);
+        })
     }
 
     /// The `i`th field of a struct value, or the error that says what was wrong.

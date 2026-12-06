@@ -33,8 +33,8 @@ fn package_name(dir: &Path) -> Result<String, String> {
     let source = if dir.file_name().is_some() {
         dir
     } else if dir == Path::new(".") || dir == Path::new("") {
-        resolved = std::env::current_dir()
-            .map_err(|e| format!("cannot read the current folder: {e}"))?;
+        resolved =
+            std::env::current_dir().map_err(|e| format!("cannot read the current folder: {e}"))?;
         resolved.as_path()
     } else {
         resolved = fs::canonicalize(dir).map_err(|_| {
@@ -132,7 +132,10 @@ pub fn run(dir: &Path, lib: bool) -> ExitCode {
             if dir == Path::new(".") {
                 println!("Try:  colibri {next} && colibri test");
             } else {
-                println!("Try:  cd {} && colibri {next} && colibri test", dir.display());
+                println!(
+                    "Try:  cd {} && colibri {next} && colibri test",
+                    dir.display()
+                );
             }
             ExitCode::SUCCESS
         }

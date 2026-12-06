@@ -2094,7 +2094,12 @@ mod tests {
         let (cell, rx) = cell();
         p.arm(&a, Dir::Read, None, &cell).unwrap();
         assert_eq!(p.counts(), (1, 1));
-        assert!(p.shared.lock().waiters.contains_key(&(u64::from(u32::MAX) + 1)));
+        assert!(
+            p.shared
+                .lock()
+                .waiters
+                .contains_key(&(u64::from(u32::MAX) + 1))
+        );
         b.write_all(b"x").unwrap();
         assert_eq!(expect(&rx), Why::Ready);
         assert_clean(&p, &a);

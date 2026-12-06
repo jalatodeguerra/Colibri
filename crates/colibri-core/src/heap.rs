@@ -1212,6 +1212,9 @@ mod tests {
         let guard = Guard::new("list");
         let _place = GuardToken::new(&guard, Hold::Place, None);
         let err = guard.check().unwrap_err();
-        assert!(err.0.starts_with("`the collection` modified while an element is being updated"));
+        assert!(
+            err.0
+                .starts_with("`the collection` modified while an element is being updated")
+        );
     }
 }

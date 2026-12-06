@@ -109,10 +109,32 @@ pub fn find_call_site(text: &str, offset: usize) -> Option<CallSite> {
         }
     }
 
-    let Some(&Delim::Paren { open, commas }) = stack.last() else {
-        return None;
-    };
+    for delim in stack.iter().rev() {
+        let &Delim::Paren { open, commas } = delim else {
+            continue;
+        };
+        match call_site_for_paren(text, &tokens, slice_start, open, commas) {
+            CallMatch::Found(site) => return Some(site),
+            CallMatch::FnHeader => return None,
+            CallMatch::NotACall => {}
+        }
+    }
+    None
+}
 
+enum CallMatch {
+    Found(CallSite),
+    FnHeader,
+    NotACall,
+}
+
+fn call_site_for_paren(
+    text: &str,
+    tokens: &[Token],
+    slice_start: usize,
+    open: usize,
+    commas: u32,
+) -> CallMatch {
     let before: Vec<&Token> = tokens
         .iter()
         .filter(|t| {
@@ -123,7 +145,9 @@ pub fn find_call_site(text: &str, offset: usize) -> Option<CallSite> {
                 )
         })
         .collect();
-    let mut idx = before.len().checked_sub(1)?;
+    let Some(mut idx) = before.len().checked_sub(1) else {
+        return CallMatch::NotACall;
+    };
 
     // Skip optional generic arguments `callee[T, U](`.
     if before[idx].kind == TokenKind::RBracket {
@@ -142,25 +166,22 @@ pub fn find_call_site(text: &str, offset: usize) -> Option<CallSite> {
             }
         }
         if depth != 0 || idx == 0 {
-            return None;
+            return CallMatch::NotACall;
         }
         idx -= 1;
     }
 
     if !is_callee_token(&before[idx].kind) {
-        return None;
+        return CallMatch::NotACall;
     }
 
     // Do not trigger inside a function declaration header (`fn f(` / `fn Point.scale(`).
     let mut k = idx;
-    while k >= 2
-        && before[k - 1].kind == TokenKind::Dot
-        && is_callee_token(&before[k - 2].kind)
-    {
+    while k >= 2 && before[k - 1].kind == TokenKind::Dot && is_callee_token(&before[k - 2].kind) {
         k -= 2;
     }
     if k > 0 && before[k - 1].kind == TokenKind::Fn {
-        return None;
+        return CallMatch::FnHeader;
     }
 
     let callee_ident = (
@@ -170,13 +191,15 @@ pub fn find_call_site(text: &str, offset: usize) -> Option<CallSite> {
     let receiver = if idx > 0 && before[idx - 1].kind == TokenKind::Dot {
         let dot_pos = slice_start + before[idx - 1].span.start as usize;
         let recv_end = text[..dot_pos].trim_end().len();
-        let recv_start = completion::receiver_start(text, recv_end)?;
+        let Some(recv_start) = completion::receiver_start(text, recv_end) else {
+            return CallMatch::NotACall;
+        };
         Some((recv_start, recv_end))
     } else {
         None
     };
 
-    Some(CallSite {
+    CallMatch::Found(CallSite {
         open_paren: open,
         active_param: commas,
         callee_ident,
@@ -215,6 +238,9 @@ fn active_slice(text: &str, offset: usize) -> Option<(usize, usize)> {
                                 break;
                             }
                         }
+                    }
+                    if nested.is_none() {
+                        prev_end = offset;
                     }
                     break;
                 }
@@ -283,10 +309,10 @@ fn resolve_call(
 
     // 1. Direct lookup from Insight when the call already checked cleanly.
     if !env.analysis.insight.facts().is_empty()
-        && let Some(fact) =
-            env.analysis
-                .insight
-                .at(file, site.callee_ident.0 as u32, callee_name)
+        && let Some(fact) = env
+            .analysis
+            .insight
+            .at(file, site.callee_ident.0 as u32, callee_name)
         && fact.text.starts_with("fn ")
     {
         let res = env.analysis.resolved();
@@ -341,18 +367,26 @@ fn is_module_or_type_receiver(
                 }
             }
             Target::External(ext) => {
-                let rest = ext.strip_prefix("std.").unwrap_or(ext);
-                if let Some((module, ty)) = rest.split_once('.') {
-                    if ty.chars().next().is_some_and(char::is_uppercase)
-                        && analysis
-                            .host
-                            .module_syntax(&format!("std.{module}"))
-                            .iter()
-                            .any(|f| has_type_named(f, ty))
+                let has_module = |m: &str| !analysis.host.module_syntax(m).is_empty();
+                let has_module_type = |m: &str, ty: &str| {
+                    analysis
+                        .host
+                        .module_syntax(m)
+                        .iter()
+                        .any(|f| has_type_named(f, ty))
+                };
+                if let Some((module, ty)) = ext.rsplit_once('.')
+                    && ty.chars().next().is_some_and(char::is_uppercase)
+                {
+                    if has_module_type(module, ty)
+                        || (!module.starts_with("std.")
+                            && has_module_type(&format!("std.{module}"), ty))
                     {
                         return true;
                     }
-                } else if !analysis.host.module_syntax(ext).is_empty() {
+                } else if has_module(ext)
+                    || (!ext.starts_with("std.") && has_module(&format!("std.{ext}")))
+                {
                     return true;
                 }
             }
@@ -495,10 +529,9 @@ fn resolve_qualified_call(
                 .flatten()
                 .find(|m| m.name == callee_name && m.kind == DefKind::Method && !m.receiver)
             {
-                let sig = detail
-                    .get(&m.span)
-                    .cloned()
-                    .or_else(|| fn_decl_signature_by_span(analysis, m.span, Some(recv_text), false))?;
+                let sig = detail.get(&m.span).cloned().or_else(|| {
+                    fn_decl_signature_by_span(analysis, m.span, Some(recv_text), false)
+                })?;
                 let doc = analysis.doc_comment(m.span).map(str::to_string);
                 return Some((sig, doc));
             }
@@ -680,10 +713,9 @@ fn qualified_type_fn_signature(
             let member = res.type_members[def]
                 .iter()
                 .find(|m| m.name == fn_name && m.kind == DefKind::Method && !m.receiver)?;
-            let sig = detail
-                .get(&member.span)
-                .cloned()
-                .or_else(|| fn_decl_signature_by_span(analysis, member.span, Some(ty_name), false))?;
+            let sig = detail.get(&member.span).cloned().or_else(|| {
+                fn_decl_signature_by_span(analysis, member.span, Some(ty_name), false)
+            })?;
             let doc = analysis.doc_comment(member.span).map(str::to_string);
             Some((sig, doc))
         }
@@ -784,9 +816,7 @@ fn method_doc(analysis: &Analysis, recv_ty: &str, method_name: &str) -> Option<S
         .defs
         .iter()
         .filter(|(span, d)| {
-            d.kind == DefKind::Type
-                && d.name == short_name
-                && res.type_members.contains_key(*span)
+            d.kind == DefKind::Type && d.name == short_name && res.type_members.contains_key(*span)
         })
         .min_by_key(|(span, _)| (span.file, span.start))
         .map(|(span, _)| *span)?;
@@ -816,8 +846,14 @@ fn resolve_direct_call(
         }
         if let Some((old, good)) = env.good
             && let Some(good_file) = good.file_of(env.path)
-            && let Some(mapped) = completion::map_span(old, env.text, (local.span.start as usize, local.span.end as usize))
-            && let Some(ty) = good.insight.binding_type(Span::new(good_file, mapped.0 as u32, mapped.1 as u32))
+            && let Some(mapped) = completion::map_span(
+                old,
+                env.text,
+                (local.span.start as usize, local.span.end as usize),
+            )
+            && let Some(ty) =
+                good.insight
+                    .binding_type(Span::new(good_file, mapped.0 as u32, mapped.1 as u32))
             && let Some(sig) = fn_type_to_sig(name, ty)
         {
             return Some((sig, None));
@@ -846,7 +882,8 @@ fn resolve_direct_call(
                     }
                 }
                 DefKind::ImportAlias => {
-                    if let Some(found) = resolve_import_alias(analysis, &detail, module_idx, *def_span)
+                    if let Some(found) =
+                        resolve_import_alias(analysis, &detail, module_idx, *def_span)
                     {
                         return Some(found);
                     }
@@ -873,8 +910,10 @@ fn resolve_direct_call(
         let good_res = good.resolved();
         let good_detail = completion::details(good);
         if let Some(m) = good.module_of(good_file)
-            && let Some((_, DefKind::Function, def_span)) =
-                good_res.module_scope_of(m).iter().find(|(n, _, _)| n == name)
+            && let Some((_, DefKind::Function, def_span)) = good_res
+                .module_scope_of(m)
+                .iter()
+                .find(|(n, _, _)| n == name)
         {
             let sig = good_detail
                 .get(def_span)
@@ -1088,6 +1127,12 @@ fn builtin_signature(name: &str) -> Option<&'static str> {
         "panic" => "fn panic(msg: str) -> !",
         "assert" => "fn assert(cond: bool, msg: str)",
         "assert_eq" => "fn assert_eq[T: Eq](actual: T, expected: T)",
+        "assert_ne" => "fn assert_ne[T: Eq](left: T, right: T, message: str = \"\")",
+        "assert_ok" => "fn assert_ok[T, E](result: Result[T, E], message: str = \"\") -> T",
+        "assert_err" => "fn assert_err[T, E](result: Result[T, E], message: str = \"\") -> E",
+        "assert_near" => {
+            "fn assert_near(actual: float, expected: float, eps: float = 0.000001, message: str = \"\")"
+        }
         "compare" => "fn compare[T: Ord](a: T, b: T) -> int",
         "wait" => "fn wait(seconds: float)",
         "wait_real" => "fn wait_real(seconds: float)",
@@ -1223,7 +1268,10 @@ mod tests {
 
         let s = site_at("add(foo(1, 2), |)").unwrap();
         assert_eq!(s.active_param, 1);
-        assert_eq!(&"add(foo(1, 2), )"[s.callee_ident.0..s.callee_ident.1], "add");
+        assert_eq!(
+            &"add(foo(1, 2), )"[s.callee_ident.0..s.callee_ident.1],
+            "add"
+        );
 
         let s = site_at("add(foo(1, |)").unwrap();
         assert_eq!(s.active_param, 1);
@@ -1235,10 +1283,46 @@ mod tests {
         let s = site_at("add([1, 2], |)").unwrap();
         assert_eq!(s.active_param, 1);
 
+        // String literals containing `//` or `/*` are not treated as comment gaps.
+        let s = site_at("http.get(\"https://|\")").unwrap();
+        assert_eq!(s.active_param, 0);
+        assert_eq!(
+            &"http.get(\"https://\")"[s.callee_ident.0..s.callee_ident.1],
+            "get"
+        );
+        let s = site_at("http.get(\"https://\"|)").unwrap();
+        assert_eq!(s.active_param, 0);
+        let s = site_at("http.get(\"https://\", |)").unwrap();
+        assert_eq!(s.active_param, 1);
+
+        // Nested grouping, tuple, list, and struct literal arguments keep enclosing call.
+        let s = site_at("f((1 + |))").unwrap();
+        assert_eq!(s.active_param, 0);
+        assert_eq!(&"f((1 + ))"[s.callee_ident.0..s.callee_ident.1], "f");
+
+        let s = site_at("f(1, (2, |))").unwrap();
+        assert_eq!(s.active_param, 1);
+        assert_eq!(&"f(1, (2, ))"[s.callee_ident.0..s.callee_ident.1], "f");
+
+        let s = site_at("f([1, |])").unwrap();
+        assert_eq!(s.active_param, 0);
+        assert_eq!(&"f([1, ])"[s.callee_ident.0..s.callee_ident.1], "f");
+
+        let s = site_at("f(1, [2, 3, |])").unwrap();
+        assert_eq!(s.active_param, 1);
+        assert_eq!(&"f(1, [2, 3, ])"[s.callee_ident.0..s.callee_ident.1], "f");
+
+        let s = site_at("f(P { x: | })").unwrap();
+        assert_eq!(s.active_param, 0);
+        assert_eq!(&"f(P { x:  })"[s.callee_ident.0..s.callee_ident.1], "f");
+
         let s = site_at("p.scale(1.0, |)").unwrap();
         assert_eq!(s.active_param, 1);
         assert_eq!(s.receiver.map(|r| &"p.scale(1.0, )"[r.0..r.1]), Some("p"));
-        assert_eq!(&"p.scale(1.0, )"[s.callee_ident.0..s.callee_ident.1], "scale");
+        assert_eq!(
+            &"p.scale(1.0, )"[s.callee_ident.0..s.callee_ident.1],
+            "scale"
+        );
 
         // Function declaration header and comments do not trigger signature help.
         assert!(site_at("fn add(a: int, |)").is_none());
@@ -1249,7 +1333,10 @@ mod tests {
         // Inside string interpolation hole.
         let s = site_at("print(\"x={add(1, |)}\")").unwrap();
         assert_eq!(s.active_param, 1);
-        assert_eq!(&"print(\"x={add(1, )}\")"[s.callee_ident.0..s.callee_ident.1], "add");
+        assert_eq!(
+            &"print(\"x={add(1, )}\")"[s.callee_ident.0..s.callee_ident.1],
+            "add"
+        );
     }
 
     #[test]
@@ -1273,5 +1360,129 @@ mod tests {
             "fn Vec.len() -> int"
         );
         assert!(parse_parameters("fn origin() -> Point").is_empty());
+    }
+
+    #[test]
+    fn non_std_host_type_receiver_recognized_for_external_target() {
+        struct Entity {
+            hp: i64,
+        }
+        impl colibri_runtime::HostType for Entity {
+            const NAME: &'static str = "Entity";
+            fn describe(d: &mut colibri_runtime::TypeBuilder<'_, Self>) {
+                d.static_fn("spawn", ["hp", "name"], |hp: i64, _name: String| Entity {
+                    hp,
+                });
+                d.method_mut("heal", ["by"], |this: &mut Entity, by: i64| this.hp += by);
+            }
+        }
+
+        let mut vm = colibri_runtime::Vm::builder().build();
+        vm.module("engine").register_type::<Entity>().unwrap();
+
+        let cbi_path = PathBuf::from("/virtual/engine.cbi");
+        let doc_path = PathBuf::from("/virtual/main.colibri");
+        let src_with_cursor = "import engine\nfn main() {\n    let e = engine.Entity.spawn(10, |\"hero\")\n    e.heal(5)\n}\n";
+        let spawn_offset = src_with_cursor.find('|').unwrap();
+        let src = src_with_cursor.replace('|', "");
+        let heal_offset = src.find("5)").unwrap();
+
+        let mut buffers: HashMap<PathBuf, Arc<str>> = HashMap::new();
+        buffers.insert(
+            cbi_path.clone(),
+            Arc::from(vm.module("engine").interface_text()),
+        );
+        buffers.insert(doc_path.clone(), Arc::from(src.as_str()));
+
+        let settings = Settings {
+            stack_budget: colibri_check::DEFAULT_STACK_BUDGET,
+            interfaces: vec![cbi_path],
+            roots: vec![PathBuf::from("/virtual")],
+            roots_shown: vec![PathBuf::from("/virtual")],
+            sealed: true,
+        };
+        let overlay = Overlay::sealed(&buffers);
+        let (analysis, problems) = analyze(&doc_path, &overlay, &settings);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(
+            analysis.diagnostics.iter().all(|d| !d.is_error()),
+            "{:?}",
+            analysis.diagnostics
+        );
+
+        let file = analysis.file_of(&doc_path).unwrap();
+        let res = analysis.resolved();
+        let recv_start = src.find("engine.Entity").unwrap();
+        let recv_end = recv_start + "engine.Entity".len();
+        assert!(is_module_or_type_receiver(
+            &analysis,
+            res,
+            file,
+            &src,
+            (recv_start, recv_end)
+        ));
+
+        let env = Env {
+            path: &doc_path,
+            analysis: &analysis,
+            text: &src,
+            good: None,
+        };
+        let spawn_help =
+            signature_help(&env, &buffers, &settings, spawn_offset).expect("spawn help");
+        assert_eq!(spawn_help.active_parameter, Some(1));
+        assert_eq!(
+            spawn_help.signatures[0].parameters.as_ref().unwrap().len(),
+            2,
+            "{:?}",
+            spawn_help.signatures[0]
+        );
+
+        let heal_help = signature_help(&env, &buffers, &settings, heal_offset).expect("heal help");
+        assert_eq!(heal_help.active_parameter, Some(0));
+        let heal_params = heal_help.signatures[0].parameters.as_ref().unwrap();
+        assert_eq!(heal_params.len(), 1, "{:?}", heal_help.signatures[0]);
+    }
+
+    #[test]
+    fn assert_near_and_new_assert_builtins_have_fallback_signatures() {
+        let doc_path = PathBuf::from("/virtual/main.colibri");
+        let src_with_cursor = "fn main() {\n    assert_near(1.0, |\n}\n";
+        let offset = src_with_cursor.find('|').unwrap();
+        let src = src_with_cursor.replace('|', "");
+
+        let mut buffers: HashMap<PathBuf, Arc<str>> = HashMap::new();
+        buffers.insert(doc_path.clone(), Arc::from(src.as_str()));
+
+        let settings = Settings {
+            stack_budget: colibri_check::DEFAULT_STACK_BUDGET,
+            interfaces: Vec::new(),
+            roots: vec![PathBuf::from("/virtual")],
+            roots_shown: vec![PathBuf::from("/virtual")],
+            sealed: true,
+        };
+        let overlay = Overlay::sealed(&buffers);
+        let (analysis, _) = analyze(&doc_path, &overlay, &settings);
+        let env = Env {
+            path: &doc_path,
+            analysis: &analysis,
+            text: &src,
+            good: None,
+        };
+
+        let help = signature_help(&env, &buffers, &settings, offset).expect("assert_near help");
+        assert_eq!(help.active_parameter, Some(1));
+        assert!(help.signatures[0].label.contains("fn assert_near("));
+        assert_eq!(
+            help.signatures[0].parameters.as_ref().unwrap().len(),
+            4,
+            "{:?}",
+            help.signatures[0]
+        );
+
+        assert!(builtin_signature("assert_ne").is_some());
+        assert!(builtin_signature("assert_ok").is_some());
+        assert!(builtin_signature("assert_err").is_some());
+        assert!(builtin_signature("assert_near").is_some());
     }
 }

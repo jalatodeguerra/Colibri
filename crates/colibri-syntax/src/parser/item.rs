@@ -523,8 +523,7 @@ impl Parser<'_> {
         }
         let name = self.expect_ident("a variant name")?;
         let payload = if self.eat(&TokenKind::LParen) {
-            let named =
-                super::is_field_ident(self.kind()) && *self.nth(1) == TokenKind::Colon;
+            let named = super::is_field_ident(self.kind()) && *self.nth(1) == TokenKind::Colon;
             if named {
                 VariantPayload::Named(self.parse_comma_list(&TokenKind::RParen, |p| {
                     let name = p.expect_field_ident("a field name")?;

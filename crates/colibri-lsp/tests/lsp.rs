@@ -5275,14 +5275,20 @@ fn completion_handles_char_literals_escaped_backslashes_and_line_comment_stars()
     c.open(&file, char_src);
     let items = c.complete_after(&file, char_src, "'a'.");
     let names = labels(&items);
-    assert!(names.contains(&"to_str") && names.contains(&"clone"), "{names:?}");
+    assert!(
+        names.contains(&"to_str") && names.contains(&"clone"),
+        "{names:?}"
+    );
 
     // String ending with an escaped backslash: `"\\".|`
     let slash_src = "fn main() {\n    \"\\\\\".\n}\n";
     c.change(&file, slash_src);
     let items = c.complete_after(&file, slash_src, "\"\\\\\".");
     let names = labels(&items);
-    assert!(names.contains(&"len") && names.contains(&"contains"), "{names:?}");
+    assert!(
+        names.contains(&"len") && names.contains(&"contains"),
+        "{names:?}"
+    );
 
     // `/*` inside a `//` line comment does not suppress completion on the next line.
     let comment_src = "fn main() {\n    let local_val = 1\n    // /*\n    loc\n}\n";
@@ -5399,7 +5405,10 @@ fn main() {
     assert_eq!(sh0["activeParameter"], 0, "{sh0}");
     let sig0 = &sh0["signatures"][0];
     assert_eq!(sig0["label"], "fn add(a: int, b: int) -> int");
-    assert_eq!(sig0["parameters"], json!([{"label": "a: int"}, {"label": "b: int"}]));
+    assert_eq!(
+        sig0["parameters"],
+        json!([{"label": "a: int"}, {"label": "b: int"}])
+    );
     assert!(
         sig0["documentation"]["value"]
             .as_str()
@@ -5416,7 +5425,10 @@ fn main() {
 
     let sh1 = c.signature_help(&file, pos_after(src, "add(foo(1, 2), "));
     assert_eq!(sh1["activeParameter"], 1, "{sh1}");
-    assert_eq!(sh1["signatures"][0]["label"], "fn add(a: int, b: int) -> int");
+    assert_eq!(
+        sh1["signatures"][0]["label"],
+        "fn add(a: int, b: int) -> int"
+    );
 
     // Method call on `Point` (with `self` stripped and `///` doc).
     let sh_method = c.signature_help(&file, pos_after(src, "p.scale("));
@@ -5491,7 +5503,10 @@ fn main() {
     let typing_method = typing.replace("add(foo(1, 2), ", "p.scale(");
     c.change(&file, &typing_method);
     let sh_unclosed_method = c.signature_help(&file, pos_after(&typing_method, "p.scale("));
-    assert_eq!(sh_unclosed_method["activeParameter"], 0, "{sh_unclosed_method}");
+    assert_eq!(
+        sh_unclosed_method["activeParameter"], 0,
+        "{sh_unclosed_method}"
+    );
     assert_eq!(
         sh_unclosed_method["signatures"][0]["parameters"],
         json!([{"label": "k: float"}])
@@ -5554,10 +5569,7 @@ pub type Count = int
     assert!(c.diags(&main_file).is_empty(), "{:?}", c.diags(&main_file));
 
     let all = c.workspace_symbols("");
-    let names: Vec<&str> = all
-        .iter()
-        .map(|s| s["name"].as_str().unwrap())
-        .collect();
+    let names: Vec<&str> = all.iter().map(|s| s["name"].as_str().unwrap()).collect();
     for expected in [
         "APP_VERSION",
         "run_app",
@@ -5708,3 +5720,121 @@ fn multi_root_workspace_folders_allow_rename_across_second_folder() {
     c.shutdown();
 }
 
+#[test]
+fn workspace_symbol_finds_unopened_files_in_nested_subpackages() {
+    let dir = temp_dir("ws_symbols_subpkg");
+    write(&dir, "colibri.toml", "[package]\nname = \"root_pkg\"\n");
+    let main_src = "fn root_entry() -> int => 1\n";
+    let main_file = write(&dir, "main.colibri", main_src);
+
+    // Nested subpackage with its own `colibri.toml` (not opened in the editor).
+    write(
+        &dir,
+        "subpkg/colibri.toml",
+        "[package]\nname = \"subpkg\"\n",
+    );
+    let sub_src = "\
+pub struct NestedSubType { pub x: int }
+
+pub fn nested_subpackage_fn() -> int => 7
+";
+    let sub_file = write(&dir, "subpkg/sub_mod.colibri", sub_src);
+
+    // Folders that the workspace symbol walker must still skip.
+    write(
+        &dir,
+        "target/ignored_target.colibri",
+        "pub fn ignored_target_fn() {}\n",
+    );
+    write(
+        &dir,
+        "node_modules/ignored_nm.colibri",
+        "pub fn ignored_nm_fn() {}\n",
+    );
+    write(
+        &dir,
+        ".hidden/ignored_dot.colibri",
+        "pub fn ignored_dot_fn() {}\n",
+    );
+
+    let mut c = Client::start(Some(&dir), Value::Null);
+    c.open(&main_file, main_src);
+
+    let syms = c.workspace_symbols("nested");
+    let names: Vec<&str> = syms.iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"NestedSubType"), "{names:?}");
+    assert!(names.contains(&"nested_subpackage_fn"), "{names:?}");
+    assert!(
+        syms.iter().all(|s| s["location"]["uri"] == uri(&sub_file)),
+        "{syms:?}"
+    );
+
+    let ignored = c.workspace_symbols("ignored_");
+    assert!(ignored.is_empty(), "{ignored:?}");
+
+    c.shutdown();
+}
+
+#[test]
+fn closing_dirty_manifest_or_cbi_restores_disk_state_in_open_docs() {
+    // 1. Unsaved `.cbi` edits are discarded when closed.
+    let dir = temp_dir("close_dirty_cbi");
+    let mut vm1 = colibri_runtime::Vm::builder().build();
+    vm1.register_fn("engine_add", |a: i64, b: i64| a + b)
+        .unwrap();
+    let disk_cbi = vm1.interface_text();
+    vm1.register_fn("engine_extra", |x: i64| x).unwrap();
+    let dirty_cbi = vm1.interface_text();
+    let cbi = write(&dir, "engine.cbi", &disk_cbi);
+    let main_src = "\
+fn main() {
+    let _ = engine_add(1, 2)
+    let _ = engine_extra(3)
+}
+";
+    let main = write(&dir, "main.colibri", main_src);
+    let mut c = Client::start(Some(&dir), json!({"interfaces": ["engine.cbi"]}));
+    c.open(&main, main_src);
+    assert!(
+        !c.diags(&main).is_empty(),
+        "engine_extra is missing on disk"
+    );
+
+    c.open(&cbi, &dirty_cbi);
+    assert!(c.diags(&main).is_empty(), "{:?}", c.diags(&main));
+
+    close(&mut c, &cbi);
+    assert!(
+        !c.diags(&main).is_empty(),
+        "closing dirty .cbi must restore disk diagnostics"
+    );
+    c.shutdown();
+
+    // 2. Unsaved `colibri.toml` edits are discarded when closed.
+    let dir = temp_dir("close_dirty_manifest");
+    write(&dir, "lib/colibri.toml", "[package]\nname = \"lib\"\n");
+    write(&dir, "lib/lib.colibri", "pub fn answer() -> int => 42\n");
+    let manifest = write(&dir, "app/colibri.toml", "[package]\nname = \"app\"\n");
+    let app_src = "import lib\nfn main() {\n    print(lib.answer())\n}\n";
+    let app_main = write(&dir, "app/main.colibri", app_src);
+
+    let mut c = Client::start(Some(&dir), Value::Null);
+    c.open(&app_main, app_src);
+    assert!(
+        !c.diags(&app_main).is_empty(),
+        "lib dependency missing on disk"
+    );
+
+    c.open(
+        &manifest,
+        "[package]\nname = \"app\"\n\n[dependencies]\nlib = { path = \"../lib\" }\n",
+    );
+    assert!(c.diags(&app_main).is_empty(), "{:?}", c.diags(&app_main));
+
+    close(&mut c, &manifest);
+    assert!(
+        !c.diags(&app_main).is_empty(),
+        "closing dirty colibri.toml must restore disk diagnostics"
+    );
+    c.shutdown();
+}

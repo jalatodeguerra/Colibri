@@ -27,7 +27,7 @@
 //!   `parse_query_map` gives a `Map` of the same, and the first value of a repeated key
 //!   stays. `format_query(pairs)` and `format_query_map(map)` write them back with `encode_form`.
 
-use colibri_runtime::{Bytes, Ctx, Error, TypedError, Vm};
+use colibri_runtime::{Bytes, Error, TypedError, Vm};
 
 use crate::errors::error_kind;
 use crate::plain;
@@ -637,22 +637,26 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         d.method(
             "query_param",
             ["name"],
-            |cx: &mut Ctx, u: &Url, name: String| -> Option<String> {
+            |u: &Url, name: String| -> Option<String> {
                 let q = u.query.as_deref()?;
-                let pairs = parse_query(q)
-                    .unwrap_or_else(|e| cx.raise(format!("Url.query_param: {}", e.message())));
-                pairs.into_iter().find(|(k, _)| *k == name).map(|(_, v)| v)
+                for pair in q.split('&').filter(|pair| !pair.is_empty()) {
+                    let (raw_key, raw_val) = pair.split_once('=').unwrap_or((pair, ""));
+                    if let Ok(key) = decode_text(raw_key, true)
+                        && key == name
+                    {
+                        return decode_text(raw_val, true).ok();
+                    }
+                }
+                None
             },
         );
         d.method_owned("with_path", ["path"], |u: Url, path: String| Url {
             path,
             ..u
         });
-        d.method_owned(
-            "with_query",
-            ["query"],
-            |u: Url, query: Option<String>| Url { query, ..u },
-        );
+        d.method_owned("with_query", ["query"], |u: Url, query: Option<String>| {
+            Url { query, ..u }
+        });
         d.method_owned(
             "with_fragment",
             ["fragment"],

@@ -641,6 +641,10 @@ fn variant_patterns_with_named_fields_and_rest() {
         "match cmd {\n    .Move(\n        dx: 0,\n        // ignore rest\n        ..,\n    ) => 1\n    .Move(/* any */ ..) => 2\n}\n",
         "match cmd {\n    .Move(\n        dx: 0,\n        // ignore rest\n        ..,\n    ) => 1\n    .Move(/* any */ ..) => 2\n}\n",
     );
+    check(
+        "match p {\n    Point {\n        x,\n        // ignore rest\n        ..\n    } => x\n}\n",
+        "match p {\n    Point {\n        x,\n        // ignore rest\n        ..,\n    } => x\n}\n",
+    );
 }
 
 #[test]
@@ -1114,4 +1118,3 @@ fn phase_3_1_surface_syntax_formats_and_roundtrips() {
         "import model.{self, A, B}\nimport other.{self as o, C}\n",
     );
 }
-

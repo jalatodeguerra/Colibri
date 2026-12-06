@@ -364,7 +364,7 @@ impl Agents {
             ),
             no_loopback: ureq::Agent::with_parts(
                 config(proxy),
-                ureq::unversioned::transport::DefaultConnector::default(),
+                NoLoopbackConnector::default(),
                 NoLoopback,
             ),
         }
@@ -383,19 +383,123 @@ impl Agents {
     }
 }
 
+fn strip_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+/// Parses an IPv4 address in canonical dotted-quad or legacy `inet_aton` forms (1-4 parts,
+/// decimal, `0x` hex, or `0`-prefixed octal).
+fn parse_ipv4_lenient(host: &str) -> Option<std::net::Ipv4Addr> {
+    if host.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if !(1..=4).contains(&parts.len()) {
+        return None;
+    }
+    let mut vals = [0u64; 4];
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            return None;
+        }
+        let val = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u64::from_str_radix(hex, 16).ok()?
+        } else if part.len() > 1 && part.starts_with('0') {
+            if !part.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+                return None;
+            }
+            u64::from_str_radix(part, 8).ok()?
+        } else {
+            if !part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            part.parse::<u64>().ok()?
+        };
+        vals[i] = val;
+    }
+    let addr = match parts.len() {
+        1 => {
+            if vals[0] > u64::from(u32::MAX) {
+                return None;
+            }
+            vals[0] as u32
+        }
+        2 => {
+            if vals[0] > 0xff || vals[1] > 0x00ff_ffff {
+                return None;
+            }
+            ((vals[0] as u32) << 24) | (vals[1] as u32)
+        }
+        3 => {
+            if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xffff {
+                return None;
+            }
+            ((vals[0] as u32) << 24) | ((vals[1] as u32) << 16) | (vals[2] as u32)
+        }
+        4 => {
+            if vals.iter().any(|&v| v > 0xff) {
+                return None;
+            }
+            ((vals[0] as u32) << 24)
+                | ((vals[1] as u32) << 16)
+                | ((vals[2] as u32) << 8)
+                | (vals[3] as u32)
+        }
+        _ => return None,
+    };
+    Some(std::net::Ipv4Addr::from(addr))
+}
+
 /// Whether a host of a URL (`Uri::host`: an IPv6 address keeps its brackets) is the machine
-/// itself: `localhost` and its subdomains, an IPv4 address in `127.0.0.0/8` and `::1`.
+/// itself: `localhost` and its subdomains, an IPv4 address in `127.0.0.0/8` (including legacy
+/// forms) and `::1`.
 fn is_loopback(host: &str) -> bool {
     let host = host.trim_end_matches('.');
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
+    let bare = strip_brackets(host);
     if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
         return ip.to_canonical().is_loopback();
     }
+    if let Some(ip) = parse_ipv4_lenient(bare) {
+        return ip.is_loopback();
+    }
     let host = host.to_ascii_lowercase();
     host == "localhost" || host.ends_with(".localhost")
+}
+
+/// Whether a host of a URL is an unspecified address (`0.0.0.0`, `[::]`, `[::ffff:0.0.0.0]`, etc.).
+fn is_unspecified(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    let bare = strip_brackets(host);
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return ip.to_canonical().is_unspecified();
+    }
+    if let Some(ip) = parse_ipv4_lenient(bare) {
+        return ip.is_unspecified();
+    }
+    false
+}
+
+/// Whether a host literal must be blocked when `allow_loopback` is false (both loopback and
+/// unspecified addresses).
+fn is_blocked_host(host: &str) -> bool {
+    is_loopback(host) || is_unspecified(host)
+}
+
+/// Whether a resolved IP address must be blocked when `allow_loopback` is false.
+fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+    let canonical = ip.to_canonical();
+    canonical.is_loopback() || canonical.is_unspecified()
+}
+
+fn refuse_loopback(host: &str) -> ureq::Error {
+    ureq::Error::Io(std::io::Error::other(format!(
+        "requests to loopback address `{host}` are not allowed"
+    )))
 }
 
 /// The resolver of the agent that never uses a proxy: it gives the addresses of the machine
@@ -435,8 +539,9 @@ impl ureq::unversioned::resolver::Resolver for LoopbackOnly {
     }
 }
 
-/// The resolver used when `Client.set_allow_loopback(false)` is active: refuses loopback hosts and
-/// any name that resolves to a loopback address (including via redirects).
+/// The resolver used when `Client.set_allow_loopback(false)` is active: refuses loopback or
+/// unspecified hosts and any name that resolves to a loopback or unspecified address (including
+/// via redirects).
 #[derive(Debug)]
 struct NoLoopback;
 
@@ -448,72 +553,199 @@ impl ureq::unversioned::resolver::Resolver for NoLoopback {
         timeout: ureq::unversioned::transport::NextTimeout,
     ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
         let host = uri.host().unwrap_or_default();
-        let refuse = || {
-            ureq::Error::Io(std::io::Error::other(format!(
-                "requests to loopback address `{host}` are not allowed"
-            )))
-        };
-        if is_loopback(host) {
-            return Err(refuse());
+        if is_blocked_host(host) {
+            return Err(refuse_loopback(host));
         }
         let found = ureq::unversioned::resolver::DefaultResolver::default()
             .resolve(uri, config, timeout)?;
         let mut only = self.empty();
         for addr in found.iter() {
-            if addr.ip().to_canonical().is_loopback() {
-                return Err(refuse());
+            if is_blocked_ip(addr.ip()) {
+                return Err(refuse_loopback(host));
             }
             only.push(*addr);
         }
         if only.is_empty() {
-            Err(refuse())
+            Err(refuse_loopback(host))
         } else {
             Ok(only)
         }
     }
 }
 
+/// The connector used when `Client.set_allow_loopback(false)` is active: enforces the
+/// loopback/unspecified check on every target hop even when an HTTP/HTTPS proxy is configured
+/// (where ureq skips calling `Resolver::resolve` on the target URI), while still allowing
+/// connections to a local proxy (e.g. `127.0.0.1`) itself.
+#[derive(Debug, Default)]
+struct NoLoopbackConnector {
+    inner: Arc<ureq::unversioned::transport::DefaultConnector>,
+    default_resolver: ureq::unversioned::resolver::DefaultResolver,
+}
+
+impl NoLoopbackConnector {
+    fn check_target_uri(
+        &self,
+        uri: &ureq::http::Uri,
+        resolve_dns: bool,
+    ) -> Result<(), ureq::Error> {
+        let host = uri.host().unwrap_or_default();
+        if is_blocked_host(host) {
+            return Err(refuse_loopback(host));
+        }
+        if resolve_dns {
+            let port = uri.port_u16().unwrap_or_else(|| {
+                if uri
+                    .scheme_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+                {
+                    443
+                } else {
+                    80
+                }
+            });
+            let bare = strip_brackets(host.trim_end_matches('.'));
+            if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(bare, port)) {
+                for addr in addrs {
+                    if is_blocked_ip(addr.ip()) {
+                        return Err(refuse_loopback(host));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ureq::unversioned::transport::Connector<()> for NoLoopbackConnector {
+    type Out = Box<dyn ureq::unversioned::transport::Transport>;
+
+    fn connect(
+        &self,
+        details: &ureq::unversioned::transport::ConnectionDetails,
+        chained: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        let via_proxy = details
+            .config
+            .proxy()
+            .is_some_and(|p| !p.is_no_proxy(details.uri));
+        if via_proxy {
+            self.check_target_uri(details.uri, true)?;
+            type ConnectorFn = Arc<
+                dyn Fn(
+                        &ureq::unversioned::transport::ConnectionDetails,
+                    )
+                        -> Result<Box<dyn ureq::unversioned::transport::Transport>, ureq::Error>
+                    + Send
+                    + Sync,
+            >;
+            let inner = Arc::clone(&self.inner);
+            let run_connector: ConnectorFn =
+                Arc::new(move |d| inner.connect(d, None)?.ok_or(ureq::Error::ConnectionFailed));
+            let proxied_details = ureq::unversioned::transport::ConnectionDetails {
+                uri: details.uri,
+                addrs: details.addrs.clone(),
+                config: details.config,
+                request_level: details.request_level,
+                resolver: &self.default_resolver,
+                now: details.now,
+                timeout: details.timeout,
+                current_time: details.current_time.clone(),
+                run_connector,
+                register_shutdown: details.register_shutdown.clone(),
+            };
+            self.inner.connect(&proxied_details, chained)
+        } else {
+            self.check_target_uri(details.uri, false)?;
+            for addr in details.addrs.iter() {
+                if is_blocked_ip(addr.ip()) {
+                    return Err(refuse_loopback(details.uri.host().unwrap_or_default()));
+                }
+            }
+            self.inner.connect(details, chained)
+        }
+    }
+}
+
+/// Whether `authority` looks like `user:non_port_password` (contains a `:` outside IPv6
+/// brackets whose suffix is not a valid port number `0..=65535`), indicating unencoded `/`, `?`,
+/// or `#` inside a password before `@`.
+fn looks_like_userinfo_colon(before_sep: &str) -> bool {
+    if before_sep.starts_with('[') {
+        return false;
+    }
+    let Some((_, suffix)) = before_sep.split_once(':') else {
+        return false;
+    };
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    suffix.parse::<u16>().is_err()
+}
+
 /// Strips `userinfo@` from a URL before placing it in an error message so credentials are never
-/// leaked in logs or error strings.
+/// leaked in logs or error strings. Handles `scheme://...`, protocol-relative `//...`, and
+/// passwords containing unencoded `/`, `?`, or `#`.
 fn redact_url(url: &str) -> String {
-    let Some(scheme_end) = url.find("://") else {
+    let auth_start = if url.starts_with("//") {
+        2
+    } else if let Some(scheme_end) = url.find("://") {
+        let scheme = &url[..scheme_end];
+        if scheme.is_empty() || scheme.contains(['/', '?', '#', '@']) {
+            return url.to_string();
+        }
+        scheme_end + 3
+    } else {
         return url.to_string();
     };
-    let auth_start = scheme_end + 3;
     let rest = &url[auth_start..];
-    let auth_end = auth_start + rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &url[auth_start..auth_end];
-    let Some(at_rel) = authority.rfind('@') else {
+    let sep_rel = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..sep_rel];
+    let at_rel = if let Some(at) = authority.rfind('@') {
+        at
+    } else if looks_like_userinfo_colon(authority)
+        && let Some(at) = rest.find('@')
+    {
+        at
+    } else {
         return url.to_string();
     };
     let mut out = String::with_capacity(url.len() - (at_rel + 1));
     out.push_str(&url[..auth_start]);
-    out.push_str(&url[auth_start + at_rel + 1..]);
+    out.push_str(&rest[at_rel + 1..]);
     out
 }
 
-fn can_reserve(cx: &mut Ctx, bytes: usize) -> bool {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        cx.reserve_memory(bytes);
-    }))
-    .is_ok()
+/// Redacts credentials in any URLs embedded within an error message string.
+fn redact_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token = &rest[..end];
+        if token.contains("://") || token.starts_with("//") {
+            out.push_str(&redact_url(token));
+        } else {
+            out.push_str(token);
+        }
+        rest = &rest[end..];
+        let ws_end = rest
+            .find(|c: char| !c.is_whitespace())
+            .unwrap_or(rest.len());
+        out.push_str(&rest[..ws_end]);
+        rest = &rest[ws_end..];
+    }
+    out
 }
 
-fn reserve_headroom(cx: &mut Ctx, max_cap: usize) -> Option<usize> {
-    if can_reserve(cx, max_cap) {
-        return None;
-    }
-    let mut lo = 0usize;
-    let mut hi = max_cap;
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if can_reserve(cx, mid) {
-            lo = mid;
-        } else {
-            hi = mid - 1;
+fn format_ureq_error(e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::BadUri(v) => format!("bad uri: {}", redact_text(v)),
+        ureq::Error::RequireHttpsOnly(v) => {
+            format!("require https only: {}", redact_url(v))
         }
+        other => redact_text(&other.to_string()),
     }
-    Some(lo)
 }
 
 /// The headers of a response as the script sees them: names lowercased, a header sent several
@@ -590,8 +822,8 @@ fn open_with(
     }
     let request = builder
         .body(body.unwrap_or_default())
-        .map_err(|e| fail(classify_build(&e), &e))?;
-    if !cfg.allow_loopback && request.uri().host().is_some_and(is_loopback) {
+        .map_err(|e| fail(classify_build(&e), &redact_text(&e.to_string())))?;
+    if !cfg.allow_loopback && request.uri().host().is_some_and(is_blocked_host) {
         return Err(fail(
             Kind::Other,
             &format!(
@@ -612,7 +844,9 @@ fn open_with(
         .timeout_recv_body(None)
         .max_redirects(cfg.max_redirects)
         .build();
-    let response = agent.run(request).map_err(|e| fail(classify(&e), &e))?;
+    let response = agent
+        .run(request)
+        .map_err(|e| fail(classify(&e), &format_ureq_error(&e)))?;
     Ok(Opened {
         status: i64::from(response.status().as_u16()),
         headers: header_map(&response),
@@ -685,8 +919,8 @@ fn perform_with(
     }
     let request = builder
         .body(body.unwrap_or_default())
-        .map_err(|e| fail(classify_build(&e), &e))?;
-    if !cfg.allow_loopback && request.uri().host().is_some_and(is_loopback) {
+        .map_err(|e| fail(classify_build(&e), &redact_text(&e.to_string())))?;
+    if !cfg.allow_loopback && request.uri().host().is_some_and(is_blocked_host) {
         return Err(fail(
             Kind::Other,
             &format!(
@@ -702,7 +936,9 @@ fn perform_with(
         .timeout_global(cfg.timeout)
         .max_redirects(cfg.max_redirects)
         .build();
-    let mut response = agent.run(request).map_err(|e| fail(classify(&e), &e))?;
+    let mut response = agent
+        .run(request)
+        .map_err(|e| fail(classify(&e), &format_ureq_error(&e)))?;
     let status = i64::from(response.status().as_u16());
     let out_headers = header_map(&response);
     let hard_limit = cfg.max_bytes.saturating_add(1);
@@ -741,16 +977,11 @@ fn run_with_agents(
     headers: &BTreeMap<String, String>,
     body: Option<Vec<u8>>,
 ) -> Result<Raw, TypedError> {
-    let probe_cap = usize::try_from(cfg.max_bytes)
-        .unwrap_or(usize::MAX)
-        .min(MAX_BODY as usize)
-        .saturating_mul(2);
-    let mem_cap = reserve_headroom(cx, probe_cap).map(|h| (h / 2).saturating_add(1));
+    let mem_cap = cx.memory_headroom().map(|h| (h / 2).saturating_add(1));
     let (method, url, headers) = (method.to_string(), url.to_string(), headers.clone());
     // On a background thread: inside a coroutine only this coroutine waits.
-    let raw = cx.run_async(move || {
-        perform_with(&agents, cfg, mem_cap, &method, &url, &headers, body)
-    })?;
+    let raw =
+        cx.run_async(move || perform_with(&agents, cfg, mem_cap, &method, &url, &headers, body))?;
     // The body was read on another thread, outside the `Vm`'s account; it is about to be copied
     // into a Colibri value.
     cx.reserve_memory(raw.body.len().saturating_mul(2));
@@ -1025,7 +1256,9 @@ fn run_stream_with_cfg(
         let own = Agents::new(proxy_env.to_proxy());
         open_with(&own, cfg, &m, &u, &h, body)
     })?;
-    let feed = Feed::new(Some(STREAM_BUFFER));
+    let headroom = cx.memory_headroom();
+    let stream_cap = headroom.map_or(STREAM_BUFFER, |h| STREAM_BUFFER.min(h));
+    let feed = Feed::new_with_mem_cap(Some(stream_cap), headroom);
     let reader = Arc::clone(&feed);
     // The thread starts here and not in the job: a coroutine cancelled while it waited for the
     // head drops the `Opened` unread, which closes the connection, and nothing is left running.
@@ -1273,7 +1506,7 @@ impl HostType for Client {
         d.show(|c| {
             let inner = c.inner.lock().unwrap_or_else(PoisonError::into_inner);
             match &inner.base_url {
-                Some(base) => format!("<Client {base}>"),
+                Some(base) => format!("<Client {}>", redact_url(base)),
                 None => "<Client>".to_string(),
             }
         });
@@ -1292,14 +1525,10 @@ impl HostType for Client {
             },
         )
         .no_await();
-        d.method(
-            "remove_header",
-            ["name"],
-            |this: &Client, name: String| {
-                let mut inner = this.inner.lock().unwrap_or_else(PoisonError::into_inner);
-                inner.headers.retain(|k, _| !k.eq_ignore_ascii_case(&name));
-            },
-        )
+        d.method("remove_header", ["name"], |this: &Client, name: String| {
+            let mut inner = this.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.headers.retain(|k, _| !k.eq_ignore_ascii_case(&name));
+        })
         .no_await();
         d.method(
             "set_timeout",
@@ -1503,21 +1732,22 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     // A `BytesResponse` as a `Response`: the body decoded as text, lossily.
     needs(
         Cap::Net,
-        m.register_fn_named("to_text", ["response"], |cx: &mut Ctx, response: BytesResponse| {
-            cx.reserve_memory(response.body.len().saturating_mul(2));
-            Response {
-                status: response.status,
-                headers: response.headers,
-                body: String::from_utf8_lossy(&response.body).into_owned(),
-            }
-        }),
+        m.register_fn_named(
+            "to_text",
+            ["response"],
+            |cx: &mut Ctx, response: BytesResponse| {
+                cx.reserve_memory(response.body.len().saturating_mul(2));
+                Response {
+                    status: response.status,
+                    headers: response.headers,
+                    body: String::from_utf8_lossy(&response.body).into_owned(),
+                }
+            },
+        ),
     )?;
     // A reusable client with its own connection pool, base URL, headers and limits.
     m.register_type::<Client>()?;
-    needs(
-        Cap::Net,
-        m.register_fn_named("client", [], Client::new),
-    )?;
+    needs(Cap::Net, m.register_fn_named("client", [], Client::new))?;
     needs(
         Cap::Net,
         m.register_fn_named("options", [], Options::default),
@@ -1813,10 +2043,37 @@ mod tests {
             "https://api.example.com:8443/v1"
         );
         assert_eq!(
+            redact_url("//user:secret@example.com/path?q=1"),
+            "//example.com/path?q=1"
+        );
+        assert_eq!(
+            redact_url("http://user:p/ass@example.com/path?email=a@b"),
+            "http://example.com/path?email=a@b"
+        );
+        assert_eq!(
+            redact_url("http://user:p?a=1@example.com/path"),
+            "http://example.com/path"
+        );
+        assert_eq!(
+            redact_url("http://user:p#frag@example.com/path"),
+            "http://example.com/path"
+        );
+        assert_eq!(
+            redact_url("http://example.com:8080/@alice/posts"),
+            "http://example.com:8080/@alice/posts"
+        );
+        assert_eq!(
             redact_url("http://example.com/user@host?email=a@b"),
             "http://example.com/user@host?email=a@b"
         );
         assert_eq!(redact_url("not a url"), "not a url");
+
+        let bad_uri =
+            ureq::Error::BadUri("//alice:hunter2@example.com/path is missing scheme".into());
+        let formatted = format_ureq_error(&bad_uri);
+        assert!(!formatted.contains("alice"), "{formatted}");
+        assert!(!formatted.contains("hunter2"), "{formatted}");
+        assert!(formatted.contains("//example.com/path"), "{formatted}");
 
         let agents = Agents::new(None);
         let err = get_through(&agents, "http://alice:hunter2@127.0.0.1:1/secret")
@@ -1826,6 +2083,64 @@ mod tests {
         assert!(!msg.contains("alice"), "{msg}");
         assert!(!msg.contains("hunter2"), "{msg}");
         assert!(msg.contains("http://127.0.0.1:1/secret"), "{msg}");
+    }
+
+    #[test]
+    fn client_show_redacts_base_url_credentials() {
+        let out = colibri_runtime::SharedBuffer::new();
+        let mut vm = Vm::builder()
+            .stdout(Box::new(out.clone()))
+            .allow(Cap::Net)
+            .build();
+        crate::install(&mut vm).unwrap();
+        vm.load_source(
+            "app/main.colibri",
+            r#"import http
+fn main() {
+    let c = http.client()
+    print(c)
+    c.set_base_url("https://alice:hunter2@api.example.com/v1")
+    print(c)
+}
+"#,
+        )
+        .unwrap();
+        vm.run_main().unwrap();
+        let rendered = out.contents();
+        assert!(!rendered.contains("alice"), "{rendered}");
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+        assert_eq!(rendered, "<Client>\n<Client https://api.example.com/v1>\n");
+    }
+
+    #[test]
+    fn legacy_ipv4_and_unspecified_hosts_are_blocked() {
+        for host in [
+            "127.1",
+            "127.0.1",
+            "2130706433",
+            "0x7f000001",
+            "0177.0.0.1",
+            "017700000001",
+            "0.0.0.0",
+            "0",
+            "0.0",
+            "[::]",
+            "[0:0:0:0:0:0:0:0]",
+            "[::ffff:0.0.0.0]",
+            "[::ffff:127.0.0.1]",
+        ] {
+            assert!(is_blocked_host(host), "{host}");
+        }
+        assert!(is_loopback("127.1"));
+        assert!(is_loopback("2130706433"));
+        assert!(is_loopback("0x7f000001"));
+        assert!(!is_loopback("0.0.0.0"));
+        assert!(!is_loopback("[::]"));
+        assert!(is_unspecified("0.0.0.0"));
+        assert!(is_unspecified("[::]"));
+        assert!(is_unspecified("[::ffff:0.0.0.0]"));
+        assert!(!is_blocked_host("example.com"));
+        assert!(!is_blocked_host("1.2.3.4"));
     }
 
     #[test]

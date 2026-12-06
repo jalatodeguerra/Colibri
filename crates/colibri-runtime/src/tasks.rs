@@ -356,6 +356,7 @@ struct Queue {
     draining: bool,
     active: usize,
     epoch: u64,
+    cached_isolates: usize,
 }
 
 pub(crate) struct Shared {
@@ -541,6 +542,7 @@ impl TaskPool {
                     draining: false,
                     active: 0,
                     epoch: 0,
+                    cached_isolates: 0,
                 }),
                 wake: Condvar::new(),
                 drained: Condvar::new(),
@@ -669,7 +671,7 @@ impl TaskPool {
         self.shared.wake.notify_all();
         {
             let mut queue = lock(&self.shared.queue);
-            while queue.active > 0 {
+            while queue.active > 0 || queue.cached_isolates > 0 {
                 queue = self
                     .shared
                     .drained
@@ -983,12 +985,63 @@ impl Drop for Alive<'_> {
     }
 }
 
+struct CachedIsolate<'a> {
+    shared: &'a Shared,
+    temporary: bool,
+    inner: Option<(Vm, Arc<ProgramImage>, u64)>,
+}
+
+impl<'a> CachedIsolate<'a> {
+    fn new(shared: &'a Shared, temporary: bool) -> Self {
+        Self {
+            shared,
+            temporary,
+            inner: None,
+        }
+    }
+
+    fn as_ref(&self) -> Option<&(Vm, Arc<ProgramImage>, u64)> {
+        self.inner.as_ref()
+    }
+
+    fn as_mut(&mut self) -> Option<&mut (Vm, Arc<ProgramImage>, u64)> {
+        self.inner.as_mut()
+    }
+
+    fn set(&mut self, vm: Vm, image: Arc<ProgramImage>, hash: u64) {
+        debug_assert!(self.inner.is_none());
+        self.inner = Some((vm, image, hash));
+        if !self.temporary {
+            lock(&self.shared.queue).cached_isolates += 1;
+        }
+    }
+
+    fn clear(&mut self) {
+        if let Some(old) = self.inner.take() {
+            let _ = catch_unwind(AssertUnwindSafe(move || drop(old)));
+            if !self.temporary {
+                let mut queue = lock(&self.shared.queue);
+                queue.cached_isolates -= 1;
+                if queue.active == 0 && queue.cached_isolates == 0 {
+                    self.shared.drained.notify_all();
+                }
+            }
+        }
+    }
+}
+
+impl Drop for CachedIsolate<'_> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 /// The loop of a pool thread.
 /// A `temporary` thread (started by a join, see [`Shared::make_room`]) ends when it finds no job.
 fn worker_main(shared: &Arc<Shared>, cfg: &WorkerCfg, stats: &PoolStats, temporary: bool) {
     let _alive = Alive(stats);
     // The isolate of this thread, and the image it was built from.
-    let mut isolate: Option<(Vm, Arc<ProgramImage>, u64)> = None;
+    let mut isolate = CachedIsolate::new(shared, temporary);
     worker_loop(shared, cfg, stats, temporary, &mut isolate);
     // The pool is closing. An isolate that tracked its objects says what it leaks, once its
     // program has ended; the `Vm` that owns the pool collects the reports.
@@ -1003,6 +1056,7 @@ fn worker_main(shared: &Arc<Shared>, cfg: &WorkerCfg, stats: &PoolStats, tempora
             lock(&shared.leaks).extend(found);
         }
     }
+    isolate.clear();
 }
 
 struct ActiveGuard<'a>(&'a Shared);
@@ -1011,7 +1065,7 @@ impl Drop for ActiveGuard<'_> {
     fn drop(&mut self) {
         let mut queue = lock(&self.0.queue);
         queue.active -= 1;
-        if queue.active == 0 {
+        if queue.active == 0 && queue.cached_isolates == 0 {
             self.0.drained.notify_all();
         }
     }
@@ -1023,7 +1077,7 @@ fn worker_loop(
     cfg: &WorkerCfg,
     stats: &PoolStats,
     temporary: bool,
-    isolate: &mut Option<(Vm, Arc<ProgramImage>, u64)>,
+    isolate: &mut CachedIsolate<'_>,
 ) {
     // The image this thread failed to build an isolate from, and why: the tasks that wait for the
     // same image fail alike without another full check.
@@ -1040,7 +1094,7 @@ fn worker_loop(
             if queue.epoch != seen_epoch {
                 seen_epoch = queue.epoch;
                 drop(queue);
-                *isolate = None;
+                isolate.clear();
                 failed = None;
                 queue = lock(&shared.queue);
                 continue;
@@ -1085,7 +1139,7 @@ fn worker_loop(
             ..
         } = job;
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            let stale = match &*isolate {
+            let stale = match isolate.as_ref() {
                 Some((_, built, built_hash)) => !Arc::ptr_eq(built, &image) || *built_hash != hash,
                 None => true,
             };
@@ -1101,12 +1155,12 @@ fn worker_loop(
                 }
                 // The old isolate goes first: its program and its host state are freed before the
                 // new one is built.
-                *isolate = None;
+                isolate.clear();
                 match Vm::build_worker(cfg, &image, hash, shared) {
                     Ok(vm) => {
                         stats.builds.fetch_add(1, Ordering::SeqCst);
                         failed = None;
-                        *isolate = Some((vm, Arc::clone(&image), hash));
+                        isolate.set(vm, Arc::clone(&image), hash);
                     }
                     Err(why) => {
                         stats.failed_builds.fetch_add(1, Ordering::SeqCst);
@@ -1125,7 +1179,7 @@ fn worker_loop(
             Err(payload) => {
                 // A Rust panic in the engine: the isolate cannot be trusted, so the next task
                 // builds a new one.
-                *isolate = None;
+                isolate.clear();
                 Err(TaskFailure::Internal(format!(
                     "the worker panicked: {}",
                     crate::host::payload_message(payload.as_ref())

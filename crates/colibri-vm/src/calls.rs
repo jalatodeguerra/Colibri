@@ -658,7 +658,9 @@ fn sum_i(a: int, b: int) -> int => combine(a, b)
                 fields: vec![Value::Int(x)].into(),
             }))
         };
-        let old_res = m.enter(&mut fiber, Rc::clone(&old), vec![mk_v(3), mk_v(4)]).0;
+        let old_res = m
+            .enter(&mut fiber, Rc::clone(&old), vec![mk_v(3), mk_v(4)])
+            .0;
         let Value::Struct(st) = old_res.expect("old chunk runs") else {
             panic!("expected struct");
         };
@@ -691,8 +693,12 @@ fn call_keep() -> int => keep()
         m.load(&p1);
         let mut fiber = VmFiber::new();
         m.run_module(&mut fiber).expect("module runs");
-        m.call(&mut fiber, p1.fn_by_name("setup").unwrap(), vec![Value::Int(10)])
-            .expect("setup runs");
+        m.call(
+            &mut fiber,
+            p1.fn_by_name("setup").unwrap(),
+            vec![Value::Int(10)],
+        )
+        .expect("setup runs");
         let call_keep = p1.fn_by_name("call_keep").unwrap();
         let r = m.call(&mut fiber, call_keep, vec![]).expect("v1 runs");
         assert!(matches!(r, Value::Int(11)), "{r:?}");
@@ -762,9 +768,13 @@ fn run_bump(n: int) -> int {{
         let run_bump = p1.fn_by_name("run_bump").expect("run_bump");
 
         // Warmup with 3 distinct concrete types populates 3 slots in both CallBound & CallIfaceInout.
-        let r = m.call(&mut fiber, run_all, vec![Value::Int(2)]).expect("runs");
+        let r = m
+            .call(&mut fiber, run_all, vec![Value::Int(2)])
+            .expect("runs");
         assert!(matches!(r, Value::Int(22)), "{r:?}");
-        let rb = m.call(&mut fiber, run_bump, vec![Value::Int(2)]).expect("runs");
+        let rb = m
+            .call(&mut fiber, run_bump, vec![Value::Int(2)])
+            .expect("runs");
         assert!(matches!(rb, Value::Int(12)), "{rb:?}");
 
         let old_area = m.chunk_of(get_area).expect("exists").expect("compiles");
@@ -787,7 +797,9 @@ fn run_bump(n: int) -> int {{
         // Subsequent calls across all 3 types hit the 3 cached slots without replacements/misses.
         for n in [3, 4, 5] {
             let expected = n * n + n * (n + 1) + 3 * n * n;
-            let r = m.call(&mut fiber, run_all, vec![Value::Int(n)]).expect("runs");
+            let r = m
+                .call(&mut fiber, run_all, vec![Value::Int(n)])
+                .expect("runs");
             assert!(matches!(r, Value::Int(x) if x == expected), "{r:?}");
             assert_eq!(iface_cache_of(&old_area), (warm_slots, 0));
 

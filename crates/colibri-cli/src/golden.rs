@@ -156,7 +156,10 @@ fn wanted_in(located: &str, wanted: &str) -> bool {
 fn push_with_help(out: &mut Vec<(usize, String)>, line: usize, text: &str) {
     match text.split_once("// help:") {
         Some((message, help)) => {
-            out.push((line, format!("{}{HELP_MARK}{}", message.trim(), help.trim())));
+            out.push((
+                line,
+                format!("{}{HELP_MARK}{}", message.trim(), help.trim()),
+            ));
         }
         None => out.push((line, text.trim().to_string())),
     }
@@ -1286,7 +1289,10 @@ mod tests {
         assert!(bad_cap.caps.is_empty());
         assert_eq!(bad_cap.malformed.len(), 1);
         assert!(bad_cap.malformed[0].contains("unknown capability"));
-        let outcome = run_golden(Path::new("bad_cap.colibri"), "// caps: bogus\nfn main() {}\n");
+        let outcome = run_golden(
+            Path::new("bad_cap.colibri"),
+            "// caps: bogus\nfn main() {}\n",
+        );
         assert!(check(&bad_cap, &outcome).is_err());
 
         let big_leaks = parse_directives("// leaks: Node x10001\nfn main() {}\n");

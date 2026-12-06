@@ -393,9 +393,7 @@ mod tests {
 
     #[test]
     fn stop_shuts_down_a_running_program_and_runs_defers() {
-        let bytes = source_pack(
-            "fn main() {\n    defer print(\"bye\")\n    wait(10.0)\n}\n",
-        );
+        let bytes = source_pack("fn main() {\n    defer print(\"bye\")\n    wait(10.0)\n}\n");
         let out = Rc::new(RefCell::new(String::new()));
         let err = Rc::new(RefCell::new(String::new()));
         let mut runner = Runner::start(&bytes, Box::new(Capture(Rc::clone(&out), Rc::clone(&err))));

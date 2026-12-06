@@ -81,8 +81,7 @@ impl<'a> RecordingFs<'a> {
     /// the text of its last read). Two spellings of one path (`a/./b`, `a/b`) are one file.
     pub fn into_files(self) -> Vec<Recorded> {
         let mut out: Vec<Recorded> = Vec::new();
-        let mut index: std::collections::HashMap<PathBuf, usize> =
-            std::collections::HashMap::new();
+        let mut index: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
         for read in self.reads.into_inner() {
             let key = normalize(&read.path);
             match index.entry(key) {

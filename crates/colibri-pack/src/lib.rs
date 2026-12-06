@@ -286,22 +286,29 @@ impl Pack {
         let mut payload_len = 16u64
             .checked_add(head_len_u64)
             .ok_or_else(|| "the program's payload is too large".to_string())?;
-        out.write_all(&head_len).map_err(io)?;
-        out.write_all(&head).map_err(io)?;
-        out.write_all(&sum.finish().to_le_bytes()).map_err(io)?;
         for asset in &self.assets {
             payload_len = payload_len
                 .checked_add(asset.len)
                 .ok_or_else(|| "the program's payload is too large".to_string())?;
+            if matches!(asset.data, AssetData::Packed { .. }) {
+                return Err(format!(
+                    "the asset `{}` was read from a built program and has no bytes to write",
+                    asset.path
+                ));
+            }
+        }
+        runner_len
+            .checked_add(payload_len)
+            .and_then(|n| n.checked_add(TRAILER_LEN as u64))
+            .ok_or_else(|| "the program's payload is too large".to_string())?;
+        out.write_all(&head_len).map_err(io)?;
+        out.write_all(&head).map_err(io)?;
+        out.write_all(&sum.finish().to_le_bytes()).map_err(io)?;
+        for asset in &self.assets {
             match &asset.data {
                 AssetData::Held(bytes) => out.write_all(bytes).map_err(io)?,
                 AssetData::Disk { .. } => disk(asset, out)?,
-                AssetData::Packed { .. } => {
-                    return Err(format!(
-                        "the asset `{}` was read from a built program and has no bytes to write",
-                        asset.path
-                    ));
-                }
+                AssetData::Packed { .. } => unreachable!("checked above"),
             }
         }
         out.write_all(MAGIC).map_err(io)?;
@@ -370,6 +377,9 @@ impl Pack {
     /// assets are `region_len` bytes after it.
     pub fn decode_head(head: &[u8], region_len: u64) -> Result<Pack, String> {
         let damaged = |what: &str| format!("the program's data is damaged ({what})");
+        if head.len() < 16 {
+            return Err(damaged("it is cut short"));
+        }
         let (covered, sum) = head.split_at(head.len() - 8);
         let want = u64::from_le_bytes(sum.try_into().expect("eight bytes"));
         if checksum(covered) != want {
@@ -661,7 +671,33 @@ mod tests {
             },
         ];
         let mut out = Vec::new();
-        let err = pack.write_with(&mut out, 0, &mut |_, _| Ok(())).unwrap_err();
+        let err = pack
+            .write_with(&mut out, 0, &mut |_, _| Ok(()))
+            .unwrap_err();
         assert!(err.contains("too large"), "{err}");
+        assert!(
+            out.is_empty(),
+            "nothing should be written before overflow check"
+        );
+
+        let plain = sample();
+        let mut out2 = Vec::new();
+        let err2 = plain
+            .write_with(&mut out2, u64::MAX - 10, &mut |_, _| Ok(()))
+            .unwrap_err();
+        assert!(err2.contains("too large"), "{err2}");
+        assert!(
+            out2.is_empty(),
+            "nothing should be written before runner+payload+trailer check"
+        );
+    }
+
+    #[test]
+    fn decode_head_rejects_slices_shorter_than_16_bytes() {
+        for len in [0usize, 1, 7, 8, 15] {
+            let bytes = vec![0u8; len];
+            let err = Pack::decode_head(&bytes, 0).unwrap_err();
+            assert!(err.contains("cut short"), "len {len}: {err}");
+        }
     }
 }

@@ -848,7 +848,9 @@ impl Decoder<'_, '_> {
                 if *ty == Ty::F32 {
                     let narrowed = value as f32;
                     if !narrowed.is_finite() {
-                        return Err(format!("json: at `{at}`: the number {text} is out of range"));
+                        return Err(format!(
+                            "json: at `{at}`: the number {text} is out of range"
+                        ));
                     }
                     Ok(Value::f32(narrowed))
                 } else {
@@ -1091,13 +1093,7 @@ impl Decoder<'_, '_> {
         }
     }
 
-    fn adt(
-        &mut self,
-        json: &Json,
-        id: TypeId,
-        args: &[Ty],
-        at: &At<'_>,
-    ) -> Result<Value, String> {
+    fn adt(&mut self, json: &Json, id: TypeId, args: &[Ty], at: &At<'_>) -> Result<Value, String> {
         let defs = Rc::clone(&self.defs);
         let Some(def) = defs.get(id.0 as usize) else {
             return Err(self.unsupported(format!("json: at `{at}`: cannot decode this type")));

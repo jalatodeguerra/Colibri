@@ -127,8 +127,9 @@ impl<R: Read + Seek> AssetSource for PackAssets<R> {
             AssetError::Other(format!("cannot read the program's data: {}", io_reason(&e)))
         };
         // `len` was checked against the size of the file when the pack was read.
-        let n = usize::try_from(len)
-            .map_err(|_| AssetError::Other("the asset is too large for this machine".to_string()))?;
+        let n = usize::try_from(len).map_err(|_| {
+            AssetError::Other("the asset is too large for this machine".to_string())
+        })?;
         let mut data = Vec::new();
         data.try_reserve_exact(n)
             .map_err(|_| AssetError::Other("not enough memory to read the asset".to_string()))?;
@@ -213,7 +214,9 @@ fn read_bytes(cx: &mut Ctx, path: &str) -> Result<Vec<u8>, TypedError> {
         cx.reserve_memory(usize::try_from(len).unwrap_or(usize::MAX).saturating_mul(2));
     }
     let bytes = match cx.state_mut::<State>().and_then(|s| s.assets.as_mut()) {
-        Some(source) => source.read(path).map_err(|e| failed("read asset", path, e))?,
+        Some(source) => source
+            .read(path)
+            .map_err(|e| failed("read asset", path, e))?,
         None => return Err(no_source("read asset", path)),
     };
     if known_size.is_none() {

@@ -654,8 +654,14 @@ fn value_struct_methods_and_doc_comments_work_end_to_end() {
         .unwrap();
 
     let text = vm.interface_text();
-    assert!(text.contains("/// A 2D point exported by value with methods.\nstruct Point2"), "{text}");
-    assert!(text.contains("/// Builds a point at `(x, y)`.\n    fn new(x: f32, y: f32) -> Point2"), "{text}");
+    assert!(
+        text.contains("/// A 2D point exported by value with methods.\nstruct Point2"),
+        "{text}"
+    );
+    assert!(
+        text.contains("/// Builds a point at `(x, y)`.\n    fn new(x: f32, y: f32) -> Point2"),
+        "{text}"
+    );
     assert!(text.contains("/// Translates the point by `(dx, dy)`.\n    fn translated(self, dx: f32, dy: f32) -> Point2"), "{text}");
     assert!(text.contains("/// Computes a greeting with optional defaults.\nfn format_greeting(who: str, times: int = 2, prefix: Option[str] = none) -> str"), "{text}");
 
@@ -676,7 +682,10 @@ fn main() {
     )
     .unwrap_or_else(|e| panic!("{}", e.render(false)));
     vm.run_main().unwrap();
-    assert_eq!(out.contents(), "25.0 4.0 2.0\nhi: colibri,colibri\nyo: rust\n");
+    assert_eq!(
+        out.contents(),
+        "25.0 4.0 2.0\nhi: colibri,colibri\nyo: rust\n"
+    );
 }
 
 #[test]
@@ -696,8 +705,10 @@ fn value_struct_methods_in_named_module_and_manual_value_builder_with_defaults()
             d.static_fn("make", ["count"], |count: i64| CounterVal { count })
                 .default("count", 5_i64)
                 .doc("Creates a counter value.");
-            d.method("add", ["delta"], |this: &CounterVal, delta: i64| this.count + delta)
-                .default("delta", 10_i64);
+            d.method("add", ["delta"], |this: &CounterVal, delta: i64| {
+                this.count + delta
+            })
+            .default("delta", 10_i64);
             d.method_owned("double", [], |this: CounterVal| CounterVal {
                 count: this.count * 2,
             });
@@ -987,6 +998,118 @@ fn main() {
     assert_eq!(echo.call(&mut vm, (sample.clone(),)).unwrap(), sample);
 }
 
+#[test]
+fn cyclic_value_enum_conversion_returns_error_instead_of_stack_overflow() {
+    use data_enum_fixtures::sum_tree;
 
+    let mut vm = colibri::Vm::builder().build();
+    vm.module("events").add_fn(sum_tree::export).unwrap();
+    vm.load_source(
+        "main.colibri",
+        r#"import events
+fn main() {
+    let items: List[events.TreeExpr] = []
+    let node = events.TreeExpr.List(items)
+    items.push(node)
+    print(events.sum_tree(node))
+}
+"#,
+    )
+    .unwrap_or_else(|e| panic!("{}", e.render(false)));
 
+    let err = vm
+        .run_main()
+        .expect_err("cyclic List[TreeExpr] must fail conversion cleanly");
+    let text = err.to_string();
+    assert!(
+        text.contains("nested too deeply"),
+        "expected recursion depth error, got: {text}"
+    );
+}
 
+mod cross_module_value_methods_fixtures {
+    use super::*;
+
+    #[colibri::export(value)]
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct LocalTag {
+        pub code: i64,
+    }
+
+    #[colibri::export(value)]
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct SharedVal {
+        pub n: i64,
+    }
+
+    #[colibri::export]
+    pub fn make_tag(code: i64) -> LocalTag {
+        LocalTag { code }
+    }
+
+    #[colibri::export]
+    pub fn consume_shared(v: SharedVal) -> i64 {
+        v.n
+    }
+}
+
+#[test]
+fn shared_value_methods_resolve_in_declaring_scope_and_reject_duplicates() {
+    use cross_module_value_methods_fixtures::{LocalTag, SharedVal, consume_shared, make_tag};
+
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
+    {
+        let mut ma_types = vm.module("a_types");
+        ma_types.add_fn(make_tag::export).unwrap();
+    }
+    {
+        let mut md = vm.module("d_methods");
+        md.register_value_methods_with::<SharedVal>(|t| {
+            t.method("tag", [], |s: &SharedVal| LocalTag { code: s.n + 10 });
+        })
+        .unwrap();
+    }
+    {
+        let mut mc = vm.module("c_owner");
+        mc.uses("a_types").unwrap();
+        mc.add_fn(consume_shared::export).unwrap();
+    }
+
+    let iface_c = vm.module("c_owner").interface_text();
+    assert!(
+        iface_c.contains("fn tag(self) -> a_types.LocalTag"),
+        "expected declaring scope `d_methods` to qualify LocalTag as a_types.LocalTag in module `c_owner`:\n{iface_c}"
+    );
+
+    vm.load_source(
+        "main.colibri",
+        r#"import c_owner
+fn main() {
+    let v = c_owner.SharedVal { n: 5 }
+    print(v.tag().code)
+    print(c_owner.consume_shared(v))
+}
+"#,
+    )
+    .unwrap_or_else(|e| panic!("{}", e.render(false)));
+    vm.run_main().unwrap();
+    assert_eq!(out.contents(), "15\n5\n");
+
+    // Duplicate register_value_methods_with in the same module must error instead of silently dropping.
+    let mut dup_vm = colibri::Vm::builder().build();
+    let mut m = dup_vm.module("m");
+    m.register_value_methods_with::<SharedVal>(|t| {
+        t.method("first", [], |s: &SharedVal| s.n);
+    })
+    .unwrap();
+    let err = m
+        .register_value_methods_with::<SharedVal>(|t| {
+            t.method("second", [], |s: &SharedVal| s.n * 2);
+        })
+        .expect_err("duplicate register_value_methods_with should return an error");
+    assert!(
+        err.to_string().contains("have already been registered"),
+        "unexpected duplicate error: {err}"
+    );
+}

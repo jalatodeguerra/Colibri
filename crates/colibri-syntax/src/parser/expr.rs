@@ -275,8 +275,7 @@ impl Parser<'_> {
             } else {
                 self.expect_ident("an error name or `_` between `|` bars")?
             };
-            let arrow_without_space =
-                self.at(&TokenKind::PipeEq) && *self.nth(1) == TokenKind::Gt;
+            let arrow_without_space = self.at(&TokenKind::PipeEq) && *self.nth(1) == TokenKind::Gt;
             let handler = if arrow_without_space {
                 self.bump();
                 self.bump();
@@ -557,16 +556,78 @@ impl Parser<'_> {
                 )
             }
             TokenKind::LBracket => self.bracket_has_semi(),
-            TokenKind::Fn => self.fn_type_without_body(),
+            TokenKind::Fn => self.fn_type_without_body_at(0, false),
+            TokenKind::LParen => self.paren_starts_type_unambiguously(),
             _ => false,
         }
     }
 
-    fn fn_type_without_body(&self) -> bool {
-        if *self.nth(1) != TokenKind::LParen {
+    fn paren_starts_type_unambiguously(&self) -> bool {
+        let mut i = 1;
+        let mut paren_depth = 1usize;
+        let mut bracket_depth = 0usize;
+        let mut brace_depth = 0usize;
+        let mut at_item_start = true;
+        while paren_depth > 0 {
+            let tok = self.nth(i);
+            if bracket_depth == 0 && brace_depth == 0 {
+                if at_item_start {
+                    match tok {
+                        TokenKind::Weak => return true,
+                        TokenKind::Bang
+                            if matches!(
+                                self.nth(i + 1),
+                                TokenKind::Comma | TokenKind::RParen | TokenKind::Question
+                            ) =>
+                        {
+                            return true;
+                        }
+                        TokenKind::LBracket if self.bracket_has_semi_at(i) => return true,
+                        TokenKind::Fn if self.fn_type_without_body_at(i, true) => return true,
+                        _ => {}
+                    }
+                }
+                match tok {
+                    TokenKind::Comma => at_item_start = true,
+                    TokenKind::LParen => {
+                        paren_depth += 1;
+                        at_item_start = true;
+                    }
+                    TokenKind::RParen => {
+                        paren_depth -= 1;
+                        at_item_start = false;
+                    }
+                    TokenKind::LBracket => {
+                        bracket_depth += 1;
+                        at_item_start = false;
+                    }
+                    TokenKind::LBrace => {
+                        brace_depth += 1;
+                        at_item_start = false;
+                    }
+                    TokenKind::Eof => return false,
+                    _ => at_item_start = false,
+                }
+            } else {
+                match tok {
+                    TokenKind::LBracket => bracket_depth += 1,
+                    TokenKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                    TokenKind::LBrace => brace_depth += 1,
+                    TokenKind::RBrace => brace_depth = brace_depth.saturating_sub(1),
+                    TokenKind::Eof => return false,
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn fn_type_without_body_at(&self, start: usize, in_paren: bool) -> bool {
+        if *self.nth(start + 1) != TokenKind::LParen {
             return false;
         }
-        let mut i = 2;
+        let mut i = start + 2;
         let mut depth = 1usize;
         while depth > 0 {
             match self.nth(i) {
@@ -585,9 +646,15 @@ impl Parser<'_> {
         loop {
             match self.nth(i) {
                 TokenKind::LParen | TokenKind::LBracket => depth += 1,
-                TokenKind::RParen | TokenKind::RBracket => {
+                TokenKind::RParen => {
                     if depth == 0 {
-                        return *self.nth(i) == TokenKind::RBracket;
+                        return in_paren;
+                    }
+                    depth -= 1;
+                }
+                TokenKind::RBracket => {
+                    if depth == 0 {
+                        return !in_paren;
                     }
                     depth -= 1;
                 }
@@ -1273,12 +1340,9 @@ pub fn expr_to_type(expr: &Expr) -> Option<TypeExpr> {
             }
             _ => return None,
         },
-        ExprKind::Tuple(items) => TypeKind::Tuple(
-            items
-                .iter()
-                .map(expr_to_type)
-                .collect::<Option<Vec<_>>>()?,
-        ),
+        ExprKind::Tuple(items) => {
+            TypeKind::Tuple(items.iter().map(expr_to_type).collect::<Option<Vec<_>>>()?)
+        }
         ExprKind::Try(inner) => TypeKind::Optional(Box::new(expr_to_type(inner)?)),
         ExprKind::Paren(inner) => return expr_to_type(inner),
         _ => return None,

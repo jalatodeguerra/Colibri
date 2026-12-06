@@ -177,7 +177,12 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     let mut m = vm.std_module("toml");
     // `parse` returns the `json.Value` of the json module: one tree type for every format.
     m.uses("std.json")?;
-    plain(m.register_fn_named("parse", ["text"], |text: String| read(&text)))?;
+    plain(
+        m.register_fn_named("parse", ["text"], |cx: &mut Ctx, text: String| {
+            cx.reserve_memory(text.len().saturating_mul(4));
+            read(&text)
+        }),
+    )?;
     // fn encode[T](value: T) -> Result[str]
     plain(m.register_fn_named(
         "encode",
@@ -190,6 +195,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         |cx: &mut Ctx, value: colibri_runtime::Value| write(cx, &value, true),
     ))?;
     m.register_fn_named("decode", ["text"], |cx: &mut Ctx, text: String| {
+        cx.reserve_memory(text.len().saturating_mul(4));
         let tree = read(&text)?;
         decode_tree(cx, &tree).map_err(|(unsupported, m)| {
             let m = m

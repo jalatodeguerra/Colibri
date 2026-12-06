@@ -2,7 +2,7 @@
 
 # `hash`
 
-SHA-256 of text and of `Bytes`.
+SHA-256 and HMAC-SHA-256 digests of `Bytes`, and `constant_time_eq`.
 
 ```colibri
 import hash

@@ -210,6 +210,15 @@ fn canonical(path: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("cannot read `{}`: {e}", path.display()))
 }
 
+/// The cache folder under `runners` where `root`'s generated workspace and runners live.
+pub fn project_runner_dir(runners: &Path, root: &Path) -> Result<PathBuf, String> {
+    let root = canonical(root)?;
+    Ok(runners.join(format!(
+        "{:016x}",
+        fnv(r#gen::display_path(&root).as_bytes())
+    )))
+}
+
 /// The runner of the project in `root` with these bindings, built if no cached one fits.
 pub fn ensure_runner(
     env: &Env,
