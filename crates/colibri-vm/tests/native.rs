@@ -2506,11 +2506,20 @@ fn main() {
 }
 ";
     let (off, _) = run(src, NativeMode::Off, None, 10_000);
+    let (_, whole) = run(src, NativeMode::Always, None, 10_000);
+    // The helpers find their sites: an object construction that declined would be one more
+    // deopt (the result is the same either way, only the counters tell).
+    if !stressed() {
+        assert_eq!((whole.fast_calls, whole.deopts), (1, 37), "{whole:?}");
+    }
     let mut entries = 0;
     for budget in 1..=off.steps + 1 {
         let (full, _) = run(src, NativeMode::Off, Some(budget), 10_000);
         let (on, stats) = run(src, NativeMode::Always, Some(budget), 10_000);
-        assert_eq!(stats.panicked, 0, "the compiler panicked at budget {budget}");
+        assert_eq!(
+            stats.panicked, 0,
+            "the compiler panicked at budget {budget}"
+        );
         same(&full, &on, &format!("Always, budget {budget}"));
         let (auto, _) = run(src, NativeMode::Auto, Some(budget), 10_000);
         same(&full, &auto, &format!("Auto, budget {budget}"));

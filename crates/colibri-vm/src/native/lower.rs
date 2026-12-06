@@ -241,7 +241,10 @@ pub(crate) fn compile(
             list_set_mem: imp(&mut b, &sig_of(&sig, &[I64, I32, I64, I32, I32], Some(I32))),
             list_push: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I64], Some(I32))),
             get_field: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I32, I32], Some(I32))),
-            get_path: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I32, I32, I64], Some(I32))),
+            get_path: imp(
+                &mut b,
+                &sig_of(&sig, &[I64, I32, I32, I32, I32, I64], Some(I32)),
+            ),
             get_global: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I32], Some(I32))),
             set_field: imp(
                 &mut b,
