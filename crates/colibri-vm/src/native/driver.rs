@@ -757,23 +757,28 @@ fn a_release_that_can_run_user_code_makes_the_frames_first(m: &mut Machine, p: &
         assert_eq!(rt_drop_release(cp, 0, 4), 1);
         assert_eq!(pending_records(&*cp), 1, "nothing ran: no frames made");
         assert_eq!(fib(cp).frames.len(), 1);
-        // The last reference to a list: it may hold objects with hooks.
+        // The last reference to a list of numbers owns nothing a hook could be on.
         fib(cp).regs[rb + 1] = Value::Unit;
         fib(cp).regs[rb] = Value::list(vec![Value::Int(2)]);
+        assert_eq!(rt_drop_release(cp, 0, 4), 1);
+        assert_eq!(pending_records(&*cp), 1, "a list of numbers runs nothing");
+        // The last reference to a list that holds a list: it may hold objects with hooks.
+        let nested = || Value::list(vec![Value::list(Vec::new())]);
+        fib(cp).regs[rb] = nested();
         assert_eq!(rt_drop_release(cp, 0, 4), 1);
         assert_eq!(pending_records(&*cp), 0, "user code may have run: frames made");
         assert_eq!(fib(cp).frames.len(), 2);
         assert_eq!(fib(cp).frames[1].pc, 5, "the pc of the running frame");
         assert_eq!(fib(cp).frames[0].pc, 1, "its caller stands after its call");
         // `StoreLocal` over a boxed local replaces and releases the old value the same way.
-        fib(cp).regs[rb + 1] = Value::list(vec![Value::Int(3)]);
-        fib(cp).regs[rb + 2] = Value::list(vec![Value::Int(4)]);
+        fib(cp).regs[rb + 1] = nested();
+        fib(cp).regs[rb + 2] = nested();
         push_records(cp, &descs[1..]);
         assert_eq!(pending_records(&*cp), 1);
         let rb2 = at(cp);
         assert_eq!(rb2, rb + 1);
-        fib(cp).regs[rb2] = Value::list(vec![Value::Int(5)]);
-        fib(cp).regs[rb2 + 1] = Value::list(vec![Value::Int(6)]);
+        fib(cp).regs[rb2] = nested();
+        fib(cp).regs[rb2 + 1] = nested();
         assert_eq!(rt_store_local_mem(cp, 0, 1, 9), 1);
         assert_eq!(pending_records(&*cp), 0);
         assert_eq!(fib(cp).frames.len(), 3);

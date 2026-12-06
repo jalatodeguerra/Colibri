@@ -100,6 +100,20 @@ pub(crate) fn materialise(c: &mut NativeCtx) {
             let rec = *c.rec_buf.add(i);
             (rec, &*(rec.desc as *const CallDesc))
         };
+        // The chunk is still the one the function table holds, which is what keeps it alive.
+        #[cfg(debug_assertions)]
+        {
+            // SAFETY: as above.
+            let machine = unsafe { &*c.machine };
+            debug_assert!(
+                machine
+                    .fns
+                    .get(desc.f as usize)
+                    .and_then(|s| s.chunk.get())
+                    .is_some_and(|k| Rc::as_ptr(k) as usize == rec.chunk),
+                "a native frame record outlived its chunk"
+            );
+        }
         // The caller stands after its call while the callee runs.
         if let Some(top) = fiber.frames.last_mut() {
             top.pc = desc.pc + 1;
@@ -1068,24 +1082,56 @@ pub(crate) unsafe extern "C" fn rt_drop_release(ctx: *mut NativeCtx, reg: u32, p
     })
 }
 
-/// Whether letting go of `v` can run user code: only the last reference to a container does (a
-/// `Drop` hook, the death of a handle, a host object's free). Mirrors `Release::release`, which
-/// returns early for everything else; a value this does not name runs nothing either.
+/// Whether `v` owns nothing that letting it go could run code for: the values that `Release`
+/// does not look into. Anything not named here may own something.
+fn is_inert(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Unit
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::U64(_)
+            | Value::Ptr(_)
+            | Value::Float(_)
+            | Value::F32(_)
+            | Value::Char(_)
+            | Value::Str(_)
+            | Value::Bytes(_)
+            | Value::ByteBuf(_)
+            | Value::Fn(..)
+            | Value::Weak(_)
+            | Value::Range(_)
+    )
+}
+
+/// Whether letting go of `v` can run user code: only the last reference to a container that owns
+/// something other than scalars and strings does (a `Drop` hook, the death of a handle, a host
+/// object's free). The same early returns as `Release::release` and `release_last`, except that
+/// a value this does not know is taken to run code.
 fn release_runs_code(v: &Value) -> bool {
     match v {
-        Value::Struct(rc) => Rc::strong_count(rc) == 1,
-        Value::Tuple(rc) => Rc::strong_count(rc) == 1,
-        Value::Enum(rc) => Rc::strong_count(rc) == 1,
-        Value::List(rc) => Rc::strong_count(rc) == 1,
-        Value::Map(rc) => Rc::strong_count(rc) == 1,
-        Value::Set(rc) => Rc::strong_count(rc) == 1,
+        _ if is_inert(v) => false,
+        Value::Struct(rc) => Rc::strong_count(rc) == 1 && rc.fields.iter().any(|f| !is_inert(f)),
+        Value::Tuple(rc) => Rc::strong_count(rc) == 1 && rc.iter().any(|f| !is_inert(f)),
+        Value::Enum(rc) => Rc::strong_count(rc) == 1 && rc.payload.iter().any(|f| !is_inert(f)),
+        Value::List(rc) => {
+            Rc::strong_count(rc) == 1 && rc.with(|xs| xs.iter().any(|f| !is_inert(f)))
+        }
+        Value::Map(rc) => {
+            Rc::strong_count(rc) == 1
+                && rc.with(|m| m.iter().any(|(k, x)| !is_inert(k) || !is_inert(x)))
+        }
+        Value::Set(rc) => {
+            Rc::strong_count(rc) == 1 && rc.with(|m| m.iter().any(|(k, _)| !is_inert(k)))
+        }
         Value::Obj(rc) | Value::SomeObj(rc) => Rc::strong_count(rc) == 1,
         Value::Host(rc) => Rc::strong_count(rc) == 1,
         Value::Dyn(rc) => Rc::strong_count(rc) == 1,
         Value::Closure(rc) => Rc::strong_count(rc) == 1,
         Value::Cell(rc) => Rc::strong_count(rc) == 1,
         Value::Iter(rc) => Rc::strong_count(rc) == 1,
-        _ => false,
+        // Not an inert value and not a container this knows: it may own anything.
+        _ => true,
     }
 }
 
