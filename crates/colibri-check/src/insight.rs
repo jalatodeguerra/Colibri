@@ -775,6 +775,17 @@ mod tests {
     }
 
     #[test]
+    fn iter_flat_map_is_shown_with_both_kinds_of_callback_result() {
+        let src = "fn main() {\n    let it = [1, 2].iter()\n    let n = it.count()\n    print(\"{n}\")\n}\n";
+        let insight = insight_of(src);
+        let it = member_details(&insight, "Iter[int]");
+        assert!(
+            it.contains(&"fn flat_map(f: fn(int) -> List[U] or Iter[U]) -> Iter[U]".to_string()),
+            "{it:?}"
+        );
+    }
+
+    #[test]
     fn members_are_told_apart_by_type_identity_not_by_text() {
         // The `T` of the impl has no bounds; the `T` of `one` is a `Shape`. Both print as `T`.
         let src = "interface Shape { fn area(self) -> float }\n\

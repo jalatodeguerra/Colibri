@@ -82,7 +82,16 @@ impl Checker<'_> {
     pub(crate) fn members_of(&self, ty: &Ty) -> Vec<Member> {
         let mut out: Vec<Member> = Vec::new();
         let builtin = |m: crate::members::MethodSig| Member {
-            detail: self.sig_detail(&m.name, &m.params, &m.ret),
+            detail: {
+                let detail = self.sig_detail(&m.name, &m.params, &m.ret);
+                // `Iter.flat_map` takes a function that gives a `List[U]` as well; its
+                // signature, which names one type, shows the `Iter` one.
+                if m.name == "flat_map" && matches!(ty, Ty::Dyn(crate::types::ITER, _)) {
+                    detail.replacen("-> Iter[U])", "-> List[U] or Iter[U])", 1)
+                } else {
+                    detail
+                }
+            },
             name: m.name,
             kind: MemberKind::Method,
             public: true,
