@@ -1345,7 +1345,8 @@ fn a_host_callback_from_a_compiled_callee_sees_every_frame_of_the_chain() {
                         Err(e) => {
                             let frames: Vec<String> =
                                 e.stack.iter().map(|t| t.function.clone()).collect();
-                            s2.borrow_mut().push_str(&format!("{} {frames:?}", e.message));
+                            s2.borrow_mut()
+                                .push_str(&format!("{} {frames:?}", e.message));
                             Err(HostFault::Message(e.message))
                         }
                     }
@@ -1376,7 +1377,10 @@ fn a_host_callback_from_a_compiled_callee_sees_every_frame_of_the_chain() {
         "{off_seen}"
     );
     assert!(stats.entries > 0, "{stats:?}");
-    assert!(stressed() || (stats.fast_calls >= 10 && stats.deopts > 0), "{stats:?}");
+    assert!(
+        stressed() || (stats.fast_calls >= 10 && stats.deopts > 0),
+        "{stats:?}"
+    );
 }
 
 /// A chain of compiled callees is parked in a host call (`nap`, in `leaf`), the program is
@@ -1392,7 +1396,11 @@ fn parked_chain_run(mode: colibri_vm::NativeMode) -> (String, colibri_vm::Native
     run_main(&mut m, &p).expect("main");
     assert_eq!(m.coroutine_slots_live(), 1, "the worker is parked in `nap`");
     // `leaf` and `top` get new bodies while the chain is parked inside the old `leaf`.
-    let patched = check_with(&src.replace("v + i + 1", "v + i + 100").replace("mid(i) + 3", "mid(i) + 300"), HOST);
+    let patched = check_with(
+        &src.replace("v + i + 1", "v + i + 100")
+            .replace("mid(i) + 3", "mid(i) + 300"),
+        HOST,
+    );
     m.patch(&patched).expect("same host functions");
     finish(&mut m);
     (out.text(), m.native_stats())

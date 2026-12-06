@@ -2597,7 +2597,10 @@ fn a_hook_in_a_callee_three_frames_deep_matches_at_every_budget() {
     for budget in 1..=off.steps + 1 {
         let (full, _) = run(HOOK_CHAIN, NativeMode::Off, Some(budget), 10_000);
         let (on, stats) = run(HOOK_CHAIN, NativeMode::Always, Some(budget), 10_000);
-        assert_eq!(stats.panicked, 0, "the compiler panicked at budget {budget}");
+        assert_eq!(
+            stats.panicked, 0,
+            "the compiler panicked at budget {budget}"
+        );
         same(&full, &on, &format!("Always, budget {budget}"));
         entries += stats.entries;
     }
@@ -2651,7 +2654,11 @@ fn main() {
 }
 ";
     let (o, stats) = compare(src, None, 10_000);
-    assert!(o.panic.as_deref().is_some_and(|p| p.contains("inner 5")), "{:?}", o.panic);
+    assert!(
+        o.panic.as_deref().is_some_and(|p| p.contains("inner 5")),
+        "{:?}",
+        o.panic
+    );
     if !stressed() {
         assert!(stats.fast_calls > 20, "{stats:?}");
     }
@@ -2718,9 +2725,11 @@ fn main() {
     same(&off, &on, "profiled");
     assert_eq!(off.profile, on.profile);
     assert!(
-        off.profile
-            .iter()
-            .any(|(stack, _, _)| stack.ends_with(&["top".into(), "mid".into(), "leaf".into()])),
+        off.profile.iter().any(|(stack, _, _)| stack.ends_with(&[
+            "top".into(),
+            "mid".into(),
+            "leaf".into()
+        ])),
         "{:?}",
         off.profile
     );

@@ -21,6 +21,7 @@ use cranelift_frontend::{FunctionBuilder, Switch, Variable};
 use cranelift_jit::JITModule;
 use cranelift_module::{Linkage, Module};
 
+use super::NativeRec;
 use super::analysis::{Analysis, Reg, Slot, State, Step, Why, landing};
 use super::helpers;
 use super::{
@@ -28,7 +29,6 @@ use super::{
     ExitDesc, FAST_ENTRY, FastInfo, FlushDesc, FnSig, Kind, MAX_FAST_PARAMS, MAX_REGS, NativeCode,
     NativeCtx, NativeFn, RETURNED, THROW, fast_sig, mutates_r0, start_pc,
 };
-use super::NativeRec;
 use crate::bytecode::{Chunk, Op, Site};
 use crate::native::jit::JitHandle;
 use colibri_check::hir::{CmpOp, Lit, Operand};
@@ -2230,10 +2230,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             cache,
             std::mem::offset_of!(FastSlot, stamp) as i32,
         );
-        let current = self
-            .b
-            .ins()
-            .load(I64, flags, ctx, self.off_stamp);
+        let current = self.b.ins().load(I64, flags, ctx, self.off_stamp);
         let next = self.b.create_block();
         let stale = self.b.ins().icmp(IntCC::NotEqual, stamp, current);
         self.b.ins().brif(stale, slow, &[], next, &[]);
@@ -2241,7 +2238,10 @@ impl<'a, 'b> Lower<'a, 'b> {
         // Room in the record buffer (and under the depth limit).
         let top = self.b.ins().load(I64, flags, ctx, self.off_rec_top);
         let limit = self.b.ins().load(I64, flags, ctx, self.off_rec_limit);
-        let full = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, top, limit);
+        let full = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, top, limit);
         let next = self.b.create_block();
         self.b.ins().brif(full, slow, &[], next, &[]);
         self.b.switch_to_block(next);
@@ -2287,16 +2287,22 @@ impl<'a, 'b> Lower<'a, 'b> {
             cache,
             std::mem::offset_of!(FastSlot, func) as i32,
         );
-        self.b
-            .ins()
-            .store(flags, chunk, top, std::mem::offset_of!(NativeRec, chunk) as i32);
+        self.b.ins().store(
+            flags,
+            chunk,
+            top,
+            std::mem::offset_of!(NativeRec, chunk) as i32,
+        );
         let dp = self.iconst(I64, desc_ptr);
         self.b
             .ins()
             .store(flags, dp, top, std::mem::offset_of!(NativeRec, desc) as i32);
-        self.b
-            .ins()
-            .store(flags, new_base, top, std::mem::offset_of!(NativeRec, base) as i32);
+        self.b.ins().store(
+            flags,
+            new_base,
+            top,
+            std::mem::offset_of!(NativeRec, base) as i32,
+        );
         let above = self.b.ins().iadd_imm_s(top, i64::from(REC_SIZE));
         self.b.ins().store(flags, above, ctx, self.off_rec_top);
         // The callee starts from the charged counter.

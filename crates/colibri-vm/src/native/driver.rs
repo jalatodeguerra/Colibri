@@ -594,7 +594,6 @@ fn a_chain_of_exits_settles_every_frame_from_the_inside_out(m: &mut Machine, p: 
     m.native.forget_fast();
 }
 
-
 /// The fiber and the machine of a context, for a scenario that looks at them between helpers.
 ///
 /// # Safety
@@ -766,7 +765,11 @@ fn a_release_that_can_run_user_code_makes_the_frames_first(m: &mut Machine, p: &
         let nested = || Value::list(vec![Value::list(Vec::new())]);
         fib(cp).regs[rb] = nested();
         assert_eq!(rt_drop_release(cp, 0, 4), 1);
-        assert_eq!(pending_records(&*cp), 0, "user code may have run: frames made");
+        assert_eq!(
+            pending_records(&*cp),
+            0,
+            "user code may have run: frames made"
+        );
         assert_eq!(fib(cp).frames.len(), 2);
         assert_eq!(fib(cp).frames[1].pc, 5, "the pc of the running frame");
         assert_eq!(fib(cp).frames[0].pc, 1, "its caller stands after its call");
@@ -806,7 +809,11 @@ fn a_call_and_a_return_through_the_helpers_find_the_frames_of_the_records(
         (*cp).put(0, 0);
         assert_eq!(rt_return(cp, Kind::Int as u32, 11), RETURNED);
         assert_eq!(pending_records(&*cp), 0);
-        assert_eq!(fib(cp).frames.len(), 1, "the callee's frame was the one popped");
+        assert_eq!(
+            fib(cp).frames.len(),
+            1,
+            "the callee's frame was the one popped"
+        );
         // The caller gets the value in its result register, where the record said.
         let ret = usize::from(descs[0].d);
         assert!(matches!(fib(cp).regs[ret], Value::Int(11)));
@@ -829,7 +836,11 @@ fn a_call_and_a_return_through_the_helpers_find_the_frames_of_the_records(
         // which asserts the scalar entry. A plain call needs the code of `fake_add`.
         *add.native.code.borrow_mut() = Some(code(fake_add, start_pc(&add), Vec::new()));
         assert_eq!(rt_call(cp, &raw const call), CALL_RETURNED);
-        assert_eq!(pending_records(&*cp), 0, "the record became a frame under the call");
+        assert_eq!(
+            pending_records(&*cp),
+            0,
+            "the record became a frame under the call"
+        );
         assert_eq!(fib(cp).frames.len(), 2);
         assert_eq!(fib(cp).frames[1].pc, 4, "after the call that `add` made");
     }
@@ -837,7 +848,6 @@ fn a_call_and_a_return_through_the_helpers_find_the_frames_of_the_records(
     drop(fiber);
     records_teardown(m, &add);
 }
-
 
 thread_local! {
     /// The address of the call descriptor `leave_with_a_record` pushes a record for.
@@ -871,7 +881,11 @@ fn an_activation_that_ends_with_a_record_makes_its_frame(m: &mut Machine, p: &Pr
     LEFT_DESC.set(&raw const *desc as usize);
     Rc::get_mut(&mut c).expect("a new Rc")._calls.push(desc);
     assert!(matches!(m.run_native(&mut fiber, &c, 0), Enter::Resume));
-    assert_eq!(fiber.frames.len(), 2, "the record became the callee's frame");
+    assert_eq!(
+        fiber.frames.len(),
+        2,
+        "the record became the callee's frame"
+    );
     assert_eq!(fiber.frames[0].pc, 1, "after the call");
     assert!(Rc::ptr_eq(&fiber.frames[1].chunk, &add));
     drop(fiber);
