@@ -10,24 +10,19 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
-use colibri_check::types::{OPTION_TYPE, VARIANT_NONE, VARIANT_SOME};
-use colibri_core::heap::{ClassObj, MapObj};
-use colibri_core::ordered::OrderedMap;
-use colibri_core::pattern::{lit_matches, range_matches};
-use colibri_core::release::Release;
 use colibri_core::stack_position;
-use colibri_core::value::{ObjFields, Payload, StructFields, Value};
+use colibri_core::value::Value;
 
 use super::{
-    CALL_EXITED, CALL_RERUN, CALL_RETURNED, CALL_RETURNED_SCALAR, CALL_THREW, CallDesc, EntryDesc,
-    FlushDesc, Kind, NativeCtx, RETURNED, THROW, activate,
+    CALL_EXITED, CALL_RERUN, CALL_RETURNED, CALL_THREW, CallDesc, DEOPT_LIMIT, EntryDesc, Kind,
+    NativeCtx, RETURNED, THROW, activate, write_back,
 };
-use crate::bytecode::{Op, Site};
+use crate::bytecode::Op;
 use crate::fiber::is_scalar_value;
 use crate::machine::Machine;
 
 /// Runs `f` on the context, turning a Rust panic into `fail` with the panic parked.
-fn guarded(ctx: *mut NativeCtx, fail: u32, f: impl FnOnce(&mut NativeCtx) -> u32) -> u32 {
+fn guarded<R>(ctx: *mut NativeCtx, fail: R, f: impl FnOnce(&mut NativeCtx) -> R) -> R {
     // SAFETY: native code passes the context it was given, which lives on the stack of the
     // `exec` that entered it, and nothing else uses it meanwhile.
     let c = unsafe { &mut *ctx };
@@ -105,1379 +100,21 @@ pub(crate) unsafe extern "C" fn rt_drop(ctx: *mut NativeCtx, reg: u32) -> u32 {
     })
 }
 
-/// Reads the length of `Value::List` at `reg` into scratch slot 0: 1 on success, 0 on mismatch.
-pub(crate) unsafe extern "C" fn rt_list_len(ctx: *mut NativeCtx, reg: u32) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, base) = unsafe { parts(c) };
-        let Value::List(list) = &fiber.regs[base + reg as usize] else {
-            return 0;
-        };
-        c.put(0, list.len() as i64);
-        1
-    })
-}
-
-/// Reads the byte length of `Value::Str` at `reg` into scratch slot 0: 1 on success, 0 on mismatch.
-pub(crate) unsafe extern "C" fn rt_str_len(ctx: *mut NativeCtx, reg: u32) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, base) = unsafe { parts(c) };
-        let Value::Str(text) = &fiber.regs[base + reg as usize] else {
-            return 0;
-        };
-        c.put(0, text.len() as i64);
-        1
-    })
-}
-
-/// Writes flushed scalar registers from `c.scratch` into `fiber.regs`.
-///
-/// SAFETY: `flush` is either null or points to a boxed `FlushDesc` kept alive by `NativeCode`.
-unsafe fn apply_flush(
-    c: &NativeCtx,
-    fiber: &mut crate::fiber::VmFiber,
-    base: usize,
-    flush: *const FlushDesc,
-) {
-    if flush.is_null() {
-        return;
-    }
-    // SAFETY: caller guarantees `flush` is a valid `FlushDesc` pointer for the running code.
-    let desc = unsafe { &*flush };
-    for (i, &(reg, kind)) in desc.flush.iter().enumerate() {
-        Machine::put_reg(fiber, base + usize::from(reg), kind.value(c.get(i)));
-    }
-}
-
-/// Concatenates `a_reg..a_reg + n` (`Value::Str` and `Value::Int`) into `d_reg`.
-/// Returns `1` on success, `2` if `c.budget` cannot pay `bytes_steps(len)`, or `0` untouched on
-/// active `memory_limit` or unsupported operand tag.
-pub(crate) unsafe extern "C" fn rt_str_concat(
-    ctx: *mut NativeCtx,
-    d_reg: u32,
-    a_reg: u32,
-    n: u32,
-    flush: *const FlushDesc,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
-        if machine.core.memory_limit().is_some() {
-            return 0;
-        }
-        // SAFETY: `flush` is null or a `FlushDesc` kept alive by `NativeCode`.
-        unsafe { apply_flush(c, fiber, base, flush) };
-        let mut out = std::mem::take(&mut machine.scratch);
-        out.clear();
-        for i in 0..n as usize {
-            let at = base + a_reg as usize + i;
-            match &fiber.regs[at] {
-                Value::Str(s) => out.push_str(s),
-                Value::Int(x) => crate::unchecked::push_int(&mut out, *x),
-                _ => {
-                    machine.scratch = out;
-                    return 0;
-                }
-            }
-        }
-        let steps = i64::try_from(colibri_core::bytes_steps(out.len())).unwrap_or(i64::MAX);
-        if c.budget.saturating_sub(steps) < 0 {
-            machine.scratch = out;
-            return 2;
-        }
-        c.budget -= steps;
-        let text: Rc<str> = Rc::from(out.as_str());
-        machine.scratch = out;
-        Machine::put_reg(fiber, base + d_reg as usize, Value::Str(text));
-        1
-    })
-}
-
-/// Constructs a `Value::Struct` from `Site::Struct(ty, regs)` at `site` into `d_reg`.
-/// Returns `0` untouched when a `memory_limit` is active.
-pub(crate) unsafe extern "C" fn rt_new_struct(
-    ctx: *mut NativeCtx,
-    d_reg: u32,
-    site: u32,
-    flush: *const FlushDesc,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
-        if machine.core.memory_limit().is_some() {
-            return 0;
-        }
-        // SAFETY: `flush` is null or a `FlushDesc` kept alive by `NativeCode`.
-        unsafe { apply_flush(c, fiber, base, flush) };
-        let (ty, fields) = {
-            let Some(top) = fiber.frames.last() else {
-                return 0;
-            };
-            let Some(Site::Struct(ty, regs)) = top.chunk.sites.get(site as usize) else {
-                return 0;
-            };
-            let mut fields = StructFields::with_capacity(regs.len());
-            for &r in regs.iter() {
-                fields.push(fiber.regs[base + usize::from(r)].dup());
-            }
-            (*ty, fields)
-        };
-        Machine::put_reg(fiber, base + d_reg as usize, Value::strukt(ty, fields));
-        1
-    })
-}
-
-/// Constructs a `Value::List` from `Site::Regs(regs)` at `site` into `d_reg`.
-/// Returns `0` untouched when a `memory_limit` is active.
-pub(crate) unsafe extern "C" fn rt_new_list(
-    ctx: *mut NativeCtx,
-    d_reg: u32,
-    site: u32,
-    flush: *const FlushDesc,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
-        if machine.core.memory_limit().is_some() {
-            return 0;
-        }
-        // SAFETY: `flush` is null or a `FlushDesc` kept alive by `NativeCode`.
-        unsafe { apply_flush(c, fiber, base, flush) };
-        let items = {
-            let Some(top) = fiber.frames.last() else {
-                return 0;
-            };
-            let Some(Site::Regs(regs)) = top.chunk.sites.get(site as usize) else {
-                return 0;
-            };
-            regs.iter()
-                .map(|&r| fiber.regs[base + usize::from(r)].dup())
-                .collect::<Vec<_>>()
-        };
-        Machine::put_reg(fiber, base + d_reg as usize, Value::list(items));
-        1
-    })
-}
-
-/// Constructs a `Value::Tuple` from `Site::Regs(regs)` at `site` into `d_reg`.
-/// Returns `0` untouched when a `memory_limit` is active.
-pub(crate) unsafe extern "C" fn rt_new_tuple(
-    ctx: *mut NativeCtx,
-    d_reg: u32,
-    site: u32,
-    flush: *const FlushDesc,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
-        if machine.core.memory_limit().is_some() {
-            return 0;
-        }
-        // SAFETY: `flush` is null or a `FlushDesc` kept alive by `NativeCode`.
-        unsafe { apply_flush(c, fiber, base, flush) };
-        let items = {
-            let Some(top) = fiber.frames.last() else {
-                return 0;
-            };
-            let Some(Site::Regs(regs)) = top.chunk.sites.get(site as usize) else {
-                return 0;
-            };
-            regs.iter()
-                .map(|&r| fiber.regs[base + usize::from(r)].dup())
-                .collect::<Vec<_>>()
-        };
-        Machine::put_reg(fiber, base + d_reg as usize, Value::tuple(items));
-        1
-    })
-}
-
-/// Constructs a `Value::Enum` (or `Option::none` / `Value::SomeObj`) from
-/// `Site::Variant(ty, variant, regs)` at `site` into `d_reg`.
-/// Returns `0` untouched when a `memory_limit` is active.
-pub(crate) unsafe extern "C" fn rt_new_variant(
-    ctx: *mut NativeCtx,
-    d_reg: u32,
-    site: u32,
-    flush: *const FlushDesc,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
-        if machine.core.memory_limit().is_some() {
-            return 0;
-        }
-        // SAFETY: `flush` is null or a `FlushDesc` kept alive by `NativeCode`.
-        unsafe { apply_flush(c, fiber, base, flush) };
-        let value = {
-            let Some(top) = fiber.frames.last() else {
-                return 0;
-            };
-            let Some(Site::Variant(ty, variant, regs)) = top.chunk.sites.get(site as usize) else {
-                return 0;
-            };
-            if regs.is_empty() && *ty == OPTION_TYPE && *variant == VARIANT_NONE {
-                machine.core.none()
-            } else if let [r] = **regs
-                && *ty == OPTION_TYPE
-                && *variant == VARIANT_SOME
-                && let Value::Obj(o) = &fiber.regs[base + usize::from(r)]
-            {
-                Value::SomeObj(Rc::clone(o))
-            } else {
-                let mut payload = Payload::with_capacity(regs.len());
-                for &r in regs.iter() {
-                    payload.push(fiber.regs[base + usize::from(r)].dup());
-                }
-                Value::variant_exact(*ty, *variant, payload)
-            }
-        };
-        Machine::put_reg(fiber, base + d_reg as usize, value);
-        1
-    })
-}
-
-/// Constructs a `Value::Obj` (`ClassObj`) from `Site::Object(ty, regs)` at `site` into `d_reg`,
-/// registering it with the leak tracker if enabled. Returns `0` untouched when a `memory_limit` is
-/// active.
-pub(crate) unsafe extern "C" fn rt_new_object(
-    ctx: *mut NativeCtx,
-    d_reg: u32,
-    site: u32,
-    pc: u32,
-    flush: *const FlushDesc,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
-        if machine.core.memory_limit().is_some() {
-            return 0;
-        }
-        // SAFETY: `flush` is null or a `FlushDesc` kept alive by `NativeCode`.
-        unsafe { apply_flush(c, fiber, base, flush) };
-        let (ty, fields, span) = {
-            let Some(top) = fiber.frames.last() else {
-                return 0;
-            };
-            let Some(Site::Object(ty, regs)) = top.chunk.sites.get(site as usize) else {
-                return 0;
-            };
-            let mut fields = ObjFields::with_capacity(regs.len());
-            for &r in regs.iter() {
-                fields.push(fiber.regs[base + usize::from(r)].dup());
-            }
-            (*ty, fields, top.chunk.spans.get(pc as usize).copied())
-        };
-        let obj = ClassObj::new_exact(ty, fields);
-        machine.core.track_object(&obj, span);
-        Machine::put_reg(fiber, base + d_reg as usize, Value::Obj(obj));
-        1
-    })
-}
-
-/// Allocates an empty `Value::Map` into `d_reg`. Returns `0` untouched when a `memory_limit` is
-/// active.
-pub(crate) unsafe extern "C" fn rt_new_map(ctx: *mut NativeCtx, d_reg: u32) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
-        if machine.core.memory_limit().is_some() {
-            return 0;
-        }
-        Machine::put_reg(
-            fiber,
-            base + d_reg as usize,
-            Value::Map(MapObj::new(OrderedMap::new())),
-        );
-        1
-    })
-}
-
-/// Compares two `Value::Str` registers (`a_reg`, `b_reg`) according to `cmp_op`
-/// (0: Eq, 1: Ne, 2: Lt, 3: Le, 4: Gt, 5: Ge).
-/// Returns `0` on non-`Str` (untouched), `1` for `false`, `2` for `true`.
-pub(crate) unsafe extern "C" fn rt_str_cmp(
-    ctx: *mut NativeCtx,
-    a_reg: u32,
-    b_reg: u32,
-    cmp_op: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, base) = unsafe { parts(c) };
-        let (Value::Str(a), Value::Str(b)) = (
-            &fiber.regs[base + a_reg as usize],
-            &fiber.regs[base + b_reg as usize],
-        ) else {
-            return 0;
-        };
-        let res = match cmp_op {
-            0 => **a == **b,
-            1 => **a != **b,
-            2 => **a < **b,
-            3 => **a <= **b,
-            4 => **a > **b,
-            5 => **a >= **b,
-            _ => return 0,
-        };
-        if res { 2 } else { 1 }
-    })
-}
-
-/// Reads a scalar element of `Value::List` at `l_reg` and index `idx`. When `expected_kind != 0`,
-/// checks that the element matches that `Kind` and writes its bits to scratch slot 0. When
-/// `expected_kind == 0`, writes any scalar (`Kind::of`) `Value` directly to `d_reg`. Returns 0 on
-/// OOB, negative index, or non-scalar/unexpected tag without modifying state.
-pub(crate) unsafe extern "C" fn rt_list_get_at(
-    ctx: *mut NativeCtx,
-    l_reg: u32,
-    idx: i64,
-    d_reg: u32,
-    expected_kind: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, base) = unsafe { parts(c) };
-        let Value::List(list) = &fiber.regs[base + l_reg as usize] else {
-            return 0;
-        };
-        let found = list.with(|items| {
-            let u = usize::try_from(idx).ok()?;
-            let elem = items.get(u)?;
-            let k = Kind::of(elem)?;
-            Some((k, k.bits(elem)))
-        });
-        let Some((k, bits)) = found else {
-            return 0;
-        };
-        if expected_kind != 0 {
-            if Kind::from_u32(expected_kind) != Some(k) {
-                return 0;
-            }
-            c.put(0, bits);
-        } else {
-            Machine::put_reg(fiber, base + d_reg as usize, k.value(bits));
-        }
-        1
-    })
-}
-
-/// Writes scalar `(kind, bits)` into `Value::List` at `l_reg` at index `idx` when in bounds,
-/// unguarded, and the replaced old element is a scalar. Returns 0 otherwise without modifying state.
-pub(crate) unsafe extern "C" fn rt_list_set_at(
-    ctx: *mut NativeCtx,
-    l_reg: u32,
-    idx: i64,
-    kind: u32,
-    bits: i64,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, base) = unsafe { parts(c) };
-        let Some(k) = Kind::from_u32(kind) else {
-            return 0;
-        };
-        let Value::List(list) = &fiber.regs[base + l_reg as usize] else {
-            return 0;
-        };
-        let new_val = k.value(bits);
-        match list.update(idx, true, |slot| {
-            if is_scalar_value(slot) {
-                std::mem::forget(std::mem::replace(slot, new_val));
-                true
-            } else {
-                false
-            }
-        }) {
-            Ok(true) => 1,
-            Ok(false) | Err(_) => 0,
-        }
-    })
-}
-
-/// `rt_list_set_at` when the value register `v_reg` is in frame memory (`Slot::MEM`): moves the
-/// scalar out of `v_reg` (leaving `Value::Unit`) on success, or returns 0 untouched.
-pub(crate) unsafe extern "C" fn rt_list_set_at_mem(
-    ctx: *mut NativeCtx,
-    l_reg: u32,
-    idx: i64,
-    v_reg: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, base) = unsafe { parts(c) };
-        let val_slot = &fiber.regs[base + v_reg as usize];
-        let Some(k) = Kind::of(val_slot) else {
-            return 0;
-        };
-        let new_val = k.value(k.bits(val_slot));
-        let Value::List(list) = &fiber.regs[base + l_reg as usize] else {
-            return 0;
-        };
-        match list.update(idx, true, |slot| {
-            if is_scalar_value(slot) {
-                std::mem::forget(std::mem::replace(slot, new_val));
-                true
-            } else {
-                false
-            }
-        }) {
-            Ok(true) => {
-                fiber.regs[base + v_reg as usize] = Value::Unit;
-                1
-            }
-            Ok(false) | Err(_) => 0,
-        }
-    })
-}
-
-/// Pushes scalar `(kind, bits)` onto `Value::List` at `l_reg` when unguarded and no memory limit
-/// is active. Returns 0 otherwise without modifying state.
-pub(crate) unsafe extern "C" fn rt_list_push(
-    ctx: *mut NativeCtx,
-    l_reg: u32,
-    kind: u32,
-    bits: i64,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
-        if machine.core.memory_limit().is_some() {
-            return 0;
-        }
-        let Some(k) = Kind::from_u32(kind) else {
-            return 0;
-        };
-        let Value::List(list) = &fiber.regs[base + l_reg as usize] else {
-            return 0;
-        };
-        u32::from(list.push(k.value(bits)).is_ok())
-    })
-}
-
-/// `rt_list_push` when the value register `v_reg` is in frame memory (`Slot::MEM`).
-pub(crate) unsafe extern "C" fn rt_list_push_mem(
-    ctx: *mut NativeCtx,
-    l_reg: u32,
-    v_reg: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
-        if machine.core.memory_limit().is_some() {
-            return 0;
-        }
-        let val_slot = &fiber.regs[base + v_reg as usize];
-        let Some(k) = Kind::of(val_slot) else {
-            return 0;
-        };
-        let val = k.value(k.bits(val_slot));
-        let Value::List(list) = &fiber.regs[base + l_reg as usize] else {
-            return 0;
-        };
-        u32::from(list.push(val).is_ok())
-    })
-}
-
-/// Reads field `idx` of `Value::Struct` at `s_reg`.
-pub(crate) unsafe extern "C" fn rt_get_field(
-    ctx: *mut NativeCtx,
-    s_reg: u32,
-    idx: u32,
-    d_reg: u32,
-    expected_kind: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, base) = unsafe { parts(c) };
-        let Value::Struct(st) = &fiber.regs[base + s_reg as usize] else {
-            return 0;
-        };
-        let Some(field) = st.fields.get(idx as usize) else {
-            return 0;
-        };
-        if expected_kind != 0 {
-            let Some(k) = Kind::of(field) else {
-                return 0;
-            };
-            if Kind::from_u32(expected_kind) != Some(k) {
-                return 0;
-            }
-            c.put(0, k.bits(field));
-        } else {
-            let val = field.dup();
-            Machine::put_reg(fiber, base + d_reg as usize, val);
-        }
-        1
-    })
-}
-
-/// Reads field `idx` of `Value::Obj` at `o_reg`.
-pub(crate) unsafe extern "C" fn rt_obj_get(
-    ctx: *mut NativeCtx,
-    o_reg: u32,
-    idx: u32,
-    d_reg: u32,
-    expected_kind: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, base) = unsafe { parts(c) };
-        let Value::Obj(obj) = &fiber.regs[base + o_reg as usize] else {
-            return 0;
-        };
-        let Some(field) = obj.field(idx as usize) else {
-            return 0;
-        };
-        if expected_kind != 0 {
-            let Some(k) = Kind::of(&field) else {
-                return 0;
-            };
-            if Kind::from_u32(expected_kind) != Some(k) {
-                return 0;
-            }
-            c.put(0, k.bits(&field));
-        } else {
-            Machine::put_reg(fiber, base + d_reg as usize, field);
-        }
-        1
-    })
-}
-
-/// Reads projection `Site::Path(path)` at `site` from `s_reg` (`Value::Struct` / `Value::Tuple`).
-pub(crate) unsafe extern "C" fn rt_get_path(
-    ctx: *mut NativeCtx,
-    s_reg: u32,
-    site: u32,
-    d_reg: u32,
-    expected_kind: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, base) = unsafe { parts(c) };
-        let Some(top) = fiber.frames.last() else {
-            return 0;
-        };
-        let Some(Site::Path(path)) = top.chunk.sites.get(site as usize) else {
-            return 0;
-        };
-        let root = &fiber.regs[base + s_reg as usize];
-        let Some(part) = path
-            .iter()
-            .try_fold(root, |v, &p| crate::heap::project(v, p))
-        else {
-            return 0;
-        };
-        if expected_kind != 0 {
-            let Some(k) = Kind::of(part) else {
-                return 0;
-            };
-            if Kind::from_u32(expected_kind) != Some(k) {
-                return 0;
-            }
-            c.put(0, k.bits(part));
-        } else {
-            let val = part.dup();
-            Machine::put_reg(fiber, base + d_reg as usize, val);
-        }
-        1
-    })
-}
-
-/// Reads part `idx` of `s_reg` (`Enum`, `SomeObj`, `Tuple`, `Struct`, `Obj`).
-pub(crate) unsafe extern "C" fn rt_unpack(
-    ctx: *mut NativeCtx,
-    s_reg: u32,
-    idx: u32,
-    d_reg: u32,
-    expected_kind: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, base) = unsafe { parts(c) };
-        let i = idx as usize;
-        let part = match &fiber.regs[base + s_reg as usize] {
-            Value::Enum(e) => e.payload.get(i).map(Value::dup),
-            Value::SomeObj(o) if i == 0 => Some(Value::Obj(Rc::clone(o))),
-            Value::Tuple(items) => items.get(i).map(Value::dup),
-            Value::Struct(st) => st.fields.get(i).map(Value::dup),
-            Value::Obj(o) => o.field(i),
-            _ => None,
-        };
-        let Some(val) = part else {
-            return 0;
-        };
-        if expected_kind != 0 {
-            let Some(k) = Kind::of(&val) else {
-                return 0;
-            };
-            if Kind::from_u32(expected_kind) != Some(k) {
-                return 0;
-            }
-            c.put(0, k.bits(&val));
-        } else {
-            Machine::put_reg(fiber, base + d_reg as usize, val);
-        }
-        1
-    })
-}
-
-/// Tests whether `r_reg` (`Value::Enum` or `Value::SomeObj`) has variant `v`.
-/// Returns `0` on non-enum (untouched), `1` on mismatch, `2` on match.
-pub(crate) unsafe extern "C" fn rt_test_variant(
-    ctx: *mut NativeCtx,
-    r_reg: u32,
-    v: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, base) = unsafe { parts(c) };
-        let hit = match &fiber.regs[base + r_reg as usize] {
-            Value::Enum(e) => e.variant == v,
-            Value::SomeObj(_) => v == VARIANT_SOME,
-            _ => return 0,
-        };
-        if hit { 2 } else { 1 }
-    })
-}
-
-/// Tests whether `r_reg` matches `Site::Lit(lit)` at `site`.
-/// Returns `0` on missing site, `1` on mismatch, `2` on match.
-pub(crate) unsafe extern "C" fn rt_test_lit(
-    ctx: *mut NativeCtx,
-    r_reg: u32,
-    site: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, base) = unsafe { parts(c) };
-        let Some(top) = fiber.frames.last() else {
-            return 0;
-        };
-        let Some(Site::Lit(lit)) = top.chunk.sites.get(site as usize) else {
-            return 0;
-        };
-        if lit_matches(lit, &fiber.regs[base + r_reg as usize]) {
-            2
-        } else {
-            1
-        }
-    })
-}
-
-/// Tests whether `r_reg` lies in `Site::Range { lo, hi, inclusive }` at `site`.
-/// Returns `0` on missing site, `1` on mismatch, `2` on match.
-pub(crate) unsafe extern "C" fn rt_test_range(
-    ctx: *mut NativeCtx,
-    r_reg: u32,
-    site: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, base) = unsafe { parts(c) };
-        let Some(top) = fiber.frames.last() else {
-            return 0;
-        };
-        let Some(Site::Range { lo, hi, inclusive }) = top.chunk.sites.get(site as usize) else {
-            return 0;
-        };
-        if range_matches(
-            lo.as_ref(),
-            hi.as_ref(),
-            *inclusive,
-            &fiber.regs[base + r_reg as usize],
-        ) {
-            2
-        } else {
-            1
-        }
-    })
-}
-
-/// Reads scalar global `g` when initialized and scalar.
-pub(crate) unsafe extern "C" fn rt_get_global(
-    ctx: *mut NativeCtx,
-    g: u32,
-    d_reg: u32,
-    expected_kind: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
-        if machine
-            .uninit
-            .get(g as usize)
-            .and_then(|o| o.as_ref())
-            .is_some()
-        {
-            return 0;
-        }
-        let Some(val) = machine.globals.get(g as usize) else {
-            return 0;
-        };
-        let Some(k) = Kind::of(val) else {
-            return 0;
-        };
-        if expected_kind != 0 {
-            if Kind::from_u32(expected_kind) != Some(k) {
-                return 0;
-            }
-            c.put(0, k.bits(val));
-        } else {
-            Machine::put_reg(fiber, base + d_reg as usize, val.dup());
-        }
-        1
-    })
-}
-
-/// Loads constant `k` (e.g. a `Value::Str`) directly into frame memory at `d_reg`.
-pub(crate) unsafe extern "C" fn rt_load_k_mem(
-    ctx: *mut NativeCtx,
-    d_reg: u32,
-    k: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, base) = unsafe { parts(c) };
-        let val = {
-            let Some(top) = fiber.frames.last() else {
-                return 0;
-            };
-            let Some(v) = top.chunk.consts.get(k as usize) else {
-                return 0;
-            };
-            v.dup()
-        };
-        Machine::put_reg(fiber, base + d_reg as usize, val);
-        1
-    })
-}
-
-/// `d_reg = s_reg.dup()` for a register in frame memory.
-pub(crate) unsafe extern "C" fn rt_copy_mem(
-    ctx: *mut NativeCtx,
-    d_reg: u32,
-    s_reg: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, base) = unsafe { parts(c) };
-        let val = fiber.regs[base + s_reg as usize].dup();
-        Machine::put_reg(fiber, base + d_reg as usize, val);
-        1
-    })
-}
-
-/// `d_reg = take(s_reg)` for a register in frame memory (leaving `Value::Unit` in `s_reg`).
-pub(crate) unsafe extern "C" fn rt_move_mem(
-    ctx: *mut NativeCtx,
-    d_reg: u32,
-    s_reg: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, base) = unsafe { parts(c) };
-        let val = std::mem::replace(&mut fiber.regs[base + s_reg as usize], Value::Unit);
-        Machine::put_reg(fiber, base + d_reg as usize, val);
-        1
-    })
-}
-
-/// `l_reg = take(s_reg)` for registers in frame memory, releasing any replaced boxed value.
-pub(crate) unsafe extern "C" fn rt_store_local_mem(
-    ctx: *mut NativeCtx,
-    l_reg: u32,
-    s_reg: u32,
-    pc: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        if l_reg == s_reg {
-            return 1;
-        }
-        // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
-        let val = std::mem::replace(&mut fiber.regs[base + s_reg as usize], Value::Unit);
-        let old = std::mem::replace(&mut fiber.regs[base + l_reg as usize], val);
-        release_old(c, machine, fiber, old, pc + 1);
-        1
-    })
-}
-
-/// Drops a `Str`, `Bytes`, or scalar register in frame memory without running `release`.
-pub(crate) unsafe extern "C" fn rt_drop_inert(ctx: *mut NativeCtx, reg: u32) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, base) = unsafe { parts(c) };
-        let slot = &mut fiber.regs[base + reg as usize];
-        if matches!(slot, Value::Str(_) | Value::Bytes(_)) || is_scalar_value(slot) {
-            *slot = Value::Unit;
-            1
-        } else {
-            0
-        }
-    })
-}
-
-/// Drops a register in frame memory, releasing any boxed value and syncing budget/hooks.
-pub(crate) unsafe extern "C" fn rt_drop_release(
-    ctx: *mut NativeCtx,
-    reg: u32,
-    pc: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
-        let old = std::mem::replace(&mut fiber.regs[base + reg as usize], Value::Unit);
-        release_old(c, machine, fiber, old, pc + 1);
-        1
-    })
-}
-
-/// Releases an overwritten/dropped value, keeping `c.budget` and `c.hooks_pending` synced.
-fn release_old(
-    c: &mut NativeCtx,
-    machine: &mut Machine,
-    fiber: &mut crate::fiber::VmFiber,
-    old: Value,
-    next_pc: u32,
-) {
-    if !is_scalar_value(&old) {
-        if let Some(f) = fiber.frames.last_mut() {
-            f.pc = next_pc;
-        }
-        machine.core.budget.left = c.budget;
-        machine.release(old);
-        c.budget = machine.core.budget.left;
-        c.hooks_pending = u64::from(!machine.core.hook_panics.is_empty());
-    }
-}
-
-/// `l.<idx> = scalar(kind, bits)` on a local `Value::Struct`, using copy-on-write (`Rc::make_mut`).
-/// Exits cleanly (`0`) if `l` is not a struct, `idx` is out of bounds, or a shared struct would
-/// clone while a `memory_limit` is active.
-pub(crate) unsafe extern "C" fn rt_set_field(
-    ctx: *mut NativeCtx,
-    l_reg: u32,
-    idx: u32,
-    kind: u32,
-    bits: i64,
-    pc: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
-        let Some(k) = Kind::from_u32(kind) else {
-            return 0;
-        };
-        let ok = match &fiber.regs[base + l_reg as usize] {
-            Value::Struct(st) => {
-                (idx as usize) < st.fields.len()
-                    && ((Rc::strong_count(st) == 1 && Rc::weak_count(st) == 0)
-                        || machine.core.memory_limit().is_none())
-            }
-            _ => false,
-        };
-        if !ok {
-            return 0;
-        }
-        let new_val = k.value(bits);
-        let Value::Struct(st) = &mut fiber.regs[base + l_reg as usize] else {
-            return 0;
-        };
-        let old = std::mem::replace(&mut Rc::make_mut(st).fields[idx as usize], new_val);
-        release_old(c, machine, fiber, old, pc + 1);
-        1
-    })
-}
-
-/// `rt_set_field` when the value register `s_reg` is in frame memory (`Slot::MEM`).
-pub(crate) unsafe extern "C" fn rt_set_field_mem(
-    ctx: *mut NativeCtx,
-    l_reg: u32,
-    idx: u32,
-    s_reg: u32,
-    pc: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
-        let ok = match &fiber.regs[base + l_reg as usize] {
-            Value::Struct(st) => {
-                (idx as usize) < st.fields.len()
-                    && ((Rc::strong_count(st) == 1 && Rc::weak_count(st) == 0)
-                        || machine.core.memory_limit().is_none())
-            }
-            _ => false,
-        };
-        if !ok {
-            return 0;
-        }
-        let new_val = std::mem::replace(&mut fiber.regs[base + s_reg as usize], Value::Unit);
-        let Value::Struct(st) = &mut fiber.regs[base + l_reg as usize] else {
-            fiber.regs[base + s_reg as usize] = new_val;
-            return 0;
-        };
-        let old = std::mem::replace(&mut Rc::make_mut(st).fields[idx as usize], new_val);
-        release_old(c, machine, fiber, old, pc + 1);
-        1
-    })
-}
-
-/// `l.<idx> op= rhs` for `int` struct fields (`op_kind`: 0 = add, 1 = sub, 2 = mul).
-/// Returns `0` untouched on type mismatch, OOB, overflow, or shared-clone under `memory_limit`.
-pub(crate) unsafe extern "C" fn rt_field_arith_i(
-    ctx: *mut NativeCtx,
-    l_reg: u32,
-    idx: u32,
-    op_kind: u32,
-    rhs: i64,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
-        let next = match &fiber.regs[base + l_reg as usize] {
-            Value::Struct(st) => {
-                let Some(Value::Int(x)) = st.fields.get(idx as usize) else {
-                    return 0;
-                };
-                let val = match op_kind {
-                    0 => x.checked_add(rhs),
-                    1 => x.checked_sub(rhs),
-                    2 => x.checked_mul(rhs),
-                    _ => None,
-                };
-                let Some(v) = val else {
-                    return 0;
-                };
-                if (Rc::strong_count(st) > 1 || Rc::weak_count(st) > 0)
-                    && machine.core.memory_limit().is_some()
-                {
-                    return 0;
-                }
-                v
-            }
-            _ => return 0,
-        };
-        let Value::Struct(st) = &mut fiber.regs[base + l_reg as usize] else {
-            return 0;
-        };
-        Rc::make_mut(st).fields[idx as usize] = Value::Int(next);
-        1
-    })
-}
-
-/// `l.<idx> op= rhs` for `float` struct fields (`op_kind`: 0 = add, 1 = sub, 2 = mul, 3 = div).
-pub(crate) unsafe extern "C" fn rt_field_arith_f(
-    ctx: *mut NativeCtx,
-    l_reg: u32,
-    idx: u32,
-    op_kind: u32,
-    rhs_bits: i64,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
-        let rhs = f64::from_bits(rhs_bits as u64);
-        let next = match &fiber.regs[base + l_reg as usize] {
-            Value::Struct(st) => {
-                let Some(Value::Float(x)) = st.fields.get(idx as usize) else {
-                    return 0;
-                };
-                if (Rc::strong_count(st) > 1 || Rc::weak_count(st) > 0)
-                    && machine.core.memory_limit().is_some()
-                {
-                    return 0;
-                }
-                match op_kind {
-                    0 => *x + rhs,
-                    1 => *x - rhs,
-                    2 => *x * rhs,
-                    3 => *x / rhs,
-                    _ => return 0,
-                }
-            }
-            _ => return 0,
-        };
-        let Value::Struct(st) = &mut fiber.regs[base + l_reg as usize] else {
-            return 0;
-        };
-        Rc::make_mut(st).fields[idx as usize] = Value::Float(next);
-        1
-    })
-}
-
-/// Reads field `idx` of `Value::Obj` at `o_reg` (supporting both scalar and memory destinations).
-pub(crate) unsafe extern "C" fn rt_place_get_field(
-    ctx: *mut NativeCtx,
-    o_reg: u32,
-    idx: u32,
-    d_reg: u32,
-    expected_kind: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, base) = unsafe { parts(c) };
-        let Value::Obj(obj) = &fiber.regs[base + o_reg as usize] else {
-            return 0;
-        };
-        let Some(field) = obj.field(idx as usize) else {
-            return 0;
-        };
-        if expected_kind != 0 {
-            let Some(k) = Kind::of(&field) else {
-                return 0;
-            };
-            if Kind::from_u32(expected_kind) != Some(k) {
-                return 0;
-            }
-            c.put(0, k.bits(&field));
-        } else {
-            Machine::put_reg(fiber, base + d_reg as usize, field);
-        }
-        1
-    })
-}
-
-/// Writes scalar `(kind, bits)` into field `idx` of `Value::Obj` at `o_reg`, respecting `is_frozen`
-/// and releasing any overwritten non-scalar value.
-pub(crate) unsafe extern "C" fn rt_place_set_field(
-    ctx: *mut NativeCtx,
-    o_reg: u32,
-    idx: u32,
-    kind: u32,
-    bits: i64,
-    pc: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
-        let Some(k) = Kind::from_u32(kind) else {
-            return 0;
-        };
-        let Value::Obj(obj) = &fiber.regs[base + o_reg as usize] else {
-            return 0;
-        };
-        if obj.is_frozen() {
-            return 0;
-        }
-        let obj = Rc::clone(obj);
-        let Ok(old) = obj.set_field(idx as usize, k.value(bits)) else {
-            return 0;
-        };
-        release_old(c, machine, fiber, old, pc + 2);
-        1
-    })
-}
-
-/// `rt_place_set_field` when the value register `v_reg` is in frame memory (`Slot::MEM`).
-pub(crate) unsafe extern "C" fn rt_place_set_field_mem(
-    ctx: *mut NativeCtx,
-    o_reg: u32,
-    idx: u32,
-    v_reg: u32,
-    pc: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
-        let Value::Obj(obj) = &fiber.regs[base + o_reg as usize] else {
-            return 0;
-        };
-        if obj.is_frozen() {
-            return 0;
-        }
-        let obj = Rc::clone(obj);
-        let new_val = std::mem::replace(&mut fiber.regs[base + v_reg as usize], Value::Unit);
-        match obj.set_field(idx as usize, new_val) {
-            Ok(old) => {
-                release_old(c, machine, fiber, old, pc + 2);
-                1
-            }
-            Err(val) => {
-                fiber.regs[base + v_reg as usize] = val;
-                0
-            }
-        }
-    })
-}
-
-/// Shared lookup logic for `rt_map_get_at` and `rt_map_get_at_mem`.
-fn map_get_finish(
-    c: &mut NativeCtx,
-    fiber: &mut crate::fiber::VmFiber,
-    base: usize,
-    m_reg: u32,
-    key: &Value,
-    d_reg: u32,
-    expected_kind: u32,
-) -> u32 {
-    let Value::Map(map) = &fiber.regs[base + m_reg as usize] else {
-        return 0;
-    };
-    let found = match map.get_plain(key) {
-        Some(opt) => opt,
-        None => {
-            let v = map.get(key);
-            if colibri_core::compare::take_gave_up() {
-                return 0;
-            }
-            v
-        }
-    };
-    let Some(val) = found else {
-        return 0;
-    };
-    if expected_kind != 0 {
-        let Some(k) = Kind::of(&val) else {
-            return 0;
-        };
-        if Kind::from_u32(expected_kind) != Some(k) {
-            return 0;
-        }
-        c.put(0, k.bits(&val));
-    } else {
-        Machine::put_reg(fiber, base + d_reg as usize, val);
-    }
-    1
-}
-
-/// Reads `m[k]` when key `k` is in a Cranelift variable (`k_kind`, `k_bits`).
-pub(crate) unsafe extern "C" fn rt_map_get_at(
-    ctx: *mut NativeCtx,
-    m_reg: u32,
-    k_kind: u32,
-    k_bits: i64,
-    d_reg: u32,
-    expected_kind: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, base) = unsafe { parts(c) };
-        let Some(kk) = Kind::from_u32(k_kind) else {
-            return 0;
-        };
-        let key = kk.value(k_bits);
-        map_get_finish(c, fiber, base, m_reg, &key, d_reg, expected_kind)
-    })
-}
-
-/// Reads `m[k]` when key `k` is in frame memory (`k_reg`).
-pub(crate) unsafe extern "C" fn rt_map_get_at_mem(
-    ctx: *mut NativeCtx,
-    m_reg: u32,
-    k_reg: u32,
-    d_reg: u32,
-    expected_kind: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, base) = unsafe { parts(c) };
-        let key = fiber.regs[base + k_reg as usize].dup();
-        map_get_finish(c, fiber, base, m_reg, &key, d_reg, expected_kind)
-    })
-}
-
-/// Inserts or updates `m[k] = v` for `int` or `str` keys (`insert_plain`).
-/// `k_kind == 0` means `k_arg` is a register index in frame memory; otherwise `(k_kind, k_arg)`
-/// is a scalar payload. Likewise for `(v_kind, v_arg)`.
-/// Exits cleanly (`0`) untouched on guard violation, frozen map, non-plain key, or active `memory_limit`.
-pub(crate) unsafe extern "C" fn rt_map_set_at(
-    ctx: *mut NativeCtx,
-    m_reg: u32,
-    k_kind: u32,
-    k_arg: i64,
-    v_kind: u32,
-    v_arg: i64,
-    pc: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
-        if machine.core.memory_limit().is_some() {
-            return 0;
-        }
-        let Some(Value::Map(map)) = fiber.regs.get(base + m_reg as usize) else {
-            return 0;
-        };
-        let map = Rc::clone(map);
-        let key_val = if k_kind != 0 {
-            let Some(kk) = Kind::from_u32(k_kind) else {
-                return 0;
-            };
-            kk.value(k_arg)
-        } else {
-            let k_slot = &fiber.regs[base + k_arg as usize];
-            if !matches!(k_slot, Value::Int(_) | Value::Str(_)) {
-                return 0;
-            }
-            k_slot.dup()
-        };
-        if !matches!(key_val, Value::Int(_) | Value::Str(_)) {
-            return 0;
-        }
-        let old = if v_kind != 0 {
-            let Some(vk) = Kind::from_u32(v_kind) else {
-                return 0;
-            };
-            let Ok(old) = map.insert_plain(&key_val, vk.value(v_arg)) else {
-                return 0;
-            };
-            old
-        } else {
-            let v_idx = base + v_arg as usize;
-            let value = std::mem::replace(&mut fiber.regs[v_idx], Value::Unit);
-            match map.insert_plain(&key_val, value) {
-                Ok(old) => old,
-                Err(unplaced) => {
-                    fiber.regs[v_idx] = unplaced;
-                    return 0;
-                }
-            }
-        };
-        if let Some(old) = old {
-            release_old(c, machine, fiber, old, pc + 1);
-        }
-        1
-    })
-}
-
-/// Inserts a map-literal entry `k: v` (`insert_plain` for `int` / `str` keys), cloning `v`.
-/// Exits cleanly (`0`) untouched on guard violation, non-plain key, or active `memory_limit`.
-pub(crate) unsafe extern "C" fn rt_map_insert(
-    ctx: *mut NativeCtx,
-    m_reg: u32,
-    k_kind: u32,
-    k_arg: i64,
-    v_kind: u32,
-    v_arg: i64,
-    pc: u32,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
-        if machine.core.memory_limit().is_some() {
-            return 0;
-        }
-        let Some(Value::Map(map)) = fiber.regs.get(base + m_reg as usize) else {
-            return 0;
-        };
-        let map = Rc::clone(map);
-        let key_val = if k_kind != 0 {
-            let Some(kk) = Kind::from_u32(k_kind) else {
-                return 0;
-            };
-            kk.value(k_arg)
-        } else {
-            let k_slot = &fiber.regs[base + k_arg as usize];
-            if !matches!(k_slot, Value::Int(_) | Value::Str(_)) {
-                return 0;
-            }
-            k_slot.dup()
-        };
-        if !matches!(key_val, Value::Int(_) | Value::Str(_)) {
-            return 0;
-        }
-        let val = if v_kind != 0 {
-            let Some(vk) = Kind::from_u32(v_kind) else {
-                return 0;
-            };
-            vk.value(v_arg)
-        } else {
-            fiber.regs[base + v_arg as usize].dup()
-        };
-        let Ok(old) = map.insert_plain(&key_val, val) else {
-            return 0;
-        };
-        if let Some(old) = old {
-            release_old(c, machine, fiber, old, pc + 1);
-        }
-        1
-    })
-}
-
-/// Pushes an iteration guard token for the collection in `reg`.
-pub(crate) unsafe extern "C" fn rt_hold_iter(ctx: *mut NativeCtx, reg: u32) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, base) = unsafe { parts(c) };
-        let token = match &fiber.regs[base + reg as usize] {
-            Value::List(l) => l.iter_hold(),
-            Value::Map(m) => m.iter_hold(),
-            Value::Set(s) => s.iter_hold(),
-            _ => return 0,
-        };
-        fiber.holds.push(token);
-        1
-    })
-}
-
-/// Pops the newest guard token from `fiber.holds`.
-pub(crate) unsafe extern "C" fn rt_unhold(ctx: *mut NativeCtx) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, _) = unsafe { parts(c) };
-        u32::from(fiber.holds.pop().is_some())
-    })
-}
-
-/// Advances `for x in list` at `a_reg` and index `idx`.
-/// Returns:
-/// - `0`: deopt (not a list, or `expected_kind` mismatch)
-/// - `1`: end of list (nothing mutated, no budget charged)
-/// - `2`: item produced (into `scratch[0]` if `expected_kind != 0`, else `d_reg`)
-/// - `3`: item exists but `budget <= 0` (nothing mutated; exit to interpreter at `pc`)
-pub(crate) unsafe extern "C" fn rt_for_list_next(
-    ctx: *mut NativeCtx,
-    a_reg: u32,
-    idx: i64,
-    d_reg: u32,
-    expected_kind: u32,
-    budget: i64,
-) -> u32 {
-    guarded(ctx, 0, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (_, fiber, base) = unsafe { parts(c) };
-        let Value::List(list) = &fiber.regs[base + a_reg as usize] else {
-            return 0;
-        };
-        let Some(item) = usize::try_from(idx).ok().and_then(|u| list.at(u)) else {
-            return 1;
-        };
-        if budget <= 0 {
-            drop(item);
-            return 3;
-        }
-        if expected_kind != 0 {
-            let Some(k) = Kind::of(&item) else {
-                drop(item);
-                return 0;
-            };
-            if Kind::from_u32(expected_kind) != Some(k) {
-                drop(item);
-                return 0;
-            }
-            c.put(0, k.bits(&item));
-        } else {
-            Machine::put_reg(fiber, base + d_reg as usize, item);
-        }
-        2
-    })
-}
-
 /// The statement-end check: folds the panics of `Drop` hooks. 0 when there were none or they
 /// folded to nothing, `THROW` when the statement fails (the failure is in the context).
 pub(crate) unsafe extern "C" fn rt_check_hooks(ctx: *mut NativeCtx) -> u32 {
     guarded(ctx, THROW, |c| {
         // SAFETY: as in `rt_entry`.
         let (machine, _, _) = unsafe { parts(c) };
-        machine.core.budget.left = c.budget;
         if machine.core.hook_panics.is_empty() {
             return 0;
         }
         c.hooks_pending = 0;
-        let res = machine.fold_hook_panics(Ok(Value::Unit));
-        c.budget = machine.core.budget.left;
-        match res {
+        // What the folding does may read or charge the machine's counter.
+        machine.core.budget.left = c.left;
+        let folded = machine.fold_hook_panics(Ok(Value::Unit));
+        c.left = machine.core.budget.left;
+        match folded {
             Ok(_) => 0,
             Err(ctl) => {
                 c.pending = Some(ctl);
@@ -1497,7 +134,6 @@ pub(crate) unsafe extern "C" fn rt_call(ctx: *mut NativeCtx, desc: *const CallDe
         // SAFETY: as in `rt_entry`.
         let desc = unsafe { &*desc };
         let (machine, fiber, base) = unsafe { parts(c) };
-        machine.core.budget.left = c.budget;
         for (i, &(reg, kind)) in desc.flush.iter().enumerate() {
             Machine::put_reg(fiber, base + usize::from(reg), kind.value(c.get(i)));
         }
@@ -1507,11 +143,9 @@ pub(crate) unsafe extern "C" fn rt_call(ctx: *mut NativeCtx, desc: *const CallDe
             .and_then(|s| s.chunk.get())
             .map(Rc::clone)
         else {
-            c.budget = machine.core.budget.left;
             return CALL_RERUN;
         };
         let Some(code) = callee.native.code.borrow().clone() else {
-            c.budget = machine.core.budget.left;
             return CALL_RERUN;
         };
         let (mut steps, mut start) = (1i64, 0u32);
@@ -1520,7 +154,6 @@ pub(crate) unsafe extern "C" fn rt_call(ctx: *mut NativeCtx, desc: *const CallDe
             start = 1;
         }
         let Some(entry) = code.entry_at(start) else {
-            c.budget = machine.core.budget.left;
             return CALL_RERUN;
         };
         if start >= callee.verified_len
@@ -1529,16 +162,14 @@ pub(crate) unsafe extern "C" fn rt_call(ctx: *mut NativeCtx, desc: *const CallDe
             || fiber.visible_depth() >= machine.max_depth
             || stack_position().abs_diff(fiber.stack_base) > machine.native_stack_budget / 2
         {
-            c.budget = machine.core.budget.left;
             return CALL_RERUN;
         }
-        let left = machine.core.budget.left;
+        // Native code stored its counter in the context before the call.
+        let left = c.left;
         if left - steps < 0 {
-            c.budget = left;
             return CALL_RERUN;
         }
-        machine.core.budget.left = left - steps;
-        c.budget = left - steps;
+        c.left = left - steps;
         // The caller's frame stands after the call while the callee runs, as in the interpreter.
         if let Some(top) = fiber.frames.last_mut() {
             top.pc = desc.pc + 1;
@@ -1550,29 +181,204 @@ pub(crate) unsafe extern "C" fn rt_call(ctx: *mut NativeCtx, desc: *const CallDe
             base + usize::from(desc.d),
             start,
         );
-        let status = activate(c, &code, entry);
-        // SAFETY: `c.machine` points at the running `Machine`; `activate` already synced
-        // `machine.core.budget.left = c.budget`, so reload `c.budget` cleanly.
-        c.budget = unsafe { (*c.machine).core.budget.left };
-        match status {
-            RETURNED => {
-                if desc.ret_kind != 0 {
-                    // SAFETY: `c.fiber` points at the running `VmFiber`; the callee popped its
-                    // frame, so the caller's frame is on top again.
-                    let (_, fiber, caller_base) = unsafe { parts(c) };
-                    let v = &fiber.regs[caller_base + usize::from(desc.d)];
-                    if let Some(k) = Kind::from_u32(u32::from(desc.ret_kind))
-                        && Kind::of(v) == Some(k)
-                    {
-                        c.put(0, k.bits(v));
-                        return CALL_RETURNED_SCALAR;
-                    }
-                }
-                CALL_RETURNED
-            }
+        match activate(c, &code, entry) {
+            RETURNED => CALL_RETURNED,
             THROW => CALL_THREW,
             _ => CALL_EXITED,
         }
+    })
+}
+
+/// What `rt_push` returns when it failed with a panic (parked in the context): no function has
+/// this address.
+pub(crate) const PUSH_PANICKED: usize = 1;
+
+/// A call of the function `desc.f` through its scalar entry: when the table has an entry for it
+/// whose signature is the one the call expects, and the depth and the budget allow the call,
+/// charges it as `push_call` does, pushes the callee's frame (the caller's pc stands after the
+/// call) and returns the address of the entry. (The native stack was tested by the caller.) The
+/// arguments travel in registers: nothing of them is written to the frame, and a callee that
+/// leaves writes its own parameters back. Returns 0 when nothing was done (the call is then made
+/// through `rt_call` or by the interpreter), `PUSH_PANICKED` when a helper panicked.
+///
+/// This is the hot path of a call, and nothing on it can panic: the table is read with `get`,
+/// the frame stack and the register file are only used when they have room (otherwise the slow
+/// path, which grows them and is guarded, takes over), and the arithmetic cannot overflow
+/// (depths and counts are far from the limits of `usize`, and the budget is tested before it is
+/// charged). So it is not wrapped in `catch_unwind`, which would make it save every register.
+pub(crate) unsafe extern "C" fn rt_push(ctx: *mut NativeCtx, desc: *const CallDesc) -> usize {
+    // SAFETY: as in `rt_entry`.
+    let (c, desc) = unsafe { (&mut *ctx, &*desc) };
+    // SAFETY: the pointers of `c` are those of the running `exec`.
+    let (machine, fiber) = unsafe { (&mut *c.machine, &mut *c.fiber) };
+    let slot = desc.cache.get();
+    if slot.stamp != c.stamp {
+        return push_slow(ctx, desc);
+    }
+    let len = fiber.frames.len();
+    if len - fiber.hidden >= machine.max_depth {
+        return 0;
+    }
+    // Native code stored its counter in the context before the call.
+    let left = c.left;
+    if left - slot.steps < 0 {
+        return 0;
+    }
+    let full = len == fiber.frames.capacity();
+    let regs_len = fiber.regs.len();
+    let Some(top) = fiber.frames.last_mut() else {
+        return 0;
+    };
+    let new_base = top.base as usize + usize::from(desc.base);
+    // Room for the callee's window and its frame: otherwise the slow path makes it.
+    if regs_len < new_base + slot.nregs as usize || full {
+        return push_slow(ctx, desc);
+    }
+    top.pc = desc.pc + 1;
+    let ret = top.base + u32::from(desc.d);
+    c.left = left - slot.steps;
+    // SAFETY: `slot.chunk` is the address of the chunk that `machine.fns[f]` holds an `Rc` of
+    // (`fast_fill` took it from there, and the table is emptied whenever the code tables change,
+    // which is when the stamp changes): the count is raised for the `Rc` made here.
+    let callee = unsafe {
+        let ptr = slot.chunk as *const crate::bytecode::Chunk;
+        Rc::increment_strong_count(ptr);
+        Rc::from_raw(ptr)
+    };
+    fiber.frames.push(crate::fiber::Frame {
+        chunk: callee,
+        pc: slot.start,
+        base: new_base as u32,
+        ret,
+        kind: crate::fiber::FrameKind::Colibri,
+        noted: None,
+        temps_mark: fiber.temps.len() as u32,
+    });
+    c.fast_calls += 1;
+    slot.func
+}
+
+/// `rt_push` when the table has no current entry for the function, or the frame stack or the
+/// register file must grow: fills the entry and grows what is needed (which may panic, so this
+/// is guarded), then makes the call as `rt_push` does.
+#[cold]
+#[inline(never)]
+fn push_slow(ctx: *mut NativeCtx, desc: &CallDesc) -> usize {
+    guarded(ctx, PUSH_PANICKED, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, base) = unsafe { parts(c) };
+        let f = desc.f as usize;
+        let stamp = machine.fast_stamp();
+        let slot = match machine.native.fast.get(f) {
+            Some(s) if s.stamp == stamp => *s,
+            _ => match machine.fast_fill(f) {
+                Some(s) => s,
+                None => return 0,
+            },
+        };
+        if slot.sig != desc.sig {
+            return 0;
+        }
+        // The context may predate a change of the table: it only gets to use what it was
+        // stamped with.
+        if stamp == c.stamp {
+            desc.cache.set(slot);
+        }
+        if fiber.visible_depth() >= machine.max_depth {
+            return 0;
+        }
+        let left = c.left;
+        if left - slot.steps < 0 {
+            return 0;
+        }
+        c.left = left - slot.steps;
+        if let Some(top) = fiber.frames.last_mut() {
+            top.pc = desc.pc + 1;
+        }
+        // SAFETY: as in `rt_push`.
+        let callee = unsafe {
+            let ptr = slot.chunk as *const crate::bytecode::Chunk;
+            Rc::increment_strong_count(ptr);
+            Rc::from_raw(ptr)
+        };
+        Machine::push_frame(
+            fiber,
+            callee,
+            base + usize::from(desc.base),
+            base + usize::from(desc.d),
+            slot.start,
+        );
+        c.fast_calls += 1;
+        slot.func
+    })
+}
+
+/// `Return` from a frame that was entered through the scalar entry: pops it. The result is in
+/// the first scratch slot, where the caller reads it; nothing is written to the register file.
+/// Nothing on this path can panic (a frame is there, and dropping its chunk's `Rc` only counts),
+/// except the debug check of the window, so only a build with assertions guards it.
+pub(crate) unsafe extern "C" fn rt_pop_fast(ctx: *mut NativeCtx) -> u32 {
+    #[cfg(debug_assertions)]
+    {
+        guarded(ctx, THROW, |c| {
+            // SAFETY: as in `rt_entry`.
+            let (_, fiber, base) = unsafe { parts(c) };
+            if let Some(top) = fiber.frames.last() {
+                Machine::check_window(fiber, base, &top.chunk);
+            }
+            let frame = fiber.frames.pop().expect("a frame to pop");
+            debug_assert!(!frame.chunk.hidden, "a hidden chunk has no scalar entry");
+            debug_assert!(
+                fiber.temps.len() == frame.temps_mark as usize,
+                "held temporaries outlive their frame"
+            );
+            RETURNED
+        })
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        // SAFETY: as in `rt_entry`.
+        let fiber = unsafe { &mut *(*ctx).fiber };
+        // A frame that was pushed by `rt_push` is there; the frame owns nothing but its chunk.
+        let _ = fiber.frames.pop();
+        RETURNED
+    }
+}
+
+/// A callee that was entered through its scalar entry left (`EXIT` or `THROW`): writes its
+/// registers into its frame, which the exit it left through describes, and sets its pc. Called
+/// by its caller, in native code, before the caller writes its own registers out.
+pub(crate) unsafe extern "C" fn rt_settle(ctx: *mut NativeCtx) -> u32 {
+    guarded(ctx, THROW, |c| {
+        // A panic leaves every frame as it is.
+        if c.panic.is_some() {
+            return 0;
+        }
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, _) = unsafe { parts(c) };
+        let idx = if c.exit_after_call != 0 {
+            c.cursor.wrapping_sub(1)
+        } else {
+            fiber.frames.len().wrapping_sub(1)
+        };
+        let Some(code) = fiber
+            .frames
+            .get(idx)
+            .and_then(|f| f.chunk.native.code.borrow().clone())
+        else {
+            return 0;
+        };
+        let Some(info) = code.fast.as_ref() else {
+            return 0;
+        };
+        write_back(c, machine, fiber, &code, idx, &info.deopts);
+        if info.deopts.get() > DEOPT_LIMIT {
+            // No more calls through this entry: the table forgets it, and what is still
+            // running (it is unwinding) is given the new stamp.
+            machine.fast_stale();
+            c.stamp = machine.fast_stamp();
+        }
+        0
     })
 }
 
@@ -1602,7 +408,6 @@ pub(crate) unsafe extern "C" fn rt_return_mem(ctx: *mut NativeCtx, reg: u32, cop
 fn pop(c: &mut NativeCtx, v: Value) -> u32 {
     // SAFETY: as in `rt_entry`.
     let (machine, fiber, base) = unsafe { parts(c) };
-    machine.core.budget.left = c.budget;
     // The interpreter's own debug check, which a native return would otherwise skip.
     if let Some(top) = fiber.frames.last() {
         Machine::check_window(fiber, base, &top.chunk);
@@ -1610,418 +415,5 @@ fn pop(c: &mut NativeCtx, v: Value) -> u32 {
     if let Some(v) = machine.pop_frame(fiber, v) {
         c.entry_value = Some(v);
     }
-    c.budget = machine.core.budget.left;
     RETURNED
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::bytecode::Chunk;
-    use crate::fiber::{Frame, FrameKind, VmFiber};
-    use colibri_check::hir::{Block, Body};
-    use colibri_check::types::Ty;
-    use colibri_core::ctl::PanicInfo;
-    use colibri_syntax::{FileId, Span};
-
-    fn dummy_chunk_with_sites(sites: Box<[Site]>) -> Rc<Chunk> {
-        let span = Span::new(FileId(0), 0, 0);
-        let body = Rc::new(Body {
-            name: "test".to_string(),
-            span,
-            param_count: 0,
-            locals: Vec::new(),
-            block: Block {
-                locals: Vec::new(),
-                stmts: Vec::new(),
-                tail: None,
-                ty: Ty::Unit,
-                span,
-            },
-            ret: Ty::Unit,
-            mutates_self: false,
-            captures: Vec::new(),
-        });
-        Rc::new(Chunk {
-            fn_id: None,
-            body,
-            code: Box::new([]),
-            spans: Box::new([]),
-            consts: Box::new([]),
-            sites,
-            unwind: Box::new([]),
-            nregs: 0,
-            nparams: 0,
-            hidden: false,
-            debug: None,
-            leaf: None,
-            verified_len: 0,
-            native: Box::default(),
-        })
-    }
-
-    fn dummy_chunk() -> Rc<Chunk> {
-        dummy_chunk_with_sites(Box::new([]))
-    }
-
-    #[test]
-    fn native_ctx_budget_syncs_across_helpers() {
-        let mut machine = Machine::new(Box::new(std::io::sink()), 64);
-        machine.core.budget.left = 100;
-        let mut fiber = VmFiber::new();
-        fiber.frames.push(Frame {
-            chunk: dummy_chunk(),
-            pc: 0,
-            base: 0,
-            ret: 0,
-            kind: FrameKind::NativeEntry,
-            noted: None,
-            temps_mark: 0,
-        });
-
-        let mut ctx = NativeCtx::new(&mut machine, &mut fiber);
-        assert_eq!(ctx.budget, 100);
-
-        // Simulate native code spending budget and calling `rt_check_hooks` with a pending panic.
-        ctx.budget = 77;
-        // SAFETY: `ctx.machine` points to `machine`; `ctx` is not borrowed elsewhere here.
-        unsafe {
-            (*ctx.machine).core.hook_panics.push(PanicInfo {
-                message: "hook".to_string(),
-                span: Span::new(FileId(0), 0, 0),
-                stack: Vec::new(),
-                notes: Vec::new(),
-                budget: false,
-                memory: None,
-                debug_serial: 0,
-            });
-        }
-        let st = unsafe { rt_check_hooks(&raw mut ctx) };
-        assert_eq!(st, THROW);
-        assert_eq!(ctx.budget, 77);
-
-        // Simulate `rt_return` syncing `ctx.budget` into `machine.core.budget.left`.
-        ctx.budget = 42;
-        let st = unsafe { rt_return(&raw mut ctx, Kind::Int as u32, 99) };
-        assert_eq!(st, RETURNED);
-        assert_eq!(ctx.entry_value, Some(Value::Int(99)));
-        assert_eq!(ctx.budget, 42);
-        assert_eq!(machine.core.budget.left, 42);
-    }
-
-    #[test]
-    fn collection_and_global_helpers_respect_guards_limits_and_tags() {
-        let mut machine = Machine::new(Box::new(std::io::sink()), 64);
-        machine.globals = vec![Value::Int(123), Value::str("hi")];
-        machine.uninit = vec![Some(Rc::from("uninit_g")), None];
-
-        let list = colibri_core::value::ListObj::new(vec![Value::Int(10), Value::str("s")]);
-        let mut fiber = VmFiber::new();
-        fiber.regs = vec![Value::List(Rc::clone(&list)), Value::Unit];
-        fiber.frames.push(Frame {
-            chunk: dummy_chunk(),
-            pc: 0,
-            base: 0,
-            ret: 0,
-            kind: FrameKind::NativeEntry,
-            noted: None,
-            temps_mark: 0,
-        });
-
-        {
-            let mut ctx = NativeCtx::new(&mut machine, &mut fiber);
-            // Uninitialized global cleanly returns 0 without touching destination.
-            assert_eq!(
-                unsafe { rt_get_global(&raw mut ctx, 0, 1, Kind::Int as u32) },
-                0
-            );
-            // Non-scalar global cleanly returns 0.
-            assert_eq!(
-                unsafe { rt_get_global(&raw mut ctx, 1, 1, 0) },
-                0
-            );
-
-            // ListSetAt refuses to overwrite a non-scalar element (preserves "s").
-            assert_eq!(
-                unsafe { rt_list_set_at(&raw mut ctx, 0, 1, Kind::Int as u32, 99) },
-                0
-            );
-            assert_eq!(list.get(1), Ok(Value::str("s")));
-
-            // ListPush succeeds when unguarded and no memory_limit is active.
-            assert_eq!(
-                unsafe { rt_list_push(&raw mut ctx, 0, Kind::Int as u32, 7) },
-                1
-            );
-            assert_eq!(list.len(), 3);
-
-            // Guarded list rejects ListPush without mutating.
-            let token = list.iter_hold();
-            assert_eq!(
-                unsafe { rt_list_push(&raw mut ctx, 0, Kind::Int as u32, 8) },
-                0
-            );
-            drop(token);
-            assert_eq!(list.len(), 3);
-        }
-
-        // Active memory_limit causes rt_list_push to exit cleanly to the interpreter.
-        machine.core.set_memory_limit(Some(1024 * 1024));
-        let mut ctx = NativeCtx::new(&mut machine, &mut fiber);
-        assert_eq!(
-            unsafe { rt_list_push(&raw mut ctx, 0, Kind::Int as u32, 9) },
-            0
-        );
-        assert_eq!(list.len(), 3);
-    }
-
-    #[test]
-    fn str_concat_struct_list_and_str_cmp_helpers_respect_limits_and_tags() {
-        let mut machine = Machine::new(Box::new(std::io::sink()), 64);
-        machine.core.budget.left = 10;
-
-        let chunk = dummy_chunk_with_sites(Box::new([
-            Site::Struct(colibri_check::types::TypeId(0), Box::new([0, 1])),
-            Site::Regs(Box::new([0, 1])),
-        ]));
-
-        let mut fiber = VmFiber::new();
-        fiber.regs = vec![
-            Value::str("alpha"),
-            Value::Int(42),
-            Value::str("beta"),
-            Value::Unit,
-            Value::Unit,
-            Value::Unit,
-            Value::Str(Rc::from("x".repeat(70).as_str())),
-        ];
-        fiber.frames.push(Frame {
-            chunk,
-            pc: 0,
-            base: 0,
-            ret: 0,
-            kind: FrameKind::NativeEntry,
-            noted: None,
-            temps_mark: 0,
-        });
-
-        {
-            let mut ctx = NativeCtx::new(&mut machine, &mut fiber);
-            assert_eq!(
-                unsafe { rt_str_cmp(&raw mut ctx, 0, 2, 0) },
-                1,
-                "alpha == beta is false"
-            );
-            assert_eq!(
-                unsafe { rt_str_cmp(&raw mut ctx, 0, 2, 2) },
-                2,
-                "alpha < beta is true"
-            );
-            assert_eq!(
-                unsafe { rt_str_cmp(&raw mut ctx, 0, 1, 0) },
-                0,
-                "non-str operand exits"
-            );
-
-            assert_eq!(
-                unsafe { rt_str_concat(&raw mut ctx, 3, 0, 2, std::ptr::null()) },
-                1
-            );
-            assert_eq!(fiber.regs[3], Value::str("alpha42"));
-            assert_eq!(
-                unsafe { rt_new_struct(&raw mut ctx, 4, 0, std::ptr::null()) },
-                1
-            );
-            assert_eq!(
-                unsafe { rt_new_list(&raw mut ctx, 5, 1, std::ptr::null()) },
-                1
-            );
-
-            // Long StrConcat (>= 64 bytes) with 0 budget returns 2 untouched.
-            ctx.budget = 0;
-            fiber.regs[3] = Value::Unit;
-            assert_eq!(
-                unsafe { rt_str_concat(&raw mut ctx, 3, 6, 1, std::ptr::null()) },
-                2
-            );
-            assert_eq!(fiber.regs[3], Value::Unit);
-        }
-        assert!(matches!(&fiber.regs[4], Value::Struct(s) if s.fields.len() == 2));
-        assert!(matches!(&fiber.regs[5], Value::List(l) if l.len() == 2));
-
-        // Memory limit causes all three allocating helpers to exit 0 untouched.
-        machine.core.set_memory_limit(Some(1024 * 1024));
-        fiber.regs[3] = Value::Unit;
-        fiber.regs[4] = Value::Unit;
-        fiber.regs[5] = Value::Unit;
-        let mut ctx = NativeCtx::new(&mut machine, &mut fiber);
-        assert_eq!(
-            unsafe { rt_str_concat(&raw mut ctx, 3, 0, 2, std::ptr::null()) },
-            0
-        );
-        assert_eq!(
-            unsafe { rt_new_struct(&raw mut ctx, 4, 0, std::ptr::null()) },
-            0
-        );
-        assert_eq!(
-            unsafe { rt_new_list(&raw mut ctx, 5, 1, std::ptr::null()) },
-            0
-        );
-        assert_eq!(fiber.regs[3], Value::Unit);
-        assert_eq!(fiber.regs[4], Value::Unit);
-        assert_eq!(fiber.regs[5], Value::Unit);
-    }
-
-    #[test]
-    fn variant_tuple_map_object_unpack_and_test_helpers_respect_limits_and_tags() {
-        use colibri_check::hir::{Lit, ValueProj};
-        use colibri_check::types::TypeId;
-
-        let mut machine = Machine::new(Box::new(std::io::sink()), 64);
-        machine.core.budget.left = 20;
-
-        let chunk = dummy_chunk_with_sites(Box::new([
-            Site::Variant(OPTION_TYPE, VARIANT_NONE, Box::new([])),
-            Site::Variant(OPTION_TYPE, VARIANT_SOME, Box::new([0])),
-            Site::Variant(TypeId(10), 2, Box::new([0, 1])),
-            Site::Regs(Box::new([0, 1])),
-            Site::Object(TypeId(11), Box::new([0, 1])),
-            Site::Path(Box::new([ValueProj::TupleIdx(1)])),
-            Site::Lit(Lit::Str(Rc::from("hi"))),
-            Site::Range {
-                lo: Some(Lit::Char('a')),
-                hi: Some(Lit::Char('z')),
-                inclusive: true,
-            },
-            Site::Variant(OPTION_TYPE, VARIANT_SOME, Box::new([7])),
-        ]));
-
-        let mut fiber = VmFiber::new();
-        fiber.regs = vec![
-            Value::Int(7),
-            Value::str("hi"),
-            Value::Char('m'),
-            Value::Unit,
-            Value::Unit,
-            Value::Unit,
-            Value::Unit,
-            Value::Unit,
-            Value::Unit,
-            Value::Unit,
-        ];
-        fiber.frames.push(Frame {
-            chunk,
-            pc: 0,
-            base: 0,
-            ret: 0,
-            kind: FrameKind::NativeEntry,
-            noted: None,
-            temps_mark: 0,
-        });
-
-        {
-            let mut ctx = NativeCtx::new(&mut machine, &mut fiber);
-            assert_eq!(
-                unsafe { rt_new_variant(&raw mut ctx, 3, 0, std::ptr::null()) },
-                1
-            );
-            assert_eq!(
-                unsafe { rt_new_variant(&raw mut ctx, 4, 1, std::ptr::null()) },
-                1
-            );
-            assert_eq!(
-                unsafe { rt_new_variant(&raw mut ctx, 5, 2, std::ptr::null()) },
-                1
-            );
-            assert_eq!(
-                unsafe { rt_new_tuple(&raw mut ctx, 6, 3, std::ptr::null()) },
-                1
-            );
-            assert_eq!(
-                unsafe { rt_new_object(&raw mut ctx, 7, 4, 0, std::ptr::null()) },
-                1
-            );
-            assert_eq!(unsafe { rt_new_map(&raw mut ctx, 8) }, 1);
-            assert_eq!(
-                unsafe { rt_map_insert(&raw mut ctx, 8, Kind::Int as u32, 1, 0, 1, 0) },
-                1
-            );
-
-            // `TestVariant` on `none`, `some(7)`, user enum, and non-enum.
-            assert_eq!(unsafe { rt_test_variant(&raw mut ctx, 3, VARIANT_NONE) }, 2);
-            assert_eq!(unsafe { rt_test_variant(&raw mut ctx, 3, VARIANT_SOME) }, 1);
-            assert_eq!(unsafe { rt_test_variant(&raw mut ctx, 4, VARIANT_SOME) }, 2);
-            assert_eq!(unsafe { rt_test_variant(&raw mut ctx, 5, 2) }, 2);
-            assert_eq!(unsafe { rt_test_variant(&raw mut ctx, 0, 0) }, 0);
-
-            // `Unpack` and `GetPath` on enum & tuple.
-            assert_eq!(unsafe { rt_unpack(&raw mut ctx, 5, 0, 9, Kind::Int as u32) }, 1);
-            assert_eq!(ctx.get(0), 7);
-            assert_eq!(unsafe { rt_unpack(&raw mut ctx, 5, 1, 9, 0) }, 1);
-            assert_eq!(fiber.regs[9], Value::str("hi"));
-            fiber.regs[9] = Value::Unit;
-            assert_eq!(unsafe { rt_get_path(&raw mut ctx, 6, 5, 9, 0) }, 1);
-            assert_eq!(fiber.regs[9], Value::str("hi"));
-            fiber.regs[9] = Value::Unit;
-
-            // `some(obj)` collapses to `Value::SomeObj` and passes `TestVariant(SOME)` & `Unpack`.
-            assert_eq!(
-                unsafe { rt_new_variant(&raw mut ctx, 9, 8, std::ptr::null()) },
-                1
-            );
-            assert_eq!(unsafe { rt_test_variant(&raw mut ctx, 9, VARIANT_SOME) }, 2);
-            assert_eq!(unsafe { rt_test_variant(&raw mut ctx, 9, VARIANT_NONE) }, 1);
-            fiber.regs[3] = Value::Unit;
-            assert_eq!(unsafe { rt_unpack(&raw mut ctx, 9, 0, 3, 0) }, 1);
-
-            // `TestLit` & `TestRange` on memory registers.
-            assert_eq!(unsafe { rt_test_lit(&raw mut ctx, 1, 6) }, 2);
-            assert_eq!(unsafe { rt_test_lit(&raw mut ctx, 0, 6) }, 1);
-            assert_eq!(unsafe { rt_test_range(&raw mut ctx, 2, 7) }, 2);
-        }
-        assert!(matches!(&fiber.regs[9], Value::SomeObj(_)));
-        assert!(matches!(&fiber.regs[3], Value::Obj(_)));
-
-        // Memory limit rejects all allocating helpers untouched.
-        machine.core.set_memory_limit(Some(1024 * 1024));
-        let clean = [
-            Value::Unit,
-            Value::Unit,
-            Value::Unit,
-            Value::Unit,
-            Value::Unit,
-        ];
-        for (i, v) in clean.into_iter().enumerate() {
-            let old = std::mem::replace(&mut fiber.regs[3 + i], v);
-            machine.release(old);
-        }
-        let old9 = std::mem::replace(&mut fiber.regs[9], Value::Unit);
-        machine.release(old9);
-        let old8 = std::mem::replace(&mut fiber.regs[8], Value::Unit);
-        machine.release(old8);
-
-        {
-            let mut ctx = NativeCtx::new(&mut machine, &mut fiber);
-            assert_eq!(
-                unsafe { rt_new_variant(&raw mut ctx, 3, 1, std::ptr::null()) },
-                0
-            );
-            assert_eq!(
-                unsafe { rt_new_tuple(&raw mut ctx, 4, 3, std::ptr::null()) },
-                0
-            );
-            assert_eq!(
-                unsafe { rt_new_object(&raw mut ctx, 5, 4, 0, std::ptr::null()) },
-                0
-            );
-            assert_eq!(unsafe { rt_new_map(&raw mut ctx, 6) }, 0);
-        }
-        for reg in &fiber.regs[3..=6] {
-            assert_eq!(*reg, Value::Unit);
-        }
-        for r in &mut fiber.regs {
-            let v = std::mem::replace(r, Value::Unit);
-            machine.release(v);
-        }
-    }
 }

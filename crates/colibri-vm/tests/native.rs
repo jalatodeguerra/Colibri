@@ -3,7 +3,7 @@
 //! would pass any comparison).
 #![cfg(feature = "native")]
 
-use colibri_vm::{NativeMode, NativeStats, Options, Outcome, compile_source, run_source_native};
+use colibri_vm::{NativeMode, NativeStats, Options, Outcome, run_source_native};
 
 const LOOP: &str = "fn main() {
     let mut sum = 0
@@ -62,17 +62,6 @@ fn compare(src: &str, budget: Option<u64>, depth: usize) -> (Outcome, NativeStat
     (on, stats)
 }
 
-fn compare_auto(src: &str, budget: Option<u64>, depth: usize) -> (Outcome, NativeStats) {
-    let (off, _) = run(src, NativeMode::Off, budget, depth);
-    let (auto, stats) = run(src, NativeMode::Auto, budget, depth);
-    same(
-        &off,
-        &auto,
-        &format!("auto, budget {budget:?}, depth {depth}: {src}"),
-    );
-    (auto, stats)
-}
-
 /// Whether the exit stress is on for the whole run (`COLIBRI_TEST_NATIVE_STRESS`, the CI step that
 /// forces an exit every few instructions). It changes what the counters of the tier say by design
 /// (entries and exits are many more), so a test that pins a counter checks the results only.
@@ -120,14 +109,33 @@ fn a_recursion_stays_in_native_code_from_one_entry() {
     ran_natively(stats, "fib");
 }
 
+/// Calls from compiled code to compiled code go through the scalar entry: the arguments and the
+/// result travel in registers, and only the frame is the VM's. fib(12) makes 465 calls; the first
+/// is made by the code that is not compiled yet, the other 464 by compiled code.
+#[test]
+fn a_recursion_calls_through_the_scalar_entry() {
+    let (o, stats) = compare(FIB, None, 10_000);
+    assert_eq!(o.stdout, "144\n");
+    if !stressed() {
+        assert_eq!(stats.fast_calls, 464, "{stats:?}");
+        assert_eq!(stats.entries, 1, "{stats:?}");
+    }
+    ran_natively(stats, "fib");
+}
+
 /// The budget runs out at the same instruction, with the same steps used, wherever it is cut:
 /// before a loop's back edge, inside a callee, at a call. Every budget around the total.
 #[test]
 fn the_budget_runs_out_at_the_same_place_natively() {
     for src in [LOOP, FIB] {
         let (base, _) = compare(src, None, 10_000);
+        let mut direct = 0;
         for budget in 0..=base.steps + 2 {
-            compare(src, Some(budget), 10_000);
+            direct += compare(src, Some(budget), 10_000).1.fast_calls;
+        }
+        // Some of the cuts fall in a callee that compiled code entered directly (FIB), none in LOOP.
+        if src == FIB && !stressed() {
+            assert!(direct > 0, "no budget cut met a direct call");
         }
     }
 }
@@ -141,8 +149,114 @@ fn the_depth_limit_holds_for_native_callees() {
 }
 fn main() { print(down(200)) }
 ";
+    let mut direct = 0;
     for depth in [3, 10, 50, 199, 200, 205, 10_000] {
-        compare(src, None, depth);
+        direct += compare(src, None, depth).1.fast_calls;
+    }
+    // The register file and the frame stack grow as calls go deeper, and a call that has to grow
+    // them is made by the slow path, which has a depth check of its own. A first run that went
+    // deeper in frames with wider windows leaves the room, so that the limit is met by the direct
+    // path (a check there that lets one frame too many through is seen only now).
+    let warm = "fn fat(n: int) -> int {
+    if n == 0 { return 0 }
+    let a = n + 1
+    let b = a * 2
+    let c = b + a
+    let d = c - b
+    let e = d + c
+    return fat(n - 1) + e - e
+}
+fn down(n: int) -> int {
+    if n == 0 { return 0 }
+    return 1 + down(n - 1)
+}
+fn main() { print(fat(40)); print(down(200)) }
+";
+    for depth in [45, 50, 60, 100, 150] {
+        direct += compare(warm, None, depth).1.fast_calls;
+    }
+    if !stressed() {
+        assert!(direct > 0, "no depth limit was met by a direct call");
+    }
+}
+
+/// Exits and panics two and three compiled frames deep, in callees that were entered directly, with
+/// live locals that the normal path overwrites after the call and `defer`s that read them: every
+/// frame is written back (the callee's before its caller's), at the pc of the instruction that left.
+#[test]
+fn an_exit_or_panic_in_a_directly_entered_callee_unwinds_every_compiled_frame() {
+    // `leaf` panics (a division) or does something native code does not do (a string, an exit
+    // that gives the frame back and lets the interpreter finish it) when told to.
+    let src = "fn leaf(x: int, mode: int) -> int {
+    let mut k = x + 1
+    defer print(\"leaf k={k}\")
+    if mode == 1 { return 10 / (x - x) }
+    if mode == 2 { print(\"s{k}\") }
+    k = k + 5
+    return k
+}
+fn mid(x: int, mode: int) -> int {
+    let mut j = x * 2
+    defer print(\"mid j={j}\")
+    let r = leaf(x, mode)
+    j = j + 100
+    return r + j
+}
+fn top(x: int, mode: int) -> int {
+    let mut i = x * 3
+    defer print(\"top i={i}\")
+    let r = mid(x, mode)
+    i = i + 1000
+    return r + i
+}
+fn main() {
+    let mut t = 0
+    for n in 0..20 { t += top(n, 0) }
+    print(t)
+    print(top(3, 2))
+    print(top(4, 1))
+}
+";
+    let (o, stats) = compare(src, None, 10_000);
+    assert!(o.panic.is_some(), "the last call panics");
+    if !stressed() {
+        // main -> top is made by code that is native but main's loop: top, mid and leaf are all
+        // entered from compiled code.
+        assert!(stats.fast_calls >= 40, "{stats:?}");
+        assert!(stats.exits > 0, "{stats:?}");
+    }
+    // Two and three frames deep at every budget around the exit as well.
+    let (base, _) = compare(src, None, 10_000);
+    for budget in (0..=base.steps + 2).step_by(3) {
+        compare(src, Some(budget), 10_000);
+    }
+}
+
+/// A callee that leaves native code on every call (an instruction native code does not do) is
+/// entered directly until its record of exits passes the limit; after that the table refuses it and
+/// calls to it take the ordinary path. The results never change, and the count is exact.
+#[test]
+fn a_callee_that_keeps_exiting_is_blacklisted_for_direct_calls() {
+    let src = "fn leaf(x: int) -> int {
+    let mut a = x
+    for i in 0..3 { a += i }
+    let s = \"{a}\"
+    return a + s.len()
+}
+fn main() {
+    let mut t = 0
+    for n in 0..300 { t += leaf(n) }
+    print(t)
+}
+";
+    let (o, stats) = compare(src, None, 10_000);
+    assert!(o.panic.is_none(), "{:?}", o.panic);
+    if !stressed() {
+        // Without the table's refusal all 299 calls after the first would be direct.
+        assert!(
+            stats.fast_calls > 0 && stats.fast_calls <= 150,
+            "a callee that always exits kept being entered directly: {stats:?}"
+        );
     }
 }
 
@@ -341,7 +455,7 @@ fn main() {
     let mut p = P { x: 0, f: 0.5 }
     let mut m: Map[int, int] = {:}
     for i in 0..60 {
-        sum += i % 7 + (0..2).sum()
+        sum += i % 7
         let k = i * 3 - 1
         head = some(Node { value: k, next: head })
         p.x += i % 5
@@ -370,480 +484,6 @@ fn main() {
     for budget in (1..steps).step_by(7).chain([steps - 1, steps]) {
         compare(src, Some(budget), 10_000);
     }
-}
-
-/// Float `NaN` comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`) match IEEE 754 / Rust `f64`
-/// semantics in both `Always` and `Auto`, for `NaN` vs finite and `NaN` vs `NaN`.
-#[test]
-fn float_nan_comparisons_match_the_interpreter() {
-    let src = "fn cmp_all(a: float, b: float) -> int {
-    let mut mask = 0
-    if a < b  { mask += 1 }
-    if a <= b { mask += 2 }
-    if a > b  { mask += 4 }
-    if a >= b { mask += 8 }
-    if a == b { mask += 16 }
-    if a != b { mask += 32 }
-    return mask
-}
-fn test_cmp() -> int {
-    let zero = 0.0
-    let nan = zero / zero
-    let one = 1.0
-    let c1 = cmp_all(nan, one)
-    let c2 = cmp_all(one, nan)
-    let c3 = cmp_all(nan, nan)
-    let c4 = cmp_all(one, one)
-    let c5 = cmp_all(1.0, 2.0)
-    return c1 + c2 * 100 + c3 * 10000 + c4 * 1000000 + c5 * 100000000
-}
-fn loop_nan(n: int) -> int {
-    let zero = 0.0
-    let nan = zero / zero
-    let mut acc = 0
-    for i in 0..n {
-        let x = if i % 2 == 0 { nan } else { 1.5 }
-        let y = if i % 3 == 0 { nan } else { 2.5 }
-        if x < y  { acc += 1 }
-        if x <= y { acc += 2 }
-        if x > y  { acc += 4 }
-        if x >= y { acc += 8 }
-        if x == y { acc += 16 }
-        if x != y { acc += 32 }
-    }
-    return acc
-}
-fn main() {
-    print(test_cmp())
-    print(loop_nan(1200))
-}
-";
-    let (o, stats) = compare(src, None, 10_000);
-    assert!(o.stdout.starts_with("3526323232\n"), "{}", o.stdout);
-    assert_eq!(o.panic, None);
-    ran_natively(stats, "float NaN comparisons (Always)");
-
-    let (_, auto_stats) = compare_auto(src, None, 10_000);
-    ran_natively(auto_stats, "float NaN comparisons (Auto)");
-}
-
-/// `ForRangeNextIncl` ending at `i64::MAX` must stop at `i64::MAX` without stepping past it or
-/// overflowing, in both `Always` and `Auto`, and under arbitrary budget cuts.
-#[test]
-fn for_range_next_incl_at_i64_max_does_not_overflow() {
-    let small = "fn count_incl(start: int, end: int) -> int {
-    let mut count = 0
-    for i in start..=end {
-        count += 1
-        if i == end { count += 10 }
-    }
-    return count
-}
-fn run_edges() -> int {
-    let max = 9223372036854775807
-    let a = count_incl(max - 2, max)
-    let b = count_incl(max, max)
-    let c = count_incl(max, max - 1)
-    return a * 10000 + b * 100 + c
-}
-fn main() {
-    print(run_edges())
-}
-";
-    let (o, stats) = compare(small, None, 10_000);
-    assert_eq!(o.stdout, "131100\n");
-    assert_eq!(o.panic, None);
-    ran_natively(stats, "inclusive range at i64::MAX");
-    for budget in 0..=o.steps + 2 {
-        compare(small, Some(budget), 10_000);
-    }
-
-    let hot = "fn count_hot() -> int {
-    let max = 9223372036854775807
-    let mut count = 0
-    for i in (max - 1200)..=max {
-        count += 1
-        if i == max { count += 100 }
-    }
-    return count
-}
-fn main() {
-    print(count_hot())
-}
-";
-    let (o, _) = compare(hot, None, 10_000);
-    assert_eq!(o.stdout, "1301\n");
-    let (_, auto_stats) = compare_auto(hot, None, 10_000);
-    ran_natively(auto_stats, "hot inclusive range at i64::MAX (Auto)");
-}
-
-/// `NativeMode::Auto` compiles and enters hot recursive functions (`fib(18)` and `fib(20)`),
-/// while cold functions called only 5 times stay in the interpreter.
-#[test]
-fn auto_threshold_and_recursion() {
-    for (n, expected) in [(18, "2584\n"), (20, "6765\n")] {
-        let src = format!(
-            "fn fib(n: int) -> int {{
-    if n < 2 {{ return n }}
-    return fib(n - 1) + fib(n - 2)
-}}
-fn main() {{ print(fib({n})) }}
-"
-        );
-        let (o, auto_stats) = compare_auto(&src, None, 10_000);
-        assert_eq!(o.stdout, expected);
-        assert_eq!(o.panic, None);
-        ran_natively(auto_stats, &format!("auto fib({n})"));
-    }
-
-    let cold_src = "fn cold_loop(n: int) -> int {
-    let mut s = 0
-    for i in 0..n { s += i }
-    return s
-}
-fn cold_rec(n: int) -> int {
-    if n <= 0 { return 1 }
-    return n + cold_rec(n - 1)
-}
-fn main() {
-    let mut total = 0
-    total += cold_loop(5)
-    total += cold_loop(5)
-    total += cold_loop(5)
-    total += cold_loop(5)
-    total += cold_loop(5)
-    total += cold_rec(2)
-    total += cold_rec(2)
-    total += cold_rec(2)
-    total += cold_rec(2)
-    total += cold_rec(2)
-    print(total)
-}
-";
-    let (o, auto_stats) = compare_auto(cold_src, None, 10_000);
-    assert_eq!(o.stdout, "70\n");
-    assert_eq!(
-        auto_stats.compiled, 0,
-        "cold functions must not compile: {auto_stats:?}"
-    );
-    assert_eq!(
-        auto_stats.entries, 0,
-        "cold functions must not enter native: {auto_stats:?}"
-    );
-}
-
-/// A hot loop whose entry deopts past `DEOPT_LIMIT` (64) disables that entry cleanly and finishes
-/// in the interpreter with identical output, trace, and steps.
-#[test]
-fn deopt_limit_exhaustion_disables_entry_cleanly() {
-    let src_always = "fn work(n: int, m: Map[int, int]) -> int {
-    let mut sum = 0
-    for i in 0..n {
-        let a = i + 1
-        let b = a * 2
-        sum += b
-        if m.contains_key(i % 16) { sum += 1 }
-    }
-    return sum + m.len()
-}
-fn main() {
-    print(work(150, {0: 1, 3: 2}))
-}
-";
-    let (o, stats) = compare(src_always, None, 10_000);
-    assert_eq!(o.panic, None);
-    assert!(stats.compiled > 0, "{stats:?}");
-    // Entry 0 (start of `work`) deopts once; entry 1 (loop head) deopts DEOPT_LIMIT + 1 = 65
-    // times before being marked dead, rather than deopting on all 149 back edges.
-    if !stressed() {
-        assert_eq!(stats.deopts, 66, "{stats:?}");
-        assert_eq!(stats.entries, 66, "{stats:?}");
-    }
-
-    let src_auto = src_always.replace("work(150,", "work(1200,");
-    let (o, auto_stats) = compare_auto(&src_auto, None, 10_000);
-    assert_eq!(o.panic, None);
-    assert!(auto_stats.compiled > 0, "{auto_stats:?}");
-    if !stressed() {
-        assert_eq!(auto_stats.deopts, 65, "{auto_stats:?}");
-        assert_eq!(auto_stats.entries, 65, "{auto_stats:?}");
-    }
-}
-
-/// A native hot loop calling a callee that spawns `go` and suspends with `wait(0.0)` / `join()`,
-/// both on the main fiber and inside a coroutine, produces identical output, trace, and steps.
-#[test]
-fn native_hot_loop_with_coroutines_matches_interpreter() {
-    let src_small = "fn worker(n: int) -> int {
-    let mut s = 0
-    for i in 0..n { s += i }
-    wait(0.0)
-    return s + 1
-}
-fn spawn_and_join(n: int) -> int {
-    let c = go worker(n)
-    wait(0.0)
-    return c.join()
-}
-fn coro_loop(iters: int) -> int {
-    let mut acc = 0
-    for i in 0..iters {
-        acc += spawn_and_join(10 + (i % 5))
-    }
-    return acc
-}
-fn main() {
-    let mut total = 0
-    for i in 0..20 {
-        total += spawn_and_join(8 + (i % 4))
-    }
-    let h = go coro_loop(20)
-    print(total + h.join())
-}
-";
-    let (o, stats) = compare(src_small, None, 10_000);
-    assert_eq!(o.panic, None);
-    assert!(stats.compiled > 0 && stats.entries > 0, "{stats:?}");
-    let steps = o.steps;
-    for budget in (0..=steps).step_by(25).chain([steps - 1, steps]) {
-        compare(src_small, Some(budget), 10_000);
-    }
-
-    let src_auto = src_small.replace("for i in 0..20", "for i in 0..1100");
-    let (o, auto_stats) = compare_auto(&src_auto, None, 10_000);
-    assert_eq!(o.panic, None);
-    assert!(
-        auto_stats.compiled > 0 && auto_stats.entries > 0,
-        "{auto_stats:?}"
-    );
-}
-
-/// Native code running `Op::DropN` with mixed scalar and boxed (string/class/enum) registers,
-/// including `Drop` hooks and or-pattern failures that leave captured slots `Unit`, matches the
-/// interpreter on output, panic, trace, and steps.
-#[test]
-fn native_drop_n_with_mixed_scalar_and_boxed_registers() {
-    let src = "class Boxed { v: int }
-impl Drop for Boxed {
-    fn drop(self) {
-        if self.v < 0 { print(\"neg {self.v}\") }
-    }
-}
-enum Tri {
-    Mk(Boxed, int, Boxed)
-}
-fn drop_mix(n: int) -> int {
-    let mut sum = 0
-    let mut f = 1.25
-    let mut flag = true
-    let tag = \"ok\"
-    for i in 0..n {
-        sum += i
-        f += 0.5
-        flag = !flag
-        let a = Boxed { v: i }
-        let b = (i, tag)
-        let c = Boxed { v: i + 1 }
-        let t = Tri.Mk(Boxed { v: i + 2 }, i % 3, Boxed { v: i + 3 })
-        let matched = match t {
-            Tri.Mk(x, 0, y) | Tri.Mk(x, 1, y) => x.v + y.v
-            Tri.Mk(x, _, y) => x.v + y.v + 10
-        }
-        sum += a.v + b.0 + c.v + matched
-    }
-    if flag { return sum + int(f) }
-    return sum
-}
-fn main() {
-    print(drop_mix(1200))
-}
-";
-    let compiled = compile_source(src).expect("compiles");
-    let dis = compiled
-        .into_iter()
-        .find(|(name, _)| name == "drop_mix")
-        .expect("drop_mix")
-        .1;
-    assert!(dis.contains("DropN "), "expected Op::DropN in:\n{dis}");
-
-    let (o, stats) = compare(src, None, 10_000);
-    assert_eq!(o.panic, None);
-    assert!(stats.compiled > 0 && stats.entries > 0, "{stats:?}");
-
-    let (_, auto_stats) = compare_auto(src, None, 10_000);
-    assert!(
-        auto_stats.compiled > 0 && auto_stats.entries > 0,
-        "{auto_stats:?}"
-    );
-}
-
-#[test]
-fn hot_list_operations_run_natively_and_match_interpreter() {
-    let src_small = "fn bench_lists(n: int, xs: List[int], fs: List[float], bs: List[bool]) -> int {
-    let mut fv = 0.5
-    for i in 0..n {
-        xs.push(i * 2)
-        fs.push(fv)
-        fv += 0.25
-        bs.push(i % 2 == 0)
-    }
-    let m = xs.len()
-    for i in 0..m {
-        xs[i] = xs[i] + 1
-        fs[i] = fs[i] + 1.25
-        bs[i] = !bs[i]
-    }
-    let mut acc = 0
-    let mut facc = 0.0
-    for i in 0..xs.len() {
-        let v = xs[i]
-        let f = fs[i]
-        if bs[i] {
-            acc += v
-            facc += f
-        } else {
-            acc += v + 1
-        }
-    }
-    if facc > 10.0 {
-        acc += 1
-    }
-    return acc + xs.len() + fs.len() + bs.len()
-}
-fn main() {
-    print(bench_lists(60, [], [], []))
-}
-";
-    let compiled = compile_source(src_small).expect("compiles");
-    let dis = compiled
-        .into_iter()
-        .find(|(name, _)| name == "bench_lists")
-        .expect("bench_lists")
-        .1;
-    assert!(dis.contains("ListPush "), "expected Op::ListPush:\n{dis}");
-    assert!(dis.contains("ListLen "), "expected Op::ListLen:\n{dis}");
-    assert!(dis.contains("ListGetAt "), "expected Op::ListGetAt:\n{dis}");
-    assert!(dis.contains("ListSetAt "), "expected Op::ListSetAt:\n{dis}");
-
-    let (o, stats) = compare(src_small, None, 10_000);
-    assert_eq!(o.panic, None);
-    assert!(stats.compiled > 0, "{stats:?}\n{dis}");
-    ran_natively(stats, "bench_lists Always");
-    for budget in (0..=o.steps + 2).step_by(13).chain([o.steps - 1, o.steps]) {
-        compare(src_small, Some(budget), 10_000);
-    }
-
-    let src_auto = src_small.replace("bench_lists(60", "bench_lists(1200");
-    let (o, auto_stats) = compare_auto(&src_auto, None, 10_000);
-    assert_eq!(o.panic, None);
-    ran_natively(auto_stats, "bench_lists Auto");
-
-    // Out-of-bounds and guard panics must exit cleanly at the failing instruction's PC.
-    for panic_src in [
-        "fn get_oob(xs: List[int], idx: int) -> int {\n    let mut s = 0\n    for i in 0..idx {\n        s += xs[i]\n    }\n    return s\n}\nfn main() { print(get_oob([1, 2, 3], 5)) }\n",
-        "fn get_neg(xs: List[int]) -> int => xs[-1]\nfn main() { print(get_neg([1, 2, 3])) }\n",
-        "fn set_oob(xs: List[int], idx: int) -> int {\n    for i in 0..idx {\n        xs[i] = i\n    }\n    return xs.len()\n}\nfn main() { print(set_oob([1, 2], 5)) }\n",
-        "fn set_neg(xs: List[int]) -> int {\n    xs[-1] = 9\n    return xs.len()\n}\nfn main() { print(set_neg([1, 2])) }\n",
-        "fn push_guarded(xs: List[int]) -> int {\n    for _ in xs {\n        xs.push(1)\n    }\n    return xs.len()\n}\nfn main() { print(push_guarded([1, 2])) }\n",
-        "fn set_guarded(xs: List[int]) -> int {\n    for _ in xs {\n        xs[0] = 9\n    }\n    return xs[0]\n}\nfn main() { print(set_guarded([1, 2])) }\n",
-    ] {
-        let (o, _) = compare(panic_src, None, 10_000);
-        assert!(o.panic.is_some(), "expected panic for {panic_src}");
-    }
-}
-
-#[test]
-fn hot_fields_strlen_globals_and_store_local_run_natively() {
-    let src_small = "const SCALE: int = 3
-let FACTOR: int = 5
-struct Pt { x: int, y: float, ok: bool }
-class Node { val: int, weight: float, active: bool }
-fn pick_second[T](a: T, b: T, n: int) -> T {
-    let mut cur = a
-    for i in 0..n {
-        if i % 2 == 0 {
-            cur = b
-        } else {
-            cur = a
-        }
-    }
-    return cur
-}
-fn compute(n: int, p: Pt, node: Node, label: str) -> int {
-    let mut total = 0
-    let mut f = 0.0
-    for i in 0..n {
-        let mut cur = i + SCALE + FACTOR
-        cur = cur + p.x + node.val + label.len()
-        if p.ok && node.active {
-            f += p.y + node.weight
-        }
-        total += cur
-    }
-    let bonus = if f > 0.0 { 1 } else { 0 }
-    return total + bonus + pick_second(1, 2, n)
-}
-fn main() {
-    let p = Pt { x: 7, y: 1.5, ok: true }
-    let node = Node { val: 11, weight: 2.5, active: true }
-    print(compute(60, p, node, \"colibri\"))
-}
-";
-    let compiled = compile_source(src_small).expect("compiles");
-    let dis = compiled
-        .iter()
-        .find(|(name, _)| name == "compute")
-        .expect("compute")
-        .1
-        .clone();
-    let pick_dis = compiled
-        .iter()
-        .find(|(name, _)| name == "pick_second")
-        .expect("pick_second")
-        .1
-        .clone();
-    assert!(dis.contains("GetField "), "expected Op::GetField:\n{dis}");
-    assert!(dis.contains("ObjGet "), "expected Op::ObjGet:\n{dis}");
-    assert!(dis.contains("StrLen "), "expected Op::StrLen:\n{dis}");
-    assert!(dis.contains("GetGlobal "), "expected Op::GetGlobal:\n{dis}");
-    assert!(
-        pick_dis.contains("StoreLocal "),
-        "expected Op::StoreLocal:\n{pick_dis}"
-    );
-
-    let (o, stats) = compare(src_small, None, 10_000);
-    assert_eq!(o.panic, None);
-    ran_natively(stats, "compute Always");
-    for budget in (0..=o.steps + 2).step_by(9).chain([o.steps - 1, o.steps]) {
-        compare(src_small, Some(budget), 10_000);
-    }
-
-    let src_auto = src_small.replace("compute(60", "compute(1200");
-    let (o, auto_stats) = compare_auto(&src_auto, None, 10_000);
-    assert_eq!(o.panic, None);
-    ran_natively(auto_stats, "compute Auto");
-
-    // Non-scalar elements/fields/globals cleanly exit to the interpreter and match output/steps.
-    let mixed = "const TAG: str = \"go\"
-struct BoxS { s: str, n: int }
-class BoxC { s: str, n: int }
-fn mix(n: int, xs: List[str], bs: BoxS, bc: BoxC) -> int {
-    let mut acc = 0
-    for i in 0..n {
-        let a = xs[i % xs.len()]
-        let b = bs.s
-        let c = bc.s
-        let g = TAG
-        acc += a.len() + b.len() + c.len() + g.len() + bs.n + bc.n
-    }
-    return acc
-}
-fn main() {
-    print(mix(80, [\"ab\", \"cde\"], BoxS { s: \"xy\", n: 2 }, BoxC { s: \"z\", n: 3 }))
-}
-";
-    let (o, _) = compare(mixed, None, 10_000);
-    assert_eq!(o.panic, None);
 }
 
 // ---- the exit-pc table of the plan (section 4), one test per row ----
@@ -1169,918 +809,4 @@ fn main() {
     assert!(o.panic.is_none(), "{:?}", o.panic);
     assert_eq!(stats.panicked, 0, "the compiler panicked: {stats:?}");
     assert!(stats.entries > 0, "{stats:?}");
-}
-
-#[test]
-fn struct_and_class_field_writes_and_arith_run_natively() {
-    let src_small = "struct Pt { x: int, f: float, ok: bool, label: str }
-class Counter { val: int, f: float, tag: str }
-fn run_fields(n: int, mut p: Pt, c: Counter) -> int {
-    let q = p
-    for i in 0..n {
-        p.x += 3
-        p.x -= 1
-        p.x *= 2
-        if p.x > 1000 { p.x = i % 7 }
-        p.f += 1.5
-        p.f -= 0.5
-        p.f *= 2.0
-        p.f /= 2.0
-        if i % 2 == 0 {
-            p.ok = true
-            p.label = \"even\"
-        } else {
-            p.ok = false
-            p.label = \"odd\"
-        }
-        c.val += 2
-        c.val = c.val + 1
-        c.f += 0.25
-        c.tag = \"cur\"
-    }
-    let mut bonus = 0
-    if p.ok { bonus += 1 }
-    if q.ok { bonus += 10 }
-    if p.f > q.f { bonus += 100 }
-    if c.f > 1.0 { bonus += 1000 }
-    return p.x + p.label.len() + q.x + q.label.len() + c.val + c.tag.len() + bonus
-}
-fn main() {
-    let _g: Map[int, int] = {:}
-    let p = Pt { x: 1, f: 2.0, ok: true, label: \"init\" }
-    let c = Counter { val: 5, f: 1.0, tag: \"a\" }
-    print(run_fields(20, p, c))
-}
-";
-    let compiled = compile_source(src_small).expect("compiles");
-    let dis = compiled
-        .into_iter()
-        .find(|(name, _)| name == "run_fields")
-        .expect("run_fields")
-        .1;
-    for expected in [
-        "SetField ",
-        "FieldAddI ",
-        "FieldSubI ",
-        "FieldMulI ",
-        "FieldAddF ",
-        "FieldSubF ",
-        "FieldMulF ",
-        "FieldDivF ",
-        "PlaceGet ",
-        "PlaceSet ",
-    ] {
-        assert!(dis.contains(expected), "expected {expected} in:\n{dis}");
-    }
-
-    let (o, stats) = compare(src_small, None, 10_000);
-    assert_eq!(o.panic, None);
-    ran_natively(stats, "run_fields Always");
-    if !stressed() {
-        assert_eq!(stats.exits, 0, "{stats:?}\n{dis}");
-    }
-    for budget in (0..=o.steps + 2).step_by(17).chain([o.steps - 1, o.steps]) {
-        compare(src_small, Some(budget), 10_000);
-    }
-
-    let src_auto = src_small.replace("run_fields(20,", "run_fields(1200,");
-    let (o, auto_stats) = compare_auto(&src_auto, None, 10_000);
-    assert_eq!(o.panic, None);
-    ran_natively(auto_stats, "run_fields Auto");
-
-    // Integer overflow on FieldAddI / FieldSubI / FieldMulI traps identically to the interpreter
-    // (both unshared and shared/COW structs).
-    let max_i = "9223372036854775807";
-    let min_i = "(-9223372036854775807 - 1)";
-    for (init, op_expr) in [
-        (max_i, "p.x += 1"),
-        (max_i, "p.x += delta"),
-        (min_i, "p.x -= 1"),
-        (max_i, "p.x *= 2"),
-    ] {
-        let ov_src = format!(
-            "struct BoxI {{ x: int }}
-fn step(mut p: BoxI, delta: int) -> int {{
-    let _alias = p
-    for i in 0..3 {{
-        {op_expr}
-    }}
-    return p.x + _alias.x
-}}
-fn main() {{
-    print(step(BoxI {{ x: {init} }}, 1))
-}}
-"
-        );
-        let (o, stats) = compare(&ov_src, None, 10_000);
-        assert!(stats.compiled > 0 && stats.entries > 0, "{op_expr}: {stats:?}");
-        assert!(o.panic.is_some(), "expected overflow panic for {op_expr}");
-    }
-
-    // Overwriting a struct or class field holding a Drop-hook object releases it and folds hook
-    // panics at statement end identically to the interpreter.
-    let drop_src = "class Item { id: int }
-impl Drop for Item {
-    fn drop(self) {
-        if self.id == 2 { panic(\"field_drop_boom\") }
-        print(\"drop {self.id}\")
-    }
-}
-struct SBox { it: Item }
-class CBox { it: Item }
-fn work(mut s: SBox, c: CBox) -> int {
-    s.it = Item { id: 10 }
-    c.it = Item { id: 20 }
-    return s.it.id + c.it.id
-}
-fn main() {
-    print(work(SBox { it: Item { id: 1 } }, CBox { it: Item { id: 3 } }))
-}
-";
-    let (o, _) = compare(drop_src, None, 10_000);
-    assert_eq!(o.panic, None);
-
-    let drop_panic_src = drop_src.replace("id: 1 }", "id: 2 }");
-    let (o, _) = compare(&drop_panic_src, None, 10_000);
-    assert_eq!(o.panic.as_deref(), Some("field_drop_boom"));
-}
-
-#[test]
-fn map_get_and_set_run_natively_and_match_interpreter() {
-    let src_small = "fn bench_maps(
-    n: int,
-    mi: Map[int, int],
-    msi: Map[str, int],
-    mis: Map[int, str],
-    mss: Map[str, str],
-) -> int {
-    let mut total = 0
-    for i in 0..n {
-        let k = i % 8
-        mi[k] = i * 2
-        mi[k] = mi[k] + 1
-        total += mi[k]
-
-        msi[\"k\"] = i
-        msi[\"k\"] = msi[\"k\"] + 3
-        total += msi[\"k\"]
-
-        mis[k] = \"val\"
-        mis[k] = \"updated\"
-        total += mis[k].len()
-
-        let sk = \"key\"
-        mss[sk] = \"alpha\"
-        mss[sk] = \"beta\"
-        total += mss[sk].len()
-    }
-    return total
-}
-fn main() {
-    print(bench_maps(40, {:}, {:}, {:}, {:}))
-}
-";
-    let compiled = compile_source(src_small).expect("compiles");
-    let dis = compiled
-        .into_iter()
-        .find(|(name, _)| name == "bench_maps")
-        .expect("bench_maps")
-        .1;
-    assert!(dis.contains("MapSetAt "), "expected MapSetAt:\n{dis}");
-    assert!(dis.contains("MapGetAt "), "expected MapGetAt:\n{dis}");
-
-    let (o, stats) = compare(src_small, None, 10_000);
-    assert_eq!(o.panic, None);
-    ran_natively(stats, "bench_maps Always");
-    if !stressed() {
-        assert_eq!(stats.exits, 0, "{stats:?}\n{dis}");
-    }
-    for budget in (0..=o.steps + 2).step_by(23).chain([o.steps - 1, o.steps]) {
-        compare(src_small, Some(budget), 10_000);
-    }
-
-    let src_auto = src_small.replace("bench_maps(40,", "bench_maps(1200,");
-    let (o, auto_stats) = compare_auto(&src_auto, None, 10_000);
-    assert_eq!(o.panic, None);
-    ran_natively(auto_stats, "bench_maps Auto");
-
-    // Missing key and iteration-guard panics must match the interpreter cleanly.
-    for panic_src in [
-        "fn miss_int(m: Map[int, int]) -> int => m[999]\nfn main() { print(miss_int({1: 2})) }\n",
-        "fn miss_str(m: Map[str, int]) -> int => m[\"missing\"]\nfn main() { print(miss_str({\"a\": 1})) }\n",
-        "fn guarded_map(m: Map[int, int]) -> int {\n    for _ in m {\n        m[1] = 2\n    }\n    return m.len()\n}\nfn main() { print(guarded_map({1: 0})) }\n",
-    ] {
-        let (o, _) = compare(panic_src, None, 10_000);
-        assert!(o.panic.is_some(), "expected panic for {panic_src}");
-    }
-
-    // Overwriting a Drop-hook value in a map runs the hook and propagates hook panics.
-    let hook_src = "class Bomb { id: int }
-impl Drop for Bomb {
-    fn drop(self) {
-        if self.id == 1 { panic(\"map_hook_boom\") }
-    }
-}
-fn overwrite_hook(m: Map[str, Bomb]) -> int {
-    m[\"k\"] = Bomb { id: 2 }
-    return m.len()
-}
-fn main() {
-    print(overwrite_hook({\"k\": Bomb { id: 1 }}))
-}
-";
-    let (o, _) = compare(hook_src, None, 10_000);
-    assert_eq!(o.panic.as_deref(), Some("map_hook_boom"));
-}
-
-#[test]
-fn for_list_next_int_float_str_runs_natively() {
-    let src_small = "fn sum_ints(xs: List[int], stop_at: int) -> int {
-    let mut acc = 0
-    for x in xs {
-        if x == stop_at {
-            break
-        }
-        acc += x
-    }
-    return acc
-}
-fn sum_floats(fs: List[float], stop_at: float) -> float {
-    let mut acc = 0.0
-    for f in fs {
-        if f == stop_at {
-            break
-        }
-        acc += f
-    }
-    return acc
-}
-fn sum_strs(ss: List[str], stop_len: int) -> int {
-    let mut acc = 0
-    for s in ss {
-        if s.len() == stop_len {
-            break
-        }
-        acc += s.len()
-    }
-    return acc
-}
-fn nested_lists(xs: List[int], fs: List[float], ss: List[str]) -> int {
-    let mut acc = 0
-    let mut facc = 0.0
-    for x in xs {
-        for f in fs {
-            facc += f
-            acc += x
-        }
-        for s in ss {
-            if s.len() == 0 {
-                continue
-            }
-            acc += s.len()
-        }
-    }
-    if facc > 1.0 { acc += 1 }
-    return acc
-}
-fn build_ints(n: int) -> List[int] {
-    let mut xs: List[int] = []
-    for i in 0..n { xs.push(i) }
-    return xs
-}
-fn build_floats(n: int) -> List[float] {
-    let mut fs: List[float] = []
-    let mut fv = 0.0
-    for i in 0..n {
-        fs.push(fv)
-        fv += 0.5
-    }
-    return fs
-}
-fn main() {
-    let ints_many = build_ints(80)
-    let floats_many = build_floats(80)
-    let strs_many = [\"aa\", \"bbb\", \"c\", \"dddd\", \"ee\", \"fff\", \"gggg\", \"stop\", \"hhhhh\", \"ii\", \"jjj\", \"kkkk\"]
-    let a = sum_ints([], -1) + sum_ints([42], -1) + sum_ints(ints_many, -1) + sum_ints(ints_many, 15)
-    let bf = sum_floats([], -1.0) + sum_floats([1.5], -1.0) + sum_floats(floats_many, -1.0) + sum_floats(floats_many, 5.0)
-    let c = sum_strs([], 99) + sum_strs([\"solo\"], 99) + sum_strs(strs_many, 99) + sum_strs(strs_many, 4)
-    let d = nested_lists([1, 2, 3], [1.0, 2.0], [\"a\", \"\", \"bc\"])
-    let mut bonus = 0
-    if bf > 10.0 { bonus = 1 }
-    print(a + c + d + bonus)
-}
-";
-    let compiled = compile_source(src_small).expect("compiles");
-    for fname in ["sum_ints", "sum_floats", "sum_strs", "nested_lists"] {
-        let dis = compiled
-            .iter()
-            .find(|(name, _)| name == fname)
-            .unwrap_or_else(|| panic!("missing {fname}"))
-            .1
-            .as_str();
-        assert!(dis.contains("ForListNext "), "expected ForListNext in {fname}:\n{dis}");
-        assert!(dis.contains("HoldIter "), "expected HoldIter in {fname}:\n{dis}");
-        assert!(dis.contains("Unhold"), "expected Unhold in {fname}:\n{dis}");
-    }
-
-    let (o, stats) = compare(src_small, None, 10_000);
-    assert_eq!(o.panic, None);
-    ran_natively(stats, "for_list_next Always");
-    if !stressed() {
-        assert_eq!(stats.exits, 0, "{stats:?}");
-    }
-
-    // Also test a long (80-item) List[str] loop with early break.
-    let long_str_src = "fn sum_strs(ss: List[str], stop_at: str) -> int {
-    let mut acc = 0
-    for s in ss {
-        if s == stop_at { break }
-        acc += s.len()
-    }
-    return acc
-}
-fn main() {
-    let mut ss: List[str] = []
-    for i in 0..80 {
-        if i == 30 { ss.push(\"stop\") } else { ss.push(\"item\") }
-    }
-    print(sum_strs(ss, \"z\") + sum_strs(ss, \"stop\"))
-}
-";
-    let (o, _) = compare(long_str_src, None, 10_000);
-    assert_eq!(o.panic, None);
-
-    // Pure `for x in list` helper with tight full budget sweep to exercise ForListNext budget cuts.
-    let small_sweep = "fn work(empty: List[int], xs: List[int], fs: List[float], ss: List[str]) -> int {
-    let mut t = 0
-    let mut ft = 0.0
-    for _ in empty { t += 1000 }
-    for x in xs { t += x }
-    for f in fs { ft += f }
-    for s in ss { t += s.len() }
-    if ft > 1.0 { t += 1 }
-    return t
-}
-fn main() {
-    print(work([], [1, 2, 3, 4], [1.5, 2.5], [\"ab\", \"cde\"]))
-}
-";
-    let (base, s_stats) = compare(small_sweep, None, 10_000);
-    assert_eq!(base.panic, None);
-    ran_natively(s_stats, "small_sweep");
-    if !stressed() {
-        assert_eq!(s_stats.exits, 0, "{s_stats:?}");
-    }
-    for budget in 0..=base.steps + 2 {
-        compare(small_sweep, Some(budget), 10_000);
-    }
-
-    // Exit stress on `for x in list` across `List[int]`, `List[float]`, and `List[str]`.
-    let (off, _) = run(small_sweep, NativeMode::Off, None, 10_000);
-    for every in [1, 2, 3, 7] {
-        let stress_opts = Options {
-            native_stress: every,
-            ..opts(None, 10_000)
-        };
-        let o = run_source_native(small_sweep, &stress_opts, Some(NativeMode::Always));
-        same(&off, &o, &format!("for_list stress every {every}"));
-    }
-
-    // `NativeMode::Auto` via outer hot loop calling `for x in list` functions.
-    let src_auto = "fn sum_all(xs: List[int], fs: List[float], ss: List[str]) -> int {
-    let mut s = 0
-    let mut ft = 0.0
-    for x in xs { s += x }
-    for f in fs { ft += f }
-    for st in ss { s += st.len() }
-    if ft > 1.0 { s += 1 }
-    return s
-}
-fn main() {
-    let mut total = 0
-    let xs = [1, 2, 3, 4]
-    let fs = [1.0, 2.0, 3.0]
-    let ss = [\"hi\", \"there\"]
-    for i in 0..1200 {
-        total += sum_all(xs, fs, ss) + i % 3
-    }
-    print(total)
-}
-";
-    let (o, auto_stats) = compare_auto(src_auto, None, 10_000);
-    assert_eq!(o.panic, None);
-    ran_natively(auto_stats, "for_list Auto");
-}
-
-#[test]
-fn fast_scalar_call_returns_run_natively_with_zero_exits() {
-    let src_small = "fn fib(n: int) -> int {
-    if n < 2 { return n }
-    return fib(n - 1) + fib(n - 2)
-}
-fn add_mul(a: int, b: int) -> int => (a + b) * 3
-fn step_f(x: float, y: float) -> float => x * 1.25 + y
-fn flip_b(a: bool, b: bool) -> bool => a != b
-fn touch_unit(x: int) {
-    let _y = x + 1
-}
-fn id_gen[T](x: T) -> T => x
-fn bench_calls(n: int) -> int {
-    let mut total = fib(12)
-    let mut f = 1.0
-    let mut flag = false
-    for i in 0..n {
-        let a = add_mul(i, i + 1)
-        let b = id_gen(i % 7) + id_gen(i % 5)
-        f = step_f(f, 0.5)
-        if f > 100.0 { f = 1.5 }
-        flag = flip_b(flag, i % 2 == 0)
-        touch_unit(i)
-        if flag {
-            total += a + b
-        } else {
-            total += a - b
-        }
-    }
-    if f > 0.0 { total += 1 }
-    return total
-}
-fn main() {
-    print(bench_calls(40))
-}
-";
-    let (o, stats) = compare(src_small, None, 10_000);
-    assert_eq!(o.panic, None);
-    ran_natively(stats, "fast scalar call returns Always");
-    if !stressed() {
-        assert_eq!(stats.deopts, 0, "{stats:?}");
-        assert!(
-            stats.exits <= 1,
-            "expected at most one cold-callee handoff exit: {stats:?}"
-        );
-    }
-
-    // Budget sweep across recursive fib + multi-call loop.
-    for budget in (0..=o.steps + 2).step_by(19).chain([o.steps - 1, o.steps]) {
-        compare(src_small, Some(budget), 10_000);
-    }
-
-    // NativeMode::Auto compiles and runs both the hot loop and recursive fib.
-    let src_auto = src_small.replace("bench_calls(40)", "bench_calls(1200)");
-    let (o, auto_stats) = compare_auto(&src_auto, None, 10_000);
-    assert_eq!(o.panic, None);
-    ran_natively(auto_stats, "fast scalar call returns Auto");
-
-    // Exit stress compatibility.
-    let (off, _) = run(src_small, NativeMode::Off, None, 10_000);
-    for every in [1, 2, 3, 7] {
-        let stress_opts = Options {
-            native_stress: every,
-            ..opts(None, 10_000)
-        };
-        let o = run_source_native(src_small, &stress_opts, Some(NativeMode::Always));
-        same(&off, &o, &format!("fast_calls stress every {every}"));
-    }
-}
-
-#[test]
-fn str_concat_new_struct_new_list_and_eq_run_natively() {
-    let src_small = "struct Pair { a: int, b: int, label: str }
-fn make_and_check(n: int, prefix: str, target: str) -> int {
-    let mut acc = 0
-    let mut eq_flag = true
-    let pad = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"
-    for i in 0..n {
-        let joined = prefix + \"-\" + target
-        let interp = \"v={i}:{joined}\"
-        let p = Pair { a: i, b: i * 2 + 1, label: interp }
-        let xs = [p.a, p.b, p.label.len()]
-        let ss = [joined, prefix]
-        acc += xs[0] + xs[1] + xs[2] + ss.len()
-        if joined == target {
-            acc += 10
-        }
-        if p.label != \"never\" {
-            acc += 1
-        }
-        if prefix < target {
-            acc += 2
-        }
-        let b1 = i % 2 == 0
-        let b2 = i % 3 == 0
-        if b1 == eq_flag && b2 != eq_flag {
-            acc += 3
-        }
-        eq_flag = !eq_flag
-        if i % 10 == 0 {
-            let big = pad + interp
-            acc += big.len()
-        }
-    }
-    return acc
-}
-fn main() {
-    print(make_and_check(30, \"col\", \"bri\"))
-}
-";
-    let compiled = compile_source(src_small).expect("compiles");
-    let dis = compiled
-        .into_iter()
-        .find(|(name, _)| name == "make_and_check")
-        .expect("make_and_check")
-        .1;
-    assert!(dis.contains("StrConcat "), "expected StrConcat in:\n{dis}");
-    assert!(dis.contains("NewStruct "), "expected NewStruct in:\n{dis}");
-    assert!(dis.contains("NewList "), "expected NewList in:\n{dis}");
-    assert!(dis.contains("Binary "), "expected Binary in:\n{dis}");
-
-    let (o, stats) = compare(src_small, None, 10_000);
-    assert_eq!(o.panic, None);
-    ran_natively(stats, "str_concat/struct/list/eq Always");
-    if !stressed() {
-        assert_eq!(stats.exits, 0, "{stats:?}\n{dis}");
-    }
-
-    // Budget sweep covering StrConcat bytes_steps cuts, NewStruct, NewList, and Binary.
-    for budget in (0..=o.steps + 2).step_by(17).chain([o.steps - 1, o.steps]) {
-        compare(src_small, Some(budget), 10_000);
-    }
-
-    // Tight full sweep on long StrConcat (>= 64 bytes) to hit exact bytes_steps boundary.
-    let long_concat = "fn build(n: int) -> int {
-    let chunk = \"abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ01\"
-    let mut total = 0
-    for i in 0..n {
-        let s = chunk + \"-{i}\"
-        total += s.len()
-    }
-    return total
-}
-fn main() {
-    print(build(12))
-}
-";
-    let (base_long, long_stats) = compare(long_concat, None, 10_000);
-    assert_eq!(base_long.panic, None);
-    ran_natively(long_stats, "long_concat");
-    if !stressed() {
-        assert_eq!(long_stats.exits, 0, "{long_stats:?}");
-    }
-    for budget in 0..=base_long.steps + 2 {
-        compare(long_concat, Some(budget), 10_000);
-    }
-
-    // NativeMode::Auto parity.
-    let src_auto = src_small.replace("make_and_check(30,", "make_and_check(1200,");
-    let (o, auto_stats) = compare_auto(&src_auto, None, 10_000);
-    assert_eq!(o.panic, None);
-    ran_natively(auto_stats, "str_concat/struct/list/eq Auto");
-
-    // Exit stress compatibility.
-    let (off, _) = run(src_small, NativeMode::Off, None, 10_000);
-    for every in [1, 2, 3, 7] {
-        let stress_opts = Options {
-            native_stress: every,
-            ..opts(None, 10_000)
-        };
-        let o = run_source_native(src_small, &stress_opts, Some(NativeMode::Always));
-        same(&off, &o, &format!("str_struct_list stress every {every}"));
-    }
-}
-
-#[test]
-fn enums_option_result_and_patterns_run_natively() {
-    let src_small = "enum Dir { North, East, South, West }
-enum Shape { Point, Circle(int), Rect(w: int, h: int) }
-class Link { val: int, next: Link? }
-fn classify_tag(tag: str, code: int, flag: bool) -> int {
-    let a = match code {
-        0 | 1 => 10
-        2..=5 => 20
-        6..10 => 30
-        100 => 40
-        _ => 1
-    }
-    let b = match tag {
-        \"alpha\" => 5
-        \"beta\" => 7
-        _ => 2
-    }
-    let c = match flag {
-        true => 3
-        false => 4
-    }
-    return a + b + c
-}
-fn eval_enums(n: int) -> int {
-    let mut acc = 0
-    let mut chain: Link? = none
-    for i in 0..n {
-        let d = if i % 4 == 0 {
-            Dir.North
-        } else if i % 4 == 1 {
-            Dir.East
-        } else if i % 4 == 2 {
-            Dir.South
-        } else {
-            Dir.West
-        }
-        acc += match d {
-            Dir.North => 1
-            Dir.East => 2
-            Dir.South => 3
-            Dir.West => 4
-        }
-
-        let s = if i % 3 == 0 {
-            Shape.Point
-        } else if i % 3 == 1 {
-            Shape.Circle(i + 1)
-        } else {
-            Shape.Rect(h: i + 2, w: i + 3)
-        }
-        acc += match s {
-            Shape.Point => 5
-            Shape.Circle(r) => r
-            Shape.Rect(w: width, h: height) => width + height
-        }
-
-        let opt: int? = if i % 2 == 0 { some(i * 3) } else { none }
-        acc += match opt {
-            some(v) => v
-            none => 1
-        }
-
-        let res: Result[int, str] = if i % 5 == 0 { err(\"bad\") } else { ok(i + 7) }
-        acc += match res {
-            ok(v) => v
-            err(msg) => msg.len()
-        }
-
-        let tag = if i % 2 == 0 { \"alpha\" } else { \"other\" }
-        acc += classify_tag(tag, i % 11, i % 2 == 0)
-
-        chain = some(Link { val: i % 9, next: chain })
-    }
-    let mut cur = chain
-    while let some(node) = cur {
-        acc += node.val
-        cur = node.next
-    }
-    return acc
-}
-fn main() {
-    print(eval_enums(24))
-}
-";
-    let compiled = compile_source(src_small).expect("compiles");
-    let eval_dis = compiled
-        .iter()
-        .find(|(name, _)| name == "eval_enums")
-        .expect("eval_enums")
-        .1
-        .as_str();
-    let cls_dis = compiled
-        .iter()
-        .find(|(name, _)| name == "classify_tag")
-        .expect("classify_tag")
-        .1
-        .as_str();
-    assert!(eval_dis.contains("NewVariant "), "expected NewVariant in:\n{eval_dis}");
-    assert!(eval_dis.contains("TestVariant "), "expected TestVariant in:\n{eval_dis}");
-    assert!(eval_dis.contains("Unpack"), "expected Unpack/UnpackMove in:\n{eval_dis}");
-    assert!(cls_dis.contains("TestInt "), "expected TestInt in:\n{cls_dis}");
-    assert!(cls_dis.contains("TestLit "), "expected TestLit in:\n{cls_dis}");
-    assert!(cls_dis.contains("TestRange "), "expected TestRange in:\n{cls_dis}");
-
-    let (o, stats) = compare(src_small, None, 10_000);
-    assert_eq!(o.panic, None);
-    ran_natively(stats, "enums/option/result Always");
-    if !stressed() {
-        assert!(
-            stats.exits <= 1,
-            "expected at most one cold-callee handoff exit: {stats:?}\n{eval_dis}\n{cls_dis}"
-        );
-    }
-
-    // Strided budget sweep on comprehensive enum/pattern program.
-    for budget in (0..=o.steps + 2).step_by(29).chain([o.steps - 1, o.steps]) {
-        compare(src_small, Some(budget), 10_000);
-    }
-
-    // Full budget sweep (every single step) on a focused enum/Option/Result helper.
-    let tiny_sweep = "enum Val { Zero, Pair(a: int, b: int) }
-fn tiny(n: int) -> int {
-    let mut acc = 0
-    for i in 0..n {
-        let v = if i % 2 == 0 { Val.Zero } else { Val.Pair(a: i, b: i + 1) }
-        acc += match v {
-            Val.Zero => 1
-            Val.Pair(a: x, b: y) => x + y
-        }
-        let o: int? = if i % 3 == 0 { none } else { some(i) }
-        acc += match o {
-            some(x) => x
-            none => 0
-        }
-        let r: Result[int, str] = if i % 2 == 0 { ok(i) } else { err(\"e\") }
-        acc += match r {
-            ok(x) => x
-            err(s) => s.len()
-        }
-    }
-    return acc
-}
-fn main() {
-    print(tiny(8))
-}
-";
-    let (base_tiny, tiny_stats) = compare(tiny_sweep, None, 10_000);
-    assert_eq!(base_tiny.panic, None);
-    ran_natively(tiny_stats, "tiny enum sweep");
-    if !stressed() {
-        assert_eq!(tiny_stats.exits, 0, "{tiny_stats:?}");
-    }
-    for budget in 0..=base_tiny.steps + 2 {
-        compare(tiny_sweep, Some(budget), 10_000);
-    }
-
-    // NativeMode::Auto parity.
-    let src_auto = src_small.replace("eval_enums(24)", "eval_enums(1200)");
-    let (o, auto_stats) = compare_auto(&src_auto, None, 10_000);
-    assert_eq!(o.panic, None);
-    ran_natively(auto_stats, "enums/option/result Auto");
-
-    // Exit stress compatibility.
-    let (off, _) = run(src_small, NativeMode::Off, None, 10_000);
-    for every in [1, 2, 3, 7] {
-        let stress_opts = Options {
-            native_stress: every,
-            ..opts(None, 10_000)
-        };
-        let o = run_source_native(src_small, &stress_opts, Some(NativeMode::Always));
-        same(&off, &o, &format!("enums stress every {every}"));
-    }
-}
-
-#[test]
-fn tuples_maps_and_classes_run_natively() {
-    let src_small = "struct Pt { x: int, y: float }
-class Empty {}
-class One { a: int }
-class Four { a: int, b: float, ok: bool, tag: str }
-fn work_agg(n: int) -> int {
-    let mut acc = 0
-    let mut facc = 0.0
-    let mut empty_m: Map[int, int] = {:}
-    for i in 0..n {
-        let _e = Empty {}
-        let one = One { a: i }
-        let f = Four { a: i + 1, b: 1.5, ok: i % 2 == 0, tag: \"k\" }
-        f.a += 2
-        f.b += 0.5
-        f.tag = \"ok\"
-
-        let t = (one.a, f.a, f.tag)
-        let (ta, tb, ts) = t
-        let nested = (Pt { x: i, y: 2.5 }, (t.0 + t.1, f.ok))
-        acc += ta + tb + ts.len() + nested.0.x + nested.1.0
-        if nested.1.1 {
-            facc += f.b + nested.0.y
-        }
-
-        empty_m[i % 5] = i
-        let mi = {1: i, 2: i + 10, 1: i + 20}
-        let ms = {\"a\": i, \"b\": i + 3}
-        acc += empty_m[i % 5] + mi[1] + mi[2] + ms[\"a\"] + ms[\"b\"]
-    }
-    if facc > 1.0 {
-        acc += 1
-    }
-    return acc + empty_m[0]
-}
-fn main() {
-    print(work_agg(20))
-}
-";
-    let compiled = compile_source(src_small).expect("compiles");
-    let dis = compiled
-        .into_iter()
-        .find(|(name, _)| name == "work_agg")
-        .expect("work_agg")
-        .1;
-    for expected in [
-        "NewTuple ",
-        "GetPath ",
-        "NewMap ",
-        "MapInsert ",
-        "NewObject ",
-        "ObjGet ",
-        "PlaceSet ",
-    ] {
-        assert!(dis.contains(expected), "expected {expected} in:\n{dis}");
-    }
-
-    let (o, stats) = compare(src_small, None, 10_000);
-    assert_eq!(o.panic, None);
-    ran_natively(stats, "tuples/maps/classes Always");
-    if !stressed() {
-        assert_eq!(stats.exits, 0, "{stats:?}\n{dis}");
-    }
-
-    // Strided budget sweep on comprehensive tuple/map/class workload.
-    for budget in (0..=o.steps + 2).step_by(29).chain([o.steps - 1, o.steps]) {
-        compare(src_small, Some(budget), 10_000);
-    }
-
-    // Full budget sweep on a focused tuple/map/class helper.
-    let tiny_sweep = "class Counter { v: int }
-fn tiny(n: int) -> int {
-    let mut acc = 0
-    let mut m: Map[int, int] = {:}
-    for i in 0..n {
-        let c = Counter { v: i + 1 }
-        c.v += 2
-        let t = (c.v, i * 3)
-        let lit = {10: t.0, 20: t.1}
-        m[i % 3] = lit[10] + lit[20]
-        acc += m[i % 3]
-    }
-    return acc
-}
-fn main() {
-    print(tiny(8))
-}
-";
-    let (base_tiny, tiny_stats) = compare(tiny_sweep, None, 10_000);
-    assert_eq!(base_tiny.panic, None);
-    ran_natively(tiny_stats, "tiny tuple/map/class sweep");
-    if !stressed() {
-        assert_eq!(tiny_stats.exits, 0, "{tiny_stats:?}");
-    }
-    for budget in 0..=base_tiny.steps + 2 {
-        compare(tiny_sweep, Some(budget), 10_000);
-    }
-
-    // NativeMode::Auto parity.
-    let src_auto = src_small.replace("work_agg(20)", "work_agg(1200)");
-    let (o, auto_stats) = compare_auto(&src_auto, None, 10_000);
-    assert_eq!(o.panic, None);
-    ran_natively(auto_stats, "tuples/maps/classes Auto");
-
-    // Exit stress compatibility.
-    let (off, _) = run(src_small, NativeMode::Off, None, 10_000);
-    for every in [1, 2, 3, 7] {
-        let stress_opts = Options {
-            native_stress: every,
-            ..opts(None, 10_000)
-        };
-        let o = run_source_native(src_small, &stress_opts, Some(NativeMode::Always));
-        same(&off, &o, &format!("tuples_maps_classes stress every {every}"));
-    }
-
-    // Duplicate key in a map literal releasing a Drop-hook object propagates hook panics cleanly.
-    let hook_src = "class Bomb { id: int }
-impl Drop for Bomb {
-    fn drop(self) {
-        if self.id == 1 { panic(\"map_lit_drop_boom\") }
-    }
-}
-fn dup_map() -> int {
-    let m = {1: Bomb { id: 1 }, 1: Bomb { id: 2 }}
-    return m.len()
-}
-fn main() {
-    print(dup_map())
-}
-";
-    let (o, _) = compare(hook_src, None, 10_000);
-    assert_eq!(o.panic.as_deref(), Some("map_lit_drop_boom"));
-}
-
-#[test]
-fn match_arm_break_and_continue_with_zero_offset_jmp_compiles_natively() {
-    let src = "fn scan(n: int) -> int {
-    let mut sum = 0
-    for i in 0..n {
-        let v = match i % 4 {
-            0 => continue
-            3 => break
-            x => x
-        }
-        sum += v
-    }
-    return sum
-}
-fn main() {
-    print(scan(12))
-}
-";
-    let (o, stats) = compare(src, None, 10_000);
-    assert_eq!(o.panic, None);
-    assert_eq!(o.stdout, "3\n");
-    ran_natively(stats, "match arm break/continue");
-    if !stressed() {
-        assert_eq!(stats.exits, 0, "{stats:?}");
-    }
 }
