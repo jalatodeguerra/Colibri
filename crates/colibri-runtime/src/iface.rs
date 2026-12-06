@@ -33,7 +33,10 @@ impl DefaultValue {
         match self {
             DefaultValue::Int(v) => v.to_string(),
             DefaultValue::UInt(v) => v.to_string(),
-            DefaultValue::Float(v) => signed_float_literal(*v).unwrap_or_else(|| "0.0".to_string()),
+            DefaultValue::Float(v) => {
+                let normalized = if *v == 0.0 { 0.0 } else { *v };
+                signed_float_literal(normalized).unwrap_or_else(|| "0.0".to_string())
+            }
             DefaultValue::Bool(b) => b.to_string(),
             DefaultValue::Str(s) => format!("\"{}\"", escape_text(s)),
             DefaultValue::None => "none".to_string(),
@@ -358,7 +361,11 @@ pub(crate) fn render(
         );
         let decl = &reg.decls[i];
         match decl {
-            TypeDecl::Struct { name, fields } => {
+            TypeDecl::Struct {
+                name,
+                fields,
+                defaults,
+            } => {
                 if fields.is_empty() {
                     body.push_str(&format!("struct {name} {{}}\n"));
                 } else {
@@ -366,7 +373,14 @@ pub(crate) fn render(
                     let scope = reg.decl_scope[i].as_deref().unwrap_or(DEFAULT_MODULE);
                     let fields: Vec<String> = fields
                         .iter()
-                        .map(|(n, t)| format!("{n}: {}", reg.spelled(scope, module, t)))
+                        .enumerate()
+                        .map(|(idx, (n, t))| {
+                            let ty = reg.spelled(scope, module, t);
+                            match defaults.get(idx).and_then(Option::as_ref) {
+                                Some(d) => format!("{n}: {ty} = {}", d.format_cbi()),
+                                None => format!("{n}: {ty}"),
+                            }
+                        })
                         .collect();
                     body.push_str(&format!("struct {name} {{ {} }}\n", fields.join(", ")));
                 }
@@ -379,9 +393,30 @@ pub(crate) fn render(
             } => {
                 // `@module`: the module's own enum (`fs.Error`), open to new variants.
                 let attr = if *local { "@module " } else { "" };
+                let scope = reg.decl_scope[i].as_deref().unwrap_or(DEFAULT_MODULE);
+                let rendered_variants: Vec<String> = variants
+                    .iter()
+                    .map(|v| match &v.payload {
+                        crate::types::VariantPayloadDesc::Unit => v.name.clone(),
+                        crate::types::VariantPayloadDesc::Positional(tys) => {
+                            let params: Vec<String> = tys
+                                .iter()
+                                .map(|t| reg.spelled(scope, module, t).to_string())
+                                .collect();
+                            format!("{}({})", v.name, params.join(", "))
+                        }
+                        crate::types::VariantPayloadDesc::Named(fields) => {
+                            let params: Vec<String> = fields
+                                .iter()
+                                .map(|(n, t)| format!("{n}: {}", reg.spelled(scope, module, t)))
+                                .collect();
+                            format!("{}({})", v.name, params.join(", "))
+                        }
+                    })
+                    .collect();
                 body.push_str(&format!(
                     "{attr}enum {name} {{ {} }}\n",
-                    variants.join(", ")
+                    rendered_variants.join(", ")
                 ));
                 render_methods(&mut body, reg, module, name, reg.value_methods_of(i));
             }
@@ -682,6 +717,51 @@ mod tests {
         assert!(documented.text.contains("/// Adds something.\n///\n/// Details.\nfn f(x: int = -3, tag: Option[str] = none) -> int\n"));
         let parsed = HostEnv::from_text(&documented.text).unwrap();
         assert_eq!(parsed.canonical_texts(), [documented.text]);
+    }
+
+    #[test]
+    fn struct_defaults_and_data_enums_render_and_round_trip() {
+        use crate::types::EnumVariantDesc;
+
+        let mut reg = TypeRegistry::new();
+        reg.define_struct_with_defaults(
+            "Cfg",
+            vec![
+                ("host", TypeDesc::Str, Some(DefaultValue::from("localhost"))),
+                ("port", TypeDesc::Int, Some(DefaultValue::from(8080_i64))),
+                ("offset", TypeDesc::Int, Some(DefaultValue::from(-5_i64))),
+                ("tls", TypeDesc::Bool, Some(DefaultValue::from(false))),
+                ("tag", TypeDesc::Option(Box::new(TypeDesc::Str)), Some(DefaultValue::None)),
+            ],
+        );
+        reg.define_data_enum(
+            "Event",
+            vec![
+                EnumVariantDesc::unit("Quit"),
+                EnumVariantDesc::positional("Move", vec![TypeDesc::Int, TypeDesc::Int]),
+                EnumVariantDesc::named(
+                    "Resize",
+                    vec![("w", TypeDesc::Int), ("h", TypeDesc::Int)],
+                ),
+            ],
+        );
+        let rendered = render(&reg, &[], &[], DEFAULT_MODULE);
+        assert!(
+            rendered.text.contains(
+                "struct Cfg { host: str = \"localhost\", port: int = 8080, offset: int = -5, tls: bool = false, tag: Option[str] = none }\n"
+            ),
+            "{}",
+            rendered.text
+        );
+        assert!(
+            rendered
+                .text
+                .contains("enum Event { Quit, Move(int, int), Resize(w: int, h: int) }\n"),
+            "{}",
+            rendered.text
+        );
+        let parsed = HostEnv::from_text(&rendered.text).unwrap();
+        assert_eq!(parsed.canonical_texts(), [rendered.text]);
     }
 }
 

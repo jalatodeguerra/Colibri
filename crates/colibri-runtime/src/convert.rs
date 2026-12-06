@@ -48,6 +48,22 @@ impl Value {
             _ => None,
         }
     }
+
+    /// The `i`th payload field of an enum value.
+    pub fn variant_field(&self, i: usize) -> Option<Value> {
+        match &*self.0.unsugar() {
+            Inner::Enum(e) => e.payload.get(i).cloned().map(Value),
+            _ => None,
+        }
+    }
+
+    /// The number of payload fields on an enum value.
+    pub fn variant_payload_len(&self) -> Option<usize> {
+        match &*self.0.unsugar() {
+            Inner::Enum(e) => Some(e.payload.len()),
+            _ => None,
+        }
+    }
 }
 
 /// What a [`Value`] holds, one level deep: the shape a host function that works on any type

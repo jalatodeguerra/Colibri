@@ -341,7 +341,7 @@ fn main() {
     let mut p = P { x: 0, f: 0.5 }
     let mut m: Map[int, int] = {:}
     for i in 0..60 {
-        sum += i % 7
+        sum += i % 7 + (0..2).sum()
         let k = i * 3 - 1
         head = some(Node { value: k, next: head })
         p.x += i % 5
@@ -780,7 +780,8 @@ fn compute(n: int, p: Pt, node: Node, label: str) -> int {
         }
         total += cur
     }
-    return total + int(f) + pick_second(1, 2, n)
+    let bonus = if f > 0.0 { 1 } else { 0 }
+    return total + bonus + pick_second(1, 2, n)
 }
 fn main() {
     let p = Pt { x: 7, y: 1.5, ok: true }
@@ -1747,3 +1748,339 @@ fn main() {
     }
 }
 
+#[test]
+fn enums_option_result_and_patterns_run_natively() {
+    let src_small = "enum Dir { North, East, South, West }
+enum Shape { Point, Circle(int), Rect(w: int, h: int) }
+class Link { val: int, next: Link? }
+fn classify_tag(tag: str, code: int, flag: bool) -> int {
+    let a = match code {
+        0 | 1 => 10
+        2..=5 => 20
+        6..10 => 30
+        100 => 40
+        _ => 1
+    }
+    let b = match tag {
+        \"alpha\" => 5
+        \"beta\" => 7
+        _ => 2
+    }
+    let c = match flag {
+        true => 3
+        false => 4
+    }
+    return a + b + c
+}
+fn eval_enums(n: int) -> int {
+    let mut acc = 0
+    let mut chain: Link? = none
+    for i in 0..n {
+        let d = if i % 4 == 0 {
+            Dir.North
+        } else if i % 4 == 1 {
+            Dir.East
+        } else if i % 4 == 2 {
+            Dir.South
+        } else {
+            Dir.West
+        }
+        acc += match d {
+            Dir.North => 1
+            Dir.East => 2
+            Dir.South => 3
+            Dir.West => 4
+        }
+
+        let s = if i % 3 == 0 {
+            Shape.Point
+        } else if i % 3 == 1 {
+            Shape.Circle(i + 1)
+        } else {
+            Shape.Rect(h: i + 2, w: i + 3)
+        }
+        acc += match s {
+            Shape.Point => 5
+            Shape.Circle(r) => r
+            Shape.Rect(w: width, h: height) => width + height
+        }
+
+        let opt: int? = if i % 2 == 0 { some(i * 3) } else { none }
+        acc += match opt {
+            some(v) => v
+            none => 1
+        }
+
+        let res: Result[int, str] = if i % 5 == 0 { err(\"bad\") } else { ok(i + 7) }
+        acc += match res {
+            ok(v) => v
+            err(msg) => msg.len()
+        }
+
+        let tag = if i % 2 == 0 { \"alpha\" } else { \"other\" }
+        acc += classify_tag(tag, i % 11, i % 2 == 0)
+
+        chain = some(Link { val: i % 9, next: chain })
+    }
+    let mut cur = chain
+    while let some(node) = cur {
+        acc += node.val
+        cur = node.next
+    }
+    return acc
+}
+fn main() {
+    print(eval_enums(24))
+}
+";
+    let compiled = compile_source(src_small).expect("compiles");
+    let eval_dis = compiled
+        .iter()
+        .find(|(name, _)| name == "eval_enums")
+        .expect("eval_enums")
+        .1
+        .as_str();
+    let cls_dis = compiled
+        .iter()
+        .find(|(name, _)| name == "classify_tag")
+        .expect("classify_tag")
+        .1
+        .as_str();
+    assert!(eval_dis.contains("NewVariant "), "expected NewVariant in:\n{eval_dis}");
+    assert!(eval_dis.contains("TestVariant "), "expected TestVariant in:\n{eval_dis}");
+    assert!(eval_dis.contains("Unpack"), "expected Unpack/UnpackMove in:\n{eval_dis}");
+    assert!(cls_dis.contains("TestInt "), "expected TestInt in:\n{cls_dis}");
+    assert!(cls_dis.contains("TestLit "), "expected TestLit in:\n{cls_dis}");
+    assert!(cls_dis.contains("TestRange "), "expected TestRange in:\n{cls_dis}");
+
+    let (o, stats) = compare(src_small, None, 10_000);
+    assert_eq!(o.panic, None);
+    ran_natively(stats, "enums/option/result Always");
+    if !stressed() {
+        assert!(
+            stats.exits <= 1,
+            "expected at most one cold-callee handoff exit: {stats:?}\n{eval_dis}\n{cls_dis}"
+        );
+    }
+
+    // Strided budget sweep on comprehensive enum/pattern program.
+    for budget in (0..=o.steps + 2).step_by(29).chain([o.steps - 1, o.steps]) {
+        compare(src_small, Some(budget), 10_000);
+    }
+
+    // Full budget sweep (every single step) on a focused enum/Option/Result helper.
+    let tiny_sweep = "enum Val { Zero, Pair(a: int, b: int) }
+fn tiny(n: int) -> int {
+    let mut acc = 0
+    for i in 0..n {
+        let v = if i % 2 == 0 { Val.Zero } else { Val.Pair(a: i, b: i + 1) }
+        acc += match v {
+            Val.Zero => 1
+            Val.Pair(a: x, b: y) => x + y
+        }
+        let o: int? = if i % 3 == 0 { none } else { some(i) }
+        acc += match o {
+            some(x) => x
+            none => 0
+        }
+        let r: Result[int, str] = if i % 2 == 0 { ok(i) } else { err(\"e\") }
+        acc += match r {
+            ok(x) => x
+            err(s) => s.len()
+        }
+    }
+    return acc
+}
+fn main() {
+    print(tiny(8))
+}
+";
+    let (base_tiny, tiny_stats) = compare(tiny_sweep, None, 10_000);
+    assert_eq!(base_tiny.panic, None);
+    ran_natively(tiny_stats, "tiny enum sweep");
+    if !stressed() {
+        assert_eq!(tiny_stats.exits, 0, "{tiny_stats:?}");
+    }
+    for budget in 0..=base_tiny.steps + 2 {
+        compare(tiny_sweep, Some(budget), 10_000);
+    }
+
+    // NativeMode::Auto parity.
+    let src_auto = src_small.replace("eval_enums(24)", "eval_enums(1200)");
+    let (o, auto_stats) = compare_auto(&src_auto, None, 10_000);
+    assert_eq!(o.panic, None);
+    ran_natively(auto_stats, "enums/option/result Auto");
+
+    // Exit stress compatibility.
+    let (off, _) = run(src_small, NativeMode::Off, None, 10_000);
+    for every in [1, 2, 3, 7] {
+        let stress_opts = Options {
+            native_stress: every,
+            ..opts(None, 10_000)
+        };
+        let o = run_source_native(src_small, &stress_opts, Some(NativeMode::Always));
+        same(&off, &o, &format!("enums stress every {every}"));
+    }
+}
+
+#[test]
+fn tuples_maps_and_classes_run_natively() {
+    let src_small = "struct Pt { x: int, y: float }
+class Empty {}
+class One { a: int }
+class Four { a: int, b: float, ok: bool, tag: str }
+fn work_agg(n: int) -> int {
+    let mut acc = 0
+    let mut facc = 0.0
+    let mut empty_m: Map[int, int] = {:}
+    for i in 0..n {
+        let _e = Empty {}
+        let one = One { a: i }
+        let f = Four { a: i + 1, b: 1.5, ok: i % 2 == 0, tag: \"k\" }
+        f.a += 2
+        f.b += 0.5
+        f.tag = \"ok\"
+
+        let t = (one.a, f.a, f.tag)
+        let (ta, tb, ts) = t
+        let nested = (Pt { x: i, y: 2.5 }, (t.0 + t.1, f.ok))
+        acc += ta + tb + ts.len() + nested.0.x + nested.1.0
+        if nested.1.1 {
+            facc += f.b + nested.0.y
+        }
+
+        empty_m[i % 5] = i
+        let mi = {1: i, 2: i + 10, 1: i + 20}
+        let ms = {\"a\": i, \"b\": i + 3}
+        acc += empty_m[i % 5] + mi[1] + mi[2] + ms[\"a\"] + ms[\"b\"]
+    }
+    if facc > 1.0 {
+        acc += 1
+    }
+    return acc + empty_m[0]
+}
+fn main() {
+    print(work_agg(20))
+}
+";
+    let compiled = compile_source(src_small).expect("compiles");
+    let dis = compiled
+        .into_iter()
+        .find(|(name, _)| name == "work_agg")
+        .expect("work_agg")
+        .1;
+    for expected in [
+        "NewTuple ",
+        "GetPath ",
+        "NewMap ",
+        "MapInsert ",
+        "NewObject ",
+        "ObjGet ",
+        "PlaceSet ",
+    ] {
+        assert!(dis.contains(expected), "expected {expected} in:\n{dis}");
+    }
+
+    let (o, stats) = compare(src_small, None, 10_000);
+    assert_eq!(o.panic, None);
+    ran_natively(stats, "tuples/maps/classes Always");
+    if !stressed() {
+        assert_eq!(stats.exits, 0, "{stats:?}\n{dis}");
+    }
+
+    // Strided budget sweep on comprehensive tuple/map/class workload.
+    for budget in (0..=o.steps + 2).step_by(29).chain([o.steps - 1, o.steps]) {
+        compare(src_small, Some(budget), 10_000);
+    }
+
+    // Full budget sweep on a focused tuple/map/class helper.
+    let tiny_sweep = "class Counter { v: int }
+fn tiny(n: int) -> int {
+    let mut acc = 0
+    let mut m: Map[int, int] = {:}
+    for i in 0..n {
+        let c = Counter { v: i + 1 }
+        c.v += 2
+        let t = (c.v, i * 3)
+        let lit = {10: t.0, 20: t.1}
+        m[i % 3] = lit[10] + lit[20]
+        acc += m[i % 3]
+    }
+    return acc
+}
+fn main() {
+    print(tiny(8))
+}
+";
+    let (base_tiny, tiny_stats) = compare(tiny_sweep, None, 10_000);
+    assert_eq!(base_tiny.panic, None);
+    ran_natively(tiny_stats, "tiny tuple/map/class sweep");
+    if !stressed() {
+        assert_eq!(tiny_stats.exits, 0, "{tiny_stats:?}");
+    }
+    for budget in 0..=base_tiny.steps + 2 {
+        compare(tiny_sweep, Some(budget), 10_000);
+    }
+
+    // NativeMode::Auto parity.
+    let src_auto = src_small.replace("work_agg(20)", "work_agg(1200)");
+    let (o, auto_stats) = compare_auto(&src_auto, None, 10_000);
+    assert_eq!(o.panic, None);
+    ran_natively(auto_stats, "tuples/maps/classes Auto");
+
+    // Exit stress compatibility.
+    let (off, _) = run(src_small, NativeMode::Off, None, 10_000);
+    for every in [1, 2, 3, 7] {
+        let stress_opts = Options {
+            native_stress: every,
+            ..opts(None, 10_000)
+        };
+        let o = run_source_native(src_small, &stress_opts, Some(NativeMode::Always));
+        same(&off, &o, &format!("tuples_maps_classes stress every {every}"));
+    }
+
+    // Duplicate key in a map literal releasing a Drop-hook object propagates hook panics cleanly.
+    let hook_src = "class Bomb { id: int }
+impl Drop for Bomb {
+    fn drop(self) {
+        if self.id == 1 { panic(\"map_lit_drop_boom\") }
+    }
+}
+fn dup_map() -> int {
+    let m = {1: Bomb { id: 1 }, 1: Bomb { id: 2 }}
+    return m.len()
+}
+fn main() {
+    print(dup_map())
+}
+";
+    let (o, _) = compare(hook_src, None, 10_000);
+    assert_eq!(o.panic.as_deref(), Some("map_lit_drop_boom"));
+}
+
+#[test]
+fn match_arm_break_and_continue_with_zero_offset_jmp_compiles_natively() {
+    let src = "fn scan(n: int) -> int {
+    let mut sum = 0
+    for i in 0..n {
+        let v = match i % 4 {
+            0 => continue
+            3 => break
+            x => x
+        }
+        sum += v
+    }
+    return sum
+}
+fn main() {
+    print(scan(12))
+}
+";
+    let (o, stats) = compare(src, None, 10_000);
+    assert_eq!(o.panic, None);
+    assert_eq!(o.stdout, "3\n");
+    ran_natively(stats, "match arm break/continue");
+    if !stressed() {
+        assert_eq!(stats.exits, 0, "{stats:?}");
+    }
+}

@@ -1460,7 +1460,10 @@ fn every_failing_module_declares_its_error_enum_and_keeps_the_erased_signatures(
             "enum Error { NotFound, Invalid, InvalidData, Other }",
         ),
         ("log", "enum Error { InvalidLevel }"),
-        ("args", "enum Error { UnknownOption }"),
+        (
+            "args",
+            "enum Error { UnknownOption, UnknownFlag, MissingValue, MissingRequired, InvalidInt, InvalidFloat, TooManyArgs, Other }",
+        ),
         ("url", "enum Error { Syntax, Escape, NotAbsolute }"),
         (
             "gzip",

@@ -947,10 +947,95 @@ const HTTP: Table = &[
 ];
 
 const ARGS: Table = &[
-    ("Error", "Why `check` refused the arguments."),
+    ("Error", "Why `check` or `Parser` refused the arguments."),
     (
         "Error.UnknownOption",
-        "An option that the program does not know.",
+        "An option that the program does not know (from `check`).",
+    ),
+    (
+        "Error.UnknownFlag",
+        "A flag or option that the parser does not recognize.",
+    ),
+    (
+        "Error.MissingValue",
+        "An option that takes a value was given without one.",
+    ),
+    (
+        "Error.MissingRequired",
+        "A required option was not provided.",
+    ),
+    (
+        "Error.InvalidInt",
+        "An integer option's value could not be parsed as an integer.",
+    ),
+    (
+        "Error.InvalidFloat",
+        "A float option's value could not be parsed as a number.",
+    ),
+    (
+        "Error.TooManyArgs",
+        "Too many positional arguments were provided.",
+    ),
+    ("Error.Other", "Any other argument parsing failure."),
+    (
+        "Parsed",
+        "The parsed command-line arguments returned by `Parser.parse` and `Parser.parse_args`.",
+    ),
+    (
+        "Parsed.flag",
+        "Whether the boolean flag `name` was set.",
+    ),
+    (
+        "Parsed.option",
+        "The string value of option `name` (or its non-empty default), or `none` if omitted.",
+    ),
+    (
+        "Parsed.int_option",
+        "The integer value of option `name` (or its non-zero default), or `none` if omitted.",
+    ),
+    (
+        "Parsed.positionals",
+        "The positional arguments in order, including everything after `--`.",
+    ),
+    (
+        "Parsed.help_requested",
+        "Whether `-h` or `--help` was given.",
+    ),
+    (
+        "Parser",
+        "A declarative command-line argument parser, created with `parser`. Configure flags, options and positionals, then call `parse` or `parse_args`.",
+    ),
+    (
+        "Parser.flag",
+        "Declares a boolean flag (`--name`, and optionally `-short`).",
+    ),
+    (
+        "Parser.option",
+        "Declares an optional string option (`--name VAL`, `--name=VAL`, and optionally `-short VAL`), with an optional non-empty `default`.",
+    ),
+    (
+        "Parser.required_option",
+        "Declares a required string option (`--name VAL`, `--name=VAL`, and optionally `-short VAL`). Missing it is `Error.MissingRequired` unless help is requested.",
+    ),
+    (
+        "Parser.int_option",
+        "Declares an integer option (`--name N`, `--name=N`, and optionally `-short N`), with an optional non-zero `default`. Non-integer values fail with `Error.InvalidInt`.",
+    ),
+    (
+        "Parser.positional",
+        "Declares a named positional argument for `help_text` formatting.",
+    ),
+    (
+        "Parser.help_text",
+        "Generates formatted `Usage: ...`, `Arguments:` and `Options:` help text, automatically including `-h, --help`.",
+    ),
+    (
+        "Parser.parse",
+        "Parses an explicit argument list (`argv`), handling `--flag`, `-f`, combined boolean short flags like `-vf`, `--opt val`, `--opt=val`, `-o val`, `--`, and `-h`/`--help`.",
+    ),
+    (
+        "Parser.parse_args",
+        "Parses the program's own arguments (the same list `args.list()` returns).",
     ),
     (
         "check",
@@ -975,6 +1060,10 @@ const ARGS: Table = &[
     (
         "positional_with",
         "Like `positional`, with the options that take the next word as their value when it is written after a space (`--out file`) listed in `value_options`.",
+    ),
+    (
+        "parser",
+        "Creates a new declarative `Parser` with program `name` and optional `about` description.",
     ),
 ];
 
@@ -1637,29 +1726,41 @@ const LOG: Table = &[
         "Error.InvalidLevel",
         "The level is not `debug`, `info`, `warn` or `error` (or `off`, for the minimum).",
     ),
-    ("debug", "Logs a message at the `debug` level, the lowest."),
+    (
+        "debug",
+        "Logs a message at the `debug` level, the lowest, with optional `key=value` `fields` (`none` by default).",
+    ),
     (
         "debug_with",
         "Logs at the `debug` level with `key=value` fields after the message.",
     ),
-    ("info", "Logs a message at the `info` level."),
+    (
+        "info",
+        "Logs a message at the `info` level, with optional `key=value` `fields` (`none` by default).",
+    ),
     (
         "info_with",
         "Logs at the `info` level with `key=value` fields after the message.",
     ),
-    ("warn", "Logs a message at the `warn` level."),
+    (
+        "warn",
+        "Logs a message at the `warn` level, with optional `key=value` `fields` (`none` by default).",
+    ),
     (
         "warn_with",
         "Logs at the `warn` level with `key=value` fields after the message.",
     ),
-    ("error", "Logs a message at the `error` level, the highest."),
+    (
+        "error",
+        "Logs a message at the `error` level, the highest, with optional `key=value` `fields` (`none` by default).",
+    ),
     (
         "error_with",
         "Logs at the `error` level with `key=value` fields after the message.",
     ),
     (
         "log",
-        "Logs at the level given by name. An unknown level is `Error.InvalidLevel`.",
+        "Logs at the level given by name, with optional `key=value` `fields` (`none` by default). An unknown level is `Error.InvalidLevel`.",
     ),
     ("log_with", "Like `log`, with fields."),
     (

@@ -11,6 +11,7 @@ use colibri_check::types::{ERROR_TYPE, FIRST_USER_TYPE, IntTy, RESULT_TYPE, Ty};
 
 use crate::class::{HostType, TypeBuilder};
 use crate::host::RawHostFn;
+use crate::iface::DefaultValue;
 
 /// A Colibri type, as far as the embedding API can express it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,17 +234,64 @@ pub struct SigDesc {
     pub ret: TypeDesc,
 }
 
-/// A struct, enum or class the host declares.
+/// The payload of a variant in a host-declared `enum`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VariantPayloadDesc {
+    /// A unit variant (`Idle`).
+    Unit,
+    /// A positional / tuple variant (`Move(int, int)`).
+    Positional(Vec<TypeDesc>),
+    /// A named-field variant (`Resize(w: int, h: int)`).
+    Named(Vec<(String, TypeDesc)>),
+}
+
+/// One variant of a host-declared `enum`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumVariantDesc {
+    pub name: String,
+    pub payload: VariantPayloadDesc,
+}
+
+impl EnumVariantDesc {
+    /// A variant carrying no payload (`Idle`).
+    pub fn unit(name: impl Into<String>) -> Self {
+        EnumVariantDesc {
+            name: name.into(),
+            payload: VariantPayloadDesc::Unit,
+        }
+    }
+
+    /// A positional / tuple variant (`Move(int, int)`).
+    pub fn positional(name: impl Into<String>, fields: Vec<TypeDesc>) -> Self {
+        EnumVariantDesc {
+            name: name.into(),
+            payload: VariantPayloadDesc::Positional(fields),
+        }
+    }
+
+    /// A named-field variant (`Resize(w: int, h: int)`).
+    pub fn named(name: impl Into<String>, fields: Vec<(&str, TypeDesc)>) -> Self {
+        EnumVariantDesc {
+            name: name.into(),
+            payload: VariantPayloadDesc::Named(
+                fields.into_iter().map(|(n, t)| (n.to_string(), t)).collect(),
+            ),
+        }
+    }
+}
+
+/// A struct, enum or class the host declares.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TypeDecl {
     Struct {
         name: String,
         fields: Vec<(String, TypeDesc)>,
+        defaults: Vec<Option<DefaultValue>>,
     },
-    /// A `enum` whose variants carry no payload.
+    /// An `enum`, with optional variant payloads.
     Enum {
         name: String,
-        variants: Vec<String>,
+        variants: Vec<EnumVariantDesc>,
         /// Belongs to the module that declares it, even when another module declares an enum
         /// of the same name.
         local: bool,
@@ -331,6 +379,9 @@ pub struct TypeRegistry {
     /// Incremental undo state captured while a registration transaction is active, so failed
     /// registrations roll back in O(changes) instead of cloning the whole registry on every call.
     undo: Option<RegistryUndo>,
+    /// Rust types currently being described (`ty`), to break recursion in self-referential
+    /// value types such as `enum Expr { List(Vec<Expr>) }`.
+    visiting: Vec<AnyTypeId>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -348,6 +399,7 @@ pub(crate) struct RegistryCheckpoint {
     value_methods_len: usize,
     aliases_len: usize,
     conflicts_len: usize,
+    visiting_len: usize,
     moved: bool,
     last_class: Option<usize>,
     current_module: Option<String>,
@@ -370,6 +422,7 @@ impl TypeRegistry {
             value_methods_len: self.value_methods.len(),
             aliases_len: self.aliases.len(),
             conflicts_len: self.conflicts.len(),
+            visiting_len: self.visiting.len(),
             moved: self.moved.get(),
             last_class: self.last_class,
             current_module: self.current_module.clone(),
@@ -412,10 +465,31 @@ impl TypeRegistry {
         self.value_methods.truncate(cp.value_methods_len);
         self.aliases.truncate(cp.aliases_len);
         self.conflicts.truncate(cp.conflicts_len);
+        self.visiting.truncate(cp.visiting_len);
         self.moved.set(cp.moved);
         self.last_class = cp.last_class;
         self.current_module = cp.current_module;
         self.undo = cp.prev_undo;
+    }
+
+    /// Describes a `#[colibri::export(value)]` struct or enum while guarding against recursive
+    /// type references (e.g. `enum Expr { List(Vec<Expr>) }`).
+    #[doc(hidden)]
+    pub fn describe_value_type(
+        &mut self,
+        rust: AnyTypeId,
+        name: &str,
+        rust_name: &str,
+        build: impl FnOnce(&mut Self) -> TypeDesc,
+    ) -> TypeDesc {
+        if self.visiting.contains(&rust) {
+            return TypeDesc::Value(name.to_string());
+        }
+        self.name_rust_type(rust, rust_name);
+        self.visiting.push(rust);
+        let desc = build(self);
+        self.visiting.pop();
+        desc
     }
 
     /// Tells the name of the Rust type `id` (`std::any::type_name`), so that a message about
@@ -768,19 +842,47 @@ impl TypeRegistry {
     /// `decl` with the type names in its fields replaced by the index of the declaration
     /// each stands for, seen from `scope`.
     fn canonical(&self, decl: &TypeDecl, scope: &str) -> TypeDecl {
+        let map_ty = |t: &TypeDesc| {
+            t.map_names(&|written, _| match self.resolve(scope, written) {
+                Ok(i) => format!("#{i}"),
+                Err(_) => written.to_string(),
+            })
+        };
         match decl {
-            TypeDecl::Struct { name, fields } => TypeDecl::Struct {
+            TypeDecl::Struct {
+                name,
+                fields,
+                defaults,
+            } => TypeDecl::Struct {
                 name: name.clone(),
-                fields: fields
+                fields: fields.iter().map(|(n, t)| (n.clone(), map_ty(t))).collect(),
+                defaults: defaults.clone(),
+            },
+            TypeDecl::Enum {
+                name,
+                variants,
+                local,
+            } => TypeDecl::Enum {
+                name: name.clone(),
+                variants: variants
                     .iter()
-                    .map(|(n, t)| {
-                        let t = t.map_names(&|written, _| match self.resolve(scope, written) {
-                            Ok(i) => format!("#{i}"),
-                            Err(_) => written.to_string(),
-                        });
-                        (n.clone(), t)
+                    .map(|v| EnumVariantDesc {
+                        name: v.name.clone(),
+                        payload: match &v.payload {
+                            VariantPayloadDesc::Unit => VariantPayloadDesc::Unit,
+                            VariantPayloadDesc::Positional(tys) => {
+                                VariantPayloadDesc::Positional(tys.iter().map(map_ty).collect())
+                            }
+                            VariantPayloadDesc::Named(fields) => VariantPayloadDesc::Named(
+                                fields
+                                    .iter()
+                                    .map(|(n, t)| (n.clone(), map_ty(t)))
+                                    .collect(),
+                            ),
+                        },
                     })
                     .collect(),
+                local: *local,
             },
             other => other.clone(),
         }
@@ -838,19 +940,64 @@ impl TypeRegistry {
                 TypeDecl::Struct {
                     name: an,
                     fields: af,
+                    defaults: ad,
                 },
                 TypeDecl::Struct {
                     name: bn,
                     fields: bf,
+                    defaults: bd,
                 },
             ) => {
                 an == bn
                     && af.len() == bf.len()
+                    && ad == bd
                     && af.iter().zip(bf).all(|((n1, t1), (n2, t2))| {
                         n1 == n2 && self.qualify(t1, a_module) == self.qualify(t2, b_module)
                     })
             }
-            (TypeDecl::Enum { .. }, TypeDecl::Enum { .. }) => a == b,
+            (
+                TypeDecl::Enum {
+                    name: an,
+                    variants: av,
+                    local: al,
+                },
+                TypeDecl::Enum {
+                    name: bn,
+                    variants: bv,
+                    local: bl,
+                },
+            ) => {
+                an == bn
+                    && al == bl
+                    && av.len() == bv.len()
+                    && av.iter().zip(bv).all(|(va, vb)| {
+                        va.name == vb.name
+                            && match (&va.payload, &vb.payload) {
+                                (VariantPayloadDesc::Unit, VariantPayloadDesc::Unit) => true,
+                                (
+                                    VariantPayloadDesc::Positional(pa),
+                                    VariantPayloadDesc::Positional(pb),
+                                ) => {
+                                    pa.len() == pb.len()
+                                        && pa.iter().zip(pb).all(|(t1, t2)| {
+                                            self.qualify(t1, a_module) == self.qualify(t2, b_module)
+                                        })
+                                }
+                                (
+                                    VariantPayloadDesc::Named(na),
+                                    VariantPayloadDesc::Named(nb),
+                                ) => {
+                                    na.len() == nb.len()
+                                        && na.iter().zip(nb).all(|((n1, t1), (n2, t2))| {
+                                            n1 == n2
+                                                && self.qualify(t1, a_module)
+                                                    == self.qualify(t2, b_module)
+                                        })
+                                }
+                                _ => false,
+                            }
+                    })
+            }
             _ => false,
         }
     }
@@ -916,6 +1063,16 @@ impl TypeRegistry {
     /// no Rust type, so it is never the same type as one another module declares; use
     /// [`TypeRegistry::define_struct_of`] (what `#[colibri::export(value)]` does) to share.
     pub fn define_struct(&mut self, name: &str, fields: Vec<(&str, TypeDesc)>) -> TypeDesc {
+        let fields = fields.into_iter().map(|(n, t)| (n, t, None)).collect();
+        self.define_struct_for(None, name, fields)
+    }
+
+    /// [`TypeRegistry::define_struct`] with optional literal defaults per field.
+    pub fn define_struct_with_defaults(
+        &mut self,
+        name: &str,
+        fields: Vec<(&str, TypeDesc, Option<DefaultValue>)>,
+    ) -> TypeDesc {
         self.define_struct_for(None, name, fields)
     }
 
@@ -930,6 +1087,17 @@ impl TypeRegistry {
         name: &str,
         fields: Vec<(&str, TypeDesc)>,
     ) -> TypeDesc {
+        let fields = fields.into_iter().map(|(n, t)| (n, t, None)).collect();
+        self.define_struct_for(Some(rust), name, fields)
+    }
+
+    /// [`TypeRegistry::define_struct_of`] with optional literal defaults per field.
+    pub fn define_struct_of_with_defaults(
+        &mut self,
+        rust: AnyTypeId,
+        name: &str,
+        fields: Vec<(&str, TypeDesc, Option<DefaultValue>)>,
+    ) -> TypeDesc {
         self.define_struct_for(Some(rust), name, fields)
     }
 
@@ -937,15 +1105,25 @@ impl TypeRegistry {
         &mut self,
         rust: Option<AnyTypeId>,
         name: &str,
-        fields: Vec<(&str, TypeDesc)>,
+        fields: Vec<(&str, TypeDesc, Option<DefaultValue>)>,
     ) -> TypeDesc {
+        let mut field_descs = Vec::with_capacity(fields.len());
+        let mut defaults = Vec::with_capacity(fields.len());
+        for (field_name, ty, default) in fields {
+            if let Some(ref val) = default
+                && let Err(msg) = val.check_compatible(&ty)
+            {
+                self.conflicts
+                    .push(format!("struct `{name}` field `{field_name}`: {msg}"));
+            }
+            field_descs.push((field_name.to_string(), ty));
+            defaults.push(default);
+        }
         let home = self.define(
             TypeDecl::Struct {
                 name: name.to_string(),
-                fields: fields
-                    .into_iter()
-                    .map(|(n, t)| (n.to_string(), t))
-                    .collect(),
+                fields: field_descs,
+                defaults,
             },
             rust,
         );
@@ -964,16 +1142,45 @@ impl TypeRegistry {
         self.define_enum_for(Some(rust), name, variants)
     }
 
+    /// Declares a Colibri `enum` whose variants may carry unit, positional, or named payloads.
+    pub fn define_data_enum(&mut self, name: &str, variants: Vec<EnumVariantDesc>) -> TypeDesc {
+        self.define_data_enum_for(None, name, variants)
+    }
+
+    /// [`TypeRegistry::define_data_enum`] for the enum that the Rust type `rust` converts to;
+    /// shared between modules as [`TypeRegistry::define_struct_of`] says.
+    pub fn define_data_enum_of(
+        &mut self,
+        rust: AnyTypeId,
+        name: &str,
+        variants: Vec<EnumVariantDesc>,
+    ) -> TypeDesc {
+        self.define_data_enum_for(Some(rust), name, variants)
+    }
+
     fn define_enum_for(
         &mut self,
         rust: Option<AnyTypeId>,
         name: &str,
         variants: &[&str],
     ) -> TypeDesc {
+        let variants = variants
+            .iter()
+            .map(|v| EnumVariantDesc::unit(*v))
+            .collect();
+        self.define_data_enum_for(rust, name, variants)
+    }
+
+    fn define_data_enum_for(
+        &mut self,
+        rust: Option<AnyTypeId>,
+        name: &str,
+        variants: Vec<EnumVariantDesc>,
+    ) -> TypeDesc {
         let home = self.define(
             TypeDecl::Enum {
                 name: name.to_string(),
-                variants: variants.iter().map(ToString::to_string).collect(),
+                variants,
                 local: false,
             },
             rust,
@@ -989,7 +1196,10 @@ impl TypeRegistry {
         let home = self.define(
             TypeDecl::Enum {
                 name: name.to_string(),
-                variants: variants.iter().map(ToString::to_string).collect(),
+                variants: variants
+                    .iter()
+                    .map(|v| EnumVariantDesc::unit(*v))
+                    .collect(),
                 local: true,
             },
             None,

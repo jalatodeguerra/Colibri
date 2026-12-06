@@ -19,7 +19,7 @@
 
 use crate::bytecode::{AnchorKind, Chunk, Op, Site};
 use crate::native::{Kind, MAX_REGS};
-use colibri_check::hir::{BinOp, CmpOp, Operand};
+use colibri_check::hir::{BinOp, CmpOp, Lit, Operand};
 use colibri_core::value::Value;
 
 pub(crate) type Reg = u16;
@@ -189,6 +189,9 @@ pub(crate) fn ud(op: &Op) -> Option<Ud> {
         Op::ListLen { d, l } | Op::GetField { d, s: l, .. } | Op::ObjGet { d, o: l, .. } => {
             Ud::new(&[l], &[d])
         }
+        Op::GetPath { d, s, .. }
+        | Op::Unpack { d, s, .. }
+        | Op::UnpackMove { l: d, s, .. } => Ud::new(&[s], &[d]),
         Op::StrLen { d, s } => Ud::new(&[s], &[d]),
         Op::ListGetAt { d, l, i } => Ud::new(&[l, i], &[d]),
         Op::ListSetAt { l, i, v } => Ud::new(&[l, i, v], &[v]),
@@ -207,6 +210,8 @@ pub(crate) fn ud(op: &Op) -> Option<Ud> {
         | Op::FieldAddI { l, b, .. }
         | Op::FieldSubI { l, b, .. }
         | Op::FieldMulI { l, b, .. } => Ud::new(&[l, b], &[]),
+        Op::NewMap { d } => Ud::new(&[], &[d]),
+        Op::MapInsert { m, k, v } => Ud::new(&[m, k, v], &[]),
         Op::MapGetAt { d, m, k } => Ud::new(&[m, k], &[d]),
         Op::MapSetAt { m, k, v } => {
             if v != m && v != k {
@@ -217,8 +222,13 @@ pub(crate) fn ud(op: &Op) -> Option<Ud> {
         }
         Op::HoldIter { r } => Ud::new(&[r], &[]),
         Op::Unhold => Ud::new(&[], &[]),
+        Op::TestVariant { r, .. }
+        | Op::TestInt { r, .. }
+        | Op::TestLit { r, .. }
+        | Op::TestRange { r, .. } => Ud::new(&[r], &[]),
         Op::ForListNext { d, a } => Ud::new(&[a, a.saturating_add(1)], &[d, a.saturating_add(1)]),
-        Op::DropInert { r } | Op::Drop { r } | Op::DropCheck { r } => Ud::new(&[r], &[r]),
+        Op::DropInert { r } => Ud::new(&[], &[r]),
+        Op::Drop { r } | Op::DropCheck { r } => Ud::new(&[r], &[r]),
         Op::DropN { r, n } => {
             let mut u = Ud::new(&[], &[]);
             // Registers `r..r+n` are all read and written; liveness only has room for two
@@ -286,6 +296,10 @@ pub(crate) fn ud(op: &Op) -> Option<Ud> {
             u
         }
         Op::Return { s } | Op::ReturnCopy { s } => Ud::new(&[s], &[]),
+        Op::Unsupported { .. } => Ud::new(&[], &[]),
+        Op::Print { r } => Ud::new(&[r], &[]),
+        Op::Show { d, r } | Op::Format { d, r, .. } => Ud::new(&[r], &[d]),
+        Op::NewRange { d, a, b, .. } => Ud::new(&[a, b], &[d]),
         _ => return None,
     })
 }
@@ -328,11 +342,18 @@ fn live_succs(ops: &[Op], pc: usize, op: &Op, out: &mut Vec<usize>) {
         | Op::Trap
         | Op::Unsupported { .. } => {}
         Op::Jmp { off } => out.push((pc as i64 + 1 + i64::from(*off)) as usize),
-        Op::ForListNext { .. } => {
+        Op::ForListNext { .. }
+        | Op::TestVariant { .. }
+        | Op::TestInt { .. }
+        | Op::TestLit { .. }
+        | Op::TestRange { .. } => {
             out.push(pc + 1);
             out.push(pc + 2);
         }
-        Op::PlaceGet { .. } | Op::PlaceSet { .. } | Op::Binary { .. } => {
+        Op::PlaceGet { .. }
+        | Op::PlaceSet { .. }
+        | Op::Binary { .. }
+        | Op::UnpackMove { .. } => {
             out.push(pc + 2);
         }
         _ => {
@@ -434,11 +455,56 @@ impl<'a> Analysis<'a> {
                                 ud_pc = Some(u);
                             }
                         }
-                        Op::NewList { d, site } => {
+                        Op::NewObject { d, site } => {
+                            if let Some(Site::Object(_, regs)) =
+                                self.chunk.sites.get(usize::from(site))
+                            {
+                                let mut u = Ud::new(&[], &[d]);
+                                u.uses_extra.extend_from_slice(regs);
+                                ud_pc = Some(u);
+                            }
+                        }
+                        Op::NewVariant { d, site } => {
+                            if let Some(Site::Variant(_, _, regs)) =
+                                self.chunk.sites.get(usize::from(site))
+                            {
+                                let mut u = Ud::new(&[], &[d]);
+                                u.uses_extra.extend_from_slice(regs);
+                                ud_pc = Some(u);
+                            }
+                        }
+                        Op::NewTuple { d, site } | Op::NewList { d, site } => {
                             if let Some(Site::Regs(regs)) = self.chunk.sites.get(usize::from(site))
                             {
                                 let mut u = Ud::new(&[], &[d]);
                                 u.uses_extra.extend_from_slice(regs);
+                                ud_pc = Some(u);
+                            }
+                        }
+                        Op::Intrinsic { d, base, site } | Op::Builtin { d, base, site } => {
+                            if let Some(Site::Intrinsic { argc, .. }) =
+                                self.chunk.sites.get(usize::from(site))
+                            {
+                                let mut u = Ud::new(&[], &[d]);
+                                for r in usize::from(base)
+                                    ..(usize::from(base) + usize::from(*argc)).min(self.nregs)
+                                {
+                                    u.uses_extra.push(r as Reg);
+                                }
+                                ud_pc = Some(u);
+                            }
+                        }
+                        Op::CallHidden { d, base, site } => {
+                            if let Some(Site::Hidden { f, .. }) =
+                                self.chunk.sites.get(usize::from(site))
+                                && let Some(&n) = arities.get(f.0 as usize)
+                            {
+                                let mut u = Ud::new(&[], &[d]);
+                                for r in usize::from(base)
+                                    ..(usize::from(base) + usize::from(n)).min(self.nregs)
+                                {
+                                    u.uses_extra.push(r as Reg);
+                                }
                                 ud_pc = Some(u);
                             }
                         }
@@ -679,6 +745,29 @@ impl<'a> Analysis<'a> {
                 Op::JmpIf { r, .. } | Op::JmpIfNot { r, .. } if r == cur => {
                     return Some(Kind::Bool);
                 }
+                Op::TestInt { r, .. } if r == cur => {
+                    return Some(Kind::Int);
+                }
+                Op::TestLit { r, site } if r == cur => {
+                    if let Some(Site::Lit(lit)) = self.chunk.sites.get(usize::from(site)) {
+                        match lit {
+                            Lit::Int(_) => return Some(Kind::Int),
+                            Lit::Bool(_) => return Some(Kind::Bool),
+                            Lit::Unit => return Some(Kind::Unit),
+                            _ => {}
+                        }
+                    }
+                }
+                Op::TestRange { r, site } if r == cur => {
+                    if let Some(Site::Range { lo, hi, .. }) =
+                        self.chunk.sites.get(usize::from(site))
+                        && (lo.is_some() || hi.is_some())
+                        && lo.as_ref().is_none_or(|l| matches!(l, Lit::Int(_)))
+                        && hi.as_ref().is_none_or(|l| matches!(l, Lit::Int(_)))
+                    {
+                        return Some(Kind::Int);
+                    }
+                }
                 Op::Return { s } | Op::ReturnCopy { s } if s == cur => {
                     return Self::ty_kind(&self.chunk.body.ret);
                 }
@@ -786,7 +875,8 @@ impl<'a> Analysis<'a> {
                 } else if d != s {
                     st.set(d, Slot::MEM);
                     if matches!(op, Op::Move { .. }) {
-                        st.def(s, Kind::Unit);
+                        // `rt_move_mem` already replaced `fiber.regs[base + s]` with `Value::Unit`.
+                        st.set(s, Slot::var(Kind::Unit, false));
                     }
                 }
                 done!()
@@ -816,7 +906,8 @@ impl<'a> Analysis<'a> {
                         }
                         None => {
                             st.set(l, Slot::MEM);
-                            st.def(s, Kind::Unit);
+                            // `rt_store_local_mem` already replaced `fiber.regs[base + s]` with `Value::Unit`.
+                            st.set(s, Slot::var(Kind::Unit, false));
                         }
                     }
                 }
@@ -878,6 +969,45 @@ impl<'a> Analysis<'a> {
                     None => st.set(d, Slot::MEM),
                 }
                 done!()
+            }
+            Op::GetPath { d, s, site }
+                if ok(d)
+                    && ok(s)
+                    && d != s
+                    && st.get(s).kind().is_none()
+                    && matches!(self.chunk.sites.get(usize::from(site)), Some(Site::Path(_))) =>
+            {
+                match self.infer_dst_kind(pc, d) {
+                    Some(k) => st.def(d, k),
+                    None => st.set(d, Slot::MEM),
+                }
+                done!()
+            }
+            Op::Unpack { d, s, .. }
+                if ok(d) && ok(s) && d != s && st.get(s).kind().is_none() =>
+            {
+                match self.infer_dst_kind(pc, d) {
+                    Some(k) => st.def(d, k),
+                    None => st.set(d, Slot::MEM),
+                }
+                done!()
+            }
+            Op::UnpackMove { l, s, .. }
+                if ok(l)
+                    && ok(s)
+                    && l != s
+                    && st.get(s).kind().is_none()
+                    && pc + 2 < self.ops.len() =>
+            {
+                match self.infer_dst_kind(pc + 1, l) {
+                    Some(k) => st.def(l, k),
+                    None => st.set(l, Slot::MEM),
+                }
+                Step {
+                    exit: None,
+                    loads,
+                    edges: vec![(pc + 2, st)],
+                }
             }
             Op::SetField { l, s, .. }
                 if ok(l) && ok(s) && l != s && st.get(l).kind().is_none() =>
@@ -970,6 +1100,19 @@ impl<'a> Analysis<'a> {
                 } else {
                     st.set(v, Slot::MEM);
                 }
+                done!()
+            }
+            Op::NewMap { d } if ok(d) => {
+                st.set(d, Slot::MEM);
+                done!()
+            }
+            Op::MapInsert { m, k, v }
+                if ok(m)
+                    && ok(k)
+                    && ok(v)
+                    && st.get(m).kind().is_none()
+                    && matches!(st.get(k).kind(), None | Some(Kind::Int)) =>
+            {
                 done!()
             }
             Op::HoldIter { r } if ok(r) && st.get(r).kind().is_none() => done!(),
@@ -1172,7 +1315,42 @@ impl<'a> Analysis<'a> {
                 st.set(d, Slot::MEM);
                 done!()
             }
-            Op::NewList { d, site } if ok(d) => {
+            Op::NewObject { d, site } if ok(d) => {
+                let Some(Site::Object(_, regs)) = self.chunk.sites.get(usize::from(site)) else {
+                    return exit(Why::Unsupported);
+                };
+                if !regs.iter().all(|&r| ok(r)) {
+                    return exit(Why::Unsupported);
+                }
+                for &r in regs.iter() {
+                    if let Some(k) = st.get(r).kind()
+                        && st.get(r).dirty()
+                    {
+                        st.set(r, Slot::var(k, false));
+                    }
+                }
+                st.set(d, Slot::MEM);
+                done!()
+            }
+            Op::NewVariant { d, site } if ok(d) => {
+                let Some(Site::Variant(_, _, regs)) = self.chunk.sites.get(usize::from(site))
+                else {
+                    return exit(Why::Unsupported);
+                };
+                if !regs.iter().all(|&r| ok(r)) {
+                    return exit(Why::Unsupported);
+                }
+                for &r in regs.iter() {
+                    if let Some(k) = st.get(r).kind()
+                        && st.get(r).dirty()
+                    {
+                        st.set(r, Slot::var(k, false));
+                    }
+                }
+                st.set(d, Slot::MEM);
+                done!()
+            }
+            Op::NewTuple { d, site } | Op::NewList { d, site } if ok(d) => {
                 let Some(Site::Regs(regs)) = self.chunk.sites.get(usize::from(site)) else {
                     return exit(Why::Unsupported);
                 };
@@ -1188,6 +1366,68 @@ impl<'a> Analysis<'a> {
                 }
                 st.set(d, Slot::MEM);
                 done!()
+            }
+            Op::TestVariant { r, .. }
+                if ok(r) && st.get(r).kind().is_none() && pc + 2 < self.ops.len() =>
+            {
+                Step {
+                    exit: None,
+                    loads,
+                    edges: vec![(pc + 1, st.clone()), (pc + 2, st)],
+                }
+            }
+            Op::TestInt { r, .. } if ok(r) && pc + 2 < self.ops.len() => {
+                rd!(r, Kind::Int);
+                Step {
+                    exit: None,
+                    loads,
+                    edges: vec![(pc + 1, st.clone()), (pc + 2, st)],
+                }
+            }
+            Op::TestLit { r, site } if ok(r) && pc + 2 < self.ops.len() => {
+                let Some(Site::Lit(lit)) = self.chunk.sites.get(usize::from(site)) else {
+                    return exit(Why::Unsupported);
+                };
+                match lit {
+                    Lit::Int(_) => rd!(r, Kind::Int),
+                    Lit::Bool(_) => rd!(r, Kind::Bool),
+                    Lit::Unit => rd!(r, Kind::Unit),
+                    Lit::Str(_) | Lit::U64(_) | Lit::Char(_) => {
+                        if st.get(r).kind().is_some() {
+                            return exit(Why::Unsupported);
+                        }
+                    }
+                    Lit::Float(_) | Lit::F32(_) => return exit(Why::Unsupported),
+                }
+                Step {
+                    exit: None,
+                    loads,
+                    edges: vec![(pc + 1, st.clone()), (pc + 2, st)],
+                }
+            }
+            Op::TestRange { r, site } if ok(r) && pc + 2 < self.ops.len() => {
+                let Some(Site::Range { lo, hi, .. }) = self.chunk.sites.get(usize::from(site))
+                else {
+                    return exit(Why::Unsupported);
+                };
+                if (lo.is_some() || hi.is_some())
+                    && lo.as_ref().is_none_or(|l| matches!(l, Lit::Int(_)))
+                    && hi.as_ref().is_none_or(|l| matches!(l, Lit::Int(_)))
+                {
+                    rd!(r, Kind::Int);
+                } else if lo.as_ref().is_none_or(|l| matches!(l, Lit::Char(_) | Lit::U64(_) | Lit::Int(_)))
+                    && hi.as_ref().is_none_or(|l| matches!(l, Lit::Char(_) | Lit::U64(_) | Lit::Int(_)))
+                    && st.get(r).kind().is_none()
+                {
+                    // Handled in memory by `rt_test_range`.
+                } else {
+                    return exit(Why::Unsupported);
+                }
+                Step {
+                    exit: None,
+                    loads,
+                    edges: vec![(pc + 1, st.clone()), (pc + 2, st)],
+                }
             }
             Op::Binary { d, a, b } if ok(d) && ok(a) && ok(b) && pc + 2 < self.ops.len() => {
                 let Some((_, operand)) = self.binary_cmp_op(pc) else {

@@ -225,7 +225,7 @@ pub use iface::{DefaultValue, Interface};
 pub use reload::{ReloadOptions, ReloadOutcome};
 pub use render::{render_diagnostic, render_diagnostics};
 pub use repl::{Repl, ReplError, ReplOutput, ReplValue};
-pub use types::{SigDesc, TypeDesc, TypeRegistry};
+pub use types::{EnumVariantDesc, SigDesc, TypeDesc, TypeRegistry, VariantPayloadDesc};
 pub use vm::{
     DEFAULT_MAX_BACKGROUND_OPERATIONS, DEFAULT_MAX_CALL_DEPTH, HostModule, Module, SessionCheck,
     SessionError, TestInfo, Vm, VmBuilder,
@@ -267,7 +267,8 @@ pub mod __private {
     pub use crate::error::Error;
     pub use crate::handle::{MutParam, RefParam};
     pub use crate::host::HostFault;
-    pub use crate::types::{TypeDesc, TypeRegistry};
+    pub use crate::iface::DefaultValue;
+    pub use crate::types::{EnumVariantDesc, TypeDesc, TypeRegistry, VariantPayloadDesc};
 
     use crate::{HostFn, HostModule, Registration, Vm};
 
@@ -331,6 +332,49 @@ pub mod __private {
         value.field(i).ok_or_else(|| {
             Error::Convert(format!(
                 "expected a `{type_name}` struct with a field at position {i}"
+            ))
+        })
+    }
+
+    /// Constructs an enum value with optional payload values in declaration order.
+    pub fn make_enum_val(
+        cx: &Cx<'_>,
+        rust: std::any::TypeId,
+        name: &str,
+        variant: u32,
+        payload: Vec<Value>,
+    ) -> Value {
+        cx.new_variant_payload_of(rust, name, variant, payload)
+    }
+
+    /// Verifies that an enum value has the expected payload field count.
+    pub fn check_enum_arity(
+        value: &Value,
+        expected: usize,
+        type_name: &str,
+        variant_name: &str,
+    ) -> Result<(), Error> {
+        match value.variant_payload_len() {
+            Some(got) if got == expected => Ok(()),
+            Some(got) => Err(Error::Convert(format!(
+                "expected `{type_name}.{variant_name}` with {expected} field(s), got {got}"
+            ))),
+            None => Err(Error::Convert(format!(
+                "expected a `{type_name}` enum value"
+            ))),
+        }
+    }
+
+    /// The `i`th payload field of an enum value, or the error that says what was wrong.
+    pub fn enum_field(
+        value: &Value,
+        i: usize,
+        type_name: &str,
+        variant_name: &str,
+    ) -> Result<Value, Error> {
+        value.variant_field(i).ok_or_else(|| {
+            Error::Convert(format!(
+                "expected `{type_name}.{variant_name}` with a payload field at position {i}"
             ))
         })
     }

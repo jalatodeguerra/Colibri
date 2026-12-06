@@ -503,3 +503,98 @@ fn greet(name: str = \"world\", excited: bool = false, scale: float = 1.5, tag: 
     }
 }
 
+#[test]
+fn struct_field_defaults_in_interface_round_trip_and_check_literals() {
+    let body = "\
+struct Config { host: str, port: int = 8080, offset: int = -4, scale: float = 1.5, bias: float = -0.25, tls: bool = false, tag: Option[str] = none }
+";
+    let full = format!(
+        "{}\n{}\n{body}",
+        colibri_check::host::GENERATED,
+        header_line("host", &body_hash(body), &[])
+    );
+    let env = HostEnv::from_text(&full).expect("interface with struct defaults parses");
+    assert_eq!(env.canonical_texts(), [full]);
+
+    let changed = "struct Config { host: str, port: int = 9090, offset: int = -4, scale: float = 1.5, bias: float = -0.25, tls: bool = false, tag: Option[str] = none }\n";
+    assert_ne!(body_hash(body), body_hash(changed));
+
+    let (program, errors) = check(
+        "fn f() -> int {\n    let a = Config { host: \"localhost\" }\n    let b = Config { host: \"api\", port: 443, tls: true }\n    return a.port + b.port + a.offset\n}\n",
+        &env,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(program.is_some());
+
+    // Non-literal field defaults are refused in `.cbi`.
+    for bad in [
+        "struct S { x: int = 1 + 2 }\n",
+        "struct S { x: str = \"hi {1}\" }\n",
+        "struct S { x: float = 1e300 }\n",
+    ] {
+        let err = HostEnv::from_text(&interface(bad)).unwrap_err();
+        assert!(err.contains("must be a literal"), "{bad}: {err}");
+    }
+
+    // Type-mismatched field defaults are reported in the host interface.
+    let bad_ty = HostEnv::from_text(&interface("struct S { x: int = \"bad\" }\n")).unwrap();
+    let (_, errors) = check("fn f() -> int => 1\n", &bad_ty);
+    assert!(
+        errors.iter().any(|e| e.contains("in the host interface:")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn data_carrying_enums_in_interface_round_trip_and_check_matching() {
+    let body = "\
+enum Action { Idle, Move(int, int), Resize(w: int, h: int) }
+fn handle(a: Action) -> Action
+";
+    let full = format!(
+        "{}\n{}\n{body}",
+        colibri_check::host::GENERATED,
+        header_line("host", &body_hash(body), &[])
+    );
+    let env = HostEnv::from_text(&full).expect("interface with data-carrying enum parses");
+    assert_eq!(env.canonical_texts(), [full]);
+
+    let (program, errors) = check(
+        r#"
+fn step(a: Action) -> int {
+    return match a {
+        Action.Idle => 0,
+        Action.Move(dx, dy) => dx + dy,
+        Action.Resize(w: width, h: height) => width * height,
+    }
+}
+fn main() {
+    let a = handle(Action.Move(2, 3))
+    let b = Action.Resize(h: 4, w: 5)
+    let _c = Action.Idle
+    print(step(a) + step(b))
+}
+"#,
+        &env,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(program.is_some());
+
+    // Exhaustiveness checking knows about all host enum variants.
+    let (_, errors) = check(
+        "fn bad(a: Action) -> int => match a { Action.Idle => 0 }\n",
+        &env,
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("Move") || e.contains("Resize")),
+        "{errors:?}"
+    );
+
+    // `@module` enums cannot carry payloads, and empty `()` payloads are rejected.
+    let mod_err = HostEnv::from_text(&interface("@module enum Error { Bad(int) }\n")).unwrap_err();
+    assert!(mod_err.contains("cannot carry variant payloads"), "{mod_err}");
+    let empty_err = HostEnv::from_text(&interface("enum E { Empty() }\n")).unwrap_err();
+    assert!(empty_err.contains("at least one field"), "{empty_err}");
+}
+
+

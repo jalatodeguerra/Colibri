@@ -377,7 +377,15 @@ fn print_item(item: &ast::Item, out: &mut String) {
                 .map(|f| {
                     let mut text = String::new();
                     print_attr_list(&f.attrs, &mut text);
-                    format!("{text}{}: {}", f.name.name, print_type(&f.ty))
+                    match &f.default {
+                        Some(default) => format!(
+                            "{text}{}: {} = {}",
+                            f.name.name,
+                            print_type(&f.ty),
+                            print_default(default)
+                        ),
+                        None => format!("{text}{}: {}", f.name.name, print_type(&f.ty)),
+                    }
                 })
                 .collect();
             let word = match s.kind {
@@ -402,7 +410,24 @@ fn print_item(item: &ast::Item, out: &mut String) {
         ItemKind::Enum(e) => {
             print_doc(item.doc.as_deref(), "", out);
             print_attrs(item, out);
-            let variants: Vec<&str> = e.variants.iter().map(|v| v.name.name.as_str()).collect();
+            let variants: Vec<String> = e
+                .variants
+                .iter()
+                .map(|v| match &v.payload {
+                    ast::VariantPayload::Unit => v.name.name.clone(),
+                    ast::VariantPayload::Positional(tys) => {
+                        let types: Vec<String> = tys.iter().map(print_type).collect();
+                        format!("{}({})", v.name.name, types.join(", "))
+                    }
+                    ast::VariantPayload::Named(fields) => {
+                        let fields: Vec<String> = fields
+                            .iter()
+                            .map(|f| format!("{}: {}", f.name.name, print_type(&f.ty)))
+                            .collect();
+                        format!("{}({})", v.name.name, fields.join(", "))
+                    }
+                })
+                .collect();
             out.push_str(&format!(
                 "enum {} {{ {} }}\n",
                 e.name.name,
@@ -665,7 +690,9 @@ pub fn float_literal(value: f64) -> Option<String> {
 
 /// Like [`float_literal`], also accepting negative finite plain decimals (for parameter defaults).
 pub fn signed_float_literal(value: f64) -> Option<String> {
-    if value < 0.0 {
+    if value == 0.0 && value.is_finite() {
+        Some("0.0".to_string())
+    } else if value < 0.0 {
         float_literal(-value).map(|s| format!("-{s}"))
     } else {
         float_literal(value)
@@ -784,6 +811,14 @@ fn validate(file: &ast::File) -> Result<(), (u32, String)> {
                     check_attrs(item, &["deprecated"])?;
                     for field in &s.fields {
                         check_attr_list(&field.attrs, &["deprecated"])?;
+                        if let Some(default) = &field.default
+                            && !is_valid_default(default)
+                        {
+                            return Err((
+                                default.span.start,
+                                "a field default in an interface must be a literal (`int`, `float`, `bool`, `str`, or `none`)".into(),
+                            ));
+                        }
                     }
                 }
                 ast::StructKind::Class => {
@@ -802,7 +837,37 @@ fn validate(file: &ast::File) -> Result<(), (u32, String)> {
                     }
                 }
             },
-            ItemKind::Enum(_) => check_attrs(item, &["module", "deprecated"])?,
+            ItemKind::Enum(e) => {
+                check_attrs(item, &["module", "deprecated"])?;
+                let is_module = item.attrs.iter().any(|a| a.name.name == "module");
+                for v in &e.variants {
+                    match &v.payload {
+                        ast::VariantPayload::Unit => {}
+                        ast::VariantPayload::Positional(tys) => {
+                            if is_module {
+                                return Err((
+                                    v.span.start,
+                                    "a `@module` enum cannot carry variant payloads".into(),
+                                ));
+                            }
+                            if tys.is_empty() {
+                                return Err((
+                                    v.span.start,
+                                    "an enum variant with parentheses must have at least one field".into(),
+                                ));
+                            }
+                        }
+                        ast::VariantPayload::Named(_) => {
+                            if is_module {
+                                return Err((
+                                    v.span.start,
+                                    "a `@module` enum cannot carry variant payloads".into(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             // `type Pos = physics.Pos`: this module's name for a type another module declares
             // (the same Rust type registered by two modules), or `type Pos = Pos` for the
             // default module's.

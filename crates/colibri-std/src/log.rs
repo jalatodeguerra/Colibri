@@ -1,7 +1,8 @@
 //! `log`: leveled messages to standard error.
 //!
-//! - `debug`, `info`, `warn` and `error` take a message; `debug_with` and the others also take
-//!   a `Map[str, str]` of fields. `log(level, message)` and `log_with` take the level by name.
+//! - `debug`, `info`, `warn` and `error` take a message and optional `fields` (`none` by
+//!   default); `debug_with` and the others take a `Map[str, str]` of fields.
+//!   `log(level, message, fields = none)` and `log_with` take the level by name.
 //! - A line is `[INFO] message key=value ...`, with the time before it (`2026-01-02T03:04:05.678Z
 //!   [INFO] ...`, UTC) when timestamps are on. A field value is quoted when it is empty or has
 //!   a space, quote, `=` or control character; a key has its spaces and `=` replaced by `_`.
@@ -19,7 +20,7 @@
 //! The settings belong to one program thread: a thread task has its own, which starts from
 //! `COLIBRI_LOG`.
 
-use colibri_runtime::{Ctx, Error, TypedError, Vm};
+use colibri_runtime::{Ctx, DefaultValue, Error, TypedError, Vm};
 
 use crate::config::State;
 use crate::errors::error_kind;
@@ -315,9 +316,17 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     let mut m = vm.std_module("log");
     macro_rules! level_fns {
         ($($name:literal, $with:literal => $level:expr);+ $(;)?) => {$(
-            plain(m.register_fn_named($name, ["message"], |cx: &mut Ctx, message: String| {
-                emit(cx, $level, &message, &[]);
-            }))?;
+            plain(
+                m.register_fn_named(
+                    $name,
+                    ["message", "fields"],
+                    |cx: &mut Ctx, message: String, fields: Option<StrMap>| {
+                        let fields = fields.as_ref().map_or(&[][..], |f| f.0.as_slice());
+                        emit(cx, $level, &message, fields);
+                    },
+                )?
+                .default("fields", DefaultValue::None),
+            )?;
             plain(m.register_fn_named(
                 $with,
                 ["message", "fields"],
@@ -333,15 +342,19 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         "warn", "warn_with" => Level::Warn;
         "error", "error_with" => Level::Error;
     }
-    plain(m.register_fn_named(
-        "log",
-        ["level", "message"],
-        |cx: &mut Ctx, level: String, message: String| {
-            let level = message_level(&level)?;
-            emit(cx, level, &message, &[]);
-            Ok::<_, TypedError>(())
-        },
-    ))?;
+    plain(
+        m.register_fn_named(
+            "log",
+            ["level", "message", "fields"],
+            |cx: &mut Ctx, level: String, message: String, fields: Option<StrMap>| {
+                let level = message_level(&level)?;
+                let fields = fields.as_ref().map_or(&[][..], |f| f.0.as_slice());
+                emit(cx, level, &message, fields);
+                Ok::<_, TypedError>(())
+            },
+        )?
+        .default("fields", DefaultValue::None),
+    )?;
     plain(m.register_fn_named(
         "log_with",
         ["level", "message", "fields"],

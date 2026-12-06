@@ -10,9 +10,13 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
+use colibri_check::types::{OPTION_TYPE, VARIANT_NONE, VARIANT_SOME};
+use colibri_core::heap::{ClassObj, MapObj};
+use colibri_core::ordered::OrderedMap;
+use colibri_core::pattern::{lit_matches, range_matches};
 use colibri_core::release::Release;
 use colibri_core::stack_position;
-use colibri_core::value::{StructFields, Value};
+use colibri_core::value::{ObjFields, Payload, StructFields, Value};
 
 use super::{
     CALL_EXITED, CALL_RERUN, CALL_RETURNED, CALL_RETURNED_SCALAR, CALL_THREW, CallDesc, EntryDesc,
@@ -252,6 +256,139 @@ pub(crate) unsafe extern "C" fn rt_new_list(
                 .collect::<Vec<_>>()
         };
         Machine::put_reg(fiber, base + d_reg as usize, Value::list(items));
+        1
+    })
+}
+
+/// Constructs a `Value::Tuple` from `Site::Regs(regs)` at `site` into `d_reg`.
+/// Returns `0` untouched when a `memory_limit` is active.
+pub(crate) unsafe extern "C" fn rt_new_tuple(
+    ctx: *mut NativeCtx,
+    d_reg: u32,
+    site: u32,
+    flush: *const FlushDesc,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, base) = unsafe { parts(c) };
+        if machine.core.memory_limit().is_some() {
+            return 0;
+        }
+        // SAFETY: `flush` is null or a `FlushDesc` kept alive by `NativeCode`.
+        unsafe { apply_flush(c, fiber, base, flush) };
+        let items = {
+            let Some(top) = fiber.frames.last() else {
+                return 0;
+            };
+            let Some(Site::Regs(regs)) = top.chunk.sites.get(site as usize) else {
+                return 0;
+            };
+            regs.iter()
+                .map(|&r| fiber.regs[base + usize::from(r)].dup())
+                .collect::<Vec<_>>()
+        };
+        Machine::put_reg(fiber, base + d_reg as usize, Value::tuple(items));
+        1
+    })
+}
+
+/// Constructs a `Value::Enum` (or `Option::none` / `Value::SomeObj`) from
+/// `Site::Variant(ty, variant, regs)` at `site` into `d_reg`.
+/// Returns `0` untouched when a `memory_limit` is active.
+pub(crate) unsafe extern "C" fn rt_new_variant(
+    ctx: *mut NativeCtx,
+    d_reg: u32,
+    site: u32,
+    flush: *const FlushDesc,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, base) = unsafe { parts(c) };
+        if machine.core.memory_limit().is_some() {
+            return 0;
+        }
+        // SAFETY: `flush` is null or a `FlushDesc` kept alive by `NativeCode`.
+        unsafe { apply_flush(c, fiber, base, flush) };
+        let value = {
+            let Some(top) = fiber.frames.last() else {
+                return 0;
+            };
+            let Some(Site::Variant(ty, variant, regs)) = top.chunk.sites.get(site as usize) else {
+                return 0;
+            };
+            if regs.is_empty() && *ty == OPTION_TYPE && *variant == VARIANT_NONE {
+                machine.core.none()
+            } else if let [r] = **regs
+                && *ty == OPTION_TYPE
+                && *variant == VARIANT_SOME
+                && let Value::Obj(o) = &fiber.regs[base + usize::from(r)]
+            {
+                Value::SomeObj(Rc::clone(o))
+            } else {
+                let mut payload = Payload::with_capacity(regs.len());
+                for &r in regs.iter() {
+                    payload.push(fiber.regs[base + usize::from(r)].dup());
+                }
+                Value::variant_exact(*ty, *variant, payload)
+            }
+        };
+        Machine::put_reg(fiber, base + d_reg as usize, value);
+        1
+    })
+}
+
+/// Constructs a `Value::Obj` (`ClassObj`) from `Site::Object(ty, regs)` at `site` into `d_reg`,
+/// registering it with the leak tracker if enabled. Returns `0` untouched when a `memory_limit` is
+/// active.
+pub(crate) unsafe extern "C" fn rt_new_object(
+    ctx: *mut NativeCtx,
+    d_reg: u32,
+    site: u32,
+    pc: u32,
+    flush: *const FlushDesc,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, base) = unsafe { parts(c) };
+        if machine.core.memory_limit().is_some() {
+            return 0;
+        }
+        // SAFETY: `flush` is null or a `FlushDesc` kept alive by `NativeCode`.
+        unsafe { apply_flush(c, fiber, base, flush) };
+        let (ty, fields, span) = {
+            let Some(top) = fiber.frames.last() else {
+                return 0;
+            };
+            let Some(Site::Object(ty, regs)) = top.chunk.sites.get(site as usize) else {
+                return 0;
+            };
+            let mut fields = ObjFields::with_capacity(regs.len());
+            for &r in regs.iter() {
+                fields.push(fiber.regs[base + usize::from(r)].dup());
+            }
+            (*ty, fields, top.chunk.spans.get(pc as usize).copied())
+        };
+        let obj = ClassObj::new_exact(ty, fields);
+        machine.core.track_object(&obj, span);
+        Machine::put_reg(fiber, base + d_reg as usize, Value::Obj(obj));
+        1
+    })
+}
+
+/// Allocates an empty `Value::Map` into `d_reg`. Returns `0` untouched when a `memory_limit` is
+/// active.
+pub(crate) unsafe extern "C" fn rt_new_map(ctx: *mut NativeCtx, d_reg: u32) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, base) = unsafe { parts(c) };
+        if machine.core.memory_limit().is_some() {
+            return 0;
+        }
+        Machine::put_reg(
+            fiber,
+            base + d_reg as usize,
+            Value::Map(MapObj::new(OrderedMap::new())),
+        );
         1
     })
 }
@@ -504,6 +641,156 @@ pub(crate) unsafe extern "C" fn rt_obj_get(
             Machine::put_reg(fiber, base + d_reg as usize, field);
         }
         1
+    })
+}
+
+/// Reads projection `Site::Path(path)` at `site` from `s_reg` (`Value::Struct` / `Value::Tuple`).
+pub(crate) unsafe extern "C" fn rt_get_path(
+    ctx: *mut NativeCtx,
+    s_reg: u32,
+    site: u32,
+    d_reg: u32,
+    expected_kind: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, base) = unsafe { parts(c) };
+        let Some(top) = fiber.frames.last() else {
+            return 0;
+        };
+        let Some(Site::Path(path)) = top.chunk.sites.get(site as usize) else {
+            return 0;
+        };
+        let root = &fiber.regs[base + s_reg as usize];
+        let Some(part) = path
+            .iter()
+            .try_fold(root, |v, &p| crate::heap::project(v, p))
+        else {
+            return 0;
+        };
+        if expected_kind != 0 {
+            let Some(k) = Kind::of(part) else {
+                return 0;
+            };
+            if Kind::from_u32(expected_kind) != Some(k) {
+                return 0;
+            }
+            c.put(0, k.bits(part));
+        } else {
+            let val = part.dup();
+            Machine::put_reg(fiber, base + d_reg as usize, val);
+        }
+        1
+    })
+}
+
+/// Reads part `idx` of `s_reg` (`Enum`, `SomeObj`, `Tuple`, `Struct`, `Obj`).
+pub(crate) unsafe extern "C" fn rt_unpack(
+    ctx: *mut NativeCtx,
+    s_reg: u32,
+    idx: u32,
+    d_reg: u32,
+    expected_kind: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, base) = unsafe { parts(c) };
+        let i = idx as usize;
+        let part = match &fiber.regs[base + s_reg as usize] {
+            Value::Enum(e) => e.payload.get(i).map(Value::dup),
+            Value::SomeObj(o) if i == 0 => Some(Value::Obj(Rc::clone(o))),
+            Value::Tuple(items) => items.get(i).map(Value::dup),
+            Value::Struct(st) => st.fields.get(i).map(Value::dup),
+            Value::Obj(o) => o.field(i),
+            _ => None,
+        };
+        let Some(val) = part else {
+            return 0;
+        };
+        if expected_kind != 0 {
+            let Some(k) = Kind::of(&val) else {
+                return 0;
+            };
+            if Kind::from_u32(expected_kind) != Some(k) {
+                return 0;
+            }
+            c.put(0, k.bits(&val));
+        } else {
+            Machine::put_reg(fiber, base + d_reg as usize, val);
+        }
+        1
+    })
+}
+
+/// Tests whether `r_reg` (`Value::Enum` or `Value::SomeObj`) has variant `v`.
+/// Returns `0` on non-enum (untouched), `1` on mismatch, `2` on match.
+pub(crate) unsafe extern "C" fn rt_test_variant(
+    ctx: *mut NativeCtx,
+    r_reg: u32,
+    v: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, base) = unsafe { parts(c) };
+        let hit = match &fiber.regs[base + r_reg as usize] {
+            Value::Enum(e) => e.variant == v,
+            Value::SomeObj(_) => v == VARIANT_SOME,
+            _ => return 0,
+        };
+        if hit { 2 } else { 1 }
+    })
+}
+
+/// Tests whether `r_reg` matches `Site::Lit(lit)` at `site`.
+/// Returns `0` on missing site, `1` on mismatch, `2` on match.
+pub(crate) unsafe extern "C" fn rt_test_lit(
+    ctx: *mut NativeCtx,
+    r_reg: u32,
+    site: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, base) = unsafe { parts(c) };
+        let Some(top) = fiber.frames.last() else {
+            return 0;
+        };
+        let Some(Site::Lit(lit)) = top.chunk.sites.get(site as usize) else {
+            return 0;
+        };
+        if lit_matches(lit, &fiber.regs[base + r_reg as usize]) {
+            2
+        } else {
+            1
+        }
+    })
+}
+
+/// Tests whether `r_reg` lies in `Site::Range { lo, hi, inclusive }` at `site`.
+/// Returns `0` on missing site, `1` on mismatch, `2` on match.
+pub(crate) unsafe extern "C" fn rt_test_range(
+    ctx: *mut NativeCtx,
+    r_reg: u32,
+    site: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (_, fiber, base) = unsafe { parts(c) };
+        let Some(top) = fiber.frames.last() else {
+            return 0;
+        };
+        let Some(Site::Range { lo, hi, inclusive }) = top.chunk.sites.get(site as usize) else {
+            return 0;
+        };
+        if range_matches(
+            lo.as_ref(),
+            hi.as_ref(),
+            *inclusive,
+            &fiber.regs[base + r_reg as usize],
+        ) {
+            2
+        } else {
+            1
+        }
     })
 }
 
@@ -1054,6 +1341,60 @@ pub(crate) unsafe extern "C" fn rt_map_set_at(
     })
 }
 
+/// Inserts a map-literal entry `k: v` (`insert_plain` for `int` / `str` keys), cloning `v`.
+/// Exits cleanly (`0`) untouched on guard violation, non-plain key, or active `memory_limit`.
+pub(crate) unsafe extern "C" fn rt_map_insert(
+    ctx: *mut NativeCtx,
+    m_reg: u32,
+    k_kind: u32,
+    k_arg: i64,
+    v_kind: u32,
+    v_arg: i64,
+    pc: u32,
+) -> u32 {
+    guarded(ctx, 0, |c| {
+        // SAFETY: as in `rt_entry`.
+        let (machine, fiber, base) = unsafe { parts(c) };
+        if machine.core.memory_limit().is_some() {
+            return 0;
+        }
+        let Some(Value::Map(map)) = fiber.regs.get(base + m_reg as usize) else {
+            return 0;
+        };
+        let map = Rc::clone(map);
+        let key_val = if k_kind != 0 {
+            let Some(kk) = Kind::from_u32(k_kind) else {
+                return 0;
+            };
+            kk.value(k_arg)
+        } else {
+            let k_slot = &fiber.regs[base + k_arg as usize];
+            if !matches!(k_slot, Value::Int(_) | Value::Str(_)) {
+                return 0;
+            }
+            k_slot.dup()
+        };
+        if !matches!(key_val, Value::Int(_) | Value::Str(_)) {
+            return 0;
+        }
+        let val = if v_kind != 0 {
+            let Some(vk) = Kind::from_u32(v_kind) else {
+                return 0;
+            };
+            vk.value(v_arg)
+        } else {
+            fiber.regs[base + v_arg as usize].dup()
+        };
+        let Ok(old) = map.insert_plain(&key_val, val) else {
+            return 0;
+        };
+        if let Some(old) = old {
+            release_old(c, machine, fiber, old, pc + 1);
+        }
+        1
+    })
+}
+
 /// Pushes an iteration guard token for the collection in `reg`.
 pub(crate) unsafe extern "C" fn rt_hold_iter(ctx: *mut NativeCtx, reg: u32) -> u32 {
     guarded(ctx, 0, |c| {
@@ -1529,5 +1870,158 @@ mod tests {
         assert_eq!(fiber.regs[3], Value::Unit);
         assert_eq!(fiber.regs[4], Value::Unit);
         assert_eq!(fiber.regs[5], Value::Unit);
+    }
+
+    #[test]
+    fn variant_tuple_map_object_unpack_and_test_helpers_respect_limits_and_tags() {
+        use colibri_check::hir::{Lit, ValueProj};
+        use colibri_check::types::TypeId;
+
+        let mut machine = Machine::new(Box::new(std::io::sink()), 64);
+        machine.core.budget.left = 20;
+
+        let chunk = dummy_chunk_with_sites(Box::new([
+            Site::Variant(OPTION_TYPE, VARIANT_NONE, Box::new([])),
+            Site::Variant(OPTION_TYPE, VARIANT_SOME, Box::new([0])),
+            Site::Variant(TypeId(10), 2, Box::new([0, 1])),
+            Site::Regs(Box::new([0, 1])),
+            Site::Object(TypeId(11), Box::new([0, 1])),
+            Site::Path(Box::new([ValueProj::TupleIdx(1)])),
+            Site::Lit(Lit::Str(Rc::from("hi"))),
+            Site::Range {
+                lo: Some(Lit::Char('a')),
+                hi: Some(Lit::Char('z')),
+                inclusive: true,
+            },
+            Site::Variant(OPTION_TYPE, VARIANT_SOME, Box::new([7])),
+        ]));
+
+        let mut fiber = VmFiber::new();
+        fiber.regs = vec![
+            Value::Int(7),
+            Value::str("hi"),
+            Value::Char('m'),
+            Value::Unit,
+            Value::Unit,
+            Value::Unit,
+            Value::Unit,
+            Value::Unit,
+            Value::Unit,
+            Value::Unit,
+        ];
+        fiber.frames.push(Frame {
+            chunk,
+            pc: 0,
+            base: 0,
+            ret: 0,
+            kind: FrameKind::NativeEntry,
+            noted: None,
+            temps_mark: 0,
+        });
+
+        {
+            let mut ctx = NativeCtx::new(&mut machine, &mut fiber);
+            assert_eq!(
+                unsafe { rt_new_variant(&raw mut ctx, 3, 0, std::ptr::null()) },
+                1
+            );
+            assert_eq!(
+                unsafe { rt_new_variant(&raw mut ctx, 4, 1, std::ptr::null()) },
+                1
+            );
+            assert_eq!(
+                unsafe { rt_new_variant(&raw mut ctx, 5, 2, std::ptr::null()) },
+                1
+            );
+            assert_eq!(
+                unsafe { rt_new_tuple(&raw mut ctx, 6, 3, std::ptr::null()) },
+                1
+            );
+            assert_eq!(
+                unsafe { rt_new_object(&raw mut ctx, 7, 4, 0, std::ptr::null()) },
+                1
+            );
+            assert_eq!(unsafe { rt_new_map(&raw mut ctx, 8) }, 1);
+            assert_eq!(
+                unsafe { rt_map_insert(&raw mut ctx, 8, Kind::Int as u32, 1, 0, 1, 0) },
+                1
+            );
+
+            // `TestVariant` on `none`, `some(7)`, user enum, and non-enum.
+            assert_eq!(unsafe { rt_test_variant(&raw mut ctx, 3, VARIANT_NONE) }, 2);
+            assert_eq!(unsafe { rt_test_variant(&raw mut ctx, 3, VARIANT_SOME) }, 1);
+            assert_eq!(unsafe { rt_test_variant(&raw mut ctx, 4, VARIANT_SOME) }, 2);
+            assert_eq!(unsafe { rt_test_variant(&raw mut ctx, 5, 2) }, 2);
+            assert_eq!(unsafe { rt_test_variant(&raw mut ctx, 0, 0) }, 0);
+
+            // `Unpack` and `GetPath` on enum & tuple.
+            assert_eq!(unsafe { rt_unpack(&raw mut ctx, 5, 0, 9, Kind::Int as u32) }, 1);
+            assert_eq!(ctx.get(0), 7);
+            assert_eq!(unsafe { rt_unpack(&raw mut ctx, 5, 1, 9, 0) }, 1);
+            assert_eq!(fiber.regs[9], Value::str("hi"));
+            fiber.regs[9] = Value::Unit;
+            assert_eq!(unsafe { rt_get_path(&raw mut ctx, 6, 5, 9, 0) }, 1);
+            assert_eq!(fiber.regs[9], Value::str("hi"));
+            fiber.regs[9] = Value::Unit;
+
+            // `some(obj)` collapses to `Value::SomeObj` and passes `TestVariant(SOME)` & `Unpack`.
+            assert_eq!(
+                unsafe { rt_new_variant(&raw mut ctx, 9, 8, std::ptr::null()) },
+                1
+            );
+            assert_eq!(unsafe { rt_test_variant(&raw mut ctx, 9, VARIANT_SOME) }, 2);
+            assert_eq!(unsafe { rt_test_variant(&raw mut ctx, 9, VARIANT_NONE) }, 1);
+            fiber.regs[3] = Value::Unit;
+            assert_eq!(unsafe { rt_unpack(&raw mut ctx, 9, 0, 3, 0) }, 1);
+
+            // `TestLit` & `TestRange` on memory registers.
+            assert_eq!(unsafe { rt_test_lit(&raw mut ctx, 1, 6) }, 2);
+            assert_eq!(unsafe { rt_test_lit(&raw mut ctx, 0, 6) }, 1);
+            assert_eq!(unsafe { rt_test_range(&raw mut ctx, 2, 7) }, 2);
+        }
+        assert!(matches!(&fiber.regs[9], Value::SomeObj(_)));
+        assert!(matches!(&fiber.regs[3], Value::Obj(_)));
+
+        // Memory limit rejects all allocating helpers untouched.
+        machine.core.set_memory_limit(Some(1024 * 1024));
+        let clean = [
+            Value::Unit,
+            Value::Unit,
+            Value::Unit,
+            Value::Unit,
+            Value::Unit,
+        ];
+        for (i, v) in clean.into_iter().enumerate() {
+            let old = std::mem::replace(&mut fiber.regs[3 + i], v);
+            machine.release(old);
+        }
+        let old9 = std::mem::replace(&mut fiber.regs[9], Value::Unit);
+        machine.release(old9);
+        let old8 = std::mem::replace(&mut fiber.regs[8], Value::Unit);
+        machine.release(old8);
+
+        {
+            let mut ctx = NativeCtx::new(&mut machine, &mut fiber);
+            assert_eq!(
+                unsafe { rt_new_variant(&raw mut ctx, 3, 1, std::ptr::null()) },
+                0
+            );
+            assert_eq!(
+                unsafe { rt_new_tuple(&raw mut ctx, 4, 3, std::ptr::null()) },
+                0
+            );
+            assert_eq!(
+                unsafe { rt_new_object(&raw mut ctx, 5, 4, 0, std::ptr::null()) },
+                0
+            );
+            assert_eq!(unsafe { rt_new_map(&raw mut ctx, 6) }, 0);
+        }
+        for reg in &fiber.regs[3..=6] {
+            assert_eq!(*reg, Value::Unit);
+        }
+        for r in &mut fiber.regs {
+            let v = std::mem::replace(r, Value::Unit);
+            machine.release(v);
+        }
     }
 }

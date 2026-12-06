@@ -784,15 +784,42 @@ impl Vm {
             }
         }
         for (i, d) in reg.decls.iter().enumerate() {
-            if let crate::types::TypeDecl::Struct { name, fields } = d {
-                let module = reg.decl_scope[i].as_deref().unwrap_or(DEFAULT_MODULE);
-                for (field, ty) in fields {
-                    let sig = crate::types::SigDesc {
-                        params: vec![ty.clone()],
-                        ret: crate::types::TypeDesc::Unit,
-                    };
-                    check(module, &sig, &format!("the field `{name}.{field}`"))?;
+            let module = reg.decl_scope[i].as_deref().unwrap_or(DEFAULT_MODULE);
+            match d {
+                crate::types::TypeDecl::Struct { name, fields, .. } => {
+                    for (field, ty) in fields {
+                        let sig = crate::types::SigDesc {
+                            params: vec![ty.clone()],
+                            ret: crate::types::TypeDesc::Unit,
+                        };
+                        check(module, &sig, &format!("the field `{name}.{field}`"))?;
+                    }
                 }
+                crate::types::TypeDecl::Enum { name, variants, .. } => {
+                    for v in variants {
+                        let check_ty = |ty: &TypeDesc| {
+                            let sig = crate::types::SigDesc {
+                                params: vec![ty.clone()],
+                                ret: crate::types::TypeDesc::Unit,
+                            };
+                            check(module, &sig, &format!("the variant `{name}.{}`", v.name))
+                        };
+                        match &v.payload {
+                            crate::types::VariantPayloadDesc::Unit => {}
+                            crate::types::VariantPayloadDesc::Positional(tys) => {
+                                for ty in tys {
+                                    check_ty(ty)?;
+                                }
+                            }
+                            crate::types::VariantPayloadDesc::Named(fields) => {
+                                for (_, ty) in fields {
+                                    check_ty(ty)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                crate::types::TypeDecl::Class { .. } => {}
             }
         }
         Ok(())

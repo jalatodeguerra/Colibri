@@ -760,4 +760,233 @@ fn mut_self_on_value_struct_and_invalid_defaults_fail_cleanly() {
     );
 }
 
+mod field_default_fixtures {
+    use colibri_runtime as colibri;
+
+    #[colibri::export(value)]
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct ServerConfig {
+        pub name: String,
+        #[colibri(default = "localhost")]
+        pub host: String,
+        #[colibri(default = 8080)]
+        pub port: i64,
+        #[colibri(default = -2)]
+        pub offset: i64,
+        #[colibri(default = 1.5)]
+        pub rate: f64,
+        #[colibri(default = -0.5)]
+        pub bias: f64,
+        #[colibri(default = false)]
+        pub tls: bool,
+        #[colibri(default = none)]
+        pub tag: Option<String>,
+    }
+
+    #[colibri::export]
+    pub fn summarize_config(cfg: ServerConfig) -> String {
+        format!(
+            "{}:{}:{}:{}:{}:{}:{}:{:?}",
+            cfg.name, cfg.host, cfg.port, cfg.offset, cfg.rate, cfg.bias, cfg.tls, cfg.tag
+        )
+    }
+
+    #[colibri::export]
+    pub fn echo_config(cfg: ServerConfig) -> ServerConfig {
+        cfg
+    }
+
+    #[colibri::export(value)]
+    pub struct BadFieldDefault {
+        #[colibri(default = 999)]
+        pub byte: i8,
+    }
+}
+
+#[test]
+fn value_struct_field_defaults_work_end_to_end_and_validate_types() {
+    use field_default_fixtures::{BadFieldDefault, ServerConfig, echo_config, summarize_config};
+
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
+    summarize_config::register(&mut vm).unwrap();
+    echo_config::register(&mut vm).unwrap();
+
+    let text = vm.interface_text();
+    assert!(
+        text.contains(
+            "struct ServerConfig { name: str, host: str = \"localhost\", port: int = 8080, offset: int = -2, rate: float = 1.5, bias: float = -0.5, tls: bool = false, tag: Option[str] = none }\n"
+        ),
+        "{text}"
+    );
+    let iface = Interface::from_text("host.cbi", &text).unwrap();
+    assert_eq!(iface.canonical_text(), text);
+
+    vm.load_source(
+        "cfg.colibri",
+        r#"
+fn round_trip(c: ServerConfig) -> ServerConfig => echo_config(c)
+
+fn main() {
+    let a = ServerConfig { name: "app" }
+    let b = ServerConfig { name: "prod", port: 443, tls: true, tag: some("v1") }
+    print(summarize_config(a))
+    print(summarize_config(b))
+}
+"#,
+    )
+    .unwrap_or_else(|e| panic!("{}", e.render(false)));
+    vm.run_main().unwrap();
+    assert_eq!(
+        out.contents(),
+        "app:localhost:8080:-2:1.5:-0.5:false:None\nprod:localhost:443:-2:1.5:-0.5:true:Some(\"v1\")\n"
+    );
+
+    let rt = vm
+        .get_fn::<(ServerConfig,), ServerConfig>("round_trip")
+        .unwrap();
+    let input = ServerConfig {
+        name: "rust".to_string(),
+        host: "127.0.0.1".to_string(),
+        port: 9000,
+        offset: -1,
+        rate: 2.0,
+        bias: 0.25,
+        tls: true,
+        tag: Some("ok".to_string()),
+    };
+    assert_eq!(rt.call(&mut vm, (input.clone(),)).unwrap(), input);
+
+    // Incompatible field default fails cleanly at registration time.
+    let mut bad_vm = colibri::Vm::new();
+    let err = bad_vm.register_type::<BadFieldDefault>().unwrap_err();
+    assert!(
+        matches!(err, colibri::Error::Registration { ref message, .. } if message.contains("does not fit in `i8`")),
+        "unexpected error: {err:?}"
+    );
+}
+
+mod data_enum_fixtures {
+    use colibri_runtime as colibri;
+
+    #[colibri::export(value)]
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct PointVal {
+        pub x: i64,
+        pub y: i64,
+    }
+
+    #[colibri::export(value)]
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum Event {
+        Idle,
+        Text(String),
+        Move(i64, i64),
+        Place { at: PointVal, cx: Vec<String> },
+    }
+
+    #[colibri::export]
+    impl Event {
+        pub fn tag(&self) -> String {
+            match self {
+                Event::Idle => "idle".to_string(),
+                Event::Text(s) => format!("text:{s}"),
+                Event::Move(dx, dy) => format!("move:{dx},{dy}"),
+                Event::Place { at, cx } => format!("place:{},{}:{}", at.x, at.y, cx.join("+")),
+            }
+        }
+    }
+
+    #[colibri::export(value)]
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum TreeExpr {
+        Lit(i64),
+        List(Vec<TreeExpr>),
+    }
+
+    #[colibri::export]
+    pub fn forward_event(ev: Event) -> Event {
+        ev
+    }
+
+    #[colibri::export]
+    pub fn sum_tree(t: TreeExpr) -> i64 {
+        match t {
+            TreeExpr::Lit(n) => n,
+            TreeExpr::List(xs) => xs.into_iter().map(sum_tree).sum(),
+        }
+    }
+}
+
+#[test]
+fn data_carrying_enums_round_trip_and_match_end_to_end() {
+    use data_enum_fixtures::{Event, PointVal, forward_event, sum_tree};
+
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
+    {
+        let mut m = vm.module("events");
+        m.register_value_methods::<Event>().unwrap();
+        m.add_fn(forward_event::export).unwrap();
+        m.add_fn(sum_tree::export).unwrap();
+    }
+
+    let text = vm.module("events").interface_text();
+    assert!(
+        text.contains(
+            "enum Event { Idle, Text(str), Move(int, int), Place(at: PointVal, cx: List[str]) }\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("enum TreeExpr { Lit(int), List(List[TreeExpr]) }\n"),
+        "{text}"
+    );
+    let iface = Interface::from_text("events.cbi", &text).unwrap();
+    assert_eq!(iface.canonical_text(), text);
+
+    vm.load_source(
+        "use_events.colibri",
+        r#"
+import events
+
+fn format_event(ev: events.Event) -> str {
+    return match ev {
+        events.Event.Idle => "idle",
+        events.Event.Text(s) => "t:" + s,
+        events.Event.Move(x, y) => "m:{x},{y}",
+        events.Event.Place(at: p, cx: tags) => "p:{p.x},{p.y}:{tags.len()}",
+    }
+}
+
+fn echo_event(ev: events.Event) -> events.Event => events.forward_event(ev)
+
+fn main() {
+    let a = events.forward_event(events.Event.Idle)
+    let b = events.forward_event(events.Event.Text("hi"))
+    let c = events.forward_event(events.Event.Move(3, -4))
+    let d = events.forward_event(events.Event.Place(at: events.PointVal { x: 7, y: 8 }, cx: ["one", "two"]))
+    print("{format_event(a)}|{b.tag()}|{format_event(c)}|{d.tag()}|{format_event(d)}")
+    let tree = events.TreeExpr.List([events.TreeExpr.Lit(10), events.TreeExpr.List([events.TreeExpr.Lit(20), events.TreeExpr.Lit(12)])])
+    print(events.sum_tree(tree))
+}
+"#,
+    )
+    .unwrap_or_else(|e| panic!("{}", e.render(false)));
+    vm.run_main().unwrap();
+    assert_eq!(
+        out.contents(),
+        "idle|text:hi|m:3,-4|place:7,8:one+two|p:7,8:2\n42\n"
+    );
+
+    let echo = vm.get_fn::<(Event,), Event>("echo_event").unwrap();
+    let sample = Event::Place {
+        at: PointVal { x: 9, y: 10 },
+        cx: vec!["x".to_string(), "y".to_string()],
+    };
+    assert_eq!(echo.call(&mut vm, (sample.clone(),)).unwrap(), sample);
+}
+
+
+
 
