@@ -90,6 +90,94 @@ A date and time of day in the proleptic Gregorian calendar, with an offset from 
 - `nanosecond`: The part of a second, in nanoseconds.
 - `offset`: The seconds east of UTC the other fields are written in: `3600` for UTC+1, `0` for UTC.
 
+#### `DateTime.to_iso`
+
+```text
+fn to_iso(self) -> str
+```
+
+The time as ISO 8601, `2026-01-02T03:04:05Z` or with an offset such as `+02:00`, and with a fraction of a second when there is one.
+
+#### `DateTime.format`
+
+```text
+fn format(self, pattern: str) -> str
+```
+
+Writes the time as the pattern says, with the specifiers of `datetime.format`. An unknown specifier is a panic.
+
+#### `DateTime.to_unix`
+
+```text
+fn to_unix(self) -> float
+```
+
+Seconds since 1 January 1970 UTC, with the fraction.
+
+#### `DateTime.to_utc`
+
+```text
+fn to_utc(self) -> DateTime
+```
+
+The same moment written in UTC.
+
+#### `DateTime.to_local`
+
+```text
+fn to_local(self) -> DateTime
+```
+
+The same moment written with the offset of the local time zone.
+
+#### `DateTime.with_offset`
+
+```text
+fn with_offset(self, seconds: int) -> DateTime
+```
+
+The same moment written with an offset of `seconds` east of UTC. The offset must be less than a day either way (at most 86399 seconds); a larger one is a panic.
+
+#### `DateTime.add_seconds`
+
+```text
+fn add_seconds(self, seconds: float) -> DateTime
+```
+
+The time `seconds` later (earlier for a negative number), with the same offset.
+
+#### `DateTime.add_days`
+
+```text
+fn add_days(self, days: int) -> DateTime
+```
+
+The time `days` days (of 86,400 seconds) later (earlier for a negative number), with the same offset.
+
+#### `DateTime.diff`
+
+```text
+fn diff(self, other: DateTime) -> float
+```
+
+The seconds from `other` to `self`: positive when `self` is later.
+
+#### `DateTime.weekday`
+
+```text
+fn weekday(self) -> int
+```
+
+The day of the week: 1 is Monday and 7 is Sunday.
+
+#### `DateTime.day_of_year`
+
+```text
+fn day_of_year(self) -> int
+```
+
+The day of the year, from 1.
+
 ## Functions
 
 ### `now`

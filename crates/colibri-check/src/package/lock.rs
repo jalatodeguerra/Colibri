@@ -258,18 +258,26 @@ impl Lock {
                 let also: Vec<String> = e.also.iter().map(|s| quote(&spec_text(s))).collect();
                 out.push_str(&format!("also = [{}]\n", also.join(", ")));
             }
-            out.push_str(&format!("commit = \"{}\"\n", e.commit));
+            out.push_str(&format!("commit = {}\n", quote(&e.commit)));
         }
         out
     }
 }
 
 fn quote(s: &str) -> String {
-    let mut out = String::from("\"");
+    use std::fmt::Write;
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
     for c in s.chars() {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_ascii_control() => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
@@ -467,6 +475,41 @@ mod tests {
         assert!(
             said.contains("delete `colibri.lock` and run `colibri update`"),
             "{said}"
+        );
+    }
+
+    #[test]
+    fn quote_escapes_newlines_tabs_and_control_chars_and_round_trips() {
+        assert_eq!(
+            quote("a\nb\rc\td\"e\\f\x00\x08\x1b\x7f"),
+            "\"a\\nb\\rc\\td\\\"e\\\\f\\u0000\\u0008\\u001b\\u007f\""
+        );
+        let mut lock = Lock::default();
+        let mut e = entry(
+            "https://example.com/r\n[git.injected]\nurl = \"x\"",
+            GitSpec::Tag("v1\t\r\n\"\\".into()),
+            C1,
+        );
+        e.dir = Some("sub\tdir\nline".into());
+        e.add_also(GitSpec::Branch("b\n\"\\".into()));
+        lock.entries.insert("dep\nkey".into(), e);
+        let rendered = lock.render();
+        assert!(
+            !rendered
+                .lines()
+                .any(|l| l.trim().starts_with("[git.injected]")),
+            "{rendered}"
+        );
+        assert_eq!(Lock::parse(FileId(0), &rendered).unwrap(), lock);
+
+        let quoted = quote("bell\x07esc\x1b");
+        let cfg = toml::read_config(FileId(0), &format!("k = {quoted}\n"), LOCK_FILE);
+        let tables = cfg
+            .tables
+            .expect("toml parses \\uXXXX escapes from lock::quote");
+        assert_eq!(
+            tables[0].entries[0].value.kind,
+            ValueKind::Str("bell\x07esc\x1b".into())
         );
     }
 }

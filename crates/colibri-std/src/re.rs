@@ -10,7 +10,7 @@
 //! (`s[m.start..m.end] == m.text`), never character counts.
 
 use colibri_runtime::{
-    Cx, Error, HostType, IntoColibri, TypeBuilder, TypeDesc, TypeRegistry, Value, Vm,
+    Ctx, Cx, Error, HostType, IntoColibri, TypeBuilder, TypeDesc, TypeRegistry, Value, Vm,
 };
 
 use crate::errors::error_kind;
@@ -65,7 +65,8 @@ impl IntoColibri for Match {
 }
 
 /// A compiled pattern (`regex.Regex` in scripts).
-struct Regex(regex::Regex);
+#[derive(Clone)]
+struct Regex(std::sync::Arc<regex::Regex>);
 
 /// The groups of one match (`regex.Captures`): group 0 is the whole match.
 struct Captures {
@@ -120,19 +121,160 @@ impl HostType for Captures {
     }
 }
 
+fn expanded_len(cap: &regex::Captures<'_>, replacement: &str) -> usize {
+    let bytes = replacement.as_bytes();
+    let mut len = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel) = bytes[i..].iter().position(|&b| b == b'$') else {
+            len = len.saturating_add(bytes.len() - i);
+            break;
+        };
+        len = len.saturating_add(rel);
+        i += rel;
+        if bytes.get(i + 1) == Some(&b'$') {
+            len = len.saturating_add(1);
+            i += 2;
+            continue;
+        }
+        if bytes.get(i + 1) == Some(&b'{') {
+            let start = i + 2;
+            if let Some(close_rel) = bytes[start..].iter().position(|&b| b == b'}')
+                && let Ok(name) = std::str::from_utf8(&bytes[start..start + close_rel])
+            {
+                let m = match name.parse::<usize>() {
+                    Ok(idx) => cap.get(idx),
+                    Err(_) => cap.name(name),
+                };
+                if let Some(m) = m {
+                    len = len.saturating_add(m.len());
+                }
+                i = start + close_rel + 1;
+                continue;
+            }
+            len = len.saturating_add(1);
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        while bytes
+            .get(end)
+            .is_some_and(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_'))
+        {
+            end += 1;
+        }
+        if end == i + 1 {
+            len = len.saturating_add(1);
+            i += 1;
+            continue;
+        }
+        let name = std::str::from_utf8(&bytes[i + 1..end]).unwrap_or_default();
+        let m = match name.parse::<usize>() {
+            Ok(idx) => cap.get(idx),
+            Err(_) => cap.name(name),
+        };
+        if let Some(m) = m {
+            len = len.saturating_add(m.len());
+        }
+        i = end;
+    }
+    len
+}
+
+fn replace_bounded(
+    cx: &mut Ctx,
+    re: &regex::Regex,
+    s: String,
+    replacement: &str,
+    limit: usize,
+) -> String {
+    use regex::Replacer;
+    let mut rep = replacement;
+    if let Some(literal) = rep.no_expansion() {
+        let mut it = re.find_iter(&s).enumerate().peekable();
+        if it.peek().is_none() {
+            return s;
+        }
+        cx.reserve_memory(s.len());
+        let mut new = String::with_capacity(s.len());
+        let mut last_match = 0;
+        let mut next_check = s.len().saturating_add(64 * 1024);
+        for (i, m) in it {
+            let gap = m.start() - last_match;
+            let needed = gap.saturating_add(literal.len());
+            if new.len().saturating_add(needed) >= next_check {
+                cx.reserve_memory(new.len().saturating_add(needed));
+                next_check = new.len().saturating_add(needed).saturating_add(64 * 1024);
+            }
+            new.push_str(&s[last_match..m.start()]);
+            new.push_str(&literal);
+            last_match = m.end();
+            if limit > 0 && i >= limit - 1 {
+                break;
+            }
+        }
+        new.push_str(&s[last_match..]);
+        cx.reserve_memory(new.len());
+        return new;
+    }
+
+    let mut it = re.captures_iter(&s).enumerate().peekable();
+    if it.peek().is_none() {
+        return s;
+    }
+    cx.reserve_memory(s.len());
+    let mut new = String::with_capacity(s.len());
+    let mut last_match = 0;
+    let mut next_check = s.len().saturating_add(64 * 1024);
+    for (i, cap) in it {
+        let m = cap.get(0).expect("capture 0 always exists");
+        let gap = m.start() - last_match;
+        let needed = gap.saturating_add(expanded_len(&cap, replacement));
+        if new.len().saturating_add(needed) >= next_check {
+            cx.reserve_memory(new.len().saturating_add(needed));
+            next_check = new.len().saturating_add(needed).saturating_add(64 * 1024);
+        }
+        new.push_str(&s[last_match..m.start()]);
+        cap.expand(replacement, &mut new);
+        last_match = m.end();
+        if limit > 0 && i >= limit - 1 {
+            break;
+        }
+    }
+    new.push_str(&s[last_match..]);
+    cx.reserve_memory(new.len());
+    new
+}
+
 impl HostType for Regex {
     const NAME: &'static str = "Regex";
 
     fn describe(d: &mut TypeBuilder<'_, Self>) {
+        d.shared();
         d.method("is_match", ["s"], |this: &Regex, s: String| {
             this.0.is_match(&s)
         });
         d.method("find", ["s"], |this: &Regex, s: String| {
             this.0.find(&s).map(Match::of)
         });
-        d.method("find_all", ["s"], |this: &Regex, s: String| {
-            this.0.find_iter(&s).map(Match::of).collect::<Vec<_>>()
-        });
+        d.method(
+            "find_all",
+            ["s"],
+            |cx: &mut Ctx, this: &Regex, s: String| {
+                let mut out = Vec::new();
+                for m in this.0.find_iter(&s) {
+                    let item = Match::of(m);
+                    if (out.len() + 1) & 1023 == 0 {
+                        cx.reserve_memory((64 * 1024usize).saturating_add(item.text.len()));
+                    } else if item.text.len() > 1024 {
+                        cx.reserve_memory(item.text.len());
+                    }
+                    out.push(item);
+                }
+                cx.reserve_memory(out.len().saturating_mul(64));
+                out
+            },
+        );
         d.method("captures", ["s"], |this: &Regex, s: String| {
             let caps = this.0.captures(&s)?;
             Some(Captures {
@@ -149,19 +291,29 @@ impl HostType for Regex {
         d.method(
             "replace",
             ["s", "replacement"],
-            |this: &Regex, s: String, replacement: String| {
-                this.0.replace(&s, replacement.as_str()).into_owned()
+            |cx: &mut Ctx, this: &Regex, s: String, replacement: String| {
+                replace_bounded(cx, &this.0, s, &replacement, 1)
             },
         );
         d.method(
             "replace_all",
             ["s", "replacement"],
-            |this: &Regex, s: String, replacement: String| {
-                this.0.replace_all(&s, replacement.as_str()).into_owned()
+            |cx: &mut Ctx, this: &Regex, s: String, replacement: String| {
+                replace_bounded(cx, &this.0, s, &replacement, 0)
             },
         );
-        d.method("split", ["s"], |this: &Regex, s: String| {
-            this.0.split(&s).map(str::to_string).collect::<Vec<_>>()
+        d.method("split", ["s"], |cx: &mut Ctx, this: &Regex, s: String| {
+            let mut out = Vec::new();
+            for part in this.0.split(&s) {
+                if (out.len() + 1) & 1023 == 0 {
+                    cx.reserve_memory((64 * 1024usize).saturating_add(part.len()));
+                } else if part.len() > 1024 {
+                    cx.reserve_memory(part.len());
+                }
+                out.push(part.to_string());
+            }
+            cx.reserve_memory(out.len().saturating_mul(56).saturating_add(s.len()));
+            out
         });
         d.method("pattern", [], |this: &Regex| this.0.as_str().to_string());
     }
@@ -173,18 +325,21 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     m.register_type::<Captures>()?;
     m.register_type::<Regex>()?;
     plain(
-        m.register_fn_named("compile", ["pattern"], |pattern: String| {
-            regex::RegexBuilder::new(&pattern)
+        m.register_fn_named("compile", ["pattern"], |cx: &mut Ctx, pattern: String| {
+            cx.reserve_memory(pattern.len().saturating_mul(8));
+            let compiled = regex::RegexBuilder::new(&pattern)
                 .size_limit(10 << 20)
                 .build()
-                .map(Regex)
+                .map(|r| Regex(std::sync::Arc::new(r)))
                 .map_err(|e| {
                     let kind = match e {
                         regex::Error::CompiledTooBig(_) => Kind::TooBig,
                         _ => Kind::Syntax,
                     };
                     kind.error(e.to_string())
-                })
+                });
+            cx.reserve_memory(0);
+            compiled
         }),
     )?;
     plain(m.register_fn_named("escape", ["text"], |text: String| regex::escape(&text)))?;

@@ -53,6 +53,10 @@ pub trait AssetSource {
     /// The names in the folder `dir` (`""` is the top folder), sorted; a folder's name ends
     /// with `/`.
     fn list(&mut self, dir: &str) -> Result<Vec<String>, AssetError>;
+    /// The known size in bytes of the asset at `path`, if available before reading.
+    fn size(&mut self, _path: &str) -> Option<u64> {
+        None
+    }
 }
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -123,12 +127,13 @@ impl<R: Read + Seek> AssetSource for PackAssets<R> {
             AssetError::Other(format!("cannot read the program's data: {}", io_reason(&e)))
         };
         // `len` was checked against the size of the file when the pack was read.
-        let mut data = vec![
-            0u8;
-            usize::try_from(len).map_err(|_| {
-                AssetError::Other("the asset is too large for this machine".to_string())
-            })?
-        ];
+        let n = usize::try_from(len).map_err(|_| {
+            AssetError::Other("the asset is too large for this machine".to_string())
+        })?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(n)
+            .map_err(|_| AssetError::Other("not enough memory to read the asset".to_string()))?;
+        data.resize(n, 0);
         self.source.seek(SeekFrom::Start(at)).map_err(cannot)?;
         self.source.read_exact(&mut data).map_err(cannot)?;
         let mut check = colibri_pack::Fnv::new();
@@ -146,6 +151,10 @@ impl<R: Read + Seek> AssetSource for PackAssets<R> {
         check_dir(dir)?;
         children(self.index.keys().map(String::as_str), dir)
             .ok_or_else(|| AssetError::NotFound(NOT_A_FOLDER.to_string()))
+    }
+
+    fn size(&mut self, path: &str) -> Option<u64> {
+        self.index.get(path).map(|&(_, len, _)| len)
     }
 }
 
@@ -197,10 +206,23 @@ fn read_bytes(cx: &mut Ctx, path: &str) -> Result<Vec<u8>, TypedError> {
     if let Some(why) = colibri_runtime::asset_path_problem(path) {
         return Err(invalid("read asset", path, why));
     }
-    match cx.state_mut::<State>().and_then(|s| s.assets.as_mut()) {
-        Some(source) => source.read(path).map_err(|e| failed("read asset", path, e)),
-        None => Err(no_source("read asset", path)),
+    let known_size = cx
+        .state_mut::<State>()
+        .and_then(|s| s.assets.as_mut())
+        .and_then(|source| source.size(path));
+    if let Some(len) = known_size {
+        cx.reserve_memory(usize::try_from(len).unwrap_or(usize::MAX).saturating_mul(2));
     }
+    let bytes = match cx.state_mut::<State>().and_then(|s| s.assets.as_mut()) {
+        Some(source) => source
+            .read(path)
+            .map_err(|e| failed("read asset", path, e))?,
+        None => return Err(no_source("read asset", path)),
+    };
+    if known_size.is_none() {
+        cx.reserve_memory(bytes.len());
+    }
+    Ok(bytes)
 }
 
 fn list_names(cx: &mut Ctx, dir: &str) -> Result<Vec<String>, TypedError> {

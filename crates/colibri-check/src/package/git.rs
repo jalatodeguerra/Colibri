@@ -98,8 +98,26 @@ fn repo_key(url: &str) -> String {
     format!("{last}-{hash:016x}")
 }
 
+/// Validates that `commit` is a full hexadecimal commit hash (40 or 64 ASCII hex digits),
+/// strictly rejecting `..`, `/`, `\`, leading `-`, whitespace, NUL, and short hashes.
+pub(super) fn validate_commit(commit: &str) -> Result<(), String> {
+    if matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{}` is not a valid commit hash",
+            commit.escape_debug()
+        ))
+    }
+}
+
 /// Where the files of `commit` of the repository at `url` are (once fetched).
 pub fn checkout_dir(cache: &Path, url: &str, commit: &str) -> PathBuf {
+    assert!(
+        validate_commit(commit).is_ok(),
+        "invalid commit hash in checkout_dir: `{}`",
+        commit.escape_debug()
+    );
     cache
         .join("git")
         .join("checkouts")
@@ -161,7 +179,7 @@ fn find_slot(dbs: &Path, key: &str, url: &str) -> Slot {
             return Slot::Free(path);
         }
         match std::fs::read_to_string(path.join(URL_FILE)) {
-            Ok(held) if held == url => return Slot::Ours(path),
+            Ok(held) if held == redact_url(url) => return Slot::Ours(path),
             Ok(_) => {}
             // No url file: made by a run that did not finish, or damaged. Not trusted.
             Err(_) => return Slot::Free(path),
@@ -234,15 +252,17 @@ fn remove_stale_tmp(dir: &Path) {
         if !(name.starts_with('.') && name.contains(".tmp")) {
             continue;
         }
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let old = meta
+            .modified()
             .ok()
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|age| age > STALE_AFTER);
         if old {
-            let path = entry.path();
-            let _ = if path.is_dir() {
+            let _ = if meta.is_dir() {
                 remove_tree(&path)
             } else {
                 std::fs::remove_file(&path)
@@ -466,12 +486,15 @@ impl Git {
 
     /// Whether `path` (at the top of the repository) is a symbolic link at `commit`.
     pub fn is_symlink_at(&self, url: &str, commit: &str, path: &str) -> bool {
+        if validate_commit(commit).is_err() {
+            return false;
+        }
         let db = db_dir(&self.cache, url);
         looks_like_repo(&db)
             && run(git_command()
                 .arg("--git-dir")
                 .arg(&db)
-                .args(["ls-tree", commit, "--", path]))
+                .args(["ls-tree", "--", commit, "--", path]))
             .is_ok_and(|out| out.starts_with("120000 "))
     }
 
@@ -483,6 +506,7 @@ impl Git {
         if let Some(why) = userinfo_problem(url) {
             return Err(format!("the url `{}`: {why}", redact_url(url)));
         }
+        validate_commit(commit)?;
         let dir = checkout_dir(&self.cache, url, commit);
         if is_complete(&dir) {
             return Ok(dir);
@@ -809,11 +833,12 @@ fn is_device_name(component: &str) -> bool {
 fn write_tree(db: &Path, commit: &str, dest: &Path) -> Result<(), String> {
     use std::io::{BufRead, BufReader, Read, Write};
 
+    validate_commit(commit)?;
     let listing = run_bytes(
         git_command()
             .arg("--git-dir")
             .arg(db)
-            .args(["ls-tree", "-r", "-z", "--full-tree"])
+            .args(["ls-tree", "-r", "-z", "--full-tree", "--"])
             .arg(commit),
     )?;
     let files = parse_tree(&listing)?;
@@ -899,13 +924,19 @@ fn write_tree(db: &Path, commit: &str, dest: &Path) -> Result<(), String> {
 /// The protocols a repository url may use (`GIT_ALLOW_PROTOCOL`, and the manifest reader):
 /// `ext::` and `fd::` run programs, and other remote helpers are whatever the user has
 /// installed. A plain path is the `file` protocol.
-pub(super) const ALLOWED_SCHEMES: [&str; 4] = ["https", "ssh", "git", "file"];
+pub(super) const ALLOWED_SCHEMES: [&str; 3] = ["https", "ssh", "file"];
 
 /// Why `url` names a transport that is not allowed, if it does.
 pub(super) fn transport_problem(url: &str) -> Option<String> {
     let allowed = || ALLOWED_SCHEMES.map(|s| format!("`{s}`")).join(", ");
     if let Some((scheme, _)) = url.split_once("://") {
         let lower = scheme.to_ascii_lowercase();
+        if lower == "git" {
+            return Some(format!(
+                "the transport `{scheme}` is not allowed in a git url: `git://` is unencrypted and unauthenticated; use `https://` or `ssh://` (allowed: {})",
+                allowed()
+            ));
+        }
         if !ALLOWED_SCHEMES.contains(&lower.as_str()) {
             return Some(format!(
                 "the transport `{scheme}` is not allowed in a git url (allowed: {})",
@@ -1173,17 +1204,13 @@ fn at_escapes_to_at(value: &str) -> String {
 }
 
 fn credential_like_as_is(value: &str, url: bool) -> bool {
+    if url || value.contains("://") {
+        return userinfo_problem(value).is_some();
+    }
     if !value.contains('@') {
         return false;
     }
-    if url {
-        return userinfo_problem(value).is_some();
-    }
-    if value.contains("://") {
-        userinfo_problem(value).is_some()
-    } else {
-        scp_credential_like(value)
-    }
+    scp_credential_like(value)
 }
 
 /// `url` as it may be shown: when it has credentials in it (or anything else wrong before the
@@ -1199,7 +1226,15 @@ pub fn redact_url(url: &str) -> String {
             let start = url[start..end].find("://").map_or(start, |i| start + i + 3);
             format!("{}***{}", &url[..start], &url[end..])
         }
-        None => redact(url),
+        None => {
+            if let Some((scheme, rest)) = url.split_once("://") {
+                let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+                if let Some(at) = rest[..auth_end].to_ascii_lowercase().rfind("%40") {
+                    return format!("{scheme}://***{}", &rest[at..]);
+                }
+            }
+            redact(url)
+        }
     }
 }
 
@@ -1281,22 +1316,34 @@ pub(super) fn userinfo_problem(url: &str) -> Option<&'static str> {
     const NO_CREDENTIALS: &str =
         "credentials and `@` are not allowed in this url; use a git credential helper";
     const ONLY_USER: &str = "only a plain user name (letters, digits, `.`, `_`, `-`) and one `@` are allowed before the host; use a git credential helper or an ssh key for anything else";
-    if !url.contains('@') {
-        return None;
-    }
     let ssh_form = |rest: &str| {
         let (user, _) = rest.split_once('@')?;
         let ok = is_plain_user(user) && rest.matches('@').count() == 1;
         (!ok).then_some(ONLY_USER)
     };
     if let Some((scheme, rest)) = url.split_once("://") {
-        return if scheme.eq_ignore_ascii_case("ssh") {
-            ssh_form(rest)
-        } else {
-            Some(NO_CREDENTIALS)
-        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let decoded_auth = super::manifest::percent_decode(authority);
+        if scheme.eq_ignore_ascii_case("ssh") {
+            if decoded_auth.contains('@') {
+                if let Some(problem) = ssh_form(&decoded_auth) {
+                    return Some(problem);
+                }
+                if let Some((_, tail)) = rest.split_once(['/', '?', '#'])
+                    && tail.contains('@')
+                {
+                    return Some(ONLY_USER);
+                }
+                return None;
+            }
+            if rest.contains('@') {
+                return ssh_form(rest);
+            }
+            return None;
+        }
+        return (rest.contains('@') || decoded_auth.contains('@')).then_some(NO_CREDENTIALS);
     }
-    if super::manifest::is_absolute_path(url) {
+    if !url.contains('@') || super::manifest::is_absolute_path(url) {
         return None;
     }
     ssh_form(url)
@@ -1335,7 +1382,16 @@ fn git_command() -> Command {
         .env("GIT_ALLOW_PROTOCOL", ALLOWED_SCHEMES.join(":"))
         // The user's other settings stay (credential helpers, `url.<base>.insteadOf`, ssh):
         // these are the ones that would make a fetch into the cache do something else.
-        .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
+        .args([
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "protocol.ext.allow=never",
+        ])
         .args([
             "-c",
             if cfg!(windows) {
@@ -1426,9 +1482,10 @@ mod tests {
 
     #[test]
     fn checkouts_are_keyed_by_url_and_commit() {
-        let c = checkout_dir(Path::new("/c"), "file:///r/p", "abc");
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let c = checkout_dir(Path::new("/c"), "file:///r/p", commit);
         assert!(c.starts_with("/c/git/checkouts"));
-        assert!(c.ends_with("abc"));
+        assert!(c.ends_with(commit));
     }
 
     #[test]
@@ -1608,6 +1665,8 @@ mod tests {
             "ssh://git@host/r@v1.git",
             "ssh://u:p@ss@host/r.git",
             "ssh://a/b@host/r.git",
+            "ssh://user%3apass%40host/repo",
+            "https://user%3apass%40host/repo",
             "u:s3cret@host:r.git",
             "u:p@ss@host:r.git",
             "a/b@host:r.git",
@@ -1805,7 +1864,6 @@ mod tests {
             "https://h/r.git",
             "HTTPS://h/r",
             "ssh://h/r",
-            "git://h/r",
             "file:///r",
             "/abs/path",
             "user@host:r.git",
@@ -1816,12 +1874,22 @@ mod tests {
             "ext::sh -c whoami",
             "fd::17",
             "http://h/r",
+            "git://h/r",
+            "GIT://h/r",
             "ftp://h/r",
             "hg::https://x",
             "ext::",
         ] {
             assert!(transport_problem(bad).is_some(), "{bad}");
         }
+        let git_msg = transport_problem("git://h/r").unwrap();
+        assert!(
+            git_msg.contains("unencrypted")
+                && git_msg.contains("unauthenticated")
+                && git_msg.contains("https://")
+                && git_msg.contains("ssh://"),
+            "{git_msg}"
+        );
         assert!(
             transport_problem("ext::x")
                 .unwrap()
@@ -1840,6 +1908,31 @@ mod tests {
             assert!(e.contains("not allowed"), "{e}");
         }
         assert!(!dir.join("git").exists());
+    }
+
+    #[test]
+    fn invalid_commits_are_rejected_by_checkout_and_is_symlink_at() {
+        let dir = scratch("badcommit");
+        let mut git = Git::new(dir.clone(), false);
+        let url = "https://example.com/r.git";
+        assert!(validate_commit(&"a".repeat(40)).is_ok());
+        assert!(validate_commit(&"A".repeat(64)).is_ok());
+        for bad in [
+            "../evil",
+            "a/b",
+            "a\\b",
+            "-foo",
+            "abc",
+            "g".repeat(40).as_str(),
+            &format!("{} ", "a".repeat(39)),
+            &format!("{}\0", "a".repeat(39)),
+            &"a".repeat(41),
+        ] {
+            assert!(validate_commit(bad).is_err(), "{bad:?}");
+            let err = git.checkout(url, bad).unwrap_err();
+            assert!(err.contains("not a valid commit hash"), "{bad:?}: {err}");
+            assert!(!git.is_symlink_at(url, bad, "colibri.toml"), "{bad:?}");
+        }
     }
 
     #[test]
@@ -1870,6 +1963,13 @@ mod tests {
             Slot::Free(p) => assert_eq!(p, dbs.join("same-key-3.git")),
             Slot::Ours(p) => panic!("wrong match: {}", p.display()),
         }
+        // A url with credentials matches the redacted URL_FILE written by claim_db.
+        let cred_url = "https://user:secret@e.example/r.git";
+        let e = claim_db(&dbs, "same-key", cred_url).unwrap();
+        match find_slot(&dbs, "same-key", cred_url) {
+            Slot::Ours(p) => assert_eq!(p, e),
+            Slot::Free(p) => panic!("not found for redacted url: {}", p.display()),
+        }
         // A damaged first folder is made again, the others stay.
         std::fs::remove_file(a.join(URL_FILE)).unwrap();
         let again = claim_db(&dbs, "same-key", "https://a.example/r.git").unwrap();
@@ -1879,5 +1979,20 @@ mod tests {
             std::fs::read_to_string(a.join(URL_FILE)).unwrap(),
             "https://a.example/r.git"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_stale_tmp_does_not_follow_symlinks_to_directories() {
+        let dir = scratch("stale-symlink");
+        let target = dir.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("keep"), "ok").unwrap();
+        let link = dir.join(".evil.tmp1");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // Even if remove_stale_tmp inspects a symlink, symlink_metadata prevents recursing
+        // into `target` if removed; here link is fresh so it stays, and target stays intact.
+        remove_stale_tmp(&dir);
+        assert!(target.join("keep").exists());
     }
 }

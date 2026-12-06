@@ -55,6 +55,8 @@ import fs
 import json
 import gzip
 import zip
+import regex
+import csv
 
 fn repeat(n: int) -> int {
     let s = str.repeat("x", n)
@@ -96,6 +98,23 @@ fn read_all(path: str) -> int {
     }
 }
 
+fn read_line(path: str) -> int {
+    match fs.open(path) {
+        ok(f) => {
+            match f.read_line() {
+                ok(line) => {
+                    match line {
+                        some(s) => return s.len()
+                        none => return 0
+                    }
+                }
+                err(_) => return -1
+            }
+        }
+        err(_) => return -1
+    }
+}
+
 fn gunzip(data: Bytes) -> int {
     match gzip.decompress(data) {
         ok(b) => return b.len()
@@ -113,6 +132,30 @@ fn unzip(data: Bytes, name: str) -> int {
 fn decode(text: str) -> int {
     match json.decode[List[int]](text) {
         ok(xs) => return xs.len()
+        err(_) => return -1
+    }
+}
+
+fn encode_big(n: int) -> int {
+    let mut xs: List[str] = []
+    let s = "0123456789abcdef"
+    for _ in 0..n {
+        xs.push(s)
+    }
+    match json.encode(xs) {
+        ok(text) => return text.len()
+        err(_) => return -1
+    }
+}
+
+fn regex_replace_all(s: str, rep: str) -> int {
+    let r = regex.compile("a").expect("r")
+    return r.replace_all(s, rep).len()
+}
+
+fn parse_csv(text: str) -> int {
+    match csv.parse(text) {
+        ok(rows) => return rows.len()
         err(_) => return -1
     }
 }
@@ -323,4 +366,217 @@ fn zip_read_of_a_bomb_asks_for_the_declared_size_first() {
         let biggest = BIGGEST.with(Cell::get);
         assert!(biggest < 8 * MIB as usize, "it allocated {biggest} bytes");
     }
+}
+
+#[test]
+fn regex_replace_all_stops_under_memory_limit() {
+    let mut vm = vm();
+    BIGGEST.with(|b| b.set(0));
+    // 20,000 * 1,000 = 20 MiB output from 21 KB input.
+    let res = vm
+        .get_fn::<(String, String), i64>("regex_replace_all")
+        .unwrap()
+        .call(&mut vm, ("a".repeat(20_000), "x".repeat(1_000)));
+    assert!(
+        matches!(res, Err(colibri::Error::MemoryLimit { limit, .. }) if limit == 8 * MIB),
+        "{res:?}"
+    );
+    let biggest = BIGGEST.with(Cell::get);
+    assert!(biggest < 8 * MIB as usize, "it allocated {biggest} bytes");
+    assert_eq!(
+        vm.get_fn::<(String, String), i64>("regex_replace_all")
+            .unwrap()
+            .call(&mut vm, ("aba".to_string(), "xy".to_string()))
+            .unwrap(),
+        5
+    );
+}
+
+#[test]
+fn file_read_line_fails_before_reading_huge_line() {
+    let dir = std::env::temp_dir().join(format!("colibri-memlimit-line-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let big = dir.join("big_line.txt");
+    std::fs::write(&big, vec![b'a'; 6 << 20]).unwrap();
+    let small = dir.join("small_line.txt");
+    std::fs::write(&small, "hello\nworld\n").unwrap();
+    let mut vm = vm();
+    BIGGEST.with(|b| b.set(0));
+    let res = call_text(&mut vm, "read_line", big.to_string_lossy().into_owned());
+    refused(res, BIGGEST.with(Cell::get));
+    assert_eq!(
+        call_text(&mut vm, "read_line", small.to_string_lossy().into_owned()).unwrap(),
+        5
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn json_encode_fails_under_memory_limit() {
+    let mut vm = vm();
+    BIGGEST.with(|b| b.set(0));
+    let res = call_int(&mut vm, "encode_big", 250_000);
+    assert!(
+        matches!(res, Err(colibri::Error::MemoryLimit { limit, .. }) if limit == 8 * MIB),
+        "{res:?}"
+    );
+    let biggest = BIGGEST.with(Cell::get);
+    assert!(biggest < 8 * MIB as usize, "it allocated {biggest} bytes");
+    assert!(call_int(&mut vm, "encode_big", 10).unwrap() > 0);
+}
+
+#[test]
+fn csv_parse_fails_before_allocating_millions_of_fields() {
+    let mut vm = vm();
+    let text = ",".repeat(1_500_000);
+    BIGGEST.with(|b| b.set(0));
+    let res = call_text(&mut vm, "parse_csv", text);
+    assert!(
+        matches!(res, Err(colibri::Error::MemoryLimit { limit, .. }) if limit == 8 * MIB),
+        "{res:?}"
+    );
+    assert_eq!(
+        call_text(&mut vm, "parse_csv", "a,b\n1,2".to_string()).unwrap(),
+        2
+    );
+}
+
+#[test]
+fn regex_replace_all_backref_expansion_stops_under_memory_limit() {
+    let mut vm = vm();
+    BIGGEST.with(|b| b.set(0));
+    // 10,000 matches * 1,000 bytes (`$0` x 1,000) = ~10 MiB output from ~12 KB input.
+    let input = "a".repeat(10_000);
+    let rep = "$0".repeat(1_000);
+    let res = vm
+        .get_fn::<(String, String), i64>("regex_replace_all")
+        .unwrap()
+        .call(&mut vm, (input, rep));
+    assert!(
+        matches!(res, Err(colibri::Error::MemoryLimit { limit, .. }) if limit == 8 * MIB),
+        "{res:?}"
+    );
+    let biggest = BIGGEST.with(Cell::get);
+    assert!(biggest < 8 * MIB as usize, "it allocated {biggest} bytes");
+}
+
+#[test]
+fn csv_write_rows_and_hmac_stop_under_memory_limit() {
+    let mut vm = colibri::Vm::builder().memory_limit(8 * MIB).build();
+    colibri_std::install(&mut vm).expect("installs");
+    vm.load_source(
+        "csv_hash_limit.colibri",
+        r#"import csv
+import hash
+
+fn write_wide_csv(rows: int, cols: int) -> int {
+    let mut header: List[str] = []
+    let mut row: Map[str, str] = {:}
+    for i in 0..cols {
+        let name = "c{i}"
+        header.push(name)
+        row[name] = "x"
+    }
+    let mut data: List[Map[str, str]] = []
+    for _ in 0..rows {
+        data.push(row)
+    }
+    return csv.write_rows(header, data).len()
+}
+
+fn hmac_big(data: Bytes) -> int {
+    return hash.hmac_sha256("secret".to_bytes(), data).len()
+}
+"#,
+    )
+    .unwrap();
+
+    BIGGEST.with(|b| b.set(0));
+    let res = vm
+        .get_fn::<(i64, i64), i64>("write_wide_csv")
+        .unwrap()
+        .call(&mut vm, (10_000, 100));
+    assert!(
+        matches!(res, Err(colibri::Error::MemoryLimit { limit, .. }) if limit == 8 * MIB),
+        "{res:?}"
+    );
+
+    let big_data = vec![0u8; 9 * MIB as usize];
+    let res = vm
+        .get_fn::<(colibri::Bytes,), i64>("hmac_big")
+        .unwrap()
+        .call(&mut vm, (colibri::Bytes(big_data),));
+    assert!(
+        matches!(res, Err(colibri::Error::MemoryLimit { limit, .. }) if limit == 8 * MIB),
+        "{res:?}"
+    );
+}
+
+#[test]
+fn http_set_max_bytes_cannot_exceed_memory_limit() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
+    let addr = listener.local_addr().expect("addr");
+    let srv = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            let body_len = 16usize * 1024 * 1024;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
+            );
+            if stream.write_all(header.as_bytes()).is_ok() {
+                let chunk = vec![b'z'; 64 * 1024];
+                let mut sent = 0;
+                while sent < body_len {
+                    if stream.write_all(&chunk).is_err() {
+                        break;
+                    }
+                    sent += chunk.len();
+                }
+            }
+        }
+    });
+
+    let mut vm = colibri::Vm::builder()
+        .allow(colibri::Cap::Net)
+        .memory_limit(8 * MIB)
+        .build();
+    colibri_std::install(&mut vm).expect("installs");
+    vm.load_source(
+        "http_limit.colibri",
+        r#"import http
+
+fn fetch(url: str) -> str {
+    let c = http.client()
+    c.set_max_bytes(64 * 1024 * 1024)
+    match c.get(url) {
+        ok(r) => return "ok:{r.body.len()}"
+        err(e) => return "err:{e.message()}"
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    BIGGEST.with(|b| b.set(0));
+    let url = format!("http://127.0.0.1:{}/big", addr.port());
+    let res = vm
+        .get_fn::<(String,), String>("fetch")
+        .unwrap()
+        .call(&mut vm, (url,));
+    let _ = srv.join();
+    match res {
+        Err(colibri::Error::MemoryLimit { limit, .. }) => assert_eq!(limit, 8 * MIB),
+        Ok(s) => assert!(s.starts_with("err:"), "unexpected success: {s}"),
+        other => panic!("unexpected result: {other:?}"),
+    }
+    let biggest = BIGGEST.with(Cell::get);
+    assert!(
+        biggest <= 8 * MIB as usize,
+        "http response exceeded memory limit: {biggest} bytes"
+    );
 }

@@ -29,8 +29,10 @@ $base = $env:COLIBRI_INSTALL_BASE
 if (-not $base) { $base = "https://github.com/jalatodeguerra/Colibri/releases" }
 if (-not $Dir) { $Dir = Join-Path $HOME ".colibri\bin" }
 
-# Windows PowerShell 5.1 may not speak TLS 1.2 by default.
-try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+# Windows PowerShell 5.1 may not speak TLS 1.2 by default; enforce TLS 1.2.
+if ($PSVersionTable.PSVersion.Major -lt 6) {
+  try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+}
 
 $arch = $env:PROCESSOR_ARCHITEW6432
 if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
@@ -48,7 +50,17 @@ function Fetch($from, $to) {
   if ($from -match '^file://') {
     Copy-Item -LiteralPath ([Uri]$from).LocalPath -Destination $to
   } else {
-    Invoke-WebRequest -UseBasicParsing -Uri $from -OutFile $to
+    $maxAttempts = 3
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+      try {
+        Invoke-WebRequest -UseBasicParsing -Uri $from -OutFile $to
+        return
+      } catch {
+        Remove-Item -Force -ErrorAction SilentlyContinue $to
+        if ($attempt -eq $maxAttempts) { throw }
+        Start-Sleep -Seconds $attempt
+      }
+    }
   }
 }
 
@@ -83,13 +95,34 @@ try {
 
   New-Item -ItemType Directory -Force -Path $Dir | Out-Null
   $dest = Join-Path $Dir "colibri.exe"
-  # A running colibri.exe cannot be overwritten but can be renamed away.
-  if (Test-Path $dest) {
-    $old = Join-Path $Dir "colibri.exe.old"
-    Remove-Item -Force -ErrorAction SilentlyContinue $old
-    Move-Item -Force $dest $old
+  $staged = Join-Path $Dir "colibri.exe.new"
+  $old = Join-Path $Dir "colibri.exe.old"
+  Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+  try {
+    Copy-Item -LiteralPath $exe.FullName -Destination $staged -Force
+    # A running colibri.exe cannot be overwritten, so rename it away after staging succeeds.
+    if (Test-Path -LiteralPath $dest) {
+      Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+      Move-Item -LiteralPath $dest -Destination $old -Force
+    }
+    try {
+      Move-Item -LiteralPath $staged -Destination $dest -Force
+    } catch {
+      if ((Test-Path -LiteralPath $old) -and -not (Test-Path -LiteralPath $dest)) {
+        Move-Item -LiteralPath $old -Destination $dest -Force -ErrorAction SilentlyContinue
+      }
+      throw
+    }
+    if (Test-Path -LiteralPath $old) {
+      try {
+        Remove-Item -LiteralPath $old -Force
+      } catch [System.UnauthorizedAccessException], [System.IO.IOException] {
+        # Currently executing colibri.exe.old cannot be deleted while it is still running.
+      }
+    }
+  } finally {
+    Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
   }
-  Copy-Item -LiteralPath $exe.FullName -Destination $dest
   Write-Host ("Installed " + (& $dest --version) + " to $dest")
 } finally {
   Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp
@@ -102,12 +135,36 @@ if (-not $onPath) {
     Write-Host ""
     Write-Host "$full is not on your PATH. Add it in Settings > System > About > Advanced system settings > Environment Variables."
   } else {
-    # (The user Path is written back as plain text: a %VAR% entry in it is stored expanded.)
-    $user = [Environment]::GetEnvironmentVariable("Path", "User")
-    if (-not $user) { $user = "" }
-    $entries = $user -split ";" | Where-Object { $_ }
-    if (-not ($entries | Where-Object { $_.TrimEnd("\") -ieq $full })) {
-      [Environment]::SetEnvironmentVariable("Path", (($entries + $full) -join ";"), "User")
+    # Read unexpanded REG_EXPAND_SZ and write back as ExpandString so %VAR% entries are preserved.
+    $regKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+    if (-not $regKey) {
+      $regKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
+    }
+    $updated = $false
+    try {
+      $user = $regKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+      if (-not $user) { $user = "" }
+      $entries = @($user -split ";" | Where-Object { $_ })
+      if (-not ($entries | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd("\") -ieq $full })) {
+        $regKey.SetValue("Path", (($entries + $full) -join ";"), [Microsoft.Win32.RegistryValueKind]::ExpandString)
+        $updated = $true
+      }
+    } finally {
+      $regKey.Close()
+    }
+    if ($updated) {
+      try {
+        if (-not ("Win32.NativeMethods" -as [type])) {
+          Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+public static extern IntPtr SendMessageTimeout(
+  IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam,
+  uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+'@
+        }
+        $result = [UIntPtr]::Zero
+        [void][Win32.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x1a, [UIntPtr]::Zero, "Environment", 2, 5000, [ref]$result)
+      } catch {}
     }
     $env:PATH = "$full;$env:PATH"
     Write-Host ""

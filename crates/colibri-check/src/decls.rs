@@ -88,6 +88,9 @@ impl<'a> Checker<'a> {
                             StructKind::Class if host => TypeDefKind::HostClass,
                             StructKind::Class => TypeDefKind::Class { fields },
                         };
+                        self.types[id.0 as usize].shared_host = host
+                            && s.kind == StructKind::Class
+                            && crate::host::is_shared_host(item);
                         self.note_repr_attrs(id, item, s.kind == StructKind::Class);
                         self.declare_deprecation(DeprKey::Type(id), &s.name.name, &item.attrs);
                     }
@@ -311,6 +314,7 @@ impl<'a> Checker<'a> {
             // What a named host module declares is that module's own.
             module: self.declaring_host_module(),
             open: false,
+            shared_host: false,
             kind: TypeDefKind::Struct { fields: Vec::new() },
         });
         self.type_extra.push(TypeExtra {
@@ -630,6 +634,9 @@ impl<'a> Checker<'a> {
             field_public.push(f.public || host);
         }
         self.check_field_keys(&fields);
+        if !self.has_cast_field && fields.iter().any(|f| f.name == "cast") {
+            self.has_cast_field = true;
+        }
         self.types[id.0 as usize].kind = if is_class {
             TypeDefKind::Class { fields }
         } else {
@@ -968,54 +975,113 @@ impl<'a> Checker<'a> {
         if !matches!(def.kind, TypeDefKind::Struct { .. }) {
             return;
         }
-        let mut seen = Vec::new();
-        let contains = def
-            .fields()
-            .iter()
-            .any(|f| self.contains_by_value(&f.ty, id, 0, &mut seen));
-        if contains {
-            let (name, span) = (def.name.clone(), def.span);
-            self.report(
-                Diagnostic::error(format!("the struct `{name}` contains itself"), span).with_hint(
-                    "a struct is stored by value, so it would have infinite size; enums may be recursive",
-                ),
-            );
+        let mut seen = std::collections::HashSet::new();
+        let mut active = Vec::new();
+        let mut outcome = SizeCheck::Ok;
+        for f in def.fields() {
+            match self.contains_by_value(&f.ty, id, &mut active, &mut seen) {
+                SizeCheck::Ok => {}
+                SizeCheck::Cycle => {
+                    outcome = SizeCheck::Cycle;
+                    break;
+                }
+                SizeCheck::BudgetExceeded => {
+                    outcome = SizeCheck::BudgetExceeded;
+                }
+            }
+        }
+        let (name, span) = (def.name.clone(), def.span);
+        match outcome {
+            SizeCheck::Ok => {}
+            SizeCheck::Cycle => {
+                self.report(
+                    Diagnostic::error(format!("the struct `{name}` contains itself"), span)
+                        .with_hint(
+                            "a struct is stored by value, so it would have infinite size; enums may be recursive",
+                        ),
+                );
+            }
+            SizeCheck::BudgetExceeded => {
+                self.report(
+                    Diagnostic::error(
+                        format!("the struct `{name}` expands too deeply to check for cycles"),
+                        span,
+                    )
+                    .with_hint("simplify the nested generic struct or tuple types in its fields"),
+                );
+            }
         }
     }
 
     /// Whether a value of `ty` holds a struct of `target` inside itself, by value: directly, in
     /// a tuple, or in the fields of a struct. A generic struct is looked at with its arguments
     /// filled in (`Wrap[Bad]` has the field `x: Bad`), so `struct Bad { w: Wrap[Bad] }` counts.
-    fn contains_by_value(&self, ty: &Ty, target: TypeId, depth: usize, seen: &mut Vec<Ty>) -> bool {
+    fn contains_by_value(
+        &self,
+        ty: &Ty,
+        target: TypeId,
+        active: &mut Vec<TypeId>,
+        seen: &mut std::collections::HashSet<Ty>,
+    ) -> SizeCheck {
         // Instantiating a generic struct can keep producing new types (`P[T]` holding `Q[P[T]]`
-        // holding `P[Q[P[T]]]` ...); no sensible declaration nests this deep. This counts how
-        // deep the walk is, not how many types it has seen: a struct with many fields is wide,
-        // not deep.
-        const DEPTH: usize = 32;
+        // holding `P[Q[P[T]]]` ...); cap how many times the same generic struct may repeat with
+        // distinct arguments along one active path, above the parser's nesting limit, and also cap
+        // total visited instantiations and type size to prevent exponential tuple-doubling blowups.
+        const POLY_DEPTH: usize = 128;
+        const MAX_TYPE_SIZE: usize = 256;
+        const MAX_TYPES_VISITED: usize = 1024;
         match ty {
-            Ty::Tuple(items) => items
-                .iter()
-                .any(|t| self.contains_by_value(t, target, depth, seen)),
-            Ty::Adt(id, _) if *id == target => true,
+            Ty::Tuple(items) => {
+                if type_size(ty, MAX_TYPE_SIZE) > MAX_TYPE_SIZE {
+                    return SizeCheck::BudgetExceeded;
+                }
+                let mut res = SizeCheck::Ok;
+                for t in items {
+                    match self.contains_by_value(t, target, active, seen) {
+                        SizeCheck::Ok => {}
+                        SizeCheck::Cycle => return SizeCheck::Cycle,
+                        SizeCheck::BudgetExceeded => res = SizeCheck::BudgetExceeded,
+                    }
+                }
+                res
+            }
+            Ty::Adt(id, _) if *id == target => SizeCheck::Cycle,
             // A class is held by reference, so it never makes a struct infinite.
-            Ty::Adt(id, _) if self.types[id.0 as usize].is_class() => false,
+            Ty::Adt(id, _) if self.types[id.0 as usize].is_class() => SizeCheck::Ok,
             Ty::Adt(id, args) => {
                 // The same instantiation twice is either a cycle that does not pass through
                 // `target` or work already done.
-                if seen.contains(ty) || depth >= DEPTH {
-                    return false;
+                if seen.contains(ty) {
+                    return SizeCheck::Ok;
                 }
-                seen.push(ty.clone());
+                if seen.len() >= MAX_TYPES_VISITED || type_size(ty, MAX_TYPE_SIZE) > MAX_TYPE_SIZE {
+                    return SizeCheck::BudgetExceeded;
+                }
+                if active.iter().filter(|&&i| i == *id).count() >= POLY_DEPTH {
+                    return SizeCheck::Cycle;
+                }
+                seen.insert(ty.clone());
+                active.push(*id);
                 let def = &self.types[id.0 as usize];
                 let map = Self::param_map_of(def, args);
                 // Kept in `seen` afterwards: a type that was looked at and did not lead to
                 // `target` will not do so the second time either, and looking again would
                 // make a wide generic declaration cost exponentially.
-                def.fields()
-                    .iter()
-                    .any(|f| self.contains_by_value(&f.ty.subst(&map), target, depth + 1, seen))
+                let mut res = SizeCheck::Ok;
+                for f in def.fields() {
+                    match self.contains_by_value(&f.ty.subst(&map), target, active, seen) {
+                        SizeCheck::Ok => {}
+                        SizeCheck::Cycle => {
+                            res = SizeCheck::Cycle;
+                            break;
+                        }
+                        SizeCheck::BudgetExceeded => res = SizeCheck::BudgetExceeded,
+                    }
+                }
+                active.pop();
+                res
             }
-            _ => false,
+            _ => SizeCheck::Ok,
         }
     }
 
@@ -1114,6 +1180,9 @@ impl<'a> Checker<'a> {
                 );
             }
             None => {
+                if !self.fns[id.0 as usize].generics.is_empty() {
+                    self.generic_method_names.insert(name.name.clone());
+                }
                 self.methods.insert((owner, name.name.clone()), id);
             }
         }
@@ -1141,5 +1210,73 @@ impl<'a> Checker<'a> {
     pub(crate) fn did_you_mean(name: &str, candidates: &[String]) -> Option<String> {
         suggest::closest(name, candidates.iter().map(String::as_str))
             .map(|s| format!("did you mean `{s}`?"))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SizeCheck {
+    Ok,
+    Cycle,
+    BudgetExceeded,
+}
+
+fn type_size(ty: &Ty, limit: usize) -> usize {
+    let mut n = 1;
+    let add = |t: &Ty, n: &mut usize| {
+        if *n <= limit {
+            *n += type_size(t, limit - *n + 1);
+        }
+    };
+    match ty {
+        Ty::Tuple(ts) | Ty::Adt(_, ts) | Ty::Dyn(_, ts) => ts.iter().for_each(|t| add(t, &mut n)),
+        Ty::List(t) | Ty::Set(t) | Ty::Option(t) | Ty::Ptr(t) | Ty::Range(t) => add(t, &mut n),
+        Ty::Map(a, b) => {
+            add(a, &mut n);
+            add(b, &mut n);
+        }
+        Ty::Fn(ps, r) => {
+            ps.iter().for_each(|t| add(t, &mut n));
+            add(r, &mut n);
+        }
+        _ => {}
+    }
+    n
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use colibri_syntax::{FileId, Severity, parse_file};
+
+    #[test]
+    fn tuple_doubling_generic_struct_chain_finishes_fast_without_oom() {
+        let mut src = String::from("struct S0[T] { a: T }\n");
+        for k in 1..=30 {
+            let prev = k - 1;
+            src.push_str(&format!("struct S{k}[T] {{ a: S{prev}[(T, T)] }}\n"));
+        }
+        src.push_str("fn main() {}\n");
+
+        let (ast, parse_diags) = parse_file(FileId(0), &src);
+        assert!(parse_diags.is_empty(), "{parse_diags:?}");
+
+        let start = Instant::now();
+        let checked = crate::check(&ast);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "check took {:?}",
+            start.elapsed()
+        );
+        let errors: Vec<_> = checked
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| d.message.as_str())
+            .collect();
+        assert!(
+            errors.iter().any(|m| m.contains("expands too deeply")),
+            "{errors:?}"
+        );
     }
 }

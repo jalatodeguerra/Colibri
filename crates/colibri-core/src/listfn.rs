@@ -257,6 +257,7 @@ pub trait ListFnOps: Engine {
                             .iter()
                             .map(|v| match v {
                                 Value::Str(s) => s.len(),
+                                Value::Char(c) => c.len_utf8(),
                                 _ => 8,
                             })
                             .sum::<usize>()
@@ -272,6 +273,7 @@ pub trait ListFnOps: Engine {
                         .iter()
                         .map(|v| match v {
                             Value::Str(s) => s.len(),
+                            Value::Char(c) => c.len_utf8(),
                             _ => 8,
                         })
                         .sum::<usize>()
@@ -286,6 +288,7 @@ pub trait ListFnOps: Engine {
                         .iter()
                         .map(|v| match v {
                             Value::Str(s) => s.len(),
+                            Value::Char(c) => c.len_utf8(),
                             _ => 8,
                         })
                         .sum::<usize>()
@@ -297,6 +300,7 @@ pub trait ListFnOps: Engine {
                         }
                         match v {
                             Value::Str(s) => out.push_str(s),
+                            Value::Char(c) => out.push(*c),
                             Value::Int(n) => crate::show::push_int(&mut out, *n),
                             other => out.push_str(&crate::show::show(types, other)),
                         }

@@ -174,7 +174,7 @@ module.exports = grammar({
     field_declaration: ($) =>
       seq(
         optional($.visibility_modifier),
-        field('name', $.identifier),
+        field('name', $._field_ident),
         ':',
         field('type', $._type),
         optional(seq('=', field('default', $._expression))),
@@ -200,7 +200,7 @@ module.exports = grammar({
     variant_payload: ($) =>
       seq('(', commaSep(choice($.variant_field, $._type)), ')'),
 
-    variant_field: ($) => seq(field('name', $.identifier), ':', field('type', $._type)),
+    variant_field: ($) => seq(field('name', $._field_ident), ':', field('type', $._type)),
 
     interface_definition: ($) =>
       seq(
@@ -249,7 +249,10 @@ module.exports = grammar({
     import_list: ($) => seq('{', repeat(choice($.import_name, $._sep, ',')), '}'),
 
     import_name: ($) =>
-      seq(field('name', $.identifier), optional(seq('as', field('alias', $.identifier)))),
+      seq(
+        field('name', choice($.identifier, $.self)),
+        optional(seq('as', field('alias', $.identifier))),
+      ),
 
     extern_block: ($) =>
       seq('extern', field('abi', $.string_literal), field('body', $.declaration_list)),
@@ -430,11 +433,14 @@ module.exports = grammar({
         seq(
           field('path', choice($.identifier, $.pattern_path)),
           '(',
-          commaSep($._pattern),
+          commaSep(choice($.variant_field_pattern, $.rest_pattern, $._pattern)),
           ')',
         ),
         field('path', $.pattern_path),
       ),
+
+    variant_field_pattern: ($) =>
+      seq(field('name', $._field_ident), ':', field('pattern', $._pattern)),
 
     struct_pattern: ($) =>
       seq(
@@ -445,7 +451,7 @@ module.exports = grammar({
       ),
 
     field_pattern: ($) =>
-      seq(field('name', $.identifier), optional(seq(':', field('pattern', $._pattern)))),
+      seq(field('name', $._field_ident), optional(seq(':', field('pattern', $._pattern)))),
 
     rest_pattern: (_) => '..',
 
@@ -580,9 +586,18 @@ module.exports = grammar({
             field('handler', $._or_jump),
             seq(
               '|',
-              field('binding', $.identifier),
-              '|',
-              field('handler', choice($.block, $._or_jump)),
+              field('binding', choice($.identifier, $.wildcard_pattern)),
+              choice(
+                seq(
+                  '|',
+                  choice(
+                    field('handler', $.block),
+                    field('handler', $._or_jump),
+                    seq('=>', field('handler', $._expression)),
+                  ),
+                ),
+                seq('|=', '>', field('handler', $._expression)),
+              ),
             ),
           ),
         ),
@@ -619,7 +634,7 @@ module.exports = grammar({
 
     argument: ($) =>
       choice(
-        seq(field('name', $.identifier), ':', field('value', $._expression)),
+        seq(field('name', $._field_ident), ':', field('value', $._expression)),
         field('value', $._expression),
       ),
 
@@ -664,7 +679,7 @@ module.exports = grammar({
       ),
 
     field_initializer: ($) =>
-      seq(field('name', $.identifier), optional(seq(':', field('value', $._expression)))),
+      seq(field('name', $._field_ident), optional(seq(':', field('value', $._expression)))),
 
     base_initializer: ($) => seq('..', $._expression),
 
@@ -785,6 +800,9 @@ module.exports = grammar({
         optional(seq(':', alias(token.immediate(/[^}\n]+/), $.format_spec))),
         '}',
       ),
+
+    _field_ident: ($) =>
+      choice($.identifier, alias(choice('ok', 'err', 'some', 'none'), $.identifier)),
 
     identifier: (_) => /[\p{L}_][\p{L}\p{N}_]*/,
   },

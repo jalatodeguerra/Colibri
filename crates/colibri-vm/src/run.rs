@@ -345,7 +345,10 @@ impl Machine {
         // is not folded.
         macro_rules! fold_step {
             () => {{
-                if let Op::Step { n } = chunk.ops()[pc].get() {
+                // SAFETY: `pc` is at most `real` (after fallthrough or a verified jump) and the
+                // code ends in `PAD` traps, so `pc < chunk.code.len()`.
+                #[allow(unsafe_code)]
+                if let Op::Step { n } = unsafe { chunk.fetch(pc) } {
                     pc += 1;
                     charge!(n);
                 }
@@ -990,13 +993,82 @@ impl Machine {
                     sync!();
                     tri!(self.op_place(fiber, &chunk, base, pc, op));
                 }
-                Op::ListGetAt { .. } | Op::ListSetAt { .. } => {
+                Op::ListGetAt { d, l, i } => {
+                    if let (Value::List(list), Value::Int(idx)) = (
+                        &fiber.regs[base + usize::from(l)],
+                        &fiber.regs[base + usize::from(i)],
+                    ) && let Ok(idx) = usize::try_from(*idx)
+                        && let Some(v) = list.at(idx)
+                    {
+                        Self::put_reg(fiber, base + usize::from(d), v);
+                    } else {
+                        sync!();
+                        tri!(self.op_elem(fiber, &chunk, base, pc, op));
+                    }
+                }
+                Op::ListSetAt { l, i, v } => {
+                    let value =
+                        std::mem::replace(&mut fiber.regs[base + usize::from(v)], Value::Unit);
+                    if let (Value::List(list), Value::Int(idx)) = (
+                        &fiber.regs[base + usize::from(l)],
+                        &fiber.regs[base + usize::from(i)],
+                    ) {
+                        match list.assign(*idx, value) {
+                            Ok(old) => {
+                                if is_scalar_value(&old) {
+                                    std::mem::forget(old);
+                                } else {
+                                    sync!();
+                                    self.release(old);
+                                }
+                                continue;
+                            }
+                            Err((_, unplaced)) => {
+                                fiber.regs[base + usize::from(v)] = unplaced;
+                            }
+                        }
+                    } else {
+                        fiber.regs[base + usize::from(v)] = value;
+                    }
                     sync!();
                     tri!(self.op_elem(fiber, &chunk, base, pc, op));
                 }
-                Op::MapGetAt { .. } | Op::MapSetAt { .. } => {
-                    sync!();
-                    tri!(self.op_map_at(fiber, &chunk, base, pc, op));
+                Op::MapGetAt { d, m, k } => {
+                    if let Value::Map(map) = &fiber.regs[base + usize::from(m)]
+                        && let Some(Some(v)) = map.get_plain(&fiber.regs[base + usize::from(k)])
+                    {
+                        Self::put_reg(fiber, base + usize::from(d), v);
+                    } else {
+                        sync!();
+                        tri!(self.op_elem(fiber, &chunk, base, pc, op));
+                    }
+                }
+                Op::MapSetAt { m, k, v } => {
+                    let value =
+                        std::mem::replace(&mut fiber.regs[base + usize::from(v)], Value::Unit);
+                    let done = match &fiber.regs[base + usize::from(m)] {
+                        Value::Map(map) => {
+                            map.insert_plain(&fiber.regs[base + usize::from(k)], value)
+                        }
+                        _ => Err(value),
+                    };
+                    match done {
+                        Ok(old) => {
+                            if let Some(old) = old {
+                                if is_scalar_value(&old) {
+                                    std::mem::forget(old);
+                                } else {
+                                    sync!();
+                                    self.release(old);
+                                }
+                            }
+                        }
+                        Err(value) => {
+                            fiber.regs[base + usize::from(v)] = value;
+                            sync!();
+                            tri!(self.op_elem(fiber, &chunk, base, pc, op));
+                        }
+                    }
                 }
                 Op::Unhold => {
                     let held = fiber.holds.pop();
@@ -1133,10 +1205,10 @@ impl Machine {
                 Op::Unpack { d, s, i } => {
                     let i = usize::from(i);
                     let part = match rd!(s) {
-                        Value::Enum(e) => e.payload.get(i).cloned(),
+                        Value::Enum(e) => e.payload.get(i).map(Value::dup),
                         Value::SomeObj(o) if i == 0 => Some(Value::Obj(Rc::clone(o))),
-                        Value::Tuple(items) => items.get(i).cloned(),
-                        Value::Struct(st) => st.fields.get(i).cloned(),
+                        Value::Tuple(items) => items.get(i).map(Value::dup),
+                        Value::Struct(st) => st.fields.get(i).map(Value::dup),
                         Value::Obj(o) => o.field(i),
                         _ => None,
                     };
@@ -1149,10 +1221,10 @@ impl Machine {
                 Op::UnpackMove { l, s, i } => {
                     let i = usize::from(i);
                     let part = match rd!(s) {
-                        Value::Enum(e) => e.payload.get(i).cloned(),
+                        Value::Enum(e) => e.payload.get(i).map(Value::dup),
                         Value::SomeObj(o) if i == 0 => Some(Value::Obj(Rc::clone(o))),
-                        Value::Tuple(items) => items.get(i).cloned(),
-                        Value::Struct(st) => st.fields.get(i).cloned(),
+                        Value::Tuple(items) => items.get(i).map(Value::dup),
+                        Value::Struct(st) => st.fields.get(i).map(Value::dup),
                         Value::Obj(o) => o.field(i),
                         _ => None,
                     };
@@ -2020,5 +2092,158 @@ impl Machine {
             }
             _ => Err(self.internal(fiber, span, "an intrinsic the compiler does not emit")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Options, run_source_with};
+
+    #[test]
+    fn list_set_at_fast_and_slow_paths_preserve_hooks_guards_and_errors() {
+        let ok_src = "class Res {
+    id: int
+}
+impl Drop for Res {
+    fn drop(self) {
+        print(\"drop {self.id}\")
+    }
+}
+fn main() {
+    let mut xs = [1, 2, 3]
+    xs[1] = 20
+    print(\"{xs[0]} {xs[1]} {xs[2]}\")
+
+    let mut ss = [\"a\", \"b\"]
+    ss[0] = \"z\"
+    print(\"{ss[0]} {ss[1]}\")
+
+    let mut rs = [Res { id: 1 }, Res { id: 2 }]
+    rs[0] = Res { id: 3 }
+    print(\"replaced\")
+}
+";
+        let out = run_source_with(ok_src, &Options::default());
+        assert_eq!(out.panic, None);
+        assert_eq!(
+            out.stdout,
+            "1 20 3\nz b\ndrop 1\nreplaced\ndrop 3\ndrop 2\n"
+        );
+
+        // Hook panic when replacing a class element surfaces at the statement end with exact line.
+        let hook_panic_src = "class Bomb {
+    id: int
+}
+impl Drop for Bomb {
+    fn drop(self) {
+        if self.id == 1 { panic(\"boom\") }
+    }
+}
+fn main() {
+    let mut bs = [Bomb { id: 1 }, Bomb { id: 2 }]
+    bs[0] = Bomb { id: 3 }
+    print(\"after\")
+}
+";
+        let o = run_source_with(hook_panic_src, &Options::default());
+        assert_eq!(o.panic.as_deref(), Some("boom"));
+        assert_eq!(o.stdout, "");
+        assert_eq!(o.trace, vec![("Bomb.drop".to_string(), 6)]);
+
+        // Out-of-bounds and guard violation fall back cleanly to op_elem.
+        let oob = run_source_with(
+            "fn main() {\n    let mut xs = [1, 2]\n    xs[5] = 9\n}\n",
+            &Options::default(),
+        );
+        assert!(oob.panic.as_deref().unwrap_or("").contains("out of bounds"));
+        assert_eq!(oob.trace[0], ("main".to_string(), 3));
+
+        let neg = run_source_with(
+            "fn main() {\n    let mut xs = [1, 2]\n    xs[-1] = 9\n}\n",
+            &Options::default(),
+        );
+        assert!(neg.panic.as_deref().unwrap_or("").contains("out of bounds"));
+        assert_eq!(neg.trace[0], ("main".to_string(), 3));
+
+        let guarded = run_source_with(
+            "fn main() {\n    let mut xs = [1, 2]\n    for _ in xs {\n        xs[0] = 9\n    }\n}\n",
+            &Options::default(),
+        );
+        assert!(
+            guarded
+                .panic
+                .as_deref()
+                .unwrap_or("")
+                .contains("modified during iteration")
+        );
+        assert_eq!(guarded.trace[0], ("main".to_string(), 4));
+    }
+
+    #[test]
+    fn map_set_at_fast_and_slow_paths_preserve_hooks_guards_and_non_plain_keys() {
+        let ok_src = "class Res {
+    id: int
+}
+impl Drop for Res {
+    fn drop(self) {
+        print(\"drop {self.id}\")
+    }
+}
+fn main() {
+    let mut mi = {1: 10, 2: 20}
+    mi[2] = 200
+    mi[3] = 300
+    print(\"{mi[1]} {mi[2]} {mi[3]}\")
+
+    let mut ms = {\"a\": \"x\"}
+    ms[\"a\"] = \"y\"
+    ms[\"b\"] = \"z\"
+    print(\"{ms[\"a\"]} {ms[\"b\"]}\")
+
+    let mut mr = {\"k\": Res { id: 1 }}
+    mr[\"k\"] = Res { id: 2 }
+    print(\"after\")
+
+    let mut mt: Map[(int, int), int] = {(1, 2): 7}
+    mt[(1, 2)] = 8
+    mt[(3, 4)] = 9
+    print(\"{mt[(1, 2)]} {mt[(3, 4)]}\")
+}
+";
+        let out = run_source_with(ok_src, &Options::default());
+        assert_eq!(out.panic, None);
+        assert_eq!(out.stdout, "10 200 300\ny z\ndrop 1\nafter\n8 9\ndrop 2\n");
+
+        let hook_panic_src = "class Bomb {
+    id: int
+}
+impl Drop for Bomb {
+    fn drop(self) {
+        if self.id == 1 { panic(\"map_boom\") }
+    }
+}
+fn main() {
+    let mut bm = {\"k\": Bomb { id: 1 }}
+    bm[\"k\"] = Bomb { id: 2 }
+    print(\"after\")
+}
+";
+        let o = run_source_with(hook_panic_src, &Options::default());
+        assert_eq!(o.panic.as_deref(), Some("map_boom"));
+        assert_eq!(o.stdout, "");
+        assert_eq!(o.trace, vec![("Bomb.drop".to_string(), 6)]);
+
+        let guarded = run_source_with(
+            "fn main() {\n    let mut m = {\"a\": 1}\n    for _ in m {\n        m[\"a\"] = 2\n    }\n}\n",
+            &Options::default(),
+        );
+        assert!(
+            guarded
+                .panic
+                .as_deref()
+                .unwrap_or("")
+                .contains("modified during iteration")
+        );
+        assert_eq!(guarded.trace[0], ("main".to_string(), 4));
     }
 }

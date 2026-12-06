@@ -25,7 +25,8 @@
           "colibri"
         ],
         "extensions": [
-          ".colibri"
+          ".colibri",
+          ".cbi"
         ],
         "configuration": "./language-configuration.json"
       }

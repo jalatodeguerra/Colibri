@@ -1,4 +1,4 @@
-//! `toml`: TOML text to an untyped `json.Value` or to a typed struct.
+//! `toml`: TOML text to an untyped `json.Value` or a typed struct, and `toml.encode` back.
 //!
 //! - `toml.parse(text) -> Result[json.Value]`: the document as a tree of `json.Value` (the
 //!   class of the `json` module, which `toml` declares it uses, so importing `toml` brings
@@ -10,7 +10,6 @@
 //!   field names, `@rename`, `@skip`, defaults, `Option`, enums (a variant with data is a table
 //!   with one key) and `json.Value` fields work the same, and a date or time reads into a
 //!   `str`. A key that is not a field of the struct is ignored.
-//!
 //! - `toml.encode(value) -> Result[str]` and `toml.pretty(value)`: a struct, a `Map[str, V]` or a
 //!   `json.Value` table as a TOML document. The value is first written the way `json.encode`
 //!   writes it (the same `@rename`, `@skip`, `@skip_none`, enums and `json.Value`), then the
@@ -168,7 +167,9 @@ fn write(
     } else {
         toml::to_string(&table)
     };
-    text.map_err(|e| Kind::Unsupported.error(format!("toml: {e}")))
+    let text = text.map_err(|e| Kind::Unsupported.error(format!("toml: {e}")))?;
+    cx.reserve_memory(text.len());
+    Ok(text)
 }
 
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
@@ -176,7 +177,12 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     let mut m = vm.std_module("toml");
     // `parse` returns the `json.Value` of the json module: one tree type for every format.
     m.uses("std.json")?;
-    plain(m.register_fn_named("parse", ["text"], |text: String| read(&text)))?;
+    plain(
+        m.register_fn_named("parse", ["text"], |cx: &mut Ctx, text: String| {
+            cx.reserve_memory(text.len().saturating_mul(4));
+            read(&text)
+        }),
+    )?;
     // fn encode[T](value: T) -> Result[str]
     plain(m.register_fn_named(
         "encode",
@@ -189,6 +195,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         |cx: &mut Ctx, value: colibri_runtime::Value| write(cx, &value, true),
     ))?;
     m.register_fn_named("decode", ["text"], |cx: &mut Ctx, text: String| {
+        cx.reserve_memory(text.len().saturating_mul(4));
         let tree = read(&text)?;
         decode_tree(cx, &tree).map_err(|(unsupported, m)| {
             let m = m
@@ -203,4 +210,97 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     })?
     .typed()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn encode_map(entries: &[(String, Jv)]) -> Result<String, colibri_runtime::TypedError> {
+        let table = to_table(entries, &mut Vec::new()).map_err(|m| Kind::Unsupported.error(m))?;
+        toml::to_string(&table).map_err(|e| Kind::Unsupported.error(format!("toml: {e}")))
+    }
+
+    #[test]
+    fn round_trips_complex_documents() {
+        let sample = r#"
+title = "Colibri"
+count = 42
+ratio = 1.5
+whole_float = 1.0
+enabled = true
+tags = ["a", "b\nc", ""]
+empty = []
+mixed = [1, { k = "v" }]
+nested = [[{ a = 1 }]]
+
+[empty_table]
+
+["quoted.key"]
+"with space" = "ok"
+
+[server]
+host = "127.0.0.1"
+port = 8080
+
+[server.tls]
+required = false
+
+[[items]]
+name = "first"
+
+[items.meta]
+weight = 10
+
+[[items]]
+name = "second"
+
+[items.meta]
+weight = 20
+"#;
+        let parsed = read(sample).unwrap();
+        let Jv::Map(entries) = &parsed else {
+            panic!("expected map");
+        };
+        let encoded = encode_map(entries).unwrap();
+        let reparsed = read(&encoded).unwrap();
+        assert_eq!(parsed, reparsed, "encoded:\n{encoded}");
+    }
+
+    #[test]
+    fn omits_null_table_entries_and_rejects_null_in_list_and_big_ints() {
+        let with_null = vec![("a".into(), Jv::Null), ("b".into(), Jv::Int(1))];
+        let text = encode_map(&with_null).unwrap();
+        assert_eq!(text, "b = 1\n");
+
+        let nested_null = vec![("arr".into(), Jv::List(Arc::new(vec![Jv::Int(1), Jv::Null])))];
+        assert!(encode_map(&nested_null).is_err());
+
+        let big_int = vec![("n".into(), Jv::Big("18446744073709551615".into()))];
+        assert!(encode_map(&big_int).is_err());
+    }
+
+    #[test]
+    fn encodes_empty_map_and_subtable_before_scalar_keys() {
+        let empty = Jv::Map(Arc::new(vec![]));
+        let text = encode_map(&[]).unwrap();
+        assert_eq!(text, "");
+        assert_eq!(read(&text).unwrap(), empty);
+
+        // Subtable appears before scalar in insertion order; encoding must still stay valid TOML.
+        let ordered = Jv::Map(Arc::new(vec![
+            (
+                "sub".into(),
+                Jv::Map(Arc::new(vec![("x".into(), Jv::Int(1))])),
+            ),
+            ("top".into(), Jv::Int(2)),
+        ]));
+        let Jv::Map(entries) = &ordered else {
+            panic!("expected map");
+        };
+        let encoded = encode_map(entries).unwrap();
+        assert_eq!(read(&encoded).unwrap(), ordered);
+    }
 }

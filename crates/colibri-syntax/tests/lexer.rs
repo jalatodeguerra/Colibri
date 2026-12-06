@@ -853,3 +853,61 @@ fn a_failed_hole_with_a_nested_string_is_still_one_error() {
         "{tokens:?}"
     );
 }
+
+#[test]
+fn interpolation_holes_with_raw_strings_multiline_and_comments() {
+    assert_eq!(parts(r#""{r"\"}""#), [r#"I(r"\")"#]);
+    assert_eq!(parts(r##""{r#"a}b"#}""##), [r##"I(r#"a}b"#)"##]);
+    assert_eq!(parts(r#""{r"""a}b"""}""#), [r#"I(r"""a}b""")"#]);
+    assert_eq!(parts(r#""{"""a}b"""}""#), [r#"I("""a}b""")"#]);
+    assert_eq!(parts(r#""{"""a{x}b"""}""#), [r#"I("""a{x}b""")"#]);
+    assert_eq!(parts("\"\"\"\n  {x // }\n  }\n\"\"\""), ["I(x // }\n  )"]);
+    assert_eq!(parts("\"{x /* } /* } */ */}\""), ["I(x /* } /* } */ */)"]);
+    assert_eq!(parts("\"{ {1) }}\""), ["I( {1) })"]);
+    assert_eq!(parts("\"{f(1])}\""), ["I(f(1]))"]);
+    assert_eq!(errors("\"{x // }\""), ["unterminated interpolation"]);
+    assert_eq!(errors("\"{x /* }\""), ["unterminated interpolation"]);
+}
+
+#[test]
+fn open_range_and_never_type_terminate_at_newline() {
+    assert_eq!(
+        toks("let r = 0..\nprint(r)"),
+        "let Ident(r) = Int(0) .. Semi Ident(print) ( Ident(r) ) Semi"
+    );
+    assert_eq!(
+        toks("fn abort() -> !\nfn next()"),
+        "fn Ident(abort) ( ) -> ! Semi fn Ident(next) ( ) Semi"
+    );
+    assert_eq!(
+        toks("type Bottom = !\nfn main()"),
+        "type Ident(Bottom) = ! Semi fn Ident(main) ( ) Semi"
+    );
+    assert_eq!(toks("if !\ncond {}"), "if ! Ident(cond) { } Semi");
+    assert_eq!(
+        toks("Point { x: 1, ..\n base }"),
+        "Ident(Point) { Ident(x) : Int(1) , .. Ident(base) } Semi"
+    );
+    assert_eq!(
+        toks("let x = !\n cond"),
+        "let Ident(x) = ! Ident(cond) Semi"
+    );
+    assert_eq!(
+        toks("foo()!\n bar()"),
+        "Ident(foo) ( ) ! Semi Ident(bar) ( ) Semi"
+    );
+}
+
+#[test]
+fn operators_followed_by_multibyte_utf8_do_not_panic_or_mislex() {
+    assert_eq!(
+        raw("x.é +é =é <<é ..é"),
+        "Ident(x) . Ident(é) + Ident(é) = Ident(é) << Ident(é) .. Ident(é)"
+    );
+    assert_eq!(
+        raw(
+            "<<= >>= ..= .. -> => == != <= >= << >> += -= *= /= %= &= |= ^= && || ( ) [ ] { } , . : ; = < > + - * / % ! ? @ | & ^ ~"
+        ),
+        "<<= >>= ..= .. -> => == != <= >= << >> += -= *= /= %= &= |= ^= && || ( ) [ ] { } , . : Semi = < > + - * / % ! ? @ | & ^ ~"
+    );
+}

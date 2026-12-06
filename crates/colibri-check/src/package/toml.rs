@@ -634,9 +634,11 @@ impl Parser<'_> {
                     Some('r') => out.push('\r'),
                     Some('"') => out.push('"'),
                     Some('\\') => out.push('\\'),
+                    Some('u') => out.push(self.unicode_escape(from, 4)?),
+                    Some('U') => out.push(self.unicode_escape(from, 8)?),
                     _ => {
                         return Err(self.fixed_at(
-                            "an unknown escape (use `\\n`, `\\t`, `\\r`, `\\\"` or `\\\\`)",
+                            "an unknown escape (use `\\n`, `\\t`, `\\r`, `\\\"`, `\\\\`, `\\uXXXX` or `\\UXXXXXXXX`)",
                             self.span(from, self.pos),
                         ));
                     }
@@ -644,6 +646,26 @@ impl Parser<'_> {
                 Some(c) => out.push(c),
             }
         }
+    }
+
+    fn unicode_escape(&mut self, from: usize, digits: usize) -> Result<char, PErr> {
+        let mut code: u32 = 0;
+        for _ in 0..digits {
+            let Some(c) = self.peek().filter(char::is_ascii_hexdigit) else {
+                return Err(self.fixed_at(
+                    "invalid unicode escape (expected hexadecimal digits)",
+                    self.span(from, self.pos),
+                ));
+            };
+            self.bump();
+            code = code * 16 + c.to_digit(16).expect("ascii hex digit");
+        }
+        char::from_u32(code).ok_or_else(|| {
+            self.fixed_at(
+                "invalid unicode scalar value in escape",
+                self.span(from, self.pos),
+            )
+        })
     }
 }
 
@@ -692,6 +714,14 @@ mod tests {
         let t = doc("[dependencies.\"my-dep\"]\npath = \"a\\\\b\\\"c\"\r\n");
         assert_eq!(t[1].path, ["dependencies", "my-dep"]);
         assert_eq!(t[1].entries[0].value.kind, ValueKind::Str("a\\b\"c".into()));
+        let u = doc("a = \"\\u0007\\u001b\\U0001f980\"\n");
+        assert_eq!(
+            u[0].entries[0].value.kind,
+            ValueKind::Str("\x07\x1b🦀".into())
+        );
+        assert!(err("a = \"\\u123\"\n").contains("unicode escape"));
+        assert!(err("a = \"\\uD800\"\n").contains("unicode scalar value"));
+        assert!(err("a = \"\\U00110000\"\n").contains("unicode scalar value"));
     }
 
     #[test]

@@ -54,6 +54,62 @@ A URL taken apart. Every part is as written, still percent-encoded; `decode` rea
 - `query`: The query without its `?`, or `none`.
 - `fragment`: The fragment without its `#`, or `none`.
 
+#### `Url.format`
+
+```text
+fn format(self) -> Result[str]
+```
+
+Writes this `Url` back as text. It does not encode: a part that would not read back is `Error.Syntax`, so `url.encode` the parts first.
+
+#### `Url.query_params`
+
+```text
+fn query_params(self) -> Result[List[(str, str)]]
+```
+
+Parses the query into decoded `(key, value)` pairs in order, or an empty list when there is no query.
+
+#### `Url.query_map`
+
+```text
+fn query_map(self) -> Result[Map[str, str]]
+```
+
+Parses the query into a `Map` (keeping the first value for repeated keys), or an empty `Map` when there is no query.
+
+#### `Url.query_param`
+
+```text
+fn query_param(self, name: str) -> Option[str]
+```
+
+The decoded value of the first query parameter named `name`, or `none` when absent.
+
+#### `Url.with_path`
+
+```text
+fn with_path(self, path: str) -> Url
+```
+
+A copy of this `Url` with `path` replaced.
+
+#### `Url.with_query`
+
+```text
+fn with_query(self, query: Option[str]) -> Url
+```
+
+A copy of this `Url` with `query` replaced (pass `none` to clear it).
+
+#### `Url.with_fragment`
+
+```text
+fn with_fragment(self, fragment: Option[str]) -> Url
+```
+
+A copy of this `Url` with `fragment` replaced (pass `none` to clear it).
+
 ## Functions
 
 ### `parse`

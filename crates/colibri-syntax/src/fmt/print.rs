@@ -315,6 +315,11 @@ fn open_end(e: &Expr) -> bool {
         ExprKind::Binary { rhs, .. } | ExprKind::Or { rhs, .. } => open_end(rhs),
         ExprKind::Unary { expr, .. } | ExprKind::Go(expr) => open_end(expr),
         ExprKind::Closure(c) => matches!(&*c.body, FnBody::Expr(b) if open_end(b)),
+        ExprKind::OrHandler { handler, .. } => match (handler.stmts.as_slice(), &handler.tail) {
+            ([only], None) if handler.span == only.span => stmt_open_end(only),
+            ([], Some(tail)) if handler.span == tail.span => open_end(tail),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -775,6 +780,24 @@ impl<'a> Fmt<'a> {
         self.list_parts(spec, close, open_comments, items).doc
     }
 
+    fn empty_parens(&mut self, close: u32) -> Doc {
+        let open_c = self.open_comments(close);
+        let dangling = alone_in_braces(self.dangling(close, None));
+        if is_nil(&open_c) && is_nil(&dangling) {
+            return text("()");
+        }
+        if is_nil(&dangling) {
+            return concat(vec![text("("), open_c, Doc::HardLine, text(")")]);
+        }
+        group(concat(vec![
+            text("("),
+            open_c,
+            indent(concat(vec![Doc::SoftLine, dangling])),
+            Doc::SoftLine,
+            text(")"),
+        ]))
+    }
+
     // ---- items ----
 
     fn item(&mut self, item: &Item) -> Doc {
@@ -803,7 +826,7 @@ impl<'a> Fmt<'a> {
     fn attr(&mut self, attr: &Attr) -> Doc {
         let mut parts = vec![text(format!("@{}", attr.name.name))];
         if !attr.args.is_empty() {
-            let close = attr.span.end - 1;
+            let close = attr.span.end.saturating_sub(1);
             let open_c = self.open_comments(close);
             let items = attr
                 .args
@@ -1199,10 +1222,10 @@ impl<'a> Fmt<'a> {
             }
             TypeKind::Weak(inner) => concat(vec![text("weak "), self.ty(inner)]),
             TypeKind::Tuple(items) => {
+                let close = t.span.end.saturating_sub(1);
                 if items.is_empty() {
-                    return text("()");
+                    return self.empty_parens(close);
                 }
-                let close = t.span.end - 1;
                 let open_c = self.open_comments(close);
                 let docs = items
                     .iter()
@@ -1398,15 +1421,38 @@ impl<'a> Fmt<'a> {
                 let hi = hi.as_ref().map_or("", |l| self.slice(l.span));
                 text(format!("{lo}{}{hi}", if *inclusive { "..=" } else { ".." }))
             }
-            PatKind::Variant { path, args } => {
+            PatKind::Variant { path, args, rest } => {
                 let mut parts = vec![Self::path(path)];
                 if let Some(args) = args {
-                    let close = p.span.end - 1;
+                    let close = p.span.end.saturating_sub(1);
                     let open_c = self.open_comments(close);
-                    let items = args
+                    let mut items: Vec<Doc> = args
                         .iter()
-                        .map(|a| self.element(a.span.start, a.span.end, |f| f.pat(a)))
+                        .map(|a| {
+                            self.element(a.span.start, a.span.end, |f| {
+                                let pat = f.pat(&a.pat);
+                                match &a.name {
+                                    Some(n) => concat(vec![text(format!("{}: ", n.name)), pat]),
+                                    None => pat,
+                                }
+                            })
+                        })
                         .collect();
+                    if *rest {
+                        let min_start = args
+                            .last()
+                            .map_or_else(|| self.find_open(close) + 1, |a| a.span.end);
+                        let dots = self.toks[self.tok_from(min_start)..]
+                            .iter()
+                            .take_while(|t| t.start < close)
+                            .find(|t| t.kind == TokenKind::DotDot)
+                            .map(|t| (t.start, t.end));
+                        let doc = match dots {
+                            Some((s, e)) => self.element(s, e, |_| text("..")),
+                            None => text(".."),
+                        };
+                        items.push(doc);
+                    }
                     parts.push(self.list(PAREN, close, items, open_c));
                 }
                 concat(parts)
@@ -1416,10 +1462,10 @@ impl<'a> Fmt<'a> {
             PatKind::Ok(inner) => concat(vec![text("ok("), self.pat(inner), text(")")]),
             PatKind::Err(inner) => concat(vec![text("err("), self.pat(inner), text(")")]),
             PatKind::Tuple(items) => {
+                let close = p.span.end.saturating_sub(1);
                 if items.is_empty() {
-                    return text("()");
+                    return self.empty_parens(close);
                 }
-                let close = p.span.end - 1;
                 let open_c = self.open_comments(close);
                 let docs = items
                     .iter()
@@ -1432,7 +1478,7 @@ impl<'a> Fmt<'a> {
                 self.list(spec, close, docs, open_c)
             }
             PatKind::Struct { path, fields, rest } => {
-                let close = p.span.end - 1;
+                let close = p.span.end.saturating_sub(1);
                 let open_c = self.open_comments(close);
                 let mut items: Vec<Doc> = fields
                     .iter()
@@ -1448,7 +1494,20 @@ impl<'a> Fmt<'a> {
                     })
                     .collect();
                 if *rest {
-                    items.push(text(".."));
+                    let min_start = fields.last().map_or_else(
+                        || self.find_open(close) + 1,
+                        |fp| fp.pat.span.end.max(fp.name.span.end),
+                    );
+                    let dots = self.toks[self.tok_from(min_start)..]
+                        .iter()
+                        .take_while(|t| t.start < close)
+                        .find(|t| t.kind == TokenKind::DotDot)
+                        .map(|t| (t.start, t.end));
+                    let doc = match dots {
+                        Some((s, e)) => self.element(s, e, |_| text("..")),
+                        None => text(".."),
+                    };
+                    items.push(doc);
                 }
                 let list = self.list(PADDED_BRACE, close, items, open_c);
                 concat(vec![Self::path(path), text(" "), list])
@@ -1552,7 +1611,7 @@ impl<'a> Fmt<'a> {
             matches!(&ops[i].kind, ExprKind::Field { name, .. } if !name.name.starts_with(char::is_uppercase))
                 && matches!(ops.get(i + 1).map(|o| &o.kind), Some(ExprKind::Call { .. }))
         };
-        let starts: Vec<usize> = (0..ops.len()).filter(|&i| breakable(i)).collect();
+        let mut starts: Vec<usize> = (0..ops.len()).filter(|&i| breakable(i)).collect();
         if starts.len() < 2 {
             let mut parts = vec![base];
             for op in &ops {
@@ -1560,13 +1619,25 @@ impl<'a> Fmt<'a> {
             }
             return concat(parts);
         }
+        // Keep `module.fn(...)` as the chain head in 2-call chains (`fs.write(...).expect(...)`),
+        // so chains break at `.expect(...)` instead of between `fs` and `.write`.
+        if starts.len() == 2 && starts[0] == 0 && matches!(cur.kind, ExprKind::Ident(_)) {
+            starts.remove(0);
+        }
         let mut head = vec![base];
         for op in &ops[..starts[0]] {
             head.push(self.postfix(op));
         }
+        let mut any_comment = false;
+        if starts[0] > 0 {
+            let head_end = ops[starts[0] - 1].span.end;
+            let before = self.next;
+            head.push(self.flush_inside(head_end));
+            head.push(self.take_trailing(head_end));
+            any_comment |= self.next != before;
+        }
         let mut links: Vec<Doc> = Vec::new();
         let mut leading: Vec<Doc> = Vec::new();
-        let mut any_comment = false;
         for (k, &start) in starts.iter().enumerate() {
             let end = starts.get(k + 1).copied().unwrap_or(ops.len());
             let before = self.next;
@@ -1712,7 +1783,7 @@ impl<'a> Fmt<'a> {
             ExprKind::Ident(id) => text(id.name.clone()),
             ExprKind::SelfValue => text("self"),
             ExprKind::List(items) => {
-                let close = e.span.end - 1;
+                let close = e.span.end.saturating_sub(1);
                 let open_c = self.open_comments(close);
                 let docs: Vec<Doc> = items
                     .iter()
@@ -1737,11 +1808,29 @@ impl<'a> Fmt<'a> {
                 }
             }
             ExprKind::Map(entries) => {
-                if entries.is_empty() {
-                    return text("{:}");
-                }
-                let close = e.span.end - 1;
+                let close = e.span.end.saturating_sub(1);
                 let open_c = self.open_comments(close);
+                if entries.is_empty() {
+                    if let Some(colon) = self.toks[self.tok_from(e.span.start)..]
+                        .iter()
+                        .take_while(|t| t.start < close)
+                        .find(|t| t.kind == TokenKind::Colon)
+                    {
+                        let item = self.element(colon.start, colon.end, |_| text(":"));
+                        let spec = ListSpec {
+                            trailing_comma: false,
+                            ..BRACE
+                        };
+                        return self.list(spec, close, vec![item], open_c);
+                    }
+                    return concat(vec![
+                        text("{"),
+                        open_c,
+                        text(":"),
+                        self.dangling(close, None),
+                        text("}"),
+                    ]);
+                }
                 let docs = entries
                     .iter()
                     .map(|(k, v)| {
@@ -1753,10 +1842,10 @@ impl<'a> Fmt<'a> {
                 self.list(BRACE, close, docs, open_c)
             }
             ExprKind::Tuple(items) => {
+                let close = e.span.end.saturating_sub(1);
                 if items.is_empty() {
-                    return text("()");
+                    return self.empty_parens(close);
                 }
-                let close = e.span.end - 1;
                 let open_c = self.open_comments(close);
                 let docs = items
                     .iter()
@@ -1785,12 +1874,12 @@ impl<'a> Fmt<'a> {
             ExprKind::DotVariant { name, args } => {
                 let mut parts = vec![text(format!(".{}", name.name))];
                 if let Some(args) = args {
-                    parts.push(self.call_args(args, e.span.end - 1));
+                    parts.push(self.call_args(args, e.span.end.saturating_sub(1)));
                 }
                 concat(parts)
             }
             ExprKind::StructLit { ty, fields, base } => {
-                let close = e.span.end - 1;
+                let close = e.span.end.saturating_sub(1);
                 let ty = self.ty(ty);
                 let open_c = self.open_comments(close);
                 let mut docs: Vec<_> = fields
@@ -1807,7 +1896,10 @@ impl<'a> Fmt<'a> {
                     })
                     .collect();
                 if let Some(base) = base {
-                    let start = base.span.start.saturating_sub(2);
+                    let start = self.toks[..self.tok_from(base.span.start)]
+                        .iter()
+                        .rfind(|t| t.kind == TokenKind::DotDot)
+                        .map_or_else(|| base.span.start.saturating_sub(2), |t| t.start);
                     docs.push(self.element(start, base.span.end, |f| {
                         concat(vec![text(".."), f.expr(base)])
                     }));
@@ -1844,11 +1936,15 @@ impl<'a> Fmt<'a> {
                 if let Some(b) = binding {
                     parts.push(text(format!("|{}| ", b.name)));
                 }
-                // `or return x` written without braces (the parser makes a block of that one
-                // statement whose span is the statement's) keeps its bare form.
-                match handler.stmts.as_slice() {
-                    [only] if handler.tail.is_none() && handler.span == only.span => {
+                // `or return x` and `or |e| => x` written without braces (the parser makes a
+                // block whose span equals the inner statement/expression's) keep their bare form.
+                match (handler.stmts.as_slice(), &handler.tail) {
+                    ([only], None) if handler.span == only.span => {
                         parts.push(self.stmt(only));
+                    }
+                    ([], Some(tail)) if handler.span == tail.span => {
+                        parts.push(text("=> "));
+                        parts.push(self.expr(tail));
                     }
                     _ => parts.push(self.block(handler)),
                 }

@@ -114,10 +114,9 @@ test "a real server on a free port answers requests" {
         build: builder.Options { src: root, out: path.join(root, "out") },
         port: 0,
     }
-    serve
-        .run(opts, fn(server) {
-            go client("http://{server.addr()}", server, seen)
-        })
+    serve.run(opts, fn(server) {
+        go client("http://{server.addr()}", server, seen)
+    })
         .expect("serves")
     assert_eq(seen, ["200 true", "404"])
 }
@@ -131,10 +130,9 @@ test "the server rebuilds when a source file changes" {
         port: 0,
         interval: 0.05,
     }
-    serve
-        .run(opts, fn(server) {
-            go edit_and_check(root, "http://{server.addr()}", server, seen)
-        })
+    serve.run(opts, fn(server) {
+        go edit_and_check(root, "http://{server.addr()}", server, seen)
+    })
         .expect("serves")
     assert_eq(seen, ["changed"])
 }

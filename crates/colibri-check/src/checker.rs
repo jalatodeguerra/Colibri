@@ -89,6 +89,7 @@ pub(crate) struct TestInfo<'a> {
     pub module: ModId,
 }
 
+#[derive(Clone)]
 pub(crate) struct FnInfo<'a> {
     /// The source name; `Type.method` for a method.
     pub name: String,
@@ -161,6 +162,12 @@ pub(crate) fn is_vec_name(name: &str) -> bool {
     matches!(name, "vec2" | "vec3" | "vec4" | "ivec2" | "ivec3" | "ivec4")
 }
 
+/// Cached BFS reachability from a single function through function calls to globals.
+struct FnReach {
+    queue: Vec<(Dep, Span, Option<usize>, u32)>,
+    hits: Vec<(GlobalId, usize, u32)>,
+}
+
 /// The implementations of the operator interfaces: for a type and an interface, one per
 /// right-hand type (`None` when it is a type parameter).
 pub(crate) type OpImpls = HashMap<(TypeKey, TypeId), Vec<(Option<TypeKey>, ImplId)>>;
@@ -209,6 +216,10 @@ pub(crate) struct Checker<'a> {
     /// Set while the functions of an `extern` block are collected: its `@link`.
     pub(crate) extern_lib: Option<Option<String>>,
     pub diags: Vec<Diagnostic>,
+    /// Number of error diagnostics pushed to `diags`.
+    error_count: usize,
+    /// Deduplication set for `report_lint`.
+    lints_seen: HashSet<(Span, String)>,
     /// What the zonker records for [`crate::insight`], when asked to.
     pub facts: Option<Vec<crate::insight::RawFact>>,
     /// Which declaration each field, variant-in-pattern and `.Variant` name resolved to
@@ -222,7 +233,7 @@ pub(crate) struct Checker<'a> {
     pub poisoned_types: HashSet<String>,
     /// Set while a host module's `@module enum` is being declared (see `declare_types`).
     pub declaring_module_enum: bool,
-    pub fns: Vec<FnInfo<'a>>,
+    pub fns: Vec<Rc<FnInfo<'a>>>,
     pub globals: Vec<GlobalInfo<'a>>,
     /// Every user-defined struct, enum, class and interface, indexed by [`TypeId`].
     pub types: Vec<TypeDef>,
@@ -236,6 +247,10 @@ pub(crate) struct Checker<'a> {
     pub infinite_checked: usize,
     /// Methods and static functions by owner and name (inherent `impl` blocks).
     pub methods: HashMap<(TypeId, String), FnId>,
+    /// Names of generic methods registered in `methods` for O(1) call-site disambiguation.
+    pub generic_method_names: HashSet<String>,
+    /// Whether any struct or class declares a field named `cast`.
+    pub has_cast_field: bool,
     /// Whether every declaration is collected, so bounds can be decided at once instead of
     /// being postponed.
     pub collected: bool,
@@ -314,6 +329,7 @@ fn prelude_option(span: Span) -> TypeDef {
         params: vec![ParamId(0)],
         module: None,
         open: false,
+        shared_host: false,
         kind: TypeDefKind::Enum {
             variants: vec![
                 VariantDef {
@@ -366,6 +382,7 @@ fn prelude_result(span: Span) -> TypeDef {
         params: vec![ParamId(1), ParamId(2)],
         module: None,
         open: false,
+        shared_host: false,
         kind: TypeDefKind::Enum {
             variants: vec![variant("ok", 1, "T"), variant("err", 2, "E")],
         },
@@ -501,6 +518,8 @@ impl<'a> Checker<'a> {
             extern_denied: false,
             extern_lib: None,
             diags: Vec::new(),
+            error_count: 0,
+            lints_seen: HashSet::new(),
             facts: None,
             refs: None,
             muted: 0,
@@ -514,6 +533,8 @@ impl<'a> Checker<'a> {
             type_ids: HashMap::new(),
             aliases: HashMap::new(),
             methods: HashMap::new(),
+            generic_method_names: HashSet::new(),
+            has_cast_field: false,
             collected: false,
             pending: Vec::new(),
             implying: None,
@@ -610,15 +631,16 @@ impl<'a> Checker<'a> {
             .collect();
         let mut init_order = self.init_order(&script_globals);
         init_order.retain(|g| !self.inert_mods.contains(&self.globals[g.0 as usize].module));
+        let mut reach_cache = HashMap::new();
         if script_mode {
-            self.check_script_order();
+            self.check_script_order(&mut reach_cache);
         }
-        self.check_task_state();
+        self.check_task_state(&mut reach_cache);
         let script_from = init_order.len();
         init_order.extend(script_globals);
         let main = self.check_main();
         self.diags.sort_by_key(|d| (d.span.file.0, d.span.start));
-        let has_errors = self.diags.iter().any(Diagnostic::is_error);
+        let has_errors = self.error_count > 0;
         let program = if has_errors {
             None
         } else {
@@ -654,6 +676,9 @@ impl<'a> Checker<'a> {
             return;
         }
         if self.muted == 0 {
+            if diag.is_error() {
+                self.error_count += 1;
+            }
             self.diags.push(diag);
         }
     }
@@ -661,14 +686,10 @@ impl<'a> Checker<'a> {
     /// Reports a lint warning (unused code): not in the prelude or a host interface, and once
     /// per place even if a body is checked again.
     pub fn report_lint(&mut self, diag: Diagnostic) {
-        if prelude::in_prelude(diag.span) || diag.span.file == HOST_FILE {
+        if self.muted > 0 || prelude::in_prelude(diag.span) || diag.span.file == HOST_FILE {
             return;
         }
-        if self
-            .diags
-            .iter()
-            .any(|d| d.span == diag.span && d.message == diag.message)
-        {
+        if !self.lints_seen.insert((diag.span, diag.message.clone())) {
             return;
         }
         self.report(diag);
@@ -676,7 +697,7 @@ impl<'a> Checker<'a> {
 
     /// How many errors (not warnings) have been reported so far.
     pub fn error_count(&self) -> usize {
-        self.diags.iter().filter(|d| d.is_error()).count()
+        self.error_count
     }
 
     pub fn mute(&mut self) {
@@ -724,9 +745,13 @@ impl<'a> Checker<'a> {
         }
         self.collecting_host = false;
         // Every other module starts from a copy of the base.
-        let base_scope = self.snapshot_scope();
-        for m in 1..self.mods.len() {
-            self.mods[m].scope = base_scope.clone();
+        if self.mods.len() > 1 {
+            let base_scope = self.snapshot_scope();
+            let last = self.mods.len() - 1;
+            for module in &mut self.mods[1..last] {
+                module.scope = base_scope.clone();
+            }
+            self.mods[last].scope = base_scope;
         }
         let others: Vec<ModId> = (1..self.mods.len() as u32).map(ModId).collect();
         // Types first, so every signature can name them whatever the order of the files.
@@ -1065,7 +1090,7 @@ impl<'a> Checker<'a> {
             Some(owner) => format!("{prefix}{owner}.{}", decl.name.name),
             None => format!("{prefix}{}", decl.name.name),
         };
-        self.fns.push(FnInfo {
+        self.fns.push(Rc::new(FnInfo {
             name,
             name_span: decl.name.span,
             span: item.span,
@@ -1081,7 +1106,7 @@ impl<'a> Checker<'a> {
             public: item.public || self.collecting_host,
             host,
             module: self.cur_mod,
-        });
+        }));
         id
     }
 
@@ -1674,7 +1699,7 @@ impl<'a> Checker<'a> {
                     if plain {
                         let (tname, tspan) = (self.types[t].name.clone(), self.types[t].span);
                         let f = FnId(self.fns.len() as u32);
-                        self.fns.push(FnInfo {
+                        self.fns.push(Rc::new(FnInfo {
                             name: format!("{tname}.{name}"),
                             name_span: tspan,
                             span: body.span,
@@ -1690,7 +1715,7 @@ impl<'a> Checker<'a> {
                             host: None,
                             module,
                             public: false,
-                        });
+                        }));
                         if let TypeDefKind::Struct { fields } = &mut self.types[t].kind {
                             fields[i].default = Some(f);
                         }
@@ -1699,13 +1724,11 @@ impl<'a> Checker<'a> {
             }
         }
         for f in 0..self.fns.len() {
-            let params = self.fns[f].params.clone();
-            let generics = self.fns[f].generics.clone();
-            let self_ty = self.fns[f].self_ty.clone();
-            let back = self.enter_module(self.fns[f].module);
-            let mark = self.enter_generics(&generics);
-            let saved = std::mem::replace(&mut self.self_ty, self_ty);
-            for p in params {
+            let info = Rc::clone(&self.fns[f]);
+            let back = self.enter_module(info.module);
+            let mark = self.enter_generics(&info.generics);
+            let saved = std::mem::replace(&mut self.self_ty, info.self_ty.clone());
+            for p in &info.params {
                 if let Some(default) = p.default {
                     let name = format!("<default {}>", p.name);
                     self.with_depr_ctx(&[DeprKey::Fn(FnId(f as u32))], |ck| {
@@ -1720,39 +1743,35 @@ impl<'a> Checker<'a> {
     }
 
     fn check_fn(&mut self, f: FnId) {
-        let Some(decl) = self.fns[f.0 as usize].decl else {
+        let info = Rc::clone(&self.fns[f.0 as usize]);
+        let Some(decl) = info.decl else {
             return;
         };
-        if self.fns[f.0 as usize].host.is_some() {
+        if info.host.is_some() {
             return;
         }
-        let info = &self.fns[f.0 as usize];
-        let (name, span, params, ret, ret_span) = (
-            info.name.clone(),
-            info.span,
-            info.params.clone(),
-            info.ret.clone(),
-            info.ret_span,
-        );
         let mutates_self = info.receiver == Some(true);
-        let (generics, self_ty) = (info.generics.clone(), info.self_ty.clone());
-        let module = info.module;
-        let back = self.enter_module(module);
-        let mark = self.enter_generics(&generics);
-        let saved = std::mem::replace(&mut self.self_ty, self_ty);
+        let back = self.enter_module(info.module);
+        let mark = self.enter_generics(&info.generics);
+        let saved = std::mem::replace(&mut self.self_ty, info.self_ty.clone());
         let mut keys = vec![DeprKey::Fn(f)];
         if let Some(Ty::Adt(t, _) | Ty::Dyn(t, _)) = &self.self_ty {
             keys.push(DeprKey::Type(*t));
         }
         let (body, deps) = self.with_depr_ctx(&keys, |ck| {
-            FnCtx::new(ck, name, Some((ret.clone(), ret_span)))
-                .mutating_self(mutates_self)
-                .check_fn_body(decl, &params, &ret, ret_span, span)
+            FnCtx::new(
+                ck,
+                info.name.clone(),
+                Some((info.ret.clone(), info.ret_span)),
+            )
+            .mutating_self(mutates_self)
+            .check_fn_body(decl, &info.params, &info.ret, info.ret_span, info.span)
         });
         self.self_ty = saved;
         self.leave_generics(mark);
         self.enter_module(back);
-        let info = &mut self.fns[f.0 as usize];
+        drop(info);
+        let info = Rc::make_mut(&mut self.fns[f.0 as usize]);
         info.body = Some(Rc::new(body));
         info.deps = deps;
     }
@@ -1785,7 +1804,7 @@ impl<'a> Checker<'a> {
             _ => String::new(),
         };
         let f = FnId(self.fns.len() as u32);
-        self.fns.push(FnInfo {
+        self.fns.push(Rc::new(FnInfo {
             name: format!("{prefix}test \"{}\"", decl.name),
             name_span: item.span,
             span: item.span,
@@ -1801,7 +1820,7 @@ impl<'a> Checker<'a> {
             host: None,
             module,
             public: false,
-        });
+        }));
         self.tests.push(TestInfo {
             f,
             decl,
@@ -1821,7 +1840,7 @@ impl<'a> Checker<'a> {
         let (body, deps) = FnCtx::new(self, name, Some((ret.clone(), None)))
             .check_test_body(&decl.body, &ret, span);
         self.enter_module(back);
-        let info = &mut self.fns[f.0 as usize];
+        let info = Rc::make_mut(&mut self.fns[f.0 as usize]);
         info.body = Some(Rc::new(body));
         info.deps = deps;
     }
@@ -1994,7 +2013,7 @@ impl<'a> Checker<'a> {
     /// In a script, every value is initialised when execution reaches its line, so a step must
     /// not use (directly or through the functions it refers to) a script value declared at or
     /// after it, and a value initialised before the script must not use any (DESIGN §4.2).
-    fn check_script_order(&mut self) {
+    fn check_script_order(&mut self, reach_cache: &mut HashMap<FnId, FnReach>) {
         let mut position: HashMap<GlobalId, usize> = HashMap::new();
         for (i, step) in self.script.iter().enumerate() {
             if let ScriptStep::Global(g) = step {
@@ -2009,7 +2028,7 @@ impl<'a> Checker<'a> {
         for (i, deps) in script_deps.iter().enumerate() {
             for &(dep, span) in deps {
                 let later = |g: GlobalId| position.get(&g).is_some_and(|&j| j >= i);
-                let Some(path) = self.reach_global(dep, span, &later) else {
+                let Some(path) = self.reach_global_cached(reach_cache, dep, span, &later) else {
                     continue;
                 };
                 let g = path.last().map(|&(d, _)| d);
@@ -2029,7 +2048,7 @@ impl<'a> Checker<'a> {
             let deps = self.globals[g.0 as usize].deps.clone();
             for (dep, span) in deps {
                 let in_script = |g: GlobalId| position.contains_key(&g);
-                if let Some(path) = self.reach_global(dep, span, &in_script) {
+                if let Some(path) = self.reach_global_cached(reach_cache, dep, span, &in_script) {
                     self.report_early_use(&path, Some(g), false);
                     break;
                 }
@@ -2045,45 +2064,48 @@ impl<'a> Checker<'a> {
     /// or through other bodies, and what a closure written in the call uses. Not followed: a call
     /// through a function value, an interface value or a type parameter (the checker does not know
     /// the callee); the worker's own read of the value panics at run time instead.
-    fn check_task_state(&mut self) {
+    fn check_task_state(&mut self, reach_cache: &mut HashMap<FnId, FnReach>) {
         let sites = std::mem::take(&mut self.task_sites);
         for site in &sites {
-            let mut parent: HashMap<Dep, Option<usize>> = HashMap::new();
-            let mut queue: Vec<(Dep, Span, Option<usize>)> = Vec::new();
-            for &(dep, span) in &site.deps {
-                if let std::collections::hash_map::Entry::Vacant(e) = parent.entry(dep) {
-                    e.insert(None);
-                    queue.push((dep, span, None));
-                }
-            }
-            let mut head = 0;
-            while head < queue.len() {
-                let (node, _, _) = queue[head];
-                match node {
+            let mut best: HashMap<GlobalId, (u32, usize, Option<usize>)> = HashMap::new();
+            for (dep_idx, &(dep, _)) in site.deps.iter().enumerate() {
+                match dep {
                     Dep::Global(g) => {
-                        let info = &self.globals[g.0 as usize];
-                        if info.kind != BindKind::Const {
-                            let mut path = Vec::new();
-                            let mut at = Some(head);
-                            while let Some(k) = at {
-                                path.push((queue[k].0, queue[k].1));
-                                at = queue[k].2;
-                            }
-                            path.reverse();
-                            self.report_main_thread_use(site, &path);
+                        if self.globals[g.0 as usize].kind != BindKind::Const {
+                            best.entry(g).or_insert((0, dep_idx, None));
                         }
                     }
                     Dep::Fn(f) => {
-                        for &(next, use_span) in &self.fns[f.0 as usize].deps {
-                            if let std::collections::hash_map::Entry::Vacant(e) = parent.entry(next)
-                            {
-                                e.insert(Some(head));
-                                queue.push((next, use_span, Some(head)));
+                        let reach = reach_cache
+                            .entry(f)
+                            .or_insert_with(|| self.build_fn_reach(f));
+                        for &(g, idx, depth) in &reach.hits {
+                            if self.globals[g.0 as usize].kind != BindKind::Const {
+                                best.entry(g)
+                                    .and_modify(|cur| {
+                                        if (depth, dep_idx, Some(idx)) < *cur {
+                                            *cur = (depth, dep_idx, Some(idx));
+                                        }
+                                    })
+                                    .or_insert((depth, dep_idx, Some(idx)));
                             }
                         }
                     }
                 }
-                head += 1;
+            }
+            if best.is_empty() {
+                continue;
+            }
+            let mut ordered: Vec<_> = best.into_iter().collect();
+            ordered.sort_by_key(|&(_, key)| key);
+            for (_, (_, dep_idx, hit_idx)) in ordered {
+                let (dep, span) = site.deps[dep_idx];
+                let path = if let (Dep::Fn(f), Some(idx)) = (dep, hit_idx) {
+                    Self::reconstruct_reach_path(&reach_cache[&f], idx, span)
+                } else {
+                    vec![(dep, span)]
+                };
+                self.report_main_thread_use(site, &path);
             }
         }
     }
@@ -2141,45 +2163,65 @@ impl<'a> Checker<'a> {
         self.report(diag);
     }
 
-    /// The shortest path from `start` (used at `span`) through functions to a value for which
-    /// `wanted` holds: each item with the span where the one before it uses it. Reading a value
-    /// does not run its initialiser, so the search does not go through values.
-    fn reach_global(
-        &self,
-        start: Dep,
-        span: Span,
-        wanted: &dyn Fn(GlobalId) -> bool,
-    ) -> Option<Vec<(Dep, Span)>> {
-        let mut parent: HashMap<Dep, Option<usize>> = HashMap::new();
-        let mut queue: Vec<(Dep, Span, Option<usize>)> = vec![(start, span, None)];
-        parent.insert(start, None);
+    fn build_fn_reach(&self, start: FnId) -> FnReach {
+        let mut visited: HashSet<Dep> = HashSet::new();
+        let start_dep = Dep::Fn(start);
+        visited.insert(start_dep);
+        let mut queue: Vec<(Dep, Span, Option<usize>, u32)> =
+            vec![(start_dep, Span::new(self.file.span.file, 0, 0), None, 0)];
+        let mut hits: Vec<(GlobalId, usize, u32)> = Vec::new();
         let mut head = 0;
         while head < queue.len() {
-            let (node, _, _) = queue[head];
+            let (node, _, _, depth) = queue[head];
             match node {
-                Dep::Global(g) if wanted(g) => {
-                    let mut path = Vec::new();
-                    let mut at = Some(head);
-                    while let Some(k) = at {
-                        path.push((queue[k].0, queue[k].1));
-                        at = queue[k].2;
-                    }
-                    path.reverse();
-                    return Some(path);
-                }
-                Dep::Global(_) => {}
+                Dep::Global(g) => hits.push((g, head, depth)),
                 Dep::Fn(f) => {
                     for &(next, use_span) in &self.fns[f.0 as usize].deps {
-                        if let std::collections::hash_map::Entry::Vacant(e) = parent.entry(next) {
-                            e.insert(Some(head));
-                            queue.push((next, use_span, Some(head)));
+                        if visited.insert(next) {
+                            queue.push((next, use_span, Some(head), depth + 1));
                         }
                     }
                 }
             }
             head += 1;
         }
-        None
+        if hits.is_empty() {
+            queue.clear();
+            queue.shrink_to_fit();
+        }
+        FnReach { queue, hits }
+    }
+
+    fn reconstruct_reach_path(reach: &FnReach, idx: usize, root_span: Span) -> Vec<(Dep, Span)> {
+        let mut path = Vec::new();
+        let mut at = Some(idx);
+        while let Some(k) = at {
+            let s = if k == 0 { root_span } else { reach.queue[k].1 };
+            path.push((reach.queue[k].0, s));
+            at = reach.queue[k].2;
+        }
+        path.reverse();
+        path
+    }
+
+    /// The shortest path from `start` (used at `span`) through functions to a value for which
+    /// `wanted` holds: each item with the span where the one before it uses it. Reading a value
+    /// does not run its initialiser, so the search does not go through values.
+    fn reach_global_cached(
+        &self,
+        cache: &mut HashMap<FnId, FnReach>,
+        start: Dep,
+        span: Span,
+        wanted: &dyn Fn(GlobalId) -> bool,
+    ) -> Option<Vec<(Dep, Span)>> {
+        match start {
+            Dep::Global(g) => wanted(g).then(|| vec![(start, span)]),
+            Dep::Fn(f) => {
+                let reach = cache.entry(f).or_insert_with(|| self.build_fn_reach(f));
+                let &(_, idx, _) = reach.hits.iter().find(|&&(g, _, _)| wanted(g))?;
+                Some(Self::reconstruct_reach_path(reach, idx, span))
+            }
+        }
     }
 
     /// Reports a use of a script value before its line runs. `path` leads from what the step
@@ -2261,6 +2303,7 @@ impl<'a> Checker<'a> {
         if diags.is_empty() {
             Some(program)
         } else {
+            self.error_count += diags.iter().filter(|d| d.is_error()).count();
             self.diags.extend(diags);
             self.diags.sort_by_key(|d| (d.span.file.0, d.span.start));
             None
@@ -2276,6 +2319,7 @@ impl<'a> Checker<'a> {
         let mut fns = Vec::new();
         let mut host_fns: Vec<(HostFnId, HostFnDef)> = Vec::new();
         for (i, f) in self.fns.iter_mut().enumerate() {
+            let f = Rc::make_mut(f);
             let body = match &f.host {
                 Some(h) => {
                     host_fns.push((

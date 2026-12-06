@@ -227,6 +227,13 @@ impl Response {
         self.headers.set(name, value)
         return self
     }
+
+    /// Adds a header without replacing existing ones of the same name (such as `Set-Cookie`), and
+    /// returns the response, so that calls chain.
+    pub fn add_header(self, name: str, value: str) -> Response {
+        self.headers.add(name, value)
+        return self
+    }
 }
 
 fn no_note(message: str) {}
@@ -403,6 +410,9 @@ const ESCAPE_RUNS: str = r"(?:%[0-9A-Fa-f]{2})+"
 /// The pattern `ESCAPE_RUNS`, compiled once when the module loads.
 const ESCAPES: regex.Regex = pattern(ESCAPE_RUNS)
 
+/// Line delimiter bytes, allocated once when the module loads.
+const CRLF: Bytes = "\r\n".to_bytes()
+
 /// The bytes of `text` with its `%XX` escapes decoded, and its `+` read as a space when
 /// `plus_is_space`. `escapes` is the pattern `ESCAPE_RUNS`. A bad escape (a `%` not followed by
 /// two hex digits) is `none` when `strict`, and is kept as written otherwise. A `+` is replaced
@@ -532,6 +542,8 @@ class Grammar {
     decoded_dot: regex.Regex
     /// A C1 control character (U+0080 to U+009F), which some loggers treat as a line end.
     c1_control: regex.Regex
+    /// Control characters (C0, DEL, and C1) that are sanitized before logging.
+    control_chars: regex.Regex
     /// What a literal segment of a route may be: path characters and escapes (RFC 3986 3.3).
     path_literal: regex.Regex
     /// `close` as a token of a `Connection` value: after the start or a comma, before a comma or
@@ -554,9 +566,11 @@ fn pattern(source: str) -> regex.Regex => regex.compile(source).expect(
     "httpd: a built-in pattern does not compile",
 )
 
-fn grammar() -> Grammar {
+fn make_grammar() -> Grammar {
     return Grammar {
-        request_line: pattern(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+ [^\x00-\x20\x7f]+ HTTP/[0-9]\.[0-9]$"),
+        request_line: pattern(
+            r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+ [^\x00-\x20\x7f\x{80}-\x{9f}]+ HTTP/[0-9]\.[0-9]$",
+        ),
         field_line: pattern(
             r"^([!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*([\t\x20-\x7e\x{80}-\x{10FFFF}]*?)[ \t]*$",
         ),
@@ -569,12 +583,13 @@ fn grammar() -> Grammar {
         ),
         element: pattern(r"^[ \t]*([!#$%&'*+.^_`|~0-9A-Za-z-]*)[ \t]*$"),
         tokens: pattern(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"),
-        escapes: pattern(ESCAPE_RUNS),
+        escapes: ESCAPES,
         bad_escape: pattern(r"%(?:[0-9A-Fa-f]?[^0-9A-Fa-f]|[0-9A-Fa-f]?$)"),
         control_escape: pattern(r"%(?:[01][0-9A-Fa-f]|7[Ff])"),
         dot_segment: pattern(r"(?:^|/)(?:\.|%2[Ee])(?:\.|%2[Ee])?(?:/|$)"),
         decoded_dot: pattern(r"(?:^|/)\.\.?(?:/|$)"),
         c1_control: pattern(r"[\x{80}-\x{9f}]"),
+        control_chars: pattern(r"[\x00-\x1f\x7f\x{80}-\x{9f}]"),
         path_literal: pattern(r"^(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})*$"),
         close_token: pattern(r"(?:^|,)[ \t]*[Cc][Ll][Oo][Ss][Ee][ \t]*(?:,|$)"),
         keep_token: pattern(
@@ -585,6 +600,10 @@ fn grammar() -> Grammar {
         chunk: pattern(r"^([0-9A-Fa-f]{1,15})(?:[ \t]*;[\t\x20-\x7e]*)?$"),
     }
 }
+
+const GRAMMAR: Grammar = make_grammar()
+
+fn grammar() -> Grammar => GRAMMAR
 
 // ---------------------------------------------------------------------------------------------
 // The head parser
@@ -1190,7 +1209,7 @@ impl BodyReader {
                 let end = (self.pull)(2) or |e| {
                     return err(self.halt(e))
                 }
-                if end != "\r\n".to_bytes() {
+                if end != CRLF {
                     return err(self.halt(fail(400, "the data of a chunk is not followed by CRLF")))
                 }
                 self.crlf_pending = false
@@ -1469,6 +1488,9 @@ impl Request {
 
     /// Replaces `max_body_bytes` for this request. Call it before the first read.
     pub fn set_body_limit(self, bytes: int) {
+        if bytes < 0 {
+            panic("httpd: Request.set_body_limit needs a non-negative limit, found {bytes}")
+        }
         self.reader.limit = bytes
     }
 
@@ -2067,10 +2089,17 @@ enum Line {
 }
 
 /// What a read of a line gave: its text, the end of the connection, or why the request is
-/// refused. A timeout is `Gone` unless `timeout_answers`, a line over the limit set on the
-/// connection is 414 (431 for a field line, `field`) and a line that is not UTF-8 is 400.
-fn read_head_line(conn: net.Conn, o: Options, timeout_answers: bool, field: bool) -> Line {
-    let got = conn.read_line() or |e| {
+/// refused. Only CRLF ends a line (bare LF is not accepted as a line end). A timeout is `Gone`
+/// unless `timeout_answers`, a line over the limit is 414 (431 for a field line, `field`) and a
+/// line that is not UTF-8 is 400.
+fn read_head_line(
+    conn: net.Conn,
+    o: Options,
+    timeout_answers: bool,
+    field: bool,
+    max: int,
+) -> Line {
+    let got = conn.read_until(CRLF, max) or |e| {
         if let some(ne) = e.as[net.Error]() {
             return match ne {
                 LineTooLong => if field {
@@ -2096,7 +2125,10 @@ fn read_head_line(conn: net.Conn, o: Options, timeout_answers: bool, field: bool
         }
         return .Gone
     }
-    if let some(text) = got {
+    if let some(bytes) = got {
+        let text = bytes.to_str() or {
+            return .Refuse(reject(400, "a line is not UTF-8 text"))
+        }
         return .Text(text)
     }
     return .Gone
@@ -2170,6 +2202,20 @@ fn time_fault(name: str, value: float) -> str? {
     return none
 }
 
+fn server_name_fault(name: str) -> str? {
+    if name.is_empty() {
+        return none
+    }
+    for b in name.bytes() {
+        if b != 9 && (b < 32 || b > 126) {
+            return some(
+                "httpd: Options.server_name has an invalid character (use visible ASCII, space or tab)",
+            )
+        }
+    }
+    return none
+}
+
 /// The first thing wrong with `options`, naming the field, or `none`.
 fn options_fault(o: Options) -> str? {
     let found = [
@@ -2182,6 +2228,7 @@ fn options_fault(o: Options) -> str? {
         time_fault("body_timeout", o.body_timeout),
         time_fault("write_timeout", o.write_timeout),
         time_fault("handler_timeout", o.handler_timeout),
+        server_name_fault(o.server_name),
     ]
     for fault in found {
         if fault != none {
@@ -2383,7 +2430,8 @@ impl Server {
 
     fn log(self, message: str) {
         if self.options.log_errors {
-            io.eprintln("httpd: {message}")
+            let safe = self.grammar.control_chars.replace_all(message, "?")
+            io.eprintln("httpd: {safe}")
         }
     }
 
@@ -2723,7 +2771,7 @@ impl Server {
                 // CRLF. The whole call has `body_timeout`, as a piece of data has.
                 let line = fn(max: int) -> Result[ChunkLine] {
                     conn.set_timeout(timeout)
-                    return match conn.read_until("\r\n".to_bytes(), max) {
+                    return match conn.read_until(CRLF, max) {
                         ok(got) => match got {
                             some(b) => ok(.Line(b))
                             none    => ok(.End)
@@ -2771,7 +2819,13 @@ impl Server {
                 }
                 conn.set_timeout(left)
             }
-            let line = read_head_line(conn, self.options, false, false)
+            let line = read_head_line(
+                conn,
+                self.options,
+                false,
+                false,
+                self.options.max_request_line,
+            )
             match line {
                 Text(t) => {
                     if !t.is_empty() {
@@ -2797,10 +2851,6 @@ impl Server {
             state.phase = .Idle
             let wait_limit = if first { o.header_timeout } else { o.idle_timeout }
             conn.set_timeout(wait_limit)
-            // A line longer than the limit is refused (414) as soon as the bytes show it, and is
-            // not buffered further: the request line has `max_request_line`, a field line
-            // (below) has `max_header_bytes`.
-            conn.set_line_limit(o.max_request_line)
             first = false
             let parser = head_parser(self.grammar, o)
             let started = self.request_line(conn, parser, wait_limit)
@@ -2823,15 +2873,26 @@ impl Server {
                 self.refuse(state, r, parser.method == "HEAD")
                 return
             }
-            // The rest of the head has `header_timeout` for each line, and the whole of it is
-            // checked after each line, so a client that trickles lines is cut off at the latest
-            // after two such periods.
+            // The rest of the head has `header_timeout` altogether (0 is none): each read gets what
+            // is left of it, so no sequence of lines extends the deadline.
             conn.set_timeout(o.header_timeout)
-            conn.set_line_limit(o.max_header_bytes)
-            let head_started = time.now()
+            let deadline = time.now() + o.header_timeout
             let mut ended = false
             while !ended {
-                let line = read_head_line(conn, o, true, true)
+                if o.header_timeout > 0.0 {
+                    let remaining = deadline - time.now()
+                    if remaining <= 0.0 {
+                        self.refuse(
+                            state,
+                            reject(408, "the request head did not arrive in time"),
+                            parser.method == "HEAD",
+                        )
+                        return
+                    }
+                    conn.set_timeout(remaining)
+                }
+                let budget = (o.max_header_bytes - parser.field_bytes).max(0)
+                let line = read_head_line(conn, o, true, true, budget)
                 match line {
                     Text(t) => {
                         ended = parser.field_line(t) or |r| {
@@ -2844,16 +2905,6 @@ impl Server {
                         self.refuse(state, r, parser.method == "HEAD")
                         return
                     }
-                }
-                if !ended
-                    && o.header_timeout > 0.0
-                    && time.now() - head_started > o.header_timeout {
-                    self.refuse(
-                        state,
-                        reject(408, "the request head did not arrive in time"),
-                        parser.method == "HEAD",
-                    )
-                    return
                 }
             }
             let head = parser.finish() or |r| {

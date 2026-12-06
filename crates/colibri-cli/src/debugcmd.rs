@@ -84,6 +84,17 @@ fn send(out: &Output, mut message: serde_json::Value) {
     let _ = colibri_dap::write_message(&mut *out, &message);
 }
 
+/// Maximum size of a DAP header block accepted by [`Renumber`] before discarding.
+const MAX_RENUMBER_HEADER: usize = 64 * 1024;
+/// Maximum size of a DAP body accepted by [`Renumber`] before discarding.
+const MAX_RENUMBER_BODY: usize = 64 * 1024 * 1024;
+
+enum FrameState {
+    Ready(usize, std::ops::Range<usize>),
+    Incomplete,
+    Malformed(usize),
+}
+
 /// Passes on what the adapter writes, renumbered, except the first response to `initialize` when
 /// `skip` (the client has the one its proxy wrote).
 struct Renumber {
@@ -101,39 +112,72 @@ impl Renumber {
         }
     }
 
-    /// The length of the first whole frame in `pending`, and its body.
-    fn frame(&self) -> Option<(usize, std::ops::Range<usize>)> {
-        let end = self.pending.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+    /// Classifies the front of `pending` as a complete frame, incomplete, or malformed to discard.
+    fn next_frame(&self) -> FrameState {
+        let Some(pos) = self.pending.windows(4).position(|w| w == b"\r\n\r\n") else {
+            if self.pending.len() > MAX_RENUMBER_HEADER {
+                return FrameState::Malformed(self.pending.len());
+            }
+            return FrameState::Incomplete;
+        };
+        let end = pos + 4;
+        if end > MAX_RENUMBER_HEADER {
+            return FrameState::Malformed(end);
+        }
         let head = String::from_utf8_lossy(&self.pending[..end]);
-        let length: usize = head
-            .lines()
-            .find_map(|l| l.strip_prefix("Content-Length:"))?
-            .trim()
-            .parse()
-            .ok()?;
-        (self.pending.len() >= end + length).then_some((end + length, end..end + length))
+        let mut length: Option<usize> = None;
+        let mut bad_length = false;
+        for line in head.lines() {
+            if let Some((name, value)) = line.split_once(':')
+                && name.trim().eq_ignore_ascii_case("content-length")
+            {
+                match value.trim().parse::<usize>() {
+                    Ok(n) => length = Some(n),
+                    Err(_) => bad_length = true,
+                }
+            }
+        }
+        let Some(length) = length.filter(|&n| !bad_length && n <= MAX_RENUMBER_BODY) else {
+            return FrameState::Malformed(end);
+        };
+        let Some(total) = end.checked_add(length) else {
+            return FrameState::Malformed(end);
+        };
+        if self.pending.len() >= total {
+            FrameState::Ready(total, end..total)
+        } else {
+            FrameState::Incomplete
+        }
     }
 }
 
 impl io::Write for Renumber {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.pending.extend_from_slice(buf);
-        while let Some((total, body)) = self.frame() {
-            let message = serde_json::from_slice::<serde_json::Value>(&self.pending[body]);
-            let frame: Vec<u8> = self.pending.drain(..total).collect();
-            match message {
-                Ok(mut message) => {
-                    if self.skip
-                        && message["type"] == "response"
-                        && message["command"] == "initialize"
-                    {
-                        self.skip = false;
-                        continue;
-                    }
-                    message["seq"] = next_seq().into();
-                    colibri_dap::write_message(&mut self.inner, &message)?;
+        loop {
+            match self.next_frame() {
+                FrameState::Incomplete => break,
+                FrameState::Malformed(discard) => {
+                    self.pending.drain(..discard);
                 }
-                Err(_) => self.inner.write_all(&frame)?,
+                FrameState::Ready(total, body) => {
+                    let message = serde_json::from_slice::<serde_json::Value>(&self.pending[body]);
+                    let frame: Vec<u8> = self.pending.drain(..total).collect();
+                    match message {
+                        Ok(mut message) => {
+                            if self.skip
+                                && message["type"] == "response"
+                                && message["command"] == "initialize"
+                            {
+                                self.skip = false;
+                                continue;
+                            }
+                            message["seq"] = next_seq().into();
+                            colibri_dap::write_message(&mut self.inner, &message)?;
+                        }
+                        Err(_) => self.inner.write_all(&frame)?,
+                    }
+                }
             }
         }
         Ok(buf.len())
@@ -237,6 +281,14 @@ impl io::Read for ChannelInput {
     }
 }
 
+fn resolve_in_cwd(cwd: Option<&str>, path: &str) -> PathBuf {
+    let p = PathBuf::from(path);
+    match cwd {
+        Some(cwd) => Path::new(cwd).join(p),
+        None => p,
+    }
+}
+
 /// The runner a launch needs, `None` when the package has no Rust bindings. `Err` is what to tell
 /// the client.
 fn runner_for(launch: &serde_json::Value, out: &Output) -> Result<Option<PathBuf>, String> {
@@ -246,10 +298,8 @@ fn runner_for(launch: &serde_json::Value, out: &Output) -> Result<Option<PathBuf
     let Some(program) = args["program"].as_str().filter(|p| !p.is_empty()) else {
         return Ok(None);
     };
-    let mut program = PathBuf::from(program);
-    if let Some(cwd) = args["cwd"].as_str().filter(|c| !c.is_empty()) {
-        program = Path::new(cwd).join(program);
-    }
+    let cwd = args["cwd"].as_str().filter(|c| !c.is_empty());
+    let program = resolve_in_cwd(cwd, program);
     if let Some(message) = crate::buildcmd::library_refusal(&program, "run") {
         return Err(message);
     }
@@ -294,8 +344,9 @@ fn runner_for(launch: &serde_json::Value, out: &Output) -> Result<Option<PathBuf
                 "`runner` {given}: this project declares no `[rust-dependencies]`, so it has no runner"
             ));
         }
-        delegate::check_runner(Path::new(given), &found)?;
-        return Ok(Some(PathBuf::from(given)));
+        let runner_path = resolve_in_cwd(cwd, given);
+        delegate::check_runner(&runner_path, &found)?;
+        return Ok(Some(runner_path));
     }
     if found.is_empty() {
         return Ok(None);
@@ -310,13 +361,10 @@ fn runner_for(launch: &serde_json::Value, out: &Output) -> Result<Option<PathBuf
         rebuilding: false,
     };
     let sink_out = std::sync::Arc::clone(out);
-    build::set_progress(Some(Box::new(move |line| output_event(&sink_out, line))));
-    let built = build::ensure_runner(&env, &root, &found, options);
-    if let Ok(runner) = &built {
-        delegate::say_interfaces(runner);
-    }
-    build::set_progress(None);
-    Ok(Some(built?.path))
+    let _progress = build::push_progress(Box::new(move |line| output_event(&sink_out, line)));
+    let built = build::ensure_runner(&env, &root, &found, options)?;
+    delegate::say_interfaces(&built);
+    Ok(Some(built.path))
 }
 
 /// Reads requests up to `launch`, then serves the session here or in the project runner.
@@ -412,7 +460,19 @@ fn refuse(
         out,
         serde_json::json!({"type": "event", "event": "terminated", "body": {}}),
     );
-    while let Ok(request) = colibri_dap::read_message(input) {
+    loop {
+        let request = match colibri_dap::read_message(input) {
+            Ok(request) => request,
+            Err(colibri_dap::ReadError::Malformed(why)) => {
+                output_in(
+                    out,
+                    "stderr",
+                    &format!("colibri debug: message ignored: {why}\n"),
+                );
+                continue;
+            }
+            Err(_) => break,
+        };
         let command = request["command"].as_str().unwrap_or("");
         let ok = matches!(command, "disconnect" | "terminate");
         let mut reply = serde_json::json!({
@@ -460,13 +520,24 @@ fn through_runner(
     // The client's requests: those already read, then the rest as they come. The runner's end of
     // the pipe closes when the client's input ends, which is how it learns the client is gone.
     let replay = frames(buffered);
+    let forward_out = std::sync::Arc::clone(&out);
     std::thread::spawn(move || {
         if to_runner.write_all(&replay).is_err() {
             return;
         }
-        while let Ok(message) = colibri_dap::read_message(&mut input) {
-            if colibri_dap::write_message(&mut to_runner, &message).is_err() {
-                return;
+        loop {
+            match colibri_dap::read_message(&mut input) {
+                Ok(message) => {
+                    if colibri_dap::write_message(&mut to_runner, &message).is_err() {
+                        return;
+                    }
+                }
+                Err(colibri_dap::ReadError::Malformed(why)) => output_in(
+                    &forward_out,
+                    "stderr",
+                    &format!("colibri debug: message ignored: {why}\n"),
+                ),
+                Err(_) => return,
             }
         }
     });
@@ -639,4 +710,81 @@ pub fn build_program_vm(args: LaunchArgs) -> Result<colibri_runtime::Vm, String>
     );
     colibri_std::set_stderr(&mut vm, Box::new(SharedWrite(stderr)));
     Ok(vm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn renumber_matches_content_length_case_insensitively_and_recovers_from_malformed() {
+        let sink = SharedBuf::default();
+        let mut renumber = Renumber::new(Box::new(sink.clone()), true);
+
+        let init_resp = serde_json::json!({
+            "type": "response",
+            "request_seq": 1,
+            "command": "initialize",
+            "success": true,
+        });
+        let init_body = serde_json::to_vec(&init_resp).unwrap();
+        let init_frame = format!("content-length: {}\r\n\r\n", init_body.len());
+        renumber.write_all(init_frame.as_bytes()).unwrap();
+        renumber.write_all(&init_body).unwrap();
+        assert!(sink.0.lock().unwrap().is_empty(), "skipped initialize");
+
+        // Malformed header without Content-Length followed by a mixed-case Content-LENGTH frame.
+        renumber.write_all(b"X-Ignore: 1\r\n\r\n").unwrap();
+        // Oversized garbage header without \r\n\r\n is discarded instead of growing unboundedly.
+        renumber
+            .write_all(&vec![b'x'; MAX_RENUMBER_HEADER + 64])
+            .unwrap();
+        assert!(renumber.pending.is_empty());
+
+        let event = serde_json::json!({
+            "type": "event",
+            "event": "output",
+            "body": {"output": "hi"},
+        });
+        let event_body = serde_json::to_vec(&event).unwrap();
+        let event_frame = format!("Content-LENGTH: {}\r\n\r\n", event_body.len());
+        renumber.write_all(event_frame.as_bytes()).unwrap();
+        renumber.write_all(&event_body).unwrap();
+
+        let written = sink.0.lock().unwrap().clone();
+        let mut cursor = io::Cursor::new(written);
+        let parsed = colibri_dap::read_message(&mut cursor).unwrap();
+        assert_eq!(parsed["type"], "event");
+        assert_eq!(parsed["event"], "output");
+        assert!(parsed["seq"].as_i64().is_some());
+    }
+
+    #[test]
+    fn resolve_in_cwd_joins_relative_runner_and_preserves_absolute() {
+        assert_eq!(
+            resolve_in_cwd(Some("/work/proj"), "target/runner"),
+            PathBuf::from("/work/proj/target/runner")
+        );
+        assert_eq!(
+            resolve_in_cwd(Some("/work/proj"), "/abs/runner"),
+            PathBuf::from("/abs/runner")
+        );
+        assert_eq!(
+            resolve_in_cwd(None, "target/runner"),
+            PathBuf::from("target/runner")
+        );
+    }
 }

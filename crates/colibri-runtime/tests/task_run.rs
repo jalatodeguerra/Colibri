@@ -798,3 +798,297 @@ fn main() {
         }
     }
 }
+
+#[test]
+fn vm_shutdown_cancels_tasks_and_allows_a_second_program_to_run_tasks() {
+    within_a_minute(|| {
+        for track_leaks in [false, true] {
+            let (started_tx, started_rx) = mpsc::channel::<()>();
+            let started_tx = Arc::new(Mutex::new(started_tx));
+            let mut vm = colibri::Vm::builder()
+                .worker_threads(1)
+                .track_leaks(track_leaks)
+                .worker_setup({
+                    let started_tx = Arc::clone(&started_tx);
+                    move |vm| {
+                        let started_tx = Arc::clone(&started_tx);
+                        vm.register_fn("started", move || {
+                            let _ = started_tx.lock().unwrap().send(());
+                        })
+                        .unwrap();
+                    }
+                })
+                .build();
+            vm.register_fn("started", || {}).unwrap();
+            vm.load_source(
+                "first.colibri",
+                r#"
+fn spin_forever() {
+    started()
+    let mut n = 0
+    while true {
+        n += 1
+    }
+}
+
+fn main() {
+    let _detached = task.run(spin_forever)
+}
+"#,
+            )
+            .unwrap();
+            vm.run_main().unwrap();
+            started_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the worker task started");
+
+            // `shutdown()` cancels and drains the pool even when `track_leaks` is false,
+            // without permanently closing it.
+            vm.shutdown();
+            assert!(vm.program_image().is_none());
+
+            let out = Out::default();
+            vm.load_source(
+                "second.colibri",
+                r#"
+fn main() {
+    let v = task.run(fn() => 42).join().expect("second task")
+    if v != 42 {
+        panic("unexpected {v}")
+    }
+}
+"#,
+            )
+            .unwrap();
+            let _ = out;
+            vm.run_main().unwrap();
+            vm.run_event_loop().unwrap();
+        }
+    });
+}
+
+#[derive(Clone)]
+struct SharedTag(i64);
+
+impl colibri::HostType for SharedTag {
+    const NAME: &'static str = "SharedTag";
+    fn describe(d: &mut colibri::TypeBuilder<'_, Self>) {
+        d.shared();
+        d.method("get", [], |this: &SharedTag| this.0);
+    }
+}
+
+#[test]
+fn shared_host_class_not_in_worker_setup_fails_materialisation_cleanly() {
+    within_a_minute(|| {
+        let out = Out::default();
+        let mut vm = colibri::Vm::builder()
+            .stdout(Box::new(out.clone()))
+            .worker_threads(1)
+            .build();
+        vm.register_type::<SharedTag>().unwrap();
+        vm.register_fn("make_tag", |n: i64| SharedTag(n)).unwrap();
+        vm.load_source(
+            "main.colibri",
+            r#"
+fn main() {
+    let tag = make_tag(7)
+    let r = task.run(fn() => tag.get()).join()
+    print("{r}")
+}
+"#,
+        )
+        .unwrap();
+        vm.run_main().unwrap();
+        let text = out.text();
+        assert!(
+            text.contains("SharedTag") && text.contains("not available on this thread"),
+            "expected clean unavailable error, got: {text}"
+        );
+    });
+}
+
+#[test]
+fn destroyed_host_owned_shared_object_cannot_be_sent() {
+    within_a_minute(|| {
+        let mut vm = colibri::Vm::builder().worker_threads(1).build();
+        vm.register_type::<SharedTag>().unwrap();
+        let handle = vm.insert(SharedTag(9));
+        vm.load_source(
+            "main.colibri",
+            r#"
+let mut kept: List[SharedTag] = []
+fn keep(t: SharedTag) {
+    kept.push(t)
+}
+fn send_kept() -> int {
+    let t = kept[0]
+    return task.run(fn() => t.get()).join().expect("task")
+}
+"#,
+        )
+        .unwrap();
+        vm.get_fn::<(colibri::Handle<SharedTag>,), ()>("keep")
+            .unwrap()
+            .call(&mut vm, (handle,))
+            .unwrap();
+        vm.remove(handle).unwrap();
+
+        let err = vm
+            .get_fn::<(), i64>("send_kept")
+            .unwrap()
+            .call(&mut vm, ())
+            .expect_err("destroyed shared host object must refuse to cross");
+        let text = err.to_string();
+        assert!(
+            text.contains("was destroyed by the host"),
+            "expected host-destroyed error, got: {text}"
+        );
+    });
+}
+
+#[test]
+fn teardown_run_drops_cached_worker_isolates_before_returning() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct WorkerState(Arc<AtomicUsize>);
+    impl Drop for WorkerState {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    within_a_minute(|| {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut vm = colibri::Vm::builder()
+            .worker_threads(2)
+            .worker_setup({
+                let drops = Arc::clone(&drops);
+                move |vm| {
+                    vm.insert_state(WorkerState(Arc::clone(&drops)));
+                }
+            })
+            .build();
+        vm.load_source(
+            "main.colibri",
+            r#"
+fn main() {
+    let v = task.run(fn() => 42).join().expect("task")
+    if v != 42 { panic("bad") }
+}
+"#,
+        )
+        .unwrap();
+        vm.run_main().unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        vm.teardown_run();
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "cached worker isolate must be dropped before teardown_run returns"
+        );
+    });
+}
+
+#[test]
+fn failed_top_level_init_and_session_start_drain_worker_tasks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct WorkerState(Arc<AtomicUsize>);
+    impl Drop for WorkerState {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    within_a_minute(|| {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let started_tx = Arc::new(Mutex::new(started_tx));
+        let mut vm = colibri::Vm::builder()
+            .worker_threads(1)
+            .worker_setup({
+                let drops = Arc::clone(&drops);
+                let started_tx = Arc::clone(&started_tx);
+                move |vm| {
+                    vm.insert_state(WorkerState(Arc::clone(&drops)));
+                    let started_tx = Arc::clone(&started_tx);
+                    vm.register_fn("started", move || {
+                        let _ = started_tx.lock().unwrap().send(());
+                    })
+                    .unwrap();
+                }
+            })
+            .build();
+        vm.register_fn("started", || {}).unwrap();
+        let rx_for_host = Arc::new(Mutex::new(started_rx));
+        vm.register_fn("wait_worker_started", {
+            let rx = Arc::clone(&rx_for_host);
+            move || {
+                rx.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("worker started");
+            }
+        })
+        .unwrap();
+
+        let err = vm
+            .load_source(
+                "init_fail.colibri",
+                r#"
+fn spin_forever() {
+    started()
+    let mut n = 0
+    while true {
+        n += 1
+    }
+}
+
+fn boom() -> int {
+    wait_worker_started()
+    panic("init failed")
+    return 0
+}
+
+let _detached = task.run(spin_forever)
+let _boom = boom()
+"#,
+            )
+            .expect_err("top-level init panic must fail load_source");
+        assert!(err.to_string().contains("init failed"), "{err}");
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "failed init must drain worker task and drop cached isolate"
+        );
+
+        // Next program loads, spawns a detached worker task, and session_start drains it too.
+        vm.load_source(
+            "ok.colibri",
+            r#"
+fn spin_forever() {
+    started()
+    let mut n = 0
+    while true {
+        n += 1
+    }
+}
+
+fn main() {
+    let _detached = task.run(spin_forever)
+    wait_worker_started()
+}
+"#,
+        )
+        .unwrap();
+        vm.run_main().unwrap();
+        vm.session_start().unwrap();
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            2,
+            "session_start must drain prior worker task and drop cached isolate"
+        );
+    });
+}

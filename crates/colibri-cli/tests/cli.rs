@@ -1200,3 +1200,201 @@ fn args_check_reports_the_unknown_option_of_the_command_line() {
         "{stderr}"
     );
 }
+
+#[test]
+fn new_creates_gitignore_and_supports_lib_and_dot() {
+    let root = std::env::temp_dir().join(format!("colibri-cli-new-ux-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+
+    // `colibri new --lib <dir>` creates lib.colibri + .gitignore and passes check/test.
+    let lib_dir = root.join("my_lib");
+    std::fs::create_dir_all(&root).unwrap();
+    let out = colibri(&["new", "--lib", lib_dir.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(lib_dir.join("colibri.toml").is_file());
+    assert!(lib_dir.join("lib.colibri").is_file());
+    assert!(!lib_dir.join("main.colibri").exists());
+    let gitignore = std::fs::read_to_string(lib_dir.join(".gitignore")).unwrap();
+    assert_eq!(gitignore, "target/\n.cargo/config.toml\n");
+    let lib_src = std::fs::read_to_string(lib_dir.join("lib.colibri")).unwrap();
+    assert!(lib_src.contains("pub fn "), "{lib_src}");
+    let out = colibri(&["check", lib_dir.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let out = colibri(&["test", lib_dir.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+
+    // `colibri new .` derives package name from cwd and allows non-conflicting existing files.
+    let dot_dir = root.join("dot_pkg");
+    std::fs::create_dir_all(&dot_dir).unwrap();
+    std::fs::write(dot_dir.join("README.md"), "# dot_pkg\n").unwrap();
+    std::fs::write(dot_dir.join(".gitignore"), "custom/\n").unwrap();
+    let out = colibri_command()
+        .args(["new", "."])
+        .current_dir(&dot_dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let manifest = std::fs::read_to_string(dot_dir.join("colibri.toml")).unwrap();
+    assert!(manifest.contains("name = \"dot_pkg\""), "{manifest}");
+    assert!(dot_dir.join("main.colibri").is_file());
+    assert_eq!(
+        std::fs::read_to_string(dot_dir.join(".gitignore")).unwrap(),
+        "custom/\n"
+    );
+    let out = colibri(&["test", dot_dir.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+
+    // Refuses to overwrite existing package files.
+    let out = colibri_command()
+        .args(["new", "."])
+        .current_dir(&dot_dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fmt_diff_prints_unified_diff_without_modifying_files() {
+    let dir = temp_dir("diff");
+    let messy = write(&dir, "messy.colibri", MESSY);
+    let tidy = write(&dir, "tidy.colibri", TIDY);
+
+    let out = colibri(&[
+        "fmt",
+        "--diff",
+        messy.to_str().unwrap(),
+        tidy.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--- "), "{stdout}");
+    assert!(stdout.contains("+++ "), "{stdout}");
+    assert!(stdout.contains("-  print(1);  print(2)"), "{stdout}");
+    assert!(stdout.contains("+    print(1)"), "{stdout}");
+    assert!(stdout.contains("+    print(2)"), "{stdout}");
+    assert!(!stdout.contains("tidy.colibri"), "{stdout}");
+    assert_eq!(std::fs::read_to_string(&messy).unwrap(), MESSY);
+
+    // Exits 0 and prints nothing when already formatted.
+    let out = colibri(&["fmt", "--diff", tidy.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stdout.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clean_removes_project_cache_and_supports_dry_run() {
+    let dir = temp_dir("clean");
+    let home = dir.join("colibri_home");
+    let project = dir.join("demo");
+    write(
+        &project,
+        "colibri.toml",
+        "[package]\nname = \"clean_demo\"\n",
+    );
+    write(&project, "src/main.colibri", "fn main() {}\n");
+    let runner_dir =
+        colibri_lang::bindings::build::project_runner_dir(&home.join("runners"), &project).unwrap();
+    std::fs::create_dir_all(&runner_dir).unwrap();
+    let cache_file = runner_dir.join("runner-abc");
+    std::fs::write(&cache_file, "1234567890").unwrap();
+    // Shared target and git caches under COLIBRI_HOME must be left untouched.
+    let shared_target = write(&home, "runners/target-0.1.0/keep.bin", "shared");
+    let dot_colibri = write(&project, ".colibri/keep.txt", "keep");
+
+    // `--dry-run` reports what would be removed without deleting anything.
+    let out = colibri_command()
+        .args(["clean", "--dry-run", project.join("src").to_str().unwrap()])
+        .env("COLIBRI_HOME", &home)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("would remove"), "{stdout}");
+    assert!(stdout.contains("10 bytes"), "{stdout}");
+    assert!(cache_file.is_file());
+
+    // Without `--dry-run`, removes the project's runner cache dir and reports freed bytes.
+    let out = colibri_command()
+        .args(["clean"])
+        .current_dir(project.join("src"))
+        .env("COLIBRI_HOME", &home)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("removed"), "{stdout}");
+    assert!(stdout.contains("10 bytes freed"), "{stdout}");
+    assert!(!runner_dir.exists());
+    assert!(shared_target.is_file());
+    assert!(dot_colibri.is_file());
+
+    // Running again when the project runner cache is absent exits 0 cleanly.
+    let out = colibri_command()
+        .args(["clean", project.to_str().unwrap()])
+        .env("COLIBRI_HOME", &home)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("nothing to clean"), "{stdout}");
+
+    // Refuses to remove the cache directory when it is a symlink.
+    #[cfg(unix)]
+    {
+        let target = dir.join("real_target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), "keep").unwrap();
+        std::os::unix::fs::symlink(&target, &runner_dir).unwrap();
+        let out = colibri_command()
+            .args(["clean", project.to_str().unwrap()])
+            .env("COLIBRI_HOME", &home)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("symbolic link"), "{stderr}");
+        assert!(target.join("keep.txt").is_file());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clean_refuses_to_run_outside_a_project_and_leaves_dot_colibri_alone() {
+    let dir = temp_dir("clean-outside");
+    let installed_bin = write(&dir, ".colibri/bin/colibri", "binary");
+    let repl_history = write(&dir, ".colibri/repl_history", "print(1)\n");
+    let home_cache = write(&dir, "cache/runners/abc/runner-1", "cached");
+
+    // In CWD with no `colibri.toml` (simulating `$HOME` with `$HOME/.colibri`).
+    let out = colibri_command()
+        .args(["clean"])
+        .current_dir(&dir)
+        .env("HOME", &dir)
+        .env("COLIBRI_HOME", dir.join("cache"))
+        .output()
+        .unwrap();
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("colibri.toml"), "{stderr}");
+    assert!(installed_bin.is_file());
+    assert!(repl_history.is_file());
+    assert!(home_cache.is_file());
+
+    // With an explicit path outside a project.
+    let out = colibri_command()
+        .args(["clean", dir.to_str().unwrap()])
+        .env("HOME", &dir)
+        .env("COLIBRI_HOME", dir.join("cache"))
+        .output()
+        .unwrap();
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
+    assert!(installed_bin.is_file());
+    assert!(repl_history.is_file());
+    assert!(home_cache.is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

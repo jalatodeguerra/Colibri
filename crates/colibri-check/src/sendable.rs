@@ -187,7 +187,7 @@ impl Checker<'_> {
         ty: &Ty,
         root: Option<&str>,
         path: &mut Vec<Seg>,
-        done: &mut HashSet<String>,
+        done: &mut HashSet<Ty>,
     ) -> Result<(), NotSend> {
         let refuse = |this: &Self, path: &[Seg], refusal| {
             Err(NotSend {
@@ -237,6 +237,9 @@ impl Checker<'_> {
                     return Ok(());
                 };
                 if matches!(def.kind, TypeDefKind::HostClass) {
+                    if def.shared_host {
+                        return Ok(());
+                    }
                     return refuse(self, path, Refusal::Host(def.display_name().into_owned()));
                 }
                 // A type that holds itself (a list of its own kind) is looked at once, and one
@@ -244,7 +247,7 @@ impl Checker<'_> {
                 if done.len() >= MAX_TYPES_VISITED
                     || type_size(ty, MAX_TYPE_SIZE) > MAX_TYPE_SIZE
                     || self.out_of_stack()
-                    || !done.insert(format!("{ty:?}"))
+                    || !done.insert(ty.clone())
                 {
                     return Ok(());
                 }
@@ -337,7 +340,7 @@ impl Checker<'_> {
         self.holds_ref_walk(ty, &mut HashSet::new())
     }
 
-    fn holds_ref_walk(&self, ty: &Ty, done: &mut HashSet<String>) -> bool {
+    fn holds_ref_walk(&self, ty: &Ty, done: &mut HashSet<Ty>) -> bool {
         match ty {
             Ty::List(_) | Ty::Map(..) | Ty::Set(_) | Ty::Fn(..) | Ty::Dyn(..) => true,
             Ty::Tuple(items) => items.iter().any(|t| self.holds_ref_walk(t, done)),
@@ -352,7 +355,7 @@ impl Checker<'_> {
                 if done.len() >= MAX_TYPES_VISITED
                     || type_size(ty, MAX_TYPE_SIZE) > MAX_TYPE_SIZE
                     || self.out_of_stack()
-                    || !done.insert(format!("{ty:?}"))
+                    || !done.insert(ty.clone())
                 {
                     return false;
                 }
@@ -363,7 +366,8 @@ impl Checker<'_> {
                     .zip(args.iter().cloned())
                     .collect();
                 match &def.kind {
-                    TypeDefKind::Class { .. } | TypeDefKind::HostClass => true,
+                    TypeDefKind::Class { .. } => true,
+                    TypeDefKind::HostClass => !def.shared_host,
                     TypeDefKind::Struct { fields } => fields
                         .iter()
                         .any(|f| self.holds_ref_walk(&f.ty.subst(&map), done)),
@@ -551,5 +555,73 @@ fn subject_of(bad: &NotSend, whole: &str) -> String {
         format!("`{}` of {whole}", bad.path)
     } else {
         format!("`{}`", bad.path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decls::TypeExtra;
+    use crate::hir::{FieldDef, TypeDef};
+    use crate::host::HostEnv;
+    use crate::types::{IntTy, ParamId, TyVar};
+
+    #[test]
+    fn ty_hash_and_eq_deduplicate_in_hash_set() {
+        let mut set: HashSet<Ty> = HashSet::new();
+        assert!(set.insert(Ty::INT));
+        assert!(!set.insert(Ty::Int(IntTy::I64)));
+        assert!(set.insert(Ty::Param(ParamId(1), "T".into())));
+        assert!(!set.insert(Ty::Param(ParamId(1), "T".into())));
+        assert!(set.insert(Ty::Infer(TyVar(0))));
+        assert!(!set.insert(Ty::Infer(TyVar(0))));
+        let nested = Ty::Adt(TypeId(100), vec![Ty::List(Box::new(Ty::Str))]);
+        assert!(set.insert(nested.clone()));
+        assert!(!set.insert(nested));
+    }
+
+    #[test]
+    fn recursive_adt_deduplicates_via_ty_hash_set() {
+        let host = HostEnv::new();
+        let mut ck = Checker::new(&[], &[], &host, crate::DEFAULT_STACK_BUDGET);
+        let id = TypeId(ck.types.len() as u32);
+        let span = ck.file.span;
+        // Self-referential struct: `struct Node { value: int, next: Node? }`
+        let self_ty = Ty::Adt(id, Vec::new());
+        ck.types.push(TypeDef {
+            name: "Node".to_string(),
+            span,
+            params: Vec::new(),
+            module: None,
+            open: false,
+            shared_host: false,
+            kind: TypeDefKind::Struct {
+                fields: vec![
+                    FieldDef {
+                        name: "value".to_string(),
+                        ty: Ty::INT,
+                        span,
+                        weak: false,
+                        default: None,
+                        rename: None,
+                        skip: false,
+                        skip_none: false,
+                    },
+                    FieldDef {
+                        name: "next".to_string(),
+                        ty: Ty::Option(Box::new(self_ty.clone())),
+                        span,
+                        weak: false,
+                        default: None,
+                        rename: None,
+                        skip: false,
+                        skip_none: false,
+                    },
+                ],
+            },
+        });
+        ck.type_extra.push(TypeExtra::default());
+        assert!(ck.sendable(&self_ty, None).is_ok());
+        assert!(!ck.holds_reference(&self_ty));
     }
 }

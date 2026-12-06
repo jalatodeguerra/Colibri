@@ -53,9 +53,9 @@ impl Parser<'_> {
             | TokenKind::Extern
             | TokenKind::Type
             | TokenKind::At
-            | TokenKind::Pub => true,
+            | TokenKind::Pub
+            | TokenKind::Test => true,
             TokenKind::Fn => matches!(self.nth(1), TokenKind::Ident(_)),
-            TokenKind::Test => matches!(self.nth(1), TokenKind::Str(_)),
             _ => false,
         }
     }
@@ -278,9 +278,19 @@ impl Parser<'_> {
         let body = if self.at(&TokenKind::LBrace) {
             Some(FnBody::Block(self.parse_block()?))
         } else if self.eat(&TokenKind::FatArrow) {
-            Some(FnBody::Expr(
-                self.with_struct_mode(false, |p| p.parse_expr())?,
-            ))
+            if self.at(&TokenKind::LBrace) && self.brace_is_block() {
+                let diag = Diagnostic::error(
+                    "a function body with statements is not written after `=>`",
+                    self.found_span(),
+                )
+                .with_hint("after `=>` a `{` starts a map literal; write the function as `fn name(...) { ... }` (no `=>`), with `return` for the result");
+                self.report(diag);
+                Some(FnBody::Block(self.parse_block()?))
+            } else {
+                Some(FnBody::Expr(
+                    self.with_struct_mode(false, |p| p.parse_expr())?,
+                ))
+            }
         } else if body_rule == Body::Optional {
             None
         } else {
@@ -450,7 +460,7 @@ impl Parser<'_> {
         let doc = self.docs_before(first);
         let attrs = self.parse_attrs()?;
         let public = self.eat(&TokenKind::Pub);
-        let name = self.expect_ident("a field name")?;
+        let name = self.expect_field_ident("a field name")?;
         if !self.at(&TokenKind::Colon) {
             let message = format!(
                 "expected `:` and a type after field `{}`, found {}",
@@ -513,11 +523,10 @@ impl Parser<'_> {
         }
         let name = self.expect_ident("a variant name")?;
         let payload = if self.eat(&TokenKind::LParen) {
-            let named =
-                matches!(self.kind(), TokenKind::Ident(_)) && *self.nth(1) == TokenKind::Colon;
+            let named = super::is_field_ident(self.kind()) && *self.nth(1) == TokenKind::Colon;
             if named {
                 VariantPayload::Named(self.parse_comma_list(&TokenKind::RParen, |p| {
-                    let name = p.expect_ident("a field name")?;
+                    let name = p.expect_field_ident("a field name")?;
                     p.expect(&TokenKind::Colon)?;
                     let ty = p.parse_type()?;
                     Ok(VariantField { name, ty })
@@ -553,10 +562,14 @@ impl Parser<'_> {
 
     /// `impl Type`, `impl Iface for Type` and `impl[T] Iface for List[T]`.
     ///
-    /// A `[` directly after `impl` always opens generic parameters.
+    /// A `[` directly after `impl` opens generic parameters unless it is an array type `[T; N]`.
     fn parse_impl(&mut self) -> PResult<ImplDecl> {
         self.bump();
-        let generics = self.parse_generics_opt()?;
+        let generics = if self.at(&TokenKind::LBracket) && !self.bracket_has_semi() {
+            self.parse_generics_opt()?
+        } else {
+            Vec::new()
+        };
         let first = self.parse_type()?;
         let (interface, target) = if self.eat(&TokenKind::For) {
             (Some(first), self.parse_type()?)
@@ -617,7 +630,15 @@ impl Parser<'_> {
         while self.eat(&TokenKind::Dot) {
             if self.at(&TokenKind::LBrace) {
                 let names = self.parse_braced("imported names", |p| {
-                    let name = p.expect_ident("a name to import")?;
+                    let name = if p.at(&TokenKind::SelfKw) {
+                        let span = p.bump().span;
+                        Ident {
+                            name: "self".to_string(),
+                            span,
+                        }
+                    } else {
+                        p.expect_ident("a name to import")?
+                    };
                     let alias = if p.eat(&TokenKind::As) {
                         Some(p.expect_ident("a name after `as`")?)
                     } else {

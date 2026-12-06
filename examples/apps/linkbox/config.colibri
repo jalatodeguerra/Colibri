@@ -86,11 +86,9 @@ pub fn load(flag: fn(str) -> str?, env: fn(str) -> str?, help: bool) -> Result[C
         token: setting(flag, env, "token", ""),
         base_url: check_base_url(setting(flag, env, "base-url", ""))?,
         log_level: setting(flag, env, "log-level", defaults.log_level),
-        max_limit: str
-            .parse_int(setting(flag, env, "max-limit", "{defaults.max_limit}"))
+        max_limit: str.parse_int(setting(flag, env, "max-limit", "{defaults.max_limit}"))
             .context("--max-limit must be a whole number")?,
-        grace: str
-            .parse_float(setting(flag, env, "grace", "{defaults.grace}"))
+        grace: str.parse_float(setting(flag, env, "grace", "{defaults.grace}"))
             .context("--grace must be a number of seconds")?,
         help: help,
     }

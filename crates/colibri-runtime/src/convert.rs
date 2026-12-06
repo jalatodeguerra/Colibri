@@ -48,6 +48,29 @@ impl Value {
             _ => None,
         }
     }
+
+    /// The `i`th payload field of an enum value.
+    pub fn variant_field(&self, i: usize) -> Option<Value> {
+        match &*self.0.unsugar() {
+            Inner::Enum(e) => e.payload.get(i).cloned().map(Value),
+            _ => None,
+        }
+    }
+
+    /// The number of payload fields on an enum value.
+    pub fn variant_payload_len(&self) -> Option<usize> {
+        match &*self.0.unsugar() {
+            Inner::Enum(e) => Some(e.payload.len()),
+            _ => None,
+        }
+    }
+
+    /// Enters one level of `FromColibri` recursion, failing cleanly when the depth limit is
+    /// exceeded (used by `#[colibri::export(value)]` generated implementations).
+    #[doc(hidden)]
+    pub fn enter_convert_depth() -> Result<impl Drop, Error> {
+        enter_convert_depth()
+    }
 }
 
 /// What a [`Value`] holds, one level deep: the shape a host function that works on any type
@@ -262,6 +285,33 @@ pub trait Args {
 
 pub(crate) fn wrong(expected: &TypeDesc, got: &Inner) -> Error {
     Error::Convert(format!("expected a `{expected}` value, got {got:?}"))
+}
+
+const MAX_CONVERT_DEPTH: usize = 128;
+
+std::thread_local! {
+    static CONVERT_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) struct ConvertDepthGuard;
+
+impl Drop for ConvertDepthGuard {
+    fn drop(&mut self) {
+        CONVERT_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+pub(crate) fn enter_convert_depth() -> Result<ConvertDepthGuard, Error> {
+    CONVERT_DEPTH.with(|d| {
+        let depth = d.get();
+        if depth >= MAX_CONVERT_DEPTH {
+            return Err(Error::Convert(format!(
+                "value is nested too deeply to convert (limit is {MAX_CONVERT_DEPTH} levels)"
+            )));
+        }
+        d.set(depth + 1);
+        Ok(ConvertDepthGuard)
+    })
 }
 
 macro_rules! scalar {
@@ -538,6 +588,7 @@ impl<T: FromColibri> FromColibri for Vec<T> {
         TypeDesc::List(Box::new(T::ty(reg)))
     }
     fn from_colibri(value: &Value, cx: &mut Cx<'_>) -> Result<Self, Error> {
+        let _depth = enter_convert_depth()?;
         match &value.0 {
             Inner::List(list) => list
                 .snapshot()
@@ -564,6 +615,7 @@ impl<T: FromColibri> FromColibri for Option<T> {
         TypeDesc::Option(Box::new(T::ty(reg)))
     }
     fn from_colibri(value: &Value, cx: &mut Cx<'_>) -> Result<Self, Error> {
+        let _depth = enter_convert_depth()?;
         match &*value.0.unsugar() {
             Inner::Enum(e) if e.variant == VARIANT_NONE => Ok(None),
             Inner::Enum(e) if e.variant == VARIANT_SOME => match e.payload.first() {
@@ -686,6 +738,7 @@ impl<T: FromColibri> FromColibri for Result<T, String> {
         TypeDesc::Result(Box::new(T::ty(reg)))
     }
     fn from_colibri(value: &Value, cx: &mut Cx<'_>) -> Result<Self, Error> {
+        let _depth = enter_convert_depth()?;
         match &value.0 {
             Inner::Enum(e) if e.variant == VARIANT_OK => match e.payload.first() {
                 Some(inner) => Ok(Ok(T::from_colibri(&Value(inner.clone()), cx)?)),
@@ -715,6 +768,7 @@ macro_rules! tuples {
                 TypeDesc::Tuple(vec![$($name::ty(reg)),+])
             }
             fn from_colibri(value: &Value, cx: &mut Cx<'_>) -> Result<Self, Error> {
+                let _depth = enter_convert_depth()?;
                 match &value.0 {
                     Inner::Tuple(items) => Ok(($(
                         $name::from_colibri(
@@ -766,6 +820,7 @@ impl<K: FromColibri + Ord, V: FromColibri> FromColibri for BTreeMap<K, V> {
         TypeDesc::Map(Box::new(K::ty(reg)), Box::new(V::ty(reg)))
     }
     fn from_colibri(value: &Value, cx: &mut Cx<'_>) -> Result<Self, Error> {
+        let _depth = enter_convert_depth()?;
         match &value.0 {
             Inner::Map(map) => map
                 .snapshot()

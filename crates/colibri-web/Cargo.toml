@@ -18,3 +18,6 @@ colibri-pack = { path = "../colibri-pack" }
 [dev-dependencies]
 # Reads the `// expect:` lines of a golden test, which are what the web goldens must print.
 colibri-lang = { path = "../colibri-cli" }
+
+[lints]
+workspace = true

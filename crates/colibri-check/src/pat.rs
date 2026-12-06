@@ -69,8 +69,8 @@ impl FnCtx<'_, '_> {
             AstPat::Range { lo, hi, inclusive } => {
                 self.range_pat(lo.as_ref(), hi.as_ref(), *inclusive, expected, span)
             }
-            AstPat::Variant { path, args } => {
-                self.variant_pat(path, args.as_deref(), expected, cx, span)
+            AstPat::Variant { path, args, rest } => {
+                self.variant_pat(path, args.as_deref(), *rest, expected, cx, span)
             }
             AstPat::Tuple(items) => self.tuple_pat(items, expected, cx, span),
             AstPat::Struct { path, fields, rest } => {
@@ -827,7 +827,8 @@ impl FnCtx<'_, '_> {
     fn variant_pat(
         &mut self,
         path: &ast::PatPath,
-        args: Option<&[ast::Pat]>,
+        args: Option<&[ast::VariantPatArg]>,
+        rest: bool,
         expected: &Ty,
         cx: &mut PatCx,
         span: Span,
@@ -835,7 +836,7 @@ impl FnCtx<'_, '_> {
         let path = &self.qualify_pat_path(path);
         let fallback = |this: &mut Self, cx: &mut PatCx| {
             for a in args.unwrap_or_default() {
-                this.check_pat(a, &Ty::Error, cx);
+                this.check_pat(&a.pat, &Ty::Error, cx);
             }
             this.pat(PatKind::Wild, expected, span)
         };
@@ -927,36 +928,134 @@ impl FnCtx<'_, '_> {
         }
         self.ck.note_ref(at, decl);
         let expected_args = variant.fields.len();
-        let given = args.map_or(0, <[ast::Pat]>::len);
-        if given != expected_args {
-            let plural = if expected_args == 1 { "" } else { "s" };
-            let message = if expected_args == 0 {
-                format!("`{tname}.{}` carries no data", variant.name)
+        let given_args = args.unwrap_or_default();
+        let has_named = given_args.iter().any(|a| a.name.is_some());
+        let has_positional = given_args.iter().any(|a| a.name.is_none());
+        let subs = if has_named {
+            if !variant.named {
+                if expected_args == 0 {
+                    self.ck.report(
+                        Diagnostic::error(
+                            format!("`{tname}.{}` carries no data", variant.name),
+                            span,
+                        )
+                        .with_hint(format!("write `{}` without parentheses", variant.name)),
+                    );
+                } else if let Some(named) = given_args.iter().find_map(|a| a.name.as_ref()) {
+                    self.ck.report(
+                        Diagnostic::error(
+                            format!("`{tname}.{}` does not have named fields", variant.name),
+                            named.span,
+                        )
+                        .with_hint("match its payload positionally without field names"),
+                    );
+                }
+                return fallback(self, cx);
+            }
+            if has_positional {
+                self.ck.report(
+                    Diagnostic::error(
+                        "cannot mix positional and named fields in a variant pattern",
+                        span,
+                    )
+                    .with_hint("either name every field, or match all fields positionally"),
+                );
+                return fallback(self, cx);
+            }
+            let mut subs: Vec<Option<Pat>> = variant.fields.iter().map(|_| None).collect();
+            let mut had_field_error = false;
+            for a in given_args {
+                let fname = a.name.as_ref().expect("checked all args have names");
+                let Some(i) = variant.fields.iter().position(|f| f.name == fname.name) else {
+                    had_field_error = true;
+                    self.check_pat(&a.pat, &Ty::Error, cx);
+                    let names: Vec<String> =
+                        variant.fields.iter().map(|f| f.name.clone()).collect();
+                    let mut diag = Diagnostic::error(
+                        format!("`{tname}.{}` has no field `{}`", variant.name, fname.name),
+                        fname.span,
+                    );
+                    if let Some(hint) = Checker::did_you_mean(&fname.name, &names) {
+                        diag = diag.with_hint(hint);
+                    }
+                    self.ck.report(diag);
+                    continue;
+                };
+                if subs[i].is_some() {
+                    had_field_error = true;
+                    self.ck.report(Diagnostic::error(
+                        format!("the field `{}` appears twice in this pattern", fname.name),
+                        fname.span,
+                    ));
+                    self.check_pat(&a.pat, &Ty::Error, cx);
+                    continue;
+                }
+                subs[i] = Some(self.check_pat(&a.pat, &variant.fields[i].ty, cx));
+            }
+            let missing: Vec<&str> = variant
+                .fields
+                .iter()
+                .zip(&subs)
+                .filter(|(_, s)| s.is_none())
+                .map(|(f, _)| f.name.as_str())
+                .collect();
+            if !rest && !had_field_error && !missing.is_empty() {
+                let list: Vec<String> = missing.iter().map(|m| format!("`{m}`")).collect();
+                self.ck.report(
+                    Diagnostic::error(
+                        format!("this pattern does not mention {}", list.join(", ")),
+                        span,
+                    )
+                    .with_hint(format!(
+                        "add `{}: _`, or `..` to ignore the other fields",
+                        missing[0]
+                    )),
+                );
+            }
+            subs.into_iter()
+                .zip(&variant.fields)
+                .map(|(s, f)| s.unwrap_or_else(|| self.pat(PatKind::Wild, &f.ty, span)))
+                .collect()
+        } else {
+            let given = given_args.len();
+            let wrong_arity = if rest {
+                given > expected_args
             } else {
-                format!(
-                    "`{tname}.{}` carries {expected_args} value{plural}, but the pattern has {given}",
-                    variant.name
-                )
+                given != expected_args
             };
-            let hint = if expected_args == 0 {
-                format!("write `{}` without parentheses", variant.name)
-            } else {
-                format!(
-                    "write `{}({})`",
-                    variant.name,
-                    vec!["_"; expected_args].join(", ")
-                )
-            };
-            self.ck
-                .report(Diagnostic::error(message, span).with_hint(hint));
-            return fallback(self, cx);
-        }
-        let subs = args
-            .unwrap_or_default()
-            .iter()
-            .zip(&variant.fields)
-            .map(|(a, f)| self.check_pat(a, &f.ty, cx))
-            .collect();
+            if wrong_arity {
+                let plural = if expected_args == 1 { "" } else { "s" };
+                let message = if expected_args == 0 {
+                    format!("`{tname}.{}` carries no data", variant.name)
+                } else {
+                    format!(
+                        "`{tname}.{}` carries {expected_args} value{plural}, but the pattern has {given}",
+                        variant.name
+                    )
+                };
+                let hint = if expected_args == 0 {
+                    format!("write `{}` without parentheses", variant.name)
+                } else {
+                    format!(
+                        "write `{}({})`",
+                        variant.name,
+                        vec!["_"; expected_args].join(", ")
+                    )
+                };
+                self.ck
+                    .report(Diagnostic::error(message, span).with_hint(hint));
+                return fallback(self, cx);
+            }
+            let mut subs: Vec<Pat> = given_args
+                .iter()
+                .zip(&variant.fields)
+                .map(|(a, f)| self.check_pat(&a.pat, &f.ty, cx))
+                .collect();
+            for f in &variant.fields[given..] {
+                subs.push(self.pat(PatKind::Wild, &f.ty, span));
+            }
+            subs
+        };
         self.pat(
             PatKind::Variant {
                 ty: enum_id,

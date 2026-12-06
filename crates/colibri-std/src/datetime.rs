@@ -157,10 +157,14 @@ impl DateTime {
 
     /// The fields of an instant seen at `offset`. `None` when the year is out of range.
     fn from_unix_nanos(nanos: i128, offset: i64) -> Option<DateTime> {
-        let local = nanos + i128::from(offset) * NANOS;
+        let local = nanos.checked_add(i128::from(offset) * NANOS)?;
         let secs = local.div_euclid(NANOS);
         let nano = local.rem_euclid(NANOS) as i64;
         let days = i64::try_from(secs.div_euclid(86_400)).ok()?;
+        // Reject out-of-range day counts before `civil_from_days` adds `719_468`.
+        if !(-4_000_000..=4_000_000).contains(&days) {
+            return None;
+        }
         let in_day = secs.rem_euclid(86_400) as i64;
         let (year, month, day) = civil_from_days(days);
         if !(MIN_YEAR..=MAX_YEAR).contains(&year) {
@@ -214,7 +218,7 @@ const WEEKDAYS: [&str; 7] = [
 
 fn offset_text(offset: i64, colon: bool) -> String {
     let sign = if offset < 0 { '-' } else { '+' };
-    let a = offset.abs();
+    let a = offset.unsigned_abs();
     let (h, m) = (a / 3600, a / 60 % 60);
     if colon {
         format!("{sign}{h:02}:{m:02}")
@@ -225,6 +229,7 @@ fn offset_text(offset: i64, colon: bool) -> String {
 
 /// `format`: strftime-like. `Err` names a specifier it does not know.
 fn format(dt: &DateTime, pattern: &str) -> Result<String, String> {
+    let dt = dt.clone().validated()?;
     let mut out = String::new();
     let mut chars = pattern.chars();
     while let Some(c) = chars.next() {
@@ -728,9 +733,15 @@ fn local_offset_at(state: &State, unix: i64) -> i64 {
 }
 
 #[cfg(unix)]
-#[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+#[allow(
+    clippy::unnecessary_cast,
+    clippy::useless_conversion,
+    irrefutable_let_patterns
+)]
 fn system_offset(unix: i64) -> i64 {
-    let t = unix as libc::time_t;
+    let Ok(t) = libc::time_t::try_from(unix) else {
+        return 0;
+    };
     // SAFETY: `tm` is plain data that `localtime_r` fills in; `t` outlives the call. The
     // reentrant variant keeps no global state of ours.
     unsafe {
@@ -804,9 +815,23 @@ fn system_offset(_unix: i64) -> i64 {
 }
 
 fn out_of_range(cx: &mut Ctx, what: &str) -> ! {
+    out_of_range_at(cx, &format!("datetime.{what}"))
+}
+
+fn out_of_range_at(cx: &mut Ctx, who: &str) -> ! {
     cx.raise(format!(
-        "datetime.{what}: the result is outside the years {MIN_YEAR} to {MAX_YEAR}"
+        "{who}: the result is outside the years {MIN_YEAR} to {MAX_YEAR}"
     ))
+}
+
+fn check_dt(cx: &mut Ctx, what: &str, dt: DateTime) -> DateTime {
+    check_dt_at(cx, &format!("datetime.{what}"), &dt)
+}
+
+fn check_dt_at(cx: &mut Ctx, who: &str, dt: &DateTime) -> DateTime {
+    dt.clone()
+        .validated()
+        .unwrap_or_else(|e| cx.raise(format!("{who}: {e}")))
 }
 
 /// Unix seconds as a float to nanoseconds: the whole seconds and the fraction apart, so that
@@ -817,14 +842,52 @@ fn unix_float_nanos(seconds: f64) -> i128 {
 }
 
 /// Seconds to nanoseconds, rejecting what is not a time span.
-fn span_nanos(cx: &mut Ctx, what: &str, seconds: f64) -> i128 {
+fn span_nanos(cx: &mut Ctx, who: &str, seconds: f64) -> i128 {
     let nanos = (seconds * 1e9).round();
     if !seconds.is_finite() || nanos.abs() > 4e20 {
         cx.raise(format!(
-            "datetime.{what}: {seconds} is not a number of seconds that fits a date (it must be finite and within about 10000 years)"
+            "{who}: {seconds} is not a number of seconds that fits a date (it must be finite and within about 10000 years)"
         ));
     }
     nanos as i128
+}
+
+fn dt_to_local(cx: &mut Ctx, who: &str, dt: &DateTime) -> DateTime {
+    let dt = check_dt_at(cx, who, dt);
+    let nanos = dt.unix_nanos();
+    let secs = i64::try_from(nanos.div_euclid(NANOS)).unwrap_or(0);
+    let offset = cx
+        .state_mut::<State>()
+        .map_or(0, |s| local_offset_at(s, secs));
+    DateTime::from_unix_nanos(nanos, offset).unwrap_or_else(|| out_of_range_at(cx, who))
+}
+
+fn dt_with_offset(cx: &mut Ctx, who: &str, dt: &DateTime, seconds: i64) -> DateTime {
+    let dt = check_dt_at(cx, who, dt);
+    if seconds.unsigned_abs() > MAX_OFFSET as u64 {
+        cx.raise(format!(
+            "{who}: the offset {seconds} is not within a day (86399 seconds either way)"
+        ));
+    }
+    DateTime::from_unix_nanos(dt.unix_nanos(), seconds).unwrap_or_else(|| out_of_range_at(cx, who))
+}
+
+fn dt_add_seconds(cx: &mut Ctx, who: &str, dt: &DateTime, seconds: f64) -> DateTime {
+    let dt = check_dt_at(cx, who, dt);
+    let span = span_nanos(cx, who, seconds);
+    dt.unix_nanos()
+        .checked_add(span)
+        .and_then(|nanos| DateTime::from_unix_nanos(nanos, dt.offset))
+        .unwrap_or_else(|| out_of_range_at(cx, who))
+}
+
+fn dt_add_days(cx: &mut Ctx, who: &str, dt: &DateTime, days: i64) -> DateTime {
+    let dt = check_dt_at(cx, who, dt);
+    let span = i128::from(days) * 86_400 * NANOS;
+    dt.unix_nanos()
+        .checked_add(span)
+        .and_then(|nanos| DateTime::from_unix_nanos(nanos, dt.offset))
+        .unwrap_or_else(|| out_of_range_at(cx, who))
 }
 
 /// The wall clock as (whole seconds, nanoseconds).
@@ -842,6 +905,64 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     m.register_const_float("HOUR", 3600.0)?;
     m.register_const_float("DAY", 86_400.0)?;
     m.register_const_float("WEEK", 604_800.0)?;
+
+    m.register_value_methods_with::<DateTime>(|d| {
+        d.method("to_iso", [], |cx: &mut Ctx, dt: &DateTime| {
+            to_iso(&check_dt_at(cx, "DateTime.to_iso", dt))
+        });
+        d.method(
+            "format",
+            ["pattern"],
+            |cx: &mut Ctx, dt: &DateTime, pattern: String| {
+                format(dt, &pattern).unwrap_or_else(|e| cx.raise(format!("DateTime.format: {e}")))
+            },
+        );
+        d.method("to_unix", [], |cx: &mut Ctx, dt: &DateTime| {
+            check_dt_at(cx, "DateTime.to_unix", dt).unix_nanos() as f64 / 1e9
+        });
+        d.method("to_utc", [], |cx: &mut Ctx, dt: &DateTime| {
+            let dt = check_dt_at(cx, "DateTime.to_utc", dt);
+            DateTime::from_unix_nanos(dt.unix_nanos(), 0)
+                .unwrap_or_else(|| out_of_range_at(cx, "DateTime.to_utc"))
+        });
+        d.method("to_local", [], |cx: &mut Ctx, dt: &DateTime| {
+            dt_to_local(cx, "DateTime.to_local", dt)
+        });
+        d.method(
+            "with_offset",
+            ["seconds"],
+            |cx: &mut Ctx, dt: &DateTime, seconds: i64| {
+                dt_with_offset(cx, "DateTime.with_offset", dt, seconds)
+            },
+        );
+        d.method(
+            "add_seconds",
+            ["seconds"],
+            |cx: &mut Ctx, dt: &DateTime, seconds: f64| {
+                dt_add_seconds(cx, "DateTime.add_seconds", dt, seconds)
+            },
+        );
+        d.method(
+            "add_days",
+            ["days"],
+            |cx: &mut Ctx, dt: &DateTime, days: i64| dt_add_days(cx, "DateTime.add_days", dt, days),
+        );
+        d.method(
+            "diff",
+            ["other"],
+            |cx: &mut Ctx, a: &DateTime, b: DateTime| {
+                let a = check_dt_at(cx, "DateTime.diff", a);
+                let b = check_dt_at(cx, "DateTime.diff", &b);
+                (a.unix_nanos() - b.unix_nanos()) as f64 / 1e9
+            },
+        );
+        d.method("weekday", [], |cx: &mut Ctx, dt: &DateTime| {
+            check_dt_at(cx, "DateTime.weekday", dt).weekday()
+        });
+        d.method("day_of_year", [], |cx: &mut Ctx, dt: &DateTime| {
+            check_dt_at(cx, "DateTime.day_of_year", dt).day_of_year()
+        });
+    })?;
 
     // The wall clock is machine state, so reading it needs `clock` (like `time.unix`; `os` implies it).
     needs(
@@ -892,53 +1013,56 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             DateTime::from_unix_nanos(nanos, 0).unwrap_or_else(|| out_of_range(cx, "from_unix"))
         }),
     )?;
-    plain(m.register_fn_named("to_unix", ["dt"], |dt: DateTime| {
-        dt.unix_nanos() as f64 / 1e9
-    }))?;
+    plain(
+        m.register_fn_named("to_unix", ["dt"], |cx: &mut Ctx, dt: DateTime| {
+            check_dt(cx, "to_unix", dt).unix_nanos() as f64 / 1e9
+        }),
+    )?;
     // The same instant written in UTC, in the local time zone, or at a given offset.
-    plain(m.register_fn_named("to_utc", ["dt"], |dt: DateTime| {
-        DateTime::from_unix_nanos(dt.unix_nanos(), 0).unwrap_or(dt)
-    }))?;
+    plain(
+        m.register_fn_named("to_utc", ["dt"], |cx: &mut Ctx, dt: DateTime| {
+            let dt = check_dt(cx, "to_utc", dt);
+            DateTime::from_unix_nanos(dt.unix_nanos(), 0)
+                .unwrap_or_else(|| out_of_range(cx, "to_utc"))
+        }),
+    )?;
     plain(
         m.register_fn_named("to_local", ["dt"], |cx: &mut Ctx, dt: DateTime| {
-            let nanos = dt.unix_nanos();
-            let secs = i64::try_from(nanos.div_euclid(NANOS)).unwrap_or(0);
-            let offset = cx
-                .state_mut::<State>()
-                .map_or(0, |s| local_offset_at(s, secs));
-            DateTime::from_unix_nanos(nanos, offset).unwrap_or_else(|| out_of_range(cx, "to_local"))
+            dt_to_local(cx, "datetime.to_local", &dt)
         }),
     )?;
     plain(m.register_fn_named(
         "with_offset",
         ["dt", "seconds"],
         |cx: &mut Ctx, dt: DateTime, seconds: i64| {
-            if seconds.abs() > MAX_OFFSET {
-                cx.raise(format!(
-                    "datetime.with_offset: the offset {seconds} is not within a day (86399 seconds either way)"
-                ));
-            }
-            DateTime::from_unix_nanos(dt.unix_nanos(), seconds)
-                .unwrap_or_else(|| out_of_range(cx, "with_offset"))
+            dt_with_offset(cx, "datetime.with_offset", &dt, seconds)
         },
     ))?;
     plain(m.register_fn_named(
         "add",
         ["dt", "seconds"],
-        |cx: &mut Ctx, dt: DateTime, seconds: f64| {
-            let span = span_nanos(cx, "add", seconds);
-            DateTime::from_unix_nanos(dt.unix_nanos() + span, dt.offset)
-                .unwrap_or_else(|| out_of_range(cx, "add"))
-        },
+        |cx: &mut Ctx, dt: DateTime, seconds: f64| dt_add_seconds(cx, "datetime.add", &dt, seconds),
     ))?;
     // Seconds from `b` to `a`: positive when `a` is later.
-    plain(
-        m.register_fn_named("diff", ["a", "b"], |a: DateTime, b: DateTime| {
+    plain(m.register_fn_named(
+        "diff",
+        ["a", "b"],
+        |cx: &mut Ctx, a: DateTime, b: DateTime| {
+            let a = check_dt(cx, "diff", a);
+            let b = check_dt(cx, "diff", b);
             (a.unix_nanos() - b.unix_nanos()) as f64 / 1e9
+        },
+    ))?;
+    plain(
+        m.register_fn_named("weekday", ["dt"], |cx: &mut Ctx, dt: DateTime| {
+            check_dt(cx, "weekday", dt).weekday()
         }),
     )?;
-    plain(m.register_fn_named("weekday", ["dt"], |dt: DateTime| dt.weekday()))?;
-    plain(m.register_fn_named("day_of_year", ["dt"], |dt: DateTime| dt.day_of_year()))?;
+    plain(
+        m.register_fn_named("day_of_year", ["dt"], |cx: &mut Ctx, dt: DateTime| {
+            check_dt(cx, "day_of_year", dt).day_of_year()
+        }),
+    )?;
     plain(m.register_fn_named("is_leap_year", ["year"], is_leap))?;
     plain(m.register_fn_named(
         "days_in_month",
@@ -967,7 +1091,11 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
                 .map_err(|e| e.into_error(|m| format!("cannot parse `{text}` as `{pattern}`: {m}")))
         },
     ))?;
-    plain(m.register_fn_named("to_iso", ["dt"], |dt: DateTime| to_iso(&dt)))?;
+    plain(
+        m.register_fn_named("to_iso", ["dt"], |cx: &mut Ctx, dt: DateTime| {
+            to_iso(&check_dt(cx, "to_iso", dt))
+        }),
+    )?;
     plain(m.register_fn_named("parse_iso", ["text"], |text: String| {
         parse_iso(&text).map_err(|e| e.into_error(str::to_string))
     }))?;
@@ -1083,6 +1211,95 @@ mod tests {
         assert!(parse_iso("2024-01-01T25:00:00Z").is_err());
     }
 
+    #[test]
+    fn invalid_datetime_fields_and_extreme_offsets_do_not_panic() {
+        // `offset_text` uses `unsigned_abs()` so `i64::MIN` does not overflow.
+        let _ = offset_text(i64::MIN, true);
+        // Out-of-range month in `format` returns `Err` instead of OOB indexing `MONTHS`.
+        let bad_month = dt(2024, 99, 1, 0, 0, 0);
+        assert!(format(&bad_month, "%B").is_err());
+        assert!(format(&bad_month, "%b").is_err());
+        assert!(format(&bad_month, "%A").is_err());
+
+        // Through the VM: `with_offset(dt, i64::MIN)` and `DateTime { month: 99, ... }` raise
+        // clean Colibri panics instead of Rust overflow / OOB panics.
+        let mut vm = Vm::builder().stdout(Box::new(std::io::sink())).build();
+        crate::install(&mut vm).unwrap();
+        vm.load_source(
+            "app/main.colibri",
+            r#"import datetime
+fn bad_offset() -> str {
+    let d = datetime.from_unix(0.0)
+    return datetime.to_iso(datetime.with_offset(d, -9223372036854775807 - 1))
+}
+fn bad_month() -> str {
+    let d = datetime.DateTime { year: 2024, month: 99, day: 1, hour: 0, minute: 0, second: 0, nanosecond: 0, offset: 0 }
+    return datetime.format(d, "%B")
+}
+fn bad_unix() -> float {
+    let d = datetime.DateTime { year: 2024, month: 99, day: 1, hour: 0, minute: 0, second: 0, nanosecond: 0, offset: 0 }
+    return datetime.to_unix(d)
+}
+fn bad_weekday() -> int {
+    let d = datetime.DateTime { year: 2024, month: 99, day: 1, hour: 0, minute: 0, second: 0, nanosecond: 0, offset: 0 }
+    return datetime.weekday(d)
+}
+fn bad_doy() -> int {
+    let d = datetime.DateTime { year: 2024, month: 99, day: 1, hour: 0, minute: 0, second: 0, nanosecond: 0, offset: 0 }
+    return datetime.day_of_year(d)
+}
+"#,
+        )
+        .unwrap();
+        let e1 = vm
+            .get_fn::<(), String>("bad_offset")
+            .unwrap()
+            .call(&mut vm, ())
+            .unwrap_err()
+            .render(false);
+        assert!(e1.contains("datetime.with_offset: the offset"), "{e1}");
+        let e2 = vm
+            .get_fn::<(), String>("bad_month")
+            .unwrap()
+            .call(&mut vm, ())
+            .unwrap_err()
+            .render(false);
+        assert!(
+            e2.contains("datetime.format:") && e2.contains("month 99"),
+            "{e2}"
+        );
+        let e3 = vm
+            .get_fn::<(), f64>("bad_unix")
+            .unwrap()
+            .call(&mut vm, ())
+            .unwrap_err()
+            .render(false);
+        assert!(
+            e3.contains("datetime.to_unix:") && e3.contains("month 99"),
+            "{e3}"
+        );
+        let e4 = vm
+            .get_fn::<(), i64>("bad_weekday")
+            .unwrap()
+            .call(&mut vm, ())
+            .unwrap_err()
+            .render(false);
+        assert!(
+            e4.contains("datetime.weekday:") && e4.contains("month 99"),
+            "{e4}"
+        );
+        let e5 = vm
+            .get_fn::<(), i64>("bad_doy")
+            .unwrap()
+            .call(&mut vm, ())
+            .unwrap_err()
+            .render(false);
+        assert!(
+            e5.contains("datetime.day_of_year:") && e5.contains("month 99"),
+            "{e5}"
+        );
+    }
+
     /// The seconds since the Unix epoch, now.
     #[cfg(windows)]
     fn now_unix() -> i64 {
@@ -1175,6 +1392,61 @@ mod tests {
             assert_eq!(offset, local_secs - unix, "at {unix}");
             assert!(offset.abs() <= 14 * 3600, "{offset}");
             assert_eq!(offset % (15 * 60), 0, "{offset}");
+        }
+    }
+
+    #[test]
+    fn add_days_extreme_and_to_utc_boundaries_raise_cleanly() {
+        let mut vm = Vm::builder().build();
+        crate::install(&mut vm).expect("installs");
+        vm.load_source(
+            "dt_bounds.colibri",
+            r#"import datetime
+
+fn huge_add() {
+    let dt = datetime.new(2025, 1, 1, 0, 0, 0).expect("dt")
+    let _ = dt.add_days(9223372036854675807)
+}
+
+fn utc_underflow() {
+    let dt = datetime.DateTime {
+        year: 0,
+        month: 1,
+        day: 1,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        nanosecond: 0,
+        offset: 7200,
+    }
+    let _ = dt.to_utc()
+}
+
+fn utc_overflow() {
+    let dt = datetime.DateTime {
+        year: 9999,
+        month: 12,
+        day: 31,
+        hour: 23,
+        minute: 59,
+        second: 59,
+        nanosecond: 0,
+        offset: -7200,
+    }
+    let _ = datetime.to_utc(dt)
+}
+"#,
+        )
+        .unwrap();
+
+        for name in ["huge_add", "utc_underflow", "utc_overflow"] {
+            let err = vm
+                .get_fn::<(), ()>(name)
+                .unwrap()
+                .call(&mut vm, ())
+                .expect_err("expected out-of-range error")
+                .render(false);
+            assert!(err.contains("outside the years"), "{name}: {err}");
         }
     }
 }

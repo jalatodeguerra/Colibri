@@ -10,7 +10,7 @@ macro_rules! value_struct {
                 let fields = vec![
                     $((stringify!($field), <$ty as colibri_runtime::IntoColibri>::ty(reg))),+
                 ];
-                reg.define_struct(stringify!($name), fields)
+                reg.define_struct_of(std::any::TypeId::of::<$name>(), stringify!($name), fields)
             }
             fn into_colibri(self, cx: &mut colibri_runtime::Cx<'_>) -> colibri_runtime::Value {
                 let fields = vec![

@@ -105,8 +105,19 @@ fn join(a: &str, b: &str, windows: bool) -> String {
 /// (a root, whichever it is, is never climbed above).
 fn normalize(path: &str, windows: bool) -> String {
     let root_len = root_len(path, windows);
+    let drive_prefix = if windows
+        && root_len == 0
+        && path.len() >= 2
+        && path.as_bytes()[0].is_ascii_alphabetic()
+        && path.as_bytes()[1] == b':'
+    {
+        &path[..2]
+    } else {
+        ""
+    };
+    let rest_start = root_len + drive_prefix.len();
     let mut parts: Vec<&str> = Vec::new();
-    for part in path[root_len..].split('/') {
+    for part in path[rest_start..].split('/') {
         match part {
             "" | "." => {}
             ".." => match parts.last() {
@@ -120,10 +131,11 @@ fn normalize(path: &str, windows: bool) -> String {
         }
     }
     let joined = parts.join("/");
-    match (root_len > 0, joined.is_empty()) {
-        (true, _) => format!("{}{joined}", root_of(path, windows)),
-        (false, true) => ".".to_string(),
-        (false, false) => joined,
+    match (root_len > 0, !drive_prefix.is_empty(), joined.is_empty()) {
+        (true, _, _) => format!("{}{joined}", root_of(path, windows)),
+        (false, true, _) => format!("{drive_prefix}{joined}"),
+        (false, false, true) => ".".to_string(),
+        (false, false, false) => joined,
     }
 }
 
@@ -333,10 +345,14 @@ mod tests {
         assert_eq!(normalize("//server/share", WIN), "//server/share/");
         assert_eq!(normalize("//server/share/../../x", WIN), "//server/share/x");
         assert_eq!(normalize("/a/..", WIN), "/");
-        // Drive-relative paths are relative.
-        assert_eq!(normalize("C:x/../y", WIN), "y");
+        // Drive-relative paths keep their drive prefix while normalizing the relative tail.
+        assert_eq!(normalize("C:x/../y", WIN), "C:y");
+        assert_eq!(normalize("C:x/..", WIN), "C:");
+        assert_eq!(normalize("C:../y", WIN), "C:../y");
+        assert_eq!(normalize("C:./a/b/../c", WIN), "C:a/c");
         assert_eq!(normalize("C:", WIN), "C:");
         // Unix: `C:` is a name and `//` is one slash.
+        assert_eq!(normalize("C:x/../y", UNIX), "y");
         assert_eq!(normalize("C:/../x", UNIX), "x");
         assert_eq!(normalize("//server/share/f", UNIX), "/server/share/f");
         assert_eq!(normalize("C:/", UNIX), "C:");

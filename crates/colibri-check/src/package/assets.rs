@@ -108,19 +108,17 @@ impl AssetPatterns {
                 Some(body) => (body, true),
                 None => (text.as_str(), false),
             };
-            patterns.push(Pattern {
-                pieces: body
-                    .split('/')
-                    .map(|p| {
-                        if p == "**" {
-                            Piece::Folders
-                        } else {
-                            Piece::Name(p.chars().collect())
-                        }
-                    })
-                    .collect(),
-                folder,
-            });
+            let mut pieces = Vec::new();
+            for p in body.split('/') {
+                if p == "**" {
+                    if !matches!(pieces.last(), Some(Piece::Folders)) {
+                        pieces.push(Piece::Folders);
+                    }
+                } else {
+                    pieces.push(Piece::Name(p.chars().collect()));
+                }
+            }
+            patterns.push(Pattern { pieces, folder });
         }
         Ok(AssetPatterns {
             patterns,
@@ -184,26 +182,46 @@ impl Pattern {
 
 /// Whether the folders `dir` can be the start of a path that the pieces match.
 fn starts_like(pattern: &[Piece], dir: &[&str]) -> bool {
-    let Some((first, rest_dir)) = dir.split_first() else {
-        return !pattern.is_empty();
-    };
-    match pattern.split_first() {
-        None => false,
-        Some((Piece::Folders, rest)) => starts_like(rest, dir) || starts_like(pattern, rest_dir),
-        Some((Piece::Name(name), rest)) => matches_name(name, first) && starts_like(rest, rest_dir),
+    let p_len = pattern.len();
+    // `cur[i]` is `starts_like(&pattern[i..], &dir[j..])`, starting from `j = dir.len()`.
+    let mut cur = vec![true; p_len + 1];
+    cur[p_len] = false;
+    let mut next = vec![false; p_len + 1];
+    for &segment in dir.iter().rev() {
+        next[p_len] = false;
+        for i in (0..p_len).rev() {
+            next[i] = match &pattern[i] {
+                Piece::Folders => next[i + 1] || cur[i],
+                Piece::Name(name) => cur[i + 1] && matches_name(name, segment),
+            };
+        }
+        std::mem::swap(&mut cur, &mut next);
     }
+    cur[0]
 }
 
 fn matches_pieces(pattern: &[Piece], path: &[&str]) -> bool {
-    match pattern.split_first() {
-        None => path.is_empty(),
-        Some((Piece::Folders, rest)) => {
-            (0..=path.len()).any(|skip| matches_pieces(rest, &path[skip..]))
+    // `dp[j]` is whether `pattern[..i]` matches `path[..j]`.
+    let mut dp = vec![false; path.len() + 1];
+    dp[0] = true;
+    for piece in pattern {
+        match piece {
+            Piece::Folders => {
+                let mut seen = false;
+                for slot in &mut dp {
+                    seen |= *slot;
+                    *slot = seen;
+                }
+            }
+            Piece::Name(name) => {
+                for j in (1..=path.len()).rev() {
+                    dp[j] = dp[j - 1] && matches_name(name, path[j - 1]);
+                }
+                dp[0] = false;
+            }
         }
-        Some((Piece::Name(name), rest)) => path
-            .split_first()
-            .is_some_and(|(first, tail)| matches_name(name, first) && matches_pieces(rest, tail)),
     }
+    dp[path.len()]
 }
 
 /// `*` and `?` against one name, by the usual two-pointer walk with one place to go back to.
@@ -369,5 +387,23 @@ mod tests {
         let p = patterns(&["a/", "b.txt", "c/*.png"]);
         let files = vec!["a/x".to_string(), "c/y.jpg".to_string()];
         assert_eq!(p.unmatched(&files), ["b.txt", "c/*.png"]);
+    }
+
+    #[test]
+    fn pathological_double_star_patterns_finish_quickly() {
+        let repeated = format!("{}x", "**/".repeat(30));
+        let alternating = format!("{}x", "**/a/".repeat(20));
+        let p = patterns(&[&repeated, &alternating]);
+        assert_eq!(p.patterns[0].pieces.len(), 2);
+
+        let start = std::time::Instant::now();
+        assert!(!p.selects("a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/y"));
+        assert!(p.selects("a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/x"));
+        assert!(p.may_select_below("a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a"));
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(10),
+            "glob matching took {:?}",
+            start.elapsed()
+        );
     }
 }

@@ -131,6 +131,7 @@ impl Counter {
     fn fail(self) -> int
     fn origin(self, p: Point) -> Point
 }
+/// Its Rust `Drop` panics when the script lets go of it.
 @host class Fragile {}
 impl Fragile {
     fn new() -> Fragile
@@ -139,6 +140,7 @@ fn double(n: int) -> int
 fn shout(text: str) -> str
 fn halve(n: int) -> Result[int]
 fn halve_typed(n: int) -> Result[int]
+/// Calls the script's closure and does not expect it to fail.
 fn apply(f: fn(int) -> int, n: int) -> int
 ";
 

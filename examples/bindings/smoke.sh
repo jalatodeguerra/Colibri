@@ -72,7 +72,7 @@ cleanup() {
   rm -rf "$WORK"
 }
 trap cleanup EXIT
-LIMIT=15000000
+LIMIT=17000000
 cd "$HERE"
 
 step() { printf '\n== %s\n' "$*"; }

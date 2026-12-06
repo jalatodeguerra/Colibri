@@ -90,7 +90,7 @@ fn index_html(title: &str) -> String {
 <noscript>This program needs JavaScript.</noscript>
 <script type="module">
   import {{ runInPage }} from "./colibri.js";
-  runInPage({{ wasm: "colibri.wasm", pack: "app.pack" }});
+  runInPage({{ wasm: "colibri.wasm", pack: "app.pack" }}).catch((e) => console.error(e));
 </script>
 </body>
 </html>

@@ -32,6 +32,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child as OsChild, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -130,6 +131,8 @@ struct Raw {
     status: i64,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    overflowed: bool,
+    cap: usize,
 }
 
 impl Raw {
@@ -446,6 +449,35 @@ impl Drop for Proc {
     }
 }
 
+/// Maximum combined stdout + stderr captured from one child process by default.
+const MAX_OUTPUT: usize = 64 << 20;
+
+fn capture_cap(cx: &mut Ctx) -> usize {
+    cx.memory_headroom()
+        .map_or(MAX_OUTPUT, |h| MAX_OUTPUT.min((h / 2).saturating_add(1)))
+}
+
+fn check_output(cx: &mut Ctx, program: &str, raw: &Raw) -> Result<(), TypedError> {
+    cx.reserve_memory(
+        raw.stdout
+            .len()
+            .saturating_add(raw.stderr.len())
+            .saturating_mul(2),
+    );
+    if raw.overflowed {
+        if raw.cap == MAX_OUTPUT {
+            return Err(Kind::Other.error(format!(
+                "`{program}` wrote more than {} MiB of output",
+                MAX_OUTPUT >> 20
+            )));
+        }
+        return Err(Kind::Other.error(format!(
+            "`{program}` wrote more than {} bytes of output",
+            raw.cap
+        )));
+    }
+    Ok(())
+}
 /// How long `Pipes::stop` waits for a reader that has no way to be woken (Windows): it gets
 /// this long to hand over what is already in the pipe.
 #[cfg(not(unix))]
@@ -456,6 +488,35 @@ const STOP_GRACE: Duration = Duration::from_millis(200);
 #[cfg(unix)]
 const STOP_BUDGET: usize = 1 << 20;
 
+fn push_capped(
+    feed: &Feed,
+    chunk: &[u8],
+    cap: Option<usize>,
+    unowned_cap: Option<usize>,
+    total: &AtomicUsize,
+    overflowed: &AtomicBool,
+) -> bool {
+    let effective_cap = cap.or_else(|| if feed.is_owned() { None } else { unowned_cap });
+    let Some(cap) = effective_cap else {
+        feed.push(chunk);
+        return true;
+    };
+    let mut take = 0usize;
+    let _ = total.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        let room = cap.saturating_sub(cur);
+        take = chunk.len().min(room);
+        Some(cur + take)
+    });
+    if take > 0 {
+        feed.push(&chunk[..take]);
+    }
+    if take < chunk.len() {
+        overflowed.store(true, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
 /// The read loop of a pipe. On Unix it waits with `poll` for the pipe and for `wake`, a pipe
 /// of ours whose write end is closed by `Pipes::stop` (or by dropping the `Pipes`): the reader
 /// then takes what is in the pipe now and ends, closing its end, even when a grandchild still
@@ -465,6 +526,10 @@ fn read_loop<R: Read + std::os::fd::AsRawFd>(
     mut pipe: R,
     wake: Option<Arc<std::io::PipeReader>>,
     feed: &Feed,
+    cap: Option<usize>,
+    unowned_cap: Option<usize>,
+    total: &AtomicUsize,
+    overflowed: &AtomicBool,
 ) {
     use std::os::fd::AsRawFd;
     let mut chunk = vec![0u8; 64 * 1024];
@@ -501,7 +566,9 @@ fn read_loop<R: Read + std::os::fd::AsRawFd>(
             match pipe.read(&mut chunk) {
                 Ok(0) => return,
                 Ok(n) => {
-                    feed.push(&chunk[..n]);
+                    if !push_capped(feed, &chunk[..n], cap, unowned_cap, total, overflowed) {
+                        return;
+                    }
                     if stopping {
                         budget = budget.saturating_sub(n);
                         if budget == 0 {
@@ -519,12 +586,23 @@ fn read_loop<R: Read + std::os::fd::AsRawFd>(
 }
 
 #[cfg(not(unix))]
-fn read_loop<R: Read>(mut pipe: R, feed: &Feed) {
+fn read_loop<R: Read>(
+    mut pipe: R,
+    feed: &Feed,
+    cap: Option<usize>,
+    unowned_cap: Option<usize>,
+    total: &AtomicUsize,
+    overflowed: &AtomicBool,
+) {
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
         match pipe.read(&mut chunk) {
             Ok(0) | Err(_) => return,
-            Ok(n) => feed.push(&chunk[..n]),
+            Ok(n) => {
+                if !push_capped(feed, &chunk[..n], cap, unowned_cap, total, overflowed) {
+                    return;
+                }
+            }
         }
     }
 }
@@ -549,6 +627,8 @@ const PIPE_BUFFER: usize = 1 << 20;
 struct Pipes {
     out: Arc<Feed>,
     err: Arc<Feed>,
+    overflowed: Arc<AtomicBool>,
+    cap: usize,
     /// The write end of the readers' wake pipe: closing it wakes them.
     #[cfg(unix)]
     wake: Option<std::io::PipeWriter>,
@@ -558,7 +638,13 @@ impl Pipes {
     fn start(
         stdout: Option<std::process::ChildStdout>,
         stderr: Option<std::process::ChildStderr>,
+        cap: Option<usize>,
+        mem_cap: Option<usize>,
     ) -> Pipes {
+        let total = Arc::new(AtomicUsize::new(0));
+        let overflowed = Arc::new(AtomicBool::new(false));
+        let unowned_cap = mem_cap.map(|h| (h / 2).saturating_add(1));
+        let reported_cap = cap.or(unowned_cap).unwrap_or(MAX_OUTPUT);
         #[cfg(unix)]
         let (wake_reader, wake) = match std::io::pipe() {
             Ok((r, w)) => (Some(Arc::new(r)), Some(w)),
@@ -566,14 +652,49 @@ impl Pipes {
         };
         #[cfg(unix)]
         let (out, err) = (
-            spawn_reader(stdout, wake_reader.clone()),
-            spawn_reader(stderr, wake_reader),
+            spawn_reader(
+                stdout,
+                wake_reader.clone(),
+                cap,
+                unowned_cap,
+                mem_cap,
+                Arc::clone(&total),
+                Arc::clone(&overflowed),
+            ),
+            spawn_reader(
+                stderr,
+                wake_reader,
+                cap,
+                unowned_cap,
+                mem_cap,
+                total,
+                Arc::clone(&overflowed),
+            ),
         );
         #[cfg(not(unix))]
-        let (out, err) = (spawn_reader(stdout), spawn_reader(stderr));
+        let (out, err) = (
+            spawn_reader(
+                stdout,
+                cap,
+                unowned_cap,
+                mem_cap,
+                Arc::clone(&total),
+                Arc::clone(&overflowed),
+            ),
+            spawn_reader(
+                stderr,
+                cap,
+                unowned_cap,
+                mem_cap,
+                total,
+                Arc::clone(&overflowed),
+            ),
+        );
         Pipes {
             out,
             err,
+            overflowed,
+            cap: reported_cap,
             #[cfg(unix)]
             wake,
         }
@@ -589,12 +710,17 @@ impl Pipes {
         self.out.wait_ended_unless(token) && self.err.wait_ended_unless(token)
     }
 
-    fn take(&self) -> (Vec<u8>, Vec<u8>) {
-        (self.out.take_all(), self.err.take_all())
+    fn take(&self) -> (Vec<u8>, Vec<u8>, bool, usize) {
+        (
+            self.out.take_all(),
+            self.err.take_all(),
+            self.overflowed.load(Ordering::Relaxed),
+            self.cap,
+        )
     }
 
     /// Waits until both pipes have ended and gives what they carried.
-    fn finish(self) -> (Vec<u8>, Vec<u8>) {
+    fn finish(self) -> (Vec<u8>, Vec<u8>, bool, usize) {
         self.out.wait_ended();
         self.err.wait_ended();
         self.take()
@@ -604,7 +730,7 @@ impl Pipes {
     /// be held by others, and lets the readers go. Whatever a handle was waiting for is
     /// answered with the end of the stream.
     #[cfg_attr(not(unix), allow(unused_mut))]
-    fn stop(mut self) -> (Vec<u8>, Vec<u8>) {
+    fn stop(mut self) -> (Vec<u8>, Vec<u8>, bool, usize) {
         #[cfg(unix)]
         {
             self.wake = None;
@@ -632,14 +758,19 @@ impl Pipes {
 fn spawn_reader<R: Read + std::os::fd::AsRawFd + Send + 'static>(
     pipe: Option<R>,
     wake: Option<Arc<std::io::PipeReader>>,
+    cap: Option<usize>,
+    unowned_cap: Option<usize>,
+    mem_cap: Option<usize>,
+    total: Arc<AtomicUsize>,
+    overflowed: Arc<AtomicBool>,
 ) -> Arc<Feed> {
-    let feed = Feed::new(None);
+    let feed = Feed::new_with_mem_cap(None, mem_cap);
     match pipe {
         None => feed.end(None),
         Some(pipe) => {
             let f = Arc::clone(&feed);
             std::thread::spawn(move || {
-                read_loop(pipe, wake, &f);
+                read_loop(pipe, wake, &f, cap, unowned_cap, &total, &overflowed);
                 f.end(None);
             });
         }
@@ -648,14 +779,21 @@ fn spawn_reader<R: Read + std::os::fd::AsRawFd + Send + 'static>(
 }
 
 #[cfg(not(unix))]
-fn spawn_reader<R: Read + Send + 'static>(pipe: Option<R>) -> Arc<Feed> {
-    let feed = Feed::new(None);
+fn spawn_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    cap: Option<usize>,
+    unowned_cap: Option<usize>,
+    mem_cap: Option<usize>,
+    total: Arc<AtomicUsize>,
+    overflowed: Arc<AtomicBool>,
+) -> Arc<Feed> {
+    let feed = Feed::new_with_mem_cap(None, mem_cap);
     match pipe {
         None => feed.end(None),
         Some(pipe) => {
             let f = Arc::clone(&feed);
             std::thread::spawn(move || {
-                read_loop(pipe, &f);
+                read_loop(pipe, &f, cap, unowned_cap, &total, &overflowed);
                 f.end(None);
             });
         }
@@ -791,6 +929,7 @@ fn run_to_end(
     mut cmd: Command,
     program: &str,
     opts: &Options,
+    cap: usize,
     token: &CancelToken,
 ) -> Result<Raw, TypedError> {
     let child = spawn_shared(&mut cmd, program, opts.group, token)?;
@@ -805,16 +944,18 @@ fn run_to_end(
     };
     let feeder = feed_input(stdin, opts.input.clone());
     // Dropped (and the readers with it) when the wait is cancelled.
-    let pipes = Pipes::start(stdout, stderr);
+    let pipes = Pipes::start(stdout, stderr, Some(cap), None);
     let status = wait_for(&child, program, Some(&pipes), token)?;
     if let Some(feeder) = feeder {
         let _ = feeder.join();
     }
-    let (stdout, stderr) = pipes.finish();
+    let (stdout, stderr, overflowed, cap) = pipes.finish();
     Ok(Raw {
         status: status_code(status),
         stdout,
         stderr,
+        overflowed,
+        cap,
     })
 }
 
@@ -829,9 +970,13 @@ fn run(
     opts: &Options,
 ) -> Result<Raw, TypedError> {
     check_folder(program, opts)?;
+    let cap = capture_cap(cx);
     let cmd = command(cx, program, args, raw, opts, true);
-    let (program, opts) = (program.to_string(), opts.clone());
-    cx.run_async_cancellable(move |token| run_to_end(cmd, &program, &opts, token))
+    let (program_owned, opts) = (program.to_string(), opts.clone());
+    let out =
+        cx.run_async_cancellable(move |token| run_to_end(cmd, &program_owned, &opts, cap, token))?;
+    check_output(cx, program, &out)?;
+    Ok(out)
 }
 
 /// `run` without capturing: the program shares this one's standard output and error.
@@ -855,6 +1000,7 @@ pub(crate) struct Child {
     done: Option<Raw>,
     /// The handles of a program started with `Options.piped`.
     piped: Option<Piped>,
+    mem_cap: Option<usize>,
 }
 
 /// The live ends of a `piped` program: what `stdin()`, `stdout()` and `stderr()` hand out.
@@ -1046,15 +1192,25 @@ impl Child {
         if let Some(feeder) = self.feeder.take() {
             let _ = feeder.join();
         }
-        let (stdout, stderr) = self.pipes.take().map(Pipes::finish).unwrap_or_default();
-        self.record(status, stdout, stderr)
+        let (stdout, stderr, overflowed, cap) =
+            self.pipes.take().map(Pipes::finish).unwrap_or_default();
+        self.record(status, stdout, stderr, overflowed, cap)
     }
 
-    fn record(&mut self, status: ExitStatus, stdout: Vec<u8>, stderr: Vec<u8>) -> Raw {
+    fn record(
+        &mut self,
+        status: ExitStatus,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        overflowed: bool,
+        cap: usize,
+    ) -> Raw {
         let output = Raw {
             status: status_code(status),
             stdout,
             stderr,
+            overflowed,
+            cap,
         };
         self.done = Some(output.clone());
         // The program is over: nothing reads its input any more.
@@ -1118,8 +1274,9 @@ impl Child {
             Ok(status) => {
                 // The input thread may be stuck on a pipe a survivor holds open: let it go.
                 self.feeder = None;
-                let (stdout, stderr) = self.pipes.take().map(Pipes::stop).unwrap_or_default();
-                Ok(self.record(status, stdout, stderr))
+                let (stdout, stderr, overflowed, cap) =
+                    self.pipes.take().map(Pipes::stop).unwrap_or_default();
+                Ok(self.record(status, stdout, stderr, overflowed, cap))
             }
             Err(e) => Err(self.wait_error(&e)),
         }
@@ -1161,7 +1318,10 @@ impl Child {
         let cap = if self.done.is_some() {
             None
         } else {
-            Some(PIPE_BUFFER)
+            Some(
+                self.mem_cap
+                    .map_or(PIPE_BUFFER, |h| PIPE_BUFFER.min(h.max(1))),
+            )
         };
         feed.own(cap);
         Ok(Stream {
@@ -1179,19 +1339,49 @@ impl HostType for Child {
         // The operating system's process number.
         d.method("id", [], |this: &Child| i64::from(this.proc.child.id()));
         // `none` while it still runs; its output (the same every time) once it ended.
-        d.method_mut("try_wait", [], |this: &mut Child| {
-            this.try_wait().map(|o| o.map(Raw::text))
-        });
-        d.method_mut("try_wait_bytes", [], |this: &mut Child| {
-            this.try_wait().map(|o| o.map(Raw::bytes))
-        });
+        d.method_mut(
+            "try_wait",
+            [],
+            |cx: &mut Ctx, this: &mut Child| -> Result<Option<Output>, TypedError> {
+                let Some(raw) = this.try_wait()? else {
+                    return Ok(None);
+                };
+                check_output(cx, &this.program, &raw)?;
+                Ok(Some(raw.text()))
+            },
+        );
+        d.method_mut(
+            "try_wait_bytes",
+            [],
+            |cx: &mut Ctx, this: &mut Child| -> Result<Option<BytesOutput>, TypedError> {
+                let Some(raw) = this.try_wait()? else {
+                    return Ok(None);
+                };
+                check_output(cx, &this.program, &raw)?;
+                Ok(Some(raw.bytes()))
+            },
+        );
         // Blocks until it ends. Other coroutines do not run meanwhile (a host object stays
         // borrowed while it waits): poll `try_wait` with `wait(0.01)` between calls to let
         // them, or use `run`.
-        d.method_mut("join", [], |this: &mut Child| this.wait().map(Raw::text));
-        d.method_mut("join_bytes", [], |this: &mut Child| {
-            this.wait().map(Raw::bytes)
-        });
+        d.method_mut(
+            "join",
+            [],
+            |cx: &mut Ctx, this: &mut Child| -> Result<Output, TypedError> {
+                let raw = this.wait()?;
+                check_output(cx, &this.program, &raw)?;
+                Ok(raw.text())
+            },
+        );
+        d.method_mut(
+            "join_bytes",
+            [],
+            |cx: &mut Ctx, this: &mut Child| -> Result<BytesOutput, TypedError> {
+                let raw = this.wait()?;
+                check_output(cx, &this.program, &raw)?;
+                Ok(raw.bytes())
+            },
+        );
         // The ends of the pipes of a program started with `Options.piped`.
         d.method("stdin", [], |this: &Child| -> Result<Stdin, TypedError> {
             let piped = this.handles("stdin")?;
@@ -1202,10 +1392,24 @@ impl HostType for Child {
         d.method("stdout", [], |this: &Child| this.stream("stdout"));
         d.method("stderr", [], |this: &Child| this.stream("stderr"));
         // Ends it now (fine if it already ended) and gives its output so far.
-        d.method_mut("kill", [], |this: &mut Child| this.kill().map(Raw::text));
-        d.method_mut("kill_bytes", [], |this: &mut Child| {
-            this.kill().map(Raw::bytes)
-        });
+        d.method_mut(
+            "kill",
+            [],
+            |cx: &mut Ctx, this: &mut Child| -> Result<Output, TypedError> {
+                let raw = this.kill()?;
+                check_output(cx, &this.program, &raw)?;
+                Ok(raw.text())
+            },
+        );
+        d.method_mut(
+            "kill_bytes",
+            [],
+            |cx: &mut Ctx, this: &mut Child| -> Result<BytesOutput, TypedError> {
+                let raw = this.kill()?;
+                check_output(cx, &this.program, &raw)?;
+                Ok(raw.bytes())
+            },
+        );
     }
 }
 
@@ -1251,15 +1455,25 @@ impl HostType for Stream {
         d.show(|s| format!("<Stream {} of {}>", s.which, s.program));
         // The next line without its `\n` or `\r\n`, or `none` at the end of the stream.
         d.method("read_line", [], |cx: &mut Ctx, this: &Stream| {
-            feed::read_line(cx, &this.feed, &|f| this.error("read from", f))
+            let res = feed::read_line(cx, &this.feed, &|f| this.error("read from", f));
+            if let Ok(Some(ref line)) = res {
+                cx.reserve_memory(line.len());
+            }
+            res
         });
         // Up to `n` bytes: waits until at least one is there, and gives empty bytes at the end
         // of the stream.
-        d.method("read", ["n"], |cx: &mut Ctx, this: &Stream, n: i64| {
-            let n = count(this, n)?;
-            feed::read_some(cx, &this.feed, n, &|f| this.error("read from", f))
-                .map(|b| Bytes(b.unwrap_or_default()))
-        });
+        d.method(
+            "read",
+            ["n"],
+            |cx: &mut Ctx, this: &Stream, n: i64| -> Result<Bytes, TypedError> {
+                let n = count(this, n)?;
+                let bytes = feed::read_some(cx, &this.feed, n, &|f| this.error("read from", f))?
+                    .unwrap_or_default();
+                cx.reserve_memory(bytes.len());
+                Ok(Bytes(bytes))
+            },
+        );
         // Exactly `n` bytes, or `UnexpectedEnd` when the stream ends first.
         d.method("read_exact", ["n"], |cx: &mut Ctx, this: &Stream, n: i64| {
             let n = count(this, n)?;
@@ -1269,7 +1483,9 @@ impl HostType for Stream {
                     this.which, this.program, feed::MAX_EXACT
                 )));
             }
-            feed::read_exact(cx, &this.feed, n, &|f| this.error("read from", f)).map(Bytes)
+            let bytes = feed::read_exact(cx, &this.feed, n, &|f| this.error("read from", f))?;
+            cx.reserve_memory(bytes.len());
+            Ok(Bytes(bytes))
         });
         // The bytes before the next `delim`, which is taken off the stream with them; `none`
         // at the end of the stream with nothing pending.
@@ -1295,10 +1511,13 @@ impl HostType for Stream {
                         )));
                     }
                 };
-                feed::read_until(cx, &this.feed, &delim.0, max, &|f| {
+                let res = feed::read_until(cx, &this.feed, &delim.0, max, &|f| {
                     this.error("read from", f)
-                })
-                .map(|o| o.map(Bytes))
+                })?;
+                if let Some(ref bytes) = res {
+                    cx.reserve_memory(bytes.len());
+                }
+                Ok(res.map(Bytes))
             },
         );
         // The most bytes `read_line` takes before its end of line.
@@ -1356,20 +1575,84 @@ fn windows_shell_tail(line: &str) -> String {
     format!("/D /S /C \"{line}\"")
 }
 
-fn shell_command(line: &str, windows: bool) -> ShellCommand {
+fn is_windows_absolute(s: &str) -> bool {
+    if cfg!(windows) {
+        Path::new(s).is_absolute()
+    } else {
+        let b = s.as_bytes();
+        (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+            || s.starts_with(r"\\")
+            || s.starts_with("//")
+    }
+}
+
+fn windows_shell_program(comspec: Option<&std::ffi::OsStr>) -> String {
+    if let Some(path) = comspec
+        .filter(|v| !v.is_empty())
+        .map(|v| v.to_string_lossy())
+        .filter(|s| is_windows_absolute(s))
+    {
+        return path.into_owned();
+    }
+    let default = r"C:\Windows\System32\cmd.exe";
+    if !cfg!(windows) || std::path::Path::new(default).exists() {
+        default.to_string()
+    } else {
+        "cmd.exe".to_string()
+    }
+}
+
+fn shell_command_with(
+    line: &str,
+    windows: bool,
+    comspec: Option<&std::ffi::OsStr>,
+) -> ShellCommand {
     if windows {
         (
-            "cmd".to_string(),
+            windows_shell_program(comspec),
             Vec::new(),
             Some(windows_shell_tail(line)),
         )
     } else {
         (
-            "sh".to_string(),
+            "/bin/sh".to_string(),
             vec!["-c".to_string(), line.to_string()],
             None,
         )
     }
+}
+
+fn lookup_comspec_from_state(state: &State) -> Option<std::ffi::OsString> {
+    let mut found_override = false;
+    let mut override_val: Option<&str> = None;
+    for (k, v) in &state.env_overrides {
+        if k.eq_ignore_ascii_case("ComSpec") {
+            found_override = true;
+            if let Some(s) = v.as_deref() {
+                override_val = Some(s);
+            }
+        }
+    }
+    if found_override {
+        return override_val.map(std::ffi::OsString::from);
+    }
+    match &state.env {
+        EnvSource::Process => std::env::var_os("ComSpec"),
+        EnvSource::Fixed(vars) => vars
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("ComSpec"))
+            .map(|(_, v)| std::ffi::OsString::from(v)),
+    }
+}
+
+fn shell_command(cx: &mut Ctx, line: &str, windows: bool) -> ShellCommand {
+    let comspec = if windows {
+        cx.state_mut::<State>()
+            .and_then(|s| lookup_comspec_from_state(s))
+    } else {
+        None
+    };
+    shell_command_with(line, windows, comspec.as_deref())
 }
 
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
@@ -1460,7 +1743,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     needs(
         Cap::Os,
         m.register_fn_named("shell", ["line"], |cx: &mut Ctx, line: String| {
-            let (program, args, raw) = shell_command(&line, cfg!(windows));
+            let (program, args, raw) = shell_command(cx, &line, cfg!(windows));
             run(cx, &program, &args, raw.as_deref(), &Options::default()).map(Raw::text)
         }),
     )?;
@@ -1499,6 +1782,12 @@ fn spawn(
             "cannot run `{program}`: `piped` and `input` both want its standard input (write the input with `Child.stdin()` instead)"
         )));
     }
+    let mem_cap = cx.memory_headroom();
+    let cap = if opts.piped {
+        None
+    } else {
+        Some(capture_cap(cx))
+    };
     let mut child = command(cx, &program, args, None, opts, true)
         .spawn()
         .map_err(|e| start_error(&program, &e))?;
@@ -1508,7 +1797,7 @@ fn spawn(
     } else {
         (feed_input(stdin, opts.input.clone()), None)
     };
-    let pipes = Pipes::start(child.stdout.take(), child.stderr.take());
+    let pipes = Pipes::start(child.stdout.take(), child.stderr.take(), cap, mem_cap);
     let piped = stdin.map(|stdin| Piped {
         stdin: StdinPipe::start(&program, stdin),
         out: Arc::clone(&pipes.out),
@@ -1521,6 +1810,7 @@ fn spawn(
         pipes: Some(pipes),
         done: None,
         piped,
+        mem_cap,
     })
 }
 
@@ -1562,22 +1852,76 @@ mod tests {
     #[test]
     fn the_shell_line_is_unchanged_on_unix_and_one_raw_argument_on_windows() {
         assert_eq!(
-            shell_command("echo \"a b\" & x", false),
+            shell_command_with("echo \"a b\" & x", false, None),
             (
-                "sh".to_string(),
+                "/bin/sh".to_string(),
                 vec!["-c".to_string(), "echo \"a b\" & x".to_string()],
                 None
             )
         );
         assert_eq!(
-            shell_command("echo \"a b\" & x", true),
+            shell_command_with("echo \"a b\" & x", true, None),
             (
-                "cmd".to_string(),
+                r"C:\Windows\System32\cmd.exe".to_string(),
                 Vec::new(),
                 Some("/D /S /C \"echo \"a b\" & x\"".to_string())
             )
         );
+        assert_eq!(
+            shell_command_with(
+                "echo \"a b\" & x",
+                true,
+                Some(std::ffi::OsStr::new(r"D:\Win\System32\cmd.exe")),
+            ),
+            (
+                r"D:\Win\System32\cmd.exe".to_string(),
+                Vec::new(),
+                Some("/D /S /C \"echo \"a b\" & x\"".to_string())
+            )
+        );
+        assert_eq!(
+            shell_command_with("echo \"a b\" & x", true, Some(std::ffi::OsStr::new(""))),
+            (
+                r"C:\Windows\System32\cmd.exe".to_string(),
+                Vec::new(),
+                Some("/D /S /C \"echo \"a b\" & x\"".to_string())
+            )
+        );
+        // Relative ComSpec is ignored and falls back safely.
+        assert_eq!(
+            shell_command_with("echo hi", true, Some(std::ffi::OsStr::new(r"sub\cmd.exe")),),
+            (
+                r"C:\Windows\System32\cmd.exe".to_string(),
+                Vec::new(),
+                Some("/D /S /C \"echo hi\"".to_string())
+            )
+        );
         assert_eq!(windows_shell_tail(""), "/D /S /C \"\"");
+    }
+
+    #[test]
+    fn comspec_is_read_from_vm_state_not_host() {
+        let mut state = State::new(crate::StdConfig {
+            env: EnvSource::Fixed(BTreeMap::from([(
+                "COMSPEC".to_string(),
+                r"D:\VM\cmd.exe".to_string(),
+            )])),
+            ..Default::default()
+        });
+        assert_eq!(
+            lookup_comspec_from_state(&state),
+            Some(std::ffi::OsString::from(r"D:\VM\cmd.exe"))
+        );
+        state.env_overrides.insert("ComSpec".to_string(), None);
+        assert_eq!(lookup_comspec_from_state(&state), None);
+        state.env_overrides.insert(
+            "comspec".to_string(),
+            Some(r"E:\Override\cmd.exe".to_string()),
+        );
+        assert_eq!(
+            lookup_comspec_from_state(&state),
+            Some(std::ffi::OsString::from(r"E:\Override\cmd.exe"))
+        );
     }
 
     #[test]

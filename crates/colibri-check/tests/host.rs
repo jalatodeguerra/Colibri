@@ -363,3 +363,354 @@ fn a_deprecated_alias_in_an_interface_warns_where_it_is_used() {
         "{warnings:?}"
     );
 }
+
+#[test]
+fn doc_comments_in_interfaces_are_accepted_round_trip_and_do_not_change_abi_hash() {
+    let plain_body = "\
+const LIMIT: int = 10
+struct Vec2 { x: f32, y: f32 }
+impl Vec2 {
+    fn new(x: f32, y: f32) -> Vec2
+    fn len(self) -> f32
+}
+enum Mode { Fast, Safe }
+@host class World {}
+impl World {
+    @requires(fs) fn save(self, path: str)
+}
+@positional fn spawn(a: f32) -> Vec2
+";
+    let documented_body = "\
+/// Maximum item count.
+const LIMIT: int = 10
+/// A 2D vector.
+///
+/// Used by physics.
+struct Vec2 { x: f32, y: f32 }
+impl Vec2 {
+    /// Constructs a vector.
+    fn new(x: f32, y: f32) -> Vec2
+    /// Euclidean length.
+    fn len(self) -> f32
+}
+/// Simulation mode.
+enum Mode { Fast, Safe }
+/// Physics world.
+@host class World {}
+impl World {
+    /// Saves the world to disk.
+    @requires(fs) fn save(self, path: str)
+}
+/// Spawns a vector.
+@positional fn spawn(a: f32) -> Vec2
+";
+    let edited_doc_body = documented_body.replace("Euclidean length.", "Updated doc line.");
+
+    assert_eq!(body_hash(plain_body), body_hash(documented_body));
+    assert_eq!(body_hash(plain_body), body_hash(&edited_doc_body));
+
+    let doc_text = format!(
+        "{}\n{}\n{documented_body}",
+        colibri_check::host::GENERATED,
+        header_line("host", &body_hash(plain_body), &["fs".to_string()])
+    );
+    let env = HostEnv::from_text(&doc_text).expect("documented interface parses");
+    assert_eq!(env.canonical_texts(), [doc_text]);
+
+    // Ordinary `//` (and `////`) comments in the body still affect the hash.
+    assert_ne!(
+        body_hash(plain_body),
+        body_hash(&format!("//// note\n{plain_body}"))
+    );
+}
+
+#[test]
+fn value_struct_impl_methods_in_interface_typecheck_and_lower_to_host_callees() {
+    let body = "\
+struct Vec3 { x: f32, y: f32, z: f32 }
+impl Vec3 {
+    fn new(x: f32, y: f32, z: f32) -> Vec3
+    fn dot(self, other: Vec3) -> f32
+    fn scaled(self, factor: f32) -> Vec3
+}
+";
+    let env = HostEnv::from_text(&interface(body)).expect("value struct impl parses");
+    let (program, errors) = check(
+        "fn f() -> f32 {\n    let a = Vec3.new(1.0, 2.0, 3.0)\n    let b = a.scaled(2.0)\n    return a.dot(other: b)\n}\n",
+        &env,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    let p = program.expect("checks");
+    let names: Vec<&str> = p.host_fns.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(names, ["Vec3.new", "Vec3.dot", "Vec3.scaled"]);
+
+    let f = p.fn_by_name("f").unwrap();
+    let body_hir = &p.fns[f.0 as usize].body;
+    let StmtKind::Let { init, .. } = &body_hir.block.stmts[1].kind else {
+        panic!("expected let");
+    };
+    let ExprKind::Call(call) = &init.kind else {
+        panic!("expected call");
+    };
+    assert_eq!(call.callee, Callee::Host(HostFnId(2)));
+    assert_eq!(call.args.len(), 2);
+
+    // `mut self` is rejected on host value struct methods in `.cbi`.
+    let bad_mut = HostEnv::from_text(&interface(
+        "struct V { x: f32 }\nimpl V {\n    fn bump(mut self)\n}\n",
+    ));
+    assert!(bad_mut.is_err());
+
+    // `impl` on an undeclared type is rejected.
+    let bad_missing = HostEnv::from_text(&interface("impl Missing {\n    fn f()\n}\n"));
+    assert!(bad_missing.is_err());
+}
+
+#[test]
+fn default_parameter_values_in_interface_round_trip_and_check_calls() {
+    let body = "\
+struct V { x: int }
+impl V {
+    fn make(x: int = 10) -> V
+    fn add(self, delta: int = -2) -> int
+}
+fn greet(name: str = \"world\", excited: bool = false, scale: float = 1.5, tag: Option[str] = none) -> str
+";
+    let full = format!(
+        "{}\n{}\n{body}",
+        colibri_check::host::GENERATED,
+        header_line("host", &body_hash(body), &[])
+    );
+    let env = HostEnv::from_text(&full).expect("interface with defaults parses");
+    assert_eq!(env.canonical_texts(), [full]);
+
+    let (program, errors) = check(
+        "fn f() -> int {\n    let v = V.make()\n    let _s = greet()\n    let _s2 = greet(excited: true)\n    return v.add()\n}\n",
+        &env,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    let p = program.expect("checks");
+    assert_eq!(p.host_fns.len(), 3);
+
+    // Non-literal default expressions are refused in `.cbi`.
+    for bad in [
+        "fn f(a: int = 1 + 2)\n",
+        "fn f(a: str = \"hi {1}\")\n",
+        "fn f(a: float = 1e300)\n",
+    ] {
+        let err = HostEnv::from_text(&interface(bad)).unwrap_err();
+        assert!(err.contains("must be a literal"), "{bad}: {err}");
+    }
+}
+
+#[test]
+fn struct_field_defaults_in_interface_round_trip_and_check_literals() {
+    let body = "\
+struct Config { host: str, port: int = 8080, offset: int = -4, scale: float = 1.5, bias: float = -0.25, tls: bool = false, tag: Option[str] = none }
+";
+    let full = format!(
+        "{}\n{}\n{body}",
+        colibri_check::host::GENERATED,
+        header_line("host", &body_hash(body), &[])
+    );
+    let env = HostEnv::from_text(&full).expect("interface with struct defaults parses");
+    assert_eq!(env.canonical_texts(), [full]);
+
+    let changed = "struct Config { host: str, port: int = 9090, offset: int = -4, scale: float = 1.5, bias: float = -0.25, tls: bool = false, tag: Option[str] = none }\n";
+    assert_ne!(body_hash(body), body_hash(changed));
+
+    let (program, errors) = check(
+        "fn f() -> int {\n    let a = Config { host: \"localhost\" }\n    let b = Config { host: \"api\", port: 443, tls: true }\n    return a.port + b.port + a.offset\n}\n",
+        &env,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(program.is_some());
+
+    // Non-literal field defaults are refused in `.cbi`.
+    for bad in [
+        "struct S { x: int = 1 + 2 }\n",
+        "struct S { x: str = \"hi {1}\" }\n",
+        "struct S { x: float = 1e300 }\n",
+    ] {
+        let err = HostEnv::from_text(&interface(bad)).unwrap_err();
+        assert!(err.contains("must be a literal"), "{bad}: {err}");
+    }
+
+    // Type-mismatched field defaults are reported in the host interface.
+    let bad_ty = HostEnv::from_text(&interface("struct S { x: int = \"bad\" }\n")).unwrap();
+    let (_, errors) = check("fn f() -> int => 1\n", &bad_ty);
+    assert!(
+        errors.iter().any(|e| e.contains("in the host interface:")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn data_carrying_enums_in_interface_round_trip_and_check_matching() {
+    let body = "\
+enum Action { Idle, Move(int, int), Resize(w: int, h: int) }
+fn handle(a: Action) -> Action
+";
+    let full = format!(
+        "{}\n{}\n{body}",
+        colibri_check::host::GENERATED,
+        header_line("host", &body_hash(body), &[])
+    );
+    let env = HostEnv::from_text(&full).expect("interface with data-carrying enum parses");
+    assert_eq!(env.canonical_texts(), [full]);
+
+    let (program, errors) = check(
+        r#"
+fn step(a: Action) -> int {
+    return match a {
+        Action.Idle => 0,
+        Action.Move(dx, dy) => dx + dy,
+        Action.Resize(w: width, h: height) => width * height,
+    }
+}
+fn main() {
+    let a = handle(Action.Move(2, 3))
+    let b = Action.Resize(h: 4, w: 5)
+    let _c = Action.Idle
+    print(step(a) + step(b))
+}
+"#,
+        &env,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(program.is_some());
+
+    // Exhaustiveness checking knows about all host enum variants.
+    let (_, errors) = check(
+        "fn bad(a: Action) -> int => match a { Action.Idle => 0 }\n",
+        &env,
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("Move") || e.contains("Resize")),
+        "{errors:?}"
+    );
+
+    // `@module` enums cannot carry payloads, and empty `()` payloads are rejected.
+    let mod_err = HostEnv::from_text(&interface("@module enum Error { Bad(int) }\n")).unwrap_err();
+    assert!(
+        mod_err.contains("cannot carry variant payloads"),
+        "{mod_err}"
+    );
+    let empty_err = HostEnv::from_text(&interface("enum E { Empty() }\n")).unwrap_err();
+    assert!(empty_err.contains("at least one field"), "{empty_err}");
+}
+
+#[test]
+fn shared_host_classes_round_trip_and_reject_invalid_host_args() {
+    let body = "\
+@host class Plain {}\n\
+@host(shared) class SharedPattern {}\n\
+impl SharedPattern {\n    fn compile(s: str) -> SharedPattern\n    fn matches(self, text: str) -> bool\n}\n\
+";
+    let full = format!(
+        "{}\n{}\n{body}",
+        colibri_check::host::GENERATED,
+        header_line("host", &body_hash(body), &[])
+    );
+    let env = HostEnv::from_text(&full).expect("@host(shared) parses");
+    assert_eq!(env.canonical_texts(), [full]);
+
+    // Plain `@host class` keeps the exact same ABI hash as before, while `@host(shared)` differs.
+    let plain_only = "@host class SharedPattern {}\n";
+    let shared_only = "@host(shared) class SharedPattern {}\n";
+    assert_ne!(body_hash(plain_only), body_hash(shared_only));
+
+    for bad in [
+        "@host(foo) class Bad {}\n",
+        "@host(\"shared\") class Bad {}\n",
+        "@host(shared, extra) class Bad {}\n",
+        "@host @host(shared) class Bad {}\n",
+    ] {
+        assert!(HostEnv::from_text(&interface(bad)).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn shared_host_classes_are_sendable_while_plain_host_classes_are_refused() {
+    let body = "\
+@host class Conn {}\n\
+impl Conn {\n    fn open() -> Conn\n}\n\
+@host(shared) class Pattern {}\n\
+impl Pattern {\n    fn compile(s: str) -> Pattern\n    fn matches(self, text: str) -> bool\n}\n\
+struct Bundle { pat: Pattern }\n\
+struct BadBundle { conn: Conn }\n\
+";
+    let env = HostEnv::from_text(&interface(body)).expect("interface parses");
+
+    // Capturing, returning, Channel[Pattern], ch.send without clone, Shared, and Mutex all check.
+    let (program, errors) = check(
+        r#"
+fn main() -> Result[()] {
+    let pat = Pattern.compile("abc")
+    let t = task.run(fn() -> Pattern {
+        let _ok = pat.matches("abcdef")
+        return pat
+    })
+    let back = t.join()?
+    let ch = Channel[Pattern]()
+    ch.send(back)
+    let _recv = ch.recv()
+    let ch_struct = Channel[Bundle]()
+    ch_struct.send(Bundle { pat: pat })
+    let s = Shared(pat)
+    let t2 = task.run(fn() => s.get().matches("abc"))
+    let _r2 = t2.join()?
+    let m = Mutex(pat)
+    let _r3 = m.get().matches("abc")
+    return ok(())
+}
+"#,
+        &env,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    let program = program.expect("checks");
+    let pat_def = program
+        .types
+        .iter()
+        .find(|t| t.name == "Pattern")
+        .expect("Pattern type");
+    assert!(pat_def.is_shared_host_class());
+    let conn_def = program
+        .types
+        .iter()
+        .find(|t| t.name == "Conn")
+        .expect("Conn type");
+    assert!(!conn_def.is_shared_host_class());
+
+    // Plain `@host class Conn` is still refused at every thread boundary.
+    for (src, wanted) in [
+        (
+            "fn main() {\n    let c = Conn.open()\n    let _t = task.run(fn() => c)\n}\n",
+            "`closure.c` is a `Conn`, which cannot be sent to another thread",
+        ),
+        (
+            "fn main() {\n    let _t = task.run(fn() => Conn.open())\n}\n",
+            "the result of the task is a `Conn`, which cannot be sent to another thread",
+        ),
+        (
+            "fn main() {\n    let _ch = Channel[Conn]()\n}\n",
+            "the element type of the channel is a `Conn`, which cannot be sent to another thread",
+        ),
+        (
+            "fn main() {\n    let _s = Shared(Conn.open())\n}\n",
+            "the value of a `Shared` is a `Conn`, which cannot be sent to another thread",
+        ),
+        (
+            "fn main() {\n    let _b = Shared(BadBundle { conn: Conn.open() })\n}\n",
+            "`BadBundle.conn` is a `Conn`, which cannot be sent to another thread",
+        ),
+    ] {
+        let (_, errors) = check(src, &env);
+        assert!(
+            errors.iter().any(|e| e.contains(wanted)),
+            "wanted `{wanted}` for {src:?}: {errors:?}"
+        );
+    }
+}

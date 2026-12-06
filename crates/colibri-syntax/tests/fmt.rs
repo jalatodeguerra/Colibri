@@ -632,6 +632,22 @@ fn patterns() {
 }
 
 #[test]
+fn variant_patterns_with_named_fields_and_rest() {
+    check(
+        "match cmd { .Move(dx:0,dy:y) => y, .Move(dx:1,..) => 100, .Tuple(a,..) => a, .Move(..) => 0 }",
+        "match cmd {\n    .Move(dx: 0, dy: y) => y\n    .Move(dx: 1, ..)    => 100\n    .Tuple(a, ..)       => a\n    .Move(..)           => 0\n}\n",
+    );
+    check(
+        "match cmd {\n    .Move(\n        dx: 0,\n        // ignore rest\n        ..,\n    ) => 1\n    .Move(/* any */ ..) => 2\n}\n",
+        "match cmd {\n    .Move(\n        dx: 0,\n        // ignore rest\n        ..,\n    ) => 1\n    .Move(/* any */ ..) => 2\n}\n",
+    );
+    check(
+        "match p {\n    Point {\n        x,\n        // ignore rest\n        ..\n    } => x\n}\n",
+        "match p {\n    Point {\n        x,\n        // ignore rest\n        ..,\n    } => x\n}\n",
+    );
+}
+
+#[test]
 fn strings_are_left_alone() {
     check(
         "let s = \"hello {name} {x+1:.2}\"\nlet r = r\"raw {x}\"",
@@ -1039,5 +1055,66 @@ fn a_bare_or_return_keeps_its_trailing_comment() {
     check(
         "fn f()->int{\nlet n=g() or {\nreturn 0 // keep me\n}\nn}\n",
         "fn f() -> int {\n    let n = g() or {\n        return 0 // keep me\n    }\n    n\n}\n",
+    );
+}
+
+#[test]
+fn commented_empty_maps_and_units_preserve_comments() {
+    check("let m = { /* c */ : }", "let m = {/* c */ :}\n");
+    check(
+        "let m = {\n    // c\n    :\n}",
+        "let m = {\n    // c\n    :\n}\n",
+    );
+    check("let u = ( /* c */ )", "let u = (\n    /* c */\n)\n");
+    check("let u = (\n    // c\n)", "let u = (\n    // c\n)\n");
+    check(
+        "fn f() -> ( /* c */ ) {\n    (\n        /* c2 */\n    )\n}",
+        "fn f() -> (\n    /* c */\n) {\n    (\n        /* c2 */\n    )\n}\n",
+    );
+    check(
+        "match x {\n    ( /* c */ ) => 1\n    B => 2\n}",
+        "match x {\n    (\n        /* c */\n    ) => 1\n    B => 2\n}\n",
+    );
+}
+
+#[test]
+fn struct_update_with_comment_between_dots_and_base_preserves_comments() {
+    let out = fmt("let q = Point { x: 1, .. /* c */ p }");
+    assert!(out.contains("/* c */"), "{out}");
+    assert!(out.contains("..p"), "{out}");
+    check(&out, &out);
+
+    let multiline = fmt("let q = Point {\n    x: 1,\n    .. /* c */ p,\n}");
+    assert!(multiline.contains("/* c */"), "{multiline}");
+    assert!(multiline.contains("..p,"), "{multiline}");
+    check(&multiline, &multiline);
+}
+
+#[test]
+fn module_call_followed_by_method_keeps_module_call_as_chain_head() {
+    let payload = "a_long_payload_value_that_makes_the_whole_call_exceed_the_100_column_line_width";
+    let src = format!("fs.write(path, {payload}).expect(\"seed\")");
+    assert!(src.len() > 100);
+    check(
+        &src,
+        &format!("fs.write(path, {payload})\n    .expect(\"seed\")\n"),
+    );
+}
+
+#[test]
+fn phase_3_1_surface_syntax_formats_and_roundtrips() {
+    check(
+        "struct ApiStatus{ok:bool,err:str?}\nfn check_it(s:ApiStatus)->bool{log(ok:s.ok,err:s.err)\nmatch s{ApiStatus{ok:true,err:none}=>true,ApiStatus{ok:false,..}=>false}}\n",
+        "struct ApiStatus { ok: bool, err: str? }\nfn check_it(s: ApiStatus) -> bool {\n    log(ok: s.ok, err: s.err)\n    match s {\n        ApiStatus { ok: true, err: none } => true\n        ApiStatus { ok: false, .. }       => false\n    }\n}\n",
+    );
+
+    check(
+        "fn f()->int{\nlet a=load() or |_|{return 0}\nlet b=load() or |e|=>default_val(e)\nlet c=load() or |_|=>0\na+b+c}\n",
+        "fn f() -> int {\n    let a = load() or |_| { return 0 }\n    let b = load() or |e| => default_val(e)\n    let c = load() or |_| => 0\n    a + b + c\n}\n",
+    );
+
+    check(
+        "import model.{self,A,B}\nimport other.{self as o,C}\n",
+        "import model.{self, A, B}\nimport other.{self as o, C}\n",
     );
 }

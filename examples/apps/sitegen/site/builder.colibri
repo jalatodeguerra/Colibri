@@ -243,22 +243,19 @@ pub fn build(opts: Options) -> Result[Report] {
             }
             Index => fs.write(
                 target,
-                templates
-                    .render("index", context.for_index(shared))
+                templates.render("index", context.for_index(shared))
                     .context("rendering the index")?,
             )?
             TagIndex => fs.write(
                 target,
-                templates
-                    .render("tags", context.for_tags(shared))
+                templates.render("tags", context.for_tags(shared))
                     .context("rendering the tag index")?,
             )?
             TagPage(index) => {
                 let t = site.tags[index]
                 fs.write(
                     target,
-                    templates
-                        .render("tag", context.for_tag(site, shared, t))
+                    templates.render("tag", context.for_tag(site, shared, t))
                         .context("rendering the page of tag {t.name}")?,
                 )?
             }

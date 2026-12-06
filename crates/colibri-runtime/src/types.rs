@@ -11,6 +11,7 @@ use colibri_check::types::{ERROR_TYPE, FIRST_USER_TYPE, IntTy, RESULT_TYPE, Ty};
 
 use crate::class::{HostType, TypeBuilder};
 use crate::host::RawHostFn;
+use crate::iface::DefaultValue;
 
 /// A Colibri type, as far as the embedding API can express it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,23 +234,73 @@ pub struct SigDesc {
     pub ret: TypeDesc,
 }
 
-/// A struct, enum or class the host declares.
+/// The payload of a variant in a host-declared `enum`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VariantPayloadDesc {
+    /// A unit variant (`Idle`).
+    Unit,
+    /// A positional / tuple variant (`Move(int, int)`).
+    Positional(Vec<TypeDesc>),
+    /// A named-field variant (`Resize(w: int, h: int)`).
+    Named(Vec<(String, TypeDesc)>),
+}
+
+/// One variant of a host-declared `enum`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumVariantDesc {
+    pub name: String,
+    pub payload: VariantPayloadDesc,
+}
+
+impl EnumVariantDesc {
+    /// A variant carrying no payload (`Idle`).
+    pub fn unit(name: impl Into<String>) -> Self {
+        EnumVariantDesc {
+            name: name.into(),
+            payload: VariantPayloadDesc::Unit,
+        }
+    }
+
+    /// A positional / tuple variant (`Move(int, int)`).
+    pub fn positional(name: impl Into<String>, fields: Vec<TypeDesc>) -> Self {
+        EnumVariantDesc {
+            name: name.into(),
+            payload: VariantPayloadDesc::Positional(fields),
+        }
+    }
+
+    /// A named-field variant (`Resize(w: int, h: int)`).
+    pub fn named(name: impl Into<String>, fields: Vec<(&str, TypeDesc)>) -> Self {
+        EnumVariantDesc {
+            name: name.into(),
+            payload: VariantPayloadDesc::Named(
+                fields
+                    .into_iter()
+                    .map(|(n, t)| (n.to_string(), t))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+/// A struct, enum or class the host declares.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TypeDecl {
     Struct {
         name: String,
         fields: Vec<(String, TypeDesc)>,
+        defaults: Vec<Option<DefaultValue>>,
     },
-    /// A `enum` whose variants carry no payload.
+    /// An `enum`, with optional variant payloads.
     Enum {
         name: String,
-        variants: Vec<String>,
+        variants: Vec<EnumVariantDesc>,
         /// Belongs to the module that declares it, even when another module declares an enum
         /// of the same name.
         local: bool,
     },
     /// A class of host objects. Its methods are in [`TypeRegistry::classes`].
-    Class { name: String },
+    Class { name: String, shared: bool },
 }
 
 impl TypeDecl {
@@ -262,7 +313,7 @@ impl TypeDecl {
         match self {
             TypeDecl::Struct { name, .. }
             | TypeDecl::Enum { name, .. }
-            | TypeDecl::Class { name } => name,
+            | TypeDecl::Class { name, .. } => name,
         }
     }
 }
@@ -301,6 +352,8 @@ pub struct TypeRegistry {
     /// registrations are one Colibri type only when this is the same `TypeId`. `None` for a
     /// declaration made from interface text (`define_struct`), which is never shared.
     pub(crate) decl_rust: Vec<Option<AnyTypeId>>,
+    /// Documentation lines (`/// ...`) for each declaration, parallel to `decls`.
+    pub(crate) decl_docs: Vec<Option<String>>,
     /// The names of the Rust types in `decl_rust` that were told (`std::any::type_name`), for
     /// the messages that say which two types collided.
     pub(crate) rust_names: std::collections::HashMap<AnyTypeId, String>,
@@ -315,6 +368,8 @@ pub struct TypeRegistry {
     pub(crate) current_module: Option<String>,
     /// The host classes described through [`HostType`], with their methods.
     pub(crate) classes: Vec<ClassEntry>,
+    /// Inherent methods and static functions registered on value structs/enums.
+    pub(crate) value_methods: Vec<ValueMethodsEntry>,
     /// The modules whose types each module's signatures may name (`HostModule::uses`), by
     /// module name.
     pub(crate) uses: Vec<(String, Vec<String>)>,
@@ -324,6 +379,34 @@ pub struct TypeRegistry {
     /// bare type name that the default module does not declare means the one named module
     /// that does (see [`TypeRegistry::define_as`]).
     pub(crate) host_side: bool,
+    /// Incremental undo state captured while a registration transaction is active, so failed
+    /// registrations roll back in O(changes) instead of cloning the whole registry on every call.
+    undo: Option<RegistryUndo>,
+    /// Rust types currently being described (`ty`), to break recursion in self-referential
+    /// value types such as `enum Expr { List(Vec<Expr>) }`.
+    visiting: Vec<AnyTypeId>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RegistryUndo {
+    rust_names_added: Vec<AnyTypeId>,
+    moved_owners: Vec<(usize, Option<String>)>,
+    aliases_before_move: Option<Vec<(String, String, usize, String)>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct RegistryCheckpoint {
+    decls_len: usize,
+    events_len: usize,
+    classes_len: usize,
+    value_methods_len: usize,
+    aliases_len: usize,
+    conflicts_len: usize,
+    visiting_len: usize,
+    moved: bool,
+    last_class: Option<usize>,
+    current_module: Option<String>,
+    prev_undo: Option<RegistryUndo>,
 }
 
 impl TypeRegistry {
@@ -331,13 +414,97 @@ impl TypeRegistry {
         Self::default()
     }
 
+    /// Starts an undoable edit on this registry. Pair with [`TypeRegistry::commit`] or
+    /// [`TypeRegistry::rollback`].
+    pub(crate) fn checkpoint(&mut self) -> RegistryCheckpoint {
+        let prev_undo = self.undo.replace(RegistryUndo::default());
+        RegistryCheckpoint {
+            decls_len: self.decls.len(),
+            events_len: self.events.len(),
+            classes_len: self.classes.len(),
+            value_methods_len: self.value_methods.len(),
+            aliases_len: self.aliases.len(),
+            conflicts_len: self.conflicts.len(),
+            visiting_len: self.visiting.len(),
+            moved: self.moved.get(),
+            last_class: self.last_class,
+            current_module: self.current_module.clone(),
+            prev_undo,
+        }
+    }
+
+    pub(crate) fn commit(&mut self, cp: RegistryCheckpoint) {
+        self.current_module = cp.current_module;
+        let current = self.undo.take();
+        self.undo = cp.prev_undo;
+        if let (Some(outer), Some(inner)) = (&mut self.undo, current) {
+            outer.rust_names_added.extend(inner.rust_names_added);
+            if outer.aliases_before_move.is_none() {
+                outer.aliases_before_move = inner.aliases_before_move;
+            }
+            outer.moved_owners.extend(inner.moved_owners);
+        }
+    }
+
+    pub(crate) fn rollback(&mut self, cp: RegistryCheckpoint) {
+        if let Some(undo) = self.undo.take() {
+            if let Some(aliases) = undo.aliases_before_move {
+                self.aliases = aliases;
+            }
+            for (j, old_owner) in undo.moved_owners.into_iter().rev() {
+                self.decl_modules[j] = old_owner;
+            }
+            for id in undo.rust_names_added {
+                self.rust_names.remove(&id);
+            }
+        }
+        self.decls.truncate(cp.decls_len);
+        self.decl_modules.truncate(cp.decls_len);
+        self.decl_scope.truncate(cp.decls_len);
+        self.decl_rust.truncate(cp.decls_len);
+        self.decl_docs.truncate(cp.decls_len);
+        self.events.truncate(cp.events_len);
+        self.classes.truncate(cp.classes_len);
+        self.value_methods.truncate(cp.value_methods_len);
+        self.aliases.truncate(cp.aliases_len);
+        self.conflicts.truncate(cp.conflicts_len);
+        self.visiting.truncate(cp.visiting_len);
+        self.moved.set(cp.moved);
+        self.last_class = cp.last_class;
+        self.current_module = cp.current_module;
+        self.undo = cp.prev_undo;
+    }
+
+    /// Describes a `#[colibri::export(value)]` struct or enum while guarding against recursive
+    /// type references (e.g. `enum Expr { List(Vec<Expr>) }`).
+    #[doc(hidden)]
+    pub fn describe_value_type(
+        &mut self,
+        rust: AnyTypeId,
+        name: &str,
+        rust_name: &str,
+        build: impl FnOnce(&mut Self) -> TypeDesc,
+    ) -> TypeDesc {
+        if self.visiting.contains(&rust) {
+            return TypeDesc::Value(name.to_string());
+        }
+        self.name_rust_type(rust, rust_name);
+        self.visiting.push(rust);
+        let desc = build(self);
+        self.visiting.pop();
+        desc
+    }
+
     /// Tells the name of the Rust type `id` (`std::any::type_name`), so that a message about
     /// two different Rust types with one Colibri name can name both. What
     /// `#[colibri::export(value)]` does before it describes the type.
     pub fn name_rust_type(&mut self, id: AnyTypeId, name: &str) {
-        self.rust_names
-            .entry(id)
-            .or_insert_with(|| name.to_string());
+        if let std::collections::hash_map::Entry::Vacant(e) = self.rust_names.entry(id) {
+            e.insert(name.to_string());
+            if let Some(undo) = &mut self.undo {
+                undo.rust_names_added.push(id);
+            }
+        }
     }
 
     /// How a message names the Rust type `id`.
@@ -600,6 +767,7 @@ impl TypeRegistry {
         self.decl_modules.push(self.current_module.clone());
         self.decl_scope.push(self.current_module.clone());
         self.decl_rust.push(rust);
+        self.decl_docs.push(None);
         self.events.push((current.clone(), self.decls.len() - 1));
         current
     }
@@ -636,6 +804,12 @@ impl TypeRegistry {
         } else {
             // The type moves to `current`; the module that had it names it by an alias like
             // any other, and so does every alias that pointed at the old owner.
+            if let Some(undo) = &mut self.undo {
+                if undo.aliases_before_move.is_none() {
+                    undo.aliases_before_move = Some(self.aliases.clone());
+                }
+                undo.moved_owners.push((j, self.decl_modules[j].clone()));
+            }
             self.decl_modules[j] = (new_owner != DEFAULT_MODULE).then(|| new_owner.clone());
             for a in self.aliases.iter_mut().filter(|a| a.2 == j) {
                 a.3 = new_owner.clone();
@@ -671,19 +845,44 @@ impl TypeRegistry {
     /// `decl` with the type names in its fields replaced by the index of the declaration
     /// each stands for, seen from `scope`.
     fn canonical(&self, decl: &TypeDecl, scope: &str) -> TypeDecl {
+        let map_ty = |t: &TypeDesc| {
+            t.map_names(&|written, _| match self.resolve(scope, written) {
+                Ok(i) => format!("#{i}"),
+                Err(_) => written.to_string(),
+            })
+        };
         match decl {
-            TypeDecl::Struct { name, fields } => TypeDecl::Struct {
+            TypeDecl::Struct {
+                name,
+                fields,
+                defaults,
+            } => TypeDecl::Struct {
                 name: name.clone(),
-                fields: fields
+                fields: fields.iter().map(|(n, t)| (n.clone(), map_ty(t))).collect(),
+                defaults: defaults.clone(),
+            },
+            TypeDecl::Enum {
+                name,
+                variants,
+                local,
+            } => TypeDecl::Enum {
+                name: name.clone(),
+                variants: variants
                     .iter()
-                    .map(|(n, t)| {
-                        let t = t.map_names(&|written, _| match self.resolve(scope, written) {
-                            Ok(i) => format!("#{i}"),
-                            Err(_) => written.to_string(),
-                        });
-                        (n.clone(), t)
+                    .map(|v| EnumVariantDesc {
+                        name: v.name.clone(),
+                        payload: match &v.payload {
+                            VariantPayloadDesc::Unit => VariantPayloadDesc::Unit,
+                            VariantPayloadDesc::Positional(tys) => {
+                                VariantPayloadDesc::Positional(tys.iter().map(map_ty).collect())
+                            }
+                            VariantPayloadDesc::Named(fields) => VariantPayloadDesc::Named(
+                                fields.iter().map(|(n, t)| (n.clone(), map_ty(t))).collect(),
+                            ),
+                        },
                     })
                     .collect(),
+                local: *local,
             },
             other => other.clone(),
         }
@@ -741,19 +940,61 @@ impl TypeRegistry {
                 TypeDecl::Struct {
                     name: an,
                     fields: af,
+                    defaults: ad,
                 },
                 TypeDecl::Struct {
                     name: bn,
                     fields: bf,
+                    defaults: bd,
                 },
             ) => {
                 an == bn
                     && af.len() == bf.len()
+                    && ad == bd
                     && af.iter().zip(bf).all(|((n1, t1), (n2, t2))| {
                         n1 == n2 && self.qualify(t1, a_module) == self.qualify(t2, b_module)
                     })
             }
-            (TypeDecl::Enum { .. }, TypeDecl::Enum { .. }) => a == b,
+            (
+                TypeDecl::Enum {
+                    name: an,
+                    variants: av,
+                    local: al,
+                },
+                TypeDecl::Enum {
+                    name: bn,
+                    variants: bv,
+                    local: bl,
+                },
+            ) => {
+                an == bn
+                    && al == bl
+                    && av.len() == bv.len()
+                    && av.iter().zip(bv).all(|(va, vb)| {
+                        va.name == vb.name
+                            && match (&va.payload, &vb.payload) {
+                                (VariantPayloadDesc::Unit, VariantPayloadDesc::Unit) => true,
+                                (
+                                    VariantPayloadDesc::Positional(pa),
+                                    VariantPayloadDesc::Positional(pb),
+                                ) => {
+                                    pa.len() == pb.len()
+                                        && pa.iter().zip(pb).all(|(t1, t2)| {
+                                            self.qualify(t1, a_module) == self.qualify(t2, b_module)
+                                        })
+                                }
+                                (VariantPayloadDesc::Named(na), VariantPayloadDesc::Named(nb)) => {
+                                    na.len() == nb.len()
+                                        && na.iter().zip(nb).all(|((n1, t1), (n2, t2))| {
+                                            n1 == n2
+                                                && self.qualify(t1, a_module)
+                                                    == self.qualify(t2, b_module)
+                                        })
+                                }
+                                _ => false,
+                            }
+                    })
+            }
             _ => false,
         }
     }
@@ -819,6 +1060,16 @@ impl TypeRegistry {
     /// no Rust type, so it is never the same type as one another module declares; use
     /// [`TypeRegistry::define_struct_of`] (what `#[colibri::export(value)]` does) to share.
     pub fn define_struct(&mut self, name: &str, fields: Vec<(&str, TypeDesc)>) -> TypeDesc {
+        let fields = fields.into_iter().map(|(n, t)| (n, t, None)).collect();
+        self.define_struct_for(None, name, fields)
+    }
+
+    /// [`TypeRegistry::define_struct`] with optional literal defaults per field.
+    pub fn define_struct_with_defaults(
+        &mut self,
+        name: &str,
+        fields: Vec<(&str, TypeDesc, Option<DefaultValue>)>,
+    ) -> TypeDesc {
         self.define_struct_for(None, name, fields)
     }
 
@@ -833,6 +1084,17 @@ impl TypeRegistry {
         name: &str,
         fields: Vec<(&str, TypeDesc)>,
     ) -> TypeDesc {
+        let fields = fields.into_iter().map(|(n, t)| (n, t, None)).collect();
+        self.define_struct_for(Some(rust), name, fields)
+    }
+
+    /// [`TypeRegistry::define_struct_of`] with optional literal defaults per field.
+    pub fn define_struct_of_with_defaults(
+        &mut self,
+        rust: AnyTypeId,
+        name: &str,
+        fields: Vec<(&str, TypeDesc, Option<DefaultValue>)>,
+    ) -> TypeDesc {
         self.define_struct_for(Some(rust), name, fields)
     }
 
@@ -840,15 +1102,25 @@ impl TypeRegistry {
         &mut self,
         rust: Option<AnyTypeId>,
         name: &str,
-        fields: Vec<(&str, TypeDesc)>,
+        fields: Vec<(&str, TypeDesc, Option<DefaultValue>)>,
     ) -> TypeDesc {
+        let mut field_descs = Vec::with_capacity(fields.len());
+        let mut defaults = Vec::with_capacity(fields.len());
+        for (field_name, ty, default) in fields {
+            if let Some(ref val) = default
+                && let Err(msg) = val.check_compatible(&ty)
+            {
+                self.conflicts
+                    .push(format!("struct `{name}` field `{field_name}`: {msg}"));
+            }
+            field_descs.push((field_name.to_string(), ty));
+            defaults.push(default);
+        }
         let home = self.define(
             TypeDecl::Struct {
                 name: name.to_string(),
-                fields: fields
-                    .into_iter()
-                    .map(|(n, t)| (n.to_string(), t))
-                    .collect(),
+                fields: field_descs,
+                defaults,
             },
             rust,
         );
@@ -867,16 +1139,42 @@ impl TypeRegistry {
         self.define_enum_for(Some(rust), name, variants)
     }
 
+    /// Declares a Colibri `enum` whose variants may carry unit, positional, or named payloads.
+    pub fn define_data_enum(&mut self, name: &str, variants: Vec<EnumVariantDesc>) -> TypeDesc {
+        self.define_data_enum_for(None, name, variants)
+    }
+
+    /// [`TypeRegistry::define_data_enum`] for the enum that the Rust type `rust` converts to;
+    /// shared between modules as [`TypeRegistry::define_struct_of`] says.
+    pub fn define_data_enum_of(
+        &mut self,
+        rust: AnyTypeId,
+        name: &str,
+        variants: Vec<EnumVariantDesc>,
+    ) -> TypeDesc {
+        self.define_data_enum_for(Some(rust), name, variants)
+    }
+
     fn define_enum_for(
         &mut self,
         rust: Option<AnyTypeId>,
         name: &str,
         variants: &[&str],
     ) -> TypeDesc {
+        let variants = variants.iter().map(|v| EnumVariantDesc::unit(*v)).collect();
+        self.define_data_enum_for(rust, name, variants)
+    }
+
+    fn define_data_enum_for(
+        &mut self,
+        rust: Option<AnyTypeId>,
+        name: &str,
+        variants: Vec<EnumVariantDesc>,
+    ) -> TypeDesc {
         let home = self.define(
             TypeDecl::Enum {
                 name: name.to_string(),
-                variants: variants.iter().map(ToString::to_string).collect(),
+                variants,
                 local: false,
             },
             rust,
@@ -892,7 +1190,7 @@ impl TypeRegistry {
         let home = self.define(
             TypeDecl::Enum {
                 name: name.to_string(),
-                variants: variants.iter().map(ToString::to_string).collect(),
+                variants: variants.iter().map(|v| EnumVariantDesc::unit(*v)).collect(),
                 local: true,
             },
             None,
@@ -952,10 +1250,17 @@ impl TypeRegistry {
         self.define_as(
             TypeDecl::Class {
                 name: name.to_string(),
+                shared: false,
             },
             false,
             None,
         );
+        if let Some(doc) = T::DOC
+            && let Some(i) = self.find_decl(&current, name)
+            && self.decl_docs[i].is_none()
+        {
+            self.decl_docs[i] = Some(doc.to_string());
+        }
         // Entered before its methods are described, so a method that mentions the class itself
         // (or a class that mentions this one) finds it already there.
         let index = self.classes.len();
@@ -965,15 +1270,148 @@ impl TypeRegistry {
             module: self.current_module.clone(),
             methods: Vec::new(),
             hooks: crate::class::ClassHooks::default(),
+            shared: None,
         });
         let mut builder = TypeBuilder::<T>::new(self);
         T::describe(&mut builder);
-        let (methods, hooks) = builder.finish();
+        let (methods, hooks, shared) = builder.finish();
         self.classes[index].methods = methods;
         self.classes[index].hooks = hooks;
+        self.classes[index].shared = shared;
+        if shared.is_some()
+            && let Some(i) = self.find_decl(&current, name)
+            && let TypeDecl::Class {
+                shared: is_shared, ..
+            } = &mut self.decls[i]
+        {
+            *is_shared = true;
+        }
         // Set last: the classes its methods mention were described (and noted) on the way.
         self.last_class = Some(index);
         TypeDesc::Host(name.to_string())
+    }
+
+    /// Attaches documentation to the declaration for Rust type `rust` (used by
+    /// `#[colibri::export(value)]`).
+    #[doc(hidden)]
+    pub fn set_doc_of(&mut self, rust: AnyTypeId, doc: &str) {
+        if let Some(i) = self.decl_rust.iter().position(|r| *r == Some(rust))
+            && self.decl_docs[i].is_none()
+        {
+            self.decl_docs[i] = Some(doc.to_string());
+        }
+    }
+
+    pub(crate) fn value_methods_entry_of(&self, decl_index: usize) -> Option<&ValueMethodsEntry> {
+        let Some(Some(any)) = self.decl_rust.get(decl_index) else {
+            return None;
+        };
+        self.value_methods.iter().find(|v| v.any == *any)
+    }
+
+    pub(crate) fn value_methods_of(&self, decl_index: usize) -> &[MethodEntry] {
+        self.value_methods_entry_of(decl_index)
+            .map(|v| v.methods.as_slice())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn find_value_method(
+        &self,
+        module: &str,
+        type_name: &str,
+        method: &str,
+    ) -> Option<&MethodEntry> {
+        let idx = self.decls.iter().enumerate().position(|(i, d)| {
+            d.name() == type_name && self.owner_of(i) == module && self.decl_rust[i].is_some()
+        })?;
+        self.value_methods_of(idx).iter().find(|m| m.name == method)
+    }
+
+    fn prepare_value_methods(
+        &mut self,
+        any: AnyTypeId,
+        describe_ty: fn(&mut TypeRegistry) -> TypeDesc,
+    ) -> Option<(usize, String)> {
+        let current = self.current().to_string();
+        if self.value_methods.iter().any(|v| v.any == any) {
+            if let Some(j) = self.decl_rust.iter().position(|r| *r == Some(any)) {
+                let owner = self.owner_of(j);
+                if owner != current {
+                    self.conflicts.push(format!(
+                        "the value type `{}` belongs to `{owner}`, which owns it: register its methods in `{owner}`",
+                        self.decls[j].name()
+                    ));
+                } else {
+                    self.conflicts.push(format!(
+                        "methods for the value type `{}` have already been registered in `{current}`",
+                        self.decls[j].name()
+                    ));
+                }
+            } else {
+                self.conflicts
+                    .push("methods for this value type have already been registered".to_string());
+            }
+            return None;
+        }
+        let _ = describe_ty(self);
+        if !self.conflicts.is_empty() {
+            return None;
+        }
+        let Some(j) = self.decl_rust.iter().position(|r| *r == Some(any)) else {
+            self.conflicts.push(
+                "methods can only be registered for a `#[colibri::export(value)]` struct or enum"
+                    .to_string(),
+            );
+            return None;
+        };
+        let owner = self.owner_of(j).to_string();
+        if owner != current {
+            self.conflicts.push(format!(
+                "the value type `{}` belongs to `{owner}`, which owns it: register its methods in `{owner}`",
+                self.decls[j].name()
+            ));
+            return None;
+        }
+        let type_name = self.decls[j].name().to_string();
+        let index = self.value_methods.len();
+        self.value_methods.push(ValueMethodsEntry {
+            any,
+            scope: self.current_module.clone(),
+            methods: Vec::new(),
+        });
+        Some((index, type_name))
+    }
+
+    pub(crate) fn define_exported_value_methods<
+        T: crate::class::ExportedMethods + crate::FromColibri + crate::IntoColibri,
+    >(
+        &mut self,
+    ) {
+        let any = AnyTypeId::of::<T>();
+        let Some((index, _)) = self.prepare_value_methods(any, <T as crate::IntoColibri>::ty)
+        else {
+            return;
+        };
+        let mut builder = crate::class::ExportBuilder::<T>::new(self);
+        T::describe_methods(&mut builder);
+        self.value_methods[index].methods = builder.finish();
+    }
+
+    pub(crate) fn define_value_methods_with<
+        T: crate::FromColibri + crate::IntoColibri + 'static,
+    >(
+        &mut self,
+        describe: impl FnOnce(&mut crate::class::ValueBuilder<'_, T>),
+    ) {
+        let any = AnyTypeId::of::<T>();
+        let Some((index, type_name)) =
+            self.prepare_value_methods(any, <T as crate::IntoColibri>::ty)
+        else {
+            return;
+        };
+        let mut builder = crate::class::ValueBuilder::<T>::new(self, type_name);
+        describe(&mut builder);
+        self.value_methods[index].methods = builder.finish();
     }
 }
 
@@ -987,9 +1425,20 @@ pub(crate) struct ClassEntry {
     pub methods: Vec<MethodEntry>,
     /// The `Show` text and `==` of its objects, when the class customises them.
     pub hooks: crate::class::ClassHooks,
+    /// Present when the class called [`TypeBuilder::shared`] (`@host(shared)`).
+    pub shared: Option<crate::class::SharedHooks>,
 }
 
-/// A method or static function of a host class.
+/// Inherent methods and static functions registered on a value struct or enum.
+#[derive(Clone, Debug)]
+pub(crate) struct ValueMethodsEntry {
+    pub any: AnyTypeId,
+    /// The module whose scope the method signatures were written from (`None` is `host`).
+    pub scope: Option<String>,
+    pub methods: Vec<MethodEntry>,
+}
+
+/// A method or static function of a host class or value type.
 #[derive(Clone)]
 pub(crate) struct MethodEntry {
     pub name: String,
@@ -1001,6 +1450,10 @@ pub(crate) struct MethodEntry {
     pub raw: RawHostFn,
     /// Never suspends its caller (`TypeBuilder::no_await`).
     pub no_await: bool,
+    /// Documentation lines (`/// ...`) emitted in `.cbi` output (excluded from ABI hash).
+    pub doc: Option<String>,
+    /// Literal default values, parallel to `params`.
+    pub defaults: Vec<Option<crate::iface::DefaultValue>>,
 }
 
 impl std::fmt::Debug for MethodEntry {
@@ -1046,5 +1499,43 @@ mod tests {
         reg.define_struct("V", vec![("y", TypeDesc::F32)]);
         assert_eq!(reg.conflicts.len(), 1);
         assert_eq!(reg.decls.len(), 1);
+    }
+
+    #[test]
+    fn checkpoint_rollback_restores_moved_owners_aliases_and_rust_names() {
+        struct Shared;
+        struct Extra;
+
+        let mut reg = TypeRegistry::new();
+        reg.current_module = Some("zeta".to_string());
+        reg.name_rust_type(AnyTypeId::of::<Shared>(), "Shared");
+        reg.define_struct_of(AnyTypeId::of::<Shared>(), "Shared", vec![]);
+        reg.current_module = None;
+        assert_eq!(reg.owner_of(0), "zeta");
+        assert!(reg.aliases.is_empty());
+        assert!(!reg.moved.get());
+
+        // An edit that moves the owner to `alpha`, adds an extra type, and hits a conflict.
+        let cp = reg.checkpoint();
+        reg.current_module = Some("alpha".to_string());
+        reg.name_rust_type(AnyTypeId::of::<Shared>(), "Shared");
+        reg.define_struct_of(AnyTypeId::of::<Shared>(), "Shared", vec![]);
+        reg.name_rust_type(AnyTypeId::of::<Extra>(), "Extra");
+        reg.define_struct_of(AnyTypeId::of::<Extra>(), "Extra", vec![]);
+        reg.conflicts.push("boom".to_string());
+        assert_eq!(reg.owner_of(0), "alpha");
+        assert!(reg.moved.get());
+        assert_eq!(reg.decls.len(), 2);
+
+        reg.rollback(cp);
+        assert_eq!(reg.owner_of(0), "zeta");
+        assert!(reg.aliases.is_empty());
+        assert!(!reg.moved.get());
+        assert_eq!(reg.decls.len(), 1);
+        assert_eq!(reg.events.len(), 1);
+        assert!(reg.conflicts.is_empty());
+        assert!(reg.current_module.is_none());
+        assert!(reg.rust_names.contains_key(&AnyTypeId::of::<Shared>()));
+        assert!(!reg.rust_names.contains_key(&AnyTypeId::of::<Extra>()));
     }
 }

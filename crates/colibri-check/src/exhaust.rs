@@ -615,6 +615,7 @@ mod tests {
                 params: Vec::new(),
                 module: None,
                 open: false,
+                shared_host: false,
                 kind: TypeDefKind::Enum {
                     variants: vec![
                         variant("Circle", vec![Ty::Float]),
@@ -629,6 +630,7 @@ mod tests {
                 params: Vec::new(),
                 module: None,
                 open: false,
+                shared_host: false,
                 kind: TypeDefKind::Struct {
                     fields: vec![field("x", Ty::INT), field("ok", Ty::Bool)],
                 },
@@ -639,6 +641,7 @@ mod tests {
                 params: Vec::new(),
                 module: None,
                 open: false,
+                shared_host: false,
                 kind: TypeDefKind::Enum {
                     variants: vec![variant("N", vec![]), variant("E", vec![])],
                 },
@@ -838,6 +841,7 @@ mod tests {
             params: Vec::new(),
             module: None,
             open: false,
+            shared_host: false,
             kind: TypeDefKind::Enum { variants: vec![] },
         });
         let ty = Ty::Adt(TypeId(3), vec![]);
@@ -887,6 +891,7 @@ mod tests {
             params: Vec::new(),
             module: Some("host".into()),
             open: true,
+            shared_host: false,
             kind: TypeDefKind::Enum {
                 variants: vec![variant("A", vec![]), variant("B", vec![])],
             },

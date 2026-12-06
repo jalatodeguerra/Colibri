@@ -6,6 +6,7 @@
 # (so a file that only has a type error is not here). A new syntax-error fixture goes in this
 # list; keep it sorted.
 tests/golden/coroutines/go_not_a_call.colibri
+tests/golden/enums/error_variant_pattern_rest_not_last.colibri
 tests/golden/errors/local_const_is_an_error.colibri
 tests/golden/errors/var_is_not_a_keyword.colibri
 tests/golden/loops/error_for_nested_pair_pattern_without_parentheses.colibri

@@ -1,7 +1,7 @@
 //! List and map literals, and the constructors `List[T]()`, `Map[K, V]()`, `Set[T]()` and
 //! `Set(list)` (DESIGN §5.2).
 
-use colibri_syntax::ast::{self, ExprKind, IndexArg, TypeKind};
+use colibri_syntax::ast::{self, ExprKind};
 use colibri_syntax::{Diagnostic, Span};
 
 use crate::body::FnCtx;
@@ -13,51 +13,7 @@ use crate::types::Ty;
 /// Reads an expression such as `Map[str, List[int]]` back as a type (the parser cannot tell
 /// `List[int]()` from an index until it sees what follows).
 pub(crate) fn expr_as_type(e: &ast::Expr) -> Option<ast::TypeExpr> {
-    let kind = match &e.kind {
-        ExprKind::Ident(id) => TypeKind::Named {
-            path: vec![id.clone()],
-            args: Vec::new(),
-        },
-        // `shapes.Shape`: a type of an imported module (the checker decides if `shapes` is one).
-        ExprKind::Field { base, name } => {
-            let ExprKind::Ident(module) = &base.kind else {
-                return None;
-            };
-            TypeKind::Named {
-                path: vec![module.clone(), name.clone()],
-                args: Vec::new(),
-            }
-        }
-        ExprKind::Index { base, args } => {
-            let path = match &base.kind {
-                ExprKind::Ident(id) => vec![id.clone()],
-                ExprKind::Field { base, name } => match &base.kind {
-                    ExprKind::Ident(module) => vec![module.clone(), name.clone()],
-                    _ => return None,
-                },
-                _ => return None,
-            };
-            let args = args
-                .iter()
-                .map(|a| match a {
-                    IndexArg::Type(t) => Some(t.clone()),
-                    IndexArg::Expr(x) => expr_as_type(x),
-                })
-                .collect::<Option<Vec<_>>>()?;
-            TypeKind::Named { path, args }
-        }
-        ExprKind::Tuple(items) => {
-            TypeKind::Tuple(items.iter().map(expr_as_type).collect::<Option<Vec<_>>>()?)
-        }
-        ExprKind::Try(inner) => TypeKind::Optional(Box::new(expr_as_type(inner)?)),
-        ExprKind::Paren(inner) => return expr_as_type(inner),
-        _ => return None,
-    };
-    Some(ast::TypeExpr {
-        id: e.id,
-        span: e.span,
-        kind,
-    })
+    colibri_syntax::expr_to_type(e)
 }
 
 impl FnCtx<'_, '_> {

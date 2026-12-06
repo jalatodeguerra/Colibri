@@ -430,6 +430,17 @@ pub(crate) struct LoopCtx {
 /// The state of an instruction that no pad covers.
 const NO_STATE: u32 = u32::MAX;
 
+/// Key for deduplicating scalar and string constants in the constant pool.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ConstKey {
+    Int(i64),
+    Float(u64),
+    Bool(bool),
+    Str(Rc<str>),
+    Unit,
+    Char(char),
+}
+
 pub(crate) struct FnCompiler<'a> {
     pub env: &'a CompileEnv,
     pub body: &'a Body,
@@ -439,6 +450,7 @@ pub(crate) struct FnCompiler<'a> {
     /// Parallel to `code`: the trie node the instruction runs under.
     states: Vec<u32>,
     consts: Vec<Value>,
+    const_map: HashMap<ConstKey, u32>,
     sites: Vec<Site>,
     nlocals: usize,
     temps: Vec<Temp>,
@@ -494,6 +506,7 @@ impl<'a> FnCompiler<'a> {
             spans: Vec::new(),
             states: Vec::new(),
             consts: Vec::new(),
+            const_map: HashMap::new(),
             sites: Vec::new(),
             nlocals: body.locals.len(),
             temps: Vec::new(),
@@ -826,8 +839,26 @@ impl<'a> FnCompiler<'a> {
     }
 
     pub(crate) fn add_const(&mut self, v: Value) -> u32 {
+        let key = match &v {
+            Value::Int(i) => Some(ConstKey::Int(*i)),
+            Value::Float(f) => Some(ConstKey::Float(f.to_bits())),
+            Value::Bool(b) => Some(ConstKey::Bool(*b)),
+            Value::Str(s) => Some(ConstKey::Str(Rc::clone(s))),
+            Value::Unit => Some(ConstKey::Unit),
+            Value::Char(c) => Some(ConstKey::Char(*c)),
+            _ => None,
+        };
+        if let Some(ref k) = key
+            && let Some(&idx) = self.const_map.get(k)
+        {
+            return idx;
+        }
+        let idx = self.consts.len() as u32;
         self.consts.push(v);
-        (self.consts.len() - 1) as u32
+        if let Some(k) = key {
+            self.const_map.insert(k, idx);
+        }
+        idx
     }
 
     pub(crate) fn add_site(&mut self, s: Site) -> u16 {
@@ -1642,5 +1673,92 @@ fn resolve_back_edges(code: &mut [Op]) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use colibri_check::hir::Block;
+    use colibri_syntax::FileId;
+
+    #[test]
+    fn add_const_deduplicates_scalars_and_strings() {
+        let span = Span::new(FileId(0), 0, 0);
+        let body = Body {
+            name: "const_dedup".to_string(),
+            span,
+            param_count: 0,
+            locals: Vec::new(),
+            block: Block {
+                locals: Vec::new(),
+                stmts: Vec::new(),
+                tail: None,
+                ty: Ty::Unit,
+                span,
+            },
+            ret: Ty::Unit,
+            mutates_self: false,
+            captures: Vec::new(),
+        };
+        let env = CompileEnv::default();
+        let mut c = FnCompiler {
+            env: &env,
+            body: &body,
+            fuse: false,
+            code: Vec::new(),
+            spans: Vec::new(),
+            states: Vec::new(),
+            consts: Vec::new(),
+            const_map: HashMap::new(),
+            sites: Vec::new(),
+            nlocals: 0,
+            temps: Vec::new(),
+            max_temps: 0,
+            stack: Stack::default(),
+            trie: Trie::new(),
+            defers: Vec::new(),
+            state_override: None,
+            in_pad: false,
+            always_check: false,
+            releases: 0,
+            labels: Vec::new(),
+            bound_at: usize::MAX,
+            loops: Vec::new(),
+            step_at: None,
+            stmts: Vec::new(),
+            unlisted: false,
+            locals_by_start: None,
+            scopes: Vec::new(),
+            free: false,
+            failure: None,
+            stmt_span: span,
+            pad_labels: HashMap::new(),
+        };
+
+        let i0 = c.add_const(Value::Int(42));
+        let i1 = c.add_const(Value::Int(42));
+        assert_eq!(i0, i1);
+
+        let s0 = c.add_const(Value::str("hello"));
+        let s1 = c.add_const(Value::str("hello"));
+        assert_eq!(s0, s1);
+
+        let f_pos = c.add_const(Value::Float(0.0));
+        let f_pos2 = c.add_const(Value::Float(0.0));
+        let f_neg = c.add_const(Value::Float(-0.0));
+        assert_eq!(f_pos, f_pos2);
+        assert_ne!(f_pos, f_neg);
+
+        let b0 = c.add_const(Value::Bool(true));
+        let b1 = c.add_const(Value::Bool(true));
+        let u0 = c.add_const(Value::Unit);
+        let u1 = c.add_const(Value::Unit);
+        let ch0 = c.add_const(Value::Char('x'));
+        let ch1 = c.add_const(Value::Char('x'));
+        assert_eq!(b0, b1);
+        assert_eq!(u0, u1);
+        assert_eq!(ch0, ch1);
+        assert_eq!(c.consts.len(), 7);
     }
 }

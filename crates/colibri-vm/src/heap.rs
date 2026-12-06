@@ -141,7 +141,7 @@ impl Machine {
                 };
                 let items: Vec<Value> = regs
                     .iter()
-                    .map(|&r| fiber.regs[base + usize::from(r)].clone())
+                    .map(|&r| fiber.regs[base + usize::from(r)].dup())
                     .collect();
                 if matches!(op, Op::NewTuple { .. }) {
                     (d, Value::tuple(items))

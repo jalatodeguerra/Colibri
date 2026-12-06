@@ -25,15 +25,33 @@ impl Parse for Options {
         let mut options = Options::default();
         while !input.is_empty() {
             if input.peek(Token![crate]) {
-                input.parse::<Token![crate]>()?;
+                let kw = input.parse::<Token![crate]>()?;
+                if options.runtime.is_some() {
+                    return Err(Error::new(kw.span(), "duplicate `crate` option"));
+                }
                 input.parse::<Token![=]>()?;
                 options.runtime = Some(input.parse()?);
             } else {
                 let word: Ident = input.parse()?;
                 match word.to_string().as_str() {
-                    "value" => options.value = Some(word.span()),
-                    "no_methods" => options.no_methods = Some(word.span()),
-                    "nested" => options.nested = Some(word.span()),
+                    "value" => {
+                        if options.value.is_some() {
+                            return Err(Error::new(word.span(), "duplicate `value` option"));
+                        }
+                        options.value = Some(word.span());
+                    }
+                    "no_methods" => {
+                        if options.no_methods.is_some() {
+                            return Err(Error::new(word.span(), "duplicate `no_methods` option"));
+                        }
+                        options.no_methods = Some(word.span());
+                    }
+                    "nested" => {
+                        if options.nested.is_some() {
+                            return Err(Error::new(word.span(), "duplicate `nested` option"));
+                        }
+                        options.nested = Some(word.span());
+                    }
                     other => {
                         return Err(Error::new(
                             word.span(),
@@ -80,7 +98,7 @@ pub fn export(args: TokenStream, item: TokenStream) -> TokenStream {
             Item::Struct(s) => export_struct(&options, &paths, s),
             Item::Enum(e) => export_enum(&options, &paths, e),
             Item::Impl(i) => export_impl(&options, &paths, i),
-            Item::Fn(f) => export_fn(&options, &paths, f, &runtime),
+            Item::Fn(f) => export_fn(&options, f),
             other => Err(Error::new_spanned(
                 other,
                 "`#[colibri::export]` goes on a struct, an enum, an `impl` block or a function",
@@ -117,82 +135,371 @@ fn no_generics(generics: &syn::Generics, what: &str) -> Result<()> {
     ))
 }
 
+fn extract_doc(attrs: &[syn::Attribute]) -> Option<String> {
+    let mut lines = Vec::new();
+    for attr in attrs {
+        if !attr.path().is_ident("doc") {
+            continue;
+        }
+        let syn::Meta::NameValue(nv) = &attr.meta else {
+            continue;
+        };
+        let syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(s),
+            ..
+        }) = &nv.value
+        else {
+            continue;
+        };
+        let text = s.value().replace("\r\n", "\n");
+        for line in text.split('\n') {
+            lines.push(line.strip_prefix(' ').unwrap_or(line).to_string());
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 // ---- structs and enums ----
 
-fn export_struct(options: &Options, paths: &Paths, item: ItemStruct) -> Result<TokenStream> {
+#[derive(Clone, Debug)]
+enum FieldDefault {
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    None,
+}
+
+impl FieldDefault {
+    fn to_tokens(&self, private: &TokenStream) -> TokenStream {
+        match self {
+            FieldDefault::Int(v) => quote!(#private::DefaultValue::Int(#v)),
+            FieldDefault::UInt(v) => quote!(#private::DefaultValue::UInt(#v)),
+            FieldDefault::Float(v) => quote!(#private::DefaultValue::Float(#v)),
+            FieldDefault::Bool(b) => quote!(#private::DefaultValue::Bool(#b)),
+            FieldDefault::Str(s) => {
+                quote!(#private::DefaultValue::Str(::std::string::String::from(#s)))
+            }
+            FieldDefault::None => quote!(#private::DefaultValue::None),
+        }
+    }
+}
+
+fn strip_expr_group(mut expr: &syn::Expr) -> &syn::Expr {
+    while let syn::Expr::Group(g) = expr {
+        expr = &g.expr;
+    }
+    expr
+}
+
+fn check_int_suffix(i: &syn::LitInt) -> Result<()> {
+    match i.suffix() {
+        "" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "isize" | "usize" => {
+            Ok(())
+        }
+        other => Err(Error::new_spanned(
+            i,
+            format!("unsupported integer literal suffix `{other}` in `#[colibri(default = ...)]`"),
+        )),
+    }
+}
+
+fn check_float_suffix(f: &syn::LitFloat) -> Result<()> {
+    match f.suffix() {
+        "" | "f32" | "f64" => Ok(()),
+        other => Err(Error::new_spanned(
+            f,
+            format!("unsupported float literal suffix `{other}` in `#[colibri(default = ...)]`"),
+        )),
+    }
+}
+
+fn parse_default_expr(expr: &syn::Expr) -> Result<FieldDefault> {
+    match strip_expr_group(expr) {
+        syn::Expr::Lit(syn::ExprLit { lit, .. }) => match lit {
+            syn::Lit::Int(i) => {
+                check_int_suffix(i)?;
+                let n: u64 = i.base10_digits().parse().map_err(|_| {
+                    Error::new_spanned(i, "integer default does not fit in 64 bits")
+                })?;
+                Ok(match i64::try_from(n) {
+                    Ok(v) => FieldDefault::Int(v),
+                    Err(_) => FieldDefault::UInt(n),
+                })
+            }
+            syn::Lit::Float(f) => {
+                check_float_suffix(f)?;
+                let v: f64 = f.base10_digits().parse().map_err(|_| {
+                    Error::new_spanned(f, "invalid float literal in `#[colibri(default = ...)]`")
+                })?;
+                if !v.is_finite() {
+                    return Err(Error::new_spanned(f, "default float must be finite"));
+                }
+                Ok(FieldDefault::Float(v))
+            }
+            syn::Lit::Bool(b) => Ok(FieldDefault::Bool(b.value)),
+            syn::Lit::Str(s) => Ok(FieldDefault::Str(s.value())),
+            _ => Err(Error::new_spanned(
+                expr,
+                "a field default must be an `int`, `float`, `bool`, `str`, or `none` literal",
+            )),
+        },
+        syn::Expr::Unary(syn::ExprUnary {
+            op: syn::UnOp::Neg(_),
+            expr: inner,
+            ..
+        }) => match strip_expr_group(inner) {
+            syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Int(i),
+                ..
+            }) => {
+                check_int_suffix(i)?;
+                let n: u64 = i.base10_digits().parse().map_err(|_| {
+                    Error::new_spanned(expr, "integer default does not fit in `i64`")
+                })?;
+                let v = i64::try_from(-(n as i128)).map_err(|_| {
+                    Error::new_spanned(expr, "integer default does not fit in `i64`")
+                })?;
+                Ok(FieldDefault::Int(v))
+            }
+            syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Float(f),
+                ..
+            }) => {
+                check_float_suffix(f)?;
+                let v: f64 = f.base10_digits().parse().map_err(|_| {
+                    Error::new_spanned(f, "invalid float literal in `#[colibri(default = ...)]`")
+                })?;
+                let v = -v;
+                if !v.is_finite() {
+                    return Err(Error::new_spanned(expr, "default float must be finite"));
+                }
+                let v = if v == 0.0 { 0.0 } else { v };
+                Ok(FieldDefault::Float(v))
+            }
+            _ => Err(Error::new_spanned(
+                expr,
+                "a field default must be a literal (`int`, `float`, `bool`, `str`, or `none`)",
+            )),
+        },
+        syn::Expr::Path(p) if p.qself.is_none() && p.path.is_ident("none") => {
+            Ok(FieldDefault::None)
+        }
+        syn::Expr::Path(p) if p.qself.is_none() && p.path.is_ident("None") => {
+            Err(Error::new_spanned(
+                expr,
+                "write `none` (lowercase) for an optional field default in `#[colibri(default = none)]`",
+            ))
+        }
+        _ => Err(Error::new_spanned(
+            expr,
+            "a field default must be a literal (`int`, `float`, `bool`, `str`, or `none`)",
+        )),
+    }
+}
+
+fn parse_field_default(attrs: &mut Vec<syn::Attribute>) -> Result<Option<FieldDefault>> {
+    let mut default = None;
+    let mut kept = Vec::with_capacity(attrs.len());
+    for attr in attrs.drain(..) {
+        if !attr.path().is_ident("colibri") {
+            kept.push(attr);
+            continue;
+        }
+        let syn::Meta::List(list) = &attr.meta else {
+            return Err(Error::new_spanned(
+                &attr,
+                "expected `#[colibri(default = <literal>)]`",
+            ));
+        };
+        let parser = |input: ParseStream| -> Result<Option<FieldDefault>> {
+            let mut found = None;
+            while !input.is_empty() {
+                let key: Ident = input.parse()?;
+                match key.to_string().as_str() {
+                    "default" => {
+                        if found.is_some() {
+                            return Err(Error::new(key.span(), "duplicate `default` option"));
+                        }
+                        input.parse::<Token![=]>()?;
+                        let expr: syn::Expr = input.parse()?;
+                        found = Some(parse_default_expr(&expr)?);
+                    }
+                    other => {
+                        return Err(Error::new(
+                            key.span(),
+                            format!(
+                                "unknown `#[colibri(...)]` option `{other}`: expected `default = <literal>`"
+                            ),
+                        ));
+                    }
+                }
+                if input.is_empty() {
+                    break;
+                }
+                input.parse::<Token![,]>()?;
+            }
+            Ok(found)
+        };
+        let parsed = parser.parse2(list.tokens.clone())?;
+        let Some(val) = parsed else {
+            return Err(Error::new_spanned(
+                &attr,
+                "expected `#[colibri(default = <literal>)]`",
+            ));
+        };
+        if default.is_some() {
+            return Err(Error::new_spanned(
+                &attr,
+                "duplicate `#[colibri(default = ...)]` attribute",
+            ));
+        }
+        default = Some(val);
+    }
+    *attrs = kept;
+    Ok(default)
+}
+
+fn reject_colibri_attrs(attrs: &[syn::Attribute], context: &str) -> Result<()> {
+    if let Some(attr) = attrs.iter().find(|a| a.path().is_ident("colibri")) {
+        return Err(Error::new_spanned(
+            attr,
+            format!("`#[colibri(...)]` attributes are not supported on {context}"),
+        ));
+    }
+    Ok(())
+}
+
+fn export_struct(options: &Options, paths: &Paths, mut item: ItemStruct) -> Result<TokenStream> {
     no_generics(&item.generics, "an exported struct")?;
     let name = &item.ident;
     let private = &paths.private;
+    let doc = extract_doc(&item.attrs);
     if options.value.is_none() {
+        for field in &item.fields {
+            reject_colibri_attrs(&field.attrs, "fields of a host class")?;
+        }
         // An opaque host class: `describe` takes its methods from the exported `impl`.
         let describe = if options.no_methods.is_some() {
             quote! { fn describe(_: &mut #private::TypeBuilder<'_, Self>) {} }
         } else {
             quote! {
                 fn describe(d: &mut #private::TypeBuilder<'_, Self>) {
-                    <Self as #private::ExportedMethods>::describe_methods(d);
+                    d.export(|__colibri_d| <Self as #private::ExportedMethods>::describe_methods(__colibri_d));
                 }
             }
         };
+        let doc_const = doc.as_ref().map(|d| {
+            quote! { const DOC: ::core::option::Option<&'static str> = ::core::option::Option::Some(#d); }
+        });
         let text = name.unraw().to_string();
         return Ok(quote! {
             #item
             impl #private::HostType for #name {
                 const NAME: &'static str = #text;
+                #doc_const
                 #describe
+            }
+            impl #private::ExportTarget for #name {
+                const NAME: &'static str = #text;
+                const IS_VALUE: bool = false;
+                fn borrow_shared(
+                    cx: &mut #private::Cx<'_>,
+                    value: &#private::Value,
+                ) -> ::core::result::Result<#private::ExportReceiver<Self>, #private::HostFault> {
+                    #private::host_borrow_shared::<Self>(cx, value, #text)
+                }
+                fn borrow_mut(
+                    cx: &mut #private::Cx<'_>,
+                    value: &#private::Value,
+                ) -> ::core::result::Result<#private::ExportReceiver<Self>, #private::HostFault> {
+                    #private::host_borrow_mut::<Self>(cx, value, #text)
+                }
             }
         });
     }
     if let Some(span) = options.no_methods {
         return Err(Error::new(
             span,
-            "`no_methods` is for a host class, and a `value` struct has no methods",
+            "`no_methods` is for a host class, not a `value` struct",
         ));
     }
-    let Fields::Named(fields) = &item.fields else {
+    let Fields::Named(fields) = &mut item.fields else {
         return Err(Error::new_spanned(
             &item.fields,
             "a `value` struct needs named fields: Colibri structs are `struct Name { field: type }`",
         ));
     };
-    let mut names = Vec::new();
-    let mut types = Vec::new();
-    for field in &fields.named {
-        let ident = field.ident.as_ref().expect("named fields have names");
+    let mut defaults = Vec::with_capacity(fields.named.len());
+    for field in &mut fields.named {
         if !matches!(field.vis, Visibility::Public(_)) {
-            return Err(Error::new_spanned(
-                field,
-                format!(
-                    "the field `{ident}` must be `pub`: a `value` struct is converted field by field, and scripts see every field"
-                ),
-            ));
+            let ident = field.ident.as_ref().expect("named fields have names");
+            let msg = format!(
+                "the field `{ident}` must be `pub`: a `value` struct is converted field by field, and scripts see every field"
+            );
+            return Err(Error::new_spanned(&*field, msg));
         }
-        names.push(ident);
-        types.push(&field.ty);
+        defaults.push(parse_field_default(&mut field.attrs)?);
     }
+    let names: Vec<Ident> = fields
+        .named
+        .iter()
+        .map(|f| f.ident.clone().expect("named fields have names"))
+        .collect();
+    let types: Vec<Type> = fields.named.iter().map(|f| f.ty.clone()).collect();
     let text = name.unraw().to_string();
     let field_texts: Vec<String> = names.iter().map(|n| n.unraw().to_string()).collect();
     let indices: Vec<usize> = (0..names.len()).collect();
-    let copy_check = quote_spanned! {name.span()=>
-        const _: fn() = || {
-            fn assert_copy<T: ::core::marker::Copy>() {}
-            assert_copy::<#name>();
-        };
+    let set_doc = doc.as_ref().map(|d| {
+        quote! { reg.set_doc_of(::core::any::TypeId::of::<#name>(), #d); }
+    });
+    let has_defaults = defaults.iter().any(Option::is_some);
+    let define_struct = if has_defaults {
+        let default_tokens: Vec<TokenStream> = defaults
+            .iter()
+            .map(|d| match d {
+                Some(val) => {
+                    let tok = val.to_tokens(private);
+                    quote!(::core::option::Option::Some(#tok))
+                }
+                None => quote!(::core::option::Option::None),
+            })
+            .collect();
+        quote! {
+            let fields = ::std::vec![
+                #((#field_texts, <#types as #private::IntoColibri>::ty(reg), #default_tokens)),*
+            ];
+            let desc = reg.define_struct_of_with_defaults(::core::any::TypeId::of::<#name>(), #text, fields);
+        }
+    } else {
+        quote! {
+            let fields = ::std::vec![
+                #((#field_texts, <#types as #private::IntoColibri>::ty(reg))),*
+            ];
+            let desc = reg.define_struct_of(::core::any::TypeId::of::<#name>(), #text, fields);
+        }
     };
     Ok(quote! {
         #item
-        #copy_check
         impl #private::RefParam for #name {
             type Owned = #name;
         }
         impl #private::IntoColibri for #name {
+            #[allow(unused_variables)]
             fn ty(reg: &mut #private::TypeRegistry) -> #private::TypeDesc {
-                let fields = ::std::vec![
-                    #((#field_texts, <#types as #private::IntoColibri>::ty(reg))),*
-                ];
-                reg.name_rust_type(::core::any::TypeId::of::<#name>(), ::core::any::type_name::<#name>());
-                reg.define_struct_of(::core::any::TypeId::of::<#name>(), #text, fields)
+                reg.describe_value_type(
+                    ::core::any::TypeId::of::<#name>(),
+                    #text,
+                    ::core::any::type_name::<#name>(),
+                    |reg| {
+                        #define_struct
+                        #set_doc
+                        desc
+                    },
+                )
             }
+            #[allow(unused_variables)]
             fn into_colibri(self, cx: &mut #private::Cx<'_>) -> #private::Value {
                 let fields = ::std::vec![
                     #(<#types as #private::IntoColibri>::into_colibri(self.#names, cx)),*
@@ -209,6 +516,7 @@ fn export_struct(options: &Options, paths: &Paths, item: ItemStruct) -> Result<T
                 value: &#private::Value,
                 cx: &mut #private::Cx<'_>,
             ) -> ::core::result::Result<Self, #private::Error> {
+                let _depth = #private::Value::enter_convert_depth()?;
                 ::core::result::Result::Ok(#name {
                     #(#names: <#types as #private::FromColibri>::from_colibri(
                         &#private::field(value, #indices, #text)?,
@@ -217,7 +525,40 @@ fn export_struct(options: &Options, paths: &Paths, item: ItemStruct) -> Result<T
                 })
             }
         }
+        impl #private::ExportTarget for #name {
+            const NAME: &'static str = #text;
+            const IS_VALUE: bool = true;
+            fn borrow_shared(
+                cx: &mut #private::Cx<'_>,
+                value: &#private::Value,
+            ) -> ::core::result::Result<#private::ExportReceiver<Self>, #private::HostFault> {
+                #private::value_borrow_shared::<Self>(cx, value)
+            }
+            fn borrow_mut(
+                _cx: &mut #private::Cx<'_>,
+                _value: &#private::Value,
+            ) -> ::core::result::Result<#private::ExportReceiver<Self>, #private::HostFault> {
+                #private::value_borrow_mut::<Self>(#text)
+            }
+        }
     })
+}
+
+enum VariantShape<'a> {
+    Unit,
+    EmptyTuple,
+    EmptyNamed,
+    Tuple(Vec<&'a Type>),
+    Named(Vec<(&'a Ident, &'a Type)>),
+}
+
+impl VariantShape<'_> {
+    fn is_unit_like(&self) -> bool {
+        matches!(
+            self,
+            VariantShape::Unit | VariantShape::EmptyTuple | VariantShape::EmptyNamed
+        )
+    }
 }
 
 fn export_enum(options: &Options, paths: &Paths, item: ItemEnum) -> Result<TokenStream> {
@@ -230,7 +571,7 @@ fn export_enum(options: &Options, paths: &Paths, item: ItemEnum) -> Result<Token
     if let Some(span) = options.no_methods {
         return Err(Error::new(
             span,
-            "`no_methods` is for a host class, and a `value` enum has no methods",
+            "`no_methods` is for a host class, not a `value` enum",
         ));
     }
     no_generics(&item.generics, "an exported enum")?;
@@ -238,14 +579,9 @@ fn export_enum(options: &Options, paths: &Paths, item: ItemEnum) -> Result<Token
     let private = &paths.private;
     let mut variants = Vec::new();
     for v in &item.variants {
-        if !matches!(v.fields, Fields::Unit) {
-            return Err(Error::new_spanned(
-                &v.fields,
-                format!(
-                    "the variant `{}` has a payload: only enums without payloads can be exported, as Colibri enums",
-                    v.ident
-                ),
-            ));
+        reject_colibri_attrs(&v.attrs, "enum variants")?;
+        for f in &v.fields {
+            reject_colibri_attrs(&f.attrs, "enum variant fields")?;
         }
         if let Some((_, discriminant)) = &v.discriminant {
             return Err(Error::new_spanned(
@@ -253,42 +589,246 @@ fn export_enum(options: &Options, paths: &Paths, item: ItemEnum) -> Result<Token
                 "an exported enum cannot give its variants numbers: Colibri identifies them by position",
             ));
         }
-        variants.push(&v.ident);
+        let shape = match &v.fields {
+            Fields::Unit => VariantShape::Unit,
+            Fields::Unnamed(u) if u.unnamed.is_empty() => VariantShape::EmptyTuple,
+            Fields::Named(n) if n.named.is_empty() => VariantShape::EmptyNamed,
+            Fields::Unnamed(u) => VariantShape::Tuple(u.unnamed.iter().map(|f| &f.ty).collect()),
+            Fields::Named(n) => VariantShape::Named(
+                n.named
+                    .iter()
+                    .map(|f| (f.ident.as_ref().expect("named fields have names"), &f.ty))
+                    .collect(),
+            ),
+        };
+        variants.push((&v.ident, shape));
     }
+    let doc = extract_doc(&item.attrs);
+    let set_doc = doc.as_ref().map(|d| {
+        quote! { reg.set_doc_of(::core::any::TypeId::of::<#name>(), #d); }
+    });
     let text = name.unraw().to_string();
-    let variant_texts: Vec<String> = variants.iter().map(|v| v.unraw().to_string()).collect();
-    let indices: Vec<u32> = (0..variants.len() as u32).collect();
+    let all_unit = variants.iter().all(|(_, shape)| shape.is_unit_like());
+
+    let (ty_body, into_body, from_arms) = if all_unit {
+        let variant_texts: Vec<String> = variants
+            .iter()
+            .map(|(v, _)| v.unraw().to_string())
+            .collect();
+        let mut into_arms = Vec::new();
+        let mut from_arms = Vec::new();
+        for (idx, (v_ident, shape)) in variants.iter().enumerate() {
+            let index = idx as u32;
+            let v_text = v_ident.unraw().to_string();
+            let (pat, ctor) = match shape {
+                VariantShape::Unit => (quote!(#name::#v_ident), quote!(#name::#v_ident)),
+                VariantShape::EmptyTuple => (quote!(#name::#v_ident()), quote!(#name::#v_ident())),
+                VariantShape::EmptyNamed => {
+                    (quote!(#name::#v_ident {}), quote!(#name::#v_ident {}))
+                }
+                VariantShape::Tuple(_) | VariantShape::Named(_) => unreachable!(),
+            };
+            into_arms.push(quote! { #pat => #index, });
+            from_arms.push(quote! {
+                ::core::option::Option::Some(#index) => {
+                    #private::check_enum_arity(value, 0usize, #text, #v_text)?;
+                    ::core::result::Result::Ok(#ctor)
+                }
+            });
+        }
+        let ty_body = quote! {
+            let desc = reg.define_enum_of(::core::any::TypeId::of::<#name>(), #text, &[#(#variant_texts),*]);
+            #set_doc
+            desc
+        };
+        let into_body = if variants.is_empty() {
+            quote! { match self {} }
+        } else {
+            quote! {
+                let index: u32 = match self {
+                    #(#into_arms)*
+                };
+                cx.new_variant_of(::core::any::TypeId::of::<#name>(), #text, index)
+            }
+        };
+        (ty_body, into_body, from_arms)
+    } else {
+        let mut variant_descs = Vec::new();
+        let mut into_arms = Vec::new();
+        let mut from_arms = Vec::new();
+        for (idx, (v_ident, shape)) in variants.iter().enumerate() {
+            let index = idx as u32;
+            let v_text = v_ident.unraw().to_string();
+            match shape {
+                VariantShape::Unit => {
+                    variant_descs.push(quote!(#private::EnumVariantDesc::unit(#v_text)));
+                    into_arms.push(quote!(#name::#v_ident => (#index, ::std::vec::Vec::new()),));
+                    from_arms.push(quote! {
+                        ::core::option::Option::Some(#index) => {
+                            #private::check_enum_arity(value, 0usize, #text, #v_text)?;
+                            ::core::result::Result::Ok(#name::#v_ident)
+                        }
+                    });
+                }
+                VariantShape::EmptyTuple => {
+                    variant_descs.push(quote!(#private::EnumVariantDesc::unit(#v_text)));
+                    into_arms.push(quote!(#name::#v_ident() => (#index, ::std::vec::Vec::new()),));
+                    from_arms.push(quote! {
+                        ::core::option::Option::Some(#index) => {
+                            #private::check_enum_arity(value, 0usize, #text, #v_text)?;
+                            ::core::result::Result::Ok(#name::#v_ident())
+                        }
+                    });
+                }
+                VariantShape::EmptyNamed => {
+                    variant_descs.push(quote!(#private::EnumVariantDesc::unit(#v_text)));
+                    into_arms.push(quote!(#name::#v_ident {} => (#index, ::std::vec::Vec::new()),));
+                    from_arms.push(quote! {
+                        ::core::option::Option::Some(#index) => {
+                            #private::check_enum_arity(value, 0usize, #text, #v_text)?;
+                            ::core::result::Result::Ok(#name::#v_ident {})
+                        }
+                    });
+                }
+                VariantShape::Tuple(tys) => {
+                    let arity = tys.len();
+                    let bindings: Vec<Ident> = (0..arity)
+                        .map(|i| format_ident!("__colibri_f{i}"))
+                        .collect();
+                    let field_indices: Vec<usize> = (0..arity).collect();
+                    variant_descs.push(quote! {
+                        #private::EnumVariantDesc::positional(
+                            #v_text,
+                            ::std::vec![#(<#tys as #private::IntoColibri>::ty(reg)),*],
+                        )
+                    });
+                    into_arms.push(quote! {
+                        #name::#v_ident(#(#bindings),*) => (
+                            #index,
+                            ::std::vec![
+                                #(<#tys as #private::IntoColibri>::into_colibri(#bindings, cx)),*
+                            ],
+                        ),
+                    });
+                    from_arms.push(quote! {
+                        ::core::option::Option::Some(#index) => {
+                            #private::check_enum_arity(value, #arity, #text, #v_text)?;
+                            ::core::result::Result::Ok(#name::#v_ident(
+                                #(<#tys as #private::FromColibri>::from_colibri(
+                                    &#private::enum_field(value, #field_indices, #text, #v_text)?,
+                                    cx,
+                                )?),*
+                            ))
+                        }
+                    });
+                }
+                VariantShape::Named(fields) => {
+                    let arity = fields.len();
+                    let f_idents: Vec<&Ident> = fields.iter().map(|(id, _)| *id).collect();
+                    let f_texts: Vec<String> =
+                        f_idents.iter().map(|id| id.unraw().to_string()).collect();
+                    let f_tys: Vec<&Type> = fields.iter().map(|(_, ty)| *ty).collect();
+                    let bindings: Vec<Ident> = (0..arity)
+                        .map(|i| format_ident!("__colibri_f{i}"))
+                        .collect();
+                    let field_indices: Vec<usize> = (0..arity).collect();
+                    variant_descs.push(quote! {
+                        #private::EnumVariantDesc::named(
+                            #v_text,
+                            ::std::vec![#((#f_texts, <#f_tys as #private::IntoColibri>::ty(reg))),*],
+                        )
+                    });
+                    into_arms.push(quote! {
+                        #name::#v_ident { #(#f_idents: #bindings),* } => (
+                            #index,
+                            ::std::vec![
+                                #(<#f_tys as #private::IntoColibri>::into_colibri(#bindings, cx)),*
+                            ],
+                        ),
+                    });
+                    from_arms.push(quote! {
+                        ::core::option::Option::Some(#index) => {
+                            #private::check_enum_arity(value, #arity, #text, #v_text)?;
+                            ::core::result::Result::Ok(#name::#v_ident {
+                                #(#f_idents: <#f_tys as #private::FromColibri>::from_colibri(
+                                    &#private::enum_field(value, #field_indices, #text, #v_text)?,
+                                    cx,
+                                )?),*
+                            })
+                        }
+                    });
+                }
+            }
+        }
+        let ty_body = quote! {
+            let variants = ::std::vec![#(#variant_descs),*];
+            let desc = reg.define_data_enum_of(::core::any::TypeId::of::<#name>(), #text, variants);
+            #set_doc
+            desc
+        };
+        let into_body = quote! {
+            let (index, payload): (u32, ::std::vec::Vec<#private::Value>) = match self {
+                #(#into_arms)*
+            };
+            #private::make_enum_val(cx, ::core::any::TypeId::of::<#name>(), #text, index, payload)
+        };
+        (ty_body, into_body, from_arms)
+    };
+
     Ok(quote! {
         #item
         impl #private::RefParam for #name {
             type Owned = #name;
         }
         impl #private::IntoColibri for #name {
+            #[allow(unused_variables)]
             fn ty(reg: &mut #private::TypeRegistry) -> #private::TypeDesc {
-                reg.name_rust_type(::core::any::TypeId::of::<#name>(), ::core::any::type_name::<#name>());
-                reg.define_enum_of(::core::any::TypeId::of::<#name>(), #text, &[#(#variant_texts),*])
+                reg.describe_value_type(
+                    ::core::any::TypeId::of::<#name>(),
+                    #text,
+                    ::core::any::type_name::<#name>(),
+                    |reg| {
+                        #ty_body
+                    },
+                )
             }
+            #[allow(unused_variables)]
             fn into_colibri(self, cx: &mut #private::Cx<'_>) -> #private::Value {
-                let index: u32 = match self {
-                    #(#name::#variants => #indices,)*
-                };
-                cx.new_variant_of(::core::any::TypeId::of::<#name>(), #text, index)
+                #into_body
             }
         }
         impl #private::FromColibri for #name {
             fn ty(reg: &mut #private::TypeRegistry) -> #private::TypeDesc {
                 <Self as #private::IntoColibri>::ty(reg)
             }
+            #[allow(unused_variables)]
             fn from_colibri(
                 value: &#private::Value,
-                _cx: &mut #private::Cx<'_>,
+                cx: &mut #private::Cx<'_>,
             ) -> ::core::result::Result<Self, #private::Error> {
+                let _depth = #private::Value::enter_convert_depth()?;
                 match value.variant_index() {
-                    #(::core::option::Option::Some(#indices) => ::core::result::Result::Ok(#name::#variants),)*
+                    #(#from_arms)*
                     other => ::core::result::Result::Err(#private::Error::Convert(
                         ::std::format!("expected a `{}` value, got variant {:?}", #text, other),
                     )),
                 }
+            }
+        }
+        impl #private::ExportTarget for #name {
+            const NAME: &'static str = #text;
+            const IS_VALUE: bool = true;
+            fn borrow_shared(
+                cx: &mut #private::Cx<'_>,
+                value: &#private::Value,
+            ) -> ::core::result::Result<#private::ExportReceiver<Self>, #private::HostFault> {
+                #private::value_borrow_shared::<Self>(cx, value)
+            }
+            fn borrow_mut(
+                _cx: &mut #private::Cx<'_>,
+                _value: &#private::Value,
+            ) -> ::core::result::Result<#private::ExportReceiver<Self>, #private::HostFault> {
+                #private::value_borrow_mut::<Self>(#text)
             }
         }
     })
@@ -331,7 +871,7 @@ fn lower(paths: &Paths, ident: &Ident, ty: &Type) -> Result<Lowered> {
             arg: quote!(#ident),
         });
     };
-    let elem = &*r.elem;
+    let elem = strip(&r.elem);
     let span = ty.span();
     if r.mutability.is_some() {
         if matches!(elem, Type::Slice(_)) || matches!(elem, Type::Path(p) if p.path.is_ident("str"))
@@ -407,20 +947,55 @@ fn check_output(sig: &Signature) -> Result<()> {
     Ok(())
 }
 
-fn is_ctx(ty: &Type) -> bool {
+fn is_ctx(ty: &Type, runtime: Option<&syn::Path>) -> bool {
     let Type::Reference(r) = strip(ty) else {
         return false;
     };
     if r.mutability.is_none() {
         return false;
     }
-    match &*r.elem {
-        Type::Path(p) => p.path.segments.last().is_some_and(|s| s.ident == "Ctx"),
-        _ => false,
+    let Type::Path(p) = strip(&r.elem) else {
+        return false;
+    };
+    if p.qself.is_some() {
+        return false;
     }
+    let segs: Vec<&syn::PathSegment> = p.path.segments.iter().collect();
+    let Some(last) = segs.last() else {
+        return false;
+    };
+    if last.ident != "Ctx" {
+        return false;
+    }
+    if segs.len() == 1 {
+        return p.path.leading_colon.is_none();
+    }
+    let prev = &segs[segs.len() - 2].ident;
+    if prev == "colibri" || prev == "colibri_runtime" {
+        return true;
+    }
+    if let Some(rt) = runtime {
+        let rt_segs: Vec<&syn::PathSegment> = rt.segments.iter().collect();
+        let prefix = &segs[..segs.len() - 1];
+        let is_relative_prefix = prefix.len() > rt_segs.len()
+            && matches!(
+                prefix[0].ident.to_string().as_str(),
+                "crate" | "super" | "self"
+            );
+        if !rt_segs.is_empty()
+            && (prefix.len() == rt_segs.len() || is_relative_prefix)
+            && prefix[prefix.len() - rt_segs.len()..]
+                .iter()
+                .zip(rt_segs.iter())
+                .all(|(a, b)| a.ident == b.ident)
+        {
+            return true;
+        }
+    }
+    false
 }
 
-fn analyse(sig: &Signature, allow_receiver: bool) -> Result<Exported> {
+fn analyse(sig: &Signature, allow_receiver: bool, runtime: Option<&syn::Path>) -> Result<Exported> {
     let what = format!("`{}`", sig.ident);
     if let Some(span) = sig.asyncness.map(|t| t.span) {
         return Err(Error::new(
@@ -486,7 +1061,7 @@ fn analyse(sig: &Signature, allow_receiver: bool) -> Result<Exported> {
                     ));
                 }
                 let first_after_receiver = i == usize::from(receiver.is_some());
-                if first_after_receiver && is_ctx(&typed.ty) && ctx.is_none() {
+                if first_after_receiver && is_ctx(&typed.ty, runtime) && ctx.is_none() {
                     ctx = Some((pat.ident.clone(), (*typed.ty).clone()));
                 } else {
                     params.push((pat.ident.clone(), (*typed.ty).clone()));
@@ -537,21 +1112,31 @@ fn export_impl(options: &Options, paths: &Paths, item: ItemImpl) -> Result<Token
         if !matches!(f.vis, Visibility::Public(_)) {
             continue;
         }
-        describe.push(describe_member(paths, f)?);
+        describe.push(describe_member(paths, f, options.runtime.as_ref())?);
     }
     Ok(quote! {
         #item
         impl #private::ExportedMethods for #self_ty {
             #[allow(unused_variables)]
-            fn describe_methods(d: &mut #private::TypeBuilder<'_, Self>) {
+            fn describe_methods(d: &mut #private::ExportBuilder<'_, Self>) {
                 #(#describe)*
             }
         }
     })
 }
 
-fn describe_member(paths: &Paths, f: &ImplItemFn) -> Result<TokenStream> {
-    let e = analyse(&f.sig, true)?;
+fn describe_member(
+    paths: &Paths,
+    f: &ImplItemFn,
+    runtime: Option<&syn::Path>,
+) -> Result<TokenStream> {
+    let e = analyse(&f.sig, true, runtime)?;
+    let cfgs: Vec<&syn::Attribute> = f
+        .attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("cfg"))
+        .collect();
+    let doc_chain = extract_doc(&f.attrs).map(|doc| quote!(.doc(#doc)));
     let name = &e.name;
     let ident = &e.ident;
     let names = e.param_names();
@@ -567,9 +1152,10 @@ fn describe_member(paths: &Paths, f: &ImplItemFn) -> Result<TokenStream> {
     let ctx_arg = e.ctx.as_ref().map(|(n, _)| quote!(#n,));
     Ok(match e.receiver {
         None => quote! {
+            #(#cfgs)*
             d.static_fn(#name, [#(#names),*], |#ctx_param #(#pats: #types),*| {
                 Self::#ident(#ctx_arg #(#args),*)
-            });
+            })#doc_chain;
         },
         Some(mutable) => {
             let (method, this_ty) = if mutable {
@@ -578,25 +1164,42 @@ fn describe_member(paths: &Paths, f: &ImplItemFn) -> Result<TokenStream> {
                 (format_ident!("method"), quote!(&Self))
             };
             quote! {
-                d.#method(#name, [#(#names),*], |#ctx_param this: #this_ty, #(#pats: #types),*| {
-                    Self::#ident(this, #ctx_arg #(#args),*)
-                });
+                #(#cfgs)*
+                d.#method(#name, [#(#names),*], |#ctx_param __colibri_this: #this_ty, #(#pats: #types),*| {
+                    Self::#ident(__colibri_this, #ctx_arg #(#args),*)
+                })#doc_chain;
             }
         }
     })
 }
 
-fn export_fn(
-    options: &Options,
-    paths: &Paths,
-    item: ItemFn,
-    runtime: &TokenStream,
-) -> Result<TokenStream> {
+/// How `options.runtime` is spelled inside a generated child module, and whether that child
+/// module needs `use super::*;` for a bare relative path like `my_rt`.
+fn submodule_runtime(runtime: Option<&syn::Path>) -> (TokenStream, bool) {
+    let Some(path) = runtime else {
+        return (quote!(::colibri_runtime), false);
+    };
+    if path.leading_colon.is_some() || path.segments.first().is_some_and(|s| s.ident == "crate") {
+        return (quote!(#path), false);
+    }
+    if path.segments.first().is_some_and(|s| s.ident == "super") {
+        return (quote!(super::#path), false);
+    }
+    if path.segments.first().is_some_and(|s| s.ident == "self") {
+        let mut rewritten = path.clone();
+        let first = rewritten.segments.first_mut().expect("checked first");
+        first.ident = Ident::new("super", first.ident.span());
+        return (quote!(#rewritten), false);
+    }
+    (quote!(#path), true)
+}
+
+fn export_fn(options: &Options, item: ItemFn) -> Result<TokenStream> {
     only_value_allowed(options, "a function")?;
     if let Some(span) = options.no_methods {
         return Err(Error::new(span, "`no_methods` is for a host class"));
     }
-    let e = analyse(&item.sig, false)?;
+    let e = analyse(&item.sig, false, options.runtime.as_ref())?;
     let name = &e.name;
     let ident = &e.ident;
     let vis = &item.vis;
@@ -606,27 +1209,41 @@ fn export_fn(
         .params
         .iter()
         .any(|(_, t)| matches!(strip(t), Type::Reference(_)));
+    let (runtime, needs_super_import) = submodule_runtime(options.runtime.as_ref());
+    let submod_paths = Paths {
+        private: quote!(#runtime::__private),
+    };
     // A function with reference parameters is called through a closure that owns them.
-    let (imports, callee) = if has_refs {
+    let callee = if has_refs {
         let lowered = e
             .params
             .iter()
-            .map(|(n, t)| lower(paths, n, t))
+            .map(|(n, t)| lower(&submod_paths, n, t))
             .collect::<Result<Vec<_>>>()?;
         let pats: Vec<&TokenStream> = lowered.iter().map(|l| &l.pat).collect();
         let types: Vec<&TokenStream> = lowered.iter().map(|l| &l.ty).collect();
         let args: Vec<&TokenStream> = lowered.iter().map(|l| &l.arg).collect();
         let ctx_param = e.ctx.as_ref().map(|(n, t)| quote!(#n: #t,));
         let ctx_arg = e.ctx.as_ref().map(|(n, _)| quote!(#n,));
-        (
-            quote!(
-                #[allow(unused_imports)]
-                use super::*;
-            ),
-            quote!(|#ctx_param #(#pats: #types),*| super::#ident(#ctx_arg #(#args),*)),
-        )
+        quote!(|#ctx_param #(#pats: #types),*| super::#ident(#ctx_arg #(#args),*))
     } else {
-        (quote!(), quote!(super::#ident))
+        quote!(super::#ident)
+    };
+    let imports = (has_refs || needs_super_import).then(|| {
+        quote!(
+            #[allow(unused_imports)]
+            use super::*;
+        )
+    });
+    let (reg_call, exp_call) = match extract_doc(&item.attrs) {
+        Some(doc) => (
+            quote!(#runtime::__private::register_exported(vm, #name, [#(#names),*], #callee).map(|r| r.doc(#doc))),
+            quote!(#runtime::__private::register_exported_in_doc(module, #name, [#(#names),*], #callee, #doc)),
+        ),
+        None => (
+            quote!(#runtime::__private::register_exported(vm, #name, [#(#names),*], #callee)),
+            quote!(#runtime::__private::register_exported_in(module, #name, [#(#names),*], #callee)),
+        ),
     };
     Ok(quote! {
         #item
@@ -637,13 +1254,13 @@ fn export_fn(
             pub fn register(
                 vm: &mut #runtime::Vm,
             ) -> ::core::result::Result<#runtime::Registration<'_>, #runtime::Error> {
-                #runtime::__private::register_exported(vm, #name, [#(#names),*], #callee)
+                #reg_call
             }
             /// Registers the function into a module: `module.add_fn(name::export)?`.
             pub fn export(
                 module: &mut #runtime::HostModule<'_>,
             ) -> ::core::result::Result<(), #runtime::Error> {
-                #runtime::__private::register_exported_in(module, #name, [#(#names),*], #callee)
+                #exp_call
             }
         }
     })
@@ -674,11 +1291,7 @@ pub fn module(args: TokenStream, item: TokenStream) -> TokenStream {
                 "`#[colibri::module]` goes on a function: `fn name(m: &mut colibri::Module<'_>) -> Result<(), colibri::Error>`",
             )
         })?;
-        let runtime = match &options.runtime {
-            Some(path) => quote!(#path),
-            None => quote!(::colibri_runtime),
-        };
-        module_fn(item, &runtime, nested)
+        module_fn(item, options.runtime.as_ref(), nested)
     });
     match result {
         Ok(tokens) => tokens,
@@ -700,7 +1313,7 @@ fn last_segment(ty: &Type) -> Option<&syn::PathSegment> {
     }
 }
 
-fn module_fn(item: ItemFn, runtime: &TokenStream, nested: bool) -> Result<TokenStream> {
+fn module_fn(item: ItemFn, runtime: Option<&syn::Path>, nested: bool) -> Result<TokenStream> {
     let sig = &item.sig;
     let ident = &sig.ident;
     if let Some(t) = &sig.asyncness {
@@ -789,6 +1402,13 @@ fn module_fn(item: ItemFn, runtime: &TokenStream, nested: bool) -> Result<TokenS
             };
         }
     });
+    let (submod_runtime, needs_super_import) = submodule_runtime(runtime);
+    let imports = needs_super_import.then(|| {
+        quote! {
+            #[allow(unused_imports)]
+            use super::*;
+        }
+    });
     Ok(quote! {
         #item
         #root_check
@@ -796,16 +1416,17 @@ fn module_fn(item: ItemFn, runtime: &TokenStream, nested: bool) -> Result<TokenS
         /// registers the binding under the import name the manifest chose.
         #[doc(hidden)]
         pub mod __colibri_binding {
+            #imports
             /// The Rust name of the binding function. Informational: the import name is the
             /// manifest key.
             pub const NAME: &str = #name;
             /// Registers the binding's module under `name` in `vm`. A second registration
             /// under the same name is an error.
             pub fn register(
-                vm: &mut #runtime::Vm,
+                vm: &mut #submod_runtime::Vm,
                 name: &str,
-            ) -> ::core::result::Result<(), #runtime::Error> {
-                #runtime::__private::run_binding(vm, #name, name, super::#ident)
+            ) -> ::core::result::Result<(), #submod_runtime::Error> {
+                #submod_runtime::__private::run_binding(vm, #name, name, super::#ident)
             }
         }
     })
@@ -837,16 +1458,26 @@ mod tests {
     }
 
     #[test]
-    fn a_value_struct_converts_field_by_field_and_asserts_copy() {
+    fn a_value_struct_converts_field_by_field_without_requiring_copy() {
         let out = run(
             "value",
             "#[derive(Clone, Copy)] pub struct Vec3 { pub x: f32, pub y: f32 }",
         );
         assert!(out.contains("define_struct"), "{out}");
-        assert!(out.contains("assert_copy"), "{out}");
+        assert!(!out.contains("assert_copy"), "{out}");
         assert!(out.contains("new_struct"), "{out}");
         assert!(out.contains("colibri_runtime"), "{out}");
         assert!(!out.contains("compile_error"), "{out}");
+
+        let non_copy = run(
+            "value",
+            "#[derive(Clone)] pub struct Config { pub host: String, pub ports: Vec<i64>, pub label: Option<String> }",
+        );
+        assert!(non_copy.contains("define_struct_of"), "{non_copy}");
+        assert!(non_copy.contains("new_struct_of"), "{non_copy}");
+        assert!(non_copy.contains("RefParam for Config"), "{non_copy}");
+        assert!(!non_copy.contains("assert_copy"), "{non_copy}");
+        assert!(!non_copy.contains("compile_error"), "{non_copy}");
     }
 
     #[test]
@@ -862,12 +1493,53 @@ mod tests {
     }
 
     #[test]
-    fn enums_must_be_fieldless_without_numbers_and_by_value() {
+    fn enums_support_unit_and_payload_variants_without_numbers_and_by_value() {
         let ok = run("value", "enum Dir { North, South }");
         assert!(ok.contains("define_enum"), "{ok}");
-        assert!(error_of("value", "enum E { A(i64) }").contains("has a payload"));
+
+        let tuple_enum = run("value", "enum E { Idle, Move(i64, String) }");
+        assert!(tuple_enum.contains("define_data_enum_of"), "{tuple_enum}");
+        assert!(
+            tuple_enum.contains("EnumVariantDesc :: unit (\"Idle\")"),
+            "{tuple_enum}"
+        );
+        assert!(
+            tuple_enum.contains("EnumVariantDesc :: positional (\"Move\""),
+            "{tuple_enum}"
+        );
+        assert!(tuple_enum.contains("make_enum_val"), "{tuple_enum}");
+        assert!(!tuple_enum.contains("compile_error"), "{tuple_enum}");
+
+        let named_enum = run(
+            "value",
+            "enum Msg { Resize { w: i64, cx: String }, Empty {}, Unit() }",
+        );
+        assert!(
+            named_enum.contains("EnumVariantDesc :: named (\"Resize\""),
+            "{named_enum}"
+        );
+        assert!(
+            named_enum.contains("EnumVariantDesc :: unit (\"Empty\")"),
+            "{named_enum}"
+        );
+        assert!(
+            named_enum.contains("EnumVariantDesc :: unit (\"Unit\")"),
+            "{named_enum}"
+        );
+        // Named field `cx` is bound to a hygienic name and does not shadow `cx`.
+        assert!(named_enum.contains("cx : __colibri_f1"), "{named_enum}");
+        assert!(!named_enum.contains("compile_error"), "{named_enum}");
+
         assert!(error_of("value", "enum E { A = 3 }").contains("cannot give its variants numbers"));
         assert!(error_of("", "enum E { A }").contains("exported by value"));
+        assert!(
+            error_of("value", "enum E { #[colibri(default = 1)] A(i64) }")
+                .contains("not supported on enum variants")
+        );
+        assert!(
+            error_of("value", "enum E { A(#[colibri(default = 1)] i64) }")
+                .contains("not supported on enum variant fields")
+        );
     }
 
     #[test]
@@ -900,7 +1572,10 @@ mod tests {
         );
         assert!(out.contains("[\"n\"]"), "{out}");
         assert!(out.contains("cx : & mut colibri :: Ctx"), "{out}");
-        assert!(out.contains("Self :: spawn (this , cx , n)"), "{out}");
+        assert!(
+            out.contains("Self :: spawn (__colibri_this , cx , n)"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -1085,7 +1760,10 @@ mod tests {
             out.contains("text : < str as :: colibri_runtime :: __private :: RefParam > :: Owned"),
             "{out}"
         );
-        assert!(out.contains("Self :: say (this , & text)"), "{out}");
+        assert!(
+            out.contains("Self :: say (__colibri_this , & text)"),
+            "{out}"
+        );
         assert!(out.contains("[\"text\"]"), "{out}");
         assert!(!out.contains("compile_error"), "{out}");
     }
@@ -1100,7 +1778,7 @@ mod tests {
             out.contains("< [f32] as :: colibri_runtime :: __private :: RefParam > :: Owned"),
             "{out}"
         );
-        assert!(out.contains("Self :: sum (this , & xs)"), "{out}");
+        assert!(out.contains("Self :: sum (__colibri_this , & xs)"), "{out}");
     }
 
     #[test]
@@ -1113,10 +1791,13 @@ mod tests {
             out.contains("body : < Body as :: colibri_runtime :: __private :: RefParam > :: Owned"),
             "{out}"
         );
-        assert!(out.contains("Self :: pos (this , & body)"), "{out}");
+        assert!(
+            out.contains("Self :: pos (__colibri_this , & body)"),
+            "{out}"
+        );
         assert!(out.contains("mut body : < Body as :: colibri_runtime :: __private :: MutParam > :: Owned , by : f32"), "{out}");
         assert!(
-            out.contains("Self :: push (this , & mut body , by)"),
+            out.contains("Self :: push (__colibri_this , & mut body , by)"),
             "{out}"
         );
     }
@@ -1145,6 +1826,8 @@ mod tests {
     fn value_types_and_enums_can_be_borrowed() {
         let out = run("value", "#[derive(Clone, Copy)] struct P { pub x: f32 }");
         assert!(out.contains("RefParam for P"), "{out}");
+        let non_copy = run("value", "struct Config { pub host: String }");
+        assert!(non_copy.contains("RefParam for Config"), "{non_copy}");
         let out = run("value", "enum E { A }");
         assert!(out.contains("RefParam for E"), "{out}");
     }
@@ -1153,7 +1836,10 @@ mod tests {
     fn a_context_is_still_not_a_parameter() {
         let out = run("", "impl W { pub fn f(&self, cx: &mut Ctx, s: &str) {} }");
         assert!(out.contains("[\"s\"]"), "{out}");
-        assert!(out.contains("Self :: f (this , cx , & s)"), "{out}");
+        assert!(
+            out.contains("Self :: f (__colibri_this , cx , & s)"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -1196,5 +1882,355 @@ mod tests {
         let out = error_of("", "impl W { pub fn f(&self, s: &mut str) {} }");
         assert!(out.contains("`&mut str` or `&mut [T]`"), "{out}");
         assert!(error_of("", "fn f(s: &mut [i64]) {}").contains("`&mut str` or `&mut [T]`"));
+        assert!(
+            error_of("", "impl W { pub fn f(&self, s: &mut (str)) {} }")
+                .contains("`&mut str` or `&mut [T]`")
+        );
+        assert!(error_of("", "fn f(s: &mut ([i64])) {}").contains("`&mut str` or `&mut [T]`"));
+    }
+
+    #[test]
+    fn method_parameter_named_this_uses_hygienic_receiver() {
+        let out = run(
+            "",
+            "impl W { pub fn f(&self, this: i64) {} pub fn g(&mut self, cx: &mut Ctx, this: &str) {} }",
+        );
+        let file: syn::File = syn::parse_str(&out).expect("valid Rust");
+        let export_impl = file
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Impl(imp) if imp.trait_.is_some() => Some(imp),
+                _ => None,
+            })
+            .expect("ExportedMethods impl");
+        let describe_fn = match &export_impl.items[0] {
+            ImplItem::Fn(f) => f,
+            other => panic!("expected fn, got {}", quote!(#other)),
+        };
+        assert_eq!(describe_fn.block.stmts.len(), 2);
+        let rendered = quote!(#describe_fn).to_string();
+        assert!(
+            rendered.contains("| __colibri_this : & Self , this : i64 |"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Self :: f (__colibri_this , this)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("| cx : & mut Ctx , __colibri_this : & mut Self , this :"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Self :: g (__colibri_this , cx , & this)"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn cfg_attributes_on_impl_methods_propagate_to_registration() {
+        let out = run(
+            "",
+            "impl W { #[cfg(unix)] pub fn foo(&self) {} #[cfg(feature = \"extra\")] #[cfg(not(windows))] pub fn bar() {} }",
+        );
+        let file: syn::File = syn::parse_str(&out).expect("valid Rust");
+        let export_impl = file
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Impl(imp) if imp.trait_.is_some() => Some(imp),
+                _ => None,
+            })
+            .expect("ExportedMethods impl");
+        let describe_fn = match &export_impl.items[0] {
+            ImplItem::Fn(f) => f,
+            other => panic!("expected fn, got {}", quote!(#other)),
+        };
+        assert_eq!(describe_fn.block.stmts.len(), 2);
+
+        let syn::Stmt::Expr(syn::Expr::MethodCall(call_foo), Some(_)) = &describe_fn.block.stmts[0]
+        else {
+            let stmt = &describe_fn.block.stmts[0];
+            panic!("expected method call stmt: {}", quote!(#stmt));
+        };
+        assert_eq!(call_foo.method, "method");
+        assert_eq!(call_foo.attrs.len(), 1);
+        assert!(call_foo.attrs[0].path().is_ident("cfg"));
+        assert!(
+            quote!(#call_foo).to_string().contains("# [cfg (unix)]"),
+            "{}",
+            quote!(#call_foo)
+        );
+
+        let syn::Stmt::Expr(syn::Expr::MethodCall(call_bar), Some(_)) = &describe_fn.block.stmts[1]
+        else {
+            let stmt = &describe_fn.block.stmts[1];
+            panic!("expected static_fn call stmt: {}", quote!(#stmt));
+        };
+        assert_eq!(call_bar.method, "static_fn");
+        assert_eq!(call_bar.attrs.len(), 2);
+        assert!(call_bar.attrs.iter().all(|a| a.path().is_ident("cfg")));
+    }
+
+    #[test]
+    fn is_ctx_rejects_unrelated_paths_and_accepts_colibri_paths() {
+        // Unrelated multi-segment path is kept as a regular parameter, not treated as Ctx.
+        let unrelated = run("", "impl W { pub fn f(&self, cx: &mut my_app::Ctx) {} }");
+        assert!(unrelated.contains("[\"cx\"]"), "{unrelated}");
+        assert!(unrelated.contains("MutParam > :: Owned"), "{unrelated}");
+        let unrelated_paren = run("", "fn f(cx: &mut (my_app::Ctx)) {}");
+        assert!(unrelated_paren.contains("[\"cx\"]"), "{unrelated_paren}");
+
+        // Valid Ctx spellings (including parenthesised) are stripped from script params.
+        for (args, sig) in [
+            ("", "fn f(cx: &mut Ctx, a: i64) {}"),
+            ("", "fn f(cx: &mut colibri::Ctx, a: i64) {}"),
+            ("", "fn f(cx: &mut colibri_runtime::Ctx, a: i64) {}"),
+            ("", "fn f(cx: &mut ::colibri_runtime::Ctx, a: i64) {}"),
+            ("", "fn f(cx: &mut (colibri::Ctx), a: i64) {}"),
+            ("crate = my_rt", "fn f(cx: &mut my_rt::Ctx, a: i64) {}"),
+            (
+                "crate = my_engine::rt",
+                "fn f(cx: &mut my_engine::rt::Ctx, a: i64) {}",
+            ),
+        ] {
+            let out = run(args, sig);
+            assert!(out.contains("[\"a\"]"), "{sig}: {out}");
+            assert!(!out.contains("[\"cx\""), "{sig}: {out}");
+        }
+    }
+
+    #[test]
+    fn duplicate_macro_options_return_an_error() {
+        assert!(error_of("value, value", "struct S { pub x: i64 }").contains("duplicate `value`"));
+        assert!(error_of("no_methods, no_methods", "struct S;").contains("duplicate `no_methods`"));
+        assert!(error_of("crate = a, crate = b", "struct S;").contains("duplicate `crate`"));
+        assert!(
+            error_of("value, crate = a, value", "struct S { pub x: i64 }")
+                .contains("duplicate `value`")
+        );
+
+        let mod_dup_crate = module_run(
+            "crate = a, crate = b",
+            "fn p(m: &mut Module<'_>) -> Result<(), Error> { Ok(()) }",
+        );
+        assert!(mod_dup_crate.contains("compile_error"), "{mod_dup_crate}");
+        assert!(
+            mod_dup_crate.contains("duplicate `crate`"),
+            "{mod_dup_crate}"
+        );
+
+        let mod_dup_nested = module_run(
+            "nested, nested",
+            "fn p(m: &mut Module<'_>) -> Result<(), Error> { Ok(()) }",
+        );
+        assert!(mod_dup_nested.contains("compile_error"), "{mod_dup_nested}");
+        assert!(
+            mod_dup_nested.contains("duplicate `nested`"),
+            "{mod_dup_nested}"
+        );
+    }
+
+    #[test]
+    fn relative_crate_path_resolves_inside_generated_submodules() {
+        let out = run("crate = my_rt", "pub fn plain(a: i64) {}");
+        let file: syn::File = syn::parse_str(&out).expect("valid Rust");
+        let submod = file
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Mod(m) if m.ident == "plain" => Some(m),
+                _ => None,
+            })
+            .expect("generated module `plain`");
+        let items = &submod.content.as_ref().expect("inline mod").1;
+        assert!(
+            items.iter().any(|i| matches!(
+                i,
+                Item::Use(u) if quote!(#u).to_string().contains("use super :: *")
+            )),
+            "{out}"
+        );
+        let mod_tokens = quote!(#submod).to_string();
+        assert!(mod_tokens.contains("my_rt :: Vm"), "{mod_tokens}");
+        assert!(
+            mod_tokens.contains("my_rt :: __private :: register_exported"),
+            "{mod_tokens}"
+        );
+
+        // `self::` and `super::` prefixes are shifted for the child module.
+        let self_out = run("crate = self::my_rt", "pub fn plain(a: i64) {}");
+        assert!(self_out.contains("super :: my_rt :: Vm"), "{self_out}");
+        let super_out = run("crate = super::my_rt", "pub fn plain(a: i64) {}");
+        assert!(
+            super_out.contains("super :: super :: my_rt :: Vm"),
+            "{super_out}"
+        );
+
+        // `#[colibri::module(crate = my_rt)]` also brings `super::*` into `__colibri_binding`.
+        let mod_out = module_run(
+            "crate = my_rt",
+            "fn tools(m: &mut my_rt::Module<'_>) -> Result<(), my_rt::Error> { Ok(()) }",
+        );
+        let mod_file: syn::File = syn::parse_str(&mod_out).expect("valid Rust");
+        let binding_mod = mod_file
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Mod(m) if m.ident == "__colibri_binding" => Some(m),
+                _ => None,
+            })
+            .expect("generated module `__colibri_binding`");
+        let binding_items = &binding_mod.content.as_ref().expect("inline mod").1;
+        assert!(
+            binding_items.iter().any(|i| matches!(
+                i,
+                Item::Use(u) if quote!(#u).to_string().contains("use super :: *")
+            )),
+            "{mod_out}"
+        );
+    }
+
+    #[test]
+    fn doc_comments_propagate_to_exported_items_and_methods() {
+        let out = run(
+            "",
+            r#"
+            /// A point in 2D space.
+            #[colibri::export(value)]
+            pub struct Pt { pub x: f32, pub y: f32 }
+            "#,
+        );
+        // Note: attributes inside the snippet are parsed as part of the struct item.
+        let _ = out;
+
+        let fn_out = run(
+            "",
+            "/// Adds two numbers.\n///\n/// Returns their sum.\npub fn add(a: i64, b: i64) -> i64 { a + b }",
+        );
+        assert!(
+            fn_out.contains(". doc (\"Adds two numbers.\\n\\nReturns their sum.\")"),
+            "{fn_out}"
+        );
+        assert!(fn_out.contains("register_exported_in_doc"), "{fn_out}");
+
+        let impl_out = run(
+            "",
+            "impl Pt {\n/// Builds a point.\npub fn origin() -> Pt { Pt { x: 0.0, y: 0.0 } }\n/// Length.\npub fn len(&self) -> f32 { 0.0 }\n}",
+        );
+        assert!(impl_out.contains("ExportBuilder"), "{impl_out}");
+        assert!(
+            impl_out.contains(". doc (\"Builds a point.\")"),
+            "{impl_out}"
+        );
+        assert!(impl_out.contains(". doc (\"Length.\")"), "{impl_out}");
+
+        let class_out = run("", "/// World state.\npub struct World;");
+        assert!(
+            class_out.contains("const DOC : :: core :: option :: Option < & 'static str > = :: core :: option :: Option :: Some (\"World state.\")"),
+            "{class_out}"
+        );
+        assert!(
+            class_out.contains("impl :: colibri_runtime :: __private :: ExportTarget for World"),
+            "{class_out}"
+        );
+
+        let val_out = run(
+            "value",
+            "/// A 2D vector.\npub struct Vec2 { pub x: f32, pub y: f32 }",
+        );
+        assert!(val_out.contains("set_doc_of"), "{val_out}");
+        assert!(
+            val_out.contains("impl :: colibri_runtime :: __private :: ExportTarget for Vec2"),
+            "{val_out}"
+        );
+    }
+
+    #[test]
+    fn value_struct_field_defaults_parse_strip_attribute_and_reject_invalid() {
+        let out = run(
+            "value",
+            r#"
+            pub struct Config {
+                #[doc = "Host name."]
+                #[colibri(default = "localhost")]
+                pub host: String,
+                #[colibri(default = 8080)]
+                pub port: i64,
+                #[colibri(default = -4)]
+                pub offset: i64,
+                #[colibri(default = 1.5)]
+                pub scale: f64,
+                #[colibri(default = -0.25)]
+                pub bias: f64,
+                #[colibri(default = false)]
+                pub tls: bool,
+                #[colibri(default = none)]
+                pub tag: Option<String>,
+                pub required: i64,
+            }
+            "#,
+        );
+        assert!(!out.contains("compile_error"), "{out}");
+        assert!(out.contains("define_struct_of_with_defaults"), "{out}");
+        assert!(out.contains("DefaultValue :: Str"), "{out}");
+        assert!(out.contains("DefaultValue :: Int (8080"), "{out}");
+        assert!(out.contains("DefaultValue :: Int (- 4"), "{out}");
+        assert!(out.contains("DefaultValue :: Float (1.5"), "{out}");
+        assert!(out.contains("DefaultValue :: Float (- 0.25"), "{out}");
+        assert!(out.contains("DefaultValue :: Bool (false)"), "{out}");
+        assert!(out.contains("DefaultValue :: None"), "{out}");
+        // `#[colibri(...)]` was stripped from the emitted struct definition, while `#[doc]` stays.
+        let file: syn::File = syn::parse_str(&out).expect("valid Rust");
+        let Item::Struct(s) = &file.items[0] else {
+            panic!("expected struct");
+        };
+        for f in &s.fields {
+            assert!(
+                !f.attrs.iter().any(|a| a.path().is_ident("colibri")),
+                "colibri attr was not stripped: {out}"
+            );
+        }
+        assert!(
+            s.fields
+                .iter()
+                .next()
+                .unwrap()
+                .attrs
+                .iter()
+                .any(|a| a.path().is_ident("doc"))
+        );
+
+        // Invalid `#[colibri(...)]` usages produce clear compile errors.
+        assert!(
+            error_of(
+                "value",
+                "pub struct S { #[colibri(default = 1 + 2)] pub x: i64 }"
+            )
+            .contains("must be a literal")
+        );
+        assert!(
+            error_of(
+                "value",
+                "pub struct S { #[colibri(default = None)] pub x: Option<i64> }"
+            )
+            .contains("lowercase")
+        );
+        assert!(
+            error_of("value", "pub struct S { #[colibri(foo = 1)] pub x: i64 }")
+                .contains("unknown `#[colibri(...)]` option")
+        );
+        assert!(
+            error_of(
+                "value",
+                "pub struct S { #[colibri(default = 1)] #[colibri(default = 2)] pub x: i64 }"
+            )
+            .contains("duplicate")
+        );
+        assert!(
+            error_of("", "pub struct HostObj { #[colibri(default = 1)] x: i64 }")
+                .contains("not supported on fields of a host class")
+        );
     }
 }

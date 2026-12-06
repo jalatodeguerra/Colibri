@@ -242,3 +242,125 @@ fn find_fn_is_for_optional_hooks() {
         Err(colibri::Error::NotLoaded)
     ));
 }
+
+#[test]
+fn a_callback_panic_in_from_colibri_still_releases_return_value() {
+    struct PanicReturn;
+    impl colibri::FromColibri for PanicReturn {
+        fn ty(reg: &mut colibri::TypeRegistry) -> colibri::TypeDesc {
+            <colibri::Value as colibri::FromColibri>::ty(reg)
+        }
+        fn from_colibri(
+            _: &colibri::Value,
+            _: &mut colibri::Cx<'_>,
+        ) -> Result<Self, colibri::Error> {
+            panic!("boom during conversion")
+        }
+    }
+
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
+    vm.insert_state(None::<colibri::Callback<(), PanicReturn>>);
+    vm.register_fn(
+        "save",
+        |cx: &mut colibri::Ctx, cb: colibri::Callback<(), PanicReturn>| {
+            *cx.state_mut::<Option<colibri::Callback<(), PanicReturn>>>()
+                .unwrap() = Some(cb);
+        },
+    )
+    .unwrap();
+    vm.load_source(
+        "game.colibri",
+        r#"
+class Res { label: str }
+
+impl Drop for Res {
+    fn drop(self) { print("drop {self.label}") }
+}
+
+fn setup() {
+    save(fn() => Res { label: "ret" })
+}
+"#,
+    )
+    .unwrap();
+    vm.get_fn::<(), ()>("setup")
+        .unwrap()
+        .call(&mut vm, ())
+        .unwrap();
+    let cb = vm
+        .state_mut::<Option<colibri::Callback<(), PanicReturn>>>()
+        .unwrap()
+        .take()
+        .unwrap();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb.call(&mut vm, ())));
+    assert!(res.is_err());
+    assert_eq!(out.contents(), "drop ret\n");
+}
+
+#[test]
+fn stale_fn_checks_staleness_before_converting_args() {
+    struct PanicArg;
+    impl colibri::IntoColibri for PanicArg {
+        fn ty(reg: &mut colibri::TypeRegistry) -> colibri::TypeDesc {
+            <i64 as colibri::IntoColibri>::ty(reg)
+        }
+        fn into_colibri(self, _cx: &mut colibri::Cx<'_>) -> colibri::Value {
+            panic!("into_colibri must not run for a stale Fn handle");
+        }
+    }
+
+    let mut vm = colibri::Vm::builder().build();
+    vm.load_source("a.colibri", "fn id(x: int) -> int => x\n")
+        .unwrap();
+    let f = vm.get_fn::<(PanicArg,), i64>("id").unwrap();
+    vm.shutdown();
+
+    let err = f
+        .call(&mut vm, (PanicArg,))
+        .expect_err("calling stale Fn after shutdown must fail");
+    assert!(matches!(err, colibri::Error::StaleHandle), "{err}");
+}
+
+#[test]
+fn fn_call_conversion_panic_still_releases_return_value() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct HostRes(Arc<AtomicUsize>);
+    impl Drop for HostRes {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    impl colibri::HostType for HostRes {
+        const NAME: &'static str = "HostRes";
+        fn describe(_: &mut colibri::TypeBuilder<'_, Self>) {}
+    }
+
+    struct PanicReturn;
+    impl colibri::FromColibri for PanicReturn {
+        fn ty(reg: &mut colibri::TypeRegistry) -> colibri::TypeDesc {
+            <colibri::Handle<HostRes> as colibri::FromColibri>::ty(reg)
+        }
+        fn from_colibri(
+            _: &colibri::Value,
+            _: &mut colibri::Cx<'_>,
+        ) -> Result<Self, colibri::Error> {
+            panic!("boom during Fn::call return conversion")
+        }
+    }
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut vm = colibri::Vm::builder().build();
+    vm.register_type::<HostRes>().unwrap();
+    let drops_for_fn = Arc::clone(&drops);
+    vm.register_fn("new_res", move || HostRes(Arc::clone(&drops_for_fn)))
+        .unwrap();
+    vm.load_source("game.colibri", "fn make() -> HostRes => new_res()\n")
+        .unwrap();
+    let f = vm.get_fn::<(), PanicReturn>("make").unwrap();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.call(&mut vm, ())));
+    assert!(res.is_err());
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}

@@ -510,6 +510,19 @@ fn the_repl_has_no_program_folder() {
     assert_eq!(err, "");
 }
 
+#[test]
+fn vars_command_lists_session_variables_and_their_types() {
+    let (out, err) = repl(
+        ":vars\nlet x = 42\nlet mut s = \"hi\"\nconst XS = [1, 2]\n1 + 2\n:vars\nlet x = \"redefined\"\n:vars\n:reset\n:vars\n:help\n",
+    );
+    assert_eq!(err, "");
+    assert!(out.contains("(no variables)"), "{out}");
+    assert!(out.contains("x: int\ns: str\nXS: List[int]\n"), "{out}");
+    assert!(!out.contains("__last"), "{out}");
+    assert!(out.contains("x: str\ns: str\nXS: List[int]\n"), "{out}");
+    assert!(out.contains(":vars"), "{out}");
+}
+
 /// Stdout and stderr in one stream, in the order they were written.
 fn repl_merged(input: &str) -> String {
     use std::io::Read;

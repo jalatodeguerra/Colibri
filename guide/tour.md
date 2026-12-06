@@ -124,7 +124,7 @@ that the function never changes.
 ## Reserved words
 
 These words belong to the language, so none of them can be the name of a variable, a function,
-a parameter, a type, a field or a variant:
+a parameter, a type or a variant (nor a field, except `ok`, `err`, `some` and `none` below):
 
 ```text
 and as break class const continue defer else enum err extern
@@ -141,8 +141,27 @@ borrow own var
 ```
 
 `var` only gets a clearer error: Colibri has no `var`, a mutable binding is `let mut`. Where a
-name is declared, in a struct literal or in a pattern, a reserved word is an error; after a `.` it
-is read as a plain name.
+name is declared, in a struct literal or in a pattern, a reserved word is an error — except `ok`,
+`err`, `some` and `none`, which may name struct or class fields (and named call arguments) as long
+as literals and patterns write `ok: value` instead of shorthand `ok`. After a `.`, any reserved
+word is read as a plain name.
+
+```colibri
+struct Reply {
+    ok: bool
+    err: str?
+}
+
+fn main() {
+    let r = Reply { ok: true, err: none }
+    let Reply { ok: good, .. } = r
+    print("{good} {r.ok}")
+}
+```
+
+```output
+true true
+```
 
 A field that must have one of these names in JSON (`"own"`, `"type"`) gets another name in
 Colibri and the key from `@rename`:
@@ -398,6 +417,11 @@ fn main() {
 [0, 10, 20]
 ```
 
+To capture a class object without keeping it alive (for example, `self` inside a callback stored on
+a field or child object), list it in a `use(...)` clause: `fn() use(weak self) { ... }`. Inside
+the closure, a `weak` capture reads as `T?` (`none` once the object is freed); see
+[classes and weak references](#classes-and-weak-references).
+
 ## Control flow
 
 `if` and `match` are expressions. Conditions have no parentheses. `while`, `for`, `break` and
@@ -606,6 +630,38 @@ fn main() {
 ```output
 kid has a parent: true
 under root
+```
+
+A closure that holds `self` (or another class object) can break a reference cycle with a
+`use(weak ...)` capture list, where each `weak` capture reads as `T?`:
+
+```colibri
+class Watcher {
+    name: str
+    handlers: List[fn()] = []
+}
+
+impl Watcher {
+    fn arm(self) {
+        self.handlers.push(fn() use(weak self) {
+            if let some(me) = self {
+                print("ping {me.name}")
+            }
+        })
+    }
+}
+
+fn main() {
+    let w = Watcher { name: "timer" }
+    w.arm()
+    for h in w.handlers {
+        h()
+    }
+}
+```
+
+```output
+ping timer
 ```
 
 `colibri run --leaks` reports cycles that were never freed. A cycle is reported when it goes
@@ -914,6 +970,27 @@ without the error name: `let n = parse(s) or return err("bad number")`, `let n =
 returns `()`; any other needs its value, as everywhere. It is the same as the block with that one
 statement, and `colibri fmt` keeps whichever form you wrote.
 
+An error handler on a `Result` can also use `|_|` to ignore the error without an unused-variable
+warning (`load(p) or |_| { return -1 }`), or `=> expr` for a single fallback expression
+(`load(p) or |e| => fallback(e)`, `load(p) or |_| => 0`). (`Option` has no error value, so `|e|`
+and `|_|` only work on `Result`.)
+
+```colibri
+import str
+
+fn fallback(e: Error) -> int => if e.message().is_empty() { 0 } else { -1 }
+
+fn main() {
+    print(str.parse_int("bad") or |_| => 0)
+    print(str.parse_int("bad") or |e| => fallback(e))
+}
+```
+
+```output
+0
+-1
+```
+
 ## Panics and `defer`
 
 A panic is for bugs: an index out of range, a division by zero, overflow, a failed `.expect`.
@@ -1071,8 +1148,10 @@ release a
 ## Modules and packages
 
 One file is one module and one folder is a package. `import store.cart` (the file
-`store/cart.colibri`) makes `cart` available; `import store.cart as c` renames it and
-`import store.cart.{Cart, new_cart}` brings names in directly. `import std.math` names the standard library when a local module has the same name.
+`store/cart.colibri`) makes `cart` available; `import store.cart as c` renames it,
+`import store.cart.{Cart, new_cart}` brings names in directly, and
+`import store.cart.{self, Cart}` (or `self as c`) brings the module in alongside those names.
+`import std.math` names the standard library when a local module has the same name.
 A folder with a `colibri.toml` is a package that starts at `fn main()`, and the manifest lists
 dependencies from a path or from git:
 

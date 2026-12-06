@@ -41,10 +41,10 @@ Why a gzip call failed.
 ### `compress`
 
 ```text
-fn compress(data: Bytes) -> Bytes
+fn compress(data: Bytes, level: int = 6) -> Bytes
 ```
 
-The gzip data of `data`, at level 6. The header holds no time and no name, so the same bytes always give the same output.
+The gzip data of `data`, at `level` (from 0, stored, to 9; 6 by default; an out-of-range level is a panic). The header holds no time and no name, so the same bytes always give the same output.
 
 ### `compress_level`
 
@@ -52,15 +52,15 @@ The gzip data of `data`, at level 6. The header holds no time and no name, so th
 fn compress_level(data: Bytes, level: int) -> Result[Bytes]
 ```
 
-Like `compress` at a level from 0 (stored, not compressed) to 9.
+Like `compress` at a level from 0 (stored, not compressed) to 9, returning `Error.Argument` if out of range.
 
 ### `decompress`
 
 ```text
-fn decompress(data: Bytes) -> Result[Bytes]
+fn decompress(data: Bytes, max_bytes: int = 268435456) -> Result[Bytes]
 ```
 
-The bytes inside gzip data, or inside several gzip members one after the other. The result may be at most 256 MiB, or the data is `Error.TooLarge`.
+The bytes inside gzip data, or inside several gzip members one after the other. The result may be at most `max_bytes` (256 MiB by default), or the data is `Error.TooLarge`.
 
 ### `decompress_up_to`
 
@@ -83,10 +83,10 @@ Needs the `fs` capability.
 ### `decompress_file`
 
 ```text
-fn decompress_file(from: str, to: str) -> Result[()]
+fn decompress_file(from: str, to: str, max_bytes: int = 268435456) -> Result[()]
 ```
 
-Decompresses the file `from` into the file `to`, with the limit of `decompress`.
+Decompresses the file `from` into the file `to`, with a limit of `max_bytes` (256 MiB by default).
 
 Needs the `fs` capability.
 

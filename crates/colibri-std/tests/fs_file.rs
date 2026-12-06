@@ -1070,3 +1070,69 @@ fn main() -> Result[()] {{
         );
     }
 }
+
+#[test]
+fn file_len_and_seek_end_work_on_open_handles() {
+    let scratch = Scratch::new("len-seek-end");
+    let path = scratch.file("data.bin");
+    let append_path = scratch.file("append.bin");
+    let (mut vm, out) = vm();
+    run(
+        &mut vm,
+        &format!(
+            r#"import fs
+
+fn main() -> Result[()] {{
+    let w = fs.create("{path}")?
+    w.write("hello world")?
+    // Buffered write is reflected in len() before close.
+    print("writer len: {{w.len()?}}")
+    let end_pos = w.seek_end(-5)?
+    print("writer seek_end(-5): {{end_pos}}")
+    w.write("COLIB")?
+    print("writer len after: {{w.len()?}}")
+    w.close()?
+
+    let r = fs.open("{path}")?
+    print("reader len: {{r.len()?}}")
+    let p1 = r.seek_end(-5)?
+    print("reader seek_end(-5): {{p1}}")
+    print("tail: {{r.read_all()?.to_str()?}}")
+    let p2 = r.seek_end(0)?
+    print("reader seek_end(0): {{p2}}")
+    print("seek_end before start err: {{r.seek_end(-100).is_err()}}")
+    r.close()?
+
+    let closed_len = r.len().err().expect("closed")
+    print("closed len: {{closed_len.as[fs.Error]().expect(\"fs\") == fs.Error.Closed}}")
+    let closed_seek = r.seek_end(0).err().expect("closed")
+    print("closed seek_end: {{closed_seek.as[fs.Error]().expect(\"fs\") == fs.Error.Closed}}")
+
+    let a = fs.open_append("{append_path}")?
+    defer a.close()
+    a.write("abc")?
+    print("append len: {{a.len()?}}")
+    let app_seek = a.seek_end(0).err().expect("wrong mode")
+    print("append seek_end: {{app_seek.as[fs.Error]().expect(\"fs\") == fs.Error.WrongMode}}")
+    return ok(())
+}}
+"#
+        ),
+    )
+    .unwrap_or_else(|e| panic!("{}", e.render(false)));
+    assert_eq!(
+        out.contents(),
+        "writer len: 11\n\
+         writer seek_end(-5): 6\n\
+         writer len after: 11\n\
+         reader len: 11\n\
+         reader seek_end(-5): 6\n\
+         tail: COLIB\n\
+         reader seek_end(0): 11\n\
+         seek_end before start err: true\n\
+         closed len: true\n\
+         closed seek_end: true\n\
+         append len: 3\n\
+         append seek_end: true\n"
+    );
+}

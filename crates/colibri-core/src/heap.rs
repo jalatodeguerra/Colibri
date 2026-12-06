@@ -132,6 +132,27 @@ mod freeze_tests {
         let Value::List(l) = &inner else { panic!() };
         assert!(l.guard().check().is_err());
     }
+
+    #[test]
+    #[should_panic(expected = "too many concurrent iterations")]
+    fn guard_token_iteration_cannot_overflow_into_frozen_bit() {
+        let guard = Guard::new("list");
+        guard.iterations.set(FROZEN - 1);
+        let _token = GuardToken::new(&guard, Hold::Iteration, None);
+    }
+
+    #[test]
+    fn frozen_guard_stays_frozen_after_iteration_token_drops() {
+        let guard = Guard::new("list");
+        guard.freeze();
+        assert!(guard.is_frozen());
+        {
+            let _token = GuardToken::new(&guard, Hold::Iteration, None);
+            assert!(guard.is_frozen());
+        }
+        assert!(guard.is_frozen());
+        assert!(guard.check().is_err());
+    }
 }
 
 /// Counts the live iterations and places of one collection.
@@ -144,7 +165,7 @@ pub struct Guard {
     iterations: Cell<u32>,
     places: Cell<u32>,
     /// The display text of the most recent place, for the message.
-    place_name: RefCell<Rc<str>>,
+    place_name: RefCell<Option<Rc<str>>>,
     /// `list`, `map` or `set`.
     what: &'static str,
 }
@@ -164,7 +185,7 @@ impl Guard {
         Rc::new(Guard {
             iterations: Cell::new(0),
             places: Cell::new(0),
-            place_name: RefCell::new(Rc::from("the collection")),
+            place_name: RefCell::new(None),
             what,
         })
     }
@@ -182,7 +203,7 @@ impl Guard {
     pub(crate) fn freeze(&self) {
         let held = self.iterations.get();
         if held & FROZEN == 0 {
-            self.iterations.set((held + 1) | FROZEN);
+            self.iterations.set(held.saturating_add(1) | FROZEN);
         }
     }
 
@@ -199,7 +220,8 @@ impl Guard {
             return Err(Violation(FROZEN_MESSAGE.to_string()));
         }
         if self.places.get() > 0 {
-            let name = self.place_name.borrow().clone();
+            let guard_name = self.place_name.borrow();
+            let name = guard_name.as_deref().unwrap_or("the collection");
             return Err(Violation(format!(
                 "`{name}` modified while an element is being updated; collect the changes in a separate {} and apply them afterwards",
                 self.what
@@ -231,11 +253,25 @@ pub struct GuardToken {
 impl GuardToken {
     fn new(guard: &Rc<Guard>, hold: Hold, name: Option<&str>) -> GuardToken {
         match hold {
-            Hold::Iteration => guard.iterations.set(guard.iterations.get() + 1),
+            Hold::Iteration => {
+                let held = guard.iterations.get();
+                assert!(
+                    held & !FROZEN < FROZEN - 1,
+                    "too many concurrent iterations on {}",
+                    guard.what
+                );
+                guard.iterations.set(held + 1);
+            }
             Hold::Place => {
-                guard.places.set(guard.places.get() + 1);
+                guard.places.set(
+                    guard
+                        .places
+                        .get()
+                        .checked_add(1)
+                        .expect("too many concurrent place holds"),
+                );
                 if let Some(name) = name {
-                    *guard.place_name.borrow_mut() = Rc::from(name);
+                    *guard.place_name.borrow_mut() = Some(Rc::from(name));
                 }
             }
         }
@@ -334,7 +370,7 @@ impl ListObj {
     pub fn get(&self, index: i64) -> Result<Value, OutOfBounds> {
         let items = self.items.borrow();
         let i = in_bounds(index, items.len())?;
-        Ok(items[i].clone())
+        Ok(items[i].dup())
     }
 
     /// The element at a position, `None` past the end (for iteration).
@@ -345,12 +381,12 @@ impl ListObj {
 
     #[inline]
     pub fn first(&self) -> Option<Value> {
-        self.items.borrow().first().cloned()
+        self.items.borrow().first().map(Value::dup)
     }
 
     #[inline]
     pub fn last(&self) -> Option<Value> {
-        self.items.borrow().last().cloned()
+        self.items.borrow().last().map(Value::dup)
     }
 
     /// Runs `f` on the elements. `f` must not run Colibri code.
@@ -583,13 +619,13 @@ impl MapObj {
 
     #[inline]
     pub fn get(&self, key: &Value) -> Option<Value> {
-        self.map.borrow().get(key).cloned()
+        self.map.borrow().get(key).map(Value::dup)
     }
 
     /// `get` for an `int` or `str` key (outer `None`: another kind of key).
     #[inline]
     pub fn get_plain(&self, key: &Value) -> Option<Option<Value>> {
-        self.map.borrow().get_plain(key).map(|v| v.cloned())
+        self.map.borrow().get_plain(key).map(|v| v.map(Value::dup))
     }
 
     /// `insert` for an `int` or `str` key that the guard allows: the previous value of the key.
@@ -905,7 +941,7 @@ impl ClassObj {
 
     #[inline]
     pub fn field(&self, idx: usize) -> Option<Value> {
-        self.fields.borrow().get(idx).cloned()
+        self.fields.borrow().get(idx).map(Value::dup)
     }
 
     /// Reads the fields in place, without touching their reference counts.
@@ -1169,5 +1205,16 @@ mod tests {
         let obj = ClassObj::new(TypeId(1), ints(&[1, 2]));
         assert_eq!(obj.take_fields().into_vec(), ints(&[1, 2]));
         assert!(obj.field(0).is_none());
+    }
+
+    #[test]
+    fn unnamed_place_hold_falls_back_to_the_collection() {
+        let guard = Guard::new("list");
+        let _place = GuardToken::new(&guard, Hold::Place, None);
+        let err = guard.check().unwrap_err();
+        assert!(
+            err.0
+                .starts_with("`the collection` modified while an element is being updated")
+        );
     }
 }

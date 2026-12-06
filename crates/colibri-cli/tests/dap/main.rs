@@ -1540,3 +1540,53 @@ fn the_hidden_type_parameters_of_generic_code_are_not_shown_as_variables() {
     assert_eq!(dap.finish(), Some(0));
     dap.disconnect();
 }
+
+#[test]
+fn disconnect_during_top_level_execution_exits_without_hanging() {
+    let src = "\
+print(\"ready\")
+let mut n = 0
+while true {
+    n += 1
+}
+fn main() {}
+";
+    let mut dap = Dap::start("disconnect-load-path");
+    let path = dap.temp.write("main.colibri", src);
+    dap.request("initialize", json!({}));
+    dap.send("launch", json!({"program": json_path(&path)}));
+    while !dap.output("stdout").contains("ready") {
+        dap.event("output");
+    }
+    // Keep stdin open: `run_session` must exit immediately on `Err(Failed::Program(..))`
+    // when `disconnected` is true instead of blocking in `after_program`.
+    dap.request("disconnect", json!({}));
+    dap.wait_exit();
+}
+
+#[test]
+fn terminate_followed_by_disconnect_with_blocked_defer_still_exits() {
+    let src = "\
+import time
+fn cleanup() {
+    time.sleep(60.0)
+}
+fn main() {
+    defer cleanup()
+    let x = 1 // @here
+    print(x)
+}
+";
+    let here = line_of(src, "here");
+    let mut dap = Dap::start_with_grace("terminate-disconnect-defer", Some(50));
+    dap.launch(src, json!({}));
+    dap.break_at(&[here]);
+    dap.configuration_done();
+    dap.stopped();
+
+    let t_seq = dap.send("terminate", json!({}));
+    let d_seq = dap.send("disconnect", json!({}));
+    assert_eq!(dap.response_to(t_seq)["success"], true);
+    assert_eq!(dap.response_to(d_seq)["success"], true);
+    dap.wait_exit();
+}

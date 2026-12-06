@@ -17,12 +17,146 @@ Back to the [standard library index](README.md).
 ```text
 enum Error {
     UnknownOption
+    UnknownFlag
+    MissingValue
+    MissingRequired
+    InvalidInt
+    InvalidFloat
+    TooManyArgs
+    Other
 }
 ```
 
-Why `check` refused the arguments.
+Why `check` or `Parser` refused the arguments.
 
-- `UnknownOption`: An option that the program does not know.
+- `UnknownOption`: An option that the program does not know (from `check`).
+- `UnknownFlag`: A flag or option that the parser does not recognize.
+- `MissingValue`: An option that takes a value was given without one.
+- `MissingRequired`: A required option was not provided.
+- `InvalidInt`: An integer option's value could not be parsed as an integer.
+- `InvalidFloat`: A float option's value could not be parsed as a number.
+- `TooManyArgs`: Too many positional arguments were provided.
+- `Other`: Any other argument parsing failure.
+
+### `Parsed`
+
+```text
+class Parsed {}
+```
+
+The parsed command-line arguments returned by `Parser.parse` and `Parser.parse_args`.
+
+#### `Parsed.flag`
+
+```text
+fn flag(self, name: str) -> bool
+```
+
+Whether the boolean flag `name` was set.
+
+#### `Parsed.option`
+
+```text
+fn option(self, name: str) -> Option[str]
+```
+
+The string value of option `name` (or its non-empty default), or `none` if omitted.
+
+#### `Parsed.int_option`
+
+```text
+fn int_option(self, name: str) -> Option[int]
+```
+
+The integer value of option `name` (or its non-zero default), or `none` if omitted.
+
+#### `Parsed.positionals`
+
+```text
+fn positionals(self) -> List[str]
+```
+
+The positional arguments in order, including everything after `--`.
+
+#### `Parsed.help_requested`
+
+```text
+fn help_requested(self) -> bool
+```
+
+Whether `-h` or `--help` was given.
+
+### `Parser`
+
+```text
+class Parser {}
+```
+
+A declarative command-line argument parser, created with `parser`. Configure flags, options and positionals, then call `parse` or `parse_args`.
+
+#### `Parser.flag`
+
+```text
+fn flag(self, name: str, short: str = "", help: str = "")
+```
+
+Declares a boolean flag (`--name`, and optionally `-short`).
+
+#### `Parser.option`
+
+```text
+fn option(self, name: str, short: str = "", default: str = "", help: str = "")
+```
+
+Declares an optional string option (`--name VAL`, `--name=VAL`, and optionally `-short VAL`), with an optional non-empty `default`.
+
+#### `Parser.required_option`
+
+```text
+fn required_option(self, name: str, short: str = "", help: str = "")
+```
+
+Declares a required string option (`--name VAL`, `--name=VAL`, and optionally `-short VAL`). Missing it is `Error.MissingRequired` unless help is requested.
+
+#### `Parser.int_option`
+
+```text
+fn int_option(self, name: str, short: str = "", default: int = 0, help: str = "")
+```
+
+Declares an integer option (`--name N`, `--name=N`, and optionally `-short N`), with an optional non-zero `default`. Non-integer values fail with `Error.InvalidInt`.
+
+#### `Parser.positional`
+
+```text
+fn positional(self, name: str, help: str = "")
+```
+
+Declares a named positional argument for `help_text` formatting.
+
+#### `Parser.help_text`
+
+```text
+fn help_text(self) -> str
+```
+
+Generates formatted `Usage: ...`, `Arguments:` and `Options:` help text, automatically including `-h, --help`.
+
+#### `Parser.parse`
+
+```text
+fn parse(self, argv: List[str]) -> Result[Parsed]
+```
+
+Parses an explicit argument list (`argv`), handling `--flag`, `-f`, combined boolean short flags like `-vf`, `--opt val`, `--opt=val`, `-o val`, `--`, and `-h`/`--help`.
+
+#### `Parser.parse_args`
+
+```text
+fn parse_args(self) -> Result[Parsed]
+```
+
+Parses the program's own arguments (the same list `args.list()` returns).
 
 ## Functions
 
@@ -73,3 +207,11 @@ fn check(flags: List[str], values: List[str]) -> Result[()]
 ```
 
 Checks the arguments of the program against the options it knows: `flags` take no value and `values` take one. Gives `Error.UnknownOption` for the first option that is in neither list, naming it and, when one is close, the known option it may be a typo of: the message of `--staus` is "unknown option `--staus` (did you mean `--status`?)". Words after `--` are not looked at, and the word after an option of `values` is its value. Call it first in `main`: `args.check(["quiet", "q"], ["status"])?`.
+
+### `parser`
+
+```text
+fn parser(name: str, about: str = "") -> Parser
+```
+
+Creates a new declarative `Parser` with program `name` and optional `about` description.

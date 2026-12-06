@@ -29,10 +29,10 @@ Why a log call failed.
 ### `debug`
 
 ```text
-fn debug(message: str)
+fn debug(message: str, fields: Option[Map[str, str]] = none)
 ```
 
-Logs a message at the `debug` level, the lowest.
+Logs a message at the `debug` level, the lowest, with optional `key=value` `fields` (`none` by default).
 
 ### `debug_with`
 
@@ -45,10 +45,10 @@ Logs at the `debug` level with `key=value` fields after the message.
 ### `info`
 
 ```text
-fn info(message: str)
+fn info(message: str, fields: Option[Map[str, str]] = none)
 ```
 
-Logs a message at the `info` level.
+Logs a message at the `info` level, with optional `key=value` `fields` (`none` by default).
 
 ### `info_with`
 
@@ -61,10 +61,10 @@ Logs at the `info` level with `key=value` fields after the message.
 ### `warn`
 
 ```text
-fn warn(message: str)
+fn warn(message: str, fields: Option[Map[str, str]] = none)
 ```
 
-Logs a message at the `warn` level.
+Logs a message at the `warn` level, with optional `key=value` `fields` (`none` by default).
 
 ### `warn_with`
 
@@ -77,10 +77,10 @@ Logs at the `warn` level with `key=value` fields after the message.
 ### `error`
 
 ```text
-fn error(message: str)
+fn error(message: str, fields: Option[Map[str, str]] = none)
 ```
 
-Logs a message at the `error` level, the highest.
+Logs a message at the `error` level, the highest, with optional `key=value` `fields` (`none` by default).
 
 ### `error_with`
 
@@ -93,10 +93,10 @@ Logs at the `error` level with `key=value` fields after the message.
 ### `log`
 
 ```text
-fn log(level: str, message: str) -> Result[()]
+fn log(level: str, message: str, fields: Option[Map[str, str]] = none) -> Result[()]
 ```
 
-Logs at the level given by name. An unknown level is `Error.InvalidLevel`.
+Logs at the level given by name, with optional `key=value` `fields` (`none` by default). An unknown level is `Error.InvalidLevel`.
 
 ### `log_with`
 

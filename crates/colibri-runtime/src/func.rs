@@ -58,10 +58,21 @@ impl<A: Args, R: FromColibri> Fn<A, R> {
     /// into the script (the call then shares the instruction budget of the entry it is in).
     pub fn call(&self, caller: &mut impl Caller, args: A) -> Result<R, Error> {
         let mut cx = caller.ctx();
+        if cx.eng.core().owner() != (self.vm, self.epoch) {
+            return Err(Error::StaleHandle);
+        }
+        if !cx.eng.core().is_loaded() {
+            return Err(Error::NotLoaded);
+        }
         let args = args.into_values(&mut cx);
         let value = cx.call_fn(self.id, (self.vm, self.epoch), args)?;
-        let result = R::from_colibri(&value, &mut cx);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            R::from_colibri(&value, &mut cx)
+        }));
         cx.release(value);
-        result
+        match result {
+            Ok(r) => r,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 }

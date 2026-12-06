@@ -105,28 +105,26 @@ pub trait StrOps: Engine {
             return Err(self.internal(fiber, span, "a string method on a non-string"));
         };
         let text: &str = s;
-        let other = match args.get(1) {
-            Some(Value::Str(o)) => Some(Rc::clone(o)),
+        let other: Option<&str> = match args.get(1) {
+            Some(Value::Str(o)) => Some(o),
             _ => None,
         };
-        let need = |this: &Self, fiber: &mut Self::Fiber| match &other {
-            Some(o) => Ok(Rc::clone(o)),
+        let need = |this: &Self, fiber: &mut Self::Fiber| match other {
+            Some(o) => Ok(o),
             None => Err(this.internal(fiber, span, "ill-typed string method")),
         };
         Ok(match op {
             Builtin::StrChars => Value::Iter(IterObj::chars(Rc::clone(s))),
             Builtin::StrBytes => Value::Iter(IterObj::bytes(Rc::clone(s))),
-            Builtin::StrContains => Value::Bool(text.contains(&*need(self, fiber)?)),
-            Builtin::StrStartsWith => Value::Bool(text.starts_with(&*need(self, fiber)?)),
-            Builtin::StrEndsWith => Value::Bool(text.ends_with(&*need(self, fiber)?)),
-            Builtin::StrFind => self.core().option(
-                text.find(&*need(self, fiber)?)
-                    .map(|i| Value::Int(i as i64)),
-            ),
-            Builtin::StrRFind => self.core().option(
-                text.rfind(&*need(self, fiber)?)
-                    .map(|i| Value::Int(i as i64)),
-            ),
+            Builtin::StrContains => Value::Bool(text.contains(need(self, fiber)?)),
+            Builtin::StrStartsWith => Value::Bool(text.starts_with(need(self, fiber)?)),
+            Builtin::StrEndsWith => Value::Bool(text.ends_with(need(self, fiber)?)),
+            Builtin::StrFind => self
+                .core()
+                .option(text.find(need(self, fiber)?).map(|i| Value::Int(i as i64))),
+            Builtin::StrRFind => self
+                .core()
+                .option(text.rfind(need(self, fiber)?).map(|i| Value::Int(i as i64))),
             Builtin::StrFindFrom => {
                 let (Some(Value::Int(start)), sub) = (args.get(2), need(self, fiber)?) else {
                     return Err(self.internal(fiber, span, "ill-typed `find_from`"));
@@ -135,7 +133,7 @@ pub trait StrOps: Engine {
                 let found = usize::try_from(*start)
                     .ok()
                     .filter(|&i| text.is_char_boundary(i))
-                    .and_then(|i| text[i..].find(&*sub).map(|at| Value::Int((i + at) as i64)));
+                    .and_then(|i| text[i..].find(sub).map(|at| Value::Int((i + at) as i64)));
                 self.core().option(found)
             }
             Builtin::StrIsCharBoundary => {
@@ -183,9 +181,9 @@ pub trait StrOps: Engine {
                     ));
                 }
                 let found = if op == Builtin::StrSplitOnce {
-                    text.split_once(&*sep)
+                    text.split_once(sep)
                 } else {
-                    text.rsplit_once(&*sep)
+                    text.rsplit_once(sep)
                 };
                 self.core()
                     .option(found.map(|(a, b)| Value::tuple(vec![Value::str(a), Value::str(b)])))
@@ -238,7 +236,7 @@ pub trait StrOps: Engine {
                 // separator byte can make about 56 bytes. Count the pieces first, when there is a
                 // limit to ask.
                 if self.core().memory_limit().is_some() {
-                    let pieces = text.matches(&*sep).count() + 1;
+                    let pieces = text.matches(sep).count() + 1;
                     self.mem_reserve(
                         fiber,
                         span,
@@ -254,18 +252,23 @@ pub trait StrOps: Engine {
                     (Some(c), None) if c.is_ascii() => {
                         Value::list(text.split(c).map(Value::str).collect())
                     }
-                    _ => Value::list(text.split(&*sep).map(Value::str).collect()),
+                    _ => Value::list(text.split(sep).map(Value::str).collect()),
                 }
             }
             Builtin::StrTrim => Value::str(text.trim()),
             Builtin::StrTrimStart => Value::str(text.trim_start()),
             Builtin::StrTrimEnd => Value::str(text.trim_end()),
+            Builtin::StrTrimMatches => Value::str(trim_matches(text, need(self, fiber)?)),
+            Builtin::StrTrimStartMatches => {
+                Value::str(trim_start_matches(text, need(self, fiber)?))
+            }
+            Builtin::StrTrimEndMatches => Value::str(trim_end_matches(text, need(self, fiber)?)),
             Builtin::StrStripPrefix => self
                 .core()
-                .option(text.strip_prefix(&*need(self, fiber)?).map(Value::str)),
+                .option(text.strip_prefix(need(self, fiber)?).map(Value::str)),
             Builtin::StrStripSuffix => self
                 .core()
-                .option(text.strip_suffix(&*need(self, fiber)?).map(Value::str)),
+                .option(text.strip_suffix(need(self, fiber)?).map(Value::str)),
             Builtin::StrLines => {
                 // Every line is a `Value` and an `Rc<str>` with its prefix, as for `split`.
                 if self.core().memory_limit().is_some() {
@@ -307,7 +310,7 @@ pub trait StrOps: Engine {
             Builtin::StrToUpper => Value::str(&text.to_uppercase()),
             Builtin::StrToLower => Value::str(&text.to_lowercase()),
             Builtin::StrReplace => {
-                let (Some(from), Some(Value::Str(to))) = (other.as_ref(), args.get(2)) else {
+                let (Some(from), Some(Value::Str(to))) = (other, args.get(2)) else {
                     return Err(self.internal(fiber, span, "ill-typed `replace`"));
                 };
                 if from.is_empty() {
@@ -323,7 +326,7 @@ pub trait StrOps: Engine {
                     // The result, and the `Rc<str>` made from it.
                     self.mem_reserve(fiber, span, size.saturating_mul(2))?;
                 }
-                let replaced = text.replace(&**from, to);
+                let replaced = text.replace(from, to);
                 // What was built is what is charged, so a call with no match stays cheap.
                 // The bigger of what was scanned and what was built.
                 let bytes = replaced.len().max(text.len());
@@ -433,3 +436,73 @@ pub trait StrOps: Engine {
 }
 
 impl<E: Engine> StrOps for E {}
+
+fn trim_matches<'a>(text: &'a str, chars: &str) -> &'a str {
+    if chars.is_empty() {
+        return text;
+    }
+    if chars.is_ascii() {
+        let mask = ascii_mask(chars);
+        text.trim_matches(|c: char| c.is_ascii() && (mask & (1u128 << (c as u32))) != 0)
+    } else {
+        text.trim_matches(|c| chars.contains(c))
+    }
+}
+
+fn trim_start_matches<'a>(text: &'a str, chars: &str) -> &'a str {
+    if chars.is_empty() {
+        return text;
+    }
+    if chars.is_ascii() {
+        let mask = ascii_mask(chars);
+        text.trim_start_matches(|c: char| c.is_ascii() && (mask & (1u128 << (c as u32))) != 0)
+    } else {
+        text.trim_start_matches(|c| chars.contains(c))
+    }
+}
+
+fn trim_end_matches<'a>(text: &'a str, chars: &str) -> &'a str {
+    if chars.is_empty() {
+        return text;
+    }
+    if chars.is_ascii() {
+        let mask = ascii_mask(chars);
+        text.trim_end_matches(|c: char| c.is_ascii() && (mask & (1u128 << (c as u32))) != 0)
+    } else {
+        text.trim_end_matches(|c| chars.contains(c))
+    }
+}
+
+fn ascii_mask(chars: &str) -> u128 {
+    let mut mask = 0u128;
+    for b in chars.bytes() {
+        mask |= 1u128 << b;
+    }
+    mask
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_matches_strips_any_char_in_set() {
+        assert_eq!(trim_matches("--==hello==--", "-="), "hello");
+        assert_eq!(trim_start_matches("--==hello==--", "-="), "hello==--");
+        assert_eq!(trim_end_matches("--==hello==--", "-="), "--==hello");
+        assert_eq!(trim_matches("xxxyyyxxx", "xy"), "");
+        assert_eq!(trim_matches("hello", ""), "hello");
+        assert_eq!(trim_start_matches("", "abc"), "");
+        assert_eq!(trim_end_matches("abc", "xyz"), "abc");
+    }
+
+    #[test]
+    fn trim_matches_handles_utf8_chars() {
+        assert_eq!(trim_matches("αβhelloβα", "αβ"), "hello");
+        assert_eq!(trim_start_matches("αβhelloβα", "αβ"), "helloβα");
+        assert_eq!(trim_end_matches("αβhelloβα", "αβ"), "αβhello");
+        assert_eq!(trim_matches("🦀✨rust✨🦀", "🦀✨"), "rust");
+        // Does not confuse multi-byte UTF-8 with ASCII or partial bytes.
+        assert_eq!(trim_matches("αhelloβ", "a"), "αhelloβ");
+    }
+}

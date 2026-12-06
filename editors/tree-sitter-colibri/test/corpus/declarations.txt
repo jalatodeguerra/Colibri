@@ -280,3 +280,59 @@ test "adds" {
                 (integer_literal)))
             (argument
               (integer_literal))))))))
+
+==================
+self imports and keyword field names
+==================
+
+import model.{self, A}
+import other.{self as m, B}
+struct ApiStatus { ok: bool, err: str?, some: int, none: int }
+enum Outcome { Entry(ok: bool, err: str) }
+
+---
+
+(source_file
+  (import_declaration
+    (identifier)
+    (import_list
+      (import_name
+        (self))
+      (import_name
+        (identifier))))
+  (import_declaration
+    (identifier)
+    (import_list
+      (import_name
+        (self)
+        (identifier))
+      (import_name
+        (identifier))))
+  (struct_definition
+    (type_identifier)
+    (field_declaration_list
+      (field_declaration
+        (identifier)
+        (type_identifier))
+      (field_declaration
+        (identifier)
+        (optional_type
+          (type_identifier)))
+      (field_declaration
+        (identifier)
+        (type_identifier))
+      (field_declaration
+        (identifier)
+        (type_identifier))))
+  (enum_definition
+    (type_identifier)
+    (enum_variant_list
+      (enum_variant
+        (identifier)
+        (variant_payload
+          (variant_field
+            (identifier)
+            (type_identifier))
+          (variant_field
+            (identifier)
+            (type_identifier)))))))
