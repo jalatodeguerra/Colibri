@@ -1166,18 +1166,21 @@ fn describe_member(
             // A value type is copied in and out of the script, so there is no object for a
             // `&mut self` method to change: refuse it when the program is built, not when the
             // script calls it.
+            // The error points at the `&mut self` of the method.
             let private = &paths.private;
+            let receiver_span = f.sig.receiver().map_or_else(Span::call_site, |r| r.span());
             let refuse_on_value = mutable.then(|| {
+                let check = quote_spanned! {receiver_span=>
+                    const {
+                        ::core::assert!(
+                            !<Self as #private::ExportTarget>::IS_VALUE,
+                            "`&mut self` methods are not supported on a `#[colibri::export(value)]` type: take `&self` and return the new value, or export it as a host class"
+                        );
+                    }
+                };
                 quote! {
                     #(#cfgs)*
-                    {
-                        const {
-                            ::core::assert!(
-                                !<Self as #private::ExportTarget>::IS_VALUE,
-                                "`&mut self` methods are not supported on a `#[colibri::export(value)]` type: take `&self` and return the new value, or export it as a host class"
-                            );
-                        }
-                    }
+                    { #check }
                 }
             });
             quote! {
