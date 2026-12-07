@@ -53,7 +53,7 @@ fn with_input<T>(
 
 /// What the thread that reads standard input is asked for.
 #[derive(Clone, Copy)]
-enum Want {
+pub(crate) enum Want {
     /// One read: whatever is there next (a line the person typed).
     Chunk,
     /// Everything up to the end of the input.
@@ -66,8 +66,8 @@ enum Want {
 /// on being blocked in its read when the coroutine that asked has been cancelled: the bytes it
 /// gets are kept for the next read. It is never joined, so a read nobody answers does not keep
 /// the program from ending.
-struct Pump {
-    feed: Arc<Feed>,
+pub(crate) struct Pump {
+    pub(crate) feed: Arc<Feed>,
     asks: Sender<Want>,
     /// How many `read_all`s wait: an ask for everything stops at the next chunk once none does
     /// (it was cancelled), so that the input after it stays where it is.
@@ -94,9 +94,15 @@ impl Drop for ReadingAll<'_> {
 /// The size of one read of standard input.
 const CHUNK: usize = 64 * 1024;
 
+static PUMP: OnceLock<Option<Pump>> = OnceLock::new();
+
+/// The reader of standard input if one was started (it is when something has read).
+pub(crate) fn started_pump() -> Option<&'static Pump> {
+    PUMP.get().and_then(Option::as_ref)
+}
+
 /// The reader of standard input; `None` where no thread can be started (the reads then block).
 fn pump() -> Option<&'static Pump> {
-    static PUMP: OnceLock<Option<Pump>> = OnceLock::new();
     PUMP.get_or_init(|| {
         let feed = Feed::new_with_mem_cap(None, None);
         // The line a script reads has no limit of its own (the memory limit is the bound).
@@ -160,7 +166,7 @@ fn answer(
 
 impl Pump {
     /// Asks for more, unless that was done already and has not been answered.
-    fn ask(&self, g: &mut feed::Inner, want: Want) {
+    pub(crate) fn ask(&self, g: &mut feed::Inner, want: Want) {
         if g.must_ask() {
             let _ = self.asks.send(want);
         }
@@ -230,7 +236,7 @@ fn pumped_all(cx: &mut Ctx, pump: &Pump) -> Result<Vec<u8>, TypedError> {
 }
 
 /// The pump to read the process's input with, when the `Vm` has no input of its own.
-fn process_input(cx: &mut Ctx) -> Option<&'static Pump> {
+pub(crate) fn process_input(cx: &mut Ctx) -> Option<&'static Pump> {
     if cx.state_mut::<State>().is_some_and(|s| s.stdin.is_some()) {
         return None;
     }

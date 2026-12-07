@@ -2,7 +2,7 @@
 //!
 //! Every module but `vec` is a *named host module* implemented in Rust through the same machinery as
 //! `vm.module(..)`: [`install`] registers `io`, `fs`, `path`, `os`, `math`, `rand`, `time`, `str`,
-//! `json`, `regex`, `http`, `args`, `process`, `net`, `datetime`, `base64`, `hex`, `hash`, `csv`, `toml`, `assets`, `log`, `url`, `gzip` and `zip` into a [`Vm`], under the
+//! `json`, `regex`, `http`, `args`, `process`, `net`, `datetime`, `base64`, `hex`, `hash`, `csv`, `toml`, `assets`, `log`, `url`, `gzip`, `zip` and `term` into a [`Vm`], under the
 //! interface names `std.io`, `std.fs`, ... The checker sees
 //! them exactly as it sees an embedder's own host modules: from interface (`.cbi`) text generated
 //! from the registrations ([`interfaces`] gives it to a checker that has no `Vm`). A script
@@ -81,6 +81,8 @@ mod re;
 #[cfg(not(target_family = "wasm"))]
 mod signals;
 mod strs;
+#[cfg(not(target_family = "wasm"))]
+mod term;
 mod time;
 mod tomls;
 mod url;
@@ -101,13 +103,15 @@ pub use config::{
 };
 pub use docs::docs;
 pub use rand::Rng;
+#[cfg(not(target_family = "wasm"))]
+pub use term::restore_terminal;
 
 /// The modules of the standard library built so far, in the order they are registered.
 #[cfg(all(not(target_family = "wasm"), feature = "http"))]
 pub const MODULES: &[&str] = &[
     "io", "fs", "path", "os", "math", "rand", "time", "str", "json", "regex", "http", "args",
     "process", "net", "datetime", "base64", "hex", "hash", "csv", "toml", "assets", "log", "url",
-    "gzip", "zip",
+    "gzip", "zip", "term",
 ];
 
 /// The modules of the standard library built so far, in the order they are registered: without
@@ -117,7 +121,7 @@ pub const MODULES: &[&str] = &[
 pub const MODULES: &[&str] = &[
     "io", "fs", "path", "os", "math", "rand", "time", "str", "json", "regex", "args", "process",
     "net", "datetime", "base64", "hex", "hash", "csv", "toml", "assets", "log", "url", "gzip",
-    "zip",
+    "zip", "term",
 ];
 
 /// The modules of a web build (`os == "web"`, and the only ones the web runner is built with):
@@ -241,6 +245,8 @@ pub fn install_with(vm: &mut Vm, config: StdConfig) -> Result<(), Error> {
         ("gzip", gzip::register),
         #[cfg(not(target_family = "wasm"))]
         ("zip", zip::register),
+        #[cfg(not(target_family = "wasm"))]
+        ("term", term::register),
     ];
     for (name, register) in lazy {
         vm.lazy_std_module(name, register);
@@ -260,6 +266,7 @@ fn declare_no_await(vm: &mut Vm) {
     ] {
         vm.no_await_module(module, &[]);
     }
+    vm.no_await_module("term", &["read_event"]);
     vm.no_await_module("io", &["read_line", "read_all", "read_all_bytes"]);
     vm.no_await_module("time", &["sleep"]);
     vm.no_await_module("fs", &["open", "create", "open_append", "File.*"]);

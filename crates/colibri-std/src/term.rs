@@ -1,0 +1,621 @@
+//! `term`: the terminal. Whether standard input and output are one, its size, raw mode, and the
+//! keys, pastes, focus changes and resizes that arrive from it as events.
+//!
+//! Input is the process's standard input, read by the one reader thread that `io.read_line`
+//! uses (see `io`): `read_event` takes bytes from the same buffer, decodes them
+//! ([`decode`]), and suspends only the coroutine that calls it. Nothing here starts a second
+//! reader of descriptor 0. Raw mode, the sequences that switch the terminal's reporting on and
+//! off, and what undoes them are the process's state: [`Mode`].
+//!
+//! The mode is given back when the last guard is let go of or `restore`d, when the program
+//! ends (`exit`, and `main` returning: an `atexit` hook, and [`restore_terminal`] for a host
+//! that ends the process another way), and, where this process owns its termination signals
+//! (`colibri run`: see `signals`), before a SIGTERM, SIGHUP or SIGINT that ends it.
+
+mod decode;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(unix)]
+use unix as sys;
+#[cfg(windows)]
+use windows as sys;
+
+use std::any::TypeId;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, Once, PoisonError};
+use std::time::{Duration, Instant};
+
+use colibri_runtime::{
+    Cap, Ctx, EnumVariantDesc, Error, FromColibri, HostType, IntoColibri, TypeBuilder, TypeDesc,
+    TypeRegistry, TypedError, Value, Vm,
+};
+
+use crate::errors::error_kind;
+use crate::feed::{self, Fail, Step};
+use crate::io::{Want, process_input};
+use crate::needs;
+use decode::{Event, Key, KeyCode, Next, decode};
+
+error_kind!(
+    "term",
+    /// Why a `term` function failed (`term.Error.NotATerminal`).
+    Kind {
+        /// Standard input (or, for `size`, every standard stream) is not a terminal.
+        NotATerminal,
+        /// Standard input ended: nothing more will come.
+        EndOfInput,
+        /// A toggle was asked for while the terminal is not in raw mode.
+        NotRaw,
+        Other,
+    }
+);
+
+/// How long a lone `Esc` waits for the rest of a sequence that may follow it. A terminal sends
+/// a sequence in one write, so it arrives together or within a few milliseconds; a person
+/// cannot press a second key that fast.
+const ESC_WAIT: Duration = Duration::from_millis(50);
+
+/// One of the three standard streams.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stream {
+    Stdin,
+    Stdout,
+    Stderr,
+}
+
+impl IntoColibri for Stream {
+    fn ty(reg: &mut TypeRegistry) -> TypeDesc {
+        reg.define_enum_of(
+            TypeId::of::<Stream>(),
+            "Stream",
+            &["Stdin", "Stdout", "Stderr"],
+        )
+    }
+
+    fn into_colibri(self, cx: &mut Ctx<'_>) -> Value {
+        cx.new_variant_of(TypeId::of::<Stream>(), "Stream", self as u32)
+    }
+}
+
+impl FromColibri for Stream {
+    fn ty(reg: &mut TypeRegistry) -> TypeDesc {
+        <Self as IntoColibri>::ty(reg)
+    }
+
+    fn from_colibri(value: &Value, _cx: &mut Ctx<'_>) -> Result<Self, Error> {
+        match value.variant_index() {
+            Some(0) => Ok(Stream::Stdin),
+            Some(1) => Ok(Stream::Stdout),
+            Some(2) => Ok(Stream::Stderr),
+            _ => Err(Error::Convert("expected a `Stream` value".to_string())),
+        }
+    }
+}
+
+/// The variants of `KeyCode`, in the order of the interface: a name and the payload it has.
+fn key_code_variants(reg: &mut TypeRegistry) -> Vec<EnumVariantDesc> {
+    let mut v = vec![EnumVariantDesc::positional(
+        "Char",
+        vec![<char as IntoColibri>::ty(reg)],
+    )];
+    for name in [
+        "Enter",
+        "Tab",
+        "Backspace",
+        "Esc",
+        "Up",
+        "Down",
+        "Left",
+        "Right",
+        "Home",
+        "End",
+        "PageUp",
+        "PageDown",
+        "Insert",
+        "Delete",
+    ] {
+        v.push(EnumVariantDesc::unit(name));
+    }
+    v.push(EnumVariantDesc::positional(
+        "F",
+        vec![<i64 as IntoColibri>::ty(reg)],
+    ));
+    v
+}
+
+impl IntoColibri for KeyCode {
+    fn ty(reg: &mut TypeRegistry) -> TypeDesc {
+        let variants = key_code_variants(reg);
+        reg.define_data_enum_of(TypeId::of::<KeyCode>(), "KeyCode", variants)
+    }
+
+    fn into_colibri(self, cx: &mut Ctx<'_>) -> Value {
+        let (index, payload) = match self {
+            KeyCode::Char(c) => (0, vec![c.into_colibri(cx)]),
+            KeyCode::Enter => (1, Vec::new()),
+            KeyCode::Tab => (2, Vec::new()),
+            KeyCode::Backspace => (3, Vec::new()),
+            KeyCode::Esc => (4, Vec::new()),
+            KeyCode::Up => (5, Vec::new()),
+            KeyCode::Down => (6, Vec::new()),
+            KeyCode::Left => (7, Vec::new()),
+            KeyCode::Right => (8, Vec::new()),
+            KeyCode::Home => (9, Vec::new()),
+            KeyCode::End => (10, Vec::new()),
+            KeyCode::PageUp => (11, Vec::new()),
+            KeyCode::PageDown => (12, Vec::new()),
+            KeyCode::Insert => (13, Vec::new()),
+            KeyCode::Delete => (14, Vec::new()),
+            KeyCode::F(n) => (15, vec![n.into_colibri(cx)]),
+        };
+        cx.new_variant_payload_of(TypeId::of::<KeyCode>(), "KeyCode", index, payload)
+    }
+}
+
+impl IntoColibri for Key {
+    fn ty(reg: &mut TypeRegistry) -> TypeDesc {
+        let code = <KeyCode as IntoColibri>::ty(reg);
+        let flag = <bool as IntoColibri>::ty(reg);
+        reg.define_struct_of(
+            TypeId::of::<Key>(),
+            "Key",
+            vec![
+                ("code", code),
+                ("shift", flag.clone()),
+                ("alt", flag.clone()),
+                ("ctrl", flag),
+            ],
+        )
+    }
+
+    fn into_colibri(self, cx: &mut Ctx<'_>) -> Value {
+        let fields = vec![
+            self.code.into_colibri(cx),
+            self.shift.into_colibri(cx),
+            self.alt.into_colibri(cx),
+            self.ctrl.into_colibri(cx),
+        ];
+        cx.new_struct_of(TypeId::of::<Key>(), "Key", fields)
+    }
+}
+
+impl IntoColibri for Event {
+    fn ty(reg: &mut TypeRegistry) -> TypeDesc {
+        let key = <Key as IntoColibri>::ty(reg);
+        let text = <String as IntoColibri>::ty(reg);
+        let int = <i64 as IntoColibri>::ty(reg);
+        let flag = <bool as IntoColibri>::ty(reg);
+        reg.define_data_enum_of(
+            TypeId::of::<Event>(),
+            "Event",
+            vec![
+                EnumVariantDesc::positional("Key", vec![key]),
+                EnumVariantDesc::positional("Paste", vec![text]),
+                EnumVariantDesc::positional("Resize", vec![int.clone(), int]),
+                EnumVariantDesc::positional("Focus", vec![flag]),
+            ],
+        )
+    }
+
+    fn into_colibri(self, cx: &mut Ctx<'_>) -> Value {
+        let (index, payload) = match self {
+            Event::Key(key) => (0, vec![key.into_colibri(cx)]),
+            Event::Paste(text) => (1, vec![text.into_colibri(cx)]),
+            Event::Resize(cols, rows) => (2, vec![cols.into_colibri(cx), rows.into_colibri(cx)]),
+            Event::Focus(gained) => (3, vec![gained.into_colibri(cx)]),
+        };
+        cx.new_variant_payload_of(TypeId::of::<Event>(), "Event", index, payload)
+    }
+}
+
+// --- the mode ---------------------------------------------------------------------------------
+
+/// What this process has changed in the terminal.
+struct Mode {
+    /// How many guards hold raw mode; the one that brings it to 0 gives the mode back.
+    depth: usize,
+    /// Changes when the mode is given back whatever the guards say, so that a guard that is let
+    /// go of later does not undo a mode that a later `raw()` set.
+    epoch: u64,
+    saved: Option<sys::Saved>,
+    /// Whether this holds a watch on resizes (see `sys::watch_resizes`).
+    watching: bool,
+    paste: bool,
+    focus: bool,
+    kitty: bool,
+}
+
+static MODE: Mutex<Mode> = Mutex::new(Mode {
+    depth: 0,
+    epoch: 0,
+    saved: None,
+    watching: false,
+    paste: false,
+    focus: false,
+    kitty: false,
+});
+
+fn mode() -> MutexGuard<'static, Mode> {
+    MODE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The sequences that switch reporting on and off.
+const PASTE_ON: &[u8] = b"\x1b[?2004h";
+const PASTE_OFF: &[u8] = b"\x1b[?2004l";
+const FOCUS_ON: &[u8] = b"\x1b[?1004h";
+const FOCUS_OFF: &[u8] = b"\x1b[?1004l";
+/// Pushes the Kitty keyboard protocol's flags: 1, "disambiguate escape codes".
+const KITTY_ON: &[u8] = b"\x1b[>1u";
+/// Pops them: the flags the terminal had before are back.
+const KITTY_OFF: &[u8] = b"\x1b[<u";
+
+impl Mode {
+    /// Switches off what was switched on and gives the terminal its mode back.
+    fn finish(&mut self) {
+        let mut off = Vec::new();
+        if std::mem::take(&mut self.kitty) {
+            off.extend_from_slice(KITTY_OFF);
+        }
+        if std::mem::take(&mut self.focus) {
+            off.extend_from_slice(FOCUS_OFF);
+        }
+        if std::mem::take(&mut self.paste) {
+            off.extend_from_slice(PASTE_OFF);
+        }
+        if !off.is_empty() {
+            let _ = sys::write_tty(&off);
+        }
+        if let Some(saved) = self.saved.take() {
+            sys::restore(&saved);
+        }
+        if std::mem::take(&mut self.watching) {
+            sys::unwatch_resizes();
+        }
+    }
+}
+
+/// Gives the terminal back as it was before `raw`, whatever guards are alive: for the end of the
+/// program, a signal that ends it and a host that ends the process without running the
+/// script's `Drop`s. Does nothing when raw mode is not on.
+pub fn restore_terminal() {
+    let mut m = mode();
+    if m.depth > 0 || m.saved.is_some() {
+        m.depth = 0;
+        m.epoch += 1;
+        m.finish();
+    }
+}
+
+extern "C" fn at_exit() {
+    restore_terminal();
+}
+
+/// Hooks that give the mode back when the process ends, installed with the first raw mode.
+fn install_hooks() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        sys::at_exit(at_exit);
+        // `colibri run` owns its termination signals: a SIGTERM, SIGHUP or SIGINT that ends it
+        // gives the terminal back first. A host keeps its signals, and its own hooks.
+        if crate::signals::owned() {
+            crate::signals::ensure_installed();
+            crate::signals::ensure_hangup();
+        }
+    });
+}
+
+/// Raw mode on, for one more guard. Returns the epoch the guard belongs to.
+fn enter() -> Result<u64, TypedError> {
+    let mut m = mode();
+    if m.depth == 0 {
+        if !sys::is_tty(Stream::Stdin) {
+            return Err(
+                Kind::NotATerminal.error("cannot use raw mode: standard input is not a terminal")
+            );
+        }
+        let saved = sys::enter_raw().map_err(|e| {
+            Kind::Other.error(format!(
+                "cannot put the terminal in raw mode: {}",
+                crate::fs::reason(&e)
+            ))
+        })?;
+        m.saved = Some(saved);
+        PENDING.store(0, Ordering::SeqCst);
+        m.watching = sys::watch_resizes();
+        drop(m);
+        install_hooks();
+        m = mode();
+    }
+    m.depth += 1;
+    Ok(m.epoch)
+}
+
+/// A guard of `epoch` is let go of.
+fn leave(epoch: u64) {
+    let mut m = mode();
+    if m.epoch != epoch || m.depth == 0 {
+        return;
+    }
+    m.depth -= 1;
+    if m.depth == 0 {
+        m.epoch += 1;
+        m.finish();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Toggle {
+    Paste,
+    Focus,
+    Kitty,
+}
+
+fn toggle(cx: &mut Ctx, which: Toggle, on: bool, name: &str) -> Result<(), TypedError> {
+    let mut m = mode();
+    if m.depth == 0 {
+        return Err(Kind::NotRaw.error(format!(
+            "term.{name}: the terminal is not in raw mode (call term.raw() first)"
+        )));
+    }
+    let (flag, sequence) = match (which, on) {
+        (Toggle::Paste, true) => (&mut m.paste, PASTE_ON),
+        (Toggle::Paste, false) => (&mut m.paste, PASTE_OFF),
+        (Toggle::Focus, true) => (&mut m.focus, FOCUS_ON),
+        (Toggle::Focus, false) => (&mut m.focus, FOCUS_OFF),
+        (Toggle::Kitty, true) => (&mut m.kitty, KITTY_ON),
+        (Toggle::Kitty, false) => (&mut m.kitty, KITTY_OFF),
+    };
+    if *flag == on {
+        return Ok(());
+    }
+    // What the program printed comes before the switch.
+    cx.flush_stdout();
+    sys::write_tty(sequence).map_err(|e| {
+        Kind::NotATerminal.error(format!(
+            "term.{name}: cannot write to the terminal: {}",
+            crate::fs::reason(&e)
+        ))
+    })?;
+    *flag = on;
+    Ok(())
+}
+
+/// Raw mode, held until it is let go of. Dropping it (the script lets go of the last reference)
+/// gives the terminal its mode back when it is the outermost.
+pub(crate) struct Raw {
+    epoch: u64,
+    released: AtomicBool,
+}
+
+impl Raw {
+    fn release(&self) {
+        if !self.released.swap(true, Ordering::SeqCst) {
+            leave(self.epoch);
+        }
+    }
+}
+
+impl Drop for Raw {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl HostType for Raw {
+    const NAME: &'static str = "Raw";
+
+    fn describe(d: &mut TypeBuilder<Self>) {
+        d.show(|_| "<Raw>".to_string());
+        // Lets go of raw mode now: the terminal has its mode back when no other guard holds it.
+        // Doing it twice is fine.
+        d.method("restore", [], |this: &Raw| this.release());
+    }
+}
+
+// --- resizes ----------------------------------------------------------------------------------
+
+/// A resize that no read has told yet: the columns and rows, packed; 0 for none.
+static PENDING: AtomicU64 = AtomicU64::new(0);
+
+/// The terminal's size changed (called by the thread that watches for it): remembers it, and
+/// makes a coroutine that waits for an event look again.
+pub(crate) fn on_resize() {
+    if let Some((cols, rows)) = sys::size() {
+        PENDING.store((u64::from(cols) << 32) | u64::from(rows), Ordering::SeqCst);
+        if let Some(pump) = crate::io::started_pump() {
+            pump.feed.nudge();
+        }
+    }
+}
+
+/// The size the program has not been told yet, as it is now.
+fn take_resize() -> Option<(i64, i64)> {
+    if PENDING.swap(0, Ordering::SeqCst) == 0 {
+        return None;
+    }
+    let (cols, rows) = sys::size()?;
+    Some((i64::from(cols), i64::from(rows)))
+}
+
+/// Resizes are watched for as long as this lives.
+struct Watching(bool);
+
+impl Watching {
+    fn new() -> Watching {
+        Watching(sys::watch_resizes())
+    }
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        if self.0 {
+            sys::unwatch_resizes();
+        }
+    }
+}
+
+// --- events -----------------------------------------------------------------------------------
+
+/// What one look at the input found.
+enum Got {
+    Event(Event),
+    /// The input starts a sequence that may be a key press by itself: wait a moment.
+    Short,
+    /// It starts one that is not: wait for the rest as long as it takes.
+    Long,
+}
+
+fn read_event(cx: &mut Ctx) -> Result<Event, TypedError> {
+    // A prompt written without a newline must be on the screen before the program waits.
+    cx.flush_stdout();
+    let Some(pump) = process_input(cx) else {
+        return Err(Kind::Other.error(
+            "term.read_event: this program has no terminal input of its own (its input was given by the host)",
+        ));
+    };
+    let _watching = Watching::new();
+    let timed_out = std::cell::Cell::new(false);
+    let map = |fail: Fail| match fail {
+        Fail::Closed => Kind::EndOfInput.error("standard input ended"),
+        Fail::TimedOut(_) => {
+            timed_out.set(true);
+            Kind::Other.error("the wait for the rest of a key sequence is over")
+        }
+        Fail::Broken(cut) => Kind::Other.error(format!("cannot read standard input: {}", cut.why)),
+        Fail::Wait(why) => Kind::Other.error(format!("cannot read standard input: {why}")),
+        _ => Kind::Other.error("cannot read standard input"),
+    };
+    // `short`: a sequence that may be a key press by itself waits (this read has a deadline);
+    // `over`: that wait is over, and such a sequence is not waited for any more.
+    let step = |g: &mut feed::Inner, short: bool, over: bool| -> Result<Step<Got>, Fail> {
+        if let Some((cols, rows)) = take_resize() {
+            return Ok(Step::Done(Got::Event(Event::Resize(cols, rows))));
+        }
+        // At the end of the input what is left is read as it is.
+        let mut flush = g.is_ended();
+        loop {
+            match decode(g.available(), flush) {
+                Next::Event(n, event) => {
+                    g.take(n);
+                    return Ok(Step::Done(Got::Event(event)));
+                }
+                Next::Skip(n) => {
+                    g.take(n);
+                }
+                Next::Need(need) => {
+                    if g.is_ended() {
+                        // Nothing is left to decode: the input is over (a later read may find
+                        // more, as with a terminal's Ctrl-D, which is why the end is taken).
+                        return Err(match g.take_end() {
+                            Some(cut) => Fail::Broken(cut),
+                            None => Fail::Closed,
+                        });
+                    }
+                    if need.resolves_alone && over && !flush {
+                        flush = true;
+                        continue;
+                    }
+                    return Ok(match (need.resolves_alone, short) {
+                        (true, false) => Step::Done(Got::Short),
+                        (false, true) => Step::Done(Got::Long),
+                        _ => {
+                            pump.ask(g, Want::Chunk);
+                            Step::Wait
+                        }
+                    });
+                }
+            }
+        }
+    };
+    let mut short = false;
+    loop {
+        let limit = short.then(|| {
+            let at = Instant::now();
+            (ESC_WAIT, at.checked_add(ESC_WAIT).unwrap_or(at))
+        });
+        let looked = feed::read_with_limit(cx, &pump.feed, &map, limit, |g| step(g, short, false));
+        match looked {
+            Ok(Got::Event(event)) => return Ok(event),
+            Ok(Got::Short) => short = true,
+            Ok(Got::Long) => short = false,
+            Err(_) if timed_out.get() => {
+                timed_out.set(false);
+                // Nothing more came: what there is is what it is (an `Esc`, and what follows),
+                // unless it has turned into something that is waited for as long as it takes.
+                match feed::read_with(cx, &pump.feed, &map, |g| step(g, false, true))? {
+                    Got::Event(event) => return Ok(event),
+                    _ => short = false,
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn not_a_terminal(what: &str) -> TypedError {
+    Kind::NotATerminal.error(format!(
+        "{what}: none of standard input, output and error is a terminal"
+    ))
+}
+
+pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
+    Kind::declare(vm)?;
+    let mut m = vm.std_module("term");
+    m.register_type::<Stream>()?;
+    m.register_type::<Event>()?;
+    m.register_type::<Raw>()?;
+    // Whether the stream is a terminal (a console on Windows), so that a program writes plain
+    // text when it is piped. Standard input of a program whose host gave it its own input is
+    // not.
+    needs(
+        Cap::Os,
+        m.register_fn_named("is_tty", ["stream"], |cx: &mut Ctx, stream: Stream| {
+            if stream == Stream::Stdin && process_input(cx).is_none() {
+                return false;
+            }
+            sys::is_tty(stream)
+        }),
+    )?;
+    needs(
+        Cap::Os,
+        m.register_fn_named("size", [], || -> Result<(i64, i64), TypedError> {
+            match sys::size() {
+                Some((cols, rows)) => Ok((i64::from(cols), i64::from(rows))),
+                None => Err(not_a_terminal("term.size")),
+            }
+        }),
+    )?;
+    needs(
+        Cap::Os,
+        m.register_fn_named("raw", [], |cx: &mut Ctx| -> Result<Raw, TypedError> {
+            if process_input(cx).is_none() {
+                return Err(Kind::NotATerminal
+                    .error("cannot use raw mode: this program's input was given by the host"));
+            }
+            // What was written without a newline shows before the mode changes.
+            cx.flush_stdout();
+            Ok(Raw {
+                epoch: enter()?,
+                released: AtomicBool::new(false),
+            })
+        }),
+    )?;
+    needs(Cap::Os, m.register_fn_named("read_event", [], read_event))?;
+    for (name, which, on) in [
+        ("enable_paste", Toggle::Paste, true),
+        ("disable_paste", Toggle::Paste, false),
+        ("enable_focus", Toggle::Focus, true),
+        ("disable_focus", Toggle::Focus, false),
+        ("enable_kitty_keys", Toggle::Kitty, true),
+        ("disable_kitty_keys", Toggle::Kitty, false),
+    ] {
+        needs(
+            Cap::Os,
+            m.register_fn_named(name, [], move |cx: &mut Ctx| toggle(cx, which, on, name)),
+        )?;
+    }
+    Ok(())
+}
