@@ -24,4 +24,4 @@ $ colibri build examples/bindings -o demo   # one executable, no Rust needed whe
 
 The first `run` compiles Colibri's engine with the crate (`COLIBRI_SOURCE` names a checkout when
 `colibri` was not built from one). `bash examples/bindings/smoke.sh PATH-TO-COLIBRI` runs the
-whole check, including the size gate (the built program must stay under 15,000,000 bytes).
+whole check, including the size gate (the built program must stay under 17,000,000 bytes).
