@@ -272,10 +272,13 @@ fn the_place_is_in_the_entry_not_in_its_piece() {
     assert_eq!(e.span(), Some((3, 14)), "{e}");
     // The first piece stays.
     assert_eq!(r.eval("a").unwrap().as_deref(), Some("= 1 : int"));
-    // Columns count characters.
-    let e = r.eval("let t = \"é\" + 1").unwrap_err();
+    // Columns count characters (in bytes the `"x"` would be at 30, the `[` at 18).
+    let e = r.eval("let t = \"éé\"; let u: int = \"x\"").unwrap_err();
     assert_eq!(e.kind(), Kind::Check);
-    assert_eq!(e.span().map(|s| s.0), Some(1));
+    assert_eq!(e.span(), Some((1, 28)), "{e}");
+    let e = r.eval("\"ééé\".len() + [0][5]").unwrap_err();
+    assert_eq!(e.kind(), Kind::Runtime, "{e}");
+    assert_eq!(e.span(), Some((1, 15)), "{e}");
 }
 
 #[test]
