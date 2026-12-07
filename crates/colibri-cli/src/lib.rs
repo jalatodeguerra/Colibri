@@ -62,12 +62,18 @@ pub fn build_cfg() -> colibri_runtime::BuildCfg {
 #[doc(hidden)]
 pub use colibri_runtime::{NATIVE_AVAILABLE, native_totals};
 
+/// Whether the native tier is `auto` by default where it is built. Not on macOS: a program run
+/// under the hardened runtime (a notarised app) needs `MAP_JIT` memory, which the tier does not
+/// use yet, and would be killed at its first compile. `--native` and `COLIBRI_NATIVE` still turn
+/// it on there.
+pub const NATIVE_DEFAULT_AUTO: bool = !cfg!(target_os = "macos");
+
 static NATIVE_MODE: std::sync::OnceLock<colibri_runtime::NativeMode> = std::sync::OnceLock::new();
 
 /// Sets the mode of the native tier for this process (`--native`); `main` calls it once, before
 /// anything is run. Without the flag, the environment variable `COLIBRI_NATIVE` (`off`, `auto` or
 /// `always`) decides, and without that the mode is `auto` when this `colibri` has the native tier
-/// ([`NATIVE_AVAILABLE`]) and `off` when it does not. Only the command line tool reads the
+/// ([`NATIVE_AVAILABLE`]) and the system is not macOS ([`NATIVE_DEFAULT_AUTO`]), and `off` otherwise. Only the command line tool reads the
 /// environment variable and has this default: a library user's `Vm` never does (its mode is `off`
 /// unless the `VmBuilder` is asked).
 pub fn set_native(mode: Option<colibri_runtime::NativeMode>) {
@@ -95,12 +101,13 @@ pub struct NativeChoice {
 
 /// The mode of the native tier: the flag first, then the environment variable (`env`, the text of
 /// `COLIBRI_NATIVE`), then the default, which is `auto` when the tier is built (`available`) and
-/// `off` when it is not. `--native` in a build without the tier is an error; the environment
+/// on by default on this system (`default_auto`, [`NATIVE_DEFAULT_AUTO`]), and `off` otherwise. `--native` in a build without the tier is an error; the environment
 /// variable only warns, so that it does not stop a build without the tier from running anything.
 pub fn resolve_native(
     flag: Option<colibri_runtime::NativeMode>,
     env: Option<&str>,
     available: bool,
+    default_auto: bool,
 ) -> Result<NativeChoice, NativeError> {
     use colibri_runtime::NativeMode;
     let choice = |mode| NativeChoice {
@@ -115,7 +122,7 @@ pub fn resolve_native(
     }
     let mode = match env {
         None => {
-            return Ok(choice(if available {
+            return Ok(choice(if available && default_auto {
                 NativeMode::Auto
             } else {
                 NativeMode::Off
@@ -148,7 +155,12 @@ pub fn native_mode() -> Option<colibri_runtime::NativeMode> {
     {
         return None;
     }
-    match resolve_native(flag, env.as_deref(), colibri_runtime::NATIVE_AVAILABLE) {
+    match resolve_native(
+        flag,
+        env.as_deref(),
+        colibri_runtime::NATIVE_AVAILABLE,
+        NATIVE_DEFAULT_AUTO,
+    ) {
         Ok(choice) => {
             if choice.env_unavailable {
                 static WARNED: std::sync::Once = std::sync::Once::new();

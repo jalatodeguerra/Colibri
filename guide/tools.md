@@ -429,12 +429,15 @@ computes exactly what it did without the flag, and does not need `--profile`.
 ## The native tier: `--native`
 
 `colibri` can compile the hot functions and loops of a program to machine code and run them there.
-It is on by default in the `colibri` command: the mode is `auto`, which compiles a function after
-about a thousand calls or loop trips, so a short script never pays for a compile. The program means
+It is on by default in the `colibri` command on Linux and Windows: the mode is `auto`, which
+compiles a function after about a thousand calls or loop trips, so a short script never pays for a
+compile. The program means
 the same thing either way: the same output, panics and exit codes, only faster for code that
 runs long. The native tier is part of `colibri` on Linux (x86_64 and aarch64), macOS on Apple
-silicon (aarch64) and Windows (x86_64). On other systems, and in the web runner, `colibri` runs
-every program in the interpreter.
+silicon (aarch64) and Windows (x86_64). On macOS it is off unless asked for (`--native=auto` or
+`COLIBRI_NATIVE=auto`): a program run under Apple's hardened runtime, as a notarised app is, needs
+memory the native tier does not use yet, and macOS would stop it at its first compile. On other
+systems, and in the web runner, `colibri` runs every program in the interpreter.
 
 ```console
 $ colibri run --native=off tool.colibri       # the interpreter only

@@ -7,6 +7,7 @@
 
 use std::process::{Command, Output};
 
+use colibri_lang::NATIVE_DEFAULT_AUTO;
 use colibri_lang::{NativeError, resolve_native};
 use colibri_runtime::{NATIVE_AVAILABLE, NativeMode, Vm};
 
@@ -46,17 +47,32 @@ fn compiled_something(stats: colibri_runtime::NativeStats) -> bool {
 
 #[test]
 fn with_nothing_asked_the_mode_is_auto_when_the_tier_is_built_and_off_when_it_is_not() {
-    let built = resolve_native(None, None, true).unwrap();
+    let built = resolve_native(None, None, true, true).unwrap();
     assert_eq!(built.mode, NativeMode::Auto);
     assert!(!built.env_unavailable);
-    let not_built = resolve_native(None, None, false).unwrap();
+    let not_built = resolve_native(None, None, false, true).unwrap();
     assert_eq!(not_built.mode, NativeMode::Off);
     assert!(!not_built.env_unavailable);
 }
 
 #[test]
+fn where_the_tier_is_not_on_by_default_only_the_flag_or_the_variable_turns_it_on() {
+    let quiet = resolve_native(None, None, true, false).unwrap();
+    assert_eq!(
+        (quiet.mode, quiet.env_unavailable),
+        (NativeMode::Off, false)
+    );
+    let mode = |flag, env| resolve_native(flag, env, true, false).unwrap().mode;
+    assert_eq!(mode(None, Some("auto")), NativeMode::Auto);
+    assert_eq!(mode(None, Some("always")), NativeMode::Always);
+    assert_eq!(mode(Some(NativeMode::Auto), None), NativeMode::Auto);
+    // macOS is the system where it is off by default (the hardened runtime needs `MAP_JIT`).
+    assert_eq!(NATIVE_DEFAULT_AUTO, !cfg!(target_os = "macos"));
+}
+
+#[test]
 fn the_flag_and_the_variable_turn_the_tier_off_and_the_flag_wins() {
-    let mode = |flag, env, available| resolve_native(flag, env, available).unwrap().mode;
+    let mode = |flag, env, available| resolve_native(flag, env, available, true).unwrap().mode;
     assert_eq!(mode(Some(NativeMode::Off), None, true), NativeMode::Off);
     assert_eq!(mode(None, Some("off"), true), NativeMode::Off);
     assert_eq!(mode(None, Some("always"), true), NativeMode::Always);
@@ -71,11 +87,11 @@ fn the_flag_and_the_variable_turn_the_tier_off_and_the_flag_wins() {
     );
     // A flag that is not valid in this build is an error even when the variable says `off`.
     assert_eq!(
-        resolve_native(Some(NativeMode::Auto), Some("off"), false),
+        resolve_native(Some(NativeMode::Auto), Some("off"), false, true),
         Err(NativeError::Unavailable)
     );
     assert_eq!(
-        resolve_native(Some(NativeMode::Off), None, false)
+        resolve_native(Some(NativeMode::Off), None, false, true)
             .unwrap()
             .mode,
         NativeMode::Off
@@ -85,16 +101,16 @@ fn the_flag_and_the_variable_turn_the_tier_off_and_the_flag_wins() {
 #[test]
 fn a_bad_variable_is_an_error_and_a_variable_without_the_tier_only_warns() {
     assert_eq!(
-        resolve_native(None, Some("fast"), true),
+        resolve_native(None, Some("fast"), true, true),
         Err(NativeError::BadEnv("fast".to_string()))
     );
     assert_eq!(
-        resolve_native(None, Some("fast"), false),
+        resolve_native(None, Some("fast"), false, true),
         Err(NativeError::BadEnv("fast".to_string()))
     );
-    let warn = resolve_native(None, Some("always"), false).unwrap();
+    let warn = resolve_native(None, Some("always"), false, true).unwrap();
     assert_eq!((warn.mode, warn.env_unavailable), (NativeMode::Off, true));
-    let quiet = resolve_native(None, Some("off"), false).unwrap();
+    let quiet = resolve_native(None, Some("off"), false, true).unwrap();
     assert_eq!(
         (quiet.mode, quiet.env_unavailable),
         (NativeMode::Off, false)
@@ -150,13 +166,14 @@ fn child_case() {
     };
     match case.as_str() {
         "unset" => {
-            let want = if NATIVE_AVAILABLE {
+            let on = NATIVE_AVAILABLE && NATIVE_DEFAULT_AUTO;
+            let want = if on {
                 NativeMode::Auto
             } else {
                 NativeMode::Off
             };
             assert_eq!(colibri_lang::native_mode(), Some(want));
-            hot(NATIVE_AVAILABLE);
+            hot(on);
         }
         "env" => {
             // `COLIBRI_NATIVE` was given by the parent.
@@ -185,7 +202,7 @@ fn child_case() {
 }
 
 #[test]
-fn the_command_runs_hot_code_natively_with_no_flag_and_no_variable() {
+fn the_command_runs_hot_code_natively_with_no_flag_and_no_variable_where_that_is_the_default() {
     assert_child_ok("unset", None);
 }
 
