@@ -1067,34 +1067,40 @@ fn remap_run_error(
 
 /// The name of a function in a stack as the user sees it: the module-level code of an entry
 /// (`<script>`, `<init x>`, the `__last` of an expression, the `__entry_N` that keeps closures
-/// alive) is the
-/// REPL itself.
+/// alive) is the REPL itself. A user's name that only contains `__entry_` (`log__entry_1`)
+/// stays as it is.
 fn entry_function_name(name: &str) -> String {
     if name == "<script>" {
         return "<repl>".to_string();
     }
     let mut out = String::new();
     let mut rest = name;
-    while let Some(at) = ["<init ", "__entry_"]
-        .iter()
-        .filter_map(|p| rest.find(p))
-        .min()
-    {
+    while let Some((at, len)) = next_session_name(rest) {
         out.push_str(&rest[..at]);
-        let tail = &rest[at..];
-        let end = if tail.starts_with("<init ") {
-            tail.find('>').map_or(tail.len(), |i| i + 1)
-        } else {
-            let n = "__entry_".len();
-            tail[n..]
-                .find(|c: char| !c.is_ascii_digit())
-                .map_or(tail.len(), |i| i + n)
-        };
         out.push_str("<repl>");
-        rest = &tail[end..];
+        rest = &rest[at + len..];
     }
     out.push_str(rest);
     out
+}
+
+/// Where the next name that the session made up for the code of an entry (`<init x>`, a whole
+/// `__entry_N`) starts in `text`, and its length.
+fn next_session_name(text: &str) -> Option<(usize, usize)> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let init = text
+        .find("<init ")
+        .map(|at| (at, text[at..].find('>').map_or(text.len() - at, |i| i + 1)));
+    let entry = text.match_indices("__entry_").find_map(|(at, p)| {
+        let tail = &text[at + p.len()..];
+        let digits = tail.len() - tail.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        (digits > 0 && !text[..at].ends_with(ident) && !tail[digits..].starts_with(ident))
+            .then_some((at, p.len() + digits))
+    });
+    [init, entry]
+        .into_iter()
+        .flatten()
+        .min_by_key(|&(at, _)| at)
 }
 
 /// `let name = (expr)` as the item that holds an expression entry. `at` is where `expr.trim()`

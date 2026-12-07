@@ -256,3 +256,25 @@ fn an_unfinished_entry_after_definitions_is_reported_where_it_stops() {
     assert_in_entry(&e, "1 +", (1, 4));
     assert!(e.message().contains("end of file"), "{e}");
 }
+
+#[test]
+fn a_function_whose_name_contains_the_session_word_keeps_its_name() {
+    let mut r = repl();
+    let entry = "fn log__entry_1() { panic(\"n\") }\nlog__entry_1()";
+    let e = r.eval_full(entry).unwrap_err();
+    assert!(
+        e.rendered().contains("at log__entry_1 (<repl>:1:21)"),
+        "{}",
+        e.rendered()
+    );
+    // The session's own wrapper still reads `<repl>`, also in the name of a closure.
+    let e = r
+        .eval_full("let k = 1\nprint(k)\nprint((fn() => [1][2])())")
+        .unwrap_err();
+    assert!(
+        e.rendered()
+            .contains("at <closure in <repl>> (<repl>:3:16)"),
+        "{}",
+        e.rendered()
+    );
+}
