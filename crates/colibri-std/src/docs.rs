@@ -58,6 +58,10 @@ const IO: Table = &[
         "Writes `text` to standard output with no newline added (`print` adds one).",
     ),
     (
+        "flush",
+        "Writes out what standard output (and standard error) hold back, so that a partial line, a prompt or a progress bar shows now. Output is buffered until a newline, until the program ends or until a read of standard input waits, so call `flush` after `write` when something else (a person, a pipe's reader) must see the text while the program goes on.",
+    ),
+    (
         "eprint",
         "Writes `text` to standard error with no newline added.",
     ),

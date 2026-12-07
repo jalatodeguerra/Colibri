@@ -1578,6 +1578,111 @@ fn reading_input_that_is_not_text_is_an_io_invalid_data_error() {
     );
 }
 
+// ---- flushing standard output ----
+
+/// A writer that holds what is written until `flush`, and keeps what each flush wrote out: the
+/// shape of a pipe or a terminal behind a buffer.
+#[derive(Clone, Default)]
+struct Heldback {
+    pending: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+    flushed: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+}
+
+impl std::io::Write for Heldback {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.pending.borrow_mut().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let bytes = std::mem::take(&mut *self.pending.borrow_mut());
+        if !bytes.is_empty() {
+            self.flushed
+                .borrow_mut()
+                .push(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        Ok(())
+    }
+}
+
+fn heldback_vm(stdin: &'static str) -> (colibri::Vm, Heldback) {
+    let held = Heldback::default();
+    let mut vm = colibri::Vm::builder()
+        .stdout(Box::new(held.clone()))
+        .allow(colibri::Cap::Os)
+        .build();
+    colibri_std::install_with(
+        &mut vm,
+        StdConfig {
+            stdin: Some(Box::new(Cursor::new(stdin))),
+            ..StdConfig::default()
+        },
+    )
+    .unwrap();
+    (vm, held)
+}
+
+#[test]
+fn io_flush_writes_a_partial_line_through_before_the_program_ends() {
+    let (mut vm, held) = heldback_vm("");
+    run(
+        &mut vm,
+        "import io\nfn main() {\n    io.write(\"partial \")\n    io.flush()\n    io.write(\"rest\")\n}\n",
+    )
+    .unwrap();
+    // The first flush carries exactly what was written before the call, the second is the end
+    // of the program.
+    assert_eq!(*held.flushed.borrow(), ["partial ", "rest"]);
+}
+
+#[test]
+fn a_prompt_is_flushed_before_a_read_waits_for_input() {
+    let (mut vm, held) = heldback_vm("answer\nmore\n");
+    run(
+        &mut vm,
+        "import io\nfn main() {\n    io.write(\"> \")\n    let line = io.read_line()\n    print(\"got {line}\")\n    io.write(\"all> \")\n    let rest = io.read_all()\n    print(\"rest {rest}\")\n}\n",
+    )
+    .unwrap();
+    assert_eq!(
+        *held.flushed.borrow(),
+        ["> ", "got ok(some(\"answer\"))\nall> ", "rest ok(\"more\\n\")\n"]
+    );
+}
+
+#[test]
+fn the_end_of_a_program_flushes_a_partial_line() {
+    let (mut vm, held) = heldback_vm("");
+    run(
+        &mut vm,
+        "import io\nfn main() {\n    io.write(\"no newline\")\n}\n",
+    )
+    .unwrap();
+    assert_eq!(*held.flushed.borrow(), ["no newline"]);
+}
+
+#[test]
+fn io_flush_also_flushes_a_standard_error_that_buffers() {
+    let flushes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    struct Counting(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl std::io::Write for Counting {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let (mut vm, _held) = heldback_vm("");
+    colibri_std::set_stderr(&mut vm, Box::new(Counting(flushes.clone())));
+    run(
+        &mut vm,
+        "import io\nfn main() {\n    io.eprint(\"x\")\n    io.flush()\n}\n",
+    )
+    .unwrap();
+    assert_eq!(flushes.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 // ---- assets ----
 
 /// An asset source in memory that remembers what it was asked for.

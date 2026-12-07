@@ -38,6 +38,14 @@ fn write(text: str)
 
 Writes `text` to standard output with no newline added (`print` adds one).
 
+### `flush`
+
+```text
+fn flush()
+```
+
+Writes out what standard output (and standard error) hold back, so that a partial line, a prompt or a progress bar shows now. Output is buffered until a newline, until the program ends or until a read of standard input waits, so call `flush` after `write` when something else (a person, a pipe's reader) must see the text while the program goes on.
+
 ### `eprint`
 
 ```text

@@ -24,6 +24,8 @@ fn with_input<T>(
     cx: &mut Ctx,
     f: impl FnOnce(&mut dyn BufRead) -> std::io::Result<T>,
 ) -> Result<T, TypedError> {
+    // A prompt written without a newline must be on the screen before the program waits.
+    cx.flush_stdout();
     let result = match cx.state_mut::<State>().and_then(|s| s.stdin.as_mut()) {
         Some(input) => f(input.as_mut()),
         None => f(&mut std::io::stdin().lock()),
@@ -52,6 +54,19 @@ pub(crate) fn write_stderr(cx: &mut Ctx, text: &str) {
     }
 }
 
+/// Writes out what standard output and error hold back.
+fn flush_all(cx: &mut Ctx) {
+    cx.flush_stdout();
+    match cx.state_mut::<State>().and_then(|s| s.stderr.as_mut()) {
+        Some(out) => {
+            let _ = out.flush();
+        }
+        None => {
+            let _ = std::io::stderr().flush();
+        }
+    }
+}
+
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     Kind::declare(vm)?;
     let mut m = vm.std_module("io");
@@ -61,6 +76,11 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             cx.write_stdout(&text);
         }),
     )?;
+    // Standard output keeps a partial line back until a newline, the end of the program or this
+    // call; standard error is not buffered, but a configured writer may be.
+    plain(m.register_fn_named("flush", [], |cx: &mut Ctx| {
+        flush_all(cx);
+    }))?;
     plain(
         m.register_fn_named("eprint", ["text"], |cx: &mut Ctx, text: String| {
             write_stderr(cx, &text);
