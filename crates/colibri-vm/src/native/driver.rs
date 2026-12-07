@@ -23,7 +23,8 @@ use colibri_core::value::Value;
 
 use super::helpers::{
     materialise, pending_records, rt_call, rt_check_hooks, rt_drop, rt_drop_release, rt_entry,
-    rt_load, rt_pop_fast, rt_push, rt_return, rt_return_mem, rt_settle, rt_store_local_mem,
+    rt_load, rt_map_set_at, rt_pop_fast, rt_push, rt_return, rt_return_mem, rt_settle,
+    rt_store_local_mem,
 };
 use super::{
     CALL_RERUN, CALL_RETURNED, CALL_RETURNED_SCALAR, CallDesc, EXIT, Enter, EntryDesc, ExitDesc,
@@ -752,22 +753,22 @@ fn a_release_that_can_run_user_code_makes_the_frames_first(m: &mut Machine, p: &
         let rb = at(cp);
         // A string, and a list that another register holds too: nothing to run.
         fib(cp).regs[rb] = Value::str("inert");
-        assert_eq!(rt_drop_release(cp, 0, 4), 1);
+        assert_eq!(rt_drop_release(cp, 0, 4, rb as u64), 1);
         let shared = Value::list(vec![Value::Int(1)]);
         fib(cp).regs[rb + 1] = shared.clone();
         fib(cp).regs[rb] = shared;
-        assert_eq!(rt_drop_release(cp, 0, 4), 1);
+        assert_eq!(rt_drop_release(cp, 0, 4, rb as u64), 1);
         assert_eq!(pending_records(&*cp), 1, "nothing ran: no frames made");
         assert_eq!(fib(cp).frames.len(), 1);
         // The last reference to a list of numbers owns nothing a hook could be on.
         fib(cp).regs[rb + 1] = Value::Unit;
         fib(cp).regs[rb] = Value::list(vec![Value::Int(2)]);
-        assert_eq!(rt_drop_release(cp, 0, 4), 1);
+        assert_eq!(rt_drop_release(cp, 0, 4, rb as u64), 1);
         assert_eq!(pending_records(&*cp), 1, "a list of numbers runs nothing");
         // The last reference to a list that holds a list: it may hold objects with hooks.
         let nested = || Value::list(vec![Value::list(Vec::new())]);
         fib(cp).regs[rb] = nested();
-        assert_eq!(rt_drop_release(cp, 0, 4), 1);
+        assert_eq!(rt_drop_release(cp, 0, 4, rb as u64), 1);
         assert_eq!(
             pending_records(&*cp),
             0,
@@ -785,10 +786,59 @@ fn a_release_that_can_run_user_code_makes_the_frames_first(m: &mut Machine, p: &
         assert_eq!(rb2, rb + 1);
         fib(cp).regs[rb2] = nested();
         fib(cp).regs[rb2 + 1] = nested();
-        assert_eq!(rt_store_local_mem(cp, 0, 1, 9), 1);
+        assert_eq!(rt_store_local_mem(cp, 0, 1, 9, rb2 as u64), 1);
         assert_eq!(pending_records(&*cp), 0);
         assert_eq!(fib(cp).frames.len(), 3);
         assert_eq!(fib(cp).frames[2].pc, 10);
+    }
+    drop(ctx);
+    drop(fiber);
+    records_teardown(m, &add);
+}
+
+/// `m[k] = v` from native code (`rt_map_set_at`): replacing an entry whose old value runs nothing
+/// (a string) drops it in place with the records left alone; replacing the last reference to a
+/// container that may hold an object with a hook makes the frames first and writes the pc on the
+/// frame that runs, as a released local does.
+fn a_replaced_map_entry_releases_like_a_local(m: &mut Machine, p: &Program) {
+    use colibri_core::heap::MapObj;
+    use colibri_core::ordered::OrderedMap;
+    let (main, add, descs) = records_setup(m, p);
+    let mut fiber = fiber_for(m, &main);
+    let mut ctx = NativeCtx::new(m, &mut fiber);
+    let cp = &raw mut ctx;
+    // SAFETY (all of this block): as above.
+    unsafe {
+        push_records(cp, &descs[..1]);
+        let rb = (*(*cp).rec_top.sub(1)).base;
+        let map = MapObj::new(OrderedMap::new());
+        fib(cp).regs[rb] = Value::Map(Rc::clone(&map));
+        fib(cp).regs[rb + 1] = Value::Int(7);
+        // Map in r0, key in r1 (in frame memory: kind 0), value in r2 (kind 0), pc 6.
+        let set = |cp: *mut NativeCtx, v: Value| {
+            fib(cp).regs[rb + 2] = v;
+            rt_map_set_at(cp, 0, 1, 6 << 8, 2, rb as u64)
+        };
+        let nested = || Value::list(vec![Value::list(Vec::new())]);
+        assert_eq!(set(cp, Value::str("a")), 1);
+        assert_eq!(set(cp, nested()), 1, "a string runs nothing");
+        assert_eq!(pending_records(&*cp), 1, "nothing ran: no frames made");
+        assert_eq!(
+            fib(cp).regs[rb + 2],
+            Value::Unit,
+            "the value moved into the map"
+        );
+        assert_eq!(set(cp, Value::str("b")), 1);
+        assert_eq!(
+            pending_records(&*cp),
+            0,
+            "user code may have run: frames made"
+        );
+        assert_eq!(fib(cp).frames.len(), 2);
+        assert_eq!(fib(cp).frames[1].pc, 7, "the pc of the running frame");
+        assert_eq!(map.get(&Value::Int(7)), Some(Value::str("b")));
+        fib(cp).regs[rb] = Value::Unit;
+        fib(cp).regs[rb + 1] = Value::Unit;
     }
     drop(ctx);
     drop(fiber);
@@ -912,6 +962,7 @@ fn the_helpers_drive_clean() {
     a_panic_in_a_helper_makes_the_frames_of_the_records(&mut m, &p);
     a_pending_hook_panic_is_raised_with_the_frames_made(&mut m, &p);
     a_release_that_can_run_user_code_makes_the_frames_first(&mut m, &p);
+    a_replaced_map_entry_releases_like_a_local(&mut m, &p);
     a_call_and_a_return_through_the_helpers_find_the_frames_of_the_records(&mut m, &p);
     an_activation_that_ends_with_a_record_makes_its_frame(&mut m, &p);
 }

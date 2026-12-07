@@ -149,8 +149,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: "cargo miri test -p colibri-core --lib mem::"
       # The helpers that native code calls (`colibri-vm/src/native/driver.rs`): Rust stands in for the
-      # machine code, since Miri cannot run it. About two minutes under Miri.
-      - run: "cargo miri test -p colibri-vm --features native --lib native::driver"
+      # machine code, since Miri cannot run it. About two minutes under Miri. The helpers' own unit
+      # tests (`native::helpers::tests`) take seconds.
+      - run: "cargo miri test -p colibri-vm --features native --lib -- native::driver native::helpers::tests"
 
   # AddressSanitizer and ThreadSanitizer on unsafe/FFI/allocator/concurrency-sensitive crates.
   # `--target` keeps RUSTFLAGS off proc-macros and build scripts; `-Z build-std` instruments `std`.

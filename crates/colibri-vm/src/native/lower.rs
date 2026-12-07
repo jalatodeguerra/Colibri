@@ -39,6 +39,9 @@ use colibri_core::value::Value as CoValue;
 pub(crate) enum Declined {
     /// The code arena is full.
     Full,
+    /// Compiling would not make the chunk faster (`auto` only: see [`Worth`]): the verdict is on
+    /// the chunk, not on the entry that was asked for.
+    NotWorth(String),
     Other(String),
 }
 
@@ -79,21 +82,30 @@ struct Sigs {
     settle: SigRef,
     /// The machine function of a compiled chunk, for a call through its scalar entry.
     fast: SigRef,
-    list_get: SigRef,
     list_set: SigRef,
     list_set_mem: SigRef,
-    list_push: SigRef,
     get_field: SigRef,
     get_path: SigRef,
     get_global: SigRef,
     set_field: SigRef,
     field_arith: SigRef,
-    map_get: SigRef,
     map_set: SigRef,
-    for_list: SigRef,
-    str_concat: SigRef,
     new_agg: SigRef,
     new_obj: SigRef,
+    /// The hot helpers of boxed values take the window base of the frame as their last argument.
+    load_b: SigRef,
+    get_field_b: SigRef,
+    store_local_b: SigRef,
+    new_variant_b: SigRef,
+    drop_b: SigRef,
+    load_chunk_b: SigRef,
+    list_get_b: SigRef,
+    list_push_b: SigRef,
+    for_list_b: SigRef,
+    map_get_b: SigRef,
+    map_get_mem_b: SigRef,
+    map_set_b: SigRef,
+    str_concat_b: SigRef,
 }
 
 struct Lower<'a, 'b> {
@@ -121,6 +133,12 @@ struct Lower<'a, 'b> {
     #[allow(clippy::vec_box)]
     flushes: Vec<Box<FlushDesc>>,
     pending: Vec<Pending>,
+    /// How often each instruction runs, relative to the others (see [`weights`]).
+    weights: Vec<u64>,
+    /// Helper calls lowered so far (`helper`).
+    helpers: u32,
+    /// What the lowered code is worth (see [`Worth`]).
+    worth: Worth,
     /// Offsets of the fields of `NativeCtx` that native code reads and writes.
     off_budget: i32,
     off_exit: i32,
@@ -156,6 +174,7 @@ pub(crate) struct Instrument {
     pub stress: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compile(
     chunk: &Rc<Chunk>,
     jit: &Rc<JitHandle>,
@@ -164,6 +183,7 @@ pub(crate) fn compile(
     sigs: &[FnSig],
     fast: Option<&FastRequest>,
     instr: Instrument,
+    auto: bool,
 ) -> Result<NativeCode, Declined> {
     let mut an = Analysis::new(chunk, sigs);
     // The entries worth having, with their states.
@@ -218,7 +238,7 @@ pub(crate) fn compile(
     ctx.func.name = UserFuncName::user(0, n);
 
     let frontend = module.target_config();
-    let (exits, calls, flushes) = {
+    let (exits, calls, flushes, worth) = {
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
         let entry_block = b.create_block();
         b.append_block_params_for_function_params(entry_block);
@@ -243,13 +263,11 @@ pub(crate) fn compile(
             pop: imp(&mut b, &sig_of(&sig, &[I64], Some(I32))),
             settle: imp(&mut b, &sig_of(&sig, &[I64], Some(I32))),
             fast: imp(&mut b, &sig),
-            list_get: imp(&mut b, &sig_of(&sig, &[I64, I32, I64, I32, I32], Some(I32))),
             list_set: imp(
                 &mut b,
                 &sig_of(&sig, &[I64, I32, I64, I32, I64, I32], Some(I32)),
             ),
             list_set_mem: imp(&mut b, &sig_of(&sig, &[I64, I32, I64, I32, I32], Some(I32))),
-            list_push: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I64], Some(I32))),
             get_field: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I32, I32], Some(I32))),
             get_path: imp(
                 &mut b,
@@ -261,23 +279,45 @@ pub(crate) fn compile(
                 &sig_of(&sig, &[I64, I32, I32, I32, I64, I32], Some(I32)),
             ),
             field_arith: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I32, I64], Some(I32))),
-            map_get: imp(
-                &mut b,
-                &sig_of(&sig, &[I64, I32, I32, I64, I32, I32], Some(I32)),
-            ),
             map_set: imp(
                 &mut b,
                 &sig_of(&sig, &[I64, I32, I32, I64, I32, I64, I32], Some(I32)),
             ),
-            for_list: imp(
-                &mut b,
-                &sig_of(&sig, &[I64, I32, I64, I32, I32, I64], Some(I32)),
-            ),
-            str_concat: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I32, I64], Some(I32))),
             new_agg: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I64, I64], Some(I32))),
             new_obj: imp(
                 &mut b,
+                &sig_of(&sig, &[I64, I32, I32, I64, I64, I64], Some(I32)),
+            ),
+            drop_b: imp(&mut b, &sig_of(&sig, &[I64, I32, I64], Some(I32))),
+            load_chunk_b: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I64, I64], Some(I32))),
+            list_get_b: imp(
+                &mut b,
+                &sig_of(&sig, &[I64, I32, I64, I32, I32, I64], Some(I32)),
+            ),
+            list_push_b: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I64, I64], Some(I32))),
+            for_list_b: imp(
+                &mut b,
+                &sig_of(&sig, &[I64, I32, I64, I32, I64, I64], Some(I32)),
+            ),
+            map_get_b: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I64, I64], Some(I32))),
+            map_get_mem_b: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I64], Some(I32))),
+            map_set_b: imp(
+                &mut b,
+                &sig_of(&sig, &[I64, I32, I64, I32, I64, I64], Some(I32)),
+            ),
+            str_concat_b: imp(
+                &mut b,
                 &sig_of(&sig, &[I64, I32, I32, I32, I64, I64], Some(I32)),
+            ),
+            load_b: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I64], Some(I32))),
+            get_field_b: imp(
+                &mut b,
+                &sig_of(&sig, &[I64, I32, I32, I32, I32, I64], Some(I32)),
+            ),
+            store_local_b: imp(&mut b, &sig_of(&sig, &[I64, I32, I32, I32, I64], Some(I32))),
+            new_variant_b: imp(
+                &mut b,
+                &sig_of(&sig, &[I64, I32, I32, I64, I64, I64], Some(I32)),
             ),
         };
         let nregs = an.nregs;
@@ -308,6 +348,9 @@ pub(crate) fn compile(
             calls: Vec::new(),
             flushes: Vec::new(),
             pending: Vec::new(),
+            weights: weights(chunk),
+            helpers: 0,
+            worth: Worth::default(),
             off_budget: std::mem::offset_of!(NativeCtx, left) as i32,
             off_exit: std::mem::offset_of!(NativeCtx, exit_idx) as i32,
             off_after: std::mem::offset_of!(NativeCtx, exit_after_call) as i32,
@@ -326,10 +369,13 @@ pub(crate) fn compile(
         lw.body();
         lw.emit_pending();
         lw.b.seal_all_blocks();
-        let (exits, calls, flushes) = (lw.exits, lw.calls, lw.flushes);
+        let (exits, calls, flushes, worth) = (lw.exits, lw.calls, lw.flushes, lw.worth);
         lw.b.finalize(frontend);
-        (exits, calls, flushes)
+        (exits, calls, flushes, worth)
     };
+    if auto && worth.gain() <= 0 {
+        return Err(Declined::NotWorth(format!("{worth:?}")));
+    }
 
     let id = module
         .declare_function(&format!("chunk{n}"), Linkage::Export, &sig)
@@ -380,6 +426,48 @@ fn sig_of(
 
 fn imp(b: &mut FunctionBuilder<'_>, s: &Signature) -> SigRef {
     b.import_signature(s.clone())
+}
+
+/// What a chunk's compiled code is worth next to the interpreter, as instruction counts weighted
+/// by how often each instruction runs (`weights`). An instruction that native code does inline
+/// saves the interpreter's dispatch and its work (`SAVE` instructions of the machine); one that
+/// calls a helper costs more than the interpreter's own instruction (`PENALTY`: the call, the
+/// arguments, the helper's entry and its checks); one that leaves for the interpreter costs an
+/// exit and a re-entry (`EXIT`). The numbers are what `callgrind` counted on the benchmarks
+/// (notes of the native tier).
+#[derive(Clone, Copy, Default, Debug)]
+struct Worth {
+    scalar_ops: u64,
+    helper_calls: u64,
+    exits: u64,
+}
+
+impl Worth {
+    const SAVE: i64 = 11;
+    const PENALTY: i64 = 8;
+    const EXIT: i64 = 60;
+
+    fn gain(&self) -> i64 {
+        let clamp = |x: u64| i64::try_from(x).unwrap_or(i64::MAX / 1024);
+        clamp(self.scalar_ops) * Self::SAVE
+            - clamp(self.helper_calls) * Self::PENALTY
+            - clamp(self.exits) * Self::EXIT
+    }
+}
+
+/// How often each instruction of `chunk` runs, relative to the others: 8 times as often for each
+/// loop it is in (a back edge's span), at most 8^4 times.
+fn weights(chunk: &Chunk) -> Vec<u64> {
+    let ops: Vec<Op> = chunk.real_code().iter().map(std::cell::Cell::get).collect();
+    let mut depth = vec![0u32; ops.len()];
+    for pc in 0..ops.len() {
+        if let Some((t, _)) = landing(&ops, pc, &ops[pc]) {
+            for d in depth.iter_mut().take(pc + 1).skip(t.min(pc)) {
+                *d += 1;
+            }
+        }
+    }
+    depth.into_iter().map(|d| 8u64.pow(d.min(4))).collect()
 }
 
 /// Whether native code from `pc` runs a few instructions before it first has to leave.
@@ -669,6 +757,7 @@ impl<'a, 'b> Lower<'a, 'b> {
     // ---- calls of helpers ----
 
     fn helper(&mut self, sig: SigRef, addr: usize, args: &[Value]) -> Value {
+        self.helpers += 1;
         let f = self.b.ins().iconst(I64, addr as i64);
         let inst = self.b.ins().call_indirect(sig, f, args);
         self.b.inst_results(inst)[0]
@@ -796,7 +885,18 @@ impl<'a, 'b> Lower<'a, 'b> {
                 self.an.ops[pc]
             );
             let step = self.an.step(pc, &pre);
+            let helpers_before = self.helpers;
             open = self.op(pc, &pre, &step);
+            let w = self.weights[pc];
+            if step.exit.is_some() {
+                self.worth.exits += w;
+            } else if matches!(self.an.ops[pc], Op::Call { .. }) {
+                // `call` counts the calls that go through a helper itself.
+            } else if self.helpers > helpers_before {
+                self.worth.helper_calls += w * u64::from(self.helpers - helpers_before);
+            } else {
+                self.worth.scalar_ops += w;
+            }
             // An instruction that falls through to a leader jumps there at the top of the next
             // iteration; one that falls through to a reachable non-leader just goes on.
             if open && !(pc + 1 < n && self.an.pre[pc + 1].is_some()) {
@@ -852,10 +952,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let dr = self.iconst(I32, i64::from(d));
                     let kv = self.iconst(I32, i64::from(k));
                     let cp = self.chunk_ptr();
+                    let base = self.b.use_var(self.basev);
                     let ok = self.helper(
-                        self.sigs.load_chunk,
+                        self.sigs.load_chunk_b,
                         helpers::rt_load_k_mem as *const () as usize,
-                        &[ctx, dr, kv, cp],
+                        &[ctx, dr, kv, cp, base],
                     );
                     let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
                     self.guard(bad, pc, pre, true);
@@ -876,7 +977,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                         } else {
                             helpers::rt_move_mem as *const () as usize
                         };
-                        let ok = self.helper(self.sigs.load, func, &[ctx, dr, sr]);
+                        let base = self.b.use_var(self.basev);
+                        let ok = self.helper(self.sigs.load_b, func, &[ctx, dr, sr, base]);
                         let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
                         self.guard(bad, pc, pre, true);
                     }
@@ -908,10 +1010,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let lr = self.iconst(I32, i64::from(l));
                         let sr = self.iconst(I32, i64::from(s));
                         let pcv = self.iconst(I32, pc as i64);
+                        let base = self.b.use_var(self.basev);
                         let ok = self.helper(
-                            self.sigs.get_global,
+                            self.sigs.store_local_b,
                             helpers::rt_store_local_mem as *const () as usize,
-                            &[ctx, lr, sr, pcv],
+                            &[ctx, lr, sr, pcv, base],
                         );
                         self.load_budget();
                         let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
@@ -958,10 +1061,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let lr = self.iconst(I32, i64::from(l));
                 let dr = self.iconst(I32, i64::from(d));
                 let ek = self.iconst(I32, expected.map_or(0, |k| k as i64));
+                let base = self.b.use_var(self.basev);
                 let ok = self.helper(
-                    self.sigs.list_get,
+                    self.sigs.list_get_b,
                     helpers::rt_list_get_at as *const () as usize,
-                    &[ctx, lr, idx, dr, ek],
+                    &[ctx, lr, idx, dr, ek, base],
                 );
                 let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
                 self.guard(bad, pc, pre, true);
@@ -1006,10 +1110,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let ok = if let Some(k) = pre.get(v).kind() {
                     let bits = self.payload(v, k);
                     let kv = self.iconst(I32, k as i64);
+                    let base = self.b.use_var(self.basev);
                     self.helper(
-                        self.sigs.list_push,
+                        self.sigs.list_push_b,
                         helpers::rt_list_push as *const () as usize,
-                        &[ctx, lr, kv, bits],
+                        &[ctx, lr, kv, bits, base],
                     )
                 } else {
                     let vr = self.iconst(I32, i64::from(v));
@@ -1035,7 +1140,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                 } else {
                     helpers::rt_obj_get as *const () as usize
                 };
-                let ok = self.helper(self.sigs.get_field, func, &[ctx, sr, fi, dr, ek]);
+                let base = self.b.use_var(self.basev);
+                let ok = self.helper(self.sigs.get_field_b, func, &[ctx, sr, fi, dr, ek, base]);
                 let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
                 self.guard(bad, pc, pre, true);
                 if let Some(k) = expected {
@@ -1070,10 +1176,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let iv = self.iconst(I32, i64::from(i));
                 let dr = self.iconst(I32, i64::from(d));
                 let ek = self.iconst(I32, expected.map_or(0, |k| k as i64));
+                let base = self.b.use_var(self.basev);
                 let ok = self.helper(
-                    self.sigs.get_field,
+                    self.sigs.get_field_b,
                     helpers::rt_unpack as *const () as usize,
-                    &[ctx, sr, iv, dr, ek],
+                    &[ctx, sr, iv, dr, ek, base],
                 );
                 let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
                 self.guard(bad, pc, pre, true);
@@ -1089,10 +1196,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let iv = self.iconst(I32, i64::from(i));
                 let lr = self.iconst(I32, i64::from(l));
                 let ek = self.iconst(I32, expected.map_or(0, |k| k as i64));
+                let base = self.b.use_var(self.basev);
                 let ok = self.helper(
-                    self.sigs.get_field,
+                    self.sigs.get_field_b,
                     helpers::rt_unpack as *const () as usize,
-                    &[ctx, sr, iv, lr, ek],
+                    &[ctx, sr, iv, lr, ek, base],
                 );
                 let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
                 self.guard(bad, pc, pre, true);
@@ -1237,23 +1345,28 @@ impl<'a, 'b> Lower<'a, 'b> {
             Op::MapGetAt { d, m, k } => {
                 let expected = self.an.infer_dst_kind(pc, d);
                 let ctx = self.ctx;
-                let mr = self.iconst(I32, i64::from(m));
-                let dr = self.iconst(I32, i64::from(d));
-                let ek = self.iconst(I32, expected.map_or(0, |kd| kd as i64));
                 let ok = if let Some(kk) = pre.get(k).kind() {
                     let k_bits = self.payload(k, kk);
-                    let kkv = self.iconst(I32, kk as i64);
+                    let base = self.b.use_var(self.basev);
+                    let md = self.iconst(I32, i64::from(m) | (i64::from(d) << 16));
+                    let kk_ek =
+                        self.iconst(I32, kk as i64 | (expected.map_or(0, |kd| kd as i64) << 8));
                     self.helper(
-                        self.sigs.map_get,
+                        self.sigs.map_get_b,
                         helpers::rt_map_get_at as *const () as usize,
-                        &[ctx, mr, kkv, k_bits, dr, ek],
+                        &[ctx, md, kk_ek, k_bits, base],
                     )
                 } else {
-                    let kr = self.iconst(I32, i64::from(k));
+                    let base = self.b.use_var(self.basev);
+                    let md = self.iconst(I32, i64::from(m) | (i64::from(d) << 16));
+                    let k_ek = self.iconst(
+                        I32,
+                        i64::from(k) | (expected.map_or(0, |kd| kd as i64) << 16),
+                    );
                     self.helper(
-                        self.sigs.get_field,
+                        self.sigs.map_get_mem_b,
                         helpers::rt_map_get_at_mem as *const () as usize,
-                        &[ctx, mr, kr, dr, ek],
+                        &[ctx, md, k_ek, base],
                     )
                 };
                 let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
@@ -1275,17 +1388,26 @@ impl<'a, 'b> Lower<'a, 'b> {
                     Some(vk) => (self.iconst(I32, vk as i64), self.payload(v, vk)),
                     None => (self.iconst(I32, 0), self.iconst(I64, i64::from(v))),
                 };
-                let pcv = self.iconst(I32, pc as i64);
-                let func = if matches!(op, Op::MapSetAt { .. }) {
-                    helpers::rt_map_set_at as *const () as usize
+                let ok = if matches!(op, Op::MapSetAt { .. }) {
+                    // Packed for the six argument registers of a call (see `rt_map_set_at`).
+                    let kind_of = |r: Reg| pre.get(r).kind().map_or(0, |kd| kd as i64);
+                    let (kk, vk) = (kind_of(k), kind_of(v));
+                    let mk = self.iconst(I32, i64::from(m) | (kk << 16));
+                    let vp = self.iconst(I32, vk | ((pc as i64) << 8));
+                    let base = self.b.use_var(self.basev);
+                    self.helper(
+                        self.sigs.map_set_b,
+                        helpers::rt_map_set_at as *const () as usize,
+                        &[ctx, mk, k_arg, vp, v_arg, base],
+                    )
                 } else {
-                    helpers::rt_map_insert as *const () as usize
+                    let pcv = self.iconst(I32, pc as i64);
+                    self.helper(
+                        self.sigs.map_set,
+                        helpers::rt_map_insert as *const () as usize,
+                        &[ctx, mr, kkv, k_arg, vkv, v_arg, pcv],
+                    )
                 };
-                let ok = self.helper(
-                    self.sigs.map_set,
-                    func,
-                    &[ctx, mr, kkv, k_arg, vkv, v_arg, pcv],
-                );
                 self.load_budget();
                 let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
                 self.guard(bad, pc, pre, true);
@@ -1326,10 +1448,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                 if pre.get(r).kind().is_none() {
                     let ctx = self.ctx;
                     let rr = self.iconst(I32, i64::from(r));
+                    let base = self.b.use_var(self.basev);
                     let ok = self.helper(
-                        self.sigs.drop,
+                        self.sigs.drop_b,
                         helpers::rt_drop_inert as *const () as usize,
-                        &[ctx, rr],
+                        &[ctx, rr, base],
                     );
                     let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
                     self.guard(bad, pc, pre, true);
@@ -1573,13 +1696,14 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let expected = self.an.infer_dst_kind(pc + 1, d);
                 let ctx = self.ctx;
                 let ar = self.iconst(I32, i64::from(a));
-                let dr = self.iconst(I32, i64::from(d));
-                let ek = self.iconst(I32, expected.map_or(0, |k| k as i64));
+                let d_ek =
+                    self.iconst(I32, i64::from(d) | (expected.map_or(0, |k| k as i64) << 16));
                 let budget = self.b.use_var(self.bv);
+                let base = self.b.use_var(self.basev);
                 let st = self.helper(
-                    self.sigs.for_list,
+                    self.sigs.for_list_b,
                     helpers::rt_for_list_next as *const () as usize,
-                    &[ctx, ar, idx, dr, ek, budget],
+                    &[ctx, ar, idx, d_ek, budget, base],
                 );
                 let is_item = self.b.ins().icmp_imm_s(IntCC::Equal, st, 2);
                 let item_blk = self.b.create_block();
@@ -1625,10 +1749,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let dr = self.iconst(I32, i64::from(d));
                 let br = self.iconst(I32, i64::from(base));
                 let nv = self.iconst(I32, i64::from(n));
+                let base = self.b.use_var(self.basev);
                 let st = self.helper(
-                    self.sigs.str_concat,
+                    self.sigs.str_concat_b,
                     helpers::rt_str_concat as *const () as usize,
-                    &[ctx, dr, br, nv, flush_ptr],
+                    &[ctx, dr, br, nv, flush_ptr, base],
                 );
                 self.load_budget();
                 let is_ok = self.b.ins().icmp_imm_s(IntCC::Equal, st, 1);
@@ -1673,14 +1798,14 @@ impl<'a, 'b> Lower<'a, 'b> {
                 };
                 let flush_ptr = self.prepare_flush(pre, regs);
                 let ctx = self.ctx;
-                let dr = self.iconst(I32, i64::from(d));
-                let sv = self.iconst(I32, i64::from(site));
                 let pcv = self.iconst(I32, pc as i64);
                 let cp = self.chunk_ptr();
+                let base = self.b.use_var(self.basev);
+                let ds = self.iconst(I32, i64::from(d) | (i64::from(site) << 16));
                 let ok = self.helper(
                     self.sigs.new_obj,
                     helpers::rt_new_object as *const () as usize,
-                    &[ctx, dr, sv, pcv, flush_ptr, cp],
+                    &[ctx, ds, pcv, flush_ptr, cp, base],
                 );
                 let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
                 self.guard(bad, pc, pre, true);
@@ -1695,10 +1820,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let dr = self.iconst(I32, i64::from(d));
                 let sv = self.iconst(I32, i64::from(site));
                 let cp = self.chunk_ptr();
+                let base = self.b.use_var(self.basev);
                 let ok = self.helper(
-                    self.sigs.new_agg,
+                    self.sigs.new_variant_b,
                     helpers::rt_new_variant as *const () as usize,
-                    &[ctx, dr, sv, flush_ptr, cp],
+                    &[ctx, dr, sv, flush_ptr, cp, base],
                 );
                 let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
                 self.guard(bad, pc, pre, true);
@@ -1726,10 +1852,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let ctx = self.ctx;
                 let rr = self.iconst(I32, i64::from(r));
                 let vv = self.iconst(I32, i64::from(v));
+                let base = self.b.use_var(self.basev);
                 let res = self.helper(
-                    self.sigs.load,
+                    self.sigs.load_b,
                     helpers::rt_test_variant as *const () as usize,
-                    &[ctx, rr, vv],
+                    &[ctx, rr, vv, base],
                 );
                 let bad = self.b.ins().icmp_imm_s(IntCC::Equal, res, 0);
                 self.guard(bad, pc, pre, true);
@@ -2071,10 +2198,11 @@ impl<'a, 'b> Lower<'a, 'b> {
         let ctx = self.ctx;
         let reg = self.iconst(I32, i64::from(r));
         let pcv = self.iconst(I32, pc as i64);
+        let base = self.b.use_var(self.basev);
         let ok = self.helper(
-            self.sigs.load,
+            self.sigs.load_b,
             helpers::rt_drop_release as *const () as usize,
-            &[ctx, reg, pcv],
+            &[ctx, reg, pcv, base],
         );
         self.load_budget();
         let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
@@ -2356,6 +2484,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                 Some((fast_sig(&kinds, rk), args))
             })
         };
+        if fast.is_some() {
+            self.worth.scalar_ops += self.weights[pc];
+        } else {
+            self.worth.helper_calls += 2 * self.weights[pc];
+        }
         // What the callee reads: the dirty registers from `base` up.
         let mut flush = Vec::new();
         for r in usize::from(base)..self.an.nregs {

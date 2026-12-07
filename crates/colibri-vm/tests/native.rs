@@ -64,7 +64,18 @@ fn compare(src: &str, budget: Option<u64>, depth: usize) -> (Outcome, NativeStat
 
 fn compare_auto(src: &str, budget: Option<u64>, depth: usize) -> (Outcome, NativeStats) {
     let (off, _) = run(src, NativeMode::Off, budget, depth);
-    let (auto, stats) = run(src, NativeMode::Auto, budget, depth);
+    // The tests of the hotness path run programs that the cost model of `auto` would leave to the
+    // interpreter (`native_boxed.rs` tests the model itself).
+    let o = run_source_native(
+        src,
+        &Options {
+            native_cost_gate: false,
+            ..opts(budget, depth)
+        },
+        Some(NativeMode::Auto),
+    );
+    let stats = o.native;
+    let auto = o;
     assert_eq!(stats.panicked, 0, "the compiler panicked (auto): {src}");
     same(
         &off,

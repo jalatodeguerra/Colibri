@@ -72,6 +72,10 @@ pub struct Options {
     /// Profile the run by steps (`Machine::start_profile`): `Outcome::profile` has the samples.
     #[doc(hidden)] // testing only, no stability promise
     pub profile: bool,
+    /// Keep the cost model of the native tier's `auto` mode on (the default). Tests of the
+    /// hotness path turn it off, to compile programs the model would leave to the interpreter.
+    #[doc(hidden)] // testing only, no stability promise
+    pub native_cost_gate: bool,
 }
 
 impl Default for Options {
@@ -85,6 +89,7 @@ impl Default for Options {
             debug: false,
             native_stress: 0,
             profile: false,
+            native_cost_gate: true,
         }
     }
 }
@@ -208,6 +213,8 @@ pub fn run_source_native(
     if let Some(mode) = mode {
         machine.set_native(mode);
     }
+    #[cfg(feature = "native")]
+    machine.set_native_cost_gate(options.native_cost_gate);
     #[cfg(feature = "native-test-env")]
     {
         machine.set_native_instrument(true);

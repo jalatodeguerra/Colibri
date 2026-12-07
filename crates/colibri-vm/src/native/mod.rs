@@ -557,6 +557,9 @@ pub(crate) struct NativeState {
     full: bool,
     /// Why the compiler declined the last chunk it declined (for reports and tests).
     pub last_decline: Option<String>,
+    /// Whether `auto` leaves a chunk to the interpreter when compiled code would not be faster
+    /// (see `lower::Worth`). On unless a test that is about something else turns it off.
+    pub cost_gate: bool,
     /// The scalar entries of the functions of the loaded program, by function number, filled as
     /// calls ask for them (`Machine::fast_fill`) and emptied when the program changes.
     pub fast: Vec<FastSlot>,
@@ -660,6 +663,7 @@ impl NativeState {
             off: false,
             full: false,
             last_decline: None,
+            cost_gate: true,
             fast: Vec::new(),
             fast_gen: 0,
             stats: NativeStats::default(),
@@ -748,6 +752,13 @@ impl Machine {
         self.native.mode = mode;
     }
 
+    /// Turns the cost model of `auto` off (`false`) or on: tests of the hotness path use programs
+    /// that the model would leave to the interpreter.
+    #[doc(hidden)]
+    pub fn set_native_cost_gate(&mut self, on: bool) {
+        self.native.cost_gate = on;
+    }
+
     /// Test instrumentation of code compiled from now on (`native-test-env` only): count the
     /// instructions native code starts (`NativeStats::insns`).
     #[doc(hidden)]
@@ -783,10 +794,18 @@ impl Machine {
     /// loop's state.
     #[inline(always)]
     pub(crate) fn native_wants(&self, chunk: &Chunk, pc: usize, back_edge: bool) -> bool {
-        let n = &chunk.native;
-        if n.phase.get() == Phase::Failed {
+        // A chunk the tier gave up on (the steady state of everything that stays interpreted)
+        // costs one load and one branch at each call and back edge; the rest is out of line, so
+        // that the dispatch loop does not carry it at every site.
+        if chunk.native.phase.get() == Phase::Failed {
             return false;
         }
+        self.native_wants_slow(chunk, pc, back_edge)
+    }
+
+    #[inline(never)]
+    fn native_wants_slow(&self, chunk: &Chunk, pc: usize, back_edge: bool) -> bool {
+        let n = &chunk.native;
         if self.native.mode == NativeMode::Off
             || self.native.off
             || self.native.full
@@ -996,6 +1015,7 @@ impl Machine {
                     &sigs,
                     fast.as_ref(),
                     instr,
+                    self.native.mode == NativeMode::Auto && self.native.cost_gate,
                 )
             }))
         });
@@ -1006,6 +1026,10 @@ impl Machine {
             }
             Ok(Err(lower::Declined::Full)) => {
                 self.native.full = true;
+                None
+            }
+            Ok(Err(lower::Declined::NotWorth(why))) => {
+                self.native.last_decline = Some(format!("not worth compiling: {why}"));
                 None
             }
             Ok(Err(lower::Declined::Other(why))) => {
