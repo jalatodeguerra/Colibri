@@ -114,28 +114,61 @@ fn quick_fix_for(
     }
 
     if message.starts_with("unused `Result`") {
-        // The body of a `match` arm (`1 => f()`) is not a statement: `let` needs a block there.
-        let in_arm_body = text
-            .get(..span.start as usize)
-            .is_some_and(|before| before.trim_end().ends_with("=>"));
-        let edits = if in_arm_body {
-            vec![
-                TextEdit::new(
-                    Range::new(diag_range.start, diag_range.start),
-                    "{ let _ = ".to_string(),
-                ),
-                TextEdit::new(Range::new(diag_range.end, diag_range.end), " }".to_string()),
-            ]
-        } else {
-            vec![TextEdit::new(
-                Range::new(diag_range.start, diag_range.start),
-                "let _ = ".to_string(),
-            )]
+        let start = span.start as usize;
+        let insert_at = |at: usize, s: &str| {
+            let pos = index.range(at, at).start;
+            TextEdit::new(Range::new(pos, pos), s.to_string())
+        };
+        let edits = match arrow_before(text, start) {
+            // The body of a `match` arm (`1 => f()`) is not a statement: `let` needs a block.
+            Some((_, ArrowOf::Arm)) => vec![
+                insert_at(start, "{ let _ = "),
+                insert_at(span.end as usize, " }"),
+            ],
+            // After a closure's `=>` a `{` starts a map: the body becomes a block instead
+            // (`fn(x) => f(x)` gives `fn(x) { let _ = f(x) }`).
+            Some((arrow, ArrowOf::Closure)) => vec![
+                TextEdit::new(index.range(arrow, start), "{ let _ = ".to_string()),
+                insert_at(span.end as usize, " }"),
+            ],
+            None => vec![insert_at(start, "let _ = ")],
         };
         return Some(("Ignore with `let _ = ...`".to_string(), edits));
     }
 
     None
+}
+
+/// What a `=>` ends the head of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ArrowOf {
+    Arm,
+    Closure,
+}
+
+/// The byte start of the `=>` right before `pos` (comments between them are skipped), and
+/// whether it is the arrow of a closure (`fn(x) -> T use(y) =>`) or of a `match` arm.
+fn arrow_before(text: &str, pos: usize) -> Option<(usize, ArrowOf)> {
+    use colibri_syntax::TokenKind as K;
+    let (tokens, _) = colibri_syntax::lex(FileId(0), text.get(..pos)?);
+    let mut rev = tokens.iter().rev().filter(|t| t.kind != K::Eof);
+    let arrow = rev.next().filter(|t| t.kind == K::FatArrow)?;
+    // Walk back over the head: a closure's head starts with `fn` outside any bracket; a
+    // pattern never does. The head ends at the token before it (`{`, `,`, `=>`, `=`, ..).
+    let mut depth = 0usize;
+    for t in rev {
+        match t.kind {
+            K::RParen | K::RBracket => depth += 1,
+            K::LParen | K::LBracket if depth == 0 => break,
+            K::LParen | K::LBracket => depth -= 1,
+            K::Fn if depth == 0 => return Some((arrow.span.start as usize, ArrowOf::Closure)),
+            K::LBrace | K::RBrace | K::Comma | K::Semi | K::FatArrow | K::Eq if depth == 0 => {
+                break;
+            }
+            _ => {}
+        }
+    }
+    Some((arrow.span.start as usize, ArrowOf::Arm))
 }
 
 /// Finds the byte start of the `mut` keyword immediately preceding `ident_start`.

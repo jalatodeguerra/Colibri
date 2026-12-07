@@ -5753,6 +5753,64 @@ fn main() {
 }
 
 #[test]
+fn ignoring_an_unused_result_in_a_closure_body_gives_code_that_checks() {
+    let dir = temp_dir("code_actions_closure");
+    let file = dir.join("a.colibri");
+    // Arrow closures (whose `=>` cannot be followed by a block), a block closure, a match arm
+    // body after a comment, and an arrow closure in a match arm.
+    let src = "\
+fn fallible() -> Result[int] => ok(1)
+
+fn main() {
+    let n = 1
+    let k: fn() = fn() => fallible()
+    [1, 2].for_each(fn(x: int) use(n) => fallible())
+    let g = fn() { fallible() }
+    match n {
+        1 => /* c */ fallible()
+        _ => [3].for_each(fn(y: int) => fallible())
+    }
+    k()
+    g()
+}
+";
+    let mut c = Client::start(Some(&dir), Value::Null);
+    c.open(&file, src);
+    let mut text = src.to_string();
+    // Fix one warning at a time, as an editor would, until none is left.
+    for _ in 0..6 {
+        let diags = c.diags(&file);
+        let Some(d) = diags.first() else { break };
+        let start = (
+            d["range"]["start"]["line"].as_u64().unwrap() as u32,
+            d["range"]["start"]["character"].as_u64().unwrap() as u32,
+        );
+        let end = (
+            d["range"]["end"]["line"].as_u64().unwrap() as u32,
+            d["range"]["end"]["character"].as_u64().unwrap() as u32,
+        );
+        let actions = c.code_actions(&file, start, end);
+        let fix = actions
+            .iter()
+            .find(|a| a["title"] == "Ignore with `let _ = ...`")
+            .unwrap_or_else(|| panic!("no quick fix for {d:?} in {actions:?}"));
+        text = apply_edits(&fix["edit"], &file, &text);
+        c.change(&file, &text);
+    }
+    assert!(c.diags(&file).is_empty(), "{text}\n{:?}", c.diags(&file));
+    for want in [
+        "let k: fn() = fn() { let _ = fallible() }",
+        "for_each(fn(x: int) use(n) { let _ = fallible() })",
+        "let g = fn() { let _ = fallible() }",
+        "1 => /* c */ { let _ = fallible() }",
+        "_ => [3].for_each(fn(y: int) { let _ = fallible() })",
+    ] {
+        assert!(text.contains(want), "no `{want}` in:\n{text}");
+    }
+    c.shutdown();
+}
+
+#[test]
 fn multi_root_workspace_folders_allow_rename_across_second_folder() {
     let top = temp_dir("multi_root");
     let ws1 = top.join("ws1");
