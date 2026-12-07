@@ -229,6 +229,8 @@ dependencies = [
  "colibri-syntax",
  "memchr",
  "smallvec",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

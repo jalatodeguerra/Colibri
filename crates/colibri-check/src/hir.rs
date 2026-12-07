@@ -1105,6 +1105,15 @@ pub enum Builtin {
     StrSplitOnce,
     /// `s.rsplit_once(sep)`: the same at the last `sep`.
     StrRSplitOnce,
+    /// `s.display_width()`: the columns the text takes in a terminal, as `int`.
+    StrDisplayWidth,
+    /// `s.graphemes()`: the extended grapheme clusters, as `List[str]`.
+    StrGraphemes,
+    /// `s.strip_ansi()`: the text without its terminal escape sequences.
+    StrStripAnsi,
+    /// `s.truncate_width(width, ellipsis)`: at most `width` columns, ending in `ellipsis` when
+    /// something was cut.
+    StrTruncateWidth,
     /// `s.pad_left(width)`, or with a fill `char`: pad on the left up to `width` characters.
     StrPadLeft,
     /// `s.pad_right(width)`, or with a fill `char`.

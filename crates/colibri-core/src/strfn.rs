@@ -170,6 +170,53 @@ pub trait StrOps: Engine {
                 }
             }
             Builtin::StrIsAscii => Value::Bool(text.is_ascii()),
+            Builtin::StrDisplayWidth => {
+                Value::Int(i64::try_from(crate::termtext::display_width(text)).unwrap_or(i64::MAX))
+            }
+            Builtin::StrStripAnsi => match crate::termtext::strip_ansi(text) {
+                std::borrow::Cow::Borrowed(_) => Value::Str(Rc::clone(s)),
+                std::borrow::Cow::Owned(stripped) => {
+                    self.mem_reserve(fiber, span, stripped.len().saturating_mul(2))?;
+                    Value::str(&stripped)
+                }
+            },
+            Builtin::StrGraphemes => {
+                // Every cluster is a `Value` and an `Rc<str>` with its prefix, as for `split`;
+                // there are at most as many as characters, and a cluster has a byte at least.
+                if self.core().memory_limit().is_some() {
+                    self.mem_reserve(
+                        fiber,
+                        span,
+                        text.len()
+                            .saturating_mul(PIECE_BYTES)
+                            .saturating_add(text.len()),
+                    )?;
+                }
+                Value::list(crate::termtext::graphemes(text).map(Value::str).collect())
+            }
+            Builtin::StrTruncateWidth => {
+                let (Some(Value::Int(width)), Some(Value::Str(ellipsis))) =
+                    (args.get(1), args.get(2))
+                else {
+                    return Err(self.internal(fiber, span, "ill-typed `truncate_width`"));
+                };
+                let Ok(width) = usize::try_from(*width) else {
+                    return Err(self.panic(
+                        fiber,
+                        span,
+                        format!(
+                            "`truncate_width` needs a width that is not negative, found {width}"
+                        ),
+                    ));
+                };
+                // The text made, and the `Rc<str>` made from it.
+                self.mem_reserve(
+                    fiber,
+                    span,
+                    text.len().saturating_add(ellipsis.len()).saturating_mul(2),
+                )?;
+                Value::str(&crate::termtext::truncate_width(text, width, ellipsis))
+            }
             Builtin::StrCharCount => Value::Int(text.chars().count() as i64),
             Builtin::StrSplitOnce | Builtin::StrRSplitOnce => {
                 let sep = need(self, fiber)?;

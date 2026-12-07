@@ -47,6 +47,7 @@ pub(crate) mod show;
 pub(crate) mod state;
 pub(crate) mod strfn;
 pub mod taskrun;
+pub(crate) mod termtext;
 pub mod value;
 
 #[doc(hidden)]

@@ -1,0 +1,6 @@
+fn main() {
+    print("abc".truncate_width(2))
+    print("abc".truncate_width(-1))
+}
+// expect: a…
+// panic: `truncate_width` needs a width that is not negative, found -1
