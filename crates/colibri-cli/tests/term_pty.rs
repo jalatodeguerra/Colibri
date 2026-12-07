@@ -427,8 +427,8 @@ fn the_mode_is_given_back_when_the_program_ends_in_any_way() {
         ("return", "", Some(0)),
         ("panic", "panic(\"boom\")", Some(101)),
         ("exit", "os.exit(3)", Some(3)),
-        // The guard is in a cycle, which is never freed: the mode is given back by the end of
-        // the process, not by the guard's `Drop`.
+        // The guard is in a cycle that the program never lets go of. (The end-of-process hook
+        // alone is covered by `crates/colibri-std/tests/term_exit.rs`.)
         (
             "leak",
             "let h = Holder { me: none, g: guard }\n    h.me = some(h)\n    os.exit(4)",
