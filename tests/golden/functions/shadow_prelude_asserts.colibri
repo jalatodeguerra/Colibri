@@ -5,7 +5,7 @@
 // expect: ok
 
 // A program's own function can take the name of `assert_ne`, `assert_ok`, `assert_err` or
-// `assert_near`, as it can for `assert_eq` and `compare`.
+// `assert_near`, as it can for `compare` and `error`.
 fn assert_ok(x: int) -> int { return x + 1 }
 fn assert_near(a: int) -> int { return a * 2 }
 fn assert_ne(a: int) -> int { return a * 3 }

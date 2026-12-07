@@ -1,0 +1,5 @@
+// A module of its own: `assert_ok` here is still the prelude's.
+pub fn unwrap_seven() -> int {
+    let r: Result[int, str] = ok(7)
+    return assert_ok(r)
+}

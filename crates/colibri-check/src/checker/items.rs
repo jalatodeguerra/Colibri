@@ -315,7 +315,8 @@ impl<'a> Checker<'a> {
             return false;
         }
         // A program's own function shadows one of the prelude's public functions (`assert_ne`,
-        // `assert_ok`, ..), as it can shadow the compiler's `assert`, `assert_eq` and `compare`.
+        // `assert_ok`, `assert_err`, `assert_near`), as it can shadow `compare` and `error`. (The
+        // compiler's `print`, `assert`, `assert_eq`, .. in `BUILTIN_FNS` cannot be redefined.)
         // The prelude's own helpers (`__..`) live under a key no program can write.
         if !prelude::in_prelude(span)
             && let Some(ValueRef::Fn(f)) = self.values.get(name).copied()
