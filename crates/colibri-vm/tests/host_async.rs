@@ -691,6 +691,14 @@ fn stressed() -> bool {
     std::env::var_os("COLIBRI_TEST_NATIVE_STRESS").is_some()
 }
 
+/// Whether compiled code counts the calls it makes through the inline frame record
+/// (`NativeStats::fast_calls`): only under `native-test-env` (see `tests/native.rs`). A plain
+/// `native` build, which `cargo test --workspace` makes, checks the results without that pin.
+#[cfg(native_tier)]
+fn fast_calls_counted() -> bool {
+    cfg!(feature = "native-test-env")
+}
+
 /// What the reload test's worker adds up, and the counters of the native tier.
 #[cfg(native_tier)]
 fn reload_run(mode: colibri_vm::NativeMode, patch: bool) -> (String, colibri_vm::NativeStats) {
@@ -767,7 +775,10 @@ fn a_compiled_frame_from_before_a_reload_calls_the_new_body() {
     // Rounds 0 and 1 call the old `step` (i + 1), round 2 the new one (i + 100); `nap` gives 10.
     assert_eq!(off, "inner\nouter\ntotal 8785\n");
     assert_eq!(on, off, "{stats:?}");
-    assert!(stressed() || stats.fast_calls >= 100, "{stats:?}");
+    assert!(
+        stressed() || !fast_calls_counted() || stats.fast_calls >= 100,
+        "{stats:?}"
+    );
 }
 
 /// Compiled recursion inside a host callback on a coroutine's small host stack: the native stack
@@ -1378,7 +1389,7 @@ fn a_host_callback_from_a_compiled_callee_sees_every_frame_of_the_chain() {
     );
     assert!(stats.entries > 0, "{stats:?}");
     assert!(
-        stressed() || (stats.fast_calls >= 10 && stats.deopts > 0),
+        stressed() || ((!fast_calls_counted() || stats.fast_calls >= 10) && stats.deopts > 0),
         "{stats:?}"
     );
 }
@@ -1415,5 +1426,8 @@ fn a_chain_of_compiled_callees_parked_in_a_host_call_survives_a_reload() {
     assert_eq!(on, off, "{stats:?}");
     assert!(off.contains("round 2"), "{off}");
     assert!(stats.entries > 0, "{stats:?}");
-    assert!(stressed() || stats.fast_calls >= 20, "{stats:?}");
+    assert!(
+        stressed() || !fast_calls_counted() || stats.fast_calls >= 20,
+        "{stats:?}"
+    );
 }
