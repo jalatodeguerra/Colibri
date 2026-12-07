@@ -2769,3 +2769,52 @@ fn main() {
         compare(src, Some(budget), 10_000);
     }
 }
+
+/// A `Drop` hook that runs while a compiled callee is live (entered through the scalar entry, so
+/// no activation holds its code) makes the interpreter compile that same callee again (its loop's
+/// back edge asks for an entry the first compile did not make). The callee's code from before
+/// goes on running when the hook returns: its call sites, its exits and its descriptors must still
+/// be the ones it was compiled with.
+const RECOMPILED_UNDER_ITSELF: &str = "class D { n: int }
+impl Drop for D {
+    fn drop(self) {
+        if self.n == 3 { print(\"hook {spin(-1)}\") }
+    }
+}
+fn step(n: int) -> int => n + 1
+fn spin(n: int) -> int {
+    let mut s = 0
+    for i in 0..4 {
+        if n < 0 { print(\"in hook {i}\") }
+        s += i
+    }
+    if n > 0 {
+        let mut d = D { n: n }
+        let k = s * 2
+        d = D { n: n * 10 + 5 }
+        s += step(k) + d.n
+        print(\"after {s}\")
+        s += step(s)
+    }
+    return s
+}
+fn caller(n: int) -> int => spin(n) + 1
+fn main() {
+    let mut t = 0
+    for i in 1..6 { t += caller(i) }
+    print(t)
+}
+";
+
+#[test]
+fn a_callee_compiled_again_by_a_hook_while_it_runs_keeps_its_own_code() {
+    let (o, stats) = compare(RECOMPILED_UNDER_ITSELF, None, 10_000);
+    assert!(o.stdout.contains("in hook 3\nhook 6\n"), "{:?}", o.stdout);
+    if !stressed() {
+        assert!(stats.fast_calls >= 3, "{stats:?}");
+    }
+    let (off, _) = run(RECOMPILED_UNDER_ITSELF, NativeMode::Off, None, 10_000);
+    for budget in (1..=off.steps + 1).step_by(3) {
+        compare(RECOMPILED_UNDER_ITSELF, Some(budget), 10_000);
+    }
+}

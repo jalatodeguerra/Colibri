@@ -565,6 +565,9 @@ pub(crate) struct NativeState {
     pub stats: NativeStats,
     /// A buffer of native frame records for the next activation (see `NativeCtx::recs`).
     pub spare: Option<Vec<NativeRec>>,
+    /// Activations of native code that are running on this machine (a `Drop` hook's run inside a
+    /// helper nests one in another). While one is, no chunk's code is replaced (`native_enter`).
+    pub active: u32,
     /// Compile with the test instrumentation (an instruction counter, forced exits).
     #[cfg(feature = "native-test-env")]
     pub instrument: bool,
@@ -660,6 +663,7 @@ impl NativeState {
             fast_gen: 0,
             stats: NativeStats::default(),
             spare: None,
+            active: 0,
             // Code is instrumented when a suite asks for native code through the environment.
             #[cfg(feature = "native-test-env")]
             instrument: mode != NativeMode::Off || stress_every > 0,
@@ -835,6 +839,14 @@ impl Machine {
                 n.mark_dead_pc(pc);
                 return Enter::Stay;
             }
+        }
+        // Code that may be running below this interpreter (it runs inside a helper of an activation
+        // that is live: a `Drop` hook) is not compiled again now. A callee entered through the
+        // scalar entry holds no count of its code, so the code would be freed under it (its call
+        // sites, exits and flushes are descriptors of that code), and its exits are read from the
+        // chunk's code. The entry is asked for again when no activation is live.
+        if code.is_some() && self.native.active > 0 {
+            return Enter::Stay;
         }
         // Hotness: calls and back edges of the chunk.
         let hot = n.hot.get().saturating_add(1);
@@ -1103,8 +1115,11 @@ impl Machine {
     fn run_native(&mut self, fiber: &mut VmFiber, code: &Rc<NativeCode>, entry: u32) -> Enter {
         self.native.stats.entries += 1;
         let code = Rc::clone(code);
+        // Counted before the context takes its pointer to the machine.
+        self.native.active += 1;
         let mut ctx = NativeCtx::new(self, fiber);
         let status = activate(&mut ctx, &code, entry);
+        self.native.active -= 1;
         self.core.budget.left = ctx.left;
         self.native.stats.insns += ctx.insns;
         self.native.stats.fast_calls += ctx.fast_calls;
