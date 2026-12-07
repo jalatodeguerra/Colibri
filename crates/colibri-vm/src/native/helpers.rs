@@ -2470,6 +2470,10 @@ mod tests {
 
         {
             let mut ctx = NativeCtx::new(&mut machine, &mut fiber);
+            // The registers through the context's pointer: a use of `fiber` itself would
+            // invalidate that pointer (Stacked Borrows) while the helpers still use it.
+            // SAFETY: the context is live and nothing else uses the fiber while the reference is.
+            let regs = |c: &NativeCtx| unsafe { &mut (*c.fiber).regs };
             // Uninitialized global cleanly returns 0 without touching destination.
             assert_eq!(
                 unsafe { rt_get_global(&raw mut ctx, 0, 1, Kind::Int as u32) },
@@ -2477,8 +2481,8 @@ mod tests {
             );
             // Non-scalar global with expected_kind == 0 (Slot::MEM) succeeds without deopting!
             assert_eq!(unsafe { rt_get_global(&raw mut ctx, 1, 1, 0) }, 1);
-            assert_eq!(fiber.regs[1], Value::str("hi"));
-            fiber.regs[1] = Value::Unit;
+            assert_eq!(regs(&ctx)[1], Value::str("hi"));
+            regs(&ctx)[1] = Value::Unit;
             // Non-scalar global with mismatched scalar expected_kind cleanly returns 0.
             assert_eq!(
                 unsafe { rt_get_global(&raw mut ctx, 1, 1, Kind::Int as u32) },
@@ -2487,8 +2491,8 @@ mod tests {
 
             // Non-scalar ListGetAt with expected_kind == 0 succeeds without deopting!
             assert_eq!(unsafe { rt_list_get_at(&raw mut ctx, 0, 1, 1, 0, 0) }, 1);
-            assert_eq!(fiber.regs[1], Value::str("s"));
-            fiber.regs[1] = Value::Unit;
+            assert_eq!(regs(&ctx)[1], Value::str("s"));
+            regs(&ctx)[1] = Value::Unit;
 
             // Non-scalar ListPushMem succeeds when unguarded and no memory_limit is active.
             assert_eq!(unsafe { rt_list_push_mem(&raw mut ctx, 0, 2) }, 1);
@@ -2498,7 +2502,7 @@ mod tests {
             // Non-scalar ListSetAtMem replaces "s" with "replaced" without deopting.
             assert_eq!(unsafe { rt_list_set_at_mem(&raw mut ctx, 0, 1, 3, 0) }, 1);
             assert_eq!(list.get(1), Ok(Value::str("replaced")));
-            assert_eq!(fiber.regs[3], Value::Unit);
+            assert_eq!(regs(&ctx)[3], Value::Unit);
 
             // ListPush succeeds when unguarded and no memory_limit is active.
             assert_eq!(
@@ -2562,6 +2566,10 @@ mod tests {
 
         {
             let mut ctx = NativeCtx::new(&mut machine, &mut fiber);
+            // The registers through the context's pointer: a use of `fiber` itself would
+            // invalidate that pointer (Stacked Borrows) while the helpers still use it.
+            // SAFETY: the context is live and nothing else uses the fiber while the reference is.
+            let regs = |c: &NativeCtx| unsafe { &mut (*c.fiber).regs };
             assert_eq!(
                 unsafe { rt_str_cmp(&raw mut ctx, 0, 2, 0) },
                 1,
@@ -2582,7 +2590,7 @@ mod tests {
                 unsafe { rt_str_concat(&raw mut ctx, 3, 0, 2, std::ptr::null(), 0) },
                 1
             );
-            assert_eq!(fiber.regs[3], Value::str("alpha42"));
+            assert_eq!(regs(&ctx)[3], Value::str("alpha42"));
             assert_eq!(
                 unsafe { rt_new_struct(&raw mut ctx, 4, 0, std::ptr::null(), cp) },
                 1
@@ -2594,12 +2602,12 @@ mod tests {
 
             // Long StrConcat (>= 64 bytes) with 0 budget returns 2 untouched.
             ctx.left = 0;
-            fiber.regs[3] = Value::Unit;
+            regs(&ctx)[3] = Value::Unit;
             assert_eq!(
                 unsafe { rt_str_concat(&raw mut ctx, 3, 6, 1, std::ptr::null(), 0) },
                 2
             );
-            assert_eq!(fiber.regs[3], Value::Unit);
+            assert_eq!(regs(&ctx)[3], Value::Unit);
         }
         assert!(matches!(&fiber.regs[4], Value::Struct(s) if s.fields.len() == 2));
         assert!(matches!(&fiber.regs[5], Value::List(l) if l.len() == 2));
@@ -2677,6 +2685,10 @@ mod tests {
 
         {
             let mut ctx = NativeCtx::new(&mut machine, &mut fiber);
+            // The registers through the context's pointer: a use of `fiber` itself would
+            // invalidate that pointer (Stacked Borrows) while the helpers still use it.
+            // SAFETY: the context is live and nothing else uses the fiber while the reference is.
+            let regs = |c: &NativeCtx| unsafe { &mut (*c.fiber).regs };
             assert_eq!(
                 unsafe { rt_new_variant(&raw mut ctx, 3, 0, std::ptr::null(), cp, 0) },
                 1
@@ -2726,11 +2738,11 @@ mod tests {
             );
             assert_eq!(ctx.get(0), 7);
             assert_eq!(unsafe { rt_unpack(&raw mut ctx, 5, 1, 9, 0, 0) }, 1);
-            assert_eq!(fiber.regs[9], Value::str("hi"));
-            fiber.regs[9] = Value::Unit;
+            assert_eq!(regs(&ctx)[9], Value::str("hi"));
+            regs(&ctx)[9] = Value::Unit;
             assert_eq!(unsafe { rt_get_path(&raw mut ctx, 6, 5, 9, 0, cp) }, 1);
-            assert_eq!(fiber.regs[9], Value::str("hi"));
-            fiber.regs[9] = Value::Unit;
+            assert_eq!(regs(&ctx)[9], Value::str("hi"));
+            regs(&ctx)[9] = Value::Unit;
 
             // `some(obj)` collapses to `Value::SomeObj` and passes `TestVariant(SOME)` & `Unpack`.
             assert_eq!(
@@ -2745,7 +2757,7 @@ mod tests {
                 unsafe { rt_test_variant(&raw mut ctx, 9, VARIANT_NONE, 0) },
                 1
             );
-            fiber.regs[3] = Value::Unit;
+            regs(&ctx)[3] = Value::Unit;
             assert_eq!(unsafe { rt_unpack(&raw mut ctx, 9, 0, 3, 0, 0) }, 1);
 
             // `TestLit` & `TestRange` on memory registers.
