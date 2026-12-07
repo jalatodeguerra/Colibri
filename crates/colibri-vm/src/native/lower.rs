@@ -372,14 +372,6 @@ pub(crate) fn compile(
         lw.b.finalize(frontend);
         (exits, calls, flushes, worth)
     };
-    if std::env::var_os("COLIBRI_NATIVE_DEBUG").is_some() {
-        eprintln!(
-            "native worth of {:?}: {:?} gain {}",
-            chunk.fn_id,
-            worth,
-            worth.gain()
-        );
-    }
     if auto && worth.gain() <= 0 {
         return Err(Declined::NotWorth(format!("{worth:?}")));
     }
