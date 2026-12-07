@@ -221,7 +221,7 @@ const KINDS_SOURCE: &str = "\
 import physics
 import math
 import time
-import http
+import process
 import json
 
 const LIMIT = 10
@@ -241,7 +241,7 @@ fn area(s: Shape) -> float {
     return 0.0
 }
 fn main() {
-    let r: http.Response? = none
+    let r: process.Output? = none
     let d = time.now()
     let e: json.Value? = none
     print(\"{r.is_some()} {d} {e.is_some()}\")
