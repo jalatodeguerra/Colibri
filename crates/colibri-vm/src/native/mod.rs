@@ -244,10 +244,11 @@ impl NativeCtx {
         let stack_lo = stack_base.saturating_sub(half);
         let stack_span = stack_base.saturating_add(half) - stack_lo;
         let left = machine.core.budget.left;
-        let machine_ptr = std::ptr::from_mut(machine);
         // The buffer is not the program's memory. A nested activation (the spare is taken) makes
-        // its own.
+        // its own. It is taken before `machine_ptr` is made: a use of `machine` after that would
+        // invalidate the pointer (Stacked Borrows).
         let mut recs = machine.native.spare.take().unwrap_or_default();
+        let machine_ptr = std::ptr::from_mut(machine);
         if recs.is_empty() {
             colibri_core::mem::unaccounted(|| recs.resize(REC_START, NativeRec::default()));
         }

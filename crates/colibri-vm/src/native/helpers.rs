@@ -1684,14 +1684,15 @@ pub(crate) unsafe extern "C" fn rt_for_list_next(
 /// folded to nothing, `THROW` when the statement fails (the failure is in the context).
 pub(crate) unsafe extern "C" fn rt_check_hooks(ctx: *mut NativeCtx) -> u32 {
     guarded(ctx, THROW, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (machine, _, _) = unsafe { parts(c) };
-        if machine.core.hook_panics.is_empty() {
+        // SAFETY: as in `rt_entry`; the reference ends before `materialise` makes its own.
+        if unsafe { &*c.machine }.core.hook_panics.is_empty() {
             return 0;
         }
         c.hooks_pending = 0;
         // A failure made here is raised with the stack in place.
         materialise(c);
+        // SAFETY: as in `rt_entry`.
+        let (machine, _, _) = unsafe { parts(c) };
         // What the folding does may read or charge the machine's counter.
         machine.core.budget.left = c.left;
         let folded = machine.fold_hook_panics(Ok(Value::Unit));

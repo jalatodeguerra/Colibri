@@ -657,7 +657,8 @@ fn materialise_makes_the_frames_of_the_records(m: &mut Machine, p: &Program) {
         assert_eq!(fib(cp).frames.len(), 1);
         materialise(&mut *cp);
         assert_eq!(pending_records(&*cp), 0);
-        let frames = &fib(cp).frames;
+        let f = fib(cp);
+        let frames = &f.frames;
         assert_eq!(frames.len(), 3);
         // The entry and the first callee stand after the call they made; the last is at its start.
         assert_eq!((frames[0].pc, frames[1].pc), (1, 1));
@@ -666,7 +667,7 @@ fn materialise_makes_the_frames_of_the_records(m: &mut Machine, p: &Program) {
         assert_eq!(frames[2].base, u32::from(main.nregs - 1));
         assert!(Rc::ptr_eq(&frames[1].chunk, &add));
         // The window is the callee's room in the register file.
-        assert!(fib(cp).regs.len() >= frames[2].base as usize + usize::from(add.nregs));
+        assert!(f.regs.len() >= frames[2].base as usize + usize::from(add.nregs));
         // Nothing left: a second call does nothing.
         materialise(&mut *cp);
         assert_eq!(fib(cp).frames.len(), 3);
