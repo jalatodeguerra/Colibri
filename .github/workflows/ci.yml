@@ -36,7 +36,9 @@ jobs:
           # `colibri-lsp` (its library API, `colibri_lsp::Analysis`) forwards the feature.
           cargo check -p colibri-lsp --no-default-features
           for crate in colibri-std colibri-lsp; do
-            if cargo tree -p "$crate" --no-default-features -e normal | grep -E ' (ureq|rustls[a-z-]*|ring|aws-[a-z-]+) v[0-9]'; then
+            # Captured first: a `cargo tree` that fails must fail the step, not read as "no match".
+            tree=$(cargo tree -p "$crate" --no-default-features -e normal --target all)
+            if grep -E ' (ureq|rustls[a-z-]*|ring|aws-[a-z-]+) v[0-9]' <<<"$tree"; then
               echo "::error::$crate without its http feature still depends on a TLS crate"
               exit 1
             fi
