@@ -133,7 +133,11 @@ pub struct ReplError {
 }
 
 impl ReplError {
-    /// The rendered text, with its final line break.
+    /// The rendered text, with its final line break, in the coordinates of the text that was
+    /// passed in: `<repl>:L:C` is the place that [`ReplError::span`] gives, and the snippet shows
+    /// that text, with the hints of the diagnostic. A panic shows the places of the entry, and
+    /// calls the code of the entry `<repl>`; a place in code of an earlier entry (which is not in
+    /// the entry) is `<session>:L:C`, in the program the session keeps.
     pub fn rendered(&self) -> &str {
         &self.rendered
     }
@@ -186,8 +190,6 @@ struct Item {
     /// The `@when` condition of the declaration, if it has one.
     cond: Option<Cond>,
     text: String,
-    /// Part of the current entry.
-    fresh: bool,
     /// Typed in the entry being checked, not in an earlier one: only its warnings are shown.
     new: bool,
     /// Where `text` came from in the piece being checked (empty for what is not typed, and for
@@ -211,16 +213,27 @@ struct Parts {
 /// The source of a check, and how to show its diagnostics.
 struct Built {
     source: String,
-    /// `(start in source, end in source, start in shown)`.
-    segments: Vec<(usize, usize, usize)>,
-    /// The ranges of `source` that this entry typed (a subset of what `segments` covers).
+    /// The ranges of `source` that this entry typed.
     new_ranges: Vec<(usize, usize)>,
-    shown: String,
     /// `(start in source, length, offset in the piece)` of the typed text.
     origins: Vec<(usize, usize, usize)>,
 }
 
 impl Built {
+    /// The range of the piece of the entry that `s..e` of `source` is, when `s` is in text the
+    /// user typed (`e` is cut at the end of that text).
+    fn piece_range(&self, s: usize, e: usize) -> Option<(usize, usize)> {
+        self.origins
+            .iter()
+            .find(|&&(from, len, _)| s >= from && s <= from + len)
+            .map(|&(from, len, piece)| {
+                (
+                    piece + (s - from),
+                    piece + (e.min(from + len).max(s) - from),
+                )
+            })
+    }
+
     /// The offset in the piece of the entry that `at`, an offset in `source`, is at.
     fn piece_offset(&self, at: usize) -> Option<usize> {
         self.origins
@@ -546,7 +559,11 @@ impl Repl {
         for _ in 0..100 {
             let before = self.vm.coroutine_resumptions();
             if let Err(e) = self.vm.tick(dt) {
-                let rendered = e.render(self.color);
+                // A coroutine runs code of some earlier entry: its places are in the session.
+                let rendered = remap_run_error(&e, &session_place)
+                    .as_ref()
+                    .unwrap_or(&e)
+                    .render(self.color);
                 failed.push_str(&rendered);
                 first.get_or_insert_with(|| ReplError {
                     kind: if matches!(e, Error::Cancelled { .. }) {
@@ -712,24 +729,25 @@ impl Repl {
             // The closures of the statements outlive the entry, so their code stays in the
             // program as a function that is never called again.
             let n = self.entries + 1;
-            let body = locals_only(&script);
+            let (body, consts) = locals_only(&script);
             let head = format!("fn __entry_{n}() {{\n");
-            // The statements keep their places while the body is the script as typed (a
-            // `const` is rewritten as a `let`, which moves what follows it).
-            let map = if body == script {
-                parts
-                    .script_map
-                    .iter()
-                    .map(|&(at, piece, len)| (head.len() + at, piece, len))
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            // A `const` is rewritten as a `let`, which is two characters shorter and moves what
+            // follows it.
+            let mut map: Vec<Origin> = Vec::new();
+            for &(typed, piece, len) in &parts.script_map {
+                let moved = 2 * consts.iter().filter(|&&c| c < typed).count();
+                let at = head.len() + typed - moved;
+                if consts.contains(&typed) {
+                    map.push((at, piece, "let".len()));
+                    map.push((at + "let".len(), piece + "const".len(), len - "const".len()));
+                } else {
+                    map.push((at, piece, len));
+                }
+            }
             items.push(Item {
                 key: None,
                 cond: None,
                 text: format!("{head}{body}\n}}"),
-                fresh: true,
                 new: true,
                 map,
             });
@@ -790,10 +808,8 @@ impl Repl {
                 false
             }
             Err(SessionError::Failed(e)) => {
-                {
-                    let text = e.render(self.color);
-                    self.notes.push_str(&text);
-                }
+                let text = self.render_run(&e, built);
+                self.notes.push_str(&text);
                 self.report_run(&e, built);
                 false
             }
@@ -837,9 +853,10 @@ impl Repl {
         }
     }
 
-    /// `diagnostics` with their places moved into the text the user typed. With `fresh_only`
+    /// `diagnostics` with their places moved into the text the user typed: a place in typed
+    /// text becomes a place in the entry (`<repl>`, whose text is the entry). With `fresh_only`
     /// a diagnostic that is not in what was typed in this entry is dropped; otherwise it
-    /// points into the whole session program.
+    /// points into the whole session program (`<session>`).
     fn remapped(
         &self,
         sources: &colibri_syntax::SourceMap,
@@ -848,12 +865,13 @@ impl Repl {
         fresh_only: bool,
     ) -> Report {
         let mut sources = sources.clone();
-        let shown = sources.add_file("<repl>", built.shown.as_str());
-        let all = sources.add_file("<session>", built.source.as_str());
+        // The checker names the session program `<repl>`: find it before the entry is added.
         let session_file = (0..)
             .map(FileId)
             .take_while(|f| sources.contains(*f))
-            .find(|f| sources.name(*f) == "<repl>" && *f != shown);
+            .find(|f| sources.name(*f) == "<repl>");
+        let entry = sources.add_file("<repl>", self.entry.as_str());
+        let all = sources.add_file(SESSION_FILE, built.source.as_str());
         let remap = |span: colibri_syntax::Span| -> Option<colibri_syntax::Span> {
             if Some(span.file) != session_file {
                 return (!fresh_only).then_some(span);
@@ -867,15 +885,13 @@ impl Repl {
             {
                 return None;
             }
-            for &(from, to, at) in &built.segments {
-                if s >= from && s <= to {
-                    let end = e.min(to) - from + at;
-                    return Some(colibri_syntax::Span::new(
-                        shown,
-                        (s - from + at) as u32,
-                        end as u32,
-                    ));
-                }
+            if let Some((start, end)) = built.piece_range(s, e) {
+                let at = self.piece.start;
+                return Some(colibri_syntax::Span::new(
+                    entry,
+                    (at + start) as u32,
+                    (at + end) as u32,
+                ));
             }
             (!fresh_only).then(|| colibri_syntax::Span::new(all, span.start, span.end))
         };
@@ -896,6 +912,143 @@ impl Repl {
             diagnostics,
         }
     }
+
+    /// The text of a failed run, with its places in the entry. A place in code the entry typed
+    /// is `<repl>` at the line and column of the entry; one in code of an earlier entry has no
+    /// place in this one, so it is `<session>` (the program the session has grown into). The
+    /// names the session makes up for the code of an entry (`<init x>`, `__entry_N`) are
+    /// `<repl>`.
+    fn render_run(&self, error: &Error, built: &Built) -> String {
+        let place = |at: &crate::Location| {
+            if at.file != "<repl>" {
+                return at.clone();
+            }
+            let in_entry = offset_of(&built.source, at.line, at.column)
+                .and_then(|o| built.piece_offset(o))
+                .map(|o| self.line_col(self.piece.start + o));
+            match in_entry {
+                Some((line, column)) => crate::Location {
+                    file: at.file.clone(),
+                    line,
+                    column,
+                },
+                None => session_place(at),
+            }
+        };
+        remap_run_error(error, &place)
+            .as_ref()
+            .unwrap_or(error)
+            .render(self.color)
+    }
+}
+
+/// What the program of the session as a whole is called in a place.
+const SESSION_FILE: &str = "<session>";
+
+/// A place of the session program that is not in the entry being run.
+fn session_place(at: &crate::Location) -> crate::Location {
+    crate::Location {
+        file: if at.file == "<repl>" {
+            SESSION_FILE.to_string()
+        } else {
+            at.file.clone()
+        },
+        ..at.clone()
+    }
+}
+
+/// `error` with every place (the location and the frames of the stack) moved by `place` and the
+/// session's names for code of an entry made plain; `None` for an error that has no places.
+fn remap_run_error(
+    error: &Error,
+    place: &dyn Fn(&crate::Location) -> crate::Location,
+) -> Option<Error> {
+    let at = |l: &Option<crate::Location>| l.as_ref().map(place);
+    let frames = |stack: &[crate::StackFrame]| -> Vec<crate::StackFrame> {
+        stack
+            .iter()
+            .map(|f| crate::StackFrame {
+                function: entry_function_name(&f.function),
+                location: place(&f.location),
+            })
+            // The statements of an entry that the session made into a function, and the call
+            // of it, are one frame: the call is in no text the user typed.
+            .filter(|f| f.function != "<repl>" || f.location.file != SESSION_FILE)
+            .collect()
+    };
+    Some(match error {
+        Error::Panic {
+            message,
+            location,
+            stack,
+            notes,
+        } => Error::Panic {
+            message: message.clone(),
+            location: at(location),
+            stack: frames(stack),
+            notes: notes.clone(),
+        },
+        Error::BudgetExhausted {
+            location,
+            stack,
+            notes,
+        } => Error::BudgetExhausted {
+            location: at(location),
+            stack: frames(stack),
+            notes: notes.clone(),
+        },
+        Error::Cancelled {
+            location,
+            stack,
+            notes,
+        } => Error::Cancelled {
+            location: at(location),
+            stack: frames(stack),
+            notes: notes.clone(),
+        },
+        Error::MemoryLimit {
+            limit,
+            location,
+            stack,
+        } => Error::MemoryLimit {
+            limit: *limit,
+            location: at(location),
+            stack: frames(stack),
+        },
+        _ => return None,
+    })
+}
+
+/// The name of a function in a stack as the user sees it: the module-level code of an entry
+/// (`<script>`, `<init x>`, the `__last` of an expression, the `__entry_N` that keeps closures
+/// alive) is the
+/// REPL itself.
+fn entry_function_name(name: &str) -> String {
+    if name == "<script>" {
+        return "<repl>".to_string();
+    }
+    let mut out = String::new();
+    let mut rest = name;
+    while let Some(at) = ["<init ", "__entry_"]
+        .iter()
+        .filter_map(|p| rest.find(p))
+        .min()
+    {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let end = if tail.starts_with("<init ") {
+            tail.find('>').map_or(tail.len(), |i| i + 1)
+        } else {
+            let n = "__entry_".len();
+            tail[n..]
+                .find(|c: char| !c.is_ascii_digit())
+                .map_or(tail.len(), |i| i + n)
+        };
+        out.push_str("<repl>");
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `let name = (expr)` as the item that holds an expression entry. `at` is where `expr.trim()`
@@ -911,7 +1064,6 @@ fn last_item(expr: &str, name: &str, at: Option<usize>) -> Item {
             .into_iter()
             .collect(),
         text: format!("{head}{expr}\n)"),
-        fresh: true,
         new: true,
     }
 }
@@ -925,8 +1077,9 @@ fn upsert(items: &mut Vec<Item>, item: Item) {
 }
 
 /// The statements of an entry for the body of a function, where a `const` is not allowed: a
-/// top-level `const _ = expr` (a statement of the script) is written `let _ = expr`.
-fn locals_only(script: &str) -> String {
+/// top-level `const _ = expr` (a statement of the script) is written `let _ = expr`. Also the
+/// offsets in `script` of the ones that were rewritten.
+fn locals_only(script: &str) -> (String, Vec<usize>) {
     let (file, _) = parse_file(FileId(0), script);
     let mut out = script.to_string();
     let mut starts: Vec<usize> = file
@@ -941,20 +1094,21 @@ fn locals_only(script: &str) -> String {
         })
         .collect();
     starts.sort_unstable_by(|a, b| b.cmp(a));
+    let mut rewritten = Vec::new();
     for start in starts {
         if out[start..].starts_with("const") {
             out.replace_range(start..start + "const".len(), "let");
+            rewritten.push(start);
         }
     }
-    out
+    rewritten.sort_unstable();
+    (out, rewritten)
 }
 
 /// The program text: the entry's statements first (so that their positions are the ones the
 /// user typed), then the declarations.
 fn build(items: &[Item], script: &str, script_map: &[Origin]) -> Built {
     let mut source = String::new();
-    let mut shown = String::new();
-    let mut segments = Vec::new();
     let mut new_ranges = Vec::new();
     let mut origins: Vec<(usize, usize, usize)> = script_map
         .iter()
@@ -962,9 +1116,7 @@ fn build(items: &[Item], script: &str, script_map: &[Origin]) -> Built {
         .collect();
     if !script.is_empty() {
         new_ranges.push((0, script.len()));
-        segments.push((0, script.len(), 0));
         source.push_str(script);
-        shown.push_str(script);
     }
     for item in items {
         source.push('\n');
@@ -973,11 +1125,6 @@ fn build(items: &[Item], script: &str, script_map: &[Origin]) -> Built {
                 .iter()
                 .map(|&(at, piece, len)| (source.len() + at, len, piece)),
         );
-        if item.fresh {
-            shown.push('\n');
-            segments.push((source.len(), source.len() + item.text.len(), shown.len()));
-            shown.push_str(&item.text);
-        }
         if item.new {
             new_ranges.push((source.len(), source.len() + item.text.len()));
         }
@@ -985,9 +1132,7 @@ fn build(items: &[Item], script: &str, script_map: &[Origin]) -> Built {
     }
     Built {
         source,
-        segments,
         new_ranges,
-        shown,
         origins,
     }
 }
@@ -1191,7 +1336,6 @@ fn split(text: &str) -> Parts {
                     cond: condition,
                     map: vec![(0, chunk_at, chunk.len())],
                     text: chunk,
-                    fresh: true,
                     new: true,
                 });
             }

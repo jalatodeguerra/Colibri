@@ -566,3 +566,20 @@ fn warnings_then_output_then_value_then_coroutines() {
     // The coroutine's panic is shown after what came before it.
     assert!(at("coroutine ran") < at("in coroutine"), "{text}");
 }
+
+#[test]
+fn errors_point_into_the_entry_that_was_typed() {
+    // The error is on line 2 of the second entry, which comes after a definition.
+    let (out, err) = repl(
+        "fn pad() -> int { return 1 }\nfn bad() -> int {\n  let n: int = \"s\"\n  return n\n}\n",
+    );
+    assert_eq!(out, "");
+    assert!(err.contains("<repl>:2:16"), "{err}");
+    assert!(err.contains("2 │   let n: int = \"s\""), "{err}");
+    assert!(err.contains("Help:"), "{err}");
+    // A panic on the second line of an entry, after earlier entries.
+    let (_, err) = repl("let pad = 1\nlet xs: List[int] = []\nxs[2]\n");
+    assert!(err.contains("panic: index 2 out of bounds"), "{err}");
+    assert!(err.contains("(<repl>:1:1)"), "{err}");
+    assert!(!err.contains("<init"), "{err}");
+}

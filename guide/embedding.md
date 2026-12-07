@@ -750,7 +750,7 @@ functions and modules the console should reach), and `eval(entry)` runs one entr
 
 - an entry that is one expression gives `Some("= 3 : int")`; any other entry gives `None`;
 - an error comes back as a `ReplError` whose `rendered()` text (and `Display`) is the rendered
-  diagnostics, pointing into what was typed. To point at the entry in your own UI, it also has
+  diagnostics, pointing into what was typed: its `<repl>:L:C` is the place `span()` gives and its snippet is a line of your entry, with the hints (so you can show it as it is); a panic shows the places of the entry too, and a place in code of an earlier entry is `<session>:L:C`. To point at the entry in your own UI, it also has
   `kind()` (`Incomplete`, `Syntax`, `Check`, `Runtime` or `Cancelled`, a `#[non_exhaustive]`
   enum: an entry that is not whole yet, text that does not parse, a refusal of the checker, a
   failure while it ran, a run the host cancelled), `message()` (the first error's message, one
