@@ -919,9 +919,13 @@ fn a_memory_limit_hit_in_a_compiled_callee_reports_the_whole_chain() {
     #[cfg(feature = "native-test-env")]
     let before = colibri::native_totals();
     let on = run(colibri::NativeMode::Always);
-    // The chain ran through the scalar entry (other tests' calls only add to the count).
+    // The chain ran through the scalar entry (other tests' calls only add to the count; an exit
+    // stress leaves native code at every few instructions and so makes no direct calls).
     #[cfg(feature = "native-test-env")]
-    assert!(colibri::native_totals().fast_calls >= before.fast_calls + 4);
+    assert!(
+        std::env::var_os("COLIBRI_TEST_NATIVE_STRESS").is_some()
+            || colibri::native_totals().fast_calls >= before.fast_calls + 4
+    );
     assert_eq!(on, off);
     assert_eq!(on.1, "leaf_grow");
     for name in ["leaf_grow", "mid_grow", "top_grow"] {
