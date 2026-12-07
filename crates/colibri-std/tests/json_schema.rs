@@ -408,11 +408,13 @@ fn main() {
 #[test]
 fn a_schema_that_would_be_enormous_is_refused() {
     // Each level has two fields of the previous type, so written inline it doubles at each level.
+    // Seventeen levels are about 1.5 million nodes, just over the cap: without it the schema is
+    // made (a few hundred MiB) and printed, and this fails without running out of memory.
     let mut source = String::from("struct L0 { a: int, b: int }\n");
-    for i in 1..=24 {
+    for i in 1..=17 {
         source.push_str(&format!("struct L{i} {{ x: L{}, y: L{} }}\n", i - 1, i - 1));
     }
-    source.push_str("fn main() { print(json.schema[L24]()) }\n");
+    source.push_str("fn main() { print(json.schema[L17]()) }\n");
     let message = panic_of(&source, None);
     assert!(
         message.contains("the schema of this type is too large"),
@@ -437,4 +439,22 @@ fn a_schema_is_made_under_a_memory_limit() {
     );
     vm.run_main().expect("runs");
     assert!(out.contents().starts_with("{\"$ref\":\"#/$defs/Expr\""));
+}
+
+#[test]
+fn a_big_schema_is_refused_by_the_memory_limit_before_it_is_made() {
+    // About 1.5 million nodes, a few hundred MiB: far more than the limit lets the program have.
+    // The memory limit stops the call early instead of letting it build up to the size cap.
+    let mut source = String::from("import json\nstruct L0 { a: int, b: int }\n");
+    for i in 1..=17 {
+        source.push_str(&format!("struct L{i} {{ x: L{}, y: L{} }}\n", i - 1, i - 1));
+    }
+    source.push_str("fn main() { print(json.schema[L17]()) }\n");
+    let (mut vm, _) = vm_for(&source, Some(32 << 20));
+    let res = vm.run_main();
+    assert!(
+        matches!(res, Err(colibri::Error::MemoryLimit { .. })),
+        "{:?}",
+        res.map_err(|e| e.render(false))
+    );
 }

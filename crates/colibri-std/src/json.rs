@@ -1307,9 +1307,19 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             cx.raise("json.schema: the call has no type (internal error)");
         };
         let defs = cx.type_defs_shared();
-        match schema::Schema::new(defs).root(&ty) {
-            Ok(jv) => jv,
-            Err(message) => cx.raise(message),
+        // A type of a few lines can have a schema of millions of nodes (see `schema`): under a
+        // memory limit the schema is checked against it while it is made, not after.
+        let mut schema = schema::Schema::new(defs, cx.memory_headroom());
+        match schema.root(&ty) {
+            Ok(jv) => {
+                cx.reserve_memory(schema.bytes());
+                jv
+            }
+            Err(schema::Refused::Memory(bytes)) => {
+                cx.reserve_memory(bytes);
+                cx.raise("json.schema: the schema does not fit under the memory limit")
+            }
+            Err(schema::Refused::Panic(message)) => cx.raise(message),
         }
     })?
     .type_param("T");

@@ -41,6 +41,9 @@ use super::Jv;
 const MAX_SCHEMA_NODES: usize = 1 << 20;
 /// How many structs and enums may be open inside each other.
 const MAX_NESTING: usize = 64;
+/// About what one counted node of a schema takes in memory (a map entry with its key, or a
+/// value), for the check against the memory limit.
+const NODE_BYTES: usize = 128;
 
 /// A struct or enum instance (`Tree`, `Boxed[int]`) met while writing the schema.
 struct Key {
@@ -61,6 +64,16 @@ pub(crate) struct Schema {
     /// `$defs`, in the order the definitions were finished.
     definitions: Vec<(String, Jv)>,
     nodes: usize,
+    /// The most nodes the memory limit leaves room for, when there is one.
+    budget: Option<usize>,
+}
+
+/// Why a schema was not made.
+pub(crate) enum Refused {
+    /// A message for the panic.
+    Panic(String),
+    /// The schema would take more than the memory limit leaves (about this many bytes).
+    Memory(usize),
 }
 
 fn text(s: &str) -> Jv {
@@ -149,22 +162,37 @@ fn describe(ty: &Ty, defs: &[TypeDef]) -> String {
 }
 
 impl Schema {
-    pub(crate) fn new(defs: Rc<[TypeDef]>) -> Self {
+    /// A schema maker for the types `defs`; `headroom` is what the memory limit leaves, if
+    /// there is one: a schema that would take more is refused before it is made.
+    pub(crate) fn new(defs: Rc<[TypeDef]>, headroom: Option<usize>) -> Self {
         Schema {
             defs,
             keys: Vec::new(),
             open: Vec::new(),
             definitions: Vec::new(),
             nodes: 0,
+            budget: headroom.map(|h| h / NODE_BYTES),
         }
+    }
+
+    /// About the bytes the schema made so far takes.
+    pub(crate) fn bytes(&self) -> usize {
+        self.nodes.saturating_mul(NODE_BYTES)
     }
 
     /// The schema of `ty`, as the document of a whole: with its `$defs` when a type in it
     /// contains itself.
-    pub(crate) fn root(mut self, ty: &Ty) -> Result<Jv, String> {
-        let body = self.ty(ty)?;
+    pub(crate) fn root(&mut self, ty: &Ty) -> Result<Jv, Refused> {
+        match self.ty(ty) {
+            Ok(body) => Ok(self.finish(body)),
+            Err(_) if self.over_budget() => Err(Refused::Memory(self.bytes())),
+            Err(message) => Err(Refused::Panic(message)),
+        }
+    }
+
+    fn finish(&mut self, body: Jv) -> Jv {
         if self.definitions.is_empty() {
-            return Ok(body);
+            return body;
         }
         let defs = Jv::Map(Arc::new(std::mem::take(&mut self.definitions)));
         let mut entries = match body {
@@ -172,11 +200,20 @@ impl Schema {
             ref other => vec![("allOf".to_string(), list(vec![other.clone()]))],
         };
         entries.push(("$defs".to_string(), defs));
-        Ok(Jv::Map(Arc::new(entries)))
+        Jv::Map(Arc::new(entries))
+    }
+
+    fn over_budget(&self) -> bool {
+        self.budget.is_some_and(|b| self.nodes > b)
     }
 
     fn count(&mut self, n: usize) -> Result<(), String> {
         self.nodes = self.nodes.saturating_add(n);
+        // Over what the memory limit leaves: stopped here, and `root` says so (the message is
+        // not used).
+        if self.over_budget() {
+            return Err(String::new());
+        }
         if self.nodes > MAX_SCHEMA_NODES {
             return Err(
                 "the schema of this type is too large: a type that has several fields of the same big type at every level is written out in full each time, so give the repeated type a field that it contains itself through, or fewer levels".into(),
