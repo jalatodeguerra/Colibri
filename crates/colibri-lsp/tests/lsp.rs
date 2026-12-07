@@ -2825,6 +2825,46 @@ fn hover_names_the_module_of_a_host_class_and_a_host_struct() {
     c.shutdown();
 }
 
+#[test]
+fn the_language_server_knows_the_term_module() {
+    let src = "import term\n\nfn main() {\n    let guard = term.raw().expect(\"raw mode\")\n    let event = term.read_event().expect(\"an event\")\n    match event {\n        .Key(key) => print(key.code)\n        _ => {}\n    }\n    guard.restore()\n    HERE\n}\n";
+    let dir = temp_dir("term_module");
+    let file = dir.join("a.colibri");
+    let mut c = Client::start(Some(&dir), Value::Null);
+    c.open(&file, &src.replace("HERE", ""));
+    assert!(c.diags(&file).is_empty(), "{:?}", c.diags(&file));
+    let (l, col) = pos_of(src, "event {");
+    assert_eq!(
+        hover_text(&c.hover(&file, l, col)),
+        "```colibri\nevent: term.Event\n```"
+    );
+    let typing = src.replace("HERE", "term.");
+    c.change(&file, &typing);
+    let items = c.complete_after(&file, &typing, "    term.");
+    let names = labels(&items);
+    for want in [
+        "is_tty",
+        "size",
+        "raw",
+        "read_event",
+        "enable_paste",
+        "disable_paste",
+        "enable_focus",
+        "disable_focus",
+        "enable_kitty_keys",
+        "disable_kitty_keys",
+        "Stream",
+        "Event",
+        "Key",
+        "KeyCode",
+        "Raw",
+        "Error",
+    ] {
+        assert!(names.contains(&want), "{want} missing from {names:?}");
+    }
+    c.shutdown();
+}
+
 // ---- references and rename across folders ----
 
 /// The text of `path` after the edit, or the old text if the edit does not touch it.

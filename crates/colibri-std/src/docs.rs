@@ -43,6 +43,7 @@ pub fn docs(module: &str) -> &'static [(&'static str, &'static str)] {
         "url" => URL,
         "gzip" => GZIP,
         "zip" => ZIP,
+        "term" => TERM,
         _ => &[],
     }
 }
@@ -2032,4 +2033,115 @@ const ZIP: Table = &[
         "create_file",
         "Makes the archive file from the files and folders `names`, given relative to `folder`. A folder is added with everything in it, in the order of the names, and the times are fixed.",
     ),
+];
+
+const TERM: Table = &[
+    ("Error", "Why a `term` function failed."),
+    (
+        "Error.NotATerminal",
+        "There is no terminal: standard input is not one (`raw`, and `read_event` when the host gave the program its own input), or none of the three standard streams is (`size`, and the switches that write to the terminal).",
+    ),
+    (
+        "Error.EndOfInput",
+        "`read_event` found the end of standard input: nothing more will come.",
+    ),
+    (
+        "Error.NotRaw",
+        "A switch (`enable_paste`, ...) was asked for while the terminal is not in raw mode: call `raw` first.",
+    ),
+    ("Error.Other", "Any other failure, with the system's own wording."),
+    ("Stream", "One of the three standard streams."),
+    ("Stream.Stdin", "Standard input."),
+    ("Stream.Stdout", "Standard output."),
+    ("Stream.Stderr", "Standard error."),
+    (
+        "KeyCode",
+        "What a key is. A character is `Char(c)` as typed (`Char('a')`, `Char('A')` where the terminal says Shift-a, `Char('é')`), so Ctrl-a is `Char('a')` with `ctrl`. Space is `Char(' ')`.",
+    ),
+    ("KeyCode.Char", "A character."),
+    ("KeyCode.Enter", "Enter (Return), the byte `\\r`. Ctrl-J (`\\n`) is `Char('j')` with `ctrl`."),
+    ("KeyCode.Tab", "Tab. Shift-Tab is `Tab` with `shift`."),
+    (
+        "KeyCode.Backspace",
+        "Backspace: DEL, and BS (which also sets `ctrl`: it is what Ctrl-H and some terminals' Ctrl-Backspace send).",
+    ),
+    (
+        "KeyCode.Esc",
+        "Escape. A lone Escape byte is told from the start of a key sequence by waiting 50 milliseconds for more bytes: a terminal sends a sequence in one write, so the rest is there already or within a few milliseconds.",
+    ),
+    ("KeyCode.Up", "The Up arrow."),
+    ("KeyCode.Down", "The Down arrow."),
+    ("KeyCode.Left", "The Left arrow."),
+    ("KeyCode.Right", "The Right arrow."),
+    ("KeyCode.Home", "Home."),
+    ("KeyCode.End", "End."),
+    ("KeyCode.PageUp", "Page Up."),
+    ("KeyCode.PageDown", "Page Down."),
+    ("KeyCode.Insert", "Insert."),
+    ("KeyCode.Delete", "Delete."),
+    ("KeyCode.F", "A function key: `F(1)` to `F(35)` (terminals send F1 to F20; the Kitty protocol names more)."),
+    (
+        "Key",
+        "A key press and the modifiers held with it. Only Shift, Alt and Ctrl are reported (not Super or the lock keys). A terminal does not say that Shift was held for a letter or a symbol (it sends `A`, `!`), so `shift` is set for those only with the Kitty keyboard protocol (`enable_kitty_keys`) and for the keys that are not characters (arrows, Tab, function keys, ...). Alt is an Escape before the key (or the Kitty protocol's modifier), which is why Alt-Escape is two Escapes and Alt-[ cannot be told from the start of a sequence without the wait for more bytes.",
+    ),
+    ("Key.code", "Which key."),
+    ("Key.shift", "Shift was held."),
+    ("Key.alt", "Alt (Option on a Mac) was held."),
+    ("Key.ctrl", "Ctrl was held."),
+    (
+        "Event",
+        "Something that happened at the terminal, from `read_event`.",
+    ),
+    ("Event.Key", "A key was pressed (a repeat counts as a press; releases are not reported)."),
+    (
+        "Event.Paste",
+        "Text was pasted, as it came: escape sequences in it are text, and line breaks are what the terminal sent (often `\\r`). Only after `enable_paste`: without it a paste is the keys of its characters.",
+    ),
+    (
+        "Event.Resize",
+        "The terminal now has this many columns and rows. Only while a `Raw` is held or `read_event` waits; several resizes between two reads are told as one, with the size at the time of the read.",
+    ),
+    (
+        "Event.Focus",
+        "The terminal gained (`true`) or lost (`false`) the focus. Only after `enable_focus`.",
+    ),
+    (
+        "Raw",
+        "Raw mode, held for as long as this value lives: dropping it (the script lets go of the last reference) or calling `restore` gives the terminal its mode back, unless another `Raw` still holds it (the outermost one restores). The mode is also given back, and what was switched on is switched off, when the program ends in any way (the end of `main`, `os.exit`, a panic) and, in `colibri run`, before a SIGTERM, SIGHUP or SIGINT ends the process.",
+    ),
+    (
+        "Raw.restore",
+        "Lets go of raw mode now. The terminal has its mode back when no other `Raw` holds it. Calling it twice is fine.",
+    ),
+    (
+        "is_tty",
+        "Whether the stream is a terminal (a console on Windows). A program that is piped writes plain text instead of escape sequences. The input of a program whose host gave it its own (a test, an embedder) is not one.",
+    ),
+    (
+        "size",
+        "The terminal's size as `(columns, rows)`, asked of standard output, then standard error, then standard input. `Error.NotATerminal` when none is a terminal, or the terminal does not know its size.",
+    ),
+    (
+        "raw",
+        "Puts the terminal in raw mode and returns the `Raw` that holds it: no echo, no line editing (a key arrives as it is pressed), no keys that raise signals (Ctrl-C, Ctrl-Z and Ctrl-\\ are keys: the program must quit by itself), no flow control (Ctrl-S and Ctrl-Q are keys), `\\r` is not turned into `\\n`. Output processing stays on, so `\\n` is still a line break (a raw program writes lines with `print` as usual). Calls nest: only the outermost `Raw` gives the mode back. `Error.NotATerminal` when standard input is not a terminal. On Windows the console is asked for virtual terminal input, so a key arrives as the same bytes as on Unix, and for virtual terminal processing of the output, so that escape sequences written work.",
+    ),
+    (
+        "read_event",
+        "Waits for the next event: a key, a paste, a resize or a focus change. Only the coroutine that calls it waits, and a cancel of it takes no input with it, so a timeout is a coroutine that is cancelled when a timer ends first (see the sample). It reads the same standard input as `io.read_line`, one reader for both, in order: what one does not take is there for the other. It works without raw mode too (a terminal then gives a line at a time). `Error.EndOfInput` when standard input ends. A key sequence that this does not know is dropped.",
+    ),
+    (
+        "enable_paste",
+        "Asks the terminal to bracket pastes, so that a paste is one `Event.Paste` and not the keys of its text. Needs raw mode (`Error.NotRaw`); undone when the last `Raw` is restored and at the end of the program. A terminal that does not know it ignores the request.",
+    ),
+    ("disable_paste", "Switches `enable_paste` off. Fine when it was not on."),
+    (
+        "enable_focus",
+        "Asks the terminal to report when it gains or loses the focus, as `Event.Focus`. Needs raw mode; undone with it. A terminal that does not know it ignores the request.",
+    ),
+    ("disable_focus", "Switches `enable_focus` off. Fine when it was not on."),
+    (
+        "enable_kitty_keys",
+        "Asks for the Kitty keyboard protocol's \"disambiguate escape codes\" level: Escape, Ctrl-keys, Alt-keys and the modified keys that a plain terminal makes ambiguous (Ctrl-I and Tab, Ctrl-[ and Escape) arrive as `CSI u` sequences with exact modifiers, and `shift` is reported for characters. Needs raw mode; the terminal's previous level is back with the mode. A terminal that does not know it ignores the request (the keys then arrive as without it: look at what the terminal is, or at whether the keys that matter to you arrive).",
+    ),
+    ("disable_kitty_keys", "Switches `enable_kitty_keys` off. Fine when it was not on."),
 ];

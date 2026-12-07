@@ -28,6 +28,7 @@ One page for each module of the standard library. A page lists the constants, ty
 | [`rand`](rand.md) | Random numbers. | Rust | nothing |
 | [`regex`](regex.md) | Regular expressions. | Rust | nothing |
 | [`str`](str.md) | String helpers and parsing. | Rust | nothing |
+| [`term`](term.md) | The terminal: whether the standard streams are one, its size, raw mode (given back at the end of the program, after a panic and after a signal), and keys, pastes, focus changes and resizes as events decoded from what the terminal sends, read without blocking other coroutines. Windows uses the console's virtual terminal input, so the same decoder serves both. | Rust | `os` |
 | [`time`](time.md) | Clocks and sleeping. `sleep` holds the whole thread until it ends; in a coroutine, use `wait`, which lets the others run. | Rust | `os`, `clock` (some functions) |
 | [`toml`](toml.md) | `toml.parse` into a `json.Value`, typed `toml.decode[T]`, and `toml.encode` / `toml.pretty`. | Rust | nothing |
 | [`url`](url.md) | URLs (RFC 3986): `parse` into a `Url` whose parts stay percent-encoded, `format`, and `join` of a relative reference against a base. Percent-encoding for a component, a path and a form, and query strings as ordered pairs or as a `Map`. IPv6 zone identifiers and IPvFuture hosts are refused. | Rust | nothing |
