@@ -945,7 +945,8 @@ impl ClassObj {
     }
 
     /// Reads the fields in place, without touching their reference counts.
-    pub(crate) fn with_fields<R>(&self, f: impl FnOnce(&[Value]) -> R) -> R {
+    #[doc(hidden)]
+    pub fn with_fields<R>(&self, f: impl FnOnce(&[Value]) -> R) -> R {
         f(&self.fields.borrow())
     }
 

@@ -752,22 +752,22 @@ fn a_release_that_can_run_user_code_makes_the_frames_first(m: &mut Machine, p: &
         let rb = at(cp);
         // A string, and a list that another register holds too: nothing to run.
         fib(cp).regs[rb] = Value::str("inert");
-        assert_eq!(rt_drop_release(cp, 0, 4), 1);
+        assert_eq!(rt_drop_release(cp, 0, 4, rb as u64), 1);
         let shared = Value::list(vec![Value::Int(1)]);
         fib(cp).regs[rb + 1] = shared.clone();
         fib(cp).regs[rb] = shared;
-        assert_eq!(rt_drop_release(cp, 0, 4), 1);
+        assert_eq!(rt_drop_release(cp, 0, 4, rb as u64), 1);
         assert_eq!(pending_records(&*cp), 1, "nothing ran: no frames made");
         assert_eq!(fib(cp).frames.len(), 1);
         // The last reference to a list of numbers owns nothing a hook could be on.
         fib(cp).regs[rb + 1] = Value::Unit;
         fib(cp).regs[rb] = Value::list(vec![Value::Int(2)]);
-        assert_eq!(rt_drop_release(cp, 0, 4), 1);
+        assert_eq!(rt_drop_release(cp, 0, 4, rb as u64), 1);
         assert_eq!(pending_records(&*cp), 1, "a list of numbers runs nothing");
         // The last reference to a list that holds a list: it may hold objects with hooks.
         let nested = || Value::list(vec![Value::list(Vec::new())]);
         fib(cp).regs[rb] = nested();
-        assert_eq!(rt_drop_release(cp, 0, 4), 1);
+        assert_eq!(rt_drop_release(cp, 0, 4, rb as u64), 1);
         assert_eq!(
             pending_records(&*cp),
             0,
@@ -785,7 +785,7 @@ fn a_release_that_can_run_user_code_makes_the_frames_first(m: &mut Machine, p: &
         assert_eq!(rb2, rb + 1);
         fib(cp).regs[rb2] = nested();
         fib(cp).regs[rb2 + 1] = nested();
-        assert_eq!(rt_store_local_mem(cp, 0, 1, 9), 1);
+        assert_eq!(rt_store_local_mem(cp, 0, 1, 9, rb2 as u64), 1);
         assert_eq!(pending_records(&*cp), 0);
         assert_eq!(fib(cp).frames.len(), 3);
         assert_eq!(fib(cp).frames[2].pc, 10);

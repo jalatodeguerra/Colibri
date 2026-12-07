@@ -996,6 +996,7 @@ impl Machine {
                     &sigs,
                     fast.as_ref(),
                     instr,
+                    self.native.mode == NativeMode::Auto,
                 )
             }))
         });
@@ -1006,6 +1007,10 @@ impl Machine {
             }
             Ok(Err(lower::Declined::Full)) => {
                 self.native.full = true;
+                None
+            }
+            Ok(Err(lower::Declined::NotWorth(why))) => {
+                self.native.last_decline = Some(format!("not worth compiling: {why}"));
                 None
             }
             Ok(Err(lower::Declined::Other(why))) => {
