@@ -53,6 +53,14 @@ fn window(cols: u16, rows: u16) -> libc::winsize {
     }
 }
 
+impl Drop for Pty {
+    /// A test that fails must not leave its program behind.
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 impl Pty {
     /// Starts `source` in a terminal of 80 columns and 24 rows.
     fn start(name: &str, source: &str) -> Pty {
