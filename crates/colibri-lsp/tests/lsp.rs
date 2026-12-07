@@ -278,6 +278,30 @@ impl Client {
         .unwrap_or_default()
     }
 
+    /// `code_actions` with `context.only` set to `only`.
+    fn code_actions_only(
+        &mut self,
+        path: &Path,
+        start: (u32, u32),
+        end: (u32, u32),
+        only: &[&str],
+    ) -> Vec<Value> {
+        self.request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": {"uri": uri(path)},
+                "range": {
+                    "start": {"line": start.0, "character": start.1},
+                    "end": {"line": end.0, "character": end.1},
+                },
+                "context": {"diagnostics": [], "only": only}
+            }),
+        )
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+    }
+
     fn shutdown(mut self) {
         assert_eq!(self.request("shutdown", Value::Null), Value::Null);
         self.notify("exit", Value::Null);
@@ -5666,6 +5690,123 @@ fn main() {
     c.change(&file, &fixed);
     assert!(c.diags(&file).is_empty(), "{:?}", c.diags(&file));
 
+    c.shutdown();
+}
+
+#[test]
+fn the_only_filter_of_code_actions_matches_whole_kinds() {
+    let dir = temp_dir("code_actions_only");
+    let file = dir.join("a.colibri");
+    let src = "fn main() {\n    let unused_var = 1\n}\n";
+    let mut c = Client::start(Some(&dir), Value::Null);
+    c.open(&file, src);
+    assert_eq!(c.diags(&file).len(), 1);
+    let at = pos_of(src, "unused_var");
+    let end = pos_after(src, "unused_var");
+    for only in [&["quickfix"][..], &[""][..], &["refactor", "quickfix"][..]] {
+        let actions = c.code_actions_only(&file, at, end, only);
+        assert_eq!(actions.len(), 1, "only {only:?}: {actions:?}");
+    }
+    // A prefix of the kind's name is not the kind, and nor is a kind below it.
+    for only in [
+        &["q"][..],
+        &["quick"][..],
+        &["quickfix.extra"][..],
+        &["refactor"][..],
+    ] {
+        let actions = c.code_actions_only(&file, at, end, only);
+        assert!(actions.is_empty(), "only {only:?}: {actions:?}");
+    }
+    c.shutdown();
+}
+
+#[test]
+fn ignoring_an_unused_result_in_a_match_arm_wraps_it_in_a_block() {
+    let dir = temp_dir("code_actions_arm");
+    let file = dir.join("a.colibri");
+    let src = "\
+fn fallible() -> Result[int] => ok(1)
+
+fn main() {
+    let n = 1
+    match n {
+        1 => fallible()
+        _ => {}
+    }
+}
+";
+    let mut c = Client::start(Some(&dir), Value::Null);
+    c.open(&file, src);
+    let diags = c.diags(&file);
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    let at = pos_of(src, "fallible()\n");
+    let actions = c.code_actions(&file, at, (at.0, at.1 + 10));
+    let fix = actions
+        .iter()
+        .find(|a| a["title"] == "Ignore with `let _ = ...`")
+        .unwrap_or_else(|| panic!("no quick fix in {actions:?}"));
+    let fixed = apply_edits(&fix["edit"], &file, src);
+    assert!(fixed.contains("1 => { let _ = fallible() }"), "{fixed}");
+    c.change(&file, &fixed);
+    assert!(c.diags(&file).is_empty(), "{:?}", c.diags(&file));
+    c.shutdown();
+}
+
+#[test]
+fn ignoring_an_unused_result_in_a_closure_body_gives_code_that_checks() {
+    let dir = temp_dir("code_actions_closure");
+    let file = dir.join("a.colibri");
+    // Arrow closures (whose `=>` cannot be followed by a block), a block closure, a match arm
+    // body after a comment, and an arrow closure in a match arm.
+    let src = "\
+fn fallible() -> Result[int] => ok(1)
+
+fn main() {
+    let n = 1
+    let k: fn() = fn() => fallible()
+    [1, 2].for_each(fn(x: int) use(n) => fallible())
+    let g = fn() { fallible() }
+    match n {
+        1 => /* c */ fallible()
+        _ => [3].for_each(fn(y: int) => fallible())
+    }
+    k()
+    g()
+}
+";
+    let mut c = Client::start(Some(&dir), Value::Null);
+    c.open(&file, src);
+    let mut text = src.to_string();
+    // Fix one warning at a time, as an editor would, until none is left.
+    for _ in 0..6 {
+        let diags = c.diags(&file);
+        let Some(d) = diags.first() else { break };
+        let start = (
+            d["range"]["start"]["line"].as_u64().unwrap() as u32,
+            d["range"]["start"]["character"].as_u64().unwrap() as u32,
+        );
+        let end = (
+            d["range"]["end"]["line"].as_u64().unwrap() as u32,
+            d["range"]["end"]["character"].as_u64().unwrap() as u32,
+        );
+        let actions = c.code_actions(&file, start, end);
+        let fix = actions
+            .iter()
+            .find(|a| a["title"] == "Ignore with `let _ = ...`")
+            .unwrap_or_else(|| panic!("no quick fix for {d:?} in {actions:?}"));
+        text = apply_edits(&fix["edit"], &file, &text);
+        c.change(&file, &text);
+    }
+    assert!(c.diags(&file).is_empty(), "{text}\n{:?}", c.diags(&file));
+    for want in [
+        "let k: fn() = fn() { let _ = fallible() }",
+        "for_each(fn(x: int) use(n) { let _ = fallible() })",
+        "let g = fn() { let _ = fallible() }",
+        "1 => /* c */ { let _ = fallible() }",
+        "_ => [3].for_each(fn(y: int) { let _ = fallible() })",
+    ] {
+        assert!(text.contains(want), "no `{want}` in:\n{text}");
+    }
     c.shutdown();
 }
 

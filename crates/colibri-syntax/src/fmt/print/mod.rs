@@ -317,6 +317,16 @@ impl<'a> Fmt<'a> {
         self.comments.get(i).is_some_and(|c| c.start < close)
     }
 
+    /// Whether a comment between `a` and `b` is not at the end of the line of `a`: a comment
+    /// that trails the element ending at `a` does not separate it from what follows.
+    fn has_own_line_comment_between(&self, a: u32, b: u32) -> bool {
+        let i = self.comments.partition_point(|c| c.start <= a);
+        self.comments[i..]
+            .iter()
+            .take_while(|c| c.start < b)
+            .any(|c| c.own_line || c.doc || self.sl(a, c.start).contains('\n'))
+    }
+
     // ---- comments ----
 
     fn next_before(&self, pos: u32) -> Option<&Comment> {
@@ -417,6 +427,14 @@ impl<'a> Fmt<'a> {
                 }
                 parts.push(text(c.text.clone()));
                 parts.push(Doc::BreakParent);
+            } else if c.block
+                && !c.text.contains('\n')
+                && prev.is_some_and(|p| !self.sl(p, c.start).contains('\n'))
+                && !self.ends_line(c.end)
+            {
+                // `f(a /* c */)`: a block comment between the last element and the closing
+                // bracket on the same line stays there.
+                parts.push(text(format!(" {}", c.text)));
             } else {
                 parts.push(line_suffix(&c));
             }

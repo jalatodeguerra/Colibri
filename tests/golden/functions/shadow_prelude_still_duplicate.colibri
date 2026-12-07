@@ -1,0 +1,6 @@
+fn assert_ok(x: int) -> int { return x }
+fn assert_ok(x: int) -> int { return x } // error: `assert_ok` is defined more than once
+
+fn main() {
+    print(assert_ok(1))
+}

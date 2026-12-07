@@ -279,25 +279,13 @@ impl Parser<'_> {
             let handler = if arrow_without_space {
                 self.bump();
                 self.bump();
-                let expr = self.parse_expr()?;
-                Block {
-                    id: self.id(),
-                    span: expr.span,
-                    stmts: Vec::new(),
-                    tail: Some(Box::new(expr)),
-                }
+                self.parse_or_arrow_body()?
             } else {
                 self.expect(&TokenKind::Pipe)?;
                 if self.at_jump() {
                     self.parse_jump_block()?
                 } else if self.eat(&TokenKind::FatArrow) {
-                    let expr = self.parse_expr()?;
-                    Block {
-                        id: self.id(),
-                        span: expr.span,
-                        stmts: Vec::new(),
-                        tail: Some(Box::new(expr)),
-                    }
+                    self.parse_or_arrow_body()?
                 } else {
                     self.parse_block_for(
                         "`or |name|` binding",
@@ -322,6 +310,30 @@ impl Parser<'_> {
                 rhs: Box::new(rhs),
             },
         ))
+    }
+
+    /// The fallback expression after `or |e| =>`. A `{` there starts a map literal; a block
+    /// with statements is written without the `=>`, which is said instead of a complaint about
+    /// the map.
+    fn parse_or_arrow_body(&mut self) -> PResult<Block> {
+        let block_follows = self.at(&TokenKind::LBrace) && self.brace_is_block();
+        if block_follows {
+            // Report it, then parse the block, so that the handler causes no more errors.
+            let diag = Diagnostic::error(
+                "an `or` handler with statements is not written after `=>`",
+                self.found_span(),
+            )
+            .with_hint("after `=>` a `{` starts a map literal; write the handler as `or |e| { ... }` (no `=>`), with its last expression as the value");
+            self.report(diag);
+            return self.parse_block();
+        }
+        let expr = self.parse_expr()?;
+        Ok(Block {
+            id: self.id(),
+            span: expr.span,
+            stmts: Vec::new(),
+            tail: Some(Box::new(expr)),
+        })
     }
 
     fn at_jump(&self) -> bool {

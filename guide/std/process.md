@@ -150,7 +150,7 @@ struct Output {
 }
 ```
 
-What a finished program left behind. Text that is not valid UTF-8 is replaced by U+FFFD; use `run_bytes` (or the `_bytes` methods of `Child`) to get the bytes.
+What a finished program left behind. Text that is not valid UTF-8 is replaced by U+FFFD; use `run_bytes` (or the `_bytes` methods of `Child`) to get the bytes. The output a call collects, standard output and standard error together, is limited to 64 MiB (less under a memory limit of the host): a program that writes more makes the call fail with `Error.Other` and the message "`NAME` wrote more than 64 MiB of output", where NAME is the program (the message gives the limit in bytes when a memory limit lowered it). The limit does not apply to a `Stream` of a program started with `Options.piped`, which reads the output as it comes.
 
 - `status`: The exit code. A program ended by a signal has `-N` for signal N on Unix, and `-1` when the system says no more.
 - `stdout`: What the program wrote to its standard output.

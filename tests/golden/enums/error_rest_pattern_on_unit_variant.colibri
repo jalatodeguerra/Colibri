@@ -1,0 +1,13 @@
+enum E {
+    Tuple(int, int)
+    Empty
+}
+
+fn main() {
+    let e = E.Empty
+    let v = match e {
+        .Tuple(a, ..) => a
+        .Empty(..) => 7 // error: `E.Empty` carries no data // help: write `Empty` without parentheses
+    }
+    print(v)
+}

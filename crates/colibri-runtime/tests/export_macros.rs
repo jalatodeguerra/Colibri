@@ -737,28 +737,11 @@ fn main() {
     assert_eq!(out.contents(), "5.0 20\n");
 }
 
+// (`&mut self` on a `#[colibri::export(value)]` type does not build: the macro checks it
+// with a constant assertion; see the tests of `colibri-bind`.)
 #[test]
-fn mut_self_on_value_struct_and_invalid_defaults_fail_cleanly() {
-    #[colibri::export(value)]
-    #[derive(Clone, Copy)]
-    struct BadVal {
-        pub n: i64,
-    }
-
-    #[colibri::export]
-    impl BadVal {
-        pub fn bump(&mut self) {
-            self.n += 1;
-        }
-    }
-
+fn invalid_defaults_fail_cleanly() {
     let mut vm = colibri::Vm::new();
-    let err = vm.register_value_methods::<BadVal>().unwrap_err();
-    assert!(
-        matches!(err, colibri::Error::Registration { ref message, .. } if message.contains("&mut self")),
-        "unexpected error: {err:?}"
-    );
-
     let bad_default = vm
         .register_fn_named("f", ["x"], |x: i8| x)
         .unwrap()

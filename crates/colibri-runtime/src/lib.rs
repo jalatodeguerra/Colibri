@@ -166,6 +166,31 @@ pub use class::{
 ///     y: f32,
 /// }
 /// ```
+/// A `value` type crosses by copy, so an exported method of it cannot take `&mut self` (the
+/// build fails with a message that says so):
+///
+/// ```compile_fail,E0080
+/// use colibri_runtime as colibri;
+///
+/// #[colibri::export(value)]
+/// #[derive(Clone, Copy)]
+/// pub struct Counter {
+///     pub n: i64,
+/// }
+///
+/// #[colibri::export]
+/// impl Counter {
+///     pub fn bump(&mut self) {
+///         self.n += 1;
+///     }
+/// }
+///
+/// fn main() {
+///     let mut vm = colibri::Vm::new();
+///     vm.register_value_methods::<Counter>().unwrap();
+/// }
+/// ```
+///
 /// `#[colibri::module]` goes at the crate root, where a runner finds `__colibri_binding`:
 ///
 /// ```compile_fail

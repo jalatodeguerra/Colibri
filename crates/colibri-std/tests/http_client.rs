@@ -463,6 +463,18 @@ fn proxied_loopback_and_redirect_rejected() {
             "proxied_loopback_and_redirect_rejected",
             "--nocapture",
         ])
+        // The parent's own proxy settings must not reach the child: a lower-case `http_proxy`
+        // would win over the `HTTP_PROXY` below, and a `NO_PROXY` that lists `127.0.0.1` or
+        // the target would send the child past the proxy. They are removed before `HTTP_PROXY`
+        // is set because names are not case-sensitive on Windows: removing `http_proxy`
+        // afterwards would remove `HTTP_PROXY` too.
+        .env_remove("http_proxy")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
         .env("HTTP_PROXY", format!("http://127.0.0.1:{proxy_port}"))
         .env("COLIBRI_TEST_PROXY_PORT", proxy_port.to_string())
         .status()

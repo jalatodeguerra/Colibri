@@ -59,9 +59,20 @@ error_kind!(
 /// would otherwise never end).
 const MAX_DEPTH: usize = 128;
 
-/// Maximum logical nodes visited when encoding, comparing, hashing or converting a value, so a
-/// shallow shared DAG (`2^N` logical nodes) cannot hang or OOM.
+/// Maximum logical nodes visited when encoding, comparing, hashing or converting a value under
+/// a memory limit, so a shallow shared DAG (`2^N` logical nodes) cannot hang or OOM there.
+/// Without a memory limit there is no cap.
 pub(crate) const MAX_NODES: usize = 1_000_000;
+
+/// The node cap for a call: [`MAX_NODES`] when the program runs under a memory limit, none
+/// otherwise.
+pub(crate) fn node_cap(cx: &Ctx) -> usize {
+    if cx.memory_headroom().is_some() {
+        MAX_NODES
+    } else {
+        usize::MAX
+    }
+}
 
 // ---- the text ----
 
@@ -341,6 +352,8 @@ struct Encoder<'a, 'b> {
     indent: Option<usize>,
     out: String,
     nodes: usize,
+    /// How many nodes may be written (see [`node_cap`]).
+    node_cap: usize,
     next_reserve: usize,
 }
 
@@ -432,7 +445,7 @@ impl Encoder<'_, '_> {
 
     fn visit(&mut self) -> Result<(), String> {
         self.nodes += 1;
-        if self.nodes > MAX_NODES {
+        if self.nodes > self.node_cap {
             return Err("json: the value has too many elements to encode".into());
         }
         if self.out.len() >= self.next_reserve {
@@ -641,6 +654,7 @@ impl Encoder<'_, '_> {
 fn encode(cx: &mut Ctx, value: &Value, indent: Option<usize>) -> Result<String, TypedError> {
     let mut e = Encoder {
         defs: cx.type_defs_shared(),
+        node_cap: node_cap(cx),
         cx: Some(cx),
         indent,
         out: String::new(),
@@ -659,6 +673,7 @@ fn encode(cx: &mut Ctx, value: &Value, indent: Option<usize>) -> Result<String, 
 pub(crate) fn encode_jv(value: &Jv, cx: Option<&mut Ctx>) -> Result<String, String> {
     let mut e = Encoder {
         defs: Rc::from(Vec::new()),
+        node_cap: cx.as_deref().map_or(usize::MAX, node_cap),
         cx,
         indent: None,
         out: String::new(),
@@ -679,6 +694,7 @@ pub(crate) fn encode_jv(value: &Jv, cx: Option<&mut Ctx>) -> Result<String, Stri
 pub(crate) fn encode_tree(cx: &mut Ctx, value: &Value) -> Result<Jv, String> {
     let mut e = Encoder {
         defs: cx.type_defs_shared(),
+        node_cap: node_cap(cx),
         cx: Some(cx),
         indent: None,
         out: String::new(),
@@ -1245,7 +1261,7 @@ fn decode_json(cx: &mut Ctx, json: &Json) -> Result<Value, (bool, String)> {
 /// What other formats (`toml`) use to share this decoder: an untyped tree read as the type of
 /// the call's type argument, with the same field rules, defaults and messages as `json.decode`.
 pub(crate) fn decode_tree(cx: &mut Ctx, tree: &Jv) -> Result<Value, (bool, String)> {
-    let json = tree.to_json().map_err(|m| (true, m))?;
+    let json = tree.to_json(node_cap(cx)).map_err(|m| (true, m))?;
     decode_json(cx, &json)
 }
 

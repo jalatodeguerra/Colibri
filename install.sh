@@ -83,10 +83,16 @@ fetch() { # fetch URL FILE
   case $1 in
     file://*) cp "${1#file://}" "$2" ;;
     *)
+      # wget's `--https-only` acts only on recursive downloads, so the scheme is checked here
+      # for both tools (curl also refuses a redirect to another protocol).
+      case $1 in
+        https://*) ;;
+        *) die "refusing to download $1: it is not an https:// URL" ;;
+      esac
       if command -v curl > /dev/null 2>&1; then
         curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$2" "$1"
       elif command -v wget > /dev/null 2>&1; then
-        wget -q --https-only --tries=3 -O "$2" "$1"
+        wget -q --tries=3 -O "$2" "$1"
       else
         die "neither curl nor wget is installed"
       fi ;;

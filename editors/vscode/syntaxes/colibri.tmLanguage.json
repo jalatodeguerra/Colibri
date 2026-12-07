@@ -29,10 +29,11 @@
     },
     "keywords": {
       "patterns": [
-        { "name": "keyword.control.colibri", "match": "\\b(if|else|for|in|while|break|continue|match|return|defer|go|use)\\b" },
+        { "name": "keyword.control.colibri", "match": "\\b(if|else|for|in|while|break|continue|match|return|defer|go)\\b" },
+        { "name": "keyword.control.colibri", "match": "(?<=[)\\w\\]]\\s)use(?=\\s*\\()" },
         { "name": "keyword.operator.word.colibri", "match": "\\b(or|and|not|is|as)\\b" },
         { "name": "keyword.declaration.colibri", "match": "\\b(fn|let|const|type|struct|class|enum|interface|impl|import|test)\\b" },
-        { "name": "storage.modifier.colibri", "match": "\\b(pub|mut|weak|extern|unsafe)\\b" },
+        { "name": "storage.modifier.colibri", "match": "\\b(pub|mut|weak|own|borrow|extern|unsafe)\\b" },
         { "name": "variable.language.self.colibri", "match": "\\bself\\b" },
         { "name": "constant.language.colibri", "match": "\\b(true|false|none)\\b" },
         { "name": "support.function.builtin.colibri", "match": "\\b(some|ok|err|print|panic|assert|assert_eq|assert_ne|assert_ok|assert_err|assert_near|wait|wait_until|wait_real|wait_for|compare|error)\\b" }
@@ -40,7 +41,7 @@
     },
     "types": {
       "patterns": [
-        { "name": "support.type.primitive.colibri", "match": "\\b(int|i8|i16|i32|i64|u8|u16|u32|u64|float|f32|f64|bool|char|str|Bytes|Self)\\b" },
+        { "name": "support.type.primitive.colibri", "match": "\\b(int|i8|i16|i32|i64|u8|u16|u32|u64|float|f32|f64|bool|char|str|Bytes)\\b" },
         { "name": "constant.other.colibri", "match": "\\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\\b" },
         { "name": "entity.name.type.colibri", "match": "\\b[A-Z][A-Za-z0-9_]*\\b" }
       ]

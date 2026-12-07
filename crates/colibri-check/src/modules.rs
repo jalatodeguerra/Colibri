@@ -582,6 +582,13 @@ impl<'a> Checker<'a> {
         if same {
             return;
         }
+        // A function of the prelude (`assert_ok`, ..) gives way to an imported one, as it gives
+        // way to one the module declares.
+        if let Some(ValueRef::Fn(f)) = self.values.get(&bound.name).copied()
+            && crate::prelude::in_prelude(self.fns[f.0 as usize].name_span)
+        {
+            self.values.remove(&bound.name);
+        }
         if self.values.contains_key(&bound.name) || self.mod_aliases.contains_key(&bound.name) {
             let existing = self.describe_name(&bound.name);
             self.report_ambiguous(&bound.name, bound.span, &existing, &what);

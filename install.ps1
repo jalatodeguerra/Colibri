@@ -29,9 +29,16 @@ $base = $env:COLIBRI_INSTALL_BASE
 if (-not $base) { $base = "https://github.com/jalatodeguerra/Colibri/releases" }
 if (-not $Dir) { $Dir = Join-Path $HOME ".colibri\bin" }
 
-# Windows PowerShell 5.1 may not speak TLS 1.2 by default; enforce TLS 1.2.
+# Windows PowerShell 5.1 may not offer TLS 1.2 by default: add it to the protocols the system
+# allows, so that TLS 1.3 stays on where the system has it and is never asked for where it does
+# not. `SystemDefault` (0) already lets the system choose, TLS 1.2 included.
 if ($PSVersionTable.PSVersion.Major -lt 6) {
-  try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+  try {
+    $current = [Net.ServicePointManager]::SecurityProtocol
+    if ([int]$current -ne 0) {
+      [Net.ServicePointManager]::SecurityProtocol = $current -bor [Net.SecurityProtocolType]::Tls12
+    }
+  } catch {}
 }
 
 $arch = $env:PROCESSOR_ARCHITEW6432

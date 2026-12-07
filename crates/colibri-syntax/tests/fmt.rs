@@ -1118,3 +1118,32 @@ fn phase_3_1_surface_syntax_formats_and_roundtrips() {
         "import model.{self, A, B}\nimport other.{self as o, C}\n",
     );
 }
+
+#[test]
+fn a_block_comment_before_a_closing_bracket_stays_inside_it() {
+    check(
+        "fn f() {\n    g(a, b /* c */)\n}\n",
+        "fn f() {\n    g(a, b /* c */)\n}\n",
+    );
+    check(
+        "fn f() {\n    match e {\n        .Tuple(a, .. /* c */) => a\n        .Empty => 0\n    }\n}\n",
+        "fn f() {\n    match e {\n        .Tuple(a, .. /* c */) => a\n        .Empty                => 0\n    }\n}\n",
+    );
+}
+
+#[test]
+fn a_comment_after_an_or_arrow_stays_before_the_expression() {
+    check(
+        "fn f() {\n    let n = r or |e| => /* c */ e.len()\n}\n",
+        "fn f() {\n    let n = r or |e| => /* c */ e.len()\n}\n",
+    );
+}
+
+#[test]
+fn a_comment_that_trails_an_arm_does_not_end_the_alignment_run() {
+    // The comment moves to the end of the line; the second pass must align as the first did.
+    check(
+        "fn f() {\n    match e {\n        .A(x) /* c */ => 1\n        .Longer(y) => 2\n    }\n}\n",
+        "fn f() {\n    match e {\n        .A(x)      => 1 /* c */\n        .Longer(y) => 2\n    }\n}\n",
+    );
+}

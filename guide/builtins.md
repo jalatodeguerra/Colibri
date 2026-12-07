@@ -41,6 +41,8 @@ An optional result, `T?`, is `none` when there is nothing to return.
 | `wait_real(seconds)`, `wait_until(condition)`, `wait_for(signal)` | pause a coroutine; they panic when not called from a coroutine started with `go`, `main` included |
 | `Map[K, V]()`, `Set[T]()`, `StrBuilder()`, `BytesBuilder()`, `Bytes(list)`, `CoGroup()`, `Signal()` | make a value of a built-in type |
 
+A function of your own at the top level with the name `assert_ne`, `assert_ok`, `assert_err`, `assert_near`, `compare` or `error` takes the place of that one in your program (there is no "defined more than once" error). `print`, `panic`, `assert`, `assert_eq`, `wait`, `wait_until`, `wait_real` and `wait_for` cannot be redefined.
+
 ```colibri
 fn main() {
     assert(1 < 2)

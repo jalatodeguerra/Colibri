@@ -9,10 +9,12 @@ use crate::hir::{FnId, GlobalId};
 
 use super::{Checker, Dep, ScriptStep, TaskSite};
 
-/// Cached BFS reachability from a single function through function calls to globals.
+/// Cached reachability from a single function through function calls to globals: each value it
+/// reaches with the length of the shortest chain. The chain itself is searched again when an
+/// error needs it (see [`Checker::reach_path`]), so the cache holds one small entry per value
+/// reached, not the whole search.
 pub(super) struct FnReach {
-    queue: Vec<(Dep, Span, Option<usize>, u32)>,
-    hits: Vec<(GlobalId, usize, u32)>,
+    hits: Vec<(GlobalId, u32)>,
 }
 
 impl<'a> Checker<'a> {
@@ -174,27 +176,27 @@ impl<'a> Checker<'a> {
     pub(super) fn check_task_state(&mut self, reach_cache: &mut HashMap<FnId, FnReach>) {
         let sites = std::mem::take(&mut self.task_sites);
         for site in &sites {
-            let mut best: HashMap<GlobalId, (u32, usize, Option<usize>)> = HashMap::new();
+            let mut best: HashMap<GlobalId, (u32, usize, bool)> = HashMap::new();
             for (dep_idx, &(dep, _)) in site.deps.iter().enumerate() {
                 match dep {
                     Dep::Global(g) => {
                         if self.globals[g.0 as usize].kind != BindKind::Const {
-                            best.entry(g).or_insert((0, dep_idx, None));
+                            best.entry(g).or_insert((0, dep_idx, false));
                         }
                     }
                     Dep::Fn(f) => {
                         let reach = reach_cache
                             .entry(f)
                             .or_insert_with(|| self.build_fn_reach(f));
-                        for &(g, idx, depth) in &reach.hits {
+                        for &(g, depth) in &reach.hits {
                             if self.globals[g.0 as usize].kind != BindKind::Const {
                                 best.entry(g)
                                     .and_modify(|cur| {
-                                        if (depth, dep_idx, Some(idx)) < *cur {
-                                            *cur = (depth, dep_idx, Some(idx));
+                                        if (depth, dep_idx, true) < *cur {
+                                            *cur = (depth, dep_idx, true);
                                         }
                                     })
-                                    .or_insert((depth, dep_idx, Some(idx)));
+                                    .or_insert((depth, dep_idx, true));
                             }
                         }
                     }
@@ -204,11 +206,11 @@ impl<'a> Checker<'a> {
                 continue;
             }
             let mut ordered: Vec<_> = best.into_iter().collect();
-            ordered.sort_by_key(|&(_, key)| key);
-            for (_, (_, dep_idx, hit_idx)) in ordered {
+            ordered.sort_by_key(|&(g, key)| (key, g.0));
+            for (g, (_, dep_idx, through_fn)) in ordered {
                 let (dep, span) = site.deps[dep_idx];
-                let path = if let (Dep::Fn(f), Some(idx)) = (dep, hit_idx) {
-                    Self::reconstruct_reach_path(&reach_cache[&f], idx, span)
+                let path = if let (Dep::Fn(f), true) = (dep, through_fn) {
+                    self.reach_path(f, g, span)
                 } else {
                     vec![(dep, span)]
                 };
@@ -270,42 +272,55 @@ impl<'a> Checker<'a> {
         self.report(diag);
     }
 
-    fn build_fn_reach(&self, start: FnId) -> FnReach {
+    /// The search from `start` through the functions it calls: the whole queue (node, how it was
+    /// reached: the span of the use and the index of the node before it, the length of the chain).
+    fn search_reach(&self, start: FnId) -> Vec<(Dep, Span, Option<usize>, u32)> {
         let mut visited: HashSet<Dep> = HashSet::new();
         let start_dep = Dep::Fn(start);
         visited.insert(start_dep);
         let mut queue: Vec<(Dep, Span, Option<usize>, u32)> =
             vec![(start_dep, Span::new(self.file.span.file, 0, 0), None, 0)];
-        let mut hits: Vec<(GlobalId, usize, u32)> = Vec::new();
         let mut head = 0;
         while head < queue.len() {
             let (node, _, _, depth) = queue[head];
-            match node {
-                Dep::Global(g) => hits.push((g, head, depth)),
-                Dep::Fn(f) => {
-                    for &(next, use_span) in &self.fns[f.0 as usize].deps {
-                        if visited.insert(next) {
-                            queue.push((next, use_span, Some(head), depth + 1));
-                        }
+            if let Dep::Fn(f) = node {
+                for &(next, use_span) in &self.fns[f.0 as usize].deps {
+                    if visited.insert(next) {
+                        queue.push((next, use_span, Some(head), depth + 1));
                     }
                 }
             }
             head += 1;
         }
-        if hits.is_empty() {
-            queue.clear();
-            queue.shrink_to_fit();
-        }
-        FnReach { queue, hits }
+        queue
     }
 
-    fn reconstruct_reach_path(reach: &FnReach, idx: usize, root_span: Span) -> Vec<(Dep, Span)> {
+    fn build_fn_reach(&self, start: FnId) -> FnReach {
+        let hits = self
+            .search_reach(start)
+            .into_iter()
+            .filter_map(|(node, _, _, depth)| match node {
+                Dep::Global(g) => Some((g, depth)),
+                Dep::Fn(_) => None,
+            })
+            .collect();
+        FnReach { hits }
+    }
+
+    /// The shortest chain from `start` (used at `root_span`) to the value `target` it reaches:
+    /// each item with the span where the one before it uses it.
+    fn reach_path(&self, start: FnId, target: GlobalId, root_span: Span) -> Vec<(Dep, Span)> {
+        let queue = self.search_reach(start);
+        let idx = queue
+            .iter()
+            .position(|&(node, ..)| node == Dep::Global(target))
+            .expect("a reached value is in the search");
         let mut path = Vec::new();
         let mut at = Some(idx);
         while let Some(k) = at {
-            let s = if k == 0 { root_span } else { reach.queue[k].1 };
-            path.push((reach.queue[k].0, s));
-            at = reach.queue[k].2;
+            let s = if k == 0 { root_span } else { queue[k].1 };
+            path.push((queue[k].0, s));
+            at = queue[k].2;
         }
         path.reverse();
         path
@@ -325,8 +340,8 @@ impl<'a> Checker<'a> {
             Dep::Global(g) => wanted(g).then(|| vec![(start, span)]),
             Dep::Fn(f) => {
                 let reach = cache.entry(f).or_insert_with(|| self.build_fn_reach(f));
-                let &(_, idx, _) = reach.hits.iter().find(|&&(g, _, _)| wanted(g))?;
-                Some(Self::reconstruct_reach_path(reach, idx, span))
+                let &(g, _) = reach.hits.iter().find(|&&(g, _)| wanted(g))?;
+                Some(self.reach_path(f, g, span))
             }
         }
     }

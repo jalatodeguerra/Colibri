@@ -32,7 +32,7 @@ use colibri_runtime::{
     Value, ValueKind,
 };
 
-use super::{Json, MAX_DEPTH, MAX_NODES};
+use super::{Json, MAX_DEPTH};
 
 /// The most bytes `Show` writes for one value.
 const SHOW_LIMIT: usize = 16 << 20;
@@ -99,13 +99,14 @@ impl std::fmt::Debug for Jv {
 impl PartialEq for Jv {
     /// Structural equality (see the module docs), with a loop and an explicit stack.
     fn eq(&self, other: &Jv) -> bool {
-        self.eq_checked(other).unwrap_or_else(|m| panic!("{m}"))
+        self.eq_checked(other, usize::MAX)
+            .unwrap_or_else(|m| panic!("{m}"))
     }
 }
 
 impl Jv {
-    /// Structural equality bounded by [`MAX_NODES`] logical node visits.
-    pub(crate) fn eq_checked(&self, other: &Jv) -> Result<bool, String> {
+    /// Structural equality bounded by `cap` logical node visits (see [`super::node_cap`]).
+    pub(crate) fn eq_checked(&self, other: &Jv, cap: usize) -> Result<bool, String> {
         let mut stack: Vec<(&Jv, &Jv)> = vec![(self, other)];
         let mut visited = 0usize;
         while let Some((a, b)) = stack.pop() {
@@ -113,7 +114,7 @@ impl Jv {
                 continue;
             }
             visited += 1;
-            if visited > MAX_NODES {
+            if visited > cap {
                 return Err("json: the value has too many elements to compare".into());
             }
             match (a, b) {
@@ -130,7 +131,7 @@ impl Jv {
                     if x.len() != y.len() {
                         return Ok(false);
                     }
-                    if visited.saturating_add(stack.len()).saturating_add(x.len()) > MAX_NODES {
+                    if visited.saturating_add(stack.len()).saturating_add(x.len()) > cap {
                         return Err("json: the value has too many elements to compare".into());
                     }
                     stack.extend(x.iter().zip(y.iter()));
@@ -142,7 +143,7 @@ impl Jv {
                     if x.len() != y.len() {
                         return Ok(false);
                     }
-                    if visited.saturating_add(stack.len()).saturating_add(x.len()) > MAX_NODES {
+                    if visited.saturating_add(stack.len()).saturating_add(x.len()) > cap {
                         return Err("json: the value has too many elements to compare".into());
                     }
                     // The keys are distinct, so equal lengths and every key of `x` found in
@@ -167,11 +168,11 @@ impl Jv {
     /// keys and indexes from the root) and what it holds. A sum does not depend on the order
     /// of the keys of an object, which `==` ignores. A `-0.0` hashes as `0.0` and every `nan`
     /// alike, as `==` treats them. Iterative, like `==`.
-    pub(crate) fn hash64(&self) -> u64 {
-        self.hash64_checked().unwrap_or_else(|m| panic!("{m}"))
+    pub(crate) fn hash64(&self, cap: usize) -> u64 {
+        self.hash64_checked(cap).unwrap_or_else(|m| panic!("{m}"))
     }
 
-    pub(crate) fn hash64_checked(&self) -> Result<u64, String> {
+    pub(crate) fn hash64_checked(&self, cap: usize) -> Result<u64, String> {
         use std::hash::{DefaultHasher, Hash, Hasher};
         fn node(path: u64, tag: u8, f: impl FnOnce(&mut DefaultHasher)) -> u64 {
             let mut h = DefaultHasher::new();
@@ -191,7 +192,7 @@ impl Jv {
         let mut stack: Vec<(&Jv, u64)> = vec![(self, 0)];
         while let Some((jv, path)) = stack.pop() {
             visited += 1;
-            if visited > MAX_NODES {
+            if visited > cap {
                 return Err("json: the value has too many elements to hash".into());
             }
             let part = match jv {
@@ -214,7 +215,7 @@ impl Jv {
                     if visited
                         .saturating_add(stack.len())
                         .saturating_add(items.len())
-                        > MAX_NODES
+                        > cap
                     {
                         return Err("json: the value has too many elements to hash".into());
                     }
@@ -227,7 +228,7 @@ impl Jv {
                     if visited
                         .saturating_add(stack.len())
                         .saturating_add(entries.len())
-                        > MAX_NODES
+                        > cap
                     {
                         return Err("json: the value has too many elements to hash".into());
                     }
@@ -294,17 +295,17 @@ impl Jv {
     /// The document as the parser's tree, for the decoder. A non-finite float becomes the text
     /// `NaN` or `inf`, which no type reads as a number (and `from_json` refuses), so it is an
     /// error only where it is used. Deeper than `MAX_DEPTH` is an error.
-    pub(crate) fn to_json(&self) -> Result<Json, String> {
+    pub(crate) fn to_json(&self, cap: usize) -> Result<Json, String> {
         let mut nodes = 0usize;
-        self.to_json_at(0, &mut nodes)
+        self.to_json_at(0, &mut nodes, cap)
     }
 
-    fn to_json_at(&self, depth: usize, nodes: &mut usize) -> Result<Json, String> {
+    fn to_json_at(&self, depth: usize, nodes: &mut usize, cap: usize) -> Result<Json, String> {
         if depth > MAX_DEPTH {
             return Err("json: the value is nested too deeply".into());
         }
         *nodes += 1;
-        if *nodes > MAX_NODES {
+        if *nodes > cap {
             return Err("json: the value has too many elements".into());
         }
         Ok(match self {
@@ -317,13 +318,13 @@ impl Jv {
             Jv::List(items) => Json::Arr(
                 items
                     .iter()
-                    .map(|v| v.to_json_at(depth + 1, nodes))
+                    .map(|v| v.to_json_at(depth + 1, nodes, cap))
                     .collect::<Result<_, _>>()?,
             ),
             Jv::Map(entries) => Json::Obj(
                 entries
                     .iter()
-                    .map(|(k, v)| Ok((k.clone(), v.to_json_at(depth + 1, nodes)?)))
+                    .map(|(k, v)| Ok((k.clone(), v.to_json_at(depth + 1, nodes, cap)?)))
                     .collect::<Result<_, String>>()?,
             ),
         })
@@ -497,8 +498,11 @@ impl HostType for Jv {
         // `print(v)` and `"{v}"` give the compact JSON text, `a == b` is `equals`: a host
         // class can customise both (`TypeBuilder::show` and `eq`).
         d.show(|this: &Jv| this.show());
-        d.eq(|a: &Jv, b: &Jv| a == b);
-        d.hash(|this: &Jv| this.hash64());
+        d.eq_cx(|cx: &Ctx, a: &Jv, b: &Jv| {
+            a.eq_checked(b, super::node_cap(cx))
+                .unwrap_or_else(|m| panic!("{m}"))
+        });
+        d.hash_cx(|cx: &Ctx, this: &Jv| this.hash64(super::node_cap(cx)));
         // The compact JSON text, as `json.encode(v)` writes it.
         d.method("to_json", [], |cx: &mut Ctx, this: &Jv| {
             super::encode_jv(this, Some(cx)).map_err(|m| super::Kind::Unsupported.error(m))
@@ -515,7 +519,7 @@ pub(crate) fn describe_accessors<T: Node>(d: &mut TypeBuilder<'_, T>) {
     // Structural equality, what `==` is too: see the module docs.
     d.method("equals", ["other"], |cx: &mut Ctx, this: &T, other: T| {
         this.jv()
-            .eq_checked(other.jv())
+            .eq_checked(other.jv(), super::node_cap(cx))
             .unwrap_or_else(|m| cx.raise(m))
     });
     // The number of items of a list or entries of a map; 0 for anything else.

@@ -1,0 +1,3 @@
+pub fn assert_ok(x: int) -> int { return x + 100 }
+
+pub fn twice() -> int { return assert_ok(1) * 2 }

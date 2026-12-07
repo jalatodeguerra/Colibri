@@ -91,6 +91,28 @@ try {
   problems.push(`extension.js does not parse: ${e.stderr}`);
 }
 
+// The TextMate grammar knows the reserved words of the lexer, and `use`, which is only a word
+// in a closure's capture list, and `Self` are not among them.
+const tokenSource = join(here, "../../crates/colibri-syntax/src/token.rs");
+if (existsSync(tokenSource)) {
+  const table = readFileSync(tokenSource, "utf8").split("pub(crate) const KEYWORDS")[1].split("];")[0];
+  const reserved = [...table.matchAll(/\("([a-z_]+)", TokenKind::/g)].map((m) => m[1]);
+  const grammar = JSON.parse(readFileSync(join(here, "syntaxes/colibri.tmLanguage.json"), "utf8"));
+  const wordLists = grammar.repository.keywords.patterns
+    .map((p) => p.match)
+    .map((m) => (m.match(/^\\b\(?([a-z_|]+)\)?\\b$/) ?? [])[1])
+    .filter(Boolean)
+    .flatMap((list) => list.split("|"));
+  const builtins = new Set(["some", "ok", "err"]);
+  // `var` is reserved only to be refused with a message; it is not a keyword to colour.
+  for (const word of reserved.filter((w) => w !== "var" && !builtins.has(w))) {
+    check(wordLists.includes(word), `the grammar does not colour the reserved word \`${word}\``);
+  }
+  check(!wordLists.includes("use"), "`use` is not a reserved word: the grammar may colour it only before `(`");
+  const primitives = grammar.repository.types.patterns[0].match;
+  check(!/\bSelf\b/.test(primitives), "`Self` is not a primitive type");
+}
+
 if (problems.length > 0) {
   console.error(problems.map((p) => `- ${p}`).join("\n"));
   process.exit(1);

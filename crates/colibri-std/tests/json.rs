@@ -3,9 +3,28 @@
 
 use colibri_runtime as colibri;
 
+// A memory limit needs the counting allocator.
+#[global_allocator]
+static ALLOC: colibri::CountingAlloc<std::alloc::System> =
+    colibri::CountingAlloc(std::alloc::System);
+
 fn run(source: &str) -> String {
     let out = colibri::SharedBuffer::new();
     let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
+    colibri_std::install(&mut vm).expect("installs");
+    vm.load_source("app/main.colibri", source)
+        .unwrap_or_else(|e| panic!("does not compile: {}", e.render(false)));
+    vm.run_main().expect("runs");
+    out.contents()
+}
+
+/// Like [`run`], under a memory limit.
+fn run_limited(source: &str) -> String {
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder()
+        .stdout(Box::new(out.clone()))
+        .memory_limit(1 << 30)
+        .build();
     colibri_std::install(&mut vm).expect("installs");
     vm.load_source("app/main.colibri", source)
         .unwrap_or_else(|e| panic!("does not compile: {}", e.render(false)));
@@ -361,7 +380,8 @@ fn main() {
 
 #[test]
 fn shared_dag_hits_node_limit_instead_of_hanging() {
-    let out = run(r#"import json
+    let out = run_limited(
+        r#"import json
 
 enum Tree { Leaf(int), Node(Tree, Tree) }
 
@@ -390,13 +410,15 @@ fn main() {
     print(json.encode(t).is_err())
     print(json.pretty(t).is_err())
 }
-"#);
+"#,
+    );
     assert_eq!(out, "true\ntrue\ntrue\ntrue\ntrue\n");
 
     // Two distinct 40-level shared DAGs fail cleanly on `==` and `.hash()` instead of hanging.
     for expr in ["a == b", "a.equals(b)", "a.hash() == 0"] {
         let mut vm = colibri::Vm::builder()
             .stdout(Box::new(std::io::sink()))
+            .memory_limit(1 << 30)
             .build();
         colibri_std::install(&mut vm).expect("installs");
         let src = format!(
@@ -419,6 +441,40 @@ fn main() {{
         let err = vm.run_main().expect_err("exceeds MAX_NODES").render(false);
         assert!(err.contains("too many elements"), "{expr}: {err}");
     }
+}
+
+/// With no memory limit there is no node cap: a flat list of more than a million elements
+/// encodes, compares, hashes and converts.
+#[test]
+fn no_node_cap_without_a_memory_limit() {
+    let src = r#"import json
+
+fn main() {
+    let mut items: List[json.Value] = []
+    for i in 0..1100000 {
+        items.push(json.Value.int(i))
+    }
+    let a = json.Value.list(items)
+    let b = json.Value.list(items)
+    print((json.encode(a) or "").len() > 1000000)
+    print((a.to_json() or "").len() > 1000000)
+    print(a == b)
+    print(a.equals(b))
+    print(a.hash() == b.hash())
+    let mut ints: List[int] = []
+    for i in 0..1100000 {
+        ints.push(i)
+    }
+    print((json.encode(ints) or "").len() > 1000000)
+}
+"#;
+    assert_eq!(run(src), "true\ntrue\ntrue\ntrue\ntrue\ntrue\n");
+    // The cap is still there under a limit.
+    let out = run_limited(&src.replace("print(", "print(true || ").replace(
+        "true || (json.encode(a) or \"\").len() > 1000000",
+        "json.encode(a).is_err()",
+    ));
+    assert!(out.starts_with("true\n"), "{out}");
 }
 
 #[test]
