@@ -224,7 +224,7 @@ pub use host::{HostFault, HostFn, Plain, RawHostFn, Registration, WithCtx};
 pub use iface::{DefaultValue, Interface};
 pub use reload::{ReloadOptions, ReloadOutcome};
 pub use render::{render_diagnostic, render_diagnostics};
-pub use repl::{Repl, ReplError, ReplOutput, ReplValue};
+pub use repl::{Repl, ReplError, ReplErrorKind, ReplOutput, ReplValue};
 pub use types::{EnumVariantDesc, SigDesc, TypeDesc, TypeRegistry, VariantPayloadDesc};
 pub use vm::{
     DEFAULT_MAX_BACKGROUND_OPERATIONS, DEFAULT_MAX_CALL_DEPTH, HostModule, Module, SessionCheck,

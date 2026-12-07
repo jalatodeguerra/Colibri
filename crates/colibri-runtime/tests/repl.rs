@@ -206,3 +206,146 @@ fn vars_lists_bindings_and_excludes_last() {
     r.reset().unwrap();
     assert_eq!(r.vars().unwrap(), Vec::<(String, String)>::new());
 }
+
+// ---- Structured errors (ReplError::kind / message / span) ----
+
+use colibri::ReplErrorKind as Kind;
+
+#[test]
+fn an_entry_that_is_not_whole_yet_is_incomplete() {
+    let (mut r, _) = repl();
+    for input in ["foo(1,", "1 +", "let x = [1, 2", "@when(true)"] {
+        assert!(!colibri::Repl::is_complete(input), "{input}");
+        let e = r.eval(input).unwrap_err();
+        assert_eq!(e.kind(), Kind::Incomplete, "{input}: {e}");
+        assert!(!e.message().is_empty(), "{input}");
+    }
+}
+
+#[test]
+fn a_parse_error_is_syntax_with_its_place() {
+    let (mut r, _) = repl();
+    // A closed bracket that is not allowed there: whole, but it does not parse.
+    let e = r.eval("let x = 1\nlet = 2").unwrap_err();
+    assert_eq!(e.kind(), Kind::Syntax, "{e}");
+    assert_eq!(e.span().map(|s| s.0), Some(2), "{e}");
+    assert!(!e.message().contains('\n') && !e.message().contains("<repl>"));
+    assert!(e.rendered().contains("<repl>"), "{}", e.rendered());
+    // An unterminated one-line string is a lexical error of a whole entry.
+    let e = r.eval("let s = \"abc").unwrap_err();
+    assert_eq!(e.kind(), Kind::Syntax, "{e}");
+    assert_eq!(e.span(), Some((1, 9)));
+}
+
+#[test]
+fn a_type_error_is_check_with_the_place_in_the_entry_and_nothing_ran() {
+    let (mut r, out) = repl();
+    let e = r
+        .eval("fn id(x: int) -> int { return x }\nlet n: int = \"s\"\nprint(\"ran\")")
+        .unwrap_err();
+    assert_eq!(e.kind(), Kind::Check, "{e}");
+    assert_eq!(e.message(), "expected `int`, found `str`");
+    assert_eq!(e.span(), Some((2, 14)), "{e}");
+    assert!(!out.contents().contains("ran"));
+    // The text of the first line of the rendering is the message.
+    assert!(e.rendered().contains(e.message()), "{}", e.rendered());
+    assert_eq!(e.to_string(), e.rendered().trim_end());
+    // A name that is not defined, in an expression entry.
+    let e = r.eval("  nothing_here + 1").unwrap_err();
+    assert_eq!(e.kind(), Kind::Check);
+    assert_eq!(e.span(), Some((1, 3)), "{e}");
+    // A type cannot be defined twice: a refusal of the whole entry, with no place.
+    r.eval("struct P { x: int }").unwrap();
+    let e = r.eval("struct P { y: int }").unwrap_err();
+    assert_eq!(e.kind(), Kind::Check);
+    assert_eq!(e.span(), None);
+    assert!(e.message().contains("already defined"), "{}", e.message());
+}
+
+#[test]
+fn the_place_is_in_the_entry_not_in_its_piece() {
+    let (mut r, _) = repl();
+    // The second `let` after a statement starts a second piece: its error is on line 3 of the
+    // entry, not line 1 of the piece.
+    let e = r.eval("let a = 1\nprint(a)\nlet b: str = 5").unwrap_err();
+    assert_eq!(e.kind(), Kind::Check, "{e}");
+    assert_eq!(e.span(), Some((3, 14)), "{e}");
+    // The first piece stays.
+    assert_eq!(r.eval("a").unwrap().as_deref(), Some("= 1 : int"));
+    // Columns count characters (in bytes the `"x"` would be at 30, the `[` at 18).
+    let e = r.eval("let t = \"éé\"; let u: int = \"x\"").unwrap_err();
+    assert_eq!(e.kind(), Kind::Check);
+    assert_eq!(e.span(), Some((1, 28)), "{e}");
+    let e = r.eval("\"ééé\".len() + [0][5]").unwrap_err();
+    assert_eq!(e.kind(), Kind::Runtime, "{e}");
+    assert_eq!(e.span(), Some((1, 15)), "{e}");
+}
+
+#[test]
+fn a_panic_is_runtime_with_its_message_and_place() {
+    let (mut r, _) = repl();
+    let e = r.eval("let xs: List[int] = []\nxs[3]").unwrap_err();
+    assert_eq!(e.kind(), Kind::Runtime, "{e}");
+    assert!(!e.message().starts_with("panic"), "{}", e.message());
+    assert!(!e.message().contains('\n'));
+    assert!(e.rendered().contains(e.message()), "{}", e.rendered());
+    assert_eq!(e.span().map(|s| s.0), Some(2), "{e}");
+    // A statement entry too, and an entry with a closure keeps its place.
+    let e = r.eval("let f = fn() { panic(\"boom\") }\nf()").unwrap_err();
+    assert_eq!(e.kind(), Kind::Runtime, "{e}");
+    assert_eq!(e.message(), "boom");
+    let e = r.eval("panic(\"later\")").unwrap_err();
+    assert_eq!(e.message(), "later");
+    assert_eq!(e.span(), Some((1, 1)), "{e}");
+    // The session still works.
+    assert_eq!(r.eval("1 + 1").unwrap().as_deref(), Some("= 2 : int"));
+}
+
+#[test]
+fn a_failing_coroutine_is_runtime_without_a_place() {
+    let (mut r, _) = repl();
+    r.eval("fn bad() { panic(\"late\") }").unwrap();
+    r.eval("go bad()").unwrap();
+    let e = r.run_due().unwrap_err();
+    assert_eq!(e.kind(), Kind::Runtime, "{e}");
+    assert_eq!(e.message(), "late");
+    assert_eq!(e.span(), None);
+    assert!(e.rendered().contains("late"));
+}
+
+#[test]
+fn type_of_and_load_report_kinds_too() {
+    let (mut r, _) = repl();
+    let e = r.type_of("1 +").unwrap_err();
+    assert_eq!(e.kind(), Kind::Incomplete, "{e}");
+    let e = r.type_of("  1 + \"a\"").unwrap_err();
+    assert_eq!(e.kind(), Kind::Check, "{e}");
+    assert_eq!(e.span().map(|s| s.0), Some(1), "{e}");
+    let e = r.load("fn g() -> int { return \"s\" }").unwrap_err();
+    assert_eq!(e.kind(), Kind::Check, "{e}");
+    assert_eq!(e.span().map(|s| s.0), Some(1), "{e}");
+}
+
+#[test]
+fn a_cancelled_run_is_cancelled_and_the_session_stays_usable() {
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder().stdout(Box::new(out)).build();
+    let handle = vm.cancel_handle();
+    let mut r = colibri::Repl::new(vm).unwrap();
+    let canceller = {
+        let handle = handle.clone();
+        std::thread::spawn(move || {
+            // A cancel only counts while a run is in progress: keep asking until it is.
+            let start = std::time::Instant::now();
+            while !handle.cancel() && start.elapsed() < std::time::Duration::from_secs(20) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        })
+    };
+    let e = r.eval("let mut i = 0\nwhile true { i += 1 }").unwrap_err();
+    canceller.join().unwrap();
+    assert_eq!(e.kind(), Kind::Cancelled, "{e}");
+    assert_eq!(e.message(), "the run was cancelled");
+    assert!(e.rendered().contains("cancelled"), "{}", e.rendered());
+    assert_eq!(r.eval("2 + 2").unwrap().as_deref(), Some("= 4 : int"));
+}

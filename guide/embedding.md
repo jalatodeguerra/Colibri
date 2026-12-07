@@ -322,7 +322,7 @@ Every entry returns `Result<_, colibri::Error>`. The variants that matter in pra
 | `MainReturnedErr { message }` | `main` returned `err(..)` |
 | `FnNotFound`, `SignatureMismatch` | `get_fn` found no such function, or the Rust types do not match |
 | `BudgetExhausted { .. }`, `MemoryLimit { .. }` | the limits below |
-| `Cancelled { .. }` | the host cancelled the run with a `CancelHandle` ([below](#cancelling-a-run)) |
+| `Cancelled { .. }` | the host cancelled the run with a `CancelHandle` ([below](#cancelling-a-run)); `Error::cancelled()` builds the same error for a host that stops a run itself |
 
 A panic leaves the `Vm` usable: the next call works. The script's state (module-level `let mut`s,
 host objects) is whatever it was when the panic happened, so a host that cares can reload.
@@ -636,6 +636,24 @@ call it, or calls `install_with` and a `StdConfig` that decides what the clock, 
 the environment and the random seed look like to scripts (which makes a test hermetic). The
 built-in types, `List`, `Map`, `str` and the rest, need no installation.
 
+**Without the network client.** `colibri-std` has one cargo feature, `http`, on by default: the
+`http` module (a blocking HTTP and HTTPS client). It is the only part of the standard library that
+needs TLS, and with it come `ureq`, `rustls` and `ring`, which compiles C: a crate that embeds
+`colibri-std` cannot `cargo check --target x86_64-pc-windows-msvc` from Linux without that
+system's C toolchain. A host that gives scripts no `http` writes
+
+```toml
+colibri-std = { version = "0.1", default-features = false }
+colibri-lsp = { version = "0.1", default-features = false }  # if it embeds `colibri_lsp::Analysis` too
+```
+
+and gets the rest of the standard library, `net` and `httpd` (plain TCP) included, with no TLS
+crate in its tree. `import http` is then the error of any module that does not exist (the same as
+in a web build, where the modules that reach the machine are left out), and `colibri_std::MODULES`
+and `colibri_std::interfaces()` do not list it. The `colibri` tool and the project runners keep the
+feature on. (`cargo tree -p colibri-std --no-default-features` shows the tree without it; CI keeps it free of `ureq`,
+`rustls` and `ring`.)
+
 The process's signals stay with the host. A script's `os.interrupted()` (a channel of Ctrl-C and
 `SIGTERM`, see [the tools](tools.md#stopping-a-program-ctrl-c-and-sigterm)) installs no handler
 unless the config says `signals: colibri_std::SignalMode::Process`, which is what the `colibri`
@@ -717,8 +735,14 @@ instead of porting it. `Repl::new(vm)` starts a session on a `Vm` (build the `Vm
 functions and modules the console should reach), and `eval(entry)` runs one entry:
 
 - an entry that is one expression gives `Some("= 3 : int")`; any other entry gives `None`;
-- an error comes back as a `ReplError` whose text is the rendered diagnostics, pointing into what
-  was typed. An entry runs top to bottom in pieces (a `let` that follows a statement starts a new
+- an error comes back as a `ReplError` whose `rendered()` text (and `Display`) is the rendered
+  diagnostics, pointing into what was typed. To point at the entry in your own UI, it also has
+  `kind()` (`Incomplete`, `Syntax`, `Check`, `Runtime` or `Cancelled`, a `#[non_exhaustive]`
+  enum: an entry that is not whole yet, text that does not parse, a refusal of the checker, a
+  failure while it ran, a run the host cancelled), `message()` (the first error's message, one
+  line, with no place or prefix) and `span()` (`Some((line, column))`, both 1-based and in the
+  text you passed, or `None` when the error is not at a place of it). A host that stops a run
+  itself, between steps, reports the engine's own error with `Error::cancelled()`. An entry runs top to bottom in pieces (a `let` that follows a statement starts a new
   one, so that it sees what the statement did), and a failure stops it there: the pieces before
   keep what they defined and did, and only the failing piece is dropped;
 - warnings are in `ReplOutput::notes` and come first in `eval`'s text; `set_warning_sink` gets them
@@ -800,6 +824,19 @@ character is moved back to its start). `position_of(source, offset)` and `offset
 column)` convert to and from the zero-based line and UTF-16 column the protocol and most editor
 widgets count. The results are plain Rust types (`Diagnostic`, `Hover`, `Completion`) with no protocol type in
 them. `colibri lsp` uses the same functions.
+
+A `Completion` has the `label` shown in the list, the `kind` (the protocol's kinds, `Constant` and
+`Value` among them, so icons match an editor's), the `detail`, `sort_text`, `deprecated`, and
+`insert_text` with `insert_format` (`PlainText` or `Snippet`) for the text to insert when it is not
+the label (`None` means the label; the server offers plain names today, so it is `None` until it
+offers more). An `Analysis` is `Send`: make it on one thread and use it on another (not at the
+same time), or keep it behind a `Mutex`. Checking recurses with the nesting of the source and
+counts the native stack it uses: it stops with a diagnostic at `Options::stack_budget` (1 MiB by
+default). That fits a thread Rust spawns (2 MiB) and the main thread on Linux and macOS (8 MiB);
+the main thread on Windows has 1 MiB in all, and a thread made outside Rust can have less (512 KiB
+on macOS), so there lower the budget well under what the thread has, or check on a thread of your
+own. To check deeper programs raise the budget and run on a thread with that much stack to spare
+(`colibri` checks on a 256 MiB thread with a 240 MiB budget).
 
 ## Running a script's tests from the host
 

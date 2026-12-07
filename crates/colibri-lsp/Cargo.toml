@@ -6,10 +6,17 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["http"]
+# The standard library's `http` module (`colibri-std/http`): it is what pulls in TLS, which
+# compiles C. A host that embeds the analysis (`colibri_lsp::Analysis`) and does not give scripts
+# `http` writes `default-features = false`; `import http` is then an unknown module.
+http = ["colibri-std/http"]
+
 [dependencies]
 colibri-syntax = { path = "../colibri-syntax" }
 colibri-check = { path = "../colibri-check" }
-colibri-std = { path = "../colibri-std" }
+colibri-std = { path = "../colibri-std", default-features = false }
 lsp-server = "0.7"
 lsp-types = "0.97"
 serde = "1"

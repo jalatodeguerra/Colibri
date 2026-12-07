@@ -586,3 +586,25 @@ fn join_result_does_not_turn_the_cancel_into_a_value() {
     assert!(start.elapsed() < PROMPT, "took {:?}", start.elapsed());
     assert_eq!(out.contents(), "");
 }
+
+#[test]
+fn error_cancelled_is_the_error_the_engine_gives_between_ticks() {
+    // The engine's own error for a cancel that arrives while the event loop sleeps.
+    let mut vm = vm("fn job() {\n    wait(30)\n}\nfn main() {\n    go job()\n}\n");
+    let handle = vm.cancel_handle();
+    vm.run_main().unwrap();
+    let thread = cancel_later(&handle, Duration::from_millis(100));
+    let engine = vm.run_event_loop().unwrap_err();
+    thread.join().unwrap();
+    let host = colibri::Error::cancelled();
+    assert!(
+        matches!(engine, colibri::Error::Cancelled { .. }),
+        "{engine:?}"
+    );
+    assert!(matches!(host, colibri::Error::Cancelled { .. }), "{host:?}");
+    // Same place (none), same stack (empty), same notes (none).
+    assert_eq!(format!("{engine:?}"), format!("{host:?}"));
+    assert_eq!(engine.to_string(), host.to_string());
+    assert_eq!(engine.render(false), host.render(false));
+    assert_eq!(host.render(false), "error: the run was cancelled\n");
+}

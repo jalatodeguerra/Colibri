@@ -241,11 +241,7 @@ impl Vm {
     /// between ticks).
     fn cancelled_between_ticks(&self) -> Result<(), Error> {
         if self.engine.core().host_cancel_requested() {
-            return Err(Error::Cancelled {
-                location: None,
-                stack: Vec::new(),
-                notes: Vec::new(),
-            });
+            return Err(Error::cancelled());
         }
         Ok(())
     }

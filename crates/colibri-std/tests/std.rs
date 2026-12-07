@@ -153,18 +153,21 @@ const GATED: &[(&str, &str, &str, colibri::Cap)] = &[
     ),
     ("io", "io.read_line", "io.read_line()", colibri::Cap::Os),
     ("io", "io.read_all", "io.read_all()", colibri::Cap::Os),
+    #[cfg(feature = "http")]
     (
         "http",
         "http.get",
         "http.get(\"http://x\")",
         colibri::Cap::Net,
     ),
+    #[cfg(feature = "http")]
     (
         "http",
         "http.post",
         "http.post(\"http://x\", \"b\")",
         colibri::Cap::Net,
     ),
+    #[cfg(feature = "http")]
     (
         "http",
         "http.request",
@@ -1434,6 +1437,7 @@ fn every_failing_module_declares_its_error_enum_and_keeps_the_erased_signatures(
             "fs",
             "enum Error { NotFound, PermissionDenied, AlreadyExists, NotADirectory, IsADirectory, DirectoryNotEmpty, InvalidData, Closed, WrongMode, Other }",
         ),
+        #[cfg(feature = "http")]
         (
             "http",
             "enum Error { Timeout, Connect, Dns, Tls, InvalidUrl, TooLarge, Closed, LineTooLong, InvalidData, UnexpectedEnd, Other }",
@@ -1495,8 +1499,16 @@ fn the_error_enums_check_without_a_vm() {
         caps: colibri::CapSet::all(),
         ..colibri::CheckConfig::default()
     };
-    let source = "import fs\nimport http\nfn kind(e: Error) -> str {\n    if e.is[fs.Error]() { return \"fs\" }\n    match e.as[http.Error]() {\n        some(k) => return \"{k}\"\n        none => return \"other\"\n    }\n}\nfn main() {\n    print(kind(error(\"x\")))\n    print(fs.Error.NotFound == fs.Error.NotFound)\n}\n";
-    let report = colibri::check_source_with("a.colibri", source, &config);
+    // `http` when this build has it; else another module with an `Error` of its own.
+    let other = if cfg!(feature = "http") {
+        "http"
+    } else {
+        "process"
+    };
+    let source = format!(
+        "import fs\nimport {other}\nfn kind(e: Error) -> str {{\n    if e.is[fs.Error]() {{ return \"fs\" }}\n    match e.as[{other}.Error]() {{\n        some(k) => return \"{{k}}\"\n        none => return \"other\"\n    }}\n}}\nfn main() {{\n    print(kind(error(\"x\")))\n    print(fs.Error.NotFound == fs.Error.NotFound)\n}}\n"
+    );
+    let report = colibri::check_source_with("a.colibri", &source, &config);
     assert!(!report.has_errors(), "{}", report.render(false));
 }
 
@@ -2344,4 +2356,14 @@ fn main() -> Result[()] {{
          true\n\
          true\n"
     );
+}
+
+#[test]
+fn the_http_feature_decides_whether_http_is_a_module() {
+    // `default-features = false` leaves `http` (and `ureq`, `rustls`) out: see `no_http.rs`.
+    assert_eq!(MODULES.contains(&"http"), cfg!(feature = "http"));
+    let has_http_interface = colibri_std::interfaces()
+        .iter()
+        .any(|i| i.canonical_text().contains("module = \"std.http\""));
+    assert_eq!(has_http_interface, cfg!(feature = "http"));
 }

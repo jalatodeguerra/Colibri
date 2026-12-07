@@ -1,6 +1,8 @@
 //! `http` against a server inside the test process (127.0.0.1, an ephemeral port): no test
 //! touches the real network. The server is a few lines of hand-written HTTP/1.1.
 
+#![cfg(feature = "http")]
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;

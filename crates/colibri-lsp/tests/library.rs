@@ -193,3 +193,108 @@ fn completions_are_plain_values() {
     assert_eq!(item.detail.as_deref(), Some("fn double(n: int) -> int"));
     assert!(!item.deprecated);
 }
+
+#[test]
+fn an_analysis_is_send_and_works_on_another_thread() {
+    fn assert_send<T: Send>() {}
+    assert_send::<Analysis>();
+    let mut a = host();
+    let src = "let x: int = host_answer()\nprint(x)\n";
+    assert!(a.diagnostics(src).is_empty());
+    // Moved to another thread, with what it has cached, and back.
+    let a = std::thread::spawn(move || {
+        assert!(a.diagnostics(src).is_empty());
+        let hover = a.hover(src, src.find("host_answer").unwrap()).unwrap();
+        assert!(hover.markdown.contains("host_answer"), "{}", hover.markdown);
+        let items = a.completions("let y = host_", "let y = host_".len());
+        assert!(items.iter().any(|i| i.label == "host_answer"));
+        a
+    })
+    .join()
+    .unwrap();
+    let mut a = a;
+    assert!(a.diagnostics(src).is_empty());
+}
+
+/// A program with every sort of name a completion can offer.
+const KINDS_SOURCE: &str = "\
+import physics
+import math
+import time
+import process
+import json
+
+const LIMIT = 10
+struct Point { x: int, y: int }
+enum Shape { Circle(float), Square }
+interface Named { fn name(self) -> str }
+type Alias = Point
+fn id[T](v: T) -> T {
+    let local: T = v
+    return local
+}
+fn area(s: Shape) -> float {
+    let p = Point { x: 1, y: 2 }
+    let m = [1, 2, 3]
+    let k: Shape = Shape.Square
+    print(\"{p.x} {m.len()} {math.PI} {physics.gravity()} {LIMIT} {k}\")
+    return 0.0
+}
+fn main() {
+    let r: process.Output? = none
+    let d = time.now()
+    let e: json.Value? = none
+    print(\"{r.is_some()} {d} {e.is_some()}\")
+    let shape: Shape = Shape.Circle(1.0)
+    let z: Alias = Point { x: 3, y: 4 }
+    let n = id(5)
+    print(\"{area(shape)} {z.y} {n}\")
+}
+";
+
+#[test]
+fn every_kind_the_server_offers_has_a_kind_of_its_own() {
+    use colibri_lsp::CompletionKind as K;
+    let mut a = host();
+    assert!(
+        a.diagnostics(KINDS_SOURCE)
+            .iter()
+            .all(|d| d.severity != Severity::Error),
+        "{:?}",
+        a.diagnostics(KINDS_SOURCE)
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    let mut other = Vec::new();
+    for offset in 0..=KINDS_SOURCE.len() {
+        if !KINDS_SOURCE.is_char_boundary(offset) {
+            continue;
+        }
+        for item in a.completions(KINDS_SOURCE, offset) {
+            if item.kind == K::Other {
+                other.push((offset, item.label.clone()));
+            }
+            seen.insert(format!("{:?}", item.kind));
+        }
+    }
+    assert!(other.is_empty(), "kinds that map to Other: {other:?}");
+    // The sweep reaches the kinds the server builds items with (`completion.rs`); a type
+    // parameter's is covered by the mapping test in `library.rs`.
+    for kind in [
+        K::Keyword,
+        K::Variable,
+        K::Function,
+        K::Method,
+        K::Field,
+        K::Module,
+        K::Struct,
+        K::Class,
+        K::Enum,
+        K::EnumMember,
+        K::Interface,
+    ] {
+        assert!(
+            seen.contains(&format!("{kind:?}")),
+            "{kind:?} not seen: {seen:?}"
+        );
+    }
+}
