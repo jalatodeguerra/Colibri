@@ -6,7 +6,7 @@
 //! On Windows, and only there, `\` is a separator on input too, in every function: a path that
 //! comes from outside (a command-line argument, an environment variable, a config file, a
 //! model's tool call) is often spelled the system's way, and `path.is_absolute("C:\dir")`
-//! is true, `path.join("D:/work", "C:\dir")` is `C:/dir`. The `\?\` prefix of a verbatim path
+//! is true, `path.join("D:/work", "C:\dir")` is `C:/dir`. The `\\?\` prefix of a verbatim path
 //! is dropped (`\\?\C:\x` is `C:/x`, `\\?\UNC\h\s\x` is `//h/s/x`). On Unix `\` is an
 //! ordinary character of a name and nothing changes. `path.from_native` makes the conversion
 //! explicit (on Unix it changes nothing), and `path.to_native` is its reverse for a path that goes
