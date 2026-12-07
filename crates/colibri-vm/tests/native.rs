@@ -1,7 +1,7 @@
 //! The native tier (`--features native`) against the interpreter: the same output, panic, trace
 //! and budget steps, with the native code really entered (a run that never left the interpreter
 //! would pass any comparison).
-#![cfg(feature = "native")]
+#![cfg(native_tier)]
 
 use colibri_vm::{NativeMode, NativeStats, Options, Outcome, compile_source, run_source_native};
 

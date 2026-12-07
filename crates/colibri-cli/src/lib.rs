@@ -66,48 +66,111 @@ static NATIVE_MODE: std::sync::OnceLock<colibri_runtime::NativeMode> = std::sync
 
 /// Sets the mode of the native tier for this process (`--native`); `main` calls it once, before
 /// anything is run. Without the flag, the environment variable `COLIBRI_NATIVE` (`off`, `auto` or
-/// `always`) decides: only the command line tool reads it, a library user's `Vm` never does.
+/// `always`) decides, and without that the mode is `auto` when this `colibri` has the native tier
+/// ([`NATIVE_AVAILABLE`]) and `off` when it does not. Only the command line tool reads the
+/// environment variable and has this default: a library user's `Vm` never does (its mode is `off`
+/// unless the `VmBuilder` is asked).
 pub fn set_native(mode: Option<colibri_runtime::NativeMode>) {
     if let Some(mode) = mode {
         let _ = NATIVE_MODE.set(mode);
     }
 }
 
-/// The mode the command line or the environment asks for, `None` when neither does (the machine
-/// then keeps its own default, which the test suites set through `COLIBRI_TEST_NATIVE`). `--native`
-/// in a build without the native tier is an error; the environment variable only warns, so that
-/// it does not stop a default build from running anything.
-pub fn native_mode() -> Option<colibri_runtime::NativeMode> {
+/// Why the mode of the native tier cannot be had.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NativeError {
+    /// `--native=auto` or `=always` in a `colibri` without the native tier.
+    Unavailable,
+    /// `COLIBRI_NATIVE` is none of `off`, `auto` and `always`.
+    BadEnv(String),
+}
+
+/// What [`resolve_native`] decided.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NativeChoice {
+    pub mode: colibri_runtime::NativeMode,
+    /// `COLIBRI_NATIVE` asked for the tier and there is none: the mode is `off` and a warning is due.
+    pub env_unavailable: bool,
+}
+
+/// The mode of the native tier: the flag first, then the environment variable (`env`, the text of
+/// `COLIBRI_NATIVE`), then the default, which is `auto` when the tier is built (`available`) and
+/// `off` when it is not. `--native` in a build without the tier is an error; the environment
+/// variable only warns, so that it does not stop a build without the tier from running anything.
+pub fn resolve_native(
+    flag: Option<colibri_runtime::NativeMode>,
+    env: Option<&str>,
+    available: bool,
+) -> Result<NativeChoice, NativeError> {
     use colibri_runtime::NativeMode;
-    if let Some(mode) = NATIVE_MODE.get() {
-        if *mode != NativeMode::Off && !colibri_runtime::NATIVE_AVAILABLE {
+    let choice = |mode| NativeChoice {
+        mode,
+        env_unavailable: false,
+    };
+    if let Some(mode) = flag {
+        if mode != NativeMode::Off && !available {
+            return Err(NativeError::Unavailable);
+        }
+        return Ok(choice(mode));
+    }
+    let mode = match env {
+        None => {
+            return Ok(choice(if available {
+                NativeMode::Auto
+            } else {
+                NativeMode::Off
+            }));
+        }
+        Some("always") => NativeMode::Always,
+        Some("auto") => NativeMode::Auto,
+        Some("off") => NativeMode::Off,
+        Some(other) => return Err(NativeError::BadEnv(other.to_string())),
+    };
+    if mode != NativeMode::Off && !available {
+        return Ok(NativeChoice {
+            mode: NativeMode::Off,
+            env_unavailable: true,
+        });
+    }
+    Ok(choice(mode))
+}
+
+/// The mode of the native tier this process runs with (see [`resolve_native`] for the order). It is
+/// `None` only when neither the command line nor `COLIBRI_NATIVE` asks and a test suite has set the
+/// machine's mode through `COLIBRI_TEST_NATIVE` (`native-test-env`): that hook then stays in force.
+pub fn native_mode() -> Option<colibri_runtime::NativeMode> {
+    let flag = NATIVE_MODE.get().copied();
+    let env = std::env::var("COLIBRI_NATIVE").ok();
+    if flag.is_none()
+        && env.is_none()
+        && cfg!(feature = "native-test-env")
+        && std::env::var_os("COLIBRI_TEST_NATIVE").is_some()
+    {
+        return None;
+    }
+    match resolve_native(flag, env.as_deref(), colibri_runtime::NATIVE_AVAILABLE) {
+        Ok(choice) => {
+            if choice.env_unavailable {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    eprintln!(
+                        "warning: COLIBRI_NATIVE is set, but this `colibri` was built without the native tier"
+                    );
+                });
+            }
+            Some(choice.mode)
+        }
+        Err(NativeError::Unavailable) => {
             eprintln!(
                 "error: this `colibri` was built without the native tier (the `native` feature)"
             );
             std::process::exit(2);
         }
-        return Some(*mode);
-    }
-    let mode = match std::env::var("COLIBRI_NATIVE").as_deref() {
-        Ok("always") => NativeMode::Always,
-        Ok("auto") => NativeMode::Auto,
-        Ok("off") => NativeMode::Off,
-        Err(_) => return None,
-        Ok(other) => {
+        Err(NativeError::BadEnv(other)) => {
             eprintln!("error: COLIBRI_NATIVE must be `off`, `auto` or `always`, not `{other}`");
             std::process::exit(2);
         }
-    };
-    if mode != NativeMode::Off && !colibri_runtime::NATIVE_AVAILABLE {
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        WARNED.call_once(|| {
-            eprintln!(
-                "warning: COLIBRI_NATIVE is set, but this `colibri` was built without the native tier"
-            );
-        });
-        return Some(NativeMode::Off);
     }
-    Some(mode)
 }
 
 /// A `Vm` builder set up for a thread made by [`on_big_stack`].

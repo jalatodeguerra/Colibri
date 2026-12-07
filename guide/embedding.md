@@ -498,6 +498,16 @@ fails at once with a panic that names the limit, see [tasks](tasks.md#the-limit-
 and `feature("name")` and `release()`, which decide `@when` conditions as `--feature` and
 `--release` do.
 
+## The native tier
+
+The `colibri` command compiles hot code to machine code by default (see
+[the tools](tools.md#the-native-tier---native)). A `Vm` in your program does not: its mode is
+`NativeMode::Off`, and the `colibri-runtime` crate has no `native` feature on unless you turn it on
+(`features = ["native"]`). Even then a `Vm` stays in the interpreter until you ask with
+`VmBuilder::native(NativeMode::Auto)` (or `Always`); the library reads no environment variable. The
+tier needs x86_64 or aarch64 and is not built on the web or on Windows aarch64 and macOS x86_64:
+`colibri_runtime::NATIVE_AVAILABLE` says whether this build has it, and `native` then has no effect.
+
 ## Cancelling a run
 
 A block the user cancels, or one that runs too long, is stopped from another thread with a

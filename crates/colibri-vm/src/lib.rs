@@ -15,9 +15,6 @@
 // host functions that wait, vm-plan §3.2) are the only places that are allowed to use it.
 #![deny(unsafe_code)]
 
-#[cfg(all(feature = "native", not(target_pointer_width = "64")))]
-compile_error!("the `native` feature needs a 64-bit target");
-
 pub mod bytecode;
 mod calls;
 #[allow(unsafe_code)]
@@ -37,7 +34,7 @@ mod leaf;
 mod load;
 mod machine;
 mod mutex;
-#[cfg(feature = "native")]
+#[cfg(native_tier)]
 #[allow(unsafe_code)]
 mod native;
 mod patterns;
@@ -62,13 +59,13 @@ pub use embed::SessionUndo;
 pub use fiber::VmFiber;
 pub use host::{HostClassHooks, HostFault, HostImpl};
 pub use load::EntryPart;
-#[cfg(not(feature = "native"))]
+#[cfg(not(native_tier))]
 #[doc(hidden)]
 pub use machine::native_totals;
 pub use machine::{
     DEFAULT_NATIVE_STACK_BUDGET, Machine, NATIVE_AVAILABLE, NativeMode, NativeStats,
 };
-#[cfg(feature = "native")]
+#[cfg(native_tier)]
 #[doc(hidden)]
 pub use native::native_totals;
 pub use profile::{PROFILE_SLICE, Profile, ProfileSample, ProfileWeight};

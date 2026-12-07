@@ -171,6 +171,10 @@ impl RuntimeEngine for VmEngine {
         self.machine.set_native(mode);
     }
 
+    fn native_stats(&self) -> colibri_vm::NativeStats {
+        self.machine.native_stats()
+    }
+
     fn load(&mut self, program: &Program) {
         self.machine.load(program);
     }

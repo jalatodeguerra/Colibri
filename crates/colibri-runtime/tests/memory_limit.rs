@@ -207,11 +207,11 @@ fn vm_with(
     if let Some(limit) = limit {
         b = b.memory_limit(limit);
     }
-    #[cfg(feature = "native")]
+    #[cfg(native_tier)]
     if let Some(mode) = native {
         b = b.native(mode);
     }
-    #[cfg(not(feature = "native"))]
+    #[cfg(not(native_tier))]
     let _ = native;
     let mut vm = b.build();
     vm.register_fn("stash", |n: i64| {
@@ -870,7 +870,7 @@ fn every_reserve_site_refuses_before_it_allocates() {
 /// outside the program's account, so that when a chunk gets hot cannot decide whether a run stays
 /// under its limit. `count` allocates nothing, so a limit a few KiB above the `Vm`'s own
 /// bookkeeping is far below what compiling it takes.
-#[cfg(feature = "native")]
+#[cfg(native_tier)]
 #[test]
 fn compiling_for_the_native_tier_is_not_charged_to_the_program() {
     let (plain, _) = vm_with(None, None);
@@ -901,7 +901,7 @@ fn compiling_for_the_native_tier_is_not_charged_to_the_program() {
 /// entry once warmed) hits the memory limit in the innermost: the allocating helper declines under
 /// a limit, native code leaves, and the error's stack names the three frames and the entry, as it
 /// does without native code.
-#[cfg(feature = "native")]
+#[cfg(native_tier)]
 #[test]
 fn a_memory_limit_hit_in_a_compiled_callee_reports_the_whole_chain() {
     let run = |mode| {

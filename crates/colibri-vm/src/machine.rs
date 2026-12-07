@@ -58,7 +58,7 @@ pub struct NativeStats {
 }
 
 /// Whether this build has the native tier.
-pub const NATIVE_AVAILABLE: bool = cfg!(feature = "native");
+pub const NATIVE_AVAILABLE: bool = cfg!(native_tier);
 
 /// A body and its chunk, compiled the first time it is called.
 pub(crate) struct Slot {
@@ -169,7 +169,7 @@ pub struct Machine {
     #[cfg(test)]
     pub(crate) print_hook: Option<PrintHook>,
     /// The native tier: its mode, the machine code of the current generation, its counters.
-    #[cfg(feature = "native")]
+    #[cfg(native_tier)]
     pub(crate) native: crate::native::NativeState,
 }
 
@@ -213,18 +213,18 @@ impl Machine {
             scratch: String::new(),
             #[cfg(test)]
             print_hook: None,
-            #[cfg(feature = "native")]
+            #[cfg(native_tier)]
             native: crate::native::NativeState::from_env(),
         }
     }
 
     /// Without the `native` feature there is no native tier: the mode is ignored.
-    #[cfg(not(feature = "native"))]
+    #[cfg(not(native_tier))]
     pub fn set_native(&mut self, _mode: NativeMode) {}
 
     /// The counters of the native tier (all zero without the `native` feature).
     #[doc(hidden)]
-    #[cfg(not(feature = "native"))]
+    #[cfg(not(native_tier))]
     pub fn native_stats(&self) -> NativeStats {
         NativeStats::default()
     }
@@ -300,7 +300,7 @@ impl Machine {
     fn load_as(&mut self, program: &Program, worker: bool) {
         self.shutdown();
         self.epoch = self.epoch.wrapping_add(1);
-        #[cfg(feature = "native")]
+        #[cfg(native_tier)]
         self.native.new_generation();
         self.core.closure_maps.clear();
         self.core.load_host(program);
@@ -373,7 +373,7 @@ impl Machine {
 }
 
 /// Without the `native` feature there is nothing to count.
-#[cfg(not(feature = "native"))]
+#[cfg(not(native_tier))]
 #[doc(hidden)]
 pub fn native_totals() -> NativeStats {
     NativeStats::default()

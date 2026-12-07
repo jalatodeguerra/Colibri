@@ -116,7 +116,7 @@ impl Machine {
     /// the host functions the runtime installed stay.
     fn swap_program(&mut self, program: &Program) {
         self.epoch = self.epoch.wrapping_add(1);
-        #[cfg(feature = "native")]
+        #[cfg(native_tier)]
         self.native.new_generation();
         self.env = CompileEnv::for_program(program);
         self.env.count_rc = self.rc.is_some();
@@ -303,7 +303,7 @@ impl Machine {
             .retire_extension_closures(maps_len, self.fns.len());
         // Chunks made under the failed extension are stale, whatever the cache says.
         self.epoch = self.epoch.wrapping_add(1);
-        #[cfg(feature = "native")]
+        #[cfg(native_tier)]
         self.native.forget_fast();
         self.fns = fns;
         self.core.types = types;

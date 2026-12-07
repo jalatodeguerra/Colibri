@@ -134,6 +134,8 @@ pub(crate) trait RuntimeEngine: HostCx {
     fn set_compile_all(&mut self, on: bool);
     /// Sets the native tier's mode (nothing without the `native` feature).
     fn set_native(&mut self, mode: colibri_vm::NativeMode);
+    /// What the native tier has done so far (all zero when there is none).
+    fn native_stats(&self) -> colibri_vm::NativeStats;
 
     /// The size of the native stack a coroutine's call of a host function runs on.
     fn set_host_stack_size(&mut self, bytes: usize);

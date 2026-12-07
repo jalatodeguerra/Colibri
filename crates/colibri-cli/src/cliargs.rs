@@ -18,10 +18,11 @@ pub struct BuildFlags {
     /// A release build: `@when(debug)` is false
     #[arg(long)]
     pub release: bool,
-    /// When hot code is compiled to machine code: `off` (the default), `auto` (after about a
-    /// thousand calls or loop trips of a function) or `always` (the first time it runs). Needs a
-    /// `colibri` built with the `native` feature. The environment variable `COLIBRI_NATIVE` sets
-    /// it when the flag is not given
+    /// When hot code is compiled to machine code: `auto` (the default: after about a thousand
+    /// calls or loop trips of a function), `off` (the interpreter only) or `always` (the first
+    /// time it runs). The environment variable `COLIBRI_NATIVE` sets it when the flag is not
+    /// given. Not available on every system: where `colibri` was built without the native tier,
+    /// the interpreter runs everything
     #[arg(long, value_enum, value_name = "MODE")]
     pub native: Option<NativeArg>,
 }
