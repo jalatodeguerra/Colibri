@@ -9,6 +9,7 @@
 //! spot: it is in memory or at least not the process's terminal.
 
 use std::io::{BufRead, Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, OnceLock};
 
@@ -68,6 +69,26 @@ enum Want {
 struct Pump {
     feed: Arc<Feed>,
     asks: Sender<Want>,
+    /// How many `read_all`s wait: an ask for everything stops at the next chunk once none does
+    /// (it was cancelled), so that the input after it stays where it is.
+    reading_all: Arc<AtomicUsize>,
+}
+
+/// Counts a `read_all` in [`Pump::reading_all`] for as long as it runs, also when its
+/// coroutine is cancelled (the call unwinds).
+struct ReadingAll<'a>(&'a AtomicUsize);
+
+impl<'a> ReadingAll<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        ReadingAll(count)
+    }
+}
+
+impl Drop for ReadingAll<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// The size of one read of standard input.
@@ -83,27 +104,44 @@ fn pump() -> Option<&'static Pump> {
             .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
         let (asks, wanted) = channel::<Want>();
         let theirs = Arc::clone(&feed);
+        let reading_all = Arc::new(AtomicUsize::new(0));
+        let all = Arc::clone(&reading_all);
         std::thread::Builder::new()
             .name("colibri-stdin".into())
             .spawn(move || {
                 let mut buf = vec![0u8; CHUNK];
+                let mut input = std::io::stdin();
                 while let Ok(want) = wanted.recv() {
-                    answer(&theirs, want, &mut buf);
+                    answer(&theirs, want, &mut buf, &mut input, &all);
                 }
             })
             .ok()?;
-        Some(Pump { feed, asks })
+        Some(Pump {
+            feed,
+            asks,
+            reading_all,
+        })
     })
     .as_ref()
 }
 
-/// Reads for one ask, and tells the feed.
-fn answer(feed: &Feed, want: Want, buf: &mut [u8]) {
+/// Reads `input` for one ask, and tells the feed. An ask for everything goes on only while a
+/// `read_all` waits (`reading_all`).
+fn answer(
+    feed: &Feed,
+    want: Want,
+    buf: &mut [u8],
+    input: &mut impl Read,
+    reading_all: &AtomicUsize,
+) {
     loop {
-        let read = std::io::stdin().read(buf);
+        let read = input.read(buf);
         match (read, want) {
             (Ok(0), _) => return feed.deliver(&[], true, None),
             (Ok(n), Want::Chunk) => return feed.deliver(&buf[..n], false, None),
+            (Ok(n), Want::All) if reading_all.load(Ordering::SeqCst) == 0 => {
+                return feed.deliver(&buf[..n], false, None);
+            }
             (Ok(n), Want::All) => feed.push(&buf[..n]),
             (Err(e), _) if e.kind() == std::io::ErrorKind::Interrupted => {}
             (Err(e), _) => {
@@ -177,6 +215,7 @@ fn pumped_line(cx: &mut Ctx, pump: &Pump) -> Result<Option<String>, TypedError> 
 
 /// Everything up to the end of the input.
 fn pumped_all(cx: &mut Ctx, pump: &Pump) -> Result<Vec<u8>, TypedError> {
+    let _reading = ReadingAll::new(&pump.reading_all);
     feed::read_with(cx, &pump.feed, &read_error, |g| {
         if g.is_ended() {
             if let Some(cut) = g.take_end() {
@@ -304,4 +343,48 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         }),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Gives one of its pieces per read, and counts the reads.
+    struct Pieces(Vec<&'static [u8]>, usize);
+
+    impl Read for Pieces {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.1 += 1;
+            if self.0.is_empty() {
+                return Ok(0);
+            }
+            let piece = self.0.remove(0);
+            buf[..piece.len()].copy_from_slice(piece);
+            Ok(piece.len())
+        }
+    }
+
+    #[test]
+    fn an_ask_for_everything_stops_at_the_next_chunk_once_no_read_all_waits() {
+        let mut buf = vec![0u8; 16];
+        // A `read_all` waits: everything, to the end.
+        let feed = Feed::new(None);
+        let waiting = AtomicUsize::new(1);
+        let mut input = Pieces(vec![b"a", b"b", b"c"], 0);
+        assert!(feed.lock().must_ask());
+        answer(&feed, Want::All, &mut buf, &mut input, &waiting);
+        assert_eq!(input.1, 4);
+        assert_eq!(feed.lock().available(), b"abc");
+        assert!(feed.lock().is_ended());
+        // It was cancelled: the read under way is kept, and the rest of the input is not read.
+        let feed = Feed::new(None);
+        let gone = AtomicUsize::new(0);
+        let mut input = Pieces(vec![b"a", b"b", b"c"], 0);
+        assert!(feed.lock().must_ask());
+        answer(&feed, Want::All, &mut buf, &mut input, &gone);
+        assert_eq!(input.1, 1, "one read, not the whole input");
+        assert_eq!(feed.lock().available(), b"a");
+        assert!(!feed.lock().is_ended());
+        assert!(feed.lock().must_ask(), "the ask was answered");
+    }
 }
