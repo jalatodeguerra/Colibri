@@ -158,8 +158,7 @@ impl ReplError {
     /// [`Repl::load`] or [`Repl::type_of`]: 1-based `(line, column)`, the column counted in
     /// characters. `None` when the error is not at a place of that text: a failure of a
     /// coroutine ([`Repl::run_due`]), a panic in code of an earlier entry, or a refusal of the
-    /// whole entry (a type that is defined again). A runtime failure in an entry that has
-    /// closures has no place either.
+    /// whole entry (a type that is defined again).
     pub fn span(&self) -> Option<(u32, u32)> {
         self.span
     }
@@ -372,6 +371,11 @@ impl Repl {
     /// The type of an expression, without running it.
     pub fn type_of(&mut self, expr: &str) -> Result<String, ReplError> {
         self.begin(expr, 0..expr.len());
+        // In the program the expression is in parentheses, where an unfinished one would meet
+        // the closing one; on its own it runs out where the user stopped typing.
+        if !is_complete(expr) && self.refuse_unparsed(expr) {
+            return Err(self.error());
+        }
         let mut items = self.items.clone();
         let lead = expr.len() - expr.trim_start().len();
         upsert(&mut items, last_item(expr, "__type", Some(lead)));
@@ -492,6 +496,45 @@ impl Repl {
         }
     }
 
+    /// Refuses `text`, the piece being checked, when it does not parse on its own; whether it
+    /// did. The parser's errors are reported in the coordinates of the entry. In the session
+    /// program the text is followed by the declarations of earlier entries, and an unfinished
+    /// statement (`1 +`, `if c { } else`) would run on into them: the error would be about
+    /// the next declaration (`found keyword `let``) and at a place in it, not in the entry.
+    fn refuse_unparsed(&mut self, text: &str) -> bool {
+        let mut sources = colibri_syntax::SourceMap::new();
+        let entry = sources.add_file("<repl>", self.entry.as_str());
+        let (_, diagnostics) = parse_file(entry, text);
+        let errors: Vec<Diagnostic> = diagnostics.into_iter().filter(|d| d.is_error()).collect();
+        let Some(first) = errors.first() else {
+            return false;
+        };
+        let (message, at) = (first.message.clone(), first.span.start as usize);
+        let base = self.piece.start as u32;
+        let shift = |s: colibri_syntax::Span| {
+            colibri_syntax::Span::new(entry, base + s.start, base + s.end)
+        };
+        let diagnostics = errors
+            .into_iter()
+            .map(|mut d| {
+                d.span = shift(d.span);
+                for label in &mut d.labels {
+                    label.0 = shift(label.0);
+                }
+                d
+            })
+            .collect();
+        let text = Report {
+            sources,
+            diagnostics,
+        }
+        .render(self.color);
+        self.notes.push_str(&text);
+        let kind = self.text_kind();
+        self.set_failure(kind, &message, Some(at));
+        true
+    }
+
     /// A failed check: the rendered diagnostics go to the notes, the first error to the failure.
     fn report_check(&mut self, error: &Error, built: &Built) {
         let text = self.render_error(error, built);
@@ -597,6 +640,9 @@ impl Repl {
             self.notes.push_str(&format!("error: {why}\n"));
             let kind = self.text_kind();
             self.set_failure(kind, &why, Some(at));
+            return false;
+        }
+        if self.refuse_unparsed(text) {
             return false;
         }
         let mut parts = split(text);

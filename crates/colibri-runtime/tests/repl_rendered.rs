@@ -227,3 +227,32 @@ fn load_and_type_of_render_in_their_own_text() {
     assert_eq!(e.span().map(|s| s.0), Some(2), "{e}");
     assert_eq!(places(e.rendered())[0].0, 2, "{}", e.rendered());
 }
+
+#[test]
+fn an_unfinished_entry_after_definitions_is_reported_where_it_stops() {
+    let mut r = repl();
+    r.eval("let pad = 1").unwrap();
+    // In the session program the next declaration (`let pad`) follows the entry; the parser
+    // must not run on into it.
+    for (entry, at) in [
+        ("print(1 +", (1, 10)),
+        ("let r = 2\nr +", (2, 4)),
+        ("if true { print(1) } else", (1, 26)),
+    ] {
+        let e = r.eval_full(entry).unwrap_err();
+        assert_eq!(e.kind(), Kind::Incomplete, "{e}");
+        assert_in_entry(&e, entry, at);
+        assert!(e.message().contains("end of file"), "{e}");
+        assert!(!e.rendered().contains("<session>"), "{e}");
+    }
+    // A syntax error that is not at the end is unchanged.
+    let entry = "let x = 1\nprint(x) )";
+    let e = r.eval_full(entry).unwrap_err();
+    assert_eq!(e.kind(), Kind::Syntax, "{e}");
+    assert_in_entry(&e, entry, (2, 10));
+    // `type_of` puts the expression in parentheses, which an unfinished one would meet.
+    let e = r.type_of("1 +").unwrap_err();
+    assert_eq!(e.kind(), Kind::Incomplete, "{e}");
+    assert_in_entry(&e, "1 +", (1, 4));
+    assert!(e.message().contains("end of file"), "{e}");
+}
