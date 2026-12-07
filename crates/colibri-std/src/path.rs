@@ -224,29 +224,43 @@ pub(crate) fn from_native(path: &str, windows: bool) -> Cow<'_, str> {
 
 /// A path in the system's own spelling: on Windows every `/` is a `\`, elsewhere the text is as
 /// it is.
-fn to_native(path: &str, windows: bool) -> String {
-    if windows {
-        path.replace('/', "\\")
+fn to_native(path: &str, windows: bool) -> Cow<'_, str> {
+    if windows && path.contains('/') {
+        Cow::Owned(path.replace('/', "\\"))
     } else {
-        path.to_string()
+        Cow::Borrowed(path)
     }
+}
+
+/// `path` as `f` changes it, without a copy when `f` leaves it as it is.
+fn changed(path: String, f: impl FnOnce(&str) -> Cow<'_, str>) -> String {
+    let changed = match f(&path) {
+        Cow::Owned(changed) => Some(changed),
+        Cow::Borrowed(_) => None,
+    };
+    changed.unwrap_or(path)
 }
 
 fn is_absolute(path: &str, windows: bool) -> bool {
     is_absolute_slash(&from_native(path, windows), windows)
 }
 
+/// `f` of the file name of `path`, if it has one.
+fn with_file_name<R>(path: &str, windows: bool, f: impl FnOnce(&str) -> R) -> Option<R> {
+    file_name_slash(&from_native(path, windows), windows).map(f)
+}
+
 fn file_name(path: &str, windows: bool) -> Option<String> {
-    file_name_slash(&from_native(path, windows), windows).map(str::to_string)
+    with_file_name(path, windows, str::to_string)
 }
 
 fn stem(path: &str, windows: bool) -> Option<String> {
-    file_name(path, windows).map(|n| split_ext(&n).0.to_string())
+    with_file_name(path, windows, |n| split_ext(n).0.to_string())
 }
 
 /// The extension without its dot.
 fn ext(path: &str, windows: bool) -> Option<String> {
-    file_name(path, windows).and_then(|n| split_ext(&n).1.map(str::to_string))
+    with_file_name(path, windows, |n| split_ext(n).1.map(str::to_string)).flatten()
 }
 
 fn join(a: &str, b: &str, windows: bool) -> String {
@@ -265,8 +279,8 @@ fn split(path: &str, windows: bool) -> Vec<String> {
     split_slash(&from_native(path, windows), windows)
 }
 
-fn with_ext(path: &str, ext: &str, windows: bool) -> String {
-    with_ext_slash(from_native(path, windows).into_owned(), ext, windows)
+fn with_ext(path: String, ext: &str, windows: bool) -> String {
+    with_ext_slash(changed(path, |p| from_native(p, windows)), ext, windows)
 }
 
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
@@ -287,7 +301,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     plain(m.register_fn_named(
         "with_ext",
         ["path", "ext"],
-        move |path: String, ext: String| with_ext(&path, &ext, windows),
+        move |path: String, ext: String| with_ext(path, &ext, windows),
     ))?;
     // Everything before the last name; `none` for a path that has no parent (`""`, a root).
     plain(
@@ -305,12 +319,12 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     // text is unchanged. `to_native` goes the other way.
     plain(
         m.register_fn_named("from_native", ["path"], move |path: String| {
-            from_native(&path, windows).into_owned()
+            changed(path, |p| from_native(p, windows))
         }),
     )?;
     plain(
         m.register_fn_named("to_native", ["path"], move |path: String| {
-            to_native(&path, windows)
+            changed(path, |p| to_native(p, windows))
         }),
     )?;
     plain(
@@ -469,12 +483,12 @@ mod tests {
 
     #[test]
     fn with_ext_keeps_the_root() {
-        assert_eq!(with_ext("C:/a/b.txt", "md", WIN), "C:/a/b.md");
-        assert_eq!(with_ext("C:/", "md", WIN), "C:/");
-        assert_eq!(with_ext("//h/s", "md", WIN), "//h/s");
-        assert_eq!(with_ext("//h/s/f", ".md", WIN), "//h/s/f.md");
+        assert_eq!(with_ext("C:/a/b.txt".into(), "md", WIN), "C:/a/b.md");
+        assert_eq!(with_ext("C:/".into(), "md", WIN), "C:/");
+        assert_eq!(with_ext("//h/s".into(), "md", WIN), "//h/s");
+        assert_eq!(with_ext("//h/s/f".into(), ".md", WIN), "//h/s/f.md");
         // Unix: `C:` is the name (the old behaviour: the trailing slash goes).
-        assert_eq!(with_ext("C:/", "md", UNIX), "C:.md");
+        assert_eq!(with_ext("C:/".into(), "md", UNIX), "C:.md");
     }
 }
 
@@ -512,7 +526,7 @@ mod backslash_tests {
         );
         assert_eq!(ext(r"a\b.txt", UNIX).as_deref(), Some("txt"));
         assert_eq!(stem(r"a\b.txt", UNIX).as_deref(), Some(r"a\b"));
-        assert_eq!(with_ext(r"a\b.txt", "md", UNIX), r"a\b.md");
+        assert_eq!(with_ext(r"a\b.txt".into(), "md", UNIX), r"a\b.md");
     }
 
     #[test]
@@ -547,8 +561,8 @@ mod backslash_tests {
         assert_eq!(stem(r"C:\dir\f.tar.gz", WIN).as_deref(), Some("f.tar"));
         assert_eq!(ext(r"C:\dir\f.tar.gz", WIN).as_deref(), Some("gz"));
         assert_eq!(ext(r"C:\dir.d\f", WIN), None);
-        assert_eq!(with_ext(r"C:\dir\f.txt", ".md", WIN), "C:/dir/f.md");
-        assert_eq!(with_ext(r"C:\", "md", WIN), "C:/");
+        assert_eq!(with_ext(r"C:\dir\f.txt".into(), ".md", WIN), "C:/dir/f.md");
+        assert_eq!(with_ext(r"C:\".into(), "md", WIN), "C:/");
         assert_eq!(split(r"C:\a\b", WIN), ["C:/", "a", "b"]);
         assert_eq!(split(r"\\h\s\a\\b\", WIN), ["//h/s/", "a", "b"]);
         assert_eq!(split(r"a\b/c", WIN), ["a", "b", "c"]);
