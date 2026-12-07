@@ -2385,6 +2385,65 @@ mod tests {
         assert_eq!(ctx.left, 42);
     }
 
+    /// A machine with a four-register window and one native-entry frame at base 0.
+    fn small_machine() -> (Machine, VmFiber) {
+        let machine = Machine::new(Box::new(std::io::sink()), 64);
+        let mut fiber = VmFiber::new();
+        fiber.regs = vec![Value::Int(1), Value::str("a"), Value::Unit, Value::Unit];
+        fiber.frames.push(Frame {
+            chunk: dummy_chunk(),
+            pc: 0,
+            base: 0,
+            ret: 0,
+            kind: FrameKind::NativeEntry,
+            noted: None,
+            temps_mark: 0,
+        });
+        (machine, fiber)
+    }
+
+    /// The hot helpers run without a panic guard (a panic in one aborts), so each answers 0 (a
+    /// clean exit to the interpreter) for a register outside the window and leaves everything alone.
+    #[test]
+    fn hot_helpers_answer_zero_for_registers_outside_the_window() {
+        let (mut machine, mut fiber) = small_machine();
+        let mut ctx = NativeCtx::new(&mut machine, &mut fiber);
+        let c = &raw mut ctx;
+        // SAFETY: `ctx` is the running context of the test and nothing else uses it.
+        unsafe {
+            assert_eq!(rt_copy_mem(c, 0, 9, 0), 0);
+            assert_eq!(rt_copy_mem(c, 9, 0, 0), 0);
+            assert_eq!(rt_move_mem(c, 0, 9, 0), 0);
+            assert_eq!(rt_move_mem(c, 9, 0, 0), 0);
+            assert_eq!(rt_store_local_mem(c, 0, 9, 0, 0), 0);
+            assert_eq!(rt_store_local_mem(c, 9, 0, 0, 0), 0);
+            assert_eq!(rt_drop_inert(c, 9, 0), 0);
+            assert_eq!(rt_obj_get(c, 9, 0, 0, 0, 0), 0);
+            assert_eq!(rt_list_get_at(c, 9, 0, 0, 0, 0), 0);
+        }
+        assert_eq!(fiber.regs[0], Value::Int(1));
+        assert_eq!(fiber.regs[1], Value::str("a"));
+        assert_eq!(fiber.regs.len(), 4);
+    }
+
+    /// A base that is not the top frame's would make a helper read another frame's registers:
+    /// debug builds catch it in `parts_at`.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn parts_at_checks_the_base_against_the_top_frame() {
+        let (mut machine, mut fiber) = small_machine();
+        let ctx = NativeCtx::new(&mut machine, &mut fiber);
+        // SAFETY: `ctx` is the running context of the test and nothing else uses it.
+        unsafe {
+            let (_, _, b) = parts_at(&ctx, 0);
+            assert_eq!(b, 0);
+            let wrong = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = parts_at(&ctx, 2);
+            }));
+            assert!(wrong.is_err(), "a wrong base went unnoticed");
+        }
+    }
+
     #[test]
     fn collection_and_global_helpers_respect_guards_limits_and_tags() {
         let mut machine = Machine::new(Box::new(std::io::sink()), 64);
