@@ -43,6 +43,13 @@ jobs:
               exit 1
             fi
           done
+      # `colibri` without its default features (no native tier, no libffi) is what a build for a
+      # system without Cranelift support is: it must lint and run as an interpreter, and the default
+      # mode of the native tier must then be `off`.
+      - name: colibri without its default features
+        run: |
+          cargo clippy -p colibri-lang --no-default-features --all-targets -- -D warnings
+          cargo test -p colibri-lang --no-default-features --test native_default
 
   # The VS Code extension, as it ships: the manifest is checked (the debugger it contributes,
   # against the launch attributes the adapter reads), the client is bundled with esbuild and
@@ -271,6 +278,12 @@ jobs:
         run: |
           bash .github/scripts/ci-test.sh cargo test --release -p colibri-vm --no-fail-fast
           bash .github/scripts/ci-test.sh cargo test --release -p colibri-lang --test golden
+      # The `colibri` command runs the native tier in mode `auto` by default (the steps above run
+      # the golden suite that way, in release: the interpreter and native code must agree). This
+      # one is the interpreter alone, `COLIBRI_NATIVE=off`, which a user can ask for.
+      - name: Golden tests with the native tier off (COLIBRI_NATIVE=off)
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: COLIBRI_NATIVE=off bash .github/scripts/ci-test.sh cargo test --release -p colibri-lang --test golden
       # The reference-count counters of `--profile-rc` must not change what any golden checks.
       - name: Golden tests with the reference-count counters compiled in
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
@@ -304,7 +317,8 @@ jobs:
             (cd "examples/apps/$app" && "$COLIBRI" check . && "$COLIBRI" fmt --check . && "$COLIBRI" test .)
           done
 
-  # The native tier (`--features native`, off by default, so no other job builds it): clippy, the VM
+  # The native tier, with every program forced onto native code (the other jobs build it too now,
+  # and run the `colibri` command in mode `auto`, which is the default): clippy, the VM
   # tests, the golden suite and the runtime's budget, coroutine, leak, memory-limit, debugger and
   # host-boundary tests with every program forced onto native code (`COLIBRI_TEST_NATIVE`, read only
   # with `native-test-env`; the golden suite fails if it compiled nothing or if the compiler
@@ -402,9 +416,9 @@ jobs:
         env:
           EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
-          cargo build --release -p colibri-lang --bin colibri
+          cargo build --release -p colibri-lang --bin colibri --no-default-features --features ffi
           without=$(wc -c < "target/release/colibri$EXE")
-          cargo build --release -p colibri-lang --bin colibri --features native
+          cargo build --release -p colibri-lang --bin colibri
           with=$(wc -c < "target/release/colibri$EXE")
           echo "colibri release on ${{ runner.os }}: $without bytes without the native tier, $with bytes with it"
           echo "colibri release on ${{ runner.os }}: $without bytes without the native tier, $with bytes with it" >> "$GITHUB_STEP_SUMMARY"
