@@ -1,0 +1,712 @@
+//! `term` in a pseudo-terminal: raw mode, keys as events, the size and a resize, and the mode
+//! given back at the end of the program, after a panic and after a signal.
+//!
+//! A pseudo-terminal (`openpty`) is a Unix facility: the console of Windows has no equivalent a
+//! test can drive, so this file is Unix only, and `term_pipes.rs` covers what a program sees
+//! without a terminal on every system. The program under test is `colibri run` with the slave
+//! side as its standard streams and its controlling terminal, so the kernel sends it SIGWINCH
+//! when the test changes the window size, as a terminal emulator does.
+//!
+//! Each test waits for what the program prints, in order, and for nothing else: nothing here
+//! depends on how long anything takes. (`EVENT` only bounds how long a failing test waits.)
+#![cfg(unix)]
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
+
+/// The longest a test waits for something that has to happen; only a failure waits this long.
+const EVENT: Duration = Duration::from_secs(60);
+
+/// A program and the terminal it runs in.
+struct Pty {
+    master: File,
+    /// Kept open here, to look at the terminal's mode: the program has its own copies.
+    slave: File,
+    child: Child,
+    output: Receiver<Vec<u8>>,
+    seen: String,
+}
+
+fn script(name: &str, source: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("colibri-term-pty-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("main.colibri");
+    std::fs::write(&path, source).unwrap();
+    path
+}
+
+fn window(cols: u16, rows: u16) -> libc::winsize {
+    libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    }
+}
+
+impl Pty {
+    /// Starts `source` in a terminal of 80 columns and 24 rows.
+    fn start(name: &str, source: &str) -> Pty {
+        let path = script(name, source);
+        let (mut master, mut slave) = (0, 0);
+        let size = window(80, 24);
+        // SAFETY: `openpty` fills in the two descriptors; the others are null (no name, and the
+        // terminal's default mode, which is what a new terminal starts with).
+        let made = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &size,
+            )
+        };
+        assert_eq!(made, 0, "openpty: {}", std::io::Error::last_os_error());
+        // SAFETY: descriptors that `openpty` just made, owned by nothing else.
+        let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+        let dup = |file: &File| -> OwnedFd { file.try_clone().unwrap().into() };
+        let mut command = Command::new(env!("CARGO_BIN_EXE_colibri"));
+        command
+            .args(["run", path.to_str().unwrap()])
+            .stdin(dup(&slave))
+            .stdout(dup(&slave))
+            .stderr(dup(&slave));
+        // SAFETY: only calls `setsid` and `ioctl`, which are fine after a fork. The program
+        // becomes the leader of a session whose controlling terminal is the slave, as a shell's
+        // child does.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                Ok(())
+            });
+        }
+        let child = command.spawn().expect("the colibri binary runs");
+        let (tx, output) = channel();
+        let mut reading = master.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reading.read(&mut buf) {
+                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        Pty {
+            master,
+            slave,
+            child,
+            output,
+            seen: String::new(),
+        }
+    }
+
+    /// Reads what the program wrote until `text` is in it (lines end with `\r\n` on a terminal;
+    /// they are `\n` here), and gives everything so far.
+    fn until(&mut self, text: &str) -> String {
+        while !self.seen.contains(text) {
+            match self.output.recv_timeout(EVENT) {
+                Ok(piece) => self
+                    .seen
+                    .push_str(&String::from_utf8_lossy(&piece).replace("\r\n", "\n")),
+                Err(_) => {
+                    let _ = self.child.kill();
+                    panic!("waiting for {text:?} in the output, got {:?}", self.seen);
+                }
+            }
+        }
+        self.seen.clone()
+    }
+
+    /// What came after the last `until`: a test of what must not appear looks here, after it
+    /// has waited for a later marker.
+    fn send(&mut self, bytes: &[u8]) {
+        self.master.write_all(bytes).unwrap();
+        self.master.flush().unwrap();
+    }
+
+    fn resize(&self, cols: u16, rows: u16) {
+        let size = window(cols, rows);
+        // SAFETY: sets the window size of the terminal the master descriptor is the end of.
+        let done = unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ as _, &size) };
+        assert_eq!(done, 0, "TIOCSWINSZ: {}", std::io::Error::last_os_error());
+    }
+
+    /// The terminal's mode now.
+    fn mode(&self) -> libc::termios {
+        // SAFETY: `termios` is plain data that `tcgetattr` fills in.
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(self.slave.as_raw_fd(), &mut t), 0);
+            t
+        }
+    }
+
+    /// Waits for the program to end; one that does not is killed and fails the test.
+    fn wait(&mut self) -> ExitStatus {
+        let (tx, rx) = channel();
+        let id = self.child.id() as libc::pid_t;
+        let watchdog = std::thread::spawn(move || {
+            if rx.recv_timeout(EVENT).is_err() {
+                // SAFETY: ends a process that does not end by itself.
+                unsafe { libc::kill(id, libc::SIGKILL) };
+            }
+        });
+        let status = self.child.wait().unwrap();
+        let _ = tx.send(());
+        let _ = watchdog.join();
+        status
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        // SAFETY: sends a signal to the program.
+        unsafe { libc::kill(self.child.id() as libc::pid_t, signal) };
+    }
+}
+
+/// The flags of a mode that raw mode changes, as one comparable value.
+#[derive(Debug, PartialEq)]
+struct Flags {
+    canonical: bool,
+    echo: bool,
+    signals: bool,
+    extended: bool,
+    crnl: bool,
+    flow: bool,
+    output: bool,
+    min: u8,
+}
+
+fn flags(t: &libc::termios) -> Flags {
+    Flags {
+        canonical: t.c_lflag & libc::ICANON != 0,
+        echo: t.c_lflag & libc::ECHO != 0,
+        signals: t.c_lflag & libc::ISIG != 0,
+        extended: t.c_lflag & libc::IEXTEN != 0,
+        crnl: t.c_iflag & libc::ICRNL != 0,
+        flow: t.c_iflag & libc::IXON != 0,
+        output: t.c_oflag & libc::OPOST != 0,
+        min: t.c_cc[libc::VMIN],
+    }
+}
+
+/// Whether two modes are the same in every flag and control character.
+fn same_mode(a: &libc::termios, b: &libc::termios) -> bool {
+    a.c_iflag == b.c_iflag
+        && a.c_oflag == b.c_oflag
+        && a.c_cflag == b.c_cflag
+        && a.c_lflag == b.c_lflag
+        && a.c_cc == b.c_cc
+}
+
+const COOKED: Flags = Flags {
+    canonical: true,
+    echo: true,
+    signals: true,
+    extended: true,
+    crnl: true,
+    flow: true,
+    output: true,
+    min: 1,
+};
+
+const RAW: Flags = Flags {
+    canonical: false,
+    echo: false,
+    signals: false,
+    extended: false,
+    crnl: false,
+    flow: false,
+    output: true,
+    min: 1,
+};
+
+/// Shows an event on one line; the programs below share it.
+const SHOW: &str = r#"import term
+
+fn show(ev: term.Event) -> str {
+    return match ev {
+        .Key(k) => "key {k.code} c={k.ctrl} a={k.alt} s={k.shift}"
+        .Paste(t) => "paste {t.len()} {t.replace("\u{1b}", "ESC")}"
+        .Resize(c, r) => "resize {c}x{r}"
+        .Focus(f) => "focus {f}"
+    }
+}
+
+fn is_char(ev: term.Event, c: char) -> bool {
+    return match ev {
+        .Key(k) => match k.code {
+            .Char(x) => x == c
+            _ => false
+        }
+        _ => false
+    }
+}
+"#;
+
+fn with_show(main: &str) -> String {
+    format!("{SHOW}\n{main}")
+}
+
+#[test]
+fn raw_mode_turns_echo_and_line_editing_off_and_keys_arrive_as_events_until_the_guard_is_restored()
+{
+    let mut pty = Pty::start(
+        "keys",
+        &with_show(
+            r#"fn main() {
+    let guard = term.raw().expect("raw mode")
+    print("ready")
+    while true {
+        let ev = term.read_event().expect("an event")
+        print(show(ev))
+        if is_char(ev, 'q') {
+            break
+        }
+    }
+    guard.restore()
+    print("restored")
+    // Standard input is a terminal again: a line is read as usual.
+    print("end")
+}
+"#,
+        ),
+    );
+    let before = flags(&pty.mode());
+    assert_eq!(before, COOKED, "a new terminal is cooked");
+    let original = pty.mode();
+    pty.until("ready\n");
+    assert_eq!(flags(&pty.mode()), RAW);
+    // Keys: a letter, the Up arrow, Ctrl-C (a key, not a signal), Alt-x, an arrow with Shift,
+    // a character of several bytes, and two letters that a terminal in line mode would echo.
+    pty.send(b"a\x1b[A\x03\x1bx\x1b[1;2C\xe2\x82\xacZZ");
+    let seen = pty.until("key Char('Z') c=false a=false s=false\nkey Char('Z')");
+    let keys: Vec<&str> = seen
+        .lines()
+        .skip_while(|l| *l != "ready")
+        .skip(1)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "key Char('a') c=false a=false s=false",
+            "key Up c=false a=false s=false",
+            "key Char('c') c=true a=false s=false",
+            "key Char('x') c=false a=true s=false",
+            "key Right c=false a=false s=true",
+            "key Char('\u{20ac}') c=false a=false s=false",
+            "key Char('Z') c=false a=false s=false",
+            "key Char('Z') c=false a=false s=false",
+        ]
+    );
+    // Nothing was echoed: a terminal in line mode writes the keys back as they come.
+    assert!(!seen.contains("ZZ"), "{seen:?}");
+    pty.send(b"q");
+    pty.until("restored\n");
+    assert_eq!(flags(&pty.mode()), COOKED);
+    assert!(same_mode(&pty.mode(), &original), "the mode is the one it was");
+    pty.until("end\n");
+    assert!(pty.wait().success());
+}
+
+#[test]
+fn size_follows_the_terminal_and_a_resize_arrives_as_an_event() {
+    let mut pty = Pty::start(
+        "size",
+        &with_show(
+            r#"fn main() {
+    let guard = term.raw().expect("raw mode")
+    let (c, r) = term.size().expect("a size")
+    print("size {c}x{r}")
+    print("ready")
+    print(show(term.read_event().expect("an event")))
+    let (c, r) = term.size().expect("a size")
+    print("size {c}x{r}")
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.until("size 80x24\nready\n");
+    // The kernel sends SIGWINCH to the program, as it does when a window is resized.
+    pty.resize(120, 40);
+    pty.until("resize 120x40\nsize 120x40\n");
+    assert!(pty.wait().success());
+}
+
+#[test]
+fn nested_guards_give_the_mode_back_only_when_the_outermost_is_let_go() {
+    // The program waits for a key after each step, so the test looks at the terminal while the
+    // program is at rest.
+    let mut pty = Pty::start(
+        "nested",
+        r#"import term
+
+fn step(name: str) {
+    print(name)
+    let _ = term.read_event()
+}
+
+fn inner() {
+    let g = term.raw().expect("raw mode")
+    step("inner on")
+    g.restore()
+    // Doing it twice is fine.
+    g.restore()
+    step("inner off")
+}
+
+fn main() {
+    let outer = term.raw().expect("raw mode")
+    inner()
+    {
+        let _scoped = term.raw().expect("raw mode")
+        step("scoped on")
+    }
+    step("scope left")
+    outer.restore()
+    step("outer off")
+}
+"#,
+    );
+    let original = pty.mode();
+    for (marker, mode) in [
+        ("inner on\n", RAW),
+        ("inner off\n", RAW),
+        ("scoped on\n", RAW),
+        ("scope left\n", RAW),
+        ("outer off\n", COOKED),
+    ] {
+        pty.until(marker);
+        assert_eq!(flags(&pty.mode()), mode, "at {marker:?}");
+        // A terminal in line mode hands the program a key when the line ends.
+        pty.send(if mode == COOKED { b"x\n" } else { b"x" });
+    }
+    assert!(pty.wait().success());
+    assert!(same_mode(&pty.mode(), &original));
+}
+
+#[test]
+fn the_mode_is_given_back_when_the_program_ends_in_any_way() {
+    for (name, ending, code) in [
+        ("return", "", Some(0)),
+        ("panic", "panic(\"boom\")", Some(101)),
+        ("exit", "os.exit(3)", Some(3)),
+        // The guard is in a cycle, which is never freed: the mode is given back by the end of
+        // the process, not by the guard's `Drop`.
+        ("leak", "let h = Holder { me: none, g: guard }\n    h.me = some(h)\n    os.exit(4)", Some(4)),
+    ] {
+        let mut pty = Pty::start(
+            &format!("end-{name}"),
+            &format!(
+                r#"import term
+import os
+
+class Holder {{
+    me: Holder?
+    g: term.Raw
+}}
+
+fn main() {{
+    let guard = term.raw().expect("raw mode")
+    print("ready")
+    let _ = term.read_event()
+    {ending}
+}}
+"#
+            ),
+        );
+        let original = pty.mode();
+        pty.until("ready\n");
+        assert_eq!(flags(&pty.mode()), RAW, "{name}");
+        pty.send(b"x");
+        let status = pty.wait();
+        if name == "leak" {
+            assert_eq!(status.code(), Some(4).or(code), "{name}");
+        } else {
+            assert_eq!(status.code(), code, "{name}");
+        }
+        assert!(same_mode(&pty.mode(), &original), "{name}: the mode is back");
+    }
+}
+
+#[test]
+fn a_signal_that_ends_the_program_gives_the_mode_back_first() {
+    for (name, signal) in [
+        ("term", libc::SIGTERM),
+        ("hup", libc::SIGHUP),
+        ("int", libc::SIGINT),
+    ] {
+        let mut pty = Pty::start(
+            &format!("signal-{name}"),
+            r#"import term
+
+fn main() {
+    let guard = term.raw().expect("raw mode")
+    print("ready")
+    // Waits for ever: only the signal ends it.
+    let _ = term.read_event()
+    print("not reached")
+}
+"#,
+        );
+        let original = pty.mode();
+        pty.until("ready\n");
+        assert_eq!(flags(&pty.mode()), RAW, "{name}");
+        pty.signal(signal);
+        let status = pty.wait();
+        assert_eq!(status.signal(), Some(signal), "{name}: ended by the signal");
+        assert!(same_mode(&pty.mode(), &original), "{name}: the mode is back");
+    }
+}
+
+#[test]
+fn what_was_switched_on_is_switched_off_with_raw_mode() {
+    let mut pty = Pty::start(
+        "toggles",
+        r#"import term
+
+fn main() {
+    // Not in raw mode yet: nothing to switch on.
+    match term.enable_paste() {
+        ok(_) => print("unexpected")
+        err(e) => print("refused: {e.is[term.Error]()}")
+    }
+    let guard = term.raw().expect("raw mode")
+    term.enable_paste().expect("paste")
+    term.enable_paste().expect("paste twice is fine")
+    term.enable_focus().expect("focus")
+    term.enable_kitty_keys().expect("kitty")
+    print("on")
+    let _ = term.read_event()
+    term.disable_focus().expect("focus off")
+    print("focus off")
+    let _ = term.read_event()
+    // The rest (paste and the keys) goes with the guard.
+    guard.restore()
+    print("restored")
+    let _again = term.raw().expect("raw mode")
+    term.enable_focus().expect("focus")
+    print("again")
+    // Left on at the end of the program.
+}
+"#,
+    );
+    pty.until("on\n");
+    assert!(pty.seen.contains("refused: true\n"), "{:?}", pty.seen);
+    let seen = pty.seen.clone();
+    for on in ["\x1b[?2004h", "\x1b[?1004h", "\x1b[>1u"] {
+        assert!(seen.contains(on), "{on:?} in {seen:?}");
+    }
+    assert!(!seen.contains("\x1b[?2004l"), "still on: {seen:?}");
+    pty.send(b"x");
+    pty.until("focus off\n");
+    let seen = pty.seen.clone();
+    assert!(seen.contains("\x1b[?1004l"), "focus off in {seen:?}");
+    assert!(!seen.contains("\x1b[?2004l"), "paste still on: {seen:?}");
+    pty.send(b"x");
+    pty.until("restored\n");
+    let seen = pty.seen.clone();
+    assert!(seen.contains("\x1b[?2004l"), "paste off in {seen:?}");
+    assert!(seen.contains("\x1b[<u"), "keys back in {seen:?}");
+    // The focus switch of the second guard is off at the end of the program.
+    pty.until("again\n");
+    assert!(pty.wait().success());
+    pty.until_after("again\n", "\x1b[?1004l");
+}
+
+impl Pty {
+    /// Reads until `text` has come after the first `marker`.
+    fn until_after(&mut self, marker: &str, text: &str) {
+        loop {
+            if let Some(at) = self.seen.find(marker)
+                && self.seen[at..].contains(text)
+            {
+                return;
+            }
+            match self.output.recv_timeout(EVENT) {
+                Ok(piece) => self
+                    .seen
+                    .push_str(&String::from_utf8_lossy(&piece).replace("\r\n", "\n")),
+                Err(_) => panic!("{text:?} after {marker:?} never came, got {:?}", self.seen),
+            }
+        }
+    }
+}
+
+#[test]
+fn pastes_focus_changes_and_kitty_keys_arrive_as_events() {
+    let mut pty = Pty::start(
+        "events",
+        &with_show(
+            r#"fn main() {
+    let guard = term.raw().expect("raw mode")
+    print("ready")
+    while true {
+        let ev = term.read_event().expect("an event")
+        print(show(ev))
+        if is_char(ev, 'q') {
+            break
+        }
+    }
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.until("ready\n");
+    // A paste with an escape sequence and a line break in it, focus out and in, Kitty's Ctrl-C and
+    // a shifted letter, and a stop.
+    pty.send(b"\x1b[200~one\x1b[A\rtwo\x1b[201~\x1b[O\x1b[I\x1b[99;5u\x1b[97:65;2uq");
+    let seen = pty.until("key Char('q')");
+    let events: Vec<&str> = seen
+        .lines()
+        .skip_while(|l| *l != "ready")
+        .skip(1)
+        .collect();
+    assert_eq!(
+        events,
+        [
+            "paste 10 one\u{1b}[A\rtwo".replace('\u{1b}', "ESC").as_str(),
+            "focus false",
+            "focus true",
+            "key Char('c') c=true a=false s=false",
+            "key Char('A') c=false a=false s=true",
+            "key Char('q') c=false a=false s=false",
+        ]
+        .map(|l| l.replace("ESC[A\rtwo", "ESC[A\rtwo")),
+        "{seen:?}"
+    );
+    assert!(pty.wait().success());
+}
+
+#[test]
+fn a_character_and_a_paste_split_across_writes_arrive_whole_and_a_lone_escape_is_a_key() {
+    let mut pty = Pty::start(
+        "split",
+        &with_show(
+            r#"fn main() {
+    let guard = term.raw().expect("raw mode")
+    print("ready")
+    while true {
+        let ev = term.read_event().expect("an event")
+        print(show(ev))
+        if is_char(ev, 'q') {
+            break
+        }
+    }
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.until("ready\n");
+    // Half a character, and half a paste: the rest comes in later writes. However long they take,
+    // the events are whole (there is no time limit on what is not a lone Esc).
+    let euro = "\u{20ac}".as_bytes();
+    pty.send(&euro[..1]);
+    pty.send(&euro[1..2]);
+    pty.send(&euro[2..]);
+    pty.send(b"\x1b[200~ab");
+    pty.send(b"c\x1b[2");
+    pty.send(b"01~");
+    // A lone Esc: nothing follows, and it is a key of its own once the wait for more is over.
+    pty.send(b"\x1b");
+    pty.until("key Esc c=false a=false s=false\n");
+    // An Esc and a letter that come together are Alt and the letter.
+    pty.send(b"\x1bxq");
+    let seen = pty.until("key Char('q') c=false a=false s=false\n");
+    let events: Vec<&str> = seen
+        .lines()
+        .skip_while(|l| *l != "ready")
+        .skip(1)
+        .collect();
+    assert_eq!(
+        events,
+        [
+            "key Char('\u{20ac}') c=false a=false s=false",
+            "paste 3 abc",
+            "key Esc c=false a=false s=false",
+            "key Char('x') c=false a=true s=false",
+            "key Char('q') c=false a=false s=false",
+        ]
+    );
+    assert!(pty.wait().success());
+}
+
+#[test]
+fn read_event_and_read_line_read_the_same_input_in_order() {
+    let mut pty = Pty::start(
+        "shared",
+        &with_show(
+            r#"import io
+
+fn main() {
+    let guard = term.raw().expect("raw mode")
+    print("ready")
+    // Raw mode has no line editing, but a line still ends at "\n": what follows stays for the
+    // next read, whichever it is.
+    let line = io.read_line().expect("a line")
+    print("line {line}")
+    print(show(term.read_event().expect("an event")))
+    print(io.read_line().expect("a line"))
+    print(show(term.read_event().expect("an event")))
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.until("ready\n");
+    // One write: the reader of the terminal gets it in one piece, and it is dealt out in turn.
+    pty.send(b"ab\nxfirst\ny");
+    let seen = pty.until("key Char('y')");
+    let rest: Vec<&str> = seen.lines().skip_while(|l| *l != "ready").skip(1).collect();
+    assert_eq!(
+        rest,
+        [
+            "line some(\"ab\")",
+            "key Char('x') c=false a=false s=false",
+            "some(\"first\")",
+            "key Char('y') c=false a=false s=false",
+        ]
+    );
+    assert!(pty.wait().success());
+}
+
+#[test]
+fn a_cancelled_read_event_takes_no_input_with_it() {
+    let mut pty = Pty::start(
+        "cancel",
+        &with_show(
+            r#"fn reader() {
+    let ev = term.read_event()
+    print("the reader got something")
+}
+
+fn main() {
+    let guard = term.raw().expect("raw mode")
+    let r = go reader()
+    // The reader runs until it waits for input, then this goes on.
+    wait(0.05)
+    r.cancel()
+    print("cancelled")
+    print(show(term.read_event().expect("an event")))
+}
+"#,
+        ),
+    );
+    pty.until("cancelled\n");
+    // The cancelled reader asked for input first, and must not have it.
+    pty.send(b"k");
+    let seen = pty.until("key Char('k') c=false a=false s=false\n");
+    assert!(!seen.contains("the reader got"), "{seen:?}");
+    assert!(pty.wait().success());
+}
