@@ -13,7 +13,8 @@ EXE=${EXE:-}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
-# Colibri itself is held under 17,000,000 bytes; SQLite compiled in adds about a megabyte.
+# A project runner (no native tier) is held under 17,000,000 bytes; SQLite compiled in adds about a
+# megabyte.
 LIMIT=19000000
 cd "$HERE"
 

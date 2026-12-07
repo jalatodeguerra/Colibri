@@ -7,7 +7,7 @@
 //! tasks are compared only as written (a mutation can make their output depend on thread order).
 //!
 //! `COLIBRI_NATIVE_DIFF_STRIDE=1` runs every variant (the default is every third).
-#![cfg(feature = "native")]
+#![cfg(native_tier)]
 
 use std::io::Write;
 

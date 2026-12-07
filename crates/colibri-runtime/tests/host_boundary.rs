@@ -530,7 +530,7 @@ fn a_host_result_of_the_wrong_kind_is_a_panic_when_passed_to_a_function_that_cop
 /// script holds in a register native code keeps in a variable. The panic, its trace and the output
 /// are those of the interpreter (a native tag check of the register, or the boundary's check of
 /// the result, whichever comes first, never a crash or a wrong number).
-#[cfg(feature = "native")]
+#[cfg(native_tier)]
 #[test]
 fn a_lying_host_after_native_trips_is_the_same_panic_as_in_the_interpreter() {
     let source = "class Res { name: str }

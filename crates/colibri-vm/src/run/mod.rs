@@ -76,7 +76,7 @@ impl Machine {
     /// without the tier.
     #[inline]
     pub(crate) fn exec(&mut self, fiber: &mut VmFiber) -> Result<Exit, Ctl> {
-        #[cfg(feature = "native")]
+        #[cfg(native_tier)]
         if self.native.mode != crate::machine::NativeMode::Off {
             return self.exec_impl::<true>(fiber);
         }
@@ -377,7 +377,7 @@ impl Machine {
         // Offers the frame the loop stands in (a function that was just entered, or a loop that
         // took its back edge) to native code, which runs it as far as it can and gives the frame
         // back, or finishes it.
-        #[cfg(feature = "native")]
+        #[cfg(native_tier)]
         macro_rules! native_at {
             ($back:expr) => {{
                 if NATIVE && self.native_wants(&chunk, pc, $back) {
@@ -391,7 +391,7 @@ impl Machine {
                 }
             }};
         }
-        #[cfg(not(feature = "native"))]
+        #[cfg(not(native_tier))]
         macro_rules! native_at {
             ($back:expr) => {};
         }

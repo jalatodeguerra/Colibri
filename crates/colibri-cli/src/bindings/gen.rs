@@ -395,6 +395,13 @@ pub fn generate(engine: &Engine, crates: &[BindingCrate]) -> Result<Generated, S
     })
 }
 
+/// The features of `colibri-lang` a project runner is built with: the `colibri` command's default
+/// ones without `native`. The command runs programs on the native tier (Cranelift) by default; a
+/// runner stays an interpreter, so that it does not compile Cranelift and the lock files of
+/// projects (`colibri.rust.lock`) do not list it. (`COLIBRI_NATIVE` in a runner gives the usual
+/// "built without the native tier" warning.)
+const RUNNER_LANG_FEATURES: &str = "default-features = false, features = [\"ffi\"]";
+
 /// The cargo dependency name of a binding.
 fn alias(c: &BindingCrate) -> String {
     format!("binding_{}", c.key)
@@ -414,12 +421,16 @@ fn cargo_toml(engine: &Engine, crates: &[&BindingCrate]) -> Result<String, Strin
     match engine {
         Engine::Path(root) => {
             let lang = member_path(root, "colibri-cli");
-            let _ = writeln!(out, "colibri-lang = {{ path = {} }}", quote_path(&lang)?);
+            let _ = writeln!(
+                out,
+                "colibri-lang = {{ path = {}, {RUNNER_LANG_FEATURES} }}",
+                quote_path(&lang)?
+            );
         }
         Engine::Git { url, rev } => {
             let _ = writeln!(
                 out,
-                "colibri-lang = {{ git = {}, rev = {} }}",
+                "colibri-lang = {{ git = {}, rev = {}, {RUNNER_LANG_FEATURES} }}",
                 quote(url),
                 quote(rev)
             );
@@ -738,7 +749,7 @@ mod tests {
         }];
         let got = generate(&engine(), &crates).unwrap().cargo_toml;
         let want = head(
-            "colibri-lang = { path = \"/src/colibri/crates/colibri-cli\" }\nbinding_native = { package = \"colibri-native\", path = \"/work/app/native\", features = [\"simd\", \"fast\"], default-features = false }\n",
+            "colibri-lang = { path = \"/src/colibri/crates/colibri-cli\", default-features = false, features = [\"ffi\"] }\nbinding_native = { package = \"colibri-native\", path = \"/work/app/native\", features = [\"simd\", \"fast\"], default-features = false }\n",
             &path_patches(),
         ) + PROFILES;
         assert_eq!(got, want, "\n{got}");
@@ -765,7 +776,7 @@ mod tests {
         };
         let got = generate(&engine, &crates).unwrap().cargo_toml;
         let want = head(
-            "colibri-lang = { git = \"https://example.test/colibri\", rev = \"0123abcd\" }\nbinding_alpha = { package = \"colibri-alpha\", version = \"0.1\" }\nbinding_zeta = { package = \"zeta-crate\", git = \"https://example.test/zeta\", rev = \"abc123\" }\n",
+            "colibri-lang = { git = \"https://example.test/colibri\", rev = \"0123abcd\", default-features = false, features = [\"ffi\"] }\nbinding_alpha = { package = \"colibri-alpha\", version = \"0.1\" }\nbinding_zeta = { package = \"zeta-crate\", git = \"https://example.test/zeta\", rev = \"abc123\" }\n",
             &git_patches(),
         ) + PROFILES;
         assert_eq!(got, want, "\n{got}");

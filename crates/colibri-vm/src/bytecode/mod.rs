@@ -81,7 +81,7 @@ pub struct Chunk {
     /// chunk with a non-zero value, from a pc below it.
     pub(crate) verified_len: u32,
     /// The native tier's counters and machine code for this chunk.
-    #[cfg(feature = "native")]
+    #[cfg(native_tier)]
     pub(crate) native: Box<crate::native::ChunkNative>,
 }
 

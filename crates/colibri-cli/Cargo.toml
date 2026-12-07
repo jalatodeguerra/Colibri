@@ -34,10 +34,15 @@ mimalloc = { workspace = true }
 windows-sys = { workspace = true, default-features = true, features = ["Win32_System_Console", "Win32_System_JobObjects", "Win32_Foundation", "Win32_Security"] }
 
 [features]
-default = ["ffi"]
+default = ["ffi", "native"]
 # `extern` blocks: calling C libraries (libffi). `colibri-runtime` explains the feature.
 ffi = ["colibri-runtime/ffi"]
-# The native tier (`--native`, `COLIBRI_NATIVE`): off by default, and off at run time unless asked.
+# The native tier (Cranelift; `--native`, `COLIBRI_NATIVE`): on by default, and `auto` at run time unless
+# `--native=off` or `COLIBRI_NATIVE=off` says otherwise (on macOS it is built but `off` unless asked:
+# `NATIVE_DEFAULT_AUTO`). A feature cannot depend on the target, so it
+# is accepted everywhere and `colibri-vm` builds the tier only on x86_64 and aarch64 (not on wasm,
+# Windows on aarch64 or macOS on x86_64): elsewhere the command is an interpreter, as before.
+# Embedders (`colibri-runtime`) are not affected: their `Vm` runs native code only when asked.
 native = ["colibri-runtime/native"]
 native-test-env = ["colibri-runtime/native-test-env"]
 

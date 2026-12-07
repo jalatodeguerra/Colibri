@@ -270,6 +270,13 @@ impl Vm {
         self.engine.core().steps_used()
     }
 
+    /// What the native tier has done on this `Vm` so far: all zero when the tier is off or not
+    /// built ([`crate::NATIVE_AVAILABLE`]). For tests and tools, not part of the stable API.
+    #[doc(hidden)]
+    pub fn native_stats(&self) -> crate::NativeStats {
+        self.engine.native_stats()
+    }
+
     /// The bytes this `Vm`'s entries hold: what scripts and the host functions they call
     /// allocated during an entry and has not been freed yet, with a 16-byte prefix for each
     /// allocation. `None` unless the program installed [`crate::CountingAlloc`] as its global

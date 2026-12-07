@@ -686,13 +686,21 @@ fn a_patch_with_the_same_host_functions_lets_the_parked_call_finish_on_its_old_b
 
 /// Whether the exit stress is on (`COLIBRI_TEST_NATIVE_STRESS`): native code then leaves after a
 /// few instructions, so the counters of direct calls and exits say nothing.
-#[cfg(feature = "native")]
+#[cfg(native_tier)]
 fn stressed() -> bool {
     std::env::var_os("COLIBRI_TEST_NATIVE_STRESS").is_some()
 }
 
+/// Whether compiled code counts the calls it makes through the inline frame record
+/// (`NativeStats::fast_calls`): only under `native-test-env` (see `tests/native.rs`). A plain
+/// `native` build, which `cargo test --workspace` makes, checks the results without that pin.
+#[cfg(native_tier)]
+fn fast_calls_counted() -> bool {
+    cfg!(feature = "native-test-env")
+}
+
 /// What the reload test's worker adds up, and the counters of the native tier.
-#[cfg(feature = "native")]
+#[cfg(native_tier)]
 fn reload_run(mode: colibri_vm::NativeMode, patch: bool) -> (String, colibri_vm::NativeStats) {
     let src = "fn step(i: int) -> int => i + 1\nfn worker() {\n    let mut total = step(0) + step(0) + step(0)\n    for i in 0..4 {\n        total += step(i)\n        let v = nap(1)\n        total += v - 10\n    }\n    print(\"total {total}\")\n}\nfn again() -> int {\n    let mut t = 0\n    for i in 0..4 { t += step(i) }\n    return t\n}\nfn main() {\n    let _c = go worker()\n}\n";
     let (mut m, p, out) = load(src, 200);
@@ -722,7 +730,7 @@ fn reload_run(mode: colibri_vm::NativeMode, patch: bool) -> (String, colibri_vm:
 /// Hot reload while a caller is compiled: a call from compiled code to a function whose body was
 /// swapped runs the new body (a table that outlived the reload would enter the old compiled
 /// code). `again` makes the table's entry for `step` before the patch and is called again after it.
-#[cfg(feature = "native")]
+#[cfg(native_tier)]
 #[test]
 fn a_reload_while_the_caller_is_compiled_sends_its_calls_to_the_new_body() {
     use colibri_vm::NativeMode;
@@ -739,7 +747,7 @@ fn a_reload_while_the_caller_is_compiled_sends_its_calls_to_the_new_body() {
 }
 
 /// What a worker that is compiled before a patch, and goes on in its old code after it, adds up.
-#[cfg(feature = "native")]
+#[cfg(native_tier)]
 fn old_frame_run(mode: colibri_vm::NativeMode) -> (String, colibri_vm::NativeStats) {
     let src = "fn step(i: int) -> int => i + 1\nfn worker() {\n    let mut total = 0\n    for round in 0..3 {\n        for i in 0..50 {\n            if round == 0 && i == 1 { print(\"inner\") }\n            total += step(i)\n        }\n        if round == 0 { print(\"outer\") }\n        if round == 1 { total += nap(1) }\n    }\n    print(\"total {total}\")\n}\nfn main() {\n    let _c = go worker()\n}\n";
     let (mut m, p, out) = load(src, 200);
@@ -758,7 +766,7 @@ fn old_frame_run(mode: colibri_vm::NativeMode) -> (String, colibri_vm::NativeSta
 /// The prints leave native code in round 0 so that the interpreter takes both back edges and the
 /// code has an entry at each loop head before the patch: round 1 fills the cache, and round 2, after
 /// the patch, runs that same code (a missing entry would compile new code, with empty caches).
-#[cfg(feature = "native")]
+#[cfg(native_tier)]
 #[test]
 fn a_compiled_frame_from_before_a_reload_calls_the_new_body() {
     use colibri_vm::NativeMode;
@@ -767,13 +775,16 @@ fn a_compiled_frame_from_before_a_reload_calls_the_new_body() {
     // Rounds 0 and 1 call the old `step` (i + 1), round 2 the new one (i + 100); `nap` gives 10.
     assert_eq!(off, "inner\nouter\ntotal 8785\n");
     assert_eq!(on, off, "{stats:?}");
-    assert!(stressed() || stats.fast_calls >= 100, "{stats:?}");
+    assert!(
+        stressed() || !fast_calls_counted() || stats.fast_calls >= 100,
+        "{stats:?}"
+    );
 }
 
 /// Compiled recursion inside a host callback on a coroutine's small host stack: the native stack
 /// check measures that stack, and a call that does not fit it is made on heap frames instead, with
 /// the interpreter's result.
-#[cfg(feature = "native")]
+#[cfg(native_tier)]
 #[test]
 fn deep_compiled_recursion_in_a_host_callback_on_a_small_host_stack_gives_the_same_result() {
     use colibri_vm::NativeMode;
@@ -1322,7 +1333,7 @@ fn without_the_headroom_switches_at_every_offset_keep_the_stack_limit() {
 /// interpreter runs (after the chain has been made into frames) and which calls the host function.
 /// The callback runs on the same fiber, so a panic in it carries the whole stack, and so does the
 /// host call's own failure.
-#[cfg(feature = "native")]
+#[cfg(native_tier)]
 #[test]
 fn a_host_callback_from_a_compiled_callee_sees_every_frame_of_the_chain() {
     use colibri_vm::NativeMode;
@@ -1378,7 +1389,7 @@ fn a_host_callback_from_a_compiled_callee_sees_every_frame_of_the_chain() {
     );
     assert!(stats.entries > 0, "{stats:?}");
     assert!(
-        stressed() || (stats.fast_calls >= 10 && stats.deopts > 0),
+        stressed() || ((!fast_calls_counted() || stats.fast_calls >= 10) && stats.deopts > 0),
         "{stats:?}"
     );
 }
@@ -1387,7 +1398,7 @@ fn a_host_callback_from_a_compiled_callee_sees_every_frame_of_the_chain() {
 /// patched, and the chain goes on: its frames keep the old chunks, and the calls it makes after
 /// the patch run the new bodies. The chain is compiled before it parks (the first calls do not
 /// wait), so its frames are made from records when `leaf` leaves for the host call.
-#[cfg(feature = "native")]
+#[cfg(native_tier)]
 fn parked_chain_run(mode: colibri_vm::NativeMode) -> (String, colibri_vm::NativeStats) {
     let src = "fn leaf(i: int) -> int {\n    let mut v = 10\n    if i == 5 { v = nap(1) }\n    return v + i + 1\n}\nfn mid(i: int) -> int => leaf(i) + 2\nfn top(i: int) -> int => mid(i) + 3\nfn worker() {\n    let mut total = 0\n    for round in 0..3 {\n        for i in 0..20 { total += top(i) }\n        print(\"round {round} {total}\")\n    }\n}\nfn main() {\n    let _c = go worker()\n}\n";
     let (mut m, p, out) = load(src, 200);
@@ -1406,7 +1417,7 @@ fn parked_chain_run(mode: colibri_vm::NativeMode) -> (String, colibri_vm::Native
     (out.text(), m.native_stats())
 }
 
-#[cfg(feature = "native")]
+#[cfg(native_tier)]
 #[test]
 fn a_chain_of_compiled_callees_parked_in_a_host_call_survives_a_reload() {
     use colibri_vm::NativeMode;
@@ -1415,5 +1426,8 @@ fn a_chain_of_compiled_callees_parked_in_a_host_call_survives_a_reload() {
     assert_eq!(on, off, "{stats:?}");
     assert!(off.contains("round 2"), "{off}");
     assert!(stats.entries > 0, "{stats:?}");
-    assert!(stressed() || stats.fast_calls >= 20, "{stats:?}");
+    assert!(
+        stressed() || !fast_calls_counted() || stats.fast_calls >= 20,
+        "{stats:?}"
+    );
 }

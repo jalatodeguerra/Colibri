@@ -1127,7 +1127,7 @@ serves and runs under node.
   panic (`panic(..)`, an index out of range, `expect`, arithmetic) is unaffected.
 - **The runner is part of `colibri`.** It is `crates/colibri-web` built for `wasm32-unknown-unknown`
   and compiled into the `colibri` of a release, gzipped (1.1 MB; the raw module would carry
-  `colibri` over its 15 MB size limit). A `colibri` built from source without it says so, and
+  `colibri` over its 20 MB size limit). A `colibri` built from source without it says so, and
   `--web-runner FILE` names a `colibri.wasm` (or its gzip) to use instead:
 
   ```console
@@ -1270,8 +1270,9 @@ they have.
 
 - Speed (in progress): the goal is to beat CPython 3.13 on every program in
   [`benchmarks/`](benchmarks/README.md); the VM is now ahead of it on all eight programs
-  there, and an experimental off-by-default Cranelift native tier (`--features native`) is
-  in progress.
+  there. The `colibri` command also compiles hot code to machine code with Cranelift by default
+  on Linux and Windows (`--native=off` or `COLIBRI_NATIVE=off` turns it off, `--native=auto`
+  turns it on on macOS; see [the tools](guide/tools.md#the-native-tier---native)).
 
 **Later:**
 

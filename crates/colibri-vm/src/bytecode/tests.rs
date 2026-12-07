@@ -40,7 +40,7 @@ fn test_chunk(ops: Vec<Op>) -> Chunk {
         debug: None,
         leaf: None,
         verified_len: 0,
-        #[cfg(feature = "native")]
+        #[cfg(native_tier)]
         native: Box::default(),
     }
 }

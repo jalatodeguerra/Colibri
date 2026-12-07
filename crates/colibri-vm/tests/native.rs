@@ -1,7 +1,7 @@
 //! The native tier (`--features native`) against the interpreter: the same output, panic, trace
 //! and budget steps, with the native code really entered (a run that never left the interpreter
 //! would pass any comparison).
-#![cfg(feature = "native")]
+#![cfg(native_tier)]
 
 use colibri_vm::{NativeMode, NativeStats, Options, Outcome, compile_source, run_source_native};
 
@@ -92,6 +92,15 @@ fn stressed() -> bool {
     std::env::var_os("COLIBRI_TEST_NATIVE_STRESS").is_some()
 }
 
+/// Whether compiled code counts the calls it makes through the inline frame record
+/// (`NativeStats::fast_calls`; the helper path counts always) and the instructions it starts
+/// (`insns`): it does only under `native-test-env`, which the native CI job builds. A plain
+/// `native` build, which `cargo test --workspace` makes through the default features of
+/// `colibri-lang`, runs the same programs and compares the same results, without those pins.
+fn fast_calls_counted() -> bool {
+    cfg!(feature = "native-test-env")
+}
+
 /// Native code compiled and ran, and never gave a frame back for a reason of its own: a test that
 /// means "this ran natively" asserts this, not just that something was entered.
 fn ran_natively(stats: NativeStats, what: &str) {
@@ -140,7 +149,9 @@ fn a_recursion_calls_through_the_scalar_entry() {
     let (o, stats) = compare(FIB, None, 10_000);
     assert_eq!(o.stdout, "144\n");
     if !stressed() {
-        assert_eq!(stats.fast_calls, 464, "{stats:?}");
+        if fast_calls_counted() {
+            assert_eq!(stats.fast_calls, 464, "{stats:?}");
+        }
         assert_eq!(stats.entries, 1, "{stats:?}");
     }
     ran_natively(stats, "fib");
@@ -245,7 +256,7 @@ fn main() {
     if !stressed() {
         // main -> top is made by code that is native but main's loop: top, mid and leaf are all
         // entered from compiled code.
-        assert!(stats.fast_calls >= 40, "{stats:?}");
+        assert!(!fast_calls_counted() || stats.fast_calls >= 40, "{stats:?}");
         assert!(stats.exits > 0, "{stats:?}");
     }
     // Two and three frames deep at every budget around the exit as well.
@@ -730,7 +741,9 @@ fn main() {{
 
 /// Exit stress: native code leaves for the interpreter at the instruction it is about to run,
 /// every 1, 2, 3 or 7 instructions, in every kind of place (loop edges, calls, branches, returns,
-/// divisions), and nothing a program can see changes, with and without a budget that cuts it.
+/// divisions), and nothing a program can see changes, with and without a budget that cuts it. The
+/// stress is part of the test instrumentation (`native-test-env`).
+#[cfg(feature = "native-test-env")]
 #[test]
 fn forced_exits_every_few_instructions_change_nothing() {
     let division = "fn div(a: int, b: int) -> int => a / b
@@ -2478,7 +2491,9 @@ fn main() {
     // (299 calls each, the first being made by code that is not compiled yet).
     assert!(stats.compiled >= 10 && stats.entries > 0, "{stats:?}");
     if !stressed() {
-        assert_eq!(stats.fast_calls, 9 * 299, "{stats:?}");
+        if fast_calls_counted() {
+            assert_eq!(stats.fast_calls, 9 * 299, "{stats:?}");
+        }
         assert_eq!((stats.exits, stats.deopts), (1, 1), "{stats:?}");
     }
 }
@@ -2594,7 +2609,7 @@ fn a_hook_panic_in_a_callee_three_frames_deep_has_the_callees_trace() {
     if !stressed() {
         // Calls from compiled code: top, mid and leaf, 7 times each (the first call of top is
         // made by code that is not compiled yet).
-        assert!(stats.fast_calls >= 14, "{stats:?}");
+        assert!(!fast_calls_counted() || stats.fast_calls >= 14, "{stats:?}");
     }
     let (a, _) = compare_auto(HOOK_CHAIN, None, 10_000);
     assert_eq!(a.trace, o.trace);
@@ -2774,7 +2789,10 @@ fn main() {
     let (o, stats) = compare(src, None, 10_000);
     assert!(o.panic.is_some(), "the coroutine panics at 11");
     assert!(stats.entries > 0, "{stats:?}");
-    assert!(stressed() || stats.fast_calls >= 10, "{stats:?}");
+    assert!(
+        stressed() || !fast_calls_counted() || stats.fast_calls >= 10,
+        "{stats:?}"
+    );
     let (off, _) = run(src, NativeMode::Off, None, 10_000);
     for budget in (1..=off.steps + 1).step_by(7) {
         compare(src, Some(budget), 10_000);

@@ -43,6 +43,13 @@ jobs:
               exit 1
             fi
           done
+      # `colibri` without its default features (no native tier, no libffi) is what a build for a
+      # system without Cranelift support is: it must lint and run as an interpreter, and the default
+      # mode of the native tier must then be `off`.
+      - name: colibri without its default features
+        run: |
+          cargo clippy -p colibri-lang --no-default-features --all-targets -- -D warnings
+          cargo test -p colibri-lang --no-default-features --test native_default
 
   # The VS Code extension, as it ships: the manifest is checked (the debugger it contributes,
   # against the launch attributes the adapter reads), the client is bundled with esbuild and
@@ -131,6 +138,13 @@ jobs:
           cargo clippy --target wasm32-unknown-unknown --no-default-features
           -p colibri-syntax -p colibri-check -p colibri-core -p colibri-vm -p colibri-runtime
           -p colibri-std -p colibri-pack -p colibri-web
+          -- -D warnings
+      # The `native` features on a target where the tier is not built (`build.rs` leaves the cfg
+      # `native_tier` unset): they are accepted and compile nothing that needs Cranelift. Stands for
+      # macOS x86_64 and Windows aarch64, which CI does not build.
+      - run: >-
+          cargo clippy --target wasm32-unknown-unknown --no-default-features
+          -p colibri-vm -p colibri-runtime --features colibri-vm/native-test-env,colibri-runtime/native-test-env
           -- -D warnings
 
   # The counting allocator's pointer arithmetic (the prefix, `realloc` moving it, the leaked
@@ -271,6 +285,12 @@ jobs:
         run: |
           bash .github/scripts/ci-test.sh cargo test --release -p colibri-vm --no-fail-fast
           bash .github/scripts/ci-test.sh cargo test --release -p colibri-lang --test golden
+      # The `colibri` command runs the native tier in mode `auto` by default (the steps above run
+      # the golden suite that way, in release: the interpreter and native code must agree). This
+      # one is the interpreter alone, `COLIBRI_NATIVE=off`, which a user can ask for.
+      - name: Golden tests with the native tier off (COLIBRI_NATIVE=off)
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: COLIBRI_NATIVE=off bash .github/scripts/ci-test.sh cargo test --release -p colibri-lang --test golden
       # The reference-count counters of `--profile-rc` must not change what any golden checks.
       - name: Golden tests with the reference-count counters compiled in
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
@@ -304,7 +324,8 @@ jobs:
             (cd "examples/apps/$app" && "$COLIBRI" check . && "$COLIBRI" fmt --check . && "$COLIBRI" test .)
           done
 
-  # The native tier (`--features native`, off by default, so no other job builds it): clippy, the VM
+  # The native tier, with every program forced onto native code (the other jobs build it too now,
+  # and run the `colibri` command in mode `auto`, which is the default): clippy, the VM
   # tests, the golden suite and the runtime's budget, coroutine, leak, memory-limit, debugger and
   # host-boundary tests with every program forced onto native code (`COLIBRI_TEST_NATIVE`, read only
   # with `native-test-env`; the golden suite fails if it compiled nothing or if the compiler
@@ -402,9 +423,9 @@ jobs:
         env:
           EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
-          cargo build --release -p colibri-lang --bin colibri
+          cargo build --release -p colibri-lang --bin colibri --no-default-features --features ffi
           without=$(wc -c < "target/release/colibri$EXE")
-          cargo build --release -p colibri-lang --bin colibri --features native
+          cargo build --release -p colibri-lang --bin colibri
           with=$(wc -c < "target/release/colibri$EXE")
           echo "colibri release on ${{ runner.os }}: $without bytes without the native tier, $with bytes with it"
           echo "colibri release on ${{ runner.os }}: $without bytes without the native tier, $with bytes with it" >> "$GITHUB_STEP_SUMMARY"
@@ -412,7 +433,8 @@ jobs:
           echo 'fn main() { print("native ok") }' > "$RUNNER_TEMP/hello.colibri"
           "target/release/colibri$EXE" run --native=always "$RUNNER_TEMP/hello.colibri"
 
-  # DESIGN §17.4: a stripped release `colibri` is under 15 MB, and a built program starts fast.
+  # DESIGN §17.4: a stripped release `colibri` is under 20 MB (17 MB before the native tier, which
+  # adds about 3.3 MB; raised 2026-12-07), and a built program starts fast.
   # The `colibri` measured is the one that ships: with the web runner inside. The runner is built
   # first (`crates/colibri-web` with `--profile web`, opt-level z, 3.6 MB) and gzipped (1.1 MB), and `COLIBRI_WEB_RUNNER` names it for
   # the build of `colibri` (`crates/colibri-cli/build.rs`); embedded raw it would not fit.
@@ -441,8 +463,8 @@ jobs:
       - name: Size gate
         run: |
           size=$(stat -c %s target/release/colibri)
-          echo "colibri (with the web runner): $size bytes (limit 17000000)"
-          test "$size" -le 17000000
+          echo "colibri (with the web runner): $size bytes (limit 20000000)"
+          test "$size" -le 20000000
       # The demo page, built by the shipped `colibri`: the runner it writes is the one that was
       # embedded, byte for byte (the gzip round trip), and the page works when served and run
       # under node (no browser): `examples/web/smoke.mjs`.
@@ -473,7 +495,7 @@ jobs:
 
   # Phase 4's finish line, on each system with a real toolchain: `examples/bindings` (a package
   # with a Rust crate of its own) runs, passes its tests, reloads a Colibri edit under `--watch`,
-  # ships as one executable under 15,000,000 bytes, and a fresh clone checks without cargo. The
+  # ships as one executable under 17,000,000 bytes (its runner has no native tier), and a fresh clone checks without cargo. The
   # steps are `examples/bindings/smoke.sh`, which can be run by hand. The project runner is built
   # against this checkout (`COLIBRI_SOURCE`). `COLIBRI_HOME` is cached (keyed on the lock and the
   # example), which saves downloading and compiling the third-party crates; the engine's own

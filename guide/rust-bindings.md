@@ -97,7 +97,9 @@ Colibri `struct`. [`examples/bindings`](../examples/bindings) is a complete pack
 crate wrapping two others.
 
 Such a package needs a project runner: the `colibri` you installed plus your binding crates,
-built by cargo once and kept in a cache. You do not call the runner yourself.
+built by cargo once and kept in a cache. You do not call the runner yourself. A runner has no
+[native tier](tools.md#the-native-tier---native): the package runs in the interpreter, with
+`colibri run` as in the program `colibri build` makes.
 
 ## Crates that bring a window or a dialog
 

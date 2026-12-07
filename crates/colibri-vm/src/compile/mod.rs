@@ -578,7 +578,7 @@ impl<'a> FnCompiler<'a> {
             }),
             leaf: None,
             verified_len: 0,
-            #[cfg(feature = "native")]
+            #[cfg(native_tier)]
             native: Default::default(),
         };
         let mut chunk = chunk;

@@ -2,7 +2,7 @@
 //! cost model of `auto`, against the interpreter. Programs that drop the last reference to an
 //! object with a `Drop` hook at each kind of site (a register, a local, a map entry, a list
 //! element) must run the hook at the same point and in the same order as the interpreter does.
-#![cfg(feature = "native")]
+#![cfg(native_tier)]
 
 use colibri_vm::{NativeMode, NativeStats, Options, Outcome, run_source_native};
 

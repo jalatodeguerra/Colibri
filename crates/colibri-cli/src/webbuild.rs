@@ -14,7 +14,7 @@
 //!
 //! **The runner.** `colibri.wasm` is built by the release pipeline and compiled into `colibri`
 //! from the file `COLIBRI_WEB_RUNNER` names when `colibri` is built (see `build.rs`), compressed:
-//! raw it is 3.6 MB, which would take `colibri` near its 15 MB size gate, gzipped it is 1.1 MB.
+//! raw it is 3.6 MB, which would take `colibri` near its 20 MB size gate, gzipped it is 1.1 MB.
 //! A `colibri` built without it says so and builds nothing; `--web-runner FILE` names a runner
 //! to use instead (a `colibri.wasm` just built from `crates/colibri-web`, or the pipeline's
 //! gzip file).
