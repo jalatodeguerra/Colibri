@@ -413,7 +413,7 @@ impl ListObj {
     ///
     /// Engine use only (see `lend_at`).
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     pub fn unlend_at(&self, i: usize, v: Value) -> Result<(), Value> {
         match self.items.borrow_mut().get_mut(i) {
             Some(slot) => {
