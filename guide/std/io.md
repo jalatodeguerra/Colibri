@@ -68,7 +68,7 @@ Writes `text` and a newline to standard error.
 fn read_line() -> Result[Option[str]]
 ```
 
-Reads the next line of standard input without its line ending (`\n` or `\r\n`). Gives `none` at the end of the input. Only the coroutine that reads waits: the others run meanwhile, as they do while a `Stream` of `process` or `http` is read. Standard output is flushed first, so a prompt written with `write` shows. A read that is cancelled while it waits takes no input with it.
+Reads the next line of standard input without its line ending (`\n` or `\r\n`). Gives `none` at the end of the input. Only the coroutine that reads waits: the others run meanwhile, as they do while a `Stream` of `process` or `http` is read. Standard output is flushed first, so a prompt written with `write` shows. A read that is cancelled while it waits takes no input with it. A thread task reads the same standard input as `main`, through the one reader the process has: its read suspends only its own coroutine, and two reads (on any threads) never get the same bytes. (A host that gave `main` an input of its own gives thread tasks an empty one, unless it chose another for them.)
 
 Needs the `os` capability.
 

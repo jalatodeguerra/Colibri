@@ -123,6 +123,11 @@ a subprocess it waits for (`process.run`) or a host function that blocks, is wai
 program ends: a long wait belongs in a coroutine, which `cancel()` can end, or in a call that sleeps
 in short steps.)
 
+A task reads the same standard input as `main`: `io.read_line()` in a task takes the next line
+of the process's input, suspends only the coroutine that asks (the rest of the task goes on), and
+two reads, in `main` and in any number of tasks, never get the same bytes. So a task can read a
+protocol from standard input and pass what it reads on through a channel.
+
 ## A task has its own objects
 
 A task is an *isolate*. Everything its closure captures is **copied** to the task when it starts,

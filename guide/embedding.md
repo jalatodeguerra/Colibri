@@ -711,6 +711,15 @@ that says the function is not available in a thread task. What the setup registe
 declared the same as on the main `Vm`, and the main `Vm`'s capabilities apply. `Vm::load_source`
 and the other loaders give the workers the program to build from.
 
+A worker reads the same standard input as the main `Vm`. When `StdConfig::stdin` is `None` (the
+process's input, what `colibri run` uses), every worker reads it through the one reader the process
+has: only a read that is pending takes bytes, it suspends only its own coroutine, and two reads
+on any threads never get the same bytes. When the host gave the main `Vm` an input of its own
+(`StdConfig::stdin` is `Some`: it is not `Send`, so it cannot be shared), `WorkerStd::from_config`
+gives the workers an empty one, so a task never competes with `main` for it; `WorkerStd::with_stdin`
+makes each worker an input of its own instead. Writes work the other way round: `print` in a task goes
+through the writer given to `VmBuilder::stdout_shared`, or to the process's standard output.
+
 ```rust
 use colibri_runtime as colibri;
 

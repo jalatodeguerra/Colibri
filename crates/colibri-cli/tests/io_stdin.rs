@@ -1,6 +1,6 @@
 //! `io` on the real process streams: a partial line reaches a pipe at `io.flush` (and before a
 //! read waits for input) while the program is still running, and reads of standard input
-//! suspend only the coroutine that reads. Each test controls the program's pipes and waits for
+//! suspend only the coroutine that reads, in a thread task as in `main`. Each test controls the program's pipes and waits for
 //! events in order: nothing here depends on how long anything takes.
 
 use std::io::{Read, Write};
@@ -402,4 +402,132 @@ fn input_nobody_asked_for_stays_for_the_program_that_runs_next() {
     let (all, ok) = run.finish();
     assert!(ok);
     assert_eq!(all, "got ok(some(\"one\"))\ntwo\n");
+}
+
+#[test]
+fn a_thread_task_reads_the_standard_input_of_the_process() {
+    let mut run = Run::start(
+        "task-read",
+        r#"import io
+
+fn main() {
+    let h = task.run(fn() => io.read_line())
+    print("started")
+    print("got {h.join()}")
+}
+"#,
+    );
+    // Nothing is sent before the program says it waits: the answer cannot be "end of input".
+    run.until("started\n");
+    run.send("hello\n");
+    let (all, ok) = run.finish();
+    assert!(ok);
+    assert_eq!(all, "started\ngot ok(ok(some(\"hello\")))\n");
+}
+
+#[test]
+fn a_thread_task_sees_the_end_of_the_input_only_when_it_ends() {
+    let mut run = Run::start(
+        "task-eof",
+        r#"import io
+
+fn main() {
+    let h = task.run(fn() => io.read_line().expect("read") or "end")
+    let all = task.run(fn() => io.read_all().expect("read"))
+    print("started")
+    print("{h.join().expect("task")} / {all.join().expect("task").len()}")
+}
+"#,
+    );
+    run.until("started\n");
+    run.send("one\nrest");
+    run.close_stdin();
+    let (out, ok) = run.finish();
+    assert!(ok);
+    // One line, then the other task takes what is left to the end: neither sees a byte twice.
+    // (Which task asks first is not fixed: either the line or the rest comes first.)
+    assert!(
+        out == "started\none / 4\n" || out == "started\nend / 8\n",
+        "{out:?}"
+    );
+}
+
+#[test]
+fn threads_and_main_reading_at_once_get_whole_lines_and_no_byte_twice() {
+    let mut run = Run::start(
+        "task-many",
+        r#"import io
+
+fn take(n: int) -> List[str] {
+    let lines: List[str] = []
+    for _ in 0..n {
+        lines.push(io.read_line().expect("read") or "end")
+    }
+    return lines
+}
+
+fn main() {
+    let a = task.run(fn() => take(3))
+    let b = task.run(fn() => take(3))
+    let c = task.run(fn() => take(3))
+    print("started")
+    let all = take(3)
+    all.extend(a.join().expect("a"))
+    all.extend(b.join().expect("b"))
+    all.extend(c.join().expect("c"))
+    all.sort()
+    print(all.join(","))
+}
+"#,
+    );
+    run.until("started\n");
+    // The lines arrive cut anywhere: a read waits for a whole one.
+    for piece in [
+        "l0\nl",
+        "1\nl2\n",
+        "l3\nl4",
+        "\nl5\nl6\nl",
+        "7\n",
+        "l8\nl",
+        "9\nl10\nl11\n",
+    ] {
+        run.send(piece);
+    }
+    let (all, ok) = run.finish();
+    assert!(ok);
+    assert_eq!(all, "started\nl0,l1,l10,l11,l2,l3,l4,l5,l6,l7,l8,l9\n");
+}
+
+#[test]
+fn a_read_in_a_thread_task_suspends_only_its_own_coroutine() {
+    let mut run = Run::start(
+        "task-ticks",
+        r#"import io
+
+fn ticker() {
+    for i in 0..3 {
+        print("tick {i}")
+        wait(0.01)
+    }
+}
+
+fn work() -> str {
+    let t = go ticker()
+    let line = io.read_line().expect("read") or "end"
+    t.join()
+    return line
+}
+
+fn main() {
+    print("got {task.run(work).join()}")
+}
+"#,
+    );
+    // The ticks come from the task's own thread while its main coroutine waits for input.
+    let seen = run.until("tick 2\n");
+    assert_eq!(seen, "tick 0\ntick 1\ntick 2\n");
+    run.send("hello\n");
+    let (all, ok) = run.finish();
+    assert!(ok);
+    assert_eq!(all, "tick 0\ntick 1\ntick 2\ngot ok(\"hello\")\n");
 }

@@ -147,8 +147,8 @@ fn colibri_run_collects_what_a_worker_prints_and_gives_it_the_assets_and_argumen
             text(ask(&mut vm, "asset_text", vec![])),
             "hello from the assets"
         );
-        // A worker never reads the host's standard input.
-        assert_eq!(text(ask(&mut vm, "stdin_line", vec![])), "no input");
+        // (A worker of `colibri run` reads the process's standard input like `main`; the test
+        // process's is not ours to give, so `io_stdin.rs` runs the real tool on a pipe.)
     });
 }
 
