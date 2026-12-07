@@ -161,8 +161,10 @@ pub fn native_mode() -> Option<colibri_runtime::NativeMode> {
             Some(choice.mode)
         }
         Err(NativeError::Unavailable) => {
+            // Not only a build without the `native` feature: the tier is not built on every
+            // system (macOS x86_64, Windows aarch64), and a project runner never has it.
             eprintln!(
-                "error: this `colibri` was built without the native tier (the `native` feature)"
+                "error: this `colibri` has no native tier (it is not built for this system, in a project runner or without the `native` feature): `--native` can only be `off`"
             );
             std::process::exit(2);
         }

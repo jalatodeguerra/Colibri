@@ -447,7 +447,10 @@ $ colibri run --native=always tool.colibri    # compile at the first call, for t
 `repl` and a program made by `colibri build`, which reads `COLIBRI_NATIVE` when it starts. A
 `--native` of `auto` or `always` in a `colibri` that was built without the tier is an error, and
 `COLIBRI_NATIVE` there only prints a warning. Running with `--profile`, `--profile-rc` or under the
-debugger uses the interpreter. The tier belongs to the `colibri` command: a Rust program that
+debugger uses the interpreter. So does a package with `[rust-dependencies]`: it runs in its
+[project runner](rust-bindings.md), with `colibri run` as with the program `colibri build` makes of
+it, and a project runner is built without the tier (it would otherwise compile Cranelift for
+every project). The tier belongs to the `colibri` command: a Rust program that
 embeds Colibri gets it only by asking, see [embedding](embedding.md#the-native-tier).
 
 ## Building: `build`
