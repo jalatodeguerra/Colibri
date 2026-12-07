@@ -139,6 +139,13 @@ jobs:
           -p colibri-syntax -p colibri-check -p colibri-core -p colibri-vm -p colibri-runtime
           -p colibri-std -p colibri-pack -p colibri-web
           -- -D warnings
+      # The `native` features on a target where the tier is not built (`build.rs` leaves the cfg
+      # `native_tier` unset): they are accepted and compile nothing that needs Cranelift. Stands for
+      # macOS x86_64 and Windows aarch64, which CI does not build.
+      - run: >-
+          cargo clippy --target wasm32-unknown-unknown --no-default-features
+          -p colibri-vm -p colibri-runtime --features colibri-vm/native-test-env,colibri-runtime/native-test-env
+          -- -D warnings
 
   # The counting allocator's pointer arithmetic (the prefix, `realloc` moving it, the leaked
   # account table) under Miri. Its unit tests call `CountingAlloc(System)` directly.

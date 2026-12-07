@@ -215,7 +215,7 @@ pub fn run_source_native(
     }
     #[cfg(native_tier)]
     machine.set_native_cost_gate(options.native_cost_gate);
-    #[cfg(feature = "native-test-env")]
+    #[cfg(all(native_tier, feature = "native-test-env"))]
     {
         machine.set_native_instrument(true);
         if options.native_stress > 0 {
