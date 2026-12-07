@@ -13,7 +13,8 @@ use std::time::Duration;
 const EVENT: Duration = Duration::from_secs(60);
 
 fn script(name: &str, source: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("colibri-term-pipes-{}-{name}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("colibri-term-pipes-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("main.colibri");

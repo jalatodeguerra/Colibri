@@ -504,9 +504,10 @@ pub fn std_pages() -> Vec<(String, String)> {
 
 /// Text a page has between its opening and its first section: what a table of one-line entries
 /// cannot say, such as a sample. (The sample runs as a golden test of the same name.)
-const PAGE_NOTES: &[(&str, &str)] = &[(
-    "json",
-    r#"## A field named `type`
+const PAGE_NOTES: &[(&str, &str)] = &[
+    (
+        "json",
+        r#"## A field named `type`
 
 Many JSON messages have a `type` field, and `type` is a keyword in Colibri, so it cannot be the name of a field. `@rename("type")` gives the field another name in Colibri (`kind` here) and keeps `type` as the JSON key, for decoding and for encoding:
 
@@ -560,7 +561,7 @@ fn main() {
 
 A type the format cannot hold (a class, `Bytes`, a `Set`, a `Map` whose keys are not `str`) is a panic, as `json.decode` of it is an error: there is no schema to give.
 "#,
-),
+    ),
     (
         "term",
         r#"## A program that reads keys

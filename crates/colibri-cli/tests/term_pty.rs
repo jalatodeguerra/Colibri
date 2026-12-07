@@ -312,7 +312,10 @@ fn raw_mode_turns_echo_and_line_editing_off_and_keys_arrive_as_events_until_the_
     pty.send(b"q");
     pty.until("restored\n");
     assert_eq!(flags(&pty.mode()), COOKED);
-    assert!(same_mode(&pty.mode(), &original), "the mode is the one it was");
+    assert!(
+        same_mode(&pty.mode(), &original),
+        "the mode is the one it was"
+    );
     pty.until("end\n");
     assert!(pty.wait().success());
 }
@@ -402,7 +405,11 @@ fn the_mode_is_given_back_when_the_program_ends_in_any_way() {
         ("exit", "os.exit(3)", Some(3)),
         // The guard is in a cycle, which is never freed: the mode is given back by the end of
         // the process, not by the guard's `Drop`.
-        ("leak", "let h = Holder { me: none, g: guard }\n    h.me = some(h)\n    os.exit(4)", Some(4)),
+        (
+            "leak",
+            "let h = Holder { me: none, g: guard }\n    h.me = some(h)\n    os.exit(4)",
+            Some(4),
+        ),
     ] {
         let mut pty = Pty::start(
             &format!("end-{name}"),
@@ -434,7 +441,10 @@ fn main() {{
         } else {
             assert_eq!(status.code(), code, "{name}");
         }
-        assert!(same_mode(&pty.mode(), &original), "{name}: the mode is back");
+        assert!(
+            same_mode(&pty.mode(), &original),
+            "{name}: the mode is back"
+        );
     }
 }
 
@@ -464,7 +474,10 @@ fn main() {
         pty.signal(signal);
         let status = pty.wait();
         assert_eq!(status.signal(), Some(signal), "{name}: ended by the signal");
-        assert!(same_mode(&pty.mode(), &original), "{name}: the mode is back");
+        assert!(
+            same_mode(&pty.mode(), &original),
+            "{name}: the mode is back"
+        );
     }
 }
 
@@ -567,22 +580,17 @@ fn pastes_focus_changes_and_kitty_keys_arrive_as_events() {
     // a shifted letter, and a stop.
     pty.send(b"\x1b[200~one\x1b[A\rtwo\x1b[201~\x1b[O\x1b[I\x1b[99;5u\x1b[97:65;2uq");
     let seen = pty.until("key Char('q')");
-    let events: Vec<&str> = seen
-        .lines()
-        .skip_while(|l| *l != "ready")
-        .skip(1)
-        .collect();
+    let events: Vec<&str> = seen.lines().skip_while(|l| *l != "ready").skip(1).collect();
     assert_eq!(
         events,
         [
-            "paste 10 one\u{1b}[A\rtwo".replace('\u{1b}', "ESC").as_str(),
+            "paste 10 oneESC[A\rtwo",
             "focus false",
             "focus true",
             "key Char('c') c=true a=false s=false",
             "key Char('A') c=false a=false s=true",
             "key Char('q') c=false a=false s=false",
-        ]
-        .map(|l| l.replace("ESC[A\rtwo", "ESC[A\rtwo")),
+        ],
         "{seen:?}"
     );
     assert!(pty.wait().success());
@@ -624,11 +632,7 @@ fn a_character_and_a_paste_split_across_writes_arrive_whole_and_a_lone_escape_is
     // An Esc and a letter that come together are Alt and the letter.
     pty.send(b"\x1bxq");
     let seen = pty.until("key Char('q') c=false a=false s=false\n");
-    let events: Vec<&str> = seen
-        .lines()
-        .skip_while(|l| *l != "ready")
-        .skip(1)
-        .collect();
+    let events: Vec<&str> = seen.lines().skip_while(|l| *l != "ready").skip(1).collect();
     assert_eq!(
         events,
         [

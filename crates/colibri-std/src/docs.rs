@@ -2049,7 +2049,10 @@ const TERM: Table = &[
         "Error.NotRaw",
         "A switch (`enable_paste`, ...) was asked for while the terminal is not in raw mode: call `raw` first.",
     ),
-    ("Error.Other", "Any other failure, with the system's own wording."),
+    (
+        "Error.Other",
+        "Any other failure, with the system's own wording.",
+    ),
     ("Stream", "One of the three standard streams."),
     ("Stream.Stdin", "Standard input."),
     ("Stream.Stdout", "Standard output."),
@@ -2059,7 +2062,10 @@ const TERM: Table = &[
         "What a key is. A character is `Char(c)` as typed (`Char('a')`, `Char('A')` where the terminal says Shift-a, `Char('é')`), so Ctrl-a is `Char('a')` with `ctrl`. Space is `Char(' ')`.",
     ),
     ("KeyCode.Char", "A character."),
-    ("KeyCode.Enter", "Enter (Return), the byte `\\r`. Ctrl-J (`\\n`) is `Char('j')` with `ctrl`."),
+    (
+        "KeyCode.Enter",
+        "Enter (Return), the byte `\\r`. Ctrl-J (`\\n`) is `Char('j')` with `ctrl`.",
+    ),
     ("KeyCode.Tab", "Tab. Shift-Tab is `Tab` with `shift`."),
     (
         "KeyCode.Backspace",
@@ -2079,7 +2085,10 @@ const TERM: Table = &[
     ("KeyCode.PageDown", "Page Down."),
     ("KeyCode.Insert", "Insert."),
     ("KeyCode.Delete", "Delete."),
-    ("KeyCode.F", "A function key: `F(1)` to `F(35)` (terminals send F1 to F20; the Kitty protocol names more)."),
+    (
+        "KeyCode.F",
+        "A function key: `F(1)` to `F(35)` (terminals send F1 to F20; the Kitty protocol names more).",
+    ),
     (
         "Key",
         "A key press and the modifiers held with it. Only Shift, Alt and Ctrl are reported (not Super or the lock keys). A terminal does not say that Shift was held for a letter or a symbol (it sends `A`, `!`), so `shift` is set for those only with the Kitty keyboard protocol (`enable_kitty_keys`) and for the keys that are not characters (arrows, Tab, function keys, ...). Alt is an Escape before the key (or the Kitty protocol's modifier), which is why Alt-Escape is two Escapes and Alt-[ cannot be told from the start of a sequence without the wait for more bytes.",
@@ -2092,7 +2101,10 @@ const TERM: Table = &[
         "Event",
         "Something that happened at the terminal, from `read_event`.",
     ),
-    ("Event.Key", "A key was pressed (a repeat counts as a press; releases are not reported)."),
+    (
+        "Event.Key",
+        "A key was pressed (a repeat counts as a press; releases are not reported).",
+    ),
     (
         "Event.Paste",
         "Text was pasted, as it came: escape sequences in it are text, and line breaks are what the terminal sent (often `\\r`). Only after `enable_paste`: without it a paste is the keys of its characters.",
@@ -2133,15 +2145,24 @@ const TERM: Table = &[
         "enable_paste",
         "Asks the terminal to bracket pastes, so that a paste is one `Event.Paste` and not the keys of its text. Needs raw mode (`Error.NotRaw`); undone when the last `Raw` is restored and at the end of the program. A terminal that does not know it ignores the request.",
     ),
-    ("disable_paste", "Switches `enable_paste` off. Fine when it was not on."),
+    (
+        "disable_paste",
+        "Switches `enable_paste` off. Fine when it was not on.",
+    ),
     (
         "enable_focus",
         "Asks the terminal to report when it gains or loses the focus, as `Event.Focus`. Needs raw mode; undone with it. A terminal that does not know it ignores the request.",
     ),
-    ("disable_focus", "Switches `enable_focus` off. Fine when it was not on."),
+    (
+        "disable_focus",
+        "Switches `enable_focus` off. Fine when it was not on.",
+    ),
     (
         "enable_kitty_keys",
         "Asks for the Kitty keyboard protocol's \"disambiguate escape codes\" level: Escape, Ctrl-keys, Alt-keys and the modified keys that a plain terminal makes ambiguous (Ctrl-I and Tab, Ctrl-[ and Escape) arrive as `CSI u` sequences with exact modifiers, and `shift` is reported for characters. Needs raw mode; the terminal's previous level is back with the mode. A terminal that does not know it ignores the request (the keys then arrive as without it: look at what the terminal is, or at whether the keys that matter to you arrive).",
     ),
-    ("disable_kitty_keys", "Switches `enable_kitty_keys` off. Fine when it was not on."),
+    (
+        "disable_kitty_keys",
+        "Switches `enable_kitty_keys` off. Fine when it was not on.",
+    ),
 ];
