@@ -9,12 +9,15 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(native_tier)");
     println!("cargo::rerun-if-changed=build.rs");
     let var = |name: &str| std::env::var(name).unwrap_or_default();
-    let (arch, os, family) = (
+    let (arch, os, family, width) = (
         var("CARGO_CFG_TARGET_ARCH"),
         var("CARGO_CFG_TARGET_OS"),
         var("CARGO_CFG_TARGET_FAMILY"),
+        var("CARGO_CFG_TARGET_POINTER_WIDTH"),
     );
+    // 64-bit pointers only: x86_64 and aarch64 also have 32-bit ABIs (`gnux32`, `ilp32`).
     let supported = matches!(arch.as_str(), "x86_64" | "aarch64")
+        && width == "64"
         && !family.split(',').any(|f| f == "wasm")
         && !(os == "windows" && arch == "aarch64")
         && !(os == "macos" && arch == "x86_64");

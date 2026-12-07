@@ -19,10 +19,10 @@ colibri-ffi = { path = "../colibri-ffi", optional = true }
 corosensei = "0.3.4"
 # The native tier (`native`): Cranelift compiles hot chunks to machine code. Pinned exactly: the
 # icache fix for Apple aarch64 (wasmtime #11989) is in 0.138.0, and the JIT crate is lightly maintained, so
-# an upgrade is a decision, not a `cargo update`. Only on the targets CI covers (x86_64 and aarch64, not
+# an upgrade is a decision, not a `cargo update`. Only on the targets CI covers (64-bit x86_64 and aarch64, not
 # wasm, Windows on aarch64 or macOS on x86_64; `build.rs` makes the same choice for the code): a
 # feature cannot depend on the target, so elsewhere `native` is accepted and builds nothing.
-[target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(target_family = "wasm"), not(all(windows, target_arch = "aarch64")), not(all(target_os = "macos", target_arch = "x86_64"))))'.dependencies]
+[target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), target_pointer_width = "64", not(target_family = "wasm"), not(all(windows, target_arch = "aarch64")), not(all(target_os = "macos", target_arch = "x86_64"))))'.dependencies]
 cranelift-codegen = { version = "=0.138.0", optional = true, default-features = false, features = ["std", "unwind", "host-arch"] }
 cranelift-frontend = { version = "=0.138.0", optional = true, default-features = false, features = ["std"] }
 cranelift-module = { version = "=0.138.0", optional = true, default-features = false }
