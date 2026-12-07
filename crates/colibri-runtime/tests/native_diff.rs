@@ -3,7 +3,8 @@
 //! as native code (`always`), and the two must agree on the output and on how the run ended,
 //! panic message and stack included. A variant whose two interpreter runs already differ (time,
 //! randomness, thread order) is not compared. Programs with channels, `while` or `loop` are
-//! left out, as there: a mutation can make them wait or run for ever.
+//! left out, as there: a mutation can make them wait or run for ever. Programs that start thread
+//! tasks are compared only as written (a mutation can make their output depend on thread order).
 //!
 //! `COLIBRI_NATIVE_DIFF_STRIDE=1` runs every variant (the default is every third).
 #![cfg(feature = "native")]
@@ -92,6 +93,19 @@ fn mutated_golden_programs_run_the_same_natively() {
         }
         let lines: Vec<&str> = src.lines().collect();
         let mut variants = vec![src.clone()];
+        // A program that starts thread tasks is compared as written only: a mutation can drop
+        // the join or the lock that makes its output not depend on thread order, and two
+        // interpreter runs agreeing by chance does not make it deterministic.
+        if src.contains("task.run") || src.contains("spawn") {
+            for variant in variants {
+                seen += 1;
+                if !seen.is_multiple_of(stride) {
+                    continue;
+                }
+                compare(&variant, &mut compared, &mut skipped);
+            }
+            continue;
+        }
         for skip in 0..lines.len() {
             let kept: Vec<&str> = lines
                 .iter()
@@ -114,20 +128,7 @@ fn mutated_golden_programs_run_the_same_natively() {
             if !seen.is_multiple_of(stride) {
                 continue;
             }
-            let interpreted = run(&variant, colibri::NativeMode::Off);
-            if interpreted != run(&variant, colibri::NativeMode::Off) {
-                skipped += 1;
-                continue;
-            }
-            let native = run(&variant, colibri::NativeMode::Always);
-            if interpreted != native {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "--- program\n{variant}\n--- interpreter\n{interpreted}\n--- native\n{native}"
-                );
-                panic!("native code and the interpreter differ");
-            }
-            compared += 1;
+            compare(&variant, &mut compared, &mut skipped);
         }
     }
     let after = colibri::native_totals();
@@ -140,4 +141,23 @@ fn mutated_golden_programs_run_the_same_natively() {
     assert!(compared > 100, "only {compared} variants were compared");
     #[cfg(feature = "native-test-env")]
     assert!(after.entries > before.entries, "nothing ran natively");
+}
+
+/// Runs `variant` in the interpreter twice and, when those agree, as native code: the output and
+/// the way the run ended must be the same.
+fn compare(variant: &str, compared: &mut usize, skipped: &mut usize) {
+    let interpreted = run(variant, colibri::NativeMode::Off);
+    if interpreted != run(variant, colibri::NativeMode::Off) {
+        *skipped += 1;
+        return;
+    }
+    let native = run(variant, colibri::NativeMode::Always);
+    if interpreted != native {
+        let _ = writeln!(
+            std::io::stderr(),
+            "--- program\n{variant}\n--- interpreter\n{interpreted}\n--- native\n{native}"
+        );
+        panic!("native code and the interpreter differ");
+    }
+    *compared += 1;
 }
