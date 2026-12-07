@@ -582,4 +582,10 @@ fn errors_point_into_the_entry_that_was_typed() {
     assert!(err.contains("panic: index 2 out of bounds"), "{err}");
     assert!(err.contains("(<repl>:1:1)"), "{err}");
     assert!(!err.contains("<init"), "{err}");
+    // An unfinished entry that an empty line submits, after a definition: the error is where
+    // the entry stops, not in the definition that the session program has after it.
+    let (_, err) = repl("let pad = 1\n1 +\n\n");
+    assert!(err.contains("found end of file"), "{err}");
+    assert!(err.contains("<repl>:1:4"), "{err}");
+    assert!(!err.contains("<session>"), "{err}");
 }

@@ -504,7 +504,10 @@ impl Repl {
     fn refuse_unparsed(&mut self, text: &str) -> bool {
         let mut sources = colibri_syntax::SourceMap::new();
         let entry = sources.add_file("<repl>", self.entry.as_str());
-        let (_, diagnostics) = parse_file(entry, text);
+        // Without the blank end (a console sends the line break of the last line): an error at
+        // the end is then on the last line typed, where the snippet shows it, not on a line
+        // after it.
+        let (_, diagnostics) = parse_file(entry, text.trim_end());
         let errors: Vec<Diagnostic> = diagnostics.into_iter().filter(|d| d.is_error()).collect();
         let Some(first) = errors.first() else {
             return false;

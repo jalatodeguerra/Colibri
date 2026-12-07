@@ -238,6 +238,8 @@ fn an_unfinished_entry_after_definitions_is_reported_where_it_stops() {
         ("print(1 +", (1, 10)),
         ("let r = 2\nr +", (2, 4)),
         ("if true { print(1) } else", (1, 26)),
+        // As `colibri repl` sends it, with the line breaks of the lines typed.
+        ("print(1 +\n\n", (1, 10)),
     ] {
         let e = r.eval_full(entry).unwrap_err();
         assert_eq!(e.kind(), Kind::Incomplete, "{e}");
