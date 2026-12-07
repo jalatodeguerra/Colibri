@@ -174,6 +174,7 @@ pub(crate) struct Instrument {
     pub stress: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compile(
     chunk: &Rc<Chunk>,
     jit: &Rc<JitHandle>,
