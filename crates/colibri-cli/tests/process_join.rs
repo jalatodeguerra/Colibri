@@ -301,7 +301,7 @@ fn main() -> Result[()] {
 
 /// `wait` is the program's end, not its pipes': one it started that keeps them open does not hold
 /// it up (`join` does wait for them), and the program stays uncollected so that `kill` still ends
-/// its group.
+/// its group: the `sleep` the shell left behind is gone once `kill` returns.
 #[cfg(unix)]
 #[test]
 fn wait_does_not_wait_for_what_holds_the_pipes_and_kill_still_ends_the_group() {
@@ -314,18 +314,48 @@ fn wait_does_not_wait_for_what_holds_the_pipes_and_kill_still_ends_the_group() {
 fn main() -> Result[()] {
     let mut o = process.options()
     o.group = true
-    // The shell ends at once; the `sleep` it started keeps its pipes for a while.
-    let child = process.spawn_with("sh", ["-c", "sleep 20 & echo started"], o)?
+    // The shell ends at once, with status 3; the `sleep` it started keeps its pipes, and would
+    // live for minutes if nothing ended it.
+    let child = process.spawn_with("sh", ["-c", "sleep 300 & echo $!; exit 3"], o)?
     let status = child.wait()?
     print("status {status}")
     print(child.try_wait()? == none)
     let out = child.kill()?
-    print(out.stdout.trim())
+    print("sleep {out.stdout.trim()}")
     print(child.try_wait()? != none)
     return ok(())
 }
 "#,
     );
-    assert_eq!(got, "status 0\ntrue\nstarted\ntrue\n", "{got}");
+    let sleep = got
+        .lines()
+        .find_map(|l| l.strip_prefix("sleep "))
+        .unwrap_or_else(|| panic!("no pid in {got:?}"))
+        .to_string();
+    assert_eq!(
+        got,
+        format!("status 3\ntrue\nsleep {sleep}\ntrue\n"),
+        "{got}"
+    );
+    // Killed with its group: it is gone (or a zombie nobody collected yet) within moments, long
+    // before its 300 s are over.
+    let gone = (0..600).any(|_| {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &sleep])
+            .output()
+            .expect("ps runs");
+        let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if state.is_empty() || state.starts_with('Z') {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        false
+    });
+    if !gone {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &sleep])
+            .status();
+    }
+    assert!(gone, "the `sleep` of the group outlived `kill`");
     let _ = fs::remove_dir_all(&dir);
 }
