@@ -939,6 +939,11 @@ mod tests {
         assert_eq!(decode(b"\x1b[5y", false), Next::Skip(4));
         assert_eq!(decode(b"\x1b[99~", false), Next::Skip(5));
         assert_eq!(decode(b"\x1bOz", false), Next::Skip(3));
+        // A private marker or an intermediate byte makes it another sequence, even when its final
+        // byte is a key's: the reply to a query of the Kitty protocol's level is not the key `a`.
+        assert_eq!(decode(b"\x1b[?97u", false), Next::Skip(6));
+        assert_eq!(decode(b"\x1b[>1;5A", false), Next::Skip(7));
+        assert_eq!(decode(b"\x1b[97 u", false), Next::Skip(6));
         assert_eq!(all(b"a\x1b[<0;10;5Mb"), vec![ch('a'), ch('b')]);
     }
 
