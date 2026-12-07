@@ -1,9 +1,16 @@
 //! `path`: text operations on paths. They never touch the file system, and they are the same
-//! on every platform but for the Windows roots described below: `/` is the separator everywhere (Windows accepts it too). Paths the
-//! standard library hands to a script (`os.temp_dir`, `os.cwd`, `fs.walk`) use `/` as well.
-//! A path that comes from outside (a command-line argument, a file's content) may be spelled
-//! the system's way; `path.from_native` turns it into the `/` form (on Unix it changes
-//! nothing, since `\` is an ordinary character in a Unix name).
+//! on every platform but for Windows, described below: `/` is the separator everywhere (Windows
+//! accepts it too), and what these functions give back is spelled with `/`. Paths the standard
+//! library hands to a script (`os.temp_dir`, `os.cwd`, `fs.walk`) use `/` as well.
+//!
+//! On Windows, and only there, `\` is a separator on input too, in every function: a path that
+//! comes from outside (a command-line argument, an environment variable, a config file, a
+//! model's tool call) is often spelled the system's way, and `path.is_absolute("C:\dir")`
+//! is true, `path.join("D:/work", "C:\dir")` is `C:/dir`. The `\?\` prefix of a verbatim path
+//! is dropped (`\\?\C:\x` is `C:/x`, `\\?\UNC\h\s\x` is `//h/s/x`). On Unix `\` is an
+//! ordinary character of a name and nothing changes. `path.from_native` makes the conversion
+//! explicit (on Unix it changes nothing), and `path.to_native` is its reverse for a path that goes
+//! to something that wants the system's spelling (on Windows `/` becomes `\`).
 //!
 //! Roots: `/` on every system. On Windows, and only there, `C:/` (a drive) and `//host/share/`
 //! (a share, which `from_native` makes of `\\host\share\`) are roots as well: they are absolute,
@@ -13,6 +20,8 @@
 //! folder: not absolute, and `join("C:", "x")` is `C:x`. On Unix `C:` is a legal file name and
 //! nothing of this applies. Each function is written with a `windows` flag so that the tests
 //! cover both behaviours on every system; the module passes `cfg!(windows)`.
+
+use std::borrow::Cow;
 
 use colibri_runtime::{Error, Vm};
 
@@ -56,7 +65,7 @@ fn root_of(path: &str, windows: bool) -> String {
     root
 }
 
-fn is_absolute(path: &str, windows: bool) -> bool {
+fn is_absolute_slash(path: &str, windows: bool) -> bool {
     root_len(path, windows) > 0
 }
 
@@ -68,7 +77,7 @@ fn is_bare_drive(path: &str, windows: bool) -> bool {
 
 /// The text after the last `/`, ignoring trailing slashes; `None` for `""`, a root (`/`, and on
 /// Windows `C:/` and `//host/share`) and `".."`.
-fn file_name(path: &str, windows: bool) -> Option<&str> {
+fn file_name_slash(path: &str, windows: bool) -> Option<&str> {
     let trimmed = path.trim_end_matches('/');
     if trimmed.len() <= root_len(path, windows) {
         return None;
@@ -87,8 +96,8 @@ fn split_ext(name: &str) -> (&str, Option<&str>) {
 }
 
 /// `b` when it is absolute (a root of its own), else `b` below `a`.
-fn join(a: &str, b: &str, windows: bool) -> String {
-    if is_absolute(b, windows) || a.is_empty() {
+fn join_slash(a: &str, b: &str, windows: bool) -> String {
+    if is_absolute_slash(b, windows) || a.is_empty() {
         b.to_string()
     } else if b.is_empty() {
         a.to_string()
@@ -103,7 +112,7 @@ fn join(a: &str, b: &str, windows: bool) -> String {
 /// Resolves `.` and `..` and repeated slashes without looking at the disk. `a/../b` is `b`; a
 /// `..` that has nothing to remove stays for a relative path and disappears for an absolute one
 /// (a root, whichever it is, is never climbed above).
-fn normalize(path: &str, windows: bool) -> String {
+fn normalize_slash(path: &str, windows: bool) -> String {
     let root_len = root_len(path, windows);
     let drive_prefix = if windows
         && root_len == 0
@@ -141,7 +150,7 @@ fn normalize(path: &str, windows: bool) -> String {
 
 /// Everything before the last name; `None` for a path that has no parent (`""`, a root). The
 /// parent of `C:/x` is the root `C:/`.
-fn parent(path: &str, windows: bool) -> Option<String> {
+fn parent_slash(path: &str, windows: bool) -> Option<String> {
     let trimmed = path.trim_end_matches('/');
     let root_len = root_len(path, windows);
     if trimmed.len() <= root_len {
@@ -165,7 +174,7 @@ fn parent(path: &str, windows: bool) -> Option<String> {
 /// The root (on Windows a drive or share root, as `C:/` or `//host/share/`, but not a plain
 /// `/`) and then the names, without empty pieces. The root is kept there because without it
 /// `C:/x` and `D:/x` would be told apart by nothing.
-fn split(path: &str, windows: bool) -> Vec<String> {
+fn split_slash(path: &str, windows: bool) -> Vec<String> {
     let root_len = root_len(path, windows);
     let mut parts = Vec::new();
     if root_len > 1 {
@@ -180,8 +189,8 @@ fn split(path: &str, windows: bool) -> Vec<String> {
     parts
 }
 
-fn with_ext(path: String, ext: &str, windows: bool) -> String {
-    let Some(name) = file_name(&path, windows) else {
+fn with_ext_slash(path: String, ext: &str, windows: bool) -> String {
+    let Some(name) = file_name_slash(&path, windows) else {
         return path;
     };
     let trimmed = path.trim_end_matches('/');
@@ -195,6 +204,71 @@ fn with_ext(path: String, ext: &str, windows: bool) -> String {
     }
 }
 
+/// A path as the system writes it, in the `/` form the rest works on: on Windows every `\` is a
+/// `/`, and the verbatim prefix that some system calls add (`\\?\C:\x`, `\\?\UNC\server\share`) is
+/// dropped, so that `C:/x` and `//server/share` come out; elsewhere (`\` is a name byte) the text
+/// is as it is. Pure text, so it is tested on every system.
+pub(crate) fn from_native(path: &str, windows: bool) -> Cow<'_, str> {
+    if !windows || !path.contains('\\') {
+        return Cow::Borrowed(path);
+    }
+    let plain = if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(local) = path.strip_prefix(r"\\?\") {
+        local.to_string()
+    } else {
+        path.to_string()
+    };
+    Cow::Owned(plain.replace('\\', "/"))
+}
+
+/// A path in the system's own spelling: on Windows every `/` is a `\`, elsewhere the text is as
+/// it is.
+fn to_native(path: &str, windows: bool) -> String {
+    if windows {
+        path.replace('/', "\\")
+    } else {
+        path.to_string()
+    }
+}
+
+fn is_absolute(path: &str, windows: bool) -> bool {
+    is_absolute_slash(&from_native(path, windows), windows)
+}
+
+fn file_name(path: &str, windows: bool) -> Option<String> {
+    file_name_slash(&from_native(path, windows), windows).map(str::to_string)
+}
+
+fn stem(path: &str, windows: bool) -> Option<String> {
+    file_name(path, windows).map(|n| split_ext(&n).0.to_string())
+}
+
+/// The extension without its dot.
+fn ext(path: &str, windows: bool) -> Option<String> {
+    file_name(path, windows).and_then(|n| split_ext(&n).1.map(str::to_string))
+}
+
+fn join(a: &str, b: &str, windows: bool) -> String {
+    join_slash(&from_native(a, windows), &from_native(b, windows), windows)
+}
+
+fn normalize(path: &str, windows: bool) -> String {
+    normalize_slash(&from_native(path, windows), windows)
+}
+
+fn parent(path: &str, windows: bool) -> Option<String> {
+    parent_slash(&from_native(path, windows), windows)
+}
+
+fn split(path: &str, windows: bool) -> Vec<String> {
+    split_slash(&from_native(path, windows), windows)
+}
+
+fn with_ext(path: &str, ext: &str, windows: bool) -> String {
+    with_ext_slash(from_native(path, windows).into_owned(), ext, windows)
+}
+
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     let mut m = vm.std_module("path");
     let windows = cfg!(windows);
@@ -205,22 +279,15 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     )?;
     plain(
         m.register_fn_named("file_name", ["path"], move |path: String| {
-            file_name(&path, windows).map(str::to_string)
+            file_name(&path, windows)
         }),
     )?;
-    plain(m.register_fn_named("stem", ["path"], move |path: String| {
-        file_name(&path, windows).map(|n| split_ext(n).0.to_string())
-    }))?;
-    // The extension without its dot.
-    plain(m.register_fn_named("ext", ["path"], move |path: String| {
-        file_name(&path, windows)
-            .and_then(|n| split_ext(n).1)
-            .map(str::to_string)
-    }))?;
+    plain(m.register_fn_named("stem", ["path"], move |path: String| stem(&path, windows)))?;
+    plain(m.register_fn_named("ext", ["path"], move |path: String| ext(&path, windows)))?;
     plain(m.register_fn_named(
         "with_ext",
         ["path", "ext"],
-        move |path: String, ext: String| with_ext(path, &ext, windows),
+        move |path: String, ext: String| with_ext(&path, &ext, windows),
     ))?;
     // Everything before the last name; `none` for a path that has no parent (`""`, a root).
     plain(
@@ -233,16 +300,17 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             is_absolute(&path, windows)
         }),
     )?;
-    // A path as the system spells it, in the form the other functions understand: on Windows
-    // `C:\data\a.json` becomes `C:/data/a.json` (and `\\?\C:\x` becomes `C:/x`), elsewhere
-    // the text is unchanged.
+    // A path as the system spells it, in the form the other functions give: on Windows
+    // `C:\data\a.json` becomes `C:/data/a.json` (and `\\?\C:\x` becomes `C:/x`), elsewhere the
+    // text is unchanged. `to_native` goes the other way.
     plain(
-        m.register_fn_named("from_native", ["path"], |path: String| {
-            #[cfg(not(target_family = "wasm"))]
-            if cfg!(windows) {
-                return crate::fs::windows_script_path(&path);
-            }
-            path
+        m.register_fn_named("from_native", ["path"], move |path: String| {
+            from_native(&path, windows).into_owned()
+        }),
+    )?;
+    plain(
+        m.register_fn_named("to_native", ["path"], move |path: String| {
+            to_native(&path, windows)
         }),
     )?;
     plain(
@@ -279,8 +347,8 @@ mod tests {
     #[test]
     fn names_and_extensions() {
         for w in [UNIX, WIN] {
-            assert_eq!(file_name("a/b.txt", w), Some("b.txt"));
-            assert_eq!(file_name("a/b/", w), Some("b"));
+            assert_eq!(file_name("a/b.txt", w).as_deref(), Some("b.txt"));
+            assert_eq!(file_name("a/b/", w).as_deref(), Some("b"));
             assert_eq!(file_name("/", w), None);
             assert_eq!(file_name("", w), None);
             assert_eq!(file_name("a/..", w), None);
@@ -375,16 +443,16 @@ mod tests {
         assert_eq!(file_name("C:/", WIN), None);
         assert_eq!(file_name("//h/s", WIN), None);
         assert_eq!(file_name("//h/s/", WIN), None);
-        assert_eq!(file_name("//h/s/f.txt", WIN), Some("f.txt"));
-        assert_eq!(file_name("C:/x/", WIN), Some("x"));
-        assert_eq!(file_name("C:x", WIN), Some("C:x"));
+        assert_eq!(file_name("//h/s/f.txt", WIN).as_deref(), Some("f.txt"));
+        assert_eq!(file_name("C:/x/", WIN).as_deref(), Some("x"));
+        assert_eq!(file_name("C:x", WIN).as_deref(), Some("C:x"));
         // Unix, unchanged.
         assert_eq!(parent("C:/x", UNIX).as_deref(), Some("C:"));
         assert_eq!(parent("C:", UNIX).as_deref(), Some(""));
         assert_eq!(parent("/x", UNIX).as_deref(), Some("/"));
         assert_eq!(parent("/", UNIX), None);
         assert_eq!(parent("//x", UNIX).as_deref(), Some(""));
-        assert_eq!(file_name("C:/", UNIX), Some("C:"));
+        assert_eq!(file_name("C:/", UNIX).as_deref(), Some("C:"));
     }
 
     #[test]
@@ -401,11 +469,126 @@ mod tests {
 
     #[test]
     fn with_ext_keeps_the_root() {
-        assert_eq!(with_ext("C:/a/b.txt".into(), "md", WIN), "C:/a/b.md");
-        assert_eq!(with_ext("C:/".into(), "md", WIN), "C:/");
-        assert_eq!(with_ext("//h/s".into(), "md", WIN), "//h/s");
-        assert_eq!(with_ext("//h/s/f".into(), ".md", WIN), "//h/s/f.md");
+        assert_eq!(with_ext("C:/a/b.txt", "md", WIN), "C:/a/b.md");
+        assert_eq!(with_ext("C:/", "md", WIN), "C:/");
+        assert_eq!(with_ext("//h/s", "md", WIN), "//h/s");
+        assert_eq!(with_ext("//h/s/f", ".md", WIN), "//h/s/f.md");
         // Unix: `C:` is the name (the old behaviour: the trailing slash goes).
-        assert_eq!(with_ext("C:/".into(), "md", UNIX), "C:.md");
+        assert_eq!(with_ext("C:/", "md", UNIX), "C:.md");
+    }
+}
+
+#[cfg(test)]
+mod backslash_tests {
+    use super::*;
+
+    const UNIX: bool = false;
+    const WIN: bool = true;
+
+    #[test]
+    fn a_backslash_is_a_separator_on_windows_only() {
+        // The report: a model's `E:\dir\x` was relative and was glued to the cwd.
+        assert!(is_absolute(r"E:\desarrollo\x", WIN));
+        assert!(is_absolute(r"C:\", WIN));
+        assert!(is_absolute(r"\\host\share\x", WIN));
+        assert!(is_absolute(r"\\host\share", WIN));
+        assert!(is_absolute(r"\x", WIN));
+        assert!(!is_absolute(r"C:x\y", WIN));
+        assert!(!is_absolute(r"x\y", WIN));
+        assert!(is_absolute(r"\\host", WIN));
+        // On Unix it is a name byte: none of these is a root, none is split.
+        for p in [r"E:\desarrollo\x", r"C:\", r"\\host\share\x", r"\x"] {
+            assert!(!is_absolute(p, UNIX), "{p}");
+            assert_eq!(split(p, UNIX), [p], "{p}");
+            assert_eq!(normalize(p, UNIX), p, "{p}");
+            assert_eq!(parent(p, UNIX).as_deref(), Some(""), "{p}");
+            assert_eq!(file_name(p, UNIX).as_deref(), Some(p), "{p}");
+        }
+        assert_eq!(join("a", r"b\c", UNIX), r"a/b\c");
+        assert_eq!(
+            join("/cwd", r"E:\x", UNIX),
+            r"/cwd/E:\x",
+            "the old behaviour on Unix"
+        );
+        assert_eq!(ext(r"a\b.txt", UNIX).as_deref(), Some("txt"));
+        assert_eq!(stem(r"a\b.txt", UNIX).as_deref(), Some(r"a\b"));
+        assert_eq!(with_ext(r"a\b.txt", "md", UNIX), r"a\b.md");
+    }
+
+    #[test]
+    fn join_takes_a_backslash_path_as_absolute_and_gives_slashes() {
+        assert_eq!(join("C:/cwd", r"E:\desarrollo\x", WIN), "E:/desarrollo/x");
+        assert_eq!(join(r"C:\a", "b", WIN), "C:/a/b");
+        assert_eq!(join(r"C:\a\", r"b\c", WIN), "C:/a/b/c");
+        assert_eq!(join("a", r"b\c", WIN), "a/b/c");
+        assert_eq!(join("C:/a", r"\\h\s\f", WIN), "//h/s/f");
+        assert_eq!(join("C:/a", r"\b", WIN), "/b");
+        assert_eq!(join(r"C:", r"x\y", WIN), "C:x/y");
+        assert_eq!(join("", r"b\c", WIN), "b/c");
+        assert_eq!(join(r"a\b", "", WIN), "a/b");
+    }
+
+    #[test]
+    fn the_rest_understands_backslashes_on_windows() {
+        assert_eq!(normalize(r"C:\a\..\..\x\.\y", WIN), "C:/x/y");
+        assert_eq!(normalize(r"\\server\share\a\..\b", WIN), "//server/share/b");
+        assert_eq!(normalize(r"..\a", WIN), "../a");
+        assert_eq!(normalize(r"C:x\..\y", WIN), "C:y");
+        assert_eq!(parent(r"C:\x", WIN).as_deref(), Some("C:/"));
+        assert_eq!(parent(r"C:\x\y", WIN).as_deref(), Some("C:/x"));
+        assert_eq!(parent(r"C:\", WIN), None);
+        assert_eq!(parent(r"\\h\s\f", WIN).as_deref(), Some("//h/s/"));
+        assert_eq!(parent(r"\\h\s", WIN), None);
+        assert_eq!(parent(r"a\b", WIN).as_deref(), Some("a"));
+        assert_eq!(file_name(r"C:\dir\f.txt", WIN).as_deref(), Some("f.txt"));
+        assert_eq!(file_name(r"C:\dir\", WIN).as_deref(), Some("dir"));
+        assert_eq!(file_name(r"C:\", WIN), None);
+        assert_eq!(file_name(r"\\h\s", WIN), None);
+        assert_eq!(stem(r"C:\dir\f.tar.gz", WIN).as_deref(), Some("f.tar"));
+        assert_eq!(ext(r"C:\dir\f.tar.gz", WIN).as_deref(), Some("gz"));
+        assert_eq!(ext(r"C:\dir.d\f", WIN), None);
+        assert_eq!(with_ext(r"C:\dir\f.txt", ".md", WIN), "C:/dir/f.md");
+        assert_eq!(with_ext(r"C:\", "md", WIN), "C:/");
+        assert_eq!(split(r"C:\a\b", WIN), ["C:/", "a", "b"]);
+        assert_eq!(split(r"\\h\s\a\\b\", WIN), ["//h/s/", "a", "b"]);
+        assert_eq!(split(r"a\b/c", WIN), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn verbatim_prefixes_are_dropped_on_windows() {
+        assert!(is_absolute(r"\\?\C:\x", WIN));
+        assert_eq!(normalize(r"\\?\C:\x\..\y", WIN), "C:/y");
+        assert_eq!(join("a", r"\\?\C:\x", WIN), "C:/x");
+        assert_eq!(parent(r"\\?\C:\x", WIN).as_deref(), Some("C:/"));
+        assert_eq!(normalize(r"\\?\UNC\h\s\x", WIN), "//h/s/x");
+        assert!(!is_absolute(r"\\?\C:\x", UNIX));
+    }
+
+    #[test]
+    fn from_native_and_to_native() {
+        assert_eq!(from_native(r"C:\data\a.json", WIN), "C:/data/a.json");
+        assert_eq!(from_native(r"C:\a/b\c", WIN), "C:/a/b/c");
+        assert_eq!(from_native(r"\\?\C:\x\y", WIN), "C:/x/y");
+        assert_eq!(
+            from_native(r"\\?\UNC\server\share\x", WIN),
+            "//server/share/x"
+        );
+        assert_eq!(from_native(r"\\server\share", WIN), "//server/share");
+        assert_eq!(from_native("already/slashes", WIN), "already/slashes");
+        assert_eq!(from_native("", WIN), "");
+        // Unix: unchanged.
+        assert_eq!(from_native(r"C:\data\a.json", UNIX), r"C:\data\a.json");
+        assert_eq!(from_native(r"\\?\C:\x", UNIX), r"\\?\C:\x");
+        // The other way.
+        assert_eq!(to_native("C:/data/a.json", WIN), r"C:\data\a.json");
+        assert_eq!(to_native("//h/s/x", WIN), r"\\h\s\x");
+        assert_eq!(to_native("a/b", WIN), r"a\b");
+        assert_eq!(to_native(r"a\b", WIN), r"a\b");
+        assert_eq!(to_native("a/b", UNIX), "a/b");
+        assert_eq!(to_native(r"a\b", UNIX), r"a\b");
+        // A round trip.
+        for p in ["C:/a/b", "//h/s/x", "rel/x", "/abs"] {
+            assert_eq!(from_native(&to_native(p, WIN), WIN), p);
+        }
     }
 }

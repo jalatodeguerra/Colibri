@@ -2,7 +2,7 @@
 
 # `path`
 
-Path manipulation. Paths are `/`-separated text on every system.
+Path manipulation. Paths are `/`-separated text on every system, and what these functions give back uses `/`. On Windows, and only there, a `\` in a path that comes in is a separator too (`C:\dir\file`, `\\host\share\x`), so a path typed or read the system's way works in every function; on Unix `\` is an ordinary character of a name. `from_native` and `to_native` convert on purpose.
 
 ```colibri
 import path
@@ -18,7 +18,7 @@ Back to the [standard library index](README.md).
 fn join(a: str, b: str) -> str
 ```
 
-Joins two parts of a path with `/`. A second part that is absolute replaces the first, and an empty part leaves the other as it is.
+Joins two parts of a path with `/`. A second part that is absolute replaces the first (on Windows `join("D:/work", "C:\\dir")` is `C:/dir`), and an empty part leaves the other as it is.
 
 ### `file_name`
 
@@ -66,7 +66,7 @@ The path without its last part, or `none` for a path that has no parent (`parent
 fn is_absolute(path: str) -> bool
 ```
 
-Whether the path starts at a root.
+Whether the path starts at a root: `/` everywhere, and on Windows a drive (`C:/` or `C:\`) or a share (`//host/share` or `\\host\share`) too. `C:` and `C:x` are relative to the drive's current folder and are not absolute.
 
 ### `from_native`
 
@@ -74,7 +74,15 @@ Whether the path starts at a root.
 fn from_native(path: str) -> str
 ```
 
-Turns a path as the system writes it (`C:\dir\file` on Windows) into the form every program here uses, with `/`.
+Turns a path as the system writes it (`C:\dir\file` on Windows) into the form every program here uses, with `/`: on Windows every `\` becomes `/` and the `\\?\` prefix of a verbatim path is dropped; elsewhere the text is returned as it is, since `\` is an ordinary character of a Unix name. The other functions of this module read a Windows path already, so this is for a program that wants the conversion itself, to compare or store the path.
+
+### `to_native`
+
+```text
+fn to_native(path: str) -> str
+```
+
+Turns a path in the form of this module into the system's own spelling, for something that wants it (a command line, a file dialog): on Windows every `/` becomes `\` (`C:/dir/file` is `C:\dir\file`); elsewhere the text is returned as it is. `from_native` is its reverse.
 
 ### `normalize`
 

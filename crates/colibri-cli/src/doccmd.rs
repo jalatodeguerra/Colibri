@@ -88,7 +88,7 @@ const SUMMARIES: &[(&str, &str)] = &[
     ),
     (
         "path",
-        "Path manipulation. Paths are `/`-separated text on every system.",
+        "Path manipulation. Paths are `/`-separated text on every system, and what these functions give back uses `/`. On Windows, and only there, a `\\` in a path that comes in is a separator too (`C:\\dir\\file`, `\\\\host\\share\\x`), so a path typed or read the system's way works in every function; on Unix `\\` is an ordinary character of a name. `from_native` and `to_native` convert on purpose.",
     ),
     ("process", "Running subprocesses, with pipes."),
     ("rand", "Random numbers."),
