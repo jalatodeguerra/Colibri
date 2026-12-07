@@ -261,6 +261,7 @@ const ATTRIBUTES: &[&str] = &[
     "rename(\"k\")",
     "skip",
     "skip_none",
+    "describe(\"d\")",
     "foo",
     "inline",
     "module",
@@ -316,7 +317,9 @@ fn reads(attr: &str, position: &str) -> bool {
     match attr {
         "repr(C)" => position == "struct",
         "link(\"m\")" => position == "extern",
-        "rename(\"k\")" | "skip" | "skip_none" => position == "field" || position == "class_field",
+        "rename(\"k\")" | "skip" | "skip_none" | "describe(\"d\")" => {
+            position == "field" || position == "class_field"
+        }
         _ => false,
     }
 }

@@ -527,6 +527,34 @@ greeting
 ```
 
 `@skip` leaves a field out of the JSON altogether. `@skip_none` is for an optional field: while it is `none` the key is absent (without the attribute an optional field is written as `null`), and when it has a value the field is written as usual. Decoding reads an absent key as `none` either way. `@skip_none` goes with `@rename` in either order: `@skip_none @rename("type") kind: str?`. The field's type has to be optional where it is declared (an alias of `X?` counts); a field of a generic struct whose type is a type parameter, `@skip_none v: T`, is refused even if `T` is an optional type where the struct is used.
+
+## A schema for a type
+
+`json.schema[T]()` is the JSON Schema (draft 2020-12) of the JSON that `json.encode` writes for a `T` and `json.decode[T]` reads, as a `json.Value`. A program that asks a model or a service for JSON hands it the schema, then decodes the answer into `T`. A struct is an object with `"required"` fields and `"additionalProperties": false`; a field is required unless it is optional (`T?`) or has a default; `@rename` gives the key, `@skip` leaves the field out, and `@describe("text")` is its `"description"`. A type that contains itself is written once under `"$defs"` and referred to by `"$ref"`.
+
+```colibri
+import json
+
+struct Reply {
+    @describe("what to tell the user") text: str
+    @describe("0 for no, 100 for yes") @rename("confidence") score: int
+    tags: List[str] = []
+    followup: str?
+}
+
+fn main() {
+    print(json.schema[Reply]())
+    let reply = json.decode[Reply](r"""{"text": "hello", "confidence": 90}""").expect("decodes")
+    print(reply.score)
+}
+```
+
+```output
+{"type":"object","properties":{"text":{"type":"string","description":"what to tell the user"},"confidence":{"type":"integer","description":"0 for no, 100 for yes"},"tags":{"type":"array","items":{"type":"string"}},"followup":{"anyOf":[{"type":"string"},{"type":"null"}]}},"required":["text","confidence"],"additionalProperties":false}
+90
+```
+
+A type the format cannot hold (a class, `Bytes`, a `Set`, a `Map` whose keys are not `str`) is a panic, as `json.decode` of it is an error: there is no schema to give.
 "#,
 )];
 

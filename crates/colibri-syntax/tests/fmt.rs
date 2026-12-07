@@ -558,6 +558,14 @@ fn attributes_go_on_their_own_lines() {
 }
 
 #[test]
+fn describe_stays_on_the_field_line() {
+    check(
+        "struct S { @describe(  \"the x\" )  @rename(\"x\") a:int, @describe(\"b\") b:int? }",
+        "struct S { @describe(\"the x\") @rename(\"x\") a: int, @describe(\"b\") b: int? }\n",
+    );
+}
+
+#[test]
 fn field_attributes_stay_on_the_field_line() {
     check(
         "struct S { @rename(\"x\")  a:int, @skip b:int=1, @skip @rename(\"c\") pub c:int=2 }",

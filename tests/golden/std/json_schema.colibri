@@ -1,0 +1,70 @@
+import json
+
+struct Address {
+    street: str
+    zip: int?
+}
+
+struct Player {
+    @describe("The name shown on the scoreboard") @rename("name") nick: str
+    age: u8
+    tags: List[str] = []
+    @skip_none note: str?
+    @skip secret: str = "hidden"
+    address: Address
+    scores: Map[str, float]
+    spot: (int, bool)
+    initial: char
+    extra: json.Value
+}
+
+enum Color { Red, Green, Blue }
+
+enum Shape {
+    Dot
+    Circle(float)
+    Rect(w: int, h: int?)
+    Poly(int, int)
+}
+
+struct Boxed[T] { item: T }
+
+fn main() {
+    print(json.schema[int]())
+    print(json.schema[i16]())
+    print(json.schema[u64]())
+    print(json.schema[float]())
+    print(json.schema[bool]())
+    print(json.schema[str]())
+    print(json.schema[char]())
+    print(json.schema[()]())
+    print(json.schema[int?]())
+    print(json.schema[List[str?]]())
+    print(json.schema[Map[str, List[int]]]())
+    print(json.schema[(str, float, bool)]())
+    print(json.schema[json.Value]())
+    print(json.schema[Color]())
+    print(json.schema[Shape]())
+    print(json.schema[Address]())
+    print(json.schema[Player]())
+    print(json.schema[Boxed[Color]]())
+}
+
+// expect: {"type":"integer"}
+// expect: {"type":"integer","minimum":-32768,"maximum":32767}
+// expect: {"type":"integer","minimum":0,"maximum":18446744073709551615}
+// expect: {"type":"number"}
+// expect: {"type":"boolean"}
+// expect: {"type":"string"}
+// expect: {"type":"string","minLength":1,"maxLength":1}
+// expect: {"type":"null"}
+// expect: {"anyOf":[{"type":"integer"},{"type":"null"}]}
+// expect: {"type":"array","items":{"anyOf":[{"type":"string"},{"type":"null"}]}}
+// expect: {"type":"object","additionalProperties":{"type":"array","items":{"type":"integer"}}}
+// expect: {"type":"array","prefixItems":[{"type":"string"},{"type":"number"},{"type":"boolean"}],"items":false,"minItems":3,"maxItems":3}
+// expect: {}
+// expect: {"enum":["Red","Green","Blue"]}
+// expect: {"oneOf":[{"enum":["Dot"]},{"type":"object","properties":{"Circle":{"type":"number"}},"required":["Circle"],"additionalProperties":false},{"type":"object","properties":{"Rect":{"type":"object","properties":{"w":{"type":"integer"},"h":{"anyOf":[{"type":"integer"},{"type":"null"}]}},"required":["w"],"additionalProperties":false}},"required":["Rect"],"additionalProperties":false},{"type":"object","properties":{"Poly":{"type":"array","prefixItems":[{"type":"integer"},{"type":"integer"}],"items":false,"minItems":2,"maxItems":2}},"required":["Poly"],"additionalProperties":false}]}
+// expect: {"type":"object","properties":{"street":{"type":"string"},"zip":{"anyOf":[{"type":"integer"},{"type":"null"}]}},"required":["street"],"additionalProperties":false}
+// expect: {"type":"object","properties":{"name":{"type":"string","description":"The name shown on the scoreboard"},"age":{"type":"integer","minimum":0,"maximum":255},"tags":{"type":"array","items":{"type":"string"}},"note":{"type":"string"},"address":{"type":"object","properties":{"street":{"type":"string"},"zip":{"anyOf":[{"type":"integer"},{"type":"null"}]}},"required":["street"],"additionalProperties":false},"scores":{"type":"object","additionalProperties":{"type":"number"}},"spot":{"type":"array","prefixItems":[{"type":"integer"},{"type":"boolean"}],"items":false,"minItems":2,"maxItems":2},"initial":{"type":"string","minLength":1,"maxLength":1},"extra":{}},"required":["name","age","address","scores","spot","initial","extra"],"additionalProperties":false}
+// expect: {"type":"object","properties":{"item":{"enum":["Red","Green","Blue"]}},"required":["item"],"additionalProperties":false}

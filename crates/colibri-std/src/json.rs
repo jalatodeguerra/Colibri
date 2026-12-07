@@ -27,6 +27,7 @@
 //! payload, an `Error`, only if the JSON has an `err`). A struct field that has a default may be absent from the object
 //! and takes its default; one without a default is an error (unless it is an `Option`).
 
+mod schema;
 mod value;
 pub(crate) use value::Jv;
 
@@ -1300,6 +1301,18 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         decode(cx, &text)
     })?
     .typed()?;
+    // fn schema[T]() -> Value: the JSON Schema of `T`, as `json.schema[Player]()`.
+    m.register_fn_named("schema", [], |cx: &mut Ctx| -> Jv {
+        let Some(ty) = cx.type_args().first().cloned() else {
+            cx.raise("json.schema: the call has no type (internal error)");
+        };
+        let defs = cx.type_defs_shared();
+        match schema::Schema::new(defs).root(&ty) {
+            Ok(jv) => jv,
+            Err(message) => cx.raise(message),
+        }
+    })?
+    .type_param("T");
     Ok(())
 }
 

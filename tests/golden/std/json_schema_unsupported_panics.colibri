@@ -1,0 +1,8 @@
+import json
+
+class Handle { id: int }
+
+fn main() {
+    print(json.schema[List[Handle]]())
+}
+// panic: json.schema: cannot describe `Handle`: it is a class, and json works on structs and enums

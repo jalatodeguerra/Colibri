@@ -295,6 +295,8 @@ pub struct FieldDef {
     /// `@skip_none`: serializers leave the field out when it is `none` (the key is absent), and
     /// read an absent key as `none`, as they always did for an optional field.
     pub skip_none: bool,
+    /// `@describe("text")`: what `json.schema` puts in the field's `description`.
+    pub describe: Option<String>,
 }
 
 impl FieldDef {

@@ -241,6 +241,9 @@ pub(crate) struct HostFnEntry {
     pub names: Option<Vec<String>>,
     /// The function reads the type arguments of its calls (`@typed`).
     pub typed: bool,
+    /// Type parameters the function declares that no parameter or result mentions
+    /// (`Registration::type_param`): `fn schema[T]() -> Value`.
+    pub extra_generics: Vec<String>,
     /// `@deprecated("message")`: scripts that use the function get a warning.
     pub deprecated: Option<String>,
     /// The function never waits for anything outside the program (`Registration::no_await`).
@@ -493,6 +496,11 @@ pub(crate) fn render(
         for p in sig.params.iter().chain([&sig.ret]) {
             p.params(&mut generics);
         }
+        for name in &f.extra_generics {
+            if !generics.contains(name) {
+                generics.push(name.clone());
+            }
+        }
         if f.typed {
             line.push_str("@typed ");
         }
@@ -633,6 +641,7 @@ mod tests {
             positional: true,
             names: None,
             typed: false,
+            extra_generics: Vec::new(),
             deprecated: None,
             no_await: false,
             doc: None,
@@ -717,6 +726,7 @@ mod tests {
             positional: f_plain.positional,
             names: f_plain.names.clone(),
             typed: f_plain.typed,
+            extra_generics: f_plain.extra_generics.clone(),
             deprecated: f_plain.deprecated.clone(),
             no_await: f_plain.no_await,
             doc: Some("Adds something.\n\nDetails.".to_string()),

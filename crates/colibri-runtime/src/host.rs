@@ -170,6 +170,14 @@ impl Registration<'_> {
         Ok(self)
     }
 
+    /// The function is generic in `name` although no parameter or result mentions it, and
+    /// reads the type argument of each call ([`Ctx::type_args`]): `fn schema[T]() -> Value`,
+    /// called as `json.schema[Player]()`. It also makes the function `typed`.
+    pub fn type_param(self, name: &str) -> Self {
+        self.vm.set_type_param(self.index, name);
+        self
+    }
+
     /// Attaches a documentation comment to the function, emitted as `///` lines in the
     /// generated `.cbi` interface file (and excluded from the ABI hash).
     pub fn doc(self, doc: impl Into<String>) -> Self {
