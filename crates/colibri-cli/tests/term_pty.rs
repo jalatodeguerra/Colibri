@@ -31,6 +31,8 @@ struct Pty {
     child: Child,
     output: Receiver<Vec<u8>>,
     seen: String,
+    /// The mode of the terminal before the program started.
+    original: libc::termios,
 }
 
 fn script(name: &str, source: &str) -> PathBuf {
@@ -71,6 +73,13 @@ impl Pty {
         assert_eq!(made, 0, "openpty: {}", std::io::Error::last_os_error());
         // SAFETY: descriptors that `openpty` just made, owned by nothing else.
         let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+        // The mode a new terminal has, taken before the program can change it.
+        // SAFETY: `termios` is plain data that `tcgetattr` fills in.
+        let original = unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(slave.as_raw_fd(), &mut t), 0);
+            t
+        };
         let dup = |file: &File| -> OwnedFd { file.try_clone().unwrap().into() };
         let mut command = Command::new(env!("CARGO_BIN_EXE_colibri"));
         command
@@ -105,6 +114,7 @@ impl Pty {
             child,
             output,
             seen: String::new(),
+            original,
         }
     }
 
@@ -197,13 +207,24 @@ fn flags(t: &libc::termios) -> Flags {
     }
 }
 
-/// Whether two modes are the same in every flag and control character.
-fn same_mode(a: &libc::termios, b: &libc::termios) -> bool {
-    a.c_iflag == b.c_iflag
-        && a.c_oflag == b.c_oflag
-        && a.c_cflag == b.c_cflag
-        && a.c_lflag == b.c_lflag
-        && a.c_cc == b.c_cc
+/// What differs between two modes, as text; empty when they are the same in every flag and
+/// control character.
+fn mode_diff(a: &libc::termios, b: &libc::termios) -> String {
+    let mut diff = String::new();
+    for (name, x, y) in [
+        ("iflag", a.c_iflag as u64, b.c_iflag as u64),
+        ("oflag", a.c_oflag as u64, b.c_oflag as u64),
+        ("cflag", a.c_cflag as u64, b.c_cflag as u64),
+        ("lflag", a.c_lflag as u64, b.c_lflag as u64),
+    ] {
+        if x != y {
+            diff.push_str(&format!("{name}: {x:#x} against {y:#x}; "));
+        }
+    }
+    if a.c_cc != b.c_cc {
+        diff.push_str(&format!("cc: {:?} against {:?}", a.c_cc, b.c_cc));
+    }
+    diff
 }
 
 const COOKED: Flags = Flags {
@@ -261,7 +282,9 @@ fn raw_mode_turns_echo_and_line_editing_off_and_keys_arrive_as_events_until_the_
     let mut pty = Pty::start(
         "keys",
         &with_show(
-            r#"fn main() {
+            r#"import io
+
+fn main() {
     let guard = term.raw().expect("raw mode")
     print("ready")
     while true {
@@ -273,15 +296,15 @@ fn raw_mode_turns_echo_and_line_editing_off_and_keys_arrive_as_events_until_the_
     }
     guard.restore()
     print("restored")
-    // Standard input is a terminal again: a line is read as usual.
-    print("end")
+    // Standard input is a terminal again: a line is read as usual. Waiting for it keeps the
+    // program alive while the test looks at the mode.
+    let line = io.read_line().expect("a line")
+    print("end {line}")
 }
 "#,
         ),
     );
-    let before = flags(&pty.mode());
-    assert_eq!(before, COOKED, "a new terminal is cooked");
-    let original = pty.mode();
+    assert_eq!(flags(&pty.original), COOKED, "a new terminal is cooked");
     pty.until("ready\n");
     assert_eq!(flags(&pty.mode()), RAW);
     // Keys: a letter, the Up arrow, Ctrl-C (a key, not a signal), Alt-x, an arrow with Shift,
@@ -312,11 +335,13 @@ fn raw_mode_turns_echo_and_line_editing_off_and_keys_arrive_as_events_until_the_
     pty.send(b"q");
     pty.until("restored\n");
     assert_eq!(flags(&pty.mode()), COOKED);
-    assert!(
-        same_mode(&pty.mode(), &original),
+    assert_eq!(
+        mode_diff(&pty.mode(), &pty.original),
+        "",
         "the mode is the one it was"
     );
-    pty.until("end\n");
+    pty.send(b"hi\n");
+    pty.until("end some(\"hi\")\n");
     assert!(pty.wait().success());
 }
 
@@ -380,7 +405,6 @@ fn main() {
 }
 "#,
     );
-    let original = pty.mode();
     for (marker, mode) in [
         ("inner on\n", RAW),
         ("inner off\n", RAW),
@@ -394,7 +418,7 @@ fn main() {
         pty.send(if mode == COOKED { b"x\n" } else { b"x" });
     }
     assert!(pty.wait().success());
-    assert!(same_mode(&pty.mode(), &original));
+    assert_eq!(mode_diff(&pty.mode(), &pty.original), "");
 }
 
 #[test]
@@ -431,7 +455,6 @@ fn main() {{
 "#
             ),
         );
-        let original = pty.mode();
         pty.until("ready\n");
         assert_eq!(flags(&pty.mode()), RAW, "{name}");
         pty.send(b"x");
@@ -441,8 +464,9 @@ fn main() {{
         } else {
             assert_eq!(status.code(), code, "{name}");
         }
-        assert!(
-            same_mode(&pty.mode(), &original),
+        assert_eq!(
+            mode_diff(&pty.mode(), &pty.original),
+            "",
             "{name}: the mode is back"
         );
     }
@@ -468,14 +492,14 @@ fn main() {
 }
 "#,
         );
-        let original = pty.mode();
         pty.until("ready\n");
         assert_eq!(flags(&pty.mode()), RAW, "{name}");
         pty.signal(signal);
         let status = pty.wait();
         assert_eq!(status.signal(), Some(signal), "{name}: ended by the signal");
-        assert!(
-            same_mode(&pty.mode(), &original),
+        assert_eq!(
+            mode_diff(&pty.mode(), &pty.original),
+            "",
             "{name}: the mode is back"
         );
     }
