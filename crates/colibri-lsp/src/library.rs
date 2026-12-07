@@ -277,9 +277,12 @@ pub struct Hover {
 /// time; it is not `Sync`), so a host can keep it behind a lock or hand it to a worker thread.
 ///
 /// Checking recurses with the nesting of the source, so it counts the native stack it uses and
-/// stops with a diagnostic at [`Options::stack_budget`], 1 MiB by default, which any thread has.
-/// To check deeper programs raise the budget and run on a thread with that much stack to spare
-/// (`colibri` itself checks on a 256 MiB thread with a budget of 240 MiB).
+/// stops with a diagnostic at [`Options::stack_budget`], 1 MiB by default. That fits a thread
+/// Rust spawns (2 MiB) and the main thread on Linux and macOS (8 MiB). The main thread on Windows
+/// has 1 MiB in all, and a thread made outside Rust can have less (512 KiB on macOS): there,
+/// lower the budget well under what the thread has, or check on a thread of your own. To check
+/// deeper programs raise the budget and run on a thread with that much stack to spare (`colibri`
+/// itself checks on a 256 MiB thread with a budget of 240 MiB).
 pub struct Analysis {
     settings: Settings,
     /// The interfaces given as text, and the text being analysed, by canonical path.

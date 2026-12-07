@@ -832,9 +832,11 @@ the label (`None` means the label; the server offers plain names today, so it is
 offers more). An `Analysis` is `Send`: make it on one thread and use it on another (not at the
 same time), or keep it behind a `Mutex`. Checking recurses with the nesting of the source and
 counts the native stack it uses: it stops with a diagnostic at `Options::stack_budget` (1 MiB by
-default, which every thread has), so a UI thread is safe with the default; to check deeper
-programs raise the budget and run on a thread with that much stack to spare (`colibri` checks on a
-256 MiB thread with a 240 MiB budget).
+default). That fits a thread Rust spawns (2 MiB) and the main thread on Linux and macOS (8 MiB);
+the main thread on Windows has 1 MiB in all, and a thread made outside Rust can have less (512 KiB
+on macOS), so there lower the budget well under what the thread has, or check on a thread of your
+own. To check deeper programs raise the budget and run on a thread with that much stack to spare
+(`colibri` checks on a 256 MiB thread with a 240 MiB budget).
 
 ## Running a script's tests from the host
 
