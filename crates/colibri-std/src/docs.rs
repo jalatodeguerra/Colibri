@@ -1131,7 +1131,11 @@ const PROCESS: Table = &[
     ),
     (
         "Child.join",
-        "Waits until the program ends. Other coroutines do not run meanwhile; use `try_wait` with `wait` between, or `run`, to let them.",
+        "Waits until the program ends and its output pipes end, and gives its `Output`. Only the coroutine that calls it waits: the others run meanwhile, and one of them may `kill` the program, which wakes the waiter with what it wrote. Cancelling the waiting coroutine (`cancel()`, or a timeout that stops it) ends the wait and leaves the program running, so the `Child` can be killed, read or joined again; a timeout is a `task.select` on a channel that a coroutine joining the program sends to, and a timer. It closes the input of a program started with `Options.piped` before it waits, and lifts the limit on unread output, as the end of the program does (a cancel does not reopen the input).",
+    ),
+    (
+        "Child.wait",
+        "Waits until the program ends and gives its exit status (`-1` when the system gives none, minus the signal number when a signal ended it on Unix). Only the coroutine that calls it waits, and a cancel ends the wait with the program untouched. It takes nothing else: the input stays open, the output pipes are not waited for (a program it started that still holds them does not hold it up) and are not read, and `join`, `try_wait` and `kill` still give the output. Gives the same status every time.",
     ),
     (
         "Child.kill",
@@ -1143,7 +1147,7 @@ const PROCESS: Table = &[
     ),
     (
         "Child.stdout",
-        "The standard output of a program started with `Options.piped`, as a `Stream` to read while the program runs. From the first call on, the output is the handle's: the `Output` that `try_wait`, `join` and `kill` give has none of it (its `stdout` is empty), and the handle reads it to the end, also after the program was collected. A program whose taken output is not read waits once 1 MiB of it is unread, as on a pipe nobody reads, except while `join` or `kill` waits for it (nothing can read then); read the stream, or `close` it to throw the output away. An output whose handle was never taken is kept in memory for the `Output`. `Error.NotPiped` for a program started without `piped`.",
+        "The standard output of a program started with `Options.piped`, as a `Stream` to read while the program runs. From the first call on, the output is the handle's: the `Output` that `try_wait`, `join` and `kill` give has none of it (its `stdout` is empty), and the handle reads it to the end, also after the program was collected. A program whose taken output is not read waits once 1 MiB of it is unread, as on a pipe nobody reads, except while `join` or `kill` waits for it (the program must be able to end); read the stream, or `close` it to throw the output away. An output whose handle was never taken is kept in memory for the `Output`. `Error.NotPiped` for a program started without `piped`.",
     ),
     (
         "Child.stderr",

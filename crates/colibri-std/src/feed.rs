@@ -641,6 +641,47 @@ pub(crate) fn read_with<T>(
     }
 }
 
+/// Suspends the calling coroutine until `feed` has ended (it need not be read: a stream whose
+/// producer ends it, as the pipes of a program do when nothing holds them any more). `Err` with
+/// the words for a wait the runtime refused. A cancel of the coroutine takes its waker out and
+/// unwinds the call, as for a read.
+pub(crate) fn await_end(cx: &mut Ctx, feed: &Arc<Feed>) -> Result<(), String> {
+    loop {
+        let seen = {
+            let g = feed.lock();
+            if g.ended {
+                return Ok(());
+            }
+            g.version
+        };
+        let waiting = cx.try_await_completion::<()>(|completer| {
+            let token = Arc::clone(completer.token());
+            let mut g = feed.lock();
+            if g.version != seen {
+                drop(g);
+                completer.complete(());
+                return Ok(());
+            }
+            let id = g.next_waiter;
+            g.next_waiter += 1;
+            let shared: Shared = Arc::new(Mutex::new(Some(completer)));
+            g.wakers.push((id, Box::new(move || fire(&shared))));
+            drop(g);
+            let weak = Arc::downgrade(feed);
+            token.on_cancel(move || {
+                if let Some(feed) = weak.upgrade() {
+                    feed.forget_waiter(id);
+                }
+            });
+            Ok(())
+        });
+        match waiting {
+            Ok(()) => {}
+            Err(Incomplete::NotStarted(m) | Incomplete::Dropped(m)) => return Err(m),
+        }
+    }
+}
+
 /// The end of the stream, or the error that cut it short.
 fn at_end<T>(g: &Inner, end: T) -> Result<Step<T>, Fail> {
     match &g.failure {
