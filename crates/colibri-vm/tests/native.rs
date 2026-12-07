@@ -2527,3 +2527,294 @@ fn main() {
     }
     assert!(entries > 0, "native code never ran");
 }
+
+// ---- frame observers while compiled callees are live (native frame records) ----
+//
+// A callee entered through the scalar entry has no VM frame until something looks at the frames.
+// Every test below makes one observer look at a stack whose upper frames are such callees, and
+// compares what it sees with the interpreter's.
+
+/// Three compiled functions deep, `leaf` overwrites an object whose `Drop` hook panics for one
+/// value: the hook runs inside a helper, and the panic is raised at the next statement end with
+/// the stack `top -> mid -> leaf -> main`. The frames' pcs decide which `defer`s the unwinding runs.
+const HOOK_CHAIN: &str = "class D { n: int }
+impl Drop for D {
+    fn drop(self) {
+        let mut k = 0
+        for i in 0..3 { k += i }
+        if self.n == 7 { panic(\"hook {self.n}\") }
+        print(\"d{self.n}\")
+    }
+}
+fn leaf(n: int) -> int {
+    let mut d = D { n: n }
+    defer print(\"leaf {n}\")
+    let k = n * 2
+    d = D { n: n + 100 }
+    let m = k + 1
+    return m + d.n
+}
+fn mid(n: int) -> int {
+    defer print(\"mid {n}\")
+    let a = leaf(n)
+    return a + 1
+}
+fn top(n: int) -> int {
+    defer print(\"top {n}\")
+    let b = mid(n)
+    return b + 1
+}
+fn main() {
+    let mut t = 0
+    for i in 0..12 { t += top(i) }
+    print(t)
+}
+";
+
+#[test]
+fn a_hook_panic_in_a_callee_three_frames_deep_has_the_callees_trace() {
+    let (o, stats) = compare(HOOK_CHAIN, None, 10_000);
+    let panic = o.panic.as_deref().unwrap_or_default();
+    assert!(panic.contains("hook 7"), "{panic}");
+    // The hook's own frame is the whole trace; what the callees' frames say is which `defer`s
+    // run as the panic unwinds (the pc of each decides): all three, innermost first.
+    assert!(o.stdout.ends_with("mid 7\ntop 7\n"), "{:?}", o.stdout);
+    assert!(o.stdout.contains("leaf 7\n"), "{:?}", o.stdout);
+    if !stressed() {
+        // Calls from compiled code: top, mid and leaf, 7 times each (the first call of top is
+        // made by code that is not compiled yet).
+        assert!(stats.fast_calls >= 14, "{stats:?}");
+    }
+    let (a, _) = compare_auto(HOOK_CHAIN, None, 10_000);
+    assert_eq!(a.trace, o.trace);
+}
+
+/// The same chain at every budget (the hook spends budget too), in always and auto.
+#[test]
+fn a_hook_in_a_callee_three_frames_deep_matches_at_every_budget() {
+    let (off, _) = run(HOOK_CHAIN, NativeMode::Off, None, 10_000);
+    let mut entries = 0;
+    for budget in 1..=off.steps + 1 {
+        let (full, _) = run(HOOK_CHAIN, NativeMode::Off, Some(budget), 10_000);
+        let (on, stats) = run(HOOK_CHAIN, NativeMode::Always, Some(budget), 10_000);
+        assert_eq!(
+            stats.panicked, 0,
+            "the compiler panicked at budget {budget}"
+        );
+        same(&full, &on, &format!("Always, budget {budget}"));
+        entries += stats.entries;
+    }
+    assert!(entries > 0, "native code never ran");
+}
+
+/// The depth limit met at every depth with hooks firing in the callees.
+#[test]
+fn a_hook_in_a_callee_matches_at_every_depth_limit() {
+    for depth in 1..=8 {
+        compare(HOOK_CHAIN, None, depth);
+    }
+}
+
+/// A hook that runs compiled code of its own (a recursion through the scalar entry, in a nested
+/// activation) while the callee that fired it has records below it, and a hook that drops another
+/// object whose hook panics.
+#[test]
+fn a_hook_that_runs_compiled_code_in_a_callee_with_records_below_it() {
+    let src = "class Inner { n: int }
+impl Drop for Inner {
+    fn drop(self) {
+        if self.n == 5 { panic(\"inner {self.n}\") }
+    }
+}
+class Outer { n: int, inner: Inner }
+fn fibr(n: int) -> int {
+    if n < 2 { return n }
+    return fibr(n - 1) + fibr(n - 2)
+}
+impl Drop for Outer {
+    fn drop(self) {
+        print(\"outer {self.n} {fibr(self.n % 7 + 3)}\")
+    }
+}
+fn leaf(n: int) -> int {
+    let mut o = Outer { n: n, inner: Inner { n: n } }
+    let k = n + 1
+    o = Outer { n: n + 50, inner: Inner { n: n + 50 } }
+    return k + o.n
+}
+fn mid(n: int) -> int {
+    let r = leaf(n)
+    return r * 2
+}
+fn top(n: int) -> int => mid(n) + 1
+fn main() {
+    let mut t = 0
+    for i in 0..9 { t += top(i) }
+    print(t)
+}
+";
+    let (o, stats) = compare(src, None, 10_000);
+    assert!(
+        o.panic.as_deref().is_some_and(|p| p.contains("inner 5")),
+        "{:?}",
+        o.panic
+    );
+    if !stressed() {
+        assert!(stats.fast_calls > 20, "{stats:?}");
+    }
+    let (off, _) = run(src, NativeMode::Off, None, 10_000);
+    for budget in (1..=off.steps + 1).step_by(5) {
+        compare(src, Some(budget), 10_000);
+    }
+}
+
+/// Safepoint slices (what a profiler or the memory check ask for) end native code inside the
+/// chain: the run counts as many safepoints as the interpreter's and ends the same way.
+#[test]
+fn a_safepoint_slice_in_a_chain_of_compiled_callees_ends_like_the_interpreters() {
+    let src = "fn leaf(n: int) -> int {
+    let mut a = 0
+    for i in 0..n { a += i % 3 }
+    return a
+}
+fn mid(n: int) -> int => leaf(n) + leaf(n + 1)
+fn top(n: int) -> int => mid(n) + mid(n + 2)
+fn main() {
+    let mut t = 0
+    for i in 0..30 { t += top(i) }
+    print(t)
+}
+";
+    for slice in [1u32, 2, 3, 5, 7, 11, 64] {
+        let o = Options {
+            safepoint_slice: Some(slice),
+            ..Options::default()
+        };
+        let off = run_source_native(src, &o, Some(NativeMode::Off));
+        let on = run_source_native(src, &o, Some(NativeMode::Always));
+        same(&off, &on, &format!("slice {slice}"));
+        assert_eq!(off.safepoints, on.safepoints, "safepoints, slice {slice}");
+        assert!(on.native.entries > 0, "{:?}", on.native);
+    }
+}
+
+/// A profiler samples the stack of real frames, and a compiled callee that has only a record has
+/// none: a profiled run never enters native code (the tier's policy, pinned here), and its
+/// samples are the interpreter's, `main;top;mid;leaf` and the lines they were at.
+#[test]
+fn a_profiled_run_enters_no_native_code_and_samples_the_whole_chain() {
+    let src = "fn leaf(n: int) -> int {
+    let mut a = 0
+    for i in 0..n { a += i % 3 }
+    return a
+}
+fn mid(n: int) -> int => leaf(n) + leaf(n + 1)
+fn top(n: int) -> int => mid(n) + mid(n + 2)
+fn main() {
+    let mut t = 0
+    for i in 0..60 { t += top(i) }
+    print(t)
+}
+";
+    let o = Options {
+        profile: true,
+        ..Options::default()
+    };
+    let off = run_source_native(src, &o, Some(NativeMode::Off));
+    let on = run_source_native(src, &o, Some(NativeMode::Always));
+    same(&off, &on, "profiled");
+    assert_eq!(off.profile, on.profile);
+    assert!(
+        off.profile.iter().any(|(stack, _, _)| stack.ends_with(&[
+            "top".into(),
+            "mid".into(),
+            "leaf".into()
+        ])),
+        "{:?}",
+        off.profile
+    );
+    assert_eq!(on.native.entries, 0, "{:?}", on.native);
+    // Without the profiler the same program does run natively.
+    let plain = run_source_native(src, &Options::default(), Some(NativeMode::Always));
+    assert!(plain.native.entries > 0, "{:?}", plain.native);
+}
+
+/// A coroutine is started, and joined, by a compiled callee three frames deep: `go` and `join` are
+/// instructions native code leaves for, so the coroutine and the parked chain are made from
+/// frames, and a panic in the coroutine reaches the chain with its trace.
+#[test]
+fn coroutines_started_and_joined_inside_a_chain_of_compiled_callees() {
+    let src = "fn work(n: int) -> int {
+    if n == 11 { return 10 / (n - 11) }
+    return n * 3
+}
+fn leaf(n: int) -> int {
+    let c = go work(n)
+    return c.join() + 1
+}
+fn mid(n: int) -> int => leaf(n) + 1
+fn top(n: int) -> int => mid(n) + 1
+fn main() {
+    let mut t = 0
+    for i in 0..30 { t += top(i) }
+    print(t)
+}
+";
+    let (o, stats) = compare(src, None, 10_000);
+    assert!(o.panic.is_some(), "the coroutine panics at 11");
+    assert!(stats.entries > 0, "{stats:?}");
+    assert!(stressed() || stats.fast_calls >= 10, "{stats:?}");
+    let (off, _) = run(src, NativeMode::Off, None, 10_000);
+    for budget in (1..=off.steps + 1).step_by(7) {
+        compare(src, Some(budget), 10_000);
+    }
+}
+
+/// A `Drop` hook that runs while a compiled callee is live (entered through the scalar entry, so
+/// no activation holds its code) makes the interpreter compile that same callee again (its loop's
+/// back edge asks for an entry the first compile did not make). The callee's code from before
+/// goes on running when the hook returns: its call sites, its exits and its descriptors must still
+/// be the ones it was compiled with.
+const RECOMPILED_UNDER_ITSELF: &str = "class D { n: int }
+impl Drop for D {
+    fn drop(self) {
+        if self.n == 3 { print(\"hook {spin(-1)}\") }
+    }
+}
+fn step(n: int) -> int => n + 1
+fn spin(n: int) -> int {
+    let mut s = 0
+    for i in 0..4 {
+        if n < 0 { print(\"in hook {i}\") }
+        s += i
+    }
+    if n > 0 {
+        let mut d = D { n: n }
+        let k = s * 2
+        d = D { n: n * 10 + 5 }
+        s += step(k) + d.n
+        print(\"after {s}\")
+        s += step(s)
+    }
+    return s
+}
+fn caller(n: int) -> int => spin(n) + 1
+fn main() {
+    let mut t = 0
+    for i in 1..6 { t += caller(i) }
+    print(t)
+}
+";
+
+#[test]
+fn a_callee_compiled_again_by_a_hook_while_it_runs_keeps_its_own_code() {
+    let (o, stats) = compare(RECOMPILED_UNDER_ITSELF, None, 10_000);
+    assert!(o.stdout.contains("in hook 3\nhook 6\n"), "{:?}", o.stdout);
+    if !stressed() {
+        assert!(stats.fast_calls >= 3, "{stats:?}");
+    }
+    let (off, _) = run(RECOMPILED_UNDER_ITSELF, NativeMode::Off, None, 10_000);
+    for budget in (1..=off.steps + 1).step_by(3) {
+        compare(RECOMPILED_UNDER_ITSELF, Some(budget), 10_000);
+    }
+}

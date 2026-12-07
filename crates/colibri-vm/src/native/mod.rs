@@ -144,6 +144,25 @@ impl Kind {
     }
 }
 
+/// A native frame record: a compiled callee that was entered through the scalar entry has no VM
+/// `Frame` until something looks at the frames (`materialise`). The record has what the frame
+/// would be made of: the chunk, the call site (the caller's pc, the result register and the
+/// window offset all come from its `CallDesc`) and the callee's absolute window base. `repr(C)`:
+/// native code writes the fields by offset.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NativeRec {
+    /// The address of the callee's `Chunk` (`FastSlot::chunk`), kept alive by `Machine::fns`.
+    pub chunk: usize,
+    /// The address of the call site's `CallDesc`, kept alive by the caller's code.
+    pub desc: usize,
+    /// The callee's window base, an absolute register index.
+    pub base: usize,
+}
+
+/// Records a context starts with (a nested activation takes the machine's spare buffer).
+const REC_START: usize = 256;
+
 /// The context that native code gets: raw pointers to the machine and the fiber (no Rust
 /// reference lives across native code), the budget counter, and a scratch area through which
 /// native code and helpers pass raw payloads. `repr(C)`: native code addresses the leading
@@ -170,8 +189,24 @@ pub(crate) struct NativeCtx {
     pub insns: u64,
     pub stress_left: i64,
     pub stress_every: i64,
+    /// The shadow stack of native frame records: `rec_buf` is its start, `rec_top` the next free
+    /// record (native code pushes by storing there and raising it), and `rec_limit` the end of
+    /// the room a push may use: the buffer's, and what the depth limit leaves
+    /// (`refresh_limit`). The records are the frames above the last real one: empty means that
+    /// the top frame is the VM's own.
+    pub rec_buf: *mut NativeRec,
+    pub rec_top: *mut NativeRec,
+    pub rec_limit: *mut NativeRec,
+    /// `fiber.regs.len()`, for the test that a callee's window is there. Native code writes
+    /// registers only through helpers, which index the register file; the file never shrinks.
+    pub regs_len: u64,
+    /// The window base of the frame an activation began in (its first, a real frame), for code that
+    /// was not entered through the scalar entry.
+    pub entry_base: u64,
     pub scratch: [MaybeUninit<i64>; SCRATCH],
     // Rust only from here on.
+    /// The buffer of the records (`rec_buf` points into it).
+    pub recs: Vec<NativeRec>,
     /// The index of the frame whose exit was written back last: when a frame leaves after the
     /// call of a callee that left, the frame is the one below.
     pub cursor: usize,
@@ -209,9 +244,23 @@ impl NativeCtx {
         let stack_lo = stack_base.saturating_sub(half);
         let stack_span = stack_base.saturating_add(half) - stack_lo;
         let left = machine.core.budget.left;
+        // The buffer is not the program's memory. A nested activation (the spare is taken) makes
+        // its own. It is taken before `machine_ptr` is made: a use of `machine` after that would
+        // invalidate the pointer (Stacked Borrows).
+        let mut recs = machine.native.spare.take().unwrap_or_default();
         let machine_ptr = std::ptr::from_mut(machine);
-        NativeCtx {
+        if recs.is_empty() {
+            colibri_core::mem::unaccounted(|| recs.resize(REC_START, NativeRec::default()));
+        }
+        let rec_buf = recs.as_mut_ptr();
+        let mut ctx = NativeCtx {
             left,
+            rec_buf,
+            rec_top: rec_buf,
+            rec_limit: rec_buf,
+            regs_len: 0,
+            entry_base: 0,
+            recs,
             hooks_pending,
             machine: machine_ptr,
             fiber: std::ptr::from_mut(fiber),
@@ -229,7 +278,10 @@ impl NativeCtx {
             entry_value: None,
             pending: None,
             panic: None,
-        }
+        };
+        // SAFETY: the pointers of `ctx` are those of the machine and the fiber just given.
+        unsafe { helpers::refresh_limit(&mut ctx) };
+        ctx
     }
 
     #[inline]
@@ -347,6 +399,7 @@ pub(crate) struct FnSig {
 /// push the callee's frame and enter it. `stamp` is the machine's epoch plus one when the entry
 /// is valid for the program that is loaded now, and 0 when it is empty.
 #[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
 pub(crate) struct FastSlot {
     pub stamp: u64,
     pub sig: u64,
@@ -511,6 +564,11 @@ pub(crate) struct NativeState {
     /// used, the program changed): every entry and every call site's copy made before is stale.
     pub fast_gen: u32,
     pub stats: NativeStats,
+    /// A buffer of native frame records for the next activation (see `NativeCtx::recs`).
+    pub spare: Option<Vec<NativeRec>>,
+    /// Activations of native code that are running on this machine (a `Drop` hook's run inside a
+    /// helper nests one in another). While one is, no chunk's code is replaced (`native_enter`).
+    pub active: u32,
     /// Compile with the test instrumentation (an instruction counter, forced exits).
     #[cfg(feature = "native-test-env")]
     pub instrument: bool,
@@ -605,6 +663,8 @@ impl NativeState {
             fast: Vec::new(),
             fast_gen: 0,
             stats: NativeStats::default(),
+            spare: None,
+            active: 0,
             // Code is instrumented when a suite asks for native code through the environment.
             #[cfg(feature = "native-test-env")]
             instrument: mode != NativeMode::Off || stress_every > 0,
@@ -780,6 +840,14 @@ impl Machine {
                 n.mark_dead_pc(pc);
                 return Enter::Stay;
             }
+        }
+        // Code that may be running below this interpreter (it runs inside a helper of an activation
+        // that is live: a `Drop` hook) is not compiled again now. A callee entered through the
+        // scalar entry holds no count of its code, so the code would be freed under it (its call
+        // sites, exits and flushes are descriptors of that code), and its exits are read from the
+        // chunk's code. The entry is asked for again when no activation is live.
+        if code.is_some() && self.native.active > 0 {
+            return Enter::Stay;
         }
         // Hotness: calls and back edges of the chunk.
         let hot = n.hot.get().saturating_add(1);
@@ -1048,11 +1116,19 @@ impl Machine {
     fn run_native(&mut self, fiber: &mut VmFiber, code: &Rc<NativeCode>, entry: u32) -> Enter {
         self.native.stats.entries += 1;
         let code = Rc::clone(code);
+        // Counted before the context takes its pointer to the machine.
+        self.native.active += 1;
         let mut ctx = NativeCtx::new(self, fiber);
         let status = activate(&mut ctx, &code, entry);
+        self.native.active -= 1;
         self.core.budget.left = ctx.left;
         self.native.stats.insns += ctx.insns;
         self.native.stats.fast_calls += ctx.fast_calls;
+        debug_assert!(
+            ctx.rec_top == ctx.rec_buf,
+            "an activation ended with native frame records that were not settled"
+        );
+        self.native.spare = Some(std::mem::take(&mut ctx.recs));
         // A panic a helper caught is re-raised whatever the status says (a failing tag check
         // reports a plain `EXIT`).
         if let Some(p) = ctx.panic.take() {
@@ -1086,10 +1162,15 @@ pub(crate) fn activate(ctx: &mut NativeCtx, code: &NativeCode, entry: u32) -> u3
     // SAFETY: `ctx.fiber` points at the fiber of the `exec` that is running native code; nothing
     // else uses it while native code runs.
     let frame_idx = unsafe { (*ctx.fiber).frames.len() - 1 };
+    // SAFETY: as above.
+    ctx.entry_base = u64::from(unsafe { &*ctx.fiber }.frames[frame_idx].base);
     let status = (code.func)(std::ptr::from_mut(ctx), entry, 0, 0, 0);
     if status == RETURNED {
         return RETURNED;
     }
+    // Records left over would be frames missing from the stack: every way out settles them (a
+    // callee that left is settled by its caller), so this is only a net.
+    helpers::materialise(ctx);
     // SAFETY: as above.
     let (machine, fiber) = unsafe { (&mut *ctx.machine, &mut *ctx.fiber) };
     let deopts = &code.entries[entry as usize].deopts;

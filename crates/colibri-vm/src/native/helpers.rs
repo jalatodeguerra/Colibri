@@ -20,7 +20,8 @@ use colibri_core::value::{ObjFields, Payload, StructFields, Value};
 
 use super::{
     CALL_EXITED, CALL_RERUN, CALL_RETURNED, CALL_RETURNED_SCALAR, CALL_THREW, CallDesc,
-    DEOPT_LIMIT, EntryDesc, FlushDesc, Kind, NativeCtx, RETURNED, THROW, activate, write_back,
+    DEOPT_LIMIT, EntryDesc, FlushDesc, Kind, NativeCtx, NativeRec, RETURNED, THROW, activate,
+    write_back,
 };
 use crate::bytecode::{Chunk, Op, Site};
 use crate::fiber::is_scalar_value;
@@ -36,6 +37,9 @@ fn guarded<R>(ctx: *mut NativeCtx, fail: R, f: impl FnOnce(&mut NativeCtx) -> R)
         Err(payload) => {
             // SAFETY: as above; the closure's borrow ended with the unwind.
             let c = unsafe { &mut *ctx };
+            // Every frame that native code only has a record of is made, so that whoever raises
+            // the panic again finds the stack that was there (a trace, the frames a `defer` sees).
+            materialise(c);
             c.panic = Some(payload);
             // Exit 0 leaves every frame as it is.
             c.exit_idx = 0;
@@ -44,13 +48,113 @@ fn guarded<R>(ctx: *mut NativeCtx, fail: R, f: impl FnOnce(&mut NativeCtx) -> R)
     }
 }
 
-/// `(machine, fiber, base of the top frame)`.
+/// `(machine, fiber, base of the top frame)`. The top frame may be one that only has a native
+/// record (its base is the record's).
 ///
 /// SAFETY: the pointers of `c` are those of the running `exec`.
 unsafe fn parts<'a>(c: &NativeCtx) -> (&'a mut Machine, &'a mut crate::fiber::VmFiber, usize) {
     let (m, f) = unsafe { (&mut *c.machine, &mut *c.fiber) };
-    let base = f.frames.last().map_or(0, |fr| fr.base as usize);
+    // SAFETY: as above.
+    let base = unsafe { top_base(c, f) };
     (m, f, base)
+}
+
+/// The window base of the top frame, real or only recorded.
+///
+/// SAFETY: the pointers of `c` are those of the running `exec`.
+#[inline]
+unsafe fn top_base(c: &NativeCtx, f: &crate::fiber::VmFiber) -> usize {
+    if c.rec_top != c.rec_buf {
+        // SAFETY: records below `rec_top` were written by a push.
+        unsafe { (*c.rec_top.sub(1)).base }
+    } else {
+        f.frames.last().map_or(0, |fr| fr.base as usize)
+    }
+}
+
+/// The number of frames that only have a record.
+#[inline]
+pub(crate) fn pending_records(c: &NativeCtx) -> usize {
+    // SAFETY: both point into (or one past) the same buffer.
+    unsafe { c.rec_top.offset_from(c.rec_buf) as usize }
+}
+
+/// Makes a real `Frame` of every native frame record, oldest first, and empties the shadow
+/// stack. Every point that can observe the frames calls it first (see the list in the notes of
+/// the native tier): a call into the interpreter's own entry, an exit, a throw, a panic, the
+/// statement-end check. Cannot panic: the frame stack grows by `reserve`, and allocation never
+/// fails here.
+pub(crate) fn materialise(c: &mut NativeCtx) {
+    let n = pending_records(c);
+    if n == 0 {
+        return;
+    }
+    // SAFETY: the pointers of `c` are those of the running `exec`.
+    let fiber = unsafe { &mut *c.fiber };
+    fiber.frames.reserve(n);
+    for i in 0..n {
+        // SAFETY: records `0..n` were written by pushes; `chunk` is the address of a chunk that
+        // `machine.fns` holds an `Rc` of (`fast_fill`) and `desc` that of a call site of code
+        // that is running (nothing replaces either while native code runs).
+        let (rec, desc) = unsafe {
+            let rec = *c.rec_buf.add(i);
+            (rec, &*(rec.desc as *const CallDesc))
+        };
+        // The chunk is still the one the function table holds, which is what keeps it alive.
+        #[cfg(debug_assertions)]
+        {
+            // SAFETY: as above.
+            let machine = unsafe { &*c.machine };
+            debug_assert!(
+                machine
+                    .fns
+                    .get(desc.f as usize)
+                    .and_then(|s| s.chunk.get())
+                    .is_some_and(|k| Rc::as_ptr(k) as usize == rec.chunk),
+                "a native frame record outlived its chunk"
+            );
+        }
+        // The caller stands after its call while the callee runs.
+        if let Some(top) = fiber.frames.last_mut() {
+            top.pc = desc.pc + 1;
+        }
+        // SAFETY: as above: one `Rc` count is made for the frame.
+        let chunk = unsafe {
+            let ptr = rec.chunk as *const crate::bytecode::Chunk;
+            Rc::increment_strong_count(ptr);
+            Rc::from_raw(ptr)
+        };
+        let start = u32::from(matches!(chunk.code[0].get(), Op::Step { .. }));
+        let caller_base = rec.base - usize::from(desc.base);
+        fiber.frames.push(crate::fiber::Frame {
+            chunk,
+            pc: start,
+            base: rec.base as u32,
+            ret: (caller_base + usize::from(desc.d)) as u32,
+            kind: crate::fiber::FrameKind::Colibri,
+            noted: None,
+            temps_mark: fiber.temps.len() as u32,
+        });
+    }
+    c.rec_top = c.rec_buf;
+    // SAFETY: as above.
+    unsafe { refresh_limit(c) };
+}
+
+/// Recomputes what a push may use, from the state of the frames: the room of the record buffer
+/// and what the depth limit leaves (a record is a frame in the count), and the length of the
+/// register file. Called whenever the real frames or the file changed behind native code's back.
+///
+/// SAFETY: the pointers of `c` are those of the running `exec`.
+pub(crate) unsafe fn refresh_limit(c: &mut NativeCtx) {
+    let (machine, fiber) = unsafe { (&*c.machine, &*c.fiber) };
+    let n = pending_records(c);
+    let visible = (fiber.frames.len() + n).saturating_sub(fiber.hidden);
+    let depth_room = machine.max_depth.saturating_sub(visible);
+    let buf_room = c.recs.len() - n;
+    // SAFETY: `n + room <= recs.len()`: inside the buffer.
+    c.rec_limit = unsafe { c.rec_buf.add(n + depth_room.min(buf_room)) };
+    c.regs_len = fiber.regs.len() as u64;
 }
 
 /// Loads the registers an entry names, tag-checked: 1 when all have the kind the code was
@@ -517,7 +621,7 @@ pub(crate) unsafe extern "C" fn rt_list_set_at(
 ) -> u32 {
     guarded(ctx, 0, |c| {
         // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
+        let (_, fiber, base) = unsafe { parts(c) };
         let Some(k) = Kind::from_u32(kind) else {
             return 0;
         };
@@ -527,7 +631,7 @@ pub(crate) unsafe extern "C" fn rt_list_set_at(
         let list = Rc::clone(list);
         match list.assign(idx, k.value(bits)) {
             Ok(old) => {
-                release_old(c, machine, fiber, old, pc + 1);
+                release_old(c, old, pc + 1);
                 1
             }
             Err(_) => 0,
@@ -547,7 +651,7 @@ pub(crate) unsafe extern "C" fn rt_list_set_at_mem(
 ) -> u32 {
     guarded(ctx, 0, |c| {
         // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
+        let (_, fiber, base) = unsafe { parts(c) };
         let Some(Value::List(list)) = fiber.regs.get(base + l_reg as usize) else {
             return 0;
         };
@@ -555,7 +659,7 @@ pub(crate) unsafe extern "C" fn rt_list_set_at_mem(
         let new_val = std::mem::replace(&mut fiber.regs[base + v_reg as usize], Value::Unit);
         match list.assign(idx, new_val) {
             Ok(old) => {
-                release_old(c, machine, fiber, old, pc + 1);
+                release_old(c, old, pc + 1);
                 1
             }
             Err((_, unplaced)) => {
@@ -944,10 +1048,10 @@ pub(crate) unsafe extern "C" fn rt_store_local_mem(
             return 1;
         }
         // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
+        let (_, fiber, base) = unsafe { parts(c) };
         let val = std::mem::replace(&mut fiber.regs[base + s_reg as usize], Value::Unit);
         let old = std::mem::replace(&mut fiber.regs[base + l_reg as usize], val);
-        release_old(c, machine, fiber, old, pc + 1);
+        release_old(c, old, pc + 1);
         1
     })
 }
@@ -971,31 +1075,97 @@ pub(crate) unsafe extern "C" fn rt_drop_inert(ctx: *mut NativeCtx, reg: u32) -> 
 pub(crate) unsafe extern "C" fn rt_drop_release(ctx: *mut NativeCtx, reg: u32, pc: u32) -> u32 {
     guarded(ctx, 0, |c| {
         // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
+        let (_, fiber, base) = unsafe { parts(c) };
         let old = std::mem::replace(&mut fiber.regs[base + reg as usize], Value::Unit);
-        release_old(c, machine, fiber, old, pc + 1);
+        release_old(c, old, pc + 1);
         1
     })
 }
 
-/// Releases an overwritten/dropped value, keeping `c.left`, `c.hooks_pending`, and `c.stamp` synced.
-fn release_old(
-    c: &mut NativeCtx,
-    machine: &mut Machine,
-    fiber: &mut crate::fiber::VmFiber,
-    old: Value,
-    next_pc: u32,
-) {
-    if !is_scalar_value(&old) {
-        if let Some(f) = fiber.frames.last_mut() {
-            f.pc = next_pc;
+/// Whether `v` owns nothing that letting it go could run code for: the values that `Release`
+/// does not look into. Anything not named here may own something.
+fn is_inert(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Unit
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::U64(_)
+            | Value::Ptr(_)
+            | Value::Float(_)
+            | Value::F32(_)
+            | Value::Char(_)
+            | Value::Str(_)
+            | Value::Bytes(_)
+            | Value::ByteBuf(_)
+            | Value::Fn(..)
+            | Value::Weak(_)
+            | Value::Range(_)
+    )
+}
+
+/// Whether letting go of `v` can run user code: only the last reference to a container that owns
+/// something other than scalars and strings does (a `Drop` hook, the death of a handle, a host
+/// object's free). The same early returns as `Release::release` and `release_last`, except that
+/// a value this does not know is taken to run code.
+fn release_runs_code(v: &Value) -> bool {
+    match v {
+        _ if is_inert(v) => false,
+        Value::Struct(rc) => Rc::strong_count(rc) == 1 && rc.fields.iter().any(|f| !is_inert(f)),
+        Value::Tuple(rc) => Rc::strong_count(rc) == 1 && rc.iter().any(|f| !is_inert(f)),
+        Value::Enum(rc) => Rc::strong_count(rc) == 1 && rc.payload.iter().any(|f| !is_inert(f)),
+        Value::List(rc) => {
+            Rc::strong_count(rc) == 1 && rc.with(|xs| xs.iter().any(|f| !is_inert(f)))
         }
-        machine.core.budget.left = c.left;
-        machine.release(old);
-        c.left = machine.core.budget.left;
-        c.hooks_pending = u64::from(!machine.core.hook_panics.is_empty());
-        c.stamp = machine.fast_stamp();
+        Value::Map(rc) => {
+            Rc::strong_count(rc) == 1
+                && rc.with(|m| m.iter().any(|(k, x)| !is_inert(k) || !is_inert(x)))
+        }
+        Value::Set(rc) => {
+            Rc::strong_count(rc) == 1 && rc.with(|m| m.iter().any(|(k, _)| !is_inert(k)))
+        }
+        Value::Obj(rc) | Value::SomeObj(rc) => Rc::strong_count(rc) == 1,
+        Value::Host(rc) => Rc::strong_count(rc) == 1,
+        Value::Dyn(rc) => Rc::strong_count(rc) == 1,
+        Value::Closure(rc) => Rc::strong_count(rc) == 1,
+        Value::Cell(rc) => Rc::strong_count(rc) == 1,
+        Value::Iter(rc) => Rc::strong_count(rc) == 1,
+        // Not an inert value and not a container this knows: it may own anything.
+        _ => true,
     }
+}
+
+/// Releases an overwritten/dropped value, keeping `c.left`, `c.hooks_pending`, and `c.stamp` synced.
+///
+/// A release that can run user code (a `Drop` hook, a host free) first turns every native frame
+/// record into a real frame: the hook may observe the stack, a panic it raises is traced from it,
+/// and the pc written here must land on the frame that is running, which a record is not.
+/// Anything that cannot (a string, a scalar, a container someone else still holds) is just
+/// dropped.
+fn release_old(c: &mut NativeCtx, old: Value, next_pc: u32) {
+    if !release_runs_code(&old) {
+        drop(old);
+        return;
+    }
+    materialise(c);
+    debug_assert!(
+        pending_records(c) == 0,
+        "user code is about to run with native frame records pending"
+    );
+    // SAFETY: as in `rt_entry`; the references are made after `materialise` used the same
+    // pointers, and no reference from before it is used again.
+    let (machine, fiber, _) = unsafe { parts(c) };
+    if let Some(f) = fiber.frames.last_mut() {
+        f.pc = next_pc;
+    }
+    machine.core.budget.left = c.left;
+    machine.release(old);
+    c.left = machine.core.budget.left;
+    c.hooks_pending = u64::from(!machine.core.hook_panics.is_empty());
+    c.stamp = machine.fast_stamp();
+    // A hook ran: what a push may use (the register file, the depth) may have changed.
+    // SAFETY: as above.
+    unsafe { refresh_limit(c) };
 }
 
 /// `l.<idx> = scalar(kind, bits)` on a local `Value::Struct`, using copy-on-write (`Rc::make_mut`).
@@ -1031,7 +1201,7 @@ pub(crate) unsafe extern "C" fn rt_set_field(
             return 0;
         };
         let old = std::mem::replace(&mut Rc::make_mut(st).fields[idx as usize], new_val);
-        release_old(c, machine, fiber, old, pc + 1);
+        release_old(c, old, pc + 1);
         1
     })
 }
@@ -1064,7 +1234,7 @@ pub(crate) unsafe extern "C" fn rt_set_field_mem(
             return 0;
         };
         let old = std::mem::replace(&mut Rc::make_mut(st).fields[idx as usize], new_val);
-        release_old(c, machine, fiber, old, pc + 1);
+        release_old(c, old, pc + 1);
         1
     })
 }
@@ -1196,7 +1366,7 @@ pub(crate) unsafe extern "C" fn rt_place_set_field(
 ) -> u32 {
     guarded(ctx, 0, |c| {
         // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
+        let (_, fiber, base) = unsafe { parts(c) };
         let Some(k) = Kind::from_u32(kind) else {
             return 0;
         };
@@ -1210,7 +1380,7 @@ pub(crate) unsafe extern "C" fn rt_place_set_field(
         let Ok(old) = obj.set_field(idx as usize, k.value(bits)) else {
             return 0;
         };
-        release_old(c, machine, fiber, old, pc + 2);
+        release_old(c, old, pc + 2);
         1
     })
 }
@@ -1225,7 +1395,7 @@ pub(crate) unsafe extern "C" fn rt_place_set_field_mem(
 ) -> u32 {
     guarded(ctx, 0, |c| {
         // SAFETY: as in `rt_entry`.
-        let (machine, fiber, base) = unsafe { parts(c) };
+        let (_, fiber, base) = unsafe { parts(c) };
         let Value::Obj(obj) = &fiber.regs[base + o_reg as usize] else {
             return 0;
         };
@@ -1236,7 +1406,7 @@ pub(crate) unsafe extern "C" fn rt_place_set_field_mem(
         let new_val = std::mem::replace(&mut fiber.regs[base + v_reg as usize], Value::Unit);
         match obj.set_field(idx as usize, new_val) {
             Ok(old) => {
-                release_old(c, machine, fiber, old, pc + 2);
+                release_old(c, old, pc + 2);
                 1
             }
             Err(val) => {
@@ -1381,7 +1551,7 @@ pub(crate) unsafe extern "C" fn rt_map_set_at(
             }
         };
         if let Some(old) = old {
-            release_old(c, machine, fiber, old, pc + 1);
+            release_old(c, old, pc + 1);
         }
         1
     })
@@ -1435,7 +1605,7 @@ pub(crate) unsafe extern "C" fn rt_map_insert(
             return 0;
         };
         if let Some(old) = old {
-            release_old(c, machine, fiber, old, pc + 1);
+            release_old(c, old, pc + 1);
         }
         1
     })
@@ -1514,12 +1684,15 @@ pub(crate) unsafe extern "C" fn rt_for_list_next(
 /// folded to nothing, `THROW` when the statement fails (the failure is in the context).
 pub(crate) unsafe extern "C" fn rt_check_hooks(ctx: *mut NativeCtx) -> u32 {
     guarded(ctx, THROW, |c| {
-        // SAFETY: as in `rt_entry`.
-        let (machine, _, _) = unsafe { parts(c) };
-        if machine.core.hook_panics.is_empty() {
+        // SAFETY: as in `rt_entry`; the reference ends before `materialise` makes its own.
+        if unsafe { &*c.machine }.core.hook_panics.is_empty() {
             return 0;
         }
         c.hooks_pending = 0;
+        // A failure made here is raised with the stack in place.
+        materialise(c);
+        // SAFETY: as in `rt_entry`.
+        let (machine, _, _) = unsafe { parts(c) };
         // What the folding does may read or charge the machine's counter.
         machine.core.budget.left = c.left;
         let folded = machine.fold_hook_panics(Ok(Value::Unit));
@@ -1544,6 +1717,8 @@ pub(crate) unsafe extern "C" fn rt_call(ctx: *mut NativeCtx, desc: *const CallDe
     guarded(ctx, CALL_THREW, |c| {
         // SAFETY: as in `rt_entry`.
         let desc = unsafe { &*desc };
+        // The callee's frame goes on top of the real ones: the recorded ones are made first.
+        materialise(c);
         let (machine, fiber, base) = unsafe { parts(c) };
         for (i, &(reg, kind)) in desc.flush.iter().enumerate() {
             Machine::put_reg(fiber, base + usize::from(reg), kind.value(c.get(i)));
@@ -1592,7 +1767,14 @@ pub(crate) unsafe extern "C" fn rt_call(ctx: *mut NativeCtx, desc: *const CallDe
             base + usize::from(desc.d),
             start,
         );
-        match activate(c, &code, entry) {
+        // SAFETY: as above.
+        unsafe { refresh_limit(c) };
+        let status = activate(c, &code, entry);
+        // The callee's frame is gone (or left for the interpreter): what a push may use changed,
+        // and so may the register file.
+        // SAFETY: as above.
+        unsafe { refresh_limit(c) };
+        match status {
             RETURNED => {
                 if desc.ret_kind != 0 {
                     // SAFETY: `c.fiber` points at the running `VmFiber`; the callee popped its
@@ -1620,72 +1802,54 @@ pub(crate) const PUSH_PANICKED: usize = 1;
 
 /// A call of the function `desc.f` through its scalar entry: when the table has an entry for it
 /// whose signature is the one the call expects, and the depth and the budget allow the call,
-/// charges it as `push_call` does, pushes the callee's frame (the caller's pc stands after the
-/// call) and returns the address of the entry. (The native stack was tested by the caller.) The
-/// arguments travel in registers: nothing of them is written to the frame, and a callee that
-/// leaves writes its own parameters back. Returns 0 when nothing was done (the call is then made
-/// through `rt_call` or by the interpreter), `PUSH_PANICKED` when a helper panicked.
+/// charges it as `push_call` does, pushes a native frame record for the callee (the caller's pc
+/// is made when the records become frames: `materialise`) and returns the address of the entry.
+/// (The native stack was tested by the caller.) The arguments travel in registers: nothing of
+/// them is written to the frame, and a callee that leaves writes its own parameters back.
+/// Returns 0 when nothing was done (the call is then made through `rt_call` or by the
+/// interpreter), `PUSH_PANICKED` when a helper panicked.
 ///
-/// This is the hot path of a call, and nothing on it can panic: the table is read with `get`,
-/// the frame stack and the register file are only used when they have room (otherwise the slow
-/// path, which grows them and is guarded, takes over), and the arithmetic cannot overflow
-/// (depths and counts are far from the limits of `usize`, and the budget is tested before it is
-/// charged). So it is not wrapped in `catch_unwind`, which would make it save every register.
+/// Compiled code makes the same push inline when the call site's cached entry is current and
+/// the record, the window and the budget have room; this is what it does otherwise (and what
+/// the Rust-side driver of the Miri job uses). Nothing on the fast path here can panic: the
+/// table is read with `get`, the record buffer is written only when it has room, and the
+/// arithmetic cannot overflow (the budget is tested before it is charged). So it is not wrapped
+/// in `catch_unwind`, which would make it save every register.
 pub(crate) unsafe extern "C" fn rt_push(ctx: *mut NativeCtx, desc: *const CallDesc) -> usize {
     // SAFETY: as in `rt_entry`.
     let (c, desc) = unsafe { (&mut *ctx, &*desc) };
-    // SAFETY: the pointers of `c` are those of the running `exec`.
-    let (machine, fiber) = unsafe { (&mut *c.machine, &mut *c.fiber) };
     let slot = desc.cache.get();
-    if slot.stamp != c.stamp {
+    if slot.stamp != c.stamp || c.rec_top >= c.rec_limit {
         return push_slow(ctx, desc);
     }
-    let len = fiber.frames.len();
-    if len - fiber.hidden >= machine.max_depth {
-        return 0;
+    // SAFETY: the pointers of `c` are those of the running `exec`.
+    let new_base = unsafe { top_base(c, &*c.fiber) } + usize::from(desc.base);
+    // Room for the callee's window: otherwise the slow path makes it.
+    if (c.regs_len as usize) < new_base + slot.nregs as usize {
+        return push_slow(ctx, desc);
     }
     // Native code stored its counter in the context before the call.
     let left = c.left;
     if left - slot.steps < 0 {
         return 0;
     }
-    let full = len == fiber.frames.capacity();
-    let regs_len = fiber.regs.len();
-    let Some(top) = fiber.frames.last_mut() else {
-        return 0;
-    };
-    let new_base = top.base as usize + usize::from(desc.base);
-    // Room for the callee's window and its frame: otherwise the slow path makes it.
-    if regs_len < new_base + slot.nregs as usize || full {
-        return push_slow(ctx, desc);
-    }
-    top.pc = desc.pc + 1;
-    let ret = top.base + u32::from(desc.d);
     c.left = left - slot.steps;
-    // SAFETY: `slot.chunk` is the address of the chunk that `machine.fns[f]` holds an `Rc` of
-    // (`fast_fill` took it from there, and the table is emptied whenever the code tables change,
-    // which is when the stamp changes): the count is raised for the `Rc` made here.
-    let callee = unsafe {
-        let ptr = slot.chunk as *const crate::bytecode::Chunk;
-        Rc::increment_strong_count(ptr);
-        Rc::from_raw(ptr)
-    };
-    fiber.frames.push(crate::fiber::Frame {
-        chunk: callee,
-        pc: slot.start,
-        base: new_base as u32,
-        ret,
-        kind: crate::fiber::FrameKind::Colibri,
-        noted: None,
-        temps_mark: fiber.temps.len() as u32,
-    });
+    // SAFETY: `rec_top < rec_limit <= rec_buf + recs.len()`.
+    unsafe {
+        c.rec_top.write(NativeRec {
+            chunk: slot.chunk,
+            desc: std::ptr::from_ref(desc) as usize,
+            base: new_base,
+        });
+        c.rec_top = c.rec_top.add(1);
+    }
     c.fast_calls += 1;
     slot.func
 }
 
-/// `rt_push` when the table has no current entry for the function, or the frame stack or the
-/// register file must grow: fills the entry and grows what is needed (which may panic, so this
-/// is guarded), then makes the call as `rt_push` does.
+/// `rt_push` when the table has no current entry for the function, or the record buffer or the
+/// register file must grow: fills the entry and grows what is needed, then makes the call as
+/// `rt_push` does. Guarded (it allocates).
 #[cold]
 #[inline(never)]
 fn push_slow(ctx: *mut NativeCtx, desc: &CallDesc) -> usize {
@@ -1709,40 +1873,57 @@ fn push_slow(ctx: *mut NativeCtx, desc: &CallDesc) -> usize {
         if stamp == c.stamp {
             desc.cache.set(slot);
         }
-        if fiber.visible_depth() >= machine.max_depth {
+        let n = pending_records(c);
+        if (fiber.frames.len() + n).saturating_sub(fiber.hidden) >= machine.max_depth {
             return 0;
         }
         let left = c.left;
         if left - slot.steps < 0 {
             return 0;
         }
-        c.left = left - slot.steps;
-        if let Some(top) = fiber.frames.last_mut() {
-            top.pc = desc.pc + 1;
+        let new_base = base + usize::from(desc.base);
+        // The record buffer is full: it moves (pointers into it are made again).
+        if n == c.recs.len() {
+            let len = c.recs.len();
+            colibri_core::mem::unaccounted(|| c.recs.resize(len * 2, NativeRec::default()));
+            c.rec_buf = c.recs.as_mut_ptr();
+            // SAFETY: `n` records are below the new buffer's length.
+            c.rec_top = unsafe { c.rec_buf.add(n) };
         }
-        // SAFETY: as in `rt_push`.
-        let callee = unsafe {
-            let ptr = slot.chunk as *const crate::bytecode::Chunk;
-            Rc::increment_strong_count(ptr);
-            Rc::from_raw(ptr)
-        };
-        Machine::push_frame(
-            fiber,
-            callee,
-            base + usize::from(desc.base),
-            base + usize::from(desc.d),
-            slot.start,
-        );
+        let need = new_base + slot.nregs as usize;
+        if fiber.regs.len() < need {
+            fiber.regs.resize(need, Value::Unit);
+        }
+        c.left = left - slot.steps;
+        // SAFETY: `n < recs.len()`.
+        unsafe {
+            c.rec_top.write(NativeRec {
+                chunk: slot.chunk,
+                desc: std::ptr::from_ref(desc) as usize,
+                base: new_base,
+            });
+            c.rec_top = c.rec_top.add(1);
+            refresh_limit(c);
+        }
         c.fast_calls += 1;
         slot.func
     })
 }
 
-/// `Return` from a frame that was entered through the scalar entry: pops it. The result is in
+/// `Return` from a frame that was entered through the scalar entry: drops its record, or, when
+/// the frame has been made (something looked at the frames meanwhile), pops it. The result is in
 /// the first scratch slot, where the caller reads it; nothing is written to the register file.
-/// Nothing on this path can panic (a frame is there, and dropping its chunk's `Rc` only counts),
-/// except the debug check of the window, so only a build with assertions guards it.
+/// Compiled code drops the record itself when there is one. Nothing on this path can panic (a
+/// frame is there, and dropping its chunk's `Rc` only counts), except the debug check of the
+/// window, so only a build with assertions guards it.
 pub(crate) unsafe extern "C" fn rt_pop_fast(ctx: *mut NativeCtx) -> u32 {
+    // SAFETY: as in `rt_entry`.
+    let c = unsafe { &mut *ctx };
+    if c.rec_top != c.rec_buf {
+        // SAFETY: a record is there.
+        c.rec_top = unsafe { c.rec_top.sub(1) };
+        return RETURNED;
+    }
     #[cfg(debug_assertions)]
     {
         guarded(ctx, THROW, |c| {
@@ -1757,15 +1938,19 @@ pub(crate) unsafe extern "C" fn rt_pop_fast(ctx: *mut NativeCtx) -> u32 {
                 fiber.temps.len() == frame.temps_mark as usize,
                 "held temporaries outlive their frame"
             );
+            // SAFETY: as above.
+            unsafe { refresh_limit(c) };
             RETURNED
         })
     }
     #[cfg(not(debug_assertions))]
     {
         // SAFETY: as in `rt_entry`.
-        let fiber = unsafe { &mut *(*ctx).fiber };
-        // A frame that was pushed by `rt_push` is there; the frame owns nothing but its chunk.
+        let fiber = unsafe { &mut *c.fiber };
+        // A frame that was made from a record is there; the frame owns nothing but its chunk.
         let _ = fiber.frames.pop();
+        // SAFETY: as above.
+        unsafe { refresh_limit(c) };
         RETURNED
     }
 }
@@ -1775,10 +1960,12 @@ pub(crate) unsafe extern "C" fn rt_pop_fast(ctx: *mut NativeCtx) -> u32 {
 /// by its caller, in native code, before the caller writes its own registers out.
 pub(crate) unsafe extern "C" fn rt_settle(ctx: *mut NativeCtx) -> u32 {
     guarded(ctx, THROW, |c| {
-        // A panic leaves every frame as it is.
+        // A panic leaves every frame as it is (made already: `guarded`).
         if c.panic.is_some() {
             return 0;
         }
+        // The callee that left, and the ones below it that were only records, are frames now.
+        materialise(c);
         // SAFETY: as in `rt_entry`.
         let (machine, fiber, _) = unsafe { parts(c) };
         let idx = if c.exit_after_call != 0 {
@@ -1846,6 +2033,8 @@ pub(crate) unsafe extern "C" fn rt_return_mem(ctx: *mut NativeCtx, reg: u32, cop
 }
 
 fn pop(c: &mut NativeCtx, v: Value) -> u32 {
+    // A frame that is popped with its result is a real one.
+    materialise(c);
     // SAFETY: as in `rt_entry`.
     let (machine, fiber, base) = unsafe { parts(c) };
     // The interpreter's own debug check, which a native return would otherwise skip.

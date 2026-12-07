@@ -180,6 +180,18 @@ fn count(n: int) -> int {
     }
     return s
 }
+
+fn leaf_grow(n: int) -> int {
+    let mut xs: List[int] = []
+    for i in 0..n {
+        xs.push(i)
+    }
+    return xs.len()
+}
+
+fn mid_grow(n: int) -> int => leaf_grow(n) + 1
+
+fn top_grow(n: int) -> int => mid_grow(n) + 1
 "#;
 
 fn vm(limit: Option<u64>) -> (colibri::Vm, colibri::SharedBuffer) {
@@ -883,4 +895,40 @@ fn compiling_for_the_native_tier_is_not_charged_to_the_program() {
     }
     #[cfg(not(feature = "native-test-env"))]
     let _ = before;
+}
+
+/// A chain of compiled callees (`top_grow -> mid_grow -> leaf_grow`, entered through the scalar
+/// entry once warmed) hits the memory limit in the innermost: the allocating helper declines under
+/// a limit, native code leaves, and the error's stack names the three frames and the entry, as it
+/// does without native code.
+#[cfg(feature = "native")]
+#[test]
+fn a_memory_limit_hit_in_a_compiled_callee_reports_the_whole_chain() {
+    let run = |mode| {
+        let (mut vm, _) = vm_with(Some(8 * MIB), Some(mode));
+        for _ in 0..3 {
+            assert_eq!(call(&mut vm, "top_grow", 50).unwrap(), 52);
+        }
+        let err = call(&mut vm, "top_grow", 100_000_000).unwrap_err();
+        let seen = exceeded(&err);
+        // The chain unwound completely: the next call runs.
+        assert_eq!(call(&mut vm, "top_grow", 50).unwrap(), 52);
+        seen
+    };
+    let off = run(colibri::NativeMode::Off);
+    #[cfg(feature = "native-test-env")]
+    let before = colibri::native_totals();
+    let on = run(colibri::NativeMode::Always);
+    // The chain ran through the scalar entry (other tests' calls only add to the count; an exit
+    // stress leaves native code at every few instructions and so makes no direct calls).
+    #[cfg(feature = "native-test-env")]
+    assert!(
+        std::env::var_os("COLIBRI_TEST_NATIVE_STRESS").is_some()
+            || colibri::native_totals().fast_calls >= before.fast_calls + 4
+    );
+    assert_eq!(on, off);
+    assert_eq!(on.1, "leaf_grow");
+    for name in ["leaf_grow", "mid_grow", "top_grow"] {
+        assert!(on.2.contains(&format!("at {name} ")), "{name}: {}", on.2);
+    }
 }

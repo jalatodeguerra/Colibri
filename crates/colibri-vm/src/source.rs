@@ -41,6 +41,9 @@ pub struct Outcome {
     /// What the native tier did (all zero without the `native` feature or in mode `Off`).
     #[doc(hidden)] // testing only, no stability promise
     pub native: crate::machine::NativeStats,
+    /// The profile of the run (`Options::profile`): the stacks, their lines and weights.
+    #[doc(hidden)] // testing only, no stability promise
+    pub profile: Vec<(Vec<String>, u32, u64)>,
 }
 
 /// How [`run_source_with`] runs a program.
@@ -66,6 +69,9 @@ pub struct Options {
     /// interpreter every this many instructions (0: never).
     #[doc(hidden)] // testing only, no stability promise
     pub native_stress: u32,
+    /// Profile the run by steps (`Machine::start_profile`): `Outcome::profile` has the samples.
+    #[doc(hidden)] // testing only, no stability promise
+    pub profile: bool,
 }
 
 impl Default for Options {
@@ -78,6 +84,7 @@ impl Default for Options {
             safepoint_slice: None,
             debug: false,
             native_stress: 0,
+            profile: false,
         }
     }
 }
@@ -216,6 +223,9 @@ pub fn run_source_native(
             .want_safepoints(colibri_core::safepoint::SafepointKind::Profiler, every);
     }
     machine.load(&program);
+    if options.profile {
+        machine.start_profile(crate::profile::ProfileWeight::Steps);
+    }
     let mut fiber = VmFiber::new();
     let mut failure = machine.run_module(&mut fiber).err();
     if failure.is_none()
@@ -233,6 +243,14 @@ pub fn run_source_native(
         .core()
         .safepoint_hits(colibri_core::safepoint::SafepointKind::Profiler);
     let native = machine.native_stats();
+    let profile = machine
+        .finish_profile(&|span| Some((String::new(), sources.line_col(span.file, span.start).0)))
+        .map_or_else(Vec::new, |p| {
+            p.samples
+                .into_iter()
+                .map(|s| (s.stack, s.line, s.weight))
+                .collect()
+        });
     machine.shutdown();
     let drops = machine.core_mut().take_trace();
     let (panic, trace) = match failure {
@@ -266,5 +284,6 @@ pub fn run_source_native(
         leaf_runs,
         safepoints,
         native,
+        profile,
     }
 }
