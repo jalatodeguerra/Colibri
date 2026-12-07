@@ -1645,7 +1645,11 @@ fn a_prompt_is_flushed_before_a_read_waits_for_input() {
     .unwrap();
     assert_eq!(
         *held.flushed.borrow(),
-        ["> ", "got ok(some(\"answer\"))\nall> ", "rest ok(\"more\\n\")\n"]
+        [
+            "> ",
+            "got ok(some(\"answer\"))\nall> ",
+            "rest ok(\"more\\n\")\n"
+        ]
     );
 }
 

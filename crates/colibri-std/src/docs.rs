@@ -68,15 +68,15 @@ const IO: Table = &[
     ("eprintln", "Writes `text` and a newline to standard error."),
     (
         "read_line",
-        "Reads the next line of standard input without its line ending (`\\n` or `\\r\\n`). Gives `none` at the end of the input.",
+        "Reads the next line of standard input without its line ending (`\\n` or `\\r\\n`). Gives `none` at the end of the input. Only the coroutine that reads waits: the others run meanwhile, as they do while a `Stream` of `process` or `http` is read. Standard output is flushed first, so a prompt written with `write` shows. A read that is cancelled while it waits takes no input with it.",
     ),
     (
         "read_all",
-        "Reads everything that is left of standard input as text.",
+        "Reads everything that is left of standard input as text. Only the coroutine that reads waits (see `read_line`).",
     ),
     (
         "read_all_bytes",
-        "Reads everything that is left of standard input as `Bytes`, whatever it holds: gzip data, an image, text in another encoding. Use it where `read_all` would fail with `Error.InvalidData`.",
+        "Reads everything that is left of standard input as `Bytes`, whatever it holds: gzip data, an image, text in another encoding. Use it where `read_all` would fail with `Error.InvalidData`. Only the coroutine that reads waits (see `read_line`).",
     ),
 ];
 

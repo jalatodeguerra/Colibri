@@ -36,8 +36,13 @@ struct Run {
 impl Run {
     fn start(name: &str, source: &str) -> Run {
         let path = script(name, source);
-        let mut child = colibri_command()
-            .args(["run", path.to_str().unwrap()])
+        let mut command = colibri_command();
+        command.args(["run", path.to_str().unwrap()]);
+        Run::spawn(command)
+    }
+
+    fn spawn(mut command: std::process::Command) -> Run {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -113,7 +118,10 @@ impl Run {
             self.seen.extend_from_slice(&piece);
         }
         let status = self.child.wait().unwrap();
-        (String::from_utf8_lossy(&self.seen).into_owned(), status.success())
+        (
+            String::from_utf8_lossy(&self.seen).into_owned(),
+            status.success(),
+        )
     }
 }
 
@@ -142,4 +150,256 @@ fn a_prompt_written_without_a_newline_shows_before_the_read_waits() {
     let (all, ok) = run.finish();
     assert!(ok);
     assert_eq!(all, "> got hi\n");
+}
+
+#[test]
+fn other_coroutines_keep_running_while_a_read_of_standard_input_waits() {
+    let mut run = Run::start(
+        "ticks",
+        r#"import io
+
+fn ticker() {
+    for i in 0..3 {
+        print("tick {i}")
+        wait(0.01)
+    }
+}
+
+fn main() {
+    let h = go ticker()
+    let line = io.read_line()
+    print("got {line}")
+    h.join()
+}
+"#,
+    );
+    // Standard input stays empty until all the ticks are out: they can only come while the
+    // main coroutine waits in `read_line`.
+    let seen = run.until("tick 2\n");
+    assert_eq!(seen, "tick 0\ntick 1\ntick 2\n");
+    run.send("hello\n");
+    let (all, ok) = run.finish();
+    assert!(ok);
+    assert_eq!(all, "tick 0\ntick 1\ntick 2\ngot ok(some(\"hello\"))\n");
+}
+
+#[test]
+fn read_all_also_lets_other_coroutines_run() {
+    let mut run = Run::start(
+        "all",
+        r#"import io
+
+fn ticker() {
+    for i in 0..2 {
+        print("tick {i}")
+        wait(0.01)
+    }
+}
+
+fn main() {
+    let h = go ticker()
+    let text = io.read_all().expect("read")
+    print("got {text.len()}")
+    h.join()
+}
+"#,
+    );
+    run.until("tick 1\n");
+    run.send("abc");
+    run.send("def\n");
+    run.close_stdin();
+    let (all, ok) = run.finish();
+    assert!(ok);
+    assert_eq!(all, "tick 0\ntick 1\ngot 7\n");
+}
+
+#[test]
+fn a_program_with_no_other_coroutine_reads_as_before() {
+    let mut run = Run::start(
+        "plain",
+        r#"import io
+
+fn main() {
+    // Lines end with "\n" or "\r\n"; an extra "\r" and one at the end of the input stay.
+    for _ in 0..4 {
+        print(io.read_line())
+    }
+    print(io.read_all())
+    print(io.read_line())
+    print(io.read_line())
+}
+"#,
+    );
+    run.send("a\r\nb\r\r\n\nlast\r");
+    run.close_stdin();
+    let (all, ok) = run.finish();
+    assert!(ok);
+    assert_eq!(
+        all,
+        "ok(some(\"a\"))\nok(some(\"b\\r\"))\nok(some(\"\"))\nok(some(\"last\\r\"))\nok(\"\")\nok(none)\nok(none)\n"
+    );
+}
+
+#[test]
+fn a_line_arrives_in_pieces_and_what_follows_it_stays_for_the_next_read() {
+    let mut run = Run::start(
+        "pieces",
+        r#"import io
+
+fn main() {
+    print(io.read_line())
+    print(io.read_line())
+    print(io.read_all())
+}
+"#,
+    );
+    // Not a line yet: the read goes on waiting, and takes the rest when it comes.
+    run.send("par");
+    run.send("tial\nsecond");
+    run.send(" line\nthe rest\n");
+    run.close_stdin();
+    let (all, ok) = run.finish();
+    assert!(ok);
+    assert_eq!(
+        all,
+        "ok(some(\"partial\"))\nok(some(\"second line\"))\nok(\"the rest\\n\")\n"
+    );
+}
+
+#[test]
+fn input_that_is_not_text_is_an_error_and_the_bytes_read_all_bytes_gives_are_whole() {
+    let mut run = Run::start(
+        "binary",
+        r#"import io
+
+fn main() {
+    let e = io.read_line().err().expect("not text")
+    print(e.message())
+    let rest = io.read_all_bytes().expect("bytes")
+    print(rest.len())
+}
+"#,
+    );
+    run.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(&[0xff, 0xfe, b'\n', 1, 2, 3])
+        .unwrap();
+    run.close_stdin();
+    let (all, ok) = run.finish();
+    assert!(ok);
+    assert_eq!(
+        all,
+        "cannot read standard input: the data is not valid UTF-8 text\n3\n"
+    );
+}
+
+#[test]
+fn a_cancelled_read_takes_no_input_with_it() {
+    let mut run = Run::start(
+        "cancel",
+        r#"import io
+
+fn reader() {
+    let line = io.read_line()
+    print("the reader got {line}")
+}
+
+fn main() {
+    let r = go reader()
+    // The reader runs until it waits for input, then this goes on.
+    wait(0.05)
+    r.cancel()
+    print("cancelled")
+    print("main got {io.read_line()}")
+}
+"#,
+    );
+    run.until("cancelled\n");
+    // Only now does input come: the cancelled reader had asked for it first, and must not have it.
+    run.send("late\n");
+    let (all, ok) = run.finish();
+    assert!(ok);
+    assert_eq!(all, "cancelled\nmain got ok(some(\"late\"))\n");
+}
+
+#[test]
+fn a_read_nobody_waits_for_any_more_does_not_keep_the_program_alive() {
+    let mut run = Run::start(
+        "exit",
+        r#"import io
+
+fn reader() {
+    let line = io.read_line()
+    print("the reader got {line}")
+}
+
+fn main() {
+    let r = go reader()
+    wait(0.05)
+    r.cancel()
+    print("done")
+}
+"#,
+    );
+    run.until("done\n");
+    // Standard input is still open, and something is still blocked in a read of it.
+    let status = wait_for_exit(&mut run.child);
+    assert!(status.success());
+    drop(run.stdin.take());
+}
+
+/// Waits for the program to end by itself; a program that does not is killed and fails the test.
+fn wait_for_exit(child: &mut Child) -> std::process::ExitStatus {
+    let (tx, rx) = channel();
+    let id = child.id();
+    let waiter = std::thread::spawn(move || {
+        if rx.recv_timeout(EVENT).is_err() {
+            kill_by_id(id);
+        }
+    });
+    let status = child.wait().unwrap();
+    let _ = tx.send(());
+    let _ = waiter.join();
+    status
+}
+
+fn kill_by_id(id: u32) {
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &id.to_string()])
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &id.to_string()])
+            .status();
+    }
+}
+
+/// What reads standard input after the script, in a shell on Unix: input that nothing asked the
+/// script for stays where it is, for the next program of the pipeline.
+#[cfg(unix)]
+#[test]
+fn input_nobody_asked_for_stays_for_the_program_that_runs_next() {
+    let path = script(
+        "next",
+        "import io\n\nfn main() {\n    print(\"got {io.read_line()}\")\n}\n",
+    );
+    let mut command = std::process::Command::new("sh");
+    command
+        .args(["-c", "\"$0\" run \"$1\"; cat"])
+        .arg(env!("CARGO_BIN_EXE_colibri"))
+        .arg(&path);
+    let mut run = Run::spawn(command);
+    run.send("one\n");
+    // The script has its line and nothing waits for more of the input any more: the next line
+    // belongs to whoever reads it next.
+    run.until("got ok(some(\"one\"))\n");
+    run.send("two\n");
+    let (all, ok) = run.finish();
+    assert!(ok);
+    assert_eq!(all, "got ok(some(\"one\"))\ntwo\n");
 }

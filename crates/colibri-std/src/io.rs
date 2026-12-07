@@ -1,12 +1,22 @@
 //! `io`: standard input and error, and writing to standard output without a newline. `print`
 //! stays the built-in (it goes through the same writer the `Vm` was built with).
+//!
+//! Reading the process's standard input suspends only the coroutine that reads, as the streams
+//! of `process` and `http` do. A thread blocks in the read (there is no way to wait for a pipe or
+//! a console on every system without one), and a coroutine that cannot be answered from what is
+//! buffered asks it for more and suspends until it delivers, see [`Pump`]. A host that gave the
+//! `Vm` its own input (`StdConfig::stdin`, and every worker of a thread task) is read on the
+//! spot: it is in memory or at least not the process's terminal.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, OnceLock};
 
 use colibri_runtime::{Cap, Ctx, Error, TypedError, Vm};
 
 use crate::config::State;
 use crate::errors::error_kind;
+use crate::feed::{self, Fail, Feed, Step};
 use crate::{needs, plain};
 
 error_kind!(
@@ -24,8 +34,6 @@ fn with_input<T>(
     cx: &mut Ctx,
     f: impl FnOnce(&mut dyn BufRead) -> std::io::Result<T>,
 ) -> Result<T, TypedError> {
-    // A prompt written without a newline must be on the screen before the program waits.
-    cx.flush_stdout();
     let result = match cx.state_mut::<State>().and_then(|s| s.stdin.as_mut()) {
         Some(input) => f(input.as_mut()),
         None => f(&mut std::io::stdin().lock()),
@@ -40,6 +48,154 @@ fn with_input<T>(
             crate::fs::reason(&e)
         ))
     })
+}
+
+/// What the thread that reads standard input is asked for.
+#[derive(Clone, Copy)]
+enum Want {
+    /// One read: whatever is there next (a line the person typed).
+    Chunk,
+    /// Everything up to the end of the input.
+    All,
+}
+
+/// The thread that reads the process's standard input, and the [`Feed`] it fills. It reads only
+/// when a coroutine that found the feed short of what it needs asks (so input that nobody has
+/// asked for stays where it is, for a program that was started with this one's input), and goes
+/// on being blocked in its read when the coroutine that asked has been cancelled: the bytes it
+/// gets are kept for the next read. It is never joined, so a read nobody answers does not keep
+/// the program from ending.
+struct Pump {
+    feed: Arc<Feed>,
+    asks: Sender<Want>,
+}
+
+/// The size of one read of standard input.
+const CHUNK: usize = 64 * 1024;
+
+/// The reader of standard input; `None` where no thread can be started (the reads then block).
+fn pump() -> Option<&'static Pump> {
+    static PUMP: OnceLock<Option<Pump>> = OnceLock::new();
+    PUMP.get_or_init(|| {
+        let feed = Feed::new_with_mem_cap(None, None);
+        // The line a script reads has no limit of its own (the memory limit is the bound).
+        feed.line_limit
+            .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        let (asks, wanted) = channel::<Want>();
+        let theirs = Arc::clone(&feed);
+        std::thread::Builder::new()
+            .name("colibri-stdin".into())
+            .spawn(move || {
+                let mut buf = vec![0u8; CHUNK];
+                while let Ok(want) = wanted.recv() {
+                    answer(&theirs, want, &mut buf);
+                }
+            })
+            .ok()?;
+        Some(Pump { feed, asks })
+    })
+    .as_ref()
+}
+
+/// Reads for one ask, and tells the feed.
+fn answer(feed: &Feed, want: Want, buf: &mut [u8]) {
+    loop {
+        let read = std::io::stdin().read(buf);
+        match (read, want) {
+            (Ok(0), _) => return feed.deliver(&[], true, None),
+            (Ok(n), Want::Chunk) => return feed.deliver(&buf[..n], false, None),
+            (Ok(n), Want::All) => feed.push(&buf[..n]),
+            (Err(e), _) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            (Err(e), _) => {
+                let why = e.to_string();
+                let why = why
+                    .split(" (os error")
+                    .next()
+                    .unwrap_or(&why)
+                    .to_lowercase();
+                let kind = feed::CutKind::Other;
+                return feed.deliver(&[], true, Some(feed::Cut { kind, why }));
+            }
+        }
+    }
+}
+
+impl Pump {
+    /// Asks for more, unless that was done already and has not been answered.
+    fn ask(&self, g: &mut feed::Inner, want: Want) {
+        if g.must_ask() {
+            let _ = self.asks.send(want);
+        }
+    }
+}
+
+/// The error a failed read of standard input is.
+fn read_error(fail: Fail) -> TypedError {
+    match fail {
+        Fail::NotText => Kind::InvalidData.error(format!(
+            "cannot read standard input: {}",
+            crate::fs::reason(&std::io::ErrorKind::InvalidData.into())
+        )),
+        Fail::Broken(cut) => Kind::Other.error(format!("cannot read standard input: {}", cut.why)),
+        Fail::Wait(why) => Kind::Other.error(format!("cannot read standard input: {why}")),
+        _ => Kind::Other.error("cannot read standard input"),
+    }
+}
+
+/// The next line, without its line ending. Standard input is the process's: only this
+/// coroutine waits for it.
+fn pumped_line(cx: &mut Ctx, pump: &Pump) -> Result<Option<String>, TypedError> {
+    feed::read_with(cx, &pump.feed, &read_error, |g| {
+        if let Some(i) = memchr::memchr(b'\n', g.available()) {
+            let mut line = g.take(i + 1);
+            line.pop();
+            // Exactly one line ending: "\n" or "\r\n".
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return String::from_utf8(line)
+                .map(|l| Step::Done(Some(l)))
+                .map_err(|_| Fail::NotText);
+        }
+        if g.is_ended() {
+            // A last line has no ending, and a "\r" at the end of the input belongs to it.
+            if let Some(cut) = g.take_end() {
+                return Err(Fail::Broken(cut));
+            }
+            let rest = g.available().len();
+            if rest == 0 {
+                return Ok(Step::Done(None));
+            }
+            return String::from_utf8(g.take(rest))
+                .map(|l| Step::Done(Some(l)))
+                .map_err(|_| Fail::NotText);
+        }
+        pump.ask(g, Want::Chunk);
+        Ok(Step::Wait)
+    })
+}
+
+/// Everything up to the end of the input.
+fn pumped_all(cx: &mut Ctx, pump: &Pump) -> Result<Vec<u8>, TypedError> {
+    feed::read_with(cx, &pump.feed, &read_error, |g| {
+        if g.is_ended() {
+            if let Some(cut) = g.take_end() {
+                return Err(Fail::Broken(cut));
+            }
+            let all = g.available().len();
+            return Ok(Step::Done(g.take(all)));
+        }
+        pump.ask(g, Want::All);
+        Ok(Step::Wait)
+    })
+}
+
+/// The pump to read the process's input with, when the `Vm` has no input of its own.
+fn process_input(cx: &mut Ctx) -> Option<&'static Pump> {
+    if cx.state_mut::<State>().is_some_and(|s| s.stdin.is_some()) {
+        return None;
+    }
+    pump()
 }
 
 /// Writes to the configured standard error, or the process's.
@@ -95,6 +251,11 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     needs(
         Cap::Os,
         m.register_fn_named("read_line", [], |cx: &mut Ctx| {
+            // A prompt written without a newline must be on the screen before the program waits.
+            cx.flush_stdout();
+            if let Some(pump) = process_input(cx) {
+                return pumped_line(cx, pump);
+            }
             with_input(cx, |input| {
                 let mut line = String::new();
                 if input.read_line(&mut line)? == 0 {
@@ -115,6 +276,11 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     needs(
         Cap::Os,
         m.register_fn_named("read_all", [], |cx: &mut Ctx| {
+            cx.flush_stdout();
+            if let Some(pump) = process_input(cx) {
+                let bytes = pumped_all(cx, pump)?;
+                return String::from_utf8(bytes).map_err(|_| read_error(Fail::NotText));
+            }
             with_input(cx, |input| {
                 let mut text = String::new();
                 std::io::Read::read_to_string(input, &mut text)?;
@@ -126,6 +292,10 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     needs(
         Cap::Os,
         m.register_fn_named("read_all_bytes", [], |cx: &mut Ctx| {
+            cx.flush_stdout();
+            if let Some(pump) = process_input(cx) {
+                return Ok(colibri_runtime::Bytes(pumped_all(cx, pump)?));
+            }
             with_input(cx, |input| {
                 let mut data = Vec::new();
                 std::io::Read::read_to_end(input, &mut data)?;
