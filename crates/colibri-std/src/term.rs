@@ -292,61 +292,36 @@ static MODE: Mutex<Mode> = Mutex::new(Mode {
     stop_size: None,
 });
 
-thread_local! {
-    /// How many guards of the mode this thread holds (or waits for): a SIGTSTP handler that runs
-    /// on it must not wait for the thread that gives the terminal back, which needs the lock.
-    static HOLDING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Whether the calling thread holds, or waits for, the lock of the mode.
-#[cfg(unix)]
-fn holds_mode() -> bool {
-    HOLDING.try_with(|h| h.get() > 0).unwrap_or(false)
-}
-
-fn holding(by: isize) {
-    let _ = HOLDING.try_with(|h| h.set(h.get().saturating_add_signed(by)));
-}
-
-/// The lock of the mode. A stop that came while this thread held it is made when it is let go
-/// of (see `unix::stop_if_deferred`).
+/// The lock of the mode. SIGTSTP is held back on the thread while it holds the lock (or waits
+/// for it): its handler waits for the thread of the signals to give the terminal back, which
+/// takes the lock, so it must not run on the thread that holds it. A stop that comes meanwhile
+/// goes to another thread, or waits until the lock is let go of: it is not lost.
 struct ModeGuard {
-    guard: Option<MutexGuard<'static, Mode>>,
+    // Dropped in this order: the lock first, then the signal may come.
+    guard: MutexGuard<'static, Mode>,
+    _stops: sys::StopsHeldBack,
 }
 
 fn mode() -> ModeGuard {
-    // Counted before the lock is taken, so that a signal in between finds it counted.
-    holding(1);
+    let stops = sys::hold_back_stops();
     let guard = MODE.lock().unwrap_or_else(PoisonError::into_inner);
-    ModeGuard { guard: Some(guard) }
+    ModeGuard {
+        guard,
+        _stops: stops,
+    }
 }
 
 impl std::ops::Deref for ModeGuard {
     type Target = Mode;
 
     fn deref(&self) -> &Mode {
-        self.guard
-            .as_deref()
-            .expect("the guard is there until it is dropped")
+        &self.guard
     }
 }
 
 impl std::ops::DerefMut for ModeGuard {
     fn deref_mut(&mut self) -> &mut Mode {
-        self.guard
-            .as_deref_mut()
-            .expect("the guard is there until it is dropped")
-    }
-}
-
-impl Drop for ModeGuard {
-    fn drop(&mut self) {
-        self.guard = None;
-        holding(-1);
-        #[cfg(unix)]
-        if !holds_mode() {
-            sys::stop_if_deferred();
-        }
+        &mut self.guard
     }
 }
 
@@ -411,10 +386,26 @@ impl Mode {
 
     /// Switches off what was switched on and gives the terminal its mode back.
     fn finish(&mut self) {
-        self.away = 0;
+        // The terminal was given back already (`give_back`) and is not the program's now: it is
+        // a program's that `hand_over` runs, or this one was stopped and continued in the
+        // background, where a change of the mode would stop it again (SIGTTOU) on its way out.
+        // Nothing is written or set again: what was switched on is off, and the mode is the
+        // saved one.
+        let given_back = std::mem::take(&mut self.away) > 0;
         self.stopped = false;
+        self.stop_size = None;
         if std::mem::take(&mut self.job) {
             sys::unwatch_job_control();
+        }
+        if given_back {
+            self.kitty = false;
+            self.focus = false;
+            self.paste = false;
+            self.saved = None;
+            if std::mem::take(&mut self.watching) {
+                sys::unwatch_resizes();
+            }
+            return;
         }
         let mut off = Vec::new();
         if std::mem::take(&mut self.kitty) {
@@ -764,7 +755,15 @@ pub(crate) fn on_continue() {
 fn suspend(cx: &mut Ctx) -> Result<(), TypedError> {
     // What the program wrote and has not ended with a newline is on the screen before.
     cx.flush_stdout();
-    let raw = mode().depth > 0;
+    let (raw, job) = {
+        let m = mode();
+        (m.depth > 0, m.job)
+    };
+    if raw && !job {
+        // The process was started with SIGTSTP ignored (a background job of a script that has
+        // no job control): no stop can come, and there is nothing to wait for.
+        return Ok(());
+    }
     let before = RESUMES.load(Ordering::SeqCst);
     sys::stop_process_group();
     if raw {
@@ -796,7 +795,9 @@ fn suspend(_cx: &mut Ctx) -> Result<(), TypedError> {
 
 /// What one look at the input found.
 enum Got {
-    Event(Event),
+    /// An event, and whether it is the device attributes reply to a query that gave up on it
+    /// (see [`OWED`]).
+    Event(Event, bool),
     /// The input starts a sequence that may be a key press by itself: wait a moment.
     Short,
     /// It starts one that is not: wait for the rest as long as it takes.
@@ -819,18 +820,22 @@ fn read_event(cx: &mut Ctx) -> Result<Event, TypedError> {
         ));
     };
     let _watching = Watching::new();
-    match next_event(cx, pump, None)? {
-        Some(event) => Ok(event),
+    match next_event(cx, pump, None, false)? {
+        Some((event, _)) => Ok(event),
         None => Err(Kind::Other.error("term.read_event: the wait ended with no event")),
     }
 }
 
-/// The next event, or `None` when `deadline` comes first.
+/// The next event, or `None` when `deadline` comes first; with it, whether it is the reply to
+/// the device attributes query of an earlier `query` that gave up on it. `querying`: this is
+/// the read of the `query` that waits. Any other read waits while a query does: the replies
+/// are the query's.
 fn next_event(
     cx: &mut Ctx,
     pump: &'static crate::io::Pump,
     deadline: Option<Instant>,
-) -> Result<Option<Event>, TypedError> {
+    querying: bool,
+) -> Result<Option<(Event, bool)>, TypedError> {
     let past = || deadline.is_some_and(|d| Instant::now() >= d);
     // How long a wait for the input may take at most: until the deadline.
     let overall = || deadline.map(|d| (d.saturating_duration_since(Instant::now()), d));
@@ -848,15 +853,19 @@ fn next_event(
     // `short`: a sequence that may be a key press by itself waits (this read has a deadline);
     // `over`: that wait is over, and such a sequence is not waited for any more.
     let step = |g: &mut feed::Inner, short: bool, over: bool| -> Result<Step<Got>, Fail> {
+        // The query that waits reads everything until it ends (and then nudges the feed).
+        if !querying && QUERYING.load(Ordering::SeqCst) {
+            return Ok(Step::Wait);
+        }
         // What a `query` read ahead of the program comes first.
         if let Some(event) = queue().pop_front() {
-            return Ok(Step::Done(Got::Event(event)));
+            return Ok(Step::Done(Got::Event(event, false)));
         }
         if RESUMED.swap(false, Ordering::SeqCst) {
-            return Ok(Step::Done(Got::Event(Event::Resumed)));
+            return Ok(Step::Done(Got::Event(Event::Resumed, false)));
         }
         if let Some((cols, rows)) = take_resize() {
-            return Ok(Step::Done(Got::Event(Event::Resize(cols, rows))));
+            return Ok(Step::Done(Got::Event(Event::Resize(cols, rows), false)));
         }
         // At the end of the input what is left is read as it is.
         let mut flush = g.is_ended();
@@ -864,7 +873,11 @@ fn next_event(
             match decode_with(g.available(), flush, expect_cpr()) {
                 Next::Event(n, event) => {
                     g.take(n);
-                    return Ok(Step::Done(Got::Event(event)));
+                    let stale = matches!(event, Event::Reply(Reply::DeviceAttributes(_)))
+                        && OWED
+                            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                            .is_ok();
+                    return Ok(Step::Done(Got::Event(event, stale)));
                 }
                 Next::Skip(n) => {
                     g.take(n);
@@ -907,7 +920,7 @@ fn next_event(
         };
         let looked = feed::read_with_limit(cx, &pump.feed, &map, limit, |g| step(g, short, false));
         match looked {
-            Ok(Got::Event(event)) => return Ok(Some(event)),
+            Ok(Got::Event(event, stale)) => return Ok(Some((event, stale))),
             Ok(Got::Short) => short = true,
             Ok(Got::Long) => short = false,
             Err(_) if timed_out.get() => {
@@ -920,7 +933,7 @@ fn next_event(
                 match feed::read_with_limit(cx, &pump.feed, &map, overall(), |g| {
                     step(g, false, true)
                 }) {
-                    Ok(Got::Event(event)) => return Ok(Some(event)),
+                    Ok(Got::Event(event, stale)) => return Ok(Some((event, stale))),
                     Ok(_) => short = false,
                     Err(_) if timed_out.get() => {
                         timed_out.set(false);
@@ -937,10 +950,23 @@ fn next_event(
 /// A `query` is waiting (only one at a time: two would read each other's replies).
 static QUERYING: AtomicBool = AtomicBool::new(false);
 
+/// The device attributes replies that a `query` gave up on (it timed out, or was cancelled)
+/// and that may still come: a later query must not take one for its own, nor the replies
+/// before it for its own replies.
+static OWED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Holds the right to query, and the events read meanwhile that the program has not seen: both
 /// are given up when this is dropped, also when the coroutine is cancelled.
 struct Querying {
+    /// For the program's next reads, in the order they came.
     held: Vec<Event>,
+    /// What came since the query was written (or since the last stale device attributes
+    /// reply), in order: the query's replies, and the keys and other events typed meanwhile.
+    arrived: Vec<Event>,
+    /// The query and its device attributes query were written.
+    written: bool,
+    /// Its device attributes reply came.
+    answered: bool,
 }
 
 impl Querying {
@@ -949,16 +975,37 @@ impl Querying {
             return None;
         }
         CPR_EXPECTED.store(cpr, Ordering::SeqCst);
-        Some(Querying { held: Vec::new() })
+        Some(Querying {
+            held: Vec::new(),
+            arrived: Vec::new(),
+            written: false,
+            answered: false,
+        })
+    }
+
+    /// The query's replies; the other events are kept for the program.
+    fn replies(&mut self) -> Vec<Reply> {
+        let mut replies = Vec::new();
+        for event in self.arrived.drain(..) {
+            match event {
+                Event::Reply(reply) => replies.push(reply),
+                other => self.held.push(other),
+            }
+        }
+        replies
     }
 }
 
 impl Drop for Querying {
     fn drop(&mut self) {
         CPR_EXPECTED.store(false, Ordering::SeqCst);
-        // Before what was queued already: they were read earlier than that.
+        if self.written && !self.answered {
+            OWED.fetch_add(1, Ordering::SeqCst);
+        }
+        // What a cancelled query had read is the program's, its replies as `Event.Reply`;
+        // before what was queued already: they were read earlier than that.
         let mut q = queue();
-        for event in self.held.drain(..).rev() {
+        for event in self.held.drain(..).chain(self.arrived.drain(..)).rev() {
             q.push_front(event);
         }
         drop(q);
@@ -1007,14 +1054,24 @@ fn query(cx: &mut Ctx, seq: &str, timeout: f64) -> Result<Vec<Reply>, TypedError
             crate::fs::reason(&e)
         ))
     })?;
+    querying.written = true;
     let _watching = Watching::new();
-    let mut replies = Vec::new();
     loop {
-        match next_event(cx, pump, Some(limit))? {
+        match next_event(cx, pump, Some(limit), true)? {
+            // The answer to an earlier query that gave up on it: what came before it was that
+            // query's, and is for the program to read as events.
+            Some((stale @ Event::Reply(Reply::DeviceAttributes(_)), true)) => {
+                let before = std::mem::take(&mut querying.arrived);
+                querying.held.extend(before);
+                querying.held.push(stale);
+            }
             // The answer to the last query: what came before it is what the terminal knows.
-            Some(Event::Reply(Reply::DeviceAttributes(_))) | None => return Ok(replies),
-            Some(Event::Reply(reply)) => replies.push(reply),
-            Some(other) => querying.held.push(other),
+            Some((Event::Reply(Reply::DeviceAttributes(_)), false)) => {
+                querying.answered = true;
+                return Ok(querying.replies());
+            }
+            None => return Ok(querying.replies()),
+            Some((event, _)) => querying.arrived.push(event),
         }
     }
 }
@@ -1093,4 +1150,35 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// Whether SIGTSTP is blocked on the calling thread.
+    fn stops_blocked() -> bool {
+        // SAFETY: a zeroed set is valid to fill; only reads this thread's mask.
+        unsafe {
+            let mut now: libc::sigset_t = std::mem::zeroed();
+            libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &raw mut now);
+            libc::sigismember(&raw const now, libc::SIGTSTP) == 1
+        }
+    }
+
+    #[test]
+    fn a_stop_is_held_back_on_the_thread_that_holds_the_mode_and_only_then() {
+        // On a thread of its own, whose mask nothing else has touched.
+        std::thread::spawn(|| {
+            assert!(!stops_blocked());
+            let m = mode();
+            // The handler of SIGTSTP waits for the thread that takes this lock: it must not
+            // run here.
+            assert!(stops_blocked());
+            drop(m);
+            assert!(!stops_blocked());
+        })
+        .join()
+        .unwrap();
+    }
 }

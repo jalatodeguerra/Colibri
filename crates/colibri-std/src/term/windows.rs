@@ -247,3 +247,10 @@ pub(super) fn watch_job_control() -> bool {
 }
 
 pub(super) fn unwatch_job_control() {}
+
+/// Nothing to hold back: no job control.
+pub(super) struct StopsHeldBack;
+
+pub(super) fn hold_back_stops() -> StopsHeldBack {
+    StopsHeldBack
+}

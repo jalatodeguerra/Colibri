@@ -1,7 +1,7 @@
 //! The terminal on Unix: `isatty`, the size, the termios mode, SIGWINCH, and job control (SIGTSTP
 //! and SIGCONT).
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use super::Stream;
@@ -315,10 +315,6 @@ pub(super) fn unwatch_resizes() {
 /// How many stops the thread has given the terminal back for.
 static STOPS_DONE: AtomicU64 = AtomicU64::new(0);
 
-/// A SIGTSTP arrived on a thread that holds the lock of the mode: the thread that gives the
-/// terminal back would wait for it, so the stop is made when the lock is let go of.
-static STOP_DEFERRED: AtomicBool = AtomicBool::new(false);
-
 /// How many users want job control, and what was there before the first.
 struct Job {
     users: usize,
@@ -360,7 +356,7 @@ fn sleep_millisecond() {
 
 /// Stops the process the way a shell expects: the terminal is given back (by the thread of the
 /// pipe, which this waits for), the default action of SIGTSTP is back, the signal is sent to
-/// this process, and when it goes on (or the signal has no effect: a process group that no
+/// this thread (which stops the process), and when it goes on (or the signal has no effect: a process group that no
 /// shell looks after is orphaned, and the system drops a stop for it) the handler is back and
 /// the thread takes the terminal again. Async-signal-safe.
 fn stop_now() {
@@ -384,8 +380,11 @@ fn stop_now() {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&raw mut set);
         libc::sigaddset(&raw mut set, libc::SIGTSTP);
-        libc::sigprocmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut());
-        libc::kill(libc::getpid(), libc::SIGTSTP);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut());
+        // To this thread, which does not block it now: the process stops before `raise`
+        // returns. (A signal to the process may go to another thread, which would act on it
+        // only after the handler is back in place below, and run it again.)
+        libc::raise(libc::SIGTSTP);
         // Continued.
         let mut ours: libc::sigaction = std::mem::zeroed();
         ours.sa_sigaction = on_tstp as extern "C" fn(libc::c_int) as usize;
@@ -396,23 +395,41 @@ fn stop_now() {
     tell(CONT);
 }
 
+/// Never runs on a thread that holds the lock of the mode (see [`hold_back_stops`]), nor on the
+/// thread of the pipe, which blocks the signal.
 extern "C" fn on_tstp(_signal: libc::c_int) {
     let saved = std::io::Error::last_os_error().raw_os_error();
-    if super::holds_mode() {
-        STOP_DEFERRED.store(true, Ordering::SeqCst);
-    } else {
-        stop_now();
-    }
+    stop_now();
     if let Some(code) = saved {
         restore_errno(code);
     }
 }
 
-/// The lock of the mode was let go of by a thread that a SIGTSTP interrupted while it held it:
-/// the stop is made now.
-pub(super) fn stop_if_deferred() {
-    if STOP_DEFERRED.swap(false, Ordering::SeqCst) {
-        stop_now();
+/// SIGTSTP blocked on this thread while it lives, as it was before after.
+pub(super) struct StopsHeldBack(libc::sigset_t);
+
+/// Holds SIGTSTP back on the calling thread: the lock of the mode is held with it, so that the
+/// handler, which waits for the thread of the pipe to take that lock, never runs on the thread
+/// that holds it. A SIGTSTP sent to the process meanwhile goes to another thread, or stays
+/// pending until this ends.
+pub(super) fn hold_back_stops() -> StopsHeldBack {
+    // SAFETY: zeroed sets are valid to fill; changes the mask of this thread only.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&raw mut set);
+        libc::sigaddset(&raw mut set, libc::SIGTSTP);
+        let mut old: libc::sigset_t = std::mem::zeroed();
+        libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, &raw mut old);
+        StopsHeldBack(old)
+    }
+}
+
+impl Drop for StopsHeldBack {
+    fn drop(&mut self) {
+        // SAFETY: puts back the mask that `pthread_sigmask` gave.
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &raw const self.0, std::ptr::null_mut());
+        }
     }
 }
 
@@ -427,7 +444,7 @@ pub(super) fn watch_job_control() -> bool {
     let mut j = JOB.lock().unwrap_or_else(PoisonError::into_inner);
     if j.users == 0 {
         // SAFETY: zeroed `sigaction`s are valid to fill; the handlers are async-signal-safe
-        // (`write`, `nanosleep`, `sigaction`, `kill` and a previous plain handler).
+        // (`write`, `nanosleep`, `sigaction`, `pthread_sigmask`, `raise` and a previous plain handler).
         unsafe {
             let mut old: libc::sigaction = std::mem::zeroed();
             if libc::sigaction(libc::SIGTSTP, std::ptr::null(), &raw mut old) != 0

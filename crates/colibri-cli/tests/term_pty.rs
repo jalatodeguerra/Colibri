@@ -1098,6 +1098,71 @@ fn a_reply_that_nobody_asked_for_is_an_event() {
     assert!(pty.wait().success());
 }
 
+#[test]
+fn a_read_in_another_coroutine_leaves_the_replies_to_the_query_that_waits() {
+    let mut pty = Pty::start(
+        "query_reader",
+        &with_show(
+            r#"fn reader() {
+    print("reader: " + show(term.read_event().expect("an event")))
+}
+
+fn main() {
+    let guard = term.raw().expect("raw mode")
+    let r = go reader()
+    // The reader runs until it waits for input.
+    wait(0.05)
+    print("ready")
+    let replies = term.query("\u{1b}[?u", 30.0).expect("a query")
+    print("replies {replies}")
+    r.join()
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.until("ready\n");
+    pty.until(&format!("\u{1b}[?u{DA1_QUERY}"));
+    // The reader was waiting first: the replies are the query's all the same, and the key that
+    // comes after them is the reader's.
+    pty.send(b"\x1b[?1u\x1b[?62c");
+    pty.until("replies [KittyFlags(1)]\n");
+    pty.send(b"z");
+    let seen = pty.until("reader: key Char('z') c=false a=false s=false\n");
+    assert!(!seen.contains("reader: reply"), "{seen:?}");
+    assert!(pty.wait().success());
+}
+
+#[test]
+fn the_late_replies_to_a_query_that_timed_out_are_not_the_next_query_s() {
+    let mut pty = Pty::start(
+        "query_late",
+        &with_show(
+            r#"fn main() {
+    let guard = term.raw().expect("raw mode")
+    print("ready")
+    let first = term.query("\u{1b}[?2026$p", 0.2).expect("a query")
+    print("first {first}")
+    let second = term.query("\u{1b}[?u", 30.0).expect("a query")
+    print("second {second}")
+    // The first query's replies came after it gave up: they are events.
+    print(show(term.read_event().expect("an event")))
+    print(show(term.read_event().expect("an event")))
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.until("ready\n");
+    pty.until("first []\n");
+    pty.until(&format!("\u{1b}[?u{DA1_QUERY}"));
+    // A slow terminal (or a slow line) answers both queries now, in order.
+    pty.send(b"\x1b[?2026;2$y\x1b[?62c\x1b[?1u\x1b[?62c");
+    pty.until("second [KittyFlags(1)]\n");
+    pty.until("reply Mode(2026, 2)\nreply DeviceAttributes([62])\n");
+    assert!(pty.wait().success());
+}
+
 // --- handing the terminal to a program -----------------------------------------------------------
 
 /// What the program of the tests below runs on the terminal: it says what it sees (the mode,
@@ -1108,6 +1173,10 @@ const CHILD: &str = r#"case \"$(stty -a)\" in *\" -icanon \"*) echo MODE-raw;; *
 fn with_child(main: &str) -> String {
     with_show(&main.replace("CHILD", CHILD))
 }
+
+/// `CHILD`, but it is not reading yet when it says it is ready: what is typed then waits in the
+/// terminal until it reads, unless a reader of this program takes it first.
+const CHILD_LATE: &str = r#"echo child-ready; sleep 1; read x; echo got-$x"#;
 
 #[test]
 fn hand_over_gives_a_program_the_cooked_terminal_and_the_keys_and_takes_raw_mode_back() {
@@ -1242,10 +1311,13 @@ fn what_hand_over_gave_back_is_taken_again_when_the_function_panics() {
 
 #[test]
 fn a_read_in_another_coroutine_waits_for_the_end_of_the_hand_over_and_does_not_take_the_keys() {
+    // The program reads a moment after it is ready: the keys wait for it in the terminal, where
+    // the reader of this one, which a read in another coroutine has asked for input, could take
+    // them if the hand-over did not hold it back.
     let mut pty = Pty::start(
         "hand_over_reader",
-        &with_child(
-            r#"import process
+        &with_show(
+            &r#"import process
 
 fn reader() {
     print("reader: " + show(term.read_event().expect("an event")))
@@ -1268,7 +1340,8 @@ fn main() {
     r.join()
     guard.restore()
 }
-"#,
+"#
+            .replace("CHILD", CHILD_LATE),
         ),
     );
     pty.until("child-ready\n");
@@ -1296,8 +1369,8 @@ fn report(line: &str) {
 }
 
 /// A job control shell, as small as it can be: it runs `colibri run script` as a job of its own
-/// (a process group of its own that has the terminal), reports when the job stops, continues
-/// and ends, takes the terminal back for itself when the job stops, and does what the test tells
+/// (a process group of its own that has the terminal), reports when the job starts (with its
+/// process number), stops, continues and ends, takes the terminal back for itself when the job stops, and does what the test tells
 /// it on descriptor 4: `cont` (`fg`: the job gets the terminal and SIGCONT), `bg` (SIGCONT only),
 /// `tstp` (what Ctrl-Z does: SIGTSTP to the job's group).
 fn shell_main(script: std::ffi::OsString) -> ! {
@@ -1331,7 +1404,7 @@ fn shell_main(script: std::ffi::OsString) -> ! {
         libc::setpgid(job, job);
         libc::tcsetpgrp(0, job);
     }
-    report("started");
+    report(&format!("started {job}"));
     std::thread::spawn(move || {
         // SAFETY: descriptor 4 is the pipe the test gave this process, which nothing else uses.
         let told = unsafe { File::from_raw_fd(4) };
@@ -1475,6 +1548,28 @@ fn a_stop_that_comes_from_outside_gives_the_terminal_back_and_the_continue_is_an
     pty.send(b"q");
     pty.until("key Char('q') c=false a=false s=false\n");
     pty.status_until("exited 0");
+}
+
+#[test]
+fn a_program_that_ends_in_the_background_after_a_stop_does_not_stop_again_on_its_way_out() {
+    let mut pty = Pty::start_under_shell("stop_background_end", &with_show(STOPPABLE));
+    let started = pty.status_until("started");
+    let job: libc::pid_t = started
+        .strip_prefix("started ")
+        .and_then(|n| n.parse().ok())
+        .expect("the job's number");
+    pty.until("ready\n");
+    pty.tell_shell("tstp");
+    pty.status_until("stopped");
+    pty.tell_shell("bg");
+    pty.status_until("continued");
+    // `kill %1`: SIGTERM ends the program as it runs in the background. The terminal was given
+    // back at the stop and is the shell's: the program must not set its mode again, which from
+    // the background would stop it (SIGTTOU) instead of letting it end.
+    // SAFETY: sends a signal to the job.
+    unsafe { libc::kill(job, libc::SIGTERM) };
+    assert_eq!(pty.status_until(""), format!("killed {}", libc::SIGTERM));
+    assert_eq!(mode_diff(&pty.mode(), &pty.original), "");
 }
 
 #[test]
