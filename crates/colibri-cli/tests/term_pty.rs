@@ -1321,6 +1321,9 @@ fn shell_main(script: std::ffi::OsString) -> ! {
             Ok(())
         });
     }
+    // The job is waited for below with `waitpid` (for stops and continues too), which `Child`
+    // cannot do.
+    #[allow(clippy::zombie_processes)]
     let child = command.spawn().expect("the colibri binary runs");
     let job = child.id() as libc::pid_t;
     // SAFETY: both the shell and the job do this, so that it is done before either goes on.
