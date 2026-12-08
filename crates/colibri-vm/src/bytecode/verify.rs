@@ -141,6 +141,7 @@ impl Op {
             | Op::NewStruct { .. }
             | Op::NewObject { .. }
             | Op::NewVariant { .. }
+            | Op::NewSomeObj { .. }
             | Op::NewTuple { .. }
             | Op::NewList { .. }
             | Op::NewMap { .. }

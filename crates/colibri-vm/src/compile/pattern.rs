@@ -282,10 +282,10 @@ impl FnCompiler<'_> {
                 Item::Plain(r) => {
                     self.emit(Op::DropInert { r }, span);
                 }
-                Item::Reg(r) => {
+                Item::Reg(r) | Item::Free(r) => {
                     let mut lo = r;
                     while i > 0
-                        && let Item::Reg(q) = items[i - 1]
+                        && let Item::Reg(q) | Item::Free(q) = items[i - 1]
                         && q + 1 == lo
                     {
                         lo = q;
@@ -349,6 +349,7 @@ impl FnCompiler<'_> {
             match kind_of(ty) {
                 Kind::Scalar => {}
                 Kind::Inert => items.push(Item::Plain(l)),
+                Kind::Owned if self.env.observer_free(ty) => items.push(Item::Free(l)),
                 Kind::Owned => items.push(Item::Reg(l)),
             }
         }
@@ -360,7 +361,7 @@ impl FnCompiler<'_> {
         let rest: Vec<Item> = held
             .iter()
             .copied()
-            .filter(|i| !matches!(i, Item::Reg(r) | Item::Plain(r) if moved.contains(r)))
+            .filter(|i| !matches!(i, Item::Reg(r) | Item::Plain(r) | Item::Free(r) if moved.contains(r)))
             .collect();
         self.emit_drop_items(&rest, span);
     }

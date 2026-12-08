@@ -180,6 +180,7 @@ impl Chunk {
             Op::NewStruct { d, site } => format!("NewStruct r{d} {}", self.site_text(site)),
             Op::NewObject { d, site } => format!("NewObject r{d} {}", self.site_text(site)),
             Op::NewVariant { d, site } => format!("NewVariant r{d} {}", self.site_text(site)),
+            Op::NewSomeObj { d, site } => format!("NewSomeObj r{d} {}", self.site_text(site)),
             Op::NewTuple { d, site } => format!("NewTuple r{d} {}", self.site_text(site)),
             Op::NewList { d, site } => format!("NewList r{d} {}", self.site_text(site)),
             Op::NewMap { d } => format!("NewMap r{d}"),

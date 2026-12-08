@@ -328,8 +328,8 @@ impl FnCompiler<'_> {
                 if usize::from(o) < self.nlocals {
                     // The tree-walker releases a twin of the object at the statement end, and a
                     // `Drop` hook panic that an earlier statement left surfaces there: the
-                    // statement keeps its `CheckHooks`.
-                    self.releases += 1;
+                    // statement keeps its `CheckHooks`, unless the class is observer-free.
+                    self.count_release(&obj.ty);
                 }
                 if place.path.is_empty() {
                     self.emit(Op::ObjGet { d: dst, o, idx }, span);
@@ -516,7 +516,11 @@ impl FnCompiler<'_> {
             None if scalar && dst_safe(rhs) => self.expr(rhs, lr),
             None => {
                 let t = self.alloc_for(&place.ty);
+                if self.storage(l) != Storage::Cell {
+                    self.persist_dst = Some(t);
+                }
                 self.expr(rhs, t);
+                self.persist_dst = None;
                 self.store_local(l, lr, t, scalar, span);
             }
             Some(op) if scalar => {

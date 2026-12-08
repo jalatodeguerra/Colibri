@@ -912,6 +912,10 @@ impl Machine {
                     sync!();
                     tri!(self.op_new_object(fiber, &chunk, base, pc, [d, site]));
                 }
+                Op::NewSomeObj { d, site } => {
+                    sync!();
+                    tri!(self.op_new_some_obj(fiber, &chunk, base, pc, [d, site]));
+                }
                 Op::NewVariant { d, site } => {
                     sync!();
                     tri!(self.op_new_variant(fiber, &chunk, base, pc, [d, site]));

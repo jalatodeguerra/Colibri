@@ -1791,7 +1791,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
                 self.guard(bad, pc, pre, true);
             }
-            Op::NewObject { d, site } => {
+            Op::NewObject { d, site } | Op::NewSomeObj { d, site } => {
+                let some = matches!(op, Op::NewSomeObj { .. });
                 let regs = match self.an.chunk.sites.get(usize::from(site)) {
                     Some(Site::Object(_, regs)) => regs.to_vec(),
                     _ => unreachable!("the analysis checked the site"),
@@ -1804,7 +1805,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let ds = self.iconst(I32, i64::from(d) | (i64::from(site) << 16));
                 let ok = self.helper(
                     self.sigs.new_obj,
-                    helpers::rt_new_object as *const () as usize,
+                    if some {
+                        helpers::rt_new_some_obj as *const () as usize
+                    } else {
+                        helpers::rt_new_object as *const () as usize
+                    },
                     &[ctx, ds, pcv, flush_ptr, cp, base],
                 );
                 let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);

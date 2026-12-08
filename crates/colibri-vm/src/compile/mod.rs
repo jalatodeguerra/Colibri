@@ -58,6 +58,11 @@ pub struct CompileEnv {
     /// By type id: a struct or enum with no `Drop` hook whose fields are all release-inert
     /// (type parameters count as inert; a use checks its arguments). See [`CompileEnv::inert`].
     pub type_inert: Vec<bool>,
+    /// By type id: a type whose release can run nothing a statement-end hook check could see:
+    /// no `Drop` hook, not a prelude handle or host class, and every strong field of the same
+    /// kind (type parameters count as free; a use checks its arguments). See
+    /// [`CompileEnv::observer_free`].
+    pub type_free: Vec<bool>,
     /// Compile for `--profile-rc`: an [`Op::Count`] goes with each instruction that copies,
     /// clones or releases a reference-counted value, so a run can say which lines do it. Off,
     /// the code is the same as if the mode did not exist.
@@ -103,6 +108,42 @@ impl CompileEnv {
         }
     }
 
+    /// Whether releasing a value of the type can never push to the hook-panic list (a `Drop`
+    /// hook's panic, a coroutine refusal, a host free), which is all a statement-end
+    /// `CheckHooks` looks for. Weaker than [`CompileEnv::inert`]: classes are allowed, and weak
+    /// fields do not count (dropping a weak reference runs nothing). Releasing can run code
+    /// through more than `Drop`: a `CoGroup` cancels its coroutines (their `defer`s run), and
+    /// `Task`, `Channel`, `Shared`, `Mutex` and host objects have side effects. So the type must
+    /// contain no hook, no prelude handle class, no host class, no closure, interface value or
+    /// type parameter, anywhere, transitively.
+    pub(crate) fn observer_free(&self, ty: &Ty) -> bool {
+        self.free_in(ty, false)
+    }
+
+    fn free_in(&self, ty: &Ty, params: bool) -> bool {
+        match ty {
+            Ty::Int(_)
+            | Ty::Float
+            | Ty::F32
+            | Ty::Bool
+            | Ty::Char
+            | Ty::Str
+            | Ty::Bytes
+            | Ty::Unit
+            | Ty::Never
+            | Ty::Ptr(_) => true,
+            Ty::Tuple(ts) => ts.iter().all(|t| self.free_in(t, params)),
+            Ty::List(t) | Ty::Set(t) | Ty::Option(t) | Ty::Range(t) => self.free_in(t, params),
+            Ty::Map(k, v) => self.free_in(k, params) && self.free_in(v, params),
+            Ty::Adt(t, args) => {
+                self.type_free.get(t.0 as usize).copied().unwrap_or(false)
+                    && args.iter().all(|a| self.free_in(a, params))
+            }
+            Ty::Param(..) => params,
+            Ty::Fn(..) | Ty::Dyn(..) | Ty::Infer(_) | Ty::Error => false,
+        }
+    }
+
     /// The function that does what the built-in `b` does, if it is written in Colibri.
     pub(crate) fn builtin_fn(&self, b: Builtin) -> Option<FnId> {
         self.builtin_fns
@@ -131,10 +172,12 @@ impl CompileEnv {
             }
         }
         let type_inert = inert_types(program);
+        let type_free = free_types(program);
         CompileEnv {
             count_rc: false,
             debug: None,
             type_inert,
+            type_free,
             checked_globals,
             hook_fns,
             type_names: program.types.iter().map(|t| t.name.clone()).collect(),
@@ -210,6 +253,70 @@ fn inert_types(program: &Program) -> Vec<bool> {
     }
 }
 
+/// Which types of the program are observer-free: the greatest fixed point of "a struct, enum or
+/// user class without a `Drop` hook whose strong field types are observer-free". The prelude's
+/// classes (`Error`, `Coroutine`, `CoGroup`, `Signal`, the builders, `Task`, `Channel`, `Shared`,
+/// `Mutex`, the iterator adapters), host classes and interfaces never are. Weak fields are
+/// skipped: dropping a weak reference runs nothing.
+fn free_types(program: &Program) -> Vec<bool> {
+    use colibri_check::hir::TypeDefKind;
+    let mut hooked = vec![false; program.types.len()];
+    for imp in &program.impls {
+        if imp.iface == colibri_check::types::DROP
+            && let colibri_check::hir::TypeKey::Adt(t) = imp.key
+            && let Some(h) = hooked.get_mut(t.0 as usize)
+        {
+            *h = true;
+        }
+    }
+    let mut free: Vec<bool> = program
+        .types
+        .iter()
+        .enumerate()
+        .zip(&hooked)
+        .map(|((i, t), &h)| {
+            !h && match t.kind {
+                TypeDefKind::Struct { .. } | TypeDefKind::Enum { .. } => true,
+                TypeDefKind::Class { .. } => i as u32 >= colibri_check::types::FIRST_USER_TYPE,
+                TypeDefKind::HostClass | TypeDefKind::Interface { .. } => false,
+            }
+        })
+        .collect();
+    loop {
+        let env = CompileEnv {
+            type_free: free.clone(),
+            ..CompileEnv::default()
+        };
+        let mut changed = false;
+        for (i, t) in program.types.iter().enumerate() {
+            if !free[i] {
+                continue;
+            }
+            let fields: Box<dyn Iterator<Item = &colibri_check::hir::FieldDef>> = match &t.kind {
+                TypeDefKind::Struct { fields } | TypeDefKind::Class { fields } => {
+                    Box::new(fields.iter())
+                }
+                TypeDefKind::Enum { variants } => {
+                    Box::new(variants.iter().flat_map(|v| v.fields.iter()))
+                }
+                _ => Box::new(std::iter::empty()),
+            };
+            for f in fields {
+                // A type parameter stands for whatever the use gives, which the use checks.
+                if f.weak || env.free_in(&f.ty, true) {
+                    continue;
+                }
+                free[i] = false;
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            return free;
+        }
+    }
+}
+
 /// Why a body did not compile.
 #[derive(Debug)]
 pub(crate) enum Fail {
@@ -276,10 +383,20 @@ pub(crate) fn is_scalar(ty: &Ty) -> bool {
     kind_of(ty) == Kind::Scalar
 }
 
+/// What the release counters stood at when a group began.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Mark3 {
+    releases: u32,
+    free: u32,
+    calls: u32,
+}
+
 /// A live temporary register.
 #[derive(Clone, Copy)]
 struct Temp {
     kind: Kind,
+    /// The value is owned and of an observer-free type: releasing it cannot run a hook.
+    free: bool,
 }
 
 /// Something that has to happen when control leaves the code that registered it.
@@ -289,11 +406,14 @@ pub(crate) enum Item {
     Reg(Reg),
     /// A register that owns a string or bytes value: dropping it cannot run a `Drop` hook.
     Plain(Reg),
+    /// A register that owns a value of an observer-free type (`CompileEnv::observer_free`):
+    /// dropped like `Reg`, but it does not count as a release for the statement-end hook check.
+    Free(Reg),
     /// A `defer` statement (index into the compiler's list), run at the exit.
     Defer(u32),
     /// The end of a statement or scope, where `Drop` hook panics fold into the outcome. The
-    /// payload is how many releases had been emitted when the group began.
-    Fold(u32),
+    /// payload is what the release counters stood at when the group began.
+    Fold(Mark3),
     /// A `mut self` receiver moved into a call window: written back into its local.
     Recv { l: Reg, r: Reg },
     /// A mutation guard held on the fiber's hold stack, released at the exit.
@@ -320,7 +440,7 @@ struct Trie {
 impl Trie {
     fn new() -> Trie {
         Trie {
-            nodes: vec![(0, Item::Fold(0))],
+            nodes: vec![(0, Item::Fold(Mark3 { releases: 0, free: 0, calls: 0 }))],
             index: HashMap::new(),
         }
     }
@@ -394,11 +514,53 @@ fn cannot_fail(op: &Op) -> bool {
     )
 }
 
+/// Whether an instruction can run code other than its own: a call of any kind, a built-in, a
+/// host call, a scheduling or channel instruction, anything that formats or hashes a user value.
+/// A statement with one keeps the hook check that a release of an observer-free value would not
+/// have asked for (the review of the plan: eliding it must never hide a refusal or a hook that
+/// the callee left).
+fn runs_code(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Call { .. }
+            | Op::CallHidden { .. }
+            | Op::CallValueIn { .. }
+            | Op::CallHost { .. }
+            | Op::CallValue { .. }
+            | Op::CallBound { .. }
+            | Op::CallDyn { .. }
+            | Op::CallIfaceInout { .. }
+            | Op::CallOperator { .. }
+            | Op::CallInit { .. }
+            | Op::Print { .. }
+            | Op::Show { .. }
+            | Op::Format { .. }
+            | Op::Intrinsic { .. }
+            | Op::Builtin { .. }
+            | Op::Go { .. }
+            | Op::Pause { .. }
+            | Op::Join { .. }
+            | Op::Chan { .. }
+            | Op::IterNextCall { .. }
+            | Op::IterIsUser { .. }
+            | Op::GetGlobalChecked { .. }
+            | Op::CheckGlobal { .. }
+            | Op::Binary { .. }
+            | Op::Unary { .. }
+            | Op::MapInsert { .. }
+            | Op::MapGetAt { .. }
+            | Op::MapSetAt { .. }
+            | Op::CanonKey { .. }
+            | Op::Resume
+            | Op::Unsupported { .. }
+    )
+}
+
 /// Whether `items` holds the register `r`.
 fn holds(items: &[Item], r: Reg) -> bool {
     items
         .iter()
-        .any(|&i| i == Item::Reg(r) || i == Item::Plain(r))
+        .any(|&i| i == Item::Reg(r) || i == Item::Plain(r) || i == Item::Free(r))
 }
 
 /// A registered `defer`.
@@ -468,6 +630,14 @@ pub(crate) struct FnCompiler<'a> {
     always_check: bool,
     /// How many instructions that can release a value (and so run a `Drop` hook) were emitted.
     releases: u32,
+    /// How many releases of observer-free values were emitted: they count only with `calls`.
+    free_releases: u32,
+    /// The register a statement is about to evaluate its right-hand side into, when that
+    /// register's value goes to a local that outlives the statement (`expr` takes it).
+    persist_dst: Option<Reg>,
+    /// How many instructions that run other code (calls, scheduling, built-ins, host calls)
+    /// were emitted.
+    calls: u32,
     labels: Vec<LabelState>,
     bound_at: usize,
     pub loops: Vec<LoopCtx>,
@@ -522,6 +692,9 @@ impl<'a> FnCompiler<'a> {
             always_check: fn_id
                 .is_some_and(|f| env.hook_fns.get(f.0 as usize).copied() == Some(true)),
             releases: 0,
+            free_releases: 0,
+            persist_dst: None,
+            calls: 0,
             labels: Vec::new(),
             bound_at: usize::MAX,
             loops: Vec::new(),
@@ -725,6 +898,7 @@ impl<'a> FnCompiler<'a> {
         // A constructor clones the values of its registers.
         if let Op::NewStruct { site, .. }
         | Op::NewObject { site, .. }
+        | Op::NewSomeObj { site, .. }
         | Op::NewVariant { site, .. }
         | Op::NewTuple { site, .. }
         | Op::NewList { site, .. } = op
@@ -791,6 +965,9 @@ impl<'a> FnCompiler<'a> {
         } else {
             node
         };
+        if runs_code(&op) {
+            self.calls += 1;
+        }
         self.code.push(op);
         self.spans.push(span);
         self.states.push(state);
@@ -1027,7 +1204,7 @@ impl<'a> FnCompiler<'a> {
             self.fail("a body needs more registers than the bytecode VM supports");
             return 0;
         }
-        self.temps.push(Temp { kind });
+        self.temps.push(Temp { kind, free: false });
         self.max_temps = self.max_temps.max(self.temps.len());
         r as Reg
     }
@@ -1038,6 +1215,7 @@ impl<'a> FnCompiler<'a> {
     /// it, but the value comes after theirs).
     pub(crate) fn own(&mut self, r: Reg) {
         match self.temp_kind(r) {
+            Some(Kind::Owned) if self.temp_free(r) => self.push_item(Item::Free(r)),
             Some(Kind::Owned) => self.push_item(Item::Reg(r)),
             Some(Kind::Inert) => self.push_item(Item::Plain(r)),
             _ => {}
@@ -1045,7 +1223,22 @@ impl<'a> FnCompiler<'a> {
     }
 
     pub(crate) fn alloc_for(&mut self, ty: &Ty) -> Reg {
-        self.alloc(kind_of(ty))
+        let kind = kind_of(ty);
+        let r = self.alloc(kind);
+        if kind == Kind::Owned
+            && self.env.observer_free(ty)
+            && let Some(t) = self.temps.last_mut()
+        {
+            t.free = true;
+        }
+        r
+    }
+
+    fn temp_free(&self, r: Reg) -> bool {
+        usize::from(r)
+            .checked_sub(self.nlocals)
+            .and_then(|i| self.temps.get(i))
+            .is_some_and(|t| t.free)
     }
 
     pub(crate) fn temp_kind(&self, r: Reg) -> Option<Kind> {
@@ -1080,12 +1273,16 @@ impl<'a> FnCompiler<'a> {
             .stack
             .items
             .iter()
-            .rposition(|&c| c == Item::Reg(r) || c == Item::Plain(r))
+            .rposition(|&c| c == Item::Reg(r) || c == Item::Plain(r) || c == Item::Free(r))
         else {
             return;
         };
         let op = match self.stack.items[i] {
             Item::Plain(_) => Op::DropInert { r },
+            Item::Free(_) => {
+                self.free_releases += 1;
+                Op::Drop { r }
+            }
             _ => {
                 self.releases += 1;
                 Op::Drop { r }
@@ -1134,7 +1331,7 @@ impl<'a> FnCompiler<'a> {
             .stack
             .items
             .iter()
-            .rposition(|&c| c == Item::Reg(r) || c == Item::Plain(r))
+            .rposition(|&c| c == Item::Reg(r) || c == Item::Plain(r) || c == Item::Free(r))
         else {
             return;
         };
@@ -1173,13 +1370,28 @@ impl<'a> FnCompiler<'a> {
 
     /// Marks a group end on the stack (a statement's or a scope's).
     pub(crate) fn push_fold(&mut self) {
-        self.push_item(Item::Fold(self.releases));
+        self.push_item(Item::Fold(Mark3 {
+            releases: self.releases,
+            free: self.free_releases,
+            calls: self.calls,
+        }));
     }
 
     /// An instruction that can release a value of type `ty` was emitted: if it is a class
     /// object (or holds one), a `Drop` hook may run and panic.
     pub(crate) fn note_release(&mut self, ty: &Ty) {
         if kind_of(ty) == Kind::Owned {
+            self.count_release(ty);
+        }
+    }
+
+    /// A release of a value of type `ty` was emitted: it counts for the hook check unless the
+    /// type is observer-free, and then only as a release that a call in the same statement
+    /// makes count again (`may_have_released`).
+    pub(crate) fn count_release(&mut self, ty: &Ty) {
+        if self.env.observer_free(ty) {
+            self.free_releases += 1;
+        } else {
             self.releases += 1;
         }
     }
@@ -1209,6 +1421,7 @@ impl<'a> FnCompiler<'a> {
         match kind_of(ty) {
             Kind::Scalar => {}
             Kind::Inert => self.push_item(Item::Plain(r)),
+            Kind::Owned if self.env.observer_free(ty) => self.push_item(Item::Free(r)),
             Kind::Owned => self.push_item(Item::Reg(r)),
         }
     }
@@ -1219,10 +1432,12 @@ impl<'a> FnCompiler<'a> {
 
     /// Whether the group that began when `releases` stood at `start` can have released a
     /// value, so a hook may have panicked in it.
-    fn may_have_released(&self, start: u32) -> bool {
+    fn may_have_released(&self, start: Mark3) -> bool {
         // The prelude's code checks like any other: `fold` releases its old accumulator in the
         // prelude's frame, where the native one released it in the closure's.
-        self.always_check || self.releases != start
+        self.always_check
+            || self.releases != start.releases
+            || (self.free_releases != start.free && self.calls != start.calls)
     }
 
     /// Emits what leaving down to `depth` does: the registers above it dropped, defers run,
@@ -1241,22 +1456,28 @@ impl<'a> FnCompiler<'a> {
                 c.node_of(&items[..i], extra)
             };
             match items[i] {
-                Item::Reg(r) | Item::Plain(r) if Some(r) == keep => {}
+                Item::Reg(r) | Item::Plain(r) | Item::Free(r) if Some(r) == keep => {}
                 Item::Plain(r) => {
                     self.emit(Op::DropInert { r }, span);
                 }
-                Item::Reg(r) => {
+                Item::Reg(r) | Item::Free(r) => {
                     // A run of consecutive registers is one instruction.
                     let mut lo = r;
+                    let mut all_free = matches!(items[i], Item::Free(_));
                     while i > depth
-                        && let Item::Reg(q) = items[i - 1]
+                        && let Item::Reg(q) | Item::Free(q) = items[i - 1]
                         && Some(q) != keep
                         && q + 1 == lo
                     {
+                        all_free &= matches!(items[i - 1], Item::Free(_));
                         lo = q;
                         i -= 1;
                     }
-                    self.releases += 1;
+                    if all_free {
+                        self.free_releases += 1;
+                    } else {
+                        self.releases += 1;
+                    }
                     if lo == r {
                         self.emit(Op::Drop { r }, span);
                     } else {
@@ -1363,7 +1584,7 @@ impl<'a> FnCompiler<'a> {
             stack.nodes.push(n);
         }
         let saved_stack = std::mem::replace(&mut self.stack, stack);
-        let dummy = Temp { kind: Kind::Scalar };
+        let dummy = Temp { kind: Kind::Scalar, free: false };
         let saved_temps = std::mem::replace(&mut self.temps, vec![dummy; temps]);
         let saved_check = std::mem::replace(&mut self.always_check, true);
         self.step_at = None;
@@ -1385,7 +1606,8 @@ impl<'a> FnCompiler<'a> {
         if self.failure.is_some() {
             return;
         }
-        let has_release = self.releases > 0 || !self.defers.is_empty();
+        let has_release =
+            self.releases > 0 || self.free_releases > 0 || !self.defers.is_empty();
         let mut pads: HashMap<u32, Label> = HashMap::new();
         let mut emitted: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut work: Vec<u32> = Vec::new();
@@ -1436,7 +1658,7 @@ impl<'a> FnCompiler<'a> {
                 let span = self.body.span;
                 self.state_override = Some(parent);
                 match item {
-                    Item::Reg(r) | Item::Plain(r) => {
+                    Item::Reg(r) | Item::Plain(r) | Item::Free(r) => {
                         self.emit(Op::Drop { r }, span);
                     }
                     Item::Defer(idx) => {
@@ -1730,6 +1952,9 @@ mod tests {
             in_pad: false,
             always_check: false,
             releases: 0,
+            free_releases: 0,
+            persist_dst: None,
+            calls: 0,
             labels: Vec::new(),
             bound_at: usize::MAX,
             loops: Vec::new(),
