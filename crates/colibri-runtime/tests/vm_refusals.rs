@@ -301,7 +301,13 @@ fn a_refusal_met_when_a_group_dies_in_a_container_stops_the_program_at_that_stat
         ),
         ("list", "", "List[CoGroup]", "[g]", "[]"),
         ("map", "", "Map[int, CoGroup]", "{1: g}", "{:}"),
-        ("closure", "", "fn() -> int", "fn() => g.count()", "fn() => 0"),
+        (
+            "closure",
+            "",
+            "fn() -> int",
+            "fn() => g.count()",
+            "fn() => 0",
+        ),
     ];
     for (what, decl, ty, built, fresh) in cases {
         let (mut vm, out) = vm();

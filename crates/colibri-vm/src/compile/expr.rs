@@ -263,7 +263,10 @@ impl FnCompiler<'_> {
                 // check at the statement end unwinds, the object would die at another point
                 // among the temporaries otherwise).
                 self.construct(fields.iter().collect(), dst, span, |regs| {
-                    (Site::Object(*class, regs), |d, site| Op::NewSomeObj { d, site })
+                    (Site::Object(*class, regs), |d, site| Op::NewSomeObj {
+                        d,
+                        site,
+                    })
                 });
             }
             ExprKind::Variant { ty, variant, args } => {

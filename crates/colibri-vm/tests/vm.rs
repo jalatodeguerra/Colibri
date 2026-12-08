@@ -1111,7 +1111,9 @@ fn hook_checks(src: &str) -> usize {
 /// `f` overwrites a local of the type with another value of it, and has no call in it: the
 /// statement that overwrites it checks for hook panics when the release can run anything.
 fn overwrite(decls: &str, ty: &str, generics: &str) -> String {
-    format!("{decls}\nfn f{generics}(a: {ty}, b: {ty}) {{\n    let mut x = a\n    x = b\n}}\nfn main() {{}}\n")
+    format!(
+        "{decls}\nfn f{generics}(a: {ty}, b: {ty}) {{\n    let mut x = a\n    x = b\n}}\nfn main() {{}}\n"
+    )
 }
 
 const HOOKED: &str = "class Res { name: str }\nimpl Drop for Res {\n    fn drop(self) {}\n}\n";
@@ -1126,18 +1128,10 @@ fn releases_of_observer_free_types_make_no_hook_check() {
             "class N { v: int\n    next: N? }",
             "N?",
         ),
-        (
-            "recursive enum",
-            "enum T { Leaf, Node(T, int, T) }",
-            "T",
-        ),
+        ("recursive enum", "enum T { Leaf, Node(T, int, T) }", "T"),
         ("list of classes", "class N { v: int }", "List[N]"),
         ("map of classes", "class N { v: int }", "Map[str, N]"),
-        (
-            "weak field",
-            "class N { v: int\n    up: weak N }",
-            "N",
-        ),
+        ("weak field", "class N { v: int\n    up: weak N }", "N"),
         (
             "generic struct at a free type",
             "struct W[T] { v: T }\nclass N { v: int }",
@@ -1147,7 +1141,12 @@ fn releases_of_observer_free_types_make_no_hook_check() {
     ];
     for (what, decls, ty) in cases {
         let n = hook_checks(&overwrite(decls, ty, ""));
-        assert_eq!(n, 0, "{what}: expected no hook check:\n{}", dis(&overwrite(decls, ty, ""), "f"));
+        assert_eq!(
+            n,
+            0,
+            "{what}: expected no hook check:\n{}",
+            dis(&overwrite(decls, ty, ""), "f")
+        );
     }
 }
 
@@ -1155,17 +1154,42 @@ fn releases_of_observer_free_types_make_no_hook_check() {
 fn releases_of_values_that_can_reach_an_observer_keep_their_hook_check() {
     let cases: [(&str, String, &str, &str); 16] = [
         ("a Drop hook", HOOKED.into(), "Res", ""),
-        ("a struct field", format!("{HOOKED}struct H {{ r: Res }}"), "H", ""),
-        ("an enum variant", format!("{HOOKED}enum S {{ E, F(Res) }}"), "S", ""),
+        (
+            "a struct field",
+            format!("{HOOKED}struct H {{ r: Res }}"),
+            "H",
+            "",
+        ),
+        (
+            "an enum variant",
+            format!("{HOOKED}enum S {{ E, F(Res) }}"),
+            "S",
+            "",
+        ),
         ("a list", HOOKED.into(), "List[Res]", ""),
         ("a map value", HOOKED.into(), "Map[int, Res]", ""),
         ("an option", HOOKED.into(), "Res?", ""),
         ("a tuple", HOOKED.into(), "(int, Res)", ""),
-        ("a class field", format!("{HOOKED}class H {{ r: Res }}"), "H", ""),
-        ("an interface value", "interface I {\n    fn n(self) -> int\n}".into(), "I", ""),
+        (
+            "a class field",
+            format!("{HOOKED}class H {{ r: Res }}"),
+            "H",
+            "",
+        ),
+        (
+            "an interface value",
+            "interface I {\n    fn n(self) -> int\n}".into(),
+            "I",
+            "",
+        ),
         ("a closure", String::new(), "fn() -> int", ""),
         ("a type parameter", String::new(), "T", "[T]"),
-        ("a generic struct at a hooked type", format!("{HOOKED}struct W[T] {{ v: T }}"), "W[Res]", ""),
+        (
+            "a generic struct at a hooked type",
+            format!("{HOOKED}struct W[T] {{ v: T }}"),
+            "W[Res]",
+            "",
+        ),
         ("a CoGroup", "struct O { g: CoGroup }".into(), "O", ""),
         ("a Task", "struct O { t: Task[int] }".into(), "O", ""),
         ("a Channel", "struct O { c: Channel[int] }".into(), "O", ""),

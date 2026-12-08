@@ -2885,8 +2885,15 @@ fn main() {
 }
 ";
     let dis = compile_source(src).expect("compiles");
-    let dis = dis.into_iter().find(|(n, _)| n == "build").expect("build").1;
-    assert!(dis.contains("NewSomeObj "), "expected NewSomeObj in:\n{dis}");
+    let dis = dis
+        .into_iter()
+        .find(|(n, _)| n == "build")
+        .expect("build")
+        .1;
+    assert!(
+        dis.contains("NewSomeObj "),
+        "expected NewSomeObj in:\n{dis}"
+    );
     let (o, stats) = compare(src, None, 10_000);
     assert_eq!(o.panic, None);
     assert_eq!(o.stdout, "290\ndrop 1\n110\ndrop 2\n");

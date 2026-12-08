@@ -440,7 +440,14 @@ struct Trie {
 impl Trie {
     fn new() -> Trie {
         Trie {
-            nodes: vec![(0, Item::Fold(Mark3 { releases: 0, free: 0, calls: 0 }))],
+            nodes: vec![(
+                0,
+                Item::Fold(Mark3 {
+                    releases: 0,
+                    free: 0,
+                    calls: 0,
+                }),
+            )],
             index: HashMap::new(),
         }
     }
@@ -1584,7 +1591,10 @@ impl<'a> FnCompiler<'a> {
             stack.nodes.push(n);
         }
         let saved_stack = std::mem::replace(&mut self.stack, stack);
-        let dummy = Temp { kind: Kind::Scalar, free: false };
+        let dummy = Temp {
+            kind: Kind::Scalar,
+            free: false,
+        };
         let saved_temps = std::mem::replace(&mut self.temps, vec![dummy; temps]);
         let saved_check = std::mem::replace(&mut self.always_check, true);
         self.step_at = None;
@@ -1606,8 +1616,7 @@ impl<'a> FnCompiler<'a> {
         if self.failure.is_some() {
             return;
         }
-        let has_release =
-            self.releases > 0 || self.free_releases > 0 || !self.defers.is_empty();
+        let has_release = self.releases > 0 || self.free_releases > 0 || !self.defers.is_empty();
         let mut pads: HashMap<u32, Label> = HashMap::new();
         let mut emitted: std::collections::HashSet<u32> = std::collections::HashSet::new();
         let mut work: Vec<u32> = Vec::new();
