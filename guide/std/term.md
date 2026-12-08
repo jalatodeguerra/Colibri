@@ -98,6 +98,57 @@ fn main() {
 }
 ```
 
+## Asking the terminal
+
+A terminal answers some queries written to it: whether it knows a mode (`CSI ? 2026 $ p`), its background colour (`OSC 11 ; ?`), the Kitty keyboard protocol's flags (`CSI ? u`), the cursor position (`CSI 6 n`), its attributes (`CSI c`). `term.query(seq, timeout)` writes the query and gives the replies as `Reply` values. It follows the query with one for the primary device attributes, which every terminal answers and in order, so the end of the replies is known without waiting for the whole timeout, and a terminal that does not know the query gives an empty list at once.
+
+```colibri, no-run
+import term
+
+fn main() {
+    let raw = term.raw().expect("raw mode")
+    // Does the terminal have synchronized output (mode 2026)?
+    let replies = term.query("\u{1b}[?2026$p", 0.5).expect("a query")
+    let mut known = false
+    for reply in replies {
+        match reply {
+            .Mode(2026, state) => known = state == 1 || state == 2
+            _ => {}
+        }
+    }
+    raw.restore()
+    print("synchronized output: {known}")
+}
+```
+
+Keys typed while the query waits are not lost: `read_event` gives them afterwards, in order, and a `read_event` in another coroutine waits for the query to end. A reply that arrives when no query waits (a late one, or one for a query written with `io.write`) is an `Event.Reply`, and not dropped as it was before; the late replies to a query that timed out are not taken for the next query's. A `CSI 1 ; n R` is the cursor's position only while a query that asked for `6n` waits; anywhere else it is the key F3 with a modifier, as it always was.
+
+## Running another program on the terminal
+
+An editor or a pager wants the terminal for itself: the cooked mode it had before `raw()`, the keys, and Ctrl-C. `term.hand_over(f)` gives the terminal back for as long as `f` runs and takes it again after, with the switches as they were, and `process.Options.terminal` starts the program with this program's own streams and in the foreground (Ctrl-C reaches it and not this program, which waits).
+
+```colibri, no-run
+import process
+import term
+
+fn main() {
+    let raw = term.raw().expect("raw mode")
+    // ... a full-screen program, and the user asks for an editor ...
+    let mut options = process.options()
+    options.terminal = true
+    let done = term.hand_over(fn() => process.run_with("vi", ["notes.txt"], options))
+    // The terminal is raw again; draw the screen anew.
+    raw.restore()
+    print("{done}")
+}
+```
+
+`hand_over` is also what a program does that starts a shell or another program through other means. While it runs, no coroutine reads the input: a `read_event` waits for the end, and what was typed meanwhile is the other program's. If `f` panics, the terminal is taken again first and the panic goes on.
+
+## Stopping and continuing
+
+In raw mode Ctrl-Z is a key and no signal, so a program that wants the usual behaviour calls `term.suspend()` when it sees it. The terminal is given back, the program is stopped, and when the shell continues it the call returns with raw mode and the switches in place; draw the screen anew. A stop that comes from outside (`kill -TSTP`, a shell's job control) is handled as well: while a `Raw` is held the program gives the terminal back before it stops (SIGTSTP) and takes it again when it is continued, and `read_event` tells `Event.Resumed` so that the program can redraw. (`kill -STOP` sends SIGSTOP, which no program can handle: the terminal stays raw until the program goes on.) A program that is continued in the background does not touch the terminal until it is in the foreground again, nor when it ends there. On Windows there is no job control, and `suspend` is an error.
+
 ## Keys, and what a terminal cannot tell
 
 A terminal sends bytes, and the decoder turns them into events: printable characters (UTF-8, also when a character arrives in two reads), the control keys, `Esc` before a key as Alt, the arrows, Home, End, Insert, Delete, Page Up and Down and F1 to F20 with their Shift, Alt and Ctrl, Shift-Tab, bracketed pastes, focus changes and the Kitty keyboard protocol's `CSI u` keys. Some keys are the same byte to an ordinary terminal, and `enable_kitty_keys` is how to ask for more where the terminal has it: Tab and Ctrl-I, Enter and Ctrl-M, Esc and Ctrl-[, and Shift is not reported for a letter. A lone Esc waits 50 milliseconds for the rest of a sequence that might follow it.
@@ -147,6 +198,28 @@ One of the three standard streams.
 - `Stdin`: Standard input.
 - `Stdout`: Standard output.
 - `Stderr`: Standard error.
+
+### `Reply`
+
+```text
+enum Reply {
+    Mode(int, int)
+    KittyFlags(int)
+    DeviceAttributes(List[int])
+    CursorPosition(int, int)
+    Osc(int, str)
+    Other(str)
+}
+```
+
+What a terminal answered to a query, decoded; from `query` and `Event.Reply`. A reply that has no variant of its own is `Other`, with the whole sequence as text.
+
+- `Mode`: The answer to a mode query (`CSI ? mode $ p`): the mode, and its state: 0 not known, 1 set, 2 reset, 3 set for good, 4 reset for good.
+- `KittyFlags`: The flags of the Kitty keyboard protocol in force (the answer to `CSI ? u`).
+- `DeviceAttributes`: The primary device attributes (the answer to `CSI c`): the terminal's class and the features it lists. `query` ends its list with this one's arrival and leaves it out of the list.
+- `CursorPosition`: The cursor's row and column, 1-based (the answer to `CSI 6 n`). In `query` with `6n` in its text a `CSI 1 ; n R` is this and not the key F3 with a modifier; outside one it is the key.
+- `Osc`: An operating system command that the terminal sent back: its number and its text, without the introducer and the terminator (`11` and `rgb:0000/0000/0000` for the background colour).
+- `Other`: Another reply, as the text of the whole sequence (the escape bytes included): a DCS or APC string, or a CSI the decoder has no meaning for.
 
 ### `KeyCode`
 
@@ -216,6 +289,8 @@ enum Event {
     Paste(str)
     Resize(int, int)
     Focus(bool)
+    Reply(Reply)
+    Resumed
 }
 ```
 
@@ -225,6 +300,8 @@ Something that happened at the terminal, from `read_event`.
 - `Paste`: Text was pasted, as it came: escape sequences in it are text, and line breaks are what the terminal sent (often `\r`). Only after `enable_paste`: without it a paste is the keys of its characters.
 - `Resize`: The terminal now has this many columns and rows. Only while a `Raw` is held or `read_event` waits; several resizes between two reads are told as one, with the size at the time of the read.
 - `Focus`: The terminal gained (`true`) or lost (`false`) the focus. Only after `enable_focus`.
+- `Reply`: The terminal's answer to a query that nobody is waiting for: a program that wrote a query with `io.write` (or a query that `query` gave up on, and whose reply came late) reads the reply here instead of losing it. While a `query` waits, its replies go to it and are not events.
+- `Resumed`: The program was stopped (SIGTSTP: Ctrl-Z in a shell with job control, `kill -TSTP`) and has been continued in the foreground. (SIGSTOP, from `kill -STOP`, cannot be handled: the terminal stays in raw mode while the program is stopped, and no event is told.) Raw mode and what was switched on (paste, focus, Kitty keys) are as they were, and the screen may not be: redraw it, and call `size()` when the size matters (a `Resize` comes too when it changed). `suspend` does not tell this event: it returns.
 
 ### `Raw`
 
@@ -280,7 +357,37 @@ Needs the `os` capability.
 fn read_event() -> Result[Event]
 ```
 
-Waits for the next event: a key, a paste, a resize or a focus change. Only the coroutine that calls it waits, and a cancel of it takes no input with it, so a timeout is a coroutine that is cancelled when a timer ends first (see the sample). It reads the same standard input as `io.read_line`, one reader for both, in order: what one does not take is there for the other. It works without raw mode too (a terminal then gives a line at a time). `Error.EndOfInput` when standard input ends. A key sequence that this does not know is dropped.
+Waits for the next event: a key, a paste, a resize, a focus change, a reply of the terminal that no `query` waits for, or the continue after a stop (`Event.Resumed`). Only the coroutine that calls it waits, and a cancel of it takes no input with it, so a timeout is a coroutine that is cancelled when a timer ends first (see the sample). It reads the same standard input as `io.read_line`, one reader for both, in order: what one does not take is there for the other. It works without raw mode too (a terminal then gives a line at a time). `Error.EndOfInput` when standard input ends. A key sequence that this does not know is dropped.
+
+Needs the `os` capability.
+
+### `hand_over`
+
+```text
+fn hand_over[T](f: fn() -> T) -> T
+```
+
+Runs `f` with the terminal given back and returns what it returns: raw mode and what was switched on are off, the terminal has the mode it had before `raw()`, and nobody reads the input, so that a program run inside `f` (an editor, `less`, a pager; see `process.Options.terminal`) owns the keys. When `f` ends, by returning or by a panic (which goes on after the terminal is taken again), raw mode and the switches are as they were, and the program redraws. Other coroutines that read events wait for the end of it and get none of what was typed meanwhile. Outside raw mode `f` just runs. A cancel of the coroutine ends `f` as it ends any other function.
+
+Needs the `os` capability.
+
+### `suspend`
+
+```text
+fn suspend() -> Result[()]
+```
+
+Stops the program as Ctrl-Z does and returns when it has been continued: the terminal is given back (the mode, the switches, the size) before the stop and taken again after the continue (`fg` in a shell), so the shell has an ordinary terminal while the program sleeps. Continued in the background (`bg`), it returns without the terminal, which is not the program's then, and `read_event` tells `Event.Resumed` when the program is brought to the foreground and has it again. In raw mode Ctrl-Z is a key, so a program that wants the usual behaviour calls this when it sees it. It tells no `Event.Resumed`: the caller redraws as it returns. Outside raw mode the program is stopped as it would be anyway. A program whose process group no shell looks after (started by a program without job control: the group is orphaned) is not stopped, as the system drops the signal, and a program started with SIGTSTP ignored is not either: then the call returns at once. On Windows, which has no job control, it is an error.
+
+Needs the `os` capability.
+
+### `query`
+
+```text
+fn query(seq: str, timeout: float) -> Result[List[Reply]]
+```
+
+Writes `seq` (a query: `\u{1b}[?2026$p`, `\u{1b}]11;?\u{1b}\\`, `\u{1b}[6n`, ...) to the terminal and gives the replies that come within `timeout` seconds, in order, as `Reply` values. The query is followed by one for the primary device attributes, which every terminal answers, in order: its reply ends the wait early, so a terminal that does not know the query costs no time and gives an empty list, and only one that says nothing at all makes the call wait for the whole `timeout`. Keys typed meanwhile are kept for `read_event`, in order. Needs raw mode (`Error.NotRaw`) and the terminal for input (`Error.NotATerminal`); one query waits at a time (a second is an error), and only the coroutine that calls it waits; a `read_event` in another coroutine waits until the query is over, so the replies are the query's. A cancel of it takes nothing with it: what it had read is for `read_event`. Replies that come after the query gave up (a timeout, a cancel) are not taken for the next query's: they come as `Event.Reply`. If they never come (a program that `hand_over` ran read them), the next query waits for its whole `timeout` once and then takes the answer it got for its own.
 
 Needs the `os` capability.
 

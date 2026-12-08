@@ -650,6 +650,57 @@ fn main() {
 }
 ```
 
+## Asking the terminal
+
+A terminal answers some queries written to it: whether it knows a mode (`CSI ? 2026 $ p`), its background colour (`OSC 11 ; ?`), the Kitty keyboard protocol's flags (`CSI ? u`), the cursor position (`CSI 6 n`), its attributes (`CSI c`). `term.query(seq, timeout)` writes the query and gives the replies as `Reply` values. It follows the query with one for the primary device attributes, which every terminal answers and in order, so the end of the replies is known without waiting for the whole timeout, and a terminal that does not know the query gives an empty list at once.
+
+```colibri, no-run
+import term
+
+fn main() {
+    let raw = term.raw().expect("raw mode")
+    // Does the terminal have synchronized output (mode 2026)?
+    let replies = term.query("\u{1b}[?2026$p", 0.5).expect("a query")
+    let mut known = false
+    for reply in replies {
+        match reply {
+            .Mode(2026, state) => known = state == 1 || state == 2
+            _ => {}
+        }
+    }
+    raw.restore()
+    print("synchronized output: {known}")
+}
+```
+
+Keys typed while the query waits are not lost: `read_event` gives them afterwards, in order, and a `read_event` in another coroutine waits for the query to end. A reply that arrives when no query waits (a late one, or one for a query written with `io.write`) is an `Event.Reply`, and not dropped as it was before; the late replies to a query that timed out are not taken for the next query's. A `CSI 1 ; n R` is the cursor's position only while a query that asked for `6n` waits; anywhere else it is the key F3 with a modifier, as it always was.
+
+## Running another program on the terminal
+
+An editor or a pager wants the terminal for itself: the cooked mode it had before `raw()`, the keys, and Ctrl-C. `term.hand_over(f)` gives the terminal back for as long as `f` runs and takes it again after, with the switches as they were, and `process.Options.terminal` starts the program with this program's own streams and in the foreground (Ctrl-C reaches it and not this program, which waits).
+
+```colibri, no-run
+import process
+import term
+
+fn main() {
+    let raw = term.raw().expect("raw mode")
+    // ... a full-screen program, and the user asks for an editor ...
+    let mut options = process.options()
+    options.terminal = true
+    let done = term.hand_over(fn() => process.run_with("vi", ["notes.txt"], options))
+    // The terminal is raw again; draw the screen anew.
+    raw.restore()
+    print("{done}")
+}
+```
+
+`hand_over` is also what a program does that starts a shell or another program through other means. While it runs, no coroutine reads the input: a `read_event` waits for the end, and what was typed meanwhile is the other program's. If `f` panics, the terminal is taken again first and the panic goes on.
+
+## Stopping and continuing
+
+In raw mode Ctrl-Z is a key and no signal, so a program that wants the usual behaviour calls `term.suspend()` when it sees it. The terminal is given back, the program is stopped, and when the shell continues it the call returns with raw mode and the switches in place; draw the screen anew. A stop that comes from outside (`kill -TSTP`, a shell's job control) is handled as well: while a `Raw` is held the program gives the terminal back before it stops (SIGTSTP) and takes it again when it is continued, and `read_event` tells `Event.Resumed` so that the program can redraw. (`kill -STOP` sends SIGSTOP, which no program can handle: the terminal stays raw until the program goes on.) A program that is continued in the background does not touch the terminal until it is in the foreground again, nor when it ends there. On Windows there is no job control, and `suspend` is an error.
+
 ## Keys, and what a terminal cannot tell
 
 A terminal sends bytes, and the decoder turns them into events: printable characters (UTF-8, also when a character arrives in two reads), the control keys, `Esc` before a key as Alt, the arrows, Home, End, Insert, Delete, Page Up and Down and F1 to F20 with their Shift, Alt and Ctrl, Shift-Tab, bracketed pastes, focus changes and the Kitty keyboard protocol's `CSI u` keys. Some keys are the same byte to an ordinary terminal, and `enable_kitty_keys` is how to ask for more where the terminal has it: Tab and Ctrl-I, Enter and Ctrl-M, Esc and Ctrl-[, and Shift is not reported for a letter. A lone Esc waits 50 milliseconds for the rest of a sequence that might follow it.

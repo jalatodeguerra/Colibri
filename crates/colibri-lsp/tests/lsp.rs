@@ -2847,6 +2847,9 @@ fn the_language_server_knows_the_term_module() {
         "size",
         "raw",
         "read_event",
+        "query",
+        "hand_over",
+        "suspend",
         "enable_paste",
         "disable_paste",
         "enable_focus",
@@ -2858,6 +2861,7 @@ fn the_language_server_knows_the_term_module() {
         "Key",
         "KeyCode",
         "Raw",
+        "Reply",
         "Error",
     ] {
         assert!(names.contains(&want), "{want} missing from {names:?}");

@@ -1,6 +1,7 @@
-//! The terminal on Unix: `isatty`, the size, the termios mode, and SIGWINCH.
+//! The terminal on Unix: `isatty`, the size, the termios mode, SIGWINCH, and job control (SIGTSTP
+//! and SIGCONT).
 
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use super::Stream;
@@ -134,17 +135,27 @@ pub(super) fn at_exit(f: extern "C" fn()) {
 static PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
 static PREVIOUS: AtomicUsize = AtomicUsize::new(0);
 
-extern "C" fn on_winch(signal: libc::c_int) {
-    let saved = std::io::Error::last_os_error().raw_os_error();
+/// What a handler tells the thread of the pipe: a resize, a stop that is about to happen, a
+/// continue.
+const WINCH: u8 = b'W';
+const STOP: u8 = b'T';
+const CONT: u8 = b'C';
+
+/// Tells the thread. Async-signal-safe: one `write` to a non-blocking pipe, `errno` untouched
+/// by the caller's own save and restore. A full pipe (EAGAIN) drops the byte.
+fn tell(byte: u8) {
     let fd = PIPE_WRITE.load(Ordering::Relaxed);
     if fd >= 0 {
-        let byte = 1u8;
-        // SAFETY: `fd` is the write end of a pipe that stays open for the process's life; a
-        // full pipe (EAGAIN) drops the byte, and one already waits to be read.
+        // SAFETY: `fd` is the write end of a pipe that stays open for the process's life.
         unsafe {
             libc::write(fd, (&raw const byte).cast(), 1);
         }
     }
+}
+
+extern "C" fn on_winch(signal: libc::c_int) {
+    let saved = std::io::Error::last_os_error().raw_os_error();
+    tell(WINCH);
     // The handler the program or the host had: it is called too.
     let previous = PREVIOUS.load(Ordering::Relaxed);
     if previous != 0 {
@@ -213,6 +224,18 @@ fn start_thread() -> bool {
         std::thread::Builder::new()
             .name("colibri-term-resize".to_string())
             .spawn(move || {
+                // The signals of job control and the size are for the handlers' sake only: this
+                // thread must not run them (a handler that waits for this thread would wait for
+                // itself).
+                // SAFETY: a zeroed set is valid to fill; blocks signals for this thread only.
+                unsafe {
+                    let mut set: libc::sigset_t = std::mem::zeroed();
+                    libc::sigemptyset(&raw mut set);
+                    for signal in [libc::SIGWINCH, libc::SIGTSTP, libc::SIGCONT] {
+                        libc::sigaddset(&raw mut set, signal);
+                    }
+                    libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut());
+                }
                 loop {
                     let mut byte = 0u8;
                     // SAFETY: reads one byte into a local from a descriptor that stays open.
@@ -227,7 +250,14 @@ fn start_thread() -> bool {
                         }
                         return;
                     }
-                    super::on_resize();
+                    match byte {
+                        STOP => {
+                            super::on_stop();
+                            STOPS_DONE.fetch_add(1, Ordering::SeqCst);
+                        }
+                        CONT => super::on_continue(),
+                        _ => super::on_resize(),
+                    }
                 }
             })
             .is_ok()
@@ -277,5 +307,257 @@ pub(super) fn unwatch_resizes() {
             libc::sigaction(libc::SIGWINCH, &old, std::ptr::null_mut());
         }
         PREVIOUS.store(0, Ordering::Relaxed);
+    }
+}
+
+// --- job control ------------------------------------------------------------------------------
+
+/// How many stops the thread has given the terminal back for.
+static STOPS_DONE: AtomicU64 = AtomicU64::new(0);
+
+/// How many users want job control, and what was there before the first.
+struct Job {
+    users: usize,
+    previous_tstp: Option<libc::sigaction>,
+    previous_cont: Option<libc::sigaction>,
+}
+
+static JOB: Mutex<Job> = Mutex::new(Job {
+    users: 0,
+    previous_tstp: None,
+    previous_cont: None,
+});
+
+/// The SIGCONT handler that was there before, as for SIGWINCH.
+static PREVIOUS_CONT: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn on_cont(signal: libc::c_int) {
+    let saved = std::io::Error::last_os_error().raw_os_error();
+    tell(CONT);
+    let previous = PREVIOUS_CONT.load(Ordering::Relaxed);
+    if previous != 0 {
+        // SAFETY: `previous` was a plain handler when it was saved.
+        let f: extern "C" fn(libc::c_int) = unsafe { std::mem::transmute(previous) };
+        f(signal);
+    }
+    if let Some(code) = saved {
+        restore_errno(code);
+    }
+}
+
+fn sleep_millisecond() {
+    let nap = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 1_000_000,
+    };
+    // SAFETY: `nanosleep` is async-signal-safe; an interrupted nap is just shorter.
+    unsafe {
+        libc::nanosleep(&nap, std::ptr::null_mut());
+    }
+}
+
+/// Stops the process the way a shell expects: the terminal is given back (by the thread of the
+/// pipe, which this waits for), the default action of SIGTSTP is back, the signal is sent to
+/// this thread (which stops the process), and when it goes on (or the signal has no effect: a process group that no
+/// shell looks after is orphaned, and the system drops a stop for it) the handler is back and
+/// the thread takes the terminal again. Async-signal-safe.
+fn stop_now() {
+    let before = STOPS_DONE.load(Ordering::SeqCst);
+    tell(STOP);
+    // The thread gives the terminal back: a few milliseconds. A lock that is held for long
+    // (a terminal that does not drain) is not waited for for ever.
+    for _ in 0..3000 {
+        if STOPS_DONE.load(Ordering::SeqCst) != before {
+            break;
+        }
+        sleep_millisecond();
+    }
+    // SAFETY: only async-signal-safe calls; a zeroed `sigaction` is valid to fill.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&raw mut action.sa_mask);
+        libc::sigaction(libc::SIGTSTP, &action, std::ptr::null_mut());
+        // Blocked while its own handler runs.
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&raw mut set);
+        libc::sigaddset(&raw mut set, libc::SIGTSTP);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut());
+        // To this thread, which does not block it now: the process stops before `raise`
+        // returns. (A signal to the process may go to another thread, which would act on it
+        // only after the handler is back in place below, and run it again.)
+        libc::raise(libc::SIGTSTP);
+        // Continued.
+        let mut ours: libc::sigaction = std::mem::zeroed();
+        ours.sa_sigaction = on_tstp as extern "C" fn(libc::c_int) as usize;
+        ours.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&raw mut ours.sa_mask);
+        libc::sigaction(libc::SIGTSTP, &ours, std::ptr::null_mut());
+    }
+    tell(CONT);
+}
+
+/// Never runs on a thread that holds the lock of the mode (see [`hold_back_stops`]), nor on the
+/// thread of the pipe, which blocks the signal.
+extern "C" fn on_tstp(_signal: libc::c_int) {
+    let saved = std::io::Error::last_os_error().raw_os_error();
+    stop_now();
+    if let Some(code) = saved {
+        restore_errno(code);
+    }
+}
+
+/// SIGTSTP blocked on this thread while it lives, as it was before after.
+pub(super) struct StopsHeldBack(libc::sigset_t);
+
+/// Holds SIGTSTP back on the calling thread: the lock of the mode is held with it, so that the
+/// handler, which waits for the thread of the pipe to take that lock, never runs on the thread
+/// that holds it. A SIGTSTP sent to the process meanwhile goes to another thread, or stays
+/// pending until this ends.
+pub(super) fn hold_back_stops() -> StopsHeldBack {
+    // SAFETY: zeroed sets are valid to fill; changes the mask of this thread only.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&raw mut set);
+        libc::sigaddset(&raw mut set, libc::SIGTSTP);
+        let mut old: libc::sigset_t = std::mem::zeroed();
+        libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, &raw mut old);
+        StopsHeldBack(old)
+    }
+}
+
+impl Drop for StopsHeldBack {
+    fn drop(&mut self) {
+        // SAFETY: puts back the mask that `pthread_sigmask` gave.
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &raw const self.0, std::ptr::null_mut());
+        }
+    }
+}
+
+/// Someone wants Ctrl-Z (SIGTSTP, from the shell or `kill -TSTP`) to give the terminal back
+/// before the process stops, and SIGCONT to take it again. `false` when the process ignores
+/// SIGTSTP (a job that was started in the background of a script): it is not stopped, so there
+/// is nothing to do.
+pub(super) fn watch_job_control() -> bool {
+    if !start_thread() {
+        return false;
+    }
+    let mut j = JOB.lock().unwrap_or_else(PoisonError::into_inner);
+    if j.users == 0 {
+        // SAFETY: zeroed `sigaction`s are valid to fill; the handlers are async-signal-safe
+        // (`write`, `nanosleep`, `sigaction`, `pthread_sigmask`, `raise` and a previous plain handler).
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(libc::SIGTSTP, std::ptr::null(), &raw mut old) != 0
+                || old.sa_sigaction == libc::SIG_IGN
+            {
+                return false;
+            }
+            let mut tstp: libc::sigaction = std::mem::zeroed();
+            tstp.sa_sigaction = on_tstp as extern "C" fn(libc::c_int) as usize;
+            tstp.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&raw mut tstp.sa_mask);
+            let mut previous_tstp: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(libc::SIGTSTP, &tstp, &raw mut previous_tstp) != 0 {
+                return false;
+            }
+            let mut cont: libc::sigaction = std::mem::zeroed();
+            cont.sa_sigaction = on_cont as extern "C" fn(libc::c_int) as usize;
+            cont.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&raw mut cont.sa_mask);
+            let mut previous_cont: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGCONT, &cont, &raw mut previous_cont);
+            let plain = previous_cont.sa_flags & libc::SA_SIGINFO == 0
+                && previous_cont.sa_sigaction != libc::SIG_DFL
+                && previous_cont.sa_sigaction != libc::SIG_IGN;
+            PREVIOUS_CONT.store(
+                if plain { previous_cont.sa_sigaction } else { 0 },
+                Ordering::Relaxed,
+            );
+            j.previous_cont = Some(previous_cont);
+            // What was there for SIGTSTP is the default action, or a handler of a host's own,
+            // which is not called meanwhile (the terminal must be given back first) and is
+            // put back at the end.
+            j.previous_tstp = Some(previous_tstp);
+        }
+    }
+    j.users += 1;
+    true
+}
+
+/// The counterpart of a `watch_job_control` that returned `true`.
+pub(super) fn unwatch_job_control() {
+    let mut j = JOB.lock().unwrap_or_else(PoisonError::into_inner);
+    j.users = j.users.saturating_sub(1);
+    if j.users == 0 {
+        // SAFETY: puts back what was there for SIGTSTP and SIGCONT.
+        unsafe {
+            if let Some(old) = j.previous_tstp.take() {
+                libc::sigaction(libc::SIGTSTP, &old, std::ptr::null_mut());
+            }
+            if let Some(old) = j.previous_cont.take() {
+                libc::sigaction(libc::SIGCONT, &old, std::ptr::null_mut());
+            }
+        }
+        PREVIOUS_CONT.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Stops the process group, as a program that suspends itself does (`kill(0, SIGTSTP)`): its
+/// children in the group stop with it. With the handler of `watch_job_control` the terminal is
+/// given back first; without it the default action stops the process at once. Returns when the
+/// signal has been delivered, which is after the process went on if it stopped.
+pub(super) fn stop_process_group() {
+    // SAFETY: plain system call.
+    unsafe {
+        libc::kill(0, libc::SIGTSTP);
+    }
+}
+
+/// Whether this process's group is the terminal's foreground group. `true` when that cannot be
+/// told (no controlling terminal): nothing is then known to be in the way.
+pub(super) fn in_foreground() -> bool {
+    // SAFETY: plain system calls on descriptor 0.
+    unsafe {
+        let group = libc::tcgetpgrp(libc::STDIN_FILENO);
+        group < 0 || group == libc::getpgrp()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "C" fn hosts_own(_signal: libc::c_int) {}
+
+    /// The action for SIGTSTP now.
+    fn tstp_now() -> usize {
+        // SAFETY: a zeroed `sigaction` is valid to fill; only reads the action.
+        unsafe {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGTSTP, std::ptr::null(), &raw mut now);
+            now.sa_sigaction
+        }
+    }
+
+    #[test]
+    fn the_handler_of_sigtstp_that_was_there_is_put_back_when_job_control_is_not_watched() {
+        let mine = hosts_own as extern "C" fn(libc::c_int) as usize;
+        // SAFETY: a zeroed `sigaction` is valid to fill; the handler does nothing.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = mine;
+            libc::sigemptyset(&raw mut action.sa_mask);
+            libc::sigaction(libc::SIGTSTP, &action, std::ptr::null_mut());
+        }
+        assert!(watch_job_control());
+        assert_eq!(tstp_now(), on_tstp as extern "C" fn(libc::c_int) as usize);
+        unwatch_job_control();
+        assert_eq!(tstp_now(), mine);
+        // SAFETY: back to the default action.
+        unsafe {
+            libc::signal(libc::SIGTSTP, libc::SIG_DFL);
+        }
     }
 }

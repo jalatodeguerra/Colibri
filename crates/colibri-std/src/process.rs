@@ -162,6 +162,7 @@ pub(crate) struct Options {
     pub input: Option<String>,
     pub group: bool,
     pub piped: bool,
+    pub terminal: bool,
 }
 
 value_struct!(Options {
@@ -170,6 +171,7 @@ value_struct!(Options {
     input: Option<String>,
     group: bool,
     piped: bool,
+    terminal: bool,
 });
 
 fn status_code(status: ExitStatus) -> i64 {
@@ -252,6 +254,15 @@ fn command(
             });
         }
     }
+    if opts.terminal {
+        // The terminal is the program's: its own three streams, and the foreground. The caller
+        // holds the terminal hold (`TerminalHold`) for as long as it runs.
+        cmd.stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        terminal_hold::prepare_child(&mut cmd);
+        return cmd;
+    }
     cmd.stdin(if opts.input.is_some() || opts.piped {
         Stdio::piped()
     } else {
@@ -299,6 +310,35 @@ fn check_folder(program: &str, opts: &Options) -> Result<(), TypedError> {
             "cannot run `{program}`: the folder `{cwd}` does not exist"
         )))
     }
+}
+
+/// `terminal` is the program's own use of the terminal, so it excludes what would take a stream
+/// of the program or move it out of the foreground, and it is for the calls that wait for the
+/// program (`run`, `run_with`, ...): the hold on the terminal lasts as long as they do.
+fn check_terminal(program: &str, opts: &Options, waits: bool) -> Result<(), TypedError> {
+    if !opts.terminal {
+        return Ok(());
+    }
+    let clash = if opts.piped {
+        Some("`piped`")
+    } else if opts.input.is_some() {
+        Some("`input`")
+    } else if opts.group {
+        Some("`group`")
+    } else {
+        None
+    };
+    if let Some(clash) = clash {
+        return Err(Kind::InvalidOptions.error(format!(
+            "cannot run `{program}`: `terminal` and {clash} do not go together (`terminal` gives the program this program's own standard streams and its place in the foreground)"
+        )));
+    }
+    if !waits {
+        return Err(Kind::InvalidOptions.error(format!(
+            "cannot run `{program}`: `terminal` is for `run_with` and `run_bytes_with`, which wait for the program: the terminal is the program's only while this one waits"
+        )));
+    }
+    Ok(())
 }
 
 fn start_error(program: &str, e: &std::io::Error) -> TypedError {
@@ -977,6 +1017,13 @@ fn run(
     opts: &Options,
 ) -> Result<Raw, TypedError> {
     check_folder(program, opts)?;
+    check_terminal(program, opts, true)?;
+    // Held until the program has ended (also when this is cancelled and unwinds): nothing here
+    // reads the keys that are meant for it, and Ctrl-C does not end this program too.
+    let _hold = opts.terminal.then(|| {
+        cx.flush_stdout();
+        terminal_hold::TerminalHold::new()
+    });
     let cap = capture_cap(cx);
     let cmd = command(cx, program, args, raw, opts, true);
     let (program_owned, opts) = (program.to_string(), opts.clone());
@@ -2024,6 +2071,7 @@ fn spawn(
     opts: &Options,
 ) -> Result<Child, TypedError> {
     check_folder(&program, opts)?;
+    check_terminal(&program, opts, false)?;
     if opts.piped && opts.input.is_some() {
         return Err(Kind::InvalidOptions.error(format!(
             "cannot run `{program}`: `piped` and `input` both want its standard input (write the input with `Child.stdin()` instead)"
@@ -2068,6 +2116,163 @@ fn spawn(
         watching: AtomicBool::new(false),
         pipe_feeds,
     })
+}
+
+/// What it takes to give the terminal to a program for as long as this program waits for it:
+/// this program does not read standard input, and does not end on the Ctrl-C that is meant for
+/// the program (as `system()` of the C library does).
+mod terminal_hold {
+    use std::process::Command;
+
+    use crate::io::{InputPause, pause_input};
+
+    pub(super) struct TerminalHold {
+        _input: InputPause,
+        _interrupts: sys::Interrupts,
+    }
+
+    impl TerminalHold {
+        pub(super) fn new() -> TerminalHold {
+            // The input is paused before the program starts, and the interrupts are ignored
+            // before it, so that no Ctrl-C comes between the start and the hold.
+            TerminalHold {
+                _interrupts: sys::Interrupts::ignore(),
+                _input: pause_input(),
+            }
+        }
+    }
+
+    /// What the child must do for the terminal to be its own: not ignore what this program
+    /// ignores meanwhile.
+    pub(super) fn prepare_child(cmd: &mut Command) {
+        sys::prepare_child(cmd);
+    }
+
+    #[cfg(unix)]
+    mod sys {
+        use std::process::Command;
+        use std::sync::{Mutex, PoisonError};
+
+        /// How many holds there are, and the actions that the first one replaced.
+        struct Ignored {
+            holds: usize,
+            saved: Option<[libc::sigaction; 2]>,
+        }
+
+        static IGNORED: Mutex<Ignored> = Mutex::new(Ignored {
+            holds: 0,
+            saved: None,
+        });
+
+        const SIGNALS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGQUIT];
+
+        pub(super) struct Interrupts(());
+
+        impl Interrupts {
+            /// SIGINT and SIGQUIT are ignored until the last hold is let go of.
+            pub(super) fn ignore() -> Interrupts {
+                let mut g = IGNORED.lock().unwrap_or_else(PoisonError::into_inner);
+                if g.holds == 0 {
+                    // SAFETY: a zeroed `sigaction` is valid to fill; `SIG_IGN` is a valid action;
+                    // the old actions are written into locals.
+                    unsafe {
+                        let mut ignore: libc::sigaction = std::mem::zeroed();
+                        ignore.sa_sigaction = libc::SIG_IGN;
+                        libc::sigemptyset(&raw mut ignore.sa_mask);
+                        let mut old: [libc::sigaction; 2] = std::mem::zeroed();
+                        for (signal, old) in SIGNALS.into_iter().zip(old.iter_mut()) {
+                            libc::sigaction(signal, &ignore, old);
+                        }
+                        g.saved = Some(old);
+                    }
+                }
+                g.holds += 1;
+                Interrupts(())
+            }
+        }
+
+        impl Drop for Interrupts {
+            fn drop(&mut self) {
+                let mut g = IGNORED.lock().unwrap_or_else(PoisonError::into_inner);
+                g.holds = g.holds.saturating_sub(1);
+                if g.holds == 0
+                    && let Some(old) = g.saved.take()
+                {
+                    // SAFETY: puts back the actions `sigaction` gave.
+                    unsafe {
+                        for (signal, old) in SIGNALS.into_iter().zip(old.iter()) {
+                            libc::sigaction(signal, old, std::ptr::null_mut());
+                        }
+                    }
+                }
+            }
+        }
+
+        /// A signal that is ignored stays ignored over `exec`: the program gets the default
+        /// action back, so that Ctrl-C ends it.
+        pub(super) fn prepare_child(cmd: &mut Command) {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: only `sigaction` and `sigemptyset` run between `fork` and `exec`, and both
+            // are async-signal-safe.
+            unsafe {
+                cmd.pre_exec(|| {
+                    let mut default: libc::sigaction = std::mem::zeroed();
+                    default.sa_sigaction = libc::SIG_DFL;
+                    libc::sigemptyset(&raw mut default.sa_mask);
+                    for signal in SIGNALS {
+                        libc::sigaction(signal, &default, std::ptr::null_mut());
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    mod sys {
+        use std::process::Command;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use windows_sys::Win32::System::Console::{
+            CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler,
+        };
+
+        static HOLDS: AtomicUsize = AtomicUsize::new(0);
+
+        /// Handled before the handlers that were there (the last to be added is called first):
+        /// the console sends Ctrl-C to the program too, and this one does not end.
+        unsafe extern "system" fn swallow(event: u32) -> i32 {
+            i32::from(event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT)
+        }
+
+        pub(super) struct Interrupts(());
+
+        impl Interrupts {
+            pub(super) fn ignore() -> Interrupts {
+                if HOLDS.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // SAFETY: adds a routine that only reads its argument.
+                    unsafe {
+                        SetConsoleCtrlHandler(Some(swallow), 1);
+                    }
+                }
+                Interrupts(())
+            }
+        }
+
+        impl Drop for Interrupts {
+            fn drop(&mut self) {
+                if HOLDS.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    // SAFETY: removes the routine that `ignore` added.
+                    unsafe {
+                        SetConsoleCtrlHandler(Some(swallow), 0);
+                    }
+                }
+            }
+        }
+
+        /// A routine that handles Ctrl-C is not inherited: nothing to undo.
+        pub(super) fn prepare_child(_cmd: &mut Command) {}
+    }
 }
 
 #[cfg(test)]

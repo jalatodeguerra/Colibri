@@ -24,20 +24,21 @@ use unix as sys;
 use windows as sys;
 
 use std::any::TypeId;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 use std::time::{Duration, Instant};
 
 use colibri_runtime::{
-    Cap, Ctx, EnumVariantDesc, Error, FromColibri, HostType, IntoColibri, TypeBuilder, TypeDesc,
-    TypeRegistry, TypedError, Value, Vm,
+    Callback, Cap, Ctx, EnumVariantDesc, Error, FromColibri, HostType, IntoColibri, TypeBuilder,
+    TypeDesc, TypeRegistry, TypedError, Value, Vm,
 };
 
 use crate::errors::error_kind;
 use crate::feed::{self, Fail, Step};
-use crate::io::{Want, process_input};
+use crate::io::{InputPause, Want, pause_input, process_input};
 use crate::needs;
-use decode::{Event, Key, KeyCode, Next, decode};
+use decode::{Event, Key, KeyCode, Next, Reply, decode_with};
 
 error_kind!(
     "term",
@@ -182,9 +183,44 @@ impl IntoColibri for Key {
     }
 }
 
+impl IntoColibri for Reply {
+    fn ty(reg: &mut TypeRegistry) -> TypeDesc {
+        let text = <String as IntoColibri>::ty(reg);
+        let int = <i64 as IntoColibri>::ty(reg);
+        let ints = <Vec<i64> as IntoColibri>::ty(reg);
+        reg.define_data_enum_of(
+            TypeId::of::<Reply>(),
+            "Reply",
+            vec![
+                EnumVariantDesc::positional("Mode", vec![int.clone(), int.clone()]),
+                EnumVariantDesc::positional("KittyFlags", vec![int.clone()]),
+                EnumVariantDesc::positional("DeviceAttributes", vec![ints]),
+                EnumVariantDesc::positional("CursorPosition", vec![int.clone(), int.clone()]),
+                EnumVariantDesc::positional("Osc", vec![int, text.clone()]),
+                EnumVariantDesc::positional("Other", vec![text]),
+            ],
+        )
+    }
+
+    fn into_colibri(self, cx: &mut Ctx<'_>) -> Value {
+        let (index, payload) = match self {
+            Reply::Mode(mode, value) => (0, vec![mode.into_colibri(cx), value.into_colibri(cx)]),
+            Reply::KittyFlags(flags) => (1, vec![flags.into_colibri(cx)]),
+            Reply::DeviceAttributes(list) => (2, vec![list.into_colibri(cx)]),
+            Reply::CursorPosition(row, col) => {
+                (3, vec![row.into_colibri(cx), col.into_colibri(cx)])
+            }
+            Reply::Osc(code, text) => (4, vec![code.into_colibri(cx), text.into_colibri(cx)]),
+            Reply::Other(text) => (5, vec![text.into_colibri(cx)]),
+        };
+        cx.new_variant_payload_of(TypeId::of::<Reply>(), "Reply", index, payload)
+    }
+}
+
 impl IntoColibri for Event {
     fn ty(reg: &mut TypeRegistry) -> TypeDesc {
         let key = <Key as IntoColibri>::ty(reg);
+        let reply = <Reply as IntoColibri>::ty(reg);
         let text = <String as IntoColibri>::ty(reg);
         let int = <i64 as IntoColibri>::ty(reg);
         let flag = <bool as IntoColibri>::ty(reg);
@@ -196,6 +232,8 @@ impl IntoColibri for Event {
                 EnumVariantDesc::positional("Paste", vec![text]),
                 EnumVariantDesc::positional("Resize", vec![int.clone(), int]),
                 EnumVariantDesc::positional("Focus", vec![flag]),
+                EnumVariantDesc::positional("Reply", vec![reply]),
+                EnumVariantDesc::unit("Resumed"),
             ],
         )
     }
@@ -206,6 +244,8 @@ impl IntoColibri for Event {
             Event::Paste(text) => (1, vec![text.into_colibri(cx)]),
             Event::Resize(cols, rows) => (2, vec![cols.into_colibri(cx), rows.into_colibri(cx)]),
             Event::Focus(gained) => (3, vec![gained.into_colibri(cx)]),
+            Event::Reply(reply) => (4, vec![reply.into_colibri(cx)]),
+            Event::Resumed => (5, Vec::new()),
         };
         cx.new_variant_payload_of(TypeId::of::<Event>(), "Event", index, payload)
     }
@@ -226,6 +266,16 @@ struct Mode {
     paste: bool,
     focus: bool,
     kitty: bool,
+    /// How many things have given the terminal back for a while (a `hand_over`, a stop): while
+    /// it is more than 0 the mode and the switches are off, though the flags above say what
+    /// the program wants, and they are taken again when it is 0.
+    away: usize,
+    /// Whether this holds a watch on SIGTSTP and SIGCONT (see `sys::watch_job_control`).
+    job: bool,
+    /// The terminal was given back for a stop (SIGTSTP) and not taken again yet.
+    stopped: bool,
+    /// The size of the terminal when it was stopped.
+    stop_size: Option<(u32, u32)>,
 }
 
 static MODE: Mutex<Mode> = Mutex::new(Mode {
@@ -236,10 +286,43 @@ static MODE: Mutex<Mode> = Mutex::new(Mode {
     paste: false,
     focus: false,
     kitty: false,
+    away: 0,
+    job: false,
+    stopped: false,
+    stop_size: None,
 });
 
-fn mode() -> MutexGuard<'static, Mode> {
-    MODE.lock().unwrap_or_else(PoisonError::into_inner)
+/// The lock of the mode. SIGTSTP is held back on the thread while it holds the lock (or waits
+/// for it): its handler waits for the thread of the signals to give the terminal back, which
+/// takes the lock, so it must not run on the thread that holds it. A stop that comes meanwhile
+/// goes to another thread, or waits until the lock is let go of: it is not lost.
+struct ModeGuard {
+    // Dropped in this order: the lock first, then the signal may come.
+    guard: MutexGuard<'static, Mode>,
+    _stops: sys::StopsHeldBack,
+}
+
+fn mode() -> ModeGuard {
+    let stops = sys::hold_back_stops();
+    let guard = MODE.lock().unwrap_or_else(PoisonError::into_inner);
+    ModeGuard {
+        guard,
+        _stops: stops,
+    }
+}
+
+impl std::ops::Deref for ModeGuard {
+    type Target = Mode;
+
+    fn deref(&self) -> &Mode {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for ModeGuard {
+    fn deref_mut(&mut self) -> &mut Mode {
+        &mut self.guard
+    }
 }
 
 /// The sequences that switch reporting on and off.
@@ -253,8 +336,77 @@ const KITTY_ON: &[u8] = b"\x1b[>1u";
 const KITTY_OFF: &[u8] = b"\x1b[<u";
 
 impl Mode {
+    /// The sequences that put the switches that are on back, and the ones that take them off.
+    fn switches(&self, on: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.paste {
+            out.extend_from_slice(if on { PASTE_ON } else { PASTE_OFF });
+        }
+        if self.focus {
+            out.extend_from_slice(if on { FOCUS_ON } else { FOCUS_OFF });
+        }
+        if self.kitty {
+            out.extend_from_slice(if on { KITTY_ON } else { KITTY_OFF });
+        }
+        out
+    }
+
+    /// Gives the terminal back as it was before raw mode, for a while: the flags stay, so that
+    /// [`Mode::take_back`] puts everything as the program has it.
+    fn give_back(&mut self) {
+        let mut off = Vec::new();
+        // The reverse of the order they were switched on in.
+        if self.kitty {
+            off.extend_from_slice(KITTY_OFF);
+        }
+        if self.focus {
+            off.extend_from_slice(FOCUS_OFF);
+        }
+        if self.paste {
+            off.extend_from_slice(PASTE_OFF);
+        }
+        if !off.is_empty() {
+            let _ = sys::write_tty(&off);
+        }
+        if let Some(saved) = &self.saved {
+            sys::restore(saved);
+        }
+    }
+
+    /// Raw mode and the switches again. The mode that was saved at the first `raw()` stays the
+    /// one to give back at the end: what a program that had the terminal meanwhile left is not.
+    fn take_back(&mut self) {
+        // A terminal that is gone is not an error worth anything.
+        let _again = sys::enter_raw();
+        let on = self.switches(true);
+        if !on.is_empty() {
+            let _ = sys::write_tty(&on);
+        }
+    }
+
     /// Switches off what was switched on and gives the terminal its mode back.
     fn finish(&mut self) {
+        // The terminal was given back already (`give_back`) and is not the program's now: it is
+        // a program's that `hand_over` runs, or this one was stopped and continued in the
+        // background, where a change of the mode would stop it again (SIGTTOU) on its way out.
+        // Nothing is written or set again: what was switched on is off, and the mode is the
+        // saved one.
+        let given_back = std::mem::take(&mut self.away) > 0;
+        self.stopped = false;
+        self.stop_size = None;
+        if std::mem::take(&mut self.job) {
+            sys::unwatch_job_control();
+        }
+        if given_back {
+            self.kitty = false;
+            self.focus = false;
+            self.paste = false;
+            self.saved = None;
+            if std::mem::take(&mut self.watching) {
+                sys::unwatch_resizes();
+            }
+            return;
+        }
         let mut off = Vec::new();
         if std::mem::take(&mut self.kitty) {
             off.extend_from_slice(KITTY_OFF);
@@ -329,6 +481,7 @@ fn enter() -> Result<u64, TypedError> {
         m.saved = Some(saved);
         PENDING.store(0, Ordering::SeqCst);
         m.watching = sys::watch_resizes();
+        m.job = sys::watch_job_control();
     }
     m.depth += 1;
     Ok(m.epoch)
@@ -416,10 +569,92 @@ impl HostType for Raw {
     }
 }
 
+// --- handing the terminal over --------------------------------------------------------------
+
+/// The terminal is given to something else while this lives: input is not read, and when raw
+/// mode is held it and the switches are given back; `Drop` takes them again (also when the
+/// work panicked), and tells of a resize that happened meanwhile.
+struct HandOver {
+    /// The epoch of the raw mode that was given back, if it was.
+    epoch: Option<u64>,
+    size: Option<(u32, u32)>,
+    _pause: InputPause,
+}
+
+impl HandOver {
+    fn begin() -> HandOver {
+        // Before the mode changes: no read of the input is under way once the program starts.
+        let pause = pause_input();
+        let mut m = mode();
+        let mut epoch = None;
+        let mut size = None;
+        if m.depth > 0 {
+            epoch = Some(m.epoch);
+            m.away += 1;
+            if m.away == 1 {
+                size = sys::size();
+                m.give_back();
+            }
+        }
+        HandOver {
+            epoch,
+            size,
+            _pause: pause,
+        }
+    }
+}
+
+impl Drop for HandOver {
+    fn drop(&mut self) {
+        let Some(epoch) = self.epoch else { return };
+        let mut m = mode();
+        // The mode was given back for good meanwhile (the last guard was let go of): nothing to
+        // take again.
+        if m.epoch != epoch || m.away == 0 {
+            return;
+        }
+        m.away -= 1;
+        if m.away > 0 {
+            return;
+        }
+        m.take_back();
+        drop(m);
+        if let Some(before) = self.size
+            && sys::size() != Some(before)
+        {
+            on_resize();
+        }
+    }
+}
+
+/// `term.hand_over(f)`: runs `f` with the terminal given back, then takes it again.
+fn hand_over(cx: &mut Ctx, f: Callback<(), Value>) -> Value {
+    // What the program wrote and has not ended with a newline is on the screen before.
+    cx.flush_stdout();
+    let away = HandOver::begin();
+    let result = f.call(cx, ());
+    // The terminal is the program's again before anything of the outcome is looked at.
+    drop(away);
+    match result {
+        Ok(value) => value,
+        Err(Error::Panic { message, .. }) => cx.raise(message),
+        // A cancel or a limit: the run ends as this function returns, whatever it returns.
+        Err(_) => ().into_colibri(cx),
+    }
+}
+
 // --- resizes ----------------------------------------------------------------------------------
 
 /// A resize that no read has told yet: the columns and rows, packed; 0 for none.
 static PENDING: AtomicU64 = AtomicU64::new(0);
+
+/// A `query` that asked for the cursor's position is waiting: a `CSI 1 ; n R` is then its
+/// reply and not F3 (see `decode`).
+static CPR_EXPECTED: AtomicBool = AtomicBool::new(false);
+
+fn expect_cpr() -> bool {
+    CPR_EXPECTED.load(Ordering::SeqCst)
+}
 
 /// The terminal's size changed (called by the thread that watches for it): remembers it, and
 /// makes a coroutine that waits for an event look again.
@@ -458,15 +693,122 @@ impl Drop for Watching {
     }
 }
 
+// --- stopping and continuing ------------------------------------------------------------------
+
+/// The program was continued and has its terminal again: no read has told yet.
+static RESUMED: AtomicBool = AtomicBool::new(false);
+
+/// How many times the terminal was taken again after a stop.
+#[cfg(unix)]
+static RESUMES: AtomicU64 = AtomicU64::new(0);
+
+/// A SIGTSTP is about to stop the process (called by the thread that watches for signals):
+/// the terminal is given back first.
+#[cfg(unix)]
+pub(crate) fn on_stop() {
+    let mut m = mode();
+    if m.depth > 0 && !m.stopped {
+        m.stopped = true;
+        m.away += 1;
+        if m.away == 1 {
+            m.stop_size = sys::size();
+            m.give_back();
+        }
+    }
+}
+
+/// The process was continued (SIGCONT): the terminal is taken again, when this gave it back for
+/// a stop and the process is in the foreground. A job that was continued in the background
+/// leaves the terminal alone (a change of its modes would be one of the foreground job's, and
+/// the system would stop the process for it): the `fg` that brings it to the front sends
+/// SIGCONT again.
+#[cfg(unix)]
+pub(crate) fn on_continue() {
+    let mut m = mode();
+    if !m.stopped || !sys::in_foreground() {
+        return;
+    }
+    m.stopped = false;
+    m.away = m.away.saturating_sub(1);
+    let back = m.away == 0 && m.depth > 0;
+    if back {
+        m.take_back();
+    }
+    let before = m.stop_size.take();
+    drop(m);
+    if back {
+        RESUMED.store(true, Ordering::SeqCst);
+        if let Some(before) = before
+            && sys::size() != Some(before)
+        {
+            on_resize();
+        }
+    }
+    RESUMES.fetch_add(1, Ordering::SeqCst);
+    if let Some(pump) = crate::io::started_pump() {
+        pump.feed.nudge();
+    }
+}
+
+/// `term.suspend()`: stops the process as Ctrl-Z does and returns when it has been continued.
+#[cfg(unix)]
+fn suspend(cx: &mut Ctx) -> Result<(), TypedError> {
+    // What the program wrote and has not ended with a newline is on the screen before.
+    cx.flush_stdout();
+    let (raw, job) = {
+        let m = mode();
+        (m.depth > 0, m.job)
+    };
+    if raw && !job {
+        // The process was started with SIGTSTP ignored (a background job of a script that has
+        // no job control): no stop can come, and there is nothing to wait for.
+        return Ok(());
+    }
+    let before = RESUMES.load(Ordering::SeqCst);
+    sys::stop_process_group();
+    if raw {
+        // The handler (on some thread) gives the terminal back, stops the process, and when it
+        // goes on the thread of the signals takes the terminal again. A process that was
+        // continued in the background does not take it: it is not waited for.
+        for _ in 0..5000 {
+            if RESUMES.load(Ordering::SeqCst) != before {
+                break;
+            }
+            if mode().stopped && !sys::in_foreground() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The caller redraws as this returns: it has no event to tell of it.
+        RESUMED.store(false, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn suspend(_cx: &mut Ctx) -> Result<(), TypedError> {
+    Err(Kind::Other
+        .error("term.suspend: suspend is not supported on Windows (it has no job control)"))
+}
+
 // --- events -----------------------------------------------------------------------------------
 
 /// What one look at the input found.
 enum Got {
-    Event(Event),
+    /// An event, and whether it is the device attributes reply to a query that gave up on it
+    /// (see [`OWED`]).
+    Event(Event, bool),
     /// The input starts a sequence that may be a key press by itself: wait a moment.
     Short,
     /// It starts one that is not: wait for the rest as long as it takes.
     Long,
+}
+
+/// Events that were read while a `query` waited for its replies, and are for the next reads.
+static QUEUE: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
+
+fn queue() -> MutexGuard<'static, VecDeque<Event>> {
+    QUEUE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn read_event(cx: &mut Ctx) -> Result<Event, TypedError> {
@@ -478,6 +820,25 @@ fn read_event(cx: &mut Ctx) -> Result<Event, TypedError> {
         ));
     };
     let _watching = Watching::new();
+    match next_event(cx, pump, None, false)? {
+        Some((event, _)) => Ok(event),
+        None => Err(Kind::Other.error("term.read_event: the wait ended with no event")),
+    }
+}
+
+/// The next event, or `None` when `deadline` comes first; with it, whether it is the reply to
+/// the device attributes query of an earlier `query` that gave up on it. `querying`: this is
+/// the read of the `query` that waits. Any other read waits while a query does: the replies
+/// are the query's.
+fn next_event(
+    cx: &mut Ctx,
+    pump: &'static crate::io::Pump,
+    deadline: Option<Instant>,
+    querying: bool,
+) -> Result<Option<(Event, bool)>, TypedError> {
+    let past = || deadline.is_some_and(|d| Instant::now() >= d);
+    // How long a wait for the input may take at most: until the deadline.
+    let overall = || deadline.map(|d| (d.saturating_duration_since(Instant::now()), d));
     let timed_out = std::cell::Cell::new(false);
     let map = |fail: Fail| match fail {
         Fail::Closed => Kind::EndOfInput.error("standard input ended"),
@@ -492,16 +853,32 @@ fn read_event(cx: &mut Ctx) -> Result<Event, TypedError> {
     // `short`: a sequence that may be a key press by itself waits (this read has a deadline);
     // `over`: that wait is over, and such a sequence is not waited for any more.
     let step = |g: &mut feed::Inner, short: bool, over: bool| -> Result<Step<Got>, Fail> {
+        // The query that waits reads everything until it ends (and then nudges the feed).
+        if !querying && QUERYING.load(Ordering::SeqCst) {
+            return Ok(Step::Wait);
+        }
+        // What a `query` read ahead of the program comes first. Not for a query: they are
+        // older than it (replies to an earlier one among them).
+        if !querying && let Some(event) = queue().pop_front() {
+            return Ok(Step::Done(Got::Event(event, false)));
+        }
+        if RESUMED.swap(false, Ordering::SeqCst) {
+            return Ok(Step::Done(Got::Event(Event::Resumed, false)));
+        }
         if let Some((cols, rows)) = take_resize() {
-            return Ok(Step::Done(Got::Event(Event::Resize(cols, rows))));
+            return Ok(Step::Done(Got::Event(Event::Resize(cols, rows), false)));
         }
         // At the end of the input what is left is read as it is.
         let mut flush = g.is_ended();
         loop {
-            match decode(g.available(), flush) {
+            match decode_with(g.available(), flush, expect_cpr()) {
                 Next::Event(n, event) => {
                     g.take(n);
-                    return Ok(Step::Done(Got::Event(event)));
+                    let stale = matches!(event, Event::Reply(Reply::DeviceAttributes(_)))
+                        && OWED
+                            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                            .is_ok();
+                    return Ok(Step::Done(Got::Event(event, stale)));
                 }
                 Next::Skip(n) => {
                     g.take(n);
@@ -533,25 +910,199 @@ fn read_event(cx: &mut Ctx) -> Result<Event, TypedError> {
     };
     let mut short = false;
     loop {
-        let limit = short.then(|| {
+        let esc = short.then(|| {
             let at = Instant::now();
             (ESC_WAIT, at.checked_add(ESC_WAIT).unwrap_or(at))
         });
+        // The wait for the rest of a key sequence, or the deadline, whichever is first.
+        let limit = match (esc, overall()) {
+            (Some(a), Some(b)) => Some(if a.1 <= b.1 { a } else { b }),
+            (a, b) => a.or(b),
+        };
         let looked = feed::read_with_limit(cx, &pump.feed, &map, limit, |g| step(g, short, false));
         match looked {
-            Ok(Got::Event(event)) => return Ok(event),
+            Ok(Got::Event(event, stale)) => return Ok(Some((event, stale))),
             Ok(Got::Short) => short = true,
             Ok(Got::Long) => short = false,
             Err(_) if timed_out.get() => {
                 timed_out.set(false);
+                if past() {
+                    return Ok(None);
+                }
                 // Nothing more came: what there is is what it is (an `Esc`, and what follows),
                 // unless it has turned into something that is waited for as long as it takes.
-                match feed::read_with(cx, &pump.feed, &map, |g| step(g, false, true))? {
-                    Got::Event(event) => return Ok(event),
-                    _ => short = false,
+                match feed::read_with_limit(cx, &pump.feed, &map, overall(), |g| {
+                    step(g, false, true)
+                }) {
+                    Ok(Got::Event(event, stale)) => return Ok(Some((event, stale))),
+                    Ok(_) => short = false,
+                    Err(_) if timed_out.get() => {
+                        timed_out.set(false);
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e),
                 }
             }
             Err(e) => return Err(e),
+        }
+    }
+}
+
+/// A `query` is waiting (only one at a time: two would read each other's replies).
+static QUERYING: AtomicBool = AtomicBool::new(false);
+
+/// The device attributes replies that a `query` gave up on (it timed out, or was cancelled)
+/// and that may still come: a later query must not take one for its own, nor the replies
+/// before it for its own replies. One that never comes (a program that `hand_over` ran read
+/// it) is taken off by the next query that times out after it took a reply for it.
+static OWED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Holds the right to query, and the events read meanwhile that the program has not seen: both
+/// are given up when this is dropped, also when the coroutine is cancelled.
+struct Querying {
+    /// For the program's next reads, in the order they came.
+    held: Vec<Event>,
+    /// What came since the query was written (or since the last stale device attributes
+    /// reply), in order: the query's replies, and the keys and other events typed meanwhile.
+    arrived: Vec<Event>,
+    /// What came before the last device attributes reply that was taken for an earlier
+    /// query's, and that reply at the end. When no other comes before the timeout, it was this
+    /// query's own (the earlier one's never came), and so are the replies before it.
+    taken_for_earlier: Option<Vec<Event>>,
+    /// The query and its device attributes query were written.
+    written: bool,
+    /// Its device attributes reply came.
+    answered: bool,
+}
+
+impl Querying {
+    fn start(cpr: bool) -> Option<Querying> {
+        if QUERYING.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        CPR_EXPECTED.store(cpr, Ordering::SeqCst);
+        Some(Querying {
+            held: Vec::new(),
+            arrived: Vec::new(),
+            taken_for_earlier: None,
+            written: false,
+            answered: false,
+        })
+    }
+
+    /// The query's replies; the other events are kept for the program.
+    fn replies(&mut self) -> Vec<Reply> {
+        let mut replies = Vec::new();
+        for event in self.arrived.drain(..) {
+            match event {
+                Event::Reply(reply) => replies.push(reply),
+                other => self.held.push(other),
+            }
+        }
+        replies
+    }
+}
+
+impl Drop for Querying {
+    fn drop(&mut self) {
+        CPR_EXPECTED.store(false, Ordering::SeqCst);
+        if self.written && !self.answered {
+            OWED.fetch_add(1, Ordering::SeqCst);
+        }
+        // What a cancelled query had read is the program's, its replies as `Event.Reply`;
+        // after what was queued already, which the query left alone: that came earlier.
+        let earlier = self.taken_for_earlier.take().unwrap_or_default();
+        queue().extend(
+            self.held
+                .drain(..)
+                .chain(earlier)
+                .chain(self.arrived.drain(..)),
+        );
+        QUERYING.store(false, Ordering::SeqCst);
+        // Whoever waits for an event looks again.
+        if let Some(pump) = crate::io::started_pump() {
+            pump.feed.nudge();
+        }
+    }
+}
+
+/// The primary device attributes query: every terminal answers it, and in order, so its reply
+/// comes after the replies to the queries before it.
+const DA1: &str = "\x1b[c";
+
+fn query(cx: &mut Ctx, seq: &str, timeout: f64) -> Result<Vec<Reply>, TypedError> {
+    let Some(limit) = Duration::try_from_secs_f64(timeout)
+        .ok()
+        .and_then(|d| Instant::now().checked_add(d))
+    else {
+        return Err(Kind::Other.error(format!(
+            "term.query: {timeout} is not a number of seconds (it must be finite and not negative)"
+        )));
+    };
+    let Some(pump) = process_input(cx) else {
+        return Err(Kind::NotATerminal.error(
+            "term.query: this program has no terminal input of its own (its input was given by the host)",
+        ));
+    };
+    if mode().depth == 0 {
+        return Err(Kind::NotRaw.error(
+            "term.query: the terminal is not in raw mode (call term.raw() first): a reply would be echoed and wait for a line end",
+        ));
+    }
+    // What was written without a newline comes before the query.
+    cx.flush_stdout();
+    let Some(mut querying) = Querying::start(seq.contains("6n")) else {
+        return Err(Kind::Other.error("term.query: another query is waiting for its replies"));
+    };
+    let mut text = Vec::with_capacity(seq.len() + DA1.len());
+    text.extend_from_slice(seq.as_bytes());
+    text.extend_from_slice(DA1.as_bytes());
+    sys::write_tty(&text).map_err(|e| {
+        Kind::NotATerminal.error(format!(
+            "term.query: cannot write to the terminal: {}",
+            crate::fs::reason(&e)
+        ))
+    })?;
+    querying.written = true;
+    let _watching = Watching::new();
+    loop {
+        match next_event(cx, pump, Some(limit), true)? {
+            // The answer to an earlier query that gave up on it: what came before it was that
+            // query's, and is for the program to read as events.
+            // (Unless no other comes: see `None`.)
+            Some((stale @ Event::Reply(Reply::DeviceAttributes(_)), true)) => {
+                if let Some(earlier) = querying.taken_for_earlier.take() {
+                    querying.held.extend(earlier);
+                }
+                let mut before = std::mem::take(&mut querying.arrived);
+                before.push(stale);
+                querying.taken_for_earlier = Some(before);
+            }
+            // The answer to the last query: what came before it is what the terminal knows.
+            Some((Event::Reply(Reply::DeviceAttributes(_)), false)) => {
+                querying.answered = true;
+                if let Some(earlier) = querying.taken_for_earlier.take() {
+                    querying.held.extend(earlier);
+                }
+                return Ok(querying.replies());
+            }
+            None => {
+                // The terminal answers in order, and the answer to this query never came after
+                // the one that was taken for an earlier query's: that was this query's, and
+                // the earlier one's will not come (it is no longer counted). What came after it
+                // is for the program, replies as `Event.Reply`. Without this, every later
+                // query would take its own answer for an earlier one's.
+                if let Some(mut own) = querying.taken_for_earlier.take() {
+                    own.pop();
+                    querying.answered = true;
+                    let after = std::mem::replace(&mut querying.arrived, own);
+                    let replies = querying.replies();
+                    querying.held.extend(after);
+                    return Ok(replies);
+                }
+                return Ok(querying.replies());
+            }
+            Some((event, _)) => querying.arrived.push(event),
         }
     }
 }
@@ -566,6 +1117,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     Kind::declare(vm)?;
     let mut m = vm.std_module("term");
     m.register_type::<Stream>()?;
+    m.register_type::<Reply>()?;
     m.register_type::<Event>()?;
     m.register_type::<Raw>()?;
     // Whether the stream is a terminal (a console on Windows), so that a program writes plain
@@ -605,6 +1157,16 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         }),
     )?;
     needs(Cap::Os, m.register_fn_named("read_event", [], read_event))?;
+    needs(Cap::Os, m.register_fn_named("hand_over", ["f"], hand_over))?;
+    needs(Cap::Os, m.register_fn_named("suspend", [], suspend))?;
+    needs(
+        Cap::Os,
+        m.register_fn_named(
+            "query",
+            ["seq", "timeout"],
+            |cx: &mut Ctx, seq: String, timeout: f64| query(cx, &seq, timeout),
+        ),
+    )?;
     for (name, which, on) in [
         ("enable_paste", Toggle::Paste, true),
         ("disable_paste", Toggle::Paste, false),
@@ -619,4 +1181,35 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// Whether SIGTSTP is blocked on the calling thread.
+    fn stops_blocked() -> bool {
+        // SAFETY: a zeroed set is valid to fill; only reads this thread's mask.
+        unsafe {
+            let mut now: libc::sigset_t = std::mem::zeroed();
+            libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &raw mut now);
+            libc::sigismember(&raw const now, libc::SIGTSTP) == 1
+        }
+    }
+
+    #[test]
+    fn a_stop_is_held_back_on_the_thread_that_holds_the_mode_and_only_then() {
+        // On a thread of its own, whose mask nothing else has touched.
+        std::thread::spawn(|| {
+            assert!(!stops_blocked());
+            let m = mode();
+            // The handler of SIGTSTP waits for the thread that takes this lock: it must not
+            // run here.
+            assert!(stops_blocked());
+            drop(m);
+            assert!(!stops_blocked());
+        })
+        .join()
+        .unwrap();
+    }
 }

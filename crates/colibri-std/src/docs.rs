@@ -1101,7 +1101,7 @@ const PROCESS: Table = &[
     ),
     (
         "Error.InvalidOptions",
-        "Options that do not go together: `piped` and `input` both ask for the program's standard input.",
+        "Options that do not go together: `piped` and `input` both ask for the program's standard input, and `terminal` does not go with `piped`, `input` or `group` (or with `spawn_with`).",
     ),
     (
         "Error.NotPiped",
@@ -1279,12 +1279,16 @@ const PROCESS: Table = &[
         "Start the program in a session and process group of its own (Unix), so that `Child.kill`, dropping the `Child` and cancelling the coroutine that waits in `run` end it together with everything it started, `sh -c 'a; b &'` included, also a background job that outlives the program itself while it holds the output pipes. The default is `false`: the program stays in the group and session of this one, so Ctrl-C at the terminal reaches it, and only the program itself is ended. A `group` program does not get the terminal's Ctrl-C and has no controlling terminal (as with Python's `start_new_session`): one that opens `/dev/tty` fails instead of hanging. Under `colibri run` (a program that embeds the language keeps its signals and ends the children itself), when SIGINT or SIGTERM ends this program, the groups of its live `group` children are killed first (the program may also ask for the signal with `os.interrupted` and end them itself). Programs that leave the group on their own (a daemon that calls `setsid`), and members left over once the pipes were closed and the program was collected, are out of reach. On Windows this has no effect yet and only the program itself is ended. `Options` gained this field: build one with `options()`, a literal `Options { ... }` must name `group` too.",
     ),
     (
+        "Options.terminal",
+        "Give the program this program's own terminal (Unix: its standard input, output and error are ours, it is in the foreground, and Ctrl-C and Ctrl-\\ reach it and not this program, which waits): for an editor or a pager. The terminal must be in the mode the program expects: call it inside `term.hand_over`, which gives the terminal back for its length. For `run_with` and `run_bytes_with` only (the terminal is the program's while this one waits), and it does not go with `input`, `piped` or `group`. `Options` gained this field: build one with `options()`; a literal `Options { ... }` must name `terminal` too.",
+    ),
+    (
         "Options.piped",
         "Keep the program's standard input, output and error open as handles, for talking to a program that stays alive (a language server, an MCP server): `Child.stdin()`, `Child.stdout()` and `Child.stderr()`. `spawn_with` only: `run` collects everything anyway. It is an error (`Error.InvalidOptions`) together with `input`. `Options` gained this field: build one with `options()`, a literal `Options { ... }` must name `piped` too.",
     ),
     (
         "options",
-        "Empty `Options`: no folder, no extra variables, no input, no group, not piped.",
+        "Empty `Options`: no folder, no extra variables, no input, no group, not piped, not on the terminal.",
     ),
     (
         "run",
@@ -2118,6 +2122,42 @@ const TERM: Table = &[
         "The terminal gained (`true`) or lost (`false`) the focus. Only after `enable_focus`.",
     ),
     (
+        "Event.Reply",
+        "The terminal's answer to a query that nobody is waiting for: a program that wrote a query with `io.write` (or a query that `query` gave up on, and whose reply came late) reads the reply here instead of losing it. While a `query` waits, its replies go to it and are not events.",
+    ),
+    (
+        "Event.Resumed",
+        "The program was stopped (SIGTSTP: Ctrl-Z in a shell with job control, `kill -TSTP`) and has been continued in the foreground. (SIGSTOP, from `kill -STOP`, cannot be handled: the terminal stays in raw mode while the program is stopped, and no event is told.) Raw mode and what was switched on (paste, focus, Kitty keys) are as they were, and the screen may not be: redraw it, and call `size()` when the size matters (a `Resize` comes too when it changed). `suspend` does not tell this event: it returns.",
+    ),
+    (
+        "Reply",
+        "What a terminal answered to a query, decoded; from `query` and `Event.Reply`. A reply that has no variant of its own is `Other`, with the whole sequence as text.",
+    ),
+    (
+        "Reply.Mode",
+        "The answer to a mode query (`CSI ? mode $ p`): the mode, and its state: 0 not known, 1 set, 2 reset, 3 set for good, 4 reset for good.",
+    ),
+    (
+        "Reply.KittyFlags",
+        "The flags of the Kitty keyboard protocol in force (the answer to `CSI ? u`).",
+    ),
+    (
+        "Reply.DeviceAttributes",
+        "The primary device attributes (the answer to `CSI c`): the terminal's class and the features it lists. `query` ends its list with this one's arrival and leaves it out of the list.",
+    ),
+    (
+        "Reply.CursorPosition",
+        "The cursor's row and column, 1-based (the answer to `CSI 6 n`). In `query` with `6n` in its text a `CSI 1 ; n R` is this and not the key F3 with a modifier; outside one it is the key.",
+    ),
+    (
+        "Reply.Osc",
+        "An operating system command that the terminal sent back: its number and its text, without the introducer and the terminator (`11` and `rgb:0000/0000/0000` for the background colour).",
+    ),
+    (
+        "Reply.Other",
+        "Another reply, as the text of the whole sequence (the escape bytes included): a DCS or APC string, or a CSI the decoder has no meaning for.",
+    ),
+    (
         "Raw",
         "Raw mode, held for as long as this value lives: dropping it (the script lets go of the last reference) or calling `restore` gives the terminal its mode back, unless another `Raw` still holds it (the outermost one restores). The mode is also given back, and what was switched on is switched off, when the program ends in any way (the end of `main`, `os.exit`, a panic) and, in `colibri run`, before a SIGTERM, SIGHUP or SIGINT ends the process.",
     ),
@@ -2139,7 +2179,19 @@ const TERM: Table = &[
     ),
     (
         "read_event",
-        "Waits for the next event: a key, a paste, a resize or a focus change. Only the coroutine that calls it waits, and a cancel of it takes no input with it, so a timeout is a coroutine that is cancelled when a timer ends first (see the sample). It reads the same standard input as `io.read_line`, one reader for both, in order: what one does not take is there for the other. It works without raw mode too (a terminal then gives a line at a time). `Error.EndOfInput` when standard input ends. A key sequence that this does not know is dropped.",
+        "Waits for the next event: a key, a paste, a resize, a focus change, a reply of the terminal that no `query` waits for, or the continue after a stop (`Event.Resumed`). Only the coroutine that calls it waits, and a cancel of it takes no input with it, so a timeout is a coroutine that is cancelled when a timer ends first (see the sample). It reads the same standard input as `io.read_line`, one reader for both, in order: what one does not take is there for the other. It works without raw mode too (a terminal then gives a line at a time). `Error.EndOfInput` when standard input ends. A key sequence that this does not know is dropped.",
+    ),
+    (
+        "query",
+        "Writes `seq` (a query: `\\u{1b}[?2026$p`, `\\u{1b}]11;?\\u{1b}\\\\`, `\\u{1b}[6n`, ...) to the terminal and gives the replies that come within `timeout` seconds, in order, as `Reply` values. The query is followed by one for the primary device attributes, which every terminal answers, in order: its reply ends the wait early, so a terminal that does not know the query costs no time and gives an empty list, and only one that says nothing at all makes the call wait for the whole `timeout`. Keys typed meanwhile are kept for `read_event`, in order. Needs raw mode (`Error.NotRaw`) and the terminal for input (`Error.NotATerminal`); one query waits at a time (a second is an error), and only the coroutine that calls it waits; a `read_event` in another coroutine waits until the query is over, so the replies are the query's. A cancel of it takes nothing with it: what it had read is for `read_event`. Replies that come after the query gave up (a timeout, a cancel) are not taken for the next query's: they come as `Event.Reply`. If they never come (a program that `hand_over` ran read them), the next query waits for its whole `timeout` once and then takes the answer it got for its own.",
+    ),
+    (
+        "hand_over",
+        "Runs `f` with the terminal given back and returns what it returns: raw mode and what was switched on are off, the terminal has the mode it had before `raw()`, and nobody reads the input, so that a program run inside `f` (an editor, `less`, a pager; see `process.Options.terminal`) owns the keys. When `f` ends, by returning or by a panic (which goes on after the terminal is taken again), raw mode and the switches are as they were, and the program redraws. Other coroutines that read events wait for the end of it and get none of what was typed meanwhile. Outside raw mode `f` just runs. A cancel of the coroutine ends `f` as it ends any other function.",
+    ),
+    (
+        "suspend",
+        "Stops the program as Ctrl-Z does and returns when it has been continued: the terminal is given back (the mode, the switches, the size) before the stop and taken again after the continue (`fg` in a shell), so the shell has an ordinary terminal while the program sleeps. Continued in the background (`bg`), it returns without the terminal, which is not the program's then, and `read_event` tells `Event.Resumed` when the program is brought to the foreground and has it again. In raw mode Ctrl-Z is a key, so a program that wants the usual behaviour calls this when it sees it. It tells no `Event.Resumed`: the caller redraws as it returns. Outside raw mode the program is stopped as it would be anyway. A program whose process group no shell looks after (started by a program without job control: the group is orphaned) is not stopped, as the system drops the signal, and a program started with SIGTSTP ignored is not either: then the call returns at once. On Windows, which has no job control, it is an error.",
     ),
     (
         "enable_paste",
