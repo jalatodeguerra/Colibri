@@ -20,7 +20,7 @@ fn work() {
         wait(0.0125)
         print("first defer end")
     }
-    wait(0.5)
+    wait(0.125)
 }
 
 fn main() {

@@ -4,7 +4,7 @@ fn work() {
         wait(0.003125)
         print("defer end")
     }
-    wait(0.5)
+    wait(0.125)
 }
 
 fn main() {

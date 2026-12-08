@@ -10,16 +10,16 @@ fn work(slot: Slot) {
     defer print("after")
     defer {
         print("defer start")
-        wait(0.5)
+        wait(0.125)
         print("defer end")
     }
-    wait(0.0625)
+    wait(0.015625)
     // Starting a coroutine runs it at once, on top of this one: both cancels find `work`
     // running. The first ends the next pause and starts the unwinding; the second is not lost,
     // and cuts the pause of the `defer` as a second cancel of a waiting coroutine does.
     go cancel_twice(slot)
     print("cancels sent")
-    wait(0.5)
+    wait(0.125)
     print("not reached")
 }
 

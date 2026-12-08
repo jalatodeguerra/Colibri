@@ -21,7 +21,8 @@ fn work(c: Channel[int], s: Signal, d: Door) {
 }
 
 fn main() {
-    let c = Channel[int](1)
+    // Room for both values, so that main never waits on the channel.
+    let c = Channel[int](2)
     let s = Signal()
     let d = Door {}
     let h = go work(c, s, d)
@@ -40,6 +41,12 @@ fn main() {
     print("done {h.done()}")
     task.tick(0.03125)
     print("done {h.done()}")
+    task.tick(0.03125)
+    print("done {h.done()}")
+    // It ended: these cancels do nothing here (they keep a mutated copy of this program, whose
+    // `defer` waits for what never comes, from waiting for ever).
+    h.cancel()
+    h.cancel()
     print("{h.join_result()}")
 }
 
@@ -55,4 +62,5 @@ fn main() {
 // expect: helper ends
 // expect: done false
 // expect: joined
+// expect: done true
 // expect: err(the coroutine `work` was cancelled)
