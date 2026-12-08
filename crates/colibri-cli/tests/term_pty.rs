@@ -18,7 +18,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::mpsc::{Receiver, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The longest a test waits for something that has to happen; only a failure waits this long.
 const EVENT: Duration = Duration::from_secs(60);
@@ -195,8 +195,9 @@ impl Pty {
     /// Waits for the shell to report a line that starts with `prefix`; gives the line.
     fn status_until(&mut self, prefix: &str) -> String {
         let status = self.status.as_ref().expect("a shell");
+        let limit = Instant::now() + EVENT;
         loop {
-            match status.recv_timeout(EVENT) {
+            match status.recv_timeout(limit.saturating_duration_since(Instant::now())) {
                 Ok(line) if line.starts_with(prefix) => return line,
                 Ok(_) => {}
                 Err(_) => {
@@ -224,8 +225,14 @@ impl Pty {
     /// Reads what the program wrote until `text` is in it (lines end with `\r\n` on a terminal;
     /// they are `\n` here), and gives everything so far.
     fn until(&mut self, text: &str) -> String {
+        // One limit for the whole wait: a program that keeps writing (a heartbeat) must not
+        // keep a test waiting for what never comes.
+        let limit = Instant::now() + EVENT;
         while !self.seen.contains(text) {
-            match self.output.recv_timeout(EVENT) {
+            match self
+                .output
+                .recv_timeout(limit.saturating_duration_since(Instant::now()))
+            {
                 Ok(piece) => self
                     .seen
                     .push_str(&String::from_utf8_lossy(&piece).replace("\r\n", "\n")),
@@ -240,8 +247,12 @@ impl Pty {
 
     /// Reads what the program wrote until `text` is in it `n` times.
     fn until_count(&mut self, text: &str, n: usize) -> String {
+        let limit = Instant::now() + EVENT;
         while self.seen.matches(text).count() < n {
-            match self.output.recv_timeout(EVENT) {
+            match self
+                .output
+                .recv_timeout(limit.saturating_duration_since(Instant::now()))
+            {
                 Ok(piece) => self
                     .seen
                     .push_str(&String::from_utf8_lossy(&piece).replace("\r\n", "\n")),
@@ -697,13 +708,17 @@ fn main() {
 impl Pty {
     /// Reads until `text` has come after the first `marker`.
     fn until_after(&mut self, marker: &str, text: &str) {
+        let limit = Instant::now() + EVENT;
         loop {
             if let Some(at) = self.seen.find(marker)
                 && self.seen[at..].contains(text)
             {
                 return;
             }
-            match self.output.recv_timeout(EVENT) {
+            match self
+                .output
+                .recv_timeout(limit.saturating_duration_since(Instant::now()))
+            {
                 Ok(piece) => self
                     .seen
                     .push_str(&String::from_utf8_lossy(&piece).replace("\r\n", "\n")),
