@@ -1,0 +1,27 @@
+class Slot { co: Coroutine[()]? = none }
+
+fn quitter(slot: Slot) {
+    defer {
+        print("cleanup start")
+        wait(0.0625)
+        print("cleanup end")
+    }
+    wait(0.0625)
+    slot.co.expect("handle").cancel()
+    print("not reached")
+}
+
+fn main() {
+    let slot = Slot {}
+    slot.co = some(go quitter(slot))
+    wait(0.09375)
+    print("main: done {slot.co.expect("handle").done()}")
+    wait(0.1)
+    print("main: done {slot.co.expect("handle").done()}")
+}
+
+// A coroutine that cancels itself stops at once and its defers wait as for any cancel.
+// expect: cleanup start
+// expect: main: done false
+// expect: cleanup end
+// expect: main: done true

@@ -1,0 +1,26 @@
+let never = Signal()
+
+fn work(tag: str) {
+    defer {
+        print("defer {tag} start")
+        wait(0.1)
+        print("defer {tag} end")
+    }
+    wait_for(never)
+}
+
+fn main() {
+    let a = go work("a")
+    let b = go work("b")
+    wait(0.0625)
+    a.cancel()
+    b.cancel()
+    print("main returns")
+}
+
+// After `main` returns the run lasts until the cleanups are over, like for any coroutine.
+// expect: defer a start
+// expect: defer b start
+// expect: main returns
+// expect: defer a end
+// expect: defer b end

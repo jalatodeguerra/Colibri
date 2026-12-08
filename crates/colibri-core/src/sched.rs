@@ -167,6 +167,11 @@ pub(crate) struct SchedScope {
     signaled: Vec<u64>,
 }
 
+/// Whether the pauses of the `defer`s of a cancelled coroutine really pause (`wait`, a read, a
+/// subprocess, a channel): the cancel that started the unwinding does not interrupt them. With
+/// `false` they end at their first pause, as they did before. One place to change the policy.
+pub const DEFERS_PAUSE: bool = true;
+
 /// The per-`Core` coroutine scheduler.
 #[doc(hidden)]
 pub struct Scheduler {
@@ -326,7 +331,17 @@ impl Scheduler {
         let Some(idx) = self.find(id) else {
             return Err(Cancelled);
         };
-        if fiber.cancelling || self.entries[idx].cancel_requested {
+        // The policy for a pause in the `defer`s of a cancelled coroutine ([`DEFERS_PAUSE`]):
+        // the first cancel starts the unwinding and the pauses of its `defer`s are not
+        // interrupted by it; each further cancel cuts one pause (the one that waits, or the next
+        // one if the coroutine is running), which ends that deferred block, and the unwinding
+        // goes on to the next `defer`.
+        let requested = std::mem::take(&mut self.entries[idx].cancel_requested);
+        if fiber.cancelling {
+            if requested || !DEFERS_PAUSE {
+                return Err(Cancelled);
+            }
+        } else if requested {
             fiber.cancelling = true;
             return Err(Cancelled);
         }

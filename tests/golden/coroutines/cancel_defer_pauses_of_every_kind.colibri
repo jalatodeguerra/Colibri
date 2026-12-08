@@ -1,0 +1,60 @@
+let never = Signal()
+
+class Door { open: bool = false }
+
+fn work(c: Channel[int], s: Signal, d: Door) {
+    defer {
+        wait(0.00625)
+        print("waited")
+        wait_for(s)
+        print("signal")
+        print("received {c.recv()}")
+        print("selected {task.select([c], timeout: 0.3125)}")
+        wait_until(fn() => d.open)
+        print("door opened")
+        let t = go fn() {
+            wait(0.00625)
+            print("helper ends")
+        }()
+        t.join()
+        print("joined")
+    }
+    wait_for(never)
+}
+
+fn main() {
+    let c = Channel[int](1)
+    let s = Signal()
+    let d = Door {}
+    let h = go work(c, s, d)
+    task.tick(0.03125)
+    h.cancel()
+    task.tick(0.03125)
+    s.emit()
+    task.tick(0.03125)
+    c.send(1)
+    task.tick(0.03125)
+    c.send(2)
+    task.tick(0.03125)
+    print("done {h.done()}")
+    d.open = true
+    task.tick(0.03125)
+    print("done {h.done()}")
+    task.tick(0.03125)
+    print("done {h.done()}")
+    print("{h.join_result()}")
+}
+
+// Every kind of pause in a `defer` of a cancelled coroutine really pauses: `wait`, `wait_for`,
+// a channel receive, `task.select`, `wait_until` and `join`.
+// expect: waited
+// expect: signal
+// expect: received some(1)
+// expect: selected some((0, some(2)))
+// expect: done false
+// expect: door opened
+// expect: done false
+// expect: helper ends
+// expect: done false
+// expect: joined
+// expect: err(the coroutine `work` was cancelled)

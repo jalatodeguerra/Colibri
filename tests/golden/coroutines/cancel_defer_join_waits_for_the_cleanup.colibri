@@ -1,0 +1,27 @@
+let never = Signal()
+
+fn work() {
+    defer {
+        print("cleanup start")
+        wait(0.0625)
+        print("cleanup end")
+    }
+    wait_for(never)
+}
+
+fn main() {
+    let h = go work()
+    wait(0.00625)
+    h.cancel()
+    print("cancel returned")
+    let r = h.join_result()
+    print("joined after the cleanup: {r}")
+    print("done {h.done()}")
+}
+
+// The handle reports the cancel as before, but only once the cleanup is over.
+// expect: cleanup start
+// expect: cancel returned
+// expect: cleanup end
+// expect: joined after the cleanup: err(the coroutine `work` was cancelled)
+// expect: done true
