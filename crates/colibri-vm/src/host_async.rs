@@ -23,7 +23,7 @@ use colibri_core::sched::{Drive, Wake};
 use colibri_core::value::Value;
 use colibri_syntax::Span;
 
-use crate::fiber::VmFiber;
+use crate::fiber::{VmFiber, frames_in_deferred_code};
 use crate::machine::Machine;
 use crate::run::Exit;
 use crate::stacks::{self, Parked, Step};
@@ -305,7 +305,7 @@ impl Machine {
             .core
             .sched
             .prepare_suspend(id, &mut fiber.state, wake, || {
-                frames.iter().any(|f| f.chunk.in_defer(f.pc))
+                frames_in_deferred_code(frames)
             })
             .is_err()
         {

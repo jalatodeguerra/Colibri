@@ -731,7 +731,8 @@ pub(crate) trait SchedInternal: Engine {
     }
 
     /// Cancels the coroutine `id` (not the running one): a suspended coroutine unwinds at
-    /// once, one that is mid-run higher up the resume chain stops at its next pause.
+    /// once, one that is mid-run higher up the resume chain stops at its next pause. The first
+    /// cancel of a coroutine that is paused in deferred code is only held (see below).
     fn cancel_id(&mut self, id: u64) {
         let s = &mut self.core_mut().sched;
         let Some(idx) = s.find(id) else {

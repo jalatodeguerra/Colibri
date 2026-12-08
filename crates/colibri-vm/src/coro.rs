@@ -33,7 +33,7 @@ use colibri_core::value::Value;
 use colibri_syntax::Span;
 
 use crate::bytecode::{Chunk, JoinKind, PauseKind, Site};
-use crate::fiber::{CoEntry, CoStart, VmFiber};
+use crate::fiber::{CoEntry, CoStart, VmFiber, frames_in_deferred_code};
 use crate::host_async::{Called, HostDest};
 use crate::machine::Machine;
 use crate::run::Exit;
@@ -676,7 +676,7 @@ impl Machine {
             .core
             .sched
             .prepare_suspend(id, &mut fiber.state, wake, || {
-                frames.iter().any(|f| f.chunk.in_defer(f.pc))
+                frames_in_deferred_code(frames)
             })
             .is_err()
         {

@@ -24,6 +24,12 @@ pub(crate) enum FrameKind {
     HostShim,
 }
 
+/// Whether one of `frames` stands inside the body of a `defer` (`VmFiber::in_deferred_code`),
+/// for a caller that holds another part of the fiber borrowed.
+pub(crate) fn frames_in_deferred_code(frames: &[Frame]) -> bool {
+    frames.iter().any(|f| f.chunk.in_defer(f.pc))
+}
+
 /// One call. A frame's registers are `regs[base .. base + chunk.nregs]`; its parameters are the
 /// first `chunk.nparams` of them, which overlap the caller's argument temporaries.
 #[derive(Debug)]
@@ -141,7 +147,7 @@ impl VmFiber {
     /// code that deferred code called. Walks the frames, so it is for the rare moments that ask
     /// (a cancel arrives); the code of a program has no cost for it.
     pub(crate) fn in_deferred_code(&self) -> bool {
-        self.frames.iter().any(|f| f.chunk.in_defer(f.pc))
+        frames_in_deferred_code(&self.frames)
     }
 
     /// Takes the failure the pad of frame `idx` is running for.
