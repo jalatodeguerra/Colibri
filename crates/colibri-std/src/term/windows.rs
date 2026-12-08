@@ -238,3 +238,12 @@ fn poll() {
         }
     }
 }
+
+// --- job control ------------------------------------------------------------------------------
+
+/// Windows has no job control: nothing to watch.
+pub(super) fn watch_job_control() -> bool {
+    false
+}
+
+pub(super) fn unwatch_job_control() {}

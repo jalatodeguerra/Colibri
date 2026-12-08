@@ -34,6 +34,10 @@ struct Pty {
     seen: String,
     /// The mode of the terminal before the program started.
     original: libc::termios,
+    /// Under the shell of the job control tests: what it reports (one line each) and where
+    /// commands for it go.
+    status: Option<Receiver<String>>,
+    control: Option<File>,
 }
 
 fn script(name: &str, source: &str) -> PathBuf {
@@ -43,6 +47,15 @@ fn script(name: &str, source: &str) -> PathBuf {
     let path = dir.join("main.colibri");
     std::fs::write(&path, source).unwrap();
     path
+}
+
+fn pipe() -> (File, File) {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `pipe` fills in the two descriptors, which nothing else owns.
+    unsafe {
+        assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+        (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1]))
+    }
 }
 
 fn window(cols: u16, rows: u16) -> libc::winsize {
@@ -65,6 +78,18 @@ impl Drop for Pty {
 impl Pty {
     /// Starts `source` in a terminal of 80 columns and 24 rows.
     fn start(name: &str, source: &str) -> Pty {
+        Pty::launch(name, source, false)
+    }
+
+    /// Starts `source` as a job of the shell of the job control tests (see `shell_main`): in a
+    /// process group of its own, in the foreground, with a parent in the session that looks
+    /// after it, as a job of a real shell is. A process group that has no such parent is
+    /// orphaned, and the system drops the stop signals that are sent to it.
+    fn start_under_shell(name: &str, source: &str) -> Pty {
+        Pty::launch(name, source, true)
+    }
+
+    fn launch(name: &str, source: &str, under_shell: bool) -> Pty {
         let path = script(name, source);
         let (mut master, mut slave) = (0, 0);
         let mut size = window(80, 24);
@@ -91,9 +116,46 @@ impl Pty {
             t
         };
         let dup = |file: &File| -> OwnedFd { file.try_clone().unwrap().into() };
-        let mut command = Command::new(env!("CARGO_BIN_EXE_colibri"));
+        let mut command;
+        let (mut status, mut control) = (None, None);
+        if under_shell {
+            command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", SHELL_TEST, "--nocapture", "--test-threads=1"])
+                .env(SHELL, &path);
+            // Descriptor 3 is where the shell reports, 4 where it is told what to do.
+            let (report_read, report_write) = pipe();
+            let (told_read, told_write) = pipe();
+            // SAFETY: only `dup2` runs between `fork` and `exec`, on descriptors that are open.
+            unsafe {
+                let (w, r) = (report_write.as_raw_fd(), told_read.as_raw_fd());
+                command.pre_exec(move || {
+                    libc::dup2(w, 3);
+                    libc::dup2(r, 4);
+                    Ok(())
+                });
+            }
+            let (tx, rx) = channel();
+            let mut reading = std::io::BufReader::new(report_read);
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                while std::io::BufRead::read_line(&mut reading, &mut line).is_ok_and(|n| n > 0) {
+                    if tx.send(line.trim_end().to_string()).is_err() {
+                        break;
+                    }
+                    line.clear();
+                }
+            });
+            status = Some(rx);
+            control = Some(told_write);
+            // The shell has its ends; these are closed here with the command.
+            std::mem::forget(report_write);
+            std::mem::forget(told_read);
+        } else {
+            command = Command::new(env!("CARGO_BIN_EXE_colibri"));
+            command.args(["run", path.to_str().unwrap()]);
+        }
         command
-            .args(["run", path.to_str().unwrap()])
             .stdin(dup(&slave))
             .stdout(dup(&slave))
             .stderr(dup(&slave));
@@ -125,7 +187,38 @@ impl Pty {
             output,
             seen: String::new(),
             original,
+            status,
+            control,
         }
+    }
+
+    /// Waits for the shell to report a line that starts with `prefix`; gives the line.
+    fn status_until(&mut self, prefix: &str) -> String {
+        let status = self.status.as_ref().expect("a shell");
+        loop {
+            match status.recv_timeout(EVENT) {
+                Ok(line) if line.starts_with(prefix) => return line,
+                Ok(_) => {}
+                Err(_) => {
+                    let _ = self.child.kill();
+                    panic!("waiting for the shell to report {prefix:?}");
+                }
+            }
+        }
+    }
+
+    /// What the shell has reported that has not been looked at.
+    fn status_pending(&self) -> Vec<String> {
+        self.status.as_ref().expect("a shell").try_iter().collect()
+    }
+
+    /// Tells the shell what to do with its job.
+    fn tell_shell(&mut self, command: &str) {
+        let control = self.control.as_mut().expect("a shell");
+        control
+            .write_all(format!("{command}\n").as_bytes())
+            .unwrap();
+        control.flush().unwrap();
     }
 
     /// Reads what the program wrote until `text` is in it (lines end with `\r\n` on a terminal;
@@ -139,6 +232,25 @@ impl Pty {
                 Err(_) => {
                     let _ = self.child.kill();
                     panic!("waiting for {text:?} in the output, got {:?}", self.seen);
+                }
+            }
+        }
+        self.seen.clone()
+    }
+
+    /// Reads what the program wrote until `text` is in it `n` times.
+    fn until_count(&mut self, text: &str, n: usize) -> String {
+        while self.seen.matches(text).count() < n {
+            match self.output.recv_timeout(EVENT) {
+                Ok(piece) => self
+                    .seen
+                    .push_str(&String::from_utf8_lossy(&piece).replace("\r\n", "\n")),
+                Err(_) => {
+                    let _ = self.child.kill();
+                    panic!(
+                        "waiting for {n} of {text:?} in the output, got {:?}",
+                        self.seen
+                    );
                 }
             }
         }
@@ -1151,4 +1263,228 @@ fn main() {
     let seen = pty.until("reader: key Char('z') c=false a=false s=false\n");
     assert!(!seen.contains("reader: key Char('h')"), "{seen:?}");
     assert!(pty.wait().success());
+}
+
+// --- stopping and continuing ---------------------------------------------------------------------
+
+const SHELL: &str = "COLIBRI_TERM_JOB_SHELL";
+/// The test that is the shell when `SHELL` is set, and does nothing when it is not.
+const SHELL_TEST: &str = "the_shell_of_the_job_control_tests";
+
+/// Writes a line to the test (descriptor 3).
+fn report(line: &str) {
+    let text = format!("{line}\n");
+    // SAFETY: writes from a live buffer to a descriptor the test gave this process.
+    unsafe {
+        libc::write(3, text.as_ptr().cast(), text.len());
+    }
+}
+
+/// A job control shell, as small as it can be: it runs `colibri run script` as a job of its own
+/// (a process group of its own that has the terminal), reports when the job stops, continues
+/// and ends, takes the terminal back for itself when the job stops, and does what the test tells
+/// it on descriptor 4: `cont` (`fg`: the job gets the terminal and SIGCONT), `bg` (SIGCONT only),
+/// `tstp` (what Ctrl-Z does: SIGTSTP to the job's group).
+fn shell_main(script: std::ffi::OsString) -> ! {
+    // SAFETY: plain signal dispositions; a shell ignores the signals of job control, which it
+    // gives the job back as they were (the default) before it starts it.
+    unsafe {
+        for signal in [libc::SIGTTOU, libc::SIGTTIN, libc::SIGTSTP] {
+            libc::signal(signal, libc::SIG_IGN);
+        }
+    }
+    let mut command = Command::new(env!("CARGO_BIN_EXE_colibri"));
+    command.arg("run").arg(script);
+    // SAFETY: only async-signal-safe calls run between `fork` and `exec`.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setpgid(0, 0);
+            libc::tcsetpgrp(0, libc::getpid());
+            for signal in [libc::SIGTTOU, libc::SIGTTIN, libc::SIGTSTP] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn().expect("the colibri binary runs");
+    let job = child.id() as libc::pid_t;
+    // SAFETY: both the shell and the job do this, so that it is done before either goes on.
+    unsafe {
+        libc::setpgid(job, job);
+        libc::tcsetpgrp(0, job);
+    }
+    report("started");
+    std::thread::spawn(move || {
+        // SAFETY: descriptor 4 is the pipe the test gave this process, which nothing else uses.
+        let told = unsafe { File::from_raw_fd(4) };
+        for line in std::io::BufRead::lines(std::io::BufReader::new(told)).map_while(Result::ok) {
+            // SAFETY: plain system calls on the job's group.
+            unsafe {
+                match line.as_str() {
+                    "cont" => {
+                        libc::tcsetpgrp(0, job);
+                        libc::kill(-job, libc::SIGCONT);
+                    }
+                    "bg" => {
+                        libc::kill(-job, libc::SIGCONT);
+                    }
+                    "tstp" => {
+                        libc::kill(-job, libc::SIGTSTP);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+    loop {
+        let mut status = 0;
+        // SAFETY: waits for the job; `status` is a local.
+        let done = unsafe { libc::waitpid(job, &mut status, libc::WUNTRACED | libc::WCONTINUED) };
+        if done < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            std::process::exit(1);
+        }
+        if libc::WIFSTOPPED(status) {
+            // The shell has the terminal while the job is stopped.
+            // SAFETY: plain system call.
+            unsafe { libc::tcsetpgrp(0, libc::getpgrp()) };
+            report(&format!("stopped {}", libc::WSTOPSIG(status)));
+        } else if libc::WIFCONTINUED(status) {
+            report("continued");
+        } else if libc::WIFEXITED(status) {
+            report(&format!("exited {}", libc::WEXITSTATUS(status)));
+            std::process::exit(0);
+        } else if libc::WIFSIGNALED(status) {
+            report(&format!("killed {}", libc::WTERMSIG(status)));
+            std::process::exit(0);
+        }
+    }
+}
+
+/// Not a test: the process that `Pty::start_under_shell` starts is this one, running this
+/// function with `SHELL` set. Without it there is nothing to do.
+#[test]
+fn the_shell_of_the_job_control_tests() {
+    if let Some(script) = std::env::var_os(SHELL) {
+        shell_main(script);
+    }
+}
+
+/// The program of the stop tests: raw mode with the switch for pastes, a heartbeat, and the
+/// events it gets, one line each; `s` suspends it.
+const STOPPABLE: &str = r#"fn ticker() {
+    let mut n = 0
+    while true {
+        wait(0.05)
+        n += 1
+        print("tick {n}")
+    }
+}
+
+fn main() {
+    let guard = term.raw().expect("raw mode")
+    term.enable_paste().expect("paste")
+    print("ready")
+    let beat = go ticker()
+    while true {
+        let ev = term.read_event().expect("an event")
+        print(show(ev))
+        if is_char(ev, 's') {
+            term.suspend().expect("suspend")
+            print("continued")
+        }
+        if is_char(ev, 'q') {
+            break
+        }
+    }
+    beat.cancel()
+    guard.restore()
+}
+"#;
+
+#[test]
+fn suspend_stops_the_program_with_the_terminal_given_back_and_goes_on_with_raw_mode() {
+    let mut pty = Pty::start_under_shell("suspend", &with_show(STOPPABLE));
+    pty.status_until("started");
+    pty.until("ready\n");
+    assert_eq!(flags(&pty.mode()), RAW);
+    pty.send(b"s");
+    pty.until("key Char('s') c=false a=false s=false\n");
+    // The switch is off before the stop (the program wrote it, then stopped itself).
+    pty.until("\u{1b}[?2004l");
+    // The shell sees the job stopped by SIGTSTP, and the terminal is as it was before raw mode.
+    assert_eq!(
+        pty.status_until("stopped"),
+        format!("stopped {}", libc::SIGTSTP)
+    );
+    assert_eq!(flags(&pty.mode()), COOKED);
+    assert_eq!(mode_diff(&pty.mode(), &pty.original), "");
+    pty.tell_shell("cont");
+    pty.status_until("continued");
+    pty.until("continued\n");
+    assert_eq!(flags(&pty.mode()), RAW);
+    // The switch is on again, after the one that took it off; and `suspend` told no event.
+    let seen = pty.until("tick ");
+    let off = seen.rfind("\u{1b}[?2004l").unwrap();
+    assert!(seen[off..].contains("\u{1b}[?2004h"), "{seen:?}");
+    assert!(!seen.contains("resumed"), "{seen:?}");
+    pty.send(b"q");
+    pty.until("key Char('q') c=false a=false s=false\n");
+    pty.status_until("exited 0");
+}
+
+#[test]
+fn a_stop_that_comes_from_outside_gives_the_terminal_back_and_the_continue_is_an_event() {
+    let mut pty = Pty::start_under_shell("stop_outside", &with_show(STOPPABLE));
+    pty.status_until("started");
+    pty.until("ready\n");
+    // As Ctrl-Z of a shell, or `kill -TSTP`: the program did not ask for it.
+    pty.tell_shell("tstp");
+    assert_eq!(
+        pty.status_until("stopped"),
+        format!("stopped {}", libc::SIGTSTP)
+    );
+    assert_eq!(mode_diff(&pty.mode(), &pty.original), "");
+    // The terminal is resized while the program is stopped.
+    pty.resize(100, 30);
+    pty.tell_shell("cont");
+    pty.status_until("continued");
+    // The event is told, then the size that changed.
+    pty.until("resumed\nresize 100x30\n");
+    assert_eq!(flags(&pty.mode()), RAW);
+    pty.send(b"q");
+    pty.until("key Char('q') c=false a=false s=false\n");
+    pty.status_until("exited 0");
+}
+
+#[test]
+fn a_program_that_is_continued_in_the_background_leaves_the_terminal_alone_until_it_is_in_front() {
+    let mut pty = Pty::start_under_shell("stop_background", &with_show(STOPPABLE));
+    pty.status_until("started");
+    pty.until("ready\n");
+    pty.tell_shell("tstp");
+    pty.status_until("stopped");
+    // `bg`: SIGCONT, and the terminal stays the shell's. The program goes on (its heartbeat is
+    // the proof); a change of the terminal's modes from the background would stop it with
+    // SIGTTOU, and it would not.
+    let seen_before = pty.seen.matches("tick ").count();
+    pty.tell_shell("bg");
+    pty.status_until("continued");
+    pty.until_count("tick ", seen_before + 3);
+    assert_eq!(mode_diff(&pty.mode(), &pty.original), "");
+    assert!(
+        pty.status_pending()
+            .iter()
+            .all(|l| !l.starts_with("stopped"))
+    );
+    // `fg`: the terminal is the program's, and SIGCONT comes again.
+    // (A job that is not stopped has no "continued" for the shell to see.)
+    pty.tell_shell("cont");
+    pty.until("resumed\n");
+    assert_eq!(flags(&pty.mode()), RAW);
+    pty.send(b"q");
+    pty.until("key Char('q') c=false a=false s=false\n");
+    pty.status_until("exited 0");
 }

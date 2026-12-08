@@ -30,8 +30,8 @@ use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 use std::time::{Duration, Instant};
 
 use colibri_runtime::{
-    Callback, Cap, Ctx, EnumVariantDesc, Error, FromColibri, HostType, IntoColibri, TypeBuilder, TypeDesc,
-    TypeRegistry, TypedError, Value, Vm,
+    Callback, Cap, Ctx, EnumVariantDesc, Error, FromColibri, HostType, IntoColibri, TypeBuilder,
+    TypeDesc, TypeRegistry, TypedError, Value, Vm,
 };
 
 use crate::errors::error_kind;
@@ -270,6 +270,12 @@ struct Mode {
     /// it is more than 0 the mode and the switches are off, though the flags above say what
     /// the program wants, and they are taken again when it is 0.
     away: usize,
+    /// Whether this holds a watch on SIGTSTP and SIGCONT (see `sys::watch_job_control`).
+    job: bool,
+    /// The terminal was given back for a stop (SIGTSTP) and not taken again yet.
+    stopped: bool,
+    /// The size of the terminal when it was stopped.
+    stop_size: Option<(u32, u32)>,
 }
 
 static MODE: Mutex<Mode> = Mutex::new(Mode {
@@ -281,10 +287,67 @@ static MODE: Mutex<Mode> = Mutex::new(Mode {
     focus: false,
     kitty: false,
     away: 0,
+    job: false,
+    stopped: false,
+    stop_size: None,
 });
 
-fn mode() -> MutexGuard<'static, Mode> {
-    MODE.lock().unwrap_or_else(PoisonError::into_inner)
+thread_local! {
+    /// How many guards of the mode this thread holds (or waits for): a SIGTSTP handler that runs
+    /// on it must not wait for the thread that gives the terminal back, which needs the lock.
+    static HOLDING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the calling thread holds, or waits for, the lock of the mode.
+#[cfg(unix)]
+fn holds_mode() -> bool {
+    HOLDING.try_with(|h| h.get() > 0).unwrap_or(false)
+}
+
+fn holding(by: isize) {
+    let _ = HOLDING.try_with(|h| h.set(h.get().saturating_add_signed(by)));
+}
+
+/// The lock of the mode. A stop that came while this thread held it is made when it is let go
+/// of (see `unix::stop_if_deferred`).
+struct ModeGuard {
+    guard: Option<MutexGuard<'static, Mode>>,
+}
+
+fn mode() -> ModeGuard {
+    // Counted before the lock is taken, so that a signal in between finds it counted.
+    holding(1);
+    let guard = MODE.lock().unwrap_or_else(PoisonError::into_inner);
+    ModeGuard { guard: Some(guard) }
+}
+
+impl std::ops::Deref for ModeGuard {
+    type Target = Mode;
+
+    fn deref(&self) -> &Mode {
+        self.guard
+            .as_deref()
+            .expect("the guard is there until it is dropped")
+    }
+}
+
+impl std::ops::DerefMut for ModeGuard {
+    fn deref_mut(&mut self) -> &mut Mode {
+        self.guard
+            .as_deref_mut()
+            .expect("the guard is there until it is dropped")
+    }
+}
+
+impl Drop for ModeGuard {
+    fn drop(&mut self) {
+        self.guard = None;
+        holding(-1);
+        #[cfg(unix)]
+        if !holds_mode() {
+            sys::stop_if_deferred();
+        }
+    }
 }
 
 /// The sequences that switch reporting on and off.
@@ -349,6 +412,10 @@ impl Mode {
     /// Switches off what was switched on and gives the terminal its mode back.
     fn finish(&mut self) {
         self.away = 0;
+        self.stopped = false;
+        if std::mem::take(&mut self.job) {
+            sys::unwatch_job_control();
+        }
         let mut off = Vec::new();
         if std::mem::take(&mut self.kitty) {
             off.extend_from_slice(KITTY_OFF);
@@ -423,6 +490,7 @@ fn enter() -> Result<u64, TypedError> {
         m.saved = Some(saved);
         PENDING.store(0, Ordering::SeqCst);
         m.watching = sys::watch_resizes();
+        m.job = sys::watch_job_control();
     }
     m.depth += 1;
     Ok(m.epoch)
@@ -634,6 +702,96 @@ impl Drop for Watching {
     }
 }
 
+// --- stopping and continuing ------------------------------------------------------------------
+
+/// The program was continued and has its terminal again: no read has told yet.
+static RESUMED: AtomicBool = AtomicBool::new(false);
+
+/// How many times the terminal was taken again after a stop.
+#[cfg(unix)]
+static RESUMES: AtomicU64 = AtomicU64::new(0);
+
+/// A SIGTSTP is about to stop the process (called by the thread that watches for signals):
+/// the terminal is given back first.
+#[cfg(unix)]
+pub(crate) fn on_stop() {
+    let mut m = mode();
+    if m.depth > 0 && !m.stopped {
+        m.stopped = true;
+        m.away += 1;
+        if m.away == 1 {
+            m.stop_size = sys::size();
+            m.give_back();
+        }
+    }
+}
+
+/// The process was continued (SIGCONT): the terminal is taken again, when this gave it back for
+/// a stop and the process is in the foreground. A job that was continued in the background
+/// leaves the terminal alone (a change of its modes would be one of the foreground job's, and
+/// the system would stop the process for it): the `fg` that brings it to the front sends
+/// SIGCONT again.
+#[cfg(unix)]
+pub(crate) fn on_continue() {
+    let mut m = mode();
+    if !m.stopped || !sys::in_foreground() {
+        return;
+    }
+    m.stopped = false;
+    m.away = m.away.saturating_sub(1);
+    let back = m.away == 0 && m.depth > 0;
+    if back {
+        m.take_back();
+    }
+    let before = m.stop_size.take();
+    drop(m);
+    if back {
+        RESUMED.store(true, Ordering::SeqCst);
+        if let Some(before) = before
+            && sys::size() != Some(before)
+        {
+            on_resize();
+        }
+    }
+    RESUMES.fetch_add(1, Ordering::SeqCst);
+    if let Some(pump) = crate::io::started_pump() {
+        pump.feed.nudge();
+    }
+}
+
+/// `term.suspend()`: stops the process as Ctrl-Z does and returns when it has been continued.
+#[cfg(unix)]
+fn suspend(cx: &mut Ctx) -> Result<(), TypedError> {
+    // What the program wrote and has not ended with a newline is on the screen before.
+    cx.flush_stdout();
+    let raw = mode().depth > 0;
+    let before = RESUMES.load(Ordering::SeqCst);
+    sys::stop_process_group();
+    if raw {
+        // The handler (on some thread) gives the terminal back, stops the process, and when it
+        // goes on the thread of the signals takes the terminal again. A process that was
+        // continued in the background does not take it: it is not waited for.
+        for _ in 0..5000 {
+            if RESUMES.load(Ordering::SeqCst) != before {
+                break;
+            }
+            if mode().stopped && !sys::in_foreground() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The caller redraws as this returns: it has no event to tell of it.
+        RESUMED.store(false, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn suspend(_cx: &mut Ctx) -> Result<(), TypedError> {
+    Err(Kind::Other
+        .error("term.suspend: suspend is not supported on Windows (it has no job control)"))
+}
+
 // --- events -----------------------------------------------------------------------------------
 
 /// What one look at the input found.
@@ -693,6 +851,9 @@ fn next_event(
         // What a `query` read ahead of the program comes first.
         if let Some(event) = queue().pop_front() {
             return Ok(Step::Done(Got::Event(event)));
+        }
+        if RESUMED.swap(false, Ordering::SeqCst) {
+            return Ok(Step::Done(Got::Event(Event::Resumed)));
         }
         if let Some((cols, rows)) = take_resize() {
             return Ok(Step::Done(Got::Event(Event::Resize(cols, rows))));
@@ -909,6 +1070,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     )?;
     needs(Cap::Os, m.register_fn_named("read_event", [], read_event))?;
     needs(Cap::Os, m.register_fn_named("hand_over", ["f"], hand_over))?;
+    needs(Cap::Os, m.register_fn_named("suspend", [], suspend))?;
     needs(
         Cap::Os,
         m.register_fn_named(
