@@ -2847,3 +2847,52 @@ fn a_callee_compiled_again_by_a_hook_while_it_runs_keeps_its_own_code() {
         compare(RECOMPILED_UNDER_ITSELF, Some(budget), 10_000);
     }
 }
+
+#[test]
+fn some_of_a_new_object_runs_natively_with_the_interpreters_result() {
+    let src = "class Node {
+    value: int
+    next: Node?
+}
+class Res {
+    n: int
+}
+impl Drop for Res {
+    fn drop(self) { print(\"drop {self.n}\") }
+}
+fn build(n: int) -> Node? {
+    let mut head: Node? = none
+    for i in 0..n {
+        head = some(Node { value: i, next: head })
+    }
+    let last = some(Node { value: 100, next: head })
+    return last
+}
+fn walk(n: int) -> int {
+    let mut cur = build(n)
+    let mut total = 0
+    while let some(x) = cur {
+        total += x.value
+        cur = x.next
+    }
+    return total
+}
+fn main() {
+    print(walk(20))
+    let mut r = some(Res { n: 1 })
+    r = some(Res { n: 2 })
+    print(walk(5))
+}
+";
+    let dis = compile_source(src).expect("compiles");
+    let dis = dis.into_iter().find(|(n, _)| n == "build").expect("build").1;
+    assert!(dis.contains("NewSomeObj "), "expected NewSomeObj in:\n{dis}");
+    let (o, stats) = compare(src, None, 10_000);
+    assert_eq!(o.panic, None);
+    assert_eq!(o.stdout, "290\ndrop 1\n110\ndrop 2\n");
+    ran_natively(stats, "some(object) in Always");
+    compare_auto(src, None, 10_000);
+    for budget in (0..=o.steps + 2).step_by(23) {
+        compare(src, Some(budget), 10_000);
+    }
+}
