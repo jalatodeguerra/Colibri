@@ -23,7 +23,7 @@ One page for each module of the standard library. A page lists the constants, ty
 | [`math`](math.md) | Math functions and constants. | Rust | nothing |
 | [`net`](net.md) | TCP sockets over IPv4 and IPv6 that read and write lines, bytes and text without blocking other coroutines. | Rust | `net` |
 | [`os`](os.md) | Environment variables, the program's arguments, `exit` and the process's termination signals. | Rust | `os` (some functions) |
-| [`path`](path.md) | Path manipulation. Paths are `/`-separated text on every system. | Rust | nothing |
+| [`path`](path.md) | Path manipulation. Paths are `/`-separated text on every system, and what these functions give back uses `/`. On Windows, and only there, a `\` in a path that comes in is a separator too (`C:\dir\file`, `\\host\share\x`), so a path typed or read the system's way works in every function; on Unix `\` is an ordinary character of a name. `from_native` and `to_native` convert on purpose. | Rust | nothing |
 | [`process`](process.md) | Running subprocesses, with pipes. | Rust | `os` |
 | [`rand`](rand.md) | Random numbers. | Rust | nothing |
 | [`regex`](regex.md) | Regular expressions. | Rust | nothing |

@@ -100,14 +100,7 @@ pub(crate) fn script_path(path: &Path) -> String {
 /// some system calls add (`\\?\C:\x`, `\\?\UNC\server\share`) is dropped, so that `C:/x` and
 /// `//server/share` come out. Pure text, so it is tested on every system.
 pub(crate) fn windows_script_path(path: &str) -> String {
-    let plain = if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else if let Some(local) = path.strip_prefix(r"\\?\") {
-        local.to_string()
-    } else {
-        path.to_string()
-    };
-    plain.replace('\\', "/")
+    crate::path::from_native(path, true).into_owned()
 }
 
 /// 64 random bits from the system (the seed of a fresh `RandomState`).
