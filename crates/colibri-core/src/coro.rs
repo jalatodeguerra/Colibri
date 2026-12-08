@@ -304,7 +304,15 @@ pub trait Sched: Engine {
         let mut last = self.core_mut().sched.clock_now();
         loop {
             let now = self.core_mut().sched.clock_now();
-            let dt = (now - last).max(0.0);
+            let mut dt = (now - last).max(0.0);
+            // The scheduler time that passes in a wait with a deadline is at most what is left of
+            // it: a clock that wakes late (a busy machine, a sleep that overshoots) must not run
+            // the coroutines whose timers fall after the deadline before the wait is over, which
+            // a wake on time would not do. The time beyond the deadline is not counted, as the
+            // time the main fiber's own code takes between two waits is not.
+            if let Some(d) = deadline {
+                dt = dt.min((d - last).max(0.0));
+            }
             last = now;
             if self.tick_run(dt).is_err() {
                 return Drive::Stuck;

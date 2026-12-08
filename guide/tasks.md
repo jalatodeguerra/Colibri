@@ -50,7 +50,8 @@ slow after 0.2s
 
 When several waits are over at the same moment (the program was busy, or a test ticks time by a
 lot at once), the coroutines resume in the order of their deadlines, and in the order they were
-started when the deadlines are equal.
+started when the deadlines are equal. A `wait` in `main` keeps its place in that order too: when
+the program wakes late, it is over before the coroutines whose waits end after it resume.
 
 A coroutine that computes without waiting holds the thread until it finishes, and everything else
 stops with it. That is the moment to reach for a task.
