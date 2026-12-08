@@ -1166,6 +1166,44 @@ fn the_late_replies_to_a_query_that_timed_out_are_not_the_next_query_s() {
 }
 
 #[test]
+fn the_late_replies_that_a_query_kept_for_the_program_are_not_the_next_query_s_either() {
+    let mut pty = Pty::start(
+        "query_late_kept",
+        &with_show(
+            r#"fn main() {
+    let guard = term.raw().expect("raw mode")
+    print("ready")
+    let first = term.query("\u{1b}[?2026$p", 0.2).expect("a query")
+    print("first {first}")
+    let second = term.query("\u{1b}[?u", 30.0).expect("a query")
+    print("second {second}")
+    // The program has not read the first query's late replies yet: they wait for it, and the
+    // third query does not take them. A key typed during the third comes after them.
+    let third = term.query("\u{1b}[?2004$p", 30.0).expect("a query")
+    print("third {third}")
+    print(show(term.read_event().expect("an event")))
+    print(show(term.read_event().expect("an event")))
+    print(show(term.read_event().expect("an event")))
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.until("ready\n");
+    pty.until("first []\n");
+    pty.until(&format!("\u{1b}[?u{DA1_QUERY}"));
+    pty.send(b"\x1b[?2026;2$y\x1b[?62c\x1b[?1u\x1b[?62c");
+    pty.until("second [KittyFlags(1)]\n");
+    pty.until(&format!("\u{1b}[?2004$p{DA1_QUERY}"));
+    pty.send(b"k\x1b[?2004;2$y\x1b[?62c");
+    pty.until("third [Mode(2004, 2)]\n");
+    pty.until(
+        "reply Mode(2026, 2)\nreply DeviceAttributes([62])\nkey Char('k') c=false a=false s=false\n",
+    );
+    assert!(pty.wait().success());
+}
+
+#[test]
 fn a_late_reply_that_never_comes_costs_the_next_query_its_timeout_once_and_no_more() {
     let mut pty = Pty::start(
         "query_lost",

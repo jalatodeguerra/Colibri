@@ -857,8 +857,9 @@ fn next_event(
         if !querying && QUERYING.load(Ordering::SeqCst) {
             return Ok(Step::Wait);
         }
-        // What a `query` read ahead of the program comes first.
-        if let Some(event) = queue().pop_front() {
+        // What a `query` read ahead of the program comes first. Not for a query: they are
+        // older than it (replies to an earlier one among them).
+        if !querying && let Some(event) = queue().pop_front() {
             return Ok(Step::Done(Got::Event(event, false)));
         }
         if RESUMED.swap(false, Ordering::SeqCst) {
@@ -1009,19 +1010,14 @@ impl Drop for Querying {
             OWED.fetch_add(1, Ordering::SeqCst);
         }
         // What a cancelled query had read is the program's, its replies as `Event.Reply`;
-        // before what was queued already: they were read earlier than that.
-        let mut q = queue();
+        // after what was queued already, which the query left alone: that came earlier.
         let earlier = self.taken_for_earlier.take().unwrap_or_default();
-        for event in self
-            .held
-            .drain(..)
-            .chain(earlier)
-            .chain(self.arrived.drain(..))
-            .rev()
-        {
-            q.push_front(event);
-        }
-        drop(q);
+        queue().extend(
+            self.held
+                .drain(..)
+                .chain(earlier)
+                .chain(self.arrived.drain(..)),
+        );
         QUERYING.store(false, Ordering::SeqCst);
         // Whoever waits for an event looks again.
         if let Some(pump) = crate::io::started_pump() {
