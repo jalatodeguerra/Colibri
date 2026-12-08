@@ -1451,6 +1451,10 @@ fn report(line: &str) {
 /// process number), stops, continues and ends, takes the terminal back for itself when the job stops, and does what the test tells
 /// it on descriptor 4: `cont` (`fg`: the job gets the terminal and SIGCONT), `bg` (SIGCONT only),
 /// `tstp` (what Ctrl-Z does: SIGTSTP to the job's group).
+///
+/// "continued" is reported when the shell continues a job that it saw stop, not from `waitpid`'s
+/// `WCONTINUED`: macOS does not report continued children through it (CI saw the stops and never
+/// a continue), and a shell knows anyway when it has sent SIGCONT.
 fn shell_main(script: std::ffi::OsString) -> ! {
     // SAFETY: plain signal dispositions; a shell ignores the signals of job control, which it
     // gives the job back as they were (the default) before it starts it.
@@ -1483,6 +1487,14 @@ fn shell_main(script: std::ffi::OsString) -> ! {
         libc::tcsetpgrp(0, job);
     }
     report(&format!("started {job}"));
+    // Whether the job is stopped: set by the loop below when `waitpid` reports a stop, taken by
+    // `cont` and `bg`, which then report the continue.
+    static STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let continued = || {
+        if STOPPED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            report("continued");
+        }
+    };
     std::thread::spawn(move || {
         // SAFETY: descriptor 4 is the pipe the test gave this process, which nothing else uses.
         let told = unsafe { File::from_raw_fd(4) };
@@ -1493,9 +1505,11 @@ fn shell_main(script: std::ffi::OsString) -> ! {
                     "cont" => {
                         libc::tcsetpgrp(0, job);
                         libc::kill(-job, libc::SIGCONT);
+                        continued();
                     }
                     "bg" => {
                         libc::kill(-job, libc::SIGCONT);
+                        continued();
                     }
                     "tstp" => {
                         libc::kill(-job, libc::SIGTSTP);
@@ -1508,7 +1522,7 @@ fn shell_main(script: std::ffi::OsString) -> ! {
     loop {
         let mut status = 0;
         // SAFETY: waits for the job; `status` is a local.
-        let done = unsafe { libc::waitpid(job, &mut status, libc::WUNTRACED | libc::WCONTINUED) };
+        let done = unsafe { libc::waitpid(job, &mut status, libc::WUNTRACED) };
         if done < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
@@ -1519,9 +1533,8 @@ fn shell_main(script: std::ffi::OsString) -> ! {
             // The shell has the terminal while the job is stopped.
             // SAFETY: plain system call.
             unsafe { libc::tcsetpgrp(0, libc::getpgrp()) };
+            STOPPED.store(true, std::sync::atomic::Ordering::SeqCst);
             report(&format!("stopped {}", libc::WSTOPSIG(status)));
-        } else if libc::WIFCONTINUED(status) {
-            report("continued");
         } else if libc::WIFEXITED(status) {
             report(&format!("exited {}", libc::WEXITSTATUS(status)));
             std::process::exit(0);
