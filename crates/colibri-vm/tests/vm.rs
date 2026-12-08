@@ -1214,3 +1214,45 @@ fn main() {}
 ";
     assert_eq!(hook_checks(free), 0, "{}", dis(free, "f"));
 }
+
+// ---- some(object) ----
+
+#[test]
+fn some_of_a_new_object_stored_in_a_local_is_one_instruction() {
+    let src = "class N { v: int\n    next: N? }
+fn f(n: N?) -> int {
+    let mut head: N? = none
+    head = some(N { v: 1, next: head })
+    let other = some(N { v: 2, next: none })
+    return 0
+}
+fn main() {}
+";
+    let d = dis(src, "f");
+    assert_eq!(d.matches("NewSomeObj").count(), 2, "{d}");
+    assert!(!d.contains("NewObject"), "{d}");
+}
+
+#[test]
+fn some_of_a_new_object_that_may_die_before_the_statement_ends_keeps_two_steps() {
+    // An argument dies when the callee returns, a field or an element with its owner, a class
+    // with a hook is never fused.
+    let src = "class N { v: int }
+class R { v: int }
+impl Drop for R {
+    fn drop(self) {}
+}
+fn take(n: N?) {}
+fn f() {
+    take(some(N { v: 1 }))
+    let xs = [some(N { v: 2 })]
+    let mut r: R? = none
+    r = some(R { v: 3 })
+    let r2 = some(R { v: 4 })
+}
+fn main() {}
+";
+    let d = dis(src, "f");
+    assert!(!d.contains("NewSomeObj"), "{d}");
+    assert_eq!(d.matches("NewObject").count(), 4, "{d}");
+}
