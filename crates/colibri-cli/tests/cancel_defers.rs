@@ -227,3 +227,72 @@ fn main() {
         "defer start\nmain returns\ndefer end: ok(\"waited\\n\")\n"
     );
 }
+
+#[test]
+fn a_cancel_does_not_cut_the_defer_of_a_coroutine_that_returned_and_waits_for_a_subprocess() {
+    let dir = folder("returned");
+    let got = run_parent(
+        &dir,
+        0,
+        r#"import process
+import fs
+
+fn work() {
+    defer {
+        print("defer start")
+        let out = process.output("EXE", ["run", "WAITER"])
+        print("defer end: {out}")
+    }
+    print("work done")
+}
+
+fn main() {
+    let h = go work()
+    wait(0.0)
+    h.cancel()
+    print("cancelled: done {h.done()}")
+    // The child waits for this; the defer cannot end before it.
+    let _ = fs.write("FLAG", "go")
+    print("{h.join_result()}")
+}
+"#,
+    );
+    assert_eq!(
+        got,
+        "work done\ndefer start\ncancelled: done false\ndefer end: ok(\"waited\\n\")\nok(())\n"
+    );
+}
+
+#[test]
+fn a_second_cancel_cuts_the_defer_of_a_coroutine_that_returned_and_waits_for_a_subprocess() {
+    let dir = folder("returned-second");
+    let got = run_parent(
+        &dir,
+        0,
+        r#"import process
+
+fn work() {
+    defer {
+        print("defer start")
+        let out = process.output("EXE", ["run", "WAITER"])
+        print("defer end: {out}")
+    }
+    print("work done")
+}
+
+fn main() {
+    let h = go work()
+    wait(0.0)
+    h.cancel()
+    print("first cancel: done {h.done()}")
+    // The flag is never made: only the second cancel can end the defer.
+    h.cancel()
+    print("{h.join_result()}")
+}
+"#,
+    );
+    assert_eq!(
+        got,
+        "work done\ndefer start\nfirst cancel: done false\nerr(the coroutine `work` was cancelled)\n"
+    );
+}
