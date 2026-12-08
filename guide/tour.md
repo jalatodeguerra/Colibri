@@ -55,7 +55,7 @@ line with the operator (`let c = a -`) or wrap the expression in parentheses to 
 
 A file with `fn main()` is a program. A file with no `main` is a script, whose top-level
 statements run from the top down. `main` may return `Result[()]`; an `err` prints the error and
-exits with code 1. After `main` returns, the run lasts until every coroutine has finished: one that waits for a timer, a subprocess, a socket or a host function's background work keeps the program running until that is over. To end the program earlier, `cancel()` the coroutines (the wait ends at once and the coroutine unwinds, running its `defer`s) or call `os.exit`.
+exits with code 1. After `main` returns, the run lasts until every coroutine has finished: one that waits for a timer, a subprocess, a socket or a host function's background work keeps the program running until that is over. To end the program earlier, `cancel()` the coroutines (the wait ends at once and the coroutine unwinds, running its `defer`s to their end, waits included; the program lasts until they are over) or call `os.exit` (which cuts the waits of the `defer`s it runs).
 
 ```colibri
 fn main() -> Result[()] {
@@ -1287,9 +1287,24 @@ true
 `go f(args)` starts a coroutine on the current thread and returns a handle at once. Any
 function can pause with `wait(seconds)`; there is no `async` or `await`. `join()` waits for the
 result, `join_result()` gives a `Result` so that a panic or a cancel does not end the joiner (see the
-condition below), `cancel()` stops it at its next pause (running its `defer`s), and `done()` says whether it ended.
+condition below), `cancel()` stops it at its next pause (running its `defer`s, see below), and `done()` says whether it ended.
 A `CoGroup` starts several and `join_all()` waits for them, and cancels what is left when dropped. A
 `Signal` wakes coroutines that `wait_for` it.
+
+A cancelled coroutine runs its `defer`s to their end, and the pauses inside them (`wait`, a channel,
+`join`, a subprocess, a read, an HTTP call) are not interrupted by that cancel, so cleanup that
+needs I/O works: closing a session, sending a `shutdown`, committing a worktree. `cancel()`
+returns at once; `done()` stays `false` and `join_result()` waits until the cleanup is over, and
+then reports the cancel as always. A **second** `cancel()` of the same handle while a deferred block
+waits stops that block at its pause (a subprocess it waits for is killed, as for any cancel), and
+the unwinding goes on with the next `defer`, which waits in its turn; each further `cancel()` cuts
+one more. So cleanup that hangs can always be ended by a caller that insists. `task.select` cancels
+nobody: a race's loser is cancelled by the caller, and `join_result()` waits for its cleanup. A
+`defer` that panics ends the coroutine with that panic. The cancel only spares the `defer`s it starts
+itself: a coroutine that is already running its `defer`s because it returned or panicked takes a
+`cancel()` as a further one, which cuts the pause of the block that waits. When the program ends by
+`os.exit` or a panic in `main`, and when a thread task ends, the coroutines still alive are cancelled
+for good: each of their `defer`s that pauses is cut there.
 
 ```colibri
 fn job(name: str, secs: float) -> str {

@@ -167,6 +167,51 @@ fn the_event_loop_uses_the_injected_clock() {
     assert!((time.get() - 3600.0).abs() < 1e-6);
 }
 
+/// A clock that wakes late (a busy machine, a sleep that overshoots) does not change the order of
+/// events: `main`'s `wait` ends at its own deadline, before the coroutines whose timers fall after
+/// it run. Before, the tick at the late wake counted all the time slept, so a coroutine due at 0.5
+/// ran before a `wait(0.1)` of `main` was over (the macOS CI saw it in `native_diff`).
+#[test]
+fn a_wait_of_main_ends_before_later_timers_however_late_the_clock_wakes() {
+    struct Late(Rc<Cell<f64>>);
+    impl colibri::Clock for Late {
+        fn now(&mut self) -> f64 {
+            self.0.get()
+        }
+        fn sleep(&mut self, s: f64) {
+            // Every sleep is a second longer than asked.
+            self.0.set(self.0.get() + s + 1.0);
+        }
+    }
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder()
+        .stdout(Box::new(out.clone()))
+        .clock(Late(Rc::new(Cell::new(0.0))))
+        .build();
+    vm.load_source(
+        "late.colibri",
+        r#"
+fn later() {
+    wait(0.5)
+    print("coroutine at 0.5")
+}
+fn main() {
+    go later()
+    wait(0.1)
+    print("main at 0.1")
+    wait(1.0)
+    print("main at 1.1")
+}
+"#,
+    )
+    .unwrap();
+    vm.run_main().unwrap();
+    assert_eq!(
+        out.contents(),
+        "main at 0.1\ncoroutine at 0.5\nmain at 1.1\n"
+    );
+}
+
 #[test]
 fn the_instruction_budget_applies_inside_a_coroutine() {
     let (mut vm, _) = vm();

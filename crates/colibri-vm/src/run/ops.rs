@@ -556,8 +556,9 @@ impl Machine {
             // The check before the loop of `wait_until`: may this code pause?
             Intrinsic::WaitUntil => {
                 self.pause_context(fiber, span, "wait_until")?;
-                // A coroutine that is being cancelled (in a `defer`) does not even ask.
-                if fiber.state.cancelling {
+                // A coroutine that is being cancelled (in a `defer`) does not even ask when its
+                // pauses are not allowed (`DEFERS_PAUSE`); otherwise its pause is the loop's.
+                if fiber.state.cancelling && !colibri_core::sched::DEFERS_PAUSE {
                     return Err(Ctl::Cancel);
                 }
                 Ok(Value::Unit)

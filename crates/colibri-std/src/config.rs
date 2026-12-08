@@ -338,15 +338,32 @@ impl Default for StdConfig {
 /// A factory that a worker thread calls to make its own copy of something that is not `Send`.
 pub type Factory<T> = std::sync::Arc<dyn Fn() -> T + Send + Sync>;
 
+/// What a worker's `io.read_line` and friends read; see [`WorkerStd::with_stdin`].
+#[derive(Clone)]
+enum WorkerInput {
+    /// Nothing: the end of the input at once.
+    Empty,
+    /// The process's standard input, through the reader every `Vm` of the process shares.
+    Process,
+    /// An input of its own, made for each worker.
+    Made(Factory<Box<dyn BufRead>>),
+}
+
 /// What a thread task's worker sees of the world: the settings of the main `Vm`'s [`StdConfig`]
 /// that can be handed to another thread, so that a task reads the same environment, arguments,
 /// time zone, clock and assets and starts from the same seed as `main`. A host that builds its
 /// `Vm` with a custom [`StdConfig`] builds the worker's from the same facts and gives it to
 /// `worker_setup` (see `colibri-lang`'s `build_vm_with_worker_std`).
 ///
-/// What a worker does not share with the main thread: standard input (a worker reads an empty
-/// one, so it never competes with `main` or a debug adapter for the host's input), and the
-/// state a program changes while it runs (`os.set_env`, the generator's position, a manual
+/// A worker reads the same standard input as the main `Vm`. When the main `Vm` reads the
+/// process's standard input (`StdConfig::stdin` is `None`), so does every worker, through the one
+/// reader of the process: a read suspends only the coroutine that makes it, and two reads, on
+/// whatever threads, never get the same bytes. When the host gave the main `Vm` an input of its
+/// own (`StdConfig::stdin` is `Some`: it cannot be shared with another thread), a worker reads an
+/// empty one, so that it never competes with `main` or a debug adapter for the host's input;
+/// [`WorkerStd::with_stdin`] gives the workers an input of their own instead.
+///
+/// What a worker does not share with the main thread: the state a program changes while it runs (`os.set_env`, the generator's position, a manual
 /// clock's time): each worker has its own. A task's random numbers do not depend on the worker
 /// that runs it: each task starts a generator of its own, seeded from the main seed and the task's
 /// serial number (see [`task_seed`]), so two tasks do not repeat each other and a run repeats.
@@ -362,6 +379,7 @@ pub struct WorkerStd {
     clock: Factory<Box<dyn Clock>>,
     assets: Option<Factory<Box<dyn crate::AssetSource>>>,
     stderr: Option<Factory<Box<dyn std::io::Write>>>,
+    stdin: WorkerInput,
 }
 
 impl WorkerStd {
@@ -379,7 +397,23 @@ impl WorkerStd {
             clock: std::sync::Arc::new(|| Box::new(SystemClock::new())),
             assets: None,
             stderr: None,
+            // An input the host gave the main `Vm` is not the workers' to read.
+            stdin: if config.stdin.is_some() {
+                WorkerInput::Empty
+            } else {
+                WorkerInput::Process
+            },
         }
+    }
+
+    /// Each worker reads the input that `make` makes for it (one input per worker; two workers
+    /// must not read the same source unless `make` hands them one that is safe to share).
+    pub fn with_stdin(
+        mut self,
+        make: impl Fn() -> Box<dyn BufRead> + Send + Sync + 'static,
+    ) -> Self {
+        self.stdin = WorkerInput::Made(std::sync::Arc::new(make));
+        self
     }
 
     /// Each worker's clock is made by `make` (a manual clock for a hermetic run).
@@ -427,7 +461,11 @@ impl WorkerStd {
             temp_dir: self.temp_dir.clone(),
             program_dir: self.program_dir.clone(),
             seed: self.seed,
-            stdin: Some(Box::new(std::io::empty())),
+            stdin: match &self.stdin {
+                WorkerInput::Empty => Some(Box::new(std::io::empty())),
+                WorkerInput::Process => None,
+                WorkerInput::Made(make) => Some(make()),
+            },
             local_offset: self.local_offset,
             assets: self.assets.as_ref().map(|make| make()),
             web: self.web,
@@ -537,6 +575,14 @@ mod tests {
         assert_eq!(task_seed(7, 3), task_seed(7, 3));
         assert_ne!(task_seed(7, 3), task_seed(7, 4));
         assert_ne!(task_seed(7, 3), task_seed(8, 3));
+        // A main `Vm` that reads the process's input has workers that read it too (through the
+        // one reader of the process); `with_stdin` gives them an input of their own.
+        let shared = WorkerStd::from_config(&StdConfig::default());
+        assert!(shared.config().stdin.is_none());
+        let own = shared.with_stdin(|| Box::new(std::io::Cursor::new("own\n")));
+        let mut line = String::new();
+        own.config().stdin.unwrap().read_line(&mut line).unwrap();
+        assert_eq!(line, "own\n");
         let unseeded = WorkerStd::from_config(&StdConfig::default());
         assert_eq!(unseeded.seed(), None);
     }

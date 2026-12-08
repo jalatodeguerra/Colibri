@@ -566,6 +566,49 @@ fn main() {
 }
 
 #[test]
+fn the_coroutines_a_task_run_inline_leaves_end_however_many_defers_wait() {
+    // `ghost` is 80 calls deep, each with a `defer` that pauses. The task's end cancels it for
+    // good: every one of those pauses is cut, on the task's own thread as inline, and nothing of
+    // it runs in the joiner afterwards (cutting one deferred block per cancel would leave it
+    // alive after the few rounds of cancels the end of the task makes).
+    let source = r#"
+fn ghost(n: int) {
+    defer {
+        wait(0.0)
+        print("cleanup {n}")
+    }
+    if n == 0 {
+        wait(100.0)
+    } else {
+        ghost(n - 1)
+    }
+}
+
+fn inner() -> int {
+    go ghost(80)
+    return 1
+}
+
+fn outer() -> int {
+    let r = task.run(inner).join().expect("inner")
+    wait(0.05)
+    return r
+}
+
+fn main() {
+    print("outer {task.run(outer).join().expect("outer")}")
+}
+"#;
+    for workers in [1, 3] {
+        assert_eq!(
+            run_on(workers, None, source),
+            "outer 1\n",
+            "{workers} workers"
+        );
+    }
+}
+
+#[test]
 fn a_coroutine_that_joins_a_task_run_inline_is_not_disturbed_by_what_the_task_leaves() {
     // The joiner is itself a coroutine, on a pool of one thread: the task it runs inline leaves a
     // coroutine, which is cancelled from inside the joiner's resumption.

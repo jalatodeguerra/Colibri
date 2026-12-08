@@ -1235,7 +1235,7 @@ all done
 
 After `main` returns, `colibri run` keeps going until every coroutine has finished, so a
 program that only starts coroutines needs no loop of its own. `cancel()` stops a coroutine at its
-next wait, running its `defer`s.
+next wait, running its `defer`s to their end (a `defer` may wait; a second `cancel()` stops one that hangs).
 
 ### Work on other threads
 

@@ -5,8 +5,11 @@
 //! of `process` and `http` do. A thread blocks in the read (there is no way to wait for a pipe or
 //! a console on every system without one), and a coroutine that cannot be answered from what is
 //! buffered asks it for more and suspends until it delivers, see [`Pump`]. A host that gave the
-//! `Vm` its own input (`StdConfig::stdin`, and every worker of a thread task) is read on the
-//! spot: it is in memory or at least not the process's terminal.
+//! `Vm` its own input (`StdConfig::stdin`, and the workers of a thread task when the host made
+//! them one, see `WorkerStd`) is read on the spot: it is in memory or at least not the process's
+//! terminal. The workers of a host that gave the main `Vm` nothing read the process's input
+//! through this same pump: it is process-wide, so there is one reader of fd 0 however many
+//! threads ask, and what it holds is handed out under the feed's lock (no byte twice).
 
 use std::io::{BufRead, Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
