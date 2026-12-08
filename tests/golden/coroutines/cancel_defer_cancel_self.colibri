@@ -1,27 +1,38 @@
 class Slot { co: Coroutine[()]? = none }
 
-fn quitter(slot: Slot) {
+fn quitter(slot: Slot, started: Signal, go_on: Signal) {
     defer {
         print("cleanup start")
-        wait(0.125)
+        started.emit()
+        wait_for(go_on)
         print("cleanup end")
     }
-    wait(0.125)
+    wait(0.05)
     slot.co.expect("handle").cancel()
     print("not reached")
 }
 
-fn main() {
+fn watch(started: Signal, go_on: Signal) {
     let slot = Slot {}
-    slot.co = some(go quitter(slot))
-    wait(0.1875)
-    print("main: done {slot.co.expect("handle").done()}")
-    wait(0.2)
-    print("main: done {slot.co.expect("handle").done()}")
+    slot.co = some(go quitter(slot, started, go_on))
+    let h = slot.co.expect("handle")
+    wait_for(started)
+    print("main: done {h.done()}")
+    go_on.emit()
+    print("{h.join_result()}")
+    print("main: done {h.done()}")
 }
 
-// A coroutine that cancels itself stops at once and its defers wait as for any cancel.
+fn main() {
+    // `wait_for` pauses a coroutine, so the watching is done in one.
+    let w = go watch(Signal(), Signal())
+    w.join()
+}
+
+// A coroutine that cancels itself stops at once and its defers wait as for any cancel. The order
+// comes from signals, not from times, so it holds however late a coroutine runs.
 // expect: cleanup start
 // expect: main: done false
 // expect: cleanup end
+// expect: err(the coroutine `quitter` was cancelled)
 // expect: main: done true

@@ -2,20 +2,20 @@ fn work() {
     defer print("last")
     defer {
         print("panicking defer start")
-        wait(0.1)
+        wait(0.0125)
         panic("cleanup failed")
     }
     defer {
         print("first defer start")
-        wait(0.1)
+        wait(0.0125)
         print("first defer end")
     }
-    wait(1.0)
+    wait(0.125)
 }
 
 fn main() {
     let h = go work()
-    wait(0.05)
+    wait(0.00625)
     h.cancel()
     print("{h.join_result()}")
 }

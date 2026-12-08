@@ -1,16 +1,16 @@
 fn worker(done: Channel[int]) {
     defer {
         print("worker cleanup start")
-        wait(0.15)
+        wait(0.01875)
         print("worker cleanup end")
     }
-    wait(4.0)
+    wait(0.5)
     done.send(1)
 }
 
 fn supervise(done: Channel[int]) {
     let w = go worker(done)
-    match task.select([done], timeout: 0.5) {
+    match task.select([done], timeout: 0.0625) {
         some(_) => print("finished")
         none => print("timed out")
     }
@@ -23,9 +23,9 @@ fn supervise(done: Channel[int]) {
 fn main() {
     let done = Channel[int](1)
     let s = go supervise(done)
-    task.tick(0.5)
+    task.tick(0.0625)
     print("main: not yet")
-    task.tick(0.25)
+    task.tick(0.03125)
     s.join()
 }
 

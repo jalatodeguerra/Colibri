@@ -1,15 +1,15 @@
 fn work() {
     defer {
         print("cleanup start")
-        wait(0.5)
+        wait(0.0625)
         print("cleanup end")
     }
-    wait(1.0)
+    wait(0.125)
 }
 
 fn main() {
     let h = go work()
-    wait(0.05)
+    wait(0.00625)
     h.cancel()
     print("cancel returned")
     let r = h.join_result()
