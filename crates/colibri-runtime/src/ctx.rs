@@ -130,6 +130,12 @@ impl<'a> Ctx<'a> {
         self.eng.core_mut().write_stdout(text);
     }
 
+    /// Writes what the `Vm`'s standard output holds back through to where it goes (a partial
+    /// line, say). `print` and the end of the program do this on their own.
+    pub fn flush_stdout(&mut self) {
+        self.eng.core_mut().flush();
+    }
+
     /// Ends the running program with a Colibri panic whose message is exactly `message`, from
     /// anywhere in a host function: the script's `defer`s and `Drop` hooks run as for any panic
     /// and the host sees [`Error::Panic`]. The Rust stack unwinds to the `Vm` (no panic message

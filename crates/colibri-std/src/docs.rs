@@ -58,21 +58,25 @@ const IO: Table = &[
         "Writes `text` to standard output with no newline added (`print` adds one).",
     ),
     (
+        "flush",
+        "Writes out what standard output (and standard error) hold back, so that a partial line, a prompt or a progress bar shows now. Output is buffered until a newline, until the program ends or until a read of standard input waits, so call `flush` after `write` when something else (a person, a pipe's reader) must see the text while the program goes on.",
+    ),
+    (
         "eprint",
         "Writes `text` to standard error with no newline added.",
     ),
     ("eprintln", "Writes `text` and a newline to standard error."),
     (
         "read_line",
-        "Reads the next line of standard input without its line ending (`\\n` or `\\r\\n`). Gives `none` at the end of the input.",
+        "Reads the next line of standard input without its line ending (`\\n` or `\\r\\n`). Gives `none` at the end of the input. Only the coroutine that reads waits: the others run meanwhile, as they do while a `Stream` of `process` or `http` is read. Standard output is flushed first, so a prompt written with `write` shows. A read that is cancelled while it waits takes no input with it.",
     ),
     (
         "read_all",
-        "Reads everything that is left of standard input as text.",
+        "Reads everything that is left of standard input as text. Only the coroutine that reads waits (see `read_line`).",
     ),
     (
         "read_all_bytes",
-        "Reads everything that is left of standard input as `Bytes`, whatever it holds: gzip data, an image, text in another encoding. Use it where `read_all` would fail with `Error.InvalidData`.",
+        "Reads everything that is left of standard input as `Bytes`, whatever it holds: gzip data, an image, text in another encoding. Use it where `read_all` would fail with `Error.InvalidData`. Only the coroutine that reads waits (see `read_line`).",
     ),
 ];
 
@@ -659,6 +663,10 @@ const JSON: Table = &[
         "Writes any value as compact JSON text. A struct is an object with its field names (`@rename` changes one, `@skip` leaves one out, `@skip_none` leaves an optional one out while it is `none`), a `Map[str, V]` is an object, a list is an array, and an `enum` variant without data is its name as a string. When the host sets a memory limit on the `Vm`, a value of more than 1,000,000 elements (counted as written, so a list that holds the same list twice counts both) is an `Error.Unsupported` for `encode` and `pretty`, and the same cap applies to `==`, `hash` and `Value.equals` on a `json.Value`; with no memory limit there is no cap.",
     ),
     ("pretty", "Like `encode`, indented over several lines."),
+    (
+        "schema",
+        "The JSON Schema (draft 2020-12) of the JSON that `encode` writes and `decode[T]` reads, for the type `T` of the call: `json.schema[Player]()`. A struct is `{\"type\":\"object\",\"properties\":..,\"required\":[..],\"additionalProperties\":false}`: a field is required unless its type is optional (`T?`) or it has a default, its key is its `@rename`, a `@skip` field is left out, a `@skip_none` field has no `null` alternative (`encode` never writes one), and `@describe(\"text\")` is the `\"description\"`. `int` is `integer` (a sized integer such as `u8` adds `minimum` and `maximum`), `float` is `number`, `char` a string of one character, `List[T]` an `array` with `items`, a tuple an `array` with `prefixItems`, `Map[str, V]` an `object` with `additionalProperties`, `T?` is `anyOf` the schema of `T` and `null`, and `json.Value` is `{}`. An enum whose variants carry no data is `{\"enum\":[\"Red\",\"Green\"]}`; one with data is a `oneOf` of that list and an object with the single key of each variant that has data, as `decode` reads it. A type that contains itself is written once under `$defs` and used through `$ref`; every other type is written where it is used. `T` can be a type parameter of the generic function that calls `schema`, as for `decode`. A type with no JSON form (a class, `Bytes`, a `Set`, a `Map` whose keys are not `str`, an interface) is a panic that says which, and so is a type whose schema would have over a million nodes.",
+    ),
     ("parse", "Reads JSON text into a `Value` without a type."),
     (
         "decode",
@@ -1127,7 +1135,11 @@ const PROCESS: Table = &[
     ),
     (
         "Child.join",
-        "Waits until the program ends. Other coroutines do not run meanwhile; use `try_wait` with `wait` between, or `run`, to let them.",
+        "Waits until the program ends and its output pipes end, and gives its `Output`. Only the coroutine that calls it waits: the others run meanwhile, and one of them may `kill` the program, which wakes the waiter with what it wrote. Cancelling the waiting coroutine (`cancel()`, or a timeout that stops it) ends the wait and leaves the program running, so the `Child` can be killed, read or joined again; a timeout is a `task.select` on a channel that a coroutine joining the program sends to, and a timer. It closes the input of a program started with `Options.piped` before it waits, and lifts the limit on unread output, as the end of the program does (a cancel does not reopen the input).",
+    ),
+    (
+        "Child.wait",
+        "Waits until the program ends and gives its exit status (`-1` when the system gives none, minus the signal number when a signal ended it on Unix). Only the coroutine that calls it waits, and a cancel ends the wait with the program untouched. It takes nothing else: the input stays open, the output pipes are not waited for (a program it started that still holds them does not hold it up) and are not read, and `join`, `try_wait` and `kill` still give the output. Gives the same status every time.",
     ),
     (
         "Child.kill",
@@ -1139,7 +1151,7 @@ const PROCESS: Table = &[
     ),
     (
         "Child.stdout",
-        "The standard output of a program started with `Options.piped`, as a `Stream` to read while the program runs. From the first call on, the output is the handle's: the `Output` that `try_wait`, `join` and `kill` give has none of it (its `stdout` is empty), and the handle reads it to the end, also after the program was collected. A program whose taken output is not read waits once 1 MiB of it is unread, as on a pipe nobody reads, except while `join` or `kill` waits for it (nothing can read then); read the stream, or `close` it to throw the output away. An output whose handle was never taken is kept in memory for the `Output`. `Error.NotPiped` for a program started without `piped`.",
+        "The standard output of a program started with `Options.piped`, as a `Stream` to read while the program runs. From the first call on, the output is the handle's: the `Output` that `try_wait`, `join` and `kill` give has none of it (its `stdout` is empty), and the handle reads it to the end, also after the program was collected. A program whose taken output is not read waits once 1 MiB of it is unread, as on a pipe nobody reads, except while `join` or `kill` waits for it (the program must be able to end); read the stream, or `close` it to throw the output away. An output whose handle was never taken is kept in memory for the `Output`. `Error.NotPiped` for a program started without `piped`.",
     ),
     (
         "Child.stderr",

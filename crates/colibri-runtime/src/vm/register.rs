@@ -474,6 +474,7 @@ impl Vm {
                 positional: names.is_none(),
                 names,
                 typed: false,
+                extra_generics: Vec::new(),
                 deprecated: None,
                 no_await: false,
                 doc: None,
@@ -896,6 +897,15 @@ impl Vm {
         }
         entry.typed = true;
         Ok(())
+    }
+
+    pub(crate) fn set_type_param(&mut self, index: usize, name: &str) {
+        if let Some(entry) = self.host_fns.get_mut(index) {
+            if !entry.extra_generics.iter().any(|n| n == name) {
+                entry.extra_generics.push(name.to_string());
+            }
+            entry.typed = true;
+        }
     }
 
     /// Registers the constant `name` in `module`.

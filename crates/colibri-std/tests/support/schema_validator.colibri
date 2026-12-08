@@ -1,0 +1,116 @@
+// Prepended to the scripts of tests/json_schema.rs, which import json. A validator for the
+// keywords json.schema writes: type, enum, anyOf, oneOf, $ref, $defs, properties, required,
+// additionalProperties, items, prefixItems, minItems, maxItems, minimum, maximum, minLength and
+// maxLength.
+fn type_ok(v: json.Value, t: str) -> bool {
+    let k = v.kind()
+    return match t {
+        "number" => k == "int" || k == "float"
+        "integer" => k == "int"
+        "boolean" => k == "bool"
+        "string" => k == "string"
+        "null" => k == "null"
+        "array" => k == "list"
+        "object" => k == "map"
+        _ => false
+    }
+}
+
+fn valid(s: json.Value, root: json.Value, v: json.Value) -> bool {
+    if s.kind() == "bool" {
+        return s.as_bool() == some(true)
+    }
+    if let some(ref) = s.get("$ref") {
+        let name = ref.as_str().expect("ref").replace("#/$defs/", "")
+        return valid(root.get("$defs").expect("defs").get(name).expect("def"), root, v)
+    }
+    if let some(t) = s.get("type") {
+        if !type_ok(v, t.as_str().expect("type")) { return false }
+    }
+    if let some(options) = s.get("enum") {
+        let mut found = false
+        for o in options.as_list().expect("enum") {
+            if o == v { found = true }
+        }
+        if !found { return false }
+    }
+    if let some(any) = s.get("anyOf") {
+        let mut n = 0
+        for b in any.as_list().expect("anyOf") {
+            if valid(b, root, v) { n += 1 }
+        }
+        if n == 0 { return false }
+    }
+    if let some(one) = s.get("oneOf") {
+        let mut n = 0
+        for b in one.as_list().expect("oneOf") {
+            if valid(b, root, v) { n += 1 }
+        }
+        if n != 1 { return false }
+    }
+    if let some(lo) = s.get("minimum") {
+        if (v.as_float() or 0.0) < lo.as_float().expect("min") { return false }
+    }
+    if let some(hi) = s.get("maximum") {
+        if (v.as_float() or 0.0) > hi.as_float().expect("max") { return false }
+    }
+    if let some(n) = s.get("minLength") {
+        if v.as_str().expect("str").chars().count() < n.as_int().expect("n") { return false }
+    }
+    if let some(n) = s.get("maxLength") {
+        if v.as_str().expect("str").chars().count() > n.as_int().expect("n") { return false }
+    }
+    if v.kind() == "list" {
+        let items = v.as_list().expect("list")
+        let prefix = s.get("prefixItems")
+        let mut used = 0
+        if let some(p) = prefix {
+            let ps = p.as_list().expect("prefix")
+            used = ps.len()
+            let shared = if ps.len() < items.len() { ps.len() } else { items.len() }
+            for i in 0..shared {
+                if !valid(ps[i], root, items[i]) { return false }
+            }
+        }
+        if let some(n) = s.get("minItems") {
+            if items.len() < n.as_int().expect("n") { return false }
+        }
+        if let some(n) = s.get("maxItems") {
+            if items.len() > n.as_int().expect("n") { return false }
+        }
+        if let some(rest) = s.get("items") {
+            for i in used..items.len() {
+                if !valid(rest, root, items[i]) { return false }
+            }
+        }
+    }
+    if v.kind() == "map" {
+        let props = s.get("properties")
+        let extra = s.get("additionalProperties")
+        for key in v.keys() {
+            let value = v.get(key).expect("key")
+            let mut declared: json.Value? = none
+            if let some(p) = props { declared = p.get(key) }
+            if let some(d) = declared {
+                if !valid(d, root, value) { return false }
+            } else if let some(e) = extra {
+                if !valid(e, root, value) { return false }
+            }
+        }
+        if let some(req) = s.get("required") {
+            for r in req.as_list().expect("required") {
+                if v.get(r.as_str().expect("name")).is_none() { return false }
+            }
+        }
+    }
+    return true
+}
+
+fn check[T](text: str) -> str {
+    let s = json.schema[T]()
+    let doc = json.parse(text).expect("the document parses")
+    let by_schema = valid(s, s, doc)
+    let by_decode = json.decode[T](text).is_ok()
+    if by_schema == by_decode { return "agree {by_decode}" }
+    return "DISAGREE schema={by_schema} decode={by_decode} on {text}"
+}

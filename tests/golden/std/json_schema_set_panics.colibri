@@ -1,0 +1,8 @@
+import json
+
+struct Tags { names: Set[str] }
+
+fn main() {
+    print(json.schema[Tags]())
+}
+// panic: json.schema: cannot describe `Set[str]`: `json.decode` cannot read a `Set`, so there is no schema for one; use a `List`

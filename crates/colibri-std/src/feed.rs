@@ -90,6 +90,9 @@ pub(crate) struct Inner {
     /// A reader waits for more than `cap` lets in: the producer pushes past the cap until a
     /// read returns (or the reader gives up).
     starved: bool,
+    /// A producer that works only when asked (`io`'s reader of standard input) was asked for
+    /// more and has not delivered it yet: nobody asks again meanwhile.
+    pulling: bool,
     /// Bumped by every change a waiter may care about, so that a waiter that looked and then
     /// registers can tell that it missed one.
     version: u64,
@@ -119,6 +122,25 @@ impl Inner {
             self.head = 0;
         }
         out
+    }
+
+    /// Whether the producer reached the end (or a failure) that no read has taken yet.
+    pub(crate) fn is_ended(&self) -> bool {
+        self.ended
+    }
+
+    /// For a producer that is asked for data (see [`Feed::deliver`]): whether the caller must
+    /// ask it now. `false` when it was asked already and has not answered.
+    pub(crate) fn must_ask(&mut self) -> bool {
+        !std::mem::replace(&mut self.pulling, true)
+    }
+
+    /// A read took the end of the stream that a producer asked for data reached: the stream
+    /// can go on after it (a terminal that gets more input after Ctrl-D). Gives the failure that
+    /// ended it, if there was one.
+    pub(crate) fn take_end(&mut self) -> Option<Cut> {
+        self.ended = false;
+        self.failure.take()
     }
 }
 
@@ -153,6 +175,7 @@ impl Feed {
                 uncapped: false,
                 owned: false,
                 starved: false,
+                pulling: false,
                 version: 0,
                 next_waiter: 0,
                 wakers: Vec::new(),
@@ -245,6 +268,21 @@ impl Feed {
             g = self.changed.wait(g).unwrap_or_else(PoisonError::into_inner);
         }
         g.data.extend_from_slice(bytes);
+        self.wake(g);
+    }
+
+    /// The answer of a producer that works only when asked (see [`Inner::must_ask`]): `bytes`,
+    /// then the end of the stream if `ended` (`failure` says what cut it short).
+    pub(crate) fn deliver(&self, bytes: &[u8], ended: bool, failure: Option<Cut>) {
+        if !bytes.is_empty() {
+            self.push(bytes);
+        }
+        let mut g = self.lock();
+        g.pulling = false;
+        if ended {
+            g.ended = true;
+            g.failure = failure;
+        }
         self.wake(g);
     }
 
@@ -603,6 +641,47 @@ pub(crate) fn read_with<T>(
     }
 }
 
+/// Suspends the calling coroutine until `feed` has ended (it need not be read: a stream whose
+/// producer ends it, as the pipes of a program do when nothing holds them any more). `Err` with
+/// the words for a wait the runtime refused. A cancel of the coroutine takes its waker out and
+/// unwinds the call, as for a read.
+pub(crate) fn await_end(cx: &mut Ctx, feed: &Arc<Feed>) -> Result<(), String> {
+    loop {
+        let seen = {
+            let g = feed.lock();
+            if g.ended {
+                return Ok(());
+            }
+            g.version
+        };
+        let waiting = cx.try_await_completion::<()>(|completer| {
+            let token = Arc::clone(completer.token());
+            let mut g = feed.lock();
+            if g.version != seen {
+                drop(g);
+                completer.complete(());
+                return Ok(());
+            }
+            let id = g.next_waiter;
+            g.next_waiter += 1;
+            let shared: Shared = Arc::new(Mutex::new(Some(completer)));
+            g.wakers.push((id, Box::new(move || fire(&shared))));
+            drop(g);
+            let weak = Arc::downgrade(feed);
+            token.on_cancel(move || {
+                if let Some(feed) = weak.upgrade() {
+                    feed.forget_waiter(id);
+                }
+            });
+            Ok(())
+        });
+        match waiting {
+            Ok(()) => {}
+            Err(Incomplete::NotStarted(m) | Incomplete::Dropped(m)) => return Err(m),
+        }
+    }
+}
+
 /// The end of the stream, or the error that cut it short.
 fn at_end<T>(g: &Inner, end: T) -> Result<Step<T>, Fail> {
     match &g.failure {
@@ -767,6 +846,25 @@ mod tests {
         assert_eq!(feed.take_all().len(), 10);
         producer.join().unwrap();
         assert_eq!(feed.take_all(), vec![1; 5]);
+    }
+
+    #[test]
+    fn what_a_producer_delivers_stays_for_the_next_read_when_nobody_waits() {
+        let feed = Feed::new(None);
+        // The reader asked, and was cancelled: nobody waits when the answer comes.
+        assert!(feed.lock().must_ask());
+        assert!(!feed.lock().must_ask(), "asked once, until it answers");
+        feed.deliver(b"late\n", false, None);
+        assert_eq!(feed.lock().available(), b"late\n");
+        assert!(
+            feed.lock().must_ask(),
+            "the answer came: asking is open again"
+        );
+        // The end of the input is kept for the read that comes, and taken by it only.
+        feed.deliver(&[], true, None);
+        assert!(feed.lock().is_ended());
+        assert!(feed.lock().take_end().is_none());
+        assert!(!feed.lock().is_ended());
     }
 
     #[test]

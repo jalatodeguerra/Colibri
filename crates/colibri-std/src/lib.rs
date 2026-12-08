@@ -252,14 +252,15 @@ pub fn install_with(vm: &mut Vm, config: StdConfig) -> Result<(), Error> {
 /// Tells the VM which functions never wait for anything outside the program, so that a
 /// coroutine may call them (a function that may wait is refused beside running coroutines until
 /// the VM can suspend one for a wait). Everything of `net`, `process` and `http` may wait, and
-/// so may `time.sleep` and the file handles of `fs`; the rest is pure.
+/// so may `time.sleep`, the reads of `io` and the file handles of `fs`; the rest is pure.
 fn declare_no_await(vm: &mut Vm) {
     for module in [
-        "io", "path", "os", "math", "rand", "str", "json", "regex", "args", "datetime", "base64",
-        "hex", "hash", "csv", "toml", "assets", "log", "url", "gzip", "zip",
+        "path", "os", "math", "rand", "str", "json", "regex", "args", "datetime", "base64", "hex",
+        "hash", "csv", "toml", "assets", "log", "url", "gzip", "zip",
     ] {
         vm.no_await_module(module, &[]);
     }
+    vm.no_await_module("io", &["read_line", "read_all", "read_all_bytes"]);
     vm.no_await_module("time", &["sleep"]);
     vm.no_await_module("fs", &["open", "create", "open_append", "File.*"]);
 }

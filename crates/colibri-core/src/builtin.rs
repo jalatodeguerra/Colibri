@@ -160,6 +160,10 @@ pub fn work_of(op: Builtin, recv: Option<&Value>) -> Option<usize> {
             | B::BytesFindFrom
             | B::BytesContains
             | B::StrToBytes
+            | B::StrDisplayWidth
+            | B::StrGraphemes
+            | B::StrStripAnsi
+            | B::StrTruncateWidth
     );
     if !walks {
         return None;
@@ -495,6 +499,10 @@ pub trait Builtins: Engine {
             | Builtin::StrRSplitOnce
             | Builtin::StrPadLeft
             | Builtin::StrPadRight
+            | Builtin::StrDisplayWidth
+            | Builtin::StrGraphemes
+            | Builtin::StrStripAnsi
+            | Builtin::StrTruncateWidth
             | Builtin::StrSlice => return self.str_op(fiber, op, args, span),
             Builtin::CharIsDigit
             | Builtin::CharIsNumeric

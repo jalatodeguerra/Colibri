@@ -54,7 +54,7 @@ libc = { workspace = true }
 # `SO_EXCLUSIVEADDRUSE` (`setsockopt`) for the listeners of `net` on Windows, and the time zone
 # conversion behind the local time of `datetime` (`SystemTimeToTzSpecificLocalTime`).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_Console", "Win32_System_Time"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_Console", "Win32_System_Threading", "Win32_System_Time"] }
 
 # `GetProcessTimes`, for the idle-CPU test of `net` (`getrusage` is the call on Unix), and a
 # snapshot of the process's threads, for the idle-threads test (`/proc/self/task` is the way on

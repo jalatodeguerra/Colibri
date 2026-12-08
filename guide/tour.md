@@ -1752,8 +1752,8 @@ Things to know:
 ## Bytes and JSON
 
 `Bytes` is an immutable byte string that needs no import, and `BytesBuilder` builds one. `json`
-encodes any value and decodes into a type, with `@rename`, `@skip` and `@skip_none` attributes for the shape of
-the document; `json.Value` is for a document of unknown shape.
+encodes any value and decodes into a type, with `@rename`, `@skip`, `@skip_none` and `@describe` attributes for the
+shape of the document; `json.schema[T]()` gives the JSON Schema of a type; `json.Value` is for a document of unknown shape.
 
 ```colibri
 import json

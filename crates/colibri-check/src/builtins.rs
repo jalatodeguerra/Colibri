@@ -67,6 +67,22 @@ pub(crate) fn sig(op: Builtin, params: Vec<(&'static str, Ty)>, ret: Ty) -> Sig 
     }
 }
 
+/// The value of a parameter of a built-in method that may be left out: written as the source of
+/// the default (a literal), as for a parameter of a function that has one.
+fn builtin_default(op: Builtin, param: &str) -> Option<&'static ast::Expr> {
+    use std::sync::OnceLock;
+    static ELLIPSIS: OnceLock<ast::Expr> = OnceLock::new();
+    match (op, param) {
+        // `s.truncate_width(width)` ends a cut text in "…" (U+2026), one column wide.
+        (Builtin::StrTruncateWidth, "ellipsis") => Some(ELLIPSIS.get_or_init(|| ast::Expr {
+            id: ast::NodeId(u32::MAX),
+            span: colibri_syntax::Span::new(colibri_syntax::FileId(0), 0, 0),
+            kind: ast::ExprKind::Str(vec![ast::StrSeg::Lit("\u{2026}".to_string())]),
+        })),
+        _ => None,
+    }
+}
+
 pub(crate) fn optional(t: Ty) -> Ty {
     Ty::Option(Box::new(t))
 }
@@ -118,6 +134,10 @@ const STR_METHODS: &[&str] = &[
     "pad_right",
     "pad_left_with",
     "pad_right_with",
+    "display_width",
+    "graphemes",
+    "strip_ansi",
+    "truncate_width",
     "to_bytes",
     "clone",
 ];
@@ -360,6 +380,14 @@ fn str_sig(name: &str) -> Option<Sig> {
         "pad_right_with" => sig(
             Builtin::StrPadRight,
             vec![("width", Ty::INT), ("fill", Ty::Char)],
+            Ty::Str,
+        ),
+        "display_width" => sig(Builtin::StrDisplayWidth, vec![], Ty::INT),
+        "graphemes" => sig(Builtin::StrGraphemes, vec![], Ty::List(Box::new(Ty::Str))),
+        "strip_ansi" => sig(Builtin::StrStripAnsi, vec![], Ty::Str),
+        "truncate_width" => sig(
+            Builtin::StrTruncateWidth,
+            vec![("width", Ty::INT), ("ellipsis", Ty::Str)],
             Ty::Str,
         ),
         "to_bytes" => sig(Builtin::StrToBytes, vec![], Ty::Bytes),
@@ -1166,7 +1194,7 @@ impl FnCtx<'_, '_> {
                 name: (*pname).to_string(),
                 ty: ty.clone(),
                 span: name.span,
-                default: None,
+                default: builtin_default(sig.op, pname),
                 mutable: false,
                 module: BASE,
             })

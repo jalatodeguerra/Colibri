@@ -345,6 +345,7 @@ fn prelude_option(span: Span) -> TypeDef {
                         rename: None,
                         skip: false,
                         skip_none: false,
+                        describe: None,
                     }],
                     named: false,
                 },
@@ -368,6 +369,7 @@ fn prelude_result(span: Span) -> TypeDef {
             rename: None,
             skip: false,
             skip_none: false,
+            describe: None,
         }],
         named: false,
     };

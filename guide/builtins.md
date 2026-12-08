@@ -146,6 +146,10 @@ A `str` is immutable UTF-8 text. Indexes and lengths count bytes, and `s[a..b]` 
 | `replace(from, to)` | a new string with every match replaced |
 | `pad_left(width)`, `pad_right(width)` | pad with spaces to a width |
 | `pad_left_with(width, fill)`, `pad_right_with(width, fill)` | pad with a `char` |
+| `display_width()` | the columns the text takes in a terminal, `int` (see below) |
+| `graphemes()` | `List[str]`: the extended grapheme clusters, what a person counts as one letter |
+| `strip_ansi()` | the text without its terminal escape sequences |
+| `truncate_width(width, ellipsis: "…")` | at most `width` columns, ending in `ellipsis` where text was cut |
 | `to_bytes()` | the UTF-8 bytes, as `Bytes` |
 
 The module [`str`](std/str.md) adds `parse_int`, `parse_float`, `parse_bool`, `ord` and `chr`;
@@ -231,6 +235,52 @@ true
 hi
 hi///
 ///hi
+```
+
+### Text in a terminal
+
+`len()` counts bytes and `char_count()` counts characters, and neither is how wide a line looks:
+Chinese, Japanese and Korean characters and most emoji take two columns, a combining accent or a
+zero-width joiner takes none, and an emoji made of several characters (a flag, a family, a skin
+tone) is one two-column cluster. `display_width()` follows Unicode's rules for that (the
+`unicode-width` tables, with ambiguous characters one column wide, as outside East Asian contexts).
+Escape sequences that colour or move the cursor (CSI such as `ESC [ 31 m`, OSC such as hyperlinks
+that end in BEL or `ESC \`, and the other `ESC` sequences) take no columns, and neither do the other
+control characters: a tab or a newline has no width of its own, because where it moves the cursor
+depends on the terminal.
+
+`graphemes()` splits at extended grapheme cluster boundaries (UAX #29), so a base letter keeps its
+accents and an emoji sequence stays whole. `strip_ansi()` takes the escape sequences out and leaves
+the rest, tabs and newlines included.
+
+`truncate_width(width)` keeps the text if it fits and otherwise cuts it so that the result, with
+the ellipsis, is at most `width` columns. It never cuts a cluster in two, so it may stop a column
+early before a wide character. The ellipsis is `…` unless you pass another (`ellipsis: "..."`); one
+that is wider than `width` is left out, and the text is cut to `width` alone. Escape sequences are
+kept whole: those before the cut stay where they are, and those after it follow the ellipsis, so
+text that was coloured is also reset. A negative width is a panic.
+
+```colibri
+fn main() {
+    let line = "日本語のテキスト"
+    print("{line.len()} bytes, {line.char_count()} characters, {line.display_width()} columns")
+    print(line.truncate_width(9))
+    print("hello world".truncate_width(8, ellipsis: "..."))
+    let flag = "🇺🇸 ok"
+    print("{flag.graphemes()} {flag.display_width()}")
+    let coloured = "\u{1b}[31mred and blue\u{1b}[0m"
+    print("{coloured.display_width()} {coloured.strip_ansi()}")
+    print(coloured.truncate_width(6).strip_ansi())
+}
+```
+
+```output
+24 bytes, 8 characters, 16 columns
+日本語の…
+hello...
+["🇺🇸", " ", "o", "k"] 5
+12 red and blue
+red a…
 ```
 
 ## `StrBuilder`

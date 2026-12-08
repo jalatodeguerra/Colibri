@@ -1,0 +1,47 @@
+// `truncate_width(width, ellipsis)`: at most `width` columns, never inside a cluster, ending in
+// the ellipsis ("…" unless given) when something was cut.
+fn show(s: str) -> str {
+    return s.replace("\u{1b}", "ESC").replace("\u{7}", "BEL")
+}
+
+fn main() {
+    print("hello world".truncate_width(8))
+    print("hello world".truncate_width(8, "..."))
+    print("hello world".truncate_width(8, ellipsis: ">"))
+    print("hello".truncate_width(5))
+    print("hello".truncate_width(50))
+    print("hello world".truncate_width(0).len())
+    // A wide character that does not fit goes whole.
+    print("日本語です".truncate_width(6))
+    print("日本語です".truncate_width(7))
+    // A ZWJ sequence and a base with its mark are not split.
+    print("ab👩\u{200d}🔬cd".truncate_width(4).graphemes())
+    print("e\u{301}e\u{301}e\u{301}".truncate_width(2).graphemes())
+    // An ellipsis wider than the width is left out.
+    print("hello world".truncate_width(2, "..."))
+    // Escape sequences stay whole; the ones after the cut follow the ellipsis.
+    let coloured = "\u{1b}[31mhello world\u{1b}[0m"
+    let cut = coloured.truncate_width(8)
+    print(show(cut))
+    print(cut.display_width())
+    print(show("\u{1b}]8;;http://x\u{7}日本語の文章\u{1b}]8;;\u{7}".truncate_width(7)))
+    for w in 0..12 {
+        assert("hello world".truncate_width(w).display_width() <= w)
+        assert("日本語の文章です".truncate_width(w).display_width() <= w)
+    }
+}
+
+// expect: hello w…
+// expect: hello...
+// expect: hello w>
+// expect: hello
+// expect: hello
+// expect: 0
+// expect: 日本…
+// expect: 日本語…
+// expect: ["a", "b", "…"]
+// expect: ["é", "…"]
+// expect: he
+// expect: ESC[31mhello w…ESC[0m
+// expect: 8
+// expect: ESC]8;;http://xBEL日本語…ESC]8;;BEL

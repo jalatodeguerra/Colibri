@@ -1,0 +1,14 @@
+// `io.flush` writes out a partial line; the text is the same with or without it.
+import io
+
+fn main() {
+    io.write("a")
+    io.flush()
+    io.write("b\n")
+    io.flush()
+    io.flush()
+    print("c")
+}
+
+// expect: ab
+// expect: c

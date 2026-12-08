@@ -2,9 +2,10 @@
 //!
 //! `run` waits for the program and collects its output (on a background thread: inside a
 //! coroutine only that coroutine waits, and cancelling it kills the program); `spawn` starts it
-//! and gives back a `Child` a script can poll with `try_wait` (and `wait(0.01)` between polls, so other
-//! coroutines keep running). A program that cannot be started is an `err`; one that runs and
-//! exits with a non-zero status is an `Output` with that `status`.
+//! and gives back a `Child`: `join` and `wait` suspend only the calling coroutine until the
+//! program ends (a thread that blocks until then wakes it), or a script can poll with `try_wait`.
+//! A program that cannot be started is an `err`; one that runs and exits with a non-zero status
+//! is an `Output` with that `status`.
 //!
 //! `spawn_with` with `Options.piped` keeps the program's three pipes open for a script to use
 //! while it runs (a language server, an MCP server): `Child.stdin()` has `write`, `write_bytes`,
@@ -431,6 +432,11 @@ impl Proc {
     }
 
     fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        // Collected already (by `try_wait`): its number may belong to someone else now, so no
+        // wait for it; the status was kept.
+        if self.reaped {
+            return self.child.wait();
+        }
         // Waits without collecting first (where the system can), so that the group stays
         // registered, and signalled, while this blocks.
         block_until_ended(self.child.id());
@@ -993,7 +999,27 @@ fn run_inheriting(cx: &mut Ctx, program: &str, args: &[String]) -> Result<i64, T
 
 /// A running program, from `process.spawn`. Dropping one that has not finished kills it (its
 /// process group too, with `Options.group`).
+///
+/// Every method takes the handle shared and locks `state` only for as long as it looks or
+/// changes something, never while a coroutine waits: `join` and `wait` suspend their caller
+/// (the thread that watches the program end wakes it, see [`Child::watch`]), and meanwhile
+/// another coroutine may `kill` the program, read its pipes or `join` as well.
 pub(crate) struct Child {
+    program: String,
+    /// The operating system's process number.
+    pid: u32,
+    state: Arc<Mutex<ChildState>>,
+    /// Ended by the watcher thread when the program has ended (not collected: see
+    /// [`block_until_ended`]).
+    exit: Arc<Feed>,
+    /// The watcher thread was started.
+    watching: AtomicBool,
+    /// The two pipes' feeds, which end when nothing holds the pipes any more.
+    pipe_feeds: [Arc<Feed>; 2],
+}
+
+/// What a [`Child`] changes.
+struct ChildState {
     program: String,
     proc: Proc,
     feeder: Option<JoinHandle<()>>,
@@ -1186,7 +1212,7 @@ impl Stream {
     }
 }
 
-impl Child {
+impl ChildState {
     /// The program ended on its own with `status`: waits for its pipes to end, which is when
     /// everything that held them is gone too.
     fn finish(&mut self, status: ExitStatus) -> Raw {
@@ -1238,19 +1264,26 @@ impl Child {
         }
     }
 
-    fn wait(&mut self) -> Result<Raw, TypedError> {
-        if let Some(done) = &self.done {
-            return Ok(done.clone());
-        }
-        // A program that waits for the end of its input would never end: as in Python's
-        // `communicate`, the input is closed first (after the writes already called). And no
-        // coroutine can read while this waits: the program must not wait for one.
+    /// What `join` does before it waits: a program that waits for the end of its input would
+    /// never end, so (as in Python's `communicate`) the input is closed first, after the
+    /// writes already called; and no coroutine reads the output while the caller waits, so the
+    /// program must not wait for one.
+    fn prepare_join(&mut self) {
         if let Some(piped) = &self.piped {
             piped
                 .stdin
                 .close("the program is being waited for with `join`");
             piped.uncap();
         }
+    }
+
+    /// Collects the program, waiting (on this thread) for it to end if it has not. `join` calls
+    /// it once the program and its pipes have ended, so that it returns at once.
+    fn wait(&mut self) -> Result<Raw, TypedError> {
+        if let Some(done) = &self.done {
+            return Ok(done.clone());
+        }
+        self.prepare_join();
         match self.proc.wait() {
             Ok(status) => Ok(self.finish(status)),
             Err(e) => Err(self.wait_error(&e)),
@@ -1284,7 +1317,7 @@ impl Child {
     }
 }
 
-impl Drop for Child {
+impl Drop for ChildState {
     fn drop(&mut self) {
         if self.done.is_none() {
             if let Some(piped) = &self.piped {
@@ -1296,7 +1329,7 @@ impl Drop for Child {
     }
 }
 
-impl Child {
+impl ChildState {
     fn handles(&self, what: &str) -> Result<&Piped, TypedError> {
         self.piped.as_ref().ok_or_else(|| {
             Kind::NotPiped.error(format!(
@@ -1333,80 +1366,293 @@ impl Child {
     }
 }
 
+impl Child {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ChildState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Starts the thread that blocks until the program has ended and then ends `exit`, which
+    /// wakes whoever waits for it. It starts at the first wait, once; `false` if there is no
+    /// thread to be had (the wait then blocks this one). The thread does not collect the
+    /// program, so a `kill` at that moment still signals its own number and group.
+    fn watch(&self) -> bool {
+        if self.watching.swap(true, Ordering::SeqCst) {
+            return true;
+        }
+        let target = {
+            let st = self.lock();
+            if st.done.is_some() || st.proc.reaped {
+                // Nothing to wait for: it was collected already.
+                self.exit.end(None);
+                return true;
+            }
+            watch_target(&st.proc)
+        };
+        let exit = Arc::clone(&self.exit);
+        let state = Arc::downgrade(&self.state);
+        let spawned = std::thread::Builder::new()
+            .name("colibri-child-wait".into())
+            .spawn(move || {
+                wait_for_exit(target, &state);
+                exit.end(None);
+            });
+        if spawned.is_err() {
+            self.watching.store(false, Ordering::SeqCst);
+        }
+        spawned.is_ok()
+    }
+
+    /// Suspends the calling coroutine until `feed` has ended. A cancel of the coroutine ends the
+    /// wait and unwinds the call, leaving the program as it is.
+    fn await_end(&self, cx: &mut Ctx, feed: &Arc<Feed>) -> Result<(), TypedError> {
+        feed::await_end(cx, feed)
+            .map_err(|why| Kind::Other.error(format!("cannot wait for `{}`: {why}", self.program)))
+    }
+
+    /// `join`: waits for the program and for its pipes to end, and gives what it wrote. Only the
+    /// calling coroutine waits.
+    fn join(&self, cx: &mut Ctx) -> Result<Raw, TypedError> {
+        {
+            let mut st = self.lock();
+            if let Some(done) = &st.done {
+                return Ok(done.clone());
+            }
+            st.prepare_join();
+        }
+        if self.watch() {
+            self.await_end(cx, &self.exit)?;
+            for feed in &self.pipe_feeds {
+                self.await_end(cx, feed)?;
+            }
+        }
+        self.lock().wait()
+    }
+
+    /// `wait`: waits for the program to end and gives its status, taking nothing else: the
+    /// pipes stay readable and `join` and `try_wait` still give the output.
+    fn exit_status(&self, cx: &mut Ctx) -> Result<i64, TypedError> {
+        if let Some(done) = &self.lock().done {
+            return Ok(done.status);
+        }
+        if self.watch() {
+            self.await_end(cx, &self.exit)?;
+        }
+        let mut st = self.lock();
+        if let Some(done) = &st.done {
+            return Ok(done.status);
+        }
+        // Something still holds its pipes (a program it started): it stays uncollected, as for
+        // `try_wait`, so that `kill` can still end its group; its status is read without it.
+        if st.pipes.as_ref().is_some_and(|p| !p.all_ended())
+            && let Some(code) = peek_status(st.proc.child.id())
+        {
+            return Ok(code);
+        }
+        let status = match st.proc.try_wait() {
+            Ok(Some(status)) => Ok(status),
+            // Not over (the watcher is gone, or its number was another program's): wait here.
+            Ok(None) => st.proc.wait(),
+            Err(e) => Err(e),
+        };
+        match status {
+            Ok(status) => Ok(status_code(status)),
+            Err(e) => Err(st.wait_error(&e)),
+        }
+    }
+}
+
+/// The status of a program that has ended and not been collected, left uncollected.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn peek_status(pid: u32) -> Option<i64> {
+    // SAFETY: `info` is a plain out-parameter that is only written; `pid` is our child, which
+    // has not been collected (so the number is still ours).
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let r = libc::waitid(
+            libc::P_PID,
+            libc::id_t::from(pid),
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        if r != 0 {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        let code = info.si_status();
+        #[cfg(target_os = "macos")]
+        let code = info.si_status;
+        match info.si_code {
+            libc::CLD_EXITED => Some(i64::from(code)),
+            libc::CLD_KILLED | libc::CLD_DUMPED => Some(-i64::from(code)),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn peek_status(_pid: u32) -> Option<i64> {
+    None
+}
+
+/// What the thread that watches a program needs to know when it has ended.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type WatchTarget = u32;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn watch_target(proc: &Proc) -> WatchTarget {
+    proc.child.id()
+}
+
+/// Blocks until the program has ended, without collecting it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wait_for_exit(pid: WatchTarget, _state: &std::sync::Weak<Mutex<ChildState>>) {
+    block_until_ended(pid);
+}
+
+/// A handle of its own to the process, so that waiting for it does not depend on the `Child`
+/// being alive (the handle closes when the thread is done).
+#[cfg(windows)]
+type WatchTarget = Option<std::os::windows::io::OwnedHandle>;
+
+#[cfg(windows)]
+fn watch_target(proc: &Proc) -> WatchTarget {
+    use std::os::windows::io::AsHandle;
+    proc.child.as_handle().try_clone_to_owned().ok()
+}
+
+#[cfg(windows)]
+fn wait_for_exit(target: WatchTarget, state: &std::sync::Weak<Mutex<ChildState>>) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+    if let Some(handle) = target {
+        // SAFETY: the handle is a process handle that this thread owns until it returns.
+        unsafe {
+            WaitForSingleObject(handle.as_raw_handle(), INFINITE);
+        }
+    } else {
+        poll_for_exit(state);
+    }
+}
+
+/// Where no call blocks until a program ends without collecting it: looks every few
+/// milliseconds, on the watcher thread (never on the interpreter's).
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+type WatchTarget = ();
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn watch_target(_proc: &Proc) -> WatchTarget {}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn wait_for_exit(_target: WatchTarget, state: &std::sync::Weak<Mutex<ChildState>>) {
+    poll_for_exit(state);
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn poll_for_exit(state: &std::sync::Weak<Mutex<ChildState>>) {
+    let mut nap = Duration::from_micros(200);
+    loop {
+        let Some(state) = state.upgrade() else {
+            return;
+        };
+        let over = !matches!(
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .proc
+                .try_wait(),
+            Ok(None)
+        );
+        drop(state);
+        if over {
+            return;
+        }
+        std::thread::sleep(nap);
+        nap = (nap * 2).min(Duration::from_millis(10));
+    }
+}
+
 impl HostType for Child {
     const NAME: &'static str = "Child";
 
     fn describe(d: &mut TypeBuilder<Self>) {
         // The operating system's process number.
-        d.method("id", [], |this: &Child| i64::from(this.proc.child.id()));
+        d.method("id", [], |this: &Child| i64::from(this.pid));
         // `none` while it still runs; its output (the same every time) once it ended.
-        d.method_mut(
+        d.method(
             "try_wait",
             [],
-            |cx: &mut Ctx, this: &mut Child| -> Result<Option<Output>, TypedError> {
-                let Some(raw) = this.try_wait()? else {
+            |cx: &mut Ctx, this: &Child| -> Result<Option<Output>, TypedError> {
+                let Some(raw) = this.lock().try_wait()? else {
                     return Ok(None);
                 };
                 check_output(cx, &this.program, &raw)?;
                 Ok(Some(raw.text()))
             },
         );
-        d.method_mut(
+        d.method(
             "try_wait_bytes",
             [],
-            |cx: &mut Ctx, this: &mut Child| -> Result<Option<BytesOutput>, TypedError> {
-                let Some(raw) = this.try_wait()? else {
+            |cx: &mut Ctx, this: &Child| -> Result<Option<BytesOutput>, TypedError> {
+                let Some(raw) = this.lock().try_wait()? else {
                     return Ok(None);
                 };
                 check_output(cx, &this.program, &raw)?;
                 Ok(Some(raw.bytes()))
             },
         );
-        // Blocks until it ends. Other coroutines do not run meanwhile (a host object stays
-        // borrowed while it waits): poll `try_wait` with `wait(0.01)` between calls to let
-        // them, or use `run`.
-        d.method_mut(
+        // Waits until it ends, and then until its pipes end, and gives its output. Only the
+        // calling coroutine waits; a cancel of it ends the wait and leaves the program running.
+        d.method(
             "join",
             [],
-            |cx: &mut Ctx, this: &mut Child| -> Result<Output, TypedError> {
-                let raw = this.wait()?;
+            |cx: &mut Ctx, this: &Child| -> Result<Output, TypedError> {
+                let raw = this.join(cx)?;
                 check_output(cx, &this.program, &raw)?;
                 Ok(raw.text())
             },
         );
-        d.method_mut(
+        d.method(
             "join_bytes",
             [],
-            |cx: &mut Ctx, this: &mut Child| -> Result<BytesOutput, TypedError> {
-                let raw = this.wait()?;
+            |cx: &mut Ctx, this: &Child| -> Result<BytesOutput, TypedError> {
+                let raw = this.join(cx)?;
                 check_output(cx, &this.program, &raw)?;
                 Ok(raw.bytes())
             },
         );
+        // Waits until it ends and gives its exit status, and nothing else.
+        d.method(
+            "wait",
+            [],
+            |cx: &mut Ctx, this: &Child| -> Result<i64, TypedError> { this.exit_status(cx) },
+        );
         // The ends of the pipes of a program started with `Options.piped`.
         d.method("stdin", [], |this: &Child| -> Result<Stdin, TypedError> {
-            let piped = this.handles("stdin")?;
+            let st = this.lock();
+            let piped = st.handles("stdin")?;
             Ok(Stdin {
                 pipe: Arc::clone(&piped.stdin),
             })
         });
-        d.method("stdout", [], |this: &Child| this.stream("stdout"));
-        d.method("stderr", [], |this: &Child| this.stream("stderr"));
+        d.method("stdout", [], |this: &Child| this.lock().stream("stdout"));
+        d.method("stderr", [], |this: &Child| this.lock().stream("stderr"));
         // Ends it now (fine if it already ended) and gives its output so far.
-        d.method_mut(
+        d.method(
             "kill",
             [],
-            |cx: &mut Ctx, this: &mut Child| -> Result<Output, TypedError> {
-                let raw = this.kill()?;
+            |cx: &mut Ctx, this: &Child| -> Result<Output, TypedError> {
+                let raw = this.lock().kill()?;
                 check_output(cx, &this.program, &raw)?;
                 Ok(raw.text())
             },
         );
-        d.method_mut(
+        d.method(
             "kill_bytes",
             [],
-            |cx: &mut Ctx, this: &mut Child| -> Result<BytesOutput, TypedError> {
-                let raw = this.kill()?;
+            |cx: &mut Ctx, this: &Child| -> Result<BytesOutput, TypedError> {
+                let raw = this.lock().kill()?;
                 check_output(cx, &this.program, &raw)?;
                 Ok(raw.bytes())
             },
@@ -1804,14 +2050,23 @@ fn spawn(
         out: Arc::clone(&pipes.out),
         err: Arc::clone(&pipes.err),
     });
+    let pid = child.id();
+    let pipe_feeds = [Arc::clone(&pipes.out), Arc::clone(&pipes.err)];
     Ok(Child {
-        program,
-        proc: Proc::new(child, opts.group),
-        feeder,
-        pipes: Some(pipes),
-        done: None,
-        piped,
-        mem_cap,
+        program: program.clone(),
+        pid,
+        state: Arc::new(Mutex::new(ChildState {
+            program,
+            proc: Proc::new(child, opts.group),
+            feeder,
+            pipes: Some(pipes),
+            done: None,
+            piped,
+            mem_cap,
+        })),
+        exit: Feed::new_with_mem_cap(None, None),
+        watching: AtomicBool::new(false),
+        pipe_feeds,
     })
 }
 

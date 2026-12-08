@@ -27,6 +27,7 @@
 //! payload, an `Error`, only if the JSON has an `err`). A struct field that has a default may be absent from the object
 //! and takes its default; one without a default is an error (unless it is an `Option`).
 
+mod schema;
 mod value;
 pub(crate) use value::Jv;
 
@@ -1300,6 +1301,28 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         decode(cx, &text)
     })?
     .typed()?;
+    // fn schema[T]() -> Value: the JSON Schema of `T`, as `json.schema[Player]()`.
+    m.register_fn_named("schema", [], |cx: &mut Ctx| -> Jv {
+        let Some(ty) = cx.type_args().first().cloned() else {
+            cx.raise("json.schema: the call has no type (internal error)");
+        };
+        let defs = cx.type_defs_shared();
+        // A type of a few lines can have a schema of millions of nodes (see `schema`): under a
+        // memory limit the schema is checked against it while it is made, not after.
+        let mut schema = schema::Schema::new(defs, cx.memory_headroom());
+        match schema.root(&ty) {
+            Ok(jv) => {
+                cx.reserve_memory(schema.bytes());
+                jv
+            }
+            Err(schema::Refused::Memory(bytes)) => {
+                cx.reserve_memory(bytes);
+                cx.raise("json.schema: the schema does not fit under the memory limit")
+            }
+            Err(schema::Refused::Panic(message)) => cx.raise(message),
+        }
+    })?
+    .type_param("T");
     Ok(())
 }
 

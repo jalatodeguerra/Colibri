@@ -171,6 +171,27 @@ fn a_typed_function_called_in_generic_code_gets_the_caller_type() {
 }
 
 #[test]
+fn a_type_parameter_no_signature_mentions_is_declared_and_read_at_the_call() {
+    let (mut vm, out) = vm();
+    vm.std_module("demo")
+        .register_fn_named("name_of", [], |cx: &mut Ctx| {
+            let ty = cx.type_args().first().cloned().unwrap();
+            ty.to_string()
+        })
+        .unwrap()
+        .type_param("T");
+    let text = vm.std_module("demo").interface_text();
+    assert!(text.contains("@typed fn name_of[T]() -> str"), "{text}");
+    vm.load_source(
+        "a.colibri",
+        "import demo\nfn via[U]() -> str => demo.name_of[List[U]]()\nfn main() {\n    print(demo.name_of[int]())\n    print(via[str]())\n}\n",
+    )
+    .unwrap();
+    vm.run_main().unwrap();
+    assert_eq!(out.contents(), "int\nList[str]\n");
+}
+
+#[test]
 fn typed_needs_a_generic_function() {
     let (mut vm, _) = vm();
     let mut module = vm.std_module("demo");

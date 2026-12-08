@@ -619,7 +619,7 @@ impl<'a> Checker<'a> {
             let (ty, weak) = self.with_depr_ctx(&[DeprKey::Type(id), key], |ck| {
                 ck.resolve_field_type(&f.ty, is_class)
             });
-            let (rename, skip, skip_none) = self.field_attrs(f, &ty, key);
+            let (rename, skip, skip_none, describe) = self.field_attrs(f, &ty, key);
             fields.push(FieldDef {
                 name: f.name.name.clone(),
                 ty,
@@ -629,6 +629,7 @@ impl<'a> Checker<'a> {
                 rename,
                 skip,
                 skip_none,
+                describe,
             });
             defaults.push(f.default.as_ref());
             field_public.push(f.public || host);
@@ -646,7 +647,7 @@ impl<'a> Checker<'a> {
         self.type_extra[id.0 as usize].field_public = field_public;
     }
 
-    /// Reads `@rename("key")`, `@skip` and `@skip_none` on a field (DESIGN §7.5); anything else is not
+    /// Reads `@rename("key")`, `@skip`, `@skip_none` and `@describe("text")` on a field (DESIGN §7.5); anything else is not
     /// supported on a field. A skipped field must be buildable without the JSON: it needs a
     /// default value or an optional type (it is `none`).
     fn field_attrs(
@@ -654,10 +655,11 @@ impl<'a> Checker<'a> {
         f: &'a ast::Field,
         ty: &Ty,
         key: DeprKey,
-    ) -> (Option<String>, bool, bool) {
+    ) -> (Option<String>, bool, bool, Option<String>) {
         let mut rename: Option<String> = None;
         let mut skip = false;
         let mut skip_none = false;
+        let mut describe: Option<String> = None;
         for attr in &f.attrs {
             match attr.name.name.as_str() {
                 "rename" => match attr.args.as_slice() {
@@ -694,6 +696,25 @@ impl<'a> Checker<'a> {
                     }
                     skip_none = true;
                 }
+                "describe" => match attr.args.as_slice() {
+                    [e] if crate::ffi::plain_string(e).is_some() => {
+                        if describe.is_some() {
+                            self.report(Diagnostic::error(
+                                "a field has one `@describe`",
+                                attr.span,
+                            ));
+                        } else {
+                            describe = crate::ffi::plain_string(e);
+                        }
+                    }
+                    _ => self.report(
+                        Diagnostic::error(
+                            "`@describe` takes the description as a string",
+                            attr.span,
+                        )
+                        .with_hint("write `@describe(\"what the field holds\") name: str`"),
+                    ),
+                },
                 "deprecated" => {}
                 _ => self.unknown_attribute(attr, AttrSite::Field),
             }
@@ -738,7 +759,7 @@ impl<'a> Checker<'a> {
                 f.name.span,
             ));
         }
-        (rename, skip, skip_none)
+        (rename, skip, skip_none, describe)
     }
 
     /// Two fields that serialize under the same key would overwrite each other.
@@ -791,6 +812,7 @@ impl<'a> Checker<'a> {
                             rename: None,
                             skip: false,
                             skip_none: false,
+                            describe: None,
                         })
                         .collect();
                     (fields, false)
@@ -815,6 +837,7 @@ impl<'a> Checker<'a> {
                             rename: None,
                             skip: false,
                             skip_none: false,
+                            describe: None,
                         });
                     }
                     (fields, true)

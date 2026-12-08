@@ -38,6 +38,14 @@ fn write(text: str)
 
 Writes `text` to standard output with no newline added (`print` adds one).
 
+### `flush`
+
+```text
+fn flush()
+```
+
+Writes out what standard output (and standard error) hold back, so that a partial line, a prompt or a progress bar shows now. Output is buffered until a newline, until the program ends or until a read of standard input waits, so call `flush` after `write` when something else (a person, a pipe's reader) must see the text while the program goes on.
+
 ### `eprint`
 
 ```text
@@ -60,7 +68,7 @@ Writes `text` and a newline to standard error.
 fn read_line() -> Result[Option[str]]
 ```
 
-Reads the next line of standard input without its line ending (`\n` or `\r\n`). Gives `none` at the end of the input.
+Reads the next line of standard input without its line ending (`\n` or `\r\n`). Gives `none` at the end of the input. Only the coroutine that reads waits: the others run meanwhile, as they do while a `Stream` of `process` or `http` is read. Standard output is flushed first, so a prompt written with `write` shows. A read that is cancelled while it waits takes no input with it.
 
 Needs the `os` capability.
 
@@ -70,7 +78,7 @@ Needs the `os` capability.
 fn read_all() -> Result[str]
 ```
 
-Reads everything that is left of standard input as text.
+Reads everything that is left of standard input as text. Only the coroutine that reads waits (see `read_line`).
 
 Needs the `os` capability.
 
@@ -80,6 +88,6 @@ Needs the `os` capability.
 fn read_all_bytes() -> Result[Bytes]
 ```
 
-Reads everything that is left of standard input as `Bytes`, whatever it holds: gzip data, an image, text in another encoding. Use it where `read_all` would fail with `Error.InvalidData`.
+Reads everything that is left of standard input as `Bytes`, whatever it holds: gzip data, an image, text in another encoding. Use it where `read_all` would fail with `Error.InvalidData`. Only the coroutine that reads waits (see `read_line`).
 
 Needs the `os` capability.

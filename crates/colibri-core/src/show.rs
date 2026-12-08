@@ -543,6 +543,7 @@ mod tests {
             rename: None,
             skip: false,
             skip_none: false,
+            describe: None,
         }
     }
 

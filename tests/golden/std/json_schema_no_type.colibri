@@ -1,0 +1,5 @@
+import json
+
+fn main() {
+    print(json.schema()) // error: cannot infer `T` in the call to `schema`
+}
