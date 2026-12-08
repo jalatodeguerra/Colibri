@@ -309,13 +309,17 @@ fn install_hooks() {
 
 /// Raw mode on, for one more guard. Returns the epoch the guard belongs to.
 fn enter() -> Result<u64, TypedError> {
+    if !sys::is_tty(Stream::Stdin) {
+        return Err(
+            Kind::NotATerminal.error("cannot use raw mode: standard input is not a terminal")
+        );
+    }
+    // Before the mode changes, and never with `MODE` held (the signal thread takes it to give
+    // the mode back). The mode is then changed under one hold of the lock: a second `raw()`
+    // that came in between would find depth 0 and save the raw mode as the one to give back.
+    install_hooks();
     let mut m = mode();
     if m.depth == 0 {
-        if !sys::is_tty(Stream::Stdin) {
-            return Err(
-                Kind::NotATerminal.error("cannot use raw mode: standard input is not a terminal")
-            );
-        }
         let saved = sys::enter_raw().map_err(|e| {
             Kind::Other.error(format!(
                 "cannot put the terminal in raw mode: {}",
@@ -325,9 +329,6 @@ fn enter() -> Result<u64, TypedError> {
         m.saved = Some(saved);
         PENDING.store(0, Ordering::SeqCst);
         m.watching = sys::watch_resizes();
-        drop(m);
-        install_hooks();
-        m = mode();
     }
     m.depth += 1;
     Ok(m.epoch)
@@ -472,7 +473,7 @@ fn read_event(cx: &mut Ctx) -> Result<Event, TypedError> {
     // A prompt written without a newline must be on the screen before the program waits.
     cx.flush_stdout();
     let Some(pump) = process_input(cx) else {
-        return Err(Kind::Other.error(
+        return Err(Kind::NotATerminal.error(
             "term.read_event: this program has no terminal input of its own (its input was given by the host)",
         ));
     };

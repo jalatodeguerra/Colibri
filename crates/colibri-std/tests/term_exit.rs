@@ -38,6 +38,9 @@ fn main() {
 
 /// The host: runs the program, leaks the machine and ends the process.
 fn host() -> ! {
+    if std::env::var_os(CHILD).is_some_and(|v| v == "threads") {
+        threads_host();
+    }
     let mut vm = colibri::Vm::builder().allow(colibri::Cap::Os).build();
     colibri_std::install(&mut vm).expect("installs");
     vm.load_source("app/main.colibri", SOURCE).unwrap();
@@ -47,8 +50,155 @@ fn host() -> ! {
     std::process::exit(0);
 }
 
+/// Each thread's program: raw mode on and off, many times.
+const CYCLES: &str = r#"import term
+
+fn main() {
+    for _ in 0..2000 {
+        let g = term.raw().expect("raw mode")
+        g.restore()
+    }
+}
+"#;
+
+/// The host of `guards_on_several_threads_give_back_the_first_mode`: machines on threads of
+/// their own (an embedder's), each taking and letting go of raw mode, at the same time.
+fn threads_host() -> ! {
+    let start = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            let start = std::sync::Arc::clone(&start);
+            std::thread::spawn(move || {
+                let mut vm = colibri::Vm::builder().allow(colibri::Cap::Os).build();
+                colibri_std::install(&mut vm).expect("installs");
+                vm.load_source("app/main.colibri", CYCLES).unwrap();
+                start.wait();
+                vm.run_main().expect("the program runs");
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().expect("a thread ends");
+    }
+    println!("ready");
+    // Waits, so that the test looks at the mode while this process still runs.
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    std::process::exit(0);
+}
+
 fn is_raw(t: &libc::termios) -> bool {
     t.c_lflag & libc::ICANON == 0 && t.c_lflag & libc::ECHO == 0
+}
+
+/// A host started on a new pseudo-terminal as its standard streams and controlling terminal.
+struct Host {
+    master: File,
+    slave: File,
+    child: std::process::Child,
+    output: std::sync::mpsc::Receiver<Vec<u8>>,
+    seen: String,
+}
+
+impl Drop for Host {
+    /// A test that fails must not leave its host behind.
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Host {
+    /// Runs this test binary again as the host `kind` (the test `test`).
+    fn start(test: &str, kind: &str) -> Host {
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: `openpty` fills in the two descriptors; the others are null (defaults).
+        // (`null_mut` coerces to the `*const` that Linux has and is the `*mut` that macOS has.)
+        let made = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(made, 0, "openpty: {}", std::io::Error::last_os_error());
+        // SAFETY: descriptors that `openpty` just made, owned by nothing else.
+        let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+        let dup = || -> OwnedFd { slave.try_clone().unwrap().into() };
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(CHILD, kind)
+            .stdin(dup())
+            .stdout(dup())
+            .stderr(dup());
+        // SAFETY: only calls `setsid` and `ioctl`, which are fine after a fork.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                Ok(())
+            });
+        }
+        let child = command.spawn().expect("the test binary runs");
+        let (tx, output) = channel();
+        let mut reading = master.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reading.read(&mut buf) {
+                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        Host {
+            master,
+            slave,
+            child,
+            output,
+            seen: String::new(),
+        }
+    }
+
+    fn mode(&self) -> libc::termios {
+        // SAFETY: `termios` is plain data that `tcgetattr` fills in.
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(self.slave.as_raw_fd(), &mut t), 0);
+            t
+        }
+    }
+
+    fn until(&mut self, text: &str) {
+        while !self.seen.contains(text) {
+            match self.output.recv_timeout(WAIT) {
+                Ok(piece) => self.seen.push_str(&String::from_utf8_lossy(&piece)),
+                Err(_) => {
+                    let _ = self.child.kill();
+                    panic!("waiting for {text:?}, got {:?}", self.seen);
+                }
+            }
+        }
+    }
+
+    /// Sends `bytes` and waits for the host to end; one that does not is killed.
+    fn finish(&mut self, bytes: &[u8]) -> std::process::ExitStatus {
+        self.master.write_all(bytes).unwrap();
+        let (done, finished) = channel();
+        let id = self.child.id() as libc::pid_t;
+        let watchdog = std::thread::spawn(move || {
+            if finished.recv_timeout(WAIT).is_err() {
+                // SAFETY: ends a process that does not end by itself.
+                unsafe { libc::kill(id, libc::SIGKILL) };
+            }
+        });
+        let status = self.child.wait().unwrap();
+        let _ = done.send(());
+        watchdog.join().unwrap();
+        status
+    }
 }
 
 #[test]
@@ -56,88 +206,38 @@ fn the_mode_is_given_back_by_the_end_of_the_process() {
     if std::env::var_os(CHILD).is_some() {
         host();
     }
-    let (mut master, mut slave) = (0, 0);
-    // SAFETY: `openpty` fills in the two descriptors; the others are null (defaults).
-    let made = unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
-        )
-    };
-    assert_eq!(made, 0, "openpty: {}", std::io::Error::last_os_error());
-    // SAFETY: descriptors that `openpty` just made, owned by nothing else.
-    let (mut master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
-    let mode = || {
-        // SAFETY: `termios` is plain data that `tcgetattr` fills in.
-        unsafe {
-            let mut t: libc::termios = std::mem::zeroed();
-            assert_eq!(libc::tcgetattr(slave.as_raw_fd(), &mut t), 0);
-            t
-        }
-    };
-    let original = mode();
+    let mut host = Host::start("the_mode_is_given_back_by_the_end_of_the_process", "exit");
+    let original = host.mode();
     assert!(!is_raw(&original), "a new terminal is cooked");
-    let dup = || -> OwnedFd { slave.try_clone().unwrap().into() };
-    let mut command = Command::new(std::env::current_exe().unwrap());
-    command
-        .args([
-            "--exact",
-            "the_mode_is_given_back_by_the_end_of_the_process",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(CHILD, "1")
-        .stdin(dup())
-        .stdout(dup())
-        .stderr(dup());
-    // SAFETY: only calls `setsid` and `ioctl`, which are fine after a fork.
-    unsafe {
-        command.pre_exec(|| {
-            libc::setsid();
-            libc::ioctl(0, libc::TIOCSCTTY as _, 0);
-            Ok(())
-        });
-    }
-    let mut child = command.spawn().expect("the test binary runs");
-    let (tx, output) = channel();
-    let mut reading = master.try_clone().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok(n) = reading.read(&mut buf) {
-            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
-    let mut seen = String::new();
-    while !seen.contains("ready") {
-        match output.recv_timeout(WAIT) {
-            Ok(piece) => seen.push_str(&String::from_utf8_lossy(&piece)),
-            Err(_) => {
-                let _ = child.kill();
-                panic!("waiting for the program, got {seen:?}");
-            }
-        }
-    }
-    assert!(is_raw(&mode()), "the program is in raw mode");
-    master.write_all(b"x").unwrap();
-    let (done, finished) = channel();
-    let id = child.id() as libc::pid_t;
-    let watchdog = std::thread::spawn(move || {
-        if finished.recv_timeout(WAIT).is_err() {
-            // SAFETY: ends a process that does not end by itself.
-            unsafe { libc::kill(id, libc::SIGKILL) };
-        }
-    });
-    let status = child.wait().unwrap();
-    let _ = done.send(());
-    watchdog.join().unwrap();
+    host.until("ready");
+    assert!(is_raw(&host.mode()), "the program is in raw mode");
+    let status = host.finish(b"x");
     assert!(status.success(), "the host ended: {status:?}");
-    let back = mode();
+    let back = host.mode();
     assert_eq!(back.c_lflag, original.c_lflag, "local flags are back");
     assert_eq!(back.c_iflag, original.c_iflag, "input flags are back");
     assert_eq!(back.c_cc, original.c_cc, "control characters are back");
+}
+
+/// Raw mode is the process's: guards that machines on several threads take at the same time
+/// nest, and only the mode from before the first is ever saved, so the terminal has it back
+/// when the last is let go of.
+#[test]
+fn guards_on_several_threads_give_back_the_first_mode() {
+    if std::env::var_os(CHILD).is_some() {
+        host();
+    }
+    let mut host = Host::start(
+        "guards_on_several_threads_give_back_the_first_mode",
+        "threads",
+    );
+    let original = host.mode();
+    assert!(!is_raw(&original), "a new terminal is cooked");
+    host.until("ready");
+    let back = host.mode();
+    assert_eq!(back.c_lflag, original.c_lflag, "local flags are back");
+    assert_eq!(back.c_iflag, original.c_iflag, "input flags are back");
+    assert_eq!(back.c_cc, original.c_cc, "control characters are back");
+    let status = host.finish(b"x\n");
+    assert!(status.success(), "the host ended: {status:?}");
 }
