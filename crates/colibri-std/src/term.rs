@@ -24,6 +24,7 @@ use unix as sys;
 use windows as sys;
 
 use std::any::TypeId;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 use std::time::{Duration, Instant};
@@ -516,6 +517,13 @@ enum Got {
     Long,
 }
 
+/// Events that were read while a `query` waited for its replies, and are for the next reads.
+static QUEUE: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
+
+fn queue() -> MutexGuard<'static, VecDeque<Event>> {
+    QUEUE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn read_event(cx: &mut Ctx) -> Result<Event, TypedError> {
     // A prompt written without a newline must be on the screen before the program waits.
     cx.flush_stdout();
@@ -525,6 +533,21 @@ fn read_event(cx: &mut Ctx) -> Result<Event, TypedError> {
         ));
     };
     let _watching = Watching::new();
+    match next_event(cx, pump, None)? {
+        Some(event) => Ok(event),
+        None => Err(Kind::Other.error("term.read_event: the wait ended with no event")),
+    }
+}
+
+/// The next event, or `None` when `deadline` comes first.
+fn next_event(
+    cx: &mut Ctx,
+    pump: &'static crate::io::Pump,
+    deadline: Option<Instant>,
+) -> Result<Option<Event>, TypedError> {
+    let past = || deadline.is_some_and(|d| Instant::now() >= d);
+    // How long a wait for the input may take at most: until the deadline.
+    let overall = || deadline.map(|d| (d.saturating_duration_since(Instant::now()), d));
     let timed_out = std::cell::Cell::new(false);
     let map = |fail: Fail| match fail {
         Fail::Closed => Kind::EndOfInput.error("standard input ended"),
@@ -539,6 +562,10 @@ fn read_event(cx: &mut Ctx) -> Result<Event, TypedError> {
     // `short`: a sequence that may be a key press by itself waits (this read has a deadline);
     // `over`: that wait is over, and such a sequence is not waited for any more.
     let step = |g: &mut feed::Inner, short: bool, over: bool| -> Result<Step<Got>, Fail> {
+        // What a `query` read ahead of the program comes first.
+        if let Some(event) = queue().pop_front() {
+            return Ok(Step::Done(Got::Event(event)));
+        }
         if let Some((cols, rows)) = take_resize() {
             return Ok(Step::Done(Got::Event(Event::Resize(cols, rows))));
         }
@@ -580,25 +607,125 @@ fn read_event(cx: &mut Ctx) -> Result<Event, TypedError> {
     };
     let mut short = false;
     loop {
-        let limit = short.then(|| {
+        let esc = short.then(|| {
             let at = Instant::now();
             (ESC_WAIT, at.checked_add(ESC_WAIT).unwrap_or(at))
         });
+        // The wait for the rest of a key sequence, or the deadline, whichever is first.
+        let limit = match (esc, overall()) {
+            (Some(a), Some(b)) => Some(if a.1 <= b.1 { a } else { b }),
+            (a, b) => a.or(b),
+        };
         let looked = feed::read_with_limit(cx, &pump.feed, &map, limit, |g| step(g, short, false));
         match looked {
-            Ok(Got::Event(event)) => return Ok(event),
+            Ok(Got::Event(event)) => return Ok(Some(event)),
             Ok(Got::Short) => short = true,
             Ok(Got::Long) => short = false,
             Err(_) if timed_out.get() => {
                 timed_out.set(false);
+                if past() {
+                    return Ok(None);
+                }
                 // Nothing more came: what there is is what it is (an `Esc`, and what follows),
                 // unless it has turned into something that is waited for as long as it takes.
-                match feed::read_with(cx, &pump.feed, &map, |g| step(g, false, true))? {
-                    Got::Event(event) => return Ok(event),
-                    _ => short = false,
+                match feed::read_with_limit(cx, &pump.feed, &map, overall(), |g| {
+                    step(g, false, true)
+                }) {
+                    Ok(Got::Event(event)) => return Ok(Some(event)),
+                    Ok(_) => short = false,
+                    Err(_) if timed_out.get() => {
+                        timed_out.set(false);
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e),
                 }
             }
             Err(e) => return Err(e),
+        }
+    }
+}
+
+/// A `query` is waiting (only one at a time: two would read each other's replies).
+static QUERYING: AtomicBool = AtomicBool::new(false);
+
+/// Holds the right to query, and the events read meanwhile that the program has not seen: both
+/// are given up when this is dropped, also when the coroutine is cancelled.
+struct Querying {
+    held: Vec<Event>,
+}
+
+impl Querying {
+    fn start(cpr: bool) -> Option<Querying> {
+        if QUERYING.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        CPR_EXPECTED.store(cpr, Ordering::SeqCst);
+        Some(Querying { held: Vec::new() })
+    }
+}
+
+impl Drop for Querying {
+    fn drop(&mut self) {
+        CPR_EXPECTED.store(false, Ordering::SeqCst);
+        // Before what was queued already: they were read earlier than that.
+        let mut q = queue();
+        for event in self.held.drain(..).rev() {
+            q.push_front(event);
+        }
+        drop(q);
+        QUERYING.store(false, Ordering::SeqCst);
+        // Whoever waits for an event looks again.
+        if let Some(pump) = crate::io::started_pump() {
+            pump.feed.nudge();
+        }
+    }
+}
+
+/// The primary device attributes query: every terminal answers it, and in order, so its reply
+/// comes after the replies to the queries before it.
+const DA1: &str = "\x1b[c";
+
+fn query(cx: &mut Ctx, seq: &str, timeout: f64) -> Result<Vec<Reply>, TypedError> {
+    let Some(limit) = Duration::try_from_secs_f64(timeout)
+        .ok()
+        .and_then(|d| Instant::now().checked_add(d))
+    else {
+        return Err(Kind::Other.error(format!(
+            "term.query: {timeout} is not a number of seconds (it must be finite and not negative)"
+        )));
+    };
+    let Some(pump) = process_input(cx) else {
+        return Err(Kind::NotATerminal.error(
+            "term.query: this program has no terminal input of its own (its input was given by the host)",
+        ));
+    };
+    if mode().depth == 0 {
+        return Err(Kind::NotRaw.error(
+            "term.query: the terminal is not in raw mode (call term.raw() first): a reply would be echoed and wait for a line end",
+        ));
+    }
+    // What was written without a newline comes before the query.
+    cx.flush_stdout();
+    let Some(mut querying) = Querying::start(seq.contains("6n")) else {
+        return Err(Kind::Other.error("term.query: another query is waiting for its replies"));
+    };
+    let mut text = Vec::with_capacity(seq.len() + DA1.len());
+    text.extend_from_slice(seq.as_bytes());
+    text.extend_from_slice(DA1.as_bytes());
+    sys::write_tty(&text).map_err(|e| {
+        Kind::NotATerminal.error(format!(
+            "term.query: cannot write to the terminal: {}",
+            crate::fs::reason(&e)
+        ))
+    })?;
+    let _watching = Watching::new();
+    let mut replies = Vec::new();
+    loop {
+        match next_event(cx, pump, Some(limit))? {
+            // The answer to the last query: what came before it is what the terminal knows.
+            Some(Event::Reply(Reply::DeviceAttributes(_))) | None => return Ok(replies),
+            Some(Event::Reply(reply)) => replies.push(reply),
+            Some(other) => querying.held.push(other),
         }
     }
 }
@@ -653,6 +780,14 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         }),
     )?;
     needs(Cap::Os, m.register_fn_named("read_event", [], read_event))?;
+    needs(
+        Cap::Os,
+        m.register_fn_named(
+            "query",
+            ["seq", "timeout"],
+            |cx: &mut Ctx, seq: String, timeout: f64| query(cx, &seq, timeout),
+        ),
+    )?;
     for (name, which, on) in [
         ("enable_paste", Toggle::Paste, true),
         ("disable_paste", Toggle::Paste, false),

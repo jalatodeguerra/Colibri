@@ -278,6 +278,8 @@ fn show(ev: term.Event) -> str {
         .Paste(t) => "paste {t.len()} {t.replace("\u{1b}", "ESC")}"
         .Resize(c, r) => "resize {c}x{r}"
         .Focus(f) => "focus {f}"
+        .Reply(r) => "reply {r}"
+        .Resumed => "resumed"
     }
 }
 
@@ -756,5 +758,215 @@ fn main() {
     pty.send(b"k");
     let seen = pty.until("key Char('k') c=false a=false s=false\n");
     assert!(!seen.contains("the reader got"), "{seen:?}");
+    assert!(pty.wait().success());
+}
+
+// --- replies to queries ------------------------------------------------------------------------
+
+/// What `term.query` writes after the program's own query: the device attributes query, which
+/// every terminal answers, and in order.
+const DA1_QUERY: &str = "\u{1b}[c";
+
+#[test]
+fn query_gives_the_replies_before_the_device_attributes_and_keeps_the_keys_typed_meanwhile() {
+    let mut pty = Pty::start(
+        "query",
+        &with_show(
+            r#"fn main() {
+    let guard = term.raw().expect("raw mode")
+    print("ready")
+    let replies = term.query("\u{1b}[?2026$p\u{1b}[?u", 30.0).expect("a query")
+    print("replies {replies}")
+    // What was typed while the query waited is not lost, and comes in order, before what
+    // is typed later.
+    print(show(term.read_event().expect("an event")))
+    print(show(term.read_event().expect("an event")))
+    print(show(term.read_event().expect("an event")))
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.until("ready\n");
+    // The terminal sees the query and then DA1, and answers; the person typed `x` first, then
+    // `\x1b[A` (Up) and an unrelated paste-less letter between the replies.
+    pty.until(&format!("\u{1b}[?2026$p\u{1b}[?u{DA1_QUERY}"));
+    pty.send(b"x\x1b[?2026;1$y\x1b[A\x1b[?1u\x1b[?62;22c");
+    pty.until("replies [Mode(2026, 1), KittyFlags(1)]\n");
+    // A key typed after the query came back is read after the ones that were kept.
+    pty.send(b"z");
+    let seen = pty.until("key Char('z')");
+    // (The query's own bytes come before the first line of the reply, with no line end.)
+    let (_, after) = seen
+        .split_once("replies [Mode(2026, 1), KittyFlags(1)]\n")
+        .unwrap();
+    let keys: Vec<&str> = after.lines().collect();
+    assert_eq!(
+        keys,
+        [
+            "key Char('x') c=false a=false s=false",
+            "key Up c=false a=false s=false",
+            "key Char('z') c=false a=false s=false",
+        ]
+    );
+    assert!(pty.wait().success());
+}
+
+#[test]
+fn a_terminal_that_answers_only_the_device_attributes_gives_an_empty_list() {
+    let mut pty = Pty::start(
+        "query_empty",
+        r#"import term
+
+fn main() {
+    let guard = term.raw().expect("raw mode")
+    print("ready")
+    let replies = term.query("\u{1b}[?2026$p", 30.0).expect("a query")
+    print("replies {replies.len()}")
+    guard.restore()
+}
+"#,
+    );
+    pty.until("ready\n");
+    pty.until(&format!("\u{1b}[?2026$p{DA1_QUERY}"));
+    pty.send(b"\x1b[?1;2c");
+    pty.until("replies 0\n");
+    assert!(pty.wait().success());
+}
+
+#[test]
+fn a_query_that_gets_no_answer_ends_at_the_timeout_with_what_came_and_keeps_the_keys() {
+    let mut pty = Pty::start(
+        "query_timeout",
+        &with_show(
+            r#"fn main() {
+    let guard = term.raw().expect("raw mode")
+    print("ready")
+    let replies = term.query("\u{1b}]11;?\u{7}", 0.2).expect("a query")
+    print("replies {replies}")
+    print(show(term.read_event().expect("an event")))
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.until("ready\n");
+    pty.until("\u{1b}]11;?\u{7}\u{1b}[c");
+    // The OSC reply comes, a key too, and DA1 never does: the wait is the program's timeout.
+    pty.send(b"k\x1b]11;rgb:1e1e/1e1e/2e2e\x07");
+    pty.until("replies [Osc(11, \"rgb:1e1e/1e1e/2e2e\")]\n");
+    pty.until("key Char('k') c=false a=false s=false\n");
+    assert!(pty.wait().success());
+}
+
+#[test]
+fn query_needs_raw_mode_and_one_query_waits_at_a_time() {
+    let mut pty = Pty::start(
+        "query_misuse",
+        r#"import term
+
+fn kind(e: Error) -> str {
+    return match e.as[term.Error]() {
+        some(term.Error.NotRaw) => "NotRaw"
+        some(_) => "another term error"
+        none => "not a term.Error"
+    }
+}
+
+fn first() {
+    match term.query("", 30.0) {
+        ok(r) => print("first: ok {r.len()}")
+        err(e) => print("first: {kind(e)}")
+    }
+}
+
+fn main() {
+    match term.query("\u{1b}[?u", 0.1) {
+        ok(_) => print("cooked: unexpected")
+        err(e) => print("cooked: {kind(e)}")
+    }
+    let guard = term.raw().expect("raw mode")
+    // The first query runs until it waits for its replies.
+    let waiting = go first()
+    // Coroutines take turns: this one gives it its first turn, which ends in its wait.
+    wait(0.05)
+    match term.query("", 30.0) {
+        ok(_) => print("second: unexpected")
+        err(e) => print("second: {kind(e)}")
+    }
+    waiting.join()
+    print("done")
+    guard.restore()
+}
+"#,
+    );
+    // (The first query's own bytes are on the line between.)
+    pty.until(&format!(
+        "cooked: NotRaw\n{DA1_QUERY}second: another term error\n"
+    ));
+    // Only now does the first query get its answer: it was waiting all along.
+    pty.send(b"\x1b[?62c");
+    pty.until("first: ok 0\ndone\n");
+    assert!(pty.wait().success());
+}
+
+#[test]
+fn a_cursor_position_report_is_f3_with_modifiers_unless_a_query_for_it_waits() {
+    let mut pty = Pty::start(
+        "query_cpr",
+        &with_show(
+            r#"fn main() {
+    let guard = term.raw().expect("raw mode")
+    print("ready")
+    // Nothing asked: row 1 and column 5 is Ctrl-F3, as it is for a keyboard. Another row is a report.
+    print(show(term.read_event().expect("an event")))
+    print(show(term.read_event().expect("an event")))
+    let replies = term.query("\u{1b}[6n", 30.0).expect("a query")
+    print("replies {replies}")
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.until("ready\n");
+    pty.send(b"\x1b[1;5R\x1b[12;40R");
+    pty.until("key F(3) c=true a=false s=false\nreply CursorPosition(12, 40)\n");
+    pty.until(&format!("\u{1b}[6n{DA1_QUERY}"));
+    pty.send(b"\x1b[1;5R\x1b[?62c");
+    pty.until("replies [CursorPosition(1, 5)]\n");
+    assert!(pty.wait().success());
+}
+
+#[test]
+fn a_reply_that_nobody_asked_for_is_an_event() {
+    let mut pty = Pty::start(
+        "reply_event",
+        &with_show(
+            r#"fn main() {
+    let guard = term.raw().expect("raw mode")
+    print("ready")
+    for _ in 0..4 {
+        print(show(term.read_event().expect("an event")))
+    }
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.until("ready\n");
+    // A reply in two writes, a string ended by ST, one ended by BEL, and a key between.
+    pty.send(b"\x1b[?2026;");
+    pty.send(b"1$y\x1b]11;rgb:0000/0000/0000\x1b\\a\x1b]10;rgb:ffff/ffff/ffff\x07");
+    let seen = pty.until("reply Osc(10, \"rgb:ffff/ffff/ffff\")\n");
+    let events: Vec<&str> = seen.lines().skip_while(|l| *l != "ready").skip(1).collect();
+    assert_eq!(
+        events,
+        [
+            "reply Mode(2026, 1)",
+            "reply Osc(11, \"rgb:0000/0000/0000\")",
+            "key Char('a') c=false a=false s=false",
+            "reply Osc(10, \"rgb:ffff/ffff/ffff\")",
+        ]
+    );
     assert!(pty.wait().success());
 }

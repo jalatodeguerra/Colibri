@@ -20,6 +20,8 @@ fn describe(event: term.Event) -> str {
         .Paste(text) => "paste {text}"
         .Resize(cols, rows) => "resize {cols}x{rows}"
         .Focus(gained) => "focus {gained}"
+        .Reply(reply) => "reply {reply}"
+        .Resumed => "resumed"
     }
 }
 
@@ -48,6 +50,14 @@ fn main() {
     print(describe(term.Event.Paste("a b")))
     print(describe(term.Event.Resize(80, 24)))
     print(describe(term.Event.Focus(false)))
+    print(describe(term.Event.Reply(term.Reply.Mode(2026, 1))))
+    print(describe(term.Event.Reply(term.Reply.DeviceAttributes([62, 22]))))
+    print(describe(term.Event.Reply(term.Reply.Osc(11, "rgb:0/0/0"))))
+    print(describe(term.Event.Resumed))
+    match term.query("\u{1b}[?u", 0.1) {
+        ok(_) => print("query: unexpected")
+        err(e) => print("query: {kind(e)}")
+    }
     print(term.Stream.Stderr)
 }
 
@@ -61,4 +71,9 @@ fn main() {
 // expect: paste a b
 // expect: resize 80x24
 // expect: focus false
+// expect: reply Mode(2026, 1)
+// expect: reply DeviceAttributes([62, 22])
+// expect: reply Osc(11, "rgb:0/0/0")
+// expect: resumed
+// expect: query: NotATerminal
 // expect: Stderr

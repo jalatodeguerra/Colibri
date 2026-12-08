@@ -266,7 +266,7 @@ fn declare_no_await(vm: &mut Vm) {
     ] {
         vm.no_await_module(module, &[]);
     }
-    vm.no_await_module("term", &["read_event"]);
+    vm.no_await_module("term", &["read_event", "query"]);
     vm.no_await_module("io", &["read_line", "read_all", "read_all_bytes"]);
     vm.no_await_module("time", &["sleep"]);
     vm.no_await_module("fs", &["open", "create", "open_append", "File.*"]);

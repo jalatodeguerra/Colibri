@@ -140,6 +140,8 @@ fn show(ev: term.Event) -> str {
         .Paste(t) => "paste {t.len()}"
         .Resize(c, r) => "resize {c}x{r}"
         .Focus(f) => "focus {f}"
+        .Reply(r) => "reply {r}"
+        .Resumed => "resumed"
     }
 }
 
