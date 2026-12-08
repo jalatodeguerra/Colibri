@@ -12,16 +12,16 @@ fn work(slot: Slot) {
         // running, and takes effect at the next pause.
         go cancel_it(slot)
         print("cancel sent")
-        wait(0.5)
+        wait(4.0)
         print("defer end")
     }
-    wait(0.5)
+    wait(4.0)
 }
 
 fn main() {
     let slot = Slot {}
     slot.co = some(go work(slot))
-    task.tick(0.0625)
+    task.tick(0.5)
     let h = slot.co.expect("handle")
     h.cancel()
     print("{h.join_result()}")

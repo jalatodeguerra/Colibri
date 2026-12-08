@@ -1,17 +1,17 @@
 fn work(tag: str) {
     defer {
         print("defer {tag} start")
-        wait(0.0625)
+        wait(0.5)
         print("defer {tag} end")
     }
-    wait(0.125)
+    wait(1.0)
 }
 
 fn main() {
     let g = CoGroup()
     g.go(work("a"))
     g.go(work("b"))
-    wait(0.03125)
+    wait(0.25)
     g.cancel()
     print("group cancelled: {g.count()}")
     g.join_all()

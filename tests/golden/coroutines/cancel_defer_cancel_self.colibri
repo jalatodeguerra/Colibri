@@ -3,10 +3,10 @@ class Slot { co: Coroutine[()]? = none }
 fn quitter(slot: Slot) {
     defer {
         print("cleanup start")
-        wait(0.015625)
+        wait(0.125)
         print("cleanup end")
     }
-    wait(0.015625)
+    wait(0.125)
     slot.co.expect("handle").cancel()
     print("not reached")
 }
@@ -14,9 +14,9 @@ fn quitter(slot: Slot) {
 fn main() {
     let slot = Slot {}
     slot.co = some(go quitter(slot))
-    wait(0.0234375)
+    wait(0.1875)
     print("main: done {slot.co.expect("handle").done()}")
-    wait(0.025)
+    wait(0.2)
     print("main: done {slot.co.expect("handle").done()}")
 }
 

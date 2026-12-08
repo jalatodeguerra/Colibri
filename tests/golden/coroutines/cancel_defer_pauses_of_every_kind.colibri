@@ -2,22 +2,22 @@ class Door { open: bool = false }
 
 fn work(c: Channel[int], s: Signal, d: Door) {
     defer {
-        wait(0.00625)
+        wait(0.05)
         print("waited")
         wait_for(s)
         print("signal")
         print("received {c.recv()}")
-        print("selected {task.select([c], timeout: 0.3125)}")
+        print("selected {task.select([c], timeout: 2.5)}")
         wait_until(fn() => d.open)
         print("door opened")
         let t = go fn() {
-            wait(0.00625)
+            wait(0.05)
             print("helper ends")
         }()
         t.join()
         print("joined")
     }
-    wait(0.5)
+    wait(4.0)
 }
 
 fn main() {
@@ -26,22 +26,22 @@ fn main() {
     let s = Signal()
     let d = Door {}
     let h = go work(c, s, d)
-    task.tick(0.03125)
+    task.tick(0.25)
     h.cancel()
-    task.tick(0.03125)
+    task.tick(0.25)
     s.emit()
-    task.tick(0.03125)
+    task.tick(0.25)
     c.send(1)
-    task.tick(0.03125)
+    task.tick(0.25)
     c.send(2)
-    task.tick(0.03125)
+    task.tick(0.25)
     print("done {h.done()}")
     d.open = true
-    task.tick(0.03125)
+    task.tick(0.25)
     print("done {h.done()}")
-    task.tick(0.03125)
+    task.tick(0.25)
     print("done {h.done()}")
-    task.tick(0.03125)
+    task.tick(0.25)
     print("done {h.done()}")
     // It ended: these cancels do nothing here (they keep a mutated copy of this program, whose
     // `defer` waits for what never comes, from waiting for ever).

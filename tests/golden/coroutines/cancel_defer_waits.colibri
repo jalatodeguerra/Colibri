@@ -1,18 +1,18 @@
 fn work() {
     defer {
         print("defer start")
-        wait(0.003125)
+        wait(0.025)
         print("defer end")
     }
-    wait(0.125)
+    wait(1.0)
 }
 
 fn main() {
     let h = go work()
-    wait(0.00625)
+    wait(0.05)
     h.cancel()
     print("cancelled: done {h.done()}")
-    wait(0.03125)
+    wait(0.25)
     print("main done: done {h.done()}")
 }
 

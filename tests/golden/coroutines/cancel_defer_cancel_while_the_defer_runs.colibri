@@ -1,16 +1,16 @@
 fn work() {
     defer {
         print("defer start")
-        wait(0.5)
+        wait(4.0)
         print("defer end")
     }
-    wait(0.5)
+    wait(4.0)
 }
 
 fn killer(h: Coroutine[()]) {
-    wait(0.0625)
+    wait(0.5)
     h.cancel()
-    wait(0.0625)
+    wait(0.5)
     h.cancel()
 }
 

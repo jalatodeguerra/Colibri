@@ -2,29 +2,29 @@ fn work() {
     defer print("third")
     defer {
         print("second start")
-        wait(0.125)
+        wait(1.0)
         print("second end")
     }
     defer {
         print("first start")
-        wait(0.125)
+        wait(1.0)
         print("first end")
     }
-    wait(0.125)
+    wait(1.0)
 }
 
 fn main() {
     let h = go work()
-    wait(0.00625)
+    wait(0.05)
     h.cancel()
     print("one cancel: done {h.done()}")
-    wait(0.025)
+    wait(0.2)
     print("still cleaning: done {h.done()}")
     // Each further cancel cuts the wait of the deferred block that waits then; the unwinding
     // goes on to the next `defer`, which waits in its turn.
     h.cancel()
     print("cut the first")
-    wait(0.025)
+    wait(0.2)
     print("done {h.done()}")
     h.cancel()
     print("cut the second")

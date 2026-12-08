@@ -1,7 +1,7 @@
 fn racer(name: str, secs: float, out: Channel[str]) {
     defer {
         print("{name} cleanup start")
-        wait(0.0125)
+        wait(0.1)
         print("{name} cleanup end")
     }
     wait(secs)
@@ -10,9 +10,9 @@ fn racer(name: str, secs: float, out: Channel[str]) {
 
 fn main() {
     let out = Channel[str](4)
-    let fast = go racer("fast", 0.0625, out)
-    let slow = go racer("slow", 1.0, out)
-    task.tick(0.0625)
+    let fast = go racer("fast", 0.5, out)
+    let slow = go racer("slow", 8.0, out)
+    task.tick(0.5)
     match task.select([out], timeout: 0) {
         some((_, some(winner))) => print("winner {winner}")
         _ => print("nobody")
@@ -21,7 +21,7 @@ fn main() {
     // once: waiting for the loser's cleanup is a `join_result()`.
     slow.cancel()
     print("loser cancelled: done {slow.done()}")
-    task.tick(0.03125)
+    task.tick(0.25)
     print("loser {slow.join_result()}")
     fast.join()
     print("end")

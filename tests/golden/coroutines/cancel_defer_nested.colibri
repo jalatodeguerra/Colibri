@@ -1,10 +1,10 @@
 fn inner() {
     defer {
         print("inner defer start")
-        wait(0.0125)
+        wait(0.1)
         print("inner defer end")
     }
-    wait(0.0125)
+    wait(0.1)
     print("inner body end")
 }
 
@@ -12,20 +12,20 @@ fn work() {
     defer {
         print("outer defer start")
         inner()
-        wait(0.0125)
+        wait(0.1)
         print("outer defer end")
     }
     defer {
         print("first defer start")
-        wait(0.0125)
+        wait(0.1)
         print("first defer end")
     }
-    wait(0.125)
+    wait(1.0)
 }
 
 fn main() {
     let h = go work()
-    wait(0.00625)
+    wait(0.05)
     h.cancel()
     print("{h.join_result()}")
 }
