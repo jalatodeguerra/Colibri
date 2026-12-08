@@ -952,7 +952,8 @@ static QUERYING: AtomicBool = AtomicBool::new(false);
 
 /// The device attributes replies that a `query` gave up on (it timed out, or was cancelled)
 /// and that may still come: a later query must not take one for its own, nor the replies
-/// before it for its own replies.
+/// before it for its own replies. One that never comes (a program that `hand_over` ran read
+/// it) is taken off by the next query that times out after it took a reply for it.
 static OWED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Holds the right to query, and the events read meanwhile that the program has not seen: both
@@ -963,6 +964,10 @@ struct Querying {
     /// What came since the query was written (or since the last stale device attributes
     /// reply), in order: the query's replies, and the keys and other events typed meanwhile.
     arrived: Vec<Event>,
+    /// What came before the last device attributes reply that was taken for an earlier
+    /// query's, and that reply at the end. When no other comes before the timeout, it was this
+    /// query's own (the earlier one's never came), and so are the replies before it.
+    taken_for_earlier: Option<Vec<Event>>,
     /// The query and its device attributes query were written.
     written: bool,
     /// Its device attributes reply came.
@@ -978,6 +983,7 @@ impl Querying {
         Some(Querying {
             held: Vec::new(),
             arrived: Vec::new(),
+            taken_for_earlier: None,
             written: false,
             answered: false,
         })
@@ -1005,7 +1011,14 @@ impl Drop for Querying {
         // What a cancelled query had read is the program's, its replies as `Event.Reply`;
         // before what was queued already: they were read earlier than that.
         let mut q = queue();
-        for event in self.held.drain(..).chain(self.arrived.drain(..)).rev() {
+        let earlier = self.taken_for_earlier.take().unwrap_or_default();
+        for event in self
+            .held
+            .drain(..)
+            .chain(earlier)
+            .chain(self.arrived.drain(..))
+            .rev()
+        {
             q.push_front(event);
         }
         drop(q);
@@ -1060,17 +1073,39 @@ fn query(cx: &mut Ctx, seq: &str, timeout: f64) -> Result<Vec<Reply>, TypedError
         match next_event(cx, pump, Some(limit), true)? {
             // The answer to an earlier query that gave up on it: what came before it was that
             // query's, and is for the program to read as events.
+            // (Unless no other comes: see `None`.)
             Some((stale @ Event::Reply(Reply::DeviceAttributes(_)), true)) => {
-                let before = std::mem::take(&mut querying.arrived);
-                querying.held.extend(before);
-                querying.held.push(stale);
+                if let Some(earlier) = querying.taken_for_earlier.take() {
+                    querying.held.extend(earlier);
+                }
+                let mut before = std::mem::take(&mut querying.arrived);
+                before.push(stale);
+                querying.taken_for_earlier = Some(before);
             }
             // The answer to the last query: what came before it is what the terminal knows.
             Some((Event::Reply(Reply::DeviceAttributes(_)), false)) => {
                 querying.answered = true;
+                if let Some(earlier) = querying.taken_for_earlier.take() {
+                    querying.held.extend(earlier);
+                }
                 return Ok(querying.replies());
             }
-            None => return Ok(querying.replies()),
+            None => {
+                // The terminal answers in order, and the answer to this query never came after
+                // the one that was taken for an earlier query's: that was this query's, and
+                // the earlier one's will not come (it is no longer counted). What came after it
+                // is for the program, replies as `Event.Reply`. Without this, every later
+                // query would take its own answer for an earlier one's.
+                if let Some(mut own) = querying.taken_for_earlier.take() {
+                    own.pop();
+                    querying.answered = true;
+                    let after = std::mem::replace(&mut querying.arrived, own);
+                    let replies = querying.replies();
+                    querying.held.extend(after);
+                    return Ok(replies);
+                }
+                return Ok(querying.replies());
+            }
             Some((event, _)) => querying.arrived.push(event),
         }
     }

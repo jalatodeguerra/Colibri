@@ -1165,6 +1165,44 @@ fn the_late_replies_to_a_query_that_timed_out_are_not_the_next_query_s() {
     assert!(pty.wait().success());
 }
 
+#[test]
+fn a_late_reply_that_never_comes_costs_the_next_query_its_timeout_once_and_no_more() {
+    let mut pty = Pty::start(
+        "query_lost",
+        &with_show(
+            r#"fn main() {
+    let guard = term.raw().expect("raw mode")
+    print("ready")
+    let first = term.query("\u{1b}[?2026$p", 0.2).expect("a query")
+    print("first {first}")
+    // The test types a key with the next query's replies right behind it: they are there
+    // before that query is written, however slow this is.
+    print(show(term.read_event().expect("an event")))
+    let second = term.query("\u{1b}[?u", 1.0).expect("a query")
+    print("second {second}")
+    print(show(term.read_event().expect("an event")))
+    let third = term.query("\u{1b}[?2004$p", 30.0).expect("a query")
+    print("third {third}")
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.until("ready\n");
+    // The first query's replies never come (a program that `hand_over` ran read them, say).
+    pty.until("first []\n");
+    pty.send(b"g\x1b[?1u\x1b[?62c");
+    pty.until("key Char('g') c=false a=false s=false\n");
+    // The second query takes the device attributes reply for the first one's, waits for its
+    // own until its timeout, and then knows that it was its own.
+    pty.until("second [KittyFlags(1)]\n");
+    // And the third is not taken for anybody else's.
+    pty.send(b"h\x1b[?2004;2$y\x1b[?62c");
+    pty.until("key Char('h') c=false a=false s=false\n");
+    pty.until("third [Mode(2004, 2)]\n");
+    assert!(pty.wait().success());
+}
+
 // --- handing the terminal to a program -----------------------------------------------------------
 
 /// What the program of the tests below runs on the terminal: it says what it sees (the mode,
