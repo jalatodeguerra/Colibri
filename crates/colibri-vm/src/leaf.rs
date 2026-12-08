@@ -1986,4 +1986,74 @@ mod tests {
             .unwrap();
         assert_eq!(kept.len(), 2);
     }
+
+    /// Each hoisted `int` loop computes, element by element, what the instruction loop computes,
+    /// and abandons the walk exactly when the instruction loop abandons on one of its elements
+    /// (truncating `/` and `%`, the sign of the remainder, negative constants, overflow).
+    #[test]
+    fn the_int_loops_compute_what_the_instruction_loop_computes() {
+        let mut xs = EDGES.to_vec();
+        xs.extend([-9, -7, -5, 5, 7, 9]);
+        let ints = |xs: &[i64]| xs.iter().map(|&x| Value::Int(x)).collect::<Vec<_>>();
+        let unboxed = |vs: Vec<Value>| {
+            vs.into_iter()
+                .map(|v| match v {
+                    Value::Int(x) => x,
+                    other => panic!("not an int: {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        for (body, map) in [
+            ("xs.map(fn(x) => x + 7)", true),
+            ("xs.map(fn(x) => x + -2)", true),
+            ("xs.map(fn(x) => x * 3)", true),
+            ("xs.map(fn(x) => x * -2)", true),
+            ("xs.map(fn(x) => x / 4)", true),
+            ("xs.map(fn(x) => x / -3)", true),
+            ("xs.map(fn(x) => x % 4)", true),
+            ("xs.map(fn(x) => x % -3)", true),
+            ("xs.filter(fn(x) => x == 5)", false),
+            ("xs.filter(fn(x) => x != 5)", false),
+            ("xs.filter(fn(x) => x + 1 == -4)", false),
+            ("xs.filter(fn(x) => x + 1 != -4)", false),
+            ("xs.filter(fn(x) => x * 2 == -14)", false),
+            ("xs.filter(fn(x) => x * 2 != -14)", false),
+            ("xs.filter(fn(x) => x / 2 == -2)", false),
+            ("xs.filter(fn(x) => x / -2 != 2)", false),
+            ("xs.filter(fn(x) => x % 4 == -1)", false),
+            ("xs.filter(fn(x) => x % -4 != 1)", false),
+        ] {
+            let leaf = leaf_of(body).expect("a leaf");
+            let hoisted = |items: &[Value]| {
+                if map {
+                    leaf.map_ints_fast(items)
+                } else {
+                    leaf.filter_ints_fast(items)
+                }
+                .unwrap_or_else(|| panic!("{body} has a hoisted loop"))
+                .map(unboxed)
+            };
+            // The instruction loop on each element alone: what it puts in the result, if it runs.
+            let mut expected = Some(Vec::new());
+            for &x in &xs {
+                let mut r = [0i64; SMALL_REGS];
+                r[0] = x;
+                let one = leaf.interpret(&mut r, [None, None], &mut 0).map(|raw| {
+                    if map {
+                        vec![raw]
+                    } else if raw != 0 {
+                        vec![x]
+                    } else {
+                        vec![]
+                    }
+                });
+                assert_eq!(hoisted(&ints(&[x])), one, "{body} on {x}");
+                expected = expected.zip(one).map(|(mut all, one)| {
+                    all.extend(one);
+                    all
+                });
+            }
+            assert_eq!(hoisted(&ints(&xs)), expected, "{body} on all");
+        }
+    }
 }
