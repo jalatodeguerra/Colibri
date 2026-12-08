@@ -13,11 +13,13 @@
 //! - `Esc` followed by a key is that key with `alt`;
 //! - CSI (`Esc [`) and SS3 (`Esc O`): arrows, Home, End, Insert, Delete, Page Up and Down,
 //!   F1 to F20, Shift-Tab, with the `1;mods` parameter, and xterm's `CSI 27;mods;code ~`;
+//!   the Linux console's F1 to F5 (`Esc [ [ A` to `E`);
 //! - focus in and out (`CSI I`, `CSI O`), and bracketed paste (`CSI 200 ~` text `CSI 201 ~`),
 //!   the text taken as it is, escape sequences in it included;
 //! - the Kitty keyboard protocol's `CSI code ; mods u`, including its keypad and function
 //!   codes; releases are dropped (they are only sent if asked for, and nothing asks);
-//! - anything else that is well formed (mouse reports, replies to queries) is skipped.
+//! - anything else that is well formed (mouse reports, replies to queries such as the cursor's
+//!   position, `CSI row ; col R`) is skipped.
 //!
 //! Super, hyper, meta, caps lock and num lock are not reported: only `shift`, `alt` and `ctrl`.
 
@@ -316,6 +318,17 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 
 /// `Esc [`, parameters, intermediate bytes and a final byte.
 fn csi(buf: &[u8], flush: bool) -> Csi {
+    // The Linux console's F1 to F5: `Esc [ [` and a letter.
+    if buf.get(2) == Some(&b'[') {
+        return match buf.get(3) {
+            None => Csi::Need,
+            Some(&c @ b'A'..=b'E') => Csi::Done(Next::Event(
+                4,
+                Event::Key(Key::plain(KeyCode::F(i64::from(c - b'A') + 1))),
+            )),
+            Some(_) => Csi::Done(Next::Skip(4)),
+        };
+    }
     let mut i = 2;
     while buf.get(i).is_some_and(|b| (0x30..=0x3f).contains(b)) {
         i += 1;
@@ -338,6 +351,12 @@ fn csi(buf: &[u8], flush: bool) -> Csi {
     }
     let params = Params::parse(raw);
     let mods = Mods::from_param(params.get(1, 0));
+    // A key with a letter for its final byte has no first number, or 1 (`CSI 1 ; 5 A`):
+    // another number is something else, such as the reply to a query of the cursor's position
+    // (`CSI 12 ; 40 R`, which would otherwise be F3).
+    if last.is_ascii_uppercase() && params.get(0, 0).is_some_and(|p| p != 1) {
+        return Csi::Done(Next::Skip(n));
+    }
     let with = |code| Csi::Done(Next::Event(n, Event::Key(Key::with(code, mods))));
     match last {
         b'A' => with(KeyCode::Up),
@@ -1038,6 +1057,29 @@ mod tests {
                 with(KeyCode::Up, false, true, false),
             ]
         );
+    }
+
+    #[test]
+    fn the_linux_consoles_function_keys() {
+        for (tail, n) in [(b'A', 1), (b'B', 2), (b'C', 3), (b'D', 4), (b'E', 5)] {
+            assert_eq!(one(&[0x1b, b'[', b'[', tail]), k(KeyCode::F(n)));
+        }
+        assert_eq!(
+            needs(b"\x1b[["),
+            Need {
+                resolves_alone: true
+            }
+        );
+        assert_eq!(all(b"\x1b[[Zq"), vec![ch('q')]);
+    }
+
+    #[test]
+    fn the_reply_to_a_cursor_position_query_is_not_a_key() {
+        // `CSI row ; col R` is F3 by its final byte; a key's first number is 1 or nothing.
+        assert_eq!(all(b"\x1b[12;40Rq"), vec![ch('q')]);
+        assert_eq!(all(b"\x1b[3Aq"), vec![ch('q')]);
+        assert_eq!(one(b"\x1b[1;5R"), with(KeyCode::F(3), false, false, true));
+        assert_eq!(one(b"\x1b[R"), k(KeyCode::F(3)));
     }
 
     /// Whatever is cut short of a whole sequence asks for more, never gives a shorter event.
