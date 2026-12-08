@@ -978,9 +978,11 @@ fn a_query_that_gets_no_answer_ends_at_the_timeout_with_what_came_and_keeps_the_
         ),
     );
     pty.until("ready\n");
-    pty.until("\u{1b}]11;?\u{7}\u{1b}[c");
     // The OSC reply comes, a key too, and DA1 never does: the wait is the program's timeout.
+    // They are sent before the query is written (nothing reads them before it): they are
+    // there for it however short its timeout and however slow this test.
     pty.send(b"k\x1b]11;rgb:1e1e/1e1e/2e2e\x07");
+    pty.until("\u{1b}]11;?\u{7}\u{1b}[c");
     pty.until("replies [Osc(11, \"rgb:1e1e/1e1e/2e2e\")]\n");
     pty.until("key Char('k') c=false a=false s=false\n");
     assert!(pty.wait().success());
