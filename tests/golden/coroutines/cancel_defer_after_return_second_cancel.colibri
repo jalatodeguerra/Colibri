@@ -1,0 +1,24 @@
+fn work() {
+    defer {
+        print("cleanup start")
+        wait(0.125)
+        print("cleanup end")
+    }
+    print("work done")
+}
+
+fn main() {
+    let h = go work()
+    wait(0.03125)
+    h.cancel()
+    wait(0.03125)
+    print("still cleaning: done {h.done()}")
+    // A second cancel cuts the wait of the cleanup, as for a cancelled coroutine.
+    h.cancel()
+    print("{h.join_result()}")
+}
+
+// expect: work done
+// expect: cleanup start
+// expect: still cleaning: done false
+// expect: err(the coroutine `work` was cancelled)

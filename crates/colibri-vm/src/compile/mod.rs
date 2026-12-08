@@ -458,6 +458,8 @@ pub(crate) struct FnCompiler<'a> {
     stack: Stack,
     trie: Trie,
     defers: Vec<DeferInfo>,
+    /// Where the bodies of the `defer`s are in `code` (see `Chunk::defers`).
+    defer_ranges: Vec<(u32, u32)>,
     /// Instructions run under this node instead of the stack's (an exit sequence in progress).
     state_override: Option<u32>,
     /// Compiling a landing pad: the empty stack is a state of its own there.
@@ -514,6 +516,7 @@ impl<'a> FnCompiler<'a> {
             stack: Stack::default(),
             trie: Trie::new(),
             defers: Vec::new(),
+            defer_ranges: Vec::new(),
             state_override: None,
             in_pad: false,
             always_check: fn_id
@@ -557,6 +560,7 @@ impl<'a> FnCompiler<'a> {
             c.spans.push(pad_span);
         }
         let unwind = c.unwind_table();
+        let defers = std::mem::take(&mut c.defer_ranges).into_boxed_slice();
         let (nlocals, plain) = (c.nlocals, c.fuse && !env.count_rc);
         let chunk = Chunk {
             fn_id,
@@ -566,6 +570,7 @@ impl<'a> FnCompiler<'a> {
             consts: c.consts.into_boxed_slice(),
             sites: c.sites.into_boxed_slice(),
             unwind,
+            defers,
             nregs: nregs as u16,
             nparams: body.param_count as u16,
             hidden: colibri_check::is_prelude_span(body.span),
@@ -1349,6 +1354,7 @@ impl<'a> FnCompiler<'a> {
         self.state_override = Some(node);
         self.emit_to(Op::SkipIfDead { off: 0 }, span, skip);
         self.state_override = None;
+        let body_start = self.code.len() as u32;
         // Its own statements see the stack as it is once the defer has been taken off.
         let mut stack = Stack::default();
         for &item in prefix {
@@ -1366,6 +1372,7 @@ impl<'a> FnCompiler<'a> {
         self.always_check = saved_check;
         self.temps = saved_temps;
         self.stack = saved_stack;
+        self.defer_ranges.push((body_start, self.code.len() as u32));
         self.bind(skip);
     }
 
@@ -1718,6 +1725,7 @@ mod tests {
             stack: Stack::default(),
             trie: Trie::new(),
             defers: Vec::new(),
+            defer_ranges: Vec::new(),
             state_override: None,
             in_pad: false,
             always_check: false,

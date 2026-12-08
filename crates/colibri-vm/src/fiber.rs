@@ -136,6 +136,14 @@ impl VmFiber {
             })
     }
 
+    /// Whether a frame of this fiber is inside the body of a `defer`: the coroutine is running
+    /// deferred code, whatever made it run (a normal exit, a `return`, a panic, a cancel), or
+    /// code that deferred code called. Walks the frames, so it is for the rare moments that ask
+    /// (a cancel arrives); the code of a program has no cost for it.
+    pub(crate) fn in_deferred_code(&self) -> bool {
+        self.frames.iter().any(|f| f.chunk.in_defer(f.pc))
+    }
+
     /// Takes the failure the pad of frame `idx` is running for.
     pub(crate) fn take_unwinding(&mut self, idx: usize) -> Option<Box<colibri_core::ctl::Ctl>> {
         match self.unwinding.last() {

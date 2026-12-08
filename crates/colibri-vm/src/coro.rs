@@ -141,6 +141,14 @@ impl FiberSlab {
         self.free(slot);
     }
 
+    /// The fiber of a paused coroutine, without taking it out.
+    pub fn peek(&self, slot: u32) -> Option<&VmFiber> {
+        match self.slots.get(slot as usize)? {
+            FiberSlot::Stored(f) => Some(&**f),
+            _ => None,
+        }
+    }
+
     /// The fibers of the paused coroutines.
     pub fn stored(&self) -> impl Iterator<Item = &VmFiber> {
         self.slots.iter().filter_map(|s| match s {
@@ -663,10 +671,13 @@ impl Machine {
             // not know of would be lost by a pause.
             return Err(self.internal(fiber, span, "a coroutine paused inside a native call"));
         }
+        let frames = &fiber.frames;
         if self
             .core
             .sched
-            .prepare_suspend(id, &mut fiber.state, wake)
+            .prepare_suspend(id, &mut fiber.state, wake, || {
+                frames.iter().any(|f| f.chunk.in_defer(f.pc))
+            })
             .is_err()
         {
             return Err(Ctl::Cancel);

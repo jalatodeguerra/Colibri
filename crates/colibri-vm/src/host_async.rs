@@ -300,10 +300,13 @@ impl Machine {
     /// Parks the coroutine's host function until `wake`; `Err` if the coroutine is cancelled
     /// (before or while parked).
     fn park_host(&mut self, fiber: &mut VmFiber, id: u64, wake: Wake) -> Result<(), ()> {
+        let frames = &fiber.frames;
         if self
             .core
             .sched
-            .prepare_suspend(id, &mut fiber.state, wake)
+            .prepare_suspend(id, &mut fiber.state, wake, || {
+                frames.iter().any(|f| f.chunk.in_defer(f.pc))
+            })
             .is_err()
         {
             return Err(());

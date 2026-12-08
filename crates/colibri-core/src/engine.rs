@@ -53,6 +53,13 @@ pub trait Engine: Sized {
         false
     }
 
+    /// Whether the paused coroutine in `slot` is running deferred code (a `defer`, or what it
+    /// called) and is not being cancelled yet: its first cancel is then only recorded, so the
+    /// cleanup is not cut (see `Scheduler::prepare_suspend`). The default says no.
+    fn spares_first_cancel(&mut self, _slot: EngineSlot) -> bool {
+        false
+    }
+
     // ---- positions and panics ----
 
     /// Records `span` as where the running call is: the position of its frame in the stack

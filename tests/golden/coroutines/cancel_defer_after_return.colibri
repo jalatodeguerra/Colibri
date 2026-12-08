@@ -1,0 +1,26 @@
+fn work() -> int {
+    defer {
+        print("cleanup start")
+        wait(0.125)
+        print("cleanup end")
+    }
+    print("work done")
+    return 7
+}
+
+fn main() {
+    let h = go work()
+    wait(0.03125)
+    // The coroutine has returned and its `defer` waits: the cancel does not cut the cleanup.
+    h.cancel()
+    print("cancelled: done {h.done()}")
+    print("{h.join_result()}")
+}
+
+// The first cancel of a coroutine that already returned and runs a `defer` that waits is held:
+// the cleanup runs to its end, and the coroutine keeps the value it returned.
+// expect: work done
+// expect: cleanup start
+// expect: cancelled: done false
+// expect: cleanup end
+// expect: ok(7)

@@ -127,6 +127,8 @@ pub trait Sched: Engine {
         e.state = State::Running;
         let slot = e.slot;
         if cancel {
+            // A cancel that was held in deferred code is the one that resumes it now.
+            e.cancel_requests = 0;
             // A cancelled waiter leaves the list of what it waited for.
             let wake = std::mem::replace(&mut e.wake, Wake::Ready);
             s.forget_waiter(id, &wake);
@@ -741,7 +743,17 @@ pub(crate) trait SchedInternal: Engine {
                 let requests = &mut s.entries[idx].cancel_requests;
                 *requests = requests.saturating_add(1);
             }
-            State::Suspended => self.resume_coro(id, true, false),
+            State::Suspended => {
+                // The first cancel of a coroutine that is paused in deferred code is only held:
+                // its cleanup is not cut, the next cancel cuts it (`Scheduler::prepare_suspend`).
+                let e = &s.entries[idx];
+                let (slot, held) = (e.slot, e.cancel_requests);
+                if held == 0 && !s.insisting && self.spares_first_cancel(slot) {
+                    self.core_mut().sched.entries[idx].cancel_requests = 1;
+                } else {
+                    self.resume_coro(id, true, false);
+                }
+            }
         }
     }
 

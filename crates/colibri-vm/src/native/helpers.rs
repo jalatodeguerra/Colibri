@@ -2328,6 +2328,7 @@ mod tests {
             consts: Box::new([]),
             sites,
             unwind: Box::new([]),
+            defers: Box::new([]),
             nregs: 0,
             nparams: 0,
             hidden: false,

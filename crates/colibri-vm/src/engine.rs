@@ -396,6 +396,12 @@ impl Engine for Machine {
         }
     }
 
+    fn spares_first_cancel(&mut self, slot: EngineSlot) -> bool {
+        self.fibers
+            .peek(slot.0)
+            .is_some_and(|f| !f.state.cancelling && f.in_deferred_code())
+    }
+
     fn resume_stack(&mut self, id: u64, slot: EngineSlot, cancel: bool) -> Resumed {
         self.resume_fiber(id, slot, cancel)
     }
