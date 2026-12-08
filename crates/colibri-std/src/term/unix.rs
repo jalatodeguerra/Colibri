@@ -318,11 +318,13 @@ static STOPS_DONE: AtomicU64 = AtomicU64::new(0);
 /// How many users want job control, and what was there before the first.
 struct Job {
     users: usize,
+    previous_tstp: Option<libc::sigaction>,
     previous_cont: Option<libc::sigaction>,
 }
 
 static JOB: Mutex<Job> = Mutex::new(Job {
     users: 0,
+    previous_tstp: None,
     previous_cont: None,
 });
 
@@ -474,9 +476,10 @@ pub(super) fn watch_job_control() -> bool {
                 Ordering::Relaxed,
             );
             j.previous_cont = Some(previous_cont);
-            // What was there for SIGTSTP is the default action (or a handler of the program's
-            // own, which is not called: the terminal must be given back first).
-            let _ = previous_tstp;
+            // What was there for SIGTSTP is the default action, or a handler of a host's own,
+            // which is not called meanwhile (the terminal must be given back first) and is
+            // put back at the end.
+            j.previous_tstp = Some(previous_tstp);
         }
     }
     j.users += 1;
@@ -488,12 +491,11 @@ pub(super) fn unwatch_job_control() {
     let mut j = JOB.lock().unwrap_or_else(PoisonError::into_inner);
     j.users = j.users.saturating_sub(1);
     if j.users == 0 {
-        // SAFETY: puts back the default action of SIGTSTP and what was there for SIGCONT.
+        // SAFETY: puts back what was there for SIGTSTP and SIGCONT.
         unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = libc::SIG_DFL;
-            libc::sigemptyset(&raw mut action.sa_mask);
-            libc::sigaction(libc::SIGTSTP, &action, std::ptr::null_mut());
+            if let Some(old) = j.previous_tstp.take() {
+                libc::sigaction(libc::SIGTSTP, &old, std::ptr::null_mut());
+            }
             if let Some(old) = j.previous_cont.take() {
                 libc::sigaction(libc::SIGCONT, &old, std::ptr::null_mut());
             }
@@ -520,5 +522,42 @@ pub(super) fn in_foreground() -> bool {
     unsafe {
         let group = libc::tcgetpgrp(libc::STDIN_FILENO);
         group < 0 || group == libc::getpgrp()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "C" fn hosts_own(_signal: libc::c_int) {}
+
+    /// The action for SIGTSTP now.
+    fn tstp_now() -> usize {
+        // SAFETY: a zeroed `sigaction` is valid to fill; only reads the action.
+        unsafe {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGTSTP, std::ptr::null(), &raw mut now);
+            now.sa_sigaction
+        }
+    }
+
+    #[test]
+    fn the_handler_of_sigtstp_that_was_there_is_put_back_when_job_control_is_not_watched() {
+        let mine = hosts_own as extern "C" fn(libc::c_int) as usize;
+        // SAFETY: a zeroed `sigaction` is valid to fill; the handler does nothing.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = mine;
+            libc::sigemptyset(&raw mut action.sa_mask);
+            libc::sigaction(libc::SIGTSTP, &action, std::ptr::null_mut());
+        }
+        assert!(watch_job_control());
+        assert_eq!(tstp_now(), on_tstp as extern "C" fn(libc::c_int) as usize);
+        unwatch_job_control();
+        assert_eq!(tstp_now(), mine);
+        // SAFETY: back to the default action.
+        unsafe {
+            libc::signal(libc::SIGTSTP, libc::SIG_DFL);
+        }
     }
 }
