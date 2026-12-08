@@ -37,7 +37,7 @@ use crate::errors::error_kind;
 use crate::feed::{self, Fail, Step};
 use crate::io::{Want, process_input};
 use crate::needs;
-use decode::{Event, Key, KeyCode, Next, decode};
+use decode::{Event, Key, KeyCode, Next, Reply, decode_with};
 
 error_kind!(
     "term",
@@ -182,9 +182,44 @@ impl IntoColibri for Key {
     }
 }
 
+impl IntoColibri for Reply {
+    fn ty(reg: &mut TypeRegistry) -> TypeDesc {
+        let text = <String as IntoColibri>::ty(reg);
+        let int = <i64 as IntoColibri>::ty(reg);
+        let ints = <Vec<i64> as IntoColibri>::ty(reg);
+        reg.define_data_enum_of(
+            TypeId::of::<Reply>(),
+            "Reply",
+            vec![
+                EnumVariantDesc::positional("Mode", vec![int.clone(), int.clone()]),
+                EnumVariantDesc::positional("KittyFlags", vec![int.clone()]),
+                EnumVariantDesc::positional("DeviceAttributes", vec![ints]),
+                EnumVariantDesc::positional("CursorPosition", vec![int.clone(), int.clone()]),
+                EnumVariantDesc::positional("Osc", vec![int, text.clone()]),
+                EnumVariantDesc::positional("Other", vec![text]),
+            ],
+        )
+    }
+
+    fn into_colibri(self, cx: &mut Ctx<'_>) -> Value {
+        let (index, payload) = match self {
+            Reply::Mode(mode, value) => (0, vec![mode.into_colibri(cx), value.into_colibri(cx)]),
+            Reply::KittyFlags(flags) => (1, vec![flags.into_colibri(cx)]),
+            Reply::DeviceAttributes(list) => (2, vec![list.into_colibri(cx)]),
+            Reply::CursorPosition(row, col) => {
+                (3, vec![row.into_colibri(cx), col.into_colibri(cx)])
+            }
+            Reply::Osc(code, text) => (4, vec![code.into_colibri(cx), text.into_colibri(cx)]),
+            Reply::Other(text) => (5, vec![text.into_colibri(cx)]),
+        };
+        cx.new_variant_payload_of(TypeId::of::<Reply>(), "Reply", index, payload)
+    }
+}
+
 impl IntoColibri for Event {
     fn ty(reg: &mut TypeRegistry) -> TypeDesc {
         let key = <Key as IntoColibri>::ty(reg);
+        let reply = <Reply as IntoColibri>::ty(reg);
         let text = <String as IntoColibri>::ty(reg);
         let int = <i64 as IntoColibri>::ty(reg);
         let flag = <bool as IntoColibri>::ty(reg);
@@ -196,6 +231,8 @@ impl IntoColibri for Event {
                 EnumVariantDesc::positional("Paste", vec![text]),
                 EnumVariantDesc::positional("Resize", vec![int.clone(), int]),
                 EnumVariantDesc::positional("Focus", vec![flag]),
+                EnumVariantDesc::positional("Reply", vec![reply]),
+                EnumVariantDesc::unit("Resumed"),
             ],
         )
     }
@@ -206,6 +243,8 @@ impl IntoColibri for Event {
             Event::Paste(text) => (1, vec![text.into_colibri(cx)]),
             Event::Resize(cols, rows) => (2, vec![cols.into_colibri(cx), rows.into_colibri(cx)]),
             Event::Focus(gained) => (3, vec![gained.into_colibri(cx)]),
+            Event::Reply(reply) => (4, vec![reply.into_colibri(cx)]),
+            Event::Resumed => (5, Vec::new()),
         };
         cx.new_variant_payload_of(TypeId::of::<Event>(), "Event", index, payload)
     }
@@ -421,6 +460,14 @@ impl HostType for Raw {
 /// A resize that no read has told yet: the columns and rows, packed; 0 for none.
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
+/// A `query` that asked for the cursor's position is waiting: a `CSI 1 ; n R` is then its
+/// reply and not F3 (see `decode`).
+static CPR_EXPECTED: AtomicBool = AtomicBool::new(false);
+
+fn expect_cpr() -> bool {
+    CPR_EXPECTED.load(Ordering::SeqCst)
+}
+
 /// The terminal's size changed (called by the thread that watches for it): remembers it, and
 /// makes a coroutine that waits for an event look again.
 pub(crate) fn on_resize() {
@@ -498,7 +545,7 @@ fn read_event(cx: &mut Ctx) -> Result<Event, TypedError> {
         // At the end of the input what is left is read as it is.
         let mut flush = g.is_ended();
         loop {
-            match decode(g.available(), flush) {
+            match decode_with(g.available(), flush, expect_cpr()) {
                 Next::Event(n, event) => {
                     g.take(n);
                     return Ok(Step::Done(Got::Event(event)));
@@ -566,6 +613,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     Kind::declare(vm)?;
     let mut m = vm.std_module("term");
     m.register_type::<Stream>()?;
+    m.register_type::<Reply>()?;
     m.register_type::<Event>()?;
     m.register_type::<Raw>()?;
     // Whether the stream is a terminal (a console on Windows), so that a program writes plain

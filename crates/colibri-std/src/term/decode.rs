@@ -18,8 +18,21 @@
 //!   the text taken as it is, escape sequences in it included;
 //! - the Kitty keyboard protocol's `CSI code ; mods u`, including its keypad and function
 //!   codes; releases are dropped (they are only sent if asked for, and nothing asks);
-//! - anything else that is well formed (mouse reports, replies to queries such as the cursor's
-//!   position, `CSI row ; col R`) is skipped.
+//! - replies to the queries a program writes ([`Reply`]): DECRQM (`CSI ? n ; v $ y`, and the ANSI
+//!   form without the `?`), the Kitty protocol's level (`CSI ? flags u`), primary device
+//!   attributes (`CSI ? ... c`), the cursor's position (`CSI row ; col R`), OSC strings
+//!   (`Esc ] code ; text` and BEL or `Esc \`), and as `Reply::Other` with their text the other
+//!   private-marker CSI sequences (`CSI > ... c`), DSR and window reports (`CSI ... n`, `... t`),
+//!   DCS strings that start `>`, `0` or `1` (XTVERSION, DECRQSS, XTGETTCAP) and the Kitty
+//!   graphics protocol's APC replies (`Esc _ G ... Esc \`);
+//! - anything else that is well formed (mouse reports, unknown final bytes) is skipped.
+//!
+//! A cursor position report is `CSI row ; col R`, and a key with modifiers is `CSI 1 ; mods R`
+//! (F3). The two are told apart by the numbers: a key's modifier parameter is 2 to 16, so a row
+//! other than 1 is always a report, and so is a column of 1 or above 16. Only the report for
+//! row 1 and a column from 2 to 16 is F3 with modifiers, unless the caller says that a report is
+//! expected (`decode_with`'s `cpr`: `term.query` of a cursor position query does), when every
+//! `CSI row ; col R` is a report.
 //!
 //! Super, hyper, meta, caps lock and num lock are not reported: only `shift`, `alt` and `ctrl`.
 
@@ -93,6 +106,29 @@ pub(crate) enum Event {
     Resize(i64, i64),
     /// The terminal gained (`true`) or lost (`false`) the focus.
     Focus(bool),
+    /// The terminal answered a query.
+    Reply(Reply),
+    /// The program was stopped (SIGTSTP) and continued (SIGCONT), and has its terminal mode
+    /// back: the screen is to be drawn again. Never made by the decoder.
+    Resumed,
+}
+
+/// What a terminal answered to a query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Reply {
+    /// DECRPM: the state `value` of mode `mode` (0 not known, 1 set, 2 reset, 3 set for good,
+    /// 4 reset for good).
+    Mode(i64, i64),
+    /// The Kitty keyboard protocol's flags that are in force.
+    KittyFlags(i64),
+    /// DA1: the terminal's class and the features it lists.
+    DeviceAttributes(Vec<i64>),
+    /// The cursor's row and column, 1-based.
+    CursorPosition(i64, i64),
+    /// An operating system command: its number and its text (`11` and `rgb:0000/0000/0000`).
+    Osc(i64, String),
+    /// Another reply, as the text of the whole sequence (escape bytes included).
+    Other(String),
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -139,12 +175,19 @@ pub(crate) enum Next {
 /// How a call looks at the bytes: `flush` says that no more are coming (the end of the input),
 /// or that the wait for them is over (the lone-`Esc` timeout): what is incomplete is then
 /// resolved as well as it can be.
+#[cfg(test)]
 pub(crate) fn decode(buf: &[u8], flush: bool) -> Next {
+    decode_with(buf, flush, false)
+}
+
+/// [`decode`], with `cpr` saying that the reply to a query of the cursor's position is expected
+/// (see the rule at the top of this file).
+pub(crate) fn decode_with(buf: &[u8], flush: bool, cpr: bool) -> Next {
     match buf.first() {
         None => Next::Need(Need {
             resolves_alone: false,
         }),
-        Some(0x1b) => escape(buf, flush),
+        Some(0x1b) => escape(buf, flush, cpr),
         Some(_) => plain(buf, flush),
     }
 }
@@ -211,7 +254,7 @@ fn utf8(buf: &[u8], flush: bool) -> Next {
 }
 
 /// What starts with `Esc`.
-fn escape(buf: &[u8], flush: bool) -> Next {
+fn escape(buf: &[u8], flush: bool, cpr: bool) -> Next {
     // What to give when the sequence cannot be completed: `Esc` alone, and what follows is
     // read afresh.
     let lone = || {
@@ -225,7 +268,7 @@ fn escape(buf: &[u8], flush: bool) -> Next {
         return lone();
     };
     match second {
-        b'[' => match csi(buf, flush) {
+        b'[' => match csi(buf, flush, cpr) {
             Csi::Done(next) => next,
             Csi::Need => lone(),
             Csi::Bad => key(1, KeyCode::Esc),
@@ -233,6 +276,11 @@ fn escape(buf: &[u8], flush: bool) -> Next {
         b'O' => match ss3(buf) {
             Some(next) => next,
             None => lone(),
+        },
+        // A string the terminal sent (OSC, DCS, APC), or Alt before the same character.
+        b']' | b'P' | b'_' => match string_reply(buf, flush) {
+            Some(next) => next,
+            None => alt_key(buf, cpr, lone),
         },
         // `Esc Esc`: Alt before a sequence (`Esc Esc [ A` is Alt-Up), or Alt-Esc when nothing
         // follows. Only that one level is looked into: a run of escapes is a run of `Esc` keys,
@@ -246,7 +294,7 @@ fn escape(buf: &[u8], flush: bool) -> Next {
                 }),
             ),
             None => need(true),
-            Some(b'[' | b'O') => match escape(&buf[1..], false) {
+            Some(b'[' | b'O') => match escape(&buf[1..], false, cpr) {
                 Next::Event(n, Event::Key(mut k)) => {
                     k.alt = true;
                     Next::Event(n + 1, Event::Key(k))
@@ -257,20 +305,22 @@ fn escape(buf: &[u8], flush: bool) -> Next {
             },
             Some(_) => key(1, KeyCode::Esc),
         },
-        _ => {
-            // `Esc` before a key: that key with Alt. What follows is looked at without `flush`:
-            // when the wait is over, an `Esc` that is not followed by a whole key is a key press
-            // of its own (and Alt-Esc, sent as two, is the one case that is not).
-            match decode(&buf[1..], false) {
-                Next::Event(n, Event::Key(mut k)) => {
-                    k.alt = true;
-                    Next::Event(n + 1, Event::Key(k))
-                }
-                Next::Event(n, other) => Next::Event(n + 1, other),
-                Next::Skip(n) => Next::Skip(n + 1),
-                Next::Need(_) => lone(),
-            }
+        _ => alt_key(buf, cpr, lone),
+    }
+}
+
+/// `Esc` before a key: that key with Alt. What follows is looked at without `flush`: when the
+/// wait is over, an `Esc` that is not followed by a whole key is a key press of its own (and
+/// Alt-Esc, sent as two, is the one case that is not).
+fn alt_key(buf: &[u8], cpr: bool, lone: impl Fn() -> Next) -> Next {
+    match decode_with(&buf[1..], false, cpr) {
+        Next::Event(n, Event::Key(mut k)) => {
+            k.alt = true;
+            Next::Event(n + 1, Event::Key(k))
         }
+        Next::Event(n, other) => Next::Event(n + 1, other),
+        Next::Skip(n) => Next::Skip(n + 1),
+        Next::Need(_) => lone(),
     }
 }
 
@@ -316,8 +366,108 @@ enum Csi {
 
 const PASTE_END: &[u8] = b"\x1b[201~";
 
+/// The most bytes a string sequence (OSC, DCS, APC) may have before it is taken for no
+/// sequence at all.
+const STRING_MAX: usize = 64 * 1024;
+
+/// Where a string sequence that starts at `from` ends: `Some((end of its text, bytes used))`;
+/// `Err(true)` when it is not complete yet, `Err(false)` when it is not a sequence. `bel`: a
+/// BEL ends it as `Esc \` does.
+fn string_end(buf: &[u8], from: usize, bel: bool) -> Result<(usize, usize), bool> {
+    for (j, &b) in buf.iter().enumerate().skip(from) {
+        if j - from > STRING_MAX {
+            return Err(false);
+        }
+        if b == 0x07 && bel {
+            return Ok((j, j + 1));
+        }
+        if b == 0x1b {
+            return match buf.get(j + 1) {
+                Some(b'\\') => Ok((j, j + 2)),
+                Some(_) => Err(false),
+                None => Err(true),
+            };
+        }
+    }
+    Err(true)
+}
+
+/// `Esc ]` and a number (an OSC reply), `Esc P` and `>`, `0` or `1` (a DCS reply), `Esc _ G`
+/// (a Kitty graphics reply). `None` when the bytes are none of these (they are Alt and a key).
+/// A reply comes in one write: while only `Esc ]` or `Esc ] 1` is there, a short wait is made
+/// (it may be Alt-] and a digit); once the number is followed by `;` the string is waited for.
+fn string_reply(buf: &[u8], flush: bool) -> Option<Next> {
+    let lead = buf[1];
+    let unfinished = |short: bool| {
+        if flush {
+            // The end of the input, or the wait is over: what is there is an `Esc` and keys.
+            key(1, KeyCode::Esc)
+        } else {
+            need(short)
+        }
+    };
+    let Some(&third) = buf.get(2) else {
+        return (!flush).then(|| need(true));
+    };
+    if lead == b']' {
+        let mut i = 2;
+        while buf.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == 2 {
+            return None;
+        }
+        match buf.get(i) {
+            None => return (!flush).then(|| need(true)),
+            Some(b';' | 0x07 | 0x1b) => {}
+            Some(_) => return None,
+        }
+        return Some(match string_end(buf, i, true) {
+            Ok((end, used)) => {
+                let code = std::str::from_utf8(&buf[2..i])
+                    .ok()
+                    .and_then(|d| d.parse().ok())
+                    .unwrap_or(i64::MAX);
+                let text = if buf[i] == b';' {
+                    String::from_utf8_lossy(&buf[i + 1..end]).into_owned()
+                } else {
+                    String::new()
+                };
+                Next::Event(used, Event::Reply(Reply::Osc(code, text)))
+            }
+            Err(more) => unfinished_or_bad(more, &unfinished),
+        });
+    }
+    let ours = match lead {
+        b'P' => matches!(third, b'>' | b'0' | b'1'),
+        _ => third == b'G',
+    };
+    if !ours {
+        return None;
+    }
+    Some(match string_end(buf, 2, false) {
+        Ok((_, used)) => Next::Event(
+            used,
+            Event::Reply(Reply::Other(
+                String::from_utf8_lossy(&buf[..used]).into_owned(),
+            )),
+        ),
+        Err(more) => unfinished_or_bad(more, &unfinished),
+    })
+}
+
+/// What a string sequence that is not complete is: more bytes to wait for, or (not a sequence,
+/// or the wait is over) an `Esc` and what follows, read afresh.
+fn unfinished_or_bad(more: bool, unfinished: &impl Fn(bool) -> Next) -> Next {
+    if more {
+        unfinished(false)
+    } else {
+        key(1, KeyCode::Esc)
+    }
+}
+
 /// `Esc [`, parameters, intermediate bytes and a final byte.
-fn csi(buf: &[u8], flush: bool) -> Csi {
+fn csi(buf: &[u8], flush: bool, cpr: bool) -> Csi {
     // The Linux console's F1 to F5: `Esc [ [` and a letter.
     if buf.get(2) == Some(&b'[') {
         return match buf.get(3) {
@@ -345,15 +495,52 @@ fn csi(buf: &[u8], flush: bool) -> Csi {
     }
     let n = i + 1;
     let raw = &buf[2..params_end];
-    // A private marker (`<`, `=`, `>`, `?`) is a mouse report or a reply to a query.
-    if raw.first().is_some_and(|b| (0x3c..=0x3f).contains(b)) || params_end != i {
+    let text = || String::from_utf8_lossy(&buf[..n]).into_owned();
+    let reply = |r: Reply| Csi::Done(Next::Event(n, Event::Reply(r)));
+    let inter = &buf[params_end..i];
+    // A private marker makes the sequence a reply to a query (`?`, `>`, `=`) or a mouse report
+    // (`<`), whatever its final byte: the reply to a query of the Kitty protocol's level is not
+    // the key `a`, and a device attributes reply is not an `Esc [ ? c`.
+    if let Some(&marker) = raw.first().filter(|b| (0x3c..=0x3f).contains(*b)) {
+        let rest = Params::parse(&raw[1..]);
+        return match (marker, inter, last) {
+            (b'<', _, _) => Csi::Done(Next::Skip(n)),
+            (b'?', [], b'c') => reply(Reply::DeviceAttributes(rest.numbers().collect())),
+            (b'?', [], b'u') => reply(Reply::KittyFlags(rest.get(0, 0).map_or(0, i64::from))),
+            (b'?', b"$", b'y') => match (rest.get(0, 0), rest.get(1, 0)) {
+                (Some(mode), Some(value)) => reply(Reply::Mode(i64::from(mode), i64::from(value))),
+                _ => reply(Reply::Other(text())),
+            },
+            _ => reply(Reply::Other(text())),
+        };
+    }
+    if !inter.is_empty() {
+        // DECRPM in its ANSI form: `CSI mode ; value $ y`.
+        if inter == b"$" && last == b'y' {
+            let params = Params::parse(raw);
+            return match (params.get(0, 0), params.get(1, 0)) {
+                (Some(mode), Some(value)) => reply(Reply::Mode(i64::from(mode), i64::from(value))),
+                _ => reply(Reply::Other(text())),
+            };
+        }
         return Csi::Done(Next::Skip(n));
     }
     let params = Params::parse(raw);
     let mods = Mods::from_param(params.get(1, 0));
+    // `CSI row ; col R` is the cursor's position unless it is F3 with modifiers.
+    if last == b'R'
+        && let (Some(row), Some(col)) = (params.get(0, 0), params.get(1, 0))
+        && (cpr || row != 1 || !(2..=16).contains(&col))
+    {
+        return reply(Reply::CursorPosition(i64::from(row), i64::from(col)));
+    }
+    // The reports of the terminal's state that have a final byte of their own: DSR (`CSI 0 n`),
+    // window reports (`CSI 8 ; rows ; cols t`) and a classic DA reply without the `?`.
+    if matches!(last, b'n' | b't' | b'c') {
+        return reply(Reply::Other(text()));
+    }
     // A key with a letter for its final byte has no first number, or 1 (`CSI 1 ; 5 A`):
-    // another number is something else, such as the reply to a query of the cursor's position
-    // (`CSI 12 ; 40 R`, which would otherwise be F3).
+    // another number is something else, such as a report this does not know.
     if last.is_ascii_uppercase() && params.get(0, 0).is_some_and(|p| p != 1) {
         return Csi::Done(Next::Skip(n));
     }
@@ -528,6 +715,13 @@ impl Params {
                 })
                 .collect(),
         )
+    }
+
+    /// The first number of each parameter that has one.
+    fn numbers(&self) -> impl Iterator<Item = i64> + '_ {
+        self.0
+            .iter()
+            .filter_map(|group| group.first().copied().flatten().map(i64::from))
     }
 
     /// The `sub`th number of the `group`th parameter.
@@ -978,14 +1172,10 @@ mod tests {
     fn well_formed_sequences_that_are_not_keys_are_skipped() {
         // An SGR mouse report, a device attributes reply, an unknown final byte, an unknown `~`.
         assert_eq!(decode(b"\x1b[<0;10;5M", false), Next::Skip(10));
-        assert_eq!(decode(b"\x1b[?62;22c", false), Next::Skip(9));
         assert_eq!(decode(b"\x1b[5y", false), Next::Skip(4));
         assert_eq!(decode(b"\x1b[99~", false), Next::Skip(5));
         assert_eq!(decode(b"\x1bOz", false), Next::Skip(3));
-        // A private marker or an intermediate byte makes it another sequence, even when its final
-        // byte is a key's: the reply to a query of the Kitty protocol's level is not the key `a`.
-        assert_eq!(decode(b"\x1b[?97u", false), Next::Skip(6));
-        assert_eq!(decode(b"\x1b[>1;5A", false), Next::Skip(7));
+        // An intermediate byte makes it another sequence, even when its final byte is a key's.
         assert_eq!(decode(b"\x1b[97 u", false), Next::Skip(6));
         assert_eq!(all(b"a\x1b[<0;10;5Mb"), vec![ch('a'), ch('b')]);
     }
@@ -1074,12 +1264,217 @@ mod tests {
     }
 
     #[test]
-    fn the_reply_to_a_cursor_position_query_is_not_a_key() {
-        // `CSI row ; col R` is F3 by its final byte; a key's first number is 1 or nothing.
-        assert_eq!(all(b"\x1b[12;40Rq"), vec![ch('q')]);
+    fn a_key_with_a_letter_for_its_final_byte_has_no_first_number_or_1() {
+        // Another number is a report this does not know: it is dropped, and is not a key.
         assert_eq!(all(b"\x1b[3Aq"), vec![ch('q')]);
         assert_eq!(one(b"\x1b[1;5R"), with(KeyCode::F(3), false, false, true));
         assert_eq!(one(b"\x1b[R"), k(KeyCode::F(3)));
+    }
+
+    fn reply(r: Reply) -> Event {
+        Event::Reply(r)
+    }
+
+    #[test]
+    fn the_reply_to_a_query_of_the_modes_is_a_mode() {
+        // DECRQM: `CSI ? mode ; value $ y`, and the ANSI form without the `?`.
+        assert_eq!(one(b"\x1b[?2026;1$y"), reply(Reply::Mode(2026, 1)));
+        assert_eq!(one(b"\x1b[?2004;2$y"), reply(Reply::Mode(2004, 2)));
+        assert_eq!(one(b"\x1b[?2048;0$y"), reply(Reply::Mode(2048, 0)));
+        assert_eq!(one(b"\x1b[4;3$y"), reply(Reply::Mode(4, 3)));
+        // Not both numbers: a reply, but not one this can read.
+        assert_eq!(
+            one(b"\x1b[?2026$y"),
+            reply(Reply::Other("\x1b[?2026$y".into()))
+        );
+        assert_eq!(
+            all(b"a\x1b[?2026;1$yb"),
+            vec![ch('a'), reply(Reply::Mode(2026, 1)), ch('b')]
+        );
+    }
+
+    #[test]
+    fn the_reply_to_a_query_of_the_kitty_level_is_not_a_key() {
+        assert_eq!(one(b"\x1b[?1u"), reply(Reply::KittyFlags(1)));
+        assert_eq!(one(b"\x1b[?0u"), reply(Reply::KittyFlags(0)));
+        assert_eq!(one(b"\x1b[?u"), reply(Reply::KittyFlags(0)));
+        assert_eq!(one(b"\x1b[?97u"), reply(Reply::KittyFlags(97)));
+        // The key `a` of the protocol has no marker.
+        assert_eq!(one(b"\x1b[97u"), ch('a'));
+    }
+
+    #[test]
+    fn the_reply_to_a_query_of_the_device_is_its_attributes() {
+        assert_eq!(
+            one(b"\x1b[?62;22c"),
+            reply(Reply::DeviceAttributes(vec![62, 22]))
+        );
+        assert_eq!(
+            one(b"\x1b[?1;2c"),
+            reply(Reply::DeviceAttributes(vec![1, 2]))
+        );
+        assert_eq!(one(b"\x1b[?c"), reply(Reply::DeviceAttributes(vec![])));
+        assert_eq!(
+            one(b"\x1b[>0;276;0c"),
+            reply(Reply::Other("\x1b[>0;276;0c".into()))
+        );
+    }
+
+    #[test]
+    fn a_report_of_the_cursor_position_is_a_position_and_f3_with_modifiers_is_a_key() {
+        assert_eq!(one(b"\x1b[12;40R"), reply(Reply::CursorPosition(12, 40)));
+        assert_eq!(one(b"\x1b[1;1R"), reply(Reply::CursorPosition(1, 1)));
+        assert_eq!(one(b"\x1b[1;40R"), reply(Reply::CursorPosition(1, 40)));
+        assert_eq!(one(b"\x1b[24;2R"), reply(Reply::CursorPosition(24, 2)));
+        // Row 1 and a column that is a modifier (2 to 16): F3 with modifiers, ...
+        assert_eq!(one(b"\x1b[1;2R"), with(KeyCode::F(3), true, false, false));
+        assert_eq!(one(b"\x1b[1;5R"), with(KeyCode::F(3), false, false, true));
+        assert_eq!(one(b"\x1b[1;16R"), with(KeyCode::F(3), true, true, true));
+        assert_eq!(one(b"\x1b[1;17R"), reply(Reply::CursorPosition(1, 17)));
+        // ... unless a report is expected: then every one is a report.
+        for (bytes, row, col) in [
+            (&b"\x1b[1;5R"[..], 1, 5),
+            (b"\x1b[1;2R", 1, 2),
+            (b"\x1b[1;16R", 1, 16),
+        ] {
+            assert_eq!(
+                decode_with(bytes, false, true),
+                Next::Event(bytes.len(), reply(Reply::CursorPosition(row, col)))
+            );
+        }
+        // A key that is not F3 stays a key while a report is expected.
+        assert_eq!(
+            decode_with(b"\x1b[1;5A", false, true),
+            Next::Event(6, with(KeyCode::Up, false, false, true))
+        );
+        assert_eq!(
+            decode_with(b"\x1b[R", false, true),
+            Next::Event(3, k(KeyCode::F(3)))
+        );
+    }
+
+    #[test]
+    fn os_commands_are_replies_ended_by_bel_or_st() {
+        assert_eq!(
+            one(b"\x1b]11;rgb:1e1e/1e1e/2e2e\x07"),
+            reply(Reply::Osc(11, "rgb:1e1e/1e1e/2e2e".into()))
+        );
+        assert_eq!(
+            one(b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\"),
+            reply(Reply::Osc(11, "rgb:ffff/ffff/ffff".into()))
+        );
+        // The text may hold semicolons, and be empty; a code with no text has no semicolon.
+        assert_eq!(
+            one(b"\x1b]52;c;aGk=\x07"),
+            reply(Reply::Osc(52, "c;aGk=".into()))
+        );
+        assert_eq!(one(b"\x1b]4;1;\x07"), reply(Reply::Osc(4, "1;".into())));
+        assert_eq!(one(b"\x1b]104\x07"), reply(Reply::Osc(104, String::new())));
+        assert_eq!(
+            one(b"\x1b]104\x1b\\"),
+            reply(Reply::Osc(104, String::new()))
+        );
+        // What follows is read afresh.
+        assert_eq!(
+            all(b"x\x1b]10;rgb:0/0/0\x07y"),
+            vec![ch('x'), reply(Reply::Osc(10, "rgb:0/0/0".into())), ch('y')]
+        );
+        // Text that is not UTF-8 is replaced.
+        assert_eq!(
+            one(b"\x1b]2;a\xffb\x07"),
+            reply(Reply::Osc(2, "a\u{fffd}b".into()))
+        );
+    }
+
+    #[test]
+    fn an_os_command_that_is_cut_is_waited_for_and_alt_right_bracket_is_still_a_key() {
+        // Once the number is followed by `;` the rest is waited for without a deadline.
+        for partial in [
+            &b"\x1b]11;"[..],
+            b"\x1b]11;rgb:1/2/3",
+            b"\x1b]11;rgb:1/2/3\x1b",
+        ] {
+            assert_eq!(
+                needs(partial),
+                Need {
+                    resolves_alone: false
+                },
+                "{partial:?}"
+            );
+        }
+        // `Esc ]` and a number may be Alt-] and keys: a short wait, and then they are.
+        for partial in [&b"\x1b]"[..], b"\x1b]1", b"\x1b]11"] {
+            assert_eq!(
+                needs(partial),
+                Need {
+                    resolves_alone: true
+                },
+                "{partial:?}"
+            );
+        }
+        assert_eq!(
+            all(b"\x1b]11"),
+            vec![
+                with(KeyCode::Char(']'), false, true, false),
+                ch('1'),
+                ch('1')
+            ]
+        );
+        assert_eq!(
+            all(b"\x1b]x"),
+            vec![with(KeyCode::Char(']'), false, true, false), ch('x')]
+        );
+        // An unfinished string at the end of the input is an `Esc` and keys.
+        assert_eq!(all(b"\x1b]1;a")[0], k(KeyCode::Esc));
+        // A string that holds an escape that does not end it is not a sequence.
+        assert_eq!(
+            decode(b"\x1b]1;a\x1b[A", false),
+            Next::Event(1, k(KeyCode::Esc))
+        );
+        // A runaway string is not waited for for ever.
+        let mut long = b"\x1b]1;".to_vec();
+        long.resize(long.len() + STRING_MAX + 10, b'a');
+        assert_eq!(decode(&long, false), Next::Event(1, k(KeyCode::Esc)));
+    }
+
+    #[test]
+    fn dcs_and_kitty_graphics_replies_are_other_replies_with_their_text() {
+        // XTVERSION, DECRQSS and XTGETTCAP.
+        for bytes in [
+            &b"\x1bP>|xterm(388)\x1b\\"[..],
+            b"\x1bP1$r0m\x1b\\",
+            b"\x1bP0$r\x1b\\",
+            b"\x1bP1+r544e=787465726d\x1b\\",
+            b"\x1b_Gi=31;OK\x1b\\",
+        ] {
+            assert_eq!(
+                one(bytes),
+                reply(Reply::Other(String::from_utf8(bytes.to_vec()).unwrap())),
+                "{bytes:?}"
+            );
+        }
+        // BEL does not end them. Alt-Shift-P and Alt-_ before other characters are keys.
+        assert!(matches!(decode(b"\x1bP>|a\x07", false), Next::Need(_)));
+        assert_eq!(
+            all(b"\x1bPx"),
+            vec![with(KeyCode::Char('P'), false, true, false), ch('x')]
+        );
+        assert_eq!(
+            all(b"\x1b_x"),
+            vec![with(KeyCode::Char('_'), false, true, false), ch('x')]
+        );
+    }
+
+    #[test]
+    fn the_other_reports_of_the_terminal_are_other_replies() {
+        assert_eq!(one(b"\x1b[0n"), reply(Reply::Other("\x1b[0n".into())));
+        assert_eq!(
+            one(b"\x1b[8;24;80t"),
+            reply(Reply::Other("\x1b[8;24;80t".into()))
+        );
+        assert_eq!(one(b"\x1b[?6;1S"), reply(Reply::Other("\x1b[?6;1S".into())));
+        // A mouse report is not a reply: it is dropped.
+        assert_eq!(decode(b"\x1b[<0;10;5M", false), Next::Skip(10));
     }
 
     /// Whatever is cut short of a whole sequence asks for more, never gives a shorter event.
@@ -1097,6 +1492,21 @@ mod tests {
                 with(KeyCode::Char('A'), true, false, false),
             ),
             (b"\x1b[I", Event::Focus(true)),
+            (b"\x1b[?2026;1$y", reply(Reply::Mode(2026, 1))),
+            (b"\x1b[?1u", reply(Reply::KittyFlags(1))),
+            (
+                b"\x1b[?62;22c",
+                reply(Reply::DeviceAttributes(vec![62, 22])),
+            ),
+            (b"\x1b[12;40R", reply(Reply::CursorPosition(12, 40))),
+            (
+                b"\x1b]11;rgb:1/2/3\x07",
+                reply(Reply::Osc(11, "rgb:1/2/3".into())),
+            ),
+            (
+                b"\x1b]11;rgb:1/2/3\x1b\\",
+                reply(Reply::Osc(11, "rgb:1/2/3".into())),
+            ),
             (b"\x1b[200~hi\x1b[201~", Event::Paste("hi".into())),
             (
                 "\x1bé".as_bytes(),
