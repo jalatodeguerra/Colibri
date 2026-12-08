@@ -1,0 +1,64 @@
+// The terminal functions of a program whose host gave it its own input (a test, an embedder):
+// there is no terminal to put in raw mode or to read keys from. (`size` and `is_tty` of the
+// output streams ask the process's own, so they are left to the tests that control a terminal.)
+// caps: os
+import term
+
+fn kind(e: Error) -> str {
+    return match e.as[term.Error]() {
+        some(term.Error.NotATerminal) => "NotATerminal"
+        some(term.Error.NotRaw) => "NotRaw"
+        some(term.Error.EndOfInput) => "EndOfInput"
+        some(_) => "Other"
+        none => "not a term.Error"
+    }
+}
+
+fn describe(event: term.Event) -> str {
+    return match event {
+        .Key(key) => "key {key.code} ctrl={key.ctrl}"
+        .Paste(text) => "paste {text}"
+        .Resize(cols, rows) => "resize {cols}x{rows}"
+        .Focus(gained) => "focus {gained}"
+    }
+}
+
+fn main() {
+    print(term.is_tty(term.Stream.Stdin))
+    match term.raw() {
+        ok(_) => print("raw: unexpected")
+        err(e) => print("raw: {kind(e)}")
+    }
+    match term.read_event() {
+        ok(_) => print("read_event: unexpected")
+        err(e) => print("read_event: {kind(e)}")
+    }
+    match term.enable_paste() {
+        ok(_) => print("enable_paste: unexpected")
+        err(e) => print("enable_paste: {kind(e)}")
+    }
+    match term.disable_kitty_keys() {
+        ok(_) => print("disable_kitty_keys: unexpected")
+        err(e) => print("disable_kitty_keys: {kind(e)}")
+    }
+    // The types are plain values a program can make and match.
+    let ctrl_c = term.Key { code: term.KeyCode.Char('c'), shift: false, alt: false, ctrl: true }
+    print(describe(term.Event.Key(ctrl_c)))
+    print(describe(term.Event.Key(term.Key { code: term.KeyCode.F(5), shift: true, alt: false, ctrl: false })))
+    print(describe(term.Event.Paste("a b")))
+    print(describe(term.Event.Resize(80, 24)))
+    print(describe(term.Event.Focus(false)))
+    print(term.Stream.Stderr)
+}
+
+// expect: false
+// expect: raw: NotATerminal
+// expect: read_event: NotATerminal
+// expect: enable_paste: NotRaw
+// expect: disable_kitty_keys: NotRaw
+// expect: key Char('c') ctrl=true
+// expect: key F(5) ctrl=false
+// expect: paste a b
+// expect: resize 80x24
+// expect: focus false
+// expect: Stderr

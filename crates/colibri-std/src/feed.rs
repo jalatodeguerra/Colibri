@@ -208,7 +208,7 @@ impl Feed {
     }
 
     /// The limit a read called now has: how long it may take, and when that is over.
-    fn limit(&self) -> Option<(Duration, Instant)> {
+    pub(crate) fn limit(&self) -> Option<(Duration, Instant)> {
         let ns = self.timeout_ns.load(Ordering::SeqCst);
         if ns == 0 {
             return None;
@@ -217,6 +217,13 @@ impl Feed {
         Instant::now()
             .checked_add(timeout)
             .map(|deadline| (timeout, deadline))
+    }
+
+    /// Makes every waiter look again, though nothing was added to the buffer: for a reader
+    /// that also waits for something that is not in it (a terminal's resize).
+    pub(crate) fn nudge(&self) {
+        let g = self.lock();
+        self.wake(g);
     }
 
     /// Wakes every waiter, after the lock is released.
@@ -524,9 +531,20 @@ pub(crate) fn read_with<T>(
     cx: &mut Ctx,
     feed: &Arc<Feed>,
     err: Mapper<'_>,
+    step: impl FnMut(&mut Inner) -> Result<Step<T>, Fail>,
+) -> Result<T, TypedError> {
+    read_with_limit(cx, feed, err, feed.limit(), step)
+}
+
+/// [`read_with`] with a limit of its own instead of the feed's: how long this wait may take,
+/// and when that is over (`None` for no limit).
+pub(crate) fn read_with_limit<T>(
+    cx: &mut Ctx,
+    feed: &Arc<Feed>,
+    err: Mapper<'_>,
+    limit: Option<(Duration, Instant)>,
     mut step: impl FnMut(&mut Inner) -> Result<Step<T>, Fail>,
 ) -> Result<T, TypedError> {
-    let limit = feed.limit();
     // This call raised `starved`, and must lower it when it gives up.
     let mut starving = false;
     loop {

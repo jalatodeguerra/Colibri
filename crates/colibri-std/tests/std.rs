@@ -1477,6 +1477,10 @@ fn every_failing_module_declares_its_error_enum_and_keeps_the_erased_signatures(
             "zip",
             "enum Error { Invalid, Unsupported, Unsafe, TooLarge, NotFound, Argument, PermissionDenied, Other }",
         ),
+        (
+            "term",
+            "enum Error { NotATerminal, EndOfInput, NotRaw, Other }",
+        ),
     ];
     for (module, decl) in expected {
         let text = vm.std_module(module).interface_text();

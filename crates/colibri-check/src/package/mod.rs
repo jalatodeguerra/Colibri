@@ -184,7 +184,7 @@ pub const BUILT_IN_NAMESPACES: &[(&str, &str)] = &[(
 /// input; `httpd` is a server on `net`). An import of one is the error "`fs` is not available in
 /// a web build", and the web runner does not register them.
 pub const WEB_UNAVAILABLE_STD: &[&str] = &[
-    "io", "fs", "os", "http", "process", "net", "httpd", "log", "gzip", "zip",
+    "io", "fs", "os", "http", "process", "net", "httpd", "log", "gzip", "zip", "term",
 ];
 
 /// The `os` of a build for a page (`BuildCfg::os`).

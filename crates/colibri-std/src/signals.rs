@@ -168,8 +168,7 @@ pub(crate) fn claim_process_signals() {
     OWNED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-// Only the Unix process groups ask (Windows ends a job object's processes with its handle).
-#[cfg(unix)]
+/// Whether this process hands its termination signals to the program (the `colibri` tool).
 pub(crate) fn owned() -> bool {
     OWNED.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -177,8 +176,8 @@ pub(crate) fn owned() -> bool {
 /// Installs the operating system's handler without subscribing a channel, so that a signal
 /// that would end the process first kills the process groups of `process` children. Without a
 /// channel held, the signal then does what it would have done without a handler. Errors are
-/// ignored: the handler is a courtesy and the children still die with their `Child`.
-#[cfg(unix)]
+/// ignored: the handler is a courtesy and the children still die with their `Child` (and a
+/// terminal in raw mode is given back before the process ends, see `term`).
 pub(crate) fn ensure_installed() {
     let _ = install();
 }
@@ -191,11 +190,14 @@ fn arrived(name: &str, default: impl FnOnce()) {
         Action::Exit(code) => {
             #[cfg(unix)]
             crate::process::kill_groups();
+            crate::term::restore_terminal();
             end_process(code);
         }
         Action::Default => {
             #[cfg(unix)]
             crate::process::kill_groups();
+            // The process ends after this: a terminal in raw mode must not stay so.
+            crate::term::restore_terminal();
             default();
         }
     }
@@ -257,6 +259,45 @@ mod sys {
         }
     }
 
+    /// Has `signal` written to the pipe (see `handler`), unless the process was started
+    /// ignoring it.
+    fn handle(signal: libc::c_int) -> Result<(), String> {
+        // SAFETY: a zeroed `sigaction` is valid to fill; the handler is async-signal-safe.
+        unsafe {
+            // A signal the process was started ignoring (`nohup`, a background job of a
+            // script) stays ignored: the program never asked to be woken by it.
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(signal, std::ptr::null(), &mut old) == 0
+                && old.sa_sigaction == libc::SIG_IGN
+            {
+                return Ok(());
+            }
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handler as extern "C" fn(libc::c_int) as usize;
+            // Interrupted calls in other threads go on (`read` of standard input and so on).
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&raw mut action.sa_mask);
+            if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
+                return Err(format!(
+                    "cannot handle signal {signal}: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Also handles SIGHUP (the terminal went away) the way the others are when no program
+    /// listens: what must be undone is, and then the signal does what it does by default.
+    pub(super) fn install_hangup() {
+        static DONE: OnceLock<()> = OnceLock::new();
+        DONE.get_or_init(|| {
+            if install().is_ok() {
+                let _ = handle(libc::SIGHUP);
+            }
+        });
+    }
+
     fn setup() -> Result<(), String> {
         let mut fds = [0 as libc::c_int; 2];
         #[cfg(target_os = "linux")]
@@ -298,28 +339,7 @@ mod sys {
             .spawn(move || reader(read_fd))
             .map_err(|e| format!("cannot start the signal thread: {e}"))?;
         for signal in [libc::SIGINT, libc::SIGTERM] {
-            // SAFETY: a zeroed `sigaction` is valid to fill; the handler is async-signal-safe.
-            unsafe {
-                // A signal the process was started ignoring (`nohup`, a background job of a
-                // script) stays ignored: the program never asked to be woken by it.
-                let mut old: libc::sigaction = std::mem::zeroed();
-                if libc::sigaction(signal, std::ptr::null(), &mut old) == 0
-                    && old.sa_sigaction == libc::SIG_IGN
-                {
-                    continue;
-                }
-                let mut action: libc::sigaction = std::mem::zeroed();
-                action.sa_sigaction = handler as extern "C" fn(libc::c_int) as usize;
-                // Interrupted calls in other threads go on (`read` of standard input and so on).
-                action.sa_flags = libc::SA_RESTART;
-                libc::sigemptyset(&raw mut action.sa_mask);
-                if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
-                    return Err(format!(
-                        "cannot handle signal {signal}: {}",
-                        std::io::Error::last_os_error()
-                    ));
-                }
-            }
+            handle(signal)?;
         }
         Ok(())
     }
@@ -339,6 +359,16 @@ mod sys {
                 return;
             }
             let signal = i32::from(byte);
+            if signal == libc::SIGHUP {
+                crate::process::kill_groups();
+                crate::term::restore_terminal();
+                // SAFETY: back to the default action and send the signal to ourselves.
+                unsafe {
+                    libc::signal(signal, libc::SIG_DFL);
+                    libc::raise(signal);
+                }
+                continue;
+            }
             let Some(name) = name_of(signal) else {
                 continue;
             };
@@ -427,6 +457,13 @@ mod sys {
 }
 
 use sys::{end_process, install};
+
+/// Also handles SIGHUP, so that a closed terminal ends the program the way a SIGTERM does when no
+/// program listens (not on Windows, whose console events are all handled already).
+pub(crate) fn ensure_hangup() {
+    #[cfg(unix)]
+    sys::install_hangup();
+}
 
 #[cfg(test)]
 mod tests {

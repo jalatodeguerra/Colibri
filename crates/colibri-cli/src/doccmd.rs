@@ -95,6 +95,10 @@ const SUMMARIES: &[(&str, &str)] = &[
     ("regex", "Regular expressions."),
     ("str", "String helpers and parsing."),
     (
+        "term",
+        "The terminal: whether the standard streams are one, its size, raw mode (given back at the end of the program, after a panic and after a signal), and keys, pastes, focus changes and resizes as events decoded from what the terminal sends, read without blocking other coroutines. Windows uses the console's virtual terminal input, so the same decoder serves both.",
+    ),
+    (
         "time",
         "Clocks and sleeping. `sleep` holds the whole thread until it ends; in a coroutine, use `wait`, which lets the others run.",
     ),
@@ -500,9 +504,10 @@ pub fn std_pages() -> Vec<(String, String)> {
 
 /// Text a page has between its opening and its first section: what a table of one-line entries
 /// cannot say, such as a sample. (The sample runs as a golden test of the same name.)
-const PAGE_NOTES: &[(&str, &str)] = &[(
-    "json",
-    r#"## A field named `type`
+const PAGE_NOTES: &[(&str, &str)] = &[
+    (
+        "json",
+        r#"## A field named `type`
 
 Many JSON messages have a `type` field, and `type` is a keyword in Colibri, so it cannot be the name of a field. `@rename("type")` gives the field another name in Colibri (`kind` here) and keeps `type` as the JSON key, for decoding and for encoding:
 
@@ -556,7 +561,111 @@ fn main() {
 
 A type the format cannot hold (a class, `Bytes`, a `Set`, a `Map` whose keys are not `str`) is a panic, as `json.decode` of it is an error: there is no schema to give.
 "#,
-)];
+    ),
+    (
+        "term",
+        r#"## A program that reads keys
+
+`term.raw()` puts the terminal in raw mode and gives the `Raw` that holds it; `term.read_event()` waits for the next key, paste, resize or focus change. The example echoes keys and quits on `q` or Ctrl-C (in raw mode Ctrl-C is a key, so the program decides what it means):
+
+```colibri, no-run
+import term
+
+fn quits(key: term.Key) -> bool {
+    return match key.code {
+        .Char('q') => true
+        .Char('c') => key.ctrl
+        _ => false
+    }
+}
+
+fn main() {
+    if !term.is_tty(.Stdin) {
+        print("this program needs a terminal")
+        return
+    }
+    let raw = term.raw().expect("raw mode")
+    print("press keys; q or Ctrl-C quits")
+    while true {
+        match term.read_event().expect("an event") {
+            .Key(key) => {
+                if quits(key) {
+                    break
+                }
+                print("{key.code} ctrl={key.ctrl} alt={key.alt} shift={key.shift}")
+            }
+            .Resize(cols, rows) => print("resized to {cols}x{rows}")
+            _ => {}
+        }
+    }
+    raw.restore()
+}
+```
+
+`raw()` fails with `term.Error.NotATerminal` when standard input is not a terminal, and `is_tty` is how a program that can also be piped chooses between a full-screen mode and plain text. Escape sequences for output (cursor, colours, the alternate screen) are written with `io.write` as usual; this module is only the input and the mode.
+
+## What raw mode changes
+
+Echo, line editing and the keys that raise signals are off: a key arrives when it is pressed, and Ctrl-C, Ctrl-Z and Ctrl-\ are keys. Flow control is off too (Ctrl-S and Ctrl-Q are keys) and `\r` is not turned into `\n`. Output processing is not touched, so `\n` is still a carriage return and a line feed and `print` works as it does elsewhere.
+
+The terminal gets its mode back when the last `Raw` is let go of (the value is dropped, or `restore()` is called), however the program ends: the end of `main`, `os.exit`, a panic and, in `colibri run`, a SIGTERM, a SIGHUP or a SIGINT that ends the process (a program that holds `os.interrupted()` channels decides what to do with those signals, and gives the mode back through the guard). What `enable_paste`, `enable_focus` and `enable_kitty_keys` switched on is switched off at the same time. A program that is killed with SIGKILL, or an embedder that ends the process without calling `colibri_std::restore_terminal`, leaves the terminal as it was (`stty sane` or `reset` fixes it).
+
+## Waiting for an event with a timeout
+
+`read_event` suspends only the coroutine that calls it, like `io.read_line`, and the two read the same input in order. A cancelled read takes no input with it, so a timeout is a coroutine that is cancelled when a timer wins:
+
+```colibri, no-run
+import term
+
+fn fetch(events: Channel[term.Event]) {
+    match term.read_event() {
+        ok(event) => events.send(event)
+        err(_) => events.close()
+    }
+}
+
+fn next_event(seconds: float) -> term.Event? {
+    let events = Channel[term.Event]()
+    let reader = go fetch(events)
+    return match task.select([events], timeout: seconds) {
+        some((_, some(event))) => some(event)
+        _ => {
+            reader.cancel()
+            none
+        }
+    }
+}
+
+fn main() {
+    let raw = term.raw().expect("raw mode")
+    let mut idle = 0
+    while idle < 3 {
+        match next_event(1.0) {
+            some(_) => idle = 0
+            none => idle += 1
+        }
+    }
+    raw.restore()
+    print("nothing happened for three seconds")
+}
+```
+
+## Keys, and what a terminal cannot tell
+
+A terminal sends bytes, and the decoder turns them into events: printable characters (UTF-8, also when a character arrives in two reads), the control keys, `Esc` before a key as Alt, the arrows, Home, End, Insert, Delete, Page Up and Down and F1 to F20 with their Shift, Alt and Ctrl, Shift-Tab, bracketed pastes, focus changes and the Kitty keyboard protocol's `CSI u` keys. Some keys are the same byte to an ordinary terminal, and `enable_kitty_keys` is how to ask for more where the terminal has it: Tab and Ctrl-I, Enter and Ctrl-M, Esc and Ctrl-[, and Shift is not reported for a letter. A lone Esc waits 50 milliseconds for the rest of a sequence that might follow it.
+
+Mouse reports are not decoded: nothing here asks the terminal to send them, and one that arrives is dropped.
+
+## Resizes
+
+On Unix a SIGWINCH handler is installed while a `Raw` is held or `read_event` waits (and only then; a handler somebody else installed is called too), and produces `Event.Resize` with the size at the time of the read. On Windows a resize is found by looking at the console's window size every 100 milliseconds while a `Raw` is held or `read_event` waits, so it is told up to that much later, and two sizes between two looks are one resize. Call `size()` at the start: `Event.Resize` only tells of changes.
+
+## On Windows
+
+`raw()` asks the console for virtual terminal input (`ENABLE_VIRTUAL_TERMINAL_INPUT`), so a key arrives as the same bytes as on Unix and the one decoder serves both, and for virtual terminal processing of the output so that the escape sequences a program writes work. That needs Windows 10 or later (a console that cannot do it makes `raw` fail). Ctrl-C is a key in raw mode.
+"#,
+    ),
+];
 
 fn page_notes(name: &str) -> &'static str {
     PAGE_NOTES

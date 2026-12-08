@@ -385,7 +385,7 @@ fn the_modules_that_reach_the_machine_are_compile_errors_on_the_web() {
     let dir = Dir::new("modules");
     dir.write_bytes("runner.wasm", RUNNER);
     for module in [
-        "fs", "os", "io", "process", "net", "http", "log", "gzip", "zip",
+        "fs", "os", "io", "process", "net", "http", "log", "gzip", "zip", "term",
     ] {
         dir.write(
             "prog.colibri",

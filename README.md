@@ -92,10 +92,10 @@ formatted and, where it shows output, run by the test suite.
   any code.
 - **Coroutines without colored functions.** `go f()` starts a coroutine and `wait(secs)`,
   `join()`, groups and signals suspend it. There is no `async`/`await`, so any function can wait.
-- **Batteries for scripting.** 27 standard library modules, including files (whole or streamed
+- **Batteries for scripting.** 28 standard library modules, including files (whole or streamed
   through a handle) and paths, JSON, TOML and CSV, regular expressions, subprocesses,
-  command-line arguments, dates, URLs, logging, gzip and zip, an HTTP client, TCP sockets and an
-  HTTP server, and `Bytes` for data that is not text.
+  command-line arguments, dates, URLs, logging, gzip and zip, an HTTP client, TCP sockets, an
+  HTTP server, the terminal (raw mode and key events), and `Bytes` for data that is not text.
 - **Conditional code.** `@when(os == "windows")`, `@when(debug)` and feature flags from
   `colibri.toml` decide which items exist; `@deprecated` makes a use of an old item warn.
 - **One binary for the whole workflow:** run, check, test, format, a REPL, a language server,
@@ -1114,7 +1114,7 @@ serves and runs under node.
   the browser's random numbers; `time.now` and `time.unix` read its clocks; `datetime.now_local`
   uses the page's time zone (daylight saving included). `assets` reads the files `[build] assets`
   lists from the pack, as in a built executable.
-- **Not on the web**, and compile errors there: `fs`, `io`, `os`, `process`, `net`, `http`, `log`, `gzip`, `zip` and
+- **Not on the web**, and compile errors there: `fs`, `io`, `os`, `process`, `net`, `http`, `log`, `gzip`, `zip`, `term` and
   `httpd` (``error: `fs` is not available in a web build``), `extern` blocks (no foreign functions),
   `task.run` ("thread tasks are not available in a web build"), `time.sleep` (use `wait`) and
   `task.tick` called from `main` or from the top level of a script, since those are coroutines
@@ -1219,6 +1219,7 @@ transactions), built the same way.
 | `io` | standard input and output |
 | `fs`, `path` | files, folders, walking trees, metadata; `fs.File` handles for reading and writing piece by piece; path manipulation |
 | `os` | environment variables, arguments, exit |
+| `term` | the terminal: `is_tty`, `size`, raw mode with a guard that gives the mode back (also after a panic or a signal), and keys, pastes, focus changes and resizes as events from `read_event`, read without blocking other coroutines |
 | `process` | run subprocesses, with pipes |
 | `args` | command-line argument parsing |
 | `str` | string helpers and parsing |
@@ -1258,7 +1259,7 @@ they have.
   ordering, `@deprecated` and conditional code with `@when` and features.
 - A register bytecode VM over a typed intermediate representation, with a deterministic drop
   order. It runs programs for `colibri` and for the embedding API.
-- The embedding API, the C FFI, coroutines, the 27 std modules above (TCP sockets and an HTTP/1.1 server included),
+- The embedding API, the C FFI, coroutines, the 28 std modules above (TCP sockets and an HTTP/1.1 server included),
   `Bytes` and file handles.
 - Operator interfaces (`Add`, `Sub`, `Mul`, `Div`, `Neg`) with default type parameters, which
   let a library such as `vec` define its own arithmetic.
