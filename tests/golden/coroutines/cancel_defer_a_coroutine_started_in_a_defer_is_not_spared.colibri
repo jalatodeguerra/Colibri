@@ -1,0 +1,34 @@
+class Slot { helper: Coroutine[()]? = none }
+
+fn helper() {
+    print("helper start")
+    wait(0.25)
+    print("helper end")
+}
+
+fn work(slot: Slot) {
+    defer {
+        slot.helper = some(go helper())
+        wait(0.125)
+        print("cleanup end")
+    }
+    print("work done")
+}
+
+fn main() {
+    let slot = Slot {}
+    let h = go work(slot)
+    wait(0.03125)
+    // The helper was started by deferred code, but it is a coroutine of its own that runs no
+    // `defer`: its first cancel cuts its wait, while the cleanup that started it goes on.
+    let c = slot.helper.expect("helper")
+    c.cancel()
+    print("helper: {c.join_result()}")
+    print("work: {h.join_result()}")
+}
+
+// expect: work done
+// expect: helper start
+// expect: helper: err(the coroutine `helper` was cancelled)
+// expect: cleanup end
+// expect: work: ok(())
