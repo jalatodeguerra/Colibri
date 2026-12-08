@@ -1,5 +1,10 @@
 fn work() {
     defer {
+        print("older start")
+        wait(0.0625)
+        print("older end")
+    }
+    defer {
         print("cleanup start")
         wait(0.125)
         print("cleanup end")
@@ -13,7 +18,8 @@ fn main() {
     h.cancel()
     wait(0.03125)
     print("still cleaning: done {h.done()}")
-    // A second cancel cuts the wait of the cleanup, as for a cancelled coroutine.
+    // A second cancel cuts the wait of the cleanup, as for a cancelled coroutine; the `defer`
+    // after it still runs to its end.
     h.cancel()
     print("{h.join_result()}")
 }
@@ -21,4 +27,6 @@ fn main() {
 // expect: work done
 // expect: cleanup start
 // expect: still cleaning: done false
+// expect: older start
+// expect: older end
 // expect: err(the coroutine `work` was cancelled)
