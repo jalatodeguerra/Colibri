@@ -42,7 +42,7 @@ Why a program could not be run. A program that runs and exits with a status othe
 - `Failed`: `output` ran a program that ended with a status other than 0.
 - `Cancelled`: The program was stopped because the coroutine waiting for it was cancelled. Only the program itself is ended, and with `Options.group` its process group too.
 - `InvalidDirectory`: The working folder (`options.cwd`) is missing or is not a folder.
-- `InvalidOptions`: Options that do not go together: `piped` and `input` both ask for the program's standard input.
+- `InvalidOptions`: Options that do not go together: `piped` and `input` both ask for the program's standard input, and `terminal` does not go with `piped`, `input` or `group` (or with `spawn_with`).
 - `NotPiped`: `stdin`, `stdout` or `stderr` of a `Child` that was not started with `Options.piped`.
 - `Closed`: A `Stdin` or `Stream` used after it was closed here, or (`Stdin`) after the program was killed, collected with `join` or `try_wait`, or its `Child` was dropped.
 - `BrokenPipe`: Writing to a program that does not read its input any more: it ended, or closed its standard input.
@@ -293,6 +293,7 @@ struct Options {
     input: Option[str]
     group: bool
     piped: bool
+    terminal: bool
 }
 ```
 
@@ -303,6 +304,7 @@ How to start a program beyond its name and arguments. Get an empty one from `opt
 - `input`: Text to give the program on its standard input, which is closed after it.
 - `group`: Start the program in a session and process group of its own (Unix), so that `Child.kill`, dropping the `Child` and cancelling the coroutine that waits in `run` end it together with everything it started, `sh -c 'a; b &'` included, also a background job that outlives the program itself while it holds the output pipes. The default is `false`: the program stays in the group and session of this one, so Ctrl-C at the terminal reaches it, and only the program itself is ended. A `group` program does not get the terminal's Ctrl-C and has no controlling terminal (as with Python's `start_new_session`): one that opens `/dev/tty` fails instead of hanging. Under `colibri run` (a program that embeds the language keeps its signals and ends the children itself), when SIGINT or SIGTERM ends this program, the groups of its live `group` children are killed first (the program may also ask for the signal with `os.interrupted` and end them itself). Programs that leave the group on their own (a daemon that calls `setsid`), and members left over once the pipes were closed and the program was collected, are out of reach. On Windows this has no effect yet and only the program itself is ended. `Options` gained this field: build one with `options()`, a literal `Options { ... }` must name `group` too.
 - `piped`: Keep the program's standard input, output and error open as handles, for talking to a program that stays alive (a language server, an MCP server): `Child.stdin()`, `Child.stdout()` and `Child.stderr()`. `spawn_with` only: `run` collects everything anyway. It is an error (`Error.InvalidOptions`) together with `input`. `Options` gained this field: build one with `options()`, a literal `Options { ... }` must name `piped` too.
+- `terminal`: Give the program this program's own terminal (Unix: its standard input, output and error are ours, it is in the foreground, and Ctrl-C and Ctrl-\ reach it and not this program, which waits): for an editor or a pager. The terminal must be in the mode the program expects: call it inside `term.hand_over`, which gives the terminal back for its length. For `run_with` and `run_bytes_with` only (the terminal is the program's while this one waits), and it does not go with `input`, `piped` or `group`. `Options` gained this field: build one with `options()`; a literal `Options { ... }` must name `terminal` too.
 
 ## Functions
 
@@ -312,7 +314,7 @@ How to start a program beyond its name and arguments. Get an empty one from `opt
 fn options() -> Options
 ```
 
-Empty `Options`: no folder, no extra variables, no input, no group, not piped.
+Empty `Options`: no folder, no extra variables, no input, no group, not piped, not on the terminal.
 
 Needs the `os` capability.
 
