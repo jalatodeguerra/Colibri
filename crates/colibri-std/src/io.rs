@@ -104,7 +104,8 @@ const CHUNK: usize = 64 * 1024;
 /// take the first keys that the program is meant to get.
 ///
 /// The rule: the reader thread reads only when nobody has paused the input. On Unix it waits for
-/// the descriptor to be readable (`poll`) before it reads, together with a pipe that [`pause_input`]
+/// the descriptor to be readable (`poll`, or `select` where `poll` refuses a terminal device, as
+/// macOS does for `/dev/tty`) before it reads, together with a pipe that [`pause_input`]
 /// writes to, so that a read that has been asked for and is still waiting for a key (a
 /// cancelled `read_event`, the second half of a lone Escape) is given up at once and takes
 /// nothing: `pause_input` returns when the reader is out of its wait, never in the middle of a
@@ -248,8 +249,9 @@ mod sys {
         })
     }
 
-    /// Set when `poll` showed that it cannot be used on standard input (some systems refuse it
-    /// for some devices): the reader then reads at once, and a pause waits for it.
+    /// Set when `poll` showed that it cannot be used on standard input: macOS refuses it
+    /// (`POLLNVAL`) for some terminal devices (`/dev/tty`), where `select` works. The reader
+    /// then waits in `select`.
     static POLL_REFUSED: AtomicBool = AtomicBool::new(false);
 
     /// Waits until standard input can be read (or ended), or the reader is woken. `true`: read.
@@ -257,17 +259,48 @@ mod sys {
         let Some((wake_read, _)) = wake_pipe() else {
             return true;
         };
-        if POLL_REFUSED.load(Ordering::Relaxed) {
-            return true;
+        wait(libc::STDIN_FILENO, wake_read)
+    }
+
+    /// Waits until `input` can be read (or ended), or `wake` is written to (what was written is
+    /// taken). `true`: `input` is to be read.
+    fn wait(input: libc::c_int, wake: libc::c_int) -> bool {
+        let woken = if POLL_REFUSED.load(Ordering::Relaxed) {
+            None
+        } else {
+            poll_both(input, wake)
+        };
+        let (readable, woken) = match woken {
+            Some(both) => both,
+            None => {
+                POLL_REFUSED.store(true, Ordering::Relaxed);
+                match select_both(input, wake) {
+                    Some(both) => both,
+                    // Neither works: read at once (a pause then waits for the read, for a
+                    // while).
+                    None => return true,
+                }
+            }
+        };
+        if woken {
+            let mut sink = [0u8; 64];
+            // SAFETY: reads into a local buffer from a non-blocking descriptor.
+            while unsafe { libc::read(wake, sink.as_mut_ptr().cast(), sink.len()) } > 0 {}
         }
+        readable
+    }
+
+    /// `poll` of the two: whether `input` is readable and whether `wake` is; `None` when
+    /// `poll` refuses `input`.
+    pub(super) fn poll_both(input: libc::c_int, wake: libc::c_int) -> Option<(bool, bool)> {
         let mut fds = [
             libc::pollfd {
-                fd: libc::STDIN_FILENO,
+                fd: input,
                 events: libc::POLLIN,
                 revents: 0,
             },
             libc::pollfd {
-                fd: wake_read,
+                fd: wake,
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -279,19 +312,48 @@ mod sys {
                 break;
             }
             if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                return true;
+                return Some((true, false));
             }
         }
-        if fds[1].revents != 0 {
-            let mut sink = [0u8; 64];
-            // SAFETY: reads into a local buffer from a non-blocking descriptor.
-            while unsafe { libc::read(wake_read, sink.as_mut_ptr().cast(), sink.len()) } > 0 {}
-        }
         if fds[0].revents & libc::POLLNVAL != 0 {
-            POLL_REFUSED.store(true, Ordering::Relaxed);
-            return true;
+            return None;
         }
-        fds[0].revents != 0
+        Some((fds[0].revents != 0, fds[1].revents != 0))
+    }
+
+    /// `select` of the two, as [`poll_both`]; `None` when it cannot be used (a descriptor past
+    /// what an `fd_set` holds, or `select` refuses).
+    pub(super) fn select_both(input: libc::c_int, wake: libc::c_int) -> Option<(bool, bool)> {
+        let top = input.max(wake);
+        if input < 0 || wake < 0 || usize::try_from(top).map_or(true, |t| t >= libc::FD_SETSIZE) {
+            return None;
+        }
+        loop {
+            // SAFETY: a zeroed `fd_set` is valid to fill, and both descriptors are below
+            // `FD_SETSIZE`.
+            unsafe {
+                let mut set: libc::fd_set = std::mem::zeroed();
+                libc::FD_ZERO(&raw mut set);
+                libc::FD_SET(input, &raw mut set);
+                libc::FD_SET(wake, &raw mut set);
+                let n = libc::select(
+                    top + 1,
+                    &raw mut set,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+                if n >= 0 {
+                    return Some((
+                        libc::FD_ISSET(input, &raw const set),
+                        libc::FD_ISSET(wake, &raw const set),
+                    ));
+                }
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    return None;
+                }
+            }
+        }
     }
 
     /// Makes a reader that waits in [`wait_readable`] look at the pauses.
@@ -618,5 +680,50 @@ mod tests {
         assert_eq!(feed.lock().available(), b"a");
         assert!(!feed.lock().is_ended());
         assert!(feed.lock().must_ask(), "the ask was answered");
+    }
+
+    /// The two waits of the reader of standard input (`poll`, and `select` where `poll` is
+    /// refused) tell input from a wake-up, each on its own.
+    #[cfg(unix)]
+    #[test]
+    fn the_reader_s_waits_tell_input_from_a_wake_up() {
+        fn pipe() -> (libc::c_int, libc::c_int) {
+            let mut fds = [0 as libc::c_int; 2];
+            // SAFETY: `fds` has room for the two descriptors `pipe` writes.
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            (fds[0], fds[1])
+        }
+        fn put(fd: libc::c_int) {
+            let byte = 1u8;
+            // SAFETY: writes one byte from a local.
+            assert_eq!(unsafe { libc::write(fd, (&raw const byte).cast(), 1) }, 1);
+        }
+        fn take(fd: libc::c_int) {
+            let mut byte = 0u8;
+            // SAFETY: reads one byte into a local; the byte is there.
+            assert_eq!(unsafe { libc::read(fd, (&raw mut byte).cast(), 1) }, 1);
+        }
+        type Wait = fn(libc::c_int, libc::c_int) -> Option<(bool, bool)>;
+        for (name, wait) in [
+            ("poll", sys::poll_both as Wait),
+            ("select", sys::select_both as Wait),
+        ] {
+            let (input, input_w) = pipe();
+            let (wake, wake_w) = pipe();
+            put(input_w);
+            assert_eq!(wait(input, wake), Some((true, false)), "{name}: input");
+            take(input);
+            put(wake_w);
+            assert_eq!(wait(input, wake), Some((false, true)), "{name}: woken");
+            take(wake);
+            // A wait with nothing there yet ends when the input comes.
+            let late = std::thread::spawn(move || put(input_w));
+            assert_eq!(wait(input, wake), Some((true, false)), "{name}: later");
+            late.join().unwrap();
+            for fd in [input, input_w, wake, wake_w] {
+                // SAFETY: descriptors this test made.
+                unsafe { libc::close(fd) };
+            }
+        }
     }
 }
