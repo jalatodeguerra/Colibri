@@ -1300,15 +1300,15 @@ waits stops that block at its pause (a subprocess it waits for is killed, as for
 the unwinding goes on with the next `defer`, which waits in its turn; each further `cancel()` cuts
 one more. So cleanup that hangs can always be ended by a caller that insists. `task.select` cancels
 nobody: a race's loser is cancelled by the caller, and `join_result()` waits for its cleanup. A
-`defer` that panics ends the coroutine with that panic. The same holds for a coroutine that is
-already running its `defer`s because it returned, left a scope or panicked (and for the `defer`s of
-functions that deferred code calls): its first `cancel()` does not cut the cleanup, it is held, and
-each further one cuts one pause. A held cancel takes effect at the first pause after the deferred code, so
-the code that follows a `defer`'s scope is not protected; a coroutine that ends without pausing again
-keeps what it returned (`join_result()` is `ok(value)`), as one that was cancelled while it was
-running. When the program ends by
-`os.exit` or a panic in `main`, and when a thread task ends, the coroutines still alive are cancelled
-for good: each of their `defer`s that pauses is cut there.
+`defer` that panics ends the coroutine with that panic. A coroutine that is already running its
+`defer`s because it returned, left a scope or panicked is spared the same way, and so is whatever
+its deferred code calls: its first `cancel()` does not cut the cleanup but is held, and each
+further one cuts one pause. A held cancel takes effect at the first pause after the deferred code,
+so the code that follows a `defer`'s scope is not protected. A coroutine that ends without pausing
+again keeps its result, as one that is cancelled while it runs does: `join_result()` gives what it
+returned, or its panic. A coroutine that a `defer` starts with `go` is one of its own and is not
+spared. When the program ends by `os.exit` or a panic in `main`, and when a thread task ends, the
+coroutines still alive are cancelled for good: each of their `defer`s that pauses is cut there.
 
 ```colibri
 fn job(name: str, secs: float) -> str {
