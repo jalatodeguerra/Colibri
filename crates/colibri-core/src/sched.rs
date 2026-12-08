@@ -99,7 +99,10 @@ pub(crate) struct Entry {
     pub(crate) state: State,
     pub(crate) wake: Wake,
     pub(crate) handle: Weak<ClassObj>,
-    pub(crate) cancel_requested: bool,
+    /// The cancels that reached this coroutine while it was running (higher up the resume
+    /// chain): each one is taken by one later pause, which it refuses. Counted, not a flag, so
+    /// that a second cancel is not lost (see [`DEFERS_PAUSE`]).
+    pub(crate) cancel_requests: u32,
     /// The engine's side of the coroutine, opaque here.
     pub(crate) slot: EngineSlot,
     /// The `CoGroup` that owns this coroutine.
@@ -194,6 +197,10 @@ pub struct Scheduler {
     pub(crate) failures: Vec<(u64, Box<PanicInfo>)>,
     pub(crate) finished: usize,
     pub(crate) shutting_down: bool,
+    /// The coroutines are being cancelled for good (the shutdown, the leftovers of a failed REPL
+    /// entry or of a task run inline): a pause of one that is being cancelled is refused, so
+    /// that one cancel ends each of them whatever its `defer`s wait for.
+    pub(crate) insisting: bool,
     pub(crate) stack_size: usize,
     pub(crate) clock: Box<dyn Clock>,
     /// Whether `clock_sleep` measures the real time it takes (a time profile asks for it).
@@ -235,6 +242,7 @@ impl Scheduler {
             failures: Vec::new(),
             finished: 0,
             shutting_down: false,
+            insisting: false,
             stack_size: DEFAULT_COROUTINE_STACK,
             clock: Box::new(SystemClock::new()),
             measure_idle: false,
@@ -307,7 +315,7 @@ impl Scheduler {
             state: State::Suspended,
             wake: Wake::Ready,
             handle,
-            cancel_requested: false,
+            cancel_requests: 0,
             slot,
             group,
             ticked: 0,
@@ -335,10 +343,14 @@ impl Scheduler {
         // the first cancel starts the unwinding and the pauses of its `defer`s are not
         // interrupted by it; each further cancel cuts one pause (the one that waits, or the next
         // one if the coroutine is running), which ends that deferred block, and the unwinding
-        // goes on to the next `defer`.
-        let requested = std::mem::take(&mut self.entries[idx].cancel_requested);
+        // goes on to the next `defer`. A cancel that insists (`insisting`) cuts every one.
+        let requests = &mut self.entries[idx].cancel_requests;
+        let requested = *requests > 0;
+        if requested {
+            *requests -= 1;
+        }
         if fiber.cancelling {
-            if requested || !DEFERS_PAUSE {
+            if requested || !DEFERS_PAUSE || self.insisting {
                 return Err(Cancelled);
             }
         } else if requested {

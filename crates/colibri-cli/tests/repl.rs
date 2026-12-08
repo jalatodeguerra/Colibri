@@ -96,6 +96,22 @@ fn a_panic_leaves_the_session_intact() {
 }
 
 #[test]
+fn the_coroutines_of_a_failed_entry_end_with_it_however_many_defers_wait() {
+    // The failed entry's coroutine is 80 calls deep, each with a `defer` that pauses. Undoing the
+    // entry cancels it for good while its code is still in place: every one of those pauses is
+    // cut, and nothing of it runs in the entries after (cutting one deferred block per cancel
+    // would leave it alive after the few rounds of cancels the undo makes).
+    let (out, err) = repl(
+        "fn ghost(n: int) { defer { wait(0.0); print(\"cleanup {n}\") }; if n == 0 { wait(100.0) } else { ghost(n - 1) } }; go ghost(80); wait(0.0); panic(\"boom\")\n\
+         print(\"after\")\n\
+         wait(0.05)\n\
+         print(\"end\")\n",
+    );
+    assert!(err.contains("panic: boom"), "{err}");
+    assert_eq!(out, "after\nend\n");
+}
+
+#[test]
 fn type_command_shows_the_type_without_running() {
     let (out, _) =
         repl("fn f(a: int) -> int { return a }\n:type f\n:type print(\"never\")\n:type [1.5]\n");

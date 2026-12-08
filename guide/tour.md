@@ -1300,9 +1300,11 @@ waits stops that block at its pause (a subprocess it waits for is killed, as for
 the unwinding goes on with the next `defer`, which waits in its turn; each further `cancel()` cuts
 one more. So cleanup that hangs can always be ended by a caller that insists. `task.select` cancels
 nobody: a race's loser is cancelled by the caller, and `join_result()` waits for its cleanup. A
-`defer` that panics ends the coroutine with that panic. When the program ends by `os.exit` or a
-panic in `main`, the coroutines still alive are cancelled once more at their first pause, so their
-waiting `defer`s are cut there.
+`defer` that panics ends the coroutine with that panic. The cancel only spares the `defer`s it starts
+itself: a coroutine that is already running its `defer`s because it returned or panicked takes a
+`cancel()` as a further one, which cuts the pause of the block that waits. When the program ends by
+`os.exit` or a panic in `main`, and when a thread task ends, the coroutines still alive are cancelled
+for good: each of their `defer`s that pauses is cut there.
 
 ```colibri
 fn job(name: str, secs: float) -> str {

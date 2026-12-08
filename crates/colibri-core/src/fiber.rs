@@ -19,6 +19,7 @@ pub struct FiberState {
     pub coro: Option<u64>,
     /// This coroutine is being cancelled (its `defer`s are running). A further pause of it
     /// really pauses unless another cancel came meanwhile, which ends that one pause with
-    /// `Ctl::Cancel` (see `sched::DEFERS_PAUSE`).
+    /// `Ctl::Cancel`, or the coroutines are being cancelled for good (the shutdown), which ends
+    /// every one (see `sched::DEFERS_PAUSE`).
     pub cancelling: bool,
 }

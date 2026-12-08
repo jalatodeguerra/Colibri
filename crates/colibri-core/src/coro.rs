@@ -198,6 +198,7 @@ pub trait Sched: Engine {
         }
         let entry = self.core_mut().begin_entry();
         self.core_mut().sched.shutting_down = true;
+        let insisting = std::mem::replace(&mut self.core_mut().sched.insisting, true);
         loop {
             let next = self
                 .core()
@@ -212,6 +213,7 @@ pub trait Sched: Engine {
         }
         let s = &mut self.core_mut().sched;
         s.shutting_down = false;
+        s.insisting = insisting;
         s.entries.clear();
         s.finished = 0;
         s.signals.clear();
@@ -248,7 +250,9 @@ pub trait Sched: Engine {
     fn cancel_coroutines_since(&mut self, first: u64) {
         // A `defer` or a `Drop` hook that runs during a cancel may start coroutines, which are
         // cancelled in turn; a few rounds are enough for any program that is not building them
-        // forever.
+        // forever. These cancels insist (`Scheduler::insisting`): a `defer` that pauses is cut
+        // there, so one cancel ends each coroutine, as at the shutdown.
+        let insisting = std::mem::replace(&mut self.core_mut().sched.insisting, true);
         for _ in 0..64 {
             let ids: Vec<u64> = self
                 .core()
@@ -266,6 +270,7 @@ pub trait Sched: Engine {
                 self.cancel_id(id);
             }
         }
+        self.core_mut().sched.insisting = insisting;
     }
 
     // ---- driving the scheduler from the main fiber ----
@@ -724,7 +729,10 @@ pub(crate) trait SchedInternal: Engine {
         };
         match s.entries[idx].state {
             State::Finished => {}
-            State::Running => s.entries[idx].cancel_requested = true,
+            State::Running => {
+                let requests = &mut s.entries[idx].cancel_requests;
+                *requests = requests.saturating_add(1);
+            }
             State::Suspended => self.resume_coro(id, true, false),
         }
     }

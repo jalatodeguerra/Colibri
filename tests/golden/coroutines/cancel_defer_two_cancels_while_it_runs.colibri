@@ -1,0 +1,35 @@
+class Slot { co: Coroutine[()]? = none }
+
+fn cancel_twice(slot: Slot) {
+    let h = slot.co.expect("handle")
+    h.cancel()
+    h.cancel()
+}
+
+fn work(slot: Slot) {
+    defer print("after")
+    defer {
+        print("defer start")
+        wait(0.5)
+        print("defer end")
+    }
+    wait(0.0625)
+    // Starting a coroutine runs it at once, on top of this one: both cancels find `work`
+    // running. The first ends the next pause and starts the unwinding; the second is not lost,
+    // and cuts the pause of the `defer` as a second cancel of a waiting coroutine does.
+    go cancel_twice(slot)
+    print("cancels sent")
+    wait(0.5)
+    print("not reached")
+}
+
+fn main() {
+    let slot = Slot {}
+    slot.co = some(go work(slot))
+    print("{slot.co.expect("handle").join_result()}")
+}
+
+// expect: cancels sent
+// expect: defer start
+// expect: after
+// expect: err(the coroutine `work` was cancelled)
