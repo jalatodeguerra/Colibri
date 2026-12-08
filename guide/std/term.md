@@ -121,7 +121,7 @@ fn main() {
 }
 ```
 
-Keys typed while the query waits are not lost: `read_event` gives them afterwards, in order. A reply that arrives when no query waits (a late one, or one for a query written with `io.write`) is an `Event.Reply`, and not dropped as it was before. A `CSI 1 ; n R` is the cursor's position only while a query that asked for `6n` waits; anywhere else it is the key F3 with a modifier, as it always was.
+Keys typed while the query waits are not lost: `read_event` gives them afterwards, in order, and a `read_event` in another coroutine waits for the query to end. A reply that arrives when no query waits (a late one, or one for a query written with `io.write`) is an `Event.Reply`, and not dropped as it was before; the late replies to a query that timed out are not taken for the next query's. A `CSI 1 ; n R` is the cursor's position only while a query that asked for `6n` waits; anywhere else it is the key F3 with a modifier, as it always was.
 
 ## Running another program on the terminal
 
@@ -147,7 +147,7 @@ fn main() {
 
 ## Stopping and continuing
 
-In raw mode Ctrl-Z is a key and no signal, so a program that wants the usual behaviour calls `term.suspend()` when it sees it. The terminal is given back, the program is stopped, and when the shell continues it the call returns with raw mode and the switches in place; draw the screen anew. A stop that comes from outside (`kill -TSTP`, a shell's job control, `kill -STOP`) is handled as well: while a `Raw` is held the program gives the terminal back before it stops (SIGTSTP) and takes it again when it is continued, and `read_event` tells `Event.Resumed` so that the program can redraw. A program that is continued in the background does not touch the terminal until it is in the foreground again. On Windows there is no job control, and `suspend` is an error.
+In raw mode Ctrl-Z is a key and no signal, so a program that wants the usual behaviour calls `term.suspend()` when it sees it. The terminal is given back, the program is stopped, and when the shell continues it the call returns with raw mode and the switches in place; draw the screen anew. A stop that comes from outside (`kill -TSTP`, a shell's job control) is handled as well: while a `Raw` is held the program gives the terminal back before it stops (SIGTSTP) and takes it again when it is continued, and `read_event` tells `Event.Resumed` so that the program can redraw. (`kill -STOP` sends SIGSTOP, which no program can handle: the terminal stays raw until the program goes on.) A program that is continued in the background does not touch the terminal until it is in the foreground again, nor when it ends there. On Windows there is no job control, and `suspend` is an error.
 
 ## Keys, and what a terminal cannot tell
 
@@ -301,7 +301,7 @@ Something that happened at the terminal, from `read_event`.
 - `Resize`: The terminal now has this many columns and rows. Only while a `Raw` is held or `read_event` waits; several resizes between two reads are told as one, with the size at the time of the read.
 - `Focus`: The terminal gained (`true`) or lost (`false`) the focus. Only after `enable_focus`.
 - `Reply`: The terminal's answer to a query that nobody is waiting for: a program that wrote a query with `io.write` (or a query that `query` gave up on, and whose reply came late) reads the reply here instead of losing it. While a `query` waits, its replies go to it and are not events.
-- `Resumed`: The program was stopped (by Ctrl-Z in a shell with job control, or by `kill -STOP` and the like) and has been continued. Raw mode and what was switched on (paste, focus, Kitty keys) are as they were, and the screen may not be: redraw it, and call `size()` when the size matters (a `Resize` comes too when it changed). `suspend` does not tell this event: it returns.
+- `Resumed`: The program was stopped (SIGTSTP: Ctrl-Z in a shell with job control, `kill -TSTP`) and has been continued in the foreground. (SIGSTOP, from `kill -STOP`, cannot be handled: the terminal stays in raw mode while the program is stopped, and no event is told.) Raw mode and what was switched on (paste, focus, Kitty keys) are as they were, and the screen may not be: redraw it, and call `size()` when the size matters (a `Resize` comes too when it changed). `suspend` does not tell this event: it returns.
 
 ### `Raw`
 
@@ -377,7 +377,7 @@ Needs the `os` capability.
 fn suspend() -> Result[()]
 ```
 
-Stops the program as Ctrl-Z does and returns when it has been continued (`fg` or `bg` then `fg` in a shell): the terminal is given back (the mode, the switches, the size) before the stop and taken again after the continue, so the shell has an ordinary terminal while the program sleeps. In raw mode Ctrl-Z is a key, so a program that wants the usual behaviour calls this when it sees it. It tells no `Event.Resumed`: the caller redraws as it returns. Outside raw mode the program is stopped as it would be anyway. On Windows, which has no job control, it is an error.
+Stops the program as Ctrl-Z does and returns when it has been continued (`fg` or `bg` then `fg` in a shell): the terminal is given back (the mode, the switches, the size) before the stop and taken again after the continue, so the shell has an ordinary terminal while the program sleeps. In raw mode Ctrl-Z is a key, so a program that wants the usual behaviour calls this when it sees it. It tells no `Event.Resumed`: the caller redraws as it returns. Outside raw mode the program is stopped as it would be anyway. A program whose process group no shell looks after (started by a program without job control: the group is orphaned) is not stopped, as the system drops the signal, and a program started with SIGTSTP ignored is not either: then the call returns at once. On Windows, which has no job control, it is an error.
 
 Needs the `os` capability.
 
@@ -387,7 +387,7 @@ Needs the `os` capability.
 fn query(seq: str, timeout: float) -> Result[List[Reply]]
 ```
 
-Writes `seq` (a query: `\u{1b}[?2026$p`, `\u{1b}]11;?\u{1b}\\`, `\u{1b}[6n`, ...) to the terminal and gives the replies that come within `timeout` seconds, in order, as `Reply` values. The query is followed by one for the primary device attributes, which every terminal answers, in order: its reply ends the wait early, so a terminal that does not know the query costs no time and gives an empty list, and only one that says nothing at all makes the call wait for the whole `timeout`. Keys typed meanwhile are kept for `read_event`, in order. Needs raw mode (`Error.NotRaw`) and the terminal for input (`Error.NotATerminal`); one query waits at a time (a second is an error), and only the coroutine that calls it waits. A cancel of it takes nothing with it.
+Writes `seq` (a query: `\u{1b}[?2026$p`, `\u{1b}]11;?\u{1b}\\`, `\u{1b}[6n`, ...) to the terminal and gives the replies that come within `timeout` seconds, in order, as `Reply` values. The query is followed by one for the primary device attributes, which every terminal answers, in order: its reply ends the wait early, so a terminal that does not know the query costs no time and gives an empty list, and only one that says nothing at all makes the call wait for the whole `timeout`. Keys typed meanwhile are kept for `read_event`, in order. Needs raw mode (`Error.NotRaw`) and the terminal for input (`Error.NotATerminal`); one query waits at a time (a second is an error), and only the coroutine that calls it waits; a `read_event` in another coroutine waits until the query is over, so the replies are the query's. A cancel of it takes nothing with it: what it had read is for `read_event`. Replies that come after the query gave up (a timeout, a cancel) are not taken for the next query's: they come as `Event.Reply`.
 
 Needs the `os` capability.
 

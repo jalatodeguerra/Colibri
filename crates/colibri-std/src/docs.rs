@@ -2127,7 +2127,7 @@ const TERM: Table = &[
     ),
     (
         "Event.Resumed",
-        "The program was stopped (by Ctrl-Z in a shell with job control, or by `kill -STOP` and the like) and has been continued. Raw mode and what was switched on (paste, focus, Kitty keys) are as they were, and the screen may not be: redraw it, and call `size()` when the size matters (a `Resize` comes too when it changed). `suspend` does not tell this event: it returns.",
+        "The program was stopped (SIGTSTP: Ctrl-Z in a shell with job control, `kill -TSTP`) and has been continued in the foreground. (SIGSTOP, from `kill -STOP`, cannot be handled: the terminal stays in raw mode while the program is stopped, and no event is told.) Raw mode and what was switched on (paste, focus, Kitty keys) are as they were, and the screen may not be: redraw it, and call `size()` when the size matters (a `Resize` comes too when it changed). `suspend` does not tell this event: it returns.",
     ),
     (
         "Reply",
@@ -2183,7 +2183,7 @@ const TERM: Table = &[
     ),
     (
         "query",
-        "Writes `seq` (a query: `\\u{1b}[?2026$p`, `\\u{1b}]11;?\\u{1b}\\\\`, `\\u{1b}[6n`, ...) to the terminal and gives the replies that come within `timeout` seconds, in order, as `Reply` values. The query is followed by one for the primary device attributes, which every terminal answers, in order: its reply ends the wait early, so a terminal that does not know the query costs no time and gives an empty list, and only one that says nothing at all makes the call wait for the whole `timeout`. Keys typed meanwhile are kept for `read_event`, in order. Needs raw mode (`Error.NotRaw`) and the terminal for input (`Error.NotATerminal`); one query waits at a time (a second is an error), and only the coroutine that calls it waits. A cancel of it takes nothing with it.",
+        "Writes `seq` (a query: `\\u{1b}[?2026$p`, `\\u{1b}]11;?\\u{1b}\\\\`, `\\u{1b}[6n`, ...) to the terminal and gives the replies that come within `timeout` seconds, in order, as `Reply` values. The query is followed by one for the primary device attributes, which every terminal answers, in order: its reply ends the wait early, so a terminal that does not know the query costs no time and gives an empty list, and only one that says nothing at all makes the call wait for the whole `timeout`. Keys typed meanwhile are kept for `read_event`, in order. Needs raw mode (`Error.NotRaw`) and the terminal for input (`Error.NotATerminal`); one query waits at a time (a second is an error), and only the coroutine that calls it waits; a `read_event` in another coroutine waits until the query is over, so the replies are the query's. A cancel of it takes nothing with it: what it had read is for `read_event`. Replies that come after the query gave up (a timeout, a cancel) are not taken for the next query's: they come as `Event.Reply`.",
     ),
     (
         "hand_over",
@@ -2191,7 +2191,7 @@ const TERM: Table = &[
     ),
     (
         "suspend",
-        "Stops the program as Ctrl-Z does and returns when it has been continued (`fg` or `bg` then `fg` in a shell): the terminal is given back (the mode, the switches, the size) before the stop and taken again after the continue, so the shell has an ordinary terminal while the program sleeps. In raw mode Ctrl-Z is a key, so a program that wants the usual behaviour calls this when it sees it. It tells no `Event.Resumed`: the caller redraws as it returns. Outside raw mode the program is stopped as it would be anyway. On Windows, which has no job control, it is an error.",
+        "Stops the program as Ctrl-Z does and returns when it has been continued (`fg` or `bg` then `fg` in a shell): the terminal is given back (the mode, the switches, the size) before the stop and taken again after the continue, so the shell has an ordinary terminal while the program sleeps. In raw mode Ctrl-Z is a key, so a program that wants the usual behaviour calls this when it sees it. It tells no `Event.Resumed`: the caller redraws as it returns. Outside raw mode the program is stopped as it would be anyway. A program whose process group no shell looks after (started by a program without job control: the group is orphaned) is not stopped, as the system drops the signal, and a program started with SIGTSTP ignored is not either: then the call returns at once. On Windows, which has no job control, it is an error.",
     ),
     (
         "enable_paste",

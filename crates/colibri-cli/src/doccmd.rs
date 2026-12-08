@@ -673,7 +673,7 @@ fn main() {
 }
 ```
 
-Keys typed while the query waits are not lost: `read_event` gives them afterwards, in order. A reply that arrives when no query waits (a late one, or one for a query written with `io.write`) is an `Event.Reply`, and not dropped as it was before. A `CSI 1 ; n R` is the cursor's position only while a query that asked for `6n` waits; anywhere else it is the key F3 with a modifier, as it always was.
+Keys typed while the query waits are not lost: `read_event` gives them afterwards, in order, and a `read_event` in another coroutine waits for the query to end. A reply that arrives when no query waits (a late one, or one for a query written with `io.write`) is an `Event.Reply`, and not dropped as it was before; the late replies to a query that timed out are not taken for the next query's. A `CSI 1 ; n R` is the cursor's position only while a query that asked for `6n` waits; anywhere else it is the key F3 with a modifier, as it always was.
 
 ## Running another program on the terminal
 
@@ -699,7 +699,7 @@ fn main() {
 
 ## Stopping and continuing
 
-In raw mode Ctrl-Z is a key and no signal, so a program that wants the usual behaviour calls `term.suspend()` when it sees it. The terminal is given back, the program is stopped, and when the shell continues it the call returns with raw mode and the switches in place; draw the screen anew. A stop that comes from outside (`kill -TSTP`, a shell's job control, `kill -STOP`) is handled as well: while a `Raw` is held the program gives the terminal back before it stops (SIGTSTP) and takes it again when it is continued, and `read_event` tells `Event.Resumed` so that the program can redraw. A program that is continued in the background does not touch the terminal until it is in the foreground again. On Windows there is no job control, and `suspend` is an error.
+In raw mode Ctrl-Z is a key and no signal, so a program that wants the usual behaviour calls `term.suspend()` when it sees it. The terminal is given back, the program is stopped, and when the shell continues it the call returns with raw mode and the switches in place; draw the screen anew. A stop that comes from outside (`kill -TSTP`, a shell's job control) is handled as well: while a `Raw` is held the program gives the terminal back before it stops (SIGTSTP) and takes it again when it is continued, and `read_event` tells `Event.Resumed` so that the program can redraw. (`kill -STOP` sends SIGSTOP, which no program can handle: the terminal stays raw until the program goes on.) A program that is continued in the background does not touch the terminal until it is in the foreground again, nor when it ends there. On Windows there is no job control, and `suspend` is an error.
 
 ## Keys, and what a terminal cannot tell
 
