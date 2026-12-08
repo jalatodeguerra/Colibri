@@ -27,7 +27,8 @@ const EVENT: Duration = Duration::from_secs(60);
 struct Pty {
     master: File,
     /// Kept open here, to look at the terminal's mode: the program has its own copies.
-    slave: File,
+    /// Kept open so the terminal stays open while the program is starting.
+    _slave: File,
     child: Child,
     output: Receiver<Vec<u8>>,
     seen: String,
@@ -119,7 +120,7 @@ impl Pty {
         });
         Pty {
             master,
-            slave,
+            _slave: slave,
             child,
             output,
             seen: String::new(),
@@ -158,12 +159,14 @@ impl Pty {
         assert_eq!(done, 0, "TIOCSWINSZ: {}", std::io::Error::last_os_error());
     }
 
-    /// The terminal's mode now.
+    /// The terminal's mode now. It is read through the master: on macOS the slave descriptors
+    /// are revoked once the program, the leader of the terminal's session, has ended.
     fn mode(&self) -> libc::termios {
         // SAFETY: `termios` is plain data that `tcgetattr` fills in.
         unsafe {
             let mut t: libc::termios = std::mem::zeroed();
-            assert_eq!(libc::tcgetattr(self.slave.as_raw_fd(), &mut t), 0);
+            let done = libc::tcgetattr(self.master.as_raw_fd(), &mut t);
+            assert_eq!(done, 0, "tcgetattr: {}", std::io::Error::last_os_error());
             t
         }
     }
@@ -226,7 +229,13 @@ fn mode_diff(a: &libc::termios, b: &libc::termios) -> String {
         ("iflag", a.c_iflag as u64, b.c_iflag as u64),
         ("oflag", a.c_oflag as u64, b.c_oflag as u64),
         ("cflag", a.c_cflag as u64, b.c_cflag as u64),
-        ("lflag", a.c_lflag as u64, b.c_lflag as u64),
+        // `PENDIN` is the kernel's own note that typed input is to be reprinted (macOS sets it
+        // when canonical mode comes back), not part of the mode a program sets.
+        (
+            "lflag",
+            (a.c_lflag & !libc::PENDIN) as u64,
+            (b.c_lflag & !libc::PENDIN) as u64,
+        ),
     ] {
         if x != y {
             diff.push_str(&format!("{name}: {x:#x} against {y:#x}; "));

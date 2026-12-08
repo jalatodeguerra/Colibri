@@ -94,7 +94,8 @@ fn is_raw(t: &libc::termios) -> bool {
 /// A host started on a new pseudo-terminal as its standard streams and controlling terminal.
 struct Host {
     master: File,
-    slave: File,
+    /// Kept open so the terminal stays open while the host is starting.
+    _slave: File,
     child: std::process::Child,
     output: std::sync::mpsc::Receiver<Vec<u8>>,
     seen: String,
@@ -155,18 +156,21 @@ impl Host {
         });
         Host {
             master,
-            slave,
+            _slave: slave,
             child,
             output,
             seen: String::new(),
         }
     }
 
+    /// The terminal's mode now, read through the master: on macOS the slave descriptors are
+    /// revoked once the host, the leader of the terminal's session, has ended.
     fn mode(&self) -> libc::termios {
         // SAFETY: `termios` is plain data that `tcgetattr` fills in.
         unsafe {
             let mut t: libc::termios = std::mem::zeroed();
-            assert_eq!(libc::tcgetattr(self.slave.as_raw_fd(), &mut t), 0);
+            let done = libc::tcgetattr(self.master.as_raw_fd(), &mut t);
+            assert_eq!(done, 0, "tcgetattr: {}", std::io::Error::last_os_error());
             t
         }
     }
@@ -214,7 +218,13 @@ fn the_mode_is_given_back_by_the_end_of_the_process() {
     let status = host.finish(b"x");
     assert!(status.success(), "the host ended: {status:?}");
     let back = host.mode();
-    assert_eq!(back.c_lflag, original.c_lflag, "local flags are back");
+    // `PENDIN` is the kernel's own note that typed input is to be reprinted (macOS sets it when
+    // canonical mode comes back), not part of the mode.
+    assert_eq!(
+        back.c_lflag & !libc::PENDIN,
+        original.c_lflag & !libc::PENDIN,
+        "local flags are back"
+    );
     assert_eq!(back.c_iflag, original.c_iflag, "input flags are back");
     assert_eq!(back.c_cc, original.c_cc, "control characters are back");
 }
@@ -235,7 +245,13 @@ fn guards_on_several_threads_give_back_the_first_mode() {
     assert!(!is_raw(&original), "a new terminal is cooked");
     host.until("ready");
     let back = host.mode();
-    assert_eq!(back.c_lflag, original.c_lflag, "local flags are back");
+    // `PENDIN` is the kernel's own note that typed input is to be reprinted (macOS sets it when
+    // canonical mode comes back), not part of the mode.
+    assert_eq!(
+        back.c_lflag & !libc::PENDIN,
+        original.c_lflag & !libc::PENDIN,
+        "local flags are back"
+    );
     assert_eq!(back.c_iflag, original.c_iflag, "input flags are back");
     assert_eq!(back.c_cc, original.c_cc, "control characters are back");
     let status = host.finish(b"x\n");
