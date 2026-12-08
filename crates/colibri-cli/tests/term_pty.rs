@@ -970,3 +970,185 @@ fn a_reply_that_nobody_asked_for_is_an_event() {
     );
     assert!(pty.wait().success());
 }
+
+// --- handing the terminal to a program -----------------------------------------------------------
+
+/// What the program of the tests below runs on the terminal: it says what it sees (the mode,
+/// by `stty`), asks for a line and says what it got. No braces: Colibri would take them for an
+/// interpolation.
+const CHILD: &str = r#"case \"$(stty -a)\" in *\" -icanon \"*) echo MODE-raw;; *) echo MODE-cooked;; esac; echo child-ready; read x; echo got-$x"#;
+
+fn with_child(main: &str) -> String {
+    with_show(&main.replace("CHILD", CHILD))
+}
+
+#[test]
+fn hand_over_gives_a_program_the_cooked_terminal_and_the_keys_and_takes_raw_mode_back() {
+    let mut pty = Pty::start(
+        "hand_over",
+        &with_child(
+            r#"import process
+
+fn edit() -> int {
+    print("handing")
+    let mut o = process.options()
+    o.terminal = true
+    return process.run_with("sh", ["-c", "CHILD"], o).expect("runs").status
+}
+
+fn main() {
+    let guard = term.raw().expect("raw mode")
+    term.enable_paste().expect("paste")
+    print("ready")
+    // A lone Escape: this read has asked the reader of the terminal for more, and it waits
+    // for it when the program starts.
+    print(show(term.read_event().expect("an event")))
+    let status = term.hand_over(edit)
+    print("status {status}")
+    print("back")
+    print(show(term.read_event().expect("an event")))
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.until("ready\n");
+    pty.send(b"\x1b");
+    pty.until("key Esc c=false a=false s=false\n");
+    pty.until("child-ready\n");
+    // The program saw the terminal as it was before raw mode, and so does the test.
+    let seen = pty.until("MODE-cooked\n");
+    assert!(!seen.contains("MODE-raw"), "{seen:?}");
+    assert_eq!(mode_diff(&pty.mode(), &pty.original), "");
+    // The keys typed now are the program's: this one's reader does not take the first of them.
+    pty.send(b"hello\n");
+    pty.until("got-hello\n");
+    pty.until("status 0\nback\n");
+    assert_eq!(flags(&pty.mode()), RAW);
+    pty.send(b"z");
+    let seen = pty.until("key Char('z') c=false a=false s=false\n");
+    for key in ["h", "e", "l", "o"] {
+        assert!(!seen.contains(&format!("key Char('{key}')")), "{seen:?}");
+    }
+    // What was switched on was switched off for the program and on again: in this order.
+    let off = "\u{1b}[?2004l";
+    let on = "\u{1b}[?2004h";
+    let at = |needle: &str, from: usize| seen[from..].find(needle).map(|i| i + from);
+    let first_on = at(on, 0).expect("paste on");
+    let handed = at(off, first_on).expect("paste off for the program");
+    let child = seen.find("MODE-cooked").unwrap();
+    let again = at(on, handed).expect("paste on again");
+    assert!(handed < child && child < again, "{seen:?}");
+    assert!(pty.wait().success());
+}
+
+#[test]
+fn ctrl_c_while_a_program_runs_on_the_terminal_ends_it_and_not_this_one() {
+    let mut pty = Pty::start(
+        "hand_over_ctrl_c",
+        &with_child(
+            r#"import process
+
+fn run() -> int {
+    let mut o = process.options()
+    o.terminal = true
+    return process.run_with("sh", ["-c", "echo child-ready; exec sleep 600"], o).expect("runs").status
+}
+
+fn main() {
+    let guard = term.raw().expect("raw mode")
+    print("ready")
+    let status = term.hand_over(run)
+    print("status {status}")
+    print("survived")
+    print(show(term.read_event().expect("an event")))
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.until("child-ready\n");
+    // The program has the terminal as it was before raw mode: Ctrl-C is a signal to the
+    // foreground group, which holds both programs.
+    pty.send(b"\x03");
+    // Killed by SIGINT: minus its number.
+    pty.until(&format!("status -{}\nsurvived\n", libc::SIGINT));
+    pty.send(b"q");
+    pty.until("key Char('q') c=false a=false s=false\n");
+    assert!(pty.wait().success());
+}
+
+#[test]
+fn what_hand_over_gave_back_is_taken_again_when_the_function_panics() {
+    let mut pty = Pty::start(
+        "hand_over_panic",
+        &with_show(
+            r#"fn main() {
+    let guard = term.raw().expect("raw mode")
+    term.enable_paste().expect("paste")
+    print("ready")
+    term.hand_over(fn() {
+        print("handed over")
+        panic("the editor failed")
+    })
+    print("not reached")
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.until("handed over\n");
+    // The panic ends the program, and the guard gives the terminal back: before that,
+    // `hand_over` took raw mode and the switch again, so that the sequences are: on (the
+    // program), off (for the function), on (the function is over), off (the guard).
+    let seen = pty.until("the editor failed");
+    let status = pty.wait();
+    assert!(!status.success());
+    let order: Vec<&str> = seen
+        .match_indices("\u{1b}[?2004")
+        .map(|(i, _)| &seen[i + 7..i + 8])
+        .collect();
+    assert_eq!(order, ["h", "l", "h", "l"], "{seen:?}");
+    assert!(!seen.contains("not reached"));
+    assert_eq!(mode_diff(&pty.mode(), &pty.original), "");
+}
+
+#[test]
+fn a_read_in_another_coroutine_waits_for_the_end_of_the_hand_over_and_does_not_take_the_keys() {
+    let mut pty = Pty::start(
+        "hand_over_reader",
+        &with_child(
+            r#"import process
+
+fn reader() {
+    print("reader: " + show(term.read_event().expect("an event")))
+}
+
+fn edit() -> int {
+    let mut o = process.options()
+    o.terminal = true
+    return process.run_with("sh", ["-c", "CHILD"], o).expect("runs").status
+}
+
+fn main() {
+    let guard = term.raw().expect("raw mode")
+    let r = go reader()
+    // The reader runs until it waits for a key.
+    wait(0.05)
+    print("ready")
+    let status = term.hand_over(edit)
+    print("status {status}")
+    r.join()
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.until("child-ready\n");
+    pty.send(b"hello\n");
+    pty.until("got-hello\nstatus 0\n");
+    pty.send(b"z");
+    let seen = pty.until("reader: key Char('z') c=false a=false s=false\n");
+    assert!(!seen.contains("reader: key Char('h')"), "{seen:?}");
+    assert!(pty.wait().success());
+}

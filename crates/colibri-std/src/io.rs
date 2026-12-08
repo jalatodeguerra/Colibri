@@ -14,7 +14,7 @@
 use std::io::{BufRead, Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use colibri_runtime::{Cap, Ctx, Error, TypedError, Vm};
 
@@ -97,6 +97,225 @@ impl Drop for ReadingAll<'_> {
 /// The size of one read of standard input.
 const CHUNK: usize = 64 * 1024;
 
+// --- giving the terminal to a program that is started on it ------------------------------------
+
+/// What the reader of standard input is told to do: stop reading while a program that was
+/// started on this terminal owns it (`process.Options.terminal`, `term.hand_over`), or it would
+/// take the first keys that the program is meant to get.
+///
+/// The rule: the reader thread reads only when nobody has paused the input. On Unix it waits for
+/// the descriptor to be readable (`poll`) before it reads, together with a pipe that [`pause_input`]
+/// writes to, so that a read that has been asked for and is still waiting for a key (a
+/// cancelled `read_event`, the second half of a lone Escape) is given up at once and takes
+/// nothing: `pause_input` returns when the reader is out of its wait, never in the middle of a
+/// read that has data. What was typed before the program started stays in the descriptor for
+/// it, and what the reader had already taken stays in the feed for the next read. A read
+/// begun after the pause waits until the pause ends. On Windows a read that is blocked in the
+/// console cannot be called off: only reads begun after the pause are held back, so the first
+/// key typed to the program may be taken by a read that was already waiting.
+struct Gate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+struct GateState {
+    /// How many pauses are in force.
+    paused: usize,
+    /// The reader is waiting for the descriptor to be readable, or reading it.
+    reading: bool,
+}
+
+static GATE: Gate = Gate {
+    state: Mutex::new(GateState {
+        paused: 0,
+        reading: false,
+    }),
+    changed: Condvar::new(),
+};
+
+/// How long [`pause_input`] waits for a read that does not end by itself.
+#[cfg(unix)]
+const PAUSE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl Gate {
+    fn lock(&self) -> MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Called by the reader before each read: waits while the input is paused, then until the
+    /// descriptor can be read. The returned scope is held for the read itself.
+    fn begin_read(&self) -> ReadScope<'_> {
+        let mut state = self.lock();
+        loop {
+            while state.paused > 0 {
+                state.reading = false;
+                self.changed.notify_all();
+                state = self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            state.reading = true;
+            drop(state);
+            let ready = sys::wait_readable();
+            state = self.lock();
+            if state.paused == 0 && ready {
+                return ReadScope(self);
+            }
+        }
+    }
+
+    fn pause(&self) {
+        let mut state = self.lock();
+        state.paused += 1;
+        if state.reading {
+            sys::wake_reader();
+        }
+        #[cfg(unix)]
+        {
+            let start = std::time::Instant::now();
+            while state.reading {
+                let Some(left) = PAUSE_WAIT.checked_sub(start.elapsed()) else {
+                    break;
+                };
+                state = self
+                    .changed
+                    .wait_timeout(state, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        }
+    }
+
+    fn resume(&self) {
+        let mut state = self.lock();
+        state.paused = state.paused.saturating_sub(1);
+        if state.paused == 0 {
+            self.changed.notify_all();
+        }
+    }
+}
+
+/// Held while the reader reads: [`pause_input`] waits for it.
+struct ReadScope<'a>(&'a Gate);
+
+impl Drop for ReadScope<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.reading = false;
+        self.0.changed.notify_all();
+    }
+}
+
+/// Standard input is not read while this lives (see [`Gate`]). Returns after a read that was
+/// waiting has been given up.
+pub(crate) struct InputPause(());
+
+pub(crate) fn pause_input() -> InputPause {
+    GATE.pause();
+    InputPause(())
+}
+
+impl Drop for InputPause {
+    fn drop(&mut self) {
+        GATE.resume();
+    }
+}
+
+#[cfg(unix)]
+mod sys {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// The pipe that wakes the reader out of its wait, as `(read end, write end)`.
+    fn wake_pipe() -> Option<(libc::c_int, libc::c_int)> {
+        static PIPE: OnceLock<Option<(libc::c_int, libc::c_int)>> = OnceLock::new();
+        *PIPE.get_or_init(|| {
+            let mut fds = [0 as libc::c_int; 2];
+            // SAFETY: `fds` has room for the two descriptors `pipe` writes.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            for fd in fds {
+                // SAFETY: descriptors this function just made.
+                unsafe {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                    let flags = libc::fcntl(fd, libc::F_GETFL);
+                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+            }
+            Some((fds[0], fds[1]))
+        })
+    }
+
+    /// Set when `poll` showed that it cannot be used on standard input (some systems refuse it
+    /// for some devices): the reader then reads at once, and a pause waits for it.
+    static POLL_REFUSED: AtomicBool = AtomicBool::new(false);
+
+    /// Waits until standard input can be read (or ended), or the reader is woken. `true`: read.
+    pub(super) fn wait_readable() -> bool {
+        let Some((wake_read, _)) = wake_pipe() else {
+            return true;
+        };
+        if POLL_REFUSED.load(Ordering::Relaxed) {
+            return true;
+        }
+        let mut fds = [
+            libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_read,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        loop {
+            // SAFETY: `fds` is a live array of two `pollfd`.
+            let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+            if n >= 0 {
+                break;
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return true;
+            }
+        }
+        if fds[1].revents != 0 {
+            let mut sink = [0u8; 64];
+            // SAFETY: reads into a local buffer from a non-blocking descriptor.
+            while unsafe { libc::read(wake_read, sink.as_mut_ptr().cast(), sink.len()) } > 0 {}
+        }
+        if fds[0].revents & libc::POLLNVAL != 0 {
+            POLL_REFUSED.store(true, Ordering::Relaxed);
+            return true;
+        }
+        fds[0].revents != 0
+    }
+
+    /// Makes a reader that waits in [`wait_readable`] look at the pauses.
+    pub(super) fn wake_reader() {
+        if let Some((_, wake_write)) = wake_pipe() {
+            let byte = 1u8;
+            // SAFETY: writes one byte from a local to a non-blocking descriptor; a full pipe
+            // means a wake-up is there already.
+            unsafe {
+                libc::write(wake_write, (&raw const byte).cast(), 1);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod sys {
+    pub(super) fn wait_readable() -> bool {
+        true
+    }
+
+    pub(super) fn wake_reader() {}
+}
+
 static PUMP: OnceLock<Option<Pump>> = OnceLock::new();
 
 /// The reader of standard input if one was started (it is when something has read).
@@ -121,7 +340,7 @@ fn pump() -> Option<&'static Pump> {
                 let mut buf = vec![0u8; CHUNK];
                 let mut input = std::io::stdin();
                 while let Ok(want) = wanted.recv() {
-                    answer(&theirs, want, &mut buf, &mut input, &all);
+                    answer(&theirs, want, &mut buf, &mut input, &all, Some(&GATE));
                 }
             })
             .ok()?;
@@ -142,9 +361,13 @@ fn answer(
     buf: &mut [u8],
     input: &mut impl Read,
     reading_all: &AtomicUsize,
+    gate: Option<&Gate>,
 ) {
     loop {
+        // Held for the read: a pause of the input waits for it (see [`Gate`]).
+        let scope = gate.map(Gate::begin_read);
         let read = input.read(buf);
+        drop(scope);
         match (read, want) {
             (Ok(0), _) => return feed.deliver(&[], true, None),
             (Ok(n), Want::Chunk) => return feed.deliver(&buf[..n], false, None),
@@ -381,7 +604,7 @@ mod tests {
         let waiting = AtomicUsize::new(1);
         let mut input = Pieces(vec![b"a", b"b", b"c"], 0);
         assert!(feed.lock().must_ask());
-        answer(&feed, Want::All, &mut buf, &mut input, &waiting);
+        answer(&feed, Want::All, &mut buf, &mut input, &waiting, None);
         assert_eq!(input.1, 4);
         assert_eq!(feed.lock().available(), b"abc");
         assert!(feed.lock().is_ended());
@@ -390,7 +613,7 @@ mod tests {
         let gone = AtomicUsize::new(0);
         let mut input = Pieces(vec![b"a", b"b", b"c"], 0);
         assert!(feed.lock().must_ask());
-        answer(&feed, Want::All, &mut buf, &mut input, &gone);
+        answer(&feed, Want::All, &mut buf, &mut input, &gone, None);
         assert_eq!(input.1, 1, "one read, not the whole input");
         assert_eq!(feed.lock().available(), b"a");
         assert!(!feed.lock().is_ended());

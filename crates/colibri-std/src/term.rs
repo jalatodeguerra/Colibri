@@ -30,13 +30,13 @@ use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 use std::time::{Duration, Instant};
 
 use colibri_runtime::{
-    Cap, Ctx, EnumVariantDesc, Error, FromColibri, HostType, IntoColibri, TypeBuilder, TypeDesc,
+    Callback, Cap, Ctx, EnumVariantDesc, Error, FromColibri, HostType, IntoColibri, TypeBuilder, TypeDesc,
     TypeRegistry, TypedError, Value, Vm,
 };
 
 use crate::errors::error_kind;
 use crate::feed::{self, Fail, Step};
-use crate::io::{Want, process_input};
+use crate::io::{InputPause, Want, pause_input, process_input};
 use crate::needs;
 use decode::{Event, Key, KeyCode, Next, Reply, decode_with};
 
@@ -266,6 +266,10 @@ struct Mode {
     paste: bool,
     focus: bool,
     kitty: bool,
+    /// How many things have given the terminal back for a while (a `hand_over`, a stop): while
+    /// it is more than 0 the mode and the switches are off, though the flags above say what
+    /// the program wants, and they are taken again when it is 0.
+    away: usize,
 }
 
 static MODE: Mutex<Mode> = Mutex::new(Mode {
@@ -276,6 +280,7 @@ static MODE: Mutex<Mode> = Mutex::new(Mode {
     paste: false,
     focus: false,
     kitty: false,
+    away: 0,
 });
 
 fn mode() -> MutexGuard<'static, Mode> {
@@ -293,8 +298,57 @@ const KITTY_ON: &[u8] = b"\x1b[>1u";
 const KITTY_OFF: &[u8] = b"\x1b[<u";
 
 impl Mode {
+    /// The sequences that put the switches that are on back, and the ones that take them off.
+    fn switches(&self, on: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        if self.paste {
+            out.extend_from_slice(if on { PASTE_ON } else { PASTE_OFF });
+        }
+        if self.focus {
+            out.extend_from_slice(if on { FOCUS_ON } else { FOCUS_OFF });
+        }
+        if self.kitty {
+            out.extend_from_slice(if on { KITTY_ON } else { KITTY_OFF });
+        }
+        out
+    }
+
+    /// Gives the terminal back as it was before raw mode, for a while: the flags stay, so that
+    /// [`Mode::take_back`] puts everything as the program has it.
+    fn give_back(&mut self) {
+        let mut off = Vec::new();
+        // The reverse of the order they were switched on in.
+        if self.kitty {
+            off.extend_from_slice(KITTY_OFF);
+        }
+        if self.focus {
+            off.extend_from_slice(FOCUS_OFF);
+        }
+        if self.paste {
+            off.extend_from_slice(PASTE_OFF);
+        }
+        if !off.is_empty() {
+            let _ = sys::write_tty(&off);
+        }
+        if let Some(saved) = &self.saved {
+            sys::restore(saved);
+        }
+    }
+
+    /// Raw mode and the switches again. The mode that was saved at the first `raw()` stays the
+    /// one to give back at the end: what a program that had the terminal meanwhile left is not.
+    fn take_back(&mut self) {
+        // A terminal that is gone is not an error worth anything.
+        let _again = sys::enter_raw();
+        let on = self.switches(true);
+        if !on.is_empty() {
+            let _ = sys::write_tty(&on);
+        }
+    }
+
     /// Switches off what was switched on and gives the terminal its mode back.
     fn finish(&mut self) {
+        self.away = 0;
         let mut off = Vec::new();
         if std::mem::take(&mut self.kitty) {
             off.extend_from_slice(KITTY_OFF);
@@ -453,6 +507,80 @@ impl HostType for Raw {
         // Lets go of raw mode now: the terminal has its mode back when no other guard holds it.
         // Doing it twice is fine.
         d.method("restore", [], |this: &Raw| this.release());
+    }
+}
+
+// --- handing the terminal over --------------------------------------------------------------
+
+/// The terminal is given to something else while this lives: input is not read, and when raw
+/// mode is held it and the switches are given back; `Drop` takes them again (also when the
+/// work panicked), and tells of a resize that happened meanwhile.
+struct HandOver {
+    /// The epoch of the raw mode that was given back, if it was.
+    epoch: Option<u64>,
+    size: Option<(u32, u32)>,
+    _pause: InputPause,
+}
+
+impl HandOver {
+    fn begin() -> HandOver {
+        // Before the mode changes: no read of the input is under way once the program starts.
+        let pause = pause_input();
+        let mut m = mode();
+        let mut epoch = None;
+        let mut size = None;
+        if m.depth > 0 {
+            epoch = Some(m.epoch);
+            m.away += 1;
+            if m.away == 1 {
+                size = sys::size();
+                m.give_back();
+            }
+        }
+        HandOver {
+            epoch,
+            size,
+            _pause: pause,
+        }
+    }
+}
+
+impl Drop for HandOver {
+    fn drop(&mut self) {
+        let Some(epoch) = self.epoch else { return };
+        let mut m = mode();
+        // The mode was given back for good meanwhile (the last guard was let go of): nothing to
+        // take again.
+        if m.epoch != epoch || m.away == 0 {
+            return;
+        }
+        m.away -= 1;
+        if m.away > 0 {
+            return;
+        }
+        m.take_back();
+        drop(m);
+        if let Some(before) = self.size
+            && sys::size() != Some(before)
+        {
+            on_resize();
+        }
+    }
+}
+
+/// `term.hand_over(f)`: runs `f` with the terminal given back, then takes it again.
+fn hand_over(cx: &mut Ctx, f: Callback<(), Value>) -> Value {
+    // What the program wrote and has not ended with a newline is on the screen before.
+    cx.flush_stdout();
+    let away = HandOver::begin();
+    let result = f.call(cx, ());
+    // The terminal is the program's again before anything of the outcome is looked at.
+    drop(away);
+    match result {
+        Ok(value) => value,
+        Err(Error::Panic { message, .. }) => cx.raise(message),
+        // A cancel or a limit: the run ends as this function returns, whatever it returns.
+        Err(_) => ().into_colibri(cx),
     }
 }
 
@@ -780,6 +908,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         }),
     )?;
     needs(Cap::Os, m.register_fn_named("read_event", [], read_event))?;
+    needs(Cap::Os, m.register_fn_named("hand_over", ["f"], hand_over))?;
     needs(
         Cap::Os,
         m.register_fn_named(
