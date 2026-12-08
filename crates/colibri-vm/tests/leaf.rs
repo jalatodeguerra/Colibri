@@ -83,6 +83,7 @@ fn main() {{
     let xs = [3, 1, 4, 1, 5, 9, 2, 6]
     let fs = [1.5, -2.0, 0.5, 8.0]
     let bs = [true, false, true, true]
+    let ws = [9223372036854775807, 5, -9223372036854775807]
     let ps = [P {{ x: 1.0, n: 2, on: true, name: \"a\" }}, P {{ x: -1.0, n: 3, on: false, name: \"b\" }}]
     let k = 10
     print({call})
@@ -100,6 +101,31 @@ const LEAF: &[&str] = &[
     "xs.map(fn(x) => if x > 3 { x } else { 0 - x })",
     "xs.map(fn(x) => x > 2 && x < 6 || x == 9)",
     "xs.filter(fn(x) => x % 2 == 1)",
+    "xs.map(fn(x) => x + 7)",
+    "xs.map(fn(x) => x * 3)",
+    "xs.map(fn(x) => x / 3)",
+    "xs.map(fn(x) => x % 4)",
+    "xs.map(fn(x) => x - 1)",
+    "xs.filter(fn(x) => x == 4)",
+    "xs.filter(fn(x) => x != 4)",
+    "xs.filter(fn(x) => x + 1 == 5)",
+    "xs.filter(fn(x) => x + 1 != 5)",
+    "xs.filter(fn(x) => x * 2 == 8)",
+    "xs.filter(fn(x) => x * 2 != 8)",
+    "xs.filter(fn(x) => x / 2 == 2)",
+    "xs.filter(fn(x) => x / 2 != 2)",
+    "xs.filter(fn(x) => x % 3 == 0)",
+    "xs.filter(fn(x) => x % 3 != 1)",
+    "xs.find(fn(x) => x % 3 == 2)",
+    "xs.any(fn(x) => x * 3 == 12)",
+    "ws.map(fn(x) => x / 4)",
+    "ws.map(fn(x) => x % 4)",
+    "ws.map(fn(x) => x / -3)",
+    "ws.map(fn(x) => x % -4)",
+    "ws.filter(fn(x) => x % 4 == -3)",
+    "ws.filter(fn(x) => x % -4 != 3)",
+    "[].map(fn(x: int) => x * 2)",
+    "[].filter(fn(x: int) => x % 3 == 0)",
     "xs.filter(fn(x) => x >= 3 && x != 5)",
     "xs.any(fn(x) => x == 9)",
     "xs.any(fn(x) => x > 100)",
@@ -183,6 +209,14 @@ const FAILING: &[&str] = &[
     "xs.fold(0, fn(a, x) => a + 10 % (x - 9))",
     "xs.fold(1, fn(a, x) => a * x * 1000000000)",
     "xs.map(fn(x) => -x - 9223372036854775807)",
+    "ws.map(fn(x) => x + 1)",
+    "ws.map(fn(x) => x + -2)",
+    "ws.map(fn(x) => x * 2)",
+    "ws.filter(fn(x) => x * 2 == 10)",
+    "ws.filter(fn(x) => x * 2 != 10)",
+    "ws.filter(fn(x) => x + 1 == 6)",
+    "ws.filter(fn(x) => x + -2 != 6)",
+    "ws.any(fn(x) => x * 2 == 10)",
 ];
 
 #[test]

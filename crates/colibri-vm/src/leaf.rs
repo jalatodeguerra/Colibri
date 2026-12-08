@@ -291,10 +291,290 @@ enum Ins {
     },
 }
 
+/// The integer operations with a constant operand. `Add` and `Mul` abandon on overflow; `Div`
+/// and `Rem` are only built for a constant that is neither 0 nor -1, so they never abandon.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum KOp {
+    /// The register itself.
+    Id,
+    Add,
+    Mul,
+    Div,
+    Rem,
+}
+
+impl KOp {
+    #[inline(always)]
+    fn apply(self, x: i64, k: i64) -> Option<i64> {
+        match self {
+            KOp::Id => Some(x),
+            KOp::Add => x.checked_add(k),
+            KOp::Mul => x.checked_mul(k),
+            KOp::Div => Some(x.wrapping_div(k)),
+            KOp::Rem => Some(x.wrapping_rem(k)),
+        }
+    }
+}
+
+/// The integer operations on two registers; all abandon on overflow or a zero divisor.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+/// A direct kernel: the whole body is one of the commonest shapes, run without the instruction
+/// loop. Each computes exactly what the [`Ins`] it stands for compute, on the same registers, and
+/// abandons where they abandon (`Leaf::build` recognises a shape only from the instructions).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kern {
+    /// No kernel: the instruction loop runs.
+    None,
+    /// `a op b`, then return.
+    Bin { op: BOp, a: u8, b: u8 },
+    /// `a op k`, then return.
+    BinK { op: KOp, a: u8, k: i64 },
+    /// `(a op k) == k2`, or `!=` when `ne`, then return.
+    CmpK {
+        op: KOp,
+        a: u8,
+        k: i64,
+        ne: bool,
+        k2: i64,
+    },
+    /// The result is passed on from the arguments (`Ret::Param`, `Ret::Field`) and the raw slot
+    /// is never read: nothing to compute.
+    Pass,
+}
+
+impl Kern {
+    /// The kernel for a body, `None` when it is not one of the shapes.
+    fn of(code: &[Ins], ret: Ret) -> Kern {
+        if matches!(ret, Ret::Param(_) | Ret::Field { .. }) {
+            // The body at most clears a register that nothing reads.
+            return match *code {
+                [Ins::Ret { .. }] => Kern::Pass,
+                [Ins::Const { d, .. } | Ins::Mov { d, .. }, Ins::Ret { s }] if s == d => Kern::Pass,
+                _ => Kern::None,
+            };
+        }
+        let bin = |op: BOp, d: u8, a: u8, b: u8, s: u8| {
+            if s == d {
+                Kern::Bin { op, a, b }
+            } else {
+                Kern::None
+            }
+        };
+        let bink = |op: KOp, d: u8, a: u8, k: i64, s: u8| {
+            if s == d {
+                Kern::BinK { op, a, k }
+            } else {
+                Kern::None
+            }
+        };
+        match *code {
+            [Ins::AddI { d, a, b }, Ins::Ret { s }] => bin(BOp::Add, d, a, b, s),
+            [Ins::SubI { d, a, b }, Ins::Ret { s }] => bin(BOp::Sub, d, a, b, s),
+            [Ins::MulI { d, a, b }, Ins::Ret { s }] => bin(BOp::Mul, d, a, b, s),
+            [Ins::DivI { d, a, b }, Ins::Ret { s }] => bin(BOp::Div, d, a, b, s),
+            [Ins::RemI { d, a, b }, Ins::Ret { s }] => bin(BOp::Rem, d, a, b, s),
+            [Ins::AddIK { d, a, k }, Ins::Ret { s }] => bink(KOp::Add, d, a, k, s),
+            [Ins::MulIK { d, a, k }, Ins::Ret { s }] => bink(KOp::Mul, d, a, k, s),
+            [Ins::DivIK { d, a, k }, Ins::Ret { s }] => bink(KOp::Div, d, a, k, s),
+            [Ins::RemIK { d, a, k }, Ins::Ret { s }] => bink(KOp::Rem, d, a, k, s),
+            [Ins::EqIK { d, a, k: k2 }, Ins::Ret { s }] if s == d => Kern::CmpK {
+                op: KOp::Id,
+                a,
+                k: 0,
+                ne: false,
+                k2,
+            },
+            [Ins::NeIK { d, a, k: k2 }, Ins::Ret { s }] if s == d => Kern::CmpK {
+                op: KOp::Id,
+                a,
+                k: 0,
+                ne: true,
+                k2,
+            },
+            [first, Ins::EqIK { d, a: t, k: k2 }, Ins::Ret { s }] if s == d => {
+                Self::cmp_of(first, t, false, k2)
+            }
+            [first, Ins::NeIK { d, a: t, k: k2 }, Ins::Ret { s }] if s == d => {
+                Self::cmp_of(first, t, true, k2)
+            }
+            _ => Kern::None,
+        }
+    }
+
+    /// `first` computes register `t`, which an `==`/`!=` against `k2` then tests.
+    fn cmp_of(first: Ins, t: u8, ne: bool, k2: i64) -> Kern {
+        let (op, d, a, k) = match first {
+            Ins::AddIK { d, a, k } => (KOp::Add, d, a, k),
+            Ins::MulIK { d, a, k } => (KOp::Mul, d, a, k),
+            Ins::DivIK { d, a, k } => (KOp::Div, d, a, k),
+            Ins::RemIK { d, a, k } => (KOp::Rem, d, a, k),
+            _ => return Kern::None,
+        };
+        if d != t {
+            return Kern::None;
+        }
+        Kern::CmpK { op, a, k, ne, k2 }
+    }
+
+    /// The result of the body, `None` when it abandons.
+    #[inline(always)]
+    fn eval<const N: usize>(self, r: &[i64; N]) -> Option<i64> {
+        match self {
+            Kern::None => None,
+            Kern::Bin { op, a, b } => {
+                let (x, y) = (r[ix::<N>(a)], r[ix::<N>(b)]);
+                match op {
+                    BOp::Add => x.checked_add(y),
+                    BOp::Sub => x.checked_sub(y),
+                    BOp::Mul => x.checked_mul(y),
+                    BOp::Div => x.checked_div(y),
+                    BOp::Rem => x.checked_rem(y),
+                }
+            }
+            Kern::BinK { op, a, k } => op.apply(r[ix::<N>(a)], k),
+            Kern::CmpK { op, a, k, ne, k2 } => {
+                let x = op.apply(r[ix::<N>(a)], k)?;
+                Some(i64::from((x == k2) != ne))
+            }
+            Kern::Pass => Some(0),
+        }
+    }
+}
+
+/// Calls `$body` with `$f`, the function of one `int` that a one-parameter body with a direct
+/// kernel stands for, so that the loop around it is compiled for that function alone and the
+/// element loop has nothing to dispatch on. `None` when the body has no such kernel.
+macro_rules! int_kernel {
+    ($leaf:expr, $f:ident, $body:expr) => {
+        match $leaf.kern {
+            Kern::BinK {
+                op: KOp::Add,
+                a: 0,
+                k,
+            } if $leaf.nparams == 1 => {
+                let $f = move |x: i64| x.checked_add(k);
+                Some($body)
+            }
+            Kern::BinK {
+                op: KOp::Mul,
+                a: 0,
+                k,
+            } if $leaf.nparams == 1 => {
+                let $f = move |x: i64| x.checked_mul(k);
+                Some($body)
+            }
+            Kern::BinK {
+                op: KOp::Div,
+                a: 0,
+                k,
+            } if $leaf.nparams == 1 => {
+                let $f = move |x: i64| Some(x.wrapping_div(k));
+                Some($body)
+            }
+            Kern::BinK {
+                op: KOp::Rem,
+                a: 0,
+                k,
+            } if $leaf.nparams == 1 => {
+                let $f = move |x: i64| Some(x.wrapping_rem(k));
+                Some($body)
+            }
+            Kern::CmpK {
+                op: KOp::Id,
+                a: 0,
+                ne,
+                k2,
+                ..
+            } if $leaf.nparams == 1 => {
+                let $f = move |x: i64| Some(i64::from((x == k2) != ne));
+                Some($body)
+            }
+            Kern::CmpK {
+                op: KOp::Add,
+                a: 0,
+                k,
+                ne,
+                k2,
+            } if $leaf.nparams == 1 => {
+                let $f = move |x: i64| Some(i64::from((x.checked_add(k)? == k2) != ne));
+                Some($body)
+            }
+            Kern::CmpK {
+                op: KOp::Mul,
+                a: 0,
+                k,
+                ne,
+                k2,
+            } if $leaf.nparams == 1 => {
+                let $f = move |x: i64| Some(i64::from((x.checked_mul(k)? == k2) != ne));
+                Some($body)
+            }
+            Kern::CmpK {
+                op: KOp::Div,
+                a: 0,
+                k,
+                ne,
+                k2,
+            } if $leaf.nparams == 1 => {
+                let $f = move |x: i64| Some(i64::from((x.wrapping_div(k) == k2) != ne));
+                Some($body)
+            }
+            Kern::CmpK {
+                op: KOp::Rem,
+                a: 0,
+                k,
+                ne,
+                k2,
+            } if $leaf.nparams == 1 => {
+                let $f = move |x: i64| Some(i64::from((x.wrapping_rem(k) == k2) != ne));
+                Some($body)
+            }
+            _ => None,
+        }
+    };
+}
+
+/// `map` over a list of ints with `f`; `None` when an element is not an `int` or `f` abandons.
+#[inline(always)]
+fn map_ints(items: &[Value], f: impl Fn(i64) -> Option<i64>) -> Option<Vec<Value>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::Int(x) = item else {
+            return None;
+        };
+        out.push(Value::Int(f(*x)?));
+    }
+    Some(out)
+}
+
+/// `filter` over a list of ints by `f`, whose result is the truth of the predicate.
+#[inline(always)]
+fn filter_ints(items: &[Value], f: impl Fn(i64) -> Option<i64>) -> Option<Vec<Value>> {
+    let mut out = Vec::new();
+    for item in items {
+        let Value::Int(x) = item else {
+            return None;
+        };
+        if f(*x)? != 0 {
+            out.push(Value::Int(*x));
+        }
+    }
+    Some(out)
+}
+
 /// The typed form of a leaf body.
 #[derive(Debug)]
 pub(crate) struct Leaf {
     code: Box<[Ins]>,
+    kern: Kern,
     nregs: u16,
     nparams: u8,
     params: [Param; 2],
@@ -305,8 +585,14 @@ pub(crate) struct Leaf {
     max_body_steps: u32,
 }
 
-/// Raw register slice: every index was verified in `Leaf::build`.
-type Regs = [i64];
+/// A register's index in a file of `N` slots. `Leaf::build` checked that every register of the
+/// program is below `nregs`, and the loops pick `N >= nregs`, so the mask changes no index: it
+/// only lets the compiler see that the access is in bounds. `N` is a power of two, at most 256.
+#[inline(always)]
+fn ix<const N: usize>(i: u8) -> usize {
+    const { assert!(N.is_power_of_two() && N <= MAX_REGS) };
+    usize::from(i) & (N - 1)
+}
 
 #[inline(always)]
 fn fl(x: i64) -> f64 {
@@ -826,6 +1112,7 @@ impl Leaf {
             heaviest[j] = here.checked_add(onward)?;
         }
         Some(Leaf {
+            kern: Kern::of(&code, ret),
             code: code.into_boxed_slice(),
             nregs: used_regs as u16,
             nparams: nparams as u8,
@@ -839,171 +1126,215 @@ impl Leaf {
     /// Runs the body on the loaded registers. `None` when something is unusual: an overflow, a
     /// division by zero. `extra` counts the body's own steps.
     #[inline(always)]
-    fn run(&self, r: &mut Regs, st: [Option<&StructVal>; 2], extra: &mut u64) -> Option<i64> {
+    fn run<const N: usize>(
+        &self,
+        r: &mut [i64; N],
+        st: [Option<&StructVal>; 2],
+        extra: &mut u64,
+    ) -> Option<i64> {
+        match self.kern {
+            Kern::None => self.interpret(r, st, extra),
+            kern => kern.eval(r),
+        }
+    }
+
+    /// The instruction loop of [`Leaf::run`].
+    #[inline(always)]
+    fn interpret<const N: usize>(
+        &self,
+        r: &mut [i64; N],
+        st: [Option<&StructVal>; 2],
+        extra: &mut u64,
+    ) -> Option<i64> {
         let code = &*self.code;
         let mut pc = 0usize;
         loop {
             let ins = *code.get(pc)?;
             pc += 1;
             match ins {
-                Ins::Const { d, v } => r[usize::from(d)] = v,
-                Ins::Mov { d, a } => r[usize::from(d)] = r[usize::from(a)],
+                Ins::Const { d, v } => r[ix::<N>(d)] = v,
+                Ins::Mov { d, a } => r[ix::<N>(d)] = r[ix::<N>(a)],
                 Ins::AddI { d, a, b } => {
-                    r[usize::from(d)] = r[usize::from(a)].checked_add(r[usize::from(b)])?;
+                    r[ix::<N>(d)] = r[ix::<N>(a)].checked_add(r[ix::<N>(b)])?;
                 }
                 Ins::SubI { d, a, b } => {
-                    r[usize::from(d)] = r[usize::from(a)].checked_sub(r[usize::from(b)])?;
+                    r[ix::<N>(d)] = r[ix::<N>(a)].checked_sub(r[ix::<N>(b)])?;
                 }
                 Ins::MulI { d, a, b } => {
-                    r[usize::from(d)] = r[usize::from(a)].checked_mul(r[usize::from(b)])?;
+                    r[ix::<N>(d)] = r[ix::<N>(a)].checked_mul(r[ix::<N>(b)])?;
                 }
                 Ins::DivI { d, a, b } => {
-                    r[usize::from(d)] = r[usize::from(a)].checked_div(r[usize::from(b)])?;
+                    r[ix::<N>(d)] = r[ix::<N>(a)].checked_div(r[ix::<N>(b)])?;
                 }
                 Ins::RemI { d, a, b } => {
-                    r[usize::from(d)] = r[usize::from(a)].checked_rem(r[usize::from(b)])?;
+                    r[ix::<N>(d)] = r[ix::<N>(a)].checked_rem(r[ix::<N>(b)])?;
                 }
-                Ins::AddIK { d, a, k } => r[usize::from(d)] = r[usize::from(a)].checked_add(k)?,
-                Ins::MulIK { d, a, k } => r[usize::from(d)] = r[usize::from(a)].checked_mul(k)?,
-                Ins::DivIK { d, a, k } => r[usize::from(d)] = r[usize::from(a)].wrapping_div(k),
-                Ins::RemIK { d, a, k } => r[usize::from(d)] = r[usize::from(a)].wrapping_rem(k),
-                Ins::EqIK { d, a, k } => r[usize::from(d)] = i64::from(r[usize::from(a)] == k),
-                Ins::NeIK { d, a, k } => r[usize::from(d)] = i64::from(r[usize::from(a)] != k),
-                Ins::NegI { d, a } => r[usize::from(d)] = r[usize::from(a)].checked_neg()?,
+                Ins::AddIK { d, a, k } => r[ix::<N>(d)] = r[ix::<N>(a)].checked_add(k)?,
+                Ins::MulIK { d, a, k } => r[ix::<N>(d)] = r[ix::<N>(a)].checked_mul(k)?,
+                Ins::DivIK { d, a, k } => r[ix::<N>(d)] = r[ix::<N>(a)].wrapping_div(k),
+                Ins::RemIK { d, a, k } => r[ix::<N>(d)] = r[ix::<N>(a)].wrapping_rem(k),
+                Ins::EqIK { d, a, k } => r[ix::<N>(d)] = i64::from(r[ix::<N>(a)] == k),
+                Ins::NeIK { d, a, k } => r[ix::<N>(d)] = i64::from(r[ix::<N>(a)] != k),
+                Ins::NegI { d, a } => r[ix::<N>(d)] = r[ix::<N>(a)].checked_neg()?,
                 Ins::LtI { d, a, b } => {
-                    r[usize::from(d)] = i64::from(r[usize::from(a)] < r[usize::from(b)]);
+                    r[ix::<N>(d)] = i64::from(r[ix::<N>(a)] < r[ix::<N>(b)]);
                 }
                 Ins::LeI { d, a, b } => {
-                    r[usize::from(d)] = i64::from(r[usize::from(a)] <= r[usize::from(b)]);
+                    r[ix::<N>(d)] = i64::from(r[ix::<N>(a)] <= r[ix::<N>(b)]);
                 }
                 Ins::EqI { d, a, b } => {
-                    r[usize::from(d)] = i64::from(r[usize::from(a)] == r[usize::from(b)]);
+                    r[ix::<N>(d)] = i64::from(r[ix::<N>(a)] == r[ix::<N>(b)]);
                 }
                 Ins::NeI { d, a, b } => {
-                    r[usize::from(d)] = i64::from(r[usize::from(a)] != r[usize::from(b)]);
+                    r[ix::<N>(d)] = i64::from(r[ix::<N>(a)] != r[ix::<N>(b)]);
                 }
                 Ins::AddF { d, a, b } => {
-                    r[usize::from(d)] = bits(fl(r[usize::from(a)]) + fl(r[usize::from(b)]));
+                    r[ix::<N>(d)] = bits(fl(r[ix::<N>(a)]) + fl(r[ix::<N>(b)]));
                 }
                 Ins::SubF { d, a, b } => {
-                    r[usize::from(d)] = bits(fl(r[usize::from(a)]) - fl(r[usize::from(b)]));
+                    r[ix::<N>(d)] = bits(fl(r[ix::<N>(a)]) - fl(r[ix::<N>(b)]));
                 }
                 Ins::MulF { d, a, b } => {
-                    r[usize::from(d)] = bits(fl(r[usize::from(a)]) * fl(r[usize::from(b)]));
+                    r[ix::<N>(d)] = bits(fl(r[ix::<N>(a)]) * fl(r[ix::<N>(b)]));
                 }
                 Ins::DivF { d, a, b } => {
-                    r[usize::from(d)] = bits(fl(r[usize::from(a)]) / fl(r[usize::from(b)]));
+                    r[ix::<N>(d)] = bits(fl(r[ix::<N>(a)]) / fl(r[ix::<N>(b)]));
                 }
-                Ins::NegF { d, a } => r[usize::from(d)] = bits(-fl(r[usize::from(a)])),
+                Ins::NegF { d, a } => r[ix::<N>(d)] = bits(-fl(r[ix::<N>(a)])),
                 Ins::LtF { d, a, b } => {
-                    r[usize::from(d)] = i64::from(fl(r[usize::from(a)]) < fl(r[usize::from(b)]));
+                    r[ix::<N>(d)] = i64::from(fl(r[ix::<N>(a)]) < fl(r[ix::<N>(b)]));
                 }
                 Ins::LeF { d, a, b } => {
-                    r[usize::from(d)] = i64::from(fl(r[usize::from(a)]) <= fl(r[usize::from(b)]));
+                    r[ix::<N>(d)] = i64::from(fl(r[ix::<N>(a)]) <= fl(r[ix::<N>(b)]));
                 }
                 Ins::EqF { d, a, b } => {
-                    r[usize::from(d)] = i64::from(fl(r[usize::from(a)]) == fl(r[usize::from(b)]));
+                    r[ix::<N>(d)] = i64::from(fl(r[ix::<N>(a)]) == fl(r[ix::<N>(b)]));
                 }
                 Ins::NeF { d, a, b } => {
-                    r[usize::from(d)] = i64::from(fl(r[usize::from(a)]) != fl(r[usize::from(b)]));
+                    r[ix::<N>(d)] = i64::from(fl(r[ix::<N>(a)]) != fl(r[ix::<N>(b)]));
                 }
-                Ins::Not { d, a } => r[usize::from(d)] = r[usize::from(a)] ^ 1,
+                Ins::Not { d, a } => r[ix::<N>(d)] = r[ix::<N>(a)] ^ 1,
                 Ins::FieldI { d, p, idx } => {
-                    let Some(Value::Int(x)) = st[usize::from(p)]?.fields.get(usize::from(idx))
+                    let Some(Value::Int(x)) = st[usize::from(p & 1)]?.fields.get(usize::from(idx))
                     else {
                         return None;
                     };
-                    r[usize::from(d)] = *x;
+                    r[ix::<N>(d)] = *x;
                 }
                 Ins::FieldF { d, p, idx } => {
-                    let Some(Value::Float(x)) = st[usize::from(p)]?.fields.get(usize::from(idx))
+                    let Some(Value::Float(x)) =
+                        st[usize::from(p & 1)]?.fields.get(usize::from(idx))
                     else {
                         return None;
                     };
-                    r[usize::from(d)] = bits(*x);
+                    r[ix::<N>(d)] = bits(*x);
                 }
                 Ins::FieldB { d, p, idx } => {
-                    let Some(Value::Bool(x)) = st[usize::from(p)]?.fields.get(usize::from(idx))
+                    let Some(Value::Bool(x)) = st[usize::from(p & 1)]?.fields.get(usize::from(idx))
                     else {
                         return None;
                     };
-                    r[usize::from(d)] = i64::from(*x);
+                    r[ix::<N>(d)] = i64::from(*x);
                 }
                 Ins::Jmp { to } => pc = usize::from(to),
                 Ins::JmpIf { r: c, to } => {
-                    if r[usize::from(c)] != 0 {
+                    if r[ix::<N>(c)] != 0 {
                         pc = usize::from(to);
                     }
                 }
                 Ins::JmpIfNot { r: c, to } => {
-                    if r[usize::from(c)] == 0 {
+                    if r[ix::<N>(c)] == 0 {
                         pc = usize::from(to);
                     }
                 }
                 Ins::JNotLtI { a, b, to } => {
-                    if r[usize::from(a)] >= r[usize::from(b)] {
+                    if r[ix::<N>(a)] >= r[ix::<N>(b)] {
                         pc = usize::from(to);
                     }
                 }
                 Ins::JNotLeI { a, b, to } => {
-                    if r[usize::from(a)] > r[usize::from(b)] {
+                    if r[ix::<N>(a)] > r[ix::<N>(b)] {
                         pc = usize::from(to);
                     }
                 }
                 Ins::JNotEqI { a, b, to } => {
-                    if r[usize::from(a)] != r[usize::from(b)] {
+                    if r[ix::<N>(a)] != r[ix::<N>(b)] {
                         pc = usize::from(to);
                     }
                 }
                 Ins::JNotNeI { a, b, to } => {
-                    if r[usize::from(a)] == r[usize::from(b)] {
+                    if r[ix::<N>(a)] == r[ix::<N>(b)] {
                         pc = usize::from(to);
                     }
                 }
                 Ins::JNotLtK { a, k, to } => {
-                    if r[usize::from(a)] >= k {
+                    if r[ix::<N>(a)] >= k {
                         pc = usize::from(to);
                     }
                 }
                 Ins::JNotLeK { a, k, to } => {
-                    if r[usize::from(a)] > k {
+                    if r[ix::<N>(a)] > k {
                         pc = usize::from(to);
                     }
                 }
                 Ins::JNotGtK { a, k, to } => {
-                    if r[usize::from(a)] <= k {
+                    if r[ix::<N>(a)] <= k {
                         pc = usize::from(to);
                     }
                 }
                 Ins::JNotGeK { a, k, to } => {
-                    if r[usize::from(a)] < k {
+                    if r[ix::<N>(a)] < k {
                         pc = usize::from(to);
                     }
                 }
                 Ins::JNotEqK { a, k, to } => {
-                    if r[usize::from(a)] != k {
+                    if r[ix::<N>(a)] != k {
                         pc = usize::from(to);
                     }
                 }
                 Ins::JNotNeK { a, k, to } => {
-                    if r[usize::from(a)] == k {
+                    if r[ix::<N>(a)] == k {
                         pc = usize::from(to);
                     }
                 }
                 Ins::Step { n } => *extra += u64::from(n),
-                Ins::Ret { s } => return Some(r[usize::from(s)]),
+                Ins::Ret { s } => return Some(r[ix::<N>(s)]),
             }
         }
     }
 
+    /// `map` over `items` when the body is one `int` kernel of an `int`: the outer `None` when it
+    /// is not, the inner `None` when the run is abandoned.
+    #[inline(always)]
+    fn map_ints_fast(&self, items: &[Value]) -> Option<Option<Vec<Value>>> {
+        if self.ret != Ret::Int {
+            return None;
+        }
+        int_kernel!(self, f, map_ints(items, f))
+    }
+
+    /// `filter` over `items`, as [`Leaf::map_ints_fast`], for a predicate.
+    #[inline(always)]
+    fn filter_ints_fast(&self, items: &[Value]) -> Option<Option<Vec<Value>>> {
+        if self.ret != Ret::Bool {
+            return None;
+        }
+        int_kernel!(self, f, filter_ints(items, f))
+    }
+
     /// Loads parameter `p` from the element: `None` when the element is not what the body reads.
     #[inline(always)]
-    fn load<'a>(&self, p: usize, v: &'a Value, r: &mut Regs) -> Option<Option<&'a StructVal>> {
-        match (self.params[p], v) {
+    fn load<'a, const N: usize>(
+        &self,
+        p: usize,
+        v: &'a Value,
+        r: &mut [i64; N],
+    ) -> Option<Option<&'a StructVal>> {
+        match (self.params[p & 1], v) {
             (Param::Any, _) => {}
-            (Param::Int, Value::Int(x)) => r[p] = *x,
-            (Param::Float, Value::Float(x)) => r[p] = bits(*x),
-            (Param::Bool, Value::Bool(x)) => r[p] = i64::from(*x),
+            (Param::Int, Value::Int(x)) => r[p & 1] = *x,
+            (Param::Float, Value::Float(x)) => r[p & 1] = bits(*x),
+            (Param::Bool, Value::Bool(x)) => r[p & 1] = i64::from(*x),
             (Param::Struct, Value::Struct(s)) => return Some(Some(s)),
             _ => return None,
         }
@@ -1210,6 +1541,10 @@ impl Machine {
         init: Option<Value>,
         r: &mut [i64; N],
     ) -> Option<(LeafResult, u64, u64)> {
+        // The registers the program uses fit the file (`Leaf::build` verified each below `nregs`).
+        if usize::from(leaf.nregs) > N {
+            return None;
+        }
         // The loop holds the list as the prelude's `for` does.
         let _hold = list.iter_hold();
         let mut extra = 0u64;
@@ -1217,6 +1552,14 @@ impl Machine {
             let mut calls = 0u64;
             let result = match which {
                 Builtin::ListMap => {
+                    if let Some(done) = leaf.map_ints_fast(items) {
+                        calls = items.len() as u64;
+                        return Some((
+                            LeafResult::Value(Value::List(ListObj::new(done?))),
+                            calls,
+                            extra,
+                        ));
+                    }
                     let mut out = Vec::with_capacity(items.len());
                     for item in items {
                         let st = leaf.load(0, item, r)?;
@@ -1227,6 +1570,14 @@ impl Machine {
                     LeafResult::Value(Value::List(ListObj::new(out)))
                 }
                 Builtin::ListFilter => {
+                    if let Some(done) = leaf.filter_ints_fast(items) {
+                        calls = items.len() as u64;
+                        return Some((
+                            LeafResult::Value(Value::List(ListObj::new(done?))),
+                            calls,
+                            extra,
+                        ));
+                    }
                     let mut out = Vec::new();
                     for item in items {
                         let st = leaf.load(0, item, r)?;
@@ -1309,4 +1660,400 @@ impl Machine {
 enum LeafResult {
     Value(Value),
     Option(Option<Value>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use colibri_check::hir::FnId;
+    use colibri_check::types::TypeId;
+
+    /// The leaf of the one closure in `main` of a program whose `main` is `body`.
+    fn leaf_of(body: &str) -> Option<Leaf> {
+        let src = format!(
+            "struct P {{ x: float, n: int, on: bool, name: str }}\nfn main() {{\n    let xs = [1, 2]\n    let ps = [P {{ x: 1.0, n: 2, on: true, name: \"a\" }}]\n    print({body})\n}}"
+        );
+        let (program, _) = crate::source::check_source(&src).expect("the program checks");
+        let env = crate::CompileEnv::for_program(&program);
+        let mut found = None;
+        for (i, f) in program.fns.iter().enumerate() {
+            if f.name.contains("closure in main") {
+                let chunk =
+                    crate::compile_body(&f.body, Some(FnId(i as u32)), &env).expect("compiles");
+                assert!(found.is_none(), "one closure in {body}");
+                found = Some(chunk.leaf);
+            }
+        }
+        found.expect("a closure")
+    }
+
+    fn kern_of(body: &str) -> Kern {
+        leaf_of(body).expect("a leaf").kern
+    }
+
+    #[test]
+    fn the_commonest_bodies_have_a_kernel() {
+        let k = |b| kern_of(b);
+        assert_eq!(
+            k("xs.map(fn(x) => x * 2)"),
+            Kern::BinK {
+                op: KOp::Mul,
+                a: 0,
+                k: 2
+            }
+        );
+        assert!(matches!(
+            k("xs.map(fn(x) => x + 7)"),
+            Kern::BinK {
+                op: KOp::Add,
+                k: 7,
+                ..
+            }
+        ));
+        assert!(matches!(
+            k("xs.map(fn(x) => x / 7)"),
+            Kern::BinK {
+                op: KOp::Div,
+                k: 7,
+                ..
+            }
+        ));
+        assert!(matches!(
+            k("xs.map(fn(x) => x % 7)"),
+            Kern::BinK {
+                op: KOp::Rem,
+                k: 7,
+                ..
+            }
+        ));
+        assert_eq!(
+            k("xs.filter(fn(x) => x % 3 == 0)"),
+            Kern::CmpK {
+                op: KOp::Rem,
+                a: 0,
+                k: 3,
+                ne: false,
+                k2: 0
+            }
+        );
+        assert!(matches!(
+            k("xs.filter(fn(x) => x % 3 != 1)"),
+            Kern::CmpK {
+                op: KOp::Rem,
+                k: 3,
+                ne: true,
+                k2: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            k("xs.any(fn(x) => x == 9)"),
+            Kern::CmpK {
+                op: KOp::Id,
+                ne: false,
+                k2: 9,
+                ..
+            }
+        ));
+        assert!(matches!(
+            k("xs.any(fn(x) => x != 9)"),
+            Kern::CmpK {
+                op: KOp::Id,
+                ne: true,
+                k2: 9,
+                ..
+            }
+        ));
+        assert!(matches!(
+            k("xs.fold(0, fn(a, x) => a + x)"),
+            Kern::Bin {
+                op: BOp::Add,
+                a: 0,
+                b: 1
+            }
+        ));
+        assert!(matches!(
+            k("xs.fold(0, fn(a, x) => a - x)"),
+            Kern::Bin { op: BOp::Sub, .. }
+        ));
+        assert!(matches!(
+            k("xs.fold(1, fn(a, x) => a * x)"),
+            Kern::Bin { op: BOp::Mul, .. }
+        ));
+        assert!(matches!(
+            k("xs.fold(1, fn(a, x) => a / x)"),
+            Kern::Bin { op: BOp::Div, .. }
+        ));
+        assert!(matches!(
+            k("xs.fold(1, fn(a, x) => a % x)"),
+            Kern::Bin { op: BOp::Rem, .. }
+        ));
+        // A result passed on from the arguments needs no computing.
+        assert_eq!(k("xs.map(fn(x) => x)"), Kern::Pass);
+        assert_eq!(k("ps.map(fn(p) => p.n)"), Kern::Pass);
+        assert_eq!(k("ps.filter(fn(p) => p.on)"), Kern::Pass);
+        assert_eq!(k("ps.map(fn(p) => p)"), Kern::Pass);
+        // Longer bodies keep the instruction loop.
+        assert_eq!(k("xs.map(fn(x) => x * 2 + 1)"), Kern::None);
+        assert_eq!(
+            k("xs.map(fn(x) => if x > 3 { x } else { 0 - x })"),
+            Kern::None
+        );
+    }
+
+    /// The registers a closure of one or two int parameters starts with.
+    fn run_both(leaf: &Leaf, args: &[i64], st: Option<&StructVal>) -> (Option<i64>, Option<i64>) {
+        let mut r = [0i64; SMALL_REGS];
+        r[..args.len()].copy_from_slice(args);
+        let stp = [st, None];
+        let mut extra = 0;
+        let kernel = leaf.run(&mut r, stp, &mut extra);
+        let mut r = [0i64; SMALL_REGS];
+        r[..args.len()].copy_from_slice(args);
+        let mut extra2 = 0;
+        let looped = leaf.interpret(&mut r, stp, &mut extra2);
+        assert_eq!(extra, extra2);
+        (kernel, looped)
+    }
+
+    const EDGES: [i64; 11] = [
+        i64::MIN,
+        i64::MIN + 1,
+        -4_611_686_018_427_387_904,
+        -3,
+        -1,
+        0,
+        1,
+        2,
+        3,
+        4_611_686_018_427_387_904,
+        i64::MAX,
+    ];
+
+    #[test]
+    fn a_kernel_computes_what_the_instruction_loop_computes_and_abandons_where_it_does() {
+        for body in [
+            "xs.map(fn(x) => x * 2)",
+            "xs.map(fn(x) => x * 3)",
+            "xs.map(fn(x) => x + 1)",
+            "xs.map(fn(x) => x + -1)",
+            "xs.map(fn(x) => x / 7)",
+            "xs.map(fn(x) => x / -7)",
+            "xs.map(fn(x) => x % 7)",
+            "xs.filter(fn(x) => x % 3 == 0)",
+            "xs.filter(fn(x) => x % 3 != 0)",
+            "xs.filter(fn(x) => x * 2 == 4)",
+            "xs.filter(fn(x) => x * 2 != 4)",
+            "xs.filter(fn(x) => x + 2 == 4)",
+            "xs.filter(fn(x) => x / 2 != -1)",
+            "xs.any(fn(x) => x == 2)",
+            "xs.any(fn(x) => x != 2)",
+        ] {
+            let leaf = leaf_of(body).expect("a leaf");
+            assert_ne!(leaf.kern, Kern::None, "{body}");
+            for x in EDGES {
+                let (kernel, looped) = run_both(&leaf, &[x], None);
+                assert_eq!(kernel, looped, "{body} on {x}");
+            }
+        }
+        for body in [
+            "xs.fold(0, fn(a, x) => a + x)",
+            "xs.fold(0, fn(a, x) => a - x)",
+            "xs.fold(0, fn(a, x) => a * x)",
+            "xs.fold(0, fn(a, x) => a / x)",
+            "xs.fold(0, fn(a, x) => a % x)",
+        ] {
+            let leaf = leaf_of(body).expect("a leaf");
+            assert_ne!(leaf.kern, Kern::None, "{body}");
+            for a in EDGES {
+                for x in EDGES {
+                    let (kernel, looped) = run_both(&leaf, &[a, x], None);
+                    assert_eq!(kernel, looped, "{body} on {a}, {x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_kernel_abandons_on_overflow_and_a_zero_divisor() {
+        let run = |body: &str, args: &[i64]| run_both(&leaf_of(body).unwrap(), args, None).0;
+        assert_eq!(run("xs.map(fn(x) => x * 2)", &[4]), Some(8));
+        assert_eq!(run("xs.map(fn(x) => x * 2)", &[i64::MAX]), None);
+        assert_eq!(run("xs.map(fn(x) => x + 1)", &[i64::MAX]), None);
+        assert_eq!(
+            run("xs.map(fn(x) => x + 1)", &[i64::MAX - 1]),
+            Some(i64::MAX)
+        );
+        assert_eq!(run("xs.filter(fn(x) => x * 2 == 4)", &[i64::MAX]), None);
+        assert_eq!(run("xs.filter(fn(x) => x * 2 == 4)", &[2]), Some(1));
+        assert_eq!(run("xs.filter(fn(x) => x * 2 != 4)", &[2]), Some(0));
+        assert_eq!(run("xs.fold(0, fn(a, x) => a + x)", &[i64::MAX, 1]), None);
+        assert_eq!(run("xs.fold(0, fn(a, x) => a - x)", &[i64::MIN, 1]), None);
+        assert_eq!(run("xs.fold(0, fn(a, x) => a * x)", &[i64::MIN, -1]), None);
+        assert_eq!(run("xs.fold(0, fn(a, x) => a / x)", &[5, 0]), None);
+        assert_eq!(run("xs.fold(0, fn(a, x) => a / x)", &[i64::MIN, -1]), None);
+        assert_eq!(run("xs.fold(0, fn(a, x) => a % x)", &[5, 0]), None);
+        assert_eq!(run("xs.fold(0, fn(a, x) => a % x)", &[7, 3]), Some(1));
+        assert_eq!(run("xs.fold(0, fn(a, x) => a / x)", &[7, 3]), Some(2));
+        assert_eq!(run("xs.fold(0, fn(a, x) => a - x)", &[7, 3]), Some(4));
+    }
+
+    /// The field reads of the instruction loop abandon on a field of another kind, or none.
+    #[test]
+    fn a_field_read_abandons_on_a_field_of_another_kind_or_none() {
+        let ty = TypeId(0);
+        let st = |fields: Vec<Value>| match Value::strukt(ty, fields) {
+            Value::Struct(s) => s,
+            _ => unreachable!(),
+        };
+        let good = st(vec![
+            Value::Float(1.5),
+            Value::Int(7),
+            Value::Bool(true),
+            Value::Int(0),
+        ]);
+        let run = |body: &str, s: Option<&StructVal>| run_both(&leaf_of(body).unwrap(), &[0], s);
+        let (n, x, on) = (
+            "ps.map(fn(p) => p.n + 1)",
+            "ps.map(fn(p) => p.x * 2.0)",
+            "ps.filter(fn(p) => p.on && p.n > 2)",
+        );
+        assert_eq!(run(n, Some(&good)), (Some(8), Some(8)));
+        assert_eq!(run(x, Some(&good)), (Some(bits(3.0)), Some(bits(3.0))));
+        assert_eq!(run(on, Some(&good)), (Some(1), Some(1)));
+        // Each field read as another kind, or past the fields: abandon.
+        let wrong = st(vec![Value::Int(1), Value::Bool(false), Value::Float(2.0)]);
+        for body in [n, x, on] {
+            assert_eq!(run(body, Some(&wrong)), (None, None), "{body}");
+        }
+        let short = st(vec![Value::Float(1.0)]);
+        assert_eq!(run(n, Some(&short)), (None, None));
+        // No struct at all in the parameter: abandon.
+        assert_eq!(run(n, None), (None, None));
+    }
+
+    /// A program whose registers do not fit the file is no leaf, and a file too small for the
+    /// program is refused by the loop, which is what makes the masked indexing sound.
+    #[test]
+    fn the_register_file_always_holds_the_program() {
+        let leaf = leaf_of("xs.map(fn(x) => x * 2)").unwrap();
+        assert!(usize::from(leaf.nregs) <= SMALL_REGS);
+        // A wide body (more than 16 registers) is built, and takes the large file.
+        let mut body = String::from("xs.map(fn(x) { let a0 = x\n");
+        for i in 1..20 {
+            body.push_str(&format!("let a{i} = a{} + {i}\n", i - 1));
+        }
+        body.push_str("return a19 })");
+        let wide = leaf_of(&body).expect("a leaf with many registers");
+        assert!(usize::from(wide.nregs) > SMALL_REGS, "{}", wide.nregs);
+        assert!(usize::from(wide.nregs) <= MAX_REGS);
+        let list = ListObj::new(vec![Value::Int(1), Value::Int(2)]);
+        // Too small a file for the program: the loop declines before it runs anything.
+        let mut r = [0i64; SMALL_REGS];
+        assert!(Machine::leaf_loop_with(&list, &wide, Builtin::ListMap, None, &mut r).is_none());
+    }
+
+    /// The hoisted `int` loops abandon on an element of another shape, and on the first overflow.
+    #[test]
+    fn the_int_loops_abandon_on_another_element_or_an_overflow() {
+        let ints = [Value::Int(1), Value::Int(i64::MAX), Value::Int(3)];
+        let mixed = [Value::Int(1), Value::Float(2.0), Value::Int(3)];
+        let leaf = |b| leaf_of(b).expect("a leaf");
+        let map = leaf("xs.map(fn(x) => x * 2)");
+        assert_eq!(map.map_ints_fast(&ints[..1]).unwrap().unwrap().len(), 1);
+        assert!(map.map_ints_fast(&ints).unwrap().is_none(), "overflow");
+        assert!(map.map_ints_fast(&mixed).unwrap().is_none(), "a float");
+        let flt = leaf("xs.filter(fn(x) => x % 3 == 0)");
+        assert!(flt.filter_ints_fast(&ints).unwrap().is_some());
+        assert!(flt.filter_ints_fast(&mixed).unwrap().is_none(), "a float");
+        let flt = leaf("xs.filter(fn(x) => x + 1 == 4)");
+        assert!(flt.filter_ints_fast(&ints).unwrap().is_none(), "overflow");
+        // Another shape of body, or a result of another kind: no hoisted loop.
+        assert!(
+            leaf("xs.map(fn(x) => x * 2 + 1)")
+                .map_ints_fast(&ints)
+                .is_none()
+        );
+        assert!(
+            leaf("xs.map(fn(x) => x % 3 == 0)")
+                .map_ints_fast(&ints)
+                .is_none()
+        );
+        assert!(map.filter_ints_fast(&ints).is_none());
+        let kept = leaf("xs.filter(fn(x) => x != 1)")
+            .filter_ints_fast(&ints)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.len(), 2);
+    }
+
+    /// Each hoisted `int` loop computes, element by element, what the instruction loop computes,
+    /// and abandons the walk exactly when the instruction loop abandons on one of its elements
+    /// (truncating `/` and `%`, the sign of the remainder, negative constants, overflow).
+    #[test]
+    fn the_int_loops_compute_what_the_instruction_loop_computes() {
+        let mut xs = EDGES.to_vec();
+        xs.extend([-9, -7, -5, 5, 7, 9]);
+        let ints = |xs: &[i64]| xs.iter().map(|&x| Value::Int(x)).collect::<Vec<_>>();
+        let unboxed = |vs: Vec<Value>| {
+            vs.into_iter()
+                .map(|v| match v {
+                    Value::Int(x) => x,
+                    other => panic!("not an int: {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        for (body, map) in [
+            ("xs.map(fn(x) => x + 7)", true),
+            ("xs.map(fn(x) => x + -2)", true),
+            ("xs.map(fn(x) => x * 3)", true),
+            ("xs.map(fn(x) => x * -2)", true),
+            ("xs.map(fn(x) => x / 4)", true),
+            ("xs.map(fn(x) => x / -3)", true),
+            ("xs.map(fn(x) => x % 4)", true),
+            ("xs.map(fn(x) => x % -3)", true),
+            ("xs.filter(fn(x) => x == 5)", false),
+            ("xs.filter(fn(x) => x != 5)", false),
+            ("xs.filter(fn(x) => x + 1 == -4)", false),
+            ("xs.filter(fn(x) => x + 1 != -4)", false),
+            ("xs.filter(fn(x) => x * 2 == -14)", false),
+            ("xs.filter(fn(x) => x * 2 != -14)", false),
+            ("xs.filter(fn(x) => x / 2 == -2)", false),
+            ("xs.filter(fn(x) => x / -2 != 2)", false),
+            ("xs.filter(fn(x) => x % 4 == -1)", false),
+            ("xs.filter(fn(x) => x % -4 != 1)", false),
+        ] {
+            let leaf = leaf_of(body).expect("a leaf");
+            let hoisted = |items: &[Value]| {
+                if map {
+                    leaf.map_ints_fast(items)
+                } else {
+                    leaf.filter_ints_fast(items)
+                }
+                .unwrap_or_else(|| panic!("{body} has a hoisted loop"))
+                .map(unboxed)
+            };
+            // The instruction loop on each element alone: what it puts in the result, if it runs.
+            let mut expected = Some(Vec::new());
+            for &x in &xs {
+                let mut r = [0i64; SMALL_REGS];
+                r[0] = x;
+                let one = leaf.interpret(&mut r, [None, None], &mut 0).map(|raw| {
+                    if map {
+                        vec![raw]
+                    } else if raw != 0 {
+                        vec![x]
+                    } else {
+                        vec![]
+                    }
+                });
+                assert_eq!(hoisted(&ints(&[x])), one, "{body} on {x}");
+                expected = expected.zip(one).map(|(mut all, one)| {
+                    all.extend(one);
+                    all
+                });
+            }
+            assert_eq!(hoisted(&ints(&xs)), expected, "{body} on all");
+        }
+    }
 }
