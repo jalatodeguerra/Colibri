@@ -53,7 +53,7 @@ fn main() {
 
 // expect: false
 // expect: raw: NotATerminal
-// expect: read_event: Other
+// expect: read_event: NotATerminal
 // expect: enable_paste: NotRaw
 // expect: disable_kitty_keys: NotRaw
 // expect: key Char('c') ctrl=true
