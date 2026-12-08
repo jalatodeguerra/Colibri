@@ -388,6 +388,11 @@ fn string_end(buf: &[u8], from: usize, bel: bool) -> Result<(usize, usize), bool
                 None => Err(true),
             };
         }
+        // A control character (Enter, Tab, Ctrl-C, Backspace) is not in the text of a reply:
+        // a string that was cut off (or Alt-] and keys) ends there, and the keys are keys.
+        if b < 0x20 || b == 0x7f {
+            return Err(false);
+        }
     }
     Err(true)
 }
@@ -1431,6 +1436,27 @@ mod tests {
             decode(b"\x1b]1;a\x1b[A", false),
             Next::Event(1, k(KeyCode::Esc))
         );
+        // A string that never ends (a reply cut off, or Alt-] and a number typed quickly) does
+        // not swallow the keys typed after it: a control key such as Enter or Ctrl-C ends it,
+        // and everything is a key.
+        for (bytes, last) in [
+            (&b"\x1b]11;ab\r"[..], KeyCode::Enter),
+            (b"\x1b]11;ab\x03", KeyCode::Char('c')),
+            (b"\x1bP1$rab\x7f", KeyCode::Backspace),
+            (b"\x1b_Gab\t", KeyCode::Tab),
+        ] {
+            let keys = all(bytes);
+            assert_eq!(keys[0], k(KeyCode::Esc), "{bytes:?}");
+            assert_eq!(keys.len(), bytes.len(), "{bytes:?}: {keys:?}");
+            match keys.last() {
+                Some(Event::Key(key)) => assert_eq!(key.code, last, "{bytes:?}"),
+                other => panic!("{bytes:?}: {other:?}"),
+            }
+        }
+        assert_eq!(
+            decode(b"\x1b]11;ab\x03", false),
+            Next::Event(1, k(KeyCode::Esc))
+        );
         // A runaway string is not waited for for ever.
         let mut long = b"\x1b]1;".to_vec();
         long.resize(long.len() + STRING_MAX + 10, b'a');
@@ -1453,8 +1479,13 @@ mod tests {
                 "{bytes:?}"
             );
         }
-        // BEL does not end them. Alt-Shift-P and Alt-_ before other characters are keys.
-        assert!(matches!(decode(b"\x1bP>|a\x07", false), Next::Need(_)));
+        // BEL does not end them (it is no part of one either: what came is an `Esc` and keys).
+        // Alt-Shift-P and Alt-_ before other characters are keys.
+        assert!(matches!(decode(b"\x1bP>|a", false), Next::Need(_)));
+        assert_eq!(
+            decode(b"\x1bP>|a\x07", false),
+            Next::Event(1, k(KeyCode::Esc))
+        );
         assert_eq!(
             all(b"\x1bPx"),
             vec![with(KeyCode::Char('P'), false, true, false), ch('x')]
