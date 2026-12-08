@@ -1,0 +1,29 @@
+// allow: unused
+// An observer behind an interface value.
+class Res { name: str }
+impl Drop for Res {
+    fn drop(self) {
+        print("drop {self.name}")
+        panic("hook {self.name}")
+    }
+}
+
+interface Named {
+    fn name(self) -> str
+}
+
+impl Named for Res {
+    fn name(self) -> str => self.name
+}
+
+struct Boxed { n: Named }
+
+fn main() {
+    let mut b = Boxed { n: Res { name: "a" } }
+    b = Boxed { n: Res { name: "b" } }
+    print("after")
+}
+
+// expect: drop a
+// expect: drop b
+// panic: hook a

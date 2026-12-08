@@ -1,0 +1,23 @@
+// allow: unused
+// An observer captured by a closure.
+class Res { name: str }
+impl Drop for Res {
+    fn drop(self) {
+        print("drop {self.name}")
+        panic("hook {self.name}")
+    }
+}
+
+fn make() -> fn() -> str {
+    let r = Res { name: "a" }
+    return fn() => r.name
+}
+
+fn main() {
+    let mut f = make()
+    f = fn() => "none"
+    print("after")
+}
+
+// expect: drop a
+// panic: hook a

@@ -1,0 +1,18 @@
+// allow: unused
+// An observer reached through a map value.
+class Res { name: str }
+impl Drop for Res {
+    fn drop(self) {
+        print("drop {self.name}")
+        panic("hook {self.name}")
+    }
+}
+
+fn main() {
+    let mut m = {1: Res { name: "a" }}
+    m = {:}
+    print("after")
+}
+
+// expect: drop a
+// panic: hook a

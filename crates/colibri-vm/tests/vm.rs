@@ -1096,3 +1096,121 @@ fn main() {
 }";
     assert_eq!(run_ok(src), "121\n122\n");
 }
+
+// ---- observer-free releases ----
+
+/// How many hook checks `f` makes in its body (not in its landing pads).
+fn hook_checks(src: &str) -> usize {
+    dis(src, "f")
+        .lines()
+        .filter(|l| l.contains("CheckHooks") || l.contains("DropCheck"))
+        .filter(|l| !l.contains("FoldHooks"))
+        .count()
+}
+
+/// `f` overwrites a local of the type with another value of it, and has no call in it: the
+/// statement that overwrites it checks for hook panics when the release can run anything.
+fn overwrite(decls: &str, ty: &str, generics: &str) -> String {
+    format!("{decls}\nfn f{generics}(a: {ty}, b: {ty}) {{\n    let mut x = a\n    x = b\n}}\nfn main() {{}}\n")
+}
+
+const HOOKED: &str = "class Res { name: str }\nimpl Drop for Res {\n    fn drop(self) {}\n}\n";
+
+#[test]
+fn releases_of_observer_free_types_make_no_hook_check() {
+    let cases: [(&str, &str, &str); 9] = [
+        ("struct of scalars", "struct P { a: int, b: str }", "P"),
+        ("class", "class N { v: int }", "N"),
+        (
+            "recursive class through an option",
+            "class N { v: int\n    next: N? }",
+            "N?",
+        ),
+        (
+            "recursive enum",
+            "enum T { Leaf, Node(T, int, T) }",
+            "T",
+        ),
+        ("list of classes", "class N { v: int }", "List[N]"),
+        ("map of classes", "class N { v: int }", "Map[str, N]"),
+        (
+            "weak field",
+            "class N { v: int\n    up: weak N }",
+            "N",
+        ),
+        (
+            "generic struct at a free type",
+            "struct W[T] { v: T }\nclass N { v: int }",
+            "W[N]",
+        ),
+        ("tuple", "class N { v: int }", "(N, int, str)"),
+    ];
+    for (what, decls, ty) in cases {
+        let n = hook_checks(&overwrite(decls, ty, ""));
+        assert_eq!(n, 0, "{what}: expected no hook check:\n{}", dis(&overwrite(decls, ty, ""), "f"));
+    }
+}
+
+#[test]
+fn releases_of_values_that_can_reach_an_observer_keep_their_hook_check() {
+    let cases: [(&str, String, &str, &str); 16] = [
+        ("a Drop hook", HOOKED.into(), "Res", ""),
+        ("a struct field", format!("{HOOKED}struct H {{ r: Res }}"), "H", ""),
+        ("an enum variant", format!("{HOOKED}enum S {{ E, F(Res) }}"), "S", ""),
+        ("a list", HOOKED.into(), "List[Res]", ""),
+        ("a map value", HOOKED.into(), "Map[int, Res]", ""),
+        ("an option", HOOKED.into(), "Res?", ""),
+        ("a tuple", HOOKED.into(), "(int, Res)", ""),
+        ("a class field", format!("{HOOKED}class H {{ r: Res }}"), "H", ""),
+        ("an interface value", "interface I {\n    fn n(self) -> int\n}".into(), "I", ""),
+        ("a closure", String::new(), "fn() -> int", ""),
+        ("a type parameter", String::new(), "T", "[T]"),
+        ("a generic struct at a hooked type", format!("{HOOKED}struct W[T] {{ v: T }}"), "W[Res]", ""),
+        ("a CoGroup", "struct O { g: CoGroup }".into(), "O", ""),
+        ("a Task", "struct O { t: Task[int] }".into(), "O", ""),
+        ("a Channel", "struct O { c: Channel[int] }".into(), "O", ""),
+        ("a Shared", "struct O { s: Shared[int] }".into(), "O", ""),
+    ];
+    for (what, decls, ty, generics) in cases {
+        let src = overwrite(&decls, ty, generics);
+        let n = hook_checks(&src);
+        assert!(n >= 1, "{what}: expected a hook check:\n{}", dis(&src, "f"));
+    }
+    // A Mutex and a class with a hooked field behind a weak-free chain.
+    let src = overwrite("struct O { m: Mutex[int] }", "O", "");
+    assert!(hook_checks(&src) >= 1, "a Mutex");
+    let src = overwrite(
+        &format!("{HOOKED}class A {{ b: B }}\nclass B {{ r: Res }}"),
+        "A",
+        "",
+    );
+    assert!(hook_checks(&src) >= 1, "a hook two classes down");
+}
+
+#[test]
+fn a_statement_with_a_call_keeps_the_check_of_a_release_that_needs_none() {
+    let src = "class N { v: int }
+fn g() -> int => 1
+fn f(a: N, b: N) {
+    let mut x = a
+    x = b
+    let _y = g()
+    x = a
+    x = N { v: g() }
+}
+fn main() {}
+";
+    // The two statements without a call release observer-free values and check nothing; the one
+    // with a call checks as before.
+    let n = hook_checks(src);
+    assert!(n >= 1, "{}", dis(src, "f"));
+    let free = "class N { v: int }
+fn f(a: N, b: N) {
+    let mut x = a
+    x = b
+    x = a
+}
+fn main() {}
+";
+    assert_eq!(hook_checks(free), 0, "{}", dis(free, "f"));
+}

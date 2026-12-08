@@ -277,6 +277,64 @@ fn main() {
     assert_eq!(out.contents(), "group dies at return\n");
 }
 
+/// A `CoGroup` that dies through a container has no `Drop` hook and is still an observer: its
+/// cancellation runs the members' `defer`s, and a refusal met there stops the program at the
+/// statement that released the group (the compiler must not skip that statement's hook check,
+/// whatever the container is).
+#[test]
+fn a_refusal_met_when_a_group_dies_in_a_container_stops_the_program_at_that_statement() {
+    // (name, declarations, the type of the container, how `make` builds it, the new value)
+    let cases = [
+        (
+            "struct",
+            "struct Owner { g: CoGroup }",
+            "Owner",
+            "Owner { g: g }",
+            "Owner { g: CoGroup() }",
+        ),
+        (
+            "enum",
+            "enum Slot { Empty, Full(CoGroup) }",
+            "Slot",
+            "Slot.Full(g)",
+            "Slot.Empty",
+        ),
+        ("list", "", "List[CoGroup]", "[g]", "[]"),
+        ("map", "", "Map[int, CoGroup]", "{1: g}", "{:}"),
+        ("closure", "", "fn() -> int", "fn() => g.count()", "fn() => 0"),
+    ];
+    for (what, decl, ty, built, fresh) in cases {
+        let (mut vm, out) = vm();
+        vm.load_source(
+            "game.colibri",
+            &format!(
+                "{decl}
+fn member() {{
+    defer print(\"defer got {{blocky()}}\")
+    wait(10.0)
+}}
+fn make() -> {ty} {{
+    let g = CoGroup()
+    g.go(member())
+    return {built}
+}}
+fn main() {{
+    let mut o = make()
+    wait(0.06)
+    print(\"replacing\")
+    o = {fresh}
+    print(\"after\")
+}}
+"
+            ),
+        )
+        .unwrap();
+        let e = vm.run_main().expect_err("the refusal");
+        assert!(text(&e).contains(REFUSAL), "{what}: {}", text(&e));
+        assert_eq!(out.contents(), "replacing\n", "{what}");
+    }
+}
+
 /// (R1) A refusal never leaks into the next entry of the host: the entry that met it fails with
 /// it (here the coroutine was cancelled by `main`'s last act) and the calls after it run.
 #[test]

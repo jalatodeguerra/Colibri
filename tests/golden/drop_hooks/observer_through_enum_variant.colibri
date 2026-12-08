@@ -1,0 +1,20 @@
+// allow: unused
+// An observer reached through an enum variant.
+class Res { name: str }
+impl Drop for Res {
+    fn drop(self) {
+        print("drop {self.name}")
+        panic("hook {self.name}")
+    }
+}
+
+enum Slot { Empty, Full(Res) }
+
+fn main() {
+    let mut s = Slot.Full(Res { name: "a" })
+    s = Slot.Empty
+    print("after")
+}
+
+// expect: drop a
+// panic: hook a

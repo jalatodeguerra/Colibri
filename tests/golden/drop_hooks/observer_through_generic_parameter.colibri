@@ -1,0 +1,26 @@
+// allow: unused
+// An observer reached through a type parameter: the generic body is compiled once for every T.
+class Res { name: str }
+impl Drop for Res {
+    fn drop(self) {
+        print("drop {self.name}")
+        panic("hook {self.name}")
+    }
+}
+
+struct Cell2[T] { v: T }
+
+fn replace[T](c: Cell2[T], v: T) -> Cell2[T] {
+    let mut x = c
+    x = Cell2 { v: v }
+    return x
+}
+
+fn main() {
+    let c = replace(Cell2 { v: Res { name: "a" } }, Res { name: "b" })
+    print("after")
+}
+
+// expect: drop a
+// expect: drop b
+// panic: hook a

@@ -1,0 +1,22 @@
+// allow: unused
+// A release folds a hook panic at the statement end when the value reaches an observer through a
+// struct field: the panic surfaces before the next statement.
+class Res { name: str }
+impl Drop for Res {
+    fn drop(self) {
+        print("drop {self.name}")
+        panic("hook {self.name}")
+    }
+}
+
+struct Holder { r: Res }
+
+fn main() {
+    let mut h = Holder { r: Res { name: "a" } }
+    h = Holder { r: Res { name: "b" } }
+    print("after")
+}
+
+// expect: drop a
+// expect: drop b
+// panic: hook a

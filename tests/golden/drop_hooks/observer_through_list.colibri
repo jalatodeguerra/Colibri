@@ -1,0 +1,18 @@
+// allow: unused
+// An observer reached through a list element.
+class Res { name: str }
+impl Drop for Res {
+    fn drop(self) {
+        print("drop {self.name}")
+        panic("hook {self.name}")
+    }
+}
+
+fn main() {
+    let mut xs = [Res { name: "a" }]
+    xs = []
+    print("after")
+}
+
+// expect: drop a
+// panic: hook a
