@@ -449,6 +449,127 @@ impl Kern {
     }
 }
 
+/// Calls `$body` with `$f`, the function of one `int` that a one-parameter body with a direct
+/// kernel stands for, so that the loop around it is compiled for that function alone and the
+/// element loop has nothing to dispatch on. `None` when the body has no such kernel.
+macro_rules! int_kernel {
+    ($leaf:expr, $f:ident, $body:expr) => {
+        match $leaf.kern {
+            Kern::BinK {
+                op: KOp::Add,
+                a: 0,
+                k,
+            } if $leaf.nparams == 1 => {
+                let $f = move |x: i64| x.checked_add(k);
+                Some($body)
+            }
+            Kern::BinK {
+                op: KOp::Mul,
+                a: 0,
+                k,
+            } if $leaf.nparams == 1 => {
+                let $f = move |x: i64| x.checked_mul(k);
+                Some($body)
+            }
+            Kern::BinK {
+                op: KOp::Div,
+                a: 0,
+                k,
+            } if $leaf.nparams == 1 => {
+                let $f = move |x: i64| Some(x.wrapping_div(k));
+                Some($body)
+            }
+            Kern::BinK {
+                op: KOp::Rem,
+                a: 0,
+                k,
+            } if $leaf.nparams == 1 => {
+                let $f = move |x: i64| Some(x.wrapping_rem(k));
+                Some($body)
+            }
+            Kern::CmpK {
+                op: KOp::Id,
+                a: 0,
+                ne,
+                k2,
+                ..
+            } if $leaf.nparams == 1 => {
+                let $f = move |x: i64| Some(i64::from((x == k2) != ne));
+                Some($body)
+            }
+            Kern::CmpK {
+                op: KOp::Add,
+                a: 0,
+                k,
+                ne,
+                k2,
+            } if $leaf.nparams == 1 => {
+                let $f = move |x: i64| Some(i64::from((x.checked_add(k)? == k2) != ne));
+                Some($body)
+            }
+            Kern::CmpK {
+                op: KOp::Mul,
+                a: 0,
+                k,
+                ne,
+                k2,
+            } if $leaf.nparams == 1 => {
+                let $f = move |x: i64| Some(i64::from((x.checked_mul(k)? == k2) != ne));
+                Some($body)
+            }
+            Kern::CmpK {
+                op: KOp::Div,
+                a: 0,
+                k,
+                ne,
+                k2,
+            } if $leaf.nparams == 1 => {
+                let $f = move |x: i64| Some(i64::from((x.wrapping_div(k) == k2) != ne));
+                Some($body)
+            }
+            Kern::CmpK {
+                op: KOp::Rem,
+                a: 0,
+                k,
+                ne,
+                k2,
+            } if $leaf.nparams == 1 => {
+                let $f = move |x: i64| Some(i64::from((x.wrapping_rem(k) == k2) != ne));
+                Some($body)
+            }
+            _ => None,
+        }
+    };
+}
+
+/// `map` over a list of ints with `f`; `None` when an element is not an `int` or `f` abandons.
+#[inline(always)]
+fn map_ints(items: &[Value], f: impl Fn(i64) -> Option<i64>) -> Option<Vec<Value>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::Int(x) = item else {
+            return None;
+        };
+        out.push(Value::Int(f(*x)?));
+    }
+    Some(out)
+}
+
+/// `filter` over a list of ints by `f`, whose result is the truth of the predicate.
+#[inline(always)]
+fn filter_ints(items: &[Value], f: impl Fn(i64) -> Option<i64>) -> Option<Vec<Value>> {
+    let mut out = Vec::new();
+    for item in items {
+        let Value::Int(x) = item else {
+            return None;
+        };
+        if f(*x)? != 0 {
+            out.push(Value::Int(*x));
+        }
+    }
+    Some(out)
+}
+
 /// The typed form of a leaf body.
 #[derive(Debug)]
 pub(crate) struct Leaf {
@@ -1182,6 +1303,25 @@ impl Leaf {
         }
     }
 
+    /// `map` over `items` when the body is one `int` kernel of an `int`: the outer `None` when it
+    /// is not, the inner `None` when the run is abandoned.
+    #[inline(always)]
+    fn map_ints_fast(&self, items: &[Value]) -> Option<Option<Vec<Value>>> {
+        if self.ret != Ret::Int {
+            return None;
+        }
+        int_kernel!(self, f, map_ints(items, f))
+    }
+
+    /// `filter` over `items`, as [`Leaf::map_ints_fast`], for a predicate.
+    #[inline(always)]
+    fn filter_ints_fast(&self, items: &[Value]) -> Option<Option<Vec<Value>>> {
+        if self.ret != Ret::Bool {
+            return None;
+        }
+        int_kernel!(self, f, filter_ints(items, f))
+    }
+
     /// Loads parameter `p` from the element: `None` when the element is not what the body reads.
     #[inline(always)]
     fn load<'a, const N: usize>(
@@ -1412,6 +1552,14 @@ impl Machine {
             let mut calls = 0u64;
             let result = match which {
                 Builtin::ListMap => {
+                    if let Some(done) = leaf.map_ints_fast(items) {
+                        calls = items.len() as u64;
+                        return Some((
+                            LeafResult::Value(Value::List(ListObj::new(done?))),
+                            calls,
+                            extra,
+                        ));
+                    }
                     let mut out = Vec::with_capacity(items.len());
                     for item in items {
                         let st = leaf.load(0, item, r)?;
@@ -1422,6 +1570,14 @@ impl Machine {
                     LeafResult::Value(Value::List(ListObj::new(out)))
                 }
                 Builtin::ListFilter => {
+                    if let Some(done) = leaf.filter_ints_fast(items) {
+                        calls = items.len() as u64;
+                        return Some((
+                            LeafResult::Value(Value::List(ListObj::new(done?))),
+                            calls,
+                            extra,
+                        ));
+                    }
                     let mut out = Vec::new();
                     for item in items {
                         let st = leaf.load(0, item, r)?;
@@ -1795,5 +1951,39 @@ mod tests {
         // Too small a file for the program: the loop declines before it runs anything.
         let mut r = [0i64; SMALL_REGS];
         assert!(Machine::leaf_loop_with(&list, &wide, Builtin::ListMap, None, &mut r).is_none());
+    }
+
+    /// The hoisted `int` loops abandon on an element of another shape, and on the first overflow.
+    #[test]
+    fn the_int_loops_abandon_on_another_element_or_an_overflow() {
+        let ints = [Value::Int(1), Value::Int(i64::MAX), Value::Int(3)];
+        let mixed = [Value::Int(1), Value::Float(2.0), Value::Int(3)];
+        let leaf = |b| leaf_of(b).expect("a leaf");
+        let map = leaf("xs.map(fn(x) => x * 2)");
+        assert_eq!(map.map_ints_fast(&ints[..1]).unwrap().unwrap().len(), 1);
+        assert!(map.map_ints_fast(&ints).unwrap().is_none(), "overflow");
+        assert!(map.map_ints_fast(&mixed).unwrap().is_none(), "a float");
+        let flt = leaf("xs.filter(fn(x) => x % 3 == 0)");
+        assert!(flt.filter_ints_fast(&ints).unwrap().is_some());
+        assert!(flt.filter_ints_fast(&mixed).unwrap().is_none(), "a float");
+        let flt = leaf("xs.filter(fn(x) => x + 1 == 4)");
+        assert!(flt.filter_ints_fast(&ints).unwrap().is_none(), "overflow");
+        // Another shape of body, or a result of another kind: no hoisted loop.
+        assert!(
+            leaf("xs.map(fn(x) => x * 2 + 1)")
+                .map_ints_fast(&ints)
+                .is_none()
+        );
+        assert!(
+            leaf("xs.map(fn(x) => x % 3 == 0)")
+                .map_ints_fast(&ints)
+                .is_none()
+        );
+        assert!(map.filter_ints_fast(&ints).is_none());
+        let kept = leaf("xs.filter(fn(x) => x != 1)")
+            .filter_ints_fast(&ints)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.len(), 2);
     }
 }
