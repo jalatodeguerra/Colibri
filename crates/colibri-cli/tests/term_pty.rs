@@ -218,6 +218,8 @@ fn flags(t: &libc::termios) -> Flags {
 
 /// What differs between two modes, as text; empty when they are the same in every flag and
 /// control character.
+// `tcflag_t` is `u32` on Linux and `u64` on macOS, so the casts below are needed on one of them.
+#[allow(clippy::unnecessary_cast)]
 fn mode_diff(a: &libc::termios, b: &libc::termios) -> String {
     let mut diff = String::new();
     for (name, x, y) in [
