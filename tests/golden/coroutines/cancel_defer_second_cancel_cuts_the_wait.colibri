@@ -1,18 +1,16 @@
-let never = Signal()
-
 fn work() {
     defer print("third")
     defer {
         print("second start")
-        wait_for(never)
+        wait(0.5)
         print("second end")
     }
     defer {
         print("first start")
-        wait_for(never)
+        wait(0.5)
         print("first end")
     }
-    wait_for(never)
+    wait(0.5)
 }
 
 fn main() {

@@ -1,5 +1,3 @@
-let never = Signal()
-
 class Door { open: bool = false }
 
 fn work(c: Channel[int], s: Signal, d: Door) {
@@ -19,7 +17,7 @@ fn work(c: Channel[int], s: Signal, d: Door) {
         t.join()
         print("joined")
     }
-    wait_for(never)
+    wait(0.5)
 }
 
 fn main() {

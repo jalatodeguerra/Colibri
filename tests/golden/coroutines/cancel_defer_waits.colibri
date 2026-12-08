@@ -1,12 +1,10 @@
-let never = Signal()
-
 fn work() {
     defer {
         print("defer start")
         wait(0.003125)
         print("defer end")
     }
-    wait_for(never)
+    wait(0.5)
 }
 
 fn main() {
