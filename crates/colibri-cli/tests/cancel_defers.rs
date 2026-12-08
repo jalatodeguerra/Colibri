@@ -69,6 +69,7 @@ fn run_parent(dir: &Path, exit: i32, parent: &str) -> String {
         colibri_command().args(["run", file.to_str().unwrap()]),
         std::time::Duration::from_secs(120),
     );
+    let _ = fs::remove_dir_all(dir);
     assert!(
         out.status.success(),
         "{}{}",
