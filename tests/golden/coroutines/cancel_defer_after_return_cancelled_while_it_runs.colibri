@@ -1,0 +1,31 @@
+class Slot { co: Coroutine[()]? = none }
+
+fn cancel_once(slot: Slot) {
+    slot.co.expect("handle").cancel()
+}
+
+fn work(slot: Slot) {
+    defer {
+        print("cleanup start")
+        // Starting a coroutine runs it at once, on top of this one: its cancel finds this
+        // coroutine running, in its `defer`. It is held, and the wait that follows is not cut.
+        go cancel_once(slot)
+        print("cancel sent")
+        wait(0.125)
+        print("cleanup end")
+    }
+    wait(0.015625)
+    print("work done")
+}
+
+fn main() {
+    let slot = Slot {}
+    slot.co = some(go work(slot))
+    print("{slot.co.expect("handle").join_result()}")
+}
+
+// expect: work done
+// expect: cleanup start
+// expect: cancel sent
+// expect: cleanup end
+// expect: ok(())

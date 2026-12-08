@@ -24,6 +24,12 @@ pub(crate) enum FrameKind {
     HostShim,
 }
 
+/// Whether one of `frames` stands inside the body of a `defer` (`VmFiber::in_deferred_code`),
+/// for a caller that holds another part of the fiber borrowed.
+pub(crate) fn frames_in_deferred_code(frames: &[Frame]) -> bool {
+    frames.iter().any(|f| f.chunk.in_defer(f.pc))
+}
+
 /// One call. A frame's registers are `regs[base .. base + chunk.nregs]`; its parameters are the
 /// first `chunk.nparams` of them, which overlap the caller's argument temporaries.
 #[derive(Debug)]
@@ -134,6 +140,14 @@ impl VmFiber {
                         && info.memory.is_none()
                         && info.message == colibri_core::cancel::CANCELLED_MESSAGE)
             })
+    }
+
+    /// Whether a frame of this fiber is inside the body of a `defer`: the coroutine is running
+    /// deferred code, whatever made it run (a normal exit, a `return`, a panic, a cancel), or
+    /// code that deferred code called. Walks the frames, so it is for the rare moments that ask
+    /// (a cancel arrives); the code of a program has no cost for it.
+    pub(crate) fn in_deferred_code(&self) -> bool {
+        frames_in_deferred_code(&self.frames)
     }
 
     /// Takes the failure the pad of frame `idx` is running for.

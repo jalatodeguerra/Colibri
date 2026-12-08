@@ -1266,6 +1266,7 @@ mod tests {
             consts: Box::new([]),
             sites: Box::new([]),
             unwind: Box::new([]),
+            defers: Box::new([]),
             nregs: 1,
             nparams: 0,
             hidden: false,

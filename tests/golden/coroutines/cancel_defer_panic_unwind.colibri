@@ -1,0 +1,20 @@
+fn work() {
+    defer {
+        print("cleanup start")
+        wait(0.125)
+        print("cleanup end")
+    }
+    panic("boom")
+}
+
+fn main() {
+    let h = go work()
+    wait(0.03125)
+    h.cancel()
+    print("{h.join_result()}")
+}
+
+// The cleanup of a panic is not cut by one cancel either; the coroutine still ends with its panic.
+// expect: cleanup start
+// expect: cleanup end
+// expect: err(the coroutine `work` panicked: boom)

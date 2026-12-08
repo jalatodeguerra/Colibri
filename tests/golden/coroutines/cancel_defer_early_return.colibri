@@ -1,0 +1,32 @@
+fn find(items: List[int], want: int) -> bool {
+    defer {
+        print("closing")
+        wait(0.125)
+        print("closed")
+    }
+    for x in items {
+        if x == want {
+            return true
+        }
+    }
+    return false
+}
+
+fn work() -> bool {
+    let found = find([1, 2, 3], 2)
+    print("found {found}")
+    return found
+}
+
+fn main() {
+    let h = go work()
+    wait(0.03125)
+    h.cancel()
+    print("{h.join_result()}")
+}
+
+// An early `return` runs the `defer` too: a cancel that arrives while it waits does not cut it.
+// expect: closing
+// expect: closed
+// expect: found true
+// expect: ok(true)

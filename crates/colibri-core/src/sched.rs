@@ -335,6 +335,7 @@ impl Scheduler {
         id: u64,
         fiber: &mut FiberState,
         wake: Wake,
+        in_defers: impl FnOnce() -> bool,
     ) -> Result<(), Cancelled> {
         let Some(idx) = self.find(id) else {
             return Err(Cancelled);
@@ -344,18 +345,34 @@ impl Scheduler {
         // interrupted by it; each further cancel cuts one pause (the one that waits, or the next
         // one if the coroutine is running), which ends that deferred block, and the unwinding
         // goes on to the next `defer`. A cancel that insists (`insisting`) cuts every one.
+        //
+        // A coroutine that is not cancelled yet but runs deferred code (a normal exit, a
+        // `return`, a panic) is in the same position: its first cancel is only held (it stays
+        // counted in `cancel_requests`) while the pause is in deferred code, so the cleanup
+        // finishes; a further one cuts the pause and starts the cancellation. A held cancel
+        // takes effect at the first pause outside deferred code.
+        let insisting = self.insisting;
         let requests = &mut self.entries[idx].cancel_requests;
-        let requested = *requests > 0;
-        if requested {
-            *requests -= 1;
-        }
         if fiber.cancelling {
-            if requested || !DEFERS_PAUSE || self.insisting {
+            if *requests > 0 {
+                *requests -= 1;
                 return Err(Cancelled);
             }
-        } else if requested {
-            fiber.cancelling = true;
-            return Err(Cancelled);
+            if !DEFERS_PAUSE || insisting {
+                return Err(Cancelled);
+            }
+        } else if *requests > 0 {
+            let deferred = DEFERS_PAUSE && !insisting && in_defers();
+            if deferred && *requests == 1 {
+                // Held: the pause goes on, the cancel waits for the end of the deferred code.
+            } else {
+                // Taken: one cancel, or two when the first was held in deferred code and this
+                // pause is in it too (the one that started the cancellation, and the one that
+                // cuts this pause).
+                *requests -= if deferred { 2 } else { 1 };
+                fiber.cancelling = true;
+                return Err(Cancelled);
+            }
         }
         match &wake {
             Wake::Signal(s) => self.signals.entry(*s).or_default().push(id),

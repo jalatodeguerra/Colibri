@@ -33,7 +33,7 @@ use colibri_core::value::Value;
 use colibri_syntax::Span;
 
 use crate::bytecode::{Chunk, JoinKind, PauseKind, Site};
-use crate::fiber::{CoEntry, CoStart, VmFiber};
+use crate::fiber::{CoEntry, CoStart, VmFiber, frames_in_deferred_code};
 use crate::host_async::{Called, HostDest};
 use crate::machine::Machine;
 use crate::run::Exit;
@@ -139,6 +139,14 @@ impl FiberSlab {
             self.pool.push(fiber);
         }
         self.free(slot);
+    }
+
+    /// The fiber of a paused coroutine, without taking it out.
+    pub fn peek(&self, slot: u32) -> Option<&VmFiber> {
+        match self.slots.get(slot as usize)? {
+            FiberSlot::Stored(f) => Some(&**f),
+            _ => None,
+        }
     }
 
     /// The fibers of the paused coroutines.
@@ -663,10 +671,13 @@ impl Machine {
             // not know of would be lost by a pause.
             return Err(self.internal(fiber, span, "a coroutine paused inside a native call"));
         }
+        let frames = &fiber.frames;
         if self
             .core
             .sched
-            .prepare_suspend(id, &mut fiber.state, wake)
+            .prepare_suspend(id, &mut fiber.state, wake, || {
+                frames_in_deferred_code(frames)
+            })
             .is_err()
         {
             return Err(Ctl::Cancel);

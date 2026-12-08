@@ -1,0 +1,34 @@
+fn close(name: str) {
+    defer {
+        print("{name} release start")
+        wait(0.125)
+        print("{name} release end")
+    }
+    print("{name} flush")
+}
+
+fn work() {
+    defer {
+        print("outer start")
+        close("inner")
+        print("outer end")
+    }
+    print("work done")
+}
+
+fn main() {
+    let h = go work()
+    wait(0.03125)
+    h.cancel()
+    print("{h.join_result()}")
+}
+
+// The `defer` of a function that deferred code calls is deferred code too: the cancel waits
+// for all of it.
+// expect: work done
+// expect: outer start
+// expect: inner flush
+// expect: inner release start
+// expect: inner release end
+// expect: outer end
+// expect: ok(())

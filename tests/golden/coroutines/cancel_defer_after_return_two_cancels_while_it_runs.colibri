@@ -1,0 +1,39 @@
+class Slot { co: Coroutine[()]? = none }
+
+fn cancel_twice(slot: Slot) {
+    let h = slot.co.expect("handle")
+    h.cancel()
+    h.cancel()
+}
+
+fn work(slot: Slot) {
+    defer {
+        print("older start")
+        wait(0.0625)
+        print("older end")
+    }
+    defer {
+        print("cleanup start")
+        go cancel_twice(slot)
+        print("cancels sent")
+        wait(0.125)
+        print("not reached")
+    }
+    wait(0.015625)
+    print("work done")
+}
+
+fn main() {
+    let slot = Slot {}
+    slot.co = some(go work(slot))
+    print("{slot.co.expect("handle").join_result()}")
+}
+
+// The first cancel is held while the coroutine runs its `defer`, the second cuts the pause; the
+// older `defer` is not cut by anything.
+// expect: work done
+// expect: cleanup start
+// expect: cancels sent
+// expect: older start
+// expect: older end
+// expect: err(the coroutine `work` was cancelled)

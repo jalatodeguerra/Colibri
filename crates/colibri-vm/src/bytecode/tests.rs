@@ -34,6 +34,7 @@ fn test_chunk(ops: Vec<Op>) -> Chunk {
         consts: Box::new([]),
         sites: Box::new([]),
         unwind: Box::new([]),
+        defers: Box::new([]),
         nregs: 2,
         nparams: 0,
         hidden: false,

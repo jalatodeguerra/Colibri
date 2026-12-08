@@ -63,6 +63,10 @@ pub struct Chunk {
     /// Landing pads, sorted by `start`: a panic at an instruction inside `[start, end)` continues
     /// at `pad` (vm-plan §2.4). An instruction outside every range has nothing to clean up.
     pub unwind: Box<[UnwindEntry]>,
+    /// The instructions of the `defer` bodies, as `[start, end)` ranges (inlined at the normal
+    /// exits, and in the landing pads): while a frame is at one, its coroutine is running
+    /// deferred code. Read when a cancel arrives (`Chunk::in_defer`); nothing runs for it.
+    pub defers: Box<[(u32, u32)]>,
     /// Registers of one frame: the locals, then the most temporaries alive at once.
     pub nregs: u16,
     pub nparams: u16,
@@ -98,6 +102,12 @@ pub struct DebugInfo {
 }
 
 impl Chunk {
+    /// Whether a frame of this chunk whose saved `pc` (the next instruction, so the one it is
+    /// executing is `pc - 1`) is inside the body of a `defer`.
+    pub fn in_defer(&self, pc: u32) -> bool {
+        self.defers.iter().any(|&(s, e)| s < pc && pc <= e)
+    }
+
     /// The statement table (empty unless compiled in debug mode).
     pub fn stmts(&self) -> &[(u32, Span)] {
         self.debug.as_ref().map_or(&[], |d| &d.stmts)

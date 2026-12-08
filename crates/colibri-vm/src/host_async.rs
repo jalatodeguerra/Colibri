@@ -23,7 +23,7 @@ use colibri_core::sched::{Drive, Wake};
 use colibri_core::value::Value;
 use colibri_syntax::Span;
 
-use crate::fiber::VmFiber;
+use crate::fiber::{VmFiber, frames_in_deferred_code};
 use crate::machine::Machine;
 use crate::run::Exit;
 use crate::stacks::{self, Parked, Step};
@@ -300,10 +300,13 @@ impl Machine {
     /// Parks the coroutine's host function until `wake`; `Err` if the coroutine is cancelled
     /// (before or while parked).
     fn park_host(&mut self, fiber: &mut VmFiber, id: u64, wake: Wake) -> Result<(), ()> {
+        let frames = &fiber.frames;
         if self
             .core
             .sched
-            .prepare_suspend(id, &mut fiber.state, wake)
+            .prepare_suspend(id, &mut fiber.state, wake, || {
+                frames_in_deferred_code(frames)
+            })
             .is_err()
         {
             return Err(());
