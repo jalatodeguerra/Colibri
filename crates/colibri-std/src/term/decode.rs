@@ -232,6 +232,29 @@ fn escape(buf: &[u8], flush: bool) -> Next {
             Some(next) => next,
             None => lone(),
         },
+        // `Esc Esc`: Alt before a sequence (`Esc Esc [ A` is Alt-Up), or Alt-Esc when nothing
+        // follows. Only that one level is looked into: a run of escapes is a run of `Esc` keys,
+        // not a recursion as deep as the run.
+        0x1b => match buf.get(2) {
+            None if flush => Next::Event(
+                2,
+                Event::Key(Key {
+                    alt: true,
+                    ..Key::plain(KeyCode::Esc)
+                }),
+            ),
+            None => need(true),
+            Some(b'[' | b'O') => match escape(&buf[1..], false) {
+                Next::Event(n, Event::Key(mut k)) => {
+                    k.alt = true;
+                    Next::Event(n + 1, Event::Key(k))
+                }
+                Next::Event(n, other) => Next::Event(n + 1, other),
+                Next::Skip(n) => Next::Skip(n + 1),
+                Next::Need(_) => lone(),
+            },
+            Some(_) => key(1, KeyCode::Esc),
+        },
         _ => {
             // `Esc` before a key: that key with Alt. What follows is looked at without `flush`:
             // when the wait is over, an `Esc` that is not followed by a whole key is a key press
@@ -243,13 +266,6 @@ fn escape(buf: &[u8], flush: bool) -> Next {
                 }
                 Next::Event(n, other) => Next::Event(n + 1, other),
                 Next::Skip(n) => Next::Skip(n + 1),
-                Next::Need(_) if flush && buf == [0x1b, 0x1b] => Next::Event(
-                    2,
-                    Event::Key(Key {
-                        alt: true,
-                        ..Key::plain(KeyCode::Esc)
-                    }),
-                ),
                 Next::Need(_) => lone(),
             }
         }
@@ -664,6 +680,14 @@ mod tests {
             decode(b"\x1b\x1b", true),
             Next::Event(2, with(KeyCode::Esc, false, true, false))
         );
+        // An `Esc` before Alt and a key is a key of its own.
+        assert_eq!(
+            all(b"\x1b\x1bx"),
+            vec![
+                k(KeyCode::Esc),
+                with(KeyCode::Char('x'), false, true, false)
+            ]
+        );
         // A split Alt-é waits for its second byte.
         assert_eq!(
             needs(&[0x1b, 0xc3]),
@@ -987,6 +1011,32 @@ mod tests {
         assert_eq!(
             all(b"\x1b[1\x1b[A"),
             vec![k(KeyCode::Esc), ch('['), ch('1'), k(KeyCode::Up)]
+        );
+    }
+
+    /// A long run of escapes (a pipe, keys that piled up) is that many `Esc` keys, decoded one
+    /// at a time without looking deeper than the next two bytes: it is not a recursion as deep
+    /// as the run, which would overflow the stack.
+    #[test]
+    fn a_long_run_of_escapes_is_escape_keys_one_at_a_time() {
+        let run = vec![0x1bu8; 1_000_000];
+        assert_eq!(decode(&run, false), Next::Event(1, k(KeyCode::Esc)));
+        assert_eq!(
+            decode(&run[..2], false),
+            Next::Need(Need {
+                resolves_alone: true
+            })
+        );
+        let mut tail = vec![0x1bu8; 5];
+        tail.extend_from_slice(b"[A");
+        assert_eq!(
+            all(&tail),
+            vec![
+                k(KeyCode::Esc),
+                k(KeyCode::Esc),
+                k(KeyCode::Esc),
+                with(KeyCode::Up, false, true, false),
+            ]
         );
     }
 
