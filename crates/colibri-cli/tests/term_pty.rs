@@ -66,16 +66,17 @@ impl Pty {
     fn start(name: &str, source: &str) -> Pty {
         let path = script(name, source);
         let (mut master, mut slave) = (0, 0);
-        let size = window(80, 24);
+        let mut size = window(80, 24);
         // SAFETY: `openpty` fills in the two descriptors; the others are null (no name, and the
-        // terminal's default mode, which is what a new terminal starts with).
+        // terminal's default mode, which is what a new terminal starts with) or a live local.
+        // (The mode and size are `*const` on Linux and `*mut` on macOS: `*mut` fits both.)
         let made = unsafe {
             libc::openpty(
                 &mut master,
                 &mut slave,
                 std::ptr::null_mut(),
-                std::ptr::null(),
-                &size,
+                std::ptr::null_mut(),
+                &raw mut size,
             )
         };
         assert_eq!(made, 0, "openpty: {}", std::io::Error::last_os_error());
