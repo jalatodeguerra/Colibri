@@ -2135,7 +2135,7 @@ const TERM: Table = &[
     ),
     (
         "raw",
-        "Puts the terminal in raw mode and returns the `Raw` that holds it: no echo, no line editing (a key arrives as it is pressed), no keys that raise signals (Ctrl-C, Ctrl-Z and Ctrl-\\ are keys: the program must quit by itself), no flow control (Ctrl-S and Ctrl-Q are keys), `\\r` is not turned into `\\n`. Output processing stays on, so `\\n` is still a line break (a raw program writes lines with `print` as usual). Calls nest: only the outermost `Raw` gives the mode back. `Error.NotATerminal` when standard input is not a terminal. On Windows the console is asked for virtual terminal input, so a key arrives as the same bytes as on Unix, and for virtual terminal processing of the output, so that escape sequences written work.",
+        "Puts the terminal in raw mode and returns the `Raw` that holds it: no echo, no line editing (a key arrives as it is pressed), no keys that raise signals (Ctrl-C, Ctrl-Z and Ctrl-\\ are keys: the program must quit by itself), no flow control (Ctrl-S and Ctrl-Q are keys), `\\r` is not turned into `\\n`. Output processing stays on, so `\\n` is still a line break (a raw program writes lines with `print` as usual). Calls nest: only the outermost `Raw` gives the mode back. `Error.NotATerminal` when standard input is not a terminal, and in a thread task (a task's input is its own, not the terminal: take raw mode and read events on the main thread). On Windows the console is asked for virtual terminal input, so a key arrives as the same bytes as on Unix, and for virtual terminal processing of the output, so that escape sequences written work.",
     ),
     (
         "read_event",

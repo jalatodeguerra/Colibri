@@ -182,12 +182,12 @@ What a key is. A character is `Char(c)` as typed (`Char('a')`, `Char('A')` where
 - `Down`: The Down arrow.
 - `Left`: The Left arrow.
 - `Right`: The Right arrow.
-- `Home`: Home.
-- `End`: End.
-- `PageUp`: Page Up.
-- `PageDown`: Page Down.
-- `Insert`: Insert.
-- `Delete`: Delete.
+- `Home`: The Home key.
+- `End`: The End key.
+- `PageUp`: The Page Up key.
+- `PageDown`: The Page Down key.
+- `Insert`: The Insert key.
+- `Delete`: The Delete key.
 - `F`: A function key: `F(1)` to `F(35)` (terminals send F1 to F20; the Kitty protocol names more).
 
 ### `Key`
@@ -270,7 +270,7 @@ Needs the `os` capability.
 fn raw() -> Result[Raw]
 ```
 
-Puts the terminal in raw mode and returns the `Raw` that holds it: no echo, no line editing (a key arrives as it is pressed), no keys that raise signals (Ctrl-C, Ctrl-Z and Ctrl-\ are keys: the program must quit by itself), no flow control (Ctrl-S and Ctrl-Q are keys), `\r` is not turned into `\n`. Output processing stays on, so `\n` is still a line break (a raw program writes lines with `print` as usual). Calls nest: only the outermost `Raw` gives the mode back. `Error.NotATerminal` when standard input is not a terminal. On Windows the console is asked for virtual terminal input, so a key arrives as the same bytes as on Unix, and for virtual terminal processing of the output, so that escape sequences written work.
+Puts the terminal in raw mode and returns the `Raw` that holds it: no echo, no line editing (a key arrives as it is pressed), no keys that raise signals (Ctrl-C, Ctrl-Z and Ctrl-\ are keys: the program must quit by itself), no flow control (Ctrl-S and Ctrl-Q are keys), `\r` is not turned into `\n`. Output processing stays on, so `\n` is still a line break (a raw program writes lines with `print` as usual). Calls nest: only the outermost `Raw` gives the mode back. `Error.NotATerminal` when standard input is not a terminal, and in a thread task (a task's input is its own, not the terminal: take raw mode and read events on the main thread). On Windows the console is asked for virtual terminal input, so a key arrives as the same bytes as on Unix, and for virtual terminal processing of the output, so that escape sequences written work.
 
 Needs the `os` capability.
 
