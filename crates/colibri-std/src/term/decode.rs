@@ -1468,6 +1468,11 @@ mod tests {
     #[test]
     fn the_other_reports_of_the_terminal_are_other_replies() {
         assert_eq!(one(b"\x1b[0n"), reply(Reply::Other("\x1b[0n".into())));
+        // A device attributes reply without the `?` that VT100 and VT220 put there.
+        assert_eq!(
+            one(b"\x1b[62;22c"),
+            reply(Reply::Other("\x1b[62;22c".into()))
+        );
         assert_eq!(
             one(b"\x1b[8;24;80t"),
             reply(Reply::Other("\x1b[8;24;80t".into()))
