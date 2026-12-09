@@ -936,9 +936,17 @@ fn discard_input(cx: &mut Ctx) {
     // The reader is out of its read while this lives, so that nothing it took from the
     // terminal before the flush is put in the feed after it.
     let _paused = pause_input();
+    // From the background the terminal's queue holds the keys of the job in front, and a
+    // flush is a change of the terminal that the system stops this process for (SIGTTOU).
+    #[cfg(unix)]
+    if sys::in_foreground() {
+        sys::flush_input();
+    }
+    #[cfg(windows)]
     sys::flush_input();
     pump.feed.discard_unread();
-    queue().clear();
+    // Only input: a resize or a continue that a query read ahead is no key, and is still told.
+    queue().retain(|event| matches!(event, Event::Resize(..) | Event::Resumed));
 }
 
 // --- events -----------------------------------------------------------------------------------

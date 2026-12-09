@@ -1961,3 +1961,80 @@ fn main() {
     pty.until("again front=true\n");
     pty.status_until("exited 0");
 }
+
+#[test]
+fn discard_input_in_the_background_leaves_the_terminal_alone_and_does_not_stop_the_program() {
+    // Flushing the terminal's queue is a change of the terminal: from the background the system
+    // would stop the program for it (SIGTTOU), and the keys there are the shell's.
+    let mut pty = Pty::start_under_shell(
+        "discard_background",
+        &with_show(
+            r#"fn main() {
+    let guard = term.raw().expect("raw mode")
+    print("ready")
+    print(show(term.read_event().expect("an event")))
+    let front = term.suspend().expect("suspend")
+    term.discard_input()
+    print("discarded front={front}")
+    print(show(term.read_event().expect("an event")))
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.status_until("started");
+    pty.until("ready\n");
+    pty.send(b"s");
+    pty.status_until("stopped");
+    pty.tell_shell("bg");
+    pty.status_until("continued");
+    pty.until("discarded front=false\n");
+    assert!(
+        pty.status_pending()
+            .iter()
+            .all(|l| !l.starts_with("stopped")),
+        "stopped again in the background"
+    );
+    pty.tell_shell("cont");
+    pty.until("resumed\n");
+    pty.status_until("exited 0");
+}
+
+#[test]
+fn discard_input_keeps_a_resize_that_a_query_read_ahead() {
+    // Only input is dropped: a resize that came while a query waited, and that the query kept
+    // for the program, is still told.
+    let mut pty = Pty::start(
+        "discard_keeps_resize",
+        &with_show(
+            r#"fn main() {
+    let guard = term.raw().expect("raw mode")
+    print("ready")
+    let replies = term.query("\u{1b}[?2026$p", 30.0).expect("a query")
+    print("replies {replies}")
+    term.discard_input()
+    print("discarded")
+    print(show(term.read_event().expect("an event")))
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.until("ready\n");
+    pty.until(&format!("\u{1b}[?2026$p{DA1_QUERY}"));
+    pty.resize(100, 30);
+    // Not needed for the test to pass: it gives the program's watcher time to see the resize
+    // before the replies end the query, so that the resize is in what the query read ahead
+    // (otherwise it is told later anyway, and this test checks less).
+    std::thread::sleep(Duration::from_millis(200));
+    pty.send(b"k\x1b[?2026;1$y\x1b[?62c");
+    pty.until("replies [Mode(2026, 1)]\n");
+    let lines = pty.until("discarded\n").matches('\n').count();
+    pty.send(b"z");
+    // The first event after the discard.
+    let seen = pty.until_count("\n", lines + 1);
+    let after = &seen[seen.find("discarded\n").unwrap()..];
+    assert_eq!(after, "discarded\nresize 100x30\n");
+    assert!(!seen.contains("key Char('k')"), "{seen:?}");
+    assert!(pty.wait().success());
+}
