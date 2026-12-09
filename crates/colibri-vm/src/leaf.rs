@@ -43,7 +43,7 @@ enum K {
 
 /// What a parameter must hold for the program to run, and how it is loaded.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Param {
+pub(crate) enum Param {
     /// Not used by an operation: any value.
     Any,
     Int,
@@ -54,7 +54,7 @@ enum Param {
 
 /// What the program returns.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Ret {
+pub(crate) enum Ret {
     Int,
     Float,
     Bool,
@@ -69,7 +69,7 @@ enum Ret {
 
 /// One instruction of the typed form. Registers hold raw 64-bit slots.
 #[derive(Clone, Copy, Debug)]
-enum Ins {
+pub(crate) enum Ins {
     Const {
         d: u8,
         v: i64,
@@ -574,6 +574,9 @@ fn filter_ints(items: &[Value], f: impl Fn(i64) -> Option<i64>) -> Option<Vec<Va
 #[derive(Debug)]
 pub(crate) struct Leaf {
     code: Box<[Ins]>,
+    /// The native tier's loops for this leaf, made once the leaf is hot (`native/leaf_lower.rs`).
+    #[cfg(native_tier)]
+    pub(crate) jit: crate::native::leaf_lower::LeafJit,
     kern: Kern,
     nregs: u16,
     nparams: u8,
@@ -660,6 +663,54 @@ impl Kinds {
 }
 
 impl Leaf {
+    /// A leaf that only says what it takes and returns, with a program that returns its first
+    /// register: for tests whose "machine code" is Rust (no compiled body to load).
+    #[cfg(all(test, native_tier))]
+    pub(crate) fn stub(nparams: u8, params: [Param; 2], ret: Ret) -> Leaf {
+        let code = vec![Ins::Ret { s: 0 }];
+        Leaf {
+            jit: Default::default(),
+            kern: Kern::None,
+            code: code.into_boxed_slice(),
+            nregs: 2,
+            nparams,
+            params,
+            ret,
+            steps: 1,
+            max_body_steps: 0,
+        }
+    }
+
+    /// The program, for the native lowering.
+    #[cfg(native_tier)]
+    pub(crate) fn code(&self) -> &[Ins] {
+        &self.code
+    }
+
+    /// How many registers the program uses.
+    #[cfg(native_tier)]
+    pub(crate) fn nregs(&self) -> usize {
+        usize::from(self.nregs)
+    }
+
+    /// How many parameters the body has (1 or 2).
+    #[cfg(native_tier)]
+    pub(crate) fn nparams(&self) -> usize {
+        usize::from(self.nparams)
+    }
+
+    /// What each parameter must hold.
+    #[cfg(native_tier)]
+    pub(crate) fn params(&self) -> [Param; 2] {
+        self.params
+    }
+
+    /// What the body returns.
+    #[cfg(native_tier)]
+    pub(crate) fn ret(&self) -> Ret {
+        self.ret
+    }
+
     /// The typed form of the body of `chunk`, when it is a leaf.
     pub(crate) fn build(chunk: &Chunk) -> Option<Leaf> {
         let nparams = usize::from(chunk.nparams);
@@ -1112,6 +1163,8 @@ impl Leaf {
             heaviest[j] = here.checked_add(onward)?;
         }
         Some(Leaf {
+            #[cfg(native_tier)]
+            jit: Default::default(),
             kern: Kern::of(&code, ret),
             code: code.into_boxed_slice(),
             nregs: used_regs as u16,
@@ -1477,7 +1530,18 @@ impl Machine {
         } else {
             None
         };
-        let Some((result, calls, extra)) = Self::leaf_loop(&list, leaf, which, init) else {
+        // Hot leaves run in a loop of machine code (`native/leaf_lower.rs`), which abandons
+        // exactly where the loop below does; `None` there means "not applicable", and the loop
+        // below runs.
+        #[cfg(native_tier)]
+        let native = self.leaf_native(leaf, which, &list, init.as_ref());
+        #[cfg(not(native_tier))]
+        let native = None;
+        let ran = match native {
+            Some(ran) => ran,
+            None => Self::leaf_loop(&list, leaf, which, init),
+        };
+        let Some((result, calls, extra)) = ran else {
             return Ok(false);
         };
         let charged = calls
@@ -1507,7 +1571,7 @@ impl Machine {
 
     /// Runs `leaf` over the elements of `list` for `which`: the result, how many calls it made,
     /// and what the bodies' own steps charged. `None` when anything is unusual.
-    fn leaf_loop(
+    pub(crate) fn leaf_loop(
         list: &Rc<ListObj>,
         leaf: &Leaf,
         which: Builtin,
@@ -1657,34 +1721,39 @@ impl Machine {
     }
 }
 
-enum LeafResult {
+#[derive(Debug)]
+pub(crate) enum LeafResult {
     Value(Value),
     Option(Option<Value>),
+}
+
+/// The leaf of the one closure in `main` of a program whose `main` is `body` (for tests).
+#[cfg(test)]
+pub(crate) fn leaf_of_body(body: &str) -> Option<Leaf> {
+    use colibri_check::hir::FnId;
+    let src = format!(
+        "struct P {{ x: float, n: int, on: bool, name: str }}\nfn main() {{\n    let xs = [1, 2]\n    let ps = [P {{ x: 1.0, n: 2, on: true, name: \"a\" }}]\n    print({body})\n}}"
+    );
+    let (program, _) = crate::source::check_source(&src).expect("the program checks");
+    let env = crate::CompileEnv::for_program(&program);
+    let mut found = None;
+    for (i, f) in program.fns.iter().enumerate() {
+        if f.name.contains("closure in main") {
+            let chunk = crate::compile_body(&f.body, Some(FnId(i as u32)), &env).expect("compiles");
+            assert!(found.is_none(), "one closure in {body}");
+            found = Some(chunk.leaf);
+        }
+    }
+    found.expect("a closure")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use colibri_check::hir::FnId;
     use colibri_check::types::TypeId;
 
-    /// The leaf of the one closure in `main` of a program whose `main` is `body`.
     fn leaf_of(body: &str) -> Option<Leaf> {
-        let src = format!(
-            "struct P {{ x: float, n: int, on: bool, name: str }}\nfn main() {{\n    let xs = [1, 2]\n    let ps = [P {{ x: 1.0, n: 2, on: true, name: \"a\" }}]\n    print({body})\n}}"
-        );
-        let (program, _) = crate::source::check_source(&src).expect("the program checks");
-        let env = crate::CompileEnv::for_program(&program);
-        let mut found = None;
-        for (i, f) in program.fns.iter().enumerate() {
-            if f.name.contains("closure in main") {
-                let chunk =
-                    crate::compile_body(&f.body, Some(FnId(i as u32)), &env).expect("compiles");
-                assert!(found.is_none(), "one closure in {body}");
-                found = Some(chunk.leaf);
-            }
-        }
-        found.expect("a closure")
+        super::leaf_of_body(body)
     }
 
     fn kern_of(body: &str) -> Kern {

@@ -8,7 +8,8 @@
 //! # The rules this module keeps
 //!
 //! * **No layout assumptions.** Native code never reads or writes a `Value`, `Frame`, `Vec` or
-//!   `Rc`. A register is read and written only by the helpers of `helpers.rs`, which test the tag.
+//!   `Rc` (the one exception is `leaf_lower.rs`: the loops of leaf closures read and write the
+//!   scalar variants of `Value`, whose layout is `repr(u8)` and checked once, and no others). A register is read and written only by the helpers of `helpers.rs`, which test the tag.
 //!   What native code owns is [`NativeCtx`] (`repr(C)`, ours) and Cranelift variables.
 //! * **Scalars in variables.** A register whose kind the analysis proves ([`analysis`]) lives in a
 //!   Cranelift variable; it is written back to the frame only when native code leaves (an exit) or
@@ -34,6 +35,7 @@ mod helpers;
 mod jit;
 #[cfg(windows)]
 mod jit_win;
+pub(crate) mod leaf_lower;
 mod lower;
 
 use std::any::Any;
@@ -592,6 +594,9 @@ mod totals {
     pub static INSNS: AtomicU64 = AtomicU64::new(0);
     pub static FAST_CALLS: AtomicU64 = AtomicU64::new(0);
     pub static PANICKED: AtomicU64 = AtomicU64::new(0);
+    pub static LEAF_COMPILED: AtomicU64 = AtomicU64::new(0);
+    pub static LEAF_NATIVE: AtomicU64 = AtomicU64::new(0);
+    pub static JIT_MODULES: AtomicU64 = AtomicU64::new(0);
 
     pub fn add(s: &super::NativeStats) {
         COMPILED.fetch_add(s.compiled, Relaxed);
@@ -602,6 +607,9 @@ mod totals {
         INSNS.fetch_add(s.insns, Relaxed);
         FAST_CALLS.fetch_add(s.fast_calls, Relaxed);
         PANICKED.fetch_add(s.panicked, Relaxed);
+        LEAF_COMPILED.fetch_add(s.leaf_compiled, Relaxed);
+        LEAF_NATIVE.fetch_add(s.leaf_native, Relaxed);
+        JIT_MODULES.fetch_add(s.jit_modules, Relaxed);
     }
 }
 
@@ -630,6 +638,9 @@ pub fn native_totals() -> NativeStats {
             insns: totals::INSNS.load(Relaxed),
             fast_calls: totals::FAST_CALLS.load(Relaxed),
             panicked: totals::PANICKED.load(Relaxed),
+            leaf_compiled: totals::LEAF_COMPILED.load(Relaxed),
+            leaf_native: totals::LEAF_NATIVE.load(Relaxed),
+            jit_modules: totals::JIT_MODULES.load(Relaxed),
         }
     }
     #[cfg(not(feature = "native-test-env"))]
@@ -933,6 +944,27 @@ impl Machine {
         }
     }
 
+    /// The code module of the current generation, made when there is none. `None` when the
+    /// platform refuses (the tier is then off for good).
+    pub(crate) fn native_jit(&mut self) -> Option<Rc<jit::JitHandle>> {
+        if self.native.jit.is_none() {
+            let handle = colibri_core::mem::unaccounted(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(jit::JitHandle::new)).ok()
+            });
+            match handle {
+                Some(Ok(h)) => {
+                    self.native.stats.jit_modules += 1;
+                    self.native.jit = Some(Rc::new(h));
+                }
+                _ => {
+                    self.native.off = true;
+                    return None;
+                }
+            }
+        }
+        self.native.jit.clone()
+    }
+
     /// Whether `chunk` may be compiled at all.
     fn native_may_compile(&self, chunk: &Chunk) -> bool {
         chunk.verified_len != 0
@@ -974,18 +1006,7 @@ impl Machine {
             entries.push((pc, kinds));
         }
         let refused: Vec<u32> = previous.map_or_else(Vec::new, |p| p.refused.borrow().clone());
-        if self.native.jit.is_none() {
-            let handle = colibri_core::mem::unaccounted(|| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(jit::JitHandle::new)).ok()
-            });
-            match handle {
-                Some(Ok(h)) => self.native.jit = Some(Rc::new(h)),
-                _ => {
-                    self.native.off = true;
-                    return None;
-                }
-            }
-        }
+        self.native_jit()?;
         let handle = Rc::clone(self.native.jit.as_ref()?);
         let sigs: Vec<FnSig> = self
             .fns
