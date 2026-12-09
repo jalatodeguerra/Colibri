@@ -503,10 +503,11 @@ fn imp(b: &mut FunctionBuilder<'_>, s: &Signature) -> SigRef {
 /// A helper called only in a block that the code generator lays out of line (`mark_cold`: the
 /// slow path of a check, a failure) is not a call that the instruction makes when it runs: what
 /// it costs is the test in front of it. An instruction whose helpers are all of that kind is a
-/// `guard` (`check_hooks`: a load and a branch). It is not charged `PENALTY`, and it is not
-/// credited `SAVE` either (`GUARD`): the interpreter's own check is nearly as cheap, so it adds
-/// nothing to what compiling gains, and counting it as a scalar operation would pay for helpers
-/// that really run.
+/// `guard` (`check_hooks`: a load and a branch). It is not charged `PENALTY`. Compiled, it does
+/// save the interpreter's dispatch, about what a scalar operation saves, but for now it is
+/// credited nothing (`GUARD`): `PENALTY` understates the helpers of objects, and crediting `SAVE`
+/// to the checks of such a loop made `objs` compile and run 12% more instructions than the
+/// interpreter. `GUARD` is to go up when `PENALTY` is tuned, not before.
 #[derive(Clone, Copy, Default, Debug)]
 struct Worth {
     scalar_ops: u64,
