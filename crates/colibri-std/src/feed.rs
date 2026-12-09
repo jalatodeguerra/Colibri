@@ -879,6 +879,11 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert!(!producer.is_finished(), "no room: it waits");
         feed.discard_unread();
+        let limit = std::time::Instant::now() + Duration::from_secs(20);
+        while !producer.is_finished() && std::time::Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(producer.is_finished(), "the room made wakes the producer");
         producer.join().unwrap();
         assert_eq!(feed.take_all(), b"xy");
     }
