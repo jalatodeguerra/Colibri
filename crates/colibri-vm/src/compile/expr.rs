@@ -164,6 +164,12 @@ impl FnCompiler<'_> {
         let span = e.span;
         // Only the expression a statement hands straight to its local may use the fact.
         let persists = self.persist_dst.take() == Some(dst);
+        // The local this expression's value will overwrite, when it is the whole right-hand side.
+        let overwrites = self
+            .overwrite
+            .take()
+            .filter(|&(d, _)| d == dst)
+            .map(|(_, l)| l);
         if !matches!(&e.kind, ExprKind::Lit(_))
             && let Some(lit) = eval_const(e)
         {
@@ -243,7 +249,7 @@ impl FnCompiler<'_> {
                 });
             }
             ExprKind::Object { ty, fields } => {
-                self.construct(fields.iter().collect(), dst, span, |regs| {
+                self.construct_taking(fields.iter().collect(), dst, span, overwrites, |regs| {
                     (Site::Object(*ty, regs), |d, site| Op::NewObject { d, site })
                 });
             }
@@ -264,7 +270,7 @@ impl FnCompiler<'_> {
                 // among the temporaries otherwise). The instruction and its drops carry the
                 // object's span, as `NewObject` did: the leak detector reports where an object
                 // was made, and `--profile-rc` counts by line.
-                self.construct(fields.iter().collect(), dst, arg.span, |regs| {
+                self.construct_taking(fields.iter().collect(), dst, arg.span, overwrites, |regs| {
                     (Site::Object(*class, regs), |d, site| Op::NewSomeObj {
                         d,
                         site,
@@ -345,13 +351,83 @@ impl FnCompiler<'_> {
         span: Span,
         make: impl FnOnce(Box<[Reg]>) -> (Site, fn(Reg, u16) -> Op),
     ) {
-        let regs = self.eval_each(&items);
-        let (site, op) = make(regs.clone().into_boxed_slice());
+        self.construct_taking(items, dst, span, None, make);
+    }
+
+    /// `construct`, for a value that the statement stores into the plain local `overwrites`
+    /// (`head = some(Node { next: head })`): if one of the items is a bare read of that local,
+    /// the constructor takes the local's value instead of cloning it (`Site::Take`).
+    ///
+    /// Why this changes no lifetime. The value's owner is the local until the constructor
+    /// runs, as before: the item is not copied into a temporary, so nothing in between sees a
+    /// difference (the other items run first, and `take_slot` rules out any that could write the
+    /// local; a panic or a suspension in them finds the local intact, which keeps the value
+    /// alive exactly as long as the temporary copy would have, since the copy was released at
+    /// the statement's end and the local only at its overwrite or scope end, and neither is
+    /// before the other can matter: on a panic both die in the landing pad, last the
+    /// local). The constructor then moves the value into the new object, and the store that
+    /// follows overwrites the (now empty) local: the old value is not released there but lives
+    /// on in its new owner, which is the "explicit transfer" of DESIGN section 11.2 (a store into a
+    /// field). The construction itself cannot fail after the move (a memory limit is checked
+    /// before).
+    pub(super) fn construct_taking(
+        &mut self,
+        items: Vec<&Expr>,
+        dst: Reg,
+        span: Span,
+        overwrites: Option<colibri_check::hir::LocalId>,
+        make: impl FnOnce(Box<[Reg]>) -> (Site, fn(Reg, u16) -> Op),
+    ) {
+        let take = overwrites.and_then(|l| self.take_slot(&items, l));
+        let mut regs = Vec::with_capacity(items.len());
+        for (i, e) in items.iter().enumerate() {
+            if Some(i) == take {
+                // Read where it is; the constructor empties it.
+                let ExprKind::Read(p) = &e.kind else {
+                    unreachable!("take_slot picked a read")
+                };
+                let Anchor::Local(l) = p.anchor else {
+                    unreachable!("take_slot picked a local")
+                };
+                regs.push(self.local(l));
+                continue;
+            }
+            let later_writes = items[i + 1..].iter().any(|x| writes_locals(x));
+            regs.push(self.operand(e, later_writes));
+        }
+        let (mut site, op) = make(regs.clone().into_boxed_slice());
+        if let Some(at) = take {
+            site = Site::Take(Box::new(site), at as u16);
+        }
         let site = self.add_site(site);
         self.emit(op(dst, site), span);
-        for r in regs.into_iter().rev() {
-            self.free(r, span);
+        for (i, r) in regs.into_iter().enumerate().rev() {
+            if Some(i) != take {
+                self.free(r, span);
+            }
         }
+    }
+
+    /// The item of a constructor whose value the constructor may take from the plain local `l`
+    /// that the statement overwrites with the result: the last item that is a bare read of `l`,
+    /// when no item after it can write a local (see `writes_locals`: a call cannot, it has registers
+    /// of its own, but a call that lends a place can). Only for a value that is reference counted
+    /// (a scalar or string local is read in place already) and not under the debugger, which
+    /// shows locals.
+    fn take_slot(&self, items: &[&Expr], l: colibri_check::hir::LocalId) -> Option<usize> {
+        if self.env.debug.is_some() || self.storage(l) != colibri_check::hir::Storage::Slot {
+            return None;
+        }
+        let at = items.iter().rposition(|e| {
+            matches!(&e.kind, ExprKind::Read(p)
+                if p.path.is_empty()
+                    && matches!(p.anchor, Anchor::Local(x) if x == l)
+                    && kind_of(&e.ty) == Kind::Owned)
+        })?;
+        if at > usize::from(u16::MAX) || items[at + 1..].iter().any(|x| writes_locals(x)) {
+            return None;
+        }
+        Some(at)
     }
 
     /// Evaluates `items` left to right, each into a temporary of its own that stays alive.

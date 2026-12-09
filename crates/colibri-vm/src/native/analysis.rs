@@ -464,8 +464,8 @@ impl<'a> Analysis<'a> {
                             }
                         }
                         Op::NewObject { d, site } | Op::NewSomeObj { d, site } => {
-                            if let Some(Site::Object(_, regs)) =
-                                self.chunk.sites.get(usize::from(site))
+                            if let Some((Site::Object(_, regs), _)) =
+                                self.chunk.sites.get(usize::from(site)).map(Site::untake)
                             {
                                 let mut u = Ud::new(&[], &[d]);
                                 u.uses_extra.extend_from_slice(regs);
@@ -1340,7 +1340,9 @@ impl<'a> Analysis<'a> {
                 done!()
             }
             Op::NewObject { d, site } | Op::NewSomeObj { d, site } if ok(d) => {
-                let Some(Site::Object(_, regs)) = self.chunk.sites.get(usize::from(site)) else {
+                let Some((Site::Object(_, regs), _)) =
+                    self.chunk.sites.get(usize::from(site)).map(Site::untake)
+                else {
                     return exit(Why::Unsupported);
                 };
                 if !regs.iter().all(|&r| ok(r)) {

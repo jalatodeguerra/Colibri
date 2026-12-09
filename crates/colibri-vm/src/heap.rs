@@ -9,7 +9,7 @@ use colibri_core::ctl::Ctl;
 use colibri_core::heap::{ClassObj, MapObj};
 use colibri_core::ordered::OrderedMap;
 use colibri_core::prelude::*;
-use colibri_core::value::{ObjFields, ObjInline, PayloadInline, SmallVec, StructInline, Value};
+use colibri_core::value::{ObjFields, PayloadInline, SmallVec, StructInline, Value};
 
 use crate::bytecode::{Chunk, Op, Site};
 use crate::fiber::VmFiber;
@@ -95,21 +95,36 @@ impl Machine {
         pc: usize,
         [d, site]: [u16; 2],
     ) -> Result<(), Ctl> {
-        let Site::Object(ty, regs) = &chunk.sites[usize::from(site)] else {
+        let (Site::Object(ty, regs), take) = chunk.sites[usize::from(site)].untake() else {
             let span = chunk.spans[pc - 1];
             return Err(self.internal(fiber, span, "an object without its site"));
         };
         // One or two fields (most classes) fill the inline storage directly, without the
         // capacity computation of the general path.
-        let get = |r: u16| fiber.regs[base + usize::from(r)].dup();
+        // `take` is `usize::MAX` for no taken register.
+        let take = take.unwrap_or(usize::MAX);
+        let mut get = |i: usize, r: u16| {
+            let slot = &mut fiber.regs[base + usize::from(r)];
+            if i == take {
+                std::mem::replace(slot, Value::Unit)
+            } else {
+                slot.dup()
+            }
+        };
         let fields = match **regs {
             [a] => {
                 let mut f = ObjFields::new();
-                f.push(get(a));
+                f.push(get(0, a));
                 f
             }
-            [a, b] => ObjFields::from_buf([get(a), get(b)]),
-            _ => Self::clone_regs::<ObjInline>(fiber, base, regs),
+            [a, b] => ObjFields::from_buf([get(0, a), get(1, b)]),
+            _ => {
+                let mut f = ObjFields::with_capacity(regs.len());
+                for (i, &r) in regs.iter().enumerate() {
+                    f.push(get(i, r));
+                }
+                f
+            }
         };
         let obj = ClassObj::new_exact(*ty, fields);
         self.core.track_object(&obj, Some(chunk.spans[pc - 1]));
