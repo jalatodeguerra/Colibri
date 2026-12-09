@@ -826,8 +826,6 @@ impl<'a, 'b> Lower<'a, 'b> {
     // ---- the function ----
 
     fn prologue(&mut self, entry: Value, descs: &[Box<EntryDesc>], fast: Option<(usize, &[Kind])>) {
-        // The budget counter lives in a variable from here to the exit.
-        self.load_budget();
         // The scalar entry: the parameters arrive in registers (as payloads), nothing is loaded
         // from the frame.
         if let Some((start, params)) = fast {
@@ -845,22 +843,35 @@ impl<'a, 'b> Lower<'a, 'b> {
                     self.def_payload(r as Reg, k, a);
                 }
             }
-            // The caller pushed a record for this frame: its base is the record's.
-            let top = self
-                .b
-                .ins()
-                .load(I64, MemFlagsData::trusted(), self.ctx, self.off_rec_top);
-            let base = self.b.ins().load(
-                I64,
-                MemFlagsData::trusted(),
-                top,
-                std::mem::offset_of!(NativeRec, base) as i32 - REC_SIZE,
-            );
-            self.b.def_var(self.basev, base);
+            // The caller pushed a record for this frame: its base is the record's, and it passes
+            // it, and the budget it charged for the call, in the argument slots that the
+            // parameters leave free (`entry_args`); otherwise they are read where it left them.
+            match base_slot(params.len()) {
+                Some(i) => self.b.def_var(self.basev, self.fast_args[i]),
+                None => {
+                    let top =
+                        self.b
+                            .ins()
+                            .load(I64, MemFlagsData::trusted(), self.ctx, self.off_rec_top);
+                    let base = self.b.ins().load(
+                        I64,
+                        MemFlagsData::trusted(),
+                        top,
+                        std::mem::offset_of!(NativeRec, base) as i32 - REC_SIZE,
+                    );
+                    self.b.def_var(self.basev, base);
+                }
+            }
+            match budget_slot(params.len()) {
+                Some(i) => self.b.def_var(self.bv, self.fast_args[i]),
+                None => self.load_budget(),
+            }
             let t = self.block(start);
             self.b.ins().jump(t, &[]);
             self.b.switch_to_block(rest);
         }
+        // The budget counter lives in a variable from here to the exit.
+        self.load_budget();
         // Any other entry is of the frame the activation began in, which is a real one.
         let base = self
             .b
@@ -2421,13 +2432,16 @@ impl<'a, 'b> Lower<'a, 'b> {
         cache_ptr: i64,
         desc_base: i64,
         direct: Option<Direct<'_>>,
-    ) -> Value {
+    ) -> (Value, Value, Value) {
         use super::FastSlot;
         let ctx = self.ctx;
         let slow = self.b.create_block();
         self.b.set_cold_block(slow);
         let join = self.b.create_block();
-        self.b.append_block_param(join, I64);
+        // The entry's address (or 0 or 1), the callee's window base and the budget it starts with.
+        for _ in 0..3 {
+            self.b.append_block_param(join, I64);
+        }
         let cache = self.iconst(I64, cache_ptr);
         let flags = MemFlagsData::trusted();
         if direct.is_none() {
@@ -2534,15 +2548,18 @@ impl<'a, 'b> Lower<'a, 'b> {
                     self.b.ins().store(flags, n, ctx, off);
                 }
                 let entry = self.iconst(I32, i64::from(FAST_ENTRY));
+                let a = entry_args(d.args, d.arity, new_base, after);
                 let inst = self
                     .b
                     .ins()
-                    .call(d.func, &[ctx, entry, d.args[0], d.args[1], d.args[2]]);
+                    .call(d.func, &[ctx, entry, a[0], a[1], a[2]]);
                 let st = self.b.inst_results(inst)[0];
                 self.b.ins().jump(d.post, &[st.into()]);
             }
             (None, Some(func)) => {
-                self.b.ins().jump(join, &[func.into()]);
+                self.b
+                    .ins()
+                    .jump(join, &[func.into(), new_base.into(), after.into()]);
             }
             (None, None) => unreachable!("a push through the table has the entry's address"),
         }
@@ -2555,9 +2572,17 @@ impl<'a, 'b> Lower<'a, 'b> {
             helpers::rt_push as *const () as usize,
             &[ctx, dp],
         );
-        self.b.ins().jump(join, &[fp.into()]);
+        // As the helper made it: the window is the caller's base and the call's offset, and the
+        // budget is what it left in the context.
+        let base = self.b.use_var(self.basev);
+        let new_base = self.b.ins().iadd_imm_s(base, desc_base);
+        let left = self.b.ins().load(I64, flags, ctx, self.off_budget);
+        self.b
+            .ins()
+            .jump(join, &[fp.into(), new_base.into(), left.into()]);
         self.b.switch_to_block(join);
-        self.b.block_params(join)[0]
+        let p = self.b.block_params(join);
+        (p[0], p[1], p[2])
     }
 
     fn call(&mut self, pc: usize, pre: &State, d: Reg, base: Reg, f: u32) {
@@ -2665,9 +2690,17 @@ impl<'a, 'b> Lower<'a, 'b> {
             self.b.append_block_param(post, I32);
             self.b.set_cold_block(refused);
             let fp_slot = self.b.create_block();
-            self.b.append_block_param(fp_slot, I64);
+            for _ in 0..3 {
+                self.b.append_block_param(fp_slot, I64);
+            }
             let zero = self.iconst(I64, 0);
-            self.b.ins().brif(near, fp_slot, &[zero.into()], room, &[]);
+            self.b.ins().brif(
+                near,
+                fp_slot,
+                &[zero.into(), zero.into(), zero.into()],
+                room,
+                &[],
+            );
             self.b.switch_to_block(room);
             // A call of the function by itself is made directly when the site's arguments are
             // what its scalar entry takes.
@@ -2677,27 +2710,33 @@ impl<'a, 'b> Lower<'a, 'b> {
                         sc: *sc,
                         func: *func,
                         args: &vals,
+                        arity,
                         post,
                     })
                 }
                 _ => None,
             };
             self.used_direct |= direct.is_some();
-            let fp = self.push_record(desc_ptr, cache_ptr, desc_base, direct);
-            self.b.ins().jump(fp_slot, &[fp.into()]);
+            let (fp, nb, bud) = self.push_record(desc_ptr, cache_ptr, desc_base, direct);
+            self.b
+                .ins()
+                .jump(fp_slot, &[fp.into(), nb.into(), bud.into()]);
             self.b.switch_to_block(fp_slot);
-            let fp = self.b.block_params(fp_slot)[0];
+            let (fp, nb, bud) = {
+                let p = self.b.block_params(fp_slot);
+                (p[0], p[1], p[2])
+            };
             let go = self.b.create_block();
             let usable = self.b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, fp, 1);
             self.b.ins().brif(usable, go, &[], refused, &[]);
 
             self.b.switch_to_block(go);
             let entry = self.iconst(I32, i64::from(FAST_ENTRY));
-            let inst = self.b.ins().call_indirect(
-                self.sigs.fast,
-                fp,
-                &[ctx, entry, vals[0], vals[1], vals[2]],
-            );
+            let a = entry_args(&vals, arity, nb, bud);
+            let inst =
+                self.b
+                    .ins()
+                    .call_indirect(self.sigs.fast, fp, &[ctx, entry, a[0], a[1], a[2]]);
             let st = self.b.inst_results(inst)[0];
             self.b.ins().jump(post, &[st.into()]);
 
@@ -2818,12 +2857,41 @@ impl<'a, 'b> Lower<'a, 'b> {
     }
 }
 
+/// The argument slot of the scalar entry in which a caller passes the callee's window base, when
+/// the parameters leave one free.
+fn base_slot(params: usize) -> Option<usize> {
+    (params < MAX_FAST_PARAMS).then_some(params)
+}
+
+/// The slot in which it passes the budget the callee starts with (after the call's charge), when
+/// two are free.
+fn budget_slot(params: usize) -> Option<usize> {
+    (params + 1 < MAX_FAST_PARAMS).then_some(params + 1)
+}
+
+/// The three argument slots of a call through the scalar entry: the `arity` parameters, then the
+/// callee's window base and the budget it starts with in the slots they leave free (the entry
+/// reads them there and not from the context; it reads only the slots it has, so the others are
+/// `vals`' padding).
+fn entry_args(vals: &[Value], arity: usize, base: Value, budget: Value) -> [Value; 3] {
+    let mut args = [vals[0], vals[1], vals[2]];
+    if let Some(i) = base_slot(arity) {
+        args[i] = base;
+    }
+    if let Some(i) = budget_slot(arity) {
+        args[i] = budget;
+    }
+    args
+}
+
 /// A direct call of the function by itself (`push_record`).
 struct Direct<'a> {
     sc: SelfCall,
     func: FuncRef,
     /// The scalar entry's arguments (three, padded).
     args: &'a [Value],
+    /// The parameters among them.
+    arity: usize,
     /// Where the callee's status goes.
     post: Block,
 }
