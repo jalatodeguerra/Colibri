@@ -15,7 +15,7 @@ use std::rc::Rc;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F64, I8, I32, I64};
 use cranelift_codegen::ir::{
-    AbiParam, Block, InstBuilder, MemFlagsData, SigRef, Signature, UserFuncName, Value,
+    AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, SigRef, Signature, UserFuncName, Value,
 };
 use cranelift_frontend::{FunctionBuilder, Switch, Variable};
 use cranelift_jit::JITModule;
@@ -65,6 +65,24 @@ struct Pending {
 pub(crate) struct FastRequest {
     pub params: Vec<Kind>,
     pub ret: Kind,
+    /// The function number of the chunk being compiled (the table's entry for it is this chunk).
+    pub self_fn: u32,
+}
+
+/// What a direct call of the function by itself needs, all known when it is compiled: a
+/// recursive scalar function calls its own entry, so the table's entry (the machine function, the
+/// chunk, the size of the window, the charge) is a constant of the call site.
+#[derive(Clone, Copy)]
+struct SelfCall {
+    /// The function number.
+    f: u32,
+    /// The kinds of the scalar entry, as `fast_sig` makes a signature of them.
+    sig: u64,
+    /// The address of the chunk (`FastSlot::chunk`).
+    chunk: i64,
+    /// `FastSlot::nregs` and `FastSlot::steps`.
+    nregs: i64,
+    steps: i64,
 }
 
 struct Sigs {
@@ -119,6 +137,12 @@ struct Lower<'a, 'b> {
     /// The kind of the result, when the function has a scalar entry (a `Return` then has a way
     /// to deliver it in the context).
     fast_ret: Option<Kind>,
+    /// What a call of the function by itself may do (see [`SelfCall`]) and the function itself,
+    /// declared in the module before it is defined; `None` when the function has no scalar entry
+    /// to call.
+    self_call: Option<(SelfCall, FuncRef)>,
+    /// Whether a call of the function by itself was lowered as a direct call.
+    used_direct: bool,
     vars: Vec<[Variable; 3]>,
     bv: Variable,
     /// The absolute window base of the frame this function runs, for the callee's base of a
@@ -237,9 +261,16 @@ pub(crate) fn compile(
     jit.counter.set(n + 1);
     ctx.func.name = UserFuncName::user(0, n);
 
+    // Declared before it is built: a recursive call of the function by itself names it.
+    let id = module
+        .declare_function(&format!("chunk{n}"), Linkage::Export, &sig)
+        .map_err(|e| Declined::Other(e.to_string()))?;
     let frontend = module.target_config();
-    let (exits, calls, flushes, worth) = {
+    let (exits, calls, flushes, worth, direct_self) = {
         let mut b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+        let self_call = fast
+            .and_then(|req| self_call_of(chunk, req, &an))
+            .map(|sc| (sc, module.declare_func_in_func(id, b.func)));
         let entry_block = b.create_block();
         b.append_block_params_for_function_params(entry_block);
         b.switch_to_block(entry_block);
@@ -334,6 +365,8 @@ pub(crate) fn compile(
             entryv,
             fast_args,
             fast_ret: fast.map(|r| r.ret),
+            self_call,
+            used_direct: false,
             vars,
             bv,
             basev,
@@ -369,17 +402,19 @@ pub(crate) fn compile(
         lw.body();
         lw.emit_pending();
         lw.b.seal_all_blocks();
+        let direct_self = lw
+            .self_call
+            .as_ref()
+            .filter(|_| lw.used_direct)
+            .map(|(sc, _)| sc.f);
         let (exits, calls, flushes, worth) = (lw.exits, lw.calls, lw.flushes, lw.worth);
         lw.b.finalize(frontend);
-        (exits, calls, flushes, worth)
+        (exits, calls, flushes, worth, direct_self)
     };
     if auto && worth.gain() <= 0 {
         return Err(Declined::NotWorth(format!("{worth:?}")));
     }
 
-    let id = module
-        .declare_function(&format!("chunk{n}"), Linkage::Export, &sig)
-        .map_err(|e| Declined::Other(e.to_string()))?;
     module.define_function(id, &mut ctx).map_err(|e| match e {
         cranelift_module::ModuleError::Allocation { .. } => Declined::Full,
         e => Declined::Other(e.to_string()),
@@ -399,6 +434,7 @@ pub(crate) fn compile(
             params: r.params.clone(),
             deopts: std::cell::Cell::new(0),
         }),
+        direct_self,
         entries: descs,
         exits,
         _calls: calls,
@@ -406,6 +442,33 @@ pub(crate) fn compile(
         refused: std::cell::RefCell::new(refused),
         snapshots,
         _jit: Some(Rc::clone(jit)),
+    })
+}
+
+/// The direct self-call of a function that has a scalar entry, when its table entry can be known
+/// now: exactly what `Machine::fast_fill` would make of it, with the checks that it makes.
+fn self_call_of(chunk: &Rc<Chunk>, req: &FastRequest, an: &Analysis<'_>) -> Option<SelfCall> {
+    let (mut steps, mut start) = (1i64, 0u32);
+    if let Op::Step { n } = chunk.code[0].get() {
+        steps += i64::from(n);
+        start = 1;
+    }
+    if start >= chunk.verified_len || chunk.hidden || chunk.debug.is_some() || mutates_r0(chunk) {
+        return None;
+    }
+    // The table's entry for this function is this chunk (`fast_request` found it there), and its
+    // signature is the one this code is compiled with.
+    let f = req.self_fn;
+    let sig = an.sigs.get(f as usize)?;
+    if sig.mut_r0 || sig.ret != Some(req.ret) || usize::from(sig.arity) != req.params.len() {
+        return None;
+    }
+    Some(SelfCall {
+        f,
+        sig: fast_sig(&req.params, req.ret),
+        chunk: Rc::as_ptr(chunk) as usize as i64,
+        nregs: i64::from(chunk.nregs),
+        steps,
     })
 }
 
@@ -2350,7 +2413,18 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// record (what `rt_push` does in Rust), charges the call, and gives the address of the
     /// callee's machine function; anything else is `rt_push`'s to decide (it returns 0 when the
     /// call is not to be made this way, 1 when it panicked).
-    fn push_record(&mut self, desc_ptr: i64, cache_ptr: i64, desc_base: i64) -> Value {
+    ///
+    /// With `direct` (a function that calls itself) the entry is a constant of the site, so
+    /// there is no cache to read and no stamp to compare: the same checks of room and budget, and
+    /// the same record, and then the call of the function by itself, whose status goes to
+    /// `direct.post`. Only the other way (`rt_push`) gives an address.
+    fn push_record(
+        &mut self,
+        desc_ptr: i64,
+        cache_ptr: i64,
+        desc_base: i64,
+        direct: Option<Direct<'_>>,
+    ) -> Value {
         use super::FastSlot;
         let ctx = self.ctx;
         let slow = self.b.create_block();
@@ -2359,18 +2433,20 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.append_block_param(join, I64);
         let cache = self.iconst(I64, cache_ptr);
         let flags = MemFlagsData::trusted();
-        // The entry belongs to the program and the table that this activation was made for.
-        let stamp = self.b.ins().load(
-            I64,
-            flags,
-            cache,
-            std::mem::offset_of!(FastSlot, stamp) as i32,
-        );
-        let current = self.b.ins().load(I64, flags, ctx, self.off_stamp);
-        let next = self.b.create_block();
-        let stale = self.b.ins().icmp(IntCC::NotEqual, stamp, current);
-        self.b.ins().brif(stale, slow, &[], next, &[]);
-        self.b.switch_to_block(next);
+        if direct.is_none() {
+            // The entry belongs to the program and the table that this activation was made for.
+            let stamp = self.b.ins().load(
+                I64,
+                flags,
+                cache,
+                std::mem::offset_of!(FastSlot, stamp) as i32,
+            );
+            let current = self.b.ins().load(I64, flags, ctx, self.off_stamp);
+            let next = self.b.create_block();
+            let stale = self.b.ins().icmp(IntCC::NotEqual, stamp, current);
+            self.b.ins().brif(stale, slow, &[], next, &[]);
+            self.b.switch_to_block(next);
+        }
         // Room in the record buffer (and under the depth limit).
         let top = self.b.ins().load(I64, flags, ctx, self.off_rec_top);
         let limit = self.b.ins().load(I64, flags, ctx, self.off_rec_limit);
@@ -2384,45 +2460,61 @@ impl<'a, 'b> Lower<'a, 'b> {
         // The callee's window is in the register file.
         let base = self.b.use_var(self.basev);
         let new_base = self.b.ins().iadd_imm_s(base, desc_base);
-        let nregs = self.b.ins().load(
-            I32,
-            flags,
-            cache,
-            std::mem::offset_of!(FastSlot, nregs) as i32,
-        );
-        let nregs = self.b.ins().uextend(I64, nregs);
-        let need = self.b.ins().iadd(new_base, nregs);
+        let need = match &direct {
+            Some(d) => self.b.ins().iadd_imm_s(new_base, d.sc.nregs),
+            None => {
+                let nregs = self.b.ins().load(
+                    I32,
+                    flags,
+                    cache,
+                    std::mem::offset_of!(FastSlot, nregs) as i32,
+                );
+                let nregs = self.b.ins().uextend(I64, nregs);
+                self.b.ins().iadd(new_base, nregs)
+            }
+        };
         let have = self.b.ins().load(I64, flags, ctx, self.off_regs_len);
         let short = self.b.ins().icmp(IntCC::UnsignedGreaterThan, need, have);
         let next = self.b.create_block();
         self.b.ins().brif(short, slow, &[], next, &[]);
         self.b.switch_to_block(next);
         // The charge: the budget must pay for the call and the callee's first step.
-        let steps = self.b.ins().load(
-            I64,
-            flags,
-            cache,
-            std::mem::offset_of!(FastSlot, steps) as i32,
-        );
         let left = self.b.use_var(self.bv);
-        let after = self.b.ins().isub(left, steps);
+        let after = match &direct {
+            Some(d) => self.b.ins().iadd_imm_s(left, -d.sc.steps),
+            None => {
+                let steps = self.b.ins().load(
+                    I64,
+                    flags,
+                    cache,
+                    std::mem::offset_of!(FastSlot, steps) as i32,
+                );
+                self.b.ins().isub(left, steps)
+            }
+        };
         let broke = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, after, 0);
         let next = self.b.create_block();
         self.b.ins().brif(broke, slow, &[], next, &[]);
         self.b.switch_to_block(next);
         // The record.
-        let chunk = self.b.ins().load(
-            I64,
-            flags,
-            cache,
-            std::mem::offset_of!(FastSlot, chunk) as i32,
-        );
-        let func = self.b.ins().load(
-            I64,
-            flags,
-            cache,
-            std::mem::offset_of!(FastSlot, func) as i32,
-        );
+        let (chunk, func) = match &direct {
+            Some(d) => (self.iconst(I64, d.sc.chunk), None),
+            None => {
+                let chunk = self.b.ins().load(
+                    I64,
+                    flags,
+                    cache,
+                    std::mem::offset_of!(FastSlot, chunk) as i32,
+                );
+                let func = self.b.ins().load(
+                    I64,
+                    flags,
+                    cache,
+                    std::mem::offset_of!(FastSlot, func) as i32,
+                );
+                (chunk, Some(func))
+            }
+        };
         self.b.ins().store(
             flags,
             chunk,
@@ -2450,7 +2542,28 @@ impl<'a, 'b> Lower<'a, 'b> {
             let n = self.b.ins().iadd_imm_s(n, 1);
             self.b.ins().store(flags, n, ctx, off);
         }
-        self.b.ins().jump(join, &[func.into()]);
+        match (direct, func) {
+            (Some(d), _) => {
+                #[cfg(feature = "native-test-env")]
+                {
+                    let off = std::mem::offset_of!(NativeCtx, self_calls) as i32;
+                    let n = self.b.ins().load(I64, flags, ctx, off);
+                    let n = self.b.ins().iadd_imm_s(n, 1);
+                    self.b.ins().store(flags, n, ctx, off);
+                }
+                let entry = self.iconst(I32, i64::from(FAST_ENTRY));
+                let inst = self
+                    .b
+                    .ins()
+                    .call(d.func, &[ctx, entry, d.args[0], d.args[1], d.args[2]]);
+                let st = self.b.inst_results(inst)[0];
+                self.b.ins().jump(d.post, &[st.into()]);
+            }
+            (None, Some(func)) => {
+                self.b.ins().jump(join, &[func.into()]);
+            }
+            (None, None) => unreachable!("a push through the table has the entry's address"),
+        }
         // Everything else: the helper.
         self.b.switch_to_block(slow);
         self.store_budget();
@@ -2542,8 +2655,11 @@ impl<'a, 'b> Lower<'a, 'b> {
             for &(r, k) in args {
                 vals.push(self.payload(r, k));
             }
+            // The entry reads only the arguments it has: the others are a value that is in a
+            // register already (a constant would be kept in a stack slot across the call).
+            let pad = vals.first().copied().unwrap_or(ctx);
             while vals.len() < MAX_FAST_PARAMS {
-                vals.push(self.iconst(I64, 0));
+                vals.push(pad);
             }
             // The native stack: a call is made only from within half the budget either side of
             // where the fiber began, as `rt_call` tests; beyond it the interpreter goes on with
@@ -2563,13 +2679,29 @@ impl<'a, 'b> Lower<'a, 'b> {
             let near = self.b.ins().icmp(IntCC::UnsignedGreaterThan, off, span);
             let room = self.b.create_block();
             let refused = self.b.create_block();
+            let post = self.b.create_block();
+            self.b.append_block_param(post, I32);
             self.b.set_cold_block(refused);
             let fp_slot = self.b.create_block();
             self.b.append_block_param(fp_slot, I64);
             let zero = self.iconst(I64, 0);
             self.b.ins().brif(near, fp_slot, &[zero.into()], room, &[]);
             self.b.switch_to_block(room);
-            let fp = self.push_record(desc_ptr, cache_ptr, desc_base);
+            // A call of the function by itself is made directly when the site's arguments are
+            // what its scalar entry takes.
+            let direct = match (&self.self_call, &fast) {
+                (Some((sc, func)), Some((fsig, _))) if sc.f == f && sc.sig == *fsig => {
+                    Some(Direct {
+                        sc: *sc,
+                        func: *func,
+                        args: &vals,
+                        post,
+                    })
+                }
+                _ => None,
+            };
+            self.used_direct |= direct.is_some();
+            let fp = self.push_record(desc_ptr, cache_ptr, desc_base, direct);
             self.b.ins().jump(fp_slot, &[fp.into()]);
             self.b.switch_to_block(fp_slot);
             let fp = self.b.block_params(fp_slot)[0];
@@ -2585,6 +2717,10 @@ impl<'a, 'b> Lower<'a, 'b> {
                 &[ctx, entry, vals[0], vals[1], vals[2]],
             );
             let st = self.b.inst_results(inst)[0];
+            self.b.ins().jump(post, &[st.into()]);
+
+            self.b.switch_to_block(post);
+            let st = self.b.block_params(post)[0];
             // The callee charged the budget (and so did what it called).
             self.load_budget();
             let returned = self.b.create_block();
@@ -2698,6 +2834,16 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.ins().jump(join, &[]);
         self.b.switch_to_block(join);
     }
+}
+
+/// A direct call of the function by itself (`push_record`).
+struct Direct<'a> {
+    sc: SelfCall,
+    func: FuncRef,
+    /// The scalar entry's arguments (three, padded).
+    args: &'a [Value],
+    /// Where the callee's status goes.
+    post: Block,
 }
 
 const _: () = assert!(MAX_REGS <= 1024);

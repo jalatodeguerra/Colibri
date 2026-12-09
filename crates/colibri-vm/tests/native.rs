@@ -2960,3 +2960,199 @@ fn main() {
         compare(src, Some(budget), 10_000);
     }
 }
+
+// ---- a function that calls itself by its own machine function ----
+
+/// Whether compiled code counts the calls a function makes to itself (`NativeStats::self_calls`;
+/// `native-test-env` only, like `fast_calls`).
+fn self_calls_counted() -> bool {
+    fast_calls_counted() && !stressed()
+}
+
+/// Recursive functions of every shape a scalar entry has: one, two and three parameters, a float
+/// and a bool and a unit result, two self-calls and a call of another function in one body, a
+/// self-call inside a loop (entered at the loop's head as well), and one that overflows deep down.
+/// Each is small enough to cut the budget at every step.
+const SELF_RECURSIVE: &[(&str, &str)] = &[
+    (
+        "arity 1",
+        "fn fib(n: int) -> int {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+fn main() { print(fib(9)) }
+",
+    ),
+    (
+        "arity 2",
+        "fn ack(m: int, n: int) -> int {
+    if m == 0 { return n + 1 }
+    if n == 0 { return ack(m - 1, 1) }
+    return ack(m - 1, ack(m, n - 1))
+}
+fn main() { print(ack(2, 2)) }
+",
+    ),
+    (
+        "arity 3, every argument slot used",
+        "fn tri(a: int, b: int, c: int) -> int {
+    if a == 0 { return b * 2 + c }
+    return tri(a - 1, b + c, a) + 1
+}
+fn main() { print(tri(14, 1, 2)); print(tri(14, 1, 2)) }
+",
+    ),
+    (
+        "a float parameter and result",
+        "fn pw(x: float, n: int) -> float {
+    if n == 0 { return 1.0 }
+    return x * pw(x, n - 1)
+}
+fn main() { print(pw(1.5, 9)); print(pw(1.5, 9)) }
+",
+    ),
+    (
+        "a bool result",
+        "fn par(n: int) -> bool {
+    if n == 0 { return true }
+    return !par(n - 1)
+}
+fn main() { print(par(11)); print(par(11)) }
+",
+    ),
+    (
+        "a unit result",
+        "fn count(n: int) {
+    if n > 0 { count(n - 1) }
+}
+fn main() {
+    count(12)
+    count(12)
+    print(\"done\")
+}
+",
+    ),
+    (
+        "two self-calls and another function's",
+        "fn bump(x: int) -> int => x + 1
+fn mix(n: int) -> int {
+    if n < 2 { return n }
+    return bump(mix(n - 1)) + mix(n - 2)
+}
+fn main() { print(mix(8)) }
+",
+    ),
+    (
+        "mutual recursion is not a self-call",
+        "fn is_even(n: int) -> bool {
+    if n == 0 { return true }
+    return is_odd(n - 1)
+}
+fn is_odd(n: int) -> bool {
+    if n == 0 { return false }
+    return is_even(n - 1)
+}
+fn main() { print(is_even(9)); print(is_odd(9)) }
+",
+    ),
+    (
+        "a self-call in a loop",
+        "fn walk(n: int) -> int {
+    let mut t = 0
+    for i in 0..3 {
+        if n > 0 { t += walk(n - 1) }
+        t += i
+    }
+    return t
+}
+fn main() { print(walk(4)) }
+",
+    ),
+    (
+        "an overflow deep in the recursion",
+        "fn grow(n: int, x: int) -> int {
+    if n == 0 { return x }
+    return grow(n - 1, x * 3) + 1
+}
+fn main() { print(grow(20, 1)); print(grow(20, 1)); print(grow(45, 1)) }
+",
+    ),
+];
+
+/// The depths that cut a recursion of a few dozen frames at a call, at the call before it and
+/// somewhere else.
+const DEPTHS: [usize; 8] = [1, 2, 3, 5, 8, 13, 40, 10_000];
+
+#[test]
+fn a_function_that_calls_itself_runs_as_the_interpreter_does_at_every_budget_and_depth() {
+    for (what, src) in SELF_RECURSIVE {
+        let (base, stats) = compare(src, None, 10_000);
+        ran_natively(stats, what);
+        let is_self_recursive = !what.starts_with("mutual");
+        if self_calls_counted() && is_self_recursive && !what.starts_with("an overflow") {
+            assert!(
+                stats.self_calls > 0,
+                "{what}: no direct self-call: {stats:?}"
+            );
+        }
+        if self_calls_counted() && !is_self_recursive {
+            assert_eq!(stats.self_calls, 0, "{what}: {stats:?}");
+        }
+        compare_auto(src, None, 10_000);
+        // Every budget, in `always` and (at a stride) `auto`.
+        for budget in 0..=base.steps + 2 {
+            compare(src, Some(budget), 10_000);
+        }
+        for budget in (0..=base.steps + 2).step_by(5) {
+            compare_auto(src, Some(budget), 10_000);
+        }
+        // Every depth limit around the recursion.
+        for depth in DEPTHS {
+            compare(src, None, depth);
+        }
+    }
+}
+
+/// A recursion deeper than the register file and the record buffer start with (they grow by the
+/// slow path), cut by every depth limit around it, and one deeper than the limit allows.
+#[test]
+fn a_deep_self_recursion_grows_what_it_needs_and_stops_at_the_depth_limit() {
+    let src = "fn sum(n: int) -> int {
+    if n == 0 { return 0 }
+    return n + sum(n - 1)
+}
+fn main() { print(sum(3000)); print(sum(3000)) }
+";
+    let (o, stats) = compare(src, None, 10_000);
+    assert_eq!(o.stdout, "4501500\n4501500\n");
+    ran_natively(stats, "sum");
+    if self_calls_counted() {
+        assert!(stats.self_calls >= 2999, "{stats:?}");
+    }
+    for depth in [
+        100, 255, 256, 257, 511, 512, 513, 1000, 2999, 3000, 3001, 3002,
+    ] {
+        let (o, _) = compare(src, None, depth);
+        assert_eq!(
+            o.panic.is_some(),
+            depth < 3002,
+            "depth {depth}: {:?}",
+            o.panic
+        );
+    }
+    // The register file is wide already when the recursion starts: a warm-up of a fatter function
+    // makes the window checks of the direct path pass where a cold start would grow the file.
+    let warm = "fn fat(n: int) -> int {
+    if n == 0 { return 0 }
+    let a = n + 1
+    let b = a * 2
+    let c = b + a
+    let d = c - b
+    return fat(n - 1) + d - a + 1
+}
+fn main() { print(fat(400)); print(fat(150)) }
+";
+    for depth in [60, 100, 150, 151, 152, 399, 400, 401, 402, 10_000] {
+        compare(warm, None, depth);
+    }
+}
