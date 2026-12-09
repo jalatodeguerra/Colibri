@@ -1,6 +1,7 @@
 // A `Drop` hook panicked while the arguments of `g` were being made, and the panic is pending when
 // `g` starts: the first statement of `g` that releases anything raises it, even when what it
-// releases (an object of a class without a hook) could not run a hook itself.
+// releases (an object of a class without a hook) could not run a hook itself. Nothing else in
+// that statement (no call, no formatting) asks for the check: only the start of the function does.
 class Res { name: str }
 impl Drop for Res {
     fn drop(self) {
@@ -11,8 +12,8 @@ impl Drop for Res {
 class Note { text: str }
 fn g(a: (), k: int) -> int {
     let mut n = Note { text: "first" }
-    n = Note { text: "second {k}" }
-    print("g goes on with {n.text}")
+    n = Note { text: "second" }
+    print("g goes on with {n.text} {k}")
     return k
 }
 fn main() {
