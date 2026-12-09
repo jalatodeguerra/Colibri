@@ -1,0 +1,62 @@
+// allow: unused
+// The constructor takes the value of `head` only when it runs, after every other field is made.
+// A `?` or a panic in a later field finds `head` as it was: its hook runs once, when it dies,
+// after the hooks of the locals declared after it (`z`).
+class Res {
+    name: str
+    next: Res?
+    tag: int
+}
+
+impl Drop for Res {
+    fn drop(self) {
+        print("drop {self.name}")
+    }
+}
+
+fn parse(k: int) -> Result[int] {
+    if k < 0 { return err("negative") }
+    return ok(k)
+}
+
+fn build(ks: List[int]) -> Result[int] {
+    let mut head: Res? = none
+    for k in ks {
+        head = some(Res { name: "n{k}", next: head, tag: parse(k)? })
+        print("made n{k}")
+    }
+    return ok(ks.len())
+}
+
+fn overflow() {
+    let mut head: Res? = none
+    let z = Res { name: "z", next: none, tag: 0 }
+    head = some(Res { name: "p0", next: head, tag: 1 })
+    head = some(Res { name: "p1", next: head, tag: 9223372036854775807 + head_tag(head) })
+    print("not reached")
+}
+
+fn head_tag(h: Res?) -> int {
+    match h {
+        some(r) => return r.tag
+        none => return 0
+    }
+}
+
+fn main() {
+    print(build([1, 2]))
+    print(build([3, -1, 4]))
+    overflow()
+}
+
+// expect: made n1
+// expect: made n2
+// expect: drop n2
+// expect: drop n1
+// expect: ok(2)
+// expect: made n3
+// expect: drop n3
+// expect: err(negative)
+// expect: drop z
+// expect: drop p0
+// panic: integer overflow

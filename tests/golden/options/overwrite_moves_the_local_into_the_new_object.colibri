@@ -1,0 +1,64 @@
+// allow: unused
+// `head = some(Node { next: head })` hands the value of `head` to the new object: the value lives
+// on in its new owner, so a `Drop` hook runs at the same point as with a copy, and a weak
+// reference to it still finds it.
+class Res {
+    name: str
+    next: Res?
+}
+
+impl Drop for Res {
+    fn drop(self) {
+        print("drop {self.name}")
+    }
+}
+
+class Node {
+    value: int
+    next: Node?
+}
+
+class Spy {
+    seen: weak Node
+}
+
+fn main() {
+    // A class with a hook: the two-step form.
+    let mut head: Res? = none
+    head = some(Res { name: "a", next: head })
+    head = some(Res { name: "b", next: head })
+    print("built")
+    head = none
+    print("cleared")
+
+    // Only the local the statement overwrites is taken.
+    let a: Node? = some(Node { value: 7, next: none })
+    let mut b: Node? = none
+    b = some(Node { value: 8, next: a })
+    print(a != none)
+
+    // A weak reference to a value that moves into the new object.
+    let spy = Spy {}
+    let mut list: Node? = some(Node { value: 1, next: none })
+    match list {
+        some(n) => spy.seen = n
+        none => print("unreachable")
+    }
+    print(spy.seen != none)
+    list = some(Node { value: 2, next: list })
+    print(spy.seen != none)
+    list = some(Node { value: 3, next: list })
+    print(spy.seen != none)
+    list = none
+    print(spy.seen == none)
+}
+
+// expect: built
+// expect: drop b
+// expect: drop a
+// expect: cleared
+// expect: true
+// expect: true
+// expect: true
+// expect: true
+// expect: true

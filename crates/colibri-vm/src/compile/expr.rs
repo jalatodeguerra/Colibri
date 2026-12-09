@@ -277,6 +277,26 @@ impl FnCompiler<'_> {
                     })
                 });
             }
+            ExprKind::Variant { ty, variant, args }
+                if overwrites.is_some()
+                    && *ty == colibri_check::types::OPTION_TYPE
+                    && *variant == colibri_check::types::VARIANT_SOME
+                    && let [arg] = args.as_slice()
+                    && matches!(arg.kind, ExprKind::Object { .. }) =>
+            {
+                // `some(Class { .. })` that the fused form above leaves alone (a class that may
+                // have an observer): the object is made in a temporary as for any argument, and
+                // that is the constructor that takes the overwritten local. `NewVariant` cannot
+                // fail, so nothing runs between the object's construction and the store.
+                let t = self.alloc_for(&arg.ty);
+                self.overwrite = overwrites.map(|l| (t, l));
+                self.expr(arg, t);
+                self.overwrite = None;
+                self.own(t);
+                let site = self.add_site(Site::Variant(*ty, *variant, Box::new([t])));
+                self.emit(Op::NewVariant { d: dst, site }, span);
+                self.free(t, span);
+            }
             ExprKind::Variant { ty, variant, args } => {
                 self.construct(args.iter().collect(), dst, span, |regs| {
                     (Site::Variant(*ty, *variant, regs), |d, site| {

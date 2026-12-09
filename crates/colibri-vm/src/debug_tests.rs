@@ -976,3 +976,30 @@ fn main() {
     assert_eq!(run.verified[0].1.line, 2);
     assert_eq!(run.verified[0].1.id, run.infos[0].id);
 }
+
+/// Under the debugger a constructor does not take the local the statement overwrites: the
+/// debugger shows locals, so they keep their values for as long as they are in scope.
+#[test]
+fn a_constructor_takes_no_local_under_the_debugger() {
+    use crate::compile::{CompileEnv, compile_body};
+    let src = "class N { v: int\n    next: N? }
+fn f() {
+    let mut head: N? = none
+    head = some(N { v: 1, next: head })
+}
+fn main() {}
+";
+    let (program, _) = check_source(src).expect("the program checks");
+    let f = program.fn_by_name("f").expect("f");
+    let list = |debug: bool| {
+        let mut env = CompileEnv::for_program(&program);
+        if debug {
+            env.debug = Some(Rc::new(crate::debug::DebugShared::default()));
+        }
+        compile_body(&program.fns[f.0 as usize].body, Some(f), &env)
+            .expect("compiles")
+            .disassemble()
+    };
+    assert!(list(false).contains("take #"), "{}", list(false));
+    assert!(!list(true).contains("take #"), "{}", list(true));
+}
