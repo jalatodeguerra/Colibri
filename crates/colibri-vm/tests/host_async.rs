@@ -781,6 +781,97 @@ fn a_compiled_frame_from_before_a_reload_calls_the_new_body() {
     );
 }
 
+/// What a recursive worker adds up when a patch changes its body while it is parked in a host
+/// call in the middle of its loop (`n == 2`, after the interpreter took the loop's back edge once
+/// and the code got an entry there), and the counters of the native tier. With `warm`, the new
+/// `rec` runs once (from the host, on another fiber) before the worker resumes, so that the
+/// function table has the new chunk of `rec` when the old frame goes on.
+#[cfg(native_tier)]
+fn recursive_old_frame_run(
+    mode: colibri_vm::NativeMode,
+    warm: bool,
+) -> (String, colibri_vm::NativeStats) {
+    let src = "fn calm() -> int => 5\nfn park() -> int => nap(1)\nfn rec(n: int) -> int {\n    let mut t = 0\n    let mut v = 0\n    for i in 0..4 {\n        if n > 0 { t += rec(n - 1) }\n        t += i\n        if n == 2 && i == 0 {\n            v = calm()\n            print(\"leave\")\n        }\n        if n == 2 && i == 1 { v = park() }\n        t += v\n    }\n    return t\n}\nfn worker() {\n    print(\"total {rec(3)}\")\n}\nfn main() {\n    let _c = go worker()\n}\n";
+    let (mut m, p, out) = load(src, 200);
+    m.set_native(mode);
+    m.set_host_fn(NAP, nap_impl());
+    run_main(&mut m, &p).expect("main");
+    assert_eq!(m.coroutine_slots_live(), 1, "the worker is parked in `nap`");
+    let patched = check_with(
+        &src.replace("        t += i\n", "        t += i + 100\n"),
+        HOST,
+    );
+    m.patch(&patched).expect("same host functions");
+    if warm {
+        let mut fiber = VmFiber::new();
+        let rec = patched.fn_by_name("rec").expect("rec");
+        let r = m
+            .call(&mut fiber, rec, vec![Value::Int(1)])
+            .expect("the new rec runs");
+        assert_eq!(int(&r), 2030);
+    }
+    finish(&mut m);
+    (out.text(), m.native_stats())
+}
+
+/// Hot reload under a frame of a recursive function: the compiled function calls itself by its own
+/// machine function, and a frame of the old chunk that is resumed after the patch must not: the
+/// interpreter's call of `rec` from that frame runs the new body, and so must the compiled one. The
+/// old code goes on running in the interpreter from the old frame's next back edge. Run twice: with
+/// the new chunk not made yet when the worker resumes, and made already (`warm`), where old code
+/// that called itself would run the old body and leave records that are made into frames of the
+/// new chunk.
+#[cfg(native_tier)]
+#[test]
+fn an_old_frame_of_a_recursive_function_calls_the_new_body_after_a_reload() {
+    use colibri_vm::NativeMode;
+    for warm in [false, true] {
+        let (off, _) = recursive_old_frame_run(NativeMode::Off, warm);
+        let (on, stats) = recursive_old_frame_run(NativeMode::Always, warm);
+        assert!(off.contains("leave\n"), "{off}");
+        assert_eq!(on, off, "warm {warm}: {stats:?}");
+        // The old function does call itself directly before the patch.
+        assert!(
+            stressed() || !fast_calls_counted() || stats.self_calls > 0,
+            "{stats:?}"
+        );
+    }
+}
+
+/// The same recursion, patched between two calls from outside (no frame spans the patch): the
+/// second call runs the new body at every level, and the direct calls of the new code go to the new
+/// code.
+#[cfg(native_tier)]
+#[test]
+fn a_recursive_function_patched_between_two_calls_runs_the_new_body_at_every_level() {
+    use colibri_vm::NativeMode;
+    let run = |mode: NativeMode| {
+        let src = "fn down(n: int) -> int {\n    if n == 0 { return 0 }\n    return 1 + down(n - 1)\n}\nfn twice(k: int) -> int => down(k) + down(k)\nfn main() {}\n";
+        let (mut m, p, _out) = load(src, 10_000);
+        m.set_native(mode);
+        let mut fiber = VmFiber::new();
+        let twice = p.fn_by_name("twice").expect("twice");
+        let before = int(&m
+            .call(&mut fiber, twice, vec![Value::Int(300)])
+            .expect("runs"));
+        let patched = check_with(&src.replace("1 + down", "100 + down"), HOST);
+        m.patch(&patched).expect("same host functions");
+        let twice = patched.fn_by_name("twice").expect("twice");
+        let after = int(&m
+            .call(&mut fiber, twice, vec![Value::Int(300)])
+            .expect("runs"));
+        (before, after, m.native_stats())
+    };
+    let (b0, a0, _) = run(NativeMode::Off);
+    assert_eq!((b0, a0), (600, 60_000));
+    let (b1, a1, stats) = run(NativeMode::Always);
+    assert_eq!((b1, a1), (b0, a0), "{stats:?}");
+    assert!(
+        stressed() || !fast_calls_counted() || stats.self_calls >= 500,
+        "{stats:?}"
+    );
+}
+
 /// Compiled recursion inside a host callback on a coroutine's small host stack: the native stack
 /// check measures that stack, and a call that does not fit it is made on heap frames instead, with
 /// the interpreter's result.

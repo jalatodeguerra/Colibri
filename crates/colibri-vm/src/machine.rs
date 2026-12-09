@@ -55,6 +55,9 @@ pub struct NativeStats {
     /// pushed and popped by helpers, and its arguments and result never touched the register
     /// file).
     pub fast_calls: u64,
+    /// Of those, the calls a function made to itself by its own machine function (counted only by
+    /// code compiled with the test instrumentation).
+    pub self_calls: u64,
     /// Loops of leaf closures compiled (`native/leaf_lower.rs`).
     pub leaf_compiled: u64,
     /// Leaf loops over lists that ran in machine code and finished (not abandoned).

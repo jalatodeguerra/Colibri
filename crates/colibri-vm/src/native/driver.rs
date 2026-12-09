@@ -73,6 +73,7 @@ fn code(func: NativeFn, pc: u32, exits: Vec<ExitDesc>) -> Rc<NativeCode> {
         })],
         exits: all,
         fast: None,
+        direct_self: None,
         _calls: Vec::new(),
         _flushes: Vec::new(),
         refused: Default::default(),

@@ -303,8 +303,15 @@ impl Machine {
             .retire_extension_closures(maps_len, self.fns.len());
         // Chunks made under the failed extension are stale, whatever the cache says.
         self.epoch = self.epoch.wrapping_add(1);
+        // As for a patch (`NativeState::new_generation`): no native code runs under the table.
         #[cfg(native_tier)]
-        self.native.forget_fast();
+        {
+            assert_eq!(
+                self.native.active, 0,
+                "an extension was rolled back while native code runs"
+            );
+            self.native.forget_fast();
+        }
         self.fns = fns;
         self.core.types = types;
         self.core.dispatch = dispatch;

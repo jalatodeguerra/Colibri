@@ -148,14 +148,12 @@ impl Kind {
 
 /// A native frame record: a compiled callee that was entered through the scalar entry has no VM
 /// `Frame` until something looks at the frames (`materialise`). The record has what the frame
-/// would be made of: the chunk, the call site (the caller's pc, the result register and the
-/// window offset all come from its `CallDesc`) and the callee's absolute window base. `repr(C)`:
-/// native code writes the fields by offset.
+/// would be made of: the call site (the caller's pc, the result register and the window offset
+/// all come from its `CallDesc`, and so does the function: its chunk is the function table's) and
+/// the callee's absolute window base. `repr(C)`: native code writes the fields by offset.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct NativeRec {
-    /// The address of the callee's `Chunk` (`FastSlot::chunk`), kept alive by `Machine::fns`.
-    pub chunk: usize,
     /// The address of the call site's `CallDesc`, kept alive by the caller's code.
     pub desc: usize,
     /// The callee's window base, an absolute register index.
@@ -214,12 +212,16 @@ pub(crate) struct NativeCtx {
     pub cursor: usize,
     /// Calls of the scalar entry made in this activation.
     pub fast_calls: u64,
+    /// Of those, the direct calls of a function to itself (`native-test-env` code only).
+    pub self_calls: u64,
     /// What a table entry (and a call site's copy of one) must be stamped with to be current
     /// (`Machine::fast_stamp`).
     pub stamp: u64,
     /// The native stack positions a call may be made from: `stack_lo` up to `stack_lo +
     /// stack_span` (half the budget either side of the fiber's base). Native code tests its own
     /// stack pointer before it calls through the scalar entry.
+    /// Both are set when the context is made and never written again: compiled code loads them as
+    /// read-only (`lower.rs`, `call`), which stays true only while that holds.
     pub stack_lo: u64,
     pub stack_span: u64,
     /// What the frame that returned last was an entry from Rust with.
@@ -274,6 +276,7 @@ impl NativeCtx {
             scratch: [const { MaybeUninit::uninit() }; SCRATCH],
             cursor: 0,
             fast_calls: 0,
+            self_calls: 0,
             stamp,
             stack_lo: stack_lo as u64,
             stack_span: stack_span as u64,
@@ -406,8 +409,6 @@ pub(crate) struct FastSlot {
     pub stamp: u64,
     pub sig: u64,
     pub func: usize,
-    /// The callee's chunk. Kept alive by `Machine::fns` for as long as the stamp is current.
-    pub chunk: usize,
     /// Steps a call charges (the call's and the callee's first `Step`).
     pub steps: i64,
     /// The pc the callee's frame starts at.
@@ -422,6 +423,10 @@ pub(crate) struct NativeCode {
     pub func: NativeFn,
     /// The scalar entry, when the chunk has one that may be used.
     pub fast: Option<FastInfo>,
+    /// The number of the function that this code calls by its own machine function (a direct
+    /// self-call, see `lower::SelfCall`), when it does. Such code is run only while its chunk is
+    /// the function table's (`Machine::direct_self_runs`).
+    pub direct_self: Option<u32>,
     #[allow(clippy::vec_box)] // the boxes keep the addresses native code holds
     pub entries: Vec<Box<EntryDesc>>,
     pub exits: Vec<ExitDesc>,
@@ -593,6 +598,7 @@ mod totals {
     pub static DECLINED: AtomicU64 = AtomicU64::new(0);
     pub static INSNS: AtomicU64 = AtomicU64::new(0);
     pub static FAST_CALLS: AtomicU64 = AtomicU64::new(0);
+    pub static SELF_CALLS: AtomicU64 = AtomicU64::new(0);
     pub static PANICKED: AtomicU64 = AtomicU64::new(0);
     pub static LEAF_COMPILED: AtomicU64 = AtomicU64::new(0);
     pub static LEAF_NATIVE: AtomicU64 = AtomicU64::new(0);
@@ -606,6 +612,7 @@ mod totals {
         DECLINED.fetch_add(s.declined, Relaxed);
         INSNS.fetch_add(s.insns, Relaxed);
         FAST_CALLS.fetch_add(s.fast_calls, Relaxed);
+        SELF_CALLS.fetch_add(s.self_calls, Relaxed);
         PANICKED.fetch_add(s.panicked, Relaxed);
         LEAF_COMPILED.fetch_add(s.leaf_compiled, Relaxed);
         LEAF_NATIVE.fetch_add(s.leaf_native, Relaxed);
@@ -637,6 +644,7 @@ pub fn native_totals() -> NativeStats {
             declined: totals::DECLINED.load(Relaxed),
             insns: totals::INSNS.load(Relaxed),
             fast_calls: totals::FAST_CALLS.load(Relaxed),
+            self_calls: totals::SELF_CALLS.load(Relaxed),
             panicked: totals::PANICKED.load(Relaxed),
             leaf_compiled: totals::LEAF_COMPILED.load(Relaxed),
             leaf_native: totals::LEAF_NATIVE.load(Relaxed),
@@ -693,6 +701,15 @@ impl NativeState {
     /// A program was loaded or patched in: its chunks belong to a new generation of code, and
     /// the old module is freed once nothing that runs it is left.
     pub(crate) fn new_generation(&mut self) {
+        // Native activations never span a reload: code that runs holds records and call sites of
+        // the program it began in, and calls its own function by its own machine function, and a
+        // record's frame is made with the chunk that the function table holds. Checked in every
+        // build (a host function has `&mut Machine` and could patch under native code); it costs
+        // one compare per load or patch.
+        assert_eq!(
+            self.active, 0,
+            "a program was loaded or patched while native code runs"
+        );
         self.jit = None;
         self.full = false;
         self.forget_fast();
@@ -862,6 +879,13 @@ impl Machine {
         let n = &chunk.native;
         let code = n.code.borrow().clone();
         if let Some(code) = &code {
+            // Code that calls its own function by its own machine function is for the program it
+            // was compiled in: a frame of a chunk that a reload replaced (a parked coroutine's)
+            // goes on in the interpreter, whose calls of that function run the new body.
+            if !self.direct_self_runs(&chunk, code) {
+                n.mark_dead_pc(pc);
+                return Enter::Stay;
+            }
             if let Some(entry) = code.entry_at(pc) {
                 return self.run_native(fiber, code, entry);
             }
@@ -941,6 +965,23 @@ impl Machine {
                 }
                 Enter::Stay
             }
+        }
+    }
+
+    /// Whether `code` of `chunk` may be entered from the interpreter now. Code that makes direct
+    /// self-calls (`NativeCode::direct_self`) may when `chunk` is still the table's chunk of its
+    /// function, which a reload or a patch changes: the interpreter's call of that function from
+    /// the old frame runs the new body, so the old code must not call itself. (Every other call of
+    /// compiled code goes through the table, which is the new program's.) Nothing but this entry
+    /// runs code of an older program: a callee is the table's.
+    fn direct_self_runs(&self, chunk: &Rc<Chunk>, code: &NativeCode) -> bool {
+        match code.direct_self {
+            None => true,
+            Some(f) => self
+                .fns
+                .get(f as usize)
+                .and_then(|s| s.chunk.get())
+                .is_some_and(|c| Rc::ptr_eq(c, chunk)),
         }
     }
 
@@ -1100,7 +1141,11 @@ impl Machine {
             }
             None => return None,
         };
-        Some(lower::FastRequest { params, ret })
+        Some(lower::FastRequest {
+            params,
+            ret,
+            self_fn: f as u32,
+        })
     }
 
     /// The table's entry for function `f`, made from its compiled chunk when it is not there
@@ -1130,7 +1175,6 @@ impl Machine {
                 stamp,
                 sig: info.sig,
                 func: code.func as usize,
-                chunk: Rc::as_ptr(chunk) as usize,
                 steps,
                 start,
                 nregs: u32::from(chunk.nregs),
@@ -1169,6 +1213,7 @@ impl Machine {
         self.core.budget.left = ctx.left;
         self.native.stats.insns += ctx.insns;
         self.native.stats.fast_calls += ctx.fast_calls;
+        self.native.stats.self_calls += ctx.self_calls;
         debug_assert!(
             ctx.rec_top == ctx.rec_buf,
             "an activation ended with native frame records that were not settled"
