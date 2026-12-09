@@ -35,7 +35,10 @@ fn main() {
     let a: Node? = some(Node { value: 7, next: none })
     let mut b: Node? = none
     b = some(Node { value: 8, next: a })
-    print(a != none)
+    match a {
+        some(n) => print(n.value)
+        none => print("taken")
+    }
 
     // A weak reference to a value that moves into the new object.
     let spy = Spy {}
@@ -57,7 +60,7 @@ fn main() {
 // expect: drop b
 // expect: drop a
 // expect: cleared
-// expect: true
+// expect: 7
 // expect: true
 // expect: true
 // expect: true
