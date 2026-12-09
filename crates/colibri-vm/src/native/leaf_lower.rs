@@ -61,7 +61,8 @@ pub(crate) const LEAF_HOT: u64 = 4096;
 /// What a loop function returns.
 const DONE: u32 = 0;
 const ABANDON: u32 = 1;
-/// The output of a filter is full: the caller makes room and calls again, from `i` and `j`.
+/// A filter keeps element `i` and its output has no room for it: the caller pushes the element
+/// (`push` grows the buffer, exactly as it does in the Rust loop) and calls again from `i + 1`.
 const FULL: u32 = 2;
 
 /// The block of arguments and results of a loop function. `repr(C)`: the code addresses the
@@ -71,7 +72,9 @@ struct LeafArgs {
     /// The list's elements.
     items: *const Value,
     n: u64,
-    /// Map: room for `n` values. Filter: room for `cap` values, written from `j`.
+    /// Map: room for `n` values. Filter: room for `cap` values, written from `j`; a kept element
+    /// that finds no room returns `FULL` with `i` on it, so the buffer only grows for an element
+    /// that is kept (as `push` grows it).
     out: *mut Value,
     cap: u64,
     /// The next element to run (in), the element it stopped at (out): for a search, the first hit,
@@ -492,19 +495,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
             .b
             .ins()
             .icmp(IntCC::UnsignedGreaterThanOrEqual, i, self.n);
-        if mode == Mode::Filter {
-            let more = self.b.create_block();
-            self.b.ins().brif(end, done, &[], more, &[]);
-            self.b.switch_to_block(more);
-            let j = self.b.use_var(self.jv);
-            let room = self
-                .b
-                .ins()
-                .icmp(IntCC::UnsignedGreaterThanOrEqual, j, self.cap);
-            self.b.ins().brif(room, full, &[], body, &[]);
-        } else {
-            self.b.ins().brif(end, done, &[], body, &[]);
-        }
+        self.b.ins().brif(end, done, &[], body, &[]);
 
         // body: load the element's parameter, run the program.
         self.b.switch_to_block(body);
@@ -565,10 +556,20 @@ impl<'a, 'b> Lowering<'a, 'b> {
             }
             Mode::Filter => {
                 let keep = self.b.create_block();
+                let store = self.b.create_block();
                 let truth = self.b.ins().icmp_imm_s(IntCC::NotEqual, res, 0);
                 self.b.ins().brif(truth, keep, &[], next, &[]);
+                // A kept element with no room left: `FULL`, with `i` on it and its steps
+                // counted; the caller pushes it. The buffer never grows for an element that is
+                // not kept, so it ends as large as the Rust loop's `push`es make it.
                 self.b.switch_to_block(keep);
                 let j = self.b.use_var(self.jv);
+                let room = self
+                    .b
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, j, self.cap);
+                self.b.ins().brif(room, full, &[], store, &[]);
+                self.b.switch_to_block(store);
                 let off = self.b.ins().imul_imm_s(j, SIZE);
                 let slot = self.b.ins().iadd(self.out, off);
                 let ioff = self.b.ins().imul_imm_s(i, SIZE);
@@ -1005,7 +1006,13 @@ fn run(
                             // SAFETY: the loop stored a scalar value in each of the first `j`
                             // slots.
                             unsafe { out.set_len(args.j as usize) };
-                            out.reserve(1);
+                            // Element `i` is kept and found no room: pushed here, so the buffer
+                            // grows when and as the Rust loop's `push` grows it. (The loop
+                            // checked that it is a scalar of the kind the body reads.)
+                            let i = args.i as usize;
+                            out.push(items[i].dup());
+                            args.i += 1;
+                            args.j += 1;
                         }
                         _ => return None,
                     }
@@ -1181,6 +1188,15 @@ mod tests {
             None => "abandoned".to_string(),
             Some((res, calls, extra)) => {
                 let res = match res {
+                    // A list result with the capacity of its buffer: what the program's memory
+                    // account is charged must not depend on the tier (a filter's output grows
+                    // as `push` grows it, never further).
+                    LeafResult::Value(v @ Value::List(l)) => {
+                        let items = l.replace_all(Vec::new());
+                        let cap = items.capacity();
+                        l.replace_all(items);
+                        format!("{} (capacity {cap})", show(v))
+                    }
                     LeafResult::Value(v) => show(v),
                     LeafResult::Option(None) => "none".to_string(),
                     LeafResult::Option(Some(v)) => format!("some {}", show(v)),
@@ -1893,10 +1909,10 @@ mod standin {
                     unsafe { args.out.add(args.i as usize).write(Value::Int(r)) };
                 }
                 Mode::Filter => {
-                    if args.j >= args.cap {
-                        return FULL;
-                    }
                     if hit(r) {
+                        if args.j >= args.cap {
+                            return FULL;
+                        }
                         // SAFETY: slot `j < cap`.
                         unsafe { args.out.add(args.j as usize).write(Value::Int(x)) };
                         args.j += 1;
@@ -1997,6 +2013,14 @@ mod standin {
             assert_eq!(calls, n as u64);
             // `x * 3` is even when `x` is.
             assert_eq!(items(&v), (0..n).filter(|x| x % 2 == 0).collect::<Vec<_>>());
+            // The buffer grew as `push` grows it, and only for kept elements.
+            let mut pushed = Vec::new();
+            for x in (0..n).filter(|x| x % 2 == 0) {
+                pushed.push(Value::Int(x));
+            }
+            let Value::List(l) = &v else { unreachable!() };
+            let kept = l.replace_all(Vec::new());
+            assert_eq!(kept.capacity(), pushed.capacity(), "{n}");
         }
     }
 
