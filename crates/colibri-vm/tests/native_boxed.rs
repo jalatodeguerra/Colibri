@@ -177,3 +177,42 @@ fn auto_leaves_helper_bound_loops_to_the_interpreter_and_compiles_arithmetic() {
     same(&off, &auto, "scalar loop, auto");
     assert!(stats.compiled > 0 && stats.entries > 0, "{stats:?}");
 }
+
+/// A loop of arithmetic with an end-of-statement check for `Drop` hooks (letting go of the copies
+/// of `t` may release a `Tok`): the check is a load and a branch on the path that runs, and a
+/// helper only when a hook is pending (never here). The cost model must not charge that helper as
+/// a call the loop makes.
+///
+/// The loop is balanced on purpose: its arithmetic just outweighs the helper calls it really makes
+/// (four copies of the boxed `t` and the drop of the four), so the check charged as one more call
+/// turns the gain negative and `auto` leaves the loop to the interpreter (with the constants of
+/// this writing: gain +55, and the check would cost 72). Retuning the constants of `Worth` moves
+/// that balance: rebalance the loop, and see this test fail again when a helper in a cold block is
+/// counted as a call.
+#[test]
+fn auto_does_not_charge_the_helpers_that_only_a_pending_hook_calls() {
+    let src = "class Tok { id: int }
+impl Drop for Tok {
+    fn drop(self) { print(\"drop {self.id}\") }
+}
+fn main() {
+    let mut sum = 0
+    let t: Tok? = none
+    for i in 0..5000 {
+        sum += i % 7
+        sum += i % 5
+        sum += i % 3
+        let a = t
+        let b = t
+        let c = t
+        let d = t
+    }
+    print(sum)
+}
+";
+    let (off, _) = run(src, NativeMode::Off, true);
+    let (auto, stats) = run(src, NativeMode::Auto, true);
+    same(&off, &auto, "arithmetic with hook checks, auto");
+    assert_eq!(stats.panicked, 0, "{stats:?}");
+    assert!(stats.compiled > 0 && stats.entries > 0, "{stats:?}");
+}
