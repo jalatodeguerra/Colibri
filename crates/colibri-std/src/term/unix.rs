@@ -553,6 +553,10 @@ fn stop_with_this_thread() -> bool {
         libc::sigemptyset(&raw mut ignore.sa_mask);
         libc::sigaction(libc::SIGTSTP, &ignore, std::ptr::null_mut());
         libc::kill(0, libc::SIGTSTP);
+        // Linux queues it all the same when the main thread blocks it (a host's), and another
+        // thread would take it once the default is back and stop the process a second time:
+        // setting SIG_IGN drops what is pending.
+        libc::sigaction(libc::SIGTSTP, &ignore, std::ptr::null_mut());
         libc::sigaction(libc::SIGTSTP, &now, std::ptr::null_mut());
         libc::raise(libc::SIGTSTP);
     }
