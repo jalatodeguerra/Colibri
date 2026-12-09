@@ -1975,6 +1975,14 @@ mod standin {
         Leaf::stub(1, [Param::Int, Param::Any], Ret::Int)
     }
 
+    /// The probe of `Value`'s layout reads only initialised bytes (Miri checks the reads) and
+    /// finds the layout the loops assume.
+    #[test]
+    fn the_layout_probe_finds_the_assumed_layout() {
+        let lay = probe().expect("the layout the loops assume");
+        assert_ne!(lay.tag_int, lay.tag_float);
+    }
+
     #[test]
     fn a_map_fills_the_buffer_it_was_given() {
         let leaf = the_leaf();
