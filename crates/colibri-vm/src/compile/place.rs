@@ -519,9 +519,11 @@ impl FnCompiler<'_> {
                 let t = self.alloc_for(&place.ty);
                 if self.storage(l) != Storage::Cell {
                     self.persist_dst = Some(t);
+                    self.overwrite = Some((t, l));
                 }
                 self.expr(rhs, t);
                 self.persist_dst = None;
+                self.overwrite = None;
                 self.store_local(l, lr, t, scalar, span);
             }
             Some(op) if scalar => {

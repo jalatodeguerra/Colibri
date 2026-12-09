@@ -293,6 +293,13 @@ impl Chunk {
                 format!("enum#{}.{v} {}", ty.0, regs_text(regs))
             }
             Some(Site::Regs(regs)) => regs_text(regs),
+            Some(Site::Take(inner, at)) => {
+                let mut text = String::new();
+                if let Site::Object(ty, regs) = &**inner {
+                    text = format!("class#{} {}", ty.0, regs_text(regs));
+                }
+                format!("{text} take #{at}")
+            }
             Some(Site::Path(path)) => format!("{path:?}"),
             Some(Site::Place(p)) => format!(
                 "{:?}{:?}{}",

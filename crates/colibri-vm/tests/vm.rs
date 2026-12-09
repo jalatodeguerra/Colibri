@@ -1317,3 +1317,107 @@ fn main() {}
     assert!(!d.contains("NewSomeObj"), "{d}");
     assert_eq!(d.matches("NewObject").count(), 4, "{d}");
 }
+
+// ---- a constructor that takes the local the statement overwrites ----
+
+#[test]
+fn a_constructor_takes_the_local_it_overwrites() {
+    // The fused `some(obj)`, a class with a hook (two steps), a plain object.
+    let src = "class N { v: int\n    next: N? }
+class R { v: int\n    next: R? }
+impl Drop for R {
+    fn drop(self) {}
+}
+class L { v: int\n    next: L }
+fn f(l: L) -> L {
+    let mut head: N? = none
+    head = some(N { v: 1, next: head })
+    let mut r: R? = none
+    r = some(R { v: 2, next: r })
+    let mut l = l
+    l = L { v: 3, next: l }
+    return l
+}
+fn main() {}
+";
+    let d = dis(src, "f");
+    assert_eq!(d.matches("take #1").count(), 3, "{d}");
+    // No temporary copy of the local: the object's own register list names the local.
+    assert!(
+        d.contains("NewSomeObj r") && d.contains("NewObject r"),
+        "{d}"
+    );
+}
+
+#[test]
+fn a_constructor_takes_nothing_when_the_value_is_not_a_plain_local_overwritten_by_the_statement() {
+    // `pos` takes; every other function differs from it in one respect and takes nothing.
+    let src = "class N { v: int\n    next: N? }
+class M { next: M?\n    v: int }
+class H { head: N? }
+fn pos() {
+    let mut head: N? = none
+    head = some(N { v: 1, next: head })
+}
+fn field_target(h: H) {
+    let head: N? = none
+    h.head = some(N { v: 1, next: head })
+}
+fn other_local(other: N?) {
+    let mut head: N? = none
+    head = some(N { v: 1, next: other })
+}
+fn let_init(head: N?) {
+    let fresh = some(N { v: 1, next: head })
+}
+fn through_a_field(n: N) {
+    let mut cur = N { v: 6, next: none }
+    cur = N { v: 7, next: cur.next }
+}
+fn cell_target() {
+    let mut cell: N? = none
+    let c = fn() { cell = none }
+    cell = some(N { v: 8, next: cell })
+    c()
+}
+fn later_item_writes() {
+    let mut head: M? = none
+    head = some(M { next: head, v: if true { head = none\n 4 } else { 5 } })
+}
+fn size(m: M?) -> int { return 1 }
+fn later_item_reads() {
+    let mut head: M? = none
+    head = some(M { next: head, v: size(head) })
+}
+fn main() {}
+";
+    assert!(dis(src, "pos").contains("take #1"), "{}", dis(src, "pos"));
+    for name in [
+        "field_target",
+        "other_local",
+        "let_init",
+        "through_a_field",
+        "cell_target",
+        "later_item_writes",
+    ] {
+        let d = dis(src, name);
+        assert!(!d.contains("take #"), "{name}: {d}");
+    }
+    // A later item that only reads the local still lets the constructor take it, at the end.
+    let d = dis(src, "later_item_reads");
+    assert!(d.contains("take #0"), "{d}");
+}
+
+#[test]
+fn a_constructor_takes_a_local_that_a_later_item_only_reads_or_calls() {
+    let src = "class N { v: int\n    next: N? }
+fn bump(n: N?) -> int { return 1 }
+fn f() {
+    let mut head: N? = none
+    head = some(N { v: bump(head), next: head })
+}
+fn main() {}
+";
+    let d = dis(src, "f");
+    assert!(d.contains("take #1"), "{d}");
+}

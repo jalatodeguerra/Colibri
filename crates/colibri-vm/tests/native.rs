@@ -2903,3 +2903,60 @@ fn main() {
         compare(src, Some(budget), 10_000);
     }
 }
+
+#[test]
+fn a_constructor_that_takes_the_overwritten_local_runs_natively_with_the_interpreters_result() {
+    // `NewSomeObj`, a class of one, two and three fields, with and without a hook:
+    // each statement overwrites the local its constructor takes.
+    let src = "class One {
+    next: One?
+}
+class Node {
+    value: int
+    next: Node?
+}
+class Three {
+    a: int
+    next: Three?
+    b: str
+}
+class Res {
+    n: int
+    next: Res?
+}
+impl Drop for Res {
+    fn drop(self) { print(\"drop {self.n}\") }
+}
+fn build(n: int) -> int {
+    let mut o: One? = none
+    let mut h: Node? = none
+    let mut t: Three? = none
+    let mut r: Res? = none
+    for i in 0..n {
+        o = some(One { next: o })
+        h = some(Node { value: i, next: h })
+        t = some(Three { a: i, next: t, b: \"x\" })
+        r = some(Res { n: i, next: r })
+    }
+    let mut total = 0
+    while let some(x) = h {
+        total += x.value
+        h = x.next
+    }
+    return total
+}
+fn main() {
+    print(build(6))
+}
+";
+    let d = compile_source(src).expect("compiles");
+    let d = d.into_iter().find(|(n, _)| n == "build").expect("build").1;
+    assert!(d.matches("take #").count() >= 4, "{d}");
+    let (o, stats) = compare(src, None, 10_000);
+    assert_eq!(o.panic, None);
+    ran_natively(stats, "a constructor that takes a local");
+    compare_auto(src, None, 10_000);
+    for budget in (0..=o.steps + 2).step_by(31) {
+        compare(src, Some(budget), 10_000);
+    }
+}

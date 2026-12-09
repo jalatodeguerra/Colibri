@@ -612,7 +612,8 @@ unsafe fn new_object<const SOME: bool>(
         // SAFETY: `chunk` is the chunk this code was compiled from; its `NativeCode` is
         // what is running, so the chunk is alive.
         let top = unsafe { &*chunk };
-        let Some(Site::Object(ty, regs)) = top.sites.get(site as usize) else {
+        let Some((Site::Object(ty, regs), take)) = top.sites.get(site as usize).map(Site::untake)
+        else {
             return 0;
         };
         // Every register the site names is in the window, or nothing is done.
@@ -625,18 +626,27 @@ unsafe fn new_object<const SOME: bool>(
         unsafe { apply_flush(c, fiber, base, flush) };
         // One or two fields (most classes) fill the inline storage directly, as the interpreter's
         // `NewObject` does.
-        let get = |r: u16| fiber.regs[base + usize::from(r)].dup();
+        // `take` (a register left empty, see `Site::Take`) is `usize::MAX` for none.
+        let take = take.unwrap_or(usize::MAX);
+        let mut get = |i: usize, r: u16| {
+            let slot = &mut fiber.regs[base + usize::from(r)];
+            if i == take {
+                std::mem::replace(slot, Value::Unit)
+            } else {
+                slot.dup()
+            }
+        };
         let fields = match **regs {
             [a] => {
                 let mut f = ObjFields::new();
-                f.push(get(a));
+                f.push(get(0, a));
                 f
             }
-            [a, b] => ObjFields::from_buf([get(a), get(b)]),
+            [a, b] => ObjFields::from_buf([get(0, a), get(1, b)]),
             _ => {
                 let mut f = ObjFields::with_capacity(regs.len());
-                for &r in regs.iter() {
-                    f.push(get(r));
+                for (i, &r) in regs.iter().enumerate() {
+                    f.push(get(i, r));
                 }
                 f
             }

@@ -744,6 +744,9 @@ pub(crate) struct FnCompiler<'a> {
     /// The register a statement is about to evaluate its right-hand side into, when that
     /// register's value goes to a local that outlives the statement (`expr` takes it).
     persist_dst: Option<Reg>,
+    /// The register a statement `x = rhs` evaluates `rhs` into, and the plain local `x` that the
+    /// statement then overwrites with it (`expr` takes it; see `take_slot`).
+    overwrite: Option<(Reg, colibri_check::hir::LocalId)>,
     /// How many instructions that may add to the hook panic list other than by a counted
     /// release (calls, scheduling, built-ins, host calls: see [`keeps_hook_panics`]) were
     /// emitted.
@@ -807,6 +810,7 @@ impl<'a> FnCompiler<'a> {
             releases: 0,
             free_releases: 0,
             persist_dst: None,
+            overwrite: None,
             calls: 0,
             checked: None,
             labels: Vec::new(),
@@ -1016,17 +1020,20 @@ impl<'a> FnCompiler<'a> {
         | Op::NewVariant { site, .. }
         | Op::NewTuple { site, .. }
         | Op::NewList { site, .. } = op
-            && let Some(
+            && let Some((
                 Site::Struct(_, regs)
                 | Site::Object(_, regs)
                 | Site::Variant(_, _, regs)
                 | Site::Regs(regs),
-            ) = self.sites.get(usize::from(site))
+                take,
+            )) = self.sites.get(usize::from(site)).map(Site::untake)
         {
+            // A taken register is moved, not cloned: no count.
             let regs: Vec<Reg> = regs
                 .iter()
-                .copied()
-                .filter(|&r| !self.reg_is_scalar(r))
+                .enumerate()
+                .filter(|&(i, &r)| Some(i) != take && !self.reg_is_scalar(r))
+                .map(|(_, &r)| r)
                 .collect();
             for r in regs {
                 self.emit_op(
@@ -2090,6 +2097,7 @@ mod tests {
             releases: 0,
             free_releases: 0,
             persist_dst: None,
+            overwrite: None,
             calls: 0,
             checked: None,
             labels: Vec::new(),

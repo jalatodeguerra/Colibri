@@ -1794,8 +1794,11 @@ impl<'a, 'b> Lower<'a, 'b> {
             Op::NewObject { d, site } | Op::NewSomeObj { d, site } => {
                 let some = matches!(op, Op::NewSomeObj { .. });
                 let regs = match self.an.chunk.sites.get(usize::from(site)) {
-                    Some(Site::Object(_, regs)) => regs.to_vec(),
-                    _ => unreachable!("the analysis checked the site"),
+                    Some(site) => match site.untake().0 {
+                        Site::Object(_, regs) => regs.to_vec(),
+                        _ => unreachable!("the analysis checked the site"),
+                    },
+                    None => unreachable!("the analysis checked the site"),
                 };
                 let flush_ptr = self.prepare_flush(pre, regs);
                 let ctx = self.ctx;

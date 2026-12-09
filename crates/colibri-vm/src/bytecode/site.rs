@@ -49,6 +49,12 @@ pub enum Site {
     Object(TypeId, Box<[Reg]>),
     Variant(TypeId, u32, Box<[Reg]>),
     Regs(Box<[Reg]>),
+    /// An `Object` site (of `NewObject` or `NewSomeObj`; no other instruction reads a `Take`)
+    /// whose register number `.1` of the list is not cloned but taken: the register is left
+    /// empty. Only for a local that the statement overwrites right after the constructor
+    /// (`head = some(Node { next: head })`), see `FnCompiler::take_slot`. `Site::untake` splits
+    /// the two.
+    Take(Box<Site>, u16),
     Path(Box<[ValueProj]>),
     Binary(BinOp),
     Unary(UnOp),
@@ -202,4 +208,16 @@ pub struct OperatorSite {
     pub rhs: Option<TypeKey>,
     pub argc: u16,
     pub cache: Cell<Option<OpIcEntry>>,
+}
+
+impl Site {
+    /// The constructor site and the position (in its register list) of the register it takes,
+    /// if any. For every other site, the site itself.
+    #[inline]
+    pub fn untake(&self) -> (&Site, Option<usize>) {
+        match self {
+            Site::Take(inner, at) => (inner, Some(usize::from(*at))),
+            other => (other, None),
+        }
+    }
 }
