@@ -263,6 +263,14 @@ fn fsum(xs: List[float]) -> float {
     for x in xs { t += x }
     return t
 }
+fn nested(xs: List[int], ys: List[int]) -> int {
+    let mut t = 0
+    for x in xs {
+        for y in ys { t += x * y }
+        t += x
+    }
+    return t
+}
 fn count(xs: List[bool]) -> int {
     let mut t = 0
     for x in xs { if x { t += 1 } }
@@ -271,6 +279,7 @@ fn count(xs: List[bool]) -> int {
 fn main() {
     print(fsum([1.5, 2.5, 3.0]))
     print(count([true, false, true, true]))
+    print(nested([1, 2, 3, 4, 5, 6, 7, 8], [10, 20, 30]))
     let xs: List[int] = []
     for i in 0..50 { xs.push(i) }
     let mut s = 0
