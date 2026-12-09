@@ -23,8 +23,12 @@ pub use crate::iter::IterObj;
 ///
 /// `repr(u8)`: the layout is a `u8` tag at offset 0 and then the variant's fields laid out as
 /// `repr(C)` (RFC 2195), so `Int(i64)` and `Float(f64)` keep their payload at offset 8 and
-/// `Bool(bool)` at offset 1. The native leaf loops (`colibri-vm`, `native/leaf_lower.rs`) read
-/// and write those three variants by offset, and verify the layout once at start (`probe`).
+/// `Bool(bool)` at offset 1. This is a contract, not an accident: the native tier
+/// (`colibri-vm`, `native/`) tests tags and moves the scalar payloads of values in memory by
+/// those offsets. It is written down, and checked at build time, in [`layout`]; `colibri-vm`
+/// checks it once more at start (`native/layout.rs`, the only probe) and compiles no inline access
+/// when that finds anything else. Reordering or adding a variant, or dropping `repr(u8)`, fails
+/// the build or that probe, never the program.
 #[derive(Clone, Debug)]
 #[repr(u8)]
 pub enum Value {
@@ -94,6 +98,164 @@ const _: () = assert!(std::mem::size_of::<Value>() == 24);
 const _: () = assert!(std::mem::size_of::<Value>() <= 24);
 // `repr(u8)` must not cost the `Option` its niche (it is in the tag).
 const _: () = assert!(std::mem::size_of::<Option<Value>>() == std::mem::size_of::<Value>());
+
+/// The layout contract of [`Value`], which the native tier reads and writes by offset.
+///
+/// What is promised (`repr(u8)`, RFC 2195: the value is a union of `repr(C)` structs that each
+/// start with the `u8` tag):
+/// - a `Value` is [`SIZE`] bytes, aligned to [`ALIGN`], and so is an `Option<Value>` (the `None`
+///   is a tag no variant has);
+/// - byte 0 is the tag, the declaration index of the variant: the `TAG_*` constants. Every plain
+///   scalar (`Unit`, `Bool`, `Int`, `U64`, `Ptr`, `Float`, `F32`, `Char`) has a tag below
+///   [`FIRST_BOXED`] and every other variant a tag at or above it. Letting go of a plain scalar
+///   runs nothing and is writing `TAG_UNIT` to byte 0;
+/// - `Int`, `U64`, `Ptr` and `Float` keep their 8 bytes at offset [`WORD`], `Bool` its byte at
+///   offset [`BYTE`], and the `Rc` of a `List` (a thin pointer) is the word at offset [`WORD`];
+/// - nothing else is promised: not the layout of an `Rc`, of a `ListObj` or of a `Vec`.
+///
+/// The build checks all of it that a `const` can read (the scalars: every assertion below), and
+/// the tests the rest (`every_variant_has_its_declared_tag`). `colibri-vm` probes the layout
+/// again at start before native code uses it (`native/layout.rs`).
+pub mod layout {
+    use super::Value;
+    use std::mem::{align_of, size_of};
+
+    pub const SIZE: usize = 24;
+    pub const ALIGN: usize = 8;
+    /// The payload of `Int`, `U64`, `Ptr` and `Float`, and the pointer of a `List`.
+    pub const WORD: usize = 8;
+    /// The payload of `Bool`.
+    pub const BYTE: usize = 1;
+
+    pub const TAG_UNIT: u8 = 0;
+    pub const TAG_BOOL: u8 = 1;
+    pub const TAG_INT: u8 = 2;
+    pub const TAG_U64: u8 = 3;
+    pub const TAG_PTR: u8 = 4;
+    pub const TAG_FLOAT: u8 = 5;
+    pub const TAG_F32: u8 = 6;
+    pub const TAG_CHAR: u8 = 7;
+    pub const TAG_STR: u8 = 8;
+    pub const TAG_BYTES: u8 = 9;
+    pub const TAG_BYTE_BUF: u8 = 10;
+    pub const TAG_STRUCT: u8 = 11;
+    pub const TAG_TUPLE: u8 = 12;
+    pub const TAG_ENUM: u8 = 13;
+    pub const TAG_LIST: u8 = 14;
+    pub const TAG_MAP: u8 = 15;
+    pub const TAG_SET: u8 = 16;
+    pub const TAG_OBJ: u8 = 17;
+    pub const TAG_SOME_OBJ: u8 = 18;
+    pub const TAG_HOST: u8 = 19;
+    pub const TAG_WEAK: u8 = 20;
+    pub const TAG_DYN: u8 = 21;
+    pub const TAG_FN: u8 = 22;
+    pub const TAG_CLOSURE: u8 = 23;
+    pub const TAG_CELL: u8 = 24;
+    pub const TAG_RANGE: u8 = 25;
+    pub const TAG_ITER: u8 = 26;
+    /// The first tag of a variant that is not a plain scalar.
+    pub const FIRST_BOXED: u8 = TAG_STR;
+
+    /// The tag that the contract declares for the variant of `v`. Exhaustive on purpose: a new
+    /// variant does not compile until it is given a tag here.
+    pub const fn declared_tag(v: &Value) -> u8 {
+        match v {
+            Value::Unit => TAG_UNIT,
+            Value::Bool(_) => TAG_BOOL,
+            Value::Int(_) => TAG_INT,
+            Value::U64(_) => TAG_U64,
+            Value::Ptr(_) => TAG_PTR,
+            Value::Float(_) => TAG_FLOAT,
+            Value::F32(_) => TAG_F32,
+            Value::Char(_) => TAG_CHAR,
+            Value::Str(_) => TAG_STR,
+            Value::Bytes(_) => TAG_BYTES,
+            Value::ByteBuf(_) => TAG_BYTE_BUF,
+            Value::Struct(_) => TAG_STRUCT,
+            Value::Tuple(_) => TAG_TUPLE,
+            Value::Enum(_) => TAG_ENUM,
+            Value::List(_) => TAG_LIST,
+            Value::Map(_) => TAG_MAP,
+            Value::Set(_) => TAG_SET,
+            Value::Obj(_) => TAG_OBJ,
+            Value::SomeObj(_) => TAG_SOME_OBJ,
+            Value::Host(_) => TAG_HOST,
+            Value::Weak(_) => TAG_WEAK,
+            Value::Dyn(_) => TAG_DYN,
+            Value::Fn(..) => TAG_FN,
+            Value::Closure(_) => TAG_CLOSURE,
+            Value::Cell(_) => TAG_CELL,
+            Value::Range(_) => TAG_RANGE,
+            Value::Iter(_) => TAG_ITER,
+        }
+    }
+
+    /// The tag byte of `v`, read from its memory.
+    #[inline]
+    pub const fn tag_byte(v: &Value) -> u8 {
+        // SAFETY: `Value` is `repr(u8)`: byte 0 of any value is its tag, always initialised.
+        unsafe { std::ptr::from_ref(v).cast::<u8>().read() }
+    }
+
+    /// The 8 bytes at offset [`WORD`] of `v`, which only a variant that has a word there (`Int`,
+    /// `U64`, `Ptr`, `Float`, and the `Rc` of a `List`) may be asked for.
+    ///
+    /// # Safety
+    /// `v` must be a variant whose payload is the 8 initialised bytes at offset [`WORD`].
+    #[inline]
+    pub const unsafe fn word(v: &Value) -> u64 {
+        // SAFETY: the caller's.
+        unsafe { std::ptr::from_ref(v).cast::<u8>().add(WORD).cast::<u64>().read() }
+    }
+
+    /// The byte at offset [`BYTE`] of a `Bool`.
+    ///
+    /// # Safety
+    /// `v` must be a `Bool`.
+    #[inline]
+    pub const unsafe fn byte(v: &Value) -> u8 {
+        // SAFETY: the caller's.
+        unsafe { std::ptr::from_ref(v).cast::<u8>().add(BYTE).read() }
+    }
+
+    const _: () = assert!(size_of::<Value>() == SIZE && align_of::<Value>() == ALIGN);
+    const _: () = assert!(size_of::<Option<Value>>() == SIZE);
+    const _: () = assert!(TAG_ITER as usize + 1 == 27, "a variant was added");
+
+    /// What can be read at build time: every scalar the native tier touches, built as a constant.
+    const _: () = {
+        let unit = Value::Unit;
+        assert!(tag_byte(&unit) == TAG_UNIT && declared_tag(&unit) == TAG_UNIT);
+        let yes = Value::Bool(true);
+        let no = Value::Bool(false);
+        assert!(tag_byte(&yes) == TAG_BOOL && declared_tag(&yes) == TAG_BOOL);
+        // SAFETY: both are `Bool`s.
+        assert!(unsafe { byte(&yes) } == 1 && unsafe { byte(&no) } == 0);
+        let int = Value::Int(0x0102_0304_0506_0708);
+        assert!(tag_byte(&int) == TAG_INT && declared_tag(&int) == TAG_INT);
+        // SAFETY: an `Int`.
+        assert!(unsafe { word(&int) } == 0x0102_0304_0506_0708);
+        let float = Value::Float(1.5);
+        assert!(tag_byte(&float) == TAG_FLOAT && declared_tag(&float) == TAG_FLOAT);
+        // SAFETY: a `Float`.
+        assert!(unsafe { word(&float) } == 1.5f64.to_bits());
+        let u = Value::U64(u64::MAX - 1);
+        assert!(tag_byte(&u) == TAG_U64 && declared_tag(&u) == TAG_U64);
+        // SAFETY: a `U64`.
+        assert!(unsafe { word(&u) } == u64::MAX - 1);
+        let p = Value::Ptr(0x1000);
+        assert!(tag_byte(&p) == TAG_PTR && declared_tag(&p) == TAG_PTR);
+        // SAFETY: a `Ptr`.
+        assert!(unsafe { word(&p) } == 0x1000);
+        let f = Value::F32(1.5);
+        assert!(tag_byte(&f) == TAG_F32 && declared_tag(&f) == TAG_F32);
+        let c = Value::Char('a');
+        assert!(tag_byte(&c) == TAG_CHAR && declared_tag(&c) == TAG_CHAR);
+        // Plain scalars: nothing to drop, and a constant may not run a destructor.
+        std::mem::forget((unit, yes, no, int, float, u, p, f, c));
+    };
+}
 
 /// The ends of a range value (`Range[int]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -586,5 +748,122 @@ mod tests {
         // Now unshared: a second write does not copy again.
         Rc::make_mut(&mut one).fields[0] = Value::Int(3);
         assert_eq!(Rc::strong_count(text), 3);
+    }
+
+    /// One value of every variant, with its name.
+    fn every_variant() -> Vec<(&'static str, Value)> {
+        use crate::heap::{MapObj, SetObj};
+        use crate::ordered::OrderedMap;
+        let list = ListObj::new(vec![Value::Int(1)]);
+        let obj = ClassObj::new(TypeId(0), vec![Value::Int(1)]);
+        // Marked released: a class object that is dropped otherwise is a bug the debug build says.
+        drop(obj.take_fields());
+        vec![
+            ("Unit", Value::Unit),
+            ("Bool", Value::Bool(true)),
+            ("Int", Value::Int(-7)),
+            ("U64", Value::U64(u64::MAX)),
+            ("Ptr", Value::Ptr(0x1000)),
+            ("Float", Value::Float(2.5)),
+            ("F32", Value::F32(2.5)),
+            ("Char", Value::Char('x')),
+            ("Str", Value::str("abc")),
+            ("Bytes", Value::bytes(b"abc")),
+            ("ByteBuf", Value::ByteBuf(Rc::new(RefCell::new(vec![1u8])))),
+            ("Struct", Value::strukt(TypeId(0), vec![Value::Int(1)])),
+            ("Tuple", Value::tuple(vec![Value::Int(1)])),
+            ("Enum", Value::variant(TypeId(0), 1, vec![Value::Int(1)])),
+            ("List", Value::List(Rc::clone(&list))),
+            ("Map", Value::Map(MapObj::new(OrderedMap::new()))),
+            ("Set", Value::Set(SetObj::new(OrderedMap::new()))),
+            ("Obj", Value::Obj(Rc::clone(&obj))),
+            ("SomeObj", Value::SomeObj(obj)),
+            (
+                "Host",
+                Value::Host(Rc::new(HostRef {
+                    ty: TypeId(0),
+                    index: 0,
+                    generation: 0,
+                })),
+            ),
+            ("Weak", Value::Weak(Weak::new())),
+            (
+                "Dyn",
+                Value::Dyn(Rc::new(DynVal {
+                    impl_id: 0,
+                    val: Value::Int(1),
+                })),
+            ),
+            ("Fn", Value::Fn(FnId(0), Rc::from("f"))),
+            (
+                "Closure",
+                Value::Closure(Rc::new(ClosureObj {
+                    f: FnId(0),
+                    generation: 0,
+                    captures: Vec::new(),
+                })),
+            ),
+            ("Cell", Value::Cell(CellObj::new(Value::Int(1)))),
+            (
+                "Range",
+                Value::Range(Rc::new(RangeVal {
+                    start: 0,
+                    end: 1,
+                    inclusive: false,
+                })),
+            ),
+            ("Iter", Value::Iter(IterObj::over_list(list))),
+        ]
+    }
+
+    /// The tag byte of every variant is the one the contract declares (`layout::declared_tag`), they
+    /// are 0, 1, 2, ... in declaration order, and a plain scalar is exactly a tag below
+    /// `layout::FIRST_BOXED`. The native tier tests tags with those constants.
+    #[test]
+    fn every_variant_has_its_declared_tag() {
+        let all = every_variant();
+        assert_eq!(all.len(), usize::from(layout::TAG_ITER) + 1);
+        for (i, (name, v)) in all.iter().enumerate() {
+            assert_eq!(layout::tag_byte(v), layout::declared_tag(v), "{name}");
+            assert_eq!(usize::from(layout::tag_byte(v)), i, "{name}: declaration order");
+            assert_eq!(
+                v.is_plain(),
+                layout::tag_byte(v) < layout::FIRST_BOXED,
+                "{name}: plain scalars are the tags below FIRST_BOXED"
+            );
+        }
+    }
+
+    /// Letting go of a plain scalar is writing the unit tag over its first byte (the inline drop of
+    /// native code): whatever the payload bytes say afterwards, the value is `()` and nothing runs.
+    #[test]
+    fn a_plain_scalar_becomes_unit_by_writing_its_tag_byte() {
+        for (name, mut v) in every_variant() {
+            if !v.is_plain() {
+                continue;
+            }
+            // SAFETY: byte 0 of a `Value` is its tag; `TAG_UNIT` is a valid tag, and a `Unit`
+            // reads no payload, so the payload bytes that stay are never looked at.
+            unsafe { std::ptr::from_mut(&mut v).cast::<u8>().write(layout::TAG_UNIT) };
+            assert!(matches!(v, Value::Unit), "{name}");
+        }
+    }
+
+    /// The word at `layout::WORD` of a `List` is the same for every clone of one list and differs
+    /// between lists: it is what native code compares to know a list again.
+    #[test]
+    fn the_word_of_a_list_identifies_the_list() {
+        let a = ListObj::new(Vec::new());
+        let b = ListObj::new(Vec::new());
+        let (va, va2, vb) = (
+            Value::List(Rc::clone(&a)),
+            Value::List(Rc::clone(&a)),
+            Value::List(b),
+        );
+        // SAFETY: all three are `List`s: a thin pointer at `WORD`.
+        let (wa, wa2, wb) = unsafe { (layout::word(&va), layout::word(&va2), layout::word(&vb)) };
+        assert_eq!(wa, wa2);
+        assert_ne!(wa, wb);
+        assert_ne!(wa, 0);
     }
 }
