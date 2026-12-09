@@ -647,19 +647,9 @@ unsafe fn new_object<const SOME: bool>(
             }
         };
         let fields = match **regs {
-            [a] => {
-                let mut f = ObjFields::new();
-                f.push(get(0, a));
-                f
-            }
-            [a, b] => ObjFields::from_buf([get(0, a), get(1, b)]),
-            _ => {
-                let mut f = ObjFields::with_capacity(regs.len());
-                for (i, &r) in regs.iter().enumerate() {
-                    f.push(get(i, r));
-                }
-                f
-            }
+            [a] => ObjFields::one(get(0, a)),
+            [a, b] => ObjFields::two(get(0, a), get(1, b)),
+            _ => ObjFields::from_fn(regs.len(), |i| get(i, regs[i])),
         };
         let obj = ClassObj::new_exact(*ty, fields);
         machine

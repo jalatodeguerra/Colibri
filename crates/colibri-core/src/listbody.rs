@@ -1,0 +1,272 @@
+//! The owned storage of a list: `{borrow, len, cap, ptr}` in a fixed layout (`repr(C)`), in place
+//! of a `RefCell<Vec<Value>>`.
+//!
+//! The layout is part of the contract that the native tier reads by offset (see
+//! `value::layout`): the offsets of the four words are [`BORROW`], [`LEN`], [`CAP`] and [`PTR`], a
+//! body is [`SIZE`] bytes, and `ptr` is the start of a heap block of `cap` values, of which the
+//! first `len` are initialised (`ptr` is dangling, aligned and never read or freed while `cap` is
+//! 0). The block is the global allocator's, of `cap * size_of::<Value>()` bytes, exactly as a
+//! `Vec<Value>` owns it; every operation that changes the length or the capacity runs *the
+//! `Vec`'s own code* on the same three words (`Vec::from_raw_parts`, the operation, and the three
+//! words written back), so the growth policy and the sizes the memory account sees are `Vec`'s,
+//! whatever the std version.
+//!
+//! `borrow` is the `RefCell` protocol: 0 free, `n > 0` that many shared borrows, `-1` a writer, and
+//! the same panics for a conflict. Every borrow here is short: no operation of this module runs
+//! Colibri code or calls back into the engine, except the closures of [`ListBody::with`] and
+//! [`ListBody::update`], which must not (their borrow is the one that catches a closure that
+//! does).
+//!
+//! The leaf reads (`len`, `read`) only check that no writer is active, without counting
+//! themselves: what they hand to their closure cannot be reached again from it, since the
+//! closures given to them are the callers' own, in this crate, and run no code but a clone.
+
+use std::cell::Cell;
+use std::marker::PhantomData;
+use std::mem::{ManuallyDrop, offset_of, size_of};
+
+use crate::value::Value;
+
+/// The storage of a list.
+#[repr(C)]
+pub struct ListBody {
+    borrow: Cell<isize>,
+    len: Cell<usize>,
+    cap: Cell<usize>,
+    ptr: Cell<*mut Value>,
+    /// The body owns its values (drop check).
+    _own: PhantomData<Value>,
+}
+
+/// Offset of the borrow flag in the body.
+pub const BORROW: usize = offset_of!(ListBody, borrow);
+/// Offset of the length (a `usize`, in values).
+pub const LEN: usize = offset_of!(ListBody, len);
+/// Offset of the capacity (a `usize`, in values).
+pub const CAP: usize = offset_of!(ListBody, cap);
+/// Offset of the pointer to the first value.
+pub const PTR: usize = offset_of!(ListBody, ptr);
+/// Size of a body.
+pub const SIZE: usize = size_of::<ListBody>();
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(BORROW == 0 && LEN == 8 && CAP == 16 && PTR == 24 && SIZE == 32);
+    assert!(size_of::<Value>() == 24);
+};
+
+#[cold]
+#[inline(never)]
+fn already_mutably_borrowed() -> ! {
+    panic!("RefCell already mutably borrowed")
+}
+
+#[cold]
+#[inline(never)]
+fn already_borrowed() -> ! {
+    panic!("RefCell already borrowed")
+}
+
+/// A hold on the body (a shared borrow, or the writer) that gives it back on every exit.
+struct Hold<'a> {
+    body: &'a ListBody,
+    /// What to add to `borrow` to release: -1 for a shared borrow, +1 for the writer.
+    release: isize,
+}
+
+impl Drop for Hold<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.body.borrow.set(self.body.borrow.get() + self.release);
+    }
+}
+
+/// The body's block as a `Vec` while an operation of the `Vec` runs; the three words are written
+/// back when it ends, panic or not. The writer hold is on for the whole time.
+struct Lent<'a> {
+    body: &'a ListBody,
+    vec: ManuallyDrop<Vec<Value>>,
+}
+
+impl Drop for Lent<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let b = self.body;
+        b.ptr.set(self.vec.as_mut_ptr());
+        b.len.set(self.vec.len());
+        b.cap.set(self.vec.capacity());
+        b.borrow.set(0);
+    }
+}
+
+impl ListBody {
+    /// A body that owns the block of `items`.
+    #[inline]
+    pub fn new(items: Vec<Value>) -> ListBody {
+        let mut items = ManuallyDrop::new(items);
+        ListBody {
+            borrow: Cell::new(0),
+            len: Cell::new(items.len()),
+            cap: Cell::new(items.capacity()),
+            ptr: Cell::new(items.as_mut_ptr()),
+            _own: PhantomData,
+        }
+    }
+
+    /// The pointer and the length, for a caller that knows what keeps them true.
+    #[inline]
+    pub fn raw(&self) -> (*mut Value, usize) {
+        (self.ptr.get(), self.len.get())
+    }
+
+    #[inline]
+    fn check_readable(&self) {
+        if self.borrow.get() < 0 {
+            already_mutably_borrowed();
+        }
+    }
+
+    #[inline]
+    fn check_writable(&self) {
+        match self.borrow.get() {
+            0 => {}
+            b if b < 0 => already_mutably_borrowed(),
+            _ => already_borrowed(),
+        }
+    }
+
+    /// The capacity, for the tests that compare it with a `Vec`'s.
+    #[cfg(test)]
+    pub(crate) fn cap_for_test(&self) -> usize {
+        self.cap.get()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.check_readable();
+        self.len.get()
+    }
+
+    /// Reads the elements for a closure that runs no code (a clone, an index).
+    #[inline]
+    pub fn read<R>(&self, f: impl FnOnce(&[Value]) -> R) -> R {
+        self.check_readable();
+        // SAFETY: `ptr` is valid for `len` initialised values (the struct's invariant) and no
+        // writer is active (checked); `f` is one of this crate's, which runs nothing that could
+        // reach the list.
+        f(unsafe { std::slice::from_raw_parts(self.ptr.get(), self.len.get()) })
+    }
+
+    /// Runs `f` on the elements under a shared borrow, which a writer cannot overlap.
+    pub fn with<R>(&self, f: impl FnOnce(&[Value]) -> R) -> R {
+        self.check_readable();
+        self.borrow.set(self.borrow.get() + 1);
+        let _hold = Hold {
+            body: self,
+            release: -1,
+        };
+        // SAFETY: as in `read`; the shared borrow is held until `f` is done.
+        f(unsafe { std::slice::from_raw_parts(self.ptr.get(), self.len.get()) })
+    }
+
+    /// Takes the writer hold.
+    #[inline]
+    fn write_hold(&self) -> Hold<'_> {
+        self.check_writable();
+        self.borrow.set(-1);
+        Hold {
+            body: self,
+            release: 1,
+        }
+    }
+
+    /// Runs `f` on the elements as a mutable slice, under the writer hold. A change of the
+    /// length or of the buffer is not possible from a slice.
+    #[inline]
+    pub fn write<R>(&self, f: impl FnOnce(&mut [Value]) -> R) -> R {
+        let _hold = self.write_hold();
+        // SAFETY: `ptr` is valid for `len` initialised values; the writer hold means no other
+        // slice over them exists.
+        f(unsafe { std::slice::from_raw_parts_mut(self.ptr.get(), self.len.get()) })
+    }
+
+    /// Runs `f` on the block as a `Vec`: its `push`, `insert`, `extend` and the rest are the
+    /// ones that decide the growth. The block, the length and the capacity are the body's again
+    /// when `f` returns or unwinds.
+    #[inline]
+    pub fn vec<R>(&self, f: impl FnOnce(&mut Vec<Value>) -> R) -> R {
+        self.check_writable();
+        self.borrow.set(-1);
+        // SAFETY: the invariant of the body is that `(ptr, len, cap)` describe a block the
+        // global allocator gave out for `cap` values with `len` of them initialised (or, for a
+        // `cap` of 0, a dangling aligned pointer): exactly what `Vec::from_raw_parts` takes.
+        // Ownership of the block goes to the `Vec`, and `Lent` hands it back with whatever the
+        // operation made of it. No other access exists meanwhile (the writer hold).
+        let vec = unsafe { Vec::from_raw_parts(self.ptr.get(), self.len.get(), self.cap.get()) };
+        let mut lent = Lent {
+            body: self,
+            vec: ManuallyDrop::new(vec),
+        };
+        f(&mut lent.vec)
+    }
+
+    /// The writer hold for a closure that must not run code (it is the guard against one that
+    /// does): `update`.
+    pub fn update<R>(
+        &self,
+        index: usize,
+        f: impl FnOnce(&mut crate::value::Value) -> R,
+    ) -> Option<R> {
+        let _hold = self.write_hold();
+        // SAFETY: as in `write`.
+        let items = unsafe { std::slice::from_raw_parts_mut(self.ptr.get(), self.len.get()) };
+        items.get_mut(index).map(f)
+    }
+
+    /// Takes the block out as a `Vec` (keeping its capacity), leaving the body empty.
+    #[inline]
+    pub fn take(&self) -> Vec<Value> {
+        self.replace(Vec::new())
+    }
+
+    /// Puts the block of `items` in place of the body's and returns the old one as a `Vec`.
+    #[inline]
+    pub fn replace(&self, items: Vec<Value>) -> Vec<Value> {
+        self.check_writable();
+        let mut items = ManuallyDrop::new(items);
+        // SAFETY: as in `vec`; the old block is handed over and the three words are replaced
+        // right away, so the block has one owner at every moment.
+        let old = unsafe { Vec::from_raw_parts(self.ptr.get(), self.len.get(), self.cap.get()) };
+        self.ptr.set(items.as_mut_ptr());
+        self.len.set(items.len());
+        self.cap.set(items.capacity());
+        old
+    }
+
+    /// For a list that is being freed: when every element is plain (`all_plain`), forgets them all
+    /// at once (the length becomes 0, the block stays) and says so; otherwise, or when the body is
+    /// borrowed, leaves it alone.
+    #[inline]
+    pub fn forget_if(&self, all_plain: impl FnOnce(&[Value]) -> bool) -> bool {
+        if self.borrow.get() != 0 {
+            return false;
+        }
+        // SAFETY: as in `read`.
+        let items = unsafe { std::slice::from_raw_parts(self.ptr.get(), self.len.get()) };
+        if !all_plain(items) {
+            return false;
+        }
+        // The caller vouches that the elements have no destructor, so not dropping them leaks
+        // nothing; with the length 0 nothing reads them again.
+        self.len.set(0);
+        true
+    }
+}
+
+impl Drop for ListBody {
+    fn drop(&mut self) {
+        // SAFETY: as in `vec`; the body is dying, so the block goes to a `Vec` that drops the
+        // elements in order and frees it.
+        drop(unsafe { Vec::from_raw_parts(self.ptr.get(), self.len.get(), self.cap.get()) });
+    }
+}
