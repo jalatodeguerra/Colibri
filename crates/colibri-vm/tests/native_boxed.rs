@@ -258,7 +258,19 @@ fn loops_over_lists_read_the_held_buffer_and_never_a_stale_one() {
     for x in xs { t += x }
     return t
 }
+fn fsum(xs: List[float]) -> float {
+    let mut t = 0.0
+    for x in xs { t += x }
+    return t
+}
+fn count(xs: List[bool]) -> int {
+    let mut t = 0
+    for x in xs { if x { t += 1 } }
+    return t
+}
 fn main() {
+    print(fsum([1.5, 2.5, 3.0]))
+    print(count([true, false, true, true]))
     let xs: List[int] = []
     for i in 0..50 { xs.push(i) }
     let mut s = 0
