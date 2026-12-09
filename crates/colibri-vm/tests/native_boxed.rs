@@ -178,11 +178,17 @@ fn auto_leaves_helper_bound_loops_to_the_interpreter_and_compiles_arithmetic() {
     assert!(stats.compiled > 0 && stats.entries > 0, "{stats:?}");
 }
 
-/// A loop of arithmetic with the end-of-statement checks for `Drop` hooks that a class with a
-/// hook brings: each check is a load and a branch on the path that runs, and a helper only when a
-/// hook is pending (never here). The cost model must not charge those helpers as calls the loop
-/// makes: charged, the checks outweigh the arithmetic and `auto` leaves a loop that runs 15%
-/// fewer instructions compiled to the interpreter.
+/// A loop of arithmetic with an end-of-statement check for `Drop` hooks (letting go of the copies
+/// of `t` may release a `Tok`): the check is a load and a branch on the path that runs, and a
+/// helper only when a hook is pending (never here). The cost model must not charge that helper as
+/// a call the loop makes.
+///
+/// The loop is balanced on purpose: its arithmetic just outweighs the helper calls it really makes
+/// (four copies of the boxed `t` and the drop of the four), so the check charged as one more call
+/// turns the gain negative and `auto` leaves the loop to the interpreter (with the constants of
+/// this writing: gain +55, and the check would cost 72). Retuning the constants of `Worth` moves
+/// that balance: rebalance the loop, and see this test fail again when a helper in a cold block is
+/// counted as a call.
 #[test]
 fn auto_does_not_charge_the_helpers_that_only_a_pending_hook_calls() {
     let src = "class Tok { id: int }
