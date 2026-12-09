@@ -1,7 +1,8 @@
 // allow: unused
 // The constructor takes the value of `head` only when it runs, after every other field is made.
-// A `?` or a panic in a later field finds `head` as it was: its hook runs once, when it dies,
-// after the hooks of the locals declared after it (`z`).
+// A panic in a later field finds `head` as it was: its hook runs once, when it dies, after the
+// hooks of the locals declared after it (`z`). (A later field with `?` makes the statement copy
+// `head` as before, so `build` checks the same rule without a take.)
 class Res {
     name: str
     next: Res?
