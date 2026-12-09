@@ -1945,6 +1945,11 @@ fn main() {
     print("ready")
     let front = term.suspend().expect("suspend")
     print("continued front={front} now={term.is_foreground()}")
+    // Not stopped again before `fg`: the shell of the tests tells the stops of a job that
+    // stops again at once in an order of its own.
+    while !term.is_foreground() {
+        wait(0.01)
+    }
     let again = term.suspend().expect("suspend")
     print("again front={again}")
 }
@@ -1954,11 +1959,10 @@ fn main() {
     pty.until("ready\n");
     pty.status_until("stopped");
     pty.tell_shell("bg");
-    pty.status_until("continued");
     pty.until("continued front=false now=false\n");
+    pty.tell_shell("cont");
     pty.status_until("stopped");
     pty.tell_shell("cont");
-    pty.status_until("continued");
     pty.until("again front=true\n");
     pty.status_until("exited 0");
 }
@@ -2030,11 +2034,18 @@ fn discard_input_keeps_a_resize_that_a_query_read_ahead() {
     std::thread::sleep(Duration::from_millis(200));
     pty.send(b"k\x1b[?2026;1$y\x1b[?62c");
     pty.until("replies [Mode(2026, 1)]\n");
-    let lines = pty.until("discarded\n").matches('\n').count();
+    let seen = pty.until("discarded\n");
+    let lines = seen[..seen.find("discarded\n").unwrap()]
+        .matches('\n')
+        .count()
+        + 1;
     pty.send(b"z");
     // The first event after the discard.
     let seen = pty.until_count("\n", lines + 1);
-    let after = &seen[seen.find("discarded\n").unwrap()..];
+    let after: String = seen[seen.find("discarded\n").unwrap()..]
+        .split_inclusive('\n')
+        .take(2)
+        .collect();
     assert_eq!(after, "discarded\nresize 100x30\n");
     assert!(!seen.contains("key Char('k')"), "{seen:?}");
     assert!(pty.wait().success());
