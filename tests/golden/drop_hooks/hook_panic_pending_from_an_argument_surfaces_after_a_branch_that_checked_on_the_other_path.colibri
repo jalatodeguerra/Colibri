@@ -1,0 +1,32 @@
+// A `Drop` hook panicked while the arguments of `g` were being made, and the panic is pending when
+// `g` starts. The `if` checks for hook panics only on the path it does not take here; where the
+// two paths join, the list is not known to be empty, so the next statement that releases anything
+// raises the panic, even when what it releases could not run a hook itself.
+class Res { name: str }
+impl Drop for Res {
+    fn drop(self) {
+        print("drop {self.name}")
+        panic("hook {self.name}")
+    }
+}
+class Note { text: str }
+struct Pt { x: int, y: int }
+fn g(a: (), k: int) -> int {
+    let mut n = Note { text: "a" }
+    if k == 1 {
+        n = Note { text: "one" }
+    }
+    n = Note { text: "two" }
+    let p = [Pt { x: 1, y: 2 }]
+    p[0] = Pt { x: k, y: k }
+    print("g goes on with {n.text} {p[0].x}")
+    return k
+}
+fn main() {
+    let ys = [Res { name: "r" }]
+    let z = g(ys.clear(), 2)
+    print("after {z}")
+}
+
+// expect: drop r
+// panic: hook r

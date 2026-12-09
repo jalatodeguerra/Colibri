@@ -1,0 +1,26 @@
+// allow: unused
+// An observer reached through an enum variant.
+// The overwrite comes right after a statement that has checked, with nothing since that could
+// have left a panic, so only the type of what it releases can make it check.
+class Res { name: str }
+impl Drop for Res {
+    fn drop(self) {
+        print("drop {self.name}")
+        panic("hook {self.name}")
+    }
+}
+
+enum Slot { Empty, Full(Res) }
+
+class Tick { n: int }
+
+fn main() {
+    let mut s = Slot.Full(Res { name: "a" })
+    let mut t = Tick { n: 0 }
+    t = Tick { n: 1 }
+    s = Slot.Empty
+    print("after {t.n}")
+}
+
+// expect: drop a
+// panic: hook a

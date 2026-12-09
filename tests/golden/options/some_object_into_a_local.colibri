@@ -1,0 +1,62 @@
+// allow: unused
+// `some(Class { .. })` that goes straight into a local (a `let`, or an assignment that may read the
+// local it overwrites) is one instruction; as an argument, a field or an element it is not.
+// Either way the object lives as long as its owner, and a hook runs at the same point.
+class Node {
+    value: int
+    next: Node?
+}
+
+class Res {
+    name: str
+}
+
+impl Drop for Res {
+    fn drop(self) {
+        print("drop {self.name}")
+    }
+}
+
+fn count(n: Node?) -> int {
+    let mut total = 0
+    let mut cur = n
+    while let some(x) = cur {
+        total += x.value
+        cur = x.next
+    }
+    return total
+}
+
+fn main() {
+    let mut head: Node? = none
+    for i in 1..=4 {
+        head = some(Node { value: i, next: head })
+    }
+    print(count(head))
+    let first = some(Node { value: 10, next: head })
+    print(count(first))
+    print(count(some(Node { value: 100, next: first })))
+    head = some(Node { value: 1000, next: none })
+    print(count(head))
+
+    let mut r = some(Res { name: "a" })
+    print("made a")
+    r = some(Res { name: "b" })
+    print("replaced a")
+    let s = some(Res { name: "c" })
+    print("made c")
+    r = none
+    print("cleared b")
+}
+
+// expect: 10
+// expect: 20
+// expect: 120
+// expect: 1000
+// expect: made a
+// expect: drop a
+// expect: replaced a
+// expect: made c
+// expect: drop b
+// expect: cleared b
+// expect: drop c

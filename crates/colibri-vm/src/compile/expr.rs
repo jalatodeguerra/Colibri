@@ -162,6 +162,8 @@ impl FnCompiler<'_> {
     /// that holds no value (see [`dst_safe`] for writing into a live local).
     pub(super) fn expr(&mut self, e: &Expr, dst: Reg) {
         let span = e.span;
+        // Only the expression a statement hands straight to its local may use the fact.
+        let persists = self.persist_dst.take() == Some(dst);
         if !matches!(&e.kind, ExprKind::Lit(_))
             && let Some(lit) = eval_const(e)
         {
@@ -245,6 +247,30 @@ impl FnCompiler<'_> {
                     (Site::Object(*ty, regs), |d, site| Op::NewObject { d, site })
                 });
             }
+            ExprKind::Variant { ty, variant, args }
+                if persists
+                    && *ty == colibri_check::types::OPTION_TYPE
+                    && *variant == colibri_check::types::VARIANT_SOME
+                    && let [arg] = args.as_slice()
+                    && let ExprKind::Object { ty: class, fields } = &arg.kind
+                    && self.env.debug.is_none()
+                    && self.env.observer_free(&arg.ty) =>
+            {
+                // `some(Class { .. })` that lands in a local which outlives the statement: the
+                // object is made inside the variant. The temporary the two-step form keeps for
+                // the object until the statement ends would hold the object no longer than the
+                // local does, so nothing can tell the difference (a class without hooks: if a
+                // check at the statement end unwinds, the object would die at another point
+                // among the temporaries otherwise). The instruction and its drops carry the
+                // object's span, as `NewObject` did: the leak detector reports where an object
+                // was made, and `--profile-rc` counts by line.
+                self.construct(fields.iter().collect(), dst, arg.span, |regs| {
+                    (Site::Object(*class, regs), |d, site| Op::NewSomeObj {
+                        d,
+                        site,
+                    })
+                });
+            }
             ExprKind::Variant { ty, variant, args } => {
                 self.construct(args.iter().collect(), dst, span, |regs| {
                     (Site::Variant(*ty, *variant, regs), |d, site| {
@@ -269,7 +295,7 @@ impl FnCompiler<'_> {
                 self.expr(inner, s);
                 self.emit(Op::ToWeak { d: dst, s }, span);
                 self.free_moved(s);
-                self.releases += 1;
+                self.count_release(&inner.ty);
             }
             ExprKind::FromWeak(inner) => {
                 let s = self.operand(inner, false);

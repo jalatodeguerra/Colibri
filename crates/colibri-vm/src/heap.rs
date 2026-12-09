@@ -67,6 +67,32 @@ impl Machine {
         chunk: &Chunk,
         base: usize,
         pc: usize,
+        args: [u16; 2],
+    ) -> Result<(), Ctl> {
+        self.new_object::<false>(fiber, chunk, base, pc, args)
+    }
+
+    /// `NewSomeObj`: `NewObject` followed by `NewVariant` of `some`, without a register for the
+    /// object in between.
+    #[inline(never)]
+    pub(crate) fn op_new_some_obj(
+        &mut self,
+        fiber: &mut VmFiber,
+        chunk: &Chunk,
+        base: usize,
+        pc: usize,
+        args: [u16; 2],
+    ) -> Result<(), Ctl> {
+        self.new_object::<true>(fiber, chunk, base, pc, args)
+    }
+
+    #[inline(always)]
+    fn new_object<const SOME: bool>(
+        &mut self,
+        fiber: &mut VmFiber,
+        chunk: &Chunk,
+        base: usize,
+        pc: usize,
         [d, site]: [u16; 2],
     ) -> Result<(), Ctl> {
         let Site::Object(ty, regs) = &chunk.sites[usize::from(site)] else {
@@ -87,7 +113,12 @@ impl Machine {
         };
         let obj = ClassObj::new_exact(*ty, fields);
         self.core.track_object(&obj, Some(chunk.spans[pc - 1]));
-        Self::put_reg(fiber, base + usize::from(d), Value::Obj(obj));
+        let value = if SOME {
+            Value::SomeObj(obj)
+        } else {
+            Value::Obj(obj)
+        };
+        Self::put_reg(fiber, base + usize::from(d), value);
         Ok(())
     }
 

@@ -552,6 +552,13 @@ pub enum Op {
         d: Reg,
         site: u16,
     },
+    /// `d = some(new class object)`: `NewObject` and `NewVariant` of `some` in one instruction,
+    /// for a value that goes straight into a local that outlives the statement. The site is
+    /// the object's (`Site::Object`); the object is never in a register of its own.
+    NewSomeObj {
+        d: Reg,
+        site: u16,
+    },
     NewTuple {
         d: Reg,
         site: u16,
@@ -1140,6 +1147,7 @@ impl Op {
             | Op::NewStruct { .. }
             | Op::NewObject { .. }
             | Op::NewVariant { .. }
+            | Op::NewSomeObj { .. }
             | Op::NewTuple { .. }
             | Op::NewList { .. }
             | Op::NewMap { .. }

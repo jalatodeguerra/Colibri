@@ -319,7 +319,8 @@ fn each(ps: List[P]) {
     // (in the pad: `FoldHooks` at 0021, then `ForWriteBackLend` at 0022). The slot holds `()`
     // and the element is release-inert, so the write-back releases nothing and no
     // `CheckHooks` follows it on the normal path; the pad lets go of the guard and drops the
-    // source (0024-0025).
+    // source (0024-0025). After the loop's own check (0013) nothing can have left a hook panic,
+    // so the drop of `xs` (a list of structs of scalars) checks nothing (0014).
     let expected = "\
 0000  Step 2
 0001  Copy r1 r0
@@ -335,7 +336,7 @@ fn each(ps: List[P]) {
 0011  Jmp -> 0005
 0012  Unhold
 0013  DropCheck r3
-0014  DropCheck r1
+0014  Drop r1
 0015  ReturnUnit
 0016  Drop r1
 0017  FoldHooks
@@ -375,7 +376,8 @@ fn each(ps: List[P]) {
     // consecutive registers. `ForListNextVar` skips the `Jmp` that ends the loop when it
     // produced an item. The write-back is the last act of a trip, after the trip's hook check
     // (in the pad: `FoldHooks` at 0022, then `ForWriteBack` at 0023); the pad then lets go of
-    // the guard and drops the source (0025-0026).
+    // the guard and drops the source (0025-0026). The class has no hook, so after the loop's own
+    // check (0014) the drop of `xs` checks nothing (0015).
     let expected = "\
 0000  Step 2
 0001  Copy r1 r0
@@ -392,7 +394,7 @@ fn each(ps: List[P]) {
 0012  Jmp -> 0005
 0013  Unhold
 0014  DropCheck r3
-0015  DropCheck r1
+0015  Drop r1
 0016  ReturnUnit
 0017  Drop r1
 0018  FoldHooks
@@ -1059,8 +1061,10 @@ fn count(ws: List[str], p: str) -> int {
     assert!(count.contains("StrStartsWith r"), "{count}");
     assert!(!count.contains("Builtin"), "{count}");
     // Nothing in the loop can release a class object, so no trip checks for a hook panic: the one
-    // check left is the function's own, after the loop.
-    assert_eq!(count.matches("CheckHooks").count(), 1, "{count}");
+    // check left is the loop statement's own, after the loop (the function's own, after it,
+    // could find nothing).
+    let checks = count.matches("CheckHooks").count() + count.matches("DropCheck").count();
+    assert_eq!(checks, 1, "{count}");
     // A built-in that takes and returns scalars and strings is no release either.
     let pieces = dis(src, "pieces");
     assert!(pieces.contains("Builtin(StrSplit)"), "{pieces}");
@@ -1095,4 +1099,221 @@ fn main() {
     print(out[1])
 }";
     assert_eq!(run_ok(src), "121\n122\n");
+}
+
+// ---- observer-free releases ----
+
+/// How many hook checks `f` makes in its body (not in its landing pads).
+fn hook_checks(src: &str) -> usize {
+    dis(src, "f")
+        .lines()
+        .filter(|l| l.contains("CheckHooks") || l.contains("DropCheck"))
+        .filter(|l| !l.contains("FoldHooks"))
+        .count()
+}
+
+/// `f` overwrites a local of the type three times, with no call in it. The first overwrite
+/// always checks for hook panics (one may be pending when `f` starts: a caller's argument, an
+/// enclosing hook); the two after it check only when the release can run anything.
+fn overwrite(decls: &str, ty: &str, generics: &str) -> String {
+    format!(
+        "{decls}\nfn f{generics}(a: {ty}, b: {ty}) {{\n    let mut x = a\n    x = b\n    x = a\n    x = b\n}}\nfn main() {{}}\n"
+    )
+}
+
+const HOOKED: &str = "class Res { name: str }\nimpl Drop for Res {\n    fn drop(self) {}\n}\n";
+
+#[test]
+fn releases_of_observer_free_types_make_no_hook_check() {
+    let cases: [(&str, &str, &str); 9] = [
+        ("struct of scalars", "struct P { a: int, b: str }", "P"),
+        ("class", "class N { v: int }", "N"),
+        (
+            "recursive class through an option",
+            "class N { v: int\n    next: N? }",
+            "N?",
+        ),
+        ("recursive enum", "enum T { Leaf, Node(T, int, T) }", "T"),
+        ("list of classes", "class N { v: int }", "List[N]"),
+        ("map of classes", "class N { v: int }", "Map[str, N]"),
+        ("weak field", "class N { v: int\n    up: weak N }", "N"),
+        (
+            "generic struct at a free type",
+            "struct W[T] { v: T }\nclass N { v: int }",
+            "W[N]",
+        ),
+        ("tuple", "class N { v: int }", "(N, int, str)"),
+    ];
+    for (what, decls, ty) in cases {
+        let n = hook_checks(&overwrite(decls, ty, ""));
+        assert_eq!(
+            n,
+            1,
+            "{what}: expected the first overwrite's hook check only:\n{}",
+            dis(&overwrite(decls, ty, ""), "f")
+        );
+    }
+}
+
+#[test]
+fn releases_of_values_that_can_reach_an_observer_keep_their_hook_check() {
+    let cases: [(&str, String, &str, &str); 16] = [
+        ("a Drop hook", HOOKED.into(), "Res", ""),
+        (
+            "a struct field",
+            format!("{HOOKED}struct H {{ r: Res }}"),
+            "H",
+            "",
+        ),
+        (
+            "an enum variant",
+            format!("{HOOKED}enum S {{ E, F(Res) }}"),
+            "S",
+            "",
+        ),
+        ("a list", HOOKED.into(), "List[Res]", ""),
+        ("a map value", HOOKED.into(), "Map[int, Res]", ""),
+        ("an option", HOOKED.into(), "Res?", ""),
+        ("a tuple", HOOKED.into(), "(int, Res)", ""),
+        (
+            "a class field",
+            format!("{HOOKED}class H {{ r: Res }}"),
+            "H",
+            "",
+        ),
+        (
+            "an interface value",
+            "interface I {\n    fn n(self) -> int\n}".into(),
+            "I",
+            "",
+        ),
+        ("a closure", String::new(), "fn() -> int", ""),
+        ("a type parameter", String::new(), "T", "[T]"),
+        (
+            "a generic struct at a hooked type",
+            format!("{HOOKED}struct W[T] {{ v: T }}"),
+            "W[Res]",
+            "",
+        ),
+        ("a CoGroup", "struct O { g: CoGroup }".into(), "O", ""),
+        ("a Task", "struct O { t: Task[int] }".into(), "O", ""),
+        ("a Channel", "struct O { c: Channel[int] }".into(), "O", ""),
+        ("a Shared", "struct O { s: Shared[int] }".into(), "O", ""),
+    ];
+    for (what, decls, ty, generics) in cases {
+        let src = overwrite(&decls, ty, generics);
+        let n = hook_checks(&src);
+        assert!(
+            n >= 3,
+            "{what}: expected a hook check per overwrite:\n{}",
+            dis(&src, "f")
+        );
+    }
+    // A Mutex and a class with a hooked field behind a weak-free chain.
+    let src = overwrite("struct O { m: Mutex[int] }", "O", "");
+    assert!(hook_checks(&src) >= 3, "a Mutex");
+    let src = overwrite(
+        &format!("{HOOKED}class A {{ b: B }}\nclass B {{ r: Res }}"),
+        "A",
+        "",
+    );
+    assert!(hook_checks(&src) >= 3, "a hook two classes down");
+}
+
+/// The checks and calls of `f`'s body (up to its first landing pad) in order, as `C` (a
+/// check) and `K` (a call).
+fn check_shape(src: &str) -> String {
+    let mut out = String::new();
+    for line in dis(src, "f").lines() {
+        if line.contains("FoldHooks") || line.contains("Resume") {
+            break;
+        }
+        if line.contains("CheckHooks") || line.contains("DropCheck") {
+            out.push('C');
+        } else if line.contains(" Call ") {
+            out.push('K');
+        }
+    }
+    out
+}
+
+#[test]
+fn a_release_that_needs_no_check_keeps_it_after_a_call_and_at_a_jump_target() {
+    // `x` holds objects of a class without a hook. A check is left out only where the last
+    // check is behind it in straight-line code with nothing since that could have added a
+    // panic: never first in the function, after a call (`g` may come back with a panic that
+    // was pending when it was called) or at the top of a loop trip.
+    let src = "class N { v: int }
+fn g() -> int => 1
+fn f(a: N, b: N, n: int) {
+    let mut x = a
+    x = b
+    x = a
+    let _y = g()
+    x = b
+    x = a
+    for _ in 0..n {
+        x = b
+        x = a
+    }
+}
+fn main() {}
+";
+    let shape = check_shape(src);
+    // `x = b` checks (first), `x = a` not; the call's statement releases nothing; `x = b`
+    // checks (after the call), `x = a` not; in the loop `x = b` checks (a trip starts at a
+    // jump target), `x = a` not; the loop's own statement ends with a check (its exit is a
+    // jump target), and the end of `f` with nothing more to check.
+    assert_eq!(shape, "CKCCC", "{}", dis(src, "f"));
+    let free = "class N { v: int }
+fn f(a: N, b: N) {
+    let mut x = a
+    x = b
+    x = a
+}
+fn main() {}
+";
+    assert_eq!(hook_checks(free), 1, "{}", dis(free, "f"));
+}
+
+// ---- some(object) ----
+
+#[test]
+fn some_of_a_new_object_stored_in_a_local_is_one_instruction() {
+    let src = "class N { v: int\n    next: N? }
+fn f(n: N?) -> int {
+    let mut head: N? = none
+    head = some(N { v: 1, next: head })
+    let other = some(N { v: 2, next: none })
+    return 0
+}
+fn main() {}
+";
+    let d = dis(src, "f");
+    assert_eq!(d.matches("NewSomeObj").count(), 2, "{d}");
+    assert!(!d.contains("NewObject"), "{d}");
+}
+
+#[test]
+fn some_of_a_new_object_that_may_die_before_the_statement_ends_keeps_two_steps() {
+    // An argument dies when the callee returns, a field or an element with its owner, a class
+    // with a hook is never fused.
+    let src = "class N { v: int }
+class R { v: int }
+impl Drop for R {
+    fn drop(self) {}
+}
+fn take(n: N?) {}
+fn f() {
+    take(some(N { v: 1 }))
+    let xs = [some(N { v: 2 })]
+    let mut r: R? = none
+    r = some(R { v: 3 })
+    let r2 = some(R { v: 4 })
+}
+fn main() {}
+";
+    let d = dis(src, "f");
+    assert!(!d.contains("NewSomeObj"), "{d}");
+    assert_eq!(d.matches("NewObject").count(), 4, "{d}");
 }

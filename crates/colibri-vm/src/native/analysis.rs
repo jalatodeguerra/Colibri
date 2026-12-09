@@ -463,7 +463,7 @@ impl<'a> Analysis<'a> {
                                 ud_pc = Some(u);
                             }
                         }
-                        Op::NewObject { d, site } => {
+                        Op::NewObject { d, site } | Op::NewSomeObj { d, site } => {
                             if let Some(Site::Object(_, regs)) =
                                 self.chunk.sites.get(usize::from(site))
                             {
@@ -1339,7 +1339,7 @@ impl<'a> Analysis<'a> {
                 st.set(d, Slot::MEM);
                 done!()
             }
-            Op::NewObject { d, site } if ok(d) => {
+            Op::NewObject { d, site } | Op::NewSomeObj { d, site } if ok(d) => {
                 let Some(Site::Object(_, regs)) = self.chunk.sites.get(usize::from(site)) else {
                     return exit(Why::Unsupported);
                 };

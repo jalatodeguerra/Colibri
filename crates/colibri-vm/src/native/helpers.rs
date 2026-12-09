@@ -575,6 +575,32 @@ pub(crate) unsafe extern "C" fn rt_new_object(
     chunk: *const Chunk,
     base: u64,
 ) -> u32 {
+    // SAFETY: the caller's contract is `new_object`'s.
+    unsafe { new_object::<false>(ctx, d_site, pc, flush, chunk, base) }
+}
+
+/// `NewSomeObj`: `rt_new_object`, with the object put into `d_reg` as `some(obj)`.
+pub(crate) unsafe extern "C" fn rt_new_some_obj(
+    ctx: *mut NativeCtx,
+    d_site: u32,
+    pc: u32,
+    flush: *const FlushDesc,
+    chunk: *const Chunk,
+    base: u64,
+) -> u32 {
+    // SAFETY: the caller's contract is `new_object`'s.
+    unsafe { new_object::<true>(ctx, d_site, pc, flush, chunk, base) }
+}
+
+#[inline(always)]
+unsafe fn new_object<const SOME: bool>(
+    ctx: *mut NativeCtx,
+    d_site: u32,
+    pc: u32,
+    flush: *const FlushDesc,
+    chunk: *const Chunk,
+    base: u64,
+) -> u32 {
     // The destination and the site travel in one word: a call has six argument registers.
     let (d_reg, site) = (d_site & 0xffff, d_site >> 16);
     plain(ctx, |c| {
@@ -619,7 +645,12 @@ pub(crate) unsafe extern "C" fn rt_new_object(
         machine
             .core
             .track_object(&obj, top.spans.get(pc as usize).copied());
-        Machine::put_reg(fiber, base + d_reg as usize, Value::Obj(obj));
+        let value = if SOME {
+            Value::SomeObj(obj)
+        } else {
+            Value::Obj(obj)
+        };
+        Machine::put_reg(fiber, base + d_reg as usize, value);
         1
     })
 }

@@ -249,7 +249,9 @@ impl FnCompiler<'_> {
                     self.end_group_keeping(m, l, span);
                     self.push_item(Item::Reg(l));
                 } else {
+                    self.persist_dst = Some(l);
                     self.expr(init, l);
+                    self.persist_dst = None;
                     if kind_of(ty) == Kind::Scalar {
                         self.end_group(m, span);
                     } else {
