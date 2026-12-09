@@ -220,6 +220,8 @@ pub(crate) struct NativeCtx {
     /// The native stack positions a call may be made from: `stack_lo` up to `stack_lo +
     /// stack_span` (half the budget either side of the fiber's base). Native code tests its own
     /// stack pointer before it calls through the scalar entry.
+    /// Both are set when the context is made and never written again: compiled code loads them as
+    /// read-only (`lower.rs`, `call`), which stays true only while that holds.
     pub stack_lo: u64,
     pub stack_span: u64,
     /// What the frame that returned last was an entry from Rust with.

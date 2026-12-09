@@ -2549,10 +2549,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 }
                 let entry = self.iconst(I32, i64::from(FAST_ENTRY));
                 let a = entry_args(d.args, d.arity, new_base, after);
-                let inst = self
-                    .b
-                    .ins()
-                    .call(d.func, &[ctx, entry, a[0], a[1], a[2]]);
+                let inst = self.b.ins().call(d.func, &[ctx, entry, a[0], a[1], a[2]]);
                 let st = self.b.inst_results(inst)[0];
                 self.b.ins().jump(d.post, &[st.into()]);
             }
@@ -2671,14 +2668,19 @@ impl<'a, 'b> Lower<'a, 'b> {
             // The native stack: a call is made only from within half the budget either side of
             // where the fiber began, as `rt_call` tests; beyond it the interpreter goes on with
             // heap frames.
+            // `stack_lo` and `stack_span` are set when the context is made and never written
+            // again, so these two loads are read-only and the sites of one function share them.
+            // (Nothing else in the context is: the optimiser may not move or merge those.)
             let sp = self.b.ins().get_stack_pointer(I64);
-            let lo = self
-                .b
-                .ins()
-                .load(I64, MemFlagsData::trusted(), ctx, self.off_stack_lo);
+            let lo = self.b.ins().load(
+                I64,
+                MemFlagsData::trusted().with_readonly(true),
+                ctx,
+                self.off_stack_lo,
+            );
             let span = self.b.ins().load(
                 I64,
-                MemFlagsData::trusted(),
+                MemFlagsData::trusted().with_readonly(true),
                 ctx,
                 std::mem::offset_of!(NativeCtx, stack_span) as i32,
             );
