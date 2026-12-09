@@ -702,8 +702,11 @@ impl NativeState {
     /// the old module is freed once nothing that runs it is left.
     pub(crate) fn new_generation(&mut self) {
         // Native activations never span a reload: code that runs holds records and call sites of
-        // the program it began in, and calls its own function by its own machine function.
-        debug_assert_eq!(
+        // the program it began in, and calls its own function by its own machine function, and a
+        // record's frame is made with the chunk that the function table holds. Checked in every
+        // build (a host function has `&mut Machine` and could patch under native code); it costs
+        // one compare per load or patch.
+        assert_eq!(
             self.active, 0,
             "a program was loaded or patched while native code runs"
         );

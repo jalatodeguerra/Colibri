@@ -142,8 +142,10 @@ pub(crate) fn pending_records(c: &NativeCtx) -> usize {
 /// Makes a real `Frame` of every native frame record, oldest first, and empties the shadow
 /// stack. Every point that can observe the frames calls it first (see the list in the notes of
 /// the native tier): a call into the interpreter's own entry, an exit, a throw, a panic, the
-/// statement-end check. Cannot panic: the frame stack grows by `reserve`, and allocation never
-/// fails here.
+/// statement-end check. Cannot panic: the frame stack grows by `reserve`, allocation never
+/// fails here, and every record's function has its chunk in the function table, which does not
+/// change while native code runs (`NativeState::new_generation` asserts that; the `expect` in
+/// `materialise_records` is only the net for a broken invariant).
 #[inline(always)]
 pub(crate) fn materialise(c: &mut NativeCtx) {
     if c.rec_top != c.rec_buf {
