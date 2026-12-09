@@ -378,18 +378,14 @@ impl FnCompiler<'_> {
     /// (`head = some(Node { next: head })`): if one of the items is a bare read of that local,
     /// the constructor takes the local's value instead of cloning it (`Site::Take`).
     ///
-    /// Why this changes no lifetime. The value's owner is the local until the constructor
-    /// runs, as before: the item is not copied into a temporary, so nothing in between sees a
-    /// difference (the other items run first, and `take_slot` rules out any that could write the
-    /// local; a panic or a suspension in them finds the local intact, which keeps the value
-    /// alive exactly as long as the temporary copy would have, since the copy was released at
-    /// the statement's end and the local only at its overwrite or scope end, and neither is
-    /// before the other can matter: on a panic both die in the landing pad, last the
-    /// local). The constructor then moves the value into the new object, and the store that
-    /// follows overwrites the (now empty) local: the old value is not released there but lives
-    /// on in its new owner, which is the "explicit transfer" of DESIGN section 11.2 (a store into a
-    /// field). The construction itself cannot fail after the move (a memory limit is checked
-    /// before).
+    /// Why this changes no lifetime. The local owns the value until the constructor runs: the
+    /// item is not copied into a temporary, the other items run first (`take_slot` rules out
+    /// any that could write the local), and a panic, `?`, cancellation or suspension among them
+    /// finds the local intact, so the value dies exactly where it did with a copy. The
+    /// constructor then moves the value into the new object, and the store that follows
+    /// overwrites the empty local: the old value is not released but lives on in its new
+    /// owner, the "store into a field" transfer of DESIGN section 11.2. Nothing can fail or
+    /// run code between the move and the store (a memory limit is checked before the move).
     pub(super) fn construct_taking(
         &mut self,
         items: Vec<&Expr>,
