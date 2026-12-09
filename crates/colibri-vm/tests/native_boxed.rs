@@ -374,3 +374,39 @@ fn main() {
 ",
     );
 }
+
+/// A call that grows the register file moves it (the callee's recursion makes room for its frames
+/// inside the caller's native run), and the caller then reads and writes its registers in memory
+/// inline: through the file as it is after the call, never the one before. Here a map literal is
+/// built in a temporary by helpers (in the real file) and moved inline into its local right after
+/// the call; a move made in the old file would leave the map in the temporary and the local
+/// empty. The depth grows with each run of `work`, so the file moves while `work` runs natively,
+/// and the strings kept in between stop it from growing in place.
+#[test]
+fn a_register_file_moved_by_a_call_is_the_one_native_code_uses_after_it() {
+    compare_inline(
+        "fn deep(n: int) -> int {
+    if n == 0 { return 0 }
+    return 1 + deep(n - 1)
+}
+fn work(m: int) -> int {
+    let mut total = 0
+    let keep: List[str] = []
+    for i in 1..30 {
+        keep.push(\"pad {i}\")
+        let d = deep(i * m)
+        let mp: Map[str, int] = {\"a\": d, \"b\": i}
+        total += mp.len() + mp[\"a\"]
+    }
+    return total + keep.len()
+}
+fn main() {
+    print(work(1))
+    print(work(1))
+    print(work(4))
+    print(work(10))
+    print(work(20))
+}
+",
+    );
+}
