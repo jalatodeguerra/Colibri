@@ -912,16 +912,14 @@ fn suspend(_cx: &mut Ctx) -> Result<bool, TypedError> {
 /// program has no terminal of its own (standard input is not one, or was given by the host);
 /// `true` on Windows, which has no job control.
 fn is_foreground(cx: &mut Ctx) -> bool {
-    if process_input(cx).is_none() {
-        return false;
-    }
+    let own_terminal = process_input(cx).is_some();
     #[cfg(unix)]
     {
-        sys::foreground().unwrap_or(false)
+        own_terminal && sys::foreground().unwrap_or(false)
     }
     #[cfg(windows)]
     {
-        true
+        own_terminal
     }
 }
 
