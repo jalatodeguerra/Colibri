@@ -1548,7 +1548,9 @@ mod tests {
         assert!(roomy.push(Value::Int(1)).is_ok());
         let leaf_writes: [(&str, &dyn Fn()); 4] = [
             ("push", &|| drop(roomy.push(Value::Int(2)))),
-            ("push_plain", &|| drop(roomy.push_plain(Value::Int(2)))),
+            ("push_plain", &|| {
+                let _ = roomy.push_plain(Value::Int(2));
+            }),
             ("lend_at", &|| drop(roomy.lend_at(0))),
             ("unlend_at", &|| drop(roomy.unlend_at(0, Value::Unit))),
         ];
@@ -1564,7 +1566,9 @@ mod tests {
         }
         // And the leaf reads, from inside a write.
         let leaf_reads: [(&str, &dyn Fn()); 3] = [
-            ("len", &|| drop(roomy.len())),
+            ("len", &|| {
+                let _ = roomy.len();
+            }),
             ("at", &|| drop(roomy.at(0))),
             ("snapshot", &|| drop(roomy.snapshot())),
         ];
@@ -1597,14 +1601,18 @@ mod tests {
             // Every writer, inside a reader and inside a writer.
             let writers: [(&str, &dyn Fn()); 4] = [
                 ("set_field", &|| drop(obj.set_field(0, Value::Int(9)))),
-                ("update_field", &|| drop(obj.update_field(0, |_| ()))),
+                ("update_field", &|| {
+                    let _ = obj.update_field(0, |_| ());
+                }),
                 ("take_fields", &|| drop(obj.take_fields())),
                 ("release_fields", &|| obj.release_fields(|_| ())),
             ];
             for (what, write) in writers {
                 let msg = panic_message(|| obj.with_fields(|_| write()));
                 assert_eq!(msg.as_deref(), Some("RefCell already borrowed"), "{what}");
-                let msg = panic_message(|| drop(obj.update_field(0, |_| write())));
+                let msg = panic_message(|| {
+                    let _ = obj.update_field(0, |_| write());
+                });
                 assert_eq!(
                     msg.as_deref(),
                     Some("RefCell already mutably borrowed"),
@@ -1618,7 +1626,9 @@ mod tests {
                 ("snapshot", &|| drop(obj.snapshot())),
             ];
             for (what, read) in readers {
-                let msg = panic_message(|| drop(obj.update_field(0, |_| read())));
+                let msg = panic_message(|| {
+                    let _ = obj.update_field(0, |_| read());
+                });
                 assert_eq!(
                     msg.as_deref(),
                     Some("RefCell already mutably borrowed"),
