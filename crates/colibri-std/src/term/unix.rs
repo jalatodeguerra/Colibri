@@ -506,8 +506,9 @@ pub(super) fn unwatch_job_control() {
 
 /// Stops the process group, as a program that suspends itself does (`kill(0, SIGTSTP)`): its
 /// children in the group stop with it. With the handler of `watch_job_control` the terminal is
-/// given back first; without it the default action stops the process at once. Returns when the
-/// signal has been delivered, which is after the process went on if it stopped.
+/// given back first; without it the default action stops the process at once. When the calling
+/// thread takes the signal this returns after the process went on; another thread may take it
+/// (macOS gives it to the first thread that does not block it), and then this returns at once.
 pub(super) fn stop_process_group() {
     // SAFETY: plain system call.
     unsafe {

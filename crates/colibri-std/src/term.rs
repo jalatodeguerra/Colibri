@@ -276,21 +276,45 @@ struct Mode {
     stopped: bool,
     /// The size of the terminal when it was stopped.
     stop_size: Option<(u32, u32)>,
+    /// How many stops the thread of the signals has seen (given back for or not).
+    #[cfg(unix)]
+    stops: u64,
+    /// A `suspend` waits for the continue of the stop it asked for: the number of stops seen
+    /// when it asked. Only a continue after a later stop is its own: that one goes to it, and
+    /// is no `Event.Resumed`.
+    #[cfg(unix)]
+    suspending: Option<u64>,
+    /// How many times the wait of a `suspend` ended: its continue came (in the foreground or
+    /// not), or the mode was given back for good meanwhile.
+    #[cfg(unix)]
+    suspends_over: u64,
 }
 
-static MODE: Mutex<Mode> = Mutex::new(Mode {
-    depth: 0,
-    epoch: 0,
-    saved: None,
-    watching: false,
-    paste: false,
-    focus: false,
-    kitty: false,
-    away: 0,
-    job: false,
-    stopped: false,
-    stop_size: None,
-});
+impl Mode {
+    const fn new() -> Mode {
+        Mode {
+            depth: 0,
+            epoch: 0,
+            saved: None,
+            watching: false,
+            paste: false,
+            focus: false,
+            kitty: false,
+            away: 0,
+            job: false,
+            stopped: false,
+            stop_size: None,
+            #[cfg(unix)]
+            stops: 0,
+            #[cfg(unix)]
+            suspending: None,
+            #[cfg(unix)]
+            suspends_over: 0,
+        }
+    }
+}
+
+static MODE: Mutex<Mode> = Mutex::new(Mode::new());
 
 /// The lock of the mode. SIGTSTP is held back on the thread while it holds the lock (or waits
 /// for it): its handler waits for the thread of the signals to give the terminal back, which
@@ -394,6 +418,11 @@ impl Mode {
         let given_back = std::mem::take(&mut self.away) > 0;
         self.stopped = false;
         self.stop_size = None;
+        // A `suspend` that waits has no terminal to take again: it goes on.
+        #[cfg(unix)]
+        if self.suspending.take().is_some() {
+            self.suspends_over += 1;
+        }
         if std::mem::take(&mut self.job) {
             sys::unwatch_job_control();
         }
@@ -698,53 +727,114 @@ impl Drop for Watching {
 /// The program was continued and has its terminal again: no read has told yet.
 static RESUMED: AtomicBool = AtomicBool::new(false);
 
-/// How many times the terminal was taken again after a stop.
+/// What the thread of the signals does for a continue that finds the terminal to take again.
 #[cfg(unix)]
-static RESUMES: AtomicU64 = AtomicU64::new(0);
+#[derive(Debug, PartialEq, Eq)]
+struct Continued {
+    /// Raw mode and the switches are put back (nothing else, such as a `hand_over`, holds the
+    /// terminal, and raw mode is still on).
+    take_back: bool,
+    /// A read tells `Event.Resumed`: not for the continue of a `suspend`, which returns instead.
+    tell: bool,
+}
+
+#[cfg(unix)]
+impl Mode {
+    /// A SIGTSTP is about to stop the process: whether the terminal is to be given back now.
+    fn stopping(&mut self) -> bool {
+        self.stops += 1;
+        if self.depth == 0 || self.stopped {
+            return false;
+        }
+        self.stopped = true;
+        self.away += 1;
+        self.away == 1
+    }
+
+    /// The process was continued (SIGCONT, or a stop that the system dropped); `front`: it is
+    /// in the terminal's foreground. `None` when the terminal is not taken again: no stop gave
+    /// it back, or the process goes on in the background (a change of its modes would be one
+    /// of the foreground job's, and the system would stop the process for it: the `fg` that
+    /// brings it to the front sends SIGCONT again).
+    ///
+    /// The first continue after the stop that a `suspend` asked for is that `suspend`'s, in
+    /// the foreground or not: it ends its wait, and tells no event. That wait ends on this and
+    /// on nothing else, never on what the terminal's foreground group is meanwhile: a shell
+    /// takes the terminal when it sees the job stop, and on macOS that can be before every
+    /// thread of the job has stopped, so that a thread that looks then sees the program in the
+    /// background though it is not continued yet.
+    fn continued(&mut self, front: bool) -> Option<Continued> {
+        if !self.stopped {
+            return None;
+        }
+        let own = self.suspending.is_some_and(|asked| self.stops > asked);
+        if own {
+            self.suspending = None;
+            self.suspends_over += 1;
+        }
+        if !front {
+            return None;
+        }
+        self.stopped = false;
+        self.away = self.away.saturating_sub(1);
+        let take_back = self.away == 0 && self.depth > 0;
+        Some(Continued {
+            take_back,
+            tell: take_back && !own,
+        })
+    }
+
+    /// A `suspend` is about to stop the process: the first continue after a stop that comes
+    /// from now on is its own. Returns the count of `suspends_over` that its wait waits to
+    /// change.
+    fn suspend_asked(&mut self) -> u64 {
+        if self.suspending.is_none() {
+            self.suspending = Some(self.stops);
+        }
+        self.suspends_over
+    }
+
+    /// Whether the wait of a `suspend` that [`Mode::suspend_asked`] gave `since` is over.
+    fn suspend_over(&self, since: u64) -> bool {
+        self.suspends_over != since
+    }
+}
 
 /// A SIGTSTP is about to stop the process (called by the thread that watches for signals):
 /// the terminal is given back first.
 #[cfg(unix)]
 pub(crate) fn on_stop() {
     let mut m = mode();
-    if m.depth > 0 && !m.stopped {
-        m.stopped = true;
-        m.away += 1;
-        if m.away == 1 {
-            m.stop_size = sys::size();
-            m.give_back();
-        }
+    if m.stopping() {
+        m.stop_size = sys::size();
+        m.give_back();
     }
 }
 
 /// The process was continued (SIGCONT): the terminal is taken again, when this gave it back for
-/// a stop and the process is in the foreground. A job that was continued in the background
-/// leaves the terminal alone (a change of its modes would be one of the foreground job's, and
-/// the system would stop the process for it): the `fg` that brings it to the front sends
-/// SIGCONT again.
+/// a stop and the process is in the foreground (see [`Mode::continued`]).
 #[cfg(unix)]
 pub(crate) fn on_continue() {
     let mut m = mode();
-    if !m.stopped || !sys::in_foreground() {
+    let front = sys::in_foreground();
+    let Some(done) = m.continued(front) else {
         return;
-    }
-    m.stopped = false;
-    m.away = m.away.saturating_sub(1);
-    let back = m.away == 0 && m.depth > 0;
-    if back {
+    };
+    if done.take_back {
         m.take_back();
     }
     let before = m.stop_size.take();
     drop(m);
-    if back {
-        RESUMED.store(true, Ordering::SeqCst);
+    if done.take_back {
+        if done.tell {
+            RESUMED.store(true, Ordering::SeqCst);
+        }
         if let Some(before) = before
             && sys::size() != Some(before)
         {
             on_resize();
         }
     }
-    RESUMES.fetch_add(1, Ordering::SeqCst);
     if let Some(pump) = crate::io::started_pump() {
         pump.feed.nudge();
     }
@@ -755,32 +845,36 @@ pub(crate) fn on_continue() {
 fn suspend(cx: &mut Ctx) -> Result<(), TypedError> {
     // What the program wrote and has not ended with a newline is on the screen before.
     cx.flush_stdout();
-    let (raw, job) = {
-        let m = mode();
-        (m.depth > 0, m.job)
+    let waiting = {
+        let mut m = mode();
+        if m.depth > 0 && !m.job {
+            // The process was started with SIGTSTP ignored (a background job of a script that
+            // has no job control): no stop can come, and there is nothing to wait for.
+            return Ok(());
+        }
+        // The caller redraws as this returns: a continue that no read has told yet is no
+        // event for it either.
+        (m.depth > 0).then(|| {
+            RESUMED.store(false, Ordering::SeqCst);
+            m.suspend_asked()
+        })
     };
-    if raw && !job {
-        // The process was started with SIGTSTP ignored (a background job of a script that has
-        // no job control): no stop can come, and there is nothing to wait for.
-        return Ok(());
-    }
-    let before = RESUMES.load(Ordering::SeqCst);
     sys::stop_process_group();
-    if raw {
-        // The handler (on some thread) gives the terminal back, stops the process, and when it
-        // goes on the thread of the signals takes the terminal again. A process that was
-        // continued in the background does not take it: it is not waited for.
+    if let Some(since) = waiting {
+        // The handler (on some thread) gives the terminal back and stops the process; when it
+        // goes on, the thread of the signals takes the terminal again, or leaves it if the
+        // process was continued in the background, and either way ends this wait.
         for _ in 0..5000 {
-            if RESUMES.load(Ordering::SeqCst) != before {
-                break;
-            }
-            if mode().stopped && !sys::in_foreground() {
-                break;
+            if mode().suspend_over(since) {
+                return Ok(());
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        // The caller redraws as this returns: it has no event to tell of it.
-        RESUMED.store(false, Ordering::SeqCst);
+        // No stop came for so long: a later continue is not this one's.
+        let mut m = mode();
+        if !m.suspend_over(since) {
+            m.suspending = None;
+        }
     }
     Ok(())
 }
@@ -1211,5 +1305,84 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// The mode of a program in raw mode, with nothing switched on (the transitions below
+    /// change no terminal).
+    fn raw_mode() -> Mode {
+        let mut m = Mode::new();
+        m.depth = 1;
+        m
+    }
+
+    const TAKEN_QUIETLY: Option<Continued> = Some(Continued {
+        take_back: true,
+        tell: false,
+    });
+    const TAKEN_AND_TOLD: Option<Continued> = Some(Continued {
+        take_back: true,
+        tell: true,
+    });
+
+    #[test]
+    fn the_wait_of_suspend_ends_on_its_continue_only_whatever_the_terminal_looks_like_meanwhile() {
+        let mut m = raw_mode();
+        let since = m.suspend_asked();
+        assert!(m.stopping(), "the terminal is given back before the stop");
+        // macOS: the shell has seen the job stop and has taken the terminal, and the thread
+        // that waits in `suspend` still runs and looks. The program is stopped, not continued
+        // in the background: the wait goes on.
+        assert!(!m.suspend_over(since));
+        // `fg`: the terminal is taken again, and it is no event (`suspend` returns instead).
+        assert_eq!(m.continued(true), TAKEN_QUIETLY);
+        assert!(m.suspend_over(since));
+        // The same continue is told twice (the handler of SIGCONT and the one of SIGTSTP as it
+        // goes on): the second finds nothing to do.
+        assert_eq!(m.continued(true), None);
+        // A stop from outside later is told as ever.
+        assert!(m.stopping());
+        assert_eq!(m.continued(true), TAKEN_AND_TOLD);
+    }
+
+    #[test]
+    fn a_suspend_continued_in_the_background_returns_and_the_later_fg_is_an_event() {
+        let mut m = raw_mode();
+        let since = m.suspend_asked();
+        assert!(m.stopping());
+        // `bg`: the terminal is the shell's and is left alone, and `suspend` returns.
+        assert_eq!(m.continued(false), None);
+        assert!(m.suspend_over(since));
+        assert_eq!(m.continued(false), None);
+        // `fg`: nothing waits for it, so the program is told.
+        assert_eq!(m.continued(true), TAKEN_AND_TOLD);
+    }
+
+    #[test]
+    fn a_continue_that_came_before_the_stop_of_a_suspend_is_not_its_own() {
+        let mut m = raw_mode();
+        // A stop from outside, continued in the background: the terminal is still given back.
+        assert!(m.stopping());
+        assert_eq!(m.continued(false), None);
+        // The program suspends itself from the background; the byte of the earlier continue
+        // that the thread of the signals has not read yet comes first. It is not this one's.
+        let since = m.suspend_asked();
+        assert_eq!(m.continued(false), None);
+        assert!(!m.suspend_over(since));
+        // Its stop (the terminal was given back already), and the `fg` that ends it.
+        assert!(!m.stopping());
+        assert!(!m.suspend_over(since));
+        assert_eq!(m.continued(true), TAKEN_QUIETLY);
+        assert!(m.suspend_over(since));
+    }
+
+    #[test]
+    fn the_end_of_raw_mode_ends_the_wait_of_a_suspend() {
+        let mut m = raw_mode();
+        let since = m.suspend_asked();
+        assert!(m.stopping());
+        m.depth = 0;
+        m.finish();
+        assert!(m.suspend_over(since));
+        assert_eq!(m.continued(true), None);
     }
 }
