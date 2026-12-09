@@ -235,8 +235,7 @@ pub trait Release: Engine {
                     return;
                 }
                 self.core_mut().trace_destroy(&rc);
-                let mut fields = rc.take_fields();
-                push_children(work, &mut fields);
+                rc.release_fields(|fields| push_children(work, fields));
             }
             Value::Host(rc) if Rc::strong_count(&rc) == 1 => self.core_mut().free_host_object(&rc),
             Value::List(rc) if Rc::strong_count(&rc) == 1 => {

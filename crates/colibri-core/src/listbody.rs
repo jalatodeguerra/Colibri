@@ -128,10 +128,19 @@ impl ListBody {
 
     #[inline]
     fn check_writable(&self) {
-        match self.borrow.get() {
-            0 => {}
-            b if b < 0 => already_mutably_borrowed(),
-            _ => already_borrowed(),
+        if self.borrow.get() != 0 {
+            self.conflict();
+        }
+    }
+
+    /// A writer found the body borrowed.
+    #[cold]
+    #[inline(never)]
+    fn conflict(&self) -> ! {
+        if self.borrow.get() < 0 {
+            already_mutably_borrowed()
+        } else {
+            already_borrowed()
         }
     }
 
@@ -180,14 +189,66 @@ impl ListBody {
         }
     }
 
-    /// Runs `f` on the elements as a mutable slice, under the writer hold. A change of the
-    /// length or of the buffer is not possible from a slice.
-    #[inline]
+    /// Runs `f` on the elements as a mutable slice, for a closure that runs no code at all (an
+    /// index, a `mem::replace`, an assignment over a `()`): only the check that nothing else is
+    /// borrowed, no hold, since nothing can come back to the list meanwhile. A change of the length
+    /// or of the buffer is not possible from a slice.
+    #[inline(always)]
     pub fn write<R>(&self, f: impl FnOnce(&mut [Value]) -> R) -> R {
-        let _hold = self.write_hold();
-        // SAFETY: `ptr` is valid for `len` initialised values; the writer hold means no other
-        // slice over them exists.
+        self.check_writable();
+        // SAFETY: `ptr` is valid for `len` initialised values; nothing is borrowed (checked) and
+        // `f` cannot reach the list, so no other slice over them exists.
         f(unsafe { std::slice::from_raw_parts_mut(self.ptr.get(), self.len.get()) })
+    }
+
+    /// Moves the element at `i` out and leaves `()` (`None` past the end). No code runs.
+    #[inline(always)]
+    pub fn lend(&self, i: usize) -> Option<Value> {
+        self.check_writable();
+        if i < self.len.get() {
+            // SAFETY: `i < len`, an initialised element; nothing is borrowed (checked).
+            Some(unsafe { std::mem::replace(&mut *self.ptr.get().add(i), Value::Unit) })
+        } else {
+            None
+        }
+    }
+
+    /// Stores `v` in the slot `i`, which holds `()` (so nothing is dropped that matters), and
+    /// gives it back when there is no such slot.
+    #[inline(always)]
+    pub fn unlend(&self, i: usize, v: Value) -> Result<(), Value> {
+        self.check_writable();
+        if i < self.len.get() {
+            // SAFETY: as in `lend`.
+            let slot = unsafe { &mut *self.ptr.get().add(i) };
+            debug_assert!(matches!(slot, Value::Unit), "a slot that was not lent");
+            *slot = v;
+            Ok(())
+        } else {
+            Err(v)
+        }
+    }
+
+    /// `Vec::push`: the element goes to the free slot of the block when there is one, and
+    /// otherwise the `Vec`'s own `push` grows the block, so the growth is exactly its.
+    #[inline(always)]
+    pub fn push(&self, v: Value) {
+        self.check_writable();
+        let len = self.len.get();
+        if len < self.cap.get() {
+            // SAFETY: `len < cap`: the slot is inside the block and uninitialised, so the write
+            // drops nothing; the length counts it once it is written.
+            unsafe { self.ptr.get().add(len).write(v) };
+            self.len.set(len + 1);
+        } else {
+            self.push_grow(v);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_grow(&self, v: Value) {
+        self.vec(|items| items.push(v));
     }
 
     /// Runs `f` on the block as a `Vec`: its `push`, `insert`, `extend` and the rest are the

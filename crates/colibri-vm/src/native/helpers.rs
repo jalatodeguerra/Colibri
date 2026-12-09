@@ -646,12 +646,11 @@ unsafe fn new_object<const SOME: bool>(
                 slot.dup()
             }
         };
-        let fields = match **regs {
-            [a] => ObjFields::one(get(0, a)),
-            [a, b] => ObjFields::two(get(0, a), get(1, b)),
-            _ => ObjFields::from_fn(regs.len(), |i| get(i, regs[i])),
+        let obj = match **regs {
+            [a] => ClassObj::one(*ty, get(0, a)),
+            [a, b] => ClassObj::two(*ty, get(0, a), get(1, b)),
+            _ => ClassObj::new_exact(*ty, ObjFields::from_fn(regs.len(), |i| get(i, regs[i]))),
         };
-        let obj = ClassObj::new_exact(*ty, fields);
         machine
             .core
             .track_object(&obj, top.spans.get(pc as usize).copied());

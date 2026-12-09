@@ -450,11 +450,7 @@ impl ListObj {
     #[doc(hidden)]
     #[inline]
     pub fn lend_at(&self, i: usize) -> Option<Value> {
-        self.body.write(|items| {
-            items
-                .get_mut(i)
-                .map(|slot| std::mem::replace(slot, Value::Unit))
-        })
+        self.body.lend(i)
     }
 
     /// Puts a lent element back into its slot, which holds `()` (so nothing is released).
@@ -464,14 +460,7 @@ impl ListObj {
     #[doc(hidden)]
     #[inline(always)]
     pub fn unlend_at(&self, i: usize, v: Value) -> Result<(), Value> {
-        self.body.write(|items| match items.get_mut(i) {
-            Some(slot) => {
-                debug_assert!(matches!(slot, Value::Unit), "a slot that was not lent");
-                *slot = v;
-                Ok(())
-            }
-            None => Err(v),
-        })
+        self.body.unlend(i, v)
     }
 
     #[inline]
@@ -503,7 +492,7 @@ impl ListObj {
     pub fn push(&self, v: Value) -> Result<(), Rejected<Value>> {
         match self.guard.check() {
             Ok(()) => {
-                self.body.vec(|items| items.push(v));
+                self.body.push(v);
                 Ok(())
             }
             Err(violation) => Err(Rejected { violation, args: v }),
@@ -520,7 +509,7 @@ impl ListObj {
         if self.guard.is_held() {
             return false;
         }
-        self.body.vec(|items| items.push(v));
+        self.body.push(v);
         true
     }
 
@@ -1049,9 +1038,8 @@ impl ClassObj {
 
     #[inline]
     fn check_writable(&self) {
-        match self.borrow.get() {
-            0 => {}
-            b => fields_borrowed(b < 0),
+        if self.borrow.get() != 0 {
+            fields_borrowed(self.borrow.get() < 0);
         }
     }
 
@@ -1142,6 +1130,56 @@ impl ClassObj {
         Some(f(unsafe { &mut *self.base().add(idx) }))
     }
 
+    /// An object of one field.
+    #[inline]
+    pub fn one(ty: TypeId, a: Value) -> Rc<ClassObj> {
+        Rc::new(ClassObj {
+            borrow: Cell::new(0),
+            ty,
+            len: Cell::new(1),
+            released: Cell::new(false),
+            hooked: Cell::new(false),
+            frozen: Cell::new(false),
+            store: UnsafeCell::new(Store::of_one(a)),
+        })
+    }
+
+    /// An object of two fields.
+    #[inline]
+    pub fn two(ty: TypeId, a: Value, b: Value) -> Rc<ClassObj> {
+        Rc::new(ClassObj {
+            borrow: Cell::new(0),
+            ty,
+            len: Cell::new(2),
+            released: Cell::new(false),
+            hooked: Cell::new(false),
+            frozen: Cell::new(false),
+            store: UnsafeCell::new(Store::of_two(a, b)),
+        })
+    }
+
+    /// Marks the object destroyed and hands its fields, in place, to `f`, which moves out of them
+    /// what it needs (it must not run Colibri code); then drops what is left, in order, and frees
+    /// the block if there is one. The object is empty afterwards. For `release`, which has no
+    /// use for the fields as a value of their own (see [`ClassObj::take_fields`]).
+    #[inline]
+    pub(crate) fn release_fields(&self, f: impl FnOnce(&mut [Value])) {
+        self.released.set(true);
+        self.check_writable();
+        let len = self.len.get() as usize;
+        if len == 0 {
+            return;
+        }
+        // SAFETY: `len` initialised fields, and no borrow is active (checked), so `f` has the only
+        // access; it runs nothing that could reach the object.
+        f(unsafe { std::slice::from_raw_parts_mut(self.base(), len) });
+        // The length goes to 0 before the fields are dropped: a field that drops by running
+        // something would find the object empty. (A panic in `f` leaves them for `Drop`.)
+        self.len.set(0);
+        // SAFETY: the store held `len` initialised fields; the object no longer claims them.
+        unsafe { Store::destroy(self.store.get(), len) };
+    }
+
     /// Takes the fields out and marks the object destroyed. Only `release` calls this.
     #[inline]
     pub(crate) fn take_fields(&self) -> ObjFields {
@@ -1163,8 +1201,11 @@ impl Drop for ClassObj {
             "a class object was dropped without being released"
         );
         // Fields still here (an object that was not released) are dropped in order.
-        // SAFETY: the store holds `len` initialised fields, and the object is dying.
-        unsafe { Store::destroy(self.store.get(), *self.len.get_mut() as usize) };
+        let len = *self.len.get_mut() as usize;
+        if len != 0 {
+            // SAFETY: the store holds `len` initialised fields, and the object is dying.
+            unsafe { Store::destroy(self.store.get(), len) };
+        }
     }
 }
 

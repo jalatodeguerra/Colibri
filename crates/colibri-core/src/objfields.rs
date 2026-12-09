@@ -38,6 +38,29 @@ impl Store {
         heap: std::ptr::null_mut(),
     };
 
+    /// A store of one field.
+    #[inline(always)]
+    pub(crate) fn of_one(a: Value) -> Store {
+        let mut out = Store::EMPTY;
+        // SAFETY: slot 0 of the inline member.
+        unsafe { std::ptr::addr_of_mut!(out.inline).cast::<Value>().write(a) };
+        out
+    }
+
+    /// A store of two fields (`INLINE` is 2).
+    #[inline(always)]
+    pub(crate) fn of_two(a: Value, b: Value) -> Store {
+        const _: () = assert!(INLINE == 2);
+        let mut out = Store::EMPTY;
+        // SAFETY: slots 0 and 1 of the inline member.
+        unsafe {
+            let inline = std::ptr::addr_of_mut!(out.inline).cast::<Value>();
+            inline.write(a);
+            inline.add(1).write(b);
+        }
+        out
+    }
+
     /// The first field, for a store of `len` fields.
     ///
     /// # Safety
@@ -70,7 +93,12 @@ impl Store {
                 len,
                 inline: len <= INLINE,
             };
-            std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(base, len));
+            let fields = std::ptr::slice_from_raw_parts_mut(base, len);
+            // Plain scalars own nothing: when that is all there is (a dead object whose containers
+            // were moved out, most of them), there is no drop to run, call by call.
+            if !(*fields).iter().all(Value::is_plain) {
+                std::ptr::drop_in_place(fields);
+            }
         }
     }
 }
