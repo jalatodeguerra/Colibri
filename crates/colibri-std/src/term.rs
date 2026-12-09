@@ -910,7 +910,7 @@ fn suspend(_cx: &mut Ctx) -> Result<bool, TypedError> {
 
 /// `term.is_foreground()`: whether this process's group owns the terminal. `false` when the
 /// program has no terminal of its own (standard input is not one, or was given by the host);
-/// `true` on Windows, which has no job control.
+/// on Windows, which has no job control, whether it has one.
 fn is_foreground(cx: &mut Ctx) -> bool {
     let own_terminal = process_input(cx).is_some();
     #[cfg(unix)]
@@ -919,7 +919,7 @@ fn is_foreground(cx: &mut Ctx) -> bool {
     }
     #[cfg(windows)]
     {
-        own_terminal
+        own_terminal && sys::is_tty(Stream::Stdin)
     }
 }
 

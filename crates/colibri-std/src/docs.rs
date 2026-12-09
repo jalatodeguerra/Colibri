@@ -2195,7 +2195,7 @@ const TERM: Table = &[
     ),
     (
         "is_foreground",
-        "Whether this program's process group owns the terminal (is the foreground job), as `tcgetpgrp` on standard input says. A program that is stopped and continued with `bg` runs in the background and must not draw: this tells it, at any time. `false` when the program has no terminal (standard input is not one, or was given by the host); `true` on Windows, which has no job control.",
+        "Whether this program's process group owns the terminal (is the foreground job), as `tcgetpgrp` on standard input says. A program that is stopped and continued with `bg` runs in the background and must not draw: this tells it, at any time. `false` when the program has no terminal (standard input is not one, or was given by the host). On Windows, which has no job control, it is `true` whenever the program has one.",
     ),
     (
         "discard_input",
