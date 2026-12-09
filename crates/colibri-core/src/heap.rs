@@ -199,6 +199,13 @@ impl Guard {
         self.violation()
     }
 
+    /// Whether `check` would fail: something iterates the collection, a place is live, or it is
+    /// frozen. Builds no message.
+    #[inline]
+    pub(crate) fn is_held(&self) -> bool {
+        self.places.get() != 0 || self.iterations.get() != 0
+    }
+
     /// Freezes the collection: every later change is refused, with the message of a frozen value.
     pub(crate) fn freeze(&self) {
         let held = self.iterations.get();
@@ -394,6 +401,37 @@ impl ListObj {
         f(&self.items.borrow())
     }
 
+    /// The start and the length of the element buffer, for native code that reads the elements of a
+    /// list that is held (it is iterated, or frozen) without a call per element.
+    ///
+    /// What makes the pair stay true for as long as the list is held: every operation that changes
+    /// the length or may move the buffer (`push`, `pop`, `insert`, `remove`, `clear`, `reverse`,
+    /// `extend`, `assign`) asks the guard first and is refused while a hold is on it; the ones that
+    /// do not ask (`replace_all`, `take_all`, `forget_plain`) are the engine's own, called by code
+    /// that has checked the guard or that frees the list (and then nothing holds it). What is
+    /// left is changing an element in place (`write_back`, `update`, `lend_at`, `unlend_at`), which
+    /// neither moves nor resizes the buffer; the elements read through the pointer are those the
+    /// list has at that time. The pointer is valid for reads of `len` values for as long as the
+    /// hold lasts and nothing else is promised: it is the caller's to drop it when the hold ends.
+    ///
+    /// Aliasing: the pointer is the vector's own (`Vec::as_ptr`), not one derived from a slice
+    /// reference, so the `&mut [Value]` that an element write makes over the same buffer does not
+    /// invalidate it (Stacked Borrows); the model of this is in `colibri-vm`'s native driver.
+    #[doc(hidden)]
+    #[inline]
+    pub fn buffer(&self) -> (*const Value, usize) {
+        let items = self.items.borrow();
+        (items.as_ptr(), items.len())
+    }
+
+    /// Whether the list refuses structural changes at this moment: it is iterated, has a live
+    /// place, or is frozen. That is when [`ListObj::buffer`] is a pair that holds.
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_held(&self) -> bool {
+        self.guard.is_held()
+    }
+
     /// Lends an element: moves it out and leaves `()` in its place, for a `for mut` loop that
     /// holds the list and is the only one to see it. `None` past the end.
     ///
@@ -459,6 +497,20 @@ impl ListObj {
             }
             Err(violation) => Err(Rejected { violation, args: v }),
         }
+    }
+
+    /// `push` of a plain scalar (`Value::is_plain`) for a caller that only wants to know whether it
+    /// was accepted: no message is built for a refusal and no value comes back (a plain scalar owns
+    /// nothing, so nothing is lost). `false` when the guard refuses it.
+    #[doc(hidden)]
+    #[inline]
+    pub fn push_plain(&self, v: Value) -> bool {
+        debug_assert!(v.is_plain(), "push_plain of {v:?}");
+        if self.guard.is_held() {
+            return false;
+        }
+        self.items.borrow_mut().push(v);
+        true
     }
 
     #[inline]
@@ -1022,6 +1074,41 @@ mod tests {
 
     fn ints(xs: &[i64]) -> Vec<Value> {
         xs.iter().map(|&i| Value::Int(i)).collect()
+    }
+
+    /// While a list is held nothing changes its length or moves its buffer, whichever way it is
+    /// asked: the guard refuses `push_plain` as it refuses `push`, and `buffer` is the same pair
+    /// until the hold ends. (Native code reads a held list through that pair.)
+    #[test]
+    fn a_held_list_keeps_its_length_and_its_buffer() {
+        let list = ListObj::new(ints(&[1, 2, 3]));
+        assert!(!list.is_held());
+        assert!(list.push_plain(Value::Int(4)));
+        let before = list.buffer();
+        assert_eq!(before.1, 4);
+        let hold = list.iter_hold();
+        assert!(list.is_held());
+        assert!(!list.push_plain(Value::Int(5)));
+        assert!(list.push(Value::Int(5)).is_err());
+        assert!(list.pop().is_err());
+        assert!(list.assign(0, Value::Int(9)).is_err());
+        assert!(list.insert(0, Value::Int(9)).is_err());
+        assert!(list.remove(0).is_err());
+        assert!(list.clear().is_err());
+        assert!(list.reverse().is_err());
+        assert!(list.extend(ints(&[1])).is_err());
+        // In place is allowed, and moves nothing.
+        drop(list.write_back(1, Value::Int(20)));
+        list.update(2, false, |v| *v = Value::Int(30)).ok();
+        assert_eq!(list.buffer(), before);
+        assert_eq!(list.snapshot(), ints(&[1, 20, 30, 4]));
+        drop(hold);
+        assert!(!list.is_held());
+        assert!(list.push_plain(Value::Int(5)));
+        assert_eq!(list.len(), 5);
+        // A frozen list is held for good.
+        list.freeze();
+        assert!(list.is_held() && !list.push_plain(Value::Int(6)));
     }
 
     #[test]
