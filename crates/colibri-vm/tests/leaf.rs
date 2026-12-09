@@ -618,8 +618,8 @@ mod native {
         let two = two.replace("{c}\"", "{c} {d}\"");
         let (o, stats) = run_mode(&two, NativeMode::Auto, None);
         assert_eq!(o.stdout, "3000 3000 1500 3000\n");
-        // The first leaf has now seen 3000 + 3000 elements: hot at its second call. (The second
-        // closure `x + 1` is a different closure, with a different chunk.)
+        // Two closures with the same body are two leaves (two chunks): each has seen 3000
+        // elements, and their counts are not added up.
         assert_eq!(stats.leaf_compiled, 0, "{stats:?}");
     }
 
