@@ -1,7 +1,8 @@
 //! The reference objects of the heap: lists, maps, sets and class objects, and the mutation
 //! guard (ARCHITECTURE §3).
 //!
-//! This is the only module that touches a `RefCell`. Every function here borrows, does its
+//! This is the only module that touches a `RefCell` (maps and sets) or the borrow flags that stand in
+//! for one on the owned storage of lists (`listbody`) and class objects. Every function here borrows, does its
 //! work and releases the borrow before returning, and none of them evaluates Colibri code or
 //! calls back into the engine, so a borrow can never be held across evaluation and a
 //! borrow panic is impossible. Values that leave a collection (removed, replaced, cleared) are
@@ -353,6 +354,7 @@ pub struct ListObj {
 }
 
 /// Where the list body is in a `ListObj`: at its start (a contract, `value::layout`).
+#[cfg(target_pointer_width = "64")]
 pub(crate) const LIST_BODY: usize = std::mem::offset_of!(ListObj, body);
 
 impl ListObj {
@@ -966,6 +968,7 @@ pub struct ClassObj {
 }
 
 /// Offsets in a `ClassObj`, for `value::layout`.
+#[cfg(target_pointer_width = "64")]
 pub(crate) mod obj_offsets {
     use super::ClassObj;
     use std::mem::offset_of;

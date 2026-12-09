@@ -23,7 +23,9 @@
 
 use std::cell::Cell;
 use std::marker::PhantomData;
-use std::mem::{ManuallyDrop, offset_of, size_of};
+use std::mem::ManuallyDrop;
+#[cfg(target_pointer_width = "64")]
+use std::mem::{offset_of, size_of};
 
 use crate::value::Value;
 
@@ -39,14 +41,19 @@ pub struct ListBody {
 }
 
 /// Offset of the borrow flag in the body.
+#[cfg(target_pointer_width = "64")]
 pub const BORROW: usize = offset_of!(ListBody, borrow);
 /// Offset of the length (a `usize`, in values).
+#[cfg(target_pointer_width = "64")]
 pub const LEN: usize = offset_of!(ListBody, len);
 /// Offset of the capacity (a `usize`, in values).
+#[cfg(target_pointer_width = "64")]
 pub const CAP: usize = offset_of!(ListBody, cap);
 /// Offset of the pointer to the first value.
+#[cfg(target_pointer_width = "64")]
 pub const PTR: usize = offset_of!(ListBody, ptr);
 /// Size of a body.
+#[cfg(target_pointer_width = "64")]
 pub const SIZE: usize = size_of::<ListBody>();
 
 #[cfg(target_pointer_width = "64")]
