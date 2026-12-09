@@ -319,7 +319,8 @@ fn each(ps: List[P]) {
     // (in the pad: `FoldHooks` at 0021, then `ForWriteBackLend` at 0022). The slot holds `()`
     // and the element is release-inert, so the write-back releases nothing and no
     // `CheckHooks` follows it on the normal path; the pad lets go of the guard and drops the
-    // source (0024-0025).
+    // source (0024-0025). After the loop's own check (0013) nothing can have left a hook panic,
+    // so the drop of `xs` (a list of structs of scalars) checks nothing (0014).
     let expected = "\
 0000  Step 2
 0001  Copy r1 r0
@@ -335,7 +336,7 @@ fn each(ps: List[P]) {
 0011  Jmp -> 0005
 0012  Unhold
 0013  DropCheck r3
-0014  DropCheck r1
+0014  Drop r1
 0015  ReturnUnit
 0016  Drop r1
 0017  FoldHooks
@@ -375,7 +376,8 @@ fn each(ps: List[P]) {
     // consecutive registers. `ForListNextVar` skips the `Jmp` that ends the loop when it
     // produced an item. The write-back is the last act of a trip, after the trip's hook check
     // (in the pad: `FoldHooks` at 0022, then `ForWriteBack` at 0023); the pad then lets go of
-    // the guard and drops the source (0025-0026).
+    // the guard and drops the source (0025-0026). The class has no hook, so after the loop's own
+    // check (0014) the drop of `xs` checks nothing (0015).
     let expected = "\
 0000  Step 2
 0001  Copy r1 r0
@@ -392,7 +394,7 @@ fn each(ps: List[P]) {
 0012  Jmp -> 0005
 0013  Unhold
 0014  DropCheck r3
-0015  DropCheck r1
+0015  Drop r1
 0016  ReturnUnit
 0017  Drop r1
 0018  FoldHooks
@@ -1059,8 +1061,10 @@ fn count(ws: List[str], p: str) -> int {
     assert!(count.contains("StrStartsWith r"), "{count}");
     assert!(!count.contains("Builtin"), "{count}");
     // Nothing in the loop can release a class object, so no trip checks for a hook panic: the one
-    // check left is the function's own, after the loop.
-    assert_eq!(count.matches("CheckHooks").count(), 1, "{count}");
+    // check left is the loop statement's own, after the loop (the function's own, after it,
+    // could find nothing).
+    let checks = count.matches("CheckHooks").count() + count.matches("DropCheck").count();
+    assert_eq!(checks, 1, "{count}");
     // A built-in that takes and returns scalars and strings is no release either.
     let pieces = dis(src, "pieces");
     assert!(pieces.contains("Builtin(StrSplit)"), "{pieces}");
