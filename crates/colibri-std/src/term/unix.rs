@@ -518,13 +518,28 @@ pub(super) fn stop_process_group() {
     }
 }
 
-/// Whether this process's group is the terminal's foreground group. `true` when that cannot be
-/// told (no controlling terminal): nothing is then known to be in the way.
-pub(super) fn in_foreground() -> bool {
+/// Whether this process's group is the foreground group of the terminal on standard input:
+/// `None` when that cannot be told (standard input is not a terminal, or not this process's
+/// controlling one).
+pub(super) fn foreground() -> Option<bool> {
     // SAFETY: plain system calls on descriptor 0.
     unsafe {
         let group = libc::tcgetpgrp(libc::STDIN_FILENO);
-        group < 0 || group == libc::getpgrp()
+        (group >= 0).then(|| group == libc::getpgrp())
+    }
+}
+
+/// [`foreground`], `true` when that cannot be told: nothing is then known to be in the way.
+pub(super) fn in_foreground() -> bool {
+    foreground().unwrap_or(true)
+}
+
+/// Drops the input that is pending in the kernel for standard input's terminal (`tcflush`),
+/// typed and not read yet. Nothing for what is not a terminal.
+pub(super) fn flush_input() {
+    // SAFETY: plain system call on descriptor 0.
+    unsafe {
+        libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
     }
 }
 

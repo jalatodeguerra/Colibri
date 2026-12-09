@@ -288,6 +288,9 @@ struct Mode {
     /// not), or the mode was given back for good meanwhile.
     #[cfg(unix)]
     suspends_over: u64,
+    /// Whether the process was in the foreground when the wait of the last `suspend` ended.
+    #[cfg(unix)]
+    suspend_front: bool,
 }
 
 impl Mode {
@@ -310,6 +313,8 @@ impl Mode {
             suspending: None,
             #[cfg(unix)]
             suspends_over: 0,
+            #[cfg(unix)]
+            suspend_front: true,
         }
     }
 }
@@ -422,6 +427,7 @@ impl Mode {
         #[cfg(unix)]
         if self.suspending.take().is_some() {
             self.suspends_over += 1;
+            self.suspend_front = sys::in_foreground();
         }
         if std::mem::take(&mut self.job) {
             sys::unwatch_job_control();
@@ -771,6 +777,7 @@ impl Mode {
         if own {
             self.suspending = None;
             self.suspends_over += 1;
+            self.suspend_front = front;
         }
         if !front {
             return None;
@@ -797,6 +804,12 @@ impl Mode {
     /// Whether the wait of a `suspend` that [`Mode::suspend_asked`] gave `since` is over.
     fn suspend_over(&self, since: u64) -> bool {
         self.suspends_over != since
+    }
+
+    /// Whether the continue that ended the last wait of a `suspend` found the process in the
+    /// foreground: the terminal is the program's (taken again), or it is not (`bg`).
+    fn suspend_in_front(&self) -> bool {
+        self.suspend_front
     }
 }
 
@@ -840,17 +853,21 @@ pub(crate) fn on_continue() {
     }
 }
 
-/// `term.suspend()`: stops the process as Ctrl-Z does and returns when it has been continued.
+/// `term.suspend()`: stops the process as Ctrl-Z does and returns when it has been continued:
+/// whether that was in the foreground, where the terminal is the program's again.
 #[cfg(unix)]
-fn suspend(cx: &mut Ctx) -> Result<(), TypedError> {
+fn suspend(cx: &mut Ctx) -> Result<bool, TypedError> {
     // What the program wrote and has not ended with a newline is on the screen before.
     cx.flush_stdout();
+    // Asked before the lock is taken: it may start the reader's thread, which must not be
+    // started with SIGTSTP held back.
+    let own_terminal = process_input(cx).is_some();
     let waiting = {
         let mut m = mode();
         if m.depth > 0 && !m.job {
             // The process was started with SIGTSTP ignored (a background job of a script that
             // has no job control): no stop can come, and there is nothing to wait for.
-            return Ok(());
+            return Ok(own_terminal && sys::foreground().unwrap_or(false));
         }
         // The caller redraws as this returns: a continue that no read has told yet is no
         // event for it either.
@@ -865,8 +882,11 @@ fn suspend(cx: &mut Ctx) -> Result<(), TypedError> {
         // goes on, the thread of the signals takes the terminal again, or leaves it if the
         // process was continued in the background, and either way ends this wait.
         for _ in 0..5000 {
-            if mode().suspend_over(since) {
-                return Ok(());
+            {
+                let m = mode();
+                if m.suspend_over(since) {
+                    return Ok(m.suspend_in_front() && own_terminal);
+                }
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -875,14 +895,52 @@ fn suspend(cx: &mut Ctx) -> Result<(), TypedError> {
         if !m.suspend_over(since) {
             m.suspending = None;
         }
+        // Whatever the terminal looks like now.
+        return Ok(own_terminal && sys::foreground().unwrap_or(false));
     }
-    Ok(())
+    // Outside raw mode nothing waits for the continue: the signal's own stop returned.
+    Ok(own_terminal && sys::foreground().unwrap_or(false))
 }
 
 #[cfg(windows)]
-fn suspend(_cx: &mut Ctx) -> Result<(), TypedError> {
+fn suspend(_cx: &mut Ctx) -> Result<bool, TypedError> {
     Err(Kind::Other
         .error("term.suspend: suspend is not supported on Windows (it has no job control)"))
+}
+
+/// `term.is_foreground()`: whether this process's group owns the terminal. `false` when the
+/// program has no terminal of its own (standard input is not one, or was given by the host);
+/// `true` on Windows, which has no job control.
+fn is_foreground(cx: &mut Ctx) -> bool {
+    if process_input(cx).is_none() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        sys::foreground().unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        true
+    }
+}
+
+/// `term.discard_input()`: drops what was typed and has not been given to the program as an
+/// event: in the kernel's queue of the terminal, and what the reader of standard input has
+/// taken from it (the bytes that wait to be decoded, a half key sequence, the events a `query`
+/// read ahead).
+fn discard_input(cx: &mut Ctx) {
+    // Not the process's input when the host gave the program its own: nothing of the
+    // terminal's is the program's then.
+    let Some(pump) = process_input(cx) else {
+        return;
+    };
+    // The reader is out of its read while this lives, so that nothing it took from the
+    // terminal before the flush is put in the feed after it.
+    let _paused = pause_input();
+    sys::flush_input();
+    pump.feed.discard_unread();
+    queue().clear();
 }
 
 // --- events -----------------------------------------------------------------------------------
@@ -1255,6 +1313,14 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     needs(Cap::Os, m.register_fn_named("suspend", [], suspend))?;
     needs(
         Cap::Os,
+        m.register_fn_named("is_foreground", [], is_foreground),
+    )?;
+    needs(
+        Cap::Os,
+        m.register_fn_named("discard_input", [], discard_input),
+    )?;
+    needs(
+        Cap::Os,
         m.register_fn_named(
             "query",
             ["seq", "timeout"],
@@ -1336,6 +1402,7 @@ mod tests {
         // `fg`: the terminal is taken again, and it is no event (`suspend` returns instead).
         assert_eq!(m.continued(true), TAKEN_QUIETLY);
         assert!(m.suspend_over(since));
+        assert!(m.suspend_in_front(), "continued in the foreground");
         // The same continue is told twice (the handler of SIGCONT and the one of SIGTSTP as it
         // goes on): the second finds nothing to do.
         assert_eq!(m.continued(true), None);
@@ -1352,9 +1419,12 @@ mod tests {
         // `bg`: the terminal is the shell's and is left alone, and `suspend` returns.
         assert_eq!(m.continued(false), None);
         assert!(m.suspend_over(since));
+        assert!(!m.suspend_in_front(), "continued in the background");
         assert_eq!(m.continued(false), None);
-        // `fg`: nothing waits for it, so the program is told.
+        // `fg`: nothing waits for it, so the program is told, and the answer of the `suspend`
+        // that returned stays the one it had.
         assert_eq!(m.continued(true), TAKEN_AND_TOLD);
+        assert!(!m.suspend_in_front());
     }
 
     #[test]
@@ -1384,6 +1454,23 @@ mod tests {
         m.finish();
         assert!(m.suspend_over(since));
         assert_eq!(m.continued(true), None);
+    }
+
+    #[test]
+    fn the_answer_of_a_suspend_is_that_of_its_own_continue_and_not_of_an_earlier_one() {
+        let mut m = raw_mode();
+        // A first suspend, continued in the background.
+        let first = m.suspend_asked();
+        assert!(m.stopping());
+        assert_eq!(m.continued(false), None);
+        assert!(m.suspend_over(first));
+        assert!(!m.suspend_in_front());
+        // A second one, from the background again, brought back with `fg`: its own answer.
+        let second = m.suspend_asked();
+        assert!(!m.stopping());
+        assert_eq!(m.continued(true), TAKEN_QUIETLY);
+        assert!(m.suspend_over(second));
+        assert!(m.suspend_in_front());
     }
 
     #[test]

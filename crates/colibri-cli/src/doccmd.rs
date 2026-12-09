@@ -677,7 +677,7 @@ Keys typed while the query waits are not lost: `read_event` gives them afterward
 
 ## Running another program on the terminal
 
-An editor or a pager wants the terminal for itself: the cooked mode it had before `raw()`, the keys, and Ctrl-C. `term.hand_over(f)` gives the terminal back for as long as `f` runs and takes it again after, with the switches as they were, and `process.Options.terminal` starts the program with this program's own streams and in the foreground (Ctrl-C reaches it and not this program, which waits).
+An editor or a pager wants the terminal for itself: the cooked mode it had before `raw()`, the keys, and Ctrl-C. `term.hand_over(f)` gives the terminal back for as long as `f` runs and takes it again after, with the switches as they were, and `process.Options.terminal` starts the program with this program's own streams and in the foreground (Ctrl-C reaches it and not this program, which waits). Keys that were typed before and not read yet would be the program's first input: call `term.discard_input()` before `hand_over` to drop them (it clears the terminal's queue and what the reader has taken and not delivered); `hand_over` does not do it by itself.
 
 ```colibri, no-run
 import process
@@ -688,6 +688,8 @@ fn main() {
     // ... a full-screen program, and the user asks for an editor ...
     let mut options = process.options()
     options.terminal = true
+    // The keys typed so far were not meant for the editor.
+    term.discard_input()
     let done = term.hand_over(fn() => process.run_with("vi", ["notes.txt"], options))
     // The terminal is raw again; draw the screen anew.
     raw.restore()
@@ -699,7 +701,7 @@ fn main() {
 
 ## Stopping and continuing
 
-In raw mode Ctrl-Z is a key and no signal, so a program that wants the usual behaviour calls `term.suspend()` when it sees it. The terminal is given back, the program is stopped, and when the shell continues it the call returns with raw mode and the switches in place; draw the screen anew. A stop that comes from outside (`kill -TSTP`, a shell's job control) is handled as well: while a `Raw` is held the program gives the terminal back before it stops (SIGTSTP) and takes it again when it is continued, and `read_event` tells `Event.Resumed` so that the program can redraw. (`kill -STOP` sends SIGSTOP, which no program can handle: the terminal stays raw until the program goes on.) A program that is continued in the background does not touch the terminal until it is in the foreground again, nor when it ends there. On Windows there is no job control, and `suspend` is an error.
+In raw mode Ctrl-Z is a key and no signal, so a program that wants the usual behaviour calls `term.suspend()` when it sees it. The terminal is given back, the program is stopped, and when the shell continues it the call returns with raw mode and the switches in place; draw the screen anew. It returns `true` for that. When the shell continues the program in the background (`bg`) it returns `false`: the terminal is the shell's, and drawing now would paint over its prompt. Wait for `Event.Resumed` (told at `fg`) before drawing; `term.is_foreground()` tells at any time whether the program owns the terminal. A stop that comes from outside (`kill -TSTP`, a shell's job control) is handled as well: while a `Raw` is held the program gives the terminal back before it stops (SIGTSTP) and takes it again when it is continued, and `read_event` tells `Event.Resumed` so that the program can redraw. (`kill -STOP` sends SIGSTOP, which no program can handle: the terminal stays raw until the program goes on.) A program that is continued in the background does not touch the terminal until it is in the foreground again, nor when it ends there. On Windows there is no job control, and `suspend` is an error.
 
 ## Keys, and what a terminal cannot tell
 
