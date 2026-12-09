@@ -838,7 +838,8 @@ impl<'a, 'b> Lower<'a, 'b> {
 
     /// Calls the helper at `addr`. A call in a cold block does not count towards [`Worth`]: what
     /// the hot path pays is the test that leads there. Cold is what the code generator was told
-    /// (the layout's flag), so the count and the placement cannot disagree.
+    /// (the layout's flag), so the count and the placement cannot disagree. Every helper call of
+    /// the lowering goes through here.
     fn helper(&mut self, sig: SigRef, addr: usize, args: &[Value]) -> Value {
         if self
             .b
@@ -2440,14 +2441,11 @@ impl<'a, 'b> Lower<'a, 'b> {
         let done = self.iconst(I32, i64::from(RETURNED));
         self.b.ins().return_(&[done]);
         self.b.switch_to_block(real);
-        let inst = {
-            let f = self
-                .b
-                .ins()
-                .iconst(I64, helpers::rt_pop_fast as *const () as usize as i64);
-            self.b.ins().call_indirect(self.sigs.pop, f, &[ctx])
-        };
-        let st = self.b.inst_results(inst)[0];
+        let st = self.helper(
+            self.sigs.pop,
+            helpers::rt_pop_fast as *const () as usize,
+            &[ctx],
+        );
         self.b.ins().return_(&[st]);
     }
 
