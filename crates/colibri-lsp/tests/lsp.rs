@@ -2850,6 +2850,8 @@ fn the_language_server_knows_the_term_module() {
         "query",
         "hand_over",
         "suspend",
+        "is_foreground",
+        "discard_input",
         "enable_paste",
         "disable_paste",
         "enable_focus",

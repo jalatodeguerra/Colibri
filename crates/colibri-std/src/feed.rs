@@ -358,6 +358,16 @@ impl Feed {
         self.changed.notify_all();
     }
 
+    /// Drops all that is unread, and lets a producer that waits for room go on. The state of
+    /// the stream (ended, asked for more) stays.
+    pub(crate) fn discard_unread(&self) {
+        let mut g = self.lock();
+        g.data.clear();
+        g.head = 0;
+        drop(g);
+        self.changed.notify_all();
+    }
+
     /// Gives all that is unread, or nothing when a handle owns the stream (it reads the rest).
     pub(crate) fn take_all(&self) -> Vec<u8> {
         let mut g = self.lock();
@@ -849,6 +859,33 @@ mod tests {
         let n = g.available().len();
         assert_eq!(g.take(n).len(), 50_003);
         assert!(g.available().is_empty());
+    }
+
+    #[test]
+    fn discarding_drops_what_is_unread_and_nothing_of_the_state_of_the_stream() {
+        let feed = Feed::new(Some(10));
+        feed.push(b"abcdef");
+        assert_eq!(feed.lock().take(2), b"ab");
+        assert!(feed.lock().must_ask());
+        feed.discard_unread();
+        assert!(feed.lock().available().is_empty());
+        assert!(!feed.lock().must_ask(), "the ask is still open");
+        // What comes after is kept, and a producer that waited for room goes on.
+        feed.push(&[0; 10]);
+        let producer = {
+            let feed = Arc::clone(&feed);
+            std::thread::spawn(move || feed.push(b"xy"))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!producer.is_finished(), "no room: it waits");
+        feed.discard_unread();
+        let limit = std::time::Instant::now() + Duration::from_secs(20);
+        while !producer.is_finished() && std::time::Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(producer.is_finished(), "the room made wakes the producer");
+        producer.join().unwrap();
+        assert_eq!(feed.take_all(), b"xy");
     }
 
     #[test]

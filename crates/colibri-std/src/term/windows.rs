@@ -16,8 +16,9 @@ use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::System::Console::{
     CONSOLE_MODE, CONSOLE_SCREEN_BUFFER_INFO, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
     ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
-    ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetConsoleScreenBufferInfo, GetStdHandle,
-    STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
+    ENABLE_VIRTUAL_TERMINAL_PROCESSING, FlushConsoleInputBuffer, GetConsoleMode,
+    GetConsoleScreenBufferInfo, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE,
+    STD_OUTPUT_HANDLE, SetConsoleMode,
 };
 
 use super::Stream;
@@ -235,6 +236,16 @@ fn poll() {
                 super::on_resize();
                 w = WATCH.lock().unwrap_or_else(PoisonError::into_inner);
             }
+        }
+    }
+}
+
+/// Drops the input that is pending in the console's input buffer (typed and not read yet).
+pub(super) fn flush_input() {
+    if let Some(h) = handle(Stream::Stdin) {
+        // SAFETY: `h` is the standard input handle; it fails (and does nothing) for a pipe.
+        unsafe {
+            FlushConsoleInputBuffer(h);
         }
     }
 }

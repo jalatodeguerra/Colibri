@@ -505,26 +505,86 @@ pub(super) fn unwatch_job_control() {
 }
 
 /// Stops the process group, as a program that suspends itself does (`kill(0, SIGTSTP)`): its
-/// children in the group stop with it. With the handler of `watch_job_control` the terminal is
-/// given back first; without it the default action stops the process at once. The signal is the
-/// process's: any thread that does not block it may take it (Linux and macOS aim it at the main
-/// thread; the caller takes it when it looks at its signals first). When the calling thread
-/// takes it this returns after the process went on; otherwise it returns at once, and the
-/// process stops a moment later.
-pub(super) fn stop_process_group() {
+/// children in the group stop with it. With the handler of `watch_job_control` (`watched`) the
+/// terminal is given back first; the signal is the process's, and any thread that does not
+/// block it may take it (Linux and macOS aim it at the main thread), so this may return before
+/// the process stops: the caller waits for the continue by itself.
+///
+/// Without that handler (outside raw mode) this returns after the process was continued (or at
+/// once, when the system drops the stop: in an orphaned group), so that what the caller looks at
+/// next is how things are after the continue: see [`stop_with_this_thread`].
+pub(super) fn stop_process_group(watched: bool) {
+    if !watched && stop_with_this_thread() {
+        return;
+    }
     // SAFETY: plain system call.
     unsafe {
         libc::kill(0, libc::SIGTSTP);
     }
 }
 
-/// Whether this process's group is the terminal's foreground group. `true` when that cannot be
-/// told (no controlling terminal): nothing is then known to be in the way.
-pub(super) fn in_foreground() -> bool {
+/// The stop of [`stop_process_group`] when SIGTSTP has its default action, taken by the calling
+/// thread itself: `false`, with nothing done, when it has another action (a host's own handler,
+/// or ignored) or this thread blocks it.
+///
+/// A signal to the process is taken by another thread (Linux wakes the main thread), and the
+/// caller runs on until that one has stopped the process: a `suspend` would return, and say
+/// whether the program is in the foreground, before the stop. No change of the caller's mask
+/// makes it wait for that: Linux lets go of the signal lock between taking a SIGTSTP off the
+/// queue and starting the stop (to look whether the group is orphaned), and a caller that looks
+/// at its signals then finds neither the signal nor a stop. So the rest of the group is sent the
+/// signal while this process ignores it (an ignored signal is dropped when it is sent), and this
+/// thread then sends it to itself, as `stop_now` does: the process stops before `raise`
+/// returns, and only once.
+fn stop_with_this_thread() -> bool {
+    // SAFETY: zeroed `sigaction`s and sets are valid to fill; plain system calls.
+    unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        let mut mask: libc::sigset_t = std::mem::zeroed();
+        if libc::sigaction(libc::SIGTSTP, std::ptr::null(), &raw mut now) != 0
+            || now.sa_sigaction != libc::SIG_DFL
+            || libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &raw mut mask) != 0
+            || libc::sigismember(&raw const mask, libc::SIGTSTP) == 1
+        {
+            return false;
+        }
+        let mut ignore: libc::sigaction = std::mem::zeroed();
+        ignore.sa_sigaction = libc::SIG_IGN;
+        libc::sigemptyset(&raw mut ignore.sa_mask);
+        libc::sigaction(libc::SIGTSTP, &ignore, std::ptr::null_mut());
+        libc::kill(0, libc::SIGTSTP);
+        // Linux queues it all the same when the main thread blocks it (a host's), and another
+        // thread would take it once the default is back and stop the process a second time:
+        // setting SIG_IGN drops what is pending.
+        libc::sigaction(libc::SIGTSTP, &ignore, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTSTP, &now, std::ptr::null_mut());
+        libc::raise(libc::SIGTSTP);
+    }
+    true
+}
+
+/// Whether this process's group is the foreground group of the terminal on standard input:
+/// `None` when that cannot be told (standard input is not a terminal, or not this process's
+/// controlling one).
+pub(super) fn foreground() -> Option<bool> {
     // SAFETY: plain system calls on descriptor 0.
     unsafe {
         let group = libc::tcgetpgrp(libc::STDIN_FILENO);
-        group < 0 || group == libc::getpgrp()
+        (group >= 0).then(|| group == libc::getpgrp())
+    }
+}
+
+/// [`foreground`], `true` when that cannot be told: nothing is then known to be in the way.
+pub(super) fn in_foreground() -> bool {
+    foreground().unwrap_or(true)
+}
+
+/// Drops the input that is pending in the kernel for standard input's terminal (`tcflush`),
+/// typed and not read yet. Nothing for what is not a terminal.
+pub(super) fn flush_input() {
+    // SAFETY: plain system call on descriptor 0.
+    unsafe {
+        libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
     }
 }
 

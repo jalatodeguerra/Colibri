@@ -58,6 +58,9 @@ fn main() {
         ok(_) => print("query: unexpected")
         err(e) => print("query: {kind(e)}")
     }
+    // No terminal of its own: not the foreground job, and nothing to discard.
+    print("foreground: {term.is_foreground()}")
+    term.discard_input()
     print(term.Stream.Stderr)
 }
 
@@ -76,4 +79,5 @@ fn main() {
 // expect: reply Osc(11, "rgb:0/0/0")
 // expect: resumed
 // expect: query: NotATerminal
+// expect: foreground: false
 // expect: Stderr

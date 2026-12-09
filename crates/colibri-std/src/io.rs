@@ -144,7 +144,8 @@ impl Gate {
     }
 
     /// Called by the reader before each read: waits while the input is paused, then until the
-    /// descriptor can be read. The returned scope is held for the read itself.
+    /// descriptor can be read. The returned scope is held for the read and the delivery of what
+    /// it gave.
     fn begin_read(&self) -> ReadScope<'_> {
         let mut state = self.lock();
         loop {
@@ -426,18 +427,29 @@ fn answer(
     gate: Option<&Gate>,
 ) {
     loop {
-        // Held for the read: a pause of the input waits for it (see [`Gate`]).
+        // Held for the read and until what it gave is in the feed: a pause of the input waits
+        // for it (see [`Gate`]), so that `term.discard_input`, which pauses and then empties
+        // the feed, never finds bytes on their way to it.
         let scope = gate.map(Gate::begin_read);
         let read = input.read(buf);
-        drop(scope);
-        match (read, want) {
-            (Ok(0), _) => return feed.deliver(&[], true, None),
-            (Ok(n), Want::Chunk) => return feed.deliver(&buf[..n], false, None),
-            (Ok(n), Want::All) if reading_all.load(Ordering::SeqCst) == 0 => {
-                return feed.deliver(&buf[..n], false, None);
+        let answered = match (read, want) {
+            (Ok(0), _) => {
+                feed.deliver(&[], true, None);
+                true
             }
-            (Ok(n), Want::All) => feed.push(&buf[..n]),
-            (Err(e), _) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            (Ok(n), Want::Chunk) => {
+                feed.deliver(&buf[..n], false, None);
+                true
+            }
+            (Ok(n), Want::All) if reading_all.load(Ordering::SeqCst) == 0 => {
+                feed.deliver(&buf[..n], false, None);
+                true
+            }
+            (Ok(n), Want::All) => {
+                feed.push(&buf[..n]);
+                false
+            }
+            (Err(e), _) if e.kind() == std::io::ErrorKind::Interrupted => false,
             (Err(e), _) => {
                 let why = e.to_string();
                 let why = why
@@ -446,8 +458,13 @@ fn answer(
                     .unwrap_or(&why)
                     .to_lowercase();
                 let kind = feed::CutKind::Other;
-                return feed.deliver(&[], true, Some(feed::Cut { kind, why }));
+                feed.deliver(&[], true, Some(feed::Cut { kind, why }));
+                true
             }
+        };
+        drop(scope);
+        if answered {
+            return;
         }
     }
 }

@@ -28,7 +28,7 @@ struct Pty {
     master: File,
     /// Kept open here, to look at the terminal's mode: the program has its own copies.
     /// Kept open so the terminal stays open while the program is starting.
-    _slave: File,
+    slave: File,
     child: Child,
     output: Receiver<Vec<u8>>,
     seen: String,
@@ -182,7 +182,7 @@ impl Pty {
         });
         Pty {
             master,
-            _slave: slave,
+            slave,
             child,
             output,
             seen: String::new(),
@@ -280,6 +280,29 @@ impl Pty {
         // SAFETY: sets the window size of the terminal the master descriptor is the end of.
         let done = unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ as _, &size) };
         assert_eq!(done, 0, "TIOCSWINSZ: {}", std::io::Error::last_os_error());
+    }
+
+    /// How many bytes wait in the terminal's input queue, typed and not read by the program.
+    fn queued(&self) -> usize {
+        let mut n: libc::c_int = 0;
+        // SAFETY: `FIONREAD` writes one int.
+        let done = unsafe { libc::ioctl(self.slave.as_raw_fd(), libc::FIONREAD as _, &mut n) };
+        assert_eq!(done, 0, "FIONREAD: {}", std::io::Error::last_os_error());
+        usize::try_from(n).unwrap()
+    }
+
+    /// Waits until `n` bytes wait in the terminal's input queue: what was sent has arrived (a
+    /// write to the master reaches the slave a moment later).
+    fn queued_until(&self, n: usize) {
+        let limit = Instant::now() + EVENT;
+        while self.queued() != n {
+            assert!(
+                Instant::now() < limit,
+                "{} bytes queued, not {n}",
+                self.queued()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// The terminal's mode now. It is read through the master: on macOS the slave descriptors
@@ -1431,6 +1454,132 @@ fn main() {
     assert!(pty.wait().success());
 }
 
+// --- discarding the input typed ahead --------------------------------------------------------------
+
+#[test]
+fn discard_input_drops_the_keys_typed_before_a_hand_over_and_the_program_does_not_see_them() {
+    // The keys are in the terminal's queue, unread (the program reads none until the size
+    // changes, which the test does once they have arrived), when the program discards them and
+    // starts a program on the terminal. In cooked mode what is queued is the child's line.
+    let mut pty = Pty::start(
+        "discard_kernel",
+        &with_child(
+            r#"import process
+
+fn edit() -> int {
+    let mut o = process.options()
+    o.terminal = true
+    return process.run_with("sh", ["-c", "CHILD"], o).expect("runs").status
+}
+
+fn main() {
+    let guard = term.raw().expect("raw mode")
+    let before = term.size().expect("size")
+    print("ready")
+    while term.size().expect("size") == before {
+        wait(0.01)
+    }
+    term.discard_input()
+    print("discarded")
+    let status = term.hand_over(edit)
+    print("status {status}")
+    print("back")
+    while true {
+        let ev = term.read_event().expect("an event")
+        print(show(ev))
+        if is_char(ev, 'q') {
+            break
+        }
+    }
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.until("ready\n");
+    pty.send(b"abc");
+    pty.queued_until(3);
+    pty.resize(100, 30);
+    pty.until("discarded\n");
+    pty.until("child-ready\n");
+    pty.send(b"z\n");
+    pty.until("got-z\n");
+    pty.until("status 0\nback\n");
+    pty.send(b"q");
+    let seen = pty.until("key Char('q') c=false a=false s=false\n");
+    for key in ["a", "b", "c"] {
+        assert!(!seen.contains(&format!("key Char('{key}')")), "{seen:?}");
+    }
+    assert!(pty.wait().success());
+}
+
+#[test]
+fn discard_input_drops_what_the_reader_has_taken_and_not_delivered() {
+    // One write of four keys: the read that gives the first takes them all, and the decoder's
+    // input holds the rest when the first is an event.
+    let mut pty = Pty::start(
+        "discard_buffered",
+        &with_show(
+            r#"fn main() {
+    let guard = term.raw().expect("raw mode")
+    print("ready")
+    print(show(term.read_event().expect("an event")))
+    term.discard_input()
+    print("discarded")
+    while true {
+        let ev = term.read_event().expect("an event")
+        print(show(ev))
+        if is_char(ev, 'q') {
+            break
+        }
+    }
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.until("ready\n");
+    pty.send(b"gbcd");
+    pty.until("key Char('g') c=false a=false s=false\n");
+    pty.until("discarded\n");
+    pty.send(b"q");
+    let seen = pty.until("key Char('q') c=false a=false s=false\n");
+    for key in ["b", "c", "d"] {
+        assert!(!seen.contains(&format!("key Char('{key}')")), "{seen:?}");
+    }
+    assert!(pty.wait().success());
+}
+
+#[test]
+fn discard_input_drops_the_keys_that_a_query_read_ahead_and_keeps_the_ones_typed_after() {
+    let mut pty = Pty::start(
+        "discard_queried",
+        &with_show(
+            r#"fn main() {
+    let guard = term.raw().expect("raw mode")
+    print("ready")
+    let replies = term.query("\u{1b}[?2026$p", 30.0).expect("a query")
+    print("replies {replies}")
+    term.discard_input()
+    print("discarded")
+    print(show(term.read_event().expect("an event")))
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.until("ready\n");
+    pty.until(&format!("\u{1b}[?2026$p{DA1_QUERY}"));
+    // The key typed while the query waits is read ahead, and kept for the program.
+    pty.send(b"k\x1b[?2026;1$y\x1b[?62c");
+    pty.until("replies [Mode(2026, 1)]\n");
+    pty.until("discarded\n");
+    pty.send(b"z");
+    let seen = pty.until("key Char('z') c=false a=false s=false\n");
+    assert!(!seen.contains("key Char('k')"), "{seen:?}");
+    assert!(pty.wait().success());
+}
+
 // --- stopping and continuing ---------------------------------------------------------------------
 
 const SHELL: &str = "COLIBRI_TERM_JOB_SHELL";
@@ -1691,4 +1840,213 @@ fn a_program_that_is_continued_in_the_background_leaves_the_terminal_alone_until
     pty.send(b"q");
     pty.until("key Char('q') c=false a=false s=false\n");
     pty.status_until("exited 0");
+}
+
+/// `STOPPABLE` with the answer of `suspend` shown, `is_foreground` on every tick and on the key
+/// `f`.
+const STOPPABLE_FRONT: &str = r#"fn ticker() {
+    let mut n = 0
+    while true {
+        wait(0.05)
+        n += 1
+        print("tick {n} fg={term.is_foreground()}")
+    }
+}
+
+fn main() {
+    let guard = term.raw().expect("raw mode")
+    print("ready")
+    let beat = go ticker()
+    while true {
+        let ev = term.read_event().expect("an event")
+        print(show(ev))
+        if is_char(ev, 's') {
+            let front = term.suspend().expect("suspend")
+            print("continued front={front} now={term.is_foreground()}")
+        }
+        if is_char(ev, 'q') {
+            break
+        }
+    }
+    beat.cancel()
+    guard.restore()
+}
+"#;
+
+#[test]
+fn suspend_says_true_when_the_program_is_continued_in_the_foreground() {
+    let mut pty = Pty::start_under_shell("suspend_front", &with_show(STOPPABLE_FRONT));
+    pty.status_until("started");
+    pty.until("ready\n");
+    pty.send(b"s");
+    pty.status_until("stopped");
+    pty.tell_shell("cont");
+    pty.status_until("continued");
+    pty.until("continued front=true now=true\n");
+    assert_eq!(flags(&pty.mode()), RAW);
+    pty.send(b"q");
+    pty.until("key Char('q') c=false a=false s=false\n");
+    pty.status_until("exited 0");
+}
+
+#[test]
+fn suspend_says_false_when_the_program_is_continued_in_the_background_and_resumed_comes_at_fg() {
+    let mut pty = Pty::start_under_shell("suspend_back", &with_show(STOPPABLE_FRONT));
+    pty.status_until("started");
+    pty.until("ready\n");
+    pty.send(b"s");
+    pty.status_until("stopped");
+    pty.tell_shell("bg");
+    pty.status_until("continued");
+    // The terminal is the shell's: the program is told so, and has not touched it.
+    pty.until("continued front=false now=false\n");
+    assert_eq!(mode_diff(&pty.mode(), &pty.original), "");
+    // `fg`: the terminal is the program's, the event says so, and the answer of `is_foreground`
+    // follows it.
+    pty.tell_shell("cont");
+    pty.until("resumed\n");
+    assert_eq!(flags(&pty.mode()), RAW);
+    pty.until_after("resumed\n", "fg=true");
+    pty.send(b"q");
+    pty.until("key Char('q') c=false a=false s=false\n");
+    pty.status_until("exited 0");
+}
+
+#[test]
+fn is_foreground_follows_the_job_control_of_the_shell() {
+    let mut pty = Pty::start_under_shell("is_foreground", &with_show(STOPPABLE_FRONT));
+    pty.status_until("started");
+    pty.until("ready\n");
+    pty.until("fg=true");
+    pty.tell_shell("tstp");
+    pty.status_until("stopped");
+    // Continued in the background, the ticks go on, and say so.
+    pty.tell_shell("bg");
+    pty.status_until("continued");
+    pty.until("fg=false");
+    pty.tell_shell("cont");
+    pty.until("resumed\n");
+    // (Not `until`: the ticks before the stop said so too.)
+    pty.until_after("resumed\n", "fg=true");
+    pty.send(b"q");
+    pty.until("key Char('q') c=false a=false s=false\n");
+    pty.status_until("exited 0");
+}
+
+#[test]
+fn suspend_outside_raw_mode_returns_after_the_continue_and_says_where_the_program_is() {
+    // No raw mode: the default action of SIGTSTP stops the program. `suspend` must not return
+    // (and look at the terminal) before the stop: what it prints comes after the continue.
+    let mut pty = Pty::start_under_shell(
+        "suspend_cooked",
+        r#"import term
+
+fn main() {
+    print("ready")
+    let front = term.suspend().expect("suspend")
+    print("continued front={front} now={term.is_foreground()}")
+    // Not stopped again before `fg`: the shell of the tests tells the stops of a job that
+    // stops again at once in an order of its own.
+    while !term.is_foreground() {
+        wait(0.01)
+    }
+    let again = term.suspend().expect("suspend")
+    print("again front={again}")
+}
+"#,
+    );
+    pty.status_until("started");
+    pty.until("ready\n");
+    pty.status_until("stopped");
+    pty.tell_shell("bg");
+    pty.until("continued front=false now=false\n");
+    pty.tell_shell("cont");
+    pty.status_until("stopped");
+    pty.tell_shell("cont");
+    pty.until("again front=true\n");
+    pty.status_until("exited 0");
+}
+
+#[test]
+fn discard_input_in_the_background_leaves_the_terminal_alone_and_does_not_stop_the_program() {
+    // Flushing the terminal's queue is a change of the terminal: from the background the system
+    // would stop the program for it (SIGTTOU), and the keys there are the shell's.
+    let mut pty = Pty::start_under_shell(
+        "discard_background",
+        &with_show(
+            r#"fn main() {
+    let guard = term.raw().expect("raw mode")
+    print("ready")
+    print(show(term.read_event().expect("an event")))
+    let front = term.suspend().expect("suspend")
+    term.discard_input()
+    print("discarded front={front}")
+    print(show(term.read_event().expect("an event")))
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.status_until("started");
+    pty.until("ready\n");
+    pty.send(b"s");
+    pty.status_until("stopped");
+    pty.tell_shell("bg");
+    pty.status_until("continued");
+    pty.until("discarded front=false\n");
+    assert!(
+        pty.status_pending()
+            .iter()
+            .all(|l| !l.starts_with("stopped")),
+        "stopped again in the background"
+    );
+    pty.tell_shell("cont");
+    pty.until("resumed\n");
+    pty.status_until("exited 0");
+}
+
+#[test]
+fn discard_input_keeps_a_resize_that_a_query_read_ahead() {
+    // Only input is dropped: a resize that came while a query waited, and that the query kept
+    // for the program, is still told.
+    let mut pty = Pty::start(
+        "discard_keeps_resize",
+        &with_show(
+            r#"fn main() {
+    let guard = term.raw().expect("raw mode")
+    print("ready")
+    let replies = term.query("\u{1b}[?2026$p", 30.0).expect("a query")
+    print("replies {replies}")
+    term.discard_input()
+    print("discarded")
+    print(show(term.read_event().expect("an event")))
+    guard.restore()
+}
+"#,
+        ),
+    );
+    pty.until("ready\n");
+    pty.until(&format!("\u{1b}[?2026$p{DA1_QUERY}"));
+    pty.resize(100, 30);
+    // Not needed for the test to pass: it gives the program's watcher time to see the resize
+    // before the replies end the query, so that the resize is in what the query read ahead
+    // (otherwise it is told later anyway, and this test checks less).
+    std::thread::sleep(Duration::from_millis(200));
+    pty.send(b"k\x1b[?2026;1$y\x1b[?62c");
+    pty.until("replies [Mode(2026, 1)]\n");
+    let seen = pty.until("discarded\n");
+    let lines = seen[..seen.find("discarded\n").unwrap()]
+        .matches('\n')
+        .count()
+        + 1;
+    pty.send(b"z");
+    // The first event after the discard.
+    let seen = pty.until_count("\n", lines + 1);
+    let after: String = seen[seen.find("discarded\n").unwrap()..]
+        .split_inclusive('\n')
+        .take(2)
+        .collect();
+    assert_eq!(after, "discarded\nresize 100x30\n");
+    assert!(!seen.contains("key Char('k')"), "{seen:?}");
+    assert!(pty.wait().success());
 }
