@@ -216,3 +216,140 @@ fn main() {
     assert_eq!(stats.panicked, 0, "{stats:?}");
     assert!(stats.compiled > 0 && stats.entries > 0, "{stats:?}");
 }
+
+/// `src` run off, and always with native code reading registers in memory and held lists inline,
+/// and always with the helpers alone (`native_inline: false`): the same everything, and the native
+/// runs did compile and enter.
+fn compare_inline(src: &str) -> Outcome {
+    let (off, _) = run(src, NativeMode::Off, true);
+    let on = |inline: bool| {
+        let o = run_source_native(
+            src,
+            &Options {
+                native_inline: inline,
+                ..Options::default()
+            },
+            Some(NativeMode::Always),
+        );
+        let stats = o.native;
+        assert_eq!(
+            stats.panicked, 0,
+            "the compiler panicked (inline {inline}): {src}"
+        );
+        assert!(stats.compiled > 0 && stats.entries > 0, "{stats:?}: {src}");
+        (o, stats)
+    };
+    let (inline, _) = on(true);
+    let (helpers, _) = on(false);
+    same(&off, &inline, &format!("inline: {src}"));
+    same(&off, &helpers, &format!("helpers only: {src}"));
+    off
+}
+
+/// A loop over a list reads the held buffer of the list: scalar items of each kind, a loop in a
+/// callee over the list its caller holds (the note is made again, and a release clears it), an inner
+/// loop over another list, loops over an empty list, and, after the loops, growth of the list that
+/// moves its buffer (the note must not be read again) and loops over it once more.
+#[test]
+fn loops_over_lists_read_the_held_buffer_and_never_a_stale_one() {
+    let o = compare_inline(
+        "fn total(xs: List[int]) -> int {
+    let mut t = 0
+    for x in xs { t += x }
+    return t
+}
+fn main() {
+    let xs: List[int] = []
+    for i in 0..50 { xs.push(i) }
+    let mut s = 0
+    for x in xs {
+        s += x
+        s += total(xs)
+    }
+    print(s)
+    let fs: List[float] = [1.5, 2.5, 3.0]
+    let mut f = 0.0
+    for x in fs { f += x }
+    print(f)
+    let bs: List[bool] = [true, false, true]
+    let mut n = 0
+    for b in bs { if b { n += 1 } }
+    print(n)
+    let ys: List[int] = [1, 2, 3]
+    for x in xs {
+        for y in ys { s += x * y }
+        s += x
+    }
+    print(s)
+    for i in 0..2000 { xs.push(i) }
+    for x in xs { s += x }
+    print(s)
+    let empty: List[int] = []
+    for x in empty { print(\"never\") }
+    for x in xs {
+        if x > 10 { break }
+        s += 1
+    }
+    xs.push(1)
+    for x in xs { s += x }
+    print(s)
+}
+",
+    );
+    assert!(o.panic.is_none(), "{:?}", o.panic);
+}
+
+/// What the guard refuses while a list is iterated is refused the same way with the buffer read
+/// inline: a push, a pop, a removal, an element write, a clear. (Were one accepted, the loop would
+/// read a buffer that moved or shrank.)
+#[test]
+fn a_list_changed_while_native_code_iterates_it_is_refused_like_in_the_interpreter() {
+    for change in [
+        "xs.push(x)",
+        "xs.pop()",
+        "xs.remove(0)",
+        "xs[0] = 7",
+        "xs.clear()",
+        "xs.insert(0, x)",
+        "xs.reverse()",
+    ] {
+        let src = format!(
+            "fn main() {{
+    let xs: List[int] = []
+    for i in 0..60 {{ xs.push(i) }}
+    let mut k = 0
+    for x in xs {{
+        k += x
+        if x == 50 {{ {change} }}
+    }}
+    print(k)
+}}
+"
+        );
+        let o = compare_inline(&src);
+        assert!(o.panic.is_some(), "{change}: {:?}", o.stdout);
+    }
+}
+
+/// Loops over lists of other things than scalars, and over a list whose items change kind in the
+/// slot (a loop over `Option` items), stay the helpers' and give the same.
+#[test]
+fn loops_over_lists_of_boxed_items_match_the_interpreter() {
+    compare_inline(
+        "class Tok { id: int }
+fn main() {
+    let xs: List[Tok] = []
+    for i in 0..20 { xs.push(Tok { id: i }) }
+    let mut s = 0
+    for t in xs { s += t.id }
+    let ss: List[str] = [\"a\", \"bb\", \"ccc\"]
+    for w in ss { s += w.len() }
+    let os: List[int?] = [some(1), none, some(3)]
+    for o in os {
+        if let some(v) = o { s += v }
+    }
+    print(s)
+}
+",
+    );
+}

@@ -19,13 +19,15 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
 use colibri_check::hir::{FnId, Program};
+use colibri_core::heap::ListObj;
 use colibri_core::value::Value;
 
 use super::helpers::{
     materialise, pending_records, rt_call, rt_check_hooks, rt_drop, rt_drop_release, rt_entry,
-    rt_load, rt_map_set_at, rt_pop_fast, rt_push, rt_return, rt_return_mem, rt_settle,
-    rt_store_local_mem,
+    rt_for_list_next, rt_hold_iter, rt_load, rt_map_set_at, rt_pop_fast, rt_push, rt_return,
+    rt_return_mem, rt_settle, rt_store_local_mem, rt_unhold,
 };
+use super::layout::{self, Layout};
 use super::{
     CALL_RERUN, CALL_RETURNED, CALL_RETURNED_SCALAR, CallDesc, EXIT, Enter, EntryDesc, ExitDesc,
     FAST_ENTRY, FastInfo, Kind, NativeCode, NativeCtx, NativeFn, RETURNED, activate, fast_sig,
@@ -946,6 +948,346 @@ fn an_activation_that_ends_with_a_record_makes_its_frame(m: &mut Machine, p: &Pr
     records_teardown(m, &add);
 }
 
+/// What compiled code does with a register in memory, step for step (`lower.rs`: `reg_addr`,
+/// `load`, the unit tag written by `StoreLocal`, `move_value`, `inline_list_next`), written with raw reads and
+/// writes only: no reference to a `Value` or to the buffer of a list is made, as none is in
+/// machine code, so what Miri checks is that the pointers compiled code uses stay valid across
+/// what the helpers and the setters of the list do.
+mod inline {
+    use super::*;
+
+    /// The address of register `r` of the frame at `base`, from the context's pointer.
+    ///
+    /// SAFETY: `ctx` is live and its `regs_ptr` current.
+    pub unsafe fn reg(ctx: *mut NativeCtx, base: usize, r: u16) -> *mut Value {
+        unsafe { (*ctx).regs_ptr.add(base + usize::from(r)) }
+    }
+
+    /// SAFETY: `at` is a value.
+    pub unsafe fn tag(at: *const Value) -> u8 {
+        unsafe { at.cast::<u8>().read() }
+    }
+
+    /// SAFETY: `at` is a variant with a word at `lay.word`.
+    unsafe fn word(at: *const Value, lay: &Layout) -> i64 {
+        unsafe { at.cast::<u8>().add(lay.word as usize).cast::<i64>().read() }
+    }
+
+    /// `load` of kind `Int`: the payload when the tag is `Int`.
+    pub unsafe fn load_int(ctx: *mut NativeCtx, base: usize, r: u16, lay: &Layout) -> Option<i64> {
+        unsafe {
+            let at = reg(ctx, base, r);
+            (tag(at) == lay.tag_int).then(|| word(at, lay))
+        }
+    }
+
+    /// `load` of kind `Bool`.
+    pub unsafe fn load_bool(
+        ctx: *mut NativeCtx,
+        base: usize,
+        r: u16,
+        lay: &Layout,
+    ) -> Option<bool> {
+        unsafe {
+            let at = reg(ctx, base, r);
+            (tag(at) == lay.tag_bool).then(|| at.cast::<u8>().add(lay.byte as usize).read() != 0)
+        }
+    }
+
+    /// `is_plain_at`.
+    pub unsafe fn is_plain(at: *const Value, lay: &Layout) -> bool {
+        unsafe { tag(at) < lay.first_boxed }
+    }
+
+    /// `StoreLocal` into a register in memory: a plain scalar there becomes `()` by its tag;
+    /// anything else leaves native code (false).
+    pub unsafe fn drop_plain(ctx: *mut NativeCtx, base: usize, r: u16, lay: &Layout) -> bool {
+        unsafe {
+            let at = reg(ctx, base, r);
+            if !is_plain(at, lay) {
+                return false;
+            }
+            at.cast::<u8>().write(lay.tag_unit);
+            true
+        }
+    }
+
+    /// `move_value` into a register that holds a plain scalar: three words, and `()` behind.
+    pub unsafe fn move_value(
+        ctx: *mut NativeCtx,
+        base: usize,
+        (to, from): (u16, u16),
+        lay: &Layout,
+    ) -> bool {
+        unsafe {
+            let (to, from) = (reg(ctx, base, to), reg(ctx, base, from));
+            if !is_plain(to, lay) {
+                return false;
+            }
+            // Machine code moves three words, padding included; as bytes (which keep what is
+            // uninitialised as it is) this is the same move.
+            std::ptr::copy_nonoverlapping(from.cast::<u8>(), to.cast::<u8>(), 24);
+            from.cast::<u8>().write(lay.tag_unit);
+            true
+        }
+    }
+
+    /// What an inline `ForListNext` over `Int` items found.
+    #[derive(Debug, PartialEq)]
+    pub enum Trip {
+        Item(i64),
+        End,
+        /// The helper's (`rt_for_list_next`).
+        Slow,
+    }
+
+    /// The inline trip of `ForListNext` (`inline_list_next`): register `a` is the list the context
+    /// notes, the item at `idx` is read from the noted buffer.
+    pub unsafe fn list_trip(
+        ctx: *mut NativeCtx,
+        base: usize,
+        a: u16,
+        (idx, budget): (i64, i64),
+        lay: &Layout,
+    ) -> Trip {
+        unsafe {
+            let at = reg(ctx, base, a);
+            if tag(at) != lay.tag_list || word(at, lay) != (*ctx).held_word as i64 {
+                return Trip::Slow;
+            }
+            if (idx as u64) >= (*ctx).held_len {
+                return Trip::End;
+            }
+            if budget <= 0 {
+                return Trip::Slow;
+            }
+            let elem = (*ctx).held_ptr.add(idx as usize);
+            if tag(elem) != lay.tag_int {
+                return Trip::Slow;
+            }
+            Trip::Item(word(elem, lay))
+        }
+    }
+}
+
+/// Registers in memory, read and written inline: the tag tests and the scalar payloads are where
+/// the contract says, a move of a boxed value changes no count, and after the register file moves
+/// (a helper that grew it) the context's pointer is the file's again.
+fn inline_access_to_registers_follows_the_contract_and_the_file(m: &mut Machine, p: &Program) {
+    let lay = layout::get().expect("the layout the native tier assumes");
+    let main = chunk(m, p, "main");
+    let mut fiber = fiber_for(m, &main);
+    let n = fiber.regs.len().max(8);
+    fiber.regs.resize(n, Value::Unit);
+    fiber.regs[0] = Value::Float(1.5);
+    fiber.regs[1] = Value::str("boxed");
+    fiber.regs[2] = Value::Int(-9);
+    fiber.regs[3] = Value::Bool(true);
+    let moved: Rc<str> = Rc::from("moved");
+    let keep = Rc::clone(&moved);
+    fiber.regs[7] = Value::Str(moved);
+    let mut ctx = NativeCtx::new(m, &mut fiber);
+    let cp = &raw mut ctx;
+    // SAFETY (all of this block): `ctx` is live, used through `cp` only, and `regs_ptr` is the
+    // file's start (`NativeCtx::new`).
+    unsafe {
+        assert_eq!(inline::load_int(cp, 0, 2, &lay), Some(-9));
+        assert_eq!(
+            inline::load_int(cp, 0, 0, &lay),
+            None,
+            "a float is not an int"
+        );
+        assert_eq!(inline::load_int(cp, 0, 1, &lay), None, "nor is a string");
+        assert_eq!(inline::load_bool(cp, 0, 3, &lay), Some(true));
+        assert_eq!(inline::load_bool(cp, 0, 2, &lay), None);
+        // The float's bits, read as the compiled load does.
+        let at = inline::reg(cp, 0, 0);
+        assert_eq!(
+            at.cast::<u8>().add(lay.word as usize).cast::<f64>().read(),
+            1.5
+        );
+
+        // An overwrite: a scalar becomes `()`, a string is left alone (the interpreter's).
+        assert!(inline::drop_plain(cp, 0, 2, &lay));
+        assert!(!inline::drop_plain(cp, 0, 1, &lay));
+        // A move of a string into an empty register counts nothing, and leaves `()`.
+        assert_eq!(Rc::strong_count(&keep), 2);
+        assert!(inline::move_value(cp, 0, (6, 7), &lay));
+        assert_eq!(Rc::strong_count(&keep), 2, "a move counts nothing");
+        // A move onto a register that holds something is refused (the helper's).
+        assert!(!inline::move_value(cp, 0, (1, 6), &lay));
+
+        // The register file moves: its values go to a new buffer, with the old one alive meanwhile
+        // so that the address differs. A helper's end makes the pointer the file's again.
+        let regs = &mut (*(*cp).fiber).regs;
+        let mut bigger = Vec::with_capacity(regs.len() + 1000);
+        bigger.append(regs);
+        let old = std::mem::replace(regs, bigger);
+        assert_eq!(
+            rt_load(cp, 2, Kind::Int as u32),
+            0,
+            "register 2 was dropped: it is `()`"
+        );
+        assert_eq!((*cp).regs_ptr, (*(*cp).fiber).regs.as_mut_ptr());
+        assert_eq!(inline::load_bool(cp, 0, 3, &lay), Some(true));
+        assert_eq!(inline::load_int(cp, 0, 2, &lay), None);
+        assert!(
+            !inline::is_plain(inline::reg(cp, 0, 6), &lay),
+            "the moved string"
+        );
+        drop(old);
+    }
+    drop(ctx);
+    assert!(matches!(&fiber.regs[1], Value::Str(s) if &**s == "boxed"));
+    assert!(matches!(&fiber.regs[6], Value::Str(s) if &**s == "moved"));
+    assert!(matches!(fiber.regs[7], Value::Unit));
+    assert_eq!(Rc::strong_count(&keep), 2);
+}
+
+/// A held list is read through its buffer, which the context notes at `rt_hold_iter`, while the
+/// setters of the list change elements in place (the unguarded ones, which make a `&mut [Value]`
+/// over the buffer) and the guarded ones are refused: the pointer stays valid, and is forgotten at
+/// `rt_unhold`, after which the list may move its buffer.
+fn a_held_list_is_read_through_its_buffer_while_setters_change_its_elements(
+    m: &mut Machine,
+    p: &Program,
+) {
+    let lay = layout::get().expect("the layout the native tier assumes");
+    let main = chunk(m, p, "main");
+    let mut fiber = fiber_for(m, &main);
+    let n = fiber.regs.len().max(8);
+    fiber.regs.resize(n, Value::Unit);
+    let list = ListObj::new((0..8).map(Value::Int).collect());
+    fiber.regs[0] = Value::List(Rc::clone(&list));
+    fiber.regs[1] = Value::Int(0);
+    let mut ctx = NativeCtx::new(m, &mut fiber);
+    let cp = &raw mut ctx;
+    let (start, len) = list.buffer();
+    let trip = |cp: *mut NativeCtx, idx: i64| {
+        // SAFETY: `ctx` is live, used through `cp` only.
+        unsafe { inline::list_trip(cp, 0, 0, (idx, 10), &lay) }
+    };
+    // SAFETY (all of this block): `ctx` is live, and used through `cp` only.
+    unsafe {
+        // Not held, not noted: the helper's. The helper does not note a list nobody holds.
+        assert_eq!(trip(cp, 0), inline::Trip::Slow);
+        assert_eq!(
+            rt_for_list_next(cp, 0, 0, (Kind::Int as u32) << 16, 10, 0),
+            2
+        );
+        assert_eq!((*cp).held_word, 0, "a list that is not held is not noted");
+        assert_eq!(trip(cp, 0), inline::Trip::Slow);
+
+        // The hold notes the buffer.
+        assert_eq!(rt_hold_iter(cp, 0), 1);
+        assert!((*cp).held_word != 0);
+        assert_eq!(((*cp).held_ptr, (*cp).held_len as usize), (start, len));
+
+        let mut seen = Vec::new();
+        for idx in 0..8i64 {
+            match idx {
+                // An element changed in place by a place write-back: no guard asked, a
+                // `&mut [Value]` over the whole buffer made, and the noted pointer still reads.
+                0 => drop(list.write_back(5, Value::Int(500)).unwrap()),
+                1 => {
+                    list.update(6, false, |v| *v = Value::Int(600)).unwrap();
+                }
+                // The guarded setters and every change of the length are refused while held.
+                2 => {
+                    assert!(list.assign(0, Value::Int(-1)).is_err());
+                    assert!(list.push(Value::Int(-1)).is_err());
+                    assert!(list.pop().is_err());
+                    assert!(list.insert(0, Value::Int(-1)).is_err());
+                    assert!(list.remove(0).is_err());
+                    assert!(list.clear().is_err());
+                    assert!(list.reverse().is_err());
+                    assert!(list.extend(vec![Value::Int(-1)]).is_err());
+                    assert_eq!(list.buffer(), (start, len), "nothing moved");
+                }
+                // A lent element leaves `()` in its slot (the tag changes): the inline trip does
+                // not take it for an int. It is put back.
+                3 => {
+                    let lent = list.lend_at(7).unwrap();
+                    assert_eq!(trip(cp, 7), inline::Trip::Slow);
+                    list.unlend_at(7, lent).unwrap();
+                }
+                _ => {}
+            }
+            match trip(cp, idx) {
+                inline::Trip::Item(x) => seen.push(x),
+                other => panic!("{idx}: {other:?}"),
+            }
+        }
+        assert_eq!(seen, [0, 1, 2, 3, 4, 500, 600, 7]);
+        assert_eq!(trip(cp, 8), inline::Trip::End);
+        assert_eq!(
+            trip(cp, -1),
+            inline::Trip::End,
+            "a negative index is past the end"
+        );
+        // No budget: the helper's, which leaves the loop to the interpreter.
+        assert_eq!(
+            inline::list_trip(cp, 0, 0, (0, 0), &lay),
+            inline::Trip::Slow
+        );
+        // The helper's own trip agrees with the inline one, and does not disturb the note.
+        let word = (*cp).held_word;
+        assert_eq!(
+            rt_for_list_next(cp, 0, 5, (Kind::Int as u32) << 16, 10, 0),
+            2
+        );
+        assert_eq!((*cp).get(0), 500);
+        assert_eq!(
+            rt_for_list_next(cp, 0, 8, (Kind::Int as u32) << 16, 10, 0),
+            1
+        );
+        assert_eq!((*cp).held_word, word);
+
+        // An inner loop over another list replaces the note; the outer loop's next trip is the
+        // helper's, which notes its list again.
+        let other = ListObj::new(vec![Value::Int(70), Value::Int(71)]);
+        (&mut (*(*cp).fiber).regs)[2] = Value::List(Rc::clone(&other));
+        assert_eq!(rt_hold_iter(cp, 2), 1);
+        assert_eq!(
+            inline::list_trip(cp, 0, 2, (1, 10), &lay),
+            inline::Trip::Item(71)
+        );
+        assert_eq!(
+            trip(cp, 1),
+            inline::Trip::Slow,
+            "the note is the inner list's"
+        );
+        assert_eq!(rt_unhold(cp), 1);
+        assert_eq!((*cp).held_word, 0, "a release clears the note");
+        assert_eq!(
+            rt_for_list_next(cp, 0, 1, (Kind::Int as u32) << 16, 10, 0),
+            2
+        );
+        assert_eq!(
+            trip(cp, 1),
+            inline::Trip::Item(1),
+            "noted again: the outer list is still held"
+        );
+        (&mut (*(*cp).fiber).regs)[2] = Value::Unit;
+        drop(other);
+
+        // The loop ends: the note goes, and the list may grow, which moves its buffer. What was
+        // noted is not read again.
+        assert_eq!(rt_unhold(cp), 1);
+        assert_eq!((*cp).held_word, 0);
+        assert_eq!(trip(cp, 0), inline::Trip::Slow);
+        for i in 0..1000 {
+            assert!(list.push(Value::Int(i)).is_ok());
+        }
+        assert_eq!(list.len(), 1008);
+        assert_eq!(trip(cp, 0), inline::Trip::Slow);
+    }
+    drop(ctx);
+    assert!(fiber.holds.is_empty());
+    fiber.regs[0] = Value::Unit;
+    assert_eq!(Rc::strong_count(&list), 1);
+}
+
 /// Every scenario, over one machine.
 #[test]
 fn the_helpers_drive_clean() {
@@ -966,4 +1308,6 @@ fn the_helpers_drive_clean() {
     a_replaced_map_entry_releases_like_a_local(&mut m, &p);
     a_call_and_a_return_through_the_helpers_find_the_frames_of_the_records(&mut m, &p);
     an_activation_that_ends_with_a_record_makes_its_frame(&mut m, &p);
+    inline_access_to_registers_follows_the_contract_and_the_file(&mut m, &p);
+    a_held_list_is_read_through_its_buffer_while_setters_change_its_elements(&mut m, &p);
 }
