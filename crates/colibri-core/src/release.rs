@@ -157,6 +157,9 @@ pub trait Release: Engine {
             Value::Enum(rc) if !rc.payload.iter().any(is_container) => return,
             // A collection of scalars and strings is freed whole: no entry has anything to
             // release, so the worklist (and the `Vec` that would collect the entries) is skipped.
+            // A list of numbers and the like (nothing in it has a destructor) is freed with one
+            // free of its buffer, without visiting the elements again.
+            Value::List(rc) if rc.forget_plain() => return,
             Value::List(rc) if rc.with(|xs| !xs.iter().any(is_container)) => return,
             Value::Map(rc)
                 if rc.with(|m| !m.iter().any(|(k, v)| is_container(k) || is_container(v))) =>

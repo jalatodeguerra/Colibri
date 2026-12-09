@@ -20,7 +20,13 @@ pub use crate::hostheap::HostRef;
 pub use crate::iter::IterObj;
 
 /// A Colibri value.
+///
+/// `repr(u8)`: the layout is a `u8` tag at offset 0 and then the variant's fields laid out as
+/// `repr(C)` (RFC 2195), so `Int(i64)` and `Float(f64)` keep their payload at offset 8 and
+/// `Bool(bool)` at offset 1. The native leaf loops (`colibri-vm`, `native/leaf_lower.rs`) read
+/// and write those three variants by offset, and verify the layout once at start (`probe`).
 #[derive(Clone, Debug)]
+#[repr(u8)]
 pub enum Value {
     Unit,
     Bool(bool),
@@ -86,6 +92,8 @@ const _: () = assert!(std::mem::size_of::<Value>() == 24);
 // Pointers are half as wide on wasm32, so a value is smaller there; it must never be larger.
 #[cfg(not(target_pointer_width = "64"))]
 const _: () = assert!(std::mem::size_of::<Value>() <= 24);
+// `repr(u8)` must not cost the `Option` its niche (it is in the tag).
+const _: () = assert!(std::mem::size_of::<Option<Value>>() == std::mem::size_of::<Value>());
 
 /// The ends of a range value (`Range[int]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,6 +267,22 @@ impl std::ops::DerefMut for TupleVal {
 }
 
 impl Value {
+    /// Whether the value is a plain scalar: no reference count, nothing to drop.
+    #[inline(always)]
+    pub fn is_plain(&self) -> bool {
+        matches!(
+            self,
+            Value::Unit
+                | Value::Bool(_)
+                | Value::Int(_)
+                | Value::U64(_)
+                | Value::Ptr(_)
+                | Value::Float(_)
+                | Value::F32(_)
+                | Value::Char(_)
+        )
+    }
+
     /// `clone`, with every plain scalar (no reference count, nothing to drop) copied inline: a
     /// register copy of an integer or a float is the commonest clone there is, and the derived
     /// one is a call that dispatches on the variant.
