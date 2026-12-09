@@ -1931,3 +1931,33 @@ fn is_foreground_follows_the_job_control_of_the_shell() {
     pty.until("key Char('q') c=false a=false s=false\n");
     pty.status_until("exited 0");
 }
+
+#[test]
+fn suspend_outside_raw_mode_returns_after_the_continue_and_says_where_the_program_is() {
+    // No raw mode: the default action of SIGTSTP stops the program. `suspend` must not return
+    // (and look at the terminal) before the stop: what it prints comes after the continue.
+    let mut pty = Pty::start_under_shell(
+        "suspend_cooked",
+        r#"import term
+
+fn main() {
+    print("ready")
+    let front = term.suspend().expect("suspend")
+    print("continued front={front} now={term.is_foreground()}")
+    let again = term.suspend().expect("suspend")
+    print("again front={again}")
+}
+"#,
+    );
+    pty.status_until("started");
+    pty.until("ready\n");
+    pty.status_until("stopped");
+    pty.tell_shell("bg");
+    pty.status_until("continued");
+    pty.until("continued front=false now=false\n");
+    pty.status_until("stopped");
+    pty.tell_shell("cont");
+    pty.status_until("continued");
+    pty.until("again front=true\n");
+    pty.status_until("exited 0");
+}

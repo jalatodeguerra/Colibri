@@ -511,11 +511,20 @@ pub(super) fn unwatch_job_control() {
 /// thread; the caller takes it when it looks at its signals first). When the calling thread
 /// takes it this returns after the process went on; otherwise it returns at once, and the
 /// process stops a moment later.
+///
+/// With the default action (outside raw mode) the caller does not go on before the stop: Linux
+/// queues a signal to the process for any thread to take and wakes one (the main thread), and
+/// the caller would run on until that one stops the process, so that a `suspend` would return,
+/// and say whether it is in the foreground, before the stop. A change of the caller's mask makes
+/// it look at that queue: it takes the signal itself, or joins the stop that another thread
+/// began, before this returns.
 pub(super) fn stop_process_group() {
     // SAFETY: plain system call.
     unsafe {
         libc::kill(0, libc::SIGTSTP);
     }
+    // Blocked and back as it was: the second change is the one that looks.
+    drop(hold_back_stops());
 }
 
 /// Whether this process's group is the foreground group of the terminal on standard input:
