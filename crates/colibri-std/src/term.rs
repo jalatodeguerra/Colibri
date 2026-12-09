@@ -925,8 +925,8 @@ fn is_foreground(cx: &mut Ctx) -> bool {
 
 /// `term.discard_input()`: drops what was typed and has not been given to the program as an
 /// event: in the kernel's queue of the terminal, and what the reader of standard input has
-/// taken from it (the bytes that wait to be decoded, a half key sequence, the events a `query`
-/// read ahead).
+/// taken from it (the bytes that wait to be decoded, a half key sequence, the input events a
+/// `query` read ahead).
 fn discard_input(cx: &mut Ctx) {
     // Not the process's input when the host gave the program its own: nothing of the
     // terminal's is the program's then.
