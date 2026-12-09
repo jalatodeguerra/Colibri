@@ -116,6 +116,11 @@ const _: () = assert!(std::mem::size_of::<Option<Value>>() == std::mem::size_of:
 /// The build checks all of it that a `const` can read (the scalars: every assertion below), and
 /// the tests the rest (`every_variant_has_its_declared_tag`). `colibri-vm` probes the layout
 /// again at start before native code uses it (`native/layout.rs`).
+///
+/// The contract is that of 64-bit targets, the only ones with a native tier: on wasm32 a pointer
+/// is 4 bytes, a `Value` is 16 and `Ptr`'s payload is not a word, so the module does not exist
+/// there (the size check above is the one that holds on every target).
+#[cfg(target_pointer_width = "64")]
 pub mod layout {
     use super::Value;
     use std::mem::{align_of, size_of};
@@ -756,6 +761,7 @@ mod tests {
         assert_eq!(Rc::strong_count(text), 3);
     }
 
+    #[cfg(target_pointer_width = "64")]
     /// One value of every variant, with its name.
     fn every_variant() -> Vec<(&'static str, Value)> {
         use crate::heap::{MapObj, SetObj};
@@ -822,6 +828,7 @@ mod tests {
         ]
     }
 
+    #[cfg(target_pointer_width = "64")]
     /// The tag byte of every variant is the one the contract declares (`layout::declared_tag`), they
     /// are 0, 1, 2, ... in declaration order, and a plain scalar is exactly a tag below
     /// `layout::FIRST_BOXED`. The native tier tests tags with those constants.
@@ -844,6 +851,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_pointer_width = "64")]
     /// Letting go of a plain scalar is writing the unit tag over its first byte (the inline drop of
     /// native code): whatever the payload bytes say afterwards, the value is `()` and nothing runs.
     #[test]
@@ -863,6 +871,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_pointer_width = "64")]
     /// The word at `layout::WORD` of a `List` is the same for every clone of one list and differs
     /// between lists: it is what native code compares to know a list again.
     #[test]
