@@ -1651,4 +1651,30 @@ mod tests {
         drop(list);
         assert_eq!(Rc::strong_count(&held), 1);
     }
+
+    /// The pointer that `buffer` gives out stays good for reads through every change in place of
+    /// the held list: an element written, updated or lent and put back (each makes a `&mut`
+    /// over the elements, which must not invalidate it: Miri checks this).
+    #[test]
+    fn the_buffer_pointer_reads_through_writes_in_place() {
+        let list = ListObj::new(ints(&[1, 2, 3, 4]));
+        let _hold = list.iter_hold();
+        let (p, n) = list.buffer();
+        assert_eq!(n, 4);
+        let read = |i: usize| {
+            // SAFETY: `i < 4`, and the list is held, so the buffer is as `buffer` said.
+            unsafe { (*p.add(i)).clone() }
+        };
+        assert_eq!(read(0), Value::Int(1));
+        assert_eq!(list.write_back(1, Value::Int(20)).ok(), Some(Value::Int(2)));
+        assert_eq!(read(1), Value::Int(20));
+        list.update(2, false, |v| *v = Value::Int(30)).unwrap();
+        assert_eq!(read(2), Value::Int(30));
+        let lent = list.lend_at(3).unwrap();
+        assert_eq!(read(3), Value::Unit);
+        assert!(list.unlend_at(3, lent).is_ok());
+        assert_eq!(read(3), Value::Int(4));
+        assert_eq!(read(0), Value::Int(1));
+        assert_eq!(list.buffer(), (p, n));
+    }
 }

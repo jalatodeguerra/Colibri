@@ -123,10 +123,19 @@ impl ObjFields {
         self.len == 0
     }
 
+    /// The first field, for reading only (the pointer is derived from a shared reference).
     #[inline]
-    fn base(&self) -> *mut Value {
-        // SAFETY: `self.store` holds `self.len` fields.
+    fn base(&self) -> *const Value {
+        // SAFETY: `self.store` holds `self.len` fields; nothing is written through the result.
         unsafe { Store::base(std::ptr::addr_of!(self.store).cast_mut(), self.len()) }
+    }
+
+    /// The first field, for moving out of or writing to.
+    #[inline]
+    fn base_mut(&mut self) -> *mut Value {
+        let len = self.len();
+        // SAFETY: `self.store` holds `self.len` fields.
+        unsafe { Store::base(&raw mut self.store, len) }
     }
 
     /// `len` fields, field `i` being `f(i)`, called in order.
@@ -221,7 +230,7 @@ impl ObjFields {
     pub fn into_vec(self) -> Vec<Value> {
         let mut me = ManuallyDrop::new(self);
         let len = me.len();
-        let base = me.base();
+        let base = me.base_mut();
         if len <= INLINE {
             let mut out = Vec::with_capacity(len);
             // SAFETY: `len` initialised fields, moved; `me` is never dropped.
@@ -283,7 +292,7 @@ impl std::ops::DerefMut for ObjFields {
     #[inline]
     fn deref_mut(&mut self) -> &mut [Value] {
         // SAFETY: as in `deref`, and `&mut self` is the only way to them.
-        unsafe { std::slice::from_raw_parts_mut(self.base(), self.len()) }
+        unsafe { std::slice::from_raw_parts_mut(self.base_mut(), self.len()) }
     }
 }
 
@@ -323,7 +332,7 @@ impl Iterator for IntoIter {
             return None;
         }
         // SAFETY: field `next` is initialised and is moved out exactly once (`next` moves on).
-        let v = unsafe { self.fields.base().add(self.next).read() };
+        let v = unsafe { self.fields.base_mut().add(self.next).read() };
         self.next += 1;
         Some(v)
     }
@@ -340,7 +349,7 @@ impl ExactSizeIterator for IntoIter {}
 impl Drop for IntoIter {
     fn drop(&mut self) {
         let len = self.fields.len();
-        let base = self.fields.base();
+        let base = self.fields.base_mut();
         // SAFETY: the fields from `next` on are initialised and still ours; the block (if any) is
         // freed, and `fields` is never dropped.
         unsafe {
