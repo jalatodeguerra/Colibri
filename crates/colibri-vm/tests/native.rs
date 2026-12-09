@@ -3140,19 +3140,46 @@ fn main() { print(sum(3000)); print(sum(3000)) }
             o.panic
         );
     }
-    // The register file is wide already when the recursion starts: a warm-up of a fatter function
-    // makes the window checks of the direct path pass where a cold start would grow the file.
+    // The register file is wide already when the recursion starts: a first, fatter recursion
+    // leaves the room, so that the window checks of the direct path pass where a cold start would
+    // grow the file (by the slow path, which has a depth check of its own). The limit is then met
+    // by a direct call, at every depth around it.
     let warm = "fn fat(n: int) -> int {
     if n == 0 { return 0 }
     let a = n + 1
     let b = a * 2
     let c = b + a
     let d = c - b
-    return fat(n - 1) + d - a + 1
+    let e = d + c
+    let f = e - d
+    let g = f * 2
+    let h = g - f
+    return fat(n - 1) + h - f + a - a + 1
 }
-fn main() { print(fat(400)); print(fat(150)) }
+fn thin(n: int) -> int {
+    if n == 0 { return 0 }
+    return 1 + thin(n - 1)
+}
+fn main() {
+    print(fat(40))
+    print(thin(100))
+}
 ";
-    for depth in [60, 100, 150, 151, 152, 399, 400, 401, 402, 10_000] {
-        compare(warm, None, depth);
+    for depth in [45, 50, 60, 80, 99, 100, 101, 102, 103] {
+        let (o, stats) = compare(warm, None, depth);
+        assert_eq!(
+            o.panic.is_some(),
+            depth < 102,
+            "depth {depth}: {:?}",
+            o.panic
+        );
+        if self_calls_counted() && depth >= 102 {
+            assert!(stats.self_calls >= 90, "{stats:?}");
+        }
+    }
+    let (o, stats) = compare(warm, None, 10_000);
+    assert_eq!(o.panic, None);
+    if self_calls_counted() {
+        assert!(stats.self_calls >= 90, "{stats:?}");
     }
 }
