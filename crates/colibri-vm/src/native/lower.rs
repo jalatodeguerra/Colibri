@@ -9,7 +9,7 @@
 //! analysis says are dirty and live into the context's scratch area, the budget into the
 //! context's counter, the index of the exit's descriptor into the context, and return a status.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -157,8 +157,13 @@ struct Lower<'a, 'b> {
     pending: Vec<Pending>,
     /// How often each instruction runs, relative to the others (see [`weights`]).
     weights: Vec<u64>,
-    /// Helper calls lowered so far (`helper`).
+    /// Helper calls lowered so far on a path that normally runs (`helper`; one in a cold block does
+    /// not count: see [`Worth`]).
     helpers: u32,
+    /// Helper calls lowered so far in cold blocks.
+    cold_helpers: u32,
+    /// The blocks given to the code generator as cold (`mark_cold`).
+    cold: HashSet<Block>,
     /// What the lowered code is worth (see [`Worth`]).
     worth: Worth,
     /// Offsets of the fields of `NativeCtx` that native code reads and writes.
@@ -381,6 +386,8 @@ pub(crate) fn compile(
             pending: Vec::new(),
             weights: weights(chunk),
             helpers: 0,
+            cold_helpers: 0,
+            cold: HashSet::new(),
             worth: Worth::default(),
             off_budget: std::mem::offset_of!(NativeCtx, left) as i32,
             off_exit: std::mem::offset_of!(NativeCtx, exit_idx) as i32,
@@ -495,21 +502,31 @@ fn imp(b: &mut FunctionBuilder<'_>, s: &Signature) -> SigRef {
 /// arguments, the helper's entry and its checks); one that leaves for the interpreter costs an
 /// exit and a re-entry (`EXIT`). The numbers are what `callgrind` counted on the benchmarks
 /// (notes of the native tier).
+///
+/// A helper called only in a block that the code generator lays out of line (`mark_cold`: the
+/// slow path of a check, a failure) is not a call that the instruction makes when it runs: what
+/// it costs is the test in front of it. An instruction whose helpers are all of that kind is a
+/// `guard` (`check_hooks`: a load and a branch). It is not charged `PENALTY`, and it is not
+/// credited `SAVE` either (`GUARD`): the interpreter's own check is nearly as cheap, so it adds
+/// nothing to what compiling gains, and counting it as a scalar operation would pay for helpers
+/// that really run.
 #[derive(Clone, Copy, Default, Debug)]
 struct Worth {
     scalar_ops: u64,
     helper_calls: u64,
+    guards: u64,
     exits: u64,
 }
 
 impl Worth {
     const SAVE: i64 = 11;
     const PENALTY: i64 = 8;
+    const GUARD: i64 = 0;
     const EXIT: i64 = 60;
 
     fn gain(&self) -> i64 {
         let clamp = |x: u64| i64::try_from(x).unwrap_or(i64::MAX / 1024);
-        clamp(self.scalar_ops) * Self::SAVE
+        clamp(self.scalar_ops) * Self::SAVE + clamp(self.guards) * Self::GUARD
             - clamp(self.helper_calls) * Self::PENALTY
             - clamp(self.exits) * Self::EXIT
     }
@@ -714,7 +731,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         after_call: bool,
     ) -> Block {
         let block = self.b.create_block();
-        self.b.set_cold_block(block);
+        self.mark_cold(block);
         let desc = self.exits.len();
         self.exits.push(ExitDesc {
             pc,
@@ -816,8 +833,25 @@ impl<'a, 'b> Lower<'a, 'b> {
 
     // ---- calls of helpers ----
 
+    /// Marks `block` as one that normally does not run (a failure, an exit, a slow path): the code
+    /// generator lays it out of line, and a helper called in it is not charged by [`Worth`].
+    fn mark_cold(&mut self, block: Block) {
+        self.b.set_cold_block(block);
+        self.cold.insert(block);
+    }
+
+    /// Calls the helper at `addr`. A call in a cold block does not count towards [`Worth`]: what
+    /// the hot path pays is the test that leads there.
     fn helper(&mut self, sig: SigRef, addr: usize, args: &[Value]) -> Value {
-        self.helpers += 1;
+        if self
+            .b
+            .current_block()
+            .is_some_and(|b| self.cold.contains(&b))
+        {
+            self.cold_helpers += 1;
+        } else {
+            self.helpers += 1;
+        }
         let f = self.b.ins().iconst(I64, addr as i64);
         let inst = self.b.ins().call_indirect(sig, f, args);
         self.b.inst_results(inst)[0]
@@ -957,6 +991,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             );
             let step = self.an.step(pc, &pre);
             let helpers_before = self.helpers;
+            let cold_before = self.cold_helpers;
             open = self.op(pc, &pre, &step);
             let w = self.weights[pc];
             if step.exit.is_some() {
@@ -965,6 +1000,8 @@ impl<'a, 'b> Lower<'a, 'b> {
                 // `call` counts the calls that go through a helper itself.
             } else if self.helpers > helpers_before {
                 self.worth.helper_calls += w * u64::from(self.helpers - helpers_before);
+            } else if self.cold_helpers > cold_before {
+                self.worth.guards += w;
             } else {
                 self.worth.scalar_ops += w;
             }
@@ -1797,7 +1834,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let is_end = self.b.ins().icmp_imm_s(IntCC::Equal, st, 1);
                 let end_blk = self.block(pc + 1);
                 let fail_blk = self.b.create_block();
-                self.b.set_cold_block(fail_blk);
+                self.mark_cold(fail_blk);
                 self.b.ins().brif(is_end, end_blk, &[], fail_blk, &[]);
 
                 self.b.switch_to_block(fail_blk);
@@ -1830,7 +1867,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 let is_ok = self.b.ins().icmp_imm_s(IntCC::Equal, st, 1);
                 let cont = self.b.create_block();
                 let fail = self.b.create_block();
-                self.b.set_cold_block(fail);
+                self.mark_cold(fail);
                 self.b.ins().brif(is_ok, cont, &[], fail, &[]);
 
                 self.b.switch_to_block(fail);
@@ -2081,7 +2118,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let is_ok = self.b.ins().icmp_imm_s(IntCC::Equal, st, 1);
                     let cont = self.b.create_block();
                     let fail = self.b.create_block();
-                    self.b.set_cold_block(fail);
+                    self.mark_cold(fail);
                     self.b.ins().brif(is_ok, cont, &[], fail, &[]);
 
                     self.b.switch_to_block(fail);
@@ -2296,6 +2333,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             .ins()
             .load(I64, MemFlagsData::trusted(), self.ctx, self.off_hooks);
         let slow = self.b.create_block();
+        self.mark_cold(slow);
         let cont = self.b.create_block();
         self.b.ins().brif(pending, slow, &[], cont, &[]);
         self.b.switch_to_block(slow);
@@ -2394,7 +2432,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             .load(I64, MemFlagsData::trusted(), ctx, self.off_rec_buf);
         let recorded = self.b.create_block();
         let real = self.b.create_block();
-        self.b.set_cold_block(real);
+        self.mark_cold(real);
         let has = self.b.ins().icmp(IntCC::NotEqual, top, buf);
         self.b.ins().brif(has, recorded, &[], real, &[]);
         self.b.switch_to_block(recorded);
@@ -2436,7 +2474,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         use super::FastSlot;
         let ctx = self.ctx;
         let slow = self.b.create_block();
-        self.b.set_cold_block(slow);
+        self.mark_cold(slow);
         let join = self.b.create_block();
         // The entry's address (or 0 or 1), the callee's window base and the budget it starts with.
         for _ in 0..3 {
@@ -2690,7 +2728,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             let refused = self.b.create_block();
             let post = self.b.create_block();
             self.b.append_block_param(post, I32);
-            self.b.set_cold_block(refused);
+            self.mark_cold(refused);
             let fp_slot = self.b.create_block();
             for _ in 0..3 {
                 self.b.append_block_param(fp_slot, I64);
@@ -2748,7 +2786,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             self.load_budget();
             let returned = self.b.create_block();
             let left = self.b.create_block();
-            self.b.set_cold_block(left);
+            self.mark_cold(left);
             let ok = self
                 .b
                 .ins()
@@ -2808,7 +2846,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             .ins()
             .icmp_imm_s(IntCC::Equal, st, i64::from(ok_code));
         let other = self.b.create_block();
-        self.b.set_cold_block(other);
+        self.mark_cold(other);
         self.b.ins().brif(is_ret, cont, &[], other, &[]);
         self.b.switch_to_block(other);
         // Not made: nothing happened, the call runs again in the interpreter.
@@ -2819,7 +2857,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             .ins()
             .icmp_imm_s(IntCC::Equal, st, i64::from(CALL_RERUN));
         let more = self.b.create_block();
-        self.b.set_cold_block(more);
+        self.mark_cold(more);
         self.b.ins().brif(is_rerun, rerun, &[], more, &[]);
         self.b.switch_to_block(more);
         if ret_kind.is_some() {
@@ -2836,7 +2874,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 .collect();
             let mismatch = self.exit_block((pc + 1) as u32, true, after_mismatch, EXIT);
             let uncaught = self.b.create_block();
-            self.b.set_cold_block(uncaught);
+            self.mark_cold(uncaught);
             self.b.ins().brif(is_mismatch, mismatch, &[], uncaught, &[]);
             self.b.switch_to_block(uncaught);
         }
