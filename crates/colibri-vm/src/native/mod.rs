@@ -148,14 +148,12 @@ impl Kind {
 
 /// A native frame record: a compiled callee that was entered through the scalar entry has no VM
 /// `Frame` until something looks at the frames (`materialise`). The record has what the frame
-/// would be made of: the chunk, the call site (the caller's pc, the result register and the
-/// window offset all come from its `CallDesc`) and the callee's absolute window base. `repr(C)`:
-/// native code writes the fields by offset.
+/// would be made of: the call site (the caller's pc, the result register and the window offset
+/// all come from its `CallDesc`, and so does the function: its chunk is the function table's) and
+/// the callee's absolute window base. `repr(C)`: native code writes the fields by offset.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct NativeRec {
-    /// The address of the callee's `Chunk` (`FastSlot::chunk`), kept alive by `Machine::fns`.
-    pub chunk: usize,
     /// The address of the call site's `CallDesc`, kept alive by the caller's code.
     pub desc: usize,
     /// The callee's window base, an absolute register index.
@@ -409,8 +407,6 @@ pub(crate) struct FastSlot {
     pub stamp: u64,
     pub sig: u64,
     pub func: usize,
-    /// The callee's chunk. Kept alive by `Machine::fns` for as long as the stamp is current.
-    pub chunk: usize,
     /// Steps a call charges (the call's and the callee's first `Step`).
     pub steps: i64,
     /// The pc the callee's frame starts at.
@@ -1174,7 +1170,6 @@ impl Machine {
                 stamp,
                 sig: info.sig,
                 func: code.func as usize,
-                chunk: Rc::as_ptr(chunk) as usize,
                 steps,
                 start,
                 nregs: u32::from(chunk.nregs),

@@ -162,37 +162,27 @@ fn materialise_records(c: &mut NativeCtx) {
     let fiber = unsafe { &mut *c.fiber };
     fiber.frames.reserve(n);
     for i in 0..n {
-        // SAFETY: records `0..n` were written by pushes; `chunk` is the address of a chunk that
-        // `machine.fns` holds an `Rc` of (`fast_fill`) and `desc` that of a call site of code
-        // that is running (nothing replaces either while native code runs).
+        // SAFETY: records `0..n` were written by pushes, and `desc` is the address of a call site
+        // of code that is running (nothing replaces it while native code runs).
         let (rec, desc) = unsafe {
             let rec = *c.rec_buf.add(i);
             (rec, &*(rec.desc as *const CallDesc))
         };
-        // The chunk is still the one the function table holds, which is what keeps it alive.
-        #[cfg(debug_assertions)]
-        {
-            // SAFETY: as above.
-            let machine = unsafe { &*c.machine };
-            debug_assert!(
-                machine
-                    .fns
-                    .get(desc.f as usize)
-                    .and_then(|s| s.chunk.get())
-                    .is_some_and(|k| Rc::as_ptr(k) as usize == rec.chunk),
-                "a native frame record outlived its chunk"
-            );
-        }
+        // The callee's chunk is the one the function table holds for the call site's function: a
+        // push was made only with a table entry for it (`fast_fill`), and the table does not change
+        // while native code runs.
+        // SAFETY: as above.
+        let machine = unsafe { &*c.machine };
+        let chunk = machine
+            .fns
+            .get(desc.f as usize)
+            .and_then(|s| s.chunk.get())
+            .map(Rc::clone)
+            .expect("a native frame record's function has a chunk in the table");
         // The caller stands after its call while the callee runs.
         if let Some(top) = fiber.frames.last_mut() {
             top.pc = desc.pc + 1;
         }
-        // SAFETY: as above: one `Rc` count is made for the frame.
-        let chunk = unsafe {
-            let ptr = rec.chunk as *const crate::bytecode::Chunk;
-            Rc::increment_strong_count(ptr);
-            Rc::from_raw(ptr)
-        };
         let start = u32::from(matches!(chunk.code[0].get(), Op::Step { .. }));
         let caller_base = rec.base - usize::from(desc.base);
         fiber.frames.push(crate::fiber::Frame {
@@ -2123,7 +2113,6 @@ pub(crate) unsafe extern "C" fn rt_push(ctx: *mut NativeCtx, desc: *const CallDe
     // SAFETY: `rec_top < rec_limit <= rec_buf + recs.len()`.
     unsafe {
         c.rec_top.write(NativeRec {
-            chunk: slot.chunk,
             desc: std::ptr::from_ref(desc) as usize,
             base: new_base,
         });
@@ -2184,7 +2173,6 @@ fn push_slow(ctx: *mut NativeCtx, desc: &CallDesc) -> usize {
         // SAFETY: `n < recs.len()`.
         unsafe {
             c.rec_top.write(NativeRec {
-                chunk: slot.chunk,
                 desc: std::ptr::from_ref(desc) as usize,
                 base: new_base,
             });

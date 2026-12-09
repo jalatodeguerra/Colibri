@@ -78,8 +78,6 @@ struct SelfCall {
     f: u32,
     /// The kinds of the scalar entry, as `fast_sig` makes a signature of them.
     sig: u64,
-    /// The address of the chunk (`FastSlot::chunk`).
-    chunk: i64,
     /// `FastSlot::nregs` and `FastSlot::steps`.
     nregs: i64,
     steps: i64,
@@ -466,7 +464,6 @@ fn self_call_of(chunk: &Rc<Chunk>, req: &FastRequest, an: &Analysis<'_>) -> Opti
     Some(SelfCall {
         f,
         sig: fast_sig(&req.params, req.ret),
-        chunk: Rc::as_ptr(chunk) as usize as i64,
         nregs: i64::from(chunk.nregs),
         steps,
     })
@@ -2497,30 +2494,15 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.ins().brif(broke, slow, &[], next, &[]);
         self.b.switch_to_block(next);
         // The record.
-        let (chunk, func) = match &direct {
-            Some(d) => (self.iconst(I64, d.sc.chunk), None),
-            None => {
-                let chunk = self.b.ins().load(
-                    I64,
-                    flags,
-                    cache,
-                    std::mem::offset_of!(FastSlot, chunk) as i32,
-                );
-                let func = self.b.ins().load(
-                    I64,
-                    flags,
-                    cache,
-                    std::mem::offset_of!(FastSlot, func) as i32,
-                );
-                (chunk, Some(func))
-            }
+        let func = match &direct {
+            Some(_) => None,
+            None => Some(self.b.ins().load(
+                I64,
+                flags,
+                cache,
+                std::mem::offset_of!(FastSlot, func) as i32,
+            )),
         };
-        self.b.ins().store(
-            flags,
-            chunk,
-            top,
-            std::mem::offset_of!(NativeRec, chunk) as i32,
-        );
         let dp = self.iconst(I64, desc_ptr);
         self.b
             .ins()
