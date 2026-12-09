@@ -177,3 +177,36 @@ fn auto_leaves_helper_bound_loops_to_the_interpreter_and_compiles_arithmetic() {
     same(&off, &auto, "scalar loop, auto");
     assert!(stats.compiled > 0 && stats.entries > 0, "{stats:?}");
 }
+
+/// A loop of arithmetic with the end-of-statement checks for `Drop` hooks that a class with a
+/// hook brings: each check is a load and a branch on the path that runs, and a helper only when a
+/// hook is pending (never here). The cost model must not charge those helpers as calls the loop
+/// makes: charged, the checks outweigh the arithmetic and `auto` leaves a loop that runs 15%
+/// fewer instructions compiled to the interpreter.
+#[test]
+fn auto_does_not_charge_the_helpers_that_only_a_pending_hook_calls() {
+    let src = "class Tok { id: int }
+impl Drop for Tok {
+    fn drop(self) { print(\"drop {self.id}\") }
+}
+fn main() {
+    let mut sum = 0
+    let t: Tok? = none
+    for i in 0..5000 {
+        sum += i % 7
+        sum += i % 5
+        sum += i % 3
+        let a = t
+        let b = t
+        let c = t
+        let d = t
+    }
+    print(sum)
+}
+";
+    let (off, _) = run(src, NativeMode::Off, true);
+    let (auto, stats) = run(src, NativeMode::Auto, true);
+    same(&off, &auto, "arithmetic with hook checks, auto");
+    assert_eq!(stats.panicked, 0, "{stats:?}");
+    assert!(stats.compiled > 0 && stats.entries > 0, "{stats:?}");
+}
