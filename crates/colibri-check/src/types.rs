@@ -11,7 +11,11 @@ use crate::hir::TypeDef;
 
 /// Identifies a user-defined struct, enum, class or interface: an index into
 /// [`crate::hir::Program::types`].
+///
+/// `repr(transparent)`: a class object's type id is read as a `u32` by offset (colibri-core's
+/// `value::layout::OBJ_TY`), which needs the layout of the `u32` itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(transparent)]
 pub struct TypeId(pub u32);
 
 /// The prelude `Option` enum is always the first entry of [`crate::hir::Program::types`]; its
