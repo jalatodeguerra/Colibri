@@ -55,6 +55,13 @@ pub struct NativeStats {
     /// pushed and popped by helpers, and its arguments and result never touched the register
     /// file).
     pub fast_calls: u64,
+    /// Loops of leaf closures compiled (`native/leaf_lower.rs`).
+    pub leaf_compiled: u64,
+    /// Leaf loops over lists that ran in machine code and finished (not abandoned).
+    pub leaf_native: u64,
+    /// Code modules made (the Cranelift setup and the reserved code arena): none until
+    /// something is compiled.
+    pub jit_modules: u64,
 }
 
 /// Whether this build has the native tier.

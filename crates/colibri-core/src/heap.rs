@@ -574,6 +574,25 @@ impl ListObj {
     pub fn replace_all(&self, items: Vec<Value>) -> Vec<Value> {
         std::mem::replace(&mut *self.items.borrow_mut(), items)
     }
+
+    /// For a list that is being freed: when every element is a plain scalar (`Value::is_plain`:
+    /// nothing to release, nothing to drop), forgets them all at once, so that dropping the list
+    /// only frees its buffer and does not visit each element. `true` when it did; the list is
+    /// then empty. A list with any other element is left alone.
+    #[inline]
+    pub(crate) fn forget_plain(&self) -> bool {
+        let Ok(mut items) = self.items.try_borrow_mut() else {
+            return false;
+        };
+        if !items.iter().all(Value::is_plain) {
+            return false;
+        }
+        // SAFETY: every element is a plain scalar, a variant without a destructor (its
+        // fields are `Copy` data), so not dropping it leaks nothing; the length is lowered to
+        // zero, so the vector never reads the forgotten elements again.
+        unsafe { items.set_len(0) };
+        true
+    }
 }
 
 impl fmt::Debug for ListObj {
@@ -1003,6 +1022,44 @@ mod tests {
 
     fn ints(xs: &[i64]) -> Vec<Value> {
         xs.iter().map(|&i| Value::Int(i)).collect()
+    }
+
+    #[test]
+    fn forget_plain_empties_a_list_of_scalars_and_leaves_any_other_alone() {
+        let all = ListObj::new(vec![
+            Value::Unit,
+            Value::Bool(true),
+            Value::Int(-3),
+            Value::U64(7),
+            Value::Ptr(8),
+            Value::Float(1.5),
+            Value::F32(2.5),
+            Value::Char('x'),
+        ]);
+        assert!(all.forget_plain());
+        assert_eq!(all.len(), 0);
+        // An empty list is trivially plain.
+        assert!(ListObj::new(vec![]).forget_plain());
+        // Anything with a destructor, anywhere in the list: nothing is forgotten, so nothing
+        // leaks when the list is dropped.
+        let text: Rc<str> = Rc::from("kept");
+        let inner = ListObj::new(ints(&[1]));
+        for odd in [Value::Str(Rc::clone(&text)), Value::List(Rc::clone(&inner))] {
+            for at in [0usize, 1, 2] {
+                let mut xs = ints(&[1, 2, 3]);
+                xs.insert(at, odd.clone());
+                let list = ListObj::new(xs);
+                assert!(!list.forget_plain());
+                assert_eq!(list.len(), 4);
+            }
+        }
+        // The lists above are gone: nothing but our own handle is left of `text` and `inner`.
+        assert_eq!(Rc::strong_count(&text), 1);
+        assert_eq!(Rc::strong_count(&inner), 1);
+        // A list that is borrowed is left alone.
+        let busy = ListObj::new(ints(&[1]));
+        busy.with(|_| assert!(!busy.forget_plain()));
+        assert_eq!(busy.len(), 1);
     }
 
     #[test]

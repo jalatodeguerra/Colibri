@@ -84,6 +84,7 @@ fn main() {{
     let fs = [1.5, -2.0, 0.5, 8.0]
     let bs = [true, false, true, true]
     let ws = [9223372036854775807, 5, -9223372036854775807]
+    let ms = [3, -9223372036854775807 - 1, 4]
     let ps = [P {{ x: 1.0, n: 2, on: true, name: \"a\" }}, P {{ x: -1.0, n: 3, on: false, name: \"b\" }}]
     let k = 10
     print({call})
@@ -217,6 +218,21 @@ const FAILING: &[&str] = &[
     "ws.filter(fn(x) => x + 1 == 6)",
     "ws.filter(fn(x) => x + -2 != 6)",
     "ws.any(fn(x) => x * 2 == 10)",
+    "ws.fold(0, fn(a, x) => a + x)",
+    "ws.fold(0, fn(a, x) => a - x)",
+    "ws.fold(2, fn(a, x) => a * x)",
+    "ws.map(fn(x) => x + x)",
+    "ws.map(fn(x) => x * x)",
+    "ws.map(fn(x) => x - -x)",
+    "ms.map(fn(x) => x / -1)",
+    "ms.map(fn(x) => x % -1)",
+    "ms.map(fn(x) => -x)",
+    "ms.map(fn(x) => x / (x / x * -1))",
+    "ms.map(fn(x) => x % (x / x * -1))",
+    "ms.filter(fn(x) => x / -1 > 0)",
+    "ms.any(fn(x) => x / -1 > 7)",
+    "ms.find(fn(x) => -x > 7)",
+    "ms.fold(0, fn(a, x) => a + x / -1)",
 ];
 
 #[test]
@@ -408,4 +424,236 @@ fn a_slice_does_not_stop_the_native_loop_over_a_long_list() {
     let slow = run(src, true, None, 10_000);
     assert_eq!(slow.steps, base.steps);
     same_under_slices(src, None, 10_000, true, &slow);
+}
+
+/// The native tier's loops for hot leaves (`native/leaf_lower.rs`): the same outcome as the Rust
+/// loops, which are the reference.
+#[cfg(native_tier)]
+mod native {
+    use super::*;
+    use colibri_vm::{NativeMode, NativeStats};
+
+    fn run_mode(src: &str, mode: NativeMode, budget: Option<u64>) -> (Outcome, NativeStats) {
+        let o = colibri_vm::run_source_native(
+            src,
+            &Options {
+                instruction_budget: budget.or(Some(50_000_000)),
+                ..Options::default()
+            },
+            Some(mode),
+        );
+        let stats = o.native;
+        (o, stats)
+    }
+
+    fn agree(src: &str, budget: Option<u64>, what: &str) -> (Outcome, NativeStats) {
+        let (off, off_stats) = run_mode(src, NativeMode::Off, budget);
+        assert_eq!(off_stats, NativeStats::default(), "{what}");
+        let (on, stats) = run_mode(src, NativeMode::Always, budget);
+        assert_eq!(stats.panicked, 0, "the compiler panicked: {what}");
+        assert_eq!(on.stdout, off.stdout, "stdout, {what}");
+        assert_eq!(on.panic, off.panic, "panic, {what}");
+        assert_eq!(on.trace, off.trace, "trace, {what}");
+        assert_eq!(on.steps, off.steps, "steps, {what}");
+        // The native loop abandons exactly where the Rust loop does: the same runs succeed.
+        assert_eq!(on.leaf_runs, off.leaf_runs, "leaf runs, {what}");
+        assert!(stats.leaf_native <= on.leaf_runs, "{what}");
+        (on, stats)
+    }
+
+    #[test]
+    fn leaf_closures_run_in_machine_code_and_say_what_the_rust_loops_say() {
+        let (mut native, mut runs) = (0, 0);
+        for call in LEAF.iter().chain(FAILING) {
+            let src = program(call);
+            let (on, stats) = agree(&src, None, call);
+            native += stats.leaf_native;
+            runs += on.leaf_runs;
+        }
+        // Struct and pass-through leaves stay in the Rust loop; the rest do not.
+        assert!(native >= 55 && native <= runs, "{native} of {runs}");
+    }
+
+    /// Int, float and bool leaves have no other way to run than the compiled loop when the tier
+    /// is on: every run is one.
+    #[test]
+    fn scalar_leaves_run_only_in_the_compiled_loop() {
+        for call in [
+            "xs.map(fn(x) => x * 2)",
+            "xs.filter(fn(x) => x % 3 == 0)",
+            "xs.any(fn(x) => x == 9)",
+            "xs.all(fn(x) => x > 0)",
+            "xs.find(fn(x) => x > 4)",
+            "xs.find_index(fn(x) => x > 4)",
+            "xs.fold(0, fn(a, x) => a + x)",
+            "fs.map(fn(x) => x * 2.0 - 1.0)",
+            "fs.fold(0.0, fn(a, x) => a + x * x)",
+            "bs.map(fn(b) => !b)",
+        ] {
+            let (on, stats) = agree(&program(call), None, call);
+            assert_eq!(on.leaf_runs, 1, "{call}");
+            assert_eq!(stats.leaf_native, 1, "{call}");
+            assert_eq!(stats.leaf_compiled, 1, "{call}");
+        }
+    }
+
+    /// Every budget from nothing to a little over what the run needs: the compiled loops stop
+    /// where the Rust loops do.
+    #[test]
+    fn a_budget_that_runs_out_anywhere_stops_where_the_rust_loops_stop() {
+        for call in [
+            "xs.map(fn(x) => x * 2)",
+            "xs.filter(fn(x) => x % 3 == 0)",
+            "xs.any(fn(x) => x == 9)",
+            "xs.find_index(fn(x) => x > 4)",
+            "xs.fold(0, fn(a, x) => a + x)",
+            "fs.fold(0.0, fn(a, x) => a + x * x)",
+            "xs.map(fn(x) { let y = x * x
+                return y + 1 })",
+            "ws.map(fn(x) => x + 1)",
+            "xs.map(fn(x) => 100 / (x - 4))",
+        ] {
+            let src = program(call);
+            let full = run(&src, true, None, 10_000);
+            for budget in 0..=full.steps + 2 {
+                agree(&src, Some(budget), &format!("budget {budget}: {call}"));
+            }
+        }
+    }
+
+    const CALLS: &str = "fn main() {
+    let xs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let mut t = 0
+    for i in 0..CALLS {
+        t += xs.map(fn(x) => x * 2).len()
+    }
+    print(t)
+}";
+
+    fn calls(n: u32) -> String {
+        CALLS.replace("CALLS", &n.to_string())
+    }
+
+    /// A script that never runs a loop over a list long enough does not make a code module: not
+    /// even a `hello`.
+    #[test]
+    fn a_cold_script_makes_no_code_module() {
+        for src in [
+            "fn main() { print(\"hello\") }".to_string(),
+            calls(1),
+            calls(100),
+            // 409 calls of 10 elements: 4090, one short.
+            calls(409),
+        ] {
+            let (o, stats) = run_mode(&src, NativeMode::Auto, None);
+            assert!(o.panic.is_none(), "{src}");
+            assert_eq!(stats.jit_modules, 0, "{src}");
+            assert_eq!(stats.leaf_compiled, 0, "{src}");
+            assert_eq!(stats.leaf_native, 0, "{src}");
+            assert_eq!(stats.compiled, 0, "{src}");
+        }
+    }
+
+    /// The loop is compiled by the call that brings the leaf's total to 4096 elements, once.
+    #[test]
+    fn a_leaf_is_compiled_when_its_elements_reach_the_threshold_and_once() {
+        // 10 elements a call: the 410th call reaches 4100.
+        let (o, stats) = run_mode(&calls(410), NativeMode::Auto, None);
+        assert_eq!(o.stdout, "4100\n");
+        assert_eq!((stats.leaf_compiled, stats.jit_modules), (1, 1));
+        assert_eq!(
+            stats.leaf_native, 1,
+            "only the call that compiled it, and none after"
+        );
+        let (o, stats) = run_mode(&calls(1000), NativeMode::Auto, None);
+        assert_eq!(o.stdout, "10000\n");
+        assert_eq!((stats.leaf_compiled, stats.jit_modules), (1, 1));
+        assert_eq!(stats.leaf_native, 1000 - 409);
+        assert_eq!(o.leaf_runs, 1000);
+        let (off, _) = run_mode(&calls(1000), NativeMode::Off, None);
+        assert_eq!((off.stdout, off.steps), (o.stdout, o.steps));
+    }
+
+    /// One list of exactly the threshold's length compiles, one short does not.
+    #[test]
+    fn the_threshold_is_exact() {
+        let one = |n: u32| {
+            format!(
+                "fn main() {{
+    let mut xs: List[int] = []
+    for i in 0..{n} {{
+        xs.push(i)
+    }}
+    print(xs.map(fn(x) => x + 1).len())
+}}"
+            )
+        };
+        let (_, short) = run_mode(&one(4095), NativeMode::Auto, None);
+        assert_eq!((short.leaf_compiled, short.leaf_native), (0, 0));
+        let (o, exact) = run_mode(&one(4096), NativeMode::Auto, None);
+        assert_eq!(o.stdout, "4096\n");
+        assert_eq!((exact.leaf_compiled, exact.leaf_native), (1, 1));
+    }
+
+    /// Each leaf counts its own elements, and each built-in over it gets its own loop.
+    #[test]
+    fn leaves_are_hot_one_by_one() {
+        let src = "fn main() {
+    let mut xs: List[int] = []
+    for i in 0..3000 {
+        xs.push(i)
+    }
+    let a = xs.map(fn(x) => x + 1).len()
+    let b = xs.map(fn(x) => x + 2).len()
+    let c = xs.filter(fn(x) => x % 2 == 0).len()
+    print(\"{a} {b} {c}\")
+}";
+        let (o, stats) = run_mode(src, NativeMode::Auto, None);
+        assert_eq!(o.stdout, "3000 3000 1500\n");
+        assert_eq!(stats.leaf_compiled, 0, "3000 elements each");
+        let two = src.replace(
+            "let c =",
+            "let d = xs.map(fn(x) => x + 1).len()\n    let c =",
+        );
+        let two = two.replace("{c}\"", "{c} {d}\"");
+        let (o, stats) = run_mode(&two, NativeMode::Auto, None);
+        assert_eq!(o.stdout, "3000 3000 1500 3000\n");
+        // Two closures with the same body are two leaves (two chunks): each has seen 3000
+        // elements, and their counts are not added up.
+        assert_eq!(stats.leaf_compiled, 0, "{stats:?}");
+    }
+
+    /// Many hot leaves in one run, with the loops of a script that is itself compiled: the same
+    /// answers as without the tier.
+    #[test]
+    fn many_hot_leaves_in_a_compiled_script() {
+        let mut body = String::new();
+        let mut want = 0i64;
+        for k in 2..40 {
+            body.push_str(&format!(
+                "        t += xs.map(fn(x) => x * {k}).len() + xs.filter(fn(x) => x % {k} == 1).len()\n"
+            ));
+            want += 5000 + (0..5000).filter(|x| x % k == 1).count() as i64;
+        }
+        let src = format!(
+            "fn main() {{
+    let mut xs: List[int] = []
+    for i in 0..5000 {{
+        xs.push(i)
+    }}
+    let mut t = 0
+    for round in 0..3 {{
+{body}    }}
+    print(t)
+}}"
+        );
+        for mode in [NativeMode::Auto, NativeMode::Always] {
+            let (o, stats) = run_mode(&src, mode, None);
+            assert_eq!(o.stdout, format!("{}\n", want * 3), "{mode:?}");
+            assert_eq!(stats.panicked, 0);
+            assert_eq!(stats.leaf_compiled, 2 * 38, "{mode:?}");
+        }
+        let (off, _) = run_mode(&src, NativeMode::Off, None);
+        assert_eq!(off.stdout, format!("{}\n", want * 3));
+    }
 }
