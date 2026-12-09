@@ -1108,11 +1108,12 @@ fn hook_checks(src: &str) -> usize {
         .count()
 }
 
-/// `f` overwrites a local of the type with another value of it, and has no call in it: the
-/// statement that overwrites it checks for hook panics when the release can run anything.
+/// `f` overwrites a local of the type three times, with no call in it. The first overwrite
+/// always checks for hook panics (one may be pending when `f` starts: a caller's argument, an
+/// enclosing hook); the two after it check only when the release can run anything.
 fn overwrite(decls: &str, ty: &str, generics: &str) -> String {
     format!(
-        "{decls}\nfn f{generics}(a: {ty}, b: {ty}) {{\n    let mut x = a\n    x = b\n}}\nfn main() {{}}\n"
+        "{decls}\nfn f{generics}(a: {ty}, b: {ty}) {{\n    let mut x = a\n    x = b\n    x = a\n    x = b\n}}\nfn main() {{}}\n"
     )
 }
 
@@ -1143,8 +1144,8 @@ fn releases_of_observer_free_types_make_no_hook_check() {
         let n = hook_checks(&overwrite(decls, ty, ""));
         assert_eq!(
             n,
-            0,
-            "{what}: expected no hook check:\n{}",
+            1,
+            "{what}: expected the first overwrite's hook check only:\n{}",
             dis(&overwrite(decls, ty, ""), "f")
         );
     }
@@ -1198,36 +1199,68 @@ fn releases_of_values_that_can_reach_an_observer_keep_their_hook_check() {
     for (what, decls, ty, generics) in cases {
         let src = overwrite(&decls, ty, generics);
         let n = hook_checks(&src);
-        assert!(n >= 1, "{what}: expected a hook check:\n{}", dis(&src, "f"));
+        assert!(
+            n >= 3,
+            "{what}: expected a hook check per overwrite:\n{}",
+            dis(&src, "f")
+        );
     }
     // A Mutex and a class with a hooked field behind a weak-free chain.
     let src = overwrite("struct O { m: Mutex[int] }", "O", "");
-    assert!(hook_checks(&src) >= 1, "a Mutex");
+    assert!(hook_checks(&src) >= 3, "a Mutex");
     let src = overwrite(
         &format!("{HOOKED}class A {{ b: B }}\nclass B {{ r: Res }}"),
         "A",
         "",
     );
-    assert!(hook_checks(&src) >= 1, "a hook two classes down");
+    assert!(hook_checks(&src) >= 3, "a hook two classes down");
+}
+
+/// The checks and calls of `f`'s body (up to its first landing pad) in order, as `C` (a
+/// check) and `K` (a call).
+fn check_shape(src: &str) -> String {
+    let mut out = String::new();
+    for line in dis(src, "f").lines() {
+        if line.contains("FoldHooks") || line.contains("Resume") {
+            break;
+        }
+        if line.contains("CheckHooks") || line.contains("DropCheck") {
+            out.push('C');
+        } else if line.contains(" Call ") {
+            out.push('K');
+        }
+    }
+    out
 }
 
 #[test]
-fn a_statement_with_a_call_keeps_the_check_of_a_release_that_needs_none() {
+fn a_release_that_needs_no_check_keeps_it_after_a_call_and_at_a_jump_target() {
+    // `x` holds objects of a class without a hook. A check is left out only where the last
+    // check is behind it in straight-line code with nothing since that could have added a
+    // panic: never first in the function, after a call (`g` may come back with a panic that
+    // was pending when it was called) or at the top of a loop trip.
     let src = "class N { v: int }
 fn g() -> int => 1
-fn f(a: N, b: N) {
+fn f(a: N, b: N, n: int) {
     let mut x = a
     x = b
-    let _y = g()
     x = a
-    x = N { v: g() }
+    let _y = g()
+    x = b
+    x = a
+    for _ in 0..n {
+        x = b
+        x = a
+    }
 }
 fn main() {}
 ";
-    // The two statements without a call release observer-free values and check nothing; the one
-    // with a call checks as before.
-    let n = hook_checks(src);
-    assert!(n >= 1, "{}", dis(src, "f"));
+    let shape = check_shape(src);
+    // `x = b` checks (first), `x = a` not; the call's statement releases nothing; `x = b`
+    // checks (after the call), `x = a` not; in the loop `x = b` checks (a trip starts at a
+    // jump target), `x = a` not; the loop's own statement ends with a check (its exit is a
+    // jump target), and the end of `f` with nothing more to check.
+    assert_eq!(shape, "CKCCC", "{}", dis(src, "f"));
     let free = "class N { v: int }
 fn f(a: N, b: N) {
     let mut x = a
@@ -1236,7 +1269,7 @@ fn f(a: N, b: N) {
 }
 fn main() {}
 ";
-    assert_eq!(hook_checks(free), 0, "{}", dis(free, "f"));
+    assert_eq!(hook_checks(free), 1, "{}", dis(free, "f"));
 }
 
 // ---- some(object) ----

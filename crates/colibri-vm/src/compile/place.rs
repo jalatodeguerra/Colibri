@@ -328,7 +328,8 @@ impl FnCompiler<'_> {
                 if usize::from(o) < self.nlocals {
                     // The tree-walker releases a twin of the object at the statement end, and a
                     // `Drop` hook panic that an earlier statement left surfaces there: the
-                    // statement keeps its `CheckHooks`, unless the class is observer-free.
+                    // statement keeps its `CheckHooks` (unless the list is known to be empty
+                    // there: `hooks_clear`).
                     self.count_release(&obj.ty);
                 }
                 if place.path.is_empty() {

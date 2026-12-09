@@ -1,5 +1,7 @@
 // allow: unused
 // An observer behind an interface value.
+// The overwrite comes right after a statement that has checked, with nothing since that could
+// have left a panic, so only the type of what it releases can make it check.
 class Res { name: str }
 impl Drop for Res {
     fn drop(self) {
@@ -18,10 +20,15 @@ impl Named for Res {
 
 struct Boxed { n: Named }
 
+class Tick { n: int }
+
 fn main() {
     let mut b = Boxed { n: Res { name: "a" } }
-    b = Boxed { n: Res { name: "b" } }
-    print("after")
+    let other = Boxed { n: Res { name: "b" } }
+    let mut t = Tick { n: 0 }
+    t = Tick { n: 1 }
+    b = other
+    print("after {t.n}")
 }
 
 // expect: drop a

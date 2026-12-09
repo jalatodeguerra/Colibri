@@ -1,5 +1,7 @@
 // allow: unused
 // An observer reached through a list element.
+// The overwrite comes right after a statement that has checked, with nothing since that could
+// have left a panic, so only the type of what it releases can make it check.
 class Res { name: str }
 impl Drop for Res {
     fn drop(self) {
@@ -8,10 +10,14 @@ impl Drop for Res {
     }
 }
 
+class Tick { n: int }
+
 fn main() {
     let mut xs = [Res { name: "a" }]
+    let mut t = Tick { n: 0 }
+    t = Tick { n: 1 }
     xs = []
-    print("after")
+    print("after {t.n}")
 }
 
 // expect: drop a

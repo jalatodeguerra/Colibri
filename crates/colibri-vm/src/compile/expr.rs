@@ -261,8 +261,10 @@ impl FnCompiler<'_> {
                 // the object until the statement ends would hold the object no longer than the
                 // local does, so nothing can tell the difference (a class without hooks: if a
                 // check at the statement end unwinds, the object would die at another point
-                // among the temporaries otherwise).
-                self.construct(fields.iter().collect(), dst, span, |regs| {
+                // among the temporaries otherwise). The instruction and its drops carry the
+                // object's span, as `NewObject` did: the leak detector reports where an object
+                // was made, and `--profile-rc` counts by line.
+                self.construct(fields.iter().collect(), dst, arg.span, |regs| {
                     (Site::Object(*class, regs), |d, site| Op::NewSomeObj {
                         d,
                         site,

@@ -280,7 +280,9 @@ fn main() {
 /// A `CoGroup` that dies through a container has no `Drop` hook and is still an observer: its
 /// cancellation runs the members' `defer`s, and a refusal met there stops the program at the
 /// statement that released the group (the compiler must not skip that statement's hook check,
-/// whatever the container is).
+/// whatever the container is). The statement comes right after one that has checked, with
+/// nothing since that could have left a panic, so only the type of what it releases can make
+/// it check.
 #[test]
 fn a_refusal_met_when_a_group_dies_in_a_container_stops_the_program_at_that_statement() {
     // (name, declarations, the type of the container, how `make` builds it, the new value)
@@ -309,12 +311,14 @@ fn a_refusal_met_when_a_group_dies_in_a_container_stops_the_program_at_that_stat
             "fn() => 0",
         ),
     ];
+    let mut failures = Vec::new();
     for (what, decl, ty, built, fresh) in cases {
         let (mut vm, out) = vm();
         vm.load_source(
             "game.colibri",
             &format!(
                 "{decl}
+class Tick {{ n: int }}
 fn member() {{
     defer print(\"defer got {{blocky()}}\")
     wait(10.0)
@@ -326,19 +330,24 @@ fn make() -> {ty} {{
 }}
 fn main() {{
     let mut o = make()
+    let spare: {ty} = {fresh}
     wait(0.06)
     print(\"replacing\")
-    o = {fresh}
-    print(\"after\")
+    let mut t = Tick {{ n: 0 }}
+    t = Tick {{ n: 1 }}
+    o = spare
+    print(\"after {{t.n}}\")
 }}
 "
             ),
         )
         .unwrap();
         let e = vm.run_main().expect_err("the refusal");
-        assert!(text(&e).contains(REFUSAL), "{what}: {}", text(&e));
-        assert_eq!(out.contents(), "replacing\n", "{what}");
+        if !text(&e).contains(REFUSAL) || out.contents() != "replacing\n" {
+            failures.push(format!("{what}: {:?} then {}", out.contents(), text(&e)));
+        }
     }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 /// (R1) A refusal never leaks into the next entry of the host: the entry that met it fails with

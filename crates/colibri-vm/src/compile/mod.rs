@@ -388,6 +388,14 @@ pub(crate) fn is_scalar(ty: &Ty) -> bool {
 pub(crate) struct Mark3 {
     releases: u32,
     free: u32,
+}
+
+/// Where the last hook check was emitted, with the counters as they stood right after it: the
+/// code emitted since then runs, on every path, after that check (see
+/// [`FnCompiler::hooks_clear`]).
+#[derive(Clone, Copy)]
+struct Checked {
+    releases: u32,
     calls: u32,
 }
 
@@ -445,7 +453,6 @@ impl Trie {
                 Item::Fold(Mark3 {
                     releases: 0,
                     free: 0,
-                    calls: 0,
                 }),
             )],
             index: HashMap::new(),
@@ -521,45 +528,139 @@ fn cannot_fail(op: &Op) -> bool {
     )
 }
 
-/// Whether an instruction can run code other than its own: a call of any kind, a built-in, a
-/// host call, a scheduling or channel instruction, anything that formats or hashes a user value.
-/// A statement with one keeps the hook check that a release of an observer-free value would not
-/// have asked for (the review of the plan: eliding it must never hide a refusal or a hook that
-/// the callee left).
-fn runs_code(op: &Op) -> bool {
+/// Whether an instruction leaves the `Drop` hook panic list as it found it, apart from the
+/// releases that the compiler counts (`releases`, `free_releases`) where it emits them: it runs
+/// no code of the program, no host code, no other coroutine, and folds or settles nothing.
+/// Everything not listed (calls of every kind, built-ins, intrinsics, operators that may be
+/// user code, map operations that may call a user `Eq`, printing, globals that may initialise,
+/// iterator steps, coroutine and channel instructions, the debugger's, and any instruction
+/// added later) counts as one that may, so forgetting an instruction here costs a check, never
+/// a missing one.
+fn keeps_hook_panics(op: &Op) -> bool {
     matches!(
         op,
-        Op::Call { .. }
-            | Op::CallHidden { .. }
-            | Op::CallValueIn { .. }
-            | Op::CallHost { .. }
-            | Op::CallValue { .. }
-            | Op::CallBound { .. }
-            | Op::CallDyn { .. }
-            | Op::CallIfaceInout { .. }
-            | Op::CallOperator { .. }
-            | Op::CallInit { .. }
-            | Op::Print { .. }
-            | Op::Show { .. }
-            | Op::Format { .. }
-            | Op::Intrinsic { .. }
-            | Op::Builtin { .. }
-            | Op::Go { .. }
-            | Op::Pause { .. }
-            | Op::Join { .. }
-            | Op::Chan { .. }
-            | Op::IterNextCall { .. }
-            | Op::IterIsUser { .. }
-            | Op::GetGlobalChecked { .. }
-            | Op::CheckGlobal { .. }
-            | Op::Binary { .. }
-            | Op::Unary { .. }
-            | Op::MapInsert { .. }
-            | Op::MapGetAt { .. }
-            | Op::MapSetAt { .. }
-            | Op::CanonKey { .. }
-            | Op::Resume
-            | Op::Unsupported { .. }
+        Op::LoadUnit { .. }
+            | Op::LoadBool { .. }
+            | Op::LoadInt { .. }
+            | Op::LoadK { .. }
+            | Op::Copy { .. }
+            | Op::Move { .. }
+            | Op::Drop { .. }
+            | Op::DropInert { .. }
+            | Op::DropN { .. }
+            | Op::Count { .. }
+            | Op::StoreLocal { .. }
+            | Op::NewCell { .. }
+            | Op::CellGet { .. }
+            | Op::CellSet { .. }
+            | Op::UnwrapCell { .. }
+            | Op::GetGlobal { .. }
+            | Op::AddI { .. }
+            | Op::SubI { .. }
+            | Op::MulI { .. }
+            | Op::DivI { .. }
+            | Op::RemI { .. }
+            | Op::AddIK { .. }
+            | Op::MulIK { .. }
+            | Op::DivIK { .. }
+            | Op::RemIK { .. }
+            | Op::EqIK { .. }
+            | Op::NeIK { .. }
+            | Op::NegI { .. }
+            | Op::LtI { .. }
+            | Op::LeI { .. }
+            | Op::EqI { .. }
+            | Op::NeI { .. }
+            | Op::AddF { .. }
+            | Op::SubF { .. }
+            | Op::MulF { .. }
+            | Op::DivF { .. }
+            | Op::NegF { .. }
+            | Op::LtF { .. }
+            | Op::LeF { .. }
+            | Op::EqF { .. }
+            | Op::NeF { .. }
+            | Op::Not { .. }
+            | Op::Site { .. }
+            | Op::Jmp { .. }
+            | Op::JmpIf { .. }
+            | Op::JmpIfNot { .. }
+            | Op::Loop { .. }
+            | Op::Step { .. }
+            | Op::JmpNotLtI { .. }
+            | Op::JmpNotLeI { .. }
+            | Op::JmpNotEqI { .. }
+            | Op::JmpNotNeI { .. }
+            | Op::JmpNotLtIK { .. }
+            | Op::JmpNotLeIK { .. }
+            | Op::JmpNotGtIK { .. }
+            | Op::JmpNotGeIK { .. }
+            | Op::JmpNotEqIK { .. }
+            | Op::JmpNotNeIK { .. }
+            | Op::ForRangeNext { .. }
+            | Op::ForRangeNextIncl { .. }
+            | Op::MakeClosure { .. }
+            | Op::Return { .. }
+            | Op::ReturnCopy { .. }
+            | Op::ReturnUnit
+            | Op::ListPush { .. }
+            | Op::ListPushMove { .. }
+            | Op::ListLen { .. }
+            | Op::StrLen { .. }
+            | Op::StrStartsWith { .. }
+            | Op::StrStartsWithK { .. }
+            | Op::NewStruct { .. }
+            | Op::NewObject { .. }
+            | Op::NewVariant { .. }
+            | Op::NewSomeObj { .. }
+            | Op::NewTuple { .. }
+            | Op::NewList { .. }
+            | Op::NewMap { .. }
+            | Op::NewRange { .. }
+            | Op::GetPath { .. }
+            | Op::GetField { .. }
+            | Op::ObjGet { .. }
+            | Op::ToWeak { .. }
+            | Op::FromWeak { .. }
+            | Op::ListGetAt { .. }
+            | Op::ListSetAt { .. }
+            | Op::SetPath { .. }
+            | Op::SetField { .. }
+            | Op::FieldAddF { .. }
+            | Op::FieldSubF { .. }
+            | Op::FieldMulF { .. }
+            | Op::FieldDivF { .. }
+            | Op::FieldAddI { .. }
+            | Op::FieldSubI { .. }
+            | Op::FieldMulI { .. }
+            | Op::AddFieldF { .. }
+            | Op::SubFieldF { .. }
+            | Op::MulFieldF { .. }
+            | Op::DivFieldF { .. }
+            | Op::FieldAddMulF { .. }
+            | Op::FieldSubMulF { .. }
+            | Op::HoldIter { .. }
+            | Op::HoldListPlace { .. }
+            | Op::HoldListLend { .. }
+            | Op::Unhold
+            | Op::ForListNext { .. }
+            | Op::ForListNextVar { .. }
+            | Op::ForListNextLend { .. }
+            | Op::ForMapNext { .. }
+            | Op::ForSetNext { .. }
+            | Op::ForWriteBack { .. }
+            | Op::ForWriteBackLend { .. }
+            | Op::TestVariant { .. }
+            | Op::TestInt { .. }
+            | Op::TestLit { .. }
+            | Op::TestRange { .. }
+            | Op::TestConst { .. }
+            | Op::Unpack { .. }
+            | Op::UnpackMove { .. }
+            | Op::SkipIfDead { .. }
+            | Op::CheckHooks
+            | Op::DropCheck { .. }
+            | Op::Trap
     )
 }
 
@@ -637,14 +738,19 @@ pub(crate) struct FnCompiler<'a> {
     always_check: bool,
     /// How many instructions that can release a value (and so run a `Drop` hook) were emitted.
     releases: u32,
-    /// How many releases of observer-free values were emitted: they count only with `calls`.
+    /// How many releases of observer-free values were emitted: they cannot add to the hook
+    /// panic list, so they leave [`Self::hooks_clear`] alone.
     free_releases: u32,
     /// The register a statement is about to evaluate its right-hand side into, when that
     /// register's value goes to a local that outlives the statement (`expr` takes it).
     persist_dst: Option<Reg>,
-    /// How many instructions that run other code (calls, scheduling, built-ins, host calls)
-    /// were emitted.
+    /// How many instructions that may add to the hook panic list other than by a counted
+    /// release (calls, scheduling, built-ins, host calls: see [`keeps_hook_panics`]) were
+    /// emitted.
     calls: u32,
+    /// The last hook check emitted, while no label has been bound since: see
+    /// [`Self::hooks_clear`].
+    checked: Option<Checked>,
     labels: Vec<LabelState>,
     bound_at: usize,
     pub loops: Vec<LoopCtx>,
@@ -702,6 +808,7 @@ impl<'a> FnCompiler<'a> {
             free_releases: 0,
             persist_dst: None,
             calls: 0,
+            checked: None,
             labels: Vec::new(),
             bound_at: usize::MAX,
             loops: Vec::new(),
@@ -972,7 +1079,7 @@ impl<'a> FnCompiler<'a> {
         } else {
             node
         };
-        if runs_code(&op) {
+        if !keeps_hook_panics(&op) {
             self.calls += 1;
         }
         self.code.push(op);
@@ -995,6 +1102,23 @@ impl<'a> FnCompiler<'a> {
         } else {
             self.emit(Op::CheckHooks, span);
         }
+        // Past the check, the list is empty: a check that finds a panic raises it.
+        self.checked = Some(Checked {
+            releases: self.releases,
+            calls: self.calls,
+        });
+    }
+
+    /// Whether the hook panic list is empty here on every path: the last check emitted is
+    /// behind this point in straight-line code (no label bound since, so no jump arrives
+    /// around it), and nothing since then can have added to the list (no release of a value
+    /// that may reach an observer, no instruction that may run other code). A panic pending
+    /// from before (a caller's argument released a hooked value, an enclosing `Drop` hook's
+    /// sibling panicked, a cancelled coroutine's group died) is raised by the check, so the
+    /// first check of a function, of a loop trip and after a call always stays.
+    fn hooks_clear(&self) -> bool {
+        self.checked
+            .is_some_and(|c| c.releases == self.releases && c.calls == self.calls)
     }
 
     /// The parameters that live in a cell (captured by a closure and assigned).
@@ -1077,6 +1201,8 @@ impl<'a> FnCompiler<'a> {
     /// statements that share a `Step`.
     pub(crate) fn bind(&mut self, l: Label) {
         self.step_at = None;
+        // Code that a jump can reach may come from a path that skipped the last check.
+        self.checked = None;
         let pos = self.code.len();
         self.bound_at = pos;
         self.labels[l.0].pos = Some(pos);
@@ -1380,7 +1506,6 @@ impl<'a> FnCompiler<'a> {
         self.push_item(Item::Fold(Mark3 {
             releases: self.releases,
             free: self.free_releases,
-            calls: self.calls,
         }));
     }
 
@@ -1392,9 +1517,8 @@ impl<'a> FnCompiler<'a> {
         }
     }
 
-    /// A release of a value of type `ty` was emitted: it counts for the hook check unless the
-    /// type is observer-free, and then only as a release that a call in the same statement
-    /// makes count again (`may_have_released`).
+    /// A release of a value of type `ty` was emitted: a release of an observer-free type
+    /// leaves the hook panic list as it was, so it keeps [`Self::hooks_clear`].
     pub(crate) fn count_release(&mut self, ty: &Ty) {
         if self.env.observer_free(ty) {
             self.free_releases += 1;
@@ -1437,14 +1561,17 @@ impl<'a> FnCompiler<'a> {
         self.stack.items.len()
     }
 
-    /// Whether the group that began when `releases` stood at `start` can have released a
-    /// value, so a hook may have panicked in it.
+    /// Whether the group that began when the release counters stood at `start` needs its hook
+    /// check: it can have released a value (of any type, as the check has always been placed),
+    /// and the panic list is not known to be empty here ([`Self::hooks_clear`]). A check that
+    /// can only find an empty list is the only one left out, so no panic surfaces at another
+    /// statement than it did.
     fn may_have_released(&self, start: Mark3) -> bool {
         // The prelude's code checks like any other: `fold` releases its old accumulator in the
         // prelude's frame, where the native one released it in the closure's.
         self.always_check
-            || self.releases != start.releases
-            || (self.free_releases != start.free && self.calls != start.calls)
+            || ((self.releases != start.releases || self.free_releases != start.free)
+                && !self.hooks_clear())
     }
 
     /// Emits what leaving down to `depth` does: the registers above it dropped, defers run,
@@ -1964,6 +2091,7 @@ mod tests {
             free_releases: 0,
             persist_dst: None,
             calls: 0,
+            checked: None,
             labels: Vec::new(),
             bound_at: usize::MAX,
             loops: Vec::new(),

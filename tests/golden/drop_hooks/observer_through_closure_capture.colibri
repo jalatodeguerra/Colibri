@@ -1,5 +1,7 @@
 // allow: unused
 // An observer captured by a closure.
+// The overwrite comes right after a statement that has checked, with nothing since that could
+// have left a panic, so only the type of what it releases can make it check.
 class Res { name: str }
 impl Drop for Res {
     fn drop(self) {
@@ -13,10 +15,14 @@ fn make() -> fn() -> str {
     return fn() => r.name
 }
 
+class Tick { n: int }
+
 fn main() {
     let mut f = make()
+    let mut t = Tick { n: 0 }
+    t = Tick { n: 1 }
     f = fn() => "none"
-    print("after")
+    print("after {t.n}")
 }
 
 // expect: drop a

@@ -323,6 +323,39 @@ fn main() {
     );
 }
 
+#[test]
+fn an_object_made_inside_some_is_reported_where_the_object_is_written() {
+    // `some(Q { .. })` going straight into a local is made by one instruction: the site is the
+    // object's line, as when it was made first and wrapped after.
+    let reports = leak_reports(
+        r#"
+class Q {
+    name: str
+    next: Q?
+}
+fn main() {
+    let mut a: Q? = none
+    a = some(
+        Q { name: "a", next: none })
+    if let some(q) = a {
+        q.next = a
+    }
+    let b = some(
+        Q { name: "b", next: none })
+    if let some(q) = b {
+        q.next = b
+    }
+}
+"#,
+    );
+    let sites: Vec<Vec<String>> = reports.into_iter().map(|(_, sites)| sites).collect();
+    assert_eq!(
+        sites,
+        [["Q at leaks.colibri:9"], ["Q at leaks.colibri:14"]],
+        "the leaks' sites"
+    );
+}
+
 // ---- thread tasks: the detector runs in every isolate (phase 3 L21, ARCHITECTURE §36.7) ----
 
 const TASK_CYCLE: &str = r#"

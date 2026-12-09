@@ -1,0 +1,25 @@
+// A `Drop` hook panicked while the arguments of `g` were being made, and the panic is pending when
+// `g` starts: the first statement of `g` that releases anything raises it, even when what it
+// releases (an object of a class without a hook) could not run a hook itself.
+class Res { name: str }
+impl Drop for Res {
+    fn drop(self) {
+        print("drop {self.name}")
+        panic("hook {self.name}")
+    }
+}
+class Note { text: str }
+fn g(a: (), k: int) -> int {
+    let mut n = Note { text: "first" }
+    n = Note { text: "second {k}" }
+    print("g goes on with {n.text}")
+    return k
+}
+fn main() {
+    let ys = [Res { name: "r" }]
+    let z = g(ys.clear(), 2)
+    print("after {z}")
+}
+
+// expect: drop r
+// panic: hook r
