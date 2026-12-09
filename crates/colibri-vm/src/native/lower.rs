@@ -24,6 +24,7 @@ use cranelift_module::{Linkage, Module};
 use super::NativeRec;
 use super::analysis::{Analysis, Reg, Slot, State, Step, Why, landing};
 use super::helpers;
+use super::layout::Layout;
 use super::{
     CALL_EXITED, CALL_RERUN, CALL_RETURNED, CALL_RETURNED_SCALAR, CallDesc, EXIT, EntryDesc,
     ExitDesc, FAST_ENTRY, FastInfo, FlushDesc, FnSig, Kind, MAX_FAST_PARAMS, MAX_REGS, NativeCode,
@@ -177,6 +178,16 @@ struct Lower<'a, 'b> {
     off_rec_limit: i32,
     off_regs_len: i32,
     off_entry_base: i32,
+    off_regs_ptr: i32,
+    off_held_word: i32,
+    off_held_ptr: i32,
+    off_held_len: i32,
+    /// The layout of `Value` that was probed, when native code may read and write registers in
+    /// memory itself (`super::layout`); without it every such access is a helper's.
+    lay: Option<Layout>,
+    /// Instructions lowered so far that did a real part of their work inline and call a helper
+    /// only in a cold block (see [`Worth`]).
+    inline_ops: u32,
     #[cfg_attr(not(feature = "native-test-env"), allow(dead_code))]
     instr: Instrument,
 }
@@ -208,6 +219,7 @@ pub(crate) fn compile(
     sigs: &[FnSig],
     fast: Option<&FastRequest>,
     instr: Instrument,
+    lay: Option<Layout>,
     auto: bool,
 ) -> Result<NativeCode, Declined> {
     let mut an = Analysis::new(chunk, sigs);
@@ -398,6 +410,12 @@ pub(crate) fn compile(
             off_rec_limit: std::mem::offset_of!(NativeCtx, rec_limit) as i32,
             off_regs_len: std::mem::offset_of!(NativeCtx, regs_len) as i32,
             off_entry_base: std::mem::offset_of!(NativeCtx, entry_base) as i32,
+            off_regs_ptr: std::mem::offset_of!(NativeCtx, regs_ptr) as i32,
+            off_held_word: std::mem::offset_of!(NativeCtx, held_word) as i32,
+            off_held_ptr: std::mem::offset_of!(NativeCtx, held_ptr) as i32,
+            off_held_len: std::mem::offset_of!(NativeCtx, held_len) as i32,
+            lay,
+            inline_ops: 0,
             instr,
         };
         lw.prologue(entryv, &descs, fast.map(|r| (start, r.params.as_slice())));
@@ -678,6 +696,157 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b
             .ins()
             .store(MemFlagsData::trusted(), v, self.ctx, off);
+    }
+
+    // ---- registers in memory, inline ----
+    //
+    // Everything here relies on the contract of `Value` (`super::layout`), which `self.lay` is
+    // the probed form of, and on two facts about the frame: its window of `nregs` registers is in
+    // the register file (`activate` and `rt_push` check it), and the file does not move between
+    // the load of `NativeCtx::regs_ptr` and the access (no call in between: every helper ends with
+    // the pointer made again). A register's index is below `nregs` (the analysis only lowers an
+    // instruction whose registers are).
+
+    /// The address of register `r` of the running frame in the register file.
+    fn reg_addr(&mut self, lay: &Layout, r: Reg) -> Value {
+        let regs = self
+            .b
+            .ins()
+            .load(I64, MemFlagsData::trusted(), self.ctx, self.off_regs_ptr);
+        let base = self.b.use_var(self.basev);
+        let off = self.b.ins().imul_imm_s(base, lay.size);
+        let at = self.b.ins().iadd(regs, off);
+        self.b.ins().iadd_imm_s(at, i64::from(r) * lay.size)
+    }
+
+    /// The tag a value of kind `k` has.
+    fn tag_of_kind(lay: &Layout, k: Kind) -> u8 {
+        match k {
+            Kind::Unit => lay.tag_unit,
+            Kind::Int => lay.tag_int,
+            Kind::Float => lay.tag_float,
+            Kind::Bool => lay.tag_bool,
+        }
+    }
+
+    /// A condition that is true when the value at `addr` is a plain scalar: nothing to release,
+    /// so that overwriting it, or letting it go, is not a call.
+    fn is_plain_at(&mut self, lay: &Layout, addr: Value) -> Value {
+        let tag = self.b.ins().load(I8, MemFlagsData::trusted(), addr, 0);
+        self.b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedLessThan, tag, i64::from(lay.first_boxed))
+    }
+
+    /// Writes the unit tag over the plain scalar at `addr`: the value is `()` and the payload
+    /// bytes are never read (what `*slot = Value::Unit` over a scalar does).
+    fn set_unit_at(&mut self, lay: &Layout, addr: Value) {
+        let unit = self.iconst(I8, i64::from(lay.tag_unit));
+        self.b.ins().store(MemFlagsData::trusted(), unit, addr, 0);
+    }
+
+    /// Moves the value at `from` to `to`, whatever it is (a move changes no count), and leaves `()`
+    /// at `from`. `to` holds a plain scalar, which is overwritten without a release.
+    fn move_value(&mut self, lay: &Layout, from: Value, to: Value) {
+        // A value is a tag and at most 16 bytes of payload: three words.
+        for off in [0, 8, 16] {
+            let w = self.b.ins().load(I64, MemFlagsData::trusted(), from, off);
+            self.b.ins().store(MemFlagsData::trusted(), w, to, off);
+        }
+        self.set_unit_at(lay, from);
+    }
+
+    /// Starts `if cond { fast } else { slow }`: branches, and returns `(fast, slow, done)`. The caller
+    /// fills `fast` and `slow` (each ends with a jump to `done`) and continues in `done`. `slow` is
+    /// laid out of line, and its helper calls do not count towards [`Worth`], when `cold`.
+    fn diamond(&mut self, cond: Value, cold: bool) -> (Block, Block, Block) {
+        let (fast, slow, done) = (
+            self.b.create_block(),
+            self.b.create_block(),
+            self.b.create_block(),
+        );
+        if cold {
+            self.mark_cold(slow);
+        }
+        self.b.ins().brif(cond, fast, &[], slow, &[]);
+        (fast, slow, done)
+    }
+
+    /// The inline trip of `ForListNext { d, a }` over a scalar item of kind `k`: when register `a`
+    /// holds the list that the context notes as held (`NativeCtx::held_*`), the item at `idx` is
+    /// read from the noted buffer. The end of the list goes to `end`; a trip goes to `body` with
+    /// the item in `d`, the index and the budget stepped; anything else goes to `slow`, where
+    /// nothing has been changed.
+    ///
+    /// The buffer is valid because the list is held: no operation that changes its length or may
+    /// move its buffer is accepted until the hold is released (`ListObj::buffer`), and the
+    /// context's note is cleared by every release made through native code. What is read is the
+    /// element as it is now, its tag tested first (an element can be changed in place by a place
+    /// write-back or a lend, never into a value this does not recognise as another kind).
+    fn inline_list_next(
+        &mut self,
+        lay: &Layout,
+        (a, d, k): (Reg, Reg, Kind),
+        (idx, budget): (Value, Value),
+        slow: Block,
+        (body, end): (Block, Block),
+    ) {
+        let flags = MemFlagsData::trusted();
+        let at = self.reg_addr(lay, a);
+        let tag = self.b.ins().load(I8, flags, at, 0);
+        let is_list = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, tag, i64::from(lay.tag_list));
+        let c1 = self.b.create_block();
+        self.b.ins().brif(is_list, c1, &[], slow, &[]);
+        self.b.switch_to_block(c1);
+        let word = self.b.ins().load(I64, flags, at, lay.word);
+        let noted = self.b.ins().load(I64, flags, self.ctx, self.off_held_word);
+        let same = self.b.ins().icmp(IntCC::Equal, word, noted);
+        let c2 = self.b.create_block();
+        self.b.ins().brif(same, c2, &[], slow, &[]);
+        self.b.switch_to_block(c2);
+        // Unsigned: a negative index is past the end, as the helper has it.
+        let len = self.b.ins().load(I64, flags, self.ctx, self.off_held_len);
+        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, idx, len);
+        let c3 = self.b.create_block();
+        self.b.ins().brif(more, c3, &[], end, &[]);
+        self.b.switch_to_block(c3);
+        let fuel = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, budget, 0);
+        let c4 = self.b.create_block();
+        self.b.ins().brif(fuel, c4, &[], slow, &[]);
+        self.b.switch_to_block(c4);
+        let buf = self.b.ins().load(I64, flags, self.ctx, self.off_held_ptr);
+        let off = self.b.ins().imul_imm_s(idx, lay.size);
+        let elem = self.b.ins().iadd(buf, off);
+        let etag = self.b.ins().load(I8, flags, elem, 0);
+        let right =
+            self.b
+                .ins()
+                .icmp_imm_s(IntCC::Equal, etag, i64::from(Self::tag_of_kind(lay, k)));
+        let c5 = self.b.create_block();
+        self.b.ins().brif(right, c5, &[], slow, &[]);
+        self.b.switch_to_block(c5);
+        match k {
+            Kind::Float => {
+                let v = self.b.ins().load(F64, flags, elem, lay.word);
+                self.def_f(d, v);
+            }
+            Kind::Bool => {
+                let v = self.b.ins().load(I8, flags, elem, lay.byte);
+                self.def_b(d, v);
+            }
+            _ => {
+                let v = self.b.ins().load(I64, flags, elem, lay.word);
+                self.def_i(d, v);
+            }
+        }
+        let left = self.b.ins().iadd_imm_s(budget, -1);
+        self.b.def_var(self.bv, left);
+        let next = self.b.ins().iadd_imm_s(idx, 1);
+        self.def_i(a + 1, next);
+        self.b.ins().jump(body, &[]);
     }
 
     // ---- the budget ----
@@ -991,6 +1160,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             let step = self.an.step(pc, &pre);
             let helpers_before = self.helpers;
             let cold_before = self.cold_helpers;
+            let inline_before = self.inline_ops;
             open = self.op(pc, &pre, &step);
             let w = self.weights[pc];
             if step.exit.is_some() {
@@ -999,7 +1169,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 // `call` counts the calls that go through a helper itself.
             } else if self.helpers > helpers_before {
                 self.worth.helper_calls += w * u64::from(self.helpers - helpers_before);
-            } else if self.cold_helpers > cold_before {
+            } else if self.cold_helpers > cold_before && self.inline_ops == inline_before {
                 self.worth.guards += w;
             } else {
                 self.worth.scalar_ops += w;
@@ -1076,18 +1246,39 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let v = self.payload(s, k);
                         self.def_payload(d, k, v);
                     } else {
+                        let is_move = matches!(op, Op::Move { .. });
+                        // A move of anything into a register that holds a plain scalar is a bit
+                        // move, with no count to change: inline. (The register is empty by the
+                        // compiler's rule; a move onto something else is the helper's, out of line.)
+                        // A copy counts a reference, and a drop or an overwrite may run a hook:
+                        // they are the helpers', which tell a plain scalar from the rest anyway.
+                        let inline = self.lay.filter(|_| is_move).map(|lay| {
+                            let (to, from) = (self.reg_addr(&lay, d), self.reg_addr(&lay, s));
+                            let to_plain = self.is_plain_at(&lay, to);
+                            let (fast, slow, done) = self.diamond(to_plain, true);
+                            self.b.switch_to_block(fast);
+                            self.move_value(&lay, from, to);
+                            self.b.ins().jump(done, &[]);
+                            self.b.switch_to_block(slow);
+                            done
+                        });
                         let ctx = self.ctx;
                         let dr = self.iconst(I32, i64::from(d));
                         let sr = self.iconst(I32, i64::from(s));
-                        let func = if matches!(op, Op::Copy { .. }) {
-                            helpers::rt_copy_mem as *const () as usize
-                        } else {
+                        let func = if is_move {
                             helpers::rt_move_mem as *const () as usize
+                        } else {
+                            helpers::rt_copy_mem as *const () as usize
                         };
                         let base = self.b.use_var(self.basev);
                         let ok = self.helper(self.sigs.load_b, func, &[ctx, dr, sr, base]);
                         let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
                         self.guard(bad, pc, pre, true);
+                        if let Some(done) = inline {
+                            self.b.ins().jump(done, &[]);
+                            self.b.switch_to_block(done);
+                            self.inline_ops += 1;
+                        }
                     }
                 }
             }
@@ -1099,15 +1290,25 @@ impl<'a, 'b> Lower<'a, 'b> {
                         .or_else(|| step.loads.iter().find(|x| x.0 == s).map(|x| x.1));
                     if let Some(kind) = s_kind {
                         if pre.get(l).kind().is_none() {
-                            let ctx = self.ctx;
-                            let reg = self.iconst(I32, i64::from(l));
-                            let ok = self.helper(
-                                self.sigs.drop,
-                                helpers::rt_drop as *const () as usize,
-                                &[ctx, reg],
-                            );
-                            let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
-                            self.guard(bad, pc, pre, true);
+                            if let Some(lay) = self.lay {
+                                // What is there must be a plain scalar (else the interpreter
+                                // releases it): it becomes `()`, and the variable has the value.
+                                let at = self.reg_addr(&lay, l);
+                                let plain = self.is_plain_at(&lay, at);
+                                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, plain, 0);
+                                self.guard(bad, pc, pre, true);
+                                self.set_unit_at(&lay, at);
+                            } else {
+                                let ctx = self.ctx;
+                                let reg = self.iconst(I32, i64::from(l));
+                                let ok = self.helper(
+                                    self.sigs.drop,
+                                    helpers::rt_drop as *const () as usize,
+                                    &[ctx, reg],
+                                );
+                                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+                                self.guard(bad, pc, pre, true);
+                            }
                         }
                         let v = self.payload(s, kind);
                         self.def_payload(l, kind, v);
@@ -1801,11 +2002,24 @@ impl<'a, 'b> Lower<'a, 'b> {
             Op::ForListNext { d, a } => {
                 let idx = self.use_i(a + 1);
                 let expected = self.an.infer_dst_kind(pc + 1, d);
+                let budget = self.b.use_var(self.bv);
+                // A scalar item of a list that is held and noted in the context is read from its
+                // buffer, with no call. Anything else (the list is not the noted one, no budget,
+                // an element of another kind) is the helper's, out of line.
+                if let (Some(lay), Some(k @ (Kind::Int | Kind::Float | Kind::Bool))) =
+                    (self.lay, expected)
+                {
+                    let slow = self.b.create_block();
+                    self.mark_cold(slow);
+                    let (body, end) = (self.block(pc + 2), self.block(pc + 1));
+                    self.inline_list_next(&lay, (a, d, k), (idx, budget), slow, (body, end));
+                    self.inline_ops += 1;
+                    self.b.switch_to_block(slow);
+                }
                 let ctx = self.ctx;
                 let ar = self.iconst(I32, i64::from(a));
                 let d_ek =
                     self.iconst(I32, i64::from(d) | (expected.map_or(0, |k| k as i64) << 16));
-                let budget = self.b.use_var(self.bv);
                 let base = self.b.use_var(self.basev);
                 let st = self.helper(
                     self.sigs.for_list_b,
@@ -2289,6 +2503,40 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// Loads register `r` of kind `k` from the frame, and leaves native code at `pc` when the tag
     /// is another.
     fn load(&mut self, pc: usize, pre: &State, r: Reg, k: Kind) {
+        if let Some(lay) = self.lay {
+            // The tag test and the payload load, with no call: a mismatch leaves native code
+            // as the helper's answer 0 does.
+            let at = self.reg_addr(&lay, r);
+            let tag = self.b.ins().load(I8, MemFlagsData::trusted(), at, 0);
+            let bad = self.b.ins().icmp_imm_s(
+                IntCC::NotEqual,
+                tag,
+                i64::from(Self::tag_of_kind(&lay, k)),
+            );
+            self.guard(bad, pc, pre, true);
+            match k {
+                Kind::Int => {
+                    let v = self
+                        .b
+                        .ins()
+                        .load(I64, MemFlagsData::trusted(), at, lay.word);
+                    self.def_i(r, v);
+                }
+                Kind::Float => {
+                    let v = self
+                        .b
+                        .ins()
+                        .load(F64, MemFlagsData::trusted(), at, lay.word);
+                    self.def_f(r, v);
+                }
+                Kind::Bool => {
+                    let v = self.b.ins().load(I8, MemFlagsData::trusted(), at, lay.byte);
+                    self.def_b(r, v);
+                }
+                Kind::Unit => {}
+            }
+            return;
+        }
         let ctx = self.ctx;
         let reg = self.iconst(I32, i64::from(r));
         let kind = self.iconst(I32, k as i64);

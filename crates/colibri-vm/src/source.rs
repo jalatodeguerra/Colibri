@@ -76,6 +76,10 @@ pub struct Options {
     /// hotness path turn it off, to compile programs the model would leave to the interpreter.
     #[doc(hidden)] // testing only, no stability promise
     pub native_cost_gate: bool,
+    /// Let native code read and write registers in memory itself (the default). Tests turn it
+    /// off to compare it with the helpers alone.
+    #[doc(hidden)] // testing only, no stability promise
+    pub native_inline: bool,
 }
 
 impl Default for Options {
@@ -90,6 +94,7 @@ impl Default for Options {
             native_stress: 0,
             profile: false,
             native_cost_gate: true,
+            native_inline: true,
         }
     }
 }
@@ -215,6 +220,8 @@ pub fn run_source_native(
     }
     #[cfg(native_tier)]
     machine.set_native_cost_gate(options.native_cost_gate);
+    #[cfg(native_tier)]
+    machine.set_native_inline(options.native_inline);
     #[cfg(all(native_tier, feature = "native-test-env"))]
     {
         machine.set_native_instrument(true);

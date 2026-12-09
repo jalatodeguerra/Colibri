@@ -29,6 +29,7 @@ fn run_sliced(
             native_stress: 0,
             profile: false,
             native_cost_gate: true,
+            native_inline: true,
         },
     )
 }

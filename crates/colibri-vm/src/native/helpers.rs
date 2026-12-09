@@ -33,19 +33,36 @@ fn guarded<R>(ctx: *mut NativeCtx, fail: R, f: impl FnOnce(&mut NativeCtx) -> R)
     // `exec` that entered it, and nothing else uses it meanwhile.
     let c = unsafe { &mut *ctx };
     match catch_unwind(AssertUnwindSafe(|| f(&mut *c))) {
-        Ok(status) => status,
+        Ok(status) => {
+            // SAFETY: as above; the closure's borrow ended.
+            sync_regs(unsafe { &mut *ctx });
+            status
+        }
         Err(payload) => {
             // SAFETY: as above; the closure's borrow ended with the unwind.
             let c = unsafe { &mut *ctx };
             // Every frame that native code only has a record of is made, so that whoever raises
             // the panic again finds the stack that was there (a trace, the frames a `defer` sees).
             materialise(c);
+            sync_regs(c);
             c.panic = Some(payload);
             // Exit 0 leaves every frame as it is.
             c.exit_idx = 0;
             fail
         }
     }
+}
+
+/// Makes `c.regs_ptr` the start of the register file as it is now. What a helper did may have
+/// grown the file (a frame pushed, a `Drop` hook that ran), which moves it; compiled code that
+/// reads a register in memory inline reads the pointer from the context at every access, so it
+/// must never find an old one. Every helper that can run frames ends here (`guarded`,
+/// `refresh_limit`); the `plain` ones cannot.
+#[inline(always)]
+fn sync_regs(c: &mut NativeCtx) {
+    // SAFETY: `c.fiber` is the fiber of the running `exec` (see `parts`), and nothing else
+    // uses it while a helper runs.
+    c.regs_ptr = unsafe { &mut *c.fiber }.regs.as_mut_ptr();
 }
 
 /// Runs `f` on the context with no panic guard, for the helpers that cannot panic: every index
@@ -216,6 +233,7 @@ pub(crate) unsafe fn refresh_limit(c: &mut NativeCtx) {
     // SAFETY: `n + room <= recs.len()`: inside the buffer.
     c.rec_limit = unsafe { c.rec_buf.add(n + depth_room.min(buf_room)) };
     c.regs_len = fiber.regs.len() as u64;
+    sync_regs(c);
 }
 
 /// Loads the registers an entry names, tag-checked: 1 when all have the kind the code was
@@ -725,18 +743,21 @@ pub(crate) unsafe extern "C" fn rt_list_get_at(
             return 0;
         };
         if expected_kind != 0 {
+            // The element's bits when it is of the kind asked for (`Kind` is 1 unit, 2 int, 3 float,
+            // 4 bool), in one match: no second look at the kind.
             let found = list.with(|items| {
-                let u = usize::try_from(idx).ok()?;
-                let elem = items.get(u)?;
-                let k = Kind::of(elem)?;
-                Some((k, k.bits(elem)))
+                let elem = items.get(usize::try_from(idx).ok()?)?;
+                match (expected_kind, elem) {
+                    (2, Value::Int(x)) => Some(*x),
+                    (3, Value::Float(x)) => Some(x.to_bits() as i64),
+                    (4, Value::Bool(b)) => Some(i64::from(*b)),
+                    (1, Value::Unit) => Some(0),
+                    _ => None,
+                }
             });
-            let Some((k, bits)) = found else {
+            let Some(bits) = found else {
                 return 0;
             };
-            if Kind::from_u32(expected_kind) != Some(k) {
-                return 0;
-            }
             c.put(0, bits);
         } else {
             let Ok(val) = list.get(idx) else {
@@ -827,13 +848,17 @@ pub(crate) unsafe extern "C" fn rt_list_push(
         if machine.core.memory_limit().is_some() {
             return 0;
         }
-        let Some(k) = Kind::from_u32(kind) else {
-            return 0;
+        let v = match kind {
+            2 => Value::Int(bits),
+            3 => Value::Float(f64::from_bits(bits as u64)),
+            4 => Value::Bool(bits & 1 != 0),
+            1 => Value::Unit,
+            _ => return 0,
         };
         let Some(Value::List(list)) = fiber.regs.get(base + l_reg as usize) else {
             return 0;
         };
-        u32::from(list.push(k.value(bits)).is_ok())
+        u32::from(list.push_plain(v))
     })
 }
 
@@ -1883,7 +1908,26 @@ pub(crate) unsafe extern "C" fn rt_map_insert(
     })
 }
 
-/// Pushes an iteration guard token for the collection in `reg`.
+/// Notes the element buffer of `list` (the value of register `reg`, a `Value::List`) in the context
+/// as the one `ForListNext` may read inline, when the list is held: some hold on its guard (an
+/// iteration, a place, a freeze) refuses every change of its length or its buffer until that hold
+/// is released, and a release through native code (`rt_unhold`) clears the note. Does nothing
+/// without a layout that was probed (nothing reads the note then).
+///
+/// SAFETY: `v` is a `Value::List` holding `list`.
+unsafe fn note_held(c: &mut NativeCtx, v: &Value, list: &colibri_core::heap::ListObj) {
+    if !c.layout_ok || !list.is_held() {
+        return;
+    }
+    let (ptr, len) = list.buffer();
+    // SAFETY: the caller's: a `List`, whose word is the pointer of its `Rc`.
+    c.held_word = unsafe { colibri_core::value::layout::word(v) };
+    c.held_ptr = ptr;
+    c.held_len = len as u64;
+}
+
+/// Pushes an iteration guard token for the collection in `reg`, and, for a list, notes its buffer
+/// for `ForListNext` (see [`note_held`]).
 pub(crate) unsafe extern "C" fn rt_hold_iter(ctx: *mut NativeCtx, reg: u32) -> u32 {
     guarded(ctx, 0, |c| {
         // SAFETY: as in `rt_entry`.
@@ -1895,13 +1939,20 @@ pub(crate) unsafe extern "C" fn rt_hold_iter(ctx: *mut NativeCtx, reg: u32) -> u
             _ => return 0,
         };
         fiber.holds.push(token);
+        if let Value::List(l) = &fiber.regs[base + reg as usize] {
+            // SAFETY: a `List`, matched just above; the hold was pushed.
+            unsafe { note_held(c, &fiber.regs[base + reg as usize], l) };
+        }
         1
     })
 }
 
-/// Pops the newest guard token from `fiber.holds`.
+/// Pops the newest guard token from `fiber.holds`, and forgets the buffer noted for `ForListNext`:
+/// the hold that made it true may be the one that ended.
 pub(crate) unsafe extern "C" fn rt_unhold(ctx: *mut NativeCtx) -> u32 {
     guarded(ctx, 0, |c| {
+        // The note goes first: the token's drop below is what lets the list change.
+        c.held_word = 0;
         // SAFETY: as in `rt_entry`.
         let (_, fiber, _) = unsafe { parts(c) };
         u32::from(fiber.holds.pop().is_some())
@@ -1927,9 +1978,16 @@ pub(crate) unsafe extern "C" fn rt_for_list_next(
     plain(ctx, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts_at(c, base) };
-        let Some(Value::List(list)) = fiber.regs.get(base + a_reg as usize) else {
+        let Some(v @ Value::List(list)) = fiber.regs.get(base + a_reg as usize) else {
             return 0;
         };
+        // The list is held (a loop is running over it): what inline code reads of it is noted,
+        // when it is not already (the loop was entered in the middle, or an inner loop's hold
+        // replaced the note).
+        // SAFETY: `v` is a `List`, and `list` is its list.
+        if c.layout_ok && c.held_word != unsafe { colibri_core::value::layout::word(v) } {
+            unsafe { note_held(c, v, list) };
+        }
         let Some(item) = usize::try_from(idx).ok().and_then(|u| list.at(u)) else {
             return 1;
         };
