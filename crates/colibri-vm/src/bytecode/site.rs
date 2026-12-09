@@ -49,10 +49,11 @@ pub enum Site {
     Object(TypeId, Box<[Reg]>),
     Variant(TypeId, u32, Box<[Reg]>),
     Regs(Box<[Reg]>),
-    /// A constructor site (`Struct`, `Object`, `Variant`) whose register number `.1` of the list
-    /// is not cloned but taken: the register is left empty. Only for a local that the
-    /// statement overwrites right after the constructor (`head = some(Node { next: head })`),
-    /// see `FnCompiler::take_slot`. `Site::untake` splits the two.
+    /// An `Object` site (of `NewObject` or `NewSomeObj`; no other instruction reads a `Take`)
+    /// whose register number `.1` of the list is not cloned but taken: the register is left
+    /// empty. Only for a local that the statement overwrites right after the constructor
+    /// (`head = some(Node { next: head })`), see `FnCompiler::take_slot`. `Site::untake` splits
+    /// the two.
     Take(Box<Site>, u16),
     Path(Box<[ValueProj]>),
     Binary(BinOp),
