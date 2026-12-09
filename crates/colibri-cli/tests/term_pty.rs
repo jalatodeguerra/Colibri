@@ -1906,7 +1906,7 @@ fn suspend_says_false_when_the_program_is_continued_in_the_background_and_resume
     pty.tell_shell("cont");
     pty.until("resumed\n");
     assert_eq!(flags(&pty.mode()), RAW);
-    pty.until("fg=true");
+    pty.until_after("resumed\n", "fg=true");
     pty.send(b"q");
     pty.until("key Char('q') c=false a=false s=false\n");
     pty.status_until("exited 0");
@@ -1926,7 +1926,8 @@ fn is_foreground_follows_the_job_control_of_the_shell() {
     pty.until("fg=false");
     pty.tell_shell("cont");
     pty.until("resumed\n");
-    pty.until("fg=true");
+    // (Not `until`: the ticks before the stop said so too.)
+    pty.until_after("resumed\n", "fg=true");
     pty.send(b"q");
     pty.until("key Char('q') c=false a=false s=false\n");
     pty.status_until("exited 0");
