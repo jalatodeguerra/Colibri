@@ -613,12 +613,12 @@ impl ListObj {
         if guarded {
             self.guard.check()?;
         }
-        let i = in_bounds(index, self.body.len())?;
-        // The index was inside the list a moment ago and nothing ran since.
-        Ok(self
-            .body
-            .update(i, f)
-            .expect("the index was checked a moment ago"))
+        // The writer hold first, then the index: a conflicting borrow is a panic even for an
+        // index past the end, as with the `RefCell`.
+        self.body.update(|items| {
+            let i = in_bounds(index, items.len())?;
+            Ok(f(&mut items[i]))
+        })
     }
 
     /// Takes every element out, for destruction. Unguarded.
@@ -1542,6 +1542,44 @@ mod tests {
             drop(list.update(0, false, |_| drop(list.write_back(1, Value::Int(9)))));
         });
         assert_eq!(msg.as_deref(), Some("RefCell already mutably borrowed"));
+        // Every leaf write checks too, though it takes no hold of its own: a push into spare room
+        // (no growth), a lend and a put-back (`push_plain` and `unlend_at` the same way).
+        let roomy = ListObj::new(Vec::with_capacity(8));
+        assert!(roomy.push(Value::Int(1)).is_ok());
+        let leaf_writes: [(&str, &dyn Fn()); 4] = [
+            ("push", &|| drop(roomy.push(Value::Int(2)))),
+            ("push_plain", &|| drop(roomy.push_plain(Value::Int(2)))),
+            ("lend_at", &|| drop(roomy.lend_at(0))),
+            ("unlend_at", &|| drop(roomy.unlend_at(0, Value::Unit))),
+        ];
+        for (what, write) in leaf_writes {
+            let msg = panic_message(|| roomy.with(|_| write()));
+            assert_eq!(msg.as_deref(), Some("RefCell already borrowed"), "{what}");
+            let msg = panic_message(|| drop(roomy.update(0, false, |_| write())));
+            assert_eq!(
+                msg.as_deref(),
+                Some("RefCell already mutably borrowed"),
+                "{what}"
+            );
+        }
+        // And the leaf reads, from inside a write.
+        let leaf_reads: [(&str, &dyn Fn()); 3] = [
+            ("len", &|| drop(roomy.len())),
+            ("at", &|| drop(roomy.at(0))),
+            ("snapshot", &|| drop(roomy.snapshot())),
+        ];
+        for (what, read) in leaf_reads {
+            let msg = panic_message(|| drop(roomy.update(0, false, |_| read())));
+            assert_eq!(
+                msg.as_deref(),
+                Some("RefCell already mutably borrowed"),
+                "{what}"
+            );
+        }
+        assert_eq!(roomy.snapshot(), ints(&[1]));
+        // A write from inside a read, at an index past the end: the borrow is checked first.
+        let msg = panic_message(|| list.with(|_| drop(list.update(9, false, |_| ()))));
+        assert_eq!(msg.as_deref(), Some("RefCell already borrowed"));
         // Reads under reads are fine, and the borrows were all given back by the unwinding.
         list.with(|a| list.with(|b| assert_eq!(a.len() + b.len(), 4)));
         assert!(list.push(Value::Int(3)).is_ok());
@@ -1556,8 +1594,38 @@ mod tests {
     fn a_borrowed_object_panics_on_a_conflicting_borrow_and_is_free_afterwards() {
         for n in [1, 3] {
             let obj = ClassObj::new(TypeId(1), ints(&(0..n).collect::<Vec<_>>()));
-            let msg = panic_message(|| obj.with_fields(|_| drop(obj.set_field(0, Value::Int(9)))));
-            assert_eq!(msg.as_deref(), Some("RefCell already borrowed"));
+            // Every writer, inside a reader and inside a writer.
+            let writers: [(&str, &dyn Fn()); 4] = [
+                ("set_field", &|| drop(obj.set_field(0, Value::Int(9)))),
+                ("update_field", &|| drop(obj.update_field(0, |_| ()))),
+                ("take_fields", &|| drop(obj.take_fields())),
+                ("release_fields", &|| obj.release_fields(|_| ())),
+            ];
+            for (what, write) in writers {
+                let msg = panic_message(|| obj.with_fields(|_| write()));
+                assert_eq!(msg.as_deref(), Some("RefCell already borrowed"), "{what}");
+                let msg = panic_message(|| drop(obj.update_field(0, |_| write())));
+                assert_eq!(
+                    msg.as_deref(),
+                    Some("RefCell already mutably borrowed"),
+                    "{what}"
+                );
+            }
+            // Every reader inside a writer; readers nest.
+            let readers: [(&str, &dyn Fn()); 3] = [
+                ("field", &|| drop(obj.field(0))),
+                ("with_fields", &|| obj.with_fields(|_| ())),
+                ("snapshot", &|| drop(obj.snapshot())),
+            ];
+            for (what, read) in readers {
+                let msg = panic_message(|| drop(obj.update_field(0, |_| read())));
+                assert_eq!(
+                    msg.as_deref(),
+                    Some("RefCell already mutably borrowed"),
+                    "{what}"
+                );
+                obj.with_fields(|_| read());
+            }
             let msg = panic_message(|| {
                 let _ = obj.update_field(0, |_| drop(obj.field(0)));
             });

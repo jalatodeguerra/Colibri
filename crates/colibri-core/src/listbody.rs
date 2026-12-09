@@ -279,16 +279,12 @@ impl ListBody {
     }
 
     /// The writer hold for a closure that must not run code (it is the guard against one that
-    /// does): `update`.
-    pub fn update<R>(
-        &self,
-        index: usize,
-        f: impl FnOnce(&mut crate::value::Value) -> R,
-    ) -> Option<R> {
+    /// does): `update`. The hold is taken before `f` looks at anything, the index included, as a
+    /// `borrow_mut` was.
+    pub fn update<R>(&self, f: impl FnOnce(&mut [Value]) -> R) -> R {
         let _hold = self.write_hold();
         // SAFETY: as in `write`.
-        let items = unsafe { std::slice::from_raw_parts_mut(self.ptr.get(), self.len.get()) };
-        items.get_mut(index).map(f)
+        f(unsafe { std::slice::from_raw_parts_mut(self.ptr.get(), self.len.get()) })
     }
 
     /// Takes the block out as a `Vec` (keeping its capacity), leaving the body empty.
@@ -336,5 +332,77 @@ impl Drop for ListBody {
         // SAFETY: as in `vec`; the body is dying, so the block goes to a `Vec` that drops the
         // elements in order and frees it.
         drop(unsafe { Vec::from_raw_parts(self.ptr.get(), self.len.get(), self.cap.get()) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::rc::Rc;
+
+    fn texts(rc: &Rc<str>, n: usize) -> Vec<Value> {
+        (0..n).map(|_| Value::Str(Rc::clone(rc))).collect()
+    }
+
+    /// An operation of the `Vec` that unwinds leaves the body as the `Vec` was when it did: a
+    /// block that grew is the body's (not the freed old one, not leaked), the length counts what
+    /// was pushed and not what was taken out, and the body is free again. (No operation of a list
+    /// unwinds out of `vec` today; this is the guard that makes one safe.)
+    #[test]
+    fn an_operation_that_unwinds_writes_the_vec_back() {
+        let held: Rc<str> = Rc::from("u");
+        let body = ListBody::new(texts(&held, 4));
+        assert_eq!(body.cap.get(), 4);
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            body.vec(|items| {
+                items.push(Value::Str(Rc::clone(&held)));
+                panic!("after the growth")
+            })
+        }));
+        assert!(unwound.is_err());
+        let mut mirror = texts(&held, 4);
+        mirror.push(Value::Unit);
+        assert_eq!(body.borrow.get(), 0);
+        assert_eq!((body.len(), body.cap.get()), (5, mirror.capacity()));
+        assert_eq!(Rc::strong_count(&held), 1 + 4 + 5);
+        drop(mirror);
+        // Taken out, then an unwind: the element is the caller's, the length says so.
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            body.vec(|items| {
+                let last = items.pop();
+                assert!(last.is_some());
+                panic!("after the pop")
+            })
+        }));
+        assert!(unwound.is_err());
+        assert_eq!((body.borrow.get(), body.len()), (0, 4));
+        assert_eq!(Rc::strong_count(&held), 1 + 4);
+        body.push(Value::Str(Rc::clone(&held)));
+        body.read(|items| assert!(items.iter().all(|v| matches!(v, Value::Str(_)))));
+        drop(body);
+        assert_eq!(Rc::strong_count(&held), 1);
+    }
+
+    /// The same for a body that starts with no block (the dangling pointer of an empty `Vec`).
+    #[test]
+    fn an_empty_body_grows_and_unwinds_from_no_block() {
+        let held: Rc<str> = Rc::from("e");
+        let body = ListBody::new(Vec::new());
+        assert_eq!((body.len(), body.cap.get()), (0, 0));
+        assert_eq!(body.read(<[Value]>::len), 0);
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            body.vec(|items| {
+                items.extend(texts(&held, 3));
+                panic!("after the first block")
+            })
+        }));
+        assert!(unwound.is_err());
+        assert_eq!((body.borrow.get(), body.len()), (0, 3));
+        assert!(body.cap.get() >= 3);
+        assert_eq!(body.take().len(), 3);
+        assert_eq!((body.len(), body.cap.get()), (0, 0));
+        drop(body);
+        assert_eq!(Rc::strong_count(&held), 1);
     }
 }
