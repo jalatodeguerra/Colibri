@@ -1385,4 +1385,21 @@ mod tests {
         assert!(m.suspend_over(since));
         assert_eq!(m.continued(true), None);
     }
+
+    #[test]
+    fn two_suspends_that_overlap_both_end_on_the_first_continue_with_no_event() {
+        let mut m = raw_mode();
+        let first = m.suspend_asked();
+        assert!(m.stopping());
+        // A second `suspend` (another thread) asks after the first's stop was seen and before
+        // the process has stopped (the threads stop one by one). Its own signal may never make
+        // a stop of its own (a continue drops the stop signals that wait), so the continue
+        // that comes is the one of both.
+        let second = m.suspend_asked();
+        assert!(!m.suspend_over(first));
+        assert!(!m.suspend_over(second));
+        assert_eq!(m.continued(true), TAKEN_QUIETLY);
+        assert!(m.suspend_over(first));
+        assert!(m.suspend_over(second));
+    }
 }
