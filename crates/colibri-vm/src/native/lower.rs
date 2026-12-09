@@ -9,7 +9,7 @@
 //! analysis says are dirty and live into the context's scratch area, the budget into the
 //! context's counter, the index of the exit's descriptor into the context, and return a status.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -162,8 +162,6 @@ struct Lower<'a, 'b> {
     helpers: u32,
     /// Helper calls lowered so far in cold blocks.
     cold_helpers: u32,
-    /// The blocks given to the code generator as cold (`mark_cold`).
-    cold: HashSet<Block>,
     /// What the lowered code is worth (see [`Worth`]).
     worth: Worth,
     /// Offsets of the fields of `NativeCtx` that native code reads and writes.
@@ -387,7 +385,6 @@ pub(crate) fn compile(
             weights: weights(chunk),
             helpers: 0,
             cold_helpers: 0,
-            cold: HashSet::new(),
             worth: Worth::default(),
             off_budget: std::mem::offset_of!(NativeCtx, left) as i32,
             off_exit: std::mem::offset_of!(NativeCtx, exit_idx) as i32,
@@ -837,16 +834,16 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// generator lays it out of line, and a helper called in it is not charged by [`Worth`].
     fn mark_cold(&mut self, block: Block) {
         self.b.set_cold_block(block);
-        self.cold.insert(block);
     }
 
     /// Calls the helper at `addr`. A call in a cold block does not count towards [`Worth`]: what
-    /// the hot path pays is the test that leads there.
+    /// the hot path pays is the test that leads there. Cold is what the code generator was told
+    /// (the layout's flag), so the count and the placement cannot disagree.
     fn helper(&mut self, sig: SigRef, addr: usize, args: &[Value]) -> Value {
         if self
             .b
             .current_block()
-            .is_some_and(|b| self.cold.contains(&b))
+            .is_some_and(|b| self.b.func.layout.is_cold(b))
         {
             self.cold_helpers += 1;
         } else {
