@@ -206,7 +206,13 @@ pub mod layout {
     #[inline]
     pub const unsafe fn word(v: &Value) -> u64 {
         // SAFETY: the caller's.
-        unsafe { std::ptr::from_ref(v).cast::<u8>().add(WORD).cast::<u64>().read() }
+        unsafe {
+            std::ptr::from_ref(v)
+                .cast::<u8>()
+                .add(WORD)
+                .cast::<u64>()
+                .read()
+        }
     }
 
     /// The byte at offset [`BYTE`] of a `Bool`.
@@ -825,7 +831,11 @@ mod tests {
         assert_eq!(all.len(), usize::from(layout::TAG_ITER) + 1);
         for (i, (name, v)) in all.iter().enumerate() {
             assert_eq!(layout::tag_byte(v), layout::declared_tag(v), "{name}");
-            assert_eq!(usize::from(layout::tag_byte(v)), i, "{name}: declaration order");
+            assert_eq!(
+                usize::from(layout::tag_byte(v)),
+                i,
+                "{name}: declaration order"
+            );
             assert_eq!(
                 v.is_plain(),
                 layout::tag_byte(v) < layout::FIRST_BOXED,
@@ -844,7 +854,11 @@ mod tests {
             }
             // SAFETY: byte 0 of a `Value` is its tag; `TAG_UNIT` is a valid tag, and a `Unit`
             // reads no payload, so the payload bytes that stay are never looked at.
-            unsafe { std::ptr::from_mut(&mut v).cast::<u8>().write(layout::TAG_UNIT) };
+            unsafe {
+                std::ptr::from_mut(&mut v)
+                    .cast::<u8>()
+                    .write(layout::TAG_UNIT)
+            };
             assert!(matches!(v, Value::Unit), "{name}");
         }
     }

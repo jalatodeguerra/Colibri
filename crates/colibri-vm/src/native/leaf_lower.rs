@@ -519,11 +519,17 @@ impl<'a, 'b> Lowering<'a, 'b> {
                         } else {
                             self.lay.tag_float
                         };
-                        let w = self.b.ins().load(I64, MemFlagsData::trusted(), elem, self.lay.word);
+                        let w =
+                            self.b
+                                .ins()
+                                .load(I64, MemFlagsData::trusted(), elem, self.lay.word);
                         self.put(slot, tag, self.lay.word, w);
                     }
                     _ => {
-                        let w = self.b.ins().load(I8, MemFlagsData::trusted(), elem, self.lay.byte);
+                        let w = self
+                            .b
+                            .ins()
+                            .load(I8, MemFlagsData::trusted(), elem, self.lay.byte);
                         self.put(slot, self.lay.tag_bool, self.lay.byte, w);
                     }
                 }

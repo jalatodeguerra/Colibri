@@ -143,7 +143,12 @@ pub(crate) fn probe() -> Option<Layout> {
         Value::F32(0.0),
         Value::Char('a'),
     ];
-    let boxed = [Value::str(""), Value::bytes(b""), a.clone(), Value::tuple(vec![])];
+    let boxed = [
+        Value::str(""),
+        Value::bytes(b""),
+        a.clone(),
+        Value::tuple(vec![]),
+    ];
     let split = plain.iter().all(|v| tag_of(v) < lay.first_boxed)
         && boxed.iter().all(|v| tag_of(v) >= lay.first_boxed);
     let distinct = lay.tag_int != lay.tag_float
