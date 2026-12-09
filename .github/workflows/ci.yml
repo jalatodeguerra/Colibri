@@ -149,7 +149,8 @@ jobs:
 
   # The counting allocator's pointer arithmetic (the prefix, `realloc` moving it, the leaked
   # account table) under Miri. Its unit tests call `CountingAlloc(System)` directly. And the owned
-  # storage of lists and class objects (`heap`, `listbody`, `objfields`): raw blocks, `Vec::from_raw_parts`,
+  # storage of lists and class objects (`heap`, `listbody`, `objfields`, and `release`, which takes a
+  # dead object's fields apart in place): raw blocks, `Vec::from_raw_parts`,
   # fields inline in a union.
   miri:
     runs-on: ubuntu-latest
@@ -163,7 +164,7 @@ jobs:
           toolchain: nightly-2026-11-02
           components: miri
       - uses: Swatinem/rust-cache@v2
-      - run: "cargo miri test -p colibri-core --lib -- mem:: heap:: objfields value::tests::a_list value::tests::a_class"
+      - run: "cargo miri test -p colibri-core --lib -- mem:: heap:: objfields listbody release:: value::tests::a_list value::tests::a_class"
       # The helpers that native code calls (`colibri-vm/src/native/driver.rs`): Rust stands in for the
       # machine code, since Miri cannot run it. About two minutes under Miri. The helpers' own unit
       # tests (`native::helpers::tests`) take seconds. `native::leaf_lower::standin` is the glue around a

@@ -690,6 +690,31 @@ mod tests {
         }
     }
 
+    /// What `release` leaves in a dead object's fields (no container: a string, plain values)
+    /// is dropped with it, once, inline or in a block, and with a container among them; the
+    /// plain-only shortcut only skips fields that own nothing.
+    #[test]
+    fn a_released_object_drops_what_is_left_in_its_fields() {
+        let held: Rc<str> = Rc::from("left");
+        for n in 1..=5usize {
+            for with_object in [false, true] {
+                let mut engine = Bare::new();
+                engine.core.types = Rc::from(vec![class("O"), class("F")]);
+                let mut fields: Vec<Value> = (0..n).map(|i| Value::Int(i as i64)).collect();
+                fields[n - 1] = Value::Str(Rc::clone(&held));
+                if with_object && n > 1 {
+                    fields[0] = object(1);
+                }
+                engine.release(Value::Obj(ClassObj::new(TypeId(0), fields)));
+                assert_eq!(
+                    Rc::strong_count(&held),
+                    1,
+                    "{n} fields, object {with_object}"
+                );
+            }
+        }
+    }
+
     /// A reference that is not the last one destroys nothing; the last one does.
     #[test]
     fn a_shared_reference_destroys_nothing() {
