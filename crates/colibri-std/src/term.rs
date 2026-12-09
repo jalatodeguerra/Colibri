@@ -876,7 +876,7 @@ fn suspend(cx: &mut Ctx) -> Result<bool, TypedError> {
             m.suspend_asked()
         })
     };
-    sys::stop_process_group();
+    sys::stop_process_group(waiting.is_some());
     if let Some(since) = waiting {
         // The handler (on some thread) gives the terminal back and stops the process; when it
         // goes on, the thread of the signals takes the terminal again, or leaves it if the
