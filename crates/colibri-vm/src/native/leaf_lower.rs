@@ -24,9 +24,9 @@
 //!
 //! # The layout this relies on
 //!
-//! `Value` is `repr(u8)` (a `u8` tag, then the fields as `repr(C)`): `Int` and `Float` keep their
-//! payload at offset 8, `Bool` at offset 1. [`layout`] checks that once, by building values and
-//! reading them back through those offsets, and without a match no leaf is compiled.
+//! The contract of `Value` (`super::layout`): a `u8` tag, `Int` and `Float` with their payload at
+//! offset 8, `Bool` at offset 1. `layout::get` checks that once, by building values and reading
+//! them back through those offsets, and without a match no leaf is compiled.
 //!
 //! # Lifetime
 //!
@@ -37,7 +37,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::OnceLock;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F64, I8, I64};
@@ -48,6 +47,7 @@ use cranelift_frontend::{FunctionBuilder, Variable};
 use cranelift_module::{Linkage, Module};
 
 use super::jit::JitHandle;
+use super::layout::{self, Layout};
 use super::lower::Declined;
 use crate::leaf::{Ins, Leaf, LeafResult, Param, Ret};
 use crate::machine::{Machine, NativeMode};
@@ -96,69 +96,6 @@ const OFF_I: i32 = std::mem::offset_of!(LeafArgs, i) as i32;
 const OFF_J: i32 = std::mem::offset_of!(LeafArgs, j) as i32;
 const OFF_ACC: i32 = std::mem::offset_of!(LeafArgs, acc) as i32;
 const OFF_EXTRA: i32 = std::mem::offset_of!(LeafArgs, extra) as i32;
-
-/// Where the parts of a `Value` are.
-#[derive(Clone, Copy, Debug)]
-struct Layout {
-    tag_int: u8,
-    tag_float: u8,
-    tag_bool: u8,
-}
-
-const SIZE: i64 = std::mem::size_of::<Value>() as i64;
-/// The payload of `Int` and `Float`.
-const WORD: i32 = 8;
-/// The payload of `Bool`.
-const BYTE: i32 = 1;
-
-/// The layout of the three scalar variants, checked by building each and reading it back through
-/// the offsets the code uses. `None` when it is not what this module assumes.
-fn probe() -> Option<Layout> {
-    if std::mem::size_of::<Value>() != 24 || std::mem::align_of::<Value>() != 8 {
-        return None;
-    }
-    fn tag_of(v: &Value) -> u8 {
-        // SAFETY: `Value` is `repr(u8)`: the first byte of any value is its tag, initialised.
-        unsafe { std::ptr::from_ref(v).cast::<u8>().read() }
-    }
-    fn word_of(v: &Value) -> i64 {
-        // SAFETY: for `Int` and `Float` the payload is the 8 initialised bytes at offset 8 (the
-        // `repr(u8)` layout is `repr(C)` of the tag and the field).
-        unsafe {
-            std::ptr::from_ref(v)
-                .cast::<u8>()
-                .add(WORD as usize)
-                .cast::<i64>()
-                .read()
-        }
-    }
-    fn byte_of(v: &Value) -> u8 {
-        // SAFETY: as above, for the one-byte payload of `Bool`, at offset 1.
-        unsafe { std::ptr::from_ref(v).cast::<u8>().add(BYTE as usize).read() }
-    }
-    let int = Value::Int(0x0102_0304_0506_0708);
-    let float = Value::Float(1.5);
-    let (yes, no) = (Value::Bool(true), Value::Bool(false));
-    let ok = word_of(&int) == 0x0102_0304_0506_0708
-        && word_of(&float) == 1.5f64.to_bits() as i64
-        && byte_of(&yes) == 1
-        && byte_of(&no) == 0;
-    let layout = Layout {
-        tag_int: tag_of(&int),
-        tag_float: tag_of(&float),
-        tag_bool: tag_of(&yes),
-    };
-    let distinct = layout.tag_int != layout.tag_float
-        && layout.tag_int != layout.tag_bool
-        && layout.tag_float != layout.tag_bool
-        && tag_of(&no) == layout.tag_bool;
-    (ok && distinct).then_some(layout)
-}
-
-fn layout() -> Option<Layout> {
-    static LAYOUT: OnceLock<Option<Layout>> = OnceLock::new();
-    *LAYOUT.get_or_init(probe)
-}
 
 /// The shapes of loop, one function each.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -500,13 +437,13 @@ impl<'a, 'b> Lowering<'a, 'b> {
         // body: load the element's parameter, run the program.
         self.b.switch_to_block(body);
         let i = self.b.use_var(self.iv);
-        let off = self.b.ins().imul_imm_s(i, SIZE);
+        let off = self.b.ins().imul_imm_s(i, self.lay.size);
         let elem = self.b.ins().iadd(self.items, off);
         let p = mode.elem();
         let want = match leaf.params()[p] {
-            Param::Int => Some((self.lay.tag_int, WORD, false)),
-            Param::Float => Some((self.lay.tag_float, WORD, false)),
-            Param::Bool => Some((self.lay.tag_bool, BYTE, true)),
+            Param::Int => Some((self.lay.tag_int, self.lay.word, false)),
+            Param::Float => Some((self.lay.tag_float, self.lay.word, false)),
+            Param::Bool => Some((self.lay.tag_bool, self.lay.byte, true)),
             _ => None,
         };
         if let Some((tag, at, byte)) = want {
@@ -542,14 +479,14 @@ impl<'a, 'b> Lowering<'a, 'b> {
         let i = self.b.use_var(self.iv);
         match mode {
             Mode::Map => {
-                let off = self.b.ins().imul_imm_s(i, SIZE);
+                let off = self.b.ins().imul_imm_s(i, self.lay.size);
                 let slot = self.b.ins().iadd(self.out, off);
                 match leaf.ret() {
-                    Ret::Int => self.put(slot, self.lay.tag_int, WORD, res),
-                    Ret::Float => self.put(slot, self.lay.tag_float, WORD, res),
+                    Ret::Int => self.put(slot, self.lay.tag_int, self.lay.word, res),
+                    Ret::Float => self.put(slot, self.lay.tag_float, self.lay.word, res),
                     _ => {
                         let truth = self.b.ins().icmp_imm_s(IntCC::NotEqual, res, 0);
-                        self.put(slot, self.lay.tag_bool, BYTE, truth);
+                        self.put(slot, self.lay.tag_bool, self.lay.byte, truth);
                     }
                 }
                 self.b.ins().jump(next, &[]);
@@ -570,9 +507,9 @@ impl<'a, 'b> Lowering<'a, 'b> {
                     .icmp(IntCC::UnsignedGreaterThanOrEqual, j, self.cap);
                 self.b.ins().brif(room, full, &[], store, &[]);
                 self.b.switch_to_block(store);
-                let off = self.b.ins().imul_imm_s(j, SIZE);
+                let off = self.b.ins().imul_imm_s(j, self.lay.size);
                 let slot = self.b.ins().iadd(self.out, off);
-                let ioff = self.b.ins().imul_imm_s(i, SIZE);
+                let ioff = self.b.ins().imul_imm_s(i, self.lay.size);
                 let elem = self.b.ins().iadd(self.items, ioff);
                 // The element is a scalar of the kind the body reads: copy tag and payload.
                 match leaf.params()[0] {
@@ -582,12 +519,12 @@ impl<'a, 'b> Lowering<'a, 'b> {
                         } else {
                             self.lay.tag_float
                         };
-                        let w = self.b.ins().load(I64, MemFlagsData::trusted(), elem, WORD);
-                        self.put(slot, tag, WORD, w);
+                        let w = self.b.ins().load(I64, MemFlagsData::trusted(), elem, self.lay.word);
+                        self.put(slot, tag, self.lay.word, w);
                     }
                     _ => {
-                        let w = self.b.ins().load(I8, MemFlagsData::trusted(), elem, BYTE);
-                        self.put(slot, self.lay.tag_bool, BYTE, w);
+                        let w = self.b.ins().load(I8, MemFlagsData::trusted(), elem, self.lay.byte);
+                        self.put(slot, self.lay.tag_bool, self.lay.byte, w);
                     }
                 }
                 let j1 = self.b.ins().iadd_imm_s(j, 1);
@@ -912,7 +849,7 @@ impl Machine {
     /// Compiles the loop of `shape` for `leaf` into the current module, off the program's
     /// memory account. `None` when it is not supported or the compiler declined.
     fn leaf_compile(&mut self, leaf: &Leaf, shape: Mode) -> Option<Rc<LeafCode>> {
-        let lay = layout()?;
+        let lay = layout::get()?;
         if !supported(leaf, shape) {
             return None;
         }
@@ -1706,7 +1643,7 @@ mod tests {
 
     #[test]
     fn the_compiled_loops_do_what_the_rust_loops_do() {
-        let Some(lay) = layout() else {
+        let Some(lay) = layout::get() else {
             panic!("the layout of Value is not the one the loops assume");
         };
         let jit = Rc::new(JitHandle::new().expect("a code module"));
@@ -1746,7 +1683,7 @@ mod tests {
     /// Rust loop; so is a body whose accumulator parameter is not the result's kind.
     #[test]
     fn a_fold_with_the_wrong_kind_of_start_is_abandoned_by_both() {
-        let lay = layout().unwrap();
+        let lay = layout::get().unwrap();
         let jit = Rc::new(JitHandle::new().unwrap());
         let call = "xs.fold(0, fn(a, x) => a + x)";
         let leaf = leaf_of_body(call).unwrap();
@@ -1790,7 +1727,7 @@ mod tests {
 
     #[test]
     fn a_search_or_a_map_that_does_not_read_the_element_takes_any_element() {
-        let lay = layout().unwrap();
+        let lay = layout::get().unwrap();
         let jit = Rc::new(JitHandle::new().unwrap());
         for (which, call) in [
             (Builtin::ListMap, "[\"a\"].map(fn(s) => 1)"),
@@ -1817,7 +1754,7 @@ mod tests {
     /// last of them, and not before.
     #[test]
     fn the_code_lives_as_long_as_a_holder_of_it() {
-        let lay = layout().unwrap();
+        let lay = layout::get().unwrap();
         let jit = Rc::new(JitHandle::new().unwrap());
         assert_eq!(Rc::strong_count(&jit), 1);
         let leaf = leaf_of_body("xs.map(fn(x) => x * 2)").unwrap();
@@ -1848,7 +1785,7 @@ mod tests {
     /// earlier function is disturbed by a later one.
     #[test]
     fn many_distinct_leaves_share_a_module() {
-        let lay = layout().unwrap();
+        let lay = layout::get().unwrap();
         let jit = Rc::new(JitHandle::new().unwrap());
         let mut made = Vec::new();
         for k in 2..120i64 {
@@ -1973,14 +1910,6 @@ mod standin {
     /// `int` result (loading a compiled one costs Miri minutes).
     fn the_leaf() -> Leaf {
         Leaf::stub(1, [Param::Int, Param::Any], Ret::Int)
-    }
-
-    /// The probe of `Value`'s layout reads only initialised bytes (Miri checks the reads) and
-    /// finds the layout the loops assume.
-    #[test]
-    fn the_layout_probe_finds_the_assumed_layout() {
-        let lay = probe().expect("the layout the loops assume");
-        assert_ne!(lay.tag_int, lay.tag_float);
     }
 
     #[test]

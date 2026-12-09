@@ -35,6 +35,7 @@ mod helpers;
 mod jit;
 #[cfg(windows)]
 mod jit_win;
+pub(crate) mod layout;
 pub(crate) mod leaf_lower;
 mod lower;
 
