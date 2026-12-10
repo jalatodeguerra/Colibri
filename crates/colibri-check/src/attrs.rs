@@ -18,16 +18,95 @@ pub(crate) enum AttrSite {
     ExternFn,
 }
 
+/// The warnings `@allow(name)` can silence, with what each one is about.
+pub const LINTS: &[(&str, &str)] = &[
+    ("unused_variable", "a variable that is never read"),
+    ("unused_mut", "a `mut` that nothing needs"),
+    (
+        "unused_import",
+        "an import, or a name of one, that is never used",
+    ),
+    (
+        "unused_value",
+        "an expression whose value is dropped and that has no effect",
+    ),
+    ("unused_result", "a `Result` that is dropped"),
+    (
+        "unreachable_code",
+        "code after a `return`, `break` or `panic`",
+    ),
+    (
+        "unreachable_arm",
+        "a `match` arm that an earlier arm already covers",
+    ),
+    (
+        "shadowed_binding",
+        "a `let` that hides one of the same block",
+    ),
+    ("deprecated", "a use of something marked `@deprecated`"),
+];
+
 impl Checker<'_> {
+    /// Reads `@allow(name, ..)` on `item` and silences those warnings inside the item.
+    pub(crate) fn record_allow(&mut self, attr: &Attr, item_span: colibri_syntax::Span) {
+        let mut names: Vec<&'static str> = Vec::new();
+        for arg in &attr.args {
+            let name = match &arg.kind {
+                colibri_syntax::ast::ExprKind::Ident(id) => Some(id.name.as_str()),
+                _ => None,
+            };
+            match name.and_then(|n| LINTS.iter().find(|(l, _)| *l == n)) {
+                Some((lint, _)) => names.push(lint),
+                None => {
+                    let shown = name.map_or_else(|| "this".to_string(), |n| format!("`{n}`"));
+                    let known: Vec<String> = LINTS.iter().map(|(l, _)| format!("`{l}`")).collect();
+                    self.report(
+                        Diagnostic::error(
+                            format!("{shown} is not the name of a warning"),
+                            arg.span,
+                        )
+                        .with_hint(format!(
+                            "`@allow` takes the names of warnings: {}",
+                            known.join(", ")
+                        )),
+                    );
+                }
+            }
+        }
+        if attr.args.is_empty() {
+            self.report(
+                Diagnostic::error("`@allow` needs the name of a warning", attr.span).with_hint(
+                    "write `@allow(unused_variable)`; several names are separated by commas",
+                ),
+            );
+        }
+        if !names.is_empty() {
+            self.allows.push((item_span, names));
+        }
+    }
+
+    /// Whether `@allow` silences the warning `lint` at `span`.
+    pub(crate) fn allowed(&self, lint: &str, span: colibri_syntax::Span) -> bool {
+        self.allows.iter().any(|(at, names)| {
+            at.file == span.file
+                && at.start <= span.start
+                && span.end <= at.end
+                && names.contains(&lint)
+        })
+    }
+
     /// Reports an attribute that does not exist (or not here), with the ones that do.
     pub(crate) fn unknown_attribute(&mut self, attr: &Attr, site: AttrSite) {
         let name = attr.name.name.as_str();
         let (what, known) = match site {
             AttrSite::Item => (
                 "",
-                "`@when(cond)` and `@deprecated(\"msg\")` on a declaration, `@repr(C)` on a struct, `@link(\"lib\")` on an `extern` block",
+                "`@when(cond)`, `@deprecated(\"msg\")` and `@allow(warning)` on a declaration, `@repr(C)` on a struct, `@link(\"lib\")` on an `extern` block",
             ),
-            AttrSite::Member => (" on a method", "`@deprecated(\"msg\")`"),
+            AttrSite::Member => (
+                " on a method",
+                "`@deprecated(\"msg\")` and `@allow(warning)`",
+            ),
             AttrSite::Field => (
                 " on a field",
                 "`@rename(\"key\")`, `@skip`, `@skip_none`, `@describe(\"text\")` and `@deprecated(\"msg\")`",
@@ -67,6 +146,7 @@ impl Checker<'_> {
         for attr in &item.attrs {
             match (&item.kind, attr.name.name.as_str()) {
                 (ItemKind::Fn(_), "deprecated") => {}
+                (ItemKind::Fn(_), "allow") => self.record_allow(attr, item.span),
                 _ => self.unknown_attribute(attr, AttrSite::Member),
             }
         }

@@ -1,0 +1,108 @@
+// `@allow(name)` silences the warning of that name inside the item it is on, and nothing else.
+@allow(unused_variable)
+fn quiet_variable() {
+    let x = 1
+}
+
+@allow(unused_mut)
+fn quiet_mut() {
+    let mut y = 2
+    print(y)
+}
+
+// Several names, separated by commas.
+@allow(unused_variable, unused_value)
+fn quiet_two() {
+    let z = 3
+    1 + 2
+}
+
+struct Counter {
+    n: int
+}
+
+// On an `impl`, it covers every method; on a method, only that method.
+@allow(unused_variable)
+impl Counter {
+    fn first(self) {
+        let a = 1
+    }
+    fn second(self) {
+        let b = 2
+    }
+}
+
+impl Counter {
+    @allow(unused_variable)
+    fn quiet(self) {
+        let c = 1
+    }
+    fn loud(self) {
+        let d = 1 // warning: unused variable `d`
+    }
+}
+
+// A warning of another name is not silenced.
+@allow(unused_mut)
+fn wrong_name() {
+    let e = 1 // warning: unused variable `e`
+}
+
+@allow(unreachable_code)
+fn after_return() -> int {
+    return 1
+    print("never")
+}
+
+@allow(unused_result)
+fn drops_a_result() {
+    parse("1")
+}
+
+fn parse(text: str) -> Result[int] {
+    return ok(1)
+}
+
+@allow(deprecated)
+fn calls_old() {
+    old()
+}
+
+@deprecated("use new")
+fn old() {}
+
+@allow(unreachable_arm)
+fn dead_arm(n: int) -> int {
+    return match n {
+        _ => 0
+        1 => 1
+    }
+}
+
+@allow(shadowed_binding)
+fn shadows() {
+    let v = 1
+    let v = v + 1
+    print(v)
+}
+
+fn main() {
+    quiet_variable()
+    quiet_mut()
+    quiet_two()
+    let c = Counter { n: 0 }
+    c.first()
+    c.second()
+    c.quiet()
+    c.loud()
+    wrong_name()
+    print(after_return())
+    drops_a_result()
+    calls_old()
+    print(dead_arm(1))
+    shadows()
+}
+// expect: 2
+// expect: 1
+// expect: 0
+// expect: 2

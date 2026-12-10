@@ -126,12 +126,14 @@ pub fn runner_main(table: &'static [Binding]) -> ExitCode {
                     profile,
                     profile_weight,
                     profile_rc,
+                    deny,
                     build,
                     deps,
                 },
         } => {
             crate::set_build_cfg(build.cfg());
             crate::set_native(build.native_mode());
+            crate::set_deny_warnings(deny.deny_warnings);
             // As in `colibri`: `run -- build` passes `build` to the program.
             let (file, args) = crate::cliargs::file_after_dashes(file, args, no_file_before);
             let file = file.unwrap_or_else(|| PathBuf::from("."));
@@ -157,6 +159,7 @@ pub fn runner_main(table: &'static [Binding]) -> ExitCode {
                     profile,
                     profile_weight,
                     profile_rc,
+                    deny,
                     build,
                     deps,
                 },
@@ -170,6 +173,7 @@ pub fn runner_main(table: &'static [Binding]) -> ExitCode {
         } => {
             crate::set_build_cfg(build.cfg());
             crate::set_native(build.native_mode());
+            crate::set_deny_warnings(deny.deny_warnings);
             crate::testcmd::run_with(
                 &crate::testcmd::Options {
                     path: file.unwrap_or_else(|| PathBuf::from(".")),

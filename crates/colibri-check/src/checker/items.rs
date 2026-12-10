@@ -248,6 +248,10 @@ impl<'a> Checker<'a> {
                     );
                     true
                 }
+                (_, "allow") => {
+                    self.record_allow(attr, item.span);
+                    true
+                }
                 // Evaluated by the loader (`package::cfg`) before the checker sees the items.
                 (_, "when") => {
                     self.unsupported(&format!("the attribute `@{}`", attr.name.name), attr.span);

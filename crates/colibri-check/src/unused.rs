@@ -450,7 +450,8 @@ impl Checker<'_> {
                                         format!("unused import `{path}`"),
                                         item.span,
                                     )
-                                    .with_hint(hint),
+                                    .with_hint(hint)
+                                    .with_lint("unused_import"),
                                 );
                             }
                         }
@@ -475,7 +476,8 @@ impl Checker<'_> {
                                             format!("unused import `{name}` from `{path}`"),
                                             span,
                                         )
-                                        .with_hint("remove it from the import list"),
+                                        .with_hint("remove it from the import list")
+                                        .with_lint("unused_import"),
                                     );
                                 }
                             }

@@ -215,6 +215,8 @@ pub(crate) struct Checker<'a> {
     error_count: usize,
     /// Deduplication set for `report_lint`.
     lints_seen: HashSet<(Span, String)>,
+    /// The warnings an `@allow` silences, and the span of the item it is on.
+    pub(crate) allows: Vec<(Span, Vec<&'static str>)>,
     /// What the zonker records for [`crate::insight`], when asked to.
     pub facts: Option<Vec<crate::insight::RawFact>>,
     /// Which declaration each field, variant-in-pattern and `.Variant` name resolved to
@@ -496,6 +498,7 @@ impl<'a> Checker<'a> {
             diags: Vec::new(),
             error_count: 0,
             lints_seen: HashSet::new(),
+            allows: Vec::new(),
             facts: None,
             refs: None,
             muted: 0,
@@ -649,6 +652,11 @@ impl<'a> Checker<'a> {
         }
         // A standard module is the toolchain's own: its warnings are not the program's.
         if !diag.is_error() && self.std_files.contains(&diag.span.file) {
+            return;
+        }
+        if let Some(lint) = diag.lint
+            && self.allowed(lint, diag.span)
+        {
             return;
         }
         if self.muted == 0 {

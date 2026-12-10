@@ -1,0 +1,10 @@
+// An import that is never used is silenced on the import itself.
+@allow(unused_import)
+import math
+
+import str // warning: unused import `str`
+
+fn main() {
+    print("ok")
+}
+// expect: ok

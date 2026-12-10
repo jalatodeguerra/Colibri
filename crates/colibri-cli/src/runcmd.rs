@@ -123,7 +123,6 @@ pub fn run_with(
     let color = io::stderr().is_terminal();
     // Warnings are printed once the program has checked and before any of its code runs:
     // its top level may run for a long time.
-    vm.on_warnings(move |report| eprint!("{}", report.render(color)));
     if rc {
         // Before the load: the counting is part of the code that gets compiled.
         profilecmd::start_rc(vm);
@@ -131,7 +130,23 @@ pub fn run_with(
     if let Some(options) = profile {
         profilecmd::start(vm, options);
     }
+    let warned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let warned = std::sync::Arc::clone(&warned);
+        vm.on_warnings(move |report| {
+            warned.fetch_add(
+                report.diagnostics.len(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            eprint!("{}", report.render(color));
+        });
+    }
     let loaded = vm.load_path(file);
+    let warned = warned.load(std::sync::atomic::Ordering::Relaxed);
+    if loaded.is_ok() && warned > 0 && crate::deny_warnings() {
+        crate::say_warnings_denied(warned);
+        return ExitCode::from(1);
+    }
     finish_run(vm, loaded, leaks, profile, rc, color)
 }
 

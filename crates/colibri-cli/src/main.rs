@@ -80,6 +80,8 @@ enum Command {
     /// Type-check a Colibri script or package without running it
     Check {
         file: Option<PathBuf>,
+        #[command(flatten)]
+        deny: colibri_lang::cliargs::DenyFlag,
         /// Check for a web page, as `colibri build --web` does: `os` is `"web"` and only the
         /// standard library of a page is there
         #[arg(long)]
@@ -250,6 +252,7 @@ fn main() -> ExitCode {
     on_big_stack(move || match command {
         Command::Check {
             file,
+            deny,
             web,
             interfaces,
             build,
@@ -260,6 +263,7 @@ fn main() -> ExitCode {
                 web_platform(&mut cfg);
             }
             colibri_lang::set_build_cfg(cfg);
+            colibri_lang::set_deny_warnings(deny.deny_warnings);
             match colibri_lang::checkcmd::check(
                 &file.unwrap_or_else(|| PathBuf::from(".")),
                 &interfaces,
@@ -316,6 +320,7 @@ fn main() -> ExitCode {
                     profile,
                     profile_weight,
                     profile_rc,
+                    deny,
                     build,
                     deps,
                 },
@@ -332,6 +337,7 @@ fn main() -> ExitCode {
             }
             colibri_lang::set_build_cfg(build.cfg());
             colibri_lang::set_native(build.native_mode());
+            colibri_lang::set_deny_warnings(deny.deny_warnings);
             if watch {
                 match depscmd::prepare(&file, deps) {
                     Ok(()) => colibri_lang::watch::run(&file, args),
@@ -354,6 +360,7 @@ fn main() -> ExitCode {
                     profile,
                     profile_weight,
                     profile_rc,
+                    deny,
                     build,
                     deps,
                 },
@@ -372,6 +379,7 @@ fn main() -> ExitCode {
             }
             colibri_lang::set_build_cfg(build.cfg());
             colibri_lang::set_native(build.native_mode());
+            colibri_lang::set_deny_warnings(deny.deny_warnings);
             colibri_lang::testcmd::run_with(
                 &colibri_lang::testcmd::Options {
                     path: file,

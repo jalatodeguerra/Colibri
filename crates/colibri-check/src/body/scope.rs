@@ -29,7 +29,8 @@ impl<'c, 'a> FnCtx<'c, 'a> {
                 let diag = Diagnostic::warning(format!("unused variable `{name}`"), span)
                     .with_hint(format!(
                         "use it, or rename it `_{name}` to say it is unused on purpose"
-                    ));
+                    ))
+                    .with_lint("unused_variable");
                 self.ck.report_lint(diag);
             }
         }
@@ -104,7 +105,9 @@ impl<'c, 'a> FnCtx<'c, 'a> {
                 ),
                 None => "remove `mut`; it is needed only to assign to the variable or to change the fields of a struct held in it".to_string(),
             };
-            let mut diag = Diagnostic::warning(message, lint.span).with_hint(hint);
+            let mut diag = Diagnostic::warning(message, lint.span)
+                .with_hint(hint)
+                .with_lint("unused_mut");
             if let Some((callee, arg)) = passed {
                 diag = diag.with_label(
                     *arg,
@@ -159,7 +162,8 @@ impl<'c, 'a> FnCtx<'c, 'a> {
                             span,
                         )
                         .with_label(prev_span, "the earlier binding")
-                        .with_hint("use a different name, or assign to the existing `let mut` binding instead"),
+                        .with_hint("use a different name, or assign to the existing `let mut` binding instead")
+                        .with_lint("shadowed_binding"),
                     );
                 }
             }

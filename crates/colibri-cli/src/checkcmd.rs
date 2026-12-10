@@ -108,7 +108,11 @@ pub fn check_on(
     match colibri::check_path_lazy_on(fs, file, &config, all_modules, &names, std_interface) {
         Ok(report) => {
             eprint!("{}", report.render(color));
+            let warnings = report.diagnostics.iter().filter(|d| !d.is_error()).count();
             if report.has_errors() {
+                Err(ExitCode::from(1))
+            } else if crate::deny_warnings() && warnings > 0 {
+                crate::say_warnings_denied(warnings);
                 Err(ExitCode::from(1))
             } else {
                 Ok(())

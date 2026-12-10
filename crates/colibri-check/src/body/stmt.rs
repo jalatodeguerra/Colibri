@@ -105,7 +105,8 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             "the value is not used; remove the statement, or use it (`let _ = ...` ignores a value on purpose)"
         };
         let diag = Diagnostic::warning("unused value: this expression has no effect", e.span)
-            .with_hint(hint);
+            .with_hint(hint)
+            .with_lint("unused_value");
         self.ck.report_lint(diag);
     }
 
@@ -157,9 +158,11 @@ impl<'c, 'a> FnCtx<'c, 'a> {
         if !self.ck.mods[self.ck.cur_mod.0 as usize].root {
             return;
         }
-        let diag = Diagnostic::warning("unreachable code", span).with_hint(
-            "nothing before this point lets the block continue; remove the code or the early exit",
-        );
+        let diag = Diagnostic::warning("unreachable code", span)
+            .with_hint(
+                "nothing before this point lets the block continue; remove the code or the early exit",
+            )
+            .with_lint("unreachable_code");
         self.ck.report_lint(diag);
     }
 
@@ -326,7 +329,8 @@ impl<'c, 'a> FnCtx<'c, 'a> {
         {
             self.ck.report(
                 Diagnostic::warning("unused `Result`; handle it with `?`, `or`, `match`, or `let _ = ...`", e.span)
-                    .with_hint("an ignored `Result` hides a failure: propagate it with `?`, give a fallback with `or`, or write `let _ = ...` to ignore it on purpose"),
+                    .with_hint("an ignored `Result` hides a failure: propagate it with `?`, give a fallback with `or`, or write `let _ = ...` to ignore it on purpose")
+                    .with_lint("unused_result"),
             );
         }
         (

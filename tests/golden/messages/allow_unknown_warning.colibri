@@ -1,0 +1,10 @@
+@allow(unused_varible) // error: `unused_varible` is not the name of a warning // help: `@allow` takes the names of warnings: `unused_variable`, `unused_mut`
+fn a() {}
+
+@allow("unused_mut") // error: this is not the name of a warning
+fn b() {}
+
+@allow // error: `@allow` needs the name of a warning // help: write `@allow(unused_variable)`
+fn c() {}
+
+fn main() {}
