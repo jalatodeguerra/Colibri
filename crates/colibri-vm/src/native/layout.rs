@@ -428,7 +428,7 @@ pub(crate) fn check_heap(lay: &Layout, heap: &Heap) -> bool {
     let buf_at = list.buffer().0.cast::<u8>();
     // SAFETY: a `List`; fields of the contract (small offsets, inside the allocation); the buffer
     // and the guard are followed only when they are the real ones.
-    let lists = 'lists: {
+    'lists: {
         unsafe {
             let w = ptr_at(&list_v, word);
             let l = w.wrapping_offset(heap.rc_data as isize);
@@ -479,8 +479,7 @@ pub(crate) fn check_heap(lay: &Layout, heap: &Heap) -> bool {
             let frozen = held() != 0;
             free && iterated && placed && released && frozen
         }
-    };
-    lists
+    }
 }
 
 /// The layout native code may use, or `None` (checked once per process).
