@@ -91,4 +91,30 @@ The keys of `Map` and `Set` get a cheap hash (an FxHash-style fold with a full f
 inner table that uses it as it is instead of hashing it again with SipHash;
 `crates/colibri-core/src/ordered.rs`).
 
+## Native tier
+
+The `colibri` command compiles hot code to machine code with Cranelift (`--native=auto`, the
+default on Linux, macOS and Windows). On 2026-12-10 (Linux x86-64, fat LTO, CPython 3.13.18, the
+lowest of three runs of best-of-five, machine load about 1), in milliseconds, with the native tier
+off (`COLIBRI_NATIVE=off`, the bytecode VM alone) and on:
+
+| Program | VM | Native tier | CPython | CPython is slower than the native tier by |
+|---------|---:|------------:|--------:|-------------------------------------------:|
+| `fib` | 69 | 21 | 85 | 4.0× |
+| `loop` | 41 | 14 | 155 | 11× |
+| `list` | 83 | 33 | 88 | 2.7× |
+| `map` | 79 | 76 | 102 | 1.3× |
+| `structs` | 26 | 28 | 32 | 1.1× |
+| `objs` | 102 | 83 | 199 | 2.4× |
+| `closures` | 44 | 27 | 148 | 5.5× |
+| `strings` | 44 | 40 | 53 | 1.3× |
+
+Start-up and type checking are about 9 ms of each time on this machine. The tier compiles a
+function or loop only when it expects the machine code to run fewer instructions than the VM, so
+`map`, `strings` and `structs`, which spend their time in the runtime's own code, run at about
+the VM's speed. `structs` is level within the noise: its hot loop (`for mut` over a list of
+structs) is not compiled yet. `objs` gained from objects that keep their fields inline,
+reference counts changed inline in compiled loops, and a release path that frees a chain of
+objects in a loop.
+
 The programs are micro-benchmarks, so read the ratios as a rough guide.
