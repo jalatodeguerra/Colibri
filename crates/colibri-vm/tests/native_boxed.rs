@@ -588,13 +588,16 @@ fn main() {
         ("past the end", "print(xs[xs.len()])"),
         ("negative", "print(xs[0 - 1])"),
         ("a write past the end", "xs[xs.len()] = 1"),
+        ("far past the end", "print(xs[1000000])"),
+        ("a write far past the end", "xs[1000000] = 1"),
     ] {
         let o = compare_inline(&format!(
             "fn main() {{
     let xs: List[int] = []
     for i in 0..20 {{ xs.push(i) }}
+    xs.remove(0)
     let mut t = 0
-    for i in 0..20 {{ t += xs[i] }}
+    for i in 0..19 {{ t += xs[i] }}
     print(t)
     {tail}
 }}
