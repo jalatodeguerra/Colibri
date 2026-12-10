@@ -5,10 +5,11 @@
 //! str` the same as 64 lowercase hex digits. `hmac_sha256(key: Bytes, data: Bytes) -> Bytes` and
 //! `hmac_sha256_hex(key: Bytes, data: Bytes) -> str` compute RFC 2104 HMAC-SHA-256, and
 //! `constant_time_eq(a: Bytes, b: Bytes) -> bool` compares byte slices without early exit when
-//! their lengths match. Hash text with `s.to_bytes()`. Nothing here can fail, so the module
+//! their lengths match. `Sha256.new()` is the same SHA-256 fed in pieces (`update`, then
+//! `finish` or `finish_hex`), for data that is not all in memory at once. Hash text with `s.to_bytes()`. Nothing here can fail, so the module
 //! has no `Error`.
 
-use colibri_runtime::{Bytes, Ctx, Error, Vm};
+use colibri_runtime::{Bytes, Ctx, Error, HostType, TypeBuilder, Vm};
 
 use crate::bytes::hex_lower;
 use crate::plain;
@@ -24,62 +25,119 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+const INITIAL: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+/// An incremental SHA-256: bytes go in piece by piece, so a file of any size is hashed with a
+/// buffer of one block.
+#[derive(Clone)]
+pub struct Sha256 {
+    h: [u32; 8],
+    /// The bytes of the block that is not complete yet.
+    block: [u8; 64],
+    filled: usize,
+    /// How many bytes were hashed.
+    total: u64,
+}
+
+impl Sha256 {
+    pub fn new() -> Sha256 {
+        Sha256 {
+            h: INITIAL,
+            block: [0; 64],
+            filled: 0,
+            total: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total = self.total.wrapping_add(data.len() as u64);
+        if self.filled > 0 {
+            let take = (64 - self.filled).min(data.len());
+            self.block[self.filled..self.filled + take].copy_from_slice(&data[..take]);
+            self.filled += take;
+            data = &data[take..];
+            if self.filled < 64 {
+                return;
+            }
+            let block = self.block;
+            compress(&mut self.h, &block);
+            self.filled = 0;
+        }
+        let (blocks, rest) = data.as_chunks::<64>();
+        for block in blocks {
+            compress(&mut self.h, block);
+        }
+        self.block[..rest.len()].copy_from_slice(rest);
+        self.filled = rest.len();
+    }
+
+    /// The digest of everything hashed so far. The hasher itself is not changed.
+    pub fn finish(&self) -> [u8; 32] {
+        let mut h = self.h;
+        // A 1 bit, zeros, and the length in bits as 64 bits, to a multiple of 64 bytes.
+        let mut tail = [0u8; 128];
+        tail[..self.filled].copy_from_slice(&self.block[..self.filled]);
+        tail[self.filled] = 0x80;
+        let len = if self.filled < 56 { 64 } else { 128 };
+        tail[len - 8..len].copy_from_slice(&self.total.wrapping_mul(8).to_be_bytes());
+        for block in tail[..len].as_chunks::<64>().0 {
+            compress(&mut h, block);
+        }
+        let mut out = [0u8; 32];
+        for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+            *chunk = word.to_be_bytes();
+        }
+        out
+    }
+}
+
+/// One block of the compression function.
+fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+        w[i] = u32::from_be_bytes(*word);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ (!e & g);
+        let t1 = hh
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    for (slot, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+        *slot = slot.wrapping_add(v);
+    }
+}
+
 /// The SHA-256 digest of `data`.
 fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    // The message, a 1 bit, zeros, and the length in bits as 64 bits, to a multiple of 64 bytes.
-    let mut message = data.to_vec();
-    message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
-    }
-    message.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
-    for block in message.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*word);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (slot, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *slot = slot.wrapping_add(v);
-        }
-    }
-    let mut out = [0u8; 32];
-    for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
-        *chunk = word.to_be_bytes();
-    }
-    out
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finish()
 }
 
 /// The HMAC-SHA-256 authentication code of `data` under `key` (RFC 2104).
@@ -119,8 +177,28 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+impl HostType for Sha256 {
+    const NAME: &'static str = "Sha256";
+
+    fn describe(d: &mut TypeBuilder<Self>) {
+        d.static_fn("new", [], Sha256::new);
+        d.method_mut("update", ["data"], |this: &mut Sha256, data: Bytes| {
+            this.update(&data);
+        });
+        d.method("finish", [], |cx: &mut Ctx, this: &Sha256| {
+            cx.reserve_memory(32);
+            Bytes(this.finish().to_vec())
+        });
+        d.method("finish_hex", [], |cx: &mut Ctx, this: &Sha256| {
+            cx.reserve_memory(64);
+            hex_lower(&this.finish())
+        });
+    }
+}
+
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     let mut m = vm.std_module("hash");
+    m.register_type::<Sha256>()?;
     plain(
         m.register_fn_named("sha256", ["data"], |cx: &mut Ctx, data: Bytes| {
             cx.reserve_memory(32);
@@ -191,6 +269,36 @@ mod tests {
             digest(&vec![b'a'; 1_000_000]),
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
+    }
+
+    /// The digest of `data` hashed in pieces of `piece` bytes.
+    fn pieces(data: &[u8], piece: usize) -> String {
+        let mut hasher = Sha256::new();
+        for chunk in data.chunks(piece) {
+            hasher.update(chunk);
+        }
+        hex_lower(&hasher.finish())
+    }
+
+    #[test]
+    fn pieces_give_the_digest_of_the_whole() {
+        // Lengths around the padding edges and block boundaries, in odd and even pieces.
+        for len in [0, 1, 54, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 1000] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
+            let whole = digest(&data);
+            for piece in [1, 3, 7, 63, 64, 65, 200] {
+                assert_eq!(pieces(&data, piece), whole, "len {len} piece {piece}");
+            }
+        }
+    }
+
+    #[test]
+    fn finish_leaves_the_hasher_usable() {
+        let mut hasher = Sha256::new();
+        hasher.update(b"ab");
+        let _ = hasher.finish();
+        hasher.update(b"c");
+        assert_eq!(hex_lower(&hasher.finish()), digest(b"abc"));
     }
 
     #[test]

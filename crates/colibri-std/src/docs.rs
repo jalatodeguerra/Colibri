@@ -1628,6 +1628,20 @@ const HEX: Table = &[
 ];
 
 const HASH: Table = &[
+    (
+        "Sha256",
+        "An incremental SHA-256: feed it pieces with `update` and ask for the digest with `finish`, so a file of any size is hashed with a buffer of one piece. The digest is the one `sha256` gives for all the pieces joined.",
+    ),
+    ("Sha256.new", "A hasher that has seen no bytes yet."),
+    ("Sha256.update", "Adds `data` to what is hashed."),
+    (
+        "Sha256.finish",
+        "The digest of everything added so far, 32 bytes. The hasher is not changed: it can take more bytes, and `finish` again gives the digest of all of them.",
+    ),
+    (
+        "Sha256.finish_hex",
+        "The digest as 64 lower-case hexadecimal digits.",
+    ),
     ("sha256", "The SHA-256 digest of `data`, 32 bytes."),
     (
         "sha256_hex",

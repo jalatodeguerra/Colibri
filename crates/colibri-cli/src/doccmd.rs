@@ -54,7 +54,7 @@ const SUMMARIES: &[(&str, &str)] = &[
     ),
     (
         "hash",
-        "SHA-256 and HMAC-SHA-256 digests of `Bytes`, and `constant_time_eq`.",
+        "SHA-256 and HMAC-SHA-256 digests of `Bytes`, an incremental `Sha256` hasher, and `constant_time_eq`.",
     ),
     (
         "hex",

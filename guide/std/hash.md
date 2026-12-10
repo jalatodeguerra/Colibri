@@ -2,13 +2,55 @@
 
 # `hash`
 
-SHA-256 and HMAC-SHA-256 digests of `Bytes`, and `constant_time_eq`.
+SHA-256 and HMAC-SHA-256 digests of `Bytes`, an incremental `Sha256` hasher, and `constant_time_eq`.
 
 ```colibri
 import hash
 ```
 
 Back to the [standard library index](README.md).
+
+## Types
+
+### `Sha256`
+
+```text
+class Sha256 {}
+```
+
+An incremental SHA-256: feed it pieces with `update` and ask for the digest with `finish`, so a file of any size is hashed with a buffer of one piece. The digest is the one `sha256` gives for all the pieces joined.
+
+#### `Sha256.new`
+
+```text
+fn new() -> Sha256
+```
+
+A hasher that has seen no bytes yet.
+
+#### `Sha256.update`
+
+```text
+fn update(self, data: Bytes)
+```
+
+Adds `data` to what is hashed.
+
+#### `Sha256.finish`
+
+```text
+fn finish(self) -> Bytes
+```
+
+The digest of everything added so far, 32 bytes. The hasher is not changed: it can take more bytes, and `finish` again gives the digest of all of them.
+
+#### `Sha256.finish_hex`
+
+```text
+fn finish_hex(self) -> str
+```
+
+The digest as 64 lower-case hexadecimal digits.
 
 ## Functions
 
