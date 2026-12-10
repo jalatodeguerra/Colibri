@@ -62,18 +62,18 @@ pub fn build_cfg() -> colibri_runtime::BuildCfg {
 #[doc(hidden)]
 pub use colibri_runtime::{NATIVE_AVAILABLE, native_totals};
 
-/// Whether the native tier is `auto` by default where it is built. Not on macOS: a program run
-/// under the hardened runtime (a notarised app) needs `MAP_JIT` memory, which the tier does not
-/// use yet, and would be killed at its first compile. `--native` and `COLIBRI_NATIVE` still turn
-/// it on there.
-pub const NATIVE_DEFAULT_AUTO: bool = !cfg!(target_os = "macos");
+/// Whether the native tier is `auto` by default where it is built: on every system, macOS
+/// included, where the tier keeps its code in `MAP_JIT` memory (a notarised app then needs the
+/// `allow-jit` entitlement, and without it the tier turns itself off at its first compile). Kept as
+/// a constant so that a system can opt out here, and the tests read it.
+pub const NATIVE_DEFAULT_AUTO: bool = true;
 
 static NATIVE_MODE: std::sync::OnceLock<colibri_runtime::NativeMode> = std::sync::OnceLock::new();
 
 /// Sets the mode of the native tier for this process (`--native`); `main` calls it once, before
 /// anything is run. Without the flag, the environment variable `COLIBRI_NATIVE` (`off`, `auto` or
 /// `always`) decides, and without that the mode is `auto` when this `colibri` has the native tier
-/// ([`NATIVE_AVAILABLE`]) and the system is not macOS ([`NATIVE_DEFAULT_AUTO`]), and `off` otherwise. Only the command line tool reads the
+/// ([`NATIVE_AVAILABLE`]) and the system has it on by default ([`NATIVE_DEFAULT_AUTO`]), and `off` otherwise. Only the command line tool reads the
 /// environment variable and has this default: a library user's `Vm` never does (its mode is `off`
 /// unless the `VmBuilder` is asked).
 pub fn set_native(mode: Option<colibri_runtime::NativeMode>) {

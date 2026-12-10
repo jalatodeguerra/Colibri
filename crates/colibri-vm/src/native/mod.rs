@@ -33,6 +33,8 @@ mod analysis;
 mod driver;
 mod helpers;
 mod jit;
+#[cfg(target_os = "macos")]
+mod jit_mac;
 #[cfg(windows)]
 mod jit_win;
 pub(crate) mod layout;

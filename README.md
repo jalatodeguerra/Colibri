@@ -1272,8 +1272,7 @@ they have.
 - Speed (in progress): the goal is to beat CPython 3.13 on every program in
   [`benchmarks/`](benchmarks/README.md); the VM is now ahead of it on all eight programs
   there. The `colibri` command also compiles hot code to machine code with Cranelift by default
-  on Linux and Windows (`--native=off` or `COLIBRI_NATIVE=off` turns it off, `--native=auto`
-  turns it on on macOS; see [the tools](guide/tools.md#the-native-tier---native)).
+  on Linux, macOS and Windows (`--native=off` or `COLIBRI_NATIVE=off` turns it off; see [the tools](guide/tools.md#the-native-tier---native)).
 
 **Later:**
 

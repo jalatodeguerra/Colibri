@@ -435,6 +435,8 @@ pub(crate) fn compile(
         return Err(Declined::NotWorth(format!("{worth:?}")));
     }
 
+    // Writable code memory on macOS, from the first byte placed to the last relocation.
+    let _write = super::jit::WriteScope::new();
     module.define_function(id, &mut ctx).map_err(|e| match e {
         cranelift_module::ModuleError::Allocation { .. } => Declined::Full,
         e => Declined::Other(e.to_string()),

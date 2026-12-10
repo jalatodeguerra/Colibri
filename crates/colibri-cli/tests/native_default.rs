@@ -66,8 +66,13 @@ fn where_the_tier_is_not_on_by_default_only_the_flag_or_the_variable_turns_it_on
     assert_eq!(mode(None, Some("auto")), NativeMode::Auto);
     assert_eq!(mode(None, Some("always")), NativeMode::Always);
     assert_eq!(mode(Some(NativeMode::Auto), None), NativeMode::Auto);
-    // macOS is the system where it is off by default (the hardened runtime needs `MAP_JIT`).
-    assert_eq!(NATIVE_DEFAULT_AUTO, !cfg!(target_os = "macos"));
+}
+
+#[test]
+fn the_tier_is_on_by_default_on_every_system_macos_included() {
+    // macOS keeps its code in `MAP_JIT` memory, so the hardened runtime is no reason to be off.
+    let auto = resolve_native(None, None, true, NATIVE_DEFAULT_AUTO).unwrap();
+    assert_eq!(auto.mode, NativeMode::Auto);
 }
 
 #[test]
