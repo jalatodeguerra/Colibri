@@ -811,3 +811,37 @@ fn main() {
         );
     }
 }
+
+/// A weak reference is read in a loop, before and after its object dies: the weak value that a
+/// field read copies into a register, and lets go of again, is never counted inline (its word
+/// points at the same `Rc` box as a strong one, but it holds the weak count). Counting it as a strong
+/// reference would keep the object from dying, or bring a dead one back for `if let some`.
+#[test]
+fn weak_references_read_in_a_loop_are_not_counted_inline() {
+    let o = compare_inline(
+        "class Tok { id: int }
+impl Drop for Tok {
+    fn drop(self) { print(\"drop {self.id}\") }
+}
+class Watch { who: weak Tok }
+fn main() {
+    let mut d = Tok { id: 1 }
+    let w = Watch { who: d }
+    let mut seen = 0
+    let mut gone = 0
+    for i in 0..12 {
+        if i == 6 { d = Tok { id: 2 } }
+        if let some(t) = w.who { seen += t.id } else { gone += 1 }
+        if w.who.is_none() { gone += 10 }
+    }
+    print(\"seen {seen} gone {gone} now {d.id}\")
+}
+",
+    );
+    assert_eq!(o.panic, None);
+    assert!(
+        o.stdout.starts_with("drop 1\nseen 6 gone 66 now 2\n"),
+        "{:?}",
+        o.stdout
+    );
+}
