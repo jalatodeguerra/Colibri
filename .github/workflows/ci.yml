@@ -214,8 +214,7 @@ jobs:
   # `std` and Cranelift adds more.
   # The job fails if one of its four suites prints `running 0 tests` (see the last lines of the step).
   # Not here: `colibri-runtime`'s `native_diff` is a single test over the mutated golden programs,
-  # runs 24 minutes in debug under ASan, and stops on the same `corosensei` false positive as the
-  # skipped test below, so it cannot be skipped in part; the `native` job runs it.
+  # runs 24 minutes in debug under ASan (too long for this job); the `native` job runs it.
   sanitizers-native:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -232,23 +231,22 @@ jobs:
         env:
           RUSTFLAGS: "-Z sanitizer=address"
           COLIBRI_TEST_NATIVE: always
-          # As in `sanitizers`: `corosensei` switches stacks via inline asm without ASan fiber
-          # annotations, so fake stacks are off (`detect_stack_use_after_return=0`).
+          # Fake stacks off, as in `sanitizers` (`detect_stack_use_after_return=0`).
           ASAN_OPTIONS: "detect_leaks=0,detect_stack_use_after_return=0"
         run: |
-          # `--skip`: `native::mut_self_and_mutex_with_scalar_r0_writeback_matches_interpreter` ends in
-          # `Machine::mutex_copy`, which walks a coroutine stack (`stacks::on_walk_stack`).
-          # ASan reports a stack-buffer-underflow in `__asan_memcpy` when `corosensei` reads the
-          # coroutine's result after the stack switch (`corosensei::util::decode_val`): the same
-          # missing fiber annotations as above, not a bug in Colibri. The test still runs, without a
-          # sanitizer, in the `native` job.
+          # `corosensei/sanitizer` turns on corosensei's ASan fiber annotations
+          # (`__sanitizer_start_switch_fiber`), off by default. Without them ASan misreads the
+          # coroutine stack switch: `native::mut_self_and_mutex_with_scalar_r0_writeback_matches_interpreter`
+          # (`Machine::mutex_copy` walks a coroutine stack) stops on a false stack-buffer-underflow
+          # in `__asan_memcpy` under `corosensei::util::decode_val`.
           set -o pipefail
-          setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-vm --features native-test-env --lib --test native --test native_boxed --test native_diff -- --skip mut_self_and_mutex_with_scalar_r0_writeback_matches_interpreter 2>&1 | tee vm.log
+          setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-vm --features native-test-env,corosensei/sanitizer --lib --test native --test native_boxed --test native_diff 2>&1 | tee vm.log
           # Without the `native` feature a suite compiles to `running 0 tests` and passes. All four
           # suites (lib, native, native_boxed, native_diff) must have run something.
-          n=$(grep -c '^running [1-9]' vm.log)
-          echo "suites that ran tests: $n of 4"
-          [ "$n" -eq 4 ]
+          n=$(grep -c '^running [1-9]' vm.log || true)
+          zero=$(grep -c '^running 0 tests' vm.log || true)
+          echo "suites that ran tests: $n of 4 (suites with none: $zero)"
+          [ "$n" -eq 4 ] && [ "$zero" -eq 0 ]
 
   # Supply chain: advisories (RustSec), bans, licenses and sources, as `deny.toml` sets them.
   # The action runs `cargo deny` itself and fetches the advisory database. Pinned by commit
