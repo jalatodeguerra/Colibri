@@ -126,8 +126,10 @@ fn main() {
     assert_eq!(o.panic, None);
 }
 
-/// A loop that only builds and walks objects: every instruction that touches a value goes through
-/// a helper, so compiled code is slower than the interpreter and `auto` leaves it alone.
+/// A loop that builds and walks objects. Walking is inline (the field reads, the unpack of the
+/// option, the replaced local, the let-go of the object): only the allocation of a node is a
+/// helper's, so `auto` compiles it (before the inline paths every instruction of it was a helper's
+/// and `auto` left it alone).
 const BOXED_LOOP: &str = "class Node { value: int, next: Node? }
 fn build(n: int) -> Node? {
     let mut head: Node? = none
@@ -147,6 +149,18 @@ fn main() {
 }
 ";
 
+/// A loop of string building: every instruction that touches a value goes through a helper, so
+/// compiled code is slower than the interpreter and `auto` leaves it alone.
+const HELPER_LOOP: &str = "fn main() {
+    let mut t = 0
+    for i in 0..5000 {
+        let s = \"a{i}b\"
+        t += s.len()
+    }
+    print(t)
+}
+";
+
 const SCALAR_LOOP: &str = "fn main() {
     let mut sum = 0
     for i in 0..5000 { sum += i % 7 }
@@ -155,22 +169,45 @@ const SCALAR_LOOP: &str = "fn main() {
 ";
 
 /// The cost model of `auto`: a chunk whose compiled code would be mostly helper calls is not
-/// compiled, one that is mostly arithmetic is; the answer is the same either way, and `always`
-/// and a machine with the model off compile both.
+/// compiled, one that is mostly arithmetic or inline object and list access is; the answer is the
+/// same either way, and `always` and a machine with the model off compile both.
 #[test]
 fn auto_leaves_helper_bound_loops_to_the_interpreter_and_compiles_arithmetic() {
-    let (off, _) = run(BOXED_LOOP, NativeMode::Off, true);
-    let (auto, stats) = run(BOXED_LOOP, NativeMode::Auto, true);
-    same(&off, &auto, "boxed loop, auto");
+    let (off, _) = run(HELPER_LOOP, NativeMode::Off, true);
+    let (auto, stats) = run(HELPER_LOOP, NativeMode::Auto, true);
+    same(&off, &auto, "helper loop, auto");
     assert_eq!(stats.compiled, 0, "{stats:?}");
     assert!(stats.declined > 0, "{stats:?}");
     // With the model off the hotness path compiles it (the tests of that path need this).
-    let (ungated, stats) = run(BOXED_LOOP, NativeMode::Auto, false);
-    same(&off, &ungated, "boxed loop, auto without the model");
+    let (ungated, stats) = run(HELPER_LOOP, NativeMode::Auto, false);
+    same(&off, &ungated, "helper loop, auto without the model");
     assert!(stats.compiled > 0, "{stats:?}");
-    let (always, stats) = run(BOXED_LOOP, NativeMode::Always, true);
-    same(&off, &always, "boxed loop, always");
+    let (always, stats) = run(HELPER_LOOP, NativeMode::Always, true);
+    same(&off, &always, "helper loop, always");
     assert!(stats.compiled > 0, "{stats:?}");
+
+    // Objects: the walk is inline, so the model compiles the loop (3c; it did not before).
+    let (off, _) = run(BOXED_LOOP, NativeMode::Off, true);
+    let (auto, stats) = run(BOXED_LOOP, NativeMode::Auto, true);
+    same(&off, &auto, "boxed loop, auto");
+    assert!(stats.compiled > 0 && stats.entries > 0, "{stats:?}");
+    // With the inline paths off every instruction of it is a helper's again, and the model
+    // leaves it alone.
+    let helpers_only = run_source_native(
+        BOXED_LOOP,
+        &Options {
+            native_inline: false,
+            ..Options::default()
+        },
+        Some(NativeMode::Auto),
+    );
+    same(&off, &helpers_only, "boxed loop, auto, helpers only");
+    assert_eq!(helpers_only.native.compiled, 0, "{:?}", helpers_only.native);
+    assert!(
+        helpers_only.native.declined > 0,
+        "{:?}",
+        helpers_only.native
+    );
 
     let (off, _) = run(SCALAR_LOOP, NativeMode::Off, true);
     let (auto, stats) = run(SCALAR_LOOP, NativeMode::Auto, true);
@@ -481,7 +518,11 @@ fn main() {
 }
 ",
     );
-    assert!(o.panic.is_some(), "a write to a frozen object: {:?}", o.stdout);
+    assert!(
+        o.panic.is_some(),
+        "a write to a frozen object: {:?}",
+        o.stdout
+    );
 }
 
 /// Lists are read, written and pushed to in place: of each scalar kind, growth through the helper
@@ -501,7 +542,7 @@ fn main() {
     fill(xs, 5)
     for i in 0..300 {
         xs.push(i)
-        fs.push(i * 0.5)
+        fs.push(float(i) * 0.5)
         bs.push(i % 3 == 0)
         if i % 7 == 0 { ss.push(\"s{i}\") }
     }
@@ -561,11 +602,18 @@ fn main() {
 }
 ",
     );
-    assert!(o.panic.is_some(), "a write to a frozen list: {:?}", o.stdout);
+    assert!(
+        o.panic.is_some(),
+        "a write to a frozen list: {:?}",
+        o.stdout
+    );
     let o = compare_inline(
         "const XS: List[int] = [1, 2, 3]
 fn main() {
     let ys = XS
+    let mut t = 0
+    for i in 0..3 { t += ys[i] }
+    print(t)
     ys.push(4)
 }
 ",
@@ -582,6 +630,7 @@ fn main() {
 fn counts_go_up_and_down_inline_and_the_last_reference_runs_the_hook() {
     let o = compare_inline(
         "class Tok { id: int, next: Tok? }
+class Watch { who: weak Tok }
 impl Drop for Tok {
     fn drop(self) { print(\"drop {self.id}\") }
 }
@@ -597,10 +646,9 @@ fn main() {
     let c = b
     print(\"copies {a.id} {b.id} {c.id}\")
     let mut d = mk(2)
-    let w = weak(d)
+    let w = Watch { who: d }
     d = mk(3)
-    print(\"replaced\")
-    print(w.upgrade().is_none())
+    print(\"replaced {w.who.is_none()} {d.id}\")
     let mut chain = link(4)
     let mut seen = 0
     while let some(t) = chain {

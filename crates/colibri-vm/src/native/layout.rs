@@ -301,7 +301,6 @@ fn probe_rc() -> Option<(i32, i32)> {
 /// object or a list in the helpers.
 pub(crate) fn probe_heap(lay: &Layout) -> Option<Heap> {
     let (rc_strong, rc_data) = probe_rc()?;
-    let word = lay.word as usize;
     let heap = Heap {
         tag_obj: contract::TAG_OBJ,
         tag_some_obj: contract::TAG_SOME_OBJ,
@@ -319,16 +318,24 @@ pub(crate) fn probe_heap(lay: &Layout) -> Option<Heap> {
         list_guard: contract::LIST_GUARD as i32,
         guard_held: contract::GUARD_ITERATIONS as i32,
     };
+    check_heap(lay, &heap).then_some(heap)
+}
+
+/// Builds objects and lists and reads them back through `heap`: true when every offset is where
+/// `heap` says. A pointer that was read is followed only after it was found to be the real
+/// address (a wrong offset must make this false, not a wild read); every other read is inside the
+/// object, so an offset a little off reads other bytes of it.
+pub(crate) fn check_heap(lay: &Layout, heap: &Heap) -> bool {
+    let word = lay.word as usize;
     let size = lay.size as i32;
-    // The tags of objects are the ones the contract declares, and the count and the object are
-    // where they are for every kind of `Rc` the inline code touches.
+    // The tags of objects are the ones the contract declares.
     let mut scratch = Scratch::default();
     let (a, b) = (
         Value::Obj(scratch.obj(ClassObj::one(TypeId(1), Value::Unit))),
         Value::SomeObj(scratch.obj(ClassObj::one(TypeId(1), Value::Unit))),
     );
     if tag_of(&a) != heap.tag_obj || tag_of(&b) != heap.tag_some_obj {
-        return None;
+        return false;
     }
     // A class object of two fields (inline) and one of three (in a block).
     let (tyv, f0, f1) = (
@@ -342,13 +349,14 @@ pub(crate) fn probe_heap(lay: &Layout) -> Option<Heap> {
         vec![Value::Int(-7), Value::Bool(true), Value::Float(-0.5)],
     ));
     let (two_v, three_v) = (Value::Obj(Rc::clone(&two)), Value::Obj(Rc::clone(&three)));
-    // SAFETY: both are `Obj`s; everything read is a field of the contract, inside the object (or
-    // the block it points to), and initialised.
+    let block_at = three.with_fields(|f| f.as_ptr().cast::<u8>());
+    // SAFETY: both are `Obj`s; everything read is inside the `Rc`'s allocation (the offsets are
+    // small), except the block, which is followed only when it is the real one.
     let objects = unsafe {
         let (w2, w3) = (ptr_at(&two_v, word), ptr_at(&three_v, word));
         let (o2, o3) = (
-            w2.offset(heap.rc_data as isize),
-            w3.offset(heap.rc_data as isize),
+            w2.wrapping_offset(heap.rc_data as isize),
+            w3.wrapping_offset(heap.rc_data as isize),
         );
         let strong_ok = read_at::<usize>(w2, heap.rc_strong) == Rc::strong_count(&two);
         let ty_ok = read_at::<u32>(o2, contract::OBJ_TY as i32) == tyv;
@@ -357,27 +365,34 @@ pub(crate) fn probe_heap(lay: &Layout) -> Option<Heap> {
             && read_at::<u8>(o2, heap.obj_frozen) == 0
             && read_at::<u8>(o3, heap.obj_frozen) == 0;
         // Inline fields: at `obj_fields`; more of them: in the block the word there points to.
-        let f2 = o2.offset(heap.obj_fields as isize);
+        let f2 = o2.wrapping_offset(heap.obj_fields as isize);
         let inline_ok = read_at::<u8>(f2, 0) == lay.tag_int
             && read_at::<i64>(f2, lay.word) == 0x0102_0304_0506_0708
             && read_at::<u8>(f2, size) == lay.tag_float
             && read_at::<f64>(f2, size + lay.word) == 2.5;
         let block = read_at::<*const u8>(o3, heap.obj_fields);
-        let block_ok = read_at::<u8>(block, 0) == lay.tag_int
+        let block_ok = std::ptr::eq(block, block_at)
+            && read_at::<u8>(block, 0) == lay.tag_int
             && read_at::<i64>(block, lay.word) == -7
             && read_at::<u8>(block, size) == lay.tag_bool
             && read_at::<u8>(block, size + lay.byte) == 1
             && read_at::<u8>(block, 2 * size) == lay.tag_float
             && read_at::<f64>(block, 2 * size + lay.word) == -0.5;
-        strong_ok && ty_ok && len_ok && flags_ok && inline_ok && block_ok && heap.obj_inline == 2
+        strong_ok
+            && ty_ok
+            && len_ok
+            && flags_ok
+            && inline_ok
+            && block_ok
+            && heap.obj_inline == contract::OBJ_INLINE as u32
     };
     if !objects {
-        return None;
+        return false;
     }
     // The flags move as the borrow protocol says: a reader counts 1, a writer -1, and freezing
     // sets the flag.
     // SAFETY: `o2` is the live object of `two`.
-    let o2 = unsafe { ptr_at(&two_v, word).offset(heap.rc_data as isize) };
+    let o2 = unsafe { ptr_at(&two_v, word).wrapping_offset(heap.rc_data as isize) };
     let (mut reader, mut writer) = (0, 0);
     two.with_fields(|_| reader = unsafe { read_at::<i32>(o2, heap.obj_borrow) });
     two.update_field(0, |_| {
@@ -390,26 +405,29 @@ pub(crate) fn probe_heap(lay: &Layout) -> Option<Heap> {
     // SAFETY: as above.
     let thawed = unsafe { read_at::<u8>(o2, heap.obj_frozen) };
     if (reader, writer, frozen, thawed) != (1, -1, 1, 0) {
-        return None;
+        return false;
     }
     // A list that has grown, with room left, and its guard.
     let mut items = Vec::with_capacity(8);
     items.extend([Value::Int(5), Value::Int(6), Value::Int(7)]);
     let list = ListObj::new(items);
     let list_v = Value::List(Rc::clone(&list));
-    // SAFETY: a `List`; fields of the contract; the guard is a live `Rc` behind its word.
+    let buf_at = list.buffer().0.cast::<u8>();
+    // SAFETY: a `List`; fields of the contract (small offsets, inside the allocation); the buffer
+    // and the guard are followed only when they are the real ones.
     let lists = unsafe {
         let w = ptr_at(&list_v, word);
-        let l = w.offset(heap.rc_data as isize);
+        let l = w.wrapping_offset(heap.rc_data as isize);
         let strong_ok = read_at::<usize>(w, heap.rc_strong) == Rc::strong_count(&list);
         let shape_ok = read_at::<usize>(l, heap.list_len) == 3
             && read_at::<usize>(l, heap.list_cap) == 8
             && read_at::<isize>(l, heap.list_borrow) == 0;
         let buf = read_at::<*const u8>(l, heap.list_ptr);
-        let elems_ok = (0..3).all(|i| {
-            read_at::<u8>(buf, i * size) == lay.tag_int
-                && read_at::<i64>(buf, i * size + lay.word) == 5 + i64::from(i)
-        });
+        let elems_ok = std::ptr::eq(buf, buf_at)
+            && (0..3).all(|i| {
+                read_at::<u8>(buf, i * size) == lay.tag_int
+                    && read_at::<i64>(buf, i * size + lay.word) == 5 + i64::from(i)
+            });
         let readers_ok = {
             let mut seen = 0;
             list.with(|_| seen = read_at::<isize>(l, heap.list_borrow));
@@ -417,9 +435,12 @@ pub(crate) fn probe_heap(lay: &Layout) -> Option<Heap> {
         };
         // The guard: its `Rc` is at `list_guard`, with the same header and object offsets.
         let gw = read_at::<*const u8>(l, heap.list_guard);
-        let g = gw.offset(heap.rc_data as isize);
+        let g = gw.wrapping_offset(heap.rc_data as isize);
         let guard_ok = std::ptr::eq(g, std::ptr::from_ref(list.guard()).cast::<u8>())
             && read_at::<usize>(gw, heap.rc_strong) == 1;
+        if !guard_ok {
+            return false;
+        }
         let held = || read_at::<u64>(g, heap.guard_held);
         let free = held() == 0;
         let iter = list.iter_hold();
@@ -435,14 +456,13 @@ pub(crate) fn probe_heap(lay: &Layout) -> Option<Heap> {
             && shape_ok
             && elems_ok
             && readers_ok
-            && guard_ok
             && free
             && iterated
             && placed
             && released
             && frozen
     };
-    lists.then_some(heap)
+    lists
 }
 
 /// The layout native code may use, or `None` (checked once per process).
@@ -466,7 +486,39 @@ mod tests {
         let heap = lay.heap.expect("the heap layout the native tier assumes");
         assert_eq!((heap.rc_strong, heap.rc_data), (0, 16));
         assert_eq!(heap.obj_inline, 2);
-        assert_ne!(lay.tag_int, lay.tag_float);
-        assert_eq!(get().map(|l| l.tag_list), Some(lay.tag_list));
+    }
+
+    /// Every offset and number the heap probe reads is checked: a layout with any one of them
+    /// changed is refused (it would be read from the wrong bytes), so native code compiles without
+    /// inline access to objects and lists. (The probe follows a pointer only once it is the real
+    /// address, so a wrong offset is a refusal and not a wild read.)
+    #[test]
+    fn a_wrong_offset_is_caught_by_the_heap_probe() {
+        let lay = probe().expect("the layout the native tier assumes");
+        let heap = lay.heap.expect("the heap layout the native tier assumes");
+        assert!(check_heap(&lay, &heap), "the layout itself passes");
+        type Edit = (&'static str, fn(&mut Heap));
+        let edits: [Edit; 15] = [
+            ("rc_strong", |h| h.rc_strong += 8),
+            ("rc_data", |h| h.rc_data += 8),
+            ("tag_obj", |h| h.tag_obj += 1),
+            ("tag_some_obj", |h| h.tag_some_obj += 1),
+            ("obj_borrow", |h| h.obj_borrow += 4),
+            ("obj_len", |h| h.obj_len += 4),
+            ("obj_frozen", |h| h.obj_frozen += 1),
+            ("obj_fields", |h| h.obj_fields += 8),
+            ("obj_inline", |h| h.obj_inline += 1),
+            ("list_borrow", |h| h.list_borrow += 8),
+            ("list_len", |h| h.list_len += 8),
+            ("list_cap", |h| h.list_cap += 8),
+            ("list_ptr", |h| h.list_ptr += 8),
+            ("list_guard", |h| h.list_guard -= 8),
+            ("guard_held", |h| h.guard_held += 4),
+        ];
+        for (name, edit) in edits {
+            let mut wrong = heap;
+            edit(&mut wrong);
+            assert!(!check_heap(&lay, &wrong), "{name} off by some: not caught");
+        }
     }
 }
