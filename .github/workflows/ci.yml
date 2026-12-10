@@ -427,15 +427,17 @@ jobs:
           done
       # The hardened runtime (what notarisation needs) kills or refuses executable memory that is not
       # `MAP_JIT`, unless the process has the `allow-jit` entitlement. The tier's own test binary
-      # (`tests/native.rs` asserts that native code was really entered) is signed ad hoc with
-      # `--options runtime`, and must pass with the entitlement; without it, it must not (the
-      # tier turns itself off and the assertions fail, or the system stops it): the result is
-      # printed and, as the system's reaction is not ours to pin, only the first run gates.
+      # (`tests/native.rs` asserts that native code was really entered, and maps one `MAP_JIT`
+      # region per machine, many in the process) is signed ad hoc with `--options runtime`, and
+      # must pass with the entitlement. Without it the guide says the tier turns itself off (the
+      # tests then fail, exit 101) and the process is not killed: the result is reported, with a
+      # warning if the system stopped the binary, but as the system's reaction is not ours to pin,
+      # only the first run gates.
       - name: Native tier under the hardened runtime (macOS arm64)
         if: ${{ !cancelled() && matrix.os == 'macos-latest' }}
         timeout-minutes: 25
         run: |
-          exe=$(cargo test --no-run -p colibri-vm --features native-test-env --test native --message-format=json | jq -r 'select(.executable != null and .target.name == "native") | .executable' | tail -n 1)
+          exe=$(cargo test --no-run -p colibri-vm --features native-test-env --test native --message-format=json-render-diagnostics | jq -r 'select(.executable != null and .target.name == "native") | .executable' | tail -n 1)
           test -x "$exe"
           cat > "$RUNNER_TEMP/jit.entitlements" <<'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
@@ -448,14 +450,24 @@ jobs:
           cp "$exe" "$RUNNER_TEMP/without-jit"
           codesign --force -s - --options runtime --entitlements "$RUNNER_TEMP/jit.entitlements" "$RUNNER_TEMP/with-jit"
           codesign --force -s - --options runtime "$RUNNER_TEMP/without-jit"
+          # Both really carry the hardened runtime (else neither run proves anything).
+          for b in with-jit without-jit; do
+            codesign -dv "$RUNNER_TEMP/$b" 2>&1 | grep -E 'flags=.*runtime'
+          done
           codesign -d --entitlements - "$RUNNER_TEMP/with-jit" || true
           "$RUNNER_TEMP/with-jit" --test-threads 4
-          if "$RUNNER_TEMP/without-jit" --test-threads 4 > "$RUNNER_TEMP/without.log" 2>&1; then
-            echo "without the allow-jit entitlement the hardened test binary still passed (the system did not enforce it here)" | tee -a "$GITHUB_STEP_SUMMARY"
-          else
-            echo "without the allow-jit entitlement the hardened test binary fails or is stopped, as expected (exit $?)" | tee -a "$GITHUB_STEP_SUMMARY"
-          fi
-          tail -n 5 "$RUNNER_TEMP/without.log"
+          set +e
+          "$RUNNER_TEMP/without-jit" --test-threads 4 > "$RUNNER_TEMP/without.log" 2>&1
+          status=$?
+          set -e
+          case $status in
+            0) msg="without allow-jit the hardened test binary still passed: the system did not refuse MAP_JIT here" ;;
+            101) msg="without allow-jit the hardened test binary failed its tests (exit 101): MAP_JIT was refused and the tier fell back to the interpreter, as the guide says" ;;
+            *) msg="without allow-jit the hardened test binary ended with status $status (over 128: a signal), which the guide says does not happen"
+               echo "::warning::$msg" ;;
+          esac
+          echo "$msg" | tee -a "$GITHUB_STEP_SUMMARY"
+          tail -n 20 "$RUNNER_TEMP/without.log"
       - name: Size of colibri with and without the tier
         env:
           EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
