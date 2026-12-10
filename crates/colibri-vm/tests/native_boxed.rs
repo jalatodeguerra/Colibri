@@ -363,7 +363,7 @@ fn main() {
 #[test]
 fn a_list_changed_while_native_code_iterates_it_is_refused_like_in_the_interpreter() {
     for change in [
-        "xs.push(x)",
+        "xs.push(1)",
         "xs.pop()",
         "xs.remove(0)",
         "xs[0] = 7",
@@ -391,6 +391,28 @@ fn a_list_changed_while_native_code_iterates_it_is_refused_like_in_the_interpret
             let o = compare_inline(&src);
             assert!(o.panic.is_some(), "{change} ({at}): {:?}", o.stdout);
         }
+    }
+    // The change is made by a callee, in a loop of its own (hot: compiled with the inline write),
+    // while the caller's loop holds the list: the callee's inline write must find the guard held.
+    for change in ["xs.push(1)", "xs[0] = 7"] {
+        let src = format!(
+            "fn change(xs: List[int]) {{
+    for j in 0..3 {{ {change} }}
+}}
+fn main() {{
+    let xs: List[int] = []
+    for i in 0..60 {{ xs.push(i) }}
+    let mut k = 0
+    for x in xs {{
+        k += x
+        change(xs)
+    }}
+    print(k)
+}}
+"
+        );
+        let o = compare_inline(&src);
+        assert!(o.panic.is_some(), "{change} in a callee: {:?}", o.stdout);
     }
 }
 
