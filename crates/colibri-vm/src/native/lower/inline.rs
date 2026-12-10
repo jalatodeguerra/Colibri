@@ -41,9 +41,10 @@ pub(super) struct Fork {
 }
 
 impl Lower<'_, '_> {
-    /// The probed layout, when native code may touch objects and lists itself.
+    /// The probed layout, when native code may touch objects and lists itself, and the
+    /// instruction is in a loop (`Lower::hot`: an instruction that runs once is not worth the code).
     pub(super) fn heap_layout(&self) -> Option<(Layout, Heap)> {
-        let lay = self.lay?;
+        let lay = self.lay.filter(|_| self.hot)?;
         lay.heap.map(|h| (lay, h))
     }
 

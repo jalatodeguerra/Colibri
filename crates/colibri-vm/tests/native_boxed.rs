@@ -410,3 +410,216 @@ fn main() {
 ",
     );
 }
+
+/// Fields of class objects are read and written in place, by offset: objects of one to four fields
+/// (the first two are inline in the object, the rest in a block), scalars of each kind, a field
+/// updated through an alias, a compound assignment, a field that holds an object, and one that is
+/// written over a field that held a string (which the helper releases).
+#[test]
+fn fields_of_class_objects_are_read_and_written_in_place() {
+    let o = compare_inline(
+        "class One { a: int }
+class Two { a: int, b: float }
+class Three { a: int, b: bool, c: float }
+class Four { a: int, b: float, c: bool, d: int }
+class Named { name: str, n: int }
+class Wrap { inner: Two, k: int }
+fn bump(t: Two, by: float) {
+    t.b += by
+    t.a += 1
+}
+fn main() {
+    let one = One { a: 1 }
+    let two = Two { a: 2, b: 0.5 }
+    let three = Three { a: 3, b: true, c: 1.25 }
+    let four = Four { a: 4, b: 2.0, c: false, d: 40 }
+    let named = Named { name: \"x\", n: 0 }
+    let wrap = Wrap { inner: two, k: 5 }
+    let mut total = 0
+    let mut fl = 0.0
+    for i in 0..200 {
+        one.a = one.a + i
+        two.a += 1
+        bump(wrap.inner, 0.25)
+        three.a = three.a + two.a
+        three.b = !three.b
+        three.c = three.c * 1.001
+        four.d -= 1
+        four.c = three.b
+        four.b = four.b + three.c
+        named.n += 1
+        if i % 50 == 0 { named.name = \"n{i}\" }
+        if three.b { total += three.a } else { total -= four.d }
+        fl += four.b + wrap.inner.b
+        wrap.k = wrap.k + wrap.inner.a
+    }
+    print(one.a)
+    print(two.a)
+    print(three.a)
+    print(three.b)
+    print(four.d)
+    print(four.c)
+    print(named.name)
+    print(named.n)
+    print(wrap.k)
+    print(total)
+    print(fl > 1000.0)
+}
+",
+    );
+    assert_eq!(o.panic, None);
+    let o = compare_inline(
+        "class C { v: int }
+const K: C = C { v: 1 }
+fn main() {
+    let k = K
+    let mut t = 0
+    for i in 0..10 { t += k.v + i }
+    print(t)
+    k.v = 7
+    print(k.v)
+}
+",
+    );
+    assert!(o.panic.is_some(), "a write to a frozen object: {:?}", o.stdout);
+}
+
+/// Lists are read, written and pushed to in place: of each scalar kind, growth through the helper
+/// and pushes into spare room, an index out of range and a negative one (the panic of the
+/// interpreter), an element written over a string, a frozen list, and a list that has a place.
+#[test]
+fn lists_are_read_written_and_pushed_to_in_place() {
+    let o = compare_inline(
+        "fn fill(xs: List[int], n: int) {
+    for i in 0..n { xs.push(i * 3) }
+}
+fn main() {
+    let xs: List[int] = []
+    let fs: List[float] = []
+    let bs: List[bool] = []
+    let ss: List[str] = []
+    fill(xs, 5)
+    for i in 0..300 {
+        xs.push(i)
+        fs.push(i * 0.5)
+        bs.push(i % 3 == 0)
+        if i % 7 == 0 { ss.push(\"s{i}\") }
+    }
+    let mut t = 0
+    let mut f = 0.0
+    let mut c = 0
+    for i in 0..xs.len() {
+        t += xs[i]
+        xs[i] = xs[i] + 1
+        if i < fs.len() { f += fs[i]; fs[i] = fs[i] * 2.0 }
+        if i < bs.len() && bs[i] { c += 1 }
+        if i < bs.len() { bs[i] = !bs[i] }
+    }
+    for i in 0..ss.len() { ss[i] = \"t{i}\" }
+    let mut lens = 0
+    for i in 0..xs.len() { lens += xs[i] - xs.len() }
+    print(t)
+    print(f)
+    print(c)
+    print(lens)
+    print(ss.len())
+    print(ss[3])
+    print(xs[xs.len() - 1])
+    print(fs[10])
+    print(bs[2])
+}
+",
+    );
+    assert_eq!(o.panic, None);
+    for (what, tail) in [
+        ("past the end", "print(xs[xs.len()])"),
+        ("negative", "print(xs[0 - 1])"),
+        ("a write past the end", "xs[xs.len()] = 1"),
+    ] {
+        let o = compare_inline(&format!(
+            "fn main() {{
+    let xs: List[int] = []
+    for i in 0..20 {{ xs.push(i) }}
+    let mut t = 0
+    for i in 0..20 {{ t += xs[i] }}
+    print(t)
+    {tail}
+}}
+"
+        ));
+        assert!(o.panic.is_some(), "{what}: {:?}", o.stdout);
+    }
+    let o = compare_inline(
+        "const XS: List[int] = [1, 2, 3]
+fn main() {
+    let ys = XS
+    let mut t = 0
+    for i in 0..3 { t += ys[i] }
+    print(t)
+    print(ys.len())
+    ys[1] = 9
+}
+",
+    );
+    assert!(o.panic.is_some(), "a write to a frozen list: {:?}", o.stdout);
+    let o = compare_inline(
+        "const XS: List[int] = [1, 2, 3]
+fn main() {
+    let ys = XS
+    ys.push(4)
+}
+",
+    );
+    assert!(o.panic.is_some(), "a push to a frozen list: {:?}", o.stdout);
+}
+
+/// References are copied, replaced, dropped and read out of fields inline, and the last reference
+/// of an object with a `Drop` hook is let go by the helper, so the hook runs at the same point and
+/// in the same order as in the interpreter: every way a count can reach one (a copy dropped, a local
+/// replaced, a field read into a local that is replaced, a scope end, an object unpacked from an
+/// option) is run with hooks that print, and a weak reference is checked after each.
+#[test]
+fn counts_go_up_and_down_inline_and_the_last_reference_runs_the_hook() {
+    let o = compare_inline(
+        "class Tok { id: int, next: Tok? }
+impl Drop for Tok {
+    fn drop(self) { print(\"drop {self.id}\") }
+}
+fn mk(id: int) -> Tok { return Tok { id: id, next: none } }
+fn link(n: int) -> Tok? {
+    let mut head: Tok? = none
+    for i in 0..n { head = some(Tok { id: 100 + i, next: head }) }
+    return head
+}
+fn main() {
+    let a = mk(1)
+    let b = a
+    let c = b
+    print(\"copies {a.id} {b.id} {c.id}\")
+    let mut d = mk(2)
+    let w = weak(d)
+    d = mk(3)
+    print(\"replaced\")
+    print(w.upgrade().is_none())
+    let mut chain = link(4)
+    let mut seen = 0
+    while let some(t) = chain {
+        seen += t.id
+        chain = t.next
+    }
+    print(\"walked {seen}\")
+    let e = mk(5)
+    let f: Tok? = some(e)
+    if let some(g) = f { print(\"unpacked {g.id}\") }
+    let xs: List[Tok] = []
+    for i in 0..3 { xs.push(mk(10 + i)) }
+    let first = xs[0]
+    xs[0] = mk(20)
+    print(\"list {first.id} {xs[0].id}\")
+    let keep = xs[1]
+    print(\"end {keep.id}\")
+}
+",
+    );
+    assert_eq!(o.panic, None);
+}

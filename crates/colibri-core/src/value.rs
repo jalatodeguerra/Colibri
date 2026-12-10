@@ -239,9 +239,13 @@ pub mod layout {
     /// A list object (`ListObj`): its body, `{borrow: isize, len: usize, cap: usize, ptr: *mut
     /// Value}` at offset 0, then the guard. The block `ptr` points to is the global allocator's, of
     /// `cap` values of which `len` are initialised; `ptr` is dangling while `cap` is 0. `borrow` is
-    /// 0 free, `n > 0` shared borrows, -1 a writer: native code that reads or writes must see 0 (or
-    /// `>= 0` for a read), and may change `len` and the elements, but never `cap` and `ptr`.
-    /// Whether a list may be changed at all is the guard's (`Guard`), a separate thing.
+    /// 0 free, `n > 0` shared borrows, -1 a writer. Native code that reads must see `borrow >= 0`;
+    /// native code that writes must see 0 *and* a free guard (see `LIST_GUARD`: the borrow flag is
+    /// the Rust accessors', whether a list may be changed at all is the guard's, a separate thing),
+    /// and may then write an element over a plain scalar, or push into spare room (write the free
+    /// slot at `len`, then `len + 1`, only when `len < cap`). It never changes `cap` or `ptr`, and
+    /// it does not set the borrow flag, as the leaf accessors of `ListObj` do not: nothing runs
+    /// between its check and its write.
     pub const LIST_BORROW: usize = crate::listbody::BORROW;
     pub const LIST_LEN: usize = crate::listbody::LEN;
     pub const LIST_CAP: usize = crate::listbody::CAP;

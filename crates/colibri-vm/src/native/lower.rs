@@ -190,6 +190,9 @@ struct Lower<'a, 'b> {
     /// Instructions lowered so far that did a real part of their work inline and call a helper
     /// only in a cold block (see [`Worth`]).
     inline_ops: u32,
+    /// Whether the instruction being lowered is in a loop (`weights`): only then is it worth
+    /// the machine code of an inline path (and the time to compile it) over a call of its helper.
+    hot: bool,
     #[cfg_attr(not(feature = "native-test-env"), allow(dead_code))]
     instr: Instrument,
 }
@@ -418,6 +421,7 @@ pub(crate) fn compile(
             off_held_len: std::mem::offset_of!(NativeCtx, held_len) as i32,
             lay,
             inline_ops: 0,
+            hot: false,
             instr,
         };
         lw.prologue(entryv, &descs, fast.map(|r| (start, r.params.as_slice())));
@@ -1162,6 +1166,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 self.an.ops[pc]
             );
             let step = self.an.step(pc, &pre);
+            self.hot = self.weights[pc] > 1;
             let helpers_before = self.helpers;
             let cold_before = self.cold_helpers;
             let inline_before = self.inline_ops;
