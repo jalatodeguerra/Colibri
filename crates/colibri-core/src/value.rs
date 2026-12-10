@@ -230,6 +230,55 @@ pub mod layout {
         unsafe { std::ptr::from_ref(v).cast::<u8>().add(BYTE).read() }
     }
 
+    // ---- owned storage: lists and class objects (speed plan 3b) ----
+    //
+    // The offsets below are from the start of the object, that is from `Rc::as_ptr` of the `Rc`
+    // that a `List` or an `Obj` value holds (where the `Rc`'s own header is, and how far the
+    // pointer in the value is from it, is not promised: the native tier probes that).
+
+    /// A list object (`ListObj`): its body, `{borrow: isize, len: usize, cap: usize, ptr: *mut
+    /// Value}` at offset 0, then the guard. The block `ptr` points to is the global allocator's, of
+    /// `cap` values of which `len` are initialised; `ptr` is dangling while `cap` is 0. `borrow` is
+    /// 0 free, `n > 0` shared borrows, -1 a writer: native code that reads or writes must see 0 (or
+    /// `>= 0` for a read), and may change `len` and the elements, but never `cap` and `ptr`.
+    /// Whether a list may be changed at all is the guard's (`Guard`), a separate thing.
+    pub const LIST_BORROW: usize = crate::listbody::BORROW;
+    pub const LIST_LEN: usize = crate::listbody::LEN;
+    pub const LIST_CAP: usize = crate::listbody::CAP;
+    pub const LIST_PTR: usize = crate::listbody::PTR;
+    /// The size of the list body (the object has the guard after it).
+    pub const LIST_BODY_SIZE: usize = crate::listbody::SIZE;
+
+    /// A class object (`ClassObj`): `borrow: i32` (0 free, `n > 0` readers, -1 a writer) at
+    /// [`OBJ_BORROW`], the type id (`u32`) at [`OBJ_TY`], the number of fields (`u32`) at
+    /// [`OBJ_LEN`], the `released`, `hooked` and `frozen` flags (a `bool` byte each) at
+    /// [`OBJ_RELEASED`], [`OBJ_HOOKED`] and [`OBJ_FROZEN`], and the fields from [`OBJ_FIELDS`]:
+    /// field `i` is the `Value` at `OBJ_FIELDS + i * SIZE` when the number of fields is at most
+    /// [`OBJ_INLINE`], and otherwise at `ptr + i * SIZE` where `ptr` is the pointer stored at
+    /// [`OBJ_FIELDS`] (a block of exactly that number of values). The number of fields is 0 once
+    /// the fields are taken out (a dead object); it never changes otherwise.
+    pub const OBJ_BORROW: usize = crate::heap::obj_offsets::BORROW;
+    pub const OBJ_TY: usize = crate::heap::obj_offsets::TY;
+    pub const OBJ_LEN: usize = crate::heap::obj_offsets::LEN;
+    pub const OBJ_RELEASED: usize = crate::heap::obj_offsets::RELEASED;
+    pub const OBJ_HOOKED: usize = crate::heap::obj_offsets::HOOKED;
+    pub const OBJ_FROZEN: usize = crate::heap::obj_offsets::FROZEN;
+    pub const OBJ_FIELDS: usize = crate::heap::obj_offsets::FIELDS;
+    /// How many fields an object keeps inline.
+    pub const OBJ_INLINE: usize = crate::objfields::INLINE;
+    /// The size of a class object.
+    pub const OBJ_SIZE: usize = size_of::<crate::heap::ClassObj>();
+
+    const _: () = {
+        assert!(crate::heap::LIST_BODY == 0);
+        assert!(LIST_BORROW == 0 && LIST_LEN == 8 && LIST_CAP == 16 && LIST_PTR == 24);
+        assert!(LIST_BODY_SIZE == 32);
+        assert!(OBJ_BORROW == 0 && OBJ_TY == 4 && OBJ_LEN == 8);
+        assert!(OBJ_RELEASED == 12 && OBJ_HOOKED == 13 && OBJ_FROZEN == 14);
+        assert!(OBJ_FIELDS == 16 && OBJ_INLINE == 2);
+        assert!(OBJ_SIZE == OBJ_FIELDS + OBJ_INLINE * SIZE);
+    };
+
     const _: () = assert!(size_of::<Value>() == SIZE && align_of::<Value>() == ALIGN);
     const _: () = assert!(size_of::<Option<Value>>() == SIZE);
     const _: () = assert!(TAG_ITER as usize + 1 == 27, "a variant was added");
@@ -352,11 +401,10 @@ pub type StructFields = SmallVec<StructInline>;
 /// The payload of an enum value.
 pub type Payload = SmallVec<PayloadInline>;
 /// The fields of a class object.
-pub type ObjFields = SmallVec<ObjInline>;
+pub use crate::objfields::ObjFields;
 /// The inline storage of each kind.
 pub type StructInline = [Value; 4];
 pub type PayloadInline = [Value; 1];
-pub type ObjInline = [Value; 2];
 
 /// A payload of one value, built inline.
 #[inline]
@@ -888,5 +936,118 @@ mod tests {
         assert_eq!(wa, wa2);
         assert_ne!(wa, wb);
         assert_ne!(wa, 0);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    /// Reads a word of `object` at `offset`, as native code does.
+    ///
+    /// # Safety
+    /// `offset` must be inside the object and hold a `T`.
+    unsafe fn read_at<T: Copy, O>(object: *const O, offset: usize) -> T {
+        // SAFETY: the caller's.
+        unsafe { object.cast::<u8>().add(offset).cast::<T>().read() }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    /// The body of a list, read by the offsets of the contract, says what the list says: the
+    /// length, the buffer, the borrow flag (0 free, 1 while a reader runs, -1 while a writer does),
+    /// and a capacity that is the one a `Vec` pushed the same way has at every step (the memory
+    /// account sees the same block sizes as before the body was owned).
+    #[test]
+    fn a_list_body_is_read_through_its_offsets() {
+        let list = ListObj::new(Vec::new());
+        let at = Rc::as_ptr(&list);
+        let mut mirror: Vec<Value> = Vec::new();
+        let read = |what: usize| -> usize {
+            // SAFETY: the word at each of these offsets is a `usize`/`isize`/pointer.
+            unsafe { read_at::<usize, _>(at, what) }
+        };
+        assert_eq!(read(layout::LIST_LEN), 0);
+        assert_eq!(read(layout::LIST_CAP), 0);
+        for i in 0..70 {
+            assert!(list.push(Value::Int(i)).is_ok());
+            mirror.push(Value::Int(i));
+            assert_eq!(read(layout::LIST_LEN), mirror.len());
+            assert_eq!(read(layout::LIST_CAP), mirror.capacity(), "after {i}");
+            assert_eq!(read(layout::LIST_PTR), list.buffer().0 as usize);
+        }
+        // The elements are where the pointer says.
+        // SAFETY: `len` initialised values at the pointer.
+        let first: Value = unsafe {
+            read_at::<*const Value, _>(at, layout::LIST_PTR)
+                .add(41)
+                .read()
+        };
+        assert_eq!(first, Value::Int(41));
+        std::mem::forget(first);
+        // A list built from a vector with slack keeps the slack, and `clear` hands out the block.
+        let mut v = Vec::with_capacity(10);
+        v.push(Value::Int(1));
+        let slack = ListObj::new(v);
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { read_at::<usize, _>(Rc::as_ptr(&slack), layout::LIST_CAP) },
+            10
+        );
+        let taken = slack.clear().unwrap();
+        assert_eq!(taken.capacity(), 10);
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { read_at::<usize, _>(Rc::as_ptr(&slack), layout::LIST_CAP) },
+            0
+        );
+        // The borrow flag: 0 at rest, 1 under `with`, -1 under `update`.
+        let flag = || {
+            // SAFETY: `borrow` is an `isize` at its offset.
+            unsafe { read_at::<isize, _>(at, layout::LIST_BORROW) }
+        };
+        assert_eq!(flag(), 0);
+        list.with(|_| assert_eq!(flag(), 1));
+        list.update(0, false, |_| assert_eq!(flag(), -1)).unwrap();
+        assert_eq!(flag(), 0);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    /// A class object read by the offsets of the contract, for every number of fields around the
+    /// inline cut-off: where the fields are, the length, the type id and the flags.
+    #[test]
+    fn a_class_object_is_read_through_its_offsets() {
+        for n in 0..=(layout::OBJ_INLINE + 3) {
+            let fields: Vec<Value> = (0..n as i64).map(|i| Value::Int(100 + i)).collect();
+            let obj = ClassObj::new(TypeId(7), fields);
+            let at = Rc::as_ptr(&obj);
+            // SAFETY: the offsets are of a `u32`, `i32` and `bool`s of the object.
+            unsafe {
+                assert_eq!(read_at::<u32, _>(at, layout::OBJ_TY), 7);
+                assert_eq!(read_at::<u32, _>(at, layout::OBJ_LEN) as usize, n);
+                assert_eq!(read_at::<i32, _>(at, layout::OBJ_BORROW), 0);
+                assert!(!read_at::<bool, _>(at, layout::OBJ_FROZEN));
+            }
+            let base: *const Value = if n <= layout::OBJ_INLINE {
+                // SAFETY: the fields start there, inline.
+                unsafe { at.cast::<u8>().add(layout::OBJ_FIELDS).cast() }
+            } else {
+                // SAFETY: a pointer to the block is stored there.
+                unsafe { read_at::<*const Value, _>(at, layout::OBJ_FIELDS) }
+            };
+            for i in 0..n {
+                // SAFETY: field `i < n` is initialised there.
+                let v = unsafe { &*base.add(i) };
+                assert_eq!(*v, Value::Int(100 + i as i64), "{n} fields, field {i}");
+            }
+            obj.freeze();
+            // SAFETY: as above.
+            assert!(unsafe { read_at::<bool, _>(at, layout::OBJ_FROZEN) });
+            obj.with_fields(|_| {
+                // SAFETY: as above.
+                assert_eq!(unsafe { read_at::<i32, _>(at, layout::OBJ_BORROW) }, 1);
+            });
+            drop(obj.take_fields());
+            // SAFETY: as above.
+            unsafe {
+                assert_eq!(read_at::<u32, _>(at, layout::OBJ_LEN), 0);
+                assert!(read_at::<bool, _>(at, layout::OBJ_RELEASED));
+            }
+        }
     }
 }

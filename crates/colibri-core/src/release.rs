@@ -235,8 +235,7 @@ pub trait Release: Engine {
                     return;
                 }
                 self.core_mut().trace_destroy(&rc);
-                let mut fields = rc.take_fields();
-                push_children(work, &mut fields);
+                rc.release_fields(|fields| push_children(work, fields));
             }
             Value::Host(rc) if Rc::strong_count(&rc) == 1 => self.core_mut().free_host_object(&rc),
             Value::List(rc) if Rc::strong_count(&rc) == 1 => {
@@ -668,6 +667,54 @@ mod tests {
         assert_eq!(engine.core.take_trace(), ["A", "B", "C"]);
     }
 
+    /// The last reference to an object: it is destroyed, then the objects in its fields in
+    /// field order (not the reverse), whether its fields are inline (one or two) or in a block
+    /// (more), and whatever plain values lie between them.
+    #[test]
+    fn an_object_releases_the_objects_in_its_fields_in_order() {
+        for n in 1..=5u32 {
+            let mut engine = Bare::new();
+            let mut types = vec![class("Outer")];
+            types.extend((1..=n).map(|i| class(&format!("F{i}"))));
+            engine.core.types = Rc::from(types);
+            engine.core.set_trace_drops(true);
+            let fields: Vec<Value> = (1..=n)
+                .flat_map(|i| [object(i), Value::Int(i64::from(i))])
+                .take(2 * n as usize - 1)
+                .collect();
+            let outer = Value::Obj(ClassObj::new(TypeId(0), fields));
+            engine.release(outer);
+            let mut want = vec!["Outer".to_string()];
+            want.extend((1..=n).map(|i| format!("F{i}")));
+            assert_eq!(engine.core.take_trace(), want, "{n} objects in the fields");
+        }
+    }
+
+    /// What `release` leaves in a dead object's fields (no container: a string, plain values)
+    /// is dropped with it, once, inline or in a block, and with a container among them; the
+    /// plain-only shortcut only skips fields that own nothing.
+    #[test]
+    fn a_released_object_drops_what_is_left_in_its_fields() {
+        let held: Rc<str> = Rc::from("left");
+        for n in 1..=5usize {
+            for with_object in [false, true] {
+                let mut engine = Bare::new();
+                engine.core.types = Rc::from(vec![class("O"), class("F")]);
+                let mut fields: Vec<Value> = (0..n).map(|i| Value::Int(i as i64)).collect();
+                fields[n - 1] = Value::Str(Rc::clone(&held));
+                if with_object && n > 1 {
+                    fields[0] = object(1);
+                }
+                engine.release(Value::Obj(ClassObj::new(TypeId(0), fields)));
+                assert_eq!(
+                    Rc::strong_count(&held),
+                    1,
+                    "{n} fields, object {with_object}"
+                );
+            }
+        }
+    }
+
     /// A reference that is not the last one destroys nothing; the last one does.
     #[test]
     fn a_shared_reference_destroys_nothing() {
@@ -819,6 +866,28 @@ mod tests {
             drop(Value::strukt(TypeId(0), fields));
         });
         assert_eq!(n, 1);
+    }
+
+    /// An object up to the inline size is one allocation (the object holds its fields), and one
+    /// past it is two: the object and a block of exactly its fields. Taking the fields out and
+    /// releasing it allocates nothing more.
+    #[test]
+    fn an_object_is_one_allocation_up_to_its_inline_size_and_two_past_it() {
+        let mut engine = Bare::new();
+        engine.core.types = Rc::from(vec![class("O")]);
+        for n in 0..=crate::objfields::INLINE + 2 {
+            let expect = if n <= crate::objfields::INLINE { 1 } else { 2 };
+            let mut made = None;
+            let made_n = allocations(|| {
+                made = Some(Value::Obj(ClassObj::new_exact(
+                    TypeId(0),
+                    ObjFields::from_fn(n, |i| Value::Int(i as i64)),
+                )));
+            });
+            assert_eq!(made_n, expect, "{n} fields");
+            let freed = allocations(|| engine.release(made.take().unwrap()));
+            assert_eq!(freed, 0, "releasing {n} fields allocated");
+        }
     }
 
     /// A value with more fields than the inline storage holds keeps no spare room, however the

@@ -1,7 +1,8 @@
 //! The reference objects of the heap: lists, maps, sets and class objects, and the mutation
 //! guard (ARCHITECTURE §3).
 //!
-//! This is the only module that touches a `RefCell`. Every function here borrows, does its
+//! This is the only module that touches a `RefCell` (maps and sets) or the borrow flags that stand in
+//! for one on the owned storage of lists (`listbody`) and class objects. Every function here borrows, does its
 //! work and releases the borrow before returning, and none of them evaluates Colibri code or
 //! calls back into the engine, so a borrow can never be held across evaluation and a
 //! borrow panic is impossible. Values that leave a collection (removed, replaced, cleared) are
@@ -13,14 +14,16 @@
 //! (a `mut self` call on an element, a `for mut` loop), a structural change is rejected with a
 //! [`Violation`] and the arguments are returned to the caller untouched.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::fmt;
 use std::rc::Rc;
 
 use colibri_check::types::TypeId;
 
+use crate::listbody::ListBody;
+use crate::objfields::{ObjFields, Store};
 use crate::ordered::OrderedMap;
-use crate::value::{ObjFields, Value};
+use crate::value::Value;
 
 // ---- the guard ----
 
@@ -341,24 +344,31 @@ fn in_bounds(index: i64, len: usize) -> Result<usize, OutOfBounds> {
 
 // ---- lists ----
 
-/// A `List`: a growable vector with a guard.
+/// A `List`: a growable vector with a guard. The elements live in a [`ListBody`], whose layout is
+/// a contract (`value::layout`).
+#[repr(C)]
 pub struct ListObj {
-    items: RefCell<Vec<Value>>,
+    /// First, at offset 0: the layout contract is that of the body from the start of the object.
+    body: ListBody,
     guard: Rc<Guard>,
 }
+
+/// Where the list body is in a `ListObj`: at its start (a contract, `value::layout`).
+#[cfg(target_pointer_width = "64")]
+pub(crate) const LIST_BODY: usize = std::mem::offset_of!(ListObj, body);
 
 impl ListObj {
     #[inline]
     pub fn new(items: Vec<Value>) -> Rc<ListObj> {
         Rc::new(ListObj {
-            items: RefCell::new(items),
+            body: ListBody::new(items),
             guard: Guard::new("list"),
         })
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.items.borrow().len()
+        self.body.len()
     }
 
     #[inline]
@@ -369,36 +379,37 @@ impl ListObj {
     /// A copy of the element list (each element is a reference bump).
     #[inline]
     pub fn snapshot(&self) -> Vec<Value> {
-        self.items.borrow().clone()
+        self.body.read(<[Value]>::to_vec)
     }
 
     /// The element at `index`, or why there is none.
     #[inline]
     pub fn get(&self, index: i64) -> Result<Value, OutOfBounds> {
-        let items = self.items.borrow();
-        let i = in_bounds(index, items.len())?;
-        Ok(items[i].dup())
+        self.body.read(|items| {
+            let i = in_bounds(index, items.len())?;
+            Ok(items[i].dup())
+        })
     }
 
     /// The element at a position, `None` past the end (for iteration).
     #[inline]
     pub fn at(&self, i: usize) -> Option<Value> {
-        self.items.borrow().get(i).map(Value::dup)
+        self.body.read(|items| items.get(i).map(Value::dup))
     }
 
     #[inline]
     pub fn first(&self) -> Option<Value> {
-        self.items.borrow().first().map(Value::dup)
+        self.body.read(|items| items.first().map(Value::dup))
     }
 
     #[inline]
     pub fn last(&self) -> Option<Value> {
-        self.items.borrow().last().map(Value::dup)
+        self.body.read(|items| items.last().map(Value::dup))
     }
 
     /// Runs `f` on the elements. `f` must not run Colibri code.
     pub fn with<R>(&self, f: impl FnOnce(&[Value]) -> R) -> R {
-        f(&self.items.borrow())
+        self.body.with(f)
     }
 
     /// The start and the length of the element buffer, for native code that reads the elements of a
@@ -414,14 +425,15 @@ impl ListObj {
     /// list has at that time. The pointer is valid for reads of `len` values for as long as the
     /// hold lasts and nothing else is promised: it is the caller's to drop it when the hold ends.
     ///
-    /// Aliasing: the pointer is the vector's own (`Vec::as_ptr`), not one derived from a slice
-    /// reference, so the `&mut [Value]` that an element write makes over the same buffer does not
-    /// invalidate it (Stacked Borrows); the model of this is in `colibri-vm`'s native driver.
+    /// Aliasing: the pointer is the one the body stores (the block's own, the allocation's),
+    /// not one derived from a slice reference; the `&mut [Value]` that an element write makes
+    /// over the same buffer is a child of that pointer and does not invalidate it (Stacked
+    /// Borrows). The model of this is in `colibri-vm`'s native driver.
     #[doc(hidden)]
     #[inline]
     pub fn buffer(&self) -> (*const Value, usize) {
-        let items = self.items.borrow();
-        (items.as_ptr(), items.len())
+        let (ptr, len) = self.body.raw();
+        (ptr.cast_const(), len)
     }
 
     /// Whether the list refuses structural changes at this moment: it is iterated, has a live
@@ -440,10 +452,7 @@ impl ListObj {
     #[doc(hidden)]
     #[inline]
     pub fn lend_at(&self, i: usize) -> Option<Value> {
-        self.items
-            .borrow_mut()
-            .get_mut(i)
-            .map(|slot| std::mem::replace(slot, Value::Unit))
+        self.body.lend(i)
     }
 
     /// Puts a lent element back into its slot, which holds `()` (so nothing is released).
@@ -453,14 +462,7 @@ impl ListObj {
     #[doc(hidden)]
     #[inline(always)]
     pub fn unlend_at(&self, i: usize, v: Value) -> Result<(), Value> {
-        match self.items.borrow_mut().get_mut(i) {
-            Some(slot) => {
-                debug_assert!(matches!(slot, Value::Unit), "a slot that was not lent");
-                *slot = v;
-                Ok(())
-            }
-            None => Err(v),
-        }
+        self.body.unlend(i, v)
     }
 
     #[inline]
@@ -492,7 +494,7 @@ impl ListObj {
     pub fn push(&self, v: Value) -> Result<(), Rejected<Value>> {
         match self.guard.check() {
             Ok(()) => {
-                self.items.borrow_mut().push(v);
+                self.body.push(v);
                 Ok(())
             }
             Err(violation) => Err(Rejected { violation, args: v }),
@@ -509,14 +511,14 @@ impl ListObj {
         if self.guard.is_held() {
             return false;
         }
-        self.items.borrow_mut().push(v);
+        self.body.push(v);
         true
     }
 
     #[inline]
     pub fn pop(&self) -> Result<Option<Value>, Violation> {
         self.guard.check()?;
-        Ok(self.items.borrow_mut().pop())
+        Ok(self.body.vec(Vec::pop))
     }
 
     /// Inserts before `index` (`index == len` appends). On failure the value comes back.
@@ -525,36 +527,38 @@ impl ListObj {
         if let Err(violation) = self.guard.check() {
             return Err((violation.into(), v));
         }
-        let mut items = self.items.borrow_mut();
-        let len = items.len();
-        match usize::try_from(index).ok().filter(|&i| i <= len) {
-            Some(i) => {
-                items.insert(i, v);
-                Ok(())
+        self.body.vec(|items| {
+            let len = items.len();
+            match usize::try_from(index).ok().filter(|&i| i <= len) {
+                Some(i) => {
+                    items.insert(i, v);
+                    Ok(())
+                }
+                None => Err((OutOfBounds { index, len }.into(), v)),
             }
-            None => Err((OutOfBounds { index, len }.into(), v)),
-        }
+        })
     }
 
     #[inline]
     pub fn remove(&self, index: i64) -> Result<Value, ListError> {
         self.guard.check()?;
-        let mut items = self.items.borrow_mut();
-        let i = in_bounds(index, items.len())?;
-        Ok(items.remove(i))
+        self.body.vec(|items| {
+            let i = in_bounds(index, items.len())?;
+            Ok(items.remove(i))
+        })
     }
 
     /// Removes every element and returns them (to be released).
     #[inline]
     pub fn clear(&self) -> Result<Vec<Value>, Violation> {
         self.guard.check()?;
-        Ok(std::mem::take(&mut *self.items.borrow_mut()))
+        Ok(self.body.take())
     }
 
     #[inline]
     pub fn reverse(&self) -> Result<(), Violation> {
         self.guard.check()?;
-        self.items.borrow_mut().reverse();
+        self.body.write(<[Value]>::reverse);
         Ok(())
     }
 
@@ -562,7 +566,7 @@ impl ListObj {
     pub fn extend(&self, more: Vec<Value>) -> Result<(), Rejected<Vec<Value>>> {
         match self.guard.check() {
             Ok(()) => {
-                self.items.borrow_mut().extend(more);
+                self.body.vec(|items| items.extend(more));
                 Ok(())
             }
             Err(violation) => Err(Rejected {
@@ -591,11 +595,11 @@ impl ListObj {
 
     #[inline]
     fn replace_at(&self, index: i64, v: Value) -> Result<Value, (ListError, Value)> {
-        let mut items = self.items.borrow_mut();
-        match in_bounds(index, items.len()) {
-            Ok(i) => Ok(std::mem::replace(&mut items[i], v)),
-            Err(e) => Err((e.into(), v)),
-        }
+        self.body
+            .write(|items| match in_bounds(index, items.len()) {
+                Ok(i) => Ok(std::mem::replace(&mut items[i], v)),
+                Err(e) => Err((e.into(), v)),
+            })
     }
 
     /// Changes an element in place with `f` (which must not run Colibri code); `guarded`
@@ -609,22 +613,25 @@ impl ListObj {
         if guarded {
             self.guard.check()?;
         }
-        let mut items = self.items.borrow_mut();
-        let i = in_bounds(index, items.len())?;
-        Ok(f(&mut items[i]))
+        // The writer hold first, then the index: a conflicting borrow is a panic even for an
+        // index past the end, as with the `RefCell`.
+        self.body.update(|items| {
+            let i = in_bounds(index, items.len())?;
+            Ok(f(&mut items[i]))
+        })
     }
 
     /// Takes every element out, for destruction. Unguarded.
     #[inline]
     pub(crate) fn take_all(&self) -> Vec<Value> {
-        std::mem::take(&mut *self.items.borrow_mut())
+        self.body.take()
     }
 
     /// Replaces all elements and returns the old ones (to be released). Unguarded: the caller
     /// has checked the guard, since it held the guard itself while it worked.
     #[inline]
     pub fn replace_all(&self, items: Vec<Value>) -> Vec<Value> {
-        std::mem::replace(&mut *self.items.borrow_mut(), items)
+        self.body.replace(items)
     }
 
     /// For a list that is being freed: when every element is a plain scalar (`Value::is_plain`:
@@ -633,17 +640,11 @@ impl ListObj {
     /// then empty. A list with any other element is left alone.
     #[inline]
     pub(crate) fn forget_plain(&self) -> bool {
-        let Ok(mut items) = self.items.try_borrow_mut() else {
-            return false;
-        };
-        if !items.iter().all(Value::is_plain) {
-            return false;
-        }
-        // SAFETY: every element is a plain scalar, a variant without a destructor (its
-        // fields are `Copy` data), so not dropping it leaks nothing; the length is lowered to
-        // zero, so the vector never reads the forgotten elements again.
-        unsafe { items.set_len(0) };
-        true
+        // Every element is a plain scalar, a variant without a destructor (its fields are `Copy`
+        // data), so not dropping it leaks nothing; the length goes to zero, so the list never
+        // reads the forgotten elements again.
+        self.body
+            .forget_if(|items| items.iter().all(Value::is_plain))
     }
 }
 
@@ -945,41 +946,104 @@ impl fmt::Debug for SetObj {
 ///
 /// Objects die only through the engine's `release` (ARCHITECTURE §3), which takes the
 /// fields out first. A debug build asserts that an object is never dropped any other way.
+///
+/// The fields are owned storage with a layout that is a contract (`value::layout`,
+/// [`crate::objfields`]): up to [`crate::objfields::INLINE`] of them inline in the object, more in a block of their
+/// number. The object keeps the borrow protocol of a `RefCell` over them (`borrow`: 0 free, `n > 0`
+/// readers, -1 a writer; the same panics for a conflict), though every borrow here is short and
+/// none runs Colibri code.
+#[repr(C)]
 pub struct ClassObj {
+    borrow: Cell<i32>,
     ty: TypeId,
-    fields: RefCell<ObjFields>,
+    /// The number of fields (0 once they are taken out): it says where they are.
+    len: Cell<u32>,
     released: Cell<bool>,
     /// The object's `Drop` hook has run (or is running); it runs at most once.
     hooked: Cell<bool>,
     /// The object is part of a `Shared`'s copy: its fields cannot be written (the three flags
     /// and the type id fit the space the struct has anyway).
     frozen: Cell<bool>,
+    store: UnsafeCell<Store>,
+}
+
+/// Offsets in a `ClassObj`, for `value::layout`.
+#[cfg(target_pointer_width = "64")]
+pub(crate) mod obj_offsets {
+    use super::ClassObj;
+    use std::mem::offset_of;
+    pub(crate) const BORROW: usize = offset_of!(ClassObj, borrow);
+    pub(crate) const TY: usize = offset_of!(ClassObj, ty);
+    pub(crate) const LEN: usize = offset_of!(ClassObj, len);
+    pub(crate) const RELEASED: usize = offset_of!(ClassObj, released);
+    pub(crate) const HOOKED: usize = offset_of!(ClassObj, hooked);
+    pub(crate) const FROZEN: usize = offset_of!(ClassObj, frozen);
+    pub(crate) const FIELDS: usize = offset_of!(ClassObj, store);
+}
+
+#[cold]
+#[inline(never)]
+fn fields_borrowed(writer: bool) -> ! {
+    if writer {
+        panic!("RefCell already mutably borrowed")
+    } else {
+        panic!("RefCell already borrowed")
+    }
+}
+
+/// A hold on the fields of an object, given back on every exit.
+struct FieldsHold<'a> {
+    obj: &'a ClassObj,
+    release: i32,
+}
+
+impl Drop for FieldsHold<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.obj.borrow.set(self.obj.borrow.get() + self.release);
+    }
 }
 
 impl ClassObj {
     #[inline]
     pub fn new(ty: TypeId, fields: impl Into<ObjFields>) -> Rc<ClassObj> {
-        let mut fields = fields.into();
-        fields.shrink_to_fit();
+        Self::new_exact(ty, fields.into())
+    }
+
+    /// [`ClassObj::new`] for fields already of exactly their number (they always are).
+    #[inline]
+    pub fn new_exact(ty: TypeId, fields: ObjFields) -> Rc<ClassObj> {
+        let (len, store) = fields.into_raw();
         Rc::new(ClassObj {
+            borrow: Cell::new(0),
             ty,
-            fields: RefCell::new(fields),
+            len: Cell::new(len),
             released: Cell::new(false),
             hooked: Cell::new(false),
             frozen: Cell::new(false),
+            store: UnsafeCell::new(store),
         })
     }
 
-    /// [`ClassObj::new`] for fields already of exactly their number (no capacity to give back).
+    /// The first field. Valid for `len` fields while the object lives and is not written.
+    #[inline(always)]
+    fn base(&self) -> *mut Value {
+        // SAFETY: the store holds `len` initialised fields (the invariant of the object).
+        unsafe { Store::base(self.store.get(), self.len.get() as usize) }
+    }
+
     #[inline]
-    pub fn new_exact(ty: TypeId, fields: ObjFields) -> Rc<ClassObj> {
-        Rc::new(ClassObj {
-            ty,
-            fields: RefCell::new(fields),
-            released: Cell::new(false),
-            hooked: Cell::new(false),
-            frozen: Cell::new(false),
-        })
+    fn check_readable(&self) {
+        if self.borrow.get() < 0 {
+            fields_borrowed(true);
+        }
+    }
+
+    #[inline]
+    fn check_writable(&self) {
+        if self.borrow.get() != 0 {
+            fields_borrowed(self.borrow.get() < 0);
+        }
     }
 
     /// Marks the `Drop` hook as run; `true` if it had run before.
@@ -1012,42 +1076,122 @@ impl ClassObj {
 
     #[inline]
     pub fn field(&self, idx: usize) -> Option<Value> {
-        self.fields.borrow().get(idx).map(Value::dup)
+        self.check_readable();
+        if idx >= self.len.get() as usize {
+            return None;
+        }
+        // SAFETY: `idx < len`: an initialised field, read while no writer is active (checked).
+        Some(unsafe { (*self.base().add(idx)).dup() })
     }
 
     /// Reads the fields in place, without touching their reference counts.
     #[doc(hidden)]
     pub fn with_fields<R>(&self, f: impl FnOnce(&[Value]) -> R) -> R {
-        f(&self.fields.borrow())
+        self.check_readable();
+        self.borrow.set(self.borrow.get() + 1);
+        let _hold = FieldsHold {
+            obj: self,
+            release: -1,
+        };
+        // SAFETY: `len` initialised fields; the shared borrow is held until `f` is done.
+        f(unsafe { std::slice::from_raw_parts(self.base(), self.len.get() as usize) })
     }
 
     /// A copy of every field (each a reference bump).
     #[inline]
     pub fn snapshot(&self) -> Vec<Value> {
-        self.fields.borrow().to_vec()
+        self.check_readable();
+        // SAFETY: as in `field`.
+        unsafe { std::slice::from_raw_parts(self.base(), self.len.get() as usize) }.to_vec()
     }
 
     /// Stores a field and returns the old value, or hands the value back when there is no
     /// such field.
     #[inline]
     pub fn set_field(&self, idx: usize, v: Value) -> Result<Value, Value> {
-        let mut fields = self.fields.borrow_mut();
-        match fields.get_mut(idx) {
-            Some(slot) => Ok(std::mem::replace(slot, v)),
-            None => Err(v),
+        self.check_writable();
+        if idx >= self.len.get() as usize {
+            return Err(v);
         }
+        // SAFETY: `idx < len`, an initialised field, and no borrow is active (checked), so this is
+        // the only access.
+        Ok(std::mem::replace(unsafe { &mut *self.base().add(idx) }, v))
     }
 
     /// Changes a field in place with `f` (which must not run Colibri code).
     pub fn update_field<R>(&self, idx: usize, f: impl FnOnce(&mut Value) -> R) -> Option<R> {
-        self.fields.borrow_mut().get_mut(idx).map(f)
+        self.check_writable();
+        if idx >= self.len.get() as usize {
+            return None;
+        }
+        self.borrow.set(-1);
+        let _hold = FieldsHold {
+            obj: self,
+            release: 1,
+        };
+        // SAFETY: as in `set_field`, and the writer hold keeps it so while `f` runs.
+        Some(f(unsafe { &mut *self.base().add(idx) }))
+    }
+
+    /// An object of one field.
+    #[inline]
+    pub fn one(ty: TypeId, a: Value) -> Rc<ClassObj> {
+        Rc::new(ClassObj {
+            borrow: Cell::new(0),
+            ty,
+            len: Cell::new(1),
+            released: Cell::new(false),
+            hooked: Cell::new(false),
+            frozen: Cell::new(false),
+            store: UnsafeCell::new(Store::of_one(a)),
+        })
+    }
+
+    /// An object of two fields.
+    #[inline]
+    pub fn two(ty: TypeId, a: Value, b: Value) -> Rc<ClassObj> {
+        Rc::new(ClassObj {
+            borrow: Cell::new(0),
+            ty,
+            len: Cell::new(2),
+            released: Cell::new(false),
+            hooked: Cell::new(false),
+            frozen: Cell::new(false),
+            store: UnsafeCell::new(Store::of_two(a, b)),
+        })
+    }
+
+    /// Marks the object destroyed and hands its fields, in place, to `f`, which moves out of them
+    /// what it needs (it must not run Colibri code); then drops what is left, in order, and frees
+    /// the block if there is one. The object is empty afterwards. For `release`, which has no
+    /// use for the fields as a value of their own (see [`ClassObj::take_fields`]).
+    #[inline]
+    pub(crate) fn release_fields(&self, f: impl FnOnce(&mut [Value])) {
+        self.released.set(true);
+        self.check_writable();
+        let len = self.len.get() as usize;
+        if len == 0 {
+            return;
+        }
+        // SAFETY: `len` initialised fields, and no borrow is active (checked), so `f` has the only
+        // access; it runs nothing that could reach the object.
+        f(unsafe { std::slice::from_raw_parts_mut(self.base(), len) });
+        // The length goes to 0 before the fields are dropped: a field that drops by running
+        // something would find the object empty. (A panic in `f` leaves them for `Drop`.)
+        self.len.set(0);
+        // SAFETY: the store held `len` initialised fields; the object no longer claims them.
+        unsafe { Store::destroy(self.store.get(), len) };
     }
 
     /// Takes the fields out and marks the object destroyed. Only `release` calls this.
     #[inline]
     pub(crate) fn take_fields(&self) -> ObjFields {
         self.released.set(true);
-        std::mem::take(&mut *self.fields.borrow_mut())
+        self.check_writable();
+        let len = self.len.replace(0);
+        // SAFETY: the store held `len` fields, which now belong to the result; with the length 0
+        // the object never reads or drops them again.
+        unsafe { ObjFields::from_raw(len, std::ptr::read(self.store.get())) }
     }
 }
 
@@ -1059,6 +1203,12 @@ impl Drop for ClassObj {
             self.released.get() || std::thread::panicking(),
             "a class object was dropped without being released"
         );
+        // Fields still here (an object that was not released) are dropped in order.
+        let len = *self.len.get_mut() as usize;
+        if len != 0 {
+            // SAFETY: the store holds `len` initialised fields, and the object is dying.
+            unsafe { Store::destroy(self.store.get(), len) };
+        }
     }
 }
 
@@ -1071,6 +1221,7 @@ impl fmt::Debug for ClassObj {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::objfields::INLINE as INLINE_TEST;
 
     fn ints(xs: &[i64]) -> Vec<Value> {
         xs.iter().map(|&i| Value::Int(i)).collect()
@@ -1339,9 +1490,11 @@ mod tests {
         assert_eq!(obj.take_fields().into_vec(), ints(&[1]));
         // The frozen bits live where space was spare: the sizes are what they were before them.
         assert_eq!(std::mem::size_of::<Guard>(), 48);
+        // Header (borrow, type, length, three flags) and the inline fields, nothing else.
+        #[cfg(target_pointer_width = "64")]
         assert_eq!(
             std::mem::size_of::<ClassObj>(),
-            std::mem::size_of::<RefCell<ObjFields>>() + 8
+            16 + crate::objfields::INLINE * std::mem::size_of::<Value>()
         );
     }
 
@@ -1361,5 +1514,289 @@ mod tests {
             err.0
                 .starts_with("`the collection` modified while an element is being updated")
         );
+    }
+
+    /// `catch_unwind` of `f`, and the message it panicked with.
+    fn panic_message(f: impl FnOnce()) -> Option<String> {
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).err()?;
+        err.downcast_ref::<String>()
+            .cloned()
+            .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
+    }
+
+    /// The body keeps the `RefCell` protocol: a writer while a reader runs, and the other way
+    /// round, is a panic with the same words, and after it the list is as it was and free again.
+    #[test]
+    fn a_borrowed_list_panics_on_a_conflicting_borrow_and_is_free_afterwards() {
+        let list = ListObj::new(ints(&[1, 2]));
+        // A write from inside a read.
+        let msg = panic_message(|| list.with(|_| drop(list.push(Value::Int(3)))));
+        assert_eq!(msg.as_deref(), Some("RefCell already borrowed"));
+        // A read from inside a write.
+        let msg = panic_message(|| {
+            drop(list.update(0, false, |_| drop(list.get(0))));
+        });
+        assert_eq!(msg.as_deref(), Some("RefCell already mutably borrowed"));
+        // A write from inside a write.
+        let msg = panic_message(|| {
+            drop(list.update(0, false, |_| drop(list.write_back(1, Value::Int(9)))));
+        });
+        assert_eq!(msg.as_deref(), Some("RefCell already mutably borrowed"));
+        // Every leaf write checks too, though it takes no hold of its own: a push into spare room
+        // (no growth), a lend and a put-back (`push_plain` and `unlend_at` the same way).
+        let roomy = ListObj::new(Vec::with_capacity(8));
+        assert!(roomy.push(Value::Int(1)).is_ok());
+        let leaf_writes: [(&str, &dyn Fn()); 4] = [
+            ("push", &|| drop(roomy.push(Value::Int(2)))),
+            ("push_plain", &|| {
+                let _ = roomy.push_plain(Value::Int(2));
+            }),
+            ("lend_at", &|| drop(roomy.lend_at(0))),
+            ("unlend_at", &|| drop(roomy.unlend_at(0, Value::Unit))),
+        ];
+        for (what, write) in leaf_writes {
+            let msg = panic_message(|| roomy.with(|_| write()));
+            assert_eq!(msg.as_deref(), Some("RefCell already borrowed"), "{what}");
+            let msg = panic_message(|| drop(roomy.update(0, false, |_| write())));
+            assert_eq!(
+                msg.as_deref(),
+                Some("RefCell already mutably borrowed"),
+                "{what}"
+            );
+        }
+        // And the leaf reads, from inside a write.
+        let leaf_reads: [(&str, &dyn Fn()); 3] = [
+            ("len", &|| {
+                let _ = roomy.len();
+            }),
+            ("at", &|| drop(roomy.at(0))),
+            ("snapshot", &|| drop(roomy.snapshot())),
+        ];
+        for (what, read) in leaf_reads {
+            let msg = panic_message(|| drop(roomy.update(0, false, |_| read())));
+            assert_eq!(
+                msg.as_deref(),
+                Some("RefCell already mutably borrowed"),
+                "{what}"
+            );
+        }
+        assert_eq!(roomy.snapshot(), ints(&[1]));
+        // A write from inside a read, at an index past the end: the borrow is checked first.
+        let msg = panic_message(|| list.with(|_| drop(list.update(9, false, |_| ()))));
+        assert_eq!(msg.as_deref(), Some("RefCell already borrowed"));
+        // Reads under reads are fine, and the borrows were all given back by the unwinding.
+        list.with(|a| list.with(|b| assert_eq!(a.len() + b.len(), 4)));
+        assert!(list.push(Value::Int(3)).is_ok());
+        assert_eq!(list.snapshot(), ints(&[1, 2, 3]));
+        // `forget_plain` of a borrowed list is a refusal, not a panic.
+        list.with(|_| assert!(!list.forget_plain()));
+        assert_eq!(list.len(), 3);
+    }
+
+    /// The same for the fields of an object.
+    #[test]
+    fn a_borrowed_object_panics_on_a_conflicting_borrow_and_is_free_afterwards() {
+        for n in [1, 3] {
+            let obj = ClassObj::new(TypeId(1), ints(&(0..n).collect::<Vec<_>>()));
+            // Every writer, inside a reader and inside a writer.
+            let writers: [(&str, &dyn Fn()); 4] = [
+                ("set_field", &|| drop(obj.set_field(0, Value::Int(9)))),
+                ("update_field", &|| {
+                    let _ = obj.update_field(0, |_| ());
+                }),
+                ("take_fields", &|| drop(obj.take_fields())),
+                ("release_fields", &|| obj.release_fields(|_| ())),
+            ];
+            for (what, write) in writers {
+                let msg = panic_message(|| obj.with_fields(|_| write()));
+                assert_eq!(msg.as_deref(), Some("RefCell already borrowed"), "{what}");
+                let msg = panic_message(|| {
+                    let _ = obj.update_field(0, |_| write());
+                });
+                assert_eq!(
+                    msg.as_deref(),
+                    Some("RefCell already mutably borrowed"),
+                    "{what}"
+                );
+            }
+            // Every reader inside a writer; readers nest.
+            let readers: [(&str, &dyn Fn()); 3] = [
+                ("field", &|| drop(obj.field(0))),
+                ("with_fields", &|| obj.with_fields(|_| ())),
+                ("snapshot", &|| drop(obj.snapshot())),
+            ];
+            for (what, read) in readers {
+                let msg = panic_message(|| {
+                    let _ = obj.update_field(0, |_| read());
+                });
+                assert_eq!(
+                    msg.as_deref(),
+                    Some("RefCell already mutably borrowed"),
+                    "{what}"
+                );
+                obj.with_fields(|_| read());
+            }
+            let msg = panic_message(|| {
+                let _ = obj.update_field(0, |_| drop(obj.field(0)));
+            });
+            assert_eq!(msg.as_deref(), Some("RefCell already mutably borrowed"));
+            let msg = panic_message(|| {
+                let _ = obj.update_field(0, |_| drop(obj.take_fields()));
+            });
+            assert_eq!(msg.as_deref(), Some("RefCell already mutably borrowed"));
+            assert_eq!(obj.field(0), Some(Value::Int(0)), "{n} fields");
+            assert_eq!(obj.set_field(0, Value::Int(5)), Ok(Value::Int(0)));
+            assert_eq!(
+                obj.update_field(0, |v| std::mem::replace(v, Value::Int(6))),
+                Some(Value::Int(5))
+            );
+            drop(obj.take_fields());
+        }
+    }
+
+    /// Fields are read and written by index on both sides of the inline cut-off; an index past
+    /// the end hands the value back, and a dead object has none.
+    #[test]
+    fn object_fields_work_inline_and_in_a_block() {
+        for n in 0..=INLINE_TEST + 2 {
+            let obj = ClassObj::new(TypeId(4), ints(&(0..n as i64).collect::<Vec<_>>()));
+            assert_eq!(obj.ty(), TypeId(4));
+            for i in 0..n {
+                assert_eq!(obj.field(i), Some(Value::Int(i as i64)));
+                assert_eq!(
+                    obj.set_field(i, Value::Int(-(i as i64))),
+                    Ok(Value::Int(i as i64))
+                );
+            }
+            assert_eq!(obj.field(n), None);
+            assert_eq!(obj.set_field(n, Value::Int(1)), Err(Value::Int(1)));
+            assert_eq!(obj.update_field(n, |_| ()), None);
+            assert_eq!(
+                obj.snapshot(),
+                ints(&(0..n as i64).map(|i| -i).collect::<Vec<_>>())
+            );
+            obj.with_fields(|f| assert_eq!(f.len(), n));
+            assert_eq!(
+                obj.take_fields().into_vec(),
+                ints(&(0..n as i64).map(|i| -i).collect::<Vec<_>>())
+            );
+            assert_eq!(obj.field(0), None);
+            assert_eq!(obj.snapshot(), Vec::<Value>::new());
+        }
+    }
+
+    /// An object that dies without a release (a bug the debug build reports, and a panic that
+    /// unwinds through one) still drops every field once, inline or in a block.
+    #[test]
+    fn a_dropped_object_releases_what_it_holds() {
+        for n in [1, INLINE_TEST, INLINE_TEST + 1, INLINE_TEST + 3] {
+            let held: Rc<str> = Rc::from("held");
+            let fields: Vec<Value> = (0..n).map(|_| Value::Str(Rc::clone(&held))).collect();
+            let obj = ClassObj::new(TypeId(1), fields);
+            assert_eq!(Rc::strong_count(&held), n + 1);
+            // Dropped by hand because a drop outside `release` is what is under test.
+            let released = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // `take_fields` then drop is the supported way, but a panic unwinding through the
+                // object takes the other: simulate it with the debug check silenced by `released`.
+                obj.released.set(true);
+                drop(obj);
+            }));
+            assert!(released.is_ok());
+            assert_eq!(Rc::strong_count(&held), 1, "{n} fields");
+        }
+    }
+
+    /// A list grows exactly as a `Vec` does, for every operation that can grow it (the account of
+    /// memory sees the same blocks as with a `Vec` in the list): the capacity after each step is
+    /// the mirror's, and so is every other result.
+    #[test]
+    fn a_list_grows_like_a_vec_for_every_operation() {
+        fn cap(list: &ListObj) -> usize {
+            list.body.cap_for_test()
+        }
+        let list = ListObj::new(Vec::new());
+        let mut mirror: Vec<Value> = Vec::new();
+        for i in 0..40i64 {
+            assert!(list.push(Value::Int(i)).is_ok());
+            mirror.push(Value::Int(i));
+            assert_eq!(cap(&list), mirror.capacity(), "push {i}");
+        }
+        for round in 0..5usize {
+            let at = (round * 7) as i64;
+            assert!(list.insert(at, Value::Int(-1)).is_ok());
+            mirror.insert(at as usize, Value::Int(-1));
+            assert_eq!(cap(&list), mirror.capacity());
+            let more = ints(&[
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+            ]);
+            assert!(list.extend(more.clone()).is_ok());
+            mirror.extend(more);
+            assert_eq!(cap(&list), mirror.capacity(), "extend {round}");
+            assert_eq!(list.remove(1).ok(), Some(mirror.remove(1)));
+            assert_eq!(list.pop().ok().flatten(), mirror.pop());
+            assert!(list.reverse().is_ok());
+            mirror.reverse();
+            assert_eq!(cap(&list), mirror.capacity());
+            assert_eq!(list.snapshot(), mirror);
+        }
+        // `clear` gives the block out with its capacity and leaves none; `replace_all` swaps blocks.
+        let before = mirror.capacity();
+        let out = list.clear().unwrap();
+        assert_eq!((out.capacity(), cap(&list), list.len()), (before, 0, 0));
+        let old = list.replace_all(out);
+        assert_eq!((old.capacity(), cap(&list)), (0, before));
+        assert_eq!(list.len(), mirror.len());
+        // `take_all` the same.
+        let all = list.take_all();
+        assert_eq!(
+            (all.len(), all.capacity(), cap(&list)),
+            (mirror.len(), before, 0)
+        );
+    }
+
+    /// The elements of a dropped list are released in order, once, with the list buffer freed;
+    /// and `forget_plain` leaves the buffer to be freed with the list.
+    #[test]
+    fn dropping_a_list_drops_each_element_once() {
+        let held: Rc<str> = Rc::from("held");
+        let list = ListObj::new((0..9).map(|_| Value::Str(Rc::clone(&held))).collect());
+        assert!(list.push(Value::Str(Rc::clone(&held))).is_ok());
+        assert_eq!(Rc::strong_count(&held), 11);
+        drop(list);
+        assert_eq!(Rc::strong_count(&held), 1);
+        // A list whose elements were taken out, put back, and cleared along the way.
+        let list = ListObj::new(vec![Value::Str(Rc::clone(&held))]);
+        let taken = list.take_all();
+        assert_eq!(list.len(), 0);
+        drop(taken);
+        assert!(list.push(Value::Str(Rc::clone(&held))).is_ok());
+        drop(list);
+        assert_eq!(Rc::strong_count(&held), 1);
+    }
+
+    /// The pointer that `buffer` gives out stays good for reads through every change in place of
+    /// the held list: an element written, updated or lent and put back (each makes a `&mut`
+    /// over the elements, which must not invalidate it: Miri checks this).
+    #[test]
+    fn the_buffer_pointer_reads_through_writes_in_place() {
+        let list = ListObj::new(ints(&[1, 2, 3, 4]));
+        let _hold = list.iter_hold();
+        let (p, n) = list.buffer();
+        assert_eq!(n, 4);
+        let read = |i: usize| {
+            // SAFETY: `i < 4`, and the list is held, so the buffer is as `buffer` said.
+            unsafe { (*p.add(i)).clone() }
+        };
+        assert_eq!(read(0), Value::Int(1));
+        assert_eq!(list.write_back(1, Value::Int(20)).ok(), Some(Value::Int(2)));
+        assert_eq!(read(1), Value::Int(20));
+        list.update(2, false, |v| *v = Value::Int(30)).unwrap();
+        assert_eq!(read(2), Value::Int(30));
+        let lent = list.lend_at(3).unwrap();
+        assert_eq!(read(3), Value::Unit);
+        assert!(list.unlend_at(3, lent).is_ok());
+        assert_eq!(read(3), Value::Int(4));
+        assert_eq!(read(0), Value::Int(1));
+        assert_eq!(list.buffer(), (p, n));
     }
 }
