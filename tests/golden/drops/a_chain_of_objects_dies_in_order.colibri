@@ -1,0 +1,93 @@
+// allow: unused
+// A chain where each object owns one more object (and strings, scalars, a weak reference) dies
+// owner first. A node with a `Drop` hook in the chain runs the hook at its turn, a node with two
+// objects in its fields is taken apart in field order, a node another variable still holds ends
+// the chain and lives on, and a weak reference to a node is gone when the chain is.
+class Anchor { name: str }
+
+class Plain {
+    name: str
+    size: int
+    anchor: weak Anchor
+    next: Plain?
+}
+
+class Tail {
+    name: str
+    next: Tail?
+}
+
+class Hooked {
+    name: str
+    next: Tail?
+}
+
+impl Drop for Hooked {
+    fn drop(self) { print("hook {self.name}") }
+}
+
+class Head {
+    name: str
+    size: int
+    next: Hooked?
+}
+
+class Fork {
+    name: str
+    left: Plain?
+    right: Plain?
+}
+
+class Spy { seen: weak Plain }
+
+fn plain(a: Anchor, name: str, next: Plain?) -> Plain? {
+    return some(Plain { name: name, size: 1, anchor: a, next: next })
+}
+
+fn main() {
+    let a = Anchor { name: "anchor" }
+    let spy = Spy {}
+    let mut chain = plain(a, "a", plain(a, "b", plain(a, "c", none)))
+    match chain {
+        some(n) => match n.next {
+            some(m) => spy.seen = m
+            none => print("unreachable")
+        }
+        none => print("unreachable")
+    }
+    print(spy.seen != none)
+    chain = none
+    print(spy.seen == none)
+    print("plain chain gone")
+
+    let mut hooked: Head? = some(Head {
+        name: "head",
+        size: 1,
+        next: some(Hooked { name: "h", next: some(Tail { name: "t1", next: some(Tail { name: "t2", next: none }) }) }),
+    })
+    hooked = none
+    print("hooked chain gone")
+
+    let mut fork: Fork? = some(Fork { name: "fork", left: plain(a, "l1", plain(a, "l2", none)), right: plain(a, "r1", none) })
+    fork = none
+    print("fork gone")
+
+    let kept = plain(a, "k", plain(a, "k2", none))
+    let mut sharing = plain(a, "s", kept)
+    sharing = none
+    print("sharing gone")
+    match kept {
+        some(k) => print(k.name)
+        none => print("lost")
+    }
+}
+
+// expect: true
+// expect: true
+// expect: plain chain gone
+// expect: hook h
+// expect: hooked chain gone
+// expect: fork gone
+// expect: sharing gone
+// expect: k
+// drops: a, b, c, head, h, t1, t2, fork, l1, l2, r1, s, k, k2, Spy, anchor

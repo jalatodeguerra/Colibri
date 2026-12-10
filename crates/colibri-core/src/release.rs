@@ -789,7 +789,13 @@ mod tests {
     #[test]
     fn a_chain_of_objects_dies_in_order() {
         let (mut engine, c) = engine_with_classes(&["A", "B", "C"]);
-        let chain = link(c, link(c + 1, Value::Obj(ClassObj::one(TypeId(c + 2), Value::Int(3)))));
+        let chain = link(
+            c,
+            link(
+                c + 1,
+                Value::Obj(ClassObj::one(TypeId(c + 2), Value::Int(3))),
+            ),
+        );
         engine.release(chain);
         assert_eq!(engine.core.take_trace(), ["A", "B", "C"]);
         // The same through `some(...)` boxes.
@@ -809,7 +815,7 @@ mod tests {
     fn a_long_chain_of_objects_is_freed_whole_without_allocating() {
         let (mut engine, c) = engine_with_classes(&["N"]);
         engine.core.set_trace_drops(false);
-        let n = 100_000usize;
+        let n = if cfg!(miri) { 300 } else { 100_000usize };
         let mut head = Value::Unit;
         let built = allocations(|| {
             for _ in 0..n {
@@ -820,7 +826,10 @@ mod tests {
         let made = allocations(|| freed = frees(|| engine.release(head)));
         assert_eq!(made, 0, "the chain's release allocated");
         // Every block the chain was made of (an object's, its fields', a string's) is freed.
-        assert_eq!(freed, built, "{freed} blocks freed of the {built} the chain took");
+        assert_eq!(
+            freed, built,
+            "{freed} blocks freed of the {built} the chain took"
+        );
     }
 
     /// An object that has a second object (or a list, a tuple ...) in its fields is not a link:
