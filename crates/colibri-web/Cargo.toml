@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 
 [lib]
 # `cdylib` is the `colibri.wasm` the page loads; `rlib` lets the same code be tested natively.

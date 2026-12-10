@@ -28,6 +28,8 @@ confidence-threshold = 0.8
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Workspace crates depend on each other by `path` with no version; none is published to crates.io.
+allow-wildcard-paths = true
 highlight = "all"
 
 [sources]
