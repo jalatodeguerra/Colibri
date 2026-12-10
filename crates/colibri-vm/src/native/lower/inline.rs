@@ -124,18 +124,21 @@ impl Lower<'_, '_> {
         self.b.ins().icmp_imm_s(IntCC::Equal, t, i64::from(tag))
     }
 
-    /// A condition: tag `t` is one of the bits of `mask`. A tag of 32 or more is in no mask: the
-    /// shift alone would take it modulo 32 (Cranelift masks the amount), so that a variant added
-    /// past tag 31 would pass as the one 32 below it.
-    fn tag_in(&mut self, t: Value, mask: u32) -> Value {
+    /// Goes on only if tag `t` is one of the bits of `mask`, to `slow` otherwise. A tag of 32 or
+    /// more is in no mask: the shift alone would take it modulo 32 (Cranelift masks the amount),
+    /// so that a variant added past tag 31 would pass as the one 32 below it. Two tests, each a
+    /// compare and a branch (a single condition made of both costs a few instructions more on
+    /// every counted copy and drop).
+    fn need_tag_in(&mut self, t: Value, mask: u32, slow: Block) {
         let t32 = self.b.ins().uextend(I32, t);
+        let small = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, t32, 32);
+        self.need(small, slow);
         let m = self.b.ins().iconst(I32, i64::from(mask));
         let bit = self.b.ins().ushr(m, t32);
         let one = self.b.ins().iconst(I32, 1);
         let bit = self.b.ins().band(bit, one);
         let set = self.b.ins().icmp_imm_s(IntCC::NotEqual, bit, 0);
-        let small = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, t32, 32);
-        self.b.ins().band(set, small)
+        self.need(set, slow);
     }
 
     /// The object of a `Rc` held in the word of the value at `at`, which must have tag `tag`.
@@ -354,8 +357,7 @@ impl Lower<'_, '_> {
         self.copy_words(from, to);
         self.b.ins().jump(join, &[]);
         self.b.switch_to_block(counted);
-        let rc = self.tag_in(t, h.rc_tag_mask());
-        self.need(rc, slow);
+        self.need_tag_in(t, h.rc_tag_mask(), slow);
         let w = self
             .b
             .ins()
@@ -385,8 +387,7 @@ impl Lower<'_, '_> {
         self.set_unit_at(lay, at);
         self.b.ins().jump(join, &[]);
         self.b.switch_to_block(counted);
-        let rc = self.tag_in(t, h.rc_tag_mask());
-        self.need(rc, slow);
+        self.need_tag_in(t, h.rc_tag_mask(), slow);
         let w = self
             .b
             .ins()
@@ -429,8 +430,7 @@ impl Lower<'_, '_> {
         self.move_value(lay, from, to);
         self.b.ins().jump(join, &[]);
         self.b.switch_to_block(counted);
-        let rc = self.tag_in(t, h.rc_tag_mask());
-        self.need(rc, slow);
+        self.need_tag_in(t, h.rc_tag_mask(), slow);
         let w = self
             .b
             .ins()
