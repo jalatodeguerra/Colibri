@@ -441,9 +441,10 @@ every program in the interpreter.
 
 On macOS the machine code lives in `MAP_JIT` memory. A program that is notarised, or otherwise
 signed with the hardened runtime (`codesign --options runtime`), may only have such memory if it
-carries the `com.apple.security.cs.allow-jit` entitlement:
+carries the `com.apple.security.cs.allow-jit` entitlement, given to `codesign` in a property list
+(here `jit.entitlements`):
 
-```xml
+```text
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
