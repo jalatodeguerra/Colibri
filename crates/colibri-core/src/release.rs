@@ -879,6 +879,46 @@ mod tests {
         assert_eq!(engine.hooks, [(c, Vec::<String>::new())]);
     }
 
+    /// An object whose one container is a cell, an iterator or a set holding an object (values
+    /// a class field rarely holds) is not a chain link either: what that container holds dies
+    /// right after the object, with its trace entry.
+    #[test]
+    fn an_object_holding_a_cell_an_iterator_or_a_set_is_not_a_chain_link() {
+        let (mut engine, c) = engine_with_classes(&["Outer", "In"]);
+        let inner = || Value::Obj(ClassObj::new(TypeId(c + 1), vec![Value::Int(0)]));
+        let set = || {
+            let mut items = crate::ordered::OrderedMap::new();
+            items.insert(inner(), Value::Unit);
+            Value::Set(crate::heap::SetObj::new(items))
+        };
+        let containers = [
+            Value::Cell(crate::closure::CellObj::new(inner())),
+            Value::Iter(crate::iter::IterObj::over_list(crate::heap::ListObj::new(
+                vec![inner()],
+            ))),
+            set(),
+        ];
+        for held in containers {
+            let outer = ClassObj::new(TypeId(c), vec![Value::Int(1), Value::str("s"), held]);
+            engine.release(Value::Obj(outer));
+            assert_eq!(engine.core.take_trace(), ["Outer", "In"]);
+        }
+    }
+
+    /// A handle (a prelude class) further down a chain is handed to the generic path, which lets
+    /// go of what it stands for.
+    #[test]
+    fn a_channel_handle_at_the_end_of_a_chain_lets_go_of_its_table_entry() {
+        let (mut engine, c) = engine_with_classes(&["A", "B"]);
+        let inner = crate::chan::ChanInner::new(None);
+        let handle = engine.core.channel_handle(std::sync::Arc::clone(&inner));
+        assert_eq!(engine.core.chan_count(), 1);
+        engine.release(link(c, link(c + 1, handle)));
+        assert_eq!(engine.core.take_trace(), ["A", "B"]);
+        assert_eq!(engine.core.chan_count(), 0);
+        assert_eq!(std::sync::Arc::strong_count(&inner), 1);
+    }
+
     /// The chain stops at a link another reference holds: that object lives on, untouched, and
     /// dies when its other owner lets go.
     #[test]
