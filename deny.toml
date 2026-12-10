@@ -28,7 +28,11 @@ confidence-threshold = 0.8
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
-# Workspace crates depend on each other by `path` with no version; none is published to crates.io.
+# Workspace crates depend on each other by `path` with no version. cargo-deny allows that only
+# in crates with `publish = false` (or in dev-dependencies), so every crate with such a dependency
+# has it for now. Nothing is on crates.io yet. Publishing the engine crates (`ENGINE_CRATES` in
+# `colibri-cli/src/bindings/gen.rs`) means giving those path dependencies a version and dropping
+# `publish = false` from them again (phase 7 plan, step 6).
 allow-wildcard-paths = true
 highlight = "all"
 
