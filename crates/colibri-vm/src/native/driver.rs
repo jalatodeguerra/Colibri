@@ -27,6 +27,8 @@ use super::helpers::{
     rt_for_list_next, rt_hold_iter, rt_load, rt_map_set_at, rt_pop_fast, rt_push, rt_return,
     rt_return_mem, rt_settle, rt_store_local_mem, rt_unhold,
 };
+mod heap;
+
 use super::layout::{self, Layout};
 use super::{
     CALL_RERUN, CALL_RETURNED, CALL_RETURNED_SCALAR, CallDesc, EXIT, Enter, EntryDesc, ExitDesc,
@@ -1310,4 +1312,21 @@ fn the_helpers_drive_clean() {
     an_activation_that_ends_with_a_record_makes_its_frame(&mut m, &p);
     inline_access_to_registers_follows_the_contract_and_the_file(&mut m, &p);
     a_held_list_is_read_through_its_buffer_while_setters_change_its_elements(&mut m, &p);
+    heap_access_follows_the_contract_and_the_protocol(&mut m, &p);
+}
+
+/// The inline accesses to class objects, lists and reference counts (`heap.rs`) over registers of
+/// a real frame, with the Rust side using the same memory between them.
+fn heap_access_follows_the_contract_and_the_protocol(m: &mut Machine, p: &Program) {
+    let main = chunk(m, p, "main");
+    let mut fiber = fiber_for(m, &main);
+    let n = fiber.regs.len().max(16);
+    fiber.regs.resize(n, Value::Unit);
+    let ctx = NativeCtx::new(m, &mut fiber);
+    let regs = ctx.regs_ptr;
+    heap::class_objects_are_read_and_written_by_offset(regs);
+    heap::references_are_counted_inline_by_the_protocol(regs);
+    heap::lists_are_read_and_written_by_offset(regs);
+    drop(ctx);
+    assert!(fiber.regs.iter().all(|v| matches!(v, Value::Unit)));
 }

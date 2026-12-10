@@ -239,15 +239,29 @@ pub mod layout {
     /// A list object (`ListObj`): its body, `{borrow: isize, len: usize, cap: usize, ptr: *mut
     /// Value}` at offset 0, then the guard. The block `ptr` points to is the global allocator's, of
     /// `cap` values of which `len` are initialised; `ptr` is dangling while `cap` is 0. `borrow` is
-    /// 0 free, `n > 0` shared borrows, -1 a writer: native code that reads or writes must see 0 (or
-    /// `>= 0` for a read), and may change `len` and the elements, but never `cap` and `ptr`.
-    /// Whether a list may be changed at all is the guard's (`Guard`), a separate thing.
+    /// 0 free, `n > 0` shared borrows, -1 a writer. Native code that reads must see `borrow >= 0`;
+    /// native code that writes must see 0 *and* a free guard (see `LIST_GUARD`: the borrow flag is
+    /// the Rust accessors', whether a list may be changed at all is the guard's, a separate thing),
+    /// and may then write an element over a plain scalar, or push into spare room (write the free
+    /// slot at `len`, then `len + 1`, only when `len < cap`). It never changes `cap` or `ptr`, and
+    /// it does not set the borrow flag, as the leaf accessors of `ListObj` do not: nothing runs
+    /// between its check and its write.
     pub const LIST_BORROW: usize = crate::listbody::BORROW;
     pub const LIST_LEN: usize = crate::listbody::LEN;
     pub const LIST_CAP: usize = crate::listbody::CAP;
     pub const LIST_PTR: usize = crate::listbody::PTR;
     /// The size of the list body (the object has the guard after it).
     pub const LIST_BODY_SIZE: usize = crate::listbody::SIZE;
+    /// The guard of a list: the `Rc<Guard>` is the word at `LIST_GUARD` of the list object. The
+    /// guard (`Guard`, `repr(C)`) keeps two `u32`: how many iterations hold the collection (and the
+    /// frozen bit, which counts as one that is never released) at `GUARD_ITERATIONS`, and how many
+    /// places do at `GUARD_PLACES`, next to each other. The list may be changed (pushed to, an
+    /// element written) only when both are 0: the 8 bytes at `GUARD_ITERATIONS` are 0. A list whose
+    /// guard says otherwise is changed by the helpers alone, which build the message. Native code
+    /// only reads the guard.
+    pub const LIST_GUARD: usize = crate::heap::guard_offsets::LIST_GUARD;
+    pub const GUARD_ITERATIONS: usize = crate::heap::guard_offsets::ITERATIONS;
+    pub const GUARD_PLACES: usize = crate::heap::guard_offsets::PLACES;
 
     /// A class object (`ClassObj`): `borrow: i32` (0 free, `n > 0` readers, -1 a writer) at
     /// [`OBJ_BORROW`], the type id (`u32`) at [`OBJ_TY`], the number of fields (`u32`) at
@@ -273,6 +287,7 @@ pub mod layout {
         assert!(crate::heap::LIST_BODY == 0);
         assert!(LIST_BORROW == 0 && LIST_LEN == 8 && LIST_CAP == 16 && LIST_PTR == 24);
         assert!(LIST_BODY_SIZE == 32);
+        assert!(LIST_GUARD == LIST_BODY_SIZE && GUARD_ITERATIONS == 0 && GUARD_PLACES == 4);
         assert!(OBJ_BORROW == 0 && OBJ_TY == 4 && OBJ_LEN == 8);
         assert!(OBJ_RELEASED == 12 && OBJ_HOOKED == 13 && OBJ_FROZEN == 14);
         assert!(OBJ_FIELDS == 16 && OBJ_INLINE == 2);
