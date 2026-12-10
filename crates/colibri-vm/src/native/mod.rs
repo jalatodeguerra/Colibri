@@ -524,6 +524,14 @@ pub(crate) struct ChunkNative {
     pub dead_len: Cell<u8>,
     pub dead_extra: RefCell<Vec<u32>>,
     pub code: RefCell<Option<Rc<NativeCode>>>,
+    /// By pc, a bit set where the compiler's types say the inline path of the instruction would
+    /// mostly fail (a copy of a string, the overwrite of an object whose release runs a hook:
+    /// `compile::Hint`). Lowering leaves those instructions to their helper, which `Worth` then
+    /// charges as the call it is.
+    pub unlikely: Box<[u64]>,
+    /// By pc, a bit set of the instructions that let go of a value whose release may run a hook
+    /// (`compile::Hint::Hook`): `Worth` charges them as much as an exit.
+    pub hooks: Box<[u64]>,
 }
 
 impl Default for ChunkNative {
@@ -537,11 +545,45 @@ impl Default for ChunkNative {
             dead_len: Cell::new(0),
             dead_extra: RefCell::new(Vec::new()),
             code: RefCell::new(None),
+            unlikely: Box::new([]),
+            hooks: Box::new([]),
         }
     }
 }
 
 impl ChunkNative {
+    /// The state of a new chunk whose instructions have the hints `hints` (by pc).
+    pub(crate) fn with_inline(hints: &[crate::compile::Hint]) -> ChunkNative {
+        use crate::compile::Hint;
+        let bits = |want: fn(Hint) -> bool| {
+            let mut set = vec![0u64; hints.len().div_ceil(64)];
+            for (pc, _) in hints.iter().enumerate().filter(|(_, h)| want(**h)) {
+                set[pc / 64] |= 1 << (pc % 64);
+            }
+            set.into_boxed_slice()
+        };
+        ChunkNative {
+            unlikely: bits(|h| h != Hint::Likely),
+            hooks: bits(|h| h == Hint::Hook),
+            ..ChunkNative::default()
+        }
+    }
+
+    fn bit(set: &[u64], pc: usize) -> bool {
+        set.get(pc / 64).is_some_and(|w| w & (1 << (pc % 64)) != 0)
+    }
+
+    /// Whether the inline path of the instruction at `pc` is worth emitting (see `unlikely`).
+    pub(crate) fn inline_likely(&self, pc: usize) -> bool {
+        !Self::bit(&self.unlikely, pc)
+    }
+
+    /// Whether the instruction at `pc` lets go of a value whose release may run a hook (see
+    /// `hooks`).
+    pub(crate) fn may_run_hook(&self, pc: usize) -> bool {
+        Self::bit(&self.hooks, pc)
+    }
+
     #[inline(always)]
     fn is_dead_pc(&self, pc: u32) -> bool {
         let len = self.dead_len.get();

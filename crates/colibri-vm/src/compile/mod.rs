@@ -63,6 +63,9 @@ pub struct CompileEnv {
     /// kind (type parameters count as free; a use checks its arguments). See
     /// [`CompileEnv::observer_free`].
     pub type_free: Vec<bool>,
+    /// By type id: a class (its values are `Value::Obj`, and `Value::SomeObj` for an optional
+    /// one). For the native tier's hints only ([`Inline`]).
+    pub type_class: Vec<bool>,
     /// Compile for `--profile-rc`: an [`Op::Count`] goes with each instruction that copies,
     /// clones or releases a reference-counted value, so a run can say which lines do it. Off,
     /// the code is the same as if the mode did not exist.
@@ -120,6 +123,27 @@ impl CompileEnv {
         self.free_in(ty, false)
     }
 
+    /// What native code may expect of a value of type `ty` in a register (see [`Inline`]).
+    fn inline_of(&self, ty: &Ty) -> Inline {
+        let class = |t: &Ty| match t {
+            Ty::Adt(id, _) => self.type_class.get(id.0 as usize).copied().unwrap_or(false),
+            _ => false,
+        };
+        match ty {
+            _ if kind_of(ty) == Kind::Scalar => Inline::Plain,
+            Ty::List(_) => Inline::Counted {
+                free: self.observer_free(ty),
+            },
+            Ty::Option(t) if class(t) => Inline::Counted {
+                free: self.observer_free(ty),
+            },
+            _ if class(ty) => Inline::Counted {
+                free: self.observer_free(ty),
+            },
+            _ => Inline::Other,
+        }
+    }
+
     fn free_in(&self, ty: &Ty, params: bool) -> bool {
         match ty {
             Ty::Int(_)
@@ -173,11 +197,17 @@ impl CompileEnv {
         }
         let type_inert = inert_types(program);
         let type_free = free_types(program);
+        let type_class = program
+            .types
+            .iter()
+            .map(|t| matches!(t.kind, colibri_check::hir::TypeDefKind::Class { .. }))
+            .collect();
         CompileEnv {
             count_rc: false,
             debug: None,
             type_inert,
             type_free,
+            type_class,
             checked_globals,
             hook_fns,
             type_names: program.types.iter().map(|t| t.name.clone()).collect(),
@@ -364,6 +394,31 @@ pub(crate) enum Kind {
     Owned,
 }
 
+/// What the native tier may expect of a value of a register, by its static type: its inline
+/// paths work on plain scalars and on the counted references (a class object, an optional one, a
+/// list), and they let go only of a reference that is not the last (the last one is the helper's:
+/// cheap when its release runs no code, `free`). A hint for `Worth`, never for soundness: every
+/// inline path tests the value itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Inline {
+    Plain,
+    Counted { free: bool },
+    Other,
+}
+
+/// What the native tier may expect of an instruction, by the static types of its registers
+/// (`FnCompiler::inline_hint`, kept in `ChunkNative`). A hint for `Worth`, never for soundness.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) enum Hint {
+    /// Its inline path, if it has one, mostly does the work.
+    Likely,
+    /// Its inline path would mostly fail: it is left to its helper.
+    Unlikely,
+    /// As `Unlikely`, and the value it lets go of may run code when it is the last reference (a
+    /// `Drop` hook): from native code that release costs about what an exit does.
+    Hook,
+}
+
 pub(crate) fn kind_of(ty: &Ty) -> Kind {
     match ty {
         Ty::Int(_)
@@ -403,6 +458,8 @@ struct Checked {
 #[derive(Clone, Copy)]
 struct Temp {
     kind: Kind,
+    /// What native code may expect of the value (see [`Inline`]).
+    inline: Inline,
     /// The value is owned and of an observer-free type: releasing it cannot run a hook.
     free: bool,
 }
@@ -719,6 +776,9 @@ pub(crate) struct FnCompiler<'a> {
     spans: Vec<Span>,
     /// Parallel to `code`: the trie node the instruction runs under.
     states: Vec<u32>,
+    /// Parallel to `code`: what the native tier may expect of the instruction (see [`Hint`]).
+    #[cfg_attr(not(native_tier), allow(dead_code))]
+    inline: Vec<Hint>,
     consts: Vec<Value>,
     const_map: HashMap<ConstKey, u32>,
     sites: Vec<Site>,
@@ -793,6 +853,7 @@ impl<'a> FnCompiler<'a> {
             code: Vec::new(),
             spans: Vec::new(),
             states: Vec::new(),
+            inline: Vec::new(),
             consts: Vec::new(),
             const_map: HashMap::new(),
             sites: Vec::new(),
@@ -849,6 +910,7 @@ impl<'a> FnCompiler<'a> {
         for _ in 0..crate::bytecode::PAD {
             c.code.push(Op::Trap);
             c.spans.push(pad_span);
+            c.inline.push(Hint::Likely);
         }
         let unwind = c.unwind_table();
         let defers = std::mem::take(&mut c.defer_ranges).into_boxed_slice();
@@ -875,7 +937,7 @@ impl<'a> FnCompiler<'a> {
             leaf: None,
             verified_len: 0,
             #[cfg(native_tier)]
-            native: Default::default(),
+            native: Box::new(crate::native::ChunkNative::with_inline(&c.inline)),
         };
         let mut chunk = chunk;
         // A debugger stops in every function, so there is no native loop for a closure.
@@ -1074,6 +1136,57 @@ impl<'a> FnCompiler<'a> {
         }
     }
 
+    /// What native code may expect of the value in register `r` (see [`Inline`]).
+    fn reg_inline(&self, r: Reg) -> Inline {
+        match usize::from(r).checked_sub(self.nlocals) {
+            None => {
+                let local = &self.body.locals[usize::from(r)];
+                if local.storage == Storage::Slot {
+                    self.env.inline_of(&local.ty)
+                } else {
+                    Inline::Other
+                }
+            }
+            Some(i) => self.temps.get(i).map_or(Inline::Other, |t| t.inline),
+        }
+    }
+
+    /// What the native tier may expect of `op` (see [`Hint`]), for the instructions whose inline
+    /// path works only on some values. Likely: a copy of a plain scalar or a counted reference, a
+    /// drop or an overwrite of one whose last release runs no code, a read of a part into such a
+    /// register, a write of a plain scalar over the plain scalar a slot of that type holds. A drop
+    /// or an overwrite of a counted reference whose release may run code is `Hook`. Any other
+    /// instruction is `Likely` (its inline path does not depend on the value, or there is none).
+    fn inline_hint(&self, op: Op) -> Hint {
+        let likely = |ok: bool| if ok { Hint::Likely } else { Hint::Unlikely };
+        let any = |i: Inline| matches!(i, Inline::Plain | Inline::Counted { .. });
+        let lets_go = |i: Inline| match i {
+            Inline::Plain | Inline::Counted { free: true } => Hint::Likely,
+            Inline::Counted { free: false } => Hint::Hook,
+            Inline::Other => Hint::Unlikely,
+        };
+        match op {
+            Op::Copy { s, .. } => likely(any(self.reg_inline(s))),
+            Op::ListGetAt { d, .. }
+            | Op::ObjGet { d, .. }
+            | Op::Unpack { d, .. }
+            | Op::PlaceGet { d, .. } => likely(any(self.reg_inline(d))),
+            Op::StoreLocal { l: r, .. } | Op::Drop { r } | Op::DropCheck { r } => {
+                lets_go(self.reg_inline(r))
+            }
+            Op::DropN { r, n } => (r..r + n)
+                .map(|x| lets_go(self.reg_inline(x)))
+                .max()
+                .unwrap_or(Hint::Likely),
+            // The slot holds a value of the same type, which the write lets go of.
+            Op::ListSetAt { v, .. } | Op::PlaceSet { v, .. } => match self.reg_inline(v) {
+                Inline::Plain => Hint::Likely,
+                other => lets_go(other).max(Hint::Unlikely),
+            },
+            _ => Hint::Likely,
+        }
+    }
+
     pub(crate) fn code_len(&self) -> usize {
         self.code.len()
     }
@@ -1089,9 +1202,11 @@ impl<'a> FnCompiler<'a> {
         if !keeps_hook_panics(&op) {
             self.calls += 1;
         }
+        let inline = self.inline_hint(op);
         self.code.push(op);
         self.spans.push(span);
         self.states.push(state);
+        self.inline.push(inline);
         self.code.len() - 1
     }
 
@@ -1106,6 +1221,7 @@ impl<'a> FnCompiler<'a> {
             self.code.swap_remove(at - 1);
             self.spans.swap_remove(at - 1);
             self.states.swap_remove(at - 1);
+            self.inline.swap_remove(at - 1);
         } else {
             self.emit(Op::CheckHooks, span);
         }
@@ -1344,7 +1460,16 @@ impl<'a> FnCompiler<'a> {
             self.fail("a body needs more registers than the bytecode VM supports");
             return 0;
         }
-        self.temps.push(Temp { kind, free: false });
+        let inline = if kind == Kind::Scalar {
+            Inline::Plain
+        } else {
+            Inline::Other
+        };
+        self.temps.push(Temp {
+            kind,
+            free: false,
+            inline,
+        });
         self.max_temps = self.max_temps.max(self.temps.len());
         r as Reg
     }
@@ -1365,11 +1490,10 @@ impl<'a> FnCompiler<'a> {
     pub(crate) fn alloc_for(&mut self, ty: &Ty) -> Reg {
         let kind = kind_of(ty);
         let r = self.alloc(kind);
-        if kind == Kind::Owned
-            && self.env.observer_free(ty)
-            && let Some(t) = self.temps.last_mut()
-        {
-            t.free = true;
+        let inline = self.env.inline_of(ty);
+        if let Some(t) = self.temps.last_mut() {
+            t.free = kind == Kind::Owned && self.env.observer_free(ty);
+            t.inline = inline;
         }
         r
     }
@@ -1728,6 +1852,7 @@ impl<'a> FnCompiler<'a> {
         let dummy = Temp {
             kind: Kind::Scalar,
             free: false,
+            inline: Inline::Other,
         };
         let saved_temps = std::mem::replace(&mut self.temps, vec![dummy; temps]);
         let saved_check = std::mem::replace(&mut self.always_check, true);
@@ -2081,6 +2206,7 @@ mod tests {
             code: Vec::new(),
             spans: Vec::new(),
             states: Vec::new(),
+            inline: Vec::new(),
             consts: Vec::new(),
             const_map: HashMap::new(),
             sites: Vec::new(),

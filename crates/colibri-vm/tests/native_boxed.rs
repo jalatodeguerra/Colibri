@@ -161,6 +161,54 @@ const HELPER_LOOP: &str = "fn main() {
 }
 ";
 
+/// A loop that copies strings out of a list: the copies have an inline path for objects and lists
+/// only, so compiled they are helper calls, and the compiler's types say so (`Worth` must not credit
+/// them as inline: compiled, this loop ran 18% more instructions than interpreted).
+const STRING_COPY_LOOP: &str = "fn main() {
+    let xs: List[str] = []
+    for i in 0..200 { xs.push(\"s{i}\") }
+    let mut t = 0
+    for k in 0..30 {
+        for i in 0..xs.len() {
+            let s = xs[i]
+            let u = s
+            t += u.len()
+        }
+    }
+    print(t)
+}
+";
+
+/// A loop that replaces the only reference to an object with a `Drop` hook: each overwrite is the
+/// helper's, which runs the hook from native code (about an exit's cost; compiled, this loop ran 6%
+/// more instructions than interpreted).
+const HOOK_LOOP: &str = "class P { x: int }
+impl Drop for P { fn drop(self) { } }
+fn main() {
+    let mut t = 0
+    let mut keep = P { x: 0 }
+    for i in 0..2000 {
+        keep = P { x: i }
+        t += keep.x
+    }
+    print(t)
+}
+";
+
+/// The same loop without the hook: letting go of the last reference is still the helper's, but it
+/// runs no code, and the loop is worth compiling.
+const HOOK_FREE_LOOP: &str = "class P { x: int }
+fn main() {
+    let mut t = 0
+    let mut keep = P { x: 0 }
+    for i in 0..2000 {
+        keep = P { x: i }
+        t += keep.x
+    }
+    print(t)
+}
+";
+
 const SCALAR_LOOP: &str = "fn main() {
     let mut sum = 0
     for i in 0..5000 { sum += i % 7 }
@@ -208,6 +256,24 @@ fn auto_leaves_helper_bound_loops_to_the_interpreter_and_compiles_arithmetic() {
         "{:?}",
         helpers_only.native
     );
+
+    // Copies of strings, and overwrites that run a hook: left to the interpreter (the compiler's
+    // types say the inline paths would not work there), but compiled when forced, with the same
+    // result. The hook-free twin of the second is compiled.
+    for (what, src) in [("string copies", STRING_COPY_LOOP), ("hooks", HOOK_LOOP)] {
+        let (off, _) = run(src, NativeMode::Off, true);
+        let (auto, stats) = run(src, NativeMode::Auto, true);
+        same(&off, &auto, &format!("{what}, auto"));
+        assert_eq!(stats.compiled, 0, "{what}: {stats:?}");
+        assert!(stats.declined > 0, "{what}: {stats:?}");
+        let (always, stats) = run(src, NativeMode::Always, true);
+        same(&off, &always, &format!("{what}, always"));
+        assert!(stats.compiled > 0, "{what}: {stats:?}");
+    }
+    let (off, _) = run(HOOK_FREE_LOOP, NativeMode::Off, true);
+    let (auto, stats) = run(HOOK_FREE_LOOP, NativeMode::Auto, true);
+    same(&off, &auto, "no hooks, auto");
+    assert!(stats.compiled > 0 && stats.entries > 0, "{stats:?}");
 
     let (off, _) = run(SCALAR_LOOP, NativeMode::Off, true);
     let (auto, stats) = run(SCALAR_LOOP, NativeMode::Auto, true);

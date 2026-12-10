@@ -48,6 +48,27 @@ impl Lower<'_, '_> {
         lay.heap.map(|h| (lay, h))
     }
 
+    /// [`heap_layout`] for an instruction whose inline path works on some values only (a copy, a
+    /// drop, an overwrite, a read of a part that is not a scalar, a write of a value whose kind
+    /// the analysis does not know): only where the compiler's types say it would mostly work
+    /// (`Lower::likely`). Elsewhere the instruction is its helper's, which `Worth` charges as a
+    /// call: crediting it as inline would make `auto` compile loops (of strings, of objects whose
+    /// last release runs a hook) that then run slower than the interpreter.
+    pub(super) fn value_layout(&self) -> Option<(Layout, Heap)> {
+        self.heap_layout().filter(|_| self.likely)
+    }
+
+    /// The layout for a read of a part (a field, an element, an unpacked part) into a register:
+    /// [`heap_layout`] when the analysis knows it is a scalar of kind `expected`, otherwise
+    /// [`value_layout`] (a copy of whatever the part is).
+    pub(super) fn part_layout(&self, expected: Option<Kind>) -> Option<(Layout, Heap)> {
+        if expected.is_some() {
+            self.heap_layout()
+        } else {
+            self.value_layout()
+        }
+    }
+
     /// Starts an inline attempt: `slow` (cold) is where every test that fails goes, `done` is
     /// where the attempt and the slow path meet. The caller emits the fast path, then
     /// [`open_slow`], emits the helper's path, then [`close_slow`] and goes on.
