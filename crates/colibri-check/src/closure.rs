@@ -47,7 +47,7 @@ impl FnCtx<'_, '_> {
         for (i, (p, ty)) in c.params.iter().zip(&param_tys).enumerate() {
             // The same rule as for a `fn`: the second one would shadow the first, which could
             // never be used again.
-            if c.params[..i].iter().any(|q| q.name.name == p.name.name) {
+            if p.name.name != "_" && c.params[..i].iter().any(|q| q.name.name == p.name.name) {
                 self.ck.report(Diagnostic::error(
                     format!("the parameter `{}` is declared more than once", p.name.name),
                     p.name.span,

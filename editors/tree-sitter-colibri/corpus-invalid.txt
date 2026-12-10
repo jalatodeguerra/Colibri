@@ -33,6 +33,9 @@ tests/golden/messages/syntax_pub_fn_reserved_name.colibri
 tests/golden/messages/syntax_semicolon_style_fn.colibri
 tests/golden/messages/syntax_single_quoted_string.colibri
 tests/golden/messages/syntax_unclosed_brace.colibri
+tests/golden/messages/syntax_underscore_not_a_field_name.colibri
+tests/golden/messages/syntax_underscore_not_a_value.colibri
+tests/golden/messages/syntax_underscore_parameter_is_not_a_type.colibri
 tests/golden/messages/types_bool_condition_assign.colibri
 tests/golden/methods/error_self_not_first.colibri
 tests/golden/places/error_assign_to_list_call_result.colibri

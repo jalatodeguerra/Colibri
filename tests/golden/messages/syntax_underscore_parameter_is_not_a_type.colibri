@@ -1,0 +1,2 @@
+fn f(a: _) {}  // error: expected a type, found `_`
+fn main() {}

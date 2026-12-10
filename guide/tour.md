@@ -417,6 +417,24 @@ fn main() {
 [0, 10, 20]
 ```
 
+A parameter that the body never reads can be named `_`. The same function or closure may have any
+number of them, and `_` is not a name, so the body cannot use it: `xs.map(fn(_) => 0)`,
+`fn on_event(_: Event) { ... }`.
+
+```colibri
+fn first(a: int, _: int, _: int) -> int => a
+
+fn main() {
+    print(first(1, 2, 3))
+    print([5, 6].map(fn(_) => 0))
+}
+```
+
+```output
+1
+[0, 0]
+```
+
 To capture a class object without keeping it alive (for example, `self` inside a callback stored on
 a field or child object), list it in a `use(...)` clause: `fn() use(weak self) { ... }`. Inside
 the closure, a `weak` capture reads as `T?` (`none` once the object is freed); see
