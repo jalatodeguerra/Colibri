@@ -543,13 +543,11 @@ fn main() {
     let xs: List[int] = []
     let fs: List[float] = []
     let bs: List[bool] = []
-    let ss: List[str] = []
     fill(xs, 5)
     for i in 0..300 {
         xs.push(i)
         fs.push(float(i) * 0.5)
         bs.push(i % 3 == 0)
-        if i % 7 == 0 { ss.push(\"s{i}\") }
     }
     let mut t = 0
     let mut f = 0.0
@@ -561,18 +559,27 @@ fn main() {
         if i < bs.len() && bs[i] { c += 1 }
         if i < bs.len() { bs[i] = !bs[i] }
     }
-    for i in 0..ss.len() { ss[i] = \"t{i}\" }
     let mut lens = 0
     for i in 0..xs.len() { lens += xs[i] - xs.len() }
     print(t)
     print(f)
     print(c)
     print(lens)
-    print(ss.len())
-    print(ss[3])
     print(xs[xs.len() - 1])
     print(fs[10])
     print(bs[2])
+}
+",
+    );
+    assert_eq!(o.panic, None);
+    // A list of strings (not a scalar list: its writes are the helpers').
+    let o = compare_inline(
+        "fn main() {
+    let ss: List[str] = []
+    for i in 0..30 { ss.push(\"s{i}\") }
+    for i in 0..ss.len() { ss[i] = \"t{i}\" }
+    print(ss.len())
+    print(ss[3])
 }
 ",
     );
