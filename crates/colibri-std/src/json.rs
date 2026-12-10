@@ -18,6 +18,9 @@
 //! | `enum`, variant without data | the variant name as a string |
 //! | `enum`, variant with data | `{"Name": payload}`: the payload itself for one positional value, an array for several, an object of the named fields for `Name(a: int, b: int)` |
 //!
+//! `decode` ignores a key that the type does not have. `decode_strict[T]` is the same function
+//! with such a key (in a struct or in the fields of an enum variant) a `Mismatch` that names it.
+//!
 //! Generic structs and enums (`Boxed[int]`, `Result[int]`) are written the same way as the
 //! plain ones and read back by `decode[Boxed[int]]`, with the type arguments of the call put in
 //! for the parameters (`{"Full": 3}`, `{"ok": 1}`, `{"err": ..}`).
@@ -776,6 +779,8 @@ struct Decoder<'a, 'b> {
     /// Set by the failure of a type json cannot read at all, as opposed to a document that
     /// does not fit a type it can.
     unsupported: bool,
+    /// `decode_strict`: an object with a key that the type does not have is a mismatch.
+    strict: bool,
 }
 
 fn found(json: &Json) -> String {
@@ -841,6 +846,43 @@ impl Decoder<'_, '_> {
     fn unsupported(&mut self, message: String) -> String {
         self.unsupported = true;
         message
+    }
+
+    /// In strict mode, the first key of `entries` that none of `fields` reads: a message that
+    /// names it, the nearest field when one is close, and where it is.
+    fn unknown_key(
+        &self,
+        entries: &[(String, Json)],
+        fields: &[colibri_runtime::reflect::FieldDef],
+        at: &At<'_>,
+        what: &str,
+    ) -> Result<(), String> {
+        if !self.strict {
+            return Ok(());
+        }
+        let known = |k: &str| fields.iter().any(|f| !f.skip && f.key() == k);
+        let Some((key, _)) = entries.iter().find(|(k, _)| !known(k)) else {
+            return Ok(());
+        };
+        let mut message = format!("json: at `{at}`: unknown key `{key}` for {what}");
+        let near = fields
+            .iter()
+            .filter(|f| !f.skip)
+            .map(|f| (crate::args::distance(key, f.key()), f.key()))
+            .filter(|(d, k)| *d <= 2 && *d * 2 <= key.chars().count().max(k.chars().count()))
+            .min();
+        match near {
+            Some((_, k)) => message.push_str(&format!(" (did you mean `{k}`?)")),
+            None => {
+                let names: Vec<&str> = fields
+                    .iter()
+                    .filter(|f| !f.skip)
+                    .map(colibri_runtime::reflect::FieldDef::key)
+                    .collect();
+                message.push_str(&format!(" (its keys: {})", names.join(", ")));
+            }
+        }
+        Err(message)
     }
 
     fn mismatch<T>(&self, at: &At<'_>, expected: &str, got: &Json) -> Result<T, String> {
@@ -1052,6 +1094,12 @@ impl Decoder<'_, '_> {
                             payload,
                         );
                     };
+                    self.unknown_key(
+                        fields,
+                        &variant.fields,
+                        &here,
+                        &format!("the variant `{name}` of `{}`", def.display_name()),
+                    )?;
                     for field in &variant.fields {
                         match fields.iter().find(|(k, _)| *k == field.name) {
                             Some((_, v)) => {
@@ -1160,6 +1208,12 @@ impl Decoder<'_, '_> {
                         json,
                     );
                 };
+                self.unknown_key(
+                    entries,
+                    fields,
+                    at,
+                    &format!("`{}`", def.display_name()),
+                )?;
                 let mut values = Vec::with_capacity(fields.len());
                 for field in fields {
                     let key = field.key();
@@ -1221,7 +1275,7 @@ impl Decoder<'_, '_> {
     }
 }
 
-fn decode(cx: &mut Ctx, text: &str) -> Result<Value, TypedError> {
+fn decode(cx: &mut Ctx, text: &str, strict: bool) -> Result<Value, TypedError> {
     // The parsed document and the value made of it take several times the text.
     cx.reserve_memory(text.len().saturating_mul(4));
     let json = Parser {
@@ -1231,7 +1285,7 @@ fn decode(cx: &mut Ctx, text: &str) -> Result<Value, TypedError> {
     }
     .document()
     .map_err(|m| Kind::Syntax.error(m))?;
-    decode_json(cx, &json).map_err(|(unsupported, m)| {
+    decode_json(cx, &json, strict).map_err(|(unsupported, m)| {
         if unsupported {
             Kind::Unsupported.error(m)
         } else {
@@ -1242,7 +1296,7 @@ fn decode(cx: &mut Ctx, text: &str) -> Result<Value, TypedError> {
 
 /// Reads a parsed document as the type of the running call's type argument. `Err` is whether
 /// the type cannot be read at all, and the message.
-fn decode_json(cx: &mut Ctx, json: &Json) -> Result<Value, (bool, String)> {
+fn decode_json(cx: &mut Ctx, json: &Json, strict: bool) -> Result<Value, (bool, String)> {
     let Some(ty) = cx.type_args().first().cloned() else {
         return Err((
             true,
@@ -1253,6 +1307,7 @@ fn decode_json(cx: &mut Ctx, json: &Json) -> Result<Value, (bool, String)> {
         defs: cx.type_defs_shared(),
         cx,
         unsupported: false,
+        strict,
     };
     decoder
         .decode(json, &ty, &At::ROOT)
@@ -1261,9 +1316,13 @@ fn decode_json(cx: &mut Ctx, json: &Json) -> Result<Value, (bool, String)> {
 
 /// What other formats (`toml`) use to share this decoder: an untyped tree read as the type of
 /// the call's type argument, with the same field rules, defaults and messages as `json.decode`.
-pub(crate) fn decode_tree(cx: &mut Ctx, tree: &Jv) -> Result<Value, (bool, String)> {
+pub(crate) fn decode_tree(
+    cx: &mut Ctx,
+    tree: &Jv,
+    strict: bool,
+) -> Result<Value, (bool, String)> {
     let json = tree.to_json(node_cap(cx)).map_err(|m| (true, m))?;
-    decode_json(cx, &json)
+    decode_json(cx, &json, strict)
 }
 
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
@@ -1298,7 +1357,13 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     )?;
     // fn decode[T](text: str) -> Result[T]: the type comes from the call (`json.decode[Player](text)`).
     m.register_fn_named("decode", ["text"], |cx: &mut Ctx, text: String| {
-        decode(cx, &text)
+        decode(cx, &text, false)
+    })?
+    .typed()?;
+    // fn decode_strict[T](text: str) -> Result[T]: like `decode`, but a key the type does not
+    // have is a `Mismatch` instead of being dropped.
+    m.register_fn_named("decode_strict", ["text"], |cx: &mut Ctx, text: String| {
+        decode(cx, &text, true)
     })?
     .typed()?;
     // fn schema[T]() -> Value: the JSON Schema of `T`, as `json.schema[Player]()`.

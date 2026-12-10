@@ -680,6 +680,10 @@ const JSON: Table = &[
         "decode",
         "Reads JSON text as a value of the type `T`: `json.decode[Config](text)`. A field that is missing is `none` for an optional one and its default if it has one, and an error otherwise. `T` may be a type parameter of the generic function that calls `decode`: `fn read[T](text: str) -> Result[T] => json.decode[T](text)` reads the type its caller chose, `read[Config](text)`, however many generic functions, methods, closures or function values are between the two. Only a method that an interface calls (`impl Loader for Holder[T]`, or through a value of the interface) has no caller to learn `T` from, and `decode[T]` there is an error.",
     ),
+    (
+        "decode_strict",
+        "Like `decode`, but a key that the type does not have is an `Error.Mismatch` instead of being dropped, so a misspelt key in a config file is found: `json.decode_strict[Config](text)`. The error gives the key, the place (`$.server`, `$.items[2]`), and the key it may be a typo of, or the keys the type has. A key counts as known under its `@rename` name, and a `@skip` field has none. The keys of a `Map` and the content of a `json.Value` field are not checked.",
+    ),
 ];
 
 const REGEX: Table = &[
@@ -1718,6 +1722,10 @@ const TOML: Table = &[
     (
         "decode",
         "Reads TOML text as a value of the type `T`, with the rules of `json.decode`: `toml.decode[Config](text)`.",
+    ),
+    (
+        "decode_strict",
+        "Like `decode`, but a key that the type does not have is an `Error.Mismatch` instead of being ignored, as for `json.decode_strict`: `toml.decode_strict[Config](text)`.",
     ),
     (
         "encode",

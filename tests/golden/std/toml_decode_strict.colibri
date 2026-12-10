@@ -1,0 +1,26 @@
+// `toml.decode_strict` refuses a key that the type does not have, like `json.decode_strict`.
+import toml
+
+struct Cfg {
+    timeout: float = 1.0,
+    retries: int = 3,
+}
+struct Outer {
+    name: str,
+    inner: Cfg,
+    many: List[Cfg] = [],
+}
+
+fn main() {
+    print(toml.decode[Cfg]("timout = 5\nretries = 2\n"))
+    print(toml.decode_strict[Cfg]("timout = 5\nretries = 2\n"))
+    print(toml.decode_strict[Cfg]("timeout = 2.0\n"))
+    print(toml.decode_strict[Outer]("name = \"a\"\n[inner]\nretries = 1\n[[many]]\ntimeout = 2.0\nextra = 1\n"))
+    print(toml.decode_strict[Outer]("name = \"a\"\nother = 1\n[inner]\n"))
+}
+
+// expect: ok(Cfg { timeout: 1.0, retries: 2 })
+// expect: err(toml: at `$`: unknown key `timout` for `Cfg` (did you mean `timeout`?))
+// expect: ok(Cfg { timeout: 2.0, retries: 3 })
+// expect: err(toml: at `$.many[0]`: unknown key `extra` for `Cfg` (its keys: timeout, retries))
+// expect: err(toml: at `$`: unknown key `other` for `Outer` (its keys: name, inner, many))
