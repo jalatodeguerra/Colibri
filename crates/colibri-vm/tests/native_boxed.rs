@@ -371,21 +371,26 @@ fn a_list_changed_while_native_code_iterates_it_is_refused_like_in_the_interpret
         "xs.insert(0, x)",
         "xs.reverse()",
     ] {
-        let src = format!(
-            "fn main() {{
+        // Once in the middle of the loop (a branch: cold, so the helpers'), and in the body itself
+        // (hot: the inline write is compiled, and its own look at the guard is what refuses).
+        for at in ["if x == 50 { {change} }", "{change}"] {
+            let at = at.replace("{change}", change);
+            let src = format!(
+                "fn main() {{
     let xs: List[int] = []
     for i in 0..60 {{ xs.push(i) }}
     let mut k = 0
     for x in xs {{
         k += x
-        if x == 50 {{ {change} }}
+        {at}
     }}
     print(k)
 }}
 "
-        );
-        let o = compare_inline(&src);
-        assert!(o.panic.is_some(), "{change}: {:?}", o.stdout);
+            );
+            let o = compare_inline(&src);
+            assert!(o.panic.is_some(), "{change} ({at}): {:?}", o.stdout);
+        }
     }
 }
 
@@ -641,33 +646,51 @@ fn link(n: int) -> Tok? {
     return head
 }
 fn main() {
-    let a = mk(1)
-    let b = a
-    let c = b
-    print(\"copies {a.id} {b.id} {c.id}\")
-    let mut d = mk(2)
-    let w = Watch { who: d }
-    d = mk(3)
-    print(\"replaced {w.who.is_none()} {d.id}\")
-    let mut chain = link(4)
-    let mut seen = 0
-    while let some(t) = chain {
-        seen += t.id
-        chain = t.next
+    for round in 0..3 {
+        print(\"round {round}\")
+        let a = mk(1)
+        let b = a
+        let c = b
+        print(\"copies {a.id} {b.id} {c.id}\")
+        let mut d = mk(2)
+        let w = Watch { who: d }
+        d = mk(3)
+        print(\"replaced {w.who.is_none()} {d.id}\")
+        let mut chain = link(4)
+        let mut seen = 0
+        while let some(t) = chain {
+            seen += t.id
+            chain = t.next
+        }
+        print(\"walked {seen}\")
+        let e = mk(5)
+        let f: Tok? = some(e)
+        if let some(g) = f { print(\"unpacked {g.id}\") }
+        let xs: List[Tok] = []
+        for i in 0..3 { xs.push(mk(10 + i)) }
+        let first = xs[0]
+        xs[0] = mk(20)
+        print(\"list {first.id} {xs[0].id}\")
+        let keep = xs[1]
+        print(\"end {keep.id}\")
+        let hold = Tok { id: 30, next: some(mk(31)) }
+        for i in 0..3 {
+            hold.next = none
+            print(\"cleared {i}\")
+        }
+        let slots: List[Tok?] = []
+        for i in 0..3 { slots.push(some(mk(40 + i))) }
+        for i in 0..3 {
+            slots[i] = none
+            print(\"slot {i}\")
+        }
     }
-    print(\"walked {seen}\")
-    let e = mk(5)
-    let f: Tok? = some(e)
-    if let some(g) = f { print(\"unpacked {g.id}\") }
-    let xs: List[Tok] = []
-    for i in 0..3 { xs.push(mk(10 + i)) }
-    let first = xs[0]
-    xs[0] = mk(20)
-    print(\"list {first.id} {xs[0].id}\")
-    let keep = xs[1]
-    print(\"end {keep.id}\")
 }
 ",
     );
     assert_eq!(o.panic, None);
+    // The program also overwrites a field that holds an object by `none`, and an element of a list
+    // of options by `none`, in loops: the object let go has its hook run (by the helper).
+    assert!(o.stdout.contains("drop 31"), "{:?}", o.stdout);
+    assert!(o.stdout.contains("drop 42"), "{:?}", o.stdout);
 }
