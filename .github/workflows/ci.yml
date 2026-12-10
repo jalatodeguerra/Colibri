@@ -166,7 +166,7 @@ jobs:
       # machine code, since Miri cannot run it. About two minutes under Miri. The helpers' own unit
       # tests (`native::helpers::tests`) take seconds. `native::leaf_lower::standin` is the glue around a
       # compiled leaf loop (its buffers and `set_len`), with Rust for the loop.
-      - run: "cargo miri test -p colibri-vm --features native --lib -- native::driver native::helpers::tests native::leaf_lower::standin"
+      - run: "cargo miri test -p colibri-vm --features native --lib -- native::driver native::helpers::tests native::leaf_lower::standin native::layout"
 
   # AddressSanitizer and ThreadSanitizer on unsafe/FFI/allocator/concurrency-sensitive crates.
   # 30 minutes: the leaf budget sweep (tests/leaf.rs) grew with #228 and the job now takes

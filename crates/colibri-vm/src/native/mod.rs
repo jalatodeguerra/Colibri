@@ -35,6 +35,7 @@ mod helpers;
 mod jit;
 #[cfg(windows)]
 mod jit_win;
+pub(crate) mod layout;
 pub(crate) mod leaf_lower;
 mod lower;
 
@@ -203,6 +204,24 @@ pub(crate) struct NativeCtx {
     /// The window base of the frame an activation began in (its first, a real frame), for code that
     /// was not entered through the scalar entry.
     pub entry_base: u64,
+    /// The start of the register file (`fiber.regs`), for code that reads and writes registers in
+    /// memory inline: register `r` of the frame whose window starts at `base` is the `Value` at
+    /// `regs_ptr + (base + r) * 24`. The file moves when a frame is pushed (it grows), so this is
+    /// made again after every helper (`guarded`, `refresh_limit`), and compiled code loads it at
+    /// every access and never keeps it across a call.
+    pub regs_ptr: *mut Value,
+    /// The element buffer of one list that is held (iterated, or frozen), so that `ForListNext`
+    /// reads its elements without a call: the identity of the list (the word of its `Value` that
+    /// [`layout`] names, 0 for none), the buffer's start and its length. Set by `rt_hold_iter`
+    /// (and by `rt_for_list_next` when it finds the list held and not noted), cleared by every
+    /// `rt_unhold`; compiled code uses it only for a list register whose word is this one. See
+    /// `ListObj::buffer` for why the pair stays true while the list is held.
+    pub held_word: u64,
+    pub held_ptr: *const Value,
+    pub held_len: u64,
+    /// Whether the layout of `Value` was probed and is the one assumed (`layout::get`): the
+    /// helpers read the word of a list only then.
+    pub layout_ok: bool,
     pub scratch: [MaybeUninit<i64>; SCRATCH],
     // Rust only from here on.
     /// The buffer of the records (`rec_buf` points into it).
@@ -257,6 +276,8 @@ impl NativeCtx {
             colibri_core::mem::unaccounted(|| recs.resize(REC_START, NativeRec::default()));
         }
         let rec_buf = recs.as_mut_ptr();
+        // Before the context takes its pointer to the fiber, for the same reason.
+        let regs_ptr = fiber.regs.as_mut_ptr();
         let mut ctx = NativeCtx {
             left,
             rec_buf,
@@ -264,6 +285,11 @@ impl NativeCtx {
             rec_limit: rec_buf,
             regs_len: 0,
             entry_base: 0,
+            regs_ptr,
+            held_word: 0,
+            held_ptr: std::ptr::null(),
+            held_len: 0,
+            layout_ok: layout::get().is_some(),
             recs,
             hooks_pending,
             machine: machine_ptr,
@@ -567,6 +593,10 @@ pub(crate) struct NativeState {
     /// Whether `auto` leaves a chunk to the interpreter when compiled code would not be faster
     /// (see `lower::Worth`). On unless a test that is about something else turns it off.
     pub cost_gate: bool,
+    /// Whether compiled code reads and writes registers in memory (tags, scalar payloads, the
+    /// buffer of a held list) inline. On, unless a test turns it off to compare with the helpers
+    /// (`set_native_inline`); it is also off when the layout probe failed (`layout::get`).
+    pub inline: bool,
     /// The scalar entries of the functions of the loaded program, by function number, filled as
     /// calls ask for them (`Machine::fast_fill`) and emptied when the program changes.
     pub fast: Vec<FastSlot>,
@@ -683,6 +713,7 @@ impl NativeState {
             full: false,
             last_decline: None,
             cost_gate: true,
+            inline: true,
             fast: Vec::new(),
             fast_gen: 0,
             stats: NativeStats::default(),
@@ -778,6 +809,13 @@ impl Machine {
     /// `native` feature this module is not built and the mode does nothing.
     pub fn set_native(&mut self, mode: NativeMode) {
         self.native.mode = mode;
+    }
+
+    /// Turns inline access to registers in memory off (`false`) or on, for code compiled from now
+    /// on: the helpers alone must give the same results (tests compare the two).
+    #[doc(hidden)]
+    pub fn set_native_inline(&mut self, on: bool) {
+        self.native.inline = on;
     }
 
     /// Turns the cost model of `auto` off (`false`) or on: tests of the hotness path use programs
@@ -1077,6 +1115,9 @@ impl Machine {
                     &sigs,
                     fast.as_ref(),
                     instr,
+                    // The layout of `Value` that inline access to registers in memory needs;
+                    // none, and every such access is a helper's.
+                    layout::get().filter(|_| self.native.inline),
                     self.native.mode == NativeMode::Auto && self.native.cost_gate,
                 )
             }))
@@ -1254,6 +1295,19 @@ pub(crate) fn activate(ctx: &mut NativeCtx, code: &NativeCode, entry: u32) -> u3
     let frame_idx = unsafe { (*ctx.fiber).frames.len() - 1 };
     // SAFETY: as above.
     ctx.entry_base = u64::from(unsafe { &*ctx.fiber }.frames[frame_idx].base);
+    // Compiled code reads and writes the registers of its frame in memory without a bounds check
+    // (`lower.rs`, `reg_addr`): the window is there, as every frame push makes it, and the file
+    // never shrinks while native code runs. Checked once per activation, in every build; a callee
+    // entered through the scalar entry has its window checked by the push (`rt_push`).
+    {
+        // SAFETY: as above.
+        let fiber = unsafe { &*ctx.fiber };
+        let frame = &fiber.frames[frame_idx];
+        assert!(
+            frame.base as usize + usize::from(frame.chunk.nregs) <= fiber.regs.len(),
+            "native code entered a frame whose registers are not all in the register file"
+        );
+    }
     let status = (code.func)(std::ptr::from_mut(ctx), entry, 0, 0, 0);
     if status == RETURNED {
         return RETURNED;
