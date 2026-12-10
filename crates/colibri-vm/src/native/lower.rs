@@ -35,6 +35,8 @@ use crate::native::jit::JitHandle;
 use colibri_check::hir::{CmpOp, Lit, Operand};
 use colibri_core::value::Value as CoValue;
 
+mod inline;
+
 /// Why a chunk is not compiled.
 #[derive(Debug)]
 pub(crate) enum Declined {
@@ -1264,6 +1266,16 @@ impl<'a, 'b> Lower<'a, 'b> {
                             self.b.switch_to_block(slow);
                             done
                         });
+                        // A copy of a plain scalar or of a counted `Rc` is a bit copy and a count up.
+                        let counted = self.heap_layout().filter(|_| !is_move).map(|(lay, h)| {
+                            let fork = self.fork();
+                            let frame = self.frame_addr(&lay);
+                            let (to, from) =
+                                (self.reg_in(&lay, frame, d), self.reg_in(&lay, frame, s));
+                            self.dup_into((&lay, &h), from, to, fork.slow);
+                            self.open_slow(&fork);
+                            fork
+                        });
                         let ctx = self.ctx;
                         let dr = self.iconst(I32, i64::from(d));
                         let sr = self.iconst(I32, i64::from(s));
@@ -1280,6 +1292,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                             self.b.ins().jump(done, &[]);
                             self.b.switch_to_block(done);
                             self.inline_ops += 1;
+                        }
+                        if let Some(fork) = counted {
+                            self.close_slow(&fork);
                         }
                     }
                 }
@@ -1315,6 +1330,17 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let v = self.payload(s, kind);
                         self.def_payload(l, kind, v);
                     } else {
+                        // What the local held is let go inline when that is a plain scalar or a
+                        // reference that is not the last (the protocol of `inline.rs`).
+                        let fork = self.heap_layout().map(|(lay, h)| {
+                            let fork = self.fork();
+                            let frame = self.frame_addr(&lay);
+                            let (to, from) =
+                                (self.reg_in(&lay, frame, l), self.reg_in(&lay, frame, s));
+                            self.store_local_inline((&lay, &h), (to, from), fork.slow);
+                            self.open_slow(&fork);
+                            fork
+                        });
                         self.store_budget();
                         let ctx = self.ctx;
                         let lr = self.iconst(I32, i64::from(l));
@@ -1329,6 +1355,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                         self.load_budget();
                         let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
                         self.guard(bad, pc, pre, true);
+                        if let Some(fork) = fork {
+                            self.close_slow(&fork);
+                        }
                     }
                 }
             }
@@ -1351,6 +1380,16 @@ impl<'a, 'b> Lower<'a, 'b> {
                 }
             }
             Op::ListLen { d, l } | Op::StrLen { d, s: l } => {
+                let fork = self
+                    .heap_layout()
+                    .filter(|_| matches!(op, Op::ListLen { .. }))
+                    .map(|(lay, h)| {
+                        let fork = self.fork();
+                        let len = self.list_len_inline((&lay, &h), l, fork.slow);
+                        self.def_i(d, len);
+                        self.open_slow(&fork);
+                        fork
+                    });
                 let ctx = self.ctx;
                 let reg = self.iconst(I32, i64::from(l));
                 let func = if matches!(op, Op::ListLen { .. }) {
@@ -1363,10 +1402,22 @@ impl<'a, 'b> Lower<'a, 'b> {
                 self.guard(bad, pc, pre, true);
                 let len = self.load_scratch(0);
                 self.def_i(d, len);
+                if let Some(fork) = fork {
+                    self.close_slow(&fork);
+                }
             }
             Op::ListGetAt { d, l, i } => {
                 let expected = self.an.infer_dst_kind(pc, d);
                 let idx = self.use_i(i);
+                let fork = self.heap_layout().map(|(lay, h)| {
+                    let fork = self.fork();
+                    let bits = self.list_get_inline((&lay, &h), (l, idx, d), expected, fork.slow);
+                    if let (Some(k), Some(bits)) = (expected, bits) {
+                        self.def_payload(d, k, bits);
+                    }
+                    self.open_slow(&fork);
+                    fork
+                });
                 let ctx = self.ctx;
                 let lr = self.iconst(I32, i64::from(l));
                 let dr = self.iconst(I32, i64::from(d));
@@ -1383,63 +1434,62 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let bits = self.load_scratch(0);
                     self.def_payload(d, k, bits);
                 }
+                if let Some(fork) = fork {
+                    self.close_slow(&fork);
+                }
             }
             Op::ListSetAt { l, i, v } => {
-                self.store_budget();
-                let idx = self.use_i(i);
-                let ctx = self.ctx;
-                let lr = self.iconst(I32, i64::from(l));
-                let pcv = self.iconst(I32, pc as i64);
-                let v_kind = pre
-                    .get(v)
-                    .kind()
-                    .or_else(|| step.loads.iter().find(|x| x.0 == v).map(|x| x.1));
-                let ok = if let Some(k) = v_kind {
-                    let bits = self.payload(v, k);
-                    let kv = self.iconst(I32, k as i64);
-                    self.helper(
-                        self.sigs.list_set,
-                        helpers::rt_list_set_at as *const () as usize,
-                        &[ctx, lr, idx, kv, bits, pcv],
-                    )
+                if let Some((lay, h)) = self.heap_layout() {
+                    let idx = self.use_i(i);
+                    let v_kind = pre
+                        .get(v)
+                        .kind()
+                        .or_else(|| step.loads.iter().find(|x| x.0 == v).map(|x| x.1));
+                    let value = match v_kind {
+                        Some(k) => Ok((k, self.payload(v, k))),
+                        None => Err(v),
+                    };
+                    let fork = self.fork();
+                    self.list_set_inline((&lay, &h), (l, idx), value, fork.slow);
+                    self.open_slow(&fork);
+                    self.list_set_slow(pc, pre, step, (l, i, v));
+                    self.close_slow(&fork);
                 } else {
-                    let vr = self.iconst(I32, i64::from(v));
-                    self.helper(
-                        self.sigs.list_set_mem,
-                        helpers::rt_list_set_at_mem as *const () as usize,
-                        &[ctx, lr, idx, vr, pcv],
-                    )
-                };
-                self.load_budget();
-                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
-                self.guard(bad, pc, pre, true);
+                    self.list_set_slow(pc, pre, step, (l, i, v));
+                }
             }
             Op::ListPush { l, v } | Op::ListPushMove { l, v } => {
-                let ctx = self.ctx;
-                let lr = self.iconst(I32, i64::from(l));
-                let ok = if let Some(k) = pre.get(v).kind() {
-                    let bits = self.payload(v, k);
-                    let kv = self.iconst(I32, k as i64);
-                    let base = self.b.use_var(self.basev);
-                    self.helper(
-                        self.sigs.list_push_b,
-                        helpers::rt_list_push as *const () as usize,
-                        &[ctx, lr, kv, bits, base],
-                    )
-                } else {
-                    let vr = self.iconst(I32, i64::from(v));
-                    let func = if matches!(op, Op::ListPushMove { .. }) {
-                        helpers::rt_list_push_move_mem as *const () as usize
-                    } else {
-                        helpers::rt_list_push_mem as *const () as usize
-                    };
-                    self.helper(self.sigs.load, func, &[ctx, lr, vr])
+                let fork = match (self.heap_layout(), pre.get(v).kind()) {
+                    (Some((lay, h)), Some(k)) => {
+                        let bits = self.payload(v, k);
+                        let fork = self.fork();
+                        self.list_push_inline((&lay, &h), l, (k, bits), fork.slow);
+                        self.open_slow(&fork);
+                        Some(fork)
+                    }
+                    _ => None,
                 };
-                let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
-                self.guard(bad, pc, pre, true);
+                self.list_push_slow(pc, pre, op, (l, v));
+                if let Some(fork) = fork {
+                    self.close_slow(&fork);
+                }
             }
             Op::GetField { d, s, idx } | Op::ObjGet { d, o: s, idx } => {
                 let expected = self.an.infer_dst_kind(pc, d);
+                // A class object's field is read in place; a struct's is the helper's.
+                let fork = self
+                    .heap_layout()
+                    .filter(|_| matches!(op, Op::ObjGet { .. }))
+                    .map(|(lay, h)| {
+                        let fork = self.fork();
+                        let bits =
+                            self.obj_get_inline((&lay, &h), (s, idx, d), expected, fork.slow);
+                        if let (Some(k), Some(bits)) = (expected, bits) {
+                            self.def_payload(d, k, bits);
+                        }
+                        self.open_slow(&fork);
+                        fork
+                    });
                 let ctx = self.ctx;
                 let sr = self.iconst(I32, i64::from(s));
                 let fi = self.iconst(I32, i64::from(idx));
@@ -1457,6 +1507,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                 if let Some(k) = expected {
                     let bits = self.load_scratch(0);
                     self.def_payload(d, k, bits);
+                }
+                if let Some(fork) = fork {
+                    self.close_slow(&fork);
                 }
             }
             Op::GetPath { d, s, site } => {
@@ -1481,6 +1534,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             }
             Op::Unpack { d, s, i } => {
                 let expected = self.an.infer_dst_kind(pc, d);
+                let fork = self.unpack_fast((s, i, d), expected);
                 let ctx = self.ctx;
                 let sr = self.iconst(I32, i64::from(s));
                 let iv = self.iconst(I32, i64::from(i));
@@ -1498,9 +1552,13 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let bits = self.load_scratch(0);
                     self.def_payload(d, k, bits);
                 }
+                if let Some(fork) = fork {
+                    self.close_slow(&fork);
+                }
             }
             Op::UnpackMove { l, s, i } => {
                 let expected = self.an.infer_dst_kind(pc + 1, l);
+                let fork = self.unpack_fast((s, i, l), expected);
                 let ctx = self.ctx;
                 let sr = self.iconst(I32, i64::from(s));
                 let iv = self.iconst(I32, i64::from(i));
@@ -1517,6 +1575,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                 if let Some(k) = expected {
                     let bits = self.load_scratch(0);
                     self.def_payload(l, k, bits);
+                }
+                if let Some(fork) = fork {
+                    self.close_slow(&fork);
                 }
                 let next = self.block(pc + 2);
                 self.b.ins().jump(next, &[]);
@@ -1599,6 +1660,15 @@ impl<'a, 'b> Lower<'a, 'b> {
                     .place_field_idx(pc)
                     .expect("PlaceGet field index checked by analysis");
                 let expected = self.an.infer_dst_kind(pc + 1, d);
+                let fork = self.heap_layout().map(|(lay, h)| {
+                    let fork = self.fork();
+                    let bits = self.obj_get_inline((&lay, &h), (a, idx, d), expected, fork.slow);
+                    if let (Some(k), Some(bits)) = (expected, bits) {
+                        self.def_payload(d, k, bits);
+                    }
+                    self.open_slow(&fork);
+                    fork
+                });
                 let ctx = self.ctx;
                 let ar = self.iconst(I32, i64::from(a));
                 let fi = self.iconst(I32, i64::from(idx));
@@ -1615,6 +1685,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                     let bits = self.load_scratch(0);
                     self.def_payload(d, k, bits);
                 }
+                if let Some(fork) = fork {
+                    self.close_slow(&fork);
+                }
                 let next = self.block(pc + 2);
                 self.b.ins().jump(next, &[]);
                 return false;
@@ -1624,6 +1697,16 @@ impl<'a, 'b> Lower<'a, 'b> {
                     .an
                     .place_field_idx(pc)
                     .expect("PlaceSet field index checked by analysis");
+                let fork = self.heap_layout().map(|(lay, h)| {
+                    let value = match pre.get(v).kind() {
+                        Some(k) => Ok((k, self.payload(v, k))),
+                        None => Err(v),
+                    };
+                    let fork = self.fork();
+                    self.obj_set_inline((&lay, &h), (a, idx), value, fork.slow);
+                    self.open_slow(&fork);
+                    fork
+                });
                 self.store_budget();
                 let ctx = self.ctx;
                 let ar = self.iconst(I32, i64::from(a));
@@ -1648,6 +1731,9 @@ impl<'a, 'b> Lower<'a, 'b> {
                 self.load_budget();
                 let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
                 self.guard(bad, pc, pre, true);
+                if let Some(fork) = fork {
+                    self.close_slow(&fork);
+                }
                 let next = self.block(pc + 2);
                 self.b.ins().jump(next, &[]);
                 return false;
@@ -2482,6 +2568,81 @@ impl<'a, 'b> Lower<'a, 'b> {
         true
     }
 
+    /// The inline attempt of `Unpack` and `UnpackMove` (`inline.rs`), with its slow path opened;
+    /// the caller emits the helper and closes it.
+    fn unpack_fast(
+        &mut self,
+        (s, i, d): (Reg, u16, Reg),
+        expected: Option<Kind>,
+    ) -> Option<inline::Fork> {
+        let (lay, h) = self.heap_layout()?;
+        let fork = self.fork();
+        let bits = self.unpack_inline((&lay, &h), (s, i, d), expected, fork.slow);
+        if let (Some(k), Some(bits)) = (expected, bits) {
+            self.def_payload(d, k, bits);
+        }
+        self.open_slow(&fork);
+        Some(fork)
+    }
+
+    /// The helper's `ListSetAt`: also the slow path of the inline one.
+    fn list_set_slow(&mut self, pc: usize, pre: &State, step: &Step, (l, i, v): (Reg, Reg, Reg)) {
+        self.store_budget();
+        let idx = self.use_i(i);
+        let ctx = self.ctx;
+        let lr = self.iconst(I32, i64::from(l));
+        let pcv = self.iconst(I32, pc as i64);
+        let v_kind = pre
+            .get(v)
+            .kind()
+            .or_else(|| step.loads.iter().find(|x| x.0 == v).map(|x| x.1));
+        let ok = if let Some(k) = v_kind {
+            let bits = self.payload(v, k);
+            let kv = self.iconst(I32, k as i64);
+            self.helper(
+                self.sigs.list_set,
+                helpers::rt_list_set_at as *const () as usize,
+                &[ctx, lr, idx, kv, bits, pcv],
+            )
+        } else {
+            let vr = self.iconst(I32, i64::from(v));
+            self.helper(
+                self.sigs.list_set_mem,
+                helpers::rt_list_set_at_mem as *const () as usize,
+                &[ctx, lr, idx, vr, pcv],
+            )
+        };
+        self.load_budget();
+        let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+        self.guard(bad, pc, pre, true);
+    }
+
+    /// The helper's `ListPush` and `ListPushMove`: also the slow path of the inline one.
+    fn list_push_slow(&mut self, pc: usize, pre: &State, op: Op, (l, v): (Reg, Reg)) {
+        let ctx = self.ctx;
+        let lr = self.iconst(I32, i64::from(l));
+        let ok = if let Some(k) = pre.get(v).kind() {
+            let bits = self.payload(v, k);
+            let kv = self.iconst(I32, k as i64);
+            let base = self.b.use_var(self.basev);
+            self.helper(
+                self.sigs.list_push_b,
+                helpers::rt_list_push as *const () as usize,
+                &[ctx, lr, kv, bits, base],
+            )
+        } else {
+            let vr = self.iconst(I32, i64::from(v));
+            let func = if matches!(op, Op::ListPushMove { .. }) {
+                helpers::rt_list_push_move_mem as *const () as usize
+            } else {
+                helpers::rt_list_push_mem as *const () as usize
+            };
+            self.helper(self.sigs.load, func, &[ctx, lr, vr])
+        };
+        let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
+        self.guard(bad, pc, pre, true);
+    }
+
     /// Flushes dirty scalar `r0` to `fiber.regs[base + 0]` before returning when the chunk may
     /// write back `r0` to its caller (`mut self` or mutable first parameter).
     fn flush_r0_before_return(&mut self, pre: &State) {
@@ -2559,6 +2720,15 @@ impl<'a, 'b> Lower<'a, 'b> {
         if pre.get(r).kind().is_some() {
             return;
         }
+        // A plain scalar, or a reference that is not the last, is let go inline.
+        let fork = self.heap_layout().map(|(lay, h)| {
+            let fork = self.fork();
+            let frame = self.frame_addr(&lay);
+            let at = self.reg_in(&lay, frame, r);
+            self.drop_inline((&lay, &h), at, fork.slow);
+            self.open_slow(&fork);
+            fork
+        });
         self.store_budget();
         let ctx = self.ctx;
         let reg = self.iconst(I32, i64::from(r));
@@ -2572,6 +2742,9 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.load_budget();
         let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
         self.guard(bad, pc, pre, true);
+        if let Some(fork) = fork {
+            self.close_slow(&fork);
+        }
     }
 
     /// The statement-end check for panics of `Drop` hooks: native code cannot make one, so only

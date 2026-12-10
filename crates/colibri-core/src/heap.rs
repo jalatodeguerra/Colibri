@@ -164,7 +164,10 @@ mod freeze_tests {
 /// added that nothing releases, so `check` fails for every write through the one comparison it
 /// always made, and only the failure path looks at the `FROZEN` bit that says why.
 #[derive(Debug)]
+#[repr(C)]
 pub struct Guard {
+    /// First, at offset 0, with `places` right after it: the layout contract reads both at once
+    /// (`value::layout::GUARD_HELD`). Their sum of bits is zero exactly when [`Guard::check`] passes.
     iterations: Cell<u32>,
     places: Cell<u32>,
     /// The display text of the most recent place, for the message.
@@ -356,6 +359,17 @@ pub struct ListObj {
 /// Where the list body is in a `ListObj`: at its start (a contract, `value::layout`).
 #[cfg(target_pointer_width = "64")]
 pub(crate) const LIST_BODY: usize = std::mem::offset_of!(ListObj, body);
+
+/// Where the `Rc<Guard>` of a `ListObj` is, and where a guard keeps what says it is held (a
+/// contract, `value::layout`).
+#[cfg(target_pointer_width = "64")]
+pub(crate) mod guard_offsets {
+    use super::{Guard, ListObj};
+    use std::mem::offset_of;
+    pub(crate) const LIST_GUARD: usize = offset_of!(ListObj, guard);
+    pub(crate) const ITERATIONS: usize = offset_of!(Guard, iterations);
+    pub(crate) const PLACES: usize = offset_of!(Guard, places);
+}
 
 impl ListObj {
     #[inline]
@@ -1181,6 +1195,14 @@ impl ClassObj {
         self.len.set(0);
         // SAFETY: the store held `len` initialised fields; the object no longer claims them.
         unsafe { Store::destroy(self.store.get(), len) };
+    }
+
+    /// Marks the object destroyed and drops its fields, running nothing: for code that builds an
+    /// object only to look at its memory (the native tier's layout probe), which no program ever
+    /// sees. A program's object goes through `release`.
+    #[doc(hidden)]
+    pub fn discard(&self) {
+        self.release_fields(|_| ());
     }
 
     /// Takes the fields out and marks the object destroyed. Only `release` calls this.
