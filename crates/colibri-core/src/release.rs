@@ -24,7 +24,8 @@ use crate::value::Value;
 const MAX_HOOK_DEPTH: u32 = 64;
 
 /// Whether a value can own other values that need releasing.
-fn is_container(v: &Value) -> bool {
+#[inline]
+pub(crate) fn is_container(v: &Value) -> bool {
     matches!(
         v,
         Value::Struct(_)
@@ -149,6 +150,16 @@ pub trait Release: Engine {
     #[doc(hidden)]
     #[inline(never)]
     fn release_last(&mut self, value: Value) {
+        // An object whose fields hold at most one more object: the fast path takes a whole
+        // chain of them apart in a loop; the first object it cannot take (or the one that is
+        // not a chain link) goes on below, untouched.
+        let value = match value {
+            Value::Obj(rc) | Value::SomeObj(rc) => match self.release_chain(rc) {
+                Some(rc) => Value::Obj(rc),
+                None => return,
+            },
+            other => other,
+        };
         // A struct, tuple or enum that owns nothing but scalars and strings (a point, a pair)
         // has nothing to release: it is freed with its last reference, no worklist.
         match &value {
@@ -181,6 +192,47 @@ pub trait Release: Engine {
         // A hook that ran meanwhile may have left a list of its own; the last one stays.
         if work.capacity() <= 1 << 12 {
             self.core_mut().release_work = work;
+        }
+    }
+
+    /// The fast path of [`Release::dismantle`] for a user class object with no `Drop` hook
+    /// whose fields own nothing but scalars, strings, weak references and at most one more
+    /// object. Such an object is destroyed exactly as `dismantle` would: the trace entry, then
+    /// the field that is an object dies (after the others are dropped and the object is
+    /// freed), then the next object in the same way, until the chain ends, the next link
+    /// has other owners, or one is not such an object. That one is handed back untouched (its
+    /// hook, trace entry and fields are the generic path's), as is any object this cannot
+    /// take; `None` means everything is released.
+    #[doc(hidden)]
+    #[inline]
+    fn release_chain(&mut self, mut rc: Rc<ClassObj>) -> Option<Rc<ClassObj>> {
+        loop {
+            if Rc::strong_count(&rc) != 1 {
+                return None;
+            }
+            let ty = rc.ty();
+            // Prelude classes (handles, coroutines, ...) run code of their own, and an object
+            // with a hook may be resurrected by it.
+            if ty.0 < colibri_check::types::FIRST_USER_TYPE
+                || self.core().dispatch.drop_hook(ty).is_some()
+            {
+                return Some(rc);
+            }
+            let Some(link) = rc.sole_object_field() else {
+                return Some(rc);
+            };
+            self.core_mut().trace_destroy(&rc);
+            let mut next = None;
+            rc.release_fields(|fields| {
+                if let Some(i) = link {
+                    next = Some(std::mem::replace(&mut fields[i], Value::Unit));
+                }
+            });
+            drop(rc);
+            match next {
+                Some(Value::Obj(n) | Value::SomeObj(n)) => rc = n,
+                _ => return None,
+            }
         }
     }
 
@@ -425,6 +477,7 @@ mod tests {
 
     thread_local! {
         static ALLOCS: Cell<usize> = const { Cell::new(0) };
+        static FREES: Cell<usize> = const { Cell::new(0) };
     }
 
     /// Counts the allocations of the thread that runs the test, so that tests running side
@@ -438,6 +491,7 @@ mod tests {
             unsafe { System.alloc(layout) }
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            FREES.with(|c| c.set(c.get() + 1));
             unsafe { System.dealloc(ptr, layout) }
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
@@ -458,16 +512,26 @@ mod tests {
         ALLOCS.with(Cell::get) - before
     }
 
+    /// How many blocks `f` frees on this thread.
+    fn frees(f: impl FnOnce()) -> usize {
+        let before = FREES.with(Cell::get);
+        f();
+        FREES.with(Cell::get) - before
+    }
+
     /// An engine with nothing to run: enough for `release`, which only calls a hook for an
     /// object whose class has one.
     struct Bare {
         core: Core,
+        /// The `Drop` hooks that ran: the dying object's type, and the trace at that moment.
+        hooks: Vec<(u32, Vec<String>)>,
     }
 
     impl Bare {
         fn new() -> Bare {
             Bare {
                 core: Core::new(Box::new(std::io::sink())),
+                hooks: Vec::new(),
             }
         }
 
@@ -517,11 +581,21 @@ mod tests {
         fn call_value(&mut self, _: &mut FiberState, _: &Value, _: Vec<Value>, _: Span) -> Eval {
             unreachable!("no function runs in these tests")
         }
-        fn call_detached(&mut self, _: FnId, _: Vec<Value>) -> Eval {
-            unreachable!("no function runs in these tests")
+        fn call_detached(&mut self, _: FnId, args: Vec<Value>) -> Eval {
+            // The only function these tests have is a `Drop` hook that does nothing.
+            let Some(Value::Obj(o)) = args.first() else {
+                unreachable!("a hook gets its object")
+            };
+            let at = self.core.trace.clone().unwrap_or_default();
+            self.hooks.push((o.ty().0, at));
+            Ok(Value::Unit)
         }
         fn fn_span(&self, _: FnId) -> Option<Span> {
-            None
+            Some(Span {
+                file: colibri_syntax::FileId(0),
+                start: 0,
+                end: 0,
+            })
         }
         fn fn_mutates_self(&self, _: FnId) -> bool {
             false
@@ -688,6 +762,176 @@ mod tests {
             want.extend((1..=n).map(|i| format!("F{i}")));
             assert_eq!(engine.core.take_trace(), want, "{n} objects in the fields");
         }
+    }
+
+    /// An engine whose user classes `names` have the ids from `FIRST_USER_TYPE` on (the ones
+    /// the fast path for a chain of objects takes), with tracing on.
+    fn engine_with_classes(names: &[&str]) -> (Bare, u32) {
+        let first = colibri_check::types::FIRST_USER_TYPE;
+        let mut engine = Bare::new();
+        let mut types: Vec<_> = (0..first).map(|i| class(&format!("prelude{i}"))).collect();
+        types.extend(names.iter().map(|n| class(n)));
+        engine.core.types = Rc::from(types);
+        engine.core.set_trace_drops(true);
+        (engine, first)
+    }
+
+    /// An object of class `ty` with an integer, a string and then `next` in its fields.
+    fn link(ty: u32, next: Value) -> Value {
+        Value::Obj(ClassObj::new(
+            TypeId(ty),
+            vec![Value::Int(1), Value::str("s"), next],
+        ))
+    }
+
+    /// A chain of objects each owning the next (the fast path): they die in chain order, the
+    /// owner before what it owns, and the last of the chain is the leaf.
+    #[test]
+    fn a_chain_of_objects_dies_in_order() {
+        let (mut engine, c) = engine_with_classes(&["A", "B", "C"]);
+        let chain = link(
+            c,
+            link(
+                c + 1,
+                Value::Obj(ClassObj::one(TypeId(c + 2), Value::Int(3))),
+            ),
+        );
+        engine.release(chain);
+        assert_eq!(engine.core.take_trace(), ["A", "B", "C"]);
+        // The same through `some(...)` boxes.
+        let (mut engine, c) = engine_with_classes(&["A", "B", "C"]);
+        let some = |v: Value| match v {
+            Value::Obj(o) => Value::SomeObj(o),
+            other => other,
+        };
+        let chain = some(link(c, some(link(c + 1, some(link(c + 2, Value::Unit))))));
+        engine.release(chain);
+        assert_eq!(engine.core.take_trace(), ["A", "B", "C"]);
+    }
+
+    /// A very long chain dies without a stack of its own and without allocating, and every
+    /// object and string of it is freed (the memory account gets all of it back).
+    #[test]
+    fn a_long_chain_of_objects_is_freed_whole_without_allocating() {
+        let (mut engine, c) = engine_with_classes(&["N"]);
+        engine.core.set_trace_drops(false);
+        let n = if cfg!(miri) { 300 } else { 100_000usize };
+        let mut head = Value::Unit;
+        let built = allocations(|| {
+            for _ in 0..n {
+                head = link(c, std::mem::replace(&mut head, Value::Unit));
+            }
+        });
+        let mut freed = 0;
+        let made = allocations(|| freed = frees(|| engine.release(head)));
+        assert_eq!(made, 0, "the chain's release allocated");
+        // Every block the chain was made of (an object's, its fields', a string's) is freed.
+        assert_eq!(
+            freed, built,
+            "{freed} blocks freed of the {built} the chain took"
+        );
+    }
+
+    /// An object that has a second object (or a list, a tuple ...) in its fields is not a link:
+    /// the generic worklist takes it, and the order is the fields' order, depth first.
+    #[test]
+    fn an_object_with_two_objects_in_its_fields_is_not_a_chain_link() {
+        let (mut engine, c) = engine_with_classes(&["Outer", "A", "A2", "B", "B2", "L"]);
+        let obj = |ty: u32, fields: Vec<Value>| Value::Obj(ClassObj::new(TypeId(c + ty), fields));
+        let outer = obj(
+            0,
+            vec![
+                obj(1, vec![obj(2, vec![])]),
+                Value::Int(0),
+                obj(3, vec![obj(4, vec![])]),
+            ],
+        );
+        engine.release(outer);
+        assert_eq!(engine.core.take_trace(), ["Outer", "A", "A2", "B", "B2"]);
+        // An object and a list that holds one.
+        let outer = obj(0, vec![obj(1, vec![]), Value::list(vec![obj(3, vec![])])]);
+        engine.release(outer);
+        assert_eq!(engine.core.take_trace(), ["Outer", "A", "B"]);
+        // A chain whose middle link has two objects: the links before it are the fast path's,
+        // the rest is the worklist's.
+        let outer = obj(0, vec![obj(1, vec![obj(2, vec![]), obj(3, vec![])])]);
+        engine.release(outer);
+        assert_eq!(engine.core.take_trace(), ["Outer", "A", "A2", "B"]);
+    }
+
+    /// An object with a `Drop` hook is not taken by the fast path: its hook runs when it is the
+    /// turn of that object, after its owner is destroyed and before what it owns is.
+    #[test]
+    fn a_hooked_object_in_a_chain_runs_its_hook_in_its_turn() {
+        let (mut engine, c) = engine_with_classes(&["A", "B", "C"]);
+        engine.core.dispatch.drop = vec![None; c as usize + 1];
+        engine.core.dispatch.drop.push(Some(FnId(0))); // class B
+        let chain = link(c, link(c + 1, link(c + 2, Value::Unit)));
+        engine.release(chain);
+        assert_eq!(engine.core.take_trace(), ["A", "B", "C"]);
+        assert_eq!(engine.hooks, [(c + 1, vec!["A".to_string()])]);
+        // A hooked object at the head of the chain.
+        let (mut engine, c) = engine_with_classes(&["A", "B"]);
+        engine.core.dispatch.drop = vec![None; c as usize];
+        engine.core.dispatch.drop.push(Some(FnId(0))); // class A
+        engine.release(link(c, link(c + 1, Value::Unit)));
+        assert_eq!(engine.core.take_trace(), ["A", "B"]);
+        assert_eq!(engine.hooks, [(c, Vec::<String>::new())]);
+    }
+
+    /// An object whose one container is a cell, an iterator or a set holding an object (values
+    /// a class field rarely holds) is not a chain link either: what that container holds dies
+    /// right after the object, with its trace entry.
+    #[test]
+    fn an_object_holding_a_cell_an_iterator_or_a_set_is_not_a_chain_link() {
+        let (mut engine, c) = engine_with_classes(&["Outer", "In"]);
+        let inner = || Value::Obj(ClassObj::new(TypeId(c + 1), vec![Value::Int(0)]));
+        let set = || {
+            let mut items = crate::ordered::OrderedMap::new();
+            items.insert(inner(), Value::Unit);
+            Value::Set(crate::heap::SetObj::new(items))
+        };
+        let containers = [
+            Value::Cell(crate::closure::CellObj::new(inner())),
+            Value::Iter(crate::iter::IterObj::over_list(crate::heap::ListObj::new(
+                vec![inner()],
+            ))),
+            set(),
+        ];
+        for held in containers {
+            let outer = ClassObj::new(TypeId(c), vec![Value::Int(1), Value::str("s"), held]);
+            engine.release(Value::Obj(outer));
+            assert_eq!(engine.core.take_trace(), ["Outer", "In"]);
+        }
+    }
+
+    /// A handle (a prelude class) further down a chain is handed to the generic path, which lets
+    /// go of what it stands for.
+    #[test]
+    fn a_channel_handle_at_the_end_of_a_chain_lets_go_of_its_table_entry() {
+        let (mut engine, c) = engine_with_classes(&["A", "B"]);
+        let inner = crate::chan::ChanInner::new(None);
+        let handle = engine.core.channel_handle(std::sync::Arc::clone(&inner));
+        assert_eq!(engine.core.chan_count(), 1);
+        engine.release(link(c, link(c + 1, handle)));
+        assert_eq!(engine.core.take_trace(), ["A", "B"]);
+        assert_eq!(engine.core.chan_count(), 0);
+        assert_eq!(std::sync::Arc::strong_count(&inner), 1);
+    }
+
+    /// The chain stops at a link another reference holds: that object lives on, untouched, and
+    /// dies when its other owner lets go.
+    #[test]
+    fn a_chain_stops_at_a_shared_link() {
+        let (mut engine, c) = engine_with_classes(&["A", "B", "C"]);
+        let tail = link(c + 1, link(c + 2, Value::Unit));
+        let kept = tail.clone();
+        engine.release(link(c, tail));
+        assert_eq!(engine.core.take_trace(), ["A"]);
+        let Value::Obj(b) = &kept else { unreachable!() };
+        assert_eq!(b.field(2).map(|v| matches!(v, Value::Obj(_))), Some(true));
+        engine.release(kept);
+        assert_eq!(engine.core.take_trace(), ["B", "C"]);
     }
 
     /// What `release` leaves in a dead object's fields (no container: a string, plain values)

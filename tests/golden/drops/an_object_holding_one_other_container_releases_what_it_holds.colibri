@@ -1,0 +1,66 @@
+// allow: unused
+// An object whose fields hold strings, numbers and one container that is not an object (a
+// closure, a captured variable, a struct, a tuple, an enum, a list, a map, an interface value) is
+// not a link of a chain of objects: the object dies, then what the container holds, in field
+// order, before the next statement.
+class Res { name: str }
+struct Pair { a: Res, n: int }
+enum Slot { Empty, Full(Res) }
+interface Named { fn label(self) -> str }
+impl Named for Res { fn label(self) -> str => self.name }
+
+class WithFn { name: str, n: int, f: fn() -> str }
+class WithCell { name: str, f: fn() }
+class WithStruct { name: str, p: Pair }
+class WithTuple { name: str, t: (Res, int) }
+class WithEnum { name: str, s: Slot }
+class WithList { name: str, xs: List[Res] }
+class WithMap { name: str, m: Map[str, Res] }
+class WithDyn { name: str, d: Named }
+
+fn reader(name: str) -> fn() -> str {
+    let r = Res { name: name }
+    return fn() => r.name
+}
+
+fn writer(name: str) -> fn() {
+    let mut cur = Res { name: name }
+    return fn() { cur = Res { name: "{cur.name}+" } }
+}
+
+fn main() {
+    let mut a: WithFn? = some(WithFn { name: "fn", n: 1, f: reader("captured") })
+    a = none
+    print("closure")
+    let mut b: WithCell? = some(WithCell { name: "cell", f: writer("in a cell") })
+    b = none
+    print("cell")
+    let mut c: WithStruct? = some(WithStruct { name: "struct", p: Pair { a: Res { name: "in a struct" }, n: 2 } })
+    c = none
+    print("struct")
+    let mut d: WithTuple? = some(WithTuple { name: "tuple", t: (Res { name: "in a tuple" }, 3) })
+    d = none
+    print("tuple")
+    let mut e: WithEnum? = some(WithEnum { name: "enum", s: Slot.Full(Res { name: "in an enum" }) })
+    e = none
+    print("enum")
+    let mut f: WithList? = some(WithList { name: "list", xs: [Res { name: "in a list" }] })
+    f = none
+    print("list")
+    let mut g: WithMap? = some(WithMap { name: "map", m: {"k": Res { name: "in a map" }} })
+    g = none
+    print("map")
+    let mut h: WithDyn? = some(WithDyn { name: "dyn", d: Res { name: "in an interface value" } })
+    h = none
+    print("dyn")
+}
+
+// expect: closure
+// expect: cell
+// expect: struct
+// expect: tuple
+// expect: enum
+// expect: list
+// expect: map
+// expect: dyn
+// drops: fn, captured, cell, in a cell, struct, in a struct, tuple, in a tuple, enum, in an enum, list, in a list, map, in a map, dyn, in an interface value

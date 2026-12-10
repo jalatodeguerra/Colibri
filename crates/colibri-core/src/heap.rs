@@ -1205,6 +1205,32 @@ impl ClassObj {
         self.release_fields(|_| ());
     }
 
+    /// What `release` has to take apart in this object's fields, for its fast path: `Some(None)`
+    /// if no field is a container (strings, scalars and weak references only), `Some(Some(i))`
+    /// if field `i` is the only container and it is a class object (or a `some` of one), `None`
+    /// for anything else. Reads in place and changes nothing.
+    #[inline]
+    pub(crate) fn sole_object_field(&self) -> Option<Option<usize>> {
+        self.check_writable();
+        let len = self.len.get() as usize;
+        // SAFETY: `len` initialised fields, and no borrow is active (checked); nothing runs here.
+        let fields = unsafe { std::slice::from_raw_parts(self.base(), len) };
+        let mut found = None;
+        for (i, f) in fields.iter().enumerate() {
+            match f {
+                Value::Obj(_) | Value::SomeObj(_) => {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(i);
+                }
+                other if crate::release::is_container(other) => return None,
+                _ => {}
+            }
+        }
+        Some(found)
+    }
+
     /// Takes the fields out and marks the object destroyed. Only `release` calls this.
     #[inline]
     pub(crate) fn take_fields(&self) -> ObjFields {
