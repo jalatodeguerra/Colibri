@@ -50,10 +50,10 @@ impl Lower<'_, '_> {
 
     /// [`heap_layout`] for an instruction whose inline path works on some values only (a copy, a
     /// drop, an overwrite, a read of a part that is not a scalar, a write of a value whose kind
-    /// the analysis does not know): only where the compiler's types say it would mostly work
-    /// (`Lower::likely`). Elsewhere the instruction is its helper's, which `Worth` charges as a
-    /// call: crediting it as inline would make `auto` compile loops (of strings, of objects whose
-    /// last release runs a hook) that then run slower than the interpreter.
+    /// the analysis does not know): under `auto`, only where the compiler's types say it would
+    /// mostly work (`Lower::likely`). Elsewhere the instruction is its helper's, which `Worth`
+    /// charges as a call: crediting it as inline would make `auto` compile loops (of strings, of
+    /// objects whose last release runs a hook) that then run slower than the interpreter.
     pub(super) fn value_layout(&self) -> Option<(Layout, Heap)> {
         self.heap_layout().filter(|_| self.likely)
     }

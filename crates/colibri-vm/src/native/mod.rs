@@ -526,8 +526,8 @@ pub(crate) struct ChunkNative {
     pub code: RefCell<Option<Rc<NativeCode>>>,
     /// By pc, a bit set where the compiler's types say the inline path of the instruction would
     /// mostly fail (a copy of a string, the overwrite of an object whose release runs a hook:
-    /// `compile::Hint`). Lowering leaves those instructions to their helper, which `Worth` then
-    /// charges as the call it is.
+    /// `compile::Hint`). Lowering for `auto` leaves those instructions to their helper, which
+    /// `Worth` then charges as the call it is.
     pub unlikely: Box<[u64]>,
     /// By pc, a bit set of the instructions that let go of a value whose release may run a hook
     /// (`compile::Hint::Hook`): `Worth` charges them as much as an exit.

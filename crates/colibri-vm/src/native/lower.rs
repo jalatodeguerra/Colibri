@@ -195,8 +195,12 @@ struct Lower<'a, 'b> {
     hot: bool,
     /// Whether the compiler's types say the inline path of the instruction being lowered would
     /// mostly do the work (`ChunkNative::inline_likely`): asked only by the instructions whose
-    /// inline path works on some values only (`Lower::value_layout`).
+    /// inline path works on some values only (`Lower::value_layout`). Always true when the chunk
+    /// is compiled whatever it is worth (`always`, or the cost model off): then every inline path
+    /// is emitted, and the tests that force compilation run each of them on every kind of value.
     likely: bool,
+    /// Whether `likely` follows the compiler's hints (`auto` with its cost model).
+    hints: bool,
     #[cfg_attr(not(feature = "native-test-env"), allow(dead_code))]
     instr: Instrument,
 }
@@ -427,6 +431,7 @@ pub(crate) fn compile(
             inline_ops: 0,
             hot: false,
             likely: true,
+            hints: auto,
             instr,
         };
         lw.prologue(entryv, &descs, fast.map(|r| (start, r.params.as_slice())));
@@ -1182,7 +1187,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             );
             let step = self.an.step(pc, &pre);
             self.hot = self.weights[pc] > 1;
-            self.likely = self.an.chunk.native.inline_likely(pc);
+            self.likely = !self.hints || self.an.chunk.native.inline_likely(pc);
             let helpers_before = self.helpers;
             let cold_before = self.cold_helpers;
             let inline_before = self.inline_ops;
