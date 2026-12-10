@@ -7,6 +7,14 @@
 //! entitlement `mmap` with `MAP_JIT` fails with an error, and `JitHandle::new` then turns the tier
 //! off (the program runs in the interpreter); it never kills the process.
 //!
+//! Each code module (one per machine and generation, so one per thread-task worker too) maps a
+//! region of its own. Apple's porting guide says a hardened process with `allow-jit` may create
+//! only one `MAP_JIT` region. The kernel appears to enforce that only for a process that opts in
+//! (the `com.apple.security.cs.single-jit` entitlement, which WebKit added), and the
+//! hardened-runtime CI run (`tests/native.rs`, signed with `allow-jit`) maps many in one process,
+//! so it fails where the limit is enforced. There a later module's `mmap` fails like the one
+//! above: that machine runs in the interpreter, nothing worse.
+//!
 //! How a `MAP_JIT` mapping is written:
 //!
 //! - On Apple silicon the mapping is read-write-execute for the kernel, and each *thread* decides
@@ -16,7 +24,10 @@
 //!   is ever writable, and only inside a [`WriteScope`] that `lower` and `leaf_lower` hold
 //!   around `define_function` and `finalize_definitions`: a scope ends, on every path including a
 //!   panic, with the thread back in execute mode, so a failed compile cannot leave a thread that
-//!   then enters native code unable to run it.
+//!   then enters native code unable to run it. Scopes do not nest (the end of an inner one would
+//!   make the thread executable while the outer one still writes): a compile holds its module's
+//!   `RefCell` for the whole scope and never starts another compile, and no code of the arena
+//!   runs inside one.
 //! - On Intel the mapping is plain read-write-execute and there is nothing to toggle.
 //! - After code is written the instruction cache must be invalidated (`sys_icache_invalidate`) on
 //!   arm64; it is done here in `finalize`, for the bytes placed since the last one.
@@ -33,10 +44,8 @@ use std::io;
 use cranelift_jit::{BranchProtection, JITMemoryKind, JITMemoryProvider};
 use cranelift_module::ModuleResult;
 
-// In libSystem. Declared here because the `libc` crate has no `pthread_jit_write_protect_np`.
+// In libSystem (`libkern/OSCacheControl.h`); the `libc` crate does not declare it.
 unsafe extern "C" {
-    #[cfg(target_arch = "aarch64")]
-    fn pthread_jit_write_protect_np(enabled: libc::c_int);
     #[cfg(target_arch = "aarch64")]
     fn sys_icache_invalidate(start: *mut c_void, len: usize);
 }
@@ -50,7 +59,7 @@ impl WriteScope {
         // SAFETY: a per-thread switch with no pointer argument; it affects only `MAP_JIT` pages.
         #[cfg(target_arch = "aarch64")]
         unsafe {
-            pthread_jit_write_protect_np(0)
+            libc::pthread_jit_write_protect_np(0)
         };
         WriteScope(())
     }
@@ -61,7 +70,7 @@ impl Drop for WriteScope {
         // SAFETY: as in `new`.
         #[cfg(target_arch = "aarch64")]
         unsafe {
-            pthread_jit_write_protect_np(1)
+            libc::pthread_jit_write_protect_np(1)
         };
     }
 }
@@ -82,8 +91,8 @@ pub(crate) struct MacArena {
 unsafe impl Send for MacArena {}
 
 impl MacArena {
-    /// Maps `size` bytes with `MAP_JIT`. Fails (`EPERM`) in a hardened-runtime process that does not
-    /// have the `allow-jit` entitlement.
+    /// Maps `size` bytes with `MAP_JIT`. Fails (an error, not a signal) in a hardened-runtime
+    /// process that does not have the `allow-jit` entitlement.
     pub(crate) fn new(size: usize) -> io::Result<MacArena> {
         // SAFETY: an anonymous mapping at an address of the system's choosing.
         let p = unsafe {
@@ -113,6 +122,9 @@ impl JITMemoryProvider for MacArena {
     fn allocate(&mut self, size: usize, align: u64, kind: JITMemoryKind) -> io::Result<*mut u8> {
         if !matches!(kind, JITMemoryKind::Executable) {
             return Err(io::Error::other("the code arena holds code only"));
+        }
+        if self.base.is_null() {
+            return Err(io::Error::other("the code arena was freed"));
         }
         let align = usize::try_from(align).unwrap_or(usize::MAX).max(1);
         let at = self
