@@ -446,7 +446,7 @@ pub fn class_objects_are_read_and_written_by_offset(regs: *mut Value) {
         bury(&dead);
         assert_eq!(obj_get(hl, regs.add(3), 0, Kind::Int), None);
         assert_eq!(obj_set(hl, regs.add(3), 0, Kind::Int, 1), None);
-        regs.add(3).write(Value::Unit);
+        drop(regs.add(3).replace(Value::Unit));
 
         // A value moves into a field that holds a plain scalar and leaves `()` behind; what it
         // held is not counted again.
@@ -462,8 +462,8 @@ pub fn class_objects_are_read_and_written_by_offset(regs: *mut Value) {
         // Put the field right, and let the inner object go the way a release does.
         drop(own.set_field(1, Value::Float(1.0)).ok());
         bury(&inner);
-        regs.add(0).write(Value::Unit);
-        regs.add(1).write(Value::Unit);
+        drop(regs.add(0).replace(Value::Unit));
+        drop(regs.add(1).replace(Value::Unit));
     }
     bury(&own);
     bury(&three);
