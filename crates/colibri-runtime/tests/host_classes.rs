@@ -172,6 +172,32 @@ log("after")
     assert_eq!(f.vm.take_drop_trace(), ["holder", "Enemy"]);
 }
 
+/// A class object with no `Drop` hook whose fields hold a host object (and nothing else to take
+/// apart) is not a link of a chain of objects: the host object is freed right after it.
+#[test]
+fn a_host_object_in_the_fields_of_a_plain_class_object_dies_with_it() {
+    let mut f = fixture();
+    f.run(
+        r#"
+class Holder { name: str, hp: int, enemy: Enemy }
+
+fn scope() {
+let h = Holder { name: "holder", hp: 1, enemy: spawn("orc") }
+log("made")
+}
+
+fn main() {
+scope()
+log("after")
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(*f.log.borrow(), ["made", "rust drop orc", "after"]);
+    assert_eq!(f.vm.take_drop_trace(), ["holder", "Enemy"]);
+    assert_eq!(f.vm.host_object_count(), 0);
+}
+
 #[test]
 fn a_host_object_dying_with_a_list_dies_in_element_order() {
     let mut f = fixture();
