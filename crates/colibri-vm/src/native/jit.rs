@@ -5,7 +5,7 @@ use std::cell::RefCell;
 
 use cranelift_codegen::Context;
 use cranelift_frontend::FunctionBuilderContext;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 use cranelift_jit::ArenaMemoryProvider;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::Module;
@@ -43,11 +43,15 @@ impl JitHandle {
         let mut builder = JITBuilder::with_flags(&flags, cranelift_module::default_libcall_names())
             .map_err(|e| e.to_string())?;
         // Windows commits what `ArenaMemoryProvider` reserves, so it gets an arena that commits
-        // as it places code (`jit_win.rs`); everywhere else reserving costs nothing.
-        #[cfg(not(windows))]
+        // as it places code (`jit_win.rs`); macOS needs a `MAP_JIT` mapping for the hardened
+        // runtime (`jit_mac.rs`; `new` fails, and the tier is off, where the process may not have
+        // one); everywhere else reserving costs nothing.
+        #[cfg(not(any(windows, target_os = "macos")))]
         let arena = ArenaMemoryProvider::new_with_size(CODE_CAP).map_err(|e| e.to_string())?;
         #[cfg(windows)]
         let arena = super::jit_win::WinArena::new(CODE_CAP).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        let arena = super::jit_mac::MacArena::new(CODE_CAP).map_err(|e| e.to_string())?;
         builder.memory_provider(Box::new(arena));
         let module = JITModule::new(builder);
         let ctx = module.make_context();
@@ -68,6 +72,24 @@ impl Drop for JitHandle {
             // function of the module is running, and no function pointer of it is kept anywhere
             // else.
             unsafe { module.free_memory() };
+        }
+    }
+}
+
+/// Held while code is defined and finalized in a module (`define_function` to
+/// `finalize_definitions`): on Apple silicon the thread may write the code arena only inside it
+/// (`jit_mac.rs`), and is executable again, on every path, when it ends. Nothing elsewhere.
+#[must_use]
+pub(crate) struct WriteScope {
+    #[cfg(target_os = "macos")]
+    _mac: super::jit_mac::WriteScope,
+}
+
+impl WriteScope {
+    pub(crate) fn new() -> WriteScope {
+        WriteScope {
+            #[cfg(target_os = "macos")]
+            _mac: super::jit_mac::WriteScope::new(),
         }
     }
 }
