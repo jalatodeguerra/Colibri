@@ -429,17 +429,39 @@ computes exactly what it did without the flag, and does not need `--profile`.
 ## The native tier: `--native`
 
 `colibri` can compile the hot functions and loops of a program to machine code and run them there.
-It is on by default in the `colibri` command on Linux and Windows: the mode is `auto`, which
+It is on by default in the `colibri` command on Linux, macOS and Windows: the mode is `auto`, which
 compiles a function after about a thousand calls or loop trips, so a short script never pays for a
 compile. A small closure of numbers that `map`, `filter`, `any`, `all`, `find`, `find_index` or
 `fold` run over a list gets a compiled loop of its own once it has run over a few thousand elements.
 The program means
 the same thing either way: the same output, panics and exit codes, only faster for code that
 runs long. The native tier is part of `colibri` on Linux (x86_64 and aarch64), macOS on Apple
-silicon (aarch64) and Windows (x86_64). On macOS it is off unless asked for (`--native=auto` or
-`COLIBRI_NATIVE=auto`): a program run under Apple's hardened runtime, as a notarised app is, needs
-memory the native tier does not use yet, and macOS would stop it at its first compile. On other
-systems, and in the web runner, `colibri` runs every program in the interpreter.
+silicon (aarch64) and Windows (x86_64). On other systems, and in the web runner, `colibri` runs
+every program in the interpreter.
+
+On macOS the machine code lives in `MAP_JIT` memory. A program that is notarised, or otherwise
+signed with the hardened runtime (`codesign --options runtime`), may only have such memory if it
+carries the `com.apple.security.cs.allow-jit` entitlement:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>com.apple.security.cs.allow-jit</key><true/>
+</dict></plist>
+```
+
+```console
+$ codesign --force -s "Developer ID Application: ..." --options runtime \
+    --entitlements jit.entitlements tool
+```
+
+Without it the process is not killed: the system refuses the memory, the tier turns itself off
+and the program runs in the interpreter, a little slower. If you would rather not ask for the
+entitlement, that is the result; to be sure of it, start the program with `COLIBRI_NATIVE=off`.
+`colibri build` signs the program it writes ad hoc and without the hardened runtime, which needs
+no entitlement; signing with your own identity for notarisation is yours to do, with the flags
+above.
 
 ```console
 $ colibri run --native=off tool.colibri       # the interpreter only
