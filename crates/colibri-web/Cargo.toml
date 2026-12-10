@@ -5,20 +5,19 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
 
 [lib]
 # `cdylib` is the `colibri.wasm` the page loads; `rlib` lets the same code be tested natively.
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-colibri-runtime = { path = "../colibri-runtime", default-features = false }
-colibri-std = { path = "../colibri-std" }
-colibri-pack = { path = "../colibri-pack" }
+colibri-runtime = { version = "0.1.0", path = "../colibri-runtime", default-features = false }
+colibri-std = { version = "0.1.0", path = "../colibri-std" }
+colibri-pack = { version = "0.1.0", path = "../colibri-pack" }
 
 [dev-dependencies]
 # Reads the `// expect:` lines of a golden test, which are what the web goldens must print.
-colibri-lang = { path = "../colibri-cli" }
+colibri-lang = { version = "0.1.0", path = "../colibri-cli" }
 
 [lints]
 workspace = true

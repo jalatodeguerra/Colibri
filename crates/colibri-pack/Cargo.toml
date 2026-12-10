@@ -5,10 +5,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
 
 [dependencies]
-colibri-runtime = { path = "../colibri-runtime", default-features = false }
+colibri-runtime = { version = "0.1.0", path = "../colibri-runtime", default-features = false }
 
 [lints]
 workspace = true

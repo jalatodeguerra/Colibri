@@ -5,17 +5,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
 
 [dependencies]
-colibri-runtime = { path = "../colibri-runtime", default-features = false }
-colibri-pack = { path = "../colibri-pack" }
-colibri-syntax = { path = "../colibri-syntax" }
+colibri-runtime = { version = "0.1.0", path = "../colibri-runtime", default-features = false }
+colibri-pack = { version = "0.1.0", path = "../colibri-pack" }
+colibri-syntax = { version = "0.1.0", path = "../colibri-syntax" }
 # `http`: the CLI gives scripts the network client (the feature is on by default; named so that
 # it stays on whatever the default is).
-colibri-std = { path = "../colibri-std", features = ["http"] }
-colibri-lsp = { path = "../colibri-lsp", features = ["http"] }
-colibri-dap = { path = "../colibri-dap" }
+colibri-std = { version = "0.1.0", path = "../colibri-std", features = ["http"] }
+colibri-lsp = { version = "0.1.0", path = "../colibri-lsp", features = ["http"] }
+colibri-dap = { version = "0.1.0", path = "../colibri-dap" }
 serde_json = { workspace = true }
 toml = { workspace = true, features = ["parse", "preserve_order"] }
 clap = { workspace = true }

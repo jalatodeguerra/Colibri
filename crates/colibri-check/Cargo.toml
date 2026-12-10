@@ -5,10 +5,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
 
 [dependencies]
-colibri-syntax = { path = "../colibri-syntax" }
+colibri-syntax = { version = "0.1.0", path = "../colibri-syntax" }
 
 [lints]
 workspace = true

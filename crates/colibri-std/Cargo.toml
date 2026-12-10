@@ -5,7 +5,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
 
 [features]
 default = ["http"]
@@ -18,9 +17,9 @@ default = ["http"]
 http = ["dep:ureq", "dep:rustls"]
 
 [dependencies]
-colibri-runtime = { path = "../colibri-runtime", default-features = false }
+colibri-runtime = { version = "0.1.0", path = "../colibri-runtime", default-features = false }
 # The pack format, for `PackAssets`: the assets of a built program (or of a page) are read from it.
-colibri-pack = { path = "../colibri-pack" }
+colibri-pack = { version = "0.1.0", path = "../colibri-pack" }
 # Bit-identical sin, cos, exp, ln, pow, ... on every platform. `f64::sin` calls the C library
 # of the machine, whose last digit differs between systems.
 libm = "0.2.16"
@@ -64,7 +63,7 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Network
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
 
 [dev-dependencies]
-colibri-syntax = { path = "../colibri-syntax" }
+colibri-syntax = { version = "0.1.0", path = "../colibri-syntax" }
 
 [lints]
 workspace = true
