@@ -352,39 +352,52 @@ pub(crate) fn check_heap(lay: &Layout, heap: &Heap) -> bool {
     let block_at = three.with_fields(|f| f.as_ptr().cast::<u8>());
     // SAFETY: both are `Obj`s; everything read is inside the `Rc`'s allocation (the offsets are
     // small), except the block, which is followed only when it is the real one.
-    let objects = unsafe {
-        let (w2, w3) = (ptr_at(&two_v, word), ptr_at(&three_v, word));
-        let (o2, o3) = (
-            w2.wrapping_offset(heap.rc_data as isize),
-            w3.wrapping_offset(heap.rc_data as isize),
-        );
-        let strong_ok = read_at::<usize>(w2, heap.rc_strong) == Rc::strong_count(&two);
-        let ty_ok = read_at::<u32>(o2, contract::OBJ_TY as i32) == tyv;
-        let len_ok = read_at::<u32>(o2, heap.obj_len) == 2 && read_at::<u32>(o3, heap.obj_len) == 3;
-        let flags_ok = read_at::<i32>(o2, heap.obj_borrow) == 0
-            && read_at::<u8>(o2, heap.obj_frozen) == 0
-            && read_at::<u8>(o3, heap.obj_frozen) == 0;
-        // Inline fields: at `obj_fields`; more of them: in the block the word there points to.
-        let f2 = o2.wrapping_offset(heap.obj_fields as isize);
-        let inline_ok = read_at::<u8>(f2, 0) == lay.tag_int
-            && read_at::<i64>(f2, lay.word) == 0x0102_0304_0506_0708
-            && read_at::<u8>(f2, size) == lay.tag_float
-            && read_at::<f64>(f2, size + lay.word) == 2.5;
-        let block = read_at::<*const u8>(o3, heap.obj_fields);
-        let block_ok = std::ptr::eq(block, block_at)
-            && read_at::<u8>(block, 0) == lay.tag_int
-            && read_at::<i64>(block, lay.word) == -7
-            && read_at::<u8>(block, size) == lay.tag_bool
-            && read_at::<u8>(block, size + lay.byte) == 1
-            && read_at::<u8>(block, 2 * size) == lay.tag_float
-            && read_at::<f64>(block, 2 * size + lay.word) == -0.5;
-        strong_ok
-            && ty_ok
-            && len_ok
-            && flags_ok
-            && inline_ok
-            && block_ok
-            && heap.obj_inline == contract::OBJ_INLINE as u32
+    // Each group of reads is made only if the one before it was right, so a wrong offset ends in
+    // `false` at its first wrong read and never reads on from a place it should not be.
+    let objects = 'objects: {
+        unsafe {
+            let (w2, w3) = (ptr_at(&two_v, word), ptr_at(&three_v, word));
+            let (o2, o3) = (
+                w2.wrapping_offset(heap.rc_data as isize),
+                w3.wrapping_offset(heap.rc_data as isize),
+            );
+            if !(read_at::<usize>(w2, heap.rc_strong) == Rc::strong_count(&two)) {
+                break 'objects false;
+            }
+            if !(read_at::<u32>(o2, contract::OBJ_TY as i32) == tyv) {
+                break 'objects false;
+            }
+            if !(read_at::<u32>(o2, heap.obj_len) == 2 && read_at::<u32>(o3, heap.obj_len) == 3) {
+                break 'objects false;
+            }
+            if !(read_at::<i32>(o2, heap.obj_borrow) == 0
+                && read_at::<u8>(o2, heap.obj_frozen) == 0
+                && read_at::<u8>(o3, heap.obj_frozen) == 0)
+            {
+                break 'objects false;
+            }
+            // Inline fields: at `obj_fields`; more of them: in the block the word there points to.
+            let f2 = o2.wrapping_offset(heap.obj_fields as isize);
+            if !(read_at::<u8>(f2, 0) == lay.tag_int
+                && read_at::<i64>(f2, lay.word) == 0x0102_0304_0506_0708
+                && read_at::<u8>(f2, size) == lay.tag_float
+                && read_at::<f64>(f2, size + lay.word) == 2.5)
+            {
+                break 'objects false;
+            }
+            let block = read_at::<*const u8>(o3, heap.obj_fields);
+            if !(std::ptr::eq(block, block_at)
+                && read_at::<u8>(block, 0) == lay.tag_int
+                && read_at::<i64>(block, lay.word) == -7
+                && read_at::<u8>(block, size) == lay.tag_bool
+                && read_at::<u8>(block, size + lay.byte) == 1
+                && read_at::<u8>(block, 2 * size) == lay.tag_float
+                && read_at::<f64>(block, 2 * size + lay.word) == -0.5)
+            {
+                break 'objects false;
+            }
+            heap.obj_inline == contract::OBJ_INLINE as u32
+        }
     };
     if !objects {
         return false;
@@ -415,52 +428,57 @@ pub(crate) fn check_heap(lay: &Layout, heap: &Heap) -> bool {
     let buf_at = list.buffer().0.cast::<u8>();
     // SAFETY: a `List`; fields of the contract (small offsets, inside the allocation); the buffer
     // and the guard are followed only when they are the real ones.
-    let lists = unsafe {
-        let w = ptr_at(&list_v, word);
-        let l = w.wrapping_offset(heap.rc_data as isize);
-        let strong_ok = read_at::<usize>(w, heap.rc_strong) == Rc::strong_count(&list);
-        let shape_ok = read_at::<usize>(l, heap.list_len) == 3
-            && read_at::<usize>(l, heap.list_cap) == 8
-            && read_at::<isize>(l, heap.list_borrow) == 0;
-        let buf = read_at::<*const u8>(l, heap.list_ptr);
-        let elems_ok = std::ptr::eq(buf, buf_at)
-            && (0..3).all(|i| {
-                read_at::<u8>(buf, i * size) == lay.tag_int
-                    && read_at::<i64>(buf, i * size + lay.word) == 5 + i64::from(i)
-            });
-        let readers_ok = {
-            let mut seen = 0;
-            list.with(|_| seen = read_at::<isize>(l, heap.list_borrow));
-            seen == 1
-        };
-        // The guard: its `Rc` is at `list_guard`, with the same header and object offsets.
-        let gw = read_at::<*const u8>(l, heap.list_guard);
-        let g = gw.wrapping_offset(heap.rc_data as isize);
-        let guard_ok = std::ptr::eq(g, std::ptr::from_ref(list.guard()).cast::<u8>())
-            && read_at::<usize>(gw, heap.rc_strong) == 1;
-        if !guard_ok {
-            return false;
+    let lists = 'lists: {
+        unsafe {
+            let w = ptr_at(&list_v, word);
+            let l = w.wrapping_offset(heap.rc_data as isize);
+            if !(read_at::<usize>(w, heap.rc_strong) == Rc::strong_count(&list)) {
+                break 'lists false;
+            }
+            if !(read_at::<usize>(l, heap.list_len) == 3
+                && read_at::<usize>(l, heap.list_cap) == 8
+                && read_at::<isize>(l, heap.list_borrow) == 0)
+            {
+                break 'lists false;
+            }
+            let buf = read_at::<*const u8>(l, heap.list_ptr);
+            if !(std::ptr::eq(buf, buf_at)
+                && (0..3).all(|i| {
+                    read_at::<u8>(buf, i * size) == lay.tag_int
+                        && read_at::<i64>(buf, i * size + lay.word) == 5 + i64::from(i)
+                }))
+            {
+                break 'lists false;
+            }
+            let readers_ok = {
+                let mut seen = 0;
+                list.with(|_| seen = read_at::<isize>(l, heap.list_borrow));
+                seen == 1
+            };
+            if !readers_ok {
+                break 'lists false;
+            }
+            // The guard: its `Rc` is at `list_guard`, with the same header and object offsets.
+            let gw = read_at::<*const u8>(l, heap.list_guard);
+            let g = gw.wrapping_offset(heap.rc_data as isize);
+            let guard_ok = std::ptr::eq(g, std::ptr::from_ref(list.guard()).cast::<u8>())
+                && read_at::<usize>(gw, heap.rc_strong) == 1;
+            if !guard_ok {
+                break 'lists false;
+            }
+            let held = || read_at::<u64>(g, heap.guard_held);
+            let free = held() == 0;
+            let iter = list.iter_hold();
+            let iterated = held() != 0;
+            drop(iter);
+            let place = list.place_hold("probe");
+            let placed = held() != 0;
+            drop(place);
+            let released = held() == 0;
+            list.freeze();
+            let frozen = held() != 0;
+            free && iterated && placed && released && frozen
         }
-        let held = || read_at::<u64>(g, heap.guard_held);
-        let free = held() == 0;
-        let iter = list.iter_hold();
-        let iterated = held() != 0;
-        drop(iter);
-        let place = list.place_hold("probe");
-        let placed = held() != 0;
-        drop(place);
-        let released = held() == 0;
-        list.freeze();
-        let frozen = held() != 0;
-        strong_ok
-            && shape_ok
-            && elems_ok
-            && readers_ok
-            && free
-            && iterated
-            && placed
-            && released
-            && frozen
     };
     lists
 }
@@ -500,12 +518,12 @@ mod tests {
         type Edit = (&'static str, fn(&mut Heap));
         let edits: [Edit; 15] = [
             ("rc_strong", |h| h.rc_strong += 8),
-            ("rc_data", |h| h.rc_data += 8),
+            ("rc_data", |h| h.rc_data -= 8),
             ("tag_obj", |h| h.tag_obj += 1),
             ("tag_some_obj", |h| h.tag_some_obj += 1),
             ("obj_borrow", |h| h.obj_borrow += 4),
-            ("obj_len", |h| h.obj_len += 4),
-            ("obj_frozen", |h| h.obj_frozen += 1),
+            ("obj_len", |h| h.obj_len -= 4),
+            ("obj_frozen", |h| h.obj_frozen -= 1),
             ("obj_fields", |h| h.obj_fields += 8),
             ("obj_inline", |h| h.obj_inline += 1),
             ("list_borrow", |h| h.list_borrow += 8),
@@ -513,7 +531,7 @@ mod tests {
             ("list_cap", |h| h.list_cap += 8),
             ("list_ptr", |h| h.list_ptr += 8),
             ("list_guard", |h| h.list_guard -= 8),
-            ("guard_held", |h| h.guard_held += 4),
+            ("guard_held", |h| h.guard_held -= 8),
         ];
         for (name, edit) in edits {
             let mut wrong = heap;

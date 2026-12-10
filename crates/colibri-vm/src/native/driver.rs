@@ -1322,7 +1322,7 @@ fn heap_access_follows_the_contract_and_the_protocol(m: &mut Machine, p: &Progra
     let mut fiber = fiber_for(m, &main);
     let n = fiber.regs.len().max(16);
     fiber.regs.resize(n, Value::Unit);
-    let mut ctx = NativeCtx::new(m, &mut fiber);
+    let ctx = NativeCtx::new(m, &mut fiber);
     let regs = ctx.regs_ptr;
     heap::class_objects_are_read_and_written_by_offset(regs);
     heap::references_are_counted_inline_by_the_protocol(regs);
