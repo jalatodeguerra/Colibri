@@ -32,6 +32,7 @@ An optional result, `T?`, is `none` when there is nothing to return.
 | `assert_ne(left, right)`, `assert_ne(left, right, message)` | panics when the two are equal, and shows both |
 | `assert_ok(result) -> T`, `assert_ok(result, message) -> T` | returns the value of an `ok` `Result`, or panics with the error |
 | `assert_err(result) -> E`, `assert_err(result, message) -> E` | returns the error of an `err` `Result`, or panics with the value |
+| `assert_panics(f) -> str`, `assert_panics(f, message) -> str` | runs the function `f` and panics when it does not panic; returns the message of the panic it caused |
 | `assert_near(actual, expected)`, `assert_near(actual, expected, eps, message)` | panics when two `float` values differ by more than `eps` (default `0.000001`) or either is `NaN` |
 | `compare(a, b) -> int` | -1, 0 or 1 for two values of an ordered type (tuples work too) |
 | `error(message) -> Error` | an `Error` made from a message |
@@ -41,7 +42,7 @@ An optional result, `T?`, is `none` when there is nothing to return.
 | `wait_real(seconds)`, `wait_until(condition)`, `wait_for(signal)` | pause a coroutine; they panic when not called from a coroutine started with `go`, `main` included |
 | `Map[K, V]()`, `Set[T]()`, `StrBuilder()`, `BytesBuilder()`, `Bytes(list)`, `CoGroup()`, `Signal()` | make a value of a built-in type |
 
-A function of your own at the top level with the name `assert_ne`, `assert_ok`, `assert_err`, `assert_near`, `compare` or `error` takes the place of that one in your program (there is no "defined more than once" error). `print`, `panic`, `assert`, `assert_eq`, `wait`, `wait_until`, `wait_real` and `wait_for` cannot be redefined.
+A function of your own at the top level with the name `assert_ne`, `assert_ok`, `assert_err`, `assert_panics`, `assert_near`, `compare` or `error` takes the place of that one in your program (there is no "defined more than once" error). `print`, `panic`, `assert`, `assert_eq`, `wait`, `wait_until`, `wait_real` and `wait_for` cannot be redefined.
 
 ```colibri
 fn main() {
@@ -49,6 +50,7 @@ fn main() {
     assert_eq(1 + 1, 2)
     assert_ne(1, 2)
     assert_near(0.1 + 0.2, 0.3)
+    assert_panics(fn() { panic("boom") })
     let r_ok: Result[int, str] = ok(42)
     let r_err: Result[int, str] = err("nope")
     print(assert_ok(r_ok))

@@ -1130,6 +1130,7 @@ fn builtin_signature(name: &str) -> Option<&'static str> {
         "assert_ne" => "fn assert_ne[T: Eq](left: T, right: T, message: str = \"\")",
         "assert_ok" => "fn assert_ok[T, E](result: Result[T, E], message: str = \"\") -> T",
         "assert_err" => "fn assert_err[T, E](result: Result[T, E], message: str = \"\") -> E",
+        "assert_panics" => "fn assert_panics(f: fn(), message: str = \"\") -> str",
         "assert_near" => {
             "fn assert_near(actual: float, expected: float, eps: float = 0.000001, message: str = \"\")"
         }
@@ -1493,6 +1494,7 @@ mod tests {
         assert!(builtin_signature("assert_ne").is_some());
         assert!(builtin_signature("assert_ok").is_some());
         assert!(builtin_signature("assert_err").is_some());
+        assert!(builtin_signature("assert_panics").is_some());
         assert!(builtin_signature("assert_near").is_some());
     }
 }

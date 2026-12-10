@@ -1,0 +1,35 @@
+// `assert_panics(f)` runs `f` and passes only if it panics. It gives back the panic message.
+fn boom(n: int) -> int {
+    if n == 0 {
+        panic("zero not allowed")
+    }
+    return n
+}
+
+struct Account {
+    balance: int
+}
+
+impl Account {
+    fn take(self, amount: int) {
+        if amount > self.balance {
+            panic("insufficient funds: {amount} > {self.balance}")
+        }
+    }
+}
+
+fn main() {
+    print(assert_panics(fn() { boom(0) }))
+    let a = Account { balance: 5 }
+    print(assert_panics(fn() => a.take(9)))
+    print(assert_panics(fn() => print([1][5])))
+    // The message that says what the call is about.
+    assert_panics(fn() { boom(0) }, "boom(0) must panic")
+    // It checks the text of the message when the caller does.
+    assert(assert_panics(fn() { boom(0) }).contains("zero"))
+    print("done")
+}
+// expect: zero not allowed
+// expect: insufficient funds: 9 > 5
+// expect: index 5 out of bounds for list of length 1
+// expect: done

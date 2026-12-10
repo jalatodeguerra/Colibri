@@ -36,7 +36,7 @@
         { "name": "storage.modifier.colibri", "match": "\\b(pub|mut|weak|own|borrow|extern|unsafe)\\b" },
         { "name": "variable.language.self.colibri", "match": "\\bself\\b" },
         { "name": "constant.language.colibri", "match": "\\b(true|false|none)\\b" },
-        { "name": "support.function.builtin.colibri", "match": "\\b(some|ok|err|print|panic|assert|assert_eq|assert_ne|assert_ok|assert_err|assert_near|wait|wait_until|wait_real|wait_for|compare|error)\\b" }
+        { "name": "support.function.builtin.colibri", "match": "\\b(some|ok|err|print|panic|assert|assert_eq|assert_ne|assert_ok|assert_err|assert_panics|assert_near|wait|wait_until|wait_real|wait_for|compare|error)\\b" }
       ]
     },
     "types": {
