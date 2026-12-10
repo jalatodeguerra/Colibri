@@ -539,4 +539,23 @@ mod tests {
             assert!(!check_heap(&lay, &wrong), "{name} off by some: not caught");
         }
     }
+
+    /// Inline counting is for a thin `Rc` that counts down to a release: an object, an optional
+    /// object, a list. Not a weak value, a closure, a host value, a string (a fat `Rc`), a map, a
+    /// handle: those are the helpers', by the tag.
+    #[test]
+    fn only_objects_and_lists_are_counted_inline() {
+        use colibri_core::value::layout as contract;
+        let heap = probe().and_then(|l| l.heap).expect("the heap layout");
+        let mask = heap.rc_tag_mask();
+        let counted = [
+            contract::TAG_OBJ,
+            contract::TAG_SOME_OBJ,
+            contract::TAG_LIST,
+        ];
+        for tag in 0..32u8 {
+            let in_mask = mask & (1 << tag) != 0;
+            assert_eq!(in_mask, counted.contains(&tag), "tag {tag}");
+        }
+    }
 }

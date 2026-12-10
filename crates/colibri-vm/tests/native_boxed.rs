@@ -540,7 +540,7 @@ fn main() {
     let mut t = 0
     for i in 0..10 { t += k.v + i }
     print(t)
-    k.v = 7
+    for i in 0..10 { k.v = i }
     print(k.v)
 }
 ",
@@ -635,7 +635,7 @@ fn main() {
     for i in 0..3 { t += ys[i] }
     print(t)
     print(ys.len())
-    ys[1] = 9
+    for i in 0..3 { ys[1] = 9 + i }
 }
 ",
     );
@@ -651,7 +651,7 @@ fn main() {
     let mut t = 0
     for i in 0..3 { t += ys[i] }
     print(t)
-    ys.push(4)
+    for i in 0..3 { ys.push(4 + i) }
 }
 ",
     );
@@ -725,4 +725,37 @@ fn main() {
     // of options by `none`, in loops: the object let go has its hook run (by the helper).
     assert!(o.stdout.contains("drop 31"), "{:?}", o.stdout);
     assert!(o.stdout.contains("drop 42"), "{:?}", o.stdout);
+}
+
+/// A local that holds the only reference to an object with a hook is replaced in a loop: the
+/// object is let go by the helper (the hook runs, in order); only a reference that is not the
+/// last is let go inline (`e` has a second holder, `keep`, and is let go inline until the end).
+#[test]
+fn replacing_the_last_reference_in_a_loop_runs_the_hook() {
+    let o = compare_inline(
+        "class Tok { id: int }
+impl Drop for Tok {
+    fn drop(self) { print(\"drop {self.id}\") }
+}
+fn main() {
+    let mut d = Tok { id: 0 }
+    let mut e = Tok { id: 100 }
+    let keep = e
+    for i in 0..5 {
+        d = Tok { id: i + 1 }
+        e = Tok { id: 100 + i + 1 }
+        print(\"step {i} {d.id} {e.id} {keep.id}\")
+    }
+    print(\"end\")
+}
+",
+    );
+    assert_eq!(o.panic, None);
+    for id in [0, 1, 2, 3, 4, 101, 102, 103, 104] {
+        assert!(
+            o.stdout.contains(&format!("drop {id}\n")),
+            "{id}: {:?}",
+            o.stdout
+        );
+    }
 }
