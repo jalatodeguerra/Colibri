@@ -1266,13 +1266,10 @@ they have.
 - Tooling: `run`, `check`, `test`, `fmt`, `new`, `build` (single-file executables, other platforms, web pages), `repl`, `lsp`, `debug` (DAP), hot reload, the leak detector and a sampling profiler.
 - Using Rust crates from a Colibri package through generated bindings (`[rust-dependencies]`,
   `colibri bindings`), on Linux, macOS and Windows; not yet in web builds.
-
-**Next:**
-
-- Speed (in progress): the goal is to beat CPython 3.13 on every program in
-  [`benchmarks/`](benchmarks/README.md); the VM is now ahead of it on all eight programs
-  there. The `colibri` command also compiles hot code to machine code with Cranelift by default
-  on Linux, macOS and Windows (`--native=off` or `COLIBRI_NATIVE=off` turns it off; see [the tools](guide/tools.md#the-native-tier---native)).
+- Speed: faster than CPython 3.13 on all eight programs in [`benchmarks/`](benchmarks/README.md),
+  from 1.1× (`structs`) to 11× (`loop`). The `colibri` command compiles hot code to machine code
+  with Cranelift by default on Linux, macOS and Windows (`--native=off` or `COLIBRI_NATIVE=off`
+  turns it off; see [the tools](guide/tools.md#the-native-tier---native)).
 
 **Later:**
 
