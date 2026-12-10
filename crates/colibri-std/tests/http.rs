@@ -371,9 +371,20 @@ fn serve_garbage() -> String {
     let port = listener.local_addr().unwrap().port();
     thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut buf = [0u8; 4096];
+            // Read the client's hello first, answer in plain HTTP, then wait for the client to
+            // close. Closing with unread bytes in the socket makes Windows reset the connection,
+            // and a client that has not read the answer yet then sees a reset (a connect error),
+            // not the garbage (a TLS error).
+            let _ = stream.read(&mut buf);
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
             let _ = stream.flush();
-            thread::sleep(Duration::from_millis(50));
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+            }
         }
     });
     format!("127.0.0.1:{port}")
