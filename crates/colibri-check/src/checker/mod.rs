@@ -224,6 +224,8 @@ pub(crate) struct Checker<'a> {
     pub refs: Option<Vec<(Span, Span)>>,
     /// While positive, diagnostics are dropped (re-checking a default argument at a call).
     muted: u32,
+    /// Errors that were reported while muted (see [`Checker::muted_errors`]).
+    muted_errors: usize,
     pub values: HashMap<String, ValueRef>,
     /// Type names that exist but cannot be used yet (they were declared with an unsupported
     /// construct), so uses of them do not cascade into "unknown type".
@@ -502,6 +504,7 @@ impl<'a> Checker<'a> {
             facts: None,
             refs: None,
             muted: 0,
+            muted_errors: 0,
             values: HashMap::new(),
             poisoned_types: HashSet::new(),
             declaring_module_enum: false,
@@ -664,6 +667,8 @@ impl<'a> Checker<'a> {
                 self.error_count += 1;
             }
             self.diags.push(diag);
+        } else if diag.is_error() {
+            self.muted_errors += 1;
         }
     }
 
@@ -682,6 +687,13 @@ impl<'a> Checker<'a> {
     /// How many errors (not warnings) have been reported so far.
     pub fn error_count(&self) -> usize {
         self.error_count
+    }
+
+    /// How many errors were swallowed while muted so far: code checked a second time under
+    /// [`Checker::mute`] (a default value at its call) compares it before and after, because an
+    /// error there would otherwise leave an expression that was never checked in the program.
+    pub fn muted_errors(&self) -> usize {
+        self.muted_errors
     }
 
     pub fn mute(&mut self) {

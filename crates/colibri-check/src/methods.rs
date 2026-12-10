@@ -487,8 +487,9 @@ impl FnCtx<'_, '_> {
             );
             return self.error_expr(span);
         }
+        let names: Vec<String> = generics.iter().map(|g| g.name.clone()).collect();
         self.finish_method(
-            callee, &fname, receiver, params, ret, vars, recv, name, base_span, args, span,
+            callee, &fname, receiver, params, ret, vars, names, recv, name, base_span, args, span,
         )
     }
 
@@ -543,8 +544,9 @@ impl FnCtx<'_, '_> {
         } else {
             Callee::Bound { iface, method }
         };
+        let names: Vec<String> = m.generics.iter().map(|g| g.name.clone()).collect();
         self.finish_method(
-            callee, &fname, m.receiver, params, ret, vars, recv, name, base_span, args, span,
+            callee, &fname, m.receiver, params, ret, vars, names, recv, name, base_span, args, span,
         )
     }
 
@@ -558,6 +560,7 @@ impl FnCtx<'_, '_> {
         params: Vec<ParamInfo<'_>>,
         ret: Ty,
         type_args: Vec<Ty>,
+        type_names: Vec<String>,
         recv: Expr,
         name: &ast::Ident,
         base_span: Span,
@@ -591,7 +594,14 @@ impl FnCtx<'_, '_> {
             Receiver::Value(recv)
         };
         let rest = params.get(1..).unwrap_or_default();
-        let Some(bound) = self.bind_args(fname, rest, args, span, 1) else {
+        let scope: Vec<(String, Ty)> = type_names
+            .into_iter()
+            .zip(type_args.iter().cloned())
+            .collect();
+        let saved_scope = std::mem::replace(&mut self.default_scope, scope);
+        let bound = self.bind_args(fname, rest, args, span, 1);
+        self.default_scope = saved_scope;
+        let Some(bound) = bound else {
             return self.error_expr_typed(span, ret);
         };
         self.finish_call(callee, Some(receiver), bound, ret, type_args, span)

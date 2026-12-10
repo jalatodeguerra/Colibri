@@ -195,6 +195,9 @@ pub(crate) struct FnCtx<'c, 'a> {
     pub obligations: Vec<Obligation>,
     /// Calls of generic functions, whose type arguments must all be known by the end.
     pub generic_calls: Vec<GenericCall>,
+    /// The type parameters of the function being called, by name, with the types this call gives
+    /// them: what a default value that names `T` (`empty[T]()`) means at the call.
+    pub default_scope: Vec<(String, Ty)>,
     /// The result types of closures whose body never returns (it ends in `panic`): `()` unless
     /// something fixed them by the time the body is settled.
     pub(crate) diverging_rets: Vec<Ty>,
@@ -331,6 +334,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             done: Vec::new(),
             obligations: Vec::new(),
             generic_calls: Vec::new(),
+            default_scope: Vec::new(),
             diverging_rets: Vec::new(),
             send_checks: Vec::new(),
             dyn_checks: Vec::new(),

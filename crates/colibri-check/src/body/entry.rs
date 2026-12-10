@@ -418,14 +418,21 @@ impl<'c, 'a> FnCtx<'c, 'a> {
 
     /// Re-checks a default argument at a call site, in the callee's module-level scope, with
     /// its diagnostics already reported once.
+    ///
+    /// `scope` names the type parameters of what is called and the types the call gives them,
+    /// so that a default that writes `empty[T]()` means the `T` of this call.
     pub fn check_default_at_call(
         &mut self,
         default: &ast::Expr,
         ty: &Ty,
         call: Span,
         module: ModId,
+        scope: &[(String, Ty)],
     ) -> Expr {
         let floor = std::mem::replace(&mut self.scope_floor, self.scopes.len());
+        let scope_mark = self.ck.type_scope.len();
+        self.ck.type_scope.extend(scope.iter().cloned());
+        let muted_before = self.ck.muted_errors();
         self.ck.mute();
         let back = self.ck.enter_module(module);
         let mark = self.deps.len();
@@ -437,8 +444,20 @@ impl<'c, 'a> FnCtx<'c, 'a> {
         let ok = self.infer.coerce(&value.ty, ty).is_ok();
         self.ck.enter_module(back);
         self.ck.unmute();
+        self.ck.type_scope.truncate(scope_mark);
         self.scope_floor = floor;
         value.span = call;
-        if ok { value } else { self.error_expr(call) }
+        // The default was checked where it is written, so an error here is the checker's, not
+        // the program's. It is said, because the expression that is left has no type and the
+        // program would stop at run time with "unchecked expression".
+        if ok && self.ck.muted_errors() == muted_before {
+            return value;
+        }
+        self.ck.report(
+            Diagnostic::error("the default value cannot be used in this call", call).with_hint(
+                "write the argument out at the call; this is a limit of the checker, not a mistake in the default",
+            ),
+        );
+        self.error_expr(call)
     }
 }

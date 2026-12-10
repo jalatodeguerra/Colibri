@@ -878,6 +878,9 @@ Pair { first: 1, second: "a" }
 2
 ```
 
+The default value of a struct field or of a parameter may name the type parameters and call generic
+functions with them (`items: List[T] = empty[T]()`): `T` is the type of the literal or call that uses the default.
+
 A type parameter that no argument mentions can still be inferred through a bound. Here `T` appears
 only in the bound `S: Spans[T]`, and once `S` is `Iv[int]` the one `impl` of `Spans` for `Iv`
 says that `T` is `int`. When nothing fixes a parameter, the error names it and shows the call to

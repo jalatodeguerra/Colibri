@@ -822,7 +822,15 @@ impl FnCtx<'_, '_> {
         };
         let ret = info.ret.subst(&map);
         self.too_many_hint = self.with_variant_hint(f, &info.name, params.len(), args);
+        let scope: Vec<(String, Ty)> = info
+            .generics
+            .iter()
+            .map(|g| g.name.clone())
+            .zip(type_args.iter().cloned())
+            .collect();
+        let saved_scope = std::mem::replace(&mut self.default_scope, scope);
         let bound = self.bind_args(&info.name, params, args, span, 0);
+        self.default_scope = saved_scope;
         self.too_many_hint = None;
         let Some(bound) = bound else {
             return self.error_expr_typed(span, ret);
@@ -1209,7 +1217,9 @@ impl FnCtx<'_, '_> {
             match (slot, param.default) {
                 (Some(b), _) => bound.push(b),
                 (None, Some(default)) => {
-                    let expr = self.check_default_at_call(default, &param.ty, span, param.module);
+                    let scope = self.default_scope.clone();
+                    let expr =
+                        self.check_default_at_call(default, &param.ty, span, param.module, &scope);
                     bound.push(Bound { expr, source: None });
                 }
                 (None, None) => missing.push(param),
