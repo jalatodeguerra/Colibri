@@ -103,14 +103,18 @@ impl Lower<'_, '_> {
         self.b.ins().icmp_imm_s(IntCC::Equal, t, i64::from(tag))
     }
 
-    /// A condition: tag `t` is one of the bits of `mask`.
+    /// A condition: tag `t` is one of the bits of `mask`. A tag of 32 or more is in no mask: the
+    /// shift alone would take it modulo 32 (Cranelift masks the amount), so that a variant added
+    /// past tag 31 would pass as the one 32 below it.
     fn tag_in(&mut self, t: Value, mask: u32) -> Value {
         let t32 = self.b.ins().uextend(I32, t);
         let m = self.b.ins().iconst(I32, i64::from(mask));
         let bit = self.b.ins().ushr(m, t32);
         let one = self.b.ins().iconst(I32, 1);
         let bit = self.b.ins().band(bit, one);
-        self.b.ins().icmp_imm_s(IntCC::NotEqual, bit, 0)
+        let set = self.b.ins().icmp_imm_s(IntCC::NotEqual, bit, 0);
+        let small = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, t32, 32);
+        self.b.ins().band(set, small)
     }
 
     /// The object of a `Rc` held in the word of the value at `at`, which must have tag `tag`.

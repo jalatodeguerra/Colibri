@@ -63,8 +63,9 @@ unsafe fn rc_object(hl: &Hl, at: *const Value, t: u8) -> Option<*mut u8> {
     unsafe { (tag(at) == t).then(|| word(hl, at).offset(hl.h.rc_data as isize)) }
 }
 
+/// `tag_in` of `rc_tag_mask`: a tag of 32 or more is in no mask.
 fn counted(hl: &Hl, t: u8) -> bool {
-    hl.h.rc_tag_mask() >> t & 1 != 0
+    t < 32 && hl.h.rc_tag_mask() >> t & 1 != 0
 }
 
 /// `obj_field`.
