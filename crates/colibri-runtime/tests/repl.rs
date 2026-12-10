@@ -327,6 +327,32 @@ fn type_of_and_load_report_kinds_too() {
 }
 
 #[test]
+fn load_refuses_source_that_does_not_parse() {
+    let (mut r, out) = repl();
+    r.eval("fn keep() -> int => 7").unwrap();
+    // The first declaration is fine, the second does not parse: nothing of the text is taken,
+    // neither the good declaration nor the top-level statement that would print.
+    let source = "fn good() -> int => 1\nprint(\"must not run\")\nfn bad(x: int,, y: int) => 1\n";
+    let e = r.load(source).unwrap_err();
+    assert_eq!(e.kind(), Kind::Syntax, "{e}");
+    assert_eq!(e.span().map(|s| s.0), Some(3), "{e}");
+    assert!(e.rendered().contains("fn bad("), "{}", e.rendered());
+    assert!(
+        r.eval("good()").is_err(),
+        "a declaration of the refused text was kept"
+    );
+    assert_eq!(out.contents(), "", "the refused text ran");
+    // The session is as it was: the earlier definition works, and a good load goes through.
+    assert_eq!(r.eval("keep()").unwrap().as_deref(), Some("= 7 : int"));
+    r.load("fn good() -> int => 1\n").unwrap();
+    assert_eq!(r.eval("good()").unwrap().as_deref(), Some("= 1 : int"));
+    // A lexical error is refused the same way.
+    let e = r.load("fn other() -> str => \"unterminated\n").unwrap_err();
+    assert_eq!(e.kind(), Kind::Syntax, "{e}");
+    assert!(r.eval("other()").is_err());
+}
+
+#[test]
 fn a_cancelled_run_is_cancelled_and_the_session_stays_usable() {
     let out = colibri::SharedBuffer::new();
     let mut vm = colibri::Vm::builder().stdout(Box::new(out)).build();
