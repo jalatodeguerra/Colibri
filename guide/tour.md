@@ -878,6 +878,37 @@ Pair { first: 1, second: "a" }
 2
 ```
 
+A type parameter that no argument mentions can still be inferred through a bound. Here `T` appears
+only in the bound `S: Spans[T]`, and once `S` is `Iv[int]` the one `impl` of `Spans` for `Iv`
+says that `T` is `int`. When nothing fixes a parameter, the error names it and shows the call to
+write: `cannot infer `T` in the call to `pick`` with the help ``pick[<T>, int](...)``, where you
+put a type in place of `<T>`.
+
+```colibri
+struct Iv[T] {
+    lo: T
+    hi: T
+}
+
+interface Spans[T: Ord] {
+    fn span(self) -> Iv[T]
+}
+
+impl[T: Ord] Spans[T] for Iv[T] {
+    fn span(self) -> Iv[T] => self
+}
+
+fn first_lo[T: Ord, S: Spans[T]](items: List[S]) -> T => items[0].span().lo
+
+fn main() {
+    print(first_lo([Iv { lo: 1, hi: 3 }]))
+}
+```
+
+```output
+1
+```
+
 ## Operators on your own types
 
 `+ - * /` and unary `-` are the interfaces `Add`, `Sub`, `Mul`, `Div` and `Neg`. `Add[R, O]` has a

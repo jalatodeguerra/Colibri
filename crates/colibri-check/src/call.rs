@@ -944,6 +944,7 @@ impl FnCtx<'_, '_> {
             self.generic_calls.push(GenericCall {
                 args: vars.clone(),
                 names: generics.iter().map(|g| g.name.clone()).collect(),
+                skip,
                 func: func.to_string(),
                 span,
             });
@@ -1257,6 +1258,7 @@ impl FnCtx<'_, '_> {
         type_args: Vec<Ty>,
         span: Span,
     ) -> Expr {
+        self.infer_from_bounds();
         let mut place = None;
         match receiver {
             Some(Receiver::Value(expr)) => bound.insert(

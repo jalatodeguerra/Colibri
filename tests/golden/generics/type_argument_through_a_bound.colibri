@@ -1,0 +1,24 @@
+// A type parameter that only another parameter's bound mentions is inferred from the impl.
+struct Iv[T] { lo: T, hi: T }
+interface Spans[T: Ord] { fn span(self) -> Iv[T] }
+impl[T: Ord] Spans[T] for Iv[T] { fn span(self) -> Iv[T] => self }
+struct Pt { x: float }
+impl Spans[str] for Pt { fn span(self) -> Iv[str] => Iv { lo: "a", hi: "b" } }
+
+fn first_lo[T: Ord, S: Spans[T]](items: List[S]) -> T => items[0].span().lo
+fn hi[T: Ord, S: Spans[T]](item: S) -> T => item.span().hi
+
+fn main() {
+    let x = first_lo([Iv { lo: 1, hi: 3 }])
+    print(x)
+    print(first_lo([Pt { x: 1.0 }]))
+    print(hi(Iv { lo: 2.5, hi: 3.0 }) + 1.0)
+    let n: int = hi(Iv { lo: 1, hi: 9 })
+    print(n + 1)
+    print([Iv { lo: "x", hi: "y" }].map(fn(i) => hi(i)))
+}
+// expect: 1
+// expect: a
+// expect: 4.0
+// expect: 10
+// expect: ["y"]

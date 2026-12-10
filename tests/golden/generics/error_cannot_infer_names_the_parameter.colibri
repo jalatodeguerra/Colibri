@@ -1,0 +1,8 @@
+// The error names the parameter and the hint writes the arguments that are known.
+interface Spans[T: Ord] { fn span(self) -> T }
+fn pick[T: Ord, S: Spans[T], U](a: S) -> int => 1
+
+fn main() {
+    let a = pick(1) // error: cannot infer `T` in the call to `pick` // help: write the type arguments explicitly, like `pick[<T>, int, <U>](...)`
+    print(a)
+}

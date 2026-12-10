@@ -9,7 +9,7 @@ use colibri_syntax::{Diagnostic, Span};
 use crate::checker::{Dep, ParamInfo, ScriptStep};
 use crate::hir::{self, Block, Body, Expr};
 use crate::modules::ModId;
-use crate::obligations::Obligation;
+use crate::obligations::{Obligation, Origin};
 use crate::types::Ty;
 use crate::zonk;
 
@@ -64,6 +64,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
     /// Decides what had to wait for the body's types: type arguments that were never fixed,
     /// then the bounds the body relies on.
     fn settle(&mut self) {
+        self.infer_from_bounds();
         for ret in std::mem::take(&mut self.diverging_rets) {
             if matches!(self.infer.shallow(&ret), Ty::Infer(_)) {
                 let _ = self.infer.unify(&ret, &Ty::Unit);
@@ -74,16 +75,24 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             for (arg, name) in call.args.iter().zip(&call.names) {
                 let (_, unresolved) = self.infer.finalize(arg);
                 if unresolved && self.ck.error_count() == self.errors_at_start {
-                    let others: Vec<&str> = call.names.iter().map(String::as_str).collect();
-                    let example = vec!["int"; others.len()].join(", ");
+                    // The type arguments the call can be written with: the ones that are
+                    // known as they are, `<T>` where the caller has to choose.
+                    let mut shown = Vec::new();
+                    for (a, n) in call.args.iter().zip(&call.names).skip(call.skip) {
+                        shown.push(match self.infer.finalize(a) {
+                            (ty, false) => ty.render(&self.ck.types),
+                            _ => format!("<{n}>"),
+                        });
+                    }
                     self.ck.report(
                         Diagnostic::error(
                             format!("cannot infer `{name}` in the call to `{}`", call.func),
                             call.span,
                         )
                         .with_hint(format!(
-                            "write the type explicitly, like `{}[{example}](...)`, or annotate the result",
-                            call.func
+                            "`{name}` is fixed by neither the arguments nor how the result is used: write the type arguments explicitly, like `{}[{}](...)` with a type in place of `<{name}>`, or annotate the result",
+                            call.func,
+                            shown.join(", ")
                         )),
                     );
                     break;
@@ -96,11 +105,57 @@ impl<'c, 'a> FnCtx<'c, 'a> {
         let mut seen: HashSet<(Ty, crate::types::TypeId, Span)> = HashSet::new();
         for ob in obligations {
             let ty = self.infer.finalize(&ob.ty).0;
-            let args: Vec<Ty> = ob.args.iter().map(|a| self.infer.finalize(a).0).collect();
+            let mut args_open = false;
+            let args: Vec<Ty> = ob
+                .args
+                .iter()
+                .map(|a| {
+                    let (a, open) = self.infer.finalize(a);
+                    args_open |= open;
+                    a
+                })
+                .collect();
+            // An argument left open was reported already (`cannot infer`): do not blame the
+            // type for not implementing `Spans[{error}]` as well.
+            if args_open && self.ck.error_count() > self.errors_at_start {
+                continue;
+            }
             if !seen.insert((ty.clone(), ob.iface, ob.span)) {
                 continue;
             }
             self.ck.check_obligation(&Obligation { ty, args, ..ob });
+        }
+    }
+
+    /// Fixes a type argument that only a bound mentions. In
+    /// `fn first_lo[T: Ord, S: Spans[T]](items: List[S]) -> T` no parameter has a `T`, but once
+    /// `S` is `Iv[int]` the bound `Iv[int]: Spans[T]` has one impl, and it says `T` is `int`.
+    /// Runs when a call has its arguments, and again when the body is settled.
+    pub(crate) fn infer_from_bounds(&mut self) {
+        for i in 0..self.obligations.len() {
+            let ob = &self.obligations[i];
+            if !matches!(ob.origin, Origin::Bound { .. }) || ob.args.is_empty() {
+                continue;
+            }
+            let args: Vec<Ty> = ob.args.iter().map(|a| self.infer.resolve(a)).collect();
+            if !args.iter().any(|a| matches!(a, Ty::Infer(_))) {
+                continue;
+            }
+            let ty = self.infer.resolve(&ob.ty);
+            if matches!(ty, Ty::Infer(_)) {
+                continue;
+            }
+            let Some(wanted) = self.ck.env().impl_iface_args(&ty, ob.iface) else {
+                continue;
+            };
+            if wanted.len() != args.len() {
+                continue;
+            }
+            for (have, want) in args.iter().zip(&wanted) {
+                if matches!(have, Ty::Infer(_)) {
+                    let _ = self.infer.unify(have, want);
+                }
+            }
         }
     }
 

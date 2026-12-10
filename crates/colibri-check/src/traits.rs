@@ -153,6 +153,21 @@ pub(crate) fn match_ty(
     }
 }
 
+/// Whether `ty` mentions one of the type parameters `params`.
+fn mentions_param(ty: &Ty, params: &[ParamId]) -> bool {
+    let any = |ts: &[Ty]| ts.iter().any(|t| mentions_param(t, params));
+    match ty {
+        Ty::Param(p, _) => params.contains(p),
+        Ty::Tuple(ts) | Ty::Adt(_, ts) | Ty::Dyn(_, ts) => any(ts),
+        Ty::List(t) | Ty::Set(t) | Ty::Option(t) | Ty::Range(t) | Ty::Ptr(t) => {
+            mentions_param(t, params)
+        }
+        Ty::Map(a, b) => mentions_param(a, params) || mentions_param(b, params),
+        Ty::Fn(ps, r) => any(ps) || mentions_param(r, params),
+        _ => false,
+    }
+}
+
 const MAX_TRAIT_DEPTH: usize = 64;
 
 #[derive(Default)]
@@ -253,6 +268,28 @@ impl Env<'_> {
     }
 
     /// The explicit implementation of `iface` for the head of `ty`, if there is one.
+    /// The interface arguments that the explicit `impl` of `iface` for `ty` fixes: for
+    /// `impl[T: Ord] Spans[T] for Iv[T]` and `Iv[int]`, `[int]`. `None` when `ty` has no such
+    /// impl, or when the impl leaves one of its arguments open (a parameter that only a bound
+    /// of the impl mentions). Operators and the derived interfaces are left out.
+    pub fn impl_iface_args(&self, ty: &Ty, iface: TypeId) -> Option<Vec<Ty>> {
+        if is_operator(iface) || iface == SHOW || iface == CLONE {
+            return None;
+        }
+        let id = self.user_impl_for(ty, iface)?;
+        let info = &self.impls[id.0 as usize];
+        let params: Vec<ParamId> = info.generics.iter().map(|g| g.id).collect();
+        let mut subst = Vec::new();
+        if !match_ty(&info.target, ty, &params, &mut subst) {
+            return None;
+        }
+        let args: Vec<Ty> = info.iface_args.iter().map(|a| a.subst(&subst)).collect();
+        if args.iter().any(|a| mentions_param(a, &params)) {
+            return None;
+        }
+        Some(args)
+    }
+
     fn user_impl_for(&self, ty: &Ty, iface: TypeId) -> Option<ImplId> {
         self.by_key.get(&(key_of(ty)?, iface)).copied()
     }

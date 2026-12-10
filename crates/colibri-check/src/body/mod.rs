@@ -228,6 +228,8 @@ pub(crate) struct FnCtx<'c, 'a> {
 pub(crate) struct GenericCall {
     pub args: Vec<Ty>,
     pub names: Vec<String>,
+    /// How many leading parameters belong to the enclosing `impl` (never written out).
+    pub skip: usize,
     pub func: String,
     pub span: Span,
 }
