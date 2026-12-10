@@ -113,6 +113,19 @@ impl<'a> Ctx<'a> {
         Some(crate::CancelHandle::new(state, core.sched.ext().waker()).shielded(shielded))
     }
 
+    /// Whether this `Vm` was told to stop by a flag that another thread sets: the pool of thread
+    /// tasks sets it when the program ends, and a task that waits in a host function (a sleep,
+    /// say) should return soon after it turns `true`, as `wait(seconds)` does. `false` in the
+    /// main `Vm`, which is stopped by [`Ctx::cancel_handle`].
+    pub fn stop_requested(&self) -> bool {
+        self.eng.core().cancelled_flag()
+    }
+
+    /// Whether this `Vm` has such a flag at all (the `Vm` of a thread task does).
+    pub fn has_stop_flag(&self) -> bool {
+        self.eng.core().has_cancel_flag()
+    }
+
     /// How many host functions are running, one inside another (at least 1 inside a host
     /// function).
     pub fn host_depth(&self) -> u32 {

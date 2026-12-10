@@ -5,6 +5,9 @@ use colibri_runtime::{Cap, Ctx, Error, Vm};
 use crate::config::State;
 use crate::{needs, plain};
 
+/// How long `time.sleep` in a thread task sleeps before it looks whether the program ended.
+const STOP_SLICE: f64 = 0.05;
+
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     let web = vm.state_mut::<State>().is_some_and(|s| s.web);
     let mut m = vm.std_module("time");
@@ -42,10 +45,30 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
                 // With a cancel handle the sleep ends when the host cancels the run, and the run
                 // ends as this returns.
                 let cancel = cx.cancel_handle();
-                if let Some(state) = cx.state_mut::<State>() {
-                    match &cancel {
-                        Some(handle) => state.clock.sleep_or_wake(seconds, &mut |d| handle.wait(d)),
-                        None => state.clock.sleep(seconds),
+                if let Some(handle) = &cancel {
+                    if let Some(state) = cx.state_mut::<State>() {
+                        state.clock.sleep_or_wake(seconds, &mut |d| handle.wait(d));
+                    }
+                    return;
+                }
+                // A thread task is stopped when the program ends: its sleep goes on in short
+                // slices and looks at the flag between them, so that the program does not
+                // wait for the whole sleep.
+                if !cx.has_stop_flag() {
+                    if let Some(state) = cx.state_mut::<State>() {
+                        state.clock.sleep(seconds);
+                    }
+                    return;
+                }
+                let mut left = seconds;
+                while left > 0.0 {
+                    let slice = left.min(STOP_SLICE);
+                    if let Some(state) = cx.state_mut::<State>() {
+                        state.clock.sleep(slice);
+                    }
+                    left -= slice;
+                    if cx.stop_requested() {
+                        return;
                     }
                 }
             }),

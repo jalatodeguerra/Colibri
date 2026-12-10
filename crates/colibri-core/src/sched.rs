@@ -175,6 +175,10 @@ pub(crate) struct SchedScope {
 /// `false` they end at their first pause, as they did before. One place to change the policy.
 pub const DEFERS_PAUSE: bool = true;
 
+/// How long a sleep on the clock goes on before it looks at the stop flag (see
+/// [`Scheduler::clock_sleep`]): the longest a program that was told to stop waits for a `wait`.
+const STOP_SLICE: f64 = 0.05;
+
 /// The per-`Core` coroutine scheduler.
 #[doc(hidden)]
 pub struct Scheduler {
@@ -207,6 +211,10 @@ pub struct Scheduler {
     pub(crate) measure_idle: bool,
     /// Whether a host can end a sleep from another thread (it asked for a cancel handle).
     pub(crate) cancel_wakes: bool,
+    /// The flag of [`crate::Core::set_cancel_flag`] (a pool worker's, or a host's stop flag): a
+    /// sleep on the clock looks at it every [`STOP_SLICE`] seconds, so that setting it ends a
+    /// `wait` that nothing else would wake.
+    pub(crate) stop_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The real nanoseconds spent in `clock_sleep` since `measure_idle` was turned on.
     pub(crate) idle_nanos: u64,
     /// The coroutines waiting for each signal, in wait order.
@@ -247,6 +255,7 @@ impl Scheduler {
             clock: Box::new(SystemClock::new()),
             measure_idle: false,
             cancel_wakes: false,
+            stop_flag: None,
             idle_nanos: 0,
             signals: IdMap::default(),
             joiners: IdMap::default(),
@@ -445,7 +454,10 @@ impl Scheduler {
     pub fn clock_sleep(&mut self, seconds: f64) {
         // A sleep of nothing (the event loop yielding) is not worth two clock readings.
         let began = (self.measure_idle && seconds > 0.0).then(crate::clock::Stopwatch::start);
-        self.sleep_on_clock(seconds);
+        match self.stop_flag.clone() {
+            Some(flag) if seconds > STOP_SLICE => self.sleep_until_stopped(seconds, &flag),
+            _ => self.sleep_on_clock(seconds),
+        }
         if let Some(began) = began {
             self.idle_nanos = self.idle_nanos.saturating_add(began.elapsed_nanos());
         }
@@ -465,6 +477,25 @@ impl Scheduler {
     /// (a host's cancellation).
     pub fn set_cancel_wakes(&mut self, on: bool) {
         self.cancel_wakes = on;
+    }
+
+    /// [`Sched::sleep_on_clock`] in slices, so that a stop flag that is set meanwhile ends it
+    /// (the pool of thread tasks sets it when the program ends, and nothing else would wake a
+    /// task that waits in `wait`). A slice that ends early (a completion woke it) ends the
+    /// sleep, as it would have without the slices; a clock that does not wait (a fake one)
+    /// takes every slice in full, so the total is the same.
+    fn sleep_until_stopped(&mut self, seconds: f64, flag: &std::sync::atomic::AtomicBool) {
+        let mut left = seconds;
+        while left > 0.0 && !flag.load(std::sync::atomic::Ordering::Acquire) {
+            let slice = left.min(STOP_SLICE);
+            let before = self.clock.now();
+            self.sleep_on_clock(slice);
+            let slept = self.clock.now() - before;
+            if slept < slice * 0.9 {
+                return;
+            }
+            left -= slice;
+        }
     }
 
     fn sleep_on_clock(&mut self, seconds: f64) {

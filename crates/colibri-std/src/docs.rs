@@ -524,7 +524,7 @@ const TIME: Table = &[
     ),
     (
         "sleep",
-        "Holds the whole thread for `seconds`. In a coroutine use `wait`, which lets the others run. Not part of a web build.",
+        "Holds the whole thread for `seconds`. In a coroutine use `wait`, which lets the others run. A thread task that sleeps here does not hold up the end of the program: the sleep ends within a fraction of a second after `main` has returned. Not part of a web build.",
     ),
 ];
 
@@ -1296,7 +1296,7 @@ const PROCESS: Table = &[
     ),
     (
         "run",
-        "Runs the program with its arguments and waits for it, collecting its output. Inside a coroutine only that coroutine waits, and cancelling it kills the program (only the program itself, unless `Options.group` is set, see `run_with`). A coroutine that still waits in `run` when `main` returns keeps this program alive until that program ends (a thread task blocked in `run` does too, which is a known limitation). No shell reads the arguments. Text that is not UTF-8 is replaced; `run_bytes` keeps it.",
+        "Runs the program with its arguments and waits for it, collecting its output. Inside a coroutine only that coroutine waits, and cancelling it kills the program (only the program itself, unless `Options.group` is set, see `run_with`). A coroutine that still waits in `run` when `main` returns keeps this program alive until that program ends (a thread task blocked in `run` does not: when the program ends, the task is stopped and the program it waits for is killed). No shell reads the arguments. Text that is not UTF-8 is replaced; `run_bytes` keeps it.",
     ),
     ("run_with", "Like `run`, with `Options`."),
     (
