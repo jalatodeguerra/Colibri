@@ -550,6 +550,25 @@ fn main() {
         "a write to a frozen object: {:?}",
         o.stdout
     );
+    // The same, written by a callee in a loop of its own (compiled with the inline write).
+    let o = compare_inline(
+        "class C { v: int }
+const K: C = C { v: 1 }
+fn set(c: C, n: int) {
+    for i in 0..n { c.v = i }
+}
+fn main() {
+    let k = K
+    set(k, 5)
+    print(k.v)
+}
+",
+    );
+    assert!(
+        o.panic.is_some(),
+        "a callee's write to a frozen object: {:?}",
+        o.stdout
+    );
 }
 
 /// Lists are read, written and pushed to in place: of each scalar kind, growth through the helper
@@ -612,9 +631,23 @@ fn main() {
         ("a write past the end", "xs[xs.len()] = 1"),
         ("far past the end", "print(xs[1000000])"),
         ("a write far past the end", "xs[1000000] = 1"),
+        ("a callee's read at the length", "print(rd(xs, xs.len()))"),
+        ("a callee's write at the length", "wr(xs, xs.len())"),
+        ("a callee's read far past the end", "print(rd(xs, 1000000))"),
+        ("a callee's write far past the end", "wr(xs, 1000000)"),
+        ("a callee's negative read", "print(rd(xs, 0 - 1))"),
+        ("a callee's negative write", "wr(xs, 0 - 1)"),
     ] {
         let o = compare_inline(&format!(
-            "fn main() {{
+            "fn rd(xs: List[int], i: int) -> int {{
+    let mut t = 0
+    for j in 0..3 {{ t += xs[i] }}
+    return t
+}}
+fn wr(xs: List[int], i: int) {{
+    for j in 0..3 {{ xs[i] = j }}
+}}
+fn main() {{
     let xs: List[int] = []
     for i in 0..20 {{ xs.push(i) }}
     xs.remove(0)
@@ -656,6 +689,21 @@ fn main() {
 ",
     );
     assert!(o.panic.is_some(), "a push to a frozen list: {:?}", o.stdout);
+    for change in ["ys[1] = 9 + j", "ys.push(4 + j)"] {
+        let o = compare_inline(&format!(
+            "const XS: List[int] = [1, 2, 3]
+fn change(ys: List[int]) {{
+    for j in 0..3 {{ {change} }}
+}}
+fn main() {{
+    let ys = XS
+    change(ys)
+    print(ys.len())
+}}
+"
+        ));
+        assert!(o.panic.is_some(), "{change} in a callee: {:?}", o.stdout);
+    }
 }
 
 /// References are copied, replaced, dropped and read out of fields inline, and the last reference
@@ -672,6 +720,9 @@ impl Drop for Tok {
     fn drop(self) { print(\"drop {self.id}\") }
 }
 fn mk(id: int) -> Tok { return Tok { id: id, next: none } }
+fn clear(t: Tok) {
+    for i in 0..3 { t.next = none }
+}
 fn link(n: int) -> Tok? {
     let mut head: Tok? = none
     for i in 0..n { head = some(Tok { id: 100 + i, next: head }) }
@@ -706,6 +757,7 @@ fn main() {
         let keep = xs[1]
         print(\"end {keep.id}\")
         let hold = Tok { id: 30, next: some(mk(31)) }
+        clear(hold)
         for i in 0..3 {
             hold.next = none
             print(\"cleared {i}\")
