@@ -283,7 +283,9 @@ mod tests {
     #[test]
     fn pieces_give_the_digest_of_the_whole() {
         // Lengths around the padding edges and block boundaries, in odd and even pieces.
-        for len in [0, 1, 54, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 1000] {
+        for len in [
+            0, 1, 54, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 1000,
+        ] {
             let data: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
             let whole = digest(&data);
             for piece in [1, 3, 7, 63, 64, 65, 200] {

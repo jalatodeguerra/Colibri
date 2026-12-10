@@ -1208,12 +1208,7 @@ impl Decoder<'_, '_> {
                         json,
                     );
                 };
-                self.unknown_key(
-                    entries,
-                    fields,
-                    at,
-                    &format!("`{}`", def.display_name()),
-                )?;
+                self.unknown_key(entries, fields, at, &format!("`{}`", def.display_name()))?;
                 let mut values = Vec::with_capacity(fields.len());
                 for field in fields {
                     let key = field.key();
@@ -1316,11 +1311,7 @@ fn decode_json(cx: &mut Ctx, json: &Json, strict: bool) -> Result<Value, (bool, 
 
 /// What other formats (`toml`) use to share this decoder: an untyped tree read as the type of
 /// the call's type argument, with the same field rules, defaults and messages as `json.decode`.
-pub(crate) fn decode_tree(
-    cx: &mut Ctx,
-    tree: &Jv,
-    strict: bool,
-) -> Result<Value, (bool, String)> {
+pub(crate) fn decode_tree(cx: &mut Ctx, tree: &Jv, strict: bool) -> Result<Value, (bool, String)> {
     let json = tree.to_json(node_cap(cx)).map_err(|m| (true, m))?;
     decode_json(cx, &json, strict)
 }
