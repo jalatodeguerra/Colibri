@@ -34,6 +34,16 @@ use super::transport::Step;
 /// next call takes more, so a connection never holds more than this unsent.
 const WRITE_CHUNK: usize = 64 * 1024;
 
+/// The most TLS bytes `read` takes in a row that hold no data for the program (session tickets,
+/// key updates: a peer can send them without end) before it answers `Interrupted`, so that the
+/// caller lets the other coroutines run, and sees a cancel or its deadline, before it reads on.
+#[cfg(not(test))]
+const QUIET_LIMIT: usize = 64 * 1024;
+/// The unit test's peer is a rustls server, which sends its tickets as one flight; a rustls
+/// client takes no more than 64 KiB of a flight, so the test feeds 13 KB and the limit is lower.
+#[cfg(test)]
+const QUIET_LIMIT: usize = 4 * 1024;
+
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(default_provider())
 }
@@ -331,6 +341,8 @@ struct State {
     write_closed: bool,
     /// The error that ended the connection, given to every later call.
     failure: Option<TlsError>,
+    /// TLS bytes `read` took since it last gave the program data or said `Interrupted`.
+    quiet: usize,
 }
 
 /// A fault of ours, which no rustls error says: the text goes to the script as it is.
@@ -373,6 +385,7 @@ impl Session {
                 conn,
                 write_closed: false,
                 failure: None,
+                quiet: 0,
             }),
             done: AtomicBool::new(false),
         }
@@ -436,7 +449,8 @@ impl Session {
     }
 
     /// Plaintext into `buf`: `Ok(0)` is the end of the stream (the peer sent `close_notify`),
-    /// `WouldBlock` means to wait for the socket to be readable.
+    /// `WouldBlock` means to wait for the socket to be readable, and `Interrupted` that records
+    /// with no data in them came for a while (`QUIET_LIMIT`): read again after a turn.
     pub(super) fn read(&self, stream: &TcpStream, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -448,6 +462,7 @@ impl Session {
         loop {
             match st.conn.reader().read(buf) {
                 Ok(n) => {
+                    st.quiet = 0;
                     // What reading queued (a key update's answer) goes out when it can.
                     if st.conn.wants_write() {
                         let _ = flush_out(&mut st.conn, stream);
@@ -463,6 +478,10 @@ impl Session {
                 }
                 Err(e) => return Err(e),
             }
+            if st.quiet >= QUIET_LIMIT {
+                st.quiet = 0;
+                return Err(io::Error::from(ErrorKind::Interrupted));
+            }
             // Out of plaintext: what rustls queued goes out first (it may be what the peer waits
             // for), then more records are read.
             let _ = flush_out(&mut st.conn, stream);
@@ -475,7 +494,8 @@ impl Session {
             match st.conn.read_tls(&mut &*stream) {
                 // The end of the TCP stream: the reader says whether a `close_notify` came first.
                 Ok(0) => {}
-                Ok(_) => {
+                Ok(n) => {
+                    st.quiet = st.quiet.saturating_add(n);
                     if let Err(e) = st.conn.process_new_packets() {
                         return Err(Session::fail(&mut st, stream, e));
                     }

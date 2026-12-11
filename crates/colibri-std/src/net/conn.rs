@@ -512,7 +512,13 @@ impl Shared {
                         give_way(cx);
                     }
                 }
-                Ok(Err(e)) if e.kind() == ErrorKind::Interrupted => {}
+                // Also what a TLS session says after many records with no data in them (a
+                // peer can send session tickets without end): the thread goes to the others
+                // once, and the deadline and a cancel are seen, before the next try.
+                Ok(Err(e)) if e.kind() == ErrorKind::Interrupted => {
+                    drop(sock);
+                    give_way(cx);
+                }
                 Ok(Err(e)) if e.kind() == ErrorKind::WouldBlock => {
                     if final_try || limit.late() {
                         return Err(self.timeout_error(limit, action, None));
