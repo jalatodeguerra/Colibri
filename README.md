@@ -1319,6 +1319,8 @@ table in `crates/colibri-std/src/docs.rs` (a new function needs a line there, or
 refuses); after a change to a signature or a doc, write them again with
 `colibri doc --std guide/std`, and the test fails until you do.
 
+To report a security problem, see [`SECURITY.md`](SECURITY.md).
+
 ## License
 
 Colibri is released under the [MIT license](LICENSE).
