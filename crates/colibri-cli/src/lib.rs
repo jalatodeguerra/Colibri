@@ -294,15 +294,31 @@ pub fn build_vm_with_worker_std(
         .expect("the standard library registers into a new Vm");
     bindings::register_all(&mut vm, bindings).expect("a binding registers into a new Vm");
     // Where a binding that must run its loop on the process's main thread sends it.
-    if let Some(main) = MAIN_THREAD.get() {
-        vm.set_main_thread(main.clone());
+    if let Some(main) = main_thread_handle() {
+        vm.set_main_thread(main);
     }
     vm
 }
 
-/// The process's main thread, when [`on_big_stack`] was called on it (the command line tool is: its
-/// main thread serves jobs while the program runs on a thread of its own).
-static MAIN_THREAD: std::sync::OnceLock<colibri_runtime::MainThread> = std::sync::OnceLock::new();
+/// The process's main thread while [`on_big_stack`], called on it, waits there (the command line
+/// tool's does: its main thread serves jobs while the program runs on a thread of its own). Each
+/// call puts its own handle here and takes it away when it is done, so that a second call is
+/// served too.
+static MAIN_THREAD: std::sync::Mutex<Option<colibri_runtime::MainThread>> =
+    std::sync::Mutex::new(None);
+
+fn main_thread_handle() -> Option<colibri_runtime::MainThread> {
+    MAIN_THREAD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+fn offer_main_thread(main: Option<colibri_runtime::MainThread>) {
+    *MAIN_THREAD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = main;
+}
 
 /// Runs `f` on a thread with a [`STACK_SIZE`] stack and returns its result.
 ///
@@ -310,9 +326,17 @@ static MAIN_THREAD: std::sync::OnceLock<colibri_runtime::MainThread> = std::sync
 /// that the program sends it while it waits: the driver of a window system that must run there
 /// (`Ctx::take_main_thread_loop`; macOS insists, and the program does not run on that thread).
 pub fn on_big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    let serving = (thread::current().name() == Some("main")).then(|| {
+    on_big_stack_serving(thread::current().name() == Some("main"), f)
+}
+
+/// [`on_big_stack`], with the calling thread serving the main thread's jobs when `serve` is set.
+fn on_big_stack_serving<T: Send + 'static>(
+    serve: bool,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let serving = serve.then(|| {
         let (handle, work) = colibri_runtime::main_thread();
-        let _ = MAIN_THREAD.set(handle.clone());
+        offer_main_thread(Some(handle.clone()));
         (handle, work)
     });
     let stop = serving.as_ref().map(|(handle, _)| handle.clone());
@@ -335,9 +359,36 @@ pub fn on_big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -
         .expect("the operating system can start a thread");
     if let Some((_, work)) = serving {
         work.serve();
+        offer_main_thread(None);
     }
     match handle.join() {
         Ok(value) => value,
         Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[cfg(test)]
+mod main_thread_tests {
+    use super::*;
+
+    /// Every call of `on_big_stack` on the main thread offers that thread to the program it runs,
+    /// the second as well as the first (a handle kept from the first call would lead to a thread
+    /// that serves nobody any more).
+    #[test]
+    fn each_call_on_the_main_thread_offers_it_to_its_program() {
+        let here = thread::current().id();
+        for call in 0..2 {
+            let ran_on = on_big_stack_serving(true, move || {
+                let main = main_thread_handle().expect("the main thread is offered");
+                let (tx, rx) = std::sync::mpsc::channel();
+                let sent = main.run(move || {
+                    let _ = tx.send(thread::current().id());
+                });
+                assert!(sent, "call {call}: the main thread serves the job");
+                rx.recv().expect("the job ran")
+            });
+            assert_eq!(ran_on, here, "call {call}");
+        }
+        assert!(main_thread_handle().is_none(), "nothing is offered after");
     }
 }
