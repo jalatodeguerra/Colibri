@@ -1,0 +1,4 @@
+fn main() {
+    let s: String = "a"  // error: unknown type `String` // help: in Colibri this type is written `str`
+    print(s)
+}

@@ -1,0 +1,11 @@
+fn main() {
+    let mut n = 0
+    if n == 0 {
+        n = 5
+    }
+    if n == 0 {
+        n = 100
+    }
+    print(n)
+}
+// expect: 5

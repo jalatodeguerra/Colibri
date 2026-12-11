@@ -1,0 +1,42 @@
+import log
+
+fn main() {
+    // Everything here goes to standard error, which a golden does not read: what is checked
+    // is the state the calls leave (the lines themselves are in `crates/colibri-std/tests/log.rs`).
+    print(log.level())
+    for name in ["debug", "info", "warn", "error"] {
+        print("{name}: {log.enabled(name)}")
+    }
+    let _ = log.set_level("warn")
+    print(log.level())
+    for name in ["debug", "info", "warn", "error"] {
+        print("{name}: {log.enabled(name)}")
+    }
+    let _ = log.set_level("Warning")
+    print(log.level())
+    let _ = log.set_level("OFF")
+    print(log.level())
+    print(log.enabled("error"))
+    let _ = log.set_level("debug")
+    log.debug("a debug message")
+    log.info_with("with fields", {"user": "ann", "note": "two words"})
+    log.set_timestamps(true)
+    log.warn("with a time")
+    log.set_timestamps(false)
+    let _ = log.log("error", "by name")
+    let _ = log.log_with("info", "by name with fields", {"k": "v"})
+}
+
+// expect: info
+// expect: debug: false
+// expect: info: true
+// expect: warn: true
+// expect: error: true
+// expect: warn
+// expect: debug: false
+// expect: info: false
+// expect: warn: true
+// expect: error: true
+// expect: warn
+// expect: off
+// expect: false

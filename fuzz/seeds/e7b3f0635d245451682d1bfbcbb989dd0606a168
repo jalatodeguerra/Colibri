@@ -1,0 +1,4 @@
+fn main() {
+    let xs = [1].iter().zip(nope: [2]) // error: `zip` has no parameter named `nope` // help: its parameters are: other
+    print(xs.count())
+}

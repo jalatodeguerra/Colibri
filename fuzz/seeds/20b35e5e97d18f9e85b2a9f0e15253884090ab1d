@@ -1,0 +1,4 @@
+fn main() {
+    let err = 1  // error: `err` is reserved (`ok`, `err` and `some` are keywords of `Option` and `Result`) and cannot be used as a name // help: `err` belongs to `Result`, where it is written `err(value)`; pick another name, such as `err_value`
+    print(err)
+}

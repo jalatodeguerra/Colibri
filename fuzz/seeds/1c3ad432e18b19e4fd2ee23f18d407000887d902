@@ -1,0 +1,30 @@
+fn main() {
+    let e: List[float] = []
+    print(e.iter().sum())
+    print(e.iter().sum() + 0.5)
+    print([0.5, 1.5].iter().filter(fn(v) => v > 5.0).sum() + 0.5)
+    let z: List[int] = []
+    print(z.iter().sum())
+    print([1, 2, 3].iter().filter(fn(v) => v > 5).sum() + 1)
+    print((5..5).sum())
+    print(e.iter().min())
+    print(e.iter().max())
+    print([1.5, 2.0].iter().sum())
+    print([0.5, 0.25].iter().map(fn(v) => v * 2.0).sum())
+    print([3, 1, 2].iter().min())
+    print([3, 1, 2].iter().max())
+    print([2, 2].iter().enumerate().max())
+}
+// expect: 0.0
+// expect: 0.5
+// expect: 0.5
+// expect: 0
+// expect: 1
+// expect: 0
+// expect: none
+// expect: none
+// expect: 3.5
+// expect: 1.5
+// expect: some(1)
+// expect: some(3)
+// expect: some((1, 2))

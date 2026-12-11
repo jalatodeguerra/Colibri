@@ -1,0 +1,4 @@
+fn main() {
+    let m = Map[str, int]()
+    print(m.has("k"))  // error: `Map[str, int]` has no method `has` // help: use `contains_key(..)`
+}

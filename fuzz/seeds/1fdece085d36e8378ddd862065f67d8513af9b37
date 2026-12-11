@@ -1,0 +1,13 @@
+interface Shape {
+    fn area(self) -> float
+    fn name(self) -> str
+}
+struct Sq {
+    s: float
+}
+impl Shape for Sq {  // error: `impl Shape for Sq` is missing the method `name` // help: add it to the impl, or give the interface a default body
+    fn area(self) -> float => self.s * self.s
+}
+fn main() {
+    print(Sq { s: 1.0 }.area())
+}

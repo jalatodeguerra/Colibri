@@ -1,0 +1,31 @@
+fn main() {
+    let log: List[str] = []
+    let it = [1, 2, 3].iter()
+        .flat_map(fn(x) {
+            log.push("flat {x}")
+            return [x, x]
+        })
+        .zip((10..1000).iter())
+        .skip(1)
+        .take_while(fn(p) {
+            log.push("while {p.0}")
+            return p.0 < 3
+        })
+    print(log.len())
+    let mut it2 = it
+    print(it2.next())
+    print(log)
+    print(it2.to_list())
+    // an unconsumed chain runs nothing
+    let calls: List[int] = []
+    let _ = [1, 2].iter().chain([3].iter()).flat_map(fn(x) {
+        calls.push(x)
+        return [x]
+    })
+    print(calls.len())
+}
+// expect: 0
+// expect: some((1, 11))
+// expect: ["flat 1", "while 1"]
+// expect: [(2, 12), (2, 13)]
+// expect: 0

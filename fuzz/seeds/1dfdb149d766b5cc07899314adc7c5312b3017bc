@@ -1,0 +1,38 @@
+// `task.select` takes the first channel of the list that has something, in list order, and
+// gives `some((index, value))`. A channel that is closed and empty is ready too, with `none`.
+// `timeout: 0` never waits, so it is the `default` arm: `none` when nothing is ready.
+fn main() {
+    let a = Channel[int]()
+    let b = Channel[int]()
+    b.send(20)
+    a.send(10)
+    b.send(21)
+    print(task.select([a, b]))
+    print(task.select([a, b]))
+    print(task.select([a, b]))
+    print(task.select([a, b], timeout: 0))
+
+    // Closed and empty: ready, with no value.
+    a.close()
+    print(task.select([b, a]))
+    // A closed channel still gives what is queued first.
+    let c = Channel[str]()
+    c.send("last")
+    c.close()
+    print(task.select([c]))
+    print(task.select([c]))
+    // The index says which channel, so a list can be matched.
+    match task.select([a, b], timeout: 0) {
+        some((i, v)) => print("channel {i} is closed: {v.is_none()}")
+        none         => print("nothing")
+    }
+}
+
+// expect: some((0, some(10)))
+// expect: some((1, some(20)))
+// expect: some((1, some(21)))
+// expect: none
+// expect: some((1, none))
+// expect: some((0, some("last")))
+// expect: some((0, none))
+// expect: channel 0 is closed: true

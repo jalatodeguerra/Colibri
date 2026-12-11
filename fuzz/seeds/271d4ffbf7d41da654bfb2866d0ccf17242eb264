@@ -1,0 +1,6 @@
+fn main() {
+    let s = "1"
+    if s == 1 {  // error: cannot apply `==` to `str` and `{integer}` // help: both sides must have the same type
+        print("one")
+    }
+}

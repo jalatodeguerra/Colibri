@@ -1,0 +1,6 @@
+struct Error { // error: `Error` is a built-in type and cannot be redefined
+    code: int
+}
+enum Result { // error: `Result` is a built-in type and cannot be redefined
+    Good
+}

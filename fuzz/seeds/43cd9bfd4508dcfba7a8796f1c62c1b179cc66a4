@@ -1,0 +1,37 @@
+fn racer(name: str, secs: float, out: Channel[str]) {
+    defer {
+        print("{name} cleanup start")
+        wait(0.0125)
+        print("{name} cleanup end")
+    }
+    wait(secs)
+    out.send(name)
+}
+
+fn main() {
+    let out = Channel[str](4)
+    let fast = go racer("fast", 0.0625, out)
+    let slow = go racer("slow", 1.0, out)
+    task.tick(0.0625)
+    match task.select([out], timeout: 0) {
+        some((_, some(winner))) => print("winner {winner}")
+        _ => print("nobody")
+    }
+    // `task.select` cancels nobody. The caller cancels the loser, and `cancel()` returns at
+    // once: waiting for the loser's cleanup is a `join_result()`.
+    slow.cancel()
+    print("loser cancelled: done {slow.done()}")
+    task.tick(0.03125)
+    print("loser {slow.join_result()}")
+    fast.join()
+    print("end")
+}
+
+// expect: fast cleanup start
+// expect: winner fast
+// expect: slow cleanup start
+// expect: loser cancelled: done false
+// expect: fast cleanup end
+// expect: slow cleanup end
+// expect: loser err(the coroutine `racer` was cancelled)
+// expect: end

@@ -1,0 +1,60 @@
+// A target that only a value with its own `impl Clone` reaches is not part of the copied graph:
+// the weak reference keeps pointing at the original (and the copy must not panic).
+class Node {
+    name: str
+    friend: weak Node
+}
+
+class Special {
+    name: str
+    back: Node? = none
+}
+
+impl Clone for Special {
+    fn clone(self) -> Special => Special { name: self.name + "'", back: self.back }
+}
+
+class Box {
+    first: Node
+    sp: Special
+}
+
+class Box2 {
+    sp: Special
+    first: Node
+}
+
+class Wrap {
+    n: Node
+    s: Special2
+}
+
+class Special2 {
+    target: Node
+}
+
+impl Clone for Special2 {
+    fn clone(self) -> Special2 => Special2 { target: self.target }
+}
+
+fn fname(n: Node) -> str {
+    if let some(f) = n.friend {
+        return f.name
+    }
+    return "dead"
+}
+
+fn main() {
+    // weak to a class with custom Clone? weak must target a class: Node friend -> Node only.
+    // A custom Clone hides `target`: weak to it from n.
+    let t = Node { name: "target" }
+    let w = Wrap { n: Node { name: "n" }, s: Special2 { target: t } }
+    w.n.friend = t
+    let w2 = w.clone()
+    print(fname(w2.n))
+    print(w2.n.friend == some(t))
+    print(w2.n.friend == some(w2.s.target))
+}
+// expect: target
+// expect: true
+// expect: true

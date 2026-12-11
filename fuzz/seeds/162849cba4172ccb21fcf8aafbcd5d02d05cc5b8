@@ -1,0 +1,5 @@
+fn main() {
+    let xs = [1, 2, 3]
+    print(xs[5])
+}
+// panic: index 5 out of bounds for list of length 3

@@ -191,7 +191,16 @@ impl<'a> Fmt<'a> {
             cur = base;
         }
         ops.reverse();
-        let base = self.expr(cur);
+        let mut base = self.expr(cur);
+        // `0 .0` is the field `0` of the number `0`; printed as `0.0` it would be a float.
+        if matches!(cur.kind, ExprKind::Int(_) | ExprKind::Float(_))
+            && matches!(
+                ops.first().map(|o| &o.kind),
+                Some(ExprKind::TupleIndex { .. })
+            )
+        {
+            base = concat(vec![base, text(" ")]);
+        }
         // A `.name(` can start a line, unless `.Name` would be read as a match arm.
         let breakable = |i: usize| {
             matches!(&ops[i].kind, ExprKind::Field { name, .. } if !name.name.starts_with(char::is_uppercase))

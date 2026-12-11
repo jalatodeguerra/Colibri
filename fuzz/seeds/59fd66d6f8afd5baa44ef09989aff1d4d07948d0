@@ -1,0 +1,13 @@
+// allow: unused
+class T { name: str }
+
+fn main() {
+    let mut x = T { name: "old" }
+    print("before")
+    x = T { name: "new" }
+    print("after")
+}
+
+// expect: before
+// expect: after
+// drops: old, new

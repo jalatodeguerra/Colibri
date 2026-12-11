@@ -1,0 +1,4 @@
+fn main() {
+    print("a { b") // error: unterminated interpolation // help: close the hole with `}`, or write `{{` for a literal `{`
+    print("x")
+}

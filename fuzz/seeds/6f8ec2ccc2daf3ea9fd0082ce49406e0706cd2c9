@@ -1,0 +1,8 @@
+struct Point { x: int, y: int }
+struct Size { x: int, y: int }
+
+fn main() {
+    let s = Size { x: 1, y: 2 }
+    let p = Point { x: 3, ..s } // error: `..` needs a `Point` to copy the other fields from, found `Size`
+    print(p)
+}

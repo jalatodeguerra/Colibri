@@ -1,0 +1,10 @@
+// The error comment sits inside the string (it is on the line of the `{`), so it has no braces.
+fn main() {
+    let css = """
+    body { // error: starts an interpolation here // help: write
+        margin: 0;
+        a { color: red; }
+    }
+    """
+    print(css)
+}

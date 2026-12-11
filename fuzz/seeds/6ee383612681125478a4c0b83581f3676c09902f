@@ -1,0 +1,15 @@
+// expect: 1
+// expect: 0
+
+// After `=>` a `{` is a map: a map fallback still parses.
+fn parse_map(s: str) -> Result[Map[str, int]] {
+    if s == "" { return err(error("empty")) }
+    return ok({"a": 1, "b": 2})
+}
+
+fn main() {
+    let m = parse_map("") or |_| => {"x": 5}
+    print(m.len())
+    let n: Map[str, int] = parse_map("") or |e| => {:}
+    print(n.len())
+}

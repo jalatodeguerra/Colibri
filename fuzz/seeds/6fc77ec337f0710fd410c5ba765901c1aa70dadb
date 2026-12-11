@@ -1,0 +1,38 @@
+// A later field that assigns the local the statement overwrites: the constructor holds the value
+// `head` had when its own field was read, as with a copy, so `head` is not taken.
+class Node {
+    next: Node?
+    value: int
+}
+
+fn bump(head: Node?) -> int {
+    match head {
+        some(n) => return n.value + 100
+        none => return 0
+    }
+}
+
+fn length(n: Node?) -> int {
+    let mut total = 0
+    let mut cur = n
+    while let some(x) = cur {
+        total += 1
+        cur = x.next
+    }
+    return total
+}
+
+fn main() {
+    let mut head: Node? = some(Node { value: 1, next: none })
+    head = some(Node { next: head, value: if true { head = none; 5 } else { 6 } })
+    print(length(head))
+    print(bump(head))
+    head = some(Node { next: head, value: bump(head) })
+    print(length(head))
+    print(bump(head))
+}
+
+// expect: 2
+// expect: 105
+// expect: 3
+// expect: 205

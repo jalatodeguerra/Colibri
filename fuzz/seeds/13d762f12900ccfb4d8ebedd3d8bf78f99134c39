@@ -1,0 +1,42 @@
+// A select that is over has taken itself out of every channel: a value sent later stays in the
+// channel for whoever receives next, also after a timeout or a cancel.
+fn main() {
+    let a = Channel[int]()
+    let b = Channel[int]()
+
+    // Won by `a`: `b` keeps what it gets afterwards.
+    let t = go fn() {
+        print("{task.select([a, b])}")
+    }()
+    task.tick(0.0)
+    a.send(1)
+    t.join()
+    b.send(2)
+    print("b holds {b.try_recv()}")
+
+    // A timeout (on the scheduler's time, which `task.tick` moves).
+    let late = go fn() {
+        print("{task.select([a, b], timeout: 0.5)}")
+    }()
+    task.tick(0.0)
+    task.tick(1.0)
+    late.join()
+    a.send(3)
+    print("a holds {a.try_recv()}")
+
+    // A cancel while it waits.
+    let w = go fn() {
+        print("not printed {task.select([a, b])}")
+    }()
+    task.tick(0.0)
+    w.cancel()
+    b.send(4)
+    a.send(5)
+    print("{a.try_recv()} {b.try_recv()}")
+}
+
+// expect: some((0, some(1)))
+// expect: b holds some(2)
+// expect: none
+// expect: a holds some(3)
+// expect: some(5) some(4)

@@ -1,0 +1,59 @@
+// allow: unused
+// A coroutine is suspended inside the right-hand side of `head = some(Res { next: head, .. })`,
+// where `head` would be moved into the new object, and is cancelled there. `head` still holds
+// its value then: its hook runs once, at the unwinding, after the hook of `z`, declared later, and nothing leaks.
+class Res {
+    name: str
+    next: Res?
+    tag: int
+}
+
+impl Drop for Res {
+    fn drop(self) {
+        print("drop {self.name}")
+    }
+}
+
+fn slow() -> int {
+    wait(0.25)
+    return 1
+}
+
+fn build() {
+    let mut head: Res? = none
+    let z = Res { name: "z", next: none, tag: 0 }
+    head = some(Res { name: "a", next: head, tag: 0 })
+    head = some(Res { name: "b", next: head, tag: 0 })
+    head = some(Res { name: "c", next: head, tag: slow() })
+    print("not reached")
+}
+
+fn finish() -> int {
+    let mut head: Res? = none
+    head = some(Res { name: "x", next: head, tag: 0 })
+    head = some(Res { name: "y", next: head, tag: slow() })
+    print("finish made y")
+    return 7
+}
+
+fn main() {
+    let h = go build()
+    wait(0.0625)
+    print("cancelling")
+    h.cancel()
+    wait(0.0625)
+    print("main waits for finish")
+    let _g = go finish()
+    wait(0.5)
+    print("main done")
+}
+
+// expect: cancelling
+// expect: drop z
+// expect: drop b
+// expect: drop a
+// expect: main waits for finish
+// expect: finish made y
+// expect: drop y
+// expect: drop x
+// expect: main done

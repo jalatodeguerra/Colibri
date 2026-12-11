@@ -1,0 +1,34 @@
+// `display_width()`: the columns a text takes in a terminal, not its bytes or characters.
+fn main() {
+    print("hello".display_width())
+    print("".display_width())
+    print("日本語".display_width())
+    print("日本語".len())
+    print("日本語".char_count())
+    // A combining mark takes no column; a ZWJ sequence, a skin tone and a flag take two.
+    print("e\u{301}".display_width())
+    print("👩\u{200d}🔬".display_width())
+    print("👍🏽".display_width())
+    print("🇺🇸".display_width())
+    print("😀 ok".display_width())
+    // Controls take none, and neither do escape sequences.
+    print("a\tb\nc".display_width())
+    print("\u{1b}[31mred\u{1b}[0m".display_width())
+    print("\u{1b}]8;;https://example.com\u{7}link\u{1b}]8;;\u{7}".display_width())
+    print("\u{1b}[32m日本\u{1b}[0m".display_width())
+}
+
+// expect: 5
+// expect: 0
+// expect: 6
+// expect: 9
+// expect: 3
+// expect: 1
+// expect: 2
+// expect: 2
+// expect: 2
+// expect: 5
+// expect: 3
+// expect: 3
+// expect: 4
+// expect: 4

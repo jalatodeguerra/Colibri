@@ -1,0 +1,12 @@
+interface Shape {
+    fn area(self) -> float
+}
+struct Sq {
+    s: float
+}
+impl Shape for Sq {
+    fn area(self) -> int => 1  // error: the method `area` does not match the signature in `Shape`: expected `fn area(self) -> float`, found `fn area(self) -> int`
+}
+fn main() {
+    print(Sq { s: 1.0 }.area())
+}

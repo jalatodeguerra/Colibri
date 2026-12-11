@@ -1,0 +1,42 @@
+import url
+
+fn main() {
+    print(url.parse_query("a=1&b=2&a=3"))
+    print(url.parse_query_map("a=1&b=2&a=3"))
+    print(url.parse_query("q=hello+world&path=%2Fx%2Fy&e=caf%C3%A9"))
+    print(url.parse_query("flag&empty=&=nokey&k=a=b"))
+    print(url.parse_query("a=1&&b=2&"))
+    print(url.parse_query(""))
+    print(url.parse_query_map(""))
+    print(url.parse_query("%61=%62+c"))
+    match url.parse_query("a=%zz") {
+        ok(p) => print("parsed? {p}")
+        err(e) => print(e.message())
+    }
+    print(url.format_query([("q", "x y&z"), ("n", "é"), ("flag", ""), ("q", "again")]))
+    print(url.format_query([]))
+    let m: Map[str, str] = {:}
+    m["b"] = "2 3"
+    m["a"] = "1+1"
+    print(url.format_query_map(m))
+    // Round trip through a URL.
+    let u = url.parse("http://h/s?x=1+2&y=%26").expect("parses")
+    let pairs = url.parse_query(u.query or "").expect("query")
+    print(pairs)
+    print(url.format_query(pairs))
+}
+
+// expect: ok([("a", "1"), ("b", "2"), ("a", "3")])
+// expect: ok({"a": "1", "b": "2"})
+// expect: ok([("q", "hello world"), ("path", "/x/y"), ("e", "café")])
+// expect: ok([("flag", ""), ("empty", ""), ("", "nokey"), ("k", "a=b")])
+// expect: ok([("a", "1"), ("b", "2")])
+// expect: ok([])
+// expect: ok({:})
+// expect: ok([("a", "b c")])
+// expect: url: the `%` at position 0 of `%zz` is not followed by two hex digits
+// expect: q=x+y%26z&n=%C3%A9&flag=&q=again
+// expect: 
+// expect: b=2+3&a=1%2B1
+// expect: [("x", "1 2"), ("y", "&")]
+// expect: x=1+2&y=%26

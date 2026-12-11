@@ -1,0 +1,28 @@
+import log
+
+fn main() {
+    for name in ["trace", "", "fatal", "off"] {
+        match log.log(name, "x") {
+            ok(_) => print("logged")
+            err(e) => print("{e.as[log.Error]() == some(log.Error.InvalidLevel)}: {e.message()}")
+        }
+    }
+    match log.set_level("loud") {
+        ok(_) => print("set")
+        err(e) => print(e.message())
+    }
+    // A failed call leaves the level alone.
+    print(log.level())
+    match log.log_with("nope", "x", {"a": "b"}) {
+        ok(_) => print("logged")
+        err(e) => print(e.message())
+    }
+}
+
+// expect: true: log: `trace` is not a level (use debug, info, warn or error)
+// expect: true: log: `` is not a level (use debug, info, warn or error)
+// expect: true: log: `fatal` is not a level (use debug, info, warn or error)
+// expect: true: log: `off` is not a level (use debug, info, warn or error)
+// expect: log: `loud` is not a level (use debug, info, warn, error or off)
+// expect: info
+// expect: log: `nope` is not a level (use debug, info, warn or error)

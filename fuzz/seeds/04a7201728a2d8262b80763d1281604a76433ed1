@@ -1,0 +1,6 @@
+fn main() {
+    let a = Channel[int]()
+    task.select() // error: `task.select` takes a list of channels and, optionally, `timeout:` in seconds
+    task.select([a], 1.0, 2.0) // error: `task.select` takes a list of channels and, optionally, `timeout:` in seconds
+    task.select([a], wait: 1.0) // error: `task.select` takes a list of channels and, optionally, `timeout:` in seconds
+}

@@ -1,0 +1,5 @@
+import vec
+
+fn main() {
+    print(vec.vec2(3000000000, 0).to_ivec()) // panic: does not fit in `i32`
+}

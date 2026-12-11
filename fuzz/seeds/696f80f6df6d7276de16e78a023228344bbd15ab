@@ -1,0 +1,5 @@
+import lib.shapes
+
+fn main() {
+    print(shapes.circel(2.0))  // error: the module `lib.shapes` has no `circel` // help: did you mean `shapes.circle`?
+}

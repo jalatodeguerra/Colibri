@@ -1,0 +1,5 @@
+fn parse() -> Result[int] => ok(1)
+fn main() {
+    let n: int = parse()  // error: expected `int`, found `Result[int]` // help: this value can be an error: pass it up with `?` (in a function that returns a `Result`), give a default with `or`, or handle it with `match`
+    print(n)
+}

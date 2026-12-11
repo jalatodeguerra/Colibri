@@ -1,0 +1,34 @@
+fn main() {
+    let s = "a [[b]] c [[d]]"
+    print(s.find_from("[[", 0))
+    print(s.find_from("[[", 1))
+    print(s.find_from("[[", 3))
+    print(s.find_from("[[", 11))
+    print("héllo".find_from("l", 3))
+    print("héllo".find_from("l", 4))
+    print("héllo".find_from("l", 2))
+    print("héllo".find_from("l", -1))
+    print("héllo".find_from("l", 7))
+    print("abc".find_from("", 3))
+    print("abc".find_from("", 1))
+    print("abc".find_from("", 4))
+    print("abc".find_from("c", 3))
+    print("日本語日".find_from("日", 1))
+    print("日本語日".find_from("日", 3))
+}
+
+// expect: some(2)
+// expect: some(2)
+// expect: some(10)
+// expect: none
+// expect: some(3)
+// expect: some(4)
+// expect: none
+// expect: none
+// expect: none
+// expect: some(3)
+// expect: some(1)
+// expect: none
+// expect: none
+// expect: none
+// expect: some(9)

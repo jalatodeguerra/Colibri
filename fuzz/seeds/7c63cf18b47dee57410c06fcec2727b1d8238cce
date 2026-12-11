@@ -1,0 +1,4 @@
+fn main() {
+    let f = |a: int, b: int| a + b  // error: expected an expression, found `|` // help: closures are written with `fn`: `fn(x: int) => x + 1`, or `fn(x: int) { ... }` for a block
+    print(f(1))
+}

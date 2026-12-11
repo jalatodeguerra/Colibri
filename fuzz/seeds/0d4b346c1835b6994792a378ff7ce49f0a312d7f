@@ -1,0 +1,17 @@
+struct __Foo {
+    x: int
+}
+
+impl __Foo {
+    fn double(self) -> int => self.x * 2
+    fn make(x: int) -> __Foo => __Foo { x: x }
+}
+
+fn main() {
+    let a = __Foo { x: 4 }
+    let b: __Foo = __Foo.make(5)
+    print(a.double())
+    print(b.x)
+}
+// expect: 8
+// expect: 5

@@ -1,0 +1,9 @@
+// allow: unused
+fn get() -> Result[int, str] => err("no")
+fn main() {
+    let v = get() or |e| {
+        print(e)
+        0
+    }
+    print(e) // error: unknown name `e`
+}

@@ -1,0 +1,28 @@
+fn work() {
+    {
+        defer {
+            print("scope cleanup start")
+            wait(0.125)
+            print("scope cleanup end")
+        }
+        print("scope body")
+    }
+    print("after the scope")
+    wait(0.5)
+    print("not reached")
+}
+
+fn main() {
+    let h = go work()
+    wait(0.03125)
+    h.cancel()
+    print("{h.join_result()}")
+}
+
+// The cancel is held while the `defer` of the inner scope runs; the first pause after it, which is
+// no deferred code, is cut by it.
+// expect: scope body
+// expect: scope cleanup start
+// expect: scope cleanup end
+// expect: after the scope
+// expect: err(the coroutine `work` was cancelled)

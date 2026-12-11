@@ -1,0 +1,5 @@
+fn main() {
+    let c = true
+    let s: str = if c { "a" }  // error: an `if` without `else` has no value // help: add an `else` branch that gives the other value
+    print(s)
+}

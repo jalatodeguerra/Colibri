@@ -1,0 +1,18 @@
+fn may_fail(x: int) -> Result[int] {
+    if x > 1 {
+        return err("too big")
+    }
+    return ok(x)
+}
+
+fn each(f: fn(int)) {
+    f(1)
+}
+
+fn main() {
+    each(fn(x) => may_fail(x)) // warning: unused `Result`; handle it with `?`, `or`, `match`, or `let _ = ...`
+    each(fn(x) { may_fail(x) }) // warning: unused `Result`; handle it with `?`, `or`, `match`, or `let _ = ...`
+    each(fn(x) => print("ok"))
+}
+
+// expect: ok

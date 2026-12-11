@@ -1,0 +1,5 @@
+// allow: unused
+fn main() {
+    let x = if true { 1 } else { "one" } // error: `if` and `else` give different types
+    let y: int = if true { 1 } // error: an `if` without `else` has no value
+}

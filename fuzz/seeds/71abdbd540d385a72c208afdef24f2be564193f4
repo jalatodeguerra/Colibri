@@ -1,0 +1,25 @@
+// `graphemes()`: the extended grapheme clusters, which are what a person counts as one letter.
+fn main() {
+    let text = "ae\u{301}👩\u{200d}🔬🇺🇸x\r\n"
+    let parts = text.graphemes()
+    print(parts.len())
+    print(text.char_count())
+    for g in parts {
+        print("{g.char_count()} {g.display_width()}")
+    }
+    print("".graphemes())
+    print("abc".graphemes())
+    print(parts.join("").len() == text.len())
+}
+
+// expect: 6
+// expect: 11
+// expect: 1 1
+// expect: 2 1
+// expect: 3 2
+// expect: 2 2
+// expect: 1 1
+// expect: 2 0
+// expect: []
+// expect: ["a", "b", "c"]
+// expect: true

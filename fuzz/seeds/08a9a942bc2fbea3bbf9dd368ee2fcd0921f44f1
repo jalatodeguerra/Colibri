@@ -1,0 +1,4 @@
+fn main() {
+    let x = null  // error: unknown name `null` // help: there is no null: a value that may be missing has an optional type `T?`, and `none` is the empty case
+    print(x)
+}

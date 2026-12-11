@@ -1,0 +1,36 @@
+// Thread tasks feed the channels; the main fiber selects. Which value comes first depends on the
+// scheduling, so the program counts what it got from each channel.
+fn feed(ch: Channel[int], from: int) {
+    for i in 0..5 {
+        ch.send(from + i)
+    }
+    ch.close()
+}
+
+fn main() -> Result[()] {
+    let a = Channel[int]()
+    let b = Channel[int]()
+    let ta = task.run(fn() => feed(a, 0))
+    let tb = task.run(fn() => feed(b, 100))
+    let open = [a, b]
+    let got: List[int] = []
+    while open.len() > 0 {
+        match task.select(open, timeout: 30.0) {
+            some((i, some(v))) => got.push(v)
+            some((i, none)) => {
+                open.remove(i)
+            }
+            none => {
+                print("timeout")
+                break
+            }
+        }
+    }
+    ta.join()?
+    tb.join()?
+    got.sort()
+    print("{got}")
+    return ok(())
+}
+
+// expect: [0, 1, 2, 3, 4, 100, 101, 102, 103, 104]

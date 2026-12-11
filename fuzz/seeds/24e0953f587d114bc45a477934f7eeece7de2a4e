@@ -1,0 +1,7 @@
+fn main() {
+    let f = fn(x: int) => { // error: a closure body with statements is not written after `=>` // help: after `=>` a `{` starts a map literal; write the closure as `fn(x) { ... }` (no `=>`), with `return` for the result
+        let y = x + 1
+        return y
+    }
+    print(f(1))
+}

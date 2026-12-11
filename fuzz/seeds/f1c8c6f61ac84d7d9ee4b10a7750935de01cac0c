@@ -1,0 +1,43 @@
+// workers: 2
+// Generic code that needs its types runs on thread tasks and coroutines too: the types travel
+// with the closure or the call.
+import json
+
+struct Config { name: str, port: int }
+
+fn read[T](text: str) -> Result[T] {
+    return json.decode[T](text)
+}
+
+fn in_task[T](text: str) -> Result[T] {
+    let t = task.run(fn() => json.decode[T](text))
+    return t.join().expect("task ran")
+}
+
+fn task_of_value[T](text: str) -> Result[T] {
+    let f = read[T]
+    let t = task.run(fn() => f(text))
+    return t.join().expect("task ran")
+}
+
+fn in_coroutine[T](text: str) -> Result[T] {
+    let c = go read[T](text)
+    return c.join()
+}
+
+fn main() {
+    print(in_task[Config](r"""{"name": "a", "port": 1}"""))
+    print(in_task[List[int]]("[1, 2]"))
+    print(task_of_value[Config?]("null"))
+    print(in_coroutine[Config](r"""{"name": "c", "port": 3}"""))
+    print(in_coroutine[Map[str, int]](r"""{"k": 1}"""))
+    let direct = task.run(fn() => read[int]("11"))
+    print(direct.join())
+}
+
+// expect: ok(Config { name: "a", port: 1 })
+// expect: ok([1, 2])
+// expect: ok(none)
+// expect: ok(Config { name: "c", port: 3 })
+// expect: ok({"k": 1})
+// expect: ok(ok(11))

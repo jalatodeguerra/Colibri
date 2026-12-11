@@ -1,0 +1,9 @@
+fn third(xs: List[int]) -> int => xs[10]
+fn second(xs: List[int]) -> int => third(xs) + 1
+fn first() -> int {
+    return second([1, 2])
+}
+fn main() {
+    print(first())
+}
+// panic: index 10 out of bounds for list of length 2

@@ -1,0 +1,13 @@
+// A function named like a prelude one (`assert_ok`) can be imported by name: it takes the
+// prelude's place in the importing module only.
+import helpers.{assert_ok, twice}
+import checks
+
+fn main() {
+    print(assert_ok(1))
+    print(twice())
+    print(checks.unwrap_seven())
+}
+// expect: 101
+// expect: 202
+// expect: 7

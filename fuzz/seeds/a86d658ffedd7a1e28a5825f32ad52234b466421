@@ -1,0 +1,5 @@
+fn main() {
+    let o: int? = some(1)
+    let y: int = o  // error: expected `int`, found `int?` // help: the value may be `none`: unwrap it with `if let some(v) = ...`, give a default with `x or default`, or stop the program with `x.expect("message")`
+    print(y)
+}

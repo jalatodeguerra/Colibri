@@ -1,0 +1,28 @@
+// allow: unused
+// A release folds a hook panic at the statement end when the value reaches an observer through a
+// struct field: the panic surfaces before the next statement.
+// The overwrite comes right after a statement that has checked, with nothing since that could
+// have left a panic, so only the type of what it releases can make it check.
+class Res { name: str }
+impl Drop for Res {
+    fn drop(self) {
+        print("drop {self.name}")
+        panic("hook {self.name}")
+    }
+}
+
+struct Holder { r: Res }
+
+class Tick { n: int }
+
+fn main() {
+    let mut h = Holder { r: Res { name: "a" } }
+    let mut t = Tick { n: 0 }
+    t = Tick { n: 1 }
+    h = Holder { r: Res { name: "b" } }
+    print("after {t.n}")
+}
+
+// expect: drop a
+// expect: drop b
+// panic: hook a

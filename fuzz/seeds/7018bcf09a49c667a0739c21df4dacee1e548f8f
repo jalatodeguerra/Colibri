@@ -1,0 +1,19 @@
+import term
+
+fn main() {
+    let _ = term.is_tty(term.Stream.Stdin) // error: `term.is_tty` needs the `os` capability, which this host did not grant
+    let _ = term.size() // error: `term.size` needs the `os` capability
+    let _ = term.raw() // error: `term.raw` needs the `os` capability
+    let _ = term.read_event() // error: `term.read_event` needs the `os` capability
+    let _ = term.query("x", 0.1) // error: `term.query` needs the `os` capability
+    let _ = term.hand_over(fn() => 1) // error: `term.hand_over` needs the `os` capability
+    let _ = term.suspend() // error: `term.suspend` needs the `os` capability
+    let _ = term.is_foreground() // error: `term.is_foreground` needs the `os` capability
+    let _ = term.discard_input() // error: `term.discard_input` needs the `os` capability
+    let _ = term.enable_paste() // error: `term.enable_paste` needs the `os` capability
+    let _ = term.disable_paste() // error: `term.disable_paste` needs the `os` capability
+    let _ = term.enable_focus() // error: `term.enable_focus` needs the `os` capability
+    let _ = term.disable_focus() // error: `term.disable_focus` needs the `os` capability
+    let _ = term.enable_kitty_keys() // error: `term.enable_kitty_keys` needs the `os` capability
+    let _ = term.disable_kitty_keys() // error: `term.disable_kitty_keys` needs the `os` capability
+}

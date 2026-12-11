@@ -1,0 +1,3 @@
+fn main() {
+    prnt("hi")  // error: unknown name `prnt` // help: did you mean `print`?
+}

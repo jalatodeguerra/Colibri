@@ -1,0 +1,4 @@
+fn main() {
+    let xs = [1]
+    print(len(xs))  // error: unknown name `len` // help: `len` is a method, not a function: write it after the value, like `x.len()`
+}

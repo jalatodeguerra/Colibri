@@ -1,0 +1,2 @@
+import c.z
+pub fn run() {}

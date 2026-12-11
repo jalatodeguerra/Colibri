@@ -1,0 +1,3 @@
+fn main() {
+    print("a"
+}  // error: expected `,` or `)`, found `}` // help: add the missing `)`, or a `,` if more items follow

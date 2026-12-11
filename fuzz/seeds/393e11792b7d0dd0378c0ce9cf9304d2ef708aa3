@@ -1,0 +1,6 @@
+fn compute(n: int) -> int => n * 2
+fn main() {
+    [1, 2].for_each(fn(x: int) => if x > 0 { compute(x) })
+    print("ok")
+}
+// expect: ok

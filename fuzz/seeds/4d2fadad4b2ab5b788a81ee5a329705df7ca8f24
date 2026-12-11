@@ -1,0 +1,15 @@
+enum Opt { Some(int), None }
+
+fn main() {
+    let mut cur = Opt.Some(0)
+    let mut total = 0
+    while let Some(n) = cur {
+        let mut local = n
+        local += 100
+        total += local
+        cur = if n < 2 { .Some(n + 1) } else { .None }
+    }
+    print(total)
+}
+
+// expect: 303

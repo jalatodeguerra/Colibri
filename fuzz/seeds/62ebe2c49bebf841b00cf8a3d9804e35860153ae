@@ -1,0 +1,35 @@
+class Slot { co: Coroutine[()]? = none }
+
+fn cancel_it(slot: Slot) {
+    slot.co.expect("handle").cancel()
+}
+
+fn work(slot: Slot) {
+    defer print("after")
+    defer {
+        print("defer start")
+        // Starting a coroutine runs it at once, on top of this one: its cancel finds `work`
+        // running, and takes effect at the next pause.
+        go cancel_it(slot)
+        print("cancel sent")
+        wait(0.5)
+        print("defer end")
+    }
+    wait(0.5)
+}
+
+fn main() {
+    let slot = Slot {}
+    slot.co = some(go work(slot))
+    task.tick(0.0625)
+    let h = slot.co.expect("handle")
+    h.cancel()
+    print("{h.join_result()}")
+}
+
+// A cancel that arrives while the deferred block is running (not paused) cuts its next pause;
+// the unwinding goes on with the next `defer`.
+// expect: defer start
+// expect: cancel sent
+// expect: after
+// expect: err(the coroutine `work` was cancelled)

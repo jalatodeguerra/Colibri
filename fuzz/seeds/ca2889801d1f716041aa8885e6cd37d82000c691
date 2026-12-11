@@ -1,0 +1,12 @@
+fn main() {
+    print("héllo".chars().count() == 5)
+    print("héllo".chars().to_list())
+    print("héllo".bytes().count())
+    print("".chars().count())
+    print("abc".chars().to_list().len())
+}
+// expect: true
+// expect: ['h', 'é', 'l', 'l', 'o']
+// expect: 6
+// expect: 0
+// expect: 3

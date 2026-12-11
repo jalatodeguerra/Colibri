@@ -1,0 +1,53 @@
+// caps: fs, os
+import fs
+import gzip
+import os
+import path
+
+fn main() -> Result[()] {
+    let dir = path.join(os.temp_dir(), "gzip_files")
+    fs.create_dir(dir)?
+    let plain = path.join(dir, "data.txt")
+    let packed = path.join(dir, "data.txt.gz")
+    let back = path.join(dir, "back.txt")
+    fs.write(plain, "file contents, file contents, file contents\n")?
+    gzip.compress_file(plain, packed)?
+    print(fs.read_bytes(packed)? == gzip.compress(fs.read_bytes(plain)?))
+    gzip.decompress_file(packed, back)?
+    print(fs.read(back)?)
+    gzip.decompress_file_up_to(packed, back, 100)?
+    // Over the limit: an error, and the destination is not touched.
+    fs.write(back, "untouched")?
+    match gzip.decompress_file_up_to(packed, back, 10) {
+        ok(_) => print("decompressed?")
+        err(e) => print(e.as[gzip.Error]() == some(gzip.Error.TooLarge))
+    }
+    print(fs.read(back)?)
+    // A file that is not gzip.
+    match gzip.decompress_file(plain, back) {
+        ok(_) => print("decompressed?")
+        err(e) => print(e.as[gzip.Error]() == some(gzip.Error.Invalid))
+    }
+    print(fs.read(back)?)
+    // A missing file is the error of `fs`.
+    match gzip.compress_file(path.join(dir, "missing"), back) {
+        ok(_) => print("compressed?")
+        err(e) => print(e.as[gzip.Error]() == some(gzip.Error.NotFound))
+    }
+    match gzip.decompress_file(packed, path.join(dir, "no_such_dir/out")) {
+        ok(_) => print("decompressed?")
+        err(e) => print(e.is[gzip.Error]())
+    }
+    fs.remove_tree(dir)?
+    return ok(())
+}
+
+// expect: true
+// expect: file contents, file contents, file contents
+// expect: 
+// expect: true
+// expect: untouched
+// expect: true
+// expect: untouched
+// expect: true
+// expect: true

@@ -1,0 +1,28 @@
+// caps: fs, os
+// The atomic-save idiom: write a temporary file next to the target, rename it over the target.
+import fs
+import os
+import path
+
+fn main() -> Result[()] {
+    let root = path.join(os.temp_dir(), "rename")
+    fs.create_dir(root)?
+    let target = path.join(root, "doc.txt")
+    let temp = path.join(root, "doc.txt.tmp")
+    fs.write(target, "old")?
+    fs.write(temp, "new")?
+    fs.rename(temp, target)?
+    print(fs.read(target)?)
+    print(fs.exists(temp))
+    // A file moved to a free name moves.
+    fs.rename(target, path.join(root, "moved.txt"))?
+    print(fs.exists(target))
+    print(fs.read(path.join(root, "moved.txt"))?)
+    fs.remove_tree(root)?
+    return ok(())
+}
+
+// expect: new
+// expect: false
+// expect: false
+// expect: new

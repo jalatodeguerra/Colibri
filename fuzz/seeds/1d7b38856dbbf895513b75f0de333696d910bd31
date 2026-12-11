@@ -1,0 +1,8 @@
+class C {
+    x: int
+}
+
+fn main() {
+    let m = [C { x: 1 }].iter().min() // error: `min` needs values that can be ordered with `<`, but `C` cannot
+    print(m.is_some())
+}

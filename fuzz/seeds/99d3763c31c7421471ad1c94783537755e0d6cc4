@@ -1,0 +1,31 @@
+// On the main fiber `task.select` runs the event loop while it waits, so the coroutines that
+// feed the channels run. It gives the first value that arrives. (A timeout that really runs
+// out needs a clock that moves, which a golden test does not have: see `tests/select_clock.rs`.)
+fn feed(ch: Channel[str], hops: int, text: str) {
+    for _ in 0..hops {
+        wait(0.0)
+    }
+    ch.send(text)
+}
+
+fn main() {
+    let slow = Channel[str]()
+    let fast = Channel[str]()
+    go feed(slow, 3, "slow")
+    go feed(fast, 0, "fast")
+    print(task.select([slow, fast], timeout: 600.0))
+    print(task.select([slow, fast], timeout: 600.0))
+    // `timeout` can be the second argument without its name.
+    go feed(slow, 1, "again")
+    print(task.select([slow], 600.0))
+    // Nothing is left, and `timeout: 0` says so without waiting.
+    print(task.select([slow, fast], timeout: 0))
+    // The list can be named as well.
+    print(task.select(chans: [slow], timeout: 0))
+}
+
+// expect: some((1, some("fast")))
+// expect: some((0, some("slow")))
+// expect: some((0, some("again")))
+// expect: none
+// expect: none

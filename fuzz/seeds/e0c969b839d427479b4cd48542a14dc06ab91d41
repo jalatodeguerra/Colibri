@@ -1,0 +1,7 @@
+fn main() {
+    {
+        let inner = 1
+        print(inner)
+    }
+    print(inner)  // error: unknown name `inner`
+}

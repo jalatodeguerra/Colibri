@@ -1,0 +1,42 @@
+fn inner() {
+    defer {
+        print("inner defer start")
+        wait(0.0125)
+        print("inner defer end")
+    }
+    wait(0.0125)
+    print("inner body end")
+}
+
+fn work() {
+    defer {
+        print("outer defer start")
+        inner()
+        wait(0.0125)
+        print("outer defer end")
+    }
+    defer {
+        print("first defer start")
+        wait(0.0125)
+        print("first defer end")
+    }
+    wait(0.125)
+}
+
+fn main() {
+    let h = go work()
+    wait(0.00625)
+    h.cancel()
+    print("{h.join_result()}")
+}
+
+// Defers run last first, each to its end: the function a defer calls runs its own defers, and
+// all of their waits are waited for.
+// expect: first defer start
+// expect: first defer end
+// expect: outer defer start
+// expect: inner body end
+// expect: inner defer start
+// expect: inner defer end
+// expect: outer defer end
+// expect: err(the coroutine `work` was cancelled)

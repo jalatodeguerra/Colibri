@@ -32,17 +32,19 @@ pub(crate) fn format_file(src: &str, file: &File) -> String {
     let count = file.items.len();
     for (i, top) in file.items.iter().enumerate() {
         let last = i + 1 == count;
+        let next_dot =
+            matches!(file.items.get(i + 1), Some(TopLevel::Stmt(s)) if stmt_starts_with_dot(s));
         match top {
             TopLevel::Item(item) => {
                 f.seq_push(&mut seq, item.span.start, item.span.end, |f| {
                     let doc = f.item(item);
-                    semi_if(doc, !last && item_open_end(item))
+                    semi_if(doc, !last && (item_open_end(item) || next_dot))
                 });
             }
             TopLevel::Stmt(stmt) => {
                 f.seq_push(&mut seq, stmt.span.start, stmt.span.end, |f| {
                     let doc = f.stmt(stmt);
-                    semi_if(doc, !last && stmt_open_end(stmt))
+                    semi_if(doc, !last && (stmt_open_end(stmt) || next_dot))
                 });
             }
         }
@@ -204,6 +206,34 @@ fn stmt_open_end(s: &Stmt) -> bool {
         StmtKind::Return(Some(e)) => open_end(e),
         StmtKind::Break { value: Some(e), .. } => open_end(e),
         StmtKind::Defer(inner) => stmt_open_end(inner),
+        _ => false,
+    }
+}
+
+/// Whether an expression starts with `.name` (not `.Name`), the shorthand of a variant. A line
+/// that starts so continues the line before (`a` and then `.b()` is the call `a.b()`), so the
+/// statement before it keeps its `;` (`a; .b()` is two statements).
+pub(super) fn starts_with_dot(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::DotVariant { name, .. } => !name.name.starts_with(char::is_uppercase),
+        ExprKind::Call { callee: x, .. }
+        | ExprKind::Field { base: x, .. }
+        | ExprKind::TupleIndex { base: x, .. }
+        | ExprKind::Index { base: x, .. }
+        | ExprKind::Try(x)
+        | ExprKind::Cast { expr: x, .. }
+        | ExprKind::Binary { lhs: x, .. }
+        | ExprKind::Or { lhs: x, .. }
+        | ExprKind::OrHandler { lhs: x, .. }
+        | ExprKind::Range { start: Some(x), .. } => starts_with_dot(x),
+        _ => false,
+    }
+}
+
+/// [`starts_with_dot`] for the first expression of a statement.
+pub(super) fn stmt_starts_with_dot(s: &Stmt) -> bool {
+    match &s.kind {
+        StmtKind::Expr(e) | StmtKind::Assign { target: e, .. } => starts_with_dot(e),
         _ => false,
     }
 }

@@ -1,0 +1,32 @@
+fn main() {
+    print([1, 2, 3].iter().zip(["a", "b"].iter()).to_list())
+    print([1].iter().zip(["a", "b"].iter()).to_list())
+    let none_left: List[int] = []
+    print(none_left.iter().zip([1, 2].iter()).to_list())
+    print([1, 2, 3, 4].iter().skip(2).to_list())
+    print([1, 2, 3].iter().skip(10).to_list())
+    print([1, 2, 3].iter().skip(0).to_list())
+    print([1, 2].iter().chain([7, 8].iter()).to_list())
+    print(none_left.iter().chain([7].iter()).to_list())
+    print([1].iter().chain(none_left.iter()).to_list())
+    print((0..3).iter().chain((10..12).iter()).map(fn(x) => x + 1).to_list())
+    let mut tail = [5, 6].iter().chain([7].iter()).skip(1)
+    print(tail.next())
+    print(tail.next())
+    print(tail.next())
+    print(tail.next())
+}
+// expect: [(1, "a"), (2, "b")]
+// expect: [(1, "a")]
+// expect: []
+// expect: [3, 4]
+// expect: []
+// expect: [1, 2, 3]
+// expect: [1, 2, 7, 8]
+// expect: [7]
+// expect: [1]
+// expect: [1, 2, 3, 11, 12]
+// expect: some(6)
+// expect: some(7)
+// expect: none
+// expect: none

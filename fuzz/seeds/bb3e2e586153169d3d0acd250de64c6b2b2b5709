@@ -1,0 +1,22 @@
+// `strip_ansi()`: the text without its terminal escape sequences.
+fn main() {
+    print("\u{1b}[31mred\u{1b}[0m and \u{1b}[1;4mbold\u{1b}[m".strip_ansi())
+    print("plain".strip_ansi())
+    // A hyperlink (OSC 8, ended by BEL or by ESC \) and cursor movement.
+    print("\u{1b}]8;;https://example.com\u{7}日本\u{1b}]8;;\u{7}".strip_ansi())
+    print("\u{1b}]8;;u\u{1b}\\x\u{1b}]8;;\u{1b}\\".strip_ansi())
+    print("\u{1b}[2K\u{1b}[10Ahi".strip_ansi())
+    // Other controls stay: a tab is text.
+    print("a\tb".strip_ansi().len())
+    print("a\u{1b}".strip_ansi())
+    print("\u{1b}[31mred".strip_ansi().display_width())
+}
+
+// expect: red and bold
+// expect: plain
+// expect: 日本
+// expect: x
+// expect: hi
+// expect: 3
+// expect: a
+// expect: 3

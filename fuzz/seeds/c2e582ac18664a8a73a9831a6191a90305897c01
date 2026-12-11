@@ -1,0 +1,13 @@
+struct Player { name: str, hp: int }
+
+fn main() {
+    let mut a = Player { name: "Ana", hp: 100 }
+    let mut b = a
+    b.hp = 50
+    a.name = "Ann"
+    print(a)
+    print(b)
+}
+
+// expect: Player { name: "Ann", hp: 100 }
+// expect: Player { name: "Ana", hp: 50 }

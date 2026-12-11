@@ -1,0 +1,4 @@
+fn parse() -> Result[int] => ok(1)
+fn main() {
+    print(parse().unwrap())  // error: `Result[int]` has no method `unwrap` // help: there is no `unwrap`: use `?` to pass the error up, `x or default` for a fallback, `match x { ok(v) => .., err(e) => .. }` to handle both, or `x.expect("message")` to stop the program on an error
+}

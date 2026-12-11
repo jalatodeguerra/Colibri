@@ -1,0 +1,5 @@
+fn main() {
+    let o: int? = none
+    print(o.expect("no value"))
+}
+// panic: no value

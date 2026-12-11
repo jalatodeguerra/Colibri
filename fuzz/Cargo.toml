@@ -1,0 +1,54 @@
+[package]
+name = "colibri-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "cargo-fuzz targets for Colibri (run nightly in CI, see .github/workflows/fuzz.yml)"
+
+# Run a target on the box that has the nightly toolchain and cargo-fuzz (`cargo install cargo-fuzz`):
+#
+#   cd fuzz && mkdir -p work/parse && cargo +nightly-2026-11-02 fuzz run parse work/parse seeds \
+#       -- -max_total_time=300 -timeout=10 -detect_leaks=0 -max_len=8192 -dict=colibri.dict
+#
+# and with `ASAN_OPTIONS=detect_leaks=0` in the environment (Colibri leaks reference cycles by
+# design). `seeds/` is rebuilt from the goldens by `seed.sh`; a crash lands in `artifacts/<target>/`.
+#
+# Its own workspace: this crate is built by `cargo fuzz` on a nightly toolchain, never as part
+# of the `colibri` workspace.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+colibri-syntax = { path = "../crates/colibri-syntax" }
+colibri-runtime = { path = "../crates/colibri-runtime", default-features = false }
+# No `http` feature: scripts have no network client, and the fuzz build needs no TLS or C code.
+colibri-std = { path = "../crates/colibri-std", default-features = false }
+
+# The VM runs coroutines on stacks of their own (`corosensei`), which AddressSanitizer reads as a
+# stack overflow unless told about each switch: this feature is the one ci.yml's
+# `sanitizers-native` job turns on for the same reason. Cargo unifies it into the VM's copy.
+corosensei = { version = "0.3.4", features = ["sanitizer"] }
+
+[[bin]]
+name = "parse"
+path = "fuzz_targets/parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "check"
+path = "fuzz_targets/check.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "run"
+path = "fuzz_targets/run.rs"
+test = false
+doc = false
+bench = false

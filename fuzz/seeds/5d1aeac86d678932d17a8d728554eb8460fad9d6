@@ -1,0 +1,18 @@
+// The sample of `guide/std/json.md`: the schema of a type, and the decode it describes.
+import json
+
+struct Reply {
+    @describe("what to tell the user") text: str
+    @describe("0 for no, 100 for yes") @rename("confidence") score: int
+    tags: List[str] = []
+    followup: str?
+}
+
+fn main() {
+    print(json.schema[Reply]())
+    let reply = json.decode[Reply](r"""{"text": "hello", "confidence": 90}""").expect("decodes")
+    print(reply.score)
+}
+
+// expect: {"type":"object","properties":{"text":{"type":"string","description":"what to tell the user"},"confidence":{"type":"integer","description":"0 for no, 100 for yes"},"tags":{"type":"array","items":{"type":"string"}},"followup":{"anyOf":[{"type":"string"},{"type":"null"}]}},"required":["text","confidence"],"additionalProperties":false}
+// expect: 90

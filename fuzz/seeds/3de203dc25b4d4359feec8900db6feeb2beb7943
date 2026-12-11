@@ -1,0 +1,51 @@
+// caps: net, os
+// A Server-Sent Events stream from `httpd` read with `http.get_stream`: each event is read as
+// soon as the server has written it, while the handler is still running. The handler waits for
+// a signal from the client before it sends the next event, so a client that waited for the end
+// of the body would hang here.
+import http
+import httpd
+
+fn events(gate: Channel[int]) -> fn(httpd.Request) -> Result[httpd.Response] {
+    return fn(r: httpd.Request) -> Result[httpd.Response] {
+        return ok(httpd.stream(200, "text/event-stream", fn(w: httpd.BodyWriter) -> Result[()] {
+            for i in 1..=3 {
+                w.write_str("id: {i}\ndata: event {i}\n\n")?
+                // Waits until the client has read this event.
+                gate.recv()
+            }
+            return ok(())
+        }))
+    }
+}
+
+fn main() -> Result[()] {
+    let gate = Channel[int]()
+    let server = httpd.listen("127.0.0.1:0")?
+    let handler = events(gate)
+    let serving = go server.serve(handler)
+    let r = http.get_stream("http://{server.addr()}/")?
+    print(r.status)
+    print(r.headers["content-type"])
+    let mut event: List[str] = []
+    while true {
+        let line = r.body.read_line()? or { break }
+        if line == "" {
+            print(event)
+            event = []
+            gate.send(1)
+        } else {
+            event.push(line)
+        }
+    }
+    r.body.close()
+    server.stop(1.0)
+    serving.join()?
+    return ok(())
+}
+
+// expect: 200
+// expect: text/event-stream
+// expect: ["id: 1", "data: event 1"]
+// expect: ["id: 2", "data: event 2"]
+// expect: ["id: 3", "data: event 3"]

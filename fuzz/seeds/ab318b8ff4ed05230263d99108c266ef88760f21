@@ -1,0 +1,68 @@
+import gzip
+import hex
+
+fn name_of(e: Error) -> str {
+    let k = e.as[gzip.Error]()
+    if k == some(gzip.Error.Invalid) {
+        return "Invalid"
+    }
+    if k == some(gzip.Error.TooLarge) {
+        return "TooLarge"
+    }
+    if k == some(gzip.Error.Argument) {
+        return "Argument"
+    }
+    return "other"
+}
+
+fn kind(r: Result[Bytes]) -> str {
+    match r {
+        ok(_) => return "ok"
+        err(e) => return "{name_of(e)}: {e.message()}"
+    }
+}
+
+fn main() {
+    let good = gzip.compress("some data to damage, some data".to_bytes())
+    let n = good.len()
+    print(kind(gzip.decompress(Bytes())))
+    print(kind(gzip.decompress("not gzip at all, just text".to_bytes())))
+    print(kind(gzip.decompress(good.slice(0, 5))))
+    print(kind(gzip.decompress(good.slice(0, n - 3))))
+    print(kind(gzip.decompress(good.slice(0, 14))))
+    // Damage the checksum, the length and the compressed data.
+    for at in [n - 8, n - 4, 12] {
+        let bad = BytesBuilder()
+        for i in 0..n {
+            bad.push(if i == at { good[i] ^ u8(1) } else { good[i] })
+        }
+        print(kind(gzip.decompress(bad.to_bytes())))
+    }
+    // Junk after the stream is not another member.
+    let extra = BytesBuilder()
+    extra.push_bytes(good)
+    extra.push_bytes("junk".to_bytes())
+    print(kind(gzip.decompress(extra.to_bytes())))
+    // Method 7 is not deflate; a reserved flag bit is not gzip.
+    print(kind(gzip.decompress(hex.decode("1f8b070000000000000300000000000000000000").expect("hex"))))
+    print(kind(gzip.decompress(hex.decode("1f8b08e00000000000030300000000000000000000").expect("hex"))))
+    // Arguments.
+    print(kind(gzip.compress_level(good, 10)))
+    print(kind(gzip.compress_level(good, -1)))
+    print(kind(gzip.decompress_up_to(good, -1)))
+}
+
+// expect: Invalid: gzip: not valid gzip data: there is no data
+// expect: Invalid: gzip: not valid gzip data: it does not start with the gzip signature
+// expect: Invalid: gzip: not valid gzip data: the header is cut short
+// expect: Invalid: gzip: not valid gzip data: the checksum at the end is missing
+// expect: Invalid: gzip: not valid gzip data: the compressed data is damaged or cut short
+// expect: Invalid: gzip: not valid gzip data: the checksum does not match (the data is damaged)
+// expect: Invalid: gzip: not valid gzip data: the length does not match (the data is damaged)
+// expect: Invalid: gzip: not valid gzip data: the checksum does not match (the data is damaged)
+// expect: Invalid: gzip: not valid gzip data: it does not start with the gzip signature
+// expect: Invalid: gzip: not valid gzip data: the compression method is not deflate
+// expect: Invalid: gzip: not valid gzip data: the header sets flags that gzip does not define
+// expect: Argument: gzip: the level is 10, it must be 0 to 9
+// expect: Argument: gzip: the level is -1, it must be 0 to 9
+// expect: Argument: gzip: the limit is -1, it cannot be negative

@@ -1,0 +1,5 @@
+// allow: unused
+fn main() {
+    let c = 'a'
+    let u = c.frobnicate() // error: `char` has no method `frobnicate` // help: its methods are: is_digit, is_numeric, is_alphabetic, is_alphanumeric, is_whitespace, is_uppercase, is_lowercase, is_ascii, to_upper, to_lower
+}

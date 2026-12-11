@@ -1,0 +1,4 @@
+fn main() {
+    let xs = [1, 2]
+    print(xs.len)  // error: `List[int]` has no field `len` // help: `len` is a method, not a field: call it with parentheses, `x.len()`
+}

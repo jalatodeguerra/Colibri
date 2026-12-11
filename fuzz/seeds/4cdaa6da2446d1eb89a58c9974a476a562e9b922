@@ -1,0 +1,9 @@
+import json
+
+fn main() {
+    let v = json.decode[List[int]]("x") or |e| => { // error: an `or` handler with statements is not written after `=>` // help: after `=>` a `{` starts a map literal; write the handler as `or |e| { ... }` (no `=>`), with its last expression as the value
+        print(e.message().len() > 0)
+        []
+    }
+    print(v)
+}

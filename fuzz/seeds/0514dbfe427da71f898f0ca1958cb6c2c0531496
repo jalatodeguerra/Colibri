@@ -1,0 +1,76 @@
+import gzip
+import hex
+
+fn main() {
+    let text = "the quick brown fox jumps over the lazy dog. ".to_bytes()
+    let packed = gzip.compress(text)
+    // The signature, the method and no time stamp: the same bytes always give the same output.
+    print(packed[0])
+    print(packed[1])
+    print(packed[2])
+    print(gzip.compress(text) == packed)
+    print(gzip.decompress(packed).expect("decompresses") == text)
+    // The empty input.
+    print(gzip.decompress(gzip.compress(Bytes())).expect("decompresses").len())
+    // Every level reads back; 0 stores, and more effort never makes a repetitive text bigger.
+    let many = BytesBuilder()
+    for i in 0..400 {
+        many.push_bytes("line {i % 7} of the text\n".to_bytes())
+    }
+    let data = many.to_bytes()
+    let mut last = 1000000
+    for level in 0..10 {
+        let packed = gzip.compress_level(data, level).expect("level")
+        print("level {level} reads back: {gzip.decompress(packed).expect("decompresses") == data}")
+        if level > 1 && packed.len() > last {
+            print("level {level} is bigger than the one before")
+        }
+        if level > 0 {
+            last = packed.len()
+        }
+    }
+    print(gzip.compress_level(data, 0).expect("level").len() > data.len())
+    print(gzip.compress_level(data, 9).expect("level").len() < data.len() / 10)
+    // What `printf 'hello\n' | gzip -n` writes.
+    let system = hex.decode("1f8b0800000000000003cb48cdc9c9e7020020303a3606000000").expect("hex")
+    print(gzip.decompress(system))
+    // A header with a file name and a comment, as `gzip` without `-n` writes.
+    let named = hex.decode("1f8b080800000000000368692e74787400cb48cdc9c9e7020020303a3606000000").expect("hex")
+    print(gzip.decompress(named))
+    // Several members one after the other make one stream.
+    let a = gzip.compress("one ".to_bytes())
+    let b = gzip.compress("two".to_bytes())
+    let both = BytesBuilder()
+    both.push_bytes(a)
+    both.push_bytes(b)
+    print(gzip.decompress(both.to_bytes()).expect("decompresses").to_str())
+    // Bytes that are not text.
+    let all = BytesBuilder()
+    for i in 0..256 {
+        all.push(u8(i))
+    }
+    print(gzip.decompress(gzip.compress(all.to_bytes())).expect("decompresses") == all.to_bytes())
+}
+
+// expect: 31
+// expect: 139
+// expect: 8
+// expect: true
+// expect: true
+// expect: 0
+// expect: level 0 reads back: true
+// expect: level 1 reads back: true
+// expect: level 2 reads back: true
+// expect: level 3 reads back: true
+// expect: level 4 reads back: true
+// expect: level 5 reads back: true
+// expect: level 6 reads back: true
+// expect: level 7 reads back: true
+// expect: level 8 reads back: true
+// expect: level 9 reads back: true
+// expect: true
+// expect: true
+// expect: ok(b"hello\n")
+// expect: ok(b"hello\n")
+// expect: ok("one two")
+// expect: true
