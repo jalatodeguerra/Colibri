@@ -1428,6 +1428,23 @@ fn deny_warnings_stops_run_before_the_program_starts() {
     assert!(out.stdout.is_empty(), "the program ran: {:?}", out.stdout);
     assert!(String::from_utf8_lossy(&out.stderr).contains("--deny-warnings"));
 
+    // The initialisers of module-level values and a script's statements run inside the load:
+    // they do not run either.
+    let init = temp_file(
+        "deny_run_init.colibri",
+        "let g = side()\nfn side() -> int {\n    print(\"init ran\")\n    return 1\n}\nfn main() {\n    let unused = 1\n    print(g)\n}\n",
+    );
+    let out = colibri(&["run", "--deny-warnings", init.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty(), "the program ran: {:?}", out.stdout);
+    let script = temp_file(
+        "deny_run_script.colibri",
+        "print(\"script ran\")\nfn f() {\n    let unused = 1\n}\nf()\n",
+    );
+    let out = colibri(&["run", "--deny-warnings", script.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty(), "the script ran: {:?}", out.stdout);
+
     let silenced = temp_file("deny_run_silenced.colibri", SILENCED);
     let out = colibri(&["run", "--deny-warnings", silenced.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(0));

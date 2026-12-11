@@ -130,23 +130,18 @@ pub fn run_with(
     if let Some(options) = profile {
         profilecmd::start(vm, options);
     }
-    let warned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    {
-        let warned = std::sync::Arc::clone(&warned);
-        vm.on_warnings(move |report| {
-            warned.fetch_add(
-                report.diagnostics.len(),
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            eprint!("{}", report.render(color));
-        });
-    }
+    let deny = crate::deny_warnings();
+    vm.on_warnings(move |report| {
+        eprint!("{}", report.render(color));
+        // The hook runs after the check and before any code of the program: the initialisers
+        // of its modules and the statements of a script run inside the load, so the stop for
+        // `--deny-warnings` cannot wait for the load to return.
+        if deny {
+            crate::say_warnings_denied(report.diagnostics.len());
+            std::process::exit(1);
+        }
+    });
     let loaded = vm.load_path(file);
-    let warned = warned.load(std::sync::atomic::Ordering::Relaxed);
-    if loaded.is_ok() && warned > 0 && crate::deny_warnings() {
-        crate::say_warnings_denied(warned);
-        return ExitCode::from(1);
-    }
     finish_run(vm, loaded, leaks, profile, rc, color)
 }
 
