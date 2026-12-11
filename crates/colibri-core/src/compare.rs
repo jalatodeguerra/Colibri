@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::rc::{Rc, Weak};
 
-use crate::hooks::{Overrides, Plain, Stop};
+use crate::hooks::{Overrides, Plain, Stop, WALK_BLOCK, WALK_FREE};
 use crate::value::Value;
 
 /// Values nested deeper than this are not compared (the answer would need a deeper Rust
@@ -17,30 +17,68 @@ const MAX_DEPTH: u32 = 2_000;
 /// thread with a 2 MiB stack.
 const STACK_BUDGET: usize = 1 << 20;
 
+/// How many nodes a comparison with no engine ([`values_equal`]: the lookup of a `Map` or `Set`
+/// key, a constant pattern) visits before it gives up. Values that share their parts are cheap
+/// to build and expensive to walk, and nothing here can charge the budget for the walk.
+const PLAIN_NODES: u64 = 1 << 20;
+
 /// Where a comparison has to give up to stay on the native stack: once the recursion is
 /// `budget` bytes away from `base`.
 #[doc(hidden)]
 pub struct Guard {
     base: usize,
     budget: usize,
+    /// How many nodes this comparison has visited.
+    visits: Cell<u64>,
+    /// The comparison gives up after this many nodes (a comparison of keys, which has no
+    /// engine to charge, is bounded this way).
+    cap: u64,
 }
 
 impl Guard {
     /// A guard measuring from `base` (a [`crate::stack_position`]).
     #[doc(hidden)]
     pub fn new(base: usize, budget: usize) -> Self {
-        Guard { base, budget }
+        Guard {
+            base,
+            budget,
+            visits: Cell::new(0),
+            cap: u64::MAX,
+        }
     }
 
-    /// A guard measuring from here, with the default budget.
+    /// A guard measuring from here, with the default budget, for a comparison that has no
+    /// engine to charge: it gives up after [`PLAIN_NODES`] nodes.
     fn here() -> Self {
-        Guard::new(crate::stack_position(), STACK_BUDGET)
+        Guard {
+            cap: PLAIN_NODES,
+            ..Guard::new(crate::stack_position(), STACK_BUDGET)
+        }
     }
 
-    /// Whether a recursion `depth` levels in has to stop.
+    /// Counts a visited node; whether the recursion `depth` levels in has to stop.
     #[inline]
     fn spent(&self, depth: u32) -> bool {
-        depth > MAX_DEPTH || crate::stack_position().abs_diff(self.base) > self.budget
+        let n = self.visits.get() + 1;
+        self.visits.set(n);
+        depth > MAX_DEPTH
+            || n > self.cap
+            || crate::stack_position().abs_diff(self.base) > self.budget
+    }
+
+    /// Whether a block of nodes has been visited since the last report.
+    #[inline]
+    fn block_done(&self) -> bool {
+        self.visits.get() & u64::from(WALK_BLOCK - 1) == 0
+    }
+
+    /// Reports the nodes of a finished walk that no block covered.
+    fn finish(&self, ov: &mut dyn Overrides) -> Result<(), Stop> {
+        let rest = (self.visits.get() & u64::from(WALK_BLOCK - 1)) as u32;
+        if rest > WALK_FREE {
+            ov.visited(rest)?;
+        }
+        Ok(())
     }
 }
 
@@ -94,7 +132,9 @@ pub(crate) fn equal_with(
     guard: &Guard,
     ov: &mut dyn Overrides,
 ) -> Result<bool, Stop> {
-    equal(a, b, 0, guard, ov)
+    let answer = equal(a, b, 0, guard, ov)?;
+    guard.finish(ov)?;
+    Ok(answer)
 }
 
 /// `==` on two scalars; `None` if they are not both of one scalar type. (Kept out of the
@@ -140,6 +180,9 @@ fn equal(
 ) -> Result<bool, Stop> {
     if guard.spent(depth) {
         return Err(Stop::TooDeep);
+    }
+    if guard.block_done() {
+        ov.visited(WALK_BLOCK)?;
     }
     if matches!(a, Value::SomeObj(_)) || matches!(b, Value::SomeObj(_)) {
         return equal(&a.unsugar(), &b.unsugar(), depth, guard, ov);
@@ -286,7 +329,9 @@ pub(crate) fn cmp_with(
     guard: &Guard,
     ov: &mut dyn Overrides,
 ) -> Result<Option<Ordering>, Stop> {
-    cmp(a, b, 0, guard, ov)
+    let answer = cmp(a, b, 0, guard, ov)?;
+    guard.finish(ov)?;
+    Ok(answer)
 }
 
 fn cmp(
@@ -298,6 +343,9 @@ fn cmp(
 ) -> Result<Option<Ordering>, Stop> {
     if guard.spent(depth) {
         return Err(Stop::TooDeep);
+    }
+    if guard.block_done() {
+        ov.visited(WALK_BLOCK)?;
     }
     if matches!(a, Value::SomeObj(_)) || matches!(b, Value::SomeObj(_)) {
         return cmp(&a.unsugar(), &b.unsugar(), depth, guard, ov);

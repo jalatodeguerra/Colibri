@@ -23,6 +23,13 @@ pub enum Stop {
     Ctl(Box<Ctl>),
 }
 
+/// How many nodes a walk visits between two reports to [`Overrides::visited`] (a power of two).
+pub(crate) const WALK_BLOCK: u32 = 1024;
+
+/// A walk of up to this many nodes is not charged for the remainder when it ends: the
+/// instruction that started it paid for it, as before.
+pub(crate) const WALK_FREE: u32 = 16;
+
 /// An answer from a user-written method: `None` means "no implementation, use the default".
 pub(crate) type Answer<T> = Option<Result<T, Stop>>;
 
@@ -43,6 +50,18 @@ pub(crate) trait Overrides {
     /// Whether a user-written `impl Clone` takes over for this value (without running it).
     fn has_clone(&mut self, _v: &Value) -> bool {
         false
+    }
+    /// A walk over a value has visited `n` more nodes: the engine charges them to the budget
+    /// (which also brings the cancel and the memory safepoints), and `Err` ends the walk. Nodes
+    /// are reported in blocks of [`WALK_BLOCK`], and the remainder when the walk ends, so the
+    /// cost of the check is paid once for a block, not for each node. [`Plain`] charges nothing.
+    fn visited(&mut self, _n: u32) -> Result<(), Stop> {
+        Ok(())
+    }
+    /// A walk that builds text now holds `bytes` of it: asks the memory limit for as much again
+    /// (the text may be copied when it grows). [`Plain`] asks nothing.
+    fn reserve(&mut self, _bytes: usize) -> Result<(), Stop> {
+        Ok(())
     }
     /// The message of the root of an `Error`: the user's `IntoError.message`, run on the kept
     /// value (`None`: use its `Show`).

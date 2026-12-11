@@ -14,9 +14,10 @@ use colibri_syntax::{FileId, Span};
 use crate::ctl::{Ctl, Eval};
 use crate::deep::Deep;
 use crate::engine::Engine;
+use crate::hooks::WALK_FREE;
 use crate::host::HostHook;
 use crate::iter::IterOps;
-use crate::ordered::{hash_value, hash_value_with};
+use crate::ordered::{hash_value_counted, hash_value_with};
 use crate::protocol::Protocol;
 use crate::release::Release;
 use crate::value::Value;
@@ -289,10 +290,12 @@ pub trait Dispatch: Engine {
     /// keys scan with `==` and never use this.)
     fn hash_deep(&mut self, fiber: &mut Self::Fiber, v: &Value, span: Span) -> Eval<u64> {
         if !self.core().host.any_eq_hook || !self.key_needs_scan(v) {
-            return Ok(hash_value(v));
+            let (h, nodes) = hash_value_counted(v);
+            self.charge_hash_walk(fiber, span, nodes)?;
+            return Ok(h);
         }
         let mut failed: Option<Ctl> = None;
-        let h = hash_value_with(v, &mut |object| {
+        let (h, nodes) = hash_value_with(v, &mut |object| {
             if failed.is_some() {
                 return None;
             }
@@ -331,7 +334,18 @@ pub trait Dispatch: Engine {
         });
         match failed {
             Some(ctl) => Err(ctl),
-            None => Ok(h),
+            None => {
+                self.charge_hash_walk(fiber, span, nodes)?;
+                Ok(h)
+            }
+        }
+    }
+
+    /// The nodes a `hash()` visited cost a step each, past the few a call is allowed.
+    fn charge_hash_walk(&mut self, fiber: &mut Self::Fiber, span: Span, nodes: u32) -> Eval<()> {
+        match nodes.checked_sub(WALK_FREE) {
+            Some(n) if n > 0 => self.charge(fiber, span, n as usize),
+            _ => Ok(()),
         }
     }
 
