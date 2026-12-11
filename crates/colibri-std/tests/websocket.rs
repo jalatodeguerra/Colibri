@@ -981,6 +981,70 @@ fn the_close_frame_of_a_failure_is_given_up_after_the_close_timeout() {
     assert!(released, "the failure waited for the peer to read: {out}");
 }
 
+#[test]
+fn a_close_that_is_cancelled_before_its_frame_is_out_leaves_the_socket_open() {
+    // `close` waits for its turn behind the stuck write and is cancelled there: no close frame
+    // went out, so the socket must not count one as sent.
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (addr, peer) = raw_server(move |raw| {
+        let released = release_rx.recv_timeout(LIMIT).is_ok();
+        drop(raw);
+        released
+    });
+    let (mut vm, out) = vm_with(&[colibri::Cap::Net]);
+    vm.register_fn("release", move || {
+        let _ = release_tx.send(());
+    })
+    .unwrap();
+    run_in(
+        &mut vm,
+        &format!(
+            r#"import str
+
+class Started {{
+    yes: bool
+}}
+
+fn stuck(ws: websocket.Socket, big: Bytes, started: Started) {{
+    started.yes = true
+    let _ = ws.send_bytes(big)
+}}
+
+fn closing(ws: websocket.Socket, started: Started) {{
+    started.yes = true
+    let _ = ws.close(1000, "")
+}}
+
+fn main() -> Result[()] {{
+    let o = websocket.options()
+    o.set_close_timeout(60.0)
+    let ws = websocket.connect_with("ws://{addr}/", o)?
+    let writing = Started {{ yes: false }}
+    let co = go stuck(ws, str.repeat("0123456789", 3200000).to_bytes(), writing)
+    while !writing.yes {{
+        wait(0.0)
+    }}
+    let waiting = Started {{ yes: false }}
+    let c = go closing(ws, waiting)
+    while !waiting.yes {{
+        wait(0.0)
+    }}
+    c.cancel()
+    print("cancelled: {{c.join_result().is_err()}}")
+    print("open: {{ws.is_open()}}")
+    ws.abort()
+    co.join()
+    release()
+    return ok(())
+}}
+"#
+        ),
+    );
+    drop(vm);
+    assert_eq!(out.contents(), "cancelled: true\nopen: true\n");
+    assert!(peer.join().unwrap());
+}
+
 // ---- Colibri as a server ----
 
 /// What tungstenite connects as: a client of `addr` for `path`, offering the subprotocols.
