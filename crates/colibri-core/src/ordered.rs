@@ -475,7 +475,9 @@ impl OrderedMap {
     #[inline]
     fn probe(&self, hash: u64, key: &Value) -> Result<usize, usize> {
         let lookup = KeyLookup::new();
-        self.probe_with(hash, |k| lookup.equal(k, key))
+        let found = self.probe_with(hash, |k| lookup.equal(k, key));
+        lookup.done();
+        found
     }
 
     /// [`OrderedMap::probe`] with the comparison of a stored key given by the caller.

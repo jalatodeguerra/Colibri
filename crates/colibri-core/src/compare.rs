@@ -31,11 +31,9 @@ pub struct Guard {
     /// How many nodes this comparison has visited.
     visits: Cell<u64>,
     /// The comparison gives up after this many nodes (a comparison of keys, which has no
-    /// engine to charge, is bounded this way).
-    cap: u64,
-    /// Nodes that lookups of `Map` and `Set` keys made inside this walk visited (they count
-    /// toward `cap` too).
-    nested: Cell<u64>,
+    /// engine to charge, is bounded this way). Lookups of `Map` and `Set` keys made inside the
+    /// walk lower it by the nodes they visited.
+    cap: Cell<u64>,
 }
 
 impl Guard {
@@ -46,8 +44,7 @@ impl Guard {
             base,
             budget,
             visits: Cell::new(0),
-            cap: u64::MAX,
-            nested: Cell::new(0),
+            cap: Cell::new(u64::MAX),
         }
     }
 
@@ -55,7 +52,7 @@ impl Guard {
     /// engine to charge: it gives up after [`PLAIN_NODES`] nodes.
     fn here() -> Self {
         Guard {
-            cap: PLAIN_NODES,
+            cap: Cell::new(PLAIN_NODES),
             ..Guard::new(crate::stack_position(), STACK_BUDGET)
         }
     }
@@ -66,7 +63,7 @@ impl Guard {
         let n = self.visits.get() + 1;
         self.visits.set(n);
         depth > MAX_DEPTH
-            || n.saturating_add(self.nested.get()) > self.cap
+            || n > self.cap.get()
             || crate::stack_position().abs_diff(self.base) > self.budget
     }
 
@@ -77,9 +74,9 @@ impl Guard {
         if nodes == 0 {
             return Ok(());
         }
-        let total = self.nested.get().saturating_add(nodes);
-        self.nested.set(total);
-        if self.visits.get().saturating_add(total) > self.cap {
+        let cap = self.cap.get().saturating_sub(nodes);
+        self.cap.set(cap);
+        if self.visits.get() > cap {
             return Err(Stop::TooDeep);
         }
         ov.visited(u32::try_from(nodes).unwrap_or(u32::MAX))
@@ -146,11 +143,13 @@ impl KeyLookup {
     }
 }
 
-impl Drop for KeyLookup {
+impl KeyLookup {
+    /// The lookup is over: its nodes are added to [`LOOKUP_NODES`] (a lookup of up to
+    /// [`WALK_FREE`] nodes is free, as other walks are).
     #[inline]
-    fn drop(&mut self) {
+    pub(crate) fn done(self) {
         let n = self.guard.visits.get();
-        if n > 0 {
+        if n > u64::from(WALK_FREE) {
             LOOKUP_NODES.set(LOOKUP_NODES.get().wrapping_add(n));
         }
     }
