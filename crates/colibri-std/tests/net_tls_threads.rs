@@ -93,7 +93,7 @@ fn threads() -> usize {
 
 /// Runs `source` (it prints a count of closed connections) on a `Vm` that has `mark` (the thread
 /// count, pushed to the returned list), `pem`, and `publish` (sends an address to the peer).
-fn run(source: &str, addr_for_peer: Option<mpsc::Sender<String>>) -> (String, Vec<usize>) {
+fn run(source: &str, publish: Option<mpsc::Sender<String>>) -> (String, Vec<usize>) {
     let marks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let out = colibri::SharedBuffer::new();
     let mut vm = colibri::Vm::builder()

@@ -712,6 +712,107 @@ fn main() -> Result[()] {
     assert_eq!(client.join().unwrap(), 500_000);
 }
 
+/// A write that returns has sent everything: nothing is left in the TLS session, where nobody
+/// would send it while the script waits for something else. Colibri writes a few megabytes to one
+/// connection and then waits on a second one; the reader of the first pauses in small steps, so
+/// the socket is full when the last piece of the write is taken, and answers on the second
+/// connection when it has all of it. A tail left behind in the session of the first connection
+/// is never sent (the script does not touch that connection again), and the answer never comes.
+#[test]
+fn a_write_is_on_the_wire_when_it_returns() {
+    const LINES_SENT: u64 = 400_000;
+    // Small buffers (the accepted sockets take the receive buffer of the listener, and on Linux
+    // the segment size keeps the sender's buffer small), so that the write is blocked on a full
+    // socket for most of its time and the last piece of it is taken while the socket is full.
+    let listener = {
+        use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        #[cfg(target_os = "linux")]
+        socket.set_tcp_mss(536).unwrap();
+        socket
+            .bind(&SockAddr::from(
+                "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .unwrap();
+        socket.listen(16).unwrap();
+        TcpListener::from(socket)
+    };
+    let addr = listener.local_addr().unwrap().to_string();
+    let config = server_config(SERVER, SERVER_KEY);
+    let peer = thread::spawn(move || {
+        let accept = || {
+            let (tcp, _) = listener.accept().unwrap();
+            with_timeouts(&tcp);
+            let mut tcp = tcp;
+            let mut conn = ServerConnection::new(config.clone()).unwrap();
+            // Colibri's `connect_tls` returns when the handshake is done, so it is done here
+            // before the next connection is accepted.
+            while conn.is_handshaking() {
+                conn.complete_io(&mut tcp).expect("the handshake completes");
+            }
+            StreamOwned::new(conn, tcp)
+        };
+        let mut data = accept();
+        let mut control = accept();
+        let mut n = 0u64;
+        {
+            let mut reader = BufReader::with_capacity(4096, &mut data);
+            while n < LINES_SENT {
+                let mut text = String::new();
+                assert_ne!(reader.read_line(&mut text).unwrap(), 0, "ended at {n}");
+                assert_eq!(text, format!("line {n}\n"));
+                n += 1;
+                if n.is_multiple_of(40_000) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        control.write_all(b"got it\n").unwrap();
+        control.flush().unwrap();
+        // Colibri ends both connections; each end reads to the close (before closing its own).
+        for mut s in [control, data] {
+            s.conn.send_close_notify();
+            let _ = s.flush();
+            read_to_close(s.sock);
+        }
+        n
+    });
+    let (mut vm, out) = vm();
+    run(
+        &mut vm,
+        &format!(
+            "{PRELUDE}{LINES}{}",
+            r#"
+fn main() -> Result[()] {
+    let cfg = net.tls_client()
+    cfg.add_roots(pem("ca"))?
+    let data = net.connect_tls("@ADDR@", cfg)?
+    let control = net.connect_tls("@ADDR@", cfg)?
+    // A bound on the wait for the answer, so that a write that left data behind is a failure.
+    control.set_timeout(20.0)
+    let mut text = ""
+    for p in 0..40 {
+        text = text + lines(p * 10000, 10000)
+    }
+    data.write(text)?
+    match control.read_line() {
+        ok(line) => print(line)
+        err(e) => print(describe(e))
+    }
+    data.close()
+    control.close()
+    return ok(())
+}
+"#
+        )
+        .replace("@ADDR@", &addr),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(out.contents(), "some(\"got it\")\n");
+    assert_eq!(peer.join().unwrap(), LINES_SENT);
+}
+
 #[test]
 fn a_fast_writer_to_colibri_arrives_in_order() {
     let (addr, server) = tls_server(server_config(SERVER, SERVER_KEY), |mut s| {
@@ -904,6 +1005,84 @@ fn main() -> Result[()] {
     );
     assert!(out.contains("UnknownCA"), "{out}");
     assert!(out.ends_with("true\n"), "{out}");
+}
+
+/// Two coroutines that both need the handshake of an accepted connection (one reads, one writes)
+/// share it: one drives it and the other waits its turn. Without that, both would wait for the
+/// socket to be readable, which one connection allows once. The client sends nothing until both
+/// coroutines are waiting (the script says so), so that both wait when its hello arrives.
+#[test]
+fn two_calls_that_need_the_handshake_share_it() {
+    let (addr_tx, addr_rx) = mpsc::channel::<String>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let client = thread::spawn(move || {
+        let addr = addr_rx.recv_timeout(LIMIT).unwrap();
+        let tcp = TcpStream::connect(&addr).unwrap();
+        with_timeouts(&tcp);
+        // Both coroutines are waiting for the handshake when this comes back.
+        go_rx.recv_timeout(LIMIT).unwrap();
+        let name = ServerName::try_from(LOCALHOST.to_string()).unwrap();
+        let mut s = StreamOwned::new(
+            ClientConnection::new(client_config(&[CA]), name).unwrap(),
+            tcp,
+        );
+        s.write_all(b"h").unwrap();
+        s.flush().unwrap();
+        let mut pong = [0u8; 4];
+        s.read_exact(&mut pong).unwrap();
+        s.conn.send_close_notify();
+        s.flush().unwrap();
+        read_to_close(s.sock);
+        pong
+    });
+    let (mut vm, out) = vm();
+    vm.register_fn("publish", move |a: String| addr_tx.send(a).unwrap())
+        .unwrap();
+    vm.register_fn("release", move || go_tx.send(()).unwrap())
+        .unwrap();
+    run(
+        &mut vm,
+        &format!(
+            "{PRELUDE}{}",
+            r#"
+fn reading(c: net.Conn) -> str {
+    match c.read(1) {
+        ok(b) => return "read {b.len()}"
+        err(e) => return describe(e)
+    }
+}
+
+fn writing(c: net.Conn) -> str {
+    match c.write("pong") {
+        ok(_) => return "wrote"
+        err(e) => return describe(e)
+    }
+}
+
+fn main() -> Result[()] {
+    let cfg = net.tls_server(pem("server"), pem("server-key"))?
+    let l = net.listen_tls("127.0.0.1:0", cfg)?
+    publish(l.addr())
+    let c = l.accept()?
+    let r = go reading(c)
+    let w = go writing(c)
+    // Both coroutines have run and wait for the handshake by now (a pause that only makes sure
+    // of it: the client's hello is held back until then).
+    wait(0.2)
+    release()
+    print(r.join())
+    print(w.join())
+    print(c.read(1)?.len())
+    c.close()
+    l.close()
+    return ok(())
+}
+"#
+        ),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(out.contents(), "read 1\nwrote\n0\n");
+    assert_eq!(&client.join().unwrap(), b"pong");
 }
 
 #[test]
