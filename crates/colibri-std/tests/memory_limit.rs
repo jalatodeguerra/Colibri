@@ -593,14 +593,19 @@ fn fetch(url: str) -> str {
     );
 }
 
-/// `regex.compile` builds the whole syntax tree of a pattern before it checks the nesting, and a
-/// group costs hundreds of bytes of it: the memory limit is asked for them before the build.
+/// `regex.compile` builds the whole syntax tree of a pattern before it checks the nesting or the
+/// size, and a group costs hundreds of bytes of it, any other character tens: the memory limit is
+/// asked for them before the build.
 #[test]
 fn regex_compile_of_many_groups_fails_before_it_builds_the_tree() {
     let mut vm = vm();
     let nested = format!("{}{}", "(".repeat(200_000), ")".repeat(200_000));
     let flat = "()".repeat(200_000);
-    for pattern in [nested, flat] {
+    // No groups, and a tree several times the size of the text.
+    let alternation = "x|".repeat(200_000);
+    let repeated = "a*".repeat(200_000);
+    let classes = "[a]".repeat(200_000);
+    for pattern in [nested, flat, alternation, repeated, classes] {
         BIGGEST.with(|b| b.set(0));
         let res = call_text(&mut vm, "compile_pattern", pattern);
         refused(res, BIGGEST.with(Cell::get));

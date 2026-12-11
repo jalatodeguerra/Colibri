@@ -319,7 +319,12 @@ impl HostType for Regex {
     }
 }
 
-/// What a `(` in a pattern is counted as holding while the pattern is compiled.
+/// What a character of a pattern is counted as holding while the pattern is compiled: the
+/// syntax tree of an alternation, a repetition or a class is 20 to 60 bytes a character (the
+/// biggest single allocation of `x|x|...`, `a*a*...` and `[a][a]...`).
+const CHAR_BYTES: usize = 64;
+
+/// What a `(` in a pattern is counted as holding while the pattern is compiled, besides.
 const GROUP_BYTES: usize = 320;
 
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
@@ -335,7 +340,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             cx.reserve_memory(
                 pattern
                     .len()
-                    .saturating_mul(8)
+                    .saturating_mul(CHAR_BYTES)
                     .saturating_add(groups.saturating_mul(GROUP_BYTES)),
             );
             let compiled = regex::RegexBuilder::new(&pattern)
