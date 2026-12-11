@@ -1051,6 +1051,12 @@ fn parse_url(url: &str) -> Result<Target, TypedError> {
         (format!("[{v6}]"), port)
     } else {
         match authority.rsplit_once(':') {
+            // `host:80:90`, or an IPv6 address without its brackets.
+            Some((h, _)) if h.contains(':') => {
+                return Err(bad(
+                    "the host holds a `:` (an IPv6 address goes in brackets: `ws://[::1]:8080/`)",
+                ));
+            }
             Some((h, p)) => (h.to_string(), Some(p)),
             None => (authority.to_string(), None),
         }
@@ -1469,6 +1475,8 @@ mod tests {
             "ws://host/a b",
             "ws://host/a#frag",
             "ws://[::1/x",
+            "ws://::1/x",
+            "ws://host:80:90/",
             "ws://ho st/",
             "ws://host/é",
         ] {
