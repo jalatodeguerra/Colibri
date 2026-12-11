@@ -869,7 +869,7 @@ and a script that uses one that was not granted fails to check.
 |------------|------|---------------|
 | `Cap::Fs` | `fs` | All of `fs`, including `remove_tree`, `symlink` and `rename`, and the files of `fs.File` (`open`, `create`, `open_append`); the file functions of `gzip` (`compress_file`, `decompress_file`) and `zip` (`list_file`, `read_file`, `extract_file`, `create_file`). |
 | `Cap::Os` | `os` | All of `process` (`run`, `output`, `status`, `shell`, `spawn` and their variants); `os.env`, `vars`, `set_env`, `unset_env`, `temp_dir`, `exe_path`, `program_dir`, `cwd`, `interrupted` and `exit`; standard input (`io.read_line`, `read_all`, `read_all_bytes`); `term`; `time.sleep`. Implies `Clock`. |
-| `Cap::Net` | `net` | `net.listen`, `listen_tls`, `connect`, `connect_tls` and `connect_timeout`, and with them `httpd`; all of `http`. (`httpd` also needs `Clock`; `net.tls_server_files` needs `Fs`.) |
+| `Cap::Net` | `net` | `net.listen`, `listen_tls`, `connect`, `connect_tls` and `connect_timeout`, and with them `httpd`; `websocket.connect` and `connect_with` (`ws` and `wss`; the server side, `websocket.accept` and `httpd.websocket`, works on a connection or a request that `net` or `httpd` already gave, so `listen` is what needs `net`); all of `http`. (`httpd` also needs `Clock`; `net.tls_server_files` needs `Fs`.) |
 | `Cap::Ffi` | `ffi` | `extern` blocks. |
 | `Cap::Clock` | `clock` | `time.unix`, `datetime.now` and `datetime.now_local`. |
 

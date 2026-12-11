@@ -115,6 +115,10 @@ const SUMMARIES: &[(&str, &str)] = &[
         "Vectors of 2, 3 and 4 components of `f32` and `i32`, written in Colibri on top of the operator interfaces.",
     ),
     (
+        "websocket",
+        "WebSockets (RFC 6455), client and server, over `ws` and `wss`: `connect` to a URL, `accept` on a `net` connection, and `httpd.websocket` to serve one from an HTTP handler. Messages arrive whole (fragments are put together), pings are answered, and the limits on frames and messages hold against any peer. Waits are the connection's own: no thread for a socket, and a cancel or a timeout loses nothing. No permessage-deflate.",
+    ),
+    (
         "zip",
         "Reading, extracting and creating zip archives, as `Bytes` or as files (`fs`). Extraction refuses entry names that climb out of the target folder (`..`, absolute names, drive letters), names with a backslash (`\\` is a separator on Windows, so it is never taken for `/`), and names that Windows cannot keep (device names such as `CON`, `nul .txt` or `CONOUT$`, and parts that end in a dot or a space) as `Unsafe`, the same on every system; it writes nothing through a symbolic link, and every expanding function stops at a size limit (256 MiB, or the `max_bytes` of the `_up_to` form). Stored and deflated entries only; Zip64 (over 4 GiB, over 65535 entries, or a writer's Zip64 records even for a small file) is `Unsupported`.",
     ),

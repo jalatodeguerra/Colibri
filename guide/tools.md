@@ -543,7 +543,7 @@ its files. `print` writes into the page, and `wait` hands control back to the br
 program never blocks it. In a web build `os` is `"web"` and `arch` is `"wasm32"`, and the standard
 library is the part that does not touch a machine: `math`, `json`, `str`, `regex`, `rand`, `time`,
 `datetime`, `vec`, `base64`, `hex`, `hash`, `toml`, `csv`, `path`, `args` and `assets`. `fs`, `os`,
-`io`, `process`, `net`, `http`, `httpd`, `extern` blocks and `task.run` are compile errors there,
+`io`, `process`, `net`, `websocket`, `http`, `httpd`, `extern` blocks and `task.run` are compile errors there,
 and `colibri check --web` finds them without building. The web runner is part of the `colibri` of a
 release; one built from source without it says so, and `--web-runner FILE` names one to use.
 

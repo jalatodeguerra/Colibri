@@ -156,12 +156,19 @@ enum Body {
     Text(str)
     Data(Bytes)
     Stream(write: fn(BodyWriter) -> Result[()], length: int?)
+    Upgrade(
+        on_open: fn(ws.Socket) -> Result[()],
+        options: ws.Options,
+        protocol: str,
+        accept: str,
+    )
 }
 ```
 
 What a response carries.
 
 - `Stream`: A body produced while it is sent. `length` is its size when that is known.
+- `Upgrade`: The switch to a WebSocket that `websocket` makes: status 101, and `on_open` runs on the connection after the head is out. Made by `websocket` only. (`ws` is the `websocket` module.)
 
 ### `Response`
 
@@ -583,6 +590,37 @@ that a client sees a body that was cut. For an HTTP/1.0 request with no `length`
 ends with the connection, so a stream that fails ends with an ordinary close, and the client
 cannot tell that the body was cut (`net` has no way to reset a connection): give such a
 stream a `length` if the client may be HTTP/1.0 and needs to know.
+
+### `websocket`
+
+```text
+fn websocket(
+    request: Request,
+    on_open: fn(ws.Socket) -> Result[()],
+    options: ws.Options? = none,
+    origins: List[str]? = none,
+) -> Response
+```
+
+Answers a WebSocket upgrade request: a handler returns `httpd.websocket(request, on_open)` for
+the request of a client that wants to speak WebSocket, and the server then switches the
+connection (so WebSocket and plain http share the port, and `wss` is what an https server
+speaks). (In this module's signatures `ws` is the `websocket` module.) `on_open` gets the
+`websocket.Socket` and runs, in a coroutine of the connection,
+until it returns: it is not under `handler_timeout`. When it returns, the socket is closed (code
+1000, or 1011 if it failed), and `Server.stop` asks the peer to close with 1001, which ends the
+closure's reads with `none`.
+
+A request that is not a valid upgrade gets an error response instead of the switch (405 for
+a method that is not GET, 426 with `Sec-WebSocket-Version: 13` for another version, 400 for
+anything else that is wrong). `options` are the `websocket.Options` for the socket: the
+subprotocols the server supports (the first one the client offered that is in the list is
+chosen), the limits on messages and frames, the close timeout. `origins`, when given, is the
+list of `Origin` values that may connect (`"https://example.com"`): a request with another
+`Origin` gets 403. Browsers always send `Origin`, and nothing stops a page of another site
+from opening a WebSocket to your server with the visitor's cookies, so a server that uses
+cookies for who the user is must set `origins`. A request with no `Origin` (not a browser)
+passes.
 
 ### `parse_query`
 

@@ -222,7 +222,8 @@ pub enum Body {
     /// A body produced while it is sent. `length` is its size when that is known.
     Stream(write: fn(BodyWriter) -> Result[()], length: int?)
     /// The switch to a WebSocket that `websocket` makes: status 101, and `on_open` runs on the
-    /// connection after the head is out. Made by `websocket` only.
+    /// connection after the head is out. Made by `websocket` only. (`ws` is the `websocket`
+    /// module.)
     Upgrade(
         on_open: fn(ws.Socket) -> Result[()],
         options: ws.Options,
@@ -406,7 +407,8 @@ pub fn stream(
 /// Answers a WebSocket upgrade request: a handler returns `httpd.websocket(request, on_open)` for
 /// the request of a client that wants to speak WebSocket, and the server then switches the
 /// connection (so WebSocket and plain http share the port, and `wss` is what an https server
-/// speaks). `on_open` gets the `websocket.Socket` and runs, in a coroutine of the connection,
+/// speaks). (In this module's signatures `ws` is the `websocket` module.) `on_open` gets the
+/// `websocket.Socket` and runs, in a coroutine of the connection,
 /// until it returns: it is not under `handler_timeout`. When it returns, the socket is closed (code
 /// 1000, or 1011 if it failed), and `Server.stop` asks the peer to close with 1001, which ends the
 /// closure's reads with `none`.

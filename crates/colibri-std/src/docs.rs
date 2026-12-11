@@ -32,6 +32,7 @@ pub fn docs(module: &str) -> &'static [(&'static str, &'static str)] {
         "args" => ARGS,
         "process" => PROCESS,
         "net" => NET,
+        "websocket" => WEBSOCKET,
         "datetime" => DATETIME,
         "base64" => BASE64,
         "hex" => HEX,
@@ -1520,6 +1521,158 @@ const NET: Table = &[
     (
         "listen_tls",
         "Like `listen`, with TLS on every accepted connection, using the certificate of `config`. The handshake happens on the connection's first read or write (or `Conn.handshake`), not in `accept`.",
+    ),
+];
+
+const WEBSOCKET: Table = &[
+    (
+        "Error",
+        "Why a WebSocket call failed, apart from the connection itself: a connect that is refused, a timeout, a reset, a stream that ended, a TLS failure are `net.Error`, as they are for a `net.Conn`.",
+    ),
+    (
+        "Error.Handshake",
+        "The opening handshake failed: the URL is not a `ws` or `wss` URL, the server did not answer `101 Switching Protocols` or answered wrongly (a status, a missing or wrong `Sec-WebSocket-Accept`, an extension or a subprotocol that was not offered), or the request that `accept` read was not a WebSocket upgrade.",
+    ),
+    (
+        "Error.Protocol",
+        "The peer broke the protocol: a reserved bit or opcode, a control frame that is long or fragmented, a length that is not in its shortest form, a frame masked the wrong way (a client's must be masked and a server's must not), a continuation with no message begun, a new message inside one, a close frame with a code that cannot be sent. The close frame with code 1002 was sent and the connection is finished.",
+    ),
+    (
+        "Error.TooBig",
+        "A frame or a message went over the limit (`set_max_frame`, `set_max_message`). A frame that is over is refused as soon as its header says so, before its payload is waited for. The close frame with code 1009 was sent and the connection is finished.",
+    ),
+    (
+        "Error.InvalidUtf8",
+        "A text message, or the reason of a close frame, was not UTF-8, detected at the first bad byte. The close frame with code 1007 was sent and the connection is finished.",
+    ),
+    (
+        "Error.Closed",
+        "The connection is closed: the close handshake is over, this end has sent its close frame (so no message can follow it), or a failure ended the connection.",
+    ),
+    (
+        "Message",
+        "A message that `receive` gives, whole: fragments are put together before it is returned.",
+    ),
+    ("Message.Text", "A text message (UTF-8, checked)."),
+    ("Message.Binary", "A binary message."),
+    (
+        "Options",
+        "The settings of a WebSocket connection, from `options`: pass them to `connect_with`, `accept` or `httpd.websocket`. The defaults are what `connect` uses: no extra headers or subprotocols, the web roots for `wss`, frames and messages of at most 16 MiB, 30 seconds for the opening handshake (each step: the connect with its TLS handshake, the request, the answer) and 5 seconds for the closing one. One value can serve many connections; changing it does not change a socket made before.",
+    ),
+    (
+        "Options.add_header",
+        "Adds a header to the handshake request of a client (`Authorization`, `Cookie`, `Origin`, `User-Agent`). The ones the handshake sets itself (`Host`, `Upgrade`, `Connection`, `Sec-WebSocket-*`) are refused, and so is a value with a line break. A mistake is a panic.",
+    ),
+    (
+        "Options.add_subprotocol",
+        "A client offers it (the offers go in the order they were added: first is preferred); a server supports it, and chooses the first one the client offered that it supports (none: no subprotocol, and the client decides whether that is acceptable). `Socket.subprotocol` says which was chosen.",
+    ),
+    (
+        "Options.set_tls",
+        "The trust settings for `wss` (a `net.TlsClient`: extra roots with `add_roots`, or `set_insecure`). By default a `wss` connection trusts what `net.tls_client()` trusts and checks the certificate for the host of the URL.",
+    ),
+    (
+        "Options.set_max_message",
+        "The most bytes one message may add up to, over all its frames (1 to 2^31; the start is 16 MiB). A message that goes over is `Error.TooBig`, close code 1009. A connection holds up to this much for the message being received, charged to the program's memory limit, so a server with many connections sets it to what its messages need.",
+    ),
+    (
+        "Options.set_max_frame",
+        "The most bytes one frame may carry (1 to 2^31; the start is 16 MiB). A frame that announces more is `Error.TooBig` at its header. A peer cannot make the connection hold more than this for a frame it has not finished.",
+    ),
+    (
+        "Options.set_handshake_timeout",
+        "Seconds each step of the opening handshake may take (the connect, the TLS handshake, writing the request, reading the answer or the request); `0` for no limit; the start is 30. A step that runs out is `net.Error.Timeout`.",
+    ),
+    (
+        "Options.set_close_timeout",
+        "Seconds `Socket.close` waits for the peer's close frame; `0` for no limit; the start is 5. The connection is closed when it runs out.",
+    ),
+    (
+        "Socket",
+        "A WebSocket connection, from `connect`, `accept` or (in `httpd`) the handler of `httpd.websocket`; the two ends are the same type. It is a `net.Conn` underneath, so it costs no thread, every wait is the connection's own, a cancelled call has taken nothing, and calls of one kind are served in the order they were made. `receive` and the sends can run in different coroutines; a send is one write of one whole frame, so messages of different coroutines never interleave. A receive that stops part way through a message (a timeout, a cancel) keeps what it has for the next one. A peer cannot get past the limits: see `Error`.",
+    ),
+    (
+        "Socket.receive",
+        "The next message, whole. `none` when the peer closed the connection with a close frame, which has been answered (`close_code` and `close_reason` say what it carried), and again on every later call. Pings are answered here (one pong for a run of pings) and are not messages, and pongs are dropped. Other ends of the stream are errors: a stream that ends without a close frame is `net.Error.UnexpectedEnd`. Waits without blocking other coroutines, and the timeout of `set_timeout` covers the whole call, pings included.",
+    ),
+    (
+        "Socket.send_text",
+        "Sends a text message in one frame. `Error.Closed` after this end has sent its close frame.",
+    ),
+    ("Socket.send_bytes", "Sends a binary message in one frame."),
+    (
+        "Socket.ping",
+        "Sends a ping with up to 125 bytes of `data`. The pong is dropped by `receive`: a program that wants to know that the peer is alive reads with a `set_timeout`, as any frame of the peer shows it.",
+    ),
+    (
+        "Socket.close",
+        "The closing handshake from this end: sends a close frame with `code` (1000 for a normal close, 1001 to 1003 and 1007 to 1014 as RFC 6455 defines them, 3000 to 4999 for your own) and a `reason` of at most 123 bytes, then reads and drops what the peer still sends until its close frame arrives (at most the close timeout of the `Options`), and closes the connection. Does nothing when the connection is closed already. If another coroutine is in `receive`, it gets the peer's close frame and returns `none`. A code or reason that cannot be sent is a panic.",
+    ),
+    (
+        "Socket.abort",
+        "Closes the connection at once, with no close frame, and never waits. Whatever waits on the socket ends with `net.Error.Closed`.",
+    ),
+    (
+        "Socket.set_timeout",
+        "Seconds each later `receive` or send may take altogether, counted from the call; `0` for no limit (the start). A call that runs out ends with `net.Error.Timeout`; the socket stays usable, and a receive that stopped inside a message keeps what it had. Like `net.Conn.set_timeout`.",
+    ),
+    (
+        "Socket.set_max_message",
+        "Changes the message limit for the frames that are read from now on (see `Options.set_max_message`).",
+    ),
+    (
+        "Socket.set_max_frame",
+        "Changes the frame limit for the frames that are read from now on (see `Options.set_max_frame`).",
+    ),
+    (
+        "Socket.subprotocol",
+        "The subprotocol the handshake agreed on; \"\" when there is none.",
+    ),
+    (
+        "Socket.close_code",
+        "The code of the close frame the peer sent (1005 when it carried none), or `none` while none has arrived.",
+    ),
+    (
+        "Socket.close_reason",
+        "The reason of the close frame the peer sent; \"\" when there was none.",
+    ),
+    (
+        "Socket.is_open",
+        "Whether messages can still be sent: no close frame has been sent or received, and nothing failed.",
+    ),
+    (
+        "Socket.path",
+        "The request target of the handshake (`/chat?room=7`), for a socket made by `accept`; \"\" for the others.",
+    ),
+    (
+        "Socket.header",
+        "A header of the handshake request, for a socket made by `accept` (the name without regard to case; repeated fields are joined with `, `); `none` for the others or when the header is not there. (A server made with `httpd` reads them from its `Request`.)",
+    ),
+    ("Socket.peer_addr", "The peer's `host:port`."),
+    ("Socket.local_addr", "This end's `host:port`."),
+    (
+        "options",
+        "A new `Options` with the defaults. Needs no capability: it only holds settings.",
+    ),
+    (
+        "connect",
+        "Connects to a `ws://host[:port]/path` or `wss://...` URL (the ports are 80 and 443), makes the opening handshake and gives the socket. `wss` runs TLS as `net.connect_tls` does, checking the certificate for the host of the URL, and with the default settings the same roots as `http`. Redirects are not followed, and a URL with user information is refused (send credentials in a header). The handshake checks `Sec-WebSocket-Accept`; no extension is offered, so there is no permessage-deflate. Waits without blocking other coroutines, under the 30 seconds of `Options.set_handshake_timeout`. Needs the `net` capability, like `net.connect`.",
+    ),
+    (
+        "connect_with",
+        "`connect` with the `Options`: extra headers, subprotocols, TLS settings for `wss`, limits and timeouts.",
+    ),
+    (
+        "accept",
+        "Serves the opening handshake on a connection from `net.Listener.accept` (or `net.listen_tls`, which makes `wss`) that nothing has read: reads the request, answers `101 Switching Protocols` (or an error status: 400, or 426 for a version other than 13), and gives the socket, which is the server's end (it sends unmasked frames and refuses unmasked ones from the client). The subprotocols of the `Options` are the ones it supports. A server that wants `httpd`'s routing, its limits and its https uses `httpd.websocket` instead. The check of the `Origin` of a browser is up to the caller: read it with `Socket.header` (a page of another site can open a WebSocket to your server with the visitor's cookies).",
+    ),
+    (
+        "negotiate",
+        "For a server that has read the request itself (`httpd` does): checks the header fields of a request to upgrade (`Upgrade`, `Connection`, `Sec-WebSocket-Key`, `Sec-WebSocket-Version`, and the `Sec-WebSocket-Protocol` the client offered, \"\" for a field that is not there) and gives the value of `Sec-WebSocket-Accept` and the subprotocol that is chosen (\"\" for none). `Error.Handshake` says what is wrong with the request.",
+    ),
+    (
+        "adopt",
+        "For a server that has answered the handshake itself (`httpd` does): makes the socket, the server's end, of a connection that has been switched, with the subprotocol that was chosen.",
     ),
 ];
 

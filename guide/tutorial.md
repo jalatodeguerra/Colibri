@@ -1480,7 +1480,7 @@ While it runs, `curl -d 'buy milk' http://127.0.0.1:8080/notes` creates a note a
 Before you put a server like this on a network, read the limits in the
 [`httpd` reference](std/httpd.md): `httpd.Options` bounds the size of a request, the time a
 client may take and the number of connections, and a request that breaks the HTTP syntax is
-refused. HTTP/2 and WebSockets are not built. For a bigger example with a typed JSON body, a
+refused. HTTP/2 is not built (WebSockets are, see below). For a bigger example with a typed JSON body, a
 streamed response and a graceful stop, read
 [`examples/scripts/notes`](../examples/scripts/notes/notes.colibri).
 
@@ -1504,6 +1504,71 @@ fn main() -> Result[()] {
 
 A client side is `net.connect_tls("example.com:443", net.tls_client())`, which checks the server's
 certificate against the same web roots as `http`; `add_roots` trusts a private CA besides them.
+
+A handler can also switch a connection to a WebSocket (RFC 6455): `httpd.websocket(request,
+on_open)` answers the upgrade, and `on_open` gets a `websocket.Socket` for as long as it runs.
+WebSocket and plain http share the port, and an https server speaks `wss`. Messages arrive whole,
+pings are answered by the library, and the limits on frames and messages hold against any peer.
+Like everything that waits, a socket costs a coroutine and no thread. This program serves an echo
+and talks to it itself, with `websocket.connect` (the client, for `ws://` and `wss://` URLs):
+
+```colibri
+import httpd
+import websocket
+
+fn echo(ws: websocket.Socket) -> Result[()] {
+    while true {
+        let message = ws.receive()?
+        match message {
+            some(m) => match m {
+                Text(t)   => ws.send_text("you said: {t}")?
+                Binary(b) => ws.send_bytes(b)?
+            }
+            none => return ok(())
+        }
+    }
+}
+
+fn talk(url: str) -> Result[()] {
+    let ws = websocket.connect(url)?
+    for word in ["hello", "world"] {
+        ws.send_text(word)?
+        let reply = ws.receive()?
+        if let some(Text(t)) = reply {
+            print(t)
+        }
+    }
+    // Say goodbye: the server answers with its own close frame.
+    ws.close(1000, "done")?
+    print("closed")
+    return ok(())
+}
+
+fn client(url: str, server: httpd.Server) {
+    defer server.stop()
+    if let err(e) = talk(url) {
+        print("failed: {e}")
+    }
+}
+
+fn main() -> Result[()] {
+    let server = httpd.listen("127.0.0.1:0")?
+    go client("ws://{server.addr()}/echo", server)
+    return server.serve(fn(r: httpd.Request) => ok(httpd.websocket(r, echo)))
+}
+```
+
+```output
+you said: hello
+you said: world
+closed
+```
+
+A browser page that opens a WebSocket to your server sends the cookies of your site, and so does a
+page of any other site: pass `origins: some(["https://example.com"])` to `httpd.websocket` when who
+the user is depends on a cookie. There is no permessage-deflate. The
+[`websocket` reference](std/websocket.md) lists the limits, the close codes and what a peer that
+breaks the rules gets.
 
 ## 14. Where to go next
 
