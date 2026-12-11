@@ -226,6 +226,9 @@ pub(crate) struct Checker<'a> {
     muted: u32,
     /// Errors that were reported while muted (see [`Checker::muted_errors`]).
     muted_errors: usize,
+    /// The calls whose default value failed when it was checked again there (see
+    /// [`crate::body::FnCtx::check_default_at_call`]).
+    pub(crate) default_failures: Vec<Span>,
     pub values: HashMap<String, ValueRef>,
     /// Type names that exist but cannot be used yet (they were declared with an unsupported
     /// construct), so uses of them do not cascade into "unknown type".
@@ -505,6 +508,7 @@ impl<'a> Checker<'a> {
             refs: None,
             muted: 0,
             muted_errors: 0,
+            default_failures: Vec::new(),
             values: HashMap::new(),
             poisoned_types: HashSet::new(),
             declaring_module_enum: false,
@@ -621,6 +625,7 @@ impl<'a> Checker<'a> {
         let script_from = init_order.len();
         init_order.extend(script_globals);
         let main = self.check_main();
+        self.report_default_failures();
         self.diags.sort_by_key(|d| (d.span.file.0, d.span.start));
         let has_errors = self.error_count > 0;
         let program = if has_errors {
@@ -687,6 +692,23 @@ impl<'a> Checker<'a> {
     /// How many errors (not warnings) have been reported so far.
     pub fn error_count(&self) -> usize {
         self.error_count
+    }
+
+    /// A default value that failed when it was checked again at a call leaves an expression
+    /// without a type there, which the program would stop at ("unchecked expression"). When the
+    /// program has an error anyway it does not run, and the error is most likely the default's
+    /// own, reported where it is written; otherwise the call is an error of its own.
+    fn report_default_failures(&mut self) {
+        let failures = std::mem::take(&mut self.default_failures);
+        if self.error_count > 0 {
+            return;
+        }
+        for call in failures {
+            self.report(
+                Diagnostic::error("the default value cannot be used in this call", call)
+                    .with_hint("write the argument out at the call; this is a limit of the checker, not a mistake in the default"),
+            );
+        }
     }
 
     /// How many errors were swallowed while muted so far: code checked a second time under

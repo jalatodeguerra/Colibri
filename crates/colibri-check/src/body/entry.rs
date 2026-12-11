@@ -458,11 +458,10 @@ impl<'c, 'a> FnCtx<'c, 'a> {
         if ok && self.ck.muted_errors() == muted_before {
             return value;
         }
-        self.ck.report(
-            Diagnostic::error("the default value cannot be used in this call", call).with_hint(
-                "write the argument out at the call; this is a limit of the checker, not a mistake in the default",
-            ),
-        );
+        // A default with a mistake of its own fails here too, and that mistake was reported
+        // where it is written: the program does not run, so this is said only when nothing
+        // else is (`Checker::report_default_failures`).
+        self.ck.default_failures.push(call);
         self.error_expr(call)
     }
 }

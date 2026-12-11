@@ -1084,6 +1084,9 @@ impl FnCtx<'_, '_> {
         span: Span,
         first_source: usize,
     ) -> Option<Vec<Bound>> {
+        // What the caller set for this call's defaults; the calls among the arguments see
+        // none of it (a call that does not set its own would otherwise read this one's).
+        let default_scope = std::mem::take(&mut self.default_scope);
         let mut slots: Vec<Option<Bound>> = params.iter().map(|_| None).collect();
         let mut pending: Vec<(usize, usize)> = Vec::new();
         let mut ok = true;
@@ -1227,9 +1230,13 @@ impl FnCtx<'_, '_> {
             match (slot, param.default) {
                 (Some(b), _) => bound.push(b),
                 (None, Some(default)) => {
-                    let scope = self.default_scope.clone();
-                    let expr =
-                        self.check_default_at_call(default, &param.ty, span, param.module, &scope);
+                    let expr = self.check_default_at_call(
+                        default,
+                        &param.ty,
+                        span,
+                        param.module,
+                        &default_scope,
+                    );
                     bound.push(Bound { expr, source: None });
                 }
                 (None, None) => missing.push(param),

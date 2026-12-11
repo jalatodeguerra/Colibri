@@ -1,0 +1,12 @@
+// A default value with a mistake of its own is reported where it is written, once: the calls
+// that use it add nothing.
+fn f(x: int = "s") -> int => x // error: expected `int`, found `str`
+
+struct P {
+    a: int = 1.5, // error: expected `int`, found `{float}`
+}
+
+fn main() {
+    print(f())
+    print(P {})
+}
