@@ -187,11 +187,12 @@ jobs:
 
   # AddressSanitizer and ThreadSanitizer on unsafe/FFI/allocator/concurrency-sensitive crates.
   # 30 minutes: the leaf budget sweep (tests/leaf.rs) grew with #228 and the job now takes
-  # 18-20 minutes on a normal runner, so 20 left no headroom.
+  # 18-20 minutes on a normal runner, so 20 left no headroom. 45 minutes: with a cold cache the
+  # AddressSanitizer step alone took 29 minutes (December 2026), and 30 timed out three times.
   # `--target` keeps RUSTFLAGS off proc-macros and build scripts; `-Z build-std` instruments `std`.
   sanitizers:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
