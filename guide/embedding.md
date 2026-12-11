@@ -671,10 +671,11 @@ colibri-lsp = { version = "0.1", default-features = false }  # if it embeds `col
 
 and gets the rest of the standard library, `net` and `httpd` included, with no TLS crate in its
 tree (the TLS names of `net` stay and fail with "this build of Colibri has no TLS"; the `tls`
-feature alone brings TLS for `net` and https for `httpd` without the HTTP client). `import http` is then the error of any module that does not exist (the same as
-in a web build, where the modules that reach the machine are left out), and `colibri_std::MODULES`
-and `colibri_std::interfaces()` do not list it. The `colibri` tool and the project runners keep the
-feature on. (`cargo tree -p colibri-std --no-default-features` shows the tree without it; CI keeps it free of `ureq`,
+feature alone brings TLS for `net` and https for `httpd` without the HTTP client). `import http`
+is then the error of any module that does not exist (the same as in a web build, where the modules
+that reach the machine are left out), and `colibri_std::MODULES` and `colibri_std::interfaces()`
+do not list it. The `colibri` tool and the project runners keep the feature on. (`cargo tree -p
+colibri-std --no-default-features` shows the tree without it; CI keeps it free of `ureq`,
 `rustls`, `webpki-roots` and `ring`.)
 
 The process's signals stay with the host. A script's `os.interrupted()` (a channel of Ctrl-C and
@@ -868,7 +869,7 @@ and a script that uses one that was not granted fails to check.
 |------------|------|---------------|
 | `Cap::Fs` | `fs` | All of `fs`, including `remove_tree`, `symlink` and `rename`, and the files of `fs.File` (`open`, `create`, `open_append`); the file functions of `gzip` (`compress_file`, `decompress_file`) and `zip` (`list_file`, `read_file`, `extract_file`, `create_file`). |
 | `Cap::Os` | `os` | All of `process` (`run`, `output`, `status`, `shell`, `spawn` and their variants); `os.env`, `vars`, `set_env`, `unset_env`, `temp_dir`, `exe_path`, `program_dir`, `cwd`, `interrupted` and `exit`; standard input (`io.read_line`, `read_all`, `read_all_bytes`); `term`; `time.sleep`. Implies `Clock`. |
-| `Cap::Net` | `net` | `net.listen`, `connect` and `connect_timeout`, and with them `httpd`; all of `http`. (`httpd` also needs `Clock`.) |
+| `Cap::Net` | `net` | `net.listen`, `listen_tls`, `connect`, `connect_tls` and `connect_timeout`, and with them `httpd`; all of `http`. (`httpd` also needs `Clock`; `net.tls_server_files` needs `Fs`.) |
 | `Cap::Ffi` | `ffi` | `extern` blocks. |
 | `Cap::Clock` | `clock` | `time.unix`, `datetime.now` and `datetime.now_local`. |
 
