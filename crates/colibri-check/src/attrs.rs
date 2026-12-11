@@ -47,8 +47,29 @@ pub const LINTS: &[(&str, &str)] = &[
 ];
 
 impl Checker<'_> {
+    /// Reads the `@allow(name, ..)` of `items` and of the methods of their `impl` and
+    /// `interface` blocks. It runs before the items are declared, so that a warning about a
+    /// signature or a field type is silenced too.
+    pub(crate) fn record_allows(&mut self, items: &[&Item]) {
+        for item in items {
+            for attr in item.attrs.iter().filter(|a| a.name.name == "allow") {
+                self.record_allow(attr, item.span);
+            }
+            let members: &[Item] = match &item.kind {
+                ItemKind::Impl(decl) => &decl.items,
+                ItemKind::Interface(decl) => &decl.items,
+                _ => &[],
+            };
+            for member in members.iter().filter(|m| matches!(m.kind, ItemKind::Fn(_))) {
+                for attr in member.attrs.iter().filter(|a| a.name.name == "allow") {
+                    self.record_allow(attr, member.span);
+                }
+            }
+        }
+    }
+
     /// Reads `@allow(name, ..)` on `item` and silences those warnings inside the item.
-    pub(crate) fn record_allow(&mut self, attr: &Attr, item_span: colibri_syntax::Span) {
+    fn record_allow(&mut self, attr: &Attr, item_span: colibri_syntax::Span) {
         let mut names: Vec<&'static str> = Vec::new();
         for arg in &attr.args {
             let name = match &arg.kind {
@@ -146,7 +167,8 @@ impl Checker<'_> {
         for attr in &item.attrs {
             match (&item.kind, attr.name.name.as_str()) {
                 (ItemKind::Fn(_), "deprecated") => {}
-                (ItemKind::Fn(_), "allow") => self.record_allow(attr, item.span),
+                // Read with the item's own (`record_allows`).
+                (ItemKind::Fn(_), "allow") => {}
                 _ => self.unknown_attribute(attr, AttrSite::Member),
             }
         }

@@ -1,0 +1,33 @@
+// `@allow` on a type covers its fields' types, which are read before any other item: the
+// attribute is in force by then.
+@deprecated("use New")
+struct Old {
+    n: int
+}
+
+@allow(deprecated)
+struct Holder {
+    o: Old
+}
+
+@allow(deprecated)
+enum Choice {
+    Was(o: Old),
+    Now,
+}
+
+struct Loud {
+    o: Old // warning: `Old` is deprecated: use New
+}
+
+@allow(deprecated)
+fn make() -> Holder => Holder { o: Old { n: 2 } }
+
+fn main() {
+    print(make().o.n)
+    let c = Choice.Now
+    print(c)
+    let _l: Loud? = none
+}
+// expect: 2
+// expect: Now

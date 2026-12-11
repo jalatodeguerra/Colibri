@@ -66,6 +66,9 @@ impl<'a> Checker<'a> {
         for &m in &others {
             let items = self.mods[m.0 as usize].items();
             self.enter_module(m);
+            // Before anything of the items is checked: the field types of a struct are
+            // resolved here, and an `@allow(deprecated)` on the struct must already hold.
+            self.record_allows(&items);
             self.declare_types(&items);
             if self.mods[m.0 as usize].kind == ModKind::Host {
                 host_end = self.types.len();
@@ -248,10 +251,8 @@ impl<'a> Checker<'a> {
                     );
                     true
                 }
-                (_, "allow") => {
-                    self.record_allow(attr, item.span);
-                    true
-                }
+                // Read before the types are declared (`record_allows`).
+                (_, "allow") => true,
                 // Evaluated by the loader (`package::cfg`) before the checker sees the items.
                 (_, "when") => {
                     self.unsupported(&format!("the attribute `@{}`", attr.name.name), attr.span);

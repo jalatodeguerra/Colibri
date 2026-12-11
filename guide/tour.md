@@ -1336,7 +1336,7 @@ true
 
 `@allow(name)` silences a warning inside the item it is on: a function, a method, an `impl`, a
 type, a module-level value or an `import`. Several names go in one attribute, `@allow(unused_variable, unused_mut)`,
-and a name that is not a warning is an error, so a typo does not silence nothing. Each warning
+and a name that is not a warning is an error, so a misspelt name is not silently ignored. Each warning
 says its name in a note under it. The names are `unused_variable`, `unused_mut`, `unused_import`,
 `unused_value`, `unused_result`, `unreachable_code`, `unreachable_arm`, `shadowed_binding` and
 `deprecated`. `colibri check --deny-warnings` makes the warnings that are left an error for a CI
