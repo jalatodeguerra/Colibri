@@ -80,14 +80,16 @@ pub struct Options {
     /// program, as does the budget panic of a host that sets an instruction budget (it always
     /// reaches the host). The closure of a streamed response is not
     /// counted (a stream may be long): each of its writes has `write_timeout`, and it ends at
-    /// `stop` after the grace period.
+    /// `stop` after the grace period. Nor is the closure of a `websocket`, which runs for as long
+    /// as its socket is open.
     pub handler_timeout: float = 60.0
     /// Open connections. At the cap the server stops accepting until one ends. An idle
     /// connection costs about 50 KiB in a release build (a debug build takes about twice that),
     /// so the default 1,024 connections take about 50 MiB, and more while requests are in flight.
     /// A handler that calls `Request.body` or `Request.text` holds up to `max_body_bytes` more
     /// for its request (10 MiB by default), which is the application's choice: the server itself
-    /// never holds a body.
+    /// never holds a body. A WebSocket (`websocket`) keeps its connection for as long as it is
+    /// open, and holds up to its frame and message limits while a message arrives.
     pub max_connections: int = 1024
     /// The `Server` header of every response; "" sends none.
     pub server_name: str = ""
@@ -408,21 +410,27 @@ pub fn stream(
 /// the request of a client that wants to speak WebSocket, and the server then switches the
 /// connection (so WebSocket and plain http share the port, and `wss` is what an https server
 /// speaks). (In this module's signatures `ws` is the `websocket` module.) `on_open` gets the
-/// `websocket.Socket` and runs, in a coroutine of the connection,
-/// until it returns: it is not under `handler_timeout`. When it returns, the socket is closed (code
-/// 1000, or 1011 if it failed), and `Server.stop` asks the peer to close with 1001, which ends the
-/// closure's reads with `none`.
+/// `websocket.Socket` and runs, in a coroutine of the connection, until it returns: it is not
+/// under `handler_timeout`. When it returns, the socket is closed (code 1000, or 1011 if it
+/// failed), and `Server.stop` asks the peer to close with 1001, which ends the closure's reads
+/// with `none`.
 ///
-/// A request that is not a valid upgrade gets an error response instead of the switch (405 for
-/// a method that is not GET, 426 with `Sec-WebSocket-Version: 13` for another version, 400 for
-/// anything else that is wrong). `options` are the `websocket.Options` for the socket: the
-/// subprotocols the server supports (the first one the client offered that is in the list is
-/// chosen), the limits on messages and frames, the close timeout. `origins`, when given, is the
-/// list of `Origin` values that may connect (`"https://example.com"`): a request with another
-/// `Origin` gets 403. Browsers always send `Origin`, and nothing stops a page of another site
-/// from opening a WebSocket to your server with the visitor's cookies, so a server that uses
-/// cookies for who the user is must set `origins`. A request with no `Origin` (not a browser)
-/// passes.
+/// The socket keeps one of the `max_connections` for as long as it is open, and it has no
+/// timeout of its own: a peer that says nothing keeps it, and a peer that reads nothing holds the
+/// closure's sends. A server open to anyone gives the socket a `set_timeout` (silence for that
+/// long ends a `receive` with `net.Error.Timeout`, and the closure decides what that means), and
+/// limits that fit its messages (`websocket.Options.set_max_message`, 16 MiB by default).
+///
+/// A request that is not a valid upgrade gets an error response instead of the switch (405 for a
+/// method that is not GET, 426 with `Sec-WebSocket-Version: 13` for another version, 400 for
+/// anything else that is wrong, a request with a body included). `options` are the
+/// `websocket.Options` for the socket: the subprotocols the server supports (the first one the
+/// client offered that is in the list is chosen), the limits on messages and frames, the close
+/// timeout. `origins`, when given, is the list of `Origin` values that may connect
+/// (`"https://example.com"`): a request with another `Origin` gets 403. Browsers always send
+/// `Origin`, and nothing stops a page of another site from opening a WebSocket to your server with
+/// the visitor's cookies, so a server that uses cookies for who the user is must set `origins`. A
+/// request with no `Origin` (not a browser) passes.
 pub fn websocket(
     request: Request,
     on_open: fn(ws.Socket) -> Result[()],
@@ -437,6 +445,12 @@ pub fn websocket(
     }
     if request.version != "HTTP/1.1" {
         return error_response(400, "a WebSocket upgrade needs HTTP/1.1")
+    }
+    // The connection is not drained before it switches: the bytes of a body would be read as
+    // the client's first frames.
+    let length = (request.header("content-length") or "0").trim()
+    if request.header("transfer-encoding") != none || length != "0" {
+        return error_response(400, "a WebSocket upgrade request has no body")
     }
     if let some(allowed) = origins {
         if let some(origin) = request.header("origin") {
@@ -2729,10 +2743,11 @@ impl Server {
 
     /// Sends the `101` head of a WebSocket upgrade and then runs `on_open` with the socket, on
     /// the connection, until it returns. The closure is not under `handler_timeout` (a socket
-    /// lives as long as its conversation) and each write has `write_timeout`; reads have none
-    /// unless the closure sets one (`Socket.set_timeout`). When it returns the socket is closed
-    /// with code 1000 (1011 if it failed), and the connection ends. `stop` asks every open socket
-    /// to close with 1001.
+    /// lives as long as its conversation). The head is written under `write_timeout`; after it
+    /// the socket's reads and writes have no timeout unless the closure sets one
+    /// (`Socket.set_timeout`), and its close has the close timeout of the options. When it
+    /// returns the socket is closed with code 1000 (1011 if it failed), and the connection ends.
+    /// `stop` asks every open socket to close with 1001.
     fn upgrade_body(
         self,
         state: ConnState,
@@ -2772,6 +2787,10 @@ impl Server {
         state.socket = some(socket)
         state.phase = .Upgraded
         let child = state.group.go(call_upgrade(on_open, socket))
+        // A `stop` that came while the head was being written did not see this socket.
+        if self.stopping {
+            state.group.go(farewell(state))
+        }
         let joined = child.join_result()
         let outcome = match joined {
             ok(r)  => r

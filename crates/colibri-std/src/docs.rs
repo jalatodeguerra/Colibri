@@ -1602,7 +1602,7 @@ const WEBSOCKET: Table = &[
     ("Socket.send_bytes", "Sends a binary message in one frame."),
     (
         "Socket.ping",
-        "Sends a ping with up to 125 bytes of `data`. The pong is dropped by `receive`: a program that wants to know that the peer is alive reads with a `set_timeout`, as any frame of the peer shows it.",
+        "Sends a ping with up to 125 bytes of `data`. The peer's pong is read and dropped by `receive`, which does not return for it (and whose `set_timeout` it does not extend), so a pong does not show the script that the peer is alive: a program that needs to know sends messages of its own that the peer answers, and reads with a `set_timeout`.",
     ),
     (
         "Socket.close",

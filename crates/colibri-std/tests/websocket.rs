@@ -1354,6 +1354,25 @@ fn a_handler_decides_before_it_upgrades_and_the_checks_of_the_handshake_are_answ
     assert!(a.status().contains("400"), "{}", a.status());
     let a = http(&addr, "GET /ws HTTP/1.1\r\nHost: h\r\n\r\n");
     assert!(a.status().contains("400"), "{}", a.status());
+    // A body: the connection is not drained before it switches, so its bytes would be taken for
+    // the client's first frames. It is refused, in both framings; an empty one is no body.
+    let with_body = |framing: &str, body: &str| {
+        upgrade(
+            "/ws",
+            &format!("Sec-WebSocket-Version: 13\r\n{framing}\r\n"),
+        ) + body
+    };
+    let a = http(&addr, &with_body("Content-Length: 5", "hello"));
+    assert!(a.status().contains("400"), "{}", a.status());
+    let a = http(
+        &addr,
+        &with_body("Transfer-Encoding: chunked", "2\r\nhi\r\n0\r\n\r\n"),
+    );
+    assert!(a.status().contains("400"), "{}", a.status());
+    let (mut raw, head) = raw_client(&addr, "/ws", "Content-Length: 0\r\n");
+    assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+    raw.send(&from_client(true, CLOSE, &close_body(1000, "")));
+    assert_eq!(raw.read_close().0, 1000);
     // Origin: listed, another, and none (a client that is not a browser).
     let a = http(
         &addr,
