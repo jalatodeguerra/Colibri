@@ -27,17 +27,23 @@ pub(super) const CLOSE_NO_STATUS: u16 = 1005;
 /// SHA-1 (RFC 3174). WebSocket uses it only to prove that the server read the handshake, never
 /// for security, so a hand-written one is all that is needed.
 pub(super) fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
     let mut padded = data.to_vec();
     padded.push(0x80);
     while padded.len() % 64 != 56 {
         padded.push(0);
     }
     padded.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
-    for block in padded.chunks_exact(64) {
+    for block in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
-        for (i, word) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        for (slot, word) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*word);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
@@ -67,8 +73,8 @@ pub(super) fn sha1(data: &[u8]) -> [u8; 20] {
         }
     }
     let mut out = [0u8; 20];
-    for (chunk, word) in out.chunks_exact_mut(4).zip(h) {
-        chunk.copy_from_slice(&word.to_be_bytes());
+    for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        *chunk = word.to_be_bytes();
     }
     out
 }
@@ -118,13 +124,13 @@ pub(super) fn mask(buf: &mut [u8], key: [u8; 4]) {
     let wide = [
         key[0], key[1], key[2], key[3], key[0], key[1], key[2], key[3],
     ];
-    let mut chunks = buf.chunks_exact_mut(8);
-    for chunk in &mut chunks {
+    let (chunks, rest) = buf.as_chunks_mut::<8>();
+    for chunk in chunks {
         for (b, k) in chunk.iter_mut().zip(wide) {
             *b ^= k;
         }
     }
-    for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
+    for (i, b) in rest.iter_mut().enumerate() {
         *b ^= key[i % 4];
     }
 }
@@ -196,10 +202,7 @@ pub(super) fn peek(buf: &[u8], rules: Rules) -> Peek {
     let fin = b0 & 0x80 != 0;
     let opcode = b0 & 0x0F;
     let control = opcode & 0x8 != 0;
-    if !matches!(
-        opcode,
-        CONTINUATION | TEXT | BINARY | CLOSE | PING | PONG
-    ) {
+    if !matches!(opcode, CONTINUATION | TEXT | BINARY | CLOSE | PING | PONG) {
         return Peek::Bad(Fault::protocol(format!(
             "a frame has the reserved opcode {opcode}"
         )));
@@ -379,7 +382,10 @@ mod tests {
     #[test]
     fn sha1_matches_the_published_vectors() {
         assert_eq!(hex(&sha1(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
-        assert_eq!(hex(&sha1(b"abc")), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(
+            hex(&sha1(b"abc")),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
         assert_eq!(
             hex(&sha1(
                 b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
@@ -450,7 +456,10 @@ mod tests {
         let wire = encode(TEXT, b"hello", Some(key));
         assert_eq!(wire.len(), 2 + 4 + 5);
         for cut in 0..wire.len() {
-            assert!(matches!(peek(&wire[..cut], SERVER_SIDE), Peek::More(n) if n > 0), "cut {cut}");
+            assert!(
+                matches!(peek(&wire[..cut], SERVER_SIDE), Peek::More(n) if n > 0),
+                "cut {cut}"
+            );
         }
         let Peek::Whole(h) = peek(&wire, SERVER_SIDE) else {
             panic!("whole")
@@ -493,7 +502,11 @@ mod tests {
         }
         // reserved opcodes
         for op in [3u8, 4, 5, 6, 7, 11, 12, 13, 14, 15] {
-            assert_eq!(bad(peek(&mk(0x80 | op, 0x80), SERVER_SIDE)).code, 1002, "op {op}");
+            assert_eq!(
+                bad(peek(&mk(0x80 | op, 0x80), SERVER_SIDE)).code,
+                1002,
+                "op {op}"
+            );
         }
         // a fragmented control frame, an oversize one
         assert_eq!(bad(peek(&mk(0x09, 0x80), SERVER_SIDE)).code, 1002);
@@ -524,11 +537,25 @@ mod tests {
         };
         assert_eq!(bad(peek(&head, tight)).code, CLOSE_TOO_BIG);
         // A control frame is not counted against the room of a message.
-        let none = Rules { room: 0, ..SERVER_SIDE };
+        let none = Rules {
+            room: 0,
+            ..SERVER_SIDE
+        };
         let ping = encode(PING, b"", Some([0; 4]));
         assert!(matches!(peek(&ping, none), Peek::Whole(_)));
         // A length near 2^63 is a limit error, not an overflow.
-        let mut huge = vec![0x82, 0x80 | 127, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        let mut huge = vec![
+            0x82,
+            0x80 | 127,
+            0x7F,
+            0xFF,
+            0xFF,
+            0xFF,
+            0xFF,
+            0xFF,
+            0xFF,
+            0xFF,
+        ];
         huge.extend_from_slice(&[0; 4]);
         assert_eq!(bad(peek(&huge, SERVER_SIDE)).code, CLOSE_TOO_BIG);
     }

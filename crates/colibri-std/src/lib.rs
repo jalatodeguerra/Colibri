@@ -113,9 +113,33 @@ pub use term::restore_terminal;
 /// The modules of the standard library built so far, in the order they are registered.
 #[cfg(all(not(target_family = "wasm"), feature = "http"))]
 pub const MODULES: &[&str] = &[
-    "io", "fs", "path", "os", "math", "rand", "time", "str", "json", "regex", "http", "args",
-    "process", "net", "websocket", "datetime", "base64", "hex", "hash", "csv", "toml", "assets",
-    "log", "url", "gzip", "zip", "term",
+    "io",
+    "fs",
+    "path",
+    "os",
+    "math",
+    "rand",
+    "time",
+    "str",
+    "json",
+    "regex",
+    "http",
+    "args",
+    "process",
+    "net",
+    "websocket",
+    "datetime",
+    "base64",
+    "hex",
+    "hash",
+    "csv",
+    "toml",
+    "assets",
+    "log",
+    "url",
+    "gzip",
+    "zip",
+    "term",
 ];
 
 /// The modules of the standard library built so far, in the order they are registered: without
@@ -123,9 +147,32 @@ pub const MODULES: &[&str] = &[
 /// an unknown module is).
 #[cfg(all(not(target_family = "wasm"), not(feature = "http")))]
 pub const MODULES: &[&str] = &[
-    "io", "fs", "path", "os", "math", "rand", "time", "str", "json", "regex", "args", "process",
-    "net", "websocket", "datetime", "base64", "hex", "hash", "csv", "toml", "assets", "log", "url",
-    "gzip", "zip", "term",
+    "io",
+    "fs",
+    "path",
+    "os",
+    "math",
+    "rand",
+    "time",
+    "str",
+    "json",
+    "regex",
+    "args",
+    "process",
+    "net",
+    "websocket",
+    "datetime",
+    "base64",
+    "hex",
+    "hash",
+    "csv",
+    "toml",
+    "assets",
+    "log",
+    "url",
+    "gzip",
+    "zip",
+    "term",
 ];
 
 /// The modules of a web build (`os == "web"`, and the only ones the web runner is built with):

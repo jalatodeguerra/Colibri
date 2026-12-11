@@ -43,6 +43,8 @@ impl Seen {
 
 /// A tungstenite server on a free loopback port that serves one connection with `f`. It accepts
 /// the subprotocol `chat` when the client offers it.
+// The handshake callback's error type is tungstenite's, and large.
+#[allow(clippy::result_large_err)]
 fn ts_server<R: Send + 'static>(
     f: impl FnOnce(WebSocket<TcpStream>, Seen) -> R + Send + 'static,
 ) -> (String, JoinHandle<R>) {
@@ -158,7 +160,10 @@ fn main() -> Result[()] {{
     let (seen, close) = peer.join().unwrap();
     assert_eq!(seen.path, "/room?x=1");
     assert_eq!(seen.header("authorization"), Some("Bearer abc"));
-    assert_eq!(seen.header("sec-websocket-protocol"), Some("superchat, chat"));
+    assert_eq!(
+        seen.header("sec-websocket-protocol"),
+        Some("superchat, chat")
+    );
     assert_eq!(seen.header("sec-websocket-version"), Some("13"));
     let close = close.expect("a close frame with a code");
     assert_eq!(close.code, CloseCode::Normal);
@@ -208,7 +213,8 @@ fn the_close_frame_of_the_server_ends_a_receive_with_none_and_is_answered() {
 #[test]
 fn a_ping_is_answered_with_a_pong_and_is_not_a_message() {
     let (addr, peer) = ts_server(|mut ws, _| {
-        ws.send(Message::Ping(b"are you there".to_vec().into())).unwrap();
+        ws.send(Message::Ping(b"are you there".to_vec().into()))
+            .unwrap();
         ws.send(Message::text("after the ping")).unwrap();
         // The pong comes before whatever the client sends next.
         let mut pongs = Vec::new();
@@ -288,7 +294,10 @@ fn raised_by(body: &str) -> String {
 fn a_script_cannot_send_a_close_code_or_a_ping_that_the_protocol_forbids() {
     for code in ["0", "999", "1004", "1005", "1006", "1015", "2000", "5000"] {
         let e = raised_by(&format!("    ws.close({code}, \"\")?"));
-        assert!(e.contains(&format!("{code} is not a close code that can be sent")), "{code}: {e}");
+        assert!(
+            e.contains(&format!("{code} is not a close code that can be sent")),
+            "{code}: {e}"
+        );
     }
     let e = raised_by(&format!("    ws.close(1000, \"{}\")?", "x".repeat(124)));
     assert!(e.contains("at most 123 fit in a close frame"), "{e}");
@@ -381,39 +390,131 @@ fn cases(mask: bool) -> Vec<Case> {
         case("a fragmented close", head(0x08, 0, &[]), 1002),
         case("a ping of 126 bytes", head(0x89, 126, &[0, 126]), 1002),
         case("a close of 126 bytes", head(0x88, 126, &[0, 126]), 1002),
-        case("a pong of 127-form length", head(0x8A, 127, &[0, 0, 0, 0, 0, 0, 0, 200]), 1002),
-        case("a length of 5 in the 16-bit form", head(0x81, 126, &[0, 5]), 1002),
-        case("a length of 100 in the 64-bit form", head(0x82, 127, &[0, 0, 0, 0, 0, 0, 0, 100]), 1002),
-        case("a 64-bit length with its top bit set", head(0x82, 127, &[0x80, 0, 0, 0, 0, 0, 0, 0]), 1002),
-        case("a continuation with no message begun", fr(true, 0, b"x"), 1002),
-        case("a text frame inside a fragmented message", cat(&[fr(false, TEXT, b"a"), fr(true, TEXT, b"b")]), 1002),
-        case("a binary frame inside a fragmented message", cat(&[fr(false, TEXT, b"a"), fr(true, BINARY, b"b")]), 1002),
+        case(
+            "a pong of 127-form length",
+            head(0x8A, 127, &[0, 0, 0, 0, 0, 0, 0, 200]),
+            1002,
+        ),
+        case(
+            "a length of 5 in the 16-bit form",
+            head(0x81, 126, &[0, 5]),
+            1002,
+        ),
+        case(
+            "a length of 100 in the 64-bit form",
+            head(0x82, 127, &[0, 0, 0, 0, 0, 0, 0, 100]),
+            1002,
+        ),
+        case(
+            "a 64-bit length with its top bit set",
+            head(0x82, 127, &[0x80, 0, 0, 0, 0, 0, 0, 0]),
+            1002,
+        ),
+        case(
+            "a continuation with no message begun",
+            fr(true, 0, b"x"),
+            1002,
+        ),
+        case(
+            "a text frame inside a fragmented message",
+            cat(&[fr(false, TEXT, b"a"), fr(true, TEXT, b"b")]),
+            1002,
+        ),
+        case(
+            "a binary frame inside a fragmented message",
+            cat(&[fr(false, TEXT, b"a"), fr(true, BINARY, b"b")]),
+            1002,
+        ),
         case("text that is not UTF-8", fr(true, TEXT, &[0xFF]), 1007),
         case("an overlong encoding", fr(true, TEXT, &[0xC0, 0x80]), 1007),
         case("a surrogate", fr(true, TEXT, &[0xED, 0xA0, 0x80]), 1007),
-        case("text that stops in the middle of a character", fr(true, TEXT, &[0xE2, 0x82]), 1007),
-        case("a bad byte in the second piece of a text", cat(&[fr(false, TEXT, &[0xC3]), fr(true, 0, &[0x28])]), 1007),
-        case("a bad byte in a piece that is not the last", cat(&[fr(false, TEXT, &[0xFF]), fr(false, 0, b"ok"), fr(true, 0, b"ok")]), 1007),
-        case("a frame over the frame limit", head(0x82, 126, &[0x03, 0xE9]), 1009),
-        case("a frame of a terabyte", head(0x82, 127, &[0, 0, 1, 0, 0, 0, 0, 0]), 1009),
-        case("a frame of 2^63 - 1 bytes", head(0x82, 127, &[0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]), 1009),
+        case(
+            "text that stops in the middle of a character",
+            fr(true, TEXT, &[0xE2, 0x82]),
+            1007,
+        ),
+        case(
+            "a bad byte in the second piece of a text",
+            cat(&[fr(false, TEXT, &[0xC3]), fr(true, 0, &[0x28])]),
+            1007,
+        ),
+        case(
+            "a bad byte in a piece that is not the last",
+            cat(&[
+                fr(false, TEXT, &[0xFF]),
+                fr(false, 0, b"ok"),
+                fr(true, 0, b"ok"),
+            ]),
+            1007,
+        ),
+        case(
+            "a frame over the frame limit",
+            head(0x82, 126, &[0x03, 0xE9]),
+            1009,
+        ),
+        case(
+            "a frame of a terabyte",
+            head(0x82, 127, &[0, 0, 1, 0, 0, 0, 0, 0]),
+            1009,
+        ),
+        case(
+            "a frame of 2^63 - 1 bytes",
+            head(0x82, 127, &[0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]),
+            1009,
+        ),
         case(
             "a binary message over the message limit in pieces",
-            cat(&[fr(false, BINARY, &[7; 40]), fr(false, 0, &[7; 40]), fr(true, 0, &[7; 40])]),
+            cat(&[
+                fr(false, BINARY, &[7; 40]),
+                fr(false, 0, &[7; 40]),
+                fr(true, 0, &[7; 40]),
+            ]),
             1009,
         ),
         case(
             "a text message over the message limit in pieces",
-            cat(&[fr(false, TEXT, &[b'a'; 40]), fr(false, 0, &[b'a'; 40]), fr(true, 0, &[b'a'; 40])]),
+            cat(&[
+                fr(false, TEXT, &[b'a'; 40]),
+                fr(false, 0, &[b'a'; 40]),
+                fr(true, 0, &[b'a'; 40]),
+            ]),
             1009,
         ),
-        case("a close with a body of one byte", fr(true, CLOSE, &[3]), 1002),
-        case("a close with the code 1005", fr(true, CLOSE, &close_body(1005, "")), 1002),
-        case("a close with the code 1006", fr(true, CLOSE, &close_body(1006, "")), 1002),
-        case("a close with the code 999", fr(true, CLOSE, &close_body(999, "")), 1002),
-        case("a close with the code 1016", fr(true, CLOSE, &close_body(1016, "")), 1002),
-        case("a close with the code 5000", fr(true, CLOSE, &close_body(5000, "")), 1002),
-        case("a close whose reason is not UTF-8", fr(true, CLOSE, &[0x03, 0xE8, 0xFF]), 1007),
+        case(
+            "a close with a body of one byte",
+            fr(true, CLOSE, &[3]),
+            1002,
+        ),
+        case(
+            "a close with the code 1005",
+            fr(true, CLOSE, &close_body(1005, "")),
+            1002,
+        ),
+        case(
+            "a close with the code 1006",
+            fr(true, CLOSE, &close_body(1006, "")),
+            1002,
+        ),
+        case(
+            "a close with the code 999",
+            fr(true, CLOSE, &close_body(999, "")),
+            1002,
+        ),
+        case(
+            "a close with the code 1016",
+            fr(true, CLOSE, &close_body(1016, "")),
+            1002,
+        ),
+        case(
+            "a close with the code 5000",
+            fr(true, CLOSE, &close_body(5000, "")),
+            1002,
+        ),
+        case(
+            "a close whose reason is not UTF-8",
+            fr(true, CLOSE, &[0x03, 0xE8, 0xFF]),
+            1007,
+        ),
     ]
 }
 
@@ -442,8 +543,18 @@ fn check_outcome(case: &Case, lines: &[&str], who: &str) {
         case.kind,
         lines[0]
     );
-    assert!(lines[1].starts_with("websocket.Closed: "), "{who}: {}: {}", case.name, lines[1]);
-    assert!(lines[2].starts_with("websocket.Closed: "), "{who}: {}: {}", case.name, lines[2]);
+    assert!(
+        lines[1].starts_with("websocket.Closed: "),
+        "{who}: {}: {}",
+        case.name,
+        lines[1]
+    );
+    assert!(
+        lines[2].starts_with("websocket.Closed: "),
+        "{who}: {}: {}",
+        case.name,
+        lines[2]
+    );
 }
 
 #[test]
@@ -498,7 +609,10 @@ fn a_server_refuses_every_frame_that_breaks_the_rules_and_says_why_in_the_close_
         raw.send(&case.bytes);
         let (code, _) = raw.read_close();
         assert_eq!(code, case.code, "the close code for {}", case.name);
-        let out = done.recv_timeout(LIMIT).expect("the server ends").expect("the script runs");
+        let out = done
+            .recv_timeout(LIMIT)
+            .expect("the server ends")
+            .expect("the script runs");
         let lines: Vec<&str> = out.lines().collect();
         check_outcome(&case, &lines, "server");
     }
@@ -574,7 +688,10 @@ fn a_peer_that_disappears_is_a_net_error_never_a_message() {
             f.truncate(6);
             f
         }),
-        ("in the middle of a message", from_server(false, TEXT, b"half")),
+        (
+            "in the middle of a message",
+            from_server(false, TEXT, b"half"),
+        ),
     ];
     for (name, bytes) in cases {
         let (addr, peer) = raw_server(move |mut raw| {
@@ -601,7 +718,10 @@ fn a_peer_that_disappears_is_a_net_error_never_a_message() {
         assert_eq!(lines.len(), 2, "{name}: {out}");
         for line in lines {
             assert!(line.starts_with("net.UnexpectedEnd: "), "{name}: {line}");
-            assert!(line.contains("without a close frame") || line.contains("in the middle of a frame"), "{name}: {line}");
+            assert!(
+                line.contains("without a close frame") || line.contains("in the middle of a frame"),
+                "{name}: {line}"
+            );
         }
     }
 }
@@ -616,7 +736,11 @@ fn a_receive_that_times_out_in_the_middle_of_a_message_loses_nothing() {
         let go = raw.read();
         assert_eq!(
             go,
-            Wire::Frame { fin: true, opcode: TEXT, payload: b"go on".to_vec() }
+            Wire::Frame {
+                fin: true,
+                opcode: TEXT,
+                payload: b"go on".to_vec()
+            }
         );
         raw.send(&from_server(false, 0, b"ti"));
         raw.send(&from_server(true, 0, b"al"));
@@ -648,7 +772,14 @@ fn a_receive_that_times_out_in_the_middle_of_a_message_loses_nothing() {
 fn a_receive_that_is_cancelled_in_the_middle_of_a_message_loses_nothing() {
     let (addr, peer) = raw_server_first(from_server(false, BINARY, &[1, 2]), |mut raw| {
         let go = raw.read();
-        assert_eq!(go, Wire::Frame { fin: true, opcode: TEXT, payload: b"go on".to_vec() });
+        assert_eq!(
+            go,
+            Wire::Frame {
+                fin: true,
+                opcode: TEXT,
+                payload: b"go on".to_vec()
+            }
+        );
         raw.send(&from_server(true, 0, &[3, 4, 5]));
         raw.read_close()
     });
@@ -682,7 +813,17 @@ fn main() -> Result[()] {{
 // ---- Colibri as a server ----
 
 /// What tungstenite connects as: a client of `addr` for `path`, offering the subprotocols.
-fn ts_client(addr: &str, path: &str, protocols: &str) -> Result<(WebSocket<TcpStream>, tungstenite::handshake::client::Response), WsError> {
+fn ts_client(
+    addr: &str,
+    path: &str,
+    protocols: &str,
+) -> Result<
+    (
+        WebSocket<TcpStream>,
+        tungstenite::handshake::client::Response,
+    ),
+    WsError,
+> {
     use tungstenite::client::IntoClientRequest;
     let tcp = TcpStream::connect(addr).expect("connects");
     tcp.set_read_timeout(Some(LIMIT)).unwrap();
@@ -766,15 +907,43 @@ fn main() -> Result[()] {{
 #[test]
 fn a_server_on_a_bare_connection_refuses_what_is_not_a_websocket_request() {
     let upgrade = |extra: &str| {
-        format!("GET /x HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{extra}\r\n")
+        format!(
+            "GET /x HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{extra}\r\n"
+        )
     };
     let cases: Vec<(&str, String, &str, Option<&str>)> = vec![
-        ("a plain GET", "GET /x HTTP/1.1\r\nHost: h\r\n\r\n".to_string(), "400", None),
-        ("a wrong version", upgrade("Sec-WebSocket-Version: 8\r\n"), "426", Some("13")),
+        (
+            "a plain GET",
+            "GET /x HTTP/1.1\r\nHost: h\r\n\r\n".to_string(),
+            "400",
+            None,
+        ),
+        (
+            "a wrong version",
+            upgrade("Sec-WebSocket-Version: 8\r\n"),
+            "426",
+            Some("13"),
+        ),
         ("no version", upgrade(""), "400", None),
-        ("a POST", upgrade("Sec-WebSocket-Version: 13\r\n").replacen("GET", "POST", 1), "400", None),
-        ("HTTP/1.0", upgrade("Sec-WebSocket-Version: 13\r\n").replacen("HTTP/1.1", "HTTP/1.0", 1), "400", None),
-        ("a key that is not 16 bytes", upgrade("Sec-WebSocket-Version: 13\r\n").replace("dGhlIHNhbXBsZSBub25jZQ==", "c2hvcnQ="), "400", None),
+        (
+            "a POST",
+            upgrade("Sec-WebSocket-Version: 13\r\n").replacen("GET", "POST", 1),
+            "400",
+            None,
+        ),
+        (
+            "HTTP/1.0",
+            upgrade("Sec-WebSocket-Version: 13\r\n").replacen("HTTP/1.1", "HTTP/1.0", 1),
+            "400",
+            None,
+        ),
+        (
+            "a key that is not 16 bytes",
+            upgrade("Sec-WebSocket-Version: 13\r\n")
+                .replace("dGhlIHNhbXBsZSBub25jZQ==", "c2hvcnQ="),
+            "400",
+            None,
+        ),
     ];
     for (name, request, status, version) in cases {
         let (addr, done) = serve(
@@ -794,8 +963,16 @@ fn a_server_on_a_bare_connection_refuses_what_is_not_a_websocket_request() {
             |_| {},
         );
         let answer = http(&addr, &request);
-        assert!(answer.status().contains(status), "{name}: {}", answer.status());
-        assert_eq!(answer.header("sec-websocket-version").as_deref(), version, "{name}");
+        assert!(
+            answer.status().contains(status),
+            "{name}: {}",
+            answer.status()
+        );
+        assert_eq!(
+            answer.header("sec-websocket-version").as_deref(),
+            version,
+            "{name}"
+        );
         let out = done.recv_timeout(LIMIT).unwrap().unwrap();
         assert!(out.starts_with("websocket.Handshake: "), "{name}: {out}");
     }
@@ -872,9 +1049,14 @@ mod mpsc_done {
 }
 
 fn stop_httpd(addr: &str, done: &mpsc_done::Done) -> String {
-    let answer = http(addr, "GET /__stop HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+    let answer = http(
+        addr,
+        "GET /__stop HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+    );
     assert!(answer.status().contains("200"), "{}", answer.status());
-    done.recv_timeout(LIMIT).expect("the server ends").expect("the script runs")
+    done.recv_timeout(LIMIT)
+        .expect("the server ends")
+        .expect("the script runs")
 }
 
 #[test]
@@ -882,12 +1064,18 @@ fn httpd_upgrades_a_request_and_keeps_serving_plain_http_on_the_same_port() {
     let (addr, done) = httpd_server("");
     let (mut ws, response) = ts_client(&addr, "/ws", "other, chat").expect("the handshake");
     assert_eq!(response.status().as_u16(), 101);
-    assert_eq!(response.headers().get("sec-websocket-protocol").unwrap(), "chat");
+    assert_eq!(
+        response.headers().get("sec-websocket-protocol").unwrap(),
+        "chat"
+    );
     assert_eq!(response.headers().get("upgrade").unwrap(), "websocket");
     ws.send(Message::text("one")).unwrap();
     assert_eq!(ws.read().unwrap(), Message::text("echo:one"));
     // Plain HTTP on the same port, while the socket is open.
-    let answer = http(&addr, "GET /hello HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+    let answer = http(
+        &addr,
+        "GET /hello HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+    );
     assert!(answer.status().contains("200"));
     assert_eq!(answer.body, "hello\n");
     ws.send(Message::Binary(vec![1, 2, 3].into())).unwrap();
@@ -911,27 +1099,45 @@ fn a_handler_decides_before_it_upgrades_and_the_checks_of_the_handshake_are_answ
     ws.close(None).unwrap();
     let _ = drain(&mut ws);
     let upgrade = |path: &str, extra: &str| {
-        format!("GET {path} HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{extra}\r\n")
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{extra}\r\n"
+        )
     };
     let a = http(&addr, &upgrade("/ws", "Sec-WebSocket-Version: 12\r\n"));
     assert!(a.status().contains("426"), "{}", a.status());
     assert_eq!(a.header("sec-websocket-version").as_deref(), Some("13"));
-    let a = http(&addr, &upgrade("/ws", "Sec-WebSocket-Version: 13\r\n").replacen("GET", "POST", 1));
+    let a = http(
+        &addr,
+        &upgrade("/ws", "Sec-WebSocket-Version: 13\r\n").replacen("GET", "POST", 1),
+    );
     assert!(a.status().contains("405"), "{}", a.status());
     assert_eq!(a.header("allow").as_deref(), Some("GET"));
-    let a = http(&addr, &upgrade("/ws", "Sec-WebSocket-Version: 13\r\n").replace("Upgrade: websocket\r\n", ""));
+    let a = http(
+        &addr,
+        &upgrade("/ws", "Sec-WebSocket-Version: 13\r\n").replace("Upgrade: websocket\r\n", ""),
+    );
     assert!(a.status().contains("400"), "{}", a.status());
     let a = http(&addr, "GET /ws HTTP/1.1\r\nHost: h\r\n\r\n");
     assert!(a.status().contains("400"), "{}", a.status());
     // Origin: listed, another, and none (a client that is not a browser).
-    let a = http(&addr, &upgrade("/ws/origin", "Sec-WebSocket-Version: 13\r\nOrigin: https://evil.example\r\n"));
+    let a = http(
+        &addr,
+        &upgrade(
+            "/ws/origin",
+            "Sec-WebSocket-Version: 13\r\nOrigin: https://evil.example\r\n",
+        ),
+    );
     assert!(a.status().contains("403"), "{}", a.status());
     let (mut raw, head) = raw_client(&addr, "/ws/origin", "Origin: https://example.com\r\n");
     assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
     raw.send(&from_client(true, TEXT, b"hi"));
     assert_eq!(
         raw.read(),
-        Wire::Frame { fin: true, opcode: TEXT, payload: b"echo:hi".to_vec() }
+        Wire::Frame {
+            fin: true,
+            opcode: TEXT,
+            payload: b"echo:hi".to_vec()
+        }
     );
     raw.send(&from_client(true, CLOSE, &close_body(1000, "")));
     assert_eq!(raw.read_close().0, 1000);
@@ -977,7 +1183,10 @@ fn stopping_the_server_asks_every_open_socket_to_close_with_going_away() {
         ws.send(Message::text("up")).unwrap();
         assert_eq!(ws.read().unwrap(), Message::text("echo:up"));
     }
-    let answer = http(&addr, "GET /__stop HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+    let answer = http(
+        &addr,
+        "GET /__stop HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+    );
     assert!(answer.status().contains("200"));
     for ws in [&mut a, &mut b] {
         match ws.read().unwrap() {
@@ -996,7 +1205,10 @@ fn a_message_over_the_limit_of_the_socket_closes_it_with_1009_and_the_server_goe
     let (mut ws, _) = ts_client(&addr, "/ws", "").unwrap();
     // The handler's limit is 1000 bytes.
     ws.send(Message::text("y".repeat(1000))).unwrap();
-    assert_eq!(ws.read().unwrap(), Message::text(format!("echo:{}", "y".repeat(1000))));
+    assert_eq!(
+        ws.read().unwrap(),
+        Message::text(format!("echo:{}", "y".repeat(1000)))
+    );
     ws.send(Message::text("y".repeat(1001))).unwrap();
     match ws.read().unwrap() {
         Message::Close(Some(f)) => assert_eq!(f.code, CloseCode::Size),
@@ -1015,24 +1227,21 @@ fn a_message_over_the_limit_of_the_socket_closes_it_with_1009_and_the_server_goe
 #[cfg(not(feature = "tls"))]
 #[test]
 fn wss_in_a_build_without_tls_says_so_and_ws_still_works() {
-    let out = run(
-        r#"fn main() -> Result[()] {
+    let out = run(r#"fn main() -> Result[()] {
     match websocket.connect("wss://127.0.0.1:9/") {
         ok(_) => print("connected")
         err(e) => print(describe(e))
     }
     return ok(())
 }
-"#,
-    );
+"#);
     assert!(out.starts_with("net.Other: "), "{out}");
     assert!(out.contains("no TLS"), "{out}");
 }
 
 #[test]
 fn a_url_that_is_not_a_websocket_url_is_a_handshake_error_before_any_connect() {
-    let out = run(
-        r#"fn main() -> Result[()] {
+    let out = run(r#"fn main() -> Result[()] {
     for url in ["http://127.0.0.1:9/", "127.0.0.1:9", "ws://user:pw@127.0.0.1:9/", "ws://127.0.0.1:9/a b"] {
         match websocket.connect(url) {
             ok(_) => print("connected")
@@ -1041,8 +1250,7 @@ fn a_url_that_is_not_a_websocket_url_is_a_handshake_error_before_any_connect() {
     }
     return ok(())
 }
-"#,
-    );
+"#);
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.len(), 4, "{out}");
     for l in lines {
@@ -1099,8 +1307,16 @@ fn a_server_that_does_not_switch_protocols_is_a_handshake_error_that_says_what_i
 #[test]
 fn an_extension_or_a_subprotocol_that_was_not_offered_is_refused() {
     for (name, extra, expect) in [
-        ("an extension", "Sec-WebSocket-Extensions: permessage-deflate\r\n", "extension"),
-        ("a subprotocol nobody asked for", "Sec-WebSocket-Protocol: chat\r\n", "subprotocol"),
+        (
+            "an extension",
+            "Sec-WebSocket-Extensions: permessage-deflate\r\n",
+            "extension",
+        ),
+        (
+            "a subprotocol nobody asked for",
+            "Sec-WebSocket-Protocol: chat\r\n",
+            "subprotocol",
+        ),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();

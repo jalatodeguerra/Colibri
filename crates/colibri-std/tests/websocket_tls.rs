@@ -14,12 +14,12 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, ServerConnection, StreamOwned};
 use tungstenite::{Message, WebSocket};
 
-#[path = "support/tls.rs"]
-#[allow(dead_code)]
-mod tls_support;
 #[path = "support/ws.rs"]
 #[allow(dead_code)]
 mod support;
+#[path = "support/tls.rs"]
+#[allow(dead_code)]
+mod tls_support;
 
 use support::*;
 use tls_support::{CA, SERVER, SERVER_KEY, client_config, pem_named, server_config, with_timeouts};
@@ -55,7 +55,9 @@ fn a_client_talks_wss_to_a_server_whose_certificate_it_was_told_to_trust() {
     let (addr, peer) = wss_server(SERVER, SERVER_KEY, |mut ws| {
         loop {
             match ws.read() {
-                Ok(Message::Text(t)) => ws.send(Message::text(format!("secure:{}", t.as_str()))).unwrap(),
+                Ok(Message::Text(t)) => ws
+                    .send(Message::text(format!("secure:{}", t.as_str())))
+                    .unwrap(),
                 Ok(Message::Close(_)) => {
                     drain_tls(&mut ws);
                     return;
@@ -66,7 +68,8 @@ fn a_client_talks_wss_to_a_server_whose_certificate_it_was_told_to_trust() {
         }
     });
     let (mut vm, out) = vm_with(&[colibri::Cap::Net]);
-    vm.register_fn("pem", |name: String| pem_named(&name)).unwrap();
+    vm.register_fn("pem", |name: String| pem_named(&name))
+        .unwrap();
     run_in(
         &mut vm,
         &format!(
@@ -112,7 +115,8 @@ fn wss_checks_the_certificate_as_connect_tls_does() {
         |_ws| (),
     );
     let (mut vm, out) = vm_with(&[colibri::Cap::Net]);
-    vm.register_fn("pem", |name: String| pem_named(&name)).unwrap();
+    vm.register_fn("pem", |name: String| pem_named(&name))
+        .unwrap();
     run_in(
         &mut vm,
         &format!(
@@ -130,7 +134,11 @@ fn wss_checks_the_certificate_as_connect_tls_does() {
 "#
         ),
     );
-    assert!(out.contents().starts_with("net.Tls: "), "{}", out.contents());
+    assert!(
+        out.contents().starts_with("net.Tls: "),
+        "{}",
+        out.contents()
+    );
     assert!(peer.join().unwrap().is_none());
 }
 
@@ -191,7 +199,8 @@ fn main() -> Result[()] {
         &[colibri::Cap::Net, colibri::Cap::Os],
         source.to_string(),
         |vm| {
-            vm.register_fn("pem", |name: String| pem_named(&name)).unwrap();
+            vm.register_fn("pem", |name: String| pem_named(&name))
+                .unwrap();
         },
     );
     let mut ws = wss_client(&addr, "/ws");
@@ -207,10 +216,14 @@ fn main() -> Result[()] {
         let tcp = TcpStream::connect(&addr).unwrap();
         with_timeouts(&tcp);
         let name = ServerName::try_from("127.0.0.1".to_string()).unwrap();
-        StreamOwned::new(ClientConnection::new(client_config(&[CA]), name).unwrap(), tcp)
+        StreamOwned::new(
+            ClientConnection::new(client_config(&[CA]), name).unwrap(),
+            tcp,
+        )
     };
     use std::io::{Read, Write};
-    tls.write_all(b"GET /__stop HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n").unwrap();
+    tls.write_all(b"GET /__stop HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n")
+        .unwrap();
     let mut answer = String::new();
     let _ = tls.read_to_string(&mut answer);
     assert!(answer.contains("stopping"), "{answer}");
@@ -235,7 +248,8 @@ fn a_bare_listen_tls_connection_serves_wss_with_accept() {
 }
 "#;
     let (addr, done) = serve(&[colibri::Cap::Net], source.to_string(), |vm| {
-        vm.register_fn("pem", |name: String| pem_named(&name)).unwrap();
+        vm.register_fn("pem", |name: String| pem_named(&name))
+            .unwrap();
     });
     let mut ws = wss_client(&addr, "/bare");
     ws.send(Message::text("knock")).unwrap();

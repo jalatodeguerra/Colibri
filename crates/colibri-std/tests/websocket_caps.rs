@@ -31,7 +31,10 @@ fn connecting_needs_net_and_only_that() {
         );
         let name = call.split('(').next().unwrap();
         let said = check(&text, &[]);
-        assert!(said.contains(&format!("`{name}` needs the `net` capability")), "{said}");
+        assert!(
+            said.contains(&format!("`{name}` needs the `net` capability")),
+            "{said}"
+        );
         assert_eq!(said.matches("Error:").count(), 1, "{said}");
         assert_eq!(check(&text, &[colibri::Cap::Net]), "");
     }

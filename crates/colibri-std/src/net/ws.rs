@@ -15,8 +15,8 @@
 //! it (1002 protocol error, 1009 too big). The connection reads a payload into room that grows
 //! with what arrives (`net`'s reader), so announcing a gigabyte holds one step of memory, and
 //! what a message adds up to is reserved against the `Vm`'s memory limit before it is kept.
-//! Text is checked as UTF-8 piece by piece as it arrives (1007 at the first bad byte). The
-//! receiver never sends more than one pong for a run of pings.
+//! Text is checked as UTF-8 piece by piece as it arrives (1007 at the first bad byte). Each
+//! ping is answered with one pong before the next frame is read.
 //!
 //! # Cancel, timeouts and concurrency
 //!
@@ -47,8 +47,8 @@ use super::tls;
 use super::tls_api::TlsClient;
 use super::turn::Limit;
 use super::ws_frame::{
-    self as frame, BINARY, CLOSE, CLOSE_TOO_BIG, CLOSE_UTF8,
-    CONTINUATION, Fault, MAX_CONTROL, PING, PONG, Peek, Rules, TEXT,
+    self as frame, BINARY, CLOSE, CLOSE_TOO_BIG, CLOSE_UTF8, CONTINUATION, Fault, MAX_CONTROL,
+    PING, PONG, Peek, Rules, TEXT,
 };
 
 error_kind!(
@@ -155,9 +155,9 @@ fn seconds_arg(cx: &mut Ctx, what: &str, seconds: f64) -> f64 {
 /// Whether `name` is an HTTP token (a header name or a subprotocol).
 fn is_token(name: &str) -> bool {
     !name.is_empty()
-        && name.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-        })
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
 /// The headers the handshake sets itself: a script cannot send its own.
@@ -412,12 +412,24 @@ impl Socket {
             }
             st.sent_close = true;
         }
+        // A write that is cancelled or fails before the frame is out leaves no close sent.
+        struct Unsent<'a>(&'a Socket, bool);
+        impl Drop for Unsent<'_> {
+            fn drop(&mut self) {
+                if !self.1 {
+                    self.0.st().sent_close = false;
+                }
+            }
+        }
+        let mut guard = Unsent(self, false);
         let mut body = Vec::with_capacity(2 + reason.len());
         if code != frame::CLOSE_NO_STATUS {
             body.extend_from_slice(&code.to_be_bytes());
             body.extend_from_slice(reason.as_bytes());
         }
-        self.send_frame(cx, CLOSE, &body)
+        let sent = self.send_frame(cx, CLOSE, &body);
+        guard.1 = sent.is_ok();
+        sent
     }
 
     /// Ends the connection after a failure: the close frame with the fault's code (best effort),
@@ -448,12 +460,7 @@ impl Socket {
 
     /// Reads the next whole frame (or the fault that its header is). The deadline is the one
     /// the caller gives, so that a receive that steps over pings has one deadline in all.
-    fn read_frame(
-        &self,
-        cx: &mut Ctx,
-        limit: Limit,
-        rules: Rules,
-    ) -> Result<Got, TypedError> {
+    fn read_frame(&self, cx: &mut Ctx, limit: Limit, rules: Rules) -> Result<Got, TypedError> {
         let peer = self.peer().to_string();
         on_read_with(
             cx,
@@ -477,7 +484,8 @@ impl Socket {
                     }
                 }
             },
-            move |r| match frame::peek(r.available(), rules) {
+            move |r| {
+                match frame::peek(r.available(), rules) {
                 Peek::Whole(h) => {
                     let _ = r.take(h.head_len);
                     let mut payload = r.take(h.payload);
@@ -490,6 +498,7 @@ impl Socket {
                 Peek::More(_) => Err(NetKind::Other.error(
                     "cannot read a WebSocket frame: the buffered data is gone (a bug in `websocket`)",
                 )),
+            }
             },
         )
     }
@@ -720,14 +729,15 @@ impl HostType for Socket {
         d.show(|s| {
             format!(
                 "<websocket.Socket {} -> {}>",
-                s.conn.sh.local,
-                s.conn.sh.peer
+                s.conn.sh.local, s.conn.sh.peer
             )
         });
         // The next message, whole (fragments are put together). `none` when the peer closed the
         // connection with a close frame, which has been answered: `close_code` and `close_reason`
         // say what it carried. Pings are answered here and never shown.
-        d.method("receive", [], |cx: &mut Ctx, this: &Socket| this.receive(cx));
+        d.method("receive", [], |cx: &mut Ctx, this: &Socket| {
+            this.receive(cx)
+        });
         d.method(
             "send_text",
             ["text"],
@@ -881,7 +891,10 @@ fn parse_head(bytes: &[u8]) -> Result<Head, String> {
         if !is_token(name) {
             return Err(format!("`{}` is not a header name", shown(name)));
         }
-        fields.push((name.to_ascii_lowercase(), value.trim_matches([' ', '\t']).to_string()));
+        fields.push((
+            name.to_ascii_lowercase(),
+            value.trim_matches([' ', '\t']).to_string(),
+        ));
     }
     Ok(Head { first, fields })
 }
@@ -896,7 +909,8 @@ fn shown(text: &str) -> String {
 
 /// Whether the comma-separated `list` has `token` (compared without regard to case).
 fn has_token(list: &str, token: &str) -> bool {
-    list.split(',').any(|t| t.trim().eq_ignore_ascii_case(token))
+    list.split(',')
+        .any(|t| t.trim().eq_ignore_ascii_case(token))
 }
 
 /// Reads up to the end of a head, from `conn`: the bytes without the blank line.
@@ -912,9 +926,9 @@ fn read_head(cx: &mut Ctx, conn: &Conn, what: &str) -> Result<Vec<u8>, TypedErro
     );
     match got {
         Ok(Some(head)) => Ok(head.0),
-        Ok(None) => Err(NetKind::UnexpectedEnd.error(format!(
-            "the connection ended before {what} came"
-        ))),
+        Ok(None) => {
+            Err(NetKind::UnexpectedEnd.error(format!("the connection ended before {what} came")))
+        }
         Err(e) => Err(e),
     }
 }
@@ -927,7 +941,11 @@ struct Timeout<'a> {
 
 impl<'a> Timeout<'a> {
     fn set(conn: &'a Conn, seconds: f64) -> Timeout<'a> {
-        let ns = if seconds > 0.0 { nanos(seconds).max(1) } else { 0 };
+        let ns = if seconds > 0.0 {
+            nanos(seconds).max(1)
+        } else {
+            0
+        };
         Timeout {
             conn,
             before: conn.sh.timeout_ns.swap(ns, Ordering::SeqCst),
@@ -937,10 +955,7 @@ impl<'a> Timeout<'a> {
 
 impl Drop for Timeout<'_> {
     fn drop(&mut self) {
-        self.conn
-            .sh
-            .timeout_ns
-            .store(self.before, Ordering::SeqCst);
+        self.conn.sh.timeout_ns.store(self.before, Ordering::SeqCst);
     }
 }
 
@@ -961,9 +976,12 @@ struct Target {
 }
 
 fn parse_url(url: &str) -> Result<Target, TypedError> {
-    let bad = |why: &str| handshake_error(format!("`{}` is not a WebSocket URL: {why}", shown(url)));
+    let bad =
+        |why: &str| handshake_error(format!("`{}` is not a WebSocket URL: {why}", shown(url)));
     let Some((scheme, rest)) = url.split_once("://") else {
-        return Err(bad("it has no scheme (use `ws://host/path` or `wss://host/path`)"));
+        return Err(bad(
+            "it has no scheme (use `ws://host/path` or `wss://host/path`)",
+        ));
     };
     let secure = match scheme.to_ascii_lowercase().as_str() {
         "ws" => false,
@@ -1001,7 +1019,9 @@ fn parse_url(url: &str) -> Result<Target, TypedError> {
         return Err(bad("it has no host"));
     }
     if host.bytes().any(|b| b <= b' ' || b >= 0x7F || b == b'\\') {
-        return Err(bad("the host holds a space, a control character or a character outside ASCII"));
+        return Err(bad(
+            "the host holds a space, a control character or a character outside ASCII",
+        ));
     }
     let port = match port {
         None => default_port,
@@ -1116,10 +1136,16 @@ fn check_answer(head: &[u8], key: &str, settings: &Settings) -> Result<String, T
         )));
     }
     let wrong = |what: &str| handshake_error(format!("the server's answer is wrong: {what}"));
-    if !head.get("upgrade").is_some_and(|v| has_token(&v, "websocket")) {
+    if !head
+        .get("upgrade")
+        .is_some_and(|v| has_token(&v, "websocket"))
+    {
         return Err(wrong("no `Upgrade: websocket`"));
     }
-    if !head.get("connection").is_some_and(|v| has_token(&v, "upgrade")) {
+    if !head
+        .get("connection")
+        .is_some_and(|v| has_token(&v, "upgrade"))
+    {
         return Err(wrong("no `Connection: Upgrade`"));
     }
     if head.get("sec-websocket-accept").as_deref() != Some(frame::accept_key(key).as_str()) {
@@ -1127,7 +1153,10 @@ fn check_answer(head: &[u8], key: &str, settings: &Settings) -> Result<String, T
             "`Sec-WebSocket-Accept` is missing or is not the one for this request's key (is this a WebSocket server?)",
         ));
     }
-    if head.get("sec-websocket-extensions").is_some_and(|v| !v.is_empty()) {
+    if head
+        .get("sec-websocket-extensions")
+        .is_some_and(|v| !v.is_empty())
+    {
         return Err(wrong(
             "it chose an extension, and none was offered (this module has no permessage-deflate)",
         ));
@@ -1135,7 +1164,7 @@ fn check_answer(head: &[u8], key: &str, settings: &Settings) -> Result<String, T
     match head.get("sec-websocket-protocol") {
         None => Ok(String::new()),
         Some(chosen) => {
-            if settings.protocols.iter().any(|p| *p == chosen) {
+            if settings.protocols.contains(&chosen) {
                 Ok(chosen)
             } else {
                 Err(wrong(&format!(
@@ -1193,7 +1222,10 @@ fn accept(cx: &mut Ctx, conn: Conn, settings: &Settings) -> Result<Socket, Typed
         read_head(cx, &conn, "the request")?
     };
     let refuse = |cx: &mut Ctx, conn: &Conn, status: &str, why: &str, version_header: bool| {
-        let mut body = format!("HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n", why.len() + 1);
+        let mut body = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n",
+            why.len() + 1
+        );
         if version_header {
             body.push_str("Sec-WebSocket-Version: 13\r\n");
         }
@@ -1203,7 +1235,9 @@ fn accept(cx: &mut Ctx, conn: Conn, settings: &Settings) -> Result<Socket, Typed
         let _timeout = Timeout::set(conn, settings.handshake_seconds);
         let _ = on_write(cx, conn, Bytes(body.into_bytes()));
         let _ = conn.sh.end_writing(cx);
-        handshake_error(format!("refused a request that is not a WebSocket upgrade: {why}"))
+        handshake_error(format!(
+            "refused a request that is not a WebSocket upgrade: {why}"
+        ))
     };
     let head = match parse_head(&bytes) {
         Ok(head) => head,
@@ -1312,7 +1346,14 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     // What a server that has read the request itself (httpd) needs to answer it.
     plain(m.register_fn_named(
         "negotiate",
-        ["upgrade", "connection", "key", "version", "protocols", "options"],
+        [
+            "upgrade",
+            "connection",
+            "key",
+            "version",
+            "protocols",
+            "options",
+        ],
         |upgrade: String,
          connection: String,
          key: String,
@@ -1321,8 +1362,15 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
          options: Ref<Options>| {
             let supported = options.get().protocols;
             drop(options);
-            negotiate(&upgrade, &connection, &key, &version, &protocols, &supported)
-                .map_err(handshake_error)
+            negotiate(
+                &upgrade,
+                &connection,
+                &key,
+                &version,
+                &protocols,
+                &supported,
+            )
+            .map_err(handshake_error)
         },
     ))?;
     // The socket of a connection whose handshake was answered by the caller.

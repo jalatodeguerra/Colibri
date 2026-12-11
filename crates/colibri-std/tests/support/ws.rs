@@ -159,7 +159,11 @@ pub fn close_body(code: u16, reason: &str) -> Vec<u8> {
 /// What reading a frame from the raw peer's stream found.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Wire {
-    Frame { fin: bool, opcode: u8, payload: Vec<u8> },
+    Frame {
+        fin: bool,
+        opcode: u8,
+        payload: Vec<u8>,
+    },
     /// The end of the stream (or a reset) before a frame.
     End,
     /// Nothing in time.
@@ -194,6 +198,17 @@ impl Wire {
 pub struct Raw {
     pub tcp: TcpStream,
     buf: Vec<u8>,
+}
+
+/// Hanging up reads what the other side sent before the stream closes: on Windows a socket closed
+/// with received bytes unread sends a reset, which the other side reports instead of an end.
+impl Drop for Raw {
+    fn drop(&mut self) {
+        let _ = self.tcp.shutdown(std::net::Shutdown::Write);
+        let _ = self.tcp.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut chunk = [0u8; 4096];
+        while matches!(self.tcp.read(&mut chunk), Ok(n) if n > 0) {}
+    }
 }
 
 impl Raw {
@@ -313,7 +328,10 @@ pub fn read_head(tcp: &mut TcpStream) -> String {
     while !head.ends_with(b"\r\n\r\n") {
         match tcp.read(&mut byte) {
             Ok(1) => head.push(byte[0]),
-            other => panic!("the head ended early after {:?}: {other:?}", String::from_utf8_lossy(&head)),
+            other => panic!(
+                "the head ended early after {:?}: {other:?}",
+                String::from_utf8_lossy(&head)
+            ),
         }
     }
     String::from_utf8(head).expect("a head of text")

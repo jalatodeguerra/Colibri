@@ -84,7 +84,6 @@ fn threads() -> usize {
     }
 }
 
-
 fn wait_for_threads_to_end(before: usize) {
     let began = Instant::now();
     while threads() > before {
@@ -131,7 +130,11 @@ fn main() -> Result[()] {
     return ok(())
 }
 "#;
-    let (addr, done) = serve(&[colibri::Cap::Net, colibri::Cap::Os], source.to_string(), |_| {});
+    let (addr, done) = serve(
+        &[colibri::Cap::Net, colibri::Cap::Os],
+        source.to_string(),
+        |_| {},
+    );
     let mut clients: Vec<Raw> = Vec::new();
     for i in 0..CONNECTIONS {
         let (mut raw, head) = raw_client(&addr, "/", "");
@@ -140,7 +143,11 @@ fn main() -> Result[()] {
         raw.send(&from_client(true, TEXT, format!("{i}").as_bytes()));
         assert_eq!(
             raw.read(),
-            Wire::Frame { fin: true, opcode: TEXT, payload: format!("echo:{i}").into_bytes() }
+            Wire::Frame {
+                fin: true,
+                opcode: TEXT,
+                payload: format!("echo:{i}").into_bytes()
+            }
         );
         clients.push(raw);
     }
@@ -153,7 +160,10 @@ fn main() -> Result[()] {
         raw.send(&from_client(true, CLOSE, &close_body(1000, "")));
         assert_eq!(raw.read_close().0, 1000);
     }
-    let answer = http(&addr, "GET /__stop HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+    let answer = http(
+        &addr,
+        "GET /__stop HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+    );
     assert!(answer.status().contains("200"), "{}", answer.status());
     done.recv_timeout(LIMIT).unwrap().unwrap();
     wait_for_threads_to_end(before + 2);
@@ -194,7 +204,8 @@ fn colibri_is_the_client() {
     let marks = Arc::new(Mutex::new(Vec::new()));
     let (mut vm, out) = vm_with(&[colibri::Cap::Net]);
     let m = Arc::clone(&marks);
-    vm.register_fn("mark", move || m.lock().unwrap().push(threads())).unwrap();
+    vm.register_fn("mark", move || m.lock().unwrap().push(threads()))
+        .unwrap();
     let go = Mutex::new(go_tx);
     vm.register_fn("release", move || {
         let _ = go.lock().unwrap().send(());

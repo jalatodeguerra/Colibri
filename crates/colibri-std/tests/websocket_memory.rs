@@ -13,7 +13,8 @@ mod support;
 use support::*;
 
 #[global_allocator]
-static ALLOC: colibri::CountingAlloc<std::alloc::System> = colibri::CountingAlloc(std::alloc::System);
+static ALLOC: colibri::CountingAlloc<std::alloc::System> =
+    colibri::CountingAlloc(std::alloc::System);
 
 const MIB: usize = 1 << 20;
 
@@ -54,7 +55,8 @@ fn receive_under_the_limit(bytes: Vec<u8>) -> Result<String, colibri::Error> {
 
 #[test]
 fn a_message_under_the_limit_is_received() {
-    let out = receive_under_the_limit(from_server(true, BINARY, &vec![7u8; MIB])).expect("received");
+    let out =
+        receive_under_the_limit(from_server(true, BINARY, &vec![7u8; MIB])).expect("received");
     assert_eq!(out, format!("binary({MIB})\n"));
 }
 

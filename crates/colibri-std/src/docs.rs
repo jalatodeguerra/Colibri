@@ -1593,7 +1593,7 @@ const WEBSOCKET: Table = &[
     ),
     (
         "Socket.receive",
-        "The next message, whole. `none` when the peer closed the connection with a close frame, which has been answered (`close_code` and `close_reason` say what it carried), and again on every later call. Pings are answered here (one pong for a run of pings) and are not messages, and pongs are dropped. Other ends of the stream are errors: a stream that ends without a close frame is `net.Error.UnexpectedEnd`. Waits without blocking other coroutines, and the timeout of `set_timeout` covers the whole call, pings included.",
+        "The next message, whole. `none` when the peer closed the connection with a close frame, which has been answered (`close_code` and `close_reason` say what it carried), and again on every later call. Pings are answered here (one pong each, before the next frame is read) and are not messages, and pongs are dropped. Other ends of the stream are errors: a stream that ends without a close frame is `net.Error.UnexpectedEnd`. Waits without blocking other coroutines, and the timeout of `set_timeout` covers the whole call, pings included.",
     ),
     (
         "Socket.send_text",
