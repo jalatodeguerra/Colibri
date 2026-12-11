@@ -676,6 +676,58 @@ fn a_frame_at_the_limit_is_taken_and_one_byte_over_is_not() {
     assert_eq!(peer.join().unwrap().0, 1009);
 }
 
+#[test]
+fn the_frame_limit_stands_on_its_own_when_the_message_limit_is_far_off() {
+    let (addr, peer) = raw_server(|mut raw| {
+        raw.send(&from_server(true, BINARY, &[1; 1000]));
+        raw.send(&from_server(true, BINARY, &[1; 1001]));
+        raw.read_close()
+    });
+    let out = run(&format!(
+        r#"fn main() -> Result[()] {{
+    let o = websocket.options()
+    o.set_max_frame(1000)
+    o.set_max_message(100000)
+    let ws = websocket.connect_with("ws://{addr}/", o)?
+    print(show(ws.receive()?))
+    match ws.receive() {{
+        ok(m) => print("got {{show(m)}}")
+        err(e) => print(describe(e))
+    }}
+    return ok(())
+}}
+"#
+    ));
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "binary(1000)");
+    assert!(lines[1].starts_with("websocket.TooBig: "), "{}", lines[1]);
+    assert!(lines[1].contains("frame limit"), "{}", lines[1]);
+    assert_eq!(peer.join().unwrap().0, 1009);
+}
+
+#[test]
+fn bad_utf8_in_the_first_piece_ends_the_connection_before_the_rest_arrives() {
+    // The peer sends one unfinished text frame with a bad byte and then waits for the close frame:
+    // it never sends the last piece, so only a check of the pieces as they come can answer.
+    let (addr, peer) = raw_server(|mut raw| {
+        raw.send(&from_server(false, TEXT, &[b'o', b'k', 0xFF]));
+        raw.read_close()
+    });
+    let out = run(&format!(
+        r#"fn main() -> Result[()] {{
+    let ws = websocket.connect("ws://{addr}/")?
+    match ws.receive() {{
+        ok(m) => print("got {{show(m)}}")
+        err(e) => print(describe(e))
+    }}
+    return ok(())
+}}
+"#
+    ));
+    assert!(out.starts_with("websocket.InvalidUtf8: "), "{out}");
+    assert_eq!(peer.join().unwrap().0, 1007);
+}
+
 // ---- a peer that goes away ----
 
 #[test]

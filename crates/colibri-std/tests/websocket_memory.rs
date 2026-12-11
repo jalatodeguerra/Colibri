@@ -82,3 +82,18 @@ fn a_message_in_many_frames_ends_the_program_with_the_memory_limit_error() {
         "{result:?}"
     );
 }
+
+#[test]
+fn a_message_in_many_small_frames_is_counted_as_it_grows() {
+    // Each frame is small and gone once it is added; only the message adding up is over the limit.
+    let mut bytes = from_server(false, BINARY, &vec![7u8; 64 * 1024]);
+    for _ in 0..198 {
+        bytes.extend(from_server(false, 0, &vec![7u8; 64 * 1024]));
+    }
+    bytes.extend(from_server(true, 0, &vec![7u8; 64 * 1024]));
+    let result = receive_under_the_limit(bytes);
+    assert!(
+        matches!(result, Err(colibri::Error::MemoryLimit { .. })),
+        "{result:?}"
+    );
+}
