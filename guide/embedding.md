@@ -22,6 +22,7 @@ program built the way this page describes.
 - [Coroutines and `tick`](#coroutines-and-tick)
 - [The standard library](#the-standard-library)
 - [Thread tasks in an embedded program](#thread-tasks-in-an-embedded-program)
+- [Running untrusted scripts](#running-untrusted-scripts)
 - [Interface files](#interface-files)
 - [Running a script's tests from the host](#running-a-scripts-tests-from-the-host)
 
@@ -752,6 +753,391 @@ fn main() {
     )?;
     vm.run_main()?;
     assert_eq!(out.contents(), "2.0\n");
+    Ok(())
+}
+```
+
+## Running untrusted scripts
+
+A `Vm` with no capabilities, an instruction budget and a memory limit is the sandbox for a script
+you do not trust. It is not a closed one: a script can still use CPU, memory and some output, and
+the host has to guard the rest. This section says what is left, what the host must guard, and
+which grants end the sandbox. Each number is the one the engine has today. To report a hole in the
+sandbox, see [`SECURITY.md`](../SECURITY.md).
+
+**The `colibri` command is not a sandbox.** It grants every capability to every script it runs
+(`allow_all`), so that scripts can read files, start programs and use the network, and `colibri
+run` sets no budget or memory limit. A future release will let you narrow what a script may reach from the
+command line; today it cannot. To run a script you do not trust, embed Colibri in your own host,
+as below.
+
+### What a script with no capabilities can still do
+
+- **Use CPU on several threads.** The budget limits one entry from the host, not the program:
+  - A thread task (`task.run`) runs under a fresh budget of its own, and the script may start
+    tasks as long as its own budget pays for starting them. A script with a budget of `B` steps can
+    therefore have the machine do on the order of `B` times `B` steps of work. The second sample
+    below runs more work in tasks than the budget allows in one entry.
+  - Tasks run on the pool: `worker_threads` threads (one for each core by default), plus up to 256
+    temporary threads (`MAX_EXTRA_THREADS`) that the pool lends to tasks waiting on other tasks.
+    Each thread has a 64 MiB stack of address space.
+  - A coroutine gets a fresh budget at each resumption. One that loops and waits (`while true {
+    wait(0.01) }`) never runs out, so `run_event_loop` on a program that started one does not
+    return by itself. `tick` is bounded because you call it.
+  - A cancel ends the run that is in progress. Thread tasks that were started are not stopped by
+    it: each runs until it ends, which its own budget guarantees, or until `vm.shutdown()` or
+    dropping the `Vm` stops the pool (see [Cancelling a run](#cancelling-a-run)).
+- **Use memory, up to about twice the limit.** `memory_limit` counts the bytes the script's values
+  hold, as the counting allocator sees them, and each isolate is limited separately. The main
+  `Vm` may hold up to the limit itself, and its thread-pool workers together up to the limit again,
+  so `memory_used` can reach about **twice the limit**, each part plus a small overshoot (the
+  check runs every 4,096 steps and in the built-ins that allocate in proportion to an argument).
+  Set the limit to about half of the cap you want. Not counted: what the host allocates outside an
+  entry, the engine's bookkeeping before the first entry, and the machine code of the native tier
+  when you turn it on (it is off in an embedded `Vm` by default).
+- **Write to standard output.** `print` and `io.write` need no capability. The text goes to the
+  writer given to `VmBuilder::stdout` or `stdout_shared`, and to the process's own standard output
+  if you gave none. A writer given with `stdout` is not `Send`, so thread tasks do not reach it:
+  they print to the process's standard output. Give `stdout_shared` when a script may start tasks.
+  How much a script can print is bounded only by its budget, so put a cap in the writer.
+- **Write to standard error.** `io.eprint`, `io.eprintln` and the `log` module need no
+  capability, and write to the process's standard error unless the host calls
+  `colibri_std::set_stderr` on the main `Vm` (and gives workers `WorkerStd::with_stderr`).
+- **Block, and spend no steps.** `wait(3600)`, a `recv` on a channel that nobody will ever write to
+  and a `join` on a task that never ends use no budget while they wait. Nothing detects that a
+  channel is abandoned, so the run ends when the host cancels it, and not before. A detached task
+  that blocks this way keeps its worker thread until the pool stops.
+- **Start coroutines.** `go` has no limit but the budget and the memory limit. No setting caps
+  how many coroutines or thread tasks a script starts or how many handles it holds open, today.
+- **Learn a little about the machine.** `os.args()`, `os.pid()`, `os.platform()` and
+  `os.cpu_count()` need no capability, nor do `time.now` and `time.monotonic`, and `rand` is
+  seeded from the clock unless the host chooses a seed.
+
+### What the host must still guard
+
+- **Wall-clock time.** The budget counts steps, and a wait costs none. Take `vm.cancel_handle()`
+  before the run and cancel from another thread at a deadline, as the first sample does. A host
+  function of your own that blocks is not interrupted by a cancel: make it wait on
+  `cx.cancel_handle()`.
+- **The FFI and host bindings.** Nothing on this page limits them (see the next part).
+- **The native stack and the call depth.** `max_call_depth` is 10,000 calls by default and
+  `native_stack_budget` is 1 MiB of Rust stack, which fits a default test thread. Past them a
+  script panics with "stack overflow", and the engine counts on the thread really having that
+  much stack: on a smaller one, lower both, and on a larger one raise them only to a little below
+  the thread's size.
+- **Output volume.** Cap the writers, as the sample does, or send standard error to
+  `std::io::sink()`.
+- **Threads.** Set `worker_threads` to what you can spare. The 256 temporary threads are on top.
+- **What you register.** A host function with no `requires` is open to every script. Tag the
+  ones that reach outside with `Registration::requires`.
+
+### Which grants defeat any scope
+
+A capability is all or nothing today: `Fs` is the whole file system as the host process sees it,
+and `Net` is every address the host can reach. Three grants go further than their name, and
+should never be given to a script you do not trust:
+
+- **`Cap::Os`** lets a script start programs (`process.run`, `shell`, `spawn`) with the host's own
+  rights, so it can do whatever the host's user can, whatever else you withheld. It also reads and
+  changes the environment, and it grants `Clock` too.
+- **`Cap::Ffi`** lets a script declare any function of any C library and call it with any
+  arguments. A wrong declaration is undefined behaviour in the host process, and a right one can
+  do anything the process can.
+- **Host bindings**, that is, a Rust function you register or a binding crate (see
+  [Rust bindings](rust-bindings.md)), run as your program. Whatever they can do, the script can.
+
+### What each capability grants
+
+`VmBuilder::allow(cap)` grants one. The standard library tags its functions when it registers them,
+and a script that uses one that was not granted fails to check.
+
+| Capability | Name | What it opens |
+|------------|------|---------------|
+| `Cap::Fs` | `fs` | All of `fs`, including `remove_tree`, `symlink` and `rename`, and the files of `fs.File` (`open`, `create`, `open_append`); the file functions of `gzip` (`compress_file`, `decompress_file`) and `zip` (`list_file`, `read_file`, `extract_file`, `create_file`). |
+| `Cap::Os` | `os` | All of `process` (`run`, `output`, `status`, `shell`, `spawn` and their variants); `os.env`, `vars`, `set_env`, `unset_env`, `temp_dir`, `exe_path`, `program_dir`, `cwd`, `interrupted` and `exit`; standard input (`io.read_line`, `read_all`, `read_all_bytes`); `term`; `time.sleep`. Implies `Clock`. |
+| `Cap::Net` | `net` | `net.listen`, `connect` and `connect_timeout`, and with them `httpd`; all of `http`. (`httpd` also needs `Clock`.) |
+| `Cap::Ffi` | `ffi` | `extern` blocks. |
+| `Cap::Clock` | `clock` | `time.unix`, `datetime.now` and `datetime.now_local`. |
+
+Everything else in the standard library needs none: `json`, `toml`, `csv`, `regex`, `str`, `math`,
+`rand`, `hash`, `hex`, `base64`, `url`, `path`, `args`, `assets`, `log`, the values of `datetime`
+and the in-memory functions of `gzip` and `zip` (which the memory limit bounds). The page of each
+function in [the reference](std/README.md) says which capability it needs.
+
+**The HTTP loopback switch is not SSRF protection.** `Client.set_allow_loopback(false)` refuses
+requests to loopback and unspecified addresses, also after a redirect and with a proxy set. It
+does not block private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`) or
+link-local addresses such as the cloud metadata address `169.254.169.254`. A program that fetches
+URLs chosen by someone else must check the address itself, or run where the network does not reach
+such hosts. Granting `Net` to a script lets it reach whatever the host can reach.
+
+### A locked-down embedding
+
+This host grants no capability, sets a budget, a memory limit and a call depth, sends output to a
+capped buffer and ends a run at a deadline. Each case in `main` is a script that tries to get past
+one of them.
+
+```rust
+use colibri_runtime as colibri;
+use std::alloc::System;
+use std::io::Write;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+// Needed for `memory_limit`.
+#[global_allocator]
+static ALLOC: colibri::CountingAlloc<System> = colibri::CountingAlloc(System);
+
+/// A writer that keeps the first `room` bytes and throws the rest away.
+#[derive(Clone)]
+struct Capped {
+    room: usize,
+    bytes: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut bytes = self.bytes.lock().unwrap();
+        let take = buf.len().min(self.room.saturating_sub(bytes.len()));
+        bytes.extend_from_slice(&buf[..take]);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn sandbox(out: &Capped) -> colibri::Vm {
+    let mut vm = colibri::Vm::builder()
+        // No `allow(..)`: no capabilities.
+        .instruction_budget(1_000_000)
+        .memory_limit(1024 * 1024)
+        .max_call_depth(500)
+        .worker_threads(2)
+        // `stdout_shared`, so that thread tasks write here too.
+        .stdout_shared(Box::new(out.clone()))
+        .build();
+    colibri_std::install(&mut vm).expect("the library registers");
+    // `io.eprint` and `log` have no capability: keep them off the host's terminal.
+    colibri_std::set_stderr(&mut vm, Box::new(std::io::sink()));
+    vm
+}
+
+/// Runs `run` and cancels it if it takes longer than `limit`. The watchdog is joined before
+/// returning, so a late cancel cannot reach the next run.
+fn with_deadline<T>(
+    vm: &mut colibri::Vm,
+    limit: Duration,
+    run: impl FnOnce(&mut colibri::Vm) -> Result<T, colibri::Error>,
+) -> Result<T, colibri::Error> {
+    let handle = vm.cancel_handle();
+    let (done, finished) = mpsc::channel::<()>();
+    let watchdog = std::thread::spawn(move || {
+        if finished.recv_timeout(limit).is_err() {
+            handle.cancel();
+        }
+    });
+    let result = run(vm);
+    let _ = done.send(());
+    watchdog.join().expect("the watchdog ends");
+    result
+}
+
+const SCRIPT: &str = r#"
+fn greet(name: str) -> str => "hello {name}"
+
+fn spin() {
+    while true {
+    }
+}
+
+fn hog() -> int {
+    let xs: List[int] = []
+    for i in 0..100_000_000 {
+        xs.push(i)
+    }
+    return xs.len()
+}
+
+fn deep(n: int) -> int => deep(n + 1) + 1
+
+fn nap() {
+    wait(3600)
+}
+
+fn flood() {
+    for i in 0..50_000 {
+        print("line {i}")
+    }
+}
+
+fn ticker() {
+    while true {
+        wait(0.01)
+    }
+}
+
+fn start() {
+    go ticker()
+}
+"#;
+
+/// Loads `source` into a `Vm` with the standard library and one capability.
+fn load_granted(cap: colibri::Cap, source: &str) -> Result<(), colibri::Error> {
+    let mut vm = colibri::Vm::builder().allow(cap).build();
+    colibri_std::install(&mut vm)?;
+    vm.load_source("main.colibri", source)
+}
+
+fn main() -> Result<(), colibri::Error> {
+    let out = Capped {
+        room: 4096,
+        bytes: Default::default(),
+    };
+    let mut vm = sandbox(&out);
+    vm.load_source("main.colibri", SCRIPT)?;
+    let secs = |n| Duration::from_secs(n);
+    let millis = |n| Duration::from_millis(n);
+
+    // Well-behaved code runs.
+    let greet = vm.get_fn::<(&str,), String>("greet")?;
+    assert_eq!(greet.call(&mut vm, ("ana",))?, "hello ana");
+
+    // A loop that never ends: the budget.
+    let spin = vm.get_fn::<(), ()>("spin")?;
+    let r = with_deadline(&mut vm, secs(30), |vm| spin.call(vm, ()));
+    assert!(
+        matches!(r, Err(colibri::Error::BudgetExhausted { .. })),
+        "{r:?}"
+    );
+
+    // A list that grows: the memory limit.
+    let hog = vm.get_fn::<(), i64>("hog")?;
+    let r = with_deadline(&mut vm, secs(30), |vm| hog.call(vm, ()));
+    assert!(
+        matches!(r, Err(colibri::Error::MemoryLimit { .. })),
+        "{r:?}"
+    );
+
+    // Recursion: the call depth.
+    let deep = vm.get_fn::<(i64,), i64>("deep")?;
+    let r = with_deadline(&mut vm, secs(30), |vm| deep.call(vm, (0,)));
+    assert!(
+        matches!(&r, Err(colibri::Error::Panic { message, .. }) if message.contains("500")),
+        "{r:?}"
+    );
+
+    // A wait costs no steps: only the deadline ends it.
+    let nap = vm.get_fn::<(), ()>("nap")?;
+    let r = with_deadline(&mut vm, millis(100), |vm| nap.call(vm, ()));
+    assert!(matches!(r, Err(colibri::Error::Cancelled { .. })), "{r:?}");
+
+    // A coroutine that loops and waits gets a fresh budget each time: only the deadline ends it.
+    let start = vm.get_fn::<(), ()>("start")?;
+    start.call(&mut vm, ())?;
+    let r = with_deadline(&mut vm, millis(100), |vm| vm.run_event_loop());
+    assert!(matches!(r, Err(colibri::Error::Cancelled { .. })), "{r:?}");
+    vm.cancel_coroutines();
+
+    // Output: all of it is printed, and the writer keeps what fits.
+    let flood = vm.get_fn::<(), ()>("flood")?;
+    with_deadline(&mut vm, secs(30), |vm| flood.call(vm, ()))?;
+    assert_eq!(out.bytes.lock().unwrap().len(), 4096);
+
+    // Anything that reaches outside does not even load, and loads once its capability is given.
+    use colibri::Cap;
+    let reaching_out = [
+        (Cap::Fs, "import fs\nfn f() -> bool => fs.exists(\"/\")\n"),
+        (
+            Cap::Os,
+            "import process\nfn f() -> bool => process.shell(\"id\").is_ok()\n",
+        ),
+        (
+            Cap::Os,
+            "import os\nfn f() -> bool => os.env(\"HOME\").is_some()\n",
+        ),
+        (
+            Cap::Net,
+            "import http\nfn f() -> bool => http.get(\"http://example.com\").is_ok()\n",
+        ),
+        (
+            Cap::Net,
+            "import net\nfn f() -> bool => net.listen(\"127.0.0.1:0\").is_ok()\n",
+        ),
+    ];
+    for (cap, source) in reaching_out {
+        let mut locked = sandbox(&out);
+        let denied = locked.load_source("main.colibri", source);
+        assert!(
+            matches!(denied, Err(colibri::Error::Compile(_))),
+            "{source}"
+        );
+        load_granted(cap, source)?;
+    }
+    // `extern` blocks are refused without `Cap::Ffi` (granting it would load a C library).
+    let ffi = "@link(\"m\")\nextern \"C\" {\n    fn cos(x: float) -> float\n}\nfn f() -> float => cos(0.0)\n";
+    assert!(matches!(
+        sandbox(&out).load_source("main.colibri", ffi),
+        Err(colibri::Error::Compile(_))
+    ));
+    Ok(())
+}
+```
+
+The deadline is the host's job: the watchdog is joined before `with_deadline` returns, so that a
+late cancel cannot reach the next run, and a cancel does not stop thread tasks, so a host that
+runs scripts for strangers drops the `Vm` after a run it had to cancel.
+
+A budget bounds one entry, not a program, because a thread task has a budget of its own. This
+script does 400,000 loop trips in tasks, in a `Vm` whose budget cannot pay for 400,000 trips in
+one entry:
+
+```rust
+use colibri_runtime as colibri;
+use std::alloc::System;
+
+#[global_allocator]
+static ALLOC: colibri::CountingAlloc<System> = colibri::CountingAlloc(System);
+
+const SCRIPT: &str = r#"
+fn count(n: int) -> int {
+    let mut i = 0
+    while i < n {
+        i += 1
+    }
+    return i
+}
+
+fn alone() -> int => count(400_000)
+
+fn in_tasks() -> int {
+    let tasks: List[Task[int]] = []
+    for _ in 0..8 {
+        tasks.push(task.run(fn() => count(50_000)))
+    }
+    let mut total = 0
+    for t in tasks {
+        total += t.join() or 0
+    }
+    return total
+}
+"#;
+
+fn main() -> Result<(), colibri::Error> {
+    let mut vm = colibri::Vm::builder()
+        .instruction_budget(200_000)
+        .memory_limit(8 * 1024 * 1024)
+        .worker_threads(2)
+        .build();
+    vm.load_source("main.colibri", SCRIPT)?;
+    let alone = vm.get_fn::<(), i64>("alone")?;
+    assert!(matches!(
+        alone.call(&mut vm, ()),
+        Err(colibri::Error::BudgetExhausted { .. })
+    ));
+    let in_tasks = vm.get_fn::<(), i64>("in_tasks")?;
+    assert_eq!(in_tasks.call(&mut vm, ())?, 400_000);
     Ok(())
 }
 ```

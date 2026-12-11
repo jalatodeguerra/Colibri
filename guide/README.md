@@ -31,7 +31,7 @@
 **Connecting to other code**
 
 - [Embedding in Rust](embedding.md): loading scripts into a Rust program, calling them, giving them
-  Rust functions and types, and limiting what they may do.
+  Rust functions and types, limiting what they may do, and running scripts you do not trust.
 - [Rust bindings](rust-bindings.md): packages that call Rust crates, and the commands that build
   and run them.
 - [Calling C libraries](ffi.md): `extern "C"` blocks, `@repr(C)` structs and `unsafe` pointers.
