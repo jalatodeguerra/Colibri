@@ -475,3 +475,98 @@ fn main() {
         *MEETING.0.lock().unwrap() = 0;
     }
 }
+
+/// How many tasks exist (counted from the moment their parent asks to start them until they end),
+/// and how many have been asked for.
+static ALIVE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// 1 between `reserve()` and `confirm()` on this thread: a `task.run` that failed in between
+    /// started nothing, and `ended()` takes its unit back.
+    static IN_FLIGHT: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+fn register_alive(vm: &mut colibri::Vm) {
+    use std::sync::atomic::Ordering::SeqCst;
+    vm.register_fn("reserve", || -> i64 {
+        ALIVE.fetch_add(1, SeqCst);
+        IN_FLIGHT.with(|f| f.set(1));
+        ASKED.fetch_add(1, SeqCst) as i64
+    })
+    .unwrap();
+    vm.register_fn("confirm", || -> i64 {
+        IN_FLIGHT.with(|f| f.set(0));
+        0
+    })
+    .unwrap();
+    vm.register_fn("ended", || -> i64 {
+        let unstarted = IN_FLIGHT.with(|f| f.take());
+        ALIVE.fetch_sub(1 + unstarted, SeqCst)
+    })
+    .unwrap();
+}
+
+/// Tasks that start tasks, each too short to reach a memory safepoint, with a small budget each.
+/// The program returns at once; the tasks go on (each task has a budget of its own, so the work
+/// has no end, which is how it is documented). What must hold is the memory: starting a task
+/// fails with the memory limit while the account is over. (The memory grew without bound: each
+/// task ran a few steps, and the closure copy of a small task was never asked about.)
+#[test]
+fn tasks_that_start_tasks_stay_under_the_memory_limit_after_the_entry_returned() {
+    use std::sync::atomic::Ordering::SeqCst;
+    const LIMIT: u64 = MIB;
+    // How many tasks are started before the memory is looked at: far more than fit in the limit.
+    const ENOUGH: u64 = 100_000;
+    ALIVE.store(0, SeqCst);
+    ASKED.store(0, SeqCst);
+    let mut vm = colibri::Vm::builder()
+        .worker_threads(2)
+        .instruction_budget(10_000)
+        .memory_limit(LIMIT)
+        .worker_setup(register_alive)
+        .build();
+    register_alive(&mut vm);
+    vm.load_source(
+        "spawn.colibri",
+        r#"
+fn spawn() {
+    defer ended()
+    reserve()
+    let a = task.run(fn() => spawn())
+    confirm()
+    reserve()
+    let b = task.run(fn() => spawn())
+    confirm()
+}
+
+fn start() -> int {
+    reserve()
+    confirm()
+    spawn()
+    return 1
+}
+"#,
+    )
+    .unwrap();
+    let start = vm.get_fn::<(), i64>("start").unwrap();
+    assert_eq!(start.call(&mut vm, ()).unwrap(), 1);
+    // The entry has returned and the host still holds the `Vm`: let the tasks run on, and watch
+    // what they hold. It ends when enough tasks were started or when none is left.
+    let mut peak = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while ASKED.load(SeqCst) < ENOUGH && ALIVE.load(SeqCst) > 0 {
+        peak = peak.max(vm.memory_used().unwrap());
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tasks did not go on"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        peak < 4 * LIMIT,
+        "the tasks held {peak} bytes under a limit of {LIMIT}"
+    );
+    // The Vm is dropped with tasks still running: that stops them.
+    drop(vm);
+}
