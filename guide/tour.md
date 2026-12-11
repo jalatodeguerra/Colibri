@@ -417,6 +417,24 @@ fn main() {
 [0, 10, 20]
 ```
 
+A parameter that the body never reads can be named `_`. The same function or closure may have any
+number of them, and `_` is not a name, so the body cannot use it: `xs.map(fn(_) => 0)`,
+`fn on_event(_: Event) { ... }`.
+
+```colibri
+fn first(a: int, _: int, _: int) -> int => a
+
+fn main() {
+    print(first(1, 2, 3))
+    print([5, 6].map(fn(_) => 0))
+}
+```
+
+```output
+1
+[0, 0]
+```
+
 To capture a class object without keeping it alive (for example, `self` inside a callback stored on
 a field or child object), list it in a `use(...)` clause: `fn() use(weak self) { ... }`. Inside
 the closure, a `weak` capture reads as `T?` (`none` once the object is freed); see
@@ -860,6 +878,40 @@ Pair { first: 1, second: "a" }
 2
 ```
 
+The default value of a struct field or of a parameter may name the type parameters and call generic
+functions with them (`items: List[T] = empty[T]()`): `T` is the type of the literal or call that uses the default.
+
+A type parameter that no argument mentions can still be inferred through a bound. Here `T` appears
+only in the bound `S: Spans[T]`, and once `S` is `Iv[int]` the one `impl` of `Spans` for `Iv`
+says that `T` is `int`. When nothing fixes a parameter, the error names it and shows the call to
+write: `cannot infer `T` in the call to `pick`` with the help ``pick[<T>, int](...)``, where you
+put a type in place of `<T>`.
+
+```colibri
+struct Iv[T] {
+    lo: T
+    hi: T
+}
+
+interface Spans[T: Ord] {
+    fn span(self) -> Iv[T]
+}
+
+impl[T: Ord] Spans[T] for Iv[T] {
+    fn span(self) -> Iv[T] => self
+}
+
+fn first_lo[T: Ord, S: Spans[T]](items: List[S]) -> T => items[0].span().lo
+
+fn main() {
+    print(first_lo([Iv { lo: 1, hi: 3 }]))
+}
+```
+
+```output
+1
+```
+
 ## Operators on your own types
 
 `+ - * /` and unary `-` are the interfaces `Add`, `Sub`, `Mul`, `Div` and `Neg`. `Add[R, O]` has a
@@ -1281,6 +1333,30 @@ true
 ```
 
 `colibri run --release` makes `debug` false, and `--feature NAME` turns a feature on.
+
+`@allow(name)` silences a warning inside the item it is on: a function, a method, an `impl`, a
+type, a module-level value or an `import`. Several names go in one attribute, `@allow(unused_variable, unused_mut)`,
+and a name that is not a warning is an error, so a misspelt name is not silently ignored. Each warning
+says its name in a note under it. The names are `unused_variable`, `unused_mut`, `unused_import`,
+`unused_value`, `unused_result`, `unreachable_code`, `unreachable_arm`, `shadowed_binding` and
+`deprecated`. `colibri check --deny-warnings` makes the warnings that are left an error for a CI
+job (see [tools](tools.md#checking-check)).
+
+```colibri
+@allow(unused_variable)
+fn scratch() {
+    let spare = 1
+}
+
+fn main() {
+    scratch()
+    print("quiet")
+}
+```
+
+```output
+quiet
+```
 
 ## Coroutines
 

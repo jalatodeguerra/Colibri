@@ -36,6 +36,30 @@ greeting
 
 `@skip` leaves a field out of the JSON altogether. `@skip_none` is for an optional field: while it is `none` the key is absent (without the attribute an optional field is written as `null`), and when it has a value the field is written as usual. Decoding reads an absent key as `none` either way. `@skip_none` goes with `@rename` in either order: `@skip_none @rename("type") kind: str?`. The field's type has to be optional where it is declared (an alias of `X?` counts); a field of a generic struct whose type is a type parameter, `@skip_none v: T`, is refused even if `T` is an optional type where the struct is used.
 
+## Unknown keys
+
+`json.decode[T]` drops a key that `T` has no field for, so that a document can carry more than a program reads. For a config file that is a trap: a misspelt `timout` is lost, and the field keeps its default. `json.decode_strict[T]` is the same call that refuses such a key, in a struct or in the named fields of an enum variant, with the place and the key it may be a typo of. `toml.decode_strict[T]` does the same for TOML.
+
+```colibri
+import json
+
+struct Config {
+    timeout: float = 1.0
+    retries: int = 3
+}
+
+fn main() {
+    let text = r"""{"timout": 5, "retries": 2}"""
+    print(json.decode[Config](text))
+    print(json.decode_strict[Config](text))
+}
+```
+
+```output
+ok(Config { timeout: 1.0, retries: 2 })
+err(json: at `$`: unknown key `timout` for `Config` (did you mean `timeout`?))
+```
+
 ## A schema for a type
 
 `json.schema[T]()` is the JSON Schema (draft 2020-12) of the JSON that `json.encode` writes for a `T` and `json.decode[T]` reads, as a `json.Value`. A program that asks a model or a service for JSON hands it the schema, then decodes the answer into `T`. A struct is an object with `"required"` fields and `"additionalProperties": false`; a field is required unless it is optional (`T?`) or has a default; `@rename` gives the key, `@skip` leaves the field out, and `@describe("text")` is its `"description"`. A type that contains itself is written once under `"$defs"` and referred to by `"$ref"`.
@@ -291,6 +315,14 @@ fn decode[T](text: str) -> Result[T]
 ```
 
 Reads JSON text as a value of the type `T`: `json.decode[Config](text)`. A field that is missing is `none` for an optional one and its default if it has one, and an error otherwise. `T` may be a type parameter of the generic function that calls `decode`: `fn read[T](text: str) -> Result[T] => json.decode[T](text)` reads the type its caller chose, `read[Config](text)`, however many generic functions, methods, closures or function values are between the two. Only a method that an interface calls (`impl Loader for Holder[T]`, or through a value of the interface) has no caller to learn `T` from, and `decode[T]` there is an error.
+
+### `decode_strict`
+
+```text
+fn decode_strict[T](text: str) -> Result[T]
+```
+
+Like `decode`, but a key that the type does not have is an `Error.Mismatch` instead of being dropped, so a misspelt key in a config file is found: `json.decode_strict[Config](text)`. The error gives the key, the place (`$.server`, `$.items[2]`), and the key it may be a typo of, or the keys the type has. A key counts as known under its `@rename` name, and a `@skip` field has none. The keys of a `Map` and the content of a `json.Value` field are not checked.
 
 ### `schema`
 

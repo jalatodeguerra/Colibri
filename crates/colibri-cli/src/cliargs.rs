@@ -27,6 +27,15 @@ pub struct BuildFlags {
     pub native: Option<NativeArg>,
 }
 
+/// `--deny-warnings` of `check`, `run` and `test`.
+#[derive(clap::Args, Clone, Copy, Debug, Default)]
+pub struct DenyFlag {
+    /// Treat warnings as errors: they are printed as usual, and then the command exits with 1
+    /// (`run` and `test` do so before any code of the program runs)
+    #[arg(long)]
+    pub deny_warnings: bool,
+}
+
 /// The values of `--native`.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeArg {
@@ -130,6 +139,8 @@ pub struct RunArgs {
     #[arg(long, conflicts_with = "watch")]
     pub profile_rc: bool,
     #[command(flatten)]
+    pub deny: DenyFlag,
+    #[command(flatten)]
     pub build: BuildFlags,
     #[command(flatten)]
     pub deps: DepFlags,
@@ -181,6 +192,8 @@ pub struct TestArgs {
     /// the cleanup of a panic
     #[arg(long)]
     pub profile_rc: bool,
+    #[command(flatten)]
+    pub deny: DenyFlag,
     #[command(flatten)]
     pub build: BuildFlags,
     #[command(flatten)]

@@ -1398,3 +1398,83 @@ fn clean_refuses_to_run_outside_a_project_and_leaves_dot_colibri_alone() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+const WARNS: &str = "fn main() {\n    let x = 1\n    let x = x + 1\n    print(x)\n}\ntest \"t\" {\n    assert(true)\n}\n";
+const SILENCED: &str = "@allow(shadowed_binding)\nfn main() {\n    let x = 1\n    let x = x + 1\n    print(x)\n}\ntest \"t\" {\n    assert(true)\n}\n";
+
+#[test]
+fn deny_warnings_makes_check_fail_on_a_warning() {
+    let warns = temp_file("deny_check.colibri", WARNS);
+    let out = colibri(&["check", "--deny-warnings", warns.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("shadows an earlier binding"), "{stderr}");
+    assert!(stderr.contains("--deny-warnings"), "{stderr}");
+
+    // Without the flag the same program is fine, and so is a program with nothing to warn of.
+    let out = colibri(&["check", warns.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    let silenced = temp_file("deny_check_silenced.colibri", SILENCED);
+    let out = colibri(&["check", "--deny-warnings", silenced.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty(), "{:?}", out.stderr);
+}
+
+#[test]
+fn deny_warnings_stops_run_before_the_program_starts() {
+    let warns = temp_file("deny_run.colibri", WARNS);
+    let out = colibri(&["run", "--deny-warnings", warns.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty(), "the program ran: {:?}", out.stdout);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--deny-warnings"));
+
+    // The initialisers of module-level values and a script's statements run inside the load:
+    // they do not run either.
+    let init = temp_file(
+        "deny_run_init.colibri",
+        "let g = side()\nfn side() -> int {\n    print(\"init ran\")\n    return 1\n}\nfn main() {\n    let unused = 1\n    print(g)\n}\n",
+    );
+    let out = colibri(&["run", "--deny-warnings", init.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty(), "the program ran: {:?}", out.stdout);
+    let script = temp_file(
+        "deny_run_script.colibri",
+        "print(\"script ran\")\nfn f() {\n    let unused = 1\n}\nf()\n",
+    );
+    let out = colibri(&["run", "--deny-warnings", script.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty(), "the script ran: {:?}", out.stdout);
+
+    let silenced = temp_file("deny_run_silenced.colibri", SILENCED);
+    let out = colibri(&["run", "--deny-warnings", silenced.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "2\n");
+}
+
+#[test]
+fn deny_warnings_is_refused_with_watch() {
+    // Watch mode reloads into a running program, so the flag could not stop it before it starts.
+    let warns = temp_file("deny_watch.colibri", WARNS);
+    let out = colibri(&["run", "--watch", "--deny-warnings", warns.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty(), "the program ran: {:?}", out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("--deny-warnings") && err.contains("--watch"),
+        "{err}"
+    );
+}
+
+#[test]
+fn deny_warnings_stops_test_before_the_tests_run() {
+    let warns = temp_file("deny_test.colibri", WARNS);
+    let out = colibri(&["test", "--deny-warnings", warns.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("passed"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--deny-warnings"));
+
+    let silenced = temp_file("deny_test_silenced.colibri", SILENCED);
+    let out = colibri(&["test", "--deny-warnings", silenced.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+}

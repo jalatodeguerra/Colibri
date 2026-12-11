@@ -45,6 +45,24 @@ pub const STACK_SIZE: usize = 256 * 1024 * 1024;
 /// program.
 pub const NATIVE_STACK_BUDGET: usize = STACK_SIZE - 16 * 1024 * 1024;
 
+static DENY_WARNINGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets whether a warning ends `check`, `run` and `test` with exit code 1 (`--deny-warnings`).
+pub fn set_deny_warnings(deny: bool) {
+    DENY_WARNINGS.store(deny, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `--deny-warnings` was given.
+pub fn deny_warnings() -> bool {
+    DENY_WARNINGS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Says why a command stops for warnings it was told to deny.
+pub fn say_warnings_denied(count: usize) {
+    let plural = if count == 1 { "" } else { "s" };
+    eprintln!("error: {count} warning{plural} (`--deny-warnings` is set)");
+}
+
 static BUILD_CFG: std::sync::OnceLock<colibri_runtime::BuildCfg> = std::sync::OnceLock::new();
 
 /// Sets what `@when` conditions are decided with for this process (`--feature`, `--release`,

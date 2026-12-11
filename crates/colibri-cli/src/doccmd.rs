@@ -54,7 +54,7 @@ const SUMMARIES: &[(&str, &str)] = &[
     ),
     (
         "hash",
-        "SHA-256 and HMAC-SHA-256 digests of `Bytes`, and `constant_time_eq`.",
+        "SHA-256 and HMAC-SHA-256 digests of `Bytes`, an incremental `Sha256` hasher, and `constant_time_eq`.",
     ),
     (
         "hex",
@@ -532,6 +532,30 @@ greeting
 ```
 
 `@skip` leaves a field out of the JSON altogether. `@skip_none` is for an optional field: while it is `none` the key is absent (without the attribute an optional field is written as `null`), and when it has a value the field is written as usual. Decoding reads an absent key as `none` either way. `@skip_none` goes with `@rename` in either order: `@skip_none @rename("type") kind: str?`. The field's type has to be optional where it is declared (an alias of `X?` counts); a field of a generic struct whose type is a type parameter, `@skip_none v: T`, is refused even if `T` is an optional type where the struct is used.
+
+## Unknown keys
+
+`json.decode[T]` drops a key that `T` has no field for, so that a document can carry more than a program reads. For a config file that is a trap: a misspelt `timout` is lost, and the field keeps its default. `json.decode_strict[T]` is the same call that refuses such a key, in a struct or in the named fields of an enum variant, with the place and the key it may be a typo of. `toml.decode_strict[T]` does the same for TOML.
+
+```colibri
+import json
+
+struct Config {
+    timeout: float = 1.0
+    retries: int = 3
+}
+
+fn main() {
+    let text = r"""{"timout": 5, "retries": 2}"""
+    print(json.decode[Config](text))
+    print(json.decode_strict[Config](text))
+}
+```
+
+```output
+ok(Config { timeout: 1.0, retries: 2 })
+err(json: at `$`: unknown key `timout` for `Config` (did you mean `timeout`?))
+```
 
 ## A schema for a type
 

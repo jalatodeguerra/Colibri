@@ -1,0 +1,2 @@
+struct S { _: int }  // error: expected a field name, found `_`
+fn main() {}

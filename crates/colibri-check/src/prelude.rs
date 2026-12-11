@@ -730,6 +730,25 @@ fn assert_err[T, E](result: Result[T, E], message: str = "") -> E {
         err(e) => return e
     }
 }
+fn assert_panics(f: fn(), message: str = "") -> str {
+    let outcome = (go f()).join_result()
+    match outcome {
+        ok(_) => {
+            if message == "" {
+                panic("assertion failed: expected a panic, but the function returned")
+            }
+            panic("{message}: expected a panic, but the function returned")
+        }
+        err(e) => {
+            // The error reads "the coroutine `<name>` panicked: <message>".
+            let text = e.message()
+            match text.split_once("panicked: ") {
+                some((_, panic_message)) => return panic_message
+                none => return text
+            }
+        }
+    }
+}
 fn assert_near(actual: float, expected: float, eps: float = 0.000001, message: str = "") {
     if !(eps >= 0.0) || !((actual - expected).abs() <= eps) {
         if message == "" {

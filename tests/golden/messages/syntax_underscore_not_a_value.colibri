@@ -1,0 +1,2 @@
+fn f(_: int) -> int => _  // error: `_` cannot be used as a value // help: `_` only works in patterns, where it matches anything
+fn main() { print(f(1)) }

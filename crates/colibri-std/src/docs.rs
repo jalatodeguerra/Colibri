@@ -524,7 +524,7 @@ const TIME: Table = &[
     ),
     (
         "sleep",
-        "Holds the whole thread for `seconds`. In a coroutine use `wait`, which lets the others run. Not part of a web build.",
+        "Holds the whole thread for `seconds`. In a coroutine use `wait`, which lets the others run. A thread task that sleeps here does not hold up the end of the program: the sleep ends within a fraction of a second after `main` has returned. Not part of a web build.",
     ),
 ];
 
@@ -679,6 +679,10 @@ const JSON: Table = &[
     (
         "decode",
         "Reads JSON text as a value of the type `T`: `json.decode[Config](text)`. A field that is missing is `none` for an optional one and its default if it has one, and an error otherwise. `T` may be a type parameter of the generic function that calls `decode`: `fn read[T](text: str) -> Result[T] => json.decode[T](text)` reads the type its caller chose, `read[Config](text)`, however many generic functions, methods, closures or function values are between the two. Only a method that an interface calls (`impl Loader for Holder[T]`, or through a value of the interface) has no caller to learn `T` from, and `decode[T]` there is an error.",
+    ),
+    (
+        "decode_strict",
+        "Like `decode`, but a key that the type does not have is an `Error.Mismatch` instead of being dropped, so a misspelt key in a config file is found: `json.decode_strict[Config](text)`. The error gives the key, the place (`$.server`, `$.items[2]`), and the key it may be a typo of, or the keys the type has. A key counts as known under its `@rename` name, and a `@skip` field has none. The keys of a `Map` and the content of a `json.Value` field are not checked.",
     ),
 ];
 
@@ -1292,7 +1296,7 @@ const PROCESS: Table = &[
     ),
     (
         "run",
-        "Runs the program with its arguments and waits for it, collecting its output. Inside a coroutine only that coroutine waits, and cancelling it kills the program (only the program itself, unless `Options.group` is set, see `run_with`). A coroutine that still waits in `run` when `main` returns keeps this program alive until that program ends (a thread task blocked in `run` does too, which is a known limitation). No shell reads the arguments. Text that is not UTF-8 is replaced; `run_bytes` keeps it.",
+        "Runs the program with its arguments and waits for it, collecting its output. Inside a coroutine only that coroutine waits, and cancelling it kills the program (only the program itself, unless `Options.group` is set, see `run_with`). A coroutine that still waits in `run` when `main` returns keeps this program alive until that program ends (a thread task blocked in `run` does not: when the program ends, the task is stopped and the program it waits for is killed). No shell reads the arguments. Text that is not UTF-8 is replaced; `run_bytes` keeps it.",
     ),
     ("run_with", "Like `run`, with `Options`."),
     (
@@ -1628,6 +1632,20 @@ const HEX: Table = &[
 ];
 
 const HASH: Table = &[
+    (
+        "Sha256",
+        "An incremental SHA-256: feed it pieces with `update` and ask for the digest with `finish`, so a file of any size is hashed with a buffer of one piece. The digest is the one `sha256` gives for all the pieces joined.",
+    ),
+    ("Sha256.new", "A hasher that has seen no bytes yet."),
+    ("Sha256.update", "Adds `data` to what is hashed."),
+    (
+        "Sha256.finish",
+        "The digest of everything added so far, 32 bytes. The hasher is not changed: it can take more bytes, and `finish` again gives the digest of all of them.",
+    ),
+    (
+        "Sha256.finish_hex",
+        "The digest as 64 lower-case hexadecimal digits.",
+    ),
     ("sha256", "The SHA-256 digest of `data`, 32 bytes."),
     (
         "sha256_hex",
@@ -1704,6 +1722,10 @@ const TOML: Table = &[
     (
         "decode",
         "Reads TOML text as a value of the type `T`, with the rules of `json.decode`: `toml.decode[Config](text)`.",
+    ),
+    (
+        "decode_strict",
+        "Like `decode`, but a key that the type does not have is an `Error.Mismatch` instead of being ignored, as for `json.decode_strict`: `toml.decode_strict[Config](text)`.",
     ),
     (
         "encode",

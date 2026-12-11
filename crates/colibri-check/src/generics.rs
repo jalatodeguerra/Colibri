@@ -187,7 +187,7 @@ impl Checker<'_> {
             }
         }
         for p in &decl.params {
-            if params.iter().any(|q| q.name == p.name.name) {
+            if p.name.name != "_" && params.iter().any(|q| q.name == p.name.name) {
                 self.report(Diagnostic::error(
                     format!("the parameter `{}` is declared more than once", p.name.name),
                     p.name.span,

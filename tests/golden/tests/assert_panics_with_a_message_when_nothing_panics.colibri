@@ -1,0 +1,4 @@
+fn fine(n: int) -> int => n
+fn main() {
+    assert_panics(fn() { fine(1) }, "fine(1) must panic") // panic: fine(1) must panic: expected a panic, but the function returned
+}

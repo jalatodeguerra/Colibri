@@ -64,9 +64,19 @@ formatted by a test.
 `colibri check` reads and type-checks a program, with every module and dependency, and runs
 nothing. It is fast and has no effects, so run it as often as you like. It prints every error it
 finds, with the place and often a hint, and exits with 1 if there was one. Warnings are printed
-too and do not change the exit code. The ones you will meet are an `unused mut` (a `let mut` or
-`mut` parameter that is never assigned), an unused variable, code that can never run, a `Result`
-that was dropped, and a use of something marked `@deprecated`.
+too and do not change the exit code, unless you ask for it with `--deny-warnings`. The ones you
+will meet are an `unused mut` (a `let mut` or `mut` parameter that is never assigned), an unused
+variable, code that can never run, a `Result` that was dropped, and a use of something marked
+`@deprecated`.
+
+Each warning has a name that it shows in a note (`unused_variable`, `unused_mut`, `unused_import`,
+`unused_value`, `unused_result`, `unreachable_code`, `unreachable_arm`, `shadowed_binding`,
+`deprecated`), and `@allow(name)` on a function, method, `impl`, type or `import` silences that
+warning inside it (see [the tour](tour.md#conditional-code-and-deprecation)). `colibri check
+--deny-warnings` prints the warnings as usual and then exits with 1 if any is left, which is what a
+CI job wants; `colibri run` and `colibri test` take the same flag and stop with 1 before any code
+of the program, or any test, has run. `colibri run --watch` refuses the flag, since it reloads
+into a program that is already running.
 
 ```colibri
 fn average(xs: List[int]) -> float? {

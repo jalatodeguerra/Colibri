@@ -107,6 +107,10 @@ pub fn run_with(options: &Options, extra: ExtraOptions) -> ExitCode {
     let warnings = vm.render_warnings(stderr_color);
     if !warnings.is_empty() {
         eprint!("{warnings}");
+        if crate::deny_warnings() {
+            crate::say_warnings_denied(vm.warnings().len());
+            return ExitCode::from(1);
+        }
     }
     vm.set_instruction_budget((options.budget > 0).then_some(options.budget));
 

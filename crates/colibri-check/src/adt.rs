@@ -832,6 +832,13 @@ impl FnCtx<'_, '_> {
             return self.error_expr(span);
         }
         let defaults = self.ck.type_extra[id.0 as usize].defaults.clone();
+        // The type parameters of the struct mean the types of this literal in a default.
+        let default_scope: Vec<(String, Ty)> = self.ck.type_extra[id.0 as usize]
+            .generics
+            .iter()
+            .map(|g| g.name.clone())
+            .zip(targs.iter().cloned())
+            .collect();
         let owner_mod = self.ck.type_extra[id.0 as usize].module.unwrap_or(BASE);
         let mut given: Vec<Option<Bound>> = decls.iter().map(|_| None).collect();
         let mut ok = true;
@@ -921,7 +928,13 @@ impl FnCtx<'_, '_> {
                 (Some(b), _) => bound.push(b),
                 (None, Some(default)) if decls[i].weak => {
                     let wanted = Ty::Option(Box::new(decls[i].ty.clone()));
-                    let value = self.check_default_at_call(default, &wanted, span, owner_mod);
+                    let value = self.check_default_at_call(
+                        default,
+                        &wanted,
+                        span,
+                        owner_mod,
+                        &default_scope,
+                    );
                     let expr = self.mk(
                         hir::ExprKind::ToWeak(Box::new(value)),
                         decls[i].ty.clone(),
@@ -930,7 +943,13 @@ impl FnCtx<'_, '_> {
                     bound.push(Bound { expr, source: None });
                 }
                 (None, Some(default)) => {
-                    let expr = self.check_default_at_call(default, &decls[i].ty, span, owner_mod);
+                    let expr = self.check_default_at_call(
+                        default,
+                        &decls[i].ty,
+                        span,
+                        owner_mod,
+                        &default_scope,
+                    );
                     bound.push(Bound { expr, source: None });
                 }
                 // A weak field that is not mentioned starts out empty (DESIGN §7.2: the

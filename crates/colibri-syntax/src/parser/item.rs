@@ -371,7 +371,16 @@ impl Parser<'_> {
         } else if !mutable && self.at(&TokenKind::Var) {
             self.bump();
         }
-        let name = self.expect_ident("a parameter name")?;
+        // `_` names a parameter that is never read; any number of them are allowed.
+        let name = if self.at(&TokenKind::Underscore) {
+            let span = self.bump().span;
+            Ident {
+                name: "_".to_string(),
+                span,
+            }
+        } else {
+            self.expect_ident("a parameter name")?
+        };
         let ty = if self.eat(&TokenKind::Colon) {
             Some(self.parse_type()?)
         } else {

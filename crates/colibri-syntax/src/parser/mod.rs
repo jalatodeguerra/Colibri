@@ -364,6 +364,7 @@ impl<'a> Parser<'a> {
             TokenKind::Str(_) => "string literal".to_string(),
             TokenKind::Label(name) => format!("label `'{name}`"),
             TokenKind::Error => "an invalid token".to_string(),
+            TokenKind::Underscore => "`_`".to_string(),
             kind if is_keyword(kind) => {
                 format!("keyword `{}`", kind.fixed_text().unwrap_or_default())
             }

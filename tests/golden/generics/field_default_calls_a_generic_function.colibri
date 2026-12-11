@@ -1,0 +1,37 @@
+// A default value of a generic struct's field may name the struct's type parameters, and call
+// generic functions with them: it means the types of the literal that leaves the field out.
+fn empty[T]() -> List[T] => []
+
+struct Wrap[T] {
+    name: str,
+    items: List[T] = empty[T](),
+}
+
+struct Pair[A, B] {
+    a: List[A] = empty[A](),
+    b: List[B] = empty[B](),
+    tag: str = "p",
+}
+
+struct Outer[T] {
+    inner: Pair[T, int] = Pair[T, int] {},
+    n: int = 1,
+}
+
+fn main() {
+    let w = Wrap[int] { name: "a" }
+    print(w)
+    let v = Wrap[str] { name: "b" }
+    v.items.push("x")
+    print(v)
+    print(Pair[str, float] {})
+    print(Outer[bool] {})
+    // The type may also come from where the literal is used.
+    let inferred: Wrap[float] = Wrap { name: "c" }
+    print(inferred.items.len())
+}
+// expect: Wrap { name: "a", items: [] }
+// expect: Wrap { name: "b", items: ["x"] }
+// expect: Pair { a: [], b: [], tag: "p" }
+// expect: Outer { inner: Pair { a: [], b: [], tag: "p" }, n: 1 }
+// expect: 0

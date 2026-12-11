@@ -123,7 +123,6 @@ pub fn run_with(
     let color = io::stderr().is_terminal();
     // Warnings are printed once the program has checked and before any of its code runs:
     // its top level may run for a long time.
-    vm.on_warnings(move |report| eprint!("{}", report.render(color)));
     if rc {
         // Before the load: the counting is part of the code that gets compiled.
         profilecmd::start_rc(vm);
@@ -131,6 +130,17 @@ pub fn run_with(
     if let Some(options) = profile {
         profilecmd::start(vm, options);
     }
+    let deny = crate::deny_warnings();
+    vm.on_warnings(move |report| {
+        eprint!("{}", report.render(color));
+        // The hook runs after the check and before any code of the program: the initialisers
+        // of its modules and the statements of a script run inside the load, so the stop for
+        // `--deny-warnings` cannot wait for the load to return.
+        if deny {
+            crate::say_warnings_denied(report.diagnostics.len());
+            std::process::exit(1);
+        }
+    });
     let loaded = vm.load_path(file);
     finish_run(vm, loaded, leaks, profile, rc, color)
 }

@@ -10,6 +10,7 @@
 //!   field names, `@rename`, `@skip`, defaults, `Option`, enums (a variant with data is a table
 //!   with one key) and `json.Value` fields work the same, and a date or time reads into a
 //!   `str`. A key that is not a field of the struct is ignored.
+//! - `toml.decode_strict[T](text) -> Result[T]`: the same, but such a key is a `Mismatch`.
 //! - `toml.encode(value) -> Result[str]` and `toml.pretty(value)`: a struct, a `Map[str, V]` or a
 //!   `json.Value` table as a TOML document. The value is first written the way `json.encode`
 //!   writes it (the same `@rename`, `@skip`, `@skip_none`, enums and `json.Value`), then the
@@ -194,21 +195,23 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         ["value"],
         |cx: &mut Ctx, value: colibri_runtime::Value| write(cx, &value, true),
     ))?;
-    m.register_fn_named("decode", ["text"], |cx: &mut Ctx, text: String| {
-        cx.reserve_memory(text.len().saturating_mul(4));
-        let tree = read(&text)?;
-        decode_tree(cx, &tree).map_err(|(unsupported, m)| {
-            let m = m
-                .replacen("json:", "toml:", 1)
-                .replace("json works", "toml works");
-            if unsupported {
-                Kind::Unsupported.error(m)
-            } else {
-                Kind::Mismatch.error(m)
-            }
-        })
-    })?
-    .typed()?;
+    for (name, strict) in [("decode", false), ("decode_strict", true)] {
+        m.register_fn_named(name, ["text"], move |cx: &mut Ctx, text: String| {
+            cx.reserve_memory(text.len().saturating_mul(4));
+            let tree = read(&text)?;
+            decode_tree(cx, &tree, strict).map_err(|(unsupported, m)| {
+                let m = m
+                    .replacen("json:", "toml:", 1)
+                    .replace("json works", "toml works");
+                if unsupported {
+                    Kind::Unsupported.error(m)
+                } else {
+                    Kind::Mismatch.error(m)
+                }
+            })
+        })?
+        .typed()?;
+    }
     Ok(())
 }
 

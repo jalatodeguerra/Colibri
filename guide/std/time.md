@@ -46,6 +46,6 @@ Needs the `clock` capability.
 fn sleep(seconds: float)
 ```
 
-Holds the whole thread for `seconds`. In a coroutine use `wait`, which lets the others run. Not part of a web build.
+Holds the whole thread for `seconds`. In a coroutine use `wait`, which lets the others run. A thread task that sleeps here does not hold up the end of the program: the sleep ends within a fraction of a second after `main` has returned. Not part of a web build.
 
 Needs the `os` capability.

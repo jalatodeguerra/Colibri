@@ -1,0 +1,7 @@
+// A program's own `assert_panics` takes the place of the prelude's, like `assert_ne` does.
+fn assert_panics(a: int) -> int { return a * 5 }
+
+fn main() {
+    print(assert_panics(3))
+}
+// expect: 15

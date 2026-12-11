@@ -119,7 +119,7 @@ pub fn read_config(file: FileId, text: &str, name: &str) -> Config {
             error.labels.retain(|(s, _)| !has_at(s.start as usize));
             Config {
                 display: mask_lines_with_at(text),
-                tables: Err(vec![error]),
+                tables: Err(vec![*error]),
                 credentials: Vec::new(),
             }
         }
@@ -233,7 +233,7 @@ const MAX_DEPTH: usize = 64;
 /// (`fixed`, made with [`Parser::fixed`] or [`Parser::quoting`]) and perhaps a detail quoted from it (the character found, a key, a table path).
 /// When the line of the error cannot be shown, only `fixed` is said.
 struct PErr {
-    diag: Diagnostic,
+    diag: Box<Diagnostic>,
     /// The message without what it quotes. `None` is a message not built apart (a
     /// `Diagnostic` made some other way): it is taken to quote, and not said.
     fixed: Option<String>,
@@ -254,7 +254,7 @@ fn parse_named(file: FileId, text: &str, name: &str) -> Result<Vec<Table>, PErr>
 
 #[cfg(test)]
 fn parse(file: FileId, text: &str) -> Result<Vec<Table>, Diagnostic> {
-    parse_named(file, text, "colibri.toml").map_err(|e| e.diag)
+    parse_named(file, text, "colibri.toml").map_err(|e| *e.diag)
 }
 
 struct Parser<'a> {
@@ -302,7 +302,7 @@ impl Parser<'_> {
 
     fn fixed_at(&self, message: &str, span: Span) -> PErr {
         PErr {
-            diag: Diagnostic::error(message, span),
+            diag: Box::new(Diagnostic::error(message, span)),
             fixed: Some(message.to_string()),
         }
     }
@@ -311,7 +311,7 @@ impl Parser<'_> {
     /// `fixed`.
     fn quoting(&self, message: impl Into<String>, fixed: &str) -> PErr {
         PErr {
-            diag: Diagnostic::error(message, self.here()),
+            diag: Box::new(Diagnostic::error(message, self.here())),
             fixed: Some(fixed.to_string()),
         }
     }
@@ -369,13 +369,13 @@ impl Parser<'_> {
                     let table = self.header()?;
                     if !paths.insert(table.path.clone()) {
                         return Err(PErr {
-                            diag: Diagnostic::error(
+                            diag: Box::new(Diagnostic::error(
                                 format!(
                                     "the table `[{}]` is defined more than once",
                                     table.path.join(".")
                                 ),
                                 table.span,
-                            ),
+                            )),
                             fixed: Some("a table is defined more than once".to_string()),
                         });
                     }
@@ -672,11 +672,13 @@ impl Parser<'_> {
 /// The error for `entry`, whose key was defined before at `first`.
 fn duplicate_key(entry: &Entry, first: Span) -> PErr {
     PErr {
-        diag: Diagnostic::error(
-            format!("the key `{}` is defined more than once", entry.key),
-            entry.key_span,
-        )
-        .with_label(first, "first defined here"),
+        diag: Box::new(
+            Diagnostic::error(
+                format!("the key `{}` is defined more than once", entry.key),
+                entry.key_span,
+            )
+            .with_label(first, "first defined here"),
+        ),
         fixed: Some("a key is defined more than once".to_string()),
     }
 }

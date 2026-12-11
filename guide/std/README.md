@@ -13,7 +13,7 @@ One page for each module of the standard library. A page lists the constants, ty
 | [`datetime`](datetime.md) | Dates, times and their formatting. | Rust | `clock` (some functions) |
 | [`fs`](fs.md) | Files and folders: whole-file reads and writes, listing, metadata, and `File` handles that read or write piece by piece. The whole-file functions hold the thread until they finish and give other coroutines no turn; the methods of `File` wait without blocking. | Rust | `fs` |
 | [`gzip`](gzip.md) | gzip compression and decompression of `Bytes` and of files. The decompressing functions stop at a limit on the size of the result (256 MiB, or the `max_bytes` of the `_up_to` form), so a small file that expands without bound is `gzip.Error.TooLarge`. The functions on files need `fs`; those on `Bytes` need nothing. | Rust | `fs` (some functions) |
-| [`hash`](hash.md) | SHA-256 and HMAC-SHA-256 digests of `Bytes`, and `constant_time_eq`. | Rust | nothing |
+| [`hash`](hash.md) | SHA-256 and HMAC-SHA-256 digests of `Bytes`, an incremental `Sha256` hasher, and `constant_time_eq`. | Rust | nothing |
 | [`hex`](hex.md) | Hexadecimal encoding and decoding of text and of `Bytes`. | Rust | nothing |
 | [`http`](http.md) | A blocking HTTP client that does not block other coroutines. | Rust | `net` |
 | [`httpd`](httpd.md) | An HTTP/1.1 server written in Colibri on top of `net`: a router, request bodies, streamed responses, limits and timeouts, and a graceful stop. | Colibri | `clock`, `net` (to import) |

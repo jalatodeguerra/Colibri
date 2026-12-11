@@ -1,0 +1,26 @@
+// `_` names a parameter that is never read. Any number of them are allowed, in functions,
+// methods, closures and interface implementations.
+struct S { x: int }
+impl S {
+    fn pick(self, _: int, _: str) -> int => self.x
+}
+interface Visit { fn visit(self, _: int) -> int }
+impl Visit for S {
+    fn visit(self, _: int) -> int => self.x * 2
+}
+fn first(a: int, _: int, _: int) -> int => a
+fn main() {
+    print(first(1, 2, 3))
+    print([1, 2, 3].map(fn(_) => 0))
+    let g = fn(_: int, _: str) => 5
+    print(g(1, "a"))
+    print(S { x: 3 }.pick(1, "s"))
+    print(S { x: 4 }.visit(9))
+    print([10, 20].map(fn(_) { return 7 }))
+}
+// expect: 1
+// expect: [0, 0, 0]
+// expect: 5
+// expect: 3
+// expect: 8
+// expect: [7, 7]

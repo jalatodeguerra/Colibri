@@ -1,0 +1,25 @@
+// The default of a parameter of a generic function or method may name the type parameters, and
+// they mean the types of the call.
+fn empty[T]() -> List[T] => []
+
+fn count[T](xs: List[T] = empty[T](), extra: int = 3) -> int => xs.len() + extra
+
+struct Box[T] {
+    x: int,
+}
+
+impl[T] Box[T] {
+    fn total(self, xs: List[T] = empty[T](), extra: int = 2) -> int => self.x + xs.len() + extra
+}
+
+fn main() {
+    print(count[int]())
+    print(count([1, 2]))
+    let b = Box[str] { x: 10 }
+    print(b.total())
+    print(b.total(["a", "b", "c"]))
+}
+// expect: 3
+// expect: 5
+// expect: 12
+// expect: 15

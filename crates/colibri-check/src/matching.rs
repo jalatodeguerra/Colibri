@@ -150,7 +150,8 @@ impl FnCtx<'_, '_> {
         for span in spans {
             self.ck.report(
                 Diagnostic::warning("this arm can never run", span)
-                    .with_hint("the arms above already match every value it could match; remove it or reorder the arms"),
+                    .with_hint("the arms above already match every value it could match; remove it or reorder the arms")
+                    .with_lint("unreachable_arm"),
             );
         }
         if analysis.gave_up {

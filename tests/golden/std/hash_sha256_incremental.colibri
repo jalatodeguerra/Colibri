@@ -1,0 +1,60 @@
+// caps: fs
+import fs
+import hash
+import path
+
+// The digest of a file, read in pieces of 4 bytes.
+fn file_digest(file: str) -> Result[str] {
+    let h = hash.Sha256.new()
+    let f = fs.open(file)?
+    while true {
+        let piece = f.read(4)?
+        if piece.len() == 0 {
+            break
+        }
+        h.update(piece)
+    }
+    f.close()?
+    return ok(h.finish_hex())
+}
+
+fn main() -> Result[()] {
+    // Pieces of any size give the digest of the whole.
+    let h = hash.Sha256.new()
+    print(h.finish_hex())
+    h.update("a".to_bytes())
+    h.update("".to_bytes())
+    h.update("bc".to_bytes())
+    print(h.finish_hex())
+    print(h.finish_hex() == hash.sha256_hex("abc".to_bytes()))
+
+    // `finish` does not end the hasher.
+    h.update("d".to_bytes())
+    print(h.finish_hex() == hash.sha256_hex("abcd".to_bytes()))
+    print(h.finish().len())
+
+    // Many pieces that straddle the 64-byte blocks: one million 'a'.
+    let big = hash.Sha256.new()
+    let piece = "a".repeat(999).to_bytes()
+    for _ in 0..1001 {
+        big.update(piece)
+    }
+    big.update("a".to_bytes())
+    print(big.finish_hex())
+
+    // A file read piece by piece.
+    let dir = fs.make_temp_dir("hash-")?
+    let file = path.join(dir, "data.txt")
+    fs.write(file, "The quick brown fox jumps over the lazy dog")?
+    print(file_digest(file)?)
+    fs.remove_tree(dir)?
+    return ok(())
+}
+
+// expect: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+// expect: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+// expect: true
+// expect: true
+// expect: 32
+// expect: cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0
+// expect: d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592

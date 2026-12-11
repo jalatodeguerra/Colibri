@@ -119,10 +119,12 @@ failed: the task `<closure in main>` panicked: division by zero
 `none` if not, without waiting. A result can be taken once. Dropping a `Task` without joining it
 **detaches** it: it carries on, and its result is thrown away. There is no `cancel`, and a task
 that has not ended when the program ends is stopped. (Stopping means that the task ends at its next
-safepoint, so a task that is inside a call that cannot be interrupted, such as `wait`, `time.sleep`,
-a subprocess it waits for (`process.run`) or a host function that blocks, is waited for when the
-program ends: a long wait belongs in a coroutine, which `cancel()` can end, or in a call that sleeps
-in short steps.)
+safepoint, or at once when it waits: a task in `wait`, in `time.sleep`, in a channel or `join`, or
+in a subprocess it waits for (`process.run`, which kills the program) is ended as soon as `main` has
+returned, within a fraction of a second, and the program exits. What cannot be interrupted is a
+host function that blocks on the outside world, such as a read from standard input: the program
+waits for it to return. A task that is stuck there belongs in a coroutine, which `cancel()` can
+end.)
 
 A task reads the same standard input as `main`: `io.read_line()` in a task takes the next line
 of the process's input, suspends only the coroutine that asks (the rest of the task goes on), and

@@ -146,7 +146,7 @@ fn positional(words: &[String], with_values: &[String]) -> Vec<String> {
 }
 
 /// The edit distance of two words (insert, delete or change one letter).
-fn distance(a: &str, b: &str) -> usize {
+pub(crate) fn distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut row: Vec<usize> = (0..=b.len()).collect();
     for (i, ca) in a.chars().enumerate() {

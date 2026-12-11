@@ -64,6 +64,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
     /// Decides what had to wait for the body's types: type arguments that were never fixed,
     /// then the bounds the body relies on.
     fn settle(&mut self) {
+        self.infer_from_bounds();
         for ret in std::mem::take(&mut self.diverging_rets) {
             if matches!(self.infer.shallow(&ret), Ty::Infer(_)) {
                 let _ = self.infer.unify(&ret, &Ty::Unit);
@@ -74,16 +75,24 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             for (arg, name) in call.args.iter().zip(&call.names) {
                 let (_, unresolved) = self.infer.finalize(arg);
                 if unresolved && self.ck.error_count() == self.errors_at_start {
-                    let others: Vec<&str> = call.names.iter().map(String::as_str).collect();
-                    let example = vec!["int"; others.len()].join(", ");
+                    // The type arguments the call can be written with: the ones that are
+                    // known as they are, `<T>` where the caller has to choose.
+                    let mut shown = Vec::new();
+                    for (a, n) in call.args.iter().zip(&call.names).skip(call.skip) {
+                        shown.push(match self.infer.finalize(a) {
+                            (ty, false) => ty.render(&self.ck.types),
+                            _ => format!("<{n}>"),
+                        });
+                    }
                     self.ck.report(
                         Diagnostic::error(
                             format!("cannot infer `{name}` in the call to `{}`", call.func),
                             call.span,
                         )
                         .with_hint(format!(
-                            "write the type explicitly, like `{}[{example}](...)`, or annotate the result",
-                            call.func
+                            "`{name}` is fixed by neither the arguments nor how the result is used: write the type arguments explicitly, like `{}[{}](...)` with a type in place of `<{name}>`, or annotate the result",
+                            call.func,
+                            shown.join(", ")
                         )),
                     );
                     break;
@@ -96,12 +105,63 @@ impl<'c, 'a> FnCtx<'c, 'a> {
         let mut seen: HashSet<(Ty, crate::types::TypeId, Span)> = HashSet::new();
         for ob in obligations {
             let ty = self.infer.finalize(&ob.ty).0;
-            let args: Vec<Ty> = ob.args.iter().map(|a| self.infer.finalize(a).0).collect();
+            let mut args_open = false;
+            let args: Vec<Ty> = ob
+                .args
+                .iter()
+                .map(|a| {
+                    let (a, open) = self.infer.finalize(a);
+                    args_open |= open;
+                    a
+                })
+                .collect();
+            // An argument left open was reported already (`cannot infer`): do not blame the
+            // type for not implementing `Spans[{error}]` as well.
+            if args_open && self.ck.error_count() > self.errors_at_start {
+                continue;
+            }
             if !seen.insert((ty.clone(), ob.iface, ob.span)) {
                 continue;
             }
             self.ck.check_obligation(&Obligation { ty, args, ..ob });
         }
+    }
+
+    /// Fixes a type argument that only a bound mentions. In
+    /// `fn first_lo[T: Ord, S: Spans[T]](items: List[S]) -> T` no parameter has a `T`, but once
+    /// `S` is `Iv[int]` the bound `Iv[int]: Spans[T]` has one impl, and it says `T` is `int`.
+    /// Runs before the closures of a call are checked, when the call has its arguments, and
+    /// again when the body is settled.
+    pub(crate) fn infer_from_bounds(&mut self) {
+        let open = std::mem::take(&mut self.bounds_open);
+        let mut still_open = Vec::with_capacity(open.len());
+        for i in open {
+            let Some(ob) = self.obligations.get(i) else {
+                continue;
+            };
+            let iface = ob.iface;
+            let args: Vec<Ty> = ob.args.iter().map(|a| self.infer.shallow(a)).collect();
+            if !args.iter().any(|a| matches!(a, Ty::Infer(_))) {
+                continue;
+            }
+            let ty = self.infer.resolve(&ob.ty);
+            if matches!(ty, Ty::Infer(_)) {
+                still_open.push(i);
+                continue;
+            }
+            let wanted = self.ck.env().impl_iface_args(&ty, iface);
+            match wanted {
+                Some(wanted) if wanted.len() == args.len() => {
+                    for (have, want) in args.iter().zip(&wanted) {
+                        if matches!(have, Ty::Infer(_)) {
+                            let _ = self.infer.unify(have, want);
+                        }
+                    }
+                }
+                _ => still_open.push(i),
+            }
+        }
+        self.bounds_open = still_open;
     }
 
     fn settle_dyns(&mut self) {
@@ -363,14 +423,21 @@ impl<'c, 'a> FnCtx<'c, 'a> {
 
     /// Re-checks a default argument at a call site, in the callee's module-level scope, with
     /// its diagnostics already reported once.
+    ///
+    /// `scope` names the type parameters of what is called and the types the call gives them,
+    /// so that a default that writes `empty[T]()` means the `T` of this call.
     pub fn check_default_at_call(
         &mut self,
         default: &ast::Expr,
         ty: &Ty,
         call: Span,
         module: ModId,
+        scope: &[(String, Ty)],
     ) -> Expr {
         let floor = std::mem::replace(&mut self.scope_floor, self.scopes.len());
+        let scope_mark = self.ck.type_scope.len();
+        self.ck.type_scope.extend(scope.iter().cloned());
+        let muted_before = self.ck.muted_errors();
         self.ck.mute();
         let back = self.ck.enter_module(module);
         let mark = self.deps.len();
@@ -382,8 +449,19 @@ impl<'c, 'a> FnCtx<'c, 'a> {
         let ok = self.infer.coerce(&value.ty, ty).is_ok();
         self.ck.enter_module(back);
         self.ck.unmute();
+        self.ck.type_scope.truncate(scope_mark);
         self.scope_floor = floor;
         value.span = call;
-        if ok { value } else { self.error_expr(call) }
+        // The default was checked where it is written, so an error here is the checker's, not
+        // the program's. It is said, because the expression that is left has no type and the
+        // program would stop at run time with "unchecked expression".
+        if ok && self.ck.muted_errors() == muted_before {
+            return value;
+        }
+        // A default with a mistake of its own fails here too, and that mistake was reported
+        // where it is written: the program does not run, so this is said only when nothing
+        // else is (`Checker::report_default_failures`).
+        self.ck.default_failures.push(call);
+        self.error_expr(call)
     }
 }

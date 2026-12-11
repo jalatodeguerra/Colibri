@@ -5,6 +5,9 @@ use colibri_runtime::{Cap, Ctx, Error, Vm};
 use crate::config::State;
 use crate::{needs, plain};
 
+/// How long `time.sleep` in a thread task sleeps before it looks whether the program ended.
+const STOP_SLICE: f64 = 0.05;
+
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     let web = vm.state_mut::<State>().is_some_and(|s| s.web);
     let mut m = vm.std_module("time");
@@ -42,11 +45,41 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
                 // With a cancel handle the sleep ends when the host cancels the run, and the run
                 // ends as this returns.
                 let cancel = cx.cancel_handle();
-                if let Some(state) = cx.state_mut::<State>() {
-                    match &cancel {
-                        Some(handle) => state.clock.sleep_or_wake(seconds, &mut |d| handle.wait(d)),
-                        None => state.clock.sleep(seconds),
+                if let Some(handle) = &cancel {
+                    if let Some(state) = cx.state_mut::<State>() {
+                        state.clock.sleep_or_wake(seconds, &mut |d| handle.wait(d));
                     }
+                    return;
+                }
+                // A thread task is stopped when the program ends: its sleep goes on in short
+                // slices and looks at the flag between them, so that the program does not
+                // wait for the whole sleep.
+                if !cx.has_stop_flag() {
+                    if let Some(state) = cx.state_mut::<State>() {
+                        state.clock.sleep(seconds);
+                    }
+                    return;
+                }
+                // The slices end at a deadline on the clock (a real sleep runs a little over,
+                // and a long sleep would drift by that much per slice); `left` also counts
+                // them down, so a clock whose sleep does not move it still ends.
+                let Some(state) = cx.state_mut::<State>() else {
+                    return;
+                };
+                let nanos = |s: f64| (s * 1e9).min(u64::MAX as f64) as u64;
+                let end = state.clock.monotonic_nanos().saturating_add(nanos(seconds));
+                let mut left = seconds;
+                while left > 0.0 && !cx.stop_requested() {
+                    let Some(state) = cx.state_mut::<State>() else {
+                        return;
+                    };
+                    let now = state.clock.monotonic_nanos();
+                    if now >= end {
+                        return;
+                    }
+                    let slice = left.min(STOP_SLICE).min((end - now) as f64 / 1e9);
+                    state.clock.sleep(slice);
+                    left -= slice;
                 }
             }),
         )?;

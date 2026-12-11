@@ -822,7 +822,15 @@ impl FnCtx<'_, '_> {
         };
         let ret = info.ret.subst(&map);
         self.too_many_hint = self.with_variant_hint(f, &info.name, params.len(), args);
+        let scope: Vec<(String, Ty)> = info
+            .generics
+            .iter()
+            .map(|g| g.name.clone())
+            .zip(type_args.iter().cloned())
+            .collect();
+        let saved_scope = std::mem::replace(&mut self.default_scope, scope);
         let bound = self.bind_args(&info.name, params, args, span, 0);
+        self.default_scope = saved_scope;
         self.too_many_hint = None;
         let Some(bound) = bound else {
             return self.error_expr_typed(span, ret);
@@ -923,6 +931,9 @@ impl FnCtx<'_, '_> {
         let map = Checker::param_map(generics, &vars);
         for g in generics {
             for b in g.bounds.iter().filter(|b| !b.implied) {
+                if !b.args.is_empty() {
+                    self.bounds_open.push(self.obligations.len());
+                }
                 self.obligations.push(Obligation {
                     ty: g.ty().subst(&map),
                     iface: b.iface,
@@ -944,6 +955,7 @@ impl FnCtx<'_, '_> {
             self.generic_calls.push(GenericCall {
                 args: vars.clone(),
                 names: generics.iter().map(|g| g.name.clone()).collect(),
+                skip,
                 func: func.to_string(),
                 span,
             });
@@ -1072,6 +1084,9 @@ impl FnCtx<'_, '_> {
         span: Span,
         first_source: usize,
     ) -> Option<Vec<Bound>> {
+        // What the caller set for this call's defaults; the calls among the arguments see
+        // none of it (a call that does not set its own would otherwise read this one's).
+        let default_scope = std::mem::take(&mut self.default_scope);
         let mut slots: Vec<Option<Bound>> = params.iter().map(|_| None).collect();
         let mut pending: Vec<(usize, usize)> = Vec::new();
         let mut ok = true;
@@ -1152,7 +1167,14 @@ impl FnCtx<'_, '_> {
         // parameters whatever the order they are written in (DESIGN §5.4).
         let is_closure = |source: usize| matches!(&args[source].value.kind, ExprKind::Closure(_));
         pending.sort_by_key(|&(source, _)| (is_closure(source), source));
+        let mut bounds_tried = false;
         for (source, i) in pending {
+            // What the other arguments fixed reaches the closures through the bounds too:
+            // `fn apply[T, S: Spans[T]](s: S, f: fn(T) -> str)` knows `T` from `s` before `f`.
+            if !bounds_tried && is_closure(source) {
+                bounds_tried = true;
+                self.infer_from_bounds();
+            }
             let arg = &args[source];
             let param = &params[i];
             let expr = self.check_expr(&arg.value, Some(&param.ty));
@@ -1208,7 +1230,13 @@ impl FnCtx<'_, '_> {
             match (slot, param.default) {
                 (Some(b), _) => bound.push(b),
                 (None, Some(default)) => {
-                    let expr = self.check_default_at_call(default, &param.ty, span, param.module);
+                    let expr = self.check_default_at_call(
+                        default,
+                        &param.ty,
+                        span,
+                        param.module,
+                        &default_scope,
+                    );
                     bound.push(Bound { expr, source: None });
                 }
                 (None, None) => missing.push(param),
@@ -1257,6 +1285,7 @@ impl FnCtx<'_, '_> {
         type_args: Vec<Ty>,
         span: Span,
     ) -> Expr {
+        self.infer_from_bounds();
         let mut place = None;
         match receiver {
             Some(Receiver::Value(expr)) => bound.insert(

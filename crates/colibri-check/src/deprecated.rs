@@ -105,7 +105,8 @@ impl Checker<'_> {
         if self.in_deprecated_item() || !self.mods[self.cur_mod.0 as usize].root {
             return;
         }
-        let mut diag = Diagnostic::warning(format!("`{}` is deprecated", dep.name), span);
+        let mut diag = Diagnostic::warning(format!("`{}` is deprecated", dep.name), span)
+            .with_lint("deprecated");
         if !dep.message.is_empty() {
             diag.message = format!("`{}` is deprecated: {}", dep.name, dep.message);
         }

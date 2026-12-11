@@ -17,6 +17,8 @@ pub struct Diagnostic {
     /// Secondary labels pointing at related code.
     pub labels: Vec<(Span, String)>,
     pub hint: Option<String>,
+    /// For a warning that `@allow(name)` can silence: `name`.
+    pub lint: Option<&'static str>,
 }
 
 impl Diagnostic {
@@ -35,6 +37,7 @@ impl Diagnostic {
             span,
             labels: Vec::new(),
             hint: None,
+            lint: None,
         }
     }
 
@@ -47,6 +50,12 @@ impl Diagnostic {
     /// Sets the hint shown after the snippet.
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());
+        self
+    }
+
+    /// Names the warning, so that `@allow(name)` silences it and the report says how.
+    pub fn with_lint(mut self, name: &'static str) -> Self {
+        self.lint = Some(name);
         self
     }
 

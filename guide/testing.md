@@ -178,9 +178,12 @@ running, as for any panic.
 An error that a function returns is a value, so a test looks at it: `is_err()`, `is_ok()`,
 `message()` on the error, or `assert_eq` against `ok(..)`.
 
-A panic is not a value, so a test that wants to see one has to run the code where a panic stops
-short of the test itself: in a coroutine. `(go f()).join_result()` gives a `Result` whose `err` is
-the panic (see [coroutines](tour.md#coroutines)).
+A panic is not a value, so a test that wants to see one cannot look at a return value.
+`assert_panics(f)` runs the function `f` where a panic stops short of the test itself, and passes
+when `f` panics. It returns the message of the panic, so a test can check it. When `f` returns
+instead, `assert_panics` fails the test: `assert_panics(f, "why it must panic")` adds your words to
+that failure. (It is an ordinary function of the prelude, and a function of your own with the same
+name takes its place, like `assert_ne`.)
 
 ```colibri,test
 import str
@@ -214,11 +217,8 @@ test "bad ages are errors" {
 }
 
 test "a function that panics" {
-    let r = (go must_be_positive(0)).join_result()
-    match r {
-        ok(_)  => panic("expected a panic")
-        err(e) => assert(e.message().contains("not positive: 0"), e.message())
-    }
+    let message = assert_panics(fn() => must_be_positive(0))
+    assert_eq(message, "not positive: 0")
 }
 ```
 

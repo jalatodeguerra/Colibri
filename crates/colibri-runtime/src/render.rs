@@ -88,6 +88,11 @@ fn render_one(diag: &Diagnostic, map: &SourceMap, files: &mut Files<'_>, color: 
     if let Some(hint) = &diag.hint {
         report = report.with_help(hint);
     }
+    if let Some(lint) = diag.lint {
+        report = report.with_note(format!(
+            "`@allow({lint})` on the item silences this warning"
+        ));
+    }
     let mut out = Vec::new();
     let written = report.finish().write(files, &mut out);
     if written.is_err() {

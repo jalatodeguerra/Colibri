@@ -691,8 +691,9 @@ impl TaskPool {
     /// Closes the pool and waits for every thread to end. A task that is running is **cancelled**:
     /// it stops at its next safepoint (a few thousand steps), reports [`TaskFailure::Cancelled`],
     /// and its thread drops the worker `Vm` and ends. No thread is left behind, and none is
-    /// detached. What a cancellation cannot interrupt is a host function that blocks (a read
-    /// from standard input, a sleep): the shutdown waits for it to return.
+    /// detached. A task that sleeps (`wait`, `time.sleep`) looks at the cancellation every
+    /// 50 ms. What a cancellation cannot interrupt is a host function that blocks on something
+    /// else (a read from standard input): the shutdown waits for it to return.
     pub(crate) fn shutdown_and_collect_leaks(&mut self) -> Vec<colibri_core::leaks::Leak> {
         self.shared.collect_leaks.store(true, Ordering::SeqCst);
         self.shutdown();

@@ -104,6 +104,7 @@ impl Core {
     /// panic that the budget's exhaustion raises. A worker of the thread pool gets the flag of
     /// its pool, which is set when the `Vm` that owns the pool is dropped.
     pub fn set_cancel_flag(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        self.sched.stop_flag = flag.clone();
         self.cancel = flag;
     }
 

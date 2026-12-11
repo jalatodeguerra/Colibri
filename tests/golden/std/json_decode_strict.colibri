@@ -1,0 +1,53 @@
+// `decode` drops keys the type does not have; `decode_strict` refuses them.
+import json
+
+struct Cfg {
+    timeout: float = 1.0,
+    retries: int = 3,
+}
+struct Outer {
+    name: str,
+    inner: Cfg,
+    @rename("x-y") xy: int = 0,
+    @skip cache: int = 7,
+    many: List[Cfg] = [],
+}
+enum Shape {
+    Circle(r: float),
+    Named(label: str),
+}
+struct Holder {
+    shape: Shape,
+}
+
+fn main() {
+    // The default stays lenient.
+    print(json.decode[Cfg](r#"{"timout": 5, "retries": 2}"#))
+    // Strict: the misspelt key is an error that names it and the key it may be.
+    print(json.decode_strict[Cfg](r#"{"timout": 5, "retries": 2}"#))
+    print(json.decode_strict[Cfg](r#"{"timeout": 5, "retries": 2}"#))
+    // The error says where, in nested structs and lists, and what the keys are.
+    print(json.decode_strict[Outer](r#"{"name": "a", "inner": {"retries": 1, "zzzzzz": 1}}"#))
+    print(json.decode_strict[Outer](r#"{"name": "a", "inner": {}, "many": [{}, {"bogus": 1}]}"#))
+    // A renamed field is known under its new name only; a skipped field is never read.
+    print(json.decode_strict[Outer](r#"{"name": "a", "inner": {}, "x-y": 4}"#))
+    print(json.decode_strict[Outer](r#"{"name": "a", "inner": {}, "xy": 4}"#))
+    print(json.decode_strict[Outer](r#"{"name": "a", "inner": {}, "cache": 4}"#))
+    // The fields of an enum variant count too.
+    print(json.decode_strict[Holder](r#"{"shape": {"Circle": {"r": 1.0, "q": 2}}}"#))
+    print(json.decode_strict[Holder](r#"{"shape": {"Circle": {"r": 1.0}}}"#))
+    // A map has no fixed keys.
+    print(json.decode_strict[Map[str, int]](r#"{"any": 1, "key": 2}"#))
+}
+
+// expect: ok(Cfg { timeout: 1.0, retries: 2 })
+// expect: err(json: at `$`: unknown key `timout` for `Cfg` (did you mean `timeout`?))
+// expect: ok(Cfg { timeout: 5.0, retries: 2 })
+// expect: err(json: at `$.inner`: unknown key `zzzzzz` for `Cfg` (its keys: timeout, retries))
+// expect: err(json: at `$.many[1]`: unknown key `bogus` for `Cfg` (its keys: timeout, retries))
+// expect: ok(Outer { name: "a", inner: Cfg { timeout: 1.0, retries: 3 }, xy: 4, cache: 7, many: [] })
+// expect: err(json: at `$`: unknown key `xy` for `Outer` (did you mean `x-y`?))
+// expect: err(json: at `$`: unknown key `cache` for `Outer` (its keys: name, inner, x-y, many))
+// expect: err(json: at `$.shape.Circle`: unknown key `q` for the variant `Circle` of `Shape` (its keys: r))
+// expect: ok(Holder { shape: Circle(r: 1.0) })
+// expect: ok({"any": 1, "key": 2})

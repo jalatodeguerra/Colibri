@@ -61,3 +61,11 @@ fn decode[T](text: str) -> Result[T]
 ```
 
 Reads TOML text as a value of the type `T`, with the rules of `json.decode`: `toml.decode[Config](text)`.
+
+### `decode_strict`
+
+```text
+fn decode_strict[T](text: str) -> Result[T]
+```
+
+Like `decode`, but a key that the type does not have is an `Error.Mismatch` instead of being ignored, as for `json.decode_strict`: `toml.decode_strict[Config](text)`.

@@ -66,6 +66,9 @@ impl<'a> Checker<'a> {
         for &m in &others {
             let items = self.mods[m.0 as usize].items();
             self.enter_module(m);
+            // Before anything of the items is checked: the field types of a struct are
+            // resolved here, and an `@allow(deprecated)` on the struct must already hold.
+            self.record_allows(&items);
             self.declare_types(&items);
             if self.mods[m.0 as usize].kind == ModKind::Host {
                 host_end = self.types.len();
@@ -248,6 +251,8 @@ impl<'a> Checker<'a> {
                     );
                     true
                 }
+                // Read before the types are declared (`record_allows`).
+                (_, "allow") => true,
                 // Evaluated by the loader (`package::cfg`) before the checker sees the items.
                 (_, "when") => {
                     self.unsupported(&format!("the attribute `@{}`", attr.name.name), attr.span);
@@ -315,8 +320,9 @@ impl<'a> Checker<'a> {
             return false;
         }
         // A program's own function shadows one of the prelude's public functions (`assert_ne`,
-        // `assert_ok`, `assert_err`, `assert_near`), as it can shadow `compare` and `error`. (The
-        // compiler's `print`, `assert`, `assert_eq`, .. in `BUILTIN_FNS` cannot be redefined.)
+        // `assert_ok`, `assert_err`, `assert_panics`, `assert_near`), as it can shadow `compare`
+        // and `error`. (The compiler's `print`, `assert`, `assert_eq`, .. in `BUILTIN_FNS` cannot
+        // be redefined.)
         // The prelude's own helpers (`__..`) live under a key no program can write.
         if !prelude::in_prelude(span)
             && let Some(ValueRef::Fn(f)) = self.values.get(name).copied()
