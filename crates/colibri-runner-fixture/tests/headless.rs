@@ -616,3 +616,29 @@ fn reload_under(call: &str) {
         number(l, "three") == Some(3)
     });
 }
+
+/// `run --watch` of a program that only reacts to its window: no coroutine is alive, so the
+/// driver hears `Done` and keeps the window open. The files are looked at in `step`, so the
+/// window must still step within the watch interval; an edit must not wait for the next event.
+#[test]
+fn a_window_with_nothing_to_run_still_sees_an_edit_under_watch() {
+    let w = World::new("hl-watch-idle");
+    let program = |tag: &str, extra: &str| {
+        format!(
+            "import headless\n\nfn tag() -> str => \"{tag}\"\n{extra}\nfn main() {{\n    headless.run(true, fn(k: str) {{\n        print(\"{{tag()}} {{k}}\")\n    }})\n    headless.key_later(\"key\", 10)\n}}\n"
+        )
+    };
+    let dir = package(&w, &program("one", ""));
+    let mut command = Command::new(HEADLESS);
+    command
+        .args(["run", "--watch", "main.colibri"])
+        .current_dir(&dir);
+    let mut p = start(command);
+    p.line("one key");
+    // An edit that restarts the program: its `main` sends one more key, which the new handler
+    // prints. Nothing else happens in the window, so only a `step` within the interval sees it.
+    let tmp = dir.join("main.saving");
+    fs::write(&tmp, program("two", "\nfn extra() -> int => 1\n")).unwrap();
+    fs::rename(&tmp, dir.join("main.colibri")).unwrap();
+    p.line("two key");
+}
