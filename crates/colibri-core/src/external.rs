@@ -1089,6 +1089,31 @@ mod tests {
         assert_eq!(seen(), 3);
     }
 
+    /// The hook runs after the id is in the queue, never before: a driver that the hook wakes
+    /// steps at once, and a step that found the queue still empty would go back to sleep with
+    /// the work in it and nobody left to wake it.
+    #[test]
+    fn the_wake_hook_runs_once_the_post_is_in_the_queue() {
+        let (tx, rx) = mpsc::channel::<u64>();
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let post = super::Post::from(tx);
+        {
+            let rx = Arc::clone(&rx);
+            let seen = Arc::clone(&seen);
+            post.hook.install(Some(Arc::new(move || {
+                let got = rx.lock().unwrap().try_recv().ok();
+                seen.lock().unwrap().push(got);
+            })));
+        }
+        let waker = super::Waker(post.clone());
+        std::thread::spawn(move || drop(Notify(post, 11)))
+            .join()
+            .unwrap();
+        waker.wake();
+        assert_eq!(*seen.lock().unwrap(), [Some(11), Some(super::WAKE_ID)]);
+    }
+
     /// A job that the pool runs ends with a post too: the hook runs for it.
     #[test]
     fn the_wake_hook_runs_when_a_pool_job_ends() {
