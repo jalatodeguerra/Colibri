@@ -1379,9 +1379,9 @@ fn a_fiber_without_frames_is_reset() {
 /// panic; `check_source` now lifts the budget under Miri.
 #[test]
 fn an_error_in_the_prelude_is_reported_and_not_a_panic() {
-    let errors = crate::source::check_source_with_stack_budget("fn main() {}\n", 0)
-        .err()
-        .expect("no budget for the checker");
+    let Err(errors) = crate::source::check_source_with_stack_budget("fn main() {}\n", 0) else {
+        panic!("no budget for the checker, and the program checked");
+    };
     assert!(errors.contains("in the prelude: "), "{errors}");
 }
 
