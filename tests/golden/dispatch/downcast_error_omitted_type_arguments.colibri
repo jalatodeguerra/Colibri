@@ -1,0 +1,21 @@
+// allow: unused
+// `as[Pair]()` would take `Pair`'s type arguments from how the result is used, which the
+// run-time check cannot see: they must be written.
+interface View {
+    fn render(self) -> str
+}
+
+struct Pair[T] { a: T }
+
+impl View for Pair[int] {
+    fn render(self) -> str => "pair"
+}
+
+impl IntoError for Pair[int] {}
+
+fn main() {
+    let v: View = Pair { a: 1 }
+    let p: Pair[str]? = v.as[Pair]() // error: `as[Pair[_]]` needs all of its type arguments written
+    let e = Error.from(Pair { a: 1 })
+    let q: Pair[str]? = e.as[Pair]() // error: `as[Pair[_]]` needs all of its type arguments written
+}

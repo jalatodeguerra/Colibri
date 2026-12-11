@@ -1,0 +1,21 @@
+// An `Error` keeps a value of a type that implements `IntoError`, and the run-time check sees
+// the type without its type arguments. With a generic `impl`, `as` with a `T` that has type
+// arguments could hand back a value of another instance as a `T`, so it is refused (`is` keeps
+// answering for the head, into_error_for_generic_struct.colibri). With an `impl` for one
+// instance, the other instances are never kept.
+struct Pair[T] { a: T }
+
+impl[T] IntoError for Pair[T] {}
+
+struct Exact[T] { a: T }
+
+impl IntoError for Exact[int] {}
+
+fn main() {
+    let e = Error.from(Pair { a: 1 })
+    print(e.as[Pair[int]]()) // error: `as[Pair[int]]` cannot tell `Pair[int]` from the same type with other type arguments at run time
+    print(e.as[Pair[str]]()) // error: `as[Pair[str]]` cannot tell `Pair[str]` from the same type with other type arguments at run time
+    let x = Error.from(Exact { a: 1 })
+    print(x.as[Exact[str]]()) // error: `Exact[str]` does not implement `IntoError`, so `as[Exact[str]]` can never match
+    print(x.is[Exact[str]]()) // error: `Exact[str]` does not implement `IntoError`, so `is[Exact[str]]` can never match
+}

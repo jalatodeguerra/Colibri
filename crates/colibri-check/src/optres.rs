@@ -13,6 +13,8 @@ use colibri_syntax::{Diagnostic, Span};
 use crate::body::FnCtx;
 use crate::builtins::{Fresh, Need, Sig, func, optional, sig};
 use crate::call::Receiver;
+use crate::derive::has_infer;
+use crate::hir::TypeKey;
 use crate::hir::{self, Builtin, Callee, Coercion, ErrorConv, Expr, Intrinsic};
 use crate::infer::VarKind;
 use crate::traits::{Source, key_of};
@@ -509,19 +511,24 @@ impl FnCtx<'_, '_> {
         out
     }
 
-    // ---- e.is[T]() and e.as[T]() ----
+    // ---- x.is[T]() and x.as[T]() on an `Error` and on an interface value ----
 
-    /// `e.is[T]() -> bool` and `e.as[T]() -> T?` on an `Error`: they look at the runtime type
-    /// of the value the error keeps (DESIGN §10.2). `T` must be a concrete type.
-    pub(crate) fn check_error_downcast(
+    /// The `T` of `x.is[T]()` or `x.as[T]()` and the runtime key it is looked for by, or `None`
+    /// once a mistake is reported. `recv` names the receiver in hints (`e`, `value`).
+    ///
+    /// The runtime compares the head of the kept value's type with `T`'s (`runtime_key`), and
+    /// `as` then hands the value back at type `T`. So `T` is whole and concrete: no type
+    /// parameter, no interface, and no type argument left to inference (`as[Pair]()` would take
+    /// its arguments from how the result is used, which the runtime cannot check).
+    fn downcast_target(
         &mut self,
-        recv: Expr,
         name: &ast::Ident,
         explicit: Option<Vec<Ty>>,
         args: &[ast::Arg],
-        span: Span,
-    ) -> Expr {
+        recv: &str,
+    ) -> Option<(Ty, TypeKey)> {
         let method = name.name.as_str();
+        let example = if recv == "e" { "MyError" } else { "MyType" };
         self.check_args_loosely(args);
         let wanted = match explicit.as_deref() {
             Some([t]) if args.is_empty() => self.infer.resolve(t),
@@ -531,13 +538,34 @@ impl FnCtx<'_, '_> {
                         format!("`{method}` takes one type and no arguments"),
                         name.span,
                     )
-                    .with_hint(format!("write `e.{method}[MyError]()`")),
+                    .with_hint(format!("write `{recv}.{method}[{example}]()`")),
                 );
-                return self.error_expr(span);
+                return None;
             }
         };
         if wanted.is_error() {
-            return self.error_expr(span);
+            return None;
+        }
+        let shown = self.show(&wanted);
+        if has_infer(&wanted) {
+            self.ck.report(
+                Diagnostic::error(
+                    format!("`{method}[{shown}]` needs all of its type arguments written"),
+                    name.span,
+                )
+                .with_hint(format!("the run-time check sees a type without its type arguments, so they cannot be left to inference; write them out (`{recv}.{method}[Pair[int]]()`)")),
+            );
+            return None;
+        }
+        if matches!(wanted, Ty::Dyn(..)) {
+            self.ck.report(
+                Diagnostic::error(
+                    format!("`{method}[{shown}]` cannot look for an interface: `{method}` looks for the concrete type of the value"),
+                    name.span,
+                )
+                .with_hint(format!("name the class, struct, enum or built-in type that was kept (`{recv}.{method}[{example}]()`); that value can then be used as a `{shown}` again")),
+            );
+            return None;
         }
         let key = if wanted.has_param() {
             None
@@ -545,7 +573,6 @@ impl FnCtx<'_, '_> {
             key_of(&wanted)
         };
         let Some(key) = key else {
-            let shown = self.show(&wanted);
             self.ck.report(
                 Diagnostic::error(
                     format!("`{method}[{shown}]` cannot look for this type"),
@@ -553,8 +580,71 @@ impl FnCtx<'_, '_> {
                 )
                 .with_hint("name a concrete type: a struct, enum, class, `str`, `int` or another built-in type"),
             );
+            return None;
+        };
+        Some((wanted, key))
+    }
+
+    /// `x.is[T]()` or `x.as[T]()` for a `T` with type arguments where the runtime could not
+    /// tell `T` from its siblings (`Pair[str]` from `Pair[int]`): `implemented` is the interface
+    /// whose `impl` for `T`'s head is generic or derived.
+    fn report_args_unseen(&mut self, method: &str, wanted: &Ty, implemented: &str, at: Span) {
+        let shown = self.show(wanted);
+        self.ck.report(
+            Diagnostic::error(
+                format!("`{method}[{shown}]` cannot tell `{shown}` from the same type with other type arguments at run time"),
+                at,
+            )
+            .with_hint(format!("`{implemented}` is implemented for `{shown}` by a generic or derived `impl`; write the `impl` for exactly `{shown}`, or look for a type without type arguments")),
+        );
+    }
+
+    /// `e.is[T]() -> bool` and `e.as[T]() -> T?` on an `Error`: they look at the runtime type
+    /// of the value the error keeps (DESIGN §10.2). `T` must be a concrete type.
+    ///
+    /// An `Error` keeps a value of a type that converts to it (`IntoError`), and the runtime
+    /// sees the head of that type only. A `T` with type arguments is therefore accepted when
+    /// no `impl IntoError` exists for its head (no `Error` keeps one, so the answer is `false`
+    /// or `none`) or when the one there is written for exactly `T`. With a generic one,
+    /// `as[Pair[str]]` could hand back a `Pair[int]` as a `Pair[str]`, so it is refused; `is`
+    /// stays, answering for the head (`Pair[..]`). With one for another instance
+    /// (`impl IntoError for Pair[int]`), `is[Pair[str]]` and `as[Pair[str]]` are refused: the
+    /// run-time check would match the `Pair[int]` every such `Error` keeps.
+    pub(crate) fn check_error_downcast(
+        &mut self,
+        recv: Expr,
+        name: &ast::Ident,
+        explicit: Option<Vec<Ty>>,
+        args: &[ast::Arg],
+        span: Span,
+    ) -> Expr {
+        let method = name.name.as_str();
+        let Some((wanted, key)) = self.downcast_target(name, explicit, args, "e") else {
             return self.error_expr(span);
         };
+        if ty_has_args(&wanted)
+            && let Some(&id) = self.ck.impl_by_key.get(&(key, INTO_ERROR))
+        {
+            let info = &self.ck.impls[id.0 as usize];
+            let (precise, target) = (info.generics.is_empty(), info.target.clone());
+            // `is` answers for the head alone (`e.is[Pair[int]]()` is true for any `Pair`);
+            // only `as` would hand a value back at a type it may not have.
+            if !precise && method == "as" {
+                self.report_args_unseen(method, &wanted, "IntoError", name.span);
+                return self.error_expr(span);
+            }
+            if precise && target != wanted {
+                let (shown, kept) = (self.show(&wanted), self.show(&target));
+                self.ck.report(
+                    Diagnostic::error(
+                        format!("`{shown}` does not implement `IntoError`, so `{method}[{shown}]` can never match"),
+                        name.span,
+                    )
+                    .with_hint(format!("`IntoError` is implemented for `{kept}`, and an `Error` keeps no other instance of it; look for `{kept}`")),
+                );
+                return self.error_expr(span);
+            }
+        }
         let (intrinsic, ret) = if method == "is" {
             (Intrinsic::ErrorIs(key), Ty::Bool)
         } else {
@@ -578,6 +668,8 @@ impl FnCtx<'_, '_> {
     /// The runtime knows the head of a type but not its type arguments, so a `T` with type
     /// arguments is accepted only where the head tells the whole story: when its `impl` is
     /// written for exactly that type, not for a generic `impl[A] I for Pair[A]` or a derived one.
+    /// (One type has at most one `impl` of an interface, whatever its type arguments, so a
+    /// value of the interface whose head is `Pair` is then a `T`.)
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn check_dyn_downcast(
         &mut self,
@@ -590,37 +682,7 @@ impl FnCtx<'_, '_> {
         span: Span,
     ) -> Expr {
         let method = name.name.as_str();
-        self.check_args_loosely(args);
-        let wanted = match explicit.as_deref() {
-            Some([t]) if args.is_empty() => self.infer.resolve(t),
-            _ => {
-                self.ck.report(
-                    Diagnostic::error(
-                        format!("`{method}` takes one type and no arguments"),
-                        name.span,
-                    )
-                    .with_hint(format!("write `value.{method}[MyType]()`")),
-                );
-                return self.error_expr(span);
-            }
-        };
-        if wanted.is_error() {
-            return self.error_expr(span);
-        }
-        let key = if wanted.has_param() {
-            None
-        } else {
-            key_of(&wanted)
-        };
-        let Some(key) = key else {
-            let shown = self.show(&wanted);
-            self.ck.report(
-                Diagnostic::error(
-                    format!("`{method}[{shown}]` cannot look for this type"),
-                    name.span,
-                )
-                .with_hint("name a concrete type: a struct, enum, class, `str`, `int` or another built-in type"),
-            );
+        let Some((wanted, key)) = self.downcast_target(name, explicit, args, "value") else {
             return self.error_expr(span);
         };
         let shown_iface = self.show(&Ty::Dyn(iface, iface_args.to_vec()));
@@ -641,14 +703,7 @@ impl FnCtx<'_, '_> {
             Ok(Source::Derived) => false,
         };
         if !precise && ty_has_args(&wanted) {
-            let shown = self.show(&wanted);
-            self.ck.report(
-                Diagnostic::error(
-                    format!("`{method}[{shown}]` cannot tell `{shown}` from the same type with other type arguments at run time"),
-                    name.span,
-                )
-                .with_hint(format!("`{shown_iface}` is implemented for `{shown}` by a generic or derived `impl`; write the `impl` for exactly `{shown}`, or look for a type without type arguments")),
-            );
+            self.report_args_unseen(method, &wanted, &shown_iface, name.span);
             return self.error_expr(span);
         }
         let (intrinsic, ret) = if method == "is" {

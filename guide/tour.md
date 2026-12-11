@@ -884,12 +884,15 @@ false hi
 true
 ```
 
-The runtime knows the type of a value but not its type arguments, so `T` that has type
-arguments (`Pair[int]`) is accepted only when the `impl` is written for exactly that type
+`T` is a concrete type: a class, struct, enum or built-in type, not an interface (`v.as[Other]()`
+is a compile error, even for the interface `v` has). The runtime knows the type of a value but
+not its type arguments, so they are always written (`as[Pair[int]]`, never `as[Pair]`), and a
+`T` that has them is accepted only when the `impl` is written for exactly that type
 (`impl View for Pair[int]`); for a generic `impl[A] View for Pair[A]`, or a derived one, it is a
 compile error. For a generic interface, `T` must implement the very instance the value has
 (`Source[int]` asks for the types that implement `Source[int]`). `Error` has the same two methods
-(see Errors below). There is no `match` pattern for a type yet.
+(see Errors below); there, `as` with type arguments needs the `impl IntoError` of that type to
+be written for exactly it as well. There is no `match` pattern for a type yet.
 
 ## Generics
 

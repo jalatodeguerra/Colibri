@@ -1,0 +1,41 @@
+// `as` on an interface value gives back the very object that was put in: one object, seen
+// through every path, with no copy anywhere.
+interface View {
+    fn render(self) -> str
+}
+
+class Counter {
+    count: int = 0
+}
+
+impl View for Counter {
+    fn render(self) -> str => "{self.count}"
+}
+
+class Keeper {
+    held: weak Counter
+}
+
+fn main() {
+    // the interface value is the only strong path to the object besides what `as` gives
+    let v: View = Counter {}
+    let a = v.as[Counter]().expect("a")
+    let b = v.as[Counter]().expect("b")
+    // a class without `Eq` compares by identity
+    print(a == b)
+    // a change through the result shows through the interface value itself
+    a.count = 7
+    print(v.render())
+    print(b.count)
+    // a weak reference to the result reaches the same object
+    let k = Keeper { held: a }
+    if let some(c) = k.held {
+        c.count += 1
+    }
+    print(v.render())
+}
+
+// expect: true
+// expect: 7
+// expect: 7
+// expect: 8
