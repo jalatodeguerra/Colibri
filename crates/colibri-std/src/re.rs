@@ -319,6 +319,9 @@ impl HostType for Regex {
     }
 }
 
+/// What a `(` in a pattern is counted as holding while the pattern is compiled.
+const GROUP_BYTES: usize = 320;
+
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     Kind::declare(vm)?;
     let mut m = vm.std_module("regex");
@@ -326,7 +329,15 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     m.register_type::<Regex>()?;
     plain(
         m.register_fn_named("compile", ["pattern"], |cx: &mut Ctx, pattern: String| {
-            cx.reserve_memory(pattern.len().saturating_mul(8));
+            // The syntax tree is built whole before the nesting is checked, and a group costs
+            // about 300 bytes of it (measured on a pattern of nothing but groups).
+            let groups = pattern.bytes().filter(|&b| b == b'(').count();
+            cx.reserve_memory(
+                pattern
+                    .len()
+                    .saturating_mul(8)
+                    .saturating_add(groups.saturating_mul(GROUP_BYTES)),
+            );
             let compiled = regex::RegexBuilder::new(&pattern)
                 .size_limit(10 << 20)
                 .build()

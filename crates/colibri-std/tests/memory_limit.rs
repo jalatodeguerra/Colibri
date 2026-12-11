@@ -157,6 +157,13 @@ fn regex_replace_all(s: str, rep: str) -> int {
     return r.replace_all(s, rep).len()
 }
 
+fn compile_pattern(pattern: str) -> int {
+    match regex.compile(pattern) {
+        ok(_) => return 1
+        err(_) => return 0
+    }
+}
+
 fn parse_csv(text: str) -> int {
     match csv.parse(text) {
         ok(rows) => return rows.len()
@@ -583,5 +590,24 @@ fn fetch(url: str) -> str {
     assert!(
         biggest <= 8 * MIB as usize,
         "http response exceeded memory limit: {biggest} bytes"
+    );
+}
+
+/// `regex.compile` builds the whole syntax tree of a pattern before it checks the nesting, and a
+/// group costs hundreds of bytes of it: the memory limit is asked for them before the build.
+#[test]
+fn regex_compile_of_many_groups_fails_before_it_builds_the_tree() {
+    let mut vm = vm();
+    let nested = format!("{}{}", "(".repeat(200_000), ")".repeat(200_000));
+    let flat = "()".repeat(200_000);
+    for pattern in [nested, flat] {
+        BIGGEST.with(|b| b.set(0));
+        let res = call_text(&mut vm, "compile_pattern", pattern);
+        refused(res, BIGGEST.with(Cell::get));
+    }
+    // A pattern with a few groups is not asked for much.
+    assert_eq!(
+        call_text(&mut vm, "compile_pattern", "(a)(b(c))".to_string()).unwrap(),
+        1
     );
 }
