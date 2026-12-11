@@ -1009,3 +1009,123 @@ fn a_message_over_the_limit_of_the_socket_closes_it_with_1009_and_the_server_goe
     drop(ws);
     assert_eq!(stop_httpd(&addr, &done), "served\n");
 }
+
+// ---- builds without TLS ----
+
+#[cfg(not(feature = "tls"))]
+#[test]
+fn wss_in_a_build_without_tls_says_so_and_ws_still_works() {
+    let out = run(
+        r#"fn main() -> Result[()] {
+    match websocket.connect("wss://127.0.0.1:9/") {
+        ok(_) => print("connected")
+        err(e) => print(describe(e))
+    }
+    return ok(())
+}
+"#,
+    );
+    assert!(out.starts_with("net.Other: "), "{out}");
+    assert!(out.contains("no TLS"), "{out}");
+}
+
+#[test]
+fn a_url_that_is_not_a_websocket_url_is_a_handshake_error_before_any_connect() {
+    let out = run(
+        r#"fn main() -> Result[()] {
+    for url in ["http://127.0.0.1:9/", "127.0.0.1:9", "ws://user:pw@127.0.0.1:9/", "ws://127.0.0.1:9/a b"] {
+        match websocket.connect(url) {
+            ok(_) => print("connected")
+            err(e) => print(describe(e))
+        }
+    }
+    return ok(())
+}
+"#,
+    );
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 4, "{out}");
+    for l in lines {
+        assert!(l.starts_with("websocket.Handshake: "), "{l}");
+    }
+}
+
+#[test]
+fn a_server_that_does_not_switch_protocols_is_a_handshake_error_that_says_what_it_answered() {
+    let answers: Vec<(&str, String, &str)> = vec![
+        ("a redirect", "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n".into(), "302"),
+        ("a refusal", "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".into(), "403"),
+        ("a 200", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into(), "200"),
+        (
+            "no accept key",
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n".into(),
+            "Sec-WebSocket-Accept",
+        ),
+        (
+            "a wrong accept key",
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n".into(),
+            "Sec-WebSocket-Accept",
+        ),
+    ];
+    for (name, answer, expect) in answers {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let peer = thread::spawn(move || {
+            use std::io::Write;
+            let (mut tcp, _) = listener.accept().unwrap();
+            read_head(&mut tcp);
+            tcp.write_all(answer.as_bytes()).unwrap();
+            // Held open until the client has read the answer and left.
+            let mut sink = [0u8; 16];
+            use std::io::Read;
+            let _ = tcp.read(&mut sink);
+        });
+        let out = run(&format!(
+            r#"fn main() -> Result[()] {{
+    match websocket.connect("ws://{addr}/") {{
+        ok(_) => print("connected")
+        err(e) => print(describe(e))
+    }}
+    return ok(())
+}}
+"#
+        ));
+        peer.join().unwrap();
+        assert!(out.starts_with("websocket.Handshake: "), "{name}: {out}");
+        assert!(out.contains(expect), "{name}: {out}");
+    }
+}
+
+#[test]
+fn an_extension_or_a_subprotocol_that_was_not_offered_is_refused() {
+    for (name, extra, expect) in [
+        ("an extension", "Sec-WebSocket-Extensions: permessage-deflate\r\n", "extension"),
+        ("a subprotocol nobody asked for", "Sec-WebSocket-Protocol: chat\r\n", "subprotocol"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let peer = thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut tcp, _) = listener.accept().unwrap();
+            let head = read_head(&mut tcp);
+            let key = header_of(&head, "sec-websocket-key").unwrap();
+            let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
+            tcp.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n{extra}\r\n").as_bytes()).unwrap();
+            let mut sink = [0u8; 16];
+            let _ = tcp.read(&mut sink);
+        });
+        let out = run(&format!(
+            r#"fn main() -> Result[()] {{
+    match websocket.connect("ws://{addr}/") {{
+        ok(_) => print("connected")
+        err(e) => print(describe(e))
+    }}
+    return ok(())
+}}
+"#
+        ));
+        peer.join().unwrap();
+        assert!(out.starts_with("websocket.Handshake: "), "{name}: {out}");
+        assert!(out.contains(expect), "{name}: {out}");
+    }
+}
