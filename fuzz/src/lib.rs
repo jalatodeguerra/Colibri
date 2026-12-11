@@ -37,6 +37,50 @@ pub fn is_internal(message: &str) -> bool {
     message.contains("internal error") || message.contains("internal formatter error")
 }
 
+/// Whether the program can write the words of an internal error itself, so that its messages
+/// say nothing about the toolchain. A string literal reaches a panic message
+/// (`panic("internal error: x")`) or a diagnostic (`@deprecated("internal error")`) as it is
+/// written, and libFuzzer learns the words from the comparisons in [`is_internal`] and puts them
+/// into inputs. For such a program the text of the messages does not count; every other sign of
+/// an internal error still does. (A program could build the words without writing "internal",
+/// from escapes or pieces; the fuzzer is not expected to.)
+pub fn may_say_internal(src: &str) -> bool {
+    src.contains("internal")
+}
+
+/// Whether the program calls `task.run`, which starts a thread task. Read from the tokens, so
+/// that `task .run(..)`, `task./* c */run(..)`, a line break between the two, and a call in an
+/// interpolation hole count too: the checker takes a thread task only as `task.run(..)`, the
+/// name `task` and then the field `run`.
+pub fn starts_thread_tasks(src: &str) -> bool {
+    use colibri_syntax::{FileId, StrPart, Token, TokenKind, lex, tokenize_range};
+
+    fn scan(src: &str, tokens: &[Token]) -> bool {
+        let words: Vec<&TokenKind> = tokens
+            .iter()
+            .map(|t| &t.kind)
+            .filter(|k| {
+                !matches!(
+                    k,
+                    TokenKind::Newline | TokenKind::DocComment(_) | TokenKind::Semi
+                )
+            })
+            .collect();
+        let call = words.windows(3).any(|w| {
+            matches!(w, [TokenKind::Ident(a), TokenKind::Dot, TokenKind::Ident(b)]
+                if a == "task" && b == "run")
+        });
+        call || tokens.iter().any(|t| match &t.kind {
+            TokenKind::Str(lit) => lit.parts.iter().any(|part| match part {
+                StrPart::Interp { expr, .. } => scan(src, &tokenize_range(FileId(0), src, *expr).0),
+                StrPart::Lit(_) => false,
+            }),
+            _ => false,
+        })
+    }
+    scan(src, &lex(FileId(0), src).0)
+}
+
 /// A virtual clock for the event loop: it never waits for real, and it moves on its own.
 ///
 /// A clock that moves only when told to (the golden tests') leaves a `task.select(chs, timeout:
@@ -74,6 +118,9 @@ impl colibri::Clock for FakeClock {
     }
 }
 
+/// Every field is named (no `..StdConfig::default()`, whose defaults are the real world: the
+/// system clock, the process's environment and standard input), so that a field added later
+/// breaks this build and is chosen here, not taken from the machine.
 fn std_config() -> colibri_std::StdConfig {
     colibri_std::StdConfig {
         clock: Box::new(colibri_std::ManualClock::new(1_700_000_000.0)),
@@ -91,11 +138,20 @@ fn std_config() -> colibri_std::StdConfig {
 }
 
 /// A `Vm` with the standard library and no capability, under the budget and the memory limit,
-/// whose output goes nowhere.
+/// whose output (standard output and `io.eprint`) goes nowhere.
 pub fn sandbox_vm() -> colibri::Vm {
+    // The hash of `Map` and `Set` takes a random seed per process; a fixed one makes a crash that
+    // depends on where entries land replay in another process. (It takes only before the first
+    // table, and keeps its value after.)
+    colibri::set_table_seed(0x5eed);
     let worker = colibri_std::WorkerStd::from_config(&std_config())
-        .with_clock(|| Box::new(colibri_std::ManualClock::new(1_700_000_000.0)));
+        .with_clock(|| Box::new(colibri_std::ManualClock::new(1_700_000_000.0)))
+        .with_stderr(|| Box::new(std::io::sink()));
     let mut vm = colibri::Vm::builder()
+        // Compile every function at load, not at its first call: a function the checker accepts
+        // and the bytecode compiler cannot compile is a bug even where the run never calls it
+        // (the compiler then panics, which libFuzzer reports).
+        .compile_all_at_load(true)
         .instruction_budget(BUDGET)
         .memory_limit(MEMORY_LIMIT)
         .stdout_shared(Box::new(std::io::sink()))
@@ -108,26 +164,35 @@ pub fn sandbox_vm() -> colibri::Vm {
         .build();
     colibri_std::install_with(&mut vm, std_config())
         .expect("the standard library registers into a new Vm");
+    // `io.eprint` and `log` need no capability and write to the process's standard error, which
+    // is libFuzzer's log.
+    colibri_std::set_stderr(&mut vm, Box::new(std::io::sink()));
     vm
 }
 
-/// What a run that ended in `error` says about the toolchain: `Some(why)` for an internal error
-/// (the embedding layer's `Error::Internal`, a panic with no source location, which only an
-/// internal error is, or a panic whose message starts "internal error"), `None` for every
-/// outcome that is the program's own (a compile error, a panic, an exhausted budget, the memory
-/// limit, a cancelled run).
-pub fn internal_failure(error: &colibri::Error) -> Option<String> {
+/// What a run of `src` that ended in `error` says about the toolchain: `Some(why)` for an
+/// internal error (the embedding layer's `Error::Internal`, a panic with no source location,
+/// which only an internal error is, or a panic or a diagnostic that says "internal error", as
+/// the VM's and the checker's own checks do, also behind a prefix such as "host function `f`: "),
+/// `None` for every outcome that is the program's own (a compile error, a panic, an exhausted
+/// budget, the memory limit, a cancelled run). The words count only if the program cannot have
+/// written them itself ([`may_say_internal`]).
+///
+/// A Rust panic is not here: libFuzzer's panic hook aborts the process at the panic, even one
+/// that the runtime would catch and turn into a Colibri panic (a host function's).
+pub fn internal_failure(error: &colibri::Error, src: &str) -> Option<String> {
+    let says_internal = |message: &str| is_internal(message) && !may_say_internal(src);
     match error {
         colibri::Error::Internal(m) => Some(format!("Error::Internal: {m}")),
         colibri::Error::Panic {
             message, location, ..
-        } if location.is_none() || message.starts_with("internal error") => {
+        } if location.is_none() || says_internal(message) => {
             Some(format!("internal panic: {message}"))
         }
         colibri::Error::Compile(report) => report
             .diagnostics
             .iter()
-            .find(|d| is_internal(&d.message))
+            .find(|d| says_internal(&d.message))
             .map(|d| format!("internal diagnostic: {}", d.message)),
         _ => None,
     }

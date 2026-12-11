@@ -6,7 +6,7 @@
 
 use std::sync::OnceLock;
 
-use colibri_fuzz::{is_internal, program};
+use colibri_fuzz::{is_internal, may_say_internal, program};
 use colibri_runtime as colibri;
 use libfuzzer_sys::fuzz_target;
 
@@ -44,12 +44,16 @@ fn config_for(src: &str) -> colibri::CheckConfig {
 fuzz_target!(|data: &[u8]| {
     let Some(src) = program(data) else { return };
     let report = colibri::check_source_with("fuzz.colibri", src, &config_for(src));
-    for d in &report.diagnostics {
-        assert!(
-            !is_internal(&d.message),
-            "internal diagnostic: {}",
-            d.message
-        );
+    // A program that writes the words itself (`@deprecated("internal error")`) is not judged by
+    // them; see `may_say_internal`.
+    if !may_say_internal(src) {
+        for d in &report.diagnostics {
+            assert!(
+                !is_internal(&d.message),
+                "internal diagnostic: {}",
+                d.message
+            );
+        }
     }
     // Rendering is part of the tool: it must not panic on any span the checker made.
     let _ = report.render(false);
