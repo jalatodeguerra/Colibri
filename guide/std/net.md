@@ -230,7 +230,7 @@ The certificate chain and private key a TLS server presents, from `tls_server` o
 fn reload(self) -> Result[()]
 ```
 
-Reads the two files given to `tls_server_files` again. Connections made from now on present the new certificate; connections that exist go on with the old one. A file that is missing or does not parse, or a key that does not match the certificate, is an error and the old certificate stays in use. A server made from text has no files and fails; use `reload_pem`. The files are read with the access `tls_server_files` was called with.
+Reads the two files given to `tls_server_files` again. Every handshake from now on presents the new certificate, also that of a connection accepted before but not yet past its handshake; a connection past its handshake goes on with the old one. A file that is missing or does not parse, or a key that does not match the certificate, is an error and the old certificate stays in use. A server made from text has no files and fails; use `reload_pem`. The files are read with the access `tls_server_files` was called with.
 
 #### `TlsServer.reload_pem`
 

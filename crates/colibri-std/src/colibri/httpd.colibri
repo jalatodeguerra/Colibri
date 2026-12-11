@@ -2385,8 +2385,8 @@ impl Server {
     pub fn connections(self) -> int => self.conns.len()
 
     /// Reads the certificate and key files again (a server whose `Options.tls` was made with
-    /// `net.tls_server_files`). Connections made from now on get the new certificate; the ones
-    /// that are open go on with theirs. A pair that cannot be used is an `err` and leaves the
+    /// `net.tls_server_files`). Every handshake from now on presents the new certificate; a
+    /// connection past its handshake goes on with the old one. A pair that cannot be used is an `err` and leaves the
     /// certificate in use as it was. An `err` too for a server that does not serve https.
     pub fn reload_tls(self) -> Result[()] {
         return match self.options.tls {

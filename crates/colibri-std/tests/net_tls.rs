@@ -1664,7 +1664,10 @@ fn main() -> Result[()] {
     }
     let l = net.listen_tls("127.0.0.1:0", cfg)?
     publish(l.addr())
-    let first = go serve(l.accept()?)
+    // The handshake picks the certificate: finish this one before the reload.
+    let c = l.accept()?
+    c.handshake()?
+    let first = go serve(c)
     cfg.reload_pem(pem("server2"), pem("server2-key"))?
     step()
     let second = go serve(l.accept()?)
