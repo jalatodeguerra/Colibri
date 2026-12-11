@@ -1255,8 +1255,7 @@ impl HostType for Body {
 /// read by a thread of its own.
 fn run_stream_with_cfg(
     cx: &mut Ctx,
-    proxy_env: ProxyEnv,
-    roots: Option<ureq::tls::RootCerts>,
+    (proxy_env, roots): (ProxyEnv, Option<ureq::tls::RootCerts>),
     cfg: RequestCfg,
     method: &str,
     url: &str,
@@ -1313,8 +1312,7 @@ fn run_stream(
         .map_or(Some(DEFAULT_TIMEOUT), |s| s.timeout);
     run_stream_with_cfg(
         cx,
-        proxy_env,
-        None,
+        (proxy_env, None),
         RequestCfg::with_timeout(timeout),
         method,
         url,
@@ -1553,7 +1551,7 @@ impl Client {
             self.snapshot_for_request(cx, path_or_url, &opts.headers, opts.timeout, false);
         let roots = self.roots();
         let body = (!opts.body.is_empty()).then(|| opts.body.as_bytes().to_vec());
-        run_stream_with_cfg(cx, proxy_env, roots, cfg, method, &url, &headers, body)
+        run_stream_with_cfg(cx, (proxy_env, roots), cfg, method, &url, &headers, body)
     }
 }
 
