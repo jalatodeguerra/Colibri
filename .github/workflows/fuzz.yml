@@ -80,7 +80,8 @@ jobs:
           # program that builds a cycle leaks it by design (the golden `leaks: Node` is one; see
           # `track_leaks`), and LeakSanitizer would report every such input. The first corpus
           # directory is the one that gets the new inputs.
-          cargo fuzz run --fuzz-dir fuzz ${{ matrix.target }} \
+          # `setarch -R` (no address space randomisation), as in ci.yml's sanitizer jobs.
+          setarch x86_64 -R cargo fuzz run --fuzz-dir fuzz ${{ matrix.target }} \
             "fuzz/work/${{ matrix.target }}" fuzz/seeds \
             -- $limit -timeout=10 -rss_limit_mb=2048 -detect_leaks=0 -max_len=8192 -dict=fuzz/colibri.dict
       # A failing input is the whole point of the run: upload it, even though the job fails.
