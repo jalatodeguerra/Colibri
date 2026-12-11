@@ -60,16 +60,26 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
                     }
                     return;
                 }
+                // The slices end at a deadline on the clock (a real sleep runs a little over,
+                // and a long sleep would drift by that much per slice); `left` also counts
+                // them down, so a clock whose sleep does not move it still ends.
+                let Some(state) = cx.state_mut::<State>() else {
+                    return;
+                };
+                let nanos = |s: f64| (s * 1e9).min(u64::MAX as f64) as u64;
+                let end = state.clock.monotonic_nanos().saturating_add(nanos(seconds));
                 let mut left = seconds;
-                while left > 0.0 {
-                    let slice = left.min(STOP_SLICE);
-                    if let Some(state) = cx.state_mut::<State>() {
-                        state.clock.sleep(slice);
-                    }
-                    left -= slice;
-                    if cx.stop_requested() {
+                while left > 0.0 && !cx.stop_requested() {
+                    let Some(state) = cx.state_mut::<State>() else {
+                        return;
+                    };
+                    let now = state.clock.monotonic_nanos();
+                    if now >= end {
                         return;
                     }
+                    let slice = left.min(STOP_SLICE).min((end - now) as f64 / 1e9);
+                    state.clock.sleep(slice);
+                    left -= slice;
                 }
             }),
         )?;

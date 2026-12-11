@@ -484,17 +484,25 @@ impl Scheduler {
     /// task that waits in `wait`). A slice that ends early (a completion woke it) ends the
     /// sleep, as it would have without the slices; a clock that does not wait (a fake one)
     /// takes every slice in full, so the total is the same.
+    ///
+    /// The slices run to a deadline on the clock, not to a sum of slices: each real sleep runs a
+    /// little over, and a long `wait` would drift by that much per slice.
     fn sleep_until_stopped(&mut self, seconds: f64, flag: &std::sync::atomic::AtomicBool) {
-        let mut left = seconds;
-        while left > 0.0 && !flag.load(std::sync::atomic::Ordering::Acquire) {
-            let slice = left.min(STOP_SLICE);
-            let before = self.clock.now();
-            self.sleep_on_clock(slice);
-            let slept = self.clock.now() - before;
-            if slept < slice * 0.9 {
+        let end = self.clock.now() + seconds;
+        loop {
+            if flag.load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
-            left -= slice;
+            let before = self.clock.now();
+            let left = end - before;
+            if left <= 0.0 {
+                return;
+            }
+            let slice = left.min(STOP_SLICE);
+            self.sleep_on_clock(slice);
+            if self.clock.now() - before < slice * 0.9 {
+                return;
+            }
         }
     }
 

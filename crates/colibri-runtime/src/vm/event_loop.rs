@@ -248,8 +248,9 @@ impl Vm {
 
     /// A flag that stops the program from another thread: once it is set, the program ends at its
     /// next safepoint, or in the `join` or channel wait it is in, with `Error::BudgetExhausted`
-    /// (what an exhausted instruction budget gives). A `wait(seconds)`, `time.sleep` or other
-    /// timer wait does not observe the flag: it ends when its time is up. Superseded by
+    /// (what an exhausted instruction budget gives). A `wait(seconds)` or `time.sleep` looks at
+    /// the flag every 50 ms, so it ends within that much after the flag is set; a host function
+    /// that blocks on something else ends when it returns. Superseded by
     /// [`Vm::cancel_handle`], which is public, reports [`Error::Cancelled`] and wakes waits; this
     /// stays for hosts that use it, and the two work side by side (the flag is not the cancel
     /// handle's). The same flag is given every time. Call it before running.
