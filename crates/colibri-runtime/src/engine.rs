@@ -184,7 +184,17 @@ pub(crate) trait RuntimeEngine: HostCx {
     fn set_host_class_hooks(&mut self, ty: TypeId, hooks: ClassHooks);
 
     /// Binds an `extern` function to its C library; the error is what a load failure shows.
-    fn bind_extern(&mut self, id: HostFnId, name: &str, def: &ExternDef) -> Result<(), String>;
+    ///
+    /// # Safety
+    /// As `colibri_vm::Machine::bind_extern`: opening the library runs its initialisers and the
+    /// program then calls C code, so the caller must have the embedder's trust in that native
+    /// code, which is the `ffi` capability.
+    unsafe fn bind_extern(
+        &mut self,
+        id: HostFnId,
+        name: &str,
+        def: &ExternDef,
+    ) -> Result<(), String>;
 
     // ---- REPL sessions (ARCHITECTURE §20) ----
 
