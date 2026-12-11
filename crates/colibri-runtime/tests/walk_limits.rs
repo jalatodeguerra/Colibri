@@ -137,6 +137,50 @@ fn hashes_agree() -> int {
     return if a.hash() == b.hash() { 1 } else { 0 }
 }
 
+// A copy of a value that shares its parts is made as a tree: 2 million enums here.
+fn copied() -> int {
+    let mut t = P.Leaf(1)
+    for i in 0..20 {
+        t = P.Pair(t, t)
+    }
+    let c = t.clone()
+    return 1
+}
+
+// Sets and maps of large elements: equality looks each element up in the other, and each lookup
+// compares 65,000 nodes (100 of them: 6.5 million).
+fn sets_equal() -> int {
+    let mut t = P.Leaf(1)
+    for i in 0..15 {
+        t = P.Pair(t, t)
+    }
+    let a = Set[P]()
+    let b = Set[P]()
+    let m: Map[P, int] = {:}
+    let n: Map[P, int] = {:}
+    for i in 0..100 {
+        a.add(P.Pair(P.Leaf(i), t))
+        b.add(P.Pair(P.Leaf(i), t))
+        m[P.Pair(P.Leaf(i), t)] = i
+        n[P.Pair(P.Leaf(i), t)] = i
+    }
+    return if a == b && m == n { 1 } else { 0 }
+}
+
+// Keys that agree on their first few thousand nodes hash alike: a lookup compares the key with
+// each of them, and all those comparisons share one bound.
+fn colliding_keys() -> int {
+    let mut t = P.Leaf(1)
+    for i in 0..18 {
+        t = P.Pair(t, t)
+    }
+    let s = Set[P]()
+    for i in 0..3 {
+        s.add(P.Pair(t, P.Leaf(i)))
+    }
+    return s.len()
+}
+
 // Four levels over 3,000 elements: 200 million elements to compare, half a minute of work if
 // nothing stopped it.
 fn deep_equal() -> int {
@@ -211,7 +255,7 @@ fn showing_a_shared_value_is_charged_to_the_budget() {
 #[test]
 fn comparing_a_shared_value_is_charged_to_the_budget() {
     for mode in MODES {
-        for name in ["equal", "same", "ordered", "hashed"] {
+        for name in ["equal", "same", "ordered", "hashed", "sets_equal"] {
             let mut vm = vm(mode, Some(200_000), None);
             let res = call(&mut vm, name);
             assert!(
@@ -298,6 +342,37 @@ fn showing_a_shared_value_asks_the_memory_limit_as_the_text_grows() {
 }
 
 #[test]
+fn copying_a_shared_value_is_charged_and_asks_the_memory_limit() {
+    for mode in MODES {
+        let mut charged = vm(mode, Some(200_000), None);
+        let res = call(&mut charged, "copied");
+        assert!(
+            matches!(res, Err(colibri::Error::BudgetExhausted { .. })),
+            "{mode:?}: {res:?}"
+        );
+        let mut limited = vm(mode, None, Some(MIB));
+        let res = call(&mut limited, "copied");
+        assert!(
+            matches!(res, Err(colibri::Error::MemoryLimit { .. })),
+            "{mode:?}: {res:?}"
+        );
+    }
+}
+
+#[test]
+fn keys_that_hash_alike_share_the_bound_of_one_lookup() {
+    for mode in MODES {
+        let mut vm = vm(mode, None, None);
+        let res = call(&mut vm, "colliding_keys");
+        assert!(
+            matches!(&res, Err(colibri::Error::Panic { message, .. })
+                if message.contains("too deeply to compare")),
+            "{mode:?}: {res:?}"
+        );
+    }
+}
+
+#[test]
 fn looking_up_a_shared_key_gives_up_instead_of_walking_the_whole_tree() {
     for mode in MODES {
         let mut vm = vm(mode, None, None);
@@ -312,6 +387,8 @@ fn looking_up_a_shared_key_gives_up_instead_of_walking_the_whole_tree() {
 
 #[test]
 fn a_value_within_the_limits_shows_and_compares_as_before() {
+    let mut big = vm(colibri::NativeMode::Off, Some(100_000_000), None);
+    assert_eq!(call(&mut big, "sets_equal").unwrap(), 1);
     let mut vm = vm(colibri::NativeMode::Off, Some(10_000_000), Some(64 * MIB));
     assert_eq!(call(&mut vm, "hashes_agree").unwrap(), 1);
     let small = r#"

@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
 use crate::heap::{ClassObj, ListObj, MapObj, SetObj};
-use crate::hooks::{Overrides, Stop};
+use crate::hooks::{Overrides, Stop, WALK_BLOCK, WALK_FREE};
 use crate::ordered::OrderedMap;
 use crate::value::Value;
 
@@ -34,6 +34,13 @@ pub(crate) struct Cloner {
     depth: usize,
     stack_base: usize,
     budget: usize,
+    /// How many values the copy has visited: a value that shares its parts is cheap to build
+    /// and, copied as a tree, as big as the tree, so the copy reports them to
+    /// [`Overrides::visited`] in blocks (the engine charges them).
+    visits: u64,
+    /// How many of them the caller has charged already (the elements of a collection that
+    /// `clone()` was called on).
+    prepaid: u64,
 }
 
 impl Cloner {
@@ -50,7 +57,24 @@ impl Cloner {
             depth: 0,
             stack_base,
             budget,
+            visits: 0,
+            prepaid: 0,
         }
+    }
+
+    /// The first `n` values visited were charged by the caller.
+    pub(crate) fn prepaid(&mut self, n: u64) {
+        self.prepaid = n;
+    }
+
+    /// Reports the values visited that no block covered (a copy of up to [`WALK_FREE`] more
+    /// than was prepaid is not charged).
+    pub(crate) fn finish(&self, ov: &mut dyn Overrides) -> Result<(), Stop> {
+        let rest = self.visits.saturating_sub(self.prepaid) % u64::from(WALK_BLOCK);
+        if rest > u64::from(WALK_FREE) {
+            ov.visited(rest as u32)?;
+        }
+        Ok(())
     }
 
     /// The objects made so far, to be taken apart when the copy is abandoned.
@@ -103,6 +127,10 @@ impl Cloner {
     fn clone_inner(&mut self, v: &Value, ov: &mut dyn Overrides) -> Result<Value, Stop> {
         if crate::stack_position().abs_diff(self.stack_base) > self.budget {
             return Err(Stop::TooDeep);
+        }
+        self.visits += 1;
+        if self.visits > self.prepaid && (self.visits - self.prepaid) % u64::from(WALK_BLOCK) == 0 {
+            ov.visited(WALK_BLOCK)?;
         }
         if matches!(v, Value::Struct(_) | Value::Enum(_) | Value::Obj(_))
             && let Some(answer) = ov.clone_value(v)

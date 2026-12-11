@@ -15,7 +15,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use crate::compare::equal_or_give_up;
+use crate::compare::KeyLookup;
 use crate::value::Value;
 
 /// Hashing gives up (and returns a constant) below this nesting, which only costs speed.
@@ -300,13 +300,14 @@ fn feed(
     nodes: &mut u32,
     host: &mut dyn FnMut(&Value) -> Option<u64>,
 ) {
+    if let Value::SomeObj(_) = v {
+        // Hashes as the boxed `some(obj)` it stands for, and counts as its nodes do (an equal
+        // value in the other form must stop feeding at the same point).
+        return feed(&v.unsugar(), h, depth, nodes, host);
+    }
     *nodes = nodes.saturating_add(1);
     if depth > MAX_HASH_DEPTH || *nodes > MAX_HASH_NODES {
         return;
-    }
-    if let Value::SomeObj(_) = v {
-        // Hashes as the boxed `some(obj)` it stands for.
-        return feed(&v.unsugar(), h, depth, nodes, host);
     }
     std::mem::discriminant(v).hash(h);
     match v {
@@ -473,7 +474,8 @@ impl OrderedMap {
     /// The position of the entry for `key`, or the index slot where it would be inserted.
     #[inline]
     fn probe(&self, hash: u64, key: &Value) -> Result<usize, usize> {
-        self.probe_with(hash, |k| equal_or_give_up(k, key))
+        let lookup = KeyLookup::new();
+        self.probe_with(hash, |k| lookup.equal(k, key))
     }
 
     /// [`OrderedMap::probe`] with the comparison of a stored key given by the caller.
@@ -732,6 +734,32 @@ mod tests {
 
     fn int(i: i64) -> Value {
         Value::Int(i)
+    }
+
+    /// The hash stops feeding after a number of nodes; `some(obj)` in its short form must count
+    /// as the boxed form does, or two equal keys would stop at different points.
+    #[test]
+    fn equal_keys_stop_hashing_at_the_same_node_in_either_form_of_some_obj() {
+        use colibri_check::types::TypeId;
+        let obj = crate::value::ClassObj::new(TypeId(3), vec![int(1)]);
+        // Marked released: a class object that is dropped otherwise is a bug the debug build says.
+        drop(obj.take_fields());
+        let key = |some: Value| {
+            let mut items: Vec<Value> = (0..i64::from(MAX_HASH_NODES) - 4).map(int).collect();
+            items.push(some);
+            items.push(int(5));
+            Value::tuple(items)
+        };
+        let short = key(Value::SomeObj(Rc::clone(&obj)));
+        let boxed = key(Value::option(Some(Value::Obj(Rc::clone(&obj)))));
+        assert_eq!(crate::compare::values_equal(&short, &boxed), Ok(true));
+        assert_eq!(hash_value(&short), hash_value(&boxed));
+        assert_eq!(table_hash(&short), table_hash(&boxed));
+        // The last element is fed in both: changing it changes the hash.
+        let mut other: Vec<Value> = (0..i64::from(MAX_HASH_NODES) - 4).map(int).collect();
+        other.push(Value::SomeObj(Rc::clone(&obj)));
+        other.push(int(6));
+        assert_ne!(hash_value(&short), hash_value(&Value::tuple(other)));
     }
 
     #[test]

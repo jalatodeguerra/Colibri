@@ -33,6 +33,9 @@ pub struct Guard {
     /// The comparison gives up after this many nodes (a comparison of keys, which has no
     /// engine to charge, is bounded this way).
     cap: u64,
+    /// Nodes that lookups of `Map` and `Set` keys made inside this walk visited (they count
+    /// toward `cap` too).
+    nested: Cell<u64>,
 }
 
 impl Guard {
@@ -44,6 +47,7 @@ impl Guard {
             budget,
             visits: Cell::new(0),
             cap: u64::MAX,
+            nested: Cell::new(0),
         }
     }
 
@@ -62,8 +66,23 @@ impl Guard {
         let n = self.visits.get() + 1;
         self.visits.set(n);
         depth > MAX_DEPTH
-            || n > self.cap
+            || n.saturating_add(self.nested.get()) > self.cap
             || crate::stack_position().abs_diff(self.base) > self.budget
+    }
+
+    /// Counts the nodes that a lookup of a key made inside this walk visited (`Map` and `Set`
+    /// equality look their keys up, with no engine): they are reported to `ov` and count toward
+    /// the cap.
+    fn nested_lookup(&self, nodes: u64, ov: &mut dyn Overrides) -> Result<(), Stop> {
+        if nodes == 0 {
+            return Ok(());
+        }
+        let total = self.nested.get().saturating_add(nodes);
+        self.nested.set(total);
+        if self.visits.get().saturating_add(total) > self.cap {
+            return Err(Stop::TooDeep);
+        }
+        ov.visited(u32::try_from(nodes).unwrap_or(u32::MAX))
     }
 
     /// Whether a block of nodes has been visited since the last report.
@@ -91,6 +110,56 @@ thread_local! {
     /// `Map` or `Set` key, a constant pattern. The evaluator checks it around every expression
     /// and panics, so the stand-in answer is never used.
     static GAVE_UP: Cell<bool> = const { Cell::new(false) };
+    /// How many nodes the lookups of keys on this thread have visited (it wraps): a walk that
+    /// looks keys up (`Map` and `Set` equality) charges the difference.
+    static LOOKUP_NODES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// One lookup of a `Map` or `Set` key: the comparisons with every stored key it meets share
+/// one allowance of [`PLAIN_NODES`] nodes, so keys that hash alike cannot multiply the work of
+/// a lookup that nothing charges. When the allowance is used up, the answer is "not equal" and
+/// [`take_gave_up`] says so (the evaluator panics: the values nest too deeply to compare).
+pub(crate) struct KeyLookup {
+    guard: Guard,
+}
+
+impl KeyLookup {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        KeyLookup {
+            guard: Guard::here(),
+        }
+    }
+
+    /// Whether the stored key `stored` equals the key looked up, `key`.
+    #[inline]
+    pub(crate) fn equal(&self, stored: &Value, key: &Value) -> bool {
+        match (stored, key) {
+            (Value::Int(x), Value::Int(y)) => return x == y,
+            (Value::Str(x), Value::Str(y)) => return x == y,
+            _ => {}
+        }
+        equal(stored, key, 0, &self.guard, &mut Plain).unwrap_or_else(|_| {
+            GAVE_UP.set(true);
+            false
+        })
+    }
+}
+
+impl Drop for KeyLookup {
+    #[inline]
+    fn drop(&mut self) {
+        let n = self.guard.visits.get();
+        if n > 0 {
+            LOOKUP_NODES.set(LOOKUP_NODES.get().wrapping_add(n));
+        }
+    }
+}
+
+/// [`LOOKUP_NODES`] now.
+#[inline]
+fn lookup_nodes() -> u64 {
+    LOOKUP_NODES.get()
 }
 
 /// [`values_equal`] for callers that cannot report an error: when the comparison gives up the
@@ -288,7 +357,10 @@ fn equal_collections(
                 return Ok(false);
             }
             for (k, v) in x.snapshot() {
-                match y.get(&k) {
+                let before = lookup_nodes();
+                let found = y.get(&k);
+                guard.nested_lookup(lookup_nodes().wrapping_sub(before), ov)?;
+                match found {
                     Some(other) if equal(&v, &other, depth + 1, guard, ov)? => {}
                     _ => return Ok(false),
                 }
@@ -296,7 +368,18 @@ fn equal_collections(
             true
         }
         (Value::Set(x), Value::Set(y)) => {
-            x.len() == y.len() && x.snapshot().iter().all(|item| y.contains(item))
+            if x.len() != y.len() {
+                return Ok(false);
+            }
+            for item in x.snapshot() {
+                let before = lookup_nodes();
+                let found = y.contains(&item);
+                guard.nested_lookup(lookup_nodes().wrapping_sub(before), ov)?;
+                if !found {
+                    return Ok(false);
+                }
+            }
+            true
         }
         _ => false,
     })
