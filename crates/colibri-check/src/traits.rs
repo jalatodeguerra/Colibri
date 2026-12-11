@@ -267,7 +267,6 @@ impl Env<'_> {
             && self.user_impl_for(ty, ORD).is_none()
     }
 
-    /// The explicit implementation of `iface` for the head of `ty`, if there is one.
     /// The interface arguments that the explicit `impl` of `iface` for `ty` fixes: for
     /// `impl[T: Ord] Spans[T] for Iv[T]` and `Iv[int]`, `[int]`. `None` when `ty` has no such
     /// impl, or when the impl leaves one of its arguments open (a parameter that only a bound
@@ -290,6 +289,7 @@ impl Env<'_> {
         Some(args)
     }
 
+    /// The explicit implementation of `iface` for the head of `ty`, if there is one.
     fn user_impl_for(&self, ty: &Ty, iface: TypeId) -> Option<ImplId> {
         self.by_key.get(&(key_of(ty)?, iface)).copied()
     }

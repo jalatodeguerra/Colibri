@@ -195,6 +195,11 @@ pub(crate) struct FnCtx<'c, 'a> {
     pub obligations: Vec<Obligation>,
     /// Calls of generic functions, whose type arguments must all be known by the end.
     pub generic_calls: Vec<GenericCall>,
+    /// The `Origin::Bound` obligations, by index in `obligations`, with an interface argument
+    /// that may still be an open variable: what [`FnCtx::infer_from_bounds`] looks at. Each is
+    /// dropped once its arguments are known, so a long body does not walk every bound at every
+    /// call.
+    pub bounds_open: Vec<usize>,
     /// The type parameters of the function being called, by name, with the types this call gives
     /// them: what a default value that names `T` (`empty[T]()`) means at the call.
     pub default_scope: Vec<(String, Ty)>,
@@ -334,6 +339,7 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             done: Vec::new(),
             obligations: Vec::new(),
             generic_calls: Vec::new(),
+            bounds_open: Vec::new(),
             default_scope: Vec::new(),
             diverging_rets: Vec::new(),
             send_checks: Vec::new(),

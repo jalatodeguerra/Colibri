@@ -931,6 +931,9 @@ impl FnCtx<'_, '_> {
         let map = Checker::param_map(generics, &vars);
         for g in generics {
             for b in g.bounds.iter().filter(|b| !b.implied) {
+                if !b.args.is_empty() {
+                    self.bounds_open.push(self.obligations.len());
+                }
                 self.obligations.push(Obligation {
                     ty: g.ty().subst(&map),
                     iface: b.iface,
@@ -1161,7 +1164,14 @@ impl FnCtx<'_, '_> {
         // parameters whatever the order they are written in (DESIGN §5.4).
         let is_closure = |source: usize| matches!(&args[source].value.kind, ExprKind::Closure(_));
         pending.sort_by_key(|&(source, _)| (is_closure(source), source));
+        let mut bounds_tried = false;
         for (source, i) in pending {
+            // What the other arguments fixed reaches the closures through the bounds too:
+            // `fn apply[T, S: Spans[T]](s: S, f: fn(T) -> str)` knows `T` from `s` before `f`.
+            if !bounds_tried && is_closure(source) {
+                bounds_tried = true;
+                self.infer_from_bounds();
+            }
             let arg = &args[source];
             let param = &params[i];
             let expr = self.check_expr(&arg.value, Some(&param.ty));

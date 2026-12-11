@@ -9,7 +9,7 @@ use colibri_syntax::{Diagnostic, Span};
 use crate::checker::{Dep, ParamInfo, ScriptStep};
 use crate::hir::{self, Block, Body, Expr};
 use crate::modules::ModId;
-use crate::obligations::{Obligation, Origin};
+use crate::obligations::Obligation;
 use crate::types::Ty;
 use crate::zonk;
 
@@ -130,33 +130,38 @@ impl<'c, 'a> FnCtx<'c, 'a> {
     /// Fixes a type argument that only a bound mentions. In
     /// `fn first_lo[T: Ord, S: Spans[T]](items: List[S]) -> T` no parameter has a `T`, but once
     /// `S` is `Iv[int]` the bound `Iv[int]: Spans[T]` has one impl, and it says `T` is `int`.
-    /// Runs when a call has its arguments, and again when the body is settled.
+    /// Runs before the closures of a call are checked, when the call has its arguments, and
+    /// again when the body is settled.
     pub(crate) fn infer_from_bounds(&mut self) {
-        for i in 0..self.obligations.len() {
-            let ob = &self.obligations[i];
-            if !matches!(ob.origin, Origin::Bound { .. }) || ob.args.is_empty() {
+        let open = std::mem::take(&mut self.bounds_open);
+        let mut still_open = Vec::with_capacity(open.len());
+        for i in open {
+            let Some(ob) = self.obligations.get(i) else {
                 continue;
-            }
-            let args: Vec<Ty> = ob.args.iter().map(|a| self.infer.resolve(a)).collect();
+            };
+            let iface = ob.iface;
+            let args: Vec<Ty> = ob.args.iter().map(|a| self.infer.shallow(a)).collect();
             if !args.iter().any(|a| matches!(a, Ty::Infer(_))) {
                 continue;
             }
             let ty = self.infer.resolve(&ob.ty);
             if matches!(ty, Ty::Infer(_)) {
+                still_open.push(i);
                 continue;
             }
-            let Some(wanted) = self.ck.env().impl_iface_args(&ty, ob.iface) else {
-                continue;
-            };
-            if wanted.len() != args.len() {
-                continue;
-            }
-            for (have, want) in args.iter().zip(&wanted) {
-                if matches!(have, Ty::Infer(_)) {
-                    let _ = self.infer.unify(have, want);
+            let wanted = self.ck.env().impl_iface_args(&ty, iface);
+            match wanted {
+                Some(wanted) if wanted.len() == args.len() => {
+                    for (have, want) in args.iter().zip(&wanted) {
+                        if matches!(have, Ty::Infer(_)) {
+                            let _ = self.infer.unify(have, want);
+                        }
+                    }
                 }
+                _ => still_open.push(i),
             }
         }
+        self.bounds_open = still_open;
     }
 
     fn settle_dyns(&mut self) {
