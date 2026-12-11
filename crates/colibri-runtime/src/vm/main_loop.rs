@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use crate::ctx::{Caller, Ctx};
 use crate::error::Error;
+use crate::main_thread::MainThread;
 
 use super::Vm;
 
@@ -85,6 +86,9 @@ pub enum MainLoopError {
     Running,
     /// The `Vm` is a thread task's isolate, which has no main thread of its own.
     NotMain,
+    /// [`Ctx::take_main_thread_loop`]: the host did not say which thread is the process's main
+    /// one ([`Vm::set_main_thread`]).
+    NoMainThread,
 }
 
 impl std::fmt::Display for MainLoopError {
@@ -94,6 +98,9 @@ impl std::fmt::Display for MainLoopError {
             MainLoopError::Running => "the main loop is running already",
             MainLoopError::NotMain => {
                 "the main loop belongs to the main thread, not to a thread task's isolate"
+            }
+            MainLoopError::NoMainThread => {
+                "this program does not know which thread is the process's main one"
             }
         })
     }
@@ -136,6 +143,155 @@ impl Ctx<'_> {
         }
         core.insert_state(Slot::Taken(Box::new(driver)));
         Ok(())
+    }
+}
+
+impl Ctx<'_> {
+    /// [`Ctx::take_main_loop`] for a driver that must run on the **process's main thread**: a
+    /// system that insists on it (macOS's AppKit, which is what `winit` and `tao` are on macOS).
+    /// `colibri run` and a built program run the program on a thread of their own, with a big stack,
+    /// and keep the main thread free for this. The driver runs there, with a [`RemoteLoop`]; the
+    /// `Vm` stays on its thread and does what the driver asks of it (`step`, a callback), one
+    /// request at a time, until the driver returns. Everything else is as for `take_main_loop`.
+    ///
+    /// The driver is made on the `Vm`'s thread and runs on the main one, so it is `Send`: make
+    /// the window system's loop inside it, and keep script callbacks in the `Vm`'s state
+    /// ([`Ctx::insert_state`]) to reach them from [`RemoteLoop::try_with`]. Taking the loop
+    /// fails with [`MainLoopError::NoMainThread`] where the host did not say which thread that is
+    /// ([`Vm::set_main_thread`]; the command line tool does).
+    pub fn take_main_thread_loop(
+        &mut self,
+        driver: impl FnOnce(&mut RemoteLoop) -> Result<(), Failed> + Send + 'static,
+    ) -> Result<(), MainLoopError> {
+        let Some(main) = self.eng.core_mut().state_mut::<MainThread>().cloned() else {
+            return Err(MainLoopError::NoMainThread);
+        };
+        self.take_main_loop(move |main_loop| serve_remote(main_loop, &main, driver))
+    }
+}
+
+/// Why a [`RemoteLoop`] call gave no value: the run ended. Either the program failed (a panic,
+/// a cancel, an exhausted budget: the `Vm` thread holds the error and reports it as the run's)
+/// or the `Vm` is gone. The driver leaves its loop and returns it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Failed;
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the run ended (the program reports why)")
+    }
+}
+
+impl std::error::Error for Failed {}
+
+type Request = Box<dyn FnOnce(&mut MainLoop<'_>, &mut Option<Error>) + Send>;
+
+enum Msg {
+    Request(Request),
+    Done(Option<String>),
+}
+
+/// The main loop as the driver of [`Ctx::take_main_thread_loop`] sees it, from the process's main
+/// thread. The `Vm` is on another thread, so each call is a request the `Vm`'s thread answers;
+/// what a request returns crosses back, and a closure that runs on the `Vm`'s side is `Send`.
+pub struct RemoteLoop {
+    requests: std::sync::mpsc::Sender<Msg>,
+}
+
+impl RemoteLoop {
+    /// Runs `f` with the [`MainLoop`] on the `Vm`'s thread and gives its result back: for
+    /// anything the driver does with the program (the pieces of a step, a callback: reach the
+    /// [`Callback`](crate::Callback) from the `Vm`'s state, `main_loop.vm().state_mut::<..>()`, and
+    /// call it with `main_loop` as the caller). `Err(Failed)` when the run has ended.
+    pub fn with<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut MainLoop<'_>) -> R + Send + 'static,
+    ) -> Result<R, Failed> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let request: Request = Box::new(move |main_loop, _| {
+            let _ = tx.send(f(main_loop));
+        });
+        self.requests
+            .send(Msg::Request(request))
+            .map_err(|_| Failed)?;
+        rx.recv().map_err(|_| Failed)
+    }
+
+    /// [`RemoteLoop::with`] for a closure that can fail with the program's error: the `Vm`'s
+    /// thread keeps the error, to report it as the run's, and the driver gets `Err(Failed)`.
+    pub fn try_with<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut MainLoop<'_>) -> Result<R, Error> + Send + 'static,
+    ) -> Result<R, Failed> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let request: Request = Box::new(move |main_loop, held| match f(main_loop) {
+            Ok(value) => {
+                let _ = tx.send(Ok(value));
+            }
+            Err(e) => {
+                held.get_or_insert(e);
+                let _ = tx.send(Err(Failed));
+            }
+        });
+        self.requests
+            .send(Msg::Request(request))
+            .map_err(|_| Failed)?;
+        rx.recv().map_err(|_| Failed)?
+    }
+
+    /// [`MainLoop::step`].
+    pub fn step(&self) -> Result<Step, Failed> {
+        self.try_with(|main_loop| main_loop.step())
+    }
+
+    /// [`MainLoop::set_waker`].
+    pub fn set_waker(&self, waker: Waker) -> Result<(), Failed> {
+        self.with(move |main_loop| main_loop.set_waker(waker))
+    }
+}
+
+/// What the `Vm`'s thread does for [`Ctx::take_main_thread_loop`]: sends the driver to the main
+/// thread and answers its requests until it is done.
+fn serve_remote(
+    main_loop: &mut MainLoop<'_>,
+    main: &MainThread,
+    driver: impl FnOnce(&mut RemoteLoop) -> Result<(), Failed> + Send + 'static,
+) -> Result<(), Error> {
+    let (tx, rx) = std::sync::mpsc::channel::<Msg>();
+    let done = tx.clone();
+    let mut remote = RemoteLoop { requests: tx };
+    let sent = main.run(move || {
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| driver(&mut remote)));
+        // Before the end is said, so that a request that is still in flight finds nobody.
+        drop(remote);
+        let panicked = outcome
+            .err()
+            .map(|payload| colibri_core::external::panic_message(&*payload));
+        let _ = done.send(Msg::Done(panicked));
+    });
+    if !sent {
+        return Err(Error::Internal(
+            "the process's main thread is not serving jobs any more".to_string(),
+        ));
+    }
+    let mut held: Option<Error> = None;
+    let mut panicked = None;
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            Msg::Request(request) => request(main_loop, &mut held),
+            Msg::Done(message) => {
+                panicked = message;
+                break;
+            }
+        }
+    }
+    match (held, panicked) {
+        (Some(e), _) => Err(e),
+        (None, Some(message)) => Err(Error::Internal(format!(
+            "the driver of the main loop panicked: {message}"
+        ))),
+        (None, None) => Ok(()),
     }
 }
 
@@ -292,6 +448,13 @@ impl Vm {
         {
             *slot = Slot::Empty;
         }
+    }
+
+    /// Says which thread is the process's main one: where [`Ctx::take_main_thread_loop`] sends
+    /// its driver. The host makes the handle with [`crate::main_thread`] and serves its work on
+    /// that thread.
+    pub fn set_main_thread(&mut self, main: MainThread) {
+        self.engine.core_mut().insert_state(main);
     }
 
     /// Runs `driver` as the main loop: the call an embedder that owns the thread makes in place

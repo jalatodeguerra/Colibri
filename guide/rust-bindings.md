@@ -404,6 +404,28 @@ sleeps would be real. A coroutine that waits for a condition (`wait_until`) is l
 millisecond, as in the normal loop, so a program that has one wakes the window system a thousand
 times a second; use `wait` or a signal where the program can.
 
+### When the window system insists on the process's main thread
+
+`colibri run` and a built program run the program on a thread of their own, with a big stack,
+and keep the process's main thread free. A driver made with `take_main_loop` runs on the program's
+thread. That is enough where a window system may run on any thread (Windows and Linux, where
+`winit` asks for it with `with_any_thread(true)`), and not on macOS, where AppKit must be driven
+from the main thread. For that, a host function calls `Ctx::take_main_thread_loop` with a
+driver that is `Send`: it runs on the process's main thread, and gets a `RemoteLoop` instead of a
+`MainLoop`. The `Vm` stays on its thread and answers the driver's requests: `remote.step()`
+(one `step`), `remote.set_waker(..)`, and `remote.try_with(|main_loop| ..)` or
+`remote.with(|main_loop| ..)` for anything else that needs the program, such as calling a script
+callback. A closure of `with` runs on the program's thread, so it is `Send`; a `Callback` is not,
+so a binding keeps it in the `Vm`'s state (`cx.insert_state`) and takes it out there
+(`main_loop.vm().state_mut::<..>()`). An error that the program ends with (a panic, a cancel, a
+budget) stays on the program's side and is the run's error as before; the driver sees `Failed` and
+leaves its loop. A driver that panics is an error of the run, not a crash of the process.
+Everything else is as for `take_main_loop`: the loop starts where `run_event_loop` would, `--watch`
+reloads at the tick, a built program does the same. The error `MainLoopError::NoMainThread` says
+that the host did not name its main thread (`Vm::set_main_thread`): the command line tool does, and
+an embedder makes the handle with `colibri::main_thread()`, gives it to the `Vm` and serves it on
+the thread that must be the main one.
+
 ## Building the crate on its own
 
 The crate names `colibri-runtime = "0.1"`, and that crate is not on crates.io (Colibri is not

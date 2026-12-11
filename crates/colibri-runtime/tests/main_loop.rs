@@ -48,6 +48,15 @@ struct World {
 }
 
 fn world(source: &str, stay_open: bool) -> (colibri::Vm, World) {
+    world_with(source, stay_open, |_, _| {})
+}
+
+/// [`world`], with `extra` to register more before the program is loaded.
+fn world_with(
+    source: &str,
+    stay_open: bool,
+    extra: impl FnOnce(&mut colibri::Vm, &OsLoop),
+) -> (colibri::Vm, World) {
     let os = OsLoop::new().with_patience(PATIENCE);
     let out = Out::default();
     let mut vm = colibri::Vm::builder()
@@ -109,6 +118,7 @@ fn world(source: &str, stay_open: bool) -> (colibri::Vm, World) {
         vm.register_fn("loop_turns", move || os.turns() as i64)
             .unwrap();
     }
+    extra(&mut vm, &os);
     vm.load_source("app.colibri", source).unwrap();
     (vm, World { os, out, gate })
 }
@@ -634,4 +644,248 @@ fn a_thread_task_isolate_cannot_take_the_loop() {
         "{}",
         out.text()
     );
+}
+
+/// The script's key handler, kept in the `Vm`'s state: the driver on another thread reaches it
+/// through a request to the `Vm`'s thread.
+struct Handler(colibri::Callback<(String,), ()>);
+
+/// A thread that stands for the process's main thread: it serves the jobs the `Vm` sends it.
+fn pretend_main(vm: &mut colibri::Vm) -> (colibri::MainThread, std::thread::JoinHandle<()>) {
+    let (handle, work) = colibri::main_thread();
+    vm.set_main_thread(handle.clone());
+    let thread = std::thread::Builder::new()
+        .name("pretend-main".to_string())
+        .spawn(move || work.serve())
+        .unwrap();
+    (handle, thread)
+}
+
+/// `open_window_on_main(on_key)`: `take_main_thread_loop`, with the thread the driver ran on noted.
+fn register_main_thread_window(
+    vm: &mut colibri::Vm,
+    os: &OsLoop,
+    stay_open: bool,
+    ran_on: &Arc<Mutex<Option<String>>>,
+) {
+    let os = os.clone();
+    let ran_on = Arc::clone(ran_on);
+    vm.register_fn(
+        "open_window_on_main",
+        move |cx: &mut colibri::Ctx, on_key: colibri::Callback<(String,), ()>| {
+            cx.insert_state(Handler(on_key));
+            let os = os.clone();
+            let ran_on = Arc::clone(&ran_on);
+            cx.take_main_thread_loop(move |remote| {
+                *ran_on.lock().unwrap() =
+                    Some(std::thread::current().name().unwrap_or("").to_string());
+                os.run_remote(remote, stay_open, |remote, key| {
+                    remote.try_with(move |ml| {
+                        let handler = ml
+                            .vm()
+                            .state_mut::<Handler>()
+                            .map(|h| h.0.clone())
+                            .expect("the handler was kept");
+                        handler.call(ml, (key,))
+                    })
+                })
+            })
+            .map_err(|e| e.to_string())
+        },
+    )
+    .unwrap();
+}
+
+const MAIN_THREAD_PROGRAM: &str = r#"
+fn ticker() {
+    for i in 1..=3 {
+        wait(0.05)
+        print("tick {i}")
+        if i == 1 {
+            key_later("a")
+        }
+    }
+    close_window()
+}
+
+fn main() {
+    go ticker()
+    open_window_on_main(fn(k: str) { print("key {k}") })
+    print("main is over")
+}
+"#;
+
+#[test]
+fn a_driver_for_the_main_thread_runs_there_while_the_program_runs_on_its_own() {
+    let ran_on = Arc::new(Mutex::new(None));
+    let (mut vm, w) = world_with(MAIN_THREAD_PROGRAM, true, |vm, os| {
+        register_main_thread_window(vm, os, true, &ran_on);
+    });
+    let (handle, thread) = pretend_main(&mut vm);
+    run(&mut vm).unwrap();
+    handle.stop();
+    thread.join().unwrap();
+    // The driver ran on the thread that serves the main thread's jobs, not on the `Vm`'s.
+    assert_eq!(ran_on.lock().unwrap().as_deref(), Some("pretend-main"));
+    // And the program's coroutines, timers and callbacks went on, in the order of their events.
+    assert_eq!(
+        w.out.text(),
+        "main is over\ntick 1\nkey a\ntick 2\ntick 3\n"
+    );
+    assert!(w.os.turns() < 30, "{} turns", w.os.turns());
+}
+
+#[test]
+fn a_driver_for_the_main_thread_needs_a_main_thread() {
+    let (mut vm, w) = world_with(
+        "fn main() {\n    print(open_window_on_main(fn(k: str) {}))\n}\n",
+        true,
+        |vm, os| register_main_thread_window(vm, os, true, &Arc::default()),
+    );
+    // (No `set_main_thread`: an embedder that did not say.)
+    run(&mut vm).unwrap();
+    assert!(
+        w.out
+            .text()
+            .contains("does not know which thread is the process's main one"),
+        "{}",
+        w.out.text()
+    );
+}
+
+#[test]
+fn a_panic_the_program_has_ends_the_run_with_that_error_under_a_main_thread_driver() {
+    let (mut vm, w) = world_with(
+        r#"
+fn boom() {
+    wait(0.02)
+    let xs = [1]
+    print(xs[3])
+}
+
+fn main() {
+    go boom()
+    open_window_on_main(fn(k: str) {})
+}
+"#,
+        true,
+        |vm, os| register_main_thread_window(vm, os, true, &Arc::default()),
+    );
+    let (handle, thread) = pretend_main(&mut vm);
+    let err = run(&mut vm).unwrap_err();
+    handle.stop();
+    thread.join().unwrap();
+    assert!(
+        matches!(&err, colibri::Error::Panic { message, .. } if message.contains("out of bounds")),
+        "{err}"
+    );
+    drop(w);
+}
+
+#[test]
+fn a_callback_that_panics_ends_the_run_with_its_error_under_a_main_thread_driver() {
+    let (mut vm, w) = world_with(
+        r#"
+fn main() {
+    open_window_on_main(fn(k: str) {
+        let xs = [1]
+        print(xs[8])
+    })
+    key_later("x")
+}
+"#,
+        true,
+        |vm, os| register_main_thread_window(vm, os, true, &Arc::default()),
+    );
+    let (handle, thread) = pretend_main(&mut vm);
+    let err = run(&mut vm).unwrap_err();
+    handle.stop();
+    thread.join().unwrap();
+    assert!(matches!(err, colibri::Error::Panic { .. }), "{err}");
+    drop(w);
+}
+
+#[test]
+fn a_cancel_ends_a_main_thread_driver_and_the_run() {
+    let (mut vm, w) = world_with(
+        r#"
+fn waiter() {
+    held()
+}
+
+fn main() {
+    go waiter()
+    open_window_on_main(fn(k: str) {})
+}
+"#,
+        true,
+        |vm, os| register_main_thread_window(vm, os, true, &Arc::default()),
+    );
+    let (handle, thread) = pretend_main(&mut vm);
+    let cancel = vm.cancel_handle();
+    let os = w.os.clone();
+    let canceller = std::thread::spawn(move || {
+        let began = Instant::now();
+        while os.sleeps() == 0 {
+            assert!(began.elapsed() < PATIENCE);
+            std::thread::yield_now();
+        }
+        while !cancel.cancel() {
+            std::thread::yield_now();
+        }
+    });
+    let began = Instant::now();
+    let err = run(&mut vm).unwrap_err();
+    canceller.join().unwrap();
+    handle.stop();
+    thread.join().unwrap();
+    assert!(matches!(err, colibri::Error::Cancelled { .. }), "{err}");
+    assert!(began.elapsed() < Duration::from_secs(15));
+}
+
+#[test]
+fn a_main_thread_driver_that_panics_is_an_error_of_the_run() {
+    let (mut vm, _w) = world_with("fn main() {\n    boom_window()\n}\n", true, |vm, _| {
+        vm.register_fn("boom_window", |cx: &mut colibri::Ctx| {
+            cx.take_main_thread_loop(|_| panic!("the window system failed"))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    });
+    let (handle, thread) = pretend_main(&mut vm);
+    let err = run(&mut vm).unwrap_err();
+    handle.stop();
+    thread.join().unwrap();
+    assert!(
+        err.to_string().contains("the window system failed"),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_waker_is_gone_when_the_driver_returns() {
+    let out = Out::default();
+    let mut vm = colibri::Vm::builder()
+        .stdout_shared(Box::new(out.clone()))
+        .build();
+    vm.register_fn("slow", |cx: &mut colibri::Ctx| -> i64 {
+        cx.run_async(|| 5)
+    })
+    .unwrap();
+    vm.load_source("app.colibri", "fn main() {\n    print(slow())\n}\n")
+        .unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    vm.run_main_loop(move |ml| {
+        ml.set_waker(colibri::Waker::new(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        Ok(())
+    })
+    .unwrap();
+    // The driver is over. What the program does now, on the normal loop, wakes nobody.
+    vm.run_main().unwrap();
+    vm.run_event_loop().unwrap();
+    assert_eq!(out.text(), "5\n");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }

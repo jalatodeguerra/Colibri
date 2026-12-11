@@ -77,16 +77,10 @@ fn start(mut command: Command) -> Proc {
     let (etx, err) = mpsc::channel();
     let mut stderr = child.stderr.take().unwrap();
     thread::spawn(move || {
-        // Line by line, so that a test can wait for what the tool says while it runs.
+        // All of it, when the program has closed it.
         let mut text = String::new();
-        let mut buf = [0u8; 4096];
-        while let Ok(n) = stderr.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            text.push_str(&String::from_utf8_lossy(&buf[..n]));
-            let _ = etx.send(text.clone());
-        }
+        let _ = stderr.read_to_string(&mut text);
+        let _ = etx.send(text);
     });
     Proc {
         child,
@@ -98,7 +92,9 @@ fn start(mut command: Command) -> Proc {
 
 impl Proc {
     fn stderr_text(&self) -> String {
-        self.err.try_iter().last().unwrap_or_default()
+        self.err
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_default()
     }
 
     /// Reads output until a line that `want` accepts has come.
@@ -189,6 +185,114 @@ fn a_ticker_keeps_printing_while_a_binding_owns_the_loop_under_run() {
     assert_eq!(code, 0, "stderr: {stderr}");
     // The three half-seconds were real time.
     assert!(began.elapsed() >= Duration::from_millis(1400));
+}
+
+/// A driver that must run on the process's main thread (macOS): it does, while the program runs
+/// on the `colibri` thread, and the ticker, the key handler and the end of the program work.
+const ON_MAIN: &str = r#"import headless
+
+fn ticker() {
+    wait(0.05)
+    print("driver on {headless.driver_thread()}")
+    print("program on {headless.thread_name()}")
+    headless.key_later("a", 10)
+    wait(0.2)
+    print("tick")
+    headless.quit()
+}
+
+fn main() {
+    go ticker()
+    headless.run_on_main(true, fn(k: str) { print("key {k} on {headless.thread_name()}") })
+}
+"#;
+
+const ON_MAIN_OUT: [&str; 4] = [
+    "driver on main",
+    "program on colibri",
+    "key a on colibri",
+    "tick",
+];
+
+#[test]
+fn a_driver_for_the_main_thread_runs_there_under_run() {
+    let w = World::new("hl-main-run");
+    let dir = package(&w, ON_MAIN);
+    let (lines, stderr, code) = start(run_command(&dir)).end();
+    assert_eq!(lines, ON_MAIN_OUT, "stderr: {stderr}");
+    assert_eq!(code, 0, "stderr: {stderr}");
+}
+
+#[test]
+fn a_driver_for_the_main_thread_runs_there_in_a_built_program() {
+    let w = World::new("hl-main-build");
+    let dir = package(&w, ON_MAIN);
+    let host = colibri_lang::platform::Target::host()
+        .expect("a tested platform")
+        .name();
+    let exe = w
+        .root
+        .join(format!("app-main{}", std::env::consts::EXE_SUFFIX));
+    let built = w.colibri(
+        &dir,
+        &[
+            "build",
+            "--target",
+            &host,
+            "--runner",
+            HEADLESS,
+            "-o",
+            &exe.display().to_string(),
+        ],
+        "",
+    );
+    assert_eq!(built.code, 0, "{}", built.stderr);
+    let (lines, stderr, code) = start(Command::new(&exe)).end();
+    assert_eq!(lines, ON_MAIN_OUT, "stderr: {stderr}");
+    assert_eq!(code, 0, "stderr: {stderr}");
+}
+
+#[test]
+fn a_driver_for_the_main_thread_ends_the_program_as_the_normal_loop_does() {
+    let w = World::new("hl-main-exit");
+    let dir = package(
+        &w,
+        r#"import headless
+import os
+
+fn leave() {
+    wait(0.05)
+    os.exit(4)
+}
+
+fn main() {
+    go leave()
+    headless.run_on_main(true, fn(k: str) {})
+}
+"#,
+    );
+    let (_, stderr, code) = start(run_command(&dir)).end();
+    assert_eq!(code, 4, "stderr: {stderr}");
+    fs::write(
+        dir.join("main.colibri"),
+        r#"import headless
+
+fn boom() {
+    wait(0.05)
+    let xs = [1]
+    print(xs[7])
+}
+
+fn main() {
+    go boom()
+    headless.run_on_main(true, fn(k: str) {})
+}
+"#,
+    )
+    .unwrap();
+    let (_, stderr, code) = start(run_command(&dir)).end();
+    assert_eq!(code, 101, "stderr: {stderr}");
+    assert!(stderr.contains("out of bounds"), "stderr: {stderr}");
 }
 
 #[test]
@@ -464,10 +568,19 @@ fn main() {
 /// is restarts it, the new `main` calls `run` again and finds the loop running.
 #[test]
 fn a_reload_happens_at_the_drivers_tick() {
-    let w = World::new("hl-watch");
+    reload_under("run");
+}
+
+#[test]
+fn a_reload_happens_at_the_tick_of_a_driver_on_the_main_thread() {
+    reload_under("run_on_main");
+}
+
+fn reload_under(call: &str) {
+    let w = World::new(&format!("hl-watch-{call}"));
     let program = |tag: &str, extra: &str| {
         format!(
-            "import headless\n\nlet mut n = 0\n\nfn tag() -> str => \"{tag}\"\n\nfn ticker() {{\n    while true {{\n        n = n + 1\n        print(\"{{tag()}} {{n}}\")\n        wait_real(0.05)\n    }}\n}}\n{extra}\nfn main() {{\n    go ticker()\n    headless.run(true, fn(k: str) {{}})\n}}\n"
+            "import headless\n\nlet mut n = 0\n\nfn tag() -> str => \"{tag}\"\n\nfn ticker() {{\n    while true {{\n        n = n + 1\n        print(\"{{tag()}} {{n}}\")\n        wait_real(0.05)\n    }}\n}}\n{extra}\nfn main() {{\n    go ticker()\n    headless.{call}(true, fn(k: str) {{}})\n}}\n"
         )
     };
     let dir = package(&w, &program("one", ""));

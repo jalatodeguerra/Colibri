@@ -293,16 +293,49 @@ pub fn build_vm_with_worker_std(
     colibri_std::install_with(&mut vm, config)
         .expect("the standard library registers into a new Vm");
     bindings::register_all(&mut vm, bindings).expect("a binding registers into a new Vm");
+    // Where a binding that must run its loop on the process's main thread sends it.
+    if let Some(main) = MAIN_THREAD.get() {
+        vm.set_main_thread(main.clone());
+    }
     vm
 }
 
+/// The process's main thread, when [`on_big_stack`] was called on it (the command line tool is: its
+/// main thread serves jobs while the program runs on a thread of its own).
+static MAIN_THREAD: std::sync::OnceLock<colibri_runtime::MainThread> = std::sync::OnceLock::new();
+
 /// Runs `f` on a thread with a [`STACK_SIZE`] stack and returns its result.
+///
+/// The thread that calls it waits for `f`. When it is the process's main thread, it does the jobs
+/// that the program sends it while it waits: the driver of a window system that must run there
+/// (`Ctx::take_main_thread_loop`; macOS insists, and the program does not run on that thread).
 pub fn on_big_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let serving = (thread::current().name() == Some("main")).then(|| {
+        let (handle, work) = colibri_runtime::main_thread();
+        let _ = MAIN_THREAD.set(handle.clone());
+        (handle, work)
+    });
+    let stop = serving.as_ref().map(|(handle, _)| handle.clone());
     let handle = thread::Builder::new()
         .name("colibri".to_string())
         .stack_size(STACK_SIZE)
-        .spawn(f)
+        .spawn(move || {
+            // Also when `f` panics: the main thread must not wait for jobs for ever.
+            struct Stop(Option<colibri_runtime::MainThread>);
+            impl Drop for Stop {
+                fn drop(&mut self) {
+                    if let Some(main) = self.0.take() {
+                        main.stop();
+                    }
+                }
+            }
+            let _stop = Stop(stop);
+            f()
+        })
         .expect("the operating system can start a thread");
+    if let Some((_, work)) = serving {
+        work.serve();
+    }
     match handle.join() {
         Ok(value) => value,
         Err(panic) => std::panic::resume_unwind(panic),

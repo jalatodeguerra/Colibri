@@ -156,4 +156,34 @@ impl OsLoop {
             }
         }
     }
+
+    /// [`OsLoop::run`] for a driver on the process's main thread (`Ctx::take_main_thread_loop`):
+    /// the program is on another thread, and each step and each key handler is a request to it.
+    pub fn run_remote(
+        &self,
+        remote: &colibri::RemoteLoop,
+        stay_open: bool,
+        mut on_key: impl FnMut(&colibri::RemoteLoop, String) -> Result<(), colibri::Failed>,
+    ) -> Result<(), colibri::Failed> {
+        let proxy = self.proxy();
+        remote.set_waker(colibri::Waker::new(move || proxy.send(Event::Wake)))?;
+        loop {
+            let timeout = match remote.step()? {
+                colibri::Step::Done if !stay_open => return Ok(()),
+                colibri::Step::Done => None,
+                colibri::Step::Wait(timeout) => timeout,
+            };
+            let Some(events) = self.wait(timeout) else {
+                panic!("the loop slept through work: nobody woke it");
+            };
+            self.turns.fetch_add(1, Ordering::SeqCst);
+            for event in events {
+                match event {
+                    Event::Wake => {}
+                    Event::Key(key) => on_key(remote, key)?,
+                    Event::Quit => return Ok(()),
+                }
+            }
+        }
+    }
 }

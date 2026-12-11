@@ -81,6 +81,7 @@ mod func;
 mod handle;
 mod host;
 mod iface;
+mod main_thread;
 mod reload;
 mod render;
 mod repl;
@@ -247,13 +248,15 @@ pub use func::Fn;
 pub use handle::{Handle, Ref, RefMut};
 pub use host::{HostFault, HostFn, Plain, RawHostFn, Registration, WithCtx};
 pub use iface::{DefaultValue, Interface};
+pub use main_thread::{MainThread, MainThreadWork, main_thread};
 pub use reload::{ReloadOptions, ReloadOutcome};
 pub use render::{render_diagnostic, render_diagnostics};
 pub use repl::{Repl, ReplError, ReplErrorKind, ReplOutput, ReplValue};
 pub use types::{EnumVariantDesc, SigDesc, TypeDesc, TypeRegistry, VariantPayloadDesc};
 pub use vm::{
-    DEFAULT_MAX_BACKGROUND_OPERATIONS, DEFAULT_MAX_CALL_DEPTH, Driver, HostModule, MainLoop,
-    MainLoopError, Module, SessionCheck, SessionError, Step, TestInfo, Vm, VmBuilder, Waker,
+    DEFAULT_MAX_BACKGROUND_OPERATIONS, DEFAULT_MAX_CALL_DEPTH, Driver, Failed, HostModule,
+    MainLoop, MainLoopError, Module, RemoteLoop, SessionCheck, SessionError, Step, TestInfo, Vm,
+    VmBuilder, Waker,
 };
 
 /// The debugger interface (L10), hidden until it has settled: what `colibri debug` builds on,

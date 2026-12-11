@@ -6,6 +6,8 @@
 //! The script's side, `import headless`:
 //!
 //! - `run(stay_open, on_key)` takes the loop (the binding's `App.run`); `on_key` gets each key.
+//! - `run_on_main(stay_open, on_key)` is `run` for a driver that must be on the process's main thread
+//!   (macOS); `driver_thread()` and `thread_name()` say where the driver and the caller ran.
 //! - `quit()` closes the "window"; `key_later(text, ms)` sends a key from another thread.
 //! - `turns()`, `sleeps()`, `wakes()` count what the loop did.
 //! - `hold()` blocks the calling thread (in a thread task) until `release()`.
@@ -26,6 +28,8 @@ fn os() -> &'static OsLoop {
     LOOP.get_or_init(|| OsLoop::new().with_patience(Duration::from_secs(60)))
 }
 
+static DRIVER_THREAD: Mutex<String> = Mutex::new(String::new());
+
 static RELEASED: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
 /// The script's key handler. It is state of the `Vm`, not a capture of the driver, so that the
@@ -37,10 +41,7 @@ struct Handler(colibri::Callback<(String,), ()>);
 fn headless(m: &mut colibri::Module<'_>) -> Result<(), colibri::Error> {
     m.register_fn(
         "run",
-        |cx: &mut colibri::Ctx,
-         stay_open: bool,
-         on_key: colibri::Callback<(String,), ()>|
-         -> Result<(), String> {
+        |cx: &mut colibri::Ctx, stay_open: bool, on_key: colibri::Callback<(String,), ()>| {
             cx.insert_state(Handler(on_key));
             match cx.take_main_loop(move |ml| {
                 os().run(ml, stay_open, |ml, key| {
@@ -51,11 +52,37 @@ fn headless(m: &mut colibri::Module<'_>) -> Result<(), colibri::Error> {
                 })
             }) {
                 // A restart under `--watch`: the driver is running, and the new handler is in.
-                Ok(()) | Err(colibri::MainLoopError::Running) => Ok(()),
-                Err(e) => Err(e.to_string()),
+                Ok(()) | Err(colibri::MainLoopError::Running) => {}
+                Err(e) => cx.raise(e.to_string()),
             }
         },
     )?;
+    m.register_fn(
+        "run_on_main",
+        |cx: &mut colibri::Ctx, stay_open: bool, on_key: colibri::Callback<(String,), ()>| {
+            cx.insert_state(Handler(on_key));
+            match cx.take_main_thread_loop(move |remote| {
+                *DRIVER_THREAD.lock().unwrap() =
+                    std::thread::current().name().unwrap_or("").to_string();
+                os().run_remote(remote, stay_open, |remote, key| {
+                    remote.try_with(move |ml| {
+                        let Some(handler) = ml.vm().state_mut::<Handler>().map(|h| h.0.clone())
+                        else {
+                            return Ok(());
+                        };
+                        handler.call(ml, (key,))
+                    })
+                })
+            }) {
+                Ok(()) | Err(colibri::MainLoopError::Running) => {}
+                Err(e) => cx.raise(e.to_string()),
+            }
+        },
+    )?;
+    m.register_fn("driver_thread", || DRIVER_THREAD.lock().unwrap().clone())?;
+    m.register_fn("thread_name", || {
+        std::thread::current().name().unwrap_or("").to_string()
+    })?;
     m.register_fn("quit", || os().proxy().send(Event::Quit))?;
     m.register_fn("key_later", |text: String, ms: i64| {
         let proxy = os().proxy();
