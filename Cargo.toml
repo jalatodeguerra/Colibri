@@ -36,7 +36,7 @@ codegen-units = 1
 strip = true
 
 # The editor and debugger servers are not on the path of a running program:
-# optimised for size, they keep the `colibri` binary under its 20 MB gate (DESIGN §17.4) now that it
+# optimised for size, they keep the `colibri` binary under its 20.5 MB gate (DESIGN §17.4) now that it
 # carries the worker pool. (A profile that inherits `release`, like `web`, takes the package overrides of `release` too:
 # `web` sets its own below.)
 [profile.release.package.colibri-lsp]

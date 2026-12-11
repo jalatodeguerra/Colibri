@@ -556,8 +556,10 @@ jobs:
           echo 'fn main() { print("native ok") }' > "$RUNNER_TEMP/hello.colibri"
           "target/release/colibri$EXE" run --native=always "$RUNNER_TEMP/hello.colibri"
 
-  # DESIGN §17.4: a stripped release `colibri` is under 20 MB (17 MB before the native tier, which
-  # adds about 3.3 MB; raised 2026-12-07), and a built program starts fast.
+  # DESIGN §17.4: a stripped release `colibri` is under 20.5 MB, and a built program starts fast.
+  # (17 MB before the native tier, which adds about 3.3 MB: raised to 20 MB 2026-12-07. 20 MB before
+  # TLS server support, the rustls server side and TLS in `net`, which add about 280 KB: raised to
+  # 20.5 MB 2026-12-11.)
   # The `colibri` measured is the one that ships: with the web runner inside. The runner is built
   # first (`crates/colibri-web` with `--profile web`, opt-level z, 3.6 MB) and gzipped (1.1 MB), and `COLIBRI_WEB_RUNNER` names it for
   # the build of `colibri` (`crates/colibri-cli/build.rs`); embedded raw it would not fit.
@@ -586,8 +588,8 @@ jobs:
       - name: Size gate
         run: |
           size=$(stat -c %s target/release/colibri)
-          echo "colibri (with the web runner): $size bytes (limit 20000000)"
-          test "$size" -le 20000000
+          echo "colibri (with the web runner): $size bytes (limit 20500000)"
+          test "$size" -le 20500000
       # The demo page, built by the shipped `colibri`: the runner it writes is the one that was
       # embedded, byte for byte (the gzip round trip), and the page works when served and run
       # under node (no browser): `examples/web/smoke.mjs`.

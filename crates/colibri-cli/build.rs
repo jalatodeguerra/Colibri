@@ -2,7 +2,7 @@
 //!
 //! `COLIBRI_WEB_RUNNER` is the absolute path of the runner the release pipeline built from
 //! `crates/colibri-web` and compressed with `gzip -9n` (a raw `.wasm` works too, but it is 3.6 MB
-//! and the tool's size gate is 20 MB: see `colibri build --web` in the README). Without it the cfg
+//! and the tool's size gate is 20.5 MB: see `colibri build --web` in the README). Without it the cfg
 //! `web_runner` is not set, and `colibri build --web` says that this `colibri` was built without
 //! the runner. A path that is not there, or a file that is neither gzip nor wasm, fails the build:
 //! a release that silently lacks its runner is worse than one that does not build.
