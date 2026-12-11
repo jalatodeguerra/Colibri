@@ -316,6 +316,7 @@ dependencies = [
  "colibri-lang",
  "colibri-lsp",
  "colibri-runtime",
+ "libc",
  "mimalloc",
  "serde_json",
 ]

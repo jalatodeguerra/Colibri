@@ -21,6 +21,9 @@ use crate::error::Error;
 
 use super::Vm;
 
+/// What `run_event_loop_watching` runs between ticks (the reload).
+pub(super) type Between<'a> = dyn FnMut(&mut Vm) -> Result<(), Error> + 'a;
+
 /// What a driver of the main loop is: it runs the window system's loop on the main thread and
 /// returns when that loop is over. Its error is the run's error. It is not `Send`: the driver
 /// runs on the thread that called [`Ctx::take_main_loop`], which is the one that has the `Vm`.
@@ -153,7 +156,7 @@ pub struct MainLoop<'a> {
     vm: &'a mut Vm,
     poll: f64,
     max_sleep: Option<f64>,
-    between: Option<&'a mut (dyn FnMut(&mut Vm) -> Result<(), Error> + 'a)>,
+    between: Option<&'a mut Between<'a>>,
     last: f64,
     waker_set: bool,
     _run: Option<colibri_core::cancel::RunGuard>,
@@ -307,7 +310,7 @@ impl Vm {
         driver: impl FnOnce(&mut MainLoop<'_>) -> Result<(), Error>,
         poll: f64,
         max_sleep: Option<f64>,
-        between: Option<&mut (dyn FnMut(&mut Vm) -> Result<(), Error> + '_)>,
+        between: Option<&mut Between<'_>>,
     ) -> Result<(), Error> {
         if poll <= 0.0 || poll.is_nan() {
             return Err(Error::Internal(format!(
@@ -320,7 +323,7 @@ impl Vm {
             vm: self,
             poll,
             max_sleep,
-            between: between.map(|b| -> &mut dyn FnMut(&mut Vm) -> Result<(), Error> { b }),
+            between: between.map(|b| -> &mut Between<'_> { b }),
             last,
             waker_set: false,
             _run: run,
@@ -337,7 +340,7 @@ impl Vm {
         driver: Driver,
         poll: f64,
         max_sleep: Option<f64>,
-        between: Option<&mut (dyn FnMut(&mut Vm) -> Result<(), Error> + '_)>,
+        between: Option<&mut Between<'_>>,
     ) -> Result<(), Error> {
         let result = self.hand_over(driver, poll, max_sleep, between);
         if let Some(slot) = self.main_slot() {

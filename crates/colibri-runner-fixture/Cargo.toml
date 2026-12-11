@@ -46,8 +46,18 @@ name = "colibri-runner-fixture-v3"
 path = "src/bin/runner-v3.rs"
 test = false
 
+# A runner whose binding owns the main thread's event loop (a headless stand-in), for the tests of
+# `Ctx::take_main_loop` under `run`, `run --watch` and a built executable.
+[[bin]]
+name = "colibri-runner-headless"
+path = "src/bin/headless.rs"
+test = false
+
 [dev-dependencies]
 serde_json = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = { workspace = true }
 
 [lints]
 workspace = true
