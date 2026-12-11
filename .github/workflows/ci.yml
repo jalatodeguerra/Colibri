@@ -50,6 +50,10 @@ jobs:
         run: |
           cargo clippy -p colibri-lang --no-default-features --all-targets -- -D warnings
           cargo test -p colibri-lang --no-default-features --test native_default
+      # The fuzz crate is its own workspace, built only by the nightly fuzz.yml: lint it here, so
+      # that a change to the crates' API breaks this PR and not the next night's fuzzing.
+      - name: fuzz crate
+        run: cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --target-dir target -- -D warnings
 
   # The VS Code extension, as it ships: the manifest is checked (the debugger it contributes,
   # against the launch attributes the adapter reads), the client is bundled with esbuild and
