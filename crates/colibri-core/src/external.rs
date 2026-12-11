@@ -1127,7 +1127,13 @@ mod tests {
         }
         let p = sched.submit_work(|_| 9u8).expect("submit");
         assert!(sched.ext().wait(std::time::Duration::from_secs(20)));
-        assert!(calls.load(Ordering::SeqCst) >= 1);
+        // The hook runs on the pool's thread right after the post: the wait may see the id
+        // before it has run.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while calls.load(Ordering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < deadline, "the hook never ran");
+            std::thread::yield_now();
+        }
         assert_eq!(sched.collect(p, super::Waited::Blocked).expect("result"), 9);
     }
 }

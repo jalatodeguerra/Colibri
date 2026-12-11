@@ -85,10 +85,7 @@ fn main() {
     vm.run_main().unwrap();
     vm.run_event_loop().unwrap();
     assert_eq!(peer.join().unwrap(), "world\n");
-    assert_eq!(
-        out.contents(),
-        "accepted\ngot Some(\"hello\")\nanswered\n".replace("Some(\"hello\")", "some(\"hello\")")
-    );
+    assert_eq!(out.contents(), "accepted\ngot some(\"hello\")\nanswered\n");
     // Woken by the socket's readiness, in a handful of turns: the driver was asleep between.
     assert!(os.wakes() >= 1, "the poller never woke the driver");
     assert!(os.sleeps() >= 1);
