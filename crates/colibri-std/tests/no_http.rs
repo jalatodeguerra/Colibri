@@ -61,3 +61,36 @@ fn the_rest_of_the_network_stack_is_still_there() {
     )
     .unwrap_or_else(|e| panic!("{}", e.render(false)));
 }
+
+#[test]
+fn net_keeps_its_tls_names_and_they_fail_with_one_clear_error() {
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder()
+        .stdout(Box::new(out.clone()))
+        .allow(Cap::Net)
+        .allow(Cap::Fs)
+        .build();
+    colibri_std::install(&mut vm).unwrap();
+    vm.load_source(
+        "app/main.colibri",
+        r#"import net
+
+fn main() {
+    let client = net.tls_client()
+    client.set_insecure(true)
+    match net.tls_server("x", "y") {
+        ok(_) => print("unexpected")
+        err(e) => print(e.message())
+    }
+    match net.connect_tls("127.0.0.1:1", client) {
+        ok(_) => print("unexpected")
+        err(e) => print(e.message())
+    }
+}
+"#,
+    )
+    .unwrap_or_else(|e| panic!("{}", e.render(false)));
+    vm.run_main().unwrap_or_else(|e| panic!("{e}"));
+    let text = out.contents();
+    assert_eq!(text.matches("has no TLS").count(), 2, "{text}");
+}
