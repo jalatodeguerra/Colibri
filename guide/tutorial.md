@@ -1480,9 +1480,30 @@ While it runs, `curl -d 'buy milk' http://127.0.0.1:8080/notes` creates a note a
 Before you put a server like this on a network, read the limits in the
 [`httpd` reference](std/httpd.md): `httpd.Options` bounds the size of a request, the time a
 client may take and the number of connections, and a request that breaks the HTTP syntax is
-refused. TLS (https), HTTP/2 and WebSockets are not built; put a reverse proxy in front for
-https. For a bigger example with a typed JSON body, a streamed response and a graceful stop,
-read [`examples/scripts/notes`](../examples/scripts/notes/notes.colibri).
+refused. HTTP/2 and WebSockets are not built. For a bigger example with a typed JSON body, a
+streamed response and a graceful stop, read
+[`examples/scripts/notes`](../examples/scripts/notes/notes.colibri).
+
+To serve https, give `httpd` a certificate chain and a private key, as PEM files (what your
+certificate authority or `certbot` writes), through `Options.tls`. The same `Options` with no
+`tls` serves plain http, and a program that serves both starts two servers. Reading the files
+needs the `fs` capability, and `reload_tls` picks up a renewed certificate for the connections
+made after it, without a restart:
+
+```colibri,no-run
+import httpd
+import net
+
+fn main() -> Result[()] {
+    let cert = net.tls_server_files("fullchain.pem", "privkey.pem")?
+    let server = httpd.listen("0.0.0.0:8443", httpd.Options { tls: some(cert) })?
+    // Call `server.reload_tls()` after the files are renewed.
+    return server.serve(fn(r) => ok(httpd.text(200, "hello over https\n")))
+}
+```
+
+A client side is `net.connect_tls("example.com:443", net.tls_client())`, which checks the server's
+certificate against the same web roots as `http`; `add_roots` trusts a private CA besides them.
 
 ## 14. Where to go next
 

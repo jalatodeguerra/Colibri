@@ -33,12 +33,16 @@
 //!
 //! # Features
 //!
-//! `http` (on by default) is the `http` module, a blocking HTTP and HTTPS client. It is the one
-//! part that needs TLS (`ureq` and `rustls`, and through them `ring`, which compiles C). With
-//! `default-features = false` the module is not built: `import http` is the error of any module
-//! that does not exist, [`MODULES`] and [`interfaces`] leave it out, and the tree has no TLS crate,
-//! so a crate that embeds the standard library can `cargo check` for another system without that
-//! system's C toolchain. `net` and `httpd` (plain TCP) stay.
+//! `http` (on by default) is the `http` module, a blocking HTTP and HTTPS client, and implies
+//! `tls`: TLS for `net` sockets (`net.connect_tls`, `net.listen_tls`, `Conn.start_tls`, ...) and
+//! https for `httpd`. TLS is the one part that needs `rustls` (and through it `ring`, which
+//! compiles C) and the web roots, and `http` also `ureq`. With `default-features = false` neither
+//! is built: `import http` is the error of any module that does not exist, [`MODULES`] and
+//! [`interfaces`] leave it out, and the tree has no TLS crate, so a crate that embeds the standard
+//! library can `cargo check` for another system without that system's C toolchain. `net` and
+//! `httpd` (plain TCP) stay, and so do the TLS names of `net`, which then fail with "this build of
+//! Colibri has no TLS": the interface of `net` is the same in every build. `features = ["tls"]`
+//! alone gives TLS without the HTTP client.
 
 mod args;
 mod assets;

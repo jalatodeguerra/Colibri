@@ -5,6 +5,24 @@
 //! type. Every address is `"host:port"` (`"127.0.0.1:8080"`, `"[::1]:0"`, `"localhost:9000"`);
 //! port `0` asks the system for a free port, and `addr()` says which one it picked.
 //!
+//! # TLS
+//!
+//! `net.connect_tls(addr, config)` and `net.listen_tls(addr, config)` give the same `Conn` with
+//! TLS (rustls) between it and the socket; `Conn.start_tls` and `Conn.accept_tls` upgrade a plain
+//! one (STARTTLS). A `TlsClient` (`net.tls_client()`) trusts the roots `http` trusts plus those
+//! `add_roots` is given, and `set_insecure` turns the checks off; a `TlsServer` (`tls_server`,
+//! `tls_server_files`) holds the certificate and key, and `reload` swaps them for the connections
+//! made afterwards. TLS adds no thread and no new kind of wait: the session is a state machine
+//! (`tls.rs`) that never touches the socket by itself, `transport.rs` feeds it from the same
+//! non-blocking socket, and a handshake, a read, a write or a close that needs the socket to be
+//! readable or writable waits for it with the poller like a plain call. The handshake of a
+//! connection is driven by one coroutine at a time (the `hs` turn queue of the `Conn`), the first
+//! to read or write on an accepted connection, so a silent client cannot hold up `accept`. A
+//! write returns after rustls has handed all its bytes to the socket; `close_write` sends the TLS
+//! `close_notify` before shutting the writing end. Without the `tls` feature the same names
+//! exist (`tls_off.rs`) and fail with "this build of Colibri has no TLS", so the interface does
+//! not depend on the build.
+//!
 //! # How waiting works (the same on Linux, macOS and Windows)
 //!
 //! Every socket (listener, accepted and connected streams) is non-blocking.

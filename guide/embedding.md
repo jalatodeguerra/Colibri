@@ -669,12 +669,13 @@ colibri-std = { version = "0.1", default-features = false }
 colibri-lsp = { version = "0.1", default-features = false }  # if it embeds `colibri_lsp::Analysis` too
 ```
 
-and gets the rest of the standard library, `net` and `httpd` (plain TCP) included, with no TLS
-crate in its tree. `import http` is then the error of any module that does not exist (the same as
+and gets the rest of the standard library, `net` and `httpd` included, with no TLS crate in its
+tree (the TLS names of `net` stay and fail with "this build of Colibri has no TLS"; the `tls`
+feature alone brings TLS for `net` and https for `httpd` without the HTTP client). `import http` is then the error of any module that does not exist (the same as
 in a web build, where the modules that reach the machine are left out), and `colibri_std::MODULES`
 and `colibri_std::interfaces()` do not list it. The `colibri` tool and the project runners keep the
 feature on. (`cargo tree -p colibri-std --no-default-features` shows the tree without it; CI keeps it free of `ureq`,
-`rustls` and `ring`.)
+`rustls`, `webpki-roots` and `ring`.)
 
 The process's signals stay with the host. A script's `os.interrupted()` (a channel of Ctrl-C and
 `SIGTERM`, see [the tools](tools.md#stopping-a-program-ctrl-c-and-sigterm)) installs no handler
