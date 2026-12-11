@@ -1155,3 +1155,19 @@ fn a_comment_that_trails_an_arm_does_not_end_the_alignment_run() {
         "fn f() {\n    match e {\n        .A(x)      => 1 /* c */\n        .Longer(y) => 2\n    }\n}\n",
     );
 }
+
+#[test]
+fn a_tuple_index_on_a_number_keeps_its_space() {
+    // Found by fuzzing: `0 .0` is the field `0` of the number `0`; printed as `0.0` it is a float.
+    check("fn f() {\n    g(0 .0)\n}\n", "fn f() {\n    g(0 .0)\n}\n");
+    check(
+        "fn f() {\n    g(0   .1 .0)\n}\n",
+        "fn f() {\n    g(0 .1.0)\n}\n",
+    );
+    check(
+        "fn f() {\n    g(1.5 .0)\n}\n",
+        "fn f() {\n    g(1.5 .0)\n}\n",
+    );
+    // A name before the index needs no space.
+    check("fn f() {\n    g(t.0.1)\n}\n", "fn f() {\n    g(t.0.1)\n}\n");
+}
