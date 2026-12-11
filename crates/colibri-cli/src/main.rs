@@ -332,6 +332,13 @@ fn main() -> ExitCode {
             if let Err(code) = colibri_lang::buildcmd::refuse_library(&file, "run") {
                 return code;
             }
+            // Watch mode reloads code into a running program, so there is no point before the
+            // program starts where a warning could stop it: refuse the pair instead of ignoring
+            // the flag.
+            if watch && deny.deny_warnings {
+                eprintln!("error: `--deny-warnings` cannot be used with `--watch`");
+                return ExitCode::from(2);
+            }
             if let Some(code) = hand_over(&file, runner.runner.as_deref(), deps, watch) {
                 return code;
             }

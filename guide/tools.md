@@ -75,7 +75,8 @@ Each warning has a name that it shows in a note (`unused_variable`, `unused_mut`
 warning inside it (see [the tour](tour.md#conditional-code-and-deprecation)). `colibri check
 --deny-warnings` prints the warnings as usual and then exits with 1 if any is left, which is what a
 CI job wants; `colibri run` and `colibri test` take the same flag and stop with 1 before any code
-of the program, or any test, has run.
+of the program, or any test, has run. `colibri run --watch` refuses the flag, since it reloads
+into a program that is already running.
 
 ```colibri
 fn average(xs: List[int]) -> float? {

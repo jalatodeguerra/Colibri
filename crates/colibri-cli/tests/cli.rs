@@ -1452,6 +1452,20 @@ fn deny_warnings_stops_run_before_the_program_starts() {
 }
 
 #[test]
+fn deny_warnings_is_refused_with_watch() {
+    // Watch mode reloads into a running program, so the flag could not stop it before it starts.
+    let warns = temp_file("deny_watch.colibri", WARNS);
+    let out = colibri(&["run", "--watch", "--deny-warnings", warns.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty(), "the program ran: {:?}", out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("--deny-warnings") && err.contains("--watch"),
+        "{err}"
+    );
+}
+
+#[test]
 fn deny_warnings_stops_test_before_the_tests_run() {
     let warns = temp_file("deny_test.colibri", WARNS);
     let out = colibri(&["test", "--deny-warnings", warns.to_str().unwrap()]);
