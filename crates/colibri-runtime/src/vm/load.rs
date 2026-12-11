@@ -725,6 +725,7 @@ impl Vm {
 
     pub(super) fn teardown(&mut self) {
         self.release_entry();
+        self.drop_main_loop();
         self.entry_pending = false;
         self.engine.shutdown();
         self.engine.core_mut().flush();

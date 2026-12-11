@@ -1,0 +1,348 @@
+//! A host that owns the main thread's event loop: a window system, a game loop, an audio host.
+//!
+//! `colibri run` ends a program in [`Vm::run_event_loop`], which ticks the scheduler and sleeps
+//! until the next timer. A window system cannot be run like that: it must own the main thread
+//! (macOS requires it) and it sleeps in its own wait for events. So a binding hands the thread
+//! over the other way round. A host function calls [`Ctx::take_main_loop`] with a *driver*;
+//! when the program reaches its event loop (after `main`, and after the top-level statements),
+//! the `Vm` calls the driver, with a [`MainLoop`], instead of sleeping on the clock. The driver
+//! runs the window system's loop, and on each turn of it asks the `MainLoop` for one
+//! [`MainLoop::step`]: the same turn the event loop makes (cancellation, reload under
+//! `colibri run --watch`, one tick, the time to the next one), so that the program behaves as
+//! under the normal loop. The `MainLoop` tells the driver's own loop, through the driver's
+//! [`Waker`], whenever something becomes due earlier than the driver's sleep: that is what
+//! keeps the program from being polled.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::ctx::{Caller, Ctx};
+use crate::error::Error;
+
+use super::Vm;
+
+/// What a driver of the main loop is: it runs the window system's loop on the main thread and
+/// returns when that loop is over. Its error is the run's error. It is not `Send`: the driver
+/// runs on the thread that called [`Ctx::take_main_loop`], which is the one that has the `Vm`.
+pub type Driver = Box<dyn FnOnce(&mut MainLoop<'_>) -> Result<(), Error>>;
+
+/// What the runtime tells the driver's own loop, from any thread, when work becomes due before
+/// the time the driver was told to sleep for: a background operation completed (`run_async`),
+/// a socket became ready, a thread task sent on a channel, a signal arrived, a cancel was
+/// requested. A binding makes it from what wakes its OS loop (for winit, a clone of the
+/// `EventLoopProxy`: `Waker::new(move || { let _ = proxy.send_event(Wake); })`).
+///
+/// A wake is only a reason to look: it may come when there is nothing to do (the work was
+/// already seen), and it may come while the driver is not asleep, so the driver's loop must
+/// keep one pending (an OS event queue does) and then call [`MainLoop::step`].
+/// The function must not block and must not touch the `Vm`.
+#[derive(Clone)]
+pub struct Waker(Arc<dyn Fn() + Send + Sync>);
+
+impl Waker {
+    /// A waker that calls `wake`, on whatever thread has the news.
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Waker {
+        Waker(Arc::new(wake))
+    }
+
+    /// Tells the driver's loop to look.
+    pub fn wake(&self) {
+        (self.0)();
+    }
+}
+
+impl std::fmt::Debug for Waker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Waker")
+    }
+}
+
+/// What a [`MainLoop::step`] found.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Step {
+    /// Nothing is left that a tick could move: no coroutine is alive, or each waits for an event
+    /// that only code that is not running can cause. Under the normal loop the program ends
+    /// here. A driver that keeps a window open goes on with its own loop, and the [`Waker`]
+    /// (and its own events) tell it when to [`MainLoop::step`] again; a headless driver returns.
+    Done,
+    /// The program has work. The driver sleeps in its own loop for at most this long (`None`:
+    /// until the waker or an event of its own: a coroutine waits for a background operation),
+    /// then steps again.
+    Wait(Option<Duration>),
+}
+
+/// Why [`Ctx::take_main_loop`] did not take the loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainLoopError {
+    /// A driver was taken already and has not started: there is one main loop.
+    Taken,
+    /// A driver is running now. Under `colibri run --watch` a restart runs `main` again while the
+    /// driver goes on, and the new `main` finds this: the loop is the binding's already, and it
+    /// may treat the call as done.
+    Running,
+    /// The `Vm` is a thread task's isolate, which has no main thread of its own.
+    NotMain,
+}
+
+impl std::fmt::Display for MainLoopError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            MainLoopError::Taken => "the main loop was taken already",
+            MainLoopError::Running => "the main loop is running already",
+            MainLoopError::NotMain => {
+                "the main loop belongs to the main thread, not to a thread task's isolate"
+            }
+        })
+    }
+}
+
+impl std::error::Error for MainLoopError {}
+
+/// Where a `Vm` keeps the main loop's driver (in the host state of its core, so that a [`Ctx`]
+/// reaches it).
+pub(crate) enum Slot {
+    Empty,
+    Taken(Driver),
+    Running,
+    /// A thread task's isolate.
+    Worker,
+}
+
+impl Ctx<'_> {
+    /// Takes the main thread's event loop for `driver`, for a window system, game loop or audio
+    /// host that must run on the main thread and sleeps in its own wait. Call it from a host
+    /// function (`gui.App.run()`); it returns at once, and the program goes on to its end. Then,
+    /// where `colibri run` would sleep in its event loop, the `Vm` calls `driver` with a
+    /// [`MainLoop`] on the same thread. See [`MainLoop`] for what a driver does with it, and
+    /// the module's description for the whole shape. It works the same in `colibri run`,
+    /// `--watch`, a program built by `colibri build`, and an embedding that calls
+    /// [`Vm::run_event_loop`]. The driver runs once, and when it returns the run is over: the
+    /// coroutines still alive are cancelled at the shutdown.
+    ///
+    /// A call that cannot take the loop says why ([`MainLoopError`]).
+    pub fn take_main_loop(
+        &mut self,
+        driver: impl FnOnce(&mut MainLoop<'_>) -> Result<(), Error> + 'static,
+    ) -> Result<(), MainLoopError> {
+        let core = self.eng.core_mut();
+        match core.state_mut::<Slot>() {
+            None | Some(Slot::Empty) => {}
+            Some(Slot::Taken(_)) => return Err(MainLoopError::Taken),
+            Some(Slot::Running) => return Err(MainLoopError::Running),
+            Some(Slot::Worker) => return Err(MainLoopError::NotMain),
+        }
+        core.insert_state(Slot::Taken(Box::new(driver)));
+        Ok(())
+    }
+}
+
+/// The scheduler as a driver sees it, from inside its own event loop. The driver gets one in
+/// [`Ctx::take_main_loop`]'s closure (or [`Vm::run_main_loop`]'s).
+///
+/// A turn of the driver's loop is [`MainLoop::step`]. [`MainLoop::tick`],
+/// [`MainLoop::next_wake`] and [`MainLoop::coroutine_count`] are the pieces it is made of, for a
+/// driver that keeps its own time (a fixed frame rate); a driver uses one way or the other, since
+/// `step` measures the time since its own last call. Colibri code is run only from these
+/// calls and from a [`Callback`](crate::Callback) or [`Fn`](crate::Fn) called with the `MainLoop`
+/// as its [`Caller`] (a window event that calls a script's handler).
+///
+/// What ends the run is returned, not handled: a panic of a coroutine or of a callback (`os.exit`
+/// among them), an exhausted budget, a cancel from [`Vm::cancel_handle`]. The driver leaves its
+/// loop with that error, and the `Vm` reports it as it does for the normal loop.
+pub struct MainLoop<'a> {
+    vm: &'a mut Vm,
+    poll: f64,
+    max_sleep: Option<f64>,
+    between: Option<&'a mut (dyn FnMut(&mut Vm) -> Result<(), Error> + 'a)>,
+    last: f64,
+    waker_set: bool,
+    _run: Option<colibri_core::cancel::RunGuard>,
+}
+
+impl MainLoop<'_> {
+    /// Tells the scheduler that `dt` seconds have passed and resumes every coroutine that is due,
+    /// once ([`Vm::tick`]). Time is the driver's here: a coroutine's `wait` ends when the sum of
+    /// the `dt`s reaches it.
+    pub fn tick(&mut self, dt: f64) -> Result<(), Error> {
+        self.vm.tick(dt)
+    }
+
+    /// Seconds until a coroutine needs a tick ([`Vm::next_wake`]): `Some(0.0)` for one that is
+    /// due or polls (`poll` is how often one that waits on a condition is looked at), `None` when
+    /// nothing will be due until an event happens.
+    pub fn next_wake(&mut self, poll: f64) -> Option<f64> {
+        self.vm.next_wake(poll)
+    }
+
+    /// How many coroutines are alive ([`Vm::coroutine_count`]).
+    pub fn coroutine_count(&self) -> usize {
+        self.vm.coroutine_count()
+    }
+
+    /// One turn of the event loop `colibri run` would make: it ends at once with the error of
+    /// a cancel; under `--watch` it first reloads the program if its files changed; it ticks with
+    /// the time since the last `step`; and it says how long the driver may sleep
+    /// ([`Step`]). A panic of a coroutine is the error. Call it whenever the driver's loop
+    /// wakes up, whether the [`Waker`], the timeout or an event of its own woke it, and again
+    /// after running Colibri code of its own (a callback may start a coroutine or a timer).
+    pub fn step(&mut self) -> Result<Step, Error> {
+        let vm = &mut *self.vm;
+        if self.between.is_none() && vm.coroutine_count() == 0 {
+            vm.collect_failure()?;
+            return Ok(Step::Done);
+        }
+        vm.cancelled_between_ticks()?;
+        if let Some(between) = self.between.as_mut() {
+            between(vm)?;
+            if vm.coroutine_count() == 0 {
+                vm.collect_failure()?;
+                return Ok(Step::Done);
+            }
+        }
+        let now = vm.clock_now();
+        let dt = (now - self.last).max(0.0);
+        self.last = now;
+        vm.tick(dt)?;
+        let delay = match (vm.next_wake(self.poll), self.max_sleep) {
+            (Some(d), Some(max)) => d.min(max),
+            (Some(d), None) => d,
+            (None, Some(_)) if vm.coroutine_count() == 0 => {
+                vm.collect_failure()?;
+                return Ok(Step::Done);
+            }
+            (None, Some(max)) => max,
+            (None, None) => {
+                vm.collect_failure()?;
+                return Ok(Step::Done);
+            }
+        };
+        vm.cancelled_between_ticks()?;
+        Ok(Step::Wait(delay.is_finite().then(|| {
+            Duration::from_secs_f64(delay.clamp(0.0, 86_400.0))
+        })))
+    }
+
+    /// Gives the runtime the [`Waker`] to trigger. From now on, whichever thread has news for the
+    /// scheduler (see [`Waker`]) calls it right after. Set it before the first `step`, and
+    /// before sleeping: a wake that arrives earlier is not lost, since `step` looks at
+    /// everything, but the driver does not hear of it. It is removed when the driver returns.
+    pub fn set_waker(&mut self, waker: Waker) {
+        self.waker_set = true;
+        self.vm
+            .engine
+            .core_mut()
+            .sched
+            .ext()
+            .set_wake_hook(Some(Arc::new(move || waker.wake())));
+    }
+
+    /// The `Vm` the loop belongs to, for what the driver needs of it besides the loop (its host
+    /// state, say).
+    pub fn vm(&mut self) -> &mut Vm {
+        self.vm
+    }
+}
+
+impl Caller for MainLoop<'_> {
+    fn ctx(&mut self) -> Ctx<'_> {
+        self.vm.ctx()
+    }
+}
+
+impl Drop for MainLoop<'_> {
+    fn drop(&mut self) {
+        if self.waker_set {
+            self.vm.engine.core_mut().sched.ext().set_wake_hook(None);
+        }
+    }
+}
+
+impl Vm {
+    /// Whether a host function took the main loop ([`Ctx::take_main_loop`]) and the driver has
+    /// not started yet: [`Vm::run_event_loop`] (and the other event loops) will hand the thread
+    /// to it.
+    pub fn main_loop_taken(&mut self) -> bool {
+        matches!(self.main_slot(), Some(Slot::Taken(_)))
+    }
+
+    fn main_slot(&mut self) -> Option<&mut Slot> {
+        self.engine.core_mut().state_mut::<Slot>()
+    }
+
+    /// Takes the driver of the main loop out and marks the loop as running, if one was taken.
+    pub(super) fn start_main_loop(&mut self) -> Option<Driver> {
+        let slot = self.main_slot()?;
+        match std::mem::replace(slot, Slot::Running) {
+            Slot::Taken(driver) => Some(driver),
+            other => {
+                *slot = other;
+                None
+            }
+        }
+    }
+
+    /// A driver that never started goes with the program it belongs to (its captures may hold
+    /// handles of it).
+    pub(super) fn drop_main_loop(&mut self) {
+        if let Some(slot) = self.main_slot()
+            && matches!(slot, Slot::Taken(_))
+        {
+            *slot = Slot::Empty;
+        }
+    }
+
+    /// Runs `driver` as the main loop: the call an embedder that owns the thread makes in place
+    /// of [`Vm::run_event_loop`], without a binding. The `MainLoop` is the one a driver taken by
+    /// [`Ctx::take_main_loop`] gets. Returns what the driver returns.
+    pub fn run_main_loop(
+        &mut self,
+        driver: impl FnOnce(&mut MainLoop<'_>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.hand_over(driver, 0.001, None, None)
+    }
+
+    /// Hands the thread to `driver`, with the settings of the event loop that was asked for.
+    pub(super) fn hand_over(
+        &mut self,
+        driver: impl FnOnce(&mut MainLoop<'_>) -> Result<(), Error>,
+        poll: f64,
+        max_sleep: Option<f64>,
+        between: Option<&mut (dyn FnMut(&mut Vm) -> Result<(), Error> + '_)>,
+    ) -> Result<(), Error> {
+        if poll <= 0.0 || poll.is_nan() {
+            return Err(Error::Internal(format!(
+                "event loop polling interval must be positive, got {poll}"
+            )));
+        }
+        let run = self.event_loop_run();
+        let last = self.clock_now();
+        let mut main_loop = MainLoop {
+            vm: self,
+            poll,
+            max_sleep,
+            between: between.map(|b| -> &mut dyn FnMut(&mut Vm) -> Result<(), Error> { b }),
+            last,
+            waker_set: false,
+            _run: run,
+        };
+        let result = driver(&mut main_loop);
+        drop(main_loop);
+        result
+    }
+
+    /// [`Vm::hand_over`] for the driver a host function took: the loop is free again once it
+    /// returns.
+    pub(super) fn run_taken(
+        &mut self,
+        driver: Driver,
+        poll: f64,
+        max_sleep: Option<f64>,
+        between: Option<&mut (dyn FnMut(&mut Vm) -> Result<(), Error> + '_)>,
+    ) -> Result<(), Error> {
+        let result = self.hand_over(driver, poll, max_sleep, between);
+        if let Some(slot) = self.main_slot() {
+            *slot = Slot::Empty;
+        }
+        result
+    }
+}
