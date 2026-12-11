@@ -701,10 +701,13 @@ fn a_server_that_hangs_up_during_the_handshake_is_an_error() {
     let server = thread::spawn(move || {
         let (tcp, _) = l.accept().unwrap();
         with_timeouts(&tcp);
-        // Takes the first byte of the ClientHello, then ends in order without answering.
-        let mut hello = [0u8; 1];
-        (&tcp).read_exact(&mut hello).unwrap();
-        tcp.shutdown(Shutdown::Both).unwrap();
+        // Takes the whole ClientHello record, then ends in order without answering. All of
+        // it: a socket closed with bytes it has not read sends a reset on Windows, not an end.
+        let mut header = [0u8; 5];
+        (&tcp).read_exact(&mut header).unwrap();
+        let mut body = vec![0u8; usize::from(u16::from_be_bytes([header[3], header[4]]))];
+        (&tcp).read_exact(&mut body).unwrap();
+        tcp.shutdown(Shutdown::Write).unwrap();
         read_to_close(tcp);
     });
     let out = script(
