@@ -25,6 +25,10 @@
 //! The offsets and tags compiled code uses are the fields of [`Layout`], read from the probe, never
 //! the constants of the contract directly, so that what was checked is what is emitted.
 
+// Pending the unsafe audit (phase 7, A1): the blocks below have no `SAFETY:` comment yet. Remove
+// this when this file's audit lands.
+#![expect(clippy::undocumented_unsafe_blocks)]
+
 use std::rc::Rc;
 use std::sync::OnceLock;
 

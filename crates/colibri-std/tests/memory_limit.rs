@@ -2,6 +2,10 @@
 //! limit first (phase 3 L14): `str.repeat`, `fs.read`, `json.decode` and `json.parse` refuse
 //! before they allocate. This binary installs the counting allocator.
 
+// Pending the unsafe audit (phase 7, A1): the blocks below have no `SAFETY:` comment yet. Remove
+// this when this file's audit lands.
+#![expect(clippy::undocumented_unsafe_blocks)]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 

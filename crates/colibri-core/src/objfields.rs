@@ -42,7 +42,8 @@ impl Store {
     #[inline(always)]
     pub(crate) fn of_one(a: Value) -> Store {
         let mut out = Store::EMPTY;
-        // SAFETY: slot 0 of the inline member.
+        // SAFETY: slot 0 of the inline member, which is `INLINE >= 1` slots of `Value`'s size and
+        // alignment inside `out`; the slot is uninitialised, so the write drops nothing.
         unsafe { std::ptr::addr_of_mut!(out.inline).cast::<Value>().write(a) };
         out
     }
@@ -52,7 +53,8 @@ impl Store {
     pub(crate) fn of_two(a: Value, b: Value) -> Store {
         const _: () = assert!(INLINE == 2);
         let mut out = Store::EMPTY;
-        // SAFETY: slots 0 and 1 of the inline member.
+        // SAFETY: slots 0 and 1 of the inline member (`INLINE` is 2, asserted above), which are
+        // uninitialised, so the writes drop nothing.
         unsafe {
             let inline = std::ptr::addr_of_mut!(out.inline).cast::<Value>();
             inline.write(a);
@@ -113,8 +115,10 @@ struct FreeBlock {
 impl Drop for FreeBlock {
     fn drop(&mut self) {
         if !self.inline {
-            // SAFETY: the block came from `Box::<[MaybeUninit<Value>]>::into_raw` of `len` values
-            // (`alloc_block`), and its contents are no longer ours to drop (`MaybeUninit`).
+            // SAFETY: a store of more than `INLINE` fields has a block from `Box::<[Value]>::into_raw`
+            // of exactly `len` values (`ObjFields::from_vec`, the only maker of one), which has the
+            // layout of a `[MaybeUninit<Value>]` of `len`; as `MaybeUninit` its contents are not
+            // dropped again (the caller has dropped or moved them).
             drop(unsafe {
                 Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                     self.ptr.cast::<MaybeUninit<Value>>(),
@@ -169,50 +173,43 @@ impl ObjFields {
     /// `len` fields, field `i` being `f(i)`, called in order.
     #[inline]
     pub fn from_fn(len: usize, mut f: impl FnMut(usize) -> Value) -> ObjFields {
-        if len <= INLINE {
-            let mut out = ObjFields::new();
-            for i in 0..len {
-                let v = f(i);
-                // SAFETY: `i < INLINE`, and the slot is free (fewer than `i + 1` fields so far);
-                // the length is raised after the write, so a panic in `f` drops what is there.
-                unsafe {
-                    Store::base(&mut out.store, INLINE).add(i).write(v);
+        const _: () = assert!(INLINE == 2);
+        match len {
+            0 => ObjFields::new(),
+            1 => ObjFields::one(f(0)),
+            2 => {
+                let a = f(0);
+                // A panic in `f` drops `a` here, like any value that is live in a frame.
+                let b = f(1);
+                ObjFields::two(a, b)
+            }
+            _ => {
+                // One block of exactly `len`, which `Vec` makes without a copy when it is full.
+                let mut items = Vec::with_capacity(len);
+                for i in 0..len {
+                    items.push(f(i));
                 }
-                out.len += 1;
+                ObjFields::from_vec(items)
             }
-            out
-        } else {
-            // One block of exactly `len`, which `Vec` makes without a copy when it is full.
-            let mut items = Vec::with_capacity(len);
-            for i in 0..len {
-                items.push(f(i));
-            }
-            ObjFields::from_vec(items)
         }
     }
 
     /// A single field.
     #[inline]
     pub fn one(a: Value) -> ObjFields {
-        let mut out = ObjFields::new();
-        // SAFETY: slot 0 of an inline store.
-        unsafe { Store::base(&mut out.store, INLINE).write(a) };
-        out.len = 1;
-        out
+        ObjFields {
+            len: 1,
+            store: Store::of_one(a),
+        }
     }
 
     /// Two fields.
     #[inline]
     pub fn two(a: Value, b: Value) -> ObjFields {
-        let mut out = ObjFields::new();
-        // SAFETY: slots 0 and 1 of an inline store.
-        unsafe {
-            let base = Store::base(&mut out.store, INLINE);
-            base.write(a);
-            base.add(1).write(b);
+        ObjFields {
+            len: 2,
+            store: Store::of_two(a, b),
         }
-        out.len = 2;
-        out
     }
 
     /// `n` copies of `v`.

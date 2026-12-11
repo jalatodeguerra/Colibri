@@ -488,14 +488,17 @@ mod tests {
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             ALLOCS.with(|c| c.set(c.get() + 1));
+            // SAFETY: the caller's contract for `alloc` is `System`'s, and `layout` is passed on as is.
             unsafe { System.alloc(layout) }
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             FREES.with(|c| c.set(c.get() + 1));
+            // SAFETY: the caller's contract is `System`'s: `ptr` came from `alloc` with `layout`.
             unsafe { System.dealloc(ptr, layout) }
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
             ALLOCS.with(|c| c.set(c.get() + 1));
+            // SAFETY: the caller's contract is `System`'s: `ptr` came from `alloc` with `layout`.
             unsafe { System.realloc(ptr, layout, new_size) }
         }
     }

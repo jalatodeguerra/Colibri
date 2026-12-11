@@ -538,7 +538,10 @@ pub unsafe fn read_cstring(addr: usize) -> Result<String, String> {
         .map_err(|_| "the C string is not valid UTF-8".to_string())
 }
 
+// Pending the unsafe audit (phase 7, A1): the blocks in these tests have no `SAFETY:` comment
+// yet. Remove this when this file's audit lands.
 #[cfg(test)]
+#[expect(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::*;
 

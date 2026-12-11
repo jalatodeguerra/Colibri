@@ -20,6 +20,23 @@
 //! The leaf reads (`len`, `read`) only check that no writer is active, without counting
 //! themselves: what they hand to their closure cannot be reached again from it, since the
 //! closures given to them are the callers' own, in this crate, and run no code but a clone.
+//!
+//! # What the safe signatures rely on
+//! [`ListBody::read`] and [`ListBody::write`] do not take a hold (a hold costs two writes of the
+//! flag on the path of every element access), so a closure that reached back into the same body
+//! (a `push`, a second `write`) would overlap the slice it was given. They are safe functions
+//! only because the module is `pub(crate)` and every closure passed to them is one of
+//! `heap::ListObj`'s own (an index, a clone, a `mem::replace`, `reverse`), which runs no code that
+//! can reach a list. A new caller must keep that: a closure that may do more goes to
+//! [`ListBody::with`] or [`ListBody::update`], whose hold turns the overlap into the `RefCell`
+//! panic. `lend`, `unlend`, `take`, `replace` and `forget_if` run no closure of the caller's but
+//! `forget_if`'s predicate, which is the same kind.
+//!
+//! A debug build checks the convention: there `read` and `forget_if`'s predicate run under a
+//! shared borrow and `write` under the writer hold, exactly as `with` and `update` do, so a
+//! closure that reaches back into the body panics in the tests and under Miri instead of
+//! overlapping the slice (`tests::a_debug_build_holds_the_body_for_read_and_write`). A release
+//! build only checks the flag.
 
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -163,24 +180,34 @@ impl ListBody {
         self.len.get()
     }
 
-    /// Reads the elements for a closure that runs no code (a clone, an index).
+    /// Reads the elements for a closure that runs no code (a clone, an index). A debug build
+    /// holds a shared borrow meanwhile, as [`ListBody::with`] does (see the module docs).
     #[inline]
     pub fn read<R>(&self, f: impl FnOnce(&[Value]) -> R) -> R {
+        #[cfg(debug_assertions)]
+        let _hold = self.read_hold();
+        #[cfg(not(debug_assertions))]
         self.check_readable();
         // SAFETY: `ptr` is valid for `len` initialised values (the struct's invariant) and no
         // writer is active (checked); `f` is one of this crate's, which runs nothing that could
-        // reach the list.
+        // reach the list (in a debug build, one that does panics on the hold instead).
         f(unsafe { std::slice::from_raw_parts(self.ptr.get(), self.len.get()) })
+    }
+
+    /// Takes a shared borrow.
+    #[inline]
+    fn read_hold(&self) -> Hold<'_> {
+        self.check_readable();
+        self.borrow.set(self.borrow.get() + 1);
+        Hold {
+            body: self,
+            release: -1,
+        }
     }
 
     /// Runs `f` on the elements under a shared borrow, which a writer cannot overlap.
     pub fn with<R>(&self, f: impl FnOnce(&[Value]) -> R) -> R {
-        self.check_readable();
-        self.borrow.set(self.borrow.get() + 1);
-        let _hold = Hold {
-            body: self,
-            release: -1,
-        };
+        let _hold = self.read_hold();
         // SAFETY: as in `read`; the shared borrow is held until `f` is done.
         f(unsafe { std::slice::from_raw_parts(self.ptr.get(), self.len.get()) })
     }
@@ -198,13 +225,18 @@ impl ListBody {
 
     /// Runs `f` on the elements as a mutable slice, for a closure that runs no code at all (an
     /// index, a `mem::replace`, an assignment over a `()`): only the check that nothing else is
-    /// borrowed, no hold, since nothing can come back to the list meanwhile. A change of the length
-    /// or of the buffer is not possible from a slice.
+    /// borrowed, no hold, since nothing can come back to the list meanwhile (a debug build takes
+    /// the writer hold all the same; see the module docs). A change of the length or of the
+    /// buffer is not possible from a slice.
     #[inline(always)]
     pub fn write<R>(&self, f: impl FnOnce(&mut [Value]) -> R) -> R {
+        #[cfg(debug_assertions)]
+        let _hold = self.write_hold();
+        #[cfg(not(debug_assertions))]
         self.check_writable();
         // SAFETY: `ptr` is valid for `len` initialised values; nothing is borrowed (checked) and
-        // `f` cannot reach the list, so no other slice over them exists.
+        // `f` cannot reach the list, so no other slice over them exists (in a debug build, a
+        // closure that does reach it panics on the hold instead).
         f(unsafe { std::slice::from_raw_parts_mut(self.ptr.get(), self.len.get()) })
     }
 
@@ -315,10 +347,14 @@ impl ListBody {
         if self.borrow.get() != 0 {
             return false;
         }
-        // SAFETY: as in `read`.
-        let items = unsafe { std::slice::from_raw_parts(self.ptr.get(), self.len.get()) };
-        if !all_plain(items) {
-            return false;
+        {
+            #[cfg(debug_assertions)]
+            let _hold = self.read_hold();
+            // SAFETY: as in `read`.
+            let items = unsafe { std::slice::from_raw_parts(self.ptr.get(), self.len.get()) };
+            if !all_plain(items) {
+                return false;
+            }
         }
         // The caller vouches that the elements have no destructor, so not dropping them leaks
         // nothing; with the length 0 nothing reads them again.
@@ -382,6 +418,66 @@ mod tests {
         body.read(|items| assert!(items.iter().all(|v| matches!(v, Value::Str(_)))));
         drop(body);
         assert_eq!(Rc::strong_count(&held), 1);
+    }
+
+    /// The message of the panic of `f`, if it panics.
+    #[cfg(debug_assertions)]
+    fn panic_message(f: impl FnOnce()) -> Option<String> {
+        let err = catch_unwind(AssertUnwindSafe(f)).err()?;
+        err.downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| err.downcast_ref::<String>().cloned())
+    }
+
+    /// core-01 of the unsafe audit: in a debug build `read`, `write` and the predicate of
+    /// `forget_if` hold the body, so a closure that breaks the convention of the module (it reaches
+    /// the same body) panics with the `RefCell` message instead of making a second slice over the
+    /// elements; the body is free again afterwards. (A release build takes no hold: there the
+    /// closures below would be undefined behaviour, which is why this test is for debug builds.)
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_debug_build_holds_the_body_for_read_and_write() {
+        let mut items = Vec::with_capacity(8);
+        items.extend([Value::Int(1), Value::Int(2)]);
+        let body = ListBody::new(items);
+        let msg = panic_message(|| body.read(|_| body.push(Value::Int(3))));
+        assert_eq!(
+            msg.as_deref(),
+            Some("RefCell already borrowed"),
+            "push in read"
+        );
+        let msg = panic_message(|| {
+            body.write(|_| {
+                let _ = body.len();
+            })
+        });
+        assert_eq!(
+            msg.as_deref(),
+            Some("RefCell already mutably borrowed"),
+            "len in write"
+        );
+        let msg = panic_message(|| body.write(|_| drop(body.lend(0))));
+        assert_eq!(
+            msg.as_deref(),
+            Some("RefCell already mutably borrowed"),
+            "lend in write"
+        );
+        let msg = panic_message(|| {
+            body.forget_if(|_| {
+                body.push(Value::Int(3));
+                true
+            });
+        });
+        assert_eq!(
+            msg.as_deref(),
+            Some("RefCell already borrowed"),
+            "push in forget_if"
+        );
+        // Nested reads are fine, and nothing is left held.
+        assert_eq!(body.read(|a| body.read(|b| a.len() + b.len())), 4);
+        assert_eq!(body.borrow.get(), 0);
+        body.push(Value::Int(3));
+        assert_eq!(body.len(), 3);
     }
 
     /// The same for a body that starts with no block (the dangling pointer of an empty `Vec`).

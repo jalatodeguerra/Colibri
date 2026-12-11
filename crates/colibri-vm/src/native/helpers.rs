@@ -7,6 +7,10 @@
 //! allowed. The panic is parked in the context and re-raised by whoever entered native code,
 //! once every native frame is gone.
 
+// Pending the unsafe audit (phase 7, A1): the blocks below have no `SAFETY:` comment yet. Remove
+// this when this file's audit lands.
+#![expect(clippy::undocumented_unsafe_blocks)]
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 

@@ -62,10 +62,15 @@ fn block_layout(layout: Layout) -> Option<(Layout, usize)> {
 }
 
 /// Where the tag of the allocation at `user` is stored: the last 16 bytes before it.
+///
+/// # Safety
+/// `user` is a pointer this allocator returned (`alloc`, `alloc_zeroed` or `realloc`) for a block
+/// that is still live, so that the 16 bytes before it lie in the same block.
 #[inline]
 unsafe fn tag_slot(user: *mut u8) -> *mut u64 {
-    // SAFETY (caller): `user` is a pointer this allocator returned, so 16 bytes before it lie
-    // in the same block, and the block start is 16-aligned, so this address is 8-aligned.
+    // SAFETY: the caller's: the 16 bytes before `user` are the end of the prefix, in the same
+    // block. The block start is 16-aligned and `user` is a multiple of 16 from it, so the result
+    // is 8-aligned.
     unsafe { user.sub(PREFIX) as *mut u64 }
 }
 
@@ -377,18 +382,25 @@ const fn locate(index: usize) -> (usize, usize) {
     (chunk, index - FIRST * ((1usize << chunk) - 1))
 }
 
-/// The slot a tag names, if it is still the owner's: the generation must match.
+/// The slot at `index` of the table, if its chunk has been made (whatever its generation).
 #[inline]
-fn lookup(tag: u64) -> Option<&'static Slot> {
-    let index = (tag as u32 as usize).checked_sub(1)?;
+fn slot_in_table(index: usize) -> Option<&'static Slot> {
     let (chunk, offset) = locate(index);
     let base = TABLE.get(chunk)?.load(Ordering::Acquire);
     if base.is_null() {
         return None;
     }
-    // SAFETY: a chunk is leaked with `FIRST << chunk` initialised slots and `locate` keeps the
-    // offset inside it; slots are never freed or moved.
-    let slot = unsafe { &*base.add(offset) };
+    // SAFETY: a chunk is leaked (`open_slot`) with `FIRST << chunk` initialised slots, published
+    // with a release store that the acquire load above pairs with, and `locate` keeps `offset`
+    // below that count; slots are never freed or moved, so the reference is good for `'static`.
+    Some(unsafe { &*base.add(offset) })
+}
+
+/// The slot a tag names, if it is still the owner's: the generation must match.
+#[inline]
+fn lookup(tag: u64) -> Option<&'static Slot> {
+    let index = (tag as u32 as usize).checked_sub(1)?;
+    let slot = slot_in_table(index)?;
     (slot.generation.load(Ordering::Acquire) == (tag >> 32) as u32).then_some(slot)
 }
 
@@ -454,10 +466,7 @@ static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
 const SCAN: usize = 16;
 
 fn slot_at(index: usize) -> &'static Slot {
-    let (chunk, offset) = locate(index);
-    let base = TABLE[chunk].load(Ordering::Acquire);
-    // SAFETY: only called for indexes `open` handed out, whose chunk exists.
-    unsafe { &*base.add(offset) }
+    slot_in_table(index).expect("`open` handed this slot out, so its chunk exists")
 }
 
 /// A new account, as a tag; 0 when the table is full.
@@ -791,12 +800,17 @@ mod tests {
                 // The thread is panicking, and an entry begins now: its allocations count. Outside
                 // the entry the unwind goes back to counting nothing.
                 let guard = self.0.enter();
+                // SAFETY: the layout has a non-zero size.
                 let inside = unsafe { A.alloc(self.1) };
+                // SAFETY: `inside` came from `A`, so its tag sits in the 16 bytes before it.
                 let tag_in = unsafe { tag_slot(inside).read() };
                 self.0.leave(guard);
+                // SAFETY: the layout has a non-zero size.
                 let outside = unsafe { A.alloc(self.1) };
+                // SAFETY: `outside` came from `A`, so its tag sits in the 16 bytes before it.
                 let tag_out = unsafe { tag_slot(outside).read() };
                 self.2.send((tag_in, tag_out)).unwrap();
+                // SAFETY: the pointers came from `A` with these layouts, and are freed once.
                 unsafe {
                     A.dealloc(inside, self.1);
                     A.dealloc(outside, self.1);
@@ -858,14 +872,18 @@ mod tests {
             for size in [1usize, 7, 16, 100] {
                 let l = layout(size, align);
                 let mut account = MemAccount::open();
+                // SAFETY: the layout has a non-zero size.
                 let p = within(&mut account, || unsafe { A.alloc(l) });
                 assert!(!p.is_null());
                 assert_eq!(p as usize % align, 0, "align {align}");
+                // SAFETY: `p` came from `A`, so its tag sits in the 16 bytes before it.
                 assert_eq!(unsafe { tag_slot(p).read() }, account.tag());
                 let held = (size + prefix_for(align)) as u64;
                 assert_eq!(account.used(), Some(held));
                 // The user bytes are all writable.
+                // SAFETY: inside the user part of a live block of `A`.
                 unsafe { ptr::write_bytes(p, 0xAB, size) };
+                // SAFETY: the pointer came from `A` with this layout, and is freed once.
                 unsafe { A.dealloc(p, l) };
                 assert_eq!(account.used(), Some(0));
             }
@@ -875,8 +893,11 @@ mod tests {
     #[test]
     fn outside_an_account_nothing_is_counted() {
         let l = layout(24, 8);
+        // SAFETY: the layout has a non-zero size.
         let p = unsafe { A.alloc(l) };
+        // SAFETY: `p` came from `A`, so its tag sits in the 16 bytes before it.
         assert_eq!(unsafe { tag_slot(p).read() }, 0);
+        // SAFETY: the pointer came from `A` with this layout, and is freed once.
         unsafe { A.dealloc(p, l) };
     }
 
@@ -885,9 +906,12 @@ mod tests {
         let _g = shared();
         let mut account = MemAccount::open();
         let l = layout(64, 32);
+        // SAFETY: the layout has a non-zero size.
         let p = within(&mut account, || unsafe { A.alloc_zeroed(l) });
+        // SAFETY: inside the user part of a live block of `A`.
         assert!((0..64).all(|i| unsafe { *p.add(i) } == 0));
         assert_eq!(account.used(), Some(64 + 32));
+        // SAFETY: the pointer came from `A` with this layout, and is freed once.
         unsafe { A.dealloc(p, l) };
         assert_eq!(account.used(), Some(0));
     }
@@ -900,23 +924,32 @@ mod tests {
             let mut other = MemAccount::open();
             let prefix = prefix_for(align);
             let small = layout(8, align);
+            // SAFETY: the layout has a non-zero size.
             let p = within(&mut account, || unsafe { A.alloc(small) });
             for i in 0..8 {
+                // SAFETY: inside the user part of a live block of `A`.
                 unsafe { *p.add(i) = i as u8 };
             }
             // Grow while another account is current: the first account is still charged.
+            // SAFETY: the pointer came from `A` with the old layout, and the new size is non-zero.
             let grown = within(&mut other, || unsafe { A.realloc(p, small, 4096) });
             assert_eq!(grown as usize % align, 0);
+            // SAFETY: `grown` came from `A`, so its tag sits in the 16 bytes before it.
             assert_eq!(unsafe { tag_slot(grown).read() }, account.tag());
+            // SAFETY: inside the user part of a live block of `A`.
             assert!((0..8).all(|i| unsafe { *grown.add(i) } == i as u8));
             assert_eq!(account.used(), Some(4096 + prefix as u64));
             assert_eq!(other.used(), Some(0));
             // And shrink outside any account.
             let big = layout(4096, align);
+            // SAFETY: the pointer came from `A` with the old layout, and the new size is non-zero.
             let shrunk = unsafe { A.realloc(grown, big, 3) };
+            // SAFETY: inside the user part of a live block of `A`.
             assert!((0..3).all(|i| unsafe { *shrunk.add(i) } == i as u8));
+            // SAFETY: `shrunk` came from `A`, so its tag sits in the 16 bytes before it.
             assert_eq!(unsafe { tag_slot(shrunk).read() }, account.tag());
             assert_eq!(account.used(), Some(3 + prefix as u64));
+            // SAFETY: the pointer came from `A` with this layout, and is freed once.
             unsafe { A.dealloc(shrunk, layout(3, align)) };
             assert_eq!(account.used(), Some(0));
         }
@@ -930,25 +963,37 @@ mod tests {
             let prefix = prefix_for(align) as u64;
             let small = layout(8, align);
             // Made outside any account: tag 0, charged to nobody.
+            // SAFETY: the layout has a non-zero size.
             let p = unsafe { A.alloc(small) };
+            // SAFETY: `p` came from `A`, so its tag sits in the 16 bytes before it.
             assert_eq!(unsafe { tag_slot(p).read() }, 0);
+            // SAFETY: inside the user part of a live block of `A`.
             unsafe { *p = 9 };
+            // SAFETY: the pointer came from `A` with the old layout, and the new size is non-zero.
             let grown = within(&mut account, || unsafe { A.realloc(p, small, 1000) });
+            // SAFETY: inside the user part of a live block of `A`.
             assert_eq!(unsafe { *grown }, 9);
+            // SAFETY: `grown` came from `A`, so its tag sits in the 16 bytes before it.
             assert_eq!(unsafe { tag_slot(grown).read() }, account.tag());
             assert_eq!(account.used(), Some(1000 + prefix));
             // From here on it behaves like any block of the account.
             let big = layout(1000, align);
+            // SAFETY: the pointer came from `A` with the old layout, and the new size is non-zero.
             let more = within(&mut account, || unsafe { A.realloc(grown, big, 3000) });
             assert_eq!(account.used(), Some(3000 + prefix));
+            // SAFETY: the pointer came from `A` with this layout, and is freed once.
             unsafe { A.dealloc(more, layout(3000, align)) };
             assert_eq!(account.used(), Some(0));
         }
         // With no account current it stays uncharged.
         let small = layout(8, 8);
+        // SAFETY: the layout has a non-zero size.
         let p = unsafe { A.alloc(small) };
+        // SAFETY: the pointer came from `A` with the old layout, and the new size is non-zero.
         let grown = unsafe { A.realloc(p, small, 100) };
+        // SAFETY: `grown` came from `A`, so its tag sits in the 16 bytes before it.
         assert_eq!(unsafe { tag_slot(grown).read() }, 0);
+        // SAFETY: the pointer came from `A` with this layout, and is freed once.
         unsafe { A.dealloc(grown, layout(100, 8)) };
     }
 
@@ -962,8 +1007,11 @@ mod tests {
         struct AllocOnDrop(Layout, std::sync::mpsc::Sender<usize>);
         impl Drop for AllocOnDrop {
             fn drop(&mut self) {
+                // SAFETY: the layout has a non-zero size.
                 let p = unsafe { A.alloc(self.0) };
+                // SAFETY: `p` came from `A`, so its tag sits in the 16 bytes before it.
                 self.1.send(unsafe { tag_slot(p).read() } as usize).unwrap();
+                // SAFETY: the pointer came from `A` with this layout, and is freed once.
                 unsafe { A.dealloc(p, self.0) };
             }
         }
@@ -979,8 +1027,11 @@ mod tests {
             "allocated while panicking, so uncounted"
         );
         // Outside the unwind the account is current again.
+        // SAFETY: the layout has a non-zero size.
         let p = unsafe { A.alloc(l) };
+        // SAFETY: `p` came from `A`, so its tag sits in the 16 bytes before it.
         assert_eq!(unsafe { tag_slot(p).read() }, account.tag());
+        // SAFETY: the pointer came from `A` with this layout, and is freed once.
         unsafe { A.dealloc(p, l) };
         account.leave(guard);
         assert_eq!(account.used(), Some(0));
@@ -1007,11 +1058,17 @@ mod tests {
         let _g = shared();
         let mut account = MemAccount::open();
         let l = layout(32, 8);
+        // SAFETY: the layout has a non-zero size.
         let p = within(&mut account, || unsafe { A.alloc(l) });
         let before = account.used();
         // Too large for any layout: refused before the inner allocator is asked.
+        // SAFETY: the pointer came from `A` with the old layout. The new size breaks the contract of
+        // `realloc` on purpose (rounded up it overflows `isize`): `CountingAlloc` must refuse it
+        // with its own checked arithmetic before the inner allocator sees it, which is what this
+        // tests, so no layout is ever built from it.
         assert!(unsafe { A.realloc(p, l, usize::MAX - 8) }.is_null());
         assert_eq!(account.used(), before);
+        // SAFETY: the pointer came from `A` with this layout, and is freed once.
         unsafe { A.dealloc(p, l) };
         assert_eq!(account.used(), Some(0));
     }
@@ -1021,6 +1078,7 @@ mod tests {
         let _g = shared();
         let mut account = MemAccount::open();
         let l = layout(isize::MAX as usize - 8, 1);
+        // SAFETY: the layout has a non-zero size.
         assert!(within(&mut account, || unsafe { A.alloc(l) }).is_null());
         assert_eq!(account.used(), Some(0));
     }
@@ -1032,15 +1090,18 @@ mod tests {
         account.set_limit(Some(100));
         assert!(!account.over());
         let l = layout(200, 8);
+        // SAFETY: the layout has a non-zero size.
         let p = within(&mut account, || unsafe { A.alloc(l) });
         assert!(!p.is_null());
         assert!(account.over());
+        // SAFETY: the pointer came from `A` with this layout, and is freed once.
         unsafe { A.dealloc(p, l) };
         // Still set: the safepoint decides what to do with it.
         assert!(account.over());
         account.clear_over();
         assert!(!account.over());
         // Raising the limit re-evaluates it.
+        // SAFETY: the layout has a non-zero size.
         let p = within(&mut account, || unsafe { A.alloc(l) });
         assert!(account.over());
         account.set_limit(Some(10_000));
@@ -1049,6 +1110,7 @@ mod tests {
         assert!(account.over());
         account.set_limit(None);
         assert!(!account.over());
+        // SAFETY: the pointer came from `A` with this layout, and is freed once.
         unsafe { A.dealloc(p, l) };
     }
 
@@ -1059,16 +1121,20 @@ mod tests {
         let mut inner = MemAccount::open();
         let go = outer.enter();
         let a = layout(10, 1);
+        // SAFETY: the layout has a non-zero size.
         let p1 = unsafe { A.alloc(a) };
         let gi = inner.enter();
+        // SAFETY: the layout has a non-zero size.
         let p2 = unsafe { A.alloc(a) };
         inner.leave(gi);
+        // SAFETY: the layout has a non-zero size.
         let p3 = unsafe { A.alloc(a) };
         outer.leave(go);
         assert_eq!(current(), 0);
         assert_eq!(outer.used(), Some(2 * 26));
         assert_eq!(inner.used(), Some(26));
         for p in [p1, p2, p3] {
+            // SAFETY: the pointer came from `A` with this layout, and is freed once.
             unsafe { A.dealloc(p, a) };
         }
         assert_eq!((outer.used(), inner.used()), (Some(0), Some(0)));
@@ -1079,16 +1145,20 @@ mod tests {
         let _g = exclusive();
         let mut first = MemAccount::open();
         let a = layout(500, 1);
+        // SAFETY: the layout has a non-zero size.
         let kept = within(&mut first, || unsafe { A.alloc(a) });
         let old = first.tag();
         drop(first);
         // The slot still has a live allocation, so a new account gets another one.
         let mut second = MemAccount::open();
         assert_ne!(second.tag() as u32, old as u32);
+        // SAFETY: the pointer came from `A` with this layout, and is freed once.
         unsafe { A.dealloc(kept, a) };
         assert_eq!(second.used(), Some(0));
+        // SAFETY: the layout has a non-zero size.
         let q = within(&mut second, || unsafe { A.alloc(a) });
         assert_eq!(second.used(), Some(516));
+        // SAFETY: the pointer came from `A` with this layout, and is freed once.
         unsafe { A.dealloc(q, a) };
         // With nothing left under it the old slot is reused, under a new generation, so the old
         // tag no longer names anything.
@@ -1117,12 +1187,14 @@ mod tests {
         // under it still balance out, and the slot is not reused while one is alive.
         let before = swap_current(stale);
         let l = layout(40, 8);
+        // SAFETY: the layout has a non-zero size.
         let p = unsafe { A.alloc(l) };
         swap_current(before);
         let used = |tag| lookup(tag).map(|s| s.used.load(Ordering::Relaxed));
         assert_eq!(used(stale), Some(56));
         let other = MemAccount::open();
         assert_ne!(other.tag() as u32, stale as u32);
+        // SAFETY: the pointer came from `A` with this layout, and is freed once.
         unsafe { A.dealloc(p, l) };
         assert_eq!(used(stale), Some(0));
     }
@@ -1136,10 +1208,12 @@ mod tests {
         struct Block(*mut u8);
         // SAFETY: the block is only touched by the thread that frees it, after this one is done.
         unsafe impl Send for Block {}
+        // SAFETY: the layout has a non-zero size.
         let block = Block(within(&mut account, || unsafe { A.alloc(l) }));
         assert_eq!(account.used(), Some(1016));
         std::thread::spawn(move || {
             let block = block;
+            // SAFETY: the pointer came from `A` with this layout, and is freed once.
             unsafe { A.dealloc(block.0, l) }
         })
         .join()
@@ -1153,14 +1227,17 @@ mod tests {
         let owner = MemAccount::open();
         let mut view = MemAccount::share(owner.tag());
         let l = layout(100, 8);
+        // SAFETY: the layout has a non-zero size.
         let p = within(&mut view, || unsafe { A.alloc(l) });
         let held = (100 + prefix_for(8)) as u64;
+        // SAFETY: `p` came from `A`, so its tag sits in the 16 bytes before it.
         assert_eq!(unsafe { tag_slot(p).read() }, owner.tag());
         assert_eq!(owner.used(), Some(held));
         assert_eq!(view.used(), Some(held));
         // Dropping the view does not retire the owner's slot: freeing what is left brings the
         // count to zero, which is when a retired slot could be handed out again, and it is not.
         drop(view);
+        // SAFETY: the pointer came from `A` with this layout, and is freed once.
         unsafe { A.dealloc(p, l) };
         assert_eq!(owner.used(), Some(0));
         let other = MemAccount::open();
@@ -1177,9 +1254,11 @@ mod tests {
         let held = (100 + prefix_for(8)) as u64;
         // The parent itself holds one block; the child's limit is measured on what everything
         // under the parent holds, not on the child's own count.
+        // SAFETY: the layout has a non-zero size.
         let p = within(&mut parent, || unsafe { A.alloc(l) });
         child.set_limit(Some(held + held / 2));
         assert!(!child.over());
+        // SAFETY: the layout has a non-zero size.
         let q = within(&mut child, || unsafe { A.alloc(l) });
         assert_eq!(parent.used(), Some(2 * held));
         assert_eq!(child.used(), Some(2 * held));
@@ -1190,6 +1269,7 @@ mod tests {
         assert_eq!(parent.limit(), Some(10_000));
         assert_eq!(child.limit(), None);
         assert!(!child.over());
+        // SAFETY: the pointers came from `A` with these layouts, and are freed once.
         unsafe {
             A.dealloc(p, l);
             A.dealloc(q, l);
@@ -1210,6 +1290,7 @@ mod tests {
         let mut tags = Vec::new();
         for _ in 0..3 * SCAN {
             let mut account = MemAccount::open();
+            // SAFETY: the layout has a non-zero size.
             blocks.push(within(&mut account, || unsafe { A.alloc(l) }));
             tags.push(account.tag() as u32);
             drop(account);
@@ -1221,6 +1302,7 @@ mod tests {
         // looks at `SCAN` closed slots and moves the busy ones to the back, so within one pass over
         // the queue it is found and handed out.
         let last = tags[tags.len() - 1];
+        // SAFETY: the pointer came from `A` with this layout, and is freed once.
         unsafe { A.dealloc(blocks[blocks.len() - 1], l) };
         let mut again = false;
         for _ in 0..(3 * SCAN) {
@@ -1234,6 +1316,7 @@ mod tests {
         assert!(again, "the freed slot was never handed out again");
         drop(kept);
         for p in &blocks[..blocks.len() - 1] {
+            // SAFETY: the pointer came from `A` with this layout, and is freed once.
             unsafe { A.dealloc(*p, l) };
         }
     }
@@ -1265,7 +1348,9 @@ mod tests {
         parent.set_limit(Some(held + held / 2));
         // A worker holds more than the parent's limit: the parent is not over, and it is not
         // told that a block of its own size would be too much.
+        // SAFETY: the layout has a non-zero size.
         let q = within(&mut child, || unsafe { A.alloc(l) });
+        // SAFETY: the layout has a non-zero size.
         let r = within(&mut child, || unsafe { A.alloc(l) });
         assert_eq!(parent.used(), Some(2 * held));
         assert!(!parent.over());
@@ -1273,10 +1358,13 @@ mod tests {
         parent.set_limit(Some(held + held / 2));
         assert!(!parent.over());
         // What the parent allocates itself counts against its limit.
+        // SAFETY: the layout has a non-zero size.
         let p = within(&mut parent, || unsafe { A.alloc(l) });
         assert!(!parent.over(), "one block of its own is under its limit");
+        // SAFETY: the layout has a non-zero size.
         let p2 = within(&mut parent, || unsafe { A.alloc(l) });
         assert!(parent.over());
+        // SAFETY: the pointers came from `A` with these layouts, and are freed once.
         unsafe {
             for (ptr, _) in [(p, 0), (p2, 0), (q, 0), (r, 0)] {
                 A.dealloc(ptr, l);
@@ -1296,6 +1384,23 @@ mod tests {
         assert!(!inert.over());
         inert.set_limit(Some(1));
         inert.clear_over();
+    }
+
+    /// A tag that names a chunk of the table that was never made, or one past the last chunk,
+    /// resolves to nothing instead of reading through a null pointer or past the table.
+    #[test]
+    fn a_tag_for_a_chunk_that_does_not_exist_names_nothing() {
+        // The first slot of the last chunk (the table does not grow that far).
+        let far = FIRST * ((1usize << (CHUNKS - 1)) - 1);
+        assert_eq!(locate(far), (CHUNKS - 1, 0));
+        assert!(TABLE[CHUNKS - 1].load(Ordering::Acquire).is_null());
+        assert!(lookup((1 << 32) | (far as u64 + 1)).is_none());
+        // The highest index a tag can hold is beyond the last chunk.
+        assert_eq!(locate(u32::MAX as usize - 1).0, CHUNKS);
+        assert!(lookup((1 << 32) | u64::from(u32::MAX)).is_none());
+        // No account at all.
+        assert!(lookup(0).is_none());
+        assert!(lookup(1 << 32).is_none());
     }
 
     #[test]

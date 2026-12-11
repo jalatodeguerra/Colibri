@@ -1,5 +1,9 @@
 //! Calls into the C test library (`colibri-ffi-testlib`) through `colibri-ffi` directly.
 
+// Pending the unsafe audit (phase 7, A1): the blocks below have no `SAFETY:` comment yet. Remove
+// this when this file's audit lands.
+#![expect(clippy::undocumented_unsafe_blocks)]
+
 use std::rc::Rc;
 
 use colibri_ffi::{CStruct, CType, Function, Libraries, Library, Val, read_memory, write_memory};

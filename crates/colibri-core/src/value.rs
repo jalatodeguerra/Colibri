@@ -999,18 +999,14 @@ mod tests {
         let mut v = Vec::with_capacity(10);
         v.push(Value::Int(1));
         let slack = ListObj::new(v);
-        // SAFETY: as above.
-        assert_eq!(
-            unsafe { read_at::<usize, _>(Rc::as_ptr(&slack), layout::LIST_CAP) },
-            10
-        );
+        // SAFETY: `LIST_CAP` is the offset of a `usize` in the live list object `slack`.
+        let cap = unsafe { read_at::<usize, _>(Rc::as_ptr(&slack), layout::LIST_CAP) };
+        assert_eq!(cap, 10);
         let taken = slack.clear().unwrap();
         assert_eq!(taken.capacity(), 10);
-        // SAFETY: as above.
-        assert_eq!(
-            unsafe { read_at::<usize, _>(Rc::as_ptr(&slack), layout::LIST_CAP) },
-            0
-        );
+        // SAFETY: `LIST_CAP` is the offset of a `usize` in the live list object `slack`.
+        let cap = unsafe { read_at::<usize, _>(Rc::as_ptr(&slack), layout::LIST_CAP) };
+        assert_eq!(cap, 0);
         // The borrow flag: 0 at rest, 1 under `with`, -1 under `update`.
         let flag = || {
             // SAFETY: `borrow` is an `isize` at its offset.
@@ -1051,14 +1047,15 @@ mod tests {
                 assert_eq!(*v, Value::Int(100 + i as i64), "{n} fields, field {i}");
             }
             obj.freeze();
-            // SAFETY: as above.
+            // SAFETY: `OBJ_FROZEN` is the offset of a `bool` in the live object.
             assert!(unsafe { read_at::<bool, _>(at, layout::OBJ_FROZEN) });
             obj.with_fields(|_| {
-                // SAFETY: as above.
+                // SAFETY: `OBJ_BORROW` is the offset of an `i32` in the live object.
                 assert_eq!(unsafe { read_at::<i32, _>(at, layout::OBJ_BORROW) }, 1);
             });
             drop(obj.take_fields());
-            // SAFETY: as above.
+            // SAFETY: `OBJ_LEN` and `OBJ_RELEASED` are the offsets of a `u32` and a `bool` of the
+            // object, which `take_fields` leaves live (only its fields are gone).
             unsafe {
                 assert_eq!(read_at::<u32, _>(at, layout::OBJ_LEN), 0);
                 assert!(read_at::<bool, _>(at, layout::OBJ_RELEASED));
