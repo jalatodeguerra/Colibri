@@ -8,6 +8,10 @@
 //! Each function returns `None` where the machine code leaves for its slow block (nothing changed
 //! by then) and the result of the instruction where it does the work.
 
+// Pending the unsafe audit (phase 7, A1): the blocks below have no `SAFETY:` comment yet. Remove
+// this when this file's audit lands.
+#![expect(clippy::undocumented_unsafe_blocks)]
+
 use std::rc::Rc;
 
 use colibri_check::types::TypeId;

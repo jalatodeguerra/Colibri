@@ -362,7 +362,10 @@ fn versioned_files(_name: &str) -> Vec<String> {
     Vec::new()
 }
 
+// Pending the unsafe audit (phase 7, A1): the blocks in these tests have no `SAFETY:` comment
+// yet. Remove this when this file's audit lands.
 #[cfg(test)]
+#[expect(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::*;
 

@@ -14,6 +14,10 @@
 //!
 //! CI: the `miri` job runs `cargo miri test -p colibri-vm --features native --lib native::driver`.
 
+// Pending the unsafe audit (phase 7, A1): the blocks below have no `SAFETY:` comment yet. Remove
+// this when this file's audit lands.
+#![expect(clippy::undocumented_unsafe_blocks)]
+
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;

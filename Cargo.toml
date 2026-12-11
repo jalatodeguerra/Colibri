@@ -26,6 +26,7 @@ unsafe_op_in_unsafe_fn = "warn"
 [workspace.lints.clippy]
 dbg_macro = "warn"
 todo = "warn"
+undocumented_unsafe_blocks = "warn"
 
 [profile.release]
 # Fat LTO and one codegen unit: a smaller, faster binary, for a longer release build.

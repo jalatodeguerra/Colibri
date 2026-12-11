@@ -1,6 +1,10 @@
 //! Memory use returns to where it started after a program ends, whichever way it ends. A
 //! counting allocator makes a leaked string visible, which no output check can.
 
+// Pending the unsafe audit (phase 7, A1): the blocks below have no `SAFETY:` comment yet. Remove
+// this when this file's audit lands.
+#![expect(clippy::undocumented_unsafe_blocks)]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 

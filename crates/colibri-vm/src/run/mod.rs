@@ -8,6 +8,10 @@
 //! Safe indexing throughout: every register access is bounds checked. Step 14 may replace that
 //! in one reviewed place if a profile shows it matters.
 
+// Pending the unsafe audit (phase 7, A1): the blocks below have no `SAFETY:` comment yet. Remove
+// this when this file's audit lands.
+#![expect(clippy::undocumented_unsafe_blocks)]
+
 mod ops;
 mod unwind;
 
