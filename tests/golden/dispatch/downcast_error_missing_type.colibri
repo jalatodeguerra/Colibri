@@ -1,0 +1,14 @@
+interface View {
+    fn render(self) -> str
+}
+
+class Counter { count: int }
+
+impl View for Counter {
+    fn render(self) -> str => "{self.count}"
+}
+
+fn main() {
+    let v: View = Counter { count: 1 }
+    print(v.is()) // error: `is` takes one type and no arguments
+}

@@ -1,0 +1,14 @@
+interface View {
+    fn render(self) -> str
+}
+
+struct Pair[T] { a: T }
+
+impl[T] View for Pair[T] {
+    fn render(self) -> str => "pair"
+}
+
+fn main() {
+    let v: View = Pair { a: 1 }
+    print(v.is[Pair[int]]()) // error: cannot tell `Pair[int]` from the same type with other type arguments at run time
+}

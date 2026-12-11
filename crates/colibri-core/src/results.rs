@@ -234,6 +234,18 @@ pub trait ResultOps: Engine {
                     _ => self.core().option(matches.then_some(value)),
                 })
             }
+            Intrinsic::DynIs(key) | Intrinsic::DynAs(key) => {
+                // An interface value keeps the concrete value next to its implementation.
+                let value = match arg {
+                    Value::Dyn(d) => d.val.clone(),
+                    other => other.clone(),
+                };
+                let matches = crate::dispatch::runtime_key(&value) == Some(*key);
+                Ok(match intrinsic {
+                    Intrinsic::DynIs(_) => Value::Bool(matches),
+                    _ => self.core().option(matches.then_some(value)),
+                })
+            }
             _ => Err(self.internal(fiber, span, "not an error intrinsic")),
         }
     }

@@ -828,6 +828,69 @@ shape of area 9.0
 The built-in interfaces are `Eq`, `Ord`, `Hash`, `Show`, `Clone`, `Iter[T]`, `Iterable[T]`,
 `IntoError`, `Drop` and the operator interfaces.
 
+### Getting the concrete type back
+
+A value of an interface type remembers what it was made from. `v.is[T]()` says whether it is a
+`T`, and `v.as[T]()` gives the `T` as an optional: `none` when it is something else. `T` must
+implement the interface, and naming a type that does not is a compile error. A class comes back
+as the same object (changes through it show in the original); a struct or an enum comes back as a
+copy, like any value type. They work on any interface value, wherever it is kept: a parameter, a
+field, an element of a list or a value of a map. An optional interface value (`View?`) is opened
+first (`if let some(v) = maybe`).
+
+```colibri
+interface View {
+    fn render(self) -> str
+}
+
+class Counter {
+    count: int = 0
+}
+
+struct Label {
+    text: str
+}
+
+impl View for Counter {
+    fn render(self) -> str => "{self.count}"
+}
+
+impl View for Label {
+    fn render(self) -> str => self.text
+}
+
+fn bump(v: View) {
+    if let some(c) = v.as[Counter]() {
+        c.count += 1
+    }
+}
+
+fn main() {
+    let counter = Counter {}
+    let views: List[View] = [counter, Label { text: "hi" }]
+    for v in views {
+        bump(v)
+        print("{v.is[Counter]()} {v.render()}")
+    }
+    print(counter.count)
+    print(views[0].as[Label]().is_none())
+}
+```
+
+```output
+true 1
+false hi
+1
+true
+```
+
+The runtime knows the type of a value but not its type arguments, so `T` that has type
+arguments (`Pair[int]`) is accepted only when the `impl` is written for exactly that type
+(`impl View for Pair[int]`); for a generic `impl[A] View for Pair[A]`, or a derived one, it is a
+compile error. For a generic interface, `T` must implement the very instance the value has
+(`Source[int]` asks for the types that implement `Source[int]`). `Error` has the same two methods
+(see Errors below). There is no `match` pattern for a type yet.
+
 ## Generics
 
 Type parameters go in square brackets, with bounds after a colon (`T: Ord`, `T: Hash + Eq`).

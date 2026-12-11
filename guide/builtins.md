@@ -690,6 +690,7 @@ some(8)
 | `Error` | `context(msg) -> Error` | wrap with a message |
 | `Error` | `cause() -> Error?` | the error that was wrapped |
 | `Error` | `is[T]() -> bool`, `as[T]() -> T?` | whether the error holds a `T`, and the `T` |
+| any interface value | `is[T]() -> bool`, `as[T]() -> T?` | whether it holds a `T` (a type that implements the interface), and the `T`: the same object for a class, a copy for a struct or enum |
 
 ```colibri
 fn main() {

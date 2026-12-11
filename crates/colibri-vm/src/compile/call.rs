@@ -894,7 +894,11 @@ impl FnCompiler<'_> {
                 }
             }
             // The receiver is only looked at: it dies with the caller's statement.
-            Intrinsic::HostAlive | Intrinsic::ErrorIs(_) | Intrinsic::ErrorAs(_)
+            Intrinsic::HostAlive
+            | Intrinsic::ErrorIs(_)
+            | Intrinsic::ErrorAs(_)
+            | Intrinsic::DynIs(_)
+            | Intrinsic::DynAs(_)
                 if args.len() == 1 =>
             {
                 self.borrowing_intrinsic(which, &args, e, dst);
@@ -916,6 +920,8 @@ impl FnCompiler<'_> {
                     Intrinsic::Builtin(b) => format!("the built-in `{b:?}`"),
                     Intrinsic::ErrorIs(k) => format!("`ErrorIs` of {}", self.type_key_name(*k)),
                     Intrinsic::ErrorAs(k) => format!("`ErrorAs` of {}", self.type_key_name(*k)),
+                    Intrinsic::DynIs(k) => format!("`DynIs` of {}", self.type_key_name(*k)),
+                    Intrinsic::DynAs(k) => format!("`DynAs` of {}", self.type_key_name(*k)),
                     other => format!("`{other:?}`"),
                 };
                 self.unsupported(&what, span);

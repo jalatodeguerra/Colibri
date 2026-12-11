@@ -1,0 +1,69 @@
+interface Named {
+    fn name(self) -> str
+}
+
+enum Color {
+    Red,
+    Green,
+    Rgb(int, int, int),
+}
+
+enum Shade {
+    Dark,
+    Light,
+}
+
+impl Named for Color {
+    fn name(self) -> str => match self {
+        Red => "red",
+        Green => "green",
+        Rgb(r, g, b) => "rgb {r} {g} {b}",
+    }
+}
+
+impl Named for Shade {
+    fn name(self) -> str => "shade"
+}
+
+impl Named for int {
+    fn name(self) -> str => "int {self}"
+}
+
+impl Named for str {
+    fn name(self) -> str => "str {self}"
+}
+
+fn main() {
+    let a: Named = Color.Rgb(1, 2, 3)
+    let b: Named = Color.Red
+    let c: Named = Shade.Dark
+    let d: Named = 42
+    let e: Named = "text"
+    print(a.is[Color]())
+    print(c.is[Color]())
+    print(c.is[Shade]())
+    match a.as[Color]() {
+        some(Rgb(r, g, bl)) => print(r + g + bl),
+        some(_) => print("other color"),
+        none => print("none"),
+    }
+    match b.as[Color]() {
+        some(Red) => print("red"),
+        some(_) => print("other color"),
+        none => print("none"),
+    }
+    print(c.as[Color]().is_none())
+    print(d.as[int]().expect("present") + 1)
+    print(d.is[str]())
+    print(e.as[str]().expect("present"))
+}
+
+// expect: true
+// expect: false
+// expect: true
+// expect: 6
+// expect: red
+// expect: true
+// expect: 43
+// expect: false
+// expect: text

@@ -584,7 +584,10 @@ impl Machine {
                 Value::Host(r) => self.core.host_alive(r.index, r.generation),
                 _ => false,
             })),
-            Intrinsic::ErrorIs(_) | Intrinsic::ErrorAs(_) => {
+            Intrinsic::ErrorIs(_)
+            | Intrinsic::ErrorAs(_)
+            | Intrinsic::DynIs(_)
+            | Intrinsic::DynAs(_) => {
                 let arg = fiber.regs[args.start].clone();
                 let result = self.error_intrinsic(fiber, which, &arg, span);
                 self.release(arg);

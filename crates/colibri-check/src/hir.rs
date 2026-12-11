@@ -907,6 +907,10 @@ pub enum Intrinsic {
     ErrorIs(TypeKey),
     /// `e.as[T]() -> T?`: the value an `Error` keeps, if it has this runtime type.
     ErrorAs(TypeKey),
+    /// `v.is[T]()` on an interface value: whether the value it keeps has this runtime type.
+    DynIs(TypeKey),
+    /// `v.as[T]() -> T?` on an interface value: the value it keeps, if it has this runtime type.
+    DynAs(TypeKey),
     /// A method of `ptr[T]` (DESIGN §15.3); the receiver is the first argument.
     Ptr(PtrOp),
     /// `object.alive()` on a class of the host: whether the host still has the object. The

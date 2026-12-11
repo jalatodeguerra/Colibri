@@ -1,0 +1,37 @@
+interface Counter {
+    fn value(self) -> int
+}
+
+struct Clicks { n: int }
+struct Taps { n: int }
+
+impl Counter for Clicks {
+    fn value(self) -> int => self.n
+}
+
+impl Counter for Taps {
+    fn value(self) -> int => self.n * 100
+}
+
+fn main() {
+    let boxed: Counter = Clicks { n: 10 }
+    print(boxed.is[Clicks]())
+    print(boxed.is[Taps]())
+    let mut copy = boxed.as[Clicks]().expect("present")
+    copy.n += 5
+    print(copy.n)
+    // the interface value still holds the old struct
+    print(boxed.value())
+    print(boxed.as[Clicks]().expect("present").n)
+    match boxed.as[Taps]() {
+        some(_) => print("taps"),
+        none => print("not taps"),
+    }
+}
+
+// expect: true
+// expect: false
+// expect: 15
+// expect: 10
+// expect: 10
+// expect: not taps

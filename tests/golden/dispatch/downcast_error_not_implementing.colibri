@@ -1,0 +1,15 @@
+interface View {
+    fn render(self) -> str
+}
+
+class Counter { count: int }
+class Other { x: int }
+
+impl View for Counter {
+    fn render(self) -> str => "{self.count}"
+}
+
+fn main() {
+    let v: View = Counter { count: 1 }
+    print(v.is[Other]()) // error: `Other` does not implement `View`
+}

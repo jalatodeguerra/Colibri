@@ -96,6 +96,13 @@ impl FnCtx<'_, '_> {
         {
             return self.check_error_downcast(recv, name, explicit, args, span);
         }
+        // `v.is[T]()` and `v.as[T]()` on a value of an interface type
+        if let Ty::Dyn(iface, iface_args) = &recv_ty
+            && matches!(name.name.as_str(), "is" | "as")
+        {
+            let (iface, iface_args) = (*iface, iface_args.clone());
+            return self.check_dyn_downcast(recv, iface, &iface_args, name, explicit, args, span);
+        }
         // the methods of a `ptr[T]` (DESIGN §15.3)
         if let Ty::Ptr(elem) = &recv_ty {
             let elem = (**elem).clone();

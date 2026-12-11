@@ -146,6 +146,33 @@ fn completions_offer_scope_members_and_host_modules() {
 }
 
 #[test]
+fn an_interface_value_completes_with_is_and_as() {
+    let mut a = host();
+    let src = "interface View {\n    fn render(self) -> str\n}\n\nfn show(v: View) {\n    v.\n}\n";
+    let items = a.completions(src, src.find("v.\n").unwrap() + 2);
+    let names = labels(&items);
+    for want in ["render", "is", "as"] {
+        assert!(names.contains(&want), "{want} missing from {names:?}");
+    }
+    let detail = |name: &str| {
+        items
+            .iter()
+            .find(|i| i.label == name)
+            .and_then(|i| i.detail.clone())
+    };
+    assert_eq!(detail("is").as_deref(), Some("fn is[T]() -> bool"));
+    assert_eq!(detail("as").as_deref(), Some("fn as[T]() -> T?"));
+    // hover on a downcast shows the type it gives
+    let src = "interface View {\n    fn render(self) -> str\n}\nclass C { n: int }\nimpl View for C {\n    fn render(self) -> str => \"c\"\n}\nfn show(v: View) -> bool {\n    return v.is[C]()\n}\n";
+    let hover = a.hover(src, src.find(".is[").unwrap() + 2);
+    assert!(hover.is_some_and(|h| h.markdown.contains("bool")));
+    // a class is no interface value: its members do not include them
+    let src = "class C { n: int }\nfn f(c: C) {\n    c.\n}\n";
+    let items = a.completions(src, src.find("c.\n").unwrap() + 2);
+    assert!(!labels(&items).contains(&"is"), "{:?}", labels(&items));
+}
+
+#[test]
 fn completion_inside_a_text_does_not_panic_on_multibyte() {
     let mut a = Analysis::new(Options::new());
     let src = "let é = 1\nlet z = é";

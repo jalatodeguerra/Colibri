@@ -1,0 +1,14 @@
+interface View {
+    fn render(self) -> str
+}
+
+class Counter { count: int }
+
+impl View for Counter {
+    fn render(self) -> str => "{self.count}"
+}
+
+fn main() {
+    let v: View = Counter { count: 1 }
+    print(v.as[int]()) // error: `int` does not implement `View`
+}

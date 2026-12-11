@@ -1,0 +1,54 @@
+interface View {
+    fn render(self) -> str
+}
+
+class Counter {
+    count: int = 0
+}
+
+class Label {
+    text: str
+}
+
+impl View for Counter {
+    fn render(self) -> str => "{self.count}"
+}
+
+impl View for Label {
+    fn render(self) -> str => self.text
+}
+
+fn bump(v: View) {
+    if let some(c) = v.as[Counter]() {
+        c.count += 1
+    }
+}
+
+fn main() {
+    let counter = Counter {}
+    let v: View = counter
+    print(v.is[Counter]())
+    print(v.is[Label]())
+    bump(v)
+    bump(v)
+    // the same object: the change shows through the original
+    print(counter.count)
+    print(v.render())
+    // a Label is not a Counter
+    let l: View = Label { text: "hi" }
+    bump(l)
+    print(l.as[Counter]().is_none())
+    print(l.as[Label]().expect("present").text)
+    // `as` returns the very object that was put in
+    let again = v.as[Counter]().expect("present")
+    again.count = 10
+    print(counter.count)
+}
+
+// expect: true
+// expect: false
+// expect: 2
+// expect: 2
+// expect: true
+// expect: hi
+// expect: 10

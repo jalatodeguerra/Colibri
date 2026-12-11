@@ -1,0 +1,53 @@
+// A loop that runs enough to be compiled to native code when the native tier is on.
+interface Shape {
+    fn area(self) -> int
+}
+
+class Square { side: int }
+struct Rect { w: int, h: int }
+enum Dot { One, Two }
+
+impl Shape for Square {
+    fn area(self) -> int => self.side * self.side
+}
+impl Shape for Rect {
+    fn area(self) -> int => self.w * self.h
+}
+impl Shape for Dot {
+    fn area(self) -> int => 1
+}
+
+fn tally(shapes: List[Shape], rounds: int) -> int {
+    let mut total = 0
+    for _ in 0..rounds {
+        for s in shapes {
+            if s.is[Square]() { total += 1 }
+            if let some(r) = s.as[Rect]() { total += r.w }
+            match s.as[Dot]() {
+                some(One) => total += 100,
+                some(Two) => total += 1000,
+                none => {},
+            }
+        }
+    }
+    return total
+}
+
+fn main() {
+    let sq = Square { side: 2 }
+    let shapes: List[Shape] = [sq, Rect { w: 5, h: 1 }, Dot.One, Dot.Two]
+    print(tally(shapes, 3000))
+    let mut hits = 0
+    for i in 0..5000 {
+        if let some(q) = shapes[i % 4].as[Square]() {
+            q.side += 1
+            hits += 1
+        }
+    }
+    print(hits)
+    print(sq.side)
+}
+
+// expect: 3318000
+// expect: 1250
+// expect: 1252

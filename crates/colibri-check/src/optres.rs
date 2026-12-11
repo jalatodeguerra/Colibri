@@ -569,4 +569,115 @@ impl FnCtx<'_, '_> {
             span,
         )
     }
+
+    /// `v.is[T]() -> bool` and `v.as[T]() -> T?` on a value of an interface type: they look at
+    /// the runtime type of the value the interface value keeps. `T` must implement the
+    /// interface (with the interface's own type arguments), so the answer can only be `false`
+    /// or `none` for a type that could never be in the value anyway.
+    ///
+    /// The runtime knows the head of a type but not its type arguments, so a `T` with type
+    /// arguments is accepted only where the head tells the whole story: when its `impl` is
+    /// written for exactly that type, not for a generic `impl[A] I for Pair[A]` or a derived one.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_dyn_downcast(
+        &mut self,
+        recv: Expr,
+        iface: crate::types::TypeId,
+        iface_args: &[Ty],
+        name: &ast::Ident,
+        explicit: Option<Vec<Ty>>,
+        args: &[ast::Arg],
+        span: Span,
+    ) -> Expr {
+        let method = name.name.as_str();
+        self.check_args_loosely(args);
+        let wanted = match explicit.as_deref() {
+            Some([t]) if args.is_empty() => self.infer.resolve(t),
+            _ => {
+                self.ck.report(
+                    Diagnostic::error(
+                        format!("`{method}` takes one type and no arguments"),
+                        name.span,
+                    )
+                    .with_hint(format!("write `value.{method}[MyType]()`")),
+                );
+                return self.error_expr(span);
+            }
+        };
+        if wanted.is_error() {
+            return self.error_expr(span);
+        }
+        let key = if wanted.has_param() {
+            None
+        } else {
+            key_of(&wanted)
+        };
+        let Some(key) = key else {
+            let shown = self.show(&wanted);
+            self.ck.report(
+                Diagnostic::error(
+                    format!("`{method}[{shown}]` cannot look for this type"),
+                    name.span,
+                )
+                .with_hint("name a concrete type: a struct, enum, class, `str`, `int` or another built-in type"),
+            );
+            return self.error_expr(span);
+        };
+        let shown_iface = self.show(&Ty::Dyn(iface, iface_args.to_vec()));
+        let source = self.ck.env().implements(&wanted, iface, iface_args);
+        let precise = match source {
+            Err(_) | Ok(Source::Dyn) | Ok(Source::Bound) => {
+                let shown = self.show(&wanted);
+                self.ck.report(
+                    Diagnostic::error(
+                        format!("`{shown}` does not implement `{shown_iface}`, so `{method}[{shown}]` can never match"),
+                        name.span,
+                    )
+                    .with_hint(format!("`{method}` looks for a type that implements `{shown_iface}`; add `impl {shown_iface} for {shown}` or name another type")),
+                );
+                return self.error_expr(span);
+            }
+            Ok(Source::User(id)) => self.ck.impls[id.0 as usize].generics.is_empty(),
+            Ok(Source::Derived) => false,
+        };
+        if !precise && ty_has_args(&wanted) {
+            let shown = self.show(&wanted);
+            self.ck.report(
+                Diagnostic::error(
+                    format!("`{method}[{shown}]` cannot tell `{shown}` from the same type with other type arguments at run time"),
+                    name.span,
+                )
+                .with_hint(format!("`{shown_iface}` is implemented for `{shown}` by a generic or derived `impl`; write the `impl` for exactly `{shown}`, or look for a type without type arguments")),
+            );
+            return self.error_expr(span);
+        }
+        let (intrinsic, ret) = if method == "is" {
+            (Intrinsic::DynIs(key), Ty::Bool)
+        } else {
+            (Intrinsic::DynAs(key), optional(wanted.clone()))
+        };
+        self.finish_call(
+            Callee::Intrinsic(intrinsic),
+            Some(Receiver::Value(recv)),
+            Vec::new(),
+            ret,
+            vec![wanted],
+            span,
+        )
+    }
+}
+
+/// Whether the type names type arguments (so its head does not tell it from its siblings).
+fn ty_has_args(ty: &Ty) -> bool {
+    match ty {
+        Ty::Adt(_, a) => !a.is_empty(),
+        Ty::Tuple(_)
+        | Ty::List(_)
+        | Ty::Map(..)
+        | Ty::Set(_)
+        | Ty::Range(_)
+        | Ty::Ptr(_)
+        | Ty::Option(_) => true,
+        _ => false,
+    }
 }
