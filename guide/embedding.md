@@ -767,26 +767,27 @@ sandbox, see [`SECURITY.md`](../SECURITY.md).
 
 **The `colibri` command is not a sandbox.** It grants every capability to every script it runs
 (`allow_all`), so that scripts can read files, start programs and use the network, and `colibri
-run` sets no budget or memory limit. A future release will let you narrow what a script may reach from the
-command line; today it cannot. To run a script you do not trust, embed Colibri in your own host,
-as below.
+run` sets no budget or memory limit. A future release will let you narrow what a script may reach
+from the command line; today it cannot. To run a script you do not trust, embed Colibri in your own
+host, as below.
 
 ### What a script with no capabilities can still do
 
-- **Use CPU on several threads.** The budget limits one entry from the host, not the program:
-  - A thread task (`task.run`) runs under a fresh budget of its own, and the script may start
-    tasks as long as its own budget pays for starting them. A script with a budget of `B` steps can
-    therefore have the machine do on the order of `B` times `B` steps of work. The second sample
-    below runs more work in tasks than the budget allows in one entry.
+- **Use CPU on several threads, with no end.** The budget limits one entry from the host, not the
+  program:
+  - A thread task (`task.run`) runs under a fresh budget of its own, and so does each task that a
+    task starts. A task that starts two tasks and returns keeps the pool busy for ever: nothing
+    bounds the total work, only the work of each task. The second sample below runs more work in
+    tasks than the budget allows in one entry.
+  - Tasks outlive the entry that started them. The entry can return `Ok` while its tasks, and the
+    tasks they start, go on running; a cancel does not stop them either. Only `vm.shutdown()` or
+    dropping the `Vm` stops the pool (see [Cancelling a run](#cancelling-a-run)).
   - Tasks run on the pool: `worker_threads` threads (one for each core by default), plus up to 256
-    temporary threads (`MAX_EXTRA_THREADS`) that the pool lends to tasks waiting on other tasks.
-    Each thread has a 64 MiB stack of address space.
+    temporary threads that the pool lends to tasks waiting on other tasks. Each thread has a
+    64 MiB stack of address space.
   - A coroutine gets a fresh budget at each resumption. One that loops and waits (`while true {
     wait(0.01) }`) never runs out, so `run_event_loop` on a program that started one does not
     return by itself. `tick` is bounded because you call it.
-  - A cancel ends the run that is in progress. Thread tasks that were started are not stopped by
-    it: each runs until it ends, which its own budget guarantees, or until `vm.shutdown()` or
-    dropping the `Vm` stops the pool (see [Cancelling a run](#cancelling-a-run)).
 - **Use memory, up to about twice the limit.** `memory_limit` counts the bytes the script's values
   hold, as the counting allocator sees them, and each isolate is limited separately. The main
   `Vm` may hold up to the limit itself, and its thread-pool workers together up to the limit again,
@@ -794,12 +795,15 @@ as below.
   check runs every 4,096 steps and in the built-ins that allocate in proportion to an argument).
   Set the limit to about half of the cap you want. Not counted: what the host allocates outside an
   entry, the engine's bookkeeping before the first entry, and the machine code of the native tier
-  when you turn it on (it is off in an embedded `Vm` by default).
+  when you turn it on (it is off in an embedded `Vm` by default). What a host function of yours
+  allocates during an entry is counted, but only checked afterwards: one that allocates in
+  proportion to an argument should call `cx.reserve_memory(bytes)` first, as the standard library
+  does.
 - **Write to standard output.** `print` and `io.write` need no capability. The text goes to the
   writer given to `VmBuilder::stdout` or `stdout_shared`, and to the process's own standard output
   if you gave none. A writer given with `stdout` is not `Send`, so thread tasks do not reach it:
   they print to the process's standard output. Give `stdout_shared` when a script may start tasks.
-  How much a script can print is bounded only by its budget, so put a cap in the writer.
+  Nothing else bounds how much a script prints, so put a cap in the writer.
 - **Write to standard error.** `io.eprint`, `io.eprintln` and the `log` module need no
   capability, and write to the process's standard error unless the host calls
   `colibri_std::set_stderr` on the main `Vm` (and gives workers `WorkerStd::with_stderr`).
@@ -823,11 +827,19 @@ as below.
 - **The native stack and the call depth.** `max_call_depth` is 10,000 calls by default and
   `native_stack_budget` is 1 MiB of Rust stack, which fits a default test thread. Past them a
   script panics with "stack overflow", and the engine counts on the thread really having that
-  much stack: on a smaller one, lower both, and on a larger one raise them only to a little below
-  the thread's size.
+  much stack: on a smaller one, lower `native_stack_budget` well under its size, and on a larger
+  one raise it only to a little below the thread's size. Loading counts on it too: the parser
+  refuses deep nesting (it counts up to 96 levels) and chains of more than 1,000 operators or
+  calls, and checking stops with "nested too deeply" when it would use more than
+  `native_stack_budget`, so hostile source fails to load instead of overflowing the host's stack.
+- **Thread tasks after a run.** Call `vm.shutdown()` or drop the `Vm` after each run of a script
+  you do not trust, whether it ended well, failed or was cancelled: the tasks it started may still
+  be running.
 - **Output volume.** Cap the writers, as the sample does, or send standard error to
   `std::io::sink()`.
 - **Threads.** Set `worker_threads` to what you can spare. The 256 temporary threads are on top.
+  When you grant a capability, each call that waits on a thread of its own (a file, process, HTTP
+  or listen call) can add one more, up to `max_background_operations` (1,024 by default).
 - **What you register.** A host function with no `requires` is open to every script. Tag the
   ones that reach outside with `Registration::requires`.
 
@@ -934,8 +946,13 @@ fn with_deadline<T>(
     let handle = vm.cancel_handle();
     let (done, finished) = mpsc::channel::<()>();
     let watchdog = std::thread::spawn(move || {
-        if finished.recv_timeout(limit).is_err() {
-            handle.cancel();
+        let mut wait = limit;
+        // `cancel` is false until the run has started: try again until it has, or has ended.
+        while let Err(mpsc::RecvTimeoutError::Timeout) = finished.recv_timeout(wait) {
+            if handle.cancel() {
+                break;
+            }
+            wait = Duration::from_millis(10);
         }
     });
     let result = run(vm);
@@ -972,14 +989,28 @@ fn flood() {
     }
 }
 
+fn rounds(n: int) {
+    for _ in 0..n {
+        let mut i = 0
+        while i < 200_000 {
+            i += 1
+        }
+        wait(0)
+    }
+}
+
 fn ticker() {
     while true {
         wait(0.01)
     }
 }
 
-fn start() {
-    go ticker()
+fn start(n: int) {
+    if n > 0 {
+        go rounds(n)
+    } else {
+        go ticker()
+    }
 }
 "#;
 
@@ -1033,9 +1064,14 @@ fn main() -> Result<(), colibri::Error> {
     let r = with_deadline(&mut vm, millis(100), |vm| nap.call(vm, ()));
     assert!(matches!(r, Err(colibri::Error::Cancelled { .. })), "{r:?}");
 
-    // A coroutine that loops and waits gets a fresh budget each time: only the deadline ends it.
-    let start = vm.get_fn::<(), ()>("start")?;
-    start.call(&mut vm, ())?;
+    // A coroutine gets a fresh budget at each resumption: ten rounds of work, each well under
+    // the budget, finish although together they are more than it.
+    let start = vm.get_fn::<(i64,), ()>("start")?;
+    start.call(&mut vm, (10,))?;
+    with_deadline(&mut vm, secs(30), |vm| vm.run_event_loop())?;
+
+    // So one that loops and waits never runs out: only the deadline ends it.
+    start.call(&mut vm, (0,))?;
     let r = with_deadline(&mut vm, millis(100), |vm| vm.run_event_loop());
     assert!(matches!(r, Err(colibri::Error::Cancelled { .. })), "{r:?}");
     vm.cancel_coroutines();
@@ -1085,9 +1121,10 @@ fn main() -> Result<(), colibri::Error> {
 }
 ```
 
-The deadline is the host's job: the watchdog is joined before `with_deadline` returns, so that a
-late cancel cannot reach the next run, and a cancel does not stop thread tasks, so a host that
-runs scripts for strangers drops the `Vm` after a run it had to cancel.
+The deadline is the host's job. The watchdog tries again until the run has started, because a
+cancel made before it does nothing, and it is joined before `with_deadline` returns, so that a
+late cancel cannot reach the next run. Neither a cancel nor the end of a run stops thread tasks,
+so a host that runs scripts for strangers calls `vm.shutdown()` or drops the `Vm` after each run.
 
 A budget bounds one entry, not a program, because a thread task has a budget of its own. This
 script does 400,000 loop trips in tasks, in a `Vm` whose budget cannot pay for 400,000 trips in
