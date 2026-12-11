@@ -447,6 +447,82 @@ fn main() {
 }
 
 #[test]
+fn a_cancel_ends_a_window_that_stays_open_with_nothing_to_run() {
+    // No coroutine is alive, so `step` says `Done` and the window stays open. The cancel wakes it,
+    // and the `step` that follows must end the run instead of saying `Done` again.
+    let (mut vm, w) = world("fn main() {\n    open_window(fn(k: str) {})\n}\n", true);
+    let handle = vm.cancel_handle();
+    let os = w.os.clone();
+    let canceller = std::thread::spawn(move || {
+        let began = Instant::now();
+        while os.sleeps() == 0 {
+            assert!(began.elapsed() < PATIENCE, "the driver never slept");
+            std::thread::yield_now();
+        }
+        while !handle.cancel() {
+            std::thread::yield_now();
+        }
+    });
+    let began = Instant::now();
+    let err = run(&mut vm).unwrap_err();
+    canceller.join().unwrap();
+    assert!(matches!(err, colibri::Error::Cancelled { .. }), "{err}");
+    assert!(began.elapsed() < Duration::from_secs(15));
+}
+
+#[test]
+fn under_watch_a_window_with_nothing_to_run_still_looks_at_the_files() {
+    // A program that only reacts to its window has no coroutine: `step` says `Done`. Under
+    // `--watch` the files are looked at in `step` (the hook), so a window that stays open must
+    // step again within the watch interval, not sleep until its next event: an edit would wait for
+    // the user to touch the window. The hook closes the window at its fifth look; a driver that
+    // slept until an event would give up after its patience instead.
+    let (mut vm, w) = world("fn main() {\n    open_window(fn(k: str) {})\n}\n", true);
+    vm.run_main().unwrap();
+    let proxy = w.os.proxy();
+    let mut looks = 0;
+    vm.run_event_loop_watching(0.001, 0.01, |_| {
+        looks += 1;
+        if looks == 5 {
+            proxy.send(Event::Quit);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(looks >= 5, "{looks} looks");
+}
+
+#[test]
+fn a_driver_that_panics_leaves_the_loop_free_for_the_host_that_goes_on() {
+    // A bug in a binding: its driver panics. A host that catches the panic and goes on with the
+    // `Vm` can have the loop taken again (it is not left `Running`).
+    let mut vm = colibri::Vm::builder().build();
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    vm.register_fn("take", move |cx: &mut colibri::Ctx| -> String {
+        let panics = first.swap(false, std::sync::atomic::Ordering::SeqCst);
+        match cx.take_main_loop(move |_| {
+            assert!(!panics, "the binding's driver failed");
+            Ok(())
+        }) {
+            Ok(()) => "taken".to_string(),
+            Err(e) => e.to_string(),
+        }
+    })
+    .unwrap();
+    vm.load_source(
+        "app.colibri",
+        "fn main() {\n    take()\n}\n\nfn again() -> str {\n    return take()\n}\n",
+    )
+    .unwrap();
+    vm.run_main().unwrap();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vm.run_event_loop()));
+    assert!(caught.is_err(), "the driver panicked");
+    let again = vm.get_fn::<(), String>("again").unwrap();
+    assert_eq!(again.call(&mut vm, ()).unwrap(), "taken");
+    vm.run_event_loop().unwrap();
+}
+
+#[test]
 fn a_panic_in_a_coroutine_is_the_error_of_the_run() {
     let (mut vm, w) = world(
         r#"
@@ -631,21 +707,29 @@ fn a_thread_task_isolate_cannot_take_the_loop() {
                 }
             })
             .unwrap();
+            // The same for a driver of the process's main thread: an isolate says that it is
+            // one, whether or not its host told it which thread is the main one.
+            vm.register_fn("try_take_on_main", |cx: &mut colibri::Ctx| -> String {
+                match cx.take_main_thread_loop(|_| Ok(())) {
+                    Ok(()) => "taken".to_string(),
+                    Err(e) => e.to_string(),
+                }
+            })
+            .unwrap();
         })
         .build();
     vm.register_fn("try_take", || -> String { "main".to_string() })
         .unwrap();
+    vm.register_fn("try_take_on_main", || -> String { "main".to_string() })
+        .unwrap();
     vm.load_source(
         "app.colibri",
-        "fn main() {\n    print(task.run(fn() => try_take()).join().expect(\"joins\"))\n}\n",
+        "fn main() {\n    print(task.run(fn() => try_take()).join().expect(\"joins\"))\n    print(task.run(fn() => try_take_on_main()).join().expect(\"joins\"))\n}\n",
     )
     .unwrap();
     run(&mut vm).unwrap();
-    assert!(
-        out.text().contains("not to a thread task"),
-        "{}",
-        out.text()
-    );
+    let refused = "the main loop belongs to the main thread, not to a thread task's isolate\n";
+    assert_eq!(out.text(), refused.repeat(2));
 }
 
 /// The script's key handler, kept in the `Vm`'s state: the driver on another thread reaches it
@@ -862,6 +946,27 @@ fn a_main_thread_driver_that_panics_is_an_error_of_the_run() {
         err.to_string().contains("the window system failed"),
         "{err}"
     );
+}
+
+#[test]
+fn the_error_of_a_main_thread_driver_is_the_error_of_the_run() {
+    // A window system that cannot start: the driver says why, and the run ends with that.
+    let (mut vm, _w) = world_with("fn main() {\n    no_display()\n}\n", true, |vm, _| {
+        vm.register_fn("no_display", |cx: &mut colibri::Ctx| {
+            cx.take_main_thread_loop(|_| {
+                Err(colibri::Error::Internal(
+                    "cannot open a display".to_string(),
+                ))
+            })
+            .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    });
+    let (handle, thread) = pretend_main(&mut vm);
+    let err = run(&mut vm).unwrap_err();
+    handle.stop();
+    thread.join().unwrap();
+    assert!(err.to_string().contains("cannot open a display"), "{err}");
 }
 
 #[test]

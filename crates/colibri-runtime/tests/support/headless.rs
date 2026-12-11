@@ -155,9 +155,9 @@ impl OsLoop {
             }
             self.steps.fetch_add(1, Ordering::SeqCst);
             let timeout = match main_loop.step()? {
-                colibri::Step::Done if !stay_open => return Ok(()),
-                colibri::Step::Done => None,
-                colibri::Step::Wait(timeout) => timeout,
+                colibri::Step::Done(_) if !stay_open => return Ok(()),
+                // The window stays open: until an event, or until the time `step` gave.
+                colibri::Step::Done(timeout) | colibri::Step::Wait(timeout) => timeout,
             };
             let Some(events) = self.wait(timeout) else {
                 return Err(colibri::Error::Internal(
@@ -182,7 +182,7 @@ impl OsLoop {
         remote: &colibri::RemoteLoop,
         stay_open: bool,
         mut on_key: impl FnMut(&colibri::RemoteLoop, String) -> Result<(), colibri::Failed>,
-    ) -> Result<(), colibri::Failed> {
+    ) -> Result<(), colibri::Error> {
         let proxy = self.proxy();
         remote.set_waker(colibri::Waker::new(move || proxy.send(Event::Wake)))?;
         let began = Instant::now();
@@ -193,9 +193,8 @@ impl OsLoop {
             );
             self.steps.fetch_add(1, Ordering::SeqCst);
             let timeout = match remote.step()? {
-                colibri::Step::Done if !stay_open => return Ok(()),
-                colibri::Step::Done => None,
-                colibri::Step::Wait(timeout) => timeout,
+                colibri::Step::Done(_) if !stay_open => return Ok(()),
+                colibri::Step::Done(timeout) | colibri::Step::Wait(timeout) => timeout,
             };
             let Some(events) = self.wait(timeout) else {
                 panic!("the loop slept through work: nobody woke it");

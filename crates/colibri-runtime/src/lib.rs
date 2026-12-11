@@ -254,9 +254,9 @@ pub use render::{render_diagnostic, render_diagnostics};
 pub use repl::{Repl, ReplError, ReplErrorKind, ReplOutput, ReplValue};
 pub use types::{EnumVariantDesc, SigDesc, TypeDesc, TypeRegistry, VariantPayloadDesc};
 pub use vm::{
-    DEFAULT_MAX_BACKGROUND_OPERATIONS, DEFAULT_MAX_CALL_DEPTH, Driver, Failed, HostModule,
-    MainLoop, MainLoopError, Module, RemoteLoop, SessionCheck, SessionError, Step, TestInfo, Vm,
-    VmBuilder, Waker,
+    DEFAULT_MAX_BACKGROUND_OPERATIONS, DEFAULT_MAX_CALL_DEPTH, Failed, HostModule, MainLoop,
+    MainLoopError, Module, RemoteLoop, SessionCheck, SessionError, Step, TestInfo, Vm, VmBuilder,
+    Waker,
 };
 
 /// The debugger interface (L10), hidden until it has settled: what `colibri debug` builds on,

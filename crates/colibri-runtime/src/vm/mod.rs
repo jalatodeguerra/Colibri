@@ -59,7 +59,7 @@ mod testing;
 mod worker;
 
 pub use builder::VmBuilder;
-pub use main_loop::{Driver, Failed, MainLoop, MainLoopError, RemoteLoop, Step, Waker};
+pub use main_loop::{Failed, MainLoop, MainLoopError, RemoteLoop, Step, Waker};
 pub use register::{HostModule, Module};
 pub use session::{SessionCheck, SessionError};
 pub use testing::TestInfo;

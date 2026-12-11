@@ -28,7 +28,7 @@ pub(super) type Between<'a> = dyn FnMut(&mut Vm) -> Result<(), Error> + 'a;
 /// What a driver of the main loop is: it runs the window system's loop on the main thread and
 /// returns when that loop is over. Its error is the run's error. It is not `Send`: the driver
 /// runs on the thread that called [`Ctx::take_main_loop`], which is the one that has the `Vm`.
-pub type Driver = Box<dyn FnOnce(&mut MainLoop<'_>) -> Result<(), Error>>;
+pub(crate) type Driver = Box<dyn FnOnce(&mut MainLoop<'_>) -> Result<(), Error>>;
 
 /// What the runtime tells the driver's own loop, from any thread, when work becomes due before
 /// the time the driver was told to sleep for: a background operation completed (`run_async`),
@@ -39,7 +39,12 @@ pub type Driver = Box<dyn FnOnce(&mut MainLoop<'_>) -> Result<(), Error>>;
 /// A wake is only a reason to look: it may come when there is nothing to do (the work was
 /// already seen), and it may come while the driver is not asleep, so the driver's loop must
 /// keep one pending (an OS event queue does) and then call [`MainLoop::step`].
-/// The function must not block and must not touch the `Vm`.
+///
+/// The function must not block, must not panic and must not touch the `Vm`. It runs on the
+/// thread that posted: a pool thread, the socket poller, a thread task, a host thread that
+/// cancels, and sometimes the driver's own thread, from inside a `step` or a callback (an
+/// operation that could not start a thread ends there). So it must not take a lock that the
+/// driver holds while it steps.
 #[derive(Clone)]
 pub struct Waker(Arc<dyn Fn() + Send + Sync>);
 
@@ -62,13 +67,16 @@ impl std::fmt::Debug for Waker {
 }
 
 /// What a [`MainLoop::step`] found.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     /// Nothing is left that a tick could move: no coroutine is alive, or each waits for an event
     /// that only code that is not running can cause. Under the normal loop the program ends
-    /// here. A driver that keeps a window open goes on with its own loop, and the [`Waker`]
-    /// (and its own events) tell it when to [`MainLoop::step`] again; a headless driver returns.
-    Done,
+    /// here. A headless driver returns. A driver that keeps a window open goes on with its own
+    /// loop, and the [`Waker`] (and its own events) tell it when to [`MainLoop::step`] again;
+    /// it sleeps for at most the time given, which is `Some` under `colibri run --watch`: the
+    /// files are looked at in `step`, so a window whose program only reacts to its events still
+    /// sees an edit.
+    Done(Option<Duration>),
     /// The program has work. The driver sleeps in its own loop for at most this long (`None`:
     /// until the waker or an event of its own: a coroutine waits for a background operation),
     /// then steps again.
@@ -77,6 +85,7 @@ pub enum Step {
 
 /// Why [`Ctx::take_main_loop`] did not take the loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MainLoopError {
     /// A driver was taken already and has not started: there is one main loop.
     Taken,
@@ -159,10 +168,26 @@ impl Ctx<'_> {
     /// ([`Ctx::insert_state`]) to reach them from [`RemoteLoop::try_with`]. Taking the loop
     /// fails with [`MainLoopError::NoMainThread`] where the host did not say which thread that is
     /// ([`Vm::set_main_thread`]; the command line tool does).
+    ///
+    /// The driver's own error (a window system that cannot start) is the run's error, unless the
+    /// program ended with one first. A `?` on a [`RemoteLoop`] call turns its [`Failed`] into an
+    /// error; the run reports the program's error then, not that one.
+    ///
+    /// While the driver waits for a [`RemoteLoop`] call, the main thread does nothing else: it does
+    /// not run the window system's own queue. Code on the `Vm`'s thread (a host function a
+    /// callback calls) must not wait for the main thread then, or the two wait for each other.
+    /// On macOS, `winit`'s and `tao`'s window methods called from another thread do wait for it
+    /// (they run the call on the main thread and wait). So a binding sends what the script asks of
+    /// a window to the driver (through its event loop's proxy) instead of calling the window from
+    /// the `Vm`'s thread.
     pub fn take_main_thread_loop(
         &mut self,
-        driver: impl FnOnce(&mut RemoteLoop) -> Result<(), Failed> + Send + 'static,
+        driver: impl FnOnce(&mut RemoteLoop) -> Result<(), Error> + Send + 'static,
     ) -> Result<(), MainLoopError> {
+        // A thread task's isolate says so first, whether or not it knows the main thread.
+        if matches!(self.eng.core_mut().state_mut::<Slot>(), Some(Slot::Worker)) {
+            return Err(MainLoopError::NotMain);
+        }
         let Some(main) = self.eng.core_mut().state_mut::<MainThread>().cloned() else {
             return Err(MainLoopError::NoMainThread);
         };
@@ -172,9 +197,16 @@ impl Ctx<'_> {
 
 /// Why a [`RemoteLoop`] call gave no value: the run ended. Either the program failed (a panic,
 /// a cancel, an exhausted budget: the `Vm` thread holds the error and reports it as the run's)
-/// or the `Vm` is gone. The driver leaves its loop and returns it.
+/// or the `Vm` is gone. The driver leaves its loop and returns it (`?` makes it an [`Error`],
+/// and the run reports the program's own).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Failed;
+
+impl From<Failed> for Error {
+    fn from(_: Failed) -> Error {
+        Error::Internal("the run ended (the program reports why)".to_string())
+    }
+}
 
 impl std::fmt::Display for Failed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -188,7 +220,8 @@ type Request = Box<dyn FnOnce(&mut MainLoop<'_>, &mut Option<Error>) + Send>;
 
 enum Msg {
     Request(Request),
-    Done(Option<String>),
+    /// The driver returned: its error, or its panic as one.
+    Done(Option<Error>),
 }
 
 /// The main loop as the driver of [`Ctx::take_main_thread_loop`] sees it, from the process's main
@@ -255,7 +288,7 @@ impl RemoteLoop {
 fn serve_remote(
     main_loop: &mut MainLoop<'_>,
     main: &MainThread,
-    driver: impl FnOnce(&mut RemoteLoop) -> Result<(), Failed> + Send + 'static,
+    driver: impl FnOnce(&mut RemoteLoop) -> Result<(), Error> + Send + 'static,
 ) -> Result<(), Error> {
     let (tx, rx) = std::sync::mpsc::channel::<Msg>();
     let done = tx.clone();
@@ -265,10 +298,15 @@ fn serve_remote(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| driver(&mut remote)));
         // Before the end is said, so that a request that is still in flight finds nobody.
         drop(remote);
-        let panicked = outcome
-            .err()
-            .map(|payload| colibri_core::external::panic_message(&*payload));
-        let _ = done.send(Msg::Done(panicked));
+        let failed = match outcome {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e),
+            Err(payload) => Some(Error::Internal(format!(
+                "the driver of the main loop panicked: {}",
+                colibri_core::external::panic_message(&*payload)
+            ))),
+        };
+        let _ = done.send(Msg::Done(failed));
     });
     if !sent {
         return Err(Error::Internal(
@@ -276,22 +314,20 @@ fn serve_remote(
         ));
     }
     let mut held: Option<Error> = None;
-    let mut panicked = None;
+    let mut failed = None;
     while let Ok(msg) = rx.recv() {
         match msg {
             Msg::Request(request) => request(main_loop, &mut held),
-            Msg::Done(message) => {
-                panicked = message;
+            Msg::Done(error) => {
+                failed = error;
                 break;
             }
         }
     }
-    match (held, panicked) {
-        (Some(e), _) => Err(e),
-        (None, Some(message)) => Err(Error::Internal(format!(
-            "the driver of the main loop panicked: {message}"
-        ))),
-        (None, None) => Ok(()),
+    // The program's error first: a driver that left on `Failed` returns a stand-in for it.
+    match held.or(failed) {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 
@@ -346,16 +382,19 @@ impl MainLoop<'_> {
     /// after running Colibri code of its own (a callback may start a coroutine or a timer).
     pub fn step(&mut self) -> Result<Step, Error> {
         let vm = &mut *self.vm;
+        // First: a window that stays open with nothing to run steps when the cancel wakes it,
+        // and the cancel must end it.
+        vm.cancelled_between_ticks()?;
+        let done = Step::Done(self.max_sleep.map(Duration::from_secs_f64));
         if self.between.is_none() && vm.coroutine_count() == 0 {
             vm.collect_failure()?;
-            return Ok(Step::Done);
+            return Ok(done);
         }
-        vm.cancelled_between_ticks()?;
         if let Some(between) = self.between.as_mut() {
             between(vm)?;
             if vm.coroutine_count() == 0 {
                 vm.collect_failure()?;
-                return Ok(Step::Done);
+                return Ok(done);
             }
         }
         let now = vm.clock_now();
@@ -367,12 +406,12 @@ impl MainLoop<'_> {
             (Some(d), None) => d,
             (None, Some(_)) if vm.coroutine_count() == 0 => {
                 vm.collect_failure()?;
-                return Ok(Step::Done);
+                return Ok(done);
             }
             (None, Some(max)) => max,
             (None, None) => {
                 vm.collect_failure()?;
-                return Ok(Step::Done);
+                return Ok(done);
             }
         };
         vm.cancelled_between_ticks()?;
@@ -505,10 +544,14 @@ impl Vm {
         max_sleep: Option<f64>,
         between: Option<&mut Between<'_>>,
     ) -> Result<(), Error> {
-        let result = self.hand_over(driver, poll, max_sleep, between);
+        // Also when the driver panics: a host that catches the panic and goes on with the `Vm`
+        // must be able to take the loop again.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.hand_over(driver, poll, max_sleep, between)
+        }));
         if let Some(slot) = self.main_slot() {
             *slot = Slot::Empty;
         }
-        result
+        result.unwrap_or_else(|payload| std::panic::resume_unwind(payload))
     }
 }

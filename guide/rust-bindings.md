@@ -240,8 +240,9 @@ the loop over, and `colibri` runs the program from inside it. A host function ca
   calls `main_loop.step()`, which does what a turn of the normal event loop does: it ends with the
   error of a cancel, reloads the program under `--watch`, ticks the scheduler with the time that
   has passed, and returns `Step::Wait(timeout)`: how long the window system may sleep (`None`:
-  until it is woken). `Step::Done` says that no coroutine has anything left to do; a window that
-  stays open goes on, a headless driver returns.
+  until it is woken). `Step::Done(timeout)` says that no coroutine has anything left to do; a
+  headless driver returns, and a window that stays open goes on and sleeps for at most `timeout`
+  (`None` except under `--watch`, where `step` is also where an edit is seen).
 - The driver gives the `MainLoop` a `Waker` with `set_waker`. The runtime calls it, from
   whichever thread has news, whenever work becomes due before the timeout it gave: a background
   operation ended (`run_async`), a socket became ready, a thread task sent on a channel or
@@ -249,7 +250,8 @@ the loop over, and `colibri` runs the program from inside it. A host function ca
   system's loop (for winit, `EventLoopProxy::send_event`), so that the loop sleeps until
   something happens and is never polled. A wake is only a reason to look: it may come when there
   is nothing to do, and while the loop is awake, so the loop keeps it pending (an event queue
-  does) and calls `step` when it gets to it.
+  does) and calls `step` when it gets to it. It may run on any thread, the driver's own included
+  (inside a `step`), so it must not block, panic or take a lock the driver holds while it steps.
 - A window event that must reach the script calls a `Callback` with the `MainLoop` as its caller:
   `on_key.call(main_loop, (key,))`. Call `step` again after it, since the script may have started
   a coroutine or a timer.
@@ -314,8 +316,9 @@ fn drive(
     loop {
         let timeout = match main_loop.step()? {
             colibri::Step::Wait(timeout) => timeout,
-            // The window stays open with nothing to run: sleep until an event.
-            colibri::Step::Done => None,
+            // The window stays open with nothing to run: sleep until an event (or, under
+            // `--watch`, until it is time to look at the files again).
+            colibri::Step::Done(timeout) => timeout,
         };
         for event in os.wait(timeout) {
             match event {
@@ -419,7 +422,18 @@ callback. A closure of `with` runs on the program's thread, so it is `Send`; a `
 so a binding keeps it in the `Vm`'s state (`cx.insert_state`) and takes it out there
 (`main_loop.vm().state_mut::<..>()`). An error that the program ends with (a panic, a cancel, a
 budget) stays on the program's side and is the run's error as before; the driver sees `Failed` and
-leaves its loop. A driver that panics is an error of the run, not a crash of the process.
+leaves its loop (`?` turns it into an `Error`, and the run reports the program's). The driver's
+own error, such as a window system that cannot start, is the run's error too. A driver that panics
+is an error of the run, not a crash of the process.
+
+While the driver waits for a `RemoteLoop` call, the main thread runs nothing else, not even the
+window system's own queue of work. So code on the program's thread, such as a host function that a
+callback calls, must not wait for the main thread: the two would wait for each other. On macOS,
+`winit`'s and `tao`'s window methods do exactly that when they are called from another thread
+(they run on the main thread and wait). A binding therefore does not call a window from a host
+function. It sends what the script asked for (`window.set_title(..)`) to its event loop's proxy,
+and the driver does it on the main thread.
+
 Everything else is as for `take_main_loop`: the loop starts where `run_event_loop` would, `--watch`
 reloads at the tick, a built program does the same. The error `MainLoopError::NoMainThread` says
 that the host did not name its main thread (`Vm::set_main_thread`): the command line tool does, and
