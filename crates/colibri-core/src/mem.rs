@@ -1062,7 +1062,10 @@ mod tests {
         let p = within(&mut account, || unsafe { A.alloc(l) });
         let before = account.used();
         // Too large for any layout: refused before the inner allocator is asked.
-        // SAFETY: the pointer came from `A` with the old layout, and the new size is non-zero.
+        // SAFETY: the pointer came from `A` with the old layout. The new size breaks the contract of
+        // `realloc` on purpose (rounded up it overflows `isize`): `CountingAlloc` must refuse it
+        // with its own checked arithmetic before the inner allocator sees it, which is what this
+        // tests, so no layout is ever built from it.
         assert!(unsafe { A.realloc(p, l, usize::MAX - 8) }.is_null());
         assert_eq!(account.used(), before);
         // SAFETY: the pointer came from `A` with this layout, and is freed once.
