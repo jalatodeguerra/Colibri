@@ -5,8 +5,10 @@
 //! one. The loop keeps the chunk, the window base and the pc in locals, and writes the pc to the
 //! frame before anything that can call out (core operations, calls, panics).
 //!
-//! Safe indexing throughout: every register access is bounds checked. Step 14 may replace that
-//! in one reviewed place if a profile shows it matters.
+//! The registers of the running frame (`rd!`, `wr!` and `put!` in `exec`) and the instructions
+//! are read without a bounds check, through `crate::unchecked`, on the strength of what the
+//! compiler verified (`Chunk::verify_registers`, `Chunk::verify_control`); debug builds check
+//! every such access. Everything else, the `op_*` functions included, indexes with checks.
 
 mod ops;
 mod unwind;

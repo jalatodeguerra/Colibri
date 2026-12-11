@@ -12,7 +12,7 @@ impl Op {
     /// whose instruction names a register at or beyond `nregs`.
     ///
     /// Exhaustive on purpose: a new instruction must be classified, and one whose `exec` arm
-    /// uses `reg!` or `put!` must be given its registers here.
+    /// uses `rd!`, `wr!` or `put!` (or a macro built on them) must be given its registers here.
     pub(crate) fn unchecked_regs_end(&self) -> usize {
         let end = |rs: &[Reg]| rs.iter().map(|&r| usize::from(r) + 1).max().unwrap_or(0);
         match *self {

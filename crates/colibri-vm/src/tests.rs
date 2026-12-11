@@ -1372,6 +1372,19 @@ fn a_fiber_without_frames_is_reset() {
     assert!(fiber.regs.is_empty());
 }
 
+/// An error whose span is in the prelude is reported as one, not as a panic of
+/// `SourceMap::line_col`, which indexes the map's files and has no file for the prelude. A stack
+/// budget too small for the checker gives one. Under Miri the default budget did (its stack
+/// addresses are not a stack), so every test that compiles a program failed there with that
+/// panic; `check_source` now lifts the budget under Miri.
+#[test]
+fn an_error_in_the_prelude_is_reported_and_not_a_panic() {
+    let errors = crate::source::check_source_with_stack_budget("fn main() {}\n", 0)
+        .err()
+        .expect("no budget for the checker");
+    assert!(errors.contains("in the prelude: "), "{errors}");
+}
+
 #[test]
 fn a_frame_that_may_not_be_run_is_an_internal_error_and_the_frames_are_popped() {
     let (result, fiber, text) = call_with_chunk(CALLER, "main", |c| {
