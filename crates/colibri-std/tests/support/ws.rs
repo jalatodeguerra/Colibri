@@ -139,6 +139,17 @@ pub fn from_server(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
     frame(fin, opcode, payload, None)
 }
 
+/// Just the start of a frame that is wrong: the two first bytes (`b1` without its mask bit), the
+/// extended length bytes, and the mask key when `mask`. Nothing of a payload follows.
+pub fn raw_head(b0: u8, b1: u8, ext: &[u8], mask: bool) -> Vec<u8> {
+    let mut out = vec![b0, b1 | if mask { 0x80 } else { 0 }];
+    out.extend_from_slice(ext);
+    if mask {
+        out.extend_from_slice(&KEY);
+    }
+    out
+}
+
 pub fn close_body(code: u16, reason: &str) -> Vec<u8> {
     let mut body = code.to_be_bytes().to_vec();
     body.extend_from_slice(reason.as_bytes());
@@ -322,6 +333,16 @@ pub fn header_of(head: &str, name: &str) -> Option<String> {
 pub fn raw_server<R: Send + 'static>(
     f: impl FnOnce(Raw) -> R + Send + 'static,
 ) -> (String, thread::JoinHandle<R>) {
+    raw_server_first(Vec::new(), f)
+}
+
+/// `raw_server`, with `first` written in the same write as the answer to the handshake: the
+/// client has those bytes together with the head, so whatever it does with them does not depend
+/// on when they arrive.
+pub fn raw_server_first<R: Send + 'static>(
+    first: Vec<u8>,
+    f: impl FnOnce(Raw) -> R + Send + 'static,
+) -> (String, thread::JoinHandle<R>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("binds");
     let addr = listener.local_addr().unwrap().to_string();
     let handle = thread::spawn(move || {
@@ -330,13 +351,12 @@ pub fn raw_server<R: Send + 'static>(
         let head = read_head(&mut tcp);
         let key = header_of(&head, "sec-websocket-key").expect("a key");
         let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
-        tcp.write_all(
-            format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-            )
-            .as_bytes(),
+        let mut answer = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
         )
-        .unwrap();
+        .into_bytes();
+        answer.extend_from_slice(&first);
+        tcp.write_all(&answer).unwrap();
         f(Raw::new(tcp))
     });
     (addr, handle)
@@ -388,4 +408,42 @@ pub fn serve(
         },
     };
     (addr, done)
+}
+
+/// What an HTTP request got: the status line, the header lines and the body (by its
+/// `Content-Length`), read from `tcp` without waiting for the end of the connection.
+pub struct Answer {
+    pub head: String,
+    pub body: String,
+}
+
+impl Answer {
+    pub fn status(&self) -> &str {
+        self.head.lines().next().unwrap_or("")
+    }
+
+    pub fn header(&self, name: &str) -> Option<String> {
+        header_of(&self.head, name)
+    }
+}
+
+pub fn answer_of(tcp: &mut TcpStream) -> Answer {
+    let head = read_head(tcp);
+    let length: usize = header_of(&head, "content-length")
+        .map(|v| v.parse().unwrap())
+        .unwrap_or(0);
+    let mut body = vec![0u8; length];
+    tcp.read_exact(&mut body).expect("the body");
+    Answer {
+        head,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    }
+}
+
+/// Sends `request` (a whole HTTP request) on a new connection and reads the answer.
+pub fn http(addr: &str, request: &str) -> Answer {
+    let mut tcp = TcpStream::connect(addr).expect("connects");
+    tcp.set_read_timeout(Some(LIMIT)).unwrap();
+    tcp.write_all(request.as_bytes()).unwrap();
+    answer_of(&mut tcp)
 }
