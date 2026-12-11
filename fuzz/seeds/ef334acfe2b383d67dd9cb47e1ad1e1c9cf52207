@@ -1,0 +1,6 @@
+fn main() {
+    let xs = [((1, 2), 3)]
+    for (a, b), c in xs { // error: expected `in` after the loop pattern, found `,` // help: to take several things apart, wrap the whole pattern in parentheses: `for ((a, b), c) in items`
+        print(a + b + c)
+    }
+}

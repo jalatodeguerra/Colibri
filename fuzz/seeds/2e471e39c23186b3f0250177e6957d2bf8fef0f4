@@ -1,0 +1,4 @@
+fn main() {
+    let x  // error: expected `=` and an initial value, found end of line // help: bindings must be initialised: `let name = value`
+    print(1)
+}

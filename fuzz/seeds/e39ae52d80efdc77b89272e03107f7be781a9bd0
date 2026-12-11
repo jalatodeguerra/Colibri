@@ -1,0 +1,3 @@
+fn main() {
+    print(fs.exists("x"))  // error: unknown name `fs` // help: `fs` is a module of the standard library; add `import fs` at the top of the file
+}

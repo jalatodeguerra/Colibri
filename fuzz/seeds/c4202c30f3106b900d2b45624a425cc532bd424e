@@ -1,0 +1,44 @@
+// `str.ord` gives the code point of a char and `str.chr` goes back; a number that is not a
+// Unicode scalar value has no char.
+import str
+
+fn show(code: int) -> str {
+    if let some(c) = str.chr(code) {
+        return "{code} -> {c}"
+    }
+    return "{code} -> none"
+}
+
+fn main() {
+    print(str.ord('a'))
+    print(str.ord('é'))
+    print(str.ord('\u{1F600}'))
+    print(str.ord('\n'))
+    print(show(65))
+    print(show(233))
+    print(show(0x1F600))
+    print(show(0xD800))
+    print(show(0x110000))
+    print(show(-1))
+    // 2^32 + 65 must not wrap around to `A`.
+    print(show(4294967361))
+    let mut s = ""
+    for c in "abc".chars() {
+        if let some(next) = str.chr(str.ord(c) + 1) {
+            s += "{next}"
+        }
+    }
+    print(s)
+}
+// expect: 97
+// expect: 233
+// expect: 128512
+// expect: 10
+// expect: 65 -> A
+// expect: 233 -> é
+// expect: 128512 -> 😀
+// expect: 55296 -> none
+// expect: 1114112 -> none
+// expect: -1 -> none
+// expect: 4294967361 -> none
+// expect: bcd

@@ -1,0 +1,6 @@
+import json
+
+fn main() {
+    print(json.schema[Bytes]())
+}
+// panic: json.schema: cannot describe `Bytes`: `Bytes` is not text; use a `str` of base64 (`base64.encode`)

@@ -1,0 +1,9 @@
+fn main() {
+    let s = Set([1, 2])
+    let mut it = s.iter()
+    print(it.next())
+    s.add(3)
+}
+
+// expect: some(1)
+// panic: set modified during iteration

@@ -1,0 +1,10 @@
+struct Item {
+    n: int
+}
+fn main() {
+    let it = Item { n: 1 }
+    match it {
+        1 => print("one")  // error: this pattern is an `int`, but the value is an `Item`
+        _ => print("other")
+    }
+}

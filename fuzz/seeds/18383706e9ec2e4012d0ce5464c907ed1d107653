@@ -1,0 +1,26 @@
+fn work() {
+    defer {
+        print("defer start")
+        wait(0.5)
+        print("defer end")
+    }
+    wait(0.5)
+}
+
+fn killer(h: Coroutine[()]) {
+    wait(0.0625)
+    h.cancel()
+    wait(0.0625)
+    h.cancel()
+}
+
+fn main() {
+    let h = go work()
+    let k = go killer(h)
+    k.join()
+    print("{h.join_result()}")
+}
+
+// A cancel from another coroutine, while the defer waits, cuts that wait.
+// expect: defer start
+// expect: err(the coroutine `work` was cancelled)

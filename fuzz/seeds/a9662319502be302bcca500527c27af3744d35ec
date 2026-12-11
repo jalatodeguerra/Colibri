@@ -1,0 +1,56 @@
+import json
+
+struct Tree {
+    label: str
+    kids: List[Tree]
+}
+
+// A type that reaches itself through an option, and two types that reach each other.
+struct Node {
+    value: int
+    next: Node?
+}
+
+struct Dir {
+    name: str
+    files: List[File]
+}
+
+struct File {
+    name: str
+    parent: Dir?
+}
+
+enum Expr {
+    Num(int)
+    Add(List[Expr])
+    Neg(Expr?)
+}
+
+struct Wrap[T] { inner: T, again: List[Wrap[T]] }
+
+struct Pair {
+    left: Tree
+    right: Tree
+}
+
+fn main() {
+    print(json.schema[Tree]())
+    print(json.schema[Node]())
+    print(json.schema[Dir]())
+    print(json.schema[File]())
+    print(json.schema[Expr]())
+    print(json.schema[Wrap[int]]())
+    // A type that is not recursive itself is written inline, with the definition it uses.
+    print(json.schema[Pair]())
+    print(json.schema[List[Tree]]())
+}
+
+// expect: {"$ref":"#/$defs/Tree","$defs":{"Tree":{"type":"object","properties":{"label":{"type":"string"},"kids":{"type":"array","items":{"$ref":"#/$defs/Tree"}}},"required":["label","kids"],"additionalProperties":false}}}
+// expect: {"$ref":"#/$defs/Node","$defs":{"Node":{"type":"object","properties":{"value":{"type":"integer"},"next":{"anyOf":[{"$ref":"#/$defs/Node"},{"type":"null"}]}},"required":["value"],"additionalProperties":false}}}
+// expect: {"$ref":"#/$defs/Dir","$defs":{"Dir":{"type":"object","properties":{"name":{"type":"string"},"files":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"parent":{"anyOf":[{"$ref":"#/$defs/Dir"},{"type":"null"}]}},"required":["name"],"additionalProperties":false}}},"required":["name","files"],"additionalProperties":false}}}
+// expect: {"$ref":"#/$defs/File","$defs":{"File":{"type":"object","properties":{"name":{"type":"string"},"parent":{"anyOf":[{"type":"object","properties":{"name":{"type":"string"},"files":{"type":"array","items":{"$ref":"#/$defs/File"}}},"required":["name","files"],"additionalProperties":false},{"type":"null"}]}},"required":["name"],"additionalProperties":false}}}
+// expect: {"$ref":"#/$defs/Expr","$defs":{"Expr":{"oneOf":[{"type":"object","properties":{"Num":{"type":"integer"}},"required":["Num"],"additionalProperties":false},{"type":"object","properties":{"Add":{"type":"array","items":{"$ref":"#/$defs/Expr"}}},"required":["Add"],"additionalProperties":false},{"type":"object","properties":{"Neg":{"anyOf":[{"$ref":"#/$defs/Expr"},{"type":"null"}]}},"required":["Neg"],"additionalProperties":false}]}}}
+// expect: {"$ref":"#/$defs/Wrap_int","$defs":{"Wrap_int":{"type":"object","properties":{"inner":{"type":"integer"},"again":{"type":"array","items":{"$ref":"#/$defs/Wrap_int"}}},"required":["inner","again"],"additionalProperties":false}}}
+// expect: {"type":"object","properties":{"left":{"$ref":"#/$defs/Tree"},"right":{"$ref":"#/$defs/Tree"}},"required":["left","right"],"additionalProperties":false,"$defs":{"Tree":{"type":"object","properties":{"label":{"type":"string"},"kids":{"type":"array","items":{"$ref":"#/$defs/Tree"}}},"required":["label","kids"],"additionalProperties":false}}}
+// expect: {"type":"array","items":{"$ref":"#/$defs/Tree"},"$defs":{"Tree":{"type":"object","properties":{"label":{"type":"string"},"kids":{"type":"array","items":{"$ref":"#/$defs/Tree"}}},"required":["label","kids"],"additionalProperties":false}}}

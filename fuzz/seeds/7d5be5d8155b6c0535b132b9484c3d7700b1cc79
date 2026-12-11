@@ -1,0 +1,19 @@
+fn apply[T](x: T, f: fn(T) -> int) -> int {
+    return f(x)
+}
+
+fn main() {
+    let double = fn(x: int) => x * 2
+    print(double(4))
+    let r = apply(3, fn(x) => x + 1)
+    print(r)
+    let g = fn(x: int) => x + 1
+    let h: fn(int) -> int = g
+    print(h(1))
+    print([1, 2].map(fn(x) => x * 3))
+}
+
+// expect: 8
+// expect: 4
+// expect: 2
+// expect: [3, 6]

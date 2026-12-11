@@ -1,0 +1,19 @@
+fn main() {
+    let fns: List[fn() -> int] = []
+    let mut i = 0
+    while i < 3 {
+        let mut local = i
+        local += 1
+        fns.push(fn() => local)
+        i += 1
+    }
+    for f in fns {
+        print(f())
+    }
+    print(i)
+}
+
+// expect: 1
+// expect: 2
+// expect: 3
+// expect: 3

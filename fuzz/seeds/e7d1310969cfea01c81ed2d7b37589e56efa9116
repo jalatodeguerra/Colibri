@@ -1,0 +1,7 @@
+import model.{Page}
+
+fn main() {
+    let p: Page = model.make() // error: unknown name `model` // help: `model` is imported only by name (`import model.{..}`) and does not bind `model`; add `import model` to write `model.`
+    let q: model.Page = p // error: unknown type `model.Page` // help: `model` is imported only by name (`import model.{..}`) and does not bind `model`; add `import model` to write `model.`
+    print(q.n)
+}

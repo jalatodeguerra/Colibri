@@ -1,0 +1,38 @@
+import gzip
+
+fn main() {
+    // Five million zeros make a small file, as a decompression bomb does.
+    let zeros = BytesBuilder()
+    let block = Bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    for i in 0..312500 {
+        zeros.push_bytes(block)
+    }
+    let big = zeros.to_bytes()
+    print(big.len())
+    let packed = gzip.compress(big)
+    print(packed.len() < 20000)
+    // The default limit lets it through; a smaller one stops it.
+    print(gzip.decompress(packed).expect("decompresses").len())
+    match gzip.decompress_up_to(packed, 1000) {
+        ok(_) => print("decompressed?")
+        err(e) => {
+            print(e.as[gzip.Error]() == some(gzip.Error.TooLarge))
+            print(e.message())
+        }
+    }
+    // The limit is on the output and is inclusive.
+    print(gzip.decompress_up_to(packed, 5000000).expect("fits").len())
+    print(gzip.decompress_up_to(packed, 4999999).is_err())
+    print(gzip.decompress_up_to(gzip.compress(Bytes()), 0).expect("fits").len())
+    print(gzip.decompress_up_to(gzip.compress(Bytes([1])), 0).is_err())
+}
+
+// expect: 5000000
+// expect: true
+// expect: 5000000
+// expect: true
+// expect: gzip: the data is longer than 1000 bytes once decompressed (raise the limit with `decompress_up_to` if that is expected)
+// expect: 5000000
+// expect: true
+// expect: 0
+// expect: true

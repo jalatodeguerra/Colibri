@@ -1,0 +1,4 @@
+fn main() {
+    let c: char = "a"  // error: expected `char`, found `str`
+    print(c)
+}

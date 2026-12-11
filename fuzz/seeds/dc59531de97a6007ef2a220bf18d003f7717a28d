@@ -1,0 +1,6 @@
+import json
+
+fn main() {
+    print(json.schema[Map[int, str]]())
+}
+// panic: json.schema: cannot describe `Map[int, str]`: an object has `str` keys, so only a `Map[str, V]` is JSON

@@ -1,0 +1,75 @@
+import hex
+import zip
+
+fn show(entries: List[zip.Entry]) {
+    for e in entries {
+        print("{e.name} size={e.size} packed<=size:{e.compressed_size <= e.size} dir={e.is_dir} crc={e.crc32}")
+    }
+}
+
+fn main() {
+    let text = "hello zip\n".to_bytes()
+    let big = BytesBuilder()
+    for i in 0..500 {
+        big.push_str("row {i % 10}, row {i % 10}, row {i % 10}\n")
+    }
+    let members = [
+        zip.Member { name: "hello.txt", data: text },
+        zip.Member { name: "docs/", data: Bytes() },
+        zip.Member { name: "docs/rows.csv", data: big.to_bytes() },
+        zip.Member { name: "docs/empty", data: Bytes() },
+        zip.Member { name: "odd/name.txt", data: "x".to_bytes() },
+    ]
+    let archive = zip.pack(members).expect("packs")
+    // The same members make the same archive.
+    print(zip.pack(members).expect("packs") == archive)
+    // It starts like a zip file and ends with the end record.
+    print(archive[0])
+    print(archive[1])
+    show(zip.list(archive).expect("lists"))
+    print(zip.read(archive, "hello.txt").expect("reads") == text)
+    print(zip.read(archive, "docs/rows.csv").expect("reads") == big.to_bytes())
+    print(zip.read(archive, "docs/empty").expect("reads").len())
+    print(zip.read(archive, "odd/name.txt").expect("reads").to_str().expect("text"))
+    print(zip.read_up_to(archive, "hello.txt", 10).expect("reads").len())
+    // The rows compress well; the short text is stored.
+    let rows = zip.list(archive).expect("lists")[2]
+    print(rows.compressed_size < rows.size / 5)
+    print(zip.list(archive).expect("lists")[0].compressed_size)
+    // An empty archive.
+    print(zip.list(zip.pack([]).expect("packs")).expect("lists").len())
+    // The same name twice: the last one is read.
+    let twice = zip.pack([zip.Member { name: "a", data: "one".to_bytes() }, zip.Member { name: "a", data: "two".to_bytes() }]).expect("packs")
+    print(zip.list(twice).expect("lists").len())
+    print(zip.read(twice, "a").expect("reads").to_str().expect("text"))
+    // An archive made by Python's `zipfile`: a stored file, a folder and a deflated file.
+    let other = hex.decode("504b0304140000000000831822507a7a6fed03000000030000000600000068692e74787468690a504b03041400000000008318225000000000000000000000000002000000642f504b03041400000008008318225002f0ae9c080000007800000009000000642f7265702e7478744b4c4a4e1c080400504b01021403140000000000831822507a7a6fed030000000300000006000000000000000000000080010000000068692e747874504b0102140314000000000083182250000000000000000000000000020000000000000000000000ed4127000000642f504b010214031400000008008318225002f0ae9c0800000078000000090000000000000000000000800147000000642f7265702e747874504b050600000000030003009b000000760000000000").expect("hex")
+    show(zip.list(other).expect("lists"))
+    print(zip.read(other, "hi.txt").expect("reads").to_str().expect("text"))
+    print(zip.read(other, "d/rep.txt").expect("reads").len())
+}
+
+// expect: true
+// expect: 80
+// expect: 75
+// expect: hello.txt size=10 packed<=size:true dir=false crc=1209125192
+// expect: docs/ size=0 packed<=size:true dir=true crc=0
+// expect: docs/rows.csv size=10000 packed<=size:true dir=false crc=15590220
+// expect: docs/empty size=0 packed<=size:true dir=false crc=0
+// expect: odd/name.txt size=1 packed<=size:true dir=false crc=2363233923
+// expect: true
+// expect: true
+// expect: 0
+// expect: x
+// expect: 10
+// expect: true
+// expect: 10
+// expect: 0
+// expect: 2
+// expect: two
+// expect: hi.txt size=3 packed<=size:true dir=false crc=3983506042
+// expect: d/ size=0 packed<=size:true dir=true crc=0
+// expect: d/rep.txt size=120 packed<=size:true dir=false crc=2628710402
+// expect: hi
+// expect: 
+// expect: 120

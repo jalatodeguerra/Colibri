@@ -1,0 +1,3 @@
+fn main() {
+    print('hello')  // error: a char literal holds one character // help: use double quotes for strings: "hello"
+}

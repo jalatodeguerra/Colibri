@@ -1,0 +1,7 @@
+fn compute(n: int) -> int => n * 2
+fn f(c: bool) => if c { compute(2) }
+fn main() {
+    f(true)
+    print("ok")
+}
+// expect: ok

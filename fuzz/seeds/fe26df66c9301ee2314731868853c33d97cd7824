@@ -1,0 +1,4 @@
+fn main() {
+    let xs = [1].iter().zip(5) // error: `zip` needs something to iterate (a list, range, map, set or iterator), found `int`
+    print(xs.count())
+}

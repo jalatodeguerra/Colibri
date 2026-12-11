@@ -1,0 +1,33 @@
+// `@skip_none` leaves an optional field out of the JSON while it is `none`.
+import json
+
+struct Node {
+    name: str
+    @skip_none children: List[Node]?
+    @skip_none @rename("type") kind: str?
+    note: str?
+}
+
+fn main() {
+    let leaf = Node { name: "leaf", children: none, kind: none, note: none }
+    let tree = Node { name: "root", children: some([leaf]), kind: some("dir"), note: none }
+    // The key is absent, not `null`; the field without the attribute still writes `null`.
+    print(json.encode(leaf).expect("encodes"))
+    print(json.encode(tree).expect("encodes"))
+    print(json.pretty(leaf).expect("encodes"))
+    // Decoding reads an absent key as `none`, so the round trip is exact.
+    let back = json.decode[Node](json.encode(tree).expect("encodes")).expect("decodes")
+    print(back.children.expect("some").len())
+    print(back.kind)
+    print(json.decode[Node](r"""{"name": "x", "note": null}""").expect("decodes").children.is_none())
+}
+
+// expect: {"name":"leaf","note":null}
+// expect: {"name":"root","children":[{"name":"leaf","note":null}],"type":"dir","note":null}
+// expect: {
+// expect:   "name": "leaf",
+// expect:   "note": null
+// expect: }
+// expect: 1
+// expect: some("dir")
+// expect: true

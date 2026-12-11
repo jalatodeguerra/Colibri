@@ -1,0 +1,30 @@
+fn main() {
+    let xs = [3, 8, 5, 12]
+    print(xs.iter().any(fn(x) => x > 10))
+    print(xs.iter().any(fn(x) => x > 20))
+    print(xs.iter().all(fn(x) => x > 2))
+    print(xs.iter().all(fn(x) => x > 3))
+    print(xs.iter().find(fn(x) => x % 2 == 0))
+    print(xs.iter().find(fn(x) => x > 100))
+    print(xs.iter().fold(0, fn(acc, x) => acc + x))
+    print(xs.iter().map(fn(x) => "{x}").fold("", fn(acc, s) => acc + s))
+    print([4, 5].iter().enumerate().map(fn(p) => p.0 + p.1).to_list())
+    print((0..5).iter().count())
+    print((0..5).rev().take(2).to_list())
+    let it = xs.iter()
+    print(it.take(1).to_list())
+    print(it.to_list())
+}
+// expect: true
+// expect: false
+// expect: true
+// expect: false
+// expect: some(8)
+// expect: none
+// expect: 28
+// expect: 38512
+// expect: [4, 6]
+// expect: 5
+// expect: [4, 3]
+// expect: [3]
+// expect: [8, 5, 12]

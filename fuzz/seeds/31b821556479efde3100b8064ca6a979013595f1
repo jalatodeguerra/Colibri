@@ -1,0 +1,4 @@
+fn main() {
+    let m: Map[str] = Map[str, int]()  // error: `Map` takes 2 type arguments, found 1 // help: write it like `Map[str, int]`
+    print(m)
+}

@@ -1,0 +1,18 @@
+// `task.select` may wait, so inside `Mutex.with` it panics unless `timeout: 0` says it will not.
+fn main() {
+    let ch = Channel[int]()
+    ch.send(1)
+    let m = Mutex(0)
+    m.with(fn(mut n) {
+        let r = task.select([ch], timeout: 0)
+        print("polled {r}")
+        n += 1
+    })
+    m.with(fn(mut n) {
+        n += 1
+        print("{task.select([ch], timeout: 1.0)}")
+    })
+}
+
+// expect: polled some((0, some(1)))
+// panic: `task.select` cannot wait inside the callback of `Mutex.with`

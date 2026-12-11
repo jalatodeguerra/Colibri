@@ -1,0 +1,12 @@
+interface Shape {
+    fn area(self) -> float
+}
+struct Sq {
+    s: float
+}
+fn report[T: Shape](t: T) {
+    print(t.area())
+}
+fn main() {
+    report(Sq { s: 1.0 })  // error: `Sq` does not implement `Shape` // help: add `impl Shape for Sq { ... }`
+}

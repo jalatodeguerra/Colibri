@@ -1,0 +1,6 @@
+fn hello() {
+    return 1  // error: expected `()`, found `{integer}` // help: this position has no value; if a value is wanted, declare a return type with `-> T`
+}
+fn main() {
+    hello()
+}

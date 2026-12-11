@@ -1,0 +1,101 @@
+// only: unix - starts programs with `sh` and `cat`; the same behaviour is tested on every system with the colibri binary as the child, in crates/colibri-cli/tests/process_pipes.rs
+// caps: os
+// `Options.piped` keeps the standard input, output and error of a program open as handles: a
+// line goes in, the answer comes out while the program stays alive. Reads and writes suspend
+// the coroutine and never block the others.
+import process
+
+fn line(s: process.Stream) -> Result[str] {
+    let text = s.read_line()? or { return ok("<end of stream>") }
+    return ok(text)
+}
+
+fn main() -> Result[()] {
+    let mut o = process.options()
+    o.piped = true
+    let child = process.spawn_with("sh", ["-c", "while IFS= read -r line; do echo \"got:$line\"; echo \"log:$line\" >&2; done"], o)?
+    let stdin = child.stdin()?
+    let stdout = child.stdout()?
+    let stderr = child.stderr()?
+    stdin.write_line("one")?
+    print(line(stdout)?)
+    print(line(stderr)?)
+    stdin.write("two\nthr")?
+    stdin.write_bytes("ee\n".to_bytes())?
+    print(line(stdout)?)
+    print(line(stdout)?)
+    // Bytes, exactly or as many as there are.
+    stdin.write_line("four")?
+    print(stdout.read_exact(4)?.to_str_lossy())
+    print(stdout.read(100)?.to_str_lossy())
+    // Up to a delimiter.
+    stdin.write_line("a;b")?
+    print(stdout.read_until(";".to_bytes(), 100)?.expect("a piece").to_str_lossy())
+    print(line(stdout)?)
+    // The program is alive, and it ends when its input does. Both outputs were taken as
+    // `Stream`s, so they are the handles' and not in the result: what is unread of the error
+    // output is still there to read after `join`.
+    print(child.try_wait()? == none)
+    stdin.close()
+    stdin.close()
+    match stdin.write_line("late") {
+        ok(_) => print("written?")
+        err(e) => print(e.is[process.Error]())
+    }
+    let out = child.join()?
+    print(out.status)
+    print(out.stdout.len())
+    print(out.stderr.len())
+    print(line(stderr)?)
+    print(stdout.read_line()?)
+    print(stdout.read(10)?.len())
+    stdout.close()
+    match stdout.read_line() {
+        ok(_) => print("read?")
+        err(e) => print(e.message())
+    }
+
+    // `join` closes the input first, so a program that reads it to the end ends.
+    let cat = process.spawn_with("cat", [], o)?
+    cat.stdin()?.write("all of it")?
+    let rest = cat.join()?
+    print(rest.stdout)
+    print(rest.status)
+
+    // A program that exits at once: writing to it fails with a broken pipe once it is gone.
+    let quick = process.spawn_with("sh", ["-c", "exit 3"], o)?
+    let mut result = quick.try_wait()?
+    while result == none {
+        wait(0.01)
+        result = quick.try_wait()?
+    }
+    print(result.expect("ended").status)
+    match quick.stdin()?.write("x") {
+        ok(_) => print("written?")
+        err(e) => print(e.is[process.Error]())
+    }
+    return ok(())
+}
+
+// expect: got:one
+// expect: log:one
+// expect: got:two
+// expect: got:three
+// expect: got:
+// expect: four
+// expect: 
+// expect: got:a
+// expect: b
+// expect: true
+// expect: true
+// expect: 0
+// expect: 0
+// expect: 0
+// expect: log:two
+// expect: none
+// expect: 0
+// expect: cannot read from the stdout of `sh`: it was closed (do not use a stream after `close()`)
+// expect: all of it
+// expect: 0
+// expect: 3
+// expect: true

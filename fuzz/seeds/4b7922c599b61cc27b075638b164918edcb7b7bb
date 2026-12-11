@@ -1,0 +1,31 @@
+// The first field's hook panics while the pair dies; the second field's hook calls a function while
+// that panic is pending. The function's first statement that releases anything raises it, even
+// when what it releases (an object of a class without a hook) could not run a hook itself.
+class Res { name: str }
+impl Drop for Res {
+    fn drop(self) {
+        print("drop {self.name}")
+        panic("hook {self.name}")
+    }
+}
+class Note { text: str }
+class Logger { name: str }
+impl Drop for Logger {
+    fn drop(self) {
+        report(self.name)
+    }
+}
+fn report(name: str) {
+    let mut n = Note { text: "start" }
+    n = Note { text: name }
+    print("report {n.text}")
+}
+struct Pair { r: Res, l: Logger }
+fn main() {
+    let _p = Pair { r: Res { name: "r" }, l: Logger { name: "l" } }
+    print("before")
+}
+
+// expect: before
+// expect: drop r
+// panic: hook r

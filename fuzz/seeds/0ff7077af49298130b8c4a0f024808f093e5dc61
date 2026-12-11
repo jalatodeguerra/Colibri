@@ -1,0 +1,10 @@
+// caps: clock
+// The clock is its own capability: a host that grants `clock` and nothing else lets scripts read
+// the time, and still refuses the rest of what `os` covers (the environment, sleeping).
+import os
+import time
+
+fn main() {
+    print(os.env("HOME")) // error: `os.env` needs the `os` capability, which this host did not grant
+    time.sleep(1.0) // error: `time.sleep` needs the `os` capability
+}

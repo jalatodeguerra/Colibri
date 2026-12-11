@@ -1,0 +1,21 @@
+enum Mode { Idle, Busy(int) }
+
+impl Mode {
+    fn start(mut self, job: int) {
+        self = Mode.Busy(job)
+    }
+    fn stop(mut self) {
+        self = .Idle
+    }
+}
+
+fn main() {
+    let mut m = Mode.Idle
+    m.start(4)
+    print(m)
+    m.stop()
+    print(m)
+}
+
+// expect: Busy(4)
+// expect: Idle

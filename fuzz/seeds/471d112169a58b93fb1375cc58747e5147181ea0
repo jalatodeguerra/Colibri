@@ -1,0 +1,5 @@
+fn main() {
+    let d = 0
+    print(10 / d)
+}
+// panic: division by zero

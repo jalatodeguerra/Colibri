@@ -1,0 +1,12 @@
+fn main() {
+    let xs = [1, 2]
+    {
+        let mut it = xs.iter()
+        print(it.next())
+    }
+    xs.push(3)
+    print(xs)
+}
+
+// expect: some(1)
+// expect: [1, 2, 3]

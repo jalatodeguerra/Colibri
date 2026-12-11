@@ -1,0 +1,21 @@
+fn main() {
+    print("ab".repeat(3))
+    print("ab".repeat(0).is_empty())
+    print("é".repeat(2).len())
+    print("a\nb\r\nc\n".lines())
+    print("one".lines())
+    print("".lines().len())
+    print("a\n\nb".lines())
+    for line in "x\ny".lines() {
+        print("> {line}")
+    }
+}
+// expect: ababab
+// expect: true
+// expect: 4
+// expect: ["a", "b", "c"]
+// expect: ["one"]
+// expect: 0
+// expect: ["a", "", "b"]
+// expect: > x
+// expect: > y

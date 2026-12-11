@@ -1,0 +1,52 @@
+// What TOML cannot hold is an error, never a wrong document. A `none` field of a table is left out.
+import toml
+
+class Handle { n: int }
+struct Row { id: int, extra: str? }
+struct Holder { items: List[int?], name: str? }
+
+fn show(r: Result[str]) {
+    match r {
+        ok(t) => print(t)
+        err(e) => print("{e.as[toml.Error]() == some(toml.Error.Unsupported)} {e.message()}")
+    }
+}
+
+fn main() {
+    show(toml.encode(5))
+    show(toml.encode("text"))
+    show(toml.encode([1, 2]))
+    show(toml.encode(Handle { n: 1 }))
+    show(toml.encode(Holder { items: [some(1), none], name: none }))
+    show(toml.encode({"a": [[some(1)], [some(2), none]]}))
+    show(toml.encode(0.0 / 0.0))
+    show(toml.encode({"x": 1.0 / 0.0}))
+    show(toml.encode({1: 2}))
+    show(toml.encode({"n": u64(18446744073709551615)}))
+    // A `none` field of a table is left out, as TOML has no null.
+    show(toml.encode(Row { id: 1, extra: none }))
+    show(toml.encode(Holder { items: [], name: some("n") }))
+    show(toml.pretty({"a": {"b": [1, 2]}}))
+}
+
+// expect: true toml: a TOML document is a table, but this value is a number: wrap it in a struct or a `Map[str, V]`
+// expect: true toml: a TOML document is a table, but this value is a string: wrap it in a struct or a `Map[str, V]`
+// expect: true toml: a TOML document is a table, but this value is a list: wrap it in a struct or a `Map[str, V]`
+// expect: true toml: cannot encode a class object, function or host object
+// expect: true toml: `items.1` is `none`: TOML has no null, so a list cannot hold it
+// expect: true toml: `a.1.1` is `none`: TOML has no null, so a list cannot hold it
+// expect: true toml: cannot encode NaN: `toml.encode` does not write it
+// expect: true toml: cannot encode inf: `toml.encode` does not write it
+// expect: true toml: a Map becomes a table, so its keys must be str
+// expect: true toml: `n` is 18446744073709551615, which does not fit the 64-bit integers of TOML
+// expect: id = 1
+// expect:
+// expect: items = []
+// expect: name = "n"
+// expect:
+// expect: [a]
+// expect: b = [
+// expect:     1,
+// expect:     2,
+// expect: ]
+// expect:

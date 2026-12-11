@@ -1,0 +1,6 @@
+struct Tag {
+    name: str
+}
+fn main() {
+    let t = Tag { type: "x" } // error: expected a field name, found keyword `type` // help: `type` is a reserved word and cannot be used as a name; give the field another name, and to keep `type` as its JSON key add `@rename`: `@rename("type") type_value: str`
+}

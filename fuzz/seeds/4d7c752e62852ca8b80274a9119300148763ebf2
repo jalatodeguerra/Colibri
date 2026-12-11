@@ -1,0 +1,53 @@
+// `or return`, `or break` and `or continue` without a block, with and without the error name.
+import str
+
+fn parse(s: str) -> Result[int] {
+    let n = str.parse_int(s) or return err("bad: {s}")
+    return ok(n * 2)
+}
+
+fn named(s: str) -> Result[int] {
+    let n = str.parse_int(s) or |e| return err("named: {e.message().len() > 0}")
+    return ok(n)
+}
+
+fn first_even(xs: List[str]) -> int {
+    for x in xs {
+        let n = str.parse_int(x) or continue
+        if n % 2 == 0 {
+            return n
+        }
+    }
+    return -1
+}
+
+fn until_bad(xs: List[str]) -> int {
+    let mut total = 0
+    for x in xs {
+        let n = str.parse_int(x) or break
+        total += n
+    }
+    return total
+}
+
+fn quiet(s: str) {
+    let n = str.parse_int(s) or return
+    print("got {n}")
+}
+
+fn main() {
+    print(parse("4"))
+    print(parse("x"))
+    print(named("zz"))
+    print(first_even(["a", "3", "8"]))
+    print(until_bad(["1", "2", "z", "4"]))
+    quiet("5")
+    quiet("q")
+}
+
+// expect: ok(8)
+// expect: err(bad: x)
+// expect: err(named: true)
+// expect: 8
+// expect: 3
+// expect: got 5

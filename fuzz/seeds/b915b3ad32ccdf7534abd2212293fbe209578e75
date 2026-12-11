@@ -1,0 +1,8 @@
+fn main() {
+    let a = Channel[int]()
+    let s = Channel[str]()
+    task.select([a, s]) // error: expected `Channel[int]`, found `Channel[str]`
+    task.select([1]) // error: expected `Channel[_]`, found `{integer}`
+    task.select(a) // error: expected `List[Channel[_]]`, found `Channel[int]`
+    task.select([a], timeout: "soon") // error: expected `float`, found `str`
+}

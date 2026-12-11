@@ -1,0 +1,7 @@
+fn compute(n: int) -> int => n * 2
+fn main() {
+    let h: fn(int) = fn(x: int) => if x > 0 { compute(x) }
+    h(1)
+    print("ok")
+}
+// expect: ok

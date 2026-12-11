@@ -1,0 +1,21 @@
+// allow: unused
+// A method that an interface calls has no caller that could tell it a type argument.
+import json
+
+interface Loader {
+    fn load(self, text: str) -> int
+}
+
+struct Holder[T] { x: int }
+
+impl[T] Loader for Holder[T] {
+    fn load(self, text: str) -> int {
+        let v: Result[T] = json.decode[T](text) // error: needs to know a type at run time
+        return self.x
+    }
+}
+
+fn main() {
+    let h = Holder[int] { x: 1 }
+    print(h.load("1"))
+}

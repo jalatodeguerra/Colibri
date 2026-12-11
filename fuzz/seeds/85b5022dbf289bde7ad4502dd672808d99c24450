@@ -1,0 +1,5 @@
+struct Hidden {
+    n: int
+}
+
+pub fn make() -> int => 1

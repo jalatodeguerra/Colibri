@@ -1,0 +1,26 @@
+// caps: os
+import os
+
+fn main() {
+    // `unset_env` hides a variable from this program, never from the process.
+    print(os.env("COLIBRI_GOLDEN"))
+    os.unset_env("COLIBRI_GOLDEN")
+    print(os.env("COLIBRI_GOLDEN"))
+    print(os.vars())
+    // Unsetting what is not set does nothing; `set_env` brings a variable back.
+    os.unset_env("COLIBRI_NO_SUCH_VARIABLE")
+    print(os.env("COLIBRI_NO_SUCH_VARIABLE"))
+    os.set_env("COLIBRI_GOLDEN", "again")
+    print(os.env("COLIBRI_GOLDEN"))
+    os.unset_env("COLIBRI_GOLDEN")
+    os.set_env("MODE", "test")
+    os.unset_env("MODE")
+    print(os.vars())
+}
+
+// expect: some("yes")
+// expect: none
+// expect: {:}
+// expect: none
+// expect: some("again")
+// expect: {:}

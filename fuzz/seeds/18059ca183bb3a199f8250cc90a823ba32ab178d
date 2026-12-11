@@ -1,0 +1,6 @@
+let x = 1
+x() // error: `x` is an `int`, not a function
+fn main() {
+    let y = 2
+    y() // error: `y` is an `int`, not a function
+}

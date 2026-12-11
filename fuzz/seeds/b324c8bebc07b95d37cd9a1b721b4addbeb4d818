@@ -1,0 +1,7 @@
+struct User {
+    name: str
+}
+fn main() {
+    let u = User { name: "a", age: 3 }  // error: the struct `User` has no field `age` // help: its fields are: name
+    print(u)
+}

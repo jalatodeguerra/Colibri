@@ -1,0 +1,36 @@
+// `Mutex.with` stores the final value of the callback's first `mut` parameter: a generic
+// function that needs its types, used as the callback, keeps that.
+import json
+
+fn reset_plain(mut x: List[int]) -> int {
+    x = [9]
+    return 0
+}
+
+fn reset[T](mut x: List[T]) -> int {
+    x = json.decode[List[T]]("[9]").expect("decodes")
+    return 0
+}
+
+fn bump[T](x: List[T], text: str) -> int {
+    x.push(json.decode[T](text).expect("decodes"))
+    return x.len()
+}
+
+fn main() {
+    let m = Mutex([1])
+    m.with(reset_plain)
+    print(m.get())
+    let n = Mutex([1])
+    n.with(reset[int])
+    print(n.get())
+    let f = bump[int]
+    let xs = [1]
+    print(f(xs, "2"))
+    print(xs)
+}
+
+// expect: [9]
+// expect: [9]
+// expect: 2
+// expect: [1, 2]

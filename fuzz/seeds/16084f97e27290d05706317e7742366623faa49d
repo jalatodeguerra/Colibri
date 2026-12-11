@@ -1,0 +1,24 @@
+fn work() {
+    defer {
+        print("defer start")
+        wait(0.003125)
+        print("defer end")
+    }
+    wait(0.125)
+}
+
+fn main() {
+    let h = go work()
+    wait(0.00625)
+    h.cancel()
+    print("cancelled: done {h.done()}")
+    wait(0.03125)
+    print("main done: done {h.done()}")
+}
+
+// A `defer` of a cancelled coroutine runs to its end, and its pauses are not cut by the cancel:
+// `cancel()` returns at once, `done()` says no until the cleanup is over.
+// expect: defer start
+// expect: cancelled: done false
+// expect: defer end
+// expect: main done: done true

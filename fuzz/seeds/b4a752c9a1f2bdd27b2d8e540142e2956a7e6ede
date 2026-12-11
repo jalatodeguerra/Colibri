@@ -1,0 +1,4 @@
+// allow: unused
+fn main() {
+    let p = Nope { x: 1 } // error: unknown type `Nope`
+}

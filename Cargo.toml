@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "examples/*"]
-exclude = ["examples/apps", "examples/scripts", "examples/web", "examples/bindings", "packages/sqlite"]
+exclude = ["fuzz", "examples/apps", "examples/scripts", "examples/web", "examples/bindings", "packages/sqlite"]
 
 [workspace.package]
 version = "0.1.0"

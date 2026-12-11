@@ -1,0 +1,70 @@
+import url
+
+// The examples of RFC 3986 section 5.4.
+fn main() {
+    let base = "http://a/b/c/d;p?q"
+    let refs = [
+        "g:h", "g", "./g", "g/", "/g", "//g", "?y", "g?y", "#s", "g#s", "g?y#s", ";x", "g;x",
+        "", ".", "./", "..", "../", "../g", "../..", "../../", "../../g", "../../../g",
+        "/./g", "/../g", "g.", ".g", "g..", "..g", "./../g", "./g/.", "g/./h", "g/../h",
+        "g?y/./x", "g#s/../x", "http:g",
+    ]
+    for r in refs {
+        print("{r} -> {url.join(base, r).expect("joins")}")
+    }
+    print(url.join("http://a", "g").expect("joins"))
+    print(url.join("http://a?x", "?y").expect("joins"))
+    print(url.join("http://example.com/dir/page.html", "../img/logo.png?v=2").expect("joins"))
+    print(url.join("http://[::1]:81/x/y", "z").expect("joins"))
+    match url.join("a/b", "c") {
+        ok(s) => print("joined? {s}")
+        err(e) => print("{e.as[url.Error]() == some(url.Error.NotAbsolute)} {e.message()}")
+    }
+    match url.join("http://a/b", "http://h/a b") {
+        ok(s) => print("joined? {s}")
+        err(e) => print("{e.as[url.Error]() == some(url.Error.Syntax)}")
+    }
+}
+
+// expect: g:h -> g:h
+// expect: g -> http://a/b/c/g
+// expect: ./g -> http://a/b/c/g
+// expect: g/ -> http://a/b/c/g/
+// expect: /g -> http://a/g
+// expect: //g -> http://g
+// expect: ?y -> http://a/b/c/d;p?y
+// expect: g?y -> http://a/b/c/g?y
+// expect: #s -> http://a/b/c/d;p?q#s
+// expect: g#s -> http://a/b/c/g#s
+// expect: g?y#s -> http://a/b/c/g?y#s
+// expect: ;x -> http://a/b/c/;x
+// expect: g;x -> http://a/b/c/g;x
+// expect:  -> http://a/b/c/d;p?q
+// expect: . -> http://a/b/c/
+// expect: ./ -> http://a/b/c/
+// expect: .. -> http://a/b/
+// expect: ../ -> http://a/b/
+// expect: ../g -> http://a/b/g
+// expect: ../.. -> http://a/
+// expect: ../../ -> http://a/
+// expect: ../../g -> http://a/g
+// expect: ../../../g -> http://a/g
+// expect: /./g -> http://a/g
+// expect: /../g -> http://a/g
+// expect: g. -> http://a/b/c/g.
+// expect: .g -> http://a/b/c/.g
+// expect: g.. -> http://a/b/c/g..
+// expect: ..g -> http://a/b/c/..g
+// expect: ./../g -> http://a/b/g
+// expect: ./g/. -> http://a/b/c/g/
+// expect: g/./h -> http://a/b/c/g/h
+// expect: g/../h -> http://a/b/c/h
+// expect: g?y/./x -> http://a/b/c/g?y/./x
+// expect: g#s/../x -> http://a/b/c/g#s/../x
+// expect: http:g -> http:g
+// expect: http://a/g
+// expect: http://a?y
+// expect: http://example.com/img/logo.png?v=2
+// expect: http://[::1]:81/x/z
+// expect: true url: the base `a/b` is not an absolute URL (it has no scheme)
+// expect: true

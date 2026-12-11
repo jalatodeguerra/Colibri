@@ -1,0 +1,8 @@
+fn first(xs: List[int]) -> int? => xs.first()
+fn run() -> Result[int] {
+    let n = first([1])?  // error: `?` on an `Option` needs a function that returns an `Option`, but this one returns `Result[int]` // help: an `Option` cannot become a `Result` implicitly: `match` on it, or give the failure a value with `or { return err(...) }`
+    return ok(n)
+}
+fn main() {
+    print(run() or 0)
+}

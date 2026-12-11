@@ -1,0 +1,10 @@
+import os
+
+fn main() {
+    let n = os.cpu_count()
+    print(n >= 1)
+    print(n < 100000)
+}
+
+// expect: true
+// expect: true

@@ -1,0 +1,18 @@
+// Generic recursion that builds a bigger type at every level ends in a message that names the
+// cause when the type is deeper than can be read at run time.
+import json
+
+fn poly[T](n: int, text: str) -> str {
+    if n == 0 {
+        return "{json.decode[T](text).is_ok()}"
+    }
+    return poly[List[T]](n - 1, text)
+}
+
+fn main() {
+    print(poly[int](10, "[[[[[[[[[[1]]]]]]]]]]"))
+    print(poly[int](300, "1"))
+}
+
+// expect: true
+// panic: nested too deeply

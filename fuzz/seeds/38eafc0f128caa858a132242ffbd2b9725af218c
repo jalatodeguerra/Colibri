@@ -1,0 +1,29 @@
+// allow: unused
+// A `const` built by sharing a node twice per level has 2^40 paths but 41 nodes. Freezing it
+// must visit each node once, or the program would not reach `main`.
+enum Tree {
+    Leaf
+    Node(Tree, Tree)
+}
+
+fn grow(n: int) -> Tree {
+    let mut t = Tree.Leaf
+    for i in 0..n {
+        t = Tree.Node(t, t)
+    }
+    return t
+}
+
+const BIG = grow(40)
+
+fn depth(t: Tree) -> int {
+    return match t {
+        Tree.Leaf => 0
+        Tree.Node(a, _) => 1 + depth(a)
+    }
+}
+
+fn main() {
+    print(depth(BIG))
+}
+// expect: 40

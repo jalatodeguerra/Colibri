@@ -1,0 +1,11 @@
+import task // error: no module `task` // help: `task` is built in: use `task.run(...)` without importing it
+import std.task // error: the standard library has no module `task` // help: `task` is built in: use `task.run(...)` without importing it
+import std.game // error: the standard library has no module `game`
+import mem // error: no module `mem`
+import reflect // error: no module `reflect`
+import collections // error: no module `collections`
+import std.reflect // error: the standard library has no module `reflect`
+import std.nothing // error: the standard library has no module `nothing`
+import nothing // error: no module `nothing`
+
+fn main() {}

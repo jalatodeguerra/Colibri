@@ -1,0 +1,6 @@
+fn main() {
+    print("a".repeat(2))
+    print("a".repeat(-1))
+}
+// expect: aa
+// panic: `repeat` needs a count that is not negative, found -1

@@ -1,0 +1,4 @@
+fn f(k: str) -> str => k
+fn main() {
+    print("x {f(\"k)}") // error: unterminated interpolation
+}

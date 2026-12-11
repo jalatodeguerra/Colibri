@@ -1,0 +1,47 @@
+import json
+
+enum Boxed[T] {
+    Full(T)
+    Empty
+}
+
+enum Plain { A, B }
+
+class Player { name: str }
+
+struct Pair[T] { a: T, b: T }
+
+fn show[T: Show](r: Result[T]) {
+    match r {
+        ok(v)  => print("ok {v}")
+        err(e) => print(e.message())
+    }
+}
+
+fn main() {
+    // Classes are errors with a reason, not wrong output (generic types work: json_generic_types).
+    show(json.decode[Boxed[int]](r"""{"Full": 1}"""))
+    show(json.encode(Player { name: "x" }))
+    show(json.decode[Player](r"""{"name": "x"}"""))
+    show(json.decode[Pair[int]](r"""{"a": 1, "b": 2}"""))
+    // A map needs str keys to be an object.
+    show(json.encode({1: "a"}))
+    // JSON has no nan or infinity.
+    show(json.encode(0.0 / 0.0))
+    show(json.encode(1.0 / 0.0))
+    let f = fn(x: int) => x
+    show(json.encode(f))
+    show(json.decode[fn(int) -> int]("1"))
+    show(json.encode(Plain.B))
+}
+
+// expect: ok Full(1)
+// expect: json: cannot encode a class object, function or host object
+// expect: json: at `$`: `Player` is a class, and json works on structs and enums
+// expect: ok Pair { a: 1, b: 2 }
+// expect: json: a Map becomes an object, so its keys must be str
+// expect: json: cannot encode NaN: JSON has no such number
+// expect: json: cannot encode inf: JSON has no such number
+// expect: json: cannot encode a class object, function or host object
+// expect: json: at `$`: cannot decode a value of the type `a function`
+// expect: ok "B"

@@ -1,0 +1,12 @@
+// A closure whose body ends in `panic` has no result type of its own: a generic callback that
+// is given one takes `()` for its type argument instead of failing with "cannot infer".
+fn call[T](f: fn() -> T) -> T => f()
+
+fn main() {
+    call(fn() {
+        print("block body")
+        panic("block panics")
+    })
+}
+// expect: block body
+// panic: block panics

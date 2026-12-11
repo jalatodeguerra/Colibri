@@ -1,0 +1,21 @@
+// caps: os
+// A golden test is not started from a script on disk of its own, so the program has no folder
+// (`colibri run`, `colibri test` and a built executable have one: see the CLI tests). The
+// running executable is always there, and an absolute path.
+import os
+import path
+
+fn main() {
+    let dir = os.program_dir()
+    print(dir.is_err())
+    match dir {
+        ok(_) => print("a folder")
+        err(e) => print(e.as[os.Error]().expect("an os error") == os.Error.NotFound)
+    }
+    let exe = os.exe_path() or |e| { panic(e.message()) }
+    print(path.is_absolute(exe))
+}
+
+// expect: true
+// expect: true
+// expect: true

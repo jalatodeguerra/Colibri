@@ -1,0 +1,18 @@
+struct E { hp: int }
+let mut es = [E { hp: 1 }]
+let mut m: Map[str, int] = {:}
+
+fn hit() {
+    es[0].hp += 1
+    m["hits"] = 1
+}
+
+fn main() {
+    hit()
+    hit()
+    print(es)
+    print(m)
+}
+
+// expect: [E { hp: 3 }]
+// expect: {"hits": 1}

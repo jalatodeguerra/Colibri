@@ -1,0 +1,20 @@
+struct A {
+    @describe(1) n: int // error: `@describe` takes the description as a string
+}
+
+struct B {
+    @describe("one") @describe("two") m: int // error: a field has one `@describe`
+}
+
+struct C {
+    @describe n: int // error: `@describe` takes the description as a string
+}
+
+struct D {
+    @describe("a" + "b") o: int // error: `@describe` takes the description as a string
+}
+
+@describe("on a struct") // error: unknown attribute `@describe`
+struct E { x: int }
+
+fn main() {}

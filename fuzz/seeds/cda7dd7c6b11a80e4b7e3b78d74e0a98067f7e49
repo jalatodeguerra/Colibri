@@ -1,0 +1,8 @@
+struct User {
+    name: str
+    age: int
+}
+fn main() {
+    let u = User { name: "a" }  // error: missing field `age` in the `User` literal // help: give it a value in the literal (`age: ...`), or a default in the declaration (`age: T = value`)
+    print(u)
+}

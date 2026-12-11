@@ -1,0 +1,6 @@
+// The ellipsis is a `str`, `width` has no default, and `display_width` takes nothing.
+fn main() {
+    print("abc".truncate_width(2, 1)) // error: expected `str`, found `{integer}`
+    print("abc".truncate_width()) // error: missing argument for `width` in the call to `str.truncate_width`
+    print("abc".display_width(1)) // error: too many arguments: `str.display_width` takes 0 arguments, found 1
+}

@@ -1,0 +1,41 @@
+// A custom `impl Clone` that removes the weak target from the graph while it is copied: the
+// empty copy made for the weak reference is released, and the weak reference reads none.
+class Node {
+    name: str
+    friend: weak Node
+}
+
+class Tamper {
+    victim: Holder
+}
+
+class Holder {
+    n: Node? = none
+}
+
+impl Clone for Tamper {
+    fn clone(self) -> Tamper {
+        self.victim.n = none
+        return Tamper { victim: Holder {} }
+    }
+}
+
+class Root {
+    a: Node
+    t: Tamper
+    h: Holder
+}
+
+fn main() {
+    let target = Node { name: "target" }
+    let h = Holder { n: some(target) }
+    let r = Root { a: Node { name: "a" }, t: Tamper { victim: h }, h: h }
+    r.a.friend = target
+    let c = r.clone()
+    if let some(f) = c.a.friend {
+        print(f.name)
+    } else {
+        print("dead")
+    }
+}
+// expect: dead

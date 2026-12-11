@@ -1,0 +1,99 @@
+name: Fuzz
+
+# Coverage-guided fuzzing (cargo-fuzz / libFuzzer) of the targets in `fuzz/`. A nightly run, not a
+# check on every pull request: a PR that touches `fuzz/` (or the workflow) only builds the targets
+# and replays the seed corpus through each of them, so that a target that does not build, or a
+# seed that crashes, is found before merge.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds to fuzz each target"
+        default: "300"
+  pull_request:
+    paths:
+      - "fuzz/**"
+      - ".github/workflows/fuzz.yml"
+
+env:
+  CARGO_TERM_COLOR: always
+  # The nightly of the `sanitizers` and `miri` jobs of ci.yml: a dated one, so that a new nightly
+  # cannot turn the job red by itself. Move both forward together.
+  FUZZ_TOOLCHAIN: nightly-2026-11-02
+  CARGO_FUZZ_VERSION: 0.13.2
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    # Build (cold, with AddressSanitizer) + corpus restore + the run itself.
+    timeout-minutes: 45
+    strategy:
+      # One target's crash must not hide what the others find.
+      fail-fast: false
+      matrix:
+        target: [parse, check, run]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.FUZZ_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          key: fuzz-${{ env.FUZZ_TOOLCHAIN }}
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+      # The corpus the nightly runs have grown, per target. The committed seeds in
+      # `fuzz/seeds` stay the floor: a cache miss starts from them.
+      - name: Restore the grown corpus
+        uses: actions/cache/restore@v4
+        with:
+          path: fuzz/work/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Build
+        run: cargo fuzz build --fuzz-dir fuzz ${{ matrix.target }}
+      - name: Fuzz
+        id: fuzz
+        env:
+          # 5 minutes a night; a pull request replays the seeds once instead (`-runs=` over the
+          # corpus, no new inputs).
+          SECONDS_PER_TARGET: ${{ github.event.inputs.seconds || '300' }}
+          # LeakSanitizer also runs when the process exits, and `-detect_leaks=0` below does not
+          # stop that one: see the note on leaks below.
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          mkdir -p "fuzz/work/${{ matrix.target }}"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            limit="-runs=0"
+          else
+            limit="-max_total_time=${SECONDS_PER_TARGET}"
+          fi
+          # `-timeout` is per input, in seconds: a hang is a crash. `-rss_limit_mb` stops a runaway
+          # allocation before the runner does. `-detect_leaks=0`: Colibri counts references, so a
+          # program that builds a cycle leaks it by design (the golden `leaks: Node` is one; see
+          # `track_leaks`), and LeakSanitizer would report every such input. The first corpus
+          # directory is the one that gets the new inputs.
+          cargo fuzz run --fuzz-dir fuzz ${{ matrix.target }} \
+            "fuzz/work/${{ matrix.target }}" fuzz/seeds \
+            -- $limit -timeout=10 -rss_limit_mb=2048 -detect_leaks=0 -max_len=8192 -dict=fuzz/colibri.dict
+      # A failing input is the whole point of the run: upload it, even though the job fails.
+      - name: Upload the crashing input
+        if: failure() && steps.fuzz.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: warn
+      - name: Save the grown corpus
+        if: always() && github.event_name != 'pull_request'
+        uses: actions/cache/save@v4
+        with:
+          path: fuzz/work/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}

@@ -1,0 +1,7 @@
+import str
+
+fn main() {
+    print(str.repeat("a", -1))
+}
+
+// panic: `repeat` needs a count that is not negative, found -1

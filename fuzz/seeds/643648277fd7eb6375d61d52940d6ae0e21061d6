@@ -1,0 +1,6 @@
+fn main() {
+    let m = {"a": 1}
+    for k, v in m { // error: expected `in` after the loop pattern, found `,` // help: to take a pair apart, write `for (k, v) in m`
+        print(k)
+    }
+}

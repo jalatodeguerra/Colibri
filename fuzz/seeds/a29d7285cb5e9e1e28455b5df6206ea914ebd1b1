@@ -1,0 +1,11 @@
+fn main() {
+    let s = "  \t héllo \n "
+    print("{s.trim_start().len()} {s.trim_start().starts_with("h")}")
+    print("{s.trim_end().len()} {s.trim_end().ends_with("o")}")
+    print("[{s.trim()}]")
+    print("[{"".trim_start()}]")
+}
+// expect: 9 true
+// expect: 10 true
+// expect: [héllo]
+// expect: []

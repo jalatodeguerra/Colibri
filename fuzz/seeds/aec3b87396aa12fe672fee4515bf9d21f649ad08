@@ -1,0 +1,27 @@
+// The values of the named fields are evaluated in the order they are written, then the base.
+struct Point { x: int, y: int }
+
+fn n(label: str, v: int) -> int {
+    print("eval {label}")
+    return v
+}
+
+fn base() -> Point {
+    print("eval base")
+    return Point { x: 1, y: 2 }
+}
+
+fn main() {
+    let r = Point { y: n("y", 3), ..base() }
+    print("{r.x} {r.y}")
+    let s = Point { y: n("y", 3), x: n("x", 4), ..base() }
+    print("{s.x} {s.y}")
+}
+
+// expect: eval y
+// expect: eval base
+// expect: 1 3
+// expect: eval y
+// expect: eval x
+// expect: eval base
+// expect: 4 3

@@ -1,0 +1,19 @@
+// The sample of `guide/std/json.md`: `type` is a keyword, so a JSON `type` field is renamed.
+import json
+
+struct Message {
+    @rename("type") kind: str
+    text: str
+}
+
+fn main() {
+    let m = json.decode[Message](r"""{"type": "greeting", "text": "hi"}""").expect("decodes")
+    print(m.kind)
+    print(json.encode(m).expect("encodes"))
+    // The key is `type`, not the field's name.
+    print(json.decode[Message](r"""{"kind": "greeting", "text": "hi"}""").is_err())
+}
+
+// expect: greeting
+// expect: {"type":"greeting","text":"hi"}
+// expect: true

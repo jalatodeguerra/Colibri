@@ -1,0 +1,11 @@
+enum Cmd {
+    Move(dx: int, dy: int)
+}
+
+fn main() {
+    let c = Cmd.Move(dx: 1, dy: 2)
+    let _g = match c {
+        .Move(.., dx: 0) => 1 // error: `..` must be the last item of a variant pattern
+        _ => 0
+    }
+}

@@ -1,0 +1,4 @@
+fn main() {
+    let t = ["a"].iter().sum() // error: `sum` needs an iterator of `int` or `float`, but this is an iterator of `str`
+    print(t)
+}

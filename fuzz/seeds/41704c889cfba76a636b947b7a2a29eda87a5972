@@ -1,0 +1,8 @@
+enum Light {
+    Red
+    Green
+}
+fn main() {
+    let l = Red  // error: unknown name `Red` // help: `Red` is a variant of `Light`; write `Light.Red`, or `.Red` where the type is known
+    print(l)
+}

@@ -1,0 +1,28 @@
+fn main() {
+    print("".is_ascii())
+    print("hello, world".is_ascii())
+    print("héllo".is_ascii())
+    print("中文".is_ascii())
+    print("a😀".is_ascii())
+    print("".char_count())
+    print("hello".char_count())
+    print("héllo".char_count())
+    print("中文".char_count())
+    print("a😀b".char_count())
+    print("a😀b".len())
+    let t = "ünï" + "x"
+    print(t.char_count() == t.chars().count())
+}
+
+// expect: true
+// expect: true
+// expect: false
+// expect: false
+// expect: false
+// expect: 0
+// expect: 5
+// expect: 5
+// expect: 2
+// expect: 3
+// expect: 6
+// expect: true

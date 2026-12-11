@@ -1,0 +1,16 @@
+struct Bag {
+    items: List[int]
+}
+impl Bag {
+    fn grow(mut self) {
+        for mut it in self.items {
+            self.items.push(it)
+        }
+    }
+}
+fn main() {
+    let mut b = Bag { items: [1] }
+    b.grow()
+    print(b)
+}
+// panic: `self.items` modified while an element is being updated; collect the changes in a separate list and apply them afterwards
