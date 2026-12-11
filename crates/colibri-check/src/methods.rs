@@ -741,10 +741,18 @@ impl FnCtx<'_, '_> {
                     format!("`{shown}` has no method `{}`", name.name),
                     name.span,
                 );
-                diag = diag.with_hint(format!(
-                    "inside a generic body only the methods of the bounds are known; add a bound that has `{}`: `{shown}: Interface`",
-                    name.name
-                ));
+                diag = diag.with_hint(if matches!(name.name.as_str(), "is" | "as") {
+                    // `is[T]()` and `as[T]()` are methods of interface values, not of the bounds.
+                    format!(
+                        "`{0}` is a method of interface values; convert the value to its interface first: `let v: Interface = x`, then `v.{0}[MyType]()`",
+                        name.name
+                    )
+                } else {
+                    format!(
+                        "inside a generic body only the methods of the bounds are known; add a bound that has `{}`: `{shown}: Interface`",
+                        name.name
+                    )
+                });
                 self.ck.report(diag);
             }
             Ty::Dyn(iface, _) => {
@@ -756,6 +764,8 @@ impl FnCtx<'_, '_> {
                     .map(|i| i.methods.iter().map(|m| m.name.clone()).collect())
                     .unwrap_or_default();
                 let mut names: Vec<String> = names;
+                // the downcasts every interface value has
+                names.extend(["is[T]".to_string(), "as[T]".to_string()]);
                 if *iface == crate::types::ITER {
                     names.extend(
                         crate::builtins::ITER_METHODS

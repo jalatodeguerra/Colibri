@@ -1,0 +1,18 @@
+// A generic parameter bounded by an interface is not an interface value: convert it first.
+interface View {
+    fn render(self) -> str
+}
+
+class Counter { count: int = 0 }
+
+impl View for Counter {
+    fn render(self) -> str => "c"
+}
+
+fn f[V: View](x: V) -> bool {
+    return x.is[Counter]() // error: `V` has no method `is` // help: `is` is a method of interface values; convert the value to its interface first
+}
+
+fn main() {
+    print(f(Counter {}))
+}
