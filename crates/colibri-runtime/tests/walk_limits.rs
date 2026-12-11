@@ -218,7 +218,7 @@ fn vm(mode: colibri::NativeMode, budget: Option<u64>, limit: Option<u64>) -> col
     }
     let mut vm = builder.build();
     vm.register_fn("walk_begins", || -> i64 {
-        WALK_BEGINS.store(true, std::sync::atomic::Ordering::SeqCst);
+        WALK_BEGINS.with(|flag| flag.store(true, std::sync::atomic::Ordering::SeqCst));
         0
     })
     .unwrap();
@@ -230,8 +230,13 @@ fn call(vm: &mut colibri::Vm, name: &str) -> Result<i64, colibri::Error> {
     vm.get_fn::<(), i64>(name).unwrap().call(vm, ())
 }
 
-/// Set by the program just before the walk that the test cancels.
-static WALK_BEGINS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// Set by the program just before the walk that the test cancels. One for each test thread
+    /// (the program runs on the thread that calls it), so that tests that run at once do not
+    /// see each other's walks begin.
+    static WALK_BEGINS: std::sync::Arc<std::sync::atomic::AtomicBool> =
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+}
 
 /// Far longer than a cancelled walk may take.
 const PROMPT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -269,11 +274,13 @@ fn comparing_a_shared_value_is_charged_to_the_budget() {
 /// Cancels the run of `vm` once the program says the walk begins (a cancel with nothing running
 /// does nothing, so it asks again until it takes).
 fn cancel_the_walk(vm: &mut colibri::Vm, name: &str) -> (Result<i64, colibri::Error>, usize) {
-    WALK_BEGINS.store(false, std::sync::atomic::Ordering::SeqCst);
+    let begins = WALK_BEGINS.with(std::sync::Arc::clone);
+    begins.store(false, std::sync::atomic::Ordering::SeqCst);
+    let seen = std::sync::Arc::clone(&begins);
     let handle = vm.cancel_handle();
     let watchdog = std::thread::spawn(move || {
         let start = std::time::Instant::now();
-        while !WALK_BEGINS.load(std::sync::atomic::Ordering::SeqCst) && start.elapsed() < PROMPT {
+        while !seen.load(std::sync::atomic::Ordering::SeqCst) && start.elapsed() < PROMPT {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         while !handle.cancel() && start.elapsed() < 2 * PROMPT {
@@ -289,6 +296,11 @@ fn cancel_the_walk(vm: &mut colibri::Vm, name: &str) -> (Result<i64, colibri::Er
         "{name}: the cancel was ignored for {took:?}: {res:?}"
     );
     watchdog.join().unwrap();
+    // The cancel came while the walk ran, not while the value was built.
+    assert!(
+        begins.load(std::sync::atomic::Ordering::SeqCst),
+        "{name}: the walk did not begin: {res:?}"
+    );
     (res, BIGGEST.with(Cell::get))
 }
 
