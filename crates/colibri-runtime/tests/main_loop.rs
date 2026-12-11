@@ -332,22 +332,32 @@ fn main() {
     );
     let os = w.os.clone();
     let proxy = os.proxy();
+    let cancel = vm.cancel_handle();
     let watcher = std::thread::spawn(move || {
         // Counted from the moment the driver has gone to sleep.
         let began = Instant::now();
         while os.sleeps() == 0 {
-            assert!(began.elapsed() < PATIENCE, "the driver never slept");
+            if began.elapsed() > PATIENCE {
+                // The driver never ran (the normal loop has the hour-long timer to sleep
+                // through): end the run, so that the test fails instead of hanging.
+                while !cancel.cancel() {
+                    std::thread::yield_now();
+                }
+                return None;
+            }
             std::thread::yield_now();
         }
         let before = os.turns();
         std::thread::sleep(Duration::from_millis(400));
         let after = os.turns();
         proxy.send(Event::Quit);
-        (before, after)
+        Some((before, after))
     });
     // The run ends with the window; the operation nobody released is given up with the `Vm`.
-    run(&mut vm).unwrap();
-    let (before, after) = watcher.join().unwrap();
+    let ran = run(&mut vm);
+    let counted = watcher.join().unwrap();
+    ran.unwrap();
+    let (before, after) = counted.expect("the driver slept");
     let turns = after - before;
     assert!(turns <= 2, "{turns} turns in 400 ms");
     drop(w.gate);
