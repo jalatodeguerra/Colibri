@@ -1,10 +1,6 @@
 //! Memory use returns to where it started after a program ends, whichever way it ends. A
 //! counting allocator makes a leaked string visible, which no output check can.
 
-// Pending the unsafe audit (phase 7, A1): the blocks below have no `SAFETY:` comment yet. Remove
-// this when this file's audit lands.
-#![expect(clippy::undocumented_unsafe_blocks)]
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -18,10 +14,14 @@ thread_local! {
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let _ = LIVE.try_with(|c| c.set(c.get() + layout.size() as isize));
+        // SAFETY: `GlobalAlloc::alloc`'s contract (a layout of non-zero size) is the caller's, and
+        // is passed on unchanged to `System`.
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         let _ = LIVE.try_with(|c| c.set(c.get() - layout.size() as isize));
+        // SAFETY: the caller's contract (`ptr` came from this allocator with this `layout`, and
+        // is not used again) is the one `System` needs: `alloc` above returned `System`'s block.
         unsafe { System.dealloc(ptr, layout) }
     }
 }

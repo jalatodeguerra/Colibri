@@ -23,7 +23,8 @@ pub struct Outcome {
     /// The panic message (with the notes of later panics, one `note:` line each) when the
     /// program ended in a panic, or the compile errors when it did not compile.
     pub panic: Option<String>,
-    /// The stack of the panic, innermost call first: the function and the 1-based line.
+    /// The stack of the panic, innermost call first: the function and the 1-based line (0 for a
+    /// frame outside the program's files).
     pub trace: Vec<(String, u32)>,
     /// The labels of the class objects destroyed, in order (when `Options::trace_drops`).
     pub drops: Vec<String>,
@@ -114,8 +115,16 @@ impl Write for Shared {
 
 /// Reads and checks one source text, as the runtime's `load_source` does for a program with
 /// no host modules. `Err` holds the error diagnostics, one per line.
+///
+/// Under Miri the checker's stack budget is lifted: its stack addresses are not a stack, so the
+/// default budget reports every expression as nested too deeply.
 pub(crate) fn check_source(src: &str) -> Result<(Program, SourceMap), String> {
-    check_source_with_stack_budget(src, DEFAULT_STACK_BUDGET)
+    let budget = if cfg!(miri) {
+        usize::MAX / 4
+    } else {
+        DEFAULT_STACK_BUDGET
+    };
+    check_source_with_stack_budget(src, budget)
 }
 
 /// [`check_source`] with another budget of native stack for the checker: Miri's stack addresses
@@ -153,13 +162,25 @@ pub(crate) fn check_source_with_stack_budget(
         None => Err(diagnostics
             .iter()
             .filter(|d| d.is_error())
-            .map(|d| {
-                let (line, _) = sources.line_col(d.span.file, d.span.start);
-                format!("line {line}: {}", d.message)
+            .map(|d| match line_of(&sources, d.span) {
+                Some(line) => format!("line {line}: {}", d.message),
+                None if colibri_check::is_prelude_span(d.span) => {
+                    format!("in the prelude: {}", d.message)
+                }
+                None => format!("outside the program's files: {}", d.message),
             })
             .collect::<Vec<_>>()
             .join("\n")),
     }
+}
+
+/// The 1-based line of `span`, or `None` when its file is not one of the map's: the spans of the
+/// prelude and of host interfaces point at files the map does not have, and
+/// [`SourceMap::line_col`] indexes its files (it would panic on those).
+fn line_of(sources: &SourceMap, span: colibri_syntax::Span) -> Option<u32> {
+    sources
+        .contains(span.file)
+        .then(|| sources.line_col(span.file, span.start).0)
 }
 
 /// Compiles every function of `src` (and the script) and returns `(name, disassembly)` in
@@ -258,7 +279,7 @@ pub fn run_source_native(
         .safepoint_hits(colibri_core::safepoint::SafepointKind::Profiler);
     let native = machine.native_stats();
     let profile = machine
-        .finish_profile(&|span| Some((String::new(), sources.line_col(span.file, span.start).0)))
+        .finish_profile(&|span| Some((String::new(), line_of(&sources, span).unwrap_or(0))))
         .map_or_else(Vec::new, |p| {
             p.samples
                 .into_iter()
@@ -276,12 +297,7 @@ pub fn run_source_native(
             let trace = info
                 .stack
                 .iter()
-                .map(|t| {
-                    (
-                        t.function.clone(),
-                        sources.line_col(t.span.file, t.span.start).0,
-                    )
-                })
+                .map(|t| (t.function.clone(), line_of(&sources, t.span).unwrap_or(0)))
                 .collect();
             (Some(message), trace)
         }

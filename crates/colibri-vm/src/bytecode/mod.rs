@@ -45,6 +45,35 @@ pub const MAX_SKIP: usize = 2;
 pub const PAD: usize = MAX_SKIP + 1;
 
 /// The compiled form of one body.
+///
+/// The code and the register count are private to the crate: the dispatch loop indexes the
+/// registers and fetches instructions unchecked, on the strength of what `compile_body` verified
+/// about exactly these (see `unchecked.rs`), and `Cell::set` is safe, so a public `code` would let
+/// safe code outside the crate break that proof. These fail to compile:
+///
+/// ```compile_fail,E0616
+/// fn f(c: &colibri_vm::bytecode::Chunk) -> usize {
+///     c.code.len()
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn f(c: &mut colibri_vm::bytecode::Chunk) {
+///     c.nregs = 0;
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn f(c: &colibri_vm::bytecode::Chunk) -> usize {
+///     c.unwind.len()
+/// }
+/// ```
+///
+/// ```compile_fail,E0624
+/// fn f(c: &colibri_vm::bytecode::Chunk) -> usize {
+///     c.real_code().len()
+/// }
+/// ```
 #[derive(Debug)]
 pub struct Chunk {
     /// The function, for a function body (`None` for initialisers and the script).
@@ -53,8 +82,10 @@ pub struct Chunk {
     pub body: Rc<Body>,
     /// The instructions. A cell each, so that the debugger can put a `Breakpoint` in place of a
     /// `Step` while a frame runs the chunk (see `crate::debug`); nothing else writes them after
-    /// the compiler is done.
-    pub code: Box<[Cell<Op>]>,
+    /// the compiler is done. Private to the crate: the dispatch loop fetches from it unchecked on
+    /// the strength of `verify_control` and `verify_registers`, so code outside could not be let
+    /// write a `Cell` of it (`Cell::set` is safe).
+    pub(crate) code: Box<[Cell<Op>]>,
     /// Parallel to `code`: the span a panic at that instruction reports (for a call, the span
     /// of the call expression).
     pub spans: Box<[Span]>,
@@ -62,13 +93,14 @@ pub struct Chunk {
     pub sites: Box<[Site]>,
     /// Landing pads, sorted by `start`: a panic at an instruction inside `[start, end)` continues
     /// at `pad` (vm-plan §2.4). An instruction outside every range has nothing to clean up.
-    pub unwind: Box<[UnwindEntry]>,
+    pub(crate) unwind: Box<[UnwindEntry]>,
     /// The instructions of the `defer` bodies, as `[start, end)` ranges (inlined at the normal
     /// exits, and in the landing pads): while a frame is at one, its coroutine is running
     /// deferred code. Read when a cancel arrives (`Chunk::in_defer`); nothing runs for it.
     pub defers: Box<[(u32, u32)]>,
-    /// Registers of one frame: the locals, then the most temporaries alive at once.
-    pub nregs: u16,
+    /// Registers of one frame: the locals, then the most temporaries alive at once. Private to the
+    /// crate, like `code`: the register accesses of the dispatch loop are unchecked up to it.
+    pub(crate) nregs: u16,
     pub nparams: u16,
     /// The body is the prelude's own code (a closure built-in written in Colibri): a stack trace
     /// leaves its frame out, and a panic in it is reported at the call of the built-in.
@@ -144,7 +176,7 @@ pub(crate) struct Patch {
 
 impl Chunk {
     /// The instructions without the padding.
-    pub fn real_code(&self) -> &[Cell<Op>] {
+    pub(crate) fn real_code(&self) -> &[Cell<Op>] {
         let pad = self
             .code
             .iter()

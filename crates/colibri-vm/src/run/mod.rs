@@ -5,12 +5,10 @@
 //! one. The loop keeps the chunk, the window base and the pc in locals, and writes the pc to the
 //! frame before anything that can call out (core operations, calls, panics).
 //!
-//! Safe indexing throughout: every register access is bounds checked. Step 14 may replace that
-//! in one reviewed place if a profile shows it matters.
-
-// Pending the unsafe audit (phase 7, A1): the blocks below have no `SAFETY:` comment yet. Remove
-// this when this file's audit lands.
-#![expect(clippy::undocumented_unsafe_blocks)]
+//! The registers of the running frame (`rd!`, `wr!` and `put!` in `exec`) and the instructions
+//! are read without a bounds check, through `crate::unchecked`, on the strength of what the
+//! compiler verified (`Chunk::verify_registers`, `Chunk::verify_control`); debug builds check
+//! every such access. Everything else, the `op_*` functions included, indexes with checks.
 
 mod ops;
 mod unwind;
@@ -100,13 +98,30 @@ impl Machine {
             }
         };
 
-        // The registers of the running frame, read and written without a bounds check. SAFETY
-        // (for every `rd!` and `wr!`, which only the arms of the instructions that
-        // `Op::unchecked_regs_end` lists may use): the frame's window `base .. base + nregs`
-        // lies inside `fiber.regs` (`push_call`, `op_call_hidden` and `enter_with` grow the file
-        // before they push a frame, and nothing shrinks it while frames exist), and the compiler's
-        // `Chunk::verify_registers` refused any chunk whose instruction names a register of that
-        // list at or beyond `nregs`. Debug builds check the access, and that the index is below `nregs`.
+        // The registers of the running frame, read and written without a bounds check. The
+        // arguments of `unchecked::get` and `get_mut` are `fiber.regs` and `base + $i`, so what
+        // they need is `base + $i < fiber.regs.len()`. It follows from two facts, which every
+        // `rd!` and `wr!` (and so every `put!`) relies on and which only the arms of the
+        // instructions that `Op::unchecked_regs_end` lists may use:
+        //
+        // 1. the frame's window `base .. base + nregs` lies inside `fiber.regs`: `push_frame`
+        //    (every call of a function or closure), `op_call_hidden` and `enter_with` grow the
+        //    file to `base + nregs` before they push the frame (`rt_call` does the same for
+        //    native code), and nothing shrinks it while a frame exists (`VmFiber::reset` clears
+        //    it, and asserts that no frame is left). The frame of a host call (`call_host`) has
+        //    no code and is never run by `exec`;
+        // 2. `$i < nregs`: `Chunk::verify_registers` refused any chunk whose instruction names a
+        //    register that `unchecked_regs_end` lists for it at or beyond `nregs`, and the chunk
+        //    in `chunk` has passed it (`Running` only holds a verified chunk).
+        //
+        // Debug builds check the access itself (`unchecked::get`), that the window is inside the
+        // file (1), that the index is below `nregs` (2), and that the register is one that
+        // `unchecked_regs_end` gives for the instruction being run, which is what ties the arm
+        // to the proof: an arm that used a register the verifier does not check fails every test
+        // that runs it.
+        #[cfg(debug_assertions)]
+        #[allow(unused_assignments)]
+        let mut regs_end = 0usize;
         macro_rules! rd {
             ($i:expr) => {{
                 debug_assert!(
@@ -115,6 +130,19 @@ impl Machine {
                     $i,
                     chunk.nregs
                 );
+                debug_assert!(
+                    base + usize::from(chunk.nregs) <= fiber.regs.len(),
+                    "the window of `{}` is not inside the register file",
+                    chunk.body.name
+                );
+                #[cfg(debug_assertions)]
+                debug_assert!(
+                    ($i as usize) < regs_end,
+                    "r{} is beyond the {} registers `unchecked_regs_end` gives this instruction",
+                    $i,
+                    regs_end
+                );
+                // SAFETY: `base + $i < fiber.regs.len()`, by facts 1 and 2 above.
                 #[allow(unsafe_code)]
                 let r: &Value = unsafe { unchecked::get(&fiber.regs, base + usize::from($i)) };
                 r
@@ -128,8 +156,21 @@ impl Machine {
                     $i,
                     chunk.nregs
                 );
+                debug_assert!(
+                    base + usize::from(chunk.nregs) <= fiber.regs.len(),
+                    "the window of `{}` is not inside the register file",
+                    chunk.body.name
+                );
+                #[cfg(debug_assertions)]
+                debug_assert!(
+                    ($i as usize) < regs_end,
+                    "r{} is beyond the {} registers `unchecked_regs_end` gives this instruction",
+                    $i,
+                    regs_end
+                );
                 #[allow(unsafe_code)]
                 let r: &mut Value =
+                    // SAFETY: `base + $i < fiber.regs.len()`, by facts 1 and 2 above.
                     unsafe { unchecked::get_mut(&mut fiber.regs, base + usize::from($i)) };
                 r
             }};
@@ -309,7 +350,7 @@ impl Machine {
         macro_rules! fold_step {
             () => {{
                 // SAFETY: `pc` is at most `real` (after fallthrough or a verified jump) and the
-                // code ends in `PAD` traps, so `pc < chunk.code.len()`.
+                // code ends in `PAD` traps, so `pc < chunk.code.len()`: `Running::fetch`.
                 #[allow(unsafe_code)]
                 if let Op::Step { n } = unsafe { chunk.fetch(pc) } {
                     pc += 1;
@@ -411,6 +452,10 @@ impl Machine {
             // SAFETY: see `Running::fetch`: `pc` is inside the code of a verified chunk.
             #[allow(unsafe_code)]
             let op = unsafe { chunk.fetch(pc) };
+            #[cfg(debug_assertions)]
+            {
+                regs_end = op.unchecked_regs_end();
+            }
             pc += 1;
             match op {
                 Op::LoadUnit { d } => put!(d, Value::Unit),

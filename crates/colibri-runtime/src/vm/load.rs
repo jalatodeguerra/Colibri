@@ -171,8 +171,11 @@ impl Vm {
                     continue;
                 }
                 let name = program.fns[def.f.0 as usize].name.clone();
-                self.engine
-                    .bind_extern(HostFnId(i as u32), &name, ext)
+                // SAFETY: the host granted the `ffi` capability (checked just above), which is
+                // its decision to trust the native code the program's `extern` blocks name; the
+                // checker accepted those blocks under the same capability
+                // (`tests/ffi.rs`: `without_cap_ffi_a_program_with_extern_does_not_load`).
+                unsafe { self.engine.bind_extern(HostFnId(i as u32), &name, ext) }
                     .map_err(Error::Ffi)?;
                 continue;
             }

@@ -73,3 +73,14 @@ fn verify_registers_rejects_div_and_rem_by_zero_or_minus_one() {
         );
     }
 }
+
+/// The dispatch loop reads the iterator's register of `ForIterNext` unchecked (to see whether it
+/// holds a channel's iterator), so the verifier must bound it. It did not: the arm and the table
+/// of `Op::unchecked_regs_end` had drifted apart, which the debug check in `exec` found.
+#[test]
+fn verify_registers_bounds_the_iterator_register_of_for_iter_next() {
+    let outside = test_chunk(vec![Op::ForIterNext { d: 0, a: 2 }, Op::ReturnUnit]);
+    assert!(outside.verify_registers().is_err(), "r2 of 2 registers");
+    let inside = test_chunk(vec![Op::ForIterNext { d: 0, a: 1 }, Op::ReturnUnit]);
+    assert!(inside.verify_registers().is_ok());
+}

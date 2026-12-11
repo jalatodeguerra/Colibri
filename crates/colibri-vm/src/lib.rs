@@ -10,9 +10,12 @@
 //! <node> yet", which a checked program does not reach today.
 
 // `deny`, not `forbid`: the module `unchecked` (register accesses of the dispatch loop, with the
-// proof in `Chunk::verify_registers`), the three `unsafe` blocks of `cffi` (reads and writes of C memory, which the
-// program asks for inside its own `unsafe` blocks) and the module `stacks` (the native stacks of
-// host functions that wait, vm-plan §3.2) are the only places that are allowed to use it.
+// proof in `Chunk::verify_registers` and `Chunk::verify_control`), the five `unsafe` blocks of
+// `cffi` (opening a library, calling a C function, and reads and writes of C memory, which the
+// program asks for inside its own `unsafe` blocks, and which the `ffi` capability gates) and the
+// module `stacks` (the native stacks of host functions that wait, vm-plan §3.2) are the only
+// places that are allowed to use it, besides `native` (the machine code tier). The audit is in
+// `colibri/phase7/unsafe-audit.md`.
 #![deny(unsafe_code)]
 
 pub mod bytecode;

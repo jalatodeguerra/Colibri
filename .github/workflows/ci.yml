@@ -158,7 +158,9 @@ jobs:
   # fields inline in a union.
   miri:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 45: the dispatch-loop step below adds about ten minutes (a build of colibri-vm without debug
+    # assertions, and six minutes of the test under Miri).
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       # A dated nightly, so that a new one cannot turn the job red by itself; move it forward
@@ -174,14 +176,23 @@ jobs:
       # tests (`native::helpers::tests`) take seconds. `native::leaf_lower::standin` is the glue around a
       # compiled leaf loop (its buffers and `set_len`), with Rust for the loop.
       - run: "cargo miri test -p colibri-vm --features native --lib -- native::driver native::helpers::tests native::leaf_lower::standin native::layout"
+      # The bytecode VM's dispatch loop (`colibri-vm/src/run`) with debug assertions off: the only
+      # check that runs its unchecked paths under Miri (the instruction fetch, the register accesses
+      # and `set_trusted` of `colibri-vm/src/unchecked.rs`; a debug build takes the checked branches
+      # instead), through calls, returns, `Drop` hooks and panics that unwind through landing pads.
+      # About six minutes under Miri.
+      - run: "cargo miri test -p colibri-vm --lib -- run::tests::list_set_at"
+        env:
+          CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "false"
 
   # AddressSanitizer and ThreadSanitizer on unsafe/FFI/allocator/concurrency-sensitive crates.
   # 30 minutes: the leaf budget sweep (tests/leaf.rs) grew with #228 and the job now takes
-  # 18-20 minutes on a normal runner, so 20 left no headroom.
+  # 18-20 minutes on a normal runner, so 20 left no headroom. 45 minutes: with a cold cache the
+  # AddressSanitizer step alone took 29 minutes (December 2026), and 30 timed out three times.
   # `--target` keeps RUSTFLAGS off proc-macros and build scripts; `-Z build-std` instruments `std`.
   sanitizers:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master

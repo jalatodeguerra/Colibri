@@ -393,32 +393,42 @@ impl ListObj {
     /// A copy of the element list (each element is a reference bump).
     #[inline]
     pub fn snapshot(&self) -> Vec<Value> {
-        self.body.read(<[Value]>::to_vec)
+        // SAFETY: `to_vec` clones each element (a reference bump, no Colibri code runs) and
+        // cannot reach the list.
+        unsafe { self.body.read(<[Value]>::to_vec) }
     }
 
     /// The element at `index`, or why there is none.
     #[inline]
     pub fn get(&self, index: i64) -> Result<Value, OutOfBounds> {
-        self.body.read(|items| {
-            let i = in_bounds(index, items.len())?;
-            Ok(items[i].dup())
-        })
+        // SAFETY: the closure indexes the slice and clones one element (`Value::dup`, a
+        // reference bump), and so cannot reach the list.
+        unsafe {
+            self.body.read(|items| {
+                let i = in_bounds(index, items.len())?;
+                Ok(items[i].dup())
+            })
+        }
     }
 
     /// The element at a position, `None` past the end (for iteration).
     #[inline]
     pub fn at(&self, i: usize) -> Option<Value> {
-        self.body.read(|items| items.get(i).map(Value::dup))
+        // SAFETY: the closure indexes the slice and clones one element, which cannot reach the
+        // list.
+        unsafe { self.body.read(|items| items.get(i).map(Value::dup)) }
     }
 
     #[inline]
     pub fn first(&self) -> Option<Value> {
-        self.body.read(|items| items.first().map(Value::dup))
+        // SAFETY: as in `at`.
+        unsafe { self.body.read(|items| items.first().map(Value::dup)) }
     }
 
     #[inline]
     pub fn last(&self) -> Option<Value> {
-        self.body.read(|items| items.last().map(Value::dup))
+        // SAFETY: as in `at`.
+        unsafe { self.body.read(|items| items.last().map(Value::dup)) }
     }
 
     /// Runs `f` on the elements. `f` must not run Colibri code.
@@ -572,7 +582,8 @@ impl ListObj {
     #[inline]
     pub fn reverse(&self) -> Result<(), Violation> {
         self.guard.check()?;
-        self.body.write(<[Value]>::reverse);
+        // SAFETY: `reverse` swaps elements of the slice and runs no other code.
+        unsafe { self.body.write(<[Value]>::reverse) };
         Ok(())
     }
 
@@ -609,11 +620,16 @@ impl ListObj {
 
     #[inline]
     fn replace_at(&self, index: i64, v: Value) -> Result<Value, (ListError, Value)> {
-        self.body
-            .write(|items| match in_bounds(index, items.len()) {
-                Ok(i) => Ok(std::mem::replace(&mut items[i], v)),
-                Err(e) => Err((e.into(), v)),
-            })
+        // SAFETY: the closure indexes the slice and swaps one element for `v` with
+        // `mem::replace`, which moves values and runs no code; the old element is returned, not
+        // dropped here.
+        unsafe {
+            self.body
+                .write(|items| match in_bounds(index, items.len()) {
+                    Ok(i) => Ok(std::mem::replace(&mut items[i], v)),
+                    Err(e) => Err((e.into(), v)),
+                })
+        }
     }
 
     /// Changes an element in place with `f` (which must not run Colibri code); `guarded`
@@ -657,8 +673,12 @@ impl ListObj {
         // Every element is a plain scalar, a variant without a destructor (its fields are `Copy`
         // data), so not dropping it leaks nothing; the length goes to zero, so the list never
         // reads the forgotten elements again.
-        self.body
-            .forget_if(|items| items.iter().all(Value::is_plain))
+        // SAFETY: the predicate only looks at the tags of the elements (`Value::is_plain`), which
+        // runs no code and cannot reach the list.
+        unsafe {
+            self.body
+                .forget_if(|items| items.iter().all(Value::is_plain))
+        }
     }
 }
 
@@ -1184,8 +1204,16 @@ impl ClassObj {
     /// No hold is taken for `f` in a release build (its callers move values out and push them on a
     /// `Vec`); a debug build takes the writer hold, so that an `f` that reaches the object panics
     /// in the tests and under Miri instead of overlapping the slice it was given.
+    ///
+    /// # Safety
+    /// `f` must not reach this object, directly or through anything it calls (`field`,
+    /// `set_field`, `update_field`, `with_fields`, `snapshot`, another `release_fields`, a clone
+    /// of the `Rc` that is then used on it), and must not run code that can: Colibri code, a
+    /// `Drop` hook, a call into the engine. It is given `&mut [Value]` over the fields with no
+    /// hold, so a second access would overlap it. Moving values out with `mem::replace`, or
+    /// pushing them on a `Vec` of another owner, is the intended use.
     #[inline]
-    pub(crate) fn release_fields(&self, f: impl FnOnce(&mut [Value])) {
+    pub(crate) unsafe fn release_fields(&self, f: impl FnOnce(&mut [Value])) {
         self.released.set(true);
         self.check_writable();
         let len = self.len.get() as usize;
@@ -1202,8 +1230,8 @@ impl ClassObj {
                 }
             };
             // SAFETY: `len` initialised fields, and no borrow is active (checked), so `f` has the
-            // only access; it runs nothing that could reach the object (in a debug build, one that
-            // does panics on the hold instead).
+            // only access; it cannot reach the object (the caller's contract; in a debug build,
+            // one that does panics on the hold instead).
             f(unsafe { std::slice::from_raw_parts_mut(self.base(), len) });
         }
         // The length goes to 0 before the fields are dropped: a field that drops by running
@@ -1218,7 +1246,8 @@ impl ClassObj {
     /// sees. A program's object goes through `release`.
     #[doc(hidden)]
     pub fn discard(&self) {
-        self.release_fields(|_| ());
+        // SAFETY: the closure does nothing.
+        unsafe { self.release_fields(|_| ()) };
     }
 
     /// What `release` has to take apart in this object's fields, for its fast path: `Some(None)`
@@ -1669,7 +1698,9 @@ mod tests {
                     let _ = obj.update_field(0, |_| ());
                 }),
                 ("take_fields", &|| drop(obj.take_fields())),
-                ("release_fields", &|| obj.release_fields(|_| ())),
+                // SAFETY: the closure given does nothing, and the call is made while the object
+                // is borrowed, so it panics at its first check, before it touches the fields.
+                ("release_fields", &|| unsafe { obj.release_fields(|_| ()) }),
             ];
             for (what, write) in writers {
                 let msg = panic_message(|| obj.with_fields(|_| write()));
@@ -1734,7 +1765,10 @@ mod tests {
                     .map(|_| Value::Str(Rc::clone(&held)))
                     .collect::<Vec<_>>(),
             );
-            let msg = panic_message(|| obj.release_fields(|_| drop(obj.field(0))));
+            // SAFETY: the closure breaks the contract on purpose, by reaching the object. A debug
+            // build holds the object for it, so `field` panics at its first check, before it
+            // reads the fields, and that panic is what is asserted.
+            let msg = panic_message(|| unsafe { obj.release_fields(|_| drop(obj.field(0))) });
             assert_eq!(
                 msg.as_deref(),
                 Some("RefCell already mutably borrowed"),

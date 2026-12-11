@@ -223,11 +223,16 @@ pub trait Release: Engine {
             };
             self.core_mut().trace_destroy(&rc);
             let mut next = None;
-            rc.release_fields(|fields| {
-                if let Some(i) = link {
-                    next = Some(std::mem::replace(&mut fields[i], Value::Unit));
-                }
-            });
+            // SAFETY: the closure captures `link` and `next`, not `rc` or anything that reaches
+            // it, and only moves one field out with `mem::replace`: no code runs that could touch
+            // the object.
+            unsafe {
+                rc.release_fields(|fields| {
+                    if let Some(i) = link {
+                        next = Some(std::mem::replace(&mut fields[i], Value::Unit));
+                    }
+                });
+            }
             drop(rc);
             match next {
                 Some(Value::Obj(n) | Value::SomeObj(n)) => rc = n,
@@ -287,7 +292,10 @@ pub trait Release: Engine {
                     return;
                 }
                 self.core_mut().trace_destroy(&rc);
-                rc.release_fields(|fields| push_children(work, fields));
+                // SAFETY: `push_children` only moves the container fields onto `work`, which
+                // is a list of the pending values and not this object (`mem::replace` and
+                // `Vec::push` run no code that could reach it).
+                unsafe { rc.release_fields(|fields| push_children(work, fields)) };
             }
             Value::Host(rc) if Rc::strong_count(&rc) == 1 => self.core_mut().free_host_object(&rc),
             Value::List(rc) if Rc::strong_count(&rc) == 1 => {

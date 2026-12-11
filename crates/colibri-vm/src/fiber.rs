@@ -196,7 +196,10 @@ impl VmFiber {
     /// Empties a finished coroutine's fiber for the next one, keeping the capacity of its
     /// stacks. Everything in it was released when the coroutine ended.
     pub(crate) fn reset(&mut self) {
-        debug_assert!(self.frames.is_empty() && self.temps.is_empty() && self.holds.is_empty());
+        // A real assert: `regs.clear()` below would take the window of a frame that is still
+        // there, which the dispatch loop's unchecked register accesses rely on (`exec`).
+        assert!(self.frames.is_empty(), "a fiber is reset with frames left");
+        debug_assert!(self.temps.is_empty() && self.holds.is_empty());
         debug_assert!(self.unwinding.is_empty() && self.start.is_none() && self.entry.is_none());
         debug_assert!(self.pending_host.is_none() && self.yielder.is_none());
         self.regs.clear();

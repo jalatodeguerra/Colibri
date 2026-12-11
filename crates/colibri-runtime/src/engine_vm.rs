@@ -238,8 +238,14 @@ impl RuntimeEngine for VmEngine {
         );
     }
 
-    fn bind_extern(&mut self, id: HostFnId, name: &str, def: &ExternDef) -> Result<(), String> {
-        self.machine.bind_extern(id, name, def)
+    unsafe fn bind_extern(
+        &mut self,
+        id: HostFnId,
+        name: &str,
+        def: &ExternDef,
+    ) -> Result<(), String> {
+        // SAFETY: the same contract as this function's, passed on unchanged.
+        unsafe { self.machine.bind_extern(id, name, def) }
     }
 
     fn session_extend(
