@@ -60,6 +60,10 @@ impl Op {
             | Op::FieldAddI { l, b, .. }
             | Op::FieldSubI { l, b, .. }
             | Op::FieldMulI { l, b, .. } => end(&[l, b]),
+            // `ForMapNext` and `ForSetNext` run in `op_for_next` with checked accesses; `ForIterNext`
+            // reads the iterator's register in the dispatch loop, to find out whether it is a
+            // channel's.
+            Op::ForIterNext { a, .. } => end(&[a]),
             Op::ForListNext { d, a } => end(&[d, a.saturating_add(1)]),
             Op::ForListNextVar { d, a } => end(&[d, a.saturating_add(2)]),
             Op::ForListNextLend { d, a } => end(&[d, a.saturating_add(3)]),
@@ -166,7 +170,6 @@ impl Op {
             | Op::HoldListLend { .. }
             | Op::ForMapNext { .. }
             | Op::ForSetNext { .. }
-            | Op::ForIterNext { .. }
             | Op::ForWriteBack { .. }
             | Op::TestLit { .. }
             | Op::TestRange { .. }
