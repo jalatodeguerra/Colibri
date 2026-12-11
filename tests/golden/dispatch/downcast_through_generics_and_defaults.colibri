@@ -1,0 +1,68 @@
+// An interface value made in a generic function, one whose interface has default methods, one of
+// a built-in interface (`Show`), and an `Error` kept in one: `is` and `as` see the concrete type.
+interface View {
+    fn render(self) -> str
+    fn title(self) -> str => "untitled"
+}
+
+class Counter { count: int = 0 }
+struct Dot { x: int }
+
+impl View for Counter {
+    fn render(self) -> str => "{self.count}"
+}
+
+impl View for Dot {
+    fn render(self) -> str => "dot"
+    fn title(self) -> str => "a dot"
+}
+
+fn wrap[A: View](x: A) -> View => x
+
+// a generic parameter bounded by `View` is not an interface value; it becomes one when it is
+// converted
+fn bump[V: View](x: V) {
+    let v: View = x
+    if let some(c) = v.as[Counter]() {
+        c.count += 1
+    }
+}
+
+fn main() {
+    let c = Counter {}
+    let v: View = c
+    // wrapping an interface value again keeps the concrete type
+    print(wrap(v).is[Counter]())
+    print(wrap(c).as[Counter]().expect("c") == c)
+    print(wrap(Dot { x: 2 }).as[Dot]().expect("dot").x)
+    bump(c)
+    bump(v)
+    bump(Dot { x: 1 })
+    print(c.count)
+    // the default method and the downcast live side by side
+    print(v.title())
+    let d: View = Dot { x: 3 }
+    print("{d.title()} {d.is[Dot]()}")
+    // a built-in interface
+    let s: Show = Dot { x: 4 }
+    print(s.as[Dot]().expect("dot").x)
+    print(s.is[Counter]())
+    // an `Error` kept in an interface value, and `Error`'s own `is`/`as` unchanged
+    let e = error("boom")
+    let shown: Show = e
+    print(shown.as[Error]().expect("error").message())
+    print(e.is[str]())
+    print(e.as[str]().expect("message"))
+}
+
+// expect: true
+// expect: true
+// expect: 2
+// expect: 2
+// expect: untitled
+// expect: a dot true
+// expect: 4
+// expect: false
+// expect: boom
+// expect: true
+// expect: boom

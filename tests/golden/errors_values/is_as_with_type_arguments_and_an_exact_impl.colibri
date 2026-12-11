@@ -1,0 +1,18 @@
+// A `T` with type arguments works when the `impl IntoError` for its type is written for exactly
+// `T`; a type that no `Error` can keep is simply never found.
+struct Exact[T] { a: T }
+
+impl IntoError for Exact[int] {}
+
+fn main() {
+    let e = Error.from(Exact { a: 4 })
+    print(e.is[Exact[int]]())
+    print(e.as[Exact[int]]().expect("exact").a + 1)
+    print(e.as[List[int]]().is_none())
+    print(Error.from("text").is[Exact[int]]())
+}
+
+// expect: true
+// expect: 5
+// expect: true
+// expect: false

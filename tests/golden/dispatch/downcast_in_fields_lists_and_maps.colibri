@@ -1,0 +1,80 @@
+interface View {
+    fn render(self) -> str
+}
+
+class Button {
+    clicks: int = 0
+}
+
+class Text {
+    content: str
+}
+
+struct Gap { size: int }
+
+impl View for Button {
+    fn render(self) -> str => "button {self.clicks}"
+}
+
+impl View for Text {
+    fn render(self) -> str => "text {self.content}"
+}
+
+impl View for Gap {
+    fn render(self) -> str => "gap {self.size}"
+}
+
+class Window {
+    root: View
+    children: List[View]
+    by_name: Map[str, View]
+    maybe: View?
+}
+
+fn main() {
+    let button = Button {}
+    let win = Window {
+        root: button,
+        children: [Text { content: "a" }, button, Gap { size: 3 }],
+        by_name: {"ok": button, "t": Text { content: "b" }},
+        maybe: none,
+    }
+    // a field
+    win.root.as[Button]().expect("present").clicks += 1
+    print(button.clicks)
+    print(win.root.is[Text]())
+    // list elements
+    let mut buttons = 0
+    let mut texts = 0
+    let mut gaps = 0
+    for child in win.children {
+        if child.is[Button]() { buttons += 1 }
+        if let some(t) = child.as[Text]() { texts += 1; print(t.content) }
+        if let some(g) = child.as[Gap]() { gaps += g.size }
+    }
+    print("{buttons} {texts} {gaps}")
+    print(win.children[1].as[Button]().expect("present").clicks)
+    // map values
+    print(win.by_name["ok"].is[Button]())
+    print(win.by_name["t"].as[Text]().expect("present").content)
+    print(win.by_name["t"].as[Button]().is_none())
+    // an optional interface value is looked at after unwrapping it
+    print(win.maybe.is_none())
+    win.maybe = some(Gap { size: 7 })
+    if let some(v) = win.maybe {
+        print(v.as[Gap]().expect("present").size)
+        print(v.is[Button]())
+    }
+}
+
+// expect: 1
+// expect: false
+// expect: a
+// expect: 1 1 3
+// expect: 1
+// expect: true
+// expect: b
+// expect: true
+// expect: true
+// expect: 7
+// expect: false

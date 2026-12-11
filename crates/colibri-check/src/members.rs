@@ -104,6 +104,17 @@ impl Checker<'_> {
             }
             Ty::Dyn(iface, _) => {
                 self.iface_members(*iface, &mut out);
+                // The downcasts every interface value has (`v.is[T]()`, `v.as[T]()`).
+                for (name, detail) in [("is", "fn is[T]() -> bool"), ("as", "fn as[T]() -> T?")] {
+                    out.push(Member {
+                        name: name.into(),
+                        kind: MemberKind::Method,
+                        detail: detail.into(),
+                        public: true,
+                        package: None,
+                        deprecated: false,
+                    });
+                }
                 // The adapters every `Iter[T]` has beyond `next`.
                 if *iface == crate::types::ITER {
                     out.extend(

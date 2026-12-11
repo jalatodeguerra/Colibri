@@ -1,0 +1,50 @@
+// A generic interface: `T` must implement the very instance of the interface the value has.
+interface Source[T] {
+    fn next_value(self) -> T
+}
+
+class Counter { n: int }
+struct Greeter { name: str }
+
+impl Source[int] for Counter {
+    fn next_value(self) -> int {
+        self.n += 1
+        return self.n
+    }
+}
+
+impl Source[str] for Greeter {
+    fn next_value(self) -> str => "hi {self.name}"
+}
+
+// a generic type that implements the interface for exactly one instance
+struct Wrapper[T] { inner: T }
+
+impl Source[int] for Wrapper[int] {
+    fn next_value(self) -> int => self.inner
+}
+
+fn main() {
+    let counter = Counter { n: 0 }
+    let ints: Source[int] = counter
+    let strs: Source[str] = Greeter { name: "ann" }
+    print(ints.is[Counter]())
+    ints.as[Counter]().expect("counter").n = 41
+    print(ints.next_value())
+    print(counter.n)
+    print(strs.is[Greeter]())
+    print(strs.as[Greeter]().expect("greeter").name)
+    let w: Source[int] = Wrapper { inner: 9 }
+    print(w.is[Wrapper[int]]())
+    print(w.as[Wrapper[int]]().expect("wrapper").inner)
+    print(w.is[Counter]())
+}
+
+// expect: true
+// expect: 42
+// expect: 42
+// expect: true
+// expect: ann
+// expect: true
+// expect: 9
+// expect: false

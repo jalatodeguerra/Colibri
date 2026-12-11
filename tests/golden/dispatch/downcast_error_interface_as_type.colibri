@@ -1,0 +1,25 @@
+// `is` and `as` look for the concrete type of the kept value; an interface is not one, not even
+// the interface of the value itself.
+interface View {
+    fn render(self) -> str
+}
+
+interface Sized {
+    fn size(self) -> int
+}
+
+class Counter { count: int }
+
+impl View for Counter {
+    fn render(self) -> str => "c"
+}
+
+impl Sized for Counter {
+    fn size(self) -> int => 1
+}
+
+fn main() {
+    let v: View = Counter { count: 0 }
+    print(v.is[Sized]()) // error: `is[Sized]` cannot look for an interface
+    print(v.as[View]()) // error: `as[View]` cannot look for an interface
+}
