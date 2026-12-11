@@ -179,3 +179,32 @@ fn only_keys_that_reach_a_user_eq_are_scanned() {
         m.machine.core().key_scans
     );
 }
+
+/// A key too big to look through for a user-written `Eq` is scanned, as one nested too deeply is:
+/// a value that shares its parts is cheap to build and, as a tree, too big to walk for nothing.
+#[test]
+fn a_key_too_big_to_look_through_is_scanned() {
+    let src = "struct Q { v: int }\n\
+        impl Eq for Q { fn eq(self, other: Q) -> bool => self.v == other.v }\n\
+        enum P { Leaf(int), Pair(P, P) }\n\
+        fn add(levels: int) -> int {\n\
+            let mut t = P.Leaf(1)\n\
+            let mut i = 0\n\
+            while i < levels { t = P.Pair(t, t); i += 1 }\n\
+            let s = Set[P]()\n\
+            s.add(t)\n\
+            s.add(t)\n\
+            return s.len()\n\
+        }\n\
+        fn small() -> int => add(5)\n\
+        fn big() -> int => add(14)\n";
+    let mut m = loaded(src);
+    assert_eq!(m.call("small"), Value::Int(1));
+    assert_eq!(m.machine.core().key_scans, 0, "64 nodes are looked through");
+    assert_eq!(m.call("big"), Value::Int(1));
+    assert_eq!(
+        m.machine.core().key_scans,
+        1,
+        "32,000 nodes are not looked through"
+    );
+}

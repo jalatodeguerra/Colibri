@@ -48,6 +48,10 @@ impl Drop for WaitingScope {
     }
 }
 
+/// What starting a task is counted as holding, besides the copy of its closure: the queued job,
+/// the entry of the handle and the completion.
+const TASK_START_BYTES: usize = 1024;
+
 impl Machine {
     /// `task.run(f)`: copies `f` and queues it. Gives the `Task` handle.
     pub(crate) fn task_run(&mut self, fiber: &mut VmFiber, f: Value, span: Span) -> Eval {
@@ -73,6 +77,15 @@ impl Machine {
             ),
             _ => "<closure>".to_string(),
         };
+        // Starting a task holds memory (the queued job, its handle and its completion) however
+        // small the closure, and a task that starts tasks may be too short to reach a memory
+        // safepoint: ask here, against what the account holds now (the closures and jobs that are
+        // queued are in it), so that the shared account bounds the number of tasks that are
+        // started, also by tasks that run after the entry that began the first has returned.
+        if !self.core.mem_reserve(TASK_START_BYTES) {
+            self.release(f);
+            return Err(self.memory_exceeded(fiber, span));
+        }
         let budget = self.native_stack_budget;
         let copied = on_walk_stack(WalkRole::Sender, budget, |guard| {
             self.to_portable(&f, guard)

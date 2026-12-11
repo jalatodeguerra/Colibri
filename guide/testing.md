@@ -485,9 +485,10 @@ hint: an endless loop? raise the limit with `--budget <steps>` (0 is unlimited)
 
 A built-in that works on a string or a `Bytes` costs one step for each 64 bytes it touches
 (a slice costs only the range it copies, not the buffer it is cut from), and one step for each
-element of a list, map or set it walks. When one large call uses the budget up, the failure
-names it (``note: the last call, `slice` of 7100000 bytes, cost 110937 steps``) and the hint says
-that it is one large call, not necessarily a loop.
+element of a list, map or set it walks. Printing, comparing, hashing or copying a large value
+costs a step for each part of it that it visits. When one large call uses the budget up, the
+failure names it (``note: the last call, `slice` of 7100000 bytes, cost 110937 steps``) and the
+hint says that it is one large call, not necessarily a loop.
 
 The same flags that `colibri run` has work here: `--leaks` reports the reference cycles that
 each test leaked (`--leaks=error` fails the test), and `--profile` and `--profile-rc` make one

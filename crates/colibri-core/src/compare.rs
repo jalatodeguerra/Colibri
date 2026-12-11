@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::rc::{Rc, Weak};
 
-use crate::hooks::{Overrides, Plain, Stop};
+use crate::hooks::{Overrides, Plain, Stop, WALK_BLOCK, WALK_FREE};
 use crate::value::Value;
 
 /// Values nested deeper than this are not compared (the answer would need a deeper Rust
@@ -17,30 +17,84 @@ const MAX_DEPTH: u32 = 2_000;
 /// thread with a 2 MiB stack.
 const STACK_BUDGET: usize = 1 << 20;
 
+/// How many nodes a comparison with no engine ([`values_equal`]: the lookup of a `Map` or `Set`
+/// key, a constant pattern) visits before it gives up. Values that share their parts are cheap
+/// to build and expensive to walk, and nothing here can charge the budget for the walk.
+const PLAIN_NODES: u64 = 1 << 20;
+
 /// Where a comparison has to give up to stay on the native stack: once the recursion is
 /// `budget` bytes away from `base`.
 #[doc(hidden)]
 pub struct Guard {
     base: usize,
     budget: usize,
+    /// How many nodes this comparison has visited.
+    visits: Cell<u64>,
+    /// The comparison gives up after this many nodes (a comparison of keys, which has no
+    /// engine to charge, is bounded this way). Lookups of `Map` and `Set` keys made inside the
+    /// walk lower it by the nodes they visited.
+    cap: Cell<u64>,
 }
 
 impl Guard {
     /// A guard measuring from `base` (a [`crate::stack_position`]).
     #[doc(hidden)]
     pub fn new(base: usize, budget: usize) -> Self {
-        Guard { base, budget }
+        Guard {
+            base,
+            budget,
+            visits: Cell::new(0),
+            cap: Cell::new(u64::MAX),
+        }
     }
 
-    /// A guard measuring from here, with the default budget.
+    /// A guard measuring from here, with the default budget, for a comparison that has no
+    /// engine to charge: it gives up after [`PLAIN_NODES`] nodes.
     fn here() -> Self {
-        Guard::new(crate::stack_position(), STACK_BUDGET)
+        Guard {
+            cap: Cell::new(PLAIN_NODES),
+            ..Guard::new(crate::stack_position(), STACK_BUDGET)
+        }
     }
 
-    /// Whether a recursion `depth` levels in has to stop.
+    /// Counts a visited node; whether the recursion `depth` levels in has to stop.
     #[inline]
     fn spent(&self, depth: u32) -> bool {
-        depth > MAX_DEPTH || crate::stack_position().abs_diff(self.base) > self.budget
+        let n = self.visits.get() + 1;
+        self.visits.set(n);
+        depth > MAX_DEPTH
+            || n > self.cap.get()
+            || crate::stack_position().abs_diff(self.base) > self.budget
+    }
+
+    /// Counts the nodes that a lookup of a key made inside this walk visited (`Map` and `Set`
+    /// equality look their keys up, with no engine): they are reported to `ov` and count toward
+    /// the cap.
+    fn nested_lookup(&self, nodes: u64, ov: &mut dyn Overrides) -> Result<(), Stop> {
+        if nodes == 0 {
+            return Ok(());
+        }
+        let cap = self.cap.get().saturating_sub(nodes);
+        self.cap.set(cap);
+        if self.visits.get() > cap {
+            return Err(Stop::TooDeep);
+        }
+        ov.visited(u32::try_from(nodes).unwrap_or(u32::MAX))
+    }
+
+    /// Whether a block of nodes has been visited since the last report.
+    #[inline]
+    fn block_done(&self) -> bool {
+        self.visits.get() & u64::from(WALK_BLOCK - 1) == 0
+    }
+
+    /// Reports the nodes of a finished walk that no block covered.
+    fn finish(&self, ov: &mut dyn Overrides) -> Result<(), Stop> {
+        let rest = (self.visits.get() & u64::from(WALK_BLOCK - 1)) as u32;
+        if rest > WALK_FREE {
+            ov.visited(rest)?;
+        }
+        Ok(())
     }
 }
 
@@ -53,6 +107,58 @@ thread_local! {
     /// `Map` or `Set` key, a constant pattern. The evaluator checks it around every expression
     /// and panics, so the stand-in answer is never used.
     static GAVE_UP: Cell<bool> = const { Cell::new(false) };
+    /// How many nodes the lookups of keys on this thread have visited (it wraps): a walk that
+    /// looks keys up (`Map` and `Set` equality) charges the difference.
+    static LOOKUP_NODES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// One lookup of a `Map` or `Set` key: the comparisons with every stored key it meets share
+/// one allowance of [`PLAIN_NODES`] nodes, so keys that hash alike cannot multiply the work of
+/// a lookup that nothing charges. When the allowance is used up, the answer is "not equal" and
+/// [`take_gave_up`] says so (the evaluator panics: the values nest too deeply to compare).
+pub(crate) struct KeyLookup {
+    guard: Guard,
+}
+
+impl KeyLookup {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        KeyLookup {
+            guard: Guard::here(),
+        }
+    }
+
+    /// Whether the stored key `stored` equals the key looked up, `key`.
+    #[inline]
+    pub(crate) fn equal(&self, stored: &Value, key: &Value) -> bool {
+        match (stored, key) {
+            (Value::Int(x), Value::Int(y)) => return x == y,
+            (Value::Str(x), Value::Str(y)) => return x == y,
+            _ => {}
+        }
+        equal(stored, key, 0, &self.guard, &mut Plain).unwrap_or_else(|_| {
+            GAVE_UP.set(true);
+            false
+        })
+    }
+}
+
+impl KeyLookup {
+    /// The lookup is over: its nodes are added to [`LOOKUP_NODES`] (a lookup of up to
+    /// [`WALK_FREE`] nodes is free, as other walks are).
+    #[inline]
+    pub(crate) fn done(self) {
+        let n = self.guard.visits.get();
+        if n > u64::from(WALK_FREE) {
+            LOOKUP_NODES.set(LOOKUP_NODES.get().wrapping_add(n));
+        }
+    }
+}
+
+/// [`LOOKUP_NODES`] now.
+#[inline]
+fn lookup_nodes() -> u64 {
+    LOOKUP_NODES.get()
 }
 
 /// [`values_equal`] for callers that cannot report an error: when the comparison gives up the
@@ -94,7 +200,9 @@ pub(crate) fn equal_with(
     guard: &Guard,
     ov: &mut dyn Overrides,
 ) -> Result<bool, Stop> {
-    equal(a, b, 0, guard, ov)
+    let answer = equal(a, b, 0, guard, ov)?;
+    guard.finish(ov)?;
+    Ok(answer)
 }
 
 /// `==` on two scalars; `None` if they are not both of one scalar type. (Kept out of the
@@ -140,6 +248,9 @@ fn equal(
 ) -> Result<bool, Stop> {
     if guard.spent(depth) {
         return Err(Stop::TooDeep);
+    }
+    if guard.block_done() {
+        ov.visited(WALK_BLOCK)?;
     }
     if matches!(a, Value::SomeObj(_)) || matches!(b, Value::SomeObj(_)) {
         return equal(&a.unsugar(), &b.unsugar(), depth, guard, ov);
@@ -245,7 +356,10 @@ fn equal_collections(
                 return Ok(false);
             }
             for (k, v) in x.snapshot() {
-                match y.get(&k) {
+                let before = lookup_nodes();
+                let found = y.get(&k);
+                guard.nested_lookup(lookup_nodes().wrapping_sub(before), ov)?;
+                match found {
                     Some(other) if equal(&v, &other, depth + 1, guard, ov)? => {}
                     _ => return Ok(false),
                 }
@@ -253,7 +367,18 @@ fn equal_collections(
             true
         }
         (Value::Set(x), Value::Set(y)) => {
-            x.len() == y.len() && x.snapshot().iter().all(|item| y.contains(item))
+            if x.len() != y.len() {
+                return Ok(false);
+            }
+            for item in x.snapshot() {
+                let before = lookup_nodes();
+                let found = y.contains(&item);
+                guard.nested_lookup(lookup_nodes().wrapping_sub(before), ov)?;
+                if !found {
+                    return Ok(false);
+                }
+            }
+            true
         }
         _ => false,
     })
@@ -286,7 +411,9 @@ pub(crate) fn cmp_with(
     guard: &Guard,
     ov: &mut dyn Overrides,
 ) -> Result<Option<Ordering>, Stop> {
-    cmp(a, b, 0, guard, ov)
+    let answer = cmp(a, b, 0, guard, ov)?;
+    guard.finish(ov)?;
+    Ok(answer)
 }
 
 fn cmp(
@@ -298,6 +425,9 @@ fn cmp(
 ) -> Result<Option<Ordering>, Stop> {
     if guard.spent(depth) {
         return Err(Stop::TooDeep);
+    }
+    if guard.block_done() {
+        ov.visited(WALK_BLOCK)?;
     }
     if matches!(a, Value::SomeObj(_)) || matches!(b, Value::SomeObj(_)) {
         return cmp(&a.unsugar(), &b.unsugar(), depth, guard, ov);

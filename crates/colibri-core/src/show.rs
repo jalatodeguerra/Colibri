@@ -14,12 +14,21 @@ use std::rc::Rc;
 use colibri_check::hir::{FieldDef, TypeDef, TypeDefKind, VariantDef};
 use colibri_check::types::{ERROR_TYPE, ITER_LAST_TYPE, ITER_MAP_TYPE};
 
-use crate::hooks::{Overrides, Plain, Stop};
+use crate::hooks::{Overrides, Plain, Stop, WALK_BLOCK, WALK_FREE};
 use crate::value::{ClassObj, Value};
 
 /// How deep a value is shown before the rest is elided as `...`, so showing a huge nested
 /// value cannot overflow the Rust stack.
 const MAX_SHOW_DEPTH: u32 = 1_000;
+
+/// The text of a value shown with no engine ([`show`]: a panic message, the pieces of a `join`)
+/// stops at this many bytes and elides the rest as `...`. Values that share their parts show as
+/// text far larger than they are, and nothing there can charge the budget or the memory limit
+/// for it. A show through the engine ([`show_with`]) has no such end: it is charged.
+const PLAIN_TEXT: usize = 4 << 20;
+
+/// How long the text of a metered show may grow before it asks the memory limit again.
+const FIRST_MARK: usize = 64 << 10;
 
 /// The `Show` form of a value. `types` names the user-defined types a composite value may
 /// contain; scalars need none.
@@ -123,14 +132,16 @@ pub(crate) fn show_with(
     ) {
         return Ok(show(types, v).into_owned());
     }
-    let mut w = Writer {
-        types,
-        out: String::new(),
-        visiting: Vec::new(),
-        ov,
-        stop: None,
-    };
+    let mut w = Writer::new(types, String::new(), ov, usize::MAX);
     w.value(v, 0);
+    if w.stop.is_none() {
+        let rest = w.count & (WALK_BLOCK - 1);
+        if rest > WALK_FREE
+            && let Err(stop) = w.ov.visited(rest)
+        {
+            w.stop = Some(stop);
+        }
+    }
     match w.stop {
         Some(stop) => Err(stop),
         None => Ok(w.out),
@@ -171,8 +182,15 @@ struct Writer<'t> {
     out: String,
     visiting: Vec<usize>,
     ov: &'t mut dyn Overrides,
-    /// A user-written `show` that failed; the rest of the text is not written.
+    /// A user-written `show` that failed, or a charge that was refused; the rest of the text
+    /// is not written.
     stop: Option<Stop>,
+    /// How many values have been visited.
+    count: u32,
+    /// The length of `out` at which the memory limit is asked again.
+    mark: usize,
+    /// The length of `out` past which the rest is elided (a show with no engine).
+    cap: usize,
 }
 
 /// Writes a value as it appears inside another value: strings and chars quoted.
@@ -183,24 +201,68 @@ fn write_nested(
     depth: u32,
     ov: &mut dyn Overrides,
 ) {
-    let mut w = Writer {
-        types,
-        out: std::mem::take(out),
-        visiting: Vec::new(),
-        ov,
-        stop: None,
-    };
+    let mut w = Writer::new(types, std::mem::take(out), ov, PLAIN_TEXT);
     w.value(v, depth);
     *out = w.out;
 }
 
 impl<'t> Writer<'t> {
+    fn new(types: &'t [TypeDef], out: String, ov: &'t mut dyn Overrides, cap: usize) -> Self {
+        Writer {
+            types,
+            out,
+            visiting: Vec::new(),
+            ov,
+            stop: None,
+            count: 0,
+            mark: FIRST_MARK,
+            cap,
+        }
+    }
+
+    /// Counts a visited value. Every [`WALK_BLOCK`] of them are charged, and when the text has
+    /// grown past its mark the memory limit is asked for as much again. A stop ends the walk
+    /// (the rest shows as `...`).
+    #[inline]
+    fn visit(&mut self) {
+        self.count = self.count.wrapping_add(1);
+        if self.count & (WALK_BLOCK - 1) == 0 || self.out.len() >= self.mark {
+            self.checkpoint();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn checkpoint(&mut self) {
+        if self.stop.is_some() {
+            return;
+        }
+        if self.out.len() > self.cap {
+            self.stop = Some(Stop::TooDeep);
+            return;
+        }
+        let mut asked = Ok(());
+        if self.count & (WALK_BLOCK - 1) == 0 {
+            asked = self.ov.visited(WALK_BLOCK);
+        }
+        if asked.is_ok() && self.out.len() >= self.mark {
+            asked = self.ov.reserve(self.out.len());
+            self.mark = self.out.len().saturating_mul(2).max(FIRST_MARK);
+        }
+        if let Err(stop) = asked {
+            self.stop = Some(stop);
+        }
+    }
+
     fn list(&mut self, items: &[Value], depth: u32) {
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
                 self.out.push_str(", ");
             }
             self.value(item, depth + 1);
+            if self.stop.is_some() {
+                break;
+            }
         }
     }
 
@@ -214,6 +276,7 @@ impl<'t> Writer<'t> {
         if let Value::SomeObj(_) = v {
             return self.value(&v.unsugar(), depth);
         }
+        self.visit();
         if depth > MAX_SHOW_DEPTH || self.stop.is_some() {
             self.out.push_str("...");
             return;
@@ -329,6 +392,9 @@ impl<'t> Writer<'t> {
             self.value(key, depth + 1);
             self.out.push_str(": ");
             self.value(value, depth + 1);
+            if self.stop.is_some() {
+                break;
+            }
         }
         self.out.push('}');
     }

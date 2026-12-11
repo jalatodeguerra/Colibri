@@ -16,12 +16,15 @@ use crate::clone::Cloner;
 use crate::compare::{Guard, cmp_with, equal_with};
 use crate::ctl::{Ctl, Eval};
 use crate::engine::Engine;
-use crate::hooks::{Answer, Overrides, Plain, Stop};
+use crate::hooks::{Answer, Overrides, Stop};
 use crate::host::HostHook;
 use crate::protocol::Protocol;
 use crate::release::Release;
 use crate::show::show_with;
 use crate::value::Value;
+
+/// How many nodes of a key [`Deep::key_needs_scan`] looks at before it answers "scan".
+const REACH_NODES: u32 = 4096;
 
 /// The type a user-defined value belongs to.
 fn adt_of(v: &Value) -> Option<TypeId> {
@@ -42,6 +45,9 @@ pub struct Hooks<'a, E: Engine> {
     pub fiber: &'a mut E::Fiber,
     /// Where the operation that runs the hooks stands, for the steps they cost.
     pub span: Span,
+    /// Whether any user-written implementation exists to ask for (`Deep::has_overrides`); when
+    /// none does, the hooks only charge the walk.
+    pub active: bool,
 }
 
 impl<E: Engine> Hooks<'_, E> {
@@ -95,7 +101,22 @@ impl<E: Engine> Hooks<'_, E> {
 }
 
 impl<E: Engine> Overrides for Hooks<'_, E> {
+    fn visited(&mut self, n: u32) -> Result<(), Stop> {
+        self.engine
+            .charge(self.fiber, self.span, n as usize)
+            .map_err(|c| Stop::Ctl(Box::new(c)))
+    }
+
+    fn reserve(&mut self, bytes: usize) -> Result<(), Stop> {
+        self.engine
+            .mem_reserve(self.fiber, self.span, bytes)
+            .map_err(|c| Stop::Ctl(Box::new(c)))
+    }
+
     fn eq(&mut self, a: &Value, b: &Value) -> Answer<bool> {
+        if !self.active {
+            return None;
+        }
         if let Some(answer) = self.host_hook(a, HostHook::Eq, vec![a.clone(), b.clone()]) {
             return Some(answer.map(|v| matches!(v, Value::Bool(true))));
         }
@@ -107,6 +128,9 @@ impl<E: Engine> Overrides for Hooks<'_, E> {
     }
 
     fn cmp(&mut self, a: &Value, b: &Value) -> Answer<Option<Ordering>> {
+        if !self.active {
+            return None;
+        }
         let f = *self.engine.core().dispatch.ord.get(&adt_of(a)?)?;
         Some(self.run(f, vec![a.clone(), b.clone()]).map(|v| match v {
             Value::Int(i) => Some(i.cmp(&0)),
@@ -115,6 +139,9 @@ impl<E: Engine> Overrides for Hooks<'_, E> {
     }
 
     fn show(&mut self, v: &Value) -> Answer<String> {
+        if !self.active {
+            return None;
+        }
         if let Some(answer) = self.host_hook(v, HostHook::Show, vec![v.clone()]) {
             return Some(answer.map(|s| match s {
                 Value::Str(s) => s.to_string(),
@@ -129,11 +156,17 @@ impl<E: Engine> Overrides for Hooks<'_, E> {
     }
 
     fn clone_value(&mut self, v: &Value) -> Answer<Value> {
+        if !self.active {
+            return None;
+        }
         let f = *self.engine.core().dispatch.clone.get(&adt_of(v)?)?;
         Some(self.run(f, vec![v.clone()]))
     }
 
     fn has_clone(&mut self, v: &Value) -> bool {
+        if !self.active {
+            return false;
+        }
         adt_of(v).is_some_and(|id| self.engine.core().dispatch.clone.contains_key(&id))
     }
 
@@ -187,11 +220,15 @@ pub trait Deep: Engine {
     /// reload, the REPL) is seen at once: the tables it reads are rebuilt on load.
     fn key_needs_scan(&self, v: &Value) -> bool {
         let core = self.core();
-        (!core.dispatch.eq.is_empty() || core.host.any_eq_hook) && self.reaches_eq(v, 0)
+        (!core.dispatch.eq.is_empty() || core.host.any_eq_hook) && self.reaches_eq(v, 0, &mut 0)
     }
 
-    fn reaches_eq(&self, v: &Value, depth: u32) -> bool {
-        if depth > 64 {
+    /// Whether `v` reaches an `Eq` that structure does not give; `true` (scan, which is
+    /// charged) also when it is too deep or too big to look through: a value that shares its
+    /// parts is cheap to build and, as a tree, huge, and nothing charges this walk.
+    fn reaches_eq(&self, v: &Value, depth: u32, nodes: &mut u32) -> bool {
+        *nodes += 1;
+        if depth > 64 || *nodes > REACH_NODES {
             return true;
         }
         let d = depth + 1;
@@ -203,16 +240,20 @@ pub trait Deep: Engine {
             }
             Value::Obj(o) => user_eq(&o.ty()),
             Value::SomeObj(o) => user_eq(&colibri_check::types::OPTION_TYPE) || user_eq(&o.ty()),
-            Value::Struct(s) => user_eq(&s.ty) || s.fields.iter().any(|x| self.reaches_eq(x, d)),
-            Value::Enum(e) => user_eq(&e.ty) || e.payload.iter().any(|x| self.reaches_eq(x, d)),
-            Value::Tuple(items) => items.iter().any(|x| self.reaches_eq(x, d)),
-            Value::Dyn(dv) => self.reaches_eq(&dv.val, d),
-            Value::List(l) => l.snapshot().iter().any(|x| self.reaches_eq(x, d)),
-            Value::Set(set) => set.snapshot().iter().any(|x| self.reaches_eq(x, d)),
+            Value::Struct(s) => {
+                user_eq(&s.ty) || s.fields.iter().any(|x| self.reaches_eq(x, d, nodes))
+            }
+            Value::Enum(e) => {
+                user_eq(&e.ty) || e.payload.iter().any(|x| self.reaches_eq(x, d, nodes))
+            }
+            Value::Tuple(items) => items.iter().any(|x| self.reaches_eq(x, d, nodes)),
+            Value::Dyn(dv) => self.reaches_eq(&dv.val, d, nodes),
+            Value::List(l) => l.with(|items| items.iter().any(|x| self.reaches_eq(x, d, nodes))),
+            Value::Set(set) => set.snapshot().iter().any(|x| self.reaches_eq(x, d, nodes)),
             Value::Map(m) => m
                 .snapshot()
                 .iter()
-                .any(|(k, x)| self.reaches_eq(k, d) || self.reaches_eq(x, d)),
+                .any(|(k, x)| self.reaches_eq(k, d, nodes) || self.reaches_eq(x, d, nodes)),
             _ => false,
         }
     }
@@ -264,20 +305,18 @@ pub trait Deep: Engine {
     /// Equality that honours a user-written `impl Eq` at every level.
     fn eq_deep(&mut self, fiber: &mut Self::Fiber, a: &Value, b: &Value, span: Span) -> Eval<bool> {
         let guard = Guard::new(Self::stack_base(fiber), self.native_stack_budget());
-        let result = if self.has_overrides() {
-            equal_with(
-                a,
-                b,
-                &guard,
-                &mut Hooks {
-                    engine: self,
-                    fiber,
-                    span,
-                },
-            )
-        } else {
-            equal_with(a, b, &guard, &mut Plain)
-        };
+        let active = self.has_overrides();
+        let result = equal_with(
+            a,
+            b,
+            &guard,
+            &mut Hooks {
+                engine: self,
+                fiber,
+                span,
+                active,
+            },
+        );
         result.map_err(|stop| self.stop_to_ctl(fiber, stop, span, "compare"))
     }
 
@@ -290,29 +329,41 @@ pub trait Deep: Engine {
         span: Span,
     ) -> Eval<Option<Ordering>> {
         let guard = Guard::new(Self::stack_base(fiber), self.native_stack_budget());
-        let result = if self.has_overrides() {
-            cmp_with(
-                a,
-                b,
-                &guard,
-                &mut Hooks {
-                    engine: self,
-                    fiber,
-                    span,
-                },
-            )
-        } else {
-            cmp_with(a, b, &guard, &mut Plain)
-        };
+        let active = self.has_overrides();
+        let result = cmp_with(
+            a,
+            b,
+            &guard,
+            &mut Hooks {
+                engine: self,
+                fiber,
+                span,
+                active,
+            },
+        );
         result.map_err(|stop| self.stop_to_ctl(fiber, stop, span, "compare"))
     }
 
     /// The `Show` text of a value, honouring a user-written `impl Show` at every level.
     fn show_deep(&mut self, fiber: &mut Self::Fiber, v: &Value, span: Span) -> Eval<String> {
-        if !self.has_overrides() {
+        if !matches!(
+            v,
+            Value::Struct(_)
+                | Value::Tuple(_)
+                | Value::Enum(_)
+                | Value::SomeObj(_)
+                | Value::List(_)
+                | Value::Map(_)
+                | Value::Set(_)
+                | Value::Obj(_)
+                | Value::Host(_)
+                | Value::Weak(_)
+                | Value::Dyn(_)
+        ) {
             return Ok(crate::show::show(&self.core().types, v).into_owned());
         }
         let types = Rc::clone(&self.core().types);
+        let active = self.has_overrides();
         let result = show_with(
             &types,
             v,
@@ -320,6 +371,7 @@ pub trait Deep: Engine {
                 engine: self,
                 fiber,
                 span,
+                active,
             },
         );
         result.map_err(|stop| self.stop_to_ctl(fiber, stop, span, "show"))
@@ -355,17 +407,24 @@ pub trait Deep: Engine {
     /// A deep copy honouring a user-written `impl Clone` at every level.
     fn clone_deep(&mut self, fiber: &mut Self::Fiber, v: &Value, span: Span) -> Eval {
         let mut cloner = Cloner::new(Self::stack_base(fiber), self.native_stack_budget());
-        let result = if self.has_overrides() {
-            cloner.clone_value(
-                v,
-                &mut Hooks {
-                    engine: self,
-                    fiber,
-                    span,
-                },
-            )
-        } else {
-            cloner.clone_value(v, &mut Plain)
+        // `clone()` charged a step for each element of a collection (`work_of`).
+        cloner.prepaid(match v {
+            Value::List(l) => l.len() as u64,
+            Value::Map(m) => m.len() as u64,
+            Value::Set(s) => s.len() as u64,
+            _ => 0,
+        });
+        let active = self.has_overrides();
+        let result = {
+            let mut hooks = Hooks {
+                engine: &mut *self,
+                fiber: &mut *fiber,
+                span,
+                active,
+            };
+            cloner
+                .clone_value(v, &mut hooks)
+                .and_then(|copy| cloner.finish(&mut hooks).map(|()| copy))
         };
         // Copies made for a weak reference that no strong path reached: empty, and released
         // here (not dropped by Rust), so the weak reference reads `none`.

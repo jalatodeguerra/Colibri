@@ -418,7 +418,8 @@ do. Both limits end the call with an error and leave the `Vm` usable.
 
 `instruction_budget(steps)` limits the work of each entry from the host (`call`, `load_source`,
 `run_main`, each coroutine resumption of a `tick`): a step is a statement, a call, a loop
-iteration, or an element visited by a looping built-in. The count is approximate and belongs to
+iteration, or an element visited by a looping built-in or by printing, comparing, hashing or
+copying a value (past the first few). The count is approximate and belongs to
 the engine, so treat it as a bound ("this stops"), not as a measure. `set_instruction_budget`
 changes it later.
 

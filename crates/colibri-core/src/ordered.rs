@@ -15,11 +15,17 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use crate::compare::equal_or_give_up;
+use crate::compare::KeyLookup;
 use crate::value::Value;
 
 /// Hashing gives up (and returns a constant) below this nesting, which only costs speed.
 const MAX_HASH_DEPTH: u32 = 64;
+
+/// Hashing stops feeding the hasher after this many nodes (a constant of the value, so equal
+/// values still hash equally). Values that share their parts are cheap to build and, as a tree,
+/// huge; the hash of a key is computed with no engine to charge for the walk. Keys that differ
+/// only past this point collide, which costs speed and nothing else.
+const MAX_HASH_NODES: u32 = 4096;
 
 /// Compacts when more than this many tombstones exist and they outnumber live entries.
 const COMPACT_MIN: usize = 32;
@@ -28,6 +34,7 @@ const COMPACT_MIN: usize = 32;
 /// parts, class objects by identity. (The checker only lets hashable types be keys; anything
 /// else still hashes without panicking.)
 #[inline]
+#[cfg(test)]
 pub(crate) fn hash_value(v: &Value) -> u64 {
     hash_seeded(v, 0)
 }
@@ -124,7 +131,9 @@ pub fn set_table_seed(seed: u64) -> bool {
     TABLE_SEED.set(seed).is_ok()
 }
 
-#[inline]
+// Not inlined: `table_hash` is small enough to be inlined into every probe of a map, and stays
+// so only while this is a call.
+#[inline(never)]
 fn hash_seeded(v: &Value, seed: u64) -> u64 {
     // The commonest keys, without the walk over a value that aggregates need (same hash).
     match v {
@@ -140,21 +149,38 @@ fn hash_seeded(v: &Value, seed: u64) -> u64 {
             s.hash(&mut h);
             h.finish()
         }
-        _ => {
-            let mut h = KeyHasher { state: seed };
-            feed(v, &mut h, 0, &mut |_| None);
-            h.finish()
-        }
+        _ => hash_aggregate(v, seed),
     }
+}
+
+/// The hash of a key that is not an `int` or a `str`, kept out of line so that the two commonest
+/// kinds stay as small as they were.
+#[inline(never)]
+fn hash_aggregate(v: &Value, seed: u64) -> u64 {
+    let mut h = KeyHasher { state: seed };
+    feed(v, &mut h, 0, &mut 0, &mut |_| None);
+    h.finish()
+}
+
+/// [`hash_value`] and how many nodes it visited.
+pub(crate) fn hash_value_counted(v: &Value) -> (u64, u32) {
+    let mut h = KeyHasher::default();
+    let mut nodes = 0;
+    feed(v, &mut h, 0, &mut nodes, &mut |_| None);
+    (h.finish(), nodes)
 }
 
 /// [`hash_value`], where `host` may give the hash of an object of a host class (at any depth)
 /// in place of its handle. Used for the `hash()` that scripts see: an object that a host class
 /// compares by its own `==` must hash by what that `==` looks at.
-pub(crate) fn hash_value_with(v: &Value, host: &mut dyn FnMut(&Value) -> Option<u64>) -> u64 {
+pub(crate) fn hash_value_with(
+    v: &Value,
+    host: &mut dyn FnMut(&Value) -> Option<u64>,
+) -> (u64, u32) {
     let mut h = KeyHasher::default();
-    feed(v, &mut h, 0, host);
-    h.finish()
+    let mut nodes = 0;
+    feed(v, &mut h, 0, &mut nodes, host);
+    (h.finish(), nodes)
 }
 
 /// The hasher of keys. Keys are small (integers, short strings, tuples of them), so SipHash's
@@ -267,13 +293,21 @@ impl Hasher for KeyHasher {
     }
 }
 
-fn feed(v: &Value, h: &mut KeyHasher, depth: u32, host: &mut dyn FnMut(&Value) -> Option<u64>) {
-    if depth > MAX_HASH_DEPTH {
-        return;
-    }
+fn feed(
+    v: &Value,
+    h: &mut KeyHasher,
+    depth: u32,
+    nodes: &mut u32,
+    host: &mut dyn FnMut(&Value) -> Option<u64>,
+) {
     if let Value::SomeObj(_) = v {
-        // Hashes as the boxed `some(obj)` it stands for.
-        return feed(&v.unsugar(), h, depth, host);
+        // Hashes as the boxed `some(obj)` it stands for, and counts as its nodes do (an equal
+        // value in the other form must stop feeding at the same point).
+        return feed(&v.unsugar(), h, depth, nodes, host);
+    }
+    *nodes = nodes.saturating_add(1);
+    if depth > MAX_HASH_DEPTH || *nodes > MAX_HASH_NODES {
+        return;
     }
     std::mem::discriminant(v).hash(h);
     match v {
@@ -299,15 +333,21 @@ fn feed(v: &Value, h: &mut KeyHasher, depth: u32, host: &mut dyn FnMut(&Value) -
         Value::Char(c) => c.hash(h),
         Value::Str(s) => s.hash(h),
         Value::Bytes(b) => b.hash(h),
-        Value::Tuple(items) => items.iter().for_each(|x| feed(x, h, depth + 1, host)),
+        Value::Tuple(items) => items
+            .iter()
+            .for_each(|x| feed(x, h, depth + 1, nodes, host)),
         Value::Struct(s) => {
             s.ty.hash(h);
-            s.fields.iter().for_each(|x| feed(x, h, depth + 1, host));
+            s.fields
+                .iter()
+                .for_each(|x| feed(x, h, depth + 1, nodes, host));
         }
         Value::Enum(e) => {
             e.ty.hash(h);
             e.variant.hash(h);
-            e.payload.iter().for_each(|x| feed(x, h, depth + 1, host));
+            e.payload
+                .iter()
+                .for_each(|x| feed(x, h, depth + 1, nodes, host));
         }
         Value::Obj(rc) => (Rc::as_ptr(rc) as usize).hash(h),
         Value::SomeObj(_) => unreachable!("unsugared above"),
@@ -315,7 +355,7 @@ fn feed(v: &Value, h: &mut KeyHasher, depth: u32, host: &mut dyn FnMut(&Value) -
             Some(own) => own.hash(h),
             None => (r.index, r.generation).hash(h),
         },
-        Value::Dyn(d) => feed(&d.val, h, depth + 1, host),
+        Value::Dyn(d) => feed(&d.val, h, depth + 1, nodes, host),
         Value::List(l) => l.len().hash(h),
         Value::Map(m) => m.len().hash(h),
         Value::Set(s) => s.len().hash(h),
@@ -434,7 +474,10 @@ impl OrderedMap {
     /// The position of the entry for `key`, or the index slot where it would be inserted.
     #[inline]
     fn probe(&self, hash: u64, key: &Value) -> Result<usize, usize> {
-        self.probe_with(hash, |k| equal_or_give_up(k, key))
+        let lookup = KeyLookup::new();
+        let found = self.probe_with(hash, |k| lookup.equal(k, key));
+        lookup.done();
+        found
     }
 
     /// [`OrderedMap::probe`] with the comparison of a stored key given by the caller.
@@ -695,6 +738,32 @@ mod tests {
         Value::Int(i)
     }
 
+    /// The hash stops feeding after a number of nodes; `some(obj)` in its short form must count
+    /// as the boxed form does, or two equal keys would stop at different points.
+    #[test]
+    fn equal_keys_stop_hashing_at_the_same_node_in_either_form_of_some_obj() {
+        use colibri_check::types::TypeId;
+        let obj = crate::value::ClassObj::new(TypeId(3), vec![int(1)]);
+        // Marked released: a class object that is dropped otherwise is a bug the debug build says.
+        drop(obj.take_fields());
+        let key = |some: Value| {
+            let mut items: Vec<Value> = (0..i64::from(MAX_HASH_NODES) - 4).map(int).collect();
+            items.push(some);
+            items.push(int(5));
+            Value::tuple(items)
+        };
+        let short = key(Value::SomeObj(Rc::clone(&obj)));
+        let boxed = key(Value::option(Some(Value::Obj(Rc::clone(&obj)))));
+        assert_eq!(crate::compare::values_equal(&short, &boxed), Ok(true));
+        assert_eq!(hash_value(&short), hash_value(&boxed));
+        assert_eq!(table_hash(&short), table_hash(&boxed));
+        // The last element is fed in both: changing it changes the hash.
+        let mut other: Vec<Value> = (0..i64::from(MAX_HASH_NODES) - 4).map(int).collect();
+        other.push(Value::SomeObj(Rc::clone(&obj)));
+        other.push(int(6));
+        assert_ne!(hash_value(&short), hash_value(&Value::tuple(other)));
+    }
+
     #[test]
     fn tables_hash_with_a_seed_and_scripts_hash_without_one() {
         let keys = [int(1), string("a"), Value::tuple(vec![int(1), int(2)])];
@@ -703,7 +772,7 @@ mod tests {
             // hash `x.hash()` gives, which is the same on every run.
             assert_eq!(table_hash(k), table_hash(k));
             assert_ne!(table_hash(k), hash_value(k));
-            assert_eq!(hash_value(k), hash_value_with(k, &mut |_| None));
+            assert_eq!(hash_value(k), hash_value_with(k, &mut |_| None).0);
         }
         // The seed is fixed once it has been used.
         assert!(!set_table_seed(1));
