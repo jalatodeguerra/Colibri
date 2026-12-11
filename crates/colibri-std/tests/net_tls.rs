@@ -308,6 +308,90 @@ fn main() -> Result[()] {
     drain.join().unwrap();
 }
 
+/// `set_insecure` belongs to its `TlsClient`: another one, made before or after, still checks.
+#[test]
+fn insecure_is_a_setting_of_one_client_only() {
+    let (addr, server) = tls_server(server_config(ROGUE, ROGUE_KEY), |mut s| {
+        let mut reader = BufReader::new(&mut s);
+        let got = line(&mut reader);
+        s.write_all(format!("echo {got}\n").as_bytes()).unwrap();
+        s.conn.send_close_notify();
+        s.flush().unwrap();
+        read_to_close(s.sock);
+    });
+    let sink = TcpListener::bind("127.0.0.1:0").unwrap();
+    let sink_addr = sink.local_addr().unwrap().to_string();
+    let drain = thread::spawn(move || {
+        // The attempts of the clients that check: each is refused at the certificate.
+        for _ in 0..2 {
+            let (tcp, _) = sink.accept().unwrap();
+            with_timeouts(&tcp);
+            let mut s = StreamOwned::new(
+                ServerConnection::new(server_config(ROGUE, ROGUE_KEY)).unwrap(),
+                tcp,
+            );
+            let mut b = [0u8; 1];
+            let _ = s.read(&mut b);
+            read_to_close(s.sock);
+        }
+    });
+    let out = script(
+        &addr,
+        &r#"
+fn main() -> Result[()] {
+    let before = net.tls_client()
+    let lax = net.tls_client()
+    lax.set_insecure(true)
+    let after = net.tls_client()
+    for cfg in [before, after] {
+        match net.connect_tls("@SINK@", cfg) {
+            ok(_) => print("accepted")
+            err(e) => print("refused: {e.message().contains("unknown CA")}")
+        }
+    }
+    let c = net.connect_tls("@ADDR@", lax)?
+    c.write("hi\n")?
+    print(c.read_line()?)
+    c.close()
+    return ok(())
+}
+"#
+        .replace("@SINK@", &sink_addr),
+    );
+    assert_eq!(out, "refused: true\nrefused: true\nsome(\"echo hi\")\n");
+    server.join().unwrap();
+    drain.join().unwrap();
+}
+
+/// `handshake` on a connection without TLS is an error: a program that meant to use TLS (and
+/// listened with `listen` instead of `listen_tls`, say) finds out.
+#[test]
+fn handshake_on_a_plain_connection_is_an_error() {
+    let out = script(
+        "",
+        r#"
+fn main() -> Result[()] {
+    let l = net.listen("127.0.0.1:0")?
+    let c = net.connect(l.addr())?
+    let s = l.accept()?
+    print(c.is_tls())
+    match s.handshake() {
+        ok(_) => print("ok")
+        err(e) => print(describe(e))
+    }
+    c.close()
+    s.close()
+    l.close()
+    return ok(())
+}
+"#,
+    );
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "false", "{out}");
+    assert!(lines[1].starts_with("Other: "), "{out}");
+    assert!(lines[1].contains("does not run TLS"), "{out}");
+}
+
 #[test]
 fn starttls_upgrades_a_plain_connection_and_names_the_server() {
     // A tiny protocol: the server greets in the clear, the client asks for TLS, the server

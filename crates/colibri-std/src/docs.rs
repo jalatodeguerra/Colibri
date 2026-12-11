@@ -1430,7 +1430,7 @@ const NET: Table = &[
     ),
     (
         "Conn.handshake",
-        "Waits until the TLS handshake of this connection is done, or says why it failed. A connection from `connect_tls` has done it already. One from a `listen_tls` listener does it on its first read or write, so that a client that connects and says nothing holds up nothing; call this to do it now, for example to see a bad client before serving it. A plain connection has nothing to do and succeeds.",
+        "Waits until the TLS handshake of this connection is done, or says why it failed. A connection from `connect_tls` has done it already. One from a `listen_tls` listener does it on its first read or write, so that a client that connects and says nothing holds up nothing; call this to do it now, for example to see a bad client before serving it. On a connection that does not run TLS it is an error (`Error.Other`), so that a program that meant to use TLS finds out; `is_tls` tells the two apart.",
     ),
     (
         "Conn.is_tls",
@@ -1511,7 +1511,7 @@ const NET: Table = &[
     ),
     (
         "tls_server_files",
-        "Like `tls_server`, reading the certificate chain and key from files; `TlsServer.reload` reads them again. Needs the `fs` capability.",
+        "Like `tls_server`, reading the certificate chain and key from files; `TlsServer.reload` reads them again.",
     ),
     (
         "connect_tls",
