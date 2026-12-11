@@ -892,9 +892,9 @@ fn a_flood_of_pings_does_not_keep_a_receive_from_timing_out() {
     peer.join().unwrap();
 }
 
-/// A script whose socket has a write stuck behind a peer that reads nothing (a 32 MB message in
-/// another coroutine) and then ends the connection with `ending`, under a close timeout of half a
-/// second. The peer reads nothing until the script calls `release()` (or `LIMIT` passes) and
+/// A script whose socket has a write stuck behind a peer that reads nothing (a 64 MB message in
+/// another coroutine: more than the buffers of a loopback connection hold on any system) and then
+/// ends the connection with `ending`, under a close timeout of half a second. The peer reads nothing until the script calls `release()` (or `LIMIT` passes) and
 /// says which came first. `first` is what the peer sends with the handshake.
 fn close_behind_a_stuck_write(first: Vec<u8>, ending: &str) -> (String, bool) {
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -931,7 +931,7 @@ fn main() -> Result[()] {{
     o.set_close_timeout(0.5)
     let ws = websocket.connect_with("ws://{addr}/", o)?
     let started = Started {{ yes: false }}
-    let co = go stuck(ws, str.repeat("0123456789", 3200000).to_bytes(), started)
+    let co = go stuck(ws, str.repeat("0123456789", 6400000).to_bytes(), started)
     // The coroutine runs from here to the point where its write waits for the peer.
     while !started.yes {{
         wait(0.0)
@@ -1020,7 +1020,7 @@ fn main() -> Result[()] {{
     o.set_close_timeout(60.0)
     let ws = websocket.connect_with("ws://{addr}/", o)?
     let writing = Started {{ yes: false }}
-    let co = go stuck(ws, str.repeat("0123456789", 3200000).to_bytes(), writing)
+    let co = go stuck(ws, str.repeat("0123456789", 6400000).to_bytes(), writing)
     while !writing.yes {{
         wait(0.0)
     }}
