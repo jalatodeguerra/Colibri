@@ -470,10 +470,10 @@ impl Socket {
         while reason.len() > 123 {
             reason.pop();
         }
-        if self
+        let sent = self
             .send_close(cx, fault.code, &reason, self.close_limit())
-            .is_ok()
-        {
+            .is_ok();
+        if sent {
             let _ = self.conn.sh.end_writing(cx);
         } else {
             // The close frame did not go out in time (a peer that reads nothing): the
@@ -486,10 +486,15 @@ impl Socket {
             _ => Kind::Protocol,
         };
         kind.error(format!(
-            "`{}` broke the WebSocket protocol: {} (close code {} sent; the connection is finished)",
+            "`{}` broke the WebSocket protocol: {} (close code {} {}; the connection is finished)",
             self.peer(),
             fault.why,
-            fault.code
+            fault.code,
+            if sent {
+                "sent"
+            } else {
+                "not sent: the peer did not take it within the close timeout"
+            }
         ))
     }
 
@@ -1301,6 +1306,18 @@ fn accept(cx: &mut Ctx, conn: Conn, settings: &Settings) -> Result<Socket, Typed
             &conn,
             "400 Bad Request",
             "a WebSocket request is `GET <target> HTTP/1.1`",
+            false,
+        ));
+    }
+    // What follows the head is read as the client's frames: a body would be taken for them.
+    if head.get("transfer-encoding").is_some()
+        || head.get("content-length").is_some_and(|v| v.trim() != "0")
+    {
+        return Err(refuse(
+            cx,
+            &conn,
+            "400 Bad Request",
+            "a WebSocket upgrade request has no body",
             false,
         ));
     }

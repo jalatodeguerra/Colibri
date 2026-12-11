@@ -1535,15 +1535,15 @@ const WEBSOCKET: Table = &[
     ),
     (
         "Error.Protocol",
-        "The peer broke the protocol: a reserved bit or opcode, a control frame that is long or fragmented, a length that is not in its shortest form, a frame masked the wrong way (a client's must be masked and a server's must not), a continuation with no message begun, a new message inside one, a close frame with a code that cannot be sent. The close frame with code 1002 was sent and the connection is finished.",
+        "The peer broke the protocol: a reserved bit or opcode, a control frame that is long or fragmented, a length that is not in its shortest form, a frame masked the wrong way (a client's must be masked and a server's must not), a continuation with no message begun, a new message inside one, a close frame with a code that cannot be sent. The close frame with code 1002 was sent (within the close timeout: the message says when the peer did not take it) and the connection is finished.",
     ),
     (
         "Error.TooBig",
-        "A frame or a message went over the limit (`set_max_frame`, `set_max_message`). A frame that is over is refused as soon as its header says so, before its payload is waited for. The close frame with code 1009 was sent and the connection is finished.",
+        "A frame or a message went over the limit (`set_max_frame`, `set_max_message`). A frame that is over is refused as soon as its header says so, before its payload is waited for. The close frame with code 1009 was sent (within the close timeout: the message says when the peer did not take it) and the connection is finished.",
     ),
     (
         "Error.InvalidUtf8",
-        "A text message, or the reason of a close frame, was not UTF-8, detected at the first bad byte. The close frame with code 1007 was sent and the connection is finished.",
+        "A text message, or the reason of a close frame, was not UTF-8, detected at the first bad byte. The close frame with code 1007 was sent (within the close timeout: the message says when the peer did not take it) and the connection is finished.",
     ),
     (
         "Error.Closed",

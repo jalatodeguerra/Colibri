@@ -977,6 +977,7 @@ fn the_close_frame_of_a_failure_is_given_up_after_the_close_timeout() {
     );
     let lines: Vec<&str> = out.lines().collect();
     assert!(lines[0].starts_with("websocket.Protocol: "), "{out}");
+    assert!(lines[0].contains("close code 1002 not sent"), "{out}");
     assert!(lines[1].starts_with("big: net."), "{out}");
     assert!(released, "the failure waited for the peer to read: {out}");
 }
@@ -1169,6 +1170,18 @@ fn a_server_on_a_bare_connection_refuses_what_is_not_a_websocket_request() {
         (
             "HTTP/1.0",
             upgrade("Sec-WebSocket-Version: 13\r\n").replacen("HTTP/1.1", "HTTP/1.0", 1),
+            "400",
+            None,
+        ),
+        (
+            "a body",
+            upgrade("Sec-WebSocket-Version: 13\r\nContent-Length: 2\r\n") + "hi",
+            "400",
+            None,
+        ),
+        (
+            "a chunked body",
+            upgrade("Sec-WebSocket-Version: 13\r\nTransfer-Encoding: chunked\r\n") + "0\r\n\r\n",
             "400",
             None,
         ),
