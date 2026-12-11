@@ -153,8 +153,8 @@ fn main() {
     assert_eq!(w.out.text(), "main is over\ntick 1\ntick 2\ntick 3\n");
     // The ticker's three half-seconds were real time, slept by the driver.
     assert!(began.elapsed() >= Duration::from_millis(1400));
-    // And slept, not polled: a handful of turns, not thousands.
-    assert!(w.os.turns() < 20, "{} turns", w.os.turns());
+    // And slept, not polled: a few turns (the timer's three, and the start), not thousands.
+    assert!((3..20).contains(&w.os.turns()), "{} turns", w.os.turns());
 }
 
 #[test]
@@ -171,10 +171,12 @@ fn main() {
     vm.run_main().unwrap();
     // `main` returned and the driver has not started.
     assert!(vm.main_loop_taken());
-    assert_eq!(w.os.turns(), 0);
+    assert_eq!(w.os.steps(), 0);
     assert_eq!(w.out.text(), "main goes on after open_window\n");
     vm.run_event_loop().unwrap();
     assert!(!vm.main_loop_taken());
+    // The driver ran, in place of the loop.
+    assert!(w.os.steps() >= 1);
 }
 
 #[test]

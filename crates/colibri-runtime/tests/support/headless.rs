@@ -52,11 +52,16 @@ impl Proxy {
 /// woken fails the test with an error instead of hanging it.
 pub const PATIENCE: Duration = Duration::from_secs(30);
 
+/// How long a loop may run in all: a program that never ends (a mutated runtime that does not tick)
+/// fails the test with an error instead of hanging it.
+pub const RUN_LIMIT: Duration = Duration::from_secs(40);
+
 /// The loop. Clone it to read the counters from outside.
 #[derive(Clone)]
 pub struct OsLoop {
     queue: Arc<Queue>,
     turns: Arc<AtomicUsize>,
+    steps: Arc<AtomicUsize>,
     wakes: Arc<AtomicUsize>,
     sleeping: Arc<AtomicUsize>,
     patience: Duration,
@@ -67,6 +72,7 @@ impl OsLoop {
         OsLoop {
             queue: Arc::default(),
             turns: Arc::default(),
+            steps: Arc::default(),
             wakes: Arc::default(),
             sleeping: Arc::default(),
             patience: PATIENCE,
@@ -88,6 +94,11 @@ impl OsLoop {
     /// How many times the loop woke up and stepped.
     pub fn turns(&self) -> usize {
         self.turns.load(Ordering::SeqCst)
+    }
+
+    /// How many times the driver asked the runtime for a step.
+    pub fn steps(&self) -> usize {
+        self.steps.load(Ordering::SeqCst)
     }
 
     /// How many times the loop went to sleep (waiting with nothing queued).
@@ -135,7 +146,14 @@ impl OsLoop {
     ) -> Result<(), colibri::Error> {
         let proxy = self.proxy();
         main_loop.set_waker(colibri::Waker::new(move || proxy.send(Event::Wake)));
+        let began = Instant::now();
         loop {
+            if began.elapsed() > RUN_LIMIT {
+                return Err(colibri::Error::Internal(
+                    "the loop ran for too long: the program did not end".to_string(),
+                ));
+            }
+            self.steps.fetch_add(1, Ordering::SeqCst);
             let timeout = match main_loop.step()? {
                 colibri::Step::Done if !stay_open => return Ok(()),
                 colibri::Step::Done => None,
@@ -167,7 +185,13 @@ impl OsLoop {
     ) -> Result<(), colibri::Failed> {
         let proxy = self.proxy();
         remote.set_waker(colibri::Waker::new(move || proxy.send(Event::Wake)))?;
+        let began = Instant::now();
         loop {
+            assert!(
+                began.elapsed() <= RUN_LIMIT,
+                "the loop ran for too long: the program did not end"
+            );
+            self.steps.fetch_add(1, Ordering::SeqCst);
             let timeout = match remote.step()? {
                 colibri::Step::Done if !stay_open => return Ok(()),
                 colibri::Step::Done => None,

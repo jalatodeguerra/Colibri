@@ -580,7 +580,7 @@ fn reload_under(call: &str) {
     let w = World::new(&format!("hl-watch-{call}"));
     let program = |tag: &str, extra: &str| {
         format!(
-            "import headless\n\nlet mut n = 0\n\nfn tag() -> str => \"{tag}\"\n\nfn ticker() {{\n    while true {{\n        n = n + 1\n        print(\"{{tag()}} {{n}}\")\n        wait_real(0.05)\n    }}\n}}\n{extra}\nfn main() {{\n    go ticker()\n    headless.{call}(true, fn(k: str) {{}})\n}}\n"
+            "import headless\n\nlet mut n = 0\n\nfn tag() -> str => \"{tag}\"\n\nfn ticker() {{\n    while true {{\n        n = n + 1\n        print(\"{{tag()}} {{n}}\")\n        wait_real(0.05)\n    }}\n}}\n{extra}\nfn check() {{\n    wait_real(0.2)\n    print(\"driver {{headless.sleeps() > 0}}\")\n}}\n\nfn main() {{\n    go ticker()\n    go check()\n    headless.{call}(true, fn(k: str) {{}})\n}}\n"
         )
     };
     let dir = package(&w, &program("one", ""));
@@ -593,6 +593,8 @@ fn reload_under(call: &str) {
         line.strip_prefix(&format!("{tag} "))?.parse().ok()
     };
     p.until("the first ticks", |l| number(l, "one") == Some(2));
+    // The loop is the binding's: its OS loop went to sleep (the normal loop never does).
+    p.line("driver true");
     // A body edit: patched into the running program while the binding's loop runs.
     let edit = |text: String| {
         let tmp = dir.join("main.saving");
