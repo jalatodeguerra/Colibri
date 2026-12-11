@@ -8,7 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-colibri-runtime = { path = "../../crates/colibri-runtime" }
+colibri-runtime = { version = "0.1.0", path = "../../crates/colibri-runtime" }
 
 [lints]
 workspace = true

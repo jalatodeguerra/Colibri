@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-colibri-syntax = { path = "../colibri-syntax" }
+colibri-syntax = { version = "0.1.0", path = "../colibri-syntax" }
 
 [lints]
 workspace = true

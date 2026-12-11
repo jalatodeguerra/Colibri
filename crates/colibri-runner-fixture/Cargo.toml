@@ -8,11 +8,11 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-colibri-lang = { path = "../colibri-cli" }
-colibri-runtime = { path = "../colibri-runtime" }
+colibri-lang = { version = "0.1.0", path = "../colibri-cli" }
+colibri-runtime = { version = "0.1.0", path = "../colibri-runtime" }
 # `colibri-under-test` is the real `main.rs` of `colibri`, built here so the tests of delegation
 # can start it with the fixture's `CARGO_BIN_EXE_*` paths in hand.
-colibri-lsp = { path = "../colibri-lsp" }
+colibri-lsp = { version = "0.1.0", path = "../colibri-lsp" }
 clap = { workspace = true }
 mimalloc = { workspace = true }
 

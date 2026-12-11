@@ -7,11 +7,11 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-colibri-syntax = { path = "../colibri-syntax" }
-colibri-check = { path = "../colibri-check" }
-colibri-core = { path = "../colibri-core" }
-colibri-vm = { path = "../colibri-vm" }
-colibri-bind = { path = "../colibri-bind" }
+colibri-syntax = { version = "0.1.0", path = "../colibri-syntax" }
+colibri-check = { version = "0.1.0", path = "../colibri-check" }
+colibri-core = { version = "0.1.0", path = "../colibri-core" }
+colibri-vm = { version = "0.1.0", path = "../colibri-vm" }
+colibri-bind = { version = "0.1.0", path = "../colibri-bind" }
 ariadne = { workspace = true }
 
 [features]
@@ -25,7 +25,7 @@ native = ["colibri-vm/native"]
 native-test-env = ["native", "colibri-vm/native-test-env"]
 
 [dev-dependencies]
-colibri-ffi-testlib = { path = "../colibri-ffi-testlib" }
+colibri-ffi-testlib = { version = "0.1.0", path = "../colibri-ffi-testlib" }
 
 [lints]
 workspace = true

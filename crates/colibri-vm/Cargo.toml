@@ -8,10 +8,10 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-colibri-syntax = { path = "../colibri-syntax" }
-colibri-check = { path = "../colibri-check" }
-colibri-core = { path = "../colibri-core" }
-colibri-ffi = { path = "../colibri-ffi", optional = true }
+colibri-syntax = { version = "0.1.0", path = "../colibri-syntax" }
+colibri-check = { version = "0.1.0", path = "../colibri-check" }
+colibri-core = { version = "0.1.0", path = "../colibri-core" }
+colibri-ffi = { version = "0.1.0", path = "../colibri-ffi", optional = true }
 
 # Native stacks for host functions that a coroutine calls (`stacks`). corosensei has no
 # wasm32 target: on the web a host function cannot suspend.

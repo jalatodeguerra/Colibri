@@ -205,6 +205,61 @@ jobs:
           setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-core --lib mem::
           setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-runtime --lib --test channels
 
+  # AddressSanitizer on the native tier. The `sanitizers` job builds `colibri-vm` without the
+  # `native` feature, so `cfg(native_tier)` is unset there and `tests/native.rs` compiles to nothing.
+  # This job turns the feature on (`native-test-env` also lets the suites read
+  # `COLIBRI_TEST_NATIVE=always`), so the helpers and the driver run under real JIT entry. The
+  # generated machine code itself is not instrumented. Its own job, not a step of `sanitizers`:
+  # `tests/native.rs` alone takes about 7 minutes in debug under ASan, and the second build of
+  # `std` and Cranelift adds more.
+  # The job fails if one of its four suites prints `running 0 tests` (see the last lines of the step).
+  # Not here: `colibri-runtime`'s `native_diff` is a single test over the mutated golden programs,
+  # runs 24 minutes in debug under ASan (too long for this job); the `native` job runs it.
+  sanitizers-native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-02
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sanitizers-native
+      - name: AddressSanitizer on the native tier (colibri-vm)
+        env:
+          RUSTFLAGS: "-Z sanitizer=address"
+          COLIBRI_TEST_NATIVE: always
+          # Fake stacks off, as in `sanitizers` (`detect_stack_use_after_return=0`).
+          ASAN_OPTIONS: "detect_leaks=0,detect_stack_use_after_return=0"
+        run: |
+          # `corosensei/sanitizer` turns on corosensei's ASan fiber annotations
+          # (`__sanitizer_start_switch_fiber`), off by default. Without them ASan misreads the
+          # coroutine stack switch: `native::mut_self_and_mutex_with_scalar_r0_writeback_matches_interpreter`
+          # (`Machine::mutex_copy` walks a coroutine stack) stops on a false stack-buffer-underflow
+          # in `__asan_memcpy` under `corosensei::util::decode_val`.
+          set -o pipefail
+          setarch x86_64 -R cargo test -Z build-std --target x86_64-unknown-linux-gnu -p colibri-vm --features native-test-env,corosensei/sanitizer --lib --test native --test native_boxed --test native_diff 2>&1 | tee vm.log
+          # Without the `native` feature a suite compiles to `running 0 tests` and passes. All four
+          # suites (lib, native, native_boxed, native_diff) must have run something.
+          n=$(grep -c '^running [1-9]' vm.log || true)
+          zero=$(grep -c '^running 0 tests' vm.log || true)
+          echo "suites that ran tests: $n of 4 (suites with none: $zero)"
+          [ "$n" -eq 4 ] && [ "$zero" -eq 0 ]
+
+  # Supply chain: advisories (RustSec), bans, licenses and sources, as `deny.toml` sets them.
+  # The action runs `cargo deny` itself and fetches the advisory database. Pinned by commit
+  # (v2.1.5); its `cargo-deny` version is the one the release bundles.
+  deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories bans licenses sources
+
   # The web runner (`colibri.wasm`, `colibri.js`): built for the web and run in node, on a fake
   # `requestAnimationFrame` and `setTimeout` with a virtual clock, with golden programs from
   # packs. `crates/colibri-web/js/test/run.mjs` says what it checks.

@@ -7,8 +7,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-colibri-runtime = { path = "../colibri-runtime", default-features = false }
-colibri-std = { path = "../colibri-std" }
+colibri-runtime = { version = "0.1.0", path = "../colibri-runtime", default-features = false }
+colibri-std = { version = "0.1.0", path = "../colibri-std" }
 serde_json = { workspace = true }
 
 [lints]
