@@ -145,7 +145,7 @@ impl OsLoop {
         mut on_key: impl FnMut(&mut colibri::MainLoop<'_>, String) -> Result<(), colibri::Error>,
     ) -> Result<(), colibri::Error> {
         let proxy = self.proxy();
-        main_loop.set_waker(colibri::Waker::new(move || proxy.send(Event::Wake)));
+        main_loop.set_waker(colibri::LoopWaker::new(move || proxy.send(Event::Wake)));
         let began = Instant::now();
         loop {
             if began.elapsed() > RUN_LIMIT {
@@ -184,7 +184,7 @@ impl OsLoop {
         mut on_key: impl FnMut(&colibri::RemoteLoop, String) -> Result<(), colibri::Failed>,
     ) -> Result<(), colibri::Error> {
         let proxy = self.proxy();
-        remote.set_waker(colibri::Waker::new(move || proxy.send(Event::Wake)))?;
+        remote.set_waker(colibri::LoopWaker::new(move || proxy.send(Event::Wake)))?;
         let began = Instant::now();
         loop {
             assert!(

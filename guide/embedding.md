@@ -643,7 +643,7 @@ until every coroutine has finished, as `colibri run` does.
 
 A host whose own loop must be the main thread's (a window system) has a third way: `vm.run_main_loop`
 (or a binding's `Ctx::take_main_loop`) hands the thread to a driver with a `MainLoop`, whose `step`
-is one turn of `run_event_loop` and whose `Waker` tells the driver's loop when something is due
+is one turn of `run_event_loop` and whose `LoopWaker` tells the driver's loop when something is due
 early, so it sleeps instead of polling. See [A window system that owns the main
 thread](rust-bindings.md#a-window-system-that-owns-the-main-thread).
 

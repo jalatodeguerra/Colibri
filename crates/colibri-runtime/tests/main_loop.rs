@@ -994,7 +994,7 @@ fn the_waker_is_gone_when_the_driver_returns() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = Arc::clone(&calls);
     vm.run_main_loop(move |ml| {
-        ml.set_waker(colibri::Waker::new(move || {
+        ml.set_waker(colibri::LoopWaker::new(move || {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }));
         Ok(())

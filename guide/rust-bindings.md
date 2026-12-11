@@ -243,7 +243,7 @@ the loop over, and `colibri` runs the program from inside it. A host function ca
   until it is woken). `Step::Done(timeout)` says that no coroutine has anything left to do; a
   headless driver returns, and a window that stays open goes on and sleeps for at most `timeout`
   (`None` except under `--watch`, where `step` is also where an edit is seen).
-- The driver gives the `MainLoop` a `Waker` with `set_waker`. The runtime calls it, from
+- The driver gives the `MainLoop` a `LoopWaker` with `set_waker`. The runtime calls it, from
   whichever thread has news, whenever work becomes due before the timeout it gave: a background
   operation ended (`run_async`), a socket became ready, a thread task sent on a channel or
   finished, a signal arrived, a cancel was requested. It is a closure that wakes the window
@@ -312,7 +312,7 @@ fn drive(
     main_loop: &mut colibri::MainLoop<'_>,
 ) -> Result<(), colibri::Error> {
     let waker = os.clone();
-    main_loop.set_waker(colibri::Waker::new(move || waker.send(Event::Wake)));
+    main_loop.set_waker(colibri::LoopWaker::new(move || waker.send(Event::Wake)));
     loop {
         let timeout = match main_loop.step()? {
             colibri::Step::Wait(timeout) => timeout,

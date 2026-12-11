@@ -10,7 +10,7 @@
 //! [`MainLoop::step`]: the same turn the event loop makes (cancellation, reload under
 //! `colibri run --watch`, one tick, the time to the next one), so that the program behaves as
 //! under the normal loop. The `MainLoop` tells the driver's own loop, through the driver's
-//! [`Waker`], whenever something becomes due earlier than the driver's sleep: that is what
+//! [`LoopWaker`], whenever something becomes due earlier than the driver's sleep: that is what
 //! keeps the program from being polled.
 
 use std::sync::Arc;
@@ -34,7 +34,7 @@ pub(crate) type Driver = Box<dyn FnOnce(&mut MainLoop<'_>) -> Result<(), Error>>
 /// the time the driver was told to sleep for: a background operation completed (`run_async`),
 /// a socket became ready, a thread task sent on a channel, a signal arrived, a cancel was
 /// requested. A binding makes it from what wakes its OS loop (for winit, a clone of the
-/// `EventLoopProxy`: `Waker::new(move || { let _ = proxy.send_event(Wake); })`).
+/// `EventLoopProxy`: `LoopWaker::new(move || { let _ = proxy.send_event(Wake); })`).
 ///
 /// A wake is only a reason to look: it may come when there is nothing to do (the work was
 /// already seen), and it may come while the driver is not asleep, so the driver's loop must
@@ -46,12 +46,12 @@ pub(crate) type Driver = Box<dyn FnOnce(&mut MainLoop<'_>) -> Result<(), Error>>
 /// operation that could not start a thread ends there). So it must not take a lock that the
 /// driver holds while it steps.
 #[derive(Clone)]
-pub struct Waker(Arc<dyn Fn() + Send + Sync>);
+pub struct LoopWaker(Arc<dyn Fn() + Send + Sync>);
 
-impl Waker {
+impl LoopWaker {
     /// A waker that calls `wake`, on whatever thread has the news.
-    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Waker {
-        Waker(Arc::new(wake))
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> LoopWaker {
+        LoopWaker(Arc::new(wake))
     }
 
     /// Tells the driver's loop to look.
@@ -60,9 +60,9 @@ impl Waker {
     }
 }
 
-impl std::fmt::Debug for Waker {
+impl std::fmt::Debug for LoopWaker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Waker")
+        f.write_str("LoopWaker")
     }
 }
 
@@ -72,7 +72,7 @@ pub enum Step {
     /// Nothing is left that a tick could move: no coroutine is alive, or each waits for an event
     /// that only code that is not running can cause. Under the normal loop the program ends
     /// here. A headless driver returns. A driver that keeps a window open goes on with its own
-    /// loop, and the [`Waker`] (and its own events) tell it when to [`MainLoop::step`] again;
+    /// loop, and the [`LoopWaker`] (and its own events) tell it when to [`MainLoop::step`] again;
     /// it sleeps for at most the time given, which is `Some` under `colibri run --watch`: the
     /// files are looked at in `step`, so a window whose program only reacts to its events still
     /// sees an edit.
@@ -278,7 +278,7 @@ impl RemoteLoop {
     }
 
     /// [`MainLoop::set_waker`].
-    pub fn set_waker(&self, waker: Waker) -> Result<(), Failed> {
+    pub fn set_waker(&self, waker: LoopWaker) -> Result<(), Failed> {
         self.with(move |main_loop| main_loop.set_waker(waker))
     }
 }
@@ -378,7 +378,7 @@ impl MainLoop<'_> {
     /// a cancel; under `--watch` it first reloads the program if its files changed; it ticks with
     /// the time since the last `step`; and it says how long the driver may sleep
     /// ([`Step`]). A panic of a coroutine is the error. Call it whenever the driver's loop
-    /// wakes up, whether the [`Waker`], the timeout or an event of its own woke it, and again
+    /// wakes up, whether the [`LoopWaker`], the timeout or an event of its own woke it, and again
     /// after running Colibri code of its own (a callback may start a coroutine or a timer).
     pub fn step(&mut self) -> Result<Step, Error> {
         let vm = &mut *self.vm;
@@ -420,11 +420,11 @@ impl MainLoop<'_> {
         })))
     }
 
-    /// Gives the runtime the [`Waker`] to trigger. From now on, whichever thread has news for the
-    /// scheduler (see [`Waker`]) calls it right after. Set it before the first `step`, and
+    /// Gives the runtime the [`LoopWaker`] to trigger. From now on, whichever thread has news for the
+    /// scheduler (see [`LoopWaker`]) calls it right after. Set it before the first `step`, and
     /// before sleeping: a wake that arrives earlier is not lost, since `step` looks at
     /// everything, but the driver does not hear of it. It is removed when the driver returns.
-    pub fn set_waker(&mut self, waker: Waker) {
+    pub fn set_waker(&mut self, waker: LoopWaker) {
         self.waker_set = true;
         self.vm
             .engine
