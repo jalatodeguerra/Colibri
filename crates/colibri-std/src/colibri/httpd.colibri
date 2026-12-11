@@ -32,6 +32,7 @@ import std.net
 import std.regex
 import std.str
 import std.time
+import std.websocket as ws
 
 /// A function that answers a request. An `err` becomes an error response: a `Failure` (see
 /// `fail`) gives its status, any other error gives 500.
@@ -220,6 +221,14 @@ pub enum Body {
     Data(Bytes)
     /// A body produced while it is sent. `length` is its size when that is known.
     Stream(write: fn(BodyWriter) -> Result[()], length: int?)
+    /// The switch to a WebSocket that `websocket` makes: status 101, and `on_open` runs on the
+    /// connection after the head is out. Made by `websocket` only.
+    Upgrade(
+        on_open: fn(ws.Socket) -> Result[()],
+        options: ws.Options,
+        protocol: str,
+        accept: str,
+    )
 }
 
 pub class Response {
@@ -393,6 +402,72 @@ pub fn stream(
     write: fn(BodyWriter) -> Result[()],
     length: int? = none,
 ) -> Response => typed(status, content_type, .Stream(write, length))
+
+/// Answers a WebSocket upgrade request: a handler returns `httpd.websocket(request, on_open)` for
+/// the request of a client that wants to speak WebSocket, and the server then switches the
+/// connection (so WebSocket and plain http share the port, and `wss` is what an https server
+/// speaks). `on_open` gets the `websocket.Socket` and runs, in a coroutine of the connection,
+/// until it returns: it is not under `handler_timeout`. When it returns, the socket is closed (code
+/// 1000, or 1011 if it failed), and `Server.stop` asks the peer to close with 1001, which ends the
+/// closure's reads with `none`.
+///
+/// A request that is not a valid upgrade gets an error response instead of the switch (405 for
+/// a method that is not GET, 426 with `Sec-WebSocket-Version: 13` for another version, 400 for
+/// anything else that is wrong). `options` are the `websocket.Options` for the socket: the
+/// subprotocols the server supports (the first one the client offered that is in the list is
+/// chosen), the limits on messages and frames, the close timeout. `origins`, when given, is the
+/// list of `Origin` values that may connect (`"https://example.com"`): a request with another
+/// `Origin` gets 403. Browsers always send `Origin`, and nothing stops a page of another site
+/// from opening a WebSocket to your server with the visitor's cookies, so a server that uses
+/// cookies for who the user is must set `origins`. A request with no `Origin` (not a browser)
+/// passes.
+pub fn websocket(
+    request: Request,
+    on_open: fn(ws.Socket) -> Result[()],
+    options: ws.Options? = none,
+    origins: List[str]? = none,
+) -> Response {
+    if request.method != "GET" {
+        return error_response(405, "a WebSocket upgrade is a GET request").header(
+            "Allow",
+            "GET",
+        )
+    }
+    if request.version != "HTTP/1.1" {
+        return error_response(400, "a WebSocket upgrade needs HTTP/1.1")
+    }
+    if let some(allowed) = origins {
+        if let some(origin) = request.header("origin") {
+            if !allowed.contains(origin) {
+                return error_response(403, "this origin may not open a WebSocket here")
+            }
+        }
+    }
+    let settings = options or ws.options()
+    let version = request.header("sec-websocket-version") or ""
+    if version != "" && version.trim() != "13" {
+        return error_response(426, "only WebSocket version 13 is spoken").header(
+            "Sec-WebSocket-Version",
+            "13",
+        )
+    }
+    let negotiated = ws.negotiate(
+        request.header("upgrade") or "",
+        request.header("connection") or "",
+        request.header("sec-websocket-key") or "",
+        version,
+        request.header("sec-websocket-protocol") or "",
+        settings,
+    )
+    return match negotiated {
+        ok(pair) => Response {
+            status: 101,
+            headers: Headers(),
+            body: .Upgrade(on_open, settings, pair.1, pair.0),
+        }
+        err(e) => error_response(400, e.message())
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Percent-decoding and the query
@@ -2001,7 +2076,16 @@ fn error_response(status: int, why: str) -> Response {
 /// that could split the response or that the server owns (RFC 9112 11.1, plan 2.6), or a
 /// stream with a negative length.
 fn response_fault(g: Grammar, response: Response) -> str? {
-    if response.status < 200 || response.status > 599 {
+    let upgrade = match response.body {
+        Upgrade(_, _, _, _) => true
+        _                   => false
+    }
+    if upgrade != (response.status == 101) {
+        return some(
+            "the status 101 goes with the body `Upgrade` (see `websocket`), and only with it",
+        )
+    }
+    if !upgrade && (response.status < 200 || response.status > 599) {
         return some("the status {response.status} is not between 200 and 599")
     }
     if let some(why) = body_fault(response) {
@@ -2042,10 +2126,11 @@ fn bodyless(status: int) -> bool => status < 200 || status == 204 || status == 3
 /// The size of a response's body in bytes.
 fn body_size(response: Response) -> int {
     return match response.body {
-        Empty        => 0
-        Text(s)      => s.len()
-        Data(b)      => b.len()
-        Stream(_, n) => n or 0
+        Empty               => 0
+        Text(s)             => s.len()
+        Data(b)             => b.len()
+        Stream(_, n)        => n or 0
+        Upgrade(_, _, _, _) => 0
     }
 }
 
@@ -2060,6 +2145,8 @@ enum Phase {
     Head
     Handler
     Writing
+    /// The connection speaks WebSocket: `stop` asks the peer to close (code 1001).
+    Upgraded
 }
 
 class ConnState {
@@ -2073,6 +2160,8 @@ class ConnState {
     group: CoGroup = CoGroup()
     /// The running handler and when it is out of time (0: no limit), for the sweeper.
     handler: Coroutine[Result[Response]]? = none
+    /// The WebSocket of an upgraded connection.
+    socket: ws.Socket? = none
     deadline: float = 0.0
     timed_out: bool = false
 }
@@ -2304,6 +2393,18 @@ fn run_connection(server: Server, state: ConnState, handler: Handler) {
 /// panic or a timeout of it is a value for the connection.
 fn call_handler(handler: Handler, request: Request) -> Result[Response] => handler(request)
 
+/// The closure of a WebSocket upgrade, in a coroutine of its own.
+fn call_upgrade(on_open: fn(ws.Socket) -> Result[()], socket: ws.Socket) -> Result[()] => on_open(
+    socket,
+)
+
+/// What `stop` does to a socket: asks the peer to close, which ends the handler's reads.
+fn farewell(state: ConnState) {
+    if let some(socket) = state.socket {
+        let _ = socket.close(1001, "going away")
+    }
+}
+
 /// The closure of a stream, in a coroutine of its own. It pauses once first, so that the writer
 /// has the handle of this coroutine (which a write after an error cancels) before the closure
 /// runs.
@@ -2444,6 +2545,13 @@ impl Server {
             if idle {
                 state.conn.close()
             }
+            let upgraded = match state.phase {
+                Upgraded => true
+                _        => false
+            }
+            if upgraded {
+                state.group.go(farewell(state))
+            }
         }
         self.slot_freed.emit()
         if self.serving {
@@ -2519,6 +2627,9 @@ impl Server {
         keep_alive_word: bool,
     ) -> Result[()] {
         let conn = state.conn
+        if let Upgrade(on_open, options, protocol, accept) = response.body {
+            return self.upgrade_body(state, what, response, on_open, options, protocol, accept)
+        }
         let head = StrBuilder()
         head.push("HTTP/1.1 {response.status} {reason(response.status)}\r\n")
         let mut has_date = false
@@ -2611,6 +2722,66 @@ impl Server {
             conn.write_bytes(data.slice(at, end))?
             at = end
         }
+        return ok(())
+    }
+
+    /// Sends the `101` head of a WebSocket upgrade and then runs `on_open` with the socket, on
+    /// the connection, until it returns. The closure is not under `handler_timeout` (a socket
+    /// lives as long as its conversation) and each write has `write_timeout`; reads have none
+    /// unless the closure sets one (`Socket.set_timeout`). When it returns the socket is closed
+    /// with code 1000 (1011 if it failed), and the connection ends. `stop` asks every open socket
+    /// to close with 1001.
+    fn upgrade_body(
+        self,
+        state: ConnState,
+        what: str,
+        response: Response,
+        on_open: fn(ws.Socket) -> Result[()],
+        options: ws.Options,
+        protocol: str,
+        accept: str,
+    ) -> Result[()] {
+        if self.stopping {
+            return err(error("httpd: the server is stopping"))
+        }
+        let conn = state.conn
+        let head = StrBuilder()
+        head.push("HTTP/1.1 101 Switching Protocols\r\n")
+        for (name, value) in response.headers.lines() {
+            let key = name.to_lower()
+            if key == "connection" || key == "upgrade" || key.starts_with("sec-websocket-") {
+                continue
+            }
+            head.push(name)
+            head.push(": ")
+            head.push(value)
+            head.push("\r\n")
+        }
+        head.push("Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n")
+        if protocol != "" {
+            head.push("Sec-WebSocket-Protocol: {protocol}\r\n")
+        }
+        head.push("\r\n")
+        conn.set_timeout(self.options.write_timeout)
+        conn.write(head.to_str())?
+        // From here the socket's own timeout applies: none until the closure sets one.
+        conn.set_timeout(0.0)
+        let socket = ws.adopt(conn, options, protocol)
+        state.socket = some(socket)
+        state.phase = .Upgraded
+        let child = state.group.go(call_upgrade(on_open, socket))
+        let joined = child.join_result()
+        let outcome = match joined {
+            ok(r)  => r
+            err(e) => err(e)
+        }
+        state.socket = none
+        if let err(e) = outcome {
+            self.log("{what}: the WebSocket handler failed: {e}")
+            let _ = socket.close(1011, "internal error")
+            return err(e)
+        }
+        let _ = socket.close(1000, "")
         return ok(())
     }
 
@@ -2996,6 +3167,13 @@ impl Server {
                 keep_alive_word,
             )
             if sent.is_err() {
+                return
+            }
+            let upgraded = match response.body {
+                Upgrade(_, _, _, _) => true
+                _                   => false
+            }
+            if upgraded {
                 return
             }
             if closing {
