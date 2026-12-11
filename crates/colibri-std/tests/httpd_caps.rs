@@ -25,13 +25,19 @@ fn httpd_needs_net_and_clock_and_nothing_else() {
         text.contains("`time.unix` needs the `clock` capability"),
         "{text}"
     );
-    assert_eq!(text.matches("Error:").count(), 2, "{text}");
+    // `listen_tls` (for `Options.tls`) is `net` as well; there is no `fs`, which `tls_server_files`
+    // asks for: the program makes the certificate, `httpd` only takes it.
+    assert!(
+        text.contains("`net.listen_tls` needs the `net` capability"),
+        "{text}"
+    );
+    assert_eq!(text.matches("Error:").count(), 3, "{text}");
     assert_eq!(check(serve, colibri::CapSet::all()), "");
 
     // The module is checked as a whole, so a program that only builds values asks for the same.
     let build = "import httpd\nfn main() -> Result[()] {\n    let router = httpd.Router()\n    router.get(\"/\", fn(r) => httpd.json(200, [1, 2]))\n    let r = httpd.test_request(\"GET\", \"/\")\n    let _ = router.handler()(r)?\n    let _ = httpd.text(200, \"x\").header(\"A\", \"b\")\n}\n";
     let text = check(build, colibri::CapSet::none());
-    assert_eq!(text.matches("Error:").count(), 2, "{text}");
+    assert_eq!(text.matches("Error:").count(), 3, "{text}");
     let mut both = colibri::CapSet::none();
     both.insert(colibri::Cap::Net);
     both.insert(colibri::Cap::Os);

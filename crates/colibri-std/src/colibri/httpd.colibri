@@ -2257,7 +2257,7 @@ pub fn listen(addr: str, options: Options = Options {}) -> Result[Server] {
     }
     let listener = match options.tls {
         some(certificate) => net.listen_tls(addr, certificate)?
-        none => net.listen(addr)?
+        none              => net.listen(addr)?
     }
     return ok(Server { listener: listener, options: options, grammar: grammar() })
 }
@@ -2391,7 +2391,9 @@ impl Server {
     pub fn reload_tls(self) -> Result[()] {
         return match self.options.tls {
             some(certificate) => certificate.reload()
-            none => err(error("httpd: this server does not serve https (set `Options.tls`)"))
+            none => err(
+                error("httpd: this server does not serve https (set `Options.tls`)"),
+            )
         }
     }
 
