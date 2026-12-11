@@ -326,7 +326,7 @@ A server certificate from PEM text: the chain (the server's certificate first, t
 fn tls_server_files(cert_path: str, key_path: str) -> Result[TlsServer]
 ```
 
-Like `tls_server`, reading the certificate chain and key from files; `TlsServer.reload` reads them again.
+Like `tls_server`, reading the certificate chain and key from files (of 1 MiB at most); `TlsServer.reload` reads them again.
 
 Needs the `fs` capability.
 

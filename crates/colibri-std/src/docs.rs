@@ -1511,7 +1511,7 @@ const NET: Table = &[
     ),
     (
         "tls_server_files",
-        "Like `tls_server`, reading the certificate chain and key from files; `TlsServer.reload` reads them again.",
+        "Like `tls_server`, reading the certificate chain and key from files (of 1 MiB at most); `TlsServer.reload` reads them again.",
     ),
     (
         "connect_tls",

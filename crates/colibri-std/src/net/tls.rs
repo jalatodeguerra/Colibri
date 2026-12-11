@@ -318,11 +318,25 @@ fn load_key(cert_pem: &[u8], key_pem: &[u8]) -> Result<CertifiedKey, TypedError>
     Ok(key)
 }
 
+/// The most a certificate or key file may hold. A chain is a few KB; a path that names
+/// something without end (`/dev/zero`, a log by mistake) is not read on and on into memory.
+const MAX_PEM_FILE: u64 = 1024 * 1024;
+
 fn read_pair(cert_path: &str, key_path: &str) -> Result<(Vec<u8>, Vec<u8>), TypedError> {
     let read = |path: &str| {
-        std::fs::read(path).map_err(|e| {
+        let failed = |e: io::Error| {
             Kind::Other.error(format!("cannot read `{path}`: {}", crate::fs::reason(&e)))
-        })
+        };
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|f| f.take(MAX_PEM_FILE + 1).read_to_end(&mut bytes))
+            .map_err(failed)?;
+        if bytes.len() as u64 > MAX_PEM_FILE {
+            return Err(tls_error(format!(
+                "`{path}` holds more than 1 MiB, which is not a certificate or key file"
+            )));
+        }
+        Ok(bytes)
     };
     Ok((read(cert_path)?, read(key_path)?))
 }

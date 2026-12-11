@@ -392,6 +392,40 @@ fn main() -> Result[()] {
     assert!(lines[1].contains("does not run TLS"), "{out}");
 }
 
+/// A certificate or key file is read up to 1 MiB, not on and on: a path that names something
+/// large (or without end) is an error that says so.
+#[test]
+fn a_certificate_file_over_a_mebibyte_is_refused() {
+    let folder = Folder::new("big-file");
+    let mut big = String::from(SERVER);
+    while big.len() <= 1024 * 1024 {
+        big.push_str("# filler that no PEM reader looks at\n");
+    }
+    folder.put(&big, SERVER_KEY);
+    let (mut vm, out) = vm_with(&[colibri::Cap::Fs]);
+    let (cert, key) = (folder.cert(), folder.key());
+    vm.register_fn("cert_path", move || cert.clone()).unwrap();
+    vm.register_fn("key_path", move || key.clone()).unwrap();
+    run(
+        &mut vm,
+        &format!(
+            "{PRELUDE}{}",
+            r#"
+fn main() {
+    match net.tls_server_files(cert_path(), key_path()) {
+        ok(_) => print("loaded")
+        err(e) => print(describe(e))
+    }
+}
+"#
+        ),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let out = out.contents();
+    assert!(out.starts_with("Tls: "), "{out}");
+    assert!(out.contains("more than 1 MiB"), "{out}");
+}
+
 #[test]
 fn starttls_upgrades_a_plain_connection_and_names_the_server() {
     // A tiny protocol: the server greets in the clear, the client asks for TLS, the server
