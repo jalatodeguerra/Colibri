@@ -1176,9 +1176,14 @@ impl ClassObj {
     }
 
     /// Marks the object destroyed and hands its fields, in place, to `f`, which moves out of them
-    /// what it needs (it must not run Colibri code); then drops what is left, in order, and frees
-    /// the block if there is one. The object is empty afterwards. For `release`, which has no
-    /// use for the fields as a value of their own (see [`ClassObj::take_fields`]).
+    /// what it needs (it must not run Colibri code, nor reach this object); then drops what is
+    /// left, in order, and frees the block if there is one. The object is empty afterwards. For
+    /// `release`, which has no use for the fields as a value of their own (see
+    /// [`ClassObj::take_fields`]).
+    ///
+    /// No hold is taken for `f` in a release build (its callers move values out and push them on a
+    /// `Vec`); a debug build takes the writer hold, so that an `f` that reaches the object panics
+    /// in the tests and under Miri instead of overlapping the slice it was given.
     #[inline]
     pub(crate) fn release_fields(&self, f: impl FnOnce(&mut [Value])) {
         self.released.set(true);
@@ -1187,9 +1192,20 @@ impl ClassObj {
         if len == 0 {
             return;
         }
-        // SAFETY: `len` initialised fields, and no borrow is active (checked), so `f` has the only
-        // access; it runs nothing that could reach the object.
-        f(unsafe { std::slice::from_raw_parts_mut(self.base(), len) });
+        {
+            #[cfg(debug_assertions)]
+            let _hold = {
+                self.borrow.set(-1);
+                FieldsHold {
+                    obj: self,
+                    release: 1,
+                }
+            };
+            // SAFETY: `len` initialised fields, and no borrow is active (checked), so `f` has the
+            // only access; it runs nothing that could reach the object (in a debug build, one that
+            // does panics on the hold instead).
+            f(unsafe { std::slice::from_raw_parts_mut(self.base(), len) });
+        }
         // The length goes to 0 before the fields are dropped: a field that drops by running
         // something would find the object empty. (A panic in `f` leaves them for `Drop`.)
         self.len.set(0);
@@ -1699,6 +1715,34 @@ mod tests {
                 Some(Value::Int(5))
             );
             drop(obj.take_fields());
+        }
+    }
+
+    /// core-02 of the unsafe audit: in a debug build the closure of `release_fields` runs under
+    /// the writer hold, so one that reaches the object it is given the fields of panics instead of
+    /// reading them through a second reference; the fields are then still the object's, and its
+    /// `Drop` takes them. (A release build takes no hold, and this would be undefined behaviour
+    /// there, which is why the test is for debug builds.)
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_debug_build_holds_the_object_for_release_fields() {
+        let held: Rc<str> = Rc::from("kept");
+        for n in [1, 3] {
+            let obj = ClassObj::new(
+                TypeId(1),
+                (0..n)
+                    .map(|_| Value::Str(Rc::clone(&held)))
+                    .collect::<Vec<_>>(),
+            );
+            let msg = panic_message(|| obj.release_fields(|_| drop(obj.field(0))));
+            assert_eq!(
+                msg.as_deref(),
+                Some("RefCell already mutably borrowed"),
+                "{n} fields"
+            );
+            assert_eq!(obj.with_fields(<[Value]>::len), n);
+            drop(obj);
+            assert_eq!(Rc::strong_count(&held), 1, "{n} fields");
         }
     }
 

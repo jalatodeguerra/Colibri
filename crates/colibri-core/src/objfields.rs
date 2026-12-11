@@ -115,8 +115,10 @@ struct FreeBlock {
 impl Drop for FreeBlock {
     fn drop(&mut self) {
         if !self.inline {
-            // SAFETY: the block came from `Box::<[MaybeUninit<Value>]>::into_raw` of `len` values
-            // (`alloc_block`), and its contents are no longer ours to drop (`MaybeUninit`).
+            // SAFETY: a store of more than `INLINE` fields has a block from `Box::<[Value]>::into_raw`
+            // of exactly `len` values (`ObjFields::from_vec`, the only maker of one), which has the
+            // layout of a `[MaybeUninit<Value>]` of `len`; as `MaybeUninit` its contents are not
+            // dropped again (the caller has dropped or moved them).
             drop(unsafe {
                 Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                     self.ptr.cast::<MaybeUninit<Value>>(),
