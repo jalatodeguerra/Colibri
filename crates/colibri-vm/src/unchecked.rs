@@ -1,10 +1,10 @@
-//! The only unchecked code of the bytecode VM: the register accesses of the dispatch loop, and the
-//! append of ASCII digits to a string (`push_int`).
+//! The only unchecked code of the bytecode VM: the register accesses and the instruction fetch of
+//! the dispatch loop, and the append of ASCII digits to a string (`push_int`).
 //!
 //! `exec` reads and writes the registers of the running frame several times per instruction, and
 //! a bounds check on each is a fifth of its work. The accesses are sound because of an invariant
 //! the machine keeps and the compiler proves, not because of anything in this file; the callers
-//! (the `rd!` and `wr!` macros of `run.rs`) state it, and `Op::unchecked_regs_end` and
+//! (the `rd!` and `wr!` macros of `run/mod.rs`) state it, and `Op::unchecked_regs_end` and
 //! `Chunk::verify_registers` are its proof obligation:
 //!
 //! 1. the register file holds the whole window of the running frame (`base + nregs` registers);
@@ -17,7 +17,22 @@
 //! made), all three of which `Op::unchecked_regs_end` classifies as using no register.
 //!
 //! Debug builds (the test suites) check the index, so a violation fails there with a panic
-//! instead of reading out of bounds.
+//! instead of reading out of bounds. They also check that the register is one that
+//! `Op::unchecked_regs_end` gives for the instruction that is running, which is what ties each arm
+//! of `exec` to the verifier.
+//!
+//! # What bounds the indices, and where a chunk comes from
+//! Both proofs are made by the compiler, on code it made itself, in every build, not only in
+//! debug builds. There is no bytecode file format and no loader or deserialiser: a `.cbi` file is
+//! the text of a host binding's interface, read by the checker, and cannot become code. The only
+//! function that makes a chunk with code is `compile_body`, which runs `Chunk::verify_registers`
+//! and `Chunk::verify_control` last (a chunk that fails either is a compile error, not a chunk).
+//! The one other chunk, the shim of a host call (`host.rs`), has no code and `verified_len` 0,
+//! which `Running::new` and the calls refuse. After that nothing in the crate changes the code
+//! but the debugger's `Breakpoint` patches, and `Chunk::code`, `nregs` and `unwind` are private
+//! to the crate, so no embedder can write a `Cell` of the code that the dispatch loop trusts. So
+//! the register file and the code are indexed by values that the verifier bounded, and a hostile
+//! program can only reach these accesses through a compiler bug that the verifier misses.
 
 use std::cell::Cell;
 use std::ops::Deref;
@@ -177,6 +192,7 @@ pub(crate) fn push_int(out: &mut String, x: i64) {
 4041424344454647484950515253545556575859\
 6061626364656667686970717273747576777879\
 8081828384858687888990919293949596979899";
+    const { assert!(PAIRS.is_ascii()) };
     let mut digits = [0u8; 20];
     let mut at = digits.len();
     let mut n = x.unsigned_abs();
@@ -199,7 +215,8 @@ pub(crate) fn push_int(out: &mut String, x: i64) {
     if x < 0 {
         out.push('-');
     }
-    // SAFETY: the buffer holds ASCII digits only.
+    // SAFETY: `digits[at..]` holds only bytes written above: entries of `PAIRS`, which the
+    // `const` assertion at its definition makes ASCII, and `b'0' + n` for `n < 10`.
     unsafe { push_ascii(out, &digits[at..]) }
 }
 

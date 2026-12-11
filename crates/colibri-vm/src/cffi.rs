@@ -175,9 +175,12 @@ mod enabled {
             name: &str,
             def: &ExternDef,
         ) -> Result<(), String> {
-            // SAFETY: opening a library runs its initialisers. A program can only declare an
-            // `@link` library when the `ffi` capability is allowed, which is the embedder's
-            // decision to trust the native code the program names.
+            // SAFETY: opening a library runs its initialisers, which nothing here can check. The
+            // embedder has decided to trust the native code a program names: the checker refuses
+            // an `extern` block without the `ffi` capability (`colibri-runtime`'s
+            // `tests/ffi.rs`, "`extern` blocks need the `ffi` capability"), and the runtime
+            // binds none when the capability is not granted (`install_host_fns`). A caller of
+            // this `pub fn` outside those two takes on the same trust.
             let lib = unsafe { self.cffi.libs.get(def.lib.as_deref()) }
                 .map_err(|e| format!("`{name}`: {e}"))?;
             let params: Vec<CType> = def.params.iter().map(|p| self.c_type(*p)).collect();
@@ -246,13 +249,16 @@ mod enabled {
                     }
                 }
                 PtrOp::ReadStr => {
-                    // SAFETY: inside an `unsafe` block the program promises a C string here.
+                    // SAFETY: the checker refuses this call outside an `unsafe` block
+                    // (`pointer_operations_need_unsafe`, `colibri-runtime/tests/ffi.rs`), where
+                    // the program promises that `addr` is a C string.
                     unsafe { colibri_ffi::read_cstring(addr) }.map(|s| Value::Str(Rc::from(s)))
                 }
                 PtrOp::Read(cty) => {
                     let ty = self.c_type(*cty);
-                    // SAFETY: inside an `unsafe` block the program promises the address is
-                    // valid for a value of this type.
+                    // SAFETY: the checker refuses this call outside an `unsafe` block (as for
+                    // `ReadStr`), where the program promises the address is valid for a value
+                    // of this type.
                     unsafe { colibri_ffi::read_memory(&ty, addr) }
                         .and_then(|v| self.value_from_c(*cty, v))
                 }
@@ -262,7 +268,8 @@ mod enabled {
                     };
                     let ty = self.c_type(*cty);
                     self.to_val(*cty, value).and_then(|v| {
-                        // SAFETY: as for `Read`.
+                        // SAFETY: as for `Read`: only inside an `unsafe` block, where the program
+                        // promises `addr` is valid for a write of this type.
                         unsafe { colibri_ffi::write_memory(&ty, &v, addr) }.map(|()| Value::Unit)
                     })
                 }

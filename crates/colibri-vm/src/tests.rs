@@ -1320,6 +1320,58 @@ fn code_that_falls_off_its_end_is_an_internal_error_and_the_frames_are_popped() 
     assert_eq!(text, "drop\n", "main's pad ran: its local was released");
 }
 
+/// The unchecked register accesses of the dispatch loop (`unchecked.rs`) are sound because the
+/// verifier refused any register at or beyond `nregs`. A debug build checks each access against
+/// `nregs` too, so code that got past the verifier (here: edited after it) fails there with a
+/// panic and not by reading outside the window. (A release build has no such check, which is why
+/// the test is for debug builds.)
+#[cfg(debug_assertions)]
+#[test]
+fn a_register_beyond_the_window_fails_the_check_of_a_debug_build() {
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        call_with_chunk(CALLER, "f", |c| {
+            let n = c.nregs;
+            assert!(c.verify_registers().is_ok());
+            c.code[0].set(Op::LoadInt { d: n, i: 1 });
+            assert!(c.verify_registers().is_err(), "the verifier sees it");
+        })
+    }));
+    let err = caught.expect_err("the access panics");
+    let msg = err
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| err.downcast_ref::<&str>().map(|s| (*s).to_string()))
+        .unwrap_or_default();
+    assert!(msg.contains("registers"), "{msg}");
+}
+
+/// `VmFiber::reset` clears the register file, which the dispatch loop's unchecked accesses rely on
+/// staying as long as any frame exists, so it refuses a fiber that still has one.
+#[test]
+#[should_panic(expected = "a fiber is reset with frames left")]
+fn a_fiber_with_a_frame_left_is_not_reset() {
+    use crate::fiber::{Frame, FrameKind};
+    let mut fiber = VmFiber::new();
+    fiber.frames.push(Frame {
+        chunk: Rc::new(main_chunk(LOOPY)),
+        pc: 0,
+        base: 0,
+        ret: u32::MAX,
+        kind: FrameKind::NativeEntry,
+        noted: None,
+        temps_mark: 0,
+    });
+    fiber.reset();
+}
+
+#[test]
+fn a_fiber_without_frames_is_reset() {
+    let mut fiber = VmFiber::new();
+    fiber.regs.resize(8, Value::Unit);
+    fiber.reset();
+    assert!(fiber.regs.is_empty());
+}
+
 #[test]
 fn a_frame_that_may_not_be_run_is_an_internal_error_and_the_frames_are_popped() {
     let (result, fiber, text) = call_with_chunk(CALLER, "main", |c| {
