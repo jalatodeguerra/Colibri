@@ -24,8 +24,9 @@
 //! socket for the next call, so a cancelled or timed-out receive loses nothing. The timeout of
 //! `set_timeout` is that of the connection and covers one call as a whole, pings included. A
 //! send is one write of one frame, so sends of several coroutines never interleave, and a pong
-//! the receiver owes goes out between them. `close` sends the close frame and waits (for at most
-//! the close timeout) for the peer's; `abort` ends the connection at once.
+//! the receiver owes goes out between them. `close` sends the close frame and waits for the peer's,
+//! both within the close timeout (a peer that reads nothing cannot hold a close, nor the close
+//! frame that ends a failed connection); `abort` ends the connection at once.
 
 use std::any::TypeId;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -40,7 +41,7 @@ use colibri_runtime::{
 use crate::errors::error_kind;
 use crate::{needs, plain};
 
-use super::conn::{self, Conn, on_read_with, on_write};
+use super::conn::{self, Conn, on_read_with, on_write, on_write_with};
 use super::error::Kind as NetKind;
 use super::reader::{Probe, delim_probe, take_until};
 use super::tls;
@@ -376,12 +377,32 @@ impl Socket {
         ))
     }
 
-    /// Sends one frame, whole, in one write (so no other frame is ever inside it).
-    fn send_frame(&self, cx: &mut Ctx, opcode: u8, payload: &[u8]) -> Result<(), TypedError> {
+    /// Sends one frame, whole, in one write (so no other frame is ever inside it). `limit` is the
+    /// deadline of the write (`None`: the connection's timeout, counted from now).
+    fn send_frame(
+        &self,
+        cx: &mut Ctx,
+        opcode: u8,
+        payload: &[u8],
+        limit: Option<Limit>,
+    ) -> Result<(), TypedError> {
         let mask = self.client.then(frame::random_key);
         cx.reserve_memory(payload.len() + 14);
         let wire = frame::encode(opcode, payload, mask);
-        on_write(cx, &self.conn, Bytes(wire))
+        on_write_with(cx, &self.conn, limit, Bytes(wire))
+    }
+
+    /// The deadline of a close made now: the close timeout (`set_close_timeout`), which bounds
+    /// the sending of the close frame as well as the wait for the peer's, so a peer that reads
+    /// nothing cannot hold a close (or the end of a failed connection) for ever.
+    fn close_limit(&self) -> Limit {
+        let seconds = Duration::from_nanos(self.close_nanos.load(Ordering::SeqCst));
+        Limit {
+            deadline: (!seconds.is_zero())
+                .then(|| Instant::now().checked_add(seconds))
+                .flatten(),
+            timeout: seconds,
+        }
     }
 
     /// A data message or a ping: refused once this end has sent its close frame (RFC 6455 5.5.1:
@@ -400,11 +421,17 @@ impl Socket {
                 return Err(self.closed_error(action));
             }
         }
-        self.send_frame(cx, opcode, payload)
+        self.send_frame(cx, opcode, payload, None)
     }
 
-    /// Sends the close frame, once. Errors of the write go to the caller.
-    fn send_close(&self, cx: &mut Ctx, code: u16, reason: &str) -> Result<(), TypedError> {
+    /// Sends the close frame, once, within `limit`. Errors of the write go to the caller.
+    fn send_close(
+        &self,
+        cx: &mut Ctx,
+        code: u16,
+        reason: &str,
+        limit: Limit,
+    ) -> Result<(), TypedError> {
         {
             let mut st = self.st();
             if st.sent_close {
@@ -427,7 +454,7 @@ impl Socket {
             body.extend_from_slice(&code.to_be_bytes());
             body.extend_from_slice(reason.as_bytes());
         }
-        let sent = self.send_frame(cx, CLOSE, &body);
+        let sent = self.send_frame(cx, CLOSE, &body, Some(limit));
         guard.1 = sent.is_ok();
         sent
     }
@@ -443,8 +470,16 @@ impl Socket {
         while reason.len() > 123 {
             reason.pop();
         }
-        let _ = self.send_close(cx, fault.code, &reason);
-        let _ = self.conn.sh.end_writing(cx);
+        if self
+            .send_close(cx, fault.code, &reason, self.close_limit())
+            .is_ok()
+        {
+            let _ = self.conn.sh.end_writing(cx);
+        } else {
+            // The close frame did not go out in time (a peer that reads nothing): the
+            // connection ends without it.
+            self.conn.sh.close();
+        }
         let kind = match fault.code {
             CLOSE_TOO_BIG => Kind::TooBig,
             CLOSE_UTF8 => Kind::InvalidUtf8,
@@ -511,8 +546,8 @@ impl Socket {
         }
     }
 
-    /// Sends the pong that a ping is owed, if one is.
-    fn flush_pong(&self, cx: &mut Ctx) -> Result<(), TypedError> {
+    /// Sends the pong that a ping is owed, if one is, within the receive's deadline.
+    fn flush_pong(&self, cx: &mut Ctx, limit: Limit) -> Result<(), TypedError> {
         let owed = {
             let mut st = self.st();
             if st.sent_close || st.phase != Phase::Open {
@@ -523,7 +558,7 @@ impl Socket {
             }
         };
         match owed {
-            Some(data) => self.send_frame(cx, PONG, &data),
+            Some(data) => self.send_frame(cx, PONG, &data, Some(limit)),
             None => Ok(()),
         }
     }
@@ -531,6 +566,7 @@ impl Socket {
     /// The next message, or `None` when the peer's close frame ended the connection.
     fn receive(&self, cx: &mut Ctx) -> Result<Option<Message>, TypedError> {
         let limit = self.conn.sh.limit();
+        let mut first = true;
         loop {
             {
                 let st = self.st();
@@ -543,7 +579,16 @@ impl Socket {
                     }
                 }
             }
-            self.flush_pong(cx)?;
+            // A frame that is no message (a ping, a pong, a piece of a message) does not start
+            // the time over: a peer that keeps them coming faster than they are read would
+            // otherwise never let a receive time out, since a read that finds a whole frame
+            // buffered returns before it looks at the clock. What is owed (a pong, the message
+            // so far) stays for the next call.
+            if !first && limit.late() {
+                return Err(self.conn.sh.timeout_error(limit, "read from", None));
+            }
+            first = false;
+            self.flush_pong(cx, limit)?;
             let room = {
                 let st = self.st();
                 self.max_message
@@ -585,7 +630,7 @@ impl Socket {
         if answer {
             // The answer carries the code the peer sent (RFC 6455 5.5.1); a peer that sent none
             // gets none. A failure to send it changes nothing: the connection ends either way.
-            let _ = self.send_close(cx, code, "");
+            let _ = self.send_close(cx, code, "", self.close_limit());
         }
         self.conn.sh.close();
         Ok(None)
@@ -676,15 +721,10 @@ impl Socket {
         if self.st().phase != Phase::Open {
             return Ok(());
         }
-        let result = self.send_close(cx, code, reason);
+        // One deadline for the whole close: the frame going out, and the peer's coming back.
+        let limit = self.close_limit();
+        let result = self.send_close(cx, code, reason, limit);
         if result.is_ok() {
-            let seconds = Duration::from_nanos(self.close_nanos.load(Ordering::SeqCst));
-            let limit = Limit {
-                deadline: (!seconds.is_zero())
-                    .then(|| Instant::now().checked_add(seconds))
-                    .flatten(),
-                timeout: seconds,
-            };
             // Frames are read under the frame limit alone: nothing of them is kept.
             let rules = self.rules(self.max_frame.load(Ordering::SeqCst));
             while self.st().phase == Phase::Open {

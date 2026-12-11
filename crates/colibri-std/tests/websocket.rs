@@ -862,6 +862,125 @@ fn main() -> Result[()] {{
     assert_eq!(peer.join().unwrap().0, 1000);
 }
 
+#[test]
+fn a_flood_of_pings_does_not_keep_a_receive_from_timing_out() {
+    // Twenty thousand pings and then an empty text message come with the handshake answer, so
+    // every frame is there to be read in one go when the receive looks for it, and answering them
+    // all (a write each) takes far longer than the millisecond the receive is given. The receive
+    // must end at its deadline, with the pings it did not get to still unread; one that looked at
+    // the clock only while it waited for more bytes of a frame would get to the message. (The
+    // message is empty so that it too is read in one go.)
+    let mut first: Vec<u8> = (0..20_000)
+        .flat_map(|_| from_server(true, PING, b""))
+        .collect();
+    first.extend_from_slice(&from_server(true, TEXT, b""));
+    let (addr, peer) = raw_server_first(first, drop);
+    let out = run(&format!(
+        r#"fn main() -> Result[()] {{
+    let ws = websocket.connect("ws://{addr}/")?
+    ws.set_timeout(0.001)
+    match ws.receive() {{
+        ok(m) => print("got {{show(m)}}")
+        err(e) => print(describe(e))
+    }}
+    ws.abort()
+    return ok(())
+}}
+"#
+    ));
+    assert!(out.starts_with("net.Timeout: "), "{out}");
+    peer.join().unwrap();
+}
+
+/// A script whose socket has a write stuck behind a peer that reads nothing (a 32 MB message in
+/// another coroutine) and then ends the connection with `ending`, under a close timeout of half a
+/// second. The peer reads nothing until the script calls `release()` (or `LIMIT` passes) and
+/// says which came first. `first` is what the peer sends with the handshake.
+fn close_behind_a_stuck_write(first: Vec<u8>, ending: &str) -> (String, bool) {
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (addr, peer) = raw_server_first(first, move |raw| {
+        let released = release_rx.recv_timeout(LIMIT).is_ok();
+        // Dropping `raw` reads what was sent to the end of the stream.
+        drop(raw);
+        released
+    });
+    let (mut vm, out) = vm_with(&[colibri::Cap::Net]);
+    vm.register_fn("release", move || {
+        let _ = release_tx.send(());
+    })
+    .unwrap();
+    run_in(
+        &mut vm,
+        &format!(
+            r#"import str
+
+class Started {{
+    yes: bool
+}}
+
+fn stuck(ws: websocket.Socket, big: Bytes, started: Started) {{
+    started.yes = true
+    match ws.send_bytes(big) {{
+        ok(_) => print("big: sent")
+        err(e) => print("big: {{describe(e)}}")
+    }}
+}}
+
+fn main() -> Result[()] {{
+    let o = websocket.options()
+    o.set_close_timeout(0.5)
+    let ws = websocket.connect_with("ws://{addr}/", o)?
+    let started = Started {{ yes: false }}
+    let co = go stuck(ws, str.repeat("0123456789", 3200000).to_bytes(), started)
+    // The coroutine runs from here to the point where its write waits for the peer.
+    while !started.yes {{
+        wait(0.0)
+    }}
+{ending}
+    co.join()
+    release()
+    return ok(())
+}}
+"#
+        ),
+    );
+    drop(vm);
+    (out.contents(), peer.join().unwrap())
+}
+
+#[test]
+fn a_close_frame_that_cannot_be_sent_is_given_up_after_the_close_timeout() {
+    // `close` queues its frame behind the stuck write: the close timeout ends the wait.
+    let (out, released) = close_behind_a_stuck_write(
+        Vec::new(),
+        r#"    match ws.close(1000, "") {
+        ok(_) => print("closed")
+        err(e) => print(describe(e))
+    }"#,
+    );
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines[0].starts_with("net.Timeout: "), "{out}");
+    assert!(lines[1].starts_with("big: net."), "{out}");
+    assert!(released, "the close waited for the peer to read: {out}");
+}
+
+#[test]
+fn the_close_frame_of_a_failure_is_given_up_after_the_close_timeout() {
+    // The peer breaks the rules (a reserved bit) and reads nothing: the receive's error does not
+    // wait for the close frame it sends to get out.
+    let (out, released) = close_behind_a_stuck_write(
+        raw_head(0xC1, 0, &[], false),
+        r#"    match ws.receive() {
+        ok(m) => print("got {show(m)}")
+        err(e) => print(describe(e))
+    }"#,
+    );
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines[0].starts_with("websocket.Protocol: "), "{out}");
+    assert!(lines[1].starts_with("big: net."), "{out}");
+    assert!(released, "the failure waited for the peer to read: {out}");
+}
+
 // ---- Colibri as a server ----
 
 /// What tungstenite connects as: a client of `addr` for `path`, offering the subprotocols.

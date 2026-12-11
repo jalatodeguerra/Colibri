@@ -419,7 +419,7 @@ impl Shared {
     }
 
     /// The error of a timeout, for a call that had sent `sent` (`(done, total)`) if it is a write.
-    fn timeout_error(
+    pub(super) fn timeout_error(
         &self,
         limit: Limit,
         action: &str,
@@ -974,11 +974,23 @@ pub(super) fn on_read_with<R>(
 /// Runs a write of `this` on the interpreter thread, behind the writes called before it,
 /// suspending whenever the socket takes no more.
 pub(super) fn on_write(cx: &mut Ctx, this: &Conn, data: Bytes) -> Result<(), TypedError> {
+    on_write_with(cx, this, None, data)
+}
+
+/// `on_write` with the deadline given by the caller (`None`: the connection's timeout, counted
+/// from now): a pong that a receive sends has the receive's deadline, a close frame the close
+/// timeout.
+pub(super) fn on_write_with(
+    cx: &mut Ctx,
+    this: &Conn,
+    limit: Option<Limit>,
+    data: Bytes,
+) -> Result<(), TypedError> {
     let sh = Arc::clone(&this.sh);
     sh.begin_call(cx);
     sh.refuse_behind_a_write(cx, "write to")?;
     let ticket = sh.writes.ticket();
-    let limit = sh.limit();
+    let limit = limit.unwrap_or_else(|| sh.limit());
     sh.write_call(cx, ticket, limit, &data)
 }
 

@@ -1585,7 +1585,7 @@ const WEBSOCKET: Table = &[
     ),
     (
         "Options.set_close_timeout",
-        "Seconds `Socket.close` waits for the peer's close frame; `0` for no limit; the start is 5. The connection is closed when it runs out.",
+        "Seconds a close may take: `Socket.close` sending its close frame and waiting for the peer's, and the close frame a socket sends when it answers the peer's or when the peer broke the rules. `0` for no limit; the start is 5. The connection is closed when it runs out, so a peer that reads nothing cannot hold a close.",
     ),
     (
         "Socket",
@@ -1606,7 +1606,7 @@ const WEBSOCKET: Table = &[
     ),
     (
         "Socket.close",
-        "The closing handshake from this end: sends a close frame with `code` (1000 for a normal close, 1001 to 1003 and 1007 to 1014 as RFC 6455 defines them, 3000 to 4999 for your own) and a `reason` of at most 123 bytes, then reads and drops what the peer still sends until its close frame arrives (at most the close timeout of the `Options`), and closes the connection. Does nothing when the connection is closed already. If another coroutine is in `receive`, it gets the peer's close frame and returns `none`. A code or reason that cannot be sent is a panic.",
+        "The closing handshake from this end: sends a close frame with `code` (1000 for a normal close, 1001 to 1003 and 1007 to 1014 as RFC 6455 defines them, 3000 to 4999 for your own) and a `reason` of at most 123 bytes, then reads and drops what the peer still sends until its close frame arrives, and closes the connection. All of it takes at most the close timeout of the `Options`: a close frame that cannot be sent in that time (a peer that reads nothing) is `net.Error.Timeout`, and the connection is closed all the same. Does nothing when the connection is closed already. If another coroutine is in `receive`, it gets the peer's close frame and returns `none`. A code or reason that cannot be sent is a panic.",
     ),
     (
         "Socket.abort",
