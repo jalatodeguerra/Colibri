@@ -129,7 +129,9 @@ impl Cloner {
             return Err(Stop::TooDeep);
         }
         self.visits += 1;
-        if self.visits > self.prepaid && (self.visits - self.prepaid) % u64::from(WALK_BLOCK) == 0 {
+        if self.visits > self.prepaid
+            && (self.visits - self.prepaid).is_multiple_of(u64::from(WALK_BLOCK))
+        {
             ov.visited(WALK_BLOCK)?;
         }
         if matches!(v, Value::Struct(_) | Value::Enum(_) | Value::Obj(_))
