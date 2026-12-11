@@ -2,7 +2,8 @@
 # Regenerates the test-only certificates in this folder (needs OpenSSL 3). They exist so that the
 # TLS tests need no extra dependency and no network; nothing here protects anything.
 #
-#   ca.pem             root the tests trust (valid 2020-01-01 to 2120-01-01)
+#   ca.pem             root the tests trust (self-signed for 100 years from the day it is made;
+#                      rustls does not look at the dates of a root, only at those of the chain)
 #   server.pem/-key    leaf of ca: `localhost`, `colibri.test`, 127.0.0.1 and ::1
 #   server2.pem/-key   a second leaf of ca for the same names (the reload tests tell them apart)
 #   other-name.pem/-key  leaf of ca for `other.example` only (a name mismatch)
@@ -10,6 +11,10 @@
 #   chain.pem/-key     leaf of an intermediate of ca, followed by the intermediate (a chain)
 #   rsa.pem/-key       leaf of ca with an RSA key in the traditional `RSA PRIVATE KEY` form
 #   rogue-ca.pem       a second root, which the tests do not trust
+#
+# The keys of the two roots and of the intermediate are thrown away (a temporary folder), so
+# no one can issue another certificate under them; the leaves are for `localhost`,
+# `colibri.test` (a reserved name), `other.example` and the loopback addresses only.
 #   rogue.pem/-key     leaf of rogue-ca for the names of server.pem
 set -euo pipefail
 cd "$(dirname "$0")"
