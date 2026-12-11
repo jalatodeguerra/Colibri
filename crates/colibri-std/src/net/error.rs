@@ -260,6 +260,11 @@ pub(crate) fn fail(action: &str, what: &str, e: &io::Error) -> TypedError {
 /// The note a write adds to its error when some of its data is out already.
 pub(super) fn sent_note(sent: Option<(usize, usize)>) -> String {
     match sent {
+        // Only TLS stops with everything taken: its session took the bytes, and sending them
+        // to the socket did not finish.
+        Some((done, total)) if done > 0 && done >= total => format!(
+            " (TLS took the {total} bytes and not all of them were sent, so the stream is out of step: close the connection)"
+        ),
         Some((done, total)) if done > 0 => format!(
             " ({done} of {total} bytes were sent, so the stream is out of step: close the connection)"
         ),

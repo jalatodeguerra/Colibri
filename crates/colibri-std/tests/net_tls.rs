@@ -813,6 +813,58 @@ fn main() -> Result[()] {
     assert_eq!(peer.join().unwrap(), LINES_SENT);
 }
 
+/// A write whose data the session took whole, and which then ran out of time sending it, has
+/// sent part of it, and the rest would go out ahead of anything written next: it marks the
+/// stream out of step, as a plain write that stopped part way does, so that a write after it
+/// (a retry, say) fails instead of following a half message. The peer reads nothing until
+/// the script is over, so the writes of 16 KiB fill the sockets and one of them times out.
+#[test]
+fn a_tls_write_that_times_out_while_sending_leaves_the_stream_out_of_step() {
+    let (go, wait) = mpsc::channel::<()>();
+    let (addr, server) = tls_server(server_config(SERVER, SERVER_KEY), move |mut s| {
+        while s.conn.is_handshaking() {
+            s.conn
+                .complete_io(&mut s.sock)
+                .expect("the handshake completes");
+        }
+        wait.recv().unwrap();
+        read_to_close(s.sock);
+    });
+    let out = script(
+        &addr,
+        r#"
+fn main() -> Result[()] {
+    let cfg = net.tls_client()
+    cfg.add_roots(pem("ca"))?
+    let c = net.connect_tls("@ADDR@", cfg)?
+    c.set_timeout(0.2)
+    let chunk = "x".repeat(16384)
+    let mut going = true
+    while going {
+        if let err(e) = c.write(chunk) {
+            print(describe(e))
+            going = false
+        }
+    }
+    match c.write("after\n") {
+        ok(_) => print("written")
+        err(e) => print(describe(e))
+    }
+    c.close()
+    return ok(())
+}
+"#,
+    );
+    go.send(()).unwrap();
+    server.join().unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert!(lines[0].starts_with("Timeout: cannot write to"), "{out}");
+    assert!(lines[0].contains("out of step"), "{out}");
+    assert!(lines[1].starts_with("BrokenPipe: "), "{out}");
+    assert!(lines[1].contains("out of step"), "{out}");
+}
+
 #[test]
 fn a_fast_writer_to_colibri_arrives_in_order() {
     let (addr, server) = tls_server(server_config(SERVER, SERVER_KEY), |mut s| {

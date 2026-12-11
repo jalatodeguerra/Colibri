@@ -558,6 +558,7 @@ impl Shared {
             broken: &self.write_broken,
             done: 0,
             total: data.len(),
+            tls: self.is_tls(),
             ok: false,
         };
         let result = self.send_all(cx, &ticket, limit, data, &mut sent.done);
@@ -658,8 +659,8 @@ impl Shared {
         }
         // A TLS connection has taken the data into its session: it is sent, not just taken,
         // before this call returns, because nothing else would send it while the program waits
-        // to read.
-        self.flush_wait(cx, limit, action)
+        // to read. A stop here leaves the stream out of step (see `SentGuard`), and says so.
+        self.flush_wait(cx, limit, action, Some((*done, total)))
     }
 
     /// A call of `close_write` that has its turn: a TLS connection first sends what it holds
@@ -671,7 +672,7 @@ impl Shared {
             if let Some(sock) = self.sock.get() {
                 sock.begin_close_write();
             }
-            self.flush_wait(cx, limit, action)?;
+            self.flush_wait(cx, limit, action, None)?;
         }
         self.shut_write()
     }
@@ -684,31 +685,37 @@ impl Shared {
     /// Sends what the TLS session still holds for the socket, waiting for the socket to be
     /// writable as long as it takes (or until the deadline, the close, a cancel). Nothing to do
     /// for a plain connection, and no suspension when the socket takes it all.
-    fn flush_wait(&self, cx: &mut Ctx, limit: Limit, action: &str) -> Result<(), TypedError> {
+    fn flush_wait(
+        &self,
+        cx: &mut Ctx,
+        limit: Limit,
+        action: &str,
+        sent: Option<(usize, usize)>,
+    ) -> Result<(), TypedError> {
         let mut final_try = false;
         loop {
             let Some(sock) = self.sock.get() else {
-                return Err(self.closed_error(action, None));
+                return Err(self.closed_error(action, sent));
             };
             match sock.flush_out() {
                 Ok(()) => return Ok(()),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     if final_try {
-                        return Err(self.timeout_error(limit, action, None));
+                        return Err(self.timeout_error(limit, action, sent));
                     }
-                    match self.wait_ready(cx, sock, poll::Dir::Write, limit, action, None)? {
+                    match self.wait_ready(cx, sock, poll::Dir::Write, limit, action, sent)? {
                         Ended::Ready => {}
                         Ended::TimedOut => final_try = true,
-                        Ended::Closed => return Err(self.closed_error(action, None)),
+                        Ended::Closed => return Err(self.closed_error(action, sent)),
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => {
                     if self.closed.load(Ordering::SeqCst) {
-                        return Err(self.closed_error(action, None));
+                        return Err(self.closed_error(action, sent));
                     }
                     let (kind, message) = write_failure(action, &self.peer, &e);
-                    return Err(kind.error(message));
+                    return Err(kind.error(format!("{message}{}", sent_note(sent))));
                 }
             }
         }
@@ -900,12 +907,16 @@ struct SentGuard<'a> {
     broken: &'a AtomicBool,
     done: usize,
     total: usize,
+    /// A TLS connection counts as done what its session took, and sends it at the end of the
+    /// call: one that stops after taking it all (the last send ran out of time, was cancelled)
+    /// has sent part of it, and the rest goes out ahead of the next write.
+    tls: bool,
     ok: bool,
 }
 
 impl Drop for SentGuard<'_> {
     fn drop(&mut self) {
-        if !self.ok && self.done > 0 && self.done < self.total {
+        if !self.ok && self.done > 0 && (self.done < self.total || self.tls) {
             self.broken.store(true, Ordering::SeqCst);
         }
     }
