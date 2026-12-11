@@ -1,7 +1,7 @@
 //! Formatting blocks and statements.
 
 use super::super::doc::{Doc, concat, text};
-use super::{Fmt, semi_if, stmt_open_end};
+use super::{Fmt, semi_if, starts_with_dot, stmt_open_end, stmt_starts_with_dot};
 use crate::ast::*;
 
 fn assign_text(op: AssignOp) -> &'static str {
@@ -45,7 +45,12 @@ impl<'a> Fmt<'a> {
             // the value of the block, so it stays.
             let last_expr =
                 i + 1 == count && b.tail.is_none() && matches!(s.kind, StmtKind::Expr(_));
-            let semi = last_expr || (stmt_open_end(s) && (i + 1 < count || b.tail.is_some()));
+            let next_dot = b.stmts.get(i + 1).map_or_else(
+                || b.tail.as_ref().is_some_and(|t| starts_with_dot(t)),
+                stmt_starts_with_dot,
+            );
+            let semi =
+                last_expr || next_dot || (stmt_open_end(s) && (i + 1 < count || b.tail.is_some()));
             self.seq_push(&mut seq, s.span.start, s.span.end, |f| {
                 let doc = f.stmt(s);
                 semi_if(doc, semi)

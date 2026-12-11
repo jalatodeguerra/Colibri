@@ -1171,3 +1171,21 @@ fn a_tuple_index_on_a_number_keeps_its_space() {
     // A name before the index needs no space.
     check("fn f() {\n    g(t.0.1)\n}\n", "fn f() {\n    g(t.0.1)\n}\n");
 }
+
+#[test]
+fn a_statement_before_a_lower_case_variant_keeps_its_semicolon() {
+    // Found by fuzzing: `a;.b()` is two statements, `a` and the variant `b` called; on two lines
+    // `.b()` continues the line before, and the program is `a.b()`.
+    check(
+        "fn f() {\n    let r = a;.b()\n}\n",
+        "fn f() {\n    let r = a;\n    .b()\n}\n",
+    );
+    check(
+        "fn f() {\n    g(); .b(1) + 2; h()\n}\n",
+        "fn f() {\n    g();\n    .b(1) + 2\n    h()\n}\n",
+    );
+    check("a;.b\n", "a;\n.b\n");
+    check("fn g() {}\n;.b\n", "fn g() {};\n.b\n");
+    // `.B` on a line of its own starts a statement (or a `match` arm): no `;`.
+    check("fn f() {\n    a; .B\n}\n", "fn f() {\n    a\n    .B\n}\n");
+}
