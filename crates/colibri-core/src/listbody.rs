@@ -20,6 +20,17 @@
 //! The leaf reads (`len`, `read`) only check that no writer is active, without counting
 //! themselves: what they hand to their closure cannot be reached again from it, since the
 //! closures given to them are the callers' own, in this crate, and run no code but a clone.
+//!
+//! # What the safe signatures rely on
+//! [`ListBody::read`] and [`ListBody::write`] do not take a hold (a hold costs two writes of the
+//! flag on the path of every element access), so a closure that reached back into the same body
+//! (a `push`, a second `write`) would overlap the slice it was given. They are safe functions
+//! only because the module is `pub(crate)` and every closure passed to them is one of
+//! `heap::ListObj`'s own (an index, a clone, a `mem::replace`, `reverse`), which runs no code that
+//! can reach a list. A new caller must keep that: a closure that may do more goes to
+//! [`ListBody::with`] or [`ListBody::update`], whose hold turns the overlap into the `RefCell`
+//! panic. `lend`, `unlend`, `take`, `replace` and `forget_if` run no closure of the caller's but
+//! `forget_if`'s predicate, which is the same kind.
 
 use std::cell::Cell;
 use std::marker::PhantomData;
