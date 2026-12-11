@@ -122,6 +122,10 @@ impl Vm {
             .core_mut()
             .set_task_spawner(Some(Rc::clone(&launch) as Rc<dyn TaskSpawner>));
         vm.worker_launch = Some(launch);
+        // A thread task's isolate has no main thread to give away.
+        vm.engine
+            .core_mut()
+            .insert_state(super::main_loop::Slot::Worker);
         if let Some(setup) = &cfg.setup {
             catch_unwind(AssertUnwindSafe(|| setup(&mut vm))).map_err(|payload| {
                 format!(

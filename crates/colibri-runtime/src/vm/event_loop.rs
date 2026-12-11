@@ -233,13 +233,13 @@ impl Vm {
 
     /// The event loop is a run of its own around its ticks, so that a cancel while it sleeps
     /// between them counts.
-    fn event_loop_run(&self) -> Option<colibri_core::cancel::RunGuard> {
+    pub(super) fn event_loop_run(&self) -> Option<colibri_core::cancel::RunGuard> {
         self.engine.core().host_cancel().map(|c| c.enter())
     }
 
     /// The error of a cancel that arrived while the event loop was not running code (asleep, or
     /// between ticks).
-    fn cancelled_between_ticks(&self) -> Result<(), Error> {
+    pub(super) fn cancelled_between_ticks(&self) -> Result<(), Error> {
         if self.engine.core().host_cancel_requested() {
             return Err(Error::cancelled());
         }
@@ -250,8 +250,9 @@ impl Vm {
     /// next safepoint, or in the `join` or channel wait it is in, with `Error::BudgetExhausted`
     /// (what an exhausted instruction budget gives). A `wait(seconds)` or `time.sleep` looks at
     /// the flag every 50 ms, so it ends within that much after the flag is set; a host function
-    /// that blocks on something else ends when it returns. Superseded by
-    /// [`Vm::cancel_handle`], which is public, reports [`Error::Cancelled`] and wakes waits; this
+    /// that blocks on something else ends when it returns. Under a binding's
+    /// [`MainLoop`](crate::MainLoop) driver the flag does not wake the driver: it is seen at the
+    /// driver's next `step`. Superseded by [`Vm::cancel_handle`], which is public, reports [`Error::Cancelled`] and wakes waits; this
     /// stays for hosts that use it, and the two work side by side (the flag is not the cancel
     /// handle's). The same flag is given every time. Call it before running.
     #[doc(hidden)]
@@ -310,6 +311,9 @@ impl Vm {
                 "event loop polling interval must be positive, got {poll}"
             )));
         }
+        if let Some(driver) = self.start_main_loop() {
+            return self.run_taken(driver, poll, None, None);
+        }
         let _run = self.event_loop_run();
         let mut last = self.engine.core_mut().sched.clock_now();
         loop {
@@ -352,6 +356,9 @@ impl Vm {
                 "event loop max_sleep must be positive, got {max_sleep}"
             )));
         }
+        if let Some(driver) = self.start_main_loop() {
+            return self.run_taken(driver, poll, Some(max_sleep), Some(&mut between_ticks));
+        }
         let _run = self.event_loop_run();
         let mut last = self.engine.core_mut().sched.clock_now();
         loop {
@@ -381,7 +388,7 @@ impl Vm {
 
     /// A panic of a coroutine that no tick reported (it failed while starting or while being
     /// cancelled).
-    fn collect_failure(&mut self) -> Result<(), Error> {
+    pub(super) fn collect_failure(&mut self) -> Result<(), Error> {
         match self.engine.take_coroutine_failure() {
             Some(info) => Err(panic_error(self.engine.core(), *info)),
             None => Ok(()),

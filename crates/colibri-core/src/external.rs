@@ -334,13 +334,80 @@ const WAKE_ID: u64 = u64::MAX;
 /// whether or not anything completed: what a host's cancellation uses to cut a sleep short.
 #[doc(hidden)]
 #[derive(Clone)]
-pub struct Waker(mpsc::Sender<u64>);
+pub struct Waker(Post);
 
 impl Waker {
     /// Wakes the waiter. One wake that nobody waits for is kept, and ends the next wait early;
     /// a waiter checks what it waited for and goes back to waiting.
     pub fn wake(&self) {
-        let _ = self.0.send(WAKE_ID);
+        self.0.post(WAKE_ID);
+    }
+}
+
+/// What a host that owns the thread's loop runs when something may have become due: see
+/// [`Externals::set_wake_hook`].
+pub type WakeHook = Arc<dyn Fn() + Send + Sync>;
+
+/// The state of the hook, shared by every [`Post`] of one [`Externals`].
+#[derive(Default)]
+struct HookCell {
+    /// Whether a hook is installed: what a post checks first, so that a program with none pays
+    /// one atomic load.
+    set: AtomicBool,
+    hook: Mutex<Option<WakeHook>>,
+}
+
+impl HookCell {
+    fn install(&self, hook: Option<WakeHook>) {
+        let mut slot = self
+            .hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.set.store(hook.is_some(), Ordering::SeqCst);
+        *slot = hook;
+    }
+
+    fn run(&self) {
+        if !self.set.load(Ordering::SeqCst) {
+            return;
+        }
+        // Cloned out of the lock, so a hook that posts (or installs another) cannot deadlock.
+        let hook = self
+            .hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+/// The sending end of the scheduler's queue of events (completions and wakes): the one place
+/// every thread that has something for the scheduler goes through, so that a host which owns
+/// the thread's loop (a window system's) is told with one hook, whatever the source was.
+#[derive(Clone)]
+pub struct Post {
+    tx: mpsc::Sender<u64>,
+    hook: Arc<HookCell>,
+}
+
+impl Post {
+    /// Posts `id` and then runs the hook, if there is one.
+    pub(crate) fn post(&self, id: u64) {
+        if self.tx.send(id).is_ok() {
+            self.hook.run();
+        }
+    }
+}
+
+impl From<mpsc::Sender<u64>> for Post {
+    /// A post with no hook ever (a queue that something else reads).
+    fn from(tx: mpsc::Sender<u64>) -> Post {
+        Post {
+            tx,
+            hook: Arc::default(),
+        }
     }
 }
 
@@ -348,7 +415,7 @@ impl Waker {
 #[doc(hidden)]
 pub struct Externals {
     pool: Pool,
-    tx: mpsc::Sender<u64>,
+    tx: Post,
     rx: mpsc::Receiver<u64>,
     /// Started and not yet finished or abandoned.
     pending: HashSet<u64>,
@@ -387,7 +454,10 @@ impl Externals {
         let (tx, rx) = mpsc::channel();
         Externals {
             pool,
-            tx,
+            tx: Post {
+                tx,
+                hook: Arc::default(),
+            },
             rx,
             pending: HashSet::new(),
             tokens: HashMap::new(),
@@ -419,6 +489,16 @@ impl Externals {
     /// A handle that ends [`Externals::wait`] early from another thread.
     pub fn waker(&self) -> Waker {
         Waker(self.tx.clone())
+    }
+
+    /// Runs `hook` on whatever thread posts to this scheduler, right after the post: when an
+    /// operation completes (a pool thread, a poller, a thread task that sent on a channel), when
+    /// an operation's completer is dropped, and when a [`Waker`] wakes (a host's cancel). A host
+    /// that owns the thread's loop uses it to end its own wait, so nothing is polled. The hook
+    /// must not block, must not touch the scheduler, and may run more often than there is work
+    /// (a wake is only a reason to look). `None` removes it.
+    pub fn set_wake_hook(&mut self, hook: Option<WakeHook>) {
+        self.tx.hook.install(hook);
     }
 
     fn note(&mut self, id: u64) {
@@ -510,11 +590,11 @@ impl Drop for Externals {
 }
 
 /// Tells the scheduler an operation ended, also when its thread panics.
-pub(crate) struct Notify(pub(crate) mpsc::Sender<u64>, pub(crate) u64);
+pub(crate) struct Notify(pub(crate) Post, pub(crate) u64);
 
 impl Drop for Notify {
     fn drop(&mut self) {
-        let _ = self.0.send(self.1);
+        self.0.post(self.1);
     }
 }
 
@@ -550,13 +630,13 @@ impl<R> Completer<R> {
     #[doc(hidden)]
     pub fn new(
         result: mpsc::Sender<Result<R, String>>,
-        ids: mpsc::Sender<u64>,
+        ids: impl Into<Post>,
         op: u64,
         token: Arc<CancelToken>,
     ) -> Self {
         Completer {
             result: Some(result),
-            _notify: Notify(ids, op),
+            _notify: Notify(ids.into(), op),
             token,
         }
     }
@@ -718,7 +798,7 @@ mod tests {
             }
             let completer = Completer {
                 result: Some(result_tx),
-                _notify: Notify(ids_tx, 7),
+                _notify: Notify(ids_tx.into(), 7),
                 token: Arc::clone(&token),
             };
             let cancel_returned = Arc::new(AtomicBool::new(false));
@@ -787,7 +867,7 @@ mod tests {
         let (result_tx, result_rx) = mpsc::channel::<Result<u8, String>>();
         let completer = Completer {
             result: Some(result_tx),
-            _notify: Notify(ids_tx, 3),
+            _notify: Notify(ids_tx.into(), 3),
             token: Arc::new(CancelToken::default()),
         };
         drop(completer);
@@ -956,5 +1036,104 @@ mod tests {
         });
         assert!(!ran.load(Ordering::SeqCst), "a cancelled job does not run");
         assert_eq!(budget.running(), 0, "its slot came back");
+    }
+
+    /// The wake hook runs after every kind of post to the scheduler's queue: a completion, a
+    /// completer dropped without a result, a pool job, a waker; once each, on the posting thread
+    /// and after the id is in the queue. A removed hook runs no more.
+    #[test]
+    fn the_wake_hook_runs_for_every_source_of_a_post() {
+        let mut ext = super::Externals::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        {
+            let calls = Arc::clone(&calls);
+            ext.set_wake_hook(Some(Arc::new(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+            })));
+        }
+        let seen = || calls.load(Ordering::SeqCst);
+        // A completion from another thread.
+        let (completer, _rx) = ext.begin::<u8>(1);
+        std::thread::spawn(move || completer.complete(5))
+            .join()
+            .unwrap();
+        assert_eq!(seen(), 1, "a completion");
+        // A completer dropped without a result.
+        let (completer, _rx) = ext.begin::<u8>(2);
+        drop(completer);
+        assert_eq!(seen(), 2, "a dropped completer");
+        // A host's wake (what a cancel does).
+        ext.waker().wake();
+        assert_eq!(seen(), 3, "a waker");
+        // Replaced: the new hook runs, the old one no more; the id is in the queue by then.
+        let (completer, _rx) = ext.begin::<u8>(3);
+        let replaced = Arc::new(AtomicBool::new(false));
+        {
+            let replaced = Arc::clone(&replaced);
+            ext.set_wake_hook(Some(Arc::new(move || {
+                replaced.store(true, Ordering::SeqCst);
+            })));
+        }
+        completer.complete(1);
+        assert!(replaced.load(Ordering::SeqCst), "the replacement hook ran");
+        assert_eq!(seen(), 3, "the replaced hook did not");
+        assert!(
+            ext.wait(std::time::Duration::from_secs(5)),
+            "the id was posted"
+        );
+        // Removed: nothing runs.
+        ext.set_wake_hook(None);
+        let (completer, _rx) = ext.begin::<u8>(4);
+        completer.complete(1);
+        ext.waker().wake();
+        assert_eq!(seen(), 3);
+    }
+
+    /// The hook runs after the id is in the queue, never before: a driver that the hook wakes
+    /// steps at once, and a step that found the queue still empty would go back to sleep with
+    /// the work in it and nobody left to wake it.
+    #[test]
+    fn the_wake_hook_runs_once_the_post_is_in_the_queue() {
+        let (tx, rx) = mpsc::channel::<u64>();
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let post = super::Post::from(tx);
+        {
+            let rx = Arc::clone(&rx);
+            let seen = Arc::clone(&seen);
+            post.hook.install(Some(Arc::new(move || {
+                let got = rx.lock().unwrap().try_recv().ok();
+                seen.lock().unwrap().push(got);
+            })));
+        }
+        let waker = super::Waker(post.clone());
+        std::thread::spawn(move || drop(Notify(post, 11)))
+            .join()
+            .unwrap();
+        waker.wake();
+        assert_eq!(*seen.lock().unwrap(), [Some(11), Some(super::WAKE_ID)]);
+    }
+
+    /// A job that the pool runs ends with a post too: the hook runs for it.
+    #[test]
+    fn the_wake_hook_runs_when_a_pool_job_ends() {
+        let mut sched = crate::sched::Scheduler::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        {
+            let calls = Arc::clone(&calls);
+            sched.ext().set_wake_hook(Some(Arc::new(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+            })));
+        }
+        let p = sched.submit_work(|_| 9u8).expect("submit");
+        assert!(sched.ext().wait(std::time::Duration::from_secs(20)));
+        // The hook runs on the pool's thread right after the post: the wait may see the id
+        // before it has run.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while calls.load(Ordering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < deadline, "the hook never ran");
+            std::thread::yield_now();
+        }
+        assert_eq!(sched.collect(p, super::Waited::Blocked).expect("result"), 9);
     }
 }

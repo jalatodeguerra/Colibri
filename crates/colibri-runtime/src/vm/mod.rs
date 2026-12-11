@@ -52,12 +52,14 @@ pub(super) enum LoadMode {
 mod builder;
 mod event_loop;
 mod load;
+mod main_loop;
 mod register;
 mod session;
 mod testing;
 mod worker;
 
 pub use builder::VmBuilder;
+pub use main_loop::{Failed, LoopWaker, MainLoop, MainLoopError, RemoteLoop, Step};
 pub use register::{HostModule, Module};
 pub use session::{SessionCheck, SessionError};
 pub use testing::TestInfo;

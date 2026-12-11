@@ -224,6 +224,222 @@ that the host feeds (a thread sends into it) and a Colibri coroutine that receiv
 coroutine that only receives from such a channel does not keep the program alive either, and
 nothing needs to be cancelled or abandoned.
 
+## A window system that owns the main thread
+
+Some Rust crates must run their event loop on the main thread, and sleep in it: a window system
+(`winit` and `tao` refuse any other thread on macOS), a game loop, an audio host. `Ctx::run_async`
+cannot help (it moves the work to another thread), and a function that simply blocks in that loop
+would freeze every coroutine, timer, thread task and socket of the program. So the binding takes
+the loop over, and `colibri` runs the program from inside it. A host function calls
+`Ctx::take_main_loop` with a *driver*, and returns at once:
+
+- When the program would sleep in its event loop (`colibri run` after `main` and the top-level
+  statements, `colibri run --watch`, a program made by `colibri build`, an embedder's
+  `Vm::run_event_loop`), the `Vm` calls the driver on the same thread instead, with a `MainLoop`.
+- The driver runs the window system's loop. On every turn of it (an event, a timeout, a wake) it
+  calls `main_loop.step()`, which does what a turn of the normal event loop does: it ends with the
+  error of a cancel, reloads the program under `--watch`, ticks the scheduler with the time that
+  has passed, and returns `Step::Wait(timeout)`: how long the window system may sleep (`None`:
+  until it is woken). `Step::Done(timeout)` says that no coroutine has anything left to do; a
+  headless driver returns, and a window that stays open goes on and sleeps for at most `timeout`
+  (`None` except under `--watch`, where `step` is also where an edit is seen).
+- The driver gives the `MainLoop` a `LoopWaker` with `set_waker`. The runtime calls it, from
+  whichever thread has news, whenever work becomes due before the timeout it gave: a background
+  operation ended (`run_async`), a socket became ready, a thread task sent on a channel or
+  finished, a signal arrived, a cancel was requested. It is a closure that wakes the window
+  system's loop (for winit, `EventLoopProxy::send_event`), so that the loop sleeps until
+  something happens and is never polled. A wake is only a reason to look: it may come when there
+  is nothing to do, and while the loop is awake, so the loop keeps it pending (an event queue
+  does) and calls `step` when it gets to it. It may run on any thread, the driver's own included
+  (inside a `step`), so it must not block, panic or take a lock the driver holds while it steps.
+- A window event that must reach the script calls a `Callback` with the `MainLoop` as its caller:
+  `on_key.call(main_loop, (key,))`. Call `step` again after it, since the script may have started
+  a coroutine or a timer.
+- What ends the run is an `Err` that the driver returns (`?` on `step` and on the callbacks): a
+  panic of a coroutine or of a callback (`os.exit` too), an exhausted budget, a cancel. The `Vm`
+  reports it as for the normal loop, with the same exit code. When the driver returns `Ok` the run
+  is over: the coroutines still alive are cancelled at the shutdown, as when the loop ends with
+  coroutines that wait for something nobody will send.
+
+This is a binding with a stand-in for the window system, a queue of events and a condvar to sleep
+on, which is all a test needs (the real thing is the same shape: `winit`'s `about_to_wait` calls
+`step`, its `user_event` is the wake, and `set_control_flow(WaitUntil(..))` is the sleep). The
+script's `ticker` keeps printing while the "window" is open, and `window.close()` is the user
+closing it:
+
+```rust
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use colibri_runtime as colibri;
+
+enum Event {
+    Wake,
+    Key(String),
+    Close,
+}
+
+/// The window system: events from any thread, and a loop that sleeps until one arrives.
+#[derive(Clone, Default)]
+struct Os(Arc<(Mutex<VecDeque<Event>>, Condvar)>);
+
+impl Os {
+    fn send(&self, event: Event) {
+        self.0.0.lock().unwrap().push_back(event);
+        self.0.1.notify_one();
+    }
+
+    /// Sleeps for at most `timeout` (`None`: until an event), and takes what has come.
+    fn wait(&self, timeout: Option<Duration>) -> Vec<Event> {
+        let limit = Instant::now() + timeout.unwrap_or(Duration::from_secs(60));
+        let mut queue = self.0.0.lock().unwrap();
+        while queue.is_empty() {
+            let left = limit.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            queue = self.0.1.wait_timeout(queue, left).unwrap().0;
+        }
+        queue.drain(..).collect()
+    }
+}
+
+/// The driver: the window system's loop, with the program's scheduler stepped from it.
+fn drive(
+    os: Os,
+    on_key: colibri::Callback<(String,), ()>,
+    main_loop: &mut colibri::MainLoop<'_>,
+) -> Result<(), colibri::Error> {
+    let waker = os.clone();
+    main_loop.set_waker(colibri::LoopWaker::new(move || waker.send(Event::Wake)));
+    loop {
+        let timeout = match main_loop.step()? {
+            colibri::Step::Wait(timeout) => timeout,
+            // The window stays open with nothing to run: sleep until an event (or, under
+            // `--watch`, until it is time to look at the files again).
+            colibri::Step::Done(timeout) => timeout,
+        };
+        for event in os.wait(timeout) {
+            match event {
+                Event::Wake => {}
+                Event::Key(key) => on_key.call(main_loop, (key,))?,
+                Event::Close => return Ok(()),
+            }
+        }
+    }
+}
+
+#[colibri::module]
+fn window(m: &mut colibri::Module<'_>) -> Result<(), colibri::Error> {
+    let os = Os::default();
+    // `window.run(on_key)`: the window's loop starts when the program would sleep.
+    let taking = os.clone();
+    m.register_fn(
+        "run",
+        move |cx: &mut colibri::Ctx, on_key: colibri::Callback<(String,), ()>| {
+            let os = taking.clone();
+            cx.take_main_loop(move |main_loop| drive(os, on_key, main_loop))
+                .map_err(|e| e.to_string())
+        },
+    )?;
+    let pressing = os.clone();
+    m.register_fn("press", move |key: String| pressing.send(Event::Key(key)))?;
+    m.register_fn("close", move || os.send(Event::Close))?;
+    Ok(())
+}
+
+fn main() -> Result<(), colibri::Error> {
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
+    __colibri_binding::register(&mut vm, "window")?;
+    vm.load_source(
+        "main.colibri",
+        r#"
+import window
+
+fn ticker() {
+    for i in 1..=3 {
+        wait(0.1)
+        print("tick {i}")
+        if i == 1 {
+            window.press("a")
+        }
+    }
+    window.close()
+}
+
+fn main() {
+    go ticker()
+    window.run(fn(key: str) { print("key {key}") })
+    print("main is over")
+}
+"#,
+    )?;
+    vm.run_main()?;
+    // `colibri run` does this after `main`: the program's loop is the window's.
+    vm.run_event_loop()?;
+    assert_eq!(out.contents(), "main is over\ntick 1\nkey a\ntick 2\ntick 3\n");
+    Ok(())
+}
+```
+
+`window.run` returns when it has taken the loop; the loop starts when `main` has returned, so
+code after `run` in `main` runs before the window opens. A binding that wants code to run when the
+window closes takes a second callback and calls it from the driver before it returns. A second
+`run` while a driver waits to start is an error (`MainLoopError::Taken`), and a thread task has no
+main thread to give (`NotMain`).
+
+Under `colibri run --watch` the driver stays when the program is reloaded: a patch changes the
+function bodies the driver calls into, and a restart runs `main` again, whose `window.run` finds
+the loop running (`MainLoopError::Running`). The binding then replaces what the old program gave
+it. A `Callback` is only good for the program that made it, so a binding that keeps one for a driver
+that may outlive a restart puts it in the `Vm`'s state (`cx.insert_state`) and has the driver
+read it from there (`main_loop.vm().state_mut::<..>()`) on each event. The reload itself happens
+in `step`, between two ticks, as in the normal loop.
+
+An embedder without a binding hands the thread over with `vm.run_main_loop(|main_loop| ..)`. A
+driver that keeps its own time (a fixed frame rate) uses `main_loop.tick(dt)`,
+`main_loop.next_wake(poll)` and `main_loop.coroutine_count()` instead of `step`, the pieces `step`
+is made of (use one or the other: `step` measures the time since its own last call). The loop
+ticks on the `Vm`'s clock, so a driver does not drive a `Vm` whose clock is a fake one: its
+sleeps would be real. A coroutine that waits for a condition (`wait_until`) is looked at every
+millisecond, as in the normal loop, so a program that has one wakes the window system a thousand
+times a second; use `wait` or a signal where the program can.
+
+### When the window system insists on the process's main thread
+
+`colibri run` and a built program run the program on a thread of their own, with a big stack,
+and keep the process's main thread free. A driver made with `take_main_loop` runs on the program's
+thread. That is enough where a window system may run on any thread (Windows and Linux, where
+`winit` asks for it with `with_any_thread(true)`), and not on macOS, where AppKit must be driven
+from the main thread. For that, a host function calls `Ctx::take_main_thread_loop` with a
+driver that is `Send`: it runs on the process's main thread, and gets a `RemoteLoop` instead of a
+`MainLoop`. The `Vm` stays on its thread and answers the driver's requests: `remote.step()`
+(one `step`), `remote.set_waker(..)`, and `remote.try_with(|main_loop| ..)` or
+`remote.with(|main_loop| ..)` for anything else that needs the program, such as calling a script
+callback. A closure of `with` runs on the program's thread, so it is `Send`; a `Callback` is not,
+so a binding keeps it in the `Vm`'s state (`cx.insert_state`) and takes it out there
+(`main_loop.vm().state_mut::<..>()`). An error that the program ends with (a panic, a cancel, a
+budget) stays on the program's side and is the run's error as before; the driver sees `Failed` and
+leaves its loop (`?` turns it into an `Error`, and the run reports the program's). The driver's
+own error, such as a window system that cannot start, is the run's error too. A driver that panics
+is an error of the run, not a crash of the process.
+
+While the driver waits for a `RemoteLoop` call, the main thread runs nothing else, not even the
+window system's own queue of work. So code on the program's thread, such as a host function that a
+callback calls, must not wait for the main thread: the two would wait for each other. On macOS,
+`winit`'s and `tao`'s window methods do exactly that when they are called from another thread
+(they run on the main thread and wait). A binding therefore does not call a window from a host
+function. It sends what the script asked for (`window.set_title(..)`) to its event loop's proxy,
+and the driver does it on the main thread.
+
+Everything else is as for `take_main_loop`: the loop starts where `run_event_loop` would, `--watch`
+reloads at the tick, a built program does the same. The error `MainLoopError::NoMainThread` says
+that the host did not name its main thread (`Vm::set_main_thread`): the command line tool does, and
+an embedder makes the handle with `colibri::main_thread()`, gives it to the `Vm` and serves it on
+the thread that must be the main one.
+
 ## Building the crate on its own
 
 The crate names `colibri-runtime = "0.1"`, and that crate is not on crates.io (Colibri is not
