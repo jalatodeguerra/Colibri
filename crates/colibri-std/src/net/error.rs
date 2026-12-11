@@ -45,6 +45,11 @@ error_kind!(
         /// `read_line` got a line that is not UTF-8 text (the line is gone from the stream, as
         /// with `fs.File`: a program that expects binary data reads it with `read`).
         InvalidData,
+        /// TLS failed: the handshake (a certificate that is not valid for the name, expired, or
+        /// from an authority that is not trusted; no common protocol; the peer's alert), a
+        /// stream that ended without the TLS `close_notify` (it may have been cut short), or a
+        /// certificate or key that cannot be used. The message says which.
+        Tls,
         /// Anything else, with the system's own text (also: out of descriptors or memory, a
         /// thread that cannot be started for an operation or for a name lookup, a read or accept
         /// refused because it could never finish). The one variant whose text is not always
@@ -121,6 +126,9 @@ fn kind_of_unix_code(code: i32) -> Option<Kind> {
 
 /// The variant of `net.Error` an I/O error is.
 pub(crate) fn kind_of(e: &io::Error) -> Kind {
+    if super::tls::is_tls(e) {
+        return Kind::Tls;
+    }
     if let Some(code) = e.raw_os_error() {
         #[cfg(windows)]
         if let Some(kind) = kind_of_windows_code(code) {
@@ -199,6 +207,7 @@ fn describe(kind: Kind, e: &io::Error, listening: bool) -> String {
             "permission denied",
             " (ports below 1024 may need more rights: use a higher port)",
         ),
+        Kind::Tls => return super::tls::describe(e),
         Kind::UnexpectedEnd => ("unexpected end of stream", ""),
         Kind::InvalidData => ("invalid data", ""),
         _ if out_of_descriptors(e) => {
