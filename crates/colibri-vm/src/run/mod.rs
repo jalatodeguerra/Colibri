@@ -137,7 +137,7 @@ impl Machine {
                 );
                 #[cfg(debug_assertions)]
                 debug_assert!(
-                    usize::from($i) < regs_end,
+                    ($i as usize) < regs_end,
                     "r{} is beyond the {} registers `unchecked_regs_end` gives this instruction",
                     $i,
                     regs_end
@@ -163,7 +163,7 @@ impl Machine {
                 );
                 #[cfg(debug_assertions)]
                 debug_assert!(
-                    usize::from($i) < regs_end,
+                    ($i as usize) < regs_end,
                     "r{} is beyond the {} registers `unchecked_regs_end` gives this instruction",
                     $i,
                     regs_end

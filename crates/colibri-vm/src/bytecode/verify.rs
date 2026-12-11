@@ -14,13 +14,30 @@ impl Op {
     /// Exhaustive on purpose: a new instruction must be classified, and one whose `exec` arm
     /// uses `rd!`, `wr!` or `put!` (or a macro built on them) must be given its registers here.
     pub(crate) fn unchecked_regs_end(&self) -> usize {
-        let end = |rs: &[Reg]| rs.iter().map(|&r| usize::from(r) + 1).max().unwrap_or(0);
+        // A macro of plain compares, not a closure over a slice with `iter().max()`: a debug
+        // build of `exec` calls this for every instruction it runs (the check of `rd!` and
+        // `wr!`), and at opt-level 0 the closure, the iterator and the conversions cost several
+        // times what the instruction itself does.
+        macro_rules! end {
+            ($($r:expr),+) => {{
+                let mut end = 0usize;
+                $(
+                    // Typed, so that only a register can be given (`as` would take anything).
+                    let r: Reg = $r;
+                    let e = r as usize + 1;
+                    if e > end {
+                        end = e;
+                    }
+                )+
+                end
+            }};
+        }
         match *self {
             Op::LoadUnit { d }
             | Op::LoadBool { d, .. }
             | Op::LoadInt { d, .. }
             | Op::LoadK { d, .. }
-            | Op::GetGlobal { d, .. } => end(&[d]),
+            | Op::GetGlobal { d, .. } => end!(d),
             Op::Copy { d, s }
             | Op::Move { d, s }
             | Op::NewCell { l: d, s }
@@ -45,12 +62,12 @@ impl Op {
             | Op::ListPush { l: d, v: s }
             | Op::ListPushMove { l: d, v: s }
             | Op::Unpack { d, s, .. }
-            | Op::UnpackMove { l: d, s, .. } => end(&[d, s]),
-            Op::StrStartsWith { d, s, p } => end(&[d, s, p]),
+            | Op::UnpackMove { l: d, s, .. } => end!(d, s),
+            Op::StrStartsWith { d, s, p } => end!(d, s, p),
             Op::AddFieldF { d, l, b, .. }
             | Op::SubFieldF { d, l, b, .. }
             | Op::MulFieldF { d, l, b, .. }
-            | Op::DivFieldF { d, l, b, .. } => end(&[d, l, b]),
+            | Op::DivFieldF { d, l, b, .. } => end!(d, l, b),
             Op::FieldAddMulF { l, b, .. }
             | Op::FieldSubMulF { l, b, .. }
             | Op::FieldAddF { l, b, .. }
@@ -59,16 +76,16 @@ impl Op {
             | Op::FieldDivF { l, b, .. }
             | Op::FieldAddI { l, b, .. }
             | Op::FieldSubI { l, b, .. }
-            | Op::FieldMulI { l, b, .. } => end(&[l, b]),
+            | Op::FieldMulI { l, b, .. } => end!(l, b),
             // `ForMapNext` and `ForSetNext` run in `op_for_next` with checked accesses; `ForIterNext`
             // reads the iterator's register in the dispatch loop, to find out whether it is a
             // channel's.
-            Op::ForIterNext { a, .. } => end(&[a]),
-            Op::ForListNext { d, a } => end(&[d, a.saturating_add(1)]),
-            Op::ForListNextVar { d, a } => end(&[d, a.saturating_add(2)]),
-            Op::ForListNextLend { d, a } => end(&[d, a.saturating_add(3)]),
-            Op::ForWriteBackLend { l, a } => end(&[l, a.saturating_add(3)]),
-            Op::SetField { l, s, .. } => end(&[l, s]),
+            Op::ForIterNext { a, .. } => end!(a),
+            Op::ForListNext { d, a } => end!(d, a.saturating_add(1)),
+            Op::ForListNextVar { d, a } => end!(d, a.saturating_add(2)),
+            Op::ForListNextLend { d, a } => end!(d, a.saturating_add(3)),
+            Op::ForWriteBackLend { l, a } => end!(l, a.saturating_add(3)),
+            Op::SetField { l, s, .. } => end!(l, s),
             Op::Drop { r }
             | Op::DropInert { r }
             | Op::DropCheck { r }
@@ -79,8 +96,8 @@ impl Op {
             | Op::TestInt { r, .. }
             | Op::Return { s: r }
             | Op::ReturnCopy { s: r }
-            | Op::IterIsUser { a: r } => end(&[r]),
-            Op::DropN { r, n } => usize::from(r) + usize::from(n),
+            | Op::IterIsUser { a: r } => end!(r),
+            Op::DropN { r, n } => r as usize + n as usize,
             Op::AddI { d, a, b }
             | Op::SubI { d, a, b }
             | Op::MulI { d, a, b }
@@ -97,19 +114,19 @@ impl Op {
             | Op::LtF { d, a, b }
             | Op::LeF { d, a, b }
             | Op::EqF { d, a, b }
-            | Op::NeF { d, a, b } => end(&[d, a, b]),
+            | Op::NeF { d, a, b } => end!(d, a, b),
             Op::JmpNotLtI { a, b, .. }
             | Op::JmpNotLeI { a, b, .. }
             | Op::JmpNotEqI { a, b, .. }
             | Op::JmpNotNeI { a, b, .. }
             | Op::ForRangeNext { i: a, end: b, .. }
-            | Op::ForRangeNextIncl { i: a, end: b, .. } => end(&[a, b]),
+            | Op::ForRangeNextIncl { i: a, end: b, .. } => end!(a, b),
             Op::JmpNotLtIK { a, .. }
             | Op::JmpNotLeIK { a, .. }
             | Op::JmpNotGtIK { a, .. }
             | Op::JmpNotGeIK { a, .. }
             | Op::JmpNotEqIK { a, .. }
-            | Op::JmpNotNeIK { a, .. } => end(&[a]),
+            | Op::JmpNotNeIK { a, .. } => end!(a),
             Op::CheckGlobal { .. }
             | Op::GetGlobalChecked { .. }
             | Op::SetGlobal { .. }
