@@ -29,9 +29,9 @@ enum Error {
 Why a WebSocket call failed, apart from the connection itself: a connect that is refused, a timeout, a reset, a stream that ended, a TLS failure are `net.Error`, as they are for a `net.Conn`.
 
 - `Handshake`: The opening handshake failed: the URL is not a `ws` or `wss` URL, the server did not answer `101 Switching Protocols` or answered wrongly (a status, a missing or wrong `Sec-WebSocket-Accept`, an extension or a subprotocol that was not offered), or the request that `accept` read was not a WebSocket upgrade.
-- `Protocol`: The peer broke the protocol: a reserved bit or opcode, a control frame that is long or fragmented, a length that is not in its shortest form, a frame masked the wrong way (a client's must be masked and a server's must not), a continuation with no message begun, a new message inside one, a close frame with a code that cannot be sent. The close frame with code 1002 was sent and the connection is finished.
-- `TooBig`: A frame or a message went over the limit (`set_max_frame`, `set_max_message`). A frame that is over is refused as soon as its header says so, before its payload is waited for. The close frame with code 1009 was sent and the connection is finished.
-- `InvalidUtf8`: A text message, or the reason of a close frame, was not UTF-8, detected at the first bad byte. The close frame with code 1007 was sent and the connection is finished.
+- `Protocol`: The peer broke the protocol: a reserved bit or opcode, a control frame that is long or fragmented, a length that is not in its shortest form, a frame masked the wrong way (a client's must be masked and a server's must not), a continuation with no message begun, a new message inside one, a close frame with a code that cannot be sent. The close frame with code 1002 was sent (within the close timeout: the message says when the peer did not take it) and the connection is finished.
+- `TooBig`: A frame or a message went over the limit (`set_max_frame`, `set_max_message`). A frame that is over is refused as soon as its header says so, before its payload is waited for. The close frame with code 1009 was sent (within the close timeout: the message says when the peer did not take it) and the connection is finished.
+- `InvalidUtf8`: A text message, or the reason of a close frame, was not UTF-8, detected at the first bad byte. The close frame with code 1007 was sent (within the close timeout: the message says when the peer did not take it) and the connection is finished.
 - `Closed`: The connection is closed: the close handshake is over, this end has sent its close frame (so no message can follow it), or a failure ended the connection.
 
 ### `Message`
@@ -110,7 +110,7 @@ Seconds each step of the opening handshake may take (the connect, the TLS handsh
 fn set_close_timeout(self, seconds: float)
 ```
 
-Seconds `Socket.close` waits for the peer's close frame; `0` for no limit; the start is 5. The connection is closed when it runs out.
+Seconds a close may take: `Socket.close` sending its close frame and waiting for the peer's, and the close frame a socket sends when it answers the peer's or when the peer broke the rules. `0` for no limit; the start is 5. The connection is closed when it runs out, so a peer that reads nothing cannot hold a close.
 
 ### `Socket`
 
@@ -150,7 +150,7 @@ Sends a binary message in one frame.
 fn ping(self, data: Bytes) -> Result[()]
 ```
 
-Sends a ping with up to 125 bytes of `data`. The pong is dropped by `receive`: a program that wants to know that the peer is alive reads with a `set_timeout`, as any frame of the peer shows it.
+Sends a ping with up to 125 bytes of `data`. The peer's pong is read and dropped by `receive`, which does not return for it (and whose `set_timeout` it does not extend), so a pong does not show the script that the peer is alive: a program that needs to know sends messages of its own that the peer answers, and reads with a `set_timeout`.
 
 #### `Socket.close`
 
@@ -158,7 +158,7 @@ Sends a ping with up to 125 bytes of `data`. The pong is dropped by `receive`: a
 fn close(self, code: int, reason: str) -> Result[()]
 ```
 
-The closing handshake from this end: sends a close frame with `code` (1000 for a normal close, 1001 to 1003 and 1007 to 1014 as RFC 6455 defines them, 3000 to 4999 for your own) and a `reason` of at most 123 bytes, then reads and drops what the peer still sends until its close frame arrives (at most the close timeout of the `Options`), and closes the connection. Does nothing when the connection is closed already. If another coroutine is in `receive`, it gets the peer's close frame and returns `none`. A code or reason that cannot be sent is a panic.
+The closing handshake from this end: sends a close frame with `code` (1000 for a normal close, 1001 to 1003 and 1007 to 1014 as RFC 6455 defines them, 3000 to 4999 for your own) and a `reason` of at most 123 bytes, then reads and drops what the peer still sends until its close frame arrives, and closes the connection. All of it takes at most the close timeout of the `Options`: a close frame that cannot be sent in that time (a peer that reads nothing) is `net.Error.Timeout`, and the connection is closed all the same. Does nothing when the connection is closed already. If another coroutine is in `receive`, it gets the peer's close frame and returns `none`. A code or reason that cannot be sent is a panic.
 
 #### `Socket.abort`
 
