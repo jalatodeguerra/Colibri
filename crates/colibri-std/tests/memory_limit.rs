@@ -324,6 +324,9 @@ fn whole_file_reads_of_a_file_without_an_end_stop_at_the_memory_limit() {
     let out = dir.join("out.gz").to_string_lossy().into_owned();
     let zero = "/dev/zero".to_string();
     let mut vm = vm();
+    // Far more than the limit lets the reads take (8 MiB is 131,072 steps of bytes): it only
+    // ends a read that the limit does not, with an error the assertions below refuse.
+    vm.set_instruction_budget(Some(2_000_000));
     for name in ["read", "read_bytes", "zip_list"] {
         BIGGEST.with(|b| b.set(0));
         let res = call_text(&mut vm, name, zero.clone());

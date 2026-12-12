@@ -184,6 +184,8 @@ impl<'a> Ctx<'a> {
     /// its own (a call costs one step, however long it runs). When the budget is used up or
     /// the run is cancelled this does not return: the program ends with the error the host
     /// sees ([`Error::BudgetExhausted`], [`Error::Cancelled`]), as for [`Ctx::reserve_memory`].
+    /// The safepoint it runs when a window of steps ends also checks the memory limit, so it
+    /// may end the program with [`Error::MemoryLimit`] too.
     ///
     /// Call it as the work proceeds, in blocks (a thousand elements, say), not once before it:
     /// a walk of a value that shares its parts can visit far more than the value holds. It
