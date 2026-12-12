@@ -40,6 +40,12 @@ This prints `1.0`, `5.0` and `4.0`. A foreign function is called like a Colibri 
 into C may block the thread it is on, so a coroutine that makes one holds everything else up while
 it runs.
 
+A function with a variable argument list (`printf`, `open`, `fcntl`) must not be declared: a call
+goes through a fixed signature, and for a variadic function that is a different call on some
+systems (on Apple's arm64 the variable arguments go on the stack, where a fixed call does not put
+them). It may seem to work on another system and not on that one. Write a small C wrapper with
+fixed parameters (`int say(const char *s)`) and declare that.
+
 ## Types that cross
 
 | In Colibri | In C |

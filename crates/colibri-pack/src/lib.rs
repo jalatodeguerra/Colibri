@@ -47,6 +47,7 @@
 //! assets must fill the rest of the payload exactly. Nothing here allocates what a length says
 //! before it has been checked against the bytes that are left, so a damaged pack is an error and
 //! never a crash.
+#![forbid(unsafe_code)]
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};

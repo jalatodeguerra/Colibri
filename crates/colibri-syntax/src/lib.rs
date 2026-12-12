@@ -1,5 +1,6 @@
 //! Shared front-end types for Colibri: source files, spans, diagnostics, the
 //! lexer, the AST and the parser.
+#![forbid(unsafe_code)]
 
 pub mod ast;
 pub mod ast_dump;

@@ -26,6 +26,7 @@
 //!
 //! An option `crate = path` names the runtime crate when it is not `colibri_runtime`:
 //! `#[colibri::export(value, crate = my_engine::colibri)]`.
+#![forbid(unsafe_code)]
 
 mod expand;
 

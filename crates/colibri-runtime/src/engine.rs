@@ -198,6 +198,7 @@ pub(crate) trait RuntimeEngine: HostCx {
     /// As `colibri_vm::Machine::bind_extern`: opening the library runs its initialisers and the
     /// program then calls C code, so the caller must have the embedder's trust in that native
     /// code, which is the `ffi` capability.
+    #[allow(unsafe_code)]
     unsafe fn bind_extern(
         &mut self,
         id: HostFnId,

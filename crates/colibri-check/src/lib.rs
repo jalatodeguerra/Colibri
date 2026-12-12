@@ -5,6 +5,7 @@
 //! (so declarations may appear in any order), then check each body with bidirectional type
 //! inference scoped to that body. The checker keeps going after an error, using
 //! [`types::Ty::Error`] to avoid cascades, and never panics on any input.
+#![forbid(unsafe_code)]
 
 mod adt;
 mod attrs;

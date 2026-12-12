@@ -162,6 +162,7 @@ impl Vm {
 
     /// Installs the host functions the program uses. One whose capability was not granted
     /// stays a trap: the checker already refused every call of it.
+    #[allow(unsafe_code)] // the one `unsafe` block, the `extern` binding below
     pub(super) fn install_host_fns(&mut self, program: &Program) -> Result<(), Error> {
         for (i, def) in program.host_fns.iter().enumerate() {
             // A function of an `extern` block is bound to its C library now, so a missing
