@@ -40,12 +40,11 @@ use std::rc::Rc;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F64, I8, I64};
-use cranelift_codegen::ir::{
-    AbiParam, Block, InstBuilder, MemFlagsData, UserFuncName, Value as IrValue,
-};
+use cranelift_codegen::ir::{Block, InstBuilder, MemFlagsData, UserFuncName, Value as IrValue};
 use cranelift_frontend::{FunctionBuilder, Variable};
 use cranelift_module::{Linkage, Module};
 
+use super::abi::AbiFn;
 use super::jit::JitHandle;
 use super::layout::{self, Layout};
 use super::lower::Declined;
@@ -220,10 +219,7 @@ fn compile(
     let mut ctx = jit.ctx.borrow_mut();
     let mut fctx = jit.fctx.borrow_mut();
     ctx.clear();
-    let mut sig = module.make_signature();
-    sig.params.push(AbiParam::new(I64));
-    sig.returns
-        .push(AbiParam::new(cranelift_codegen::ir::types::I32));
+    let sig = <LeafFn as AbiFn>::shape().signature(module.make_signature().call_conv);
     ctx.func.signature = sig.clone();
     let n = jit.counter.get();
     jit.counter.set(n + 1);

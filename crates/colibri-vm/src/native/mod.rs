@@ -28,6 +28,7 @@
 //!
 //! `unsafe` lives in this module and is commented where it is used.
 
+mod abi;
 mod analysis;
 #[cfg(test)]
 mod driver;
@@ -83,7 +84,7 @@ pub(crate) const MAX_FAST_PARAMS: usize = 3;
 
 /// The machine function of a compiled chunk: the context, the entry (an index into `entries`, or
 /// `FAST_ENTRY`) and the scalar entry's arguments (raw payloads, unused by the other entries).
-pub(crate) type NativeFn = extern "C" fn(*mut NativeCtx, u32, i64, i64, i64) -> u32;
+pub(crate) type NativeFn = unsafe extern "C" fn(*mut NativeCtx, u32, i64, i64, i64) -> u32;
 
 /// What `rt_call` returns to native code.
 pub(crate) const CALL_RETURNED: u32 = 0;
@@ -1352,7 +1353,13 @@ pub(crate) fn activate(ctx: &mut NativeCtx, code: &NativeCode, entry: u32) -> u3
             "native code entered a frame whose registers are not all in the register file"
         );
     }
-    let status = (code.func)(std::ptr::from_mut(ctx), entry, 0, 0, 0);
+    // SAFETY: `code.func` is the machine function of `code`, which the caller holds (an `Rc` of
+    // it, or the chunk's own: `run_native`, `rt_call`), and so does the machine code's module
+    // (`_jit`). `ctx` is the context of this activation, whose pointers are valid for as long as
+    // it is used (native-01: the invariant of `NativeCtx`). `entry` is an index into
+    // `code.entries` (the callers take it from `entry_at`); any other index is sent by the
+    // function's own switch to its fallback exit, which leaves the frame as it is.
+    let status = unsafe { (code.func)(std::ptr::from_mut(ctx), entry, 0, 0, 0) };
     if status == RETURNED {
         return RETURNED;
     }
