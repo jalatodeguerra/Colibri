@@ -423,7 +423,7 @@ impl Gen {
                 2 | 3 => {
                     let ix = self.index(vars);
                     let on = self.rng.chance(50);
-                    if self.rng.chance(6) {
+                    if self.rng.chance(15) {
                         // Not guarded: the index may be out of range, and the panic must agree.
                         let e = self.int_expr(vars, 1, 0);
                         self.line(indent, &format!("{t} += xs[{e}] % 100"));
@@ -663,9 +663,22 @@ impl Gen {
         self.extra = ["xs.len()", "s0.len()", "p0.x", "p0.y", "o0.n", "bump"]
             .map(String::from)
             .to_vec();
-        let vars: Vec<String> = ["a", "b", "acc"].map(String::from).to_vec();
+        let mut vars: Vec<String> = ["a", "b", "acc"].map(String::from).to_vec();
         let n = 3 + self.rng.below(6);
-        self.boxed_stmts(1, &vars, n);
+        // Mostly in a loop: the compiler gives the inline paths of list, string and object access
+        // (and of reference counting) to code in a loop only, and the helpers to the rest.
+        if self.rng.chance(85) {
+            let trips = 2 + self.rng.below(5);
+            self.line(1, &format!("for it in 0..{trips} {{"));
+            self.line(2, "let mut ci = it");
+            vars.push("ci".to_string());
+            self.depth = 1;
+            self.boxed_stmts(2, &vars, n);
+            self.depth = 0;
+            self.line(1, "}");
+        } else {
+            self.boxed_stmts(1, &vars, n);
+        }
         self.line(
             1,
             "return (acc + xs.len() + s0.len() + p0.x - p0.y + o0.n + o0.sum() + bump) % 1000003",

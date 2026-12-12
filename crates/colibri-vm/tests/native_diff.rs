@@ -123,9 +123,14 @@ fn the_generated_programs_cover_boxed_values() {
     ];
     let mut missing: Vec<&str> = wanted.to_vec();
     let (mut drops, mut out_of_range, mut native_boxed) = (0, 0, 0);
-    for seed in 1..=60 {
+    // Generating is cheap; running is not, so the sources of 300 seeds are looked at and the
+    // programs of the first 80 are run.
+    for seed in 1..=300 {
         let (src, _) = Gen::program(Rng::seeded(seed));
         missing.retain(|w| !src.contains(w));
+        if seed > 80 {
+            continue;
+        }
         let off = colibri_vm::run_source_native(
             &src,
             &native_gen::opts(None, 0),
