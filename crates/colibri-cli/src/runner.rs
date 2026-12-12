@@ -85,6 +85,7 @@ pub fn run_built(pack: crate::pack::Pack, file: std::fs::File) -> ExitCode {
 
 /// The `main` of a project runner: parses the command line and runs it with `table` registered
 /// in every `Vm`, the main one and the isolates of thread tasks.
+#[allow(unsafe_code)] // `remove_var`, before any thread of ours
 pub fn runner_main(table: &'static [Binding]) -> ExitCode {
     // Keeps the version marker `colibri build --runner` looks for in the binary.
     std::hint::black_box(crate::platform::own_version());

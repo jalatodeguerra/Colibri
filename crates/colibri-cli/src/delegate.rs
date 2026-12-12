@@ -296,6 +296,7 @@ fn hand_over_process(mut command: Command, runner: &Path) -> ExitCode {
 /// both (they share the console); this one ignores it, so the runner alone decides what it means,
 /// and its exit code is returned unchanged.
 #[cfg(windows)]
+#[allow(unsafe_code)] // `SetConsoleCtrlHandler`
 fn hand_over_process(mut command: Command, runner: &Path) -> ExitCode {
     use windows_sys::Win32::System::Console::{
         CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler,

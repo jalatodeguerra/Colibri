@@ -565,6 +565,7 @@ fn through_runner(
 /// corrupt the stream. Windows does the same with its standard output handle. C code called through
 /// `extern` that writes to the C runtime's descriptor 1 still reaches the protocol stream there.
 #[cfg(unix)]
+#[allow(unsafe_code)] // `fcntl`, `dup2` and `from_raw_fd` on the standard descriptors
 fn protocol_output() -> Box<dyn io::Write + Send> {
     use std::os::fd::FromRawFd;
     // SAFETY: `fcntl` with `F_DUPFD_CLOEXEC` gives a new descriptor (3 or above, closed in
@@ -587,17 +588,11 @@ fn protocol_output() -> Box<dyn io::Write + Send> {
 /// handle. A program started with `process.status` takes the process's standard output at the
 /// moment it starts (std reads it then), so it writes to standard error as on Unix.
 #[cfg(windows)]
+#[allow(unsafe_code)] // `SetStdHandle` and `SetHandleInformation`
 fn protocol_output() -> Box<dyn io::Write + Send> {
     use std::os::windows::io::{AsHandle, AsRawHandle};
-
-    unsafe extern "system" {
-        /// `STD_OUTPUT_HANDLE` is `-11` as a `u32`; a non-zero result is success.
-        fn SetStdHandle(which: u32, handle: *mut std::ffi::c_void) -> i32;
-        /// `HANDLE_FLAG_INHERIT` is 1; a non-zero result is success.
-        fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
-    }
-    const HANDLE_FLAG_INHERIT: u32 = 1;
-    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows_sys::Win32::System::Console::{STD_OUTPUT_HANDLE, SetStdHandle};
 
     let stdout = io::stdout();
     let raw = stdout.as_raw_handle();

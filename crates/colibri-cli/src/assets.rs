@@ -22,6 +22,9 @@
 //! so that nobody can move them meanwhile). A link put in the place of a piece after the listing
 //! is therefore refused as well.
 
+// `open_below` opens one path piece at a time with `openat` (Unix) or handles (Windows).
+#![allow(unsafe_code)]
+
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;

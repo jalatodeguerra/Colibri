@@ -14,6 +14,9 @@
 //! process has, and ends when it sees the end of the file ([`die_with_parent`]); on Windows the
 //! runner is in a job object that kills it when this process goes.
 
+// Signals, descriptors and a job object: each block says why it is sound.
+#![allow(unsafe_code)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode};
 use std::time::{Duration, Instant};
@@ -388,22 +391,19 @@ pub fn die_with_parent() {
     #[cfg(unix)]
     {
         use std::io::Read;
-        use std::os::fd::FromRawFd;
-        let Some(fd) = std::env::var(PARENT_FD)
-            .ok()
-            .and_then(|v| v.parse::<i32>().ok())
-        else {
+        let Some(value) = std::env::var(PARENT_FD).ok() else {
             return;
         };
-        // Not for the programs this runner runs: the descriptor is closed on exec, and the
-        // variable that names it is gone.
-        // SAFETY: the start of `runner_main`, before any thread of ours exists.
+        // Not for the programs this runner runs: the variable that names the descriptor is gone
+        // (and the descriptor is closed on exec, in `parent_pipe`).
+        // SAFETY: the start of `runner_main`, before any thread of ours exists (the one below is
+        // started after this).
         unsafe {
             std::env::remove_var(PARENT_FD);
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
         }
-        // SAFETY: the supervisor passed this descriptor, open for reading, for this process alone.
-        let mut pipe = unsafe { std::fs::File::from_raw_fd(fd) };
+        let Some(mut pipe) = parent_pipe(&value) else {
+            return;
+        };
         let _ = std::thread::Builder::new()
             .name("colibri-supervisor".into())
             .spawn(move || {
@@ -419,6 +419,26 @@ pub fn die_with_parent() {
                 }
             });
     }
+}
+
+/// The pipe a supervisor named in `value` (the text of [`PARENT_FD`]), made ours to read; `None`
+/// when `value` is not a descriptor this process was given: a number above the three standard
+/// ones that is open. The variable is the supervisor's to set, but a value left over in some
+/// other shell would otherwise make this process read, and own, a descriptor that is not a
+/// pipe's end (standard input, a file): `File::from_raw_fd` is for descriptors that are open
+/// and nobody else owns.
+#[cfg(unix)]
+fn parent_pipe(value: &str) -> Option<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    let fd = value.parse::<i32>().ok().filter(|fd| *fd > 2)?;
+    // SAFETY: `fcntl` on any number is defined; it fails (`EBADF`) when the descriptor is not
+    // open, and then nothing is taken. Closed on exec: not for the programs this runner runs.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        return None;
+    }
+    // SAFETY: the supervisor passed this descriptor, open for reading (it is open: checked
+    // above), for this process alone.
+    Some(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
 /// What ties the runners to this process.
@@ -586,6 +606,33 @@ mod tests {
             libc::signal(libc::SIGINT, libc::SIG_DFL);
             libc::signal(libc::SIGTERM, libc::SIG_DFL);
         }
+    }
+
+    /// A value in the variable that is not a descriptor of this process is not taken: it would
+    /// make the runner read, and close, some other file (or, if it names a descriptor that is
+    /// closed, end the process by the I/O-safety check of a debug build).
+    #[cfg(unix)]
+    #[test]
+    fn a_supervisor_pipe_is_taken_only_when_it_is_an_open_descriptor_above_the_standard_ones() {
+        use std::os::fd::AsRawFd;
+        for bad in ["", "x", "-1", "0", "1", "2", "2147483647"] {
+            let got = parent_pipe(bad);
+            let refused = got.is_none();
+            // Whatever it was, it is not closed by this test (a mutant that takes it would).
+            std::mem::forget(got);
+            assert!(refused, "`{bad}` was taken as the supervisor's pipe");
+        }
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` has room for the two descriptors.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let taken = parent_pipe(&fds[0].to_string()).expect("an open descriptor is taken");
+        assert_eq!(taken.as_raw_fd(), fds[0]);
+        // SAFETY: `fcntl` on an open descriptor.
+        let flags = unsafe { libc::fcntl(fds[0], libc::F_GETFD) };
+        assert!(flags & libc::FD_CLOEXEC != 0, "it must not reach a program");
+        drop(taken);
+        // SAFETY: the other end of the pipe above, still ours.
+        unsafe { libc::close(fds[1]) };
     }
 
     /// Only a signal that a process sent is passed on; the terminal's reaches the runner by
