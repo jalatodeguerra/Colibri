@@ -2,10 +2,6 @@
 //! limit first (phase 3 L14): `str.repeat`, `fs.read`, `json.decode` and `json.parse` refuse
 //! before they allocate. This binary installs the counting allocator.
 
-// Pending the unsafe audit (phase 7, A1): the blocks below have no `SAFETY:` comment yet. Remove
-// this when this file's audit lands.
-#![expect(clippy::undocumented_unsafe_blocks)]
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -26,17 +22,27 @@ fn note(size: usize) {
 unsafe impl GlobalAlloc for Biggest {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         note(layout.size());
+        // SAFETY: `layout` is the caller's and meets `GlobalAlloc::alloc`'s contract (non-zero
+        // size); it is passed on unchanged.
         unsafe { System.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         note(layout.size());
+        // SAFETY: `layout` is the caller's and meets `GlobalAlloc::alloc_zeroed`'s contract (non-
+        // zero size); it is passed on unchanged.
         unsafe { System.alloc_zeroed(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` and `layout` are the caller's, which `GlobalAlloc::dealloc` requires to be
+        // a live block of this allocator and its layout; this allocator only forwards, so `System`
+        // allocated it.
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         note(new_size);
+        // SAFETY: `ptr`, `layout` and `new_size` are the caller's and meet `GlobalAlloc::realloc`'s
+        // contract; the block came from `System` (this allocator only forwards), and the size is
+        // not changed here.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }

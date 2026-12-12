@@ -1,9 +1,5 @@
 //! Calls into the C test library (`colibri-ffi-testlib`) through `colibri-ffi` directly.
 
-// Pending the unsafe audit (phase 7, A1): the blocks below have no `SAFETY:` comment yet. Remove
-// this when this file's audit lands.
-#![expect(clippy::undocumented_unsafe_blocks)]
-
 use std::rc::Rc;
 
 use colibri_ffi::{CStruct, CType, Function, Libraries, Library, Val, read_memory, write_memory};
@@ -177,6 +173,8 @@ fn pointers_and_memory() {
     invoke(&inc, &[Val::Ptr(c)]).unwrap();
     assert_eq!(invoke(&get, &[Val::Ptr(c)]), Ok(Val::Int(12)));
     // The counter is one `int`: read and write it from outside.
+    // SAFETY: `c` is the address `ct_counter_new` returned (a live counter, not yet freed), which
+    // holds one `int`: 4 readable and writable bytes.
     unsafe {
         assert_eq!(read_memory(&CType::I32, c), Ok(Val::Int(12)));
         write_memory(&CType::I32, &Val::Int(99), c).unwrap();
@@ -398,6 +396,7 @@ fn struct_through_a_pointer() {
     invoke(&scale, &[Val::Ptr(addr), Val::Int(5)]).unwrap();
     assert_eq!(p, [15, 20]);
     assert_eq!(invoke(&from, &[Val::Ptr(addr)]), Ok(pt(15, 20)));
+    // SAFETY: `addr` is `p`, which is two live `i32`s: the 8 bytes of a `Point`, aligned.
     unsafe {
         assert_eq!(read_memory(&point(), addr), Ok(pt(15, 20)));
         write_memory(&point(), &pt(1, 2), addr).unwrap();
@@ -441,16 +440,21 @@ fn an_unknown_symbol_and_an_empty_struct_are_errors() {
 #[test]
 fn the_c_library_is_found_by_name() {
     let mut libs = Libraries::new();
+    // SAFETY: the C library is loaded already (it is the process's own), so no initialiser runs.
     let libc = unsafe { libs.get(Some("c")) }.expect("libc");
     let strlen = Function::new(&libc, "strlen", vec![CType::CStr], CType::U64).unwrap();
     assert_eq!(
         invoke(&strlen, &[Val::Str(Some("abcd".into()))]),
         Ok(Val::UInt(4))
     );
+    // SAFETY: the system's math library, which has no initialiser with effects.
     let libm = unsafe { libs.get(Some("m")) }.expect("libm");
     let cos = Function::new(&libm, "cos", vec![CType::F64], CType::F64).unwrap();
     assert_eq!(invoke(&cos, &[Val::F64(0.0)]), Ok(Val::F64(1.0)));
+    // SAFETY: the running program itself; nothing is loaded.
     let process = unsafe { libs.get(None) }.expect("the process");
     assert!(Function::new(&process, "strlen", vec![CType::CStr], CType::U64).is_ok());
-    assert!(unsafe { libs.get(Some("definitely_not_a_library_xyz")) }.is_err());
+    // SAFETY: no library of this name exists, so none is loaded (the test asserts it).
+    let missing = unsafe { libs.get(Some("definitely_not_a_library_xyz")) };
+    assert!(missing.is_err());
 }

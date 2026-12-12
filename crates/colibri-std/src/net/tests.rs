@@ -1,7 +1,3 @@
-// Pending the unsafe audit (phase 7, A1): the blocks below have no `SAFETY:` comment yet. Remove
-// this when this file's audit lands.
-#![expect(clippy::undocumented_unsafe_blocks)]
-
 use std::io::{self, Error, ErrorKind, Read, Write};
 use std::mem::MaybeUninit;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -1446,11 +1442,8 @@ fn a_trickle_of_single_bytes_zero_fills_nothing() {
             for b in buf.iter() {
                 // SAFETY: the test wrote the pattern to all of the capacity, and the room
                 // is inside it (checked above).
-                assert_eq!(
-                    unsafe { b.assume_init() },
-                    0xCD,
-                    "the room was written before the read"
-                );
+                let seen = unsafe { b.assume_init() };
+                assert_eq!(seen, 0xCD, "the room was written before the read");
             }
             let n = self.0.min(buf.len());
             for b in &mut buf[..n] {

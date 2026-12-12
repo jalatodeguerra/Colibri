@@ -2,10 +2,6 @@
 //! its limit unwinds like a panic, with a grace, and the host sees `Error::MemoryLimit`. This
 //! binary installs the counting allocator, as every host that sets a limit must.
 
-// Pending the unsafe audit (phase 7, A1): the blocks below have no `SAFETY:` comment yet. Remove
-// this when this file's audit lands.
-#![expect(clippy::undocumented_unsafe_blocks)]
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -40,13 +36,17 @@ fn note(size: usize) {
     let _ = BIGGEST.try_with(|b| b.set(b.get().max(size)));
 }
 
-// SAFETY: every method forwards to `System` unchanged.
+// SAFETY: every method forwards to `System` with the caller's arguments; the counting around it
+// never touches the memory, and a null return (`PROCESS_CAP`) is what `GlobalAlloc` allows for a
+// request that cannot be met.
 unsafe impl GlobalAlloc for Biggest {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         note(layout.size());
         if !take(layout.size()) {
             return std::ptr::null_mut();
         }
+        // SAFETY: `layout` is the caller's and meets `GlobalAlloc::alloc`'s contract (non-zero
+        // size); it is passed on unchanged.
         unsafe { System.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
@@ -54,10 +54,15 @@ unsafe impl GlobalAlloc for Biggest {
         if !take(layout.size()) {
             return std::ptr::null_mut();
         }
+        // SAFETY: `layout` is the caller's and meets `GlobalAlloc::alloc_zeroed`'s contract (non-
+        // zero size); it is passed on unchanged.
         unsafe { System.alloc_zeroed(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        // SAFETY: `ptr` and `layout` are the caller's, which `GlobalAlloc::dealloc` requires to be
+        // a live block of this allocator and its layout; this allocator only forwards, so `System`
+        // allocated it.
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
@@ -69,6 +74,9 @@ unsafe impl GlobalAlloc for Biggest {
         } else {
             LIVE.fetch_sub(layout.size() - new_size, Ordering::Relaxed);
         }
+        // SAFETY: `ptr`, `layout` and `new_size` are the caller's and meet `GlobalAlloc::realloc`'s
+        // contract; the block came from `System` (this allocator only forwards), and the size is
+        // not changed here.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }

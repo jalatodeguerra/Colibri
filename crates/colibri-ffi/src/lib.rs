@@ -538,10 +538,7 @@ pub unsafe fn read_cstring(addr: usize) -> Result<String, String> {
         .map_err(|_| "the C string is not valid UTF-8".to_string())
 }
 
-// Pending the unsafe audit (phase 7, A1): the blocks in these tests have no `SAFETY:` comment
-// yet. Remove this when this file's audit lands.
 #[cfg(test)]
-#[expect(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::*;
 
@@ -557,6 +554,7 @@ mod tests {
 
     #[test]
     fn null_pointer_rejected_by_memory_helpers() {
+        // SAFETY: every call is refused for its null address, before any read or write.
         unsafe {
             assert!(
                 read_memory(&CType::I32, 0)
@@ -595,6 +593,7 @@ mod tests {
     #[test]
     fn zero_size_memory_read_and_write_do_not_dereference() {
         let non_null = 1usize;
+        // SAFETY: a zero-size type is never dereferenced, so the made-up non-null address is not used.
         unsafe {
             assert_eq!(read_memory(&CType::Void, non_null), Ok(Val::Void));
             assert_eq!(
@@ -621,6 +620,8 @@ mod tests {
             size: 8,
             align: 4,
         }));
+        // SAFETY: `addr` is 16 live, writable bytes; every layout here is refused by `validate_layout`
+        // before the address is used.
         unsafe {
             assert!(read_memory(&mismatched_len, addr).is_err());
             assert!(
@@ -640,6 +641,7 @@ mod tests {
             size: 4,
             align: 4,
         }));
+        // SAFETY: as above: refused by `validate_layout` before the address is used.
         unsafe {
             assert!(read_memory(&out_of_bounds, addr).is_err());
             assert!(write_memory(&out_of_bounds, &Val::Struct(vec![Val::Int(1)]), addr).is_err());
@@ -652,6 +654,7 @@ mod tests {
             size: 8,
             align: 4,
         }));
+        // SAFETY: as above.
         unsafe {
             assert!(read_memory(&overflow, addr).is_err());
             assert!(write_memory(&overflow, &Val::Struct(vec![Val::Int(1)]), addr).is_err());
@@ -664,6 +667,7 @@ mod tests {
             size: 4,
             align: 4,
         }));
+        // SAFETY: as above, for a nested struct whose inner layout is the bad one.
         unsafe {
             assert!(read_memory(&nested_bad, addr).is_err());
             assert!(
@@ -680,6 +684,7 @@ mod tests {
     #[test]
     fn void_parameter_is_rejected_in_function_new() {
         let mut libs = Libraries::new();
+        // SAFETY: the process handle runs no initialiser (`Library::this`); nothing is loaded.
         let process = unsafe { libs.get(None) }.expect("process handle");
         let err = Function::new(&process, "strlen", vec![CType::Void], CType::Void)
             .err()

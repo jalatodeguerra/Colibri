@@ -3,10 +3,6 @@
 //! string many times is small in the `Vm` and large as a copy, so the copy asks the memory limit
 //! as it goes. This binary installs the counting allocator.
 
-// The allocator below only forwards to `System` and counts; its blocks are as in
-// memory_limit.rs, which is pending the same audit.
-#![expect(clippy::undocumented_unsafe_blocks)]
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,21 +26,30 @@ fn take(size: usize) -> bool {
 /// `System`, refusing (null) past [`PROCESS_CAP`].
 struct Capped;
 
+// SAFETY: every method forwards to `System` with the caller's arguments; the accounting around
+// it never touches the memory.
 unsafe impl GlobalAlloc for Capped {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if !take(layout.size()) {
             return std::ptr::null_mut();
         }
+        // SAFETY: `layout` is the caller's and meets `GlobalAlloc::alloc`'s contract (non-zero
+        // size); it is passed on unchanged.
         unsafe { System.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if !take(layout.size()) {
             return std::ptr::null_mut();
         }
+        // SAFETY: `layout` is the caller's and meets `GlobalAlloc::alloc_zeroed`'s contract (non-
+        // zero size); it is passed on unchanged.
         unsafe { System.alloc_zeroed(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        // SAFETY: `ptr` and `layout` are the caller's, which `GlobalAlloc::dealloc` requires to be
+        // a live block of this allocator and its layout; this allocator only forwards, so `System`
+        // allocated it.
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
@@ -55,6 +60,9 @@ unsafe impl GlobalAlloc for Capped {
         } else {
             LIVE.fetch_sub(layout.size() - new_size, Ordering::Relaxed);
         }
+        // SAFETY: `ptr`, `layout` and `new_size` are the caller's and meet `GlobalAlloc::realloc`'s
+        // contract; the block came from `System` (this allocator only forwards), and the size is
+        // not changed here.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
