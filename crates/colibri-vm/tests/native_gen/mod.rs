@@ -12,9 +12,12 @@
 //! `map`, `fold`, `sort` and others), strings (building, `contains`, interpolation), structs
 //! (copied on assignment), classes (fields, methods, a linked list of optional objects, a `Drop`
 //! hook that prints), closures (capturing by value and by reference, returned from a function,
-//! kept in a list, passed to the list methods). All of them run in the interpreter and as
-//! native code, and must agree on everything a program can see: the output, the panic, its
-//! trace and the steps used.
+//! kept in a list, passed to the list methods), maps (index read and write, a missing key),
+//! tuples, `match` on integers, float locals and fields, and `break`, `continue` and `return`
+//! from inside loops. Half of the boxed functions are lean (see [`LEAN`]): native code runs
+//! their loops, where the inline paths are. All of them run in the interpreter and as native
+//! code, and must agree on everything a program can see: the output, the panic, its trace and
+//! the steps used.
 //!
 //! Every draw of the generator is one `u16`. [`Rng::seeded`] makes them from a seed and records
 //! them, [`Rng::from_bytes`] reads them (two bytes each, little endian, zero once the bytes are
@@ -113,7 +116,27 @@ pub struct Gen {
     /// How many of the scalar functions a boxed function calls (a call that panics, on a division
     /// by zero, ends the program, so most boxed functions call none).
     callable: usize,
+    /// The boxed function being defined uses only what native code runs itself (no closures, no
+    /// built-in methods, no `print`): see [`LEAN`].
+    lean: bool,
+    /// How many loops the statement being generated is in (`break` and `continue` need one).
+    loops: u32,
 }
+
+/// The statements of a lean boxed function (the choices of `boxed_stmts`). Native code leaves
+/// for the interpreter at an instruction it does not compile (a closure is made or called, a
+/// built-in method such as `xs.pop()` or `s0.contains(..)`, `print`), and enters again only at a
+/// function start or a loop head, where the compiler may also decline the entry (no entry worth
+/// it): a boxed function that makes its closures first runs its loops in the interpreter. Half
+/// of the boxed functions leave all that out, so that their loops run natively, inline paths
+/// included.
+const LEAN: &[u64] = &[
+    0, 1, 2, 3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 25, 26, 27, 28, 29, 31, 32, 33, 34,
+    35, 36, 37, 38, 39, 40,
+];
+
+/// Float literals of boxed code (no zero: a field divided by it would only make `inf`s).
+const FLOATS: &[&str] = &["0.5", "1.5", "2.0", "0.1", "3.25", "-0.75"];
 
 const EDGES: &[&str] = &[
     "0",
@@ -404,6 +427,16 @@ impl Gen {
         format!("(({e}) % 100)")
     }
 
+    /// A key of the map `mp`: mostly one of the keys 0 to 3, which it always has.
+    fn key(&mut self, vars: &[String]) -> String {
+        let e = self.int_expr(vars, 1, 0);
+        if self.rng.chance(80) {
+            format!("((({e}) % 4 + 4) % 4)")
+        } else {
+            format!("(({e}) % 9)")
+        }
+    }
+
     fn id(&mut self, base: &str) -> String {
         self.uid += 1;
         format!("{base}{}", self.uid)
@@ -414,7 +447,12 @@ impl Gen {
     fn boxed_stmts(&mut self, indent: usize, vars: &[String], n: u64) {
         for _ in 0..n {
             let t = self.rng.pick(vars).clone();
-            match self.rng.below(32) {
+            let choice = if self.lean {
+                *self.rng.pick(LEAN)
+            } else {
+                self.rng.below(41)
+            };
+            match choice {
                 0 | 1 => {
                     let e = self.small(vars);
                     self.line(indent, &format!("xs.push({e})"));
@@ -597,16 +635,19 @@ impl Gen {
                 }
                 27 | 28 if self.depth < 2 => {
                     self.depth += 1;
+                    self.loops += 1;
                     let i = format!("i{}", self.depth);
                     let end = 1 + self.rng.below(6);
                     self.line(indent, &format!("for {i} in 0..{end} {{"));
+                    // The copy is a local of the function (see `boxed_fn`).
                     let copy = format!("c{}", self.depth);
-                    self.line(indent + 1, &format!("let mut {copy} = {i}"));
+                    self.line(indent + 1, &format!("{copy} = {i}"));
                     let mut inner = vars.to_vec();
                     inner.push(copy);
                     let k = 1 + self.rng.below(4);
                     self.boxed_stmts(indent + 1, &inner, k);
                     self.line(indent, "}");
+                    self.loops -= 1;
                     self.depth -= 1;
                 }
                 29 => {
@@ -618,13 +659,115 @@ impl Gen {
                         &format!("if {e} % 3 == 0 {{ let {d} = D {{ id: {e} }} }}"),
                     );
                 }
-                30 => match self.rng.below(5) {
+                30 => match self.rng.below(7) {
                     0 => self.line(indent, "print(xs)"),
                     1 => self.line(indent, "print(s0)"),
                     2 => self.line(indent, "print(p0)"),
                     3 => self.line(indent, "print(o0.name)"),
+                    4 => self.line(indent, "print(mp)"),
+                    5 => self.line(indent, "print(pf)"),
                     _ => self.line(indent, &format!("print({t})")),
                 },
+                32 => {
+                    // Keys 0 to 3 are always there; others are added.
+                    let key = self.key(vars);
+                    let e = self.small(vars);
+                    self.line(indent, &format!("mp[{key}] = {e}"));
+                }
+                33 => {
+                    let key = self.key(vars);
+                    if self.rng.chance(15) {
+                        // A key that may be missing: the panic must agree.
+                        let e = self.int_expr(vars, 1, 0);
+                        self.line(indent, &format!("{t} += mp[({e}) % 9] % 1000"));
+                    } else if !self.lean && self.rng.chance(30) {
+                        let v = self.id("v");
+                        self.line(
+                            indent,
+                            &format!("if let some({v}) = mp.get({key} + 2) {{ {t} += {v} }}"),
+                        );
+                    } else {
+                        self.line(indent, &format!("{t} += mp[{key}] % 1000"));
+                    }
+                }
+                34 => {
+                    let (tp, u, w) = (self.id("tp"), self.id("u"), self.id("w"));
+                    let e = self.small(vars);
+                    self.line(indent, &format!("let {tp} = ({t}, {e}, s0.len())"));
+                    self.line(indent, &format!("let ({u}, {w}, _) = {tp}"));
+                    self.line(indent, &format!("{t} = ({u} - {w} + {tp}.2) % 1000003"));
+                }
+                35 => {
+                    let e = self.int_expr(vars, 2, self.callable);
+                    let (k, f) = (self.rng.below(5), self.small(vars));
+                    self.line(indent, &format!("match ({e}) % 6 {{"));
+                    self.line(indent + 1, &format!("0 => {t} += 1"));
+                    self.line(indent + 1, &format!("1 | -1 => {t} -= {k}"));
+                    self.line(indent + 1, &format!("2..=4 => {t} += {f}"));
+                    self.line(indent + 1, "_ => {}");
+                    self.line(indent, "}");
+                }
+                36 => {
+                    let (a, b) = (*self.rng.pick(FLOATS), *self.rng.pick(FLOATS));
+                    match self.rng.below(3) {
+                        0 => {
+                            self.line(indent, &format!("fx = fx * {a} + {b}"));
+                            self.line(indent, &format!("if fx > {a} {{ {t} += 1 }}"));
+                        }
+                        1 => {
+                            let op = *self.rng.pick(&["+=", "-=", "*=", "/="]);
+                            self.line(indent, &format!("pf.f {op} {a}"));
+                            self.line(
+                                indent,
+                                "if pf.f > 1000000.0 || pf.f < -1000000.0 { pf.f = 0.5 }",
+                            );
+                        }
+                        _ => {
+                            let e = self.small(vars);
+                            self.line(indent, &format!("pf.k += {e}"));
+                            self.line(indent, &format!("if pf.f < fx {{ {t} += pf.k % 100 }}"));
+                        }
+                    }
+                }
+                37 => {
+                    let e = self.small(vars);
+                    self.line(indent, &format!("p0 = Pt {{ x: {e}, y: p0.x }}"));
+                }
+                38 => {
+                    // An early exit, from inside the loops when there are any: what is live is
+                    // dropped on the way out (a `D` prints).
+                    let c = self.bool_expr(vars, 1, self.callable);
+                    let ret = format!("return ({t} + xs.len() + dh.id) % 1000003");
+                    let exit = match self.rng.below(3) {
+                        0 if self.loops > 0 => "break",
+                        1 if self.loops > 0 => "continue",
+                        _ => ret.as_str(),
+                    };
+                    self.line(indent, &format!("if {c} && {t} % 3 == 0 {{ {exit} }}"));
+                }
+                39 => {
+                    let e = self.small(vars);
+                    if self.rng.chance(50) {
+                        let op = *self.rng.pick(&["=", "+=", "-="]);
+                        self.line(indent, &format!("dh.id {op} {e}"));
+                    } else {
+                        self.line(indent, &format!("{t} += dh.id + o0.n"));
+                    }
+                }
+                40 if self.depth < 2 => {
+                    self.depth += 1;
+                    self.loops += 1;
+                    let w = format!("w{}", self.depth);
+                    let end = 1 + self.rng.below(5);
+                    self.line(indent, &format!("{w} = 0"));
+                    self.line(indent, &format!("while {w} < {end} {{"));
+                    self.line(indent + 1, &format!("{w} += 1"));
+                    let k = 1 + self.rng.below(3);
+                    self.boxed_stmts(indent + 1, vars, k);
+                    self.line(indent, "}");
+                    self.loops -= 1;
+                    self.depth -= 1;
+                }
                 _ => {
                     let e = self.int_expr(vars, 2, self.callable);
                     self.line(indent, &format!("{t} = ({e}) % 1000003"));
@@ -644,25 +787,43 @@ impl Gen {
         } else {
             0
         };
-        let m = self.rng.below(7) + 1;
-        let k0 = self.rng.below(9) as i64 - 4;
+        self.lean = self.rng.chance(50);
         self.line(1, "let mut acc = 0");
         self.line(1, "let mut xs: List[int] = []");
         self.line(1, "let mut s0 = \"seed\"");
         self.line(1, "let mut p0 = Pt { x: a % 7, y: 3 }");
         self.line(1, "let o0 = Bag { items: [], name: \"b\", n: 0 }");
         self.line(1, "let mut head: Cell? = none");
-        self.line(1, "let mut bump = 0");
-        self.line(1, "let add = fn(q: int) { bump += q }");
-        self.line(1, "let mut cl: List[fn(int) -> int] = []");
         self.line(1, "let mut dh = D { id: 0 }");
-        self.line(
-            1,
-            &format!("let c0 = fn(q: int) -> int => q * {m} + a + ({k0})"),
-        );
-        self.extra = ["xs.len()", "s0.len()", "p0.x", "p0.y", "o0.n", "bump"]
-            .map(String::from)
-            .to_vec();
+        self.line(1, "let mut mp = {0: 1, 1: 2, 2: 3, 3: 4}");
+        self.line(1, "let mut pf = Pf { f: 0.5, k: 1 }");
+        self.line(1, "let mut fx = 0.25");
+        // The copies of loop variables (which cannot be assigned) and the counters of `while`
+        // loops are the function's: the native tier declines a function where an integer local of
+        // a loop body is still in a machine register where the loop ends (a join of a register
+        // and memory, `analysis.rs`), and most of these would be.
+        self.line(1, "let mut ci = 0");
+        self.line(1, "let mut c1 = 0");
+        self.line(1, "let mut c2 = 0");
+        self.line(1, "let mut w1 = 0");
+        self.line(1, "let mut w2 = 0");
+        self.extra = [
+            "xs.len()", "s0.len()", "p0.x", "p0.y", "o0.n", "pf.k", "dh.id",
+        ]
+        .map(String::from)
+        .to_vec();
+        if !self.lean {
+            let m = self.rng.below(7) + 1;
+            let k0 = self.rng.below(9) as i64 - 4;
+            self.line(1, "let mut bump = 0");
+            self.line(1, "let add = fn(q: int) { bump += q }");
+            self.line(1, "let mut cl: List[fn(int) -> int] = []");
+            self.line(
+                1,
+                &format!("let c0 = fn(q: int) -> int => q * {m} + a + ({k0})"),
+            );
+            self.extra.push("bump".to_string());
+        }
         let mut vars: Vec<String> = ["a", "b", "acc"].map(String::from).to_vec();
         let n = 3 + self.rng.below(6);
         // Mostly in a loop: the compiler gives the inline paths of list, string and object access
@@ -670,18 +831,28 @@ impl Gen {
         if self.rng.chance(85) {
             let trips = 2 + self.rng.below(5);
             self.line(1, &format!("for it in 0..{trips} {{"));
-            self.line(2, "let mut ci = it");
+            self.line(2, "ci = it");
             vars.push("ci".to_string());
             self.depth = 1;
+            self.loops = 1;
             self.boxed_stmts(2, &vars, n);
+            self.loops = 0;
             self.depth = 0;
             self.line(1, "}");
         } else {
             self.boxed_stmts(1, &vars, n);
         }
+        // What the boxed values hold at the end is part of the result, so that a wrong element or
+        // entry written in the loop shows even when nothing read it there.
+        self.line(1, "for z in xs { acc = (acc + z) % 1000003 }");
+        self.line(1, "acc += mp[0] + mp[1] + mp[2] + mp[3]");
+        self.line(1, "if pf.f > fx { acc += 1 }");
+        let bump = if self.lean { "" } else { " + bump" };
         self.line(
             1,
-            "return (acc + xs.len() + s0.len() + p0.x - p0.y + o0.n + o0.sum() + bump) % 1000003",
+            &format!(
+                "return (acc + xs.len() + s0.len() + p0.x - p0.y + o0.n + o0.sum() + mp.len() + pf.k + dh.id{bump}) % 1000003"
+            ),
         );
         self.out.push_str("}\n");
         self.extra.clear();
@@ -699,6 +870,8 @@ impl Gen {
             extra: Vec::new(),
             uid: 0,
             callable: 0,
+            lean: false,
+            loops: 0,
         };
         g.out.push_str(PRELUDE);
         let n_fns = 1 + g.rng.below(3) as usize;
@@ -766,6 +939,7 @@ impl Bag {
         self.n = 0
     }
 }
+struct Pf { f: float, k: int }
 class D { id: int }
 impl Drop for D {
     fn drop(self) { print(\"drop {self.id}\") }

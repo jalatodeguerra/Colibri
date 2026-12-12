@@ -1,5 +1,5 @@
 //! A differential fuzzer for the native tier: generated programs (scalar code, and lists,
-//! strings, structs, classes and closures; the generator is `native_gen/mod.rs`, which the
+//! strings, structs, classes, closures, maps and tuples; the generator is `native_gen/mod.rs`, which the
 //! coverage-guided `native_diff` target of `fuzz/` uses too) run in the interpreter and as native
 //! code, and must agree on everything a program can see: the output, the panic, its trace and the
 //! steps used. Each program also runs under a few exit stresses and with budgets that cut it.
@@ -90,8 +90,9 @@ fn the_bytes_of_a_program_make_the_same_program() {
 }
 
 /// The generator keeps covering what it is for: across a fixed range of seeds the programs use
-/// every kind of boxed value, a `Drop` hook prints, an index is out of range, and the native tier
-/// ran them (a generator that fell back to scalar code would pass the comparison above).
+/// every kind of boxed value, a `Drop` hook prints, an index is out of range, and boxed code runs
+/// as native code (a generator that fell back to scalar code, or whose boxed functions the tier
+/// leaves to the interpreter, would pass the comparison above and test little).
 #[test]
 fn the_generated_programs_cover_boxed_values() {
     let wanted = [
@@ -110,6 +111,7 @@ fn the_generated_programs_cover_boxed_values() {
         "s0.split(",
         "p0.x",
         "= p0\n",
+        "p0 = Pt {",
         "o0.add(",
         "o0.name = ",
         "head = some(Cell",
@@ -118,11 +120,25 @@ fn the_generated_programs_cover_boxed_values() {
         "c0(",
         "cl.push(mk(",
         "dh = D {",
-        "let mut c1 = i1",
+        "dh.id ",
+        "c1 = i1",
+        "while w",
+        "mp[",
+        "mp.get(",
+        "let (u",
+        "match (",
+        "fx = fx",
+        "pf.f ",
+        "pf.k += ",
+        "{ break }",
+        "{ continue }",
+        "{ return (",
         "print(xs)",
+        "print(mp)",
     ];
     let mut missing: Vec<&str> = wanted.to_vec();
-    let (mut drops, mut out_of_range, mut native_boxed) = (0, 0, 0);
+    let (mut drops, mut out_of_range, mut no_key, mut native_boxed) = (0, 0, 0, 0);
+    let (mut lean, mut closures) = (0, 0);
     // Generating is cheap; running is not, so the sources of 300 seeds are looked at and the
     // programs of the first 80 are run.
     for seed in 1..=300 {
@@ -137,25 +153,46 @@ fn the_generated_programs_cover_boxed_values() {
             Some(colibri_vm::NativeMode::Off),
         );
         drops += usize::from(off.stdout.contains("drop "));
-        out_of_range += usize::from(
-            off.panic
-                .as_deref()
-                .is_some_and(|p| p.contains("out of bounds")),
+        let panic = off.panic.as_deref().unwrap_or("");
+        out_of_range += usize::from(panic.contains("out of bounds"));
+        no_key += usize::from(panic.contains("key"));
+        // The first boxed function alone, called from `main`: native code must run most of it.
+        // (Its loops count 8 or more native instructions for each step the interpreter charges;
+        // a function the tier leaves after its first instructions, or declines, counts few.)
+        let end = src.find("fn h1(").or_else(|| src.find("fn main()"));
+        let h0 = format!(
+            "{}fn main() {{\n    print(h0(3, 4))\n    print(h0(5, 1))\n}}\n",
+            &src[..end.expect("a main")]
         );
+        if h0.contains("let add = fn") {
+            closures += 1;
+        } else {
+            lean += 1;
+        }
+        let steps = colibri_vm::run_source_native(
+            &h0,
+            &native_gen::opts(None, 0),
+            Some(colibri_vm::NativeMode::Off),
+        )
+        .steps;
         let on = colibri_vm::run_source_native(
-            &src,
+            &h0,
             &native_gen::opts(None, 0),
             Some(colibri_vm::NativeMode::Always),
         );
-        // A boxed function compiled and entered: the scalar ones alone are 5 chunks at most.
-        native_boxed +=
-            usize::from(src.contains("h0(") && on.native.compiled > 0 && on.native.entries > 0);
+        native_boxed += usize::from(on.native.insns > 2 * steps);
     }
     assert!(missing.is_empty(), "never generated: {missing:?}");
     assert!(drops > 5, "only {drops} programs ran a Drop hook");
     assert!(out_of_range > 0, "no program indexed out of range");
+    assert!(no_key > 0, "no program read a key that a map does not have");
     assert!(
-        native_boxed > 30,
-        "only {native_boxed} programs ran boxed code natively"
+        lean > 20 && closures > 20,
+        "lean: {lean}, with closures: {closures}"
+    );
+    // 23 of the 80 when this was written; 11 when no boxed function was lean.
+    assert!(
+        native_boxed >= 16,
+        "only {native_boxed} boxed functions ran mostly as native code"
     );
 }
