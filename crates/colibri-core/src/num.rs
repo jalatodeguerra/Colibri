@@ -151,8 +151,8 @@ pub fn convert(from: Num, to: Num, v: &Value) -> Result<Value, Trap> {
         (Value::Float(x), Num::F32) => Ok(Value::F32(*x as f32)),
         (Value::F32(x), Num::Float) => Ok(Value::Float(f64::from(*x))),
         (Value::F32(x), Num::F32) => Ok(Value::F32(*x)),
-        (Value::Float(x), Num::Int(ty)) => float_to_int(*x, &show_float(*x), ty),
-        (Value::F32(x), Num::Int(ty)) => float_to_int(f64::from(*x), &show_f32(*x), ty),
+        (Value::Float(x), Num::Int(ty)) => float_to_int(*x, || show_float(*x), ty),
+        (Value::F32(x), Num::Int(ty)) => float_to_int(f64::from(*x), || show_f32(*x), ty),
         _ => Err(format!(
             "cannot convert to `{}` (an ill-typed conversion from `{}`)",
             to.name(),
@@ -162,7 +162,7 @@ pub fn convert(from: Num, to: Num, v: &Value) -> Result<Value, Trap> {
 }
 
 /// A float truncated toward zero; `nan` and values outside the type trap.
-fn float_to_int(x: f64, shown: &str, ty: IntTy) -> Result<Value, Trap> {
+fn float_to_int(x: f64, shown: impl FnOnce() -> String, ty: IntTy) -> Result<Value, Trap> {
     if x.is_nan() {
         return Err(format!("cannot convert `nan` to `{}`", ty.name()));
     }
@@ -172,15 +172,17 @@ fn float_to_int(x: f64, shown: &str, ty: IntTy) -> Result<Value, Trap> {
     if t >= low && t < high {
         Ok(make_int(ty, t as i128))
     } else {
-        Err(format!("value {shown} does not fit in `{}`", ty.name()))
+        Err(format!("value {} does not fit in `{}`", shown(), ty.name()))
     }
 }
 
-/// `x.method(args)` on a number of type `num`; `args[0]` is the receiver.
+/// `x.method(args)` on a number of type `num`; `args[0]` is the receiver. `none` is the
+/// engine's shared `none` ([`crate::state::Core::none`]): a `checked_*` that fails gives it
+/// back, without an allocation.
 #[doc(hidden)]
-pub fn method(m: NumMethod, num: Num, args: &[Value]) -> Result<Value, Trap> {
+pub fn method(m: NumMethod, num: Num, args: &[Value], none: &Value) -> Result<Value, Trap> {
     match num {
-        Num::Int(ty) => int_method(m, ty, args),
+        Num::Int(ty) => int_method(m, ty, args, none),
         Num::Float => {
             let x = float_arg(args, 0)?;
             Ok(match m {
@@ -242,7 +244,7 @@ fn float_arg(args: &[Value], i: usize) -> Result<f64, Trap> {
     }
 }
 
-fn int_method(m: NumMethod, ty: IntTy, args: &[Value]) -> Result<Value, Trap> {
+fn int_method(m: NumMethod, ty: IntTy, args: &[Value], none: &Value) -> Result<Value, Trap> {
     let ill = || "an ill-typed integer method".to_string();
     let a = args.first().and_then(int_of).ok_or_else(ill)?;
     let b = args.get(1).and_then(int_of);
@@ -255,9 +257,11 @@ fn int_method(m: NumMethod, ty: IntTy, args: &[Value]) -> Result<Value, Trap> {
         Ok(make_int(ty, n.clamp(ty.min(), ty.max())))
     };
     let option = |n: Option<i128>| {
-        Ok(Value::option(
-            n.filter(|n| ty.fits(*n)).map(|n| make_int(ty, n)),
-        ))
+        Ok(match n.filter(|n| ty.fits(*n)) {
+            // `some(n)` is a boxed enum value; `none` is the shared one.
+            Some(n) => Value::option(Some(make_int(ty, n))),
+            None => none.clone(),
+        })
     };
     match m {
         NumMethod::WrappingAdd => wrapping(a.wrapping_add(other()?)),
@@ -318,6 +322,11 @@ fn int_pow(ty: IntTy, a: i128, exp: i128) -> Result<i128, Trap> {
 mod tests {
     use super::*;
 
+    /// `method` with a fresh `none`.
+    fn method(m: NumMethod, num: Num, args: &[Value]) -> Result<Value, Trap> {
+        super::method(m, num, args, &Value::option(None))
+    }
+
     #[test]
     fn arithmetic_traps_at_the_width_of_the_type() {
         assert!(int_arith(ArithOp::Add, IntTy::U8, 255, 1).is_err());
@@ -371,6 +380,26 @@ mod tests {
             convert(Num::Float, Num::Int(IntTy::U64), &Value::Float(1.0e19)),
             Ok(Value::U64(10_000_000_000_000_000_000))
         );
+    }
+
+    #[test]
+    fn a_failed_checked_operation_gives_back_the_shared_none() {
+        let none = Value::option(None);
+        let args = [Value::Int(250), Value::Int(10)];
+        let u8_ = Num::Int(IntTy::U8);
+        let failed = super::method(NumMethod::CheckedAdd, u8_, &args, &none).unwrap();
+        let (Value::Enum(a), Value::Enum(b)) = (&failed, &none) else {
+            panic!("`none` is an enum value");
+        };
+        assert!(std::rc::Rc::ptr_eq(a, b), "no new `none`");
+        let ok = super::method(
+            NumMethod::CheckedAdd,
+            u8_,
+            &[Value::Int(1), Value::Int(2)],
+            &none,
+        )
+        .unwrap();
+        assert_eq!(ok, Value::option(Some(Value::Int(3))));
     }
 
     #[test]

@@ -143,7 +143,7 @@ mod enabled {
                     (0, false) => {
                         return Err("C produced a NULL pointer where a `ptr[T]` was declared; declare it `ptr[T]?` to accept NULL".to_string());
                     }
-                    (0, true) => Value::option(None),
+                    (0, true) => self.core.none(),
                     (p, false) => Value::Ptr(p),
                     (p, true) => Value::option(Some(Value::Ptr(p))),
                 },
@@ -151,7 +151,7 @@ mod enabled {
                     (None, false) => {
                         return Err("C returned NULL for a `cstr`; declare the result `cstr?` to accept NULL".to_string());
                     }
-                    (None, true) => Value::option(None),
+                    (None, true) => self.core.none(),
                     (Some(s), false) => Value::Str(Rc::from(s)),
                     (Some(s), true) => Value::option(Some(Value::Str(Rc::from(s)))),
                 },
@@ -225,7 +225,7 @@ mod enabled {
             &mut self,
             fiber: &mut VmFiber,
             op: &PtrOp,
-            args: Vec<Value>,
+            args: [Value; 2],
             span: Span,
         ) -> Eval {
             let Some(Value::Ptr(addr)) = args.first() else {
@@ -272,7 +272,9 @@ mod enabled {
                     })
                 }
             };
-            self.release_all(args);
+            for v in args {
+                self.release(v);
+            }
             result.map_err(|message| self.panic(fiber, span, message))
         }
     }
@@ -300,10 +302,12 @@ impl Machine {
         &mut self,
         fiber: &mut VmFiber,
         _op: &PtrOp,
-        args: Vec<Value>,
+        args: [Value; 2],
         span: Span,
     ) -> Eval {
-        self.release_all(args);
+        for v in args {
+            self.release(v);
+        }
         Err(self.internal(
             fiber,
             span,

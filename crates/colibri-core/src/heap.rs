@@ -264,7 +264,7 @@ pub struct GuardToken {
 }
 
 impl GuardToken {
-    fn new(guard: &Rc<Guard>, hold: Hold, name: Option<&str>) -> GuardToken {
+    fn new(guard: &Rc<Guard>, hold: Hold, name: Option<&Rc<str>>) -> GuardToken {
         match hold {
             Hold::Iteration => {
                 let held = guard.iterations.get();
@@ -284,7 +284,7 @@ impl GuardToken {
                         .expect("too many concurrent place holds"),
                 );
                 if let Some(name) = name {
-                    *guard.place_name.borrow_mut() = Some(Rc::from(name));
+                    *guard.place_name.borrow_mut() = Some(Rc::clone(name));
                 }
             }
         }
@@ -494,8 +494,10 @@ impl ListObj {
         GuardToken::new(&self.guard, Hold::Iteration, None)
     }
 
+    /// A hold on one element's place. The name is the compiler's own `Rc<str>`, shared (a
+    /// reference count, no copy of the text), so that holding a place allocates nothing.
     #[inline]
-    pub fn place_hold(&self, name: &str) -> GuardToken {
+    pub fn place_hold(&self, name: &Rc<str>) -> GuardToken {
         GuardToken::new(&self.guard, Hold::Place, Some(name))
     }
 
@@ -785,8 +787,10 @@ impl MapObj {
         GuardToken::new(&self.guard, Hold::Iteration, None)
     }
 
+    /// A hold on one element's place. The name is the compiler's own `Rc<str>`, shared (a
+    /// reference count, no copy of the text), so that holding a place allocates nothing.
     #[inline]
-    pub fn place_hold(&self, name: &str) -> GuardToken {
+    pub fn place_hold(&self, name: &Rc<str>) -> GuardToken {
         GuardToken::new(&self.guard, Hold::Place, Some(name))
     }
 
@@ -1412,7 +1416,7 @@ mod tests {
     fn a_place_blocks_changes_with_its_own_message_and_wins_over_iteration() {
         let list = ListObj::new(ints(&[1]));
         let _iter = list.iter_hold();
-        let _place = list.place_hold("enemies");
+        let _place = list.place_hold(&Rc::from("enemies"));
         let err = list.pop().unwrap_err();
         assert!(
             err.0
@@ -1424,7 +1428,7 @@ mod tests {
     #[test]
     fn write_back_ignores_the_guard() {
         let list = ListObj::new(ints(&[1]));
-        let _place = list.place_hold("xs");
+        let _place = list.place_hold(&Rc::from("xs"));
         assert!(list.assign(0, Value::Int(2)).is_err());
         assert_eq!(list.write_back(0, Value::Int(3)).ok(), Some(Value::Int(1)));
         assert_eq!(list.get(0).ok(), Some(Value::Int(3)));
@@ -1548,14 +1552,14 @@ mod tests {
         // Iterations and places come and go, and each leaves the list as frozen as it found it.
         for _ in 0..3 {
             let iter = list.iter_hold();
-            let place = list.place_hold("xs");
+            let place = list.place_hold(&Rc::from("xs"));
             frozen_error(list.pop());
             drop((iter, place));
             frozen_error(list.pop());
         }
         assert!(list.guard().is_frozen());
         // The frozen message wins over the other two reasons.
-        let _place = list.place_hold("xs");
+        let _place = list.place_hold(&Rc::from("xs"));
         assert_eq!(list.pop().unwrap_err().0, FROZEN_MESSAGE);
     }
 

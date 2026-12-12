@@ -2,8 +2,8 @@
 //! a host-to-Colibri entry call, a Colibri-to-host call (`math.sin`) and a method call on a host
 //! class. A real-time host (audio, games) calls these per sample.
 //!
-//! The counting allocator counts only on the thread that armed it, so the other tests of this
-//! binary and the harness do not disturb the numbers.
+//! The counting allocator counts allocations and frees only on the thread that armed it, so the
+//! other tests of this binary and the harness do not disturb the numbers.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, RefCell};
@@ -17,11 +17,12 @@ struct Counting;
 thread_local! {
     static ARMED: Cell<bool> = const { Cell::new(false) };
     static ALLOCS: Cell<u64> = const { Cell::new(0) };
+    static FREES: Cell<u64> = const { Cell::new(0) };
 }
 
-fn note() {
+fn bump(counter: &'static std::thread::LocalKey<Cell<u64>>) {
     if ARMED.with(Cell::get) {
-        ALLOCS.with(|c| c.set(c.get() + 1));
+        counter.with(|c| c.set(c.get() + 1));
     }
 }
 
@@ -30,21 +31,23 @@ fn note() {
 // `const`-initialised `Cell`s, which never allocate.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        note();
+        bump(&ALLOCS);
         // SAFETY: the caller of this method upholds `GlobalAlloc`'s contract, and it is passed on.
         unsafe { System.alloc(l) }
     }
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        note();
+        bump(&ALLOCS);
         // SAFETY: the caller of this method upholds `GlobalAlloc`'s contract, and it is passed on.
         unsafe { System.alloc_zeroed(l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        note();
+        bump(&ALLOCS);
+        bump(&FREES);
         // SAFETY: the caller of this method upholds `GlobalAlloc`'s contract, and it is passed on.
         unsafe { System.realloc(p, l, n) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        bump(&FREES);
         // SAFETY: the caller of this method upholds `GlobalAlloc`'s contract, and it is passed on.
         unsafe { System.dealloc(p, l) }
     }
@@ -53,13 +56,14 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static A: Counting = Counting;
 
-/// How many allocations `f` makes on this thread.
-fn count(f: impl FnOnce()) -> u64 {
+/// How many allocations and frees `f` makes on this thread.
+fn count(f: impl FnOnce()) -> (u64, u64) {
     ALLOCS.with(|c| c.set(0));
+    FREES.with(|c| c.set(0));
     ARMED.with(|c| c.set(true));
     f();
     ARMED.with(|c| c.set(false));
-    ALLOCS.with(Cell::get)
+    (ALLOCS.with(Cell::get), FREES.with(Cell::get))
 }
 
 struct Buf(Vec<f64>);
@@ -149,7 +153,7 @@ fn an_entry_call_with_scalar_arguments_allocates_nothing() {
         }
     });
     assert!(sum > 0.0);
-    assert_eq!(n, 0, "allocations in {CALLS} entry calls");
+    assert_eq!(n, (0, 0), "allocations and frees in {CALLS} entry calls");
 }
 
 #[test]
@@ -162,7 +166,11 @@ fn a_host_function_call_allocates_nothing() {
     let n = count(|| {
         sines.call(&mut vm, (CALLS as i64,)).unwrap();
     });
-    assert_eq!(n, 0, "allocations in {CALLS} calls of math.sin from a loop");
+    assert_eq!(
+        n,
+        (0, 0),
+        "allocations and frees in {CALLS} calls of math.sin from a loop"
+    );
 }
 
 #[test]
@@ -176,7 +184,11 @@ fn a_method_call_on_a_host_class_allocates_nothing() {
     let n = count(|| {
         fill.call(&mut vm, (buf, 256)).unwrap();
     });
-    assert_eq!(n, 0, "allocations in 256 get/set calls on a host object");
+    assert_eq!(
+        n,
+        (0, 0),
+        "allocations and frees in 256 get/set calls on a host object"
+    );
 }
 
 #[test]
@@ -199,5 +211,5 @@ fn a_callback_call_with_scalar_arguments_allocates_nothing() {
         }
     });
     assert!(sum > 0.0);
-    assert_eq!(n, 0, "allocations in {CALLS} callback calls");
+    assert_eq!(n, (0, 0), "allocations and frees in {CALLS} callback calls");
 }

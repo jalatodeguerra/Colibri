@@ -524,7 +524,7 @@ pub(crate) unsafe fn check_heap(lay: &Layout, heap: &Heap) -> bool {
             let iter = list.iter_hold();
             let iterated = held() != 0;
             drop(iter);
-            let place = list.place_hold("probe");
+            let place = list.place_hold(&Rc::from("probe"));
             let placed = held() != 0;
             drop(place);
             let released = held() == 0;
