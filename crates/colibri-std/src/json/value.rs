@@ -310,27 +310,18 @@ impl Jv {
     /// The document as the parser's tree, for the decoder. A non-finite float becomes the text
     /// `NaN` or `inf`, which no type reads as a number (and `from_json` refuses), so it is an
     /// error only where it is used. Deeper than `MAX_DEPTH` is an error.
-    pub(crate) fn to_json(&self, cap: usize, tick: &mut dyn FnMut()) -> Result<Json, String> {
+    pub(crate) fn to_json(&self, cap: usize) -> Result<Json, String> {
         let mut nodes = 0usize;
-        self.to_json_at(0, &mut nodes, cap, tick)
+        self.to_json_at(0, &mut nodes, cap)
     }
 
-    fn to_json_at(
-        &self,
-        depth: usize,
-        nodes: &mut usize,
-        cap: usize,
-        tick: &mut dyn FnMut(),
-    ) -> Result<Json, String> {
+    fn to_json_at(&self, depth: usize, nodes: &mut usize, cap: usize) -> Result<Json, String> {
         if depth > MAX_DEPTH {
             return Err("json: the value is nested too deeply".into());
         }
         *nodes += 1;
         if *nodes > cap {
             return Err("json: the value has too many elements".into());
-        }
-        if *nodes % TICK == 0 {
-            tick();
         }
         Ok(match self {
             Jv::Null => Json::Null,
@@ -342,13 +333,13 @@ impl Jv {
             Jv::List(items) => Json::Arr(
                 items
                     .iter()
-                    .map(|v| v.to_json_at(depth + 1, nodes, cap, tick))
+                    .map(|v| v.to_json_at(depth + 1, nodes, cap))
                     .collect::<Result<_, _>>()?,
             ),
             Jv::Map(entries) => Json::Obj(
                 entries
                     .iter()
-                    .map(|(k, v)| Ok((k.clone(), v.to_json_at(depth + 1, nodes, cap, tick)?)))
+                    .map(|(k, v)| Ok((k.clone(), v.to_json_at(depth + 1, nodes, cap)?)))
                     .collect::<Result<_, String>>()?,
             ),
         })

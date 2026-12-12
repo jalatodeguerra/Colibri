@@ -1317,10 +1317,7 @@ fn decode_json(cx: &mut Ctx, json: &Json, strict: bool) -> Result<Value, (bool, 
 /// What other formats (`toml`) use to share this decoder: an untyped tree read as the type of
 /// the call's type argument, with the same field rules, defaults and messages as `json.decode`.
 pub(crate) fn decode_tree(cx: &mut Ctx, tree: &Jv, strict: bool) -> Result<Value, (bool, String)> {
-    let cap = node_cap(cx);
-    let json = tree
-        .to_json(cap, &mut || cx.charge_steps(value::TICK))
-        .map_err(|m| (true, m))?;
+    let json = tree.to_json(node_cap(cx)).map_err(|m| (true, m))?;
     decode_json(cx, &json, strict)
 }
 
