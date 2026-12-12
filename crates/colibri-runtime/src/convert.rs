@@ -22,6 +22,7 @@ use crate::types::{TypeDesc, TypeRegistry};
 /// [`IntoColibri`] and [`FromColibri`]; implementations for host types take it apart with
 /// [`Value::field`] and [`Value::variant_index`] and build one with [`Cx::new_struct`].
 #[derive(Clone)]
+// `Value::slice_of` depends on this: it reads a slice of the engine's values as a slice of these.
 #[repr(transparent)]
 pub struct Value(pub(crate) Inner);
 
