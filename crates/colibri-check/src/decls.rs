@@ -15,7 +15,7 @@ use crate::host::HOST_FILE;
 use crate::modules::{AliasId, BASE, ModId, ModKind, TypeEntity};
 use crate::suggest;
 use crate::traits::{BoundRef, GenericParamInfo};
-use crate::types::{Ty, TypeId};
+use crate::types::{MAX_TYPE_PARTS, ParamId, Ty, TypeId};
 
 /// Names that cannot be redefined as types.
 pub(crate) const BUILTIN_TYPES: &[&str] = &[
@@ -925,7 +925,13 @@ impl<'a> Checker<'a> {
                 let mark = self.enter_generics(&generics);
                 let saved = self.self_ty.take();
                 let outer = self.implying.replace(id);
-                let ty = self.resolve_type(target);
+                let mut ty = self.resolve_type(target);
+                if ty.parts_up_to(&[], MAX_TYPE_PARTS + 1) > MAX_TYPE_PARTS {
+                    let span = self.alias_infos[id.0 as usize].name_span;
+                    let name = self.alias_infos[id.0 as usize].name.clone();
+                    self.report_type_too_large(&name, span);
+                    ty = Ty::Error;
+                }
                 self.implying = outer;
                 self.self_ty = saved;
                 self.leave_generics(mark);
@@ -977,7 +983,31 @@ impl<'a> Checker<'a> {
                 self.require(ob);
             }
         }
+        // The arguments may stand for several parts each, and the body may use each more than
+        // once: the size is known before the type is built.
+        let sizes: Vec<(ParamId, usize)> = map
+            .iter()
+            .map(|(p, t)| (*p, t.parts_up_to(&[], MAX_TYPE_PARTS + 1)))
+            .collect();
+        if body.parts_up_to(&sizes, MAX_TYPE_PARTS + 1) > MAX_TYPE_PARTS {
+            self.report_type_too_large(&alias, span);
+            return Ty::Error;
+        }
         body.subst(&map)
+    }
+
+    /// An alias, or a use of one, that stands for a type of more parts than checking allows
+    /// ([`MAX_TYPE_PARTS`]).
+    fn report_type_too_large(&mut self, alias: &str, span: Span) {
+        self.report(
+            Diagnostic::error(
+                format!(
+                    "the type alias `{alias}` stands for a type that is too large here (more than {MAX_TYPE_PARTS} parts)"
+                ),
+                span,
+            )
+            .with_hint("give the pieces a name with a `struct`"),
+        );
     }
 
     /// The name of the type an alias stands for, without arguments, for messages.

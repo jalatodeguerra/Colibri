@@ -16,12 +16,7 @@ use crate::hir::{
 };
 use crate::infer::VarKind;
 use crate::operators::operator_iface;
-use crate::types::{IntTy, NEG, Ty};
-
-/// How many parts (names, type arguments, tuple elements) the type of an expression may have.
-/// Types are trees whose size is not bounded by the source, so checking bounds it; no type
-/// that a program writes by hand comes near this.
-const MAX_TYPE_PARTS: usize = 4096;
+use crate::types::{IntTy, MAX_TYPE_PARTS, NEG, Ty};
 
 impl FnCtx<'_, '_> {
     /// Checks `e`. `expected` is a hint that lets literals pick their type; the caller still

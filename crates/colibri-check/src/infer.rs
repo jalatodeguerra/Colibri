@@ -8,7 +8,7 @@
 
 use std::cell::Cell;
 
-use crate::types::{ParamId, Ty, TyVar};
+use crate::types::{MAX_TYPE_PARTS, ParamId, Ty, TyVar};
 
 /// What a variable is allowed to become.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +41,9 @@ pub struct Mismatch;
 #[derive(Default, Debug)]
 pub struct InferCtx {
     vars: Vec<Var>,
+    /// How many times [`InferCtx::finalize`] met a type of more than [`MAX_TYPE_PARTS`] parts
+    /// (and gave [`Ty::Error`] for it).
+    oversized: usize,
 }
 
 impl InferCtx {
@@ -178,13 +181,13 @@ impl InferCtx {
 
     /// `ty` with every bound variable replaced; unbound ones stay.
     pub fn resolve(&self, ty: &Ty) -> Ty {
-        self.map(ty, &mut |v| Ty::Infer(v))
+        self.map_all(ty, &mut |v| Ty::Infer(v))
     }
 
     /// `ty` for a message: unbound variables are named by what is known of them, so an
     /// untyped literal reads `{integer}` or `{float}` and anything else `_`, at any depth.
     pub fn display_ty(&self, ty: &Ty) -> Ty {
-        self.map(ty, &mut |v| {
+        self.map_all(ty, &mut |v| {
             let name = match self.vars[v.0 as usize].kind {
                 VarKind::IntLit => "{integer}",
                 VarKind::FloatLit => "{float}",
@@ -198,7 +201,7 @@ impl InferCtx {
     /// loop over a value): an untyped literal reads as the type it would default to, so
     /// `List[{integer}]` shows as `List[int]`.
     pub fn display_ty_defaulted(&self, ty: &Ty) -> Ty {
-        self.map(ty, &mut |v| {
+        self.map_all(ty, &mut |v| {
             let name = match self.vars[v.0 as usize].kind {
                 VarKind::IntLit => "int",
                 VarKind::FloatLit => "float",
@@ -211,12 +214,17 @@ impl InferCtx {
     /// Like [`InferCtx::resolve`], but unbound literal variables become their default (`int`,
     /// `float`) and unbound general variables become [`Ty::Error`]. Returns whether a general
     /// variable was left unresolved.
+    ///
+    /// A type of more than [`MAX_TYPE_PARTS`] parts is [`Ty::Error`] and noted
+    /// ([`InferCtx::take_oversized`]): variables bound after the expressions that mention them were
+    /// checked can make a type far larger than any of those expressions had.
     pub fn finalize(&mut self, ty: &Ty) -> (Ty, bool) {
         let mut unresolved = false;
         // `map` only reads the table, so the closure can read it too: no copy of every
         // variable's kind per call.
         let vars = &self.vars;
-        let out = self.map(ty, &mut |v| match vars[v.0 as usize].kind {
+        let mut left = MAX_TYPE_PARTS;
+        let out = self.map(ty, &mut left, &mut |v| match vars[v.0 as usize].kind {
             VarKind::IntLit => Ty::INT,
             VarKind::FloatLit => Ty::Float,
             VarKind::General => {
@@ -224,29 +232,53 @@ impl InferCtx {
                 Ty::Error
             }
         });
-        (out, unresolved)
+        match out {
+            Some(out) => (out, unresolved),
+            None => {
+                self.oversized += 1;
+                (Ty::Error, false)
+            }
+        }
     }
 
-    fn map(&self, ty: &Ty, unbound: &mut dyn FnMut(TyVar) -> Ty) -> Ty {
-        match self.shallow_ref(ty) {
+    /// Whether [`InferCtx::finalize`] refused a type for its size since the last call.
+    pub fn take_oversized(&mut self) -> bool {
+        std::mem::take(&mut self.oversized) > 0
+    }
+
+    /// [`InferCtx::map`] with no limit on the size.
+    fn map_all(&self, ty: &Ty, unbound: &mut dyn FnMut(TyVar) -> Ty) -> Ty {
+        let mut left = usize::MAX;
+        self.map(ty, &mut left, unbound)
+            .unwrap_or_else(|| unreachable!("a type of usize::MAX parts"))
+    }
+
+    /// `ty` with bound variables replaced, and unbound ones replaced by `unbound`; `None` when
+    /// it has more than `left` parts (a part is a name, a type argument, a tuple element).
+    fn map(&self, ty: &Ty, left: &mut usize, unbound: &mut dyn FnMut(TyVar) -> Ty) -> Option<Ty> {
+        *left = left.checked_sub(1)?;
+        Some(match self.shallow_ref(ty) {
             Shallow::Var(v) => unbound(v),
             Shallow::Ty(t) => {
-                let mut go = |x: &Ty| self.map(x, unbound);
+                let mut go = |x: &Ty| self.map(x, left, unbound);
                 match t {
-                    Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(&mut go).collect()),
-                    Ty::Adt(id, ts) => Ty::Adt(*id, ts.iter().map(&mut go).collect()),
-                    Ty::Dyn(id, ts) => Ty::Dyn(*id, ts.iter().map(&mut go).collect()),
-                    Ty::List(x) => Ty::List(Box::new(go(x))),
-                    Ty::Set(x) => Ty::Set(Box::new(go(x))),
-                    Ty::Option(x) => Ty::Option(Box::new(go(x))),
-                    Ty::Range(x) => Ty::Range(Box::new(go(x))),
-                    Ty::Ptr(x) => Ty::Ptr(Box::new(go(x))),
-                    Ty::Map(k, v) => Ty::Map(Box::new(go(k)), Box::new(go(v))),
-                    Ty::Fn(ps, r) => Ty::Fn(ps.iter().map(&mut go).collect(), Box::new(go(r))),
+                    Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(&mut go).collect::<Option<_>>()?),
+                    Ty::Adt(id, ts) => Ty::Adt(*id, ts.iter().map(&mut go).collect::<Option<_>>()?),
+                    Ty::Dyn(id, ts) => Ty::Dyn(*id, ts.iter().map(&mut go).collect::<Option<_>>()?),
+                    Ty::List(x) => Ty::List(Box::new(go(x)?)),
+                    Ty::Set(x) => Ty::Set(Box::new(go(x)?)),
+                    Ty::Option(x) => Ty::Option(Box::new(go(x)?)),
+                    Ty::Range(x) => Ty::Range(Box::new(go(x)?)),
+                    Ty::Ptr(x) => Ty::Ptr(Box::new(go(x)?)),
+                    Ty::Map(k, v) => Ty::Map(Box::new(go(k)?), Box::new(go(v)?)),
+                    Ty::Fn(ps, r) => {
+                        let ps = ps.iter().map(&mut go).collect::<Option<_>>()?;
+                        Ty::Fn(ps, Box::new(go(r)?))
+                    }
                     _ => t.clone(),
                 }
             }
-        }
+        })
     }
 
     /// Makes `a` and `b` the same type, binding variables as needed. [`Ty::Error`] unifies with

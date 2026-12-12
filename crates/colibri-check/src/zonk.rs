@@ -12,7 +12,7 @@ use crate::hir::{
 use crate::infer::InferCtx;
 use crate::insight::{RawFact, Target, expr_facts, type_fact};
 use crate::traits::Source;
-use crate::types::{IntTy, Ty, is_operator};
+use crate::types::{IntTy, MAX_TYPE_PARTS, Ty, is_operator};
 
 pub(crate) fn zonk_body(
     ck: &mut Checker<'_>,
@@ -28,10 +28,13 @@ pub(crate) fn zonk_body(
         infer,
         diags,
         reported_unresolved: false,
+        reported_oversized: false,
         had_errors,
         storage: Vec::new(),
         locals: Vec::new(),
     };
+    // What settling the body finalized before this.
+    z.oversized(block.span);
     for local in locals.iter_mut() {
         z.ty(&mut local.ty, local.span);
     }
@@ -66,6 +69,7 @@ pub(crate) fn zonk_body(
     }
     z.storage = locals.iter().map(|l| l.storage).collect();
     z.block(block);
+    z.oversized(block.span);
 }
 
 struct Zonker<'a, 'b> {
@@ -75,6 +79,8 @@ struct Zonker<'a, 'b> {
     /// Whether an unresolved type was already reported in this body: the others are the same
     /// mistake seen again (the binding, the literal, each use).
     reported_unresolved: bool,
+    /// Whether a type too large to finalize was already reported in this body.
+    reported_oversized: bool,
     /// The body already has an error, which probably explains any open type or bad key.
     had_errors: bool,
     /// How each local of the body is stored, to give captures of cell variables their mode.
@@ -136,8 +142,25 @@ fn resolve_binop(op: BinOp, operand: &Ty) -> BinOp {
 }
 
 impl Zonker<'_, '_> {
+    /// Reports, once for the body, a type that [`InferCtx::finalize`] refused for its size.
+    fn oversized(&mut self, span: Span) {
+        if self.infer.take_oversized() && !self.reported_oversized {
+            self.reported_oversized = true;
+            self.diags.push(
+                Diagnostic::error(
+                    format!(
+                        "the type of this expression is too large (more than {MAX_TYPE_PARTS} parts)"
+                    ),
+                    span,
+                )
+                .with_hint("give the pieces a name with a `struct`"),
+            );
+        }
+    }
+
     fn ty(&mut self, ty: &mut Ty, span: Span) {
         let (resolved, unresolved) = self.infer.finalize(ty);
+        self.oversized(span);
         if unresolved && !self.reported_unresolved && !self.had_errors {
             self.reported_unresolved = true;
             let (message, hint) = match &resolved {

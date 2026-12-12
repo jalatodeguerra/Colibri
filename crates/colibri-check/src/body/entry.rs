@@ -46,6 +46,19 @@ impl<'c, 'a> FnCtx<'c, 'a> {
         );
         let ret = self.infer.finalize(&ret).0;
         self.finish_closures(&mut diags, had_errors);
+        // A return type that only grew too large as the body settled.
+        if self.infer.take_oversized() {
+            diags.push(
+                Diagnostic::error(
+                    format!(
+                        "a type in this function is too large (more than {} parts)",
+                        crate::types::MAX_TYPE_PARTS
+                    ),
+                    span,
+                )
+                .with_hint("give the pieces a name with a `struct`"),
+            );
+        }
         for d in diags {
             self.ck.report(d);
         }

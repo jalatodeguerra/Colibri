@@ -266,6 +266,12 @@ pub enum Ty {
     Error,
 }
 
+/// How many parts (names, type arguments, tuple elements) a type that checking builds may
+/// have. Types are trees whose size is not bounded by the source (an alias or an expression
+/// can double it), so checking bounds them; no type that a program writes by hand comes near
+/// this.
+pub(crate) const MAX_TYPE_PARTS: usize = 4096;
+
 impl Ty {
     /// `int`, the default integer type.
     pub const INT: Ty = Ty::Int(IntTy::I64);
@@ -313,6 +319,43 @@ impl Ty {
             Ty::Fn(ps, r) => Ty::Fn(ps.iter().map(go).collect(), Box::new(go(r))),
             _ => self.clone(),
         }
+    }
+
+    /// How many parts (names, type arguments, tuple elements) the type has, counted up to
+    /// `cap`: a type parameter listed in `params` counts as the parts of the type it stands
+    /// for, so this is the size of [`Ty::subst`] without building it.
+    pub(crate) fn parts_up_to(&self, params: &[(ParamId, usize)], cap: usize) -> usize {
+        let mut count = 0usize;
+        let mut stack = vec![self];
+        while let Some(t) = stack.pop() {
+            if count >= cap {
+                return cap;
+            }
+            match t {
+                Ty::Param(p, _) => {
+                    count += params.iter().find(|(q, _)| q == p).map_or(1, |&(_, n)| n);
+                }
+                Ty::Tuple(ts) | Ty::Adt(_, ts) | Ty::Dyn(_, ts) => {
+                    count += 1;
+                    stack.extend(ts);
+                }
+                Ty::List(x) | Ty::Set(x) | Ty::Option(x) | Ty::Range(x) | Ty::Ptr(x) => {
+                    count += 1;
+                    stack.push(x);
+                }
+                Ty::Map(k, v) => {
+                    count += 1;
+                    stack.extend([&**k, &**v]);
+                }
+                Ty::Fn(ps, r) => {
+                    count += 1;
+                    stack.extend(ps);
+                    stack.push(r);
+                }
+                _ => count += 1,
+            }
+        }
+        count.min(cap)
     }
 
     /// Whether the type mentions a type parameter.
