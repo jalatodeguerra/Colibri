@@ -1,0 +1,214 @@
+//! The interpreter's own operations allocate and free nothing in steady state: `assert`,
+//! `assert_eq`, `compare`, the `ptr` read and write intrinsics, unit enum variants, a failed
+//! `checked_*`, a place hold (`for mut`) and a `Callback` call with scalar arguments. A real-time
+//! host runs such code per sample, so a single `malloc` or `free` there is a defect.
+//!
+//! Each test calls its function three times to warm it up (inline caches, interned values,
+//! pooled buffers), then counts the allocations and the frees of further calls. The counters
+//! belong to the thread that armed them, so the other tests of this binary do not disturb them.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use colibri::{NativeMode, Vm};
+use colibri_runtime as colibri;
+
+struct Counting;
+
+thread_local! {
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+    static ALLOCS: Cell<u64> = const { Cell::new(0) };
+    static FREES: Cell<u64> = const { Cell::new(0) };
+}
+
+fn bump(counter: &'static std::thread::LocalKey<Cell<u64>>) {
+    if ARMED.with(Cell::get) {
+        counter.with(|c| c.set(c.get() + 1));
+    }
+}
+
+// SAFETY: every method forwards to `System` unchanged, with the caller's arguments, so the
+// contract of `GlobalAlloc` is the one `System` already keeps; the thread-local counters are
+// `const`-initialised `Cell`s, which never allocate.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        bump(&ALLOCS);
+        // SAFETY: the caller of this method upholds `GlobalAlloc`'s contract, and it is passed on.
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        bump(&ALLOCS);
+        // SAFETY: the caller of this method upholds `GlobalAlloc`'s contract, and it is passed on.
+        unsafe { System.alloc_zeroed(l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        bump(&ALLOCS);
+        bump(&FREES);
+        // SAFETY: the caller of this method upholds `GlobalAlloc`'s contract, and it is passed on.
+        unsafe { System.realloc(p, l, n) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        bump(&FREES);
+        // SAFETY: the caller of this method upholds `GlobalAlloc`'s contract, and it is passed on.
+        unsafe { System.dealloc(p, l) }
+    }
+}
+
+#[global_allocator]
+static A: Counting = Counting;
+
+/// How many allocations and frees `f` makes on this thread.
+fn count(f: impl FnOnce()) -> (u64, u64) {
+    ALLOCS.with(|c| c.set(0));
+    FREES.with(|c| c.set(0));
+    ARMED.with(|c| c.set(true));
+    f();
+    ARMED.with(|c| c.set(false));
+    (ALLOCS.with(Cell::get), FREES.with(Cell::get))
+}
+
+const WARM: usize = 3;
+const N: i64 = 100;
+
+/// Every test runs in the interpreter and with the native tier forced on (`Always`, which
+/// compiles a function at its first call; without the tier built in, it is the interpreter again).
+const MODES: [NativeMode; 2] = [NativeMode::Off, NativeMode::Always];
+
+fn vm_with(src: &str, mode: NativeMode) -> Vm {
+    let mut vm = Vm::builder().native(mode).build();
+    vm.load_source("main.colibri", src)
+        .unwrap_or_else(|e| panic!("{}", e.render(false)));
+    vm
+}
+
+/// Calls `name(N)` three times to warm up, once more under the counter, and returns the result
+/// of the counted call with the allocations and frees it made.
+fn steady(vm: &mut Vm, name: &str) -> (i64, (u64, u64)) {
+    let f = vm.get_fn::<(i64,), i64>(name).unwrap();
+    for _ in 0..WARM {
+        f.call(vm, (N,)).unwrap();
+    }
+    let mut result = 0;
+    let n = count(|| result = f.call(vm, (N,)).unwrap());
+    (result, n)
+}
+
+const ASSERTS: &str = r#"
+fn asserts(n: int) -> int {
+    let mut c = 0
+    for i in 0..n {
+        assert(i >= 0, "negative")
+        assert_eq(i, i)
+        assert_eq("a", "a")
+        assert_eq(1.5, 1.5)
+        c += 1
+    }
+    return c
+}
+
+fn compares(n: int) -> int {
+    let mut c = 0
+    for i in 0..n {
+        c += compare(i, 50)
+        c += compare(1.5, 2.5)
+        c += compare("a", "b")
+    }
+    return c
+}
+"#;
+
+#[test]
+fn assert_and_assert_eq_allocate_nothing_when_they_pass() {
+    for mode in MODES {
+        let mut vm = vm_with(ASSERTS, mode);
+        let (r, n) = steady(&mut vm, "asserts");
+        assert_eq!(r, N);
+        assert_eq!(
+            n,
+            (0, 0),
+            "{mode:?}: allocations and frees in {N} passing asserts"
+        );
+    }
+}
+
+#[test]
+fn compare_allocates_nothing() {
+    for mode in MODES {
+        let mut vm = vm_with(ASSERTS, mode);
+        let (r, n) = steady(&mut vm, "compares");
+        assert_eq!(r, -50 + 49 - 2 * N);
+        assert_eq!(n, (0, 0), "{mode:?}: allocations and frees in {N} compares");
+    }
+}
+
+#[test]
+fn a_failing_assert_still_reports_the_failure() {
+    for mode in MODES {
+        let mut vm = vm_with(
+            "fn bad(n: int) -> int {\n    assert(n < 0, \"n is not negative\")\n    return n\n}\nfn bad_eq(n: int) -> int {\n    assert_eq(n, n + 1)\n    return n\n}\n",
+            mode,
+        );
+        let f = vm.get_fn::<(i64,), i64>("bad").unwrap();
+        let e = f.call(&mut vm, (1,)).unwrap_err().to_string();
+        assert!(e.contains("n is not negative"), "{mode:?}: {e}");
+        let f = vm.get_fn::<(i64,), i64>("bad_eq").unwrap();
+        let e = f.call(&mut vm, (1,)).unwrap_err().to_string();
+        assert!(
+            e.contains("left: 1") && e.contains("right: 2"),
+            "{mode:?}: {e}"
+        );
+    }
+}
+
+#[cfg(feature = "ffi")]
+mod pointers {
+    use super::*;
+
+    fn source() -> String {
+        // The library path is native text: it goes in through `string_contents`.
+        let lib = colibri_ffi_testlib::PATH
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('{', "\\{")
+            .replace('}', "\\}");
+        r#"
+@link("LIB")
+extern "C" {
+    fn ct_counter_new(start: i32) -> ptr[i32]
+    fn ct_counter_free(c: ptr[i32])
+}
+
+let p = ct_counter_new(7)
+
+fn pointer_ops(n: int) -> int {
+    let mut c = 0
+    for i in 0..n {
+        unsafe {
+            p.write(i32(i))
+            c += int(p.read())
+            c += int(p.offset(0).read())
+            c += int(p.cast[i32]().read())
+        }
+    }
+    return c
+}
+"#
+        .replace("LIB", &lib)
+    }
+
+    #[test]
+    fn pointer_reads_and_writes_allocate_nothing() {
+        for mode in MODES {
+            let mut vm = Vm::builder().allow(colibri::Cap::Ffi).native(mode).build();
+            vm.load_source("main.colibri", &source())
+                .unwrap_or_else(|e| panic!("{}", e.render(false)));
+            let (r, n) = steady(&mut vm, "pointer_ops");
+            assert_eq!(r, 3 * (N * (N - 1) / 2));
+            assert_eq!(
+                n,
+                (0, 0),
+                "{mode:?}: allocations and frees in {N} rounds of pointer operations"
+            );
+        }
+    }
+}

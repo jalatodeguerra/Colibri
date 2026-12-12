@@ -257,7 +257,7 @@ pub trait ResultOps: Engine {
         &mut self,
         fiber: &mut Self::Fiber,
         intrinsic: &Intrinsic,
-        args: Vec<Value>,
+        args: [Value; 2],
         span: Span,
     ) -> Eval {
         let failure = match (intrinsic, args.as_slice()) {
@@ -270,7 +270,9 @@ pub trait ResultOps: Engine {
             },
             _ => Err(self.internal(fiber, span, "ill-typed assertion")),
         };
-        self.release_all(args);
+        for v in args {
+            self.release(v);
+        }
         match failure {
             Ok(None) => Ok(Value::Unit),
             Ok(Some(msg)) => Err(self.panic(fiber, span, msg)),
@@ -279,15 +281,15 @@ pub trait ResultOps: Engine {
     }
 
     /// `compare(a, b)`: -1, 0 or 1, honouring a user-written `impl Ord`. A `nan` panics.
-    fn compare_values(&mut self, fiber: &mut Self::Fiber, args: Vec<Value>, span: Span) -> Eval {
-        let result = match args.as_slice() {
-            [a, b] => self.cmp_deep(fiber, a, b, span).and_then(|o| match o {
-                Some(o) => Ok(Value::Int(o as i64)),
-                None => Err(self.not_ordered(fiber, span)),
-            }),
-            _ => Err(self.internal(fiber, span, "ill-typed `compare`")),
-        };
-        self.release_all(args);
+    fn compare_values(&mut self, fiber: &mut Self::Fiber, args: [Value; 2], span: Span) -> Eval {
+        let [a, b] = &args;
+        let result = self.cmp_deep(fiber, a, b, span).and_then(|o| match o {
+            Some(o) => Ok(Value::Int(o as i64)),
+            None => Err(self.not_ordered(fiber, span)),
+        });
+        for v in args {
+            self.release(v);
+        }
         result
     }
 

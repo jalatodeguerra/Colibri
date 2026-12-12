@@ -542,15 +542,19 @@ impl Machine {
                 result
             }
             Intrinsic::Assert | Intrinsic::AssertEq => {
-                let values: Vec<Value> = args
-                    .map(|i| std::mem::replace(&mut fiber.regs[i], Value::Unit))
-                    .collect();
+                let Some(values) = take_args(fiber, args) else {
+                    return Err(self.internal(fiber, span, "ill-typed assertion"));
+                };
                 self.assertion(fiber, which, values, span)
             }
             Intrinsic::Ptr(op) => {
-                let values: Vec<Value> = args
-                    .map(|i| std::mem::replace(&mut fiber.regs[i], Value::Unit))
-                    .collect();
+                let Some(values) = take_args(fiber, args) else {
+                    return Err(self.internal(
+                        fiber,
+                        span,
+                        "a pointer method with too many arguments",
+                    ));
+                };
                 self.ptr_intrinsic(fiber, op, values, span)
             }
             // The check before the loop of `wait_until`: may this code pause?
@@ -594,7 +598,13 @@ impl Machine {
                 result
             }
             Intrinsic::Compare => {
-                let values: Vec<Value> = fiber.regs[args].to_vec();
+                if args.len() != 2 {
+                    return Err(self.internal(fiber, span, "ill-typed `compare`"));
+                }
+                let values = [
+                    fiber.regs[args.start].clone(),
+                    fiber.regs[args.start + 1].clone(),
+                ];
                 self.compare_values(fiber, values, span)
             }
             Intrinsic::Convert { from, to } => num::convert(*from, *to, &fiber.regs[args.start])
@@ -605,4 +615,19 @@ impl Machine {
             _ => Err(self.internal(fiber, span, "an intrinsic the compiler does not emit")),
         }
     }
+}
+
+/// The argument registers of an intrinsic that takes at most two, moved out of the register
+/// window (a missing second argument is `Unit`): an array on the stack, where a `Vec` would
+/// allocate on every call. `None` for more than two.
+#[inline]
+fn take_args(fiber: &mut VmFiber, args: std::ops::Range<usize>) -> Option<[Value; 2]> {
+    if args.len() > 2 {
+        return None;
+    }
+    let mut values = [Value::Unit, Value::Unit];
+    for (slot, i) in values.iter_mut().zip(args) {
+        *slot = std::mem::replace(&mut fiber.regs[i], Value::Unit);
+    }
+    Some(values)
 }

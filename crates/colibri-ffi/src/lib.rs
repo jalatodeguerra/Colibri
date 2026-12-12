@@ -543,11 +543,21 @@ pub unsafe fn write_memory(ty: &CType, v: &Val, addr: usize) -> Result<(), Strin
     if size == 0 {
         return encode(ty, v, &mut [], &mut keep);
     }
-    let mut buf = Buf::new(size);
-    encode(ty, v, buf.bytes_mut(), &mut keep)?;
+    // `encode` writes bytes with `copy_from_slice`, so the buffer needs no alignment, and a value
+    // up to the size of a few scalars is encoded on the stack: a `ptr.write` of a number
+    // allocates nothing.
+    let mut small = [0u8; 64];
+    let mut big;
+    let bytes: &mut [u8] = if size <= small.len() {
+        &mut small[..size]
+    } else {
+        big = Buf::new(size);
+        big.bytes_mut()
+    };
+    encode(ty, v, bytes, &mut keep)?;
     // SAFETY: `addr` is non-null and the caller promises `size` writable bytes.
     unsafe {
-        std::ptr::copy_nonoverlapping(buf.bytes().as_ptr(), addr as *mut u8, size);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, size);
     }
     Ok(())
 }
