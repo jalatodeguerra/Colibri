@@ -30,7 +30,7 @@ use super::layout::Layout;
 use super::{
     CALL_EXITED, CALL_RERUN, CALL_RETURNED, CALL_RETURNED_SCALAR, CallDesc, EXIT, EntryDesc,
     ExitDesc, FAST_ENTRY, FastInfo, FlushDesc, FnSig, Kind, MAX_FAST_PARAMS, MAX_REGS, NativeCode,
-    NativeCtx, NativeFn, RETURNED, THROW, fast_sig, mutates_r0, start_pc,
+    NativeCtx, NativeFn, RETURNED, SCRATCH, THROW, fast_sig, mutates_r0, start_pc,
 };
 use crate::bytecode::{Chunk, Op, Site};
 use crate::native::jit::JitHandle;
@@ -198,6 +198,16 @@ pub(crate) fn compile(
     lay: Option<Layout>,
     auto: bool,
 ) -> Result<NativeCode, Declined> {
+    // The context's scratch area has a slot for each register of a chunk that is compiled, and the
+    // lowering stores a register in the slot of its own number (`scratch_off`): a larger chunk
+    // would write past the context. The machine asks before it compiles (`native_may_compile`);
+    // this is the check by the code that depends on it.
+    if usize::from(chunk.nregs) > MAX_REGS {
+        return Err(Declined::Other(format!(
+            "{} registers, more than the {MAX_REGS} of the context's scratch area",
+            chunk.nregs
+        )));
+    }
     let mut an = Analysis::new(chunk, sigs);
     // The entries worth having, with their states.
     let mut states = Vec::new();
@@ -299,22 +309,22 @@ pub(crate) fn compile(
             helpers: 0,
             cold_helpers: 0,
             worth: Worth::default(),
-            off_budget: std::mem::offset_of!(NativeCtx, left) as i32,
-            off_exit: std::mem::offset_of!(NativeCtx, exit_idx) as i32,
-            off_after: std::mem::offset_of!(NativeCtx, exit_after_call) as i32,
-            off_stack_lo: std::mem::offset_of!(NativeCtx, stack_lo) as i32,
-            off_scratch: std::mem::offset_of!(NativeCtx, scratch) as i32,
-            off_hooks: std::mem::offset_of!(NativeCtx, hooks_pending) as i32,
-            off_stamp: std::mem::offset_of!(NativeCtx, stamp) as i32,
-            off_rec_buf: std::mem::offset_of!(NativeCtx, rec_buf) as i32,
-            off_rec_top: std::mem::offset_of!(NativeCtx, rec_top) as i32,
-            off_rec_limit: std::mem::offset_of!(NativeCtx, rec_limit) as i32,
-            off_regs_len: std::mem::offset_of!(NativeCtx, regs_len) as i32,
-            off_entry_base: std::mem::offset_of!(NativeCtx, entry_base) as i32,
-            off_regs_ptr: std::mem::offset_of!(NativeCtx, regs_ptr) as i32,
-            off_held_word: std::mem::offset_of!(NativeCtx, held_word) as i32,
-            off_held_ptr: std::mem::offset_of!(NativeCtx, held_ptr) as i32,
-            off_held_len: std::mem::offset_of!(NativeCtx, held_len) as i32,
+            off_budget: field_off!(NativeCtx, left: i64, 8),
+            off_exit: field_off!(NativeCtx, exit_idx: u64, 8),
+            off_after: field_off!(NativeCtx, exit_after_call: u64, 8),
+            off_stack_lo: field_off!(NativeCtx, stack_lo: u64, 8),
+            off_scratch: field_off!(NativeCtx, scratch: [i64; SCRATCH], 8 * SCRATCH),
+            off_hooks: field_off!(NativeCtx, hooks_pending: u64, 8),
+            off_stamp: field_off!(NativeCtx, stamp: u64, 8),
+            off_rec_buf: field_off!(NativeCtx, rec_buf: *mut NativeRec, 8),
+            off_rec_top: field_off!(NativeCtx, rec_top: *mut NativeRec, 8),
+            off_rec_limit: field_off!(NativeCtx, rec_limit: *mut NativeRec, 8),
+            off_regs_len: field_off!(NativeCtx, regs_len: u64, 8),
+            off_entry_base: field_off!(NativeCtx, entry_base: u64, 8),
+            off_regs_ptr: field_off!(NativeCtx, regs_ptr: *mut CoValue, 8),
+            off_held_word: field_off!(NativeCtx, held_word: u64, 8),
+            off_held_ptr: field_off!(NativeCtx, held_ptr: *const CoValue, 8),
+            off_held_len: field_off!(NativeCtx, held_len: u64, 8),
             lay,
             inline_ops: 0,
             hot: false,
@@ -582,6 +592,7 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// of the chunk, and a chunk with more than `MAX_REGS` registers is not compiled
     /// (`compile`): the slot is inside the context's `scratch`.
     fn scratch_off(&self, i: usize) -> i32 {
+        assert!(i < SCRATCH, "scratch slot {i} is outside the context");
         self.off_scratch + 8 * i as i32
     }
 
@@ -869,7 +880,7 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// instruction natively, so that the exits are not all at entry pcs.
     #[cfg(feature = "native-test-env")]
     fn instrument(&mut self, pc: usize, pre: &State) {
-        let off = std::mem::offset_of!(NativeCtx, insns) as i32;
+        let off = field_off!(NativeCtx, insns: u64, 8);
         let n = self
             .b
             .ins()
@@ -879,8 +890,8 @@ impl<'a, 'b> Lower<'a, 'b> {
             .ins()
             .store(MemFlagsData::trusted(), n, self.ctx, off);
         if self.instr.stress {
-            let off_left = std::mem::offset_of!(NativeCtx, stress_left) as i32;
-            let off_every = std::mem::offset_of!(NativeCtx, stress_every) as i32;
+            let off_left = field_off!(NativeCtx, stress_left: i64, 8);
+            let off_every = field_off!(NativeCtx, stress_every: i64, 8);
             let left = self
                 .b
                 .ins()
@@ -984,7 +995,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                         I64,
                         MemFlagsData::trusted(),
                         top,
-                        std::mem::offset_of!(NativeRec, base) as i32 - REC_SIZE,
+                        field_off!(NativeRec, base: usize, 8) - REC_SIZE,
                     );
                     self.b.def_var(self.basev, base);
                 }
@@ -2699,12 +2710,10 @@ impl<'a, 'b> Lower<'a, 'b> {
         let flags = MemFlagsData::trusted();
         if direct.is_none() {
             // The entry belongs to the program and the table that this activation was made for.
-            let stamp = self.b.ins().load(
-                I64,
-                flags,
-                cache,
-                std::mem::offset_of!(FastSlot, stamp) as i32,
-            );
+            let stamp = self
+                .b
+                .ins()
+                .load(I64, flags, cache, field_off!(FastSlot, stamp: u64, 8));
             let current = self.b.ins().load(I64, flags, ctx, self.off_stamp);
             let next = self.b.create_block();
             let stale = self.b.ins().icmp(IntCC::NotEqual, stamp, current);
@@ -2727,12 +2736,10 @@ impl<'a, 'b> Lower<'a, 'b> {
         let need = match &direct {
             Some(d) => self.b.ins().iadd_imm_s(new_base, d.sc.nregs),
             None => {
-                let nregs = self.b.ins().load(
-                    I32,
-                    flags,
-                    cache,
-                    std::mem::offset_of!(FastSlot, nregs) as i32,
-                );
+                let nregs =
+                    self.b
+                        .ins()
+                        .load(I32, flags, cache, field_off!(FastSlot, nregs: u32, 4));
                 let nregs = self.b.ins().uextend(I64, nregs);
                 self.b.ins().iadd(new_base, nregs)
             }
@@ -2747,12 +2754,10 @@ impl<'a, 'b> Lower<'a, 'b> {
         let after = match &direct {
             Some(d) => self.b.ins().iadd_imm_s(left, -d.sc.steps),
             None => {
-                let steps = self.b.ins().load(
-                    I64,
-                    flags,
-                    cache,
-                    std::mem::offset_of!(FastSlot, steps) as i32,
-                );
+                let steps =
+                    self.b
+                        .ins()
+                        .load(I64, flags, cache, field_off!(FastSlot, steps: i64, 8));
                 self.b.ins().isub(left, steps)
             }
         };
@@ -2767,26 +2772,23 @@ impl<'a, 'b> Lower<'a, 'b> {
                 I64,
                 flags,
                 cache,
-                std::mem::offset_of!(FastSlot, func) as i32,
+                field_off!(FastSlot, func: usize, 8),
             )),
         };
         let dp = self.iconst(I64, desc_ptr);
         self.b
             .ins()
-            .store(flags, dp, top, std::mem::offset_of!(NativeRec, desc) as i32);
-        self.b.ins().store(
-            flags,
-            new_base,
-            top,
-            std::mem::offset_of!(NativeRec, base) as i32,
-        );
+            .store(flags, dp, top, field_off!(NativeRec, desc: usize, 8));
+        self.b
+            .ins()
+            .store(flags, new_base, top, field_off!(NativeRec, base: usize, 8));
         let above = self.b.ins().iadd_imm_s(top, i64::from(REC_SIZE));
         self.b.ins().store(flags, above, ctx, self.off_rec_top);
         // The callee starts from the charged counter.
         self.b.ins().store(flags, after, ctx, self.off_budget);
         #[cfg(feature = "native-test-env")]
         {
-            let off = std::mem::offset_of!(NativeCtx, fast_calls) as i32;
+            let off = field_off!(NativeCtx, fast_calls: u64, 8);
             let n = self.b.ins().load(I64, flags, ctx, off);
             let n = self.b.ins().iadd_imm_s(n, 1);
             self.b.ins().store(flags, n, ctx, off);
@@ -2795,7 +2797,7 @@ impl<'a, 'b> Lower<'a, 'b> {
             (Some(d), _) => {
                 #[cfg(feature = "native-test-env")]
                 {
-                    let off = std::mem::offset_of!(NativeCtx, self_calls) as i32;
+                    let off = field_off!(NativeCtx, self_calls: u64, 8);
                     let n = self.b.ins().load(I64, flags, ctx, off);
                     let n = self.b.ins().iadd_imm_s(n, 1);
                     self.b.ins().store(flags, n, ctx, off);
@@ -2931,7 +2933,7 @@ impl<'a, 'b> Lower<'a, 'b> {
                 I64,
                 MemFlagsData::trusted().with_readonly(true),
                 ctx,
-                std::mem::offset_of!(NativeCtx, stack_span) as i32,
+                field_off!(NativeCtx, stack_span: u64, 8),
             );
             let off = self.b.ins().isub(sp, lo);
             let near = self.b.ins().icmp(IntCC::UnsignedGreaterThan, off, span);

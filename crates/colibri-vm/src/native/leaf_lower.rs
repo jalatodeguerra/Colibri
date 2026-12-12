@@ -87,14 +87,14 @@ struct LeafArgs {
     extra: u64,
 }
 
-const OFF_ITEMS: i32 = std::mem::offset_of!(LeafArgs, items) as i32;
-const OFF_N: i32 = std::mem::offset_of!(LeafArgs, n) as i32;
-const OFF_OUT: i32 = std::mem::offset_of!(LeafArgs, out) as i32;
-const OFF_CAP: i32 = std::mem::offset_of!(LeafArgs, cap) as i32;
-const OFF_I: i32 = std::mem::offset_of!(LeafArgs, i) as i32;
-const OFF_J: i32 = std::mem::offset_of!(LeafArgs, j) as i32;
-const OFF_ACC: i32 = std::mem::offset_of!(LeafArgs, acc) as i32;
-const OFF_EXTRA: i32 = std::mem::offset_of!(LeafArgs, extra) as i32;
+const OFF_ITEMS: i32 = field_off!(LeafArgs, items: *const Value, 8);
+const OFF_N: i32 = field_off!(LeafArgs, n: u64, 8);
+const OFF_OUT: i32 = field_off!(LeafArgs, out: *mut Value, 8);
+const OFF_CAP: i32 = field_off!(LeafArgs, cap: u64, 8);
+const OFF_I: i32 = field_off!(LeafArgs, i: u64, 8);
+const OFF_J: i32 = field_off!(LeafArgs, j: u64, 8);
+const OFF_ACC: i32 = field_off!(LeafArgs, acc: i64, 8);
+const OFF_EXTRA: i32 = field_off!(LeafArgs, extra: u64, 8);
 
 /// The shapes of loop, one function each.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
