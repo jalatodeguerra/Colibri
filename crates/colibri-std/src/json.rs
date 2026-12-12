@@ -452,7 +452,7 @@ impl Encoder<'_, '_> {
         if self.nodes > self.node_cap {
             return Err("json: the value has too many elements to encode".into());
         }
-        if self.nodes % value::TICK == 0
+        if self.nodes.is_multiple_of(value::TICK)
             && let Some(cx) = self.cx.as_deref_mut()
         {
             cx.charge_steps(value::TICK);

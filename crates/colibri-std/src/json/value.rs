@@ -130,7 +130,7 @@ impl Jv {
             if visited > cap {
                 return Err("json: the value has too many elements to compare".into());
             }
-            if visited % TICK == 0 {
+            if visited.is_multiple_of(TICK) {
                 tick();
             }
             match (a, b) {
@@ -207,7 +207,7 @@ impl Jv {
             if visited > cap {
                 return Err("json: the value has too many elements to hash".into());
             }
-            if visited % TICK == 0 {
+            if visited.is_multiple_of(TICK) {
                 tick();
             }
             let part = match jv {
