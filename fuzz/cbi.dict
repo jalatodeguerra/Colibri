@@ -1,4 +1,4 @@
-# Words for the `cbi` target: the interface file format (EMBEDDING §4).
+# Words for the `cbi` target: the interface file format (`crates/colibri-check/src/host.rs`).
 "@interface(format = 1, module = \""
 "\", hash = \""
 "\", caps = ["
@@ -6,6 +6,8 @@
 "\"net\""
 "\"os\""
 "\"ffi\""
+"\"clock\""
+"], uses = ["
 "])"
 "@host class "
 "@host struct "
@@ -13,6 +15,8 @@
 "@positional "
 "@module "
 "@typed "
+"@deprecated(\""
+"@name("
 "struct "
 "enum "
 "class "

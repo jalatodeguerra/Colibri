@@ -136,8 +136,8 @@ jobs:
           fi
           # Colibri's words by default, the words of the format for a format target, none for a
           # target whose input is not text (`native_diff`: generator choices; `ws_frames`: bytes).
-          dict="-dict=$DICT"
-          if [ "$DICT" = none ]; then dict=""; fi
+          dict_arg="-dict=$DICT"
+          if [ "$DICT" = none ]; then dict_arg=""; fi
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             limit="-runs=0"
           else
@@ -152,7 +152,7 @@ jobs:
           # shellcheck disable=SC2086
           setarch x86_64 -R cargo fuzz run --fuzz-dir fuzz ${{ matrix.features }} "$TARGET" \
             "fuzz/work/${TARGET}" "$SEEDS" \
-            -- $limit -timeout="$TIMEOUT" -rss_limit_mb=2048 -detect_leaks=0 -max_len=8192 $dict
+            -- $limit -timeout="$TIMEOUT" -rss_limit_mb=2048 -detect_leaks=0 -max_len=8192 $dict_arg
       # A failing input is the whole point of the run: upload it, even though the job fails.
       - name: Upload the crashing input
         if: failure() && steps.fuzz.outcome == 'failure'
