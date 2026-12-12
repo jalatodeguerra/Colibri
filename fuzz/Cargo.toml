@@ -33,6 +33,8 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 colibri-syntax = { path = "../crates/colibri-syntax" }
+# `host::body_hash`, for the `cbi` target (already in the build: `colibri-runtime` uses it).
+colibri-check = { path = "../crates/colibri-check" }
 colibri-runtime = { path = "../crates/colibri-runtime", default-features = false }
 # No `http` feature: scripts have no network client, and the fuzz build needs no TLS or C code.
 colibri-std = { path = "../crates/colibri-std", default-features = false, features = ["fuzz-hooks"] }
