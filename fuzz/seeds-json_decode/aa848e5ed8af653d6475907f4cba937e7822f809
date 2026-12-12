@@ -1,9 +1,0 @@
-{TYPES}
-fn main() {{
-    let s = json.schema[Player]()
-    let note = s.get("properties").expect("p").get("note").expect("note")
-    print(note)
-    // Decoding still reads a `null` there, as it always did; the schema describes what is written.
-    print(valid(s, s, json.parse(r"""{PLAYER_WITH_NULL_NOTE}""").expect("p")))
-    print(json.decode[Player](r"""{PLAYER_WITH_NULL_NOTE}""").is_ok())
-}}

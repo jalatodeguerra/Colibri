@@ -1,1 +1,0 @@
-true || (json.encode(a) or "").len() > 1000000
