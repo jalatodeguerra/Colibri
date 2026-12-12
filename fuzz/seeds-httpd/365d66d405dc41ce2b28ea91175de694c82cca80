@@ -1,0 +1,2 @@
+GET http://example.test/items/7 HTTP/1.0
+

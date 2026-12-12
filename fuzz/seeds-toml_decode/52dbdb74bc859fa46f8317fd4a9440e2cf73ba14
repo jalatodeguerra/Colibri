@@ -1,0 +1,23 @@
+title = "t"
+count = -3
+big = 18446744073709551615
+small = 255
+ratio = 1.5
+half = 0.1
+flag = true
+letter = "q"
+mode = "Hard"
+tags = ["a", "b"]
+pair = [1, "z"]
+shapes = ["Point", { Circle = 1.5 }, { Rect = [1.0, 2.0] }, { Named = { w = 1, h = 2 } }]
+"x-y" = 4
+
+[limits]
+x = 1
+
+[inner]
+a = 2
+b = "s"
+
+[any]
+k = [1, 2.5]

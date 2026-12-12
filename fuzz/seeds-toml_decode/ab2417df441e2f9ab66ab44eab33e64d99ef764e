@@ -1,0 +1,6 @@
+name = "a"
+[inner]
+retries = 1
+[[many]]
+timeout = 2.0
+extra = 1

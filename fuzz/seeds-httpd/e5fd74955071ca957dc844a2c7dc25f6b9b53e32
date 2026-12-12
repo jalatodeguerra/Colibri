@@ -1,0 +1,10 @@
+POST /items HTTP/1.1
+Host: x
+Transfer-Encoding: chunked
+
+10
+cccccccccccccccc
+10
+dddddddddddddddd
+0
+

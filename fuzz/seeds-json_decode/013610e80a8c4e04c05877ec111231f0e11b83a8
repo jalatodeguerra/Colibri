@@ -1,0 +1,8 @@
+{TYPES}
+struct Defaults {{ a: int, b: int = 1, c: int?, d: str, @skip e: int = 2, @rename("F") f: bool }}
+fn main() {{
+    let s = json.schema[Defaults]()
+    print(s.get("required").expect("r"))
+    print(s.get("properties").expect("p").keys())
+    print(json.decode[Defaults](r"""{{"a":1,"d":"x","F":true}}""").is_ok())
+}}

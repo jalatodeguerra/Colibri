@@ -1,0 +1,4 @@
+title = "t"
+sinks = ["Nope"]
+[server]
+tcp-port = 1

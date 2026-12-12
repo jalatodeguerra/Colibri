@@ -1,0 +1,1 @@
+{"title":"t","count":-3,"big":18446744073709551615,"small":255,"ratio":1.5,"half":0.1,"flag":true,"letter":"q","mode":"Hard","tags":["a","b"],"limits":{"x":1},"pair":[1,"z"],"inner":{"a":2,"b":"s"},"maybe":null,"shapes":["Point",{"Circle":1.5},{"Rect":[1.0,2.0]},{"Named":{"w":1,"h":2}},{"Label":{"text":"t","tag":null}}],"any":{"k":[1,2.5,null]},"x-y":4,"skipped":9}

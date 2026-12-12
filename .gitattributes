@@ -1,1 +1,4 @@
 * text=auto eol=lf
+# Seeds and dictionaries are bytes: a request has CRLF line ends, which `eol=lf` would cut to LF.
+/fuzz/seeds*/** -text
+/fuzz/*.dict -text

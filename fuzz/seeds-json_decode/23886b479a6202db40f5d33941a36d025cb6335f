@@ -1,0 +1,3 @@
+{"full-name":"Ann","age":3}
+ok(P { name: "Bo", age: 4 })
+err(json: at `$`: the object has no field `full-name` (a `P` needs it))
