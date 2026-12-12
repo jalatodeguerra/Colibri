@@ -104,8 +104,10 @@ impl Vm {
             .native_stack_budget(crate::tasks::WORKER_NATIVE_BUDGET);
         builder.caps = cfg.caps;
         builder.native = cfg.native;
-        if let WorkerOut::Shared(shared) = &cfg.out {
-            builder.shared_out = Some(Arc::clone(shared));
+        match &cfg.out {
+            WorkerOut::Shared(shared) => builder.shared_out = Some(Arc::clone(shared)),
+            WorkerOut::Null => builder = builder.stdout_null(),
+            WorkerOut::Process => {}
         }
         let mut vm = builder.build();
         // The isolate shares the program's budget of background operations.

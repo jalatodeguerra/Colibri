@@ -92,7 +92,7 @@ pub mod tasks;
 mod types;
 mod vm;
 
-pub use buffer::{SharedBuffer, SyncBuffer};
+pub use buffer::{NullWriter, SharedBuffer, SyncBuffer};
 pub use callback::Callback;
 pub use cancel::CancelHandle;
 pub use cap::{Cap, CapSet};

@@ -22,8 +22,14 @@ use crate::value::Value;
 /// `colibri-runtime`.
 #[doc(hidden)]
 pub struct Core {
-    /// Where `print` writes.
-    pub out: Box<dyn Write>,
+    /// Where `print` writes. Private: every write goes through [`Core::writer`] or
+    /// [`Core::write_stdout`], which note that something was written, so that
+    /// [`Core::flush`] can tell an entry that wrote nothing from one that did.
+    out: Box<dyn Write>,
+    /// Something was written to `out` since the last [`Core::flush`].
+    dirty: bool,
+    /// The engine runs on one thread and never starts another (see [`Core::set_thread_free`]).
+    thread_free: bool,
     /// The labels of destroyed class objects, when tracing is on (`set_trace_drops`).
     pub trace: Option<Vec<String>>,
     /// Panics in `Drop` hooks that no running statement has picked up yet.
@@ -89,18 +95,47 @@ pub struct Core {
 impl Core {
     /// Writes text to the program's standard output, where `print` writes (without a newline).
     pub fn write_stdout(&mut self, text: &str) {
+        self.dirty = true;
         let _ = self.out.write_all(text.as_bytes());
     }
 
-    /// Writes buffered output through to the writer.
+    /// The writer `print` writes to, for `write!`. Taking it counts as writing: the next
+    /// [`Core::flush`] flushes the writer.
+    #[inline]
+    pub fn writer(&mut self) -> &mut dyn Write {
+        self.dirty = true;
+        &mut *self.out
+    }
+
+    /// Writes buffered output through to the writer, if anything was written since the last
+    /// flush. An entry that wrote nothing costs this one branch: no call into the writer, which
+    /// for a locked or system writer is a lock or a system call. Output that reached the writer
+    /// by another way (a host that wrote to the same underlying stream itself) is not flushed
+    /// here; the host that wrote it flushes it.
+    #[inline]
     pub fn flush(&mut self) {
+        if self.dirty {
+            self.flush_written();
+        }
+    }
+
+    #[inline(never)]
+    fn flush_written(&mut self) {
+        self.dirty = false;
         let _ = self.out.flush();
+    }
+
+    /// Whether something was written that no [`Core::flush`] has flushed yet.
+    pub fn has_unflushed_output(&self) -> bool {
+        self.dirty
     }
 
     /// A core with nothing loaded, writing program output to `out`.
     pub fn new(out: Box<dyn Write>) -> Core {
         Core {
             out,
+            dirty: false,
+            thread_free: false,
             trace: None,
             hook_panics: Vec::new(),
             hook_depth: 0,

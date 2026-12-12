@@ -11,6 +11,8 @@ use colibri_core::clock::Clock;
 use colibri_core::taskrun::TaskSpawner;
 use colibri_syntax::SourceMap;
 
+#[cfg(doc)]
+use crate::NullWriter;
 use crate::cap::{Cap, CapSet};
 use crate::engine_vm;
 #[cfg(doc)]
@@ -27,6 +29,7 @@ static NEXT_VM_ID: AtomicU64 = AtomicU64::new(0);
 /// Configures a [`Vm`].
 pub struct VmBuilder {
     stdout: Option<Box<dyn Write>>,
+    stdout_null: bool,
     max_call_depth: usize,
     pub(super) native: Option<colibri_vm::NativeMode>,
     native_stack_budget: usize,
@@ -114,6 +117,18 @@ impl VmBuilder {
     /// (`wasm32-unknown-unknown`) standard output goes nowhere, so a host must set a writer.
     pub fn stdout(mut self, writer: Box<dyn Write>) -> Self {
         self.stdout = Some(writer);
+        self.stdout_null = false;
+        self
+    }
+
+    /// `print` writes nowhere, here and in thread tasks: the output is dropped (what the
+    /// program prints is still formatted; only the write is left out). An entry costs no system
+    /// call and takes no lock for output. Replaces an earlier [`VmBuilder::stdout`] or
+    /// [`VmBuilder::stdout_shared`]; a later one replaces this. The writer is [`NullWriter`].
+    pub fn stdout_null(mut self) -> Self {
+        self.stdout = Some(Box::new(crate::NullWriter));
+        self.stdout_null = true;
+        self.shared_out = None;
         self
     }
 
@@ -244,6 +259,7 @@ impl VmBuilder {
     /// tasks write to the process's standard output instead.
     pub fn stdout_shared(mut self, writer: Box<dyn Write + Send>) -> Self {
         self.shared_out = Some(Arc::new(std::sync::Mutex::new(writer)));
+        self.stdout_null = false;
         self
     }
 
@@ -253,6 +269,7 @@ impl VmBuilder {
                 Box::new(LineWriter::new(Arc::clone(&shared))),
                 WorkerOut::Shared(shared),
             ),
+            (None, Some(writer)) if self.stdout_null => (writer, WorkerOut::Null),
             (None, Some(writer)) => (writer, WorkerOut::Process),
             (None, None) => (Box::new(std::io::stdout()), WorkerOut::Process),
         };
@@ -350,6 +367,7 @@ impl Vm {
     pub fn builder() -> VmBuilder {
         VmBuilder {
             stdout: None,
+            stdout_null: false,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             native: None,
             native_stack_budget: colibri_vm::DEFAULT_NATIVE_STACK_BUDGET,
