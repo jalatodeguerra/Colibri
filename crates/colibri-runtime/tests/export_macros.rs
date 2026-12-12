@@ -1096,3 +1096,90 @@ fn main() {
         "unexpected duplicate error: {err}"
     );
 }
+
+/// The parameter descriptor of the audio-plugin spike (issue 261): a value struct with `String`
+/// fields that is neither `Copy` nor `Clone`, with an exported `impl`.
+#[colibri::export(value)]
+#[derive(Debug, PartialEq)]
+pub struct ParamDesc {
+    pub id: i64,
+    pub name: String,
+    pub min: f64,
+    pub max: f64,
+    pub default: f64,
+    pub flags: i64,
+}
+
+#[colibri::export]
+impl ParamDesc {
+    /// A parameter from 0 to 1.
+    pub fn unit(id: i64, name: String) -> ParamDesc {
+        ParamDesc {
+            id,
+            name,
+            min: 0.0,
+            max: 1.0,
+            default: 0.5,
+            flags: 0,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        format!("{} ({}..{})", self.name, self.min, self.max)
+    }
+}
+
+#[colibri::export]
+pub fn host_params() -> Vec<ParamDesc> {
+    vec![ParamDesc::unit(9, "mix".to_string())]
+}
+
+#[test]
+fn a_value_struct_that_is_neither_copy_nor_clone_crosses_both_ways() {
+    let mut vm = colibri::Vm::builder().build();
+    vm.register_value_methods::<ParamDesc>().unwrap();
+    host_params::register(&mut vm).unwrap();
+    vm.load_source(
+        "params.colibri",
+        r#"
+fn params() -> List[ParamDesc] {
+    let mut ps = host_params()
+    ps.push(ParamDesc { id: 1, name: "gain", min: -60.0, max: 6.0, default: 0.0, flags: 1 })
+    ps.push(ParamDesc.unit(2, "pan"))
+    return ps
+}
+
+fn first() -> ParamDesc => params()[1]
+
+fn maybe(n: int) -> ParamDesc? => if n > 0 { some(ParamDesc.unit(n, "n")) } else { none }
+
+fn label(p: ParamDesc) -> str => p.label()
+"#,
+    )
+    .unwrap_or_else(|e| panic!("{}", e.render(false)));
+    let params = vm.get_fn::<(), Vec<ParamDesc>>("params").unwrap();
+    let got = params.call(&mut vm, ()).unwrap();
+    assert_eq!(
+        got.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        ["mix", "gain", "pan"]
+    );
+    assert_eq!(
+        got[1],
+        ParamDesc {
+            id: 1,
+            name: "gain".to_string(),
+            min: -60.0,
+            max: 6.0,
+            default: 0.0,
+            flags: 1,
+        }
+    );
+    let first = vm.get_fn::<(), ParamDesc>("first").unwrap();
+    assert_eq!(first.call(&mut vm, ()).unwrap().name, "gain");
+    let maybe = vm.get_fn::<(i64,), Option<ParamDesc>>("maybe").unwrap();
+    assert_eq!(maybe.call(&mut vm, (3,)).unwrap().map(|p| p.id), Some(3));
+    assert_eq!(maybe.call(&mut vm, (0,)).unwrap(), None);
+    let label = vm.get_fn::<(ParamDesc,), String>("label").unwrap();
+    let pan = ParamDesc::unit(2, "pan".to_string());
+    assert_eq!(label.call(&mut vm, (pan,)).unwrap(), "pan (0..1)");
+}
