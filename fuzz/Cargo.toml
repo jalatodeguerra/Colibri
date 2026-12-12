@@ -16,7 +16,9 @@ description = "cargo-fuzz targets for Colibri (run nightly in CI, see .github/wo
 #
 # `run_tasks` starts from `seeds-run_tasks/`, and `native_diff` (which needs `--features native`
 # on `cargo fuzz`, and takes no dictionary: its input is the choices of a program generator) from
-# `seeds-native_diff/`.
+# `seeds-native_diff/`. The format targets (`json_decode`, `toml_decode`, `httpd`, `cbi`,
+# `ws_frames`) start from `seeds-<target>/` and take `<name>.dict` (`json.dict`, `toml.dict`,
+# `httpd.dict`, `cbi.dict`; `ws_frames` none), made by `seed_formats.py`.
 #
 # Its own workspace: this crate is built by `cargo fuzz` on a nightly toolchain, never as part
 # of the `colibri` workspace.
@@ -31,9 +33,11 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 colibri-syntax = { path = "../crates/colibri-syntax" }
+# `host::body_hash`, for the `cbi` target (already in the build: `colibri-runtime` uses it).
+colibri-check = { path = "../crates/colibri-check" }
 colibri-runtime = { path = "../crates/colibri-runtime", default-features = false }
 # No `http` feature: scripts have no network client, and the fuzz build needs no TLS or C code.
-colibri-std = { path = "../crates/colibri-std", default-features = false }
+colibri-std = { path = "../crates/colibri-std", default-features = false, features = ["fuzz-hooks"] }
 
 # The native tier, for the `native_diff` target (the generator it shares with
 # `crates/colibri-vm/tests/native_diff.rs` is built on `colibri_vm::run_source_native`, which takes
@@ -81,3 +85,38 @@ test = false
 doc = false
 bench = false
 required-features = ["native"]
+
+[[bin]]
+name = "json_decode"
+path = "fuzz_targets/json_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "toml_decode"
+path = "fuzz_targets/toml_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cbi"
+path = "fuzz_targets/cbi.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "httpd"
+path = "fuzz_targets/httpd.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ws_frames"
+path = "fuzz_targets/ws_frames.rs"
+test = false
+doc = false
+bench = false

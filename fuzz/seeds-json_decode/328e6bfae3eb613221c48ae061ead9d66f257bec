@@ -1,0 +1,4 @@
+{
+        "title": "Demo", "volume": 3, "lives": 5, "mode": "Hard",
+        "keys": ["w", "a"], "debug": true
+    }

@@ -1,0 +1,224 @@
+// The program of the `json_decode` and `toml_decode` fuzz targets (fuzz/src/decode.rs). The text
+// to decode comes in as an argument of `probe_json` or `probe_toml`; each reads it as a number of
+// types (a struct with the field attributes, enums with and without data, a recursive enum,
+// generics, collections, tuples, `json.Value`) and gives back "" or what is wrong. A decode that
+// fails is fine (the error is a value); what is not fine is a panic, a host crash, a text that
+// `decode_strict` accepts and `decode` does not, or a value that does not survive being encoded
+// and decoded again.
+import json
+import toml
+
+enum Mode {
+    Easy
+    Hard
+}
+
+enum Shape {
+    Circle(float)
+    Rect(float, float)
+    Named(w: int, h: int)
+    Label(text: str, tag: str?)
+    Point
+}
+
+enum Expr {
+    Num(int)
+    Add(Expr, Expr)
+    Neg(Expr)
+}
+
+enum Boxed[T] {
+    Full(T)
+    Empty
+}
+
+struct Inner {
+    a: int = 0
+    b: str? = none
+}
+
+struct Cfg {
+    title: str
+    count: i32
+    big: u64
+    small: u8
+    ratio: float
+    half: f32
+    flag: bool
+    letter: char
+    mode: Mode = Mode.Easy
+    tags: List[str] = []
+    limits: Map[str, int] = {:}
+    pair: (int, str) = (0, "")
+    inner: Inner = Inner {}
+    maybe: Inner?
+    shapes: List[Shape] = []
+    any: json.Value?
+    @rename("x-y") renamed: int = 1
+    @skip skipped: int = 7
+}
+
+struct Tree {
+    name: str
+    kids: List[Tree] = []
+}
+
+fn bad(what: str, text: str, detail: str) -> str {
+    return "{what}: {detail}"
+}
+
+// Both calls on one text: a strict success is a success of the lenient decode with the same value,
+// and a value that came out of a decode is written and read back as itself, and written the same
+// way again. `back` is `none` where the format cannot write the value (a NaN, a null in a TOML
+// list, a document that is not a table); that is an error and not a finding.
+fn json_one[T: Eq](what: str, text: str) -> str {
+    let lenient = json.decode[T](text)
+    let strict = json.decode_strict[T](text)
+    if let ok(s) = strict {
+        match lenient {
+            ok(l) => if l != s {
+                return bad(what, text, "decode and decode_strict gave different values")
+            }
+            err(_) => return bad(what, text, "decode_strict accepted what decode refused")
+        }
+    }
+    if let ok(v) = lenient {
+        if let ok(out) = json.encode(v) {
+            match json.decode[T](out) {
+                ok(w) => {
+                    if w != v {
+                        return bad(what, text, "a value is not itself after encode and decode: {out}")
+                    }
+                    match json.encode(w) {
+                        ok(again) => if again != out {
+                            return bad(what, text, "encoding twice gave {out} and {again}")
+                        }
+                        err(_) => return bad(what, text, "a value that encoded no longer does")
+                    }
+                }
+                err(e) => return bad(what, text, "the text {out} of a value does not decode: {e.message()}")
+            }
+        }
+        if let ok(pretty) = json.pretty(v) {
+            match json.decode[T](pretty) {
+                ok(w) => if w != v {
+                    return bad(what, text, "pretty text decodes to another value")
+                }
+                err(e) => return bad(what, text, "the pretty text does not decode: {e.message()}")
+            }
+        }
+    }
+    return ""
+}
+
+fn toml_one[T: Eq](what: str, text: str) -> str {
+    let lenient = toml.decode[T](text)
+    let strict = toml.decode_strict[T](text)
+    if let ok(s) = strict {
+        match lenient {
+            ok(l) => if l != s {
+                return bad(what, text, "decode and decode_strict gave different values")
+            }
+            err(_) => return bad(what, text, "decode_strict accepted what decode refused")
+        }
+    }
+    if let ok(v) = lenient {
+        if let ok(out) = toml.encode(v) {
+            match toml.decode[T](out) {
+                ok(w) => {
+                    if w != v {
+                        return bad(what, text, "a value is not itself after encode and decode: {out}")
+                    }
+                    match toml.encode(w) {
+                        ok(again) => if again != out {
+                            return bad(what, text, "encoding twice gave {out} and {again}")
+                        }
+                        err(_) => return bad(what, text, "a value that encoded no longer does")
+                    }
+                }
+                err(e) => return bad(what, text, "the text {out} of a value does not decode: {e.message()}")
+            }
+        }
+    }
+    return ""
+}
+
+fn first(found: List[str]) -> str {
+    for f in found {
+        if !f.is_empty() {
+            return f
+        }
+    }
+    return ""
+}
+
+pub fn probe_json(text: str) -> str {
+    return first(
+        [
+            json_one[Cfg]("Cfg", text),
+            json_one[List[Cfg]]("List[Cfg]", text),
+            json_one[Map[str, Inner]]("Map[str, Inner]", text),
+            json_one[Expr]("Expr", text),
+            json_one[Shape]("Shape", text),
+            json_one[Tree]("Tree", text),
+            json_one[Boxed[int]]("Boxed[int]", text),
+            json_one[List[Boxed[str?]]]("List[Boxed[str?]]", text),
+            json_one[(int, str, bool)]("(int, str, bool)", text),
+            json_one[List[int?]]("List[int?]", text),
+            json_one[Map[str, List[float]]]("Map[str, List[float]]", text),
+            json_one[int]("int", text),
+            json_one[u64]("u64", text),
+            json_one[f32]("f32", text),
+            json_one[float]("float", text),
+            json_one[str]("str", text),
+            json_one[char]("char", text),
+            json_one[json.Value]("json.Value", text),
+            json_value("json.parse", text),
+        ],
+    )
+}
+
+pub fn probe_toml(text: str) -> str {
+    return first(
+        [
+            toml_one[Cfg]("Cfg", text),
+            toml_one[Map[str, Inner]]("Map[str, Inner]", text),
+            toml_one[Inner]("Inner", text),
+            toml_one[Tree]("Tree", text),
+            toml_one[Map[str, Shape]]("Map[str, Shape]", text),
+            toml_one[Map[str, List[Boxed[int]]]]("Map[str, List[Boxed[int]]]", text),
+            toml_one[Map[str, json.Value]]("Map[str, json.Value]", text),
+            toml_one[json.Value]("json.Value", text),
+            toml_value(text),
+        ],
+    )
+}
+
+// The untyped trees: what `parse` gives is a value that writes and reads back as itself.
+fn json_value(what: str, text: str) -> str {
+    if let ok(v) = json.parse(text) {
+        if let ok(out) = json.encode(v) {
+            match json.parse(out) {
+                ok(w) => if !w.equals(v) {
+                    return bad(what, text, "a tree is not itself after encode and parse: {out}")
+                }
+                err(e) => return bad(what, text, "the text {out} of a tree does not parse: {e.message()}")
+            }
+        }
+    }
+    return ""
+}
+
+fn toml_value(text: str) -> str {
+    if let ok(v) = toml.parse(text) {
+        if let ok(out) = toml.encode(v) {
+            match toml.parse(out) {
+                ok(w) => if !w.equals(v) {
+                    return bad("toml.parse", text, "a tree is not itself after encode and parse: {out}")
+                }
+                err(e) => return bad("toml.parse", text, "the text {out} of a tree does not parse: {e.message()}")
+            }
+        }
+    }
+    return ""
+}

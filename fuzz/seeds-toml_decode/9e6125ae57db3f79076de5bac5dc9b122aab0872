@@ -1,0 +1,15 @@
+
+title = "demo"
+tags = ["a", "b"]
+ratio = 2
+since = 1979-05-27T07:32:00Z
+sinks = ["Stdout", { File = { path = "/tmp/x" } }, { Remote = ["h", 9] }]
+unknown = 1
+
+[extra]
+anything = [1, 2]
+
+[server]
+tcp-port = 8080
+secret = "ignored"
+level = "Debug"

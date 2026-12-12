@@ -1,0 +1,13 @@
+{"x":[1,2.5,"s\n",null,true],"y":{"p":1,"q":2}}
+<[1]> none
+[[1], [1]]
+some([1])
+Holder { v: [1], n: 2 }
+true
+true
+true
+true
+true
+nan
+true
+false

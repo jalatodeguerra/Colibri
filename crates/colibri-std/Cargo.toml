@@ -21,6 +21,10 @@ tls = ["dep:rustls", "dep:webpki-roots"]
 # `import http` is then the plain "no module" error, as on the web, and `net` and `httpd` (plain
 # TCP) stay. One that wants TLS sockets without the HTTP client asks for `features = ["tls"]`.
 http = ["tls", "dep:ureq"]
+# Entry points for the fuzz targets (`fuzz/`, which is outside the workspace): the rules of the
+# WebSocket frames (`pub(super)` in `net`), for a target that has no socket to feed them through.
+# Nothing a program can reach; no build turns it on but the fuzz crate's.
+fuzz-hooks = []
 
 [dependencies]
 colibri-runtime = { version = "0.1.0", path = "../colibri-runtime", default-features = false }

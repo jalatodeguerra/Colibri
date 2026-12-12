@@ -75,6 +75,9 @@ mod log;
 mod math;
 #[cfg(not(target_family = "wasm"))]
 mod net;
+#[cfg(all(feature = "fuzz-hooks", not(target_family = "wasm")))]
+#[doc(hidden)]
+pub use net::ws_frames;
 #[cfg(not(target_family = "wasm"))]
 mod os;
 mod path;

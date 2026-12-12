@@ -1,0 +1,4 @@
+GET /files/a/b%2Fc?x=%41&y=&x=2 HTTP/1.1
+Host: example.test:80
+Expect: 100-continue
+

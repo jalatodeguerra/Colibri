@@ -1,0 +1,4 @@
+HTTP/1.1 {status}
+Content-Type: text/plain; charset=utf-8
+Content-Length: {}
+Connection: close

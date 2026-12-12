@@ -122,6 +122,7 @@ dependencies = [
 name = "colibri-fuzz"
 version = "0.0.0"
 dependencies = [
+ "colibri-check",
  "colibri-runtime",
  "colibri-std",
  "colibri-syntax",

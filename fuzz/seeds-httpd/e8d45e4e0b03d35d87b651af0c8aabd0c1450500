@@ -1,0 +1,1 @@
+GET foo+bar://a/x HTTP/1.1

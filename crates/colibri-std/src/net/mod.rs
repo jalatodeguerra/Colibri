@@ -153,6 +153,10 @@ mod turn;
 // WebSocket: the module `websocket`, and the frame rules it keeps (no socket in `ws_frame`).
 mod ws;
 mod ws_frame;
+#[cfg(feature = "fuzz-hooks")]
+mod ws_frame_fuzz;
+#[cfg(feature = "fuzz-hooks")]
+pub use ws_frame_fuzz::ws_frames;
 
 #[cfg(test)]
 mod tests;

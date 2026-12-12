@@ -1,0 +1,17 @@
+
+title = "demo"
+count = 0x10
+ratio = 1.5
+on = true
+when = 1979-05-27T07:32:00Z
+tags = ["a", "b"]
+
+[server]
+host = "localhost"
+port = 8080
+
+[[user]]
+name = "ann"
+
+[[user]]
+name = "bob"
