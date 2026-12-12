@@ -127,13 +127,12 @@ impl JITMemoryProvider for MacArena {
             return Err(io::Error::other("the code arena was freed"));
         }
         let align = usize::try_from(align).unwrap_or(usize::MAX).max(1);
-        let at = self
-            .used
-            .checked_next_multiple_of(align)
-            .filter(|at| at.checked_add(size).is_some_and(|end| end <= self.size))
+        let at = super::jit::fit(self.used, self.size, size, align)
             .ok_or_else(|| io::Error::other("the reserved code arena is full"))?;
         self.used = at + size;
-        // SAFETY: `at + size <= self.size`, inside the mapping.
+        // SAFETY: `fit` gave `at + size <= self.size` without overflow, and `base` is the start
+        // of the mapping of `size` bytes (not null: checked above, and `free_memory` is the only
+        // place that nulls it), so the pointer is inside it, or one past its end for `size` 0.
         Ok(unsafe { self.base.add(at) })
     }
 

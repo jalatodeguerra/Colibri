@@ -76,6 +76,16 @@ impl Drop for JitHandle {
     }
 }
 
+/// Where `size` bytes aligned to `align` go in a region of `len` bytes of which `used` are taken:
+/// the offset, or `None` when they do not fit, when `align` is 0 or when a sum would overflow. The
+/// code arenas of macOS and Windows place code with it, so that an offset they hand out is always
+/// inside the mapping they own, whatever a caller asks for.
+#[cfg(any(windows, target_os = "macos", test))]
+pub(super) fn fit(used: usize, len: usize, size: usize, align: usize) -> Option<usize> {
+    let at = used.checked_next_multiple_of(align)?;
+    (at.checked_add(size)? <= len).then_some(at)
+}
+
 /// Held while code is defined and finalized in a module (`define_function` to
 /// `finalize_definitions`): on Apple silicon the thread may write the code arena only inside it
 /// (`jit_mac.rs`), and is executable again, on every path, when it ends. Nothing elsewhere.
@@ -91,5 +101,32 @@ impl WriteScope {
             #[cfg(target_os = "macos")]
             _mac: super::jit_mac::WriteScope::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit;
+
+    /// `fit` is what keeps an arena's pointers inside its mapping (the macOS and Windows arenas
+    /// use it): aligned, inside `len`, and `None` for a request that overflows or has no alignment,
+    /// where plain arithmetic would wrap to an offset in range.
+    #[test]
+    fn a_placement_is_aligned_inside_the_region_and_never_wraps() {
+        assert_eq!(fit(0, 64, 64, 1), Some(0));
+        assert_eq!(fit(0, 64, 65, 1), None);
+        assert_eq!(fit(1, 64, 8, 16), Some(16));
+        assert_eq!(fit(1, 64, 48, 16), Some(16));
+        assert_eq!(fit(1, 64, 49, 16), None, "the alignment is paid for");
+        assert_eq!(fit(64, 64, 0, 1), Some(64), "an empty request at the end");
+        assert_eq!(fit(64, 64, 1, 1), None);
+        assert_eq!(fit(0, 64, 8, 0), None, "no alignment");
+        assert_eq!(
+            fit(1, usize::MAX, 8, usize::MAX),
+            None,
+            "the round-up overflows"
+        );
+        assert_eq!(fit(8, 64, usize::MAX, 8), None, "the end overflows");
+        assert_eq!(fit(usize::MAX - 4, usize::MAX, 8, 1), None);
     }
 }

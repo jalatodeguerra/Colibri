@@ -1441,6 +1441,63 @@ mod tests {
         }
     }
 
+    /// The code module is freed (`JitHandle::drop`, `free_memory`) when its last holder goes: a
+    /// reload ends the machine's hold (`new_generation`), but a chunk of the old generation that is
+    /// still alive keeps its code, so the machine code is not unmapped under it. That is the fact
+    /// the `SAFETY` comment of `JitHandle::drop` rests on (with: a running activation holds the
+    /// `Rc<NativeCode>` of its code).
+    #[test]
+    fn a_module_lives_while_a_chunk_of_its_generation_holds_code_in_it() {
+        const SRC: &str = "fn spin(n: int) -> int {
+    let mut s = 0
+    for i in 0..n {
+        s += i
+    }
+    return s
+}
+fn main() { print(spin(10)) }
+";
+        let (program, _) = crate::source::check_source(SRC).expect("the program checks");
+        let mut machine = Machine::new(Box::new(std::io::sink()), 1_000_000);
+        machine.set_native(NativeMode::Always);
+        machine.load(&program);
+        let spin = program.fn_by_name("spin").expect("spin");
+        let mut fiber = crate::fiber::VmFiber::new();
+        let got = machine
+            .call(&mut fiber, spin, vec![Value::Int(100)])
+            .expect("runs");
+        assert_eq!(got, Value::Int(4950));
+        let chunk = machine
+            .chunk_of(spin)
+            .expect("a function")
+            .expect("a chunk");
+        assert!(
+            chunk.native.code.borrow().is_some(),
+            "the loop was compiled (this test needs machine code)"
+        );
+        let module = Rc::downgrade(machine.native.jit.as_ref().expect("a module"));
+        machine.load(&program);
+        assert!(
+            machine.native.jit.is_none(),
+            "the machine let go of the old module"
+        );
+        assert!(
+            module.upgrade().is_some(),
+            "a chunk that holds code in the module keeps it alive"
+        );
+        drop(chunk);
+        assert!(
+            module.upgrade().is_none(),
+            "the module goes with the last chunk that held its code"
+        );
+        // The new generation compiles again, into a module of its own.
+        let got = machine
+            .call(&mut fiber, spin, vec![Value::Int(100)])
+            .expect("runs");
+        assert_eq!(got, Value::Int(4950));
+        assert!(machine.native.jit.is_some());
+    }
+
     #[test]
     fn native_wants_respects_dead_pcs_even_past_inline_cap() {
         let chunk = dummy_chunk();
