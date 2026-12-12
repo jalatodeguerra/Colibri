@@ -107,23 +107,49 @@ impl InferCtx {
     /// `cap` parts (a variable counts as one). It stops counting at `cap`, so it costs at most
     /// that much however large the type is.
     pub fn exceeds(&self, ty: &Ty, cap: usize) -> bool {
-        // Most types are a scalar or a name: no stack for them.
-        if !matches!(
-            ty,
-            Ty::Tuple(_)
-                | Ty::Adt(..)
-                | Ty::Dyn(..)
-                | Ty::List(_)
-                | Ty::Set(_)
-                | Ty::Option(_)
-                | Ty::Range(_)
-                | Ty::Ptr(_)
-                | Ty::Map(..)
-                | Ty::Fn(..)
-                | Ty::Infer(_)
-        ) {
-            return false;
+        // Most types are small and shallow: count them by recursion, with no allocation.
+        let mut left = cap;
+        match self.count_shallow(ty, &mut left, 0) {
+            Some(over) => over,
+            None => self.exceeds_deep(ty, cap),
         }
+    }
+
+    /// [`InferCtx::exceeds`] by recursion, `Some(answer)`; `None` when the type nests deeper than
+    /// recursion should go.
+    fn count_shallow(&self, ty: &Ty, left: &mut usize, depth: u32) -> Option<bool> {
+        if depth > 16 {
+            return None;
+        }
+        if *left == 0 {
+            return Some(true);
+        }
+        *left -= 1;
+        let Shallow::Ty(t) = self.shallow_ref(ty) else {
+            return Some(false);
+        };
+        let mut each = |parts: &mut dyn Iterator<Item = &Ty>| -> Option<bool> {
+            for part in parts {
+                if self.count_shallow(part, left, depth + 1)? {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        };
+        match t {
+            Ty::Tuple(ts) | Ty::Adt(_, ts) | Ty::Dyn(_, ts) => each(&mut ts.iter()),
+            Ty::List(x) | Ty::Set(x) | Ty::Option(x) | Ty::Range(x) | Ty::Ptr(x) => {
+                each(&mut std::iter::once(&**x))
+            }
+            Ty::Map(k, v) => each(&mut [&**k, &**v].into_iter()),
+            Ty::Fn(ps, r) => each(&mut ps.iter().chain(std::iter::once(&**r))),
+            _ => Some(false),
+        }
+    }
+
+    /// [`InferCtx::exceeds`] with a stack of its own, for types that nest deeply.
+    #[cold]
+    fn exceeds_deep(&self, ty: &Ty, cap: usize) -> bool {
         let mut left = cap;
         let mut stack = vec![ty];
         while let Some(t) = stack.pop() {
