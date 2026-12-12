@@ -49,6 +49,7 @@ jobs:
             # Each thread task has a Vm of its own under the sanitizer, which keeps freed memory:
             # a run settles near 1.7 GB.
             rss_limit_mb: "4096"
+            max_corpus: "1000"
           # The VM against the native tier: the input is the choices of a program generator, so its
           # seeds are generated programs' choices, not source text. Needs the tier built in.
           - target: native_diff
