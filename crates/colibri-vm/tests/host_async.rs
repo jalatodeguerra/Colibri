@@ -283,6 +283,39 @@ fn a_callback_may_start_coroutines_that_wait_in_host_functions_too() {
     assert_eq!(m.coroutine_slots_live(), 0);
 }
 
+/// The arguments of a host function are released (not just dropped) when it returns. A coroutine
+/// started on `hold` owns the closure it was given, which owns the object it captured; `hold` waits,
+/// `start` returns meanwhile and lets go of its own copy, so when `hold` returns its argument is the
+/// last reference, and the object's `Drop` hook runs then, once, before the join returns.
+#[test]
+fn a_host_functions_last_reference_to_an_argument_is_released_when_it_returns() {
+    let src = "class Res { name: str }\nimpl Drop for Res {\n    fn drop(self) {\n        print(\"drop {self.name}\")\n    }\n}\nfn make() -> fn() {\n    let r = Res { name: \"held\" }\n    return fn() {\n        print(\"called {r.name}\")\n    }\n}\nfn start() -> Coroutine[()] {\n    return go hold(make())\n}\nfn main() {\n    let c = start()\n    print(\"started\")\n    c.join()\n    print(\"joined\")\n}\n";
+    let program = check_with(src, "fn hold(f: fn())\n");
+    let out = Out::default();
+    let mut m = Machine::new(Box::new(out.clone()), 200);
+    m.set_native_stack_budget(64 << 20);
+    m.load(&program);
+    m.set_host_fn(
+        HostFnId(0),
+        Rc::new(
+            |m: &mut Machine, f: &mut VmFiber, args: &[Value]| -> Result<Value, HostFault> {
+                m.await_external(f, || ())
+                    .map_err(|e| HostFault::Message(format!("{e:?}")))?;
+                match m.call_function(f, &args[0], vec![]) {
+                    Ok(v) => {
+                        m.release(v);
+                        Ok(Value::Unit)
+                    }
+                    Err(e) => Err(HostFault::Message(e.message)),
+                }
+            },
+        ),
+    );
+    run_main(&mut m, &program).expect("main");
+    assert_eq!(out.text(), "started\ncalled held\ndrop held\njoined\n");
+    assert_eq!(m.coroutine_slots_live(), 0);
+}
+
 /// The native recursion of callbacks on a host stack is measured against that stack, not the stack the
 /// dispatch loop runs on: a host function that calls back into Colibri code that calls the host
 /// function again stops with a clean panic, long before the 256 KiB of the stack are gone.
