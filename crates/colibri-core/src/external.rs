@@ -561,6 +561,12 @@ impl Externals {
         self.completed.clear();
     }
 
+    /// How many background operations are started and not yet collected or abandoned: the ones
+    /// running and the ones that finished and wait for their waiter.
+    pub fn outstanding(&self) -> usize {
+        self.pending.len() + self.completed.len()
+    }
+
     /// Whether nothing of any operation is left: none pending, none with a token, none
     /// finished and uncollected.
     pub fn is_idle(&self) -> bool {

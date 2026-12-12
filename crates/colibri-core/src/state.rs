@@ -454,6 +454,24 @@ mod tests {
         assert!(text.contains("thread-free"), "{text}");
     }
 
+    /// The depth of the entries from the host, which `Vm::quiescence` reports as a running entry.
+    #[test]
+    fn the_entry_depth_follows_the_entries() {
+        let mut core = Core::new(Box::new(io::sink()));
+        assert_eq!(core.entry_depth(), 0);
+        let outer = core.begin_entry();
+        let inner = core.begin_entry();
+        assert_eq!(core.entry_depth(), 2);
+        core.end_entry(inner, false);
+        assert_eq!(core.entry_depth(), 1);
+        core.end_entry(outer, false);
+        assert_eq!(core.entry_depth(), 0);
+        // An entry dropped by an unwind is not a running one once the engine settles its books.
+        let lost = core.begin_entry();
+        drop(lost);
+        assert_eq!(core.entry_depth(), 0);
+    }
+
     #[test]
     fn an_engine_that_is_not_thread_free_makes_them() {
         let mut core = Core::new(Box::new(io::sink()));

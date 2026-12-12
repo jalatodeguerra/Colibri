@@ -146,6 +146,10 @@ pub(crate) trait RuntimeEngine: HostCx {
     /// What the native tier has done so far (all zero when there is none).
     fn native_stats(&self) -> colibri_vm::NativeStats;
 
+    /// How many host calls are parked on a native stack of their own (coroutines that wait inside
+    /// a host function), and how many native-code activations run (for [`crate::Quiescence`]).
+    fn live_native_state(&self) -> (usize, u32);
+
     /// The size of the native stack a coroutine's call of a host function runs on.
     fn set_host_stack_size(&mut self, bytes: usize);
 

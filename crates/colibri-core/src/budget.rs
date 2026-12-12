@@ -331,6 +331,12 @@ impl Core {
         self.budget.allotment = steps;
     }
 
+    /// How many entries from the host are running, one inside another (0 between entries). An
+    /// entry whose guard was dropped by an unwind is not counted once the engine has settled it.
+    pub fn entry_depth(&self) -> u32 {
+        self.budget.depth.saturating_sub(self.lost_entries.get())
+    }
+
     /// The steps the current outermost entry has used so far, or the last one's total when
     /// none is running. Includes the grace after an exhaustion.
     pub fn steps_used(&self) -> u64 {

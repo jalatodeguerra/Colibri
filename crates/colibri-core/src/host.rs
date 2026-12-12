@@ -470,6 +470,12 @@ impl Core {
         self.host.vm_id
     }
 
+    /// How many `Callback`s are alive: each holds a clone of the queue its root goes back to when
+    /// it drops, and the engine holds the first.
+    pub fn callbacks_alive(&self) -> usize {
+        Rc::strong_count(&self.host.drop_queue).saturating_sub(1)
+    }
+
     /// Where dropped callbacks leave the roots they held.
     pub fn root_drop_queue(&self) -> RootDropQueue {
         Rc::clone(&self.host.drop_queue)

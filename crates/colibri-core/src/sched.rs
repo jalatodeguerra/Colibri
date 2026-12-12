@@ -592,6 +592,11 @@ impl Scheduler {
         self.select_waits.remove(&id)
     }
 
+    /// How many background operations are started and not collected or abandoned.
+    pub fn outstanding_operations(&self) -> usize {
+        self.ext.outstanding()
+    }
+
     /// The background operations: the pool, the tokens and the completions.
     pub fn ext(&mut self) -> &mut Externals {
         &mut self.ext
@@ -717,6 +722,16 @@ impl Scheduler {
         self.entries
             .iter()
             .filter(|e| e.state != State::Finished)
+            .count()
+    }
+
+    /// How many coroutines wait for a time (`wait`, `wait_real`): the timers of the scheduler.
+    pub fn timer_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.state != State::Finished && matches!(e.wake, Wake::Time(_) | Wake::Real(_))
+            })
             .count()
     }
 

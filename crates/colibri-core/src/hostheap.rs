@@ -171,6 +171,14 @@ pub struct HostHeap {
 }
 
 impl HostHeap {
+    /// How many live objects have a borrow guard out.
+    fn borrowed(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|s| s.live && s.cell.flag.get() != 0)
+            .count()
+    }
+
     fn insert(
         &mut self,
         any: AnyTypeId,
@@ -348,6 +356,12 @@ impl Core {
     /// Whether the object is still there.
     pub fn host_alive(&self, index: u32, generation: u32) -> bool {
         self.host.heap.alive(index, generation)
+    }
+
+    /// How many host objects are borrowed now: a guard of a host function that runs, or one the
+    /// host holds.
+    pub fn host_borrow_count(&self) -> usize {
+        self.host.heap.borrowed()
     }
 
     /// How many objects the host heap holds.
