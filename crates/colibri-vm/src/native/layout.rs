@@ -581,8 +581,14 @@ fn offsets_inside(lay: &Layout, heap: &Heap) -> bool {
 
 /// The layout native code may use, or `None` (checked once per process).
 pub(crate) fn get() -> Option<Layout> {
-    static LAYOUT: OnceLock<Option<Layout>> = OnceLock::new();
     *LAYOUT.get_or_init(probe)
+}
+
+static LAYOUT: OnceLock<Option<Layout>> = OnceLock::new();
+
+/// Whether the probe has run in this process.
+pub(crate) fn is_primed() -> bool {
+    LAYOUT.get().is_some()
 }
 
 #[cfg(test)]

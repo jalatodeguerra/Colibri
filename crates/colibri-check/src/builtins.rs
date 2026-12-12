@@ -70,17 +70,31 @@ pub(crate) fn sig(op: Builtin, params: Vec<(&'static str, Ty)>, ret: Ty) -> Sig 
 /// The value of a parameter of a built-in method that may be left out: written as the source of
 /// the default (a literal), as for a parameter of a function that has one.
 fn builtin_default(op: Builtin, param: &str) -> Option<&'static ast::Expr> {
-    use std::sync::OnceLock;
-    static ELLIPSIS: OnceLock<ast::Expr> = OnceLock::new();
     match (op, param) {
         // `s.truncate_width(width)` ends a cut text in "…" (U+2026), one column wide.
-        (Builtin::StrTruncateWidth, "ellipsis") => Some(ELLIPSIS.get_or_init(|| ast::Expr {
-            id: ast::NodeId(u32::MAX),
-            span: colibri_syntax::Span::new(colibri_syntax::FileId(0), 0, 0),
-            kind: ast::ExprKind::Str(vec![ast::StrSeg::Lit("\u{2026}".to_string())]),
-        })),
+        (Builtin::StrTruncateWidth, "ellipsis") => Some(ellipsis()),
         _ => None,
     }
+}
+
+static ELLIPSIS: std::sync::OnceLock<ast::Expr> = std::sync::OnceLock::new();
+
+fn ellipsis() -> &'static ast::Expr {
+    ELLIPSIS.get_or_init(|| ast::Expr {
+        id: ast::NodeId(u32::MAX),
+        span: colibri_syntax::Span::new(colibri_syntax::FileId(0), 0, 0),
+        kind: ast::ExprKind::Str(vec![ast::StrSeg::Lit("\u{2026}".to_string())]),
+    })
+}
+
+/// Builds the default values of built-in parameters now (see `prelude::prime_globals`).
+pub(crate) fn prime_defaults() {
+    let _ = ellipsis();
+}
+
+/// Whether [`prime_defaults`] (or a use) built them.
+pub(crate) fn defaults_are_primed() -> bool {
+    ELLIPSIS.get().is_some()
 }
 
 pub(crate) fn optional(t: Ty) -> Ty {

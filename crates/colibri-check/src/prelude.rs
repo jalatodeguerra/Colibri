@@ -810,9 +810,25 @@ pub(crate) const BUILTIN_FNS: &[(Builtin, &str)] = &[
     (Builtin::ResultFlatten, "__result_flatten"),
 ];
 
+static PARSED: OnceLock<File> = OnceLock::new();
+
+/// Parses the prelude now, if nothing has: the first check in the process otherwise does it,
+/// for as long as that takes (about a millisecond), on whatever thread checks first. Also
+/// makes the one other lazily built constant of the checker. Idempotent.
+pub fn prime_globals() {
+    let _ = prelude();
+    crate::builtins::prime_defaults();
+}
+
+/// Whether [`prime_globals`] (or a first check) has run: the prelude is parsed and the
+/// checker's default values are built.
+#[doc(hidden)]
+pub fn globals_are_primed() -> bool {
+    PARSED.get().is_some() && crate::builtins::defaults_are_primed()
+}
+
 /// The parsed prelude.
 pub(crate) fn prelude() -> &'static File {
-    static PARSED: OnceLock<File> = OnceLock::new();
     PARSED.get_or_init(|| {
         let text = format!("{SOURCE}{FN_SOURCE}");
         let (file, problems) = colibri_syntax::parse_file(PRELUDE_FILE, &text);

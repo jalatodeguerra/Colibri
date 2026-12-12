@@ -124,6 +124,22 @@ fn table_seed() -> u64 {
 
 static TABLE_SEED: OnceLock<u64> = OnceLock::new();
 
+/// Draws the seed of the table hash now, if no table has: the first `Map` or `Set` of the
+/// process otherwise reads the operating system's randomness (a system call, and a first
+/// touch of the thread's key) on whatever thread makes it. A host that will run a `Vm` where
+/// that must not happen (a real-time thread) calls this once, early, on any thread; a `Vm`
+/// that was moved there never pays it. Idempotent; it does not change a seed that is set.
+pub fn prime_table_seed() {
+    let _ = table_seed();
+}
+
+/// Whether the seed of the table hash is set (by [`prime_table_seed`], by
+/// [`set_table_seed`], or by the first table of the process).
+#[doc(hidden)]
+pub fn table_seed_is_set() -> bool {
+    TABLE_SEED.get().is_some()
+}
+
 /// Fixes the seed of the table hash to `seed`, if it has not been used yet. Returns whether it
 /// took: once any table exists the seed stays what it was. For hosts where `std` cannot get
 /// random bytes (the web build); others never need it.

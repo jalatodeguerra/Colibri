@@ -62,6 +62,35 @@ pub use embed::SessionUndo;
 pub use fiber::VmFiber;
 pub use host::{HostClassHooks, HostFault, HostImpl};
 pub use load::EntryPart;
+
+/// Runs the probe of the layout of `Value` that the native tier relies on now, if nothing has:
+/// the first native compile in the process otherwise does it, on whatever thread compiles. Returns
+/// whether native code may use the layout. Without the native tier there is nothing to probe
+/// and it returns `false`. Idempotent.
+pub fn prime_native_layout() -> bool {
+    #[cfg(native_tier)]
+    {
+        native::layout::get().is_some()
+    }
+    #[cfg(not(native_tier))]
+    {
+        false
+    }
+}
+
+/// Whether the layout probe has run in this process ([`prime_native_layout`], or a compile).
+/// Always `false` without the native tier.
+#[doc(hidden)]
+pub fn native_layout_is_primed() -> bool {
+    #[cfg(native_tier)]
+    {
+        native::layout::is_primed()
+    }
+    #[cfg(not(native_tier))]
+    {
+        false
+    }
+}
 #[cfg(not(native_tier))]
 #[doc(hidden)]
 pub use machine::native_totals;
