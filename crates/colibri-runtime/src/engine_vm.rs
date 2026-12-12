@@ -98,6 +98,10 @@ macro_rules! host_cx {
                 self.shared().0.fn_param_count(f)
             }
 
+            fn take_arg_buf(&mut self) -> Vec<CoreValue> {
+                self.parts().0.take_arg_buf()
+            }
+
             fn call(&mut self, f: FnId, args: Vec<CoreValue>) -> Result<CoreValue, Box<PanicInfo>> {
                 let (machine, fiber) = self.parts();
                 machine.call(fiber, f, args)
@@ -147,7 +151,7 @@ host_cx!(VmCx<'_>);
 /// A host function of the runtime as the VM installs it.
 fn adapt(imp: HostFnImpl) -> HostImpl {
     Rc::new(
-        move |machine: &mut Machine, fiber: &mut VmFiber, args: Vec<CoreValue>| {
+        move |machine: &mut Machine, fiber: &mut VmFiber, args: &[CoreValue]| {
             imp(&mut VmCx { machine, fiber }, args)
         },
     )

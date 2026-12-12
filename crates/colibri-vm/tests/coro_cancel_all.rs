@@ -45,7 +45,7 @@ fn with_poke(src: &str) -> (Machine, colibri_check::Program, Out) {
     interp.set_host_fn(
         HostFnId(0),
         Rc::new(
-            |interp: &mut Machine, _fiber: &mut VmFiber, _args: Vec<Value>| {
+            |interp: &mut Machine, _fiber: &mut VmFiber, _args: &[Value]| {
                 interp.cancel_all_coroutines();
                 Ok(Value::Unit)
             },

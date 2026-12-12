@@ -234,6 +234,8 @@ pub use colibri_vm::{
     NATIVE_AVAILABLE, NativeMode, NativeStats, Profile, ProfileSample, ProfileWeight, RcLine,
     RcProfile, native_totals,
 };
+#[doc(hidden)]
+pub use convert::ArgBuf;
 pub use convert::{
     Args, Bytes, FromColibri, IntoColibri, Never, SendOutcome, StrChannel, TypedError, Value,
     ValueKind, WeakStrChannel,

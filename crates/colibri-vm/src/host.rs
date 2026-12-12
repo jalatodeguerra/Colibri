@@ -28,9 +28,16 @@ use crate::host_async::{Called, HostCont, HostDest};
 use crate::machine::Machine;
 use crate::stacks::{self, Step};
 
-/// A host function as the machine calls it: the arguments are the caller's references, which
-/// the function must release (or hand on).
-pub type HostImpl = Rc<dyn Fn(&mut Machine, &mut VmFiber, Vec<Value>) -> Result<Value, HostFault>>;
+/// A host function as the machine calls it. The arguments are references of their own that the
+/// machine made for the call: it releases them when the function returns (so a function that
+/// keeps one clones it), and it reuses the buffer that holds them, so a call allocates nothing
+/// for them.
+pub type HostImpl = Rc<dyn Fn(&mut Machine, &mut VmFiber, &[Value]) -> Result<Value, HostFault>>;
+
+/// The most argument buffers kept for reuse (one per host call or entry call in progress), and
+/// the longest buffer worth keeping.
+const ARG_BUFS: usize = 16;
+const ARG_BUF_LEN: usize = 32;
 
 /// What a host class customises: how its objects are shown and compared (`print`, `"{x}"`,
 /// `==`, `Map` and `Set` lookups). The implementations take the objects as ordinary arguments
@@ -56,6 +63,9 @@ pub(crate) struct HostImpls {
     /// By [`HostFnId`], the functions that never wait for anything outside the program
     /// (`Registration::no_await`): a coroutine calls them on its own stack.
     no_await: Vec<bool>,
+    /// Empty argument buffers, taken by [`Machine::take_arg_buf`] and given back as the call
+    /// that holds one ends.
+    arg_bufs: Vec<Vec<Value>>,
 }
 
 impl HostImpls {
@@ -66,6 +76,30 @@ impl HostImpls {
 }
 
 impl Machine {
+    /// An empty buffer for the arguments of a call, from the ones that earlier calls left (a
+    /// call that makes its arguments here, and passes them to [`Machine::call`] or a host
+    /// function, does not allocate once the buffers exist).
+    pub fn take_arg_buf(&mut self) -> Vec<Value> {
+        self.host_impls.arg_bufs.pop().unwrap_or_default()
+    }
+
+    /// Releases the arguments of a call that is over, and keeps their buffer for the next one.
+    pub(crate) fn release_args(&mut self, mut args: Vec<Value>) {
+        for v in args.drain(..) {
+            self.release(v);
+        }
+        self.keep_arg_buf(args);
+    }
+
+    /// Keeps the empty buffer `args` for [`Machine::take_arg_buf`].
+    pub(crate) fn keep_arg_buf(&mut self, args: Vec<Value>) {
+        debug_assert!(args.is_empty(), "a buffer is kept without its values");
+        let bufs = &mut self.host_impls.arg_bufs;
+        if args.capacity() > 0 && args.capacity() <= ARG_BUF_LEN && bufs.len() < ARG_BUFS {
+            bufs.push(args);
+        }
+    }
+
     /// Forgets the host functions of an earlier program; `program`'s start out as trap slots.
     pub(crate) fn load_host_impls(&mut self, program: &Program) {
         self.host_impls.fns = vec![None; program.host_fns.len()];
@@ -153,7 +187,7 @@ impl Machine {
     }
 
     /// `CallHost`: the host function of the site gets references of its own to the arguments in
-    /// the window, which stay for the caller to drop. `Ok(true)`: the coroutine parked in the
+    /// the window (in a buffer that is reused), which stay for the caller to drop. `Ok(true)`: the coroutine parked in the
     /// function, and the loop must end.
     #[inline(never)]
     pub(crate) fn op_call_host(
@@ -172,7 +206,8 @@ impl Machine {
             return Err(self.internal(fiber, span, "a host call without its function"));
         };
         let from = base + usize::from(a);
-        let args: Vec<Value> = fiber.regs[from..from + usize::from(*argc)].to_vec();
+        let mut args = self.take_arg_buf();
+        args.extend_from_slice(&fiber.regs[from..from + usize::from(*argc)]);
         let dest = base + usize::from(d);
         match self.call_host(fiber, *id, type_args, args, span, HostDest::Reg(dest))? {
             Called::Done(result) => {
@@ -272,7 +307,9 @@ impl Machine {
         let step = if self.may_park(fiber, id) {
             stacks::run(self, fiber, imp, args)
         } else {
-            Step::Done(imp(self, fiber, args))
+            let result = imp(self, fiber, &args);
+            self.release_args(args);
+            Step::Done(result)
         };
         match step {
             Step::Done(result) => {
@@ -366,7 +403,11 @@ impl Machine {
             HostHook::Hash => h.hash.clone(),
         });
         match hook {
-            Some(hook) => hook(self, fiber, args),
+            Some(hook) => {
+                let result = hook(self, fiber, &args);
+                self.release_args(args);
+                result
+            }
             None => {
                 self.release_all(args);
                 Err(HostFault::Message(

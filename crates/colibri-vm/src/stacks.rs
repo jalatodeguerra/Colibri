@@ -338,7 +338,11 @@ pub(crate) fn run(
 ) -> Step {
     let stack = match machine.host_stacks.acquire() {
         Ok(stack) => stack,
-        Err(_) => return Step::Done(imp(machine, fiber, args)),
+        Err(_) => {
+            let result = imp(machine, fiber, &args);
+            machine.release_args(args);
+            return Step::Done(result);
+        }
     };
     let size = machine.host_stacks.size;
     let base = stack.base().get();
@@ -359,7 +363,11 @@ pub(crate) fn run(
         // Nothing here has a name or a type that Miri could check (it cannot run corosensei).
         let (machine, fiber) = unsafe { (&mut *first.machine, &mut *first.fiber) };
         fiber.yielder = Some(YielderPtr(yielder));
-        let result = catch_unwind(AssertUnwindSafe(|| imp(machine, fiber, args)));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let result = imp(machine, fiber, &args);
+            machine.release_args(args);
+            result
+        }));
         fiber.yielder = None;
         // A Rust panic that the host function did not catch (the runtime's trampoline catches
         // the ones it knows) is caught here, on the stack it was raised on, and goes to the

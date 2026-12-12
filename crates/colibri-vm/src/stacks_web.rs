@@ -52,7 +52,9 @@ pub(crate) fn run(
     imp: HostImpl,
     args: Vec<Value>,
 ) -> Step {
-    Step::Done(imp(machine, fiber, args))
+    let result = imp(machine, fiber, &args);
+    machine.release_args(args);
+    Step::Done(result)
 }
 
 pub(crate) fn resume(_: &mut Machine, _: &mut VmFiber, parked: Parked, _: bool) -> Step {

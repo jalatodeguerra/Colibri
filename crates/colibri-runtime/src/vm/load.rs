@@ -755,18 +755,15 @@ impl Vm {
     }
 }
 
-/// Wraps a host function for the interpreter: arguments are handed over as a slice, panics
-/// become Colibri panics, and the references the interpreter passed are released afterwards.
+/// Wraps a host function for the interpreter: arguments are handed over as a slice, and panics
+/// become Colibri panics. The interpreter releases the arguments when this returns.
 fn trampoline(name: &str, module: &str, raw: crate::host::RawHostFn) -> HostFnImpl {
     let name = name.to_string();
     let module: Rc<str> = Rc::from(module);
-    Rc::new(move |eng: &mut dyn HostCx, args: Vec<InterpValue>| {
-        let args: Vec<Value> = args.into_iter().map(Value).collect();
+    Rc::new(move |eng: &mut dyn HostCx, args: &[InterpValue]| {
+        let args = Value::slice_of(args);
         let mut cx = Ctx::in_module(eng, Rc::clone(&module));
-        let outcome = catch_unwind(AssertUnwindSafe(|| raw(&mut cx, &args)));
-        for arg in args {
-            cx.release(arg);
-        }
+        let outcome = catch_unwind(AssertUnwindSafe(|| raw(&mut cx, args)));
         match outcome {
             Ok(Ok(value)) => Ok(value.0),
             Ok(Err(fault)) => Err(match fault {
