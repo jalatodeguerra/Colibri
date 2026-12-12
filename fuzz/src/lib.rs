@@ -24,8 +24,7 @@ pub const BUDGET: u64 = 100_000;
 pub const EXTRA_THREADS: usize = 8;
 
 /// The memory limit of the `run_tasks` target. Every thread task has a `Vm` of its own, and
-/// the limit is each one's, so a program that starts several can hold several times this; under
-/// AddressSanitizer, which keeps freed memory around, that is what the target's `rss` is made of.
+/// the limit is each one's, so a program that starts several can hold several times this.
 pub const TASK_MEMORY_LIMIT: u64 = 16 * 1024 * 1024;
 
 /// The memory limit of the `run` target.

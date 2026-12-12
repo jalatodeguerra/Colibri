@@ -10,8 +10,9 @@ description = "cargo-fuzz targets for Colibri (run nightly in CI, see .github/wo
 #   cd fuzz && mkdir -p work/parse && cargo +nightly-2026-11-02 fuzz run parse work/parse seeds \
 #       -- -max_total_time=300 -timeout=10 -detect_leaks=0 -max_len=8192 -dict=colibri.dict
 #
-# and with `ASAN_OPTIONS=detect_leaks=0` in the environment (Colibri leaks reference cycles by
-# design). `seeds/` is rebuilt from the goldens by `seed.sh`; a crash lands in `artifacts/<target>/`.
+# and with `ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0` in the environment
+# (Colibri leaks reference cycles by design, and the fake stacks of threads that run coroutines stay
+# mapped; fuzz.yml says more). `seeds/` is rebuilt from the goldens by `seed.sh`; a crash lands in `artifacts/<target>/`.
 #
 # `run_tasks` starts from `seeds-run_tasks/`, and `native_diff` (which needs `--features native`
 # on `cargo fuzz`, and takes no dictionary: its input is the choices of a program generator) from
