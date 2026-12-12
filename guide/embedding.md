@@ -88,7 +88,13 @@ fn first_even(xs: List[int]) -> int? {
 
 Arguments go in a tuple (a one-argument call is `(x,)`). The types that cross are the integers
 and floats, `bool`, `String` and `&str`, `Vec<T>`, `Option<T>`, `Result<T, E>` for a Colibri
-`Result[T]`, tuples, `colibri::Bytes`, host handles and value types (below), and `colibri::Callback`.
+`Result[T]`, tuples of up to 8 values, `colibri::Bytes`, host handles and value types (below), and `colibri::Callback`.
+
+A call allocates nothing for its arguments once the `Vm` has run a few: the entry call (`Fn::call`,
+`Callback::call`), a script's call of a host function (`math.sin`), and a method call on a host
+class reuse their buffers, as does a `Handle<T>` argument. A host that calls into a script from a
+real-time thread (audio, a game loop) can pass numbers, `bool`s and handles and measure no
+allocation. Strings, `Vec`s and the other heap values still allocate where a copy is made.
 
 What the script prints goes to the process's standard output unless the builder is given somewhere
 else to write. `colibri::SharedBuffer` collects it, which is how a test checks it:
