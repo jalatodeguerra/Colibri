@@ -423,9 +423,9 @@ iteration, or an element visited by a looping built-in or by printing, comparing
 copying a value (past the first few), or by looking up a large `Map` or `Set` key. The encoders
 of the standard library (`json.encode`, `toml.encode`, the `==` and `hash()` of a `json.Value`)
 charge the elements they write the same way (and the text they write, a step per 64 bytes), and
-so do the whole-file reads of `fs`, `gzip` and `zip`, a block of bytes at a time. The count is approximate and belongs to
-the engine, so treat it as a bound ("this stops"), not as a measure. `set_instruction_budget`
-changes it later.
+so do the whole-file reads of `fs`, `gzip` and `zip`, a block of bytes at a time. The count is
+approximate and belongs to the engine, so treat it as a bound ("this stops"), not as a measure.
+`set_instruction_budget` changes it later.
 
 ```rust
 use colibri_runtime as colibri;
