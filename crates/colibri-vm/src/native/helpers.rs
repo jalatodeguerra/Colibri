@@ -670,6 +670,8 @@ pub(crate) unsafe extern "C" fn rt_new_variant(
                 && let Value::Obj(o) = &fiber.regs[base + usize::from(r)]
             {
                 Value::SomeObj(Rc::clone(o))
+            } else if regs.is_empty() {
+                machine.core.unit_variant(*ty, *variant)
             } else {
                 let mut payload = Payload::with_capacity(regs.len());
                 for &r in regs.iter() {

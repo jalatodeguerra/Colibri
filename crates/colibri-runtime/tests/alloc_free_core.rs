@@ -212,3 +212,122 @@ fn pointer_ops(n: int) -> int {
         }
     }
 }
+const VARIANTS: &str = r#"
+enum Color { Red, Green, Blue }
+
+enum Shape { Dot, Circle(float), Square(float) }
+
+fn rank(c: Color) -> int {
+    return match c {
+        Color.Red => 1
+        Color.Green => 2
+        Color.Blue => 3
+    }
+}
+
+// Only unit variants, a call and a `match`: the loop of this one stays in native code.
+fn unit_loop(n: int) -> int {
+    let mut c = 0
+    for i in 0..n {
+        let e = Color.Red
+        let f = if i % 2 == 0 { Color.Green } else { Color.Blue }
+        c += rank(e) + rank(f)
+    }
+    return c
+}
+
+fn units(n: int) -> int {
+    let mut c = 0
+    for i in 0..n {
+        let e = Color.Red
+        let f = if i % 2 == 0 { Color.Green } else { Color.Blue }
+        c += rank(e) + rank(f)
+        if e == Color.Red { c += 10 }
+        if f != Color.Red { c += 100 }
+        let s = Shape.Dot
+        match s {
+            Shape.Dot => { c += 1000 }
+            Shape.Circle(r) => { c += 0 }
+            Shape.Square(r) => { c += 0 }
+        }
+    }
+    return c
+}
+"#;
+
+#[test]
+fn a_unit_enum_variant_allocates_nothing() {
+    for mode in MODES {
+        let mut vm = vm_with(VARIANTS, mode);
+        let (r, n) = steady(&mut vm, "units");
+        // Per round: 1 + (2 or 3) + 10 + 100 + 1000; half the rounds are even.
+        assert_eq!(r, 50 * 1113 + 50 * 1114);
+        assert_eq!(
+            n,
+            (0, 0),
+            "{mode:?}: allocations and frees in {N} unit variants"
+        );
+        let (r, n) = steady(&mut vm, "unit_loop");
+        assert_eq!(r, 50 * 3 + 50 * 4);
+        assert_eq!(
+            n,
+            (0, 0),
+            "{mode:?}: allocations and frees in {N} unit variants of a loop"
+        );
+    }
+}
+
+#[test]
+fn unit_variants_keep_their_meaning() {
+    for mode in MODES {
+        let mut vm = Vm::builder().native(mode).build();
+        vm.load_source(
+            "main.colibri",
+            r#"
+    enum Color { Red, Green }
+    enum Shape { Dot, Circle(float) }
+
+    fn same() -> bool => Color.Red == Color.Red && Color.Red != Color.Green
+    fn shown() -> str => "{Color.Green} {Shape.Dot} {Shape.Circle(1.5)} {[Color.Red, Color.Red]}"
+    fn payloads_differ() -> bool => Shape.Circle(1.5) != Shape.Circle(2.5) && Shape.Dot != Shape.Circle(1.5)
+    fn kept() -> int {
+        let mut xs: List[Color] = []
+        for i in 0..5 { xs.push(Color.Red) }
+        xs[2] = Color.Green
+        let mut c = 0
+        for x in xs {
+            if x == Color.Red { c += 1 }
+        }
+        return c
+    }
+    "#,
+        )
+        .unwrap_or_else(|e| panic!("{}", e.render(false)));
+        assert!(
+            vm.get_fn::<(), bool>("same")
+                .unwrap()
+                .call(&mut vm, ())
+                .unwrap()
+        );
+        assert_eq!(
+            vm.get_fn::<(), String>("shown")
+                .unwrap()
+                .call(&mut vm, ())
+                .unwrap(),
+            "Green Dot Circle(1.5) [Red, Red]"
+        );
+        assert!(
+            vm.get_fn::<(), bool>("payloads_differ")
+                .unwrap()
+                .call(&mut vm, ())
+                .unwrap()
+        );
+        assert_eq!(
+            vm.get_fn::<(), i64>("kept")
+                .unwrap()
+                .call(&mut vm, ())
+                .unwrap(),
+            4
+        );
+    }
+}

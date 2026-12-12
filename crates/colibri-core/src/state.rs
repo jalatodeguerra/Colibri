@@ -69,6 +69,11 @@ pub struct Core {
     /// The prelude's `none`, shared by every `T?` that has no value: enum values are
     /// immutable and nothing can tell two empty enum values apart, so one is enough.
     none: Value,
+    /// The unit variants (`Color.Red`) built so far, by enum and variant: one shared value for
+    /// each, made the first time the variant is built. An enum value is immutable and a variant
+    /// without a payload holds nothing, so two of them cannot be told apart and one serves every
+    /// use; building a `Color.Red` again is a reference count, not an allocation.
+    unit_variants: Vec<Vec<Option<Value>>>,
     /// The worklist of the last `release`, kept empty for the next one so that releasing a
     /// value with children does not allocate one every time.
     pub release_work: Vec<crate::value::Value>,
@@ -116,6 +121,7 @@ impl Core {
             leaks: None,
             sched: Scheduler::new(),
             none: Value::option(None),
+            unit_variants: Vec::new(),
             release_work: Vec::new(),
             mem: crate::mem::MemAccount::new(),
             memlimit: crate::budget::MemLimit::new(),
@@ -136,6 +142,37 @@ impl Core {
     #[inline]
     pub fn none(&self) -> Value {
         self.none.clone()
+    }
+
+    /// The variant `variant` of enum `ty` when it has no payload: the shared value of that
+    /// variant, without an allocation after the first use of it.
+    #[inline]
+    pub fn unit_variant(&mut self, ty: colibri_check::types::TypeId, variant: u32) -> Value {
+        match self
+            .unit_variants
+            .get(ty.0 as usize)
+            .and_then(|variants| variants.get(variant as usize))
+        {
+            Some(Some(v)) => v.clone(),
+            _ => self.intern_unit_variant(ty, variant),
+        }
+    }
+
+    /// The first use of a unit variant: makes its shared value.
+    #[cold]
+    #[inline(never)]
+    fn intern_unit_variant(&mut self, ty: colibri_check::types::TypeId, variant: u32) -> Value {
+        let (t, i) = (ty.0 as usize, variant as usize);
+        if self.unit_variants.len() <= t {
+            self.unit_variants.resize_with(t + 1, Vec::new);
+        }
+        let variants = &mut self.unit_variants[t];
+        if variants.len() <= i {
+            variants.resize(i + 1, None);
+        }
+        variants[i]
+            .get_or_insert_with(|| Value::variant(ty, variant, crate::value::Payload::new()))
+            .clone()
     }
 
     /// The prelude `Option`: the shared `none`, or `some(v)`.
@@ -196,5 +233,27 @@ impl Core {
             }
         }
         Some(FnId(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use colibri_check::types::TypeId;
+
+    #[test]
+    fn a_unit_variant_is_one_shared_value() {
+        let mut core = Core::new(Box::new(std::io::sink()));
+        let red = core.unit_variant(TypeId(7), 0);
+        let green = core.unit_variant(TypeId(7), 2);
+        let (Value::Enum(a), Value::Enum(b)) = (&red, &core.unit_variant(TypeId(7), 0)) else {
+            panic!("a unit variant is an enum value");
+        };
+        assert!(Rc::ptr_eq(a, b), "asked twice, one value");
+        assert_eq!(red, Value::variant(TypeId(7), 0, Vec::new()));
+        assert_eq!(green, Value::variant(TypeId(7), 2, Vec::new()));
+        assert_ne!(red, green);
+        let other = core.unit_variant(TypeId(3), 0);
+        assert_eq!(other, Value::variant(TypeId(3), 0, Vec::new()));
     }
 }

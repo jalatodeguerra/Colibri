@@ -151,6 +151,9 @@ impl Machine {
         {
             // `some(obj)` is the object itself, tagged: no box.
             Value::SomeObj(Rc::clone(o))
+        } else if regs.is_empty() {
+            // A unit variant is one shared value per enum and variant.
+            self.core.unit_variant(*ty, *variant)
         } else {
             let payload = Self::clone_regs::<PayloadInline>(fiber, base, regs);
             Value::variant_exact(*ty, *variant, payload)
