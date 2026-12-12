@@ -368,16 +368,16 @@ pub(crate) fn check_heap(lay: &Layout, heap: &Heap) -> bool {
     ));
     let (two_v, three_v) = (Value::Obj(Rc::clone(&two)), Value::Obj(Rc::clone(&three)));
     let block_at = three.with_fields(|f| f.as_ptr().cast::<u8>());
-    // SAFETY: both are `Obj`s, a pointer in the 8 bytes at `word` (`offsets_inside` put the word
-    // inside the value). `o2` and `o3` are checked to be the real objects (`Rc::as_ptr`) before a
-    // read starts from them, so `rc_data` is the real distance; then every offset is inside the
-    // object it is read from (`offsets_inside`: the sizes of `ClassObj` and of the header), and the
-    // `Rc`s are alive (`two` and `three` hold them). The block is followed only when it is the
-    // real one (`ptr::eq` with `block_at`, before its first read), and a block of three values
-    // is `3 * size` bytes. Each group of reads is made only if the one before it was right, so a
-    // wrong offset ends in `false` at its first wrong read and never reads on from a place it
-    // should not be.
     let objects = 'objects: {
+        // SAFETY: both are `Obj`s, a pointer in the 8 bytes at `word` (`offsets_inside` put the word
+        // inside the value). `o2` and `o3` are checked to be the real objects (`Rc::as_ptr`) before a
+        // read starts from them, so `rc_data` is the real distance; then every offset is inside the
+        // object it is read from (`offsets_inside`: the sizes of `ClassObj` and of the header), and the
+        // `Rc`s are alive (`two` and `three` hold them). The block is followed only when it is the
+        // real one (`ptr::eq` with `block_at`, before its first read), and a block of three values
+        // is `3 * size` bytes. Each group of reads is made only if the one before it was right, so a
+        // wrong offset ends in `false` at its first wrong read and never reads on from a place it
+        // should not be.
         unsafe {
             let (w2, w3) = (ptr_at(&two_v, word), ptr_at(&three_v, word));
             let (o2, o3) = (
@@ -459,13 +459,13 @@ pub(crate) fn check_heap(lay: &Layout, heap: &Heap) -> bool {
     let list = ListObj::new(items);
     let list_v = Value::List(Rc::clone(&list));
     let buf_at = list.buffer().0.cast::<u8>();
-    // SAFETY: `list_v` is a `List`. `l` is checked to be the real list object (`Rc::as_ptr`)
-    // before the first read from it, so `rc_data` is the real distance, and every offset is
-    // inside the list object or the guard's (`offsets_inside`); the `Rc`s are alive (`list`
-    // holds the list, which holds the guard). The buffer is followed only when it is the real one
-    // (`ptr::eq` with `buf_at`; it holds 8 values of room, and only 3 are read), the guard only
-    // when `g` is the real guard, before its header is read.
     'lists: {
+        // SAFETY: `list_v` is a `List`. `l` is checked to be the real list object (`Rc::as_ptr`)
+        // before the first read from it, so `rc_data` is the real distance, and every offset is
+        // inside the list object or the guard's (`offsets_inside`); the `Rc`s are alive (`list`
+        // holds the list, which holds the guard). The buffer is followed only when it is the real one
+        // (`ptr::eq` with `buf_at`; it holds 8 values of room, and only 3 are read), the guard only
+        // when `g` is the real guard, before its header is read.
         unsafe {
             let w = ptr_at(&list_v, word);
             let l = w.wrapping_offset(heap.rc_data as isize);
