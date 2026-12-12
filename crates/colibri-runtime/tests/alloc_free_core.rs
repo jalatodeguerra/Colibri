@@ -425,3 +425,51 @@ fn a_hold_still_names_the_place_in_its_message() {
         );
     }
 }
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use colibri::Callback;
+
+type Kept = Rc<RefCell<Option<Callback<(f64, i64), f64>>>>;
+
+#[test]
+fn a_callback_call_with_scalar_arguments_allocates_nothing() {
+    for mode in MODES {
+        let kept = Kept::default();
+        let mut vm = Vm::builder().native(mode).build();
+        let k = Rc::clone(&kept);
+        vm.register_fn_named("keep", ["f"], move |f: Callback<(f64, i64), f64>| {
+            *k.borrow_mut() = Some(f);
+        })
+        .unwrap();
+        vm.load_source(
+            "main.colibri",
+            "fn hand_over(k: float) {\n    keep(fn(x: float, n: int) => x * k + float(n))\n}\n",
+        )
+        .unwrap_or_else(|e| panic!("{}", e.render(false)));
+        vm.get_fn::<(f64,), ()>("hand_over")
+            .unwrap()
+            .call(&mut vm, (0.5,))
+            .unwrap();
+        let cb = kept
+            .borrow_mut()
+            .take()
+            .expect("a callback was handed over");
+        for i in 0..WARM {
+            cb.call(&mut vm, (1.0, i as i64)).unwrap();
+        }
+        let mut sum = 0.0;
+        let n = count(|| {
+            for i in 0..N {
+                sum += cb.call(&mut vm, (i as f64, 1)).unwrap();
+            }
+        });
+        assert!(sum > 0.0);
+        assert_eq!(
+            n,
+            (0, 0),
+            "{mode:?}: allocations and frees in {N} callback calls"
+        );
+    }
+}
