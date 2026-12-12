@@ -51,7 +51,17 @@ struct HostCell {
 enum Owner {
     /// The script owns it: the weak reference lets the host turn a handle back into a value.
     Script(Weak<HostRef>),
-    Host,
+    /// The host owns it. The cell keeps the reference that scripts share for it, once a handle
+    /// has been turned into a value, so a handle passed in a call does not allocate a new one
+    /// each time. Nothing reads it as a count of owners: only a script-owned object is freed
+    /// when the last reference goes.
+    Host(Cell<Option<Rc<HostRef>>>),
+}
+
+impl Owner {
+    fn host() -> Self {
+        Owner::Host(Cell::new(None))
+    }
 }
 
 struct Slot {
@@ -204,7 +214,7 @@ impl HostHeap {
         let slot = self.slots.get_mut(index as usize)?;
         slot.live = false;
         slot.generation = slot.generation.wrapping_add(1);
-        slot.owner = Owner::Host;
+        slot.owner = Owner::host();
         let obj = slot.cell.obj.take();
         self.free.push(index);
         obj
@@ -234,15 +244,17 @@ impl HostHeap {
                     .map_or_else(String::new, |s| s.name.to_string()),
             });
         };
-        let name = slot.name.to_string();
+        // The name is only for the errors: a borrow that works does not build it.
         if slot.any != any {
-            return Err(HostBorrowError::WrongType { name });
+            return Err(HostBorrowError::WrongType {
+                name: slot.name.to_string(),
+            });
         }
         let cell = &slot.cell;
         let flag = cell.flag.get();
         let conflict = if exclusive { flag != 0 } else { flag < 0 };
         if conflict {
-            return Err(in_use(cell, name));
+            return Err(in_use(cell, slot.name.to_string()));
         }
         let obj = if exclusive {
             cell.flag.set(-1);
@@ -274,7 +286,7 @@ impl Core {
         name: &'static str,
         obj: Box<dyn Any>,
     ) -> (u32, u32) {
-        self.host.heap.insert(any, name, obj, Owner::Host)
+        self.host.heap.insert(any, name, obj, Owner::host())
     }
 
     /// Moves an object into the host heap as the script's: it is freed (and its `Drop` runs)
@@ -286,7 +298,7 @@ impl Core {
         name: &'static str,
         obj: Box<dyn Any>,
     ) -> Value {
-        let (index, generation) = self.host.heap.insert(any, name, obj, Owner::Host);
+        let (index, generation) = self.host.heap.insert(any, name, obj, Owner::host());
         let reference = Rc::new(HostRef {
             ty,
             index,
@@ -304,7 +316,25 @@ impl Core {
                 owner: Owner::Script(weak),
                 ..
             }) => weak.upgrade(),
-            _ => None,
+            // The host's own object: the reference made for the first call is kept and shared
+            // (unless the class was renumbered by a reload since).
+            Some(Slot {
+                owner: Owner::Host(kept),
+                ..
+            }) => {
+                let current = kept.take();
+                let reference = match current {
+                    Some(r) if r.ty == ty => r,
+                    _ => Rc::new(HostRef {
+                        ty,
+                        index,
+                        generation,
+                    }),
+                };
+                kept.set(Some(Rc::clone(&reference)));
+                Some(reference)
+            }
+            None => None,
         };
         Value::Host(shared.unwrap_or_else(|| {
             Rc::new(HostRef {
@@ -577,6 +607,50 @@ mod tests {
         let mut shared = core.host_borrow(None, i, g, any(), false).unwrap();
         assert!(shared.downcast_mut::<Noisy>().is_none());
         assert!(shared.downcast_ref::<String>().is_none());
+    }
+
+    fn reference(v: Value) -> Rc<HostRef> {
+        match v {
+            Value::Host(r) => r,
+            other => panic!("not a host value: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_hosts_object_turns_into_the_same_reference_each_time() {
+        let mut core = core();
+        let (i, g) = core.host_insert(any(), "Noisy", noisy("a", &Rc::default()));
+        let ty = TypeId(3);
+        let first = reference(core.host_value(ty, i, g));
+        let second = reference(core.host_value(ty, i, g));
+        assert!(Rc::ptr_eq(&first, &second), "no new reference per use");
+        assert_eq!((first.ty, first.index, first.generation), (ty, i, g));
+        // The reference is shared, not owned by the script: letting go of every copy does not
+        // free the host's object.
+        drop((first, second));
+        assert!(core.host_alive(i, g));
+        // A reload that renumbers the class gets a reference of the new class.
+        let moved = reference(core.host_value(TypeId(9), i, g));
+        assert_eq!(moved.ty, TypeId(9));
+        let again = reference(core.host_value(TypeId(9), i, g));
+        assert!(Rc::ptr_eq(&moved, &again));
+    }
+
+    #[test]
+    fn a_removed_object_keeps_no_reference_for_the_next_one_in_its_slot() {
+        let mut core = core();
+        let (i, g) = core.host_insert(any(), "Noisy", noisy("a", &Rc::default()));
+        let old = reference(core.host_value(TypeId(3), i, g));
+        drop(core.host_remove(i, g, any()).unwrap());
+        let (j, h) = core.host_insert(any(), "Noisy", noisy("b", &Rc::default()));
+        assert_eq!(i, j);
+        let new = reference(core.host_value(TypeId(3), j, h));
+        assert!(!Rc::ptr_eq(&old, &new));
+        assert_eq!(new.generation, h);
+        // The old one is stale: it makes a stale reference, not the new object's.
+        let stale = reference(core.host_value(TypeId(3), i, g));
+        assert_eq!(stale.generation, g);
+        assert!(!core.host_alive(stale.index, stale.generation));
     }
 
     #[test]
