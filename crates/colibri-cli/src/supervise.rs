@@ -426,22 +426,32 @@ pub fn die_with_parent() {
 }
 
 /// The pipe a supervisor named in `value` (the text of [`PARENT_FD`]), made ours to read; `None`
-/// when `value` is not a descriptor this process was given: a number above the three standard
-/// ones that is open. The variable is the supervisor's to set, but a value left over in some
+/// when `value` is not what a supervisor gives: the read end of a pipe, open, above the three
+/// standard descriptors. The variable is the supervisor's to set, but a value left over in some
 /// other shell would otherwise make this process read, and own, a descriptor that is not a
 /// pipe's end (standard input, a file): `File::from_raw_fd` is for descriptors that are open
-/// and nobody else owns.
+/// and nobody else owns. This runs before the runner opens anything (`runner_main`'s start), so
+/// a descriptor above 2 is one the process was started with, which nothing in it owns.
 #[cfg(unix)]
 fn parent_pipe(value: &str) -> Option<std::fs::File> {
     use std::os::fd::FromRawFd;
     let fd = value.parse::<i32>().ok().filter(|fd| *fd > 2)?;
-    // SAFETY: `fcntl` on any number is defined; it fails (`EBADF`) when the descriptor is not
-    // open, and then nothing is taken. Closed on exec: not for the programs this runner runs.
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+    // SAFETY: `fcntl` and `fstat` on any number are defined; they fail (`EBADF`) when the
+    // descriptor is not open, and then nothing is taken. `stat` is plain data that `fstat` fills.
+    let pipe_read_end = unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        let mut stat: libc::stat = std::mem::zeroed();
+        flags >= 0
+            && flags & libc::O_ACCMODE == libc::O_RDONLY
+            && libc::fstat(fd, &mut stat) == 0
+            && stat.st_mode & libc::S_IFMT == libc::S_IFIFO
+    };
+    // SAFETY: as above. Closed on exec: not for the programs this runner runs.
+    if !pipe_read_end || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
         return None;
     }
-    // SAFETY: the supervisor passed this descriptor, open for reading (it is open: checked
-    // above), for this process alone.
+    // SAFETY: an open read end of a pipe (checked above) that the process was started with and
+    // nothing in it owns (see above): the supervisor passed it for this process alone.
     Some(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
@@ -612,12 +622,12 @@ mod tests {
         }
     }
 
-    /// A value in the variable that is not a descriptor of this process is not taken: it would
-    /// make the runner read, and close, some other file (or, if it names a descriptor that is
-    /// closed, end the process by the I/O-safety check of a debug build).
+    /// A value in the variable that is not the read end of a pipe this process was given is not
+    /// taken: it would make the runner read, and close, some other file (or, if it names a
+    /// descriptor that is closed, end the process by the I/O-safety check of a debug build).
     #[cfg(unix)]
     #[test]
-    fn a_supervisor_pipe_is_taken_only_when_it_is_an_open_descriptor_above_the_standard_ones() {
+    fn a_supervisor_pipe_is_taken_only_when_it_is_a_pipe_s_read_end_above_the_standard_ones() {
         use std::os::fd::AsRawFd;
         for bad in ["", "x", "-1", "0", "1", "2", "2147483647"] {
             let got = parent_pipe(bad);
@@ -629,6 +639,17 @@ mod tests {
         let mut fds = [0 as libc::c_int; 2];
         // SAFETY: `fds` has room for the two descriptors.
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // Open, but not a pipe's read end: the write end, and a file open for reading.
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        for fd in [fds[1], file.as_raw_fd()] {
+            let got = parent_pipe(&fd.to_string());
+            let refused = got.is_none();
+            std::mem::forget(got);
+            assert!(
+                refused,
+                "descriptor {fd} was taken as the supervisor's pipe"
+            );
+        }
         let taken = parent_pipe(&fds[0].to_string()).expect("an open descriptor is taken");
         assert_eq!(taken.as_raw_fd(), fds[0]);
         // SAFETY: `fcntl` on an open descriptor.

@@ -85,6 +85,10 @@ pub fn run_built(pack: crate::pack::Pack, file: std::fs::File) -> ExitCode {
 
 /// The `main` of a project runner: parses the command line and runs it with `table` registered
 /// in every `Vm`, the main one and the isolates of thread tasks.
+///
+/// It must be the first thing `main` does, before any thread starts: it removes two variables of
+/// the process's environment (`std::env::remove_var`), which is sound only while no other thread
+/// can read the environment. The `main` that `colibri` generates calls nothing before it.
 #[allow(unsafe_code)] // `remove_var`, before any thread of ours
 pub fn runner_main(table: &'static [Binding]) -> ExitCode {
     // Keeps the version marker `colibri build --runner` looks for in the binary.
