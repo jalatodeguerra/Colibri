@@ -473,3 +473,31 @@ fn a_callback_call_with_scalar_arguments_allocates_nothing() {
         );
     }
 }
+
+const CONVERT: &str = r#"
+fn float_to_int(n: int) -> int {
+    let mut c = 0
+    for i in 0..n {
+        c += int(float(i) * 1.5)
+        c += int(f32(float(i)) * f32(0.5))
+    }
+    return c
+}
+"#;
+
+#[test]
+fn a_successful_float_to_int_conversion_allocates_nothing() {
+    for mode in MODES {
+        let mut vm = vm_with(CONVERT, mode);
+        let (r, n) = steady(&mut vm, "float_to_int");
+        let expect: i64 = (0..N)
+            .map(|i| (i as f64 * 1.5) as i64 + (i as f32 * 0.5) as i64)
+            .sum();
+        assert_eq!(r, expect);
+        assert_eq!(
+            n,
+            (0, 0),
+            "{mode:?}: allocations and frees in {N} int(float) calls"
+        );
+    }
+}

@@ -151,8 +151,8 @@ pub fn convert(from: Num, to: Num, v: &Value) -> Result<Value, Trap> {
         (Value::Float(x), Num::F32) => Ok(Value::F32(*x as f32)),
         (Value::F32(x), Num::Float) => Ok(Value::Float(f64::from(*x))),
         (Value::F32(x), Num::F32) => Ok(Value::F32(*x)),
-        (Value::Float(x), Num::Int(ty)) => float_to_int(*x, &show_float(*x), ty),
-        (Value::F32(x), Num::Int(ty)) => float_to_int(f64::from(*x), &show_f32(*x), ty),
+        (Value::Float(x), Num::Int(ty)) => float_to_int(*x, || show_float(*x), ty),
+        (Value::F32(x), Num::Int(ty)) => float_to_int(f64::from(*x), || show_f32(*x), ty),
         _ => Err(format!(
             "cannot convert to `{}` (an ill-typed conversion from `{}`)",
             to.name(),
@@ -162,7 +162,7 @@ pub fn convert(from: Num, to: Num, v: &Value) -> Result<Value, Trap> {
 }
 
 /// A float truncated toward zero; `nan` and values outside the type trap.
-fn float_to_int(x: f64, shown: &str, ty: IntTy) -> Result<Value, Trap> {
+fn float_to_int(x: f64, shown: impl FnOnce() -> String, ty: IntTy) -> Result<Value, Trap> {
     if x.is_nan() {
         return Err(format!("cannot convert `nan` to `{}`", ty.name()));
     }
@@ -172,7 +172,7 @@ fn float_to_int(x: f64, shown: &str, ty: IntTy) -> Result<Value, Trap> {
     if t >= low && t < high {
         Ok(make_int(ty, t as i128))
     } else {
-        Err(format!("value {shown} does not fit in `{}`", ty.name()))
+        Err(format!("value {} does not fit in `{}`", shown(), ty.name()))
     }
 }
 
