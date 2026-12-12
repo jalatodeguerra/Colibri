@@ -1482,6 +1482,48 @@ fn a_trickle_of_single_bytes_zero_fills_nothing() {
     }
 }
 
+/// The bytes a read appends are the ones its source wrote, no more: small enough for Miri (CI
+/// runs it there), where a `set_len` past what was written is a read of uninitialised memory
+/// at the `all` below.
+#[test]
+fn a_read_appends_the_bytes_its_source_wrote_and_no_more() {
+    for want in [0, 50] {
+        let mut r = reader(b"", false);
+        let mut src = Pieces(3);
+        for i in 1..=10 {
+            let more = if want == 0 {
+                0
+            } else {
+                want - r.available().len()
+            };
+            assert_eq!(r.read_from(&mut src, more).unwrap().unwrap(), 3);
+            assert_eq!(r.available().len(), 3 * i, "want {want}");
+        }
+        assert!(r.available().iter().all(|&b| b == 0xAB));
+    }
+}
+
+/// A source that says it wrote more than the room it was given is refused before its count is
+/// used, in every build (the room past `buf.len()` is not its to write, and the reader would
+/// take bytes nobody wrote).
+#[test]
+#[should_panic(expected = "a read returned more bytes than the room it was given")]
+fn a_source_that_claims_more_than_its_room_is_refused() {
+    struct Overstated;
+    // SAFETY: writes all of the room; the count it returns is above the room, which the
+    // contract allows (it is refused by `read_from`, which is what this test is for).
+    unsafe impl Recv for Overstated {
+        fn recv(&mut self, buf: &mut [MaybeUninit<u8>]) -> io::Result<usize> {
+            for b in buf.iter_mut() {
+                b.write(0xAB);
+            }
+            Ok(buf.len() + 1)
+        }
+    }
+    let mut r = reader(b"", false);
+    let _ = r.read_from(&mut Overstated, 0);
+}
+
 /// A connection that has read holds no buffer for reading while it is idle: after a read has
 /// returned (here a line) the `Reader` has none, and a second read makes it again and lets
 /// it go again. A call that fails or is unwound lets go of what it does not need too; the
