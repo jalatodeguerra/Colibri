@@ -242,8 +242,10 @@ fn materialise_records(c: &mut NativeCtx) {
     if n == 0 {
         return;
     }
-    // SAFETY: **machine and fiber**; the reference is the only one, and it is the last use of the
-    // fiber's pointer before the loop's own (each is a separate statement).
+    // SAFETY: **machine and fiber**: the only reference made from `c.fiber` here. It lives until
+    // the loop ends, and nothing else touches the fiber meanwhile: the loop uses `c` for
+    // `rec_buf` and for the shared reference to the machine (another object) below, and
+    // `refresh_limit`, which makes its own, comes after the last use of `fiber`.
     let fiber = unsafe { &mut *c.fiber };
     fiber.frames.reserve(n);
     for i in 0..n {
@@ -257,8 +259,8 @@ fn materialise_records(c: &mut NativeCtx) {
         // The callee's chunk is the one the function table holds for the call site's function: a
         // push was made only with a table entry for it (`fast_fill`), and the table does not change
         // while native code runs.
-        // SAFETY: **machine and fiber**; shared, for this loop pass only, and `fiber` (made above
-        // from the other pointer) is not used while it lives: `chunk` is cloned out of it first.
+        // SAFETY: **machine and fiber**: shared, for this loop pass only, and a different object
+        // from the fiber: `chunk` is cloned out of the table before `fiber` is used again.
         let machine = unsafe { &*c.machine };
         let chunk = machine
             .fns

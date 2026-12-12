@@ -69,7 +69,8 @@ unsafe fn wr<T>(p: *mut u8, off: i32, v: T) {
     unsafe { p.offset(off as isize).cast::<T>().write(v) }
 }
 
-/// SAFETY: `at` is a value.
+/// # Safety
+/// `at` is a value.
 unsafe fn tag(at: *const Value) -> u8 {
     // SAFETY: the caller's: the contract of the module doc.
     unsafe { rd::<u8>(at.cast(), 0) }

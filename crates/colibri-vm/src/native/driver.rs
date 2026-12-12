@@ -1026,19 +1026,22 @@ mod inline {
 
     /// The address of register `r` of the frame at `base`, from the context's pointer.
     ///
-    /// SAFETY: `ctx` is live and its `regs_ptr` current.
+    /// # Safety
+    /// `ctx` is live and its `regs_ptr` current.
     pub unsafe fn reg(ctx: *mut NativeCtx, base: usize, r: u16) -> *mut Value {
         // SAFETY: the caller's: the contract of this module.
         unsafe { (*ctx).regs_ptr.add(base + usize::from(r)) }
     }
 
-    /// SAFETY: `at` is a value.
+    /// # Safety
+    /// `at` is a value.
     pub unsafe fn tag(at: *const Value) -> u8 {
         // SAFETY: the caller's: the contract of this module.
         unsafe { at.cast::<u8>().read() }
     }
 
-    /// SAFETY: `at` is a variant with a word at `lay.word`.
+    /// # Safety
+    /// `at` is a variant with a word at `lay.word`.
     unsafe fn word(at: *const Value, lay: &Layout) -> i64 {
         // SAFETY: the caller's: the contract of this module.
         unsafe { at.cast::<u8>().add(lay.word as usize).cast::<i64>().read() }
