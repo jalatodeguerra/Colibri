@@ -44,6 +44,9 @@ pub struct InferCtx {
     /// How many times [`InferCtx::finalize`] met a type of more than [`MAX_TYPE_PARTS`] parts
     /// (and gave [`Ty::Error`] for it).
     oversized: usize,
+    /// Whether the body is the prelude's, whose types are known to be small: they are not
+    /// counted ([`InferCtx::trust_sizes`]).
+    trusted: bool,
 }
 
 impl InferCtx {
@@ -181,13 +184,13 @@ impl InferCtx {
 
     /// `ty` with every bound variable replaced; unbound ones stay.
     pub fn resolve(&self, ty: &Ty) -> Ty {
-        self.map_all(ty, &mut |v| Ty::Infer(v))
+        self.map(ty, &mut |v| Ty::Infer(v))
     }
 
     /// `ty` for a message: unbound variables are named by what is known of them, so an
     /// untyped literal reads `{integer}` or `{float}` and anything else `_`, at any depth.
     pub fn display_ty(&self, ty: &Ty) -> Ty {
-        self.map_all(ty, &mut |v| {
+        self.map(ty, &mut |v| {
             let name = match self.vars[v.0 as usize].kind {
                 VarKind::IntLit => "{integer}",
                 VarKind::FloatLit => "{float}",
@@ -201,7 +204,7 @@ impl InferCtx {
     /// loop over a value): an untyped literal reads as the type it would default to, so
     /// `List[{integer}]` shows as `List[int]`.
     pub fn display_ty_defaulted(&self, ty: &Ty) -> Ty {
-        self.map_all(ty, &mut |v| {
+        self.map(ty, &mut |v| {
             let name = match self.vars[v.0 as usize].kind {
                 VarKind::IntLit => "int",
                 VarKind::FloatLit => "float",
@@ -223,16 +226,20 @@ impl InferCtx {
         // `map` only reads the table, so the closure can read it too: no copy of every
         // variable's kind per call.
         let vars = &self.vars;
-        let mut left = MAX_TYPE_PARTS;
-        let out = self.map(ty, &mut left, &mut |v| match vars[v.0 as usize].kind {
+        let mut unbound = |v: TyVar| match vars[v.0 as usize].kind {
             VarKind::IntLit => Ty::INT,
             VarKind::FloatLit => Ty::Float,
             VarKind::General => {
                 unresolved = true;
                 Ty::Error
             }
-        });
-        match out {
+        };
+        if self.trusted {
+            let out = self.map(ty, &mut unbound);
+            return (out, unresolved);
+        }
+        let mut left = MAX_TYPE_PARTS;
+        match self.map_capped(ty, &mut left, &mut unbound) {
             Some(out) => (out, unresolved),
             None => {
                 self.oversized += 1;
@@ -242,39 +249,76 @@ impl InferCtx {
     }
 
     /// Whether [`InferCtx::finalize`] refused a type for its size since the last call.
+    #[inline]
     pub fn take_oversized(&mut self) -> bool {
-        std::mem::take(&mut self.oversized) > 0
+        self.oversized > 0 && std::mem::take(&mut self.oversized) > 0
     }
 
-    /// [`InferCtx::map`] with no limit on the size.
-    fn map_all(&self, ty: &Ty, unbound: &mut dyn FnMut(TyVar) -> Ty) -> Ty {
-        let mut left = usize::MAX;
-        self.map(ty, &mut left, unbound)
-            .unwrap_or_else(|| unreachable!("a type of usize::MAX parts"))
+    /// Says that the body's types need not be counted by [`InferCtx::finalize`]: the body is
+    /// the prelude's own code, fixed and small.
+    pub fn trust_sizes(&mut self) {
+        self.trusted = true;
     }
 
-    /// `ty` with bound variables replaced, and unbound ones replaced by `unbound`; `None` when
-    /// it has more than `left` parts (a part is a name, a type argument, a tuple element).
-    fn map(&self, ty: &Ty, left: &mut usize, unbound: &mut dyn FnMut(TyVar) -> Ty) -> Option<Ty> {
+    fn map(&self, ty: &Ty, unbound: &mut dyn FnMut(TyVar) -> Ty) -> Ty {
+        match self.shallow_ref(ty) {
+            Shallow::Var(v) => unbound(v),
+            Shallow::Ty(t) => {
+                let mut go = |x: &Ty| self.map(x, unbound);
+                match t {
+                    Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(&mut go).collect()),
+                    Ty::Adt(id, ts) => Ty::Adt(*id, ts.iter().map(&mut go).collect()),
+                    Ty::Dyn(id, ts) => Ty::Dyn(*id, ts.iter().map(&mut go).collect()),
+                    Ty::List(x) => Ty::List(Box::new(go(x))),
+                    Ty::Set(x) => Ty::Set(Box::new(go(x))),
+                    Ty::Option(x) => Ty::Option(Box::new(go(x))),
+                    Ty::Range(x) => Ty::Range(Box::new(go(x))),
+                    Ty::Ptr(x) => Ty::Ptr(Box::new(go(x))),
+                    Ty::Map(k, v) => Ty::Map(Box::new(go(k)), Box::new(go(v))),
+                    Ty::Fn(ps, r) => Ty::Fn(ps.iter().map(&mut go).collect(), Box::new(go(r))),
+                    _ => t.clone(),
+                }
+            }
+        }
+    }
+
+    /// [`InferCtx::map`], `None` when the type has more than `left` parts (a part is a name, a
+    /// type argument, a tuple element).
+    fn map_capped(
+        &self,
+        ty: &Ty,
+        left: &mut usize,
+        unbound: &mut dyn FnMut(TyVar) -> Ty,
+    ) -> Option<Ty> {
         *left = left.checked_sub(1)?;
         Some(match self.shallow_ref(ty) {
             Shallow::Var(v) => unbound(v),
             Shallow::Ty(t) => {
-                let mut go = |x: &Ty| self.map(x, left, unbound);
-                match t {
-                    Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(&mut go).collect::<Option<_>>()?),
-                    Ty::Adt(id, ts) => Ty::Adt(*id, ts.iter().map(&mut go).collect::<Option<_>>()?),
-                    Ty::Dyn(id, ts) => Ty::Dyn(*id, ts.iter().map(&mut go).collect::<Option<_>>()?),
-                    Ty::List(x) => Ty::List(Box::new(go(x)?)),
-                    Ty::Set(x) => Ty::Set(Box::new(go(x)?)),
-                    Ty::Option(x) => Ty::Option(Box::new(go(x)?)),
-                    Ty::Range(x) => Ty::Range(Box::new(go(x)?)),
-                    Ty::Ptr(x) => Ty::Ptr(Box::new(go(x)?)),
-                    Ty::Map(k, v) => Ty::Map(Box::new(go(k)?), Box::new(go(v)?)),
-                    Ty::Fn(ps, r) => {
-                        let ps = ps.iter().map(&mut go).collect::<Option<_>>()?;
-                        Ty::Fn(ps, Box::new(go(r)?))
+                // Exactly as many as there are: a `collect` into `Option` would not know.
+                let mut each = |ts: &[Ty]| -> Option<Vec<Ty>> {
+                    let mut out = Vec::with_capacity(ts.len());
+                    for x in ts {
+                        out.push(self.map_capped(x, left, unbound)?);
                     }
+                    Some(out)
+                };
+                match t {
+                    Ty::Tuple(ts) => Ty::Tuple(each(ts)?),
+                    Ty::Adt(id, ts) => Ty::Adt(*id, each(ts)?),
+                    Ty::Dyn(id, ts) => Ty::Dyn(*id, each(ts)?),
+                    Ty::Fn(ps, r) => {
+                        let ps = each(ps)?;
+                        Ty::Fn(ps, Box::new(self.map_capped(r, left, unbound)?))
+                    }
+                    Ty::List(x) => Ty::List(Box::new(self.map_capped(x, left, unbound)?)),
+                    Ty::Set(x) => Ty::Set(Box::new(self.map_capped(x, left, unbound)?)),
+                    Ty::Option(x) => Ty::Option(Box::new(self.map_capped(x, left, unbound)?)),
+                    Ty::Range(x) => Ty::Range(Box::new(self.map_capped(x, left, unbound)?)),
+                    Ty::Ptr(x) => Ty::Ptr(Box::new(self.map_capped(x, left, unbound)?)),
+                    Ty::Map(k, v) => Ty::Map(
+                        Box::new(self.map_capped(k, left, unbound)?),
+                        Box::new(self.map_capped(v, left, unbound)?),
+                    ),
                     _ => t.clone(),
                 }
             }

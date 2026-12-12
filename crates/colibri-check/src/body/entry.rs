@@ -30,6 +30,10 @@ impl<'c, 'a> FnCtx<'c, 'a> {
     fn finish(mut self, block: Block, ret: Ty, span: Span, param_count: u32) -> Body {
         let mut block = block;
         let mut diags = Vec::new();
+        // The prelude's own types are fixed and small: finishing them needs no count.
+        if crate::prelude::in_prelude(span) {
+            self.infer.trust_sizes();
+        }
         self.flush_task_sites();
         self.settle();
         self.settle_storage();

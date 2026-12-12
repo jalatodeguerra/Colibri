@@ -143,8 +143,17 @@ fn resolve_binop(op: BinOp, operand: &Ty) -> BinOp {
 
 impl Zonker<'_, '_> {
     /// Reports, once for the body, a type that [`InferCtx::finalize`] refused for its size.
+    #[inline(always)]
     fn oversized(&mut self, span: Span) {
-        if self.infer.take_oversized() && !self.reported_oversized {
+        if self.infer.take_oversized() {
+            self.report_oversized(span);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_oversized(&mut self, span: Span) {
+        if !self.reported_oversized {
             self.reported_oversized = true;
             self.diags.push(
                 Diagnostic::error(
