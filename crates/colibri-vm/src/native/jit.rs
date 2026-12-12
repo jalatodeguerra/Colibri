@@ -67,10 +67,15 @@ impl JitHandle {
 impl Drop for JitHandle {
     fn drop(&mut self) {
         if let Some(module) = self.module.get_mut().take() {
-            // SAFETY: the handle is held by every `NativeCode` of the module and by every running
-            // activation (`run_native` and `rt_call` keep an `Rc<NativeCode>`), so when it drops no
-            // function of the module is running, and no function pointer of it is kept anywhere
-            // else.
+            // SAFETY: the handle is held by every `NativeCode` and every `LeafCode` of the module
+            // (`_jit`), and they by everything that runs them: an activation (`run_native` and
+            // `rt_call` keep an `Rc<NativeCode>`), a callee entered through the scalar entry (its
+            // chunk's `native.code`, never replaced while an activation is live), a leaf loop
+            // (`leaf_lower::run` keeps an `Rc<LeafCode>`). So when it drops no function of the
+            // module is running. The addresses kept elsewhere (the machine's table of scalar
+            // entries, and the call sites' copies of it, which are in this module's own
+            // `NativeCode`s) are forgotten by `new_generation` (with no activation live) when the
+            // machine lets go of its handle, and a copy is only used with a current stamp.
             unsafe { module.free_memory() };
         }
     }
