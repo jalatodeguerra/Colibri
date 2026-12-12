@@ -141,8 +141,12 @@ impl Core {
 
     #[inline(never)]
     fn flush_written(&mut self) {
-        self.dirty = false;
-        let _ = self.out.flush();
+        // A flush that fails may leave text in the writer's buffer (a pipe that would block,
+        // say): the flag stays set, so the next flush tries again, as every entry did before
+        // there was a flag.
+        if self.out.flush().is_ok() {
+            self.dirty = false;
+        }
     }
 
     /// Makes this engine thread-free (see [`Core::thread_free`]): from now on it refuses what
@@ -452,6 +456,41 @@ mod tests {
         let text = ThreadFreeRefusal { what: "`go`" }.to_string();
         assert!(text.starts_with("`go` is not available here"), "{text}");
         assert!(text.contains("thread-free"), "{text}");
+    }
+
+    /// A flush that fails keeps the flag: the text the writer still holds is flushed by the next
+    /// flush, even if nothing is written in between.
+    #[test]
+    fn a_failed_flush_is_tried_again_by_the_next_one() {
+        struct FailsOnce(Rc<RefCell<Calls>>);
+        impl Write for FailsOnce {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().writes += 1;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                let mut calls = self.0.borrow_mut();
+                calls.flushes += 1;
+                if calls.flushes == 1 {
+                    Err(io::ErrorKind::WouldBlock.into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let calls = Rc::new(RefCell::new(Calls::default()));
+        let mut core = Core::new(Box::new(FailsOnce(Rc::clone(&calls))));
+        core.write_stdout("held");
+        core.flush();
+        assert!(
+            core.has_unflushed_output(),
+            "the failed flush kept the flag"
+        );
+        core.flush();
+        assert_eq!(calls.borrow().flushes, 2);
+        assert!(!core.has_unflushed_output());
+        core.flush();
+        assert_eq!(calls.borrow().flushes, 2);
     }
 
     /// The depth of the entries from the host, which `Vm::quiescence` reports as a running entry.
