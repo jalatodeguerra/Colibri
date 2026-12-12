@@ -7,10 +7,22 @@
 //!
 //! # The rules this module keeps
 //!
-//! * **No layout assumptions.** Native code never reads or writes a `Value`, `Frame`, `Vec` or
-//!   `Rc` (the one exception is `leaf_lower.rs`: the loops of leaf closures read and write the
-//!   scalar variants of `Value`, whose layout is `repr(u8)` and checked once, and no others). A register is read and written only by the helpers of `helpers.rs`, which test the tag.
-//!   What native code owns is [`NativeCtx`] (`repr(C)`, ours) and Cranelift variables.
+//! * **What compiled code assumes of the layout is checked, and nothing else is assumed.**
+//!   Compiled code addresses three things by offset or by type:
+//!   - [`NativeCtx`], `FastSlot`, [`NativeRec`] and the leaf loops' `LeafArgs` (all `repr(C)`,
+//!     ours): `field!` takes each offset with `offset_of!`, checks the field's exact type at
+//!     compile time and gives the access the width of that type (`abi::Field`). Scratch slots
+//!     are bounds-checked when the code is made (`scratch_off`), and a chunk with more registers
+//!     than slots is not compiled.
+//!   - The functions it calls (the helpers of `helpers.rs`, another compiled chunk's entry): the
+//!     signature of a call is made from the Rust type of the function (`abi`), never written by
+//!     hand.
+//!   - `Value`, `Rc` and the objects and lists in the heap: only through the probed [`layout`],
+//!     which builds each shape once and reads it back through the offsets, and without a match
+//!     native code is compiled with every access to a register in memory a helper's. The tag test
+//!     of a register is what makes an inline read or write of a scalar sound; a register is
+//!     otherwise read and written by the helpers, which test the tag. (`leaf_lower.rs`: the loops
+//!     of leaf closures read and write the scalar variants of `Value` only.)
 //! * **Scalars in variables.** A register whose kind the analysis proves ([`analysis`]) lives in a
 //!   Cranelift variable; it is written back to the frame only when native code leaves (an exit) or
 //!   calls (the arguments), and only the registers it defined and that are still live.
@@ -28,6 +40,29 @@
 //!
 //! `unsafe` lives in this module and is commented where it is used.
 
+/// A field that compiled code loads or stores (`abi::Field`), with what compiled code assumes of
+/// it checked by the compiler: `$t` is the field's exact type (a mismatch is a type error), and
+/// the width of every access is the `abi::AbiTy` of that type (a type without one is a compile
+/// error), taken by `Field::load` and `Field::store`. A field whose type changes stops the build
+/// here and not in the machine code. `[$t; $n]`: the first element of an array field.
+macro_rules! field {
+    ($s:ty, $f:ident : [$t:ty; $n:expr]) => {{
+        const _: fn(&$s) -> &[$t; $n] = |s| &s.$f;
+        $crate::native::abi::Field {
+            off: std::mem::offset_of!($s, $f) as i32,
+            ty: <$t as $crate::native::abi::AbiTy>::TY,
+        }
+    }};
+    ($s:ty, $f:ident : $t:ty) => {{
+        const _: fn(&$s) -> &$t = |s| &s.$f;
+        $crate::native::abi::Field {
+            off: std::mem::offset_of!($s, $f) as i32,
+            ty: <$t as $crate::native::abi::AbiTy>::TY,
+        }
+    }};
+}
+
+mod abi;
 mod analysis;
 #[cfg(test)]
 mod driver;
@@ -43,7 +78,6 @@ mod lower;
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::mem::MaybeUninit;
 use std::rc::Rc;
 
 use colibri_core::ctl::Ctl;
@@ -83,7 +117,7 @@ pub(crate) const MAX_FAST_PARAMS: usize = 3;
 
 /// The machine function of a compiled chunk: the context, the entry (an index into `entries`, or
 /// `FAST_ENTRY`) and the scalar entry's arguments (raw payloads, unused by the other entries).
-pub(crate) type NativeFn = extern "C" fn(*mut NativeCtx, u32, i64, i64, i64) -> u32;
+pub(crate) type NativeFn = unsafe extern "C" fn(*mut NativeCtx, u32, i64, i64, i64) -> u32;
 
 /// What `rt_call` returns to native code.
 pub(crate) const CALL_RETURNED: u32 = 0;
@@ -224,7 +258,7 @@ pub(crate) struct NativeCtx {
     /// Whether the layout of `Value` was probed and is the one assumed (`layout::get`): the
     /// helpers read the word of a list only then.
     layout_ok: bool,
-    scratch: [MaybeUninit<i64>; SCRATCH],
+    scratch: [i64; SCRATCH],
     // Rust only from here on.
     /// The buffer of the records (`rec_buf` points into it).
     recs: Vec<NativeRec>,
@@ -301,7 +335,7 @@ impl NativeCtx {
             insns: 0,
             stress_left: stress_every,
             stress_every,
-            scratch: [const { MaybeUninit::uninit() }; SCRATCH],
+            scratch: [0; SCRATCH],
             cursor: 0,
             fast_calls: 0,
             self_calls: 0,
@@ -319,14 +353,12 @@ impl NativeCtx {
 
     #[inline]
     pub(crate) fn put(&mut self, i: usize, bits: i64) {
-        self.scratch[i].write(bits);
+        self.scratch[i] = bits;
     }
 
     #[inline]
     pub(crate) fn get(&self, i: usize) -> i64 {
-        // SAFETY: only slots that were written by `put` or by native code (which stores a payload
-        // for each slot of the descriptor it names) are read.
-        unsafe { self.scratch[i].assume_init() }
+        self.scratch[i]
     }
 }
 
@@ -444,6 +476,12 @@ pub(crate) struct FastSlot {
     /// The registers of the callee's window.
     pub nregs: u32,
 }
+
+// Compiled code reads a call site's `CallDesc::cache` (a `Cell<FastSlot>`) as a `FastSlot`.
+const _: () = assert!(
+    std::mem::size_of::<Cell<FastSlot>>() == std::mem::size_of::<FastSlot>()
+        && std::mem::align_of::<Cell<FastSlot>>() == std::mem::align_of::<FastSlot>()
+);
 
 /// A compiled chunk: its machine code, and the tables that the code refers to by index or by
 /// address (each descriptor is boxed, so its address is stable).
@@ -1337,14 +1375,15 @@ pub(crate) fn activate(ctx: &mut NativeCtx, code: &NativeCode, entry: u32) -> u3
     // SAFETY: `ctx.fiber` points at the fiber of the `exec` that is running native code; nothing
     // else uses it while native code runs.
     let frame_idx = unsafe { (*ctx.fiber).frames.len() - 1 };
-    // SAFETY: as above.
+    // SAFETY: `ctx.fiber` is valid for as long as `ctx` is used (native-01), and no other
+    // reference to the fiber is live: the caller's are not used while `activate` runs.
     ctx.entry_base = u64::from(unsafe { &*ctx.fiber }.frames[frame_idx].base);
     // Compiled code reads and writes the registers of its frame in memory without a bounds check
     // (`lower.rs`, `reg_addr`): the window is there, as every frame push makes it, and the file
     // never shrinks while native code runs. Checked once per activation, in every build; a callee
     // entered through the scalar entry has its window checked by the push (`rt_push`).
     {
-        // SAFETY: as above.
+        // SAFETY: as for the read of `frames` above; the shared reference ends with this block.
         let fiber = unsafe { &*ctx.fiber };
         let frame = &fiber.frames[frame_idx];
         assert!(
@@ -1352,14 +1391,22 @@ pub(crate) fn activate(ctx: &mut NativeCtx, code: &NativeCode, entry: u32) -> u3
             "native code entered a frame whose registers are not all in the register file"
         );
     }
-    let status = (code.func)(std::ptr::from_mut(ctx), entry, 0, 0, 0);
+    // SAFETY: `code.func` is the machine function of `code`, which the caller holds (an `Rc` of
+    // it, or the chunk's own: `run_native`, `rt_call`), and so does the machine code's module
+    // (`_jit`). `ctx` is the context of this activation, whose pointers are valid for as long as
+    // it is used (native-01: the invariant of `NativeCtx`). `entry` is an index into
+    // `code.entries` (the callers take it from `entry_at`); any other index is sent by the
+    // function's own switch to its fallback exit, which leaves the frame as it is.
+    let status = unsafe { (code.func)(std::ptr::from_mut(ctx), entry, 0, 0, 0) };
     if status == RETURNED {
         return RETURNED;
     }
     // Records left over would be frames missing from the stack: every way out settles them (a
     // callee that left is settled by its caller), so this is only a net.
     helpers::materialise(ctx);
-    // SAFETY: as above.
+    // SAFETY: `ctx.machine` and `ctx.fiber` are valid (native-01) and distinct objects. Compiled
+    // code has returned, so nothing else uses them, and `materialise` above made its own
+    // references before these.
     let (machine, fiber) = unsafe { (&mut *ctx.machine, &mut *ctx.fiber) };
     let deopts = &code.entries[entry as usize].deopts;
     write_back(ctx, machine, fiber, code, frame_idx, deopts);
@@ -1496,6 +1543,31 @@ fn main() { print(spin(10)) }
             .expect("runs");
         assert_eq!(got, Value::Int(4950));
         assert!(machine.native.jit.is_some());
+    }
+
+    #[test]
+    fn a_chunk_with_more_registers_than_the_scratch_area_is_not_compiled() {
+        let mut chunk = dummy_chunk();
+        chunk.nregs = u16::try_from(MAX_REGS + 1).unwrap();
+        let chunk = Rc::new(chunk);
+        let jit = Rc::new(jit::JitHandle::new().expect("a code arena"));
+        let sigs = [];
+        let declined = lower::compile(
+            &chunk,
+            &jit,
+            &[(0, Vec::new())],
+            &[],
+            &sigs,
+            None,
+            Default::default(),
+            None,
+            false,
+        )
+        .expect_err("declined");
+        match declined {
+            lower::Declined::Other(why) => assert!(why.contains("scratch"), "{why}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

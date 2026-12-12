@@ -483,7 +483,9 @@ unsafe fn call_fast(ctx: *mut NativeCtx, desc: &CallDesc, a: i64, b: i64) -> u32
     // SAFETY: `fp` is the address of an `extern "C"` function of the `NativeFn` type, which
     // `fast_fill` took from the callee's code.
     let f: NativeFn = unsafe { std::mem::transmute(std::ptr::with_exposed_provenance::<()>(fp)) };
-    f(ctx, FAST_ENTRY, a, b, 0)
+    // SAFETY: `f` is called as compiled code calls it: `ctx` is live and used through this
+    // pointer only (the caller's contract), and the callee's code is kept by its table entry.
+    unsafe { f(ctx, FAST_ENTRY, a, b, 0) }
 }
 
 extern "C" fn fake_add_fast(ctx: *mut NativeCtx, entry: u32, a: i64, b: i64, _c: i64) -> u32 {

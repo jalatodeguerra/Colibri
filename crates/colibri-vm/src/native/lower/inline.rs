@@ -101,9 +101,8 @@ impl Lower<'_, '_> {
     /// The address of the first register of the running frame.
     pub(super) fn frame_addr(&mut self, lay: &Layout) -> Value {
         let regs = self
-            .b
-            .ins()
-            .load(I64, MemFlagsData::trusted(), self.ctx, self.off_regs_ptr);
+            .off_regs_ptr
+            .load(&mut self.b, MemFlagsData::trusted(), self.ctx);
         let base = self.b.use_var(self.basev);
         let off = self.b.ins().imul_imm_s(base, lay.size);
         self.b.ins().iadd(regs, off)

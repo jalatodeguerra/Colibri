@@ -40,12 +40,11 @@ use std::rc::Rc;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F64, I8, I64};
-use cranelift_codegen::ir::{
-    AbiParam, Block, InstBuilder, MemFlagsData, UserFuncName, Value as IrValue,
-};
+use cranelift_codegen::ir::{Block, InstBuilder, MemFlagsData, UserFuncName, Value as IrValue};
 use cranelift_frontend::{FunctionBuilder, Variable};
 use cranelift_module::{Linkage, Module};
 
+use super::abi::{AbiFn, Field};
 use super::jit::JitHandle;
 use super::layout::{self, Layout};
 use super::lower::Declined;
@@ -88,14 +87,14 @@ struct LeafArgs {
     extra: u64,
 }
 
-const OFF_ITEMS: i32 = std::mem::offset_of!(LeafArgs, items) as i32;
-const OFF_N: i32 = std::mem::offset_of!(LeafArgs, n) as i32;
-const OFF_OUT: i32 = std::mem::offset_of!(LeafArgs, out) as i32;
-const OFF_CAP: i32 = std::mem::offset_of!(LeafArgs, cap) as i32;
-const OFF_I: i32 = std::mem::offset_of!(LeafArgs, i) as i32;
-const OFF_J: i32 = std::mem::offset_of!(LeafArgs, j) as i32;
-const OFF_ACC: i32 = std::mem::offset_of!(LeafArgs, acc) as i32;
-const OFF_EXTRA: i32 = std::mem::offset_of!(LeafArgs, extra) as i32;
+const OFF_ITEMS: Field = field!(LeafArgs, items: *const Value);
+const OFF_N: Field = field!(LeafArgs, n: u64);
+const OFF_OUT: Field = field!(LeafArgs, out: *mut Value);
+const OFF_CAP: Field = field!(LeafArgs, cap: u64);
+const OFF_I: Field = field!(LeafArgs, i: u64);
+const OFF_J: Field = field!(LeafArgs, j: u64);
+const OFF_ACC: Field = field!(LeafArgs, acc: i64);
+const OFF_EXTRA: Field = field!(LeafArgs, extra: u64);
 
 /// The shapes of loop, one function each.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -220,10 +219,7 @@ fn compile(
     let mut ctx = jit.ctx.borrow_mut();
     let mut fctx = jit.fctx.borrow_mut();
     ctx.clear();
-    let mut sig = module.make_signature();
-    sig.params.push(AbiParam::new(I64));
-    sig.returns
-        .push(AbiParam::new(cranelift_codegen::ir::types::I32));
+    let sig = <LeafFn as AbiFn>::shape().signature(module.make_signature().call_conv);
     ctx.func.signature = sig.clone();
     let n = jit.counter.get();
     jit.counter.set(n + 1);
@@ -306,10 +302,10 @@ impl<'a, 'b> Lowering<'a, 'b> {
         );
         let abandon = b.create_block();
         let after = b.create_block();
-        let items = b.ins().load(I64, MemFlagsData::trusted(), args, OFF_ITEMS);
-        let n = b.ins().load(I64, MemFlagsData::trusted(), args, OFF_N);
-        let out = b.ins().load(I64, MemFlagsData::trusted(), args, OFF_OUT);
-        let cap = b.ins().load(I64, MemFlagsData::trusted(), args, OFF_CAP);
+        let items = OFF_ITEMS.load(b, MemFlagsData::trusted(), args);
+        let n = OFF_N.load(b, MemFlagsData::trusted(), args);
+        let out = OFF_OUT.load(b, MemFlagsData::trusted(), args);
+        let cap = OFF_CAP.load(b, MemFlagsData::trusted(), args);
         Lowering {
             b,
             leaf,
@@ -331,16 +327,12 @@ impl<'a, 'b> Lowering<'a, 'b> {
         }
     }
 
-    fn ld(&mut self, off: i32) -> IrValue {
-        self.b
-            .ins()
-            .load(I64, MemFlagsData::trusted(), self.args, off)
+    fn ld(&mut self, off: Field) -> IrValue {
+        off.load(self.b, MemFlagsData::trusted(), self.args)
     }
 
-    fn st(&mut self, v: IrValue, off: i32) {
-        self.b
-            .ins()
-            .store(MemFlagsData::trusted(), v, self.args, off);
+    fn st(&mut self, v: IrValue, off: Field) {
+        off.store(self.b, MemFlagsData::trusted(), v, self.args);
     }
 
     fn reg(&mut self, r: u8) -> IrValue {
@@ -1011,6 +1003,20 @@ fn run(
 mod tests {
     use super::*;
     use crate::leaf::leaf_of_body;
+
+    #[test]
+    fn the_loop_function_has_the_signature_the_lowering_assumes() {
+        use cranelift_codegen::ir::types::I32;
+        let s = <LeafFn as AbiFn>::shape();
+        // The block of arguments; the status.
+        assert_eq!(s.params(), &[I64]);
+        assert_eq!(
+            s.signature(cranelift_codegen::isa::CallConv::SystemV)
+                .returns[0]
+                .value_type,
+            I32
+        );
+    }
 
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum L {
