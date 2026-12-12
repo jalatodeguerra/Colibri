@@ -8,6 +8,9 @@
 //! [`POLL`]): a resize is told that long after it happened, at most, and two sizes between two
 //! looks are one resize.
 
+// Unsafe by nature: the console API, each block says why it is sound.
+#![allow(unsafe_code)]
+
 use std::os::windows::io::AsRawHandle;
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;

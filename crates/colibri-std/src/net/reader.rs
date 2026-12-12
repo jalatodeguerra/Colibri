@@ -1,3 +1,5 @@
+// `Recv` is an `unsafe trait`: the reader takes the bytes it says it wrote.
+#![allow(unsafe_code)]
 use std::io;
 use std::mem::MaybeUninit;
 use std::net::TcpStream;

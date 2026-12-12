@@ -733,6 +733,7 @@ fn local_offset_at(state: &State, unix: i64) -> i64 {
 }
 
 #[cfg(unix)]
+#[allow(unsafe_code)] // `localtime_r`
 #[allow(
     clippy::unnecessary_cast,
     clippy::useless_conversion,
@@ -760,6 +761,7 @@ fn system_offset(unix: i64) -> i64 {
 /// times are read as `FILETIME`s (100 ns ticks since 1601) so that no calendar arithmetic is
 /// needed here.
 #[cfg(windows)]
+#[allow(unsafe_code)] // `SystemTimeToTzSpecificLocalTime` and its conversions
 fn system_offset(unix: i64) -> i64 {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows_sys::Win32::System::Time::{
@@ -1103,6 +1105,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
 }
 
 #[cfg(test)]
+#[allow(unsafe_code)] // the Windows zone-information tests
 mod tests {
     use super::*;
 

@@ -149,6 +149,7 @@ impl AsRawSocket for Transport {
 // SAFETY: a plain connection delegates to the `Recv` of the stream, which writes the bytes it
 // returns the count of; a TLS one copies the `n` bytes it returns the count of into the start
 // of `buf` (each through `MaybeUninit::write`) and never returns more than `buf.len()`.
+#[allow(unsafe_code)]
 unsafe impl Recv for &Transport {
     fn recv(&mut self, buf: &mut [MaybeUninit<u8>]) -> io::Result<usize> {
         let Some(session) = self.tls() else {

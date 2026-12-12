@@ -29,6 +29,9 @@
 //! text a program writes is passed on unchanged, so what `cmd` writes ends its lines with
 //! `\r\n`.
 
+// Unsafe by nature: process groups, signals, `waitid`, `pre_exec` and the console handler.
+#![allow(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;

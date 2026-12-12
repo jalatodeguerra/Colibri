@@ -1,3 +1,6 @@
+// The tests implement `Recv`, which is an `unsafe trait`.
+#![allow(unsafe_code)]
+
 use std::io::{self, Error, ErrorKind, Read, Write};
 use std::mem::MaybeUninit;
 use std::net::{SocketAddr, TcpListener, TcpStream};

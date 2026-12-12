@@ -137,6 +137,7 @@ fn is_connected(sock: &Socket) -> io::Result<bool> {
 /// project confirmed on the refused-connect tests. A socket that is not connected may also make
 /// the call fail with `WSAENOTCONN`, which means "not yet" as well, and is no error of the connect.
 #[cfg(windows)]
+#[allow(unsafe_code)] // `getsockopt`
 fn is_connected(sock: &Socket) -> io::Result<bool> {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{

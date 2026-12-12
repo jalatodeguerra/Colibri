@@ -21,6 +21,7 @@ const BACKLOG: i32 = 1024;
 /// not even by naming one specific address (`127.0.0.1:P` while `0.0.0.0:P` is held) and not
 /// with `SO_REUSEADDR`. `socket2` has no call for it.
 #[cfg(windows)]
+#[allow(unsafe_code)] // `setsockopt`
 fn set_exclusive_addr_use(sock: &Socket) -> io::Result<()> {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{
