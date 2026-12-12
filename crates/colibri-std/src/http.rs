@@ -347,13 +347,25 @@ impl Agents {
     /// `direct`. All follow redirects with ureq's own rules; `direct` can only reach the machine
     /// itself (see [`LoopbackOnly`]), and `no_loopback` refuses it (see [`NoLoopback`]).
     fn new(proxy: Option<ureq::Proxy>) -> Agents {
+        Agents::with_roots(proxy, None)
+    }
+
+    /// Like `new`, trusting `roots` when it is given (and not the built-in list).
+    fn with_roots(proxy: Option<ureq::Proxy>, roots: Option<ureq::tls::RootCerts>) -> Agents {
         let config = |proxy| {
-            ureq::Agent::config_builder()
+            let mut builder = ureq::Agent::config_builder()
                 .timeout_global(None)
                 // A 404 is a response, not a failure.
                 .http_status_as_error(false)
-                .proxy(proxy)
-                .build()
+                .proxy(proxy);
+            if let Some(roots) = &roots {
+                builder = builder.tls_config(
+                    ureq::tls::TlsConfig::builder()
+                        .root_certs(roots.clone())
+                        .build(),
+                );
+            }
+            builder.build()
         };
         Agents {
             proxied: config(proxy.clone()).into(),
@@ -1243,7 +1255,7 @@ impl HostType for Body {
 /// read by a thread of its own.
 fn run_stream_with_cfg(
     cx: &mut Ctx,
-    proxy_env: ProxyEnv,
+    (proxy_env, roots): (ProxyEnv, Option<ureq::tls::RootCerts>),
     cfg: RequestCfg,
     method: &str,
     url: &str,
@@ -1257,7 +1269,7 @@ fn run_stream_with_cfg(
     // An agent of its own: shutting it down on `close` or drop is what lets the connection go
     // while the server is silent.
     let opened = cx.run_async(move || {
-        let own = Agents::new(proxy_env.to_proxy());
+        let own = Agents::with_roots(proxy_env.to_proxy(), roots);
         open_with(&own, cfg, &m, &u, &h, body)
     })?;
     let headroom = cx.memory_headroom();
@@ -1300,7 +1312,7 @@ fn run_stream(
         .map_or(Some(DEFAULT_TIMEOUT), |s| s.timeout);
     run_stream_with_cfg(
         cx,
-        proxy_env,
+        (proxy_env, None),
         RequestCfg::with_timeout(timeout),
         method,
         url,
@@ -1369,6 +1381,8 @@ struct ClientConfig {
     max_redirects: u32,
     max_bytes: u64,
     allow_loopback: bool,
+    /// The roots `https` is checked against instead of the built-in list (`set_roots`).
+    roots: Option<ureq::tls::RootCerts>,
     agents: Option<(ProxyEnv, Agents)>,
 }
 
@@ -1381,6 +1395,7 @@ impl Default for ClientConfig {
             max_redirects: 10,
             max_bytes: MAX_BODY,
             allow_loopback: true,
+            roots: None,
             agents: None,
         }
     }
@@ -1396,6 +1411,42 @@ impl Client {
         Client {
             inner: Mutex::new(ClientConfig::default()),
         }
+    }
+
+    /// The roots of `set_roots`, for a request that makes its own agent.
+    fn roots(&self) -> Option<ureq::tls::RootCerts> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .roots
+            .clone()
+    }
+
+    /// Trusts only the certificates of `pem` for `https`, or the built-in list again when `pem`
+    /// has none (and says nothing but whitespace).
+    fn set_roots(&self, pem: &str) -> Result<(), TypedError> {
+        let mut certs = Vec::new();
+        for item in ureq::tls::parse_pem(pem.as_bytes()) {
+            match item {
+                Ok(ureq::tls::PemItem::Certificate(cert)) => certs.push(cert),
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(Kind::Tls.error(format!(
+                        "http.Client.set_roots: the PEM text is not valid: {e}"
+                    )));
+                }
+            }
+        }
+        if certs.is_empty() && !pem.trim().is_empty() {
+            return Err(Kind::Tls.error(
+                "http.Client.set_roots: the PEM text has no certificate (expected `-----BEGIN CERTIFICATE-----`)",
+            ));
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.roots = (!certs.is_empty()).then(|| ureq::tls::RootCerts::new_with_certs(&certs));
+        // The pool holds connections that were checked against the old roots.
+        inner.agents = None;
+        Ok(())
     }
 
     fn snapshot_for_request(
@@ -1422,7 +1473,7 @@ impl Client {
             let built = match &inner.agents {
                 Some((cached_env, agents)) if *cached_env == proxy_env => agents.clone(),
                 _ => {
-                    let built = Agents::new(proxy_env.to_proxy());
+                    let built = Agents::with_roots(proxy_env.to_proxy(), inner.roots.clone());
                     inner.agents = Some((proxy_env.clone(), built.clone()));
                     built
                 }
@@ -1498,8 +1549,9 @@ impl Client {
     ) -> Result<StreamResponse, TypedError> {
         let (proxy_env, _, cfg, url, headers) =
             self.snapshot_for_request(cx, path_or_url, &opts.headers, opts.timeout, false);
+        let roots = self.roots();
         let body = (!opts.body.is_empty()).then(|| opts.body.as_bytes().to_vec());
-        run_stream_with_cfg(cx, proxy_env, cfg, method, &url, &headers, body)
+        run_stream_with_cfg(cx, (proxy_env, roots), cfg, method, &url, &headers, body)
     }
 }
 
@@ -1572,6 +1624,12 @@ impl HostType for Client {
             },
         )
         .no_await();
+        // Trusts only the certificates of `pem` for `https`, in place of the built-in list: for a
+        // server whose certificate is from a private authority. Whitespace gives the built-in
+        // list back.
+        d.method("set_roots", ["pem"], |this: &Client, pem: String| {
+            this.set_roots(&pem)
+        });
         d.method("set_allow_loopback", ["on"], |this: &Client, on: bool| {
             let mut inner = this.inner.lock().unwrap_or_else(PoisonError::into_inner);
             inner.allow_loopback = on;

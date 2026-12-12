@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use socket2::SockRef;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
-use colibri_runtime::{Bytes, Ctx, HostType, TypeBuilder, TypedError};
+use colibri_runtime::{Bytes, Ctx, HostType, Ref, TypeBuilder, TypedError};
 
 use super::addr::loopback_for;
 use super::error::{Kind, fail, sent_note, write_failure};
@@ -17,6 +17,9 @@ use super::reader::{
     MAX_DELIM, MAX_EXACT, MAX_LINE, Probe, Reader, bad_count, count_of_bytes, delim_probe,
     line_probe, take_line, take_until,
 };
+use super::tls;
+use super::tls_api::{TlsClient, TlsServer};
+use super::transport::{Step, Transport};
 use super::turn::{
     Burst, Ended, Handle, Limit, Slots, Stop, Ticket, Turns, Wait, Waits, give_way, lock_slots,
 };
@@ -247,7 +250,7 @@ pub(super) fn finish_connect(
 // ---- connections ----
 
 pub(super) struct Shared {
-    pub(super) sock: Handle<TcpStream>,
+    pub(super) sock: Handle<Transport>,
     closed: AtomicBool,
     /// A write stopped with some of its data sent and some not: the stream is out of step, and
     /// every later write fails (`BrokenPipe`). Reads are not affected.
@@ -267,6 +270,8 @@ pub(super) struct Shared {
     pub(super) reader: Mutex<Reader>,
     pub(super) reads: Arc<Turns>,
     pub(super) writes: Arc<Turns>,
+    /// The gate of the TLS handshake: one call at a time drives it (see `ensure_handshake`).
+    hs: Arc<Turns>,
     /// The waits that are armed with the poller for this connection, so that `close` can end them.
     slots: Arc<Mutex<Slots>>,
     /// How much the connection has done on the interpreter thread since a call on it suspended.
@@ -282,6 +287,7 @@ impl Drop for Shared {
     fn drop(&mut self) {
         self.reads.wake();
         self.writes.wake();
+        self.hs.wake();
     }
 }
 
@@ -303,7 +309,7 @@ impl Conn {
             .map_or_else(|_| "unknown".to_string(), |a| a.to_string());
         Conn {
             sh: Arc::new(Shared {
-                sock: Handle::new(stream),
+                sock: Handle::new(Transport::plain(stream)),
                 closed: AtomicBool::new(false),
                 write_broken: AtomicBool::new(false),
                 shutdown_scheduled: AtomicBool::new(false),
@@ -314,12 +320,27 @@ impl Conn {
                 reader: Mutex::new(Reader::new()),
                 reads: Turns::new(),
                 writes: Turns::new(),
+                hs: Turns::new(),
                 slots: Arc::new(Mutex::new(Slots::default())),
                 burst: Burst::default(),
                 local,
                 peer,
             }),
         }
+    }
+}
+
+impl Conn {
+    /// A connection that runs TLS from the first byte, as the server (an accepted socket). The
+    /// handshake is not driven here: the first read, write or `handshake` call does it, in the
+    /// coroutine of the connection.
+    pub(super) fn with_tls(stream: TcpStream, session: tls::Session) -> Conn {
+        let conn = Conn::new(stream);
+        if let Some(sock) = conn.sh.sock.get() {
+            let started = sock.start_tls(session);
+            debug_assert!(started, "a new connection runs no TLS yet");
+        }
+        conn
     }
 }
 
@@ -429,6 +450,8 @@ impl Shared {
         let action = "read from";
         let _end = EndCall(self);
         self.await_turn(cx, &ticket, limit, action)?;
+        // A read that has what it needs buffered returns at once and never gets here; one that
+        // goes to the socket first sees to it that a TLS handshake is over.
         let mut tried = false;
         // After the deadline came one more try is made (data that arrived at the last moment is
         // not a timeout), and only then does the call time out.
@@ -453,6 +476,7 @@ impl Shared {
                 return Err(self.timeout_error(limit, action, None));
             }
             owed = false;
+            self.ensure_handshake(cx, limit)?;
             let Some(sock) = self.sock.get() else {
                 return Err(self.closed_error(action, None));
             };
@@ -488,7 +512,13 @@ impl Shared {
                         give_way(cx);
                     }
                 }
-                Ok(Err(e)) if e.kind() == ErrorKind::Interrupted => {}
+                // Also what a TLS session says after many records with no data in them (a
+                // peer can send session tickets without end): the thread goes to the others
+                // once, and the deadline and a cancel are seen, before the next try.
+                Ok(Err(e)) if e.kind() == ErrorKind::Interrupted => {
+                    drop(sock);
+                    give_way(cx);
+                }
                 Ok(Err(e)) if e.kind() == ErrorKind::WouldBlock => {
                     if final_try || limit.late() {
                         return Err(self.timeout_error(limit, action, None));
@@ -528,6 +558,7 @@ impl Shared {
             broken: &self.write_broken,
             done: 0,
             total: data.len(),
+            tls: self.is_tls(),
             ok: false,
         };
         let result = self.send_all(cx, &ticket, limit, data, &mut sent.done);
@@ -547,6 +578,7 @@ impl Shared {
         let total = data.len();
         self.wait(limit).check_open(action)?;
         self.await_turn(cx, ticket, limit, action)?;
+        self.ensure_handshake(cx, limit)?;
         if self.write_broken.load(Ordering::SeqCst) {
             return Err(Kind::BrokenPipe.error(format!(
                 "cannot write to `{}`: an earlier write stopped part way, so the stream is out of step (close the connection; reading still works)",
@@ -625,6 +657,161 @@ impl Shared {
                 }
             }
         }
+        // A TLS connection has taken the data into its session: it is sent, not just taken,
+        // before this call returns, because nothing else would send it while the program waits
+        // to read. A stop here leaves the stream out of step (see `SentGuard`), and says so.
+        self.flush_wait(cx, limit, action, Some((*done, total)))
+    }
+
+    /// A call of `close_write` that has its turn: a TLS connection first sends what it holds
+    /// and its `close_notify`, and only then is the writing end shut.
+    fn end_writing(&self, cx: &mut Ctx) -> Result<(), TypedError> {
+        if self.is_tls() {
+            let (action, limit) = ("close the writing end of", self.limit());
+            self.ensure_handshake(cx, limit)?;
+            if let Some(sock) = self.sock.get() {
+                sock.begin_close_write();
+            }
+            self.flush_wait(cx, limit, action, None)?;
+        }
+        self.shut_write()
+    }
+
+    /// Whether the connection runs TLS.
+    fn is_tls(&self) -> bool {
+        self.sock.get().is_some_and(|sock| sock.tls().is_some())
+    }
+
+    /// Sends what the TLS session still holds for the socket, waiting for the socket to be
+    /// writable as long as it takes (or until the deadline, the close, a cancel). Nothing to do
+    /// for a plain connection, and no suspension when the socket takes it all.
+    fn flush_wait(
+        &self,
+        cx: &mut Ctx,
+        limit: Limit,
+        action: &str,
+        sent: Option<(usize, usize)>,
+    ) -> Result<(), TypedError> {
+        let mut final_try = false;
+        loop {
+            let Some(sock) = self.sock.get() else {
+                return Err(self.closed_error(action, sent));
+            };
+            match sock.flush_out() {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if final_try {
+                        return Err(self.timeout_error(limit, action, sent));
+                    }
+                    match self.wait_ready(cx, sock, poll::Dir::Write, limit, action, sent)? {
+                        Ended::Ready => {}
+                        Ended::TimedOut => final_try = true,
+                        Ended::Closed => return Err(self.closed_error(action, sent)),
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => {
+                    if self.closed.load(Ordering::SeqCst) {
+                        return Err(self.closed_error(action, sent));
+                    }
+                    let (kind, message) = write_failure(action, &self.peer, &e);
+                    return Err(kind.error(format!("{message}{}", sent_note(sent))));
+                }
+            }
+        }
+    }
+
+    /// Sees to it that the TLS handshake of this connection is over before a read or write goes
+    /// on, driving it itself when no other call does. Only one call drives it at a time (the
+    /// others wait at the gate `hs`): the handshake waits for the socket in both directions,
+    /// and the poller takes one wait for each direction of a socket, so two calls that both
+    /// waited for "readable" would collide. A plain connection, and one whose handshake is done,
+    /// pass at once.
+    pub(super) fn ensure_handshake(&self, cx: &mut Ctx, limit: Limit) -> Result<(), TypedError> {
+        let action = "complete the TLS handshake with";
+        match self.sock.get() {
+            Some(sock) if !sock.handshake_done() => {}
+            _ => return Ok(()),
+        }
+        let ticket = self.hs.ticket();
+        self.await_turn(cx, &ticket, limit, action)?;
+        self.drive_handshake(cx, limit)
+    }
+
+    /// Drives the handshake until it is over. The caller holds the gate.
+    fn drive_handshake(&self, cx: &mut Ctx, limit: Limit) -> Result<(), TypedError> {
+        let action = "complete the TLS handshake with";
+        let mut final_try = false;
+        loop {
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(self.closed_error(action, None));
+            }
+            let Some(sock) = self.sock.get() else {
+                return Err(self.closed_error(action, None));
+            };
+            let dir = match sock.handshake_step() {
+                Ok(Step::Done) => return Ok(()),
+                Ok(Step::NeedRead) => poll::Dir::Read,
+                Ok(Step::NeedWrite) => poll::Dir::Write,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    if self.closed.load(Ordering::SeqCst) {
+                        return Err(self.closed_error(action, None));
+                    }
+                    return Err(fail(action, &self.peer, &e));
+                }
+            };
+            if final_try {
+                return Err(self.timeout_error(limit, action, None));
+            }
+            match self.wait_ready(cx, sock, dir, limit, action, None)? {
+                Ended::Ready => {}
+                Ended::TimedOut => final_try = true,
+                Ended::Closed => return Err(self.closed_error(action, None)),
+            }
+        }
+    }
+
+    /// Starts TLS on this connection and, when `wait`, completes the handshake. Only a
+    /// connection that is quiet can take it: no unread bytes (they would be plaintext of the
+    /// old protocol, or bytes of the handshake), no read or write in flight, not TLS already.
+    pub(super) fn start_tls(
+        &self,
+        cx: &mut Ctx,
+        session: tls::Session,
+        wait: bool,
+    ) -> Result<(), TypedError> {
+        let action = "start TLS on";
+        self.wait(Limit::NONE).check_open(action)?;
+        {
+            let (Some(_reading), Some(_writing)) =
+                (self.reads.immediate(), self.writes.immediate())
+            else {
+                return Err(Kind::Other.error(format!(
+                    "cannot {action} `{}`: a read or a write of this connection is still waiting (start TLS between two requests, when nothing else uses the connection)",
+                    self.peer
+                )));
+            };
+            if !self.lock_reader().available().is_empty() {
+                return Err(Kind::Other.error(format!(
+                    "cannot {action} `{}`: bytes were read from it and not taken yet (read the whole answer to the command that starts TLS first)",
+                    self.peer
+                )));
+            }
+            let Some(sock) = self.sock.get() else {
+                return Err(self.closed_error(action, None));
+            };
+            if !sock.start_tls(session) {
+                return Err(Kind::Other.error(format!(
+                    "cannot {action} `{}`: it runs TLS already",
+                    self.peer
+                )));
+            }
+        }
+        if wait {
+            let limit = self.limit();
+            self.ensure_handshake(cx, limit)?;
+        }
         Ok(())
     }
 
@@ -658,6 +845,9 @@ impl Shared {
         let action = "close the writing end of";
         self.wait(Limit::NONE).check_open(action)?;
         if let Some(sock) = self.sock.get() {
+            // TLS: `close_notify` first, and one try to send it (`close_write` waits for it).
+            sock.begin_close_write();
+            let _ = sock.flush_out();
             match sock.shutdown(Shutdown::Write) {
                 Ok(()) => {}
                 // The peer is gone already: there is nothing left to tell it.
@@ -679,7 +869,7 @@ impl Shared {
             return;
         }
         if let Some(sock) = self.sock.take() {
-            let _ = sock.shutdown(Shutdown::Both);
+            sock.close();
         }
         let cells = {
             let mut slots = lock_slots(&self.slots);
@@ -693,6 +883,7 @@ impl Shared {
         let panic = poll::fire_all(cells);
         self.reads.wake();
         self.writes.wake();
+        self.hs.wake();
         if let Some(panic) = panic {
             std::panic::resume_unwind(panic);
         }
@@ -716,12 +907,16 @@ struct SentGuard<'a> {
     broken: &'a AtomicBool,
     done: usize,
     total: usize,
+    /// A TLS connection counts as done what its session took, and sends it at the end of the
+    /// call: one that stops after taking it all (the last send ran out of time, was cancelled)
+    /// has sent part of it, and the rest goes out ahead of the next write.
+    tls: bool,
     ok: bool,
 }
 
 impl Drop for SentGuard<'_> {
     fn drop(&mut self) {
-        if !self.ok && self.done > 0 && self.done < self.total {
+        if !self.ok && self.done > 0 && (self.done < self.total || self.tls) {
             self.broken.store(true, Ordering::SeqCst);
         }
     }
@@ -919,7 +1114,7 @@ impl HostType for Conn {
             sh.begin_call(cx);
             sh.wait(Limit::NONE).check_open(action)?;
             if let Some(_turn) = sh.writes.immediate() {
-                return sh.shut_write();
+                return sh.end_writing(cx);
             }
             if !cx.can_suspend() {
                 // A hook or callback cannot wait for the writes ahead (they are sent by the
@@ -934,8 +1129,49 @@ impl HostType for Conn {
             // Whether the writes before it were sent whole, cut short or failed, the writing end
             // is shut: it is the one way left to tell the peer that no more comes (a cut write
             // left a half message, which the peer should not wait on).
-            sh.shut_write()
+            sh.end_writing(cx)
         });
+        // The same call for a TLS connection: starts TLS on a connection that is open and
+        // quiet (STARTTLS), as the client of `server_name`. It returns when the handshake is
+        // over, within the connection's timeout.
+        d.method(
+            "start_tls",
+            ["server_name", "config"],
+            |cx: &mut Ctx, this: &Conn, server_name: String, config: Ref<TlsClient>| {
+                let client = config.client();
+                drop(config);
+                let session = client.session(&server_name)?;
+                this.sh.start_tls(cx, session, true)
+            },
+        );
+        // STARTTLS as the server: TLS with the certificate of `config`.
+        d.method(
+            "accept_tls",
+            ["config"],
+            |cx: &mut Ctx, this: &Conn, config: Ref<TlsServer>| {
+                let server = config.server();
+                drop(config);
+                let session = server.session()?;
+                this.sh.start_tls(cx, session, true)
+            },
+        );
+        // Waits until the TLS handshake is over: a connection from `listen_tls` does it with
+        // its first read or write otherwise.
+        d.method("handshake", [], |cx: &mut Ctx, this: &Conn| {
+            let sh = Arc::clone(&this.sh);
+            let action = "complete the TLS handshake with";
+            sh.wait(Limit::NONE).check_open(action)?;
+            if !sh.is_tls() {
+                return Err(Kind::Other.error(format!(
+                    "cannot {action} `{}`: the connection does not run TLS (see `net.connect_tls` and `start_tls`)",
+                    sh.peer
+                )));
+            }
+            let limit = sh.limit();
+            sh.ensure_handshake(cx, limit)
+        });
+        // Whether the connection runs TLS (a handshake that is not over yet counts).
+        d.method("is_tls", [], |this: &Conn| this.sh.is_tls());
         // The most bytes `read_line` takes before its end of line; read at each look of a call.
         d.method("set_line_limit", ["bytes"], |cx: &mut Ctx, this: &Conn, bytes: i64| {
             match usize::try_from(bytes) {
@@ -1022,4 +1258,23 @@ pub(super) fn connect(
     }
     let e = first.expect("an address list is never empty");
     Err(fail("connect to", &addr, &e))
+}
+
+/// `connect` and then the TLS handshake as the client of the host in `addr` (an IP address is
+/// checked against the certificate's IP names). `timeout` limits the connect only; the
+/// handshake has no limit of its own (set one with `connect_timeout`, `set_timeout` and
+/// `start_tls`). A handshake that fails closes the connection.
+pub(super) fn connect_tls(
+    cx: &mut Ctx,
+    addr: String,
+    client: &tls::Client,
+) -> Result<Conn, TypedError> {
+    let (host, _) = super::addr::split_addr(&addr)?;
+    let session = client.session(host)?;
+    let conn = connect(cx, addr, None)?;
+    if let Err(e) = conn.sh.start_tls(cx, session, true) {
+        conn.sh.close();
+        return Err(e);
+    }
+    Ok(conn)
 }

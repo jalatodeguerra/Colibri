@@ -5,6 +5,24 @@
 //! type. Every address is `"host:port"` (`"127.0.0.1:8080"`, `"[::1]:0"`, `"localhost:9000"`);
 //! port `0` asks the system for a free port, and `addr()` says which one it picked.
 //!
+//! # TLS
+//!
+//! `net.connect_tls(addr, config)` and `net.listen_tls(addr, config)` give the same `Conn` with
+//! TLS (rustls) between it and the socket; `Conn.start_tls` and `Conn.accept_tls` upgrade a plain
+//! one (STARTTLS). A `TlsClient` (`net.tls_client()`) trusts the roots `http` trusts plus those
+//! `add_roots` is given, and `set_insecure` turns the checks off; a `TlsServer` (`tls_server`,
+//! `tls_server_files`) holds the certificate and key, and `reload` swaps them for the connections
+//! made afterwards. TLS adds no thread and no new kind of wait: the session is a state machine
+//! (`tls.rs`) that never touches the socket by itself, `transport.rs` feeds it from the same
+//! non-blocking socket, and a handshake, a read, a write or a close that needs the socket to be
+//! readable or writable waits for it with the poller like a plain call. The handshake of a
+//! connection is driven by one coroutine at a time (the `hs` turn queue of the `Conn`), the first
+//! to read or write on an accepted connection, so a silent client cannot hold up `accept`. A
+//! write returns after rustls has handed all its bytes to the socket; `close_write` sends the TLS
+//! `close_notify` before shutting the writing end. Without the `tls` feature the same names
+//! exist (`tls_off.rs`) and fail with "this build of Colibri has no TLS", so the interface does
+//! not depend on the build.
+//!
 //! # How waiting works (the same on Linux, macOS and Windows)
 //!
 //! Every socket (listener, accepted and connected streams) is non-blocking.
@@ -123,6 +141,14 @@ mod listener;
 // The poller and its wait cells, which every wait of this module is made with.
 mod poll;
 mod reader;
+// TLS: the real one with the `tls` feature, and the same names failing without it.
+#[cfg(feature = "tls")]
+mod tls;
+#[cfg(not(feature = "tls"))]
+#[path = "tls_off.rs"]
+mod tls;
+mod tls_api;
+mod transport;
 mod turn;
 
 #[cfg(test)]
@@ -133,10 +159,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use colibri_runtime::{Cap, Ctx, Error, TypedError, Vm};
+use colibri_runtime::{Cap, Ctx, Error, Ref, TypedError, Vm};
 
 use crate::fs::reason;
-use crate::needs;
+use crate::{needs, plain};
 
 #[cfg(test)]
 use addr::lookup_probe;
@@ -148,6 +174,7 @@ use turn::{Burst, Ended, Slots, Waits, poller_of, suspend};
 pub(crate) use conn::Conn;
 pub(crate) use error::Kind;
 pub(crate) use listener::Listener;
+pub(crate) use tls_api::{TlsClient, TlsServer};
 
 /// What a `connect` suspends on: it belongs to no connection or listener, so nothing closes it
 /// (the closed flag stays false) and the slot only holds the cell of its wait.
@@ -281,6 +308,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     let mut m = vm.std_module("net");
     m.register_type::<Conn>()?;
     m.register_type::<Listener>()?;
+    m.register_type::<TlsClient>()?;
+    m.register_type::<TlsServer>()?;
     // Starts listening on `addr` (`"127.0.0.1:8080"`; port 0 picks a free port).
     needs(
         Cap::Net,
@@ -311,6 +340,52 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
                 let timeout = Duration::try_from_secs_f64(seconds)
                     .unwrap_or(Duration::from_secs(u64::from(u32::MAX)));
                 conn::connect(cx, addr, Some(timeout))
+            },
+        ),
+    )?;
+    // TLS (see `tls_api`): settings are plain data (the file form reads files, so it needs `Fs`);
+    // the functions that open a socket need `Net`, as `listen` and `connect` do.
+    //
+    // Settings that trust the same roots as `http`; `add_roots` and `set_insecure` change them.
+    plain(m.register_fn_named("tls_client", [], TlsClient::new))?;
+    // The certificate chain and the private key of a TLS server, as PEM text.
+    plain(m.register_fn_named(
+        "tls_server",
+        ["cert_pem", "key_pem"],
+        |cert_pem: String, key_pem: String| TlsServer::from_pem(&cert_pem, &key_pem),
+    ))?;
+    // The same, from two files that `reload` can read again.
+    needs(
+        Cap::Fs,
+        m.register_fn_named(
+            "tls_server_files",
+            ["cert_path", "key_path"],
+            |cert_path: String, key_path: String| TlsServer::from_files(&cert_path, &key_path),
+        ),
+    )?;
+    // `connect`, then TLS as the client of the host of `addr`.
+    needs(
+        Cap::Net,
+        m.register_fn_named(
+            "connect_tls",
+            ["addr", "config"],
+            |cx: &mut Ctx, addr: String, config: Ref<TlsClient>| {
+                let client = config.client();
+                drop(config);
+                conn::connect_tls(cx, addr, &client)
+            },
+        ),
+    )?;
+    // `listen`, where every accepted connection runs TLS with the certificate of `config`.
+    needs(
+        Cap::Net,
+        m.register_fn_named(
+            "listen_tls",
+            ["addr", "config"],
+            |cx: &mut Ctx, addr: String, config: Ref<TlsServer>| {
+                let server = config.server();
+                drop(config);
+                listener::listen_tls(cx, addr, server)
             },
         ),
     )?;

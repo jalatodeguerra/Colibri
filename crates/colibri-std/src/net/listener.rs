@@ -11,6 +11,7 @@ use super::addr::resolve;
 use super::conn::{Conn, prepare};
 use super::error::{Kind, closed_error, fail, failure_as, kind_of_bind, no_thread};
 use super::poll;
+use super::tls;
 use super::turn::{Burst, Ended, Handle, Limit, Slots, Ticket, Turns, Waits, give_way, lock_slots};
 
 /// What `listen` asks the system for: connections that wait to be accepted.
@@ -92,6 +93,8 @@ pub(super) struct ListenShared {
     /// find a connection every time (a full backlog) gives the thread away like a loop of reads.
     burst: Burst,
     addr: String,
+    /// The certificate of a listener from `listen_tls`: its accepted connections run TLS.
+    tls: Option<Arc<tls::Server>>,
 }
 
 /// A listening socket, from `net.listen`.
@@ -115,7 +118,16 @@ impl Waits for ListenShared {
 }
 
 impl ListenShared {
+    #[cfg(test)]
     pub(super) fn new(sock: TcpListener, addr: String) -> Arc<ListenShared> {
+        ListenShared::with_tls(sock, addr, None)
+    }
+
+    fn with_tls(
+        sock: TcpListener,
+        addr: String,
+        tls: Option<Arc<tls::Server>>,
+    ) -> Arc<ListenShared> {
         Arc::new(ListenShared {
             sock: Handle::new(sock),
             closed: AtomicBool::new(false),
@@ -123,6 +135,7 @@ impl ListenShared {
             slots: Arc::new(Mutex::new(Slots::default())),
             burst: Burst::default(),
             addr,
+            tls,
         })
     }
 
@@ -246,7 +259,16 @@ impl HostType for Listener {
             }
             let ticket = sh.accepts.ticket();
             let stream = sh.accept_call(cx, ticket)?;
-            Ok::<Conn, TypedError>(Conn::new(stream))
+            // A TLS listener's connection starts its session here and nothing more: the
+            // handshake is done by the connection's own first call, so a client that connects
+            // and says nothing cannot hold up the accepts.
+            match &sh.tls {
+                Some(server) => match server.session() {
+                    Ok(session) => Ok(Conn::with_tls(stream, session)),
+                    Err(e) => Err(e),
+                },
+                None => Ok(Conn::new(stream)),
+            }
         });
         // Stops listening: the port is free again, and an `accept` that waits ends with
         // `Closed`. Connections already accepted are not touched; connections that still wait
@@ -258,7 +280,24 @@ impl HostType for Listener {
 
 // ---- functions ----
 
+/// `listen`, where every accepted connection runs TLS with the certificate of `server`.
+pub(super) fn listen_tls(
+    cx: &mut Ctx,
+    addr: String,
+    server: Arc<tls::Server>,
+) -> Result<Listener, TypedError> {
+    listen_with(cx, addr, Some(server))
+}
+
 pub(super) fn listen(cx: &mut Ctx, addr: String) -> Result<Listener, TypedError> {
+    listen_with(cx, addr, None)
+}
+
+fn listen_with(
+    cx: &mut Ctx,
+    addr: String,
+    tls: Option<Arc<tls::Server>>,
+) -> Result<Listener, TypedError> {
     let what = addr.clone();
     cx.try_run_async_cancellable(move |_| {
         let mut addrs = resolve(&addr)?;
@@ -274,7 +313,7 @@ pub(super) fn listen(cx: &mut Ctx, addr: String) -> Result<Listener, TypedError>
             match bound {
                 Ok((l, shown)) => {
                     return Ok(Listener {
-                        sh: ListenShared::new(l, shown),
+                        sh: ListenShared::with_tls(l, shown, tls),
                     });
                 }
                 Err(e) => first = first.or(Some(e)),

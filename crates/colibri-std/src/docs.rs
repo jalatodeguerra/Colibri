@@ -933,6 +933,10 @@ const HTTP: Table = &[
         "Controls whether requests (and redirects or DNS resolutions) may target loopback addresses (`localhost`, `127.0.0.0/8`, `::1`) and the unspecified address (`0.0.0.0`, `::`, and the legacy IPv4 spellings of them); `true` by default. With `false` a request to one of those is refused, also after a redirect and when a proxy is set. This is not protection against server-side request forgery (SSRF): it does not block private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`) or link-local addresses such as the cloud metadata address `169.254.169.254`. A program that fetches URLs chosen by someone else must check the address itself, or run where the network does not reach such hosts.",
     ),
     (
+        "Client.set_roots",
+        "Trusts only the certificates in `pem` (text with one or more `-----BEGIN CERTIFICATE-----` blocks) for `https` requests of this client, in place of the built-in list of public authorities: for a server whose certificate comes from a private authority. Text that is only whitespace gives the built-in list back. Text that is not a certificate is `Error.Tls`, and changes nothing. The calls of the module (`http.get` and the rest) always use the built-in list.",
+    ),
+    (
         "Client.get",
         "Gets `path_or_url` (joined onto `base_url` if relative) using the client's default headers, timeout and limits.",
     ),
@@ -1373,12 +1377,16 @@ const NET: Table = &[
         "`read_line` got a line that is not UTF-8 text. The line is gone from the stream.",
     ),
     (
+        "Error.Tls",
+        "The TLS part failed: the handshake, the server's certificate (unknown CA, wrong name, expired), a certificate or key that cannot be used, or a stream that ended without the peer's TLS close_notify. The message says which and what to do about it.",
+    ),
+    (
         "Error.Other",
         "Anything else, with the system's own wording.",
     ),
     (
         "Conn",
-        "A TCP connection, from `connect` or `Listener.accept`; both ends are the same type. Reads and writes wait without blocking other coroutines, and calls of one kind are served in the order they were made. A read that is cancelled has taken nothing: the bytes stay for the next read.",
+        "A TCP connection, from `connect` or `Listener.accept` (or `connect_tls` and `listen_tls`, which add TLS); both ends are the same type. Reads and writes wait without blocking other coroutines, and calls of one kind are served in the order they were made. A read that is cancelled has taken nothing: the bytes stay for the next read.",
     ),
     (
         "Conn.read",
@@ -1411,6 +1419,22 @@ const NET: Table = &[
     (
         "Conn.close_write",
         "Tells the peer that nothing more comes, after the writes made before it were sent. Reading keeps working.",
+    ),
+    (
+        "Conn.start_tls",
+        "Starts TLS as the client on a connection that is plain so far (STARTTLS: say the protocol's own greeting first), checking the server's certificate for `server_name` as `config` says, and returns when the handshake is done. Read the whole answer to the command that starts TLS first: bytes that were read from the connection and not taken yet make the call fail (they would be plain text where TLS must begin), and the connection stays plain. A failed handshake ends the connection.",
+    ),
+    (
+        "Conn.accept_tls",
+        "Starts TLS as the server on a connection that is plain so far, with the certificate of `config`, and returns when the handshake is done.",
+    ),
+    (
+        "Conn.handshake",
+        "Waits until the TLS handshake of this connection is done, or says why it failed. A connection from `connect_tls` has done it already. One from a `listen_tls` listener does it on its first read or write, so that a client that connects and says nothing holds up nothing; call this to do it now, for example to see a bad client before serving it. On a connection that does not run TLS it is an error (`Error.Other`), so that a program that meant to use TLS finds out; `is_tls` tells the two apart.",
+    ),
+    (
+        "Conn.is_tls",
+        "Whether the connection runs TLS (the handshake may still be ahead on an accepted connection).",
     ),
     (
         "Conn.set_line_limit",
@@ -1452,6 +1476,50 @@ const NET: Table = &[
     (
         "connect_timeout",
         "Like `connect`, giving up with `Error.Timeout` after `seconds`.",
+    ),
+    (
+        "TlsClient",
+        "How a TLS client checks the server: it trusts the same web roots as `http`, plus those added with `add_roots`. From `tls_client`; pass it to `connect_tls` or `Conn.start_tls`. One value can serve many connections.",
+    ),
+    (
+        "TlsClient.add_roots",
+        "Also trusts the certificates in `pem` (one or more `CERTIFICATE` blocks, such as a private CA's root), besides the web roots. Fails when the text holds no certificate. Connections already made are not affected.",
+    ),
+    (
+        "TlsClient.set_insecure",
+        "DANGEROUS. With `true`, connections made with this client accept any certificate: any name, any CA, expired ones. Anyone on the path can then read and change the traffic. Only for tests and for talking to a machine you control over a network you trust. `false` turns the checks back on.",
+    ),
+    (
+        "TlsServer",
+        "The certificate chain and private key a TLS server presents, from `tls_server` or `tls_server_files`; pass it to `listen_tls` or `Conn.accept_tls`. It can be replaced while the server runs with `reload` and `reload_pem`.",
+    ),
+    (
+        "TlsServer.reload",
+        "Reads the two files given to `tls_server_files` again. Every handshake from now on presents the new certificate, also that of a connection accepted before but not yet past its handshake; a connection past its handshake goes on with the old one. A file that is missing or does not parse, or a key that does not match the certificate, is an error and the old certificate stays in use. A server made from text has no files and fails; use `reload_pem`. The files are read with the access `tls_server_files` was called with.",
+    ),
+    (
+        "TlsServer.reload_pem",
+        "The same with PEM text: the new certificate chain and key, checked before they replace the old ones.",
+    ),
+    (
+        "tls_client",
+        "Settings for connecting with TLS: the web roots that `http` trusts and nothing else. Add a private CA with `add_roots`.",
+    ),
+    (
+        "tls_server",
+        "A server certificate from PEM text: the chain (the server's certificate first, then any intermediates) and the private key (PKCS#8, PKCS#1 or SEC1). Fails when they do not parse or the key does not match the certificate.",
+    ),
+    (
+        "tls_server_files",
+        "Like `tls_server`, reading the certificate chain and key from files (of 1 MiB at most); `TlsServer.reload` reads them again.",
+    ),
+    (
+        "connect_tls",
+        "Connects to `host:port` and does the TLS handshake as the client, checking that the certificate is valid for `host` (a name or an IP address) as `config` says. Waits without blocking other coroutines; the handshake has no time limit of its own, so use `connect_timeout` and `Conn.start_tls` with `Conn.set_timeout` where one is needed. A handshake that fails closes the connection and is `Error.Tls`.",
+    ),
+    (
+        "listen_tls",
+        "Like `listen`, with TLS on every accepted connection, using the certificate of `config`. The handshake happens on the connection's first read or write (or `Conn.handshake`), not in `accept`.",
     ),
 ];
 

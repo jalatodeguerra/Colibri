@@ -526,13 +526,29 @@ call that waits on that object with `net.Error.Closed`.
   write cannot continue in the middle of a message; reading still works.
 - Failures are a `net.Error` (`Refused`, `Timeout`, `Reset`, `BrokenPipe`, `AddrInUse`,
   `AddrNotAvailable`, `Unreachable`, `Dns`, `InvalidAddress`, `PermissionDenied`, `Closed`,
-  `UnexpectedEnd`, `LineTooLong`, `InvalidData` and `Other`). The text of each is Colibri's own
+  `UnexpectedEnd`, `LineTooLong`, `InvalidData`, `Tls` and `Other`). The text of each is Colibri's own
   and is the same on Linux, macOS and Windows; only `Other` shows the system's words.
 
 `net` needs the `net` capability, like `http`: `colibri run` grants it, and a program that embeds
 Colibri decides whether its scripts have it (`Cap::Net`).
 [`examples/scripts/kvserver`](examples/scripts/kvserver/kvserver.colibri) is a key-value server over
 a line protocol, written with `net`.
+
+**TLS.** The same `Conn` can run TLS (rustls), on the same poller: no thread for a connection.
+`net.connect_tls(addr, net.tls_client())` connects and checks the server's certificate for the
+host in `addr` against the web roots `http` trusts; `cfg.add_roots(pem)` also trusts a private CA,
+and `cfg.set_insecure(true)` turns the checking off (dangerous: for tests only).
+`net.listen_tls(addr, net.tls_server(cert_pem, key_pem)?)` accepts connections that run TLS
+(`net.tls_server_files(cert_path, key_path)` reads two files, which needs `fs`, and
+`server_config.reload()` reads them again: connections made after it present the new certificate,
+the ones open keep theirs, and a pair that does not parse or does not match leaves the old one in
+use). `Conn.start_tls(name, cfg)` and `Conn.accept_tls(cfg)` upgrade a plain connection (STARTTLS).
+`close_write` sends the TLS `close_notify`; a stream that ends without one is `Error.Tls` when the
+peer cut it, so a truncated answer is not taken for a whole one. A failed handshake, an unknown
+CA, a name that is not in the certificate, an expired certificate: each is a `net.Error.Tls` whose
+message says which. Client certificates (mutual TLS) and ALPN are not built. The TLS names exist
+in every build of `colibri-std`; without its `tls` feature (`http` implies it) they fail with "this
+build of Colibri has no TLS".
 
 ### HTTP server
 
@@ -588,7 +604,11 @@ fn main() -> Result[()] {
 - **Testing.** `httpd.test_request(..)` builds a request without a socket, so a handler or a router
   is tested as a function.
 
-What is not built: TLS (https), HTTP/2, `Upgrade` and WebSockets, and compression. `httpd` needs
+**https.** `httpd.Options { tls: some(net.tls_server_files("cert.pem", "key.pem")?) }` serves https on
+that address, plain http is unchanged without it, and `server.reload_tls()` loads a renewed
+certificate for the connections made after it.
+
+What is not built: HTTP/2, `Upgrade` and WebSockets, and compression. `httpd` needs
 the `net` and `clock` capabilities (the clock of the `Date` header; `os` implies `clock`), which `colibri run` grants.
 [`examples/scripts/notes`](examples/scripts/notes/notes.colibri) is a small JSON API with a
 router, a body, `fail`, a streamed export and a graceful stop.
@@ -1127,7 +1147,7 @@ serves and runs under node.
   panic (`panic(..)`, an index out of range, `expect`, arithmetic) is unaffected.
 - **The runner is part of `colibri`.** It is `crates/colibri-web` built for `wasm32-unknown-unknown`
   and compiled into the `colibri` of a release, gzipped (1.1 MB; the raw module would carry
-  `colibri` over its 20 MB size limit). A `colibri` built from source without it says so, and
+  `colibri` over its 20.5 MB size limit). A `colibri` built from source without it says so, and
   `--web-runner FILE` names a `colibri.wasm` (or its gzip) to use instead:
 
   ```console
@@ -1259,7 +1279,7 @@ they have.
   ordering, `@deprecated` and conditional code with `@when` and features.
 - A register bytecode VM over a typed intermediate representation, with a deterministic drop
   order. It runs programs for `colibri` and for the embedding API.
-- The embedding API, the C FFI, coroutines, the 28 std modules above (TCP sockets and an HTTP/1.1 server included),
+- The embedding API, the C FFI, coroutines, the 28 std modules above (TCP sockets with TLS and an HTTP/1.1 server included),
   `Bytes` and file handles.
 - Operator interfaces (`Add`, `Sub`, `Mul`, `Div`, `Neg`) with default type parameters, which
   let a library such as `vec` define its own arithmetic.
@@ -1273,7 +1293,7 @@ they have.
 
 **Later:**
 
-- TLS for `net` and `httpd` (https), HTTP/2, WebSockets, response compression, and UDP and Unix
+- HTTP/2, WebSockets, response compression, client certificates and ALPN for TLS, and UDP and Unix
   domain sockets in `net`: none of them is built yet.
 - Rust bindings in web builds.
 

@@ -92,6 +92,13 @@ pub struct Options {
     pub server_name: str = ""
     /// Whether handler errors, panics and timeouts are written to stderr.
     pub log_errors: bool = true
+    /// The certificate to serve https with (`net.tls_server` or `net.tls_server_files`). With
+    /// it every connection runs TLS, and only https is served on the address; without it the
+    /// server speaks plain http. The handshake of a connection is done in that connection's own
+    /// coroutine, under `header_timeout` (`idle_timeout` after a request), so a client that
+    /// connects and says nothing holds up nobody. `Server.reload_tls` (or `reload` on the
+    /// `TlsServer`) changes the certificate for the connections made after it.
+    pub tls: net.TlsServer? = none
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2248,7 +2255,10 @@ pub fn listen(addr: str, options: Options = Options {}) -> Result[Server] {
     if let some(why) = options_fault(options) {
         return err(error(why))
     }
-    let listener = net.listen(addr)?
+    let listener = match options.tls {
+        some(certificate) => net.listen_tls(addr, certificate)?
+        none              => net.listen(addr)?
+    }
     return ok(Server { listener: listener, options: options, grammar: grammar() })
 }
 
@@ -2373,6 +2383,19 @@ impl Server {
 
     /// The number of open connections.
     pub fn connections(self) -> int => self.conns.len()
+
+    /// Reads the certificate and key files again (a server whose `Options.tls` was made with
+    /// `net.tls_server_files`). Every handshake from now on presents the new certificate; a
+    /// connection past its handshake goes on with the old one. A pair that cannot be used is an `err` and leaves the
+    /// certificate in use as it was. An `err` too for a server that does not serve https.
+    pub fn reload_tls(self) -> Result[()] {
+        return match self.options.tls {
+            some(certificate) => certificate.reload()
+            none => err(
+                error("httpd: this server does not serve https (set `Options.tls`)"),
+            )
+        }
+    }
 
     /// Accepts connections and answers their requests with `handler`, until `stop`; then it
     /// returns `ok(())` once every connection has ended. An `err` if the server is already

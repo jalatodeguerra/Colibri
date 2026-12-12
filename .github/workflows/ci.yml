@@ -25,20 +25,24 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # An embedder that turns `colibri-std`'s `http` feature off (`default-features = false`) must
-      # get the standard library with no TLS: `ureq`, `rustls` and `ring` (which compiles C, so that
-      # `cargo check --target x86_64-pc-windows-msvc` fails on Linux without a Windows C toolchain)
-      # are only behind that feature. This keeps it that way.
+      # get the standard library with no TLS: `ureq`, `rustls`, the web roots and `ring` (which
+      # compiles C, so that `cargo check --target x86_64-pc-windows-msvc` fails on Linux without a
+      # Windows C toolchain) are only behind the `http` and `tls` features. This keeps it that way.
+      # `net` keeps its TLS names in that build (they fail with "no TLS"), so its interface is the
+      # same everywhere; `tls` alone (sockets with TLS, no HTTP client) must build and lint too.
       - name: colibri-std without its `http` feature
         run: |
           cargo check -p colibri-std --no-default-features
           cargo clippy -p colibri-std --no-default-features --all-targets -- -D warnings
           cargo test -p colibri-std --no-default-features --test no_http
+          cargo clippy -p colibri-std --no-default-features --features tls --all-targets -- -D warnings
+          cargo test -p colibri-std --no-default-features --features tls --test net_tls
           # `colibri-lsp` (its library API, `colibri_lsp::Analysis`) forwards the feature.
           cargo check -p colibri-lsp --no-default-features
           for crate in colibri-std colibri-lsp; do
             # Captured first: a `cargo tree` that fails must fail the step, not read as "no match".
             tree=$(cargo tree -p "$crate" --no-default-features -e normal --target all)
-            if grep -E ' (ureq|rustls[a-z-]*|ring|aws-[a-z-]+) v[0-9]' <<<"$tree"; then
+            if grep -E ' (ureq|rustls[a-z-]*|webpki[a-z-]*|ring|aws-[a-z-]+) v[0-9]' <<<"$tree"; then
               echo "::error::$crate without its http feature still depends on a TLS crate"
               exit 1
             fi
@@ -552,8 +556,10 @@ jobs:
           echo 'fn main() { print("native ok") }' > "$RUNNER_TEMP/hello.colibri"
           "target/release/colibri$EXE" run --native=always "$RUNNER_TEMP/hello.colibri"
 
-  # DESIGN §17.4: a stripped release `colibri` is under 20 MB (17 MB before the native tier, which
-  # adds about 3.3 MB; raised 2026-12-07), and a built program starts fast.
+  # DESIGN §17.4: a stripped release `colibri` is under 20.5 MB, and a built program starts fast.
+  # (17 MB before the native tier, which adds about 3.3 MB: raised to 20 MB 2026-12-07. 20 MB before
+  # TLS server support, the rustls server side and TLS in `net`, which add about 280 KB: raised to
+  # 20.5 MB 2026-12-11.)
   # The `colibri` measured is the one that ships: with the web runner inside. The runner is built
   # first (`crates/colibri-web` with `--profile web`, opt-level z, 3.6 MB) and gzipped (1.1 MB), and `COLIBRI_WEB_RUNNER` names it for
   # the build of `colibri` (`crates/colibri-cli/build.rs`); embedded raw it would not fit.
@@ -582,8 +588,8 @@ jobs:
       - name: Size gate
         run: |
           size=$(stat -c %s target/release/colibri)
-          echo "colibri (with the web runner): $size bytes (limit 20000000)"
-          test "$size" -le 20000000
+          echo "colibri (with the web runner): $size bytes (limit 20500000)"
+          test "$size" -le 20500000
       # The demo page, built by the shipped `colibri`: the runner it writes is the one that was
       # embedded, byte for byte (the gzip round trip), and the page works when served and run
       # under node (no browser): `examples/web/smoke.mjs`.

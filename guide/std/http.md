@@ -214,6 +214,14 @@ fn set_max_bytes(self, n: int)
 
 Sets the maximum response body size in bytes for buffered requests (`get`, `post`, `request`; 64 MiB at first). Larger bodies fail with `Error.TooLarge`.
 
+#### `Client.set_roots`
+
+```text
+fn set_roots(self, pem: str) -> Result[()]
+```
+
+Trusts only the certificates in `pem` (text with one or more `-----BEGIN CERTIFICATE-----` blocks) for `https` requests of this client, in place of the built-in list of public authorities: for a server whose certificate comes from a private authority. Text that is only whitespace gives the built-in list back. Text that is not a certificate is `Error.Tls`, and changes nothing. The calls of the module (`http.get` and the rest) always use the built-in list.
+
 #### `Client.set_allow_loopback`
 
 ```text

@@ -309,6 +309,7 @@ dependencies = [
  "socket2",
  "toml",
  "ureq",
+ "webpki-roots",
  "windows-sys 0.61.2",
 ]
 

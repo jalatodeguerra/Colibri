@@ -2556,3 +2556,83 @@ fn a_connection_dropped_with_a_scheduled_shutdown_leaves_nothing_behind() {
     assert!(!turns.busy());
     assert_eq!(Arc::strong_count(&turns), 1);
 }
+
+/// A TLS peer can send records that carry no data without end (TLS 1.3 session tickets, which
+/// rustls takes any number of): a read that is fed them gives the thread to the others every
+/// `QUIET_LIMIT` bytes, as a read of plain data does every `MAX_BURST`, instead of keeping it
+/// until the data comes. The server here sends 250 tickets (about 13 KB, one record: a rustls
+/// client refuses a flight of tickets over 64 KiB) before its data, and the limit of the test
+/// build is 4 KiB.
+#[cfg(feature = "tls")]
+#[test]
+fn a_tls_read_fed_records_without_data_gives_way() {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    const CA: &str = include_str!("../../tests/tls/ca.pem");
+    const CERT: &str = include_str!("../../tests/tls/server.pem");
+    const KEY: &str = include_str!("../../tests/tls/server-key.pem");
+
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let chain = CertificateDer::pem_slice_iter(CERT.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(KEY.as_bytes()).unwrap();
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .unwrap();
+        config.send_tls13_tickets = 250;
+        let (tcp, _) = l.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let conn = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+        let mut s = rustls::StreamOwned::new(conn, tcp);
+        s.write_all(b"end").unwrap();
+        s.conn.send_close_notify();
+        s.flush().unwrap();
+        // Until the client closes, so that nothing is reset.
+        let mut sink = Vec::new();
+        let _ = s.sock.read_to_end(&mut sink);
+    });
+    let tcp = TcpStream::connect(addr).unwrap();
+    prepare(&tcp).unwrap();
+    let c = Conn::new(tcp);
+    let sh = Arc::clone(&c.sh);
+    let client = super::tls::Client::new();
+    client.add_roots(CA).unwrap();
+    let session = client.session("localhost").unwrap();
+    let (got, gave_way) = with_cx(move |cx| {
+        sh.start_tls(cx, session, true).unwrap();
+        let before = give_way_probe::calls();
+        let ticket = sh.reads.ticket();
+        let got = sh
+            .read_call(
+                cx,
+                ticket,
+                Limit::NONE,
+                |r| {
+                    if r.available().len() >= 3 {
+                        Probe::Ready
+                    } else {
+                        Probe::Pending(3 - r.available().len())
+                    }
+                },
+                |r| Ok(r.take(3)),
+            )
+            .unwrap();
+        let gave_way = give_way_probe::calls() - before;
+        sh.close();
+        (got, gave_way)
+    });
+    assert_eq!(got, b"end");
+    // About 13 KB of tickets: 3 times at 4 KiB; none at all without the limit.
+    assert!(gave_way >= 2, "the read gave way {gave_way} times");
+    drop(c);
+    server.join().unwrap();
+}

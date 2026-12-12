@@ -39,6 +39,7 @@ struct Options {
     max_connections: int = 1024
     server_name: str = ""
     log_errors: bool = true
+    tls: net.TlsServer? = none
 }
 ```
 
@@ -57,6 +58,7 @@ says otherwise. `listen` is given one and refuses a negative limit, and a line l
 - `max_connections`: Open connections. At the cap the server stops accepting until one ends. An idle connection costs about 50 KiB in a release build (a debug build takes about twice that), so the default 1,024 connections take about 50 MiB, and more while requests are in flight. A handler that calls `Request.body` or `Request.text` holds up to `max_body_bytes` more for its request (10 MiB by default), which is the application's choice: the server itself never holds a body.
 - `server_name`: The `Server` header of every response; "" sends none.
 - `log_errors`: Whether handler errors, panics and timeouts are written to stderr.
+- `tls`: The certificate to serve https with (`net.tls_server` or `net.tls_server_files`). With it every connection runs TLS, and only https is served on the address; without it the server speaks plain http. The handshake of a connection is done in that connection's own coroutine, under `header_timeout` (`idle_timeout` after a request), so a client that connects and says nothing holds up nobody. `Server.reload_tls` (or `reload` on the `TlsServer`) changes the certificate for the connections made after it.
 
 ### `Failure`
 
@@ -457,6 +459,17 @@ fn connections(self) -> int
 ```
 
 The number of open connections.
+
+#### `Server.reload_tls`
+
+```text
+fn reload_tls(self) -> Result[()]
+```
+
+Reads the certificate and key files again (a server whose `Options.tls` was made with
+`net.tls_server_files`). Every handshake from now on presents the new certificate; a
+connection past its handshake goes on with the old one. A pair that cannot be used is an `err` and leaves the
+certificate in use as it was. An `err` too for a server that does not serve https.
 
 #### `Server.serve`
 
