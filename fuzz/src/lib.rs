@@ -20,6 +20,13 @@ pub const MAX_LEN: usize = 16 * 1024;
 /// The instruction budget of one entry of the `run` target.
 pub const BUDGET: u64 = 100_000;
 
+/// The most temporary threads a `run_tasks` input may make the pool start.
+pub const EXTRA_THREADS: usize = 8;
+
+/// The memory limit of the `run_tasks` target. Every thread task has a `Vm` of its own, and
+/// the limit is each one's, so a program that starts several can hold several times this.
+pub const TASK_MEMORY_LIMIT: u64 = 16 * 1024 * 1024;
+
 /// The memory limit of the `run` target.
 pub const MEMORY_LIMIT: u64 = 32 * 1024 * 1024;
 
@@ -140,6 +147,17 @@ fn std_config() -> colibri_std::StdConfig {
 /// A `Vm` with the standard library and no capability, under the budget and the memory limit,
 /// whose output (standard output and `io.eprint`) goes nowhere.
 pub fn sandbox_vm() -> colibri::Vm {
+    build_vm(None, MEMORY_LIMIT)
+}
+
+/// [`sandbox_vm`] for programs that start thread tasks: the pool lends at most [`EXTRA_THREADS`]
+/// temporary threads to tasks that wait (256 by default; each is a real thread, and a fuzzer
+/// that finds `task.run` in a loop would otherwise start them in every input).
+pub fn task_vm() -> colibri::Vm {
+    build_vm(Some(EXTRA_THREADS), TASK_MEMORY_LIMIT)
+}
+
+fn build_vm(extra_threads: Option<usize>, memory_limit: u64) -> colibri::Vm {
     // The hash of `Map` and `Set` takes a random seed per process; a fixed one makes a crash that
     // depends on where entries land replay in another process. (It takes only before the first
     // table, and keeps its value after.)
@@ -147,13 +165,17 @@ pub fn sandbox_vm() -> colibri::Vm {
     let worker = colibri_std::WorkerStd::from_config(&std_config())
         .with_clock(|| Box::new(colibri_std::ManualClock::new(1_700_000_000.0)))
         .with_stderr(|| Box::new(std::io::sink()));
-    let mut vm = colibri::Vm::builder()
+    let mut builder = colibri::Vm::builder();
+    if let Some(extra) = extra_threads {
+        builder = builder.worker_extra_cap(extra);
+    }
+    let mut vm = builder
         // Compile every function at load, not at its first call: a function the checker accepts
         // and the bytecode compiler cannot compile is a bug even where the run never calls it
         // (the compiler then panics, which libFuzzer reports).
         .compile_all_at_load(true)
         .instruction_budget(BUDGET)
-        .memory_limit(MEMORY_LIMIT)
+        .memory_limit(memory_limit)
         .stdout_shared(Box::new(std::io::sink()))
         .worker_threads(1)
         .worker_setup(move |w| {

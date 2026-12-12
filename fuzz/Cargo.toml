@@ -10,12 +10,20 @@ description = "cargo-fuzz targets for Colibri (run nightly in CI, see .github/wo
 #   cd fuzz && mkdir -p work/parse && cargo +nightly-2026-11-02 fuzz run parse work/parse seeds \
 #       -- -max_total_time=300 -timeout=10 -detect_leaks=0 -max_len=8192 -dict=colibri.dict
 #
-# and with `ASAN_OPTIONS=detect_leaks=0` in the environment (Colibri leaks reference cycles by
-# design). `seeds/` is rebuilt from the goldens by `seed.sh`; a crash lands in `artifacts/<target>/`.
+# and with `ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0` in the environment
+# (Colibri leaks reference cycles by design, and the fake stacks of threads that run coroutines stay
+# mapped; fuzz.yml says more). `seeds/` is rebuilt from the goldens by `seed.sh`; a crash lands in `artifacts/<target>/`.
+#
+# `run_tasks` starts from `seeds-run_tasks/`, and `native_diff` (which needs `--features native`
+# on `cargo fuzz`, and takes no dictionary: its input is the choices of a program generator) from
+# `seeds-native_diff/`.
 #
 # Its own workspace: this crate is built by `cargo fuzz` on a nightly toolchain, never as part
 # of the `colibri` workspace.
 [workspace]
+
+[features]
+native = ["colibri-vm/native", "colibri-vm/native-test-env"]
 
 [package.metadata]
 cargo-fuzz = true
@@ -26,6 +34,12 @@ colibri-syntax = { path = "../crates/colibri-syntax" }
 colibri-runtime = { path = "../crates/colibri-runtime", default-features = false }
 # No `http` feature: scripts have no network client, and the fuzz build needs no TLS or C code.
 colibri-std = { path = "../crates/colibri-std", default-features = false }
+
+# The native tier, for the `native_diff` target (the generator it shares with
+# `crates/colibri-vm/tests/native_diff.rs` is built on `colibri_vm::run_source_native`, which takes
+# `native_stress` under `native-test-env`). Only that target needs it: `cargo fuzz build --features
+# native native_diff`; the others are built without Cranelift.
+colibri-vm = { path = "../crates/colibri-vm" }
 
 # The VM runs coroutines on stacks of their own (`corosensei`), which AddressSanitizer reads as a
 # stack overflow unless told about each switch: this feature is the one ci.yml's
@@ -52,3 +66,18 @@ path = "fuzz_targets/run.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "run_tasks"
+path = "fuzz_targets/run_tasks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "native_diff"
+path = "fuzz_targets/native_diff.rs"
+test = false
+doc = false
+bench = false
+required-features = ["native"]

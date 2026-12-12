@@ -1,0 +1,25 @@
+// A `drop` hook cannot park, so a select in it makes the thread wait. A timeout too big for a
+// duration (more than a few hundred billion years) is an ordinary long wait, not a crash.
+class Waiter { ch: Channel[int] }
+
+impl Drop for Waiter {
+    fn drop(self) {
+        print("{task.select([self.ch], timeout: 1.0e20)}")
+    }
+}
+
+fn main() {
+    let ch = Channel[int]()
+    let sender = task.run(fn() {
+        wait(0.05)
+        ch.send(7)
+    })
+    {
+        let _w = Waiter { ch: ch }
+    }
+    let _ = sender.join()
+    print("done")
+}
+
+// expect: some((0, some(7)))
+// expect: done

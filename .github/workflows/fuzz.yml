@@ -16,6 +16,8 @@ on:
   pull_request:
     paths:
       - "fuzz/**"
+      # The generator of the `native_diff` target.
+      - "crates/colibri-vm/tests/native_gen/**"
       - ".github/workflows/fuzz.yml"
 
 env:
@@ -37,7 +39,27 @@ jobs:
       # One target's crash must not hide what the others find.
       fail-fast: false
       matrix:
-        target: [parse, check, run]
+        include:
+          - target: parse
+          - target: check
+          - target: run
+          # Programs that start thread tasks: the `run` target leaves them out.
+          - target: run_tasks
+            seeds: fuzz/seeds-run_tasks
+            max_corpus: "1000"
+          # The VM against the native tier: the input is the choices of a program generator, so its
+          # seeds are generated programs' choices, not source text. Needs the tier built in.
+          - target: native_diff
+            seeds: fuzz/seeds-native_diff
+            features: --features native
+            # About 1.5 s an input under the sanitizer (compiling with Cranelift, four runs), and
+            # libFuzzer's time limit does not cut the replay of the corpus it starts from: the 120
+            # seeds and the grown corpus (kept to `max_corpus` files) take about 8 minutes to
+            # replay, so this target gets three times the time of the others, and its slowest
+            # inputs (5 s here) more than the usual 10 s.
+            max_corpus: "200"
+            time_factor: "3"
+            timeout: "30"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -46,7 +68,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: fuzz
-          key: fuzz-${{ env.FUZZ_TOOLCHAIN }}
+          # The native tier (Cranelift) is in the build of `native_diff` only: its own cache, so
+          # that the first job to save does not leave it out for the next night.
+          key: fuzz-${{ env.FUZZ_TOOLCHAIN }}-${{ matrix.features && 'native' || 'plain' }}
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
       # The corpus the nightly runs have grown, per target. The committed seeds in
@@ -58,22 +82,36 @@ jobs:
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
           restore-keys: fuzz-corpus-${{ matrix.target }}-
       - name: Build
-        run: cargo fuzz build --fuzz-dir fuzz ${{ matrix.target }}
+        run: cargo fuzz build --fuzz-dir fuzz ${{ matrix.features }} ${{ matrix.target }}
       - name: Fuzz
         id: fuzz
         env:
+          TARGET: ${{ matrix.target }}
+          SEEDS: ${{ matrix.seeds || 'fuzz/seeds' }}
+          MAX_CORPUS: ${{ matrix.max_corpus }}
+          TIME_FACTOR: ${{ matrix.time_factor || '1' }}
+          TIMEOUT: ${{ matrix.timeout || '10' }}
           # 5 minutes a night; a pull request replays the seeds once instead (`-runs=` over the
           # corpus, no new inputs).
           SECONDS_PER_TARGET: ${{ github.event.inputs.seconds || '300' }}
           # LeakSanitizer also runs when the process exits, and `-detect_leaks=0` below does not
-          # stop that one: see the note on leaks below.
-          ASAN_OPTIONS: detect_leaks=0
+          # stop that one: see the note on leaks below. No fake stacks, as in ci.yml's sanitizer
+          # jobs: the VM switches stacks (`corosensei`), and the fake stack of each pool thread
+          # (64 MiB of stack) stays mapped after the thread ends, so `run_tasks`, which starts a
+          # pool per input, grew by about 10 MB an input (3 GB after 7,700 inputs; 1 GB with this).
+          ASAN_OPTIONS: detect_leaks=0:detect_stack_use_after_return=0
         run: |
-          mkdir -p "fuzz/work/${{ matrix.target }}"
+          mkdir -p "fuzz/work/${TARGET}"
+          if [ -n "$MAX_CORPUS" ]; then
+            find "fuzz/work/${TARGET}" -type f | shuf | tail -n +"$((MAX_CORPUS + 1))" | xargs -r rm -f
+          fi
+          # The dictionary is Colibri's words: no use to a target whose input is not text.
+          dict="-dict=fuzz/colibri.dict"
+          if [ "$TARGET" = native_diff ]; then dict=""; fi
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             limit="-runs=0"
           else
-            limit="-max_total_time=${SECONDS_PER_TARGET}"
+            limit="-max_total_time=$((SECONDS_PER_TARGET * TIME_FACTOR))"
           fi
           # `-timeout` is per input, in seconds: a hang is a crash. `-rss_limit_mb` stops a runaway
           # allocation before the runner does. `-detect_leaks=0`: Colibri counts references, so a
@@ -81,9 +119,10 @@ jobs:
           # `track_leaks`), and LeakSanitizer would report every such input. The first corpus
           # directory is the one that gets the new inputs.
           # `setarch -R` (no address space randomisation), as in ci.yml's sanitizer jobs.
-          setarch x86_64 -R cargo fuzz run --fuzz-dir fuzz ${{ matrix.target }} \
-            "fuzz/work/${{ matrix.target }}" fuzz/seeds \
-            -- $limit -timeout=10 -rss_limit_mb=2048 -detect_leaks=0 -max_len=8192 -dict=fuzz/colibri.dict
+          # shellcheck disable=SC2086
+          setarch x86_64 -R cargo fuzz run --fuzz-dir fuzz ${{ matrix.features }} "$TARGET" \
+            "fuzz/work/${TARGET}" "$SEEDS" \
+            -- $limit -timeout="$TIMEOUT" -rss_limit_mb=2048 -detect_leaks=0 -max_len=8192 $dict
       # A failing input is the whole point of the run: upload it, even though the job fails.
       - name: Upload the crashing input
         if: failure() && steps.fuzz.outcome == 'failure'
