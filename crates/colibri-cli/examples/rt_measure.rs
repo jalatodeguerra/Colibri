@@ -56,7 +56,8 @@ fn record(size: usize) {
 }
 
 fn record_free() {
-    if ARMED.try_with(Cell::get) == Ok(true) {
+    // Not the frees of `record`'s own backtrace capture.
+    if ARMED.try_with(Cell::get) == Ok(true) && IN_HOOK.try_with(Cell::get) == Ok(false) {
         let _ = FREES.try_with(|c| c.set(c.get() + 1));
     }
 }
@@ -438,6 +439,10 @@ thread_local! {
 /// the marks show what the Rust allocator cannot: the registration of the destructor.
 fn tls_control() {
     std::thread::spawn(|| {
+        // The harness's own thread-locals first: `LOG` has a destructor too, and its
+        // registration must not land between the marks of the first touch measured.
+        FREES.with(|c| c.set(0));
+        LOG.with(|l| l.borrow_mut().clear());
         for (name, touch) in [
             (
                 "const Cell, no destructor",
