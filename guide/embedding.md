@@ -96,6 +96,10 @@ class reuse their buffers, as does a `Handle<T>` argument. A host that calls int
 real-time thread (audio, a game loop) can pass numbers, `bool`s and handles and measure no
 allocation. Strings, `Vec`s and the other heap values still allocate where a copy is made, and
 so does the native tier (`VmBuilder::native`) when it compiles code that has become hot.
+Inside the script, a passing `assert` or `assert_eq`, `compare`, `ptr` reads and writes of numbers,
+a unit variant of an enum (`Color.Red`), the `none` of a failed `checked_add` (and the other
+`checked_*`), and a `for mut` loop over a list also allocate nothing once they have run a few
+times. A `checked_*` that succeeds still allocates its `some(n)`.
 
 What the script prints goes to the process's standard output unless the builder is given somewhere
 else to write. `colibri::SharedBuffer` collects it, which is how a test checks it:
