@@ -15,7 +15,9 @@
 //! cover); on a target where it must be built, its absence is a failure.
 //!
 //! The harness does not use the `COLIBRI_TEST_NATIVE` hook: each pass names its mode, so a run
-//! under that variable measures the same two passes.
+//! under that variable measures the same two passes. Under `COLIBRI_TEST_NATIVE_STRESS` (native
+//! code leaves every n instructions) the counts are checked, and whether native code ran each
+//! row's loop is not (see `exit_stress`).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -173,6 +175,18 @@ fn ran_native(m: &Measured) -> bool {
     })
 }
 
+/// Whether the test hook `COLIBRI_TEST_NATIVE_STRESS` (read with `native-test-env`) makes native
+/// code leave every few instructions: then every row's native statistics show exits by the
+/// thousand, and which code ran the loop cannot be told. The counts are still checked (an exit
+/// must not allocate either).
+fn exit_stress() -> bool {
+    cfg!(feature = "native-test-env")
+        && std::env::var("COLIBRI_TEST_NATIVE_STRESS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|n| n > 0)
+}
+
 /// The protocol: load, `main`, three warm-up calls, one counted call.
 fn measure(row: &Row, mode: NativeMode) -> Result<Measured, String> {
     let mut vm = Vm::builder().native(mode).build();
@@ -213,7 +227,7 @@ fn measure(row: &Row, mode: NativeMode) -> Result<Measured, String> {
         frees,
         native,
     };
-    if mode == NativeMode::Always {
+    if mode == NativeMode::Always && !exit_stress() {
         let ran = ran_native(&m);
         if row.native_declined && ran {
             return Err(format!(
