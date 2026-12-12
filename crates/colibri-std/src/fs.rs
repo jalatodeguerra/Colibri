@@ -254,6 +254,39 @@ pub(crate) fn reserve_file_up_to(cx: &mut Ctx, path: &str, n: u64) {
     }
 }
 
+/// How many bytes a whole-file read takes from the file at a time, between two asks of the
+/// memory limit.
+const READ_CHUNK: u64 = 64 * 1024;
+
+/// Reads the whole file at `path`. The size the file says it has is asked of the memory limit
+/// first ([`reserve_file`]); the file may be longer than it says, or have no length at all (a
+/// device, a pipe), so the limit is asked again as the bytes arrive, and the steps they cost
+/// are charged to the budget: a read that never ends is stopped by the limit, the budget or a
+/// cancel, not by the end of the memory.
+pub(crate) fn read_whole(cx: &mut Ctx, path: &str) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    reserve_file(cx, path);
+    let mut file = std::fs::File::open(path)?;
+    let mut out = Vec::new();
+    loop {
+        let before = out.len();
+        (&mut file).take(READ_CHUNK).read_to_end(&mut out)?;
+        let got = out.len() - before;
+        if got == 0 {
+            return Ok(out);
+        }
+        cx.charge_steps(got / 64);
+        // The copy that becomes the script's value comes on top of these bytes.
+        cx.reserve_memory(out.len());
+    }
+}
+
+/// [`read_whole`] as text.
+pub(crate) fn read_whole_text(cx: &mut Ctx, path: &str) -> std::io::Result<String> {
+    String::from_utf8(read_whole(cx, path)?)
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "not valid UTF-8"))
+}
+
 /// Windows' "a required privilege is not held": what `CreateSymbolicLink` answers an account
 /// that may not make links (no administrator rights, Developer Mode off).
 const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
@@ -516,12 +549,10 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     // coroutine that calls one does not give the others a turn. Streaming and non-blocking
     // file I/O is what `fs.File` is for.
     fs_fn!("read", ["path"], |cx: &mut Ctx, path: String| {
-        reserve_file(cx, &path);
-        std::fs::read_to_string(&path).map_err(|e| fail("read", &path, &e))
+        read_whole_text(cx, &path).map_err(|e| fail("read", &path, &e))
     });
     fs_fn!("read_bytes", ["path"], |cx: &mut Ctx, path: String| {
-        reserve_file(cx, &path);
-        std::fs::read(&path)
+        read_whole(cx, &path)
             .map(Bytes)
             .map_err(|e| fail("read", &path, &e))
     });

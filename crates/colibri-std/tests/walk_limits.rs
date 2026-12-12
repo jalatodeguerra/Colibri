@@ -183,3 +183,26 @@ fn small_values_encode_and_compare_as_before() {
     let mut vm = vm(Some(1_000_000));
     assert_eq!(call(&mut vm, "small").unwrap(), 11 + 7 + 1);
 }
+
+/// A file that gives bytes without end, read with only a budget: the bytes are charged to it as
+/// they arrive.
+#[cfg(unix)]
+#[test]
+fn reading_a_file_without_an_end_is_charged_to_the_budget() {
+    let mut vm = colibri::Vm::builder()
+        .stdout(Box::new(std::io::sink()))
+        .allow(colibri::Cap::Fs)
+        .instruction_budget(100_000)
+        .build();
+    colibri_std::install(&mut vm).expect("installs");
+    vm.load_source(
+        "zero.colibri",
+        "import fs\n\nfn read_zero() -> int {\n    match fs.read_bytes(\"/dev/zero\") {\n        ok(b) => return b.len()\n        err(_) => return -1\n    }\n}\n",
+    )
+    .unwrap();
+    let res = call(&mut vm, "read_zero");
+    assert!(
+        matches!(res, Err(colibri::Error::BudgetExhausted { .. })),
+        "{res:?}"
+    );
+}

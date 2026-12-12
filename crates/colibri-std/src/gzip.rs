@@ -185,8 +185,7 @@ fn io_error(action: &str, path: &str, e: &std::io::Error) -> TypedError {
 }
 
 fn read_file(cx: &mut Ctx, path: &str) -> Result<Vec<u8>, TypedError> {
-    crate::fs::reserve_file(cx, path);
-    std::fs::read(path).map_err(|e| io_error("read", path, &e))
+    crate::fs::read_whole(cx, path).map_err(|e| io_error("read", path, &e))
 }
 
 fn write_file(path: &str, data: &[u8]) -> Result<(), TypedError> {
