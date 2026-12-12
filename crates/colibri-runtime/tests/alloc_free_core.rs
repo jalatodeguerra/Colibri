@@ -372,3 +372,56 @@ fn a_failed_checked_operation_allocates_nothing() {
         assert_eq!(f.call(&mut vm, (10,)).unwrap(), (1..=10).sum::<i64>());
     }
 }
+
+const HOLDS: &str = r#"
+struct P { x: float }
+
+let mut xs: List[float] = [1.0, 2.0, 3.0]
+let mut m: Map[str, float] = {"a": 1.0, "b": 2.0}
+
+fn for_mut(n: int) -> int {
+    for i in 0..n {
+        for mut x in xs { x += 1.0 }
+    }
+    return n
+}
+
+fn first() -> int => int(xs[0])
+"#;
+
+#[test]
+fn a_place_hold_allocates_nothing() {
+    for mode in MODES {
+        let mut vm = vm_with(HOLDS, mode);
+        let (r, n) = steady(&mut vm, "for_mut");
+        assert_eq!(r, N);
+        assert_eq!(
+            n,
+            (0, 0),
+            "{mode:?}: allocations and frees in {N} `for mut` loops"
+        );
+        // Every pass of the loops added one to each element: 4 calls of 100 loops.
+        let first = vm.get_fn::<(), i64>("first").unwrap();
+        assert_eq!(first.call(&mut vm, ()).unwrap(), 1 + 4 * N);
+    }
+}
+
+#[test]
+fn a_hold_still_names_the_place_in_its_message() {
+    for mode in MODES {
+        let mut vm = vm_with(
+            "let mut xs: List[float] = [1.0, 2.0]\nfn bad() -> int {\n    for mut x in xs {\n        xs.push(1.0)\n    }\n    return 0\n}\n",
+            mode,
+        );
+        let e = vm
+            .get_fn::<(), i64>("bad")
+            .unwrap()
+            .call(&mut vm, ())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("`xs`") && e.contains("while an element is being updated"),
+            "{mode:?}: {e}"
+        );
+    }
+}

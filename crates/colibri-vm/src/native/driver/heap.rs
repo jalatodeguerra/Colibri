@@ -684,7 +684,7 @@ pub fn lists_are_read_and_written_by_offset(regs: *mut Value) {
         assert_eq!(list_set(hl, r(0), 0, Kind::Int, 1), None);
         assert_eq!(list_get(hl, r(0), 0, Kind::Int), Some(10));
         drop(iter);
-        let place = list.place_hold("xs");
+        let place = list.place_hold(&Rc::from("xs"));
         assert_eq!(list_set(hl, r(0), 0, Kind::Int, 1), None);
         drop(place);
         assert_eq!(list_set(hl, r(0), 0, Kind::Int, 1), Some(()));
