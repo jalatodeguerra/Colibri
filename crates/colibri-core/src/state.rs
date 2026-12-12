@@ -144,6 +144,12 @@ impl Core {
         self.none.clone()
     }
 
+    /// The shared `none`, borrowed.
+    #[inline]
+    pub fn none_ref(&self) -> &Value {
+        &self.none
+    }
+
     /// The variant `variant` of enum `ty` when it has no payload: the shared value of that
     /// variant, without an allocation after the first use of it.
     #[inline]

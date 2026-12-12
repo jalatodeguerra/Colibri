@@ -331,3 +331,44 @@ fn unit_variants_keep_their_meaning() {
         );
     }
 }
+
+const CHECKED: &str = r#"
+fn checked_none(n: int) -> int {
+    let big = 9223372036854775807
+    let small = -9223372036854775807 - 1
+    let mut c = 0
+    for i in 0..n {
+        match big.checked_add(i + 1) { some(v) => { c += v } none => { c += 1 } }
+        match small.checked_sub(i + 1) { some(v) => { c += v } none => { c += 1 } }
+        match big.checked_mul(i + 2) { some(v) => { c += v } none => { c += 1 } }
+        match i.checked_div(0) { some(v) => { c += v } none => { c += 1 } }
+    }
+    return c
+}
+
+fn checked_some(n: int) -> int {
+    let mut c = 0
+    for i in 0..n {
+        match i.checked_add(1) { some(v) => { c += v } none => { c += 1000 } }
+    }
+    return c
+}
+"#;
+
+#[test]
+fn a_failed_checked_operation_allocates_nothing() {
+    for mode in MODES {
+        let mut vm = vm_with(CHECKED, mode);
+        let (r, n) = steady(&mut vm, "checked_none");
+        assert_eq!(r, 4 * N);
+        assert_eq!(
+            n,
+            (0, 0),
+            "{mode:?}: allocations and frees in {} failed checked_* calls",
+            4 * N
+        );
+        // A `some(scalar)` is still a boxed enum value (it allocates); it works as before.
+        let f = vm.get_fn::<(i64,), i64>("checked_some").unwrap();
+        assert_eq!(f.call(&mut vm, (10,)).unwrap(), (1..=10).sum::<i64>());
+    }
+}

@@ -610,7 +610,8 @@ impl Machine {
             Intrinsic::Convert { from, to } => num::convert(*from, *to, &fiber.regs[args.start])
                 .map_err(|msg| self.panic(fiber, span, msg)),
             Intrinsic::NumMethod(m, n) => {
-                num::method(*m, *n, &fiber.regs[args]).map_err(|msg| self.panic(fiber, span, msg))
+                num::method(*m, *n, &fiber.regs[args], self.core.none_ref())
+                    .map_err(|msg| self.panic(fiber, span, msg))
             }
             _ => Err(self.internal(fiber, span, "an intrinsic the compiler does not emit")),
         }
