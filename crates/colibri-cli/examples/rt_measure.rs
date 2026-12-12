@@ -288,12 +288,17 @@ fn create(p: &Program, mode: NativeMode, all: bool, runs: usize) {
     }
 }
 
-/// `Vm` is not `Send`; this carries it to a thread for the measurement, see the module docs.
-struct Carried(Vm);
-// SAFETY: for this measurement only. The `Vm` is built and warmed on one thread, used by exactly
-// one other thread while the first waits in `join`, never dropped there, and dropped on the
-// first thread again. No two threads touch it at once, which is what makes this tolerable;
-// whether a `Vm` may do it in general is what the `SendVm` work of the design is about.
+/// `Vm` is not `Send`; this carries it to a thread for the measurement, see the module docs. It
+/// is a `ManuallyDrop` so that the `Vm` cannot be dropped on the measuring thread, not even when
+/// that thread panics (it is then leaked).
+struct Carried(std::mem::ManuallyDrop<Vm>);
+// SAFETY: for this measurement only, and not a pattern for embedders. The `Vm` is built and
+// warmed on one thread, used by exactly one other thread while the first waits in `join` (the
+// spawn and the join order every access of the second thread between the first thread's
+// accesses), never dropped on the second thread (`ManuallyDrop`), and dropped on the first
+// thread again. No two threads touch it, or anything it shares an `Rc` with, at once, which is
+// what makes this tolerable; whether a `Vm` may do it in general is what the `SendVm` work of
+// the design (8.3) is about.
 unsafe impl Send for Carried {}
 
 fn tls(p: &Program, mode: NativeMode) {
@@ -309,7 +314,7 @@ fn tls(p: &Program, mode: NativeMode) {
             ret.call(&mut vm, ()).expect("ret_list");
         }
     }
-    let carried = Carried(vm);
+    let carried = Carried(std::mem::ManuallyDrop::new(vm));
     let (vm, report) = std::thread::spawn(move || {
         let mut carried = carried;
         let mut out = Vec::new();
@@ -318,12 +323,12 @@ fn tls(p: &Program, mode: NativeMode) {
             LOG.with(|l| l.borrow_mut().clear());
             mark("start");
             ARMED.with(|c| c.set(true));
-            let r = f.call(&mut carried.0, ());
+            let r = f.call(&mut *carried.0, ());
             ARMED.with(|c| c.set(false));
             r.expect("entry");
             if let Some(ret) = &ret {
                 ARMED.with(|c| c.set(true));
-                let r = ret.call(&mut carried.0, ());
+                let r = ret.call(&mut *carried.0, ());
                 ARMED.with(|c| c.set(false));
                 assert_eq!(r.expect("ret_list").len(), 3);
             }
@@ -382,7 +387,7 @@ fn tls(p: &Program, mode: NativeMode) {
             println!("FIRST TOUCH: none (call 1 allocates no site that call 2 does not)");
         }
     }
-    drop(vm);
+    drop(std::mem::ManuallyDrop::into_inner(vm.0));
 }
 
 /// The first `max` frames of the backtrace that are in this repository, innermost first, as

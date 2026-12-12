@@ -3,7 +3,7 @@
 //! reference kernel. The Colibri side is `benchmarks/dsp/shapes.colibri`.
 //!
 //! ```text
-//! cargo run --release --example dsp_bench -p colibri-lang -- [--runs N] [--samples-only]
+//! cargo run --release --example dsp_bench -p colibri-lang -- [--runs N]
 //! ```
 //!
 //! Each shape is loaded in a fresh `Vm`, called three times to warm up (the native tier compiles
@@ -33,10 +33,12 @@ fn input() -> Vec<f64> {
     (0..SAMPLES).map(|i| 0.001 * ((i % 100) as f64)).collect()
 }
 
-/// The reference kernel: the same biquad, state in locals, in place.
-fn rust_biquad(buf: &mut [f64]) -> f64 {
-    let (b0, b1, b2, a1, a2) = (0.2f64, 0.4, 0.2, -0.5, 0.1);
-    let (mut z1, mut z2) = (0.0f64, 0.0f64);
+/// The reference kernel: the same biquad, state in locals, in place. The coefficients come in
+/// through `black_box`, as the Colibri shapes read them from an object: rustc cannot fold them
+/// into the arithmetic.
+fn rust_biquad(f: &Biquad, buf: &mut [f64]) -> f64 {
+    let (b0, b1, b2, a1, a2) = (f.b0, f.b1, f.b2, f.a1, f.a2);
+    let (mut z1, mut z2) = (f.z1, f.z2);
     for x in buf.iter_mut() {
         let xi = *x;
         let y = b0 * xi + z1;
@@ -147,8 +149,17 @@ fn rust_series(n: usize, f: &mut dyn FnMut() -> Duration) -> Series {
     series((0..n).map(|_| f()).collect())
 }
 
-/// The calls of one shape in one mode: the times, and whether native code ran.
-fn colibri_series(shape: &str, mode: NativeMode, n: usize) -> (Series, bool) {
+/// How native code took part in the timed calls of a shape: entries into native code and exits
+/// back to the interpreter, per call.
+struct NativeUse {
+    entries: f64,
+    exits: f64,
+}
+
+/// The calls of one shape in one mode: the times, and the native entries and exits of the timed
+/// calls (an entry per call is the shape's loop running natively; one per sample is a compiled
+/// callee entered from an interpreted loop; none is the interpreter).
+fn colibri_series(shape: &str, mode: NativeMode, n: usize) -> (Series, NativeUse) {
     let src = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../benchmarks/dsp/shapes.colibri"),
@@ -166,14 +177,22 @@ fn colibri_series(shape: &str, mode: NativeMode, n: usize) -> (Series, bool) {
         f.call(&mut vm, ()).expect("warm-up");
     }
     let mut runs = Vec::new();
+    let (mut entries, mut exits) = (0, 0);
     for _ in 0..n {
         reset.call(&mut vm, ()).expect("reset");
+        let before = vm.native_stats();
         let t0 = Instant::now();
         f.call(&mut vm, ()).expect("call");
         runs.push(t0.elapsed());
+        let after = vm.native_stats();
+        entries += after.entries - before.entries;
+        exits += after.exits - before.exits;
     }
-    let stats = vm.native_stats();
-    (series(runs), stats.compiled > 0 && stats.entries > 0)
+    let native = NativeUse {
+        entries: entries as f64 / n as f64,
+        exits: exits as f64 / n as f64,
+    };
+    (series(runs), native)
 }
 
 fn main() {
@@ -191,7 +210,7 @@ fn main() {
     let rust_bq = rust_series(runs, &mut || {
         buf.copy_from_slice(&input());
         let t0 = Instant::now();
-        black_box(rust_biquad(black_box(&mut buf)));
+        black_box(rust_biquad(black_box(&bq()), black_box(&mut buf)));
         t0.elapsed()
     });
     let mut v = voice();
@@ -212,7 +231,7 @@ fn main() {
     );
 
     println!(
-        "{:<50} {:>12} {:>9} {:>12} {:>9}  native ran",
+        "{:<50} {:>12} {:>9} {:>12} {:>9}  native entries/exits per call",
         "shape", "interp ns/s", "x Rust", "Always ns/s", "x Rust"
     );
     let mut raw = Vec::new();
@@ -234,8 +253,8 @@ fn main() {
             let (on, native) = colibri_series(name, NativeMode::Always, runs);
             let (b, br) = cell(&on);
             println!(
-                "{what:<50} {a:12.1} {ar:8.1}x {b:12.1} {br:8.1}x  {}",
-                if native { "yes" } else { "NO (interpreted)" }
+                "{what:<50} {a:12.1} {ar:8.1}x {b:12.1} {br:8.1}x  {:.0}/{:.0}",
+                native.entries, native.exits
             );
             raw.push((name, "Always", on));
         } else {

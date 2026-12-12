@@ -25,8 +25,10 @@ cargo run --release --example dsp_bench -p colibri-lang -- --runs 15
 Each shape is loaded in its own `Vm` for each mode, warmed up with three calls (the native tier
 compiles on the first), then timed `--runs` times, each after an untimed `reset()` that restores
 the input and the state. The output is a table of the median in ns per sample and the ratio to
-the Rust kernel, then the raw time of every run. The last column says whether native code ran
-the shape (`NO (interpreted)` means the tier declined it and the number is the interpreter's).
+the Rust kernel, then the raw time of every run. The last column gives the native entries and exits
+per timed call in `Always`: about one entry per call is the shape's loop running natively; about
+one per sample (48,000) is a compiled callee entered from a loop the interpreter runs; none is
+the interpreter.
 
 Wall times are noisy on a shared machine: compare ratios, take the median of several runs of the
 whole program, and run it on a quiet machine before quoting a number. It is not part of the test
