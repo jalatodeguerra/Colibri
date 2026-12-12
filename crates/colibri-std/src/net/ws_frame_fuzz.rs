@@ -46,7 +46,14 @@ pub fn ws_frames(data: &[u8]) {
                 check_prefixes(&rest[..total], rules, &header);
                 let mut payload = rest[header.head_len..total].to_vec();
                 if let Some(key) = header.mask {
+                    // The word-at-a-time `mask` against the definition (RFC 6455 5.3).
+                    let naive: Vec<u8> = payload
+                        .iter()
+                        .enumerate()
+                        .map(|(i, b)| b ^ key[i % 4])
+                        .collect();
                     mask(&mut payload, key);
+                    assert_eq!(payload, naive, "mask differs from the definition");
                 }
                 check_round_trip(&header, &payload, rules);
                 if header.opcode == super::ws_frame::CLOSE {
