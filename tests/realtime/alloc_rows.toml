@@ -444,8 +444,7 @@ fn row() {
 [[row]]
 id = "convert_float_to_int"
 form = "Intrinsic: Convert (float to int)"
-status = "pending"
-fix = "M0-a (taken up there after this row found it): num::convert formats the float for its error message on every call (colibri-core num.rs, `show_float` and `show_f32` in the (Float, Int) and (F32, Int) arms); format it only when the conversion fails"
+status = "ok"
 native = "declined"
 source = '''
 fn row() {
@@ -606,8 +605,7 @@ fn row() {
 [[row]]
 id = "assert_with_a_literal_message"
 form = "assert (passing) with a literal message"
-status = "pending"
-fix = "M0-a: assert, assert_eq and compare without a Vec"
+status = "ok"
 native = "declined"
 source = '''
 fn row() {
@@ -618,8 +616,7 @@ fn row() {
 [[row]]
 id = "assert_eq_passing"
 form = "assert_eq (passing)"
-status = "pending"
-fix = "M0-a: assert, assert_eq and compare without a Vec"
+status = "ok"
 native = "declined"
 source = '''
 fn row() {
@@ -630,8 +627,7 @@ fn row() {
 [[row]]
 id = "compare_ints"
 form = "compare"
-status = "pending"
-fix = "M0-a: assert, assert_eq and compare without a Vec"
+status = "ok"
 native = "declined"
 source = '''
 fn row() {
@@ -644,8 +640,7 @@ fn row() {
 [[row]]
 id = "unit_enum_variant"
 form = "Variant construction (a unit variant) and match on it"
-status = "pending"
-fix = "M0-a: interned unit enum variants"
+status = "ok"
 source = '''
 fn row() {
     let mut c = 0
@@ -663,8 +658,7 @@ fn row() {
 [[row]]
 id = "checked_add_that_fails"
 form = "checked_* that returns none"
-status = "pending"
-fix = "M0-a: a failed checked_* returns the shared none"
+status = "ok"
 native = "declined"
 source = '''
 fn row() {
@@ -701,8 +695,7 @@ fn row() {
 [[row]]
 id = "for_mut_over_a_list_of_floats"
 form = "for mut over a List of scalars (a place hold)"
-status = "pending"
-fix = "M0-a: a place hold without Rc::from(name)"
+status = "ok"
 native = "declined"
 source = '''
 fn row() {
