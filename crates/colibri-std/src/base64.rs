@@ -71,6 +71,18 @@ fn encode(bytes: &[u8], alphabet: &Alphabet, pad: bool) -> String {
     out
 }
 
+/// The standard form with padding, for the code that needs it inside the crate (`websocket`).
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn encode_standard(bytes: &[u8]) -> String {
+    encode(bytes, STANDARD, true)
+}
+
+/// The standard form with padding, decoded: `None` when the text is not valid base64.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn decode_standard(text: &str) -> Option<Vec<u8>> {
+    decode(text, STANDARD, true).ok()
+}
+
 fn decode(text: &str, alphabet: &Alphabet, padded: bool) -> Result<Vec<u8>, String> {
     let bytes = text.as_bytes();
     let (body, pad) = {

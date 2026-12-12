@@ -54,8 +54,8 @@ says otherwise. `listen` is given one and refuses a negative limit, and a line l
 - `idle_timeout`: How long a kept-alive connection may wait for its next request: one deadline for the empty lines and the request line together (the server cannot tell when the first byte of a request arrived, so `header_timeout` starts only after the request line).
 - `body_timeout`: Each read of a body piece (at most 64 KiB, or what is left of the body, or the `max` a handler gave `Request.read`) must deliver the whole piece within this time. A client that sends a byte at a time does not extend it.
 - `write_timeout`: Each write of a response (a piece of at most 256 KiB).
-- `handler_timeout`: From the call of the handler to its `Response`; 0 is none. A handler that is out of time is cancelled (its `defer`s run, up to the first point where one would wait: the runtime abandons a `defer` that suspends while its coroutine is being cancelled, so a cleanup that does I/O is cut there) and the client gets `503 Service Unavailable` with `Connection: close`; the event is logged. A sweeper looks at most every quarter of a second while some handler runs, so the precision is that, and a server with no handler running has nothing on a timer. A handler that computes without ever suspending cannot be bounded: nothing else runs while it does. A panic of the handler (or of the closure of a stream) is contained: 500 and a close, or a cut stream, and a log line. A coroutine that a handler starts and never joins is not covered: its panic still ends `serve` and the program, as does the budget panic of a host that sets an instruction budget (it always reaches the host). The closure of a streamed response is not counted (a stream may be long): each of its writes has `write_timeout`, and it ends at `stop` after the grace period.
-- `max_connections`: Open connections. At the cap the server stops accepting until one ends. An idle connection costs about 50 KiB in a release build (a debug build takes about twice that), so the default 1,024 connections take about 50 MiB, and more while requests are in flight. A handler that calls `Request.body` or `Request.text` holds up to `max_body_bytes` more for its request (10 MiB by default), which is the application's choice: the server itself never holds a body.
+- `handler_timeout`: From the call of the handler to its `Response`; 0 is none. A handler that is out of time is cancelled (its `defer`s run, up to the first point where one would wait: the runtime abandons a `defer` that suspends while its coroutine is being cancelled, so a cleanup that does I/O is cut there) and the client gets `503 Service Unavailable` with `Connection: close`; the event is logged. A sweeper looks at most every quarter of a second while some handler runs, so the precision is that, and a server with no handler running has nothing on a timer. A handler that computes without ever suspending cannot be bounded: nothing else runs while it does. A panic of the handler (or of the closure of a stream) is contained: 500 and a close, or a cut stream, and a log line. A coroutine that a handler starts and never joins is not covered: its panic still ends `serve` and the program, as does the budget panic of a host that sets an instruction budget (it always reaches the host). The closure of a streamed response is not counted (a stream may be long): each of its writes has `write_timeout`, and it ends at `stop` after the grace period. Nor is the closure of a `websocket`, which runs for as long as its socket is open.
+- `max_connections`: Open connections. At the cap the server stops accepting until one ends. An idle connection costs about 50 KiB in a release build (a debug build takes about twice that), so the default 1,024 connections take about 50 MiB, and more while requests are in flight. A handler that calls `Request.body` or `Request.text` holds up to `max_body_bytes` more for its request (10 MiB by default), which is the application's choice: the server itself never holds a body. A WebSocket (`websocket`) keeps its connection for as long as it is open, and holds up to its frame and message limits while a message arrives.
 - `server_name`: The `Server` header of every response; "" sends none.
 - `log_errors`: Whether handler errors, panics and timeouts are written to stderr.
 - `tls`: The certificate to serve https with (`net.tls_server` or `net.tls_server_files`). With it every connection runs TLS, and only https is served on the address; without it the server speaks plain http. The handshake of a connection is done in that connection's own coroutine, under `header_timeout` (`idle_timeout` after a request), so a client that connects and says nothing holds up nobody. `Server.reload_tls` (or `reload` on the `TlsServer`) changes the certificate for the connections made after it.
@@ -156,12 +156,19 @@ enum Body {
     Text(str)
     Data(Bytes)
     Stream(write: fn(BodyWriter) -> Result[()], length: int?)
+    Upgrade(
+        on_open: fn(ws.Socket) -> Result[()],
+        options: ws.Options,
+        protocol: str,
+        accept: str,
+    )
 }
 ```
 
 What a response carries.
 
 - `Stream`: A body produced while it is sent. `length` is its size when that is known.
+- `Upgrade`: The switch to a WebSocket that `websocket` makes: status 101, and `on_open` runs on the connection after the head is out. Made by `websocket` only. (`ws` is the `websocket` module.)
 
 ### `Response`
 
@@ -583,6 +590,43 @@ that a client sees a body that was cut. For an HTTP/1.0 request with no `length`
 ends with the connection, so a stream that fails ends with an ordinary close, and the client
 cannot tell that the body was cut (`net` has no way to reset a connection): give such a
 stream a `length` if the client may be HTTP/1.0 and needs to know.
+
+### `websocket`
+
+```text
+fn websocket(
+    request: Request,
+    on_open: fn(ws.Socket) -> Result[()],
+    options: ws.Options? = none,
+    origins: List[str]? = none,
+) -> Response
+```
+
+Answers a WebSocket upgrade request: a handler returns `httpd.websocket(request, on_open)` for
+the request of a client that wants to speak WebSocket, and the server then switches the
+connection (so WebSocket and plain http share the port, and `wss` is what an https server
+speaks). (In this module's signatures `ws` is the `websocket` module.) `on_open` gets the
+`websocket.Socket` and runs, in a coroutine of the connection, until it returns: it is not
+under `handler_timeout`. When it returns, the socket is closed (code 1000, or 1011 if it
+failed), and `Server.stop` asks the peer to close with 1001, which ends the closure's reads
+with `none`.
+
+The socket keeps one of the `max_connections` for as long as it is open, and it has no
+timeout of its own: a peer that says nothing keeps it, and a peer that reads nothing holds the
+closure's sends. A server open to anyone gives the socket a `set_timeout` (silence for that
+long ends a `receive` with `net.Error.Timeout`, and the closure decides what that means), and
+limits that fit its messages (`websocket.Options.set_max_message`, 16 MiB by default).
+
+A request that is not a valid upgrade gets an error response instead of the switch (405 for a
+method that is not GET, 426 with `Sec-WebSocket-Version: 13` for another version, 400 for
+anything else that is wrong, a request with a body included). `options` are the
+`websocket.Options` for the socket: the subprotocols the server supports (the first one the
+client offered that is in the list is chosen), the limits on messages and frames, the close
+timeout. `origins`, when given, is the list of `Origin` values that may connect
+(`"https://example.com"`): a request with another `Origin` gets 403. Browsers always send
+`Origin`, and nothing stops a page of another site from opening a WebSocket to your server with
+the visitor's cookies, so a server that uses cookies for who the user is must set `origins`. A
+request with no `Origin` (not a browser) passes.
 
 ### `parse_query`
 

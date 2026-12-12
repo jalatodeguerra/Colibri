@@ -150,6 +150,9 @@ mod tls;
 mod tls_api;
 mod transport;
 mod turn;
+// WebSocket: the module `websocket`, and the frame rules it keeps (no socket in `ws_frame`).
+mod ws;
+mod ws_frame;
 
 #[cfg(test)]
 mod tests;
@@ -175,6 +178,7 @@ pub(crate) use conn::Conn;
 pub(crate) use error::Kind;
 pub(crate) use listener::Listener;
 pub(crate) use tls_api::{TlsClient, TlsServer};
+pub(crate) use ws::register as register_websocket;
 
 /// What a `connect` suspends on: it belongs to no connection or listener, so nothing closes it
 /// (the closed flag stays false) and the slot only holds the cell of its wait.
@@ -372,7 +376,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
             |cx: &mut Ctx, addr: String, config: Ref<TlsClient>| {
                 let client = config.client();
                 drop(config);
-                conn::connect_tls(cx, addr, &client)
+                conn::connect_tls(cx, addr, &client, None)
             },
         ),
     )?;

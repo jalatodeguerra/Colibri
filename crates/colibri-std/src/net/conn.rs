@@ -264,7 +264,7 @@ pub(super) struct Shared {
     #[cfg(test)]
     pub(super) send_attempts: AtomicUsize,
     /// Nanoseconds; 0 means no timeout.
-    timeout_ns: AtomicU64,
+    pub(super) timeout_ns: AtomicU64,
     /// The longest line `read_line` takes (`set_line_limit`), read at each look of a call.
     line_limit: AtomicUsize,
     pub(super) reader: Mutex<Reader>,
@@ -276,8 +276,8 @@ pub(super) struct Shared {
     slots: Arc<Mutex<Slots>>,
     /// How much the connection has done on the interpreter thread since a call on it suspended.
     pub(super) burst: Burst,
-    local: String,
-    peer: String,
+    pub(super) local: String,
+    pub(super) peer: String,
 }
 
 impl Drop for Shared {
@@ -362,7 +362,7 @@ impl Waits for Shared {
 impl Shared {
     /// The deadline a call made now has. Taken on the interpreter thread, when the method is
     /// called, so waiting for earlier calls counts against it.
-    fn limit(&self) -> Limit {
+    pub(super) fn limit(&self) -> Limit {
         let ns = self.timeout_ns.load(Ordering::SeqCst);
         let timeout = Duration::from_nanos(ns);
         Limit {
@@ -419,7 +419,7 @@ impl Shared {
     }
 
     /// The error of a timeout, for a call that had sent `sent` (`(done, total)`) if it is a write.
-    fn timeout_error(
+    pub(super) fn timeout_error(
         &self,
         limit: Limit,
         action: &str,
@@ -665,7 +665,7 @@ impl Shared {
 
     /// A call of `close_write` that has its turn: a TLS connection first sends what it holds
     /// and its `close_notify`, and only then is the writing end shut.
-    fn end_writing(&self, cx: &mut Ctx) -> Result<(), TypedError> {
+    pub(super) fn end_writing(&self, cx: &mut Ctx) -> Result<(), TypedError> {
         if self.is_tls() {
             let (action, limit) = ("close the writing end of", self.limit());
             self.ensure_handshake(cx, limit)?;
@@ -932,6 +932,19 @@ pub(super) fn on_read<R>(
     probe: impl Fn(&mut Reader) -> Probe,
     take: impl Fn(&mut Reader) -> Result<R, TypedError>,
 ) -> Result<R, TypedError> {
+    on_read_with(cx, this, None, probe, take)
+}
+
+/// `on_read` with the deadline given by the caller (`None`: the connection's timeout, counted
+/// from now). A caller that reads several times for one call of its own (a receive that steps
+/// over pings) gives the same `Limit` to each, so the call as a whole has one deadline.
+pub(super) fn on_read_with<R>(
+    cx: &mut Ctx,
+    this: &Conn,
+    limit: Option<Limit>,
+    probe: impl Fn(&mut Reader) -> Probe,
+    take: impl Fn(&mut Reader) -> Result<R, TypedError>,
+) -> Result<R, TypedError> {
     let sh = Arc::clone(&this.sh);
     sh.begin_call(cx);
     if !sh.closed.load(Ordering::SeqCst)
@@ -954,18 +967,30 @@ pub(super) fn on_read<R>(
         )));
     }
     let ticket = sh.reads.ticket();
-    let limit = sh.limit();
+    let limit = limit.unwrap_or_else(|| sh.limit());
     sh.read_call(cx, ticket, limit, probe, take)
 }
 
 /// Runs a write of `this` on the interpreter thread, behind the writes called before it,
 /// suspending whenever the socket takes no more.
-fn on_write(cx: &mut Ctx, this: &Conn, data: Bytes) -> Result<(), TypedError> {
+pub(super) fn on_write(cx: &mut Ctx, this: &Conn, data: Bytes) -> Result<(), TypedError> {
+    on_write_with(cx, this, None, data)
+}
+
+/// `on_write` with the deadline given by the caller (`None`: the connection's timeout, counted
+/// from now): a pong that a receive sends has the receive's deadline, a close frame the close
+/// timeout.
+pub(super) fn on_write_with(
+    cx: &mut Ctx,
+    this: &Conn,
+    limit: Option<Limit>,
+    data: Bytes,
+) -> Result<(), TypedError> {
     let sh = Arc::clone(&this.sh);
     sh.begin_call(cx);
     sh.refuse_behind_a_write(cx, "write to")?;
     let ticket = sh.writes.ticket();
-    let limit = sh.limit();
+    let limit = limit.unwrap_or_else(|| sh.limit());
     sh.write_call(cx, ticket, limit, &data)
 }
 
@@ -1261,18 +1286,28 @@ pub(super) fn connect(
 }
 
 /// `connect` and then the TLS handshake as the client of the host in `addr` (an IP address is
-/// checked against the certificate's IP names). `timeout` limits the connect only; the
-/// handshake has no limit of its own (set one with `connect_timeout`, `set_timeout` and
-/// `start_tls`). A handshake that fails closes the connection.
+/// checked against the certificate's IP names). `timeout` limits the connect and the handshake
+/// together; without one only the system's limit on the connect applies (set one with
+/// `connect_timeout`, `set_timeout` and `start_tls` for the script's own call). A handshake that
+/// fails closes the connection.
 pub(super) fn connect_tls(
     cx: &mut Ctx,
     addr: String,
     client: &tls::Client,
+    timeout: Option<Duration>,
 ) -> Result<Conn, TypedError> {
     let (host, _) = super::addr::split_addr(&addr)?;
     let session = client.session(host)?;
-    let conn = connect(cx, addr, None)?;
-    if let Err(e) = conn.sh.start_tls(cx, session, true) {
+    let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
+    let conn = connect(cx, addr, timeout)?;
+    if let Some(deadline) = deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let ns = u64::try_from(left.as_nanos()).unwrap_or(u64::MAX).max(1);
+        conn.sh.timeout_ns.store(ns, Ordering::SeqCst);
+    }
+    let started = conn.sh.start_tls(cx, session, true);
+    conn.sh.timeout_ns.store(0, Ordering::SeqCst);
+    if let Err(e) = started {
         conn.sh.close();
         return Err(e);
     }

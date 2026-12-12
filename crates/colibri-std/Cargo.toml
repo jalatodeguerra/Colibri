@@ -73,6 +73,10 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 
 [dev-dependencies]
 colibri-syntax = { version = "0.1.0", path = "../colibri-syntax" }
+# A WebSocket peer that is not Colibri, for the tests of `websocket` (it has its own handshake and
+# frame code, so a mistake of ours that it shares with itself cannot hide). Tests only: the
+# runtime has no WebSocket crate.
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 [lints]
 workspace = true

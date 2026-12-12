@@ -27,10 +27,11 @@ struct Reply {
 
 fn text_of(body: httpd.Body) -> str {
     return match body {
-        Empty        => ""
-        Text(t)      => t
-        Data(b)      => b.to_str_lossy()
-        Stream(_, _) => "<stream>"
+        Empty               => ""
+        Text(t)             => t
+        Data(b)             => b.to_str_lossy()
+        Stream(_, _)        => "<stream>"
+        Upgrade(_, _, _, _) => "<upgrade>"
     }
 }
 
