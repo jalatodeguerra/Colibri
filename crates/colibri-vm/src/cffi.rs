@@ -195,21 +195,14 @@ mod enabled {
             let (ptys, rty) = (def.params.clone(), def.ret);
             let name = name.to_string();
             let imp: HostImpl = Rc::new(
-                move |machine: &mut Machine, _fiber: &mut VmFiber, args: Vec<Value>| {
+                move |machine: &mut Machine, _fiber: &mut VmFiber, args: &[Value]| {
                     let fault = |e: String| {
                         HostFault::Panic(format!("calling the C function `{name}`: {e}"))
                     };
                     let mut vals = Vec::with_capacity(args.len());
-                    for (ty, v) in ptys.iter().zip(&args) {
-                        match machine.to_val(*ty, v) {
-                            Ok(val) => vals.push(val),
-                            Err(e) => {
-                                machine.release_all(args);
-                                return Err(fault(e));
-                            }
-                        }
+                    for (ty, v) in ptys.iter().zip(args) {
+                        vals.push(machine.to_val(*ty, v).map_err(fault)?);
                     }
-                    machine.release_all(args);
                     // What the program printed so far comes before anything C writes.
                     machine.core.flush();
                     // SAFETY: `func` was made from the signature the program declared, and

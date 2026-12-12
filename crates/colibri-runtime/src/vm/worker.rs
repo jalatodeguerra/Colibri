@@ -222,12 +222,7 @@ impl Vm {
                 "`{}` is not available in a thread task (the host did not register it for workers)",
                 def.name
             );
-            let trap: HostFnImpl = Rc::new(move |_, args| {
-                // The arguments are the caller's references; dropping them here is what the
-                // trampoline would do after a call.
-                drop(args);
-                Err(HostFault::Message(message.clone()))
-            });
+            let trap: HostFnImpl = Rc::new(move |_, _| Err(HostFault::Message(message.clone())));
             self.engine.set_host_fn(HostFnId(i as u32), trap, false);
         }
         self.engine
