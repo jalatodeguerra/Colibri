@@ -6,9 +6,10 @@
 //! binary and the harness do not disturb the numbers.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
-use colibri::{Handle, HostType, TypeBuilder, Vm};
+use colibri::{Callback, Handle, HostType, TypeBuilder, Vm};
 use colibri_runtime as colibri;
 
 struct Counting;
@@ -100,12 +101,27 @@ fn fill(b: Buf, n: int) {
 fn mix(a: int, b: float, c: bool, d: int, e: float, f: int) -> float {
     return b + float(a + d + f) + e
 }
+
+fn hand_over(k: float) {
+    keep(fn(x: float, n: int) => x * k + float(n))
+}
 ";
 
+type Kept = Rc<RefCell<Option<Callback<(f64, i64), f64>>>>;
+
 fn vm() -> Vm {
+    vm_keeping(Kept::default())
+}
+
+/// A `Vm` whose host function `keep` stores the callback it is given in `kept`.
+fn vm_keeping(kept: Kept) -> Vm {
     let mut vm = Vm::builder().build();
     colibri_std::install(&mut vm).expect("installs");
     vm.register_type::<Buf>().expect("registers");
+    vm.register_fn_named("keep", ["f"], move |f: Callback<(f64, i64), f64>| {
+        *kept.borrow_mut() = Some(f);
+    })
+    .expect("registers");
     vm.load_source("main.colibri", SRC)
         .unwrap_or_else(|e| panic!("{}", e.render(false)));
     vm
@@ -161,4 +177,27 @@ fn a_method_call_on_a_host_class_allocates_nothing() {
         fill.call(&mut vm, (buf, 256)).unwrap();
     });
     assert_eq!(n, 0, "allocations in 256 get/set calls on a host object");
+}
+
+#[test]
+fn a_callback_call_with_scalar_arguments_allocates_nothing() {
+    let kept = Kept::default();
+    let mut vm = vm_keeping(Rc::clone(&kept));
+    let hand_over = vm.get_fn::<(f64,), ()>("hand_over").unwrap();
+    hand_over.call(&mut vm, (0.5,)).unwrap();
+    let cb = kept
+        .borrow_mut()
+        .take()
+        .expect("the script handed a callback over");
+    for i in 0..WARM {
+        cb.call(&mut vm, (1.0, i as i64)).unwrap();
+    }
+    let mut sum = 0.0;
+    let n = count(|| {
+        for i in 0..CALLS {
+            sum += cb.call(&mut vm, (i as f64, 1)).unwrap();
+        }
+    });
+    assert!(sum > 0.0);
+    assert_eq!(n, 0, "allocations in {CALLS} callback calls");
 }
