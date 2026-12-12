@@ -30,8 +30,9 @@ impl FnCtx<'_, '_> {
             return self.error_expr(e.span);
         }
         let out = self.check_expr_inner(e, expected);
-        // A type larger than the limit stops here, before anything else walks it.
-        if self.infer.exceeds(&out.ty, MAX_TYPE_PARTS) {
+        // A type larger than the limit stops here, before anything else walks it. The prelude's
+        // own code is fixed and small, and is checked for every program: it is not counted.
+        if !crate::prelude::in_prelude(e.span) && self.infer.exceeds(&out.ty, MAX_TYPE_PARTS) {
             self.ck.report(
                 Diagnostic::error(
                     format!(
