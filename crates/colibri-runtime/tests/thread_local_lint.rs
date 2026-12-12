@@ -413,9 +413,9 @@ fn is_const_init(init: &str) -> bool {
         .is_some_and(|rest| rest.trim_start().starts_with('{'))
 }
 
-/// Whether the text before a block has a `#[cfg(test)]` that is still open (an attribute on the
-/// module or item that contains the block), approximated as: the last `#[cfg(test)]` is not
-/// followed by the end of a `mod` block that is closed before the block.
+/// Whether a `#[cfg(test)]` comes anywhere before the block in its file. This is loose: a
+/// `#[cfg(test)]` on an earlier, unrelated item passes it too. The kind `test` is the reviewer's
+/// statement; this only catches a file that has no test gate before the block at all.
 fn after_cfg_test(before: &str) -> bool {
     before.contains("#[cfg(test)]")
 }
