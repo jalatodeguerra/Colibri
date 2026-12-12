@@ -1,0 +1,201 @@
+
+// ---------------------------------------------------------------------------------------------
+// The probe of the `httpd` fuzz target (fuzz/src/httpd_probe.colibri, appended to the source of
+// the module by fuzz/src/lib.rs). The module's own parser is private, so the program is the
+// module itself with this function added: the code under test is the real one, unchanged.
+//
+// `probe_http(text)` is a connection that sends `text`: the lines are read the way `connection`
+// reads them (CRLF only), the head is fed to the `HeadParser`, the body is read through the
+// `BodyReader` for the framing the head gave (chunked or by length), the query is parsed and the
+// request is routed. What it checks: nothing panics, whatever the bytes; every refusal is an error
+// status; a head that was accepted agrees with itself (the version, the target and the path, a
+// framing that is one of the three); a body is never longer than its limit, nor than its
+// `Content-Length`. It answers "" or what is wrong.
+// ---------------------------------------------------------------------------------------------
+
+/// The bytes a client sent, and how far the server has read.
+class Wire {
+    data: Bytes
+    pos: int = 0
+}
+
+impl Wire {
+    /// The next line up to the CRLF, as `read_until(CRLF, max)` gives it: at most `max` bytes
+    /// before the CRLF, `End` when the bytes end first.
+    fn next(self, max: int) -> ChunkLine {
+        let end = self.data.find_from(CRLF, self.pos) or {
+            self.pos = self.data.len()
+            return .End
+        }
+        if end - self.pos > max {
+            return .TooLong
+        }
+        let line = self.data.slice(self.pos, end)
+        self.pos = end + 2
+        return .Line(line)
+    }
+
+    /// At most `n` bytes, as `pull` of a connection gives them (fewer, or none, at the end).
+    fn take(self, n: int) -> Bytes {
+        let end = (self.pos + n).min(self.data.len())
+        let piece = self.data.slice(self.pos, end)
+        self.pos = end
+        return piece
+    }
+}
+
+// Limits that a few dozen bytes of input reach: the checks are the same whatever their size, and a
+// fuzzer grows its inputs slowly (the default of a body is 10 MiB).
+fn probe_options() -> Options {
+    return Options {
+        max_request_line: 64,
+        max_header_bytes: 160,
+        max_headers: 4,
+        max_body_bytes: 24,
+    }
+}
+
+fn probe_ok(request: Request) -> Result[Response] {
+    return ok(text(200, request.param("id") or request.param("rest") or "ok"))
+}
+
+fn probe_router() -> Router {
+    let router = Router()
+    router.get("/", probe_ok)
+    router.get("/items/:id", probe_ok)
+    router.post("/items", probe_ok)
+    router.get("/files/*rest", probe_ok)
+    router.handle("DELETE", "/items/:id/%2f", probe_ok)
+    return router
+}
+
+fn refused(r: Reject) -> str {
+    if r.status < 400 || r.status > 599 || r.why.is_empty() {
+        return "a refusal that is not an error status with a reason: {r.status} {r.why}"
+    }
+    return ""
+}
+
+/// A connection that sends `text`; "" or what is wrong (see the head of this file).
+pub fn probe_http(text: str) -> str {
+    let _ = probe_query(text)
+    let o = probe_options()
+    let wire = Wire { data: text.to_bytes() }
+    let parser = head_parser(grammar(), o)
+    let mut first = ""
+    let mut have = false
+    while !have {
+        match wire.next(o.max_request_line) {
+            Line(b) => {
+                let t = b.to_str() or {
+                    return ""
+                }
+                if t.is_empty() {
+                    parser.leading_line(t) or |r| {
+                        return refused(r)
+                    }
+                } else {
+                    first = t
+                    have = true
+                }
+            }
+            _ => return ""
+        }
+    }
+    parser.request_line(first) or |r| {
+        return refused(r)
+    }
+    let mut ended = false
+    while !ended {
+        let budget = (o.max_header_bytes - parser.field_bytes).max(0)
+        match wire.next(budget) {
+            Line(b) => {
+                let t = b.to_str() or {
+                    return ""
+                }
+                ended = parser.field_line(t) or |r| {
+                    return refused(r)
+                }
+            }
+            _ => return ""
+        }
+    }
+    let head = parser.finish() or |r| {
+        return refused(r)
+    }
+    let found = head_faults(head)
+    if !found.is_empty() {
+        return found
+    }
+    let pull = fn(n: int) -> Result[Bytes] => ok(wire.take(n))
+    let line = fn(max: int) -> Result[ChunkLine] => ok(wire.next(max))
+    let reader = match head.framing {
+        Chunked => chunked_reader(head.grammar, o, pull, line)
+        _ => body_reader(head.framing, o.max_body_bytes, pull)
+    }
+    let req = request(head, reader, "127.0.0.1:1")
+    // The router and the query: the answers are the handler's or the router's own, any status.
+    let router = probe_router()
+    let _ = router.handler()(req)
+    let _ = req.query_values()
+    let _ = req.query_value("a")
+    let mut total = 0
+    let mut pieces = 0
+    while pieces < 200 {
+        pieces += 1
+        match req.read(1 + pieces % 9) {
+            ok(b) => {
+                if b.is_empty() {
+                    break
+                }
+                total += b.len()
+            }
+            err(_) => break
+        }
+    }
+    if total > o.max_body_bytes {
+        return "the body reader gave {total} bytes, over the limit of {o.max_body_bytes}"
+    }
+    if let Length(n) = head.framing {
+        if total > n {
+            return "the body reader gave {total} bytes of a body of {n}"
+        }
+    }
+    return ""
+}
+
+fn head_faults(head: Head) -> str {
+    if head.version != "HTTP/1.1" && head.version != "HTTP/1.0" {
+        return "an accepted head has the version {head.version}"
+    }
+    if head.method.is_empty() || head.target.is_empty() {
+        return "an accepted head has no method or no target"
+    }
+    if head.target.starts_with("/") {
+        let rebuilt = if head.query.is_empty() && !head.target.ends_with("?") {
+            head.path
+        } else {
+            "{head.path}?{head.query}"
+        }
+        if rebuilt != head.target {
+            return "the target {head.target} is not its path {head.path} and its query {head.query}"
+        }
+    }
+    if let Length(n) = head.framing {
+        if n < 0 {
+            return "an accepted head has the body length {n}"
+        }
+    }
+    return ""
+}
+
+/// The query and the percent-decoder on text that is not the query of a request.
+fn probe_query(text: str) -> str {
+    let _ = parse_query(text)
+    let _ = parse_query(text, 3)
+    let _ = percent_decode(ESCAPES, text, true)
+    let _ = percent_decode(ESCAPES, text, false)
+    let _ = percent_decode_lossy(ESCAPES, text, true)
+    let _ = decode_percent(ESCAPES, text, false, true)
+    return ""
+}

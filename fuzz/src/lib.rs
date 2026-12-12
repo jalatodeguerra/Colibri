@@ -9,6 +9,8 @@ use std::rc::Rc;
 
 use colibri_runtime as colibri;
 
+pub mod probe;
+
 /// The counting allocator that `VmBuilder::memory_limit` needs.
 #[global_allocator]
 pub static ALLOC: colibri::CountingAlloc<System> = colibri::CountingAlloc(System);
@@ -26,6 +28,30 @@ pub const EXTRA_THREADS: usize = 8;
 /// The memory limit of the `run_tasks` target. Every thread task has a `Vm` of its own, and
 /// the limit is each one's, so a program that starts several can hold several times this.
 pub const TASK_MEMORY_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// The program of the `json_decode` and `toml_decode` targets: see the head of that file.
+pub const DECODE_SOURCE: &str = include_str!("decode.colibri");
+
+/// The module of the `httpd` target: the source of the `httpd` module with the probe appended
+/// (see `httpd_probe.colibri`), as `httpd_probe`; the program only calls it.
+pub const HTTPD_MODULE: &str = concat!(
+    include_str!("../../crates/colibri-std/src/colibri/httpd.colibri"),
+    include_str!("httpd_probe.colibri")
+);
+
+/// The program of the `httpd` target.
+pub const HTTPD_SOURCE: &str =
+    "import httpd_probe\n\npub fn probe_http(text: str) -> str => httpd_probe.probe_http(text)\n";
+
+/// The instruction budget of one input of the `httpd` target. A request of 16 KiB is parsed with
+/// a few regex calls for each line and a few steps for each field: a million steps is far more
+/// than any input of that size should need.
+pub const HTTPD_BUDGET: u64 = 1_000_000;
+
+/// The instruction budget of one input of the decode targets. The decoders are Rust and the
+/// harness makes under 30 calls; the budget is high only for the steps `==`, `encode` and the
+/// decoders charge for a large value (a thousand nodes a step).
+pub const DECODE_BUDGET: u64 = 5_000_000;
 
 /// The memory limit of the `run` target.
 pub const MEMORY_LIMIT: u64 = 32 * 1024 * 1024;
@@ -147,17 +173,45 @@ fn std_config() -> colibri_std::StdConfig {
 /// A `Vm` with the standard library and no capability, under the budget and the memory limit,
 /// whose output (standard output and `io.eprint`) goes nowhere.
 pub fn sandbox_vm() -> colibri::Vm {
-    build_vm(None, MEMORY_LIMIT)
+    build_vm(None, MEMORY_LIMIT, BUDGET, &[])
+}
+
+/// [`sandbox_vm`] with the budget of a probe: a fixed program of ours (`decode.colibri`, the
+/// `httpd` harness) that the input is handed to as an argument and not as source text. A probe
+/// that runs out of budget on 8 KiB of input is doing more work than that input is worth.
+///
+/// `modules` are further modules written in Colibri, declared the way the library declares
+/// `httpd`. `caps` is what the probe's code needs to be accepted by the checker, which asks for
+/// the capabilities of every function a program can reach (`httpd` calls `net.listen` and
+/// `time.unix`, so a program that imports it needs `net` and `clock`, as the golden tests of
+/// `httpd` say in their `caps:` line). The probe never calls those functions: the input is
+/// data, handed to a function that parses it, and no input can choose what code runs. A probe
+/// that needs none is given none.
+pub fn probe_vm(
+    budget: u64,
+    modules: &[(&'static str, &'static str)],
+    caps: &[colibri::Cap],
+) -> colibri::Vm {
+    let mut vm = build_vm(None, MEMORY_LIMIT, budget, caps);
+    for (name, text) in modules {
+        vm.std_source_module(name, text);
+    }
+    vm
 }
 
 /// [`sandbox_vm`] for programs that start thread tasks: the pool lends at most [`EXTRA_THREADS`]
 /// temporary threads to tasks that wait (256 by default; each is a real thread, and a fuzzer
 /// that finds `task.run` in a loop would otherwise start them in every input).
 pub fn task_vm() -> colibri::Vm {
-    build_vm(Some(EXTRA_THREADS), TASK_MEMORY_LIMIT)
+    build_vm(Some(EXTRA_THREADS), TASK_MEMORY_LIMIT, BUDGET, &[])
 }
 
-fn build_vm(extra_threads: Option<usize>, memory_limit: u64) -> colibri::Vm {
+fn build_vm(
+    extra_threads: Option<usize>,
+    memory_limit: u64,
+    budget: u64,
+    caps: &[colibri::Cap],
+) -> colibri::Vm {
     // The hash of `Map` and `Set` takes a random seed per process; a fixed one makes a crash that
     // depends on where entries land replay in another process. (It takes only before the first
     // table, and keeps its value after.)
@@ -169,12 +223,15 @@ fn build_vm(extra_threads: Option<usize>, memory_limit: u64) -> colibri::Vm {
     if let Some(extra) = extra_threads {
         builder = builder.worker_extra_cap(extra);
     }
+    for cap in caps {
+        builder = builder.allow(*cap);
+    }
     let mut vm = builder
         // Compile every function at load, not at its first call: a function the checker accepts
         // and the bytecode compiler cannot compile is a bug even where the run never calls it
         // (the compiler then panics, which libFuzzer reports).
         .compile_all_at_load(true)
-        .instruction_budget(BUDGET)
+        .instruction_budget(budget)
         .memory_limit(memory_limit)
         .stdout_shared(Box::new(std::io::sink()))
         .worker_threads(1)
