@@ -298,6 +298,10 @@ impl Machine {
         span: Span,
         script: Option<Rc<Chunk>>,
     ) -> Eval {
+        if let Err(refusal) = self.core.refuse_if_thread_free("`go`") {
+            self.release_all(values);
+            return Err(self.panic(fiber, span, refusal.to_string()));
+        }
         let id = self.core.sched.alloc_id();
         let mut fields = vec![
             Value::Int(id as i64),

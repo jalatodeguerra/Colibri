@@ -255,7 +255,7 @@ impl Core {
     pub fn task_spawner(&self) -> Option<Rc<dyn TaskSpawner>> {
         // The web has no threads: no spawner, so all the code behind it can be left out of the
         // web runner (it is embedded in `colibri`, whose size is gated).
-        if cfg!(target_family = "wasm") {
+        if cfg!(target_family = "wasm") || self.thread_free() {
             return None;
         }
         self.tasks.spawner.clone()

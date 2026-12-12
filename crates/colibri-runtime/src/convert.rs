@@ -1059,7 +1059,12 @@ impl IntoColibri for StrChannel {
         TypeDesc::Channel(Box::new(TypeDesc::Str))
     }
     fn into_colibri(self, cx: &mut Cx<'_>) -> Value {
-        Value(cx.eng.core_mut().channel_handle(self.0))
+        match cx.eng.core_mut().channel_handle(self.0) {
+            Ok(handle) => Value(handle),
+            // A host function that returns a channel to a thread-free `Vm` ends the program with
+            // the refusal, as any other host function that raises.
+            Err(refusal) => cx.raise(refusal.to_string()),
+        }
     }
 }
 

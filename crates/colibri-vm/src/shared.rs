@@ -46,7 +46,9 @@ impl Machine {
                 "a `Shared` cannot hold a closure that captures a `let mut` variable: its copy is frozen",
             ));
         }
-        Ok(self.core.new_shared(root))
+        self.core
+            .new_shared(root)
+            .map_err(|e| self.panic(fiber, span, e.to_string()))
     }
 
     /// `s.get()`: this isolate's frozen copy of the value, built on the first call and kept

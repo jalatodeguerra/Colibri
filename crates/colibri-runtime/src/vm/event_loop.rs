@@ -20,6 +20,23 @@ use super::{EntryRun, EntryStage, Vm};
 use crate::CancelHandle;
 
 impl Vm {
+    /// `Err(Error::ThreadFree)` for `what` when this `Vm` was built with
+    /// [`VmBuilder::thread_free`].
+    pub(super) fn refuse_thread_free(&self, what: &'static str) -> Result<(), Error> {
+        if self.engine.core().thread_free() {
+            Err(Error::ThreadFree { what })
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Whether this `Vm` was built with [`VmBuilder::thread_free`]: it runs on the calling
+    /// thread only, never starts another and never waits for one. A `Vm` built so is also not
+    /// tied to the thread that built it by anything but the `Rc`s it holds.
+    pub fn is_thread_free(&self) -> bool {
+        self.engine.core().thread_free()
+    }
+
     /// Calls `fn main()` if the program defines it. A `main` that returns `Result[()]` and
     /// ends in `err(e)` is [`Error::MainReturnedErr`] (DESIGN §10.3).
     pub fn run_main(&mut self) -> Result<(), Error> {
@@ -55,6 +72,7 @@ impl Vm {
     /// returns, and a panic before that pause is this call's error. A panic after a `wait` is
     /// reported by the [`Vm::tick`] that resumes it, like any coroutine's.
     pub fn start_entry(&mut self) -> Result<(), Error> {
+        self.refuse_thread_free("Vm::start_entry")?;
         self.program.as_ref().ok_or(Error::NotLoaded)?;
         // Only the program of `load_from_deferred` has an entry that nothing has run, and only once.
         if !std::mem::take(&mut self.entry_pending) {
@@ -184,6 +202,7 @@ impl Vm {
     /// the first panic is returned as [`Error::Panic`] (the rest ride along as notes). The `Vm`
     /// stays usable. Each resumption gets a fresh instruction budget.
     pub fn tick(&mut self, dt: f64) -> Result<(), Error> {
+        self.refuse_thread_free("Vm::tick")?;
         let result = self.engine.tick(dt);
         self.engine.core_mut().flush();
         result.map_err(|info| panic_error(self.engine.core(), *info))
@@ -306,6 +325,7 @@ impl Vm {
     /// there the clock cannot sleep (see `colibri_core::clock::SourceClock`), so this would spin
     /// until the next timer is due; a web host calls [`Vm::tick`] from its own timers.
     pub fn run_event_loop_polling(&mut self, poll: f64) -> Result<(), Error> {
+        self.refuse_thread_free("Vm::run_event_loop")?;
         if poll <= 0.0 || poll.is_nan() {
             return Err(Error::Internal(format!(
                 "event loop polling interval must be positive, got {poll}"
@@ -346,6 +366,7 @@ impl Vm {
         max_sleep: f64,
         mut between_ticks: impl FnMut(&mut Vm) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        self.refuse_thread_free("Vm::run_event_loop_watching")?;
         if poll <= 0.0 || poll.is_nan() {
             return Err(Error::Internal(format!(
                 "event loop polling interval must be positive, got {poll}"

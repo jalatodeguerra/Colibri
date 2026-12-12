@@ -40,7 +40,7 @@ use colibri_check::types::CHANNEL_TYPE;
 use crate::external::{CancelToken, Completer};
 use crate::heap::ClassObj;
 use crate::portable::{CrossesAsIs, Portable};
-use crate::state::Core;
+use crate::state::{Core, ThreadFreeRefusal};
 use crate::value::Value;
 
 /// What a woken waiter finds.
@@ -540,7 +540,15 @@ pub struct ChanHandle(pub Arc<ChanInner>);
 
 impl CrossesAsIs for ChanHandle {
     fn materialise(&self, core: &mut Core) -> Value {
+        match self.try_materialise(core) {
+            Ok(v) => v,
+            Err(_) => unreachable!("a thread-free engine is never sent a handle"),
+        }
+    }
+
+    fn try_materialise(&self, core: &mut Core) -> Result<Value, &'static str> {
         core.channel_handle(Arc::clone(&self.0))
+            .map_err(|_| "Channel")
     }
 
     fn address(&self) -> usize {
@@ -557,17 +565,24 @@ pub struct ChanTable {
 
 impl Core {
     /// A new channel and its handle.
-    pub fn new_channel(&mut self, capacity: Option<usize>) -> Value {
+    pub fn new_channel(&mut self, capacity: Option<usize>) -> Result<Value, ThreadFreeRefusal> {
         self.channel_handle(ChanInner::new(capacity))
     }
 
     /// A handle of this engine to `inner`. Each handle is an object of its own, and the table
     /// keeps the `Arc` until the last reference to the object dies (`chan_died`).
-    pub fn channel_handle(&mut self, inner: Arc<ChanInner>) -> Value {
+    ///
+    /// Every handle is made here, so a thread-free engine refuses here ([`ThreadFreeRefusal`]):
+    /// a channel is a thread-crossing primitive, and its operations may wait on a thread.
+    pub fn channel_handle(&mut self, inner: Arc<ChanInner>) -> Result<Value, ThreadFreeRefusal> {
+        self.refuse_if_thread_free("`Channel`")?;
         let id = self.chans.next;
         self.chans.next += 1;
         self.chans.entries.insert(id, inner);
-        Value::Obj(ClassObj::new(CHANNEL_TYPE, vec![Value::Int(id as i64)]))
+        Ok(Value::Obj(ClassObj::new(
+            CHANNEL_TYPE,
+            vec![Value::Int(id as i64)],
+        )))
     }
 
     /// The channel a handle names.

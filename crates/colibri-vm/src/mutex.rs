@@ -71,7 +71,9 @@ impl Machine {
     ) -> Eval {
         let value = std::mem::replace(&mut fiber.regs[args.start], Value::Unit);
         let root = self.mutex_portable(fiber, value, span)?;
-        Ok(self.core.new_mutex(root))
+        self.core
+            .new_mutex(root)
+            .map_err(|e| self.panic(fiber, span, e.to_string()))
     }
 
     /// A copy of the value of `inner`, for this isolate. The lock is held by `held`.

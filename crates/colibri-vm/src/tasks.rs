@@ -57,11 +57,14 @@ impl Machine {
     pub(crate) fn task_run(&mut self, fiber: &mut VmFiber, f: Value, span: Span) -> Eval {
         let Some(spawner) = self.core.task_spawner() else {
             self.release(f);
-            return Err(self.panic(
-                fiber,
-                span,
-                "`task.run` cannot start a thread task here: this `Vm` has no worker pool",
-            ));
+            let message = match self.core.refuse_if_thread_free("`task.run`") {
+                Err(refusal) => refusal.to_string(),
+                Ok(()) => {
+                    "`task.run` cannot start a thread task here: this `Vm` has no worker pool"
+                        .to_string()
+                }
+            };
+            return Err(self.panic(fiber, span, message));
         };
         // What the task's messages call it: the function, or the closure as a trace names it
         // (`<closure in main>`).

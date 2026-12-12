@@ -92,6 +92,26 @@ pub struct Core {
     pub(crate) lost_entries: Rc<std::cell::Cell<u32>>,
 }
 
+/// What a thread-free engine says when something is asked of it that needs another thread or
+/// would block this one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadFreeRefusal {
+    /// What was refused: "`go`", "`Channel`", ...
+    pub what: &'static str,
+}
+
+impl std::fmt::Display for ThreadFreeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is not available here: this `Vm` is thread-free (it runs on the calling thread only and never starts or waits for another)",
+            self.what
+        )
+    }
+}
+
+impl std::error::Error for ThreadFreeRefusal {}
+
 impl Core {
     /// Writes text to the program's standard output, where `print` writes (without a newline).
     pub fn write_stdout(&mut self, text: &str) {
@@ -123,6 +143,32 @@ impl Core {
     fn flush_written(&mut self) {
         self.dirty = false;
         let _ = self.out.flush();
+    }
+
+    /// Makes this engine thread-free (see [`Core::thread_free`]): from now on it refuses what
+    /// needs a second thread or blocks the one it runs on. Set once, when the `Vm` is built.
+    pub fn set_thread_free(&mut self, on: bool) {
+        self.thread_free = on;
+    }
+
+    /// Whether this engine is thread-free: it runs on the thread that calls it and never starts
+    /// another, and it never blocks that thread to wait. A thread-free engine refuses thread
+    /// tasks, coroutines (`go`), `wait` on the main fiber, the handles of `Channel`, `Shared`
+    /// and `Mutex`, and background operations; each refusal is a Colibri panic (or an error of
+    /// the host call) that says so ([`ThreadFreeRefusal`]).
+    #[inline]
+    pub fn thread_free(&self) -> bool {
+        self.thread_free
+    }
+
+    /// `Err` with the refusal for `what` when this engine is thread-free.
+    #[inline]
+    pub fn refuse_if_thread_free(&self, what: &'static str) -> Result<(), ThreadFreeRefusal> {
+        if self.thread_free {
+            Err(ThreadFreeRefusal { what })
+        } else {
+            Ok(())
+        }
     }
 
     /// Whether something was written that no [`Core::flush`] has flushed yet.
@@ -280,7 +326,14 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chan::ChanHandle;
+    use crate::mutex::MutexHandle;
+    use crate::portable::{CrossesAsIs, Portable};
+    use crate::shared::SharedHandle;
     use colibri_check::types::TypeId;
+    use std::cell::RefCell;
+    use std::io;
+    use std::sync::Arc;
 
     #[test]
     fn a_unit_variant_is_one_shared_value() {
@@ -296,5 +349,120 @@ mod tests {
         assert_ne!(red, green);
         let other = core.unit_variant(TypeId(3), 0);
         assert_eq!(other, Value::variant(TypeId(3), 0, Vec::new()));
+    }
+
+    #[derive(Default)]
+    struct Calls {
+        writes: usize,
+        flushes: usize,
+    }
+
+    struct Counting(Rc<RefCell<Calls>>);
+
+    impl Write for Counting {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().writes += 1;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.borrow_mut().flushes += 1;
+            Ok(())
+        }
+    }
+
+    fn core_with_counts() -> (Core, Rc<RefCell<Calls>>) {
+        let calls = Rc::new(RefCell::new(Calls::default()));
+        (Core::new(Box::new(Counting(Rc::clone(&calls)))), calls)
+    }
+
+    /// A flush with nothing written is not passed to the writer; what any of the two ways of
+    /// writing wrote is flushed once, and then the flag is clear again.
+    #[test]
+    fn a_flush_reaches_the_writer_only_after_a_write() {
+        let (mut core, calls) = core_with_counts();
+        core.flush();
+        core.flush();
+        assert_eq!(calls.borrow().flushes, 0);
+        assert!(!core.has_unflushed_output());
+
+        core.write_stdout("a");
+        assert!(core.has_unflushed_output());
+        core.flush();
+        assert_eq!(calls.borrow().flushes, 1);
+        assert!(!core.has_unflushed_output());
+        core.flush();
+        assert_eq!(calls.borrow().flushes, 1);
+
+        writeln!(core.writer(), "b").unwrap();
+        assert!(core.has_unflushed_output());
+        core.flush();
+        assert_eq!(calls.borrow().flushes, 2);
+        assert!(calls.borrow().writes >= 2);
+    }
+
+    /// Every handle of the three thread-crossing primitives is made through one function each,
+    /// and a thread-free engine refuses in all of them and keeps no entry.
+    #[test]
+    fn a_thread_free_engine_makes_no_channel_shared_or_mutex_handle() {
+        let mut core = Core::new(Box::new(io::sink()));
+        core.set_thread_free(true);
+        assert!(core.thread_free());
+        let chan = crate::chan::ChanInner::new(None);
+        let shared = crate::shared::SharedInner::new(Portable::Int(1));
+        let mutex = crate::mutex::MutexInner::new(Portable::Int(1));
+        assert_eq!(
+            core.channel_handle(Arc::clone(&chan)).unwrap_err().what,
+            "`Channel`"
+        );
+        assert_eq!(
+            core.shared_handle(Arc::clone(&shared)).unwrap_err().what,
+            "`Shared`"
+        );
+        assert_eq!(
+            core.mutex_handle(Arc::clone(&mutex)).unwrap_err().what,
+            "`Mutex`"
+        );
+        assert!(core.new_channel(Some(1)).is_err());
+        assert!(core.new_shared(Portable::Int(1)).is_err());
+        assert!(core.new_mutex(Portable::Int(1)).is_err());
+        assert_eq!((core.chan_count(), core.mutex_count()), (0, 0));
+        // The handles that arrive from another isolate are refused the same way.
+        assert_eq!(
+            ChanHandle(Arc::clone(&chan))
+                .try_materialise(&mut core)
+                .unwrap_err(),
+            "Channel"
+        );
+        assert_eq!(
+            SharedHandle(Arc::clone(&shared))
+                .try_materialise(&mut core)
+                .unwrap_err(),
+            "Shared"
+        );
+        assert_eq!(
+            MutexHandle(Arc::clone(&mutex))
+                .try_materialise(&mut core)
+                .unwrap_err(),
+            "Mutex"
+        );
+        // Nothing kept the `Arc`s.
+        assert_eq!(Arc::strong_count(&chan), 1);
+        assert_eq!(Arc::strong_count(&shared), 1);
+        assert_eq!(Arc::strong_count(&mutex), 1);
+        let text = ThreadFreeRefusal { what: "`go`" }.to_string();
+        assert!(text.starts_with("`go` is not available here"), "{text}");
+        assert!(text.contains("thread-free"), "{text}");
+    }
+
+    #[test]
+    fn an_engine_that_is_not_thread_free_makes_them() {
+        let mut core = Core::new(Box::new(io::sink()));
+        assert!(!core.thread_free());
+        // A class object must be released by the engine; these tests have none running, so the
+        // handles are leaked on purpose.
+        std::mem::forget(core.new_channel(None).unwrap());
+        std::mem::forget(core.new_shared(Portable::Int(1)).unwrap());
+        std::mem::forget(core.new_mutex(Portable::Int(1)).unwrap());
+        assert!(core.refuse_if_thread_free("`go`").is_ok());
     }
 }

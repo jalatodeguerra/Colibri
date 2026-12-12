@@ -85,7 +85,9 @@ impl Machine {
                 _ => return Err(self.internal(fiber, span, "ill-typed channel capacity")),
             }
         };
-        Ok(self.core.new_channel(capacity))
+        self.core
+            .new_channel(capacity)
+            .map_err(|e| self.panic(fiber, span, e.to_string()))
     }
 
     /// `Op::Chan`: `send` and `recv`. `Ok(true)`: the coroutine parked, and the dispatch loop must

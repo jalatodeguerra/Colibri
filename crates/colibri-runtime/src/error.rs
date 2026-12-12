@@ -92,6 +92,9 @@ pub enum Error {
     /// [`crate::Vm::start_entry`] on a program that was not loaded with
     /// [`crate::Vm::load_from_deferred`], or whose entry was started already.
     EntryNotPending,
+    /// A method that runs the coroutine scheduler or waits for another thread was called on a
+    /// thread-free `Vm` ([`crate::VmBuilder::thread_free`]): `what` names it.
+    ThreadFree { what: &'static str },
     /// The function handle belongs to another `Vm`, or to a program that has since been
     /// replaced.
     StaleHandle,
@@ -304,6 +307,10 @@ impl fmt::Display for Error {
             Error::NotLoaded => f.write_str("no program is loaded"),
             Error::EntryNotPending => f.write_str(
                 "the entry cannot be started: the program was not loaded with `load_from_deferred`, or it was started already",
+            ),
+            Error::ThreadFree { what } => write!(
+                f,
+                "`{what}` is not available on a thread-free Vm (it never runs coroutines or waits for another thread)"
             ),
             Error::StaleHandle => {
                 f.write_str("this function handle belongs to another Vm or to a replaced program")
