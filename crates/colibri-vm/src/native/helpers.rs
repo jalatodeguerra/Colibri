@@ -46,7 +46,7 @@
 //!   no activation counts it, and what keeps it is that code is never compiled again while an
 //!   activation is live (`Machine::native_enter` returns before it when `native.active > 0`;
 //!   `tests/native.rs`, `a_callee_compiled_again_by_a_hook_while_it_runs_keeps_its_own_code`,
-//!   crashes without that test). No helper that takes a chunk pops a frame, so the frame cannot go
+//!   crashes without that check). No helper that takes a chunk pops a frame, so the frame cannot go
 //!   while the helper reads the chunk.
 //! - **records.** The shadow stack of `NativeRec`: `rec_buf` is the start of `recs`, `rec_top` is
 //!   in `rec_buf..=rec_buf + recs.len()` with every record below it written by a push, and
