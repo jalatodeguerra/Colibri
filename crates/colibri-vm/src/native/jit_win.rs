@@ -37,10 +37,6 @@ unsafe extern "system" {
     fn GetCurrentProcess() -> *mut c_void;
 }
 
-fn align_up(x: usize, align: usize) -> usize {
-    (x + align - 1) & !(align - 1)
-}
-
 /// A run of committed pages of one kind, filled from the front.
 struct Segment {
     ptr: *mut u8,
@@ -68,7 +64,9 @@ unsafe impl Send for WinArena {}
 impl WinArena {
     /// Reserves `size` bytes of address space (nothing is committed).
     pub(crate) fn new(size: usize) -> io::Result<WinArena> {
-        let size = align_up(size, PAGE);
+        let size = size
+            .checked_next_multiple_of(PAGE)
+            .ok_or_else(|| io::Error::other("the code arena is too large"))?;
         // SAFETY: a plain reservation: no address asked for, no memory touched.
         let base = unsafe { VirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE, PAGE_NOACCESS) };
         if base.is_null() {
@@ -82,9 +80,14 @@ impl WinArena {
         })
     }
 
-    /// Commits `len` more bytes at `at` (inside the reservation) as read-write.
-    fn commit(&self, at: usize, len: usize) -> io::Result<()> {
-        // SAFETY: `at..at + len` lies inside the reservation (checked by the callers).
+    /// Commits `len` more bytes at `at` as read-write.
+    ///
+    /// # Safety
+    /// `at..at + len` lies inside the reservation (`at + len <= size`, without overflow), and the
+    /// arena has not been freed.
+    unsafe fn commit(&self, at: usize, len: usize) -> io::Result<()> {
+        // SAFETY: the caller's: `base + at` is inside the reservation, and so are the `len` bytes
+        // from it that are committed.
         let p = unsafe { VirtualAlloc(self.base.add(at).cast(), len, MEM_COMMIT, PAGE_READWRITE) };
         if p.is_null() {
             return Err(io::Error::last_os_error());
@@ -95,7 +98,10 @@ impl WinArena {
 
 impl JITMemoryProvider for WinArena {
     fn allocate(&mut self, size: usize, align: u64, kind: JITMemoryKind) -> io::Result<*mut u8> {
-        let align = usize::try_from(align).unwrap_or(usize::MAX);
+        if self.base.is_null() {
+            return Err(io::Error::other("the code arena was freed"));
+        }
+        let align = usize::try_from(align).unwrap_or(usize::MAX).max(1);
         if align > PAGE {
             return Err(io::Error::other("alignment over the page size"));
         }
@@ -105,24 +111,32 @@ impl JITMemoryProvider for WinArena {
             JITMemoryKind::ReadOnly => PAGE_READONLY,
         };
         // Room in the open segment of this kind?
-        if let Some(i) = self.segments.iter().position(|s| {
-            s.target == target && !s.finalized && align_up(s.used, align) + size <= s.len
-        }) {
-            let s = &mut self.segments[i];
-            s.used = align_up(s.used, align);
-            // SAFETY: inside the committed part of the segment, which the check above bounds.
-            let p = unsafe { s.ptr.add(s.used) };
-            s.used += size;
+        let placed = self.segments.iter_mut().find_map(|s| {
+            if s.target != target || s.finalized {
+                return None;
+            }
+            let at = super::jit::fit(s.used, s.len, size, align)?;
+            Some((s, at))
+        });
+        if let Some((s, at)) = placed {
+            // SAFETY: `fit` gave `at + size <= s.len` without overflow, and `s.ptr` is the start
+            // of the segment's `len` committed bytes.
+            let p = unsafe { s.ptr.add(at) };
+            s.used = at + size;
             return Ok(p);
         }
         // Otherwise a new run of pages (a segment that is the last of the reservation could grow,
         // but code is placed one function at a time and a new segment costs one page at most).
-        let len = align_up(size, PAGE);
-        if self.next + len > self.size {
-            return Err(io::Error::other("the reserved code arena is full"));
+        let full = || io::Error::other("the reserved code arena is full");
+        let len = size.checked_next_multiple_of(PAGE).ok_or_else(full)?;
+        if self.next.checked_add(len).is_none_or(|end| end > self.size) {
+            return Err(full());
         }
-        self.commit(self.next, len)?;
-        // SAFETY: inside the reservation, just committed.
+        // SAFETY: `next + len <= size`, tested above without overflow, and the arena was not freed
+        // (`base` is not null: tested first).
+        unsafe { self.commit(self.next, len) }?;
+        // SAFETY: `next + len <= size` (tested above, without overflow), so the pointer is inside
+        // the reservation, and the pages from it are committed (`commit`, which failed otherwise).
         let ptr = unsafe { self.base.add(self.next) };
         self.next += len;
         self.segments.push(Segment {

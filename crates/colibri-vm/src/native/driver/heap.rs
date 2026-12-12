@@ -7,10 +7,25 @@
 //!
 //! Each function returns `None` where the machine code leaves for its slow block (nothing changed
 //! by then) and the result of the instruction where it does the work.
-
-// Pending the unsafe audit (phase 7, A1): the blocks below have no `SAFETY:` comment yet. Remove
-// this when this file's audit lands.
-#![expect(clippy::undocumented_unsafe_blocks)]
+//!
+//! # The contract of the `unsafe fn`s here
+//!
+//! Every pointer to a `Value` (`at`, `to`, `from`) is the address of a live register: 24
+//! initialised bytes of the register file, that the Rust side does not use while the function
+//! runs, and `hl` is the layout the probe found (`Hl::get`), whose every offset `layout::check_heap`
+//! read back from real objects. What each function reads through an offset it reads after the
+//! tag of the register says what is there (`rc_object` tests the tag before it follows the word),
+//! and the objects the words lead to are alive because the register (or the local of the scenario)
+//! holds a reference. Every index is tested against the length that the object states before it
+//! is used (`obj_field`: `idx < len`; `list_elem`: `idx < len`; `list_push`: `len < cap`), and a
+//! pointer word (the block of fields, the buffer, the guard) is followed only when the object's
+//! own flags and counts were read first, exactly as the machine code does. So each `SAFETY`
+//! comment below says "the caller's" and names what it adds.
+//!
+//! The reference counts are changed by hand (`count`): by the protocol that `Rc` has in the layout
+//! the probe checked (`probe_rc` finds the strong count by experiment), and the scenarios compare
+//! them with `Rc::strong_count` after every step. The tests of this file are the Miri cases of
+//! those claims (`native::driver`, the Miri job).
 
 use std::rc::Rc;
 
@@ -45,25 +60,31 @@ impl Hl {
 }
 
 unsafe fn rd<T: Copy>(p: *const u8, off: i32) -> T {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe { p.offset(off as isize).cast::<T>().read() }
 }
 
 unsafe fn wr<T>(p: *mut u8, off: i32, v: T) {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe { p.offset(off as isize).cast::<T>().write(v) }
 }
 
-/// SAFETY: `at` is a value.
+/// # Safety
+/// `at` is a value.
 unsafe fn tag(at: *const Value) -> u8 {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe { rd::<u8>(at.cast(), 0) }
 }
 
 /// The `Rc` word of the value at `at`, as a pointer.
 unsafe fn word(hl: &Hl, at: *const Value) -> *mut u8 {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe { rd::<*mut u8>(at.cast(), hl.lay.word) }
 }
 
 /// `rc_object`: the object of the `Rc` in the register at `at`, when it has tag `t`.
 unsafe fn rc_object(hl: &Hl, at: *const Value, t: u8) -> Option<*mut u8> {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe { (tag(at) == t).then(|| word(hl, at).offset(hl.h.rc_data as isize)) }
 }
 
@@ -74,6 +95,7 @@ fn counted(hl: &Hl, t: u8) -> bool {
 
 /// `obj_field`.
 pub unsafe fn obj_field(hl: &Hl, at: *const Value, idx: u16, write: bool) -> Option<*mut u8> {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe {
         let o = rc_object(hl, at, hl.h.tag_obj)?;
         if write && rd::<u8>(o, hl.h.obj_frozen) != 0 {
@@ -98,6 +120,7 @@ pub unsafe fn obj_field(hl: &Hl, at: *const Value, idx: u16, write: bool) -> Opt
 
 /// `scalar_at`: the bits of the scalar of kind `k` at `at`.
 pub unsafe fn scalar_at(hl: &Hl, at: *const u8, k: Kind) -> Option<i64> {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe {
         if rd::<u8>(at, 0) != hl.tag_of_kind(k) {
             return None;
@@ -112,6 +135,7 @@ pub unsafe fn scalar_at(hl: &Hl, at: *const u8, k: Kind) -> Option<i64> {
 
 /// `put_scalar`.
 unsafe fn put_scalar(hl: &Hl, at: *mut u8, k: Kind, bits: i64) {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe {
         wr::<u8>(at, 0, hl.tag_of_kind(k));
         match k {
@@ -123,15 +147,18 @@ unsafe fn put_scalar(hl: &Hl, at: *mut u8, k: Kind, bits: i64) {
 }
 
 unsafe fn is_plain(hl: &Hl, at: *const u8) -> bool {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe { rd::<u8>(at, 0) < hl.lay.first_boxed }
 }
 
 /// `copy_words`: 24 bytes, as bytes (what is not initialised stays so).
 unsafe fn copy_words(from: *const u8, to: *mut u8) {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe { std::ptr::copy_nonoverlapping(from, to, 24) }
 }
 
 unsafe fn count(hl: &Hl, w: *mut u8, by: isize) {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe {
         let n = rd::<usize>(w, hl.h.rc_strong);
         wr::<usize>(w, hl.h.rc_strong, n.wrapping_add_signed(by));
@@ -140,6 +167,7 @@ unsafe fn count(hl: &Hl, w: *mut u8, by: isize) {
 
 /// `dup_into`: `*to = (*from).dup()` for a plain scalar or a counted `Rc`, over a plain scalar.
 pub unsafe fn dup_into(hl: &Hl, from: *const Value, to: *mut Value) -> Option<()> {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe {
         if !is_plain(hl, to.cast()) {
             return None;
@@ -160,6 +188,7 @@ pub unsafe fn dup_into(hl: &Hl, from: *const Value, to: *mut Value) -> Option<()
 /// `drop_inline`: a plain scalar becomes `()`; a counted `Rc` with another reference becomes `()`
 /// and then loses one count; the last reference is not touched.
 pub unsafe fn drop_inline(hl: &Hl, at: *mut Value) -> Option<()> {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe {
         let t = tag(at);
         if t < hl.lay.first_boxed {
@@ -181,6 +210,7 @@ pub unsafe fn drop_inline(hl: &Hl, at: *mut Value) -> Option<()> {
 
 /// `store_local_inline`: `to = take(from)`, letting go of what `to` held as `drop_inline` does.
 pub unsafe fn store_local_inline(hl: &Hl, to: *mut Value, from: *mut Value) -> Option<()> {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe {
         let t = tag(to);
         let old = if t < hl.lay.first_boxed {
@@ -205,16 +235,19 @@ pub unsafe fn store_local_inline(hl: &Hl, to: *mut Value, from: *mut Value) -> O
 
 /// `obj_get_inline` of a scalar of kind `k`.
 pub unsafe fn obj_get(hl: &Hl, at: *const Value, idx: u16, k: Kind) -> Option<i64> {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe { scalar_at(hl, obj_field(hl, at, idx, false)?, k) }
 }
 
 /// `obj_get_inline` of any value, into `to`.
 pub unsafe fn obj_get_value(hl: &Hl, at: *const Value, idx: u16, to: *mut Value) -> Option<()> {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe { dup_into(hl, obj_field(hl, at, idx, false)?.cast(), to) }
 }
 
 /// `obj_set_inline` of a scalar.
 pub unsafe fn obj_set(hl: &Hl, at: *const Value, idx: u16, k: Kind, bits: i64) -> Option<()> {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe {
         let field = obj_field(hl, at, idx, true)?;
         if !is_plain(hl, field) {
@@ -227,6 +260,7 @@ pub unsafe fn obj_set(hl: &Hl, at: *const Value, idx: u16, k: Kind, bits: i64) -
 
 /// `obj_set_inline` of the value in `from`, which moves.
 pub unsafe fn obj_set_value(hl: &Hl, at: *const Value, idx: u16, from: *mut Value) -> Option<()> {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe {
         let field = obj_field(hl, at, idx, true)?;
         if !is_plain(hl, field) {
@@ -240,6 +274,7 @@ pub unsafe fn obj_set_value(hl: &Hl, at: *const Value, idx: u16, from: *mut Valu
 
 /// `unpack_inline` of part 0 into `to`: an object's field 0, or the object of a `SomeObj`.
 pub unsafe fn unpack_value(hl: &Hl, at: *const Value, i: u16, to: *mut Value) -> Option<()> {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe {
         if i == 0 && tag(at) == hl.h.tag_some_obj {
             if !is_plain(hl, to.cast()) {
@@ -257,6 +292,7 @@ pub unsafe fn unpack_value(hl: &Hl, at: *const Value, i: u16, to: *mut Value) ->
 
 /// `list_object`.
 unsafe fn list_object(hl: &Hl, at: *const Value, write: bool) -> Option<*mut u8> {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe {
         let l = rc_object(hl, at, hl.lay.tag_list)?;
         let borrow = rd::<isize>(l, hl.h.list_borrow);
@@ -275,6 +311,7 @@ unsafe fn list_object(hl: &Hl, at: *const Value, write: bool) -> Option<*mut u8>
 
 /// `list_elem`: the address of element `idx`, unsigned.
 unsafe fn list_elem(hl: &Hl, l: *mut u8, idx: i64) -> Option<*mut u8> {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe {
         if (idx as u64) >= rd::<usize>(l, hl.h.list_len) as u64 {
             return None;
@@ -286,16 +323,19 @@ unsafe fn list_elem(hl: &Hl, l: *mut u8, idx: i64) -> Option<*mut u8> {
 
 /// `list_len_inline`.
 pub unsafe fn list_len(hl: &Hl, at: *const Value) -> Option<i64> {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe { Some(rd::<usize>(list_object(hl, at, false)?, hl.h.list_len) as i64) }
 }
 
 /// `list_get_inline` of a scalar.
 pub unsafe fn list_get(hl: &Hl, at: *const Value, idx: i64, k: Kind) -> Option<i64> {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe { scalar_at(hl, list_elem(hl, list_object(hl, at, false)?, idx)?, k) }
 }
 
 /// `list_get_inline` of any value, into `to`.
 pub unsafe fn list_get_value(hl: &Hl, at: *const Value, idx: i64, to: *mut Value) -> Option<()> {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe {
         let e = list_elem(hl, list_object(hl, at, false)?, idx)?;
         dup_into(hl, e.cast(), to)
@@ -304,6 +344,7 @@ pub unsafe fn list_get_value(hl: &Hl, at: *const Value, idx: i64, to: *mut Value
 
 /// `list_set_inline` of a scalar.
 pub unsafe fn list_set(hl: &Hl, at: *const Value, idx: i64, k: Kind, bits: i64) -> Option<()> {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe {
         let e = list_elem(hl, list_object(hl, at, true)?, idx)?;
         if !is_plain(hl, e) {
@@ -316,6 +357,7 @@ pub unsafe fn list_set(hl: &Hl, at: *const Value, idx: i64, k: Kind, bits: i64) 
 
 /// `list_set_inline` of the value in `from`, which moves.
 pub unsafe fn list_set_value(hl: &Hl, at: *const Value, idx: i64, from: *mut Value) -> Option<()> {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe {
         let e = list_elem(hl, list_object(hl, at, true)?, idx)?;
         if !is_plain(hl, e) {
@@ -329,6 +371,7 @@ pub unsafe fn list_set_value(hl: &Hl, at: *const Value, idx: i64, from: *mut Val
 
 /// `list_push_inline` of a scalar.
 pub unsafe fn list_push(hl: &Hl, at: *const Value, k: Kind, bits: i64) -> Option<()> {
+    // SAFETY: the caller's: the contract of the module doc.
     unsafe {
         let l = list_object(hl, at, true)?;
         let len = rd::<usize>(l, hl.h.list_len);
@@ -364,7 +407,7 @@ pub fn class_objects_are_read_and_written_by_offset(regs: *mut Value) {
     let hl = &Hl::get();
     let own = obj(vec![Value::Int(5), Value::Float(2.5)]);
     let three = obj(vec![Value::Int(1), Value::Bool(true), Value::str("s")]);
-    // SAFETY (everywhere below): `regs` points at registers that are live and not used by the
+    // SAFETY: everywhere below: `regs` points at registers that are live and not used by the
     // Rust side while a function here runs (the closures that borrow an object read its flag
     // only); the objects are alive as long as the register or the local that holds them.
     unsafe {

@@ -25,10 +25,6 @@
 //! The offsets and tags compiled code uses are the fields of [`Layout`], read from the probe, never
 //! the constants of the contract directly, so that what was checked is what is emitted.
 
-// Pending the unsafe audit (phase 7, A1): the blocks below have no `SAFETY:` comment yet. Remove
-// this when this file's audit lands.
-#![expect(clippy::undocumented_unsafe_blocks)]
-
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -94,17 +90,17 @@ impl Heap {
     }
 }
 
-/// The tag byte of `v`.
+/// The tag byte of `v`: the contract's own read (`value::layout::tag_byte`), which is safe.
 fn tag_of(v: &Value) -> u8 {
-    // SAFETY: `Value` is `repr(u8)`: the first byte of any value is its tag, initialised.
-    unsafe { std::ptr::from_ref(v).cast::<u8>().read() }
+    contract::tag_byte(v)
 }
 
 /// The 8 bytes at `off` of `v`.
 ///
-/// SAFETY: `v` must have 8 initialised bytes at `off` (`Int`, `Float`, `List`).
+/// # Safety
+/// `v` must have 8 initialised bytes at `off` (`Int`, `Float`, `List`), `off + 8 <= 24`.
 unsafe fn word_at(v: &Value, off: usize) -> i64 {
-    // SAFETY: the caller's.
+    // SAFETY: the caller's: the 8 bytes are in the value and initialised.
     unsafe {
         std::ptr::from_ref(v)
             .cast::<u8>()
@@ -116,7 +112,8 @@ unsafe fn word_at(v: &Value, off: usize) -> i64 {
 
 /// The byte at `off` of `v`.
 ///
-/// SAFETY: `v` must have an initialised byte at `off` (`Bool`).
+/// # Safety
+/// `v` must have an initialised byte at `off` (`Bool`), `off < 24`.
 unsafe fn byte_at(v: &Value, off: usize) -> u8 {
     // SAFETY: the caller's.
     unsafe { std::ptr::from_ref(v).cast::<u8>().add(off).read() }
@@ -215,7 +212,9 @@ pub(crate) fn probe() -> Option<Layout> {
 
 /// The word at `off` of `v` as a pointer (the `Rc` of a `List`, `Obj`, `SomeObj`).
 ///
-/// SAFETY: `v` must have a pointer in the 8 bytes at `off`.
+/// # Safety
+/// `v` must have a pointer in the 8 initialised bytes at `off` (`off + 8 <= 24`). The pointer is
+/// only read, not followed.
 unsafe fn ptr_at(v: &Value, off: usize) -> *const u8 {
     // SAFETY: the caller's.
     unsafe {
@@ -229,7 +228,10 @@ unsafe fn ptr_at(v: &Value, off: usize) -> *const u8 {
 
 /// `T` at `off` of the object at `obj`, read the way compiled code reads it.
 ///
-/// SAFETY: `obj + off` must be an initialised, aligned `T` inside a live allocation.
+/// # Safety
+/// `obj + off` must be an initialised, aligned `T` inside a live allocation (`obj` is an object,
+/// the start of an `Rc`'s data or of its box, or a block that `check_heap` found to be the real
+/// one; `off` is inside what [`offsets_inside`] says).
 unsafe fn read_at<T: Copy>(obj: *const u8, off: i32) -> T {
     // SAFETY: the caller's.
     unsafe { obj.offset(off as isize).cast::<T>().read() }
@@ -265,7 +267,8 @@ fn probe_rc() -> Option<(i32, i32)> {
     let v = Value::Obj(Rc::clone(&rc));
     let mut extra: Vec<Rc<ClassObj>> = (0..3).map(|_| Rc::clone(&rc)).collect();
     let _weak = [Rc::downgrade(&rc), Rc::downgrade(&rc)];
-    // SAFETY: `v` is an `Obj`: an `Rc` pointer at `WORD`, to a live `RcBox`.
+    // SAFETY: `v` is an `Obj`: an `Rc` pointer at `WORD` (checked by `probe` before this runs: it
+    // reads the word of a `List`, the same place), 8 initialised bytes of the 24.
     let word = unsafe { ptr_at(&v, contract::WORD) };
     let data = (Rc::as_ptr(&rc) as usize).checked_sub(word as usize)?;
     if !(16..=64).contains(&data) || data % 8 != 0 {
@@ -273,7 +276,12 @@ fn probe_rc() -> Option<(i32, i32)> {
     }
     let n = Rc::strong_count(&rc);
     let counts_at = |extra: &mut Vec<Rc<ClassObj>>, off: usize| -> Option<[usize; 3]> {
-        // SAFETY: `off + 8 <= data`, inside the `RcBox` header; the three reads follow the count.
+        // SAFETY: `off + 8 <= data`: `off` is a multiple of 8 below `data`, and `data` is the
+        // distance from the `Rc`'s word to the object (16..=64, a multiple of 8, tested above).
+        // The bytes between them are the header of the `RcInner` (the two counts) that the live
+        // `rc` (a count held by `v`) keeps allocated, `word` being the start of it, 8-aligned: an
+        // assumption about the standard library's `Rc`, which Miri checks at every run of
+        // `native::layout` (it refuses a read outside the allocation). They are plain integers.
         let read = || unsafe { word.add(off).cast::<usize>().read() };
         let five = read();
         let six = {
@@ -322,14 +330,32 @@ pub(crate) fn probe_heap(lay: &Layout) -> Option<Heap> {
         list_guard: contract::LIST_GUARD as i32,
         guard_held: contract::GUARD_ITERATIONS as i32,
     };
-    check_heap(lay, &heap).then_some(heap)
+    // SAFETY: the offsets are the contract's (`offset_of!` of the fields they name) and those
+    // that `probe_rc` found the counts at, so each is on initialised bytes of its object.
+    unsafe { check_heap(lay, &heap) }.then_some(heap)
 }
 
 /// Builds objects and lists and reads them back through `heap`: true when every offset is where
 /// `heap` says. A pointer that was read is followed only after it was found to be the real
-/// address (a wrong offset must make this false, not a wild read); every other read is inside the
-/// object, so an offset a little off reads other bytes of it.
-pub(crate) fn check_heap(lay: &Layout, heap: &Heap) -> bool {
+/// address (a wrong offset must make this false, not a wild read); an offset outside its object,
+/// or not aligned for its read, is refused before any read ([`offsets_inside`]); every other read
+/// is inside the object, so an offset a little off reads other bytes of it.
+///
+/// # Safety
+/// Every offset of `heap` that [`offsets_inside`] accepts must land on initialised bytes of the
+/// objects this builds (a class object of two inline fields and one of three, a list of three
+/// in a buffer of eight, its guard, and the header of their `Rc`s). The offsets of the contract
+/// do (`probe_heap`: `offset_of!` of the very fields, and the counts `probe_rc` found), and so does
+/// each edit of the tests, which Miri runs. Inside an object is not enough: a class object has a
+/// byte of padding after its flags (a `u8` read of `obj_frozen + 1` is undefined behaviour,
+/// which Miri reports), and the inline storage of an object with fewer fields is uninitialised.
+pub(crate) unsafe fn check_heap(lay: &Layout, heap: &Heap) -> bool {
+    // Before any read: every offset puts its read inside the object, so that what follows reads
+    // the object's own bytes whatever `heap` holds (a layout that is not the one assumed is
+    // refused here, or by a value that does not read back, never by a wild read).
+    if !offsets_inside(lay, heap) {
+        return false;
+    }
     let word = lay.word as usize;
     let size = lay.size as i32;
     // The tags of objects are the ones the contract declares.
@@ -354,17 +380,27 @@ pub(crate) fn check_heap(lay: &Layout, heap: &Heap) -> bool {
     ));
     let (two_v, three_v) = (Value::Obj(Rc::clone(&two)), Value::Obj(Rc::clone(&three)));
     let block_at = three.with_fields(|f| f.as_ptr().cast::<u8>());
-    // SAFETY: both are `Obj`s; everything read is inside the `Rc`'s allocation (the offsets are
-    // small), except the block, which is followed only when it is the real one.
-    // Each group of reads is made only if the one before it was right, so a wrong offset ends in
-    // `false` at its first wrong read and never reads on from a place it should not be.
     let objects = 'objects: {
+        // SAFETY: both are `Obj`s, a pointer in the 8 bytes at `word` (`offsets_inside` put the word
+        // inside the value). `o2` and `o3` are checked to be the real objects (`Rc::as_ptr`) before a
+        // read starts from them, so `rc_data` is the real distance; then every offset is inside the
+        // object it is read from and aligned (`offsets_inside`: the sizes of `ClassObj` and of the
+        // header), on initialised bytes (this function's `# Safety`), and the `Rc`s are alive (`two` and `three` hold them). The block is followed only when it is the
+        // real one (`ptr::eq` with `block_at`, before its first read), and a block of three values
+        // is `3 * size` bytes. Each group of reads is made only if the one before it was right, so a
+        // wrong offset ends in `false` at its first wrong read and never reads on from a place it
+        // should not be.
         unsafe {
             let (w2, w3) = (ptr_at(&two_v, word), ptr_at(&three_v, word));
             let (o2, o3) = (
                 w2.wrapping_offset(heap.rc_data as isize),
                 w3.wrapping_offset(heap.rc_data as isize),
             );
+            if !(std::ptr::eq(o2, Rc::as_ptr(&two).cast::<u8>())
+                && std::ptr::eq(o3, Rc::as_ptr(&three).cast::<u8>()))
+            {
+                break 'objects false;
+            }
             if !(read_at::<usize>(w2, heap.rc_strong) == Rc::strong_count(&two)) {
                 break 'objects false;
             }
@@ -408,11 +444,16 @@ pub(crate) fn check_heap(lay: &Layout, heap: &Heap) -> bool {
     }
     // The flags move as the borrow protocol says: a reader counts 1, a writer -1, and freezing
     // sets the flag.
-    // SAFETY: `o2` is the live object of `two`.
+    // SAFETY: `two_v` is an `Obj`; `o2` is the live object of `two` (it was checked to be
+    // `Rc::as_ptr(&two)` above, or `check_heap` returned), and the offsets of the reads below are
+    // inside it and aligned (`offsets_inside`), on initialised bytes (`# Safety`).
     let o2 = unsafe { ptr_at(&two_v, word).wrapping_offset(heap.rc_data as isize) };
     let (mut reader, mut writer) = (0, 0);
+    // SAFETY: `o2` as above, alive while `two` is; the closure runs inside `with_fields`, which
+    // holds a shared borrow, and reads the borrow flag, an `i32`, through the pointer.
     two.with_fields(|_| reader = unsafe { read_at::<i32>(o2, heap.obj_borrow) });
     two.update_field(0, |_| {
+        // SAFETY: as above, inside the writer's borrow.
         writer = unsafe { read_at::<i32>(o2, heap.obj_borrow) }
     });
     two.freeze();
@@ -430,12 +471,20 @@ pub(crate) fn check_heap(lay: &Layout, heap: &Heap) -> bool {
     let list = ListObj::new(items);
     let list_v = Value::List(Rc::clone(&list));
     let buf_at = list.buffer().0.cast::<u8>();
-    // SAFETY: a `List`; fields of the contract (small offsets, inside the allocation); the buffer
-    // and the guard are followed only when they are the real ones.
     'lists: {
+        // SAFETY: `list_v` is a `List`. `l` is checked to be the real list object (`Rc::as_ptr`)
+        // before the first read from it, so `rc_data` is the real distance, and every offset is
+        // inside the list object or the guard's and aligned (`offsets_inside`), on initialised
+        // bytes (`# Safety`); the `Rc`s are alive (`list`
+        // holds the list, which holds the guard). The buffer is followed only when it is the real one
+        // (`ptr::eq` with `buf_at`; it holds 8 values of room, and only 3 are read), the guard only
+        // when `g` is the real guard, before its header is read.
         unsafe {
             let w = ptr_at(&list_v, word);
             let l = w.wrapping_offset(heap.rc_data as isize);
+            if !std::ptr::eq(l, Rc::as_ptr(&list).cast::<u8>()) {
+                break 'lists false;
+            }
             if !(read_at::<usize>(w, heap.rc_strong) == Rc::strong_count(&list)) {
                 break 'lists false;
             }
@@ -486,6 +535,50 @@ pub(crate) fn check_heap(lay: &Layout, heap: &Heap) -> bool {
     }
 }
 
+/// Whether every offset that [`check_heap`] reads from puts the read inside the object it is read
+/// from, aligned for what is read there: the header of an `Rc` (`rc_strong`, `rc_data` bytes
+/// long), a class object, a list object or a guard, by the sizes Rust gives them. The layout of a
+/// value (`size`, `word`, `byte`) must be the contract's, which `probe` read back: another offset
+/// inside the 24 bytes of a value may be padding. A heap that fails this is not one to read back,
+/// whatever else it says. (The distance `rc_data` itself is checked against `Rc::as_ptr` at the
+/// first read, which needs the objects; that the bytes at an accepted offset are initialised is
+/// the `# Safety` of `check_heap`.)
+fn offsets_inside(lay: &Layout, heap: &Heap) -> bool {
+    use colibri_core::heap::Guard;
+    use std::mem::size_of;
+    // A read of `width` bytes at `off`, inside `extent` bytes and at a multiple of `align` (the
+    // objects themselves are aligned to 8).
+    let fits = |off: i32, width: usize, align: usize, extent: usize| {
+        usize::try_from(off)
+            .is_ok_and(|o| o % align == 0 && o.checked_add(width).is_some_and(|end| end <= extent))
+    };
+    let (obj, list, guard) = (
+        size_of::<ClassObj>(),
+        size_of::<ListObj>(),
+        size_of::<Guard>(),
+    );
+    let Ok(header) = usize::try_from(heap.rc_data) else {
+        return false;
+    };
+    let size = size_of::<Value>();
+    lay.size == size as i64
+        && lay.word == contract::WORD as i32
+        && lay.byte == contract::BYTE as i32
+        && header <= 64
+        && fits(heap.rc_strong, 8, 8, header)
+        && fits(contract::OBJ_TY as i32, 4, 4, obj)
+        && fits(heap.obj_borrow, 4, 4, obj)
+        && fits(heap.obj_len, 4, 4, obj)
+        && fits(heap.obj_frozen, 1, 1, obj)
+        && fits(heap.obj_fields, 2 * size, 8, obj)
+        && fits(heap.list_borrow, 8, 8, list)
+        && fits(heap.list_len, 8, 8, list)
+        && fits(heap.list_cap, 8, 8, list)
+        && fits(heap.list_ptr, 8, 8, list)
+        && fits(heap.list_guard, 8, 8, list)
+        && fits(heap.guard_held, 8, 8, guard)
+}
+
 /// The layout native code may use, or `None` (checked once per process).
 pub(crate) fn get() -> Option<Layout> {
     static LAYOUT: OnceLock<Option<Layout>> = OnceLock::new();
@@ -517,11 +610,16 @@ mod tests {
     fn a_wrong_offset_is_caught_by_the_heap_probe() {
         let lay = probe().expect("the layout the native tier assumes");
         let heap = lay.heap.expect("the heap layout the native tier assumes");
-        assert!(check_heap(&lay, &heap), "the layout itself passes");
+        // SAFETY: the contract's offsets (`probe_heap`).
+        let read = unsafe { check_heap(&lay, &heap) };
+        assert!(read, "the layout itself passes");
         type Edit = (&'static str, fn(&mut Heap));
-        let edits: [Edit; 15] = [
+        let edits: [Edit; 16] = [
             ("rc_strong", |h| h.rc_strong += 8),
             ("rc_data", |h| h.rc_data -= 8),
+            // Inside the limit of `offsets_inside`, so only the check against `Rc::as_ptr` stops
+            // it: the objects would be read 8 bytes late.
+            ("rc_data further", |h| h.rc_data += 8),
             ("tag_obj", |h| h.tag_obj += 1),
             ("tag_some_obj", |h| h.tag_some_obj += 1),
             ("obj_borrow", |h| h.obj_borrow += 4),
@@ -539,7 +637,107 @@ mod tests {
         for (name, edit) in edits {
             let mut wrong = heap;
             edit(&mut wrong);
-            assert!(!check_heap(&lay, &wrong), "{name} off by some: not caught");
+            // SAFETY: each edit moves one offset onto other initialised bytes of its object (a
+            // neighbouring field), or outside the object or off its alignment, which
+            // `offsets_inside` refuses before any read. Miri runs this test, and reports an edit
+            // that reads padding.
+            let read = unsafe { check_heap(&lay, &wrong) };
+            assert!(!read, "{name} off by some: not caught");
+        }
+    }
+
+    /// The heap probe reads at the offsets it is given, so each must put the read inside the object
+    /// it is read from (`offsets_inside`): the real layout does, and an offset that is negative, past
+    /// the object's size, or so large that adding the width overflows, does not, whichever field
+    /// it is in. (`check_heap` then refuses at once, before any read: a wild offset is not a wild
+    /// read.)
+    #[test]
+    fn an_offset_outside_its_object_is_refused_before_it_is_read() {
+        let lay = probe().expect("the layout the native tier assumes");
+        let heap = lay.heap.expect("the heap layout the native tier assumes");
+        assert!(offsets_inside(&lay, &heap), "the layout itself");
+        type Edit = (&'static str, fn(&mut Heap, i32));
+        let fields: [Edit; 13] = [
+            ("rc_strong", |h, v| h.rc_strong = v),
+            ("rc_data", |h, v| h.rc_data = v),
+            ("obj_borrow", |h, v| h.obj_borrow = v),
+            ("obj_len", |h, v| h.obj_len = v),
+            ("obj_frozen", |h, v| h.obj_frozen = v),
+            ("obj_fields", |h, v| h.obj_fields = v),
+            ("list_borrow", |h, v| h.list_borrow = v),
+            ("list_len", |h, v| h.list_len = v),
+            ("list_cap", |h, v| h.list_cap = v),
+            ("list_ptr", |h, v| h.list_ptr = v),
+            ("list_guard", |h, v| h.list_guard = v),
+            ("guard_held", |h, v| h.guard_held = v),
+            ("rc_data (too far)", |h, v| {
+                h.rc_data = v.saturating_abs() / 2 + 4096
+            }),
+        ];
+        for (name, set) in fields {
+            for v in [-1, i32::MIN, i32::MAX, 4096, 1 << 20] {
+                let mut wild = heap;
+                set(&mut wild, v);
+                assert!(
+                    !offsets_inside(&lay, &wild),
+                    "{name} = {v} is outside its object"
+                );
+                // SAFETY: `offsets_inside` refuses this heap (asserted above), and `check_heap`
+                // asks it before any read.
+                assert!(!unsafe { check_heap(&lay, &wild) }, "{name} = {v} was read");
+            }
+        }
+        for wild in [
+            Layout { word: 20, ..lay },
+            Layout { byte: -1, ..lay },
+            Layout { size: 25, ..lay },
+        ] {
+            assert!(!offsets_inside(&wild, &heap));
+            // SAFETY: as above.
+            assert!(!unsafe { check_heap(&wild, &heap) });
+        }
+    }
+
+    /// Inside its object is not enough for a read to be defined: it must be aligned for what is
+    /// read, and a value's word and byte must be the ones `probe` read back (the rest of a value's
+    /// 24 bytes may be padding). `offsets_inside` refuses an offset off its alignment, in every
+    /// field read wider than a byte, and any other layout of a value, before `check_heap` reads.
+    #[test]
+    fn a_misaligned_offset_or_another_value_layout_is_refused_before_it_is_read() {
+        let lay = probe().expect("the layout the native tier assumes");
+        let heap = lay.heap.expect("the heap layout the native tier assumes");
+        type Edit = (&'static str, fn(&mut Heap));
+        // Each stays inside its object, a byte or a few off the field's alignment.
+        let edits: [Edit; 11] = [
+            ("rc_strong", |h| h.rc_strong += 4),
+            ("obj_borrow", |h| h.obj_borrow += 1),
+            ("obj_len", |h| h.obj_len += 2),
+            ("obj_fields", |h| h.obj_fields -= 4),
+            ("list_borrow", |h| h.list_borrow += 1),
+            ("list_len", |h| h.list_len += 4),
+            ("list_cap", |h| h.list_cap += 2),
+            ("list_ptr", |h| h.list_ptr -= 4),
+            ("list_guard", |h| h.list_guard += 4),
+            ("guard_held", |h| h.guard_held += 4),
+            ("guard_held, a byte", |h| h.guard_held += 1),
+        ];
+        for (name, edit) in edits {
+            let mut wrong = heap;
+            edit(&mut wrong);
+            assert!(!offsets_inside(&lay, &wrong), "{name} off its alignment");
+            // SAFETY: `offsets_inside` refuses this heap (asserted above), and `check_heap` asks
+            // it before any read.
+            assert!(!unsafe { check_heap(&lay, &wrong) }, "{name} was read");
+        }
+        for wild in [
+            Layout { word: 16, ..lay },
+            Layout { word: 0, ..lay },
+            Layout { byte: 0, ..lay },
+            Layout { byte: 2, ..lay },
+        ] {
+            assert!(!offsets_inside(&wild, &heap), "{wild:?}");
+            // SAFETY: as above.
+            assert!(!unsafe { check_heap(&wild, &heap) });
         }
     }
 

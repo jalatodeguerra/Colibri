@@ -67,13 +67,28 @@ impl JitHandle {
 impl Drop for JitHandle {
     fn drop(&mut self) {
         if let Some(module) = self.module.get_mut().take() {
-            // SAFETY: the handle is held by every `NativeCode` of the module and by every running
-            // activation (`run_native` and `rt_call` keep an `Rc<NativeCode>`), so when it drops no
-            // function of the module is running, and no function pointer of it is kept anywhere
-            // else.
+            // SAFETY: the handle is held by every `NativeCode` and every `LeafCode` of the module
+            // (`_jit`), and they by everything that runs them: an activation (`run_native` and
+            // `rt_call` keep an `Rc<NativeCode>`), a callee entered through the scalar entry (its
+            // chunk's `native.code`, never replaced while an activation is live), a leaf loop
+            // (`leaf_lower::run` keeps an `Rc<LeafCode>`). So when it drops no function of the
+            // module is running. The addresses kept elsewhere (the machine's table of scalar
+            // entries, and the call sites' copies of it, which are in this module's own
+            // `NativeCode`s) are forgotten by `new_generation` (with no activation live) when the
+            // machine lets go of its handle, and a copy is only used with a current stamp.
             unsafe { module.free_memory() };
         }
     }
+}
+
+/// Where `size` bytes aligned to `align` go in a region of `len` bytes of which `used` are taken:
+/// the offset, or `None` when they do not fit, when `align` is 0 or when a sum would overflow. The
+/// code arenas of macOS and Windows place code with it, so that an offset they hand out is always
+/// inside the mapping they own, whatever a caller asks for.
+#[cfg(any(windows, target_os = "macos", test))]
+pub(super) fn fit(used: usize, len: usize, size: usize, align: usize) -> Option<usize> {
+    let at = used.checked_next_multiple_of(align)?;
+    (at.checked_add(size)? <= len).then_some(at)
 }
 
 /// Held while code is defined and finalized in a module (`define_function` to
@@ -91,5 +106,32 @@ impl WriteScope {
             #[cfg(target_os = "macos")]
             _mac: super::jit_mac::WriteScope::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit;
+
+    /// `fit` is what keeps an arena's pointers inside its mapping (the macOS and Windows arenas
+    /// use it): aligned, inside `len`, and `None` for a request that overflows or has no alignment,
+    /// where plain arithmetic would wrap to an offset in range.
+    #[test]
+    fn a_placement_is_aligned_inside_the_region_and_never_wraps() {
+        assert_eq!(fit(0, 64, 64, 1), Some(0));
+        assert_eq!(fit(0, 64, 65, 1), None);
+        assert_eq!(fit(1, 64, 8, 16), Some(16));
+        assert_eq!(fit(1, 64, 48, 16), Some(16));
+        assert_eq!(fit(1, 64, 49, 16), None, "the alignment is paid for");
+        assert_eq!(fit(64, 64, 0, 1), Some(64), "an empty request at the end");
+        assert_eq!(fit(64, 64, 1, 1), None);
+        assert_eq!(fit(0, 64, 8, 0), None, "no alignment");
+        assert_eq!(
+            fit(1, usize::MAX, 8, usize::MAX),
+            None,
+            "the round-up overflows"
+        );
+        assert_eq!(fit(8, 64, usize::MAX, 8), None, "the end overflows");
+        assert_eq!(fit(usize::MAX - 4, usize::MAX, 8, 1), None);
     }
 }

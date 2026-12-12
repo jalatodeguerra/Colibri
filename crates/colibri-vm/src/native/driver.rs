@@ -14,10 +14,6 @@
 //!
 //! CI: the `miri` job runs `cargo miri test -p colibri-vm --features native --lib native::driver`.
 
-// Pending the unsafe audit (phase 7, A1): the blocks below have no `SAFETY:` comment yet. Remove
-// this when this file's audit lands.
-#![expect(clippy::undocumented_unsafe_blocks)]
-
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
@@ -27,17 +23,17 @@ use colibri_core::heap::ListObj;
 use colibri_core::value::Value;
 
 use super::helpers::{
-    materialise, pending_records, rt_call, rt_check_hooks, rt_drop, rt_drop_release, rt_entry,
-    rt_for_list_next, rt_hold_iter, rt_load, rt_map_set_at, rt_pop_fast, rt_push, rt_return,
-    rt_return_mem, rt_settle, rt_store_local_mem, rt_unhold,
+    call, materialise, pending_records, rt_call, rt_check_hooks, rt_drop, rt_drop_release,
+    rt_entry, rt_for_list_next, rt_hold_iter, rt_load, rt_map_set_at, rt_pop_fast, rt_push,
+    rt_return, rt_return_mem, rt_settle, rt_store_local_mem, rt_unhold,
 };
 mod heap;
 
 use super::layout::{self, Layout};
 use super::{
     CALL_RERUN, CALL_RETURNED, CALL_RETURNED_SCALAR, CallDesc, EXIT, Enter, EntryDesc, ExitDesc,
-    FAST_ENTRY, FastInfo, Kind, NativeCode, NativeCtx, NativeFn, RETURNED, activate, fast_sig,
-    start_pc,
+    FAST_ENTRY, FastInfo, Kind, NativeCode, NativeCtx, NativeFn, REC_START, RETURNED, activate,
+    fast_sig, start_pc,
 };
 use crate::bytecode::Chunk;
 use crate::fiber::{FrameKind, VmFiber};
@@ -265,30 +261,40 @@ fn a_refused_call_charges_nothing_and_pushes_nothing(m: &mut Machine, p: &Progra
     let mut ctx = NativeCtx::new(m, &mut fiber);
     ctx.put(0, 3);
     ctx.put(1, 4);
-    // SAFETY: `ctx` is live and used through this pointer only while the helper runs.
+    // `ctx` is live until the `drop` below and is used through this pointer only (**ctx**); its
+    // machine pointer is the one `NativeCtx::new` made from `m`, which the test does not use
+    // meanwhile.
     let ctx_ptr = &raw mut ctx;
+    // SAFETY: `ctx_ptr` points at the live `ctx`.
     let budget = unsafe { (*ctx_ptr).left };
+    // SAFETY: as above; `(*ctx_ptr).machine` is `m`'s pointer, and no helper runs meanwhile.
     let depth = unsafe { (*(*ctx_ptr).machine).max_depth };
     // No native code for the callee.
-    assert_eq!(unsafe { rt_call(ctx_ptr, &raw const desc) }, CALL_RERUN);
+    assert_eq!(call!(rt_call(ctx_ptr, &raw const desc)), CALL_RERUN);
     // With code, but a budget that cannot pay the call.
     *add.native.code.borrow_mut() = Some(code(fake_add, start_pc(&add), Vec::new()));
+    // SAFETY: as above.
     unsafe { (*ctx_ptr).left = 0 };
-    assert_eq!(unsafe { rt_call(ctx_ptr, &raw const desc) }, CALL_RERUN);
+    assert_eq!(call!(rt_call(ctx_ptr, &raw const desc)), CALL_RERUN);
     assert_eq!(
+        // SAFETY: as above.
         unsafe { (*ctx_ptr).left },
         0,
         "a refused call charges nothing"
     );
     // With the budget, but a depth limit that is reached.
+    // SAFETY: as above.
     unsafe { (*ctx_ptr).left = budget };
+    // SAFETY: as above.
     unsafe { (*(*ctx_ptr).machine).max_depth = 1 };
-    assert_eq!(unsafe { rt_call(ctx_ptr, &raw const desc) }, CALL_RERUN);
+    assert_eq!(call!(rt_call(ctx_ptr, &raw const desc)), CALL_RERUN);
     assert_eq!(
+        // SAFETY: as above.
         unsafe { (*ctx_ptr).left },
         budget,
         "nor does a refused depth"
     );
+    // SAFETY: as above; `ctx` is dropped on the next line.
     unsafe { (*(*ctx_ptr).machine).max_depth = depth };
     drop(ctx);
     *add.native.code.borrow_mut() = None;
@@ -319,7 +325,7 @@ fn the_helpers_test_tags_and_never_touch_a_boxed_value(m: &mut Machine, p: &Prog
         entry(vec![(2, Kind::Int), (0, Kind::Int)]),
         entry(vec![(1, Kind::Int)]),
     );
-    // SAFETY (all of this block): `ctx` is live, and used through `ctx_ptr` only.
+    // SAFETY: all of this block: `ctx` is live, and used through `ctx_ptr` only.
     unsafe {
         assert_eq!(rt_entry(ctx_ptr, &raw const both), 1);
         assert_eq!(f64::from_bits((*ctx_ptr).get(0) as u64), 1.5);
@@ -660,7 +666,9 @@ fn materialise_makes_the_frames_of_the_records(m: &mut Machine, p: &Program) {
     let mut fiber = fiber_for(m, &main);
     let mut ctx = NativeCtx::new(m, &mut fiber);
     let cp = &raw mut ctx;
-    // SAFETY (all of this block): `ctx` is live, and used through `cp` only.
+    // SAFETY: all of this block: `ctx` is live, and used through `cp` only; the references that
+    // `fib` and `mach` make from its fiber and machine pointers (**machine and fiber**) end
+    // before the next helper runs (Miri checks it under Stacked Borrows).
     unsafe {
         push_records(cp, &descs);
         assert_eq!(pending_records(&*cp), 2);
@@ -687,6 +695,55 @@ fn materialise_makes_the_frames_of_the_records(m: &mut Machine, p: &Program) {
     records_teardown(m, &add);
 }
 
+/// More records than the buffer starts with: `rt_push` grows it (`push_slow`), the records written
+/// before are kept, `rec_top` and `rec_limit` stay inside the new buffer (**records**), and
+/// `materialise` makes a frame of every one of them. Miri checks that every write and read of a
+/// record is inside the buffer, which moves when it grows.
+fn the_record_buffer_grows_and_every_record_stays_inside_it(m: &mut Machine, p: &Program) {
+    let (main, add, descs) = records_setup(m, p);
+    let one = &descs[1];
+    let mut fiber = fiber_for(m, &main);
+    let mut ctx = NativeCtx::new(m, &mut fiber);
+    let cp = &raw mut ctx;
+    let n = REC_START + 20;
+    // SAFETY: all of this block: `ctx` is live, and used through `cp` only; the references that
+    // `fib` and `mach` make from its fiber and machine pointers (**machine and fiber**) end
+    // before the next helper runs (Miri checks it under Stacked Borrows).
+    unsafe {
+        // Room for the depth and the budget of `n` more frames, so that only the buffer is the
+        // limit.
+        let depth = mach(cp).max_depth;
+        mach(cp).max_depth = n + 10;
+        (*cp).left = i64::MAX / 2;
+        super::helpers::refresh_limit(&mut *cp);
+        let inside = |c: *mut NativeCtx| {
+            let end = (*c).rec_buf.add((*c).recs.len());
+            (*c).rec_buf <= (*c).rec_top && (*c).rec_top <= (*c).rec_limit && (*c).rec_limit <= end
+        };
+        assert!(inside(cp));
+        let first = (*cp).rec_buf;
+        for i in 0..n {
+            let fp = rt_push(cp, &raw const **one);
+            assert!(fp > 1, "push {i} was refused: {fp}");
+            assert!(inside(cp), "after push {i}");
+            assert_eq!(pending_records(&*cp), i + 1);
+        }
+        assert_eq!((*cp).recs.len(), 2 * REC_START, "the buffer doubled once");
+        assert_ne!((*cp).rec_buf, first, "and moved");
+        // Every record is there, in order: each is one window further than the one before.
+        let bases: Vec<usize> = (0..n).map(|i| (*(*cp).rec_buf.add(i)).base).collect();
+        assert!(bases.windows(2).all(|w| w[1] == w[0] + 1), "{bases:?}");
+        materialise(&mut *cp);
+        assert_eq!(pending_records(&*cp), 0);
+        assert_eq!(fib(cp).frames.len(), 1 + n);
+        assert!(inside(cp));
+        mach(cp).max_depth = depth;
+    }
+    drop(ctx);
+    drop(fiber);
+    records_teardown(m, &add);
+}
+
 /// A panic in a helper while records are pending makes their frames before it is parked: whoever
 /// raises it again finds the stack.
 fn a_panic_in_a_helper_makes_the_frames_of_the_records(m: &mut Machine, p: &Program) {
@@ -694,7 +751,7 @@ fn a_panic_in_a_helper_makes_the_frames_of_the_records(m: &mut Machine, p: &Prog
     let mut fiber = fiber_for(m, &main);
     let mut ctx = NativeCtx::new(m, &mut fiber);
     let cp = &raw mut ctx;
-    // SAFETY (all of this block): as above.
+    // SAFETY: all of this block: as above.
     unsafe {
         push_records(cp, &descs);
         // The register does not exist: the helper's index panics.
@@ -716,7 +773,7 @@ fn a_pending_hook_panic_is_raised_with_the_frames_made(m: &mut Machine, p: &Prog
     let mut fiber = fiber_for(m, &main);
     let mut ctx = NativeCtx::new(m, &mut fiber);
     let cp = &raw mut ctx;
-    // SAFETY (all of this block): as above.
+    // SAFETY: all of this block: as above.
     unsafe {
         push_records(cp, &descs);
         mach(cp).core.hook_panics.push(PanicInfo {
@@ -750,7 +807,7 @@ fn a_release_that_can_run_user_code_makes_the_frames_first(m: &mut Machine, p: &
     let mut fiber = fiber_for(m, &main);
     let mut ctx = NativeCtx::new(m, &mut fiber);
     let cp = &raw mut ctx;
-    // SAFETY (all of this block): as above.
+    // SAFETY: all of this block: as above.
     unsafe {
         push_records(cp, &descs[..1]);
         let base = fib(cp).frames.len();
@@ -816,7 +873,7 @@ fn a_replaced_map_entry_releases_like_a_local(m: &mut Machine, p: &Program) {
     let mut fiber = fiber_for(m, &main);
     let mut ctx = NativeCtx::new(m, &mut fiber);
     let cp = &raw mut ctx;
-    // SAFETY (all of this block): as above.
+    // SAFETY: all of this block: as above.
     unsafe {
         push_records(cp, &descs[..1]);
         let rb = (*(*cp).rec_top.sub(1)).base;
@@ -864,7 +921,7 @@ fn a_call_and_a_return_through_the_helpers_find_the_frames_of_the_records(
     let mut fiber = fiber_for(m, &main);
     let mut ctx = NativeCtx::new(m, &mut fiber);
     let cp = &raw mut ctx;
-    // SAFETY (all of this block): as above.
+    // SAFETY: all of this block: as above.
     unsafe {
         // A return of the record's frame by the helper that pops a real one.
         push_records(cp, &descs[..1]);
@@ -959,28 +1016,40 @@ fn an_activation_that_ends_with_a_record_makes_its_frame(m: &mut Machine, p: &Pr
 /// writes only: no reference to a `Value` or to the buffer of a list is made, as none is in
 /// machine code, so what Miri checks is that the pointers compiled code uses stay valid across
 /// what the helpers and the setters of the list do.
+///
+/// # The contract of the `unsafe fn`s
+/// As that of `heap.rs`: `ctx` is live with a current `regs_ptr`; `base + r` is a register of the
+/// file (the scenarios use registers they made room for: `fiber.regs` has at least `base + r + 1`
+/// values); `lay` is the probed layout; a value is read through its tag first.
 mod inline {
     use super::*;
 
     /// The address of register `r` of the frame at `base`, from the context's pointer.
     ///
-    /// SAFETY: `ctx` is live and its `regs_ptr` current.
+    /// # Safety
+    /// `ctx` is live and its `regs_ptr` current.
     pub unsafe fn reg(ctx: *mut NativeCtx, base: usize, r: u16) -> *mut Value {
+        // SAFETY: the caller's: the contract of this module.
         unsafe { (*ctx).regs_ptr.add(base + usize::from(r)) }
     }
 
-    /// SAFETY: `at` is a value.
+    /// # Safety
+    /// `at` is a value.
     pub unsafe fn tag(at: *const Value) -> u8 {
+        // SAFETY: the caller's: the contract of this module.
         unsafe { at.cast::<u8>().read() }
     }
 
-    /// SAFETY: `at` is a variant with a word at `lay.word`.
+    /// # Safety
+    /// `at` is a variant with a word at `lay.word`.
     unsafe fn word(at: *const Value, lay: &Layout) -> i64 {
+        // SAFETY: the caller's: the contract of this module.
         unsafe { at.cast::<u8>().add(lay.word as usize).cast::<i64>().read() }
     }
 
     /// `load` of kind `Int`: the payload when the tag is `Int`.
     pub unsafe fn load_int(ctx: *mut NativeCtx, base: usize, r: u16, lay: &Layout) -> Option<i64> {
+        // SAFETY: the caller's: the contract of this module.
         unsafe {
             let at = reg(ctx, base, r);
             (tag(at) == lay.tag_int).then(|| word(at, lay))
@@ -994,6 +1063,7 @@ mod inline {
         r: u16,
         lay: &Layout,
     ) -> Option<bool> {
+        // SAFETY: the caller's: the contract of this module.
         unsafe {
             let at = reg(ctx, base, r);
             (tag(at) == lay.tag_bool).then(|| at.cast::<u8>().add(lay.byte as usize).read() != 0)
@@ -1002,12 +1072,14 @@ mod inline {
 
     /// `is_plain_at`.
     pub unsafe fn is_plain(at: *const Value, lay: &Layout) -> bool {
+        // SAFETY: the caller's: the contract of this module.
         unsafe { tag(at) < lay.first_boxed }
     }
 
     /// `StoreLocal` into a register in memory: a plain scalar there becomes `()` by its tag;
     /// anything else leaves native code (false).
     pub unsafe fn drop_plain(ctx: *mut NativeCtx, base: usize, r: u16, lay: &Layout) -> bool {
+        // SAFETY: the caller's: the contract of this module.
         unsafe {
             let at = reg(ctx, base, r);
             if !is_plain(at, lay) {
@@ -1025,6 +1097,7 @@ mod inline {
         (to, from): (u16, u16),
         lay: &Layout,
     ) -> bool {
+        // SAFETY: the caller's: the contract of this module.
         unsafe {
             let (to, from) = (reg(ctx, base, to), reg(ctx, base, from));
             if !is_plain(to, lay) {
@@ -1056,6 +1129,7 @@ mod inline {
         (idx, budget): (i64, i64),
         lay: &Layout,
     ) -> Trip {
+        // SAFETY: the caller's: the contract of this module.
         unsafe {
             let at = reg(ctx, base, a);
             if tag(at) != lay.tag_list || word(at, lay) != (*ctx).held_word as i64 {
@@ -1094,7 +1168,7 @@ fn inline_access_to_registers_follows_the_contract_and_the_file(m: &mut Machine,
     fiber.regs[7] = Value::Str(moved);
     let mut ctx = NativeCtx::new(m, &mut fiber);
     let cp = &raw mut ctx;
-    // SAFETY (all of this block): `ctx` is live, used through `cp` only, and `regs_ptr` is the
+    // SAFETY: all of this block: `ctx` is live, used through `cp` only, and `regs_ptr` is the
     // file's start (`NativeCtx::new`).
     unsafe {
         assert_eq!(inline::load_int(cp, 0, 2, &lay), Some(-9));
@@ -1173,7 +1247,9 @@ fn a_held_list_is_read_through_its_buffer_while_setters_change_its_elements(
         // SAFETY: `ctx` is live, used through `cp` only.
         unsafe { inline::list_trip(cp, 0, 0, (idx, 10), &lay) }
     };
-    // SAFETY (all of this block): `ctx` is live, and used through `cp` only.
+    // SAFETY: all of this block: `ctx` is live, and used through `cp` only; the references that
+    // `fib` and `mach` make from its fiber and machine pointers (**machine and fiber**) end
+    // before the next helper runs (Miri checks it under Stacked Borrows).
     unsafe {
         // Not held, not noted: the helper's. The helper does not note a list nobody holds.
         assert_eq!(trip(cp, 0), inline::Trip::Slow);
@@ -1308,6 +1384,7 @@ fn the_helpers_drive_clean() {
     a_call_through_the_table_pushes_and_pops_the_callee_frame(&mut m, &p);
     a_chain_of_exits_settles_every_frame_from_the_inside_out(&mut m, &p);
     materialise_makes_the_frames_of_the_records(&mut m, &p);
+    the_record_buffer_grows_and_every_record_stays_inside_it(&mut m, &p);
     a_panic_in_a_helper_makes_the_frames_of_the_records(&mut m, &p);
     a_pending_hook_panic_is_raised_with_the_frames_made(&mut m, &p);
     a_release_that_can_run_user_code_makes_the_frames_first(&mut m, &p);
