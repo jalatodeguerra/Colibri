@@ -81,8 +81,9 @@ impl<A: Args, R: FromColibri> Callback<A, R> {
         }
         let f = Value(f);
         let call_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let args = args.into_values(&mut cx);
-            cx.call_value(&f, args)
+            let mut buf = cx.arg_buf();
+            args.push_values(&mut cx, &mut buf);
+            cx.call_value(&f, buf)
         }));
         cx.release(f);
         let value = match call_outcome {

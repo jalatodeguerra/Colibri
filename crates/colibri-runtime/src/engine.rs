@@ -23,9 +23,10 @@ use colibri_core::leaks::Leak;
 use colibri_core::value::Value as CoreValue;
 
 /// A host function as an engine calls it: the context of the call, and the arguments, which
-/// are the caller's references: the function must release them (or hand them on).
+/// are references the engine made for the call and releases when it returns (a function that
+/// keeps one clones it).
 pub(crate) type HostFnImpl =
-    Rc<dyn Fn(&mut dyn HostCx, Vec<CoreValue>) -> Result<CoreValue, HostFault>>;
+    Rc<dyn Fn(&mut dyn HostCx, &[CoreValue]) -> Result<CoreValue, HostFault>>;
 
 /// What a host class customises: how its objects are shown and compared.
 #[derive(Clone, Default)]
@@ -60,6 +61,10 @@ pub(crate) trait HostCx {
 
     /// How many parameters function `f` takes; `None` if there is no such function.
     fn fn_param_count(&self, f: FnId) -> Option<u32>;
+
+    /// An empty buffer for the arguments of a call, to fill and pass to [`HostCx::call`] or
+    /// [`HostCx::call_function`]: the engine reuses the buffers of the calls that ended.
+    fn take_arg_buf(&mut self) -> Vec<CoreValue>;
 
     /// Calls a function of the loaded program.
     fn call(&mut self, f: FnId, args: Vec<CoreValue>) -> Result<CoreValue, Box<PanicInfo>>;

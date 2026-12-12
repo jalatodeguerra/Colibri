@@ -170,7 +170,7 @@ impl Machine {
         if fiber.regs.len() < need {
             fiber.regs.resize(need, Value::Unit);
         }
-        for (i, v) in args.into_iter().enumerate() {
+        for (i, v) in args.drain(..).enumerate() {
             let slot = base + i;
             if i < nparams {
                 fiber.regs[slot] = v;
@@ -178,6 +178,7 @@ impl Machine {
                 self.release(v);
             }
         }
+        self.keep_arg_buf(args);
         if let Some(c) = closure {
             self.install_captures(fiber, base, c);
         }

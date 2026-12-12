@@ -22,7 +22,19 @@ use crate::types::{TypeDesc, TypeRegistry};
 /// [`IntoColibri`] and [`FromColibri`]; implementations for host types take it apart with
 /// [`Value::field`] and [`Value::variant_index`] and build one with [`Cx::new_struct`].
 #[derive(Clone)]
+// `Value::slice_of` depends on this: it reads a slice of the engine's values as a slice of these.
+#[repr(transparent)]
 pub struct Value(pub(crate) Inner);
+
+impl Value {
+    /// The values of the engine as the host sees them, without copying.
+    pub(crate) fn slice_of(inner: &[Inner]) -> &[Value] {
+        // SAFETY: `Value` is `repr(transparent)` over `Inner`, so a slice of one has the layout
+        // of a slice of the other, with the same alignment and length; the result borrows
+        // `inner`, so it lives no longer, and `Value` has no invariant that `Inner` lacks.
+        unsafe { &*(std::ptr::from_ref(inner) as *const [Value]) }
+    }
+}
 
 /// Prints the same for an optional object whichever engine made it (the VM keeps one without its
 /// `Option` box; this shows the box).
@@ -256,6 +268,11 @@ impl FromColibri for Value {
 }
 
 /// A Rust type that can be passed to Colibri.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed to Colibri",
+    label = "no conversion into a Colibri value",
+    note = "these convert: numbers, `bool`, `String` and `&str`, `()`, `Vec<T>`, `Option<T>`, `Result<T, String>`, maps, tuples of up to 8 values, `Bytes`, `Handle<T>`, host classes, and types exported with `#[colibri::export(value)]`"
+)]
 pub trait IntoColibri {
     /// The Colibri type this becomes. A struct or enum of the host declares itself to `reg`.
     fn ty(reg: &mut TypeRegistry) -> TypeDesc;
@@ -269,6 +286,11 @@ pub trait IntoColibri {
 }
 
 /// A Rust type that a Colibri value can be turned into.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be read from a Colibri value",
+    label = "no conversion from a Colibri value",
+    note = "these convert: numbers, `bool`, `String`, `()`, `Vec<T>`, `Option<T>`, `Result<T, String>`, maps, tuples of up to 8 values, `Bytes`, `Handle<T>`, `Callback`, and types exported with `#[colibri::export(value)]`"
+)]
 pub trait FromColibri: Sized {
     /// The Colibri type this is read from.
     fn ty(reg: &mut TypeRegistry) -> TypeDesc;
@@ -280,7 +302,30 @@ pub trait FromColibri: Sized {
 pub trait Args {
     /// The Colibri types of the arguments, in order.
     fn tys(reg: &mut TypeRegistry) -> Vec<TypeDesc>;
+    /// The arguments as values, in order.
     fn into_values(self, cx: &mut Cx<'_>) -> Vec<Value>;
+    /// Adds the arguments to `out`, in order. A call uses this, with a buffer the engine
+    /// reuses, so it allocates nothing for scalar arguments; `into_values` makes a `Vec`.
+    #[doc(hidden)]
+    fn push_values(self, cx: &mut Cx<'_>, out: &mut ArgBuf)
+    where
+        Self: Sized,
+    {
+        for v in self.into_values(cx) {
+            out.push(v);
+        }
+    }
+}
+
+/// The arguments of a call being made: a buffer the engine hands out and takes back.
+#[doc(hidden)]
+pub struct ArgBuf(pub(crate) Vec<Inner>);
+
+impl ArgBuf {
+    /// Adds the next argument.
+    pub fn push(&mut self, value: Value) {
+        self.0.push(value.0);
+    }
 }
 
 pub(crate) fn wrong(expected: &TypeDesc, got: &Inner) -> Error {
@@ -846,6 +891,10 @@ tuples! {
     (A 0, B 1)
     (A 0, B 1, C 2)
     (A 0, B 1, C 2, D 3)
+    (A 0, B 1, C 2, D 3, E 4)
+    (A 0, B 1, C 2, D 3, E 4, F 5)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7)
 }
 
 /// A `Map` keeps insertion order; a `BTreeMap` comes out in key order.
@@ -914,6 +963,11 @@ macro_rules! args {
             fn into_values(self, cx: &mut Cx<'_>) -> Vec<Value> {
                 let ($($name,)*) = self;
                 vec![$($name.into_colibri(cx)),*]
+            }
+            #[allow(non_snake_case, unused_variables)]
+            fn push_values(self, cx: &mut Cx<'_>, out: &mut ArgBuf) {
+                let ($($name,)*) = self;
+                $(out.push($name.into_colibri(cx));)*
             }
         }
     };
@@ -1127,5 +1181,22 @@ mod tests {
             );
             cx.release(err);
         });
+    }
+
+    #[test]
+    fn the_engines_values_are_read_as_the_hosts_without_copying() {
+        let inner = [
+            Inner::Int(4),
+            Inner::Str(std::rc::Rc::from("five")),
+            Inner::Unit,
+        ];
+        let seen = Value::slice_of(&inner);
+        assert_eq!(seen.len(), 3);
+        assert!(std::ptr::eq(seen.as_ptr().cast::<Inner>(), inner.as_ptr()));
+        assert!(matches!(&seen[0].0, Inner::Int(4)));
+        assert!(matches!(&seen[1].0, Inner::Str(s) if &**s == "five"));
+        let cloned = seen[1].clone();
+        assert!(matches!(&cloned.0, Inner::Str(s) if std::rc::Rc::strong_count(s) == 2));
+        assert!(Value::slice_of(&[]).is_empty());
     }
 }

@@ -64,8 +64,9 @@ impl<A: Args, R: FromColibri> Fn<A, R> {
         if !cx.eng.core().is_loaded() {
             return Err(Error::NotLoaded);
         }
-        let args = args.into_values(&mut cx);
-        let value = cx.call_fn(self.id, (self.vm, self.epoch), args)?;
+        let mut buf = cx.arg_buf();
+        args.push_values(&mut cx, &mut buf);
+        let value = cx.call_fn(self.id, (self.vm, self.epoch), buf)?;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             R::from_colibri(&value, &mut cx)
         }));

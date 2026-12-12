@@ -83,7 +83,7 @@ fn load(src: &str, max_depth: usize) -> (Machine, colibri_check::Program, Out) {
 /// `nap(n)`: waits on a pool thread, then gives `n * 10`.
 fn nap_impl() -> HostImpl {
     Rc::new(
-        |m: &mut Machine, f: &mut VmFiber, args: Vec<Value>| -> Result<Value, HostFault> {
+        |m: &mut Machine, f: &mut VmFiber, args: &[Value]| -> Result<Value, HostFault> {
             let n = int(&args[0]);
             m.await_external(f, move || n * 10)
                 .map(Value::Int)
@@ -96,7 +96,7 @@ fn nap_impl() -> HostImpl {
 }
 
 fn quick_impl() -> HostImpl {
-    Rc::new(|_: &mut Machine, _: &mut VmFiber, _: Vec<Value>| Ok(Value::Int(7)))
+    Rc::new(|_: &mut Machine, _: &mut VmFiber, _: &[Value]| Ok(Value::Int(7)))
 }
 
 fn run_main(m: &mut Machine, p: &colibri_check::Program) -> Result<Value, String> {
@@ -118,7 +118,7 @@ fn two_coroutines_wait_in_host_functions_at_once_and_each_gets_its_result() {
     m.set_host_fn(
         NAP,
         Rc::new(
-            move |m: &mut Machine, f: &mut VmFiber, args: Vec<Value>| -> Result<Value, HostFault> {
+            move |m: &mut Machine, f: &mut VmFiber, args: &[Value]| -> Result<Value, HostFault> {
                 let n = int(&args[0]);
                 let (i, b) = (Arc::clone(&i), Arc::clone(&b));
                 let r = m.await_external(f, move || {
@@ -209,7 +209,7 @@ fn cancelling_a_coroutine_parked_in_a_host_function_runs_the_hooks_and_ends_the_
     m.set_host_fn(
         WORK_STARTED,
         Rc::new(
-            move |_: &mut Machine, _: &mut VmFiber, _: Vec<Value>| -> Result<Value, HostFault> {
+            move |_: &mut Machine, _: &mut VmFiber, _: &[Value]| -> Result<Value, HostFault> {
                 Ok(Value::Bool(st.load(Ordering::SeqCst)))
             },
         ),
@@ -217,7 +217,7 @@ fn cancelling_a_coroutine_parked_in_a_host_function_runs_the_hooks_and_ends_the_
     m.set_host_fn(
         PAUSE,
         Rc::new(
-            move |m: &mut Machine, f: &mut VmFiber, _: Vec<Value>| -> Result<Value, HostFault> {
+            move |m: &mut Machine, f: &mut VmFiber, _: &[Value]| -> Result<Value, HostFault> {
                 let h = Arc::clone(&h);
                 let started = Arc::clone(&started);
                 let r = m.await_external_with(f, move |token| {
@@ -261,11 +261,10 @@ fn a_callback_may_start_coroutines_that_wait_in_host_functions_too() {
     m.set_host_fn(
         CALL_BACK,
         Rc::new(
-            |m: &mut Machine, f: &mut VmFiber, args: Vec<Value>| -> Result<Value, HostFault> {
+            |m: &mut Machine, f: &mut VmFiber, args: &[Value]| -> Result<Value, HostFault> {
                 match m.call_function(f, &args[0], vec![]) {
                     Ok(v) => {
                         m.release(v);
-                        m.release(args.into_iter().next().unwrap());
                         Ok(Value::Unit)
                     }
                     Err(e) => Err(HostFault::Message(e.message)),
@@ -284,6 +283,39 @@ fn a_callback_may_start_coroutines_that_wait_in_host_functions_too() {
     assert_eq!(m.coroutine_slots_live(), 0);
 }
 
+/// The arguments of a host function are released (not just dropped) when it returns. A coroutine
+/// started on `hold` owns the closure it was given, which owns the object it captured; `hold` waits,
+/// `start` returns meanwhile and lets go of its own copy, so when `hold` returns its argument is the
+/// last reference, and the object's `Drop` hook runs then, once, before the join returns.
+#[test]
+fn a_host_functions_last_reference_to_an_argument_is_released_when_it_returns() {
+    let src = "class Res { name: str }\nimpl Drop for Res {\n    fn drop(self) {\n        print(\"drop {self.name}\")\n    }\n}\nfn make() -> fn() {\n    let r = Res { name: \"held\" }\n    return fn() {\n        print(\"called {r.name}\")\n    }\n}\nfn start() -> Coroutine[()] {\n    return go hold(make())\n}\nfn main() {\n    let c = start()\n    print(\"started\")\n    c.join()\n    print(\"joined\")\n}\n";
+    let program = check_with(src, "fn hold(f: fn())\n");
+    let out = Out::default();
+    let mut m = Machine::new(Box::new(out.clone()), 200);
+    m.set_native_stack_budget(64 << 20);
+    m.load(&program);
+    m.set_host_fn(
+        HostFnId(0),
+        Rc::new(
+            |m: &mut Machine, f: &mut VmFiber, args: &[Value]| -> Result<Value, HostFault> {
+                m.await_external(f, || ())
+                    .map_err(|e| HostFault::Message(format!("{e:?}")))?;
+                match m.call_function(f, &args[0], vec![]) {
+                    Ok(v) => {
+                        m.release(v);
+                        Ok(Value::Unit)
+                    }
+                    Err(e) => Err(HostFault::Message(e.message)),
+                }
+            },
+        ),
+    );
+    run_main(&mut m, &program).expect("main");
+    assert_eq!(out.text(), "started\ncalled held\ndrop held\njoined\n");
+    assert_eq!(m.coroutine_slots_live(), 0);
+}
+
 /// The native recursion of callbacks on a host stack is measured against that stack, not the stack the
 /// dispatch loop runs on: a host function that calls back into Colibri code that calls the host
 /// function again stops with a clean panic, long before the 256 KiB of the stack are gone.
@@ -297,7 +329,7 @@ fn recursion_through_host_callbacks_on_a_host_stack_ends_in_a_clean_panic() {
     m.set_host_fn(
         DIVE,
         Rc::new(
-            move |m: &mut Machine, f: &mut VmFiber, args: Vec<Value>| -> Result<Value, HostFault> {
+            move |m: &mut Machine, f: &mut VmFiber, args: &[Value]| -> Result<Value, HostFault> {
                 match m.call(f, again, vec![args[0].clone()]) {
                     Ok(v) => {
                         m.release(v);
@@ -326,7 +358,7 @@ fn a_machine_dropped_with_a_parked_host_function_cancels_it() {
     m.set_host_fn(
         PAUSE,
         Rc::new(
-            move |m: &mut Machine, f: &mut VmFiber, _: Vec<Value>| -> Result<Value, HostFault> {
+            move |m: &mut Machine, f: &mut VmFiber, _: &[Value]| -> Result<Value, HostFault> {
                 let r = m.await_external_with(f, move |token| {
                     let start = Instant::now();
                     while !token.is_cancelled() && start.elapsed() < Duration::from_secs(30) {
@@ -364,7 +396,7 @@ fn a_panic_out_of_a_host_function_on_a_stack_restores_the_native_budget() {
     m.set_host_fn(
         NAP,
         Rc::new(
-            |_: &mut Machine, _: &mut VmFiber, _: Vec<Value>| -> Result<Value, HostFault> {
+            |_: &mut Machine, _: &mut VmFiber, _: &[Value]| -> Result<Value, HostFault> {
                 panic!("a host function that does not catch its own panic")
             },
         ),
@@ -427,7 +459,7 @@ fn a_wait_near_the_bottom_of_the_smallest_host_stack_works() {
     m.set_host_fn(
         NAP,
         Rc::new(
-            |m: &mut Machine, f: &mut VmFiber, args: Vec<Value>| -> Result<Value, HostFault> {
+            |m: &mut Machine, f: &mut VmFiber, args: &[Value]| -> Result<Value, HostFault> {
                 let n = int(&args[0]);
                 let mut waited = None;
                 deeper_by(DEPTH, &mut || {
@@ -479,7 +511,7 @@ fn stress_round(scenario: usize) {
                 Rc::new(
                     move |_: &mut Machine,
                           _: &mut VmFiber,
-                          _: Vec<Value>|
+                          _: &[Value]|
                           -> Result<Value, HostFault> {
                         if deep {
                             std::hint::black_box(recurse_on_stack(STRESS_DEEP));
@@ -503,7 +535,7 @@ fn stress_round(scenario: usize) {
             m.set_host_fn(
                 PAUSE,
                 Rc::new(
-                    |m: &mut Machine, f: &mut VmFiber, _: Vec<Value>| -> Result<Value, HostFault> {
+                    |m: &mut Machine, f: &mut VmFiber, _: &[Value]| -> Result<Value, HostFault> {
                         let _ = m.await_external_with(f, |token| {
                             let start = Instant::now();
                             while !token.is_cancelled() && start.elapsed() < Duration::from_secs(30)
@@ -527,12 +559,11 @@ fn stress_round(scenario: usize) {
                 Rc::new(
                     |m: &mut Machine,
                      f: &mut VmFiber,
-                     args: Vec<Value>|
+                     args: &[Value]|
                      -> Result<Value, HostFault> {
                         match m.call_function(f, &args[0], vec![]) {
                             Ok(v) => {
                                 m.release(v);
-                                m.release(args.into_iter().next().unwrap());
                                 Ok(Value::Unit)
                             }
                             Err(e) => Err(HostFault::Message(e.message)),
@@ -892,7 +923,7 @@ fn deep_compiled_recursion_in_a_host_callback_on_a_small_host_stack_gives_the_sa
             Rc::new(
                 move |m: &mut Machine,
                       f: &mut VmFiber,
-                      args: Vec<Value>|
+                      args: &[Value]|
                       -> Result<Value, HostFault> {
                     match m.call(f, down, vec![args[0].clone()]) {
                         Ok(v) => {
@@ -1212,7 +1243,7 @@ fn frontier_round(step: usize, shape: Shape, skip_headroom: bool, top: usize) ->
         let problems = Rc::clone(&problems);
         let warm = Rc::clone(&warm);
         Rc::new(
-            move |m: &mut Machine, f: &mut VmFiber, args: Vec<Value>| -> Result<Value, HostFault> {
+            move |m: &mut Machine, f: &mut VmFiber, args: &[Value]| -> Result<Value, HostFault> {
                 let n = int(&args[0]);
                 let mut result = None;
                 if warm.get() {
@@ -1243,11 +1274,10 @@ fn frontier_round(step: usize, shape: Shape, skip_headroom: bool, top: usize) ->
     m.set_host_fn(
         CALL_BACK,
         Rc::new(
-            |m: &mut Machine, f: &mut VmFiber, args: Vec<Value>| -> Result<Value, HostFault> {
+            |m: &mut Machine, f: &mut VmFiber, args: &[Value]| -> Result<Value, HostFault> {
                 match m.call_function(f, &args[0], vec![]) {
                     Ok(v) => {
                         m.release(v);
-                        m.release(args.into_iter().next().unwrap());
                         Ok(Value::Unit)
                     }
                     Err(e) => Err(HostFault::Message(e.message)),
@@ -1440,7 +1470,7 @@ fn a_host_callback_from_a_compiled_callee_sees_every_frame_of_the_chain() {
             Rc::new(
                 move |m: &mut Machine,
                       f: &mut VmFiber,
-                      args: Vec<Value>|
+                      args: &[Value]|
                       -> Result<Value, HostFault> {
                     match m.call(f, check, vec![args[0].clone()]) {
                         Ok(_) => Ok(Value::Unit),

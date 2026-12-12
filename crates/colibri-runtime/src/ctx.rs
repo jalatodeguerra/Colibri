@@ -6,7 +6,7 @@ use colibri_check::types::{Ty, TypeId};
 use colibri_core::ctl::PanicInfo;
 use colibri_syntax::Span;
 
-use crate::convert::Value;
+use crate::convert::{ArgBuf, Value};
 use crate::engine::HostCx;
 use crate::error::{Error, Location, StackFrame};
 
@@ -575,13 +575,18 @@ impl<'a> Ctx<'a> {
         self.eng.release(value.0);
     }
 
+    /// An empty buffer for the arguments of a call.
+    pub(crate) fn arg_buf(&mut self) -> ArgBuf {
+        ArgBuf(self.eng.take_arg_buf())
+    }
+
     /// Calls a function of the loaded program. `owner` is what the function handle says it
     /// belongs to.
     pub(crate) fn call_fn(
         &mut self,
         id: FnId,
         owner: (u64, u32),
-        args: Vec<Value>,
+        args: ArgBuf,
     ) -> Result<Value, Error> {
         if self.eng.core().owner() != owner {
             return Err(Error::StaleHandle);
@@ -589,8 +594,7 @@ impl<'a> Ctx<'a> {
         if !self.eng.core().is_loaded() {
             return Err(Error::NotLoaded);
         }
-        let args = args.into_iter().map(|v| v.0).collect();
-        let result = self.eng.call(id, args);
+        let result = self.eng.call(id, args.0);
         self.eng.core_mut().flush();
         match result {
             Ok(v) => Ok(Value(v)),
@@ -599,9 +603,8 @@ impl<'a> Ctx<'a> {
     }
 
     /// Calls a function or closure value.
-    pub(crate) fn call_value(&mut self, f: &Value, args: Vec<Value>) -> Result<Value, Error> {
-        let args = args.into_iter().map(|v| v.0).collect();
-        let result = self.eng.call_function(&f.0, args);
+    pub(crate) fn call_value(&mut self, f: &Value, args: ArgBuf) -> Result<Value, Error> {
+        let result = self.eng.call_function(&f.0, args.0);
         self.eng.core_mut().flush();
         match result {
             Ok(v) => Ok(Value(v)),
