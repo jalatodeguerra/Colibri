@@ -190,9 +190,18 @@ fn the_generated_programs_cover_boxed_values() {
         lean > 20 && closures > 20,
         "lean: {lean}, with closures: {closures}"
     );
-    // 23 of the 80 when this was written; 11 when no boxed function was lean.
-    assert!(
-        native_boxed >= 16,
-        "only {native_boxed} boxed functions ran mostly as native code"
-    );
+    // 23 of the 80 when this was written; 11 when no boxed function was lean. Under an exit
+    // stress (`COLIBRI_TEST_NATIVE_STRESS`, set for the whole run by CI's stress steps) native
+    // code leaves after every n instructions by design, so the share says nothing there; the
+    // runs without a stress check it.
+    let stressed = std::env::var("COLIBRI_TEST_NATIVE_STRESS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .is_some_and(|n| n > 0);
+    if !stressed {
+        assert!(
+            native_boxed >= 16,
+            "only {native_boxed} boxed functions ran mostly as native code"
+        );
+    }
 }
