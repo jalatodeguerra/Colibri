@@ -1700,6 +1700,11 @@ fn map_get_finish(
             if colibri_core::compare::take_gave_up() {
                 return 0;
             }
+            // A lookup that compared many nodes is charged to the budget, which the
+            // interpreter does: it runs the instruction again.
+            if colibri_core::compare::take_lookup_nodes() != 0 {
+                return 0;
+            }
             v
         }
     };

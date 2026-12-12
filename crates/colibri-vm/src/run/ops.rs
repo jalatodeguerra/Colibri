@@ -432,7 +432,7 @@ impl Machine {
         if colibri_core::compare::take_gave_up() {
             return Err(self.lookup_gave_up(fiber, chunk, pc, Some(base + usize::from(d))));
         }
-        Ok(())
+        self.settle_lookups(fiber, chunk, pc, Some(base + usize::from(d)))
     }
     /// What a failed check of module value `g` says. `write`: the access changes the value
     /// (`CheckGlobal` guards assignments), which a thread task may not do to the main thread's

@@ -1,7 +1,7 @@
 //! The pattern tests that are not worth a place in the dispatch loop: literals that are not
 //! small integers, ranges and constants (vm-plan §2.7).
 
-use colibri_core::compare::{equal_or_give_up, take_gave_up};
+use colibri_core::compare::{equal_or_give_up, take_gave_up, take_lookup_nodes};
 use colibri_core::ctl::Ctl;
 use colibri_core::pattern::{lit_matches, range_matches};
 use colibri_core::prelude::*;
@@ -60,6 +60,46 @@ impl Machine {
             }
             _ => Err(self.internal(fiber, span, "not a pattern test")),
         }
+    }
+
+    /// After an instruction that looks a key up in a map or set: the nodes that the lookup
+    /// compared (a key of many nodes costs more than one step) are charged to the budget, so
+    /// that a budget or a cancel is seen during a run of such lookups. `result` is as for
+    /// [`Machine::lookup_gave_up`]: it is released when the charge is refused.
+    #[inline(always)]
+    pub(crate) fn settle_lookups(
+        &mut self,
+        fiber: &mut VmFiber,
+        chunk: &Chunk,
+        pc: usize,
+        result: Option<usize>,
+    ) -> Result<(), Ctl> {
+        let n = take_lookup_nodes();
+        if n == 0 {
+            return Ok(());
+        }
+        self.charge_lookups(fiber, chunk, pc, result, n)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn charge_lookups(
+        &mut self,
+        fiber: &mut VmFiber,
+        chunk: &Chunk,
+        pc: usize,
+        result: Option<usize>,
+        n: usize,
+    ) -> Result<(), Ctl> {
+        let span = chunk.spans[pc - 1];
+        let charged = self.charge(fiber, span, n);
+        if charged.is_err()
+            && let Some(r) = result
+        {
+            let v = std::mem::replace(&mut fiber.regs[r], Value::Unit);
+            self.release(v);
+        }
+        charged
     }
 
     /// After an instruction that looks a key up in a map or set: when the lookup gave up
