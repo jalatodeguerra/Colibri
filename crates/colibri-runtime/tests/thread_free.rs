@@ -5,7 +5,12 @@
 //! No test waits on a clock: a refusal that did not happen would show as a hang only for `wait`
 //! (a tenth of a second at most) and as a different message everywhere else.
 
-use colibri::{Ctx, Error, SharedBuffer, StrChannel, Vm};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use colibri::{Ctx, Error, Incomplete, SharedBuffer, StrChannel, Vm};
 use colibri_runtime as colibri;
 
 const MARK: &str = "this `Vm` is thread-free";
@@ -195,6 +200,8 @@ fn the_host_methods_that_run_the_scheduler_are_refused() {
     vm.load_source("a.colibri", "fn main() {\n}\n").unwrap();
     assert!(vm.is_thread_free());
     vm.run_main().unwrap();
+    let mut fs = colibri::MemoryFs::new();
+    fs.insert("main.colibri", "print(1)\n");
     for (result, what) in [
         (vm.tick(0.1), "Vm::tick"),
         (vm.start_entry(), "Vm::start_entry"),
@@ -203,6 +210,15 @@ fn the_host_methods_that_run_the_scheduler_are_refused() {
         (
             vm.run_event_loop_watching(0.01, 0.1, |_| Ok(())),
             "Vm::run_event_loop_watching",
+        ),
+        (
+            vm.run_main_loop(|_| panic!("the driver of a thread-free Vm ran")),
+            "Vm::run_main_loop",
+        ),
+        // A deferred entry could only be started by `start_entry`: refused before the load.
+        (
+            vm.load_from_deferred(&fs, colibri::Entry::File(Path::new("main.colibri"))),
+            "Vm::load_from_deferred",
         ),
     ] {
         match result {
@@ -222,6 +238,105 @@ fn the_host_methods_that_run_the_scheduler_are_refused() {
     plain.run_main().unwrap();
     plain.tick(0.1).unwrap();
     plain.run_event_loop().unwrap();
+    plain.run_main_loop(|_| Ok(())).unwrap();
+    // The refused deferred load left the program that was there.
+    assert!(vm.quiescence().is_quiescent(), "{:?}", vm.quiescence());
+}
+
+/// `Shared(x)` and `Mutex(x)` are refused before their value is copied: the copy runs on a walk
+/// stack that the thread keeps in a thread-local with a destructor, which a thread-free `Vm`
+/// must never take. Each half runs on a fresh thread, whose pool starts empty.
+#[test]
+fn a_refused_shared_or_mutex_takes_no_walk_stack() {
+    std::thread::spawn(|| {
+        let (mut vm, _) = thread_free_vm();
+        load(&mut vm);
+        for name in ["use_shared", "use_mutex"] {
+            let text = call_err(&mut vm, name);
+            assert!(text.contains(MARK), "{name}: {text}");
+            assert_eq!(
+                colibri_vm::walk_stacks_pooled(),
+                0,
+                "{name}: the refusal came after a walk"
+            );
+        }
+    })
+    .join()
+    .unwrap();
+    // The probe sees a walk where a used walk stack is kept for the next one (Unix; Windows
+    // keeps only small stacks).
+    #[cfg(unix)]
+    std::thread::spawn(|| {
+        let (mut vm, _) = plain_vm();
+        load(&mut vm);
+        let f = vm.get_fn::<(), i64>("use_shared").unwrap();
+        assert_eq!(f.call(&mut vm, ()).unwrap(), 3);
+        assert!(colibri_vm::walk_stacks_pooled() > 0);
+    })
+    .join()
+    .unwrap();
+}
+
+/// A host function that waits for an operation another thread completes (as the feeds and the
+/// poller of `colibri_std` do) does not wait in a thread-free `Vm`: the wait is refused with
+/// `no threads here` and the operation is cancelled, so its hooks run. An operation that `start`
+/// completed at once is no wait, and gives its value.
+#[test]
+fn a_wait_for_another_thread_is_refused_and_the_operation_cancelled() {
+    let (open, gate) = mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(gate));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (done, finished) = mpsc::channel::<()>();
+    let (mut vm, _) = thread_free_vm();
+    {
+        let cancelled = Arc::clone(&cancelled);
+        vm.register_fn("host_completion", move |cx: &mut Ctx, now: bool| -> i64 {
+            let gate = Arc::clone(&gate);
+            let cancelled = Arc::clone(&cancelled);
+            let done = done.clone();
+            let outcome = cx.try_await_completion::<i64>(move |completer| {
+                if now {
+                    completer.complete(6);
+                    return Ok(());
+                }
+                completer
+                    .token()
+                    .on_cancel(move || cancelled.store(true, Ordering::SeqCst));
+                std::thread::spawn(move || {
+                    // The test opens the gate after the call. A wait that was not refused
+                    // would block the call until the gate gives up, and then see 5.
+                    let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(30));
+                    completer.complete(5);
+                    let _ = done.send(());
+                });
+                Ok(())
+            });
+            match outcome {
+                Ok(n) => n,
+                Err(Incomplete::NotStarted(m) | Incomplete::Dropped(m)) => cx.raise(m),
+            }
+        })
+        .unwrap();
+    }
+    vm.load_source(
+        "a.colibri",
+        "fn held() -> int => host_completion(false)\nfn now() -> int => host_completion(true)\n",
+    )
+    .unwrap();
+    let text = call_err(&mut vm, "held");
+    assert!(text.contains("no threads here"), "{text}");
+    assert!(
+        cancelled.load(Ordering::SeqCst),
+        "the refused operation was cancelled"
+    );
+    assert!(vm.quiescence().is_quiescent(), "{:?}", vm.quiescence());
+    let now = vm.get_fn::<(), i64>("now").unwrap();
+    assert_eq!(now.call(&mut vm, ()).unwrap(), 6);
+    // The other thread completes into the cancelled operation: nothing reaches the `Vm`.
+    open.send(()).unwrap();
+    finished.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(now.call(&mut vm, ()).unwrap(), 6);
+    assert!(vm.quiescence().is_quiescent(), "{:?}", vm.quiescence());
 }
 
 /// What the mode leaves alone: ordinary programs, output, classes, maps, closures, `defer`.

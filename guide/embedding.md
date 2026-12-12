@@ -788,10 +788,11 @@ a Colibri panic that says the `Vm` is thread-free, and the `Vm` stays usable aft
 - `Channel`, `Shared` and `Mutex` values, however they are made: by the program, or by a host
   function that returns a `StrChannel`;
 - background operations (`Ctx::run_async` and its variants, so the standard functions that wait
-  on files, processes and sockets): they fail with `no threads here`.
+  on files, processes and sockets): they fail with `no threads here`, and so does a host
+  function's wait for an operation that another thread completes.
 
-`Vm::tick`, `Vm::start_entry` and the event-loop methods return `Error::ThreadFree`: there is
-nothing to tick. `worker_threads`, `worker_setup` and `worker_extra_cap` have no effect. The mode
+`Vm::tick`, `Vm::start_entry`, `Vm::load_from_deferred`, `Vm::run_main_loop` and the event-loop
+methods return `Error::ThreadFree`: there is nothing to tick. `worker_threads`, `worker_setup` and `worker_extra_cap` have no effect. The mode
 does not reach threads that a host function or a standard module starts on its own (`colibri_std`'s
 `net`, `process`, `signals`, `http` and standard input each may start one): a host that needs the
 guarantee installs only modules it has checked.

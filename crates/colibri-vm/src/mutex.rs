@@ -70,6 +70,11 @@ impl Machine {
         span: Span,
     ) -> Eval {
         let value = std::mem::replace(&mut fiber.regs[args.start], Value::Unit);
+        // Refused before the copy, as `Shared(x)` is.
+        if let Err(refusal) = self.core.refuse_if_thread_free("`Mutex`") {
+            self.release(value);
+            return Err(self.panic(fiber, span, refusal.to_string()));
+        }
         let root = self.mutex_portable(fiber, value, span)?;
         self.core
             .new_mutex(root)

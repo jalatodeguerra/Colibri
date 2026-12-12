@@ -27,6 +27,12 @@ impl Machine {
     ) -> Eval {
         // The argument is the intrinsic's: taken out of its register, released after the copy.
         let value = std::mem::replace(&mut fiber.regs[args.start], Value::Unit);
+        // Refused before the copy: a thread-free engine never touches the walk stacks (a
+        // thread-local with a destructor, and a mapping) for a value it will not keep.
+        if let Err(refusal) = self.core.refuse_if_thread_free("`Shared`") {
+            self.release(value);
+            return Err(self.panic(fiber, span, refusal.to_string()));
+        }
         let budget = self.native_stack_budget;
         let copied = on_walk_stack(WalkRole::Sender, budget, |guard| {
             self.to_portable(&value, guard)

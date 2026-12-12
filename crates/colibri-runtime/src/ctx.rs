@@ -33,7 +33,9 @@ pub(crate) struct RaisedMemory;
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Incomplete {
-    /// `start` returned this error: the operation never began and nothing waited.
+    /// `start` returned this error: the operation never began and nothing waited. Also a wait
+    /// that a thread-free `Vm` refuses (`no threads here`): `start` ran but did not complete
+    /// the operation at once, and the operation was cancelled (its token's hooks ran).
     NotStarted(String),
     /// The completer was dropped without a result (the text says so).
     Dropped(String),

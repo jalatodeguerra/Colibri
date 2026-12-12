@@ -147,11 +147,14 @@ impl VmBuilder {
     /// * `Channel`, `Shared` and `Mutex` values, however they are made: by the program, or by a
     ///   host function that returns a [`crate::StrChannel`];
     /// * background operations (`Ctx::run_async` and its variants, and so the std functions
-    ///   that wait on files, processes and sockets): they fail with `no threads here`.
+    ///   that wait on files, processes and sockets): they fail with `no threads here`. So does
+    ///   a host function's wait for an operation that another thread completes, unless it was
+    ///   complete at once; the operation is cancelled.
     ///
-    /// On the host side, [`Vm::tick`], [`Vm::start_entry`] and the event loop methods return
-    /// [`crate::Error::ThreadFree`]: there is nothing to tick. `Atomic`, `Ring` and the like
-    /// (which share only atomics) are not refused.
+    /// On the host side, [`Vm::tick`], [`Vm::start_entry`], [`Vm::load_from_deferred`],
+    /// [`Vm::run_main_loop`] and the event loop methods return [`crate::Error::ThreadFree`]:
+    /// there is nothing to tick. `Atomic`, `Ring` and the like (which share only atomics) are
+    /// not refused.
     ///
     /// What it does not cover: threads that a host function or a standard module starts on its
     /// own (`colibri_std`'s `net`, `process`, `signals`, `http` and standard input each may
