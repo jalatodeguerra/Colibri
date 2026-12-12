@@ -15,12 +15,15 @@
 //!
 //! - **ctx.** `ctx` is the pointer to the `NativeCtx` that `NativeCtx::new` made for the
 //!   `run_native` that is running native code. `activate` gave it to the compiled function
-//!   (`ptr::from_mut`), and compiled code passes it on unchanged to every helper. The context is a
-//!   local of `run_native`, which is suspended in `activate` for as long as native code runs, so it
-//!   is live, and no Rust reference to it is: the helper is the only user. Helpers run one at a
-//!   time on one thread (the context holds raw pointers, so it is not `Send`). A helper that runs
-//!   native code again (`rt_call` through `activate`) has made no reference from the context that
-//!   it still uses afterwards.
+//!   (`ptr::from_mut` of its own `&mut NativeCtx`), and compiled code passes it on unchanged to
+//!   every helper. The context is a local of `run_native`, which is suspended in `activate` for as
+//!   long as native code runs, so it is live; the only Rust reference to it is `activate`'s, which
+//!   the pointer was derived from and which is not used until the compiled function returns, so the
+//!   helper is the only user. Helpers run one at a time on one thread (the context holds raw
+//!   pointers, so it is not `Send`). Each helper makes its `&mut NativeCtx` from the pointer at its
+//!   entry (the one `unsafe` step for the context; `guarded` and `plain` take the reference); a
+//!   helper that runs native code again (`rt_call` through `activate`) hands that reference to
+//!   `activate`, which derives the pointer of the nested code from it.
 //! - **machine and fiber.** `ctx.machine` and `ctx.fiber` were made from the `&mut Machine` and
 //!   `&mut VmFiber` that `run_native` was given, after the last use of those references, and
 //!   `run_native` does not use them until `activate` returns. The context's pointers are thus the
@@ -39,8 +42,12 @@
 //!   `lower.rs`). `run_native` and `rt_call` hold an `Rc<NativeCode>` for the activation, and the
 //!   chunk is held by the frame that runs the code, or by the function table for a callee that
 //!   was entered through the scalar entry (which has no frame, only a record), so they all
-//!   outlive the helper. No helper that takes a chunk pops a frame, so the frame cannot go while
-//!   the helper reads the chunk.
+//!   outlive the helper. Such a callee's `NativeCode` is held by its chunk alone (`native.code`):
+//!   no activation counts it, and what keeps it is that code is never compiled again while an
+//!   activation is live (`Machine::native_enter` returns before it when `native.active > 0`;
+//!   `tests/native.rs`, `a_callee_compiled_again_by_a_hook_while_it_runs_keeps_its_own_code`,
+//!   crashes without that test). No helper that takes a chunk pops a frame, so the frame cannot go
+//!   while the helper reads the chunk.
 //! - **records.** The shadow stack of `NativeRec`: `rec_buf` is the start of `recs`, `rec_top` is
 //!   in `rec_buf..=rec_buf + recs.len()` with every record below it written by a push, and
 //!   `rec_limit` is in the same range (`refresh_limit` computes it from `recs.len()`; a buffer
@@ -73,23 +80,19 @@ use crate::machine::Machine;
 
 /// Runs `f` on the context, turning a Rust panic into `fail` with the panic parked.
 ///
-/// Not `unsafe fn`, though it dereferences `ctx`: wrapping the call in an `unsafe` block would
-/// make the closure's body an unsafe context too, and the `unsafe` operations in it would lose
-/// their own blocks and comments. It is private, and every caller is a helper that was given `ctx`
-/// by compiled code, so `ctx` is the first fact of the module doc (**ctx**) for every call.
-fn guarded<R>(ctx: *mut NativeCtx, fail: R, f: impl FnOnce(&mut NativeCtx) -> R) -> R {
-    // SAFETY: **ctx**: the caller is a helper, and `ctx` is the one it was given.
-    let c = unsafe { &mut *ctx };
+/// Safe: it takes the context as a reference, which the helper made from the pointer compiled
+/// code passed (in its own `unsafe` block, under **ctx**), so the closure's body is not an unsafe
+/// context and its operations keep their own blocks and comments. What it and the closure then
+/// rely on is the type's: a `NativeCtx` is made only by `NativeCtx::new`, whose pointers stay
+/// valid for as long as the context is used (`run_native`; the tests of `driver.rs` and of this
+/// file do not use the machine or the fiber meanwhile), and its fields are private to `native`.
+fn guarded<R>(c: &mut NativeCtx, fail: R, f: impl FnOnce(&mut NativeCtx) -> R) -> R {
     match catch_unwind(AssertUnwindSafe(|| f(&mut *c))) {
         Ok(status) => {
-            // SAFETY: **ctx**; `c` and the closure's reference to it are not used again.
-            sync_regs(unsafe { &mut *ctx });
+            sync_regs(c);
             status
         }
         Err(payload) => {
-            // SAFETY: **ctx**; the closure's borrow ended with the unwind, and `c` is not used
-            // again.
-            let c = unsafe { &mut *ctx };
             // Every frame that native code only has a record of is made, so that whoever raises
             // the panic again finds the stack that was there (a trace, the frames a `defer` sees).
             materialise(c);
@@ -121,9 +124,8 @@ fn sync_regs(c: &mut NativeCtx) {
 /// callee-saved register for a landing pad that the helper never reaches. A panic in one would
 /// abort the process (it is an `extern "C"` function), never unwind through native frames.
 #[inline(always)]
-fn plain<R>(ctx: *mut NativeCtx, f: impl FnOnce(&mut NativeCtx) -> R) -> R {
-    // SAFETY: as in `guarded`: **ctx**, from the helper that calls this.
-    f(unsafe { &mut *ctx })
+fn plain<R>(c: &mut NativeCtx, f: impl FnOnce(&mut NativeCtx) -> R) -> R {
+    f(c)
 }
 
 /// `(machine, fiber, base of the top frame)`. The top frame may be one that only has a native
@@ -327,7 +329,8 @@ pub(crate) unsafe fn refresh_limit(c: &mut NativeCtx) {
 /// Loads the registers an entry names, tag-checked: 1 when all have the kind the code was
 /// compiled for, 0 when one does not (nothing was changed).
 pub(crate) unsafe extern "C" fn rt_entry(ctx: *mut NativeCtx, desc: *const EntryDesc) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: **code**: `desc` is an entry descriptor, boxed in the `NativeCode` that is
         // running, which an `Rc` keeps for the activation.
         let desc = unsafe { &*desc };
@@ -347,7 +350,8 @@ pub(crate) unsafe extern "C" fn rt_entry(ctx: *mut NativeCtx, desc: *const Entry
 
 /// Loads register `reg` when it has kind `kind`: 1 and the payload in scratch slot 0, or 0.
 pub(crate) unsafe extern "C" fn rt_load(ctx: *mut NativeCtx, reg: u32, kind: u32) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts(c) };
         let Some(kind) = Kind::from_u32(kind) else {
@@ -365,7 +369,8 @@ pub(crate) unsafe extern "C" fn rt_load(ctx: *mut NativeCtx, reg: u32, kind: u32
 /// A drop of a register that is in memory: 1 when it held a scalar (it is `()` now), 0 when it
 /// did not (nothing changed; a boxed value is the interpreter's to release).
 pub(crate) unsafe extern "C" fn rt_drop(ctx: *mut NativeCtx, reg: u32) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts(c) };
         let slot = &mut fiber.regs[base + reg as usize];
@@ -380,7 +385,8 @@ pub(crate) unsafe extern "C" fn rt_drop(ctx: *mut NativeCtx, reg: u32) -> u32 {
 
 /// Reads the length of `Value::List` at `reg` into scratch slot 0: 1 on success, 0 on mismatch.
 pub(crate) unsafe extern "C" fn rt_list_len(ctx: *mut NativeCtx, reg: u32) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts(c) };
         let Value::List(list) = &fiber.regs[base + reg as usize] else {
@@ -393,7 +399,8 @@ pub(crate) unsafe extern "C" fn rt_list_len(ctx: *mut NativeCtx, reg: u32) -> u3
 
 /// Reads the byte length of `Value::Str` at `reg` into scratch slot 0: 1 on success, 0 on mismatch.
 pub(crate) unsafe extern "C" fn rt_str_len(ctx: *mut NativeCtx, reg: u32) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts(c) };
         let Value::Str(text) = &fiber.regs[base + reg as usize] else {
@@ -437,7 +444,8 @@ pub(crate) unsafe extern "C" fn rt_str_concat(
     flush: *const FlushDesc,
     base: u64,
 ) -> u32 {
-    plain(ctx, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    plain(unsafe { &mut *ctx }, |c| {
         // SAFETY: as in `rt_entry`.
         let (machine, fiber, base) = unsafe { parts_at(c, base) };
         if machine.core.memory_limit().is_some() {
@@ -485,7 +493,8 @@ pub(crate) unsafe extern "C" fn rt_str_concat2(
     a_reg: u32,
     b_reg: u32,
 ) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (machine, fiber, base) = unsafe { parts(c) };
         if machine.core.memory_limit().is_some() {
@@ -520,7 +529,8 @@ pub(crate) unsafe extern "C" fn rt_new_struct(
     flush: *const FlushDesc,
     chunk: *const Chunk,
 ) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (machine, fiber, base) = unsafe { parts(c) };
         if machine.core.memory_limit().is_some() {
@@ -556,7 +566,8 @@ pub(crate) unsafe extern "C" fn rt_new_list(
     flush: *const FlushDesc,
     chunk: *const Chunk,
 ) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (machine, fiber, base) = unsafe { parts(c) };
         if machine.core.memory_limit().is_some() {
@@ -590,7 +601,8 @@ pub(crate) unsafe extern "C" fn rt_new_tuple(
     flush: *const FlushDesc,
     chunk: *const Chunk,
 ) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (machine, fiber, base) = unsafe { parts(c) };
         if machine.core.memory_limit().is_some() {
@@ -626,7 +638,8 @@ pub(crate) unsafe extern "C" fn rt_new_variant(
     chunk: *const Chunk,
     base: u64,
 ) -> u32 {
-    plain(ctx, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    plain(unsafe { &mut *ctx }, |c| {
         // SAFETY: as in `rt_entry`.
         let (machine, fiber, base) = unsafe { parts_at(c, base) };
         if machine.core.memory_limit().is_some() {
@@ -709,7 +722,8 @@ unsafe fn new_object<const SOME: bool>(
 ) -> u32 {
     // The destination and the site travel in one word: a call has six argument registers.
     let (d_reg, site) = (d_site & 0xffff, d_site >> 16);
-    plain(ctx, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    plain(unsafe { &mut *ctx }, |c| {
         // SAFETY: as in `rt_entry`.
         let (machine, fiber, base) = unsafe { parts_at(c, base) };
         if machine.core.memory_limit().is_some() {
@@ -764,7 +778,8 @@ unsafe fn new_object<const SOME: bool>(
 /// Allocates an empty `Value::Map` into `d_reg`. Returns `0` untouched when a `memory_limit` is
 /// active.
 pub(crate) unsafe extern "C" fn rt_new_map(ctx: *mut NativeCtx, d_reg: u32) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (machine, fiber, base) = unsafe { parts(c) };
         if machine.core.memory_limit().is_some() {
@@ -788,7 +803,8 @@ pub(crate) unsafe extern "C" fn rt_str_cmp(
     b_reg: u32,
     cmp_op: u32,
 ) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts(c) };
         let (Value::Str(a), Value::Str(b)) = (
@@ -822,7 +838,8 @@ pub(crate) unsafe extern "C" fn rt_list_get_at(
     expected_kind: u32,
     base: u64,
 ) -> u32 {
-    plain(ctx, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    plain(unsafe { &mut *ctx }, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts_at(c, base) };
         let Some(Value::List(list)) = fiber.regs.get(base + l_reg as usize) else {
@@ -868,7 +885,8 @@ pub(crate) unsafe extern "C" fn rt_list_set_at(
     bits: i64,
     pc: u32,
 ) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts(c) };
         let Some(k) = Kind::from_u32(kind) else {
@@ -898,7 +916,8 @@ pub(crate) unsafe extern "C" fn rt_list_set_at_mem(
     v_reg: u32,
     pc: u32,
 ) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts(c) };
         let Some(Value::List(list)) = fiber.regs.get(base + l_reg as usize) else {
@@ -928,7 +947,8 @@ pub(crate) unsafe extern "C" fn rt_list_push(
     bits: i64,
     base: u64,
 ) -> u32 {
-    plain(ctx, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    plain(unsafe { &mut *ctx }, |c| {
         // SAFETY: as in `rt_entry`.
         let (machine, fiber, base) = unsafe { parts_at(c, base) };
         if machine.core.memory_limit().is_some() {
@@ -954,7 +974,8 @@ pub(crate) unsafe extern "C" fn rt_list_push_mem(
     l_reg: u32,
     v_reg: u32,
 ) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (machine, fiber, base) = unsafe { parts(c) };
         if machine.core.memory_limit().is_some() {
@@ -977,7 +998,8 @@ pub(crate) unsafe extern "C" fn rt_list_push_move_mem(
     l_reg: u32,
     v_reg: u32,
 ) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (machine, fiber, base) = unsafe { parts(c) };
         if machine.core.memory_limit().is_some() {
@@ -1007,7 +1029,8 @@ pub(crate) unsafe extern "C" fn rt_get_field(
     expected_kind: u32,
     base: u64,
 ) -> u32 {
-    plain(ctx, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    plain(unsafe { &mut *ctx }, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts_at(c, base) };
         let Some(Value::Struct(st)) = fiber.regs.get(base + s_reg as usize) else {
@@ -1044,7 +1067,8 @@ pub(crate) unsafe extern "C" fn rt_obj_get(
     expected_kind: u32,
     base: u64,
 ) -> u32 {
-    plain(ctx, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    plain(unsafe { &mut *ctx }, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts_at(c, base) };
         let Some(Value::Obj(obj)) = fiber.regs.get(base + o_reg as usize) else {
@@ -1084,7 +1108,8 @@ pub(crate) unsafe extern "C" fn rt_get_path(
     expected_kind: u32,
     chunk: *const Chunk,
 ) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts(c) };
         // SAFETY: as in `rt_new_struct`.
@@ -1124,7 +1149,8 @@ pub(crate) unsafe extern "C" fn rt_unpack(
     expected_kind: u32,
     base: u64,
 ) -> u32 {
-    plain(ctx, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    plain(unsafe { &mut *ctx }, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts_at(c, base) };
         let i = idx as usize;
@@ -1179,7 +1205,8 @@ pub(crate) unsafe extern "C" fn rt_test_variant(
     v: u32,
     base: u64,
 ) -> u32 {
-    plain(ctx, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    plain(unsafe { &mut *ctx }, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts_at(c, base) };
         let hit = match fiber.regs.get(base + r_reg as usize) {
@@ -1199,7 +1226,8 @@ pub(crate) unsafe extern "C" fn rt_test_lit(
     site: u32,
     chunk: *const Chunk,
 ) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts(c) };
         // SAFETY: as in `rt_new_struct`.
@@ -1223,7 +1251,8 @@ pub(crate) unsafe extern "C" fn rt_test_range(
     site: u32,
     chunk: *const Chunk,
 ) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts(c) };
         // SAFETY: as in `rt_new_struct`.
@@ -1251,7 +1280,8 @@ pub(crate) unsafe extern "C" fn rt_get_global(
     d_reg: u32,
     expected_kind: u32,
 ) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (machine, fiber, base) = unsafe { parts(c) };
         if machine
@@ -1288,7 +1318,8 @@ pub(crate) unsafe extern "C" fn rt_load_k_mem(
     chunk: *const Chunk,
     base: u64,
 ) -> u32 {
-    plain(ctx, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    plain(unsafe { &mut *ctx }, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts_at(c, base) };
         if base + d_reg as usize >= fiber.regs.len() {
@@ -1314,7 +1345,8 @@ pub(crate) unsafe extern "C" fn rt_copy_mem(
     s_reg: u32,
     base: u64,
 ) -> u32 {
-    plain(ctx, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    plain(unsafe { &mut *ctx }, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts_at(c, base) };
         if base + (s_reg.max(d_reg) as usize) >= fiber.regs.len() {
@@ -1333,7 +1365,8 @@ pub(crate) unsafe extern "C" fn rt_move_mem(
     s_reg: u32,
     base: u64,
 ) -> u32 {
-    plain(ctx, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    plain(unsafe { &mut *ctx }, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts_at(c, base) };
         if base + (s_reg.max(d_reg) as usize) >= fiber.regs.len() {
@@ -1356,8 +1389,12 @@ pub(crate) unsafe extern "C" fn rt_store_local_mem(
     if l_reg == s_reg {
         return 1;
     }
-    // SAFETY: as in `rt_entry`: the context is the running one and nothing else uses it.
-    let (_, fiber, base) = unsafe { parts_at(&*ctx, base) };
+    // SAFETY: **ctx** (module doc): the context that compiled code passed. Not guarded: nothing
+    // before the slow path can panic.
+    let c = unsafe { &mut *ctx };
+    // SAFETY: **machine and fiber**: the only references made from the context's pointers here;
+    // they are not used after the slow path is called, which makes its own.
+    let (_, fiber, base) = unsafe { parts_at(c, base) };
     if base + (s_reg.max(l_reg) as usize) >= fiber.regs.len() {
         return 0;
     }
@@ -1370,14 +1407,14 @@ pub(crate) unsafe extern "C" fn rt_store_local_mem(
         return 1;
     }
     fiber.regs[base + s_reg as usize] = val;
-    store_local_slow(ctx, l_reg, s_reg, pc)
+    store_local_slow(c, l_reg, s_reg, pc)
 }
 
 /// The general `rt_store_local_mem`: the replaced value may run code when it is released.
 #[cold]
 #[inline(never)]
-fn store_local_slow(ctx: *mut NativeCtx, l_reg: u32, s_reg: u32, pc: u32) -> u32 {
-    guarded(ctx, 0, |c| {
+fn store_local_slow(c: &mut NativeCtx, l_reg: u32, s_reg: u32, pc: u32) -> u32 {
+    guarded(c, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts(c) };
         let val = std::mem::replace(&mut fiber.regs[base + s_reg as usize], Value::Unit);
@@ -1389,7 +1426,8 @@ fn store_local_slow(ctx: *mut NativeCtx, l_reg: u32, s_reg: u32, pc: u32) -> u32
 
 /// Drops a `Str`, `Bytes`, or scalar register in frame memory without running `release`.
 pub(crate) unsafe extern "C" fn rt_drop_inert(ctx: *mut NativeCtx, reg: u32, base: u64) -> u32 {
-    plain(ctx, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    plain(unsafe { &mut *ctx }, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts_at(c, base) };
         let Some(slot) = fiber.regs.get_mut(base + reg as usize) else {
@@ -1411,8 +1449,12 @@ pub(crate) unsafe extern "C" fn rt_drop_release(
     pc: u32,
     base: u64,
 ) -> u32 {
-    // SAFETY: as in `rt_entry`: the context is the running one and nothing else uses it.
-    let (_, fiber, base) = unsafe { parts_at(&*ctx, base) };
+    // SAFETY: **ctx** (module doc): the context that compiled code passed. Not guarded: nothing
+    // before the slow path can panic.
+    let c = unsafe { &mut *ctx };
+    // SAFETY: **machine and fiber**: the only references made from the context's pointers here;
+    // they are not used after the slow path is called, which makes its own.
+    let (_, fiber, base) = unsafe { parts_at(c, base) };
     let Some(slot) = fiber.regs.get_mut(base + reg as usize) else {
         return 0;
     };
@@ -1421,14 +1463,14 @@ pub(crate) unsafe extern "C" fn rt_drop_release(
     if drop_quick(slot) {
         return 1;
     }
-    drop_release_slow(ctx, reg, pc)
+    drop_release_slow(c, reg, pc)
 }
 
 /// The general `rt_drop_release`: the value may run code when it is released.
 #[cold]
 #[inline(never)]
-fn drop_release_slow(ctx: *mut NativeCtx, reg: u32, pc: u32) -> u32 {
-    guarded(ctx, 0, |c| {
+fn drop_release_slow(c: &mut NativeCtx, reg: u32, pc: u32) -> u32 {
+    guarded(c, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts(c) };
         let old = std::mem::replace(&mut fiber.regs[base + reg as usize], Value::Unit);
@@ -1534,7 +1576,8 @@ pub(crate) unsafe extern "C" fn rt_set_field(
     bits: i64,
     pc: u32,
 ) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (machine, fiber, base) = unsafe { parts(c) };
         let Some(k) = Kind::from_u32(kind) else {
@@ -1569,7 +1612,8 @@ pub(crate) unsafe extern "C" fn rt_set_field_mem(
     s_reg: u32,
     pc: u32,
 ) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (machine, fiber, base) = unsafe { parts(c) };
         let ok = match &fiber.regs[base + l_reg as usize] {
@@ -1603,7 +1647,8 @@ pub(crate) unsafe extern "C" fn rt_field_arith_i(
     op_kind: u32,
     rhs: i64,
 ) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (machine, fiber, base) = unsafe { parts(c) };
         let next = match &fiber.regs[base + l_reg as usize] {
@@ -1645,7 +1690,8 @@ pub(crate) unsafe extern "C" fn rt_field_arith_f(
     op_kind: u32,
     rhs_bits: i64,
 ) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (machine, fiber, base) = unsafe { parts(c) };
         let rhs = f64::from_bits(rhs_bits as u64);
@@ -1685,7 +1731,8 @@ pub(crate) unsafe extern "C" fn rt_place_get_field(
     d_reg: u32,
     expected_kind: u32,
 ) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts(c) };
         let Value::Obj(obj) = &fiber.regs[base + o_reg as usize] else {
@@ -1719,7 +1766,8 @@ pub(crate) unsafe extern "C" fn rt_place_set_field(
     bits: i64,
     pc: u32,
 ) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts(c) };
         let Some(k) = Kind::from_u32(kind) else {
@@ -1748,7 +1796,8 @@ pub(crate) unsafe extern "C" fn rt_place_set_field_mem(
     v_reg: u32,
     pc: u32,
 ) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts(c) };
         let Value::Obj(obj) = &fiber.regs[base + o_reg as usize] else {
@@ -1832,7 +1881,8 @@ pub(crate) unsafe extern "C" fn rt_map_get_at(
     // Packed, for the six argument registers of a call: `m | d << 16`, `kind | expected << 8`.
     let (m_reg, d_reg) = (m_d & 0xffff, m_d >> 16);
     let (k_kind, expected_kind) = (k_kind_ek & 0xff, k_kind_ek >> 8);
-    plain(ctx, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    plain(unsafe { &mut *ctx }, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts_at(c, base) };
         let Some(kk) = Kind::from_u32(k_kind) else {
@@ -1853,7 +1903,8 @@ pub(crate) unsafe extern "C" fn rt_map_get_at_mem(
     // Packed: `m | d << 16`, `k | expected << 16`.
     let (m_reg, d_reg) = (m_d & 0xffff, m_d >> 16);
     let (k_reg, expected_kind) = (k_ek & 0xffff, k_ek >> 16);
-    plain(ctx, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    plain(unsafe { &mut *ctx }, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts_at(c, base) };
         let Some(key) = fiber.regs.get(base + k_reg as usize).map(Value::dup) else {
@@ -1878,8 +1929,12 @@ pub(crate) unsafe extern "C" fn rt_map_set_at(
     // Packed, for the six argument registers of a call: `m | key kind << 16`, `value kind | pc << 8`.
     let (m_reg, k_kind) = (m_k & 0xffff, m_k >> 16);
     let (v_kind, pc) = (v_pc & 0xff, v_pc >> 8);
-    // SAFETY: as in `rt_entry`: the context is the running one and nothing else uses it.
-    let (machine, fiber, base) = unsafe { parts_at(&*ctx, base) };
+    // SAFETY: **ctx** (module doc): the context that compiled code passed. Not guarded: nothing
+    // before the slow path can panic.
+    let c = unsafe { &mut *ctx };
+    // SAFETY: **machine and fiber**: the only references made from the context's pointers here;
+    // they are not used after the slow path is called, which makes its own.
+    let (machine, fiber, base) = unsafe { parts_at(c, base) };
     if machine.core.memory_limit().is_some() {
         return 0;
     }
@@ -1924,7 +1979,7 @@ pub(crate) unsafe extern "C" fn rt_map_set_at(
                 drop(old);
                 return 1;
             }
-            set_at_release(ctx, old, pc)
+            set_at_release(c, old, pc)
         }
         Err(unplaced) => {
             if v_kind == 0 {
@@ -1938,8 +1993,8 @@ pub(crate) unsafe extern "C" fn rt_map_set_at(
 /// The general end of `rt_map_set_at`: the value that was replaced may run code when released.
 #[cold]
 #[inline(never)]
-fn set_at_release(ctx: *mut NativeCtx, old: Value, pc: u32) -> u32 {
-    guarded(ctx, 0, |c| {
+fn set_at_release(c: &mut NativeCtx, old: Value, pc: u32) -> u32 {
+    guarded(c, 0, |c| {
         release_old(c, old, pc + 1);
         1
     })
@@ -1956,7 +2011,8 @@ pub(crate) unsafe extern "C" fn rt_map_insert(
     v_arg: i64,
     pc: u32,
 ) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (machine, fiber, base) = unsafe { parts(c) };
         if machine.core.memory_limit().is_some() {
@@ -2023,7 +2079,8 @@ fn note_held(c: &mut NativeCtx, v: &Value) {
 /// Pushes an iteration guard token for the collection in `reg`, and, for a list, notes its buffer
 /// for `ForListNext` (see [`note_held`]).
 pub(crate) unsafe extern "C" fn rt_hold_iter(ctx: *mut NativeCtx, reg: u32) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts(c) };
         let token = match &fiber.regs[base + reg as usize] {
@@ -2042,7 +2099,8 @@ pub(crate) unsafe extern "C" fn rt_hold_iter(ctx: *mut NativeCtx, reg: u32) -> u
 /// Pops the newest guard token from `fiber.holds`, and forgets the buffer noted for `ForListNext`:
 /// the hold that made it true may be the one that ended.
 pub(crate) unsafe extern "C" fn rt_unhold(ctx: *mut NativeCtx) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // The note goes first: the token's drop below is what lets the list change.
         c.held_word = 0;
         // SAFETY: as in `rt_entry`.
@@ -2067,7 +2125,8 @@ pub(crate) unsafe extern "C" fn rt_for_list_next(
 ) -> u32 {
     // The destination and the expected kind travel in one word: a call has six argument registers.
     let (d_reg, expected_kind) = (d_ek & 0xffff, d_ek >> 16);
-    plain(ctx, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    plain(unsafe { &mut *ctx }, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts_at(c, base) };
         let Some(v @ Value::List(list)) = fiber.regs.get(base + a_reg as usize) else {
@@ -2112,7 +2171,8 @@ pub(crate) unsafe extern "C" fn rt_for_list_next(
 /// The statement-end check: folds the panics of `Drop` hooks. 0 when there were none or they
 /// folded to nothing, `THROW` when the statement fails (the failure is in the context).
 pub(crate) unsafe extern "C" fn rt_check_hooks(ctx: *mut NativeCtx) -> u32 {
-    guarded(ctx, THROW, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, THROW, |c| {
         // SAFETY: **machine and fiber**; the reference ends with this condition, before
         // `materialise` makes its own.
         if unsafe { &*c.machine }.core.hook_panics.is_empty() {
@@ -2144,7 +2204,8 @@ pub(crate) unsafe extern "C" fn rt_check_hooks(ctx: *mut NativeCtx) -> u32 {
 /// write of the arguments, and the interpreter makes the call (the callee is not compiled, the
 /// budget or the depth or the native stack is at its end).
 pub(crate) unsafe extern "C" fn rt_call(ctx: *mut NativeCtx, desc: *const CallDesc) -> u32 {
-    guarded(ctx, CALL_THREW, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, CALL_THREW, |c| {
         // SAFETY: **code**: `desc` is a `CallDesc` that the running `NativeCode` owns (`_calls`),
         // so it outlives the helper, including the nested `activate` below.
         let desc = unsafe { &*desc };
@@ -2256,14 +2317,14 @@ pub(crate) unsafe extern "C" fn rt_push(ctx: *mut NativeCtx, desc: *const CallDe
     let (c, desc) = unsafe { (&mut *ctx, &*desc) };
     let slot = desc.cache.get();
     if slot.stamp != c.stamp || c.rec_top >= c.rec_limit {
-        return push_slow(ctx, desc);
+        return push_slow(c, desc);
     }
     // SAFETY: **records** for `top_base`; `&*c.fiber` is a shared reference for this expression
     // only (**machine and fiber**), and no other reference to the fiber is live in this helper.
     let new_base = unsafe { top_base(c, &*c.fiber) } + usize::from(desc.base);
     // Room for the callee's window: otherwise the slow path makes it.
     if (c.regs_len as usize) < new_base + slot.nregs as usize {
-        return push_slow(ctx, desc);
+        return push_slow(c, desc);
     }
     // Native code stored its counter in the context before the call.
     let left = c.left;
@@ -2294,8 +2355,8 @@ pub(crate) unsafe extern "C" fn rt_push(ctx: *mut NativeCtx, desc: *const CallDe
 /// `rt_push` does. Guarded (it allocates).
 #[cold]
 #[inline(never)]
-fn push_slow(ctx: *mut NativeCtx, desc: &CallDesc) -> usize {
-    guarded(ctx, PUSH_PANICKED, |c| {
+fn push_slow(c: &mut NativeCtx, desc: &CallDesc) -> usize {
+    guarded(c, PUSH_PANICKED, |c| {
         // SAFETY: as in `rt_entry`.
         let (machine, fiber, base) = unsafe { parts(c) };
         let f = desc.f as usize;
@@ -2371,7 +2432,7 @@ pub(crate) unsafe extern "C" fn rt_pop_fast(ctx: *mut NativeCtx) -> u32 {
     }
     #[cfg(debug_assertions)]
     {
-        guarded(ctx, THROW, |c| {
+        guarded(c, THROW, |c| {
             // SAFETY: as in `rt_entry`.
             let (_, fiber, base) = unsafe { parts(c) };
             if let Some(top) = fiber.frames.last() {
@@ -2405,7 +2466,8 @@ pub(crate) unsafe extern "C" fn rt_pop_fast(ctx: *mut NativeCtx) -> u32 {
 /// registers into its frame, which the exit it left through describes, and sets its pc. Called
 /// by its caller, in native code, before the caller writes its own registers out.
 pub(crate) unsafe extern "C" fn rt_settle(ctx: *mut NativeCtx) -> u32 {
-    guarded(ctx, THROW, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, THROW, |c| {
         // A panic leaves every frame as it is (made already: `guarded`).
         if c.panic.is_some() {
             return 0;
@@ -2444,7 +2506,8 @@ pub(crate) unsafe extern "C" fn rt_settle(ctx: *mut NativeCtx) -> u32 {
 /// `mut self` method or mutable first-parameter function (`Mutex.with` / `mut self` callers read
 /// `fiber.regs[callee_base + 0]`).
 pub(crate) unsafe extern "C" fn rt_flush_r0(ctx: *mut NativeCtx, kind: u32, bits: i64) -> u32 {
-    guarded(ctx, 0, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, 0, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts(c) };
         let Some(k) = Kind::from_u32(kind) else {
@@ -2457,7 +2520,8 @@ pub(crate) unsafe extern "C" fn rt_flush_r0(ctx: *mut NativeCtx, kind: u32, bits
 
 /// `Return` of a value that native code holds: pops the frame, delivering it.
 pub(crate) unsafe extern "C" fn rt_return(ctx: *mut NativeCtx, kind: u32, bits: i64) -> u32 {
-    guarded(ctx, THROW, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, THROW, |c| {
         let v = Kind::from_u32(kind).map_or(Value::Unit, |k| k.value(bits));
         pop(c, v)
     })
@@ -2465,7 +2529,8 @@ pub(crate) unsafe extern "C" fn rt_return(ctx: *mut NativeCtx, kind: u32, bits: 
 
 /// `Return` or `ReturnCopy` of a register that is in memory.
 pub(crate) unsafe extern "C" fn rt_return_mem(ctx: *mut NativeCtx, reg: u32, copy: u32) -> u32 {
-    guarded(ctx, THROW, |c| {
+    // SAFETY: **ctx** (module doc): the context that compiled code passed.
+    guarded(unsafe { &mut *ctx }, THROW, |c| {
         // SAFETY: as in `rt_entry`.
         let (_, fiber, base) = unsafe { parts(c) };
         let slot = &mut fiber.regs[base + reg as usize];

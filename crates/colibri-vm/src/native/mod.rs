@@ -172,85 +172,85 @@ const REC_START: usize = 256;
 /// fields by offset.
 #[repr(C)]
 pub(crate) struct NativeCtx {
-    pub machine: *mut Machine,
-    pub fiber: *mut VmFiber,
+    machine: *mut Machine,
+    fiber: *mut VmFiber,
     /// The budget counter (`machine.core.budget.left`) for as long as native code runs: copied
     /// in when the activation begins and back when it ends (`run_native`), so that native code
     /// reads and writes it with one access. Whatever else reads the machine's counter meanwhile
     /// (`rt_check_hooks`) is given it first.
-    pub left: i64,
+    left: i64,
     /// Whether `Drop` hooks left panics to fold (cannot change while only native code runs).
-    pub hooks_pending: u64,
+    hooks_pending: u64,
     /// The exit that the last `EXIT` or `THROW` return describes (an index into the table of
     /// the code that returned it).
-    pub exit_idx: u64,
+    exit_idx: u64,
     /// Whether the exit that `exit_idx` names left its frame after a call that had been made (the
     /// frame is the one below the frame that was settled last: see `settle`).
-    pub exit_after_call: u64,
+    exit_after_call: u64,
     /// Test instrumentation (`native-test-env`): instructions started, the countdown to the next
     /// forced exit, and the distance between forced exits (0: none).
-    pub insns: u64,
-    pub stress_left: i64,
-    pub stress_every: i64,
+    insns: u64,
+    stress_left: i64,
+    stress_every: i64,
     /// The shadow stack of native frame records: `rec_buf` is its start, `rec_top` the next free
     /// record (native code pushes by storing there and raising it), and `rec_limit` the end of
     /// the room a push may use: the buffer's, and what the depth limit leaves
     /// (`refresh_limit`). The records are the frames above the last real one: empty means that
     /// the top frame is the VM's own.
-    pub rec_buf: *mut NativeRec,
-    pub rec_top: *mut NativeRec,
-    pub rec_limit: *mut NativeRec,
+    rec_buf: *mut NativeRec,
+    rec_top: *mut NativeRec,
+    rec_limit: *mut NativeRec,
     /// `fiber.regs.len()`, for the test that a callee's window is there. Native code writes
     /// registers only through helpers, which index the register file; the file never shrinks.
-    pub regs_len: u64,
+    regs_len: u64,
     /// The window base of the frame an activation began in (its first, a real frame), for code that
     /// was not entered through the scalar entry.
-    pub entry_base: u64,
+    entry_base: u64,
     /// The start of the register file (`fiber.regs`), for code that reads and writes registers in
     /// memory inline: register `r` of the frame whose window starts at `base` is the `Value` at
     /// `regs_ptr + (base + r) * 24`. The file moves when a frame is pushed (it grows), so this is
     /// made again after every helper (`guarded`, `refresh_limit`), and compiled code loads it at
     /// every access and never keeps it across a call.
-    pub regs_ptr: *mut Value,
+    regs_ptr: *mut Value,
     /// The element buffer of one list that is held (iterated, or frozen), so that `ForListNext`
     /// reads its elements without a call: the identity of the list (the word of its `Value` that
     /// [`layout`] names, 0 for none), the buffer's start and its length. Set by `rt_hold_iter`
     /// (and by `rt_for_list_next` when it finds the list held and not noted), cleared by every
     /// `rt_unhold`; compiled code uses it only for a list register whose word is this one. See
     /// `ListObj::buffer` for why the pair stays true while the list is held.
-    pub held_word: u64,
-    pub held_ptr: *const Value,
-    pub held_len: u64,
+    held_word: u64,
+    held_ptr: *const Value,
+    held_len: u64,
     /// Whether the layout of `Value` was probed and is the one assumed (`layout::get`): the
     /// helpers read the word of a list only then.
-    pub layout_ok: bool,
-    pub scratch: [MaybeUninit<i64>; SCRATCH],
+    layout_ok: bool,
+    scratch: [MaybeUninit<i64>; SCRATCH],
     // Rust only from here on.
     /// The buffer of the records (`rec_buf` points into it).
-    pub recs: Vec<NativeRec>,
+    recs: Vec<NativeRec>,
     /// The index of the frame whose exit was written back last: when a frame leaves after the
     /// call of a callee that left, the frame is the one below.
-    pub cursor: usize,
+    cursor: usize,
     /// Calls of the scalar entry made in this activation.
-    pub fast_calls: u64,
+    fast_calls: u64,
     /// Of those, the direct calls of a function to itself (`native-test-env` code only).
-    pub self_calls: u64,
+    self_calls: u64,
     /// What a table entry (and a call site's copy of one) must be stamped with to be current
     /// (`Machine::fast_stamp`).
-    pub stamp: u64,
+    stamp: u64,
     /// The native stack positions a call may be made from: `stack_lo` up to `stack_lo +
     /// stack_span` (half the budget either side of the fiber's base). Native code tests its own
     /// stack pointer before it calls through the scalar entry.
     /// Both are set when the context is made and never written again: compiled code loads them as
     /// read-only (`lower.rs`, `call`), which stays true only while that holds.
-    pub stack_lo: u64,
-    pub stack_span: u64,
+    stack_lo: u64,
+    stack_span: u64,
     /// What the frame that returned last was an entry from Rust with.
-    pub entry_value: Option<Value>,
+    entry_value: Option<Value>,
     /// The failure a `THROW` carries.
-    pub pending: Option<Ctl>,
+    pending: Option<Ctl>,
     /// A Rust panic a helper caught.
-    pub panic: Option<Box<dyn Any + Send>>,
+    panic: Option<Box<dyn Any + Send>>,
 }
 
 /// Payload slots of the scratch area: one per register that is written back or loaded.
