@@ -11,7 +11,7 @@
 //! and `COLIBRI_NATIVE_FUZZ_DUMP=1` writes every program to stderr before it runs.
 //! `COLIBRI_NATIVE_FUZZ_SEEDS=<dir>` writes the bytes that make each program of the run (the
 //! input of the fuzz target that makes the same program) into `<dir>`: `fuzz/seeds-native_diff`
-//! is `COLIBRI_NATIVE_FUZZ_ITERS=120 COLIBRI_NATIVE_FUZZ_SEEDS=fuzz/seeds-native_diff cargo test
+//! is `COLIBRI_NATIVE_FUZZ_ITERS=120 COLIBRI_NATIVE_FUZZ_SEEDS=$PWD/fuzz/seeds-native_diff cargo test
 //! ...`.
 #![cfg(feature = "native-test-env")]
 

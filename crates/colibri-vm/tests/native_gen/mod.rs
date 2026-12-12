@@ -664,7 +664,7 @@ impl Gen {
             .map(String::from)
             .to_vec();
         let vars: Vec<String> = ["a", "b", "acc"].map(String::from).to_vec();
-        let n = 3 + self.rng.below(8);
+        let n = 3 + self.rng.below(6);
         self.boxed_stmts(1, &vars, n);
         self.line(
             1,
@@ -688,19 +688,19 @@ impl Gen {
             callable: 0,
         };
         g.out.push_str(PRELUDE);
-        let n_fns = 1 + g.rng.below(4) as usize;
+        let n_fns = 1 + g.rng.below(3) as usize;
         for k in 0..n_fns {
             g.int_fn(k);
         }
         g.float_fn(0);
-        let n_boxed = 1 + g.rng.below(3) as usize;
+        let n_boxed = 1 + g.rng.below(2) as usize;
         for k in 0..n_boxed {
             g.boxed_fn(k);
         }
         g.out
             .push_str("fn main() {\n    let mut t = 0\n    let mut ft = 0.0\n");
         // The boxed functions run fewer times: each does a lot more per call.
-        let trips = 2 + g.rng.below(7);
+        let trips = 2 + g.rng.below(5);
         g.out.push_str(&format!("    for i in 0..{trips} {{\n"));
         for k in 0..n_boxed {
             let (x, y) = (g.rng.below(12), g.rng.below(12));
@@ -709,7 +709,7 @@ impl Gen {
             ));
         }
         g.out.push_str("    }\n");
-        let trips = 3 + g.rng.below(30);
+        let trips = 3 + g.rng.below(20);
         g.out.push_str(&format!("    for i in 0..{trips} {{\n"));
         for (name, n, rec) in g.fns.clone() {
             let args: Vec<String> = (0..n)
@@ -760,11 +760,18 @@ impl Drop for D {
 fn mk(k: int) -> fn(int) -> int { return fn(q: int) -> int => q + k }
 ";
 
+/// The budget of a run that is not cut: a program that runs away stops at the same step in both
+/// tiers.
+pub const BUDGET: u64 = 400_000;
+
 pub fn opts(budget: Option<u64>, stress: u32) -> Options {
+    opts_with(budget, stress, BUDGET)
+}
+
+fn opts_with(budget: Option<u64>, stress: u32, base: u64) -> Options {
     Options {
         max_call_depth: 200,
-        // A program that runs away stops at the same step in both tiers.
-        instruction_budget: budget.or(Some(400_000)),
+        instruction_budget: budget.or(Some(base)),
         native_stress: stress,
         ..Options::default()
     }
@@ -801,12 +808,20 @@ pub struct Seen {
 /// two that cut it (taken from `budget_seed`), each against native code (`always`) with no exit
 /// stress and with exits every instruction and every seventh. `Err` says how they differed.
 pub fn check(src: &str, budget_seed: u64) -> Result<Seen, String> {
-    check_with(src, budget_seed, &[0, 1, 7])
+    check_with(src, budget_seed, &[0, 1, 7], 2, BUDGET)
 }
 
-/// [`check`] with the exit stresses to try.
-pub fn check_with(src: &str, budget_seed: u64, stresses: &[u32]) -> Result<Seen, String> {
-    let off = run_source_native(src, &opts(None, 0), Some(NativeMode::Off));
+/// [`check`] with the exit stresses to try, the number of budgets that cut the program, and the
+/// budget of a run that is not cut (the fuzz target makes fewer and shorter runs: each compiles
+/// the program again, and it is slow under the sanitizer).
+pub fn check_with(
+    src: &str,
+    budget_seed: u64,
+    stresses: &[u32],
+    cuts: usize,
+    base: u64,
+) -> Result<Seen, String> {
+    let off = run_source_native(src, &opts_with(None, 0, base), Some(NativeMode::Off));
     if off.compile_error {
         return Err(format!(
             "the generator made a program that does not compile: {:?}",
@@ -815,7 +830,7 @@ pub fn check_with(src: &str, budget_seed: u64, stresses: &[u32]) -> Result<Seen,
     }
     let mut rng = Rng::seeded(budget_seed ^ 0xABCD);
     let mut budgets = vec![None];
-    for _ in 0..2 {
+    for _ in 0..cuts {
         budgets.push(Some(rng.next_u64() % (off.steps + 2)));
     }
     let mut insns = 0;
@@ -825,13 +840,17 @@ pub fn check_with(src: &str, budget_seed: u64, stresses: &[u32]) -> Result<Seen,
         } else {
             Some(run_source_native(
                 src,
-                &opts(budget, 0),
+                &opts_with(budget, 0, base),
                 Some(NativeMode::Off),
             ))
         };
         let reference = reference.as_ref().unwrap_or(&off);
         for &stress in stresses {
-            let native = run_source_native(src, &opts(budget, stress), Some(NativeMode::Always));
+            let native = run_source_native(
+                src,
+                &opts_with(budget, stress, base),
+                Some(NativeMode::Always),
+            );
             same(reference, &native)
                 .map_err(|e| format!("budget {budget:?}, stress {stress}: {e}"))?;
             if native.native.panicked != 0 {

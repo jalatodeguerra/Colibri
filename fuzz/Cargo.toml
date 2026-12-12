@@ -13,6 +13,10 @@ description = "cargo-fuzz targets for Colibri (run nightly in CI, see .github/wo
 # and with `ASAN_OPTIONS=detect_leaks=0` in the environment (Colibri leaks reference cycles by
 # design). `seeds/` is rebuilt from the goldens by `seed.sh`; a crash lands in `artifacts/<target>/`.
 #
+# `run_tasks` starts from `seeds-run_tasks/`, and `native_diff` (which needs `--features native`
+# on `cargo fuzz`, and takes no dictionary: its input is the choices of a program generator) from
+# `seeds-native_diff/`.
+#
 # Its own workspace: this crate is built by `cargo fuzz` on a nightly toolchain, never as part
 # of the `colibri` workspace.
 [workspace]
