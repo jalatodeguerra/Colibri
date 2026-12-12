@@ -228,6 +228,25 @@ impl Machine {
         }
     }
 
+    /// How many host calls are suspended on a native stack of their own: a coroutine that called
+    /// a host function which waits. Zero when no coroutine is parked.
+    pub fn parked_host_calls(&self) -> usize {
+        self.fibers.parked_host_calls()
+    }
+
+    /// How many native-code activations are running now (0 between entries, and always without
+    /// the `native` feature).
+    pub fn native_active(&self) -> u32 {
+        #[cfg(native_tier)]
+        {
+            self.native.active
+        }
+        #[cfg(not(native_tier))]
+        {
+            0
+        }
+    }
+
     /// Without the `native` feature there is no native tier: the mode is ignored.
     #[cfg(not(native_tier))]
     pub fn set_native(&mut self, _mode: NativeMode) {}

@@ -193,6 +193,22 @@ impl Machine {
         op: u64,
         token: &CancelToken,
     ) -> Result<Waited, ExternalError> {
+        // A thread-free engine never waits: no event loop runs and its thread never blocks
+        // for another. An operation that `start` completed at once is taken; any other is
+        // refused and cancelled, so that the hooks of its token take back what `start` handed
+        // out. (Only a completion can get here: the pool of a thread-free engine refuses work.)
+        if self.core.thread_free() {
+            self.core.sched.ext().drain();
+            if self.core.sched.ext().is_completed(op) {
+                self.core.sched.ext().finish(op);
+                return Ok(Waited::Finished);
+            }
+            self.cancel_completion(op, token);
+            self.core.sched.ext().finish(op);
+            return Err(ExternalError::CannotStart(
+                colibri_core::external::NO_THREADS.to_string(),
+            ));
+        }
         let coro = fiber.state.coro;
         let waited = if let (Some(id), true) = (coro, self.can_suspend_for_external(fiber)) {
             // Parked: this thread goes back to the dispatch loop, which waits through the

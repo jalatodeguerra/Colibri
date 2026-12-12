@@ -50,6 +50,12 @@ pub trait Sched: Engine {
         span: Span,
         what: &str,
     ) -> Result<u64, Ctl> {
+        if self.core().thread_free() {
+            let message = format!(
+                "`{what}` is not available here: this `Vm` is thread-free (it has no coroutines to pause)"
+            );
+            return Err(self.panic(fiber, span, message));
+        }
         let state = Self::fiber_state(fiber);
         let Some(id) = state.coro else {
             let message = format!(
@@ -772,6 +778,14 @@ pub(crate) trait SchedInternal: Engine {
 
     /// The checks of a wait on the main fiber, as panics with a message that says why.
     fn check_drive(&mut self, fiber: &mut Self::Fiber, span: Span, what: &str) -> Eval<()> {
+        // A thread-free `Vm` never runs the event loop: the wait would block the one thread it
+        // has, and nothing could wake it.
+        if self.core().thread_free() {
+            let message = format!(
+                "`{what}` on the main fiber is not available here: this `Vm` is thread-free (it never runs the event loop or waits for another thread)"
+            );
+            return Err(self.panic(fiber, span, message));
+        }
         let core = self.core();
         let why = if core.mutex_held().is_some() {
             "inside the callback of `Mutex.with` (the lock would stay held while the loop runs)"

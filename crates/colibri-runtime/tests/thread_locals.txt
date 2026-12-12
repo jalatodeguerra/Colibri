@@ -1,0 +1,33 @@
+# The thread-locals of the engine: `crates/*/src` file (from `crates/`) `::` NAME | kind | why.
+# Kinds and what the test checks are in `thread_local_lint.rs`. A new thread-local fails that
+# test until it has a line here; read the header of the test before adding one. A name that
+# occurs twice in a file is listed twice.
+
+# ---- on the path of an entry from the host: const Cells, no destructor, no lazy start ----
+colibri-core/src/mem.rs::CURRENT | const-cell | the tag of the memory account charged on this thread: a number into a process-wide table, not a pointer; read by the allocator, so it cannot allocate
+colibri-core/src/mem.rs::KEEP_COUNTING | const-cell | set while an entry that began during an unwind runs; a bool restored on the way out
+colibri-core/src/value.rs::DROP_DEPTH | const-cell | how deep this thread's drop of a composite value is; restored on the way out, nothing outlives an entry
+colibri-core/src/compare.rs::GAVE_UP | const-cell | set by a key comparison that cannot report an error and consumed by the evaluator right after the instruction
+colibri-core/src/compare.rs::LOOKUP_NODES | const-cell | nodes visited by key lookups, charged to the budget after the instruction; nothing outlives an entry
+colibri-runtime/src/convert.rs::CONVERT_DEPTH | const-cell | depth of the conversion in progress at the boundary; its guard restores it on drop and on unwind
+colibri-runtime/src/convert.rs::CONVERT_ROOM | const-cell | bytes a conversion may still copy; its guard restores it on drop and on unwind
+colibri-vm/src/stacks.rs::SKIP_HEADROOM | const-cell | test toggle of the Windows coroutine switch headroom
+colibri-vm/src/stacks.rs::NO_WALK_STACK | const-cell | test toggle: walks behave as if no stack could be mapped
+
+# ---- const but with a destructor: justified ----
+colibri-vm/src/stacks.rs::WALK_POOL | const-destructor | the walk stacks of a thread (RefCell<Vec<DefaultStack>>, has a destructor that registers on first touch). Reached only through `on_walk_stack`: channels, Shared, Mutex, thread tasks and worker transfer, all of which a thread-free Vm refuses (VmBuilder::thread_free), so a Vm that is moved between threads never touches it
+
+# ---- not built into a Vm that runs scripts ----
+colibri-lsp/src/analysis.rs::COUNTERS | lazy | counters of the language server's analysis; the language server never runs a script
+colibri-web/src/ffi.rs::RUNNER | wasm-only | the web runner's state: wasm has one thread
+colibri-web/src/ffi.rs::STOP_REQUESTED | wasm-only | the web runner's stop flag: wasm has one thread
+
+# ---- tests only (#[cfg(test)] on the item or on its module) ----
+colibri-core/src/release.rs::ALLOCS | test | counts allocations in a release test
+colibri-core/src/release.rs::FREES | test | counts frees in a release test
+colibri-std/src/net/turn.rs::CALLS | test | counts calls in a turn test
+colibri-std/src/net/turn.rs::HOOK | test | a hook of the turn tests
+colibri-std/src/net/turn.rs::HOOK | test | a second hook of the turn tests
+colibri-vm/src/native/driver.rs::PLAN | test | the Miri driver's plan (the module is cfg(test))
+colibri-vm/src/native/driver.rs::NESTING | test | the Miri driver's nesting count (the module is cfg(test))
+colibri-vm/src/native/driver.rs::LEFT_DESC | test | the Miri driver's descriptor address (the module is cfg(test))

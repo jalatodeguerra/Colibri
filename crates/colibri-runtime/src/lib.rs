@@ -92,7 +92,7 @@ pub mod tasks;
 mod types;
 mod vm;
 
-pub use buffer::{SharedBuffer, SyncBuffer};
+pub use buffer::{NullWriter, SharedBuffer, SyncBuffer};
 pub use callback::Callback;
 pub use cancel::CancelHandle;
 pub use cap::{Cap, CapSet};
@@ -228,7 +228,7 @@ pub use colibri_core::external::CancelToken;
 pub use colibri_core::external::Completer;
 pub use colibri_core::leaks::Leak;
 pub use colibri_core::mem::CountingAlloc;
-pub use colibri_core::ordered::set_table_seed;
+pub use colibri_core::ordered::{prime_table_seed, set_table_seed};
 pub use colibri_syntax::{Diagnostic, Severity, SourceMap, Span};
 #[doc(hidden)]
 pub use colibri_vm::{
@@ -258,9 +258,29 @@ pub use repl::{Repl, ReplError, ReplErrorKind, ReplOutput, ReplValue};
 pub use types::{EnumVariantDesc, SigDesc, TypeDesc, TypeRegistry, VariantPayloadDesc};
 pub use vm::{
     DEFAULT_MAX_BACKGROUND_OPERATIONS, DEFAULT_MAX_CALL_DEPTH, Failed, HostModule, LoopWaker,
-    MainLoop, MainLoopError, Module, RemoteLoop, SessionCheck, SessionError, Step, TestInfo, Vm,
-    VmBuilder,
+    MainLoop, MainLoopError, Module, Quiescence, RemoteLoop, SessionCheck, SessionError, Step,
+    TestInfo, Vm, VmBuilder,
 };
+
+/// Initialises, now and on this thread, the process-wide state that the engine otherwise builds
+/// lazily on whichever thread first needs it:
+///
+/// * the seed of the hash of `Map` and `Set` ([`prime_table_seed`]): operating-system randomness,
+///   a system call, read by the first table of the process;
+/// * the layout probe of the native tier (`NATIVE_AVAILABLE` builds only), read by the first
+///   native compile;
+/// * the parsed prelude and the checker's default values, built by the first load.
+///
+/// A host that runs a `Vm` on a thread where a first touch must not happen (a real-time audio
+/// thread) calls this once while it sets up, so that none of it falls on that thread. It is
+/// idempotent, cheap after the first call, and does not change any seed that is set. It does not
+/// build the thread-local state of the engine: that is `const`-initialised and needs no priming
+/// (see the thread-local list in `crates/colibri-runtime/tests/thread_local_lint.rs`).
+pub fn prime_process_globals() {
+    colibri_core::ordered::prime_table_seed();
+    colibri_check::prime_globals();
+    colibri_vm::prime_native_layout();
+}
 
 /// The debugger interface (L10), hidden until it has settled: what `colibri debug` builds on,
 /// and what an embedder will use to debug scripts inside its own process. See

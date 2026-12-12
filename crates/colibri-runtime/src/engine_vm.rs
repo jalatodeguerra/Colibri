@@ -184,6 +184,13 @@ impl RuntimeEngine for VmEngine {
         self.machine.native_stats()
     }
 
+    fn live_native_state(&self) -> (usize, u32) {
+        (
+            self.machine.parked_host_calls(),
+            self.machine.native_active(),
+        )
+    }
+
     fn load(&mut self, program: &Program) {
         self.machine.load(program);
     }

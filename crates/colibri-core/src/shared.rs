@@ -24,7 +24,7 @@ use colibri_check::types::SHARED_TYPE;
 
 use crate::heap::ClassObj;
 use crate::portable::{CrossesAsIs, Portable};
-use crate::state::Core;
+use crate::state::{Core, ThreadFreeRefusal};
 use crate::value::Value;
 
 /// The graph of a `Shared`: made once, never changed, read by every isolate that has a handle.
@@ -63,7 +63,15 @@ pub struct SharedHandle(pub Arc<SharedInner>);
 
 impl CrossesAsIs for SharedHandle {
     fn materialise(&self, core: &mut Core) -> Value {
+        match self.try_materialise(core) {
+            Ok(v) => v,
+            Err(_) => unreachable!("a thread-free engine is never sent a handle"),
+        }
+    }
+
+    fn try_materialise(&self, core: &mut Core) -> Result<Value, &'static str> {
         core.shared_handle(Arc::clone(&self.0))
+            .map_err(|_| "Shared")
     }
 
     fn address(&self) -> usize {
@@ -93,17 +101,23 @@ fn address(inner: &Arc<SharedInner>) -> usize {
 
 impl Core {
     /// A new `Shared` of `root`, and its handle.
-    pub fn new_shared(&mut self, root: Portable) -> Value {
+    pub fn new_shared(&mut self, root: Portable) -> Result<Value, ThreadFreeRefusal> {
         self.shared_handle(SharedInner::new(root))
     }
 
     /// A handle of this engine to `inner`. Each handle is an object of its own, and the table
     /// keeps the `Arc` until the last reference to the object dies ([`Core::shared_died`]).
-    pub fn shared_handle(&mut self, inner: Arc<SharedInner>) -> Value {
+    ///
+    /// Every handle is made here, so a thread-free engine refuses here ([`ThreadFreeRefusal`]).
+    pub fn shared_handle(&mut self, inner: Arc<SharedInner>) -> Result<Value, ThreadFreeRefusal> {
+        self.refuse_if_thread_free("`Shared`")?;
         let id = self.shareds.next;
         self.shareds.next += 1;
         self.shareds.entries.insert(id, inner);
-        Value::Obj(ClassObj::new(SHARED_TYPE, vec![Value::Int(id as i64)]))
+        Ok(Value::Obj(ClassObj::new(
+            SHARED_TYPE,
+            vec![Value::Int(id as i64)],
+        )))
     }
 
     /// The graph a handle names.
@@ -259,8 +273,8 @@ mod tests {
     fn a_handle_names_its_graph_and_a_second_handle_names_the_same_one() {
         let mut core = core();
         let inner = graph();
-        let a = core.shared_handle(Arc::clone(&inner));
-        let b = core.shared_handle(Arc::clone(&inner));
+        let a = core.shared_handle(Arc::clone(&inner)).unwrap();
+        let b = core.shared_handle(Arc::clone(&inner)).unwrap();
         assert_eq!(core.shared_count(), 2);
         assert!(Arc::ptr_eq(&core.shared_of(&a).unwrap(), &inner));
         assert!(Arc::ptr_eq(&core.shared_of(&b).unwrap(), &inner));
@@ -313,7 +327,7 @@ mod tests {
     fn a_copy_stays_while_any_handle_lives_and_is_swept_when_the_last_one_dies() {
         let mut core = core();
         let inner = graph();
-        let mine = core.shared_handle(Arc::clone(&inner));
+        let mine = core.shared_handle(Arc::clone(&inner)).unwrap();
         // Another isolate's handle, which this core knows nothing of.
         let theirs = Arc::clone(&inner);
         drop(inner);

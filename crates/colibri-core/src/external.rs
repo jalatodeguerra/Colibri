@@ -228,8 +228,9 @@ pub(crate) struct Pool {
 }
 
 /// What a pool without threads says when it is asked to run a job: on the web there are no
-/// threads (`wasm32-unknown-unknown` cannot spawn one), so nothing ever runs in the background.
-pub const NO_THREADS: &str = "no threads on the web";
+/// threads (`wasm32-unknown-unknown` cannot spawn one), and a thread-free `Vm`
+/// (`VmBuilder::thread_free`) starts none, so nothing ever runs in the background.
+pub const NO_THREADS: &str = "no threads here";
 
 impl Pool {
     pub(crate) fn new() -> Self {
@@ -445,7 +446,15 @@ impl Externals {
     /// Background operations that share `budget` with the rest of the program.
     #[doc(hidden)]
     pub fn with_budget(budget: Arc<OpBudget>) -> Self {
-        let mut pool = Pool::new();
+        Self::with_budget_and_threads(budget, !cfg!(target_family = "wasm"))
+    }
+
+    /// [`Externals::with_budget`] with the choice of threads: with `threads` false the pool
+    /// starts none and refuses every job with [`NO_THREADS`] (what a thread-free `Vm` has),
+    /// and the budget stays the program's.
+    #[doc(hidden)]
+    pub fn with_budget_and_threads(budget: Arc<OpBudget>, threads: bool) -> Self {
+        let mut pool = Pool::with_threads(threads);
         pool.budget = budget;
         Self::with_pool(pool)
     }
@@ -550,6 +559,12 @@ impl Externals {
     /// Forgets every finished operation nobody collected (the scheduler is being cleared).
     pub(crate) fn clear_completed(&mut self) {
         self.completed.clear();
+    }
+
+    /// How many background operations are started and not yet collected or abandoned: the ones
+    /// running and the ones that finished and wait for their waiter.
+    pub fn outstanding(&self) -> usize {
+        self.pending.len() + self.completed.len()
     }
 
     /// Whether nothing of any operation is left: none pending, none with a token, none
@@ -891,7 +906,7 @@ mod tests {
         let out = sched.submit_work(move |_| flag.store(true, Ordering::SeqCst));
         match out {
             Err(ExternalError::CannotStart(message)) => {
-                assert_eq!(message, "no threads on the web");
+                assert_eq!(message, "no threads here");
                 assert_eq!(message, NO_THREADS);
             }
             other => panic!("expected CannotStart, got {:?}", other.err()),
@@ -903,6 +918,27 @@ mod tests {
         );
         // Dropping the pool must not hang or start anything either.
         drop(sched);
+    }
+
+    /// A thread-free `Vm` keeps the program's budget of background operations but starts no thread:
+    /// the refusal comes before a slot is taken, so the shared budget is never charged.
+    #[test]
+    fn a_threadless_pool_with_a_budget_refuses_before_it_takes_a_slot() {
+        use super::{ExternalError, Externals, NO_THREADS, OpBudget};
+        let budget = OpBudget::new(2);
+        let mut sched = crate::sched::Scheduler::new();
+        *sched.ext() = Externals::with_budget_and_threads(Arc::clone(&budget), false);
+        for _ in 0..3 {
+            match sched.submit_work(|_| ()) {
+                Err(ExternalError::CannotStart(message)) => assert_eq!(message, NO_THREADS),
+                other => panic!("expected CannotStart, got {:?}", other.err()),
+            }
+        }
+        assert_eq!(budget.running(), 0);
+        // With threads the same call is the ordinary one.
+        *sched.ext() = Externals::with_budget_and_threads(Arc::clone(&budget), true);
+        let pending = sched.submit_work(|_| 3).expect("a thread");
+        assert_eq!(sched.collect(pending, super::Waited::Blocked).unwrap(), 3);
     }
 
     /// The pool of a native build still runs work, so the refusal above is the `threadless`

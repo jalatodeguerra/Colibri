@@ -289,8 +289,11 @@ impl Vm {
     /// [`Vm::load_from`] for a host that cannot block (the web): the modules are initialised, but
     /// the script's top-level statements and `main` do not run. [`Vm::start_entry`] starts them as
     /// a coroutine, so that a `wait` in them suspends to the host's own loop, and the host drives
-    /// them with [`Vm::tick`] and [`Vm::entry_step`].
+    /// them with [`Vm::tick`] and [`Vm::entry_step`]. A thread-free `Vm`
+    /// ([`crate::VmBuilder::thread_free`]) can start no such entry, so it refuses this with
+    /// [`Error::ThreadFree`] before it reads anything.
     pub fn load_from_deferred(&mut self, fs: &dyn SourceFs, entry: Entry<'_>) -> Result<(), Error> {
+        self.refuse_thread_free("Vm::load_from_deferred")?;
         self.load_entry(fs, entry, LoadMode::Deferred, None)
     }
 

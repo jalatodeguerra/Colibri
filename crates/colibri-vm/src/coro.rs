@@ -66,6 +66,15 @@ pub struct FiberSlab {
 }
 
 impl FiberSlab {
+    /// How many stored coroutine fibers wait inside a host function that parked on a native stack
+    /// of its own (`pending_host`): each holds a live stack and raw pointers into the machine.
+    pub fn parked_host_calls(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| matches!(slot, FiberSlot::Stored(f) if f.pending_host.is_some()))
+            .count()
+    }
+
     /// An empty fiber for a new coroutine: a pooled one, or a new one.
     pub fn acquire(&mut self) -> Box<VmFiber> {
         self.pool.pop().unwrap_or_default()
@@ -298,6 +307,10 @@ impl Machine {
         span: Span,
         script: Option<Rc<Chunk>>,
     ) -> Eval {
+        if let Err(refusal) = self.core.refuse_if_thread_free("`go`") {
+            self.release_all(values);
+            return Err(self.panic(fiber, span, refusal.to_string()));
+        }
         let id = self.core.sched.alloc_id();
         let mut fields = vec![
             Value::Int(id as i64),

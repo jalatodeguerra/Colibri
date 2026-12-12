@@ -774,6 +774,89 @@ fn main() {
 }
 ```
 
+## A `Vm` that stays on one thread
+
+`VmBuilder::thread_free()` builds a `Vm` that runs only on the thread that calls it. It never starts
+a thread and never blocks that thread to wait for another, for a timer or for a background
+operation. It is the configuration of the web build, chosen at run time, and the base for a `Vm`
+that is moved between threads between calls. Everything that needs a second thread is refused with
+a Colibri panic that says the `Vm` is thread-free, and the `Vm` stays usable afterwards:
+
+- thread tasks (`task.run`) and everything that needs the worker pool;
+- coroutines (`go`, `CoGroup.go`) and the waits that need one;
+- `wait` on the main fiber, which would run the event loop and block the thread;
+- `Channel`, `Shared` and `Mutex` values, however they are made: by the program, or by a host
+  function that returns a `StrChannel`;
+- background operations (`Ctx::run_async` and its variants, so the standard functions that wait
+  on files, processes and sockets): they fail with `no threads here`, and so does a host
+  function's wait for an operation that another thread completes.
+
+`Vm::tick`, `Vm::start_entry`, `Vm::load_from_deferred`, `Vm::run_main_loop` and the event-loop
+methods return `Error::ThreadFree`: there is nothing to tick. `worker_threads`, `worker_setup` and `worker_extra_cap` have no effect. The mode
+does not reach threads that a host function or a standard module starts on its own (`colibri_std`'s
+`net`, `process`, `signals`, `http` and standard input each may start one): a host that needs the
+guarantee installs only modules it has checked.
+
+```rust
+use colibri_runtime as colibri;
+
+fn main() -> Result<(), colibri::Error> {
+    let mut vm = colibri::Vm::builder().thread_free().stdout_null().build();
+    vm.load_source(
+        "main.colibri",
+        r#"
+fn add(a: int, b: int) -> int => a + b
+
+fn spawn() -> int {
+    let c = go add(1, 2)
+    return c.join()
+}
+"#,
+    )?;
+    let add = vm.get_fn::<(i64, i64), i64>("add")?;
+    assert_eq!(add.call(&mut vm, (2, 3))?, 5);
+
+    let spawn = vm.get_fn::<(), i64>("spawn")?;
+    let refused = spawn.call(&mut vm, ()).unwrap_err();
+    assert!(refused.render(false).contains("thread-free"));
+
+    // The `Vm` holds nothing that ties it to its thread or to a call that is not over.
+    assert!(vm.quiescence().is_quiescent());
+    Ok(())
+}
+```
+
+`Vm::quiescence()` reports, as a typed `Quiescence`, what ties a `Vm` to its thread or to a call
+that is not over: no program loaded, an entry running or pending, coroutines and timers, host calls
+parked on their own native stack, thread tasks, background operations, `Callback`s that are alive,
+host objects that are borrowed, and native-code activations. It reads counters and takes no lock.
+It cannot see a `Value`, `Handle` or `Ref` your own code keeps (they are `Rc`s into the `Vm`); a
+host that moves a `Vm` between threads keeps none.
+
+### Output that costs nothing when nothing is printed
+
+Every entry from the host (`call`, `run_main`, a callback, a tick) ends by flushing the output
+writer, but only if the entry wrote something since the last flush: a quiet entry makes no call
+into the writer, so it takes no lock and makes no system call. This holds for every `Vm`, with
+whatever writer. The output stays in order: what an entry printed is flushed before the entry
+returns, as before. What changed is output that reached the same underlying stream by another
+way (a clone of a shared buffer that your own Rust code writes to, say): an entry that wrote
+nothing no longer flushes it, so flush what you wrote yourself.
+
+`VmBuilder::stdout_null()` discards the output, in thread tasks too (`print` still formats its
+argument; only the write is left out), and `NullWriter` is the writer it installs. It also suits
+`stdout_shared`.
+
+### Process-wide state that starts lazily
+
+Three pieces of state are built on the first thread that needs them: the seed of the hash of `Map`
+and `Set` (operating-system randomness), the parsed prelude, and the probe of the native tier.
+`colibri_runtime::prime_process_globals()` builds them now, so that a host that runs a `Vm` on a
+thread where a first touch must not happen calls it once while it sets up. It is idempotent and
+keeps a seed set with `set_table_seed`. Every thread-local the engine has is a `const` `Cell` of a
+plain value, with no destructor and no lazy start, except the ones listed and justified in
+`crates/colibri-runtime/tests/thread_locals.txt`; a test fails when a new one appears.
+
 ## Running untrusted scripts
 
 A `Vm` with no capabilities, an instruction budget and a memory limit is the sandbox for a script

@@ -11,6 +11,8 @@ use colibri_core::clock::Clock;
 use colibri_core::taskrun::TaskSpawner;
 use colibri_syntax::SourceMap;
 
+#[cfg(doc)]
+use crate::NullWriter;
 use crate::cap::{Cap, CapSet};
 use crate::engine_vm;
 #[cfg(doc)]
@@ -27,6 +29,8 @@ static NEXT_VM_ID: AtomicU64 = AtomicU64::new(0);
 /// Configures a [`Vm`].
 pub struct VmBuilder {
     stdout: Option<Box<dyn Write>>,
+    stdout_null: bool,
+    thread_free: bool,
     max_call_depth: usize,
     pub(super) native: Option<colibri_vm::NativeMode>,
     native_stack_budget: usize,
@@ -114,6 +118,53 @@ impl VmBuilder {
     /// (`wasm32-unknown-unknown`) standard output goes nowhere, so a host must set a writer.
     pub fn stdout(mut self, writer: Box<dyn Write>) -> Self {
         self.stdout = Some(writer);
+        self.stdout_null = false;
+        self
+    }
+
+    /// `print` writes nowhere, here and in thread tasks: the output is dropped (what the
+    /// program prints is still formatted; only the write is left out). An entry costs no system
+    /// call and takes no lock for output. Replaces an earlier [`VmBuilder::stdout`] or
+    /// [`VmBuilder::stdout_shared`]; a later one replaces this. The writer is [`NullWriter`].
+    pub fn stdout_null(mut self) -> Self {
+        self.stdout = Some(Box::new(crate::NullWriter));
+        self.stdout_null = true;
+        self.shared_out = None;
+        self
+    }
+
+    /// Builds a thread-free `Vm`: one that runs only on the thread that calls it, never starts
+    /// a thread and never blocks that thread waiting for another or for the clock. It is the
+    /// configuration of the web build (`wasm32-unknown-unknown`), chosen at run time, and the
+    /// foundation of a `Vm` that may be moved between threads between calls.
+    ///
+    /// What a thread-free `Vm` refuses, each as a Colibri panic whose message says the `Vm` is
+    /// thread-free (the program can go on afterwards, and `defer`s run as for any panic):
+    ///
+    /// * thread tasks (`task.run`), and everything that needs the worker pool;
+    /// * coroutines: `go`, `CoGroup.go` and the waits and joins that need one;
+    /// * `wait` on the main fiber, which would run the event loop and block the thread;
+    /// * `Channel`, `Shared` and `Mutex` values, however they are made: by the program, or by a
+    ///   host function that returns a [`crate::StrChannel`];
+    /// * background operations (`Ctx::run_async` and its variants, and so the std functions
+    ///   that wait on files, processes and sockets): they fail with `no threads here`. So does
+    ///   a host function's wait for an operation that another thread completes, unless it was
+    ///   complete at once; the operation is cancelled.
+    ///
+    /// On the host side, [`Vm::tick`], [`Vm::start_entry`], [`Vm::load_from_deferred`],
+    /// [`Vm::run_main_loop`] and the event loop methods return [`crate::Error::ThreadFree`]:
+    /// there is nothing to tick. `Atomic`, `Ring` and the like (which share only atomics) are
+    /// not refused.
+    ///
+    /// What it does not cover: threads that a host function or a standard module starts on its
+    /// own (`colibri_std`'s `net`, `process`, `signals`, `http` and standard input each may
+    /// start one). A host that needs a thread-free `Vm` installs only what it has audited.
+    /// [`VmBuilder::worker_threads`], [`VmBuilder::worker_setup`] and
+    /// [`VmBuilder::worker_extra_cap`] have no effect. Compatible with every other setting,
+    /// including [`VmBuilder::max_background_operations`] (which then bounds nothing: no
+    /// operation starts).
+    pub fn thread_free(mut self) -> Self {
+        self.thread_free = true;
         self
     }
 
@@ -244,6 +295,7 @@ impl VmBuilder {
     /// tasks write to the process's standard output instead.
     pub fn stdout_shared(mut self, writer: Box<dyn Write + Send>) -> Self {
         self.shared_out = Some(Arc::new(std::sync::Mutex::new(writer)));
+        self.stdout_null = false;
         self
     }
 
@@ -253,6 +305,7 @@ impl VmBuilder {
                 Box::new(LineWriter::new(Arc::clone(&shared))),
                 WorkerOut::Shared(shared),
             ),
+            (None, Some(writer)) if self.stdout_null => (writer, WorkerOut::Null),
             (None, Some(writer)) => (writer, WorkerOut::Process),
             (None, None) => (Box::new(std::io::stdout()), WorkerOut::Process),
         };
@@ -285,13 +338,17 @@ impl VmBuilder {
         let id = NEXT_VM_ID.fetch_add(1, Ordering::Relaxed);
         engine.core_mut().set_vm_id(id);
         let op_budget = colibri_core::external::OpBudget::new(self.max_background_operations);
-        *engine.core_mut().sched.ext() =
-            colibri_core::external::Externals::with_budget(Arc::clone(&op_budget));
+        let threads = !cfg!(target_family = "wasm") && !self.thread_free;
+        engine.core_mut().set_thread_free(self.thread_free);
+        *engine.core_mut().sched.ext() = colibri_core::external::Externals::with_budget_and_threads(
+            Arc::clone(&op_budget),
+            threads,
+        );
         let stats = Arc::new(PoolStats::default());
         let workers = WorkerCfg {
             op_budget,
             threads: self.worker_threads,
-            threads_supported: !cfg!(target_family = "wasm"),
+            threads_supported: threads,
             setup: self.worker_setup,
             out: worker_out,
             caps: self.caps,
@@ -306,9 +363,11 @@ impl VmBuilder {
         // On the web there is no pool to hand tasks to: without the coercion to the trait object
         // the pool's code is unreachable, and the linker leaves it out.
         #[cfg(not(target_family = "wasm"))]
-        engine
-            .core_mut()
-            .set_task_spawner(Some(Rc::clone(&launch) as Rc<dyn TaskSpawner>));
+        if !self.thread_free {
+            engine
+                .core_mut()
+                .set_task_spawner(Some(Rc::clone(&launch) as Rc<dyn TaskSpawner>));
+        }
         Vm {
             sources: Rc::new(SourceMap::new()),
             engine,
@@ -350,6 +409,8 @@ impl Vm {
     pub fn builder() -> VmBuilder {
         VmBuilder {
             stdout: None,
+            stdout_null: false,
+            thread_free: false,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             native: None,
             native_stack_budget: colibri_vm::DEFAULT_NATIVE_STACK_BUDGET,

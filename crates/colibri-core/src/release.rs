@@ -922,7 +922,10 @@ mod tests {
     fn a_channel_handle_at_the_end_of_a_chain_lets_go_of_its_table_entry() {
         let (mut engine, c) = engine_with_classes(&["A", "B"]);
         let inner = crate::chan::ChanInner::new(None);
-        let handle = engine.core.channel_handle(std::sync::Arc::clone(&inner));
+        let handle = engine
+            .core
+            .channel_handle(std::sync::Arc::clone(&inner))
+            .unwrap();
         assert_eq!(engine.core.chan_count(), 1);
         engine.release(link(c, link(c + 1, handle)));
         assert_eq!(engine.core.take_trace(), ["A", "B"]);
@@ -989,8 +992,14 @@ mod tests {
     fn the_last_reference_to_a_channel_handle_lets_go_of_its_table_entry() {
         let mut engine = Bare::new();
         let inner = crate::chan::ChanInner::new(None);
-        let first = engine.core.channel_handle(std::sync::Arc::clone(&inner));
-        let second = engine.core.channel_handle(std::sync::Arc::clone(&inner));
+        let first = engine
+            .core
+            .channel_handle(std::sync::Arc::clone(&inner))
+            .unwrap();
+        let second = engine
+            .core
+            .channel_handle(std::sync::Arc::clone(&inner))
+            .unwrap();
         assert_eq!(engine.core.chan_count(), 2);
         engine.release(first.clone());
         assert_eq!(engine.core.chan_count(), 2);
@@ -1015,8 +1024,14 @@ mod tests {
         )
         .unwrap();
         let inner = crate::shared::SharedInner::new(root);
-        let first = engine.core.shared_handle(std::sync::Arc::clone(&inner));
-        let second = engine.core.shared_handle(std::sync::Arc::clone(&inner));
+        let first = engine
+            .core
+            .shared_handle(std::sync::Arc::clone(&inner))
+            .unwrap();
+        let second = engine
+            .core
+            .shared_handle(std::sync::Arc::clone(&inner))
+            .unwrap();
         let copy = from_portable_frozen(inner.root(), &mut engine.core, StackGuard::here(1 << 20))
             .unwrap();
         engine.core.shared_cache(&inner, copy);
@@ -1049,7 +1064,10 @@ mod tests {
         )
         .unwrap();
         let alone = crate::shared::SharedInner::new(root);
-        let handle = engine.core.shared_handle(std::sync::Arc::clone(&alone));
+        let handle = engine
+            .core
+            .shared_handle(std::sync::Arc::clone(&alone))
+            .unwrap();
         let copy = from_portable_frozen(alone.root(), &mut engine.core, StackGuard::here(1 << 20))
             .unwrap();
         engine.core.shared_cache(&alone, copy);

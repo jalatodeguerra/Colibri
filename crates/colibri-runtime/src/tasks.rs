@@ -58,6 +58,8 @@ pub(crate) enum WorkerOut {
     Process,
     /// The writer the host gave to [`crate::VmBuilder::stdout_shared`].
     Shared(SharedOut),
+    /// Nowhere: the host asked for [`crate::VmBuilder::stdout_null`].
+    Null,
 }
 
 /// The writer of a `Vm` whose output the workers share: it takes the lock for each whole line, so

@@ -1035,8 +1035,8 @@ fn main() {}
     let pick = fn_id(&program, "pick");
     let mut fiber = VmFiber::new();
     m.run_module(&mut fiber).expect("the module runs");
-    let a = m.core.new_channel(None);
-    let b = m.core.new_channel(None);
+    let a = m.core.new_channel(None).unwrap();
+    let b = m.core.new_channel(None).unwrap();
     let (ia, ib) = (m.core.chan_of(&a).unwrap(), m.core.chan_of(&b).unwrap());
 
     // Time runs out: the two arms are taken out.

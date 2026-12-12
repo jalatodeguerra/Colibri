@@ -498,11 +498,13 @@ impl Vm {
 
     /// Runs `driver` as the main loop: the call an embedder that owns the thread makes in place
     /// of [`Vm::run_event_loop`], without a binding. The `MainLoop` is the one a driver taken by
-    /// [`Ctx::take_main_loop`] gets. Returns what the driver returns.
+    /// [`Ctx::take_main_loop`] gets. Returns what the driver returns. A thread-free `Vm` has no
+    /// loop to hand over: [`Error::ThreadFree`], and the driver does not run.
     pub fn run_main_loop(
         &mut self,
         driver: impl FnOnce(&mut MainLoop<'_>) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        self.refuse_thread_free("Vm::run_main_loop")?;
         self.hand_over(driver, 0.001, None, None)
     }
 

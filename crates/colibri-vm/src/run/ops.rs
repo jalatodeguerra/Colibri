@@ -1,6 +1,5 @@
 //! Cold out-of-line instruction helpers called from the dispatch loop.
 
-use std::io::Write;
 use std::rc::Rc;
 
 use colibri_core::ctl::{Ctl, Eval};
@@ -187,17 +186,17 @@ impl Machine {
         }
         match &fiber.regs[at] {
             Value::Int(i) => {
-                let _ = writeln!(self.core.out, "{i}");
+                let _ = writeln!(self.core.writer(), "{i}");
             }
             Value::Str(s) => {
-                let _ = writeln!(self.core.out, "{s}");
+                let _ = writeln!(self.core.writer(), "{s}");
             }
             _ => {
                 let v = std::mem::replace(&mut fiber.regs[at], Value::Unit);
                 let text = self.show_deep(fiber, &v, span);
                 fiber.regs[at] = v;
                 // A closed pipe is not a Colibri error; output is best effort.
-                let _ = writeln!(self.core.out, "{}", text?);
+                let _ = writeln!(self.core.writer(), "{}", text?);
             }
         }
         Ok(())

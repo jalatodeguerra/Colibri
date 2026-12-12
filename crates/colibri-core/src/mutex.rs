@@ -25,7 +25,7 @@ use colibri_check::types::MUTEX_TYPE;
 
 use crate::heap::ClassObj;
 use crate::portable::{CrossesAsIs, Portable};
-use crate::state::Core;
+use crate::state::{Core, ThreadFreeRefusal};
 use crate::value::Value;
 
 /// How long a thread waits for the lock before it looks at the cancel flag again.
@@ -134,7 +134,14 @@ pub struct MutexHandle(pub Arc<MutexInner>);
 
 impl CrossesAsIs for MutexHandle {
     fn materialise(&self, core: &mut Core) -> Value {
-        core.mutex_handle(Arc::clone(&self.0))
+        match self.try_materialise(core) {
+            Ok(v) => v,
+            Err(_) => unreachable!("a thread-free engine is never sent a handle"),
+        }
+    }
+
+    fn try_materialise(&self, core: &mut Core) -> Result<Value, &'static str> {
+        core.mutex_handle(Arc::clone(&self.0)).map_err(|_| "Mutex")
     }
 
     fn address(&self) -> usize {
@@ -158,17 +165,23 @@ pub fn address(inner: &Arc<MutexInner>) -> usize {
 
 impl Core {
     /// A new `Mutex` of `root`, and its handle.
-    pub fn new_mutex(&mut self, root: Portable) -> Value {
+    pub fn new_mutex(&mut self, root: Portable) -> Result<Value, ThreadFreeRefusal> {
         self.mutex_handle(MutexInner::new(root))
     }
 
     /// A handle of this engine to `inner`. Each handle is an object of its own, and the table
     /// keeps the `Arc` until the last reference to the object dies ([`Core::mutex_died`]).
-    pub fn mutex_handle(&mut self, inner: Arc<MutexInner>) -> Value {
+    ///
+    /// Every handle is made here, so a thread-free engine refuses here ([`ThreadFreeRefusal`]).
+    pub fn mutex_handle(&mut self, inner: Arc<MutexInner>) -> Result<Value, ThreadFreeRefusal> {
+        self.refuse_if_thread_free("`Mutex`")?;
         let id = self.mutexes.next;
         self.mutexes.next += 1;
         self.mutexes.entries.insert(id, inner);
-        Value::Obj(ClassObj::new(MUTEX_TYPE, vec![Value::Int(id as i64)]))
+        Ok(Value::Obj(ClassObj::new(
+            MUTEX_TYPE,
+            vec![Value::Int(id as i64)],
+        )))
     }
 
     /// The mutex a handle names.
@@ -271,8 +284,8 @@ mod tests {
     fn a_handle_names_its_mutex_and_dies_with_its_object() {
         let mut core = Core::new(Box::new(std::io::sink()));
         let inner = MutexInner::new(Portable::Int(3));
-        let a = core.mutex_handle(Arc::clone(&inner));
-        let b = core.mutex_handle(Arc::clone(&inner));
+        let a = core.mutex_handle(Arc::clone(&inner)).unwrap();
+        let b = core.mutex_handle(Arc::clone(&inner)).unwrap();
         assert_eq!(core.mutex_count(), 2);
         assert!(Arc::ptr_eq(&core.mutex_of(&a).unwrap(), &inner));
         assert!(core.mutex_of(&Value::Int(1)).is_none());

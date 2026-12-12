@@ -1738,8 +1738,8 @@ fn one_channel_reached_twice_in_a_value_is_one_handle_on_the_receiver() {
     // gets one object for the channel (S4), however it was reached.
     let mut sender = core();
     let inner = crate::chan::ChanInner::new(None);
-    let a = sender.channel_handle(Arc::clone(&inner));
-    let b = sender.channel_handle(Arc::clone(&inner));
+    let a = sender.channel_handle(Arc::clone(&inner)).unwrap();
+    let b = sender.channel_handle(Arc::clone(&inner)).unwrap();
     let root = Value::tuple(vec![a.clone(), b, a]);
     let p = to_portable(&root, &sender, stack()).unwrap();
     let Portable::Tuple { items, .. } = &p else {
@@ -2004,10 +2004,12 @@ fn a_frozen_rebuild_of_a_deep_graph_fails_with_too_deep_and_leaves_nothing() {
 fn a_shared_handle_inside_a_graph_crosses_as_the_arc_and_is_one_handle_when_reached_twice() {
     let mut sender = core();
     let inner = crate::shared::SharedInner::new(Portable::Int(5));
-    let one = sender.shared_handle(Arc::clone(&inner));
-    let two = sender.shared_handle(Arc::clone(&inner));
+    let one = sender.shared_handle(Arc::clone(&inner)).unwrap();
+    let two = sender.shared_handle(Arc::clone(&inner)).unwrap();
     // A handle of another graph is not merged with them.
-    let other = sender.shared_handle(crate::shared::SharedInner::new(Portable::Int(6)));
+    let other = sender
+        .shared_handle(crate::shared::SharedInner::new(Portable::Int(6)))
+        .unwrap();
     // Two handles of one graph, and one handle twice: the graph crosses once in each case.
     let root = Value::tuple(vec![one.clone(), one, two, other]);
     let p = to_portable(&root, &sender, stack()).unwrap();
@@ -2040,7 +2042,7 @@ fn a_shared_handle_inside_a_graph_crosses_as_the_arc_and_is_one_handle_when_reac
 fn a_shared_handle_made_for_a_copy_that_fails_lets_go_of_its_graph() {
     let mut sender = core();
     let inner = crate::shared::SharedInner::new(Portable::Int(5));
-    let handle = sender.shared_handle(Arc::clone(&inner));
+    let handle = sender.shared_handle(Arc::clone(&inner)).unwrap();
     let mut chain = Value::Unit;
     for _ in 0..100 {
         chain = Value::list(vec![chain]);

@@ -56,7 +56,7 @@ pub mod value;
 pub use builtin::{bytes_steps, work_of};
 #[doc(hidden)]
 pub use iter::item_of;
-pub use state::Core;
+pub use state::{Core, ThreadFreeRefusal};
 
 /// The extension traits of the engine-neutral code, for `use colibri_core::prelude::*;` in an
 /// engine. Their methods read as methods of the engine (`self.release(v)`).
