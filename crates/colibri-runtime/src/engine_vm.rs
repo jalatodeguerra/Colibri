@@ -76,6 +76,11 @@ macro_rules! host_cx {
                 self.shared().1.host_depth()
             }
 
+            fn charge_steps(&mut self, steps: usize) -> Result<(), colibri_core::ctl::Ctl> {
+                let (machine, fiber) = self.parts();
+                machine.charge_host(fiber, steps)
+            }
+
             fn cancel_shielded(&self) -> bool {
                 self.shared().1.cancel_shielded()
             }

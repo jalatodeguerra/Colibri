@@ -452,6 +452,11 @@ impl Encoder<'_, '_> {
         if self.nodes > self.node_cap {
             return Err("json: the value has too many elements to encode".into());
         }
+        if self.nodes % value::TICK == 0
+            && let Some(cx) = self.cx.as_deref_mut()
+        {
+            cx.charge_steps(value::TICK);
+        }
         if self.out.len() >= self.next_reserve {
             if let Some(cx) = self.cx.as_deref_mut() {
                 cx.reserve_memory(self.out.len());
@@ -1312,7 +1317,10 @@ fn decode_json(cx: &mut Ctx, json: &Json, strict: bool) -> Result<Value, (bool, 
 /// What other formats (`toml`) use to share this decoder: an untyped tree read as the type of
 /// the call's type argument, with the same field rules, defaults and messages as `json.decode`.
 pub(crate) fn decode_tree(cx: &mut Ctx, tree: &Jv, strict: bool) -> Result<Value, (bool, String)> {
-    let json = tree.to_json(node_cap(cx)).map_err(|m| (true, m))?;
+    let cap = node_cap(cx);
+    let json = tree
+        .to_json(cap, &mut || cx.charge_steps(value::TICK))
+        .map_err(|m| (true, m))?;
     decode_json(cx, &json, strict)
 }
 

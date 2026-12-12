@@ -277,6 +277,13 @@ impl<'r, T: HostType> TypeBuilder<'r, T> {
     /// [`TypeBuilder::eq`] for a closure that also reads the context (for example
     /// [`Ctx::memory_headroom`], to bound its work only under a memory limit).
     pub fn eq_cx<F: Fn(&Ctx<'_>, &T, &T) -> bool + 'static>(&mut self, f: F) -> &mut Self {
+        self.eq_cx_mut(move |cx, a, b| f(cx, a, b))
+    }
+
+    /// [`TypeBuilder::eq_cx`] for a closure that may also charge its work to the budget
+    /// ([`Ctx::charge_steps`]): a comparison that walks a value of many parts should, so
+    /// that the budget and a cancel stop it.
+    pub fn eq_cx_mut<F: Fn(&mut Ctx<'_>, &T, &T) -> bool + 'static>(&mut self, f: F) -> &mut Self {
         if self.hooks.eq.is_some() {
             self.problems
                 .push(format!("`{}` customises its `==` twice", T::NAME));
@@ -313,6 +320,12 @@ impl<'r, T: HostType> TypeBuilder<'r, T> {
 
     /// [`TypeBuilder::hash`] for a closure that also reads the context.
     pub fn hash_cx<F: Fn(&Ctx<'_>, &T) -> u64 + 'static>(&mut self, f: F) -> &mut Self {
+        self.hash_cx_mut(move |cx, this| f(cx, this))
+    }
+
+    /// [`TypeBuilder::hash_cx`] for a closure that may also charge its work to the budget
+    /// ([`Ctx::charge_steps`]).
+    pub fn hash_cx_mut<F: Fn(&mut Ctx<'_>, &T) -> u64 + 'static>(&mut self, f: F) -> &mut Self {
         if self.hooks.hash.is_some() {
             self.problems
                 .push(format!("`{}` customises its `hash` twice", T::NAME));
