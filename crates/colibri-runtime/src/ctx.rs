@@ -178,6 +178,38 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Charges `steps` to the `Vm`'s instruction budget ([`crate::Vm::set_instruction_budget`])
+    /// and lets it see a cancel ([`crate::Vm::cancel_handle`]): the same accounting as a loop
+    /// of the script, which a host function that works through a large input does not get on
+    /// its own (a call costs one step, however long it runs). When the budget is used up or
+    /// the run is cancelled this does not return: the program ends with the error the host
+    /// sees ([`Error::BudgetExhausted`], [`Error::Cancelled`]), as for [`Ctx::reserve_memory`].
+    /// The safepoint it runs when a window of steps ends also checks the memory limit, so it
+    /// may end the program with [`Error::MemoryLimit`] too.
+    ///
+    /// Call it as the work proceeds, in blocks (a thousand elements, say), not once before it:
+    /// a walk of a value that shares its parts can visit far more than the value holds. It
+    /// costs a subtraction and a comparison until the window of steps ends. With no budget and
+    /// no cancel, nothing happens.
+    pub fn charge_steps(&mut self, steps: usize) {
+        match self.eng.charge_steps(steps) {
+            Ok(()) => {}
+            Err(colibri_core::ctl::Ctl::Panic(info)) => {
+                let raised = RaisedFailure(info);
+                if cfg!(target_family = "wasm") {
+                    std::panic::panic_any(raised)
+                }
+                std::panic::resume_unwind(Box::new(raised))
+            }
+            Err(colibri_core::ctl::Ctl::Cancel) => {
+                if cfg!(target_family = "wasm") {
+                    std::panic::panic_any(RaisedCancel)
+                }
+                std::panic::resume_unwind(Box::new(RaisedCancel))
+            }
+        }
+    }
+
     /// Remaining bytes available under the `Vm`'s memory limit, or `None` when no limit is set.
     /// Useful for bounding allocations or reads performed on a background thread before calling
     /// [`Ctx::reserve_memory`].

@@ -74,6 +74,20 @@ impl Machine {
         self.host_impls.no_await = vec![false; program.host_fns.len()];
     }
 
+    /// Charges `steps` to the instruction budget on behalf of the host function that is
+    /// running on `fiber`, and runs the safepoint (the cancel, the memory flag) when the
+    /// window of steps ends, as a loop of the script does. `Err` when the budget is used up or
+    /// the run is cancelled: the host function must stop and let the error through.
+    pub fn charge_host(&mut self, fiber: &mut VmFiber, steps: usize) -> Eval<()> {
+        let span = fiber
+            .frames
+            .iter()
+            .rev()
+            .find(|f| f.kind != FrameKind::HostShim)
+            .map_or(Span::new(colibri_syntax::FileId(0), 0, 0), Frame::span);
+        self.charge(fiber, span, steps)
+    }
+
     /// Installs the implementation of host function `id`.
     pub fn set_host_fn(&mut self, id: HostFnId, f: HostImpl) {
         if let Some(slot) = self.host_impls.fns.get_mut(id.0 as usize) {

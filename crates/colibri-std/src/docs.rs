@@ -168,9 +168,12 @@ const FS: Table = &[
     ),
     (
         "read",
-        "Reads the whole file as text. The thread waits until it is done: other coroutines get no turn (use `open` for that).",
+        "Reads the whole file as text. The thread waits until it is done: other coroutines get no turn (use `open` for that). Under a memory limit the read asks the limit as the bytes arrive, so a file with no end (a device) fails with the limit instead of filling the memory; the bytes read are charged to the instruction budget.",
     ),
-    ("read_bytes", "Reads the whole file as `Bytes`."),
+    (
+        "read_bytes",
+        "Reads the whole file as `Bytes`, as `read` does.",
+    ),
     (
         "write",
         "Writes `text` as the whole content of the file, creating it or replacing what it held.",
@@ -669,7 +672,7 @@ const JSON: Table = &[
     ),
     (
         "encode",
-        "Writes any value as compact JSON text. A struct is an object with its field names (`@rename` changes one, `@skip` leaves one out, `@skip_none` leaves an optional one out while it is `none`), a `Map[str, V]` is an object, a list is an array, and an `enum` variant without data is its name as a string. When the host sets a memory limit on the `Vm`, a value of more than 1,000,000 elements (counted as written, so a list that holds the same list twice counts both) is an `Error.Unsupported` for `encode` and `pretty`, and the same cap applies to `==`, `hash` and `Value.equals` on a `json.Value`; with no memory limit there is no cap.",
+        "Writes any value as compact JSON text. A struct is an object with its field names (`@rename` changes one, `@skip` leaves one out, `@skip_none` leaves an optional one out while it is `none`), a `Map[str, V]` is an object, a list is an array, and an `enum` variant without data is its name as a string. When the host sets a memory limit on the `Vm`, a value of more than 1,000,000 elements (counted as written, so a list that holds the same list twice counts both) is an `Error.Unsupported` for `encode` and `pretty`, and the same cap applies to `==`, `hash` and `Value.equals` on a `json.Value`; with no memory limit there is no cap, but the elements are charged to the instruction budget a thousand at a time (and the text written, a step per 64 bytes), so a budget or a cancel stops a value that holds the same parts many times over.",
     ),
     ("pretty", "Like `encode`, indented over several lines."),
     (

@@ -420,9 +420,12 @@ do. Both limits end the call with an error and leave the `Vm` usable.
 `instruction_budget(steps)` limits the work of each entry from the host (`call`, `load_source`,
 `run_main`, each coroutine resumption of a `tick`): a step is a statement, a call, a loop
 iteration, or an element visited by a looping built-in or by printing, comparing, hashing or
-copying a value (past the first few). The count is approximate and belongs to
-the engine, so treat it as a bound ("this stops"), not as a measure. `set_instruction_budget`
-changes it later.
+copying a value (past the first few), or by looking up a large `Map` or `Set` key. The encoders
+of the standard library (`json.encode`, `toml.encode`, the `==` and `hash()` of a `json.Value`)
+charge the elements they write the same way (and the text they write, a step per 64 bytes), and
+so do the whole-file reads of `fs`, `gzip` and `zip`, a block of bytes at a time. The count is
+approximate and belongs to the engine, so treat it as a bound ("this stops"), not as a measure.
+`set_instruction_budget` changes it later.
 
 ```rust
 use colibri_runtime as colibri;
@@ -800,7 +803,13 @@ host, as below.
   when you turn it on (it is off in an embedded `Vm` by default). What a host function of yours
   allocates during an entry is counted, but only checked afterwards: one that allocates in
   proportion to an argument should call `cx.reserve_memory(bytes)` first, as the standard library
-  does.
+  does. Likewise, a call costs one step however long it runs, so a host function that works
+  through a large input should call `cx.charge_steps(n)` as it goes, in blocks of a thousand
+  elements or so: the steps count against the budget, and a cancel ends the function there (it
+  does not return, as for `reserve_memory`). The arguments a host function takes as Rust values
+  (`Vec`, `BTreeMap`, `String`, `Bytes`), and the result you read back from a call, are copies:
+  a list that holds one large value many times is small in the `Vm` and large as a copy, so the
+  copy asks the limit as it is made and fails with the memory-limit error when it does not fit.
 - **Write to standard output.** `print` and `io.write` need no capability. The text goes to the
   writer given to `VmBuilder::stdout` or `stdout_shared`, and to the process's own standard output
   if you gave none. A writer given with `stdout` is not `Send`, so thread tasks do not reach it:
@@ -834,6 +843,9 @@ host, as below.
   refuses deep nesting (it counts up to 96 levels) and chains of more than 1,000 operators or
   calls, and checking stops with "nested too deeply" when it would use more than
   `native_stack_budget`, so hostile source fails to load instead of overflowing the host's stack.
+  The type of an expression, and the type a type alias stands for, may have at most 4,096 parts,
+  and checking refuses a larger one ("the type of this expression is too large"), so loading
+  takes time in proportion to the source, not to the types it can build.
 - **Thread tasks after a run.** Call `vm.shutdown()` or drop the `Vm` after each run of a script
   you do not trust, whether it ended well, failed or was cancelled: the tasks it started may still
   be running.

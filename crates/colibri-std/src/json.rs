@@ -359,6 +359,10 @@ struct Encoder<'a, 'b> {
     /// How many nodes may be written (see [`node_cap`]).
     node_cap: usize,
     next_reserve: usize,
+    /// How much of `out` was charged to the budget (a step per 64 bytes, as for the other
+    /// built-ins that write text): a few nodes can write much text (a list that holds one long
+    /// string many times).
+    charged: usize,
 }
 
 fn escape(out: &mut String, s: &str) {
@@ -452,8 +456,15 @@ impl Encoder<'_, '_> {
         if self.nodes > self.node_cap {
             return Err("json: the value has too many elements to encode".into());
         }
+        if self.nodes.is_multiple_of(value::TICK)
+            && let Some(cx) = self.cx.as_deref_mut()
+        {
+            cx.charge_steps(value::TICK);
+        }
         if self.out.len() >= self.next_reserve {
             if let Some(cx) = self.cx.as_deref_mut() {
+                cx.charge_steps((self.out.len() - self.charged) / 64);
+                self.charged = self.out.len();
                 cx.reserve_memory(self.out.len());
             }
             self.next_reserve = self.out.len().saturating_add(64 * 1024);
@@ -664,6 +675,7 @@ fn encode(cx: &mut Ctx, value: &Value, indent: Option<usize>) -> Result<String, 
         out: String::new(),
         nodes: 0,
         next_reserve: 64 * 1024,
+        charged: 0,
     };
     e.value(value, 0).map_err(|m| Kind::Unsupported.error(m))?;
     let out = e.out;
@@ -683,6 +695,7 @@ pub(crate) fn encode_jv(value: &Jv, cx: Option<&mut Ctx>) -> Result<String, Stri
         out: String::new(),
         nodes: 0,
         next_reserve: 64 * 1024,
+        charged: 0,
     };
     e.jv(value, 0)?;
     let out = e.out;
@@ -704,6 +717,7 @@ pub(crate) fn encode_tree(cx: &mut Ctx, value: &Value) -> Result<Jv, String> {
         out: String::new(),
         nodes: 0,
         next_reserve: 64 * 1024,
+        charged: 0,
     };
     e.value(value, 0)?;
     let out = e.out;

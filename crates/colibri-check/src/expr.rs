@@ -16,7 +16,7 @@ use crate::hir::{
 };
 use crate::infer::VarKind;
 use crate::operators::operator_iface;
-use crate::types::{IntTy, NEG, Ty};
+use crate::types::{IntTy, MAX_TYPE_PARTS, NEG, Ty};
 
 impl FnCtx<'_, '_> {
     /// Checks `e`. `expected` is a hint that lets literals pick their type; the caller still
@@ -30,6 +30,21 @@ impl FnCtx<'_, '_> {
             return self.error_expr(e.span);
         }
         let out = self.check_expr_inner(e, expected);
+        // A type larger than the limit stops here, before anything else walks it. The prelude's
+        // own code is fixed and small, and is checked for every program: it is not counted.
+        if !crate::prelude::in_prelude(e.span) && self.infer.exceeds(&out.ty, MAX_TYPE_PARTS) {
+            self.ck.report(
+                Diagnostic::error(
+                    format!(
+                        "the type of this expression is too large (more than {MAX_TYPE_PARTS} parts)"
+                    ),
+                    e.span,
+                )
+                .with_hint("give the pieces a name with a `struct`"),
+            );
+            self.leave();
+            return self.error_expr(e.span);
+        }
         let out = self.coerce_to_expected(out, expected);
         self.leave();
         out

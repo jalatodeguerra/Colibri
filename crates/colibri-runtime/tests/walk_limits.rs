@@ -185,6 +185,44 @@ fn colliding_keys() -> int {
     return s.len()
 }
 
+fn shared_pair(levels: int) -> P {
+    let mut t = P.Leaf(1)
+    for i in 0..levels {
+        t = P.Pair(t, t)
+    }
+    return t
+}
+
+// A run of lookups of one large key, with no hooks to charge them: each compares every node of
+// the key (8,000 of them here).
+fn many_lookups() -> int {
+    let mut m: Map[P, int] = {:}
+    m[shared_pair(12)] = 1
+    let key = shared_pair(12)
+    let mut n = 0
+    for i in 0..1000 {
+        if m.contains_key(key) {
+            n += 1
+        }
+    }
+    return n
+}
+
+// The same, for as long as it takes to be stopped (260,000 nodes a lookup).
+fn endless_lookups() -> int {
+    let mut m: Map[P, int] = {:}
+    m[shared_pair(17)] = 1
+    let key = shared_pair(17)
+    walk_begins()
+    let mut n = 0
+    for i in 0..10000000 {
+        if m.contains_key(key) {
+            n += 1
+        }
+    }
+    return n
+}
+
 // Four levels over 3,000 elements: 200 million elements to compare, half a minute of work if
 // nothing stopped it.
 fn deep_equal() -> int {
@@ -370,6 +408,37 @@ fn copying_a_shared_value_is_charged_and_asks_the_memory_limit() {
         let res = call(&mut limited, "copied");
         assert!(
             matches!(res, Err(colibri::Error::MemoryLimit { .. })),
+            "{mode:?}: {res:?}"
+        );
+    }
+}
+
+#[test]
+fn looking_up_a_large_key_is_charged_to_the_budget() {
+    for mode in MODES {
+        let mut charged = vm(mode, Some(100_000), None);
+        let res = call(&mut charged, "many_lookups");
+        assert!(
+            matches!(res, Err(colibri::Error::BudgetExhausted { .. })),
+            "{mode:?}: {res:?}"
+        );
+        // Within a budget that covers the nodes, the same lookups all succeed.
+        let mut covered = vm(mode, Some(100_000_000), None);
+        assert_eq!(
+            call(&mut covered, "many_lookups").unwrap(),
+            1000,
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
+fn a_run_of_lookups_of_a_large_key_sees_a_cancel() {
+    for mode in MODES {
+        let mut vm = vm(mode, None, None);
+        let (res, _) = cancel_the_walk(&mut vm, "endless_lookups");
+        assert!(
+            matches!(res, Err(colibri::Error::Cancelled { .. })),
             "{mode:?}: {res:?}"
         );
     }

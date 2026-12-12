@@ -70,10 +70,13 @@ impl Guard {
     /// Counts the nodes that a lookup of a key made inside this walk visited (`Map` and `Set`
     /// equality look their keys up, with no engine): they are reported to `ov` and count toward
     /// the cap.
-    fn nested_lookup(&self, nodes: u64, ov: &mut dyn Overrides) -> Result<(), Stop> {
+    fn nested_lookup(&self, before: u64, ov: &mut dyn Overrides) -> Result<(), Stop> {
+        let nodes = lookup_nodes().saturating_sub(before);
         if nodes == 0 {
             return Ok(());
         }
+        // Charged here: the evaluator must not charge them again.
+        LOOKUP_NODES.set(before);
         let cap = self.cap.get().saturating_sub(nodes);
         self.cap.set(cap);
         if self.visits.get() > cap {
@@ -107,8 +110,10 @@ thread_local! {
     /// `Map` or `Set` key, a constant pattern. The evaluator checks it around every expression
     /// and panics, so the stand-in answer is never used.
     static GAVE_UP: Cell<bool> = const { Cell::new(false) };
-    /// How many nodes the lookups of keys on this thread have visited (it wraps): a walk that
-    /// looks keys up (`Map` and `Set` equality) charges the difference.
+    /// How many nodes the lookups of keys on this thread have visited and nothing has charged
+    /// yet. A walk that looks keys up (`Map` and `Set` equality) charges its own and takes them
+    /// out again; the evaluator charges the rest to the budget after each instruction that may
+    /// look a key up ([`take_lookup_nodes`]).
     static LOOKUP_NODES: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -150,7 +155,7 @@ impl KeyLookup {
     pub(crate) fn done(self) {
         let n = self.guard.visits.get();
         if n > u64::from(WALK_FREE) {
-            LOOKUP_NODES.set(LOOKUP_NODES.get().wrapping_add(n));
+            LOOKUP_NODES.set(LOOKUP_NODES.get().saturating_add(n));
         }
     }
 }
@@ -159,6 +164,20 @@ impl KeyLookup {
 #[inline]
 fn lookup_nodes() -> u64 {
     LOOKUP_NODES.get()
+}
+
+/// The nodes that key lookups have visited since the last call, and nobody has charged; asking
+/// clears them. The evaluator charges them as steps, so that a budget or a cancel is seen
+/// during a run of lookups of large keys, as it is during any other loop.
+#[inline]
+#[doc(hidden)]
+pub fn take_lookup_nodes() -> usize {
+    let n = LOOKUP_NODES.get();
+    if n == 0 {
+        return 0;
+    }
+    LOOKUP_NODES.set(0);
+    usize::try_from(n).unwrap_or(usize::MAX)
 }
 
 /// [`values_equal`] for callers that cannot report an error: when the comparison gives up the
@@ -358,7 +377,7 @@ fn equal_collections(
             for (k, v) in x.snapshot() {
                 let before = lookup_nodes();
                 let found = y.get(&k);
-                guard.nested_lookup(lookup_nodes().wrapping_sub(before), ov)?;
+                guard.nested_lookup(before, ov)?;
                 match found {
                     Some(other) if equal(&v, &other, depth + 1, guard, ov)? => {}
                     _ => return Ok(false),
@@ -373,7 +392,7 @@ fn equal_collections(
             for item in x.snapshot() {
                 let before = lookup_nodes();
                 let found = y.contains(&item);
-                guard.nested_lookup(lookup_nodes().wrapping_sub(before), ov)?;
+                guard.nested_lookup(before, ov)?;
                 if !found {
                     return Ok(false);
                 }

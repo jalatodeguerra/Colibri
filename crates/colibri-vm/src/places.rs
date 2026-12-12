@@ -161,6 +161,13 @@ impl Machine {
             };
             return Err(self.lookup_gave_up(fiber, chunk, pc, result));
         }
+        if matches!(site.anchor, AnchorKind::Entry) {
+            let result = match op {
+                Op::PlaceGet { d, .. } => Some(r(d)),
+                _ => None,
+            };
+            self.settle_lookups(fiber, chunk, pc, result)?;
+        }
         Ok(())
     }
 
@@ -456,6 +463,13 @@ impl Machine {
             };
             return Err(self.lookup_gave_up(fiber, chunk, pc, result));
         }
+        if matches!(op, Op::MapGetAt { .. } | Op::MapSetAt { .. }) {
+            let result = match op {
+                Op::MapGetAt { d, .. } => Some(r(d)),
+                _ => None,
+            };
+            self.settle_lookups(fiber, chunk, pc, result)?;
+        }
         Ok(())
     }
 
@@ -694,7 +708,7 @@ impl Machine {
         if colibri_core::compare::take_gave_up() {
             return Err(self.lookup_gave_up(fiber, chunk, pc, Some(base + usize::from(d))));
         }
-        Ok(())
+        self.settle_lookups(fiber, chunk, pc, Some(base + usize::from(d)))
     }
 
     /// Takes the guard a `for` loop holds for its whole duration.

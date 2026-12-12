@@ -198,6 +198,7 @@ impl Machine {
             self.drain_root_drops();
             // What the host compared before this entry is not this script's failure.
             colibri_core::compare::take_gave_up();
+            colibri_core::compare::take_lookup_nodes();
         }
         let result = f(self, fiber);
         if fiber.frames.len() > frames {

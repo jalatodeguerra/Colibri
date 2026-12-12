@@ -44,6 +44,10 @@ pub(crate) trait HostCx {
     /// How many host functions are running, one inside another, on this fiber.
     fn host_depth(&self) -> u32;
 
+    /// Charges `steps` to the budget for the host function that is running, and runs the
+    /// safepoint: `Err` when the budget is used up or the run is cancelled.
+    fn charge_steps(&mut self, steps: usize) -> Result<(), colibri_core::ctl::Ctl>;
+
     /// Whether this fiber runs the `defer`s of the host cancel's own unwinding, which that
     /// cancel lets finish (`Core::cancel_due`).
     fn cancel_shielded(&self) -> bool;

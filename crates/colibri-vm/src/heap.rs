@@ -283,6 +283,6 @@ impl Machine {
         if colibri_core::compare::take_gave_up() {
             return Err(self.lookup_gave_up(fiber, chunk, pc, None));
         }
-        Ok(())
+        self.settle_lookups(fiber, chunk, pc, None)
     }
 }

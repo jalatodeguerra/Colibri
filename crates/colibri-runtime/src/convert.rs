@@ -301,6 +301,56 @@ impl Drop for ConvertDepthGuard {
     }
 }
 
+std::thread_local! {
+    /// The bytes that the conversion in progress may still copy out of the script's values
+    /// (`None`: no memory limit, or no conversion of a collection in progress).
+    static CONVERT_ROOM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Ends the outermost conversion of a collection: it had set [`CONVERT_ROOM`].
+pub(crate) struct ConvertRoomGuard(bool);
+
+impl Drop for ConvertRoomGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            CONVERT_ROOM.with(|r| r.set(None));
+        }
+    }
+}
+
+/// Starts the conversion of a collection. A list that holds the same large value many times
+/// is small in the `Vm` and large as a copy, so the outermost one takes the memory limit's
+/// headroom as what all of its copies together may use ([`take_convert_room`]).
+pub(crate) fn enter_convert_room(cx: &Cx<'_>) -> ConvertRoomGuard {
+    if CONVERT_ROOM.with(std::cell::Cell::get).is_some() {
+        return ConvertRoomGuard(false);
+    }
+    match cx.memory_headroom() {
+        Some(room) => {
+            CONVERT_ROOM.with(|r| r.set(Some(room)));
+            ConvertRoomGuard(true)
+        }
+        None => ConvertRoomGuard(false),
+    }
+}
+
+/// Takes `bytes` of the room of the conversion in progress, before they are copied:
+/// [`Error::MemoryLimit`] when they do not fit.
+pub(crate) fn take_convert_room(cx: &Cx<'_>, bytes: usize) -> Result<(), Error> {
+    CONVERT_ROOM.with(|r| match r.get() {
+        None => Ok(()),
+        Some(room) if bytes <= room => {
+            r.set(Some(room - bytes));
+            Ok(())
+        }
+        Some(_) => Err(Error::MemoryLimit {
+            limit: cx.eng.core().memory_limit().unwrap_or(0),
+            location: None,
+            stack: Vec::new(),
+        }),
+    })
+}
+
 pub(crate) fn enter_convert_depth() -> Result<ConvertDepthGuard, Error> {
     CONVERT_DEPTH.with(|d| {
         let depth = d.get();
@@ -482,9 +532,12 @@ impl FromColibri for String {
     fn ty(_: &mut TypeRegistry) -> TypeDesc {
         TypeDesc::Str
     }
-    fn from_colibri(value: &Value, _: &mut Cx<'_>) -> Result<Self, Error> {
+    fn from_colibri(value: &Value, cx: &mut Cx<'_>) -> Result<Self, Error> {
         match &value.0 {
-            Inner::Str(s) => Ok(s.to_string()),
+            Inner::Str(s) => {
+                take_convert_room(cx, s.len())?;
+                Ok(s.to_string())
+            }
             other => Err(wrong(&TypeDesc::Str, other)),
         }
     }
@@ -550,9 +603,12 @@ impl FromColibri for Bytes {
     fn ty(_: &mut TypeRegistry) -> TypeDesc {
         TypeDesc::Bytes
     }
-    fn from_colibri(value: &Value, _: &mut Cx<'_>) -> Result<Self, Error> {
+    fn from_colibri(value: &Value, cx: &mut Cx<'_>) -> Result<Self, Error> {
         match &value.0 {
-            Inner::Bytes(b) => Ok(Bytes(b.to_vec())),
+            Inner::Bytes(b) => {
+                take_convert_room(cx, b.len())?;
+                Ok(Bytes(b.to_vec()))
+            }
             other => Err(wrong(&TypeDesc::Bytes, other)),
         }
     }
@@ -590,11 +646,14 @@ impl<T: FromColibri> FromColibri for Vec<T> {
     fn from_colibri(value: &Value, cx: &mut Cx<'_>) -> Result<Self, Error> {
         let _depth = enter_convert_depth()?;
         match &value.0 {
-            Inner::List(list) => list
-                .snapshot()
-                .into_iter()
-                .map(|item| T::from_colibri(&Value(item), cx))
-                .collect(),
+            Inner::List(list) => {
+                let _room = enter_convert_room(cx);
+                take_convert_room(cx, list.len().saturating_mul(std::mem::size_of::<T>()))?;
+                list.snapshot()
+                    .into_iter()
+                    .map(|item| T::from_colibri(&Value(item), cx))
+                    .collect()
+            }
             other => Err(wrong(&Self::ty(&mut TypeRegistry::new()), other)),
         }
     }
@@ -822,16 +881,23 @@ impl<K: FromColibri + Ord, V: FromColibri> FromColibri for BTreeMap<K, V> {
     fn from_colibri(value: &Value, cx: &mut Cx<'_>) -> Result<Self, Error> {
         let _depth = enter_convert_depth()?;
         match &value.0 {
-            Inner::Map(map) => map
-                .snapshot()
-                .into_iter()
-                .map(|(k, v)| {
-                    Ok((
-                        K::from_colibri(&Value(k), cx)?,
-                        V::from_colibri(&Value(v), cx)?,
-                    ))
-                })
-                .collect(),
+            Inner::Map(map) => {
+                let _room = enter_convert_room(cx);
+                take_convert_room(
+                    cx,
+                    map.len()
+                        .saturating_mul(std::mem::size_of::<K>() + std::mem::size_of::<V>()),
+                )?;
+                map.snapshot()
+                    .into_iter()
+                    .map(|(k, v)| {
+                        Ok((
+                            K::from_colibri(&Value(k), cx)?,
+                            V::from_colibri(&Value(v), cx)?,
+                        ))
+                    })
+                    .collect()
+            }
             other => Err(wrong(&Self::ty(&mut TypeRegistry::new()), other)),
         }
     }

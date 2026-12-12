@@ -8,7 +8,7 @@
 
 use std::cell::Cell;
 
-use crate::types::{ParamId, Ty, TyVar};
+use crate::types::{MAX_TYPE_PARTS, ParamId, Ty, TyVar};
 
 /// What a variable is allowed to become.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +41,12 @@ pub struct Mismatch;
 #[derive(Default, Debug)]
 pub struct InferCtx {
     vars: Vec<Var>,
+    /// How many times [`InferCtx::finalize`] met a type of more than [`MAX_TYPE_PARTS`] parts
+    /// (and gave [`Ty::Error`] for it).
+    oversized: usize,
+    /// Whether the body is the prelude's, whose types are known to be small: they are not
+    /// counted ([`InferCtx::trust_sizes`]).
+    trusted: bool,
 }
 
 impl InferCtx {
@@ -103,6 +109,79 @@ impl InferCtx {
         }
     }
 
+    /// Whether `ty`, with its bound variables replaced by what they are bound to, has more than
+    /// `cap` parts (a variable counts as one). It stops counting at `cap`, so it costs at most
+    /// that much however large the type is.
+    pub fn exceeds(&self, ty: &Ty, cap: usize) -> bool {
+        // Most types are small and shallow: count them by recursion, with no allocation.
+        let mut left = cap;
+        match self.count_shallow(ty, &mut left, 0) {
+            Some(over) => over,
+            None => self.exceeds_deep(ty, cap),
+        }
+    }
+
+    /// [`InferCtx::exceeds`] by recursion, `Some(answer)`; `None` when the type nests deeper than
+    /// recursion should go.
+    fn count_shallow(&self, ty: &Ty, left: &mut usize, depth: u32) -> Option<bool> {
+        if depth > 16 {
+            return None;
+        }
+        if *left == 0 {
+            return Some(true);
+        }
+        *left -= 1;
+        let Shallow::Ty(t) = self.shallow_ref(ty) else {
+            return Some(false);
+        };
+        let mut each = |parts: &mut dyn Iterator<Item = &Ty>| -> Option<bool> {
+            for part in parts {
+                if self.count_shallow(part, left, depth + 1)? {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        };
+        match t {
+            Ty::Tuple(ts) | Ty::Adt(_, ts) | Ty::Dyn(_, ts) => each(&mut ts.iter()),
+            Ty::List(x) | Ty::Set(x) | Ty::Option(x) | Ty::Range(x) | Ty::Ptr(x) => {
+                each(&mut std::iter::once(&**x))
+            }
+            Ty::Map(k, v) => each(&mut [&**k, &**v].into_iter()),
+            Ty::Fn(ps, r) => each(&mut ps.iter().chain(std::iter::once(&**r))),
+            _ => Some(false),
+        }
+    }
+
+    /// [`InferCtx::exceeds`] with a stack of its own, for types that nest deeply.
+    #[cold]
+    fn exceeds_deep(&self, ty: &Ty, cap: usize) -> bool {
+        let mut left = cap;
+        let mut stack = vec![ty];
+        while let Some(t) = stack.pop() {
+            if left == 0 {
+                return true;
+            }
+            left -= 1;
+            let Shallow::Ty(t) = self.shallow_ref(t) else {
+                continue;
+            };
+            match t {
+                Ty::Tuple(ts) | Ty::Adt(_, ts) | Ty::Dyn(_, ts) => stack.extend(ts),
+                Ty::List(x) | Ty::Set(x) | Ty::Option(x) | Ty::Range(x) | Ty::Ptr(x) => {
+                    stack.push(x);
+                }
+                Ty::Map(k, v) => stack.extend([&**k, &**v]),
+                Ty::Fn(ps, r) => {
+                    stack.extend(ps);
+                    stack.push(r);
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// `ty` with every bound variable replaced; unbound ones stay.
     pub fn resolve(&self, ty: &Ty) -> Ty {
         self.map(ty, &mut |v| Ty::Infer(v))
@@ -138,20 +217,47 @@ impl InferCtx {
     /// Like [`InferCtx::resolve`], but unbound literal variables become their default (`int`,
     /// `float`) and unbound general variables become [`Ty::Error`]. Returns whether a general
     /// variable was left unresolved.
+    ///
+    /// A type of more than [`MAX_TYPE_PARTS`] parts is [`Ty::Error`] and noted
+    /// ([`InferCtx::take_oversized`]): variables bound after the expressions that mention them were
+    /// checked can make a type far larger than any of those expressions had.
     pub fn finalize(&mut self, ty: &Ty) -> (Ty, bool) {
         let mut unresolved = false;
         // `map` only reads the table, so the closure can read it too: no copy of every
         // variable's kind per call.
         let vars = &self.vars;
-        let out = self.map(ty, &mut |v| match vars[v.0 as usize].kind {
+        let mut unbound = |v: TyVar| match vars[v.0 as usize].kind {
             VarKind::IntLit => Ty::INT,
             VarKind::FloatLit => Ty::Float,
             VarKind::General => {
                 unresolved = true;
                 Ty::Error
             }
-        });
-        (out, unresolved)
+        };
+        if self.trusted {
+            let out = self.map(ty, &mut unbound);
+            return (out, unresolved);
+        }
+        let mut left = MAX_TYPE_PARTS;
+        match self.map_capped(ty, &mut left, &mut unbound) {
+            Some(out) => (out, unresolved),
+            None => {
+                self.oversized += 1;
+                (Ty::Error, false)
+            }
+        }
+    }
+
+    /// Whether [`InferCtx::finalize`] refused a type for its size since the last call.
+    #[inline]
+    pub fn take_oversized(&mut self) -> bool {
+        self.oversized > 0 && std::mem::take(&mut self.oversized) > 0
+    }
+
+    /// Says that the body's types need not be counted by [`InferCtx::finalize`]: the body is
+    /// the prelude's own code, fixed and small.
+    pub fn trust_sizes(&mut self) {
+        self.trusted = true;
     }
 
     fn map(&self, ty: &Ty, unbound: &mut dyn FnMut(TyVar) -> Ty) -> Ty {
@@ -174,6 +280,49 @@ impl InferCtx {
                 }
             }
         }
+    }
+
+    /// [`InferCtx::map`], `None` when the type has more than `left` parts (a part is a name, a
+    /// type argument, a tuple element).
+    fn map_capped(
+        &self,
+        ty: &Ty,
+        left: &mut usize,
+        unbound: &mut dyn FnMut(TyVar) -> Ty,
+    ) -> Option<Ty> {
+        *left = left.checked_sub(1)?;
+        Some(match self.shallow_ref(ty) {
+            Shallow::Var(v) => unbound(v),
+            Shallow::Ty(t) => {
+                // Exactly as many as there are: a `collect` into `Option` would not know.
+                let mut each = |ts: &[Ty]| -> Option<Vec<Ty>> {
+                    let mut out = Vec::with_capacity(ts.len());
+                    for x in ts {
+                        out.push(self.map_capped(x, left, unbound)?);
+                    }
+                    Some(out)
+                };
+                match t {
+                    Ty::Tuple(ts) => Ty::Tuple(each(ts)?),
+                    Ty::Adt(id, ts) => Ty::Adt(*id, each(ts)?),
+                    Ty::Dyn(id, ts) => Ty::Dyn(*id, each(ts)?),
+                    Ty::Fn(ps, r) => {
+                        let ps = each(ps)?;
+                        Ty::Fn(ps, Box::new(self.map_capped(r, left, unbound)?))
+                    }
+                    Ty::List(x) => Ty::List(Box::new(self.map_capped(x, left, unbound)?)),
+                    Ty::Set(x) => Ty::Set(Box::new(self.map_capped(x, left, unbound)?)),
+                    Ty::Option(x) => Ty::Option(Box::new(self.map_capped(x, left, unbound)?)),
+                    Ty::Range(x) => Ty::Range(Box::new(self.map_capped(x, left, unbound)?)),
+                    Ty::Ptr(x) => Ty::Ptr(Box::new(self.map_capped(x, left, unbound)?)),
+                    Ty::Map(k, v) => Ty::Map(
+                        Box::new(self.map_capped(k, left, unbound)?),
+                        Box::new(self.map_capped(v, left, unbound)?),
+                    ),
+                    _ => t.clone(),
+                }
+            }
+        })
     }
 
     /// Makes `a` and `b` the same type, binding variables as needed. [`Ty::Error`] unifies with

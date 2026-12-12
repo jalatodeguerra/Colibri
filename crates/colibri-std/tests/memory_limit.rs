@@ -74,6 +74,27 @@ fn read(path: str) -> int {
     }
 }
 
+fn read_bytes(path: str) -> int {
+    match fs.read_bytes(path) {
+        ok(b) => return b.len()
+        err(_) => return -1
+    }
+}
+
+fn gzip_file(from: str, to: str) -> int {
+    match gzip.compress_file(from, to) {
+        ok(_) => return 1
+        err(_) => return -1
+    }
+}
+
+fn zip_list(path: str) -> int {
+    match zip.list_file(path) {
+        ok(entries) => return entries.len()
+        err(_) => return -1
+    }
+}
+
 fn lines(text: str) -> int {
     return str.lines(text).len()
 }
@@ -289,6 +310,52 @@ fn file_reads_ask_for_the_file_not_the_count() {
     refused(res, BIGGEST.with(Cell::get));
     // A small count of a big file is fine.
     assert_eq!(call_path_n(&mut vm, "read_part", path, 1000).unwrap(), 1000);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Files that say they are empty and give bytes without end (`/dev/zero`): the size the file
+/// says is no bound, so a whole-file read asks the memory limit as the bytes arrive.
+#[cfg(unix)]
+#[test]
+fn whole_file_reads_of_a_file_without_an_end_stop_at_the_memory_limit() {
+    let dir = std::env::temp_dir().join(format!("colibri-memlimit-zero-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("out.gz").to_string_lossy().into_owned();
+    let zero = "/dev/zero".to_string();
+    let mut vm = vm();
+    // Far more than the limit lets the reads take (8 MiB is 131,072 steps of bytes): it only
+    // ends a read that the limit does not, with an error the assertions below refuse.
+    vm.set_instruction_budget(Some(2_000_000));
+    for name in ["read", "read_bytes", "zip_list"] {
+        BIGGEST.with(|b| b.set(0));
+        let res = call_text(&mut vm, name, zero.clone());
+        let biggest = BIGGEST.with(Cell::get);
+        assert!(
+            matches!(res, Err(colibri::Error::MemoryLimit { limit, .. }) if limit == 8 * MIB),
+            "{name}: {res:?}"
+        );
+        assert!(
+            biggest < 8 * MIB as usize,
+            "{name}: it allocated {biggest} bytes before failing"
+        );
+    }
+    BIGGEST.with(|b| b.set(0));
+    let res = vm
+        .get_fn::<(String, String), i64>("gzip_file")
+        .unwrap()
+        .call(&mut vm, (zero, out));
+    assert!(
+        matches!(res, Err(colibri::Error::MemoryLimit { limit, .. }) if limit == 8 * MIB),
+        "gzip_file: {res:?}"
+    );
+    assert!(BIGGEST.with(Cell::get) < 8 * MIB as usize);
+    // A file that does end is read as before.
+    let small = dir.join("small.txt");
+    std::fs::write(&small, "hello").unwrap();
+    let small = small.to_string_lossy().into_owned();
+    assert_eq!(call_text(&mut vm, "read", small.clone()).unwrap(), 5);
+    assert_eq!(call_text(&mut vm, "read_bytes", small).unwrap(), 5);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
