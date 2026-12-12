@@ -1366,14 +1366,15 @@ pub(crate) fn activate(ctx: &mut NativeCtx, code: &NativeCode, entry: u32) -> u3
     // SAFETY: `ctx.fiber` points at the fiber of the `exec` that is running native code; nothing
     // else uses it while native code runs.
     let frame_idx = unsafe { (*ctx.fiber).frames.len() - 1 };
-    // SAFETY: as above.
+    // SAFETY: `ctx.fiber` is valid for as long as `ctx` is used (native-01), and no other
+    // reference to the fiber is live: the caller's are not used while `activate` runs.
     ctx.entry_base = u64::from(unsafe { &*ctx.fiber }.frames[frame_idx].base);
     // Compiled code reads and writes the registers of its frame in memory without a bounds check
     // (`lower.rs`, `reg_addr`): the window is there, as every frame push makes it, and the file
     // never shrinks while native code runs. Checked once per activation, in every build; a callee
     // entered through the scalar entry has its window checked by the push (`rt_push`).
     {
-        // SAFETY: as above.
+        // SAFETY: as for the read of `frames` above; the shared reference ends with this block.
         let fiber = unsafe { &*ctx.fiber };
         let frame = &fiber.frames[frame_idx];
         assert!(
@@ -1394,7 +1395,9 @@ pub(crate) fn activate(ctx: &mut NativeCtx, code: &NativeCode, entry: u32) -> u3
     // Records left over would be frames missing from the stack: every way out settles them (a
     // callee that left is settled by its caller), so this is only a net.
     helpers::materialise(ctx);
-    // SAFETY: as above.
+    // SAFETY: `ctx.machine` and `ctx.fiber` are valid (native-01) and distinct objects. Compiled
+    // code has returned, so nothing else uses them, and `materialise` above made its own
+    // references before these.
     let (machine, fiber) = unsafe { (&mut *ctx.machine, &mut *ctx.fiber) };
     let deopts = &code.entries[entry as usize].deopts;
     write_back(ctx, machine, fiber, code, frame_idx, deopts);
