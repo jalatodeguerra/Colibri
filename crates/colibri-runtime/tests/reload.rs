@@ -939,3 +939,22 @@ fn main() {
     vm.run_main().unwrap();
     assert_eq!(out.contents(), "ok(7)\n");
 }
+
+/// The `Vm` keeps one shared value per unit variant across a restart, by type id and variant. A
+/// restart numbers the types again: here the old `A`'s id names `C` and `A` moves, and its `Y`
+/// gets a payload. Every variant built after the restart is the new program's.
+#[test]
+fn unit_variants_after_a_restart_are_the_new_programs() {
+    let v1 = "enum A { X, Y }\nfn greet() -> str => \"{A.X} {A.Y} {A.Y == A.Y}\"\n";
+    let v2 = "enum C { U, V }\nenum B { P, Q, R }\nenum A { X, Y(int) }\nfn greet() -> str {\n    let q = B.Q\n    let hit = match q {\n        B.P => 1\n        B.Q => 2\n        B.R => 3\n    }\n    return \"{C.V} {B.Q} {B.R} {A.X} {A.Y(3)} {hit} {C.V == C.V} {B.Q != B.R}\"\n}\n";
+    let dir = tree("variants", &[("a.colibri", v1)]);
+    let (mut vm, _) = vm();
+    vm.load_file(dir.join("a.colibri")).unwrap();
+    assert_eq!(greeting(&mut vm), "X Y true");
+    write(&dir, "a.colibri", v2);
+    match vm.reload_changed().unwrap() {
+        ReloadOutcome::Restarted { .. } => {}
+        other => panic!("expected Restarted, got {other:?}"),
+    }
+    assert_eq!(greeting(&mut vm), "V Q R X Y(3) 2 true true");
+}
