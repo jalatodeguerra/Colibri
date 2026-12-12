@@ -12,13 +12,15 @@ use colibri_runtime as colibri;
 /// Far longer than a cancelled run may take.
 const PROMPT: Duration = Duration::from_secs(5);
 
-/// Lists nested seven deep, each level holding sixteen references to the one below: 268 million
-/// leaves as a tree.
+/// Lists that share their parts: small in memory, and many nodes as a tree.
 fn shared_lists() -> String {
     let mut src = String::from("fn lists() -> List[List[List[List[List[List[List[int]]]]]]] {\n");
     src.push_str("    let t0 = [1, 2, 3]\n");
     for i in 1..7 {
-        src.push_str(&format!("    let t{i} = [{}]\n", vec![format!("t{}", i - 1); 16].join(", ")));
+        src.push_str(&format!(
+            "    let t{i} = [{}]\n",
+            vec![format!("t{}", i - 1); 16].join(", ")
+        ));
     }
     src.push_str("    return t6\n}\n");
     src
@@ -29,7 +31,7 @@ fn source() -> String {
     src.push_str(&shared_lists());
     src.push_str(
         r#"
-// A `json.Value` that holds two references to the one below, at each of 40 levels.
+// A `json.Value` that shares its parts: it is small and has many nodes as a tree.
 fn dag() -> json.Value {
     let mut v = json.Value.int(1)
     for i in 0..40 {
@@ -144,7 +146,11 @@ fn encoding_and_comparing_shared_values_is_charged_to_the_budget() {
             matches!(res, Err(colibri::Error::BudgetExhausted { .. })),
             "{name}: {res:?}"
         );
-        assert!(start.elapsed() < PROMPT, "{name}: took {:?}", start.elapsed());
+        assert!(
+            start.elapsed() < PROMPT,
+            "{name}: took {:?}",
+            start.elapsed()
+        );
     }
 }
 
@@ -169,8 +175,14 @@ fn encoding_and_comparing_shared_values_sees_a_cancel() {
         let res = call(&mut vm, name);
         let took = start.elapsed();
         watchdog.join().unwrap();
-        assert!(took < PROMPT, "{name}: the cancel was ignored for {took:?}: {res:?}");
-        assert!(begins.load(Ordering::SeqCst), "{name}: the walk did not begin");
+        assert!(
+            took < PROMPT,
+            "{name}: the cancel was ignored for {took:?}: {res:?}"
+        );
+        assert!(
+            begins.load(Ordering::SeqCst),
+            "{name}: the walk did not begin"
+        );
         assert!(
             matches!(res, Err(colibri::Error::Cancelled { .. })),
             "{name}: {res:?}"

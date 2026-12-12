@@ -424,7 +424,11 @@ fn looking_up_a_large_key_is_charged_to_the_budget() {
         );
         // Within a budget that covers the nodes, the same lookups all succeed.
         let mut covered = vm(mode, Some(100_000_000), None);
-        assert_eq!(call(&mut covered, "many_lookups").unwrap(), 1000, "{mode:?}");
+        assert_eq!(
+            call(&mut covered, "many_lookups").unwrap(),
+            1000,
+            "{mode:?}"
+        );
     }
 }
 

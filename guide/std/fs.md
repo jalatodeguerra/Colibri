@@ -168,7 +168,7 @@ Flushes and closes the file, and reports a flush that failed. Closing twice is f
 fn read(path: str) -> Result[str]
 ```
 
-Reads the whole file as text. The thread waits until it is done: other coroutines get no turn (use `open` for that).
+Reads the whole file as text. The thread waits until it is done: other coroutines get no turn (use `open` for that). Under a memory limit the read asks the limit as the bytes arrive, so a file with no end (a device) fails with the limit instead of filling the memory; the bytes read are charged to the instruction budget.
 
 Needs the `fs` capability.
 
@@ -178,7 +178,7 @@ Needs the `fs` capability.
 fn read_bytes(path: str) -> Result[Bytes]
 ```
 
-Reads the whole file as `Bytes`.
+Reads the whole file as `Bytes`, as `read` does.
 
 Needs the `fs` capability.
 

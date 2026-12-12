@@ -19,8 +19,8 @@ use crate::operators::operator_iface;
 use crate::types::{IntTy, NEG, Ty};
 
 /// How many parts (names, type arguments, tuple elements) the type of an expression may have.
-/// Types are trees, so a program of N lines can build one of 2^N parts; none that a program
-/// writes by hand comes near this.
+/// Types are trees whose size is not bounded by the source, so checking bounds it; no type
+/// that a program writes by hand comes near this.
 const MAX_TYPE_PARTS: usize = 4096;
 
 impl FnCtx<'_, '_> {
@@ -35,8 +35,7 @@ impl FnCtx<'_, '_> {
             return self.error_expr(e.span);
         }
         let out = self.check_expr_inner(e, expected);
-        // A type that doubles at each step (`(t, t)` over and over) is exponential in the
-        // source: it stops here, before anything else walks it.
+        // A type larger than the limit stops here, before anything else walks it.
         if self.infer.exceeds(&out.ty, MAX_TYPE_PARTS) {
             self.ck.report(
                 Diagnostic::error(
