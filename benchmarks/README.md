@@ -35,6 +35,9 @@ The two programs in `coroutines/` (`many`: many short coroutines; `pingpong`: tw
 that hand control back and forth) have no Python version and are not run by `run.sh`. Count their
 instructions with `valgrind --tool=cachegrind --cache-sim=no target/release/colibri run benchmarks/coroutines/many.colibri`.
 
+`dsp/` holds the DSP microbenchmarks of the real-time design (a biquad filter in four shapes
+against a Rust kernel, interpreter and native): see `dsp/README.md`.
+
 `benchmarks/cg.sh` prints the instructions (cachegrind `I refs`) the VM executes for `fib` and
 `loop` (or the benchmarks named on the command line), where wall time is too noisy to compare.
 
