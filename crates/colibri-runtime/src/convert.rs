@@ -267,6 +267,11 @@ impl FromColibri for Value {
 }
 
 /// A Rust type that can be passed to Colibri.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed to Colibri",
+    label = "no conversion into a Colibri value",
+    note = "these convert: numbers, `bool`, `String` and `&str`, `()`, `Vec<T>`, `Option<T>`, `Result<T, String>`, maps, tuples of up to 8 values, `Bytes`, `Handle<T>`, host classes, and types exported with `#[colibri::export(value)]`"
+)]
 pub trait IntoColibri {
     /// The Colibri type this becomes. A struct or enum of the host declares itself to `reg`.
     fn ty(reg: &mut TypeRegistry) -> TypeDesc;
@@ -280,6 +285,11 @@ pub trait IntoColibri {
 }
 
 /// A Rust type that a Colibri value can be turned into.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be read from a Colibri value",
+    label = "no conversion from a Colibri value",
+    note = "these convert: numbers, `bool`, `String`, `()`, `Vec<T>`, `Option<T>`, `Result<T, String>`, maps, tuples of up to 8 values, `Bytes`, `Handle<T>`, `Callback`, and types exported with `#[colibri::export(value)]`"
+)]
 pub trait FromColibri: Sized {
     /// The Colibri type this is read from.
     fn ty(reg: &mut TypeRegistry) -> TypeDesc;
@@ -880,6 +890,10 @@ tuples! {
     (A 0, B 1)
     (A 0, B 1, C 2)
     (A 0, B 1, C 2, D 3)
+    (A 0, B 1, C 2, D 3, E 4)
+    (A 0, B 1, C 2, D 3, E 4, F 5)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7)
 }
 
 /// A `Map` keeps insertion order; a `BTreeMap` comes out in key order.
