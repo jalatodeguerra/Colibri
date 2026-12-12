@@ -728,6 +728,49 @@ mod tests {
         }
     }
 
+    /// A struct of `n` `i64` fields.
+    fn wide(n: usize) -> CType {
+        CType::Struct(Rc::new(CStruct {
+            name: "Wide".to_string(),
+            fields: vec![CType::I64; n],
+            offsets: (0..n).map(|i| 8 * i).collect(),
+            size: 8 * n,
+            align: 8,
+        }))
+    }
+
+    #[test]
+    fn a_write_of_any_size_writes_the_whole_value_and_zeroes_the_padding() {
+        // Up to 64 bytes are encoded in a stack buffer, more in a heap one: 8, 64 and 80 bytes.
+        for n in [1, 8, 10] {
+            let mut dst = vec![u64::MAX; n];
+            let addr = dst.as_mut_ptr() as usize;
+            let value = Val::Struct((0..n).map(|i| Val::Int(3 * i as i64 + 1)).collect());
+            unsafe {
+                write_memory(&wide(n), &value, addr).unwrap();
+                assert_eq!(read_memory(&wide(n), addr), Ok(value));
+            }
+            let want: Vec<u64> = (0..n).map(|i| 3 * i as u64 + 1).collect();
+            assert_eq!(dst, want, "{n} fields");
+        }
+        // `{ i8, i64 }`: bytes 1 to 7 are padding, and a write leaves zeroes there, never what
+        // was in the destination or in an uninitialised buffer.
+        let padded = CType::Struct(Rc::new(CStruct {
+            name: "Padded".to_string(),
+            fields: vec![CType::I8, CType::I64],
+            offsets: vec![0, 8],
+            size: 16,
+            align: 8,
+        }));
+        let mut dst = [u64::MAX; 2];
+        let addr = dst.as_mut_ptr() as usize;
+        unsafe {
+            write_memory(&padded, &Val::Struct(vec![Val::Int(-1), Val::Int(7)]), addr).unwrap();
+        }
+        assert_eq!(dst[0], u64::from_ne_bytes([0xFF, 0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(dst[1], 7);
+    }
+
     #[test]
     fn void_parameter_is_rejected_in_function_new() {
         let mut libs = Libraries::new();
