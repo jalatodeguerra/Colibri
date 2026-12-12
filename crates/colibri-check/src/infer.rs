@@ -103,6 +103,53 @@ impl InferCtx {
         }
     }
 
+    /// Whether `ty`, with its bound variables replaced by what they are bound to, has more than
+    /// `cap` parts (a variable counts as one). It stops counting at `cap`, so it costs at most
+    /// that much however large the type is.
+    pub fn exceeds(&self, ty: &Ty, cap: usize) -> bool {
+        // Most types are a scalar or a name: no stack for them.
+        if !matches!(
+            ty,
+            Ty::Tuple(_)
+                | Ty::Adt(..)
+                | Ty::Dyn(..)
+                | Ty::List(_)
+                | Ty::Set(_)
+                | Ty::Option(_)
+                | Ty::Range(_)
+                | Ty::Ptr(_)
+                | Ty::Map(..)
+                | Ty::Fn(..)
+                | Ty::Infer(_)
+        ) {
+            return false;
+        }
+        let mut left = cap;
+        let mut stack = vec![ty];
+        while let Some(t) = stack.pop() {
+            if left == 0 {
+                return true;
+            }
+            left -= 1;
+            let Shallow::Ty(t) = self.shallow_ref(t) else {
+                continue;
+            };
+            match t {
+                Ty::Tuple(ts) | Ty::Adt(_, ts) | Ty::Dyn(_, ts) => stack.extend(ts),
+                Ty::List(x) | Ty::Set(x) | Ty::Option(x) | Ty::Range(x) | Ty::Ptr(x) => {
+                    stack.push(x);
+                }
+                Ty::Map(k, v) => stack.extend([&**k, &**v]),
+                Ty::Fn(ps, r) => {
+                    stack.extend(ps);
+                    stack.push(r);
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// `ty` with every bound variable replaced; unbound ones stay.
     pub fn resolve(&self, ty: &Ty) -> Ty {
         self.map(ty, &mut |v| Ty::Infer(v))

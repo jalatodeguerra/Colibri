@@ -18,6 +18,11 @@ use crate::infer::VarKind;
 use crate::operators::operator_iface;
 use crate::types::{IntTy, NEG, Ty};
 
+/// How many parts (names, type arguments, tuple elements) the type of an expression may have.
+/// Types are trees, so a program of N lines can build one of 2^N parts; none that a program
+/// writes by hand comes near this.
+const MAX_TYPE_PARTS: usize = 4096;
+
 impl FnCtx<'_, '_> {
     /// Checks `e`. `expected` is a hint that lets literals pick their type; the caller still
     /// verifies the result with [`FnCtx::expect`].
@@ -30,6 +35,21 @@ impl FnCtx<'_, '_> {
             return self.error_expr(e.span);
         }
         let out = self.check_expr_inner(e, expected);
+        // A type that doubles at each step (`(t, t)` over and over) is exponential in the
+        // source: it stops here, before anything else walks it.
+        if self.infer.exceeds(&out.ty, MAX_TYPE_PARTS) {
+            self.ck.report(
+                Diagnostic::error(
+                    format!(
+                        "the type of this expression is too large (more than {MAX_TYPE_PARTS} parts)"
+                    ),
+                    e.span,
+                )
+                .with_hint("give the pieces a name with a `struct`"),
+            );
+            self.leave();
+            return self.error_expr(e.span);
+        }
         let out = self.coerce_to_expected(out, expected);
         self.leave();
         out
