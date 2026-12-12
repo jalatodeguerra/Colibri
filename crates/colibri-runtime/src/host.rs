@@ -41,6 +41,8 @@ pub(crate) fn conversion_fault(index: usize, error: Error) -> HostFault {
     match error {
         // A destroyed or busy host object has a message of its own, which scripts see as is.
         Error::HostObject(message) => HostFault::Message(message),
+        // A copy that did not fit under the memory limit is that limit's failure.
+        Error::MemoryLimit { .. } => HostFault::MemoryLimit,
         error => HostFault::Panic(format!("argument {} could not be read: {error}", index + 1)),
     }
 }
