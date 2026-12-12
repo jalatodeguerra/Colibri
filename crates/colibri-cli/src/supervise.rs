@@ -339,12 +339,16 @@ fn ignore_interrupts() {
         }
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    unsafe fn sender_pid(info: &libc::siginfo_t) -> i32 {
-        // SAFETY: a signal sent with `kill` has a sender; for the others the field reads 0.
+    fn sender_pid(info: &libc::siginfo_t) -> i32 {
+        // SAFETY: the union is plain integers and a `siginfo_t` that is borrowed is initialised
+        // (the kernel fills the whole one it gives a handler of `SA_SIGINFO`), so reading the
+        // field as the sender's pid is defined; it is that pid for `kill` and `sigqueue` and 0
+        // for a signal of the kernel (and `sent_by_a_process` looks at `si_code` first, so it is
+        // only believed for those).
         unsafe { info.si_pid() }
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    unsafe fn sender_pid(info: &libc::siginfo_t) -> i32 {
+    fn sender_pid(info: &libc::siginfo_t) -> i32 {
         info.si_pid
     }
     for signal in [libc::SIGINT, libc::SIGTERM] {

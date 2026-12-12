@@ -1517,7 +1517,9 @@ impl Child {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn peek_status(pid: u32) -> Option<i64> {
     // SAFETY: `info` is a plain out-parameter that is only written; `pid` is our child, which
-    // has not been collected (so the number is still ours).
+    // has not been collected (so the number is still ours). It is zeroed first on purpose: with
+    // `WNOHANG` and nothing to report `waitid` returns 0 and may leave it as it was, and a zero
+    // `si_code` is the `_ => None` below.
     unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
         let r = libc::waitid(
