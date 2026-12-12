@@ -28,6 +28,7 @@ pub struct Value(pub(crate) Inner);
 
 impl Value {
     /// The values of the engine as the host sees them, without copying.
+    #[allow(unsafe_code)] // the one `unsafe` block, the layout cast below
     pub(crate) fn slice_of(inner: &[Inner]) -> &[Value] {
         // SAFETY: `Value` is `repr(transparent)` over `Inner`, so a slice of one has the layout
         // of a slice of the other, with the same alignment and length; the result borrows
