@@ -64,6 +64,9 @@ impl Op {
             | Op::Unpack { d, s, .. }
             | Op::UnpackMove { l: d, s, .. } => end!(d, s),
             Op::StrStartsWith { d, s, p } => end!(d, s, p),
+            Op::BufGet { d, b, i } | Op::BufGetW { d, b, i } => end!(d, b, i),
+            Op::BufSet { b, i, v } | Op::BufSetN { b, i, v } => end!(b, i, v),
+            Op::BufLen { d, b } => end!(d, b),
             Op::AddFieldF { d, l, b, .. }
             | Op::SubFieldF { d, l, b, .. }
             | Op::MulFieldF { d, l, b, .. }

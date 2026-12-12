@@ -217,6 +217,25 @@ impl FnCompiler<'_> {
                 self.for_expr(f, span);
                 self.emit(Op::LoadUnit { d: dst }, span);
             }
+            // `float(b[i])` of an `f32` buffer: the load and the widening are one instruction.
+            ExprKind::Coerce(inner, Coercion::F32ToFloat)
+                if matches!(
+                    &inner.kind,
+                    ExprKind::Read(p) if matches!(p.anchor, Anchor::BufElem(..)) && p.path.is_empty()
+                ) =>
+            {
+                if let ExprKind::Read(p) = &inner.kind {
+                    let res = self.resolve_anchor(p, false, span);
+                    self.emit(
+                        Op::BufGetW {
+                            d: dst,
+                            b: res.a,
+                            i: res.b,
+                        },
+                        span,
+                    );
+                }
+            }
             ExprKind::Coerce(inner, how) => {
                 let s = self.operand(inner, false);
                 let site = match how {

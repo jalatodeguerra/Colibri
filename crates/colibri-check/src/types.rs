@@ -104,12 +104,31 @@ pub fn prelude_class_maker(id: TypeId) -> Option<&'static str> {
         MUTEX_TYPE => Some("`Mutex(x)`"),
         STR_BUILDER_TYPE => Some("`StrBuilder()`"),
         BYTES_BUILDER_TYPE => Some("`BytesBuilder()`"),
+        BUFFER_TYPE => Some("`Buffer[T](n)`"),
+        _ => None,
+    }
+}
+
+/// The built-in `Buffer[T]` (real-time design §3): owned numeric memory, a reference type declared in
+/// the prelude as an empty generic `class`. `T` is one of `f32 float i32 int u8`. It follows the
+/// last iterator adapter class, so that no id before it moves.
+pub const BUFFER_TYPE: TypeId = TypeId(35);
+
+/// The number that stands for the element type `elem` of a `Buffer` (the `ElemKind` of
+/// `colibri-core`: 0 `f32`, 1 `float`, 2 `i32`, 3 `int`, 4 `u8`), if a buffer can hold it.
+pub fn buffer_elem_code(elem: &Ty) -> Option<u8> {
+    match elem {
+        Ty::F32 => Some(0),
+        Ty::Float => Some(1),
+        Ty::Int(IntTy::I32) => Some(2),
+        Ty::Int(IntTy::I64) => Some(3),
+        Ty::Int(IntTy::U8) => Some(4),
         _ => None,
     }
 }
 
 /// The first id a user-defined type can have.
-pub const FIRST_USER_TYPE: u32 = 35;
+pub const FIRST_USER_TYPE: u32 = 36;
 /// The index of `ok` in the prelude `Result`.
 pub const VARIANT_OK: u32 = 0;
 /// The index of `err` in the prelude `Result`.

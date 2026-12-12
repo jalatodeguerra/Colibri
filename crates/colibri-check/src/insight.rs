@@ -300,7 +300,7 @@ fn place_facts(
             path.extend(p.path.iter().copied());
             (Some(FieldBase::Ty(obj.ty.clone())), path)
         }
-        Anchor::ListElem(..) | Anchor::MapEntry(..) => (None, Vec::new()),
+        Anchor::ListElem(..) | Anchor::MapEntry(..) | Anchor::BufElem(..) => (None, Vec::new()),
     };
     if let Some(base) = base
         && matches!(path.last(), Some(ValueProj::Field(_)))

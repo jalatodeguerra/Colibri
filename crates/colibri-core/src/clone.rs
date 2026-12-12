@@ -237,6 +237,23 @@ impl Cloner {
                 }
                 Value::Set(copy)
             }
+            // The elements are copied, and the copy is not frozen. A buffer reached twice in the
+            // graph is copied once, so the copy shares it as the original does.
+            Value::Buf(src) => {
+                let key = Rc::as_ptr(src) as usize;
+                if let Some(done) = self.memo.get(&key) {
+                    return Ok(done.clone());
+                }
+                let bytes = src.byte_len();
+                ov.reserve(bytes)?;
+                let steps = crate::builtin::bytes_steps(bytes);
+                if steps > 0 {
+                    ov.visited(u32::try_from(steps).unwrap_or(u32::MAX))?;
+                }
+                let copy = Value::Buf(src.duplicate());
+                self.memo.insert(key, copy.clone());
+                copy
+            }
         })
     }
 

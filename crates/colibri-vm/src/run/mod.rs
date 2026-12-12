@@ -1324,6 +1324,14 @@ impl Machine {
                         return Ok(Exit::Suspend);
                     }
                 }
+                Op::BufGet { .. }
+                | Op::BufGetW { .. }
+                | Op::BufSet { .. }
+                | Op::BufSetN { .. }
+                | Op::BufLen { .. } => {
+                    sync!();
+                    tri!(self.op_buf(fiber, &chunk, base, pc, op));
+                }
                 Op::Site { .. } => internal!("an operand word was executed"),
                 Op::Trap => internal!("the code ran past its end"),
                 Op::Unsupported { site } => {

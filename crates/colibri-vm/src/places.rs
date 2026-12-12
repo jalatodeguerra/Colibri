@@ -203,6 +203,9 @@ impl Machine {
                     ));
                 }
             },
+            AnchorKind::Buf => {
+                return Err(self.internal(fiber, span, "a buffer element read as a place"));
+            }
             AnchorKind::Elem => {
                 let got = match (&fiber.regs[ra], &fiber.regs[rb]) {
                     (Value::List(l), Value::Int(i)) => l.get(*i),
@@ -286,6 +289,9 @@ impl Machine {
                     .flatten(),
                 _ => None,
             },
+            AnchorKind::Buf => {
+                return Err(self.internal(fiber, span, "a buffer element written as a place"));
+            }
             AnchorKind::Elem => {
                 let done = match (&fiber.regs[ra], &fiber.regs[rb]) {
                     (Value::List(l), Value::Int(i)) => {
@@ -353,6 +359,71 @@ impl Machine {
                 Err(self.panic(fiber, span, rejected.violation.0))
             }
         }
+    }
+
+    /// `b[i]`, `b[i] = x` and `b.len()` of a `Buffer`: out of the interpreter loop, like
+    /// `op_elem`, so that the loop's code does not change for programs that use none of them.
+    #[inline(never)]
+    pub(crate) fn op_buf(
+        &mut self,
+        fiber: &mut VmFiber,
+        chunk: &Chunk,
+        base: usize,
+        pc: usize,
+        op: Op,
+    ) -> Result<(), Ctl> {
+        use colibri_core::buf::BufError;
+        let span = chunk.spans[pc - 1];
+        let r = |i: u16| base + usize::from(i);
+        match op {
+            Op::BufGet { d, b, i } | Op::BufGetW { d, b, i } => {
+                let Value::Int(idx) = fiber.regs[r(i)] else {
+                    return Err(self.internal(fiber, span, "an ill-typed buffer index"));
+                };
+                let Value::Buf(buf) = &fiber.regs[r(b)] else {
+                    return Err(self.internal(fiber, span, "an ill-typed buffer read"));
+                };
+                match buf.get(idx) {
+                    Ok(Value::F32(x)) if matches!(op, Op::BufGetW { .. }) => {
+                        Self::put_reg(fiber, r(d), Value::Float(f64::from(x)));
+                    }
+                    Ok(v) => Self::put_reg(fiber, r(d), v),
+                    Err(e) => {
+                        let buf = Rc::clone(buf);
+                        return Err(self.buf_panic(fiber, span, &buf, e));
+                    }
+                }
+            }
+            Op::BufSet { b, i, v } | Op::BufSetN { b, i, v } => {
+                let Value::Int(idx) = fiber.regs[r(i)] else {
+                    return Err(self.internal(fiber, span, "an ill-typed buffer index"));
+                };
+                let Value::Buf(buf) = &fiber.regs[r(b)] else {
+                    return Err(self.internal(fiber, span, "an ill-typed buffer write"));
+                };
+                let done = if matches!(op, Op::BufSetN { .. }) {
+                    match &fiber.regs[r(v)] {
+                        Value::Float(x) => buf.set(idx, &Value::F32(*x as f32)),
+                        _ => Err(BufError::IllTyped),
+                    }
+                } else {
+                    buf.set(idx, &fiber.regs[r(v)])
+                };
+                if let Err(e) = done {
+                    let buf = Rc::clone(buf);
+                    return Err(self.buf_panic(fiber, span, &buf, e));
+                }
+            }
+            Op::BufLen { d, b } => {
+                let Value::Buf(buf) = &fiber.regs[r(b)] else {
+                    return Err(self.internal(fiber, span, "an ill-typed `len`"));
+                };
+                let n = buf.len() as i64;
+                Self::put_reg(fiber, r(d), Value::Int(n));
+            }
+            _ => unreachable!("op_buf is called for the buffer instructions only"),
+        }
+        Ok(())
     }
 
     /// `xs[i]` and `m[k]` with an empty path: the instructions of the commonest places, which

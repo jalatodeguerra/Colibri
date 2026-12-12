@@ -229,6 +229,11 @@ impl Dumper {
                     write!(self.out, "buf{:?}", b.borrow()).unwrap();
                 }
             }
+            Value::Buf(b) => {
+                if !self.seen(Rc::as_ptr(b) as usize) && w {
+                    write!(self.out, "{}{:?}", b.describe(), b.to_bytes()).unwrap();
+                }
+            }
             Value::Struct(s) => {
                 if w {
                     write!(self.out, "S{}(", s.ty.0).unwrap();
@@ -396,6 +401,15 @@ fn sendable_path(core: &Core, v: &Value) -> NotSendable {
 
 // ---- every kind of value ----
 
+/// A buffer of three `f32`s with something in each element.
+fn samples() -> Value {
+    let b = crate::buf::BufObj::zeroed(crate::buf::ElemKind::F32, 3).unwrap();
+    for (i, x) in [0.5f32, -1.25, 3.0].into_iter().enumerate() {
+        b.set(i as i64, &Value::F32(x)).unwrap();
+    }
+    Value::Buf(b)
+}
+
 /// One value of every kind that can cross, nested so that each appears inside another.
 fn everything(with_weak: bool) -> (Value, Rc<ClassObj>) {
     let target = obj(NODE, vec![Value::Int(1), Value::Unit]);
@@ -450,6 +464,7 @@ fn everything(with_weak: bool) -> (Value, Rc<ClassObj>) {
             closure,
         ],
     );
+    let shared_samples = samples();
     let root = Value::tuple(vec![
         Value::Unit,
         Value::Bool(true),
@@ -478,6 +493,9 @@ fn everything(with_weak: bool) -> (Value, Rc<ClassObj>) {
         Value::Fn(FnId(3), Rc::from("add")),
         Value::range(1, 5, true),
         Value::Cell(cell),
+        // One buffer held twice: the copy holds one buffer twice.
+        shared_samples.clone(),
+        shared_samples,
     ]);
     (root, target)
 }
@@ -1814,6 +1832,47 @@ fn two_kinds_of_handle_at_one_address_are_not_one_handle() {
     ));
 }
 
+#[test]
+fn a_buffer_crosses_as_a_copy_that_is_one_buffer_for_every_holder() {
+    let mut core = core();
+    let b = samples();
+    let root = Value::tuple(vec![b.clone(), b.clone(), Value::list(vec![b.clone()])]);
+    let copy = round_trip(&mut core, &root);
+    let (Value::Tuple(t), Value::Buf(original)) = (&copy, &b) else {
+        panic!()
+    };
+    let (Value::Buf(x), Value::Buf(y), Value::List(l)) = (&t[0], &t[1], &t[2]) else {
+        panic!()
+    };
+    let Some(Value::Buf(z)) = l.snapshot().into_iter().next() else {
+        panic!()
+    };
+    assert!(Rc::ptr_eq(x, y) && Rc::ptr_eq(x, &z));
+    assert!(!Rc::ptr_eq(x, original));
+    assert_eq!(x.elem(), crate::buf::ElemKind::F32);
+    assert_eq!(x.to_bytes(), original.to_bytes());
+    // The copy is its own memory.
+    x.set(0, &Value::F32(9.0)).unwrap();
+    assert!(matches!(original.get(0), Ok(Value::F32(v)) if v == 0.5));
+    assert!(!x.is_frozen());
+    dispose(vec![root, copy]);
+}
+
+#[test]
+fn a_malformed_buffer_in_the_portable_form_is_refused_not_trusted() {
+    let mut core = core();
+    let p = Portable::Buf {
+        id: 0,
+        elem: crate::buf::ElemKind::F64,
+        // Not a whole number of elements.
+        bytes: vec![0u8; 12].into_boxed_slice(),
+    };
+    assert_eq!(
+        from_portable(p, &mut core, stack()).unwrap_err(),
+        RebuildError::Malformed
+    );
+}
+
 // ---- the frozen copy of a `Shared` (L20) ----
 
 /// A graph with every kind of reference object and no variable that a closure changes: lists,
@@ -1849,10 +1908,13 @@ fn frozen_graph(closure: bool) -> Value {
     } else {
         Value::Unit
     };
+    let held_twice = samples();
     Value::tuple(vec![
         Value::Obj(target),
         map,
         set,
+        held_twice.clone(),
+        held_twice,
         strs(&["one", "two"]),
         Value::tuple(vec![kept, Value::str("s")]),
         closure,
@@ -1885,6 +1947,7 @@ fn reference_objects(v: &Value) -> Vec<Value> {
                 work.extend(s.snapshot());
                 found.push(v.clone());
             }
+            Value::Buf(b) if first(Rc::as_ptr(b) as usize, &mut seen) => found.push(v.clone()),
             Value::Map(m) if first(Rc::as_ptr(m) as usize, &mut seen) => {
                 work.extend(m.snapshot().into_iter().flat_map(|(k, v)| [k, v]));
                 found.push(v.clone());
@@ -1906,6 +1969,7 @@ fn is_frozen(v: &Value) -> bool {
         Value::List(l) => l.guard().is_frozen(),
         Value::Map(m) => m.guard().is_frozen(),
         Value::Set(s) => s.guard().is_frozen(),
+        Value::Buf(b) => b.is_frozen(),
         _ => panic!("not a reference object"),
     }
 }
@@ -1920,7 +1984,8 @@ fn a_frozen_rebuild_is_the_same_graph_with_every_reference_object_frozen() {
     let objects = reference_objects(&frozen);
     // The two objects of the cycle, the map, the set, and the three lists (one in the map, one
     // captured by the closure): none is missed.
-    assert_eq!(objects.len(), 7);
+    // And the buffer that the graph holds twice.
+    assert_eq!(objects.len(), 8);
     assert!(objects.iter().all(is_frozen));
     // The graph it came from is not frozen, and shares nothing with the copy.
     let originals = reference_objects(&root);

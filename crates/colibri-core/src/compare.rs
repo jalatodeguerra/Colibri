@@ -294,6 +294,8 @@ fn equal(
         }
         // A class is compared by identity (DESIGN §7.2).
         (Value::Obj(x), Value::Obj(y)) => Rc::ptr_eq(x, y),
+        // So is a buffer: two are equal when they are one buffer, whatever they hold.
+        (Value::Buf(x), Value::Buf(y)) => Rc::ptr_eq(x, y),
         (Value::Host(x), Value::Host(y)) => x.index == y.index && x.generation == y.generation,
         (Value::Weak(x), Value::Weak(y)) => Weak::ptr_eq(x, y),
         _ => same_range(a, b),
@@ -411,6 +413,7 @@ pub(crate) fn values_identical(a: &Value, b: &Value) -> bool {
         (Value::Map(x), Value::Map(y)) => Rc::ptr_eq(x, y),
         (Value::Set(x), Value::Set(y)) => Rc::ptr_eq(x, y),
         (Value::Obj(x), Value::Obj(y)) => Rc::ptr_eq(x, y),
+        (Value::Buf(x), Value::Buf(y)) => Rc::ptr_eq(x, y),
         (Value::Host(x), Value::Host(y)) => x.index == y.index && x.generation == y.generation,
         _ => false,
     }

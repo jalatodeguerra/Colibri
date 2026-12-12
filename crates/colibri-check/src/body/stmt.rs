@@ -126,7 +126,9 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             hir::ExprKind::Read(place) => match &place.anchor {
                 hir::Anchor::Local(_) | hir::Anchor::Global(_) => true,
                 hir::Anchor::ClassField(obj, _) => self.plain_hir(obj),
-                hir::Anchor::ListElem(..) | hir::Anchor::MapEntry(..) => false,
+                hir::Anchor::ListElem(..)
+                | hir::Anchor::MapEntry(..)
+                | hir::Anchor::BufElem(..) => false,
             },
             hir::ExprKind::Unary(op, x) => {
                 !matches!(op, hir::UnOp::User(_)) && primitive(self, x) && self.plain_hir(x)

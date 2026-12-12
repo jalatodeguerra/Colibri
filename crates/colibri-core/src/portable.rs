@@ -62,6 +62,7 @@ use colibri_check::types::{
     VARIANT_SOME,
 };
 
+use crate::buf::{BufObj, ElemKind};
 use crate::closure::{Captured, CellObj, ClosureObj};
 use crate::heap::{ClassObj, ListObj, MapObj, SetObj};
 use crate::ordered::OrderedMap;
@@ -97,6 +98,13 @@ pub enum Portable {
     /// The buffer of a `StrBuilder` or `BytesBuilder`.
     ByteBuf {
         id: u32,
+        bytes: Box<[u8]>,
+    },
+    /// A `Buffer[T]`: its elements as bytes of the machine's order (a thread of this process
+    /// reads them back).
+    Buf {
+        id: u32,
+        elem: ElemKind,
         bytes: Box<[u8]>,
     },
     Struct {
@@ -874,6 +882,10 @@ impl ToPortable<'_> {
                 self.charge(b.borrow().len())?;
                 self.byte_buf(b)
             }
+            Value::Buf(b) => {
+                self.charge(b.byte_len())?;
+                self.buf(b)
+            }
             Value::Struct(s) => self.struct_node(s)?,
             Value::Tuple(items) => self.tuple_node(items)?,
             Value::Enum(e) => self.enum_node(e)?,
@@ -920,6 +932,23 @@ impl ToPortable<'_> {
         }) {
             Ok(p) => p,
             Err(_) => unreachable!("a byte buffer always copies"),
+        }
+    }
+
+    /// A buffer is copied once and named by id ever after, so two holders of one buffer still hold
+    /// one on the other side.
+    #[inline(never)]
+    fn buf(&mut self, b: &Rc<BufObj>) -> Portable {
+        let addr = Rc::as_ptr(b) as usize;
+        match self.changeable(addr, |_, id| {
+            Ok(Portable::Buf {
+                id,
+                elem: b.elem(),
+                bytes: b.to_bytes().into_boxed_slice(),
+            })
+        }) {
+            Ok(p) => p,
+            Err(_) => unreachable!("a buffer always copies"),
         }
     }
 
@@ -1270,6 +1299,15 @@ impl Rebuild<'_> {
             Portable::ByteBuf { id, bytes } => {
                 self.charge(bytes.len())?;
                 let v = Value::ByteBuf(Rc::new(RefCell::new(bytes.to_vec())));
+                self.built.insert(*id, v.clone());
+                v
+            }
+            Portable::Buf { id, elem, bytes } => {
+                self.charge(bytes.len())?;
+                let Some(buf) = BufObj::from_bytes(*elem, bytes) else {
+                    return Err(RebuildError::Malformed);
+                };
+                let v = Value::Buf(buf);
                 self.built.insert(*id, v.clone());
                 v
             }

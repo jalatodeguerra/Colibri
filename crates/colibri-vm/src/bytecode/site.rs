@@ -24,6 +24,9 @@ pub enum AnchorKind {
     Elem,
     /// The entry of the map in `a` for the key in `b`.
     Entry,
+    /// The element of the `Buffer` in `a` at the index in `b`: read and written by `BufGet` and
+    /// `BufSet`, never through a [`PlaceSite`] (its path is always empty).
+    Buf,
 }
 
 /// A place: its anchor, the path of struct and tuple projections inside it, and the text that

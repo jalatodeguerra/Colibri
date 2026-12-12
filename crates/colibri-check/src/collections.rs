@@ -111,14 +111,19 @@ impl FnCtx<'_, '_> {
                 let ExprKind::Ident(id) = &base.kind else {
                     return None;
                 };
-                if !matches!(id.name.as_str(), "List" | "Map" | "Set" | "Channel")
-                    || self.lookup_local(&id.name).is_some()
+                if !matches!(
+                    id.name.as_str(),
+                    "List" | "Map" | "Set" | "Channel" | "Buffer"
+                ) || self.lookup_local(&id.name).is_some()
                     || self.ck.values.contains_key(&id.name)
                 {
                     return None;
                 }
                 if id.name == "Channel" {
                     return Some(self.check_channel_new(Some(callee), args, expected, span));
+                }
+                if id.name == "Buffer" {
+                    return Some(self.check_buffer_new(callee, args, span));
                 }
                 Some(self.check_empty_constructor(callee, &id.name, args, span))
             }
@@ -136,6 +141,17 @@ impl FnCtx<'_, '_> {
                     "Bytes" => Some(self.check_bytes_new(args, span)),
                     "BytesBuilder" => Some(self.check_bytes_builder_new(args, span)),
                     "Channel" => Some(self.check_channel_new(None, args, expected, span)),
+                    "Buffer" => {
+                        self.check_args_loosely(args);
+                        self.ck.report(
+                            Diagnostic::error(
+                                "`Buffer` needs its element type to be made",
+                                callee.span,
+                            )
+                            .with_hint("write the type: `Buffer[float](256)`"),
+                        );
+                        Some(self.error_expr(span))
+                    }
                     "Shared" => Some(self.check_shared_new(args, expected, span)),
                     "Mutex" => Some(self.check_mutex_new(args, expected, span)),
                     "CoGroup" | "Signal" => {
@@ -310,6 +326,69 @@ impl FnCtx<'_, '_> {
             Ty::Adt(crate::types::CHANNEL_TYPE, vec![elem]),
             span,
         )
+    }
+
+    /// `Buffer[T](n)` (real-time design §3.1): `n` elements of `T`, all zero. `T` is one of `f32`,
+    /// `float`, `i32`, `int` and `u8` (the type resolver says so for any other). A negative `n`,
+    /// or one over a gigabyte of elements, is a panic.
+    fn check_buffer_new(&mut self, callee: &ast::Expr, args: &[ast::Arg], span: Span) -> Expr {
+        let Some(texpr) = expr_as_type(callee) else {
+            self.check_args_loosely(args);
+            self.ck
+                .report(Diagnostic::error("expected a type here", callee.span));
+            return self.error_expr(span);
+        };
+        let ty = self.ck.resolve_type(&texpr);
+        let Ty::Adt(crate::types::BUFFER_TYPE, a) = &ty else {
+            self.check_args_loosely(args);
+            if !ty.is_error() {
+                self.ck.report(Diagnostic::error(
+                    "`Buffer` takes one type: the type of its elements",
+                    callee.span,
+                ));
+            }
+            return self.error_expr(span);
+        };
+        let Some(code) = a.first().and_then(crate::types::buffer_elem_code) else {
+            self.check_args_loosely(args);
+            return self.error_expr(span);
+        };
+        let [arg] = args else {
+            self.check_args_loosely(args);
+            self.ck.report(
+                Diagnostic::error(
+                    format!(
+                        "`Buffer` takes one argument, its length, found {}",
+                        args.len()
+                    ),
+                    span,
+                )
+                .with_hint("write `Buffer[float](256)`"),
+            );
+            return self.error_expr(span);
+        };
+        if arg.name.as_ref().is_some_and(|n| n.name != "len") {
+            self.check_args_loosely(args);
+            self.ck.report(
+                Diagnostic::error("`Buffer` takes its length, `len`", span)
+                    .with_hint("write `Buffer[float](256)` or `Buffer[float](len: 256)`"),
+            );
+            return self.error_expr(span);
+        }
+        let len = self.check_expr(&arg.value, Some(&Ty::INT));
+        let reason = Some((
+            arg.value.span,
+            "the length is a number of elements".to_string(),
+        ));
+        if !self.expect(&len, &Ty::INT, reason) {
+            return self.error_expr(span);
+        }
+        let kind = self.mk(
+            hir::ExprKind::Lit(hir::Lit::Int(i64::from(code))),
+            Ty::INT,
+            span,
+        );
+        self.builtin_call(Builtin::BufNew, vec![len, kind], ty, span)
     }
 
     /// `Shared(x)` (DESIGN §14.1): a frozen copy of `x` that every thread can read with `get()`.

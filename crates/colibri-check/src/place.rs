@@ -296,6 +296,19 @@ impl FnCtx<'_, '_> {
                     display: expr_text(whole),
                 }))
             }
+            Ty::Adt(crate::types::BUFFER_TYPE, a) if a.len() == 1 => {
+                let idx = self.check_expr(index, Some(&Ty::INT));
+                let reason = Some((index.span, "a buffer is indexed by an `int`".to_string()));
+                if !self.expect(&idx, &Ty::INT, reason) {
+                    return None;
+                }
+                Some(Indexed::Place(Place {
+                    anchor: Anchor::BufElem(Box::new(collection), Box::new(idx)),
+                    path: Vec::new(),
+                    ty: a[0].clone(),
+                    display: expr_text(whole),
+                }))
+            }
             Ty::Map(key, value) => {
                 let k = self.check_expr(index, Some(&key));
                 let reason = Some((
@@ -341,7 +354,7 @@ impl FnCtx<'_, '_> {
                     Ty::Bytes => diag.with_hint(
                         "a `Bytes` is immutable; build a new one with `BytesBuilder`",
                     ),
-                    _ => diag.with_hint("only lists, maps and `Bytes` can be indexed"),
+                    _ => diag.with_hint("only lists, maps, buffers and `Bytes` can be indexed"),
                 };
                 self.ck.report(diag);
                 None
@@ -380,7 +393,18 @@ impl FnCtx<'_, '_> {
         }
         match self.index_target(base, args, whole, true) {
             Some(Indexed::Place(place)) => {
-                let ty = place.ty.clone();
+                let mut ty = place.ty.clone();
+                // An `i32` or `u8` element reads as an `int` (the values are `int`s already, so
+                // nothing runs); an `f32` one reads as an `f32`, which widens to `float` where a
+                // `float` is wanted, as everywhere. A store takes the element type: `b[i] = i32(x)`.
+                if matches!(place.anchor, hir::Anchor::BufElem(..))
+                    && matches!(
+                        ty,
+                        Ty::Int(crate::types::IntTy::I32 | crate::types::IntTy::U8)
+                    )
+                {
+                    ty = Ty::INT;
+                }
                 self.mk(hir::ExprKind::Read(Box::new(place)), ty, whole.span)
             }
             Some(Indexed::Value(value)) => value,
@@ -488,6 +512,7 @@ impl FnCtx<'_, '_> {
             }
             Anchor::ListElem(inner, ..)
             | Anchor::MapEntry(inner, ..)
+            | Anchor::BufElem(inner, _)
             | Anchor::ClassField(inner, _) => self.const_root_of(inner),
             Anchor::Local(_) => None,
         }

@@ -5,6 +5,8 @@
 //! workspace-internal and unstable: hosts use `colibri-runtime`, which re-exports what they need.
 
 pub mod budget;
+pub mod buf;
+pub(crate) mod buffn;
 pub(crate) mod builders;
 pub(crate) mod builtin;
 pub(crate) mod bytesfn;
@@ -62,6 +64,7 @@ pub use state::{Core, ThreadFreeRefusal};
 /// engine. Their methods read as methods of the engine (`self.release(v)`).
 #[doc(hidden)]
 pub mod prelude {
+    pub use crate::buffn::BufOps;
     pub use crate::builtin::Builtins;
     pub use crate::bytesfn::BytesOps;
     pub use crate::coro::Sched;

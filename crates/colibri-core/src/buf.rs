@@ -1,0 +1,466 @@
+//! The owned numeric buffer `Buffer[T]` (real-time design §3): a fixed number of `f32`, `float`,
+//! `i32`, `int` or `u8` elements in one block of memory.
+//!
+//! The object is a reference type like a list: copying the value shares it, `==` is identity and
+//! `clone()` copies the elements. Its length is fixed when it is made, and the elements start at
+//! zero. Colibri code reads and writes one element at a time ([`BufObj::get`], [`BufObj::set`]) or
+//! a whole buffer ([`BufObj::fill`], [`BufObj::copy_from`], [`BufObj::scale`],
+//! [`BufObj::add_from`]).
+//!
+//! # Layout contract
+//!
+//! `repr(C)`, read by offset by code that is compiled ahead of time (`value::layout`): the
+//! pointer to the first element at [`PTR`], the length in elements (a `usize`) at [`LEN`], the
+//! [`ElemKind`] (a `u8`) at [`ELEM`], and the `frozen` flag (a `bool` byte, 0 or 1) at [`FROZEN`].
+//! Later fields are added after `frozen`, so these four offsets never move. Code that writes
+//! elements must see `frozen` as 0. Element `i` is at `ptr + i * elem.size()`, naturally aligned: the block is
+//! allocated with an alignment of 8 (a `Box<[u8]>` would be 1-aligned, and would claim unique
+//! ownership of memory that `ptr` also names), so any element type can be read through `ptr`
+//! with an ordinary load. `ptr` is dangling (8-aligned, never read or freed) while `len` is 0.
+//!
+//! # Aliasing
+//!
+//! Elements are only ever read and written through the raw pointer, one value or one operation at
+//! a time: no reference to a part of the block is made, so the block may also be named by other
+//! raw pointers (the planned lent views, and compiled code) without a `&mut` claiming it.
+//! `copy_from` has the semantics of `memmove`.
+
+use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
+use std::cell::Cell;
+use std::mem::{offset_of, size_of};
+use std::ptr::{self, NonNull};
+use std::rc::Rc;
+
+use crate::heap::OutOfBounds;
+use crate::value::Value;
+
+/// The most bytes of elements a buffer may hold (as for the result of `repeat`): a larger one is
+/// a panic, not an allocation that fails.
+pub const MAX_BYTES: usize = 1 << 30;
+
+/// The alignment of the block, whatever the element type.
+const ALIGN: usize = 8;
+
+/// The type of the elements, fixed when the buffer is made. The numbers are part of the layout
+/// contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ElemKind {
+    /// `f32`, read as an `f32` value.
+    F32 = 0,
+    /// `float` (an `f64`).
+    F64 = 1,
+    /// `i32`, read as an `int`.
+    I32 = 2,
+    /// `int` (an `i64`).
+    I64 = 3,
+    /// `u8`, read as an `int`.
+    U8 = 4,
+}
+
+impl ElemKind {
+    /// Every kind, in the order of the numbers.
+    pub const ALL: [ElemKind; 5] = [
+        ElemKind::F32,
+        ElemKind::F64,
+        ElemKind::I32,
+        ElemKind::I64,
+        ElemKind::U8,
+    ];
+
+    /// The bytes of one element.
+    #[inline]
+    pub const fn size(self) -> usize {
+        match self {
+            ElemKind::F32 | ElemKind::I32 => 4,
+            ElemKind::F64 | ElemKind::I64 => 8,
+            ElemKind::U8 => 1,
+        }
+    }
+
+    /// The name of the element type in a program (`float` for `F64`).
+    pub const fn name(self) -> &'static str {
+        match self {
+            ElemKind::F32 => "f32",
+            ElemKind::F64 => "float",
+            ElemKind::I32 => "i32",
+            ElemKind::I64 => "int",
+            ElemKind::U8 => "u8",
+        }
+    }
+
+    /// Whether the elements are floating point (the kinds `scale` and `add_from` work on).
+    #[inline]
+    pub const fn is_float(self) -> bool {
+        matches!(self, ElemKind::F32 | ElemKind::F64)
+    }
+
+    /// The kind with this number, if there is one.
+    pub const fn from_u8(n: u8) -> Option<ElemKind> {
+        match n {
+            0 => Some(ElemKind::F32),
+            1 => Some(ElemKind::F64),
+            2 => Some(ElemKind::I32),
+            3 => Some(ElemKind::I64),
+            4 => Some(ElemKind::U8),
+            _ => None,
+        }
+    }
+}
+
+/// Why an operation of a buffer did not happen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BufError {
+    /// An element index outside the buffer.
+    Bounds(OutOfBounds),
+    /// A value that is not of the element type, or an operation the element type does not have
+    /// (the checker rules both out, so this is an internal error).
+    IllTyped,
+    /// `copy_from` and `add_from` need buffers of one length.
+    Length { dst: usize, src: usize },
+    /// A buffer of this many elements is over [`MAX_BYTES`] (or its length is negative).
+    TooLarge(usize),
+    /// The buffer is frozen (it is a `const`, or it came from a `Shared`).
+    Frozen,
+}
+
+/// A numeric buffer. See the module documentation for the layout contract.
+#[repr(C)]
+pub struct BufObj {
+    /// The first element: a block of `len * elem.size()` bytes, 8-aligned, owned by this object
+    /// and freed in `Drop`; dangling while `len` is 0.
+    ptr: Cell<*mut u8>,
+    /// The number of elements. Never changes for an owned buffer.
+    len: Cell<usize>,
+    elem: ElemKind,
+    /// Set for a `const` and for the copy a `Shared` hands out: every write is refused.
+    frozen: Cell<bool>,
+}
+
+/// Offset of the pointer to the first element.
+pub const PTR: usize = offset_of!(BufObj, ptr);
+/// Offset of the length, in elements (a `usize`).
+pub const LEN: usize = offset_of!(BufObj, len);
+/// Offset of the element kind (a `u8`: the number of [`ElemKind`]).
+pub const ELEM: usize = offset_of!(BufObj, elem);
+/// Offset of the frozen flag (a `bool`: one byte, 0 or 1).
+pub const FROZEN: usize = offset_of!(BufObj, frozen);
+/// The size of the object.
+pub const SIZE: usize = size_of::<BufObj>();
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(PTR == 0 && LEN == 8 && ELEM == 16 && FROZEN == 17);
+    assert!(size_of::<ElemKind>() == 1);
+};
+
+/// The layout of the block for `bytes` bytes. Only called for a non-zero size within the limit.
+#[inline]
+fn block(bytes: usize) -> Layout {
+    match Layout::from_size_align(bytes, ALIGN) {
+        Ok(layout) => layout,
+        Err(_) => unreachable!("a size within MAX_BYTES has a layout"),
+    }
+}
+
+impl BufObj {
+    /// A buffer of `len` zeroed elements.
+    pub fn zeroed(elem: ElemKind, len: usize) -> Result<Rc<BufObj>, BufError> {
+        len.checked_mul(elem.size())
+            .filter(|&b| b <= MAX_BYTES)
+            .ok_or(BufError::TooLarge(len))?;
+        Ok(BufObj::alloc(elem, len))
+    }
+
+    /// A buffer of `len` zeroed elements whose size is within [`MAX_BYTES`] already.
+    fn alloc(elem: ElemKind, len: usize) -> Rc<BufObj> {
+        let bytes = len * elem.size();
+        debug_assert!(bytes <= MAX_BYTES);
+        let ptr = if bytes == 0 {
+            NonNull::<u64>::dangling().as_ptr().cast::<u8>()
+        } else {
+            let layout = block(bytes);
+            // SAFETY: the layout has a non-zero size.
+            let p = unsafe { alloc_zeroed(layout) };
+            if p.is_null() {
+                handle_alloc_error(layout);
+            }
+            p
+        };
+        Rc::new(BufObj {
+            ptr: Cell::new(ptr),
+            len: Cell::new(len),
+            elem,
+            frozen: Cell::new(false),
+        })
+    }
+
+    /// The number of elements.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len.get()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len.get() == 0
+    }
+
+    /// The type of the elements.
+    #[inline]
+    pub fn elem(&self) -> ElemKind {
+        self.elem
+    }
+
+    /// The bytes the elements take.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        self.len.get() * self.elem.size()
+    }
+
+    /// Element `i` as a value: `f32` as `F32`, `float` as `Float`, and the integer types as
+    /// `Int`.
+    #[inline]
+    pub fn get(&self, i: i64) -> Result<Value, BufError> {
+        let len = self.len.get();
+        let Some(i) = usize::try_from(i).ok().filter(|&i| i < len) else {
+            return Err(BufError::Bounds(OutOfBounds { index: i, len }));
+        };
+        let p = self.ptr.get();
+        // SAFETY: `i < len`, so element `i` lies in the block, which holds `len` elements of
+        // `elem` at an 8-aligned start, so the read is in bounds and aligned. Every bit pattern
+        // is a value of these types, and the block was zeroed when it was made.
+        Ok(unsafe {
+            match self.elem {
+                ElemKind::F32 => Value::F32(p.cast::<f32>().add(i).read()),
+                ElemKind::F64 => Value::Float(p.cast::<f64>().add(i).read()),
+                ElemKind::I32 => Value::Int(i64::from(p.cast::<i32>().add(i).read())),
+                ElemKind::I64 => Value::Int(p.cast::<i64>().add(i).read()),
+                ElemKind::U8 => Value::Int(i64::from(p.add(i).read())),
+            }
+        })
+    }
+
+    /// Stores `v` (a value of the element type) as element `i`. An integer is narrowed to the
+    /// width of the element; the checker has already range-checked it by the type of the value.
+    #[inline]
+    pub fn set(&self, i: i64, v: &Value) -> Result<(), BufError> {
+        let len = self.len.get();
+        if self.frozen.get() {
+            return Err(BufError::Frozen);
+        }
+        let Some(i) = usize::try_from(i).ok().filter(|&i| i < len) else {
+            return Err(BufError::Bounds(OutOfBounds { index: i, len }));
+        };
+        let p = self.ptr.get();
+        // SAFETY: `i < len`, as in `get`: the element is in the block and aligned, and a write of
+        // a plain number into it is always valid.
+        unsafe {
+            match (self.elem, v) {
+                (ElemKind::F32, Value::F32(x)) => p.cast::<f32>().add(i).write(*x),
+                (ElemKind::F64, Value::Float(x)) => p.cast::<f64>().add(i).write(*x),
+                (ElemKind::I32, Value::Int(x)) => p.cast::<i32>().add(i).write(*x as i32),
+                (ElemKind::I64, Value::Int(x)) => p.cast::<i64>().add(i).write(*x),
+                (ElemKind::U8, Value::Int(x)) => p.add(i).write(*x as u8),
+                _ => return Err(BufError::IllTyped),
+            }
+        }
+        Ok(())
+    }
+
+    /// Every element becomes `v`, a value of the element type.
+    pub fn fill(&self, v: &Value) -> Result<(), BufError> {
+        self.writable()?;
+        let len = self.len.get();
+        let p = self.ptr.get();
+        // SAFETY: in every arm the loop visits the `len` elements of the block, each in bounds and
+        // aligned as in `get`.
+        unsafe {
+            match (self.elem, v) {
+                (ElemKind::F32, Value::F32(x)) => {
+                    let q = p.cast::<f32>();
+                    (0..len).for_each(|i| q.add(i).write(*x));
+                }
+                (ElemKind::F64, Value::Float(x)) => {
+                    let q = p.cast::<f64>();
+                    (0..len).for_each(|i| q.add(i).write(*x));
+                }
+                (ElemKind::I32, Value::Int(x)) => {
+                    let q = p.cast::<i32>();
+                    (0..len).for_each(|i| q.add(i).write(*x as i32));
+                }
+                (ElemKind::I64, Value::Int(x)) => {
+                    let q = p.cast::<i64>();
+                    (0..len).for_each(|i| q.add(i).write(*x));
+                }
+                (ElemKind::U8, Value::Int(x)) => ptr::write_bytes(p, *x as u8, len),
+                _ => return Err(BufError::IllTyped),
+            }
+        }
+        Ok(())
+    }
+
+    /// `self[i] = src[i]` for every `i`; the buffers must have one length and one element type.
+    /// The two may be the same buffer (then nothing changes), and the copy is a `memmove`.
+    pub fn copy_from(&self, src: &BufObj) -> Result<(), BufError> {
+        self.writable()?;
+        self.same_shape(src)?;
+        // SAFETY: both blocks hold `byte_len` bytes (same length and kind), and `ptr::copy`
+        // allows the ranges to overlap. A dangling pointer is fine for a count of 0.
+        unsafe { ptr::copy(src.ptr.get(), self.ptr.get(), self.byte_len()) };
+        Ok(())
+    }
+
+    /// `self[i] *= k` for every `i`, computed as a `float` and rounded back for an `f32` buffer.
+    /// Only the floating-point kinds have it.
+    pub fn scale(&self, k: f64) -> Result<(), BufError> {
+        self.writable()?;
+        let len = self.len.get();
+        let p = self.ptr.get();
+        // SAFETY: in both arms the block holds `len` elements, in bounds and aligned.
+        unsafe {
+            match self.elem {
+                ElemKind::F32 => {
+                    let q = p.cast::<f32>();
+                    for i in 0..len {
+                        let e = q.add(i);
+                        e.write((f64::from(e.read()) * k) as f32);
+                    }
+                }
+                ElemKind::F64 => {
+                    let q = p.cast::<f64>();
+                    for i in 0..len {
+                        let e = q.add(i);
+                        e.write(e.read() * k);
+                    }
+                }
+                _ => return Err(BufError::IllTyped),
+            }
+        }
+        Ok(())
+    }
+
+    /// `self[i] += src[i] * k` for every `i`, computed as a `float` and rounded back for an
+    /// `f32` buffer; same length and kind, floating point only. `src` may be `self`.
+    pub fn add_from(&self, src: &BufObj, k: f64) -> Result<(), BufError> {
+        self.writable()?;
+        self.same_shape(src)?;
+        let len = self.len.get();
+        let (d, s) = (self.ptr.get(), src.ptr.get());
+        // SAFETY: in both arms both blocks hold `len` elements, each in bounds and aligned. The
+        // source element is read before the destination one is written, one at a time, so a
+        // `src` that is `self` (or overlaps it) is read the way the loop sees it.
+        unsafe {
+            match self.elem {
+                ElemKind::F32 => {
+                    let (d, s) = (d.cast::<f32>(), s.cast::<f32>());
+                    for i in 0..len {
+                        let add = f64::from(s.add(i).read()) * k;
+                        let e = d.add(i);
+                        e.write((f64::from(e.read()) + add) as f32);
+                    }
+                }
+                ElemKind::F64 => {
+                    let (d, s) = (d.cast::<f64>(), s.cast::<f64>());
+                    for i in 0..len {
+                        let add = s.add(i).read() * k;
+                        let e = d.add(i);
+                        e.write(e.read() + add);
+                    }
+                }
+                _ => return Err(BufError::IllTyped),
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses every later write: the buffer is a `const`, or came from a `Shared`.
+    pub fn freeze(&self) {
+        self.frozen.set(true);
+    }
+
+    #[inline]
+    pub fn is_frozen(&self) -> bool {
+        self.frozen.get()
+    }
+
+    #[inline]
+    fn writable(&self) -> Result<(), BufError> {
+        if self.frozen.get() {
+            Err(BufError::Frozen)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// A new buffer with the same elements (not frozen).
+    pub fn duplicate(&self) -> Rc<BufObj> {
+        let copy = BufObj::alloc(self.elem, self.len.get());
+        // SAFETY: both blocks hold `byte_len` bytes and are different blocks.
+        unsafe {
+            ptr::copy_nonoverlapping(self.ptr.get(), copy.ptr.get(), self.byte_len());
+        }
+        copy
+    }
+
+    /// The elements as bytes in the machine's byte order, copied out (what a thread copy and the
+    /// tests read).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.byte_len()];
+        // SAFETY: the block holds `byte_len` bytes, and `out` is a different block of as many.
+        unsafe { ptr::copy_nonoverlapping(self.ptr.get(), out.as_mut_ptr(), out.len()) };
+        out
+    }
+
+    /// A buffer of `bytes.len() / elem.size()` elements read from `bytes` (the inverse of
+    /// [`BufObj::to_bytes`]); `None` when the length is not a whole number of elements.
+    pub fn from_bytes(elem: ElemKind, bytes: &[u8]) -> Option<Rc<BufObj>> {
+        if !bytes.len().is_multiple_of(elem.size()) {
+            return None;
+        }
+        let buf = BufObj::zeroed(elem, bytes.len() / elem.size()).ok()?;
+        // SAFETY: the new block holds `bytes.len()` bytes, and `bytes` is a different block.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), buf.ptr.get(), bytes.len()) };
+        Some(buf)
+    }
+
+    /// The two buffers have one element type and one length.
+    fn same_shape(&self, src: &BufObj) -> Result<(), BufError> {
+        if self.elem != src.elem {
+            return Err(BufError::IllTyped);
+        }
+        if self.len.get() != src.len.get() {
+            return Err(BufError::Length {
+                dst: self.len.get(),
+                src: src.len.get(),
+            });
+        }
+        Ok(())
+    }
+
+    /// `Buffer[f32](len 256)`, as `show` prints it.
+    pub fn describe(&self) -> String {
+        format!("Buffer[{}](len {})", self.elem.name(), self.len.get())
+    }
+}
+
+impl Drop for BufObj {
+    fn drop(&mut self) {
+        let bytes = self.byte_len();
+        if bytes != 0 {
+            // SAFETY: a non-empty block came from `alloc_zeroed` in `zeroed` with this layout
+            // (the size is `len * elem.size()`, which never changes, and the alignment 8), and is
+            // freed only here.
+            unsafe { dealloc(self.ptr.get(), block(bytes)) };
+        }
+    }
+}
+
+impl std::fmt::Debug for BufObj {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.describe())
+    }
+}
+
+#[cfg(test)]
+mod tests;

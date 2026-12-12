@@ -20,8 +20,8 @@ use crate::optres::{
 };
 use crate::suggest;
 use crate::types::{
-    BYTES_BUILDER_TYPE, CHANNEL_TYPE, COGROUP_TYPE, COROUTINE_TYPE, ERROR_TYPE, ITER, IntTy,
-    MUTEX_TYPE, RESULT_TYPE, SHARED_TYPE, SIGNAL_TYPE, STR_BUILDER_TYPE, TASK_TYPE, Ty,
+    BUFFER_TYPE, BYTES_BUILDER_TYPE, CHANNEL_TYPE, COGROUP_TYPE, COROUTINE_TYPE, ERROR_TYPE, ITER,
+    IntTy, MUTEX_TYPE, RESULT_TYPE, SHARED_TYPE, SIGNAL_TYPE, STR_BUILDER_TYPE, TASK_TYPE, Ty,
 };
 
 /// What a method needs of the element type beyond its signature.
@@ -624,6 +624,26 @@ fn bytes_builder_sig(name: &str) -> Option<Sig> {
     })
 }
 
+const BUFFER_METHODS: &[&str] = &["len", "fill", "copy_from", "scale", "add_from"];
+
+/// The signature of a method of `Buffer[T]` (real-time design §3.1). `scale` and `add_from` take a
+/// `float` factor, and only buffers of `f32` and `float` have them (the call checker says so).
+fn buffer_sig(t: &Ty, name: &str) -> Option<Sig> {
+    let this = Ty::Adt(BUFFER_TYPE, vec![t.clone()]);
+    Some(match name {
+        "len" => sig(Builtin::BufLen, vec![], Ty::INT),
+        "fill" => sig(Builtin::BufFill, vec![("value", t.clone())], Ty::Unit),
+        "copy_from" => sig(Builtin::BufCopyFrom, vec![("src", this)], Ty::Unit),
+        "scale" => sig(Builtin::BufScale, vec![("k", Ty::Float)], Ty::Unit),
+        "add_from" => sig(
+            Builtin::BufAddFrom,
+            vec![("src", this), ("k", Ty::Float)],
+            Ty::Unit,
+        ),
+        _ => return None,
+    })
+}
+
 fn str_builder_sig(name: &str) -> Option<Sig> {
     Some(match name {
         "push" => sig(Builtin::StrBuilderPush, vec![("s", Ty::Str)], Ty::Unit),
@@ -956,6 +976,7 @@ pub(crate) fn builtin_method_exists(ty: &Ty, name: &str) -> bool {
         Ty::Adt(MUTEX_TYPE, a) if a.len() == 1 => mutex_sig(&a[0], name, &mut fresh).is_some(),
         Ty::Adt(STR_BUILDER_TYPE, _) => name == "write" || str_builder_sig(name).is_some(),
         Ty::Adt(BYTES_BUILDER_TYPE, _) => bytes_builder_sig(name).is_some(),
+        Ty::Adt(BUFFER_TYPE, a) if a.len() == 1 => buffer_sig(&a[0], name).is_some(),
         _ => false,
     }
 }
@@ -1027,6 +1048,10 @@ pub(crate) fn builtin_methods(ty: &Ty) -> Vec<crate::members::MethodSig> {
         Ty::Adt(BYTES_BUILDER_TYPE, _) => BYTES_BUILDER_METHODS
             .iter()
             .map(|n| (*n, bytes_builder_sig(n)))
+            .collect(),
+        Ty::Adt(BUFFER_TYPE, a) if a.len() == 1 => BUFFER_METHODS
+            .iter()
+            .map(|n| (*n, buffer_sig(&a[0], n)))
             .collect(),
         _ => Vec::new(),
     };
@@ -1141,6 +1166,9 @@ impl FnCtx<'_, '_> {
             Ty::Adt(BYTES_BUILDER_TYPE, _) => {
                 (bytes_builder_sig(&name.name), BYTES_BUILDER_METHODS)
             }
+            Ty::Adt(BUFFER_TYPE, a) if a.len() == 1 => {
+                (buffer_sig(&a[0], &name.name), BUFFER_METHODS)
+            }
             _ => return Err(recv),
         };
         // The hidden helpers of the prelude are no methods of a program's lists.
@@ -1175,6 +1203,25 @@ impl FnCtx<'_, '_> {
             self.ck.report(diag.with_hint(hint));
             return Ok(self.error_expr(span));
         };
+        if matches!(sig.op, Builtin::BufScale | Builtin::BufAddFrom)
+            && let Ty::Adt(BUFFER_TYPE, a) = &recv_ty
+            && let Some(elem) = a.first()
+            && !matches!(elem, Ty::F32 | Ty::Float)
+        {
+            self.check_args_loosely(args);
+            let shown = self.show(&recv_ty);
+            self.ck.report(
+                Diagnostic::error(
+                    format!(
+                        "`{}` works on buffers of `f32` or `float`, not `{shown}`",
+                        name.name
+                    ),
+                    name.span,
+                )
+                .with_hint("it multiplies by a `float`: write a loop for an integer buffer"),
+            );
+            return Ok(self.error_expr_typed(span, sig.ret));
+        }
         if let Need::Eq(elem) = &sig.need
             && !self.supports_eq(elem)
         {
@@ -1591,6 +1638,10 @@ fn changes_receiver(op: Builtin) -> bool {
             | Builtin::BytesBuilderPushBytes
             | Builtin::BytesBuilderPushStr
             | Builtin::BytesBuilderClear
+            | Builtin::BufFill
+            | Builtin::BufCopyFrom
+            | Builtin::BufScale
+            | Builtin::BufAddFrom
     )
 }
 

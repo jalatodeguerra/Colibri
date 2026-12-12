@@ -1337,6 +1337,7 @@ impl Machine {
             Value::Cell(c) => self.type_name(&c.get()),
             Value::Range(_) => "range".into(),
             Value::Iter(_) => "iterator".into(),
+            Value::Buf(b) => format!("Buffer[{}]", b.elem().name()),
         }
     }
 
@@ -1524,6 +1525,7 @@ impl Machine {
                 );
             }
             Value::Iter(_) => out.push_str("<iterator>"),
+            Value::Buf(b) => out.push_str(&b.describe()),
         }
     }
 

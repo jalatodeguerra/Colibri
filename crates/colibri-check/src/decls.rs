@@ -35,6 +35,7 @@ const PRELUDE_CLASSES: &[&str] = &[
     "Channel",
     "Shared",
     "Mutex",
+    "Buffer",
 ];
 
 /// The prelude classes of thread tasks.

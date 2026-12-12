@@ -71,6 +71,7 @@ impl Rebuild<'_> {
                 Value::Map(m) => m.freeze(),
                 Value::Set(s) => s.freeze(),
                 Value::Obj(o) => o.freeze(),
+                Value::Buf(b) => b.freeze(),
                 _ => {}
             }
         }
@@ -117,6 +118,15 @@ impl Rebuild<'_> {
             Portable::ByteBuf { id, bytes } => {
                 self.charge(bytes.len())?;
                 let v = Value::ByteBuf(Rc::new(RefCell::new(bytes.to_vec())));
+                self.built.insert(*id, v.clone());
+                v
+            }
+            Portable::Buf { id, elem, bytes } => {
+                self.charge(bytes.len())?;
+                let Some(buf) = BufObj::from_bytes(*elem, bytes) else {
+                    return Err(RebuildError::Malformed);
+                };
+                let v = Value::Buf(buf);
                 self.built.insert(*id, v.clone());
                 v
             }

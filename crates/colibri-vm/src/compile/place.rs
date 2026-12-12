@@ -5,7 +5,8 @@ use std::rc::Rc;
 
 use colibri_check::hir::ArithOp;
 use colibri_check::hir::{
-    Anchor, BinOp, Expr, ExprKind, Lit, Num, Place, Storage, UserOp, ValueProj,
+    Anchor, Arg, BinOp, Callee, Expr, ExprKind, Intrinsic, Lit, Num, Place, Storage, UserOp,
+    ValueProj,
 };
 use colibri_check::types::IntTy;
 use colibri_syntax::Span;
@@ -110,6 +111,16 @@ impl FnCompiler<'_> {
                     name: Rc::from(text.as_str()),
                 }
             }
+            Anchor::BufElem(buf, index) => {
+                let b = self.anchor_operand(buf, writes_locals(index) || rhs_writes);
+                let i = self.operand(index, rhs_writes);
+                Resolved {
+                    kind: AnchorKind::Buf,
+                    a: b,
+                    b: i,
+                    name,
+                }
+            }
             Anchor::MapEntry(map, key, text) => {
                 let m = self.anchor_operand(map, writes_locals(key) || rhs_writes);
                 let k = self.operand(key, rhs_writes);
@@ -158,6 +169,14 @@ impl FnCompiler<'_> {
                 let op = Op::ListGetAt {
                     d,
                     l: res.a,
+                    i: res.b,
+                };
+                self.emit(op, span);
+            }
+            AnchorKind::Buf if path.is_empty() => {
+                let op = Op::BufGet {
+                    d,
+                    b: res.a,
                     i: res.b,
                 };
                 self.emit(op, span);
@@ -220,6 +239,13 @@ impl FnCompiler<'_> {
         } else if guarded && path.is_empty() && res.kind == AnchorKind::Elem {
             let op = Op::ListSetAt {
                 l: res.a,
+                i: res.b,
+                v,
+            };
+            self.emit(op, span);
+        } else if path.is_empty() && res.kind == AnchorKind::Buf {
+            let op = Op::BufSet {
+                b: res.a,
                 i: res.b,
                 v,
             };
@@ -342,7 +368,7 @@ impl FnCompiler<'_> {
                     self.free_moved(t);
                 }
             }
-            Anchor::ListElem(..) | Anchor::MapEntry(..) => {
+            Anchor::ListElem(..) | Anchor::MapEntry(..) | Anchor::BufElem(..) => {
                 let res = self.resolve_anchor(place, false, span);
                 self.emit_place_get(&res, &place.path, dst, span);
             }
@@ -365,6 +391,9 @@ impl FnCompiler<'_> {
         if let Some(fused) = self.field_update(place, op, rhs, span) {
             return fused;
         }
+        if let Some(fused) = self.buf_store_narrowed(place, op, rhs, span) {
+            return fused;
+        }
         // Everything else: the anchor's operands once, then the right-hand side, then the old
         // value for `op=`, then a guarded write.
         let res = self.resolve_anchor(place, writes_locals(rhs), span);
@@ -379,6 +408,45 @@ impl FnCompiler<'_> {
         self.emit_place_set(&res, &place.path, new, true, span);
         self.free_moved(new);
         self.note_release(&place.ty);
+    }
+
+    /// `b[i] = f32(x)` for an `f32` buffer and a `float` `x`: the conversion and the store are one
+    /// instruction, `BufSetN`. `None` for any other statement.
+    fn buf_store_narrowed(
+        &mut self,
+        place: &Place,
+        op: Option<BinOp>,
+        rhs: &Expr,
+        span: Span,
+    ) -> Option<()> {
+        if op.is_some() || !matches!(place.anchor, Anchor::BufElem(..)) {
+            return None;
+        }
+        let ExprKind::Call(call) = &rhs.kind else {
+            return None;
+        };
+        let convert = Callee::Intrinsic(Intrinsic::Convert {
+            from: Num::Float,
+            to: Num::F32,
+        });
+        let [Arg::Value(x)] = call.args.as_slice() else {
+            return None;
+        };
+        if call.callee != convert {
+            return None;
+        }
+        let res = self.resolve_anchor(place, writes_locals(rhs), span);
+        let v = self.operand(x, false);
+        self.emit(
+            Op::BufSetN {
+                b: res.a,
+                i: res.b,
+                v,
+            },
+            span,
+        );
+        self.free(v, span);
+        Some(())
     }
 
     /// `l.f op= rhs` on a plain local that holds a struct, where the field is an `int` or a

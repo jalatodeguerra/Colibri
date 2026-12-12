@@ -366,6 +366,8 @@ fn feed(
                 .for_each(|x| feed(x, h, depth + 1, nodes, host));
         }
         Value::Obj(rc) => (Rc::as_ptr(rc) as usize).hash(h),
+        // Equal by identity, like an object.
+        Value::Buf(b) => (Rc::as_ptr(b) as usize).hash(h),
         Value::SomeObj(_) => unreachable!("unsugared above"),
         Value::Host(r) => match host(v) {
             Some(own) => own.hash(h),

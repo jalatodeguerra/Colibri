@@ -670,6 +670,39 @@ pub enum Op {
         k: Reg,
         v: Reg,
     },
+    /// `d = b[i]` for the `Buffer` in `b` and the integer in `i`: the element as a scalar of its
+    /// type (`f32` as an `f32`, `float` as a `float`, `i32`, `int` and `u8` as an `int`), a panic
+    /// when `i` is out of range.
+    BufGet {
+        d: Reg,
+        b: Reg,
+        i: Reg,
+    },
+    /// `BufGet` of an `f32` buffer followed by the widening to `float`: `d = float(b[i])`.
+    BufGetW {
+        d: Reg,
+        b: Reg,
+        i: Reg,
+    },
+    /// `b[i] = v` where `v` is a scalar of the element type; a panic when `i` is out of range or
+    /// the buffer is frozen.
+    BufSet {
+        b: Reg,
+        i: Reg,
+        v: Reg,
+    },
+    /// `b[i] = f32(v)` for an `f32` buffer and a `float` register `v`: `BufSet` with the
+    /// narrowing fused.
+    BufSetN {
+        b: Reg,
+        i: Reg,
+        v: Reg,
+    },
+    /// `d = b.len()` for a `Buffer`.
+    BufLen {
+        d: Reg,
+        b: Reg,
+    },
     /// `l.<path of the site> = take(s)` on a local that is a plain slot: the struct or tuple is
     /// made unique along the path, the old part is released.
     SetPath {
@@ -1165,6 +1198,11 @@ impl Op {
             | Op::Unhold
             | Op::ListGetAt { .. }
             | Op::ListSetAt { .. }
+            | Op::BufGet { .. }
+            | Op::BufGetW { .. }
+            | Op::BufSet { .. }
+            | Op::BufSetN { .. }
+            | Op::BufLen { .. }
             | Op::MapGetAt { .. }
             | Op::MapSetAt { .. }
             | Op::SetPath { .. }

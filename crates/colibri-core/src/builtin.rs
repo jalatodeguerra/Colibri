@@ -164,6 +164,10 @@ pub fn work_of(op: Builtin, recv: Option<&Value>) -> Option<usize> {
             | B::StrGraphemes
             | B::StrStripAnsi
             | B::StrTruncateWidth
+            | B::BufFill
+            | B::BufCopyFrom
+            | B::BufScale
+            | B::BufAddFrom
     );
     if !walks {
         return None;
@@ -178,6 +182,10 @@ pub fn work_of(op: Builtin, recv: Option<&Value>) -> Option<usize> {
         Value::Bytes(b) => bytes_steps(b.len()),
         Value::Map(m) => m.len(),
         Value::Set(s) => s.len(),
+        // A clone charges the bytes it copies as it goes (`Cloner`); the bulk operations charge
+        // them here, as for a string.
+        Value::Buf(_) if op == B::Clone => return None,
+        Value::Buf(b) => bytes_steps(b.byte_len()),
         // A range too long for `to_list` panics there, so the charge stops at the limit
         // (a saturated length would otherwise exhaust the budget first).
         // Making an iterator over a range is O(1): what it yields is charged as it is
@@ -416,6 +424,12 @@ pub trait Builtins: Engine {
             | Builtin::BytesBuilderIsEmpty
             | Builtin::BytesBuilderClear
             | Builtin::BytesBuilderToBytes => return self.bytes_builder_op(fiber, op, args, span),
+            Builtin::BufNew
+            | Builtin::BufLen
+            | Builtin::BufFill
+            | Builtin::BufCopyFrom
+            | Builtin::BufScale
+            | Builtin::BufAddFrom => return self.buf_op(fiber, op, args, span),
             Builtin::SetNew => Value::Set(SetObj::new(OrderedMap::new())),
             Builtin::SetFromList => {
                 let Some(list) = list_of(&recv) else {

@@ -46,6 +46,7 @@ pub fn show<'v>(types: &[TypeDef], v: &'v Value) -> Cow<'v, str> {
         Value::Str(s) => Cow::Borrowed(s),
         Value::Bytes(b) => Cow::Owned(show_bytes(b)),
         Value::ByteBuf(_) => Cow::Borrowed("<buffer>"),
+        Value::Buf(b) => Cow::Owned(b.describe()),
         Value::Struct(_)
         | Value::Tuple(_)
         | Value::Enum(_)

@@ -578,6 +578,18 @@ impl FnCompiler<'_> {
                     self.free(d, span);
                 }
             }
+            Builtin::BufLen if args.len() == 1 => {
+                let d = match dst {
+                    Some(d) => d,
+                    None => self.alloc_for(&Ty::INT),
+                };
+                let b = self.anchor_operand(args[0], false);
+                self.emit(Op::BufLen { d, b }, span);
+                self.free(b, span);
+                if dst.is_none() {
+                    self.free(d, span);
+                }
+            }
             Builtin::StrStartsWith if args.len() == 2 => {
                 let d = match dst {
                     Some(d) => d,
