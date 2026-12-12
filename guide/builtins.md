@@ -14,6 +14,7 @@ An optional result, `T?`, is `none` when there is nothing to return.
 - [`Set[T]`](#sett)
 - [Ranges](#ranges)
 - [`Bytes` and `BytesBuilder`](#bytes-and-bytesbuilder)
+- [`Buffer[T]`](#buffert)
 - [Optionals, `Result` and `Error`](#optionals-result-and-error)
 - [`Coroutine`, `CoGroup` and `Signal`](#coroutine-cogroup-and-signal)
 - [`Task`](#task)
@@ -40,7 +41,7 @@ An optional result, `T?`, is `none` when there is nothing to return.
 | `int(x)`, `float(x)`, `u8(x)`, `i32(x)`, `f32(x)`, ... | convert between number types |
 | `wait(seconds)` | pause the coroutine, or the program when called in `main` |
 | `wait_real(seconds)`, `wait_until(condition)`, `wait_for(signal)` | pause a coroutine; they panic when not called from a coroutine started with `go`, `main` included |
-| `Map[K, V]()`, `Set[T]()`, `StrBuilder()`, `BytesBuilder()`, `Bytes(list)`, `CoGroup()`, `Signal()` | make a value of a built-in type |
+| `Map[K, V]()`, `Set[T]()`, `Buffer[T](n)`, `StrBuilder()`, `BytesBuilder()`, `Bytes(list)`, `CoGroup()`, `Signal()` | make a value of a built-in type |
 
 A function of your own at the top level with the name `assert_ne`, `assert_ok`, `assert_err`, `assert_panics`, `assert_near`, `compare` or `error` takes the place of that one in your program (there is no "defined more than once" error). `print`, `panic`, `assert`, `assert_eq`, `wait`, `wait_until`, `wait_real` and `wait_for` cannot be redefined.
 
@@ -669,6 +670,64 @@ some(1)
 b"\xcahihi\xff"
 some(4)
 some(8)
+```
+
+## `Buffer[T]`
+
+`Buffer[T](n)` is a block of `n` numbers that all have the same type, set to zero, and it never
+grows or shrinks. `T` is `f32`, `float`, `i32`, `int` or `u8`. A buffer is a reference type, like a
+class: `let c = b` is the same buffer, and `b.clone()` is a copy. It is made once, and reading and
+writing its elements allocates nothing, which is what makes it the storage for code that must not
+allocate (audio, for example). `b == c` is true only for the same buffer, never for two buffers
+with equal contents. The name `Buffer` is reserved, like `Channel`.
+
+| Method or form | What it does |
+|----------------|--------------|
+| `Buffer[T](n)` | `n` elements, all zero; a negative `n`, or more than 1 GiB in all, panics |
+| `b.len() -> int` | the number of elements |
+| `b[i]` | the element; `i` outside `0..b.len()` panics with `index 9 out of bounds for Buffer[f32] of length 4` |
+| `b[i] = x`, `b[i] += x` | write an element; the value must have the element type |
+| `b.fill(x)` | set every element to `x` |
+| `b.copy_from(src)` | copy every element of `src`, a buffer of the same type and the same length (panics if the lengths differ); `b.copy_from(b)` does nothing |
+| `b.scale(k)` | multiply every element by the `float` `k` (`Buffer[f32]` and `Buffer[float]` only) |
+| `b.add_from(src, k)` | add `k * src[i]` to every `b[i]`, for buffers of the same length (`Buffer[f32]` and `Buffer[float]` only; `src` may be `b`) |
+
+An element of a `Buffer[i32]` or `Buffer[u8]` reads as an `int`, and one of a `Buffer[f32]` reads as
+an `f32` that widens to a `float` where a `float` is wanted. A store does not narrow by itself: write
+`b[i] = f32(x)`, `b[i] = i32(n)` or `b[i] = u8(n)` (a number that does not fit panics, as it does
+everywhere). A number written as a literal takes the type of the element. A buffer is not
+iterable: loop over `0..b.len()`. `Buffer[T]` can be a field, a list element or a value in a `Map`.
+Sent through a `Channel` (with `.clone()`) or captured by `task.run`, it is copied; `Shared` and `const`
+freeze it, and a write to a frozen buffer is refused.
+
+```colibri
+fn main() {
+    let a = Buffer[float](4)
+    let b = Buffer[f32](4)
+    for i in 0..a.len() {
+        a[i] = float(i) * 0.5
+        b[i] = f32(a[i] + 0.1)
+    }
+    let c = a.clone()
+    c.scale(2.0)
+    a.add_from(c, 0.5)
+    print(a[3])
+    print(b[3])
+    let n = Buffer[u8](2)
+    n[0] = u8(200)
+    n[1] = 100
+    print(n[0] + n[1])
+    print(n)
+    print(a == c)
+}
+```
+
+```output
+3.0
+1.6
+300
+Buffer[u8](len 2)
+false
 ```
 
 ## Optionals, `Result` and `Error`

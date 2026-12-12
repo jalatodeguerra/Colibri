@@ -1,0 +1,7 @@
+fn main() {
+    let b = Buffer[u8](1)
+    let n = 300
+    b[0] = u8(n)
+}
+
+// panic: value 300 does not fit in `u8`

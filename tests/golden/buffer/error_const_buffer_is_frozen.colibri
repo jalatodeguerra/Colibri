@@ -1,0 +1,5 @@
+const B = Buffer[float](2)
+
+fn main() {
+    B[0] = 1.0 // error: because `B` is a constant
+}

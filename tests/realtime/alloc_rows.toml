@@ -33,7 +33,7 @@
 #   source  Colibri code appended to `prelude` below. It defines `fn row()`, which takes and
 #           returns nothing and loops 100 times where a loop makes the form repeat.
 #
-# Not here, because the construct does not exist yet: `Buffer`, `Slice`, `SliceMut` and their
+# Not here, because the construct does not exist yet: `Slice`, `SliceMut` and their
 # coercions (M1), `Atomic`, `Ring` and the buffer swap (M1, M2), `Intrinsic::Math` (design
 # section 4: today `math.sin` and the others are host functions of the `math` module, so their
 # rows are host calls), realtime host functions that return a `Slice` or an existing handle, and
@@ -74,6 +74,8 @@ impl Tick for Gain2 {
     fn tick(self, x: float) -> float => x + self.g
 }
 
+class BufHolder { b: Buffer[float] }
+
 class Holder {
     st: St
     xs: List[float]
@@ -97,6 +99,13 @@ let mut F: f32 = 1.5
 let mut CALLS = 0
 let gain = Gain {}
 let counts = Map[int, int]()
+let buf = Buffer[float](64)
+let bh = BufHolder { b: Buffer[float](8) }
+let bl = [Buffer[float](8)]
+let buf2 = Buffer[float](64)
+let bf = Buffer[f32](64)
+let bi = Buffer[i32](64)
+let bu = Buffer[u8](64)
 let h = Holder {
     st: St { x: 0.0, y: 0.0 },
     xs: [1.0, 2.0, 3.0],
@@ -597,6 +606,78 @@ fn row() {
 }
 '''
 
+[[row]]
+id = "buffer_index_read_write_len"
+form = "Buffer[T]: element read, element write, len"
+status = "ok"
+native = "declined"
+source = '''
+fn row() {
+    let mut s = 0.0
+    for i in 0..buf.len() {
+        buf[i] = float(i) * 0.5
+        s += buf[i]
+        buf[i] += 1.0
+    }
+    h.v = s
+}
+'''
+
+[[row]]
+id = "buffer_narrow_element_types"
+form = "Buffer[f32], Buffer[i32], Buffer[u8]: element read and write"
+status = "ok"
+native = "declined"
+source = '''
+fn row() {
+    let mut s = 0.0
+    let mut n = 0
+    for i in 0..64 {
+        bf[i] = f32(float(i) * 0.25)
+        bi[i] = i32(i * 3)
+        bu[i] = u8(i)
+        s += bf[i]
+        n += bi[i] + bu[i]
+    }
+    h.v = s
+    G = n
+}
+'''
+
+[[row]]
+id = "buffer_bulk_operations"
+form = "Buffer[T]: fill, copy_from, scale, add_from"
+status = "ok"
+native = "declined"
+source = '''
+fn row() {
+    for i in 0..100 {
+        buf.fill(1.0)
+        buf2.copy_from(buf)
+        buf.scale(0.5)
+        buf2.add_from(buf, 2.0)
+        buf.add_from(buf, 1.0)
+        bf.fill(f32(0.5))
+        bi.copy_from(bi)
+    }
+    h.v = buf2[0]
+}
+'''
+
+[[row]]
+id = "buffer_in_a_field_and_a_list"
+form = "Buffer[T] reached through a class field and a list element"
+status = "ok"
+native = "declined"
+source = '''
+fn row() {
+    for i in 0..100 {
+        bh.b[i % 8] = 1.0
+        bl[0][i % 8] += bh.b[0]
+    }
+}
+'''
+
 # ---------------------------------------------------------------------------------------------
 # Forms that allocate today, and the fix that turns them to "ok" (M0-a is the PR that makes
 # assert, compare, unit variants, the none of checked_* and place holds allocation-free).
@@ -986,3 +1067,18 @@ fn row() {
     G = n
 }
 '''
+
+[[row]]
+id = "buffer_new"
+form = "Buffer[T](n): the allocation of a buffer (made outside the real-time path)"
+status = "refused"
+native = "declined"
+source = '''
+fn row() {
+    for i in 0..100 {
+        let b = Buffer[float](16)
+        G = b.len()
+    }
+}
+'''
+

@@ -1,0 +1,25 @@
+fn main() {
+    let b = Buffer[float](4)
+    print(b.len())
+    print(b[0])
+    b[0] = 1.5
+    b[3] = -2.25
+    b[1] = b[0] * 2.0
+    b[2] += 0.5
+    print(b[0])
+    print(b[1])
+    print(b[2])
+    print(b[3])
+    print(b)
+    let empty = Buffer[float](0)
+    print(empty.len())
+}
+
+// expect: 4
+// expect: 0.0
+// expect: 1.5
+// expect: 3.0
+// expect: 0.5
+// expect: -2.25
+// expect: Buffer[float](len 4)
+// expect: 0

@@ -1,0 +1,10 @@
+fn main() {
+    let b = Buffer[int](3)
+    b[0] = 9000000000
+    b[1] = b[0] + 1
+    print(b[1])
+    print(b[2])
+}
+
+// expect: 9000000001
+// expect: 0

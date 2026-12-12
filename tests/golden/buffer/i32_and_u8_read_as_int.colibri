@@ -1,0 +1,21 @@
+fn main() {
+    let a = Buffer[i32](3)
+    a[0] = i32(-7)
+    a[1] = 2147483647
+    let n: int = a[0] + a[1]
+    print(n)
+    print(a[2])
+    let u = Buffer[u8](3)
+    u[0] = u8(200)
+    u[1] = 255
+    let s: int = u[0] + u[1]
+    print(s)
+    print(u)
+    print(a)
+}
+
+// expect: 2147483640
+// expect: 0
+// expect: 455
+// expect: Buffer[u8](len 3)
+// expect: Buffer[i32](len 3)

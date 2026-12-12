@@ -1,0 +1,4 @@
+fn main() {
+    let b = Buffer[str](2) // error: a `Buffer` cannot hold `str`
+    print(b.len())
+}

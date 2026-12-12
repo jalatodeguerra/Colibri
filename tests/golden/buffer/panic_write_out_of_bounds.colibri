@@ -1,0 +1,6 @@
+fn main() {
+    let b = Buffer[i32](2)
+    b[2] = i32(1)
+}
+
+// panic: index 2 out of bounds for Buffer[i32] of length 2

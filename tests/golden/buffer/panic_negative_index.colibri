@@ -1,0 +1,7 @@
+fn main() {
+    let b = Buffer[u8](2)
+    let i = -1
+    print(b[i])
+}
+
+// panic: index -1 out of bounds for Buffer[u8] of length 2

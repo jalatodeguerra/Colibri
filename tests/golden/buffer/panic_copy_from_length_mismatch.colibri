@@ -1,0 +1,7 @@
+fn main() {
+    let a = Buffer[float](3)
+    let b = Buffer[float](4)
+    a.copy_from(b)
+}
+
+// panic: the buffers must have the same length: this one has 3 elements and the other 4

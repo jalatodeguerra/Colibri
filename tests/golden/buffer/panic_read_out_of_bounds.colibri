@@ -1,0 +1,8 @@
+fn main() {
+    let b = Buffer[float](4)
+    print(b[3])
+    print(b[4])
+}
+
+// expect: 0.0
+// panic: index 4 out of bounds for Buffer[float] of length 4

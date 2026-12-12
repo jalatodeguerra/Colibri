@@ -1,0 +1,15 @@
+fn main() {
+    let b = Buffer[f32](2)
+    b[0] = f32(0.1)
+    let x: float = b[0]
+    print(x == 0.1)
+    print(x == float(f32(0.1)))
+    b[1] = 0.5
+    print(b[1] + 1.0)
+    print(b)
+}
+
+// expect: false
+// expect: true
+// expect: 1.5
+// expect: Buffer[f32](len 2)

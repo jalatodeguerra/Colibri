@@ -1,0 +1,7 @@
+fn main() {
+    let n = -3
+    let b = Buffer[float](n)
+    print(b.len())
+}
+
+// panic: a `Buffer` needs a length that is not negative, found -3

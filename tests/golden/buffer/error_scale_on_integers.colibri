@@ -1,0 +1,4 @@
+fn main() {
+    let b = Buffer[int](2)
+    b.scale(2.0) // error: `scale` works on buffers of `f32` or `float`, not `Buffer[int]`
+}

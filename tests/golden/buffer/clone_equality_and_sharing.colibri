@@ -1,0 +1,36 @@
+class Holder { b: Buffer[float] }
+
+fn bump(b: Buffer[float]) { b[0] += 1.0 }
+
+fn main() {
+    let a = Buffer[float](2)
+    let alias = a
+    let copy = a.clone()
+    alias[0] = 5.0
+    print(a[0])
+    print(copy[0])
+    print(a == alias)
+    print(a == copy)
+    bump(a)
+    print(alias[0])
+    let h = Holder { b: a }
+    h.b[1] = 8.0
+    print(a[1])
+    let h2 = h.clone()
+    h2.b[1] = 1.0
+    print(a[1])
+    let xs = [a, copy]
+    xs[1][0] = 7.0
+    print(copy[0])
+    print(xs)
+}
+
+// expect: 5.0
+// expect: 0.0
+// expect: true
+// expect: false
+// expect: 6.0
+// expect: 8.0
+// expect: 8.0
+// expect: 7.0
+// expect: [Buffer[float](len 2), Buffer[float](len 2)]
