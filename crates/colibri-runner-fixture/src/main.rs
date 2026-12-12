@@ -1,6 +1,7 @@
 //! A project runner built without cargo at test time: what a generated `src/main.rs` is, with one
 //! test binding (`import fixture`). The tests of the runner (and of the steps that delegate to
 //! one) run this binary instead of building a runner.
+#![forbid(unsafe_code)]
 
 use colibri_lang::bindings::Binding;
 use colibri_runtime as colibri;

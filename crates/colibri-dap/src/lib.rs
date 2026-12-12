@@ -7,6 +7,7 @@
 //! breakpoints, ending the session), and between the steps of a session (initialize, launch,
 //! configurationDone). Everything the program prints goes out as `output` events, so nothing
 //! but protocol messages is written to the adapter's standard output.
+#![forbid(unsafe_code)]
 
 mod frame;
 mod path;

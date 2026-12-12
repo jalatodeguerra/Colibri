@@ -1,3 +1,5 @@
+// `Recv` is an `unsafe trait`: the reader takes the bytes it says it wrote.
+#![allow(unsafe_code)]
 use std::io;
 use std::mem::MaybeUninit;
 use std::net::TcpStream;
@@ -52,8 +54,10 @@ pub(super) struct Reader {
 /// # Safety
 ///
 /// An implementation must have written (initialised) the first `n` bytes of `buf` when it
-/// returns `Ok(n)`, and must not return an `n` above `buf.len()`: `Reader::read_from` takes those
-/// bytes as part of its data without looking.
+/// returns `Ok(n)` with `n <= buf.len()`: `Reader::read_from` takes those bytes as part of its
+/// data without looking. An `n` above `buf.len()` is a bug but not undefined behaviour:
+/// `read_from` panics on it in every build, before it uses it. (The trait is private to `net`;
+/// its implementations are the socket, the connection, which may be TLS, and the tests' sources.)
 pub(super) unsafe trait Recv {
     /// Writes up to `buf.len()` bytes at the start of `buf` and returns how many; the bytes
     /// after those are not touched.

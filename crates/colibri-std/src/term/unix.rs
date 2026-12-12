@@ -1,6 +1,9 @@
 //! The terminal on Unix: `isatty`, the size, the termios mode, SIGWINCH, and job control (SIGTSTP
 //! and SIGCONT).
 
+// Unsafe by nature: termios, signals and descriptors, each block says why it is sound.
+#![allow(unsafe_code)]
+
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -205,20 +208,18 @@ static WATCH: Mutex<Watch> = Mutex::new(Watch {
 fn start_thread() -> bool {
     static STARTED: OnceLock<bool> = OnceLock::new();
     *STARTED.get_or_init(|| {
-        let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: `fds` has room for the two descriptors `pipe` writes.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        let Ok(fds) = crate::fdutil::cloexec_pipe() else {
             return false;
-        }
+        };
         let [read_fd, write_fd] = fds;
-        // SAFETY: both are descriptors this function just made.
-        unsafe {
-            for fd in fds {
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        // A full pipe must not block the handler.
+        if crate::fdutil::set_nonblocking(write_fd).is_err() {
+            // SAFETY: both descriptors are this function's and are not used again.
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
             }
-            // A full pipe must not block the handler.
-            let flags = libc::fcntl(write_fd, libc::F_GETFL);
-            libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            return false;
         }
         PIPE_WRITE.store(write_fd, Ordering::Relaxed);
         std::thread::Builder::new()

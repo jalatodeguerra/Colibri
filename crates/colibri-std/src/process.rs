@@ -29,6 +29,9 @@
 //! text a program writes is passed on unchanged, so what `cmd` writes ends its lines with
 //! `\r\n`.
 
+// Unsafe by nature: process groups, signals, `waitid`, `pre_exec` and the console handler.
+#![allow(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -1514,7 +1517,9 @@ impl Child {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn peek_status(pid: u32) -> Option<i64> {
     // SAFETY: `info` is a plain out-parameter that is only written; `pid` is our child, which
-    // has not been collected (so the number is still ours).
+    // has not been collected (so the number is still ours). It is zeroed first on purpose: with
+    // `WNOHANG` and nothing to report `waitid` returns 0 and may leave it as it was, and a zero
+    // `si_code` is the `_ => None` below.
     unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
         let r = libc::waitid(
@@ -2133,6 +2138,14 @@ mod terminal_hold {
 
     impl TerminalHold {
         pub(super) fn new() -> TerminalHold {
+            // Where this process hands its signals to the program (`colibri run`), the handler
+            // of `os.interrupted()` is in place before the first hold, so that it is what the
+            // hold saves and puts back. Installed while a hold is up (another thread's), it would
+            // see the hold's `SIG_IGN`, take it for a signal ignored from the start and install
+            // nothing, and the program's channel would never get a signal.
+            if crate::signals::owned() {
+                crate::signals::ensure_installed();
+            }
             // The input is paused before the program starts, and the interrupts are ignored
             // before it, so that no Ctrl-C comes between the start and the hold.
             TerminalHold {
@@ -2278,6 +2291,54 @@ mod terminal_hold {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program that asks for its signals (`os.interrupted()`) while another thread holds the
+    /// terminal for a program still gets them after the hold: the hold puts back the handler,
+    /// which is installed before it (it took the hold's `SIG_IGN` for a signal ignored from the
+    /// start, installed nothing, and the hold put back the default action). The signal state is
+    /// the process's, so the test runs in a process of its own; no signal is sent.
+    #[cfg(unix)]
+    #[test]
+    fn a_hold_does_not_hide_the_signal_handler_from_a_program_that_asks_meanwhile() {
+        const CHILD: &str = "COLIBRI_TEST_HOLD_CHILD";
+        const NAME: &str = "process::tests::a_hold_does_not_hide_the_signal_handler_from_a_program_that_asks_meanwhile";
+        if std::env::var_os(CHILD).is_none() {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .stdin(Stdio::null())
+                .output()
+                .expect("the test binary runs");
+            let text = String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{text}");
+            assert!(text.contains("1 passed"), "the test did not run: {text}");
+            return;
+        }
+        fn sigint_action() -> libc::sighandler_t {
+            // SAFETY: only reads the action into a zeroed `sigaction`.
+            unsafe {
+                let mut now: libc::sigaction = std::mem::zeroed();
+                assert_eq!(libc::sigaction(libc::SIGINT, std::ptr::null(), &mut now), 0);
+                now.sa_sigaction
+            }
+        }
+        // As a program started from a shell: a test run as a background job starts with SIGINT
+        // ignored, which is the case `signals` leaves alone on purpose.
+        // SAFETY: the default action, in this process of its own, before any handler.
+        unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+        crate::signals::claim_process_signals();
+        let hold = terminal_hold::TerminalHold::new();
+        assert_eq!(sigint_action(), libc::SIG_IGN, "the hold ignores Ctrl-C");
+        let channel = crate::signals::subscribe().expect("the signals are handled");
+        drop(hold);
+        let after = sigint_action();
+        assert!(
+            after != libc::SIG_DFL && after != libc::SIG_IGN,
+            "after the hold, SIGINT has no handler: the program's channel would never get one"
+        );
+        drop(channel);
+    }
 
     #[test]
     fn a_fixed_environment_keeps_system_root_unless_it_sets_it() {

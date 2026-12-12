@@ -1341,6 +1341,7 @@ fn stopped_code(code: i32) -> bool {
 
 /// Ends cargo and what it started: the process group on Unix when it has one of its own
 /// (`own_group`), the process tree on Windows.
+#[allow(unsafe_code)] // `kill` of the process group of cargo
 fn end_build(child: &mut std::process::Child, own_group: bool) {
     #[cfg(unix)]
     if own_group {

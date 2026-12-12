@@ -172,6 +172,7 @@ pub(crate) fn host_offset(unix: i64) -> i64 {
 /// The imports of the web build (the module `env`), defined by the host page. `colibri-web`
 /// documents them next to the others.
 #[cfg(target_family = "wasm")]
+#[allow(unsafe_code)] // the imports: a call of a function the host page defines
 mod web {
     #[link(wasm_import_module = "env")]
     unsafe extern "C" {

@@ -247,6 +247,7 @@ impl RuntimeEngine for VmEngine {
         );
     }
 
+    #[allow(unsafe_code)]
     unsafe fn bind_extern(
         &mut self,
         id: HostFnId,

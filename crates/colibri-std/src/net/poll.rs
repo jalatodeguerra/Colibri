@@ -694,6 +694,7 @@ impl Poller {
     ///
     /// `source` and `cell` (its callback and clean-ups) must not own the `Poller`: see
     /// [`Cell::new`].
+    #[allow(unsafe_code)] // `Poller::add`: see the block
     pub(super) fn arm<S: Source>(
         &self,
         source: &Arc<S>,

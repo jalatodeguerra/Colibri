@@ -225,6 +225,7 @@ impl Drop for InputPause {
 }
 
 #[cfg(unix)]
+#[allow(unsafe_code)] // `poll`, `select`, `read` and `write` on standard input and the wake pipe
 mod sys {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -233,17 +234,17 @@ mod sys {
     fn wake_pipe() -> Option<(libc::c_int, libc::c_int)> {
         static PIPE: OnceLock<Option<(libc::c_int, libc::c_int)>> = OnceLock::new();
         *PIPE.get_or_init(|| {
-            let mut fds = [0 as libc::c_int; 2];
-            // SAFETY: `fds` has room for the two descriptors `pipe` writes.
-            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-                return None;
-            }
+            // Both ends non-blocking: the reader drains what is there, a wake-up never waits. Neither
+            // goes to a program that this process starts.
+            let fds = crate::fdutil::cloexec_pipe().ok()?;
             for fd in fds {
-                // SAFETY: descriptors this function just made.
-                unsafe {
-                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-                    let flags = libc::fcntl(fd, libc::F_GETFL);
-                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                if crate::fdutil::set_nonblocking(fd).is_err() {
+                    // SAFETY: both descriptors are this function's and are not used again.
+                    unsafe {
+                        libc::close(fds[0]);
+                        libc::close(fds[1]);
+                    }
+                    return None;
                 }
             }
             Some((fds[0], fds[1]))
@@ -657,6 +658,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
 }
 
 #[cfg(test)]
+#[allow(unsafe_code)] // `pipe`, `read`, `write` and `close` on the wake pipe
 mod tests {
     use super::*;
 

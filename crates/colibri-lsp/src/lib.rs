@@ -13,6 +13,7 @@
 //! the protocol to it. It takes the host's `.cbi` interfaces, byte offsets into the source text,
 //! and returns plain types. The server calls the same functions and only converts positions and
 //! URIs.
+#![forbid(unsafe_code)]
 
 mod actions;
 mod analysis;

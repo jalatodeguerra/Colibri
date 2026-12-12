@@ -62,6 +62,7 @@
 //! The VM keeps the frames of Colibri calls on the heap, so [`VmBuilder::max_call_depth`] is not
 //! bounded by the thread's stack. Host functions that call back into Colibri, and the deep
 //! operations on values, do use Rust stack: see [`VmBuilder::native_stack_budget`].
+#![deny(unsafe_code)]
 
 // The code `#[colibri::export]` writes names the crate `colibri_runtime`; this makes that name
 // work inside the crate too (its own tests and docs).

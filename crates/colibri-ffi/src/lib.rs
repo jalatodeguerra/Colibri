@@ -473,7 +473,9 @@ fn validate_layout(ty: &CType) -> Result<(), String> {
 /// Reads a value of type `ty` from memory.
 ///
 /// # Safety
-/// `addr` must point to `ty.size()` readable bytes.
+/// `addr` must point to `ty.size()` readable bytes, of which the bytes of every field must be
+/// initialised (the padding between the fields of a struct need not be), and nothing may write
+/// them during the call.
 pub unsafe fn read_memory(ty: &CType, addr: usize) -> Result<Val, String> {
     if addr == 0 {
         return Err("cannot read through a null pointer".to_string());
@@ -483,9 +485,44 @@ pub unsafe fn read_memory(ty: &CType, addr: usize) -> Result<Val, String> {
     if size == 0 {
         return decode(ty, &[]);
     }
-    // SAFETY: `addr` is non-null and the caller promises `size` readable bytes.
-    let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, size) };
-    decode(ty, bytes)
+    // A copy, made field by field: C need not have initialised the padding of a struct, so the
+    // memory at `addr` is not a `&[u8]` (whose bytes must all be initialised), and the padding is
+    // never read. The copy's padding is zeroes.
+    let mut small = [0u8; 64];
+    let mut big = Vec::new();
+    let out = if size <= small.len() {
+        &mut small[..size]
+    } else {
+        big.resize(size, 0u8);
+        &mut big[..]
+    };
+    // SAFETY: `addr` is non-null and the caller promises `size` readable bytes whose fields are
+    // initialised; `validate_layout` put every field inside them; `out` is `size` bytes of ours.
+    unsafe { copy_fields(ty, addr as *const u8, out) };
+    decode(ty, out)
+}
+
+/// Copies the bytes of each field of `ty` (a scalar is one field) from `src` to the same place in
+/// `out`, which is `ty.size()` bytes long; the padding of a struct is not read.
+///
+/// # Safety
+/// `src` must be valid for reads of `ty.size()` bytes, the bytes of every field must be
+/// initialised, and `ty` must have passed `validate_layout`.
+unsafe fn copy_fields(ty: &CType, src: *const u8, out: &mut [u8]) {
+    if let CType::Struct(s) = ty {
+        for (fty, &off) in s.fields.iter().zip(&s.offsets) {
+            // SAFETY: `validate_layout` put the field at `off..off + size` inside the struct, so
+            // `src + off` is inside the bytes the caller promised, and so is the field's size
+            // after it; `out` has the same layout (a field outside it would panic here).
+            unsafe { copy_fields(fty, src.add(off), &mut out[off..off + fty.size()]) };
+        }
+        return;
+    }
+    let n = ty.size();
+    let out = &mut out[..n];
+    // SAFETY: `src` is readable for `n` initialised bytes (the caller), and `out` is `n` bytes of
+    // a buffer of ours, so the two do not overlap.
+    unsafe { std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), n) };
 }
 
 /// Writes a value of type `ty` to memory. A `cstr` value cannot be stored: it would point at a
@@ -538,10 +575,7 @@ pub unsafe fn read_cstring(addr: usize) -> Result<String, String> {
         .map_err(|_| "the C string is not valid UTF-8".to_string())
 }
 
-// Pending the unsafe audit (phase 7, A1): the blocks in these tests have no `SAFETY:` comment
-// yet. Remove this when this file's audit lands.
 #[cfg(test)]
-#[expect(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::*;
 
@@ -557,6 +591,7 @@ mod tests {
 
     #[test]
     fn null_pointer_rejected_by_memory_helpers() {
+        // SAFETY: every call is refused for its null address, before any read or write.
         unsafe {
             assert!(
                 read_memory(&CType::I32, 0)
@@ -595,6 +630,7 @@ mod tests {
     #[test]
     fn zero_size_memory_read_and_write_do_not_dereference() {
         let non_null = 1usize;
+        // SAFETY: a zero-size type is never dereferenced, so the made-up non-null address is not used.
         unsafe {
             assert_eq!(read_memory(&CType::Void, non_null), Ok(Val::Void));
             assert_eq!(
@@ -621,6 +657,8 @@ mod tests {
             size: 8,
             align: 4,
         }));
+        // SAFETY: `addr` is 16 live, writable bytes; every layout here is refused by `validate_layout`
+        // before the address is used.
         unsafe {
             assert!(read_memory(&mismatched_len, addr).is_err());
             assert!(
@@ -640,6 +678,7 @@ mod tests {
             size: 4,
             align: 4,
         }));
+        // SAFETY: as above: refused by `validate_layout` before the address is used.
         unsafe {
             assert!(read_memory(&out_of_bounds, addr).is_err());
             assert!(write_memory(&out_of_bounds, &Val::Struct(vec![Val::Int(1)]), addr).is_err());
@@ -652,6 +691,7 @@ mod tests {
             size: 8,
             align: 4,
         }));
+        // SAFETY: as above.
         unsafe {
             assert!(read_memory(&overflow, addr).is_err());
             assert!(write_memory(&overflow, &Val::Struct(vec![Val::Int(1)]), addr).is_err());
@@ -664,6 +704,7 @@ mod tests {
             size: 4,
             align: 4,
         }));
+        // SAFETY: as above, for a nested struct whose inner layout is the bad one.
         unsafe {
             assert!(read_memory(&nested_bad, addr).is_err());
             assert!(
@@ -680,6 +721,7 @@ mod tests {
     #[test]
     fn void_parameter_is_rejected_in_function_new() {
         let mut libs = Libraries::new();
+        // SAFETY: the process handle runs no initialiser (`Library::this`); nothing is loaded.
         let process = unsafe { libs.get(None) }.expect("process handle");
         let err = Function::new(&process, "strlen", vec![CType::Void], CType::Void)
             .err()
@@ -707,6 +749,52 @@ mod tests {
         let buf = Buf::new(1);
         assert_eq!(buf.bytes().as_ptr() as usize % 16, 0);
         assert!(std::mem::align_of::<Align16>() >= 16);
+    }
+
+    /// C need not initialise the padding of a struct: `read_memory` reads the fields and never
+    /// the padding (it made a `&[u8]` of the whole struct, which says every byte is initialised:
+    /// Miri with `-Zmiri-recursive-validation` reports that). A struct above the small buffer of
+    /// the copy, and one inside another, are read the same way.
+    #[test]
+    fn read_memory_reads_the_fields_and_not_the_uninitialised_padding() {
+        fn st(name: &str, fields: Vec<CType>, offsets: Vec<usize>, size: usize) -> CType {
+            CType::Struct(Rc::new(CStruct {
+                name: name.to_string(),
+                fields,
+                offsets,
+                size,
+                align: 8,
+            }))
+        }
+        // `{ u8 a; /* 3 */ i32 b; }` inside `{ Inner i; /* 0 */ i64 c; }`, and
+        // `{ u8 a; /* 63 */ i64 d; }`, which is above the 64 bytes of the small copy.
+        let inner = st("Inner", vec![CType::U8, CType::I32], vec![0, 4], 8);
+        let outer = st("Outer", vec![inner, CType::I64], vec![0, 8], 16);
+        let wide = st("Wide", vec![CType::U8, CType::I64], vec![0, 64], 72);
+        for (ty, fields) in [
+            (&outer, &[(0usize, 1usize), (4, 4), (8, 8)][..]),
+            (&wide, &[(0, 1), (64, 8)][..]),
+        ] {
+            let mut mem = std::mem::MaybeUninit::<[u64; 9]>::uninit();
+            let base = mem.as_mut_ptr().cast::<u8>();
+            for &(off, len) in fields {
+                for i in 0..len {
+                    // SAFETY: inside the 72 bytes of `mem`; only the field bytes are written.
+                    unsafe { base.add(off + i).write(7) };
+                }
+            }
+            // SAFETY: `mem` holds `ty.size()` (at most 72) bytes, the fields' bytes written.
+            let got = unsafe { read_memory(ty, base as usize) };
+            let want = if ty == &outer {
+                Val::Struct(vec![
+                    Val::Struct(vec![Val::Int(7), Val::Int(0x0707_0707)]),
+                    Val::Int(0x0707_0707_0707_0707),
+                ])
+            } else {
+                Val::Struct(vec![Val::Int(7), Val::Int(0x0707_0707_0707_0707)])
+            };
+            assert_eq!(got, Ok(want));
+        }
     }
 
     #[test]

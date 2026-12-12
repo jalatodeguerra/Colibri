@@ -1350,6 +1350,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
 }
 
 #[cfg(all(test, unix))]
+#[allow(unsafe_code)] // reads this thread's signal mask
 mod tests {
     use super::*;
 

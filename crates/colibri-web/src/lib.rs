@@ -35,10 +35,13 @@
 //!
 //! A panic of the engine itself (a bug, not a Colibri panic) is written to the error stream and
 //! ends the instance: nothing can be called after it.
+#![deny(unsafe_code)]
 
 pub mod runner;
 
 #[cfg(target_family = "wasm")]
+#[allow(unsafe_code)]
+// the exports of `colibri.wasm` take raw pointers; the import is a call into the host
 mod ffi;
 
 pub use runner::{Runner, Sink, State};

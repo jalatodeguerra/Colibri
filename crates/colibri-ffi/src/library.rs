@@ -362,10 +362,7 @@ fn versioned_files(_name: &str) -> Vec<String> {
     Vec::new()
 }
 
-// Pending the unsafe audit (phase 7, A1): the blocks in these tests have no `SAFETY:` comment
-// yet. Remove this when this file's audit lands.
 #[cfg(test)]
-#[expect(clippy::undocumented_unsafe_blocks)]
 mod tests {
     use super::*;
 
@@ -406,9 +403,14 @@ mod tests {
     #[test]
     fn process_and_empty_library_name_do_not_collide_in_cache() {
         let mut libs = Libraries::new();
+        // SAFETY: `get(None)` opens the running program itself and runs no initialiser.
         let proc1 = unsafe { libs.get(None) }.expect("process handle");
+        // SAFETY: as above (the second call finds the first one's handle in the table).
         let proc2 = unsafe { libs.get(None) }.expect("cached process handle");
         assert!(Rc::ptr_eq(&proc1, &proc2));
-        assert!(unsafe { libs.get(Some("")) }.is_err());
+        // SAFETY: the empty name becomes the file names `lib.so` and `lib.so.*`, which no
+        // library of this machine is expected to have; the test asserts that none loaded.
+        let empty = unsafe { libs.get(Some("")) };
+        assert!(empty.is_err());
     }
 }

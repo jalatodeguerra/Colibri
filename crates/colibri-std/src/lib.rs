@@ -43,6 +43,7 @@
 //! `httpd` (plain TCP) stay, and so do the TLS names of `net`, which then fail with "this build of
 //! Colibri has no TLS": the interface of `net` is the same in every build. `features = ["tls"]`
 //! alone gives TLS without the HTTP client.
+#![deny(unsafe_code)]
 
 mod args;
 mod assets;
@@ -55,6 +56,8 @@ mod datetime;
 mod deflate;
 mod docs;
 mod errors;
+#[cfg(unix)]
+mod fdutil;
 #[cfg(not(target_family = "wasm"))]
 mod feed;
 #[cfg(not(target_family = "wasm"))]

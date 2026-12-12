@@ -192,6 +192,15 @@ jobs:
       - run: "cargo miri test -p colibri-vm --lib -- run::tests::list_set_at"
         env:
           CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "false"
+      # `colibri-ffi`'s reads and writes through a pointer, which do not go through libffi (Miri
+      # cannot call C): a struct whose padding C left uninitialised is read field by field. With
+      # recursive validation Miri also checks what a `&[u8]` points at. Seconds.
+      - run: "cargo miri test -p colibri-ffi --lib -- tests::read_memory tests::null_pointer tests::zero_size tests::invalid_cstruct"
+        env:
+          MIRIFLAGS: "-Zmiri-recursive-validation"
+      # `colibri-std`'s socket reads go into room that holds nothing yet (`Reader::read_from`, then
+      # `set_len`): the bytes it appends are the ones its source wrote. Seconds, after the build.
+      - run: "cargo miri test -p colibri-std --lib -- net::tests::a_read_appends net::tests::a_source_that_claims"
 
   # AddressSanitizer and ThreadSanitizer on unsafe/FFI/allocator/concurrency-sensitive crates.
   # 30 minutes: the leaf budget sweep (tests/leaf.rs) grew with #228 and the job now takes
