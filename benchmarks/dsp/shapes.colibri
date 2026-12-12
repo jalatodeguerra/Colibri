@@ -1,0 +1,122 @@
+// The DSP shapes of the real-time design (realtime-design.md, 7.3): a biquad filter over 48,000
+// f64 samples, written four ways. Seeded from the review harness's bq.colibri. Run by
+// `cargo run --release --example dsp_bench -p colibri-lang`; see benchmarks/dsp/README.md.
+//
+// The runner calls `reset()` (not timed) before each timed call, so every call filters the same
+// input from the same state.
+
+class Biquad {
+    b0: float = 0.2
+    b1: float = 0.4
+    b2: float = 0.2
+    a1: float = -0.5
+    a2: float = 0.1
+    z1: float = 0.0
+    z2: float = 0.0
+}
+impl Biquad {
+    fn tick(self, x: float) -> float {
+        let y = self.b0 * x + self.z1
+        self.z1 = self.b1 * x - self.a1 * y + self.z2
+        self.z2 = self.b2 * x - self.a2 * y
+        return y
+    }
+}
+
+// The chain: process -> Voice.render -> Osc.next (and Biquad.tick).
+class Osc {
+    phase: float = 0.0
+    inc: float = 0.01
+}
+impl Osc {
+    fn next(self) -> float {
+        self.phase += self.inc
+        if self.phase >= 1.0 { self.phase -= 1.0 }
+        return self.phase * 2.0 - 1.0
+    }
+}
+class Voice {
+    osc: Osc
+    f: Biquad
+    gain: float = 0.5
+}
+impl Voice {
+    fn render(self, x: float) -> float {
+        let s = self.osc.next()
+        return self.f.tick(x + s) * self.gain
+    }
+}
+
+class St {
+    f: Biquad
+    voice: Voice
+    buf: List[float]
+}
+let s = St { f: Biquad {}, voice: Voice { osc: Osc {}, f: Biquad {} }, buf: [] }
+
+fn reset() {
+    if s.buf.len() == 0 {
+        for i in 0..48000 { s.buf.push(0.0) }
+    }
+    let buf = s.buf
+    for i in 0..buf.len() { buf[i] = 0.001 * float(i % 100) }
+    let f = s.f
+    f.z1 = 0.0
+    f.z2 = 0.0
+    let v = s.voice
+    v.osc.phase = 0.0
+    v.f.z1 = 0.0
+    v.f.z2 = 0.0
+}
+
+// (a) state hoisted into locals, list in place
+fn bq_locals() {
+    let f = s.f
+    let buf = s.buf
+    let b0 = f.b0
+    let b1 = f.b1
+    let b2 = f.b2
+    let a1 = f.a1
+    let a2 = f.a2
+    let mut z1 = f.z1
+    let mut z2 = f.z2
+    for i in 0..buf.len() {
+        let x = buf[i]
+        let y = b0 * x + z1
+        z1 = b1 * x - a1 * y + z2
+        z2 = b2 * x - a2 * y
+        buf[i] = y
+    }
+    f.z1 = z1
+    f.z2 = z2
+}
+
+// (b) class fields read and written in the loop, no call
+fn bq_fields() {
+    let f = s.f
+    let buf = s.buf
+    for i in 0..buf.len() {
+        let x = buf[i]
+        let y = f.b0 * x + f.z1
+        f.z1 = f.b1 * x - f.a1 * y + f.z2
+        f.z2 = f.b2 * x - f.a2 * y
+        buf[i] = y
+    }
+}
+
+// (c) a per-sample method call on a class
+fn bq_tick() {
+    let f = s.f
+    let buf = s.buf
+    for i in 0..buf.len() { buf[i] = f.tick(buf[i]) }
+}
+
+// (d) a short call chain: process -> voice.render -> osc.next and biquad.tick
+fn process(v: Voice, buf: List[float]) {
+    for i in 0..buf.len() { buf[i] = v.render(buf[i]) }
+}
+fn bq_chain() {
+    process(s.voice, s.buf)
+}
+
+fn main() {}

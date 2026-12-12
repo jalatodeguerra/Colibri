@@ -53,6 +53,11 @@ path = "src/main.rs"
 name = "golden"
 harness = false
 
+# One test per row of tests/realtime/alloc_rows.toml, so it has its own harness.
+[[test]]
+name = "realtime_rows"
+harness = false
+
 [dev-dependencies]
 libtest-mimic = "0.8.2"
 

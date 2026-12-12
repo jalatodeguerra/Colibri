@@ -1,0 +1,995 @@
+# The allocation table of the real-time design (realtime-design.md, section 6.2), as data.
+#
+# One `[[row]]` per form of the table. `crates/colibri-cli/tests/realtime_rows.rs` runs every row
+# as its own test, in the interpreter and as native code (`Always`), with the protocol of the
+# review harness: load, `run_main`, three warm-up calls of `row()`, then one more call of `row()`
+# under a counting allocator that counts only the calling thread. A row cannot be added without
+# its test: the test reads this file, and a row it cannot run fails.
+#
+# Fields of a row:
+#   id      unique, becomes part of the test name
+#   form    the form of the 6.2 table the row stands for
+#   status  "ok":      the row allocates and frees nothing (0 allocations, 0 frees);
+#           "pending": the row allocates or frees TODAY because of a fix that has not landed.
+#                      `fix` names it. The test asserts that the row still does, so when the fix
+#                      lands the test fails and says to change the status to "ok": that flip is
+#                      the proof that the fix works, and it is a one-line change in this file;
+#           "refused": the design refuses the form because it allocates (the second table of
+#                      6.2). The test asserts that it allocates and frees: these rows prove that
+#                      both counters count at all (a counter that counts nothing would pass every
+#                      "ok" row), and tell the day a "refused" form stops allocating.
+#   fix     (pending only) which change turns the row to "ok", for example "M0-a".
+#   native  (optional) "declined": in the native pass (`Always`) the row's loop still runs in the
+#           interpreter today. Either the tier declines the function (it is declined for good when
+#           its first entry runs fewer than 3 instructions natively, `lower.rs` `profitable`), or
+#           the compiled loop leaves native code at a form it does not lower on every iteration,
+#           and after 64 such exits in the warm-ups the loop's entry is retired. Native lowering
+#           of the form (design 7.2, M3) is what removes the line: the test fails when native code
+#           starts to run the loop, and says so. A row without the line must have native code run
+#           its loop in the counted call: nothing the program called was declined, and the call
+#           entered native code between 1 and 10 times (once per call, not once per iteration;
+#           the native statistics cannot say which function ran, so this is how a compiled callee
+#           entered from an interpreted loop is told apart).
+#   source  Colibri code appended to `prelude` below. It defines `fn row()`, which takes and
+#           returns nothing and loops 100 times where a loop makes the form repeat.
+#
+# Not here, because the construct does not exist yet: `Buffer`, `Slice`, `SliceMut` and their
+# coercions (M1), `Atomic`, `Ring` and the buffer swap (M1, M2), `Intrinsic::Math` (design
+# section 4: today `math.sin` and the others are host functions of the `math` module, so their
+# rows are host calls), realtime host functions that return a `Slice` or an existing handle, and
+# `@realtime` itself (M3). Each gets its rows with its PR.
+#
+# Not here either: refused forms that are refused for another reason than an allocation, which a
+# "refused" row (it must allocate) cannot state: a closure call or a non-`@realtime` method call
+# (unknown callee), recursion, the blocking primitives, and a function value of a plain function
+# (`let f = twice` measured 0 allocations and 0 frees: it is refused because its call is a
+# `Callee::Value`). Reference-typed writes that may free the last reference have no row: the free
+# happens only on the call that drops it, not on every call.
+#
+# A fresh `Vm` runs each row, so rows cannot disturb each other.
+
+prelude = '''
+import math
+
+struct St { x: float, y: float }
+impl St {
+    fn bump(mut self) { self.x += 1.0 }
+}
+
+enum Color { Red, Green }
+enum Wave {
+    Sine(f: float)
+    Off
+}
+
+interface Tick {
+    fn tick(self, x: float) -> float
+}
+class Gain { g: float = 0.5 }
+impl Tick for Gain {
+    fn tick(self, x: float) -> float => x * self.g
+}
+class Gain2 { g: float = 0.25 }
+impl Tick for Gain2 {
+    fn tick(self, x: float) -> float => x + self.g
+}
+
+class Holder {
+    st: St
+    xs: List[float]
+    ps: List[St]
+    v: float = 0.0
+    n: int = 0
+    t: Tick
+    u: Tick
+}
+impl Holder {
+    fn step(self, x: float) -> float {
+        self.v += x
+        return self.v
+    }
+}
+
+const NAME = "abc"
+const LIMIT = 100
+let mut G = 0
+let mut F: f32 = 1.5
+let mut CALLS = 0
+let gain = Gain {}
+let counts = Map[int, int]()
+let h = Holder {
+    st: St { x: 0.0, y: 0.0 },
+    xs: [1.0, 2.0, 3.0],
+    ps: [St { x: 0.0, y: 0.0 }, St { x: 1.0, y: 1.0 }],
+    t: Gain {},
+    u: Gain2 {},
+}
+
+fn twice(x: float) -> float => x * 2.0
+fn chain(x: float) -> float => twice(twice(x)) + 1.0
+fn is_abc(s: str) -> bool => s == "abc"
+fn through[T: Tick](t: T, x: float) -> float => t.tick(x)
+
+fn main() {}
+'''
+
+# ---------------------------------------------------------------------------------------------
+# Allowed forms. 0 allocations, 0 frees.
+# ---------------------------------------------------------------------------------------------
+
+[[row]]
+id = "scalar_control_flow"
+form = "int, float, bool locals, literals, arithmetic, comparisons, if, while, match on ints, break, continue, return"
+status = "ok"
+source = '''
+fn row() {
+    let mut a = 0
+    let mut f = 0.0
+    let mut good = true
+    let mut i = 0
+    while i < 100 {
+        i += 1
+        if i % 2 == 0 { continue }
+        if i > 95 { break }
+        match i % 3 {
+            0 => { a += 1 }
+            1 => { a += 2 }
+            _ => {}
+        }
+        good = good && i > 3
+        f += if good { 1.0 } else { -0.5 }
+    }
+    h.v = f + float(a)
+}
+'''
+
+[[row]]
+id = "match_bool"
+form = "match on bools"
+status = "ok"
+source = '''
+fn row() {
+    let mut a = 0
+    for i in 0..100 {
+        match i > 50 {
+            true => { a += 1 }
+            false => { a += 2 }
+        }
+    }
+    G = a
+}
+'''
+
+[[row]]
+id = "return_early"
+form = "return"
+status = "ok"
+source = '''
+fn pick(i: int) -> int {
+    if i > 50 { return 1 }
+    return 2
+}
+fn row() {
+    let mut a = 0
+    for i in 0..100 { a += pick(i) }
+    G = a
+}
+'''
+
+[[row]]
+id = "for_range"
+form = "for i in a..b"
+status = "ok"
+source = '''
+fn row() {
+    let mut a = 0
+    for i in 0..100 { a += i }
+    for i in 10..LIMIT { a += i }
+    G = a
+}
+'''
+
+[[row]]
+id = "for_in_list_of_scalars"
+form = "for x in list over a List of scalars"
+status = "ok"
+source = '''
+fn row() {
+    let mut a = 0.0
+    for i in 0..100 {
+        for x in h.xs { a += x }
+    }
+    h.v = a
+}
+'''
+
+[[row]]
+id = "list_index_read_and_scalar_write"
+form = "list[i] read, list[i] = scalar"
+status = "ok"
+source = '''
+fn row() {
+    let xs = h.xs
+    let mut a = 0.0
+    let mut b = 0.5
+    for i in 0..100 {
+        xs[1] = b
+        a += xs[0] + xs[2]
+        b += 0.25
+    }
+    h.v = a
+}
+'''
+
+[[row]]
+id = "let_of_a_reference_type"
+form = "let bindings and reassignment of locals of a reference type"
+status = "ok"
+source = '''
+fn row() {
+    let mut a = 0.0
+    let mut xs = h.xs
+    for i in 0..100 {
+        let ys = h.xs
+        xs = ys
+        a += xs[0]
+    }
+    h.v = a
+}
+'''
+
+[[row]]
+id = "f32_and_i32_arithmetic"
+form = "f32 and i32 locals and arithmetic"
+status = "ok"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0.0
+    let mut k: i32 = 0
+    for i in 0..100 {
+        let y = f32(float(i) * 0.5)
+        let z = y * F
+        a += float(z)
+        k = k.wrapping_add(i32(i))
+    }
+    h.v = a + float(k)
+}
+'''
+
+[[row]]
+id = "if_and_block_as_values_logic"
+form = "if and block as values, unary operators, &&, ||, !"
+status = "ok"
+source = '''
+fn row() {
+    let mut a = 0.0
+    for i in 0..100 {
+        let good = i > 3 && !(i == 50) || i == 2
+        let v = if good {
+            let w = 1.0
+            -w
+        } else { 1.0 }
+        a += v
+    }
+    h.v = a
+}
+'''
+
+[[row]]
+id = "struct_field_read"
+form = "Project of a field of a struct value (read)"
+status = "ok"
+source = '''
+fn row() {
+    let mut a = 0.0
+    for i in 0..100 {
+        a += h.st.x
+        let s = h.st
+        a += s.y
+    }
+    h.v = a
+}
+'''
+
+[[row]]
+id = "struct_field_read_of_a_list_element"
+form = "Project of a field of a struct value (read), the struct an element of a list"
+status = "ok"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0.0
+    for i in 0..100 { a += h.ps[1].y }
+    h.v = a
+}
+'''
+
+[[row]]
+id = "class_field_read_and_scalar_write"
+form = "class field read (any type); class field write of a scalar"
+status = "ok"
+source = '''
+fn row() {
+    let hh = h
+    let mut x = 0.0
+    for i in 0..100 {
+        x += 0.5
+        hh.v = x + hh.v * 0.5
+        hh.n = hh.n + 1
+    }
+}
+'''
+
+[[row]]
+id = "module_scalar_and_const"
+form = "module-level let mut of scalar type, read; const"
+status = "ok"
+source = '''
+fn row() {
+    let mut a = 0
+    for i in 0..100 { a += G + LIMIT }
+    h.n = a
+}
+'''
+
+[[row]]
+id = "module_scalar_write"
+form = "module-level let mut of scalar type, write"
+status = "ok"
+native = "declined"
+source = '''
+fn row() {
+    for i in 0..100 { G += 1 }
+}
+'''
+
+[[row]]
+id = "call_of_a_function"
+form = "Callee::Fn(f)"
+status = "ok"
+source = '''
+fn row() {
+    let mut a = 0.0
+    let mut x = 0.0
+    for i in 0..100 {
+        a += chain(x)
+        x += 1.0
+    }
+    h.v = a
+}
+'''
+
+[[row]]
+id = "call_of_a_class_method"
+form = "a method call on a class"
+status = "ok"
+source = '''
+fn row() {
+    let mut a = 0.0
+    for i in 0..100 { a += h.step(1.0) }
+}
+'''
+
+[[row]]
+id = "call_dyn_interface_method"
+form = "Callee::Dyn call of an interface method"
+status = "ok"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0.0
+    for i in 0..100 { a += h.t.tick(1.0) }
+    h.v = a
+}
+'''
+
+[[row]]
+id = "call_dyn_second_impl_at_one_site"
+form = "Callee::Dyn call at a site that sees a second implementation after the warm-up"
+status = "ok"
+native = "declined"
+source = '''
+fn row() {
+    CALLS += 1
+    let mut a = 0.0
+    a += h.u.tick(1.0)
+    for i in 0..100 {
+        let t = if CALLS <= 3 { h.t } else { h.u }
+        a += t.tick(1.0)
+    }
+    h.v = a
+}
+'''
+
+[[row]]
+id = "call_bound_generic"
+form = "Callee::Bound call (a type parameter with an interface bound)"
+status = "ok"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0.0
+    for i in 0..100 { a += through(gain, 1.0) }
+    h.v = a
+}
+'''
+
+[[row]]
+id = "call_host_function_scalar"
+form = "Callee::Host returning a scalar"
+status = "ok"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0.0
+    for i in 0..100 { a += math.sin(float(i)) }
+    h.v = a
+}
+'''
+
+[[row]]
+id = "convert_int_to_float"
+form = "Intrinsic: Convert (int to float)"
+status = "ok"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0.0
+    for i in 0..100 { a += float(i) }
+    h.v = a
+}
+'''
+
+[[row]]
+id = "convert_float_to_int"
+form = "Intrinsic: Convert (float to int)"
+status = "pending"
+fix = "M0-a (taken up there after this row found it): num::convert formats the float for its error message on every call (colibri-core num.rs, `show_float` and `show_f32` in the (Float, Int) and (F32, Int) arms); format it only when the conversion fails"
+native = "declined"
+source = '''
+fn row() {
+    let mut k = 0
+    for i in 0..100 { k += int(float(i) * 1.5) }
+    G = k
+}
+'''
+
+[[row]]
+id = "num_method_wrapping"
+form = "Intrinsic: NumMethod wrapping_*"
+status = "ok"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0
+    for i in 0..100 { a = a.wrapping_add(i).wrapping_mul(3) }
+    G = a
+}
+'''
+
+[[row]]
+id = "num_method_int_abs_min_max"
+form = "Intrinsic: NumMethod abs, min, max on ints"
+status = "ok"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0
+    for i in 0..100 { a = (a - i).abs().min(1000000).max(-5) }
+    G = a
+}
+'''
+
+[[row]]
+id = "num_method_float_clamp"
+form = "Intrinsic: NumMethod clamp on floats"
+status = "ok"
+native = "declined"
+source = '''
+fn row() {
+    let mut f = 0.0
+    for i in 0..100 { f = (f + 0.5).clamp(0.0, 10.0) }
+    h.v = f
+}
+'''
+
+[[row]]
+id = "num_method_float_sqrt_floor"
+form = "Intrinsic: NumMethod sqrt, floor on floats"
+status = "ok"
+native = "declined"
+source = '''
+fn row() {
+    let mut f = 2.0
+    for i in 0..100 { f = f.sqrt().floor() + 2.5 }
+    h.v = f
+}
+'''
+
+[[row]]
+id = "math_module_functions"
+form = "Math: today host functions of the `math` module (Callee::Host), and abs on a float"
+status = "ok"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0.0
+    for i in 0..100 {
+        let x = float(i) * 0.1
+        a += math.sqrt(x) + float(math.floor(x)) + (x - 5.0).abs()
+    }
+    h.v = a
+}
+'''
+
+[[row]]
+id = "defer"
+form = "defer, if its statement is allowed"
+status = "ok"
+native = "declined"
+source = '''
+fn row() {
+    for i in 0..100 {
+        defer G += 1
+        h.n += 1
+    }
+}
+'''
+
+[[row]]
+id = "string_literal_and_const_compared"
+form = "string literals and const strings as values passed along or compared"
+status = "ok"
+source = '''
+fn row() {
+    let mut a = 0
+    for i in 0..100 {
+        if NAME == "abc" { a += 1 }
+        if is_abc("abc") && is_abc(NAME) { a += 1 }
+    }
+    G = a
+}
+'''
+
+[[row]]
+id = "panic_with_a_literal_not_taken"
+form = "panic(\"literal\") (fault path, not taken)"
+status = "ok"
+source = '''
+fn row() {
+    let mut a = 0
+    for i in 0..100 {
+        if i < 0 { panic("negative") }
+        a += 1
+    }
+    G = a
+}
+'''
+
+[[row]]
+id = "f32_widens_to_float"
+form = "Coerce(F32ToFloat): the implicit widening of an f32 to a float"
+status = "ok"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0.0
+    for i in 0..100 { a = a + F }
+    h.v = a
+}
+'''
+
+[[row]]
+id = "none_and_some_of_an_object"
+form = "Variant construction: the allowed none and some(obj), and match on them"
+status = "ok"
+source = '''
+fn row() {
+    let mut a = 0.0
+    for i in 0..100 {
+        let o: Option[Gain] = if i > 50 { some(gain) } else { none }
+        match o {
+            some(g) => { a += g.g }
+            none => { a += 1.0 }
+        }
+    }
+    h.v = a
+}
+'''
+
+# ---------------------------------------------------------------------------------------------
+# Forms that allocate today, and the fix that turns them to "ok" (M0-a is the PR that makes
+# assert, compare, unit variants, the none of checked_* and place holds allocation-free).
+# ---------------------------------------------------------------------------------------------
+
+[[row]]
+id = "assert_with_a_literal_message"
+form = "assert (passing) with a literal message"
+status = "pending"
+fix = "M0-a: assert, assert_eq and compare without a Vec"
+native = "declined"
+source = '''
+fn row() {
+    for i in 0..100 { assert(i >= 0, "negative") }
+}
+'''
+
+[[row]]
+id = "assert_eq_passing"
+form = "assert_eq (passing)"
+status = "pending"
+fix = "M0-a: assert, assert_eq and compare without a Vec"
+native = "declined"
+source = '''
+fn row() {
+    for i in 0..100 { assert_eq(i, i) }
+}
+'''
+
+[[row]]
+id = "compare_ints"
+form = "compare"
+status = "pending"
+fix = "M0-a: assert, assert_eq and compare without a Vec"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0
+    for i in 0..100 { a += compare(i, 50) }
+    G = a
+}
+'''
+
+[[row]]
+id = "unit_enum_variant"
+form = "Variant construction (a unit variant) and match on it"
+status = "pending"
+fix = "M0-a: interned unit enum variants"
+source = '''
+fn row() {
+    let mut c = 0
+    for i in 0..100 {
+        let e = Color.Red
+        match e {
+            Color.Red => { c += 1 }
+            Color.Green => {}
+        }
+    }
+    G = c
+}
+'''
+
+[[row]]
+id = "checked_add_that_fails"
+form = "checked_* that returns none"
+status = "pending"
+fix = "M0-a: a failed checked_* returns the shared none"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0
+    for i in 0..100 {
+        match i64.MAX.checked_add(1) {
+            some(v) => { a = v }
+            none => { a += 1 }
+        }
+    }
+    G = a
+}
+'''
+
+[[row]]
+id = "checked_add_that_succeeds"
+form = "checked_* that returns some(scalar)"
+status = "pending"
+fix = "an inline scalar some (a Value layout change; not in M0-a: its notes say so)"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0
+    for i in 0..100 {
+        match a.checked_add(1) {
+            some(v) => { a = v }
+            none => {}
+        }
+    }
+    G = a
+}
+'''
+
+[[row]]
+id = "for_mut_over_a_list_of_floats"
+form = "for mut over a List of scalars (a place hold)"
+status = "pending"
+fix = "M0-a: a place hold without Rc::from(name)"
+native = "declined"
+source = '''
+fn row() {
+    for i in 0..100 {
+        for mut x in h.xs { x += 1.0 }
+    }
+}
+'''
+
+# ---------------------------------------------------------------------------------------------
+# Forms the design refuses because they allocate. They must allocate: these are the positive
+# controls of the counter, and the rows to revisit if a form stops allocating.
+# ---------------------------------------------------------------------------------------------
+
+[[row]]
+id = "string_concat"
+form = "string building: StrConcat, interpolation, Format"
+status = "refused"
+source = '''
+fn row() {
+    let mut n = 0
+    for i in 0..100 {
+        let s = "a{i}"
+        n += s.len()
+    }
+    G = n
+}
+'''
+
+[[row]]
+id = "list_literal"
+form = "ListLit"
+status = "refused"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0.0
+    for i in 0..100 {
+        let xs = [1.0, 2.0, float(i)]
+        a += xs[2]
+    }
+    h.v = a
+}
+'''
+
+[[row]]
+id = "object_new"
+form = "ExprKind::Object (a class value)"
+status = "refused"
+source = '''
+fn row() {
+    let mut a = 0.0
+    for i in 0..100 {
+        let g = Gain {}
+        a += g.g
+    }
+    h.v = a
+}
+'''
+
+[[row]]
+id = "tuple_literal"
+form = "Tuple"
+status = "refused"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0.0
+    for i in 0..100 {
+        let t = (float(i), 1.0)
+        a += t.0
+    }
+    h.v = a
+}
+'''
+
+[[row]]
+id = "closure_creation"
+form = "Closure"
+status = "refused"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0.0
+    for i in 0..100 {
+        let k = float(i)
+        let f = fn(x: float) -> float => x * k
+        a += f(1.0)
+    }
+    h.v = a
+}
+'''
+
+[[row]]
+id = "coerce_to_dyn"
+form = "Coerce to Dyn"
+status = "refused"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0.0
+    for i in 0..100 {
+        let t: Tick = gain
+        a += t.tick(1.0)
+    }
+    h.v = a
+}
+'''
+
+[[row]]
+id = "struct_mut_self_on_class_field"
+form = "mut self call on a struct receiver"
+status = "refused"
+source = '''
+fn row() {
+    for i in 0..100 { h.st.bump() }
+}
+'''
+
+[[row]]
+id = "struct_copy_then_write"
+form = "a write to a struct-typed local"
+status = "refused"
+source = '''
+fn row() {
+    for i in 0..100 {
+        let mut s = h.st
+        s.y = 3.0
+    }
+}
+'''
+
+[[row]]
+id = "struct_mut_self_on_list_element"
+form = "mut self call on a struct list element"
+status = "refused"
+native = "declined"
+source = '''
+fn row() {
+    for i in 0..100 { h.ps[1].bump() }
+}
+'''
+
+[[row]]
+id = "for_mut_over_a_list_of_structs"
+form = "for mut over a list of structs"
+status = "refused"
+native = "declined"
+source = '''
+fn row() {
+    for i in 0..100 {
+        for mut p in h.ps { p.x += 1.0 }
+    }
+}
+'''
+
+[[row]]
+id = "list_push_that_grows"
+form = "List.push that grows"
+status = "refused"
+source = '''
+fn row() {
+    let xs: List[int] = []
+    for i in 0..100 { xs.push(i) }
+}
+'''
+
+[[row]]
+id = "struct_literal"
+form = "Struct (a struct value)"
+status = "refused"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0.0
+    for i in 0..100 {
+        let s = St { x: float(i), y: 1.0 }
+        a += s.x
+    }
+    h.v = a
+}
+'''
+
+[[row]]
+id = "map_literal"
+form = "MapLit"
+status = "refused"
+source = '''
+fn row() {
+    let mut a = 0
+    for i in 0..100 {
+        let m = {1: i}
+        a += m[1]
+    }
+    G = a
+}
+'''
+
+[[row]]
+id = "range_as_a_value"
+form = "Range as a value"
+status = "refused"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0
+    for i in 0..100 {
+        let r = 0..3
+        for j in r { a += j }
+    }
+    G = a
+}
+'''
+
+[[row]]
+id = "enum_variant_with_a_payload"
+form = "Variant construction (a variant with a payload)"
+status = "refused"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0.0
+    for i in 0..100 {
+        let w = Wave.Sine(f: float(i))
+        match w {
+            Wave.Sine(f) => { a += f }
+            Wave.Off => {}
+        }
+    }
+    h.v = a
+}
+'''
+
+[[row]]
+id = "clone_of_a_list"
+form = "clone()"
+status = "refused"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0.0
+    for i in 0..100 {
+        let ys = h.xs.clone()
+        a += ys[0]
+    }
+    h.v = a
+}
+'''
+
+[[row]]
+id = "map_insert"
+form = "Map mutation"
+status = "refused"
+source = '''
+fn row() {
+    counts.clear()
+    for i in 0..100 { counts[i] = i }
+}
+'''
+
+[[row]]
+id = "for_over_a_map"
+form = "for over a map"
+status = "refused"
+native = "declined"
+source = '''
+fn row() {
+    counts[1] = 2
+    let mut a = 0
+    for i in 0..100 {
+        for (k, v) in counts { a += k + v }
+    }
+    G = a
+}
+'''
+
+[[row]]
+id = "for_over_a_string"
+form = "for over a string (its chars)"
+status = "refused"
+native = "declined"
+source = '''
+fn row() {
+    let mut n = 0
+    for i in 0..100 {
+        for c in NAME.chars() { n += 1 }
+    }
+    G = n
+}
+'''
