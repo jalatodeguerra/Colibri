@@ -77,7 +77,7 @@ impl Running {
     /// # Safety
     /// `chunk` has passed `Chunk::verify_control` and the frame's `pc` is an instruction of it.
     /// The check is made where a frame is made, not where the loop comes back to it. Frames are
-    /// pushed at four places (five with the native tier, see the end of this list), and whoever
+    /// pushed at four places (six with the native tier, see the end of this list), and whoever
     /// adds another owns the check:
     ///
     /// 1. `push_call_with` (every call of a Colibri function or closure): refuses a callee
@@ -95,6 +95,13 @@ impl Running {
     ///    starts on its own entry frame, above the shim.
     /// 5. `rt_call` (native/helpers.rs, the `native` feature), a call made by native code: refuses
     ///    a callee whose start is not below `verified_len`, as `push_call_with` does.
+    /// 6. `materialise_records` (native/helpers.rs), which makes the frame of a callee that was
+    ///    entered through the scalar entry and so had only a record: the push of the record
+    ///    (`rt_push`, or compiled code that found the table entry current) used an entry that
+    ///    `fast_fill` made after refusing a callee whose start is not below `verified_len`, for
+    ///    the same chunk and start that `materialise_records` computes again, and the table does
+    ///    not change while native code runs (`new_generation` asserts it). A debug assertion
+    ///    repeats the test there.
     ///
     /// Everything else only moves a frame's pc: `sync!` writes the pc of an instruction of the
     /// frame's own chunk when the loop leaves it; a native exit (`native::activate`) and

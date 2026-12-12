@@ -273,6 +273,14 @@ fn materialise_records(c: &mut NativeCtx) {
             top.pc = desc.pc + 1;
         }
         let start = u32::from(matches!(chunk.code[0].get(), Op::Step { .. }));
+        // This frame is made by hand, not by `push_frame`: it is a push site of the list in
+        // `Running::set_trusted` (`unchecked.rs`, item 6). `start` is below `verified_len`
+        // because `fast_fill` made the table entry that the record's push used only after that
+        // test, for this chunk and this start, and the table has not changed since.
+        debug_assert!(
+            (start as usize) < chunk.verified_len as usize,
+            "a frame that cannot be run"
+        );
         let caller_base = rec.base - usize::from(desc.base);
         fiber.frames.push(crate::fiber::Frame {
             chunk,
