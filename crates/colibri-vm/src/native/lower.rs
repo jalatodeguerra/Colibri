@@ -23,7 +23,7 @@ use cranelift_jit::JITModule;
 use cranelift_module::{Linkage, Module};
 
 use super::NativeRec;
-use super::abi::{AbiFn, Host, Shape, host1, host2, host3, host4, host5, host6, host7};
+use super::abi::{AbiFn, Field, Host, Shape, host1, host2, host3, host4, host5, host6, host7};
 use super::analysis::{Analysis, Reg, Slot, State, Step, Why, landing};
 use super::helpers;
 use super::layout::Layout;
@@ -131,22 +131,22 @@ struct Lower<'a, 'b> {
     /// What the lowered code is worth (see [`Worth`]).
     worth: Worth,
     /// Offsets of the fields of `NativeCtx` that native code reads and writes.
-    off_budget: i32,
-    off_exit: i32,
-    off_after: i32,
-    off_stack_lo: i32,
-    off_scratch: i32,
-    off_hooks: i32,
-    off_stamp: i32,
-    off_rec_buf: i32,
-    off_rec_top: i32,
-    off_rec_limit: i32,
-    off_regs_len: i32,
-    off_entry_base: i32,
-    off_regs_ptr: i32,
-    off_held_word: i32,
-    off_held_ptr: i32,
-    off_held_len: i32,
+    off_budget: Field,
+    off_exit: Field,
+    off_after: Field,
+    off_stack_lo: Field,
+    off_scratch: Field,
+    off_hooks: Field,
+    off_stamp: Field,
+    off_rec_buf: Field,
+    off_rec_top: Field,
+    off_rec_limit: Field,
+    off_regs_len: Field,
+    off_entry_base: Field,
+    off_regs_ptr: Field,
+    off_held_word: Field,
+    off_held_ptr: Field,
+    off_held_len: Field,
     /// The layout of `Value` that was probed, when native code may read and write registers in
     /// memory itself (`super::layout`); without it every such access is a helper's.
     lay: Option<Layout>,
@@ -198,9 +198,9 @@ pub(crate) fn compile(
     lay: Option<Layout>,
     auto: bool,
 ) -> Result<NativeCode, Declined> {
-    // The context's scratch area has a slot for each register of a chunk that is compiled, and the
-    // lowering stores a register in the slot of its own number (`scratch_off`): a larger chunk
-    // would write past the context. The machine asks before it compiles (`native_may_compile`);
+    // The context's scratch area has a slot for each register of a chunk that is compiled: an
+    // exit, a flush or a preload puts the i-th register of its list (each register at most once)
+    // in slot i (`scratch_off`), so a larger chunk could write past the context. The machine asks before it compiles (`native_may_compile`);
     // this is the check by the code that depends on it.
     if usize::from(chunk.nregs) > MAX_REGS {
         return Err(Declined::Other(format!(
@@ -309,22 +309,22 @@ pub(crate) fn compile(
             helpers: 0,
             cold_helpers: 0,
             worth: Worth::default(),
-            off_budget: field_off!(NativeCtx, left: i64, 8),
-            off_exit: field_off!(NativeCtx, exit_idx: u64, 8),
-            off_after: field_off!(NativeCtx, exit_after_call: u64, 8),
-            off_stack_lo: field_off!(NativeCtx, stack_lo: u64, 8),
-            off_scratch: field_off!(NativeCtx, scratch: [i64; SCRATCH], 8 * SCRATCH),
-            off_hooks: field_off!(NativeCtx, hooks_pending: u64, 8),
-            off_stamp: field_off!(NativeCtx, stamp: u64, 8),
-            off_rec_buf: field_off!(NativeCtx, rec_buf: *mut NativeRec, 8),
-            off_rec_top: field_off!(NativeCtx, rec_top: *mut NativeRec, 8),
-            off_rec_limit: field_off!(NativeCtx, rec_limit: *mut NativeRec, 8),
-            off_regs_len: field_off!(NativeCtx, regs_len: u64, 8),
-            off_entry_base: field_off!(NativeCtx, entry_base: u64, 8),
-            off_regs_ptr: field_off!(NativeCtx, regs_ptr: *mut CoValue, 8),
-            off_held_word: field_off!(NativeCtx, held_word: u64, 8),
-            off_held_ptr: field_off!(NativeCtx, held_ptr: *const CoValue, 8),
-            off_held_len: field_off!(NativeCtx, held_len: u64, 8),
+            off_budget: field!(NativeCtx, left: i64),
+            off_exit: field!(NativeCtx, exit_idx: u64),
+            off_after: field!(NativeCtx, exit_after_call: u64),
+            off_stack_lo: field!(NativeCtx, stack_lo: u64),
+            off_scratch: field!(NativeCtx, scratch: [i64; SCRATCH]),
+            off_hooks: field!(NativeCtx, hooks_pending: u64),
+            off_stamp: field!(NativeCtx, stamp: u64),
+            off_rec_buf: field!(NativeCtx, rec_buf: *mut NativeRec),
+            off_rec_top: field!(NativeCtx, rec_top: *mut NativeRec),
+            off_rec_limit: field!(NativeCtx, rec_limit: *mut NativeRec),
+            off_regs_len: field!(NativeCtx, regs_len: u64),
+            off_entry_base: field!(NativeCtx, entry_base: u64),
+            off_regs_ptr: field!(NativeCtx, regs_ptr: *mut CoValue),
+            off_held_word: field!(NativeCtx, held_word: u64),
+            off_held_ptr: field!(NativeCtx, held_ptr: *const CoValue),
+            off_held_len: field!(NativeCtx, held_len: u64),
             lay,
             inline_ops: 0,
             hot: false,
@@ -588,26 +588,23 @@ impl<'a, 'b> Lower<'a, 'b> {
         }
     }
 
-    /// The offset of scratch slot `i`. Every slot of an exit, a flush or a preload is a register
-    /// of the chunk, and a chunk with more than `MAX_REGS` registers is not compiled
-    /// (`compile`): the slot is inside the context's `scratch`.
-    fn scratch_off(&self, i: usize) -> i32 {
+    /// Scratch slot `i`, as a field of the context. The lists of an exit, a flush or a preload
+    /// name each register of the chunk at most once, and a chunk with more than `MAX_REGS`
+    /// registers is not compiled (`compile`): the slot is inside the context's `scratch`.
+    fn scratch_off(&self, i: usize) -> Field {
         assert!(i < SCRATCH, "scratch slot {i} is outside the context");
-        self.off_scratch + 8 * i as i32
+        let slot = self.off_scratch.ty.bytes() as i32;
+        self.off_scratch.shifted(slot * i as i32)
     }
 
     fn load_scratch(&mut self, i: usize) -> Value {
         let off = self.scratch_off(i);
-        self.b
-            .ins()
-            .load(I64, MemFlagsData::trusted(), self.ctx, off)
+        off.load(&mut self.b, MemFlagsData::trusted(), self.ctx)
     }
 
     fn store_scratch(&mut self, i: usize, v: Value) {
         let off = self.scratch_off(i);
-        self.b
-            .ins()
-            .store(MemFlagsData::trusted(), v, self.ctx, off);
+        off.store(&mut self.b, MemFlagsData::trusted(), v, self.ctx);
     }
 
     // ---- registers in memory, inline ----
@@ -622,9 +619,8 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// The address of register `r` of the running frame in the register file.
     fn reg_addr(&mut self, lay: &Layout, r: Reg) -> Value {
         let regs = self
-            .b
-            .ins()
-            .load(I64, MemFlagsData::trusted(), self.ctx, self.off_regs_ptr);
+            .off_regs_ptr
+            .load(&mut self.b, MemFlagsData::trusted(), self.ctx);
         let base = self.b.use_var(self.basev);
         let off = self.b.ins().imul_imm_s(base, lay.size);
         let at = self.b.ins().iadd(regs, off);
@@ -714,13 +710,13 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.ins().brif(is_list, c1, &[], slow, &[]);
         self.b.switch_to_block(c1);
         let word = self.b.ins().load(I64, flags, at, lay.word);
-        let noted = self.b.ins().load(I64, flags, self.ctx, self.off_held_word);
+        let noted = self.off_held_word.load(&mut self.b, flags, self.ctx);
         let same = self.b.ins().icmp(IntCC::Equal, word, noted);
         let c2 = self.b.create_block();
         self.b.ins().brif(same, c2, &[], slow, &[]);
         self.b.switch_to_block(c2);
         // Unsigned: a negative index is past the end, as the helper has it.
-        let len = self.b.ins().load(I64, flags, self.ctx, self.off_held_len);
+        let len = self.off_held_len.load(&mut self.b, flags, self.ctx);
         let more = self.b.ins().icmp(IntCC::UnsignedLessThan, idx, len);
         let c3 = self.b.create_block();
         self.b.ins().brif(more, c3, &[], end, &[]);
@@ -729,7 +725,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let c4 = self.b.create_block();
         self.b.ins().brif(fuel, c4, &[], slow, &[]);
         self.b.switch_to_block(c4);
-        let buf = self.b.ins().load(I64, flags, self.ctx, self.off_held_ptr);
+        let buf = self.off_held_ptr.load(&mut self.b, flags, self.ctx);
         let off = self.b.ins().imul_imm_s(idx, lay.size);
         let elem = self.b.ins().iadd(buf, off);
         let etag = self.b.ins().load(I8, flags, elem, 0);
@@ -765,16 +761,14 @@ impl<'a, 'b> Lower<'a, 'b> {
 
     fn store_budget(&mut self) {
         let v = self.b.use_var(self.bv);
-        self.b
-            .ins()
-            .store(MemFlagsData::trusted(), v, self.ctx, self.off_budget);
+        self.off_budget
+            .store(&mut self.b, MemFlagsData::trusted(), v, self.ctx);
     }
 
     fn load_budget(&mut self) {
         let v = self
-            .b
-            .ins()
-            .load(I64, MemFlagsData::trusted(), self.ctx, self.off_budget);
+            .off_budget
+            .load(&mut self.b, MemFlagsData::trusted(), self.ctx);
         self.b.def_var(self.bv, v);
     }
 
@@ -837,13 +831,11 @@ impl<'a, 'b> Lower<'a, 'b> {
             }
             self.store_budget();
             let idx = self.iconst(I64, p.desc as i64);
-            self.b
-                .ins()
-                .store(MemFlagsData::trusted(), idx, self.ctx, self.off_exit);
+            self.off_exit
+                .store(&mut self.b, MemFlagsData::trusted(), idx, self.ctx);
             let after = self.iconst(I64, i64::from(p.after_call));
-            self.b
-                .ins()
-                .store(MemFlagsData::trusted(), after, self.ctx, self.off_after);
+            self.off_after
+                .store(&mut self.b, MemFlagsData::trusted(), after, self.ctx);
             let st = self.iconst(I32, i64::from(p.status));
             self.b.ins().return_(&[st]);
         }
@@ -880,32 +872,19 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// instruction natively, so that the exits are not all at entry pcs.
     #[cfg(feature = "native-test-env")]
     fn instrument(&mut self, pc: usize, pre: &State) {
-        let off = field_off!(NativeCtx, insns: u64, 8);
-        let n = self
-            .b
-            .ins()
-            .load(I64, MemFlagsData::trusted(), self.ctx, off);
+        let off = field!(NativeCtx, insns: u64);
+        let n = off.load(&mut self.b, MemFlagsData::trusted(), self.ctx);
         let n = self.b.ins().iadd_imm_s(n, 1);
-        self.b
-            .ins()
-            .store(MemFlagsData::trusted(), n, self.ctx, off);
+        off.store(&mut self.b, MemFlagsData::trusted(), n, self.ctx);
         if self.instr.stress {
-            let off_left = field_off!(NativeCtx, stress_left: i64, 8);
-            let off_every = field_off!(NativeCtx, stress_every: i64, 8);
-            let left = self
-                .b
-                .ins()
-                .load(I64, MemFlagsData::trusted(), self.ctx, off_left);
-            let every = self
-                .b
-                .ins()
-                .load(I64, MemFlagsData::trusted(), self.ctx, off_every);
+            let off_left = field!(NativeCtx, stress_left: i64);
+            let off_every = field!(NativeCtx, stress_every: i64);
+            let left = off_left.load(&mut self.b, MemFlagsData::trusted(), self.ctx);
+            let every = off_every.load(&mut self.b, MemFlagsData::trusted(), self.ctx);
             let next = self.b.ins().iadd_imm_s(left, -1);
             let hit = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, next, 0);
             let keep = self.b.ins().select(hit, every, next);
-            self.b
-                .ins()
-                .store(MemFlagsData::trusted(), keep, self.ctx, off_left);
+            off_left.store(&mut self.b, MemFlagsData::trusted(), keep, self.ctx);
             self.guard(hit, pc, pre, false);
         }
     }
@@ -987,15 +966,13 @@ impl<'a, 'b> Lower<'a, 'b> {
             match base_slot(params.len()) {
                 Some(i) => self.b.def_var(self.basev, self.fast_args[i]),
                 None => {
-                    let top =
-                        self.b
-                            .ins()
-                            .load(I64, MemFlagsData::trusted(), self.ctx, self.off_rec_top);
-                    let base = self.b.ins().load(
-                        I64,
+                    let top = self
+                        .off_rec_top
+                        .load(&mut self.b, MemFlagsData::trusted(), self.ctx);
+                    let base = field!(NativeRec, base: usize).shifted(-REC_SIZE).load(
+                        &mut self.b,
                         MemFlagsData::trusted(),
                         top,
-                        field_off!(NativeRec, base: usize, 8) - REC_SIZE,
                     );
                     self.b.def_var(self.basev, base);
                 }
@@ -1012,9 +989,8 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.load_budget();
         // Any other entry is of the frame the activation began in, which is a real one.
         let base = self
-            .b
-            .ins()
-            .load(I64, MemFlagsData::trusted(), self.ctx, self.off_entry_base);
+            .off_entry_base
+            .load(&mut self.b, MemFlagsData::trusted(), self.ctx);
         self.b.def_var(self.basev, base);
         let mut switch = Switch::new();
         let mut stubs = Vec::new();
@@ -2566,9 +2542,8 @@ impl<'a, 'b> Lower<'a, 'b> {
     /// when some were pending at entry is a helper called, and then it may fail.
     fn check_hooks(&mut self, pc: usize, pre: &State, step: &Step) {
         let pending = self
-            .b
-            .ins()
-            .load(I64, MemFlagsData::trusted(), self.ctx, self.off_hooks);
+            .off_hooks
+            .load(&mut self.b, MemFlagsData::trusted(), self.ctx);
         let slow = self.b.create_block();
         self.mark_cold(slow);
         let cont = self.b.create_block();
@@ -2656,13 +2631,11 @@ impl<'a, 'b> Lower<'a, 'b> {
         // The frame is a record (nothing looked at the frames since the call): drop it. When it
         // was made into a real frame, the helper pops that.
         let top = self
-            .b
-            .ins()
-            .load(I64, MemFlagsData::trusted(), ctx, self.off_rec_top);
+            .off_rec_top
+            .load(&mut self.b, MemFlagsData::trusted(), ctx);
         let buf = self
-            .b
-            .ins()
-            .load(I64, MemFlagsData::trusted(), ctx, self.off_rec_buf);
+            .off_rec_buf
+            .load(&mut self.b, MemFlagsData::trusted(), ctx);
         let recorded = self.b.create_block();
         let real = self.b.create_block();
         self.mark_cold(real);
@@ -2670,9 +2643,8 @@ impl<'a, 'b> Lower<'a, 'b> {
         self.b.ins().brif(has, recorded, &[], real, &[]);
         self.b.switch_to_block(recorded);
         let below = self.b.ins().iadd_imm_s(top, -i64::from(REC_SIZE));
-        self.b
-            .ins()
-            .store(MemFlagsData::trusted(), below, ctx, self.off_rec_top);
+        self.off_rec_top
+            .store(&mut self.b, MemFlagsData::trusted(), below, ctx);
         let done = self.iconst(I32, i64::from(RETURNED));
         self.b.ins().return_(&[done]);
         self.b.switch_to_block(real);
@@ -2710,19 +2682,16 @@ impl<'a, 'b> Lower<'a, 'b> {
         let flags = MemFlagsData::trusted();
         if direct.is_none() {
             // The entry belongs to the program and the table that this activation was made for.
-            let stamp = self
-                .b
-                .ins()
-                .load(I64, flags, cache, field_off!(FastSlot, stamp: u64, 8));
-            let current = self.b.ins().load(I64, flags, ctx, self.off_stamp);
+            let stamp = field!(FastSlot, stamp: u64).load(&mut self.b, flags, cache);
+            let current = self.off_stamp.load(&mut self.b, flags, ctx);
             let next = self.b.create_block();
             let stale = self.b.ins().icmp(IntCC::NotEqual, stamp, current);
             self.b.ins().brif(stale, slow, &[], next, &[]);
             self.b.switch_to_block(next);
         }
         // Room in the record buffer (and under the depth limit).
-        let top = self.b.ins().load(I64, flags, ctx, self.off_rec_top);
-        let limit = self.b.ins().load(I64, flags, ctx, self.off_rec_limit);
+        let top = self.off_rec_top.load(&mut self.b, flags, ctx);
+        let limit = self.off_rec_limit.load(&mut self.b, flags, ctx);
         let full = self
             .b
             .ins()
@@ -2736,15 +2705,12 @@ impl<'a, 'b> Lower<'a, 'b> {
         let need = match &direct {
             Some(d) => self.b.ins().iadd_imm_s(new_base, d.sc.nregs),
             None => {
-                let nregs =
-                    self.b
-                        .ins()
-                        .load(I32, flags, cache, field_off!(FastSlot, nregs: u32, 4));
+                let nregs = field!(FastSlot, nregs: u32).load(&mut self.b, flags, cache);
                 let nregs = self.b.ins().uextend(I64, nregs);
                 self.b.ins().iadd(new_base, nregs)
             }
         };
-        let have = self.b.ins().load(I64, flags, ctx, self.off_regs_len);
+        let have = self.off_regs_len.load(&mut self.b, flags, ctx);
         let short = self.b.ins().icmp(IntCC::UnsignedGreaterThan, need, have);
         let next = self.b.create_block();
         self.b.ins().brif(short, slow, &[], next, &[]);
@@ -2754,10 +2720,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         let after = match &direct {
             Some(d) => self.b.ins().iadd_imm_s(left, -d.sc.steps),
             None => {
-                let steps =
-                    self.b
-                        .ins()
-                        .load(I64, flags, cache, field_off!(FastSlot, steps: i64, 8));
+                let steps = field!(FastSlot, steps: i64).load(&mut self.b, flags, cache);
                 self.b.ins().isub(left, steps)
             }
         };
@@ -2768,39 +2731,30 @@ impl<'a, 'b> Lower<'a, 'b> {
         // The record.
         let func = match &direct {
             Some(_) => None,
-            None => Some(self.b.ins().load(
-                I64,
-                flags,
-                cache,
-                field_off!(FastSlot, func: usize, 8),
-            )),
+            None => Some(field!(FastSlot, func: usize).load(&mut self.b, flags, cache)),
         };
         let dp = self.iconst(I64, desc_ptr);
-        self.b
-            .ins()
-            .store(flags, dp, top, field_off!(NativeRec, desc: usize, 8));
-        self.b
-            .ins()
-            .store(flags, new_base, top, field_off!(NativeRec, base: usize, 8));
+        field!(NativeRec, desc: usize).store(&mut self.b, flags, dp, top);
+        field!(NativeRec, base: usize).store(&mut self.b, flags, new_base, top);
         let above = self.b.ins().iadd_imm_s(top, i64::from(REC_SIZE));
-        self.b.ins().store(flags, above, ctx, self.off_rec_top);
+        self.off_rec_top.store(&mut self.b, flags, above, ctx);
         // The callee starts from the charged counter.
-        self.b.ins().store(flags, after, ctx, self.off_budget);
+        self.off_budget.store(&mut self.b, flags, after, ctx);
         #[cfg(feature = "native-test-env")]
         {
-            let off = field_off!(NativeCtx, fast_calls: u64, 8);
-            let n = self.b.ins().load(I64, flags, ctx, off);
+            let off = field!(NativeCtx, fast_calls: u64);
+            let n = off.load(&mut self.b, flags, ctx);
             let n = self.b.ins().iadd_imm_s(n, 1);
-            self.b.ins().store(flags, n, ctx, off);
+            off.store(&mut self.b, flags, n, ctx);
         }
         match (direct, func) {
             (Some(d), _) => {
                 #[cfg(feature = "native-test-env")]
                 {
-                    let off = field_off!(NativeCtx, self_calls: u64, 8);
-                    let n = self.b.ins().load(I64, flags, ctx, off);
+                    let off = field!(NativeCtx, self_calls: u64);
+                    let n = off.load(&mut self.b, flags, ctx);
                     let n = self.b.ins().iadd_imm_s(n, 1);
-                    self.b.ins().store(flags, n, ctx, off);
+                    off.store(&mut self.b, flags, n, ctx);
                 }
                 let entry = self.iconst(I32, i64::from(FAST_ENTRY));
                 let a = entry_args(d.args, d.arity, new_base, after);
@@ -2824,7 +2778,7 @@ impl<'a, 'b> Lower<'a, 'b> {
         // budget is what it left in the context.
         let base = self.b.use_var(self.basev);
         let new_base = self.b.ins().iadd_imm_s(base, desc_base);
-        let left = self.b.ins().load(I64, flags, ctx, self.off_budget);
+        let left = self.off_budget.load(&mut self.b, flags, ctx);
         self.b
             .ins()
             .jump(join, &[fp.into(), new_base.into(), left.into()]);
@@ -2923,17 +2877,15 @@ impl<'a, 'b> Lower<'a, 'b> {
             // again, so these two loads are read-only and the sites of one function share them.
             // (Nothing else in the context is: the optimiser may not move or merge those.)
             let sp = self.b.ins().get_stack_pointer(I64);
-            let lo = self.b.ins().load(
-                I64,
+            let lo = self.off_stack_lo.load(
+                &mut self.b,
                 MemFlagsData::trusted().with_readonly(true),
                 ctx,
-                self.off_stack_lo,
             );
-            let span = self.b.ins().load(
-                I64,
+            let span = field!(NativeCtx, stack_span: u64).load(
+                &mut self.b,
                 MemFlagsData::trusted().with_readonly(true),
                 ctx,
-                field_off!(NativeCtx, stack_span: u64, 8),
             );
             let off = self.b.ins().isub(sp, lo);
             let near = self.b.ins().icmp(IntCC::UnsignedGreaterThan, off, span);

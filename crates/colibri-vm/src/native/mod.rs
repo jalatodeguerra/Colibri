@@ -10,10 +10,10 @@
 //! * **What compiled code assumes of the layout is checked, and nothing else is assumed.**
 //!   Compiled code addresses three things by offset or by type:
 //!   - [`NativeCtx`], `FastSlot`, [`NativeRec`] and the leaf loops' `LeafArgs` (all `repr(C)`,
-//!     ours): `field_off!` takes each offset with `offset_of!` and checks the field's exact type
-//!     and size at compile time, which is the width of the access. Scratch slots are bounds-checked
-//!     when the code is made (`scratch_off`), and a chunk with more registers than slots is not
-//!     compiled.
+//!     ours): `field!` takes each offset with `offset_of!`, checks the field's exact type at
+//!     compile time and gives the access the width of that type (`abi::Field`). Scratch slots
+//!     are bounds-checked when the code is made (`scratch_off`), and a chunk with more registers
+//!     than slots is not compiled.
 //!   - The functions it calls (the helpers of `helpers.rs`, another compiled chunk's entry): the
 //!     signature of a call is made from the Rust type of the function (`abi`), never written by
 //!     hand.
@@ -40,16 +40,25 @@
 //!
 //! `unsafe` lives in this module and is commented where it is used.
 
-/// The offset of a field that compiled code addresses, with what compiled code assumes of it
-/// checked by the compiler: `$t` is the field's exact type (a mismatch is a type error) and
-/// `$w` its size in bytes, which is the width of the load or store (`I64`: 8, `I32`: 4). A field
-/// whose type changes, or a struct that is no longer `repr(C)` in the field's place, stops the
-/// build here and not in the machine code.
-macro_rules! field_off {
-    ($s:ty, $f:ident : $t:ty, $w:expr) => {{
+/// A field that compiled code loads or stores (`abi::Field`), with what compiled code assumes of
+/// it checked by the compiler: `$t` is the field's exact type (a mismatch is a type error), and
+/// the width of every access is the `abi::AbiTy` of that type (a type without one is a compile
+/// error), taken by `Field::load` and `Field::store`. A field whose type changes stops the build
+/// here and not in the machine code. `[$t; $n]`: the first element of an array field.
+macro_rules! field {
+    ($s:ty, $f:ident : [$t:ty; $n:expr]) => {{
+        const _: fn(&$s) -> &[$t; $n] = |s| &s.$f;
+        $crate::native::abi::Field {
+            off: std::mem::offset_of!($s, $f) as i32,
+            ty: <$t as $crate::native::abi::AbiTy>::TY,
+        }
+    }};
+    ($s:ty, $f:ident : $t:ty) => {{
         const _: fn(&$s) -> &$t = |s| &s.$f;
-        const _: () = assert!(std::mem::size_of::<$t>() == $w);
-        std::mem::offset_of!($s, $f) as i32
+        $crate::native::abi::Field {
+            off: std::mem::offset_of!($s, $f) as i32,
+            ty: <$t as $crate::native::abi::AbiTy>::TY,
+        }
     }};
 }
 

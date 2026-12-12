@@ -13,10 +13,16 @@
 //! Only the types that the helpers take are [`AbiTy`]: pointers, `u32`, `i32`, `u64`, `i64`,
 //! `usize`. A `bool`, `u8` or `u16` has no impl: how a caller extends a narrow argument is the
 //! platform's business, and nothing here needs it.
+//!
+//! The fields of Rust structs that compiled code loads and stores (`NativeCtx`, `FastSlot`,
+//! `NativeRec`, `LeafArgs`) are typed the same way: [`Field`], made by `field!` (in `native/mod.rs`)
+//! from `offset_of!` and the field's exact Rust type, carries the offset and the Cranelift type of
+//! the access, so the width of a load or store is never a literal at the site.
 
 use cranelift_codegen::ir::types::{I32, I64};
-use cranelift_codegen::ir::{AbiParam, Signature, Type};
+use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, Signature, Type, Value};
 use cranelift_codegen::isa::CallConv;
+use cranelift_frontend::FunctionBuilder;
 
 /// The most parameters of a function that compiled code calls.
 const MAX_PARAMS: usize = 8;
@@ -49,6 +55,54 @@ impl AbiTy for i64 {
 }
 impl AbiTy for usize {
     const TY: Type = I64;
+}
+
+/// A field of a Rust struct that compiled code loads or stores: its offset in the struct and the
+/// Cranelift type of the access, which is the [`AbiTy`] of the field's Rust type (so its size).
+/// Made by `field!`, which checks the field's exact type; the access goes through [`Field::load`]
+/// and [`Field::store`], which take the width from here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Field {
+    pub off: i32,
+    pub ty: Type,
+}
+
+impl Field {
+    /// The field of the struct at `base`.
+    pub(super) fn load(
+        self,
+        b: &mut FunctionBuilder<'_>,
+        flags: MemFlagsData,
+        base: Value,
+    ) -> Value {
+        b.ins().load(self.ty, flags, base, self.off)
+    }
+
+    /// Writes `v`, which must be of the field's type (a narrower or wider value would write
+    /// fewer or more bytes than the field has), into the field of the struct at `base`.
+    pub(super) fn store(
+        self,
+        b: &mut FunctionBuilder<'_>,
+        flags: MemFlagsData,
+        v: Value,
+        base: Value,
+    ) {
+        assert_eq!(
+            b.func.dfg.value_type(v),
+            self.ty,
+            "the width of a store to a field"
+        );
+        b.ins().store(flags, v, base, self.off);
+    }
+
+    /// The same field of the struct `delta` bytes from `base` (`NativeRec`: the record below the
+    /// top).
+    pub(super) const fn shifted(self, delta: i32) -> Field {
+        Field {
+            off: self.off + delta,
+            ty: self.ty,
+        }
+    }
 }
 
 /// The parameter and return types of a function, as Cranelift has them.
@@ -153,6 +207,66 @@ mod tests {
         assert_eq!(s.params.len(), 5);
         assert_eq!(s.returns.len(), 1);
         assert_eq!(s.returns[0].value_type, I64);
+    }
+
+    #[test]
+    fn each_abi_type_is_as_wide_as_its_rust_type() {
+        fn width<T: AbiTy>() -> (u32, usize) {
+            (T::TY.bytes(), std::mem::size_of::<T>())
+        }
+        for (ty, rust) in [
+            width::<*const u8>(),
+            width::<*mut u8>(),
+            width::<u32>(),
+            width::<i32>(),
+            width::<u64>(),
+            width::<i64>(),
+            width::<usize>(),
+        ] {
+            assert_eq!(ty as usize, rust);
+        }
+    }
+
+    fn builder_test(f: impl FnOnce(&mut FunctionBuilder<'_>, Value)) {
+        use cranelift_codegen::ir::{Function, UserFuncName};
+        use cranelift_frontend::FunctionBuilderContext;
+        let mut func = Function::with_name_signature(
+            UserFuncName::default(),
+            Signature::new(CallConv::SystemV),
+        );
+        let mut fctx = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut func, &mut fctx);
+        let block = b.create_block();
+        b.switch_to_block(block);
+        let base = b.ins().iconst(I64, 0);
+        f(&mut b, base);
+    }
+
+    #[test]
+    fn a_field_is_accessed_with_the_width_of_its_rust_type() {
+        use crate::native::{FastSlot, NativeCtx, NativeRec, SCRATCH};
+        let nregs = field!(FastSlot, nregs: u32);
+        assert_eq!(nregs.off as usize, std::mem::offset_of!(FastSlot, nregs));
+        assert_eq!(nregs.ty, I32);
+        assert_eq!(field!(FastSlot, steps: i64).ty, I64);
+        assert_eq!(field!(NativeRec, base: usize).ty, I64);
+        assert_eq!(field!(NativeCtx, rec_top: *mut NativeRec).ty, I64);
+        assert_eq!(field!(NativeCtx, scratch: [i64; SCRATCH]).ty, I64);
+        builder_test(|b, base| {
+            let v = nregs.load(b, MemFlagsData::trusted(), base);
+            assert_eq!(b.func.dfg.value_type(v), I32);
+            nregs.store(b, MemFlagsData::trusted(), v, base);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "the width of a store to a field")]
+    fn a_store_of_another_width_than_the_field_is_refused() {
+        let steps = field!(crate::native::FastSlot, steps: i64);
+        builder_test(|b, base| {
+            let narrow = b.ins().iconst(I32, 1);
+            steps.store(b, MemFlagsData::trusted(), narrow, base);
+        });
     }
 
     #[test]
