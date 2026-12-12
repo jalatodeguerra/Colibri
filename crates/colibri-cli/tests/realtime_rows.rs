@@ -6,8 +6,8 @@
 //! once more under a counting allocator and count the allocations and frees of that call. A row
 //! with the status `ok` must make none of either. A `pending` row allocates today because of a fix
 //! that has not landed, and the test says so when it stops (change the status in the file); a
-//! `refused` row is a form the design refuses because it allocates, which also shows that the
-//! counter counts.
+//! `refused` row is a form the design refuses because it allocates, which also shows that both
+//! counters count.
 //!
 //! The counter counts only on the thread that armed it, so the other trials running in parallel
 //! do not disturb a number. The native pass runs only where the tier is built (it is a feature
@@ -154,6 +154,23 @@ fn rows() -> Vec<Row> {
 struct Measured {
     allocs: u64,
     frees: u64,
+    /// Native entries and exits during the counted call, and the functions declined so far.
+    native: Option<(u64, u64, u64)>,
+}
+
+/// The most native entries (and exits) a counted call may make when native code runs the row's
+/// loop: one for the row, and a few for calls the loop makes before or after it. Every row loops
+/// 100 times, so a loop the interpreter runs is far from it: it makes no entry at all (the tier
+/// declined the row's function, or retired the loop's entry after 64 exits in the warm-ups) or
+/// one per iteration (a callee that was compiled on its own, entered from the interpreted loop).
+const NATIVE_PER_CALL: u64 = 10;
+
+/// Whether native code ran the row's loop in the counted call: nothing the program called was
+/// declined, and the call entered native code a few times, not once per iteration.
+fn ran_native(m: &Measured) -> bool {
+    m.native.is_some_and(|(entries, exits, declined)| {
+        declined == 0 && (1..=NATIVE_PER_CALL).contains(&entries) && exits <= NATIVE_PER_CALL
+    })
 }
 
 /// The protocol: load, `main`, three warm-up calls, one counted call.
@@ -170,39 +187,51 @@ fn measure(row: &Row, mode: NativeMode) -> Result<Measured, String> {
         f.call(&mut vm, ()).map_err(|e| e.render(false))?;
     }
     let mut result = Ok(());
+    let before = vm.native_stats();
     let (allocs, frees) = count(|| result = f.call(&mut vm, ()));
     result.map_err(|e| e.render(false))?;
+    let after = vm.native_stats();
+    if after.panicked != 0 {
+        return Err(format!("the native compiler panicked ({after:?})"));
+    }
     // The mode must have been the one asked for, or a pass proves nothing about it.
-    let stats = vm.native_stats();
-    match mode {
-        NativeMode::Always => {
-            if stats.panicked != 0 {
-                return Err(format!("the native compiler panicked ({stats:?})"));
-            }
-            let ran_native = stats.compiled > 0 && stats.entries > 0;
-            if row.native_declined && ran_native {
-                return Err(format!(
-                    "native code runs row `{}` now ({stats:?}): remove its `native = \"declined\"` line in tests/realtime/alloc_rows.toml",
-                    row.id
-                ));
-            }
-            if !row.native_declined && !ran_native {
-                return Err(format!(
-                    "no native code ran row `{}` in the native pass ({stats:?}): the code was measured in the interpreter. \
-                     Write the row so that the tier compiles it, or add `native = \"declined\"` to say it does not yet",
-                    row.id
-                ));
-            }
+    let native = match mode {
+        NativeMode::Always => Some((
+            after.entries - before.entries,
+            after.exits - before.exits,
+            after.declined,
+        )),
+        _ if after.compiled != 0 || after.entries != 0 => {
+            return Err(format!(
+                "native code ran in the interpreter pass ({after:?})"
+            ));
         }
-        _ => {
-            if stats.compiled != 0 || stats.entries != 0 {
-                return Err(format!(
-                    "native code ran in the interpreter pass ({stats:?})"
-                ));
-            }
+        _ => None,
+    };
+    let m = Measured {
+        allocs,
+        frees,
+        native,
+    };
+    if mode == NativeMode::Always {
+        let ran = ran_native(&m);
+        if row.native_declined && ran {
+            return Err(format!(
+                "native code runs row `{}` now ({after:?}): remove its `native = \"declined\"` line in tests/realtime/alloc_rows.toml",
+                row.id
+            ));
+        }
+        if !row.native_declined && !ran {
+            return Err(format!(
+                "native code did not run the loop of row `{}` in the counted call ({:?} entries, exits \
+                 and functions declined; {after:?}): it was measured in the interpreter. Write the \
+                 row so that the tier compiles and keeps it, or add `native = \"declined\"` to say \
+                 it does not yet",
+                row.id, m.native
+            ));
         }
     }
-    Ok(Measured { allocs, frees })
+    Ok(m)
 }
 
 fn judge(row: &Row, mode: NativeMode) -> Result<(), Failed> {
@@ -210,8 +239,14 @@ fn judge(row: &Row, mode: NativeMode) -> Result<(), Failed> {
     let (a, f) = (m.allocs, m.frees);
     // Written for the logs of a run that fails somewhere else: the numbers of every row.
     eprintln!(
-        "{:?} {:?} {}: {a} allocations, {f} frees",
-        row.status, mode, row.id
+        "{:?} {:?} {}: {a} allocations, {f} frees{}",
+        row.status,
+        mode,
+        row.id,
+        match m.native {
+            Some((e, x, d)) => format!(" (native entries {e}, exits {x}; declined so far {d})"),
+            None => String::new(),
+        }
     );
     match row.status {
         Status::Ok if a == 0 && f == 0 => Ok(()),
@@ -220,17 +255,19 @@ fn judge(row: &Row, mode: NativeMode) -> Result<(), Failed> {
             row.id
         )
         .into()),
-        Status::Pending if a > 0 => Ok(()),
+        Status::Pending if a > 0 || f > 0 => Ok(()),
         Status::Pending => Err(format!(
-            "row `{}` allocates nothing any more ({mode:?}): the fix `{}` has landed. \
+            "row `{}` allocates and frees nothing any more ({mode:?}): the fix `{}` has landed. \
              Change its status to \"ok\" in tests/realtime/alloc_rows.toml",
             row.id, row.fix
         )
         .into()),
-        Status::Refused if a > 0 => Ok(()),
+        // Both counters must see something: these rows are their positive controls.
+        Status::Refused if a > 0 && f > 0 => Ok(()),
         Status::Refused => Err(format!(
-            "row `{}` is a refused form but allocates nothing ({mode:?}): the counter is blind, or the \
-             form stopped allocating (then it can move to the allowed rows, and the design table with it)",
+            "row `{}` is a refused form but made {a} allocations and {f} frees ({mode:?}): a counter \
+             is blind, or the form stopped allocating (then it can move to the allowed rows, and \
+             the design table with it)",
             row.id
         )
         .into()),
