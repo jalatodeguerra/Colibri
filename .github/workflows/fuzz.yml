@@ -18,6 +18,9 @@ on:
       - "fuzz/**"
       # The generator of the `native_diff` target.
       - "crates/colibri-vm/tests/native_gen/**"
+      # What the `httpd` and `ws_frames` targets are built from.
+      - "crates/colibri-std/src/colibri/httpd.colibri"
+      - "crates/colibri-std/src/net/ws_frame*.rs"
       - ".github/workflows/fuzz.yml"
 
 env:
@@ -60,6 +63,31 @@ jobs:
             max_corpus: "200"
             time_factor: "3"
             timeout: "30"
+            dict: none
+          # The formats. Their input is text (or frames) that is not Colibri, so each has its own
+          # seeds and its own dictionary (`dict: none` for the frames: bytes with no words), and
+          # none of them needs more than the usual time: 500 to 1,200 inputs a second under the
+          # sanitizer, against 100 for `run`.
+          # `json.decode[T]` and `toml.decode[T]` into a dozen types, with the round trip.
+          - target: json_decode
+            seeds: fuzz/seeds-json_decode
+            dict: fuzz/json.dict
+          - target: toml_decode
+            seeds: fuzz/seeds-toml_decode
+            dict: fuzz/toml.dict
+          # The request parser of `httpd` (Colibri code, run in the VM; no socket).
+          - target: httpd
+            seeds: fuzz/seeds-httpd
+            dict: fuzz/httpd.dict
+          # Interface files (`Interface::from_text`).
+          - target: cbi
+            seeds: fuzz/seeds-cbi
+            dict: fuzz/cbi.dict
+          # The frame rules of `websocket` (`ws_frame.rs`), which needs the feature `fuzz-hooks`
+          # of `colibri-std`; the fuzz crate turns it on.
+          - target: ws_frames
+            seeds: fuzz/seeds-ws_frames
+            dict: none
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -91,6 +119,7 @@ jobs:
           MAX_CORPUS: ${{ matrix.max_corpus }}
           TIME_FACTOR: ${{ matrix.time_factor || '1' }}
           TIMEOUT: ${{ matrix.timeout || '10' }}
+          DICT: ${{ matrix.dict || 'fuzz/colibri.dict' }}
           # 5 minutes a night; a pull request replays the seeds once instead (`-runs=` over the
           # corpus, no new inputs).
           SECONDS_PER_TARGET: ${{ github.event.inputs.seconds || '300' }}
@@ -105,9 +134,10 @@ jobs:
           if [ -n "$MAX_CORPUS" ]; then
             find "fuzz/work/${TARGET}" -type f | shuf | tail -n +"$((MAX_CORPUS + 1))" | xargs -r rm -f
           fi
-          # The dictionary is Colibri's words: no use to a target whose input is not text.
-          dict="-dict=fuzz/colibri.dict"
-          if [ "$TARGET" = native_diff ]; then dict=""; fi
+          # Colibri's words by default, the words of the format for a format target, none for a
+          # target whose input is not text (`native_diff`: generator choices; `ws_frames`: bytes).
+          dict="-dict=$DICT"
+          if [ "$DICT" = none ]; then dict=""; fi
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             limit="-runs=0"
           else
