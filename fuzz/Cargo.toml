@@ -17,6 +17,9 @@ description = "cargo-fuzz targets for Colibri (run nightly in CI, see .github/wo
 # of the `colibri` workspace.
 [workspace]
 
+[features]
+native = ["colibri-vm/native", "colibri-vm/native-test-env"]
+
 [package.metadata]
 cargo-fuzz = true
 
@@ -26,6 +29,12 @@ colibri-syntax = { path = "../crates/colibri-syntax" }
 colibri-runtime = { path = "../crates/colibri-runtime", default-features = false }
 # No `http` feature: scripts have no network client, and the fuzz build needs no TLS or C code.
 colibri-std = { path = "../crates/colibri-std", default-features = false }
+
+# The native tier, for the `native_diff` target (the generator it shares with
+# `crates/colibri-vm/tests/native_diff.rs` is built on `colibri_vm::run_source_native`, which takes
+# `native_stress` under `native-test-env`). Only that target needs it: `cargo fuzz build --features
+# native native_diff`; the others are built without Cranelift.
+colibri-vm = { path = "../crates/colibri-vm" }
 
 # The VM runs coroutines on stacks of their own (`corosensei`), which AddressSanitizer reads as a
 # stack overflow unless told about each switch: this feature is the one ci.yml's
@@ -52,3 +61,18 @@ path = "fuzz_targets/run.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "run_tasks"
+path = "fuzz_targets/run_tasks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "native_diff"
+path = "fuzz_targets/native_diff.rs"
+test = false
+doc = false
+bench = false
+required-features = ["native"]
