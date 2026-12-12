@@ -32,8 +32,8 @@ mod heap;
 use super::layout::{self, Layout};
 use super::{
     CALL_RERUN, CALL_RETURNED, CALL_RETURNED_SCALAR, CallDesc, EXIT, Enter, EntryDesc, ExitDesc,
-    FAST_ENTRY, FastInfo, Kind, NativeCode, NativeCtx, NativeFn, RETURNED, activate, fast_sig,
-    start_pc,
+    FAST_ENTRY, FastInfo, Kind, NativeCode, NativeCtx, NativeFn, REC_START, RETURNED, activate,
+    fast_sig, start_pc,
 };
 use crate::bytecode::Chunk;
 use crate::fiber::{FrameKind, VmFiber};
@@ -695,6 +695,55 @@ fn materialise_makes_the_frames_of_the_records(m: &mut Machine, p: &Program) {
     records_teardown(m, &add);
 }
 
+/// More records than the buffer starts with: `rt_push` grows it (`push_slow`), the records written
+/// before are kept, `rec_top` and `rec_limit` stay inside the new buffer (**records**), and
+/// `materialise` makes a frame of every one of them. Miri checks that every write and read of a
+/// record is inside the buffer, which moves when it grows.
+fn the_record_buffer_grows_and_every_record_stays_inside_it(m: &mut Machine, p: &Program) {
+    let (main, add, descs) = records_setup(m, p);
+    let one = &descs[1];
+    let mut fiber = fiber_for(m, &main);
+    let mut ctx = NativeCtx::new(m, &mut fiber);
+    let cp = &raw mut ctx;
+    let n = REC_START + 20;
+    // SAFETY: all of this block: `ctx` is live, and used through `cp` only; the references that
+    // `fib` and `mach` make from its fiber and machine pointers (**machine and fiber**) end
+    // before the next helper runs (Miri checks it under Stacked Borrows).
+    unsafe {
+        // Room for the depth and the budget of `n` more frames, so that only the buffer is the
+        // limit.
+        let depth = mach(cp).max_depth;
+        mach(cp).max_depth = n + 10;
+        (*cp).left = i64::MAX / 2;
+        super::helpers::refresh_limit(&mut *cp);
+        let inside = |c: *mut NativeCtx| {
+            let end = (*c).rec_buf.add((*c).recs.len());
+            (*c).rec_buf <= (*c).rec_top && (*c).rec_top <= (*c).rec_limit && (*c).rec_limit <= end
+        };
+        assert!(inside(cp));
+        let first = (*cp).rec_buf;
+        for i in 0..n {
+            let fp = rt_push(cp, &raw const **one);
+            assert!(fp > 1, "push {i} was refused: {fp}");
+            assert!(inside(cp), "after push {i}");
+            assert_eq!(pending_records(&*cp), i + 1);
+        }
+        assert_eq!((*cp).recs.len(), 2 * REC_START, "the buffer doubled once");
+        assert_ne!((*cp).rec_buf, first, "and moved");
+        // Every record is there, in order: each is one window further than the one before.
+        let bases: Vec<usize> = (0..n).map(|i| (*(*cp).rec_buf.add(i)).base).collect();
+        assert!(bases.windows(2).all(|w| w[1] == w[0] + 1), "{bases:?}");
+        materialise(&mut *cp);
+        assert_eq!(pending_records(&*cp), 0);
+        assert_eq!(fib(cp).frames.len(), 1 + n);
+        assert!(inside(cp));
+        mach(cp).max_depth = depth;
+    }
+    drop(ctx);
+    drop(fiber);
+    records_teardown(m, &add);
+}
+
 /// A panic in a helper while records are pending makes their frames before it is parked: whoever
 /// raises it again finds the stack.
 fn a_panic_in_a_helper_makes_the_frames_of_the_records(m: &mut Machine, p: &Program) {
@@ -1332,6 +1381,7 @@ fn the_helpers_drive_clean() {
     a_call_through_the_table_pushes_and_pops_the_callee_frame(&mut m, &p);
     a_chain_of_exits_settles_every_frame_from_the_inside_out(&mut m, &p);
     materialise_makes_the_frames_of_the_records(&mut m, &p);
+    the_record_buffer_grows_and_every_record_stays_inside_it(&mut m, &p);
     a_panic_in_a_helper_makes_the_frames_of_the_records(&mut m, &p);
     a_pending_hook_panic_is_raised_with_the_frames_made(&mut m, &p);
     a_release_that_can_run_user_code_makes_the_frames_first(&mut m, &p);
