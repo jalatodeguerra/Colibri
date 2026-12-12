@@ -746,6 +746,7 @@ mod tests {
             let mut dst = vec![u64::MAX; n];
             let addr = dst.as_mut_ptr() as usize;
             let value = Val::Struct((0..n).map(|i| Val::Int(3 * i as i64 + 1)).collect());
+            // SAFETY: `dst` owns `8 * n` bytes, 8-aligned, the size and alignment of `wide(n)`.
             unsafe {
                 write_memory(&wide(n), &value, addr).unwrap();
                 assert_eq!(read_memory(&wide(n), addr), Ok(value));
@@ -764,6 +765,7 @@ mod tests {
         }));
         let mut dst = [u64::MAX; 2];
         let addr = dst.as_mut_ptr() as usize;
+        // SAFETY: `dst` owns 16 bytes, 8-aligned, the size and alignment of `Padded`.
         unsafe {
             write_memory(&padded, &Val::Struct(vec![Val::Int(-1), Val::Int(7)]), addr).unwrap();
         }
