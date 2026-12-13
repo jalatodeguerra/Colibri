@@ -1,6 +1,13 @@
 struct P { x: int, y: int }
 class Voice { note: int }
 
+// In a generic function the element type is the type parameter.
+fn reserved[T](n: int, first: T) -> List[T] {
+    let xs = List[T](capacity: n)
+    xs.push(first)
+    return xs
+}
+
 fn main() {
     let xs = List[int](capacity: 4)
     print(xs)
@@ -43,6 +50,11 @@ fn main() {
     nested.push(List[int](capacity: 8))
     nested[0].push(7)
     print(nested)
+
+    print(reserved(4, "a"))
+    let ints: List[int] = reserved(2, 7)
+    ints.push(8)
+    print(ints)
 }
 
 // expect: []
@@ -59,3 +71,5 @@ fn main() {
 // expect: 2 3
 // expect: 10
 // expect: [[7]]
+// expect: ["a"]
+// expect: [7, 8]

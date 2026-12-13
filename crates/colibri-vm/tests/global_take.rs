@@ -336,3 +336,26 @@ fn the_answer_for_one_global_is_not_the_answer_for_another() {
     assert_eq!(d.matches("PlaceGet").count(), 1, "{d}");
     assert_eq!(run(&src), "41 2 30 0\n");
 }
+
+// The cases below name the global without `print` (which declines on its own), so each fails
+// when its rule of the analysis is taken out.
+
+#[test]
+fn a_method_that_reads_the_global_in_an_expression_copies() {
+    let method = "fn bump(mut self) { self.x += g.y }";
+    copies(method, "", "g.bump()", "3 2 10 0\n");
+}
+
+#[test]
+fn a_method_that_reaches_the_global_through_plain_calls_copies() {
+    let method = "fn bump(mut self) { self.x += outer() }";
+    let extra = "fn outer() -> int => inner() + 1
+fn inner() -> int => g.x";
+    copies(method, extra, "g.bump()", "3 2 10 0\n");
+}
+
+#[test]
+fn a_method_that_reads_another_part_of_the_global_copies() {
+    let method = "fn bump(mut self) { self.x += seg.n + 1 }";
+    copies(method, "", "seg.a.bump()", "1 2 10 1\n");
+}
