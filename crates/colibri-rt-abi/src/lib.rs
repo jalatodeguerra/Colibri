@@ -45,7 +45,7 @@ pub const FAULT_CONVERT: u32 = 9;
 pub const FAULT_INTRINSIC: u32 = 10;
 /// A panic caught inside a runtime shim.
 pub const FAULT_SHIM_PANIC: u32 = 11;
-/// One past the last code this version of the compiler writes.
+/// One past the last code of this version of the block.
 pub const FAULT_CODES: u32 = 12;
 
 /// The name of a fault code, for logs and tests.
