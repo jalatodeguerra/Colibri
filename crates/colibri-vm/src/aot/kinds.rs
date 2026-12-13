@@ -70,19 +70,21 @@ pub(super) fn kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
             TypeDefKind::Class { .. } => Kind::Obj(*id),
             TypeDefKind::HostClass => {
                 let name = &p.types[id.0 as usize].name;
-                return Err(if matches!(name.as_str(), "AudioIO" | "Events" | "Transport") {
-                    format!(
-                        "`{name}` has no compiled form yet: its accessors lower to loads from \
+                return Err(
+                    if matches!(name.as_str(), "AudioIO" | "Events" | "Transport") {
+                        format!(
+                            "`{name}` has no compiled form yet: its accessors lower to loads from \
                          the `IoBlock` (design 3.6), which come with the compiled buffers (row \
                          8) and the `clap` package that declares the class; not yet built"
-                    )
-                } else {
-                    format!(
-                        "`{name}` is a host class: a `Value::Host` is never an argument, a \
+                        )
+                    } else {
+                        format!(
+                            "`{name}` is a host class: a `Value::Host` is never an argument, a \
                          receiver or a node of the graph of compiled code (design 8.3); take the \
                          numbers it needs"
-                    )
-                });
+                        )
+                    },
+                );
             }
             _ => {
                 return Err(format!(

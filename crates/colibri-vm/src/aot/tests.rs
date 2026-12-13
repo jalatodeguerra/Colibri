@@ -7,16 +7,16 @@ use std::rc::Rc;
 
 use cranelift_jit::{JITBuilder, JITModule};
 
+use colibri_check::HostEnv;
 use colibri_check::hir::{FnId, Program};
+use colibri_check::host::{body_hash, header_line};
 use colibri_core::heap::FROZEN_MESSAGE;
 use colibri_core::release::Release;
 use colibri_core::value::Value as CoValue;
-use colibri_check::HostEnv;
-use colibri_check::host::{body_hash, header_line};
 use colibri_rt_abi::rt::RtTableBuf;
 use colibri_rt_abi::{
-    FAULT_BOUNDS, FAULT_DIV_ZERO, FAULT_FROZEN_WRITE, FAULT_HELD_LIST, FAULT_INTRINSIC,
-    FAULT_NONE, FAULT_OVERFLOW, FAULT_SHIM_PANIC, Fault, IoBlock, RtShim, ShimTy, fault_name,
+    FAULT_BOUNDS, FAULT_DIV_ZERO, FAULT_FROZEN_WRITE, FAULT_HELD_LIST, FAULT_INTRINSIC, FAULT_NONE,
+    FAULT_OVERFLOW, FAULT_SHIM_PANIC, Fault, IoBlock, RtShim, ShimTy, fault_name,
 };
 use colibri_syntax::{SourceMap, Span};
 
@@ -108,6 +108,12 @@ pub(super) fn line_in(sources: &SourceMap, span: Span) -> u32 {
 /// default memory runs on Apple silicon as on Linux (it is what `cranelift-jit`'s own tests
 /// use). The functions are called from one thread, after `finalize_definitions`.
 fn jit_module() -> JITModule {
+    module_with(&super::REQUIRED_FLAGS)
+}
+
+/// The module of the tests with the given stack-probe flags (the compiler refuses any but the
+/// required ones; the negative controls build the others).
+fn module_with(probe_flags: &[(&str, &str)]) -> JITModule {
     use cranelift_codegen::isa;
     use cranelift_codegen::settings::{self, Configurable};
     let mut shared = settings::builder();
@@ -117,7 +123,7 @@ fn jit_module() -> JITModule {
         ("preserve_frame_pointers", "true"),
     ]
     .into_iter()
-    .chain(super::REQUIRED_FLAGS)
+    .chain(probe_flags.iter().copied())
     {
         shared.set(name, value).expect("a shared flag");
     }
@@ -182,7 +188,7 @@ impl Harness {
             let id = program
                 .host_fns
                 .iter()
-                .position(|h| h.name == *name)
+                .position(|h| h.name == *name || h.name.ends_with(&format!(".{name}")))
                 .unwrap_or_else(|| panic!("no host function {name}"));
             machine.set_host_fn(colibri_check::hir::HostFnId(id as u32), imp.clone());
         }
@@ -256,7 +262,17 @@ impl Harness {
             Ok(other) => panic!("a result the tests do not compare: {other:?}"),
             Err(p) => {
                 let code = fault_code_of(&p.message);
-                let top = p.stack.first().expect("a panic has a stack");
+                // The trace of a panic in a host function starts with the host function's own frame;
+                // compiled code names the compiled function that called it.
+                let top = p
+                    .stack
+                    .iter()
+                    .find(|f| {
+                        !self.program.host_fns.iter().any(|h| {
+                            h.name == f.function || h.name.ends_with(&format!(".{}", f.function))
+                        })
+                    })
+                    .expect("a panic has a stack");
                 Outcome::Fault(Observed {
                     code,
                     function: top.function.clone(),
@@ -1669,7 +1685,10 @@ fn every_math_op_is_the_libm_function_bit_for_bit() {
             src += &format!("fn f_{n}(x: float) -> float {{ return x.{n}() }}\n");
         }
     }
-    let roots: Vec<String> = MathFn::ALL.iter().map(|f| format!("f_{}", f.name())).collect();
+    let roots: Vec<String> = MathFn::ALL
+        .iter()
+        .map(|f| format!("f_{}", f.name()))
+        .collect();
     let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
     let mut h = Harness::new(&src, &roots);
     let vs = math_floats();
@@ -1714,7 +1733,9 @@ fn f_clamp(x: float, lo: float, hi: float) -> float { return x.clamp(lo, hi) }
         ],
     );
     let vs = math_floats();
-    for f in ["f_abs", "f_sqrt", "f_floor", "f_ceil", "f_round", "f_is_nan"] {
+    for f in [
+        "f_abs", "f_sqrt", "f_floor", "f_ceil", "f_round", "f_is_nan",
+    ] {
         assert_eq!(check_all(&mut h, f, &floats1(&vs)), 0, "{f}");
     }
     for f in ["f_min", "f_max"] {
@@ -1725,10 +1746,22 @@ fn f_clamp(x: float, lo: float, hi: float) -> float { return x.clamp(lo, hi) }
         Outcome::Float(b) => b,
         other => panic!("{other:?}"),
     };
-    assert_eq!(bits(h.check("f_round", &[Arg::Float(2.5)])), 3.0f64.to_bits());
-    assert_eq!(bits(h.check("f_round", &[Arg::Float(-2.5)])), (-3.0f64).to_bits());
-    assert_eq!(bits(h.check("f_floor", &[Arg::Float(-0.0)])), (-0.0f64).to_bits());
-    assert_eq!(bits(h.check("f_ceil", &[Arg::Float(-0.5)])), (-0.0f64).to_bits());
+    assert_eq!(
+        bits(h.check("f_round", &[Arg::Float(2.5)])),
+        3.0f64.to_bits()
+    );
+    assert_eq!(
+        bits(h.check("f_round", &[Arg::Float(-2.5)])),
+        (-3.0f64).to_bits()
+    );
+    assert_eq!(
+        bits(h.check("f_floor", &[Arg::Float(-0.0)])),
+        (-0.0f64).to_bits()
+    );
+    assert_eq!(
+        bits(h.check("f_ceil", &[Arg::Float(-0.5)])),
+        (-0.0f64).to_bits()
+    );
     // `clamp` over a grid of ranges: the empty ones (and a NaN bound) are the `INTRINSIC` fault
     // in the interpreter's panic and in the record, on the same line.
     let mut faults = 0;
@@ -1757,12 +1790,18 @@ fn f_max(x: float, y: float) -> float { return x.max(y) }
 "#;
     let mut h = Harness::new(src, &["f_min", "f_max"]);
     let (z, nz) = (0.0f64, -0.0f64);
-    let out = |h: &mut Harness, f: &str, a: f64, b: f64| match h.check(f, &[Arg::Float(a), Arg::Float(b)]) {
+    let out = |h: &mut Harness, f: &str, a: f64, b: f64| match h
+        .check(f, &[Arg::Float(a), Arg::Float(b)])
+    {
         Outcome::Float(bits) => bits,
         other => panic!("{other:?}"),
     };
     for (a, b) in [(z, nz), (nz, z), (nz, nz)] {
-        assert_eq!(out(&mut h, "f_min", a, b), nz.to_bits(), "min({a:?}, {b:?})");
+        assert_eq!(
+            out(&mut h, "f_min", a, b),
+            nz.to_bits(),
+            "min({a:?}, {b:?})"
+        );
     }
     assert_eq!(out(&mut h, "f_min", z, z), z.to_bits());
     for (a, b) in [(z, nz), (nz, z), (z, z)] {
@@ -1786,8 +1825,14 @@ fn the_table_wrappers_and_the_interpreters_functions_agree() {
     for &x in &vs {
         for &y in &vs {
             let same = |a: f64, b: f64| a.to_bits() == b.to_bits();
-            assert!(same(colibri_core::num::fmin(x, y), colibri_rt_abi::rt::rt_fmin(x, y)));
-            assert!(same(colibri_core::num::fmax(x, y), colibri_rt_abi::rt::rt_fmax(x, y)));
+            assert!(same(
+                colibri_core::num::fmin(x, y),
+                colibri_rt_abi::rt::rt_fmin(x, y)
+            ));
+            assert!(same(
+                colibri_core::num::fmax(x, y),
+                colibri_rt_abi::rt::rt_fmax(x, y)
+            ));
         }
     }
 }
@@ -1811,7 +1856,9 @@ fn i_wmul(a: int, b: int) -> int { return a.wrapping_mul(b) }
 "#;
     let mut h = Harness::new(
         src,
-        &["i_abs", "i_min", "i_max", "i_clamp", "i_wadd", "i_wsub", "i_wmul"],
+        &[
+            "i_abs", "i_min", "i_max", "i_clamp", "i_wadd", "i_wsub", "i_wmul",
+        ],
     );
     assert_eq!(check_all(&mut h, "i_abs", &ints1()), 1);
     for f in ["i_min", "i_max", "i_wadd", "i_wsub", "i_wmul"] {
@@ -1821,8 +1868,13 @@ fn i_wmul(a: int, b: int) -> int { return a.wrapping_mul(b) }
     for &a in &INTS {
         for &b in &INTS {
             for &c in &[0, 1, -1, 50, i64::MAX, i64::MIN] {
-                if let Outcome::Fault(o) = h.check("i_clamp", &[Arg::Int(a), Arg::Int(b), Arg::Int(c)]) {
-                    assert_eq!((o.code, o.function.as_str(), o.line), (FAULT_INTRINSIC, "i_clamp", 8));
+                if let Outcome::Fault(o) =
+                    h.check("i_clamp", &[Arg::Int(a), Arg::Int(b), Arg::Int(c)])
+                {
+                    assert_eq!(
+                        (o.code, o.function.as_str(), o.line),
+                        (FAULT_INTRINSIC, "i_clamp", 8)
+                    );
                     faults += 1;
                 }
             }
@@ -1832,7 +1884,607 @@ fn i_wmul(a: int, b: int) -> int { return a.wrapping_mul(b) }
     let Outcome::Fault(o) = h.check("i_abs", &[Arg::Int(i64::MIN)]) else {
         panic!("no fault")
     };
-    assert_eq!((o.code, o.function.as_str(), o.line), (FAULT_OVERFLOW, "i_abs", 3));
+    assert_eq!(
+        (o.code, o.function.as_str(), o.line),
+        (FAULT_OVERFLOW, "i_abs", 3)
+    );
+}
+
+// ---- host shims ----
+
+mod shims {
+    use super::*;
+    use colibri_core::host::HostFault;
+
+    pub const BODY: &str = "\
+@realtime fn scale(x: float, k: int) -> float
+@realtime fn is_big(x: float) -> bool
+@realtime fn flip(b: bool) -> bool
+@realtime fn halve(i: int) -> int
+@realtime fn div_checked(a: int, b: int) -> int
+@realtime fn boom(a: int) -> int
+@realtime fn poke(a: int)
+fn unmarked(a: int) -> int
+";
+
+    pub extern "C" fn scale(_io: *mut IoBlock, x: f64, k: i64) -> f64 {
+        x * k as f64 + 0.25
+    }
+    pub extern "C" fn is_big(_io: *mut IoBlock, x: f64) -> bool {
+        x > 100.0
+    }
+    pub extern "C" fn flip(_io: *mut IoBlock, b: bool) -> bool {
+        !b
+    }
+    pub extern "C" fn halve(_io: *mut IoBlock, i: i64) -> i64 {
+        i / 2
+    }
+    pub extern "C" fn div_checked(io: *mut IoBlock, a: i64, b: i64) -> i64 {
+        if b == 0 {
+            // SAFETY: the compiled caller passes its live block.
+            unsafe { (*io).fault.code = FAULT_DIV_ZERO };
+            return 0;
+        }
+        a.wrapping_div(b)
+    }
+    pub extern "C" fn boom(io: *mut IoBlock, a: i64) -> i64 {
+        // SAFETY: the caller's block is live and nothing else uses it.
+        unsafe {
+            colibri_rt_abi::rt::guard(io, -1, || {
+                if a > 0 {
+                    std::panic::resume_unwind(Box::new("a shim of the test"));
+                }
+                a
+            })
+        }
+    }
+    pub extern "C" fn poke(_io: *mut IoBlock, _a: i64) {}
+
+    pub fn shim(ptr: *const (), params: &'static [ShimTy], ret: ShimTy) -> RtShim {
+        RtShim { ptr, params, ret }
+    }
+
+    pub fn setup() -> Setup {
+        use ShimTy::*;
+        let imp = |f: fn(&[CoValue]) -> Result<CoValue, HostFault>| -> HostImpl {
+            Rc::new(move |_m, _f, args| f(args))
+        };
+        let f = |v: &CoValue| match v {
+            CoValue::Float(f) => *f,
+            other => panic!("{other:?}"),
+        };
+        let i = |v: &CoValue| match v {
+            CoValue::Int(i) => *i,
+            other => panic!("{other:?}"),
+        };
+        let _ = (f, i);
+        Setup {
+            host: Some(host_env(BODY)),
+            impls: vec![
+                (
+                    "scale",
+                    imp(|a| match (&a[0], &a[1]) {
+                        (CoValue::Float(x), CoValue::Int(k)) => {
+                            Ok(CoValue::Float(x * *k as f64 + 0.25))
+                        }
+                        _ => unreachable!(),
+                    }),
+                ),
+                (
+                    "is_big",
+                    imp(|a| match &a[0] {
+                        CoValue::Float(x) => Ok(CoValue::Bool(*x > 100.0)),
+                        _ => unreachable!(),
+                    }),
+                ),
+                (
+                    "flip",
+                    imp(|a| match &a[0] {
+                        CoValue::Bool(b) => Ok(CoValue::Bool(!*b)),
+                        _ => unreachable!(),
+                    }),
+                ),
+                (
+                    "halve",
+                    imp(|a| match &a[0] {
+                        CoValue::Int(i) => Ok(CoValue::Int(i / 2)),
+                        _ => unreachable!(),
+                    }),
+                ),
+                (
+                    "div_checked",
+                    imp(|a| match (&a[0], &a[1]) {
+                        (CoValue::Int(_), CoValue::Int(0)) => {
+                            Err(HostFault::Panic("division by zero".into()))
+                        }
+                        (CoValue::Int(a), CoValue::Int(b)) => Ok(CoValue::Int(a.wrapping_div(*b))),
+                        _ => unreachable!(),
+                    }),
+                ),
+                ("poke", imp(|_| Ok(CoValue::Unit))),
+            ],
+            shims: vec![
+                ("scale", shim(scale as *const (), &[Float, Int], Float)),
+                ("is_big", shim(is_big as *const (), &[Float], Bool)),
+                ("flip", shim(flip as *const (), &[Bool], Bool)),
+                ("halve", shim(halve as *const (), &[Int], Int)),
+                (
+                    "div_checked",
+                    shim(div_checked as *const (), &[Int, Int], Int),
+                ),
+                ("boom", shim(boom as *const (), &[Int], Int)),
+                ("poke", shim(poke as *const (), &[Int], Unit)),
+            ],
+            options: Options::default(),
+        }
+    }
+}
+
+const SHIM_SRC: &str = r#"
+@realtime
+fn f_scale(x: float, k: int) -> float {
+    return scale(x, k)
+}
+@realtime
+fn f_bools(x: float, b: bool) -> bool {
+    return flip(is_big(x) == b)
+}
+@realtime
+fn f_halve(i: int) -> int {
+    poke(i)
+    return halve(i) + halve(i + 1)
+}
+@realtime
+fn f_div(a: int, b: int) -> int {
+    return div_checked(a, b) + 1
+}
+@realtime
+fn f_mid(a: int, b: int) -> int {
+    let r = f_div(a, b)
+    return r * 2
+}
+@realtime
+fn f_top(a: int, b: int) -> int {
+    return f_mid(a, b) + 5
+}
+@realtime
+fn f_boom(a: int) -> int {
+    return boom(a) + 1
+}
+@realtime
+fn f_boom_up(a: int) -> int {
+    let r = f_boom(a)
+    return r + 7
+}
+"#;
+
+#[test]
+fn a_realtime_host_function_is_a_call_through_the_table_with_the_interpreters_result() {
+    let setup = shims::setup();
+    let mut h = Harness::build(
+        &setup,
+        SHIM_SRC,
+        &["f_scale", "f_bools", "f_halve", "f_top"],
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let uses: Vec<&str> = h.compiled.shims.iter().map(|s| s.name.as_str()).collect();
+    for want in [
+        "host.scale",
+        "host.is_big",
+        "host.flip",
+        "host.halve",
+        "host.poke",
+        "host.div_checked",
+    ] {
+        assert!(uses.contains(&want), "{want} in {uses:?}");
+    }
+    assert!(
+        h.compiled
+            .shims
+            .iter()
+            .all(|s| s.slot >= colibri_rt_abi::slot::HOST)
+    );
+    for x in math_floats() {
+        for k in [0i64, 1, -3, 1 << 40] {
+            h.check("f_scale", &[Arg::Float(x), Arg::Int(k)]);
+        }
+        for b in [false, true] {
+            h.check("f_bools", &[Arg::Float(x), Arg::Bool(b)]);
+        }
+    }
+    for i in [0i64, 1, -1, 7, i64::MAX - 1, i64::MIN] {
+        h.check("f_halve", &[Arg::Int(i)]);
+    }
+}
+
+#[test]
+fn a_fault_a_shim_writes_gets_the_function_and_the_line_of_the_call() {
+    let setup = shims::setup();
+    let mut h = Harness::build(&setup, SHIM_SRC, &["f_top"]).unwrap_or_else(|e| panic!("{e}"));
+    let ok = h.check("f_top", &[Arg::Int(9), Arg::Int(3)]);
+    assert_eq!(ok, Outcome::Int((9 / 3 + 1) * 2 + 5));
+    let Outcome::Fault(o) = h.check("f_top", &[Arg::Int(9), Arg::Int(0)]) else {
+        panic!("no fault")
+    };
+    assert_eq!((o.code, o.function.as_str()), (FAULT_DIV_ZERO, "f_div"));
+    // The call is on the line of `return div_checked(a, b) + 1`.
+    assert_eq!(
+        SHIM_SRC.lines().nth(o.line as usize - 1).map(str::trim),
+        Some("return div_checked(a, b) + 1")
+    );
+}
+
+#[test]
+fn a_panic_in_a_shim_is_a_fault_and_never_unwinds_into_compiled_frames() {
+    let setup = shims::setup();
+    let h = Harness::build(&setup, SHIM_SRC, &["f_boom_up"]).unwrap_or_else(|e| panic!("{e}"));
+    let (out, io) = h.run_compiled("f_boom_up", &[Arg::Int(0)]);
+    assert_eq!(out, Outcome::Int(0 + 1 + 7));
+    assert_eq!(io.fault.code, FAULT_NONE);
+    // The panic is caught by `guard` in the shim (this call returns, it does not unwind), the
+    // code is `SHIM_PANIC` with the function and the line of the call, and the caller above
+    // returns at once with the record untouched.
+    let (out, io) = h.run_compiled("f_boom_up", &[Arg::Int(5)]);
+    let Outcome::Fault(o) = out else {
+        panic!("{out:?}")
+    };
+    assert_eq!((o.code, o.function.as_str()), (FAULT_SHIM_PANIC, "f_boom"));
+    assert_eq!(
+        SHIM_SRC.lines().nth(o.line as usize - 1).map(str::trim),
+        Some("return boom(a) + 1")
+    );
+    assert_eq!(io.fault.code, FAULT_SHIM_PANIC);
+}
+
+#[test]
+fn a_host_function_the_compiler_cannot_call_is_refused_with_its_name_and_the_reason() {
+    let refuse = |body: &str, src: &str| -> String {
+        let setup = Setup {
+            host: Some(host_env(body)),
+            ..Setup::default()
+        };
+        match Harness::build(&setup, src, &["f"]) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("compiled: {src}"),
+        }
+    };
+    // Not marked realtime: the checker's own pass refuses it before the compiler is asked, so
+    // the program has to be one that the checker lets through: an unmarked caller is not
+    // compiled, and a marked one cannot call it (see colibri-check). The compiler still checks.
+    let m = refuse(
+        "@realtime fn open(a: int) -> Rt\n@host class Rt {}\nimpl Rt {\n    @realtime fn level(self) -> float\n}\n",
+        "@realtime\nfn f(a: int) -> float {\n    let r = open(a)\n    return r.level()\n}\n",
+    );
+    assert!(
+        m.contains("`host.open`") && m.contains("a `Value::Host` is never"),
+        "{m}"
+    );
+    let m = refuse(
+        "@host class AudioIO {}\nimpl AudioIO {\n    @realtime fn frames(self) -> int\n}\n@realtime fn get() -> AudioIO\n",
+        "@realtime\nfn f() -> int {\n    let io = get()\n    return io.frames()\n}\n",
+    );
+    assert!(m.contains("not yet") && m.contains("row 8"), "{m}");
+    let m = refuse(
+        "@realtime fn view(a: int) -> Slice[float]\n",
+        "@realtime\nfn f(a: int) -> int {\n    let v = view(a)\n    return v.len()\n}\n",
+    );
+    assert!(m.contains("`host.view`") && m.contains("row 8"), "{m}");
+}
+
+#[test]
+fn a_table_without_the_shim_or_with_another_signature_is_refused() {
+    use colibri_rt_abi::rt::TableError;
+    let setup = shims::setup();
+    let h = Harness::build(&setup, SHIM_SRC, &["f_scale"]).unwrap_or_else(|e| panic!("{e}"));
+    let none = |_: &str| None;
+    assert!(matches!(
+        super::build_table(&h.compiled, &none),
+        Err(TableError::Missing(_))
+    ));
+    let wrong = |_: &str| {
+        Some(shims::shim(
+            shims::halve as *const (),
+            &[ShimTy::Int],
+            ShimTy::Int,
+        ))
+    };
+    assert!(matches!(
+        super::build_table(&h.compiled, &wrong),
+        Err(TableError::Signature { .. })
+    ));
+}
+
+// ---- the stack ----
+
+/// `n` values that are all live at the end (each from a call, which the optimiser does not move to
+/// its use): the function's frame is at least `8 * n` bytes of
+/// spills, more than the page the probes step by when `n` is over 512.
+fn wide_function(name: &str, n: usize) -> String {
+    let mut s = format!(
+        "@realtime\nfn {name}_one(x: float) -> float {{\n    return x * 1.5\n}}\n@realtime\nfn {name}(x: float) -> float {{\n"
+    );
+    for i in 0..n {
+        s.push_str(&format!("    let v{i} = {name}_one(x + {i}.25)\n"));
+    }
+    s.push_str("    let a1 = v0 + v1\n");
+    for i in 2..n {
+        s.push_str(&format!("    let a{i} = a{} + v{i}\n", i - 1));
+    }
+    s.push_str(&format!("    return a{}\n}}\n", n - 1));
+    s
+}
+
+fn frame_of(h: &Harness, name: &str) -> u64 {
+    let id = h.program.fn_by_name(name).expect("a function");
+    h.compiled
+        .stack
+        .frames
+        .iter()
+        .find(|(f, _)| *f == id)
+        .unwrap_or_else(|| panic!("no frame for {name}"))
+        .1
+}
+
+#[test]
+fn a_frame_over_a_page_is_probed_inline_and_computes_the_same() {
+    let src = wide_function("wide", 700);
+    let mut h = Harness::new(&src, &["wide"]);
+    assert!(frame_of(&h, "wide") > 4096, "{}", frame_of(&h, "wide"));
+    for x in [0.0, 1.0, -2.5, 1e300, f64::NAN] {
+        h.check("wide", &[Arg::Float(x)]);
+    }
+}
+
+#[test]
+fn the_stack_bound_is_the_deepest_path_of_frames_plus_what_the_table_needs() {
+    let src = format!(
+        "{}{}",
+        wide_function("big", 600),
+        r#"
+@realtime
+fn leaf(x: float) -> float {
+    return x * 2.0
+}
+@realtime
+fn mid(x: float) -> float {
+    return leaf(x) + leaf(x + 1.0)
+}
+@realtime
+fn rounds(x: float) -> float {
+    return x.floor() + mid(x)
+}
+@realtime
+fn top(x: float) -> float {
+    return mid(x) + big(x)
+}
+@realtime
+fn top2(x: float) -> float {
+    return rounds(x) + leaf(x)
+}
+"#
+    );
+    let h = Harness::new(&src, &["top", "top2"]);
+    let f = |n: &str| frame_of(&h, n);
+    let bound_of = |n: &str| {
+        let id = h.program.fn_by_name(n).expect("a function");
+        h.compiled
+            .stack
+            .roots
+            .iter()
+            .find(|(r, _)| *r == id)
+            .expect("a root")
+            .1
+    };
+    // `top` calls `mid` -> `leaf` and `big`: the deeper of the two paths, no table in it.
+    let deepest = f("top") + (f("mid") + f("leaf")).max(f("big") + f("big_one"));
+    assert_eq!(bound_of("top"), deepest);
+    // `rounds` calls the table (`floor`): the run-time functions below its frame are counted,
+    // and the path through `mid` is shorter than that allowance.
+    let below = (f("mid") + f("leaf")).max(super::RUNTIME_STACK);
+    assert_eq!(bound_of("top2"), f("top2") + f("rounds") + below);
+    assert_eq!(
+        h.compiled.stack.bound,
+        bound_of("top").max(bound_of("top2"))
+    );
+    assert!(h.compiled.stack.largest_frame >= f("big"));
+}
+
+#[test]
+fn a_bound_over_the_limit_is_a_build_error_naming_the_function() {
+    let src = format!(
+        "{}{}",
+        wide_function("big", 600),
+        "@realtime\nfn top(x: float) -> float {\n    return big(x)\n}\n"
+    );
+    let ok = Harness::try_new(&src, &["top"]).expect("under the default limit");
+    let bound = ok.compiled.stack.bound;
+    let setup = Setup {
+        options: Options {
+            stack_limit: bound - 1,
+            ..Options::default()
+        },
+        ..Setup::default()
+    };
+    match Harness::build(&setup, &src, &["top"]) {
+        Err(Error::Stack {
+            function,
+            bound: b,
+            limit,
+        }) => {
+            assert_eq!((function.as_str(), b, limit), ("top", bound, bound - 1));
+        }
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("compiled over the limit"),
+    }
+    let setup = Setup {
+        options: Options {
+            stack_limit: bound,
+            ..Options::default()
+        },
+        ..Setup::default()
+    };
+    assert!(Harness::build(&setup, &src, &["top"]).is_ok());
+}
+
+thread_local! {
+    static PROBE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+extern "C" fn probe(_io: *mut IoBlock, _a: i64) {
+    let here = 0u8;
+    PROBE.with(|p| p.set(std::hint::black_box(&here) as *const u8 as usize));
+}
+
+#[test]
+fn the_stack_a_run_uses_is_between_the_frames_and_the_bound() {
+    let src = format!(
+        "{}{}",
+        wide_function("big", 600),
+        r#"
+@realtime
+fn deep(x: float, a: int) -> float {
+    poke(a)
+    return x
+}
+@realtime
+fn mid(x: float, a: int) -> float {
+    return big(x) + deep(x, a)
+}
+@realtime
+fn top(x: float, a: int) -> float {
+    return mid(x, a) * 2.0
+}
+"#
+    );
+    let mut setup = shims::setup();
+    setup.shims = vec![(
+        "poke",
+        shims::shim(probe as *const (), &[ShimTy::Int], ShimTy::Unit),
+    )];
+    let h = Harness::build(&setup, &src, &["top"]).unwrap_or_else(|e| panic!("{e}"));
+    let before = 0u8;
+    let start = std::hint::black_box(&before) as *const u8 as usize;
+    let (out, _) = h.run_compiled("top", &[Arg::Float(1.0), Arg::Int(0)]);
+    assert!(!matches!(out, Outcome::Fault(_)), "{out:?}");
+    let used = start - PROBE.with(|p| p.get());
+    let frames = ["top", "mid", "deep"]
+        .map(|n| frame_of(&h, n))
+        .iter()
+        .sum::<u64>();
+    let bound = h.compiled.stack.bound;
+    // Slack for the test's own frames between `before` and the call (a few hundred bytes).
+    assert!(used as u64 <= bound + 1024, "used {used}, bound {bound}");
+    assert!(used as u64 + 1024 >= frames, "used {used}, frames {frames}");
+}
+
+#[test]
+fn a_module_without_inline_probes_is_refused() {
+    use cranelift_module::Module;
+    for flags in [
+        &[
+            ("enable_probestack", "false"),
+            ("probestack_strategy", "inline"),
+        ][..],
+        &[
+            ("enable_probestack", "true"),
+            ("probestack_strategy", "outline"),
+        ][..],
+    ] {
+        let mut module = module_with(flags);
+        let program = crate::source::check_source("fn main() {}\n")
+            .expect("checks")
+            .0;
+        let r = compile_with(&mut module, &program, &[], &|_| 0, &Options::default());
+        let Err(Error::Backend(m)) = r else {
+            panic!("compiled with {flags:?}")
+        };
+        assert!(m.contains("probestack"), "{m}");
+        let _ = module.isa();
+    }
+}
+
+// ---- no symbol outside the module ----
+
+/// The machine code of a function with a frame of `bytes`, compiled by `module`.
+fn big_frame_code(module: &mut JITModule, bytes: u32) -> cranelift_codegen::Context {
+    use cranelift_codegen::ir::types::I64;
+    use cranelift_codegen::ir::{
+        AbiParam, InstBuilder, StackSlotData, StackSlotKind, UserFuncName,
+    };
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+    use cranelift_module::{Linkage, Module};
+    let mut sig = module.make_signature();
+    sig.params.push(AbiParam::new(I64));
+    let id = module
+        .declare_function("big_frame", Linkage::Export, &sig)
+        .expect("declares");
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig;
+    ctx.func.name = UserFuncName::user(0, id.as_u32());
+    let mut fbc = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let slot = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes, 4));
+    let p = b.block_params(entry)[0];
+    b.ins().stack_store(I64, p, slot, 0);
+    b.ins().return_(&[]);
+    b.seal_all_blocks();
+    b.finalize(module.isa().frontend_config());
+    module.define_function(id, &mut ctx).expect("defines");
+    ctx
+}
+
+#[test]
+fn a_frame_that_needs_a_probe_function_is_a_symbol_the_check_refuses() {
+    use cranelift_module::Module;
+    // The control: with the outline strategy a large frame calls the probe function, which the
+    // object would not define (7.4.5). With the required flags the same code has no call.
+    let mut outline = module_with(&[
+        ("enable_probestack", "true"),
+        ("probestack_strategy", "outline"),
+    ]);
+    let ctx = big_frame_code(&mut outline, 64 * 1024);
+    let isa = outline.isa();
+    match super::check_symbols("big_frame", isa, &ctx) {
+        Err(Error::Backend(m)) => assert!(
+            m.contains("big_frame") && m.contains("outside the module"),
+            "{m}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    let mut inline = jit_module();
+    let ctx = big_frame_code(&mut inline, 64 * 1024);
+    super::check_symbols("big_frame", inline.isa(), &ctx).expect("inline probes name no symbol");
+}
+
+#[test]
+fn compiled_math_and_shims_name_no_symbol_but_the_functions_of_the_module() {
+    // Every math form, the rounding ones included, on the baseline ISA; `compile` runs the
+    // check on every function, so a libcall (`floor` without SSE4.1, `fma`, `memcpy`) would be
+    // an error here. What it declares is the module's own functions, all of them `Export`.
+    use colibri_check::hir::MathFn;
+    let mut src = String::from(
+        "@realtime\nfn all(x: float, y: float) -> float {\n    let r0 = x.floor() + x.ceil() + x.round() + x.sqrt() + x.abs()\n    let r1 = x.min(y) + x.max(y) + x.clamp(-1.0, 1.0)\n",
+    );
+    for (k, f) in MathFn::ALL.iter().enumerate() {
+        let n = f.name();
+        if f.arity() == 2 {
+            src += &format!("    let m{k} = x.{n}(y)\n");
+        } else {
+            src += &format!("    let m{k} = x.{n}()\n");
+        }
+    }
+    src += "    return r0 + r1";
+    for k in 0..MathFn::ALL.len() {
+        src += &format!(" + m{k}");
+    }
+    src += "\n}\n";
+    let src = src.as_str();
+    let h = Harness::try_new(src, &["all"]);
+    let h = h.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(h.compiled.functions.len(), 1);
 }
 
 /// Every M1 row is either lowered by this part, with the differential test of this file that
