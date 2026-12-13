@@ -164,11 +164,12 @@ fn check_bufs(h: &mut Harness, name: &str, make: &dyn Fn() -> Vec<Arg>) -> Outco
     check_with(h, name, make, false)
 }
 
-/// As [`check_bufs`], but a float element that is a NaN in one tier need only be a NaN in the
-/// other. The result of an operation on two NaNs of different payloads is the payload of one of
-/// them, and which one is the hardware's and the code generator's choice (the operands of a
-/// commutative operation may be swapped): the interpreter and the kernels may differ there, so
-/// the tests that put NaNs on both sides of an operation compare the class of the NaN only.
+/// As [`check_bufs`], but a float element, or a `float` result, that is a NaN in one tier need
+/// only be a NaN in the other. The result of an operation on two NaNs of different payloads is
+/// the payload of one of them, and which one is the hardware's and the code generator's choice
+/// (the operands of a commutative operation may be swapped): it is unspecified across tiers, so
+/// the tests that put NaNs on both sides of an operation compare the class of the NaN only (and
+/// the others compare bit for bit).
 fn check_loose(h: &mut Harness, name: &str, make: &dyn Fn() -> Vec<Arg>) -> Outcome {
     check_with(h, name, make, true)
 }
@@ -200,7 +201,11 @@ fn check_with(h: &mut Harness, name: &str, make: &dyn Fn() -> Vec<Arg>, loose: b
     let (a, b) = (make(), make());
     let want = h.interpret(name, &a);
     let (got, io) = h.run_compiled(name, &b);
-    assert_eq!(got, want, "{name}: compiled {got:?}, interpreter {want:?}");
+    let nan = |o: &Outcome| matches!(o, Outcome::Float(x) if f64::from_bits(*x).is_nan());
+    assert!(
+        got == want || (loose && nan(&got) && nan(&want)),
+        "{name}: compiled {got:?}, interpreter {want:?}"
+    );
     if let Outcome::Fault(o) = &got {
         assert_eq!(io.fault.code, o.code);
     } else {
@@ -436,8 +441,8 @@ fn row_buffer_narrow_element_types() {
     assert!(converts > 20 && bounds >= 4, "{converts} {bounds}");
 }
 
-/// The value a conversion refuses is named like the interpreter names it, and the buffer keeps
-/// what it had.
+/// A value a narrowing conversion refuses is the `CONVERT` fault in both tiers, and the buffer
+/// keeps what it had; the bounds of `i32` themselves fit.
 #[test]
 fn a_narrowing_store_that_does_not_fit_faults_and_leaves_the_buffer_alone() {
     let mut h = Harness::new(NARROW, &["put32", "put8"]);
@@ -449,7 +454,7 @@ fn a_narrowing_store_that_does_not_fit_faults_and_leaves_the_buffer_alone() {
     assert!(faults(&got, FAULT_CONVERT));
     assert_eq!(io.fault.code, FAULT_CONVERT);
     assert_eq!(w.to_bytes(), before);
-    let (b, _) = (bi32(4), 0);
+    let b = bi32(4);
     let before = b.to_bytes();
     let (got, _) = h.run_compiled(
         "put32",
@@ -462,6 +467,57 @@ fn a_narrowing_store_that_does_not_fit_faults_and_leaves_the_buffer_alone() {
         &[Arg::Buf(b.clone()), Arg::Int(1), Arg::Int(-(1 << 31))],
     );
     assert_eq!(got, Outcome::Unit);
+    let (got, _) = h.run_compiled(
+        "put32",
+        &[Arg::Buf(b.clone()), Arg::Int(2), Arg::Int((1 << 31) - 1)],
+    );
+    assert_eq!(got, Outcome::Unit);
+    assert_eq!(b.get(1).unwrap(), CoValue::Int(i64::from(i32::MIN)));
+    assert_eq!(b.get(2).unwrap(), CoValue::Int(i64::from(i32::MAX)));
+}
+
+/// `float(i)` and `f32(x)` on their own (not fused into a store): the integers where `int` to
+/// `float` rounds (ties to even above 2^53, and above 2^24, where a conversion through `f32`
+/// would round once more), and the `float`s where `f32` rounds, overflows or underflows.
+const CONVERT: &str = r#"
+fn i2f(v: int) -> float { return float(v) }
+fn f2f32(b: Buffer[f32], x: float) {
+    let t = f32(x)
+    b[0] = t
+}
+"#;
+
+#[test]
+fn int_to_float_and_float_to_f32_round_like_the_interpreter() {
+    let mut h = Harness::new(CONVERT, &["i2f", "f2f32"]);
+    let p53 = 1i64 << 53;
+    for v in [
+        0,
+        -1,
+        (1 << 24) + 1,
+        -(1 << 24) - 1,
+        p53 + 1,
+        p53 + 3,
+        -p53 - 1,
+        -p53 - 3,
+        i64::MAX,
+        i64::MAX - 1024,
+        i64::MIN,
+        i64::MIN + 1,
+    ] {
+        check_bufs(&mut h, "i2f", &|| vec![Arg::Int(v)]);
+    }
+    let halfway = f64::from(1.0f32) + f64::from(f32::EPSILON) / 2.0;
+    for x in F64S.into_iter().chain([
+        halfway,
+        -halfway,
+        f64::from(f32::MAX) * (1.0 + f64::EPSILON),
+        3.4028235677973366e38,
+        1e-46,
+        f64::from(f32::from_bits(1)) / 2.0,
+    ]) {
+        check_bufs(&mut h, "f2f32", &|| vec![Arg::Buf(bf32(2)), Arg::Float(x)]);
+    }
 }
 
 // ---- bulk operations ----
@@ -805,7 +861,8 @@ const SLICE_FNS: [&str; 9] = [
 fn row_slice_index_read_write_len() {
     let mut h = Harness::new(SLICES, &SLICE_FNS);
     for n in [0usize, 1, 5, 8] {
-        check_bufs(&mut h, "sum_of", &|| vec![Arg::Buf(bf64(n))]);
+        // A buffer of 8 holds two NaNs of different payloads, and the sum adds one to the other.
+        check_loose(&mut h, "sum_of", &|| vec![Arg::Buf(bf64(n))]);
         for k in F64S {
             check_bufs(&mut h, "ramp", &|| vec![Arg::Buf(bf64(n)), Arg::Float(k)]);
             check_bufs(&mut h, "both", &|| vec![Arg::Buf(bf64(n)), Arg::Float(k)]);
@@ -1084,14 +1141,9 @@ fn compiled_bulk_operations_on_overlapping_host_views_are_memmoves() {
                     }
                 }
             }
-            let same_start = d0 == s0;
-            if name == "b_copy" || same_start || d0 + n as usize <= s0 || s0 + n as usize <= d0 {
-                assert_eq!(mem, want, "{name} {d0} {s0}");
-            } else {
-                // Partial overlap of the arithmetic kernels: the result is the in-order one
-                // (a destination element is written before a later source element is read).
-                assert_eq!(mem, want, "{name} {d0} {s0}");
-            }
+            // With a partial overlap, the arithmetic kernels give the in-order result (a
+            // destination element is written before a later source element is read).
+            assert_eq!(mem, want, "{name} {d0} {s0}");
         }
     }
 }

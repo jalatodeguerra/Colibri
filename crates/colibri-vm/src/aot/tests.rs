@@ -2468,8 +2468,8 @@ fn stack_used(f: impl FnOnce() + 'static) -> u64 {
 /// The stack the run-time functions of the table use (design 7.4.8: the bound adds
 /// `RUNTIME_STACK` under a frame that calls the table): each math wrapper over inputs that take
 /// `libm` down its deepest paths (the large-argument reduction of `sin`, the subnormals of `pow`),
-/// `rt_gcd`, and the shim guard with a body that returns and one that panics (the unwinder; a
-/// panic hook runs on top of that and is the embedder's, row 11). The allowance is at least
+/// `rt_gcd`, the buffer kernels (row 8), and the shim guard with a body that returns and one
+/// that panics (the unwinder; a panic hook runs on top of that and is the embedder's, row 11). The allowance is at least
 /// twice the largest, measured in a debug build, whose frames are larger than a release build's.
 #[cfg(unix)]
 #[test]
@@ -2574,6 +2574,43 @@ fn the_run_time_functions_use_at_most_half_their_stack_allowance() {
                 })
             };
             assert_eq!((r, io.fault.code), (-1, FAULT_SHIM_PANIC));
+        }),
+    ));
+    // The buffer kernels (row 8), over every element kind and every path: long views (the
+    // vectorized loops, `memset`, `memmove`), a view onto itself, partly overlapping views, and
+    // the faults (two lengths, a kind an operation does not have).
+    let mut words = vec![0u64; 2 * 4096 + 16];
+    all.push((
+        "buffer kernels",
+        stack_used(move || {
+            use colibri_rt_abi::{ELEM_F32, ELEM_F64, ELEM_I32, ELEM_I64, ELEM_U8};
+            let mut io = IoBlock::empty();
+            let base = words.as_mut_ptr().cast::<u8>();
+            let n = 4096u64;
+            for elem in [ELEM_F32, ELEM_F64, ELEM_I32, ELEM_I64, ELEM_U8] {
+                // SAFETY: `words` holds 2 * 4096 + 16 words, so every view below (at most 4096
+                // elements of at most 8 bytes, starting at most 4096 + 8 words in) lies inside
+                // it; the kernels take raw pointers, so the overlaps are allowed; `io` is live.
+                unsafe {
+                    let (d, s) = (base, base.add(n as usize * 8).cast_const());
+                    let shifted = base.add(24).cast_const();
+                    rt::rt_buf_fill(&mut io, d, n, elem, 0x3ff0_0000_0000_0000);
+                    rt::rt_buf_copy(&mut io, d, n, s, n, elem);
+                    rt::rt_buf_copy(&mut io, d, n, shifted, n, elem);
+                    rt::rt_buf_copy(&mut io, d, n, s, n - 1, elem);
+                    for k in [0.5, f64::NAN] {
+                        rt::rt_buf_scale(&mut io, d, n, elem, k);
+                        rt::rt_buf_add_from(&mut io, d, n, s, n, elem, k);
+                        rt::rt_buf_add_from(&mut io, d, n, d.cast_const(), n, elem, k);
+                        rt::rt_buf_add_from(&mut io, d, n, shifted, n, elem, k);
+                        rt::rt_buf_scale_from(&mut io, d, n, s, n, elem, k);
+                        rt::rt_buf_scale_from(&mut io, d, n, d.cast_const(), n, elem, k);
+                        rt::rt_buf_scale_from(&mut io, d, n, shifted, n, elem, k);
+                        rt::rt_buf_add_from(&mut io, d, n, s, 1, elem, k);
+                    }
+                }
+                std::hint::black_box(&mut io);
+            }
         }),
     ));
     // The coroutine's entry alone, to read the numbers by.
