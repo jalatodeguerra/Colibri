@@ -59,8 +59,31 @@ pub(super) fn kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
         Ty::Float => Kind::Float,
         Ty::Bool => Kind::Bool,
         Ty::Unit => Kind::Unit,
+        Ty::Adt(id, _) if colibri_check::types::is_buffer_family(*id) => {
+            return Err(format!(
+                "`{}` has no compiled form yet: buffers, and the `(ptr, len)` pair of a view, \
+                 are row 8 of the plan",
+                ty.render(&p.types)
+            ));
+        }
         Ty::Adt(id, args) if args.is_empty() => match &p.types[id.0 as usize].kind {
             TypeDefKind::Class { .. } => Kind::Obj(*id),
+            TypeDefKind::HostClass => {
+                let name = &p.types[id.0 as usize].name;
+                return Err(if matches!(name.as_str(), "AudioIO" | "Events" | "Transport") {
+                    format!(
+                        "`{name}` has no compiled form yet: its accessors lower to loads from \
+                         the `IoBlock` (design 3.6), which come with the compiled buffers (row \
+                         8) and the `clap` package that declares the class; not yet built"
+                    )
+                } else {
+                    format!(
+                        "`{name}` is a host class: a `Value::Host` is never an argument, a \
+                         receiver or a node of the graph of compiled code (design 8.3); take the \
+                         numbers it needs"
+                    )
+                });
+            }
             _ => {
                 return Err(format!(
                     "no compiled form for the type {}",

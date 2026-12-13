@@ -11,14 +11,18 @@ use colibri_check::hir::{FnId, Program};
 use colibri_core::heap::FROZEN_MESSAGE;
 use colibri_core::release::Release;
 use colibri_core::value::Value as CoValue;
+use colibri_check::HostEnv;
+use colibri_check::host::{body_hash, header_line};
+use colibri_rt_abi::rt::RtTableBuf;
 use colibri_rt_abi::{
-    FAULT_BOUNDS, FAULT_DIV_ZERO, FAULT_FROZEN_WRITE, FAULT_HELD_LIST, FAULT_NONE, FAULT_OVERFLOW,
-    Fault, IoBlock, fault_name,
+    FAULT_BOUNDS, FAULT_DIV_ZERO, FAULT_FROZEN_WRITE, FAULT_HELD_LIST, FAULT_INTRINSIC,
+    FAULT_NONE, FAULT_OVERFLOW, FAULT_SHIM_PANIC, Fault, IoBlock, RtShim, ShimTy, fault_name,
 };
 use colibri_syntax::{SourceMap, Span};
 
-use super::{Compiled, Error, compile};
+use super::{Compiled, Error, Options, compile_with};
 use crate::fiber::VmFiber;
+use crate::host::HostImpl;
 use crate::machine::{Machine, NativeMode};
 
 // ---- the harness ----
@@ -78,6 +82,8 @@ pub(super) struct Harness {
     pub fiber: VmFiber,
     module: JITModule,
     pub compiled: Compiled,
+    /// The table the compiled code is run with: the math wrappers and the shims of the test.
+    table: RtTableBuf,
     /// The objects and lists the tests made: released through the machine when the harness goes
     /// (a class object may only die that way).
     made: Vec<CoValue>,
@@ -102,15 +108,54 @@ pub(super) fn line_in(sources: &SourceMap, span: Span) -> u32 {
 /// default memory runs on Apple silicon as on Linux (it is what `cranelift-jit`'s own tests
 /// use). The functions are called from one thread, after `finalize_definitions`.
 fn jit_module() -> JITModule {
-    let mut flags = vec![
+    use cranelift_codegen::isa;
+    use cranelift_codegen::settings::{self, Configurable};
+    let mut shared = settings::builder();
+    for (name, value) in [
         ("opt_level", "speed"),
         ("enable_verifier", "true"),
         ("preserve_frame_pointers", "true"),
-    ];
-    flags.extend(super::REQUIRED_FLAGS);
-    let builder = JITBuilder::with_flags(&flags, cranelift_module::default_libcall_names())
-        .expect("the host has a Cranelift backend");
-    JITModule::new(builder)
+    ]
+    .into_iter()
+    .chain(super::REQUIRED_FLAGS)
+    {
+        shared.set(name, value).expect("a shared flag");
+    }
+    // The baseline of the object (SSE2 on x86-64): the host's own features (`SSE4.1` among them)
+    // would let Cranelift lower `floor` to an instruction where the baseline makes a libcall, and
+    // the tests must see what the object has.
+    use cranelift_module::Module;
+    let triple = JITModule::new(
+        JITBuilder::with_flags(&[], cranelift_module::default_libcall_names())
+            .expect("the host has a Cranelift backend"),
+    )
+    .isa()
+    .triple()
+    .clone();
+    let isa = isa::lookup(triple)
+        .expect("the host has a Cranelift backend")
+        .finish(settings::Flags::new(shared))
+        .expect("the flags suit the baseline");
+    JITModule::new(JITBuilder::with_isa(
+        isa,
+        cranelift_module::default_libcall_names(),
+    ))
+}
+
+/// What a test adds to the plain harness: the interfaces of a host, the interpreter's side of its
+/// functions, the C-ABI shims compiled code calls, and the options of the compiler.
+#[derive(Default)]
+pub(super) struct Setup {
+    pub host: Option<HostEnv>,
+    pub impls: Vec<(&'static str, HostImpl)>,
+    pub shims: Vec<(&'static str, RtShim)>,
+    pub options: Options,
+}
+
+/// The interface of a host that has `body` (the text of a `.cbi` file without its header).
+pub(super) fn host_env(body: &str) -> HostEnv {
+    let text = format!("{}\n{body}", header_line("host", &body_hash(body), &[]));
+    HostEnv::from_text(&text).expect("the interface parses")
 }
 
 impl Harness {
@@ -120,11 +165,27 @@ impl Harness {
     }
 
     pub fn try_new(src: &str, roots: &[&str]) -> Result<Harness, Error> {
-        let (program, sources) = crate::source::check_source(src)
-            .unwrap_or_else(|e| panic!("the test program does not check:\n{e}"));
+        Harness::build(&Setup::default(), src, roots)
+    }
+
+    /// With the host functions, shims and options of `setup`.
+    pub fn build(setup: &Setup, src: &str, roots: &[&str]) -> Result<Harness, Error> {
+        let (program, sources) = match &setup.host {
+            Some(env) => crate::source::check_source_with_host(src, env),
+            None => crate::source::check_source(src),
+        }
+        .unwrap_or_else(|e| panic!("the test program does not check:\n{e}"));
         let mut machine = Machine::new(Box::new(std::io::sink()), 1000);
         machine.set_native(NativeMode::Off);
         machine.load(&program);
+        for (name, imp) in &setup.impls {
+            let id = program
+                .host_fns
+                .iter()
+                .position(|h| h.name == *name)
+                .unwrap_or_else(|| panic!("no host function {name}"));
+            machine.set_host_fn(colibri_check::hir::HostFnId(id as u32), imp.clone());
+        }
         let mut fiber = VmFiber::new();
         machine
             .run_module(&mut fiber)
@@ -138,10 +199,25 @@ impl Harness {
             })
             .collect();
         let mut module = jit_module();
-        let compiled = compile(&mut module, &program, &ids, &|s| line_in(&sources, s))?;
+        let compiled = compile_with(
+            &mut module,
+            &program,
+            &ids,
+            &|s| line_in(&sources, s),
+            &setup.options,
+        )?;
         module
             .finalize_definitions()
             .map_err(|e| Error::Backend(e.to_string()))?;
+        let shim_of = |name: &str| -> Option<RtShim> {
+            setup
+                .shims
+                .iter()
+                .find(|(n, _)| name.ends_with(&format!(".{n}")))
+                .map(|(_, s)| *s)
+        };
+        let table = super::build_table(&compiled, &shim_of)
+            .unwrap_or_else(|e| panic!("the table of the test: {e}"));
         Ok(Harness {
             program,
             sources,
@@ -149,6 +225,7 @@ impl Harness {
             fiber,
             module,
             compiled,
+            table,
             made: Vec::new(),
         })
     }
@@ -213,6 +290,7 @@ impl Harness {
             })
             .collect();
         let mut io = IoBlock::empty();
+        io.rt = self.table.as_ptr();
         // SAFETY: `ptr` is the finalized code of a function whose signature is `io` first, then
         // `raw` in order (the analysis checked the kinds against the parameter types, and the
         // test passes arguments of those types), and `io` is a live block.
@@ -254,6 +332,8 @@ fn fault_code_of(message: &str) -> u32 {
         FAULT_OVERFLOW
     } else if message == "division by zero" || message == "modulo by zero" {
         FAULT_DIV_ZERO
+    } else if message.contains("is empty") {
+        FAULT_INTRINSIC
     } else if message.contains("out of bounds") {
         FAULT_BOUNDS
     } else if message.contains("while") || message.contains("during iteration") {
@@ -1537,6 +1617,222 @@ fn m1_rows() -> Vec<String> {
         }
     }
     rows
+}
+
+// ---- math, numeric methods, host functions, shims, the stack ----
+
+/// The edge values of the math tests: the `FLOATS` of the other tests and the ones where a
+/// rounding or a range reduction goes wrong.
+fn math_floats() -> Vec<f64> {
+    let mut v = FLOATS.to_vec();
+    v.extend([
+        0.1,
+        -0.5,
+        2.5,
+        -2.5,
+        1.5,
+        710.0,
+        -710.0,
+        4503599627370496.0,
+        0.49999999999999994,
+        1e-300,
+        -5e-324,
+        f64::MAX,
+        f64::MIN,
+        std::f64::consts::PI,
+    ]);
+    v
+}
+
+fn floats1(vs: &[f64]) -> Vec<Vec<Arg>> {
+    vs.iter().map(|&a| vec![Arg::Float(a)]).collect()
+}
+
+fn floats_pairs(vs: &[f64]) -> Vec<Vec<Arg>> {
+    vs.iter()
+        .flat_map(|&a| vs.iter().map(move |&b| vec![Arg::Float(a), Arg::Float(b)]))
+        .collect()
+}
+
+/// Every `MathFn` (the `Op::Math` instruction, by its method form) is, compiled, the `libm`
+/// function of the interpreter: same bits for every edge input, NaN payloads and signed zeros
+/// included.
+#[test]
+fn every_math_op_is_the_libm_function_bit_for_bit() {
+    use colibri_check::hir::MathFn;
+    let mut src = String::new();
+    for f in MathFn::ALL {
+        let n = f.name();
+        if f.arity() == 2 {
+            src += &format!("fn f_{n}(x: float, y: float) -> float {{ return x.{n}(y) }}\n");
+        } else {
+            src += &format!("fn f_{n}(x: float) -> float {{ return x.{n}() }}\n");
+        }
+    }
+    let roots: Vec<String> = MathFn::ALL.iter().map(|f| format!("f_{}", f.name())).collect();
+    let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
+    let mut h = Harness::new(&src, &roots);
+    let vs = math_floats();
+    for f in MathFn::ALL {
+        let name = format!("f_{}", f.name());
+        let inputs = if f.arity() == 2 {
+            floats_pairs(&vs)
+        } else {
+            floats1(&vs)
+        };
+        assert_eq!(check_all(&mut h, &name, &inputs), 0);
+    }
+    // Argument order of the binary ones: `y.atan2(x)` is `atan2(y, x)`.
+    let a = h.check("f_atan2", &[Arg::Float(1.0), Arg::Float(2.0)]);
+    let b = h.check("f_atan2", &[Arg::Float(2.0), Arg::Float(1.0)]);
+    assert_ne!(a, b);
+    // Nothing of it is inline: the object reaches `libm` only through the table.
+    assert!(h.compiled.stack.bound >= super::RUNTIME_STACK);
+}
+
+/// The float methods: the rounding ones through the table (never Cranelift's own, which is a
+/// libcall on the baseline), `sqrt` and `abs` as instructions, `min`/`max` by the rule of design 4,
+/// `clamp` with its fault.
+#[test]
+fn float_methods_are_the_interpreters_bit_for_bit() {
+    let src = r#"
+fn f_abs(x: float) -> float { return x.abs() }
+fn f_sqrt(x: float) -> float { return x.sqrt() }
+fn f_floor(x: float) -> float { return x.floor() }
+fn f_ceil(x: float) -> float { return x.ceil() }
+fn f_round(x: float) -> float { return x.round() }
+fn f_is_nan(x: float) -> bool { return x.is_nan() }
+fn f_min(x: float, y: float) -> float { return x.min(y) }
+fn f_max(x: float, y: float) -> float { return x.max(y) }
+fn f_clamp(x: float, lo: float, hi: float) -> float { return x.clamp(lo, hi) }
+"#;
+    let mut h = Harness::new(
+        src,
+        &[
+            "f_abs", "f_sqrt", "f_floor", "f_ceil", "f_round", "f_is_nan", "f_min", "f_max",
+            "f_clamp",
+        ],
+    );
+    let vs = math_floats();
+    for f in ["f_abs", "f_sqrt", "f_floor", "f_ceil", "f_round", "f_is_nan"] {
+        assert_eq!(check_all(&mut h, f, &floats1(&vs)), 0, "{f}");
+    }
+    for f in ["f_min", "f_max"] {
+        assert_eq!(check_all(&mut h, f, &floats_pairs(&vs)), 0, "{f}");
+    }
+    // Exact where Rust is: halves go away from zero, a zero keeps its sign.
+    let bits = |o: Outcome| match o {
+        Outcome::Float(b) => b,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(bits(h.check("f_round", &[Arg::Float(2.5)])), 3.0f64.to_bits());
+    assert_eq!(bits(h.check("f_round", &[Arg::Float(-2.5)])), (-3.0f64).to_bits());
+    assert_eq!(bits(h.check("f_floor", &[Arg::Float(-0.0)])), (-0.0f64).to_bits());
+    assert_eq!(bits(h.check("f_ceil", &[Arg::Float(-0.5)])), (-0.0f64).to_bits());
+    // `clamp` over a grid of ranges: the empty ones (and a NaN bound) are the `INTRINSIC` fault
+    // in the interpreter's panic and in the record, on the same line.
+    let mut faults = 0;
+    for &x in &[0.0, -3.0, 7.5, f64::NAN, f64::INFINITY] {
+        for &lo in &[-1.0, 0.0, 2.0, 5.0, f64::NAN, f64::NEG_INFINITY] {
+            for &hi in &[-2.0, 0.0, 3.0, 6.0, f64::NAN, f64::INFINITY] {
+                let args = [Arg::Float(x), Arg::Float(lo), Arg::Float(hi)];
+                if let Outcome::Fault(o) = h.check("f_clamp", &args) {
+                    assert_eq!(o.code, FAULT_INTRINSIC);
+                    assert_eq!((o.function.as_str(), o.line), ("f_clamp", 10), "{args:?}");
+                    faults += 1;
+                }
+            }
+        }
+    }
+    assert!(faults > 20, "{faults}");
+}
+
+/// `min` and `max` of equal zeros: `-0.0` and `+0.0` in either order, in the interpreter and in
+/// the compiled code (Rust's `f64::min` leaves it open), and a `nan` operand is ignored.
+#[test]
+fn min_and_max_of_equal_zeros_have_one_answer_in_both_tiers() {
+    let src = r#"
+fn f_min(x: float, y: float) -> float { return x.min(y) }
+fn f_max(x: float, y: float) -> float { return x.max(y) }
+"#;
+    let mut h = Harness::new(src, &["f_min", "f_max"]);
+    let (z, nz) = (0.0f64, -0.0f64);
+    let out = |h: &mut Harness, f: &str, a: f64, b: f64| match h.check(f, &[Arg::Float(a), Arg::Float(b)]) {
+        Outcome::Float(bits) => bits,
+        other => panic!("{other:?}"),
+    };
+    for (a, b) in [(z, nz), (nz, z), (nz, nz)] {
+        assert_eq!(out(&mut h, "f_min", a, b), nz.to_bits(), "min({a:?}, {b:?})");
+    }
+    assert_eq!(out(&mut h, "f_min", z, z), z.to_bits());
+    for (a, b) in [(z, nz), (nz, z), (z, z)] {
+        assert_eq!(out(&mut h, "f_max", a, b), z.to_bits(), "max({a:?}, {b:?})");
+    }
+    assert_eq!(out(&mut h, "f_max", nz, nz), nz.to_bits());
+    for x in [1.0, -1.0, 0.0, -0.0, f64::INFINITY] {
+        assert_eq!(out(&mut h, "f_min", f64::NAN, x), x.to_bits());
+        assert_eq!(out(&mut h, "f_min", x, f64::NAN), x.to_bits());
+        assert_eq!(out(&mut h, "f_max", f64::NAN, x), x.to_bits());
+        assert_eq!(out(&mut h, "f_max", x, f64::NAN), x.to_bits());
+    }
+    assert!(f64::from_bits(out(&mut h, "f_min", f64::NAN, f64::NAN)).is_nan());
+}
+
+/// The wrappers of the table are the language's rule for `min` and `max`: the interpreter's
+/// functions and the run-time ones are two copies of one expression and give one answer.
+#[test]
+fn the_table_wrappers_and_the_interpreters_functions_agree() {
+    let vs = math_floats();
+    for &x in &vs {
+        for &y in &vs {
+            let same = |a: f64, b: f64| a.to_bits() == b.to_bits();
+            assert!(same(colibri_core::num::fmin(x, y), colibri_rt_abi::rt::rt_fmin(x, y)));
+            assert!(same(colibri_core::num::fmax(x, y), colibri_rt_abi::rt::rt_fmax(x, y)));
+        }
+    }
+}
+
+/// The integer methods that are instructions: `abs` of the smallest `int` is the `OVERFLOW`
+/// fault, an empty `clamp` range the `INTRINSIC` one, `wrapping_*` wraps.
+#[test]
+fn int_methods_and_their_faults_are_the_interpreters() {
+    let src = r#"
+fn i_abs(a: int) -> int {
+    return a.abs()
+}
+fn i_min(a: int, b: int) -> int { return a.min(b) }
+fn i_max(a: int, b: int) -> int { return a.max(b) }
+fn i_clamp(a: int, b: int, c: int) -> int {
+    return a.clamp(b, c)
+}
+fn i_wadd(a: int, b: int) -> int { return a.wrapping_add(b) }
+fn i_wsub(a: int, b: int) -> int { return a.wrapping_sub(b) }
+fn i_wmul(a: int, b: int) -> int { return a.wrapping_mul(b) }
+"#;
+    let mut h = Harness::new(
+        src,
+        &["i_abs", "i_min", "i_max", "i_clamp", "i_wadd", "i_wsub", "i_wmul"],
+    );
+    assert_eq!(check_all(&mut h, "i_abs", &ints1()), 1);
+    for f in ["i_min", "i_max", "i_wadd", "i_wsub", "i_wmul"] {
+        assert_eq!(check_all(&mut h, f, &ints2()), 0, "{f}");
+    }
+    let mut faults = 0;
+    for &a in &INTS {
+        for &b in &INTS {
+            for &c in &[0, 1, -1, 50, i64::MAX, i64::MIN] {
+                if let Outcome::Fault(o) = h.check("i_clamp", &[Arg::Int(a), Arg::Int(b), Arg::Int(c)]) {
+                    assert_eq!((o.code, o.function.as_str(), o.line), (FAULT_INTRINSIC, "i_clamp", 8));
+                    faults += 1;
+                }
+            }
+        }
+    }
+    assert!(faults > 100, "{faults}");
+    let Outcome::Fault(o) = h.check("i_abs", &[Arg::Int(i64::MIN)]) else {
+        panic!("no fault")
+    };
+    assert_eq!((o.code, o.function.as_str(), o.line), (FAULT_OVERFLOW, "i_abs", 3));
 }
 
 /// Every M1 row is either lowered by this part, with the differential test of this file that

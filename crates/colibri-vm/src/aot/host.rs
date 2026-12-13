@@ -21,9 +21,9 @@
 //!   is ever an argument or a graph node), and so are the `AudioIO`, `Events` and `Transport`
 //!   classes, whose accessors lower to `IoBlock` loads (design 3.6) in the row that builds them.
 
-use colibri_check::hir::{HostFnId, Intrinsic, MathFn, Num, NumMethod, Program, TypeDefKind};
+use colibri_check::hir::{HostFnId, Intrinsic, MathFn, Num, NumMethod, Program};
 use colibri_check::host::STD_PREFIX;
-use colibri_check::types::{IntTy, Ty, is_buffer_family};
+use colibri_check::types::{IntTy, Ty};
 
 use colibri_rt_abi::ShimTy;
 
@@ -165,41 +165,6 @@ pub(super) struct HostCall {
     pub ret: Kind,
 }
 
-fn host_class_problem(prog: &Program, ty: &Ty, what: &str, f: &str) -> Option<String> {
-    match ty {
-        Ty::Adt(id, _) => {
-            let def = &prog.types[id.0 as usize];
-            if is_buffer_family(*id) {
-                return Some(format!(
-                    "{what} of `{f}` is a `{}`: the `(ptr, len)` pair of a view has no compiled \
-                     form yet (row 8, compiled buffers)",
-                    ty.render(&prog.types)
-                ));
-            }
-            if !matches!(def.kind, TypeDefKind::HostClass) {
-                return None;
-            }
-            Some(
-                if matches!(def.name.as_str(), "AudioIO" | "Events" | "Transport") {
-                    format!(
-                        "{what} of `{f}` is a `{}`: its accessors lower to loads from the `IoBlock` \
-                     (design 3.6), which come with the compiled buffers (row 8) and the `clap` \
-                     package that declares the class; not yet built",
-                        def.name
-                    )
-                } else {
-                    format!(
-                        "{what} of `{f}` is a host object (`{}`): that is a `Value::Host`, which \
-                     compiled code never holds (design 8.3); take the numbers it needs",
-                        def.name
-                    )
-                },
-            )
-        }
-        _ => None,
-    }
-}
-
 /// The host call of site `site` of `chunk`, or why compiled code cannot make it.
 pub(super) fn host_call(prog: &Program, chunk: &Chunk, site: u16) -> Result<HostCall, String> {
     let Some(Site::Host(id, _, type_args)) = chunk.sites.get(usize::from(site)) else {
@@ -223,23 +188,14 @@ pub(super) fn host_call(prog: &Program, chunk: &Chunk, site: u16) -> Result<Host
         ));
     }
     let def = &prog.fns[hf.f.0 as usize];
-    // The refusals that name the reason come before the generic "no compiled form".
+    let mut params = Vec::new();
     for (i, p) in def.sig.params.iter().enumerate() {
         let what = if i == 0 && def.name.contains('.') {
             "the receiver".to_string()
         } else {
             format!("parameter {i}")
         };
-        if let Some(why) = host_class_problem(prog, p, &what, &name) {
-            return Err(why);
-        }
-    }
-    if let Some(why) = host_class_problem(prog, &def.sig.ret, "the result", &name) {
-        return Err(why);
-    }
-    let mut params = Vec::new();
-    for (i, p) in def.sig.params.iter().enumerate() {
-        let k = kind_of(prog, p).map_err(|e| format!("parameter {i} of `{name}`: {e}"))?;
+        let k = kind_of(prog, p).map_err(|e| format!("{what} of `{name}`: {e}"))?;
         params.push(k);
     }
     let ret = kind_of(prog, &def.sig.ret).map_err(|e| format!("the result of `{name}`: {e}"))?;
