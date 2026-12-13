@@ -441,6 +441,7 @@ mod tests {
 
     /// Every wrapper is the `libm` function it names, over the edge values.
     #[test]
+    #[allow(clippy::type_complexity)]
     fn the_wrappers_are_the_libm_functions() {
         let unary: [(&str, extern "C" fn(f64) -> f64, fn(f64) -> f64); 20] = [
             ("sin", rt_sin, libm::sin),

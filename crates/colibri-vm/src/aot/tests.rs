@@ -2116,7 +2116,7 @@ fn a_panic_in_a_shim_is_a_fault_and_never_unwinds_into_compiled_frames() {
     let setup = shims::setup();
     let h = Harness::build(&setup, SHIM_SRC, &["f_boom_up"]).unwrap_or_else(|e| panic!("{e}"));
     let (out, io) = h.run_compiled("f_boom_up", &[Arg::Int(0)]);
-    assert_eq!(out, Outcome::Int(0 + 1 + 7));
+    assert_eq!(out, Outcome::Int(1 + 7));
     assert_eq!(io.fault.code, FAULT_NONE);
     // The panic is caught by `guard` in the shim (this call returns, it does not unwind), the
     // code is `SHIM_PANIC` with the function and the line of the call, and the caller above

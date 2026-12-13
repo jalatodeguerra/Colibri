@@ -218,37 +218,34 @@ unsafe fn call(ptr: *const u8, shape: &str, io: &mut IoBlock, args: &[V]) -> u64
     // SAFETY: the shapes are the C signatures of the compiled functions (`io` first).
     unsafe {
         match shape {
-            "F>F" => f64::to_bits(
-                std::mem::transmute::<_, extern "C" fn(Io, f64) -> f64>(ptr)(io, f(args[0])),
-            ),
-            "FF>F" => f64::to_bits(
-                std::mem::transmute::<_, extern "C" fn(Io, f64, f64) -> f64>(ptr)(
-                    io,
-                    f(args[0]),
-                    f(args[1]),
-                ),
-            ),
+            "F>F" => f64::to_bits(std::mem::transmute::<
+                *const u8,
+                extern "C" fn(Io, f64) -> f64,
+            >(ptr)(io, f(args[0]))),
+            "FF>F" => f64::to_bits(std::mem::transmute::<
+                *const u8,
+                extern "C" fn(Io, f64, f64) -> f64,
+            >(ptr)(io, f(args[0]), f(args[1]))),
             "FFF>F" => f64::to_bits(std::mem::transmute::<
-                _,
+                *const u8,
                 extern "C" fn(Io, f64, f64, f64) -> f64,
             >(ptr)(io, f(args[0]), f(args[1]), f(args[2]))),
-            "F>B" => u64::from(std::mem::transmute::<_, extern "C" fn(Io, f64) -> bool>(
-                ptr,
-            )(io, f(args[0]))),
+            "F>B" => u64::from(std::mem::transmute::<
+                *const u8,
+                extern "C" fn(Io, f64) -> bool,
+            >(ptr)(io, f(args[0]))),
             "I>I" => {
-                std::mem::transmute::<_, extern "C" fn(Io, i64) -> i64>(ptr)(io, i(args[0])) as u64
+                std::mem::transmute::<*const u8, extern "C" fn(Io, i64) -> i64>(ptr)(io, i(args[0]))
+                    as u64
             }
-            "II>I" => std::mem::transmute::<_, extern "C" fn(Io, i64, i64) -> i64>(ptr)(
+            "II>I" => std::mem::transmute::<*const u8, extern "C" fn(Io, i64, i64) -> i64>(ptr)(
                 io,
                 i(args[0]),
                 i(args[1]),
             ) as u64,
-            "III>I" => std::mem::transmute::<_, extern "C" fn(Io, i64, i64, i64) -> i64>(ptr)(
-                io,
-                i(args[0]),
-                i(args[1]),
-                i(args[2]),
-            ) as u64,
+            "III>I" => std::mem::transmute::<*const u8, extern "C" fn(Io, i64, i64, i64) -> i64>(
+                ptr,
+            )(io, i(args[0]), i(args[1]), i(args[2])) as u64,
             other => panic!("shape {other}"),
         }
     }

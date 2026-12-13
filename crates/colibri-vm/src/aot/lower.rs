@@ -87,6 +87,7 @@ pub(super) struct Em<'a, 'b> {
 }
 
 impl<'a, 'b> Em<'a, 'b> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         b: FunctionBuilder<'b>,
         an: &'a FnInfo<'a>,

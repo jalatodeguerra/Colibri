@@ -454,7 +454,7 @@ mod tests {
         }
         assert_eq!(slot::NAMED[slot::MATH_END as usize].1, slot::BUFFER);
         // The reserved ranges are ordered, aligned and leave the math range room.
-        assert!(slot::MATH_END < slot::BUFFER);
+        const { assert!(slot::MATH_END < slot::BUFFER) };
         assert_eq!(
             [slot::BUFFER, slot::SYNC, slot::TSAN, slot::HOST],
             [64, 128, 192, 256]
