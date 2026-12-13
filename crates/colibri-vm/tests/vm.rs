@@ -1421,3 +1421,146 @@ fn main() {}
     let d = dis(src, "f");
     assert!(d.contains("take #1"), "{d}");
 }
+
+// ---- math functions as one instruction (real-time design section 4) ----
+
+/// The text of a float as the language prints it.
+fn shown(x: f64) -> String {
+    if x.is_nan() {
+        "nan".to_string()
+    } else if x.is_infinite() {
+        if x > 0.0 { "inf" } else { "-inf" }.to_string()
+    } else {
+        format!("{x:?}")
+    }
+}
+
+/// Float literals and the values they stand for, the edge values of a float function.
+const MATH_EDGES: &[(&str, f64)] = &[
+    ("0.0", 0.0),
+    ("-0.0", -0.0),
+    ("5e-324", 5e-324),
+    ("-5e-324", -5e-324),
+    ("0.1", 0.1),
+    ("0.5", 0.5),
+    ("-0.5", -0.5),
+    ("1.0", 1.0),
+    ("-1.0", -1.0),
+    ("2.5", 2.5),
+    ("-2.5", -2.5),
+    ("710.0", 710.0),
+    ("1e300", 1e300),
+    ("4503599627370496.0", 4503599627370496.0),
+    ("float.INFINITY", f64::INFINITY),
+    ("-float.INFINITY", f64::NEG_INFINITY),
+    ("float.NAN", f64::NAN),
+];
+
+fn libm_unary(f: colibri_check::hir::MathFn, x: f64) -> f64 {
+    use colibri_check::hir::MathFn as F;
+    match f {
+        F::Sin => libm::sin(x),
+        F::Cos => libm::cos(x),
+        F::Tan => libm::tan(x),
+        F::Asin => libm::asin(x),
+        F::Acos => libm::acos(x),
+        F::Atan => libm::atan(x),
+        F::Sinh => libm::sinh(x),
+        F::Cosh => libm::cosh(x),
+        F::Tanh => libm::tanh(x),
+        F::Exp => libm::exp(x),
+        F::Exp2 => libm::exp2(x),
+        F::Ln => libm::log(x),
+        F::Log2 => libm::log2(x),
+        F::Log10 => libm::log10(x),
+        F::Cbrt => libm::cbrt(x),
+        F::Trunc => libm::trunc(x),
+        other => panic!("{other:?} is binary"),
+    }
+}
+
+fn libm_binary(f: colibri_check::hir::MathFn, x: f64, y: f64) -> f64 {
+    use colibri_check::hir::MathFn as F;
+    match f {
+        F::Atan2 => libm::atan2(x, y),
+        F::Pow => libm::pow(x, y),
+        F::Hypot => libm::hypot(x, y),
+        other => panic!("{other:?} is unary"),
+    }
+}
+
+#[test]
+fn a_math_method_is_one_math_instruction_and_no_call() {
+    let d = dis(
+        "fn f(x: float, y: float) -> float => x.sin() + x.atan2(y)\n",
+        "f",
+    );
+    assert!(d.contains("Math.sin "), "{d}");
+    assert!(d.contains("Math.atan2 "), "{d}");
+    for call in ["Intrinsic", "CallHost", "Call "] {
+        assert!(!d.contains(call), "{call} in\n{d}");
+    }
+    // Unary: one source register; binary: two, receiver first.
+    assert!(d.contains("Math.sin r3 r0\n"), "{d}");
+    assert!(d.contains("Math.atan2 r4 r0 r1\n"), "{d}");
+}
+
+#[test]
+fn math_instructions_give_the_libm_bits_over_edge_values() {
+    use colibri_check::hir::MathFn;
+    let mut src = String::from("fn main() {\n");
+    let mut want = String::new();
+    for f in MathFn::ALL {
+        for &(sx, x) in MATH_EDGES {
+            if f.arity() == 1 {
+                src.push_str(&format!("    print(({sx}).{}())\n", f.name()));
+                want.push_str(&shown(libm_unary(f, x)));
+                want.push('\n');
+            } else {
+                for &(sy, y) in MATH_EDGES {
+                    src.push_str(&format!("    print(({sx}).{}({sy}))\n", f.name()));
+                    want.push_str(&shown(libm_binary(f, x, y)));
+                    want.push('\n');
+                }
+            }
+        }
+    }
+    src.push_str("}\n");
+    assert_eq!(run_ok(&src), want);
+}
+
+#[test]
+fn a_math_operand_is_read_before_a_later_operand_assigns_it() {
+    // The receiver is read first: `x` is 1.0 when `atan2` is called, although the second operand
+    // sets it to 3.0 on the way.
+    let out = run_ok(
+        "fn main() {
+    let mut x = 1.0
+    let r = x.atan2(if x > 0.0 {
+        x = 3.0
+        1.0
+    } else {
+        0.0
+    })
+    print(r)
+    print(x)
+    let mut y = 2.0
+    let s = y.pow(y.sin())
+    print(s)
+    y = y.cos()
+    print(y)
+}
+",
+    );
+    let mut want = String::new();
+    for v in [
+        libm::atan2(1.0, 1.0),
+        3.0,
+        libm::pow(2.0, libm::sin(2.0)),
+        libm::cos(2.0),
+    ] {
+        want.push_str(&shown(v));
+        want.push('\n');
+    }
+    assert_eq!(out, want);
+}

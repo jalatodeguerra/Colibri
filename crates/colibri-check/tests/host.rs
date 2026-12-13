@@ -714,3 +714,204 @@ fn main() -> Result[()] {
         );
     }
 }
+
+/// `std.math` as the standard library registers it, in the part that matters here.
+fn math_interface(body: &str) -> String {
+    format!("{}\n{body}", header_line("std.math", &body_hash(body), &[]))
+}
+
+/// Like `check`, with `std_modules` naming the standard modules the interface text declares.
+fn check_std(src: &str, env: &HostEnv, std_modules: &[&str]) -> (Option<Program>, Vec<String>) {
+    use colibri_check::package::{ModuleMeta, PackageNode};
+    let (ast, diags) = parse_file(FileId(0), src);
+    assert!(diags.is_empty(), "{diags:?}");
+    // Each `import m` of the file names the host module `std.m`, as the loader would say.
+    let imports = ast
+        .items
+        .iter()
+        .filter_map(|top| match top {
+            colibri_syntax::ast::TopLevel::Item(item) => match &item.kind {
+                colibri_syntax::ast::ItemKind::Import(import) => {
+                    let name = format!("std.{}", import.path[0].name);
+                    Some((item.id, colibri_check::package::ImportTarget::Host(name)))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let meta = ModuleMeta {
+        name: String::new(),
+        package: 0,
+        entry: true,
+        script: false,
+        dependency: false,
+        ffi: true,
+        std: false,
+        imports,
+        excluded: Vec::new(),
+        std_modules: std_modules.iter().map(|s| s.to_string()).collect(),
+    };
+    let packages = [PackageNode {
+        name: String::new(),
+    }];
+    let inputs = [colibri_check::ModuleInput {
+        file: &ast,
+        meta: &meta,
+    }];
+    let checked = colibri_check::check_modules(&inputs, &packages, env, 1 << 20);
+    let messages = checked
+        .diagnostics
+        .iter()
+        .filter(|d| d.is_error())
+        .map(|d| d.message.clone())
+        .collect();
+    (checked.program, messages)
+}
+
+fn count(haystack: &str, needle: &str) -> usize {
+    haystack.matches(needle).count()
+}
+
+/// `@op(name)` on an interface function (real-time design section 4): a call of the function
+/// is the VM operation, not a host call, whether written `math.sin(x)` or with a named argument;
+/// a function without `@op` stays a host call.
+#[test]
+fn calls_of_an_op_function_are_the_operation_and_the_others_host_calls() {
+    let env = HostEnv::from_text(&math_interface(
+        "@op(sin) fn sin(x: float) -> float\n@op(pow) fn pow(x: float, y: float) -> float\n@op(atan2) fn atan2(y: float, x: float) -> float\nfn lerp(a: float, b: float, t: float) -> float\n",
+    ))
+    .expect("the interface parses");
+    let (program, errors) = check_std(
+        "import math\nfn f(x: float) -> float {\n    return math.sin(x) + math.pow(x, 2.0) + math.atan2(x: 1.0, y: 2.0) + math.lerp(x, x, x)\n}\n",
+        &env,
+        &["std.math"],
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    let p = program.expect("checks");
+    // The host functions are all still declared, in interface order, for embedders.
+    assert_eq!(p.host_fns.len(), 4);
+    let f = p.fn_by_name("f").unwrap();
+    let body = format!("{:?}", p.fns[f.0 as usize].body);
+    assert_eq!(count(&body, "Intrinsic(Math(Sin))"), 1, "{body}");
+    assert_eq!(count(&body, "Intrinsic(Math(Pow))"), 1, "{body}");
+    assert_eq!(count(&body, "Intrinsic(Math(Atan2))"), 1, "{body}");
+    assert_eq!(count(&body, "Host("), 1, "{body}");
+    // A named argument is still bound by name: `x` is the second operand of `atan2`.
+    let at = body.find("Math(Atan2)").unwrap();
+    let args = &body[at..];
+    assert!(
+        args.find("Float(1.0)").unwrap() > args.find("Float(2.0)").unwrap(),
+        "{args}"
+    );
+}
+
+#[test]
+fn an_op_attribute_is_validated_with_its_function() {
+    let accepts = |body: &str| {
+        HostEnv::from_text(&math_interface(body)).unwrap_or_else(|e| panic!("{body:?}: {e}"));
+    };
+    let refuses = |body: &str, header_module: &str, wanted: &str| {
+        let text = format!(
+            "{}\n{body}",
+            header_line(header_module, &body_hash(body), &[])
+        );
+        let err = HostEnv::from_text(&text).unwrap_err();
+        assert!(err.contains(wanted), "{body:?}: {err}");
+    };
+    for f in colibri_check::hir::MathFn::ALL {
+        let params = ["a: float", "b: float"][..f.arity()].join(", ");
+        accepts(&format!("@op({0}) fn {0}({params}) -> float\n", f.name()));
+    }
+    // The name must be an operation of the VM.
+    refuses(
+        "@op(sine) fn sine(x: float) -> float\n",
+        "std.math",
+        "no such operation",
+    );
+    refuses(
+        "@op(sqrt) fn sqrt(x: float) -> float\n",
+        "std.math",
+        "no such operation",
+    );
+    refuses(
+        "@op fn sin(x: float) -> float\n",
+        "std.math",
+        "takes one operation name",
+    );
+    refuses(
+        "@op(sin, cos) fn sin(x: float) -> float\n",
+        "std.math",
+        "takes one operation name",
+    );
+    refuses(
+        "@op(\"sin\") fn sin(x: float) -> float\n",
+        "std.math",
+        "takes one operation name",
+    );
+    // The signature must be the operation's.
+    let sig = "needs the signature";
+    refuses(
+        "@op(sin) fn sin(x: float, y: float) -> float\n",
+        "std.math",
+        sig,
+    );
+    refuses("@op(pow) fn pow(x: float) -> float\n", "std.math", sig);
+    refuses("@op(sin) fn sin() -> float\n", "std.math", sig);
+    refuses("@op(sin) fn sin(x: int) -> float\n", "std.math", sig);
+    refuses("@op(sin) fn sin(x: f32) -> float\n", "std.math", sig);
+    refuses("@op(sin) fn sin(x: float) -> int\n", "std.math", sig);
+    refuses("@op(sin) fn sin(x: float)\n", "std.math", sig);
+    refuses(
+        "@op(sin) fn sin(x: float = 1.0) -> float\n",
+        "std.math",
+        sig,
+    );
+    refuses("@op(sin) fn sin[T](x: float) -> float\n", "std.math", sig);
+    // Only a standard module may say it: the engine owns the operations.
+    refuses(
+        "@op(sin) fn sin(x: float) -> float\n",
+        "physics",
+        "standard library",
+    );
+    refuses(
+        "@op(sin) fn sin(x: float) -> float\n",
+        "host",
+        "standard library",
+    );
+    // Not on anything but a function.
+    refuses(
+        "@op(sin) struct S { x: float }\n",
+        "std.math",
+        "unknown attribute `@op`",
+    );
+    refuses(
+        "@host class C {}\nimpl C {\n    @op(sin) fn sin(self) -> float\n}\n",
+        "std.math",
+        "unknown attribute `@op`",
+    );
+}
+
+/// An interface written before the operations existed (no `@op`) still declares the same
+/// functions in the same order, and a program checked against it calls them as host functions,
+/// which the registered functions answer.
+#[test]
+fn an_interface_without_op_gives_host_calls_for_the_same_program() {
+    let body = "fn sin(x: float) -> float\nfn pow(x: float, y: float) -> float\n";
+    let env = HostEnv::from_text(&math_interface(body)).expect("the interface parses");
+    let (program, errors) = check_std(
+        "import math\nfn f(x: float) -> float {\n    return math.sin(x) + math.pow(x, 2.0) + x.sin()\n}\n",
+        &env,
+        &["std.math"],
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    let p = program.expect("checks");
+    assert_eq!(p.host_fns.len(), 2);
+    assert_eq!(p.host_fns[0].name, "sin");
+    assert_eq!(p.host_fns[1].name, "pow");
+    let f = p.fn_by_name("f").unwrap();
+    let text = format!("{:?}", p.fns[f.0 as usize].body);
+    assert_eq!(count(&text, "Host("), 2, "{text}");
+    // The method form is the operation whatever the interface says.
+    assert_eq!(count(&text, "Intrinsic(Math(Sin))"), 1, "{text}");
+}

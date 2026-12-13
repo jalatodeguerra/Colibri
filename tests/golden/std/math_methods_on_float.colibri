@@ -1,0 +1,106 @@
+// The math functions as methods of `float`: values, the order of the operands (the receiver is
+// the first: `y.atan2(x)`, `x.pow(y)`), results at the edges, and operands evaluated once, left
+// to right, as in any call.
+
+fn say(tag: str, x: float) -> float {
+    print("eval {tag}")
+    return x
+}
+
+fn main() {
+    print(0.0.sin())
+    print((-0.0).sin())
+    print(0.0.cos())
+    print(1.0.atan())
+    print(1.0.atan2(0.0))
+    print(0.0.atan2(-1.0))
+    print((-0.0).atan2(-1.0))
+    print(1.0.asin())
+    print(1.0.acos())
+    print(2.0.pow(10.0))
+    print(10.0.pow(-2.0))
+    print(2.0.pow(0.5))
+    print(10.0.exp2())
+    print(1.0.exp())
+    print(0.0.exp())
+    print(710.0.exp())
+    print((-float.INFINITY).exp())
+    print(1.0.ln())
+    print(0.0.ln())
+    print((-1.0).ln())
+    print(8.0.log2())
+    print(1000.0.log10())
+    print(3.0.hypot(4.0))
+    print(float.NAN.hypot(float.INFINITY))
+    print(27.0.cbrt())
+    print((-8.0).cbrt())
+    print(float.INFINITY.tanh())
+    print(0.0.sinh())
+    print(0.0.cosh())
+    print(float.NAN.sin())
+    print(float.INFINITY.sin())
+    // Rounding toward zero keeps the sign of a zero.
+    print(2.9.trunc())
+    print((-2.9).trunc())
+    print((-0.5).trunc())
+    print(0.5.trunc())
+    print((-0.0).trunc())
+    print(4503599627370497.0.trunc())
+    print(float.NAN.trunc())
+    print((-float.INFINITY).trunc())
+    // Operands are evaluated once, the receiver first.
+    print(say("a", 2.0).pow(say("b", 3.0)))
+    print(say("y", 1.0).atan2(say("x", 1.0)))
+    // Chains and mixed use.
+    let x = 0.5
+    print((x.sin() * x.sin() + x.cos() * x.cos()).sqrt())
+    print(x.pow(2.0).ln().exp())
+}
+
+// expect: 0.0
+// expect: -0.0
+// expect: 1.0
+// expect: 0.7853981633974483
+// expect: 1.5707963267948966
+// expect: 3.141592653589793
+// expect: -3.141592653589793
+// expect: 1.5707963267948966
+// expect: 0.0
+// expect: 1024.0
+// expect: 0.01
+// expect: 1.4142135623730951
+// expect: 1024.0
+// expect: 2.7182818284590455
+// expect: 1.0
+// expect: inf
+// expect: 0.0
+// expect: 0.0
+// expect: -inf
+// expect: nan
+// expect: 3.0
+// expect: 3.0
+// expect: 5.0
+// expect: inf
+// expect: 3.0
+// expect: -2.0
+// expect: 1.0
+// expect: 0.0
+// expect: 1.0
+// expect: nan
+// expect: nan
+// expect: 2.0
+// expect: -2.0
+// expect: -0.0
+// expect: 0.0
+// expect: -0.0
+// expect: 4503599627370497.0
+// expect: nan
+// expect: -inf
+// expect: eval a
+// expect: eval b
+// expect: 8.0
+// expect: eval y
+// expect: eval x
+// expect: 0.7853981633974483
+// expect: 1.0
+// expect: 0.25

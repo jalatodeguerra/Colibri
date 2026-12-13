@@ -1,5 +1,5 @@
 //! A call across the embedding boundary with scalar arguments allocates nothing in steady state:
-//! a host-to-Colibri entry call, a Colibri-to-host call (`math.sin`) and a method call on a host
+//! a host-to-Colibri entry call, a Colibri-to-host call (`math.sqrt`) and a method call on a host
 //! class. A real-time host (audio, games) calls these per sample.
 //!
 //! The counting allocator counts allocations and frees only on the thread that armed it, so the
@@ -88,10 +88,10 @@ fn gain(x: float) -> float {
     return x * g_cur
 }
 
-fn sines(n: int) -> float {
+fn roots(n: int) -> float {
     let mut acc = 0.0
     for i in 0..n {
-        acc = acc + math.sin(float(i))
+        acc = acc + math.sqrt(float(i))
     }
     return acc
 }
@@ -159,17 +159,17 @@ fn an_entry_call_with_scalar_arguments_allocates_nothing() {
 #[test]
 fn a_host_function_call_allocates_nothing() {
     let mut vm = vm();
-    let sines = vm.get_fn::<(i64,), f64>("sines").unwrap();
+    let roots = vm.get_fn::<(i64,), f64>("roots").unwrap();
     for _ in 0..WARM {
-        sines.call(&mut vm, (10,)).unwrap();
+        roots.call(&mut vm, (10,)).unwrap();
     }
     let n = count(|| {
-        sines.call(&mut vm, (CALLS as i64,)).unwrap();
+        roots.call(&mut vm, (CALLS as i64,)).unwrap();
     });
     assert_eq!(
         n,
         (0, 0),
-        "allocations and frees in {CALLS} calls of math.sin from a loop"
+        "allocations and frees in {CALLS} calls of math.sqrt from a loop"
     );
 }
 

@@ -1,0 +1,47 @@
+// `math.sin(x)` and `x.sin()` are the same operation (real-time design section 4): every function
+// of the module has a method form on `float`, and the two give the same bits, whatever the
+// value: not-a-number, infinities, both zeros, subnormals and the extremes.
+import math
+
+fn same(a: float, b: float) -> bool {
+    // Texts, so that `nan` equals `nan` and `-0.0` differs from `0.0`.
+    return "{a}" == "{b}"
+}
+
+fn check(x: float, y: float) {
+    assert(same(math.sin(x), x.sin()), "sin of {x}")
+    assert(same(math.cos(x), x.cos()), "cos of {x}")
+    assert(same(math.tan(x), x.tan()), "tan of {x}")
+    assert(same(math.asin(x), x.asin()), "asin of {x}")
+    assert(same(math.acos(x), x.acos()), "acos of {x}")
+    assert(same(math.atan(x), x.atan()), "atan of {x}")
+    assert(same(math.atan2(x, y), x.atan2(y)), "atan2 of {x} {y}")
+    assert(same(math.sinh(x), x.sinh()), "sinh of {x}")
+    assert(same(math.cosh(x), x.cosh()), "cosh of {x}")
+    assert(same(math.tanh(x), x.tanh()), "tanh of {x}")
+    assert(same(math.exp(x), x.exp()), "exp of {x}")
+    assert(same(math.exp2(x), x.exp2()), "exp2 of {x}")
+    assert(same(math.ln(x), x.ln()), "ln of {x}")
+    assert(same(math.log2(x), x.log2()), "log2 of {x}")
+    assert(same(math.log10(x), x.log10()), "log10 of {x}")
+    assert(same(math.pow(x, y), x.pow(y)), "pow of {x} {y}")
+    assert(same(math.hypot(x, y), x.hypot(y)), "hypot of {x} {y}")
+    assert(same(math.cbrt(x), x.cbrt()), "cbrt of {x}")
+    assert(same(math.trunc(x), x.trunc()), "trunc of {x}")
+}
+
+fn main() {
+    let values = [
+        0.0, -0.0, 5e-324, -5e-324, 0.1, 0.5, -0.5, 1.0, -1.0, 2.5, -2.5, 10.0, 710.0, 1e300,
+        -1e300, 4503599627370496.0, float.MAX, float.MIN, float.INFINITY, -float.INFINITY,
+        float.NAN,
+    ]
+    for x in values {
+        for y in values {
+            check(x, y)
+        }
+    }
+    print("ok")
+}
+
+// expect: ok

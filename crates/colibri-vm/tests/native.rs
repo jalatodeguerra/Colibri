@@ -3183,3 +3183,36 @@ fn main() {
         assert!(stats.self_calls >= 90, "{stats:?}");
     }
 }
+
+const MATH_LOOP: &str = "fn main() {
+    let mut s = 0.0
+    let mut x = 0.0
+    for i in 0..300 {
+        x += 0.01
+        let t = x * x + x * 3.0 - 1.0
+        s += (t * 1.5).atan2(x * 0.5 + 1.0) * 0.5 + t.sin() * x + x.pow(1.5) - t * 0.25
+    }
+    print(s)
+}
+";
+
+/// The math instruction is not compiled yet (real-time design section 4, native in a later
+/// step): native code leaves for the interpreter at it, and the program does what it does without
+/// the tier, to the step, and in the same bits.
+#[test]
+fn math_instructions_leave_native_code_cleanly() {
+    let (off, _) = run(MATH_LOOP, NativeMode::Off, None, 10_000);
+    assert_eq!(off.panic, None);
+    let (o, stats) = compare(MATH_LOOP, None, 10_000);
+    assert_eq!(o.stdout, off.stdout);
+    assert!(stats.compiled > 0, "nothing was compiled: {stats:?}");
+    assert!(
+        stats.exits > 0,
+        "native code never left at a math instruction: {stats:?}"
+    );
+    for budget in (0..=o.steps + 2).step_by(11).chain([o.steps - 1, o.steps]) {
+        compare(MATH_LOOP, Some(budget), 10_000);
+    }
+    let (a, _) = compare_auto(MATH_LOOP, None, 10_000);
+    assert_eq!(a.stdout, off.stdout);
+}
