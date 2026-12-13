@@ -41,11 +41,17 @@ fn run_registers_the_imported_std_modules_only() {
 fn checked_interfaces(name: &str, source: &str) -> (bool, Vec<String>) {
     let path = temp_file(name, source);
     let mut asked = Vec::new();
-    let result =
-        colibri_lang::checkcmd::check_with(&path, &[], true, DepFlags::default(), &mut |module| {
+    let result = colibri_lang::checkcmd::check_with(
+        &path,
+        &[],
+        true,
+        DepFlags::default(),
+        false,
+        &mut |module| {
             asked.push(module.to_string());
             colibri_std::interface(module)
-        });
+        },
+    );
     (result.is_ok(), asked)
 }
 

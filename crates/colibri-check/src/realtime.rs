@@ -21,7 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use colibri_syntax::{Diagnostic, Span};
+use colibri_syntax::{Diagnostic, SourceMap, Span};
 
 use crate::hir::*;
 use crate::types::{
@@ -393,7 +393,7 @@ impl Kind {
             Kind::Pattern => "use a plain `let` and read the parts one by one",
             Kind::CallUnmarked => "mark the callee `@realtime` if it follows these rules",
             Kind::CallHost => {
-                "only host functions marked realtime (`@realtime` in the interface file, `.realtime()` on the registration) can be called"
+                "only host functions marked realtime can be called: `#[colibri::export(realtime)]` on a Rust function (`#[colibri(realtime)]` on a method), `.realtime()` on a registration, or `@realtime` in the interface file"
             }
             Kind::Generic => {
                 "use concrete types: generic functions, classes and calls through a type parameter are not available in `@realtime` code"
@@ -448,9 +448,12 @@ pub struct FnReport {
     pub name: String,
     pub span: Span,
     pub forms: Vec<FormUse>,
-    /// The `@realtime` functions, interface methods and host functions it calls, once each, in
-    /// the order of the first call.
+    /// The `@realtime` functions and interface methods it calls, once each, in the order of the
+    /// first call.
     pub calls: Vec<String>,
+    /// The host functions and methods it calls (all marked realtime), once each, in the order of
+    /// the first call.
+    pub host_calls: Vec<String>,
     pub refusals: Vec<Refusal>,
 }
 
@@ -506,6 +509,107 @@ impl Report {
             .iter()
             .flat_map(|f| f.forms.iter().map(|u| u.form))
             .collect()
+    }
+}
+
+impl Report {
+    /// The text of `colibri check --realtime-report`: for each `@realtime` function or method,
+    /// where it is, the forms of the allow-list it uses with the milestone whose compiler lowers
+    /// each (design 6.2, the **Since** column), what it calls, and every refusal with its kind,
+    /// line and hint. Plain text, one fact to a line, in the order of the declarations.
+    pub fn render(&self, sources: &SourceMap) -> String {
+        use std::fmt::Write as _;
+        let place = |span: Span| -> (String, u32, u32) {
+            if sources.contains(span.file) {
+                let (line, col) = sources.line_col(span.file, span.start);
+                (sources.name(span.file).to_string(), line, col)
+            } else {
+                ("<host>".to_string(), 0, 0)
+            }
+        };
+        let refusals = self.refusals().count();
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "@realtime report: {} {}, {} {} (forms admitted: milestone {} and earlier)",
+            self.fns.len(),
+            if self.fns.len() == 1 {
+                "function"
+            } else {
+                "functions"
+            },
+            refusals,
+            if refusals == 1 { "refusal" } else { "refusals" },
+            self.since.name(),
+        );
+        for f in &self.fns {
+            let (file, line, _) = place(f.span);
+            let _ = writeln!(out, "\n{}  ({file}:{line})", f.name);
+            let mut forms: Vec<&FormUse> = f.forms.iter().collect();
+            forms.sort_by_key(|u| (u.form.since(), u.form));
+            if forms.is_empty() {
+                let _ = writeln!(out, "  forms: none");
+            } else {
+                let _ = writeln!(out, "  forms:");
+                for u in forms {
+                    let (_, line, _) = place(u.span);
+                    let _ = writeln!(
+                        out,
+                        "    {} [since {}]: {} {} (first at line {line})",
+                        u.form.name(),
+                        u.form.since().name(),
+                        u.count,
+                        if u.count == 1 { "use" } else { "uses" },
+                    );
+                }
+            }
+            let list = |names: &[String]| {
+                if names.is_empty() {
+                    "none".to_string()
+                } else {
+                    names.join(", ")
+                }
+            };
+            let _ = writeln!(out, "  calls: {}", list(&f.calls));
+            let _ = writeln!(out, "  host functions: {}", list(&f.host_calls));
+            if f.refusals.is_empty() {
+                let _ = writeln!(out, "  refusals: none");
+            } else {
+                let mut sorted: Vec<&Refusal> = f.refusals.iter().collect();
+                sorted.sort_by_key(|r| (r.span.file.0, r.span.start));
+                let _ = writeln!(out, "  refusals ({}):", sorted.len());
+                for r in sorted {
+                    let (_, line, col) = place(r.span);
+                    let _ = writeln!(
+                        out,
+                        "    line {line}:{col} [{}] {}\n      hint: {}",
+                        r.kind.name(),
+                        r.message,
+                        r.hint
+                    );
+                }
+            }
+        }
+        if !self.others.is_empty() {
+            let _ = writeln!(
+                out,
+                "\nrefusals that belong to no function body ({}):",
+                self.others.len()
+            );
+            let mut sorted: Vec<&Refusal> = self.others.iter().collect();
+            sorted.sort_by_key(|r| (r.span.file.0, r.span.start));
+            for r in sorted {
+                let (file, line, col) = place(r.span);
+                let _ = writeln!(
+                    out,
+                    "  {file}:{line}:{col} [{}] {}\n    hint: {}",
+                    r.kind.name(),
+                    r.message,
+                    r.hint
+                );
+            }
+        }
+        out
     }
 }
 
@@ -981,6 +1085,7 @@ impl<'a> Walker<'a> {
                 span: def.span,
                 forms: Vec::new(),
                 calls: Vec::new(),
+                host_calls: Vec::new(),
                 refusals: Vec::new(),
             },
             seen: HashSet::new(),
@@ -2025,7 +2130,9 @@ impl<'a> Walker<'a> {
                 } else {
                     self.value_type(&e.ty, span, &format!("the result of `{name}`"));
                     self.allow(Form::CallHost, span);
-                    self.note_call(&name);
+                    if !self.out.host_calls.contains(&name) {
+                        self.out.host_calls.push(name);
+                    }
                 }
             }
             Callee::Value => self.refuse(

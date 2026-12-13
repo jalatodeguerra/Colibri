@@ -94,7 +94,14 @@ fn try_build(options: &Options<'_>) -> Result<(), ExitCode> {
         files: &runner.interfaces,
     };
     let recorder = RecordingFs::new(&substituted);
-    crate::checkcmd::check_on(&recorder, path, &[], false, &mut colibri_std::interface)?;
+    crate::checkcmd::check_on(
+        &recorder,
+        path,
+        &[],
+        false,
+        false,
+        &mut colibri_std::interface,
+    )?;
     let reads = recorder.into_files();
     let out = match options.out {
         Some(out) => out.to_path_buf(),

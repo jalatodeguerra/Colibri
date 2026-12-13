@@ -90,6 +90,10 @@ enum Command {
         /// given more than once
         #[arg(long = "interface", value_name = "FILE")]
         interfaces: Vec<PathBuf>,
+        /// Print what each `@realtime` function uses, calls and is refused (to stdout, after
+        /// the diagnostics); refusals are errors as without the flag
+        #[arg(long)]
+        realtime_report: bool,
         #[command(flatten)]
         build: BuildFlags,
         #[command(flatten)]
@@ -255,6 +259,7 @@ fn main() -> ExitCode {
             deny,
             web,
             interfaces,
+            realtime_report,
             build,
             deps,
         } => {
@@ -269,6 +274,7 @@ fn main() -> ExitCode {
                 &interfaces,
                 true,
                 deps,
+                realtime_report,
             ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(code) => code,
