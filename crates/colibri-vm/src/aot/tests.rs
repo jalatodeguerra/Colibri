@@ -273,7 +273,7 @@ impl Harness {
         })
     }
 
-    fn fn_id(&self, name: &str) -> FnId {
+    pub(super) fn fn_id(&self, name: &str) -> FnId {
         self.program
             .fn_by_name(name)
             .unwrap_or_else(|| panic!("no function {name}"))

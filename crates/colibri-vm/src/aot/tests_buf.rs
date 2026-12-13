@@ -684,6 +684,48 @@ fn row_buffer_bulk_operations() {
     assert!(mismatched >= 10, "{mismatched}");
 }
 
+/// A bulk operation is a call through the table, so the stack bound of a function that makes one
+/// has the run-time functions' allowance on top of its frames (design 7.4.8); an element access
+/// is inline and adds nothing.
+#[test]
+fn a_bulk_operation_counts_the_run_time_stack_and_an_element_access_does_not() {
+    let roots = [
+        "get",
+        "put",
+        "b_fill32",
+        "b_copy8",
+        "b_scale",
+        "b_scale_from32",
+        "b_all_buf",
+    ];
+    let h = Harness::new(&format!("{BUFFERS}{BULK}"), &roots);
+    let bound = |name: &str| {
+        let id = h.fn_id(name);
+        let (_, b) = h
+            .compiled
+            .stack
+            .roots
+            .iter()
+            .find(|(f, _)| *f == id)
+            .unwrap();
+        *b
+    };
+    for name in &roots[2..] {
+        assert!(
+            bound(name) >= super::RUNTIME_STACK,
+            "{name}: {}",
+            bound(name)
+        );
+    }
+    for name in &roots[..2] {
+        assert!(
+            bound(name) < super::RUNTIME_STACK,
+            "{name}: {}",
+            bound(name)
+        );
+    }
+}
+
 /// With a NaN on one side of an operation only, the payload is kept and the sign too, in both
 /// tiers alike (a NaN that meets a NaN is the case the loose comparison is for).
 #[test]
