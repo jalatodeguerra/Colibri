@@ -91,14 +91,15 @@ and floats, `bool`, `String` and `&str`, `Vec<T>`, `Option<T>`, `Result<T, E>` f
 `Result[T]`, tuples of up to 8 values, `colibri::Bytes`, host handles and value types (below), and `colibri::Callback`.
 
 A call allocates nothing for its arguments once the `Vm` has run a few: the entry call (`Fn::call`,
-`Callback::call`), a script's call of a host function (`math.sin`), and a method call on a host
+`Callback::call`), a script's call of a host function (`math.sqrt`), and a method call on a host
 class reuse their buffers, as does a `Handle<T>` argument. A host that calls into a script from a
 real-time thread (audio, a game loop) can pass numbers, `bool`s and handles and measure no
 allocation. Strings, `Vec`s and the other heap values still allocate where a copy is made, and
 so does the native tier (`VmBuilder::native`) when it compiles code that has become hot.
 Inside the script, a passing `assert` or `assert_eq`, `compare`, an `int(x)` of a float that fits,
 `ptr` reads and writes of numbers, a unit variant of an enum (`Color.Red`), the `none` of a failed
-`checked_add` (and the other `checked_*`), and a `for mut` loop over a list of numbers also
+`checked_add` (and the other `checked_*`), a `for mut` loop over a list of numbers and the math
+functions (`math.sin(x)`, `x.sin()`, `math.pow(x, y)`: operations of the VM, not host calls) also
 allocate nothing once they have run a few times. A `checked_*` that succeeds still allocates its
 `some(n)`, and a `for mut` over a list of structs still allocates.
 
