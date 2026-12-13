@@ -454,6 +454,11 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --features "$NATIVE_FEATURES" -- -D warnings
+      # The ahead-of-time compiler of `@realtime` code (feature `aot`, real-time design 7): the
+      # differential tests run each compiled function in process and in the interpreter.
+      - run: cargo clippy -p colibri-vm --features aot --all-targets -- -D warnings
+      - name: The ahead-of-time compiler
+        run: bash .github/scripts/ci-test.sh cargo test -p colibri-vm --features aot --lib aot::
       - name: VM tests with the native tier built in (and the differential tests)
         run: bash .github/scripts/ci-test.sh cargo test -p colibri-vm --features native-test-env --no-fail-fast
       - name: VM tests with every chunk compiled

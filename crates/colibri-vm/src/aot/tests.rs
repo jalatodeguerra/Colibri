@@ -269,70 +269,66 @@ unsafe fn invoke(
     macro_rules! shapes {
         ($r:ty) => {
             match args {
-                [] => std::mem::transmute::<_, extern "C" fn(*mut IoBlock) -> $r>(ptr)(io),
-                [I(a)] => {
-                    std::mem::transmute::<_, extern "C" fn(*mut IoBlock, u64) -> $r>(ptr)(io, *a)
-                }
-                [F(a)] => {
-                    std::mem::transmute::<_, extern "C" fn(*mut IoBlock, f64) -> $r>(ptr)(io, *a)
-                }
-                [I(a), I(b)] => {
-                    std::mem::transmute::<_, extern "C" fn(*mut IoBlock, u64, u64) -> $r>(ptr)(
-                        io, *a, *b,
-                    )
-                }
-                [I(a), F(b)] => {
-                    std::mem::transmute::<_, extern "C" fn(*mut IoBlock, u64, f64) -> $r>(ptr)(
-                        io, *a, *b,
-                    )
-                }
-                [F(a), I(b)] => {
-                    std::mem::transmute::<_, extern "C" fn(*mut IoBlock, f64, u64) -> $r>(ptr)(
-                        io, *a, *b,
-                    )
-                }
-                [F(a), F(b)] => {
-                    std::mem::transmute::<_, extern "C" fn(*mut IoBlock, f64, f64) -> $r>(ptr)(
-                        io, *a, *b,
-                    )
-                }
+                [] => std::mem::transmute::<*const u8, extern "C" fn(*mut IoBlock) -> $r>(ptr)(io),
+                [I(a)] => std::mem::transmute::<*const u8, extern "C" fn(*mut IoBlock, u64) -> $r>(
+                    ptr,
+                )(io, *a),
+                [F(a)] => std::mem::transmute::<*const u8, extern "C" fn(*mut IoBlock, f64) -> $r>(
+                    ptr,
+                )(io, *a),
+                [I(a), I(b)] => std::mem::transmute::<
+                    *const u8,
+                    extern "C" fn(*mut IoBlock, u64, u64) -> $r,
+                >(ptr)(io, *a, *b),
+                [I(a), F(b)] => std::mem::transmute::<
+                    *const u8,
+                    extern "C" fn(*mut IoBlock, u64, f64) -> $r,
+                >(ptr)(io, *a, *b),
+                [F(a), I(b)] => std::mem::transmute::<
+                    *const u8,
+                    extern "C" fn(*mut IoBlock, f64, u64) -> $r,
+                >(ptr)(io, *a, *b),
+                [F(a), F(b)] => std::mem::transmute::<
+                    *const u8,
+                    extern "C" fn(*mut IoBlock, f64, f64) -> $r,
+                >(ptr)(io, *a, *b),
                 [I(a), I(b), I(c)] => std::mem::transmute::<
-                    _,
+                    *const u8,
                     extern "C" fn(*mut IoBlock, u64, u64, u64) -> $r,
                 >(ptr)(io, *a, *b, *c),
                 [I(a), I(b), F(c)] => std::mem::transmute::<
-                    _,
+                    *const u8,
                     extern "C" fn(*mut IoBlock, u64, u64, f64) -> $r,
                 >(ptr)(io, *a, *b, *c),
                 [I(a), F(b), I(c)] => std::mem::transmute::<
-                    _,
+                    *const u8,
                     extern "C" fn(*mut IoBlock, u64, f64, u64) -> $r,
                 >(ptr)(io, *a, *b, *c),
                 [I(a), F(b), F(c)] => std::mem::transmute::<
-                    _,
+                    *const u8,
                     extern "C" fn(*mut IoBlock, u64, f64, f64) -> $r,
                 >(ptr)(io, *a, *b, *c),
                 [F(a), I(b), I(c)] => std::mem::transmute::<
-                    _,
+                    *const u8,
                     extern "C" fn(*mut IoBlock, f64, u64, u64) -> $r,
                 >(ptr)(io, *a, *b, *c),
                 [F(a), I(b), F(c)] => std::mem::transmute::<
-                    _,
+                    *const u8,
                     extern "C" fn(*mut IoBlock, f64, u64, f64) -> $r,
                 >(ptr)(io, *a, *b, *c),
                 [F(a), F(b), I(c)] => std::mem::transmute::<
-                    _,
+                    *const u8,
                     extern "C" fn(*mut IoBlock, f64, f64, u64) -> $r,
                 >(ptr)(io, *a, *b, *c),
                 [F(a), F(b), F(c)] => std::mem::transmute::<
-                    _,
+                    *const u8,
                     extern "C" fn(*mut IoBlock, f64, f64, f64) -> $r,
                 >(ptr)(io, *a, *b, *c),
                 _ => panic!("the tests call with at most three arguments"),
             }
         };
     }
-    // SAFETY (each arm of `shapes!`): the caller's.
+    // SAFETY: each arm of `shapes!` calls `ptr` with the signature the caller promised.
     unsafe {
         match ret {
             Ty::Unit => {
