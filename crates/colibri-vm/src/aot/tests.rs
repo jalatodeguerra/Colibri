@@ -1,0 +1,1589 @@
+//! The differential tests of the compiler: every function runs compiled (in-process, through a
+//! JIT module, tests only) and in the interpreter on the same inputs, and the results are
+//! compared bit for bit (floats by their bits); a fault must be the same fault in both, in the
+//! same function and on the same line.
+
+use std::rc::Rc;
+
+use cranelift_jit::{JITBuilder, JITModule};
+
+use colibri_check::hir::{FnId, Program};
+use colibri_core::heap::FROZEN_MESSAGE;
+use colibri_core::release::Release;
+use colibri_core::value::Value as CoValue;
+use colibri_rt_abi::{
+    FAULT_BOUNDS, FAULT_DIV_ZERO, FAULT_FROZEN_WRITE, FAULT_HELD_LIST, FAULT_NONE, FAULT_OVERFLOW,
+    Fault, IoBlock, fault_name,
+};
+use colibri_syntax::{SourceMap, Span};
+
+use super::{Compiled, Error, compile};
+use crate::fiber::VmFiber;
+use crate::machine::{Machine, NativeMode};
+
+// ---- the harness ----
+
+/// An argument: the interpreter gets the `Value`, compiled code its machine form.
+#[derive(Clone, Debug)]
+pub(super) enum Arg {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    /// A class object or a list: the compiled function gets the address of the object.
+    Ref(CoValue),
+}
+
+/// A machine value, as it goes into a register of the C calling convention.
+#[derive(Clone, Copy)]
+enum Raw {
+    I(u64),
+    F(f64),
+}
+
+/// What a call produced.
+#[derive(Clone, Debug)]
+pub(super) enum Outcome {
+    Unit,
+    Int(i64),
+    Float(u64),
+    Bool(bool),
+    Fault(Observed),
+}
+
+/// A fault, as the tests compare it: the code, the function's name and the line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Observed {
+    pub code: u32,
+    pub function: String,
+    pub line: u32,
+}
+
+impl PartialEq for Outcome {
+    fn eq(&self, other: &Outcome) -> bool {
+        match (self, other) {
+            (Outcome::Unit, Outcome::Unit) => true,
+            (Outcome::Int(a), Outcome::Int(b)) => a == b,
+            (Outcome::Float(a), Outcome::Float(b)) => a == b,
+            (Outcome::Bool(a), Outcome::Bool(b)) => a == b,
+            (Outcome::Fault(a), Outcome::Fault(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+pub(super) struct Harness {
+    pub program: Program,
+    pub sources: SourceMap,
+    pub machine: Machine,
+    pub fiber: VmFiber,
+    module: JITModule,
+    pub compiled: Compiled,
+    /// The objects and lists the tests made: released through the machine when the harness goes
+    /// (a class object may only die that way).
+    made: Vec<CoValue>,
+}
+
+/// The line of a span, 0 for a file the map does not have.
+pub(super) fn line_in(sources: &SourceMap, span: Span) -> u32 {
+    if sources.contains(span.file) {
+        sources.line_col(span.file, span.start).0
+    } else {
+        0
+    }
+}
+
+/// The in-process module of the tests (nothing shipped makes executable memory: the plugin links
+/// an object, design 7.2 and 7.7). It keeps `cranelift-jit`'s default memory: pages mapped
+/// read-write and made read-execute with `mprotect` (`VirtualProtect` on Windows, over a mapping
+/// created executable) once the code is written, with the instruction cache flushed on aarch64.
+/// The native tier needs a `MAP_JIT` arena on macOS (`native/jit_mac.rs`) because the `colibri`
+/// binary may run under the hardened runtime, which kills a process that makes written pages
+/// executable; a `cargo test` binary is not signed with the hardened runtime, and there the
+/// default memory runs on Apple silicon as on Linux (it is what `cranelift-jit`'s own tests
+/// use). The functions are called from one thread, after `finalize_definitions`.
+fn jit_module() -> JITModule {
+    let flags = [
+        ("opt_level", "speed"),
+        ("enable_verifier", "true"),
+        ("preserve_frame_pointers", "true"),
+    ];
+    let builder = JITBuilder::with_flags(&flags, cranelift_module::default_libcall_names())
+        .expect("the host has a Cranelift backend");
+    JITModule::new(builder)
+}
+
+impl Harness {
+    /// Loads `src` into an interpreter and compiles `roots` (and what they call).
+    pub fn new(src: &str, roots: &[&str]) -> Harness {
+        Harness::try_new(src, roots).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    pub fn try_new(src: &str, roots: &[&str]) -> Result<Harness, Error> {
+        let (program, sources) = crate::source::check_source(src)
+            .unwrap_or_else(|e| panic!("the test program does not check:\n{e}"));
+        let mut machine = Machine::new(Box::new(std::io::sink()), 1000);
+        machine.set_native(NativeMode::Off);
+        machine.load(&program);
+        let mut fiber = VmFiber::new();
+        machine
+            .run_module(&mut fiber)
+            .expect("the module initialises");
+        let ids: Vec<FnId> = roots
+            .iter()
+            .map(|n| {
+                program
+                    .fn_by_name(n)
+                    .unwrap_or_else(|| panic!("no function {n}"))
+            })
+            .collect();
+        let mut module = jit_module();
+        let compiled = compile(&mut module, &program, &ids, &|s| line_in(&sources, s))?;
+        module
+            .finalize_definitions()
+            .map_err(|e| Error::Backend(e.to_string()))?;
+        Ok(Harness {
+            program,
+            sources,
+            machine,
+            fiber,
+            module,
+            compiled,
+            made: Vec::new(),
+        })
+    }
+
+    fn fn_id(&self, name: &str) -> FnId {
+        self.program
+            .fn_by_name(name)
+            .unwrap_or_else(|| panic!("no function {name}"))
+    }
+
+    /// Runs the function in the interpreter.
+    pub fn interpret(&mut self, name: &str, args: &[Arg]) -> Outcome {
+        let id = self.fn_id(name);
+        let vals = args
+            .iter()
+            .map(|a| match a {
+                Arg::Int(i) => CoValue::Int(*i),
+                Arg::Float(f) => CoValue::Float(*f),
+                Arg::Bool(b) => CoValue::Bool(*b),
+                Arg::Ref(v) => v.clone(),
+            })
+            .collect();
+        match self.machine.call(&mut self.fiber, id, vals) {
+            Ok(CoValue::Unit) => Outcome::Unit,
+            Ok(CoValue::Int(i)) => Outcome::Int(i),
+            Ok(CoValue::Float(f)) => Outcome::Float(f.to_bits()),
+            Ok(CoValue::Bool(b)) => Outcome::Bool(b),
+            Ok(other) => panic!("a result the tests do not compare: {other:?}"),
+            Err(p) => {
+                let code = fault_code_of(&p.message);
+                let top = p.stack.first().expect("a panic has a stack");
+                Outcome::Fault(Observed {
+                    code,
+                    function: top.function.clone(),
+                    line: line_in(&self.sources, top.span),
+                })
+            }
+        }
+    }
+
+    /// Runs the compiled function with a fresh block; the block is given back for tests that
+    /// read it.
+    pub fn run_compiled(&self, name: &str, args: &[Arg]) -> (Outcome, IoBlock) {
+        let id = self.fn_id(name);
+        let lowered = self
+            .compiled
+            .functions
+            .iter()
+            .find(|l| l.fn_id == id)
+            .unwrap_or_else(|| panic!("{name} was not compiled"));
+        let ptr = self.module.get_finalized_function(lowered.func);
+        let def = &self.program.fns[id.0 as usize];
+        let raw: Vec<Raw> = args
+            .iter()
+            .map(|a| match a {
+                Arg::Int(i) => Raw::I(*i as u64),
+                Arg::Float(f) => Raw::F(*f),
+                Arg::Bool(b) => Raw::I(u64::from(*b)),
+                Arg::Ref(CoValue::Obj(o)) => Raw::I(Rc::as_ptr(o) as usize as u64),
+                Arg::Ref(CoValue::List(l)) => Raw::I(Rc::as_ptr(l) as usize as u64),
+                Arg::Ref(other) => panic!("not a reference argument: {other:?}"),
+            })
+            .collect();
+        let mut io = IoBlock::empty();
+        // SAFETY: `ptr` is the finalized code of a function whose signature is `io` first, then
+        // `raw` in order (the analysis checked the kinds against the parameter types, and the
+        // test passes arguments of those types), and `io` is a live block.
+        let out = unsafe { invoke(ptr, &mut io, &raw, &def.sig.ret) };
+        let out = if io.fault.code != FAULT_NONE {
+            let f: Fault = io.fault;
+            Outcome::Fault(Observed {
+                code: f.code,
+                function: self.program.fns[f.fn_id as usize].name.clone(),
+                line: f.line,
+            })
+        } else {
+            out
+        };
+        (out, io)
+    }
+
+    /// Runs both and asserts that they agree: the same result bit for bit, or the same fault in
+    /// the same function on the same line.
+    pub fn check(&mut self, name: &str, args: &[Arg]) -> Outcome {
+        let want = self.interpret(name, args);
+        let (got, io) = self.run_compiled(name, args);
+        assert_eq!(
+            got, want,
+            "{name}({args:?}): compiled {got:?}, interpreter {want:?}"
+        );
+        if let Outcome::Fault(o) = &got {
+            assert_eq!(io.fault.code, o.code, "{}", fault_name(o.code));
+        }
+        got
+    }
+}
+
+/// The fault code of an interpreter panic message.
+fn fault_code_of(message: &str) -> u32 {
+    if message == FROZEN_MESSAGE {
+        FAULT_FROZEN_WRITE
+    } else if message == "integer overflow" {
+        FAULT_OVERFLOW
+    } else if message == "division by zero" || message == "modulo by zero" {
+        FAULT_DIV_ZERO
+    } else if message.contains("out of bounds") {
+        FAULT_BOUNDS
+    } else if message.contains("while") || message.contains("during iteration") {
+        FAULT_HELD_LIST
+    } else {
+        panic!("a panic the tests have no code for: {message}")
+    }
+}
+
+/// Calls `ptr` as `extern "C" fn(io, args..) -> ret` for every shape of up to three arguments
+/// of the two register classes (positional, so it is right on every C ABI).
+///
+/// # Safety
+/// `ptr` must be a function with exactly that signature.
+unsafe fn invoke(
+    ptr: *const u8,
+    io: *mut IoBlock,
+    args: &[Raw],
+    ret: &colibri_check::types::Ty,
+) -> Outcome {
+    use Raw::{F, I};
+    use colibri_check::types::{IntTy, Ty};
+    macro_rules! shapes {
+        ($r:ty) => {
+            match args {
+                [] => std::mem::transmute::<*const u8, extern "C" fn(*mut IoBlock) -> $r>(ptr)(io),
+                [I(a)] => std::mem::transmute::<*const u8, extern "C" fn(*mut IoBlock, u64) -> $r>(
+                    ptr,
+                )(io, *a),
+                [F(a)] => std::mem::transmute::<*const u8, extern "C" fn(*mut IoBlock, f64) -> $r>(
+                    ptr,
+                )(io, *a),
+                [I(a), I(b)] => std::mem::transmute::<
+                    *const u8,
+                    extern "C" fn(*mut IoBlock, u64, u64) -> $r,
+                >(ptr)(io, *a, *b),
+                [I(a), F(b)] => std::mem::transmute::<
+                    *const u8,
+                    extern "C" fn(*mut IoBlock, u64, f64) -> $r,
+                >(ptr)(io, *a, *b),
+                [F(a), I(b)] => std::mem::transmute::<
+                    *const u8,
+                    extern "C" fn(*mut IoBlock, f64, u64) -> $r,
+                >(ptr)(io, *a, *b),
+                [F(a), F(b)] => std::mem::transmute::<
+                    *const u8,
+                    extern "C" fn(*mut IoBlock, f64, f64) -> $r,
+                >(ptr)(io, *a, *b),
+                [I(a), I(b), I(c)] => std::mem::transmute::<
+                    *const u8,
+                    extern "C" fn(*mut IoBlock, u64, u64, u64) -> $r,
+                >(ptr)(io, *a, *b, *c),
+                [I(a), I(b), F(c)] => std::mem::transmute::<
+                    *const u8,
+                    extern "C" fn(*mut IoBlock, u64, u64, f64) -> $r,
+                >(ptr)(io, *a, *b, *c),
+                [I(a), F(b), I(c)] => std::mem::transmute::<
+                    *const u8,
+                    extern "C" fn(*mut IoBlock, u64, f64, u64) -> $r,
+                >(ptr)(io, *a, *b, *c),
+                [I(a), F(b), F(c)] => std::mem::transmute::<
+                    *const u8,
+                    extern "C" fn(*mut IoBlock, u64, f64, f64) -> $r,
+                >(ptr)(io, *a, *b, *c),
+                [F(a), I(b), I(c)] => std::mem::transmute::<
+                    *const u8,
+                    extern "C" fn(*mut IoBlock, f64, u64, u64) -> $r,
+                >(ptr)(io, *a, *b, *c),
+                [F(a), I(b), F(c)] => std::mem::transmute::<
+                    *const u8,
+                    extern "C" fn(*mut IoBlock, f64, u64, f64) -> $r,
+                >(ptr)(io, *a, *b, *c),
+                [F(a), F(b), I(c)] => std::mem::transmute::<
+                    *const u8,
+                    extern "C" fn(*mut IoBlock, f64, f64, u64) -> $r,
+                >(ptr)(io, *a, *b, *c),
+                [F(a), F(b), F(c)] => std::mem::transmute::<
+                    *const u8,
+                    extern "C" fn(*mut IoBlock, f64, f64, f64) -> $r,
+                >(ptr)(io, *a, *b, *c),
+                _ => panic!("the tests call with at most three arguments"),
+            }
+        };
+    }
+    // SAFETY: each arm of `shapes!` calls `ptr` with the signature the caller promised.
+    unsafe {
+        match ret {
+            Ty::Unit => {
+                shapes!(());
+                Outcome::Unit
+            }
+            Ty::Int(IntTy::I64) => Outcome::Int(shapes!(u64) as i64),
+            Ty::Float => Outcome::Float(shapes!(f64).to_bits()),
+            // Only the low byte of the register is the value.
+            Ty::Bool => Outcome::Bool(shapes!(u64) & 0xff != 0),
+            other => panic!("a result the tests do not compare: {other:?}"),
+        }
+    }
+}
+
+// ---- inputs ----
+
+const INTS: [i64; 17] = [
+    0,
+    1,
+    -1,
+    2,
+    3,
+    -7,
+    10,
+    50,
+    96,
+    100,
+    1 << 32,
+    i64::MAX,
+    i64::MIN,
+    i64::MAX - 1,
+    i64::MIN + 1,
+    4_611_686_018_427_387_904,
+    -4_611_686_018_427_387_905,
+];
+
+/// With two NaNs of different payloads and signs among them: the pairs show which operand's
+/// payload an operation keeps, in both.
+const FLOATS: [f64; 16] = [
+    0.0,
+    -0.0,
+    1.0,
+    0.5,
+    -2.5,
+    3.0,
+    1e300,
+    -1e300,
+    f64::INFINITY,
+    f64::NEG_INFINITY,
+    f64::NAN,
+    f64::from_bits(0x7ff8_0000_0000_0001),
+    f64::from_bits(0xfff4_0000_0000_0002),
+    f64::MIN_POSITIVE,
+    5e-324,
+    1.0 / 3.0,
+];
+
+fn ints1() -> Vec<Vec<Arg>> {
+    INTS.iter().map(|&a| vec![Arg::Int(a)]).collect()
+}
+
+fn ints2() -> Vec<Vec<Arg>> {
+    INTS.iter()
+        .flat_map(|&a| INTS.iter().map(move |&b| vec![Arg::Int(a), Arg::Int(b)]))
+        .collect()
+}
+
+fn floats2() -> Vec<Vec<Arg>> {
+    FLOATS
+        .iter()
+        .flat_map(|&a| {
+            FLOATS
+                .iter()
+                .map(move |&b| vec![Arg::Float(a), Arg::Float(b)])
+        })
+        .collect()
+}
+
+/// Runs `name` on every input in both and compares; returns how many of them faulted.
+fn check_all(h: &mut Harness, name: &str, inputs: &[Vec<Arg>]) -> usize {
+    inputs
+        .iter()
+        .filter(|a| matches!(h.check(name, a), Outcome::Fault(_)))
+        .count()
+}
+
+// ---- the layout contract of the block ----
+
+#[test]
+fn the_contract_adds_the_io_entries_after_the_core_ones() {
+    let running = colibri_core::layout::Layout::running().unwrap();
+    let l = super::contract_layout().unwrap();
+    assert_eq!(&l.entries()[..running.entries().len()], running.entries());
+    let io: Vec<_> = l.entries()[running.entries().len()..]
+        .iter()
+        .map(|e| (e.name.as_str(), e.value))
+        .collect();
+    assert_eq!(io.len(), 8);
+    assert_eq!(
+        l.get("io.abi"),
+        Some(u64::from(colibri_rt_abi::IOBLOCK_ABI))
+    );
+    assert_eq!(
+        l.get("io.size"),
+        Some(std::mem::size_of::<IoBlock>() as u64)
+    );
+    assert_eq!(
+        l.get("io.fault"),
+        Some(std::mem::offset_of!(IoBlock, fault) as u64)
+    );
+    assert_eq!(
+        l.get("io.fault.line"),
+        Some(std::mem::offset_of!(Fault, line) as u64)
+    );
+    // The hash changes with them, and a recorded copy compares equal.
+    assert_ne!(l.hash(), running.hash());
+    assert_eq!(l.compare(&super::contract_layout().unwrap()), Ok(()));
+}
+
+#[test]
+fn a_layout_without_the_io_entries_or_with_other_numbers_is_refused() {
+    let running = colibri_core::layout::Layout::running().unwrap();
+    let err = super::Contract::from_layout(running).unwrap_err();
+    assert!(err.contains("io.abi"), "{err}");
+    let mut other = running.clone();
+    for (name, value) in colibri_rt_abi::layout_numbers() {
+        // A block whose fault record sits 8 bytes further on.
+        let value = if name == "fault" { value + 8 } else { value };
+        other.push(format!("io.{name}"), value).unwrap();
+    }
+    let err = super::Contract::from_layout(&other).unwrap_err();
+    assert!(err.contains("io.fault"), "{err}");
+    assert!(super::Contract::running().is_ok());
+}
+
+/// `layout` with the entry `name` set to `value` (through the recorded form, as an object's
+/// numbers are read back).
+fn with_entry(
+    layout: &colibri_core::layout::Layout,
+    name: &str,
+    value: u64,
+) -> colibri_core::layout::Layout {
+    let mut l = colibri_core::layout::Layout::new();
+    for e in layout.entries() {
+        let v = if e.name == name { value } else { e.value };
+        let mut bytes = 1u32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&(e.name.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(e.name.as_bytes());
+        bytes.extend_from_slice(&v.to_le_bytes());
+        let one = colibri_core::layout::Layout::from_bytes(&bytes).unwrap();
+        let mut all = l.to_bytes();
+        let n = u32::from_le_bytes([all[0], all[1], all[2], all[3]]) + 1;
+        all[..4].copy_from_slice(&n.to_le_bytes());
+        all.extend_from_slice(&one.to_bytes()[4..]);
+        l = colibri_core::layout::Layout::from_bytes(&all).unwrap();
+    }
+    l
+}
+
+/// The list write reads the guard's two counters as one word, iterations in its low half: a
+/// layout that puts them otherwise is refused, not compiled against.
+#[test]
+fn a_guard_whose_counters_are_not_one_word_is_refused() {
+    let l = super::contract_layout().unwrap();
+    assert!(super::Contract::from_layout(&with_entry(&l, "guard.places", 4)).is_ok());
+    for places in [0, 8, 12] {
+        let err =
+            super::Contract::from_layout(&with_entry(&l, "guard.places", places)).unwrap_err();
+        assert!(err.contains("guard"), "{err}");
+    }
+}
+
+// ---- scalars and control flow: the rows of tests/realtime/alloc_rows.toml, with results ----
+
+/// `scalar_control_flow` of the table, with a trip count and two results (the row's own result
+/// goes through a global and `float()`, which are not lowered yet).
+fn scalar_control_flow(ret: &str, ty: &str) -> String {
+    format!(
+        r#"
+fn row(n: int) -> {ty} {{
+    let mut a = 0
+    let mut f = 0.0
+    let mut good = true
+    let mut i = 0
+    while i < n {{
+        i += 1
+        if i % 2 == 0 {{ continue }}
+        if i > 95 {{ break }}
+        match i % 3 {{
+            0 => {{ a += 1 }}
+            1 => {{ a += 2 }}
+            _ => {{}}
+        }}
+        good = good && i > 3
+        f += if good {{ 1.0 }} else {{ -0.5 }}
+    }}
+    return {ret}
+}}
+"#
+    )
+}
+
+fn trips() -> Vec<Vec<Arg>> {
+    [0, 1, 2, 3, 4, 5, 6, 7, 50, 95, 96, 97, 100, 1000, -3]
+        .iter()
+        .map(|&n| vec![Arg::Int(n)])
+        .collect()
+}
+
+#[test]
+fn row_scalar_control_flow() {
+    let mut h = Harness::new(&scalar_control_flow("f", "float"), &["row"]);
+    assert_eq!(check_all(&mut h, "row", &trips()), 0);
+    let mut h = Harness::new(&scalar_control_flow("a", "int"), &["row"]);
+    assert_eq!(check_all(&mut h, "row", &trips()), 0);
+    // The loop has both arms, `continue` and `break` in play for a large trip count.
+    let Outcome::Int(a) = h.check("row", &[Arg::Int(100)]) else {
+        panic!()
+    };
+    assert_eq!(a, 48);
+}
+
+#[test]
+fn row_match_on_bools_and_ints() {
+    let src = r#"
+fn row(n: int) -> int {
+    let mut a = 0
+    for i in 0..n {
+        match i > 50 {
+            true => { a += 1 }
+            false => { a += 2 }
+        }
+        match i {
+            0 => { a += 100 }
+            7 => { a += 1000 }
+            _ => {}
+        }
+    }
+    return a
+}
+"#;
+    let mut h = Harness::new(src, &["row"]);
+    assert_eq!(check_all(&mut h, "row", &trips()), 0);
+    assert_eq!(h.check("row", &[Arg::Int(100)]), Outcome::Int(1251));
+}
+
+/// A `match` on a `bool` whose arms the checker finds exhaustive only with a guard in between:
+/// the analysis still sees that the last arm always matches, so the `Unsupported` after it (no
+/// arm matched), which would be a build error, is not reached.
+#[test]
+fn an_exhaustive_match_on_a_bool_with_a_guard_compiles() {
+    let src = r#"
+fn pick(b: bool, g: bool) -> int {
+    match b {
+        true if g => { return 1 }
+        false => { return 2 }
+        true => { return 3 }
+    }
+}
+"#;
+    let mut h = Harness::new(src, &["pick"]);
+    let mut seen = Vec::new();
+    for (b, g) in [(false, false), (false, true), (true, false), (true, true)] {
+        seen.push(h.check("pick", &[Arg::Bool(b), Arg::Bool(g)]));
+    }
+    let ints = [2, 2, 3, 1].map(Outcome::Int);
+    assert_eq!(seen, ints);
+}
+
+#[test]
+fn row_return_early_and_calls_between_compiled_functions() {
+    let src = r#"
+fn pick(i: int) -> int {
+    if i > 50 { return 1 }
+    return 2
+}
+fn chain(x: float) -> float { return step(x) + step(x * 2.0) }
+fn step(x: float) -> float { return x * 0.5 + 1.0 }
+fn row(n: int) -> int {
+    let mut a = 0
+    for i in 0..n { a += pick(i) }
+    return a
+}
+fn rowf(n: int) -> float {
+    let mut a = 0.0
+    let mut x = 0.0
+    for i in 0..n {
+        a += chain(x)
+        x += 1.0
+    }
+    return a
+}
+"#;
+    let mut h = Harness::new(src, &["row", "rowf"]);
+    assert_eq!(check_all(&mut h, "row", &trips()), 0);
+    assert_eq!(check_all(&mut h, "rowf", &trips()), 0);
+    assert_eq!(h.check("row", &[Arg::Int(100)]), Outcome::Int(151));
+    // `chain` was compiled as a callee, with `step` under it.
+    let names: Vec<_> = h
+        .compiled
+        .functions
+        .iter()
+        .map(|l| l.name.as_str())
+        .collect();
+    assert_eq!(names, ["pick", "chain", "step", "row", "rowf"]);
+}
+
+#[test]
+fn row_for_range_with_a_bound_that_is_not_a_constant() {
+    let src = r#"
+fn row(lim: int) -> int {
+    let mut a = 0
+    for i in 0..100 { a += i }
+    for i in 10..lim { a += i }
+    for i in 0..=lim { a += 1 }
+    return a
+}
+"#;
+    let mut h = Harness::new(src, &["row"]);
+    assert_eq!(check_all(&mut h, "row", &trips()), 0);
+    // An inclusive range ending at the largest int must stop, not wrap.
+    let src = r#"
+fn row() -> int {
+    let mut n = 0
+    for i in 9223372036854775805..=9223372036854775807 { n += 1 }
+    return n
+}
+"#;
+    let mut h = Harness::new(src, &["row"]);
+    assert_eq!(h.check("row", &[]), Outcome::Int(3));
+}
+
+#[test]
+fn row_if_and_block_as_values_unary_and_logic() {
+    let src = r#"
+fn row(n: int) -> float {
+    let mut a = 0.0
+    for i in 0..n {
+        let good = i > 3 && !(i == 50) || i == 2
+        let v = if good {
+            let w = 1.0
+            -w
+        } else { 1.0 }
+        a += v
+    }
+    return a
+}
+fn flags(a: int, b: int) -> int {
+    let mut r = 0
+    if a < b { r += 1 }
+    if a <= b { r += 2 }
+    if a == b { r += 4 }
+    if a != b { r += 8 }
+    if a > b { r += 16 }
+    if a >= b { r += 32 }
+    return r
+}
+fn fflags(a: float, b: float) -> int {
+    let mut r = 0
+    if a < b { r += 1 }
+    if a <= b { r += 2 }
+    if a == b { r += 4 }
+    if a != b { r += 8 }
+    if a > b { r += 16 }
+    if a >= b { r += 32 }
+    return r
+}
+fn logic(a: bool, b: bool) -> int {
+    let mut r = 0
+    if a && b { r += 1 }
+    if a || b { r += 2 }
+    if !a { r += 4 }
+    if a == b { r += 8 }
+    if a != b { r += 16 }
+    if a < b { r += 32 }
+    if a <= b { r += 64 }
+    if a > b { r += 128 }
+    if a >= b { r += 256 }
+    return r
+}
+"#;
+    let mut h = Harness::new(src, &["row", "flags", "fflags", "logic"]);
+    assert_eq!(check_all(&mut h, "row", &trips()), 0);
+    assert_eq!(check_all(&mut h, "flags", &ints2()), 0);
+    assert_eq!(check_all(&mut h, "fflags", &floats2()), 0);
+    // Every comparison on NaN: only `!=` holds.
+    assert_eq!(
+        h.check("fflags", &[Arg::Float(f64::NAN), Arg::Float(1.0)]),
+        Outcome::Int(8)
+    );
+    let bools: Vec<Vec<Arg>> = [(false, false), (false, true), (true, false), (true, true)]
+        .iter()
+        .map(|&(a, b)| vec![Arg::Bool(a), Arg::Bool(b)])
+        .collect();
+    assert_eq!(check_all(&mut h, "logic", &bools), 0);
+}
+
+// ---- arithmetic and its faults ----
+
+#[test]
+fn integer_arithmetic_faults_like_the_interpreter() {
+    let src = r#"
+fn add(a: int, b: int) -> int { return a + b }
+fn sub(a: int, b: int) -> int { return a - b }
+fn mul(a: int, b: int) -> int { return a * b }
+fn div(a: int, b: int) -> int { return a / b }
+fn rem(a: int, b: int) -> int { return a % b }
+fn neg(a: int) -> int { return -a }
+fn addk(a: int) -> int { return a + 7 }
+fn mulk(a: int) -> int { return a * 3 }
+fn divk(a: int) -> int { return a / 7 }
+fn remk(a: int) -> int { return a % 7 }
+fn eqk(a: int) -> bool { return a == 7 }
+fn nek(a: int) -> bool { return a != 7 }
+"#;
+    let roots = [
+        "add", "sub", "mul", "div", "rem", "neg", "addk", "mulk", "divk", "remk", "eqk", "nek",
+    ];
+    let mut h = Harness::new(src, &roots);
+    for f in ["add", "sub", "mul", "div", "rem"] {
+        let faults = check_all(&mut h, f, &ints2());
+        assert!(faults > 0, "{f} has inputs that fault");
+    }
+    for f in ["neg", "addk", "mulk", "divk", "remk", "eqk", "nek"] {
+        check_all(&mut h, f, &ints1());
+    }
+    // The faults are the right ones, on the right line.
+    let o = |code, line, f: &str| {
+        Outcome::Fault(Observed {
+            code,
+            function: f.into(),
+            line,
+        })
+    };
+    assert_eq!(
+        h.check("add", &[Arg::Int(i64::MAX), Arg::Int(1)]),
+        o(FAULT_OVERFLOW, 2, "add")
+    );
+    assert_eq!(
+        h.check("sub", &[Arg::Int(i64::MIN), Arg::Int(1)]),
+        o(FAULT_OVERFLOW, 3, "sub")
+    );
+    assert_eq!(
+        h.check("mul", &[Arg::Int(1 << 62), Arg::Int(2)]),
+        o(FAULT_OVERFLOW, 4, "mul")
+    );
+    assert_eq!(
+        h.check("div", &[Arg::Int(1), Arg::Int(0)]),
+        o(FAULT_DIV_ZERO, 5, "div")
+    );
+    assert_eq!(
+        h.check("div", &[Arg::Int(i64::MIN), Arg::Int(-1)]),
+        o(FAULT_OVERFLOW, 5, "div")
+    );
+    assert_eq!(
+        h.check("rem", &[Arg::Int(1), Arg::Int(0)]),
+        o(FAULT_DIV_ZERO, 6, "rem")
+    );
+    assert_eq!(
+        h.check("rem", &[Arg::Int(i64::MIN), Arg::Int(-1)]),
+        o(FAULT_OVERFLOW, 6, "rem")
+    );
+    assert_eq!(
+        h.check("neg", &[Arg::Int(i64::MIN)]),
+        o(FAULT_OVERFLOW, 7, "neg")
+    );
+    assert_eq!(
+        h.check("addk", &[Arg::Int(i64::MAX - 3)]),
+        o(FAULT_OVERFLOW, 8, "addk")
+    );
+    assert_eq!(
+        h.check("mulk", &[Arg::Int(i64::MAX)]),
+        o(FAULT_OVERFLOW, 9, "mulk")
+    );
+    // No fault just below the edge.
+    assert_eq!(
+        h.check("add", &[Arg::Int(i64::MAX - 1), Arg::Int(1)]),
+        Outcome::Int(i64::MAX)
+    );
+    assert_eq!(
+        h.check("rem", &[Arg::Int(-7), Arg::Int(2)]),
+        Outcome::Int(-1)
+    );
+    assert_eq!(
+        h.check("div", &[Arg::Int(-7), Arg::Int(2)]),
+        Outcome::Int(-3)
+    );
+}
+
+#[test]
+fn float_arithmetic_is_bit_for_bit_the_interpreters() {
+    let src = r#"
+fn add(a: float, b: float) -> float { return a + b }
+fn sub(a: float, b: float) -> float { return a - b }
+fn mul(a: float, b: float) -> float { return a * b }
+fn div(a: float, b: float) -> float { return a / b }
+fn neg(a: float) -> float { return -a }
+fn mix(a: float, b: float) -> float { return (a * b - a) / (b + 1.0) * 0.1 + 2.0 }
+"#;
+    let mut h = Harness::new(src, &["add", "sub", "mul", "div", "neg", "mix"]);
+    for f in ["add", "sub", "mul", "div", "mix"] {
+        assert_eq!(check_all(&mut h, f, &floats2()), 0);
+    }
+    let one: Vec<Vec<Arg>> = FLOATS.iter().map(|&a| vec![Arg::Float(a)]).collect();
+    assert_eq!(check_all(&mut h, "neg", &one), 0);
+    // A NaN and a signed zero keep their bits.
+    let Outcome::Float(bits) = h.check("neg", &[Arg::Float(0.0)]) else {
+        panic!()
+    };
+    assert_eq!(bits, (-0.0f64).to_bits());
+}
+
+#[test]
+fn a_fault_in_a_callee_names_the_callee_and_unwinds_through_the_callers() {
+    let src = r#"
+fn inner(a: int) -> int {
+    let b = a * 2
+    return b + 1
+}
+fn middle(a: int) -> int {
+    let x = inner(a)
+    return x + 1
+}
+fn outer(a: int) -> int {
+    let mut t = 0
+    for i in 0..3 {
+        t += middle(a + i)
+    }
+    return t
+}
+"#;
+    let mut h = Harness::new(src, &["outer"]);
+    let fault = |function: &str, line| {
+        Outcome::Fault(Observed {
+            code: FAULT_OVERFLOW,
+            function: function.into(),
+            line,
+        })
+    };
+    // `a * 2` in `inner`.
+    assert_eq!(
+        h.check("outer", &[Arg::Int(i64::MAX / 2 + 1)]),
+        fault("inner", 3)
+    );
+    let (_, io) = h.run_compiled("outer", &[Arg::Int(i64::MAX / 2 + 1)]);
+    assert_eq!(io.fault.fn_id, h.program.fn_by_name("inner").unwrap().0);
+    // `x + 1` in `middle`, two frames below `outer`.
+    assert_eq!(
+        h.check("outer", &[Arg::Int(i64::MAX / 2)]),
+        fault("middle", 8)
+    );
+    // `t += ...` in `outer` itself: the second call of `middle` makes the sum too large.
+    assert_eq!(h.check("outer", &[Arg::Int(1 << 61)]), fault("outer", 13));
+    // The first fault is the one reported: nothing runs after it.
+    let (_, io) = h.run_compiled("outer", &[Arg::Int(i64::MAX / 2)]);
+    assert_eq!((io.fault.code, io.fault.line), (FAULT_OVERFLOW, 8));
+    assert_eq!(check_all(&mut h, "outer", &ints1()), 6);
+}
+
+// ---- what is refused ----
+
+fn refusal(src: &str, root: &str) -> super::Refusal {
+    match Harness::try_new(src, &[root]) {
+        Err(Error::Refused(r)) => r,
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("{root} compiled"),
+    }
+}
+
+#[test]
+fn what_cannot_be_typed_is_refused_with_function_and_line() {
+    // A string value: no compiled kind.
+    let r = refusal("fn f(s: str) -> int { return 1 }\n", "f");
+    assert_eq!((r.function.as_str(), r.line), ("f", 1), "{r}");
+    assert!(r.reason.contains("parameter 0"), "{r}");
+    // An instruction with no compiled form, on the line of the statement.
+    let src = "fn g(a: float) -> float {\n    let x = a + 1.0\n    print(x)\n    return x\n}\n";
+    let r = refusal(src, "g");
+    assert_eq!((r.function.as_str(), r.line), ("g", 3), "{r}");
+    assert!(r.to_string().starts_with("g: line 3: pc "), "{r}");
+    assert!(r.op.starts_with("Print"), "{r}");
+    // The same, deep in a callee: the refusal names the callee.
+    let src = "fn deep(a: int) -> int {\n    let xs = [a, a]\n    return xs[0]\n}\nfn top(a: int) -> int { return deep(a) }\n";
+    let r = refusal(src, "top");
+    assert_eq!(r.function, "deep", "{r}");
+    assert_eq!(r.line, 2, "{r}");
+    // A value of a type with no compiled kind is refused where it is read, not later.
+    let src = "fn h(a: int) -> int {\n    let s = \"abc\"\n    return a\n}\n";
+    let r = refusal(src, "h");
+    assert_eq!((r.function.as_str(), r.line), ("h", 2), "{r}");
+}
+
+#[test]
+fn a_mutating_receiver_defer_and_generics_are_refused() {
+    let src = "struct P { n: int }\nimpl P {\n    fn bump(mut self) { self.n = self.n + 1 }\n}\n";
+    let (program, _) = crate::source::check_source(src).unwrap();
+    let name = &program
+        .fns
+        .iter()
+        .find(|f| f.name.ends_with("bump"))
+        .unwrap()
+        .name;
+    let r = refusal(src, name);
+    assert!(r.reason.contains("mut self"), "{r}");
+    let src = "fn f(a: int) -> int {\n    defer print(a)\n    return a\n}\n";
+    let r = refusal(src, "f");
+    assert!(r.reason.contains("defer"), "{r}");
+    let r = refusal("fn id[T](a: T) -> T { return a }\n", "id");
+    assert!(r.reason.contains("generic"), "{r}");
+}
+
+/// The compiler refuses a cycle in the call graph itself (the `@realtime` pass does too): the
+/// static stack bound needs an acyclic graph (7.4.8). The refusal names the call that closes the
+/// cycle; a callee shared by two callers is not a cycle.
+#[test]
+fn recursion_direct_or_mutual_is_refused_and_a_shared_callee_is_not() {
+    let src =
+        "fn fact(n: int) -> int {\n    if n < 2 { return 1 }\n    return n * fact(n - 1)\n}\n";
+    let r = refusal(src, "fact");
+    assert_eq!((r.function.as_str(), r.line), ("fact", 3), "{r}");
+    assert!(r.reason.contains("recursion (fact -> fact)"), "{r}");
+    assert!(r.op.starts_with("Call"), "{r}");
+    let src = "fn even(n: int) -> bool {\n    if n == 0 { return true }\n    return odd(n - 1)\n}\n\
+               fn odd(n: int) -> bool {\n    if n == 0 { return false }\n    return even(n - 1)\n}\n\
+               fn top(n: int) -> bool { return even(n) }\n";
+    let r = refusal(src, "top");
+    assert!(r.reason.contains("recursion (even -> odd -> even)"), "{r}");
+    assert_eq!((r.function.as_str(), r.line), ("odd", 7), "{r}");
+    // A diamond: `top` calls `l` and `r`, both call `leaf`.
+    let src = r#"
+fn leaf(x: int) -> int { return x + 1 }
+fn l(x: int) -> int { return leaf(x) * 2 }
+fn r(x: int) -> int { return leaf(x) * 3 }
+fn top(x: int) -> int { return l(x) + r(x) + leaf(x) }
+"#;
+    let mut h = Harness::new(src, &["top"]);
+    assert_eq!(check_all(&mut h, "top", &ints1()), 6);
+}
+
+/// The analysis of `src`'s function `name` with its code replaced by `code` (bytecode the
+/// bytecode compiler does not make today, to show what the analysis does with it).
+fn analyse_code(
+    src: &str,
+    name: &str,
+    code: Vec<crate::bytecode::Op>,
+) -> Result<(), super::Refusal> {
+    let (program, sources) = crate::source::check_source(src).unwrap();
+    let id = program.fn_by_name(name).unwrap();
+    let env = crate::compile::CompileEnv::for_program(&program);
+    let chunk =
+        crate::compile::compile_body(&program.fns[id.0 as usize].body, Some(id), &env).unwrap();
+    let mut an =
+        super::kinds::FnInfo::new(&program, id, Rc::new(chunk), &|s| line_in(&sources, s))?;
+    an.lines = vec![0; code.len()];
+    an.code = code;
+    an.analyse()
+}
+
+/// A register that holds a value on one path into an instruction and none on another is not
+/// that value there: compiled code would read whatever its variable holds on the second path (a
+/// zero, a null pointer for a reference).
+#[test]
+fn a_register_without_a_value_on_one_path_is_refused() {
+    use crate::bytecode::Op;
+    let src = "fn f(c: bool) -> int {\n    let a = 1\n    let b = 2\n    return a + b\n}\n";
+    // r0 is `c`; r1 is written only when `c` is false.
+    let code = vec![
+        Op::JmpIf { r: 0, off: 1 },
+        Op::LoadInt { d: 1, i: 5 },
+        Op::Return { s: 1 },
+    ];
+    let r = analyse_code(src, "f", code).unwrap_err();
+    assert_eq!(r.pc, 2, "{r}");
+    assert!(r.reason.starts_with("r1 "), "{r}");
+    // The same where the path with the value reaches the read first: only the meeting of the
+    // two paths can say it.
+    let code = vec![
+        Op::JmpIf { r: 0, off: 1 },
+        Op::Jmp { off: 1 },
+        Op::LoadInt { d: 1, i: 5 },
+        Op::Return { s: 1 },
+    ];
+    let r = analyse_code(src, "f", code).unwrap_err();
+    assert_eq!(r.pc, 3, "{r}");
+    assert!(r.reason.starts_with("r1 "), "{r}");
+    // Written on both paths, it is fine.
+    let code = vec![
+        Op::JmpIf { r: 0, off: 2 },
+        Op::LoadInt { d: 1, i: 5 },
+        Op::Jmp { off: 1 },
+        Op::LoadInt { d: 1, i: 6 },
+        Op::Return { s: 1 },
+    ];
+    analyse_code(src, "f", code).unwrap();
+}
+
+/// A call's window and the registers above it are the callee's: an argument register read after
+/// the call holds nothing of the caller's.
+#[test]
+fn the_registers_of_a_call_window_hold_nothing_after_the_call() {
+    use crate::bytecode::Op;
+    let src = "fn id(a: int) -> int { return a }\nfn f(x: int) -> int { return id(x) }\n";
+    let (program, _) = crate::source::check_source(src).unwrap();
+    let id = program.fn_by_name("f").unwrap();
+    let env = crate::compile::CompileEnv::for_program(&program);
+    let chunk =
+        crate::compile::compile_body(&program.fns[id.0 as usize].body, Some(id), &env).unwrap();
+    let code: Vec<Op> = chunk.real_code().iter().map(std::cell::Cell::get).collect();
+    let call = code
+        .iter()
+        .position(|o| matches!(o, Op::Call { .. }))
+        .unwrap();
+    let Op::Call { d, base, .. } = code[call] else {
+        unreachable!()
+    };
+    // The real code returns the result; a return of the argument register is refused.
+    let mut real = code[..=call].to_vec();
+    real.push(Op::Return { s: d });
+    analyse_code(src, "f", real).unwrap();
+    let mut stale = code[..=call].to_vec();
+    stale.push(Op::Return { s: base });
+    let r = analyse_code(src, "f", stale).unwrap_err();
+    assert_eq!(r.pc, call + 1, "{r}");
+}
+
+/// `Unsupported` (what the bytecode compiler could not compile, or a `match` that no arm
+/// matched) that the analysis reaches is a build error naming the function and the form, never
+/// a fault at run time.
+#[test]
+fn a_reachable_unsupported_instruction_is_a_build_error() {
+    use crate::bytecode::Op;
+    let src = "fn f(b: bool) -> int {\n    match b {\n        true => { return 1 }\n        false => { return 2 }\n    }\n}\n";
+    let (program, sources) = crate::source::check_source(src).unwrap();
+    let id = program.fn_by_name("f").unwrap();
+    let env = crate::compile::CompileEnv::for_program(&program);
+    let chunk =
+        crate::compile::compile_body(&program.fns[id.0 as usize].body, Some(id), &env).unwrap();
+    let code: Vec<Op> = chunk.real_code().iter().map(std::cell::Cell::get).collect();
+    let unsupported = *code
+        .iter()
+        .find(|o| matches!(o, Op::Unsupported { .. }))
+        .expect("the match ends with an unsupported instruction");
+    // The function itself compiles: the end of its match is not reached.
+    let _ = (&sources, Harness::new(src, &["f"]));
+    let r = analyse_code(src, "f", vec![unsupported]).unwrap_err();
+    assert_eq!((r.function.as_str(), r.pc), ("f", 0), "{r}");
+    assert!(r.op.starts_with("Unsupported"), "{r}");
+    assert!(r.reason.contains("no `match` arm matched"), "{r}");
+}
+
+/// Values of `()` have no machine form: a `()` field or list element is read as nothing, and the
+/// index of a list of `()` is still checked.
+#[test]
+fn unit_fields_and_list_elements_are_read_as_nothing_with_bounds() {
+    let src = r#"
+class U { u: (), n: int }
+fn mk() -> U { return U { u: (), n: 3 } }
+fn units() -> List[()] { return [(), ()] }
+fn field(x: U) -> int {
+    let a = x.u
+    return x.n
+}
+fn elem(xs: List[()], i: int) -> int {
+    let b = xs[i]
+    return i
+}
+"#;
+    let mut h = Harness::new(src, &["field", "elem"]);
+    let (a, b) = (Arg::Ref(h.make("mk")), Arg::Ref(h.make("mk")));
+    assert_eq!(h.check_state("field", &a, &b, &[]), Outcome::Int(3));
+    let xs = Arg::Ref(h.make("units"));
+    let mut faults = 0;
+    for i in [0, 1, 2, -1, i64::MIN] {
+        faults += usize::from(matches!(
+            h.check("elem", &[xs.clone(), Arg::Int(i)]),
+            Outcome::Fault(_)
+        ));
+    }
+    assert_eq!(faults, 3);
+}
+
+// ---- class fields and list elements through the layout contract ----
+
+/// What the objects of a test hold, as bits: every field of an object, or every element of a
+/// list, and what the objects and lists among them hold, in order (`()` is nothing). The test
+/// data has no cycles.
+fn contents(v: &CoValue) -> Vec<u64> {
+    let mut out = Vec::new();
+    let each = |x: &CoValue, out: &mut Vec<u64>| match x {
+        CoValue::Unit => {}
+        CoValue::Int(i) => out.push(*i as u64),
+        CoValue::Float(f) => out.push(f.to_bits()),
+        CoValue::Bool(b) => out.push(u64::from(*b)),
+        CoValue::Obj(_) | CoValue::List(_) => out.extend(contents(x)),
+        other => panic!("not a scalar, an object or a list: {other:?}"),
+    };
+    match v {
+        CoValue::Obj(o) => o.with_fields(|fs| fs.iter().for_each(|x| each(x, &mut out))),
+        CoValue::List(l) => l.snapshot().iter().for_each(|x| each(x, &mut out)),
+        other => panic!("not an object or a list: {other:?}"),
+    }
+    out
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        for v in std::mem::take(&mut self.made) {
+            self.machine.release(v);
+        }
+    }
+}
+
+impl Harness {
+    /// Calls an interpreter function that takes no arguments and gives a fresh object or list.
+    fn make(&mut self, name: &str) -> CoValue {
+        let id = self.fn_id(name);
+        let v = self
+            .machine
+            .call(&mut self.fiber, id, Vec::new())
+            .expect("the constructor runs");
+        self.made.push(v.clone());
+        v
+    }
+
+    /// Runs `name` in the interpreter on `a` and compiled on `b` (two equal objects, lists or
+    /// lists of them), and checks the results and then what the two hold.
+    fn check_state(&mut self, name: &str, a: &Arg, b: &Arg, rest: &[Arg]) -> Outcome {
+        let (mut ia, mut ib) = (vec![a.clone()], vec![b.clone()]);
+        ia.extend_from_slice(rest);
+        ib.extend_from_slice(rest);
+        let want = self.interpret(name, &ia);
+        let (got, _) = self.run_compiled(name, &ib);
+        assert_eq!(got, want, "{name}: compiled {got:?}, interpreter {want:?}");
+        let (Arg::Ref(a), Arg::Ref(b)) = (a, b) else {
+            panic!("not references")
+        };
+        assert_eq!(contents(a), contents(b), "{name}: what the two hold");
+        got
+    }
+}
+
+const OBJECTS: &str = r#"
+class Wide { v: float, n: int, on: bool }
+class Narrow { a: float, b: int }
+fn wide() -> Wide { return Wide { v: 1.5, n: 3, on: true } }
+fn narrow() -> Narrow { return Narrow { a: 0.25, b: 7 } }
+fn row(h: Wide) -> float {
+    let mut x = 0.0
+    for i in 0..100 {
+        x += 0.5
+        h.v = x + h.v * 0.5
+        h.n = h.n + 1
+        h.on = !h.on
+    }
+    return h.v
+}
+fn read(h: Wide) -> int {
+    if h.on { return h.n }
+    return 0 - h.n
+}
+fn narrow_step(t: Narrow, k: int) -> int {
+    t.b = t.b + k
+    t.a = t.a * 2.0
+    return t.b
+}
+impl Wide {
+    fn step(self, x: float) -> float {
+        self.v = self.v * 0.5 + x
+        self.n += 1
+        return self.v
+    }
+}
+fn row_method(h: Wide) -> float {
+    let mut a = 0.0
+    for i in 0..100 { a += h.step(1.0) }
+    return a
+}
+fn put_int(h: Wide, k: int) { h.n = k }
+fn put_float(h: Wide, k: float) { h.v = k }
+"#;
+
+#[test]
+fn row_class_fields_read_and_scalar_write_inline_and_in_a_block() {
+    let mut h = Harness::new(
+        OBJECTS,
+        &["row", "read", "narrow_step", "put_int", "put_float"],
+    );
+    // Three fields: the block case; two: inline in the object.
+    let (a, b) = (h.make("wide"), h.make("wide"));
+    let (a, b) = (Arg::Ref(a), Arg::Ref(b));
+    h.check_state("row", &a, &b, &[]);
+    h.check_state("read", &a, &b, &[]);
+    for k in INTS {
+        h.check_state("put_int", &a, &b, &[Arg::Int(k)]);
+    }
+    for k in FLOATS {
+        h.check_state("put_float", &a, &b, &[Arg::Float(k)]);
+    }
+    let (a, b) = (Arg::Ref(h.make("narrow")), Arg::Ref(h.make("narrow")));
+    for k in [1, -1, 0, i64::MAX, 5, i64::MIN] {
+        h.check_state("narrow_step", &a, &b, &[Arg::Int(k)]);
+    }
+    // The field really holds what the loop made: the result is not a constant of both sides.
+    let (a, b) = (Arg::Ref(h.make("wide")), Arg::Ref(h.make("wide")));
+    let Outcome::Float(bits) = h.check_state("row", &a, &b, &[]) else {
+        panic!()
+    };
+    assert!(f64::from_bits(bits) > 50.0);
+}
+
+#[test]
+fn row_call_of_a_class_method() {
+    let mut h = Harness::new(OBJECTS, &["row_method"]);
+    let (a, b) = (Arg::Ref(h.make("wide")), Arg::Ref(h.make("wide")));
+    h.check_state("row_method", &a, &b, &[]);
+    assert!(
+        h.compiled
+            .functions
+            .iter()
+            .any(|l| l.name.ends_with("step"))
+    );
+    // A frozen receiver faults inside the method, on the line of the write.
+    let (a, b) = (h.make("wide"), h.make("wide"));
+    for v in [&a, &b] {
+        let CoValue::Obj(o) = v else { panic!() };
+        o.freeze();
+    }
+    let got = h.check_state("row_method", &Arg::Ref(a), &Arg::Ref(b), &[]);
+    let Outcome::Fault(f) = got else {
+        panic!("{got:?}")
+    };
+    assert!(
+        f.function.ends_with("step") && f.code == FAULT_FROZEN_WRITE,
+        "{f:?}"
+    );
+}
+
+#[test]
+fn a_write_to_a_frozen_object_is_a_fault_and_leaves_it_alone() {
+    let mut h = Harness::new(OBJECTS, &["put_int", "put_float", "row", "narrow_step"]);
+    for (maker, f, arg) in [
+        ("wide", "put_int", Arg::Int(9)),
+        ("wide", "put_float", Arg::Float(9.0)),
+        ("narrow", "narrow_step", Arg::Int(1)),
+        ("wide", "row", Arg::Int(0)),
+    ] {
+        let (a, b) = (h.make(maker), h.make(maker));
+        for v in [&a, &b] {
+            let CoValue::Obj(o) = v else { panic!() };
+            o.freeze();
+        }
+        let before = contents(&a);
+        let rest: Vec<Arg> = if f == "row" { vec![] } else { vec![arg] };
+        let got = h.check_state(f, &Arg::Ref(a.clone()), &Arg::Ref(b.clone()), &rest);
+        let Outcome::Fault(o) = got else {
+            panic!("{f} wrote to a frozen object")
+        };
+        assert_eq!(o.code, FAULT_FROZEN_WRITE, "{f}");
+        assert_eq!(contents(&b), before, "{f}: the object is untouched");
+    }
+}
+
+const LISTS: &str = r#"
+fn floats() -> List[float] { return [1.5, -2.0, 0.25, 8.0] }
+fn ints() -> List[int] { return [4, 5, 6] }
+fn flags() -> List[bool] { return [true, false, true] }
+fn sum(xs: List[float]) -> float {
+    let mut a = 0.0
+    for i in 0..xs.len() { a += xs[i] }
+    return a
+}
+fn put(xs: List[float], i: int, v: float) { xs[i] = v }
+fn bump(xs: List[int], i: int) -> int {
+    xs[i] = xs[i] + 1
+    return xs[i]
+}
+fn flip(xs: List[bool], i: int) -> bool {
+    xs[i] = !xs[i]
+    return xs[i]
+}
+fn len_of(xs: List[int]) -> int { return xs.len() }
+"#;
+
+#[test]
+fn row_list_index_read_and_scalar_write_with_bounds() {
+    let mut h = Harness::new(LISTS, &["sum", "put", "bump", "flip", "len_of"]);
+    let (a, b) = (Arg::Ref(h.make("floats")), Arg::Ref(h.make("floats")));
+    h.check_state("sum", &a, &b, &[]);
+    let mut faults = 0;
+    for i in [0, 1, 3, 4, -1, i64::MIN, i64::MAX, 1 << 32] {
+        for v in [0.5, f64::NAN, -0.0] {
+            let r = h.check_state("put", &a, &b, &[Arg::Int(i), Arg::Float(v)]);
+            faults += usize::from(matches!(r, Outcome::Fault(_)));
+        }
+    }
+    assert_eq!(faults, 5 * 3);
+    h.check_state("sum", &a, &b, &[]);
+    let (a, b) = (Arg::Ref(h.make("ints")), Arg::Ref(h.make("ints")));
+    h.check_state("len_of", &a, &b, &[]);
+    for i in [0, 2, 3, -1, 2, 2] {
+        h.check_state("bump", &a, &b, &[Arg::Int(i)]);
+    }
+    let (a, b) = (Arg::Ref(h.make("flags")), Arg::Ref(h.make("flags")));
+    for i in [0, 1, 1, 3] {
+        h.check_state("flip", &a, &b, &[Arg::Int(i)]);
+    }
+    // The fault names the length and the index in the two halves of `aux`; an index outside
+    // the `i32` range is saturated, never wrapped into one in range.
+    let b = h.make("floats");
+    for (i, low) in [
+        (7, 7),
+        (-1, 0xFFFF_FFFF),
+        (1 << 32, 0x7FFF_FFFF),
+        (i64::MAX, 0x7FFF_FFFF),
+        (i64::MIN, 0x8000_0000),
+    ] {
+        let (out, io) = h.run_compiled("put", &[Arg::Ref(b.clone()), Arg::Int(i), Arg::Float(1.0)]);
+        assert!(matches!(out, Outcome::Fault(ref f) if f.code == FAULT_BOUNDS));
+        assert_eq!(io.fault.aux, (4 << 32) | low, "{i}");
+    }
+}
+
+#[test]
+fn a_write_to_a_held_or_frozen_list_is_a_fault_in_both() {
+    let mut h = Harness::new(LISTS, &["put", "bump"]);
+    // Held: something iterates the list (the interpreter's `for` holds its guard).
+    let (a, b) = (h.make("floats"), h.make("floats"));
+    let (CoValue::List(la), CoValue::List(lb)) = (&a, &b) else {
+        panic!()
+    };
+    let (ta, tb) = (la.iter_hold(), lb.iter_hold());
+    let got = h.check_state(
+        "put",
+        &Arg::Ref(a.clone()),
+        &Arg::Ref(b.clone()),
+        &[Arg::Int(0), Arg::Float(1.0)],
+    );
+    assert!(
+        matches!(got, Outcome::Fault(ref f) if f.code == FAULT_HELD_LIST),
+        "{got:?}"
+    );
+    // The guard is checked before the index, as `ListObj::assign` does.
+    let got = h.check_state(
+        "put",
+        &Arg::Ref(a.clone()),
+        &Arg::Ref(b.clone()),
+        &[Arg::Int(9), Arg::Float(1.0)],
+    );
+    assert!(
+        matches!(got, Outcome::Fault(ref f) if f.code == FAULT_HELD_LIST),
+        "{got:?}"
+    );
+    drop((ta, tb));
+    // Released: the write goes through again.
+    let got = h.check_state(
+        "put",
+        &Arg::Ref(a.clone()),
+        &Arg::Ref(b.clone()),
+        &[Arg::Int(0), Arg::Float(1.0)],
+    );
+    assert_eq!(got, Outcome::Unit);
+    // Frozen (a `const` list, or the copy of a `Shared`).
+    la.freeze();
+    lb.freeze();
+    let before = contents(&b);
+    let got = h.check_state(
+        "put",
+        &Arg::Ref(a.clone()),
+        &Arg::Ref(b.clone()),
+        &[Arg::Int(1), Arg::Float(2.0)],
+    );
+    assert!(
+        matches!(got, Outcome::Fault(ref f) if f.code == FAULT_FROZEN_WRITE),
+        "{got:?}"
+    );
+    let got = h.check_state(
+        "put",
+        &Arg::Ref(a),
+        &Arg::Ref(b.clone()),
+        &[Arg::Int(-1), Arg::Float(2.0)],
+    );
+    assert!(
+        matches!(got, Outcome::Fault(ref f) if f.code == FAULT_FROZEN_WRITE),
+        "{got:?}"
+    );
+    assert_eq!(contents(&b), before);
+}
+
+/// The row's own shape: the list is a field of the processor (`let xs = h.xs`), and an object
+/// is a field of another; a reference read from a field is the address of its object, `rc.data`
+/// on from the pointer the `Value` holds. Both with the fields inline and in a block.
+#[test]
+fn row_list_index_through_a_field_and_an_object_in_a_field() {
+    let src = r#"
+class Inner { a: float, b: int }
+class Holder { xs: List[float], v: float, inner: Inner }
+class Pair { xs: List[float], inner: Inner }
+fn holder() -> Holder { return Holder { xs: [1.0, 2.0, 3.0], v: 0.0, inner: Inner { a: 0.5, b: 2 } } }
+fn pair() -> Pair { return Pair { xs: [1.0, 2.0, 3.0], inner: Inner { a: 0.5, b: 2 } } }
+fn row(h: Holder) -> float {
+    let xs = h.xs
+    let mut a = 0.0
+    let mut b = 0.5
+    for i in 0..100 {
+        xs[1] = b
+        a += xs[0] + xs[2]
+        b += 0.25
+    }
+    h.v = a
+    let inner = h.inner
+    inner.b = inner.b + 1
+    return a + inner.a
+}
+fn row_pair(p: Pair, i: int) -> float {
+    let xs = p.xs
+    xs[i] = xs[i] * 2.0
+    p.inner.a = p.inner.a + 1.0
+    return xs[i] + p.inner.a
+}
+"#;
+    let mut h = Harness::new(src, &["row", "row_pair"]);
+    let (a, b) = (h.make("holder"), h.make("holder"));
+    let got = h.check_state("row", &Arg::Ref(a.clone()), &Arg::Ref(b.clone()), &[]);
+    assert!(matches!(got, Outcome::Float(_)), "{got:?}");
+    // What the fields point at changed the same way.
+    let parts = |v: &CoValue| {
+        let CoValue::Obj(o) = v else { panic!() };
+        o.with_fields(|fs| (contents(&fs[0]), contents(&fs[2])))
+    };
+    assert_eq!(parts(&a), parts(&b));
+    assert_eq!(parts(&b).1, [0.5f64.to_bits(), 3]);
+    let (a, b) = (h.make("pair"), h.make("pair"));
+    for i in [0, 2, 3, -1] {
+        h.check_state(
+            "row_pair",
+            &Arg::Ref(a.clone()),
+            &Arg::Ref(b.clone()),
+            &[Arg::Int(i)],
+        );
+    }
+    let parts = |v: &CoValue| {
+        let CoValue::Obj(o) = v else { panic!() };
+        o.with_fields(|fs| (contents(&fs[0]), contents(&fs[1])))
+    };
+    assert_eq!(parts(&a), parts(&b));
+}
+
+// ---- the rows of the allocation table ----
+
+/// The rows of `tests/realtime/alloc_rows.toml` that the compiler needs for its milestone M1, by
+/// `id`, with `since`: read with a line scan (no TOML parser in this crate).
+fn m1_rows() -> Vec<String> {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/realtime/alloc_rows.toml"
+    );
+    let text = std::fs::read_to_string(path).expect("the table of rows is in the repository");
+    let (mut id, mut rows) = (String::new(), Vec::new());
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("id = ") {
+            id = v.trim().trim_matches('"').to_string();
+        } else if line.starts_with("since = \"M1\"") {
+            rows.push(std::mem::take(&mut id));
+        }
+    }
+    rows
+}
+
+/// Every M1 row is either lowered by this part, with the differential test of this file that
+/// runs its form (named here, and checked to exist), or waits for a later row of the plan. A new
+/// M1 row, or one that moves, fails here until it is placed.
+#[test]
+fn every_m1_row_is_covered_or_waits_for_a_named_row() {
+    let covered = [
+        ("scalar_control_flow", "row_scalar_control_flow"),
+        ("match_bool", "row_match_on_bools_and_ints"),
+        (
+            "return_early",
+            "row_return_early_and_calls_between_compiled_functions",
+        ),
+        (
+            "for_range",
+            "row_for_range_with_a_bound_that_is_not_a_constant",
+        ),
+        (
+            "if_and_block_as_values_logic",
+            "row_if_and_block_as_values_unary_and_logic",
+        ),
+        (
+            "class_field_read_and_scalar_write",
+            "row_class_fields_read_and_scalar_write_inline_and_in_a_block",
+        ),
+        (
+            "list_index_read_and_scalar_write",
+            "row_list_index_through_a_field_and_an_object_in_a_field",
+        ),
+        (
+            "call_of_a_function",
+            "row_return_early_and_calls_between_compiled_functions",
+        ),
+        ("call_of_a_class_method", "row_call_of_a_class_method"),
+    ];
+    let this_file = include_str!("tests.rs");
+    for (row, test) in covered {
+        let at = this_file.find(&format!("\nfn {test}() {{"));
+        assert!(
+            at.is_some_and(|at| this_file[..at].trim_end().ends_with("#[test]")),
+            "row {row}: no test `{test}` in this file"
+        );
+    }
+    let waits = [
+        // 7 part 2 and 9: the const table, `Convert`, `NumMethod`, `Math`, `assert`, `panic`.
+        "let_of_a_reference_type",
+        "convert_int_to_float",
+        "convert_float_to_int",
+        "num_method_wrapping",
+        "num_method_int_abs_min_max",
+        "num_method_float_clamp",
+        "num_method_float_sqrt_floor",
+        "math_ops_unary",
+        "math_ops_binary",
+        "math_module_functions",
+        "math_module_functions_that_check_their_arguments",
+        "panic_with_a_literal_not_taken",
+        "assert_with_a_literal_message",
+        "f32_widens_to_float",
+        // 7b: host functions through the `RtTable`.
+        "call_host_function_scalar",
+        // 8: buffers and slices.
+        "buffer_index_read_write_len",
+        "buffer_narrow_element_types",
+        "buffer_bulk_operations",
+        "buffer_in_a_field_and_a_list",
+        "slice_index_read_write_len",
+        "slice_narrow_element_types",
+        "slice_bulk_operations",
+    ];
+    let mut want = m1_rows();
+    want.sort();
+    let mut have: Vec<String> = covered
+        .iter()
+        .map(|(row, _)| *row)
+        .chain(waits)
+        .map(str::to_string)
+        .collect();
+    have.sort();
+    assert_eq!(have, want);
+}

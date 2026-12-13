@@ -27,6 +27,16 @@ cranelift-codegen = { version = "=0.138.0", optional = true, default-features = 
 cranelift-frontend = { version = "=0.138.0", optional = true, default-features = false, features = ["std"] }
 cranelift-module = { version = "=0.138.0", optional = true, default-features = false }
 cranelift-jit = { version = "=0.138.0", optional = true, default-features = false }
+# The block that compiled real-time code and its host share (`aot`, below): on these targets only,
+# like Cranelift, so that elsewhere `aot` is accepted and builds nothing, as `native` does.
+colibri-rt-abi = { version = "0.1.0", path = "../colibri-rt-abi", optional = true }
+
+# The ahead-of-time compiler (`aot`) uses the same pinned Cranelift crates, on the same targets, so
+# that the two features share one build. The compiler is generic over `cranelift_module::Module`;
+# the tests give it an in-process JIT module (`cranelift-jit`, a dev-dependency), and the row that
+# emits objects (11) adds `cranelift-object` here.
+[target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), target_pointer_width = "64", not(target_family = "wasm"), not(all(windows, target_arch = "aarch64")), not(all(target_os = "macos", target_arch = "x86_64"))))'.dev-dependencies]
+cranelift-jit = { version = "=0.138.0", default-features = false }
 
 # `madvise`, to give a pooled stack's deep pages back to the system (Unix only).
 [target.'cfg(unix)'.dependencies]
@@ -36,6 +46,15 @@ libc = { workspace = true }
 # Calls into C libraries (`extern` blocks, `ptr[T]`): libffi and dlopen. Without it, a program
 # with an `extern` block fails to load with a message that says so.
 ffi = ["dep:colibri-ffi"]
+# The ahead-of-time compiler of the `@realtime` call graph (real-time design 7): bytecode to standalone
+# Cranelift functions that take an `IoBlock` and nothing of the Vm. A library for build time, used
+# by `colibri build --clap` (row 11); the `colibri` binary does not enable it. Off by default.
+aot = [
+    "dep:colibri-rt-abi",
+    "dep:cranelift-codegen",
+    "dep:cranelift-frontend",
+    "dep:cranelift-module",
+]
 # The native tier: a Cranelift JIT for hot chunks (`Machine::set_native`). `colibri-lang` turns it on
 # by default; a library user of `colibri-runtime` gets it only by asking, and a `Vm` runs it only
 # when asked (`VmBuilder::native`). Nothing of it is compiled in without the feature, or on a

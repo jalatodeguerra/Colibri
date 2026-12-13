@@ -18,6 +18,8 @@
 // `colibri/phase7/unsafe-audit.md`.
 #![deny(unsafe_code)]
 
+#[cfg(aot_tier)]
+pub mod aot;
 pub mod bytecode;
 mod calls;
 #[allow(unsafe_code)]
