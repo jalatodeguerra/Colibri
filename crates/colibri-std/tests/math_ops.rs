@@ -175,3 +175,87 @@ fn math_pow_stays_registered_with_its_signature() {
     let a: Fn<(), f64> = vm.get_fn("a").unwrap();
     assert_eq!(a.call(&mut vm, ()).unwrap(), 0.0);
 }
+
+/// The functions of `math` that `@realtime` code may call and the compiler lowers
+/// (`colibri_vm::aot::MATH_HOST_FNS`, real-time design 7.4.5): exactly these are marked, so a
+/// function added or marked here is a decision for the compiler's table, not a surprise.
+#[test]
+fn exactly_the_realtime_functions_the_compiler_lowers_are_marked() {
+    let mut vm = Vm::builder().build();
+    colibri_std::install(&mut vm).expect("installs");
+    let text = vm.std_module("math").interface_text();
+    let mut marked: Vec<String> = text
+        .lines()
+        .filter(|l| l.contains("@realtime"))
+        .map(|l| {
+            let at = l.find("fn ").expect("a function") + 3;
+            l[at..].split('(').next().expect("a name").to_string()
+        })
+        .collect();
+    marked.sort();
+    let mut want = vec![
+        "sqrt",
+        "floor",
+        "ceil",
+        "round",
+        "fract",
+        "radians",
+        "degrees",
+        "signf",
+        "log",
+        "lerp",
+        "is_nan",
+        "is_finite",
+        "clampf",
+        "min",
+        "max",
+        "clamp",
+        "abs",
+        "sign",
+        "floor_div",
+        "floor_mod",
+        "gcd",
+    ];
+    want.sort();
+    assert_eq!(marked, want, "{text}");
+}
+
+/// `x.min(y)` and `x.max(y)` of `float`: a `nan` operand is ignored, and equal zeros give `-0.0`
+/// for `min` and `0.0` for `max` in either order (the compiled code gives the same, see
+/// `tests/math_compiled.rs` and the tests of `colibri-vm`).
+#[test]
+fn float_min_and_max_of_zeros_and_nans_have_one_answer() {
+    let mut vm = vm_with(
+        "fn lo(a: float, b: float) -> float => a.min(b)\nfn hi(a: float, b: float) -> float => a.max(b)\n",
+    );
+    let lo: Fn<(f64, f64), f64> = vm.get_fn("lo").unwrap();
+    let hi: Fn<(f64, f64), f64> = vm.get_fn("hi").unwrap();
+    let bits = |f: f64| f.to_bits();
+    for (a, b) in [(0.0, -0.0), (-0.0, 0.0)] {
+        assert_eq!(
+            bits(lo.call(&mut vm, (a, b)).unwrap()),
+            bits(-0.0),
+            "min({a:?}, {b:?})"
+        );
+        assert_eq!(
+            bits(hi.call(&mut vm, (a, b)).unwrap()),
+            bits(0.0),
+            "max({a:?}, {b:?})"
+        );
+    }
+    // With the same sign the answer is that zero.
+    assert_eq!(bits(lo.call(&mut vm, (0.0, 0.0)).unwrap()), bits(0.0));
+    assert_eq!(bits(hi.call(&mut vm, (-0.0, -0.0)).unwrap()), bits(-0.0));
+    for (a, b, want) in [
+        (f64::NAN, 2.0, 2.0),
+        (2.0, f64::NAN, 2.0),
+        (-1.0, 3.0, -1.0),
+    ] {
+        assert_eq!(bits(lo.call(&mut vm, (a, b)).unwrap()), bits(want));
+    }
+    assert_eq!(
+        bits(hi.call(&mut vm, (f64::NAN, -2.0)).unwrap()),
+        bits(-2.0)
+    );
+    assert!(lo.call(&mut vm, (f64::NAN, f64::NAN)).unwrap().is_nan());
+}

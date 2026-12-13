@@ -347,6 +347,13 @@ impl Vm {
         .render(color)
     }
 
+    /// The checked program that is loaded, for the tests of the ahead-of-time compiler
+    /// (`colibri_vm::aot`), which compile from it. Not part of the embedding interface.
+    #[doc(hidden)]
+    pub fn program(&self) -> Option<&Program> {
+        self.program.as_deref()
+    }
+
     /// The sources of the loaded program.
     pub fn sources(&self) -> &SourceMap {
         &self.sources

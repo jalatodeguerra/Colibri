@@ -285,7 +285,15 @@ impl<'a, 'b> Em<'a, 'b> {
             Some(s) => *s,
             None => {
                 let mut sig = Signature::new(self.call_conv);
-                sig.params.extend(params.iter().map(|t| AbiParam::new(*t)));
+                // A `bool` is one byte; the C ABIs of the targets let the callee assume the
+                // caller widened it (to 32 bits on SysV and AAPCS64), so it is zero-extended.
+                sig.params.extend(params.iter().map(|t| {
+                    if *t == I8 {
+                        AbiParam::new(*t).uext()
+                    } else {
+                        AbiParam::new(*t)
+                    }
+                }));
                 sig.returns.extend(ret.map(AbiParam::new));
                 let r = self.b.import_signature(sig);
                 self.sigs.insert(key, r);
