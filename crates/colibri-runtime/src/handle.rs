@@ -452,6 +452,62 @@ impl<T: HostType> MutParam for T {
     type Owned = RefMut<T>;
 }
 
+/// What `#[colibri::export(realtime)]` and `#[colibri(realtime)]` accept as a parameter of a
+/// function that `@realtime` code may call (real-time design 6.2): a number, a bool, a buffer or
+/// a view, or a host object (a [`Handle`], or a [`Ref`] or [`RefMut`] for `&T` and `&mut T`).
+/// Anything else (a `String`, a `Vec`, an `Option`, a value type) is made or freed by the call.
+/// The macro asks for this at compile time; the checker and the load of the program ask the
+/// same of the interface.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be a parameter of a realtime export",
+    label = "not a number, a bool, a buffer or a host object",
+    note = "a realtime function takes numbers, bools, buffers, views and host objects, and nothing that the call makes or frees (no `String`, `Vec`, `Option`, `Result` or value type)"
+)]
+pub trait RealtimeParam {}
+
+/// What a realtime export may return: nothing, a number, a bool, a view, or a [`Handle`] to an
+/// object that already exists. A host object by value is made by the call, so it is refused.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be the result of a realtime export",
+    label = "not a number, a bool, a view or a handle",
+    note = "a realtime function returns nothing, a number, a bool, a `Slice`/`SliceMut` or a `Handle` to an object that already exists; a `String`, a `Vec`, an `Option`, a `Result` or a host object by value is made by the call"
+)]
+pub trait RealtimeResult {}
+
+macro_rules! realtime_scalars {
+    ($($t:ty),*) => {$(
+        impl RealtimeParam for $t {}
+        impl RealtimeResult for $t {}
+    )*};
+}
+
+realtime_scalars!(
+    bool, i8, i16, i32, i64, isize, u8, u16, u32, u64, usize, f32, f64
+);
+
+impl RealtimeResult for () {}
+impl RealtimeResult for crate::convert::Never {}
+impl<T: HostType> RealtimeParam for Handle<T> {}
+impl<T: HostType> RealtimeResult for Handle<T> {}
+impl<T: HostType> RealtimeParam for Ref<T> {}
+impl<T: HostType> RealtimeParam for RefMut<T> {}
+impl<T: crate::numbuf::Sample> RealtimeParam for crate::numbuf::NumBuffer<T> {}
+impl<T: crate::numbuf::Sample> RealtimeParam for crate::numbuf::Slice<T> {}
+impl<T: crate::numbuf::Sample> RealtimeParam for crate::numbuf::SliceMut<T> {}
+impl<T: crate::numbuf::Sample> RealtimeResult for crate::numbuf::Slice<T> {}
+impl<T: crate::numbuf::Sample> RealtimeResult for crate::numbuf::SliceMut<T> {}
+
+/// A call of this with a type argument is a compile-time check that the type is a
+/// [`RealtimeParam`]; it is never run.
+#[doc(hidden)]
+pub const fn realtime_param<T: RealtimeParam>() {}
+
+/// As [`realtime_param`], for a result.
+#[doc(hidden)]
+pub const fn realtime_result<T: RealtimeResult>() {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

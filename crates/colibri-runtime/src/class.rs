@@ -402,6 +402,17 @@ impl<'r, T: HostType> TypeBuilder<'r, T> {
         self
     }
 
+    /// The method or static function described last is safe to call from `@realtime` code, like
+    /// [`crate::Registration::realtime`]: it neither allocates nor blocks, it takes numbers,
+    /// bools, buffers, views and host objects, and it returns a number, a bool, a view or a
+    /// host object that already exists (never a fresh one). Its interface carries `@realtime`.
+    /// The signature is checked when the program is loaded (and when the interface is written):
+    /// a method that takes a `str` or returns a `List` is [`crate::Error::Registration`].
+    pub fn realtime(&mut self) -> &mut Self {
+        mark_realtime(&mut self.methods, &mut self.problems, T::NAME);
+        self
+    }
+
     /// Attaches a documentation comment to the method or static function described last.
     pub fn doc(&mut self, doc: impl Into<String>) -> &mut Self {
         mark_doc(&mut self.methods, &mut self.problems, T::NAME, doc.into());
@@ -460,6 +471,15 @@ fn mark_no_await(methods: &mut [MethodEntry], problems: &mut Vec<String>, owner:
         Some(last) => last.no_await = true,
         None => problems.push(format!(
             "`{owner}`: `no_await` comes after the method it marks"
+        )),
+    }
+}
+
+fn mark_realtime(methods: &mut [MethodEntry], problems: &mut Vec<String>, owner: &str) {
+    match methods.last_mut() {
+        Some(last) => last.realtime = true,
+        None => problems.push(format!(
+            "`{owner}`: `realtime` comes after the method it marks"
         )),
     }
 }
@@ -536,6 +556,7 @@ fn add_method_entry(
         has_self,
         raw,
         no_await: false,
+        realtime: false,
         doc: None,
         defaults,
     });
@@ -763,6 +784,13 @@ impl<'r, T: ExportTarget> ExportBuilder<'r, T> {
 
     pub fn no_await(&mut self) -> &mut Self {
         mark_no_await(&mut self.methods, &mut self.problems, T::NAME);
+        self
+    }
+
+    /// As [`TypeBuilder::realtime`]. The macro refuses a realtime method of a value type when
+    /// the program is built.
+    pub fn realtime(&mut self) -> &mut Self {
+        mark_realtime(&mut self.methods, &mut self.problems, T::NAME);
         self
     }
 

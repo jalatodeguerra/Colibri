@@ -422,6 +422,7 @@ impl Vm {
         loaded: colibri_check::package::Loaded,
         mode: LoadMode,
     ) -> Result<Checked, Error> {
+        self.check_realtime_marks(None)?;
         let iface = self.iface_texts();
         let env = self.host_env_from(&iface)?;
         self.check_loaded_in(&env, iface, sources, loaded, mode)

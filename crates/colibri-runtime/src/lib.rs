@@ -207,6 +207,131 @@ pub use class::{
 ///     }
 /// }
 /// ```
+///
+/// `#[colibri::export(realtime)]` on a function, and `#[colibri(realtime)]` on a method of an
+/// exported host class, mark what `@realtime` code may call (the mark of
+/// [`Registration::realtime`] and `@realtime` in an interface file). The build refuses a
+/// signature that code could not call: numbers, bools, buffers, views and host objects go in
+/// (`Handle<T>`, `&T`, `&mut T`), and nothing, a number, a bool, a view or a `Handle` comes out.
+///
+/// ```
+/// use colibri_runtime as colibri;
+///
+/// #[colibri::export]
+/// pub struct Meter {
+///     level: f64,
+/// }
+///
+/// #[colibri::export]
+/// impl Meter {
+///     #[colibri(realtime)]
+///     pub fn level(&self) -> f64 {
+///         self.level
+///     }
+/// }
+///
+/// #[colibri::export(realtime)]
+/// pub fn mix(a: f64, b: f64, wet: f64) -> f64 {
+///     a + (b - a) * wet
+/// }
+/// # fn main() {}
+/// ```
+///
+/// A `String` is made by the call, so it is refused where it is written:
+///
+/// ```compile_fail,E0277
+/// use colibri_runtime as colibri;
+///
+/// #[colibri::export(realtime)]
+/// pub fn label(text: String) -> f64 {
+///     text.len() as f64
+/// }
+/// # fn main() {}
+/// ```
+///
+/// So is a list in the result, a `Result`, and a host object by value (a fresh object):
+///
+/// ```compile_fail,E0277
+/// use colibri_runtime as colibri;
+///
+/// #[colibri::export(realtime)]
+/// pub fn levels() -> Vec<f64> {
+///     Vec::new()
+/// }
+/// # fn main() {}
+/// ```
+///
+/// ```compile_fail,E0277
+/// use colibri_runtime as colibri;
+///
+/// #[colibri::export]
+/// pub struct Meter;
+///
+/// #[colibri::export]
+/// impl Meter {
+///     #[colibri(realtime)]
+///     pub fn new() -> Meter {
+///         Meter
+///     }
+/// }
+/// # fn main() {}
+/// ```
+///
+/// A method refuses a parameter that is not a number, a bool, a view or a host object as well:
+///
+/// ```compile_fail,E0277
+/// use colibri_runtime as colibri;
+///
+/// #[colibri::export]
+/// pub struct Meter;
+///
+/// #[colibri::export]
+/// impl Meter {
+///     #[colibri(realtime)]
+///     pub fn rename(&mut self, text: &str) {}
+/// }
+/// # fn main() {}
+/// ```
+///
+/// A method is marked on its own, not through the `impl` block, and not on a value type:
+///
+/// ```compile_fail
+/// use colibri_runtime as colibri;
+///
+/// #[colibri::export]
+/// pub struct Meter;
+///
+/// #[colibri::export(realtime)]
+/// impl Meter {
+///     pub fn level(&self) -> f64 {
+///         0.0
+///     }
+/// }
+/// # fn main() {}
+/// ```
+///
+/// ```compile_fail,E0080
+/// use colibri_runtime as colibri;
+///
+/// #[colibri::export(value)]
+/// #[derive(Clone, Copy)]
+/// pub struct Gain {
+///     pub db: f64,
+/// }
+///
+/// #[colibri::export]
+/// impl Gain {
+///     #[colibri(realtime)]
+///     pub fn linear(&self) -> f64 {
+///         self.db
+///     }
+/// }
+///
+/// fn main() {
+///     let mut vm = colibri::Vm::new();
+///     vm.register_value_methods::<Gain>().unwrap();
+/// }
+/// ```
 pub use colibri_bind::{export, module};
 pub use colibri_check::package::{
     AssetPatterns, Build, GitSpec, Manifest, RustDependency, RustSource, asset_path_problem,
@@ -320,7 +445,9 @@ pub mod __private {
     pub use crate::convert::{FromColibri, IntoColibri, Value};
     pub use crate::ctx::Cx;
     pub use crate::error::Error;
-    pub use crate::handle::{MutParam, RefParam};
+    pub use crate::handle::{
+        MutParam, RealtimeParam, RealtimeResult, RefParam, realtime_param, realtime_result,
+    };
     pub use crate::host::HostFault;
     pub use crate::iface::DefaultValue;
     pub use crate::types::{EnumVariantDesc, TypeDesc, TypeRegistry, VariantPayloadDesc};
@@ -377,6 +504,27 @@ pub mod __private {
     ) -> Result<(), Error> {
         module.register_fn_named(name, params, f).map(|r| {
             let _ = r.doc(doc);
+        })
+    }
+
+    /// Registers an exported function into a module, with its doc comment when it has one, and
+    /// marks it realtime when `realtime` (`#[colibri::export(realtime)]`).
+    pub fn register_exported_in_marked<M, F: HostFn<M>, const N: usize>(
+        module: &mut HostModule<'_>,
+        name: &str,
+        params: [&str; N],
+        f: F,
+        doc: Option<&str>,
+        realtime: bool,
+    ) -> Result<(), Error> {
+        module.register_fn_named(name, params, f).map(|r| {
+            let r = match doc {
+                Some(doc) => r.doc(doc),
+                None => r,
+            };
+            if realtime {
+                let _ = r.realtime();
+            }
         })
     }
 
