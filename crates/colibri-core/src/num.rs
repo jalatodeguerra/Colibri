@@ -5,7 +5,7 @@
 //! exactly, and checks the result against the type's range: that is the whole of "overflow
 //! traps in every mode". Functions return the text of the panic on failure.
 
-use colibri_check::hir::{ArithOp, BitOp, Num, NumMethod};
+use colibri_check::hir::{ArithOp, BitOp, MathFn, Num, NumMethod};
 use colibri_check::types::IntTy;
 
 use crate::show::{show_f32, show_float};
@@ -173,6 +173,38 @@ fn float_to_int(x: f64, shown: impl FnOnce() -> String, ty: IntTy) -> Result<Val
         Ok(make_int(ty, t as i128))
     } else {
         Err(format!("value {} does not fit in `{}`", shown(), ty.name()))
+    }
+}
+
+/// The math function `f` of `x` (and `y`, for the binary ones: `Atan2` is `atan2(x, y)` with `x`
+/// the first operand, `Pow` is `x` to the power `y`; the others ignore `y`). Every function is
+/// the `libm` crate's, a pure Rust port of musl, never the platform's: the interpreter and the
+/// compiled code give the same bits on every OS and CPU. Pure and total (a domain error is a
+/// `nan`, an overflow an infinity), so it never panics and never allocates. Out of line on
+/// purpose: the dispatch loop of the interpreter holds one call, not a `match` of nineteen arms.
+#[doc(hidden)]
+#[inline(never)]
+pub fn math(f: MathFn, x: f64, y: f64) -> f64 {
+    match f {
+        MathFn::Sin => libm::sin(x),
+        MathFn::Cos => libm::cos(x),
+        MathFn::Tan => libm::tan(x),
+        MathFn::Asin => libm::asin(x),
+        MathFn::Acos => libm::acos(x),
+        MathFn::Atan => libm::atan(x),
+        MathFn::Atan2 => libm::atan2(x, y),
+        MathFn::Sinh => libm::sinh(x),
+        MathFn::Cosh => libm::cosh(x),
+        MathFn::Tanh => libm::tanh(x),
+        MathFn::Exp => libm::exp(x),
+        MathFn::Exp2 => libm::exp2(x),
+        MathFn::Ln => libm::log(x),
+        MathFn::Log2 => libm::log2(x),
+        MathFn::Log10 => libm::log10(x),
+        MathFn::Pow => libm::pow(x, y),
+        MathFn::Hypot => libm::hypot(x, y),
+        MathFn::Cbrt => libm::cbrt(x),
+        MathFn::Trunc => libm::trunc(x),
     }
 }
 
@@ -537,5 +569,276 @@ mod tests {
             )
             .is_err()
         );
+    }
+    /// The edge values every float function is run over: not-a-number, infinities, both zeros,
+    /// subnormals, the neighbours of 1, exact integers, 2^52 (above it every float is an
+    /// integer), halves, and ties.
+    const EDGE: &[f64] = &[
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        0.0,
+        -0.0,
+        5e-324,
+        -5e-324,
+        2.2250738585072014e-308,
+        f64::MIN_POSITIVE / 2.0,
+        1e-300,
+        0.1,
+        0.49999999999999994,
+        0.5,
+        -0.5,
+        1.0,
+        -1.0,
+        1.0000000000000002,
+        0.9999999999999999,
+        1.5,
+        -1.5,
+        2.0,
+        2.5,
+        -2.5,
+        3.0,
+        10.0,
+        -10.0,
+        std::f64::consts::PI,
+        710.0,
+        -745.0,
+        4503599627370495.5,
+        4503599627370496.0,
+        4503599627370497.0,
+        -4503599627370496.0,
+        9007199254740993.0,
+        1e300,
+        -1e300,
+        f64::MAX,
+        f64::MIN,
+    ];
+
+    fn same(a: f64, b: f64) -> bool {
+        a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+    }
+
+    /// Each function against the `libm` function of its name, listed here on its own (not by
+    /// calling `math`), over every pair of edge values: a function mapped to the wrong one, a
+    /// binary one with its operands swapped, and a unary one that reads the second operand all
+    /// show up.
+    #[test]
+    fn every_math_function_is_the_libm_function_over_edge_values() {
+        type Unary = fn(f64) -> f64;
+        type Binary = fn(f64, f64) -> f64;
+        let unary: [(MathFn, Unary); 16] = [
+            (MathFn::Sin, libm::sin),
+            (MathFn::Cos, libm::cos),
+            (MathFn::Tan, libm::tan),
+            (MathFn::Asin, libm::asin),
+            (MathFn::Acos, libm::acos),
+            (MathFn::Atan, libm::atan),
+            (MathFn::Sinh, libm::sinh),
+            (MathFn::Cosh, libm::cosh),
+            (MathFn::Tanh, libm::tanh),
+            (MathFn::Exp, libm::exp),
+            (MathFn::Exp2, libm::exp2),
+            (MathFn::Ln, libm::log),
+            (MathFn::Log2, libm::log2),
+            (MathFn::Log10, libm::log10),
+            (MathFn::Cbrt, libm::cbrt),
+            (MathFn::Trunc, libm::trunc),
+        ];
+        let binary: [(MathFn, Binary); 3] = [
+            (MathFn::Atan2, libm::atan2),
+            (MathFn::Pow, libm::pow),
+            (MathFn::Hypot, libm::hypot),
+        ];
+        assert_eq!(unary.len() + binary.len(), MathFn::ALL.len());
+        for (f, reference) in unary {
+            assert_eq!(f.arity(), 1, "{f:?}");
+            for &x in EDGE {
+                // The second operand is ignored: give it a different value each time.
+                for &y in &[0.0, 2.5, f64::NAN] {
+                    let got = math(f, x, y);
+                    assert!(
+                        same(got, reference(x)),
+                        "{f:?}({x:e}, ignored {y:e}) = {got:e}"
+                    );
+                }
+            }
+        }
+        for (f, reference) in binary {
+            assert_eq!(f.arity(), 2, "{f:?}");
+            for &x in EDGE {
+                for &y in EDGE {
+                    let got = math(f, x, y);
+                    assert!(same(got, reference(x, y)), "{f:?}({x:e}, {y:e}) = {got:e}");
+                }
+            }
+        }
+    }
+
+    /// The values the functions must give, written as mathematics and not as `libm` calls: a
+    /// `libm` that changed under the pin, or a table that mapped two functions to each other,
+    /// would show here.
+    #[test]
+    fn math_functions_give_the_known_values() {
+        let one = |f, x| math(f, x, f64::NAN);
+        assert_eq!(one(MathFn::Sin, 0.0).to_bits(), 0.0f64.to_bits());
+        assert_eq!(one(MathFn::Sin, -0.0).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(one(MathFn::Cos, 0.0), 1.0);
+        assert_eq!(one(MathFn::Tan, 0.0), 0.0);
+        assert_eq!(one(MathFn::Asin, 1.0), std::f64::consts::FRAC_PI_2);
+        assert_eq!(one(MathFn::Acos, 1.0), 0.0);
+        assert_eq!(one(MathFn::Acos, -1.0), std::f64::consts::PI);
+        assert_eq!(one(MathFn::Atan, 1.0), std::f64::consts::FRAC_PI_4);
+        assert_eq!(math(MathFn::Atan2, 1.0, 0.0), std::f64::consts::FRAC_PI_2);
+        assert_eq!(math(MathFn::Atan2, 0.0, -1.0), std::f64::consts::PI);
+        assert_eq!(math(MathFn::Atan2, -0.0, -1.0), -std::f64::consts::PI);
+        assert_eq!(one(MathFn::Sinh, 0.0), 0.0);
+        assert_eq!(one(MathFn::Cosh, 0.0), 1.0);
+        assert_eq!(one(MathFn::Tanh, f64::INFINITY), 1.0);
+        assert_eq!(one(MathFn::Tanh, f64::NEG_INFINITY), -1.0);
+        assert_eq!(one(MathFn::Exp, 0.0), 1.0);
+        assert_eq!(one(MathFn::Exp, f64::NEG_INFINITY), 0.0);
+        assert_eq!(one(MathFn::Exp, 710.0), f64::INFINITY);
+        assert_eq!(one(MathFn::Exp2, 10.0), 1024.0);
+        assert_eq!(one(MathFn::Exp2, -1.0), 0.5);
+        assert_eq!(one(MathFn::Ln, 1.0), 0.0);
+        assert_eq!(one(MathFn::Ln, 0.0), f64::NEG_INFINITY);
+        assert!(one(MathFn::Ln, -1.0).is_nan());
+        assert_eq!(one(MathFn::Log2, 8.0), 3.0);
+        assert_eq!(one(MathFn::Log10, 1000.0), 3.0);
+        assert_eq!(math(MathFn::Pow, 2.0, 10.0), 1024.0);
+        assert_eq!(math(MathFn::Pow, 10.0, -2.0), 0.01);
+        assert_eq!(math(MathFn::Pow, f64::NAN, 0.0), 1.0);
+        assert_eq!(math(MathFn::Pow, 1.0, f64::NAN), 1.0);
+        assert!(math(MathFn::Pow, -8.0, 1.0 / 3.0).is_nan());
+        assert_eq!(math(MathFn::Hypot, 3.0, 4.0), 5.0);
+        assert_eq!(math(MathFn::Hypot, f64::NAN, f64::INFINITY), f64::INFINITY);
+        assert_eq!(one(MathFn::Cbrt, 27.0), 3.0);
+        assert_eq!(one(MathFn::Cbrt, -8.0), -2.0);
+        assert_eq!(one(MathFn::Trunc, 2.9), 2.0);
+        assert_eq!(one(MathFn::Trunc, -2.9), -2.0);
+        // Argument order of the binary ones: `atan2(y, x)`, `x.pow(y)`.
+        assert_ne!(math(MathFn::Atan2, 1.0, 2.0), math(MathFn::Atan2, 2.0, 1.0));
+        assert_ne!(math(MathFn::Pow, 2.0, 3.0), math(MathFn::Pow, 3.0, 2.0));
+    }
+
+    fn float_method(m: NumMethod, args: &[f64]) -> f64 {
+        let args: Vec<Value> = args.iter().map(|&x| Value::Float(x)).collect();
+        match method(m, Num::Float, &args) {
+            Ok(Value::Float(x)) => x,
+            other => panic!("{m:?}{args:?} gave {other:?}"),
+        }
+    }
+
+    /// The rounding methods and `min`/`max` are Rust's `f64` ones (design 4: documented in the
+    /// guide), and the three exact rounding functions are the `libm` crate's bit for bit, so a
+    /// compiled version through `libm` agrees on every OS.
+    #[test]
+    fn rounding_min_and_max_follow_f64_over_edge_values() {
+        type Unary = fn(f64) -> f64;
+        let rounding: [(NumMethod, Unary, Unary); 3] = [
+            (NumMethod::Floor, f64::floor, libm::floor),
+            (NumMethod::Ceil, f64::ceil, libm::ceil),
+            (NumMethod::Round, f64::round, libm::round),
+        ];
+        for (m, std_fn, libm_fn) in rounding {
+            for &x in EDGE {
+                let got = float_method(m, &[x]);
+                assert!(same(got, std_fn(x)), "{m:?}({x:e}) = {got:e}");
+                assert!(same(got, libm_fn(x)), "{m:?}({x:e}) = {got:e} against libm");
+            }
+        }
+        for &x in EDGE {
+            assert!(
+                same(math(MathFn::Trunc, x, 0.0), f64::trunc(x)),
+                "trunc({x:e})"
+            );
+        }
+        // Signed zeros and halves: the sign of a zero result is part of the value.
+        let bits = |f: fn(f64) -> f64, x: f64| f(x).to_bits();
+        assert_eq!(bits(f64::floor, -0.0), (-0.0f64).to_bits());
+        assert_eq!(bits(f64::ceil, -0.0), (-0.0f64).to_bits());
+        assert_eq!(
+            float_method(NumMethod::Floor, &[-0.0]).to_bits(),
+            (-0.0f64).to_bits()
+        );
+        assert_eq!(
+            float_method(NumMethod::Ceil, &[-0.0]).to_bits(),
+            (-0.0f64).to_bits()
+        );
+        assert_eq!(
+            float_method(NumMethod::Ceil, &[-0.5]).to_bits(),
+            (-0.0f64).to_bits()
+        );
+        assert_eq!(float_method(NumMethod::Floor, &[-0.5]), -1.0);
+        assert_eq!(
+            float_method(NumMethod::Floor, &[0.5]).to_bits(),
+            0.0f64.to_bits()
+        );
+        assert_eq!(float_method(NumMethod::Ceil, &[0.5]), 1.0);
+        assert_eq!(
+            math(MathFn::Trunc, -0.5, 0.0).to_bits(),
+            (-0.0f64).to_bits()
+        );
+        assert_eq!(
+            math(MathFn::Trunc, -0.0, 0.0).to_bits(),
+            (-0.0f64).to_bits()
+        );
+        assert_eq!(math(MathFn::Trunc, 0.5, 0.0).to_bits(), 0.0f64.to_bits());
+        assert_eq!(
+            float_method(NumMethod::Round, &[-0.4]).to_bits(),
+            (-0.0f64).to_bits()
+        );
+        // Ties go away from zero (not to even), and the largest float below one half is not a tie.
+        assert_eq!(float_method(NumMethod::Round, &[0.5]), 1.0);
+        assert_eq!(float_method(NumMethod::Round, &[-0.5]), -1.0);
+        assert_eq!(float_method(NumMethod::Round, &[1.5]), 2.0);
+        assert_eq!(float_method(NumMethod::Round, &[2.5]), 3.0);
+        assert_eq!(float_method(NumMethod::Round, &[-2.5]), -3.0);
+        assert_eq!(float_method(NumMethod::Round, &[0.49999999999999994]), 0.0);
+        // From 2^52 up every float is an integer: nothing changes, nothing is added.
+        for x in [
+            4503599627370496.0,
+            4503599627370497.0,
+            9007199254740993.0,
+            f64::MAX,
+        ] {
+            for m in [NumMethod::Floor, NumMethod::Ceil, NumMethod::Round] {
+                assert_eq!(float_method(m, &[x]), x, "{m:?}({x:e})");
+                assert_eq!(float_method(m, &[-x]), -x, "{m:?}({:e})", -x);
+            }
+            assert_eq!(math(MathFn::Trunc, x, 0.0), x);
+        }
+        // `min` and `max` ignore one not-a-number operand, and give not-a-number for two.
+        for m in [NumMethod::Min, NumMethod::Max] {
+            assert_eq!(float_method(m, &[f64::NAN, 1.5]), 1.5, "{m:?}");
+            assert_eq!(float_method(m, &[1.5, f64::NAN]), 1.5, "{m:?}");
+            assert!(float_method(m, &[f64::NAN, f64::NAN]).is_nan(), "{m:?}");
+            assert_eq!(
+                float_method(m, &[f64::NEG_INFINITY, f64::NAN]),
+                f64::NEG_INFINITY
+            );
+        }
+        assert_eq!(float_method(NumMethod::Min, &[1.0, 2.0]), 1.0);
+        assert_eq!(float_method(NumMethod::Max, &[1.0, 2.0]), 2.0);
+        assert_eq!(
+            float_method(NumMethod::Min, &[-1.0, f64::NEG_INFINITY]),
+            f64::NEG_INFINITY
+        );
+        assert_eq!(
+            float_method(NumMethod::Max, &[-1.0, f64::INFINITY]),
+            f64::INFINITY
+        );
+        for &x in EDGE {
+            for &y in EDGE {
+                assert!(
+                    same(float_method(NumMethod::Min, &[x, y]), x.min(y)) || (x == y),
+                    "min"
+                );
+                assert!(
+                    same(float_method(NumMethod::Max, &[x, y]), x.max(y)) || (x == y),
+                    "max"
+                );
+            }
+        }
     }
 }

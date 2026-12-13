@@ -32,7 +32,7 @@ colibri-runtime = { version = "0.1.0", path = "../colibri-runtime", default-feat
 colibri-pack = { version = "0.1.0", path = "../colibri-pack" }
 # Bit-identical sin, cos, exp, ln, pow, ... on every platform. `f64::sin` calls the C library
 # of the machine, whose last digit differs between systems.
-libm = "0.2.16"
+libm = { workspace = true }
 # Pattern matching for `regex` (no unsafe, no C).
 regex = { version = "1.12", default-features = false, features = ["std", "unicode", "perf"] }
 toml = { workspace = true, features = ["parse", "display", "serde", "preserve_order"] }

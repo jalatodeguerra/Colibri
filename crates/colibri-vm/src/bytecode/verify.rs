@@ -71,6 +71,7 @@ impl Op {
                 ..
             } => end!(x, b),
             Op::Buf { x, b, i, .. } => end!(x, b, i),
+            Op::Math { d, a, b, .. } => end!(d, a, b),
             Op::AddFieldF { d, l, b, .. }
             | Op::SubFieldF { d, l, b, .. }
             | Op::MulFieldF { d, l, b, .. }

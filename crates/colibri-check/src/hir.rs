@@ -925,6 +925,9 @@ pub enum Intrinsic {
     /// A method of a number type (`x.wrapping_add(y)`, `x.sqrt()`); the receiver is the first
     /// argument and `Num` is its type.
     NumMethod(NumMethod, Num),
+    /// A math function over `float` (`math.sin(x)`, `x.sin()`, `math.pow(x, y)`): the arguments
+    /// are the operands, the receiver first. Pure and total: no panic, no allocation.
+    Math(MathFn),
     /// `wait(seconds: float)`: pauses the running coroutine for scheduler time.
     Wait,
     /// `wait_until(cond: fn() -> bool)`: pauses until `cond()` is true, checked at every tick.
@@ -948,6 +951,96 @@ pub enum Intrinsic {
     NewCoGroup,
     /// `Signal()`
     NewSignal,
+}
+
+/// The math functions of real-time design §4, over `float`. Each is the function of the pinned
+/// `libm` crate of the same name, never the platform's, so every engine and OS gives the same
+/// bits. Binary ones take `(x, y)` in the order of the source call (`atan2` is `atan2(y, x)`;
+/// the method form is `y.atan2(x)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MathFn {
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Atan2,
+    Sinh,
+    Cosh,
+    Tanh,
+    Exp,
+    Exp2,
+    Ln,
+    Log2,
+    Log10,
+    Pow,
+    Hypot,
+    Cbrt,
+    Trunc,
+}
+
+impl MathFn {
+    /// Every function, in the order of the enum.
+    pub const ALL: [MathFn; 19] = [
+        MathFn::Sin,
+        MathFn::Cos,
+        MathFn::Tan,
+        MathFn::Asin,
+        MathFn::Acos,
+        MathFn::Atan,
+        MathFn::Atan2,
+        MathFn::Sinh,
+        MathFn::Cosh,
+        MathFn::Tanh,
+        MathFn::Exp,
+        MathFn::Exp2,
+        MathFn::Ln,
+        MathFn::Log2,
+        MathFn::Log10,
+        MathFn::Pow,
+        MathFn::Hypot,
+        MathFn::Cbrt,
+        MathFn::Trunc,
+    ];
+
+    /// The name in `@op(name)` and of the method form (`x.ln()`).
+    pub fn name(self) -> &'static str {
+        match self {
+            MathFn::Sin => "sin",
+            MathFn::Cos => "cos",
+            MathFn::Tan => "tan",
+            MathFn::Asin => "asin",
+            MathFn::Acos => "acos",
+            MathFn::Atan => "atan",
+            MathFn::Atan2 => "atan2",
+            MathFn::Sinh => "sinh",
+            MathFn::Cosh => "cosh",
+            MathFn::Tanh => "tanh",
+            MathFn::Exp => "exp",
+            MathFn::Exp2 => "exp2",
+            MathFn::Ln => "ln",
+            MathFn::Log2 => "log2",
+            MathFn::Log10 => "log10",
+            MathFn::Pow => "pow",
+            MathFn::Hypot => "hypot",
+            MathFn::Cbrt => "cbrt",
+            MathFn::Trunc => "trunc",
+        }
+    }
+
+    /// The function called `name` in `@op(name)` (and as a method), if there is one.
+    pub fn from_name(name: &str) -> Option<MathFn> {
+        MathFn::ALL.into_iter().find(|f| f.name() == name)
+    }
+
+    /// How many arguments (the receiver counts) the function takes: 1 or 2.
+    pub fn arity(self) -> usize {
+        match self {
+            MathFn::Atan2 | MathFn::Pow | MathFn::Hypot => 2,
+            _ => 1,
+        }
+    }
 }
 
 /// The methods of the numeric types (DESIGN §5.1, Q6).

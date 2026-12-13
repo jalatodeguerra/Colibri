@@ -398,6 +398,7 @@ impl<'a> Checker<'a> {
                     host::requires_of(item)
                 },
                 positional: !is_extern && item.attrs.iter().any(|a| a.name.name == "positional"),
+                op: if is_extern { None } else { host::op_of(item) },
             }
         });
         let poisoned = sig.poisoned

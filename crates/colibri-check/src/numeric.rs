@@ -7,7 +7,7 @@ use colibri_syntax::{Diagnostic, Span};
 use crate::body::FnCtx;
 use crate::call::Receiver;
 use crate::checker::ParamInfo;
-use crate::hir::{self, Arg, Callee, Expr, Intrinsic, Lit, Num, NumMethod};
+use crate::hir::{self, Arg, Callee, Expr, Intrinsic, Lit, MathFn, Num, NumMethod};
 use crate::modules::BASE;
 use crate::suggest;
 use crate::types::{IntTy, Ty};
@@ -35,9 +35,17 @@ const FLOAT_METHODS: &[&str] = &[
     "abs", "sqrt", "floor", "ceil", "round", "min", "max", "clamp", "is_nan",
 ];
 
+/// The operation a method of a number type compiles to.
+#[derive(Clone, Copy)]
+enum NumOp {
+    Method(NumMethod),
+    /// A math function of `float` only (`x.sin()`, `y.atan2(x)`): there are no `f32` versions.
+    Math(MathFn),
+}
+
 /// A method of a number type with its types filled in for one receiver.
 struct NumSig {
-    method: NumMethod,
+    method: NumOp,
     params: Vec<(&'static str, Ty)>,
     ret: Ty,
 }
@@ -46,12 +54,12 @@ struct NumSig {
 fn num_sig(ty: &Ty, name: &str) -> Option<NumSig> {
     use NumMethod as M;
     let same = |method: M| NumSig {
-        method,
+        method: NumOp::Method(method),
         params: vec![("other", ty.clone())],
         ret: ty.clone(),
     };
     let unary = |method: M| NumSig {
-        method,
+        method: NumOp::Method(method),
         params: Vec::new(),
         ret: ty.clone(),
     };
@@ -71,7 +79,7 @@ fn num_sig(ty: &Ty, name: &str) -> Option<NumSig> {
                     _ => M::CheckedDiv,
                 };
                 NumSig {
-                    method,
+                    method: NumOp::Method(method),
                     params: vec![("other", ty.clone())],
                     ret: Ty::Option(Box::new(ty.clone())),
                 }
@@ -80,12 +88,12 @@ fn num_sig(ty: &Ty, name: &str) -> Option<NumSig> {
             "min" => same(M::Min),
             "max" => same(M::Max),
             "clamp" => NumSig {
-                method: M::Clamp,
+                method: NumOp::Method(M::Clamp),
                 params: vec![("lo", ty.clone()), ("hi", ty.clone())],
                 ret: ty.clone(),
             },
             "pow" => NumSig {
-                method: M::Pow,
+                method: NumOp::Method(M::Pow),
                 params: vec![("exp", Ty::INT)],
                 ret: ty.clone(),
             },
@@ -100,30 +108,53 @@ fn num_sig(ty: &Ty, name: &str) -> Option<NumSig> {
             "min" => same(M::Min),
             "max" => same(M::Max),
             "clamp" => NumSig {
-                method: M::Clamp,
+                method: NumOp::Method(M::Clamp),
                 params: vec![("lo", ty.clone()), ("hi", ty.clone())],
                 ret: ty.clone(),
             },
             "is_nan" => NumSig {
-                method: M::IsNan,
+                method: NumOp::Method(M::IsNan),
                 params: Vec::new(),
                 ret: Ty::Bool,
             },
+            // The math functions are `float` methods only; `f32` converts: `float(x).sin()`.
+            _ if matches!(ty, Ty::Float) => {
+                let f = MathFn::from_name(name)?;
+                NumSig {
+                    method: NumOp::Math(f),
+                    params: if f.arity() == 2 {
+                        vec![("other", ty.clone())]
+                    } else {
+                        Vec::new()
+                    },
+                    ret: ty.clone(),
+                }
+            }
             _ => return None,
         }),
         _ => None,
     }
 }
 
-/// The methods of a number type with their signatures, for editors.
-pub(crate) fn num_methods(ty: &Ty) -> Vec<crate::members::MethodSig> {
-    let names = match ty {
-        Ty::Int(_) => INT_METHODS,
-        Ty::Float | Ty::F32 => FLOAT_METHODS,
+/// The names of the methods of a number type.
+fn method_names(ty: &Ty) -> Vec<&'static str> {
+    let (names, math): (&[&str], &[MathFn]) = match ty {
+        Ty::Int(_) => (INT_METHODS, &[]),
+        Ty::Float => (FLOAT_METHODS, &MathFn::ALL),
+        Ty::F32 => (FLOAT_METHODS, &[]),
         _ => return Vec::new(),
     };
     names
         .iter()
+        .copied()
+        .chain(math.iter().map(|f| f.name()))
+        .collect()
+}
+
+/// The methods of a number type with their signatures, for editors.
+pub(crate) fn num_methods(ty: &Ty) -> Vec<crate::members::MethodSig> {
+    method_names(ty)
+        .into_iter()
         .filter_map(|name| {
             let sig = num_sig(ty, name)?;
             Some(crate::members::MethodSig {
@@ -285,15 +316,10 @@ impl FnCtx<'_, '_> {
         let (Some(sig), Some(num)) = (num_sig(recv_ty, &name.name), Num::of(recv_ty)) else {
             self.check_args_loosely(args);
             let shown = self.show(recv_ty);
-            let candidates: Vec<&str> = if matches!(recv_ty, Ty::Int(_)) {
-                INT_METHODS
-            } else {
-                FLOAT_METHODS
-            }
-            .iter()
-            .copied()
-            .chain(["to_str"])
-            .collect();
+            let candidates: Vec<&str> = method_names(recv_ty)
+                .into_iter()
+                .chain(["to_str"])
+                .collect();
             // Conversions are calls named after the target type, not methods.
             let conversion = matches!(
                 name.name.as_str(),
@@ -336,7 +362,10 @@ impl FnCtx<'_, '_> {
             return self.error_expr_typed(span, sig.ret);
         };
         self.finish_call(
-            Callee::Intrinsic(Intrinsic::NumMethod(sig.method, num)),
+            Callee::Intrinsic(match sig.method {
+                NumOp::Method(m) => Intrinsic::NumMethod(m, num),
+                NumOp::Math(f) => Intrinsic::Math(f),
+            }),
             Some(Receiver::Value(recv)),
             bound,
             sig.ret,

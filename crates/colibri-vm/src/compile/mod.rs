@@ -633,6 +633,7 @@ fn keeps_hook_panics(op: &Op) -> bool {
             | Op::MulF { .. }
             | Op::DivF { .. }
             | Op::NegF { .. }
+            | Op::Math { .. }
             | Op::LtF { .. }
             | Op::LeF { .. }
             | Op::EqF { .. }

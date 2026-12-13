@@ -248,6 +248,8 @@ pub(crate) struct HostFnEntry {
     pub deprecated: Option<String>,
     /// The function never waits for anything outside the program (`Registration::no_await`).
     pub no_await: bool,
+    /// `@op(name)`: the checker compiles a call to the VM operation `name` (`Registration::op`).
+    pub op: Option<String>,
     /// Documentation lines (`/// ...`) emitted in `.cbi` output (excluded from ABI hash).
     pub doc: Option<String>,
     /// Literal default values, parallel to `sig.params`.
@@ -480,6 +482,9 @@ pub(crate) fn render(
                 line.push_str(&format!("@deprecated(\"{}\") ", escape_text(message)));
             }
         }
+        if let Some(op) = &f.op {
+            line.push_str(&format!("@op({op}) "));
+        }
         if f.positional {
             line.push_str("@positional ");
         }
@@ -644,6 +649,7 @@ mod tests {
             extra_generics: Vec::new(),
             deprecated: None,
             no_await: false,
+            op: None,
             doc: None,
             defaults,
         }
@@ -729,6 +735,7 @@ mod tests {
             extra_generics: f_plain.extra_generics.clone(),
             deprecated: f_plain.deprecated.clone(),
             no_await: f_plain.no_await,
+            op: f_plain.op.clone(),
             doc: Some("Adds something.\n\nDetails.".to_string()),
             defaults: f_plain.defaults.clone(),
         };

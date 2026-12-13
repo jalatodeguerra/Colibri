@@ -1,5 +1,7 @@
 //! Bytecode instructions ([`Op`]) and jump-slot inspection.
 
+use colibri_check::hir::MathFn;
+
 use super::Reg;
 
 /// One instruction: eight bytes (asserted below). Operands are registers (`u16`), constant
@@ -999,6 +1001,17 @@ pub enum Op {
         b: Reg,
         i: Reg,
     },
+    /// `d = f(a)` or `d = f(a, b)` of `float`s (real-time design §4): one instruction for all
+    /// nineteen math functions, whose `libm` call is out of line (`colibri_core::num::math`).
+    /// A unary function leaves `b == a`. No site lookup, no argument window, no allocation, and
+    /// it cannot fail. One instruction with a kind, as `Buf`: one more variant per function
+    /// would move the code of the interpreter loop.
+    Math {
+        f: MathFn,
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
 }
 
 /// What an [`Op::Count`] counts.
@@ -1195,6 +1208,7 @@ impl Op {
             | Op::ListGetAt { .. }
             | Op::ListSetAt { .. }
             | Op::Buf { .. }
+            | Op::Math { .. }
             | Op::MapGetAt { .. }
             | Op::MapSetAt { .. }
             | Op::SetPath { .. }

@@ -309,7 +309,7 @@ pub(crate) fn ud(op: &Op) -> Option<Ud> {
         Op::Unsupported { .. } => Ud::new(&[], &[]),
         Op::Print { r } => Ud::new(&[r], &[]),
         Op::Show { d, r } | Op::Format { d, r, .. } => Ud::new(&[r], &[d]),
-        Op::NewRange { d, a, b, .. } => Ud::new(&[a, b], &[d]),
+        Op::NewRange { d, a, b, .. } | Op::Math { d, a, b, .. } => Ud::new(&[a, b], &[d]),
         _ => return None,
     })
 }

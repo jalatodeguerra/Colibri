@@ -197,6 +197,13 @@ impl Chunk {
                 BufKind::BufSet | BufKind::BufSetN => format!("{kind:?} r{b}[r{i}] r{x}"),
                 BufKind::BufLen => format!("BufLen r{x} r{b}"),
             },
+            Op::Math { f, d, a, b } => {
+                if f.arity() == 2 {
+                    format!("Math.{} r{d} r{a} r{b}", f.name())
+                } else {
+                    format!("Math.{} r{d} r{a}", f.name())
+                }
+            }
             Op::MapGetAt { d, m, k } => format!("MapGetAt r{d} r{m}[r{k}]"),
             Op::MapSetAt { m, k, v } => format!("MapSetAt r{m}[r{k}] r{v}"),
             Op::PlaceGet { d, a, b } => format!("PlaceGet r{d} r{a} r{b}"),
