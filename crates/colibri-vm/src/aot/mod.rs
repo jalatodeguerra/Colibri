@@ -40,7 +40,6 @@ use std::rc::Rc;
 use cranelift_codegen::RelocTarget;
 use cranelift_codegen::ir::types::I64;
 use cranelift_codegen::ir::{AbiParam, ExternalName, Signature, UserFuncName};
-use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::settings::{Flags, ProbestackStrategy};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module};
@@ -167,10 +166,19 @@ pub const REQUIRED_FLAGS: [(&str, &str); 2] = [
     ("probestack_strategy", "inline"),
 ];
 
-/// The bytes of stack the run-time functions may use below a compiled frame, by default: the
-/// math wrappers are leaf functions over `libm`, and a host shim is documented to stay under
-/// this. A shim that needs more must not run on the audio thread.
-pub const RUNTIME_STACK: u64 = 16 * 1024;
+/// The bytes of stack the run-time functions may use below a compiled frame, by default.
+///
+/// Measured by painting a stack (`the_run_time_functions_use_at_most_half_their_stack_allowance`,
+/// a debug build on x86-64 Linux, whose frames are larger than a release build's): the math
+/// wrappers use at most 6.7 KiB (`sin`, `cos` and `tan` of a large argument, whose reduction has
+/// arrays on the stack), `rt_gcd` 1.3 KiB, and the shim guard 6.1 KiB when its body panics (the
+/// unwinder, the first unwind of the process the deepest). The allowance is over four times the
+/// largest, so that another system's unwinder fits too, and the test fails if anything measures
+/// over half of it. Not counted: the panic hook, which runs before the unwinder and is the
+/// embedder's (one that captures a backtrace used 23 KiB here; the plugin library's hook must not
+/// capture one on the audio thread, row 11). A host shim is documented to stay under this; one
+/// that needs more must not run on the audio thread.
+pub const RUNTIME_STACK: u64 = 32 * 1024;
 
 /// The default limit of the stack bound: a conservative audio-thread stack (`[realtime] stack`
 /// in `colibri.toml`, row 11).
@@ -195,8 +203,8 @@ impl Default for Options {
 }
 
 /// The table a `Compiled` needs, for the host's shims by name: the math wrappers, then every shim
-/// the program calls, checked against the signature the compiler used. `shim_of` is asked for
-/// each host function by `(module, name)`.
+/// the program calls, checked against the signature the compiler used and refused if null.
+/// `shim_of` is asked for each host function by its `module.name` (`host.gain`, `std.fs.read`).
 pub fn build_table(
     compiled: &Compiled,
     shim_of: &dyn Fn(&str) -> Option<colibri_rt_abi::RtShim>,
@@ -309,28 +317,37 @@ fn check_flags(flags: &Flags) -> Result<(), Error> {
 }
 
 /// Refuses a function whose machine code references anything but the compiled functions of the
-/// module: a Cranelift libcall (`floor` without SSE4.1, a probe function, `memcpy`, ...) is a
-/// symbol the object does not define, and so one the zero-undefined-symbol gate (7.4.5) rejects.
-/// The table is how compiled code reaches the runtime; nothing else may be named.
+/// module (`own`, by `FuncId`): a Cranelift libcall (`floor` without SSE4.1, a probe function,
+/// `memcpy`, ...), a function or data object the module imports, or any other symbol is one the
+/// object does not define, and so one the zero-undefined-symbol gate (7.4.5) rejects. The table is
+/// how compiled code reaches the runtime; nothing else may be named.
 fn check_symbols(
     name: &str,
-    isa: &dyn TargetIsa,
     cctx: &cranelift_codegen::Context,
+    own: &dyn Fn(FuncId) -> bool,
 ) -> Result<(), Error> {
-    let _ = isa;
     let Some(code) = cctx.compiled_code() else {
         return Err(Error::Backend(format!("{name}: no compiled code")));
     };
     for r in code.buffer.relocs() {
-        match &r.target {
-            RelocTarget::ExternalName(ExternalName::User(_)) | RelocTarget::Label(_) => {}
-            RelocTarget::ExternalName(other) => {
-                return Err(Error::Backend(format!(
-                    "{name}: the machine code references {other:?}, a symbol outside the module \
-                     (design 7.4.5: compiled code reaches the runtime only through the table)"
-                )));
+        let target = match &r.target {
+            RelocTarget::Label(_) => continue,
+            RelocTarget::ExternalName(ExternalName::User(user)) => {
+                // `cranelift-module` names a function of the module `(0, FuncId)` and a data
+                // object `(1, DataId)`.
+                let n = &cctx.func.params.user_named_funcs()[*user];
+                if n.namespace == 0 && own(FuncId::from_u32(n.index)) {
+                    continue;
+                }
+                format!("{n:?}")
             }
-        }
+            RelocTarget::ExternalName(other) => format!("{other:?}"),
+        };
+        return Err(Error::Backend(format!(
+            "{name}: the machine code references {target}, a symbol outside the compiled \
+             functions of the module (design 7.4.5: compiled code reaches the runtime only \
+             through the table)"
+        )));
     }
     Ok(())
 }
@@ -447,6 +464,8 @@ pub fn compile_with<M: Module>(
             func: id,
         });
     }
+    // The only symbols the machine code may name (`check_symbols`).
+    let own: BTreeSet<FuncId> = ids.values().copied().collect();
     // 3. Emit.
     let frontend = module.target_config();
     let mut cctx = module.make_context();
@@ -495,7 +514,7 @@ pub fn compile_with<M: Module>(
         module
             .define_function(ids[f], &mut cctx)
             .map_err(|e| Error::Backend(format!("{}: {e:?}", an.name)))?;
-        check_symbols(&an.name, module.isa(), &cctx)?;
+        check_symbols(&an.name, &cctx, &|id| own.contains(&id))?;
         let layout = cctx
             .compiled_code()
             .and_then(|c| c.buffer.frame_layout())

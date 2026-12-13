@@ -1919,9 +1919,14 @@ fn unmarked(a: int) -> int
     pub extern "C" fn halve(_io: *mut IoBlock, i: i64) -> i64 {
         i / 2
     }
-    pub extern "C" fn div_checked(io: *mut IoBlock, a: i64, b: i64) -> i64 {
+    /// A shim that writes a fault on purpose, written by hand (`rt_shim!` bodies do not see the
+    /// block).
+    ///
+    /// # Safety
+    /// `io` points to a live block (the compiled caller passes its own).
+    pub unsafe extern "C" fn div_checked(io: *mut IoBlock, a: i64, b: i64) -> i64 {
         if b == 0 {
-            // SAFETY: the compiled caller passes its live block.
+            // SAFETY: the caller's promise, above.
             unsafe { (*io).fault.code = FAULT_DIV_ZERO };
             return 0;
         }
@@ -1946,15 +1951,6 @@ fn unmarked(a: int) -> int
         let imp = |f: fn(&[CoValue]) -> Result<CoValue, HostFault>| -> HostImpl {
             Rc::new(move |_m, _f, args| f(args))
         };
-        let f = |v: &CoValue| match v {
-            CoValue::Float(f) => *f,
-            other => panic!("{other:?}"),
-        };
-        let i = |v: &CoValue| match v {
-            CoValue::Int(i) => *i,
-            other => panic!("{other:?}"),
-        };
-        let _ = (f, i);
         Setup {
             host: Some(host_env(BODY)),
             impls: vec![
@@ -2168,6 +2164,42 @@ fn a_host_function_the_compiler_cannot_call_is_refused_with_its_name_and_the_rea
     assert!(m.contains("`host.view`") && m.contains("row 8"), "{m}");
 }
 
+/// Only the standard library's `math` (interface name `std.math`, which `Vm::module`, bindings and
+/// their interfaces cannot take) is lowered by the compiler: a host module that is also called
+/// `math`, with a realtime `floor` of the same signature, is a host function like any other, called
+/// through its shim, whatever its body does.
+#[test]
+fn a_host_module_named_math_is_called_through_its_shim() {
+    extern "C" fn floor_shim(_io: *mut IoBlock, x: f64) -> f64 {
+        x + 0.5
+    }
+    let body = "@realtime fn floor(x: float) -> float\n";
+    let text = format!("{}\n{body}", header_line("math", &body_hash(body), &[]));
+    let setup = Setup {
+        host: Some(HostEnv::from_text(&text).expect("the interface parses")),
+        impls: vec![(
+            "floor",
+            Rc::new(|_m, _f, args: &[CoValue]| match args[0] {
+                CoValue::Float(x) => Ok(CoValue::Float(x + 0.5)),
+                _ => unreachable!(),
+            }),
+        )],
+        shims: vec![(
+            "floor",
+            shims::shim(floor_shim as *const (), &[ShimTy::Float], ShimTy::Float),
+        )],
+        ..Setup::default()
+    };
+    let src = "import math\n@realtime\nfn f(x: float) -> float {\n    return math.floor(x)\n}\n";
+    let mut h = Harness::build(&setup, src, &["f"]).unwrap_or_else(|e| panic!("{e}"));
+    let names: Vec<&str> = h.compiled.shims.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["math.floor"]);
+    assert_eq!(
+        h.check("f", &[Arg::Float(2.25)]),
+        Outcome::Float(2.75f64.to_bits())
+    );
+}
+
 #[test]
 fn a_table_without_the_shim_or_with_another_signature_is_refused() {
     use colibri_rt_abi::rt::TableError;
@@ -2220,6 +2252,167 @@ fn frame_of(h: &Harness, name: &str) -> u64 {
         .find(|(f, _)| *f == id)
         .unwrap_or_else(|| panic!("no frame for {name}"))
         .1
+}
+
+/// The bytes of stack that `f` uses, measured by painting a fresh stack of its own (on Unix a
+/// coroutine's stack is plain mapped memory down to its guard page) and finding the deepest byte
+/// that changed. The coroutine's own entry frames are counted too, so this is an upper bound.
+#[cfg(unix)]
+fn stack_used(f: impl FnOnce() + 'static) -> u64 {
+    use corosensei::stack::{DefaultStack, Stack};
+    use corosensei::{Coroutine, CoroutineResult, Yielder};
+    const PAINT: u8 = 0xa5;
+    // A whole number of pages: `DefaultStack` maps exactly this much under `base`, writable, with
+    // its guard page below (which `limit()` includes).
+    const SIZE: usize = 256 * 1024;
+    let stack = DefaultStack::new(SIZE).expect("a stack");
+    let base = stack.base().get();
+    let limit = base - SIZE;
+    // SAFETY: the stack is this function's, nothing runs on it yet, and all of it from `limit` to
+    // `base` is mapped and writable.
+    unsafe { std::ptr::write_bytes(limit as *mut u8, PAINT, base - limit) };
+    let mut co = Coroutine::with_stack(stack, move |_: &Yielder<(), ()>, ()| f());
+    assert!(matches!(co.resume(()), CoroutineResult::Return(())));
+    let stack = co.into_stack();
+    // SAFETY: the coroutine has finished, so the stack is this function's again, and every byte
+    // of it was painted above (or written since).
+    let bytes = unsafe { std::slice::from_raw_parts(limit as *const u8, base - limit) };
+    let untouched = bytes
+        .iter()
+        .position(|b| *b != PAINT)
+        .unwrap_or(bytes.len());
+    drop(stack);
+    (base - limit - untouched) as u64
+}
+
+/// The stack the run-time functions of the table use (design 7.4.8: the bound adds
+/// `RUNTIME_STACK` under a frame that calls the table): each math wrapper over inputs that take
+/// `libm` down its deepest paths (the large-argument reduction of `sin`, the subnormals of `pow`),
+/// `rt_gcd`, and the shim guard with a body that returns and one that panics (the unwinder; a
+/// panic hook runs on top of that and is the embedder's, row 11). The allowance is at least
+/// twice the largest, measured in a debug build, whose frames are larger than a release build's.
+#[cfg(unix)]
+#[test]
+fn the_run_time_functions_use_at_most_half_their_stack_allowance() {
+    use colibri_rt_abi::rt;
+    let mut xs: Vec<f64> = math_floats();
+    xs.extend([
+        1e22,
+        1e300,
+        -1e300,
+        2f64.powi(1000),
+        std::f64::consts::FRAC_PI_2,
+        3.0e15,
+        0.7,
+        709.7,
+        -745.1,
+        1e-310,
+    ]);
+    type Unary = extern "C" fn(f64) -> f64;
+    type Binary = extern "C" fn(f64, f64) -> f64;
+    let unary: [(&str, Unary); 20] = [
+        ("sin", rt::rt_sin),
+        ("cos", rt::rt_cos),
+        ("tan", rt::rt_tan),
+        ("asin", rt::rt_asin),
+        ("acos", rt::rt_acos),
+        ("atan", rt::rt_atan),
+        ("sinh", rt::rt_sinh),
+        ("cosh", rt::rt_cosh),
+        ("tanh", rt::rt_tanh),
+        ("exp", rt::rt_exp),
+        ("exp2", rt::rt_exp2),
+        ("ln", rt::rt_ln),
+        ("log2", rt::rt_log2),
+        ("log10", rt::rt_log10),
+        ("cbrt", rt::rt_cbrt),
+        ("trunc", rt::rt_trunc),
+        ("floor", rt::rt_floor),
+        ("ceil", rt::rt_ceil),
+        ("nearest", rt::rt_nearest),
+        ("round", rt::rt_round),
+    ];
+    let binary: [(&str, Binary); 6] = [
+        ("atan2", rt::rt_atan2),
+        ("pow", rt::rt_pow),
+        ("hypot", rt::rt_hypot),
+        ("log", rt::rt_log),
+        ("fmin", rt::rt_fmin),
+        ("fmax", rt::rt_fmax),
+    ];
+    let mut all: Vec<(&str, u64)> = Vec::new();
+    for (name, f) in unary {
+        let xs = xs.clone();
+        all.push((
+            name,
+            stack_used(move || {
+                for x in xs {
+                    std::hint::black_box(f(std::hint::black_box(x)));
+                }
+            }),
+        ));
+    }
+    for (name, f) in binary {
+        let xs = xs.clone();
+        all.push((
+            name,
+            stack_used(move || {
+                for &x in &xs {
+                    for &y in &xs {
+                        std::hint::black_box(f(std::hint::black_box(x), y));
+                    }
+                }
+            }),
+        ));
+    }
+    all.push((
+        "gcd",
+        stack_used(|| {
+            let mut io = IoBlock::empty();
+            for (a, b) in [(i64::MIN, 0), (i64::MAX, i64::MAX - 1), (12, -18)] {
+                // SAFETY: `io` is a live block, used by this coroutine only.
+                std::hint::black_box(unsafe { rt::rt_gcd(&mut io, a, b) });
+            }
+        }),
+    ));
+    all.push((
+        "guard",
+        stack_used(|| {
+            let mut io = IoBlock::empty();
+            // SAFETY: as above.
+            std::hint::black_box(unsafe { rt::guard(&mut io, 0i64, || std::hint::black_box(7)) });
+        }),
+    ));
+    all.push((
+        "guard of a panic",
+        stack_used(|| {
+            let mut io = IoBlock::empty();
+            // SAFETY: as above.
+            let r = unsafe {
+                rt::guard(&mut io, -1i64, || -> i64 {
+                    std::panic::resume_unwind(Box::new("a shim of the test"))
+                })
+            };
+            assert_eq!((r, io.fault.code), (-1, FAULT_SHIM_PANIC));
+        }),
+    ));
+    // The coroutine's entry alone, to read the numbers by.
+    let empty = stack_used(|| {});
+    let (name, most) = all
+        .iter()
+        .copied()
+        .max_by_key(|(_, n)| *n)
+        .expect("measured");
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr(),
+        "run-time stack (bytes, the coroutine's entry {empty} included): {all:?}"
+    );
+    assert!(
+        2 * most <= super::RUNTIME_STACK,
+        "`{name}` uses {most} bytes of stack, over half of RUNTIME_STACK ({})",
+        super::RUNTIME_STACK
+    );
 }
 
 #[test]
@@ -2397,7 +2590,6 @@ fn shallow(a: int) -> int {
 
 #[test]
 fn a_module_without_inline_probes_is_refused() {
-    use cranelift_module::Module;
     for flags in [
         &[
             ("enable_probestack", "false"),
@@ -2417,7 +2609,6 @@ fn a_module_without_inline_probes_is_refused() {
             panic!("compiled with {flags:?}")
         };
         assert!(m.contains("probestack"), "{m}");
-        let _ = module.isa();
     }
 }
 
@@ -2456,25 +2647,80 @@ fn big_frame_code(module: &mut JITModule, bytes: u32) -> cranelift_codegen::Cont
 
 #[test]
 fn a_frame_that_needs_a_probe_function_is_a_symbol_the_check_refuses() {
-    use cranelift_module::Module;
     // The control: with the outline strategy a large frame calls the probe function, which the
-    // object would not define (7.4.5). With the required flags the same code has no call.
-    let mut outline = module_with(&[
-        ("enable_probestack", "true"),
-        ("probestack_strategy", "outline"),
-    ]);
-    let ctx = big_frame_code(&mut outline, 64 * 1024);
-    let isa = outline.isa();
-    match super::check_symbols("big_frame", isa, &ctx) {
-        Err(Error::Backend(m)) => assert!(
-            m.contains("big_frame") && m.contains("outside the module"),
-            "{m}"
-        ),
-        other => panic!("{other:?}"),
+    // object would not define (7.4.5). Only on x86-64: Cranelift's aarch64 backend has no outline
+    // probe and panics when asked for one (`compile` refuses the flags before that). With the
+    // required flags the same code has no call, on every target.
+    if cfg!(target_arch = "x86_64") {
+        let mut outline = module_with(&[
+            ("enable_probestack", "true"),
+            ("probestack_strategy", "outline"),
+        ]);
+        let ctx = big_frame_code(&mut outline, 64 * 1024);
+        match super::check_symbols("big_frame", &ctx, &|_| true) {
+            Err(Error::Backend(m)) => assert!(
+                m.contains("big_frame") && m.contains("outside the compiled functions"),
+                "{m}"
+            ),
+            other => panic!("{other:?}"),
+        }
     }
     let mut inline = jit_module();
     let ctx = big_frame_code(&mut inline, 64 * 1024);
-    super::check_symbols("big_frame", inline.isa(), &ctx).expect("inline probes name no symbol");
+    super::check_symbols("big_frame", &ctx, &|_| true).expect("inline probes name no symbol");
+}
+
+/// The machine code of `caller`, which calls `callee`, declared in `module` with `linkage`, and
+/// the ids of the two.
+fn caller_code(
+    module: &mut JITModule,
+    linkage: cranelift_module::Linkage,
+) -> (
+    cranelift_codegen::Context,
+    cranelift_module::FuncId,
+    cranelift_module::FuncId,
+) {
+    use cranelift_codegen::ir::{InstBuilder, UserFuncName};
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+    use cranelift_module::{Linkage, Module};
+    let sig = module.make_signature();
+    let callee = module
+        .declare_function("callee", linkage, &sig)
+        .expect("declares");
+    let caller = module
+        .declare_function("caller", Linkage::Export, &sig)
+        .expect("declares");
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig;
+    ctx.func.name = UserFuncName::user(0, caller.as_u32());
+    let mut fbc = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+    let entry = b.create_block();
+    b.switch_to_block(entry);
+    let f = module.declare_func_in_func(callee, b.func);
+    b.ins().call(f, &[]);
+    b.ins().return_(&[]);
+    b.seal_all_blocks();
+    b.finalize(module.isa().frontend_config());
+    module.define_function(caller, &mut ctx).expect("defines");
+    (ctx, caller, callee)
+}
+
+/// A call of a function the module imports is a symbol the object does not define, though
+/// Cranelift names it like a function of the module: only the compiled functions pass.
+#[test]
+fn a_call_of_an_imported_function_is_a_symbol_the_check_refuses() {
+    use cranelift_module::Linkage;
+    let mut module = jit_module();
+    let (ctx, caller, callee) = caller_code(&mut module, Linkage::Import);
+    let own = |id| id == caller;
+    match super::check_symbols("caller", &ctx, &own) {
+        Err(Error::Backend(m)) => assert!(m.contains("outside the compiled functions"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    // The same call of a function that is compiled into the module passes.
+    let own = |id| id == caller || id == callee;
+    super::check_symbols("caller", &ctx, &own).expect("a call between compiled functions");
 }
 
 #[test]

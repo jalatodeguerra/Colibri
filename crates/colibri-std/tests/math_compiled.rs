@@ -72,6 +72,10 @@ const FLOATS: &[f64] = &[
     f64::INFINITY,
     f64::NEG_INFINITY,
     f64::NAN,
+    // A quiet NaN with a payload and a negative signaling one: the rounding functions keep their
+    // bits (or quiet them) the same way in both tiers.
+    f64::from_bits(0x7ff8_0000_0000_beef),
+    f64::from_bits(0xfff4_0000_0000_0002),
 ];
 
 const INTS: &[i64] = &[
@@ -276,7 +280,6 @@ fn the_math_host_functions_are_the_same_in_compiled_code_and_the_interpreter() {
     let compiled = aot::compile_with(&mut module, program, &roots, &line_of, &Options::default())
         .unwrap_or_else(|e| panic!("{e}"));
     module.finalize_definitions().expect("finalizes");
-    let _ = program;
     assert!(
         compiled.shims.is_empty(),
         "math is lowered by the compiler, not a shim"

@@ -286,9 +286,11 @@ pub fn method(m: NumMethod, num: Num, args: &[Value], none: &Value) -> Result<Va
             Ok(match m {
                 NumMethod::Abs => Value::Float(x.abs()),
                 NumMethod::Sqrt => Value::Float(x.sqrt()),
-                NumMethod::Floor => Value::Float(x.floor()),
-                NumMethod::Ceil => Value::Float(x.ceil()),
-                NumMethod::Round => Value::Float(x.round()),
+                // The `libm` crate's, as compiled code calls them (design 4): Rust's `f64::floor`
+                // is the platform's (`frintm` on aarch64 quiets a signaling NaN, `libm` keeps it).
+                NumMethod::Floor => Value::Float(libm::floor(x)),
+                NumMethod::Ceil => Value::Float(libm::ceil(x)),
+                NumMethod::Round => Value::Float(libm::round(x)),
                 NumMethod::Min => Value::Float(fmin(x, float_arg(args, 1)?)),
                 NumMethod::Max => Value::Float(fmax(x, float_arg(args, 1)?)),
                 NumMethod::Clamp => {
@@ -639,6 +641,16 @@ mod tests {
     /// The edge values every float function is run over: not-a-number, infinities, both zeros,
     /// subnormals, the neighbours of 1, exact integers, 2^52 (above it every float is an
     /// integer), halves, and ties.
+    /// NaNs by their bits: quiet and signaling, both signs, with and without a payload.
+    const NAN_BITS: [u64; 6] = [
+        0x7ff8_0000_0000_0000,
+        0xfff8_0000_0000_0000,
+        0x7ff8_0000_0000_beef,
+        0x7ff0_0000_0000_0001,
+        0xfff0_0000_0000_beef,
+        0x7ff4_0000_0000_0000,
+    ];
+
     const EDGE: &[f64] = &[
         f64::NAN,
         f64::INFINITY,
@@ -862,10 +874,33 @@ mod tests {
         }
     }
 
-    /// The rounding methods are Rust's `f64` ones (design 4: documented in the guide), and the
-    /// three exact rounding functions are the `libm` crate's bit for bit, so a compiled version
-    /// through `libm` agrees on every OS. `min` and `max` are Rust's except for the sign of a
-    /// zero (`float_min_and_max_have_a_rule_for_zeros_and_nans`).
+    /// A NaN keeps its bits through the rounding methods exactly as through the `libm` crate's
+    /// functions, which compiled code calls: a signaling NaN too, which Rust's `f64::floor`
+    /// quiets on aarch64 (`frintm`) and `libm` returns as it is.
+    #[test]
+    fn rounding_a_nan_gives_the_bits_libm_gives() {
+        type Unary = fn(f64) -> f64;
+        let rounding: [(NumMethod, Unary); 3] = [
+            (NumMethod::Floor, libm::floor),
+            (NumMethod::Ceil, libm::ceil),
+            (NumMethod::Round, libm::round),
+        ];
+        for (m, libm_fn) in rounding {
+            for bits in NAN_BITS {
+                let x = f64::from_bits(bits);
+                assert_eq!(
+                    float_method(m, &[x]).to_bits(),
+                    libm_fn(x).to_bits(),
+                    "{m:?}({bits:#x})"
+                );
+            }
+        }
+    }
+
+    /// The rounding methods are the `libm` crate's functions, which compiled code calls too, and
+    /// they are what Rust's `f64` ones are on every value but a signaling NaN (design 4:
+    /// documented in the guide). `min` and `max` are Rust's except for the sign of a zero
+    /// (`float_min_and_max_have_a_rule_for_zeros_and_nans`).
     #[test]
     fn rounding_min_and_max_follow_f64_over_edge_values() {
         type Unary = fn(f64) -> f64;

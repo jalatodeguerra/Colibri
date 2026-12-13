@@ -10,8 +10,13 @@
 //!   of (`floor`, `ceil`, `round`, `log`, `gcd`). The functions that check their arguments
 //!   (`clampf`, `clamp`, `abs`, `floor_div`, `floor_mod`, `gcd`) write the fault the interpreter's
 //!   panic stands for (design 7.4.3: `INTRINSIC`, `OVERFLOW`, `DIV_ZERO`). They are identified by
-//!   the reserved module name `std.math` (no program can declare a module with it) and checked
-//!   against the signature the standard library registers.
+//!   the interface name `std.math` and checked against the signature the standard library
+//!   registers. The name cannot be spoofed: no program declares a host module, `Vm::module` and
+//!   `#[colibri::module]` bindings refuse `std` names, a binding's `.cbi` must describe its own key,
+//!   and a second registration of a function is refused, so `std.math.floor` is `colibri-std`'s
+//!   (a host module that is also called `math` is `math`, called through shims). An embedder that
+//!   registers `std.math` itself with `Vm::std_module` stands in for the standard library and must
+//!   keep the meaning of its functions, as it must for the `@op` ones.
 //! * **Any other realtime host function** is a *shim*: a C-ABI function `extern "C" fn(io: *mut
 //!   IoBlock, params..) -> ret` that the host provides ([`colibri_rt_abi::RtShim`]) and that
 //!   compiled code calls through a slot of the table the compiler numbers from `slot::HOST` (the

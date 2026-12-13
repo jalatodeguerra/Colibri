@@ -31,3 +31,4 @@ colibri-std/src/net/turn.rs::HOOK | test | a second hook of the turn tests
 colibri-vm/src/native/driver.rs::PLAN | test | the Miri driver's plan (the module is cfg(test))
 colibri-vm/src/native/driver.rs::NESTING | test | the Miri driver's nesting count (the module is cfg(test))
 colibri-vm/src/native/driver.rs::LEFT_DESC | test | the Miri driver's descriptor address (the module is cfg(test))
+colibri-vm/src/aot/tests.rs::PROBE | test | the stack pointer the probe shim of the AOT stack test records (the module is cfg(test))

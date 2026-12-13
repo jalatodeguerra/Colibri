@@ -137,17 +137,22 @@ pub unsafe extern "C" fn rt_gcd(io: *mut IoBlock, a: i64, b: i64) -> i64 {
 /// (`aux` is 0; `fn_id` and `line` are the caller's to add, as for every fault a call makes) and
 /// returns `neutral`. A panic cannot unwind out of an `extern "C"` function, and must not unwind
 /// through the frames compiled code made; this is the one place that stops it. A null `io` only
-/// swallows the panic.
+/// swallows the panic. The panic's payload is dropped inside a second `catch_unwind`, since its
+/// destructor may panic too; a payload whose destructor panics is leaked, never unwound.
 ///
-/// Under `panic = "abort"` there is no unwinding to catch (the generated cdylib requires
-/// `panic = "unwind"` and the build gate checks it, design 7.4.7).
+/// This assumes `panic = "unwind"`: under `panic = "abort"` there is nothing to catch and a panic
+/// ends the process (the generated cdylib's profile requires `unwind`, and the build gate of row
+/// 11 checks it, design 7.4.7).
 ///
 /// # Safety
 /// `io` must be null or point to a live [`IoBlock`] that nothing else uses during the call.
 pub unsafe fn guard<R>(io: *mut IoBlock, neutral: R, f: impl FnOnce() -> R) -> R {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(r) => r,
-        Err(_) => {
+        Err(payload) => {
+            if let Err(again) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+                core::mem::forget(again);
+            }
             if !io.is_null() {
                 // SAFETY: the caller guarantees `io` is live and exclusive.
                 unsafe {
@@ -182,8 +187,9 @@ impl ShimType for () {
 /// Writes the shim of a realtime host function: a module `name` with `call`, the C-ABI function
 /// compiled code calls (`io` first, then the parameters), and `shim()`, its [`RtShim`]
 /// description for the table. The body runs in [`guard`](crate::rt::guard), so a panic is the
-/// `SHIM_PANIC` fault and `call` returns the neutral value (`Default`); a body that faults on
-/// purpose writes `(*io).fault.code` itself (the body can name `io`).
+/// `SHIM_PANIC` fault and `call` returns the neutral value (`Default`). The body is safe code (it
+/// is not inside the `unsafe` block of `call`) and does not see the block: a shim that writes a
+/// fault on purpose is written by hand (`extern "C"`, `io` first, its body in [`guard`]).
 ///
 /// ```ignore
 /// colibri_rt_abi::rt_shim! {
@@ -201,11 +207,15 @@ macro_rules! rt_shim {
             use super::*;
 
             /// The function compiled code calls.
-            pub extern "C" fn call(io: *mut $crate::IoBlock, $($p: $t),*) -> $ret {
-                // SAFETY: compiled code passes its live block, which nothing else uses during
-                // the call.
+            ///
+            /// # Safety
+            /// `io` must be null or point to a live block that nothing else uses during the call
+            /// (compiled code passes its own).
+            pub unsafe extern "C" fn call(io: *mut $crate::IoBlock, $($p: $t),*) -> $ret {
+                let body = move || -> $ret { $body };
+                // SAFETY: the caller's promise, above.
                 unsafe {
-                    $crate::rt::guard(io, <$ret as ::core::default::Default>::default(), || $body)
+                    $crate::rt::guard(io, <$ret as ::core::default::Default>::default(), body)
                 }
             }
 
@@ -214,7 +224,8 @@ macro_rules! rt_shim {
                 const PARAMS: &[$crate::ShimTy] =
                     &[$(<$t as $crate::rt::ShimType>::TY),*];
                 $crate::RtShim {
-                    ptr: call as extern "C" fn(*mut $crate::IoBlock, $($t),*) -> $ret as *const (),
+                    ptr: call as unsafe extern "C" fn(*mut $crate::IoBlock, $($t),*) -> $ret
+                        as *const (),
                     params: PARAMS,
                     ret: <$ret as $crate::rt::ShimType>::TY,
                 }
@@ -228,7 +239,8 @@ macro_rules! rt_shim {
 /// Why a table could not be built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableError {
-    /// A slot below [`slot::HOST`] was set outside what its range allows.
+    /// [`RtTableBuilder::set`] of a slot of the host range, or a shim number whose slot does not
+    /// fit a `u32`.
     Slot(u32),
     /// The host gave a shim whose signature is not the one the compiler used.
     Signature {
@@ -238,6 +250,8 @@ pub enum TableError {
     },
     /// The host has no shim for a function the program calls.
     Missing(String),
+    /// The host gave a shim whose function pointer is null.
+    Null(String),
 }
 
 impl fmt::Display for TableError {
@@ -254,9 +268,14 @@ impl fmt::Display for TableError {
             ),
             TableError::Missing(name) => write!(
                 f,
-                "no C-ABI shim for the realtime host function `{name}`: mark it \
-                 `#[colibri::export(realtime)]` or register an `RtShim`"
+                "no C-ABI shim for the realtime host function `{name}`: the host must give one \
+                 (an `RtShim`, written with `colibri_rt_abi::rt_shim!`); \
+                 `#[colibri::export(realtime)]` does not emit the shim of a binding's function \
+                 yet (row 11 of the real-time plan, with the generated plugin library)"
             ),
+            TableError::Null(name) => {
+                write!(f, "the shim of `{name}` is a null function pointer")
+            }
         }
     }
 }
@@ -387,7 +406,13 @@ impl RtTableBuilder {
                 got: show(shim.params, shim.ret),
             });
         }
-        let at = (slot::HOST + index) as usize;
+        if shim.ptr.is_null() {
+            return Err(TableError::Null(function.into()));
+        }
+        let Some(at) = slot::HOST.checked_add(index) else {
+            return Err(TableError::Slot(index));
+        };
+        let at = at as usize;
         if self.fns.len() <= at {
             self.fns.resize(at + 1, core::ptr::null());
         }
@@ -647,17 +672,66 @@ mod tests {
         );
         assert_eq!(
             s.ptr,
-            scaled::call as extern "C" fn(*mut IoBlock, f64, i64) -> f64 as *const ()
+            scaled::call as unsafe extern "C" fn(*mut IoBlock, f64, i64) -> f64 as *const ()
         );
         let mut io = IoBlock::empty();
-        assert_eq!(scaled::call(&mut io, 1.5, 4), 6.0);
+        // SAFETY: `io` is a live block, used by this thread only.
+        assert_eq!(unsafe { scaled::call(&mut io, 1.5, 4) }, 6.0);
         assert_eq!(io.fault.code, FAULT_NONE);
         assert_eq!(nothing::shim().ret, ShimTy::Unit);
         assert_eq!(bad::shim().params, &[ShimTy::Int, ShimTy::Bool][..]);
         // A panic is the fault and the neutral value, not an unwind out of `call`.
-        assert_eq!(bad::call(&mut io, 7, false), 7);
+        // SAFETY: as above.
+        assert_eq!(unsafe { bad::call(&mut io, 7, false) }, 7);
         assert_eq!(io.fault.code, FAULT_NONE);
-        assert_eq!(bad::call(&mut io, 7, true), 0);
+        // SAFETY: as above.
+        assert_eq!(unsafe { bad::call(&mut io, 7, true) }, 0);
         assert_eq!(io.fault.code, FAULT_SHIM_PANIC);
+    }
+
+    /// The payload of a panic whose destructor panics again.
+    struct Bomb;
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            std::panic::resume_unwind(Box::new("the payload's own destructor"));
+        }
+    }
+
+    /// The payload of the caught panic is dropped inside the guard too: a destructor that panics
+    /// does not unwind out of the shim (that would abort the host, or unwind into compiled code).
+    #[test]
+    fn a_payload_whose_destructor_panics_does_not_leave_the_guard() {
+        let mut io = IoBlock::empty();
+        // SAFETY: `io` is a live block, used by this thread only.
+        let r = unsafe {
+            guard(&mut io, -1i64, || -> i64 {
+                std::panic::resume_unwind(Box::new(Bomb))
+            })
+        };
+        assert_eq!(r, -1);
+        assert_eq!(io.fault.code, FAULT_SHIM_PANIC);
+    }
+
+    /// A shim with a null function pointer is refused when the table is built, never called.
+    #[test]
+    fn a_null_shim_is_refused() {
+        let s = RtShim {
+            ptr: core::ptr::null(),
+            params: &[],
+            ret: ShimTy::Unit,
+        };
+        let mut b = RtTableBuilder::new();
+        let err = b.host(0, "m.f", &s, &[], ShimTy::Unit).unwrap_err();
+        assert_eq!(err, TableError::Null("m.f".into()));
+        assert!(err.to_string().contains("null"), "{err}");
+        let ok = RtShim {
+            ptr: scaled::shim().ptr,
+            params: &[],
+            ret: ShimTy::Unit,
+        };
+        assert_eq!(
+            b.host(u32::MAX, "m.g", &ok, &[], ShimTy::Unit).unwrap_err(),
+            TableError::Slot(u32::MAX)
+        );
     }
 }

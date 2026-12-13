@@ -158,7 +158,7 @@ fn check_source_against(
         &fs,
         &mut sources,
         Entry::File(Path::new("main.colibri")),
-        &[],
+        &host.named_modules(),
         LoadOptions::default(),
     )
     .map_err(|e| format!("{}: {}", e.path, e.message))?;
