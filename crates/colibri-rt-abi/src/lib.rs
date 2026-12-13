@@ -32,7 +32,7 @@ use core::mem::{offset_of, size_of};
 
 /// The version of the [`IoBlock`] layout. Bumped on any change to a type of this crate that
 /// compiled code reads or writes. The object carries the number it was compiled against.
-pub const IOBLOCK_ABI: u32 = 2;
+pub const IOBLOCK_ABI: u32 = 3;
 
 /// `Fault::code` of a call that did not fault.
 pub const FAULT_NONE: u32 = 0;
@@ -81,6 +81,20 @@ pub const fn fault_name(code: u32) -> &'static str {
         _ => "unknown",
     }
 }
+
+/// The element kinds of a buffer, as the buffer kernels take them (`elem`). They are the numbers of
+/// `colibri_core::buf::ElemKind`, the `buf.kind.*` entries of the layout contract; the compiler
+/// refuses to compile when the two disagree. Element `i` is at `ptr + i * size`, `size` being 4,
+/// 8, 4, 8 and 1 bytes.
+pub const ELEM_F32: u32 = 0;
+/// `float` (an `f64`), see [`ELEM_F32`].
+pub const ELEM_F64: u32 = 1;
+/// `i32`, see [`ELEM_F32`].
+pub const ELEM_I32: u32 = 2;
+/// `int` (an `i64`), see [`ELEM_F32`].
+pub const ELEM_I64: u32 = 3;
+/// `u8`, see [`ELEM_F32`].
+pub const ELEM_U8: u32 = 4;
 
 /// What compiled code writes when it faults, then returns (design 6.6, 7.4.3). Code `0` means no
 /// fault. Nothing is allocated: the record is four words, and a name and a source position are
@@ -255,7 +269,7 @@ impl IoBlock {
 /// | slots | what | row |
 /// |---|---|---|
 /// | `0..64` | math and rounding wrappers, below | 7b |
-/// | `64..128` | the buffer kernels (`fill`, `copy_from`, `scale`, `add_from`) | 8 |
+/// | `64..128` | the buffer kernels (`fill`, `copy_from`, `scale`, `add_from`, `scale_from`), `64..69` | 8 |
 /// | `128..192` | the `Sync` helpers (atomics, `ParamValues`, `Ring`, `BufferSlot`) | 7c, 10 |
 /// | `192..224` | the TSan hooks (`__tsan_func_entry/exit`, `read1..8`, `write1..8`), null in production | 14 |
 /// | `224..256` | spare | |
@@ -263,7 +277,11 @@ impl IoBlock {
 ///
 /// The signatures: a unary or binary math slot is `extern "C" fn(f64[, f64]) -> f64` and cannot
 /// fail (no `io`: nothing to write); [`GCD`] is `extern "C" fn(io, i64, i64) -> i64` and may
-/// fault; a host shim is `extern "C" fn(io, args..) -> ret` for scalar arguments and results.
+/// fault; a host shim is `extern "C" fn(io, args..) -> ret` for scalar arguments and results. The
+/// buffer kernels are `extern "C" fn(io, dst, dst_len, [src, src_len,] elem, ..)` over the
+/// `(ptr, len)` of the views (see [`BUF_FILL`](slot::BUF_FILL) and [`ELEM_F32`]); they fault with
+/// `INTRINSIC` when the lengths differ, and a frozen destination is refused by the compiled caller
+/// before the call.
 /// A function that can fault writes the fault `code` (and `aux`) into `io.fault` and returns a
 /// neutral value; the compiled caller tests the code after the call and completes the record
 /// with its own `fn_id` and `line` (see `colibri-vm`, `aot`).
@@ -308,6 +326,23 @@ pub mod slot {
 
     /// The first slot of the buffer kernels (row 8), and of each range after it.
     pub const BUFFER: u32 = 64;
+    /// `fill`: `extern "C" fn(io, dst: *mut u8, len: u64, elem: u32, bits: u64)`. `bits` is the
+    /// value: an `f32` in the low 32 bits, an `f64` as it is, an integer truncated to the
+    /// element's width.
+    pub const BUF_FILL: u32 = BUFFER;
+    /// `copy_from` (a `memmove`): `extern "C" fn(io, dst: *mut u8, dst_len: u64, src: *const u8,
+    /// src_len: u64, elem: u32)`. Faults with `INTRINSIC` when the lengths differ.
+    pub const BUF_COPY: u32 = BUFFER + 1;
+    /// `scale`: `extern "C" fn(io, dst: *mut u8, len: u64, elem: u32, k: f64)`. Floating-point
+    /// elements only.
+    pub const BUF_SCALE: u32 = BUFFER + 2;
+    /// `add_from`: `extern "C" fn(io, dst: *mut u8, dst_len: u64, src: *const u8, src_len: u64,
+    /// elem: u32, k: f64)`: `dst[i] += src[i] * k`.
+    pub const BUF_ADD_FROM: u32 = BUFFER + 3;
+    /// `scale_from`: the signature of [`BUF_ADD_FROM`]: `dst[i] = src[i] * k`.
+    pub const BUF_SCALE_FROM: u32 = BUFFER + 4;
+    /// One past the last slot the buffer range uses.
+    pub const BUFFER_END: u32 = BUFFER + 5;
     pub const SYNC: u32 = 128;
     pub const TSAN: u32 = 192;
     /// The first slot of the host shims of a program.
@@ -315,7 +350,7 @@ pub mod slot {
 
     /// Every named slot, `(layout name without the `io.` prefix, number)`, in slot order; the
     /// range starts follow. The names are what the layout contract records.
-    pub const NAMED: [(&str, u32); 31] = [
+    pub const NAMED: [(&str, u32); 35] = [
         ("rt.slot.sin", SIN),
         ("rt.slot.cos", COS),
         ("rt.slot.tan", TAN),
@@ -343,7 +378,11 @@ pub mod slot {
         ("rt.slot.fmax", FMAX),
         ("rt.slot.log", LOG),
         ("rt.slot.gcd", GCD),
-        ("rt.slot.buffer", BUFFER),
+        ("rt.slot.buf_fill", BUF_FILL),
+        ("rt.slot.buf_copy", BUF_COPY),
+        ("rt.slot.buf_scale", BUF_SCALE),
+        ("rt.slot.buf_add_from", BUF_ADD_FROM),
+        ("rt.slot.buf_scale_from", BUF_SCALE_FROM),
         ("rt.slot.sync", SYNC),
         ("rt.slot.tsan", TSAN),
         ("rt.slot.host", HOST),
@@ -473,7 +512,18 @@ mod tests {
             ],
             [0, 18, 19, 22, 23, 24, 25, 26]
         );
-        assert_eq!(IOBLOCK_ABI, 2);
+        assert_eq!(
+            [
+                slot::BUF_FILL,
+                slot::BUF_COPY,
+                slot::BUF_SCALE,
+                slot::BUF_ADD_FROM,
+                slot::BUF_SCALE_FROM,
+                slot::BUFFER_END
+            ],
+            [64, 65, 66, 67, 68, 69]
+        );
+        assert_eq!(IOBLOCK_ABI, 3);
         assert_eq!(slot::name(slot::POW), Some("pow"));
         assert_eq!(slot::name(slot::HOST), None);
     }
