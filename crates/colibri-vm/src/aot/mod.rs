@@ -172,13 +172,13 @@ pub const REQUIRED_FLAGS: [(&str, &str); 2] = [
 /// a debug build on x86-64 Linux, whose frames are larger than a release build's): the math
 /// wrappers use at most 6.7 KiB (`sin`, `cos` and `tan` of a large argument, whose reduction has
 /// arrays on the stack), `rt_gcd` 1.3 KiB, and the shim guard 6.1 KiB when its body panics (the
-/// unwinder, the first unwind of the process the deepest). The allowance is over four times the
-/// largest, so that another system's unwinder fits too, and the test fails if anything measures
-/// over half of it. Not counted: the panic hook, which runs before the unwinder and is the
+/// unwinder, the first unwind of the process the deepest). On macOS (arm64, CI) the guard's
+/// unwinding of a panic measured 20.7 KiB, the largest seen: the allowance is over three times
+/// that, and the test fails if anything measures over half of it. Not counted: the panic hook, which runs before the unwinder and is the
 /// embedder's (one that captures a backtrace used 23 KiB here; the plugin library's hook must not
 /// capture one on the audio thread, row 11). A host shim is documented to stay under this; one
 /// that needs more must not run on the audio thread.
-pub const RUNTIME_STACK: u64 = 32 * 1024;
+pub const RUNTIME_STACK: u64 = 64 * 1024;
 
 /// The default limit of the stack bound: a conservative audio-thread stack (`[realtime] stack`
 /// in `colibri.toml`, row 11).
