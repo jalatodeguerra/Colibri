@@ -26,9 +26,10 @@ pub use crate::iter::IterObj;
 /// `repr(C)` (RFC 2195), so `Int(i64)` and `Float(f64)` keep their payload at offset 8 and
 /// `Bool(bool)` at offset 1. This is a contract, not an accident: the native tier
 /// (`colibri-vm`, `native/`) tests tags and moves the scalar payloads of values in memory by
-/// those offsets. It is written down, and checked at build time, in [`layout`]; `colibri-vm`
-/// checks it once more at start (`native/layout.rs`, the only probe) and compiles no inline access
-/// when that finds anything else. Reordering or adding a variant, or dropping `repr(u8)`, fails
+/// those offsets, and so will code compiled ahead of time (`crate::layout`). It is written down,
+/// and checked at build time, in [`layout`]; it is checked once more at start by the only probe
+/// (`crate::probe`), and the native tier compiles no inline access when that finds anything else.
+/// Reordering or adding a variant, or dropping `repr(u8)`, fails
 /// the build or that probe, never the program.
 #[derive(Clone, Debug)]
 #[repr(u8)]
@@ -118,8 +119,9 @@ const _: () = assert!(std::mem::size_of::<Option<Value>>() == std::mem::size_of:
 /// - nothing else is promised: not the layout of an `Rc`, of a `ListObj` or of a `Vec`.
 ///
 /// The build checks all of it that a `const` can read (the scalars: every assertion below), and
-/// the tests the rest (`every_variant_has_its_declared_tag`). `colibri-vm` probes the layout
-/// again at start before native code uses it (`native/layout.rs`).
+/// the tests the rest (`every_variant_has_its_declared_tag`). The probe (`crate::probe`) reads
+/// the layout back again at start before native code uses it, and `crate::layout` before code
+/// compiled ahead of time is run against it.
 ///
 /// The contract is that of 64-bit targets, the only ones with a native tier: on wasm32 a pointer
 /// is 4 bytes, a `Value` is 16 and `Ptr`'s payload is not a word, so the module does not exist
@@ -135,6 +137,8 @@ pub mod layout {
     pub const WORD: usize = 8;
     /// The payload of `Bool`.
     pub const BYTE: usize = 1;
+    /// The payload of `F32` and `Char` (4 bytes, 4-aligned).
+    pub const NARROW: usize = 4;
 
     pub const TAG_UNIT: u8 = 0;
     pub const TAG_BOOL: u8 = 1;
@@ -226,6 +230,22 @@ pub mod layout {
         }
     }
 
+    /// The 4 bytes at offset [`NARROW`] of an `F32` (its bits) or a `Char`.
+    ///
+    /// # Safety
+    /// `v` must be an `F32` or a `Char`.
+    #[inline]
+    pub const unsafe fn narrow(v: &Value) -> u32 {
+        // SAFETY: the caller's.
+        unsafe {
+            std::ptr::from_ref(v)
+                .cast::<u8>()
+                .add(NARROW)
+                .cast::<u32>()
+                .read()
+        }
+    }
+
     /// The byte at offset [`BYTE`] of a `Bool`.
     ///
     /// # Safety
@@ -268,6 +288,9 @@ pub mod layout {
     pub const LIST_GUARD: usize = crate::heap::guard_offsets::LIST_GUARD;
     pub const GUARD_ITERATIONS: usize = crate::heap::guard_offsets::ITERATIONS;
     pub const GUARD_PLACES: usize = crate::heap::guard_offsets::PLACES;
+    /// The bit of the word at `GUARD_ITERATIONS` (a `u32`) that says the collection is frozen;
+    /// the other bits count the iterations that hold it.
+    pub const GUARD_FROZEN: u32 = crate::heap::guard_offsets::FROZEN_MASK;
 
     /// A class object (`ClassObj`): `borrow: i32` (0 free, `n > 0` readers, -1 a writer) at
     /// [`OBJ_BORROW`], the type id (`u32`) at [`OBJ_TY`], the number of fields (`u32`) at
@@ -310,7 +333,15 @@ pub mod layout {
     /// The size of a buffer object.
     pub const BUF_SIZE: usize = crate::buf::SIZE;
 
+    /// An interface value (`DynVal`, `repr(C)`), at `Rc::as_ptr` of the `Rc` that a `Dyn` value
+    /// holds: the implementation (a `u32`) at [`DYN_IMPL_ID`] and the boxed value at [`DYN_VAL`].
+    pub const DYN_IMPL_ID: usize = std::mem::offset_of!(super::DynVal, impl_id);
+    pub const DYN_VAL: usize = std::mem::offset_of!(super::DynVal, val);
+    /// The size of an interface value's object.
+    pub const DYN_SIZE: usize = size_of::<super::DynVal>();
+
     const _: () = {
+        assert!(DYN_IMPL_ID == 0 && DYN_VAL == 8 && DYN_SIZE == 32);
         assert!(BUF_PTR == 0 && BUF_LEN == 8 && BUF_ELEM == 16 && BUF_FROZEN == 17);
         assert!(BUF_STORAGE == 24 && BUF_SIZE == 32);
         assert!(crate::heap::LIST_BODY == 0);
@@ -356,6 +387,8 @@ pub mod layout {
         assert!(tag_byte(&f) == TAG_F32 && declared_tag(&f) == TAG_F32);
         let c = Value::Char('a');
         assert!(tag_byte(&c) == TAG_CHAR && declared_tag(&c) == TAG_CHAR);
+        // SAFETY: an `F32` and a `Char` have their 4 initialised payload bytes at `NARROW`.
+        assert!(unsafe { narrow(&f) } == 1.5f32.to_bits() && unsafe { narrow(&c) } == 'a' as u32);
         // Plain scalars: nothing to drop, and a constant may not run a destructor.
         std::mem::forget((unit, yes, no, int, float, u, p, f, c));
     };
@@ -390,7 +423,12 @@ impl RangeVal {
 }
 
 /// The contents of an interface value.
+///
+/// `repr(C)`, and it is a layout contract (`value::layout`, real-time design 7.4.6): code that is
+/// compiled ahead of time reads `impl_id` (a `u32`) at offset 0 and `val` (a `Value`) at offset 8
+/// of the object that the `Rc` of a `Dyn` value points to. The size is 32.
 #[derive(Clone, Debug, PartialEq)]
+#[repr(C)]
 pub struct DynVal {
     /// The implementation (an index into the program's `impls`).
     pub impl_id: u32,

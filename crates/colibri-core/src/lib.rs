@@ -30,6 +30,8 @@ pub(crate) mod hooks;
 pub mod host;
 pub mod hostheap;
 pub(crate) mod iter;
+#[cfg(target_pointer_width = "64")]
+pub mod layout;
 pub mod leaks;
 pub(crate) mod listbody;
 pub(crate) mod listfn;
@@ -41,6 +43,8 @@ pub mod ops;
 pub mod ordered;
 pub mod pattern;
 pub mod portable;
+#[cfg(target_pointer_width = "64")]
+pub mod probe;
 pub(crate) mod protocol;
 pub mod release;
 pub(crate) mod results;
