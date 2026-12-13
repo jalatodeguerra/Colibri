@@ -14,6 +14,9 @@ struct Found {
     forms: Vec<Form>,
     has_report: bool,
     program: bool,
+    /// The `calls` and the `host_calls` of every function in the report.
+    calls: Vec<String>,
+    host_calls: Vec<String>,
 }
 
 fn check_with(src: &str, env: &HostEnv, since: Option<Since>) -> Found {
@@ -61,8 +64,18 @@ fn check_with(src: &str, env: &HostEnv, since: Option<Since>) -> Found {
         ),
         None => (Vec::new(), Vec::new()),
     };
+    let calls_of = |pick: fn(&colibri_check::realtime::FnReport) -> &Vec<String>| -> Vec<String> {
+        checked
+            .realtime
+            .iter()
+            .flat_map(|r| r.fns.iter().flat_map(|f| pick(f).clone()))
+            .collect()
+    };
+    let (calls, host_calls) = (calls_of(|f| &f.calls), calls_of(|f| &f.host_calls));
     Found {
         errors,
+        calls,
+        host_calls,
         kinds,
         forms,
         has_report: checked.realtime.is_some(),
@@ -808,6 +821,32 @@ fn a_host_method_can_be_marked() {
         None,
     );
     assert_eq!(bad.kinds, vec![Kind::CallHost], "{:?}", bad.errors);
+}
+
+#[test]
+fn the_report_names_host_calls_apart_from_the_functions_a_function_calls() {
+    let env = host(
+        "@host class Io {}\nimpl Io {\n    @realtime fn channels(self) -> int\n}\n@realtime fn peak(x: float) -> float\nfn open() -> Io\n",
+    );
+    let f = check_with(
+        "@realtime\nfn helper(x: float) -> float => peak(x)\n@realtime\nfn f(io: Io, x: float) -> float {\n    let a = io.channels()\n    return helper(x) + helper(float(a)) + peak(x)\n}\nfn main() {}\n",
+        &env,
+        None,
+    );
+    assert!(f.errors.is_empty(), "{:?}", f.errors);
+    // `helper` once, in the order of the first call, and no host function among them.
+    assert_eq!(f.calls, ["helper"]);
+    // Each host function once for each function that calls it: `peak` by both, `channels` by `f`.
+    assert_eq!(f.host_calls.len(), 3, "{:?}", f.host_calls);
+    assert!(
+        f.host_calls.iter().any(|n| n.contains("channels")),
+        "{:?}",
+        f.host_calls
+    );
+    assert_eq!(
+        f.host_calls.iter().filter(|n| n.as_str() == "peak").count(),
+        2
+    );
 }
 
 #[test]

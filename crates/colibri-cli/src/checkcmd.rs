@@ -10,12 +10,14 @@ use crate::depscmd::{self, DepFlags};
 
 /// Checks `file`, printing every diagnostic to stderr. `Err` is the exit code to stop with.
 /// With `all_modules`, a package's modules that its entry does not import are checked too
-/// (`colibri check`).
+/// (`colibri check`). With `realtime_report`, the `@realtime` report (what each such function
+/// uses, calls and is refused) is printed to stdout after the diagnostics.
 pub fn check(
     file: &Path,
     interface_files: &[PathBuf],
     all_modules: bool,
     deps: DepFlags,
+    realtime_report: bool,
 ) -> Result<(), ExitCode> {
     if is_web() {
         check_with(
@@ -23,6 +25,7 @@ pub fn check(
             interface_files,
             all_modules,
             deps,
+            realtime_report,
             &mut colibri_std::web_interface,
         )
     } else {
@@ -31,6 +34,7 @@ pub fn check(
             interface_files,
             all_modules,
             deps,
+            realtime_report,
             &mut colibri_std::interface,
         )
     }
@@ -59,6 +63,7 @@ pub fn check_with(
     interface_files: &[PathBuf],
     all_modules: bool,
     deps: DepFlags,
+    realtime_report: bool,
     std_interface: &mut dyn FnMut(&str) -> Option<colibri::Interface>,
 ) -> Result<(), ExitCode> {
     // Git dependencies are fetched and locked here, and nowhere else (the loader only reads).
@@ -68,6 +73,7 @@ pub fn check_with(
         file,
         interface_files,
         all_modules,
+        realtime_report,
         std_interface,
     )
 }
@@ -79,6 +85,7 @@ pub fn check_on(
     file: &Path,
     interface_files: &[PathBuf],
     all_modules: bool,
+    realtime_report: bool,
     std_interface: &mut dyn FnMut(&str) -> Option<colibri::Interface>,
 ) -> Result<(), ExitCode> {
     let color = io::stderr().is_terminal();
@@ -108,6 +115,9 @@ pub fn check_on(
     match colibri::check_path_lazy_on(fs, file, &config, all_modules, &names, std_interface) {
         Ok(report) => {
             eprint!("{}", report.render(color));
+            if realtime_report {
+                print!("{}", realtime_text(&report));
+            }
             let warnings = report.diagnostics.iter().filter(|d| !d.is_error()).count();
             if report.has_errors() {
                 Err(ExitCode::from(1))
@@ -120,7 +130,23 @@ pub fn check_on(
         }
         Err(e) => {
             eprint!("{}", e.render(color));
+            if realtime_report {
+                print!("{NO_REPORT}");
+            }
             Err(ExitCode::from(1))
         }
+    }
+}
+
+/// What `--realtime-report` prints for a program that does not check, or cannot be read.
+const NO_REPORT: &str = "@realtime report: none, the program has errors that stop the pass\n";
+
+/// What `--realtime-report` prints for a checked program: the report of the `@realtime` pass, or
+/// one line that says why there is none.
+fn realtime_text(report: &colibri::Report) -> String {
+    match &report.realtime {
+        Some(realtime) => realtime.render(&report.sources),
+        None if report.has_errors() => NO_REPORT.to_string(),
+        None => "@realtime report: no `@realtime` functions in this program\n".to_string(),
     }
 }

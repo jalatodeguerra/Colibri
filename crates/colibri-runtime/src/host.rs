@@ -169,7 +169,11 @@ impl Registration<'_> {
     /// objects, or whose result is not a number, a bool, a view or a host object; the rest of the
     /// promise (no allocation, no lock, an existing handle) is the host's, so mark only functions
     /// that keep it. A function that can fail (a bad argument) fails with a fault there, as an
-    /// operator does.
+    /// operator does; if it takes a [`crate::Ctx`], it uses it for nothing else (no objects,
+    /// no calls into the script, no waiting). The mark is set after the registration, so the
+    /// signature is checked when a program is loaded and when the interface is written or
+    /// verified: [`crate::Error::Registration`]. `#[colibri::export(realtime)]` sets the same
+    /// mark and checks the signature when the crate is built.
     pub fn realtime(self) -> Self {
         self.vm.set_realtime(self.index);
         self

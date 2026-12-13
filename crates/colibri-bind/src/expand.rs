@@ -15,6 +15,8 @@ use syn::{
 struct Options {
     value: Option<Span>,
     no_methods: Option<Span>,
+    /// `realtime`, for a function: `@realtime` code may call it.
+    realtime: Option<Span>,
     runtime: Option<syn::Path>,
     /// `nested`, for `#[colibri::module]` only: allows a function below the crate root.
     nested: Option<Span>,
@@ -46,6 +48,12 @@ impl Parse for Options {
                         }
                         options.no_methods = Some(word.span());
                     }
+                    "realtime" => {
+                        if options.realtime.is_some() {
+                            return Err(Error::new(word.span(), "duplicate `realtime` option"));
+                        }
+                        options.realtime = Some(word.span());
+                    }
                     "nested" => {
                         if options.nested.is_some() {
                             return Err(Error::new(word.span(), "duplicate `nested` option"));
@@ -56,7 +64,7 @@ impl Parse for Options {
                         return Err(Error::new(
                             word.span(),
                             format!(
-                                "unknown option `{other}`: the options are `value`, `no_methods` and `crate = path`"
+                                "unknown option `{other}`: the options are `value`, `no_methods`, `realtime` and `crate = path`"
                             ),
                         ));
                     }
@@ -83,7 +91,7 @@ pub fn export(args: TokenStream, item: TokenStream) -> TokenStream {
         if let Some(span) = options.nested {
             return Err(Error::new(
                 span,
-                "`nested` is for `#[colibri::module]`: `#[colibri::export]` takes `value`, `no_methods` and `crate = path`",
+                "`nested` is for `#[colibri::module]`: `#[colibri::export]` takes `value`, `no_methods`, `realtime` and `crate = path`",
             ));
         }
         let parsed: Item = syn::parse2(item)?;
@@ -95,9 +103,26 @@ pub fn export(args: TokenStream, item: TokenStream) -> TokenStream {
             private: quote!(#runtime::__private),
         };
         match parsed {
-            Item::Struct(s) => export_struct(&options, &paths, s),
-            Item::Enum(e) => export_enum(&options, &paths, e),
-            Item::Impl(i) => export_impl(&options, &paths, i),
+            Item::Struct(s) => {
+                realtime_only_for_functions(
+                    &options,
+                    "a struct",
+                    "mark its methods `#[colibri(realtime)]`",
+                )?;
+                export_struct(&options, &paths, s)
+            }
+            Item::Enum(e) => {
+                realtime_only_for_functions(&options, "an enum", "a value type is copied in and out of a call, so `@realtime` code cannot use it")?;
+                export_enum(&options, &paths, e)
+            }
+            Item::Impl(i) => {
+                realtime_only_for_functions(
+                    &options,
+                    "an `impl` block",
+                    "write `#[colibri(realtime)]` on each method that `@realtime` code may call",
+                )?;
+                export_impl(&options, &paths, i)
+            }
             Item::Fn(f) => export_fn(&options, f),
             other => Err(Error::new_spanned(
                 other,
@@ -110,8 +135,30 @@ pub fn export(args: TokenStream, item: TokenStream) -> TokenStream {
         // The item stays, so that the editor still knows it and only one error shows.
         Err(error) => {
             let error = error.to_compile_error();
-            quote!(#item_copy #error)
+            let item = without_own_attrs(item_copy);
+            quote!(#item #error)
         }
+    }
+}
+
+/// The item with the macro's own `#[colibri(...)]` attributes (on fields and methods) taken
+/// off, so that the compiler does not add "cannot find attribute `colibri`" to the error.
+fn without_own_attrs(item: TokenStream) -> TokenStream {
+    let own = |attrs: &mut Vec<syn::Attribute>| attrs.retain(|a| !a.path().is_ident("colibri"));
+    match syn::parse2::<Item>(item.clone()) {
+        Ok(Item::Struct(mut s)) => {
+            s.fields.iter_mut().for_each(|f| own(&mut f.attrs));
+            quote!(#s)
+        }
+        Ok(Item::Impl(mut i)) => {
+            for member in &mut i.items {
+                if let ImplItem::Fn(f) = member {
+                    own(&mut f.attrs);
+                }
+            }
+            quote!(#i)
+        }
+        _ => item,
     }
 }
 
@@ -123,6 +170,74 @@ fn only_value_allowed(options: &Options, what: &str) -> Result<()> {
         )),
         None => Ok(()),
     }
+}
+
+/// `realtime` marks a function; a method is marked `#[colibri(realtime)]` inside its `impl` block.
+fn realtime_only_for_functions(options: &Options, what: &str, hint: &str) -> Result<()> {
+    match options.realtime {
+        Some(span) => Err(Error::new(
+            span,
+            format!("`realtime` is for a function, not for {what}: {hint}"),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// A realtime function takes no `Ctx`: through it a call can make host objects (a fresh object
+/// that a `Handle` result would hide), call into scripts or wait (`run_async`), and compiled
+/// `@realtime` code has no `Vm` to hand one over (real-time design 6.2, 8.3).
+fn realtime_without_ctx(e: &Exported, realtime: bool) -> Result<()> {
+    match &e.ctx {
+        Some((_, ty)) if realtime => Err(Error::new_spanned(
+            ty,
+            format!(
+                "`{}` is `realtime` and takes a `Ctx`: through it a call can make objects, call into scripts or wait, which `@realtime` code must not do; take what it needs as parameters, and fail with a panic",
+                e.name
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The `#[colibri(realtime)]` attribute of a method of an exported `impl`, removed from the
+/// attributes (the compiler would not know it). Whether it was there.
+fn take_method_attrs(attrs: &mut Vec<syn::Attribute>) -> Result<Option<Span>> {
+    let mut realtime = None;
+    let mut kept = Vec::with_capacity(attrs.len());
+    for attr in attrs.drain(..) {
+        if !attr.path().is_ident("colibri") {
+            kept.push(attr);
+            continue;
+        }
+        let expected = "expected `#[colibri(realtime)]`";
+        let syn::Meta::List(list) = &attr.meta else {
+            return Err(Error::new_spanned(&attr, expected));
+        };
+        // The first word names the option; what follows it (`= value`, a list) is not ours.
+        let (word, rest) = (|input: ParseStream| -> Result<(Ident, TokenStream)> {
+            Ok((input.parse()?, input.parse()?))
+        })
+        .parse2(list.tokens.clone())
+        .map_err(|_| Error::new_spanned(&attr, expected))?;
+        if word != "realtime" {
+            return Err(Error::new_spanned(
+                &word,
+                format!("unknown `#[colibri(...)]` option `{word}` on a method: {expected}"),
+            ));
+        }
+        if !rest.is_empty() {
+            return Err(Error::new_spanned(&attr, expected));
+        }
+        if realtime.is_some() {
+            return Err(Error::new_spanned(
+                &attr,
+                "duplicate `#[colibri(realtime)]` attribute",
+            ));
+        }
+        realtime = Some(attr.span());
+    }
+    *attrs = kept;
+    Ok(realtime)
 }
 
 fn no_generics(generics: &syn::Generics, what: &str) -> Result<()> {
@@ -1087,7 +1202,7 @@ impl Exported {
     }
 }
 
-fn export_impl(options: &Options, paths: &Paths, item: ItemImpl) -> Result<TokenStream> {
+fn export_impl(options: &Options, paths: &Paths, mut item: ItemImpl) -> Result<TokenStream> {
     only_value_allowed(options, "an `impl` block")?;
     if let Some(span) = options.no_methods {
         return Err(Error::new(
@@ -1103,16 +1218,39 @@ fn export_impl(options: &Options, paths: &Paths, item: ItemImpl) -> Result<Token
         ));
     }
     no_generics(&item.generics, "an exported `impl` block")?;
+    // `#[colibri(realtime)]` is ours: it is read here and does not stay on the method.
+    let mut marks = Vec::new();
+    for member in &mut item.items {
+        if let ImplItem::Fn(f) = member {
+            marks.push(take_method_attrs(&mut f.attrs)?);
+        }
+    }
     let self_ty = &item.self_ty;
     let mut describe = Vec::new();
+    let mut marks = marks.into_iter();
     for member in &item.items {
         let ImplItem::Fn(f) = member else {
             continue;
         };
+        let realtime = marks.next().flatten();
         if !matches!(f.vis, Visibility::Public(_)) {
+            if let Some(span) = realtime {
+                return Err(Error::new(
+                    span,
+                    format!(
+                        "`{}` is not `pub`, so it is not exported: `realtime` marks an exported method",
+                        f.sig.ident
+                    ),
+                ));
+            }
             continue;
         }
-        describe.push(describe_member(paths, f, options.runtime.as_ref())?);
+        describe.push(describe_member(
+            paths,
+            f,
+            options.runtime.as_ref(),
+            realtime.is_some(),
+        )?);
     }
     Ok(quote! {
         #item
@@ -1125,12 +1263,28 @@ fn export_impl(options: &Options, paths: &Paths, item: ItemImpl) -> Result<Token
     })
 }
 
+/// What a `realtime` export is checked against, as statements the compiler checks and never runs:
+/// each parameter must be a `RealtimeParam` and the result a `RealtimeResult` (real-time
+/// design 6.2). The error is the compiler's, at the type, with the trait's message.
+fn realtime_checks(private: &TokenStream, params: &[&TokenStream], sig: &Signature) -> TokenStream {
+    let result = match &sig.output {
+        syn::ReturnType::Default => quote!(()),
+        syn::ReturnType::Type(_, ty) => quote_spanned!(ty.span()=> #ty),
+    };
+    quote! {
+        #(let _ = #private::realtime_param::<#params>;)*
+        let _ = #private::realtime_result::<#result>;
+    }
+}
+
 fn describe_member(
     paths: &Paths,
     f: &ImplItemFn,
     runtime: Option<&syn::Path>,
+    realtime: bool,
 ) -> Result<TokenStream> {
     let e = analyse(&f.sig, true, runtime)?;
+    realtime_without_ctx(&e, realtime)?;
     let cfgs: Vec<&syn::Attribute> = f
         .attrs
         .iter()
@@ -1150,8 +1304,34 @@ fn describe_member(
     let args: Vec<&TokenStream> = lowered.iter().map(|l| &l.arg).collect();
     let ctx_param = e.ctx.as_ref().map(|(n, t)| quote!(#n: #t,));
     let ctx_arg = e.ctx.as_ref().map(|(n, _)| quote!(#n,));
+    let doc_chain = if realtime {
+        quote!(.realtime() #doc_chain)
+    } else {
+        doc_chain.unwrap_or_default()
+    };
+    // The compile-time check of a realtime method, and the refusal of one on a value type.
+    let realtime_check = realtime.then(|| {
+        let private = &paths.private;
+        let checks = realtime_checks(private, &types, &f.sig);
+        let on_value = quote_spanned! {f.sig.ident.span()=>
+            const {
+                ::core::assert!(
+                    !<Self as #private::ExportTarget>::IS_VALUE,
+                    "`realtime` methods are for a host class: a method or static function of a value type cannot be `realtime` for now (a value is copied in and out of a call); mark a free function `#[colibri::export(realtime)]` instead"
+                );
+            }
+        };
+        quote! {
+            #(#cfgs)*
+            {
+                #on_value
+                #checks
+            }
+        }
+    });
     Ok(match e.receiver {
         None => quote! {
+            #realtime_check
             #(#cfgs)*
             d.static_fn(#name, [#(#names),*], |#ctx_param #(#pats: #types),*| {
                 Self::#ident(#ctx_arg #(#args),*)
@@ -1185,6 +1365,7 @@ fn describe_member(
             });
             quote! {
                 #refuse_on_value
+                #realtime_check
                 #(#cfgs)*
                 d.#method(#name, [#(#names),*], |#ctx_param __colibri_this: #this_ty, #(#pats: #types),*| {
                     Self::#ident(__colibri_this, #ctx_arg #(#args),*)
@@ -1221,6 +1402,7 @@ fn export_fn(options: &Options, item: ItemFn) -> Result<TokenStream> {
         return Err(Error::new(span, "`no_methods` is for a host class"));
     }
     let e = analyse(&item.sig, false, options.runtime.as_ref())?;
+    realtime_without_ctx(&e, options.realtime.is_some())?;
     let name = &e.name;
     let ident = &e.ident;
     let vis = &item.vis;
@@ -1256,18 +1438,64 @@ fn export_fn(options: &Options, item: ItemFn) -> Result<TokenStream> {
             use super::*;
         )
     });
-    let (reg_call, exp_call) = match extract_doc(&item.attrs) {
-        Some(doc) => (
-            quote!(#runtime::__private::register_exported(vm, #name, [#(#names),*], #callee).map(|r| r.doc(#doc))),
-            quote!(#runtime::__private::register_exported_in_doc(module, #name, [#(#names),*], #callee, #doc)),
-        ),
-        None => (
-            quote!(#runtime::__private::register_exported(vm, #name, [#(#names),*], #callee)),
-            quote!(#runtime::__private::register_exported_in(module, #name, [#(#names),*], #callee)),
-        ),
+    let doc = extract_doc(&item.attrs);
+    let realtime = options.realtime.is_some();
+    let mark = realtime.then(|| quote!(.realtime()));
+    let reg_call = match &doc {
+        Some(doc) => {
+            quote!(#runtime::__private::register_exported(vm, #name, [#(#names),*], #callee).map(|r| r.doc(#doc)#mark))
+        }
+        None if realtime => {
+            quote!(#runtime::__private::register_exported(vm, #name, [#(#names),*], #callee).map(|r| r.realtime()))
+        }
+        None => quote!(#runtime::__private::register_exported(vm, #name, [#(#names),*], #callee)),
     };
+    let exp_call = match &doc {
+        Some(doc) if !realtime => {
+            quote!(#runtime::__private::register_exported_in_doc(module, #name, [#(#names),*], #callee, #doc))
+        }
+        None if !realtime => {
+            quote!(#runtime::__private::register_exported_in(module, #name, [#(#names),*], #callee))
+        }
+        _ => {
+            let doc = match &doc {
+                Some(doc) => quote!(::core::option::Option::Some(#doc)),
+                None => quote!(::core::option::Option::None),
+            };
+            quote!(#runtime::__private::register_exported_in_marked(module, #name, [#(#names),*], #callee, #doc, true))
+        }
+    };
+    // A realtime function is checked where it is written: the compiler refuses a parameter or
+    // a result that `@realtime` code could not pass or take (real-time design 6.2).
+    let realtime_check = realtime.then(|| {
+        let runtime = match &options.runtime {
+            Some(path) => quote!(#path),
+            None => quote!(::colibri_runtime),
+        };
+        let private = quote!(#runtime::__private);
+        let lowered = e
+            .params
+            .iter()
+            .map(|(n, t)| {
+                lower(
+                    &Paths {
+                        private: private.clone(),
+                    },
+                    n,
+                    t,
+                )
+            })
+            .collect::<Result<Vec<_>>>();
+        lowered.map(|lowered| {
+            let types: Vec<&TokenStream> = lowered.iter().map(|l| &l.ty).collect();
+            let checks = realtime_checks(&private, &types, &item.sig);
+            quote!(const _: () = { #checks };)
+        })
+    });
+    let realtime_check = realtime_check.transpose()?;
     Ok(quote! {
         #item
+        #realtime_check
         #[allow(non_camel_case_types, dead_code)]
         #vis mod #module {
             #imports
@@ -1295,7 +1523,11 @@ pub fn module(args: TokenStream, item: TokenStream) -> TokenStream {
     let parsed = Options::parse.parse2(args);
     let item_copy = item.clone();
     let result = parsed.and_then(|options| {
-        for (span, word) in [(options.value, "value"), (options.no_methods, "no_methods")] {
+        for (span, word) in [
+            (options.value, "value"),
+            (options.no_methods, "no_methods"),
+            (options.realtime, "realtime"),
+        ] {
             if let Some(span) = span {
                 return Err(Error::new(
                     span,
@@ -2270,5 +2502,150 @@ mod tests {
             error_of("", "pub struct HostObj { #[colibri(default = 1)] x: i64 }")
                 .contains("not supported on fields of a host class")
         );
+    }
+
+    #[test]
+    fn realtime_marks_a_function_and_checks_its_signature() {
+        let out = run("realtime", "pub fn gain(x: f64, h: &Meter) -> f64 { x }");
+        assert!(!out.contains("compile_error"), "{out}");
+        // The mark is the registration's, in both ways to register.
+        assert!(out.contains("r . realtime ()"), "{out}");
+        assert!(out.contains("register_exported_in_marked"), "{out}");
+        // Every parameter and the result is checked by the compiler, never run.
+        assert!(out.contains("realtime_param :: < f64 >"), "{out}");
+        assert!(
+            out.contains("realtime_param :: < < Meter as :: colibri_runtime :: __private :: RefParam > :: Owned >"),
+            "{out}"
+        );
+        assert!(out.contains("realtime_result :: < f64 >"), "{out}");
+        // A function without the option has none of it.
+        let plain = run("", "pub fn gain(x: f64) -> f64 { x }");
+        assert!(!plain.contains("realtime"), "{plain}");
+    }
+
+    #[test]
+    fn realtime_is_for_functions_and_methods_only() {
+        let out = error_of("realtime", "pub struct Meter;");
+        assert!(
+            out.contains("`realtime` is for a function, not for a struct"),
+            "{out}"
+        );
+        let out = error_of("value, realtime", "pub struct P { pub x: f32 }");
+        assert!(
+            out.contains("`realtime` is for a function, not for a struct"),
+            "{out}"
+        );
+        let out = error_of("realtime", "enum Dir { North }");
+        assert!(out.contains("not for an enum"), "{out}");
+        let out = error_of(
+            "realtime",
+            "impl Meter { pub fn level(&self) -> f64 { 0.0 } }",
+        );
+        assert!(out.contains("not for an `impl` block"), "{out}");
+        assert!(out.contains("#[colibri(realtime)]"), "{out}");
+        let out = module(
+            "realtime".parse().unwrap(),
+            "fn m(m: &mut colibri::Module<'_>) -> Result<(), colibri::Error> { Ok(()) }"
+                .parse()
+                .unwrap(),
+        )
+        .to_string();
+        assert!(
+            out.contains("`realtime` is for `#[colibri::export]`"),
+            "{out}"
+        );
+        let out = error_of("realtime, realtime", "pub fn f() {}");
+        assert!(out.contains("duplicate `realtime` option"), "{out}");
+    }
+
+    #[test]
+    fn a_method_is_marked_with_colibri_realtime_and_the_attribute_does_not_stay() {
+        let out = run(
+            "",
+            "impl Meter { #[colibri(realtime)] pub fn level(&self) -> f64 { 0.0 } pub fn label(&self) -> String { String::new() } }",
+        );
+        assert!(!out.contains("compile_error"), "{out}");
+        // The attribute is the macro's own: left on the method, rustc would not know it.
+        assert!(!out.contains("# [colibri (realtime)]"), "{out}");
+        assert!(out.contains(". realtime ()"), "{out}");
+        // Only the marked method is checked and marked: one mark, one result check.
+        assert_eq!(out.matches(". realtime ()").count(), 1, "{out}");
+        assert_eq!(out.matches("realtime_result ::").count(), 1, "{out}");
+        assert!(out.contains("realtime_result :: < f64 >"), "{out}");
+        // A marked method of a value type is refused when the program is built.
+        assert!(out.contains("IS_VALUE"), "{out}");
+    }
+
+    #[test]
+    fn the_item_kept_next_to_an_error_loses_the_macros_own_attributes() {
+        // Left on, they would add "cannot find attribute `colibri`" to the one error.
+        let out = error_of(
+            "",
+            "impl Meter { #[colibri(realtime)] fn private(&self) {} }",
+        );
+        assert!(!out.contains("# [colibri (realtime)]"), "{out}");
+        assert!(out.contains("fn private"), "{out}");
+        let out = error_of(
+            "",
+            "pub struct P { #[colibri(default = 1)] pub x: i64, pub y: Vec<&str> }",
+        );
+        assert!(!out.contains("# [colibri (default"), "{out}");
+        assert!(out.contains("pub struct P"), "{out}");
+    }
+
+    #[test]
+    fn a_realtime_function_or_method_takes_no_ctx() {
+        // Through a `Ctx` a call could make a fresh object and return its `Handle`, or wait.
+        let out = error_of(
+            "realtime",
+            "pub fn make(cx: &mut colibri::Ctx<'_>, x: f64) -> Handle<Meter> { todo!() }",
+        );
+        assert!(
+            out.contains("`make` is `realtime` and takes a `Ctx`"),
+            "{out}"
+        );
+        let out = error_of(
+            "",
+            "impl Meter { #[colibri(realtime)] pub fn level(&self, cx: &mut Ctx<'_>) -> f64 { 0.0 } }",
+        );
+        assert!(
+            out.contains("`level` is `realtime` and takes a `Ctx`"),
+            "{out}"
+        );
+        // Without the mark a `Ctx` is fine.
+        let out = run(
+            "",
+            "pub fn make(cx: &mut colibri::Ctx<'_>, x: f64) -> f64 { x }",
+        );
+        assert!(!out.contains("compile_error"), "{out}");
+        let out = run(
+            "",
+            "impl Meter { pub fn level(&self, cx: &mut Ctx<'_>) -> f64 { 0.0 } }",
+        );
+        assert!(!out.contains("compile_error"), "{out}");
+    }
+
+    #[test]
+    fn a_method_attribute_must_be_realtime_and_on_an_exported_method() {
+        let out = error_of(
+            "",
+            "impl Meter { #[colibri(default = 1)] pub fn f(&self) {} }",
+        );
+        assert!(
+            out.contains("unknown `#[colibri(...)]` option `default` on a method"),
+            "{out}"
+        );
+        let out = error_of("", "impl Meter { #[colibri] pub fn f(&self) {} }");
+        assert!(out.contains("expected `#[colibri(realtime)]`"), "{out}");
+        let out = error_of(
+            "",
+            "impl Meter { #[colibri(realtime)] #[colibri(realtime)] pub fn f(&self) {} }",
+        );
+        assert!(out.contains("duplicate `#[colibri(realtime)]`"), "{out}");
+        let out = error_of(
+            "",
+            "impl Meter { #[colibri(realtime)] fn private(&self) {} }",
+        );
+        assert!(out.contains("is not `pub`, so it is not exported"), "{out}");
     }
 }

@@ -327,7 +327,12 @@ fn render_methods(
                 None => params.push(format!("{n}: {ty}")),
             }
         }
-        body.push_str(&format!("    fn {}({})", m.name, params.join(", ")));
+        let realtime = if m.realtime { "@realtime " } else { "" };
+        body.push_str(&format!(
+            "    {realtime}fn {}({})",
+            m.name,
+            params.join(", ")
+        ));
         if m.sig.ret != TypeDesc::Unit {
             body.push_str(&format!(" -> {}", reg.spelled(scope, module, &m.sig.ret)));
         }

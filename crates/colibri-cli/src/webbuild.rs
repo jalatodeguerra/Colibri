@@ -174,7 +174,14 @@ fn try_build(options: &Options<'_>) -> Result<(), ExitCode> {
     let wasm = runner_wasm(options.runner).map_err(fail)?;
     depscmd::prepare(path, options.deps)?;
     let recorder = RecordingFs::new(&colibri::DiskFs);
-    crate::checkcmd::check_on(&recorder, path, &[], false, &mut colibri_std::web_interface)?;
+    crate::checkcmd::check_on(
+        &recorder,
+        path,
+        &[],
+        false,
+        false,
+        &mut colibri_std::web_interface,
+    )?;
     let reads = recorder.into_files();
     let out = match options.out {
         Some(out) => out.to_path_buf(),

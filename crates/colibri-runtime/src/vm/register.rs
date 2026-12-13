@@ -1078,6 +1078,41 @@ impl Vm {
         iface::render(&self.registry, &self.host_fns, &self.host_consts, module)
     }
 
+    /// Refuses a function or method marked realtime whose signature `@realtime` code could not
+    /// call (real-time design 6.2: numbers, bools, buffers, views and host objects in; a number,
+    /// a bool, a view or a host object out). `module` limits the check to one module. The marks
+    /// are set after the function is registered, so the check runs when the program is loaded
+    /// and when an interface is written, not at the registration.
+    pub(super) fn check_realtime_marks(&self, module: Option<&str>) -> Result<(), Error> {
+        let mine = |m: &str| module.is_none_or(|only| only == m);
+        let refuse = |name: String, problem: String| Error::Registration {
+            message: format!(
+                "it is marked realtime but {problem}: a realtime function takes numbers, bools, buffers, views and host objects, and returns a number, a bool, a view or a host object that already exists"
+            ),
+            name,
+        };
+        for f in self
+            .host_fns
+            .iter()
+            .filter(|f| f.realtime && mine(&f.module))
+        {
+            if let Some(problem) = f.sig.realtime_problem() {
+                return Err(refuse(f.name.clone(), problem));
+            }
+        }
+        for c in &self.registry.classes {
+            if !mine(c.module.as_deref().unwrap_or(DEFAULT_MODULE)) {
+                continue;
+            }
+            for m in c.methods.iter().filter(|m| m.realtime) {
+                if let Some(problem) = m.sig.realtime_problem() {
+                    return Err(refuse(format!("{}.{}", c.name, m.name), problem));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The canonical interface (`.cbi`) text of what the host registered: the text the checker
     /// reads, and what [`Vm::write_interface`] writes.
     pub fn interface_text(&self) -> String {
@@ -1093,12 +1128,14 @@ impl Vm {
     /// Writes the interface text to `path` unless the file already holds exactly that, so a
     /// build that regenerates it does not touch an unchanged file. Whether it wrote.
     pub fn write_interface(&self, path: impl AsRef<Path>) -> Result<bool, Error> {
+        self.check_realtime_marks(None)?;
         iface::write_if_changed(path.as_ref(), &self.interface_text())
     }
 
     /// Checks that the file at `path` is the interface of what the host registered, for a CI
     /// check that a committed `.cbi` is current: [`Error::InterfaceMismatch`] when it is not.
     pub fn verify_interface(&self, path: impl AsRef<Path>) -> Result<(), Error> {
+        self.check_realtime_marks(None)?;
         self.verify_text(path.as_ref(), &self.rendered())
     }
 
@@ -1357,12 +1394,14 @@ impl HostModule<'_> {
 
     /// Writes this module's interface to `path` unless it already holds exactly that.
     pub fn write_interface(&self, path: impl AsRef<Path>) -> Result<bool, Error> {
+        self.vm.check_realtime_marks(Some(&self.name))?;
         iface::write_if_changed(path.as_ref(), &self.interface_text())
     }
 
     /// Checks that the file at `path` is this module's interface (see
     /// [`Vm::verify_interface`]).
     pub fn verify_interface(&self, path: impl AsRef<Path>) -> Result<(), Error> {
+        self.vm.check_realtime_marks(Some(&self.name))?;
         self.vm
             .verify_text(path.as_ref(), &self.vm.rendered_module(&self.name))
     }

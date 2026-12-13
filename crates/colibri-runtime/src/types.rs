@@ -259,6 +259,46 @@ pub struct SigDesc {
     pub ret: TypeDesc,
 }
 
+impl SigDesc {
+    /// What a `@realtime` host function or method of this signature may not have (real-time
+    /// design 6.2): it takes numbers, bools, buffers, views and host objects, and returns a
+    /// number, a bool, nothing, a view or a host object. Anything else is made (and freed) by
+    /// the call, whatever the host promises. The checker applies the same rule to the call
+    /// (`colibri_check::realtime`); this is the check of the registration itself.
+    pub(crate) fn realtime_problem(&self) -> Option<String> {
+        use TypeDesc as T;
+        let number = |t: &TypeDesc| {
+            matches!(
+                t,
+                T::Bool
+                    | T::Int
+                    | T::I8
+                    | T::I16
+                    | T::I32
+                    | T::U8
+                    | T::U16
+                    | T::U32
+                    | T::U64
+                    | T::Float
+                    | T::F32
+            )
+        };
+        for p in &self.params {
+            if !(number(p) || matches!(p, T::Buffer(_) | T::Slice(_) | T::SliceMut(_) | T::Host(_)))
+            {
+                return Some(format!("takes a `{p}`"));
+            }
+        }
+        let r = &self.ret;
+        (!(number(r)
+            || matches!(
+                r,
+                T::Unit | T::Never | T::Slice(_) | T::SliceMut(_) | T::Host(_)
+            )))
+        .then(|| format!("returns a `{r}`"))
+    }
+}
+
 /// The payload of a variant in a host-declared `enum`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VariantPayloadDesc {
@@ -1475,6 +1515,8 @@ pub(crate) struct MethodEntry {
     pub raw: RawHostFn,
     /// Never suspends its caller (`TypeBuilder::no_await`).
     pub no_await: bool,
+    /// `@realtime`: `@realtime` code may call the method (`TypeBuilder::realtime`).
+    pub realtime: bool,
     /// Documentation lines (`/// ...`) emitted in `.cbi` output (excluded from ABI hash).
     pub doc: Option<String>,
     /// Literal default values, parallel to `params`.
