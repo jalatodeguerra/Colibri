@@ -11,6 +11,9 @@ use crate::render::render_diagnostics;
 pub struct Report {
     pub sources: SourceMap,
     pub diagnostics: Vec<Diagnostic>,
+    /// What the `@realtime` pass found, for a program that has `@realtime` code and no other
+    /// error (`colibri check --realtime-report`).
+    pub realtime: Option<colibri_check::realtime::Report>,
 }
 
 impl Report {

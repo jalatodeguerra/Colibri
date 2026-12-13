@@ -696,6 +696,7 @@ impl Rewrite<'_> {
             body: Rc::new(body),
             type_params: 0,
             host: None,
+            realtime: false,
         });
         // The descriptors are computed where the value is made, into locals of a block around the
         // closure, which copies them.

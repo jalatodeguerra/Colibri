@@ -223,6 +223,8 @@ pub use colibri_check::package::{
     sync as sync_dependencies,
 };
 pub use colibri_check::package::{is_package_name, not_a_script, not_a_script_plainly};
+/// The `@realtime` pass: its forms, refusals and the report `colibri check --realtime-report` prints.
+pub use colibri_check::realtime;
 pub use colibri_core::clock::{Clock, SystemClock};
 pub use colibri_core::external::CancelToken;
 #[doc(hidden)]
@@ -507,6 +509,7 @@ pub fn check_sources_with(files: &[(&str, &str)], config: &CheckConfig) -> Repor
         return Report {
             sources: SourceMap::new(),
             diagnostics: Vec::new(),
+            realtime: None,
         };
     };
     let mut fs = MemoryFs::new();
@@ -520,6 +523,7 @@ pub fn check_sources_with(files: &[(&str, &str)], config: &CheckConfig) -> Repor
         Report {
             sources,
             diagnostics: vec![Diagnostic::error(e.to_string(), Span::new(file, 0, 0))],
+            realtime: None,
         }
     })
 }
@@ -791,21 +795,22 @@ fn check_entry_lazy(
         }
     }
     // A tree with syntax errors would only produce follow-on errors.
+    let mut realtime = None;
     if !loaded.has_errors() && !binding_error {
         // The loader's own warnings (an unknown `allow-ffi` name) stay.
-        diagnostics.extend(
-            colibri_check::check_modules(
-                &loaded.inputs(),
-                &loaded.packages,
-                &env,
-                config.stack_budget,
-            )
-            .diagnostics,
+        let checked = colibri_check::check_modules(
+            &loaded.inputs(),
+            &loaded.packages,
+            &env,
+            config.stack_budget,
         );
+        diagnostics.extend(checked.diagnostics);
+        realtime = checked.realtime;
     }
     Ok(Report {
         sources,
         diagnostics,
+        realtime,
     })
 }
 

@@ -50,7 +50,14 @@ impl<'a> Checker<'a> {
             .iter()
             .map(|f| f.generics.iter().map(|g| g.id).collect())
             .collect();
-        let diags = crate::tydesc::run(&mut program, generics);
+        let mut diags = crate::tydesc::run(&mut program, generics);
+        // The `@realtime` allow-list runs on the finished program, and only for a program that
+        // asked for it.
+        if diags.is_empty() && self.realtime_seen {
+            let report = crate::realtime::run(&program, self.realtime_since);
+            diags = report.diagnostics();
+            self.realtime_report = Some(report);
+        }
         if diags.is_empty() {
             Some(program)
         } else {
@@ -87,6 +94,7 @@ impl<'a> Checker<'a> {
                                 .unwrap_or(false),
                             requires: h.requires.clone(),
                             ext: self.host_ext.get(&h.id.0).cloned(),
+                            realtime: f.realtime,
                         },
                     ));
                     Rc::new(host_stub_body(f))
@@ -103,6 +111,7 @@ impl<'a> Checker<'a> {
                 body,
                 type_params: f.generics.len() as u32,
                 host: f.host.as_ref().map(|h| h.id),
+                realtime: f.realtime && f.host.is_none(),
             });
         }
         host_fns.sort_by_key(|(id, _)| id.0);

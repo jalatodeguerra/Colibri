@@ -342,6 +342,7 @@ impl Vm {
         Report {
             sources: (*self.sources).clone(),
             diagnostics: self.warnings.clone(),
+            realtime: None,
         }
         .render(color)
     }

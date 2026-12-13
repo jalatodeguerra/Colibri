@@ -119,6 +119,8 @@ pub(crate) struct FnInfo<'a> {
     pub module: ModId,
     /// Marked `pub` (exported from its package). Host functions are.
     pub public: bool,
+    /// Written `@realtime` (real-time design §6.1). For a host function, the interface says so.
+    pub realtime: bool,
 }
 
 impl FnInfo<'_> {
@@ -157,6 +159,9 @@ pub struct Checked {
     pub program: Option<Program>,
     /// Errors and warnings, ordered by position.
     pub diagnostics: Vec<Diagnostic>,
+    /// What the `@realtime` pass found, for a program that has a `@realtime` function or
+    /// interface method and no other error; `None` for every other program.
+    pub realtime: Option<crate::realtime::Report>,
 }
 
 /// The names of the types of the standard `vec` module, for the hints that lead a program that
@@ -327,6 +332,12 @@ pub(crate) struct Checker<'a> {
     pub(crate) deprecated: HashMap<crate::deprecated::DeprKey, crate::deprecated::Deprecation>,
     /// The items whose code is being collected or checked, innermost last.
     pub(crate) depr_ctx: Vec<crate::deprecated::DeprKey>,
+    /// Whether the program wrote `@realtime` anywhere (the pass runs only then).
+    pub(crate) realtime_seen: bool,
+    /// The milestone the `@realtime` pass admits.
+    realtime_since: crate::realtime::Since,
+    /// The report of the `@realtime` pass.
+    realtime_report: Option<crate::realtime::Report>,
     /// While positive, uses of deprecated items are not reported.
     pub(crate) depr_mute: u32,
 }
@@ -563,6 +574,9 @@ impl<'a> Checker<'a> {
             stack_budget,
             deprecated: HashMap::new(),
             depr_ctx: Vec::new(),
+            realtime_seen: false,
+            realtime_since: crate::realtime::COMPILED_SINCE,
+            realtime_report: None,
             depr_mute: 0,
         }
     }
@@ -575,6 +589,12 @@ impl<'a> Checker<'a> {
     /// Initialises the entry file's values in dependency order even when it is a script.
     pub fn dependency_order(mut self, yes: bool) -> Self {
         self.dependency_order = yes;
+        self
+    }
+
+    /// The milestone whose forms `@realtime` code may use (see [`crate::realtime`]).
+    pub fn realtime_since(mut self, since: crate::realtime::Since) -> Self {
+        self.realtime_since = since;
         self
     }
 
@@ -654,6 +674,7 @@ impl<'a> Checker<'a> {
         let checked = Checked {
             program,
             diagnostics: std::mem::take(&mut self.diags),
+            realtime: self.realtime_report.take(),
         };
         (checked, insight)
     }

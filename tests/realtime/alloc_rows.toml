@@ -19,6 +19,17 @@
 #                      both counters count at all (a counter that counts nothing would pass every
 #                      "ok" row), and tell the day a "refused" form stops allocating.
 #   fix     (pending only) which change turns the row to "ok", for example "M0-a".
+#   since   what the `@realtime` pass says about the row (design 6.2 and 7.3: this table is the
+#           pass's single source). "M1", "M2" or "M3": the design allows the form, and the
+#           compiler of that milestone lowers it; the pass must admit the row, needing exactly that
+#           milestone, and refuse it as "not yet supported" while the compiler is older
+#           (`COMPILED_SINCE`). "never": the pass refuses the row (every "refused" and "pending"
+#           row, and the "ok" rows the design refuses for another reason than an allocation).
+#           The `realtime::<id>` test runs the pass on the row with every function `@realtime`,
+#           and `realtime::every_form_has_a_row` fails when a form of the allow-list has no
+#           allowed row.
+#   refusal (since = "never" only) the kind of refusal the pass must report for the row (the
+#           names of `colibri_check::realtime::Kind`).
 #   native  (optional) "declined": in the native pass (`Always`) the row's loop still runs in the
 #           interpreter today. Either the tier declines the function (it is declined for good when
 #           its first entry runs fewer than 3 instructions natively, `lower.rs` `profitable`), or
@@ -34,16 +45,17 @@
 #           returns nothing and loops 100 times where a loop makes the form repeat.
 #
 # Not here, because the construct does not exist yet: `Atomic`, `Ring` and the buffer swap (M1,
-# M2), realtime host functions that return a `Slice` or an existing handle (their C-ABI shims,
-# M1), and `@realtime` itself (M3). Each gets its rows with its PR. (`Slice` and `SliceMut` in
-# the interpreter have theirs below.)
+# M2), and realtime host functions that return a `Slice` or an existing handle (their C-ABI
+# shims, M1). Each gets its rows with its PR. (`Slice` and `SliceMut` in the interpreter have
+# theirs below.)
 #
 # Not here either: refused forms that are refused for another reason than an allocation, which a
 # "refused" row (it must allocate) cannot state: a closure call or a non-`@realtime` method call
 # (unknown callee), recursion, the blocking primitives, and a function value of a plain function
 # (`let f = twice` measured 0 allocations and 0 frees: it is refused because its call is a
 # `Callee::Value`). Reference-typed writes that may free the last reference have no row: the free
-# happens only on the call that drops it, not on every call.
+# happens only on the call that drops it, not on every call. The tests of the pass itself
+# (`crates/colibri-check/tests/realtime.rs`) cover them.
 #
 # A fresh `Vm` runs each row, so rows cannot disturb each other.
 
@@ -129,6 +141,7 @@ fn main() {}
 id = "scalar_control_flow"
 form = "int, float, bool locals, literals, arithmetic, comparisons, if, while, match on ints, break, continue, return"
 status = "ok"
+since = "M1"
 source = '''
 fn row() {
     let mut a = 0
@@ -155,6 +168,7 @@ fn row() {
 id = "match_bool"
 form = "match on bools"
 status = "ok"
+since = "M1"
 source = '''
 fn row() {
     let mut a = 0
@@ -172,6 +186,7 @@ fn row() {
 id = "return_early"
 form = "return"
 status = "ok"
+since = "M1"
 source = '''
 fn pick(i: int) -> int {
     if i > 50 { return 1 }
@@ -188,6 +203,7 @@ fn row() {
 id = "for_range"
 form = "for i in a..b"
 status = "ok"
+since = "M1"
 source = '''
 fn row() {
     let mut a = 0
@@ -201,6 +217,7 @@ fn row() {
 id = "for_in_list_of_scalars"
 form = "for x in list over a List of scalars"
 status = "ok"
+since = "M2"
 source = '''
 fn row() {
     let mut a = 0.0
@@ -215,6 +232,7 @@ fn row() {
 id = "list_index_read_and_scalar_write"
 form = "list[i] read, list[i] = scalar"
 status = "ok"
+since = "M1"
 source = '''
 fn row() {
     let xs = h.xs
@@ -233,6 +251,7 @@ fn row() {
 id = "let_of_a_reference_type"
 form = "let bindings and reassignment of locals of a reference type"
 status = "ok"
+since = "M1"
 source = '''
 fn row() {
     let mut a = 0.0
@@ -250,6 +269,7 @@ fn row() {
 id = "f32_and_i32_arithmetic"
 form = "f32 and i32 locals and arithmetic"
 status = "ok"
+since = "M2"
 native = "declined"
 source = '''
 fn row() {
@@ -269,6 +289,7 @@ fn row() {
 id = "if_and_block_as_values_logic"
 form = "if and block as values, unary operators, &&, ||, !"
 status = "ok"
+since = "M1"
 source = '''
 fn row() {
     let mut a = 0.0
@@ -288,6 +309,8 @@ fn row() {
 id = "struct_field_read"
 form = "Project of a field of a struct value (read)"
 status = "ok"
+since = "never"
+refusal = "struct_value"
 source = '''
 fn row() {
     let mut a = 0.0
@@ -304,6 +327,8 @@ fn row() {
 id = "struct_field_read_of_a_list_element"
 form = "Project of a field of a struct value (read), the struct an element of a list"
 status = "ok"
+since = "never"
+refusal = "struct_value"
 native = "declined"
 source = '''
 fn row() {
@@ -317,6 +342,7 @@ fn row() {
 id = "class_field_read_and_scalar_write"
 form = "class field read (any type); class field write of a scalar"
 status = "ok"
+since = "M1"
 source = '''
 fn row() {
     let hh = h
@@ -333,6 +359,8 @@ fn row() {
 id = "module_scalar_and_const"
 form = "module-level let mut of scalar type, read; const"
 status = "ok"
+since = "never"
+refusal = "module_state"
 source = '''
 fn row() {
     let mut a = 0
@@ -345,6 +373,8 @@ fn row() {
 id = "module_scalar_write"
 form = "module-level let mut of scalar type, write"
 status = "ok"
+since = "never"
+refusal = "module_state"
 native = "declined"
 source = '''
 fn row() {
@@ -356,6 +386,7 @@ fn row() {
 id = "call_of_a_function"
 form = "Callee::Fn(f)"
 status = "ok"
+since = "M1"
 source = '''
 fn row() {
     let mut a = 0.0
@@ -372,6 +403,7 @@ fn row() {
 id = "call_of_a_class_method"
 form = "a method call on a class"
 status = "ok"
+since = "M1"
 source = '''
 fn row() {
     let mut a = 0.0
@@ -383,6 +415,7 @@ fn row() {
 id = "call_dyn_interface_method"
 form = "Callee::Dyn call of an interface method"
 status = "ok"
+since = "M2"
 native = "declined"
 source = '''
 fn row() {
@@ -396,6 +429,7 @@ fn row() {
 id = "call_dyn_second_impl_at_one_site"
 form = "Callee::Dyn call at a site that sees a second implementation after the warm-up"
 status = "ok"
+since = "M2"
 native = "declined"
 source = '''
 fn row() {
@@ -414,6 +448,8 @@ fn row() {
 id = "call_bound_generic"
 form = "Callee::Bound call (a type parameter with an interface bound)"
 status = "ok"
+since = "never"
+refusal = "generic"
 native = "declined"
 source = '''
 fn row() {
@@ -427,6 +463,7 @@ fn row() {
 id = "call_host_function_scalar"
 form = "Callee::Host returning a scalar"
 status = "ok"
+since = "M1"
 native = "declined"
 source = '''
 fn row() {
@@ -440,6 +477,7 @@ fn row() {
 id = "convert_int_to_float"
 form = "Intrinsic: Convert (int to float)"
 status = "ok"
+since = "M1"
 native = "declined"
 source = '''
 fn row() {
@@ -453,6 +491,7 @@ fn row() {
 id = "convert_float_to_int"
 form = "Intrinsic: Convert (float to int)"
 status = "ok"
+since = "M1"
 native = "declined"
 source = '''
 fn row() {
@@ -466,6 +505,7 @@ fn row() {
 id = "num_method_wrapping"
 form = "Intrinsic: NumMethod wrapping_*"
 status = "ok"
+since = "M1"
 native = "declined"
 source = '''
 fn row() {
@@ -479,6 +519,7 @@ fn row() {
 id = "num_method_int_abs_min_max"
 form = "Intrinsic: NumMethod abs, min, max on ints"
 status = "ok"
+since = "M1"
 native = "declined"
 source = '''
 fn row() {
@@ -492,6 +533,7 @@ fn row() {
 id = "num_method_float_clamp"
 form = "Intrinsic: NumMethod clamp on floats"
 status = "ok"
+since = "M1"
 native = "declined"
 source = '''
 fn row() {
@@ -505,6 +547,7 @@ fn row() {
 id = "num_method_float_sqrt_floor"
 form = "Intrinsic: NumMethod sqrt, floor on floats"
 status = "ok"
+since = "M1"
 native = "declined"
 source = '''
 fn row() {
@@ -518,6 +561,7 @@ fn row() {
 id = "math_ops_unary"
 form = "Intrinsic: Math, the unary functions as `math.f(x)` and as `x.f()`"
 status = "ok"
+since = "M1"
 native = "declined"
 source = '''
 fn row() {
@@ -536,6 +580,7 @@ fn row() {
 id = "math_ops_binary"
 form = "Intrinsic: Math, pow, atan2 and hypot as `math.f(x, y)` and as `x.f(y)`"
 status = "ok"
+since = "M1"
 native = "declined"
 source = '''
 fn row() {
@@ -553,6 +598,7 @@ fn row() {
 id = "math_module_functions"
 form = "Callee::Host: the `math` functions that are not operations (sqrt, floor), and abs on a float"
 status = "ok"
+since = "M1"
 native = "declined"
 source = '''
 fn row() {
@@ -566,9 +612,30 @@ fn row() {
 '''
 
 [[row]]
+id = "math_module_functions_that_check_their_arguments"
+form = "Callee::Host: the `math` functions that fail on a bad argument (clamp, clampf, abs, floor_div, floor_mod, gcd), not failing"
+status = "ok"
+since = "M1"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0.0
+    let mut n = 0
+    for i in 0..100 {
+        let x = float(i) * 0.1
+        a += math.clampf(x, 1.0, 5.0)
+        n += math.clamp(i, 10, 50) + math.abs(i - 50) + math.floor_div(i, 7) + math.floor_mod(i, 7) + math.gcd(i, 12)
+    }
+    h.v = a
+    h.n = n
+}
+'''
+
+[[row]]
 id = "defer"
 form = "defer, if its statement is allowed"
 status = "ok"
+since = "M2"
 native = "declined"
 source = '''
 fn row() {
@@ -583,6 +650,7 @@ fn row() {
 id = "string_literal_and_const_compared"
 form = "string literals and const strings as values passed along or compared"
 status = "ok"
+since = "M3"
 source = '''
 fn row() {
     let mut a = 0
@@ -598,6 +666,7 @@ fn row() {
 id = "panic_with_a_literal_not_taken"
 form = "panic(\"literal\") (fault path, not taken)"
 status = "ok"
+since = "M1"
 source = '''
 fn row() {
     let mut a = 0
@@ -613,6 +682,7 @@ fn row() {
 id = "f32_widens_to_float"
 form = "Coerce(F32ToFloat): the implicit widening of an f32 to a float"
 status = "ok"
+since = "M1"
 native = "declined"
 source = '''
 fn row() {
@@ -626,6 +696,7 @@ fn row() {
 id = "none_and_some_of_an_object"
 form = "Variant construction: the allowed none and some(obj), and match on them"
 status = "ok"
+since = "M2"
 source = '''
 fn row() {
     let mut a = 0.0
@@ -644,6 +715,7 @@ fn row() {
 id = "buffer_index_read_write_len"
 form = "Buffer[T]: element read, element write, len"
 status = "ok"
+since = "M1"
 native = "declined"
 source = '''
 fn row() {
@@ -661,6 +733,7 @@ fn row() {
 id = "buffer_narrow_element_types"
 form = "Buffer[f32], Buffer[i32], Buffer[u8]: element read and write"
 status = "ok"
+since = "M1"
 native = "declined"
 source = '''
 fn row() {
@@ -682,6 +755,7 @@ fn row() {
 id = "buffer_bulk_operations"
 form = "Buffer[T]: fill, copy_from, scale, add_from, scale_from"
 status = "ok"
+since = "M1"
 native = "declined"
 source = '''
 fn row() {
@@ -703,6 +777,7 @@ fn row() {
 id = "buffer_in_a_field_and_a_list"
 form = "Buffer[T] reached through a class field and a list element"
 status = "ok"
+since = "M1"
 native = "declined"
 source = '''
 fn row() {
@@ -717,6 +792,7 @@ fn row() {
 id = "slice_index_read_write_len"
 form = "Slice[T] and SliceMut[T]: element read, element write, len, Buffer converted at the call"
 status = "ok"
+since = "M1"
 native = "declined"
 source = '''
 fn sum_of(s: Slice[float]) -> float {
@@ -746,6 +822,7 @@ fn row() {
 id = "slice_narrow_element_types"
 form = "Slice[f32], Slice[i32], Slice[u8], SliceMut of each: element read and write through a parameter"
 status = "ok"
+since = "M1"
 native = "declined"
 source = '''
 fn copy_narrow(af: Slice[f32], ai: Slice[i32], au: Slice[u8], bf: SliceMut[f32], bi: SliceMut[i32], bu: SliceMut[u8]) -> float {
@@ -773,6 +850,7 @@ fn row() {
 id = "slice_bulk_operations"
 form = "SliceMut[T] bulk writes (fill, copy_from, scale, add_from, scale_from) from a Slice[T] or a SliceMut[T]"
 status = "ok"
+since = "M1"
 native = "declined"
 source = '''
 fn bulk(o: SliceMut[float], a: Slice[float], m: SliceMut[float]) {
@@ -808,6 +886,7 @@ fn row() {
 id = "assert_with_a_literal_message"
 form = "assert (passing) with a literal message"
 status = "ok"
+since = "M1"
 native = "declined"
 source = '''
 fn row() {
@@ -819,6 +898,8 @@ fn row() {
 id = "assert_eq_passing"
 form = "assert_eq (passing)"
 status = "ok"
+since = "never"
+refusal = "unlisted"
 native = "declined"
 source = '''
 fn row() {
@@ -830,6 +911,8 @@ fn row() {
 id = "compare_ints"
 form = "compare"
 status = "ok"
+since = "never"
+refusal = "unlisted"
 native = "declined"
 source = '''
 fn row() {
@@ -843,6 +926,8 @@ fn row() {
 id = "unit_enum_variant"
 form = "Variant construction (a unit variant) and match on it"
 status = "ok"
+since = "never"
+refusal = "enum_value"
 source = '''
 fn row() {
     let mut c = 0
@@ -861,6 +946,8 @@ fn row() {
 id = "checked_add_that_fails"
 form = "checked_* that returns none"
 status = "ok"
+since = "never"
+refusal = "checked"
 native = "declined"
 source = '''
 fn row() {
@@ -879,6 +966,8 @@ fn row() {
 id = "checked_add_that_succeeds"
 form = "checked_* that returns some(scalar)"
 status = "pending"
+since = "never"
+refusal = "checked"
 fix = "an inline scalar some (a Value layout change; not in M0-a: its notes say so)"
 native = "declined"
 source = '''
@@ -898,6 +987,8 @@ fn row() {
 id = "for_mut_over_a_list_of_floats"
 form = "for mut over a List of scalars (a place hold)"
 status = "ok"
+since = "never"
+refusal = "for_mut"
 native = "declined"
 source = '''
 fn row() {
@@ -916,6 +1007,8 @@ fn row() {
 id = "string_concat"
 form = "string building: StrConcat, interpolation, Format"
 status = "refused"
+since = "never"
+refusal = "string_building"
 source = '''
 fn row() {
     let mut n = 0
@@ -931,6 +1024,8 @@ fn row() {
 id = "list_literal"
 form = "ListLit"
 status = "refused"
+since = "never"
+refusal = "list_literal"
 native = "declined"
 source = '''
 fn row() {
@@ -947,6 +1042,8 @@ fn row() {
 id = "object_new"
 form = "ExprKind::Object (a class value)"
 status = "refused"
+since = "never"
+refusal = "object_new"
 source = '''
 fn row() {
     let mut a = 0.0
@@ -962,6 +1059,8 @@ fn row() {
 id = "tuple_literal"
 form = "Tuple"
 status = "refused"
+since = "never"
+refusal = "tuple"
 native = "declined"
 source = '''
 fn row() {
@@ -978,6 +1077,8 @@ fn row() {
 id = "closure_creation"
 form = "Closure"
 status = "refused"
+since = "never"
+refusal = "closure"
 native = "declined"
 source = '''
 fn row() {
@@ -995,6 +1096,8 @@ fn row() {
 id = "coerce_to_dyn"
 form = "Coerce to Dyn"
 status = "refused"
+since = "never"
+refusal = "coerce_dyn"
 native = "declined"
 source = '''
 fn row() {
@@ -1011,6 +1114,8 @@ fn row() {
 id = "struct_mut_self_on_class_field"
 form = "mut self call on a struct receiver"
 status = "refused"
+since = "never"
+refusal = "struct_write"
 source = '''
 fn row() {
     for i in 0..100 { h.st.bump() }
@@ -1021,6 +1126,8 @@ fn row() {
 id = "struct_copy_then_write"
 form = "a write to a struct-typed local"
 status = "refused"
+since = "never"
+refusal = "struct_write"
 source = '''
 fn row() {
     for i in 0..100 {
@@ -1034,6 +1141,8 @@ fn row() {
 id = "struct_mut_self_on_list_element"
 form = "mut self call on a struct list element"
 status = "refused"
+since = "never"
+refusal = "struct_write"
 native = "declined"
 source = '''
 fn row() {
@@ -1045,6 +1154,8 @@ fn row() {
 id = "for_mut_over_a_list_of_structs"
 form = "for mut over a list of structs"
 status = "refused"
+since = "never"
+refusal = "for_mut"
 native = "declined"
 source = '''
 fn row() {
@@ -1058,6 +1169,8 @@ fn row() {
 id = "list_push_that_grows"
 form = "List.push that grows"
 status = "refused"
+since = "never"
+refusal = "collection"
 source = '''
 fn row() {
     let xs: List[int] = []
@@ -1069,6 +1182,8 @@ fn row() {
 id = "struct_literal"
 form = "Struct (a struct value)"
 status = "refused"
+since = "never"
+refusal = "struct_value"
 native = "declined"
 source = '''
 fn row() {
@@ -1085,6 +1200,8 @@ fn row() {
 id = "map_literal"
 form = "MapLit"
 status = "refused"
+since = "never"
+refusal = "map_literal"
 source = '''
 fn row() {
     let mut a = 0
@@ -1100,6 +1217,8 @@ fn row() {
 id = "range_as_a_value"
 form = "Range as a value"
 status = "refused"
+since = "never"
+refusal = "range_value"
 native = "declined"
 source = '''
 fn row() {
@@ -1116,6 +1235,8 @@ fn row() {
 id = "enum_variant_with_a_payload"
 form = "Variant construction (a variant with a payload)"
 status = "refused"
+since = "never"
+refusal = "enum_value"
 native = "declined"
 source = '''
 fn row() {
@@ -1135,6 +1256,8 @@ fn row() {
 id = "clone_of_a_list"
 form = "clone()"
 status = "refused"
+since = "never"
+refusal = "clone"
 native = "declined"
 source = '''
 fn row() {
@@ -1151,6 +1274,8 @@ fn row() {
 id = "map_insert"
 form = "Map mutation"
 status = "refused"
+since = "never"
+refusal = "collection"
 source = '''
 fn row() {
     counts.clear()
@@ -1162,6 +1287,8 @@ fn row() {
 id = "for_over_a_map"
 form = "for over a map"
 status = "refused"
+since = "never"
+refusal = "collection"
 native = "declined"
 source = '''
 fn row() {
@@ -1178,6 +1305,8 @@ fn row() {
 id = "for_over_a_string"
 form = "for over a string (its chars)"
 status = "refused"
+since = "never"
+refusal = "collection"
 native = "declined"
 source = '''
 fn row() {
@@ -1193,6 +1322,8 @@ fn row() {
 id = "buffer_new"
 form = "Buffer[T](n): the allocation of a buffer (made outside the real-time path)"
 status = "refused"
+since = "never"
+refusal = "buffer_new"
 native = "declined"
 source = '''
 fn row() {
@@ -1207,6 +1338,8 @@ fn row() {
 id = "buffer_clone"
 form = "clone() of a Buffer[T]: a copy of its elements (made outside the real-time path)"
 status = "refused"
+since = "never"
+refusal = "clone"
 native = "declined"
 source = '''
 fn row() {

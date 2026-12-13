@@ -122,11 +122,11 @@ impl Checker<'_> {
         let (what, known) = match site {
             AttrSite::Item => (
                 "",
-                "`@when(cond)`, `@deprecated(\"msg\")` and `@allow(warning)` on a declaration, `@repr(C)` on a struct, `@link(\"lib\")` on an `extern` block",
+                "`@when(cond)`, `@deprecated(\"msg\")` and `@allow(warning)` on a declaration, `@realtime` on a function, `@repr(C)` on a struct, `@link(\"lib\")` on an `extern` block",
             ),
             AttrSite::Member => (
                 " on a method",
-                "`@deprecated(\"msg\")` and `@allow(warning)`",
+                "`@deprecated(\"msg\")`, `@allow(warning)` and `@realtime`",
             ),
             AttrSite::Field => (
                 " on a field",
@@ -169,8 +169,37 @@ impl Checker<'_> {
                 (ItemKind::Fn(_), "deprecated") => {}
                 // Read with the item's own (`record_allows`).
                 (ItemKind::Fn(_), "allow") => {}
+                // Read when the method is declared (`realtime_attr`).
+                (ItemKind::Fn(_), "realtime") => {}
                 _ => self.unknown_attribute(attr, AttrSite::Member),
             }
         }
+    }
+
+    /// Whether `attrs` has `@realtime` (real-time design §6.1). It takes no arguments and is
+    /// written once; a malformed one is reported and still counts as written.
+    pub(crate) fn realtime_attr(&mut self, attrs: &[Attr]) -> bool {
+        let mut found = false;
+        for attr in attrs.iter().filter(|a| a.name.name == "realtime") {
+            if !attr.args.is_empty() {
+                self.report(
+                    Diagnostic::error("`@realtime` takes no arguments", attr.span)
+                        .with_hint("write `@realtime` on its own line above the function"),
+                );
+            }
+            if found {
+                self.report(Diagnostic::error(
+                    "a function has one `@realtime`",
+                    attr.span,
+                ));
+            }
+            found = true;
+        }
+        // A host interface marks its functions `@realtime` for the code that calls them; only a
+        // program's own mark asks for the pass.
+        if found && !self.collecting_host && self.extern_lib.is_none() {
+            self.realtime_seen = true;
+        }
+        found
     }
 }

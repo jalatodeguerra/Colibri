@@ -77,7 +77,10 @@ const SUMMARIES: &[(&str, &str)] = &[
         "log",
         "Leveled messages (`debug`, `info`, `warn`, `error`) to standard error, as `[LEVEL] message key=value`, with optional fields and an optional UTC timestamp. The minimum level is `info`; `set_level` changes it, and so does the environment variable `COLIBRI_LOG` (`COLIBRI_LOG=debug,time`). Levels are given by name, as text.",
     ),
-    ("math", "Math functions and constants."),
+    (
+        "math",
+        "Math functions and constants. Every function can be called from `@realtime` code.",
+    ),
     (
         "net",
         "TCP sockets over IPv4 and IPv6 that read and write lines, bytes and text without blocking other coroutines.",

@@ -2,7 +2,7 @@
 
 # `math`
 
-Math functions and constants.
+Math functions and constants. Every function can be called from `@realtime` code.
 
 ```colibri
 import math

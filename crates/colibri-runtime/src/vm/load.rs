@@ -335,6 +335,7 @@ impl Vm {
             hook(&Report {
                 sources: checked.sources.clone(),
                 diagnostics: checked.warnings.clone(),
+                realtime: None,
             });
             self.warning_hook = Some(hook);
         }
@@ -446,6 +447,7 @@ impl Vm {
                 self.native_stack_budget,
                 colibri_check::CheckOptions {
                     dependency_order: mode == LoadMode::Session,
+                    ..colibri_check::CheckOptions::default()
                 },
             );
             // The loader's own warnings (an unknown `allow-ffi` name) stay.
@@ -463,6 +465,7 @@ impl Vm {
             None => Err(Error::Compile(Report {
                 sources,
                 diagnostics,
+                realtime: None,
             })),
         }
     }

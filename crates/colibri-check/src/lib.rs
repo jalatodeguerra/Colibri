@@ -47,6 +47,7 @@ mod pat;
 mod place;
 mod prelude;
 mod range;
+pub mod realtime;
 mod sendable;
 mod suggest;
 pub mod traits;
@@ -127,6 +128,9 @@ pub struct CheckOptions {
     /// (DESIGN §4.2); `colibri repl` sets this because its session program is not one file
     /// read in order (it runs each entry in order itself).
     pub dependency_order: bool,
+    /// The milestone whose forms the `@realtime` pass admits (see [`realtime::Since`]); `None`
+    /// takes [`realtime::COMPILED_SINCE`].
+    pub realtime_since: Option<realtime::Since>,
 }
 
 /// [`check_modules`] with [`CheckOptions`].
@@ -139,6 +143,7 @@ pub fn check_modules_with(
 ) -> Checked {
     checker::Checker::new(inputs, packages, host, budget)
         .dependency_order(options.dependency_order)
+        .realtime_since(options.realtime_since.unwrap_or(realtime::COMPILED_SINCE))
         .run()
 }
 
