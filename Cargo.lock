@@ -330,6 +330,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "colibri-rt-abi"
+version = "0.1.0"
+
+[[package]]
 name = "colibri-runner-fixture"
 version = "0.1.0"
 dependencies = [
@@ -388,6 +392,7 @@ dependencies = [
  "colibri-check",
  "colibri-core",
  "colibri-ffi",
+ "colibri-rt-abi",
  "colibri-syntax",
  "corosensei",
  "cranelift-codegen",

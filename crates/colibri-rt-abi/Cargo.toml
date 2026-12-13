@@ -1,0 +1,15 @@
+[package]
+name = "colibri-rt-abi"
+description = "The repr(C) types that compiled real-time code and its host share (IoBlock, Fault)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# No dependencies, and `no_std`: the host crate of a plugin and the ahead-of-time compiler both
+# use these definitions, and nothing here may pull anything else into either.
+[dependencies]
+
+[lints]
+workspace = true
