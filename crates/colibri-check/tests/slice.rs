@@ -254,9 +254,11 @@ fn a_local_with_an_annotation_converts_too() {
 }
 
 #[test]
-fn a_generic_slice_parameter_takes_a_buffer() {
-    // `T` is not a type argument of a call here: only the element type is generic.
-    program("fn f(a: Buffer[int]) -> int { return a.len() }\n");
+fn the_element_type_of_a_slice_is_a_number_not_a_type_parameter() {
+    refused_among(
+        "fn f[T](s: Slice[T]) -> int { return s.len() }\n",
+        "a `Slice` cannot hold `T`: its elements are numbers",
+    );
 }
 
 #[test]
@@ -265,11 +267,12 @@ fn the_conversions_never_go_the_other_way() {
         "fn w(s: SliceMut[float]) {}\nfn f(a: Slice[float]) { w(a) }\n",
         "expected `SliceMut[float]`, found `Slice[float]`",
     );
-    let _ = h;
-    refused(
+    assert!(h.contains("a `Slice` is read-only"), "{h}");
+    let h = refused(
         "fn w(b: Buffer[float]) {}\nfn f(a: SliceMut[float]) { w(a) }\n",
         "expected `Buffer[float]`, found `SliceMut[float]`",
     );
+    assert!(h.contains("never becomes an owned `Buffer`"), "{h}");
     refused(
         "fn w(b: Buffer[float]) {}\nfn f(a: Slice[float]) { w(a) }\n",
         "expected `Buffer[float]`, found `Slice[float]`",
@@ -278,10 +281,11 @@ fn the_conversions_never_go_the_other_way() {
 
 #[test]
 fn the_element_type_must_match_to_convert() {
-    refused(
+    let h = refused(
         "fn r(s: Slice[f32]) {}\nfn f(b: Buffer[float]) { r(b) }\n",
         "expected `Slice[f32]`, found `Buffer[float]`",
     );
+    assert!(h.contains("the element types must be the same"), "{h}");
     refused(
         "fn r(s: Slice[float]) {}\nfn f(b: SliceMut[int]) { r(b) }\n",
         "expected `Slice[float]`, found `SliceMut[int]`",

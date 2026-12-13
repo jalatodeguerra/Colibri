@@ -495,6 +495,8 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             );
         } else if let Some(hint) = wrapper_hint(&exp, &got) {
             diag = diag.with_hint(hint);
+        } else if let Some(hint) = self.buffer_hint(expected, found) {
+            diag = diag.with_hint(hint);
         } else if exp == "()" && self.closure_arrow == Some(span) {
             diag = diag.with_hint("this closure is expected to return nothing, and `fn(..) => value` gives a value; write it with a block that discards the value: `fn(x) { call(x) }`");
         } else if exp == "()" {
@@ -503,6 +505,29 @@ impl<'c, 'a> FnCtx<'c, 'a> {
             diag = diag.with_hint("`()` means no value: the expression ends in a statement, or a call to a function without a return type");
         }
         self.ck.report(diag);
+    }
+
+    /// Why a `Buffer`, `Slice` or `SliceMut` does not fit where another of the three is
+    /// expected: only `Buffer` to `Slice`/`SliceMut` and `SliceMut` to `Slice` convert, and only
+    /// with the same element type.
+    fn buffer_hint(&self, expected: &Ty, found: &Ty) -> Option<&'static str> {
+        use crate::types::{BUFFER_TYPE, SLICE_MUT_TYPE, SLICE_TYPE, is_buffer_family};
+        let (Ty::Adt(want, _), Ty::Adt(have, _)) =
+            (self.infer.shallow(expected), self.infer.shallow(found))
+        else {
+            return None;
+        };
+        if want == have || !is_buffer_family(want) || !is_buffer_family(have) {
+            return None;
+        }
+        Some(if want == BUFFER_TYPE {
+            "a slice is lent for one call and never becomes an owned `Buffer`; to keep the samples, make a `Buffer[T](s.len())` and `copy_from` the slice"
+        } else if want == SLICE_MUT_TYPE && have == SLICE_TYPE {
+            "a `Slice` is read-only and never becomes a `SliceMut`; take a `SliceMut[T]` (or a `Buffer[T]`) where this one comes from"
+        } else {
+            // A conversion that exists, so the element types differ.
+            "the element types must be the same: a `Buffer[float]` is lent as a `Slice[float]`, not as a `Slice[f32]`; convert the elements one by one into a buffer of the other type"
+        })
     }
 
     /// Checks that `e` can be used as `expected`, reporting a mismatch otherwise.
