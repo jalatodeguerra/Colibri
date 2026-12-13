@@ -116,7 +116,11 @@ impl Machine {
             }
             Op::PlaceTake { d, a, .. } => {
                 let mut new = Some(Value::Unit);
-                match replace_at(&mut fiber.regs[r(a)], &site.path, &mut new) {
+                let root = match site.anchor {
+                    AnchorKind::Global(g) => self.globals.get_mut(g as usize),
+                    _ => Some(&mut fiber.regs[r(a)]),
+                };
+                match root.and_then(|root| replace_at(root, &site.path, &mut new)) {
                     Some(old) => Self::put_reg(fiber, r(d), old),
                     None => return Err(self.internal(fiber, span, "a place does not exist")),
                 }

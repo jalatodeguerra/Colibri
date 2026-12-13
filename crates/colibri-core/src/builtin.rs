@@ -51,6 +51,10 @@ fn int_of(v: &Value) -> Option<i64> {
 /// bytes costs far less than a VM step.
 pub const BYTES_PER_STEP: usize = 64;
 
+/// The most elements `List[T](capacity: n)` reserves: the block of that many values is at most
+/// 1 GiB, as for a `Buffer` (`colibri_core::buf::MAX_BYTES`).
+pub const MAX_LIST_CAPACITY: usize = crate::buf::MAX_BYTES / std::mem::size_of::<Value>();
+
 /// The steps a bulk pass over `bytes` bytes costs.
 #[doc(hidden)]
 #[inline]
@@ -434,6 +438,12 @@ pub trait Builtins: Engine {
             | Builtin::BufAddFrom
             | Builtin::BufScaleFrom => return self.buf_op(fiber, op, args, span),
             Builtin::SetNew => Value::Set(SetObj::new(OrderedMap::new())),
+            Builtin::ListWithCapacity => {
+                let Some(Value::Int(n)) = args.first() else {
+                    return Err(bad(self, fiber));
+                };
+                return self.list_with_capacity(fiber, *n, span);
+            }
             Builtin::SetFromList => {
                 let Some(list) = list_of(&recv) else {
                     return Err(bad(self, fiber));
@@ -588,6 +598,40 @@ pub trait Builtins: Engine {
                 e.index, e.len
             ),
         )
+    }
+
+    /// `List[T](capacity: n)`: an empty list whose block already has room for `n` values, so
+    /// `push` allocates nothing while the list holds at most `n`. A negative or a huge `n` is a
+    /// panic (see [`MAX_LIST_CAPACITY`]); the block is charged to the memory limit before it is
+    /// asked for, and a refusal of the allocator is a panic, not an abort.
+    fn list_with_capacity(&mut self, fiber: &mut Self::Fiber, n: i64, span: Span) -> Eval {
+        if n < 0 {
+            return Err(self.panic(
+                fiber,
+                span,
+                format!("a list needs a capacity that is not negative, found {n}"),
+            ));
+        }
+        let fits = usize::try_from(n)
+            .ok()
+            .filter(|&len| len <= MAX_LIST_CAPACITY);
+        let Some(len) = fits else {
+            return Err(self.panic(
+                fiber,
+                span,
+                format!("a list capacity of {n} is too large (the most is {MAX_LIST_CAPACITY})"),
+            ));
+        };
+        self.mem_reserve(fiber, span, len * std::mem::size_of::<Value>())?;
+        let mut items = Vec::new();
+        if items.try_reserve_exact(len).is_err() {
+            return Err(self.panic(
+                fiber,
+                span,
+                format!("not enough memory for a list with a capacity of {n}"),
+            ));
+        }
+        Ok(Value::list(items))
     }
 
     fn list_error(&self, fiber: &mut Self::Fiber, span: Span, what: &str, e: ListError) -> Ctl {

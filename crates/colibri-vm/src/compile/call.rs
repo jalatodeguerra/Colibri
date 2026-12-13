@@ -426,8 +426,14 @@ impl FnCompiler<'_> {
             self.eval_window_then(1, args, false, |c| c.resolve_anchor(place, false, span));
         self.emit_hold(&res, span);
         // A field of a plain local is moved out, so the callee owns it uniquely and changes it in
-        // place; everything else is copied.
-        if res.kind == AnchorKind::Local {
+        // place; so is a global's value (or a part of it) when nothing the callee runs can look at
+        // the global while it is out (`isolated_from`). Everything else is copied.
+        let take = match res.kind {
+            AnchorKind::Local => true,
+            AnchorKind::Global(g) => self.env.isolated_from(f, colibri_check::hir::GlobalId(g)),
+            _ => false,
+        };
+        if take {
             let site = self.add_site(Site::Place(Box::new(PlaceSite {
                 anchor: res.kind,
                 path: place.path.clone().into_boxed_slice(),

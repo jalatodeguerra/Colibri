@@ -24,6 +24,7 @@ mod call;
 mod cond;
 mod expr;
 mod host;
+mod isolate;
 mod pattern;
 mod place;
 mod stmt;
@@ -75,6 +76,11 @@ pub struct CompileEnv {
     /// not fused, nothing runs as a leaf, and the chunk is entered in the debugger's list so a
     /// breakpoint can be put into it (`crate::debug`).
     pub(crate) debug: Option<Rc<crate::debug::DebugShared>>,
+    /// By function id: the body, `None` for a host function. For [`CompileEnv::isolated_from`],
+    /// which looks into the callee of a `mut self` call on a global.
+    bodies: Vec<Option<Rc<Body>>>,
+    /// What `isolated_from` has worked out so far, by function and global.
+    isolation: std::cell::RefCell<isolate::Memo>,
 }
 
 impl CompileEnv {
@@ -210,6 +216,12 @@ impl CompileEnv {
             type_class,
             checked_globals,
             hook_fns,
+            bodies: program
+                .fns
+                .iter()
+                .map(|f| f.host.is_none().then(|| Rc::clone(&f.body)))
+                .collect(),
+            isolation: Default::default(),
             type_names: program.types.iter().map(|t| t.name.clone()).collect(),
             builtin_fns: program.builtin_fns.clone(),
             fn_names: program
