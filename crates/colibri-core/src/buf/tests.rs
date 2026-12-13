@@ -27,16 +27,22 @@ fn floats(b: &BufObj) -> Vec<f64> {
 fn the_published_offsets_are_where_the_object_has_its_fields() {
     #[cfg(target_pointer_width = "64")]
     {
-        assert_eq!((PTR, LEN, ELEM, FROZEN), (0, 8, 16, 17));
+        assert_eq!(
+            (PTR, LEN, ELEM, FROZEN, STORAGE, SIZE),
+            (0, 8, 16, 17, 24, 32)
+        );
         let b = make(ElemKind::I32, 5);
         let at = |off: usize| std::ptr::from_ref(&*b).cast::<u8>().wrapping_add(off);
         // SAFETY: the offsets are inside the object, and every byte of it that is read here is
-        // initialised (the three fields are written by `zeroed`; `elem` is a `u8` enum).
+        // initialised (the fields are written by `alloc`; `elem` is a `u8` enum, `frozen` a
+        // `bool`).
         unsafe {
             assert_eq!(at(PTR).cast::<*mut u8>().read(), b.ptr.get());
             assert_eq!(at(LEN).cast::<usize>().read(), 5);
             assert_eq!(at(ELEM).read(), ElemKind::I32 as u8);
             assert_eq!(at(FROZEN).read(), 0);
+            // An owned buffer's view is its own block.
+            assert_eq!(at(STORAGE).cast::<*mut u8>().read(), b.ptr.get());
             b.freeze();
             assert_eq!(at(FROZEN).read(), 1);
         }
@@ -281,11 +287,45 @@ fn add_from_the_buffer_itself_reads_each_element_before_writing_it() {
 }
 
 #[test]
+fn scale_from_writes_the_scaled_source_and_rounds_back_for_f32() {
+    let dst = make(ElemKind::F64, 3);
+    let src = make(ElemKind::F64, 3);
+    dst.fill(&Value::Float(7.0)).unwrap();
+    for (i, x) in [1.0, -2.0, 0.5].into_iter().enumerate() {
+        src.set(i as i64, &Value::Float(x)).unwrap();
+    }
+    dst.scale_from(&src, 2.0).unwrap();
+    assert_eq!(floats(&dst), [2.0, -4.0, 1.0]);
+    assert_eq!(floats(&src), [1.0, -2.0, 0.5]);
+    // From itself it is `scale`.
+    src.scale_from(&src, 0.5).unwrap();
+    assert_eq!(floats(&src), [0.5, -1.0, 0.25]);
+    let f = make(ElemKind::F32, 1);
+    let g = make(ElemKind::F32, 1);
+    g.set(0, &Value::F32(0.1)).unwrap();
+    f.scale_from(&g, 0.1).unwrap();
+    let want = (f64::from(0.1f32) * 0.1) as f32;
+    assert!(matches!(f.get(0), Ok(Value::F32(x)) if x.to_bits() == want.to_bits()));
+    assert_eq!(
+        f.scale_from(&make(ElemKind::F32, 2), 1.0),
+        Err(BufError::Length { dst: 1, src: 2 })
+    );
+    assert_eq!(
+        f.scale_from(&make(ElemKind::F64, 1), 1.0),
+        Err(BufError::IllTyped)
+    );
+    f.freeze();
+    assert_eq!(f.scale_from(&g, 1.0), Err(BufError::Frozen));
+    assert!(matches!(f.get(0), Ok(Value::F32(x)) if x.to_bits() == want.to_bits()));
+}
+
+#[test]
 fn add_from_and_scale_refuse_the_integer_kinds() {
     let a = make(ElemKind::I32, 2);
     let b = make(ElemKind::I32, 2);
     assert_eq!(a.add_from(&b, 1.0), Err(BufError::IllTyped));
     assert_eq!(a.scale(1.0), Err(BufError::IllTyped));
+    assert_eq!(a.scale_from(&b, 1.0), Err(BufError::IllTyped));
     let f = make(ElemKind::F32, 2);
     let d = make(ElemKind::F64, 2);
     assert_eq!(f.add_from(&d, 1.0), Err(BufError::IllTyped));
@@ -566,4 +606,62 @@ fn the_interface_key_of_a_buffer_is_the_prelude_class() {
             colibri_check::types::BUFFER_TYPE
         ))
     );
+}
+
+/// The object the design's `BufferSlot` hands to the interpreter (§8.4): no storage of its own,
+/// its view bound to memory another buffer owns, or emptied (`ptr` null, `len` 0) as a published
+/// buffer is. The layout already holds it; these are the states the later code will create.
+fn borrowing(elem: ElemKind, ptr: *mut u8, len: usize) -> BufObj {
+    BufObj {
+        ptr: Cell::new(ptr),
+        len: Cell::new(len),
+        elem,
+        frozen: Cell::new(false),
+        storage: Cell::new(ptr::null_mut()),
+    }
+}
+
+#[test]
+fn a_handle_without_storage_reads_and_writes_the_memory_it_names_and_frees_nothing() {
+    let owner = make(ElemKind::F64, 4);
+    let handle = borrowing(ElemKind::F64, owner.ptr.get(), owner.len());
+    handle.set(2, &Value::Float(1.5)).unwrap();
+    assert_eq!(floats(&owner), [0.0, 0.0, 1.5, 0.0]);
+    owner.set(3, &Value::Float(-2.0)).unwrap();
+    assert_eq!(floats(&handle), [0.0, 0.0, 1.5, -2.0]);
+    handle.scale(2.0).unwrap();
+    assert_eq!(floats(&owner), [0.0, 0.0, 3.0, -4.0]);
+    // Its copy owns a block of its own.
+    let copy = handle.duplicate();
+    assert!(!copy.storage.get().is_null());
+    assert!(!ptr::eq(copy.ptr.get(), owner.ptr.get()));
+    // Dropping the handle leaves the owner's block alone (Miri would report a double free).
+    drop(handle);
+    assert_eq!(floats(&owner), [0.0, 0.0, 3.0, -4.0]);
+}
+
+#[test]
+fn an_emptied_buffer_with_a_null_pointer_is_safe_to_use_and_to_drop() {
+    for elem in ElemKind::ALL {
+        let gone = borrowing(elem, ptr::null_mut(), 0);
+        let one = make(elem, 0);
+        assert!(matches!(gone.get(0), Err(BufError::Bounds(_))));
+        let zero = match elem {
+            ElemKind::F32 => Value::F32(0.0),
+            ElemKind::F64 => Value::Float(0.0),
+            _ => Value::Int(0),
+        };
+        assert!(matches!(gone.set(0, &zero), Err(BufError::Bounds(_))));
+        gone.fill(&zero).unwrap();
+        gone.copy_from(&one).unwrap();
+        one.copy_from(&gone).unwrap();
+        if elem.is_float() {
+            gone.scale(2.0).unwrap();
+            gone.add_from(&one, 1.0).unwrap();
+        }
+        assert!(gone.to_bytes().is_empty());
+        let copy = gone.duplicate();
+        assert_eq!(copy.len(), 0);
+        assert!(!copy.storage.get().is_null() && !copy.ptr.get().is_null());
+    }
 }

@@ -289,26 +289,30 @@ pub mod layout {
     /// The size of a class object.
     pub const OBJ_SIZE: usize = size_of::<crate::heap::ClassObj>();
 
-    /// A numeric buffer (`BufObj`), at `Rc::as_ptr` of the `Rc` that a `Buf` value holds: the
-    /// pointer to the first element at [`BUF_PTR`], the number of elements (a `usize`) at
-    /// [`BUF_LEN`], the element type (a `u8`, the number of `buf::ElemKind`: 0 `f32`, 1 `float`,
-    /// 2 `i32`, 3 `int`, 4 `u8`) at [`BUF_ELEM`], and the `frozen` flag (a `bool` byte) at
-    /// [`BUF_FROZEN`]: code that writes elements must see 0 there. Element `i` is at `ptr + i * size` (4, 8, 4, 8,
-    /// 1 bytes), naturally aligned: the block is 8-aligned. `ptr` is dangling while the length is
-    /// 0. Neither the pointer nor the length of an owned buffer changes while the buffer lives;
-    /// a field added later goes after `frozen`. Reading and writing elements through `ptr` is
-    /// allowed to code that has checked `i < len` (native code must not treat the loads as
-    /// read-only or move them across a call: a bulk operation or another reference may write the
-    /// same memory).
+    /// A numeric buffer (`BufObj`, real-time design §3.2 and §7.4.6), at `Rc::as_ptr` of the `Rc`
+    /// that a `Buf` value holds: the pointer to the first element at [`BUF_PTR`], the number of
+    /// elements (a `usize`) at [`BUF_LEN`], the element type (a `u8`, the number of
+    /// `buf::ElemKind`: 0 `f32`, 1 `float`, 2 `i32`, 3 `int`, 4 `u8`) at [`BUF_ELEM`], the
+    /// `frozen` flag (a `bool` byte) at [`BUF_FROZEN`] (code that writes elements must see 0
+    /// there), and the block the object owns at [`BUF_STORAGE`] (freed by the object; never read
+    /// by compiled code). Element `i` is at `ptr + i * size` (4, 8, 4, 8, 1 bytes), naturally
+    /// aligned: the block is 8-aligned. Nothing is read through `ptr` while the length is 0 (it
+    /// may be dangling or null then). The pointer and the length of an owned buffer do not change
+    /// while the buffer lives; a field added later goes after `storage`. Reading and writing
+    /// elements through `ptr` is allowed to code that has checked `i < len` (native code must not
+    /// treat the loads as read-only or move them across a call: a bulk operation or another
+    /// reference may write the same memory).
     pub const BUF_PTR: usize = crate::buf::PTR;
     pub const BUF_LEN: usize = crate::buf::LEN;
     pub const BUF_ELEM: usize = crate::buf::ELEM;
     pub const BUF_FROZEN: usize = crate::buf::FROZEN;
+    pub const BUF_STORAGE: usize = crate::buf::STORAGE;
     /// The size of a buffer object.
     pub const BUF_SIZE: usize = crate::buf::SIZE;
 
     const _: () = {
         assert!(BUF_PTR == 0 && BUF_LEN == 8 && BUF_ELEM == 16 && BUF_FROZEN == 17);
+        assert!(BUF_STORAGE == 24 && BUF_SIZE == 32);
         assert!(crate::heap::LIST_BODY == 0);
         assert!(LIST_BORROW == 0 && LIST_LEN == 8 && LIST_CAP == 16 && LIST_PTR == 24);
         assert!(LIST_BODY_SIZE == 32);

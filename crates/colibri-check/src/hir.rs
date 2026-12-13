@@ -1212,6 +1212,8 @@ pub enum Builtin {
     BufScale,
     /// `b.add_from(src, k)`: `b[i] += src[i] * k`, floating-point buffers.
     BufAddFrom,
+    /// `b.scale_from(src, k)`: `b[i] = src[i] * k`, floating-point buffers.
+    BufScaleFrom,
     // ---- ranges and iterators ----
     RangeContains,
     RangeLen,

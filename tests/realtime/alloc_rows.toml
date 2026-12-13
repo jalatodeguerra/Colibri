@@ -646,7 +646,7 @@ fn row() {
 
 [[row]]
 id = "buffer_bulk_operations"
-form = "Buffer[T]: fill, copy_from, scale, add_from"
+form = "Buffer[T]: fill, copy_from, scale, add_from, scale_from"
 status = "ok"
 native = "declined"
 source = '''
@@ -657,6 +657,7 @@ fn row() {
         buf.scale(0.5)
         buf2.add_from(buf, 2.0)
         buf.add_from(buf, 1.0)
+        buf2.scale_from(buf, 0.5)
         bf.fill(f32(0.5))
         bi.copy_from(bi)
     }
@@ -1082,3 +1083,16 @@ fn row() {
 }
 '''
 
+[[row]]
+id = "buffer_clone"
+form = "clone() of a Buffer[T]: a copy of its elements (made outside the real-time path)"
+status = "refused"
+native = "declined"
+source = '''
+fn row() {
+    for i in 0..100 {
+        let b = buf.clone()
+        G = b.len()
+    }
+}
+'''

@@ -168,6 +168,7 @@ pub fn work_of(op: Builtin, recv: Option<&Value>) -> Option<usize> {
             | B::BufCopyFrom
             | B::BufScale
             | B::BufAddFrom
+            | B::BufScaleFrom
     );
     if !walks {
         return None;
@@ -429,7 +430,8 @@ pub trait Builtins: Engine {
             | Builtin::BufFill
             | Builtin::BufCopyFrom
             | Builtin::BufScale
-            | Builtin::BufAddFrom => return self.buf_op(fiber, op, args, span),
+            | Builtin::BufAddFrom
+            | Builtin::BufScaleFrom => return self.buf_op(fiber, op, args, span),
             Builtin::SetNew => Value::Set(SetObj::new(OrderedMap::new())),
             Builtin::SetFromList => {
                 let Some(list) = list_of(&recv) else {

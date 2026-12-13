@@ -340,10 +340,10 @@ fn the_element_of_a_constant_buffer_cannot_be_written() {
 #[test]
 fn the_methods_have_the_signatures_of_the_design() {
     program(
-        "fn f(a: Buffer[float], b: Buffer[float]) -> int {\n a.fill(0.0)\n a.copy_from(b)\n a.scale(0.5)\n a.add_from(b, 0.25)\n return a.len()\n}\n",
+        "fn f(a: Buffer[float], b: Buffer[float]) -> int {\n a.fill(0.0)\n a.copy_from(b)\n a.scale(0.5)\n a.add_from(b, 0.25)\n a.scale_from(b, 2.0)\n return a.len()\n}\n",
     );
     program(
-        "fn f(a: Buffer[f32], b: Buffer[f32]) {\n a.fill(f32(0.5))\n a.copy_from(b)\n a.scale(0.5)\n a.add_from(b, 2.0)\n}\n",
+        "fn f(a: Buffer[f32], b: Buffer[f32]) {\n a.fill(f32(0.5))\n a.copy_from(b)\n a.scale(0.5)\n a.add_from(b, 2.0)\n a.scale_from(b, 0.5)\n}\n",
     );
     program("fn f(a: Buffer[u8], b: Buffer[u8]) {\n a.fill(u8(7))\n a.copy_from(b)\n}\n");
     program("fn f(a: Buffer[i32], b: Buffer[i32]) {\n a.fill(i32(7))\n a.copy_from(b)\n}\n");
@@ -356,7 +356,7 @@ fn the_methods_have_the_signatures_of_the_design() {
 #[test]
 fn the_bulk_methods_are_the_builtin_tags_of_the_design() {
     let p = program(
-        "fn f(a: Buffer[float], b: Buffer[float]) {\n a.fill(0.0)\n a.copy_from(b)\n a.scale(0.5)\n a.add_from(b, 0.25)\n print(a.len())\n}\n",
+        "fn f(a: Buffer[float], b: Buffer[float]) {\n a.fill(0.0)\n a.copy_from(b)\n a.scale(0.5)\n a.add_from(b, 0.25)\n a.scale_from(b, 4.0)\n print(a.len())\n}\n",
     );
     let tags: Vec<Builtin> = exprs(&p, "f")
         .iter()
@@ -373,6 +373,7 @@ fn the_bulk_methods_are_the_builtin_tags_of_the_design() {
         Builtin::BufCopyFrom,
         Builtin::BufScale,
         Builtin::BufAddFrom,
+        Builtin::BufScaleFrom,
         Builtin::BufLen,
     ] {
         assert!(tags.contains(&want), "{want:?} in {tags:?}");
@@ -413,6 +414,13 @@ fn scale_and_add_from_are_for_the_floating_point_buffers() {
             m.contains("`add_from` works on buffers of `f32` or `float`"),
             "{m}"
         );
+        let (m, _) = error(&format!(
+            "fn f(a: Buffer[{t}], b: Buffer[{t}]) {{ a.scale_from(b, 2.0) }}\n"
+        ));
+        assert!(
+            m.contains("`scale_from` works on buffers of `f32` or `float`"),
+            "{m}"
+        );
     }
     // The factor is a `float`.
     let (m, _) = error("fn f(a: Buffer[float], n: int) { a.scale(n) }\n");
@@ -423,7 +431,14 @@ fn scale_and_add_from_are_for_the_floating_point_buffers() {
 fn an_unknown_method_lists_the_ones_there_are() {
     let (m, hint) = error("fn f(a: Buffer[float]) { a.push(1.0) }\n");
     assert_eq!(m, "`Buffer[float]` has no method `push`");
-    for name in ["len", "fill", "copy_from", "scale", "add_from"] {
+    for name in [
+        "len",
+        "fill",
+        "copy_from",
+        "scale",
+        "add_from",
+        "scale_from",
+    ] {
         assert!(hint.contains(name), "{hint}");
     }
     // `slice` is a later part of the design.
@@ -449,10 +464,20 @@ fn a_buffer_is_not_iterable() {
 
 #[test]
 fn a_buffer_has_no_order_and_equals_only_itself() {
-    let (m, _) = error("fn f(a: Buffer[float], b: Buffer[float]) -> bool => a < b\n");
+    let (m, hint) = error("fn f(a: Buffer[float], b: Buffer[float]) -> bool => a < b\n");
     assert!(
         m.contains("cannot compare values of type `Buffer[float]`"),
         "{m}"
+    );
+    // The hint does not suggest an `impl Ord`, which the orphan rule refuses for a built-in type.
+    assert!(
+        hint.contains("no order") && hint.contains("elements") && !hint.contains("impl Ord"),
+        "{hint}"
+    );
+    let (_, hint) = error("fn f(a: List[Buffer[float]]) { a.sort() }\n");
+    assert!(
+        hint.contains("no order") && !hint.contains("impl Ord"),
+        "{hint}"
     );
     program("fn f(a: Buffer[float], b: Buffer[float]) -> bool => a == b\n");
     program("fn f(a: Buffer[float], b: Buffer[float]) -> bool => a != b\n");

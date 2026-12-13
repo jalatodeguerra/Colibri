@@ -27,6 +27,12 @@ fn main() {
     print(u[0])
     a.copy_from(a)
     print(a[0])
+    b.scale_from(a, 4.0)
+    print(b[2])
+    g.scale_from(f, 0.25)
+    print(g[1])
+    a.scale_from(a, -1.0)
+    print(a[3])
 }
 
 // expect: 1.0
@@ -37,3 +43,6 @@ fn main() {
 // expect: 4
 // expect: 9
 // expect: 2.0
+// expect: 8.0
+// expect: 0.75
+// expect: -2.0

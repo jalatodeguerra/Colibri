@@ -148,6 +148,15 @@ impl FnCtx<'_, '_> {
             };
         }
         match &ty {
+            // Built-in classes: the program cannot implement `Ord` for them (the orphan rule).
+            Ty::Adt(crate::types::BUFFER_TYPE, _) => Some(
+                "a buffer has no order (its `==` is identity); compare its elements, or its `len()`"
+                    .to_string(),
+            ),
+            Ty::Adt(id, _) if crate::types::prelude_class_maker(*id).is_some() => Some(format!(
+                "`{}` is a built-in type with no order; compare something it holds",
+                self.ck.types[id.0 as usize].display_name()
+            )),
             Ty::Adt(id, _) => {
                 let def = &self.ck.types[id.0 as usize];
                 let name = def.display_name();

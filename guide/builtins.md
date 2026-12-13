@@ -691,6 +691,7 @@ with equal contents. The name `Buffer` is reserved, like `Channel`.
 | `b.copy_from(src)` | copy every element of `src`, a buffer of the same type and the same length (panics if the lengths differ); `b.copy_from(b)` does nothing |
 | `b.scale(k)` | multiply every element by the `float` `k` (`Buffer[f32]` and `Buffer[float]` only) |
 | `b.add_from(src, k)` | add `k * src[i]` to every `b[i]`, for buffers of the same length (`Buffer[f32]` and `Buffer[float]` only; `src` may be `b`) |
+| `b.scale_from(src, k)` | set every `b[i]` to `k * src[i]`, for buffers of the same length (`Buffer[f32]` and `Buffer[float]` only) |
 
 An element of a `Buffer[i32]` or `Buffer[u8]` reads as an `int`, and one of a `Buffer[f32]` reads as
 an `f32` that widens to a `float` where a `float` is wanted. A store does not narrow by itself: write

@@ -624,10 +624,18 @@ fn bytes_builder_sig(name: &str) -> Option<Sig> {
     })
 }
 
-const BUFFER_METHODS: &[&str] = &["len", "fill", "copy_from", "scale", "add_from"];
+const BUFFER_METHODS: &[&str] = &[
+    "len",
+    "fill",
+    "copy_from",
+    "scale",
+    "add_from",
+    "scale_from",
+];
 
-/// The signature of a method of `Buffer[T]` (real-time design §3.1). `scale` and `add_from` take a
-/// `float` factor, and only buffers of `f32` and `float` have them (the call checker says so).
+/// The signature of a method of `Buffer[T]` (real-time design §3.1). `scale`, `add_from` and
+/// `scale_from` take a `float` factor, and only buffers of `f32` and `float` have them (the call
+/// checker says so).
 fn buffer_sig(t: &Ty, name: &str) -> Option<Sig> {
     let this = Ty::Adt(BUFFER_TYPE, vec![t.clone()]);
     Some(match name {
@@ -637,6 +645,11 @@ fn buffer_sig(t: &Ty, name: &str) -> Option<Sig> {
         "scale" => sig(Builtin::BufScale, vec![("k", Ty::Float)], Ty::Unit),
         "add_from" => sig(
             Builtin::BufAddFrom,
+            vec![("src", this), ("k", Ty::Float)],
+            Ty::Unit,
+        ),
+        "scale_from" => sig(
+            Builtin::BufScaleFrom,
             vec![("src", this), ("k", Ty::Float)],
             Ty::Unit,
         ),
@@ -1203,8 +1216,10 @@ impl FnCtx<'_, '_> {
             self.ck.report(diag.with_hint(hint));
             return Ok(self.error_expr(span));
         };
-        if matches!(sig.op, Builtin::BufScale | Builtin::BufAddFrom)
-            && let Ty::Adt(BUFFER_TYPE, a) = &recv_ty
+        if matches!(
+            sig.op,
+            Builtin::BufScale | Builtin::BufAddFrom | Builtin::BufScaleFrom
+        ) && let Ty::Adt(BUFFER_TYPE, a) = &recv_ty
             && let Some(elem) = a.first()
             && !matches!(elem, Ty::F32 | Ty::Float)
         {
@@ -1642,6 +1657,7 @@ fn changes_receiver(op: Builtin) -> bool {
             | Builtin::BufCopyFrom
             | Builtin::BufScale
             | Builtin::BufAddFrom
+            | Builtin::BufScaleFrom
     )
 }
 

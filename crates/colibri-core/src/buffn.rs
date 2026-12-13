@@ -26,12 +26,18 @@ fn message(e: BufError, elem: ElemKind, len: usize) -> String {
         BufError::Length { dst, src } => format!(
             "the buffers must have the same length: this one has {dst} elements and the other {src}"
         ),
-        BufError::TooLarge(n) => format!(
-            "a {this} of {n} elements would be more than a gigabyte (the most is {MAX_BYTES} bytes)"
-        ),
+        BufError::TooLarge(n) => too_large(elem, n),
         BufError::Frozen => crate::heap::FROZEN_MESSAGE.to_string(),
         BufError::IllTyped => format!("an ill-typed operation on a {this} of length {len}"),
     }
+}
+
+/// The panic message for a buffer of `n` elements that would be over [`MAX_BYTES`].
+fn too_large(elem: ElemKind, n: impl std::fmt::Display) -> String {
+    format!(
+        "a Buffer[{}] of {n} elements would be more than a gigabyte (the most is {MAX_BYTES} bytes)",
+        elem.name()
+    )
 }
 
 #[doc(hidden)]
@@ -54,18 +60,21 @@ pub trait BufOps: Engine {
             let Some(elem) = u8::try_from(*kind).ok().and_then(ElemKind::from_u8) else {
                 return Err(self.internal(fiber, span, "an unknown `Buffer` element type"));
             };
-            let Ok(len) = usize::try_from(*n) else {
+            if *n < 0 {
                 return Err(self.panic(
                     fiber,
                     span,
                     format!("a `Buffer` needs a length that is not negative, found {n}"),
                 ));
-            };
-            let bytes = len.saturating_mul(elem.size());
-            if bytes > MAX_BYTES {
-                let e = BufError::TooLarge(len);
-                return Err(self.panic(fiber, span, message(e, elem, 0)));
             }
+            // A length that does not fit a `usize` (a 32-bit target) is too large as well.
+            let fits = usize::try_from(*n)
+                .ok()
+                .filter(|&len| len.checked_mul(elem.size()).is_some_and(|b| b <= MAX_BYTES));
+            let Some(len) = fits else {
+                return Err(self.panic(fiber, span, too_large(elem, *n)));
+            };
+            let bytes = len * elem.size();
             // The zeroed block is what is charged, as for `repeat`.
             self.charge_bulk(fiber, span, bytes_steps(bytes), op, bytes)?;
             self.mem_reserve(fiber, span, bytes)?;
@@ -97,6 +106,10 @@ pub trait BufOps: Engine {
             },
             Builtin::BufAddFrom => match (other(1), args.get(2)) {
                 (Some(src), Some(Value::Float(k))) => buf.add_from(src, *k),
+                _ => Err(BufError::IllTyped),
+            },
+            Builtin::BufScaleFrom => match (other(1), args.get(2)) {
+                (Some(src), Some(Value::Float(k))) => buf.scale_from(src, *k),
                 _ => Err(BufError::IllTyped),
             },
             _ => return Err(self.internal(fiber, span, "not a `Buffer` built-in")),

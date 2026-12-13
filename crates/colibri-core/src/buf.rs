@@ -5,18 +5,31 @@
 //! `clone()` copies the elements. Its length is fixed when it is made, and the elements start at
 //! zero. Colibri code reads and writes one element at a time ([`BufObj::get`], [`BufObj::set`]) or
 //! a whole buffer ([`BufObj::fill`], [`BufObj::copy_from`], [`BufObj::scale`],
-//! [`BufObj::add_from`]).
+//! [`BufObj::add_from`], [`BufObj::scale_from`]).
 //!
 //! # Layout contract
 //!
-//! `repr(C)`, read by offset by code that is compiled ahead of time (`value::layout`): the
-//! pointer to the first element at [`PTR`], the length in elements (a `usize`) at [`LEN`], the
-//! [`ElemKind`] (a `u8`) at [`ELEM`], and the `frozen` flag (a `bool` byte, 0 or 1) at [`FROZEN`].
-//! Later fields are added after `frozen`, so these four offsets never move. Code that writes
-//! elements must see `frozen` as 0. Element `i` is at `ptr + i * elem.size()`, naturally aligned: the block is
-//! allocated with an alignment of 8 (a `Box<[u8]>` would be 1-aligned, and would claim unique
-//! ownership of memory that `ptr` also names), so any element type can be read through `ptr`
-//! with an ordinary load. `ptr` is dangling (8-aligned, never read or freed) while `len` is 0.
+//! `repr(C)`, read by offset by code that is compiled ahead of time (`value::layout`, real-time
+//! design §3.2 and §7.4.6): the pointer to the first element at [`PTR`], the length in elements
+//! (a `usize`) at [`LEN`], the [`ElemKind`] (a `u8`) at [`ELEM`], the `frozen` flag (a `bool`
+//! byte, 0 or 1) at [`FROZEN`], and the owned block at [`STORAGE`]. Compiled code reads `ptr`,
+//! `len`, `elem` and `frozen`, never `storage`; code that writes elements must see `frozen` as 0.
+//! A field added later goes after `storage`, so these offsets never move.
+//!
+//! Element `i` is at `ptr + i * elem.size()`, naturally aligned: the block is allocated with an
+//! alignment of 8 (a `Box<[u8]>` would be 1-aligned, and would claim unique ownership of memory
+//! that `ptr` also names), so any element type can be read through `ptr` with an ordinary load.
+//! While `len` is 0 nothing is read or written through `ptr`, which may then be dangling (an
+//! empty buffer) or null (the design's published buffer, §8.4).
+//!
+//! `ptr` and `len` are the view that every access goes through; `storage` is what the object
+//! owns and frees. For a buffer made here they name the same block (`storage == ptr`, and the
+//! block holds `len * elem.size()` bytes). `storage` is null only for an object that owns no
+//! memory: the handle that a `BufferSlot` hands to the interpreter (design §8.4), which rebinds
+//! `ptr` and `len` to memory owned elsewhere. Rebinding `ptr` or `len` is allowed only once
+//! `storage` is null (the owned block having been freed or moved out first), so `Drop` can
+//! always free `storage` with the size `len * elem.size()`. An empty owned buffer has a dangling
+//! `storage` (8-aligned, non-null, never freed).
 //!
 //! # Aliasing
 //!
@@ -89,7 +102,8 @@ impl ElemKind {
         }
     }
 
-    /// Whether the elements are floating point (the kinds `scale` and `add_from` work on).
+    /// Whether the elements are floating point (the kinds `scale`, `add_from` and `scale_from`
+    /// work on).
     #[inline]
     pub const fn is_float(self) -> bool {
         matches!(self, ElemKind::F32 | ElemKind::F64)
@@ -116,7 +130,7 @@ pub enum BufError {
     /// A value that is not of the element type, or an operation the element type does not have
     /// (the checker rules both out, so this is an internal error).
     IllTyped,
-    /// `copy_from` and `add_from` need buffers of one length.
+    /// `copy_from`, `add_from` and `scale_from` need buffers of one length.
     Length { dst: usize, src: usize },
     /// A buffer of this many elements is over [`MAX_BYTES`] (or its length is negative).
     TooLarge(usize),
@@ -127,14 +141,17 @@ pub enum BufError {
 /// A numeric buffer. See the module documentation for the layout contract.
 #[repr(C)]
 pub struct BufObj {
-    /// The first element: a block of `len * elem.size()` bytes, 8-aligned, owned by this object
-    /// and freed in `Drop`; dangling while `len` is 0.
+    /// The first element: `len` elements of `elem`, 8-aligned. For a buffer made here it is
+    /// `storage`.
     ptr: Cell<*mut u8>,
-    /// The number of elements. Never changes for an owned buffer.
+    /// The number of elements. Never changes while `storage` is not null.
     len: Cell<usize>,
     elem: ElemKind,
     /// Set for a `const` and for the copy a `Shared` hands out: every write is refused.
     frozen: Cell<bool>,
+    /// The block this object owns and frees in `Drop` (`len * elem.size()` bytes, 8-aligned;
+    /// dangling when that is 0), or null when it owns none. Never read by compiled code.
+    storage: Cell<*mut u8>,
 }
 
 /// Offset of the pointer to the first element.
@@ -145,12 +162,15 @@ pub const LEN: usize = offset_of!(BufObj, len);
 pub const ELEM: usize = offset_of!(BufObj, elem);
 /// Offset of the frozen flag (a `bool`: one byte, 0 or 1).
 pub const FROZEN: usize = offset_of!(BufObj, frozen);
+/// Offset of the owned block (never read by compiled code).
+pub const STORAGE: usize = offset_of!(BufObj, storage);
 /// The size of the object.
 pub const SIZE: usize = size_of::<BufObj>();
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
-    assert!(PTR == 0 && LEN == 8 && ELEM == 16 && FROZEN == 17);
+    assert!(PTR == 0 && LEN == 8 && ELEM == 16 && FROZEN == 17 && STORAGE == 24);
+    assert!(SIZE == 32);
     assert!(size_of::<ElemKind>() == 1);
 };
 
@@ -192,6 +212,7 @@ impl BufObj {
             len: Cell::new(len),
             elem,
             frozen: Cell::new(false),
+            storage: Cell::new(ptr),
         })
     }
 
@@ -293,7 +314,11 @@ impl BufObj {
                     let q = p.cast::<i64>();
                     (0..len).for_each(|i| q.add(i).write(*x));
                 }
-                (ElemKind::U8, Value::Int(x)) => ptr::write_bytes(p, *x as u8, len),
+                (ElemKind::U8, Value::Int(x)) => {
+                    if len != 0 {
+                        ptr::write_bytes(p, *x as u8, len);
+                    }
+                }
                 _ => return Err(BufError::IllTyped),
             }
         }
@@ -305,9 +330,14 @@ impl BufObj {
     pub fn copy_from(&self, src: &BufObj) -> Result<(), BufError> {
         self.writable()?;
         self.same_shape(src)?;
-        // SAFETY: both blocks hold `byte_len` bytes (same length and kind), and `ptr::copy`
-        // allows the ranges to overlap. A dangling pointer is fine for a count of 0.
-        unsafe { ptr::copy(src.ptr.get(), self.ptr.get(), self.byte_len()) };
+        let bytes = self.byte_len();
+        if bytes == 0 {
+            // Nothing to copy, and `ptr` may be null (an emptied buffer): no pointer is used.
+            return Ok(());
+        }
+        // SAFETY: both blocks hold `bytes` bytes (same length and kind) and their pointers are
+        // not null (`len` is not 0), and `ptr::copy` allows the ranges to overlap.
+        unsafe { ptr::copy(src.ptr.get(), self.ptr.get(), bytes) };
         Ok(())
     }
 
@@ -374,6 +404,36 @@ impl BufObj {
         Ok(())
     }
 
+    /// `self[i] = src[i] * k` for every `i`, computed as a `float` and rounded back for an `f32`
+    /// buffer; same length and kind, floating point only. `src` may be `self` (that is `scale`).
+    pub fn scale_from(&self, src: &BufObj, k: f64) -> Result<(), BufError> {
+        self.writable()?;
+        self.same_shape(src)?;
+        let len = self.len.get();
+        let (d, s) = (self.ptr.get(), src.ptr.get());
+        // SAFETY: in both arms both blocks hold `len` elements, each in bounds and aligned. Each
+        // source element is read before the destination element of the same index is written,
+        // so a `src` that is `self` gives `scale`.
+        unsafe {
+            match self.elem {
+                ElemKind::F32 => {
+                    let (d, s) = (d.cast::<f32>(), s.cast::<f32>());
+                    for i in 0..len {
+                        d.add(i).write((f64::from(s.add(i).read()) * k) as f32);
+                    }
+                }
+                ElemKind::F64 => {
+                    let (d, s) = (d.cast::<f64>(), s.cast::<f64>());
+                    for i in 0..len {
+                        d.add(i).write(s.add(i).read() * k);
+                    }
+                }
+                _ => return Err(BufError::IllTyped),
+            }
+        }
+        Ok(())
+    }
+
     /// Refuses every later write: the buffer is a `const`, or came from a `Shared`.
     pub fn freeze(&self) {
         self.frozen.set(true);
@@ -396,9 +456,11 @@ impl BufObj {
     /// A new buffer with the same elements (not frozen).
     pub fn duplicate(&self) -> Rc<BufObj> {
         let copy = BufObj::alloc(self.elem, self.len.get());
-        // SAFETY: both blocks hold `byte_len` bytes and are different blocks.
-        unsafe {
-            ptr::copy_nonoverlapping(self.ptr.get(), copy.ptr.get(), self.byte_len());
+        let bytes = self.byte_len();
+        if bytes != 0 {
+            // SAFETY: both blocks hold `bytes` bytes, are not null (`len` is not 0) and are
+            // different blocks.
+            unsafe { ptr::copy_nonoverlapping(self.ptr.get(), copy.ptr.get(), bytes) };
         }
         copy
     }
@@ -407,8 +469,11 @@ impl BufObj {
     /// tests read).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = vec![0u8; self.byte_len()];
-        // SAFETY: the block holds `byte_len` bytes, and `out` is a different block of as many.
-        unsafe { ptr::copy_nonoverlapping(self.ptr.get(), out.as_mut_ptr(), out.len()) };
+        if !out.is_empty() {
+            // SAFETY: the block holds `byte_len` bytes and is not null (`len` is not 0), and
+            // `out` is a different block of as many.
+            unsafe { ptr::copy_nonoverlapping(self.ptr.get(), out.as_mut_ptr(), out.len()) };
+        }
         out
     }
 
@@ -419,7 +484,9 @@ impl BufObj {
             return None;
         }
         let buf = BufObj::zeroed(elem, bytes.len() / elem.size()).ok()?;
-        // SAFETY: the new block holds `bytes.len()` bytes, and `bytes` is a different block.
+        // SAFETY: the new block holds `bytes.len()` bytes, and `bytes` is a different block
+        // (both pointers are non-null and aligned even when the count is 0: the new buffer's
+        // is dangling, not null).
         unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), buf.ptr.get(), bytes.len()) };
         Some(buf)
     }
@@ -446,12 +513,15 @@ impl BufObj {
 
 impl Drop for BufObj {
     fn drop(&mut self) {
+        let storage = self.storage.get();
         let bytes = self.byte_len();
-        if bytes != 0 {
-            // SAFETY: a non-empty block came from `alloc_zeroed` in `zeroed` with this layout
-            // (the size is `len * elem.size()`, which never changes, and the alignment 8), and is
+        if !storage.is_null() && bytes != 0 {
+            debug_assert!(ptr::eq(storage, self.ptr.get()));
+            // SAFETY: a non-null `storage` of a non-empty buffer came from `alloc_zeroed` in
+            // `alloc` with this layout: the size is `len * elem.size()` (`len` does not change
+            // while `storage` is not null, module documentation) and the alignment 8. It is
             // freed only here.
-            unsafe { dealloc(self.ptr.get(), block(bytes)) };
+            unsafe { dealloc(storage, block(bytes)) };
         }
     }
 }
