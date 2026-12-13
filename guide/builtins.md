@@ -84,7 +84,7 @@ A number type's name converts to it: `int(3.9)` is `3`, and `u8(n)` panics when 
 | Method | On | What it does |
 |--------|----|--------------|
 | `abs()` | signed integers, floats | absolute value (panics for the smallest integer) |
-| `min(other)`, `max(other)` | all numbers | the smaller or the larger of the two; for floats, a `nan` operand is ignored (`nan` only when both are), and which zero comes back for `0.0` and `-0.0` is not specified |
+| `min(other)`, `max(other)` | all numbers | the smaller or the larger of the two; for floats, a `nan` operand is ignored (`nan` only when both are), and for `0.0` and `-0.0` `min` gives `-0.0` and `max` gives `0.0`, in either order |
 | `clamp(lo, hi)` | all numbers | `self` clamped between `lo` and `hi` (panics if `lo > hi` or either bound is `NaN`) |
 | `pow(exp: int)` | integers | power; panics on overflow |
 | `wrapping_add(o)`, `wrapping_sub(o)`, `wrapping_mul(o)` | integers | wrap around instead of panicking |

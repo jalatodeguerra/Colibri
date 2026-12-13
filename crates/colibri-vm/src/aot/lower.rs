@@ -14,18 +14,23 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use colibri_check::hir::{CmpOp, FnId, Lit, TypeDefKind};
+use colibri_check::hir::{CmpOp, FnId, HostFnId, Lit, MathFn, Num, NumMethod, TypeDefKind};
 use colibri_check::types::TypeId;
 use colibri_core::value::Value as CoValue;
 use colibri_rt_abi::{
-    FAULT_BOUNDS, FAULT_DIV_ZERO, FAULT_FROZEN_WRITE, FAULT_HELD_LIST, FAULT_OVERFLOW,
+    FAULT_BOUNDS, FAULT_DIV_ZERO, FAULT_FROZEN_WRITE, FAULT_HELD_LIST, FAULT_INTRINSIC,
+    FAULT_OVERFLOW,
 };
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F64, I8, I32, I64};
-use cranelift_codegen::ir::{Block, FuncRef, InstBuilder, MemFlagsData, Type, Value};
+use cranelift_codegen::ir::{
+    AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, SigRef, Signature, Type, Value,
+};
+use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, Variable};
 
 use super::contract::Contract;
+use super::host::{self, Lowering, MathHost};
 use super::kinds::{Eff, FnInfo, Kind, Refusal, Reg, Slot};
 use crate::bytecode::Op;
 
@@ -71,7 +76,14 @@ pub(super) struct Em<'a, 'b> {
     fault_ret: Block,
     /// One cold block per fault code and line (see [`Em::fault_block`]).
     fault_blocks: BTreeMap<(u32, u32), Block>,
+    /// One cold block per line that completes a fault a run-time function wrote (see
+    /// [`Em::call_table`]).
+    late_blocks: BTreeMap<u32, Block>,
     funcs: &'a HashMap<FnId, FuncRef>,
+    call_conv: CallConv,
+    /// Where each shim's slot is: `HOST + index`.
+    shims: &'a HashMap<HostFnId, u32>,
+    sigs: HashMap<(Vec<Type>, Option<Type>), SigRef>,
 }
 
 impl<'a, 'b> Em<'a, 'b> {
@@ -82,6 +94,8 @@ impl<'a, 'b> Em<'a, 'b> {
         io: Value,
         fault_ret: Block,
         funcs: &'a HashMap<FnId, FuncRef>,
+        call_conv: CallConv,
+        shims: &'a HashMap<HostFnId, u32>,
     ) -> Self {
         Em {
             b,
@@ -92,7 +106,11 @@ impl<'a, 'b> Em<'a, 'b> {
             blocks: BTreeMap::new(),
             fault_ret,
             fault_blocks: BTreeMap::new(),
+            late_blocks: BTreeMap::new(),
             funcs,
+            call_conv,
+            shims,
+            sigs: HashMap::new(),
         }
     }
 
@@ -218,7 +236,264 @@ impl<'a, 'b> Em<'a, 'b> {
                 .store(flags(), code_v, self.io, ct.io_fault + ct.io_fault_code);
             self.b.ins().jump(self.fault_ret, &[]);
         }
-        self.fault_blocks.keys().map(|(_, line)| *line).collect()
+        // The faults a run-time function wrote (`code` and `aux` are in the block already): the
+        // function and the line are this one's.
+        let late: Vec<(u32, Block)> = self.late_blocks.iter().map(|(k, v)| (*k, *v)).collect();
+        for (line, blk) in &late {
+            self.b.switch_to_block(*blk);
+            let ct = self.ct;
+            let fn_id = self.b.ins().iconst(I32, i64::from(self.an.id.0));
+            let line_v = self.b.ins().iconst(I32, i64::from(*line));
+            self.b
+                .ins()
+                .store(flags(), fn_id, self.io, ct.io_fault + ct.io_fault_fn_id);
+            self.b
+                .ins()
+                .store(flags(), line_v, self.io, ct.io_fault + ct.io_fault_line);
+            self.b.ins().jump(self.fault_ret, &[]);
+        }
+        self.fault_blocks
+            .keys()
+            .map(|(_, line)| *line)
+            .chain(late.iter().map(|(line, _)| *line))
+            .collect()
+    }
+
+    // ---- the run-time table ----
+
+    /// Calls the function in slot `slot` of the `RtTable` of the block (`io.rt`, 7.4.5): the
+    /// table and its entries are fixed for the whole call, so their loads are read-only.
+    fn call_table(
+        &mut self,
+        slot: u32,
+        params: &[Type],
+        ret: Option<Type>,
+        args: &[Value],
+    ) -> Option<Value> {
+        let ro = flags().with_readonly(true);
+        let ct = self.ct;
+        let rt = self.b.ins().load(I64, ro, self.io, ct.io_rt);
+        let fns = self.b.ins().load(I64, ro, rt, ct.rt_fns);
+        let f = self.b.ins().load(
+            I64,
+            ro,
+            fns,
+            i32::try_from(slot * 8).expect("a slot number"),
+        );
+        let key = (params.to_vec(), ret);
+        let sig = match self.sigs.get(&key) {
+            Some(s) => *s,
+            None => {
+                let mut sig = Signature::new(self.call_conv);
+                sig.params.extend(params.iter().map(|t| AbiParam::new(*t)));
+                sig.returns.extend(ret.map(AbiParam::new));
+                let r = self.b.import_signature(sig);
+                self.sigs.insert(key, r);
+                r
+            }
+        };
+        let inst = self.b.ins().call_indirect(sig, f, args);
+        self.b.inst_results(inst).first().copied()
+    }
+
+    /// After a call of a run-time function that may fault: a fault code in the block (the function
+    /// wrote the code and `aux`) is completed with this function and line and returned through.
+    fn complete_fault_if_any(&mut self, pc: usize) {
+        let ct = self.ct;
+        let code = self
+            .b
+            .ins()
+            .load(I32, flags(), self.io, ct.io_fault + ct.io_fault_code);
+        let line = self.an.lines[pc];
+        let late = match self.late_blocks.get(&line) {
+            Some(b) => *b,
+            None => {
+                let b = self.b.create_block();
+                self.b.set_cold_block(b);
+                self.late_blocks.insert(line, b);
+                b
+            }
+        };
+        let cont = self.b.create_block();
+        self.b.ins().brif(code, late, &[], cont, &[]);
+        self.b.switch_to_block(cont);
+    }
+
+    /// A pure one-argument run-time function (`f64 -> f64`).
+    fn table_f1(&mut self, slot: u32, x: Value) -> Value {
+        self.call_table(slot, &[F64], Some(F64), &[x])
+            .expect("a result")
+    }
+
+    fn table_f2(&mut self, slot: u32, x: Value, y: Value) -> Value {
+        self.call_table(slot, &[F64, F64], Some(F64), &[x, y])
+            .expect("a result")
+    }
+
+    // ---- numbers: the operations that host functions and methods share ----
+
+    /// `lo > hi || lo is nan || hi is nan` is an empty range: the `INTRINSIC` fault; then Rust's
+    /// `f64::clamp` (a `nan` `x` stays one, a zero keeps its sign).
+    fn float_clamp(&mut self, x: Value, lo: Value, hi: Value, pc: usize) -> Value {
+        let gt = self.b.ins().fcmp(FloatCC::GreaterThan, lo, hi);
+        let nlo = self.b.ins().fcmp(FloatCC::Unordered, lo, lo);
+        let nhi = self.b.ins().fcmp(FloatCC::Unordered, hi, hi);
+        let bad = self.b.ins().bor(gt, nlo);
+        let bad = self.b.ins().bor(bad, nhi);
+        self.fault_if(bad, FAULT_INTRINSIC, pc, &[]);
+        let below = self.b.ins().fcmp(FloatCC::LessThan, x, lo);
+        let x = self.b.ins().select(below, lo, x);
+        let above = self.b.ins().fcmp(FloatCC::GreaterThan, x, hi);
+        self.b.ins().select(above, hi, x)
+    }
+
+    fn int_clamp(&mut self, x: Value, lo: Value, hi: Value, pc: usize) -> Value {
+        let empty = self.b.ins().icmp(IntCC::SignedGreaterThan, lo, hi);
+        self.fault_if(empty, FAULT_INTRINSIC, pc, &[]);
+        let x = self.b.ins().smax(x, lo);
+        self.b.ins().smin(x, hi)
+    }
+
+    /// `abs` of an `int`: the smallest one overflows.
+    fn int_abs(&mut self, x: Value, pc: usize) -> Value {
+        let min = self.b.ins().icmp_imm_s(IntCC::Equal, x, i64::MIN);
+        self.fault_if(min, FAULT_OVERFLOW, pc, &[]);
+        self.b.ins().iabs(x)
+    }
+
+    /// `math.floor_div(a, b)`: the quotient rounded down.
+    fn floor_div(&mut self, a: Value, b: Value, pc: usize) -> Value {
+        let zero = self.b.ins().icmp_imm_s(IntCC::Equal, b, 0);
+        self.fault_if(zero, FAULT_DIV_ZERO, pc, &[]);
+        let m1 = self.b.ins().icmp_imm_s(IntCC::Equal, b, -1);
+        let min = self.b.ins().icmp_imm_s(IntCC::Equal, a, i64::MIN);
+        let both = self.b.ins().band(m1, min);
+        self.fault_if(both, FAULT_OVERFLOW, pc, &[]);
+        let q = self.b.ins().sdiv(a, b);
+        let r = self.b.ins().srem(a, b);
+        let has_r = self.b.ins().icmp_imm_s(IntCC::NotEqual, r, 0);
+        let an = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, a, 0);
+        let bn = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, b, 0);
+        let differ = self.b.ins().bxor(an, bn);
+        let down = self.b.ins().band(has_r, differ);
+        let down = self.b.ins().uextend(I64, down);
+        self.b.ins().isub(q, down)
+    }
+
+    /// `math.floor_mod(a, b)`: the remainder with the sign of `b`; `MIN % -1` is `0`.
+    fn floor_mod(&mut self, a: Value, b: Value, pc: usize) -> Value {
+        let zero = self.b.ins().icmp_imm_s(IntCC::Equal, b, 0);
+        self.fault_if(zero, FAULT_DIV_ZERO, pc, &[]);
+        // `x % -1` is 0 for every `x`: divide by 1 instead, so `MIN % -1` never reaches the
+        // hardware divide.
+        let m1 = self.b.ins().icmp_imm_s(IntCC::Equal, b, -1);
+        let one = self.b.ins().iconst(I64, 1);
+        let d = self.b.ins().select(m1, one, b);
+        let r = self.b.ins().srem(a, d);
+        let has_r = self.b.ins().icmp_imm_s(IntCC::NotEqual, r, 0);
+        let rn = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, r, 0);
+        let bn = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, b, 0);
+        let differ = self.b.ins().bxor(rn, bn);
+        let adjust = self.b.ins().band(has_r, differ);
+        let shifted = self.b.ins().iadd(r, b);
+        self.b.ins().select(adjust, shifted, r)
+    }
+
+    /// A function of the `math` module (`args` are its operands, in order).
+    fn math_host(&mut self, m: MathHost, args: &[Value], pc: usize) -> Value {
+        let sl = self.ct.slots;
+        let a = args[0];
+        match m {
+            MathHost::Sqrt => self.b.ins().sqrt(a),
+            MathHost::Floor => self.table_f1(sl.floor, a),
+            MathHost::Ceil => self.table_f1(sl.ceil, a),
+            MathHost::Round => self.table_f1(sl.round, a),
+            MathHost::Fract => {
+                let t = self.table_f1(sl.math[host::math_fn_index(MathFn::Trunc)], a);
+                self.b.ins().fsub(a, t)
+            }
+            MathHost::Radians => {
+                let k = self.b.ins().f64const(std::f64::consts::PI / 180.0);
+                self.b.ins().fmul(a, k)
+            }
+            MathHost::Degrees => {
+                let k = self.b.ins().f64const(180.0 / std::f64::consts::PI);
+                self.b.ins().fmul(a, k)
+            }
+            MathHost::Signf => {
+                // `nan` and zero stay as they are; every other value is `+-1.0`.
+                let nan = self.b.ins().fcmp(FloatCC::Unordered, a, a);
+                let z = self.b.ins().f64const(0.0);
+                let zero = self.b.ins().fcmp(FloatCC::Equal, a, z);
+                let keep = self.b.ins().bor(nan, zero);
+                let one = self.b.ins().f64const(1.0);
+                let signed = self.b.ins().fcopysign(one, a);
+                self.b.ins().select(keep, a, signed)
+            }
+            MathHost::Log => self.table_f2(sl.log, a, args[1]),
+            MathHost::Lerp => {
+                let d = self.b.ins().fsub(args[1], a);
+                let t = self.b.ins().fmul(d, args[2]);
+                self.b.ins().fadd(a, t)
+            }
+            MathHost::IsNan => self.b.ins().fcmp(FloatCC::Unordered, a, a),
+            MathHost::IsFinite => {
+                let abs = self.b.ins().fabs(a);
+                let inf = self.b.ins().f64const(f64::INFINITY);
+                self.b.ins().fcmp(FloatCC::LessThan, abs, inf)
+            }
+            MathHost::Clampf => self.float_clamp(a, args[1], args[2], pc),
+            MathHost::IMin => self.b.ins().smin(a, args[1]),
+            MathHost::IMax => self.b.ins().smax(a, args[1]),
+            MathHost::IClamp => self.int_clamp(a, args[1], args[2], pc),
+            MathHost::IAbs => self.int_abs(a, pc),
+            MathHost::ISign => {
+                let pos = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, a, 0);
+                let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, a, 0);
+                let pos = self.b.ins().uextend(I64, pos);
+                let neg = self.b.ins().uextend(I64, neg);
+                self.b.ins().isub(pos, neg)
+            }
+            MathHost::FloorDiv => self.floor_div(a, args[1], pc),
+            MathHost::FloorMod => self.floor_mod(a, args[1], pc),
+            MathHost::Gcd => {
+                let r = self
+                    .call_table(sl.gcd, &[I64, I64, I64], Some(I64), &[self.io, a, args[1]])
+                    .expect("a result");
+                self.complete_fault_if_any(pc);
+                r
+            }
+        }
+    }
+
+    /// A numeric method; the operands are the receiver and the arguments.
+    fn num_method(&mut self, m: NumMethod, num: Num, args: &[Value], pc: usize) -> Value {
+        let sl = self.ct.slots;
+        let a = args[0];
+        if num == Num::Float {
+            return match m {
+                NumMethod::Abs => self.b.ins().fabs(a),
+                NumMethod::Sqrt => self.b.ins().sqrt(a),
+                NumMethod::Floor => self.table_f1(sl.floor, a),
+                NumMethod::Ceil => self.table_f1(sl.ceil, a),
+                NumMethod::Round => self.table_f1(sl.round, a),
+                NumMethod::IsNan => self.b.ins().fcmp(FloatCC::Unordered, a, a),
+                NumMethod::Min => self.table_f2(sl.fmin, a, args[1]),
+                NumMethod::Max => self.table_f2(sl.fmax, a, args[1]),
+                NumMethod::Clamp => self.float_clamp(a, args[1], args[2], pc),
+                other => unreachable!("the analysis refused {other:?} on a float"),
+            };
+        }
+        match m {
+            NumMethod::Abs => self.int_abs(a, pc),
+            NumMethod::Min => self.b.ins().smin(a, args[1]),
+            NumMethod::Max => self.b.ins().smax(a, args[1]),
+            NumMethod::Clamp => self.int_clamp(a, args[1], args[2], pc),
+            NumMethod::WrappingAdd => self.b.ins().iadd(a, args[1]),
+            NumMethod::WrappingSub => self.b.ins().isub(a, args[1]),
+            NumMethod::WrappingMul => self.b.ins().imul(a, args[1]),
+            other => unreachable!("the analysis refused {other:?} on an int"),
+        }
     }
 
     // ---- objects and lists ----
@@ -749,8 +1024,76 @@ impl<'a, 'b> Em<'a, 'b> {
                 let (base, off) = self.field_addr(ov, t, idx);
                 self.store_payload(&k, base, off, val);
             }
+            Op::Math { f, d, a, b } => {
+                let slot = self.ct.slots.math[host::math_fn_index(f)];
+                let x = self.get(st, a);
+                let v = if f.arity() == 2 {
+                    let y = self.get(st, b);
+                    self.table_f2(slot, x, y)
+                } else {
+                    self.table_f1(slot, x)
+                };
+                self.set(d, &Kind::Float, v);
+            }
+            Op::CallHost { d, base, site } => {
+                let call = host::host_call(self.an.prog, &self.an.chunk, site)?;
+                let mut args = Vec::new();
+                for k in 0..call.params.len() {
+                    args.push(self.get(st, base + k as u16));
+                }
+                match call.lowering {
+                    Lowering::Math(m) => {
+                        let v = self.math_host(m, &args, pc);
+                        self.set(d, &call.ret, v);
+                    }
+                    Lowering::Shim => {
+                        let slot = self.ct.slots.host + self.shims[&call.id];
+                        let mut params = vec![I64];
+                        params.extend(call.params.iter().filter_map(cl_type));
+                        let mut all = vec![self.io];
+                        all.extend(args);
+                        let r = self.call_table(slot, &params, cl_type(&call.ret), &all);
+                        if let Some(v) = r {
+                            self.set(d, &call.ret, v);
+                        }
+                        self.complete_fault_if_any(pc);
+                    }
+                }
+            }
+            Op::Intrinsic { d, base, site } => {
+                let call = host::num_call(&self.an.chunk, site)?;
+                let mut args = Vec::new();
+                for k in 0..call.params.len() {
+                    args.push(self.get(st, base + k as u16));
+                }
+                let v = self.num_method(call.m, call.num, &args, pc);
+                self.set(d, &call.ret, v);
+            }
             other => return Err(format!("this instruction has no compiled form: {other:?}")),
         }
         Ok(false)
     }
+}
+
+/// Whether a function of the `math` module is lowered through the table (and so adds the run-time
+/// functions' stack to the bound).
+pub(super) fn math_host_uses_table(m: MathHost) -> bool {
+    matches!(
+        m,
+        MathHost::Floor
+            | MathHost::Ceil
+            | MathHost::Round
+            | MathHost::Fract
+            | MathHost::Log
+            | MathHost::Gcd
+    )
+}
+
+/// The same for a numeric method.
+pub(super) fn num_method_uses_table(m: NumMethod, num: Num) -> bool {
+    num == Num::Float
+        && matches!(
+            m,
+            NumMethod::Floor | NumMethod::Ceil | NumMethod::Round | NumMethod::Min | NumMethod::Max
+        )
 }

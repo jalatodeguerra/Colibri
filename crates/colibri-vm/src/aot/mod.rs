@@ -26,25 +26,31 @@
 //! table, line tables and layout record (11).
 
 pub mod contract;
+mod host;
 mod kinds;
 mod lower;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::rc::Rc;
 
+use cranelift_codegen::RelocTarget;
 use cranelift_codegen::ir::types::I64;
-use cranelift_codegen::ir::{AbiParam, Signature, UserFuncName};
+use cranelift_codegen::ir::{AbiParam, ExternalName, Signature, UserFuncName};
+use cranelift_codegen::isa::TargetIsa;
+use cranelift_codegen::settings::{Flags, ProbestackStrategy};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module};
 
-use colibri_check::hir::{FnId, Program};
+use colibri_check::hir::{FnId, HostFnId, Program};
+use colibri_rt_abi::{ShimTy, slot};
 use colibri_syntax::Span;
 
 pub use contract::{Contract, contract_layout};
+pub use host::MATH_HOST_FNS;
 use kinds::FnInfo;
 pub use kinds::Refusal;
 
@@ -58,8 +64,15 @@ pub enum Error {
     /// The layout contract does not have a number the compiler needs, or disagrees with
     /// `colibri-rt-abi`.
     Layout(String),
-    /// The bytecode compiler or Cranelift failed.
+    /// The bytecode compiler or Cranelift failed, or the module is not set up for the compiler
+    /// (see [`REQUIRED_FLAGS`]), or a function would reference a symbol of the object's own.
     Backend(String),
+    /// The static stack bound of an entry is over the limit (design 7.4.8).
+    Stack {
+        function: String,
+        bound: u64,
+        limit: u64,
+    },
 }
 
 impl fmt::Display for Error {
@@ -68,6 +81,15 @@ impl fmt::Display for Error {
             Error::Refused(r) => write!(f, "not compilable: {r}"),
             Error::Layout(m) => write!(f, "layout contract: {m}"),
             Error::Backend(m) => write!(f, "backend: {m}"),
+            Error::Stack {
+                function,
+                bound,
+                limit,
+            } => write!(
+                f,
+                "the stack of `{function}` can reach {bound} bytes, over the limit of {limit} \
+                 (design 7.4.8)"
+            ),
         }
     }
 }
@@ -98,6 +120,95 @@ pub struct Compiled {
     /// The line of every fault site compiled, as `(fn_id, line)`: what a `line` table of the
     /// object (row 11) is made from.
     pub fault_lines: Vec<(u32, u32)>,
+    /// The realtime host functions the program calls through a shim, numbered from
+    /// `slot::HOST` in the order of `HostFnId`: what [`build_table`] fills.
+    pub shims: Vec<ShimUse>,
+    /// The static stack bound (7.4.8).
+    pub stack: StackReport,
+}
+
+/// A host function that compiled code calls through the table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShimUse {
+    pub host_fn: HostFnId,
+    /// `module.name`.
+    pub name: String,
+    /// The slot in the table: `slot::HOST + index`.
+    pub slot: u32,
+    pub params: Vec<ShimTy>,
+    pub ret: ShimTy,
+}
+
+/// The static stack bound of the compiled call graph (design 7.4.8).
+///
+/// Recursion is refused, so the graph of an entry is acyclic and its worst depth is the largest
+/// sum of frame sizes along a path, plus [`Options::runtime_stack`] for the run-time function
+/// (a wrapper or a shim) that the deepest path may be in. A frame is what Cranelift reserves
+/// (spills, outgoing arguments, saved registers) plus the return address and the saved frame
+/// pointer, 16 bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StackReport {
+    /// The frame of each function, in `FnId` order.
+    pub frames: Vec<(FnId, u64)>,
+    /// The bound of each root, in the order given to [`compile`].
+    pub roots: Vec<(FnId, u64)>,
+    /// The largest frame of any function, which the build prints.
+    pub largest_frame: u64,
+    /// The largest bound of any root.
+    pub bound: u64,
+}
+
+/// What a module must be set up with for the compiler: stack probes that are inline code
+/// (`enable_probestack`, `probestack_strategy = inline`) on every target, because the default
+/// strategy calls a probe function, which would be an undefined symbol (7.4.5). [`compile`]
+/// refuses a module that does not have them.
+pub const REQUIRED_FLAGS: [(&str, &str); 2] = [
+    ("enable_probestack", "true"),
+    ("probestack_strategy", "inline"),
+];
+
+/// The bytes of stack the run-time functions may use below a compiled frame, by default: the
+/// math wrappers are leaf functions over `libm`, and a host shim is documented to stay under
+/// this. A shim that needs more must not run on the audio thread.
+pub const RUNTIME_STACK: u64 = 16 * 1024;
+
+/// The default limit of the stack bound: a conservative audio-thread stack (`[realtime] stack`
+/// in `colibri.toml`, row 11).
+pub const STACK_LIMIT: u64 = 256 * 1024;
+
+/// How [`compile_with`] checks the stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// A bound over this is [`Error::Stack`].
+    pub stack_limit: u64,
+    /// The stack the run-time functions below a compiled frame may use.
+    pub runtime_stack: u64,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            stack_limit: STACK_LIMIT,
+            runtime_stack: RUNTIME_STACK,
+        }
+    }
+}
+
+/// The table a `Compiled` needs, for the host's shims by name: the math wrappers, then every shim
+/// the program calls, checked against the signature the compiler used. `shim_of` is asked for
+/// each host function by `(module, name)`.
+pub fn build_table(
+    compiled: &Compiled,
+    shim_of: &dyn Fn(&str) -> Option<colibri_rt_abi::RtShim>,
+) -> Result<colibri_rt_abi::rt::RtTableBuf, colibri_rt_abi::rt::TableError> {
+    use colibri_rt_abi::rt::{RtTableBuilder, TableError};
+    let mut b = RtTableBuilder::new();
+    b.with_math();
+    for s in &compiled.shims {
+        let shim = shim_of(&s.name).ok_or_else(|| TableError::Missing(s.name.clone()))?;
+        b.host(s.slot - slot::HOST, &s.name, &shim, &s.params, s.ret)?;
+    }
+    Ok(b.finish())
 }
 
 /// The symbol of function `id`: `colibri_f<id>_<name>` with every non-alphanumeric byte of the
@@ -184,17 +295,109 @@ fn refuse_recursion(ans: &BTreeMap<FnId, FnInfo>) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Compiles `roots` and everything they call into `module`.
-///
-/// `line_of` maps a span of the program to its 1-based source line (0 for a span of no file the
-/// caller knows), for the refusals and the fault records. A form outside the subset is
-/// [`Error::Refused`] and nothing is defined in the module for it.
+/// The module's flags must have inline stack probes (see [`REQUIRED_FLAGS`]).
+fn check_flags(flags: &Flags) -> Result<(), Error> {
+    if !flags.enable_probestack() || flags.probestack_strategy() != ProbestackStrategy::Inline {
+        return Err(Error::Backend(
+            "the module must be set up with `enable_probestack = true` and `probestack_strategy \
+             = inline` (aot::REQUIRED_FLAGS): the default strategy calls a probe function, an \
+             undefined symbol of the object (design 7.4.5)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a function whose machine code references anything but the compiled functions of the
+/// module: a Cranelift libcall (`floor` without SSE4.1, a probe function, `memcpy`, ...) is a
+/// symbol the object does not define, and so one the zero-undefined-symbol gate (7.4.5) rejects.
+/// The table is how compiled code reaches the runtime; nothing else may be named.
+fn check_symbols(
+    name: &str,
+    isa: &dyn TargetIsa,
+    cctx: &cranelift_codegen::Context,
+) -> Result<(), Error> {
+    let _ = isa;
+    let Some(code) = cctx.compiled_code() else {
+        return Err(Error::Backend(format!("{name}: no compiled code")));
+    };
+    for r in code.buffer.relocs() {
+        match &r.target {
+            RelocTarget::ExternalName(ExternalName::User(_)) | RelocTarget::Label(_) => {}
+            RelocTarget::ExternalName(other) => {
+                return Err(Error::Backend(format!(
+                    "{name}: the machine code references {other:?}, a symbol outside the module \
+                     (design 7.4.5: compiled code reaches the runtime only through the table)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The largest sum of frames over a path of the (acyclic) call graph of each root.
+fn stack_report(
+    ans: &BTreeMap<FnId, FnInfo>,
+    frames: &BTreeMap<FnId, u64>,
+    roots: &[FnId],
+    runtime_stack: u64,
+) -> StackReport {
+    // Post-order over the acyclic graph, so that every callee has its bound before its caller.
+    let mut bound: HashMap<FnId, u64> = HashMap::new();
+    for root in ans.keys() {
+        let mut path = vec![(*root, ans[root].calls.iter().copied().collect::<Vec<_>>())];
+        while let Some((f, rest)) = path.last_mut() {
+            let f = *f;
+            if let Some(g) = rest.pop() {
+                if !bound.contains_key(&g) {
+                    path.push((g, ans[&g].calls.iter().copied().collect()));
+                }
+                continue;
+            }
+            let below = ans[&f]
+                .calls
+                .iter()
+                .map(|c| bound[c])
+                .max()
+                .unwrap_or(0)
+                .max(if ans[&f].uses_table { runtime_stack } else { 0 });
+            bound.insert(f, frames[&f] + below);
+            path.pop();
+        }
+    }
+    let roots: Vec<(FnId, u64)> = roots.iter().map(|r| (*r, bound[r])).collect();
+    StackReport {
+        frames: frames.iter().map(|(f, b)| (*f, *b)).collect(),
+        largest_frame: frames.values().copied().max().unwrap_or(0),
+        bound: roots.iter().map(|(_, b)| *b).max().unwrap_or(0),
+        roots,
+    }
+}
+
+/// Compiles `roots` and everything they call into `module`, with the default [`Options`].
 pub fn compile<M: Module>(
     module: &mut M,
     prog: &Program,
     roots: &[FnId],
     line_of: &dyn Fn(Span) -> u32,
 ) -> Result<Compiled, Error> {
+    compile_with(module, prog, roots, line_of, &Options::default())
+}
+
+/// Compiles `roots` and everything they call into `module`.
+///
+/// `line_of` maps a span of the program to its 1-based source line (0 for a span of no file the
+/// caller knows), for the refusals and the fault records. A form outside the subset is
+/// [`Error::Refused`] and nothing is defined in the module for it. The module must have the
+/// [`REQUIRED_FLAGS`]; the stack bound of every root must be within `options.stack_limit`.
+pub fn compile_with<M: Module>(
+    module: &mut M,
+    prog: &Program,
+    roots: &[FnId],
+    line_of: &dyn Fn(Span) -> u32,
+    options: &Options,
+) -> Result<Compiled, Error> {
+    check_flags(module.isa().flags())?;
     let ct = Contract::running().map_err(Error::Layout)?;
     let env = CompileEnv::for_program(prog);
     // 1. Analyse the call graph from the roots.
@@ -216,6 +419,17 @@ pub fn compile<M: Module>(
         ans.insert(f, an);
     }
     refuse_recursion(&ans)?;
+    // The host functions called through a shim, numbered in the order of their ids.
+    let shim_ids: BTreeSet<HostFnId> = ans.values().flat_map(|a| a.shims.iter().copied()).collect();
+    let shim_index: HashMap<HostFnId, u32> = shim_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (*id, i as u32))
+        .collect();
+    let shims: Vec<ShimUse> = shim_ids
+        .iter()
+        .map(|id| host::shim_use(prog, *id, ct.slots.host + shim_index[id]))
+        .collect();
     // 2. Declare every function, so that calls can name each other.
     let mut ids: HashMap<FnId, FuncId> = HashMap::new();
     let mut functions = Vec::new();
@@ -238,10 +452,12 @@ pub fn compile<M: Module>(
     let mut cctx = module.make_context();
     let mut fctx = FunctionBuilderContext::new();
     let mut fault_lines = Vec::new();
+    let mut frames: BTreeMap<FnId, u64> = BTreeMap::new();
     for (f, an) in &ans {
         cctx.clear();
         cctx.func.signature = signature(module, an);
         cctx.func.name = UserFuncName::user(0, f.0);
+        let call_conv = cctx.func.signature.call_conv;
         let mut funcs = HashMap::new();
         for c in &an.calls {
             funcs.insert(*c, module.declare_func_in_func(ids[c], &mut cctx.func));
@@ -253,7 +469,16 @@ pub fn compile<M: Module>(
             b.switch_to_block(entry);
             let params: Vec<_> = b.block_params(entry).to_vec();
             let fault_ret = b.create_block();
-            let mut em = lower::Em::new(b, an, ct, params[0], fault_ret, &funcs);
+            let mut em = lower::Em::new(
+                b,
+                an,
+                ct,
+                params[0],
+                fault_ret,
+                &funcs,
+                call_conv,
+                &shim_index,
+            );
             let mut pi = 1;
             for (i, p) in an.params.iter().enumerate() {
                 if lower::cl_type(p).is_some() {
@@ -270,12 +495,32 @@ pub fn compile<M: Module>(
         module
             .define_function(ids[f], &mut cctx)
             .map_err(|e| Error::Backend(format!("{}: {e:?}", an.name)))?;
+        check_symbols(&an.name, module.isa(), &cctx)?;
+        let layout = cctx
+            .compiled_code()
+            .and_then(|c| c.buffer.frame_layout())
+            .ok_or_else(|| Error::Backend(format!("{}: no frame layout", an.name)))?;
+        // From the bottom of the frame to the frame pointer, and the saved frame pointer and the
+        // return address above it.
+        frames.insert(*f, u64::from(layout.frame_to_fp_offset) + 16);
         module.clear_context(&mut cctx);
     }
     fault_lines.sort_unstable();
     fault_lines.dedup();
+    let stack = stack_report(&ans, &frames, roots, options.runtime_stack);
+    for (r, bound) in &stack.roots {
+        if *bound > options.stack_limit {
+            return Err(Error::Stack {
+                function: ans[r].name.clone(),
+                bound: *bound,
+                limit: options.stack_limit,
+            });
+        }
+    }
     Ok(Compiled {
         functions,
         fault_lines,
+        shims,
+        stack,
     })
 }

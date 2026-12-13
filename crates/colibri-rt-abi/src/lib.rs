@@ -10,14 +10,29 @@
 //! [`IOBLOCK_ABI`], and the compiler records `abi`, `size` and the offsets it uses in the layout
 //! contract of `colibri-core` (the `io.*` entries), so a stale object is refused.
 //!
+//! The [`slot`] module fixes the numbers of the [`RtTable`] (7.4.5): the table is the only way
+//! compiled code reaches the runtime (the math wrappers, the host shims), so these numbers are
+//! part of [`IOBLOCK_ABI`] and of the layout contract (`io.rt.slot.*`). With the feature `rt` the
+//! crate also has the other side: the wrappers themselves (over the `libm` crate, never the
+//! platform's), the shim guard that turns a panic into the `SHIM_PANIC` fault, and the builder
+//! that fills a table (module [`rt`]). Without it the crate has no dependencies.
+//!
 //! Only 64-bit targets are supported, like the rest of the layout contract.
 #![no_std]
+
+#[cfg(feature = "rt")]
+extern crate alloc;
+#[cfg(feature = "rt")]
+extern crate std;
+
+#[cfg(feature = "rt")]
+pub mod rt;
 
 use core::mem::{offset_of, size_of};
 
 /// The version of the [`IoBlock`] layout. Bumped on any change to a type of this crate that
 /// compiled code reads or writes. The object carries the number it was compiled against.
-pub const IOBLOCK_ABI: u32 = 1;
+pub const IOBLOCK_ABI: u32 = 2;
 
 /// `Fault::code` of a call that did not fault.
 pub const FAULT_NONE: u32 = 0;
@@ -140,8 +155,11 @@ pub struct ConstEntry {
     pub payload: u64,
 }
 
-/// The function-pointer table of the runtime functions compiled code may call (7.4.5). The slot
-/// numbers are fixed by [`IOBLOCK_ABI`]; row 7b fills them.
+/// The function-pointer table of the runtime functions compiled code may call (7.4.5): `fns[slot]`
+/// for the slot numbers of [`slot`], which [`IOBLOCK_ABI`] fixes, and `n` entries in all. Compiled
+/// code does not test `n` or the entry: the Rust layer fills every slot the object uses before the
+/// first call (`activate` checks that, row 12), so a slot of the object that is null is a
+/// refused activation, never a call through null.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct RtTable {
@@ -230,19 +248,160 @@ impl IoBlock {
     }
 }
 
+/// The slot numbers of the [`RtTable`] (design 7.4.5), fixed by [`IOBLOCK_ABI`]: a change to a
+/// number, or a new slot, is a new `abi`. Ranges are reserved for the rows that come later, so
+/// that they add slots without moving one:
+///
+/// | slots | what | row |
+/// |---|---|---|
+/// | `0..64` | math and rounding wrappers, below | 7b |
+/// | `64..128` | the buffer kernels (`fill`, `copy_from`, `scale`, `add_from`) | 8 |
+/// | `128..192` | the `Sync` helpers (atomics, `ParamValues`, `Ring`, `BufferSlot`) | 7c, 10 |
+/// | `192..224` | the TSan hooks (`__tsan_func_entry/exit`, `read1..8`, `write1..8`), null in production | 14 |
+/// | `224..256` | spare | |
+/// | `256..` | the realtime host shims of one program, numbered from [`HOST`] in the order the compiler first meets them | 7b |
+///
+/// The signatures: a unary or binary math slot is `extern "C" fn(f64[, f64]) -> f64` and cannot
+/// fail (no `io`: nothing to write); [`GCD`] is `extern "C" fn(io, i64, i64) -> i64` and may
+/// fault; a host shim is `extern "C" fn(io, args..) -> ret` for scalar arguments and results.
+/// A function that can fault writes the fault `code` (and `aux`) into `io.fault` and returns a
+/// neutral value; the compiled caller tests the code after the call and completes the record
+/// with its own `fn_id` and `line` (see `colibri-vm`, `aot`).
+pub mod slot {
+    pub const SIN: u32 = 0;
+    pub const COS: u32 = 1;
+    pub const TAN: u32 = 2;
+    pub const ASIN: u32 = 3;
+    pub const ACOS: u32 = 4;
+    pub const ATAN: u32 = 5;
+    pub const ATAN2: u32 = 6;
+    pub const SINH: u32 = 7;
+    pub const COSH: u32 = 8;
+    pub const TANH: u32 = 9;
+    pub const EXP: u32 = 10;
+    pub const EXP2: u32 = 11;
+    pub const LN: u32 = 12;
+    pub const LOG2: u32 = 13;
+    pub const LOG10: u32 = 14;
+    pub const POW: u32 = 15;
+    pub const HYPOT: u32 = 16;
+    pub const CBRT: u32 = 17;
+    pub const TRUNC: u32 = 18;
+    /// `f64::floor`, exact (the `libm` function): Cranelift's own is a libcall on the SSE2
+    /// baseline.
+    pub const FLOOR: u32 = 19;
+    pub const CEIL: u32 = 20;
+    /// Round half to even, exact. No source form needs it yet.
+    pub const NEAREST: u32 = 21;
+    /// Round half away from zero (`f64::round`).
+    pub const ROUND: u32 = 22;
+    /// The smaller of two, a NaN operand ignored, `-0.0` for equal zeros (binary).
+    pub const FMIN: u32 = 23;
+    /// The larger of two, a NaN operand ignored, `+0.0` for equal zeros (binary).
+    pub const FMAX: u32 = 24;
+    /// `math.log(x, base)`: `ln(x) / ln(base)` (binary).
+    pub const LOG: u32 = 25;
+    /// `math.gcd(a, b)`: may fault with `OVERFLOW` (`extern "C" fn(io, i64, i64) -> i64`).
+    pub const GCD: u32 = 26;
+    /// One past the last slot the math range uses.
+    pub const MATH_END: u32 = 27;
+
+    /// The first slot of the buffer kernels (row 8), and of each range after it.
+    pub const BUFFER: u32 = 64;
+    pub const SYNC: u32 = 128;
+    pub const TSAN: u32 = 192;
+    /// The first slot of the host shims of a program.
+    pub const HOST: u32 = 256;
+
+    /// Every named slot, `(layout name without the `io.` prefix, number)`, in slot order; the
+    /// range starts follow. The names are what the layout contract records.
+    pub const NAMED: [(&str, u32); 31] = [
+        ("rt.slot.sin", SIN),
+        ("rt.slot.cos", COS),
+        ("rt.slot.tan", TAN),
+        ("rt.slot.asin", ASIN),
+        ("rt.slot.acos", ACOS),
+        ("rt.slot.atan", ATAN),
+        ("rt.slot.atan2", ATAN2),
+        ("rt.slot.sinh", SINH),
+        ("rt.slot.cosh", COSH),
+        ("rt.slot.tanh", TANH),
+        ("rt.slot.exp", EXP),
+        ("rt.slot.exp2", EXP2),
+        ("rt.slot.ln", LN),
+        ("rt.slot.log2", LOG2),
+        ("rt.slot.log10", LOG10),
+        ("rt.slot.pow", POW),
+        ("rt.slot.hypot", HYPOT),
+        ("rt.slot.cbrt", CBRT),
+        ("rt.slot.trunc", TRUNC),
+        ("rt.slot.floor", FLOOR),
+        ("rt.slot.ceil", CEIL),
+        ("rt.slot.nearest", NEAREST),
+        ("rt.slot.round", ROUND),
+        ("rt.slot.fmin", FMIN),
+        ("rt.slot.fmax", FMAX),
+        ("rt.slot.log", LOG),
+        ("rt.slot.gcd", GCD),
+        ("rt.slot.buffer", BUFFER),
+        ("rt.slot.sync", SYNC),
+        ("rt.slot.tsan", TSAN),
+        ("rt.slot.host", HOST),
+    ];
+
+    /// The name of a slot of the math range, for logs and tests.
+    pub fn name(slot: u32) -> Option<&'static str> {
+        NAMED
+            .iter()
+            .take_while(|(_, n)| *n < MATH_END)
+            .find(|(_, n)| *n == slot)
+            .map(|(name, _)| name.strip_prefix("rt.slot.").unwrap_or(name))
+    }
+}
+
+/// The scalar kinds a shim takes and returns (compiled code has no other machine form yet; the
+/// `(ptr, len)` pairs of the views come with the buffers, row 8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShimTy {
+    /// No value.
+    Unit,
+    /// `int`: an `i64`.
+    Int,
+    /// `float`: an `f64`.
+    Float,
+    /// `bool`: one byte, 0 or 1.
+    Bool,
+}
+
+/// What the host gives the builder for one realtime host function: the function pointer of its
+/// C-ABI shim, `extern "C" fn(io: *mut IoBlock, params..) -> ret`, and the signature the shim was
+/// written for, which the builder compares with the one the compiler used.
+#[derive(Clone, Copy, Debug)]
+pub struct RtShim {
+    pub ptr: *const (),
+    pub params: &'static [ShimTy],
+    pub ret: ShimTy,
+}
+
 /// The offsets and size that the compiler records in the layout contract (`io.*`) and that
-/// compiled code uses: `(name, value)` in a fixed order. The names are the part after `io.`.
-pub fn layout_numbers() -> [(&'static str, u64); 8] {
-    [
+/// compiled code uses, then the slot numbers: `(name, value)` in a fixed order. The names are the
+/// part after `io.`.
+pub fn layout_numbers() -> impl Iterator<Item = (&'static str, u64)> {
+    let base: [(&'static str, u64); 11] = [
         ("abi", IOBLOCK_ABI as u64),
         ("size", size_of::<IoBlock>() as u64),
         ("budget", offset_of!(IoBlock, budget) as u64),
+        ("rt", offset_of!(IoBlock, rt) as u64),
+        ("rt.fns", offset_of!(RtTable, fns) as u64),
         ("fault", offset_of!(IoBlock, fault) as u64),
         ("fault.code", offset_of!(Fault, code) as u64),
         ("fault.fn_id", offset_of!(Fault, fn_id) as u64),
         ("fault.line", offset_of!(Fault, line) as u64),
         ("fault.aux", offset_of!(Fault, aux) as u64),
-    ]
+        ("rt.size", size_of::<RtTable>() as u64),
+    ];
+    base.into_iter()
+        .chain(slot::NAMED.iter().map(|(n, v)| (*n, u64::from(*v))))
 }
 
 // The sizes the design's 64-bit layout has; a change here is a change of `IOBLOCK_ABI`.
@@ -277,6 +436,57 @@ mod tests {
         assert_eq!(offset_of!(Fault, code), 0);
         assert_eq!(offset_of!(Fault, fn_id), 4);
         assert_eq!(offset_of!(Fault, line), 8);
+    }
+
+    /// The slot numbers are the table's ABI: a new slot or a moved one is a new `IOBLOCK_ABI`.
+    /// Every named slot is where the table above says, once, and the names fit the layout's.
+    #[test]
+    fn the_slot_numbers_are_fixed_and_do_not_overlap() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, n) in slot::NAMED {
+            assert!(name.starts_with("rt.slot."), "{name}");
+            assert!(("io.".len() + name.len()) <= 64, "{name}");
+            assert!(seen.insert(n), "{name} shares slot {n}");
+        }
+        // The math range is dense from 0, in the order of `MathFn::ALL`, then the wrappers.
+        for (i, (name, n)) in slot::NAMED.iter().take(slot::MATH_END as usize).enumerate() {
+            assert_eq!(*n as usize, i, "{name}");
+        }
+        assert_eq!(slot::NAMED[slot::MATH_END as usize].1, slot::BUFFER);
+        // The reserved ranges are ordered, aligned and leave the math range room.
+        assert!(slot::MATH_END < slot::BUFFER);
+        assert_eq!(
+            [slot::BUFFER, slot::SYNC, slot::TSAN, slot::HOST],
+            [64, 128, 192, 256]
+        );
+        // The numbers of this version, written out: a change here is a change of `abi`.
+        assert_eq!(
+            [
+                slot::SIN,
+                slot::TRUNC,
+                slot::FLOOR,
+                slot::ROUND,
+                slot::FMIN,
+                slot::FMAX,
+                slot::LOG,
+                slot::GCD
+            ],
+            [0, 18, 19, 22, 23, 24, 25, 26]
+        );
+        assert_eq!(IOBLOCK_ABI, 2);
+        assert_eq!(slot::name(slot::POW), Some("pow"));
+        assert_eq!(slot::name(slot::HOST), None);
+    }
+
+    #[test]
+    fn the_layout_numbers_name_the_block_and_every_slot() {
+        let all: std::vec::Vec<_> = layout_numbers().collect();
+        assert_eq!(all.len(), 11 + slot::NAMED.len());
+        let get = |n: &str| all.iter().find(|(m, _)| *m == n).map(|(_, v)| *v);
+        assert_eq!(get("rt"), Some(offset_of!(IoBlock, rt) as u64));
+        assert_eq!(get("rt.fns"), Some(offset_of!(RtTable, fns) as u64));
+        assert_eq!(get("rt.slot.gcd"), Some(26));
+        assert_eq!(get("rt.slot.host"), Some(256));
     }
 
     #[test]

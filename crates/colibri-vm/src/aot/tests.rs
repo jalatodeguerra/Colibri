@@ -102,11 +102,12 @@ pub(super) fn line_in(sources: &SourceMap, span: Span) -> u32 {
 /// default memory runs on Apple silicon as on Linux (it is what `cranelift-jit`'s own tests
 /// use). The functions are called from one thread, after `finalize_definitions`.
 fn jit_module() -> JITModule {
-    let flags = [
+    let mut flags = vec![
         ("opt_level", "speed"),
         ("enable_verifier", "true"),
         ("preserve_frame_pointers", "true"),
     ];
+    flags.extend(super::REQUIRED_FLAGS);
     let builder = JITBuilder::with_flags(&flags, cranelift_module::default_libcall_names())
         .expect("the host has a Cranelift backend");
     JITModule::new(builder)
@@ -436,7 +437,19 @@ fn the_contract_adds_the_io_entries_after_the_core_ones() {
         .iter()
         .map(|e| (e.name.as_str(), e.value))
         .collect();
-    assert_eq!(io.len(), 8);
+    // The block's offsets, then the slot numbers of the table, in the order `layout_numbers` gives.
+    let want: Vec<(String, u64)> = colibri_rt_abi::layout_numbers()
+        .map(|(n, v)| (format!("io.{n}"), v))
+        .collect();
+    assert_eq!(
+        io.iter()
+            .map(|(n, v)| (n.to_string(), *v))
+            .collect::<Vec<_>>(),
+        want
+    );
+    assert_eq!(io.len(), 11 + colibri_rt_abi::slot::NAMED.len());
+    assert_eq!(l.get("io.rt.slot.sin"), Some(0));
+    assert_eq!(l.get("io.rt.slot.host"), Some(256));
     assert_eq!(
         l.get("io.abi"),
         Some(u64::from(colibri_rt_abi::IOBLOCK_ABI))
@@ -472,6 +485,25 @@ fn a_layout_without_the_io_entries_or_with_other_numbers_is_refused() {
     let err = super::Contract::from_layout(&other).unwrap_err();
     assert!(err.contains("io.fault"), "{err}");
     assert!(super::Contract::running().is_ok());
+}
+
+/// The slot numbers are part of the layout: an object compiled against a table that numbers a
+/// wrapper differently is refused, never run (a call through the wrong slot would be a call of
+/// another function).
+#[test]
+fn a_layout_with_another_slot_number_is_refused() {
+    let l = super::contract_layout().unwrap();
+    for name in [
+        "io.rt.slot.sin",
+        "io.rt.slot.floor",
+        "io.rt.slot.host",
+        "io.rt.slot.gcd",
+    ] {
+        let v = l.get(name).unwrap();
+        let err = super::Contract::from_layout(&with_entry(&l, name, v + 1)).unwrap_err();
+        assert!(err.contains(name), "{err}");
+    }
+    assert!(super::Contract::from_layout(&with_entry(&l, "io.rt", 0)).is_err());
 }
 
 /// `layout` with the entry `name` set to `value` (through the recorded form, as an object's

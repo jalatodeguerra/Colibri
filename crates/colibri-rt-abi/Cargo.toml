@@ -10,6 +10,12 @@ publish = false
 # No dependencies, and `no_std`: the host crate of a plugin and the ahead-of-time compiler both
 # use these definitions, and nothing here may pull anything else into either.
 [dependencies]
+# The run-time side (feature `rt`): the math wrappers over `libm`, never the platform's.
+libm = { workspace = true, optional = true }
+
+[features]
+# The wrappers, the shim guard and the table builder (module `rt`). Needs `std` (`catch_unwind`).
+rt = ["dep:libm"]
 
 [lints]
 workspace = true

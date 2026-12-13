@@ -29,7 +29,7 @@ cranelift-module = { version = "=0.138.0", optional = true, default-features = f
 cranelift-jit = { version = "=0.138.0", optional = true, default-features = false }
 # The block that compiled real-time code and its host share (`aot`, below): on these targets only,
 # like Cranelift, so that elsewhere `aot` is accepted and builds nothing, as `native` does.
-colibri-rt-abi = { version = "0.1.0", path = "../colibri-rt-abi", optional = true }
+colibri-rt-abi = { version = "0.1.0", path = "../colibri-rt-abi", optional = true, features = ["rt"] }
 
 # The ahead-of-time compiler (`aot`) uses the same pinned Cranelift crates, on the same targets, so
 # that the two features share one build. The compiler is generic over `cranelift_module::Module`;
