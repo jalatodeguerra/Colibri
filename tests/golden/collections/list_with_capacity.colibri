@@ -1,0 +1,61 @@
+struct P { x: int, y: int }
+class Voice { note: int }
+
+fn main() {
+    let xs = List[int](capacity: 4)
+    print(xs)
+    print(xs.len())
+    print(xs.is_empty())
+    for i in 0..4 { xs.push(i * i) }
+    print(xs)
+    // Past the capacity the list grows as any list does.
+    for i in 4..10 { xs.push(i * i) }
+    print("{xs.len()} {xs[9]}")
+
+    let empty = List[str](capacity: 0)
+    empty.push("a")
+    print(empty)
+
+    let ps = List[P](capacity: 2)
+    ps.push(P { x: 1, y: 2 })
+    ps.push(P { x: 3, y: 4 })
+    print(ps[1].y)
+
+    let voices = List[Voice](capacity: 3)
+    for n in 60..63 { voices.push(Voice { note: n }) }
+    print(voices.len())
+    print(voices[2].note)
+
+    // A capacity is an expression, and a list with one is an ordinary list.
+    let n = 3
+    let ys = List[float](capacity: n * 2)
+    ys.push(1.5)
+    let zs: List[float] = ys
+    zs.push(2.5)
+    print(ys)
+    print(ys == [1.5, 2.5])
+    let copy = ys.clone()
+    copy.push(3.5)
+    print("{ys.len()} {copy.len()}")
+    print(xs.map(fn(v) => v + 1).len())
+
+    let nested = List[List[int]](capacity: 2)
+    nested.push(List[int](capacity: 8))
+    nested[0].push(7)
+    print(nested)
+}
+
+// expect: []
+// expect: 0
+// expect: true
+// expect: [0, 1, 4, 9]
+// expect: 10 81
+// expect: ["a"]
+// expect: 4
+// expect: 3
+// expect: 62
+// expect: [1.5, 2.5]
+// expect: true
+// expect: 2 3
+// expect: 10
+// expect: [[7]]

@@ -1,0 +1,49 @@
+struct P { x: int, y: int }
+impl P {
+    fn bump_then_fail(mut self) {
+        self.x += 1
+        if self.x > 2 {
+            panic("too big")
+        }
+    }
+    fn bump_then_divide(mut self, d: int) -> int {
+        self.x += 10
+        return self.x / d
+    }
+}
+struct Seg { a: P, n: int }
+
+let mut p = P { x: 1, y: 0 }
+let mut seg = Seg { a: P { x: 1, y: 0 }, n: 0 }
+
+fn fail_on_p() {
+    p.bump_then_fail()
+    p.bump_then_fail()
+}
+
+fn fail_on_seg() {
+    seg.a.bump_then_fail()
+    seg.a.bump_then_fail()
+}
+
+fn divide_by_zero() -> int => p.bump_then_divide(0)
+
+fn main() {
+    let a = go fail_on_p()
+    print("{a.join_result()}")
+    print("{p.x}")
+    let b = go fail_on_seg()
+    print("{b.join_result()}")
+    print("{seg.a.x}")
+    let c = go divide_by_zero()
+    print("{c.join_result()}")
+    print("{p.x}")
+}
+
+// The final value of the receiver is written back on the way out of a panic.
+// expect: err(the coroutine `fail_on_p` panicked: too big)
+// expect: 3
+// expect: err(the coroutine `fail_on_seg` panicked: too big)
+// expect: 3
+// expect: err(the coroutine `divide_by_zero` panicked: division by zero)
+// expect: 13

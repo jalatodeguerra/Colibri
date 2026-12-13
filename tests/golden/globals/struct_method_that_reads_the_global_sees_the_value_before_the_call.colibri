@@ -1,0 +1,49 @@
+struct P { x: int, y: int }
+impl P {
+    fn bump_and_show(mut self) {
+        self.x += 1
+        print("inside: self {self.x}, global {p.x}")
+    }
+    fn bump_and_show_through_a_call(mut self) {
+        self.x += 1
+        print("inside: self {self.x}, global {global_x()}")
+    }
+    fn bump_and_show_two_calls_down(mut self) {
+        self.x += 1
+        print("inside: self {self.x}, global {deeper()}")
+    }
+    fn bump_and_show_the_other(mut self) {
+        self.x += 1
+        print("inside: self {self.x}, other {q.x}")
+    }
+}
+
+let mut p = P { x: 1, y: 0 }
+let mut q = P { x: 50, y: 0 }
+
+fn global_x() -> int => p.x
+fn deeper() -> int => global_x() + 1000
+
+fn main() {
+    p.bump_and_show()
+    print("after: {p.x}")
+    p.bump_and_show_through_a_call()
+    print("after: {p.x}")
+    p.bump_and_show_two_calls_down()
+    print("after: {p.x}")
+    p.bump_and_show_the_other()
+    print("after: {p.x}")
+    q.bump_and_show_the_other()
+    print("after: {q.x}")
+}
+
+// expect: inside: self 2, global 1
+// expect: after: 2
+// expect: inside: self 3, global 2
+// expect: after: 3
+// expect: inside: self 4, global 1003
+// expect: after: 4
+// expect: inside: self 5, other 50
+// expect: after: 5
+// expect: inside: self 51, other 50
+// expect: after: 51

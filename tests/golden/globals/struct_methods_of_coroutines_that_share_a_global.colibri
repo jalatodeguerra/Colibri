@@ -1,0 +1,47 @@
+struct P { x: int, y: int }
+impl P {
+    fn bump(mut self) { self.x += 1 }
+    fn bump_slowly(mut self, who: str) {
+        self.x += 1
+        wait(0.01)
+        self.y += 1
+        print("{who}: self {self.x} {self.y}")
+    }
+}
+
+let mut p = P { x: 0, y: 0 }
+
+fn counter(n: int) {
+    for i in 0..n {
+        p.bump()
+        wait(0.0)
+    }
+}
+
+fn slow_bump() {
+    p.bump_slowly("slow")
+}
+
+fn watcher() {
+    wait(0.005)
+    print("watcher sees {p.x} {p.y}")
+}
+
+fn main() {
+    let a = go counter(3)
+    let b = go counter(4)
+    a.join()
+    b.join()
+    print("after the counters: {p.x}")
+    let slow = go slow_bump()
+    let w = go watcher()
+    slow.join()
+    w.join()
+    print("end: {p.x} {p.y}")
+}
+
+// A method that waits keeps its copy, so the watcher sees the global as it was before the call.
+// expect: after the counters: 7
+// expect: watcher sees 7 0
+// expect: slow: self 8 1
+// expect: end: 8 1

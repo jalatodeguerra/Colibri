@@ -450,6 +450,36 @@ none
 ok([2, 3])
 ```
 
+`List[T]()` is an empty list. `List[T](capacity: n)` is an empty list whose storage already has room
+for `n` elements, so `push` allocates nothing while the list holds at most `n`: build it where
+allocating is fine (at start-up, for a list of voices or a work queue) and fill it where it is not.
+The capacity is a promise about `push`, not a limit: a push past it grows the list as for any other
+list. `clear()` hands the storage back, so a list that is emptied with `clear()` has no reserve any
+more; `remove` and `pop` keep it. A negative `n`, and an `n` of more than 44739242 (1 GiB of
+values), are panics, and the storage counts against the memory limit of the `Vm`, if there is one,
+before it is asked for.
+
+```colibri
+fn main() {
+    let queue = List[int](capacity: 3)
+    print(queue.len())
+    for i in 1..4 {
+        queue.push(i * 10)
+    }
+    print(queue)
+    queue.push(40)
+    print(queue.remove(0))
+    print(queue)
+}
+```
+
+```output
+0
+[10, 20, 30]
+10
+[20, 30, 40]
+```
+
 ## `Map[K, V]`
 
 A hash map that keeps the order in which keys were first added. `K` must be hashable. Assigning

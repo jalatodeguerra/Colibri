@@ -84,7 +84,10 @@ struct Walk<'a> {
 impl Walk<'_> {
     fn run(&mut self) -> bool {
         // A local that is released when the body ends must not run a `Drop` hook.
-        self.body.locals.iter().all(|l| self.env.observer_free(&l.ty))
+        self.body
+            .locals
+            .iter()
+            .all(|l| self.env.observer_free(&l.ty))
             && self.env.observer_free(&self.body.ret)
             && self.block(&self.body.block)
     }
@@ -150,9 +153,7 @@ impl Walk<'_> {
             ExprKind::Call(c) => self.call(&c.callee, &c.args),
             ExprKind::StrConcat(parts) => parts.iter().all(|p| self.expr(p)),
             ExprKind::If { cond, then, else_ } => {
-                self.expr(cond)
-                    && self.block(then)
-                    && else_.as_ref().is_none_or(|b| self.block(b))
+                self.expr(cond) && self.block(then) && else_.as_ref().is_none_or(|b| self.block(b))
             }
             ExprKind::Block(b) => self.block(b),
             ExprKind::Loop { body, .. } => self.block(body),

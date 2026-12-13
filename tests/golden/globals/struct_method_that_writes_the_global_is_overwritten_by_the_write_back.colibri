@@ -1,0 +1,35 @@
+struct P { x: int, y: int }
+impl P {
+    fn bump_and_clobber(mut self) {
+        self.x += 1
+        p = P { x: 100, y: 100 }
+    }
+    fn bump_and_clobber_a_field(mut self) {
+        self.x += 1
+        p.y = 77
+    }
+    fn bump_and_clobber_through_a_call(mut self) {
+        self.x += 1
+        set_y(5)
+    }
+}
+
+let mut p = P { x: 1, y: 0 }
+
+fn set_y(v: int) {
+    p.y = v
+}
+
+fn main() {
+    p.bump_and_clobber()
+    print("{p.x} {p.y}")
+    p.bump_and_clobber_a_field()
+    print("{p.x} {p.y}")
+    p.bump_and_clobber_through_a_call()
+    print("{p.x} {p.y}")
+}
+
+// The final value of the receiver is written back over whatever the call stored in the global.
+// expect: 2 0
+// expect: 3 0
+// expect: 4 0

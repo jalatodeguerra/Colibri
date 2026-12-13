@@ -1,0 +1,51 @@
+struct P { x: int, y: int }
+impl P {
+    fn bump(mut self) { self.x += 1 }
+    fn move_by(mut self, dx: int, dy: int) {
+        self.x += dx
+        self.y += dy
+    }
+    fn reset(mut self) -> int {
+        let old = self.x
+        self.x = 0
+        self.y = 0
+        return old
+    }
+}
+struct Seg { a: P, b: P, n: int }
+impl Seg {
+    fn grow(mut self) {
+        self.a.bump()
+        self.b.move_by(2, 3)
+        self.n += 1
+    }
+}
+
+let mut p = P { x: 1, y: 2 }
+let mut seg = Seg { a: P { x: 0, y: 0 }, b: P { x: 10, y: 10 }, n: 0 }
+
+fn main() {
+    p.x = 5
+    p.y += 7
+    print("{p.x} {p.y}")
+    p.bump()
+    p.move_by(10, 20)
+    print("{p.x} {p.y}")
+    print("old {p.reset()} now {p.x} {p.y}")
+
+    seg.n = 4
+    seg.a.y = 9
+    seg.b.x -= 1
+    print("{seg.a.x} {seg.a.y} {seg.b.x} {seg.b.y} {seg.n}")
+    seg.a.bump()
+    seg.b.move_by(1, 1)
+    seg.grow()
+    seg.grow()
+    print("{seg.a.x} {seg.a.y} {seg.b.x} {seg.b.y} {seg.n}")
+}
+
+// expect: 5 9
+// expect: 16 29
+// expect: old 16 now 0 0
+// expect: 0 9 9 10 4
+// expect: 3 9 14 17 6

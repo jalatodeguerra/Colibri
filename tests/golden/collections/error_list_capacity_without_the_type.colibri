@@ -1,0 +1,4 @@
+fn main() {
+    let xs = List(capacity: 4) // error: `List` needs its type arguments to build an empty one
+    print(xs.len())
+}

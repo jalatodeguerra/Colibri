@@ -1,0 +1,35 @@
+struct P { x: int, y: int }
+impl P {
+    fn add(mut self, n: int) { self.x += n }
+}
+
+let mut p = P { x: 1, y: 2 }
+
+fn set_y(v: int) -> int {
+    p.y = v
+    return v * 10
+}
+
+fn replace_all() -> int {
+    p = P { x: 100, y: 200 }
+    return 1
+}
+
+fn main() {
+    p.x = set_y(7)
+    print("{p.x} {p.y}")
+    p.x += set_y(8)
+    print("{p.x} {p.y}")
+    p.add(set_y(9))
+    print("{p.x} {p.y}")
+    p.add(replace_all())
+    print("{p.x} {p.y}")
+    p.y = replace_all()
+    print("{p.x} {p.y}")
+}
+
+// expect: 70 7
+// expect: 150 8
+// expect: 240 9
+// expect: 101 200
+// expect: 100 1

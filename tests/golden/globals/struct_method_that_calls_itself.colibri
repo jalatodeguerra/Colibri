@@ -1,0 +1,29 @@
+struct P { x: int, y: int }
+impl P {
+    fn count_to(mut self, n: int) {
+        self.x += 1
+        if self.x < n {
+            self.count_to(n)
+        }
+    }
+    fn ping(mut self, n: int) {
+        self.x += 1
+        if n > 0 { self.pong(n - 1) }
+    }
+    fn pong(mut self, n: int) {
+        self.y += 1
+        if n > 0 { self.ping(n - 1) }
+    }
+}
+
+let mut p = P { x: 0, y: 0 }
+
+fn main() {
+    p.count_to(5)
+    print("{p.x} {p.y}")
+    p.ping(5)
+    print("{p.x} {p.y}")
+}
+
+// expect: 5 0
+// expect: 8 3

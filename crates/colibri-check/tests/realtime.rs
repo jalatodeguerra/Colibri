@@ -380,6 +380,14 @@ fn growing_cloning_and_allocating_calls_are_refused() {
         &[Kind::Collection],
     );
     refused(
+        "@realtime\nfn f() -> int {\n    let xs = List[float](capacity: 8)\n    return 0\n}\nfn main() {}\n",
+        &[Kind::Collection],
+    );
+    refused(
+        "let pool = List[float](capacity: 8)\n@realtime\nfn f() {\n    pool.push(1.0)\n}\nfn main() {}\n",
+        &[Kind::ModuleState, Kind::Collection],
+    );
+    refused(
         "@realtime\nfn f(xs: List[float]) -> int {\n    let ys = xs.clone()\n    return 0\n}\nfn main() {}\n",
         &[Kind::Clone],
     );
