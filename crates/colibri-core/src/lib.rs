@@ -30,6 +30,8 @@ pub(crate) mod hooks;
 pub mod host;
 pub mod hostheap;
 pub(crate) mod iter;
+#[cfg(target_pointer_width = "64")]
+pub mod layout;
 pub mod leaks;
 pub(crate) mod listbody;
 pub(crate) mod listfn;

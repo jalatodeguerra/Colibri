@@ -375,6 +375,8 @@ pub(crate) mod guard_offsets {
     pub(crate) const LIST_GUARD: usize = offset_of!(ListObj, guard);
     pub(crate) const ITERATIONS: usize = offset_of!(Guard, iterations);
     pub(crate) const PLACES: usize = offset_of!(Guard, places);
+    /// The bit of `iterations` that says the collection is frozen.
+    pub(crate) const FROZEN_MASK: u32 = super::FROZEN;
 }
 
 impl ListObj {
