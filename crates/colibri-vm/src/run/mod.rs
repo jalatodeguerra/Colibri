@@ -637,6 +637,13 @@ impl Machine {
                     };
                     put!(d, Value::Float(-*x));
                 }
+                Op::Math { f, d, a, b } => {
+                    let (Value::Float(x), Value::Float(y)) = (rd!(a), rd!(b)) else {
+                        internal!("ill-typed math function")
+                    };
+                    let r = colibri_core::num::math(f, *x, *y);
+                    put!(d, Value::Float(r));
+                }
                 Op::LtF { d, a, b } => cmp_f!(d, a, b, <),
                 Op::LeF { d, a, b } => cmp_f!(d, a, b, <=),
                 Op::EqF { d, a, b } => cmp_f!(d, a, b, ==),

@@ -42,6 +42,8 @@ pub(crate) struct HostFnInfo {
     pub requires: Option<String>,
     /// Its parameter names are placeholders (`a`, `b`, ..): named arguments are rejected.
     pub positional: bool,
+    /// `@op(name)`: calls compile to this VM operation instead of a host call.
+    pub op: Option<crate::hir::MathFn>,
 }
 
 /// One piece of the entry file's top-level code, in source order.

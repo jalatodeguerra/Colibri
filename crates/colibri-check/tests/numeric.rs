@@ -259,3 +259,100 @@ fn converting_text_points_at_the_parse_function_then_the_narrow_type() {
         assert_eq!(hint.contains(", then `"), then, "{src}: {hint}");
     }
 }
+
+/// The intrinsic a function with an `=>` body is a call of.
+fn math_call(p: &Program, name: &str) -> (MathFn, usize) {
+    let body = body_of(p, name);
+    let ExprKind::Call(call) = &tail(&body).kind else {
+        panic!("{name}: a call");
+    };
+    match call.callee {
+        Callee::Intrinsic(Intrinsic::Math(f)) => (f, call.args.len()),
+        ref other => panic!("{name}: {other:?}"),
+    }
+}
+
+#[test]
+fn float_math_methods_are_the_math_intrinsic_with_the_receiver_first() {
+    let p = program(
+        "fn a(x: float) -> float => x.sin()\nfn b(y: float, x: float) -> float => y.atan2(x)\nfn c(x: float) -> float => x.pow(2.5)\nfn d(x: float) -> float => x.trunc()\nfn e(x: float) -> float => x.hypot(1.0)\nfn f(x: float) -> float => x.ln()\n",
+    );
+    assert_eq!(math_call(&p, "a"), (MathFn::Sin, 1));
+    assert_eq!(math_call(&p, "b"), (MathFn::Atan2, 2));
+    assert_eq!(math_call(&p, "c"), (MathFn::Pow, 2));
+    assert_eq!(math_call(&p, "d"), (MathFn::Trunc, 1));
+    assert_eq!(math_call(&p, "e"), (MathFn::Hypot, 2));
+    assert_eq!(math_call(&p, "f"), (MathFn::Ln, 1));
+    // The receiver is the first argument, the other operand the second.
+    let body = body_of(&p, "b");
+    let ExprKind::Call(call) = &tail(&body).kind else {
+        panic!("a call");
+    };
+    let names: Vec<_> = call
+        .args
+        .iter()
+        .map(|a| match a {
+            Arg::Value(Expr {
+                kind: ExprKind::Read(place),
+                ..
+            }) => format!("{:?}", place.anchor),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(names.len(), 2);
+    assert_ne!(names[0], names[1]);
+    assert_eq!(tail(&body_of(&p, "a")).ty, Ty::Float);
+}
+
+#[test]
+fn every_math_function_is_a_float_method_of_its_own_name() {
+    for f in MathFn::ALL {
+        let args = if f.arity() == 2 { "1.0" } else { "" };
+        let src = format!("fn a(x: float) -> float => x.{}({args})\n", f.name());
+        let p = program(&src);
+        assert_eq!(math_call(&p, "a"), (f, f.arity()), "{src}");
+    }
+}
+
+#[test]
+fn math_methods_are_for_float_only() {
+    let (message, hint) = first_error("fn a(x: f32) -> f32 => x.sin()\n");
+    assert!(message.contains("`f32` has no method `sin`"), "{message}");
+    assert!(!hint.is_empty());
+    let (message, _) = first_error("fn a(x: int) -> int => x.sin()\n");
+    assert!(message.contains("`int` has no method `sin`"), "{message}");
+    // Integers keep their own `pow`.
+    let p = program("fn a(x: int) -> int => x.pow(2)\n");
+    assert!(matches!(
+        &tail(&body_of(&p, "a")).kind,
+        ExprKind::Call(c) if matches!(c.callee, Callee::Intrinsic(Intrinsic::NumMethod(NumMethod::Pow, _)))
+    ));
+}
+
+#[test]
+fn math_methods_check_their_arguments() {
+    let (message, _) = first_error("fn a(x: float) -> float => x.sin(1.0)\n");
+    assert!(message.contains("sin"), "{message}");
+    let (message, _) = first_error("fn a(x: float) -> float => x.pow()\n");
+    assert!(message.contains("pow"), "{message}");
+    let (message, _) = first_error("fn a(x: float, n: int) -> float => x.pow(n)\n");
+    assert!(message.contains("float"), "{message}");
+    let (message, hint) = first_error("fn a(x: float) -> float => x.sine()\n");
+    assert!(message.contains("no method `sine`"), "{message}");
+    assert!(hint.contains("did you mean `sin`"), "{hint}");
+}
+
+/// The operand of a binary math method is named as in the `math` module (`atan2(y, x)`,
+/// `pow(x, y)`, `hypot(x, y)`), so a named argument reads the same in both forms.
+#[test]
+fn binary_math_methods_name_their_operand_as_the_math_module_does() {
+    let p = program(
+        "fn a(y: float, x: float) -> float => y.atan2(x: x)\nfn b(x: float) -> float => x.pow(y: 2.0)\nfn c(x: float) -> float => x.hypot(y: 1.0)\n",
+    );
+    assert_eq!(math_call(&p, "a"), (MathFn::Atan2, 2));
+    assert_eq!(math_call(&p, "b"), (MathFn::Pow, 2));
+    assert_eq!(math_call(&p, "c"), (MathFn::Hypot, 2));
+    let (message, hint) = first_error("fn a(y: float) -> float => y.atan2(y: 1.0)\n");
+    assert!(message.contains("no parameter named `y`"), "{message}");
+    assert!(hint.contains("its parameters are: x"), "{hint}");
+}

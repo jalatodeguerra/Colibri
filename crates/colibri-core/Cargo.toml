@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 colibri-syntax = { version = "0.1.0", path = "../colibri-syntax" }
 colibri-check = { version = "0.1.0", path = "../colibri-check" }
+libm = { workspace = true }
 memchr = { workspace = true }
 smallvec = "1.15"
 # The width of text in a terminal (`str.display_width`) and its grapheme clusters

@@ -2,8 +2,9 @@
 //!
 //! Everything that is not an exact IEEE 754 operation (`sin`, `exp`, `ln`, `pow`, ...) is
 //! computed by the `libm` crate, a pure Rust port of musl's C library, so a program prints the
-//! same digits on every platform. `sqrt`, `floor`, `ceil`, `round`, `trunc` and the arithmetic
-//! are exact by definition and use the hardware.
+//! same digits on every platform. `sqrt`, `floor`, `ceil`, `round` and the arithmetic are exact
+//! by definition and use Rust's `f64` operations; `trunc`, exact too, is a VM operation and so
+//! the `libm` function like the others.
 
 use colibri_runtime::{Ctx, Error, Vm};
 
@@ -18,30 +19,45 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     m.register_const_float("LN2", std::f64::consts::LN_2)?;
     m.register_const_float("LN10", std::f64::consts::LN_10)?;
 
-    // One argument, one float result, through `libm`.
+    // The functions that are VM operations (`@op(name)` in the interface, so that a call in a
+    // program is the instruction, not a host call; real-time design section 4). The function
+    // stays registered for embedders that call it by name, and is the same `libm` function the
+    // instruction calls (`colibri_core::num::math`).
+    macro_rules! ops {
+        ($($name:literal => $f:expr),* $(,)?) => {$(
+            m.register_fn_named($name, ["x"], |x: f64| -> f64 { $f(x) })?.op($name)?;
+        )*};
+    }
+    ops! {
+        "sin" => libm::sin, "cos" => libm::cos, "tan" => libm::tan,
+        "asin" => libm::asin, "acos" => libm::acos, "atan" => libm::atan,
+        "sinh" => libm::sinh, "cosh" => libm::cosh, "tanh" => libm::tanh,
+        "exp" => libm::exp, "exp2" => libm::exp2,
+        "ln" => libm::log, "log2" => libm::log2, "log10" => libm::log10,
+        "cbrt" => libm::cbrt, "trunc" => libm::trunc,
+    }
+
+    // One argument, one float result: the exact IEEE operations, and the small helpers.
     macro_rules! unary {
         ($($name:literal => $f:expr),* $(,)?) => {$(
             plain(m.register_fn_named($name, ["x"], |x: f64| -> f64 { $f(x) }))?;
         )*};
     }
     unary! {
-        "sin" => libm::sin, "cos" => libm::cos, "tan" => libm::tan,
-        "asin" => libm::asin, "acos" => libm::acos, "atan" => libm::atan,
-        "sinh" => libm::sinh, "cosh" => libm::cosh, "tanh" => libm::tanh,
-        "exp" => libm::exp, "exp2" => libm::exp2,
-        "ln" => libm::log, "log2" => libm::log2, "log10" => libm::log10,
-        "cbrt" => libm::cbrt,
         "sqrt" => f64::sqrt, "floor" => f64::floor, "ceil" => f64::ceil,
-        "round" => f64::round, "trunc" => f64::trunc,
+        "round" => f64::round,
         "fract" => |x: f64| x - x.trunc(),
         "radians" => |degrees: f64| degrees * (std::f64::consts::PI / 180.0),
         "degrees" => |radians: f64| radians * (180.0 / std::f64::consts::PI),
         "signf" => |x: f64| if x.is_nan() || x == 0.0 { x } else { x.signum() },
     }
 
-    plain(m.register_fn_named("atan2", ["y", "x"], |y: f64, x: f64| libm::atan2(y, x)))?;
-    plain(m.register_fn_named("pow", ["x", "y"], |x: f64, y: f64| libm::pow(x, y)))?;
-    plain(m.register_fn_named("hypot", ["x", "y"], |x: f64, y: f64| libm::hypot(x, y)))?;
+    m.register_fn_named("atan2", ["y", "x"], |y: f64, x: f64| libm::atan2(y, x))?
+        .op("atan2")?;
+    m.register_fn_named("pow", ["x", "y"], |x: f64, y: f64| libm::pow(x, y))?
+        .op("pow")?;
+    m.register_fn_named("hypot", ["x", "y"], |x: f64, y: f64| libm::hypot(x, y))?
+        .op("hypot")?;
     plain(
         m.register_fn_named("log", ["x", "base"], |x: f64, base: f64| {
             libm::log(x) / libm::log(base)

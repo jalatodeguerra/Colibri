@@ -13,6 +13,9 @@ repository = "https://github.com/jalatodeguerra/Colibri"
 ariadne = "0.6.0"
 clap = { version = "4.6.8", features = ["derive"] }
 libc = "0.2"
+# Every math function that is not exact IEEE arithmetic comes from this crate, never the platform's
+# libm, so every engine and OS gives the same bits (real-time design section 4). Cargo.lock pins it.
+libm = "0.2.16"
 memchr = "2.8.3"
 mimalloc = { version = "0.1", default-features = false, features = ["v2"] }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
@@ -61,6 +64,9 @@ opt-level = "s"
 [profile.release.package.mimalloc]
 opt-level = 3
 [profile.release.package.libmimalloc-sys]
+opt-level = 3
+# The math operations of the interpreter call it.
+[profile.release.package.libm]
 opt-level = 3
 
 # The web runner (`colibri.wasm`) is built with `--profile web`: it is embedded in `colibri`, whose

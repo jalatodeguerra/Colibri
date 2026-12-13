@@ -50,5 +50,9 @@ native = [
 # a suite can run everything it has natively. The library reads no environment variable without it.
 native-test-env = ["native"]
 
+# The reference of the tests of the math instruction.
+[dev-dependencies]
+libm = { workspace = true }
+
 [lints]
 workspace = true

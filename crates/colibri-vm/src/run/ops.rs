@@ -612,6 +612,11 @@ impl Machine {
                 num::method(*m, *n, &fiber.regs[args], self.core.none_ref())
                     .map_err(|msg| self.panic(fiber, span, msg))
             }
+            Intrinsic::Math(f) => match &fiber.regs[args] {
+                [Value::Float(x)] => Ok(Value::Float(num::math(*f, *x, *x))),
+                [Value::Float(x), Value::Float(y)] => Ok(Value::Float(num::math(*f, *x, *y))),
+                _ => Err(self.internal(fiber, span, "an ill-typed math function")),
+            },
             _ => Err(self.internal(fiber, span, "an intrinsic the compiler does not emit")),
         }
     }

@@ -22,6 +22,8 @@ use std::collections::BTreeSet;
 use colibri_syntax::ast::{self, ExprKind, ItemKind, PatKind, TopLevel};
 use colibri_syntax::{FileId, SourceMap};
 
+use crate::hir::MathFn;
+
 /// The source file id of every host interface; like the prelude's, its spans never point into
 /// a user's file, and diagnostics never label them.
 pub const HOST_FILE: FileId = FileId(u32::MAX - 1);
@@ -666,7 +668,8 @@ fn parse_module(text: &str) -> Result<HostModule, String> {
     if let Some(d) = diagnostics.iter().find(|d| d.is_error()) {
         return Err(at(d.span.start as usize, &d.message));
     }
-    validate(&ast).map_err(|(offset, m)| at(offset as usize, &m))?;
+    validate(&ast, is_std_module_name(&header.module))
+        .map_err(|(offset, m)| at(offset as usize, &m))?;
     Ok(HostModule { header, file: ast })
 }
 
@@ -779,7 +782,7 @@ fn parse_header(args: &str) -> Result<InterfaceHeader, String> {
 
 /// Checks that a parsed interface holds only what the checker understands, so the checker
 /// itself never reports a problem inside it.
-fn validate(file: &ast::File) -> Result<(), (u32, String)> {
+fn validate(file: &ast::File, std_module: bool) -> Result<(), (u32, String)> {
     for top in &file.items {
         let item = match top {
             TopLevel::Item(item) => item,
@@ -792,7 +795,13 @@ fn validate(file: &ast::File) -> Result<(), (u32, String)> {
         };
         match &item.kind {
             ItemKind::Fn(decl) => {
-                check_attrs(item, &["requires", "positional", "typed", "deprecated"])?;
+                check_attrs(
+                    item,
+                    &["requires", "positional", "typed", "deprecated", "op"],
+                )?;
+                if let Some(attr) = item.attrs.iter().find(|a| a.name.name == "op") {
+                    validate_op(attr, decl, std_module)?;
+                }
                 if decl.body.is_some() {
                     return Err((item.span.start, "an interface function has no body".into()));
                 }
@@ -1018,6 +1027,64 @@ fn is_valid_default(expr: &ast::Expr) -> bool {
     }
 }
 
+/// `@op(name)` on an interface function (real-time design §4): the checker compiles a call of
+/// the function to the VM operation `name` instead of a host call. Only the standard library's
+/// modules may say so (the engine, not an embedder, owns the operations), the name must be one
+/// of [`MathFn`], and the signature must be the operation's: that many `float` parameters
+/// without defaults, a `float` result, no type parameters.
+fn validate_op(
+    attr: &ast::Attr,
+    decl: &ast::FnDecl,
+    std_module: bool,
+) -> Result<(), (u32, String)> {
+    let at = attr.span.start;
+    if !std_module {
+        return Err((
+            at,
+            "`@op` is for the standard library's modules (`std.*`)".to_string(),
+        ));
+    }
+    let name = match attr.args.as_slice() {
+        [arg] => match &arg.kind {
+            ExprKind::Ident(id) => Some(id.name.as_str()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(name) = name else {
+        return Err((at, "`@op` takes one operation name: `@op(sin)`".to_string()));
+    };
+    let Some(f) = MathFn::from_name(name) else {
+        let names: Vec<&str> = MathFn::ALL.iter().map(|f| f.name()).collect();
+        return Err((
+            at,
+            format!(
+                "`@op({name})`: no such operation; the operations are {}",
+                names.join(", ")
+            ),
+        ));
+    };
+    let is_float = |ty: &ast::TypeExpr| {
+        matches!(&ty.kind, ast::TypeKind::Named { path, args }
+            if args.is_empty() && path.len() == 1 && path[0].name == "float")
+    };
+    let ok = decl.generics.is_empty()
+        && decl.params.len() == f.arity()
+        && decl
+            .params
+            .iter()
+            .all(|p| p.default.is_none() && p.ty.as_ref().is_some_and(is_float))
+        && decl.ret.as_ref().is_some_and(is_float);
+    if !ok {
+        let params = vec!["float"; f.arity()].join(", ");
+        return Err((
+            at,
+            format!("`@op({name})` needs the signature `fn name({params}) -> float`"),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_fn_params(decl: &ast::FnDecl) -> Result<(), (u32, String)> {
     for p in &decl.params {
         if p.mutable {
@@ -1089,6 +1156,8 @@ fn check_attr_list(attrs: &[ast::Attr], allowed: &[&str]) -> Result<(), (u32, St
                     "`@host` takes no arguments or `shared` (`@host(shared)`)".to_string(),
                 ));
             }
+        } else if name == "op" {
+            // Its argument is checked with the function it marks (`validate_op`).
         } else if !attr.args.is_empty() {
             return Err((attr.span.start, format!("`@{name}` takes no arguments")));
         }
@@ -1104,6 +1173,19 @@ pub(crate) fn is_shared_host(item: &ast::Item) -> bool {
                 a.args.as_slice(),
                 [arg] if matches!(&arg.kind, ExprKind::Ident(id) if id.name == "shared")
             )
+    })
+}
+
+/// The operation of a function item that has `@op(name)` (validated by [`validate_op`]).
+pub(crate) fn op_of(item: &ast::Item) -> Option<MathFn> {
+    item.attrs.iter().find_map(|a| {
+        if a.name.name != "op" {
+            return None;
+        }
+        match a.args.first().map(|e| &e.kind) {
+            Some(ExprKind::Ident(id)) => MathFn::from_name(&id.name),
+            _ => None,
+        }
     })
 }
 

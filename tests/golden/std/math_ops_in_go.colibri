@@ -1,0 +1,21 @@
+// `go` starts a call of a math function as it did when the function was a host call: the
+// operation is over at once, and `join` gives its value (real-time design section 4).
+import math
+
+fn main() {
+    let a = go math.sin(0.5)
+    let b = go math.atan2(x: 2.0, y: 1.0)
+    let c = go 2.0.pow(10.0)
+    print(a.join() == 0.5.sin())
+    print(b.join() == 1.0.atan2(2.0))
+    print(c.join())
+    let group = CoGroup()
+    let d = group.go(math.hypot(3.0, 4.0))
+    group.join_all()
+    print(d.join())
+}
+
+// expect: true
+// expect: true
+// expect: 1024.0
+// expect: 5.0

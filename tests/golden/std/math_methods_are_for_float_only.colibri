@@ -1,0 +1,7 @@
+// There are no `f32` versions of the math functions (real-time design section 4): convert, as
+// in `float(x).sin()`.
+fn main() {
+    let x: f32 = 0.5
+    print(x.sin()) // error: `f32` has no method `sin`
+    print(float(x).sin())
+}

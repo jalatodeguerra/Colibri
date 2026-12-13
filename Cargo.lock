@@ -247,6 +247,7 @@ version = "0.1.0"
 dependencies = [
  "colibri-check",
  "colibri-syntax",
+ "libm",
  "memchr",
  "smallvec",
  "unicode-segmentation",
@@ -394,6 +395,7 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "libc",
+ "libm",
 ]
 
 [[package]]

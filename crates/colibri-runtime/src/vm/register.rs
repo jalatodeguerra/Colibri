@@ -477,6 +477,7 @@ impl Vm {
                 extra_generics: Vec::new(),
                 deprecated: None,
                 no_await: false,
+                op: None,
                 doc: None,
                 defaults,
             });
@@ -967,6 +968,39 @@ impl Vm {
         if let Some(entry) = self.host_fns.get_mut(index) {
             entry.deprecated = Some(message.to_string());
         }
+    }
+
+    pub(crate) fn set_op(&mut self, index: usize, name: &str) -> Result<(), Error> {
+        let Some(entry) = self.host_fns.get_mut(index) else {
+            return Ok(());
+        };
+        let fail = |message: String| Error::Registration {
+            name: entry.name.clone(),
+            message,
+        };
+        if !colibri_check::host::is_std_module_name(&entry.module) {
+            return Err(fail(
+                "only a function of a standard module can be an `op`".into(),
+            ));
+        }
+        let Some(f) = colibri_check::hir::MathFn::from_name(name) else {
+            return Err(fail(format!("`{name}` is not an operation of the VM")));
+        };
+        let floats = entry.sig.params.len() == f.arity()
+            && entry
+                .sig
+                .params
+                .iter()
+                .chain([&entry.sig.ret])
+                .all(|t| matches!(t, crate::types::TypeDesc::Float));
+        if !floats {
+            return Err(fail(format!(
+                "the operation `{name}` takes {} `float`(s) and returns a `float`",
+                f.arity()
+            )));
+        }
+        entry.op = Some(name.to_string());
+        Ok(())
     }
 
     pub(crate) fn set_no_await(&mut self, index: usize) {

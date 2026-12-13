@@ -161,6 +161,18 @@ impl Registration<'_> {
         self
     }
 
+    /// The function is the VM operation `name` (`sin`, `pow`, ..): its interface carries
+    /// `@op(name)`, and the checker compiles a call of it to the instruction instead of a host
+    /// call. The registered function stays, for embedders that call it by name. The function
+    /// must take as many `float`s as the operation and return a `float`, and be in a standard
+    /// module (the engine owns the operations); anything else is [`Error::Registration`]. For
+    /// the `colibri-std` crate, hence hidden.
+    #[doc(hidden)]
+    pub fn op(self, name: &str) -> Result<Self, Error> {
+        self.vm.set_op(self.index, name)?;
+        Ok(self)
+    }
+
     /// The function reads the type arguments of each call ([`Ctx::type_args`]). A call made
     /// inside generic Colibri code (`fn read[T](..) => decode[T](..)`) gets the type its caller
     /// chose: the program passes the types along at run time, so `type_args` is always concrete.

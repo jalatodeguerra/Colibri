@@ -8,7 +8,7 @@ use colibri_syntax::{Diagnostic, Span};
 
 use crate::body::FnCtx;
 use crate::body::GenericCall;
-use crate::checker::{Checker, Dep, ParamInfo, ValueRef};
+use crate::checker::{Checker, Dep, HostFnInfo, ParamInfo, ValueRef};
 use crate::deprecated::DeprKey;
 use crate::hir::{self, Arg, Block, Callee, Expr, FnId, Intrinsic, LocalId, Place, Stmt, StmtKind};
 use crate::infer::VarKind;
@@ -620,6 +620,8 @@ impl FnCtx<'_, '_> {
                         | Callee::Bound { .. }
                         | Callee::Dyn { .. }
                         | Callee::Host(_)
+                        // `go math.sin(x)`: an operation of the VM made of a host call.
+                        | Callee::Intrinsic(Intrinsic::Math(_))
                 ) && c.args.iter().all(|a| matches!(a, Arg::Value(_)))
             }
             hir::ExprKind::Error => return None,
@@ -847,6 +849,20 @@ impl FnCtx<'_, '_> {
             }
         }
         let callee = match &info.host {
+            // `@op(name)`: the operation itself, not a call of the host function. An editor
+            // still sees a call of the function (hover and go to definition on its name).
+            Some(HostFnInfo {
+                op: Some(op), id, ..
+            }) => {
+                if let Some(facts) = self.ck.facts.as_mut() {
+                    facts.push(crate::insight::RawFact {
+                        span,
+                        ty: ret.clone(),
+                        target: crate::insight::Target::Call(Callee::Host(*id)),
+                    });
+                }
+                Callee::Intrinsic(Intrinsic::Math(*op))
+            }
             Some(host) => Callee::Host(host.id),
             None => Callee::Fn(f),
         };

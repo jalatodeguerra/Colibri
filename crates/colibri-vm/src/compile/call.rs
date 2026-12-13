@@ -863,6 +863,25 @@ impl FnCompiler<'_> {
                     self.free(d, span);
                 }
             }
+            Intrinsic::Math(f) if args.len() == f.arity() => {
+                let d = match dst {
+                    Some(d) => d,
+                    None => self.alloc_for(&e.ty),
+                };
+                // The second operand is evaluated after the first: a local the second one
+                // assigns must not be read through its own register.
+                let later_writes = args.get(1).is_some_and(|x| super::expr::writes_locals(x));
+                let a = self.operand(args[0], later_writes);
+                let b = match args.get(1) {
+                    Some(x) => self.operand(x, false),
+                    None => a,
+                };
+                self.emit(Op::Math { f: *f, d, a, b }, span);
+                if args.len() == 2 {
+                    self.free(b, span);
+                }
+                self.free(a, span);
+            }
             Intrinsic::Panic
             | Intrinsic::Assert
             | Intrinsic::AssertEq
