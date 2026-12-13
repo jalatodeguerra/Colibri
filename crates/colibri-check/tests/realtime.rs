@@ -322,6 +322,25 @@ fn enum_values_are_refused_except_none_and_some_of_an_object() {
 }
 
 #[test]
+fn only_an_object_of_a_class_is_some_without_a_box() {
+    // `some(x)` is unboxed (`SomeObj`) only for a class object of Colibri code; a buffer, a view
+    // or a host object is boxed, which allocates, and is not in the layout contract.
+    for src in [
+        "@realtime\nfn f(b: Buffer[float]) -> int {\n    let o = some(b)\n    return 0\n}\nfn main() {}\n",
+        "class H { b: Buffer[float]? = none }\n@realtime\nfn f(h: H) -> int {\n    if let some(b) = h.b { return b.len() }\n    return 0\n}\nfn main() {}\n",
+    ] {
+        assert_eq!(kinds_at(src, Since::M3), vec![Kind::EnumValue], "{src}");
+    }
+    let env = host("@host class Io {}\nfn open() -> Io\n");
+    let f = check_with(
+        "@realtime\nfn f(io: Io) -> int {\n    let o = some(io)\n    return 0\n}\nfn main() {}\n",
+        &env,
+        Some(Since::M3),
+    );
+    assert!(f.kinds.contains(&Kind::EnumValue), "{:?}", f.errors);
+}
+
+#[test]
 fn what_blocks_or_holds_a_reference_is_refused() {
     refused(
         "@realtime\nfn f() {\n    let c = Channel[int]()\n}\nfn main() {}\n",
@@ -389,6 +408,38 @@ fn recursion_is_refused_direct_and_mutual() {
         "@realtime\nfn f(n: int) -> int => if n > 0 { g(n - 1) } else { 0 }\n@realtime\nfn g(n: int) -> int => f(n)\nfn main() {}\n",
         &[Kind::Recursion],
     );
+}
+
+/// Kinds of the program at `since`, sorted and without repeats.
+fn kinds_at(src: &str, since: Since) -> Vec<Kind> {
+    let mut k = check_with(src, &HostEnv::new(), Some(since)).kinds;
+    k.sort();
+    k.dedup();
+    k
+}
+
+#[test]
+fn recursion_through_an_interface_method_is_refused() {
+    // A call of an interface method can run every implementation of it: `A.tick` calls
+    // `Tick.tick`, and an `A` can be behind the field, so the call graph has a cycle (design
+    // 7.4.8: the compiler bounds the stack over an acyclic call graph).
+    let src = "interface Tick {\n    @realtime\n    fn tick(self, x: float) -> float\n}\n\
+               class A { t: Tick }\nclass B { g: float = 0.0 }\n\
+               impl Tick for A {\n    @realtime\n    fn tick(self, x: float) -> float => self.t.tick(x)\n}\n\
+               impl Tick for B {\n    @realtime\n    fn tick(self, x: float) -> float => x\n}\nfn main() {}\n";
+    assert_eq!(kinds_at(src, Since::M2), vec![Kind::Recursion]);
+    let m = message(src);
+    assert!(
+        m.contains("`A.tick` calls `Tick.tick`, which can run `A.tick` again"),
+        "{m}"
+    );
+    // Without the cycle (only `B` implements what `A` calls), the dispatch is fine.
+    let ok = "interface Tick {\n    @realtime\n    fn tick(self, x: float) -> float\n}\n\
+              interface Leaf {\n    @realtime\n    fn leaf(self, x: float) -> float\n}\n\
+              class A { t: Leaf }\nclass B { g: float = 0.0 }\n\
+              impl Tick for A {\n    @realtime\n    fn tick(self, x: float) -> float => self.t.leaf(x)\n}\n\
+              impl Leaf for B {\n    @realtime\n    fn leaf(self, x: float) -> float => x\n}\nfn main() {}\n";
+    assert_eq!(kinds_at(ok, Since::M2), vec![]);
 }
 
 #[test]
@@ -508,6 +559,39 @@ fn a_default_body_satisfies_the_impl_site_rule_when_it_is_realtime() {
 }
 
 #[test]
+fn a_default_body_is_compiled_for_each_class_and_calls_through_self() {
+    // Design 6.5: a default body is compiled once for each implementing class, so its `Self` is
+    // a class, a call of another method on `self` is a call of that class's method, and a call
+    // of the inherited method on a class runs the body compiled for it. Both are interface calls
+    // (M2), and neither is generic.
+    let iface = "interface Tick {\n    @realtime\n    fn tick(self, x: float) -> float\n    @realtime\n    fn twice(self, x: float) -> float => self.tick(self.tick(x))\n}\n\
+                 class G { g: float = 0.5 }\nimpl Tick for G {\n    @realtime\n    fn tick(self, x: float) -> float => x * self.g\n}\n";
+    let src =
+        format!("{iface}@realtime\nfn use_it(g: G) -> float => g.twice(1.0)\nfn main() {{}}\n");
+    let f = check_with(&src, &HostEnv::new(), Some(Since::M2));
+    assert!(f.errors.is_empty(), "{:?}", f.errors);
+    assert!(f.forms.contains(&Form::Dyn));
+    assert_eq!(kinds_at(&src, Since::M1), vec![Kind::NotYet]);
+    // What `self` calls in a default body must be `@realtime` too.
+    let unmarked = "interface Tick {\n    fn other(self) -> float\n    @realtime\n    fn twice(self, x: float) -> float => self.other()\n}\n\
+                    class G { g: float = 0.5 }\nimpl Tick for G {\n    fn other(self) -> float => 1.0\n}\nfn main() {}\n";
+    assert_eq!(kinds_at(unmarked, Since::M2), vec![Kind::CallUnmarked]);
+    // So must an inherited body called on a class.
+    let plain = "interface Tick {\n    fn tick(self, x: float) -> float => x\n}\n\
+                 class G { g: float = 0.0 }\nimpl Tick for G {}\n\
+                 @realtime\nfn f(g: G) -> float => g.tick(1.0)\nfn main() {}\n";
+    let m = message(plain);
+    assert!(
+        m.contains("a call of the default body of `Tick.tick`, which is not `@realtime`"),
+        "{m}"
+    );
+    // A default body that calls itself through `self` is recursion.
+    let rec = "interface Tick {\n    @realtime\n    fn tick(self, x: float) -> float => self.tick(x)\n}\n\
+               class G { g: float = 0.0 }\nimpl Tick for G {}\nfn main() {}\n";
+    assert_eq!(kinds_at(rec, Since::M2), vec![Kind::Recursion]);
+}
+
+#[test]
 fn an_interface_that_asks_for_nothing_asks_nothing_of_its_impls() {
     // DESIGN principle 2: an annotation in a library never causes an error in a caller that did
     // not opt in. An interface method that is not `@realtime` leaves its impls alone.
@@ -547,6 +631,56 @@ fn a_processor_class_cannot_hold_a_struct_or_an_enum() {
     ));
 }
 
+#[test]
+fn the_object_graph_follows_interface_fields_and_refuses_what_the_walk_refuses() {
+    // Design 8.3: an interface field can hold any implementation, so the classes that implement
+    // it are part of the graph, and an implementation that is a struct puts a struct in it.
+    let tick = |rest: &str| {
+        format!(
+            "{TICK}{rest}impl Tick for Gain {{\n    @realtime\n    fn tick(self, x: float) -> float => x * self.g\n}}\nfn main() {{}}\n"
+        )
+    };
+    let m = message(&tick(
+        "interface Other { fn q(self) -> int }\nenum Mode { A, B }\nclass Inner { m: Mode = Mode.A }\n\
+         impl Other for Inner { fn q(self) -> int => 1 }\nclass Gain { g: float = 0.5, o: Other }\n",
+    ));
+    assert!(
+        m.contains("the field `m` of the class `Inner` is the enum `Mode`"),
+        "{m}"
+    );
+    let m = message(&tick(
+        "interface Other { fn q(self) -> int }\nstruct S { a: int }\nimpl Other for S { fn q(self) -> int => 1 }\n\
+         class Gain { g: float = 0.5, o: Other }\n",
+    ));
+    assert!(
+        m.contains(
+            "the field `o` of the class `Gain` is the interface `Other`, which `S` implements"
+        ),
+        "{m}"
+    );
+    // A `weak` reference, a built-in object (a channel) and a generic class are refused by the
+    // walk, so they are refused at the field.
+    for (rest, what) in [
+        (
+            "class Gain { g: float = 0.5, back: weak Gain }\n",
+            "the field `back` of the class `Gain` is a `weak` reference",
+        ),
+        (
+            "class Gain { g: float = 0.5, c: Channel[int] }\n",
+            "the field `c` of the class `Gain` is the built-in type `Channel[int]`",
+        ),
+        (
+            "class Box[T] { v: T }\nclass Gain { g: float = 0.5, b: Box[int] }\n",
+            "the field `b` of the class `Gain` is the generic class `Box[int]`",
+        ),
+    ] {
+        let f = check(&tick(rest));
+        assert_eq!(f.kinds, vec![Kind::GraphField], "{:?}", f.errors);
+        let m = message(&tick(rest));
+        assert!(m.contains(what), "{m}");
+    }
+}
+
 // ---- module state ----
 
 #[test]
@@ -582,6 +716,36 @@ fn constants_and_scalar_lets_are_read_through_the_const_table() {
     );
     // A list of scalars is a `const` aggregate that can be read.
     accepted("const TABLE = [1.0, 2.0]\n@realtime\nfn f() -> float => TABLE[1]\nfn main() {}\n");
+}
+
+#[test]
+fn a_const_holds_only_what_the_const_table_can_copy() {
+    // Design 7.3 and 7.6: a `const` aggregate is read through a private frozen copy that the
+    // graph's structural routine makes; a `const` whose type holds a map, a struct, an enum and
+    // the like anywhere inside, or a `Buffer`, is refused when `@realtime` code reads it.
+    for (src, what) in [
+        (
+            "class C { m: Map[int, int], x: int = 1 }\nconst K = C { m: Map[int, int]() }\n@realtime\nfn f() -> int => K.x\nfn main() {}\n",
+            "it holds the field `m` of `C`, `Map[int, int]`",
+        ),
+        (
+            "class C { b: Buffer[float] }\nconst K = C { b: Buffer[float](4) }\n@realtime\nfn f() -> float => K.b[0]\nfn main() {}\n",
+            "it holds the field `b` of `C`, the buffer `Buffer[float]`",
+        ),
+        (
+            "const K = [Buffer[float](4)]\n@realtime\nfn f() -> float => K[0][0]\nfn main() {}\n",
+            "it holds the buffer `Buffer[float]`",
+        ),
+    ] {
+        assert_eq!(kinds_at(src, Since::M3), vec![Kind::ModuleState], "{src}");
+        let m = message(src);
+        assert!(m.contains(what), "{m}");
+    }
+    // Classes, lists and `Option`s of classes, and strings, can be copied.
+    let ok = "class P { x: float = 1.0, xs: List[float] = [], q: P? = none }\nconst K: P? = some(P {})\n\
+              const NAMES = [\"a\", \"b\"]\n\
+              @realtime\nfn f() -> float {\n    if let some(p) = K { return p.x + float(NAMES.len()) }\n    return 0.0\n}\nfn main() {}\n";
+    assert_eq!(kinds_at(ok, Since::M3), vec![]);
 }
 
 // ---- host functions ----
@@ -646,6 +810,44 @@ fn a_host_method_can_be_marked() {
     assert_eq!(bad.kinds, vec![Kind::CallHost], "{:?}", bad.errors);
 }
 
+#[test]
+fn a_realtime_host_function_passes_only_scalars_views_and_handles() {
+    // Design 6.2: whatever the host promised, a host function that returns a list or a string
+    // makes it, and one that takes a list is not a shim of scalars, views and handles.
+    let env = host(
+        "@realtime fn table() -> List[float]\n@realtime fn name() -> str\n@realtime fn sum(xs: List[float]) -> float\n\
+         @realtime fn peak(xs: Slice[float]) -> float\n",
+    );
+    for (src, what) in [
+        (
+            "@realtime\nfn f() -> float => table()[0]",
+            "`table`, which returns a `List[float]`",
+        ),
+        (
+            "@realtime\nfn f() -> bool => name() == \"x\"",
+            "`name`, which returns a `str`",
+        ),
+        (
+            "@realtime\nfn f(xs: List[float]) -> float => sum(xs)",
+            "`sum`, which takes a `List[float]`",
+        ),
+    ] {
+        let f = check_with(&format!("{src}\nfn main() {{}}\n"), &env, Some(Since::M3));
+        assert!(f.kinds.contains(&Kind::CallHost), "{src}: {:?}", f.errors);
+        assert!(
+            f.errors.iter().any(|(m, _)| m.contains(what)),
+            "{:?}",
+            f.errors
+        );
+    }
+    let ok = check_with(
+        "@realtime\nfn f(b: Buffer[float]) -> float => peak(b)\nfn main() {}\n",
+        &env,
+        None,
+    );
+    assert!(ok.errors.is_empty(), "{:?}", ok.errors);
+}
+
 // ---- milestones ----
 
 #[test]
@@ -678,6 +880,23 @@ fn a_form_is_admitted_from_its_milestone_on() {
             .errors
             .is_empty()
     );
+}
+
+#[test]
+fn a_literal_of_a_narrow_type_needs_only_its_context() {
+    // A literal stored into an `i32` or `f32` buffer is the constant of the store (M1), like the
+    // conversion `i32(x)`; a narrow local or arithmetic is what needs M2.
+    for src in [
+        "@realtime\nfn f(b: SliceMut[i32]) { b[0] = 3 }\nfn main() {}\n",
+        "@realtime\nfn f(b: SliceMut[f32]) { b[0] = 0.5 }\nfn main() {}\n",
+        "@realtime\nfn f(b: SliceMut[u8], x: int) { b[0] = u8(x) }\nfn main() {}\n",
+    ] {
+        accepted(src);
+    }
+    let f = check(
+        "@realtime\nfn f(b: SliceMut[i32]) {\n    let x: i32 = 3\n    b[0] = x\n}\nfn main() {}\n",
+    );
+    assert_eq!(f.kinds, vec![Kind::NotYet], "{:?}", f.errors);
 }
 
 #[test]

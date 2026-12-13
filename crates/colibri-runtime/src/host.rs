@@ -164,9 +164,12 @@ impl Registration<'_> {
     /// The function is safe to call from `@realtime` code (real-time design 6.2): it neither
     /// allocates nor blocks, and it returns a scalar, a `Slice`/`SliceMut`, or a handle that
     /// already exists, never a fresh host object. Its interface carries `@realtime`; a program's
-    /// `@realtime` function may call a host function only when it is marked. The promise is the
-    /// host's: nothing here checks it, so mark only functions that keep it. Arguments and the
-    /// result must be scalars, views or handles.
+    /// `@realtime` function may call a host function only when it is marked. The checker refuses a
+    /// call of a marked function whose parameters are not numbers, bools, buffers, views or host
+    /// objects, or whose result is not a number, a bool, a view or a host object; the rest of the
+    /// promise (no allocation, no lock, an existing handle) is the host's, so mark only functions
+    /// that keep it. A function that can fail (a bad argument) fails with a fault there, as an
+    /// operator does.
     pub fn realtime(self) -> Self {
         self.vm.set_realtime(self.index);
         self

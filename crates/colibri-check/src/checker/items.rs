@@ -259,7 +259,11 @@ impl<'a> Checker<'a> {
                         ItemKind::Interface(_) => "an interface",
                         ItemKind::Struct(_) | ItemKind::Enum(_) => "a type",
                         ItemKind::Binding(_) => "a module-level value",
-                        _ => "this",
+                        ItemKind::Test(_) => "a test",
+                        ItemKind::TypeAlias(_) => "a type alias",
+                        ItemKind::Import(_) => "an import",
+                        ItemKind::Extern(_) => "an `extern` block",
+                        ItemKind::Fn(_) | ItemKind::Error => "this",
                     };
                     self.report(
                         Diagnostic::error(

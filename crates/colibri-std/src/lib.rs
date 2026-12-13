@@ -437,8 +437,10 @@ pub(crate) fn plain(r: Result<Registration<'_>, Error>) -> Result<(), Error> {
     r.map(|_| ())
 }
 
-/// Like [`plain`], for a function that `@realtime` code may call: it never allocates, blocks or
-/// faults (`Registration::realtime`).
+/// Like [`plain`], for a function that `@realtime` code may call (`Registration::realtime`): it
+/// neither allocates nor blocks, takes and returns scalars, and fails only as an operator does
+/// (a fault in compiled code, real-time design 6.6). The functions so marked are listed in the
+/// test `the_realtime_host_functions_are_these`, which the compiler's runtime table must cover.
 pub(crate) fn realtime(r: Result<Registration<'_>, Error>) -> Result<(), Error> {
     r.map(|reg| {
         reg.realtime();
@@ -495,6 +497,56 @@ mod tests {
                 colibri_runtime::render_diagnostics(&report.diagnostics, &report.sources, false)
             );
         }
+    }
+
+    /// The host functions of the standard library that `@realtime` code may call. Each needs a
+    /// lowering in the ahead-of-time compiler (a runtime-table wrapper or inline code, real-time
+    /// design 7.4.5): a function added here without one would be admitted by the pass and fail
+    /// the build, so the list changes only on purpose.
+    #[test]
+    fn the_realtime_host_functions_are_these() {
+        let mut vm = Vm::builder().stdout(Box::new(std::io::sink())).build();
+        install(&mut vm).unwrap();
+        let mut found = Vec::new();
+        for name in MODULES {
+            for line in vm.std_module(name).interface_text().lines() {
+                if let Some(rest) = line.trim_start().split("@realtime ").nth(1) {
+                    let f = rest.trim_start_matches("@positional ");
+                    let f = f.trim_start_matches("fn ");
+                    let end = f.find(['(', '[']).unwrap_or(f.len());
+                    found.push(format!("{name}.{}", &f[..end]));
+                }
+            }
+        }
+        found.sort();
+        let mut want: Vec<String> = [
+            "abs",
+            "ceil",
+            "clamp",
+            "clampf",
+            "degrees",
+            "floor",
+            "floor_div",
+            "floor_mod",
+            "fract",
+            "gcd",
+            "is_finite",
+            "is_nan",
+            "lerp",
+            "log",
+            "max",
+            "min",
+            "radians",
+            "round",
+            "sign",
+            "signf",
+            "sqrt",
+        ]
+        .iter()
+        .map(|f| format!("math.{f}"))
+        .collect();
+        want.sort();
+        assert_eq!(found, want);
     }
 
     #[test]

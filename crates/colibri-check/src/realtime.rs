@@ -26,6 +26,7 @@ use colibri_syntax::{Diagnostic, Span};
 use crate::hir::*;
 use crate::types::{
     BUFFER_TYPE, FIRST_USER_TYPE, IntTy, OPTION_TYPE, SLICE_MUT_TYPE, SLICE_TYPE, Ty, TypeId,
+    is_buffer_family, is_slice_type,
 };
 
 /// A milestone of the design (section 11): the compiler that lowers a form exists from that
@@ -515,6 +516,16 @@ pub fn run(program: &Program, since: Since) -> Report {
         fns: Vec::new(),
         others: Vec::new(),
     };
+    // The interface whose default body each function is: such a body is compiled once for each
+    // implementing class (design 6.5), so its `Self` is not generic.
+    let mut defaults: HashMap<FnId, TypeId> = HashMap::new();
+    for (i, t) in program.types.iter().enumerate() {
+        for m in t.iface_methods() {
+            if let Some(f) = m.default {
+                defaults.insert(f, TypeId(i as u32));
+            }
+        }
+    }
     let marked: Vec<FnId> = program
         .fns
         .iter()
@@ -522,9 +533,9 @@ pub fn run(program: &Program, since: Since) -> Report {
         .filter(|(_, f)| f.realtime)
         .map(|(i, _)| FnId(i as u32))
         .collect();
-    let mut edges: HashMap<FnId, Vec<(FnId, Span)>> = HashMap::new();
+    let mut edges: HashMap<FnId, Vec<Edge>> = HashMap::new();
     for &f in &marked {
-        let mut w = Walker::new(program, since, f);
+        let mut w = Walker::new(program, since, f, &defaults);
         w.function();
         edges.insert(f, std::mem::take(&mut w.edges));
         report.fns.push(w.out);
@@ -534,11 +545,22 @@ pub fn run(program: &Program, since: Since) -> Report {
     report
 }
 
-/// Reports every call that closes a cycle of `@realtime` functions.
+/// A call in the call graph of `@realtime` functions: the function it can run, where, and for a
+/// call that is dispatched on its receiver, the interface method it names (it can run every
+/// implementation of that method).
+#[derive(Clone, Debug)]
+struct Edge {
+    to: FnId,
+    span: Span,
+    via: Option<String>,
+}
+
+/// Reports every call that closes a cycle of `@realtime` functions, interface dispatch included
+/// (a call of an interface method can run each of its implementations).
 fn recursion(
     program: &Program,
     marked: &[FnId],
-    edges: &HashMap<FnId, Vec<(FnId, Span)>>,
+    edges: &HashMap<FnId, Vec<Edge>>,
     report: &mut Report,
 ) {
     #[derive(Clone, Copy, PartialEq)]
@@ -548,16 +570,16 @@ fn recursion(
     }
     fn visit(
         f: FnId,
-        edges: &HashMap<FnId, Vec<(FnId, Span)>>,
+        edges: &HashMap<FnId, Vec<Edge>>,
         marks: &mut HashMap<FnId, Mark>,
-        found: &mut Vec<(FnId, FnId, Span)>,
+        found: &mut Vec<(FnId, Edge)>,
     ) {
         marks.insert(f, Mark::Open);
-        for &(g, span) in edges.get(&f).map(Vec::as_slice).unwrap_or_default() {
-            match marks.get(&g) {
-                Some(Mark::Open) => found.push((f, g, span)),
+        for e in edges.get(&f).map(Vec::as_slice).unwrap_or_default() {
+            match marks.get(&e.to) {
+                Some(Mark::Open) => found.push((f, e.clone())),
                 Some(Mark::Done) => {}
-                None => visit(g, edges, marks, found),
+                None => visit(e.to, edges, marks, found),
             }
         }
         marks.insert(f, Mark::Done);
@@ -569,21 +591,32 @@ fn recursion(
             visit(f, edges, &mut marks, &mut found);
         }
     }
-    for (from, to, span) in found {
-        let message = if from == to {
-            format!(
+    let name = |f: FnId| &program.fns[f.0 as usize].name;
+    for (from, e) in found {
+        let message = match (&e.via, from == e.to) {
+            (None, true) => format!(
                 "`{}` calls itself, which is refused in `@realtime` code",
-                program.fns[from.0 as usize].name
-            )
-        } else {
-            format!(
+                name(from)
+            ),
+            (None, false) => format!(
                 "`{}` calls `{}`, which calls it back: recursion is refused in `@realtime` code",
-                program.fns[from.0 as usize].name, program.fns[to.0 as usize].name
-            )
+                name(from),
+                name(e.to)
+            ),
+            (Some(via), true) => format!(
+                "`{}` calls `{via}`, which can run `{}` again: recursion is refused in `@realtime` code",
+                name(from),
+                name(from)
+            ),
+            (Some(via), false) => format!(
+                "`{}` calls `{via}`, which can run `{}`, which calls it back: recursion is refused in `@realtime` code",
+                name(from),
+                name(e.to)
+            ),
         };
         let r = Refusal {
             kind: Kind::Recursion,
-            span,
+            span: e.span,
             message,
             hint: Kind::Recursion.hint().to_string(),
         };
@@ -618,7 +651,7 @@ fn impl_sites(program: &Program, report: &mut Report) {
         let class = match &imp.target {
             Ty::Adt(id, args) => {
                 let t = &program.types[id.0 as usize];
-                (t.is_class() && !t.is_host_class() && args.is_empty() && t.params.is_empty())
+                (is_object_class(program, *id) && args.is_empty() && t.params.is_empty())
                     .then_some(*id)
             }
             _ => None,
@@ -626,9 +659,10 @@ fn impl_sites(program: &Program, report: &mut Report) {
         let first = &methods[required[0]];
         let Some(class) = class else {
             let generic = matches!(&imp.target, Ty::Adt(id, _) if {
-                let t = &program.types[id.0 as usize];
-                t.is_class() && !t.params.is_empty()
+                is_object_class(program, *id) && !program.types[id.0 as usize].params.is_empty()
             });
+            let structure = matches!(&imp.target, Ty::Adt(id, _)
+                if matches!(program.types[id.0 as usize].kind, TypeDefKind::Struct { .. }));
             let (kind, why) = if generic {
                 (
                     Kind::Generic,
@@ -640,8 +674,14 @@ fn impl_sites(program: &Program, report: &mut Report) {
                 (
                     Kind::ImplSite,
                     format!(
-                        "`{}.{}` is `@realtime`, so it must be implemented on a class, and `{shown}` is not one: a struct receiver is copied on every call",
-                        iface.name, first.name
+                        "`{}.{}` is `@realtime`, so it must be implemented on a class of the program, and `{shown}` is not one{}",
+                        iface.name,
+                        first.name,
+                        if structure {
+                            ": a struct receiver is copied on every call"
+                        } else {
+                            ""
+                        }
                     ),
                 )
             };
@@ -689,65 +729,202 @@ fn impl_sites(program: &Program, report: &mut Report) {
     graph_fields(program, &graph_roots, report);
 }
 
-/// The fields of the classes of a processor's object graph: a struct, an enum other than
-/// `Option` of an object, a tuple, a map, a set or a function is refused at the class, so the
-/// author sees it in `colibri check` and not in the user's DAW (design 6.2).
+/// The fields of the classes of a processor's object graph: whatever the activate-time walk
+/// refuses (design 8.3: a struct, an enum other than `Option` of an object, a tuple, a map, a
+/// set, a function, a `weak` reference, a host object, a generic class) is refused at the field,
+/// so the author sees it in `colibri check` and not in the user's DAW (design 6.2).
 fn graph_fields(program: &Program, roots: &[TypeId], report: &mut Report) {
     let mut seen: HashSet<TypeId> = HashSet::new();
-    let mut work: Vec<TypeId> = roots.to_vec();
+    reach(
+        program,
+        roots.to_vec(),
+        Held::Graph,
+        &mut seen,
+        &mut |def, field, refused| {
+            report.others.push(Refusal {
+                kind: Kind::GraphField,
+                span: field.span,
+                message: format!(
+                    "the field `{}` of the class `{}` is {}, which a `@realtime` processor's objects cannot hold",
+                    field.name, def.name, refused.what
+                ),
+                hint: refused.hint,
+            });
+        },
+    );
+}
+
+/// Where a value is held that `@realtime` code reaches without making it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// A field of an object of a processor's graph (design 8.3: the node kinds of the walk).
+    Graph,
+    /// A `const` that `@realtime` code reads (design 7.3: a private frozen copy that the same
+    /// structural routine makes; a `Buffer` is refused there too).
+    Const,
+}
+
+/// Why a type cannot be held: what it is, and the alternative.
+struct NotHeld {
+    what: String,
+    hint: String,
+}
+
+impl NotHeld {
+    fn new(kind: Kind, what: String) -> Self {
+        NotHeld {
+            what,
+            hint: kind.hint().to_string(),
+        }
+    }
+}
+
+/// The classes of the program whose objects `ty` can hold, or why a value of `ty` cannot be held
+/// at `at`. Every type is listed: a new kind of type is refused until it is added here.
+fn held(program: &Program, ty: &Ty, at: Held) -> Result<Vec<TypeId>, NotHeld> {
+    let shown = || format!("`{}`", ty.render(&program.types));
+    match ty {
+        Ty::Int(_)
+        | Ty::Float
+        | Ty::F32
+        | Ty::Bool
+        | Ty::Unit
+        | Ty::Never
+        | Ty::Str
+        | Ty::Bytes
+        | Ty::Infer(_)
+        | Ty::Error => Ok(vec![]),
+        Ty::Char => Err(NotHeld::new(Kind::Unlisted, "a `char`".into())),
+        Ty::List(t) => held(program, t, at),
+        Ty::Option(t) => match &**t {
+            Ty::Adt(id, args) if args.is_empty() && is_object_class(program, *id) => Ok(vec![*id]),
+            _ => Err(NotHeld::new(
+                Kind::EnumValue,
+                format!("{}, an `Option` of something other than a class", shown()),
+            )),
+        },
+        Ty::Dyn(id, args) => {
+            if !args.is_empty() {
+                return Err(NotHeld::new(
+                    Kind::Generic,
+                    format!("the generic interface type {}", shown()),
+                ));
+            }
+            iface_classes(program, *id)
+        }
+        Ty::Adt(id, args) => {
+            let def = &program.types[id.0 as usize];
+            match &def.kind {
+                TypeDefKind::Class { .. } if is_buffer_family(*id) => match at {
+                    Held::Graph => Ok(vec![]),
+                    Held::Const => Err(NotHeld::new(Kind::BufferNew, format!("the buffer {}", shown()))),
+                },
+                TypeDefKind::Class { .. } if !is_object_class(program, *id) => Err(NotHeld::new(
+                    Kind::Unlisted,
+                    format!("the built-in type {}", shown()),
+                )),
+                TypeDefKind::Class { .. } if !args.is_empty() || !def.params.is_empty() => Err(
+                    NotHeld::new(Kind::Generic, format!("the generic class {}", shown())),
+                ),
+                TypeDefKind::Class { .. } => Ok(vec![*id]),
+                TypeDefKind::HostClass => Err(NotHeld {
+                    what: format!("the host object type {}", shown()),
+                    hint: "a host object lives in the main thread's heap; keep what the audio code needs in fields of its own".into(),
+                }),
+                TypeDefKind::Struct { .. } => Err(NotHeld::new(
+                    Kind::StructValue,
+                    format!("the struct `{}`", def.name),
+                )),
+                TypeDefKind::Enum { .. } => Err(NotHeld::new(
+                    Kind::EnumValue,
+                    format!("the enum `{}`", def.name),
+                )),
+                TypeDefKind::Interface { .. } => iface_classes(program, *id),
+            }
+        }
+        Ty::Tuple(_) => Err(NotHeld::new(Kind::Tuple, format!("the tuple {}", shown()))),
+        Ty::Map(..) | Ty::Set(_) => Err(NotHeld::new(Kind::Collection, shown())),
+        Ty::Fn(..) => Err(NotHeld::new(
+            Kind::Closure,
+            format!("the function value {}", shown()),
+        )),
+        Ty::Ptr(_) => Err(NotHeld::new(
+            Kind::Unlisted,
+            format!("the pointer {}", shown()),
+        )),
+        Ty::Range(_) => Err(NotHeld::new(
+            Kind::RangeValue,
+            format!("the range {}", shown()),
+        )),
+        Ty::Param(..) => Err(NotHeld::new(
+            Kind::Generic,
+            format!("the type parameter {}", shown()),
+        )),
+    }
+}
+
+/// The classes an interface value of `iface` can hold: every implementation, each of which must
+/// be a class (a struct or an enum behind an interface value is a struct or an enum value).
+fn iface_classes(program: &Program, iface: TypeId) -> Result<Vec<TypeId>, NotHeld> {
+    let name = &program.types[iface.0 as usize].name;
+    if !is_user_type(program, iface) {
+        return Err(NotHeld::new(
+            Kind::Unlisted,
+            format!("the built-in interface `{name}`"),
+        ));
+    }
+    let mut out = Vec::new();
+    for imp in program.impls.iter().filter(|i| i.iface == iface) {
+        match &imp.target {
+            Ty::Adt(id, args)
+                if args.is_empty()
+                    && program.types[id.0 as usize].params.is_empty()
+                    && is_object_class(program, *id) =>
+            {
+                out.push(*id)
+            }
+            other => {
+                return Err(NotHeld::new(
+                    Kind::StructValue,
+                    format!(
+                        "the interface `{name}`, which `{}` implements: a value of that interface can hold one",
+                        other.render(&program.types)
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Walks the classes reachable from `work` through their fields and calls `bad` for each field
+/// that cannot be held at `at` (a `weak` field included: the walk refuses weak references).
+fn reach(
+    program: &Program,
+    mut work: Vec<TypeId>,
+    at: Held,
+    seen: &mut HashSet<TypeId>,
+    bad: &mut dyn FnMut(&TypeDef, &FieldDef, NotHeld),
+) {
     while let Some(t) = work.pop() {
         if !seen.insert(t) {
             continue;
         }
         let def = &program.types[t.0 as usize];
         for field in def.fields() {
-            match graph_field(program, &field.ty) {
+            if field.weak {
+                bad(
+                    def,
+                    field,
+                    NotHeld::new(Kind::Weak, "a `weak` reference".into()),
+                );
+                continue;
+            }
+            match held(program, &field.ty, at) {
                 Ok(inner) => work.extend(inner),
-                Err((kind, what)) => report.others.push(Refusal {
-                    kind: Kind::GraphField,
-                    span: field.span,
-                    message: format!(
-                        "the field `{}` of the class `{}` is {what}, which a `@realtime` processor's objects cannot hold",
-                        field.name, def.name
-                    ),
-                    hint: kind.hint().to_string(),
-                }),
+                Err(why) => bad(def, field, why),
             }
         }
-    }
-}
-
-/// The classes `ty` reaches, or why it is refused as a field of the graph.
-fn graph_field(program: &Program, ty: &Ty) -> Result<Vec<TypeId>, (Kind, String)> {
-    let shown = || ty.render(&program.types);
-    match ty {
-        Ty::Int(_) | Ty::Float | Ty::F32 | Ty::Bool | Ty::Unit | Ty::Str | Ty::Never => Ok(vec![]),
-        Ty::List(t) => graph_field(program, t),
-        Ty::Option(t) => match &**t {
-            Ty::Adt(id, _) if program.types[id.0 as usize].is_class() => Ok(vec![*id]),
-            _ => Err((Kind::EnumValue, format!("`{}`", shown()))),
-        },
-        Ty::Dyn(..) => Ok(vec![]),
-        Ty::Adt(id, args) => {
-            let def = &program.types[id.0 as usize];
-            match def.kind {
-                TypeDefKind::Class { .. } if args.is_empty() && is_user_type(program, *id) => {
-                    Ok(vec![*id])
-                }
-                TypeDefKind::Class { .. } | TypeDefKind::HostClass => Ok(vec![]),
-                TypeDefKind::Struct { .. } => {
-                    Err((Kind::StructValue, format!("the struct `{}`", def.name)))
-                }
-                TypeDefKind::Enum { .. } => {
-                    Err((Kind::EnumValue, format!("the enum `{}`", def.name)))
-                }
-                TypeDefKind::Interface { .. } => Ok(vec![]),
-            }
-        }
-        Ty::Tuple(_) => Err((Kind::Tuple, format!("the tuple `{}`", shown()))),
-        Ty::Map(..) | Ty::Set(_) => Err((Kind::Collection, format!("`{}`", shown()))),
-        Ty::Fn(..) => Err((Kind::Closure, format!("the function value `{}`", shown()))),
-        _ => Ok(vec![]),
     }
 }
 
@@ -757,6 +934,14 @@ fn is_user_type(program: &Program, id: TypeId) -> bool {
         || matches!(id, BUFFER_TYPE | SLICE_TYPE | SLICE_MUT_TYPE)
 }
 
+/// Whether a value of `id` is a class object of Colibri code (`Value::Obj`): the only payload
+/// that `some(...)` holds without a box (`SomeObj`), and the only node of a graph that compiled
+/// code reads fields of. Buffers, views and host objects are not.
+fn is_object_class(program: &Program, id: TypeId) -> bool {
+    id.0 >= FIRST_USER_TYPE + program.host_types
+        && matches!(program.types[id.0 as usize].kind, TypeDefKind::Class { .. })
+}
+
 /// The walk of one function.
 struct Walker<'a> {
     prog: &'a Program,
@@ -764,10 +949,12 @@ struct Walker<'a> {
     fid: FnId,
     out: FnReport,
     seen: HashSet<(Kind, Span)>,
-    edges: Vec<(FnId, Span)>,
-    /// The function is the default body of an interface method: its `Self` is the implementing
-    /// class, because the body is compiled once for each class (design 6.5).
-    default_body: bool,
+    edges: Vec<Edge>,
+    /// The default bodies of interface methods, with their interface.
+    defaults: &'a HashMap<FnId, TypeId>,
+    /// The function is the default body of a method of this interface: its `Self` is the
+    /// implementing class, because the body is compiled once for each class (design 6.5).
+    own_iface: Option<TypeId>,
 }
 
 /// What a type is, to the allow-list.
@@ -778,7 +965,12 @@ enum TyVerdict {
 }
 
 impl<'a> Walker<'a> {
-    fn new(prog: &'a Program, since: Since, fid: FnId) -> Self {
+    fn new(
+        prog: &'a Program,
+        since: Since,
+        fid: FnId,
+        defaults: &'a HashMap<FnId, TypeId>,
+    ) -> Self {
         let def = &prog.fns[fid.0 as usize];
         Walker {
             prog,
@@ -793,10 +985,8 @@ impl<'a> Walker<'a> {
             },
             seen: HashSet::new(),
             edges: Vec::new(),
-            default_body: prog
-                .types
-                .iter()
-                .any(|t| t.iface_methods().iter().any(|m| m.default == Some(fid))),
+            defaults,
+            own_iface: defaults.get(&fid).copied(),
         }
     }
 
@@ -830,16 +1020,7 @@ impl<'a> Walker<'a> {
 
     /// Refuses a construct. `what` says which one; the function is named after it.
     fn refuse(&mut self, kind: Kind, span: Span, what: String) {
-        if !self.seen.insert((kind, span)) {
-            return;
-        }
-        let message = format!("{what} in the `@realtime` function `{}`", self.out.name);
-        self.out.refusals.push(Refusal {
-            kind,
-            span,
-            message,
-            hint: kind.hint().to_string(),
-        });
+        self.refuse_hint(kind, span, what, kind.hint().to_string());
     }
 
     /// A refusal with a hint of its own.
@@ -867,7 +1048,7 @@ impl<'a> Walker<'a> {
         let span = def.span;
         // An interface's default body has the interface's `Self` as a type parameter, and it is
         // compiled for each implementing class: that one is not generic code.
-        let own = if self.default_body { 1 } else { 0 };
+        let own = u32::from(self.own_iface.is_some());
         if def.type_params > own {
             self.refuse(
                 Kind::Generic,
@@ -937,7 +1118,7 @@ impl<'a> Walker<'a> {
             ),
             Ty::Ptr(_) => Refused(Kind::Unlisted, format!("the type `{}`", self.render(ty))),
             Ty::Range(_) => Refused(Kind::RangeValue, "a range type".into()),
-            Ty::Param(_, name) if self.default_body && &**name == "Self" => Fine,
+            Ty::Param(_, name) if self.own_iface.is_some() && &**name == "Self" => Fine,
             Ty::Param(..) => Refused(
                 Kind::Generic,
                 format!("the type parameter `{}`", self.render(ty)),
@@ -949,16 +1130,14 @@ impl<'a> Walker<'a> {
                 other => other,
             },
             Ty::Option(t) => match &**t {
-                Ty::Adt(id, _) if self.prog.types[id.0 as usize].is_class() => {
-                    match self.type_verdict(t) {
-                        Refused(k, why) => Refused(k, why),
-                        _ => Needs(Form::OptionObject),
-                    }
-                }
+                Ty::Adt(id, _) if is_object_class(self.prog, *id) => match self.type_verdict(t) {
+                    Refused(k, why) => Refused(k, why),
+                    _ => Needs(Form::OptionObject),
+                },
                 _ => Refused(
                     Kind::EnumValue,
                     format!(
-                        "the type `{}`: only an `Option` of a class is allowed",
+                        "the type `{}`: only an `Option` of a class is allowed (any other `some` is boxed)",
                         self.render(ty)
                     ),
                 ),
@@ -1050,7 +1229,16 @@ impl<'a> Walker<'a> {
                 }
             }
             StmtKind::Break(_) | StmtKind::Continue(_) => self.allow(Form::Scalars, s.span),
-            StmtKind::InitGlobal { .. } => {}
+            // Only in a script's top level, never in a function body; refused like any other
+            // write of module state should it ever reach one.
+            StmtKind::InitGlobal { global, .. } => {
+                let name = &self.prog.globals[global.0 as usize].name;
+                self.refuse(
+                    Kind::ModuleState,
+                    s.span,
+                    format!("the initialisation of the module-level value `{name}` is refused"),
+                );
+            }
             StmtKind::Defer(inner) => {
                 self.allow(Form::Defer, s.span);
                 self.stmt(inner);
@@ -1075,7 +1263,10 @@ impl<'a> Walker<'a> {
             return;
         }
         match &place.anchor {
-            Anchor::Local(_) => self.allow(Form::Scalars, span),
+            // Reassigning a reference local drops no last reference: whatever it held, another
+            // owner holds too (design 6.2, the `let` row).
+            Anchor::Local(_) if is_scalar(&place.ty) => self.allow(Form::Scalars, span),
+            Anchor::Local(_) => self.allow(Form::RefLocals, span),
             Anchor::Global(g) => {
                 let name = &self.prog.globals[g.0 as usize].name;
                 self.refuse(
@@ -1251,14 +1442,16 @@ impl<'a> Walker<'a> {
             return;
         }
         let ty = def.ty.clone();
-        if !self.const_type_ok(&ty) {
-            self.refuse(
+        if def.constant
+            && let Some(what) = self.const_problem(&ty)
+        {
+            self.refuse_hint(
                 Kind::ModuleState,
                 span,
                 format!(
-                    "a read of the `const` `{name}` of type `{}` is refused: only scalars, strings and lists and objects of those are read through the const table",
-                    self.render(&ty)
+                    "a read of the `const` `{name}` is refused: it holds {what}, which `@realtime` code cannot read through the const table"
                 ),
+                "a `const` that `@realtime` code reads is copied when the processor starts: it may hold numbers, bools, strings, and lists, `Option`s and classes of those, but not a `Buffer`; keep anything else in a field of the processor".to_string(),
             );
             return;
         }
@@ -1267,18 +1460,31 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// Whether a module-level value of this type can be read through the const table.
-    fn const_type_ok(&self, ty: &Ty) -> bool {
-        match ty {
-            Ty::Int(_) | Ty::Float | Ty::F32 | Ty::Bool | Ty::Str | Ty::Unit => true,
-            Ty::List(t) => self.const_type_ok(t),
-            Ty::Adt(id, args) => {
-                args.is_empty()
-                    && self.prog.types[id.0 as usize].is_class()
-                    && is_user_type(self.prog, *id)
-            }
-            _ => false,
-        }
+    /// Why a `const` of type `ty` cannot be read by `@realtime` code, if it cannot: a `const`
+    /// aggregate is read as a private frozen copy made at `activate` by the structural routine of
+    /// the processor's graph, which copies only what the graph may hold, and never a `Buffer`
+    /// (design 7.3, 7.6).
+    fn const_problem(&self, ty: &Ty) -> Option<String> {
+        let roots = match held(self.prog, ty, Held::Const) {
+            Ok(roots) => roots,
+            Err(why) => return Some(why.what),
+        };
+        let mut first = None;
+        reach(
+            self.prog,
+            roots,
+            Held::Const,
+            &mut HashSet::new(),
+            &mut |def, field, why| {
+                if first.is_none() {
+                    first = Some(format!(
+                        "the field `{}` of `{}`, {}",
+                        field.name, def.name, why.what
+                    ));
+                }
+            },
+        );
+        first
     }
 
     // ---- expressions ----
@@ -1288,17 +1494,12 @@ impl<'a> Walker<'a> {
         match &e.kind {
             ExprKind::Lit(l) => match l {
                 Lit::Unit | Lit::Bool(_) | Lit::Float(_) => self.allow(Form::Scalars, span),
-                Lit::Int(_) | Lit::U64(_) => {
-                    if matches!(e.ty, Ty::Int(IntTy::I64)) {
-                        self.allow(Form::Scalars, span);
-                    } else {
-                        self.value_type(&e.ty, span, "the literal");
-                    }
-                }
-                // A constant of an `f32` operation: the fused `BufSetN` of an `f32` buffer and the
-                // bulk operations take one (design 3.4), so the literal alone needs no more than
-                // an `f32` local or arithmetic does (those are `NarrowNum`).
-                Lit::F32(_) => self.allow(Form::Scalars, span),
+                // A literal is a constant of the operation it is an operand of. For `f32` and the
+                // narrow integers that is the fused store of a buffer element or a bulk operation
+                // (design 3.4), which are M1 (`Buffers`); a narrow local, parameter, field or
+                // arithmetic is `NarrowNum` (M2) where it is declared or computed, so a literal
+                // needs nothing more than the context it is used in.
+                Lit::Int(_) | Lit::U64(_) | Lit::F32(_) => self.allow(Form::Scalars, span),
                 Lit::Char(_) => self.refuse(
                     Kind::Unlisted,
                     span,
@@ -1412,15 +1613,15 @@ impl<'a> Walker<'a> {
             }
             ExprKind::Variant { ty, args, .. } => {
                 // `none` and `some(object)` are the only variants that do not allocate.
+                let object =
+                    |t: &Ty| matches!(t, Ty::Adt(id, _) if is_object_class(self.prog, *id));
                 let option_of_object = *ty == OPTION_TYPE
                     && match args.as_slice() {
                         [] => true,
-                        [x] => {
-                            matches!(&x.ty, Ty::Adt(id, _) if self.prog.types[id.0 as usize].is_class())
-                        }
+                        [x] => object(&x.ty),
                         _ => false,
                     }
-                    && !matches!(&e.ty, Ty::Option(t) if !matches!(&**t, Ty::Adt(..)));
+                    && matches!(&e.ty, Ty::Option(t) if object(t));
                 if option_of_object {
                     self.allow(Form::OptionObject, span);
                 } else {
@@ -1556,7 +1757,7 @@ impl<'a> Walker<'a> {
             Operand::Structural => self.refuse(
                 Kind::Unlisted,
                 span,
-                "a structural comparison (of structs, enums, tuples, collections) is refused"
+                "a structural comparison (of structs, enums, tuples, collections or objects) is refused"
                     .to_string(),
             ),
         }
@@ -1588,14 +1789,17 @@ impl<'a> Walker<'a> {
                 );
             }
             PatKind::Variant { ty, args, .. } => {
-                let of_object = matches!(&p.ty, Ty::Option(t) if matches!(&**t, Ty::Adt(id, _) if self.prog.types[id.0 as usize].is_class()));
+                let of_object = matches!(&p.ty, Ty::Option(t) if matches!(&**t, Ty::Adt(id, _) if is_object_class(self.prog, *id)));
                 if *ty == OPTION_TYPE && of_object {
                     self.allow(Form::OptionObject, span);
                 } else if *ty == OPTION_TYPE {
                     self.refuse(
                         Kind::EnumValue,
                         span,
-                        "matching `some` of a value that is not an object is refused (an `Option` of a scalar boxes its value)".to_string(),
+                        format!(
+                            "matching `{}` is refused: only an `Option` of a class is allowed (any other `some` is boxed)",
+                            self.render(&p.ty)
+                        ),
                     );
                 } else {
                     self.refuse(
@@ -1715,7 +1919,30 @@ impl<'a> Walker<'a> {
         match &c.callee {
             Callee::Fn(f) => {
                 let callee = &self.prog.fns[f.0 as usize];
-                if !c.type_args.is_empty() || callee.type_params > 0 {
+                let default_of = self.defaults.get(f).copied();
+                if let Some(iface) = default_of
+                    && callee.type_params == 1
+                    && self.per_class(iface, &c.type_args)
+                {
+                    // A default body called on a class: the body compiled for that class.
+                    let via = self.iface_method_of(iface, *f);
+                    if callee.realtime {
+                        self.allow(Form::Dyn, span);
+                        self.edges.push(Edge {
+                            to: *f,
+                            span,
+                            via: None,
+                        });
+                        self.note_call(&via);
+                    } else {
+                        self.refuse_hint(
+                            Kind::CallUnmarked,
+                            span,
+                            format!("a call of the default body of `{via}`, which is not `@realtime`, is refused"),
+                            format!("mark the default body of `{via}` `@realtime` if it follows these rules, or call something that is"),
+                        );
+                    }
+                } else if !c.type_args.is_empty() || callee.type_params > 0 {
                     self.refuse(
                         Kind::Generic,
                         span,
@@ -1733,9 +1960,18 @@ impl<'a> Walker<'a> {
                     );
                 } else {
                     self.allow(Form::CallFn, span);
-                    self.edges.push((*f, span));
+                    self.edges.push(Edge {
+                        to: *f,
+                        span,
+                        via: None,
+                    });
                     self.note_call(&callee.name);
                 }
+            }
+            // In a default body, a call through `Self` is a call of the implementing class's own
+            // method: the body is compiled for each class (design 6.5).
+            Callee::Bound { iface, method } if self.own_iface == Some(*iface) => {
+                self.iface_call(*iface, *method, span)
             }
             Callee::Bound { iface, method } => {
                 let name = self.iface_method_name(*iface, *method);
@@ -1745,57 +1981,48 @@ impl<'a> Walker<'a> {
                     format!("a call of `{name}` through a type parameter is refused"),
                 );
             }
-            Callee::Dyn { iface, method } => {
-                let name = self.iface_method_name(*iface, *method);
-                let marked = self.prog.types[iface.0 as usize]
-                    .iface_methods()
-                    .get(*method as usize)
-                    .is_some_and(|m| m.realtime);
-                if marked {
-                    self.allow(Form::Dyn, span);
-                    self.note_call(&name);
-                } else {
-                    self.refuse_hint(
-                        Kind::CallUnmarked,
-                        span,
-                        format!("a call of the interface method `{name}`, which is not `@realtime`, is refused"),
-                        format!("mark `{name}` `@realtime` in the interface"),
-                    );
-                }
-            }
+            Callee::Dyn { iface, method } => self.iface_call(*iface, *method, span),
             Callee::Host(h) => {
                 let def = &self.prog.host_fns[h.0 as usize];
+                let name = if def.module == "host" {
+                    def.name.clone()
+                } else {
+                    format!(
+                        "{}.{}",
+                        def.module.rsplit('.').next().unwrap_or(&def.module),
+                        def.name
+                    )
+                };
                 if def.ext.is_some() {
                     self.refuse(
                         Kind::CallHost,
                         span,
-                        format!("a call of the foreign function `{}` is refused", def.name),
+                        format!("a call of the foreign function `{name}` is refused"),
                     );
                 } else if !def.type_params.is_empty() {
                     self.refuse(
                         Kind::Generic,
                         span,
-                        format!(
-                            "a call of the generic host function `{}` is refused",
-                            def.name
-                        ),
+                        format!("a call of the generic host function `{name}` is refused"),
                     );
                 } else if !def.realtime {
                     self.refuse(
                         Kind::CallHost,
                         span,
-                        format!("a call of the host function `{}`, which is not marked realtime, is refused", def.name),
+                        format!("a call of the host function `{name}`, which is not marked realtime, is refused"),
+                    );
+                } else if let Some(bad) = self.host_signature(&self.prog.fns[def.f.0 as usize].sig)
+                {
+                    // Design 6.2: a realtime host function takes scalars, views and handles and
+                    // returns a scalar, a view or a handle that exists; anything else is made
+                    // (and freed) by the call, whatever the host promised.
+                    self.refuse_hint(
+                        Kind::CallHost,
+                        span,
+                        format!("a call of the host function `{name}`, which {bad}, is refused"),
+                        "a realtime host function takes numbers, bools, buffers, views and host objects, and returns a number, a bool, a view or a host object that already exists".to_string(),
                     );
                 } else {
-                    let name = if def.module == "host" {
-                        def.name.clone()
-                    } else {
-                        format!(
-                            "{}.{}",
-                            def.module.rsplit('.').next().unwrap_or(&def.module),
-                            def.name
-                        )
-                    };
                     self.value_type(&e.ty, span, &format!("the result of `{name}`"));
                     self.allow(Form::CallHost, span);
                     self.note_call(&name);
@@ -1824,6 +2051,79 @@ impl<'a> Walker<'a> {
                 Arg::Place(p) => self.receiver_place(p, span),
             }
         }
+    }
+
+    /// A call of an interface method on its receiver: allowed when the method is `@realtime`,
+    /// and in the call graph it can run every implementation of the method.
+    fn iface_call(&mut self, iface: TypeId, method: u32, span: Span) {
+        let name = self.iface_method_name(iface, method);
+        let marked = self.prog.types[iface.0 as usize]
+            .iface_methods()
+            .get(method as usize)
+            .is_some_and(|m| m.realtime);
+        if !marked {
+            self.refuse_hint(
+                Kind::CallUnmarked,
+                span,
+                format!(
+                    "a call of the interface method `{name}`, which is not `@realtime`, is refused"
+                ),
+                format!("mark `{name}` `@realtime` in the interface"),
+            );
+            return;
+        }
+        self.allow(Form::Dyn, span);
+        self.note_call(&name);
+        for imp in self.prog.impls.iter().filter(|i| i.iface == iface) {
+            if let Some(Some(f)) = imp.methods.get(method as usize) {
+                self.edges.push(Edge {
+                    to: *f,
+                    span,
+                    via: Some(name.clone()),
+                });
+            }
+        }
+    }
+
+    /// Whether the type arguments of a call of a default body of `iface` name one class, for
+    /// which the body is compiled (or this body's own `Self`).
+    fn per_class(&self, iface: TypeId, type_args: &[Ty]) -> bool {
+        match type_args {
+            [Ty::Adt(id, args)] => {
+                args.is_empty()
+                    && self.prog.types[id.0 as usize].params.is_empty()
+                    && is_object_class(self.prog, *id)
+            }
+            [Ty::Param(_, name)] => self.own_iface == Some(iface) && &**name == "Self",
+            _ => false,
+        }
+    }
+
+    /// The name of the interface method whose default body is `f`.
+    fn iface_method_of(&self, iface: TypeId, f: FnId) -> String {
+        let t = &self.prog.types[iface.0 as usize];
+        match t.iface_methods().iter().find(|m| m.default == Some(f)) {
+            Some(m) => format!("{}.{}", t.name, m.name),
+            None => t.name.clone(),
+        }
+    }
+
+    /// What a realtime host function's signature has that `@realtime` code cannot pass or take
+    /// back (design 6.2: scalars, views and handles in; a scalar, a view or a handle that
+    /// already exists out).
+    fn host_signature(&self, sig: &crate::types::FnSig) -> Option<String> {
+        let scalar = |t: &Ty| is_scalar(t);
+        let handle =
+            |t: &Ty| matches!(t, Ty::Adt(id, _) if self.prog.types[id.0 as usize].is_host_class());
+        for p in &sig.params {
+            let ok = scalar(p) || handle(p) || matches!(p, Ty::Adt(id, _) if is_buffer_family(*id));
+            if !ok {
+                return Some(format!("takes a `{}`", self.render(p)));
+            }
+        }
+        let r = &sig.ret;
+        let ok = scalar(r) || handle(r) || matches!(r, Ty::Adt(id, _) if is_slice_type(*id));
+        (!ok).then(|| format!("returns a `{}`", self.render(r)))
     }
 
     fn note_call(&mut self, name: &str) {
@@ -1900,18 +2200,26 @@ impl<'a> Walker<'a> {
                     self.refuse(
                         Kind::Message,
                         span,
-                        "an `assert` whose message is not a string literal is refused".to_string(),
+                        "an `assert` without a string literal as its message is refused"
+                            .to_string(),
                     );
                 }
             }
-            Intrinsic::AssertEq => self.refuse(
+            // Design 6.2 brings back `assert` with a literal message, and only it: a failing
+            // `assert_eq` shows both values, which a fault record cannot carry.
+            Intrinsic::AssertEq => self.refuse_hint(
                 Kind::Unlisted,
                 span,
                 "`assert_eq` (it shows both values when it fails) is refused".to_string(),
+                "write `assert(a == b, \"message\")`".to_string(),
             ),
-            Intrinsic::Compare => {
-                self.refuse(Kind::Unlisted, span, "`compare` is refused".to_string())
-            }
+            Intrinsic::Compare => self.refuse_hint(
+                Kind::Unlisted,
+                span,
+                "`compare` is refused (the allow-list has the operators, not `compare`)"
+                    .to_string(),
+                "compare with `<`, `==` and `>`".to_string(),
+            ),
             Intrinsic::ErrorIs(_)
             | Intrinsic::ErrorAs(_)
             | Intrinsic::DynIs(_)

@@ -19,6 +19,17 @@
 #                      both counters count at all (a counter that counts nothing would pass every
 #                      "ok" row), and tell the day a "refused" form stops allocating.
 #   fix     (pending only) which change turns the row to "ok", for example "M0-a".
+#   since   what the `@realtime` pass says about the row (design 6.2 and 7.3: this table is the
+#           pass's single source). "M1", "M2" or "M3": the design allows the form, and the
+#           compiler of that milestone lowers it; the pass must admit the row, needing exactly that
+#           milestone, and refuse it as "not yet supported" while the compiler is older
+#           (`COMPILED_SINCE`). "never": the pass refuses the row (every "refused" and "pending"
+#           row, and the "ok" rows the design refuses for another reason than an allocation).
+#           The `realtime::<id>` test runs the pass on the row with every function `@realtime`,
+#           and `realtime::every_form_has_a_row` fails when a form of the allow-list has no
+#           allowed row.
+#   refusal (since = "never" only) the kind of refusal the pass must report for the row (the
+#           names of `colibri_check::realtime::Kind`).
 #   native  (optional) "declined": in the native pass (`Always`) the row's loop still runs in the
 #           interpreter today. Either the tier declines the function (it is declined for good when
 #           its first entry runs fewer than 3 instructions natively, `lower.rs` `profitable`), or
@@ -34,16 +45,17 @@
 #           returns nothing and loops 100 times where a loop makes the form repeat.
 #
 # Not here, because the construct does not exist yet: `Atomic`, `Ring` and the buffer swap (M1,
-# M2), realtime host functions that return a `Slice` or an existing handle (their C-ABI shims,
-# M1), and `@realtime` itself (M3). Each gets its rows with its PR. (`Slice` and `SliceMut` in
-# the interpreter have theirs below.)
+# M2), and realtime host functions that return a `Slice` or an existing handle (their C-ABI
+# shims, M1). Each gets its rows with its PR. (`Slice` and `SliceMut` in the interpreter have
+# theirs below.)
 #
 # Not here either: refused forms that are refused for another reason than an allocation, which a
 # "refused" row (it must allocate) cannot state: a closure call or a non-`@realtime` method call
 # (unknown callee), recursion, the blocking primitives, and a function value of a plain function
 # (`let f = twice` measured 0 allocations and 0 frees: it is refused because its call is a
 # `Callee::Value`). Reference-typed writes that may free the last reference have no row: the free
-# happens only on the call that drops it, not on every call.
+# happens only on the call that drops it, not on every call. The tests of the pass itself
+# (`crates/colibri-check/tests/realtime.rs`) cover them.
 #
 # A fresh `Vm` runs each row, so rows cannot disturb each other.
 
@@ -596,6 +608,26 @@ fn row() {
         a += math.sqrt(x) + float(math.floor(x)) + (x - 5.0).abs()
     }
     h.v = a
+}
+'''
+
+[[row]]
+id = "math_module_functions_that_check_their_arguments"
+form = "Callee::Host: the `math` functions that fail on a bad argument (clamp, clampf, abs, floor_div, floor_mod, gcd), not failing"
+status = "ok"
+since = "M1"
+native = "declined"
+source = '''
+fn row() {
+    let mut a = 0.0
+    let mut n = 0
+    for i in 0..100 {
+        let x = float(i) * 0.1
+        a += math.clampf(x, 1.0, 5.0)
+        n += math.clamp(i, 10, 50) + math.abs(i - 50) + math.floor_div(i, 7) + math.floor_mod(i, 7) + math.gcd(i, 12)
+    }
+    h.v = a
+    h.n = n
 }
 '''
 

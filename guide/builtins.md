@@ -892,8 +892,9 @@ there is no "probably fine". What a `@realtime` function can use is, in short:
 - calls of `@realtime` functions, methods and interface methods (an impl of a `@realtime`
   interface method is written `@realtime` on a class: implementing it counts as opting in), and
   of host functions that the host marked `@realtime`;
-- number conversions and methods (all but `checked_*`, which boxes its result), the `math`
-  operations, and module-level `const` values.
+- number conversions and methods (all but `checked_*`, which boxes its result), the functions of
+  `math`, and module-level `const` values of numbers, strings, lists and classes (not of a
+  `Buffer`, a map or a struct).
 
 What is refused is what allocates, grows, frees or waits: building text, lists, maps, tuples,
 objects, structs, enum values (but `none` and `some(object)`) and closures; writing a struct or
@@ -902,7 +903,8 @@ loops over maps, sets and strings; `Buffer[T](n)` and `clone()`; channels, tasks
 `wait`; calls of functions that are not `@realtime`, of function values and through generics;
 recursion; module-level `let mut` and module-level `let` of a list, class or struct (pass the
 processor as an argument and keep state in its fields). A class that implements a `@realtime`
-interface cannot have a field of a struct or enum type.
+interface, and every class its fields can reach, cannot have a field of a struct, enum, tuple,
+map, set, function or host object type, nor a `weak` one.
 
 ```colibri,error
 let mut calls = 0

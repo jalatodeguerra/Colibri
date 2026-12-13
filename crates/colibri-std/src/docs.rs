@@ -436,39 +436,30 @@ const MATH: Table = &[
     ),
     (
         "sqrt",
-        "The square root of `x`; `nan` for a negative number. Callable from `@realtime` code.",
+        "The square root of `x`; `nan` for a negative number.",
     ),
     (
         "floor",
-        "The largest whole number not above `x`, as a `float`. Callable from `@realtime` code.",
+        "The largest whole number not above `x`, as a `float`.",
     ),
     (
         "ceil",
-        "The smallest whole number not below `x`, as a `float`. Callable from `@realtime` code.",
+        "The smallest whole number not below `x`, as a `float`.",
     ),
     (
         "round",
-        "The nearest whole number to `x`, as a `float`; halves go away from zero. Callable from `@realtime` code.",
+        "The nearest whole number to `x`, as a `float`; halves go away from zero.",
     ),
     (
         "trunc",
         "`x` without its fractional part (toward zero), as a `float`. Also `x.trunc()` on a `float`.",
     ),
-    (
-        "fract",
-        "The fractional part of `x`: `x - trunc(x)`. Callable from `@realtime` code.",
-    ),
-    (
-        "radians",
-        "`x` degrees as radians. Callable from `@realtime` code.",
-    ),
-    (
-        "degrees",
-        "`x` radians as degrees. Callable from `@realtime` code.",
-    ),
+    ("fract", "The fractional part of `x`: `x - trunc(x)`."),
+    ("radians", "`x` degrees as radians."),
+    ("degrees", "`x` radians as degrees."),
     (
         "signf",
-        "`1.0` for a positive `x`, `-1.0` for a negative one, and zero (and `nan`) as they are. Callable from `@realtime` code.",
+        "`1.0` for a positive `x`, `-1.0` for a negative one, and zero (and `nan`) as they are.",
     ),
     (
         "atan2",
@@ -482,34 +473,19 @@ const MATH: Table = &[
         "hypot",
         "The length of the hypotenuse, `sqrt(x * x + y * y)`. Also `x.hypot(y)` on a `float`.",
     ),
-    (
-        "log",
-        "The logarithm of `x` to the given `base`. Callable from `@realtime` code.",
-    ),
+    ("log", "The logarithm of `x` to the given `base`."),
     (
         "lerp",
-        "The point between `a` and `b` at `t`: `a` at `0.0`, `b` at `1.0`. `t` is not limited to that range. Callable from `@realtime` code.",
+        "The point between `a` and `b` at `t`: `a` at `0.0`, `b` at `1.0`. `t` is not limited to that range.",
     ),
-    (
-        "is_nan",
-        "Whether `x` is not a number. Callable from `@realtime` code.",
-    ),
-    (
-        "is_finite",
-        "Whether `x` is neither infinite nor `nan`. Callable from `@realtime` code.",
-    ),
+    ("is_nan", "Whether `x` is not a number."),
+    ("is_finite", "Whether `x` is neither infinite nor `nan`."),
     (
         "clampf",
         "`x` limited to the range from `lo` to `hi`. A `lo` above `hi` is a panic.",
     ),
-    (
-        "min",
-        "The smaller of two `int`s. Callable from `@realtime` code.",
-    ),
-    (
-        "max",
-        "The larger of two `int`s. Callable from `@realtime` code.",
-    ),
+    ("min", "The smaller of two `int`s."),
+    ("max", "The larger of two `int`s."),
     (
         "clamp",
         "`x` limited to the range from `lo` to `hi`, for `int`s. A `lo` above `hi` is a panic.",
@@ -520,7 +496,7 @@ const MATH: Table = &[
     ),
     (
         "sign",
-        "`1`, `-1` or `0` for a positive, a negative or a zero `int`. Callable from `@realtime` code.",
+        "`1`, `-1` or `0` for a positive, a negative or a zero `int`.",
     ),
     (
         "floor_div",
