@@ -17,7 +17,7 @@ use colibri_core::prelude::*;
 use colibri_core::value::Value;
 use colibri_syntax::Span;
 
-use crate::bytecode::{AnchorKind, Chunk, Op, PlaceSite, Site};
+use crate::bytecode::{AnchorKind, BufKind, Chunk, Op, PlaceSite, Site};
 use crate::fiber::{VmFiber, is_scalar_value};
 use crate::heap::project;
 use crate::machine::Machine;
@@ -361,8 +361,8 @@ impl Machine {
         }
     }
 
-    /// `b[i]`, `b[i] = x` and `b.len()` of a `Buffer`: out of the interpreter loop, like
-    /// `op_elem`, so that the loop's code does not change for programs that use none of them.
+    /// `b[i]`, `b[i] = x` and `b.len()` of a `Buffer` (`Op::Buf`): out of the interpreter loop,
+    /// like `op_elem`. `regs` are the instruction's `x`, `b` and `i`.
     #[inline(never)]
     pub(crate) fn op_buf(
         &mut self,
@@ -370,58 +370,47 @@ impl Machine {
         chunk: &Chunk,
         base: usize,
         pc: usize,
-        op: Op,
+        kind: BufKind,
+        regs: [u16; 3],
     ) -> Result<(), Ctl> {
         use colibri_core::buf::BufError;
         let span = chunk.spans[pc - 1];
-        let r = |i: u16| base + usize::from(i);
-        match op {
-            Op::BufGet { d, b, i } | Op::BufGetW { d, b, i } => {
-                let Value::Int(idx) = fiber.regs[r(i)] else {
-                    return Err(self.internal(fiber, span, "an ill-typed buffer index"));
-                };
-                let Value::Buf(buf) = &fiber.regs[r(b)] else {
-                    return Err(self.internal(fiber, span, "an ill-typed buffer read"));
-                };
-                match buf.get(idx) {
-                    Ok(Value::F32(x)) if matches!(op, Op::BufGetW { .. }) => {
-                        Self::put_reg(fiber, r(d), Value::Float(f64::from(x)));
-                    }
-                    Ok(v) => Self::put_reg(fiber, r(d), v),
-                    Err(e) => {
-                        let buf = Rc::clone(buf);
-                        return Err(self.buf_panic(fiber, span, &buf, e));
-                    }
+        let [x, b, i] = regs.map(|reg| base + usize::from(reg));
+        let Value::Buf(buf) = &fiber.regs[b] else {
+            return Err(self.internal(fiber, span, "a buffer instruction on a non-buffer"));
+        };
+        if kind == BufKind::BufLen {
+            let n = buf.len() as i64;
+            Self::put_reg(fiber, x, Value::Int(n));
+            return Ok(());
+        }
+        let Value::Int(idx) = fiber.regs[i] else {
+            return Err(self.internal(fiber, span, "an ill-typed buffer index"));
+        };
+        let done = match kind {
+            BufKind::BufGet | BufKind::BufGetW => match buf.get(idx) {
+                Ok(Value::F32(v)) if kind == BufKind::BufGetW => {
+                    Self::put_reg(fiber, x, Value::Float(f64::from(v)));
+                    Ok(())
                 }
-            }
-            Op::BufSet { b, i, v } | Op::BufSetN { b, i, v } => {
-                let Value::Int(idx) = fiber.regs[r(i)] else {
-                    return Err(self.internal(fiber, span, "an ill-typed buffer index"));
-                };
-                let Value::Buf(buf) = &fiber.regs[r(b)] else {
-                    return Err(self.internal(fiber, span, "an ill-typed buffer write"));
-                };
-                let done = if matches!(op, Op::BufSetN { .. }) {
-                    match &fiber.regs[r(v)] {
-                        Value::Float(x) => buf.set(idx, &Value::F32(*x as f32)),
-                        _ => Err(BufError::IllTyped),
-                    }
-                } else {
-                    buf.set(idx, &fiber.regs[r(v)])
-                };
-                if let Err(e) = done {
-                    let buf = Rc::clone(buf);
-                    return Err(self.buf_panic(fiber, span, &buf, e));
+                Ok(v) => {
+                    Self::put_reg(fiber, x, v);
+                    Ok(())
                 }
-            }
-            Op::BufLen { d, b } => {
-                let Value::Buf(buf) = &fiber.regs[r(b)] else {
-                    return Err(self.internal(fiber, span, "an ill-typed `len`"));
-                };
-                let n = buf.len() as i64;
-                Self::put_reg(fiber, r(d), Value::Int(n));
-            }
-            _ => unreachable!("op_buf is called for the buffer instructions only"),
+                Err(e) => Err(e),
+            },
+            BufKind::BufSetN => match &fiber.regs[x] {
+                Value::Float(v) => buf.set(idx, &Value::F32(*v as f32)),
+                _ => Err(BufError::IllTyped),
+            },
+            BufKind::BufSet | BufKind::BufLen => buf.set(idx, &fiber.regs[x]),
+        };
+        if let Err(e) = done {
+            let Value::Buf(buf) = &fiber.regs[b] else {
+                unreachable!("the register held a buffer above");
+            };
+            let buf = Rc::clone(buf);
+            return Err(self.buf_panic(fiber, span, &buf, e));
         }
         Ok(())
     }

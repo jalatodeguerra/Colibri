@@ -56,6 +56,26 @@ fn an_f32_read_that_widens_is_one_fused_op() {
 }
 
 #[test]
+fn the_fused_widening_read_gives_a_float_that_float_arithmetic_takes() {
+    // The value `BufGetW` leaves is a `float`, not the `f32` it read: the `float` operations
+    // after it (which do not convert) work on it, and the result is the one of the widened value.
+    let out = ok("fn main() {
+ let b = Buffer[f32](2)
+ b[0] = f32(0.1)
+ b[1] = f32(3.0)
+ let i = 0
+ let x: float = b[i]
+ let y: float = b[i + 1]
+ print(x * 10.0)
+ print(x * 10.0 == float(f32(0.1)) * 10.0)
+ print(y / 2.0)
+ print(x < 0.5)
+}
+");
+    assert_eq!(out, "1.0000000149011612\ntrue\n1.5\ntrue\n");
+}
+
+#[test]
 fn an_f32_store_of_a_narrowed_float_is_one_fused_op() {
     let d = dis(
         "fn f(b: Buffer[f32], i: int, x: float) { b[i] = f32(x) }\n",

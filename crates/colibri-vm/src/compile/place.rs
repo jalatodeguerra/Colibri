@@ -13,7 +13,7 @@ use colibri_syntax::Span;
 
 use super::expr::{dst_safe, writes_locals};
 use super::{FnCompiler, Item, Kind, is_scalar, kind_of};
-use crate::bytecode::{AnchorKind, Op, OperatorSite, PlaceSite, Reg, Site};
+use crate::bytecode::{AnchorKind, BufKind, Op, OperatorSite, PlaceSite, Reg, Site};
 
 /// A place whose anchor operands have been evaluated, once, into registers that live to the end
 /// of the statement (ARCHITECTURE §4): `a` and `b` are what the instructions of
@@ -174,8 +174,9 @@ impl FnCompiler<'_> {
                 self.emit(op, span);
             }
             AnchorKind::Buf if path.is_empty() => {
-                let op = Op::BufGet {
-                    d,
+                let op = Op::Buf {
+                    kind: BufKind::BufGet,
+                    x: d,
                     b: res.a,
                     i: res.b,
                 };
@@ -244,10 +245,11 @@ impl FnCompiler<'_> {
             };
             self.emit(op, span);
         } else if path.is_empty() && res.kind == AnchorKind::Buf {
-            let op = Op::BufSet {
+            let op = Op::Buf {
+                kind: BufKind::BufSet,
+                x: v,
                 b: res.a,
                 i: res.b,
-                v,
             };
             self.emit(op, span);
         } else if guarded && path.is_empty() && res.kind == AnchorKind::Entry {
@@ -438,10 +440,11 @@ impl FnCompiler<'_> {
         let res = self.resolve_anchor(place, writes_locals(rhs), span);
         let v = self.operand(x, false);
         self.emit(
-            Op::BufSetN {
+            Op::Buf {
+                kind: BufKind::BufSetN,
+                x: v,
                 b: res.a,
                 i: res.b,
-                v,
             },
             span,
         );

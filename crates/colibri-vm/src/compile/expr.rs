@@ -10,7 +10,7 @@ use colibri_check::types::{IntTy, Ty};
 use colibri_syntax::Span;
 
 use super::{FnCompiler, Kind, kind_of};
-use crate::bytecode::{Op, OperatorSite, Reg, Site};
+use crate::bytecode::{BufKind, Op, OperatorSite, Reg, Site};
 use colibri_core::value::Value;
 
 /// Whether evaluating `e` may assign a local of the running frame. Conservative: anything that
@@ -227,8 +227,9 @@ impl FnCompiler<'_> {
                 if let ExprKind::Read(p) = &inner.kind {
                     let res = self.resolve_anchor(p, false, span);
                     self.emit(
-                        Op::BufGetW {
-                            d: dst,
+                        Op::Buf {
+                            kind: BufKind::BufGetW,
+                            x: dst,
                             b: res.a,
                             i: res.b,
                         },

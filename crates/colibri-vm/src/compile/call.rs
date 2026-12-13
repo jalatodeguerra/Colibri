@@ -11,7 +11,7 @@ use colibri_syntax::Span;
 use super::expr::writes_locals;
 use super::{FnCompiler, Item, Kind};
 use crate::bytecode::{
-    AnchorKind, ChanKind, GoSite, IfaceSite, JoinKind, Op, PauseKind, PlaceSite, Reg, Site,
+    AnchorKind, BufKind, ChanKind, GoSite, IfaceSite, JoinKind, Op, PauseKind, PlaceSite, Reg, Site,
 };
 
 /// Registers `base..` that a call's callee sees as its first locals.
@@ -584,7 +584,13 @@ impl FnCompiler<'_> {
                     None => self.alloc_for(&Ty::INT),
                 };
                 let b = self.anchor_operand(args[0], false);
-                self.emit(Op::BufLen { d, b }, span);
+                let op = Op::Buf {
+                    kind: BufKind::BufLen,
+                    x: d,
+                    b,
+                    i: 0,
+                };
+                self.emit(op, span);
                 self.free(b, span);
                 if dst.is_none() {
                     self.free(d, span);
