@@ -20,10 +20,17 @@
 //!   acyclic one), and an `Unsupported` instruction that the analysis reaches is a refusal too:
 //!   nothing of the subset compiles to a run-time stand-in for a form it does not have.
 //!
-//! Not yet (later rows): the loop budget (9), buffers and slices (8), `Convert`, `NumMethod` and
-//! the math ops (9), the `RtTable` and host shims (7b), `Dyn` calls, `defer`, `f32` and the narrow
-//! integer types (M2), `const` folding and the const table, the object itself with its entry
-//! table, line tables and layout record (11).
+//! Buffers (row 8): `Buffer`, `Slice` and `SliceMut` are one kind, three machine values (address,
+//! length, frozen byte), a parameter of that type is three parameters, and a buffer read from a
+//! field or a list element is read once through the layout contract. An element access is the
+//! bounds compare and a load or store of the element's width, `f32` widened and narrowed with
+//! `fpromote` and `fdemote`; the bulk operations are calls of the kernels of `colibri-rt-abi`
+//! through the table.
+//!
+//! Not yet (later rows): the loop budget (9), `Convert` beyond the conversions of the buffer
+//! elements, `NumMethod` and the math ops (9), `Dyn` calls, `defer`, `f32` and the narrow integer
+//! types as values of their own (M2), the idiom vectorizer (8, part 2), `const` folding and the
+//! const table, the object itself with its entry table, line tables and layout record (11).
 
 pub mod contract;
 mod host;
@@ -32,6 +39,9 @@ mod lower;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests;
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod tests_buf;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -202,7 +212,7 @@ impl Default for Options {
     }
 }
 
-/// The table a `Compiled` needs, for the host's shims by name: the math wrappers, then every shim
+/// The table a `Compiled` needs, for the host's shims by name: the math wrappers and the buffer kernels, then every shim
 /// the program calls, checked against the signature the compiler used and refused if null.
 /// `shim_of` is asked for each host function by its `module.name` (`host.gain`, `std.fs.read`).
 pub fn build_table(
@@ -211,7 +221,7 @@ pub fn build_table(
 ) -> Result<colibri_rt_abi::rt::RtTableBuf, colibri_rt_abi::rt::TableError> {
     use colibri_rt_abi::rt::{RtTableBuilder, TableError};
     let mut b = RtTableBuilder::new();
-    b.with_math();
+    b.with_math().with_buffers();
     for s in &compiled.shims {
         let shim = shim_of(&s.name).ok_or_else(|| TableError::Missing(s.name.clone()))?;
         b.host(s.slot - slot::HOST, &s.name, &shim, &s.params, s.ret)?;
@@ -233,13 +243,11 @@ fn signature(module: &dyn Module, an: &FnInfo) -> Signature {
     let mut sig = module.make_signature();
     sig.params.push(AbiParam::new(I64));
     for p in &an.params {
-        if let Some(t) = lower::cl_type(p) {
-            sig.params.push(AbiParam::new(t));
-        }
+        sig.params
+            .extend(lower::cl_types(p).into_iter().map(AbiParam::new));
     }
-    if let Some(t) = lower::cl_type(&an.ret) {
-        sig.returns.push(AbiParam::new(t));
-    }
+    sig.returns
+        .extend(lower::cl_types(&an.ret).into_iter().map(AbiParam::new));
     sig
 }
 
@@ -500,10 +508,9 @@ pub fn compile_with<M: Module>(
             );
             let mut pi = 1;
             for (i, p) in an.params.iter().enumerate() {
-                if lower::cl_type(p).is_some() {
-                    em.bind_param(i as u16, p, params[pi]);
-                    pi += 1;
-                }
+                let n = lower::cl_types(p).len();
+                em.bind_param(i as u16, p, &params[pi..pi + n]);
+                pi += n;
             }
             em.make_blocks();
             em.emit_all()?;

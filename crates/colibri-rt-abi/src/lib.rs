@@ -398,8 +398,9 @@ pub mod slot {
     }
 }
 
-/// The scalar kinds a shim takes and returns (compiled code has no other machine form yet; the
-/// `(ptr, len)` pairs of the views come with the buffers, row 8).
+/// The scalar kinds a shim takes and returns (the `(ptr, len)` pairs of the views come with the
+/// bindings that need them, in the `clap` package: compiled code has the views since row 8, a
+/// shim's C signature for them is not fixed yet).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShimTy {
     /// No value.

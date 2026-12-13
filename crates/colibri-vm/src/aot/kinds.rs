@@ -14,11 +14,14 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::rc::Rc;
 
-use colibri_check::hir::{BinOp, CmpOp, FnId, HostFnId, Lit, Operand, Program, TypeDefKind};
+use colibri_check::hir::{
+    BinOp, Builtin, CmpOp, FnId, HostFnId, Lit, Operand, Program, TypeDefKind,
+};
 use colibri_check::types::{IntTy, Ty, TypeId};
+use colibri_core::buf::ElemKind;
 use colibri_core::value::Value as CoValue;
 
-use crate::bytecode::{AnchorKind, Chunk, Op, Site};
+use crate::bytecode::{AnchorKind, BufKind, Chunk, Op, Site};
 
 pub(super) type Reg = u16;
 
@@ -31,8 +34,19 @@ pub(super) enum Kind {
     Int,
     /// `float`: an `f64`.
     Float,
+    /// `f32`: an `f32`. Only a register has it, between the load of an element of an `f32`
+    /// buffer (or a constant, or a conversion) and its store or its widening: there are no
+    /// operations on it, and no parameter, field, list element or result of this kind (the
+    /// `f32` of M2).
+    F32,
     /// `bool`: one byte, 0 or 1.
     Bool,
+    /// A buffer, or a view of one, of this element type: `Buffer[T]`, `Slice[T]` and `SliceMut[T]`
+    /// are one kind (the checker keeps them apart). Three machine values: the address of the
+    /// first element, the length in elements, and the frozen byte (0 or 1) that refuses a write
+    /// (design 3.6: a view is a `(ptr, len)` pair; the byte is what the buffer's `frozen` flag
+    /// says when it was read from an object, 0 for a host view).
+    Buf(ElemKind),
     /// A reference to a class object of this type: the address of the `ClassObj`.
     Obj(TypeId),
     /// A reference to a list of this element kind: the address of the `ListObj`.
@@ -45,7 +59,9 @@ impl fmt::Display for Kind {
             Kind::Unit => f.write_str("()"),
             Kind::Int => f.write_str("int"),
             Kind::Float => f.write_str("float"),
+            Kind::F32 => f.write_str("f32"),
             Kind::Bool => f.write_str("bool"),
+            Kind::Buf(e) => write!(f, "a buffer of {}", e.name()),
             Kind::Obj(t) => write!(f, "a class object (type {})", t.0),
             Kind::List(e) => write!(f, "a list of {e}"),
         }
@@ -53,18 +69,48 @@ impl fmt::Display for Kind {
 }
 
 /// The kind of a value of type `ty`, or why compiled code has none for it.
+/// The kind of a result: a buffer or a view is three machine values, and no calling convention
+/// returns three in registers, so a function that returns one is refused (until results can go
+/// through a struct return).
+pub(super) fn ret_kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
+    match kind_of(p, ty)? {
+        Kind::Buf(_) => Err(format!(
+            "`{ty}` as a result is not compiled yet (a buffer or a view is three machine values; \
+             a result of three needs a struct return)"
+        )),
+        k => Ok(k),
+    }
+}
+
 pub(super) fn kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
     Ok(match ty {
         Ty::Int(IntTy::I64) => Kind::Int,
         Ty::Float => Kind::Float,
         Ty::Bool => Kind::Bool,
         Ty::Unit => Kind::Unit,
-        Ty::Adt(id, _) if colibri_check::types::is_buffer_family(*id) => {
-            return Err(format!(
-                "`{}` has no compiled form yet: buffers, and the `(ptr, len)` pair of a view, \
-                 are row 8 of the plan",
-                ty.render(&p.types)
-            ));
+        Ty::Adt(id, args) if colibri_check::types::is_buffer_family(*id) => {
+            // The element type is one of the five the checker allows.
+            let elem = args
+                .first()
+                .and_then(colibri_check::types::buffer_elem_code)
+                .and_then(ElemKind::from_u8);
+            match elem {
+                Some(e) => Kind::Buf(e),
+                None => {
+                    return Err(format!(
+                        "`{}` has an element type that buffers do not have",
+                        ty.render(&p.types)
+                    ));
+                }
+            }
+        }
+        Ty::F32 => {
+            return Err(
+                "`f32` has no compiled form as a value of its own yet: it exists in \
+                 compiled code only between the load of an element of an `f32` buffer and its \
+                 store or its widening to `float` (M2 of the plan)"
+                    .to_string(),
+            );
         }
         Ty::Adt(id, args) if args.is_empty() => match &p.types[id.0 as usize].kind {
             TypeDefKind::Class { .. } => Kind::Obj(*id),
@@ -74,8 +120,8 @@ pub(super) fn kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
                     if matches!(name.as_str(), "AudioIO" | "Events" | "Transport") {
                         format!(
                             "`{name}` has no compiled form yet: its accessors lower to loads from \
-                         the `IoBlock` (design 3.6), which come with the compiled buffers (row \
-                         8) and the `clap` package that declares the class; not yet built"
+                         the `IoBlock` (design 3.6), which come with the `clap` package that \
+                         declares the class; not yet built"
                         )
                     } else {
                         format!(
@@ -113,6 +159,16 @@ pub(super) fn field_kind(p: &Program, t: TypeId, idx: usize) -> Result<Kind, Str
         return Err("a weak field".into());
     }
     kind_of(p, &f.ty)
+}
+
+/// The kind of an element of a buffer of `e` when it is in a register: `f32` and `float` as
+/// themselves, `i32`, `int` and `u8` as an `int`.
+pub(super) fn elem_kind(e: ElemKind) -> Kind {
+    match e {
+        ElemKind::F32 => Kind::F32,
+        ElemKind::F64 => Kind::Float,
+        ElemKind::I32 | ElemKind::I64 | ElemKind::U8 => Kind::Int,
+    }
 }
 
 /// What a register may hold at one point, on every path that reaches it.
@@ -240,6 +296,28 @@ fn need(st: &[Slot], r: Reg, k: &Kind) -> Result<(), String> {
     }
 }
 
+/// The kinds of the window of a bulk operation of buffers: the destination first, then what the
+/// operation takes; `window` is the first register, whose buffer says the element type.
+fn bulk_params(b: Builtin, st: &[Slot], window: Reg) -> Result<Vec<Kind>, String> {
+    let el = match rd(st, window)? {
+        Kind::Buf(e) => *e,
+        other => return Err(format!("{b:?} of {other}")),
+    };
+    let float = matches!(el, ElemKind::F32 | ElemKind::F64);
+    Ok(match b {
+        Builtin::BufFill => vec![Kind::Buf(el), elem_kind(el)],
+        Builtin::BufCopyFrom => vec![Kind::Buf(el), Kind::Buf(el)],
+        Builtin::BufScale if float => vec![Kind::Buf(el), Kind::Float],
+        Builtin::BufAddFrom | Builtin::BufScaleFrom if float => {
+            vec![Kind::Buf(el), Kind::Buf(el), Kind::Float]
+        }
+        Builtin::BufScale | Builtin::BufAddFrom | Builtin::BufScaleFrom => {
+            return Err(format!("{b:?} of a buffer of {}", el.name()));
+        }
+        other => return Err(format!("the built-in {other:?} has no compiled form")),
+    })
+}
+
 impl<'a> FnInfo<'a> {
     /// Reads the signature of `id` and its chunk. A function that has no compiled form (a host
     /// function, a generic one, `mut self`, a `defer`) is refused here.
@@ -283,7 +361,8 @@ impl<'a> FnInfo<'a> {
         for (i, p) in def.sig.params.iter().enumerate() {
             params.push(kind_of(prog, p).map_err(|e| refuse(format!("parameter {i}: {e}")))?);
         }
-        let ret = kind_of(prog, &def.sig.ret).map_err(|e| refuse(format!("return type: {e}")))?;
+        let ret =
+            ret_kind_of(prog, &def.sig.ret).map_err(|e| refuse(format!("return type: {e}")))?;
         let code: Vec<Op> = chunk.real_code().iter().map(std::cell::Cell::get).collect();
         let lines = (0..code.len())
             .map(|pc| chunk.spans.get(pc).map_or(0, |s| line_of(*s)))
@@ -426,6 +505,7 @@ impl<'a> FnInfo<'a> {
             Op::LoadK { d, k } => match self.chunk.consts.get(k as usize) {
                 Some(CoValue::Int(_)) => defs.push((d, Int)),
                 Some(CoValue::Float(_)) => defs.push((d, Float)),
+                Some(CoValue::F32(_)) => defs.push((d, Kind::F32)),
                 Some(CoValue::Bool(_)) => defs.push((d, Bool)),
                 Some(other) => {
                     return Err(format!(
@@ -579,7 +659,7 @@ impl<'a> FnInfo<'a> {
                 for r in base..self.chunk.nregs {
                     defs.push((r, Unit));
                 }
-                defs.push((d, kind_of(self.prog, &callee.sig.ret)?));
+                defs.push((d, ret_kind_of(self.prog, &callee.sig.ret)?));
             }
             Op::Math { f, d, a, b } => {
                 need(st, a, &Float)?;
@@ -597,15 +677,60 @@ impl<'a> FnInfo<'a> {
                 defs.push((d, call.ret));
             }
             Op::Intrinsic { d, base, site } => {
-                let call = super::host::num_call(&self.chunk, site)?;
-                for (k, want) in call.params.iter().enumerate() {
+                let call = super::host::intrinsic_call(&self.chunk, site)?;
+                let (params, ret) = call.signature();
+                for (k, want) in params.iter().enumerate() {
                     need(st, base + k as u16, want)?;
                 }
                 // The intrinsic consumes its arguments (scalars: nothing to release).
-                for k in 0..call.params.len() as u16 {
+                for k in 0..params.len() as u16 {
                     defs.push((base + k, Unit));
                 }
-                defs.push((d, call.ret));
+                defs.push((d, ret));
+            }
+            Op::Coerce { d, s, site } => {
+                if !matches!(
+                    self.chunk.sites.get(usize::from(site)),
+                    Some(Site::F32ToFloat)
+                ) {
+                    return Err("a coercion other than `f32` to `float`".into());
+                }
+                need(st, s, &Kind::F32)?;
+                defs.push((d, Float));
+            }
+            Op::Buf { kind, x, b, i } => {
+                let Kind::Buf(el) = rd(st, b)? else {
+                    return Err(format!("{kind:?} of {}", rd(st, b)?));
+                };
+                let el = *el;
+                if kind == BufKind::BufLen {
+                    defs.push((x, Int));
+                } else {
+                    need(st, i, &Int)?;
+                    match kind {
+                        BufKind::BufGet => defs.push((x, elem_kind(el))),
+                        BufKind::BufGetW | BufKind::BufSetN if el != ElemKind::F32 => {
+                            return Err(format!("{kind:?} of a buffer of {}", el.name()));
+                        }
+                        BufKind::BufGetW => defs.push((x, Float)),
+                        BufKind::BufSet => need(st, x, &elem_kind(el))?,
+                        BufKind::BufSetN => need(st, x, &Float)?,
+                        BufKind::BufLen => unreachable!("handled above"),
+                    }
+                }
+            }
+            Op::Builtin { d, base, site } => {
+                let (b, argc) = super::host::builtin_site(&self.chunk, site)?;
+                let want = bulk_params(b, st, base)?;
+                if usize::from(argc) != want.len() {
+                    return Err(format!("{b:?} with {argc} arguments"));
+                }
+                for (k, w) in want.iter().enumerate() {
+                    need(st, base + k as u16, w)?;
+                }
+                // The built-in works on references of its own: the window stays as it is for the
+                // caller to drop (nothing to drop for a view).
+                defs.push((d, Unit));
             }
             Op::Return { s } | Op::ReturnCopy { s } => {
                 let got = rd(st, s)?;
@@ -753,10 +878,14 @@ impl<'a> FnInfo<'a> {
                 }
                 Op::Math { .. } => self.uses_table = true,
                 Op::Intrinsic { site, .. } => {
-                    let call = super::host::num_call(&self.chunk, site)
+                    let call = super::host::intrinsic_call(&self.chunk, site)
                         .map_err(|e| self.refusal(pc, e))?;
-                    self.uses_table |= super::lower::num_method_uses_table(call.m, call.num);
+                    if let super::host::IntrinsicCall::Num(n) = &call {
+                        self.uses_table |= super::lower::num_method_uses_table(n.m, n.num);
+                    }
                 }
+                // The bulk operations are the table's kernels.
+                Op::Builtin { .. } => self.uses_table = true,
                 _ => {}
             }
         }

@@ -14,15 +14,18 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use colibri_check::hir::{CmpOp, FnId, HostFnId, Lit, MathFn, Num, NumMethod, TypeDefKind};
-use colibri_check::types::TypeId;
+use colibri_check::hir::{
+    Builtin, CmpOp, FnId, HostFnId, Lit, MathFn, Num, NumMethod, TypeDefKind,
+};
+use colibri_check::types::{IntTy, TypeId};
+use colibri_core::buf::ElemKind;
 use colibri_core::value::Value as CoValue;
 use colibri_rt_abi::{
-    FAULT_BOUNDS, FAULT_DIV_ZERO, FAULT_FROZEN_WRITE, FAULT_HELD_LIST, FAULT_INTRINSIC,
-    FAULT_OVERFLOW,
+    ELEM_F32, ELEM_F64, ELEM_I32, ELEM_I64, ELEM_U8, FAULT_BOUNDS, FAULT_CONVERT, FAULT_DIV_ZERO,
+    FAULT_FROZEN_WRITE, FAULT_HELD_LIST, FAULT_INTRINSIC, FAULT_OVERFLOW,
 };
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::types::{F64, I8, I32, I64};
+use cranelift_codegen::ir::types::{F32, F64, I8, I32, I64};
 use cranelift_codegen::ir::{
     AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, SigRef, Signature, Type, Value,
 };
@@ -30,22 +33,84 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, Variable};
 
 use super::contract::Contract;
-use super::host::{self, Lowering, MathHost};
+use super::host::{self, Conv, IntrinsicCall, Lowering, MathHost};
 use super::kinds::{Eff, FnInfo, Kind, Refusal, Reg, Slot};
-use crate::bytecode::Op;
+use crate::bytecode::{BufKind, Op};
 
-/// The Cranelift type of a value of `k`, `None` for `()`.
-pub(super) fn cl_type(k: &Kind) -> Option<Type> {
+/// The Cranelift types of the machine values of a value of `k`: none for `()`, three for a
+/// buffer (address, length, frozen byte), one for every other kind.
+pub(super) fn cl_types(k: &Kind) -> Vec<Type> {
     match k {
-        Kind::Unit => None,
-        Kind::Int | Kind::Obj(_) | Kind::List(_) => Some(I64),
-        Kind::Float => Some(F64),
-        Kind::Bool => Some(I8),
+        Kind::Unit => vec![],
+        Kind::Int | Kind::Obj(_) | Kind::List(_) => vec![I64],
+        Kind::Float => vec![F64],
+        Kind::F32 => vec![F32],
+        Kind::Bool => vec![I8],
+        Kind::Buf(_) => vec![I64, I64, I8],
+    }
+}
+
+/// The Cranelift type of a value of `k` that has exactly one machine value, `None` for `()`.
+fn cl_type(k: &Kind) -> Option<Type> {
+    match cl_types(k).as_slice() {
+        [] => None,
+        [t] => Some(*t),
+        _ => unreachable!("{k} has several machine values"),
+    }
+}
+
+/// The three machine values of a buffer.
+#[derive(Clone, Copy)]
+struct View {
+    ptr: Value,
+    len: Value,
+    frozen: Value,
+}
+
+impl View {
+    fn of(parts: &[Value]) -> View {
+        match *parts {
+            [ptr, len, frozen] => View { ptr, len, frozen },
+            _ => unreachable!("a buffer has three machine values"),
+        }
+    }
+}
+
+/// The register-class mem flags of an element access: no trap (the index was checked), not
+/// aligned (a host's pointer is aligned to the element by its contract, not by ours), and above
+/// all neither `readonly` nor `can_move` and in no alias region: the same memory may be an input
+/// and an output (design 3.3).
+fn elem_flags() -> MemFlagsData {
+    MemFlagsData::new().with_notrap()
+}
+
+/// The number of an element kind in the kernels' argument.
+fn kernel_elem(e: ElemKind) -> u32 {
+    match e {
+        ElemKind::F32 => ELEM_F32,
+        ElemKind::F64 => ELEM_F64,
+        ElemKind::I32 => ELEM_I32,
+        ElemKind::I64 => ELEM_I64,
+        ElemKind::U8 => ELEM_U8,
     }
 }
 
 fn flags() -> MemFlagsData {
     MemFlagsData::trusted()
+}
+
+/// The bytes of an element of `el`.
+fn el_size(el: ElemKind) -> i64 {
+    match el {
+        ElemKind::F32 | ElemKind::I32 => 4,
+        ElemKind::F64 | ElemKind::I64 => 8,
+        ElemKind::U8 => 1,
+    }
+}
+
+/// The kind of an element in a register (see [`kinds::elem_kind`]).
+fn elem_kind_of(el: ElemKind) -> Kind {
+    super::kinds::elem_kind(el)
 }
 
 /// The kind of `r` before an instruction, which the analysis checked it has.
@@ -70,7 +135,7 @@ pub(super) struct Em<'a, 'b> {
     pub ct: Contract,
     /// The first parameter: the address of the `IoBlock`.
     pub io: Value,
-    vars: HashMap<(Reg, Type), Variable>,
+    vars: HashMap<(Reg, u8, Type), Variable>,
     blocks: BTreeMap<usize, Block>,
     /// Returns a zero value: every fault block jumps to it.
     fault_ret: Block,
@@ -115,34 +180,59 @@ impl<'a, 'b> Em<'a, 'b> {
         }
     }
 
-    fn var(&mut self, r: Reg, ty: Type) -> Variable {
-        if let Some(v) = self.vars.get(&(r, ty)) {
+    /// The variable of machine value number `part` of register `r`.
+    fn var(&mut self, r: Reg, part: u8, ty: Type) -> Variable {
+        if let Some(v) = self.vars.get(&(r, part, ty)) {
             return *v;
         }
         let v = self.b.declare_var(ty);
-        self.vars.insert((r, ty), v);
+        self.vars.insert((r, part, ty), v);
         v
     }
 
-    /// Binds a parameter to its register.
-    pub fn bind_param(&mut self, r: Reg, k: &Kind, v: Value) {
-        if let Some(t) = cl_type(k) {
-            let var = self.var(r, t);
-            self.b.def_var(var, v);
+    /// Binds a parameter to its register: `vals` are its machine values.
+    pub fn bind_param(&mut self, r: Reg, k: &Kind, vals: &[Value]) {
+        self.set_parts(r, k, vals);
+    }
+
+    /// The machine values of register `r`, which the analysis checked holds a value.
+    fn get_parts(&mut self, st: &[Slot], r: Reg) -> Vec<Value> {
+        let types = cl_types(kind(st, r));
+        types
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let v = self.var(r, i as u8, t);
+                self.b.use_var(v)
+            })
+            .collect()
+    }
+
+    /// Sets the machine values of register `r`, which holds a value of kind `k`.
+    fn set_parts(&mut self, r: Reg, k: &Kind, vals: &[Value]) {
+        for (i, (t, val)) in cl_types(k).into_iter().zip(vals).enumerate() {
+            let v = self.var(r, i as u8, t);
+            self.b.def_var(v, *val);
         }
     }
 
+    /// The one machine value of register `r`.
     fn get(&mut self, st: &[Slot], r: Reg) -> Value {
-        let t = cl_type(kind(st, r)).expect("a value kind");
-        let v = self.var(r, t);
-        self.b.use_var(v)
+        let [v] = self.get_parts(st, r)[..] else {
+            unreachable!("r{r} has no single machine value")
+        };
+        v
     }
 
     fn set(&mut self, r: Reg, k: &Kind, val: Value) {
-        if let Some(t) = cl_type(k) {
-            let v = self.var(r, t);
-            self.b.def_var(v, val);
+        if cl_type(k).is_some() {
+            self.set_parts(r, k, &[val]);
         }
+    }
+
+    /// The view in register `r`.
+    fn view(&mut self, st: &[Slot], r: Reg) -> View {
+        View::of(&self.get_parts(st, r))
     }
 
     fn block(&self, pc: usize) -> Block {
@@ -197,19 +287,15 @@ impl<'a, 'b> Em<'a, 'b> {
     /// Fills the fault blocks and the return block (after the last instruction).
     pub fn finish_faults(&mut self) -> Vec<u32> {
         self.b.switch_to_block(self.fault_ret);
-        match cl_type(&self.an.ret) {
-            None => {
-                self.b.ins().return_(&[]);
-            }
-            Some(t) if t.is_float() => {
-                let z = self.b.ins().f64const(0.0);
-                self.b.ins().return_(&[z]);
-            }
-            Some(t) => {
-                let z = self.b.ins().iconst(t, 0);
-                self.b.ins().return_(&[z]);
-            }
-        }
+        let zeros: Vec<Value> = cl_types(&self.an.ret)
+            .into_iter()
+            .map(|t| match t {
+                F64 => self.b.ins().f64const(0.0),
+                F32 => self.b.ins().f32const(0.0),
+                t => self.b.ins().iconst(t, 0),
+            })
+            .collect();
+        self.b.ins().return_(&zeros);
         let blocks: Vec<((u32, u32), Block)> =
             self.fault_blocks.iter().map(|(k, v)| (*k, *v)).collect();
         for ((code, line), blk) in blocks {
@@ -537,6 +623,19 @@ impl<'a, 'b> Em<'a, 'b> {
                 let w = self.b.ins().load(I64, flags(), base, off + ct.value_word);
                 self.b.ins().iadd_imm_s(w, i64::from(ct.rc_data))
             }
+            // A buffer: the object the `Value` holds, and its address, length and frozen byte
+            // at the published offsets. A buffer of the graph cannot change them while it is
+            // live (design 3.6), so one read serves every access through the register.
+            Kind::Buf(_) => {
+                let w = self.b.ins().load(I64, flags(), base, off + ct.value_word);
+                let obj = self.b.ins().iadd_imm_s(w, i64::from(ct.rc_data));
+                let ptr = self.b.ins().load(I64, flags(), obj, ct.buf_ptr);
+                let len = self.b.ins().load(I64, flags(), obj, ct.buf_len);
+                let frozen = self.b.ins().load(I8, flags(), obj, ct.buf_frozen);
+                self.set_parts(d, k, &[ptr, len, frozen]);
+                return;
+            }
+            Kind::F32 => unreachable!("an `f32` is never a field or an element"),
             Kind::Unit => return,
         };
         self.set(d, k, v);
@@ -586,6 +685,168 @@ impl<'a, 'b> Em<'a, 'b> {
         let held = self.fault_block(FAULT_HELD_LIST, self.an.lines[pc]);
         self.b.ins().brif(frozen, fz, &[], held, &[]);
         self.b.switch_to_block(cont);
+    }
+
+    // ---- buffers ----
+
+    /// The address of element `ix` of a view of `el` (the index is in range).
+    fn elem_addr(&mut self, v: View, ix: Value, el: ElemKind) -> Value {
+        let off = self.b.ins().imul_imm_s(ix, el_size(el));
+        self.b.ins().iadd(v.ptr, off)
+    }
+
+    /// `b[i]`, `b[i] = x`, `b.len()` (`Op::Buf`): the bounds compare, then a load or store of the
+    /// element's width. A write checks the frozen byte first, then the index, as `BufObj::set`
+    /// does. `f32` is widened with `fpromote` (`BufGetW`) and narrowed with `fdemote`
+    /// (`BufSetN`), the instructions of `as f64` and `as f32`.
+    fn buf_op(
+        &mut self,
+        pc: usize,
+        st: &[Slot],
+        bk: BufKind,
+        regs: [Reg; 3],
+    ) -> Result<(), String> {
+        let [x, b, i] = regs;
+        let Kind::Buf(el) = *kind(st, b) else {
+            return Err("a buffer instruction on a value that is not a buffer".into());
+        };
+        let v = self.view(st, b);
+        if bk == BufKind::BufLen {
+            self.set(x, &Kind::Int, v.len);
+            return Ok(());
+        }
+        let ix = self.get(st, i);
+        let writes = matches!(bk, BufKind::BufSet | BufKind::BufSetN);
+        if writes {
+            self.fault_if(v.frozen, FAULT_FROZEN_WRITE, pc, &[]);
+        }
+        self.check_bounds(ix, v.len, pc);
+        let addr = self.elem_addr(v, ix, el);
+        let fl = elem_flags();
+        if writes {
+            let val = self.get(st, x);
+            let val = match (bk, el) {
+                (BufKind::BufSetN, _) => self.b.ins().fdemote(F32, val),
+                (_, ElemKind::I32) => self.b.ins().ireduce(I32, val),
+                (_, ElemKind::U8) => self.b.ins().ireduce(I8, val),
+                _ => val,
+            };
+            self.b.ins().store(fl, val, addr, 0);
+            return Ok(());
+        }
+        let loaded = match el {
+            ElemKind::F32 => self.b.ins().load(F32, fl, addr, 0),
+            ElemKind::F64 => self.b.ins().load(F64, fl, addr, 0),
+            ElemKind::I32 => {
+                let w = self.b.ins().load(I32, fl, addr, 0);
+                self.b.ins().sextend(I64, w)
+            }
+            ElemKind::I64 => self.b.ins().load(I64, fl, addr, 0),
+            ElemKind::U8 => {
+                let w = self.b.ins().load(I8, fl, addr, 0);
+                self.b.ins().uextend(I64, w)
+            }
+        };
+        if bk == BufKind::BufGetW {
+            let wide = self.b.ins().fpromote(F64, loaded);
+            self.set(x, &Kind::Float, wide);
+        } else {
+            self.set(x, &elem_kind_of(el), loaded);
+        }
+        Ok(())
+    }
+
+    /// A bulk operation: a call of a kernel through the table, after the frozen check of the
+    /// destination (the interpreter checks it first, then the lengths, which the kernel does).
+    /// The kernel may fault (the lengths differ): the call is followed by the test of the block.
+    fn bulk(&mut self, pc: usize, st: &[Slot], which: Builtin, window: Reg) -> Result<(), String> {
+        let Kind::Buf(el) = *kind(st, window) else {
+            return Err("a bulk operation on a value that is not a buffer".into());
+        };
+        let sl = self.ct.slots;
+        let dst = self.view(st, window);
+        self.fault_if(dst.frozen, FAULT_FROZEN_WRITE, pc, &[]);
+        let elem = self.b.ins().iconst(I32, i64::from(kernel_elem(el)));
+        let arg = |k: u16| window + k;
+        let io = self.io;
+        match which {
+            Builtin::BufFill => {
+                let x = self.get(st, arg(1));
+                // The bits of the value: an `f32` in the low 32 bits.
+                let bits = match el {
+                    ElemKind::F32 => {
+                        let w = self.b.ins().bitcast(I32, MemFlagsData::new(), x);
+                        self.b.ins().uextend(I64, w)
+                    }
+                    ElemKind::F64 => self.b.ins().bitcast(I64, MemFlagsData::new(), x),
+                    _ => x,
+                };
+                self.call_table(
+                    sl.buf_fill,
+                    &[I64, I64, I64, I32, I64],
+                    None,
+                    &[io, dst.ptr, dst.len, elem, bits],
+                );
+            }
+            Builtin::BufScale => {
+                let k = self.get(st, arg(1));
+                self.call_table(
+                    sl.buf_scale,
+                    &[I64, I64, I64, I32, F64],
+                    None,
+                    &[io, dst.ptr, dst.len, elem, k],
+                );
+            }
+            Builtin::BufCopyFrom => {
+                let src = self.view(st, arg(1));
+                self.call_table(
+                    sl.buf_copy,
+                    &[I64, I64, I64, I64, I64, I32],
+                    None,
+                    &[io, dst.ptr, dst.len, src.ptr, src.len, elem],
+                );
+            }
+            Builtin::BufAddFrom | Builtin::BufScaleFrom => {
+                let src = self.view(st, arg(1));
+                let k = self.get(st, arg(2));
+                let slot = if which == Builtin::BufAddFrom {
+                    sl.buf_add_from
+                } else {
+                    sl.buf_scale_from
+                };
+                self.call_table(
+                    slot,
+                    &[I64, I64, I64, I64, I64, I32, F64],
+                    None,
+                    &[io, dst.ptr, dst.len, src.ptr, src.len, elem, k],
+                );
+            }
+            other => return Err(format!("the built-in {other:?} has no compiled form")),
+        }
+        self.complete_fault_if_any(pc);
+        Ok(())
+    }
+
+    /// A conversion (see [`Conv`]).
+    fn convert(&mut self, how: Conv, x: Value, pc: usize) -> Value {
+        match how {
+            Conv::Same => x,
+            Conv::F32ToFloat => self.b.ins().fpromote(F64, x),
+            Conv::FloatToF32 => self.b.ins().fdemote(F32, x),
+            Conv::IntToFloat => self.b.ins().fcvt_from_sint(F64, x),
+            Conv::IntToNarrow(ty) => {
+                // `x` fits when `x - min` is an unsigned number up to `max - min`.
+                let (min, max) = match ty {
+                    IntTy::I32 => (i64::from(i32::MIN), i64::from(i32::MAX)),
+                    _ => (0, i64::from(u8::MAX)),
+                };
+                let shifted = self.b.ins().iadd_imm_s(x, min.wrapping_neg());
+                let span = self.b.ins().iconst(I64, max - min);
+                let bad = self.b.ins().icmp(IntCC::UnsignedGreaterThan, shifted, span);
+                self.fault_if(bad, FAULT_CONVERT, pc, &[]);
+                x
+            }
+        }
     }
 
     // ---- the blocks ----
@@ -708,6 +969,10 @@ impl<'a, 'b> Em<'a, 'b> {
                     let v = self.b.ins().f64const(*f);
                     self.set(d, &Kind::Float, v);
                 }
+                CoValue::F32(f) => {
+                    let v = self.b.ins().f32const(*f);
+                    self.set(d, &Kind::F32, v);
+                }
                 CoValue::Bool(x) => {
                     let v = self.b.ins().iconst(I8, i64::from(*x));
                     self.set(d, &Kind::Bool, v);
@@ -716,10 +981,8 @@ impl<'a, 'b> Em<'a, 'b> {
             },
             Op::Copy { d, s } | Op::Move { d, s } | Op::StoreLocal { l: d, s } => {
                 let k = kind(st, s).clone();
-                if cl_type(&k).is_some() {
-                    let v = self.get(st, s);
-                    self.set(d, &k, v);
-                }
+                let vals = self.get_parts(st, s);
+                self.set_parts(d, &k, &vals);
             }
             Op::AddI { d, a, b } => {
                 let (x, y) = (self.get(st, a), self.get(st, b));
@@ -942,18 +1205,13 @@ impl<'a, 'b> Em<'a, 'b> {
                 let callee = &self.an.prog.fns[f.0 as usize];
                 let mut args = vec![self.io];
                 for k in 0..callee.sig.params.len() {
-                    let r = base + k as u16;
-                    if cl_type(kind(st, r)).is_some() {
-                        args.push(self.get(st, r));
-                    }
+                    args.extend(self.get_parts(st, base + k as u16));
                 }
                 let fr = self.funcs[&f];
                 let inst = self.b.ins().call(fr, &args);
                 let res = self.b.inst_results(inst).to_vec();
-                if let Some(v) = res.first() {
-                    let ret = &eff.defs.last().expect("the result's kind").1;
-                    self.set(d, ret, *v);
-                }
+                let ret = eff.defs.last().expect("the result's kind").1.clone();
+                self.set_parts(d, &ret, &res);
                 let ct = self.ct;
                 let code = self
                     .b
@@ -964,12 +1222,12 @@ impl<'a, 'b> Em<'a, 'b> {
                 self.b.switch_to_block(cont);
             }
             Op::Return { s } | Op::ReturnCopy { s } => {
-                if cl_type(&self.an.ret).is_some() {
-                    let v = self.get(st, s);
-                    self.b.ins().return_(&[v]);
+                let vals = if cl_types(&self.an.ret).is_empty() {
+                    vec![]
                 } else {
-                    self.b.ins().return_(&[]);
-                }
+                    self.get_parts(st, s)
+                };
+                self.b.ins().return_(&vals);
                 return Ok(true);
             }
             Op::ReturnUnit => {
@@ -1069,14 +1327,30 @@ impl<'a, 'b> Em<'a, 'b> {
                     }
                 }
             }
-            Op::Intrinsic { d, base, site } => {
-                let call = host::num_call(&self.an.chunk, site)?;
-                let mut args = Vec::new();
-                for k in 0..call.params.len() {
-                    args.push(self.get(st, base + k as u16));
+            Op::Intrinsic { d, base, site } => match host::intrinsic_call(&self.an.chunk, site)? {
+                IntrinsicCall::Num(call) => {
+                    let mut args = Vec::new();
+                    for k in 0..call.params.len() {
+                        args.push(self.get(st, base + k as u16));
+                    }
+                    let v = self.num_method(call.m, call.num, &args, pc);
+                    self.set(d, &call.ret, v);
                 }
-                let v = self.num_method(call.m, call.num, &args, pc);
-                self.set(d, &call.ret, v);
+                IntrinsicCall::Convert(call) => {
+                    let x = self.get(st, base);
+                    let v = self.convert(call.how, x, pc);
+                    self.set(d, &call.ret, v);
+                }
+            },
+            Op::Coerce { d, s, .. } => {
+                let x = self.get(st, s);
+                let v = self.b.ins().fpromote(F64, x);
+                self.set(d, &Kind::Float, v);
+            }
+            Op::Buf { kind: bk, x, b, i } => self.buf_op(pc, st, bk, [x, b, i])?,
+            Op::Builtin { base, site, .. } => {
+                let (which, _) = host::builtin_site(&self.an.chunk, site)?;
+                self.bulk(pc, st, which, base)?;
             }
             other => return Err(format!("this instruction has no compiled form: {other:?}")),
         }

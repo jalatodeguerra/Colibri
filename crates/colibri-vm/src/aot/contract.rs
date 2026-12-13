@@ -47,6 +47,12 @@ pub struct Contract {
     pub guard_iterations: i32,
     /// `guard.frozen_mask`: the bit of `iterations` that says the list is frozen.
     pub guard_frozen_mask: u32,
+    /// `buf.ptr`: the word of a `BufObj` that points at its first element.
+    pub buf_ptr: i32,
+    /// `buf.len`: the word of a `BufObj` that holds its length in elements.
+    pub buf_len: i32,
+    /// `buf.frozen`: the byte that is set on a `const` buffer and on the copy a `Shared` gives.
+    pub buf_frozen: i32,
     pub io_fault: i32,
     pub io_fault_code: i32,
     pub io_fault_fn_id: i32,
@@ -75,6 +81,12 @@ pub struct Slots {
     pub fmax: u32,
     pub log: u32,
     pub gcd: u32,
+    /// The buffer kernels (`rt.slot.buf_*`).
+    pub buf_fill: u32,
+    pub buf_copy: u32,
+    pub buf_scale: u32,
+    pub buf_add_from: u32,
+    pub buf_scale_from: u32,
     /// The first slot of the host shims of a program.
     pub host: u32,
 }
@@ -107,6 +119,25 @@ impl Contract {
                  as one word, iterations first"
             ));
         }
+        // The element kinds of a buffer are the numbers the kernels of the run-time crate take.
+        for (name, kind, size) in [
+            ("f32", colibri_rt_abi::ELEM_F32, 4),
+            ("f64", colibri_rt_abi::ELEM_F64, 8),
+            ("i32", colibri_rt_abi::ELEM_I32, 4),
+            ("i64", colibri_rt_abi::ELEM_I64, 8),
+            ("u8", colibri_rt_abi::ELEM_U8, 1),
+        ] {
+            let (k, s) = (
+                get(&format!("buf.kind.{name}"))?,
+                get(&format!("buf.stride.{name}"))?,
+            );
+            if k != u64::from(kind) || s != size {
+                return Err(format!(
+                    "the buffer element `{name}` is kind {k}, {s} bytes in the layout, kind {kind}, \
+                     {size} bytes in colibri-rt-abi"
+                ));
+            }
+        }
         let slot_of = |name: &str| -> Result<u32, String> {
             let full = format!("rt.slot.{name}");
             let n = get(&format!("io.{full}"))?;
@@ -126,6 +157,11 @@ impl Contract {
             fmax: slot_of("fmax")?,
             log: slot_of("log")?,
             gcd: slot_of("gcd")?,
+            buf_fill: slot_of("buf_fill")?,
+            buf_copy: slot_of("buf_copy")?,
+            buf_scale: slot_of("buf_scale")?,
+            buf_add_from: slot_of("buf_add_from")?,
+            buf_scale_from: slot_of("buf_scale_from")?,
             host: slot_of("host")?,
         };
         Ok(Contract {
@@ -143,6 +179,9 @@ impl Contract {
             guard_iterations: off("guard.iterations")?,
             guard_frozen_mask: u32::try_from(get("guard.frozen_mask")?)
                 .map_err(|_| "`guard.frozen_mask` does not fit".to_string())?,
+            buf_ptr: off("buf.ptr")?,
+            buf_len: off("buf.len")?,
+            buf_frozen: off("buf.frozen")?,
             io_fault: off("io.fault")?,
             io_fault_code: off("io.fault.code")?,
             io_fault_fn_id: off("io.fault.fn_id")?,
