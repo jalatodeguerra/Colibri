@@ -135,8 +135,30 @@ pub fn export(args: TokenStream, item: TokenStream) -> TokenStream {
         // The item stays, so that the editor still knows it and only one error shows.
         Err(error) => {
             let error = error.to_compile_error();
-            quote!(#item_copy #error)
+            let item = without_own_attrs(item_copy);
+            quote!(#item #error)
         }
+    }
+}
+
+/// The item with the macro's own `#[colibri(...)]` attributes (on fields and methods) taken
+/// off, so that the compiler does not add "cannot find attribute `colibri`" to the error.
+fn without_own_attrs(item: TokenStream) -> TokenStream {
+    let own = |attrs: &mut Vec<syn::Attribute>| attrs.retain(|a| !a.path().is_ident("colibri"));
+    match syn::parse2::<Item>(item.clone()) {
+        Ok(Item::Struct(mut s)) => {
+            s.fields.iter_mut().for_each(|f| own(&mut f.attrs));
+            quote!(#s)
+        }
+        Ok(Item::Impl(mut i)) => {
+            for member in &mut i.items {
+                if let ImplItem::Fn(f) = member {
+                    own(&mut f.attrs);
+                }
+            }
+            quote!(#i)
+        }
+        _ => item,
     }
 }
 
@@ -158,6 +180,22 @@ fn realtime_only_for_functions(options: &Options, what: &str, hint: &str) -> Res
             format!("`realtime` is for a function, not for {what}: {hint}"),
         )),
         None => Ok(()),
+    }
+}
+
+/// A realtime function takes no `Ctx`: through it a call can make host objects (a fresh object
+/// that a `Handle` result would hide), call into scripts or wait (`run_async`), and compiled
+/// `@realtime` code has no `Vm` to hand one over (real-time design 6.2, 8.3).
+fn realtime_without_ctx(e: &Exported, realtime: bool) -> Result<()> {
+    match &e.ctx {
+        Some((_, ty)) if realtime => Err(Error::new_spanned(
+            ty,
+            format!(
+                "`{}` is `realtime` and takes a `Ctx`: through it a call can make objects, call into scripts or wait, which `@realtime` code must not do; take what it needs as parameters, and fail with a panic",
+                e.name
+            ),
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -1246,6 +1284,7 @@ fn describe_member(
     realtime: bool,
 ) -> Result<TokenStream> {
     let e = analyse(&f.sig, true, runtime)?;
+    realtime_without_ctx(&e, realtime)?;
     let cfgs: Vec<&syn::Attribute> = f
         .attrs
         .iter()
@@ -1278,7 +1317,7 @@ fn describe_member(
             const {
                 ::core::assert!(
                     !<Self as #private::ExportTarget>::IS_VALUE,
-                    "`realtime` methods are for a host class: a value type is copied in and out of a call, so `@realtime` code cannot use it"
+                    "`realtime` methods are for a host class: a method or static function of a value type cannot be `realtime` for now (a value is copied in and out of a call); mark a free function `#[colibri::export(realtime)]` instead"
                 );
             }
         };
@@ -1363,6 +1402,7 @@ fn export_fn(options: &Options, item: ItemFn) -> Result<TokenStream> {
         return Err(Error::new(span, "`no_methods` is for a host class"));
     }
     let e = analyse(&item.sig, false, options.runtime.as_ref())?;
+    realtime_without_ctx(&e, options.realtime.is_some())?;
     let name = &e.name;
     let ident = &e.ident;
     let vis = &item.vis;
@@ -2534,6 +2574,55 @@ mod tests {
         assert!(out.contains("realtime_result :: < f64 >"), "{out}");
         // A marked method of a value type is refused when the program is built.
         assert!(out.contains("IS_VALUE"), "{out}");
+    }
+
+    #[test]
+    fn the_item_kept_next_to_an_error_loses_the_macros_own_attributes() {
+        // Left on, they would add "cannot find attribute `colibri`" to the one error.
+        let out = error_of(
+            "",
+            "impl Meter { #[colibri(realtime)] fn private(&self) {} }",
+        );
+        assert!(!out.contains("# [colibri (realtime)]"), "{out}");
+        assert!(out.contains("fn private"), "{out}");
+        let out = error_of(
+            "",
+            "pub struct P { #[colibri(default = 1)] pub x: i64, pub y: Vec<&str> }",
+        );
+        assert!(!out.contains("# [colibri (default"), "{out}");
+        assert!(out.contains("pub struct P"), "{out}");
+    }
+
+    #[test]
+    fn a_realtime_function_or_method_takes_no_ctx() {
+        // Through a `Ctx` a call could make a fresh object and return its `Handle`, or wait.
+        let out = error_of(
+            "realtime",
+            "pub fn make(cx: &mut colibri::Ctx<'_>, x: f64) -> Handle<Meter> { todo!() }",
+        );
+        assert!(
+            out.contains("`make` is `realtime` and takes a `Ctx`"),
+            "{out}"
+        );
+        let out = error_of(
+            "",
+            "impl Meter { #[colibri(realtime)] pub fn level(&self, cx: &mut Ctx<'_>) -> f64 { 0.0 } }",
+        );
+        assert!(
+            out.contains("`level` is `realtime` and takes a `Ctx`"),
+            "{out}"
+        );
+        // Without the mark a `Ctx` is fine.
+        let out = run(
+            "",
+            "pub fn make(cx: &mut colibri::Ctx<'_>, x: f64) -> f64 { x }",
+        );
+        assert!(!out.contains("compile_error"), "{out}");
+        let out = run(
+            "",
+            "impl Meter { pub fn level(&self, cx: &mut Ctx<'_>) -> f64 { 0.0 } }",
+        );
+        assert!(!out.contains("compile_error"), "{out}");
     }
 
     #[test]

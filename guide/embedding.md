@@ -403,13 +403,15 @@ boundary: numbers and `bool`, buffers and their views, and host objects (a `Hand
 `SliceMut<T>`, or a `Handle<T>` to an object that already exists comes out. A `String`, a `Vec`,
 an `Option`, a `Result`, a value type, or a host object by value (a fresh object) would be made and
 freed by the call, so the macro refuses it when the crate is built (an error at the type, saying
-which trait it lacks), and a marked function that fails like that is not marked at all: a bad
-argument must be a fault (a panic), not an `Err`. A function you register by hand has no such
-check at the registration, because the mark is set after it: the program is refused when it is
-loaded, and `write_interface` and `verify_interface` refuse it too, with
+which trait it lacks). So a marked function does not return a `Result`: it fails with a panic,
+which is a fault for the script. It takes no `Ctx` either (the macro refuses one): through it a
+call could make objects, call into the script or wait. A function you register by hand has no
+such check at the registration, because the mark is set after it: the program is refused when it
+is loaded, and `write_interface` and `verify_interface` refuse it too, with
 `Error::Registration` that names the function and the type. Marking is a promise that only you can
 keep: the build cannot see whether the Rust code allocates or locks. A `realtime` method of a
-`#[colibri::export(value)]` type is an error too, since a value is copied in and out of every call.
+`#[colibri::export(value)]` type is an error too, since a value is copied in and out of every
+call; for now only a host class has `realtime` methods.
 
 ## Callbacks
 

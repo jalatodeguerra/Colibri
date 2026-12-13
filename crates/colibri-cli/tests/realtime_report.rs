@@ -151,6 +151,13 @@ fn a_program_with_other_errors_has_no_report_and_fails() {
         text(&out.stdout),
         "@realtime report: none, the program has errors that stop the pass\n"
     );
+    // A program that cannot be read gets the same line.
+    let out = check(&dir, &["--realtime-report", "missing.colibri"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        text(&out.stdout),
+        "@realtime report: none, the program has errors that stop the pass\n"
+    );
 }
 
 #[colibri::export(realtime)]
@@ -209,4 +216,32 @@ fn main() {}
         ),
         "{report}"
     );
+}
+
+/// The fenced block of `kind` that follows `after` in `text`.
+fn block_after<'a>(text: &'a str, after: &str, kind: &str) -> &'a str {
+    let from = text.find(after).expect("the marker is in the page") + after.len();
+    let open = format!("```{kind}\n");
+    let start = text[from..]
+        .find(&open)
+        .expect("the block follows the marker")
+        + from
+        + open.len();
+    let len = text[start..].find("```").expect("the block is closed");
+    &text[start..start + len]
+}
+
+#[test]
+fn the_report_in_the_guide_is_what_the_check_prints() {
+    let page = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../guide/tools.md"),
+    )
+    .unwrap()
+    .replace("\r\n", "\n");
+    let program = block_after(&page, "### The `@realtime` report", "colibri,error");
+    let report = block_after(&page, "the report is\n", "text");
+    let dir = folder("guide", &[("filter.colibri", program)]);
+    let out = check(&dir, &["--realtime-report", "filter.colibri"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(text(&out.stdout), report);
 }

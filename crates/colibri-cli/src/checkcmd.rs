@@ -130,19 +130,23 @@ pub fn check_on(
         }
         Err(e) => {
             eprint!("{}", e.render(color));
+            if realtime_report {
+                print!("{NO_REPORT}");
+            }
             Err(ExitCode::from(1))
         }
     }
 }
+
+/// What `--realtime-report` prints for a program that does not check, or cannot be read.
+const NO_REPORT: &str = "@realtime report: none, the program has errors that stop the pass\n";
 
 /// What `--realtime-report` prints for a checked program: the report of the `@realtime` pass, or
 /// one line that says why there is none.
 fn realtime_text(report: &colibri::Report) -> String {
     match &report.realtime {
         Some(realtime) => realtime.render(&report.sources),
-        None if report.has_errors() => {
-            "@realtime report: none, the program has errors that stop the pass\n".to_string()
-        }
+        None if report.has_errors() => NO_REPORT.to_string(),
         None => "@realtime report: no `@realtime` functions in this program\n".to_string(),
     }
 }

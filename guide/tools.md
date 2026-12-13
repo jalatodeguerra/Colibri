@@ -117,7 +117,8 @@ functions it calls, and every refusal with its kind, line, column and the hint t
 write instead. The report is plain text on standard output; the refusals are errors, as they are
 without the flag, so the exit code is the one of `colibri check` (1 if there is a refusal, or any
 other error). For a program with no `@realtime` function the report is one line that says so, and
-a program with another error has no report, since the pass runs on a program that checks.
+a program with another error gets one line that says there is no report, since the pass runs on a
+program that checks.
 
 For this program (`filter.colibri`), whose `run` builds a list:
 

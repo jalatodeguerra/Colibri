@@ -293,6 +293,22 @@ pub use class::{
 /// # fn main() {}
 /// ```
 ///
+/// A realtime function takes no `Ctx` (through it a call could make objects, call into the
+/// script or wait), so it fails with a panic rather than an `Err`:
+///
+/// ```compile_fail
+/// use colibri_runtime as colibri;
+///
+/// #[colibri::export(realtime)]
+/// pub fn checked(cx: &mut colibri::Ctx<'_>, x: f64) -> f64 {
+///     if x < 0.0 {
+///         cx.raise("negative");
+///     }
+///     x
+/// }
+/// # fn main() {}
+/// ```
+///
 /// A method is marked on its own, not through the `impl` block, and not on a value type:
 ///
 /// ```compile_fail
