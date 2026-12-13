@@ -26,6 +26,7 @@ pub mod contract;
 mod kinds;
 mod lower;
 #[cfg(test)]
+#[allow(unsafe_code)]
 mod tests;
 
 use std::collections::{BTreeMap, HashMap};

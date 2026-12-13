@@ -18,7 +18,7 @@ use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F64, I8, I32, I64};
 use cranelift_codegen::ir::{Block, FuncRef, InstBuilder, MemFlagsData, Type, Value};
 use cranelift_frontend::{FunctionBuilder, Variable};
-use colibri_check::hir::{FnId, Lit, TypeDefKind};
+use colibri_check::hir::{CmpOp, FnId, Lit, TypeDefKind};
 use colibri_check::types::TypeId;
 use colibri_core::value::Value as CoValue;
 use colibri_rt_abi::{
@@ -459,6 +459,39 @@ impl<'a, 'b> Em<'a, 'b> {
             Op::LeI { d, a, b } => icmp!(d, a, b, IntCC::SignedLessThanOrEqual),
             Op::EqI { d, a, b } => icmp!(d, a, b, IntCC::Equal),
             Op::NeI { d, a, b } => icmp!(d, a, b, IntCC::NotEqual),
+            // A comparison the compiler left to the generic operator (`bool == bool`).
+            Op::Binary { d, a, b } => {
+                let (cmp, kind) = self.an.compare_site(pc)?;
+                let (x, y) = (self.get(st, a), self.get(st, b));
+                let v = if kind == Kind::Float {
+                    let cc = match cmp {
+                        CmpOp::Eq => FloatCC::Equal,
+                        CmpOp::Ne => FloatCC::NotEqual,
+                        CmpOp::Lt => FloatCC::LessThan,
+                        CmpOp::Le => FloatCC::LessThanOrEqual,
+                        CmpOp::Gt => FloatCC::GreaterThan,
+                        CmpOp::Ge => FloatCC::GreaterThanOrEqual,
+                    };
+                    self.b.ins().fcmp(cc, x, y)
+                } else {
+                    // `false < true`: bools are 0 and 1, compared unsigned.
+                    let signed = kind == Kind::Int;
+                    let cc = match (cmp, signed) {
+                        (CmpOp::Eq, _) => IntCC::Equal,
+                        (CmpOp::Ne, _) => IntCC::NotEqual,
+                        (CmpOp::Lt, true) => IntCC::SignedLessThan,
+                        (CmpOp::Le, true) => IntCC::SignedLessThanOrEqual,
+                        (CmpOp::Gt, true) => IntCC::SignedGreaterThan,
+                        (CmpOp::Ge, true) => IntCC::SignedGreaterThanOrEqual,
+                        (CmpOp::Lt, false) => IntCC::UnsignedLessThan,
+                        (CmpOp::Le, false) => IntCC::UnsignedLessThanOrEqual,
+                        (CmpOp::Gt, false) => IntCC::UnsignedGreaterThan,
+                        (CmpOp::Ge, false) => IntCC::UnsignedGreaterThanOrEqual,
+                    };
+                    self.b.ins().icmp(cc, x, y)
+                };
+                self.set(d, &Kind::Bool, v);
+            }
             Op::AddF { d, a, b } => fbin!(d, a, b, fadd),
             Op::SubF { d, a, b } => fbin!(d, a, b, fsub),
             Op::MulF { d, a, b } => fbin!(d, a, b, fmul),

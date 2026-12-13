@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::rc::Rc;
 
-use colibri_check::hir::{FnId, Lit, Program, TypeDefKind};
+use colibri_check::hir::{BinOp, CmpOp, FnId, Lit, Operand, Program, TypeDefKind};
 use colibri_check::types::{IntTy, Ty, TypeId};
 use colibri_core::value::Value as CoValue;
 
@@ -256,6 +256,24 @@ impl<'a> FnInfo<'a> {
         }
     }
 
+    /// The comparison of the `Binary` at `pc`: the operator and the kind of its operands. Other
+    /// operators (strings, bit operations, narrow integers, user operators) have no compiled form.
+    pub fn compare_site(&self, pc: usize) -> Result<(CmpOp, Kind), String> {
+        match self.site_after(pc)? {
+            Site::Binary(BinOp::Cmp(op, operand)) => {
+                let kind = match operand {
+                    Operand::Bool => Kind::Bool,
+                    Operand::Int(IntTy::I64) => Kind::Int,
+                    Operand::Float => Kind::Float,
+                    other => return Err(format!("a comparison of the operand kind {other:?}")),
+                };
+                Ok((*op, kind))
+            }
+            Site::Binary(other) => Err(format!("the operator {other:?}")),
+            _ => Err("an operator instruction without its operator".into()),
+        }
+    }
+
     pub fn call_site(&self, site: u16) -> Result<FnId, String> {
         match self.chunk.sites.get(usize::from(site)) {
             Some(Site::Call(f)) => Ok(*f),
@@ -356,6 +374,13 @@ impl<'a> FnInfo<'a> {
             Op::Not { d, a } => {
                 need(st, a, &Bool)?;
                 defs.push((d, Bool));
+            }
+            Op::Binary { d, a, b } => {
+                let (_, kind) = self.compare_site(pc)?;
+                need(st, a, &kind)?;
+                need(st, b, &kind)?;
+                defs.push((d, Bool));
+                succs = vec![pc + 2];
             }
             Op::Jmp { off } => succs = vec![jt(i64::from(off))],
             Op::JmpIf { r, off } | Op::JmpIfNot { r, off } => {
