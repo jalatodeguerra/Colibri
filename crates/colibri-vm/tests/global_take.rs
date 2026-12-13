@@ -212,6 +212,21 @@ impl Drop for Probe { fn drop(self) { print(\"hook {g.x}\") } }";
 }
 
 #[test]
+fn a_method_that_is_given_an_object_with_a_drop_hook_copies() {
+    // The caller releases the argument after the write-back, so the hook sees the new value
+    // either way; the method still declines, as it does for any type that has a hook.
+    let method = "fn bump(mut self, probe: Probe) { self.x += 5 }";
+    let extra = "class Probe { tag: int }
+impl Drop for Probe { fn drop(self) { print(\"hook {g.x}\") } }";
+    copies(
+        method,
+        extra,
+        "g.bump(Probe { tag: 5 })",
+        "hook 6\n6 2 10 0\n",
+    );
+}
+
+#[test]
 fn a_method_that_compares_structs_copies() {
     // `==` on structs is the derived one, but a field may be a class with a user `Eq` in a program
     // that has one: the analysis does not look, it declines.
