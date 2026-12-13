@@ -264,3 +264,75 @@ fn run(c: C) {
     assert_eq!(d.matches("PlaceTake").count(), 1, "{d}");
     assert_eq!(d.matches("PlaceGet").count(), 1, "{d}");
 }
+
+/// Runs `src` with `options`, after checking that `run` takes the global: what it printed and the
+/// panic it ended with.
+fn run_taken(src: &str, options: &Options) -> (String, Option<String>) {
+    let d = dis(src, "run");
+    assert!(d.contains("PlaceTake"), "expected a take:\n{d}");
+    let o = run_source_with(src, options);
+    (o.stdout, o.panic)
+}
+
+const UNWIND: &str = "struct P { x: int }
+impl P {
+    fn divide(mut self, d: int) { self.x += 10
+        self.x = self.x / d }
+    fn spin(mut self) { while true { self.x += 1 } }
+    fn down(mut self) { self.x += 1
+        self.down() }
+}
+let mut g = P { x: 1 }
+fn run(which: int) {
+    defer print(\"defer sees {g.x > 1}\")
+    if which == 0 { g.divide(0) } else if which == 1 { g.spin() } else { g.down() }
+}
+fn main() { run(WHICH) }
+";
+
+/// A panic in the method: the write-back is the innermost cleanup of the caller, so the caller's
+/// `defer` reads the struct, not the `()` the take left in the slot.
+#[test]
+fn a_defer_of_the_caller_sees_the_written_back_value_after_a_panic() {
+    let (out, panic) = run_taken(&UNWIND.replace("WHICH", "0"), &Options::default());
+    assert_eq!(out, "defer sees true\n");
+    assert!(panic.is_some_and(|p| p.contains("division by zero")));
+}
+
+/// The budget runs out inside the method: the unwinding writes the value back before the grace
+/// runs the caller's `defer`.
+#[test]
+fn a_defer_of_the_caller_sees_the_written_back_value_when_the_budget_runs_out() {
+    let options = Options {
+        instruction_budget: Some(5_000),
+        ..Options::default()
+    };
+    let (out, panic) = run_taken(&UNWIND.replace("WHICH", "1"), &options);
+    assert_eq!(out, "defer sees true\n");
+    assert!(panic.is_some_and(|p| p.contains("budget")));
+}
+
+/// The method recurses past the call-depth limit: every frame unwinds, then the caller writes the
+/// value back before its `defer` runs.
+#[test]
+fn a_defer_of_the_caller_sees_the_written_back_value_after_the_depth_limit() {
+    let options = Options {
+        max_call_depth: 200,
+        ..Options::default()
+    };
+    let (out, panic) = run_taken(&UNWIND.replace("WHICH", "2"), &options);
+    assert_eq!(out, "defer sees true\n");
+    assert!(panic.is_some());
+}
+
+/// One method, two globals: the body is walked once, but the answer is per global. `g` is taken
+/// for a method that reads `h`, and `h` is copied for it.
+#[test]
+fn the_answer_for_one_global_is_not_the_answer_for_another() {
+    let method = "fn bump(mut self) { self.x += h.y }";
+    let src = program(method, "", "g.bump()\n    h.bump()\n    g.bump()");
+    let d = dis(&src, "run");
+    assert_eq!(d.matches("PlaceTake").count(), 2, "{d}");
+    assert_eq!(d.matches("PlaceGet").count(), 1, "{d}");
+    assert_eq!(run(&src), "41 2 30 0\n");
+}

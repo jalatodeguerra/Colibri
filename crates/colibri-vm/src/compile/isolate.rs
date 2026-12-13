@@ -12,8 +12,12 @@
 //! value, an interface or a host function, a closure, a `defer`, a `match`, a type with a `Drop`
 //! hook, a string or collection operation that compares with a user `Eq`) declines, and the call
 //! keeps the copy that is correct for every program.
+//!
+//! The answer is about the bodies of one load. A frame that keeps its chunk across a patch calls
+//! the new bodies, so the take checks at run time that its chunk is still the loaded one and copies
+//! otherwise (`Machine::compiled_for_this_load`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use colibri_check::hir::{
@@ -24,9 +28,24 @@ use colibri_check::types::Ty;
 
 use super::CompileEnv;
 
-/// The answers so far, by function and global: `Some(callees)` for a body that qualifies on its own
-/// (the functions it calls directly), `None` for one that does not.
-pub(super) type Memo = HashMap<(u32, u32), Option<Vec<FnId>>>;
+/// What a body that is made of the whitelisted forms names: the globals it reads or writes (any
+/// path) and the functions it calls directly.
+#[derive(Debug, Default)]
+pub(super) struct Shape {
+    globals: Vec<GlobalId>,
+    callees: Vec<FnId>,
+}
+
+/// The answers so far. Each body is walked once, whatever global is asked about, and each
+/// function's answer for a global is worked out once, however many calls ask.
+#[derive(Debug, Default, Clone)]
+pub(super) struct Memo {
+    /// By function: the body's [`Shape`], `None` for one with a form outside the whitelist (or
+    /// a host function).
+    shapes: HashMap<u32, Option<Rc<Shape>>>,
+    /// By function and global: [`CompileEnv::isolated_from`].
+    answers: HashMap<(u32, u32), bool>,
+}
 
 impl CompileEnv {
     /// Whether `f` (a `mut self` method called on a place of the global `g`) can run with `g`
@@ -36,49 +55,65 @@ impl CompileEnv {
         if self.debug.is_some() {
             return false;
         }
-        let mut seen = vec![f];
-        let mut next = 0;
-        while let Some(&at) = seen.get(next) {
-            next += 1;
-            let Some(callees) = self.body_isolated(at, g) else {
+        if let Some(&known) = self.isolation.borrow().answers.get(&(f.0, g.0)) {
+            return known;
+        }
+        let answer = self.reach_isolated(f, g);
+        self.isolation
+            .borrow_mut()
+            .answers
+            .insert((f.0, g.0), answer);
+        answer
+    }
+
+    /// Every function `f` reaches through direct calls has a whitelisted body that does not name
+    /// `g`.
+    fn reach_isolated(&self, f: FnId, g: GlobalId) -> bool {
+        let mut seen = HashSet::from([f.0]);
+        let mut todo = vec![f];
+        while let Some(at) = todo.pop() {
+            let Some(shape) = self.shape(at) else {
                 return false;
             };
-            for c in callees {
-                if !seen.contains(&c) {
-                    seen.push(c);
+            if shape.globals.contains(&g) {
+                return false;
+            }
+            for &c in &shape.callees {
+                if seen.insert(c.0) {
+                    todo.push(c);
                 }
             }
         }
         true
     }
 
-    fn body_isolated(&self, f: FnId, g: GlobalId) -> Option<Vec<FnId>> {
-        let key = (f.0, g.0);
-        if let Some(known) = self.isolation.borrow().get(&key) {
+    fn shape(&self, f: FnId) -> Option<Rc<Shape>> {
+        if let Some(known) = self.isolation.borrow().shapes.get(&f.0) {
             return known.clone();
         }
-        let answer = match self.bodies.get(f.0 as usize) {
+        let shape = match self.bodies.get(f.0 as usize) {
             Some(Some(body)) => {
                 let mut w = Walk {
                     env: self,
                     body,
-                    g,
-                    callees: Vec::new(),
+                    shape: Shape::default(),
                 };
-                w.run().then_some(w.callees)
+                w.run().then(|| Rc::new(w.shape))
             }
             _ => None,
         };
-        self.isolation.borrow_mut().insert(key, answer.clone());
-        answer
+        self.isolation
+            .borrow_mut()
+            .shapes
+            .insert(f.0, shape.clone());
+        shape
     }
 }
 
 struct Walk<'a> {
     env: &'a CompileEnv,
     body: &'a Rc<Body>,
-    g: GlobalId,
-    callees: Vec<FnId>,
+    shape: Shape,
 }
 
 impl Walk<'_> {
@@ -118,12 +153,17 @@ impl Walk<'_> {
         }
     }
 
-    /// A place read or written: not the global itself, and no map entry (a lookup compares keys,
-    /// which may run a user `Eq` or `Hash`).
+    /// A place read or written: no map entry (a lookup compares keys, which may run a user `Eq`
+    /// or `Hash`); a global is noted.
     fn place(&mut self, p: &Place) -> bool {
         match &p.anchor {
             Anchor::Local(_) => true,
-            Anchor::Global(h) => *h != self.g,
+            Anchor::Global(h) => {
+                if !self.shape.globals.contains(h) {
+                    self.shape.globals.push(*h);
+                }
+                true
+            }
             Anchor::ClassField(obj, _) => self.expr(obj),
             Anchor::ListElem(list, index, _) | Anchor::BufElem(list, index) => {
                 self.expr(list) && self.expr(index)
@@ -188,8 +228,8 @@ impl Walk<'_> {
         }
         match callee {
             Callee::Fn(f) => {
-                if !self.callees.contains(f) {
-                    self.callees.push(*f);
+                if !self.shape.callees.contains(f) {
+                    self.shape.callees.push(*f);
                 }
                 true
             }

@@ -399,6 +399,17 @@ impl Machine {
         let slot = self.fns.get(f.0 as usize)?;
         Some(slot.chunk(Some(f), &self.env))
     }
+
+    /// Whether `chunk` is the one a slot of the loaded program holds, so it was compiled with
+    /// this load's `env` against this load's bodies. A frame keeps its chunk across a patch or a
+    /// session's extension (`embed.rs`); such a chunk is not.
+    pub(crate) fn compiled_for_this_load(&self, chunk: &Chunk) -> bool {
+        let is = |s: &Slot| s.chunk.get().is_some_and(|c| std::ptr::eq(&**c, chunk));
+        match chunk.fn_id {
+            Some(f) => self.fns.get(f.0 as usize).is_some_and(is),
+            None => self.script.iter().chain(&self.global_inits).any(is),
+        }
+    }
 }
 
 /// Without the `native` feature there is nothing to count.

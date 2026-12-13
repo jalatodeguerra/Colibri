@@ -116,11 +116,22 @@ impl Machine {
             }
             Op::PlaceTake { d, a, .. } => {
                 let mut new = Some(Value::Unit);
-                let root = match site.anchor {
-                    AnchorKind::Global(g) => self.globals.get_mut(g as usize),
-                    _ => Some(&mut fiber.regs[r(a)]),
+                let part = match site.anchor {
+                    // The compiler took the global because nothing the callee's bodies run can
+                    // look at it (`CompileEnv::isolated_from`). A frame that kept its chunk
+                    // across a patch calls the new bodies, which that analysis never saw: it
+                    // copies, as the call did before the take existed.
+                    AnchorKind::Global(g) if !self.compiled_for_this_load(chunk) => self
+                        .globals
+                        .get(g as usize)
+                        .and_then(|root| read_at(root, &site.path)),
+                    AnchorKind::Global(g) => self
+                        .globals
+                        .get_mut(g as usize)
+                        .and_then(|root| replace_at(root, &site.path, &mut new)),
+                    _ => replace_at(&mut fiber.regs[r(a)], &site.path, &mut new),
                 };
-                match root.and_then(|root| replace_at(root, &site.path, &mut new)) {
+                match part {
                     Some(old) => Self::put_reg(fiber, r(d), old),
                     None => return Err(self.internal(fiber, span, "a place does not exist")),
                 }

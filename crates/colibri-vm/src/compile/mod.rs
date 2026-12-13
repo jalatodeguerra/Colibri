@@ -79,7 +79,7 @@ pub struct CompileEnv {
     /// By function id: the body, `None` for a host function. For [`CompileEnv::isolated_from`],
     /// which looks into the callee of a `mut self` call on a global.
     bodies: Vec<Option<Rc<Body>>>,
-    /// What `isolated_from` has worked out so far, by function and global.
+    /// What `isolated_from` has worked out so far: each body walked once, each answer kept.
     isolation: std::cell::RefCell<isolate::Memo>,
 }
 
