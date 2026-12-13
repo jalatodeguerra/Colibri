@@ -1,0 +1,7 @@
+fn f(s: Slice[float]) {
+    s[0] = 1.0 // error: cannot assign to an element of a `Slice[float]`: it is read-only
+}
+
+fn main() {
+    f(Buffer[float](1))
+}

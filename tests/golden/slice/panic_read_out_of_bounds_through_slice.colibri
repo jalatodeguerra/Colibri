@@ -1,0 +1,12 @@
+fn at(s: Slice[float], i: int) -> float {
+    return s[i]
+}
+
+fn main() {
+    let b = Buffer[float](4)
+    print(at(b, 3))
+    print(at(b, 4))
+}
+
+// expect: 0.0
+// panic: index 4 out of bounds for Buffer[float] of length 4

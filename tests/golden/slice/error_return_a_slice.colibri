@@ -1,0 +1,7 @@
+fn first(s: Slice[float]) -> Slice[float] { // error: a function cannot return a `Slice[float]`: it only lives as long as the call that was given it
+    return s
+}
+
+fn main() {
+    print(first(Buffer[float](1)).len())
+}

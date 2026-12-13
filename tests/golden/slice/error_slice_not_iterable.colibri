@@ -1,0 +1,9 @@
+fn f(s: Slice[float]) {
+    for x in s { // error: cannot loop over a value of type `Slice[float]`
+        print(x)
+    }
+}
+
+fn main() {
+    f(Buffer[float](1))
+}

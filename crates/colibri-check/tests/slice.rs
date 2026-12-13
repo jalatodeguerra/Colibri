@@ -436,6 +436,15 @@ fn row_a_function_value_may_take_a_slice_but_not_give_one() {
 }
 
 #[test]
+fn row_an_interface_value_type_that_names_a_slice_is_refused() {
+    // The slice is a type argument of the interface, so the interface value could hand it out.
+    refused(
+        "interface Take[T] {\n fn take(self) -> T\n}\nfn f(x: Take[Slice[float]]) {}\n",
+        "cannot be part of a `Take[Slice[float]]`",
+    );
+}
+
+#[test]
 fn row_dyn_coercion_is_refused() {
     refused(
         "interface Ping {\n fn ping(self) -> int\n}\nimpl Ping for Slice[float] {\n fn ping(self) -> int { return self.len() }\n}\nfn f(a: Slice[float]) { let p: Ping = a }\n",
@@ -612,6 +621,22 @@ fn a_host_function_may_be_declared_returning_a_slice_and_user_code_cannot_store_
         "{:?}",
         bad.errors
     );
+}
+
+#[test]
+fn a_host_class_method_may_be_declared_returning_a_slice() {
+    let env = HostEnv::from_text(&interface(
+        "@host class Io {}\nimpl Io {\n    fn input(self, c: int) -> Slice[f32]\n    fn output(self, c: int) -> SliceMut[f32]\n}\nfn io() -> Io\n",
+    ))
+    .expect("the interface parses");
+    let ok = check_in(
+        "fn main() {\n let io = io()\n let o = io.output(0)\n o.copy_from(io.input(0))\n o[1] = f32(2.0)\n}\n",
+        Some(&env),
+    );
+    assert!(ok.program.is_some(), "{:?}", ok.errors);
+    // A user type that holds what the host lent is still refused.
+    let bad = check_in("struct Keep { v: Slice[f32] }\nfn main() {}\n", Some(&env));
+    assert!(bad.program.is_none());
 }
 
 #[test]

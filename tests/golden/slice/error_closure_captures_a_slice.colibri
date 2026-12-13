@@ -1,0 +1,8 @@
+fn f(s: Slice[float]) -> float {
+    let read = fn() -> float { return s[0] } // error: a closure cannot capture `s`, a `Slice[float]`
+    return read()
+}
+
+fn main() {
+    print(f(Buffer[float](1)))
+}

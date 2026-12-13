@@ -1,0 +1,12 @@
+fn same[T](x: T) -> T {
+    return x
+}
+
+fn f(s: Slice[float]) -> int {
+    let t = same(s) // error: a type argument cannot be a `Slice[float]`
+    return t.len()
+}
+
+fn main() {
+    print(f(Buffer[float](1)))
+}

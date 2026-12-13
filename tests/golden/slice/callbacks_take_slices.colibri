@@ -1,0 +1,19 @@
+fn apply(f: fn(Slice[int]) -> int, b: Buffer[int]) -> int {
+    return f(b)
+}
+
+fn twice(f: fn(SliceMut[int]), b: SliceMut[int]) {
+    f(b)
+    f(b)
+}
+
+fn main() {
+    let b = Buffer[int](3)
+    b.fill(7)
+    print(apply(fn(s: Slice[int]) => s[0] + s.len(), b))
+    twice(fn(s: SliceMut[int]) { s[0] += 1 }, b)
+    print(b[0])
+}
+
+// expect: 10
+// expect: 9

@@ -1,0 +1,39 @@
+// The same loops through Slice and SliceMut parameters, hot enough for the native tiers.
+fn accumulate(inp: Slice[float], out: SliceMut[float], n: int) {
+    for round in 0..n {
+        for i in 0..inp.len() {
+            out[i] = out[i] * 0.5 + inp[i] + float(round)
+        }
+    }
+}
+
+fn widen(inp: Slice[f32], out: SliceMut[f32]) -> float {
+    let mut t = 0.0
+    for i in 0..inp.len() {
+        let x: float = inp[i]
+        out[i] = f32(x * 2.0)
+        t += x
+    }
+    return t
+}
+
+fn main() {
+    let a = Buffer[float](64)
+    let b = Buffer[float](64)
+    for i in 0..64 { a[i] = float(i) }
+    accumulate(a, b, 2000)
+    print(b[0])
+    print(b[63])
+    let c = Buffer[f32](64)
+    let d = Buffer[f32](64)
+    for i in 0..64 { c[i] = f32(i) * f32(0.25) }
+    let mut total = 0.0
+    for r in 0..500 { total += widen(c, d) }
+    print(total)
+    print(d[63])
+}
+
+// expect: 3996.0
+// expect: 4122.0
+// expect: 252000.0
+// expect: 31.5

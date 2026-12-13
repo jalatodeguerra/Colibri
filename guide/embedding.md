@@ -13,6 +13,7 @@ program built the way this page describes.
 - [Load a script and call it](#load-a-script-and-call-it)
 - [Give the script Rust functions](#give-the-script-rust-functions)
 - [Host state](#host-state)
+- [Lend a buffer to the script](#lend-a-buffer-to-the-script)
 - [Exporting Rust types](#exporting-rust-types)
 - [Callbacks](#callbacks)
 - [Errors and panics](#errors-and-panics)
@@ -195,6 +196,40 @@ fn main() -> Result<(), colibri::Error> {
     Ok(())
 }
 ```
+
+## Lend a buffer to the script
+
+Numbers that a script processes in bulk (audio samples, for example) live in a `Buffer[T]`, and a
+function that reads or writes them takes a `Slice[T]` or a `SliceMut[T]` (see
+[`Slice[T]` and `SliceMut[T]`](builtins.md#slicet-and-slicemutt)). `colibri::NumBuffer<T>` is the
+host's side of that memory, for `T` equal to `f32`, `f64`, `i32`, `i64` or `u8`: make it, fill it
+and read it back from Rust. Pass `buffer.slice()` for a `Slice[T]` parameter, `buffer.slice_mut()`
+for a `SliceMut[T]`, and `&buffer` for a `Buffer[T]`, which the script may keep. The Rust
+signature given to `get_fn` must say which one, as it must say `i64` for an `int`:
+
+```rust
+use colibri_runtime as colibri;
+use colibri::{NumBuffer, Slice, SliceMut};
+
+fn main() -> Result<(), colibri::Error> {
+    let mut vm = colibri::Vm::builder().build();
+    vm.load_source(
+        "gain.colibri",
+        "fn gain(inp: Slice[f32], out: SliceMut[f32], g: float) {\n    for i in 0..out.len() {\n        let x: float = inp[i]\n        out[i] = f32(x * g)\n    }\n}\n",
+    )?;
+    let gain = vm.get_fn::<(Slice<f32>, SliceMut<f32>, f64), ()>("gain")?;
+    let input = NumBuffer::<f32>::from_slice(&[1.0, 2.0, 3.0, 4.0]).expect("small");
+    let output = NumBuffer::<f32>::new(4).expect("small");
+    gain.call(&mut vm, (input.slice(), output.slice_mut(), 0.5))?;
+    assert_eq!(output.to_vec(), [0.5, 1.0, 1.5, 2.0]);
+    Ok(())
+}
+```
+
+Nothing here is `unsafe`: the memory is reference counted, so a `Buffer[T]` the script kept is
+still valid when the host drops its `NumBuffer`. A script cannot keep a `Slice` or a `SliceMut`
+at all, so the call is the whole of its use. An index out of range in the script is a panic and
+comes back as an `Err`, not as memory corruption.
 
 ## Exporting Rust types
 

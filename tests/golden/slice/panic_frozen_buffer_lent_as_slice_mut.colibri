@@ -1,0 +1,13 @@
+const TABLE = Buffer[int](2)
+
+fn put(s: SliceMut[int]) {
+    s[0] = 1
+}
+
+fn main() {
+    print(TABLE[0])
+    put(TABLE)
+}
+
+// expect: 0
+// panic: cannot modify a frozen value

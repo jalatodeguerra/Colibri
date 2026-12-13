@@ -1,0 +1,8 @@
+fn f(a: Slice[float], b: Slice[float]) {
+    let both = [a, b] // error: a `Slice[float]` cannot be part of a `List[Slice[float]]` (at `[_]`)
+    print(both.len())
+}
+
+fn main() {
+    f(Buffer[float](1), Buffer[float](1))
+}

@@ -1,0 +1,28 @@
+// The design's example: a read-only input, a writable output, one gain.
+fn gain(inp: Slice[f32], out: SliceMut[f32], g: float) {
+    for i in 0..out.len() {
+        out[i] = f32(float(inp[i]) * g)
+    }
+}
+
+fn main() {
+    let a = Buffer[f32](4)
+    for i in 0..4 {
+        a[i] = f32(i + 1)
+    }
+    let b = Buffer[f32](4)
+    gain(a, b, 0.5)
+    print(b[0])
+    print(b[3])
+    print(a[3])
+    // The same buffer as input and output: in-place processing.
+    gain(b, b, 4.0)
+    print(b[0])
+    print(b[3])
+}
+
+// expect: 0.5
+// expect: 2.0
+// expect: 4.0
+// expect: 2.0
+// expect: 8.0

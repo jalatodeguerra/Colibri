@@ -209,3 +209,22 @@ fn main() {
     );
     assert_eq!(out, "10\n");
 }
+
+#[test]
+fn a_slice_and_a_slice_mut_of_one_buffer_are_the_same_memory() {
+    // The host may give one buffer as input and as output: what is written through the output
+    // is what the input reads, and neither is a copy.
+    let out = ok("fn f(inp: Slice[int], out: SliceMut[int]) -> int {
+    out[0] = 5
+    let first = inp[0]
+    out[0] = 6
+    return first * 10 + inp[0]
+}
+fn main() {
+    let b = Buffer[int](1)
+    print(f(b, b))
+    print(b[0])
+}
+");
+    assert_eq!(out, "56\n6\n");
+}

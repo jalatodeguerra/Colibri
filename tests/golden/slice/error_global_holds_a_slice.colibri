@@ -1,0 +1,5 @@
+let mut CURRENT: Slice[float] = Buffer[float](4) // error: `CURRENT` cannot hold a `Slice[float]`: a module-level value outlives every call
+
+fn main() {
+    print(CURRENT.len())
+}

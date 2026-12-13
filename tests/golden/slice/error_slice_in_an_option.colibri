@@ -1,0 +1,8 @@
+fn f(s: SliceMut[float]) {
+    let maybe = some(s) // error: a `SliceMut[float]` cannot be part of a `SliceMut[float]?` (at `.some`)
+    print(maybe.is_some())
+}
+
+fn main() {
+    f(Buffer[float](1))
+}

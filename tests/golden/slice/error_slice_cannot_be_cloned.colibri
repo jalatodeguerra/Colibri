@@ -1,0 +1,8 @@
+fn f(a: Slice[float]) {
+    let c = a.clone() // error: a `Slice[float]` cannot be cloned
+    print(c.len())
+}
+
+fn main() {
+    f(Buffer[float](1))
+}

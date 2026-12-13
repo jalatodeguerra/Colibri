@@ -1,0 +1,4 @@
+fn main() {
+    let s = Slice[f32](4) // error: `Slice[..]` cannot be called
+    print(s.len())
+}

@@ -4,10 +4,10 @@
 //! it back, and passes it to a script function in one of three ways, by the parameter type the
 //! script declares: `&buffer` for a `Buffer[T]` (the script may keep it), [`NumBuffer::slice`]
 //! for a `Slice[T]` (read only) and [`NumBuffer::slice_mut`] for a `SliceMut[T]` (writable).
-//! The script cannot keep a `Slice` or a `SliceMut` past the call (the checker refuses it), and
-//! the Rust borrow lasts as long as the argument does, so a `slice_mut` cannot be read or lent a
-//! second time while it is in use. All of it is safe Rust: the memory is reference counted, so a
-//! `Buffer[T]` that the script did keep stays valid as well.
+//! The script cannot keep a `Slice` or a `SliceMut` past the call (the checker refuses it). All
+//! of it is safe Rust, and no argument borrows the buffer: the memory is reference counted, so
+//! one that the script did keep (a `Buffer[T]` parameter) stays valid as well. The same buffer
+//! may be lent twice in one call (`gain(b, b)`), as a script may.
 
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -175,15 +175,14 @@ impl<T: Sample> NumBuffer<T> {
     }
 
     /// The buffer as the argument of a `Slice[T]` parameter: read only for the script.
-    pub fn slice(&self) -> Slice<'_, T> {
-        Slice(self)
+    pub fn slice(&self) -> Slice<T> {
+        Slice(Rc::clone(&self.obj), PhantomData)
     }
 
     /// The buffer as the argument of a `SliceMut[T]` parameter: the script writes through it,
-    /// and the host reads the result after the call. The borrow is exclusive, so the buffer
-    /// cannot be lent twice in one call.
-    pub fn slice_mut(&mut self) -> SliceMut<'_, T> {
-        SliceMut(self)
+    /// and the host reads the result after the call.
+    pub fn slice_mut(&self) -> SliceMut<T> {
+        SliceMut(Rc::clone(&self.obj), PhantomData)
     }
 }
 
@@ -203,26 +202,28 @@ impl<T: Sample> IntoColibri for &NumBuffer<T> {
     }
 }
 
-/// A [`NumBuffer`] lent to a `Slice[T]` parameter, from [`NumBuffer::slice`].
-pub struct Slice<'a, T: Sample>(&'a NumBuffer<T>);
+/// A [`NumBuffer`] lent to a `Slice[T]` parameter, from [`NumBuffer::slice`]. It holds the
+/// memory, so nothing it can be used for outlives it; the script cannot keep it (the checker
+/// refuses that), so the call is the whole of its use.
+pub struct Slice<T: Sample>(Rc<BufObj>, PhantomData<T>);
 
-impl<T: Sample> IntoColibri for Slice<'_, T> {
+impl<T: Sample> IntoColibri for Slice<T> {
     fn ty(_: &mut TypeRegistry) -> TypeDesc {
         TypeDesc::Slice(Box::new(T::desc()))
     }
     fn into_colibri(self, _: &mut Cx<'_>) -> Value {
-        Value(Inner::Buf(Rc::clone(&self.0.obj)))
+        Value(Inner::Buf(self.0))
     }
 }
 
 /// A [`NumBuffer`] lent to a `SliceMut[T]` parameter, from [`NumBuffer::slice_mut`].
-pub struct SliceMut<'a, T: Sample>(&'a mut NumBuffer<T>);
+pub struct SliceMut<T: Sample>(Rc<BufObj>, PhantomData<T>);
 
-impl<T: Sample> IntoColibri for SliceMut<'_, T> {
+impl<T: Sample> IntoColibri for SliceMut<T> {
     fn ty(_: &mut TypeRegistry) -> TypeDesc {
         TypeDesc::SliceMut(Box::new(T::desc()))
     }
     fn into_colibri(self, _: &mut Cx<'_>) -> Value {
-        Value(Inner::Buf(Rc::clone(&self.0.obj)))
+        Value(Inner::Buf(self.0))
     }
 }

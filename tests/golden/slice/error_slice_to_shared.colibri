@@ -1,0 +1,8 @@
+fn f(s: Slice[float]) {
+    let shared = Shared(s) // error: a `Slice[float]` cannot be part of a `Shared[Slice[float]]`
+    print(shared.get().len())
+}
+
+fn main() {
+    f(Buffer[float](1))
+}
