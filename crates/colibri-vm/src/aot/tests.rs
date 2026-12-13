@@ -1907,8 +1907,8 @@ mod shims {
 fn unmarked(a: int) -> int
 ";
 
-    pub extern "C" fn scale(_io: *mut IoBlock, x: f64, k: i64) -> f64 {
-        x * k as f64 + 0.25
+    colibri_rt_abi::rt_shim! {
+        pub fn scale(x: f64, k: i64) -> f64 { x * k as f64 + 0.25 }
     }
     pub extern "C" fn is_big(_io: *mut IoBlock, x: f64) -> bool {
         x > 100.0
@@ -1927,15 +1927,12 @@ fn unmarked(a: int) -> int
         }
         a.wrapping_div(b)
     }
-    pub extern "C" fn boom(io: *mut IoBlock, a: i64) -> i64 {
-        // SAFETY: the caller's block is live and nothing else uses it.
-        unsafe {
-            colibri_rt_abi::rt::guard(io, -1, || {
-                if a > 0 {
-                    std::panic::resume_unwind(Box::new("a shim of the test"));
-                }
-                a
-            })
+    colibri_rt_abi::rt_shim! {
+        pub fn boom(a: i64) -> i64 {
+            if a > 0 {
+                std::panic::resume_unwind(Box::new("a shim of the test"));
+            }
+            a
         }
     }
     pub extern "C" fn poke(_io: *mut IoBlock, _a: i64) {}
@@ -2004,7 +2001,7 @@ fn unmarked(a: int) -> int
                 ("poke", imp(|_| Ok(CoValue::Unit))),
             ],
             shims: vec![
-                ("scale", shim(scale as *const (), &[Float, Int], Float)),
+                ("scale", scale::shim()),
                 ("is_big", shim(is_big as *const (), &[Float], Bool)),
                 ("flip", shim(flip as *const (), &[Bool], Bool)),
                 ("halve", shim(halve as *const (), &[Int], Int)),
@@ -2012,7 +2009,7 @@ fn unmarked(a: int) -> int
                     "div_checked",
                     shim(div_checked as *const (), &[Int, Int], Int),
                 ),
-                ("boom", shim(boom as *const (), &[Int], Int)),
+                ("boom", boom::shim()),
                 ("poke", shim(poke as *const (), &[Int], Unit)),
             ],
             options: Options::default(),

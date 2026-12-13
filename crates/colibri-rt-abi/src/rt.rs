@@ -160,6 +160,69 @@ pub unsafe fn guard<R>(io: *mut IoBlock, neutral: R, f: impl FnOnce() -> R) -> R
     }
 }
 
+/// A Rust type that a shim takes or returns: the scalar types of the C ABI of a host function.
+/// `Default` is the neutral value a shim returns when its body panics.
+pub trait ShimType: Default + Copy {
+    /// The type in a [`RtShim`] description.
+    const TY: ShimTy;
+}
+impl ShimType for f64 {
+    const TY: ShimTy = ShimTy::Float;
+}
+impl ShimType for i64 {
+    const TY: ShimTy = ShimTy::Int;
+}
+impl ShimType for bool {
+    const TY: ShimTy = ShimTy::Bool;
+}
+impl ShimType for () {
+    const TY: ShimTy = ShimTy::Unit;
+}
+
+/// Writes the shim of a realtime host function: a module `name` with `call`, the C-ABI function
+/// compiled code calls (`io` first, then the parameters), and `shim()`, its [`RtShim`]
+/// description for the table. The body runs in [`guard`](crate::rt::guard), so a panic is the
+/// `SHIM_PANIC` fault and `call` returns the neutral value (`Default`); a body that faults on
+/// purpose writes `(*io).fault.code` itself (the body can name `io`).
+///
+/// ```ignore
+/// colibri_rt_abi::rt_shim! {
+///     pub fn gain(x: f64, k: i64) -> f64 { x * k as f64 }
+/// }
+/// // gain::call is the extern "C" function, gain::shim() its description.
+/// ```
+#[macro_export]
+macro_rules! rt_shim {
+    ($(#[$meta:meta])* $vis:vis fn $name:ident($($p:ident: $t:ty),* $(,)?) -> $ret:ty $body:block) => {
+        $(#[$meta])*
+        #[allow(unused_variables)]
+        $vis mod $name {
+            #[allow(unused_imports)]
+            use super::*;
+
+            /// The function compiled code calls.
+            pub extern "C" fn call(io: *mut $crate::IoBlock, $($p: $t),*) -> $ret {
+                // SAFETY: compiled code passes its live block, which nothing else uses during
+                // the call.
+                unsafe {
+                    $crate::rt::guard(io, <$ret as ::core::default::Default>::default(), || $body)
+                }
+            }
+
+            /// The description the table is built with.
+            pub fn shim() -> $crate::RtShim {
+                const PARAMS: &[$crate::ShimTy] =
+                    &[$(<$t as $crate::rt::ShimType>::TY),*];
+                $crate::RtShim {
+                    ptr: call as extern "C" fn(*mut $crate::IoBlock, $($t),*) -> $ret as *const (),
+                    params: PARAMS,
+                    ret: <$ret as $crate::rt::ShimType>::TY,
+                }
+            }
+        }
+    };
+}
+
 // ---- the table ----
 
 /// Why a table could not be built.
@@ -557,5 +620,43 @@ mod tests {
         assert!(matches!(err, TableError::Signature { .. }));
         assert!(err.to_string().contains("m.f"), "{err}");
         assert!(b.set(slot::HOST, core::ptr::null()).is_err());
+    }
+
+    crate::rt_shim! {
+        fn scaled(x: f64, k: i64) -> f64 { x * k as f64 }
+    }
+    crate::rt_shim! {
+        fn bad(a: i64, flag: bool) -> i64 {
+            if flag {
+                std::panic::resume_unwind(Box::new("a shim of the test"));
+            }
+            a
+        }
+    }
+    crate::rt_shim! {
+        fn nothing(a: i64) -> () { let _ = a; }
+    }
+
+    #[test]
+    fn a_shim_macro_writes_the_c_function_and_its_description() {
+        let s = scaled::shim();
+        assert_eq!(
+            (s.params, s.ret),
+            (&[ShimTy::Float, ShimTy::Int][..], ShimTy::Float)
+        );
+        assert_eq!(
+            s.ptr,
+            scaled::call as extern "C" fn(*mut IoBlock, f64, i64) -> f64 as *const ()
+        );
+        let mut io = IoBlock::empty();
+        assert_eq!(scaled::call(&mut io, 1.5, 4), 6.0);
+        assert_eq!(io.fault.code, FAULT_NONE);
+        assert_eq!(nothing::shim().ret, ShimTy::Unit);
+        assert_eq!(bad::shim().params, &[ShimTy::Int, ShimTy::Bool][..]);
+        // A panic is the fault and the neutral value, not an unwind out of `call`.
+        assert_eq!(bad::call(&mut io, 7, false), 7);
+        assert_eq!(io.fault.code, FAULT_NONE);
+        assert_eq!(bad::call(&mut io, 7, true), 0);
+        assert_eq!(io.fault.code, FAULT_SHIM_PANIC);
     }
 }
