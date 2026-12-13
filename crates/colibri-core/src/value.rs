@@ -26,9 +26,10 @@ pub use crate::iter::IterObj;
 /// `repr(C)` (RFC 2195), so `Int(i64)` and `Float(f64)` keep their payload at offset 8 and
 /// `Bool(bool)` at offset 1. This is a contract, not an accident: the native tier
 /// (`colibri-vm`, `native/`) tests tags and moves the scalar payloads of values in memory by
-/// those offsets. It is written down, and checked at build time, in [`layout`]; `colibri-vm`
-/// checks it once more at start (`native/layout.rs`, the only probe) and compiles no inline access
-/// when that finds anything else. Reordering or adding a variant, or dropping `repr(u8)`, fails
+/// those offsets, and so will code compiled ahead of time (`crate::layout`). It is written down,
+/// and checked at build time, in [`layout`]; it is checked once more at start by the only probe
+/// (`crate::probe`), and the native tier compiles no inline access when that finds anything else.
+/// Reordering or adding a variant, or dropping `repr(u8)`, fails
 /// the build or that probe, never the program.
 #[derive(Clone, Debug)]
 #[repr(u8)]
@@ -118,8 +119,9 @@ const _: () = assert!(std::mem::size_of::<Option<Value>>() == std::mem::size_of:
 /// - nothing else is promised: not the layout of an `Rc`, of a `ListObj` or of a `Vec`.
 ///
 /// The build checks all of it that a `const` can read (the scalars: every assertion below), and
-/// the tests the rest (`every_variant_has_its_declared_tag`). `colibri-vm` probes the layout
-/// again at start before native code uses it (`native/layout.rs`).
+/// the tests the rest (`every_variant_has_its_declared_tag`). The probe (`crate::probe`) reads
+/// the layout back again at start before native code uses it, and `crate::layout` before code
+/// compiled ahead of time is run against it.
 ///
 /// The contract is that of 64-bit targets, the only ones with a native tier: on wasm32 a pointer
 /// is 4 bytes, a `Value` is 16 and `Ptr`'s payload is not a word, so the module does not exist

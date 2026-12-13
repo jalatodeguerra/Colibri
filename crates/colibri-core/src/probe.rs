@@ -131,7 +131,7 @@ unsafe fn byte_at(v: &Value, off: usize) -> u8 {
 
 /// The layout, checked by building a value of each kind and reading it back through the offsets
 /// that compiled code uses. `None` when it is not the one assumed.
-pub fn probe() -> Option<Found> {
+pub(crate) fn probe() -> Option<Found> {
     if std::mem::size_of::<Value>() != contract::SIZE
         || std::mem::align_of::<Value>() != contract::ALIGN
         || std::mem::size_of::<Option<Value>>() != contract::SIZE
@@ -271,7 +271,7 @@ impl Drop for Scratch {
 /// `None`. The count is found by experiment: the offset that reads the strong count as it is
 /// changed (n, then n + 1, then n - 1, with two weak references alive, so that the weak count, whatever its
 /// encoding, is not mistaken for it); the object is where `Rc::as_ptr` says.
-pub fn probe_rc() -> Option<(i32, i32)> {
+pub(crate) fn probe_rc() -> Option<(i32, i32)> {
     let mut scratch = Scratch::default();
     let rc: Rc<ClassObj> = scratch.obj(ClassObj::one(TypeId(1), Value::Int(1)));
     let v = Value::Obj(Rc::clone(&rc));
@@ -290,8 +290,8 @@ pub fn probe_rc() -> Option<(i32, i32)> {
         // distance from the `Rc`'s word to the object (16..=64, a multiple of 8, tested above).
         // The bytes between them are the header of the `RcInner` (the two counts) that the live
         // `rc` (a count held by `v`) keeps allocated, `word` being the start of it, 8-aligned: an
-        // assumption about the standard library's `Rc`, which Miri checks at every run of
-        // `native::layout` (it refuses a read outside the allocation). They are plain integers.
+        // assumption about the standard library's `Rc`, which Miri checks at every run of the
+        // tests of `probe` (it refuses a read outside the allocation). They are plain integers.
         let read = || unsafe { word.add(off).cast::<usize>().read() };
         let five = read();
         let six = {
@@ -321,7 +321,7 @@ pub fn probe_rc() -> Option<(i32, i32)> {
 /// The layout of class objects, lists, guards and reference counts, built and read back through the
 /// offsets of the contract. `None` when anything differs: native code then keeps every access to an
 /// object or a list in the helpers.
-pub fn probe_heap(lay: &Found) -> Option<FoundHeap> {
+pub(crate) fn probe_heap(lay: &Found) -> Option<FoundHeap> {
     let (rc_strong, rc_data) = probe_rc()?;
     let heap = FoundHeap {
         tag_obj: contract::TAG_OBJ,

@@ -11,11 +11,13 @@
 //! # Where each number comes from
 //!
 //! * **Measured in the running binary.** The distance from the `Rc` pointer a `Value` holds to
-//!   the object (`rc.data`: compiled code applies it, whatever `std` does with its header) and the
-//!   position of the strong count (`rc.strong`: the probe's own finding; compiled code never
-//!   reads or writes a count), by [`probe::probe_rc`], checked against every kind of object that
-//!   has an `Rc` (a class object, a list, a guard, a buffer, an interface value); and the fat
-//!   pointer of an `Rc<str>` (`str.*`), whose field order `std` does not promise.
+//!   the object (`rc.data`: compiled code applies it, whatever `std` does with its header), by
+//!   the probe (`probe::probe_rc`), checked against every kind of object that has an `Rc` (a
+//!   class object, a list, a guard, a buffer, an interface value); and the fat pointer of an
+//!   `Rc<str>` (`str.*`), whose field order `std` does not promise. The probe also finds where
+//!   the strong count is, and the checks below use it, but it is not an entry: compiled code
+//!   never reads or writes a count (7.4.6), so a standard library that moved the counts and
+//!   kept the data where it was would run the same compiled code correctly.
 //! * **`offset_of!` and `size_of` of our own types**, of `repr(C)` types (`ClassObj`, `ListBody`,
 //!   `ListObj`, `Guard`, `BufObj`, `DynVal`), published as the constants of `value::layout`. Each
 //!   is read back from a live object before it is trusted (the probe's `check_heap`, and the
@@ -30,9 +32,12 @@
 //!
 //! # What is not in it
 //!
-//! Only what compiled code reads or writes. The borrow flags, the capacity of a list, the
-//! `released` and `hooked` flags, `storage` aside, are the Vm's, and compiled code never touches
-//! them (7.4.9), so a change to one does not refuse an object. `StructVal`, `EnumVal` and
+//! Only what compiled code reads or writes: not the reference counts, the borrow flags, the
+//! capacity of a list, the `released` and `hooked` flags of a class object, or the sizes of the
+//! objects of the Vm, which compiled code never touches (7.4.9), so a change to one does not
+//! refuse an object. The one exception is the buffer: every number that `value::layout`
+//! publishes for `BufObj` (design 3.2) is an entry, `storage` and the size included, so that the
+//! field set agreed for compiled buffers is pinned as one. `StructVal`, `EnumVal` and
 //! `TupleVal` are not compiled-code objects in phase 1 (the table says so); the `none` of an
 //! `Option[C]` is a value whose tag is `tag.enum`, and compiled code tells it from `some` (tag
 //! `tag.some_obj`) by the tag alone.
@@ -41,7 +46,9 @@
 //!
 //! A [`Layout`] is an ordered list of named numbers. The rows of the plan that add payload structs
 //! add their entries after the core's, under the prefixes below, with [`Layout::push`] on a clone
-//! of [`Layout::running`]; the hash and the comparison need no other change:
+//! of [`Layout::running`]; the hash and the comparison need no other change. `push` takes only
+//! these prefixes ([`EXTENSION_PREFIXES`]) and names of lower-case words joined by dots, so an
+//! extension can neither shadow nor imitate a core entry:
 //!
 //! * `sync.handle.*`, `sync.atomic_cell.*`, `sync.atomic_array.*`, `sync.ring.*` and
 //!   `sync.buffer_slot.*` (row 7c): `SyncHandle`, `AtomicCell`, `AtomicArray`, the `Ring` header
@@ -60,7 +67,10 @@
 //! the full list is compared as well, and it is what names the field that differs.
 //!
 //! The encoding: the number of entries as a `u32`, then for each entry the length of its name as a
-//! `u32`, the name's UTF-8 bytes and the value as a `u64`, all integers little-endian.
+//! `u32`, the name's UTF-8 bytes and the value as a `u64`, all integers little-endian. Every part
+//! has its length, so two different lists never have the same bytes, and the first entry is
+//! always `format.version`. The bytes are also what a program hash (design 7.2) takes in as the
+//! layout numbers.
 //!
 //! Like `value::layout`, this is the layout of 64-bit targets.
 
@@ -76,6 +86,13 @@ use crate::value::{DynVal, Value, layout as contract};
 /// The version of the list's meaning and encoding (the value of `format.version`).
 pub const VERSION: u64 = 1;
 
+/// The first word of the name of every entry that [`Layout::push`] adds to the core's: `io` (the
+/// `IoBlock`, row 7b) and `sync` (the payloads of `Value::Sync`, row 7c).
+pub const EXTENSION_PREFIXES: [&str; 2] = ["io", "sync"];
+
+/// The longest name an entry may have, in bytes.
+pub const MAX_NAME: usize = 64;
+
 /// The offset basis and the prime of 64-bit FNV-1a.
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -85,6 +102,7 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 pub struct Entry {
     /// A dotted lower-case name, `kind.field` (`buf.len`, `tag.int`, `rc.data`).
     pub name: String,
+    /// The number: an offset, a size, a tag, a mask or a version.
     pub value: u64,
 }
 
@@ -103,6 +121,9 @@ pub enum LayoutError {
     },
     /// An entry of this name is already in the layout.
     Duplicate(String),
+    /// [`Layout::push`] was given a name that is not lower-case words joined by dots (at most
+    /// [`MAX_NAME`] bytes), or that does not start with one of [`EXTENSION_PREFIXES`].
+    Name(String),
     /// Bytes that are not an encoded layout.
     Malformed(&'static str),
 }
@@ -122,6 +143,11 @@ impl fmt::Display for LayoutError {
                 "the layout of {what} is not what the contract says: found {found}, expected {expected}"
             ),
             LayoutError::Duplicate(name) => write!(f, "the layout already has an entry `{name}`"),
+            LayoutError::Name(name) => write!(
+                f,
+                "`{name}` is not the name of a layout extension: lower-case words joined by dots, \
+                 starting with `io.` or `sync.`"
+            ),
             LayoutError::Malformed(why) => write!(f, "not an encoded layout: {why}"),
         }
     }
@@ -187,15 +213,26 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// An empty layout, to be filled with [`Layout::push`] (a recorded one is usually made by
-    /// [`Layout::from_bytes`]).
+    /// An empty layout (a recorded one is made by [`Layout::from_bytes`], the running one by
+    /// [`Layout::running`]).
     pub fn new() -> Layout {
         Layout::default()
     }
 
-    /// Adds an entry after the others. A name that is already there is refused.
+    /// Adds an extension entry after the others: its name is lower-case words joined by dots and
+    /// starts with one of [`EXTENSION_PREFIXES`] (`io.abi`, `sync.ring.head`). A name that is
+    /// already there, or another name, is refused.
     pub fn push(&mut self, name: impl Into<String>, value: u64) -> Result<(), LayoutError> {
         let name = name.into();
+        let prefix = name.split('.').next().unwrap_or_default();
+        if !well_formed(&name) || !EXTENSION_PREFIXES.contains(&prefix) {
+            return Err(LayoutError::Name(name));
+        }
+        self.push_any(name, value)
+    }
+
+    /// Adds an entry with any name not already there: the core's own, and a recorded one.
+    fn push_any(&mut self, name: String, value: u64) -> Result<(), LayoutError> {
         if self.get(&name).is_some() {
             return Err(LayoutError::Duplicate(name));
         }
@@ -235,8 +272,6 @@ impl Layout {
         })?;
         let rc_data =
             u64::try_from(heap.rc_data).map_err(|_| LayoutError::Unsupported { what: "an Rc" })?;
-        let rc_strong = u64::try_from(heap.rc_strong)
-            .map_err(|_| LayoutError::Unsupported { what: "an Rc" })?;
         check_tags()?;
         check_narrow()?;
         check_rc_word_and_data(rc_data)?;
@@ -247,7 +282,8 @@ impl Layout {
 
         let mut l = Layout::new();
         let mut e = |name: &str, value: u64| {
-            l.push(name, value)
+            debug_assert!(well_formed(name), "{name}");
+            l.push_any(name.to_owned(), value)
                 .expect("the core entries have distinct names");
         };
         e("format.version", VERSION);
@@ -278,7 +314,6 @@ impl Layout {
         e("tag.buf", u64::from(contract::TAG_BUF));
 
         e("rc.data", rc_data);
-        e("rc.strong", rc_strong);
 
         e("str.ptr", str_ptr);
         e("str.len", str_len);
@@ -304,7 +339,7 @@ impl Layout {
         e("buf.storage", contract::BUF_STORAGE as u64);
         e("buf.size", contract::BUF_SIZE as u64);
         for kind in ElemKind::ALL {
-            let n = kind.name();
+            let n = elem_name(kind);
             e(&format!("buf.kind.{n}"), kind as u64);
             e(&format!("buf.stride.{n}"), kind.size() as u64);
         }
@@ -316,6 +351,8 @@ impl Layout {
 
     /// The bytes that [`Layout::hash`] is taken over (see the module documentation).
     pub fn to_bytes(&self) -> Vec<u8> {
+        // Neither cast truncates: a name is at most `MAX_NAME` bytes (a recorded one at most what
+        // a `u32` says), and a list of 2^32 entries would not fit in memory as `Entry`s.
         let mut out = Vec::new();
         out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
         for e in &self.entries {
@@ -327,7 +364,9 @@ impl Layout {
     }
 
     /// The layout that [`Layout::to_bytes`] encoded (how the build's numbers are read back from
-    /// the object).
+    /// the object). Bytes that are not one are an error, never a panic; names are taken as they
+    /// are (only distinct and UTF-8), so that an entry this runtime does not know is named by
+    /// [`Layout::compare`] rather than refused here.
     pub fn from_bytes(bytes: &[u8]) -> Result<Layout, LayoutError> {
         fn take<'a>(b: &mut &'a [u8], n: usize) -> Result<&'a [u8], LayoutError> {
             if b.len() < n {
@@ -344,6 +383,9 @@ impl Layout {
         let mut rest = bytes;
         let count = take_u32(&mut rest)?;
         let mut l = Layout::new();
+        // Distinct names through a set: `push_any`'s own lookup is linear, and the bytes may say
+        // anything.
+        let mut seen = std::collections::HashSet::new();
         for _ in 0..count {
             let n = take_u32(&mut rest)? as usize;
             let name = std::str::from_utf8(take(&mut rest, n)?)
@@ -352,7 +394,13 @@ impl Layout {
             let value = u64::from_le_bytes([
                 raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
             ]);
-            l.push(name, value)?;
+            if !seen.insert(name) {
+                return Err(LayoutError::Duplicate(name.to_owned()));
+            }
+            l.entries.push(Entry {
+                name: name.to_owned(),
+                value,
+            });
         }
         if !rest.is_empty() {
             return Err(LayoutError::Malformed("bytes follow the last entry"));
@@ -416,6 +464,31 @@ impl Layout {
 pub fn check_recorded(recorded: &Layout, claimed_hash: u64) -> Result<(), Mismatch> {
     let running = Layout::running().map_err(Mismatch::Running)?;
     recorded.compare_with_hash(claimed_hash, running)
+}
+
+/// Lower-case ASCII words (letters, digits, `_`) joined by dots, at least two of them, at most
+/// [`MAX_NAME`] bytes.
+fn well_formed(name: &str) -> bool {
+    name.len() <= MAX_NAME
+        && name.contains('.')
+        && name.split('.').all(|w| {
+            !w.is_empty()
+                && w.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        })
+}
+
+/// The name of an element kind in the entries: fixed here, not the name a program uses
+/// (`ElemKind::name`), so that renaming a type of the language does not change the hash. A new
+/// kind must be named here (the match is exhaustive), and adds entries.
+fn elem_name(kind: ElemKind) -> &'static str {
+    match kind {
+        ElemKind::F32 => "f32",
+        ElemKind::F64 => "f64",
+        ElemKind::I32 => "i32",
+        ElemKind::I64 => "i64",
+        ElemKind::U8 => "u8",
+    }
 }
 
 fn inconsistent<T: TryInto<u64>>(what: &'static str, found: T, expected: u64) -> LayoutError {
@@ -581,15 +654,21 @@ fn measure_str(heap: &probe::FoundHeap) -> Result<(u64, u64, u64), LayoutError> 
     if !(16..=64).contains(&data) || data % 8 != 0 {
         return Err(LayoutError::Unsupported { what: "a string" });
     }
+    // The count must be a whole aligned word of that header before it is read.
+    let strong_at = usize::try_from(heap.rc_strong)
+        .ok()
+        .filter(|&s| s % 8 == 0 && s + 8 <= data)
+        .ok_or(LayoutError::Unsupported { what: "a string" })?;
     // The pointer is the `Rc`'s box: its strong count is where the probe found it, and it is
     // 2 (`rc` and `v`).
     // SAFETY: the word at `ptr_off` of a live `Str` is the pointer to the `Rc`'s box (the
-    // distance to the bytes was just checked to be that of a header); the strong count is
-    // 8-aligned inside it, at the offset the probe measured (`rc_strong`, below the header), and
-    // `rc` and `v` keep the box alive.
+    // distance to the bytes was just checked to be that of a header: `data` bytes, 16 to 64,
+    // a multiple of 8, the box being 8-aligned); the strong count is read at `strong_at`, an
+    // aligned word inside that header (checked just above), an initialised count of the live box
+    // that `rc` and `v` keep allocated.
     let strong = unsafe {
         let boxed = read_at::<*const u8>(std::ptr::from_ref(&v).cast::<u8>(), ptr_off as i32);
-        read_at::<usize>(boxed, heap.rc_strong)
+        read_at::<usize>(boxed, strong_at as i32)
     };
     if strong != Rc::strong_count(&rc) {
         return Err(inconsistent(
@@ -719,17 +798,26 @@ fn check_dyn(heap: &probe::FoundHeap) -> Result<(), LayoutError> {
 /// idle list has none of it.
 fn check_guard_frozen(heap: &probe::FoundHeap) -> Result<(), LayoutError> {
     let list = ListObj::new(vec![Value::Int(1)]);
-    let read = || {
-        // SAFETY: `list` is alive and holds its guard; the guard's `Rc` is the word at `LIST_GUARD`
-        // of the object (an initialised pointer, the contract's `offset_of!`), the guard is
-        // `rc_data` bytes on from it (the distance `check_rc_word_and_data` found for guards), and
-        // its first word is a `u32` at `guard_held`, an offset the probe verified.
-        unsafe {
-            let l = Rc::as_ptr(&list).cast::<u8>();
-            let gw = read_at::<*const u8>(l, contract::LIST_GUARD as i32);
-            read_at::<u32>(gw.wrapping_offset(heap.rc_data as isize), heap.guard_held)
-        }
+    let guard = std::ptr::from_ref(list.guard()).cast::<u8>();
+    // SAFETY: `list` is alive; its `Rc<Guard>` is the word at `LIST_GUARD` of the object (an
+    // initialised pointer, the contract's `offset_of!`), only read here, not followed.
+    let gw = unsafe {
+        read_at::<*const u8>(Rc::as_ptr(&list).cast::<u8>(), contract::LIST_GUARD as i32)
     };
+    let g = gw.wrapping_offset(heap.rc_data as isize);
+    if !std::ptr::eq(g, guard) {
+        return Err(LayoutError::Unsupported { what: "a guard" });
+    }
+    // Only a `u32` field of the guard is read: the rest of it may hold uninitialised bytes (the
+    // length of a `None` place name).
+    let held = usize::try_from(heap.guard_held).ok();
+    if held != Some(contract::GUARD_ITERATIONS) && held != Some(contract::GUARD_PLACES) {
+        return Err(LayoutError::Unsupported { what: "a guard" });
+    }
+    // SAFETY: `g` is the live guard of `list` (checked just above against `list.guard()`), and
+    // `guard_held` is the offset of one of its two `u32` fields (checked too, `offset_of!`):
+    // initialised and aligned.
+    let read = || unsafe { read_at::<u32>(g, heap.guard_held) };
     let idle = read();
     list.freeze();
     // Freezing sets the bit and counts one hold that is never released: the other bits are the
@@ -802,17 +890,26 @@ mod tests {
             entry(l, "value.align"),
             std::mem::align_of::<Value>() as u64
         );
-        for kind in ElemKind::ALL {
-            assert_eq!(entry(l, &format!("buf.kind.{}", kind.name())), kind as u64);
-            assert_eq!(
-                entry(l, &format!("buf.stride.{}", kind.name())),
-                kind.size() as u64
-            );
+        for (name, kind, stride) in [
+            ("f32", ElemKind::F32, 4),
+            ("f64", ElemKind::F64, 8),
+            ("i32", ElemKind::I32, 4),
+            ("i64", ElemKind::I64, 8),
+            ("u8", ElemKind::U8, 1),
+        ] {
+            assert_eq!(entry(l, &format!("buf.kind.{name}")), kind as u64);
+            assert_eq!(entry(l, &format!("buf.stride.{name}")), stride);
         }
-        // The `Rc`: measured by the probe, and again here from a value and `Rc::as_ptr`.
-        let (strong, data) = probe::probe_rc().expect("the Rc layout");
-        assert_eq!(entry(l, "rc.strong"), strong as u64);
+        let kinds = l
+            .entries()
+            .iter()
+            .filter(|e| e.name.starts_with("buf.kind."));
+        assert_eq!(kinds.count(), ElemKind::ALL.len());
+        // The `Rc`: measured by the probe, and again here from a value and `Rc::as_ptr`. Its
+        // counts are not in the contract.
+        let (_, data) = probe::probe_rc().expect("the Rc layout");
         assert_eq!(entry(l, "rc.data"), data as u64);
+        assert!(l.entries().iter().all(|e| !e.name.contains("strong")));
         let rc = Rc::new(DynVal {
             impl_id: 0,
             val: Value::Unit,
@@ -874,9 +971,18 @@ mod tests {
     /// recorded layout unreadable: bump `VERSION` and say so in the PR, do not edit the number.
     #[test]
     fn the_encoding_and_the_hash_function_are_fixed() {
-        let mut l = Layout::new();
-        l.push("a", 1).unwrap();
-        l.push("b.c", 0x0102_0304_0506_0708).unwrap();
+        let l = Layout {
+            entries: vec![
+                Entry {
+                    name: "a".into(),
+                    value: 1,
+                },
+                Entry {
+                    name: "b.c".into(),
+                    value: 0x0102_0304_0506_0708,
+                },
+            ],
+        };
         let bytes = [
             2, 0, 0, 0, // two entries
             1, 0, 0, 0, b'a', 1, 0, 0, 0, 0, 0, 0, 0, // "a" = 1
@@ -904,9 +1010,10 @@ mod tests {
     /// a new core entry is a change of the contract). Then compiled code built before is refused,
     /// which is the point. Update `GOLDEN`, and `GOLDEN_ENTRIES`, in the same commit as the change,
     /// and say why in its message. It does not depend on the platform or the compiler version: a
-    /// change of this number between two machines is a layout that differs.
-    const GOLDEN: u64 = 0x5237_c0f4_7963_81d8;
-    const GOLDEN_ENTRIES: usize = 59;
+    /// change of this number between two machines is a layout that differs. (The value below was
+    /// also computed from the failure message's list by an FNV-1a written apart from this code.)
+    const GOLDEN: u64 = 0x7b49_871d_0788_aa2a;
+    const GOLDEN_ENTRIES: usize = 58;
 
     #[test]
     fn the_hash_of_the_running_layout_is_the_pinned_one() {
@@ -1047,11 +1154,14 @@ mod tests {
         assert_eq!(Layout::measure().unwrap(), *running());
         let l = running();
         let mut names: Vec<&str> = l.entries().iter().map(|e| e.name.as_str()).collect();
-        assert!(names.iter().all(|n| {
-            n.contains('.')
-                && n.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b == b'.' || b == b'_' || b.is_ascii_digit())
-        }));
+        assert!(names.iter().all(|n| well_formed(n)), "{names:?}");
+        assert_eq!(names[0], "format.version");
+        // None of them is an extension's.
+        assert!(
+            names
+                .iter()
+                .all(|n| !EXTENSION_PREFIXES.contains(&n.split('.').next().unwrap()))
+        );
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), l.entries().len());
@@ -1103,5 +1213,79 @@ mod tests {
                 expected: 24
             })
         );
+    }
+
+    /// `push` adds only extension entries (`io.*`, `sync.*`) with well-formed names: an extension
+    /// cannot add or shadow a core entry, and a name the encoding would carry badly is refused.
+    #[test]
+    fn push_takes_only_extension_names() {
+        let mut l = running().clone();
+        assert_eq!(l.push("io.abi", 1), Ok(()));
+        assert_eq!(l.push("sync.ring.head", 16), Ok(()));
+        assert_eq!(l.push("sync.atomic_cell.bits", 0), Ok(()));
+        for bad in [
+            "rc.data",
+            "rc.strong",
+            "buf.len2",
+            "io",
+            "io.",
+            ".io.abi",
+            "io..abi",
+            "IO.abi",
+            "io.Abi",
+            "io.a-b",
+            "io.a b",
+            "ioo.abi",
+            "",
+        ] {
+            assert_eq!(
+                l.push(bad, 1),
+                Err(LayoutError::Name(bad.to_owned())),
+                "{bad}"
+            );
+        }
+        let long = format!("io.{}", "a".repeat(MAX_NAME - 2));
+        assert_eq!(l.push(long.clone(), 1), Err(LayoutError::Name(long)));
+        let longest = format!("io.{}", "a".repeat(MAX_NAME - 3));
+        assert_eq!(l.push(longest, 1), Ok(()));
+        assert_eq!(
+            l.push("io.abi", 2),
+            Err(LayoutError::Duplicate("io.abi".into()))
+        );
+        assert_eq!(l.get("io.abi"), Some(1));
+        assert!(
+            LayoutError::Name("x".into())
+                .to_string()
+                .contains("`io.` or `sync.`")
+        );
+    }
+
+    /// The read-back checks of strings and guards refuse an offset they cannot read safely
+    /// before reading it (Miri runs this test: a read past the header of the string's `Rc`, or
+    /// into the place name of the guard, would be reported).
+    #[test]
+    fn unsafe_offsets_are_refused_before_they_are_read() {
+        let heap = probe::get().and_then(|f| f.heap).expect("the heap layout");
+        for rc_strong in [-8, 4, 16, 24, 64] {
+            assert_eq!(
+                measure_str(&probe::FoundHeap { rc_strong, ..heap }),
+                Err(LayoutError::Unsupported { what: "a string" }),
+                "{rc_strong}"
+            );
+        }
+        for guard_held in [-4, 2, 8, 16, 24] {
+            assert_eq!(
+                check_guard_frozen(&probe::FoundHeap { guard_held, ..heap }),
+                Err(LayoutError::Unsupported { what: "a guard" }),
+                "{guard_held}"
+            );
+        }
+        for rc_data in [0, 8, 24, -16] {
+            assert_eq!(
+                check_guard_frozen(&probe::FoundHeap { rc_data, ..heap }),
+                Err(LayoutError::Unsupported { what: "a guard" }),
+                "{rc_data}"
+            );
+        }
     }
 }
