@@ -61,7 +61,12 @@ pub(super) fn kind_of(p: &Program, ty: &Ty) -> Result<Kind, String> {
         Ty::Unit => Kind::Unit,
         Ty::Adt(id, args) if args.is_empty() => match &p.types[id.0 as usize].kind {
             TypeDefKind::Class { .. } => Kind::Obj(*id),
-            _ => return Err(format!("no compiled form for the type {}", ty.render(&p.types))),
+            _ => {
+                return Err(format!(
+                    "no compiled form for the type {}",
+                    ty.render(&p.types)
+                ));
+            }
         },
         Ty::List(inner) => Kind::List(Box::new(kind_of(p, inner)?)),
         other => {
@@ -187,16 +192,22 @@ impl<'a> FnInfo<'a> {
             return Err(refuse("a host function has no compiled form".into()));
         }
         if def.type_params > 0 {
-            return Err(refuse("a generic function (no `Bound` calls or generic code in phase 1)".into()));
+            return Err(refuse(
+                "a generic function (no `Bound` calls or generic code in phase 1)".into(),
+            ));
         }
         if def.body.mutates_self {
-            return Err(refuse("a `mut self` method (the receiver is handed back)".into()));
+            return Err(refuse(
+                "a `mut self` method (the receiver is handed back)".into(),
+            ));
         }
         if !def.body.captures.is_empty() {
             return Err(refuse("a closure body".into()));
         }
         if !chunk.defers.is_empty() {
-            return Err(refuse("`defer` (not yet supported by the compiler, since M2)".into()));
+            return Err(refuse(
+                "`defer` (not yet supported by the compiler, since M2)".into(),
+            ));
         }
         let mut params = Vec::new();
         for (i, p) in def.sig.params.iter().enumerate() {
@@ -228,7 +239,10 @@ impl<'a> FnInfo<'a> {
             fn_id: self.id,
             line: self.lines.get(pc).copied().unwrap_or(0),
             pc,
-            op: self.code.get(pc).map_or_else(|| "end".to_string(), |o| format!("{o:?}")),
+            op: self
+                .code
+                .get(pc)
+                .map_or_else(|| "end".to_string(), |o| format!("{o:?}")),
             reason,
         }
     }
@@ -250,7 +264,10 @@ impl<'a> FnInfo<'a> {
         match self.site_after(pc)? {
             Site::Place(ps) => match (&ps.anchor, ps.path.is_empty()) {
                 (AnchorKind::Field(i), true) => Ok(usize::from(*i)),
-                _ => Err(format!("a place that is not a field of a class ({:?})", ps.anchor)),
+                _ => Err(format!(
+                    "a place that is not a field of a class ({:?})",
+                    ps.anchor
+                )),
             },
             _ => Err("a place instruction without a place site".into()),
         }
@@ -278,7 +295,9 @@ impl<'a> FnInfo<'a> {
         match self.chunk.sites.get(usize::from(site)) {
             Some(Site::Call(f)) => Ok(*f),
             Some(Site::Host(..)) => Err("a call of a host function (no realtime shim yet)".into()),
-            Some(other) => Err(format!("a call that is not a direct call of a function: {other:?}")),
+            Some(other) => Err(format!(
+                "a call that is not a direct call of a function: {other:?}"
+            )),
             None => Err("site out of range".into()),
         }
     }
@@ -330,7 +349,11 @@ impl<'a> FnInfo<'a> {
                 Some(CoValue::Int(_)) => defs.push((d, Int)),
                 Some(CoValue::Float(_)) => defs.push((d, Float)),
                 Some(CoValue::Bool(_)) => defs.push((d, Bool)),
-                Some(other) => return Err(format!("a constant of a kind with no compiled form: {other:?}")),
+                Some(other) => {
+                    return Err(format!(
+                        "a constant of a kind with no compiled form: {other:?}"
+                    ));
+                }
                 None => return Err("constant out of range".into()),
             },
             Op::Copy { d, s } => defs.push((d, rd(st, s)?.clone())),
@@ -344,7 +367,9 @@ impl<'a> FnInfo<'a> {
                 defs.push((s, Unit));
                 defs.push((l, k));
             }
-            Op::AddI { d, a, b } | Op::SubI { d, a, b } | Op::MulI { d, a, b } => bin!(d, a, b, Int, Int),
+            Op::AddI { d, a, b } | Op::SubI { d, a, b } | Op::MulI { d, a, b } => {
+                bin!(d, a, b, Int, Int)
+            }
             Op::DivI { d, a, b } | Op::RemI { d, a, b } => bin!(d, a, b, Int, Int),
             Op::AddIK { d, a, .. }
             | Op::MulIK { d, a, .. }
@@ -358,17 +383,26 @@ impl<'a> FnInfo<'a> {
                 need(st, a, &Int)?;
                 defs.push((d, Bool));
             }
-            Op::LtI { d, a, b } | Op::LeI { d, a, b } | Op::EqI { d, a, b } | Op::NeI { d, a, b } => {
+            Op::LtI { d, a, b }
+            | Op::LeI { d, a, b }
+            | Op::EqI { d, a, b }
+            | Op::NeI { d, a, b } => {
                 bin!(d, a, b, Int, Bool)
             }
-            Op::AddF { d, a, b } | Op::SubF { d, a, b } | Op::MulF { d, a, b } | Op::DivF { d, a, b } => {
+            Op::AddF { d, a, b }
+            | Op::SubF { d, a, b }
+            | Op::MulF { d, a, b }
+            | Op::DivF { d, a, b } => {
                 bin!(d, a, b, Float, Float)
             }
             Op::NegF { d, a } => {
                 need(st, a, &Float)?;
                 defs.push((d, Float));
             }
-            Op::LtF { d, a, b } | Op::LeF { d, a, b } | Op::EqF { d, a, b } | Op::NeF { d, a, b } => {
+            Op::LtF { d, a, b }
+            | Op::LeF { d, a, b }
+            | Op::EqF { d, a, b }
+            | Op::NeF { d, a, b } => {
                 bin!(d, a, b, Float, Bool)
             }
             Op::Not { d, a } => {
@@ -431,7 +465,8 @@ impl<'a> FnInfo<'a> {
                     return Err(format!("a call of the host function {}", callee.name));
                 }
                 for (k, pty) in callee.sig.params.iter().enumerate() {
-                    let want = kind_of(self.prog, pty).map_err(|e| format!("{}: {e}", callee.name))?;
+                    let want =
+                        kind_of(self.prog, pty).map_err(|e| format!("{}: {e}", callee.name))?;
                     let got = rd(st, base + k as u16)?;
                     if *got != want {
                         return Err(format!(
@@ -467,7 +502,9 @@ impl<'a> FnInfo<'a> {
                 need(st, i, &Int)?;
                 let el = Self::element(st, l)?;
                 if !matches!(el, Int | Float | Bool) {
-                    return Err(format!("a write of {el} into a list (a reference write may free)"));
+                    return Err(format!(
+                        "a write of {el} into a list (a reference write may free)"
+                    ));
                 }
                 need(st, v, &el)?;
                 defs.push((v, Unit));
@@ -493,7 +530,9 @@ impl<'a> FnInfo<'a> {
                 };
                 let want = field_kind(self.prog, *t, idx)?;
                 if !matches!(want, Int | Float | Bool) {
-                    return Err(format!("a write of a {want} field (a reference write may free)"));
+                    return Err(format!(
+                        "a write of a {want} field (a reference write may free)"
+                    ));
                 }
                 need(st, v, &want)?;
                 defs.push((v, Unit));

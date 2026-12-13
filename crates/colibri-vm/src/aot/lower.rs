@@ -14,19 +14,19 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::types::{F64, I8, I32, I64};
-use cranelift_codegen::ir::{Block, FuncRef, InstBuilder, MemFlagsData, Type, Value};
-use cranelift_frontend::{FunctionBuilder, Variable};
 use colibri_check::hir::{CmpOp, FnId, Lit, TypeDefKind};
 use colibri_check::types::TypeId;
 use colibri_core::value::Value as CoValue;
 use colibri_rt_abi::{
     FAULT_BOUNDS, FAULT_DIV_ZERO, FAULT_FROZEN_WRITE, FAULT_HELD_LIST, FAULT_OVERFLOW, FAULT_PANIC,
 };
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::types::{F64, I8, I32, I64};
+use cranelift_codegen::ir::{Block, FuncRef, InstBuilder, MemFlagsData, Type, Value};
+use cranelift_frontend::{FunctionBuilder, Variable};
 
 use super::contract::Contract;
-use super::kinds::{Eff, FnInfo, Kind, Reg, Refusal, Slot};
+use super::kinds::{Eff, FnInfo, Kind, Refusal, Reg, Slot};
 use crate::bytecode::Op;
 
 /// The Cranelift type of a value of `k`, `None` for `()`.
@@ -163,7 +163,8 @@ impl<'a, 'b> Em<'a, 'b> {
                 self.b.ins().return_(&[z]);
             }
         }
-        let blocks: Vec<((u32, u32), Block)> = self.fault_blocks.iter().map(|(k, v)| (*k, *v)).collect();
+        let blocks: Vec<((u32, u32), Block)> =
+            self.fault_blocks.iter().map(|(k, v)| (*k, *v)).collect();
         for ((code, line), blk) in blocks {
             self.b.switch_to_block(blk);
             let aux = self.b.block_params(blk)[0];
@@ -171,11 +172,19 @@ impl<'a, 'b> Em<'a, 'b> {
             let fn_id = self.b.ins().iconst(I32, i64::from(self.an.id.0));
             let line_v = self.b.ins().iconst(I32, i64::from(line));
             let code_v = self.b.ins().iconst(I32, i64::from(code));
-            self.b.ins().store(flags(), fn_id, self.io, ct.io_fault + ct.io_fault_fn_id);
-            self.b.ins().store(flags(), line_v, self.io, ct.io_fault + ct.io_fault_line);
-            self.b.ins().store(flags(), aux, self.io, ct.io_fault + ct.io_fault_aux);
+            self.b
+                .ins()
+                .store(flags(), fn_id, self.io, ct.io_fault + ct.io_fault_fn_id);
+            self.b
+                .ins()
+                .store(flags(), line_v, self.io, ct.io_fault + ct.io_fault_line);
+            self.b
+                .ins()
+                .store(flags(), aux, self.io, ct.io_fault + ct.io_fault_aux);
             // The code last: it is what the callers test.
-            self.b.ins().store(flags(), code_v, self.io, ct.io_fault + ct.io_fault_code);
+            self.b
+                .ins()
+                .store(flags(), code_v, self.io, ct.io_fault + ct.io_fault_code);
             self.b.ins().jump(self.fault_ret, &[]);
         }
         self.fault_blocks.keys().map(|(_, line)| *line).collect()
@@ -192,7 +201,10 @@ impl<'a, 'b> Em<'a, 'b> {
         if ct.fields_inline(fields.len()) {
             (o, ct.class_fields + idx as i32 * ct.value_size)
         } else {
-            let block = self.b.ins().load(I64, flags().with_readonly(true), o, ct.class_fields);
+            let block = self
+                .b
+                .ins()
+                .load(I64, flags().with_readonly(true), o, ct.class_fields);
             (block, idx as i32 * ct.value_size)
         }
     }
@@ -226,7 +238,10 @@ impl<'a, 'b> Em<'a, 'b> {
 
     /// `index >= len` (unsigned: a negative index is out of range too) is a bounds fault.
     fn check_bounds(&mut self, ix: Value, len: Value, pc: usize) {
-        let oob = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, ix, len);
+        let oob = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, ix, len);
         let len32 = self.b.ins().ishl_imm_u(len, 32);
         let ix_low = self.b.ins().ireduce(I32, ix);
         let ix32 = self.b.ins().uextend(I64, ix_low);
@@ -239,10 +254,16 @@ impl<'a, 'b> Em<'a, 'b> {
     fn check_list_writable(&mut self, list: Value, pc: usize) {
         let ct = self.ct;
         let g = self.b.ins().load(I64, flags(), list, ct.list_guard);
-        let words = self.b.ins().load(I64, flags(), g, ct.rc_data + ct.guard_iterations);
+        let words = self
+            .b
+            .ins()
+            .load(I64, flags(), g, ct.rc_data + ct.guard_iterations);
         let busy = self.b.ins().icmp_imm_s(IntCC::NotEqual, words, 0);
         let bits = self.b.ins().ireduce(I32, words);
-        let masked = self.b.ins().band_imm_u(bits, i64::from(ct.guard_frozen_mask));
+        let masked = self
+            .b
+            .ins()
+            .band_imm_u(bits, i64::from(ct.guard_frozen_mask));
         let frozen = self.b.ins().icmp_imm_s(IntCC::NotEqual, masked, 0);
         let fz = self.fault_block(FAULT_FROZEN_WRITE, self.an.lines[pc]);
         let held = self.fault_block(FAULT_HELD_LIST, self.an.lines[pc]);
@@ -251,7 +272,9 @@ impl<'a, 'b> Em<'a, 'b> {
         self.b.set_cold_block(cold);
         self.b.ins().brif(busy, cold, &[], cont, &[]);
         self.b.switch_to_block(cold);
-        self.b.ins().brif(frozen, fz, &[zero.into()], held, &[zero.into()]);
+        self.b
+            .ins()
+            .brif(frozen, fz, &[zero.into()], held, &[zero.into()]);
         self.b.switch_to_block(cont);
     }
 
@@ -523,26 +546,53 @@ impl<'a, 'b> Em<'a, 'b> {
                 return Ok(true);
             }
             Op::JmpNotLtI { a, b, off } => jmp_not!(self.get(st, b), a, IntCC::SignedLessThan, off),
-            Op::JmpNotLeI { a, b, off } => jmp_not!(self.get(st, b), a, IntCC::SignedLessThanOrEqual, off),
+            Op::JmpNotLeI { a, b, off } => {
+                jmp_not!(self.get(st, b), a, IntCC::SignedLessThanOrEqual, off)
+            }
             Op::JmpNotEqI { a, b, off } => jmp_not!(self.get(st, b), a, IntCC::Equal, off),
             Op::JmpNotNeI { a, b, off } => jmp_not!(self.get(st, b), a, IntCC::NotEqual, off),
             Op::JmpNotLtIK { a, k, off } => {
-                jmp_not!(self.b.ins().iconst(I64, i64::from(k)), a, IntCC::SignedLessThan, off)
+                jmp_not!(
+                    self.b.ins().iconst(I64, i64::from(k)),
+                    a,
+                    IntCC::SignedLessThan,
+                    off
+                )
             }
             Op::JmpNotLeIK { a, k, off } => {
-                jmp_not!(self.b.ins().iconst(I64, i64::from(k)), a, IntCC::SignedLessThanOrEqual, off)
+                jmp_not!(
+                    self.b.ins().iconst(I64, i64::from(k)),
+                    a,
+                    IntCC::SignedLessThanOrEqual,
+                    off
+                )
             }
             Op::JmpNotGtIK { a, k, off } => {
-                jmp_not!(self.b.ins().iconst(I64, i64::from(k)), a, IntCC::SignedGreaterThan, off)
+                jmp_not!(
+                    self.b.ins().iconst(I64, i64::from(k)),
+                    a,
+                    IntCC::SignedGreaterThan,
+                    off
+                )
             }
             Op::JmpNotGeIK { a, k, off } => {
-                jmp_not!(self.b.ins().iconst(I64, i64::from(k)), a, IntCC::SignedGreaterThanOrEqual, off)
+                jmp_not!(
+                    self.b.ins().iconst(I64, i64::from(k)),
+                    a,
+                    IntCC::SignedGreaterThanOrEqual,
+                    off
+                )
             }
             Op::JmpNotEqIK { a, k, off } => {
                 jmp_not!(self.b.ins().iconst(I64, i64::from(k)), a, IntCC::Equal, off)
             }
             Op::JmpNotNeIK { a, k, off } => {
-                jmp_not!(self.b.ins().iconst(I64, i64::from(k)), a, IntCC::NotEqual, off)
+                jmp_not!(
+                    self.b.ins().iconst(I64, i64::from(k)),
+                    a,
+                    IntCC::NotEqual,
+                    off
+                )
             }
             Op::ForRangeNext { i, end, off, .. } => {
                 // `i < end` held before the step, so `i + 1` cannot overflow.
@@ -611,7 +661,10 @@ impl<'a, 'b> Em<'a, 'b> {
                     self.set(d, &eff.defs[0].1, *v);
                 }
                 let ct = self.ct;
-                let code = self.b.ins().load(I32, flags(), self.io, ct.io_fault + ct.io_fault_code);
+                let code = self
+                    .b
+                    .ins()
+                    .load(I32, flags(), self.io, ct.io_fault + ct.io_fault_code);
                 let cont = self.b.create_block();
                 self.b.ins().brif(code, self.fault_ret, &[], cont, &[]);
                 self.b.switch_to_block(cont);

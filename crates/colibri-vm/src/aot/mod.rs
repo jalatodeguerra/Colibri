@@ -42,8 +42,8 @@ use colibri_check::hir::{FnId, Program};
 use colibri_syntax::Span;
 
 pub use contract::{Contract, contract_layout};
-pub use kinds::Refusal;
 use kinds::FnInfo;
+pub use kinds::Refusal;
 
 use crate::compile::{CompileEnv, compile_body};
 
