@@ -2487,6 +2487,40 @@ fn compiled_math_and_shims_name_no_symbol_but_the_functions_of_the_module() {
     assert_eq!(h.compiled.functions.len(), 1);
 }
 
+/// The functions of `math` the compiler lowers (design 7.4.5): the list `colibri-std` pins as the
+/// realtime ones of the module, and the names `host::MathHost` knows.
+#[test]
+fn the_math_host_functions_the_compiler_lowers_are_the_pinned_twenty_one() {
+    let want = [
+        "sqrt",
+        "floor",
+        "ceil",
+        "round",
+        "fract",
+        "radians",
+        "degrees",
+        "signf",
+        "log",
+        "lerp",
+        "is_nan",
+        "is_finite",
+        "clampf",
+        "min",
+        "max",
+        "clamp",
+        "abs",
+        "sign",
+        "floor_div",
+        "floor_mod",
+        "gcd",
+    ];
+    assert_eq!(super::MATH_HOST_FNS, want);
+    for name in want {
+        assert!(super::host::MathHost::from_name(name).is_some(), "{name}");
+    }
+    assert_eq!(super::host::MathHost::ALL.len(), want.len());
+}
+
 /// Every M1 row is either lowered by this part, with the differential test of this file that
 /// runs its form (named here, and checked to exist), or waits for a later row of the plan. A new
 /// M1 row, or one that moves, fails here until it is placed.
@@ -2520,6 +2554,34 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
             "row_return_early_and_calls_between_compiled_functions",
         ),
         ("call_of_a_class_method", "row_call_of_a_class_method"),
+        (
+            "num_method_wrapping",
+            "int_methods_and_their_faults_are_the_interpreters",
+        ),
+        (
+            "num_method_int_abs_min_max",
+            "int_methods_and_their_faults_are_the_interpreters",
+        ),
+        (
+            "num_method_float_clamp",
+            "float_methods_are_the_interpreters_bit_for_bit",
+        ),
+        (
+            "num_method_float_sqrt_floor",
+            "float_methods_are_the_interpreters_bit_for_bit",
+        ),
+        (
+            "math_ops_unary",
+            "every_math_op_is_the_libm_function_bit_for_bit",
+        ),
+        (
+            "math_ops_binary",
+            "every_math_op_is_the_libm_function_bit_for_bit",
+        ),
+        (
+            "call_host_function_scalar",
+            "a_realtime_host_function_is_a_call_through_the_table_with_the_interpreters_result",
+        ),
     ];
     let this_file = include_str!("tests.rs");
     for (row, test) in covered {
@@ -2530,23 +2592,17 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
         );
     }
     let waits = [
-        // 7 part 2 and 9: the const table, `Convert`, `NumMethod`, `Math`, `assert`, `panic`.
+        // 7 part 2 and 9: the const table, `Convert`, the rest of `NumMethod`, `assert`, `panic`.
         "let_of_a_reference_type",
         "convert_int_to_float",
         "convert_float_to_int",
-        "num_method_wrapping",
-        "num_method_int_abs_min_max",
-        "num_method_float_clamp",
-        "num_method_float_sqrt_floor",
-        "math_ops_unary",
-        "math_ops_binary",
+        // `math` host functions: `colibri-std/tests/math_compiled.rs` (the compiler lowers them by
+        // name, which only the runtime's program has).
         "math_module_functions",
         "math_module_functions_that_check_their_arguments",
         "panic_with_a_literal_not_taken",
         "assert_with_a_literal_message",
         "f32_widens_to_float",
-        // 7b: host functions through the `RtTable`.
-        "call_host_function_scalar",
         // 8: buffers and slices.
         "buffer_index_read_write_len",
         "buffer_narrow_element_types",
