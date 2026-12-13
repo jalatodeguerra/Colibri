@@ -14,8 +14,11 @@
 //!   (a write checks the guard).
 //! * [`compile`] is generic over `cranelift_module::Module`. The tests use an in-process JIT
 //!   module; the row that emits objects (11) passes an object module to the same function, and
-//!   what its gate checks is that the module declares no import ([`Compiled::imports`] is empty
-//!   here: nothing is declared but the compiled functions).
+//!   what its gate checks is that the object has no undefined symbol (`compile` declares nothing
+//!   but the compiled functions).
+//! * [`compile`] also refuses a cycle in the call graph (the stack bound of 7.4.8 needs an
+//!   acyclic one), and an `Unsupported` instruction that the analysis reaches is a refusal too:
+//!   nothing of the subset compiles to a run-time stand-in for a form it does not have.
 //!
 //! Not yet (later rows): the loop budget (9), buffers and slices (8), `Convert`, `NumMethod` and
 //! the math ops (9), the `RtTable` and host shims (7b), `Dyn` calls, `defer`, `f32` and the narrow
@@ -121,6 +124,66 @@ fn signature(module: &dyn Module, an: &FnInfo) -> Signature {
     sig
 }
 
+/// Refuses a cycle in the call graph, mutual recursion included: the stack bound of compiled code
+/// is the deepest path through an acyclic graph (7.4.8). The `@realtime` pass refuses recursion
+/// too; this is the compiler's own check, because the bound depends on it. The refusal is at the
+/// call that closes the cycle.
+fn refuse_recursion(ans: &BTreeMap<FnId, FnInfo>) -> Result<(), Refusal> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mark {
+        /// On the path of the search.
+        Open,
+        /// Every function under it has been searched.
+        Done,
+    }
+    let callees = |f: &FnId| -> Vec<FnId> { ans[f].calls.iter().rev().copied().collect() };
+    let mut marks: HashMap<FnId, Mark> = HashMap::new();
+    for root in ans.keys() {
+        if marks.contains_key(root) {
+            continue;
+        }
+        // The path from `root`, each function with the callees it has left to search.
+        let mut path = vec![(*root, callees(root))];
+        marks.insert(*root, Mark::Open);
+        while let Some((f, rest)) = path.last_mut() {
+            let f = *f;
+            let Some(g) = rest.pop() else {
+                marks.insert(f, Mark::Done);
+                path.pop();
+                continue;
+            };
+            match marks.get(&g) {
+                Some(Mark::Done) => {}
+                Some(Mark::Open) => {
+                    let from = path
+                        .iter()
+                        .position(|(h, _)| *h == g)
+                        .expect("an open function is on the path");
+                    let cycle: Vec<&str> = path[from..]
+                        .iter()
+                        .map(|(h, _)| ans[h].name.as_str())
+                        .chain([ans[&g].name.as_str()])
+                        .collect();
+                    let an = &ans[&f];
+                    return Err(an.refusal(
+                        an.call_pc(g),
+                        format!(
+                            "recursion ({}): compiled code needs an acyclic call graph for its \
+                             stack bound",
+                            cycle.join(" -> ")
+                        ),
+                    ));
+                }
+                None => {
+                    marks.insert(g, Mark::Open);
+                    path.push((g, callees(&g)));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Compiles `roots` and everything they call into `module`.
 ///
 /// `line_of` maps a span of the program to its 1-based source line (0 for a span of no file the
@@ -152,6 +215,7 @@ pub fn compile<M: Module>(
         queue.extend(an.calls.iter().copied());
         ans.insert(f, an);
     }
+    refuse_recursion(&ans)?;
     // 2. Declare every function, so that calls can name each other.
     let mut ids: HashMap<FnId, FuncId> = HashMap::new();
     let mut functions = Vec::new();

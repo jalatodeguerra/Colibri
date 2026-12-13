@@ -40,8 +40,10 @@ pub struct Contract {
     pub list_ptr: i32,
     /// `list.guard`: the word of the list that points at its guard (an `Rc<Guard>`).
     pub list_guard: i32,
-    /// `guard.iterations`: the word (`iterations` and `places`, 8 bytes) that is zero when the
-    /// list may be written.
+    /// `guard.iterations`: the 8-byte word that is zero when the list may be written. It is the
+    /// `u32` count of iterations (with the frozen bit) in its low half and, in its high half,
+    /// the `u32` count of places (`guard.places`, checked to be 4 bytes further on; every
+    /// target of the compiler is little-endian).
     pub guard_iterations: i32,
     /// `guard.frozen_mask`: the bit of `iterations` that says the list is frozen.
     pub guard_frozen_mask: u32,
@@ -73,6 +75,13 @@ impl Contract {
                 ));
             }
         }
+        let (iterations, places) = (get("guard.iterations")?, get("guard.places")?);
+        if iterations.checked_add(4) != Some(places) {
+            return Err(format!(
+                "the guard's counters are at {iterations} and {places}: the compiler reads them \
+                 as one word, iterations first"
+            ));
+        }
         Ok(Contract {
             value_size: off("value.size")?,
             value_word: off("value.word")?,
@@ -101,8 +110,8 @@ impl Contract {
         Contract::from_layout(&contract_layout().map_err(|e| e.to_string())?)
     }
 
-    /// Where field `idx` of a class of `nfields` fields is: the base register offset is added by
-    /// the caller. `None` for the inline case means "relative to the object", `Some` for a block.
+    /// Whether an object of a class of `nfields` fields keeps them inline (from `class.fields`
+    /// of the object) or in a block (whose pointer is at `class.fields`), as `ClassObj` decides.
     pub fn fields_inline(&self, nfields: usize) -> bool {
         nfields <= self.class_inline as usize
     }

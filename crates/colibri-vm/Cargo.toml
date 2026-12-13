@@ -12,7 +12,6 @@ colibri-syntax = { version = "0.1.0", path = "../colibri-syntax" }
 colibri-check = { version = "0.1.0", path = "../colibri-check" }
 colibri-core = { version = "0.1.0", path = "../colibri-core" }
 colibri-ffi = { version = "0.1.0", path = "../colibri-ffi", optional = true }
-colibri-rt-abi = { version = "0.1.0", path = "../colibri-rt-abi", optional = true }
 
 # Native stacks for host functions that a coroutine calls (`stacks`). corosensei has no
 # wasm32 target: on the web a host function cannot suspend.
@@ -28,11 +27,14 @@ cranelift-codegen = { version = "=0.138.0", optional = true, default-features = 
 cranelift-frontend = { version = "=0.138.0", optional = true, default-features = false, features = ["std"] }
 cranelift-module = { version = "=0.138.0", optional = true, default-features = false }
 cranelift-jit = { version = "=0.138.0", optional = true, default-features = false }
+# The block that compiled real-time code and its host share (`aot`, below): on these targets only,
+# like Cranelift, so that elsewhere `aot` is accepted and builds nothing, as `native` does.
+colibri-rt-abi = { version = "0.1.0", path = "../colibri-rt-abi", optional = true }
 
 # The ahead-of-time compiler (`aot`) uses the same pinned Cranelift crates, on the same targets, so
 # that the two features share one build. The compiler is generic over `cranelift_module::Module`;
-# the tests give it an in-process JIT module (`cranelift-jit`, a dev-dependency), and the row
-# that emits objects (11) adds `cranelift-object` here.
+# the tests give it an in-process JIT module (`cranelift-jit`, a dev-dependency), and the row that
+# emits objects (11) adds `cranelift-object` here.
 [target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), target_pointer_width = "64", not(target_family = "wasm"), not(all(windows, target_arch = "aarch64")), not(all(target_os = "macos", target_arch = "x86_64"))))'.dev-dependencies]
 cranelift-jit = { version = "=0.138.0", default-features = false }
 

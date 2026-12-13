@@ -92,6 +92,15 @@ pub(super) fn line_in(sources: &SourceMap, span: Span) -> u32 {
     }
 }
 
+/// The in-process module of the tests (nothing shipped makes executable memory: the plugin links
+/// an object, design 7.2 and 7.7). It keeps `cranelift-jit`'s default memory: pages mapped
+/// read-write and made read-execute with `mprotect` (`VirtualProtect` on Windows, over a mapping
+/// created executable) once the code is written, with the instruction cache flushed on aarch64.
+/// The native tier needs a `MAP_JIT` arena on macOS (`native/jit_mac.rs`) because the `colibri`
+/// binary may run under the hardened runtime, which kills a process that makes written pages
+/// executable; a `cargo test` binary is not signed with the hardened runtime, and there the
+/// default memory runs on Apple silicon as on Linux (it is what `cranelift-jit`'s own tests
+/// use). The functions are called from one thread, after `finalize_definitions`.
 fn jit_module() -> JITModule {
     let flags = [
         ("opt_level", "speed"),
@@ -366,7 +375,9 @@ const INTS: [i64; 17] = [
     -4_611_686_018_427_387_905,
 ];
 
-const FLOATS: [f64; 14] = [
+/// With two NaNs of different payloads and signs among them: the pairs show which operand's
+/// payload an operation keeps, in both.
+const FLOATS: [f64; 16] = [
     0.0,
     -0.0,
     1.0,
@@ -378,6 +389,8 @@ const FLOATS: [f64; 14] = [
     f64::INFINITY,
     f64::NEG_INFINITY,
     f64::NAN,
+    f64::from_bits(0x7ff8_0000_0000_0001),
+    f64::from_bits(0xfff4_0000_0000_0002),
     f64::MIN_POSITIVE,
     5e-324,
     1.0 / 3.0,
@@ -461,6 +474,43 @@ fn a_layout_without_the_io_entries_or_with_other_numbers_is_refused() {
     assert!(super::Contract::running().is_ok());
 }
 
+/// `layout` with the entry `name` set to `value` (through the recorded form, as an object's
+/// numbers are read back).
+fn with_entry(
+    layout: &colibri_core::layout::Layout,
+    name: &str,
+    value: u64,
+) -> colibri_core::layout::Layout {
+    let mut l = colibri_core::layout::Layout::new();
+    for e in layout.entries() {
+        let v = if e.name == name { value } else { e.value };
+        let mut bytes = 1u32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&(e.name.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(e.name.as_bytes());
+        bytes.extend_from_slice(&v.to_le_bytes());
+        let one = colibri_core::layout::Layout::from_bytes(&bytes).unwrap();
+        let mut all = l.to_bytes();
+        let n = u32::from_le_bytes([all[0], all[1], all[2], all[3]]) + 1;
+        all[..4].copy_from_slice(&n.to_le_bytes());
+        all.extend_from_slice(&one.to_bytes()[4..]);
+        l = colibri_core::layout::Layout::from_bytes(&all).unwrap();
+    }
+    l
+}
+
+/// The list write reads the guard's two counters as one word, iterations in its low half: a
+/// layout that puts them otherwise is refused, not compiled against.
+#[test]
+fn a_guard_whose_counters_are_not_one_word_is_refused() {
+    let l = super::contract_layout().unwrap();
+    assert!(super::Contract::from_layout(&with_entry(&l, "guard.places", 4)).is_ok());
+    for places in [0, 8, 12] {
+        let err =
+            super::Contract::from_layout(&with_entry(&l, "guard.places", places)).unwrap_err();
+        assert!(err.contains("guard"), "{err}");
+    }
+}
+
 // ---- scalars and control flow: the rows of tests/realtime/alloc_rows.toml, with results ----
 
 /// `scalar_control_flow` of the table, with a trip count and two results (the row's own result
@@ -533,6 +583,29 @@ fn row(n: int) -> int {
     let mut h = Harness::new(src, &["row"]);
     assert_eq!(check_all(&mut h, "row", &trips()), 0);
     assert_eq!(h.check("row", &[Arg::Int(100)]), Outcome::Int(1251));
+}
+
+/// A `match` on a `bool` whose arms the checker finds exhaustive only with a guard in between:
+/// the analysis still sees that the last arm always matches, so the `Unsupported` after it (no
+/// arm matched), which would be a build error, is not reached.
+#[test]
+fn an_exhaustive_match_on_a_bool_with_a_guard_compiles() {
+    let src = r#"
+fn pick(b: bool, g: bool) -> int {
+    match b {
+        true if g => { return 1 }
+        false => { return 2 }
+        true => { return 3 }
+    }
+}
+"#;
+    let mut h = Harness::new(src, &["pick"]);
+    let mut seen = Vec::new();
+    for (b, g) in [(false, false), (false, true), (true, false), (true, true)] {
+        seen.push(h.check("pick", &[Arg::Bool(b), Arg::Bool(g)]));
+    }
+    let ints = [2, 2, 3, 1].map(Outcome::Int);
+    assert_eq!(seen, ints);
 }
 
 #[test]
@@ -872,22 +945,197 @@ fn a_mutating_receiver_defer_and_generics_are_refused() {
     assert!(r.reason.contains("generic"), "{r}");
 }
 
+/// The compiler refuses a cycle in the call graph itself (the `@realtime` pass does too): the
+/// static stack bound needs an acyclic graph (7.4.8). The refusal names the call that closes the
+/// cycle; a callee shared by two callers is not a cycle.
+#[test]
+fn recursion_direct_or_mutual_is_refused_and_a_shared_callee_is_not() {
+    let src =
+        "fn fact(n: int) -> int {\n    if n < 2 { return 1 }\n    return n * fact(n - 1)\n}\n";
+    let r = refusal(src, "fact");
+    assert_eq!((r.function.as_str(), r.line), ("fact", 3), "{r}");
+    assert!(r.reason.contains("recursion (fact -> fact)"), "{r}");
+    assert!(r.op.starts_with("Call"), "{r}");
+    let src = "fn even(n: int) -> bool {\n    if n == 0 { return true }\n    return odd(n - 1)\n}\n\
+               fn odd(n: int) -> bool {\n    if n == 0 { return false }\n    return even(n - 1)\n}\n\
+               fn top(n: int) -> bool { return even(n) }\n";
+    let r = refusal(src, "top");
+    assert!(r.reason.contains("recursion (even -> odd -> even)"), "{r}");
+    assert_eq!((r.function.as_str(), r.line), ("odd", 7), "{r}");
+    // A diamond: `top` calls `l` and `r`, both call `leaf`.
+    let src = r#"
+fn leaf(x: int) -> int { return x + 1 }
+fn l(x: int) -> int { return leaf(x) * 2 }
+fn r(x: int) -> int { return leaf(x) * 3 }
+fn top(x: int) -> int { return l(x) + r(x) + leaf(x) }
+"#;
+    let mut h = Harness::new(src, &["top"]);
+    assert_eq!(check_all(&mut h, "top", &ints1()), 6);
+}
+
+/// The analysis of `src`'s function `name` with its code replaced by `code` (bytecode the
+/// bytecode compiler does not make today, to show what the analysis does with it).
+fn analyse_code(
+    src: &str,
+    name: &str,
+    code: Vec<crate::bytecode::Op>,
+) -> Result<(), super::Refusal> {
+    let (program, sources) = crate::source::check_source(src).unwrap();
+    let id = program.fn_by_name(name).unwrap();
+    let env = crate::compile::CompileEnv::for_program(&program);
+    let chunk =
+        crate::compile::compile_body(&program.fns[id.0 as usize].body, Some(id), &env).unwrap();
+    let mut an =
+        super::kinds::FnInfo::new(&program, id, Rc::new(chunk), &|s| line_in(&sources, s))?;
+    an.lines = vec![0; code.len()];
+    an.code = code;
+    an.analyse()
+}
+
+/// A register that holds a value on one path into an instruction and none on another is not
+/// that value there: compiled code would read whatever its variable holds on the second path (a
+/// zero, a null pointer for a reference).
+#[test]
+fn a_register_without_a_value_on_one_path_is_refused() {
+    use crate::bytecode::Op;
+    let src = "fn f(c: bool) -> int {\n    let a = 1\n    let b = 2\n    return a + b\n}\n";
+    // r0 is `c`; r1 is written only when `c` is false.
+    let code = vec![
+        Op::JmpIf { r: 0, off: 1 },
+        Op::LoadInt { d: 1, i: 5 },
+        Op::Return { s: 1 },
+    ];
+    let r = analyse_code(src, "f", code).unwrap_err();
+    assert_eq!(r.pc, 2, "{r}");
+    assert!(r.reason.starts_with("r1 "), "{r}");
+    // The same where the path with the value reaches the read first: only the meeting of the
+    // two paths can say it.
+    let code = vec![
+        Op::JmpIf { r: 0, off: 1 },
+        Op::Jmp { off: 1 },
+        Op::LoadInt { d: 1, i: 5 },
+        Op::Return { s: 1 },
+    ];
+    let r = analyse_code(src, "f", code).unwrap_err();
+    assert_eq!(r.pc, 3, "{r}");
+    assert!(r.reason.starts_with("r1 "), "{r}");
+    // Written on both paths, it is fine.
+    let code = vec![
+        Op::JmpIf { r: 0, off: 2 },
+        Op::LoadInt { d: 1, i: 5 },
+        Op::Jmp { off: 1 },
+        Op::LoadInt { d: 1, i: 6 },
+        Op::Return { s: 1 },
+    ];
+    analyse_code(src, "f", code).unwrap();
+}
+
+/// A call's window and the registers above it are the callee's: an argument register read after
+/// the call holds nothing of the caller's.
+#[test]
+fn the_registers_of_a_call_window_hold_nothing_after_the_call() {
+    use crate::bytecode::Op;
+    let src = "fn id(a: int) -> int { return a }\nfn f(x: int) -> int { return id(x) }\n";
+    let (program, _) = crate::source::check_source(src).unwrap();
+    let id = program.fn_by_name("f").unwrap();
+    let env = crate::compile::CompileEnv::for_program(&program);
+    let chunk =
+        crate::compile::compile_body(&program.fns[id.0 as usize].body, Some(id), &env).unwrap();
+    let code: Vec<Op> = chunk.real_code().iter().map(std::cell::Cell::get).collect();
+    let call = code
+        .iter()
+        .position(|o| matches!(o, Op::Call { .. }))
+        .unwrap();
+    let Op::Call { d, base, .. } = code[call] else {
+        unreachable!()
+    };
+    // The real code returns the result; a return of the argument register is refused.
+    let mut real = code[..=call].to_vec();
+    real.push(Op::Return { s: d });
+    analyse_code(src, "f", real).unwrap();
+    let mut stale = code[..=call].to_vec();
+    stale.push(Op::Return { s: base });
+    let r = analyse_code(src, "f", stale).unwrap_err();
+    assert_eq!(r.pc, call + 1, "{r}");
+}
+
+/// `Unsupported` (what the bytecode compiler could not compile, or a `match` that no arm
+/// matched) that the analysis reaches is a build error naming the function and the form, never
+/// a fault at run time.
+#[test]
+fn a_reachable_unsupported_instruction_is_a_build_error() {
+    use crate::bytecode::Op;
+    let src = "fn f(b: bool) -> int {\n    match b {\n        true => { return 1 }\n        false => { return 2 }\n    }\n}\n";
+    let (program, sources) = crate::source::check_source(src).unwrap();
+    let id = program.fn_by_name("f").unwrap();
+    let env = crate::compile::CompileEnv::for_program(&program);
+    let chunk =
+        crate::compile::compile_body(&program.fns[id.0 as usize].body, Some(id), &env).unwrap();
+    let code: Vec<Op> = chunk.real_code().iter().map(std::cell::Cell::get).collect();
+    let unsupported = *code
+        .iter()
+        .find(|o| matches!(o, Op::Unsupported { .. }))
+        .expect("the match ends with an unsupported instruction");
+    // The function itself compiles: the end of its match is not reached.
+    let _ = (&sources, Harness::new(src, &["f"]));
+    let r = analyse_code(src, "f", vec![unsupported]).unwrap_err();
+    assert_eq!((r.function.as_str(), r.pc), ("f", 0), "{r}");
+    assert!(r.op.starts_with("Unsupported"), "{r}");
+    assert!(r.reason.contains("no `match` arm matched"), "{r}");
+}
+
+/// Values of `()` have no machine form: a `()` field or list element is read as nothing, and the
+/// index of a list of `()` is still checked.
+#[test]
+fn unit_fields_and_list_elements_are_read_as_nothing_with_bounds() {
+    let src = r#"
+class U { u: (), n: int }
+fn mk() -> U { return U { u: (), n: 3 } }
+fn units() -> List[()] { return [(), ()] }
+fn field(x: U) -> int {
+    let a = x.u
+    return x.n
+}
+fn elem(xs: List[()], i: int) -> int {
+    let b = xs[i]
+    return i
+}
+"#;
+    let mut h = Harness::new(src, &["field", "elem"]);
+    let (a, b) = (Arg::Ref(h.make("mk")), Arg::Ref(h.make("mk")));
+    assert_eq!(h.check_state("field", &a, &b, &[]), Outcome::Int(3));
+    let xs = Arg::Ref(h.make("units"));
+    let mut faults = 0;
+    for i in [0, 1, 2, -1, i64::MIN] {
+        faults += usize::from(matches!(
+            h.check("elem", &[xs.clone(), Arg::Int(i)]),
+            Outcome::Fault(_)
+        ));
+    }
+    assert_eq!(faults, 3);
+}
+
 // ---- class fields and list elements through the layout contract ----
 
 /// What the objects of a test hold, as bits: every field of an object, or every element of a
-/// list (scalars only).
+/// list, and what the objects and lists among them hold, in order (`()` is nothing). The test
+/// data has no cycles.
 fn contents(v: &CoValue) -> Vec<u64> {
-    let bits = |x: &CoValue| match x {
-        CoValue::Int(i) => *i as u64,
-        CoValue::Float(f) => f.to_bits(),
-        CoValue::Bool(b) => u64::from(*b),
-        other => panic!("not a scalar: {other:?}"),
+    let mut out = Vec::new();
+    let each = |x: &CoValue, out: &mut Vec<u64>| match x {
+        CoValue::Unit => {}
+        CoValue::Int(i) => out.push(*i as u64),
+        CoValue::Float(f) => out.push(f.to_bits()),
+        CoValue::Bool(b) => out.push(u64::from(*b)),
+        CoValue::Obj(_) | CoValue::List(_) => out.extend(contents(x)),
+        other => panic!("not a scalar, an object or a list: {other:?}"),
     };
     match v {
-        CoValue::Obj(o) => o.with_fields(|fs| fs.iter().map(bits).collect()),
-        CoValue::List(l) => l.snapshot().iter().map(bits).collect(),
+        CoValue::Obj(o) => o.with_fields(|fs| fs.iter().for_each(|x| each(x, &mut out))),
+        CoValue::List(l) => l.snapshot().iter().for_each(|x| each(x, &mut out)),
         other => panic!("not an object or a list: {other:?}"),
     }
+    out
 }
 
 impl Drop for Harness {
@@ -1092,12 +1340,20 @@ fn row_list_index_read_and_scalar_write_with_bounds() {
     for i in [0, 1, 1, 3] {
         h.check_state("flip", &a, &b, &[Arg::Int(i)]);
     }
-    // The fault names the index and the length: 7 and 4 in the two halves of `aux`.
-    let (a, b) = (h.make("floats"), h.make("floats"));
-    let _ = a;
-    let (out, io) = h.run_compiled("put", &[Arg::Ref(b), Arg::Int(7), Arg::Float(1.0)]);
-    assert!(matches!(out, Outcome::Fault(ref f) if f.code == FAULT_BOUNDS));
-    assert_eq!(io.fault.aux, (4 << 32) | 7);
+    // The fault names the length and the index in the two halves of `aux`; an index outside
+    // the `i32` range is saturated, never wrapped into one in range.
+    let b = h.make("floats");
+    for (i, low) in [
+        (7, 7),
+        (-1, 0xFFFF_FFFF),
+        (1 << 32, 0x7FFF_FFFF),
+        (i64::MAX, 0x7FFF_FFFF),
+        (i64::MIN, 0x8000_0000),
+    ] {
+        let (out, io) = h.run_compiled("put", &[Arg::Ref(b.clone()), Arg::Int(i), Arg::Float(1.0)]);
+        assert!(matches!(out, Outcome::Fault(ref f) if f.code == FAULT_BOUNDS));
+        assert_eq!(io.fault.aux, (4 << 32) | low, "{i}");
+    }
 }
 
 #[test]
@@ -1119,6 +1375,17 @@ fn a_write_to_a_held_or_frozen_list_is_a_fault_in_both() {
         matches!(got, Outcome::Fault(ref f) if f.code == FAULT_HELD_LIST),
         "{got:?}"
     );
+    // The guard is checked before the index, as `ListObj::assign` does.
+    let got = h.check_state(
+        "put",
+        &Arg::Ref(a.clone()),
+        &Arg::Ref(b.clone()),
+        &[Arg::Int(9), Arg::Float(1.0)],
+    );
+    assert!(
+        matches!(got, Outcome::Fault(ref f) if f.code == FAULT_HELD_LIST),
+        "{got:?}"
+    );
     drop((ta, tb));
     // Released: the write goes through again.
     let got = h.check_state(
@@ -1134,7 +1401,7 @@ fn a_write_to_a_held_or_frozen_list_is_a_fault_in_both() {
     let before = contents(&b);
     let got = h.check_state(
         "put",
-        &Arg::Ref(a),
+        &Arg::Ref(a.clone()),
         &Arg::Ref(b.clone()),
         &[Arg::Int(1), Arg::Float(2.0)],
     );
@@ -1142,7 +1409,76 @@ fn a_write_to_a_held_or_frozen_list_is_a_fault_in_both() {
         matches!(got, Outcome::Fault(ref f) if f.code == FAULT_FROZEN_WRITE),
         "{got:?}"
     );
+    let got = h.check_state(
+        "put",
+        &Arg::Ref(a),
+        &Arg::Ref(b.clone()),
+        &[Arg::Int(-1), Arg::Float(2.0)],
+    );
+    assert!(
+        matches!(got, Outcome::Fault(ref f) if f.code == FAULT_FROZEN_WRITE),
+        "{got:?}"
+    );
     assert_eq!(contents(&b), before);
+}
+
+/// The row's own shape: the list is a field of the processor (`let xs = h.xs`), and an object
+/// is a field of another; a reference read from a field is the address of its object, `rc.data`
+/// on from the pointer the `Value` holds. Both with the fields inline and in a block.
+#[test]
+fn row_list_index_through_a_field_and_an_object_in_a_field() {
+    let src = r#"
+class Inner { a: float, b: int }
+class Holder { xs: List[float], v: float, inner: Inner }
+class Pair { xs: List[float], inner: Inner }
+fn holder() -> Holder { return Holder { xs: [1.0, 2.0, 3.0], v: 0.0, inner: Inner { a: 0.5, b: 2 } } }
+fn pair() -> Pair { return Pair { xs: [1.0, 2.0, 3.0], inner: Inner { a: 0.5, b: 2 } } }
+fn row(h: Holder) -> float {
+    let xs = h.xs
+    let mut a = 0.0
+    let mut b = 0.5
+    for i in 0..100 {
+        xs[1] = b
+        a += xs[0] + xs[2]
+        b += 0.25
+    }
+    h.v = a
+    let inner = h.inner
+    inner.b = inner.b + 1
+    return a + inner.a
+}
+fn row_pair(p: Pair, i: int) -> float {
+    let xs = p.xs
+    xs[i] = xs[i] * 2.0
+    p.inner.a = p.inner.a + 1.0
+    return xs[i] + p.inner.a
+}
+"#;
+    let mut h = Harness::new(src, &["row", "row_pair"]);
+    let (a, b) = (h.make("holder"), h.make("holder"));
+    let got = h.check_state("row", &Arg::Ref(a.clone()), &Arg::Ref(b.clone()), &[]);
+    assert!(matches!(got, Outcome::Float(_)), "{got:?}");
+    // What the fields point at changed the same way.
+    let parts = |v: &CoValue| {
+        let CoValue::Obj(o) = v else { panic!() };
+        o.with_fields(|fs| (contents(&fs[0]), contents(&fs[2])))
+    };
+    assert_eq!(parts(&a), parts(&b));
+    assert_eq!(parts(&b).1, [0.5f64.to_bits(), 3]);
+    let (a, b) = (h.make("pair"), h.make("pair"));
+    for i in [0, 2, 3, -1] {
+        h.check_state(
+            "row_pair",
+            &Arg::Ref(a.clone()),
+            &Arg::Ref(b.clone()),
+            &[Arg::Int(i)],
+        );
+    }
+    let parts = |v: &CoValue| {
+        let CoValue::Obj(o) = v else { panic!() };
+        o.with_fields(|fs| (contents(&fs[0]), contents(&fs[1])))
+    };
+    assert_eq!(parts(&a), parts(&b));
 }
 
 // ---- the rows of the allocation table ----
@@ -1166,21 +1502,48 @@ fn m1_rows() -> Vec<String> {
     rows
 }
 
-/// Every M1 row is either lowered by this part (and has a differential test above) or waits for
-/// a later row of the plan. A new M1 row, or one that moves, fails here until it is placed.
+/// Every M1 row is either lowered by this part, with the differential test of this file that
+/// runs its form (named here, and checked to exist), or waits for a later row of the plan. A new
+/// M1 row, or one that moves, fails here until it is placed.
 #[test]
 fn every_m1_row_is_covered_or_waits_for_a_named_row() {
     let covered = [
-        "scalar_control_flow",
-        "match_bool",
-        "return_early",
-        "for_range",
-        "if_and_block_as_values_logic",
-        "class_field_read_and_scalar_write",
-        "list_index_read_and_scalar_write",
-        "call_of_a_function",
-        "call_of_a_class_method",
+        ("scalar_control_flow", "row_scalar_control_flow"),
+        ("match_bool", "row_match_on_bools_and_ints"),
+        (
+            "return_early",
+            "row_return_early_and_calls_between_compiled_functions",
+        ),
+        (
+            "for_range",
+            "row_for_range_with_a_bound_that_is_not_a_constant",
+        ),
+        (
+            "if_and_block_as_values_logic",
+            "row_if_and_block_as_values_unary_and_logic",
+        ),
+        (
+            "class_field_read_and_scalar_write",
+            "row_class_fields_read_and_scalar_write_inline_and_in_a_block",
+        ),
+        (
+            "list_index_read_and_scalar_write",
+            "row_list_index_through_a_field_and_an_object_in_a_field",
+        ),
+        (
+            "call_of_a_function",
+            "row_return_early_and_calls_between_compiled_functions",
+        ),
+        ("call_of_a_class_method", "row_call_of_a_class_method"),
     ];
+    let this_file = include_str!("tests.rs");
+    for (row, test) in covered {
+        let at = this_file.find(&format!("\nfn {test}() {{"));
+        assert!(
+            at.is_some_and(|at| this_file[..at].trim_end().ends_with("#[test]")),
+            "row {row}: no test `{test}` in this file"
+        );
+    }
     let waits = [
         // 7 part 2 and 9: the const table, `Convert`, `NumMethod`, `Math`, `assert`, `panic`.
         "let_of_a_reference_type",
@@ -1212,8 +1575,9 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
     want.sort();
     let mut have: Vec<String> = covered
         .iter()
-        .chain(&waits)
-        .map(|s| (*s).to_string())
+        .map(|(row, _)| *row)
+        .chain(waits)
+        .map(str::to_string)
         .collect();
     have.sort();
     assert_eq!(have, want);

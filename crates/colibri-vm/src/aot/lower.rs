@@ -18,7 +18,7 @@ use colibri_check::hir::{CmpOp, FnId, Lit, TypeDefKind};
 use colibri_check::types::TypeId;
 use colibri_core::value::Value as CoValue;
 use colibri_rt_abi::{
-    FAULT_BOUNDS, FAULT_DIV_ZERO, FAULT_FROZEN_WRITE, FAULT_HELD_LIST, FAULT_OVERFLOW, FAULT_PANIC,
+    FAULT_BOUNDS, FAULT_DIV_ZERO, FAULT_FROZEN_WRITE, FAULT_HELD_LIST, FAULT_OVERFLOW,
 };
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::{F64, I8, I32, I64};
@@ -43,6 +43,21 @@ fn flags() -> MemFlagsData {
     MemFlagsData::trusted()
 }
 
+/// The kind of `r` before an instruction, which the analysis checked it has.
+fn kind(st: &[Slot], r: Reg) -> &Kind {
+    st[usize::from(r)]
+        .kind()
+        .unwrap_or_else(|| unreachable!("the analysis checked that r{r} has a kind"))
+}
+
+/// The class of the object in `r`, which the analysis checked.
+fn class_of(st: &[Slot], r: Reg) -> TypeId {
+    match kind(st, r) {
+        Kind::Obj(t) => *t,
+        other => unreachable!("the analysis made r{r} an object, not {other}"),
+    }
+}
+
 /// Everything the emission of one function needs besides the builder.
 pub(super) struct Em<'a, 'b> {
     pub b: FunctionBuilder<'b>,
@@ -54,7 +69,7 @@ pub(super) struct Em<'a, 'b> {
     blocks: BTreeMap<usize, Block>,
     /// Returns a zero value: every fault block jumps to it.
     fault_ret: Block,
-    /// One cold block per fault code and line; its parameter is `aux`.
+    /// One cold block per fault code and line (see [`Em::fault_block`]).
     fault_blocks: BTreeMap<(u32, u32), Block>,
     funcs: &'a HashMap<FnId, FuncRef>,
 }
@@ -99,10 +114,7 @@ impl<'a, 'b> Em<'a, 'b> {
     }
 
     fn get(&mut self, st: &[Slot], r: Reg) -> Value {
-        let Slot::Is(k) = &st[usize::from(r)] else {
-            unreachable!("the analysis checked that r{r} has a kind")
-        };
-        let t = cl_type(k).expect("a value kind");
+        let t = cl_type(kind(st, r)).expect("a value kind");
         let v = self.var(r, t);
         self.b.use_var(v)
     }
@@ -120,31 +132,47 @@ impl<'a, 'b> Em<'a, 'b> {
 
     // ---- faults ----
 
+    /// The cold block that records a fault of `code` at `line` and returns; one per code and
+    /// line of the function. A `BOUNDS` block takes the index and the length and makes `aux` of
+    /// them itself, so that the path that does not fault pays nothing for it; every other block
+    /// takes nothing (its `aux` is 0).
     fn fault_block(&mut self, code: u32, line: u32) -> Block {
         if let Some(b) = self.fault_blocks.get(&(code, line)) {
             return *b;
         }
         let b = self.b.create_block();
-        self.b.append_block_param(b, I64);
+        if code == FAULT_BOUNDS {
+            self.b.append_block_param(b, I64);
+            self.b.append_block_param(b, I64);
+        }
         self.b.set_cold_block(b);
         self.fault_blocks.insert((code, line), b);
         b
     }
 
-    /// `if cond { fault } else { continue }` with the fault at instruction `pc`; the builder is
-    /// left in the continuation.
-    fn fault_if(&mut self, cond: Value, code: u32, pc: usize, aux: Option<Value>) {
+    /// `if cond { fault } else { continue }` with the fault at instruction `pc` (`args` are those
+    /// of its fault block); the builder is left in the continuation.
+    fn fault_if(&mut self, cond: Value, code: u32, pc: usize, args: &[Value]) {
         let blk = self.fault_block(code, self.an.lines[pc]);
-        let aux = aux.unwrap_or_else(|| self.b.ins().iconst(I64, 0));
+        let args: Vec<_> = args.iter().map(|&v| v.into()).collect();
         let cont = self.b.create_block();
-        self.b.ins().brif(cond, blk, &[aux.into()], cont, &[]);
+        self.b.ins().brif(cond, blk, &args, cont, &[]);
         self.b.switch_to_block(cont);
     }
 
-    /// Faults at instruction `pc` with no condition.
-    fn fault_now(&mut self, code: u32, pc: usize, aux: Value) {
-        let blk = self.fault_block(code, self.an.lines[pc]);
-        self.b.ins().jump(blk, &[aux.into()]);
+    /// `aux` of a bounds fault: the length in the high 32 bits (at most `u32::MAX`) and, in the
+    /// low 32 bits, the index as an `i32`, saturated (an index beyond the `i32` range reads as
+    /// `i32::MIN` or `i32::MAX`, never as an index in range).
+    fn bounds_aux(&mut self, index: Value, len: Value) -> Value {
+        let lo = self.b.ins().iconst(I64, i64::from(i32::MIN));
+        let hi = self.b.ins().iconst(I64, i64::from(i32::MAX));
+        let ix = self.b.ins().smax(index, lo);
+        let ix = self.b.ins().smin(ix, hi);
+        let ix = self.b.ins().band_imm_u(ix, i64::from(u32::MAX));
+        let most = self.b.ins().iconst(I64, i64::from(u32::MAX));
+        let len = self.b.ins().umin(len, most);
+        let len = self.b.ins().ishl_imm_u(len, 32);
+        self.b.ins().bor(len, ix)
     }
 
     /// Fills the fault blocks and the return block (after the last instruction).
@@ -167,7 +195,10 @@ impl<'a, 'b> Em<'a, 'b> {
             self.fault_blocks.iter().map(|(k, v)| (*k, *v)).collect();
         for ((code, line), blk) in blocks {
             self.b.switch_to_block(blk);
-            let aux = self.b.block_params(blk)[0];
+            let aux = match *self.b.block_params(blk) {
+                [index, len] => self.bounds_aux(index, len),
+                _ => self.b.ins().iconst(I64, 0),
+            };
             let ct = self.ct;
             let fn_id = self.b.ins().iconst(I32, i64::from(self.an.id.0));
             let line_v = self.b.ins().iconst(I32, i64::from(line));
@@ -209,10 +240,12 @@ impl<'a, 'b> Em<'a, 'b> {
         }
     }
 
-    /// The payload of the `Value` at `base + off`, as a value of kind `k`.
-    fn load_payload(&mut self, k: &Kind, base: Value, off: i32) -> Value {
+    /// Reads the `Value` at `base + off` into `d` as a value of kind `k` (nothing for `()`, which
+    /// has no machine value). A reference is the address of its object: the pointer the `Value`
+    /// holds, plus `rc.data`.
+    fn load_payload(&mut self, d: Reg, k: &Kind, base: Value, off: i32) {
         let ct = self.ct;
-        match k {
+        let v = match k {
             Kind::Float => self.b.ins().load(F64, flags(), base, off + ct.value_word),
             Kind::Int => self.b.ins().load(I64, flags(), base, off + ct.value_word),
             Kind::Bool => self.b.ins().load(I8, flags(), base, off + ct.value_byte),
@@ -220,8 +253,9 @@ impl<'a, 'b> Em<'a, 'b> {
                 let w = self.b.ins().load(I64, flags(), base, off + ct.value_word);
                 self.b.ins().iadd_imm_s(w, i64::from(ct.rc_data))
             }
-            Kind::Unit => unreachable!("no payload of `()`"),
-        }
+            Kind::Unit => return,
+        };
+        self.set(d, k, v);
     }
 
     /// Writes the payload of the scalar `Value` at `base + off`; its tag is already that of the
@@ -242,15 +276,12 @@ impl<'a, 'b> Em<'a, 'b> {
             .b
             .ins()
             .icmp(IntCC::UnsignedGreaterThanOrEqual, ix, len);
-        let len32 = self.b.ins().ishl_imm_u(len, 32);
-        let ix_low = self.b.ins().ireduce(I32, ix);
-        let ix32 = self.b.ins().uextend(I64, ix_low);
-        let aux = self.b.ins().bor(len32, ix32);
-        self.fault_if(oob, FAULT_BOUNDS, pc, Some(aux));
+        self.fault_if(oob, FAULT_BOUNDS, pc, &[ix, len]);
     }
 
-    /// Refuses a write to a list that is frozen or held: one load of the guard's two counters;
-    /// zero means writable. The cold path tells the frozen bit from a hold.
+    /// Refuses a write to a list that is frozen or held: one load of the guard's two counters,
+    /// zero when the list may be written. The cold path tells the frozen bit from a hold, in the
+    /// order of `Guard::violation` (frozen first).
     fn check_list_writable(&mut self, list: Value, pc: usize) {
         let ct = self.ct;
         let g = self.b.ins().load(I64, flags(), list, ct.list_guard);
@@ -258,23 +289,18 @@ impl<'a, 'b> Em<'a, 'b> {
             .b
             .ins()
             .load(I64, flags(), g, ct.rc_data + ct.guard_iterations);
-        let busy = self.b.ins().icmp_imm_s(IntCC::NotEqual, words, 0);
-        let bits = self.b.ins().ireduce(I32, words);
-        let masked = self
-            .b
-            .ins()
-            .band_imm_u(bits, i64::from(ct.guard_frozen_mask));
-        let frozen = self.b.ins().icmp_imm_s(IntCC::NotEqual, masked, 0);
-        let fz = self.fault_block(FAULT_FROZEN_WRITE, self.an.lines[pc]);
-        let held = self.fault_block(FAULT_HELD_LIST, self.an.lines[pc]);
-        let zero = self.b.ins().iconst(I64, 0);
         let (cold, cont) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(cold);
-        self.b.ins().brif(busy, cold, &[], cont, &[]);
+        self.b.ins().brif(words, cold, &[], cont, &[]);
         self.b.switch_to_block(cold);
-        self.b
+        let iterations = self.b.ins().ireduce(I32, words);
+        let frozen = self
+            .b
             .ins()
-            .brif(frozen, fz, &[zero.into()], held, &[zero.into()]);
+            .band_imm_u(iterations, i64::from(ct.guard_frozen_mask));
+        let fz = self.fault_block(FAULT_FROZEN_WRITE, self.an.lines[pc]);
+        let held = self.fault_block(FAULT_HELD_LIST, self.an.lines[pc]);
+        self.b.ins().brif(frozen, fz, &[], held, &[]);
         self.b.switch_to_block(cont);
     }
 
@@ -335,7 +361,7 @@ impl<'a, 'b> Em<'a, 'b> {
         macro_rules! checked {
             ($d:expr, $x:expr, $y:expr, $f:ident) => {{
                 let (v, of) = self.b.ins().$f($x, $y);
-                self.fault_if(of, FAULT_OVERFLOW, pc, None);
+                self.fault_if(of, FAULT_OVERFLOW, pc, &[]);
                 self.set($d, &Kind::Int, v);
             }};
         }
@@ -405,9 +431,7 @@ impl<'a, 'b> Em<'a, 'b> {
                 other => return Err(format!("a constant {other:?}")),
             },
             Op::Copy { d, s } | Op::Move { d, s } | Op::StoreLocal { l: d, s } => {
-                let Slot::Is(k) = st[usize::from(s)].clone() else {
-                    unreachable!("analysed")
-                };
+                let k = kind(st, s).clone();
                 if cl_type(&k).is_some() {
                     let v = self.get(st, s);
                     self.set(d, &k, v);
@@ -455,12 +479,12 @@ impl<'a, 'b> Em<'a, 'b> {
                 let x = self.get(st, a);
                 let y = self.get(st, b);
                 let zero = self.b.ins().icmp_imm_s(IntCC::Equal, y, 0);
-                self.fault_if(zero, FAULT_DIV_ZERO, pc, None);
+                self.fault_if(zero, FAULT_DIV_ZERO, pc, &[]);
                 // `MIN / -1` and `MIN % -1` overflow in the interpreter.
                 let m1 = self.b.ins().icmp_imm_s(IntCC::Equal, y, -1);
                 let min = self.b.ins().icmp_imm_s(IntCC::Equal, x, i64::MIN);
                 let both = self.b.ins().band(m1, min);
-                self.fault_if(both, FAULT_OVERFLOW, pc, None);
+                self.fault_if(both, FAULT_OVERFLOW, pc, &[]);
                 let v = if matches!(op, Op::DivI { .. }) {
                     self.b.ins().sdiv(x, y)
                 } else {
@@ -606,11 +630,14 @@ impl<'a, 'b> Em<'a, 'b> {
                 return Ok(true);
             }
             Op::ForRangeNextIncl { i, end, off, .. } => {
-                // An inclusive range must not step past its end (it may be `i64::MAX`).
+                // An inclusive range must not step past its end (it may be `i64::MAX`): at the
+                // end the counter stays where it is, as in the interpreter, and the wrapped sum
+                // is not used.
                 let x = self.get(st, i);
                 let e = self.get(st, end);
                 let done = self.b.ins().icmp(IntCC::Equal, x, e);
-                let n = self.b.ins().iadd_imm_s(x, 1);
+                let step = self.b.ins().iadd_imm_s(x, 1);
+                let n = self.b.ins().select(done, x, step);
                 self.set(i, &Kind::Int, n);
                 let (t, f) = (self.block(jt(i64::from(off))), self.block(pc + 1));
                 self.b.ins().brif(done, f, &[], t, &[]);
@@ -624,6 +651,16 @@ impl<'a, 'b> Em<'a, 'b> {
                 return Ok(true);
             }
             Op::TestLit { r, site } => {
+                // A test whose outcome the analysis knows (a `bool` that an earlier arm tested)
+                // has one successor: the next instruction, or the arm after the `Jmp`.
+                if let [to] = eff.succs[..] {
+                    if to == pc + 1 {
+                        return Ok(false);
+                    }
+                    let t = self.block(to);
+                    self.b.ins().jump(t, &[]);
+                    return Ok(true);
+                }
                 let x = self.get(st, r);
                 let c = match self.an.test_lit(site)? {
                     Lit::Bool(b) => self.b.ins().icmp_imm_s(IntCC::Equal, x, i64::from(*b)),
@@ -634,23 +671,13 @@ impl<'a, 'b> Em<'a, 'b> {
                 self.b.ins().brif(c, pass, &[], fail, &[]);
                 return Ok(true);
             }
-            Op::Unsupported { .. } => {
-                // Unreachable for a program the checker accepted (a `match` that covers its
-                // type): if it is reached anyway it is a fault, not an undefined path.
-                let aux = self.b.ins().iconst(I64, -1);
-                self.fault_now(FAULT_PANIC, pc, aux);
-                return Ok(true);
-            }
             Op::Call { d, base, site } => {
                 let f = self.an.call_site(site)?;
                 let callee = &self.an.prog.fns[f.0 as usize];
                 let mut args = vec![self.io];
                 for k in 0..callee.sig.params.len() {
                     let r = base + k as u16;
-                    let Slot::Is(kind) = &st[usize::from(r)] else {
-                        unreachable!("analysed")
-                    };
-                    if cl_type(kind).is_some() {
+                    if cl_type(kind(st, r)).is_some() {
                         args.push(self.get(st, r));
                     }
                 }
@@ -658,7 +685,8 @@ impl<'a, 'b> Em<'a, 'b> {
                 let inst = self.b.ins().call(fr, &args);
                 let res = self.b.inst_results(inst).to_vec();
                 if let Some(v) = res.first() {
-                    self.set(d, &eff.defs[0].1, *v);
+                    let ret = &eff.defs.last().expect("the result's kind").1;
+                    self.set(d, ret, *v);
                 }
                 let ct = self.ct;
                 let code = self
@@ -696,16 +724,14 @@ impl<'a, 'b> Em<'a, 'b> {
                 let a = self.b.ins().imul_imm_s(ix, i64::from(self.ct.value_size));
                 let addr = self.b.ins().iadd(buf, a);
                 let k = eff.defs[0].1.clone();
-                let v = self.load_payload(&k, addr, 0);
-                self.set(d, &k, v);
+                self.load_payload(d, &k, addr, 0);
             }
             Op::ListSetAt { l, i, v } => {
                 let p = self.get(st, l);
                 let ix = self.get(st, i);
                 let val = self.get(st, v);
-                let Slot::Is(k) = st[usize::from(v)].clone() else {
-                    unreachable!("analysed")
-                };
+                let k = kind(st, v).clone();
+                // The guard first, then the index, as `ListObj::assign` does.
                 self.check_list_writable(p, pc);
                 let len = self.b.ins().load(I64, flags(), p, self.ct.list_len);
                 self.check_bounds(ix, len, pc);
@@ -715,39 +741,29 @@ impl<'a, 'b> Em<'a, 'b> {
                 self.store_payload(&k, addr, 0, val);
             }
             Op::ObjGet { d, o, idx } => {
-                let Slot::Is(Kind::Obj(t)) = st[usize::from(o)].clone() else {
-                    unreachable!("analysed")
-                };
+                let t = class_of(st, o);
                 let ov = self.get(st, o);
                 let (base, off) = self.field_addr(ov, t, usize::from(idx));
                 let k = eff.defs[0].1.clone();
-                let v = self.load_payload(&k, base, off);
-                self.set(d, &k, v);
+                self.load_payload(d, &k, base, off);
             }
             Op::PlaceGet { d, a, .. } => {
                 let idx = self.an.field_place(pc)?;
-                let Slot::Is(Kind::Obj(t)) = st[usize::from(a)].clone() else {
-                    unreachable!("analysed")
-                };
+                let t = class_of(st, a);
                 let ov = self.get(st, a);
                 let (base, off) = self.field_addr(ov, t, idx);
                 let k = eff.defs[0].1.clone();
-                let v = self.load_payload(&k, base, off);
-                self.set(d, &k, v);
+                self.load_payload(d, &k, base, off);
             }
             Op::PlaceSet { a, v, .. } => {
                 let idx = self.an.field_place(pc)?;
-                let Slot::Is(Kind::Obj(t)) = st[usize::from(a)].clone() else {
-                    unreachable!("analysed")
-                };
-                let Slot::Is(k) = st[usize::from(v)].clone() else {
-                    unreachable!("analysed")
-                };
+                let t = class_of(st, a);
+                let k = kind(st, v).clone();
                 let ov = self.get(st, a);
                 let val = self.get(st, v);
                 // A frozen object (a `const`, or the copy of a `Shared`) refuses every write.
                 let fz = self.b.ins().load(I8, flags(), ov, self.ct.class_frozen);
-                self.fault_if(fz, FAULT_FROZEN_WRITE, pc, None);
+                self.fault_if(fz, FAULT_FROZEN_WRITE, pc, &[]);
                 let (base, off) = self.field_addr(ov, t, idx);
                 self.store_payload(&k, base, off, val);
             }

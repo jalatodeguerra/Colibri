@@ -26,8 +26,8 @@ pub const FAULT_OVERFLOW: u32 = 1;
 /// Division or remainder by zero.
 pub const FAULT_DIV_ZERO: u32 = 2;
 /// An index out of range (lists and `IoBlock` accessors). `aux` packs the length in its high 32
-/// bits and the index in its low 32 bits, each truncated to 32 bits (a list or a channel of 2^32
-/// elements is not a real-time shape).
+/// bits (at most `u32::MAX`) and the index in its low 32 bits as an `i32`, saturated: an index
+/// beyond the `i32` range reads as `i32::MIN` or `i32::MAX`, never as an index in range.
 pub const FAULT_BOUNDS: u32 = 3;
 /// A write to a list under iteration.
 pub const FAULT_HELD_LIST: u32 = 4;
@@ -79,7 +79,8 @@ pub struct Fault {
     pub fn_id: u32,
     /// The 1-based source line of the faulting operation, `0` when the compiler had none.
     pub line: u32,
-    /// What the code adds: the index of a bounds fault, the literal of a panic. `0` otherwise.
+    /// What the code adds: the length and the index of a bounds fault (see [`FAULT_BOUNDS`]),
+    /// the literal of a panic. `0` otherwise.
     pub aux: i64,
 }
 

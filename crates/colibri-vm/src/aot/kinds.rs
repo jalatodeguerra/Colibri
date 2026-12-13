@@ -90,14 +90,49 @@ pub(super) fn field_kind(p: &Program, t: TypeId, idx: usize) -> Result<Kind, Str
     kind_of(p, &f.ty)
 }
 
-/// What a register may hold at one point.
+/// What a register may hold at one point, on every path that reaches it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Slot {
-    /// Nothing reaches the point with a value.
+    /// No path has written the register (the start of the function, for every register that is
+    /// not a parameter).
     Unset,
     Is(Kind),
-    /// Two kinds on different paths: fine until it is read.
+    /// A `bool` that is this value on every path: a `match` arm's literal test that failed says
+    /// what the scrutinee is. It lets the analysis see that the last arm of an exhaustive `match`
+    /// on a `bool` always matches, so the `Unsupported` that follows it (no arm matched) is not
+    /// reached.
+    Known(bool),
+    /// Not one kind on every path: two kinds, or a value on one path and none on another. Fine
+    /// until it is read.
     Conflict,
+}
+
+const BOOL: &Kind = &Kind::Bool;
+
+impl Slot {
+    /// The kind of the register, when it has one on every path.
+    pub fn kind(&self) -> Option<&Kind> {
+        match self {
+            Slot::Is(k) => Some(k),
+            Slot::Known(_) => Some(BOOL),
+            Slot::Unset | Slot::Conflict => None,
+        }
+    }
+
+    /// What the register may hold where paths with `self` and `other` meet.
+    fn join(&self, other: &Slot) -> Slot {
+        match (self, other) {
+            (a, b) if a == b => a.clone(),
+            // Two booleans that are not the same known value: a boolean.
+            (Slot::Known(_) | Slot::Is(Kind::Bool), Slot::Known(_) | Slot::Is(Kind::Bool)) => {
+                Slot::Is(Kind::Bool)
+            }
+            // `Unset` with a value is not that value: on the path where it was never written,
+            // compiled code would read whatever its variable holds there (zero: a null pointer
+            // for a reference).
+            _ => Slot::Conflict,
+        }
+    }
 }
 
 /// A form that cannot be compiled, with where it is (a build error, never a fallback).
@@ -130,8 +165,10 @@ impl std::error::Error for Refusal {}
 pub(super) struct Eff {
     /// The registers it sets, with their new kind.
     pub defs: Vec<(Reg, Kind)>,
-    /// The pcs control can continue at (none after a return or a fault).
+    /// The pcs control can continue at (none after a return).
     pub succs: Vec<usize>,
+    /// What an edge says about a `bool` register: `(successor, register, value)`, after `defs`.
+    pub known: Vec<(usize, Reg, bool)>,
 }
 
 /// One function: its bytecode, signature and the result of the analysis.
@@ -154,9 +191,11 @@ pub(super) struct FnInfo<'a> {
 
 fn rd(st: &[Slot], r: Reg) -> Result<&Kind, String> {
     match st.get(usize::from(r)) {
-        Some(Slot::Is(k)) => Ok(k),
         Some(Slot::Unset) => Err(format!("r{r} is read before it holds a value")),
-        Some(Slot::Conflict) => Err(format!("r{r} has two kinds on different paths")),
+        Some(Slot::Conflict) => Err(format!(
+            "r{r} does not hold one kind on every path that reaches the read"
+        )),
+        Some(slot) => Ok(slot.kind().expect("a slot with a kind")),
         None => Err(format!("r{r} is not a register of the function")),
     }
 }
@@ -302,6 +341,17 @@ impl<'a> FnInfo<'a> {
         }
     }
 
+    /// The pc of the first reachable call of `callee` (0 when there is none).
+    pub fn call_pc(&self, callee: FnId) -> usize {
+        (0..self.code.len())
+            .find(|&pc| {
+                self.states[pc].is_some()
+                    && matches!(self.code[pc], Op::Call { site, .. }
+                        if self.call_site(site).ok() == Some(callee))
+            })
+            .unwrap_or(0)
+    }
+
     /// The literal a `TestLit` tests against.
     pub fn test_lit(&self, site: u16) -> Result<&Lit, String> {
         match self.chunk.sites.get(usize::from(site)) {
@@ -325,6 +375,7 @@ impl<'a> FnInfo<'a> {
         let jt = |off: i64| (pc as i64 + 1 + off) as usize;
         let mut defs: Vec<(Reg, Kind)> = Vec::new();
         let mut succs = vec![next];
+        let mut known = Vec::new();
         macro_rules! bin {
             ($d:expr, $a:expr, $b:expr, $k:expr, $r:expr) => {{
                 need(st, $a, &$k)?;
@@ -448,16 +499,36 @@ impl<'a> FnInfo<'a> {
                 need(st, r, &Int)?;
                 succs = vec![pc + 2, next];
             }
-            Op::TestLit { r, site } => {
-                match self.test_lit(site)? {
-                    Lit::Bool(_) => need(st, r, &Bool)?,
-                    Lit::Int(_) => need(st, r, &Int)?,
-                    other => return Err(format!("a pattern on the literal {other:?}")),
+            Op::TestLit { r, site } => match self.test_lit(site)? {
+                Lit::Bool(b) => {
+                    need(st, r, &Bool)?;
+                    // A test of a value already known has one outcome; otherwise each edge
+                    // knows the value.
+                    succs = match st[usize::from(r)] {
+                        Slot::Known(v) if v == *b => vec![pc + 2],
+                        Slot::Known(_) => vec![next],
+                        _ => {
+                            known = vec![(pc + 2, r, *b), (next, r, !*b)];
+                            vec![pc + 2, next]
+                        }
+                    };
                 }
-                succs = vec![pc + 2, next];
+                Lit::Int(_) => {
+                    need(st, r, &Int)?;
+                    succs = vec![pc + 2, next];
+                }
+                other => return Err(format!("a pattern on the literal {other:?}")),
+            },
+            // What the bytecode compiler could not compile, or the end of a `match` or a
+            // pattern that the checker proved cannot be reached. Reached here, it is a build
+            // error: compiled code has no fallback (7.2), and a fault would stand for a form
+            // the compiler does not have.
+            Op::Unsupported { site } => {
+                return Err(match self.chunk.sites.get(usize::from(site)) {
+                    Some(Site::Unsupported(what)) => format!("{what} (reachable here)"),
+                    _ => "an unsupported form".into(),
+                });
             }
-            // The arm of a `match` that the checker proved cannot be missed.
-            Op::Unsupported { .. } => succs = vec![],
             Op::Call { d, base, site } => {
                 let f = self.call_site(site)?;
                 let callee = &self.prog.fns[f.0 as usize];
@@ -474,6 +545,12 @@ impl<'a> FnInfo<'a> {
                             callee.name
                         ));
                     }
+                }
+                // The call window and every register above it belong to the callee: none of
+                // them holds a value of this function afterwards (the native tier's analysis
+                // says the same, `defs_from`).
+                for r in base..self.chunk.nregs {
+                    defs.push((r, Unit));
                 }
                 defs.push((d, kind_of(self.prog, &callee.sig.ret)?));
             }
@@ -540,7 +617,7 @@ impl<'a> FnInfo<'a> {
             }
             other => return Err(format!("this instruction has no compiled form: {other:?}")),
         }
-        Ok(Eff { defs, succs })
+        Ok(Eff { defs, succs, known })
     }
 
     /// Runs the dataflow to a fixed point, fills `states`, `effs` and `calls`.
@@ -571,20 +648,21 @@ impl<'a> FnInfo<'a> {
                 if s >= self.code.len() {
                     return Err(self.refusal(pc, "control runs off the end of the code".into()));
                 }
+                let mut edge = out.clone();
+                for &(to, r, v) in &eff.known {
+                    if to == s {
+                        edge[usize::from(r)] = Slot::Known(v);
+                    }
+                }
                 match &mut self.states[s] {
                     None => {
-                        self.states[s] = Some(out.clone());
+                        self.states[s] = Some(edge);
                         work.push(s);
                     }
                     Some(old) => {
                         let mut changed = false;
-                        for (o, n) in old.iter_mut().zip(&out) {
-                            let joined = match (&*o, n) {
-                                (a, b) if a == b => continue,
-                                (Slot::Unset, b) => b.clone(),
-                                (_, Slot::Unset) => continue,
-                                _ => Slot::Conflict,
-                            };
+                        for (o, n) in old.iter_mut().zip(&edge) {
+                            let joined = o.join(n);
                             if *o != joined {
                                 *o = joined;
                                 changed = true;
