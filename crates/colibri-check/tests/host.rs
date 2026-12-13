@@ -722,6 +722,21 @@ fn math_interface(body: &str) -> String {
 
 /// Like `check`, with `std_modules` naming the standard modules the interface text declares.
 fn check_std(src: &str, env: &HostEnv, std_modules: &[&str]) -> (Option<Program>, Vec<String>) {
+    let (program, messages, _) = check_std_with(src, env, std_modules, false);
+    (program, messages)
+}
+
+/// [`check_std`], and what an editor gets for the program when `insight` is set.
+fn check_std_with(
+    src: &str,
+    env: &HostEnv,
+    std_modules: &[&str],
+    insight: bool,
+) -> (
+    Option<Program>,
+    Vec<String>,
+    Option<colibri_check::insight::Insight>,
+) {
     use colibri_check::package::{ModuleMeta, PackageNode};
     let (ast, diags) = parse_file(FileId(0), src);
     assert!(diags.is_empty(), "{diags:?}");
@@ -759,14 +774,23 @@ fn check_std(src: &str, env: &HostEnv, std_modules: &[&str]) -> (Option<Program>
         file: &ast,
         meta: &meta,
     }];
-    let checked = colibri_check::check_modules(&inputs, &packages, env, 1 << 20);
+    let (checked, facts) = if insight {
+        let (checked, facts) =
+            colibri_check::check_modules_with_insight(&inputs, &packages, env, 1 << 20);
+        (checked, Some(facts))
+    } else {
+        (
+            colibri_check::check_modules(&inputs, &packages, env, 1 << 20),
+            None,
+        )
+    };
     let messages = checked
         .diagnostics
         .iter()
         .filter(|d| d.is_error())
         .map(|d| d.message.clone())
         .collect();
-    (checked.program, messages)
+    (checked.program, messages, facts)
 }
 
 fn count(haystack: &str, needle: &str) -> usize {
@@ -914,4 +938,49 @@ fn an_interface_without_op_gives_host_calls_for_the_same_program() {
     assert_eq!(count(&text, "Host("), 2, "{text}");
     // The method form is the operation whatever the interface says.
     assert_eq!(count(&text, "Intrinsic(Math(Sin))"), 1, "{text}");
+}
+
+/// A call of an `@op` function is still a call of that function for an editor: hover and go to
+/// definition on `sin` in `math.sin(x)` give its signature, as for a host call.
+#[test]
+fn an_op_call_still_names_its_function_for_editors() {
+    let env = HostEnv::from_text(&math_interface(
+        "@op(sin) fn sin(x: float) -> float\n@op(pow) fn pow(x: float, y: float) -> float\nfn lerp(a: float, b: float, t: float) -> float\n",
+    ))
+    .expect("the interface parses");
+    let src = "import math\nfn f(x: float) -> float {\n    return math.sin(x) + math.pow(x, 2.0) + math.lerp(x, x, x)\n}\n";
+    let (_, errors, insight) = check_std_with(src, &env, &["std.math"], true);
+    assert!(errors.is_empty(), "{errors:?}");
+    let insight = insight.unwrap();
+    for (word, text) in [
+        ("sin", "fn sin(x: float) -> float"),
+        ("pow", "fn pow(x: float, y: float) -> float"),
+        ("lerp", "fn lerp(a: float, b: float, t: float) -> float"),
+    ] {
+        let at = src.find(&format!("{word}(")).unwrap() as u32;
+        let fact = insight
+            .at(FileId(0), at, word)
+            .unwrap_or_else(|| panic!("no fact for `{word}`"));
+        assert_eq!(fact.text, text, "{word}");
+    }
+}
+
+/// `go math.sin(x)` starts a coroutine as it did when `sin` was a host call, and so does the
+/// method form.
+#[test]
+fn go_accepts_a_call_of_an_op_function() {
+    let env = HostEnv::from_text(&math_interface(
+        "@op(sin) fn sin(x: float) -> float\n@op(atan2) fn atan2(y: float, x: float) -> float\n",
+    ))
+    .expect("the interface parses");
+    let (program, errors) = check_std(
+        "import math\nfn main() {\n    let a = go math.sin(1.0)\n    let b = go math.atan2(x: 1.0, y: 2.0)\n    let c = go 2.0.pow(0.5)\n    print(a.join() + b.join() + c.join())\n}\n",
+        &env,
+        &["std.math"],
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    let p = program.expect("checks");
+    let main = p.fn_by_name("main").unwrap();
+    let body = format!("{:?}", p.fns[main.0 as usize].body);
+    assert_eq!(count(&body, "Intrinsic(Math("), 3, "{body}");
 }

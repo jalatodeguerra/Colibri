@@ -2,8 +2,9 @@
 //!
 //! Everything that is not an exact IEEE 754 operation (`sin`, `exp`, `ln`, `pow`, ...) is
 //! computed by the `libm` crate, a pure Rust port of musl's C library, so a program prints the
-//! same digits on every platform. `sqrt`, `floor`, `ceil`, `round`, `trunc` and the arithmetic
-//! are exact by definition and use the hardware.
+//! same digits on every platform. `sqrt`, `floor`, `ceil`, `round` and the arithmetic are exact
+//! by definition and use Rust's `f64` operations; `trunc`, exact too, is a VM operation and so
+//! the `libm` function like the others.
 
 use colibri_runtime::{Ctx, Error, Vm};
 

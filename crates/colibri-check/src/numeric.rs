@@ -120,10 +120,12 @@ fn num_sig(ty: &Ty, name: &str) -> Option<NumSig> {
             // The math functions are `float` methods only; `f32` converts: `float(x).sin()`.
             _ if matches!(ty, Ty::Float) => {
                 let f = MathFn::from_name(name)?;
+                // Named as in the `math` module: `y.atan2(x: ..)`, `x.pow(y: ..)`.
+                let other = if f == MathFn::Atan2 { "x" } else { "y" };
                 NumSig {
                     method: NumOp::Math(f),
                     params: if f.arity() == 2 {
-                        vec![("other", ty.clone())]
+                        vec![(other, ty.clone())]
                     } else {
                         Vec::new()
                     },

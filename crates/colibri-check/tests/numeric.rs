@@ -341,3 +341,18 @@ fn math_methods_check_their_arguments() {
     assert!(message.contains("no method `sine`"), "{message}");
     assert!(hint.contains("did you mean `sin`"), "{hint}");
 }
+
+/// The operand of a binary math method is named as in the `math` module (`atan2(y, x)`,
+/// `pow(x, y)`, `hypot(x, y)`), so a named argument reads the same in both forms.
+#[test]
+fn binary_math_methods_name_their_operand_as_the_math_module_does() {
+    let p = program(
+        "fn a(y: float, x: float) -> float => y.atan2(x: x)\nfn b(x: float) -> float => x.pow(y: 2.0)\nfn c(x: float) -> float => x.hypot(y: 1.0)\n",
+    );
+    assert_eq!(math_call(&p, "a"), (MathFn::Atan2, 2));
+    assert_eq!(math_call(&p, "b"), (MathFn::Pow, 2));
+    assert_eq!(math_call(&p, "c"), (MathFn::Hypot, 2));
+    let (message, hint) = first_error("fn a(y: float) -> float => y.atan2(y: 1.0)\n");
+    assert!(message.contains("no parameter named `y`"), "{message}");
+    assert!(hint.contains("its parameters are: x"), "{hint}");
+}

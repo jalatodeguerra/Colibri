@@ -19,7 +19,7 @@
 
 use std::rc::Rc;
 
-use colibri_check::hir::Callee;
+use colibri_check::hir::{Callee, Intrinsic};
 use colibri_check::types::{COROUTINE_TYPE, Ty};
 use colibri_core::coro::Sched;
 use colibri_core::ctl::{Ctl, Eval, PanicInfo};
@@ -273,6 +273,7 @@ impl Machine {
                 Some(Value::Fn(_, name)) => Some(name.to_string()),
                 _ => Some("<closure>".to_string()),
             },
+            Callee::Intrinsic(Intrinsic::Math(f)) => Some(f.name().to_string()),
             _ => None,
         }
         .unwrap_or_else(|| "<method>".to_string());
@@ -564,6 +565,18 @@ impl Machine {
                     Some(f) => self.begin_fn(fiber, f, values, None, None, span),
                     None => self.derived_call(fiber, iface, values, span).map(Some),
                 }
+            }
+            // `go math.sin(x)`: the operation is over at once.
+            Callee::Intrinsic(Intrinsic::Math(f)) => {
+                let r = match values.as_slice() {
+                    [Value::Float(x)] => colibri_core::num::math(f, *x, *x),
+                    [Value::Float(x), Value::Float(y)] => colibri_core::num::math(f, *x, *y),
+                    _ => {
+                        self.release_all(values);
+                        return Err(self.internal(fiber, span, "an ill-typed math function"));
+                    }
+                };
+                Ok(Some(Value::Float(r)))
             }
             Callee::Intrinsic(_) => {
                 self.release_all(values);
