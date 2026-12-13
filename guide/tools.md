@@ -106,6 +106,80 @@ fn main() {
 library of a page. A host program's functions are described by an interface file, which
 `colibri check --interface host.cbi` takes (see [embedding](embedding.md#interface-files)).
 
+### The `@realtime` report
+
+`colibri check --realtime-report` prints, after the diagnostics, what the check of
+[`@realtime`](builtins.md#realtime-code-for-an-audio-thread) found in the program: for each
+`@realtime` function or method its name and place (the line of its attribute), the forms of the
+allow-list that it uses with the milestone of the compiler that lowers each (`since`), how often
+and where it first uses each, the `@realtime` functions and interface methods it calls, the host
+functions it calls, and every refusal with its kind, line, column and the hint that says what to
+write instead. The report is plain text on standard output; the refusals are errors, as they are
+without the flag, so the exit code is the one of `colibri check` (1 if there is a refusal, or any
+other error). For a program with no `@realtime` function the report is one line that says so, and
+a program with another error has no report, since the pass runs on a program that checks.
+
+For this program (`filter.colibri`), whose `run` builds a list:
+
+```colibri,error
+class Filter {
+    a: float = 0.5
+    y: float = 0.0
+}
+
+impl Filter {
+    @realtime
+    fn tick(self, x: float) -> float {
+        self.y += self.a * (x - self.y)
+        return self.y
+    }
+}
+
+@realtime
+fn run(f: Filter, x: float) -> float {
+    let xs = [x, x]
+    return f.tick(xs[0])
+}
+
+fn main() {
+    print(run(Filter {}, 1.0))
+}
+```
+
+```output
+a list literal is refused in the `@realtime` function `run`
+```
+
+the report is
+
+```text
+@realtime report: 2 functions, 1 refusal (forms admitted: milestone M1 and earlier)
+
+Filter.tick  (filter.colibri:7)
+  forms:
+    scalars and control flow [since M1]: 8 uses (first at line 9)
+    class fields [since M1]: 4 uses (first at line 9)
+  calls: none
+  host functions: none
+  refusals: none
+
+run  (filter.colibri:14)
+  forms:
+    scalars and control flow [since M1]: 6 uses (first at line 16)
+    list element, len [since M1]: 1 use (first at line 17)
+    locals of a reference type [since M1]: 1 use (first at line 16)
+    calls of @realtime functions [since M1]: 1 use (first at line 17)
+  calls: Filter.tick
+  host functions: none
+  refusals (1):
+    line 16:14 [list_literal] a list literal is refused in the `@realtime` function `run`
+      hint: build lists at `activate`; in the audio path read and write the elements of a list that already exists
+```
+
+The forms and their milestones are those of the allow-list in the builtins page; the refusal
+kinds are names such as `list_literal`, `string_building`, `call_unmarked`, `call_host` and
+`recursion`. `colibri check` has no JSON output, so there is none for the report.
+
 ## In your editor: `lsp`
 
 `colibri lsp` is a language server that speaks the Language Server Protocol on standard input and

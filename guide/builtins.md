@@ -918,6 +918,11 @@ a read of the module-level `let mut` `calls` is refused in the `@realtime` funct
 pass the processor as an argument
 ```
 
+`colibri check --realtime-report` lists, for each `@realtime` function, the forms it uses (with
+the milestone of each), what it calls and every refusal: see [the report](tools.md#the-realtime-report).
+A Rust host marks the functions that `@realtime` code may call, with `#[colibri::export(realtime)]`
+(see [embedding](embedding.md#rust-functions-for-realtime-code)).
+
 Some forms are allowed by the design but not yet by the compiler that will lower them
 (`for x in list`, `f32` and narrow integers, interface calls, `defer`, `Option` of an object,
 strings). Until it does, the check says "not yet supported by the compiler" with the milestone,

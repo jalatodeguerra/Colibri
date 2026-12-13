@@ -96,6 +96,12 @@ Colibri), tuples, and exported types. A Rust function that panics gives the scri
 Colibri `struct`. [`examples/bindings`](../examples/bindings) is a complete package, with a Rust
 crate wrapping two others.
 
+A function that a package's `@realtime` code may call is marked `#[colibri::export(realtime)]`, and a
+method of a class `#[colibri(realtime)]`; `colibri bindings` then writes `@realtime` in the
+interface, and a function whose parameters or result `@realtime` code could not pass or take (a
+`String`, a `Vec`, an `Option`, a fresh object) does not compile. See [Rust functions for
+`@realtime` code](embedding.md#rust-functions-for-realtime-code).
+
 Such a package needs a project runner: the `colibri` you installed plus your binding crates,
 built by cargo once and kept in a cache. You do not call the runner yourself. A runner has no
 [native tier](tools.md#the-native-tier---native): the package runs in the interpreter, with

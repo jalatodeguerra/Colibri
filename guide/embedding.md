@@ -15,6 +15,7 @@ program built the way this page describes.
 - [Host state](#host-state)
 - [Lend a buffer to the script](#lend-a-buffer-to-the-script)
 - [Exporting Rust types](#exporting-rust-types)
+- [Rust functions for `@realtime` code](#rust-functions-for-realtime-code)
 - [Callbacks](#callbacks)
 - [Errors and panics](#errors-and-panics)
 - [Capabilities](#capabilities)
@@ -323,6 +324,92 @@ that says so. Methods may also take `colibri::Ref<T>`, `colibri::RefMut<T>` or `
 A crate that is only a library of such types and functions, for Colibri packages to use through
 `import`, is a [binding](rust-bindings.md): it writes one `#[colibri::module]` function instead of
 registering into a `Vm` itself.
+
+## Rust functions for `@realtime` code
+
+A function written [`@realtime`](builtins.md#realtime-code-for-an-audio-thread) may call a Rust
+function only if the host says it is safe there: it neither allocates nor blocks, and it takes
+and returns what costs nothing to pass. Say so with `realtime` in the export attribute for a
+function, and with `#[colibri(realtime)]` on a method of a host class (the `impl` block itself
+takes no `realtime`; each method says it):
+
+```rust
+use colibri_runtime as colibri;
+
+#[colibri::export]
+pub struct Meter {
+    level: f64,
+}
+
+#[colibri::export]
+impl Meter {
+    /// Not marked: it makes an object, so `@realtime` code cannot call it.
+    pub fn new(level: f64) -> Meter {
+        Meter { level }
+    }
+
+    #[colibri(realtime)]
+    pub fn level(&self) -> f64 {
+        self.level
+    }
+
+    #[colibri(realtime)]
+    pub fn set_level(&mut self, level: f64) {
+        self.level = level;
+    }
+}
+
+#[colibri::export(realtime)]
+pub fn gain(x: f64, k: f64) -> f64 {
+    x * k
+}
+
+fn main() -> Result<(), colibri::Error> {
+    let out = colibri::SharedBuffer::new();
+    let mut vm = colibri::Vm::builder().stdout(Box::new(out.clone())).build();
+    vm.register_type::<Meter>()?;
+    gain::register(&mut vm)?;
+    vm.load_source(
+        "main.colibri",
+        r#"
+@realtime
+fn mix_level(m: Meter, a: float) -> float {
+    m.set_level(a)
+    return gain(m.level(), 0.5)
+}
+
+fn main() {
+    let m = Meter.new(1.0)
+    print(mix_level(m, 3.0))
+}
+"#,
+    )?;
+    vm.run_main()?;
+    assert_eq!(out.contents(), "1.5\n");
+    assert!(vm.interface_text().contains("@realtime fn gain(x: float, k: float) -> float"));
+    Ok(())
+}
+```
+
+The mark is the one `Registration::realtime()` sets on a function you register by hand
+(`vm.register_fn(..)?.realtime()`), `TypeBuilder::realtime()` sets on the method described last,
+and an interface file spells `@realtime` (`colibri bindings` writes it). A function or method
+that is not marked is refused in `@realtime` code, with a message that names the three ways to
+mark it.
+
+What a marked function may take and return is what the real-time design allows across the
+boundary: numbers and `bool`, buffers and their views, and host objects (a `Handle<T>`, `&T` or
+`&mut T` of an exported class) go in, and nothing, a number, a `bool`, a `Slice<T>` or
+`SliceMut<T>`, or a `Handle<T>` to an object that already exists comes out. A `String`, a `Vec`,
+an `Option`, a `Result`, a value type, or a host object by value (a fresh object) would be made and
+freed by the call, so the macro refuses it when the crate is built (an error at the type, saying
+which trait it lacks), and a marked function that fails like that is not marked at all: a bad
+argument must be a fault (a panic), not an `Err`. A function you register by hand has no such
+check at the registration, because the mark is set after it: the program is refused when it is
+loaded, and `write_interface` and `verify_interface` refuse it too, with
+`Error::Registration` that names the function and the type. Marking is a promise that only you can
+keep: the build cannot see whether the Rust code allocates or locks. A `realtime` method of a
+`#[colibri::export(value)]` type is an error too, since a value is copied in and out of every call.
 
 ## Callbacks
 
