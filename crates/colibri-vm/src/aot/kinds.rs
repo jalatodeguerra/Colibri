@@ -312,19 +312,13 @@ impl<'a> FnInfo<'a> {
         }
     }
 
-    /// The comparison of the `Binary` at `pc`: the operator and the kind of its operands. Other
-    /// operators (strings, bit operations, narrow integers, user operators) have no compiled form.
-    pub fn compare_site(&self, pc: usize) -> Result<(CmpOp, Kind), String> {
+    /// The comparison of the `Binary` at `pc`, which must be one of two `bool`s: the bytecode
+    /// compiler emits a typed instruction for every comparison of `int`s and `float`s
+    /// (`binary_regs`), and the other operators and operand kinds (strings, bit operations,
+    /// narrow integers, user operators) have no compiled form.
+    pub fn bool_compare(&self, pc: usize) -> Result<CmpOp, String> {
         match self.site_after(pc)? {
-            Site::Binary(BinOp::Cmp(op, operand)) => {
-                let kind = match operand {
-                    Operand::Bool => Kind::Bool,
-                    Operand::Int(IntTy::I64) => Kind::Int,
-                    Operand::Float => Kind::Float,
-                    other => return Err(format!("a comparison of the operand kind {other:?}")),
-                };
-                Ok((*op, kind))
-            }
+            Site::Binary(BinOp::Cmp(op, Operand::Bool)) => Ok(*op),
             Site::Binary(other) => Err(format!("the operator {other:?}")),
             _ => Err("an operator instruction without its operator".into()),
         }
@@ -461,9 +455,9 @@ impl<'a> FnInfo<'a> {
                 defs.push((d, Bool));
             }
             Op::Binary { d, a, b } => {
-                let (_, kind) = self.compare_site(pc)?;
-                need(st, a, &kind)?;
-                need(st, b, &kind)?;
+                self.bool_compare(pc)?;
+                need(st, a, &Bool)?;
+                need(st, b, &Bool)?;
                 defs.push((d, Bool));
                 succs = vec![pc + 2];
             }

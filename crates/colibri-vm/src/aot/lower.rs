@@ -506,37 +506,19 @@ impl<'a, 'b> Em<'a, 'b> {
             Op::LeI { d, a, b } => icmp!(d, a, b, IntCC::SignedLessThanOrEqual),
             Op::EqI { d, a, b } => icmp!(d, a, b, IntCC::Equal),
             Op::NeI { d, a, b } => icmp!(d, a, b, IntCC::NotEqual),
-            // A comparison the compiler left to the generic operator (`bool == bool`).
+            // A comparison of two `bool`s (0 or 1: `false < true`), which the bytecode compiler
+            // leaves to the generic operator.
             Op::Binary { d, a, b } => {
-                let (cmp, kind) = self.an.compare_site(pc)?;
-                let (x, y) = (self.get(st, a), self.get(st, b));
-                let v = if kind == Kind::Float {
-                    let cc = match cmp {
-                        CmpOp::Eq => FloatCC::Equal,
-                        CmpOp::Ne => FloatCC::NotEqual,
-                        CmpOp::Lt => FloatCC::LessThan,
-                        CmpOp::Le => FloatCC::LessThanOrEqual,
-                        CmpOp::Gt => FloatCC::GreaterThan,
-                        CmpOp::Ge => FloatCC::GreaterThanOrEqual,
-                    };
-                    self.b.ins().fcmp(cc, x, y)
-                } else {
-                    // `false < true`: bools are 0 and 1, compared unsigned.
-                    let signed = kind == Kind::Int;
-                    let cc = match (cmp, signed) {
-                        (CmpOp::Eq, _) => IntCC::Equal,
-                        (CmpOp::Ne, _) => IntCC::NotEqual,
-                        (CmpOp::Lt, true) => IntCC::SignedLessThan,
-                        (CmpOp::Le, true) => IntCC::SignedLessThanOrEqual,
-                        (CmpOp::Gt, true) => IntCC::SignedGreaterThan,
-                        (CmpOp::Ge, true) => IntCC::SignedGreaterThanOrEqual,
-                        (CmpOp::Lt, false) => IntCC::UnsignedLessThan,
-                        (CmpOp::Le, false) => IntCC::UnsignedLessThanOrEqual,
-                        (CmpOp::Gt, false) => IntCC::UnsignedGreaterThan,
-                        (CmpOp::Ge, false) => IntCC::UnsignedGreaterThanOrEqual,
-                    };
-                    self.b.ins().icmp(cc, x, y)
+                let cc = match self.an.bool_compare(pc)? {
+                    CmpOp::Eq => IntCC::Equal,
+                    CmpOp::Ne => IntCC::NotEqual,
+                    CmpOp::Lt => IntCC::UnsignedLessThan,
+                    CmpOp::Le => IntCC::UnsignedLessThanOrEqual,
+                    CmpOp::Gt => IntCC::UnsignedGreaterThan,
+                    CmpOp::Ge => IntCC::UnsignedGreaterThanOrEqual,
                 };
+                let (x, y) = (self.get(st, a), self.get(st, b));
+                let v = self.b.ins().icmp(cc, x, y);
                 self.set(d, &Kind::Bool, v);
             }
             Op::AddF { d, a, b } => fbin!(d, a, b, fadd),

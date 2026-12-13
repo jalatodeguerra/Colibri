@@ -712,6 +712,11 @@ fn logic(a: bool, b: bool) -> int {
     if a || b { r += 2 }
     if !a { r += 4 }
     if a == b { r += 8 }
+    if a != b { r += 16 }
+    if a < b { r += 32 }
+    if a <= b { r += 64 }
+    if a > b { r += 128 }
+    if a >= b { r += 256 }
     return r
 }
 "#;
