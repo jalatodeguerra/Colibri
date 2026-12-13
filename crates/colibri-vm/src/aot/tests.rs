@@ -3,20 +3,24 @@
 //! compared bit for bit (floats by their bits); a fault must be the same fault in both, in the
 //! same function and on the same line.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{FuncId, Linkage, Module};
 
 use colibri_check::HostEnv;
 use colibri_check::hir::{FnId, Program};
 use colibri_check::host::{body_hash, header_line};
+use colibri_core::buf::BufObj;
 use colibri_core::heap::FROZEN_MESSAGE;
 use colibri_core::release::Release;
 use colibri_core::value::Value as CoValue;
 use colibri_rt_abi::rt::RtTableBuf;
 use colibri_rt_abi::{
-    FAULT_BOUNDS, FAULT_DIV_ZERO, FAULT_FROZEN_WRITE, FAULT_HELD_LIST, FAULT_INTRINSIC, FAULT_NONE,
-    FAULT_OVERFLOW, FAULT_SHIM_PANIC, Fault, IoBlock, RtShim, ShimTy, fault_name,
+    FAULT_BOUNDS, FAULT_CONVERT, FAULT_DIV_ZERO, FAULT_FROZEN_WRITE, FAULT_HELD_LIST,
+    FAULT_INTRINSIC, FAULT_NONE, FAULT_OVERFLOW, FAULT_SHIM_PANIC, Fault, IoBlock, RtShim, ShimTy,
+    fault_name,
 };
 use colibri_syntax::{SourceMap, Span};
 
@@ -35,6 +39,13 @@ pub(super) enum Arg {
     Bool(bool),
     /// A class object or a list: the compiled function gets the address of the object.
     Ref(CoValue),
+    /// A buffer or a view of one: the interpreter gets the object, the compiled function its
+    /// three machine values (address, length, frozen byte), read from the object through the
+    /// layout contract.
+    Buf(Rc<BufObj>),
+    /// A view of memory that no buffer object owns (what a host's `io.output(c)` is): compiled
+    /// code only, an unfrozen `(ptr, len)`.
+    View(*mut u8, u64),
 }
 
 /// A machine value, as it goes into a register of the C calling convention.
@@ -75,6 +86,15 @@ impl PartialEq for Outcome {
     }
 }
 
+/// A compiled call with its arguments in machine form (see `Harness::prepare`).
+pub(super) struct Prepared {
+    id: FnId,
+    code: *const u8,
+    trampoline: Option<*const u8>,
+    raw: Vec<Raw>,
+    words: Vec<u64>,
+}
+
 pub(super) struct Harness {
     pub program: Program,
     pub sources: SourceMap,
@@ -87,6 +107,11 @@ pub(super) struct Harness {
     /// The objects and lists the tests made: released through the machine when the harness goes
     /// (a class object may only die that way).
     made: Vec<CoValue>,
+    /// For a function with a buffer parameter or more than three, a compiled function of the
+    /// test with the signature `(io, args: *const u64, ret: *mut u64)`: it loads each argument
+    /// from the array as the callee's parameter type and calls the function, so that a call of
+    /// any shape needs no hand-written transmute.
+    trampolines: HashMap<FnId, FuncId>,
 }
 
 /// The line of a span, 0 for a file the map does not have.
@@ -212,6 +237,17 @@ impl Harness {
             &|s| line_in(&sources, s),
             &setup.options,
         )?;
+        let mut trampolines = HashMap::new();
+        for l in &compiled.functions {
+            let sig = &program.fns[l.fn_id.0 as usize].sig;
+            let views = sig.params.iter().any(|p| {
+                matches!(p, colibri_check::types::Ty::Adt(id, _)
+                    if colibri_check::types::is_buffer_family(*id))
+            });
+            if views || sig.params.len() > 3 {
+                trampolines.insert(l.fn_id, define_trampoline(&mut module, l.func, &l.symbol));
+            }
+        }
         module
             .finalize_definitions()
             .map_err(|e| Error::Backend(e.to_string()))?;
@@ -233,6 +269,7 @@ impl Harness {
             compiled,
             table,
             made: Vec::new(),
+            trampolines,
         })
     }
 
@@ -252,6 +289,8 @@ impl Harness {
                 Arg::Float(f) => CoValue::Float(*f),
                 Arg::Bool(b) => CoValue::Bool(*b),
                 Arg::Ref(v) => v.clone(),
+                Arg::Buf(b) => CoValue::Buf(Rc::clone(b)),
+                Arg::View(..) => panic!("a view of host memory has no interpreter value"),
             })
             .collect();
         match self.machine.call(&mut self.fiber, id, vals) {
@@ -285,32 +324,10 @@ impl Harness {
     /// Runs the compiled function with a fresh block; the block is given back for tests that
     /// read it.
     pub fn run_compiled(&self, name: &str, args: &[Arg]) -> (Outcome, IoBlock) {
-        let id = self.fn_id(name);
-        let lowered = self
-            .compiled
-            .functions
-            .iter()
-            .find(|l| l.fn_id == id)
-            .unwrap_or_else(|| panic!("{name} was not compiled"));
-        let ptr = self.module.get_finalized_function(lowered.func);
-        let def = &self.program.fns[id.0 as usize];
-        let raw: Vec<Raw> = args
-            .iter()
-            .map(|a| match a {
-                Arg::Int(i) => Raw::I(*i as u64),
-                Arg::Float(f) => Raw::F(*f),
-                Arg::Bool(b) => Raw::I(u64::from(*b)),
-                Arg::Ref(CoValue::Obj(o)) => Raw::I(Rc::as_ptr(o) as usize as u64),
-                Arg::Ref(CoValue::List(l)) => Raw::I(Rc::as_ptr(l) as usize as u64),
-                Arg::Ref(other) => panic!("not a reference argument: {other:?}"),
-            })
-            .collect();
+        let call = self.prepare(name, args);
         let mut io = IoBlock::empty();
         io.rt = self.table.as_ptr();
-        // SAFETY: `ptr` is the finalized code of a function whose signature is `io` first, then
-        // `raw` in order (the analysis checked the kinds against the parameter types, and the
-        // test passes arguments of those types), and `io` is a live block.
-        let out = unsafe { invoke(ptr, &mut io, &raw, &def.sig.ret) };
+        let out = self.run_prepared(&call, &mut io);
         let out = if io.fault.code != FAULT_NONE {
             let f: Fault = io.fault;
             Outcome::Fault(Observed {
@@ -322,6 +339,88 @@ impl Harness {
             out
         };
         (out, io)
+    }
+
+    /// A call of the compiled function with its arguments in machine form: what
+    /// [`Harness::run_prepared`] needs, made before it so that the call itself allocates
+    /// nothing.
+    pub(super) fn prepare(&self, name: &str, args: &[Arg]) -> Prepared {
+        let id = self.fn_id(name);
+        let lowered = self
+            .compiled
+            .functions
+            .iter()
+            .find(|l| l.fn_id == id)
+            .unwrap_or_else(|| panic!("{name} was not compiled"));
+        let raw: Vec<Raw> = args
+            .iter()
+            .flat_map(|a| match a {
+                Arg::Int(i) => vec![Raw::I(*i as u64)],
+                Arg::Float(f) => vec![Raw::F(*f)],
+                Arg::Bool(b) => vec![Raw::I(u64::from(*b))],
+                Arg::Ref(CoValue::Obj(o)) => vec![Raw::I(Rc::as_ptr(o) as usize as u64)],
+                Arg::Ref(CoValue::List(l)) => vec![Raw::I(Rc::as_ptr(l) as usize as u64)],
+                Arg::Ref(other) => panic!("not a reference argument: {other:?}"),
+                Arg::Buf(b) => view_words(b).map(Raw::I).to_vec(),
+                Arg::View(p, n) => vec![Raw::I(*p as usize as u64), Raw::I(*n), Raw::I(0)],
+            })
+            .collect();
+        let words = raw
+            .iter()
+            .map(|r| match r {
+                Raw::I(w) => *w,
+                Raw::F(f) => f.to_bits(),
+            })
+            .collect();
+        Prepared {
+            id,
+            code: self.module.get_finalized_function(lowered.func),
+            trampoline: self
+                .trampolines
+                .get(&id)
+                .map(|t| self.module.get_finalized_function(*t)),
+            raw,
+            words,
+        }
+    }
+
+    /// Runs a prepared call on `io`, which must have the table (`IoBlock::rt`). Makes no
+    /// allocation of its own (a fault is read from `io` by the caller).
+    pub(super) fn run_prepared(&self, call: &Prepared, io: &mut IoBlock) -> Outcome {
+        let ret_ty = &self.program.fns[call.id.0 as usize].sig.ret;
+        if let Some(tramp) = call.trampoline {
+            let mut ret = [0u64; 1];
+            // SAFETY: `tramp` is the trampoline of the function: `(io, args, ret)`; `words` has
+            // one 8-byte word per machine value of the arguments, in the order of the callee's
+            // parameters (the analysis checked the kinds against the parameter types), and
+            // `ret` has room for the one result; `io` is a live block.
+            unsafe {
+                std::mem::transmute::<*const u8, extern "C" fn(*mut IoBlock, *const u64, *mut u64)>(
+                    tramp,
+                )(io, call.words.as_ptr(), ret.as_mut_ptr());
+            }
+            match ret_ty {
+                colibri_check::types::Ty::Unit => Outcome::Unit,
+                colibri_check::types::Ty::Int(colibri_check::types::IntTy::I64) => {
+                    Outcome::Int(ret[0] as i64)
+                }
+                colibri_check::types::Ty::Float => Outcome::Float(ret[0]),
+                colibri_check::types::Ty::Bool => Outcome::Bool(ret[0] & 0xff != 0),
+                other => panic!("a result the tests do not compare: {other:?}"),
+            }
+        } else {
+            // SAFETY: `code` is the finalized code of a function whose signature is `io` first,
+            // then `raw` in order (the analysis checked the kinds against the parameter types,
+            // and the test passes arguments of those types), and `io` is a live block.
+            unsafe { invoke(call.code, io, &call.raw, ret_ty) }
+        }
+    }
+
+    /// The block a compiled call is run with: no channels or events, the table of the test.
+    pub(super) fn new_io(&self) -> IoBlock {
+        let mut io = IoBlock::empty();
+        io.rt = self.table.as_ptr();
+        io
     }
 
     /// Runs both and asserts that they agree: the same result bit for bit, or the same fault in
@@ -340,6 +439,71 @@ impl Harness {
     }
 }
 
+/// The three machine values of a buffer as compiled code takes them: the address of the first
+/// element, the length, and the frozen byte, read through the offsets of the layout contract
+/// (what a compiled function reads from a `Buffer` it finds in a field).
+pub(super) fn view_words(b: &Rc<BufObj>) -> [u64; 3] {
+    let base = Rc::as_ptr(b).cast::<u8>();
+    // SAFETY: the buffer is alive; the three words are the fields at the published offsets of a
+    // `BufObj` (checked against the layout contract by `Contract`), of these types.
+    unsafe {
+        [
+            base.add(colibri_core::buf::PTR).cast::<u64>().read(),
+            base.add(colibri_core::buf::LEN).cast::<u64>().read(),
+            u64::from(base.add(colibri_core::buf::FROZEN).read()),
+        ]
+    }
+}
+
+/// A function that loads each argument of `target` from an array and calls it (see
+/// `Harness::trampolines`).
+fn define_trampoline(module: &mut JITModule, target: FuncId, name: &str) -> FuncId {
+    use cranelift_codegen::ir::types::I64;
+    use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, UserFuncName};
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+    let callee_sig = module
+        .declarations()
+        .get_function_decl(target)
+        .signature
+        .clone();
+    let mut sig = module.make_signature();
+    sig.params.extend([AbiParam::new(I64); 3]);
+    let id = module
+        .declare_function(&format!("tramp_{name}"), Linkage::Export, &sig)
+        .expect("the trampoline declares");
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig;
+    ctx.func.name = UserFuncName::user(0, 1_000_000 + id.as_u32());
+    let mut fctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let [io, args, ret] = b.block_params(entry)[..] else {
+        unreachable!("three parameters")
+    };
+    let mut vals = vec![io];
+    for (i, p) in callee_sig.params.iter().skip(1).enumerate() {
+        let off = i32::try_from(i * 8).expect("a small offset");
+        vals.push(
+            b.ins()
+                .load(p.value_type, MemFlagsData::trusted(), args, off),
+        );
+    }
+    let callee = module.declare_func_in_func(target, b.func);
+    let call = b.ins().call(callee, &vals);
+    if let Some(r) = b.inst_results(call).first().copied() {
+        b.ins().store(MemFlagsData::trusted(), r, ret, 0);
+    }
+    b.ins().return_(&[]);
+    b.seal_all_blocks();
+    b.finalize(module.target_config());
+    module
+        .define_function(id, &mut ctx)
+        .expect("the trampoline defines");
+    id
+}
+
 /// The fault code of an interpreter panic message.
 fn fault_code_of(message: &str) -> u32 {
     if message == FROZEN_MESSAGE {
@@ -348,8 +512,10 @@ fn fault_code_of(message: &str) -> u32 {
         FAULT_OVERFLOW
     } else if message == "division by zero" || message == "modulo by zero" {
         FAULT_DIV_ZERO
-    } else if message.contains("is empty") {
+    } else if message.contains("is empty") || message.contains("must have the same length") {
         FAULT_INTRINSIC
+    } else if message.contains("does not fit in") {
+        FAULT_CONVERT
     } else if message.contains("out of bounds") {
         FAULT_BOUNDS
     } else if message.contains("while") || message.contains("during iteration") {
@@ -604,7 +770,7 @@ fn a_layout_with_another_slot_number_is_refused() {
 
 /// `layout` with the entry `name` set to `value` (through the recorded form, as an object's
 /// numbers are read back).
-fn with_entry(
+pub(super) fn with_entry(
     layout: &colibri_core::layout::Layout,
     name: &str,
     value: u64,
@@ -1028,7 +1194,7 @@ fn outer(a: int) -> int {
 
 // ---- what is refused ----
 
-fn refusal(src: &str, root: &str) -> super::Refusal {
+pub(super) fn refusal(src: &str, root: &str) -> super::Refusal {
     match Harness::try_new(src, &[root]) {
         Err(Error::Refused(r)) => r,
         Err(other) => panic!("{other}"),
@@ -1253,7 +1419,7 @@ fn elem(xs: List[()], i: int) -> int {
 /// What the objects of a test hold, as bits: every field of an object, or every element of a
 /// list, and what the objects and lists among them hold, in order (`()` is nothing). The test
 /// data has no cycles.
-fn contents(v: &CoValue) -> Vec<u64> {
+pub(super) fn contents(v: &CoValue) -> Vec<u64> {
     let mut out = Vec::new();
     let each = |x: &CoValue, out: &mut Vec<u64>| match x {
         CoValue::Unit => {}
@@ -1261,6 +1427,17 @@ fn contents(v: &CoValue) -> Vec<u64> {
         CoValue::Float(f) => out.push(f.to_bits()),
         CoValue::Bool(b) => out.push(u64::from(*b)),
         CoValue::Obj(_) | CoValue::List(_) => out.extend(contents(x)),
+        // A buffer: its length, whether it is frozen, and its elements as words (the last one
+        // padded with zeros).
+        CoValue::Buf(b) => {
+            out.push(b.len() as u64);
+            out.push(u64::from(b.is_frozen()));
+            out.extend(b.to_bytes().chunks(8).map(|c| {
+                let mut w = [0u8; 8];
+                w[..c.len()].copy_from_slice(c);
+                u64::from_le_bytes(w)
+            }));
+        }
         other => panic!("not a scalar, an object or a list: {other:?}"),
     };
     match v {
@@ -1281,7 +1458,7 @@ impl Drop for Harness {
 
 impl Harness {
     /// Calls an interpreter function that takes no arguments and gives a fresh object or list.
-    fn make(&mut self, name: &str) -> CoValue {
+    pub(super) fn make(&mut self, name: &str) -> CoValue {
         let id = self.fn_id(name);
         let v = self
             .machine
@@ -1293,7 +1470,7 @@ impl Harness {
 
     /// Runs `name` in the interpreter on `a` and compiled on `b` (two equal objects, lists or
     /// lists of them), and checks the results and then what the two hold.
-    fn check_state(&mut self, name: &str, a: &Arg, b: &Arg, rest: &[Arg]) -> Outcome {
+    pub(super) fn check_state(&mut self, name: &str, a: &Arg, b: &Arg, rest: &[Arg]) -> Outcome {
         let (mut ia, mut ib) = (vec![a.clone()], vec![b.clone()]);
         ia.extend_from_slice(rest);
         ib.extend_from_slice(rest);
@@ -2156,12 +2333,15 @@ fn a_host_function_the_compiler_cannot_call_is_refused_with_its_name_and_the_rea
         "@host class AudioIO {}\nimpl AudioIO {\n    @realtime fn frames(self) -> int\n}\n@realtime fn get() -> AudioIO\n",
         "@realtime\nfn f() -> int {\n    let io = get()\n    return io.frames()\n}\n",
     );
-    assert!(m.contains("not yet") && m.contains("row 8"), "{m}");
+    assert!(m.contains("not yet") && m.contains("`clap` package"), "{m}");
     let m = refuse(
         "@realtime fn view(a: int) -> Slice[float]\n",
         "@realtime\nfn f(a: int) -> int {\n    let v = view(a)\n    return v.len()\n}\n",
     );
-    assert!(m.contains("`host.view`") && m.contains("row 8"), "{m}");
+    assert!(
+        m.contains("`host.view`") && m.contains("not yet built"),
+        "{m}"
+    );
 }
 
 /// Only the standard library's `math` (interface name `std.math`, which `Vm::module`, bindings and
@@ -2791,6 +2971,28 @@ fn the_math_host_functions_the_compiler_lowers_are_the_pinned_twenty_one() {
 #[test]
 fn every_m1_row_is_covered_or_waits_for_a_named_row() {
     let covered = [
+        (
+            "buffer_index_read_write_len",
+            "row_buffer_index_read_write_len",
+        ),
+        (
+            "buffer_narrow_element_types",
+            "row_buffer_narrow_element_types",
+        ),
+        ("buffer_bulk_operations", "row_buffer_bulk_operations"),
+        (
+            "buffer_in_a_field_and_a_list",
+            "row_buffer_in_a_field_and_a_list",
+        ),
+        (
+            "slice_index_read_write_len",
+            "row_slice_index_read_write_len",
+        ),
+        (
+            "slice_narrow_element_types",
+            "row_slice_narrow_element_types",
+        ),
+        ("slice_bulk_operations", "row_slice_bulk_operations"),
         ("scalar_control_flow", "row_scalar_control_flow"),
         ("match_bool", "row_match_on_bools_and_ints"),
         (
@@ -2847,12 +3049,15 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
             "a_realtime_host_function_is_a_call_through_the_table_with_the_interpreters_result",
         ),
     ];
-    let this_file = include_str!("tests.rs");
+    let files = [include_str!("tests.rs"), include_str!("tests_buf.rs")];
     for (row, test) in covered {
-        let at = this_file.find(&format!("\nfn {test}() {{"));
+        let found = files.iter().any(|file| {
+            file.find(&format!("\nfn {test}() {{"))
+                .is_some_and(|at| file[..at].trim_end().ends_with("#[test]"))
+        });
         assert!(
-            at.is_some_and(|at| this_file[..at].trim_end().ends_with("#[test]")),
-            "row {row}: no test `{test}` in this file"
+            found,
+            "row {row}: no test `{test}` in the files of the tests"
         );
     }
     let waits = [
@@ -2867,14 +3072,6 @@ fn every_m1_row_is_covered_or_waits_for_a_named_row() {
         "panic_with_a_literal_not_taken",
         "assert_with_a_literal_message",
         "f32_widens_to_float",
-        // 8: buffers and slices.
-        "buffer_index_read_write_len",
-        "buffer_narrow_element_types",
-        "buffer_bulk_operations",
-        "buffer_in_a_field_and_a_list",
-        "slice_index_read_write_len",
-        "slice_narrow_element_types",
-        "slice_bulk_operations",
     ];
     let mut want = m1_rows();
     want.sort();
