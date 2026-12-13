@@ -313,7 +313,7 @@ fn walk_place<V: Visitor>(p: &mut Place, v: &mut V) {
         Anchor::Local(l) => v.local(l),
         Anchor::Global(_) => {}
         Anchor::ClassField(e, _) => walk_expr(e, v),
-        Anchor::ListElem(a, b, _) | Anchor::MapEntry(a, b, _) => {
+        Anchor::ListElem(a, b, _) | Anchor::MapEntry(a, b, _) | Anchor::BufElem(a, b) => {
             walk_expr(a, v);
             walk_expr(b, v);
         }

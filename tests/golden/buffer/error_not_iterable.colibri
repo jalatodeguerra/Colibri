@@ -1,0 +1,6 @@
+fn main() {
+    let b = Buffer[float](2)
+    for x in b { // error: cannot loop over a value of type `Buffer[float]`
+        print(x)
+    }
+}

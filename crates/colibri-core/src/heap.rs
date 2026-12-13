@@ -92,6 +92,12 @@ pub fn freeze_deep(v: &Value) -> usize {
                     todo.extend(o.snapshot());
                 }
             }
+            Value::Buf(b) => {
+                if seen.insert(Rc::as_ptr(b) as usize) {
+                    visited += 1;
+                    b.freeze();
+                }
+            }
             Value::Struct(s) => todo.extend(s.fields.iter().cloned()),
             Value::Tuple(items) => todo.extend(items.iter().cloned()),
             Value::Enum(e) => todo.extend(e.payload.iter().cloned()),

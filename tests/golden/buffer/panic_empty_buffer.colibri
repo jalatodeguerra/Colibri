@@ -1,0 +1,6 @@
+fn main() {
+    let b = Buffer[f32](0)
+    b[0] = f32(1.0)
+}
+
+// panic: index 0 out of bounds for Buffer[f32] of length 0

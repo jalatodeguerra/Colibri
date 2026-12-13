@@ -148,6 +148,7 @@ pub fn runtime_key(v: &Value) -> Option<TypeKey> {
         Value::Obj(o) => TypeKey::Adt(o.ty()),
         Value::Host(r) => TypeKey::Adt(r.ty),
         Value::Range(_) => TypeKey::Range,
+        Value::Buf(_) => TypeKey::Adt(colibri_check::types::BUFFER_TYPE),
         Value::Weak(_)
         | Value::Dyn(_)
         | Value::Fn(..)

@@ -123,6 +123,7 @@ class __IterSkipWhile[T] {
     f: fn(T) -> bool
     skipping: bool
 }
+class Buffer[T] {}
 impl[T, U] Iter[U] for __IterMap[T, U] {
     fn next(self) -> U? {
         match self.src.next() {

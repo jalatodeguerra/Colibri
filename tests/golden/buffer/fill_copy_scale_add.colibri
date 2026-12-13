@@ -1,0 +1,48 @@
+fn main() {
+    let a = Buffer[float](4)
+    let b = Buffer[float](4)
+    a.fill(2.0)
+    b.copy_from(a)
+    a.scale(0.5)
+    b.add_from(a, 3.0)
+    print(a[0])
+    print(b[3])
+    a.add_from(a, 1.0)
+    print(a[1])
+    let f = Buffer[f32](2)
+    f.fill(f32(1.5))
+    f.scale(2.0)
+    print(f[1])
+    let g = Buffer[f32](2)
+    g.copy_from(f)
+    g.add_from(f, 0.5)
+    print(g[0])
+    let i = Buffer[i32](2)
+    i.fill(i32(4))
+    let j = Buffer[i32](2)
+    j.copy_from(i)
+    print(j[1])
+    let u = Buffer[u8](2)
+    u.fill(u8(9))
+    print(u[0])
+    a.copy_from(a)
+    print(a[0])
+    b.scale_from(a, 4.0)
+    print(b[2])
+    g.scale_from(f, 0.25)
+    print(g[1])
+    a.scale_from(a, -1.0)
+    print(a[3])
+}
+
+// expect: 1.0
+// expect: 5.0
+// expect: 2.0
+// expect: 3.0
+// expect: 4.5
+// expect: 4
+// expect: 9
+// expect: 2.0
+// expect: 8.0
+// expect: 0.75
+// expect: -2.0

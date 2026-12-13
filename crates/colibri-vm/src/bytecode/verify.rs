@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use super::{Chunk, Op, PAD, Reg};
+use super::{BufKind, Chunk, Op, PAD, Reg};
 
 impl Op {
     /// One past the highest register that the dispatch loop reads or writes without a bounds
@@ -64,6 +64,13 @@ impl Op {
             | Op::Unpack { d, s, .. }
             | Op::UnpackMove { l: d, s, .. } => end!(d, s),
             Op::StrStartsWith { d, s, p } => end!(d, s, p),
+            Op::Buf {
+                kind: BufKind::BufLen,
+                x,
+                b,
+                ..
+            } => end!(x, b),
+            Op::Buf { x, b, i, .. } => end!(x, b, i),
             Op::AddFieldF { d, l, b, .. }
             | Op::SubFieldF { d, l, b, .. }
             | Op::MulFieldF { d, l, b, .. }

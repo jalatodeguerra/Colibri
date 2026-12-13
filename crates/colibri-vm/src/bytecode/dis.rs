@@ -5,7 +5,7 @@ use std::fmt::Write;
 
 use colibri_core::value::Value;
 
-use super::{Chunk, Op, Reg, Site};
+use super::{BufKind, Chunk, Op, Reg, Site};
 
 impl Chunk {
     /// The instructions, one per line (`pc  op`), for tests and debugging.
@@ -192,6 +192,11 @@ impl Chunk {
             Op::FromWeak { d, s } => format!("FromWeak r{d} r{s}"),
             Op::ListGetAt { d, l, i } => format!("ListGetAt r{d} r{l}[r{i}]"),
             Op::ListSetAt { l, i, v } => format!("ListSetAt r{l}[r{i}] r{v}"),
+            Op::Buf { kind, x, b, i } => match kind {
+                BufKind::BufGet | BufKind::BufGetW => format!("{kind:?} r{x} r{b}[r{i}]"),
+                BufKind::BufSet | BufKind::BufSetN => format!("{kind:?} r{b}[r{i}] r{x}"),
+                BufKind::BufLen => format!("BufLen r{x} r{b}"),
+            },
             Op::MapGetAt { d, m, k } => format!("MapGetAt r{d} r{m}[r{k}]"),
             Op::MapSetAt { m, k, v } => format!("MapSetAt r{m}[r{k}] r{v}"),
             Op::PlaceGet { d, a, b } => format!("PlaceGet r{d} r{a} r{b}"),

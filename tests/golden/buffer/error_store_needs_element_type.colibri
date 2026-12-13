@@ -1,0 +1,5 @@
+fn main() {
+    let b = Buffer[f32](2)
+    let x = 1.5 * 2.0
+    b[0] = x // error: expected `f32`, found `float`
+}

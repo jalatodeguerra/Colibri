@@ -1,0 +1,51 @@
+fn fill_ramp(b: Buffer[float]) {
+    let mut i = 0
+    while i < b.len() {
+        b[i] = float(i) * 0.5
+        i += 1
+    }
+}
+
+fn sum(b: Buffer[float]) -> float {
+    let mut s = 0.0
+    let mut i = 0
+    while i < b.len() {
+        s += b[i]
+        i += 1
+    }
+    return s
+}
+
+fn mix(f: Buffer[f32], n: Buffer[i32], u: Buffer[u8]) -> float {
+    let mut acc = 0.0
+    let mut i = 0
+    while i < f.len() {
+        f[i] = f32(float(i) * 0.1)
+        n[i] = i32(i * 3)
+        u[i] = u8(i % 256)
+        acc += f[i] + float(n[i]) + float(u[i])
+        i += 1
+    }
+    return acc
+}
+
+fn main() {
+    let b = Buffer[float](2000)
+    let mut total = 0.0
+    let mut round = 0
+    while round < 20 {
+        fill_ramp(b)
+        total += sum(b)
+        round += 1
+    }
+    print(total)
+    let f = Buffer[f32](1000)
+    let n = Buffer[i32](1000)
+    let u = Buffer[u8](1000)
+    print(mix(f, n, u))
+    print(mix(f, n, u))
+}
+
+// expect: 19990000.0
+// expect: 1673166.0000000224
+// expect: 1673166.0000000224

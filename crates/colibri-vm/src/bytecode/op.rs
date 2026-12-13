@@ -985,6 +985,20 @@ pub enum Op {
         base: Reg,
         kind: ChanKind,
     },
+    /// An element of a `Buffer`, or its length (real-time design §3.4); `kind` says which:
+    /// `BufGet` is `x = b[i]`, the element as a scalar of its type (`f32` as an `f32`, `float` as
+    /// a `float`, `i32`, `int` and `u8` as an `int`); `BufGetW` is `x = float(b[i])` of an `f32`
+    /// buffer; `BufSet` is `b[i] = x` with `x` of the element type; `BufSetN` is `b[i] = f32(x)`
+    /// of an `f32` buffer and a `float` `x`; `BufLen` is `x = b.len()` (`i` unused). An index out
+    /// of range panics, and so does a write to a frozen buffer. One instruction with a kind, as
+    /// for `Pause`, `Join` and `Chan`: five more variants changed the code of the interpreter
+    /// loop (one instruction more per iteration of a counted loop, measured), one does not.
+    Buf {
+        kind: BufKind,
+        x: Reg,
+        b: Reg,
+        i: Reg,
+    },
 }
 
 /// What an [`Op::Count`] counts.
@@ -997,6 +1011,21 @@ pub enum RcKind {
     Drop,
     /// The deep copy a `x.clone()` makes.
     Clone,
+}
+
+/// Which [`Op::Buf`] instruction (the names of real-time design §3.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufKind {
+    /// `x = b[i]`.
+    BufGet,
+    /// `x = float(b[i])` of an `f32` buffer: the read and the widening in one.
+    BufGetW,
+    /// `b[i] = x`.
+    BufSet,
+    /// `b[i] = f32(x)` of an `f32` buffer and a `float` `x`: the narrowing and the store in one.
+    BufSetN,
+    /// `x = b.len()`.
+    BufLen,
 }
 
 /// What a [`Op::Pause`] waits for.
@@ -1165,6 +1194,7 @@ impl Op {
             | Op::Unhold
             | Op::ListGetAt { .. }
             | Op::ListSetAt { .. }
+            | Op::Buf { .. }
             | Op::MapGetAt { .. }
             | Op::MapSetAt { .. }
             | Op::SetPath { .. }

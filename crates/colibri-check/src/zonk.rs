@@ -341,7 +341,7 @@ impl Zonker<'_, '_> {
         match &mut p.anchor {
             Anchor::Local(_) | Anchor::Global(_) => {}
             Anchor::ClassField(e, _) => self.expr(e),
-            Anchor::ListElem(a, b, _) | Anchor::MapEntry(a, b, _) => {
+            Anchor::ListElem(a, b, _) | Anchor::MapEntry(a, b, _) | Anchor::BufElem(a, b) => {
                 self.expr(a);
                 self.expr(b);
             }

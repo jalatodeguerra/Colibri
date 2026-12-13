@@ -535,6 +535,9 @@ pub enum Anchor {
     ListElem(Box<Expr>, Box<Expr>, String),
     /// A map entry: map, key, and the source text of the map for guard messages.
     MapEntry(Box<Expr>, Box<Expr>, String),
+    /// An element of a `Buffer[T]`: buffer and index. The place's type is the element type, and its
+    /// path is always empty (an element is a number).
+    BufElem(Box<Expr>, Box<Expr>),
 }
 
 /// A step through a value type (struct field or tuple element).
@@ -1195,6 +1198,22 @@ pub enum Builtin {
     BytesBuilderIsEmpty,
     BytesBuilderClear,
     BytesBuilderToBytes,
+    // ---- Buffer[T] (real-time design §3) ----
+    /// `Buffer[T](n)`: a zeroed buffer of `n` elements. The second argument is the element type, an
+    /// `int` literal: the number of `colibri_core::buf::ElemKind`.
+    BufNew,
+    /// `b.len()`.
+    BufLen,
+    /// `b.fill(x)`: `x` is of the element type.
+    BufFill,
+    /// `b.copy_from(src)`: same length, regions may overlap (`memmove`).
+    BufCopyFrom,
+    /// `b.scale(k)`: `b[i] *= k`, floating-point buffers.
+    BufScale,
+    /// `b.add_from(src, k)`: `b[i] += src[i] * k`, floating-point buffers.
+    BufAddFrom,
+    /// `b.scale_from(src, k)`: `b[i] = src[i] * k`, floating-point buffers.
+    BufScaleFrom,
     // ---- ranges and iterators ----
     RangeContains,
     RangeLen,

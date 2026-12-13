@@ -14,6 +14,7 @@ pub use smallvec::{Array, SmallVec};
 use colibri_check::hir::FnId;
 use colibri_check::types::TypeId;
 
+pub use crate::buf::BufObj;
 pub use crate::closure::{CellObj, ClosureObj};
 pub use crate::heap::{ClassObj, ListObj, MapObj, SetObj};
 pub use crate::hostheap::HostRef;
@@ -86,6 +87,9 @@ pub enum Value {
     /// An iterator object of a built-in collection, string or range; it implements `Iter[T]`
     /// for the program (reference semantics).
     Iter(Rc<IterObj>),
+    /// A `Buffer[T]`: numeric elements in one block of memory (reference type, real-time design
+    /// §3).
+    Buf(Rc<BufObj>),
 }
 
 // A value is a tag and at most 16 bytes of payload (`Str(Rc<str>)` is a fat pointer, `Fn(FnId, Rc<str>)`
@@ -159,6 +163,7 @@ pub mod layout {
     pub const TAG_CELL: u8 = 24;
     pub const TAG_RANGE: u8 = 25;
     pub const TAG_ITER: u8 = 26;
+    pub const TAG_BUF: u8 = 27;
     /// The first tag of a variant that is not a plain scalar.
     pub const FIRST_BOXED: u8 = TAG_STR;
 
@@ -193,6 +198,7 @@ pub mod layout {
             Value::Cell(_) => TAG_CELL,
             Value::Range(_) => TAG_RANGE,
             Value::Iter(_) => TAG_ITER,
+            Value::Buf(_) => TAG_BUF,
         }
     }
 
@@ -283,7 +289,30 @@ pub mod layout {
     /// The size of a class object.
     pub const OBJ_SIZE: usize = size_of::<crate::heap::ClassObj>();
 
+    /// A numeric buffer (`BufObj`, real-time design §3.2 and §7.4.6), at `Rc::as_ptr` of the `Rc`
+    /// that a `Buf` value holds: the pointer to the first element at [`BUF_PTR`], the number of
+    /// elements (a `usize`) at [`BUF_LEN`], the element type (a `u8`, the number of
+    /// `buf::ElemKind`: 0 `f32`, 1 `float`, 2 `i32`, 3 `int`, 4 `u8`) at [`BUF_ELEM`], the
+    /// `frozen` flag (a `bool` byte) at [`BUF_FROZEN`] (code that writes elements must see 0
+    /// there), and the block the object owns at [`BUF_STORAGE`] (freed by the object; never read
+    /// by compiled code). Element `i` is at `ptr + i * size` (4, 8, 4, 8, 1 bytes), naturally
+    /// aligned: the block is 8-aligned. Nothing is read through `ptr` while the length is 0 (it
+    /// may be dangling or null then). The pointer and the length of an owned buffer do not change
+    /// while the buffer lives; a field added later goes after `storage`. Reading and writing
+    /// elements through `ptr` is allowed to code that has checked `i < len` (native code must not
+    /// treat the loads as read-only or move them across a call: a bulk operation or another
+    /// reference may write the same memory).
+    pub const BUF_PTR: usize = crate::buf::PTR;
+    pub const BUF_LEN: usize = crate::buf::LEN;
+    pub const BUF_ELEM: usize = crate::buf::ELEM;
+    pub const BUF_FROZEN: usize = crate::buf::FROZEN;
+    pub const BUF_STORAGE: usize = crate::buf::STORAGE;
+    /// The size of a buffer object.
+    pub const BUF_SIZE: usize = crate::buf::SIZE;
+
     const _: () = {
+        assert!(BUF_PTR == 0 && BUF_LEN == 8 && BUF_ELEM == 16 && BUF_FROZEN == 17);
+        assert!(BUF_STORAGE == 24 && BUF_SIZE == 32);
         assert!(crate::heap::LIST_BODY == 0);
         assert!(LIST_BORROW == 0 && LIST_LEN == 8 && LIST_CAP == 16 && LIST_PTR == 24);
         assert!(LIST_BODY_SIZE == 32);
@@ -296,7 +325,7 @@ pub mod layout {
 
     const _: () = assert!(size_of::<Value>() == SIZE && align_of::<Value>() == ALIGN);
     const _: () = assert!(size_of::<Option<Value>>() == SIZE);
-    const _: () = assert!(TAG_ITER as usize + 1 == 27, "a variant was added");
+    const _: () = assert!(TAG_BUF as usize + 1 == 28, "a variant was added");
 
     /// What can be read at build time: every scalar the native tier touches, built as a constant.
     const _: () = {
@@ -403,6 +432,7 @@ impl PartialEq for Value {
             (Value::Cell(a), Value::Cell(b)) => Rc::ptr_eq(a, b),
             (Value::Range(a), Value::Range(b)) => a == b,
             (Value::Iter(a), Value::Iter(b)) => Rc::ptr_eq(a, b),
+            (Value::Buf(a), Value::Buf(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -888,6 +918,10 @@ mod tests {
                 })),
             ),
             ("Iter", Value::Iter(IterObj::over_list(list))),
+            (
+                "Buf",
+                Value::Buf(BufObj::zeroed(crate::buf::ElemKind::F32, 2).unwrap()),
+            ),
         ]
     }
 
@@ -898,7 +932,7 @@ mod tests {
     #[test]
     fn every_variant_has_its_declared_tag() {
         let all = every_variant();
-        assert_eq!(all.len(), usize::from(layout::TAG_ITER) + 1);
+        assert_eq!(all.len(), usize::from(layout::TAG_BUF) + 1);
         for (i, (name, v)) in all.iter().enumerate() {
             assert_eq!(layout::tag_byte(v), layout::declared_tag(v), "{name}");
             assert_eq!(

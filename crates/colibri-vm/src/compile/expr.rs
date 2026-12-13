@@ -10,7 +10,7 @@ use colibri_check::types::{IntTy, Ty};
 use colibri_syntax::Span;
 
 use super::{FnCompiler, Kind, kind_of};
-use crate::bytecode::{Op, OperatorSite, Reg, Site};
+use crate::bytecode::{BufKind, Op, OperatorSite, Reg, Site};
 use colibri_core::value::Value;
 
 /// Whether evaluating `e` may assign a local of the running frame. Conservative: anything that
@@ -216,6 +216,26 @@ impl FnCompiler<'_> {
             ExprKind::For(f) => {
                 self.for_expr(f, span);
                 self.emit(Op::LoadUnit { d: dst }, span);
+            }
+            // `float(b[i])` of an `f32` buffer: the load and the widening are one instruction.
+            ExprKind::Coerce(inner, Coercion::F32ToFloat)
+                if matches!(
+                    &inner.kind,
+                    ExprKind::Read(p) if matches!(p.anchor, Anchor::BufElem(..)) && p.path.is_empty()
+                ) =>
+            {
+                if let ExprKind::Read(p) = &inner.kind {
+                    let res = self.resolve_anchor(p, false, span);
+                    self.emit(
+                        Op::Buf {
+                            kind: BufKind::BufGetW,
+                            x: dst,
+                            b: res.a,
+                            i: res.b,
+                        },
+                        span,
+                    );
+                }
             }
             ExprKind::Coerce(inner, how) => {
                 let s = self.operand(inner, false);
