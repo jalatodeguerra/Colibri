@@ -36,6 +36,8 @@ const PRELUDE_CLASSES: &[&str] = &[
     "Shared",
     "Mutex",
     "Buffer",
+    "Slice",
+    "SliceMut",
 ];
 
 /// The prelude classes of thread tasks.
@@ -620,6 +622,8 @@ impl<'a> Checker<'a> {
             let (ty, weak) = self.with_depr_ctx(&[DeprKey::Type(id), key], |ck| {
                 ck.resolve_field_type(&f.ty, is_class)
             });
+            let owner = self.types[id.0 as usize].display_name().into_owned();
+            self.check_field_lent(&ty, &owner, &f.name.name, f.name.span);
             let (rename, skip, skip_none, describe) = self.field_attrs(f, &ty, key);
             fields.push(FieldDef {
                 name: f.name.name.clone(),
@@ -801,12 +805,24 @@ impl<'a> Checker<'a> {
             let (fields, named) = match &v.payload {
                 VariantPayload::Unit => (Vec::new(), false),
                 VariantPayload::Positional(tys) => {
+                    let owner = format!(
+                        "{}.{}",
+                        self.types[id.0 as usize].display_name(),
+                        v.name.name
+                    );
                     let fields = tys
                         .iter()
                         .enumerate()
-                        .map(|(i, t)| FieldDef {
+                        .map(|(i, t)| {
+                            let ty = self.resolve_type(t);
+                            self.check_field_lent(&ty, &owner, &i.to_string(), t.span);
+                            (i, t, ty)
+                        })
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .map(|(i, t, ty)| FieldDef {
                             name: i.to_string(),
-                            ty: self.resolve_type(t),
+                            ty,
                             span: t.span,
                             weak: false,
                             default: None,
@@ -829,6 +845,12 @@ impl<'a> Checker<'a> {
                             continue;
                         }
                         let ty = self.resolve_type(&f.ty);
+                        let owner = format!(
+                            "{}.{}",
+                            self.types[id.0 as usize].display_name(),
+                            v.name.name
+                        );
+                        self.check_field_lent(&ty, &owner, &f.name.name, f.name.span);
                         fields.push(FieldDef {
                             name: f.name.name.clone(),
                             ty,

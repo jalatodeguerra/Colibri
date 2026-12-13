@@ -572,6 +572,17 @@ impl FnCtx<'_, '_> {
         }
     }
 
+    /// The text of a `Slice` or `SliceMut` value (`Slice[f32](len 4)`): the run-time object is a
+    /// buffer's, so the checker says which name it shows under.
+    pub(crate) fn show_slice(&self, value: Expr) -> Expr {
+        let span = value.span;
+        let which = i64::from(
+            matches!(self.infer.shallow(&value.ty), Ty::Adt(id, _) if id == crate::types::SLICE_MUT_TYPE),
+        );
+        let kind = self.mk(hir::ExprKind::Lit(hir::Lit::Int(which)), Ty::INT, span);
+        self.builtin_call(Builtin::BufShow, vec![value, kind], Ty::Str, span)
+    }
+
     /// A call of a built-in operation with every argument given.
     pub fn builtin_call(&self, op: Builtin, args: Vec<Expr>, ty: Ty, span: Span) -> Expr {
         let call = hir::ExprKind::Call(Box::new(hir::Call {

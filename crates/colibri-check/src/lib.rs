@@ -31,6 +31,7 @@ mod ifaces;
 pub mod infer;
 pub mod insight;
 mod iter;
+mod lent;
 mod loops;
 mod matching;
 mod members;

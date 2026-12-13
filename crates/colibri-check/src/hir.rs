@@ -691,6 +691,9 @@ pub enum Coercion {
     ResultIntoError(ErrorConv),
     /// An `f32` becomes a `float` (DESIGN §5.1); lossless.
     F32ToFloat,
+    /// A `Buffer[T]` or `SliceMut[T]` is lent as a `Slice[T]` or `SliceMut[T]` (real-time design
+    /// §3.1). The same object at run time: nothing runs.
+    ToSlice,
 }
 
 /// How a value is turned into an `Error`: the engine records the implementation with the error
@@ -1292,6 +1295,9 @@ pub enum Builtin {
     BytesBuilderClear,
     BytesBuilderToBytes,
     // ---- Buffer[T] (real-time design §3) ----
+    /// What `show` prints for a `Slice` or `SliceMut` (the object is a `Buffer`'s): the second
+    /// argument is an `int` literal, 0 for `Slice` and 1 for `SliceMut`.
+    BufShow,
     /// `Buffer[T](n)`: a zeroed buffer of `n` elements. The second argument is the element type, an
     /// `int` literal: the number of `colibri_core::buf::ElemKind`.
     BufNew,

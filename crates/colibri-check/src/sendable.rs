@@ -103,16 +103,16 @@ const SHOWN_STEPS: usize = 12;
 /// arguments grow at each level (`struct Nest[T] { inner: List[Nest[List[T]]] }`, or double:
 /// `struct Chain[T] { next: Chain[(T, T)]? }`) never repeats a type, so only a size stops the walk.
 /// What lies beyond it is left to the copy at run time, like a type parameter.
-const MAX_TYPE_SIZE: usize = 256;
+pub(crate) const MAX_TYPE_SIZE: usize = 256;
 
 /// How many different types one walk enters. A type that branches while it grows
 /// (`struct Br[X] { a: Br[(X, int)]?, b: Br[(X, str)]? }`) stays under the size for a hundred
 /// levels and has twice the types at each, so a size alone does not stop it. Past the budget the
 /// walk accepts, and the copy at run time decides.
-const MAX_TYPES_VISITED: usize = 1024;
+pub(crate) const MAX_TYPES_VISITED: usize = 1024;
 
 /// The number of constructors in `ty`, counting no further than `limit`.
-fn type_size(ty: &Ty, limit: usize) -> usize {
+pub(crate) fn type_size(ty: &Ty, limit: usize) -> usize {
     let mut n = 1;
     let add = |t: &Ty, n: &mut usize| {
         if *n <= limit {

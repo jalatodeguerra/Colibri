@@ -124,6 +124,8 @@ class __IterSkipWhile[T] {
     skipping: bool
 }
 class Buffer[T] {}
+class Slice[T] {}
+class SliceMut[T] {}
 impl[T, U] Iter[U] for __IterMap[T, U] {
     fn next(self) -> U? {
         match self.src.next() {

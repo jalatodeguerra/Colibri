@@ -79,6 +79,7 @@ pub trait Operators: Engine {
                     other => other,
                 };
             }
+            Coercion::ToSlice => return value,
             Coercion::ToDyn(id) => id.0,
             Coercion::ToDynBound(iface) => {
                 if let Value::Dyn(d) = &value

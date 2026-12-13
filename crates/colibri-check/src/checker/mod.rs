@@ -192,7 +192,7 @@ pub(crate) struct Checker<'a> {
     /// Set while the items of the host interface are collected.
     /// The standard library's module names, as the loader found them.
     pub(crate) std_modules: Vec<String>,
-    collecting_host: bool,
+    pub(crate) collecting_host: bool,
     /// How many host functions are declared so far.
     host_fn_count: u32,
     /// Whether each host function (by [`HostFnId`]) reads its call's type arguments.
@@ -217,6 +217,8 @@ pub(crate) struct Checker<'a> {
     error_count: usize,
     /// Deduplication set for `report_lint`.
     lints_seen: HashSet<(Span, String)>,
+    /// The lent-type errors reported, so that a signature and its body say each once.
+    pub(crate) lent_seen: HashSet<(Span, String)>,
     /// The warnings an `@allow` silences, and the span of the item it is on.
     pub(crate) allows: Vec<(Span, Vec<&'static str>)>,
     /// What the zonker records for [`crate::insight`], when asked to.
@@ -505,6 +507,7 @@ impl<'a> Checker<'a> {
             diags: Vec::new(),
             error_count: 0,
             lints_seen: HashSet::new(),
+            lent_seen: HashSet::new(),
             allows: Vec::new(),
             facts: None,
             refs: None,

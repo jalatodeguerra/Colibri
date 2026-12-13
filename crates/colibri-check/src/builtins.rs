@@ -21,7 +21,8 @@ use crate::optres::{
 use crate::suggest;
 use crate::types::{
     BUFFER_TYPE, BYTES_BUILDER_TYPE, CHANNEL_TYPE, COGROUP_TYPE, COROUTINE_TYPE, ERROR_TYPE, ITER,
-    IntTy, MUTEX_TYPE, RESULT_TYPE, SHARED_TYPE, SIGNAL_TYPE, STR_BUILDER_TYPE, TASK_TYPE, Ty,
+    IntTy, MUTEX_TYPE, RESULT_TYPE, SHARED_TYPE, SIGNAL_TYPE, SLICE_MUT_TYPE, SLICE_TYPE,
+    STR_BUILDER_TYPE, TASK_TYPE, Ty,
 };
 
 /// What a method needs of the element type beyond its signature.
@@ -624,6 +625,10 @@ fn bytes_builder_sig(name: &str) -> Option<Sig> {
     })
 }
 
+/// The methods of a `Slice[T]`: it only reads.
+const SLICE_METHODS: &[&str] = &["len"];
+
+/// The methods of a `Buffer[T]` and a `SliceMut[T]`.
 const BUFFER_METHODS: &[&str] = &[
     "len",
     "fill",
@@ -637,7 +642,8 @@ const BUFFER_METHODS: &[&str] = &[
 /// `scale_from` take a `float` factor, and only buffers of `f32` and `float` have them (the call
 /// checker says so).
 fn buffer_sig(t: &Ty, name: &str) -> Option<Sig> {
-    let this = Ty::Adt(BUFFER_TYPE, vec![t.clone()]);
+    // The source of a copy may be any of the three (`Buffer` and `SliceMut` convert to `Slice`).
+    let this = Ty::Adt(crate::types::SLICE_TYPE, vec![t.clone()]);
     Some(match name {
         "len" => sig(Builtin::BufLen, vec![], Ty::INT),
         "fill" => sig(Builtin::BufFill, vec![("value", t.clone())], Ty::Unit),
@@ -989,7 +995,12 @@ pub(crate) fn builtin_method_exists(ty: &Ty, name: &str) -> bool {
         Ty::Adt(MUTEX_TYPE, a) if a.len() == 1 => mutex_sig(&a[0], name, &mut fresh).is_some(),
         Ty::Adt(STR_BUILDER_TYPE, _) => name == "write" || str_builder_sig(name).is_some(),
         Ty::Adt(BYTES_BUILDER_TYPE, _) => bytes_builder_sig(name).is_some(),
-        Ty::Adt(BUFFER_TYPE, a) if a.len() == 1 => buffer_sig(&a[0], name).is_some(),
+        Ty::Adt(SLICE_TYPE, a) if a.len() == 1 => {
+            SLICE_METHODS.contains(&name) && buffer_sig(&a[0], name).is_some()
+        }
+        Ty::Adt(BUFFER_TYPE | SLICE_MUT_TYPE, a) if a.len() == 1 => {
+            buffer_sig(&a[0], name).is_some()
+        }
         _ => false,
     }
 }
@@ -1062,7 +1073,11 @@ pub(crate) fn builtin_methods(ty: &Ty) -> Vec<crate::members::MethodSig> {
             .iter()
             .map(|n| (*n, bytes_builder_sig(n)))
             .collect(),
-        Ty::Adt(BUFFER_TYPE, a) if a.len() == 1 => BUFFER_METHODS
+        Ty::Adt(SLICE_TYPE, a) if a.len() == 1 => SLICE_METHODS
+            .iter()
+            .map(|n| (*n, buffer_sig(&a[0], n)))
+            .collect(),
+        Ty::Adt(BUFFER_TYPE | SLICE_MUT_TYPE, a) if a.len() == 1 => BUFFER_METHODS
             .iter()
             .map(|n| (*n, buffer_sig(&a[0], n)))
             .collect(),
@@ -1179,7 +1194,30 @@ impl FnCtx<'_, '_> {
             Ty::Adt(BYTES_BUILDER_TYPE, _) => {
                 (bytes_builder_sig(&name.name), BYTES_BUILDER_METHODS)
             }
-            Ty::Adt(BUFFER_TYPE, a) if a.len() == 1 => {
+            Ty::Adt(SLICE_TYPE, a) if a.len() == 1 => {
+                if BUFFER_METHODS.contains(&name.name.as_str())
+                    && !SLICE_METHODS.contains(&name.name.as_str())
+                {
+                    self.check_args_loosely(args);
+                    let shown = self.show(&recv_ty);
+                    self.ck.report(
+                        Diagnostic::error(
+                            format!("`{}` writes, and a `{shown}` is read-only", name.name),
+                            name.span,
+                        )
+                        .with_hint(
+                            "a `Slice` only reads (the host may reuse an input buffer); take a `SliceMut[T]` to write, or write into a `Buffer[T]`",
+                        ),
+                    );
+                    return Ok(self.error_expr(span));
+                }
+                (
+                    buffer_sig(&a[0], &name.name)
+                        .filter(|_| SLICE_METHODS.contains(&name.name.as_str())),
+                    SLICE_METHODS,
+                )
+            }
+            Ty::Adt(BUFFER_TYPE | SLICE_MUT_TYPE, a) if a.len() == 1 => {
                 (buffer_sig(&a[0], &name.name), BUFFER_METHODS)
             }
             _ => return Err(recv),
@@ -1219,7 +1257,7 @@ impl FnCtx<'_, '_> {
         if matches!(
             sig.op,
             Builtin::BufScale | Builtin::BufAddFrom | Builtin::BufScaleFrom
-        ) && let Ty::Adt(BUFFER_TYPE, a) = &recv_ty
+        ) && let Ty::Adt(BUFFER_TYPE | SLICE_MUT_TYPE, a) = &recv_ty
             && let Some(elem) = a.first()
             && !matches!(elem, Ty::F32 | Ty::Float)
         {
@@ -1535,6 +1573,17 @@ impl FnCtx<'_, '_> {
             return self.error_expr(span);
         }
         let ty = recv.ty.clone();
+        if let Ty::Adt(id, _) = self.infer.shallow(&ty)
+            && crate::types::is_slice_type(id)
+        {
+            let shown = self.show(&ty);
+            self.ck.report(
+                Diagnostic::error(format!("a `{shown}` cannot be cloned"), span).with_hint(
+                    "it is memory that something else owns; to keep a copy, make a `Buffer[T](n)` and `copy_from` it",
+                ),
+            );
+            return self.error_expr(span);
+        }
         let call = hir::ExprKind::Call(Box::new(hir::Call {
             callee: Callee::builtin(Builtin::Clone),
             type_args: Vec::new(),

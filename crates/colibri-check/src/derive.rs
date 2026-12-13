@@ -140,6 +140,10 @@ impl FnCtx<'_, '_> {
                     "functions and closures have no `==`; compare something they work on, or keep an id next to the function"
                         .to_string(),
                 ),
+                Ty::Adt(id, _) if crate::types::is_slice_type(*id) => Some(
+                    "a slice has no `==`: it is memory the host lent; compare its elements or its `len()`"
+                        .to_string(),
+                ),
                 Ty::Adt(id, _) => Some(format!(
                     "`{0}` has a part that cannot be compared; implement `Eq` for it: `impl Eq for {0} {{ fn eq(self, other: {0}) -> bool {{ ... }} }}`",
                     self.ck.types[id.0 as usize].display_name()
@@ -149,7 +153,10 @@ impl FnCtx<'_, '_> {
         }
         match &ty {
             // Built-in classes: the program cannot implement `Ord` for them (the orphan rule).
-            Ty::Adt(crate::types::BUFFER_TYPE, _) => Some(
+            Ty::Adt(id, _) if crate::types::is_slice_type(*id) => Some(
+                "a slice has no order and no `==`; compare its elements, or its `len()`".to_string(),
+            ),
+            Ty::Adt(id, _) if crate::types::is_buffer_family(*id) => Some(
                 "a buffer has no order (its `==` is identity); compare its elements, or its `len()`"
                     .to_string(),
             ),

@@ -259,14 +259,14 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        if id == crate::types::BUFFER_TYPE
+        if crate::types::is_buffer_family(id)
             && let Some((elem, at)) = tys.first().zip(args.first())
             && crate::types::buffer_elem_code(elem).is_none()
         {
             let shown = self.show_ty(elem);
             self.report(
                 Diagnostic::error(
-                    format!("a `Buffer` cannot hold `{shown}`: its elements are numbers"),
+                    format!("a `{name}` cannot hold `{shown}`: its elements are numbers"),
                     at.span,
                 )
                 .with_hint(

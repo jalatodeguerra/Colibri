@@ -202,6 +202,14 @@ impl Env<'_> {
             Ty::Dyn(id, dargs) if *id == iface && dargs == args => return Ok(Source::Dyn),
             _ => {}
         }
+        // A lent buffer is memory somebody else owns: it has no `==` or order (what would
+        // compare, the address or the samples?), no hash, and no copy (`clone` would have to
+        // allocate an owned `Buffer`; say `Buffer[T](n)` and `copy_from`).
+        if matches!(ty, Ty::Adt(id, _) if crate::types::is_slice_type(*id))
+            && matches!(iface, EQ | ORD | HASH | CLONE)
+        {
+            return Err(ty.clone());
+        }
         // Every type has `Show` and `Clone`: each concrete type derives them (§7.4).
         if iface == SHOW || iface == CLONE {
             return if self.user_impl_for(ty, iface).is_some() {

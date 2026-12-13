@@ -91,6 +91,14 @@ pub trait BufOps: Engine {
             _ => None,
         };
         let done = match op {
+            Builtin::BufShow => {
+                let name = match args.get(1) {
+                    Some(Value::Int(0)) => "Slice",
+                    Some(Value::Int(1)) => "SliceMut",
+                    _ => return Err(self.internal(fiber, span, "ill-typed `show` of a slice")),
+                };
+                return Ok(Value::Str(std::rc::Rc::from(buf.describe_as(name))));
+            }
             Builtin::BufLen => return Ok(Value::Int(buf.len() as i64)),
             Builtin::BufFill => match args.get(1) {
                 Some(v) => buf.fill(v),

@@ -105,6 +105,7 @@ pub fn prelude_class_maker(id: TypeId) -> Option<&'static str> {
         STR_BUILDER_TYPE => Some("`StrBuilder()`"),
         BYTES_BUILDER_TYPE => Some("`BytesBuilder()`"),
         BUFFER_TYPE => Some("`Buffer[T](n)`"),
+        SLICE_TYPE | SLICE_MUT_TYPE => Some("a `Buffer[T]` passed where a slice is expected"),
         _ => None,
     }
 }
@@ -113,6 +114,24 @@ pub fn prelude_class_maker(id: TypeId) -> Option<&'static str> {
 /// the prelude as an empty generic `class`. `T` is one of `f32 float i32 int u8`. It follows the
 /// last iterator adapter class, so that no id before it moves.
 pub const BUFFER_TYPE: TypeId = TypeId(35);
+
+/// The built-in `Slice[T]` (real-time design §3.1, §3.3): read-only lent numeric memory. In the
+/// Vm it is the run-time object of an owned `Buffer[T]`; the difference is the type, which the
+/// checker keeps second-class (see `crate::lent`). Declared in the prelude like `Buffer`.
+pub const SLICE_TYPE: TypeId = TypeId(36);
+
+/// The built-in `SliceMut[T]`: writable lent numeric memory (the same object as a `Slice`).
+pub const SLICE_MUT_TYPE: TypeId = TypeId(37);
+
+/// Whether `id` is `Slice` or `SliceMut`: the lent types.
+pub fn is_slice_type(id: TypeId) -> bool {
+    id == SLICE_TYPE || id == SLICE_MUT_TYPE
+}
+
+/// Whether `id` is one of the three numeric buffer types (`Buffer`, `Slice`, `SliceMut`).
+pub fn is_buffer_family(id: TypeId) -> bool {
+    id == BUFFER_TYPE || is_slice_type(id)
+}
 
 /// The number that stands for the element type `elem` of a `Buffer` (the `ElemKind` of
 /// `colibri-core`: 0 `f32`, 1 `float`, 2 `i32`, 3 `int`, 4 `u8`), if a buffer can hold it.
@@ -128,7 +147,7 @@ pub fn buffer_elem_code(elem: &Ty) -> Option<u8> {
 }
 
 /// The first id a user-defined type can have.
-pub const FIRST_USER_TYPE: u32 = 36;
+pub const FIRST_USER_TYPE: u32 = 38;
 /// The index of `ok` in the prelude `Result`.
 pub const VARIANT_OK: u32 = 0;
 /// The index of `err` in the prelude `Result`.
