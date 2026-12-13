@@ -373,7 +373,14 @@ pub(super) const ENGINE_CRATES: &[&str] = &[
 /// at all: their API is not the embedding API (`colibri-core` and `colibri-vm` are not
 /// published; `colibri-ffi` is reached through the runtime's `ffi` feature). They are in the
 /// runner's tree through `colibri-runtime`, so a second copy is still refused in the lock.
-pub(super) const INTERNAL_ENGINE_CRATES: &[&str] = &["colibri-core", "colibri-vm", "colibri-ffi"];
+/// `colibri-rt-abi` is the ABI of compiled `@realtime` code, reached through `colibri-vm`'s
+/// `aot` feature.
+pub(super) const INTERNAL_ENGINE_CRATES: &[&str] = &[
+    "colibri-core",
+    "colibri-vm",
+    "colibri-ffi",
+    "colibri-rt-abi",
+];
 
 /// The files of the workspace for these binding crates and this engine source.
 pub fn generate(engine: &Engine, crates: &[BindingCrate]) -> Result<Generated, String> {
