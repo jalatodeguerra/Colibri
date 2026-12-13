@@ -82,13 +82,15 @@ A number type's name converts to it: `int(3.9)` is `3`, and `u8(n)` panics when 
 | Method | On | What it does |
 |--------|----|--------------|
 | `abs()` | signed integers, floats | absolute value (panics for the smallest integer) |
-| `min(other)`, `max(other)` | all numbers | the smaller or the larger of the two |
+| `min(other)`, `max(other)` | all numbers | the smaller or the larger of the two; for floats, a `nan` operand is ignored (`nan` only when both are), and which zero comes back for `0.0` and `-0.0` is not specified |
 | `clamp(lo, hi)` | all numbers | `self` clamped between `lo` and `hi` (panics if `lo > hi` or either bound is `NaN`) |
 | `pow(exp: int)` | integers | power; panics on overflow |
 | `wrapping_add(o)`, `wrapping_sub(o)`, `wrapping_mul(o)` | integers | wrap around instead of panicking |
 | `saturating_add(o)`, `saturating_sub(o)`, `saturating_mul(o)` | integers | stop at the limit |
 | `checked_add(o)`, `checked_sub(o)`, `checked_mul(o)`, `checked_div(o)` | integers | `T?`, `none` on overflow or division by zero |
-| `sqrt()`, `floor()`, `ceil()`, `round()` | floats | `round` rounds half away from zero |
+| `sqrt()`, `floor()`, `ceil()`, `trunc()`, `round()` | floats | `floor`, `ceil` and `trunc` are exact and keep the sign of a zero (`(-0.5).ceil()` is `-0.0`); `trunc` drops the fraction (toward zero); `round` rounds half away from zero |
+| `sin()`, `cos()`, `tan()`, `asin()`, `acos()`, `atan()`, `sinh()`, `cosh()`, `tanh()`, `exp()`, `exp2()`, `ln()`, `log2()`, `log10()`, `cbrt()` | `float` | the function of the same name in [`math`](std/math.md) (radians); there are no `f32` versions: write `float(x).sin()` |
+| `atan2(x)`, `pow(y)`, `hypot(y)` | `float` | `y.atan2(x)` is `math.atan2(y, x)`, `x.pow(y)` is `math.pow(x, y)` |
 | `is_nan()` | floats | whether the value is not a number |
 | `to_str()` | all numbers, `char`, `bool` | the text `"{x}"` gives, as a `str`: `42.to_str()` is `"42"` |
 
@@ -120,6 +122,34 @@ true
 10
 2.5
 1+2+3
+```
+
+The functions that are not exact arithmetic (`sin`, `exp`, `ln`, `pow`, ...) are computed by the
+pure Rust `libm` crate, not by the C library of the machine, in the interpreter and in compiled
+code alike: a program prints the same digits on every system. `math.sin(x)` and `x.sin()` are the
+same operation, one VM instruction that neither allocates nor calls the host.
+
+```colibri
+import math
+
+fn main() {
+    let x = 0.5
+    print(math.sin(x) == x.sin())
+    print(2.0.pow(10.0))
+    print(1.0.atan2(1.0))
+    print((-0.5).trunc())
+    print((-2.5).round())
+    print(float.NAN.min(1.0))
+}
+```
+
+```output
+true
+1024.0
+0.7853981633974483
+-0.0
+-3.0
+1.0
 ```
 
 ## `str`

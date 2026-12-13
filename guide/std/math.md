@@ -68,7 +68,7 @@ The natural logarithm of 10.
 fn sin(x: float) -> float
 ```
 
-The sine of `x`, in radians.
+The sine of `x`, in radians. Also `x.sin()` on a `float`.
 
 ### `cos`
 
@@ -76,7 +76,7 @@ The sine of `x`, in radians.
 fn cos(x: float) -> float
 ```
 
-The cosine of `x`, in radians.
+The cosine of `x`, in radians. Also `x.cos()` on a `float`.
 
 ### `tan`
 
@@ -84,7 +84,7 @@ The cosine of `x`, in radians.
 fn tan(x: float) -> float
 ```
 
-The tangent of `x`, in radians.
+The tangent of `x`, in radians. Also `x.tan()` on a `float`.
 
 ### `asin`
 
@@ -92,7 +92,7 @@ The tangent of `x`, in radians.
 fn asin(x: float) -> float
 ```
 
-The arc sine of `x`, in radians.
+The arc sine of `x`, in radians. Also `x.asin()` on a `float`.
 
 ### `acos`
 
@@ -100,7 +100,7 @@ The arc sine of `x`, in radians.
 fn acos(x: float) -> float
 ```
 
-The arc cosine of `x`, in radians.
+The arc cosine of `x`, in radians. Also `x.acos()` on a `float`.
 
 ### `atan`
 
@@ -108,7 +108,7 @@ The arc cosine of `x`, in radians.
 fn atan(x: float) -> float
 ```
 
-The arc tangent of `x`, in radians.
+The arc tangent of `x`, in radians. Also `x.atan()` on a `float`.
 
 ### `sinh`
 
@@ -116,7 +116,7 @@ The arc tangent of `x`, in radians.
 fn sinh(x: float) -> float
 ```
 
-The hyperbolic sine of `x`.
+The hyperbolic sine of `x`. Also `x.sinh()` on a `float`.
 
 ### `cosh`
 
@@ -124,7 +124,7 @@ The hyperbolic sine of `x`.
 fn cosh(x: float) -> float
 ```
 
-The hyperbolic cosine of `x`.
+The hyperbolic cosine of `x`. Also `x.cosh()` on a `float`.
 
 ### `tanh`
 
@@ -132,7 +132,7 @@ The hyperbolic cosine of `x`.
 fn tanh(x: float) -> float
 ```
 
-The hyperbolic tangent of `x`.
+The hyperbolic tangent of `x`. Also `x.tanh()` on a `float`.
 
 ### `exp`
 
@@ -140,7 +140,7 @@ The hyperbolic tangent of `x`.
 fn exp(x: float) -> float
 ```
 
-`E` raised to the power `x`.
+`E` raised to the power `x`. Also `x.exp()` on a `float`.
 
 ### `exp2`
 
@@ -148,7 +148,7 @@ fn exp(x: float) -> float
 fn exp2(x: float) -> float
 ```
 
-2 raised to the power `x`.
+2 raised to the power `x`. Also `x.exp2()` on a `float`.
 
 ### `ln`
 
@@ -156,7 +156,7 @@ fn exp2(x: float) -> float
 fn ln(x: float) -> float
 ```
 
-The natural logarithm of `x`.
+The natural logarithm of `x`. Also `x.ln()` on a `float`.
 
 ### `log2`
 
@@ -164,7 +164,7 @@ The natural logarithm of `x`.
 fn log2(x: float) -> float
 ```
 
-The base 2 logarithm of `x`.
+The base 2 logarithm of `x`. Also `x.log2()` on a `float`.
 
 ### `log10`
 
@@ -172,7 +172,7 @@ The base 2 logarithm of `x`.
 fn log10(x: float) -> float
 ```
 
-The base 10 logarithm of `x`.
+The base 10 logarithm of `x`. Also `x.log10()` on a `float`.
 
 ### `cbrt`
 
@@ -180,7 +180,15 @@ The base 10 logarithm of `x`.
 fn cbrt(x: float) -> float
 ```
 
-The cube root of `x`.
+The cube root of `x`. Also `x.cbrt()` on a `float`.
+
+### `trunc`
+
+```text
+fn trunc(x: float) -> float
+```
+
+`x` without its fractional part (toward zero), as a `float`. Also `x.trunc()` on a `float`.
 
 ### `sqrt`
 
@@ -213,14 +221,6 @@ fn round(x: float) -> float
 ```
 
 The nearest whole number to `x`, as a `float`; halves go away from zero.
-
-### `trunc`
-
-```text
-fn trunc(x: float) -> float
-```
-
-`x` without its fractional part (toward zero), as a `float`.
 
 ### `fract`
 
@@ -260,7 +260,7 @@ fn signf(x: float) -> float
 fn atan2(y: float, x: float) -> float
 ```
 
-The angle of the point `(x, y)` from the x axis, in radians, between `-PI` and `PI`.
+The angle of the point `(x, y)` from the x axis, in radians, between `-PI` and `PI`. Also `y.atan2(x)` on a `float`.
 
 ### `pow`
 
@@ -268,7 +268,7 @@ The angle of the point `(x, y)` from the x axis, in radians, between `-PI` and `
 fn pow(x: float, y: float) -> float
 ```
 
-`x` raised to the power `y`.
+`x` raised to the power `y`. Also `x.pow(y)` on a `float`.
 
 ### `hypot`
 
@@ -276,7 +276,7 @@ fn pow(x: float, y: float) -> float
 fn hypot(x: float, y: float) -> float
 ```
 
-The length of the hypotenuse, `sqrt(x * x + y * y)`.
+The length of the hypotenuse, `sqrt(x * x + y * y)`. Also `x.hypot(y)` on a `float`.
 
 ### `log`
 

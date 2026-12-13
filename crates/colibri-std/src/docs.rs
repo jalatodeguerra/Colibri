@@ -374,21 +374,66 @@ const MATH: Table = &[
     ("SQRT2", "The square root of 2."),
     ("LN2", "The natural logarithm of 2."),
     ("LN10", "The natural logarithm of 10."),
-    ("sin", "The sine of `x`, in radians."),
-    ("cos", "The cosine of `x`, in radians."),
-    ("tan", "The tangent of `x`, in radians."),
-    ("asin", "The arc sine of `x`, in radians."),
-    ("acos", "The arc cosine of `x`, in radians."),
-    ("atan", "The arc tangent of `x`, in radians."),
-    ("sinh", "The hyperbolic sine of `x`."),
-    ("cosh", "The hyperbolic cosine of `x`."),
-    ("tanh", "The hyperbolic tangent of `x`."),
-    ("exp", "`E` raised to the power `x`."),
-    ("exp2", "2 raised to the power `x`."),
-    ("ln", "The natural logarithm of `x`."),
-    ("log2", "The base 2 logarithm of `x`."),
-    ("log10", "The base 10 logarithm of `x`."),
-    ("cbrt", "The cube root of `x`."),
+    (
+        "sin",
+        "The sine of `x`, in radians. Also `x.sin()` on a `float`.",
+    ),
+    (
+        "cos",
+        "The cosine of `x`, in radians. Also `x.cos()` on a `float`.",
+    ),
+    (
+        "tan",
+        "The tangent of `x`, in radians. Also `x.tan()` on a `float`.",
+    ),
+    (
+        "asin",
+        "The arc sine of `x`, in radians. Also `x.asin()` on a `float`.",
+    ),
+    (
+        "acos",
+        "The arc cosine of `x`, in radians. Also `x.acos()` on a `float`.",
+    ),
+    (
+        "atan",
+        "The arc tangent of `x`, in radians. Also `x.atan()` on a `float`.",
+    ),
+    (
+        "sinh",
+        "The hyperbolic sine of `x`. Also `x.sinh()` on a `float`.",
+    ),
+    (
+        "cosh",
+        "The hyperbolic cosine of `x`. Also `x.cosh()` on a `float`.",
+    ),
+    (
+        "tanh",
+        "The hyperbolic tangent of `x`. Also `x.tanh()` on a `float`.",
+    ),
+    (
+        "exp",
+        "`E` raised to the power `x`. Also `x.exp()` on a `float`.",
+    ),
+    (
+        "exp2",
+        "2 raised to the power `x`. Also `x.exp2()` on a `float`.",
+    ),
+    (
+        "ln",
+        "The natural logarithm of `x`. Also `x.ln()` on a `float`.",
+    ),
+    (
+        "log2",
+        "The base 2 logarithm of `x`. Also `x.log2()` on a `float`.",
+    ),
+    (
+        "log10",
+        "The base 10 logarithm of `x`. Also `x.log10()` on a `float`.",
+    ),
+    (
+        "cbrt",
+        "The cube root of `x`. Also `x.cbrt()` on a `float`.",
+    ),
     (
         "sqrt",
         "The square root of `x`; `nan` for a negative number.",
@@ -407,7 +452,7 @@ const MATH: Table = &[
     ),
     (
         "trunc",
-        "`x` without its fractional part (toward zero), as a `float`.",
+        "`x` without its fractional part (toward zero), as a `float`. Also `x.trunc()` on a `float`.",
     ),
     ("fract", "The fractional part of `x`: `x - trunc(x)`."),
     ("radians", "`x` degrees as radians."),
@@ -418,12 +463,15 @@ const MATH: Table = &[
     ),
     (
         "atan2",
-        "The angle of the point `(x, y)` from the x axis, in radians, between `-PI` and `PI`.",
+        "The angle of the point `(x, y)` from the x axis, in radians, between `-PI` and `PI`. Also `y.atan2(x)` on a `float`.",
     ),
-    ("pow", "`x` raised to the power `y`."),
+    (
+        "pow",
+        "`x` raised to the power `y`. Also `x.pow(y)` on a `float`.",
+    ),
     (
         "hypot",
-        "The length of the hypotenuse, `sqrt(x * x + y * y)`.",
+        "The length of the hypotenuse, `sqrt(x * x + y * y)`. Also `x.hypot(y)` on a `float`.",
     ),
     ("log", "The logarithm of `x` to the given `base`."),
     (
