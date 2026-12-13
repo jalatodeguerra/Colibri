@@ -2334,22 +2334,32 @@ extern "C" fn probe(_io: *mut IoBlock, _a: i64) {
 
 #[test]
 fn the_stack_a_run_uses_is_between_the_frames_and_the_bound() {
+    // `big` has 600 values live (a few KiB of spills) when it calls the shim, which records the
+    // stack pointer of its frame.
+    let big = wide_function("big", 600)
+        .replace(
+            "fn big(x: float) -> float {",
+            "fn big(x: float, a: int) -> float {",
+        )
+        .replace(
+            "    let a1 = v0 + v1\n",
+            "    poke(a)\n    let a1 = v0 + v1\n",
+        );
     let src = format!(
-        "{}{}",
-        wide_function("big", 600),
+        "{big}{}",
         r#"
 @realtime
-fn deep(x: float, a: int) -> float {
-    poke(a)
-    return x
-}
-@realtime
 fn mid(x: float, a: int) -> float {
-    return big(x) + deep(x, a)
+    return big(x, a) + 1.0
 }
 @realtime
 fn top(x: float, a: int) -> float {
     return mid(x, a) * 2.0
+}
+@realtime
+fn shallow(a: int) -> int {
+    poke(a)
+    return a
 }
 "#
     );
@@ -2358,20 +2368,31 @@ fn top(x: float, a: int) -> float {
         "poke",
         shims::shim(probe as *const (), &[ShimTy::Int], ShimTy::Unit),
     )];
-    let h = Harness::build(&setup, &src, &["top"]).unwrap_or_else(|e| panic!("{e}"));
-    let before = 0u8;
-    let start = std::hint::black_box(&before) as *const u8 as usize;
-    let (out, _) = h.run_compiled("top", &[Arg::Float(1.0), Arg::Int(0)]);
-    assert!(!matches!(out, Outcome::Fault(_)), "{out:?}");
-    let used = start - PROBE.with(|p| p.get());
-    let frames = ["top", "mid", "deep"]
+    let h = Harness::build(&setup, &src, &["top", "shallow"]).unwrap_or_else(|e| panic!("{e}"));
+    // What the test's own calls (`run_compiled` and the call shim) put between `before` and the
+    // first compiled frame is measured with a function that calls the shim and nothing else.
+    let measure = |name: &str, args: &[Arg]| -> u64 {
+        let before = 0u8;
+        let start = std::hint::black_box(&before) as *const u8 as usize;
+        let (out, _) = h.run_compiled(name, args);
+        assert!(!matches!(out, Outcome::Fault(_)), "{out:?}");
+        (start - PROBE.with(|p| p.get())) as u64
+    };
+    let overhead = measure("shallow", &[Arg::Int(0)]) - frame_of(&h, "shallow");
+    let used = measure("top", &[Arg::Float(1.0), Arg::Int(0)]);
+    let frames = ["top", "mid", "big"]
         .map(|n| frame_of(&h, n))
         .iter()
         .sum::<u64>();
     let bound = h.compiled.stack.bound;
-    // Slack for the test's own frames between `before` and the call (a few hundred bytes).
-    assert!(used as u64 <= bound + 1024, "used {used}, bound {bound}");
-    assert!(used as u64 + 1024 >= frames, "used {used}, frames {frames}");
+    // The run really went deep (the spills of 600 values), the frames the compiler reports are
+    // what it used (to the alignment of the frames), and the bound is above it.
+    assert!(used > 4096, "used {used}");
+    assert!(
+        used.abs_diff(frames + overhead) <= 64,
+        "used {used}, frames {frames}, overhead {overhead}"
+    );
+    assert!(used <= bound + overhead, "used {used}, bound {bound}");
 }
 
 #[test]
