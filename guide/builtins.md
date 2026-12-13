@@ -16,6 +16,7 @@ An optional result, `T?`, is `none` when there is nothing to return.
 - [`Bytes` and `BytesBuilder`](#bytes-and-bytesbuilder)
 - [`Buffer[T]`](#buffert)
 - [`Slice[T]` and `SliceMut[T]`](#slicet-and-slicemutt)
+- [`@realtime`: code for an audio thread](#realtime-code-for-an-audio-thread)
 - [Optionals, `Result` and `Error`](#optionals-result-and-error)
 - [`Coroutine`, `CoGroup` and `Signal`](#coroutine-cogroup-and-signal)
 - [`Task`](#task)
@@ -832,6 +833,93 @@ Slice[f32](len 4)
 
 A Rust program that embeds Colibri lends memory it owns the same way: see
 [Lend a buffer to the script](embedding.md#lend-a-buffer-to-the-script).
+
+## `@realtime`: code for an audio thread
+
+A function or method written `@realtime` promises that it can run where nothing may wait: bounded
+work, no allocation, no blocking, and no call to anything that does not promise the same. The
+compiler checks the promise, and refuses anything it is not sure of with an error that names the
+construct, the function and what to write instead. Calling a `@realtime` function from ordinary
+code is always allowed; the other way round is an error, so every function that a `@realtime`
+function calls is `@realtime` too.
+
+```colibri
+class Filter {
+    a: float = 0.5
+    y: float = 0.0
+}
+
+impl Filter {
+    @realtime
+    fn tick(self, x: float) -> float {
+        self.y += self.a * (x - self.y)
+        return self.y
+    }
+}
+
+@realtime
+fn run(f: Filter, inp: Slice[float], out: SliceMut[float]) {
+    for i in 0..inp.len() {
+        out[i] = f.tick(inp[i])
+    }
+}
+
+fn main() {
+    let f = Filter {}
+    let inp = Buffer[float](4)
+    inp.fill(1.0)
+    let out = Buffer[float](4)
+    run(f, inp, out)
+    print("{out[0]} {out[3]}")
+}
+```
+
+```output
+0.5 0.9375
+```
+
+The rule is an allow-list: a form is allowed only if it is listed, and everything else is refused,
+there is no "probably fine". What a `@realtime` function can use is, in short:
+
+- `int`, `float` and `bool` values and their operators, `if`, `while`, `match` on integers and
+  bools, `for i in a..b`, `return`, `break`, `continue`, `panic("text")` and `assert(cond, "text")`
+  with a literal message (a fault, which the host reports from another thread);
+- `Buffer`, `Slice` and `SliceMut`: `[i]`, `len`, `fill`, `copy_from`, `scale`, `add_from`,
+  `scale_from`;
+- the elements of a `List` of numbers (`xs[i]`, `xs[i] = 1.0`, `xs.len()`), and the fields of a
+  class: read any, write numbers and bools;
+- `let` bindings of any of these, including references that already exist (`let l = self.xs`);
+- calls of `@realtime` functions, methods and interface methods (an impl of a `@realtime`
+  interface method is written `@realtime` on a class: implementing it counts as opting in), and
+  of host functions that the host marked `@realtime`;
+- number conversions and methods (all but `checked_*`, which boxes its result), the `math`
+  operations, and module-level `const` values.
+
+What is refused is what allocates, grows, frees or waits: building text, lists, maps, tuples,
+objects, structs, enum values (but `none` and `some(object)`) and closures; writing a struct or
+a reference into a field or an element; `push` and the other collection methods; `for mut` and
+loops over maps, sets and strings; `Buffer[T](n)` and `clone()`; channels, tasks, `go` and
+`wait`; calls of functions that are not `@realtime`, of function values and through generics;
+recursion; module-level `let mut` and module-level `let` of a list, class or struct (pass the
+processor as an argument and keep state in its fields). A class that implements a `@realtime`
+interface cannot have a field of a struct or enum type.
+
+```colibri,error
+let mut calls = 0
+
+@realtime
+fn count() -> int => calls
+```
+
+```output
+a read of the module-level `let mut` `calls` is refused in the `@realtime` function `count`
+pass the processor as an argument
+```
+
+Some forms are allowed by the design but not yet by the compiler that will lower them
+(`for x in list`, `f32` and narrow integers, interface calls, `defer`, `Option` of an object,
+strings). Until it does, the check says "not yet supported by the compiler" with the milestone,
+and never accepts a program that it could not compile.
 
 ## Optionals, `Result` and `Error`
 

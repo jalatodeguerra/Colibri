@@ -43,6 +43,8 @@ pub(crate) struct IfaceMethodInfo<'a> {
     pub ret: Ty,
     /// The function that runs when an implementation does not provide the method.
     pub default: Option<FnId>,
+    /// Written `@realtime`.
+    pub realtime: bool,
 }
 
 impl IfaceMethodInfo<'_> {
@@ -156,10 +158,12 @@ impl<'a> Checker<'a> {
                     receiver: info.receiver,
                     ret: info.ret.clone(),
                     default: Some(fid),
+                    realtime: info.realtime,
                 }
             } else {
                 let key = DeprKey::IfaceMethod(id, index);
                 self.check_member_attrs(member);
+                let realtime = self.realtime_attr(&member.attrs);
                 self.declare_deprecation(
                     key,
                     &format!("{}.{}", decl.name.name, f.name.name),
@@ -176,6 +180,7 @@ impl<'a> Checker<'a> {
                     receiver: sig.receiver,
                     ret: sig.ret,
                     default: None,
+                    realtime,
                 }
             };
             methods.push(method);
@@ -188,6 +193,7 @@ impl<'a> Checker<'a> {
                 span: m.name_span,
                 receiver: m.receiver,
                 default: m.default,
+                realtime: m.realtime,
             })
             .collect();
         self.types[id.0 as usize].kind = TypeDefKind::Interface {

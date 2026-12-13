@@ -478,6 +478,7 @@ impl Vm {
                 deprecated: None,
                 no_await: false,
                 op: None,
+                realtime: false,
                 doc: None,
                 defaults,
             });
@@ -967,6 +968,12 @@ impl Vm {
     pub(crate) fn set_deprecated(&mut self, index: usize, message: &str) {
         if let Some(entry) = self.host_fns.get_mut(index) {
             entry.deprecated = Some(message.to_string());
+        }
+    }
+
+    pub(crate) fn set_realtime(&mut self, index: usize) {
+        if let Some(entry) = self.host_fns.get_mut(index) {
+            entry.realtime = true;
         }
     }
 

@@ -437,6 +437,14 @@ pub(crate) fn plain(r: Result<Registration<'_>, Error>) -> Result<(), Error> {
     r.map(|_| ())
 }
 
+/// Like [`plain`], for a function that `@realtime` code may call: it never allocates, blocks or
+/// faults (`Registration::realtime`).
+pub(crate) fn realtime(r: Result<Registration<'_>, Error>) -> Result<(), Error> {
+    r.map(|reg| {
+        reg.realtime();
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

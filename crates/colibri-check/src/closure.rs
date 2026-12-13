@@ -230,6 +230,7 @@ impl FnCtx<'_, '_> {
             host: None,
             module: self.ck.cur_mod,
             public: false,
+            realtime: false,
         }));
         id
     }

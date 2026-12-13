@@ -196,7 +196,7 @@ fn trunc(x: float) -> float
 fn sqrt(x: float) -> float
 ```
 
-The square root of `x`; `nan` for a negative number.
+The square root of `x`; `nan` for a negative number. Callable from `@realtime` code.
 
 ### `floor`
 
@@ -204,7 +204,7 @@ The square root of `x`; `nan` for a negative number.
 fn floor(x: float) -> float
 ```
 
-The largest whole number not above `x`, as a `float`.
+The largest whole number not above `x`, as a `float`. Callable from `@realtime` code.
 
 ### `ceil`
 
@@ -212,7 +212,7 @@ The largest whole number not above `x`, as a `float`.
 fn ceil(x: float) -> float
 ```
 
-The smallest whole number not below `x`, as a `float`.
+The smallest whole number not below `x`, as a `float`. Callable from `@realtime` code.
 
 ### `round`
 
@@ -220,7 +220,7 @@ The smallest whole number not below `x`, as a `float`.
 fn round(x: float) -> float
 ```
 
-The nearest whole number to `x`, as a `float`; halves go away from zero.
+The nearest whole number to `x`, as a `float`; halves go away from zero. Callable from `@realtime` code.
 
 ### `fract`
 
@@ -228,7 +228,7 @@ The nearest whole number to `x`, as a `float`; halves go away from zero.
 fn fract(x: float) -> float
 ```
 
-The fractional part of `x`: `x - trunc(x)`.
+The fractional part of `x`: `x - trunc(x)`. Callable from `@realtime` code.
 
 ### `radians`
 
@@ -236,7 +236,7 @@ The fractional part of `x`: `x - trunc(x)`.
 fn radians(x: float) -> float
 ```
 
-`x` degrees as radians.
+`x` degrees as radians. Callable from `@realtime` code.
 
 ### `degrees`
 
@@ -244,7 +244,7 @@ fn radians(x: float) -> float
 fn degrees(x: float) -> float
 ```
 
-`x` radians as degrees.
+`x` radians as degrees. Callable from `@realtime` code.
 
 ### `signf`
 
@@ -252,7 +252,7 @@ fn degrees(x: float) -> float
 fn signf(x: float) -> float
 ```
 
-`1.0` for a positive `x`, `-1.0` for a negative one, and zero (and `nan`) as they are.
+`1.0` for a positive `x`, `-1.0` for a negative one, and zero (and `nan`) as they are. Callable from `@realtime` code.
 
 ### `atan2`
 
@@ -284,7 +284,7 @@ The length of the hypotenuse, `sqrt(x * x + y * y)`. Also `x.hypot(y)` on a `flo
 fn log(x: float, base: float) -> float
 ```
 
-The logarithm of `x` to the given `base`.
+The logarithm of `x` to the given `base`. Callable from `@realtime` code.
 
 ### `lerp`
 
@@ -292,7 +292,7 @@ The logarithm of `x` to the given `base`.
 fn lerp(a: float, b: float, t: float) -> float
 ```
 
-The point between `a` and `b` at `t`: `a` at `0.0`, `b` at `1.0`. `t` is not limited to that range.
+The point between `a` and `b` at `t`: `a` at `0.0`, `b` at `1.0`. `t` is not limited to that range. Callable from `@realtime` code.
 
 ### `is_nan`
 
@@ -300,7 +300,7 @@ The point between `a` and `b` at `t`: `a` at `0.0`, `b` at `1.0`. `t` is not lim
 fn is_nan(x: float) -> bool
 ```
 
-Whether `x` is not a number.
+Whether `x` is not a number. Callable from `@realtime` code.
 
 ### `is_finite`
 
@@ -308,7 +308,7 @@ Whether `x` is not a number.
 fn is_finite(x: float) -> bool
 ```
 
-Whether `x` is neither infinite nor `nan`.
+Whether `x` is neither infinite nor `nan`. Callable from `@realtime` code.
 
 ### `clampf`
 
@@ -324,7 +324,7 @@ fn clampf(x: float, lo: float, hi: float) -> float
 fn min(a: int, b: int) -> int
 ```
 
-The smaller of two `int`s.
+The smaller of two `int`s. Callable from `@realtime` code.
 
 ### `max`
 
@@ -332,7 +332,7 @@ The smaller of two `int`s.
 fn max(a: int, b: int) -> int
 ```
 
-The larger of two `int`s.
+The larger of two `int`s. Callable from `@realtime` code.
 
 ### `clamp`
 
@@ -356,7 +356,7 @@ The absolute value of an `int`. The most negative `int` has none, and is a panic
 fn sign(x: int) -> int
 ```
 
-`1`, `-1` or `0` for a positive, a negative or a zero `int`.
+`1`, `-1` or `0` for a positive, a negative or a zero `int`. Callable from `@realtime` code.
 
 ### `floor_div`
 

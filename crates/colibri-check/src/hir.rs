@@ -163,6 +163,9 @@ pub struct HostFnDef {
     /// For a function declared in an `extern "C"` block: the C function it calls. The host
     /// does not provide it; the runtime binds it to the library at load time.
     pub ext: Option<ExternDef>,
+    /// The interface marks the function `@realtime` (`Registration::realtime()` in Rust): the
+    /// host promises that it neither allocates nor blocks, and `@realtime` code may call it.
+    pub realtime: bool,
 }
 
 /// What a runtime value's type looks like to interface dispatch: the head of a type, without
@@ -272,6 +275,9 @@ pub struct IfaceMethod {
     pub receiver: Option<bool>,
     /// The default implementation, if the interface provides one.
     pub default: Option<FnId>,
+    /// `@realtime` on the method: every implementation must be a `@realtime` method of a class
+    /// (real-time design §6.5).
+    pub realtime: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -400,6 +406,8 @@ pub struct FnDef {
     pub type_params: u32,
     /// For a host function, its id; the body is empty and never runs.
     pub host: Option<HostFnId>,
+    /// Written `@realtime` (never set on a host function: see [`HostFnDef::realtime`]).
+    pub realtime: bool,
 }
 
 /// A module-level `const`, `let` or `let mut`.

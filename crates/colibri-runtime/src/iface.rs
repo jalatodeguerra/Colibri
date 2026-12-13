@@ -250,6 +250,8 @@ pub(crate) struct HostFnEntry {
     pub no_await: bool,
     /// `@op(name)`: the checker compiles a call to the VM operation `name` (`Registration::op`).
     pub op: Option<String>,
+    /// `@realtime`: `@realtime` code may call the function (`Registration::realtime`).
+    pub realtime: bool,
     /// Documentation lines (`/// ...`) emitted in `.cbi` output (excluded from ABI hash).
     pub doc: Option<String>,
     /// Literal default values, parallel to `sig.params`.
@@ -485,6 +487,9 @@ pub(crate) fn render(
         if let Some(op) = &f.op {
             line.push_str(&format!("@op({op}) "));
         }
+        if f.realtime {
+            line.push_str("@realtime ");
+        }
         if f.positional {
             line.push_str("@positional ");
         }
@@ -650,6 +655,7 @@ mod tests {
             deprecated: None,
             no_await: false,
             op: None,
+            realtime: false,
             doc: None,
             defaults,
         }
@@ -736,6 +742,7 @@ mod tests {
             deprecated: f_plain.deprecated.clone(),
             no_await: f_plain.no_await,
             op: f_plain.op.clone(),
+            realtime: f_plain.realtime,
             doc: Some("Adds something.\n\nDetails.".to_string()),
             defaults: f_plain.defaults.clone(),
         };

@@ -530,6 +530,7 @@ impl Repl {
         let text = Report {
             sources,
             diagnostics,
+            realtime: None,
         }
         .render(self.color);
         self.notes.push_str(&text);
@@ -959,6 +960,7 @@ impl Repl {
         Report {
             sources,
             diagnostics,
+            realtime: None,
         }
     }
 

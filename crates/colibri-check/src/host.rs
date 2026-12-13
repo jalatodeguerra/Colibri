@@ -797,7 +797,14 @@ fn validate(file: &ast::File, std_module: bool) -> Result<(), (u32, String)> {
             ItemKind::Fn(decl) => {
                 check_attrs(
                     item,
-                    &["requires", "positional", "typed", "deprecated", "op"],
+                    &[
+                        "requires",
+                        "positional",
+                        "typed",
+                        "deprecated",
+                        "op",
+                        "realtime",
+                    ],
                 )?;
                 if let Some(attr) = item.attrs.iter().find(|a| a.name.name == "op") {
                     validate_op(attr, decl, std_module)?;
@@ -946,7 +953,7 @@ fn validate(file: &ast::File, std_module: bool) -> Result<(), (u32, String)> {
                     ));
                 };
                 for member in &decl.items {
-                    check_attrs(member, &["requires", "deprecated"])?;
+                    check_attrs(member, &["requires", "deprecated", "realtime"])?;
                     let ItemKind::Fn(f) = &member.kind else {
                         return Err((
                             member.span.start,

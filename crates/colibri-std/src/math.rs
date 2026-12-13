@@ -8,7 +8,7 @@
 
 use colibri_runtime::{Ctx, Error, Vm};
 
-use crate::plain;
+use crate::{plain, realtime};
 
 pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     let mut m = vm.std_module("math");
@@ -37,10 +37,12 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         "cbrt" => libm::cbrt, "trunc" => libm::trunc,
     }
 
-    // One argument, one float result: the exact IEEE operations, and the small helpers.
+    // One argument, one float result: the exact IEEE operations, and the small helpers. They
+    // are pure and never fault, so `@realtime` code may call them (`realtime`; the compiler
+    // lowers each to a shim of the runtime table, real-time design 7.4.5).
     macro_rules! unary {
         ($($name:literal => $f:expr),* $(,)?) => {$(
-            plain(m.register_fn_named($name, ["x"], |x: f64| -> f64 { $f(x) }))?;
+            realtime(m.register_fn_named($name, ["x"], |x: f64| -> f64 { $f(x) }))?;
         )*};
     }
     unary! {
@@ -58,18 +60,18 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         .op("pow")?;
     m.register_fn_named("hypot", ["x", "y"], |x: f64, y: f64| libm::hypot(x, y))?
         .op("hypot")?;
-    plain(
+    realtime(
         m.register_fn_named("log", ["x", "base"], |x: f64, base: f64| {
             libm::log(x) / libm::log(base)
         }),
     )?;
-    plain(
+    realtime(
         m.register_fn_named("lerp", ["a", "b", "t"], |a: f64, b: f64, t: f64| {
             a + (b - a) * t
         }),
     )?;
-    plain(m.register_fn_named("is_nan", ["x"], |x: f64| x.is_nan()))?;
-    plain(m.register_fn_named("is_finite", ["x"], |x: f64| x.is_finite()))?;
+    realtime(m.register_fn_named("is_nan", ["x"], |x: f64| x.is_nan()))?;
+    realtime(m.register_fn_named("is_finite", ["x"], |x: f64| x.is_finite()))?;
     plain(m.register_fn_named(
         "clampf",
         ["x", "lo", "hi"],
@@ -82,8 +84,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
     ))?;
 
     // Integers.
-    plain(m.register_fn_named("min", ["a", "b"], |a: i64, b: i64| a.min(b)))?;
-    plain(m.register_fn_named("max", ["a", "b"], |a: i64, b: i64| a.max(b)))?;
+    realtime(m.register_fn_named("min", ["a", "b"], |a: i64, b: i64| a.min(b)))?;
+    realtime(m.register_fn_named("max", ["a", "b"], |a: i64, b: i64| a.max(b)))?;
     plain(m.register_fn_named(
         "clamp",
         ["x", "lo", "hi"],
@@ -98,7 +100,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), Error> {
         x.checked_abs()
             .unwrap_or_else(|| cx.raise("integer overflow"))
     }))?;
-    plain(m.register_fn_named("sign", ["x"], |x: i64| x.signum()))?;
+    realtime(m.register_fn_named("sign", ["x"], |x: i64| x.signum()))?;
     plain(
         m.register_fn_named("floor_div", ["a", "b"], |cx: &mut Ctx, a: i64, b: i64| {
             if b == 0 {

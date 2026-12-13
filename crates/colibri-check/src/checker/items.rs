@@ -251,6 +251,27 @@ impl<'a> Checker<'a> {
                     );
                     true
                 }
+                // Read when the function is declared (`realtime_attr`).
+                (ItemKind::Fn(_), "realtime") => true,
+                (kind, "realtime") => {
+                    let what = match kind {
+                        ItemKind::Impl(_) => "an `impl` block",
+                        ItemKind::Interface(_) => "an interface",
+                        ItemKind::Struct(_) | ItemKind::Enum(_) => "a type",
+                        ItemKind::Binding(_) => "a module-level value",
+                        _ => "this",
+                    };
+                    self.report(
+                        Diagnostic::error(
+                            format!("`@realtime` does not apply to {what}"),
+                            attr.span,
+                        )
+                        .with_hint(
+                            "it goes on a function or a method (on a method of an interface, it asks the same of every implementation)",
+                        ),
+                    );
+                    true
+                }
                 // Read before the types are declared (`record_allows`).
                 (_, "allow") => true,
                 // Evaluated by the loader (`package::cfg`) before the checker sees the items.
@@ -374,6 +395,7 @@ impl<'a> Checker<'a> {
             None => decl.name.name.clone(),
         };
         self.declare_deprecation(DeprKey::Fn(id), &shown, &item.attrs);
+        let realtime = self.realtime_attr(&item.attrs);
         if (ctx.owner.is_some() || ctx.self_ty.is_some())
             && !self.collecting_host
             && self.extern_lib.is_none()
@@ -429,6 +451,7 @@ impl<'a> Checker<'a> {
             public: item.public || self.collecting_host,
             host,
             module: self.cur_mod,
+            realtime,
         }));
         id
     }
@@ -569,6 +592,7 @@ impl<'a> Checker<'a> {
                             host: None,
                             module,
                             public: false,
+                            realtime: false,
                         }));
                         if let TypeDefKind::Struct { fields } = &mut self.types[t].kind {
                             fields[i].default = Some(f);
@@ -674,6 +698,7 @@ impl<'a> Checker<'a> {
             host: None,
             module,
             public: false,
+            realtime: false,
         }));
         self.tests.push(TestInfo {
             f,
