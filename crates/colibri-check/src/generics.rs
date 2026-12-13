@@ -206,6 +206,14 @@ impl Checker<'_> {
                     Ty::Error
                 }
             };
+            // A parameter may be a lent type itself, not hold one (bodies are checked for the
+            // locals; this covers a signature with no body).
+            if let Some(hit) = self.is_lent_ty(&ty)
+                && !hit.is_whole()
+            {
+                let whole = self.show_ty(&ty);
+                self.report_lent(&crate::lent::LentSite::Part(whole), &hit, p.name.span);
+            }
             params.push(ParamInfo {
                 name: p.name.name.clone(),
                 ty,
@@ -222,6 +230,18 @@ impl Checker<'_> {
             None => Ty::Unit,
         };
         let ret_span = decl.ret.as_ref().map(|t| t.span);
+        // A function lends nothing back: a lent type cannot be returned. A host function
+        // declared in an interface file (`fn input(c: int) -> Slice[f32]`) may return one itself,
+        // since the host lends it, but not one that holds a lent type.
+        if let Some(hit) = self.is_lent_ty(&ret)
+            && !(hit.is_whole() && self.collecting_host && decl.body.is_none())
+        {
+            self.report_lent(
+                &crate::lent::LentSite::Return,
+                &hit,
+                ret_span.unwrap_or(decl.name.span),
+            );
+        }
         self.leave_generics(mark);
         let mut generics = ctx.outer.clone();
         generics.extend(own);

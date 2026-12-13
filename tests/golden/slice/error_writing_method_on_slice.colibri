@@ -1,0 +1,7 @@
+fn f(s: Slice[float]) {
+    s.fill(0.0) // error: `fill` writes, and a `Slice[float]` is read-only
+}
+
+fn main() {
+    f(Buffer[float](1))
+}

@@ -504,6 +504,10 @@ impl<'a> Checker<'a> {
             )
         });
         self.enter_module(back);
+        if let Some(hit) = self.is_lent_ty(&ty) {
+            let at = self.globals[g.0 as usize].name_span;
+            self.report_lent(&crate::lent::LentSite::Global(name.clone()), &hit, at);
+        }
         let info = &mut self.globals[g.0 as usize];
         info.ty = Some(ty);
         info.body = Some(Rc::new(body));

@@ -1,0 +1,35 @@
+fn describe(s: Slice[f32]) -> str {
+    return "{s}"
+}
+
+fn describe_mut(s: SliceMut[i32]) -> str {
+    // A SliceMut passes on as a Slice, and shows under the name it is used as.
+    return "{s} then {as_slice(s)}"
+}
+
+fn as_slice(s: Slice[i32]) -> str {
+    return "{s}"
+}
+
+fn main() {
+    let b = Buffer[f32](256)
+    print(b)
+    print(describe(b))
+    let i = Buffer[i32](2)
+    print(describe_mut(i))
+    let s: Slice[f32] = b
+    let m: SliceMut[f32] = b
+    let t: Slice[f32] = m
+    print(s)
+    print(m)
+    print(t)
+    print("{t.len()} {s.len()}")
+}
+
+// expect: Buffer[f32](len 256)
+// expect: Slice[f32](len 256)
+// expect: SliceMut[i32](len 2) then Slice[i32](len 2)
+// expect: Slice[f32](len 256)
+// expect: SliceMut[f32](len 256)
+// expect: Slice[f32](len 256)
+// expect: 256 256

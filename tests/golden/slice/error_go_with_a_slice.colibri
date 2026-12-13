@@ -1,0 +1,9 @@
+fn work(s: Slice[float]) {
+    print(s.len())
+}
+
+fn main() {
+    let b = Buffer[float](1)
+    let s: Slice[float] = b
+    go work(s) // error: `go` cannot be given a `Slice[float]`: the coroutine would outlive the call that lent it
+}

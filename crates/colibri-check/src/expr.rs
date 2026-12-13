@@ -311,6 +311,9 @@ impl FnCtx<'_, '_> {
         }
         let intrinsic = match spec {
             None if ty == Ty::Str => return value,
+            None if matches!(&ty, Ty::Adt(id, _) if crate::types::is_slice_type(*id)) => {
+                return self.show_slice(value);
+            }
             None => Intrinsic::Show,
             Some(text) => {
                 let checked = format::parse_spec(text).and_then(|s| {

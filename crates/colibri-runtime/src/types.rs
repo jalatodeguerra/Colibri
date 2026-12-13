@@ -39,6 +39,12 @@ pub enum TypeDesc {
     Bytes,
     List(Box<TypeDesc>),
     Option(Box<TypeDesc>),
+    /// `Buffer[T]`: numeric memory the script can keep, [`crate::NumBuffer`] on the Rust side.
+    Buffer(Box<TypeDesc>),
+    /// `Slice[T]`: read-only numeric memory lent for one call, [`crate::NumBuffer::slice`].
+    Slice(Box<TypeDesc>),
+    /// `SliceMut[T]`: writable numeric memory lent for one call, [`crate::NumBuffer::slice_mut`].
+    SliceMut(Box<TypeDesc>),
     /// `Channel[T]`: a queue between tasks and coroutines (a return type only: the host makes it
     /// and hands it to the script, see [`crate::StrChannel`]).
     Channel(Box<TypeDesc>),
@@ -90,6 +96,9 @@ impl fmt::Display for TypeDesc {
             TypeDesc::Bytes => f.write_str("Bytes"),
             TypeDesc::List(t) => write!(f, "List[{t}]"),
             TypeDesc::Option(t) => write!(f, "Option[{t}]"),
+            TypeDesc::Buffer(t) => write!(f, "Buffer[{t}]"),
+            TypeDesc::Slice(t) => write!(f, "Slice[{t}]"),
+            TypeDesc::SliceMut(t) => write!(f, "SliceMut[{t}]"),
             TypeDesc::Channel(t) => write!(f, "Channel[{t}]"),
             TypeDesc::Result(t) => write!(f, "Result[{t}]"),
             TypeDesc::Tuple(items) => write!(f, "({})", list(items)),
@@ -194,6 +203,22 @@ impl TypeDesc {
             Ty::Bytes => TypeDesc::Bytes,
             Ty::List(t) => TypeDesc::List(Box::new(of(t)?)),
             Ty::Option(t) => TypeDesc::Option(Box::new(of(t)?)),
+            Ty::Adt(
+                id @ (colibri_check::types::BUFFER_TYPE
+                | colibri_check::types::SLICE_TYPE
+                | colibri_check::types::SLICE_MUT_TYPE),
+                args,
+            ) => match args.as_slice() {
+                [t @ (Ty::F32 | Ty::Float | Ty::Int(IntTy::I32 | IntTy::I64 | IntTy::U8))] => {
+                    let elem = Box::new(of(t)?);
+                    match *id {
+                        colibri_check::types::BUFFER_TYPE => TypeDesc::Buffer(elem),
+                        colibri_check::types::SLICE_TYPE => TypeDesc::Slice(elem),
+                        _ => TypeDesc::SliceMut(elem),
+                    }
+                }
+                _ => return None,
+            },
             Ty::Adt(colibri_check::types::CHANNEL_TYPE, args) => match args.as_slice() {
                 [t] => TypeDesc::Channel(Box::new(of(t)?)),
                 _ => return None,

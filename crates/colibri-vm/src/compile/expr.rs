@@ -237,6 +237,8 @@ impl FnCompiler<'_> {
                     );
                 }
             }
+            // A `Buffer` lent as a `Slice` is the same object: nothing to run.
+            ExprKind::Coerce(inner, Coercion::ToSlice) => self.expr(inner, dst),
             ExprKind::Coerce(inner, how) => {
                 let s = self.operand(inner, false);
                 let site = match how {

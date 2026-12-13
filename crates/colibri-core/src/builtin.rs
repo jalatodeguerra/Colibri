@@ -426,6 +426,7 @@ pub trait Builtins: Engine {
             | Builtin::BytesBuilderClear
             | Builtin::BytesBuilderToBytes => return self.bytes_builder_op(fiber, op, args, span),
             Builtin::BufNew
+            | Builtin::BufShow
             | Builtin::BufLen
             | Builtin::BufFill
             | Builtin::BufCopyFrom

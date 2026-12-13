@@ -638,6 +638,19 @@ impl FnCtx<'_, '_> {
             return None;
         }
         let _ = span;
+        // The coroutine runs after this call returns, so it cannot be handed a lent buffer.
+        if let hir::ExprKind::Call(c) = &inner.kind {
+            for a in &c.args {
+                if let Arg::Value(v) = a {
+                    let ty = self.infer.resolve(&v.ty);
+                    if let Some(hit) = self.ck.is_lent_ty(&ty) {
+                        self.ck
+                            .report_lent(&crate::lent::LentSite::Go, &hit, v.span);
+                        return None;
+                    }
+                }
+            }
+        }
         Some(inner)
     }
 
@@ -687,6 +700,10 @@ impl FnCtx<'_, '_> {
             ));
             return self.error_expr(span);
         }
+        let value = match &ty {
+            Ty::Adt(id, _) if crate::types::is_slice_type(*id) => self.show_slice(value),
+            _ => value,
+        };
         self.mk(
             hir::ExprKind::Call(Box::new(hir::Call {
                 callee: Callee::Intrinsic(Intrinsic::Print),

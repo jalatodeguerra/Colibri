@@ -1,0 +1,10 @@
+fn cp(o: SliceMut[float], s: Slice[float]) {
+    o.copy_from(s)
+}
+
+fn main() {
+    cp(Buffer[float](2), Buffer[float](2))
+    cp(Buffer[float](2), Buffer[float](3))
+}
+
+// panic: the buffers must have the same length: this one has 2 elements and the other 3

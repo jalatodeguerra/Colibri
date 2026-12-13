@@ -296,7 +296,21 @@ impl FnCtx<'_, '_> {
                     display: expr_text(whole),
                 }))
             }
-            Ty::Adt(crate::types::BUFFER_TYPE, a) if a.len() == 1 => {
+            Ty::Adt(crate::types::SLICE_TYPE, a) if a.len() == 1 && !read => {
+                self.check_expr(index, None);
+                let shown = self.show(&Ty::Adt(crate::types::SLICE_TYPE, a));
+                self.ck.report(
+                    Diagnostic::error(
+                        format!("cannot assign to an element of a `{shown}`: it is read-only"),
+                        whole.span,
+                    )
+                    .with_hint(
+                        "a `Slice` only reads (the host may reuse an input buffer); write through a `SliceMut[T]` or a `Buffer[T]`",
+                    ),
+                );
+                None
+            }
+            Ty::Adt(id, a) if crate::types::is_buffer_family(id) && a.len() == 1 => {
                 let idx = self.check_expr(index, Some(&Ty::INT));
                 let reason = Some((index.span, "a buffer is indexed by an `int`".to_string()));
                 if !self.expect(&idx, &Ty::INT, reason) {

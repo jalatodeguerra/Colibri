@@ -1,0 +1,11 @@
+fn write(s: SliceMut[float]) {
+    s[0] = 1.0
+}
+
+fn read(s: Slice[float]) {
+    write(s) // error: expected `SliceMut[float]`, found `Slice[float]`
+}
+
+fn main() {
+    read(Buffer[float](1))
+}

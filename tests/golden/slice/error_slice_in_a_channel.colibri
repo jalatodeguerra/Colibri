@@ -1,0 +1,4 @@
+fn main() {
+    let c = Channel[Slice[float]](1) // error: a `Slice[float]` cannot be part of a `Channel[Slice[float]]`
+    c.close()
+}

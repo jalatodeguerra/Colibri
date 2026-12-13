@@ -83,6 +83,7 @@ mod handle;
 mod host;
 mod iface;
 mod main_thread;
+mod numbuf;
 mod reload;
 mod render;
 mod repl;
@@ -244,6 +245,7 @@ pub use convert::{
 #[doc(hidden)]
 pub use ctx::Incomplete;
 pub use ctx::{Caller, Ctx, Cx, raised_message};
+pub use numbuf::{BufferError, NumBuffer, Sample, Slice, SliceMut};
 /// The default of [`VmBuilder::native_stack_budget`]: 1 MiB.
 pub const DEFAULT_NATIVE_STACK_BUDGET: usize = colibri_vm::DEFAULT_NATIVE_STACK_BUDGET;
 pub use error::{Error, Location, Report, StackFrame};

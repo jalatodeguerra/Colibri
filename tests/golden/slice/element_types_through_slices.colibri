@@ -1,0 +1,60 @@
+fn sum_f(s: Slice[float]) -> float {
+    let mut t = 0.0
+    for i in 0..s.len() { t += s[i] }
+    return t
+}
+
+fn sum_i(s: Slice[i32]) -> int {
+    let mut t = 0
+    for i in 0..s.len() { t += s[i] }
+    return t
+}
+
+fn sum_u(s: Slice[u8]) -> int {
+    let mut t = 0
+    for i in 0..s.len() { t += s[i] }
+    return t
+}
+
+fn sum_w(s: Slice[f32]) -> float {
+    let mut t = 0.0
+    for i in 0..s.len() {
+        let x: float = s[i]
+        t += x
+    }
+    return t
+}
+
+fn fill_int(o: SliceMut[int]) {
+    for i in 0..o.len() { o[i] = i * 10 }
+}
+
+fn fill_small(o: SliceMut[u8], p: SliceMut[i32]) {
+    for i in 0..o.len() {
+        o[i] = u8(i + 250)
+        p[i] = i32(0 - i)
+    }
+}
+
+fn main() {
+    let f = Buffer[float](3)
+    f.fill(0.25)
+    print(sum_f(f))
+    let w = Buffer[f32](2)
+    w.fill(f32(1.5))
+    print(sum_w(w))
+    let u = Buffer[u8](4)
+    let p = Buffer[i32](4)
+    fill_small(u, p)
+    print(sum_u(u))
+    print(sum_i(p))
+    let n = Buffer[int](4)
+    fill_int(n)
+    print(n[3])
+}
+
+// expect: 0.75
+// expect: 3.0
+// expect: 1006
+// expect: -6
+// expect: 30

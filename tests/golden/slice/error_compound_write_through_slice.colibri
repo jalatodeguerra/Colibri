@@ -1,0 +1,7 @@
+fn f(s: Slice[int]) {
+    s[0] += 1 // error: cannot assign to an element of a `Slice[int]`: it is read-only
+}
+
+fn main() {
+    f(Buffer[int](1))
+}

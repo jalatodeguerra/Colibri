@@ -181,7 +181,8 @@ fn the_prelude_class_has_its_own_id_after_the_iterator_adapters() {
     let p = program("fn main() {}\n");
     assert_eq!(p.types[BUFFER_TYPE.0 as usize].name, "Buffer");
     assert_eq!(p.types[BUFFER_TYPE.0 as usize].params.len(), 1);
-    assert_eq!(BUFFER_TYPE.0 + 1, colibri_check::types::FIRST_USER_TYPE);
+    // `Slice` and `SliceMut` follow it (the lent views, see tests/slice.rs).
+    assert_eq!(BUFFER_TYPE.0 + 3, colibri_check::types::FIRST_USER_TYPE);
 }
 
 // ---- the constructor ----
@@ -384,14 +385,14 @@ fn the_bulk_methods_are_the_builtin_tags_of_the_design() {
 fn copy_from_and_add_from_need_a_buffer_of_the_same_type() {
     let (m, _) = error("fn f(a: Buffer[f32], b: Buffer[float]) { a.copy_from(b) }\n");
     assert!(
-        m.contains("expected `Buffer[f32]`, found `Buffer[float]`"),
+        m.contains("expected `Slice[f32]`, found `Buffer[float]`"),
         "{m}"
     );
     let (m, _) = error("fn f(a: Buffer[float], b: List[float]) { a.copy_from(b) }\n");
-    assert!(m.contains("expected `Buffer[float]`"), "{m}");
+    assert!(m.contains("expected `Slice[float]`"), "{m}");
     let (m, _) = error("fn f(a: Buffer[float], b: Buffer[int]) { a.add_from(b, 1.0) }\n");
     assert!(
-        m.contains("expected `Buffer[float]`, found `Buffer[int]`"),
+        m.contains("expected `Slice[float]`, found `Buffer[int]`"),
         "{m}"
     );
 }

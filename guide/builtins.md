@@ -15,6 +15,7 @@ An optional result, `T?`, is `none` when there is nothing to return.
 - [Ranges](#ranges)
 - [`Bytes` and `BytesBuilder`](#bytes-and-bytesbuilder)
 - [`Buffer[T]`](#buffert)
+- [`Slice[T]` and `SliceMut[T]`](#slicet-and-slicemutt)
 - [Optionals, `Result` and `Error`](#optionals-result-and-error)
 - [`Coroutine`, `CoGroup` and `Signal`](#coroutine-cogroup-and-signal)
 - [`Task`](#task)
@@ -718,10 +719,10 @@ with equal contents. The name `Buffer` is reserved, like `Channel`.
 | `b[i]` | the element; `i` outside `0..b.len()` panics with `index 9 out of bounds for Buffer[f32] of length 4` |
 | `b[i] = x`, `b[i] += x` | write an element; the value must have the element type |
 | `b.fill(x)` | set every element to `x` |
-| `b.copy_from(src)` | copy every element of `src`, a buffer of the same type and the same length (panics if the lengths differ); `b.copy_from(b)` does nothing |
+| `b.copy_from(src)` | copy every element of `src`, a buffer (or `Slice`) of the same type and the same length (panics if the lengths differ); `b.copy_from(b)` does nothing |
 | `b.scale(k)` | multiply every element by the `float` `k` (`Buffer[f32]` and `Buffer[float]` only) |
-| `b.add_from(src, k)` | add `k * src[i]` to every `b[i]`, for buffers of the same length (`Buffer[f32]` and `Buffer[float]` only; `src` may be `b`) |
-| `b.scale_from(src, k)` | set every `b[i]` to `k * src[i]`, for buffers of the same length (`Buffer[f32]` and `Buffer[float]` only) |
+| `b.add_from(src, k)` | add `k * src[i]` to every `b[i]`, for a `src` of the same length (`Buffer[f32]` and `Buffer[float]` only; `src` may be `b`) |
+| `b.scale_from(src, k)` | set every `b[i]` to `k * src[i]`, for a `src` of the same length (`Buffer[f32]` and `Buffer[float]` only) |
 
 An element of a `Buffer[i32]` or `Buffer[u8]` reads as an `int`, and one of a `Buffer[f32]` reads as
 an `f32` that widens to a `float` where a `float` is wanted. A store does not narrow by itself: write
@@ -760,6 +761,77 @@ fn main() {
 Buffer[u8](len 2)
 false
 ```
+
+## `Slice[T]` and `SliceMut[T]`
+
+A function that only reads or writes the samples of a buffer does not need to own it. `Slice[T]`
+is memory that is lent to the function for one call, and read only; `SliceMut[T]` is lent memory
+that can be written. `T` is the same five types as for a `Buffer`. A `Buffer[T]` is passed where
+a `Slice[T]` or a `SliceMut[T]` is expected, and a `SliceMut[T]` where a `Slice[T]` is, with no
+conversion to write; never the other way, and the element types must be the same. They are the
+buffer itself, not a copy (writing through a `SliceMut` changes the buffer, and the same buffer
+may be given as input and output: `gain(b, b, 2.0)` works in place).
+
+A `Slice` has `len()` and `s[i]`, and nothing that writes: `s[i] = x`, `fill`, `copy_from`, `scale`,
+`add_from` and `scale_from` are errors. A `SliceMut` has everything a `Buffer` has. A slice can be
+the source of `copy_from`, `add_from` and `scale_from`. It is not iterable, has no `==`, order or
+`clone()`, and `print` shows it as `Slice[f32](len 256)`. An index out of range panics as for the
+buffer, and the message names the buffer (`index 9 out of bounds for Buffer[f32] of length 4`):
+at run time a slice is the buffer's own object, which does not know the type it was lent as.
+
+A lent value can only live as long as the call it was lent for, so a `Slice` or a `SliceMut` is
+only a parameter or a local. It cannot be:
+
+- returned from a function, or the result of a function value;
+- the type of a field of a `struct`, `class` or `enum` variant, or of a module-level `let`, `let mut`
+  or `const`;
+- an element of a `List`, `Map`, `Set`, optional, tuple, `Channel`, `Shared`, `Mutex`, interface
+  value or any other generic type, or a type argument of a generic function (`T` is never a slice);
+- captured by a closure (pass it as the closure's parameter instead), including a closure for
+  `task.run`;
+- an argument of `go`.
+
+To keep samples, copy them into a `Buffer` with `copy_from`. Each of these is an error that names
+the first place where the slice is held.
+
+```colibri
+fn gain(inp: Slice[f32], out: SliceMut[f32], g: float) {
+    for i in 0..out.len() {
+        let x: float = inp[i]
+        out[i] = f32(x * g)
+    }
+}
+
+fn total(s: Slice[f32]) -> float {
+    let mut t = 0.0
+    for i in 0..s.len() {
+        let x: float = s[i]
+        t += x
+    }
+    return t
+}
+
+fn main() {
+    let a = Buffer[f32](4)
+    a.fill(f32(1.5))
+    let b = Buffer[f32](4)
+    gain(a, b, 2.0)
+    print(total(b))
+    gain(b, b, 0.5)
+    print(total(b))
+    let view: Slice[f32] = b
+    print(view)
+}
+```
+
+```output
+12.0
+6.0
+Slice[f32](len 4)
+```
+
+A Rust program that embeds Colibri lends memory it owns the same way: see
+[Lend a buffer to the script](embedding.md#lend-a-buffer-to-the-script).
 
 ## Optionals, `Result` and `Error`
 

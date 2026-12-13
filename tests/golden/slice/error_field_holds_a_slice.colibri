@@ -1,0 +1,7 @@
+struct Voice {
+    out: SliceMut[f32] // error: the field `Voice.out` cannot hold a `SliceMut[f32]`: a field outlives every call
+}
+
+fn main() {
+    print("unreachable")
+}

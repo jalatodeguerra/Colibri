@@ -1,0 +1,41 @@
+fn mix(o: SliceMut[float], a: Slice[float], b: Slice[float]) {
+    o.copy_from(a)
+    o.add_from(b, 0.5)
+    o.scale(2.0)
+}
+
+fn mix_f32(o: SliceMut[f32], a: Slice[f32]) {
+    o.scale_from(a, 3.0)
+    o.add_from(a, 0.5)
+}
+
+fn main() {
+    let a = Buffer[float](3)
+    a.fill(1.0)
+    let b = Buffer[float](3)
+    b.fill(4.0)
+    let o = Buffer[float](3)
+    mix(o, a, b)
+    print(o[2])
+    o.scale_from(a, 3.0)
+    print(o[0])
+    // A slice mut as the source of a copy into a buffer.
+    let m: SliceMut[float] = o
+    a.copy_from(m)
+    print(a[1])
+    let x = Buffer[f32](2)
+    x.fill(f32(2.0))
+    let y = Buffer[f32](2)
+    mix_f32(y, x)
+    print(y[1])
+    // The same memory as source and destination.
+    o.copy_from(o)
+    o.add_from(o, 1.0)
+    print(o[0])
+}
+
+// expect: 6.0
+// expect: 3.0
+// expect: 3.0
+// expect: 7.0
+// expect: 6.0

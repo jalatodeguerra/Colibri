@@ -507,7 +507,13 @@ impl BufObj {
 
     /// `Buffer[f32](len 256)`, as `show` prints it.
     pub fn describe(&self) -> String {
-        format!("Buffer[{}](len {})", self.elem.name(), self.len.get())
+        self.describe_as("Buffer")
+    }
+
+    /// The same under another name: a `Slice` and a `SliceMut` are this object, and the checker
+    /// knows which one a value is used as.
+    pub fn describe_as(&self, name: &str) -> String {
+        format!("{name}[{}](len {})", self.elem.name(), self.len.get())
     }
 }
 

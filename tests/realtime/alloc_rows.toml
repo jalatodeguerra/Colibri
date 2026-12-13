@@ -33,10 +33,10 @@
 #   source  Colibri code appended to `prelude` below. It defines `fn row()`, which takes and
 #           returns nothing and loops 100 times where a loop makes the form repeat.
 #
-# Not here, because the construct does not exist yet: `Slice`, `SliceMut` and their
-# coercions (M1), `Atomic`, `Ring` and the buffer swap (M1, M2), realtime host functions that
-# return a `Slice` or an existing handle, and `@realtime` itself (M3). Each gets its rows with
-# its PR.
+# Not here, because the construct does not exist yet: `Atomic`, `Ring` and the buffer swap (M1,
+# M2), realtime host functions that return a `Slice` or an existing handle (their C-ABI shims,
+# M1), and `@realtime` itself (M3). Each gets its rows with its PR. (`Slice` and `SliceMut` in
+# the interpreter have theirs below.)
 #
 # Not here either: refused forms that are refused for another reason than an allocation, which a
 # "refused" row (it must allocate) cannot state: a closure call or a non-`@realtime` method call
@@ -710,6 +710,92 @@ fn row() {
         bh.b[i % 8] = 1.0
         bl[0][i % 8] += bh.b[0]
     }
+}
+'''
+
+[[row]]
+id = "slice_index_read_write_len"
+form = "Slice[T] and SliceMut[T]: element read, element write, len, Buffer converted at the call"
+status = "ok"
+native = "declined"
+source = '''
+fn sum_of(s: Slice[float]) -> float {
+    let mut t = 0.0
+    for i in 0..s.len() { t += s[i] }
+    return t
+}
+
+fn ramp(o: SliceMut[float], k: float) {
+    for i in 0..o.len() {
+        o[i] = float(i) * k
+        o[i] += 1.0
+    }
+}
+
+fn row() {
+    let mut s = 0.0
+    for i in 0..100 {
+        ramp(buf, 0.5)
+        s += sum_of(buf)
+    }
+    h.v = s
+}
+'''
+
+[[row]]
+id = "slice_narrow_element_types"
+form = "Slice[f32], Slice[i32], Slice[u8], SliceMut of each: element read and write through a parameter"
+status = "ok"
+native = "declined"
+source = '''
+fn copy_narrow(af: Slice[f32], ai: Slice[i32], au: Slice[u8], bf: SliceMut[f32], bi: SliceMut[i32], bu: SliceMut[u8]) -> float {
+    let mut s = 0.0
+    for i in 0..bf.len() {
+        let x: float = af[i]
+        bf[i] = f32(x * 2.0)
+        bi[i] = i32(ai[i] + 1)
+        bu[i] = u8(au[i])
+        s += bf[i]
+    }
+    return s
+}
+
+fn row() {
+    let mut s = 0.0
+    for i in 0..100 {
+        s += copy_narrow(bf, bi, bu, bf, bi, bu)
+    }
+    G = int(s)
+}
+'''
+
+[[row]]
+id = "slice_bulk_operations"
+form = "SliceMut[T] bulk writes (fill, copy_from, scale, add_from, scale_from) from a Slice[T] or a SliceMut[T]"
+status = "ok"
+native = "declined"
+source = '''
+fn bulk(o: SliceMut[float], a: Slice[float], m: SliceMut[float]) {
+    o.fill(1.0)
+    o.copy_from(a)
+    o.scale(0.5)
+    o.add_from(a, 2.0)
+    o.scale_from(m, 0.5)
+    m.copy_from(o)
+}
+
+fn bulk_f32(o: SliceMut[f32], a: Slice[f32]) {
+    o.fill(f32(0.5))
+    o.copy_from(a)
+    o.add_from(a, 0.5)
+}
+
+fn row() {
+    for i in 0..100 {
+        bulk(buf, buf2, buf2)
+        bulk_f32(bf, bf)
+    }
+    h.v = buf[0]
 }
 '''
 

@@ -239,7 +239,7 @@ fn run() {
     let expected = "\
 0000  Step 2
 0001  LoadInt r1 0
-0002  NewStruct r0 struct#36 [r1]
+0002  NewStruct r0 struct#FIRST [r1]
 0003  LoadInt r3 3
 0004  Move r2 r0
 0005  Call r1 base=r2 fn#0
@@ -258,6 +258,11 @@ unwind [0000, 0001) -> 0012
 unwind [0002, 0003) -> 0014
 unwind [0005, 0006) -> 0009
 ";
+    // The first struct of a program is the first user type, whatever the prelude holds.
+    let expected = expected.replace(
+        "struct#FIRST",
+        &format!("struct#{}", colibri_check::types::FIRST_USER_TYPE),
+    );
     assert_eq!(dis(src, "run"), expected);
 }
 
@@ -471,7 +476,7 @@ fn run() -> int => two(mk(P { x: 1 }, 3), 4)";
     // the code drop what is alive at each call, in the same order.
     let expected = "\
 0000  LoadInt r3 1
-0001  NewStruct r2 struct#36 [r3]
+0001  NewStruct r2 struct#FIRST [r3]
 0002  LoadInt r3 3
 0003  Call r1 base=r2 fn#0
 0004  LoadInt r3 4
@@ -492,6 +497,10 @@ unwind [0001, 0002) -> 0015
 unwind [0003, 0004) -> 0014
 unwind [0007, 0008) -> 0012
 ";
+    let expected = expected.replace(
+        "struct#FIRST",
+        &format!("struct#{}", colibri_check::types::FIRST_USER_TYPE),
+    );
     assert_eq!(d, expected);
 }
 

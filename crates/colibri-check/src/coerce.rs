@@ -26,6 +26,22 @@ impl FnCtx<'_, '_> {
         if expected == Ty::Float && self.infer.shallow(&value.ty) == Ty::F32 {
             return self.widen_f32(value);
         }
+        if let Ty::Adt(want, _) = &expected
+            && crate::types::is_slice_type(*want)
+            && let Ty::Adt(have, have_args) = self.infer.shallow(&value.ty)
+            && (have == crate::types::BUFFER_TYPE
+                || (have == crate::types::SLICE_MUT_TYPE && *want == crate::types::SLICE_TYPE))
+            && have_args.len() == 1
+            && self.same_elem_or_open(&expected, &have_args[0])
+        {
+            let span = value.span;
+            self.ck.slices_named = true;
+            return self.mk(
+                hir::ExprKind::Coerce(Box::new(value), Coercion::ToSlice),
+                Ty::Adt(*want, have_args),
+                span,
+            );
+        }
         let Ty::Dyn(iface, args) = expected else {
             return value;
         };
@@ -41,6 +57,20 @@ impl FnCtx<'_, '_> {
             _ => {}
         }
         self.make_dyn(value, iface, args)
+    }
+
+    /// Whether the element of the slice type `want` can be `have`: equal, or not known yet. A
+    /// buffer of another element type is not converted, so that the mismatch is reported on the
+    /// types the program wrote.
+    fn same_elem_or_open(&self, want: &Ty, have: &Ty) -> bool {
+        let Ty::Adt(_, a) = want else { return true };
+        let (Some(w), h) = (
+            a.first().map(|t| self.infer.shallow(t)),
+            self.infer.shallow(have),
+        ) else {
+            return true;
+        };
+        matches!(w, Ty::Infer(_)) || matches!(h, Ty::Infer(_)) || w == h
     }
 
     /// `f32` to `float`, the one implicit numeric conversion besides literals (DESIGN §5.1).
@@ -60,6 +90,12 @@ impl FnCtx<'_, '_> {
         let args: Vec<Ty> = args.iter().map(|a| self.infer.resolve(a)).collect();
         let result = Ty::Dyn(iface, args.clone());
         let span = value.span;
+        if let Some(hit) = self.ck.is_lent_ty(&ty) {
+            let name = self.ck.show_ty(&result);
+            self.ck
+                .report_lent(&crate::lent::LentSite::Dyn(name), &hit, span);
+            return self.mk(hir::ExprKind::Error, result, span);
+        }
         let has_infer = crate::derive::has_infer(&ty) || args.iter().any(crate::derive::has_infer);
         let source = self.ck.env().implements(&ty, iface, &args);
         let coercion = match source {

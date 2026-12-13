@@ -1,0 +1,11 @@
+fn keep(b: Buffer[float]) -> int {
+    return b.len()
+}
+
+fn read(s: SliceMut[float]) -> int {
+    return keep(s) // error: expected `Buffer[float]`, found `SliceMut[float]`
+}
+
+fn main() {
+    print(read(Buffer[float](1)))
+}

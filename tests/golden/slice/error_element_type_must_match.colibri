@@ -1,0 +1,7 @@
+fn read(s: Slice[f32]) -> int {
+    return s.len()
+}
+
+fn main() {
+    print(read(Buffer[float](1))) // error: expected `Slice[f32]`, found `Buffer[float]`
+}

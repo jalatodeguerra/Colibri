@@ -1,0 +1,7 @@
+fn same(a: Slice[float], b: Slice[float]) -> bool {
+    return a == b // error: cannot compare
+}
+
+fn main() {
+    print(same(Buffer[float](1), Buffer[float](1)))
+}

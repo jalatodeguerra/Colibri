@@ -32,7 +32,11 @@ pub(crate) fn zonk_body(
         had_errors,
         storage: Vec::new(),
         locals: Vec::new(),
+        lent_locals: Vec::new(),
+        lent_parts: false,
     };
+    // No type of this body can hold a slice before one is named (`Checker::slices_named`).
+    z.lent_parts = z.ck.slices_named;
     // What settling the body finalized before this.
     z.oversized(block.span);
     for local in locals.iter_mut() {
@@ -68,6 +72,12 @@ pub(crate) fn zonk_body(
         }
     }
     z.storage = locals.iter().map(|l| l.storage).collect();
+    if z.ck.slices_named {
+        z.lent_locals = locals
+            .iter()
+            .map(|l| z.ck.is_lent_ty(&l.ty).map(|hit| (l.name.clone(), hit)))
+            .collect();
+    }
     z.block(block);
     z.oversized(block.span);
 }
@@ -87,6 +97,12 @@ struct Zonker<'a, 'b> {
     storage: Vec<Storage>,
     /// Name, mutability, declaration and type of each local, kept only when recording.
     locals: Vec<(String, &'static str, Span, Ty)>,
+    /// For each local whose type is or holds a lent type (`Slice`, `SliceMut`), its name and
+    /// where: a closure cannot capture it.
+    lent_locals: Vec<Option<(String, crate::lent::LentHit)>>,
+    /// Whether a type of this body may still be reported for a lent part: a slice type was
+    /// named, and no such error was reported in this body yet.
+    lent_parts: bool,
 }
 
 /// The arithmetic kind of a resolved operand type.
@@ -197,7 +213,39 @@ impl Zonker<'_, '_> {
             self.diags
                 .push(Diagnostic::error(message, span).with_hint(hint));
         }
+        // A lent type may be a parameter or a local, and an expression of that type; anything
+        // that holds one would keep it past the call (the part of the rules a signature,
+        // a field or a global cannot see: what is inferred).
+        if self.lent_parts {
+            self.lent_part(&resolved, span);
+        } else if cfg!(debug_assertions) {
+            // Checks that no slice type is missed by the flag.
+            self.ck.lent_possible(&resolved);
+        }
         *ty = resolved;
+    }
+
+    /// Reports a lent type held in a part of `ty` (the first one in the body).
+    #[cold]
+    #[inline(never)]
+    fn lent_part(&mut self, ty: &Ty, span: Span) {
+        if let Some(hit) = self.ck.is_lent_ty(ty)
+            && !hit.is_whole()
+        {
+            self.lent_parts = false;
+            let whole = self.ck.show_ty(ty);
+            self.ck
+                .report_lent_to(self.diags, &crate::lent::LentSite::Part(whole), &hit, span);
+        }
+    }
+
+    /// A lent type among the type arguments of a call or a function value.
+    fn type_arg(&mut self, ty: &mut Ty, span: Span) {
+        self.ty(ty, span);
+        if let Some(hit) = self.ck.is_lent_ty(ty) {
+            self.ck
+                .report_lent_to(self.diags, &crate::lent::LentSite::TypeArg, &hit, span);
+        }
     }
 
     fn block(&mut self, b: &mut Block) {
@@ -399,7 +447,7 @@ impl Zonker<'_, '_> {
             }
             ExprKind::Call(call) => {
                 for t in &mut call.type_args {
-                    self.ty(t, e.span);
+                    self.type_arg(t, e.span);
                 }
                 for a in &mut call.args {
                     match a {
@@ -524,7 +572,7 @@ impl Zonker<'_, '_> {
             }
             ExprKind::FnRef { type_args, .. } => {
                 for t in type_args {
-                    self.ty(t, e.span);
+                    self.type_arg(t, e.span);
                 }
             }
             ExprKind::Range { start, end, .. } => {
@@ -537,6 +585,14 @@ impl Zonker<'_, '_> {
                     let cell = self.storage.get(cap.outer.0 as usize) == Some(&Storage::Cell);
                     if cap.mode == CaptureMode::ByValue && cell {
                         cap.mode = CaptureMode::Cell;
+                    }
+                    if let Some(Some((name, hit))) = self.lent_locals.get(cap.outer.0 as usize) {
+                        self.ck.report_lent_to(
+                            self.diags,
+                            &crate::lent::LentSite::Capture(name.clone()),
+                            hit,
+                            e.span,
+                        );
                     }
                 }
             }
