@@ -228,3 +228,36 @@ fn main() {
 ");
     assert_eq!(out, "56\n6\n");
 }
+
+#[test]
+fn one_buffer_as_the_input_and_the_output_of_the_bulk_ops_is_processed_in_place() {
+    // The host may hand the same memory as input and output (in-place processing). Each bulk op
+    // reads the element of an index before it writes it (`memmove` for `copy_from`), so the
+    // result is what two separate buffers with the same contents would give.
+    let out = ok(
+        "fn copy(o: SliceMut[float], i: Slice[float]) { o.copy_from(i) }
+fn add(o: SliceMut[float], i: Slice[float]) { o.add_from(i, 0.5) }
+fn scale(o: SliceMut[f32], i: Slice[f32]) { o.scale_from(i, 3.0) }
+fn show(b: Slice[float]) { print(\"{b[0]} {b[1]} {b[2]}\") }
+fn main() {
+    let b = Buffer[float](3)
+    for i in 0..3 { b[i] = float(i + 1) }
+    copy(b, b)
+    show(b)
+    add(b, b)
+    show(b)
+    let f = Buffer[f32](2)
+    f[0] = f32(1.5)
+    f[1] = f32(-2.0)
+    scale(f, f)
+    print(\"{f[0]} {f[1]}\")
+    let o = Buffer[float](3)
+    o.fill(1.0)
+    let m: SliceMut[float] = o
+    m.add_from(m, 2.0)
+    print(o[2])
+}
+",
+    );
+    assert_eq!(out, "1.0 2.0 3.0\n1.5 3.0 4.5\n4.5 -6.0\n3.0\n");
+}

@@ -94,6 +94,9 @@ pub enum BufferError {
     TooLarge,
     /// The slice given does not have the buffer's length.
     Length { buffer: usize, given: usize },
+    /// The script froze the buffer (it made it a `const`, which freezes its value in place), and
+    /// a frozen buffer is never written again.
+    Frozen,
 }
 
 impl std::fmt::Display for BufferError {
@@ -104,6 +107,7 @@ impl std::fmt::Display for BufferError {
                 f,
                 "the buffer has {buffer} elements and the slice {given}: they must match"
             ),
+            BufferError::Frozen => f.write_str("the buffer is frozen: a script made it a `const`"),
         }
     }
 }
@@ -148,7 +152,7 @@ impl<T: Sample> NumBuffer<T> {
         T::from_value(&v)
     }
 
-    /// Sets element `i`; `false` past the end (nothing is written).
+    /// Sets element `i`; `false` past the end or when the buffer is frozen (nothing is written).
     pub fn set(&self, i: usize, x: T) -> bool {
         i64::try_from(i)
             .ok()
@@ -160,8 +164,17 @@ impl<T: Sample> NumBuffer<T> {
         (0..self.len()).filter_map(|i| self.get(i)).collect()
     }
 
-    /// Overwrites every element; the length must match.
+    /// Whether the script froze the buffer (made it a `const`): it reads as before, and every
+    /// write is refused, by the host as by the script.
+    pub fn is_frozen(&self) -> bool {
+        self.obj.is_frozen()
+    }
+
+    /// Overwrites every element; the length must match, and the buffer must not be frozen.
     pub fn copy_from_slice(&self, items: &[T]) -> Result<(), BufferError> {
+        if self.is_frozen() {
+            return Err(BufferError::Frozen);
+        }
         if items.len() != self.len() {
             return Err(BufferError::Length {
                 buffer: self.len(),

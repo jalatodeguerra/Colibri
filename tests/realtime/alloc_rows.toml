@@ -34,9 +34,9 @@
 #           returns nothing and loops 100 times where a loop makes the form repeat.
 #
 # Not here, because the construct does not exist yet: `Atomic`, `Ring` and the buffer swap (M1,
-# M2), realtime host functions that return a `Slice` or an existing handle, and `@realtime`
-# itself (M3). Each gets its rows with its PR. (`Slice` and `SliceMut` in the interpreter have
-# theirs below; a host function that returns one has none until the host side exists.)
+# M2), realtime host functions that return a `Slice` or an existing handle (their C-ABI shims,
+# M1), and `@realtime` itself (M3). Each gets its rows with its PR. (`Slice` and `SliceMut` in
+# the interpreter have theirs below.)
 #
 # Not here either: refused forms that are refused for another reason than an allocation, which a
 # "refused" row (it must allocate) cannot state: a closure call or a non-`@realtime` method call

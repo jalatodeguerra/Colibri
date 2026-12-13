@@ -33,8 +33,10 @@ pub(crate) fn zonk_body(
         storage: Vec::new(),
         locals: Vec::new(),
         lent_locals: Vec::new(),
-        reported_lent: false,
+        lent_parts: false,
     };
+    // No type of this body can hold a slice before one is named (`Checker::slices_named`).
+    z.lent_parts = z.ck.slices_named;
     // What settling the body finalized before this.
     z.oversized(block.span);
     for local in locals.iter_mut() {
@@ -70,10 +72,12 @@ pub(crate) fn zonk_body(
         }
     }
     z.storage = locals.iter().map(|l| l.storage).collect();
-    z.lent_locals = locals
-        .iter()
-        .map(|l| z.ck.is_lent_ty(&l.ty).map(|hit| (l.name.clone(), hit)))
-        .collect();
+    if z.ck.slices_named {
+        z.lent_locals = locals
+            .iter()
+            .map(|l| z.ck.is_lent_ty(&l.ty).map(|hit| (l.name.clone(), hit)))
+            .collect();
+    }
     z.block(block);
     z.oversized(block.span);
 }
@@ -96,8 +100,9 @@ struct Zonker<'a, 'b> {
     /// For each local whose type is or holds a lent type (`Slice`, `SliceMut`), its name and
     /// where: a closure cannot capture it.
     lent_locals: Vec<Option<(String, crate::lent::LentHit)>>,
-    /// Whether a lent type in a part of a type was already reported in this body.
-    reported_lent: bool,
+    /// Whether a type of this body may still be reported for a lent part: a slice type was
+    /// named, and no such error was reported in this body yet.
+    lent_parts: bool,
 }
 
 /// The arithmetic kind of a resolved operand type.
@@ -211,16 +216,27 @@ impl Zonker<'_, '_> {
         // A lent type may be a parameter or a local, and an expression of that type; anything
         // that holds one would keep it past the call (the part of the rules a signature,
         // a field or a global cannot see: what is inferred).
-        if !self.reported_lent
-            && let Some(hit) = self.ck.is_lent_ty(&resolved)
+        if self.lent_parts {
+            self.lent_part(&resolved, span);
+        } else if cfg!(debug_assertions) {
+            // Checks that no slice type is missed by the flag.
+            self.ck.lent_possible(&resolved);
+        }
+        *ty = resolved;
+    }
+
+    /// Reports a lent type held in a part of `ty` (the first one in the body).
+    #[cold]
+    #[inline(never)]
+    fn lent_part(&mut self, ty: &Ty, span: Span) {
+        if let Some(hit) = self.ck.is_lent_ty(ty)
             && !hit.is_whole()
         {
-            self.reported_lent = true;
-            let whole = self.ck.show_ty(&resolved);
+            self.lent_parts = false;
+            let whole = self.ck.show_ty(ty);
             self.ck
                 .report_lent_to(self.diags, &crate::lent::LentSite::Part(whole), &hit, span);
         }
-        *ty = resolved;
     }
 
     /// A lent type among the type arguments of a call or a function value.

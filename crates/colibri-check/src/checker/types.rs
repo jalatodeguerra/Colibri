@@ -275,6 +275,9 @@ impl<'a> Checker<'a> {
             );
             return Ty::Error;
         }
+        if crate::types::is_slice_type(id) {
+            self.slices_named = true;
+        }
         let spans: Vec<Span> = args.iter().map(|a| a.span).collect();
         self.require_type_bounds(id, &tys, &spans, span);
         if is_iface {

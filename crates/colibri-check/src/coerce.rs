@@ -35,6 +35,7 @@ impl FnCtx<'_, '_> {
             && self.same_elem_or_open(&expected, &have_args[0])
         {
             let span = value.span;
+            self.ck.slices_named = true;
             return self.mk(
                 hir::ExprKind::Coerce(Box::new(value), Coercion::ToSlice),
                 Ty::Adt(*want, have_args),

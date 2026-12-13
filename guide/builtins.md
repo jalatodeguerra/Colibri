@@ -775,7 +775,9 @@ may be given as input and output: `gain(b, b, 2.0)` works in place).
 A `Slice` has `len()` and `s[i]`, and nothing that writes: `s[i] = x`, `fill`, `copy_from`, `scale`,
 `add_from` and `scale_from` are errors. A `SliceMut` has everything a `Buffer` has. A slice can be
 the source of `copy_from`, `add_from` and `scale_from`. It is not iterable, has no `==`, order or
-`clone()`, and `print` shows it as `Slice[f32](len 256)`.
+`clone()`, and `print` shows it as `Slice[f32](len 256)`. An index out of range panics as for the
+buffer, and the message names the buffer (`index 9 out of bounds for Buffer[f32] of length 4`):
+at run time a slice is the buffer's own object, which does not know the type it was lent as.
 
 A lent value can only live as long as the call it was lent for, so a `Slice` or a `SliceMut` is
 only a parameter or a local. It cannot be:

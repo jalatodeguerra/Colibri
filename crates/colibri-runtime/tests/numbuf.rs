@@ -162,3 +162,110 @@ fn the_same_host_buffer_lent_twice_is_one_memory() {
         assert_eq!(b.get(0), Some(5));
     }
 }
+
+/// The host's input and output of one call, which the script asks for (design §3.3: a host class
+/// may declare a method that returns a `Slice` or a `SliceMut`, `io.output(c)`).
+struct Io {
+    input: std::rc::Rc<NumBuffer<f32>>,
+    output: std::rc::Rc<NumBuffer<f32>>,
+}
+
+impl colibri::HostType for Io {
+    const NAME: &'static str = "Io";
+    fn describe(d: &mut colibri::TypeBuilder<'_, Self>) {
+        d.method("input", [], |this: &Io| this.input.slice());
+        d.method("output", [], |this: &Io| this.output.slice_mut());
+    }
+}
+
+#[test]
+fn a_host_function_and_a_host_method_return_views_of_buffers_the_host_owns() {
+    use std::rc::Rc;
+    for mode in MODES {
+        let input = Rc::new(NumBuffer::<f32>::from_slice(&[1.0, 2.0, 3.0]).unwrap());
+        let output = Rc::new(NumBuffer::<f32>::new(3).unwrap());
+        let counts = Rc::new(NumBuffer::<i64>::from_slice(&[7, 8]).unwrap());
+        let out = colibri::SharedBuffer::new();
+        let mut vm = Vm::builder()
+            .native(mode)
+            .stdout(Box::new(out.clone()))
+            .build();
+        vm.register_type::<Io>().unwrap();
+        let (i, o) = (Rc::clone(&input), Rc::clone(&output));
+        vm.register_fn("io", move || Io {
+            input: Rc::clone(&i),
+            output: Rc::clone(&o),
+        })
+        .unwrap();
+        let c = Rc::clone(&counts);
+        vm.register_fn("counts", move || c.slice()).unwrap();
+        let c = Rc::clone(&counts);
+        vm.register_fn("counts_mut", move || c.slice_mut()).unwrap();
+        let text = vm.interface_text();
+        assert!(text.contains("fn counts() -> Slice[int]"), "{text}");
+        assert!(text.contains("fn counts_mut() -> SliceMut[int]"), "{text}");
+        assert!(text.contains("fn output(self) -> SliceMut[f32]"), "{text}");
+        vm.load_source(
+            "main.colibri",
+            "fn process() {
+    let block = io()
+    let inp = block.input()
+    let out = block.output()
+    out.scale_from(inp, 2.0)
+    out[0] = f32(-1.0)
+    print(\"{inp} {out} {inp[2]}\")
+    let c = counts_mut()
+    c[1] = c[0] + counts()[1]
+}
+",
+        )
+        .unwrap_or_else(|e| panic!("{}", e.render(false)));
+        let process = vm.get_fn::<(), ()>("process").unwrap();
+        process.call(&mut vm, ()).unwrap();
+        assert_eq!(output.to_vec(), [-1.0, 4.0, 6.0], "{mode:?}");
+        assert_eq!(input.to_vec(), [1.0, 2.0, 3.0], "{mode:?}");
+        assert_eq!(counts.to_vec(), [7, 15], "{mode:?}");
+        assert_eq!(
+            out.contents(),
+            "Slice[f32](len 3) SliceMut[f32](len 3) 3.0\n"
+        );
+    }
+}
+
+#[test]
+fn a_view_a_host_function_returns_cannot_be_kept_by_the_script() {
+    let mut vm = Vm::builder().build();
+    let b = std::rc::Rc::new(NumBuffer::<f32>::new(2).unwrap());
+    vm.register_fn("input", move || b.slice()).unwrap();
+    let e = vm
+        .load_source(
+            "main.colibri",
+            "fn keep() -> Slice[f32] { return input() }\n",
+        )
+        .unwrap_err()
+        .render(false);
+    assert!(e.contains("a function cannot return a `Slice[f32]`"), "{e}");
+}
+
+#[test]
+fn a_buffer_the_script_froze_refuses_host_writes_and_says_so() {
+    // A `const` freezes its value where it is; this one is the host's buffer, which a host
+    // function returns by reference (leaked: it must outlive the Vm).
+    let b: &'static NumBuffer<i64> = Box::leak(Box::new(NumBuffer::from_slice(&[4, 5]).unwrap()));
+    let mut vm = Vm::builder().build();
+    vm.register_fn("host_buf", move || b).unwrap();
+    vm.load_source(
+        "main.colibri",
+        "const C = host_buf()\nfn read() -> int { return C[0] }\n",
+    )
+    .unwrap_or_else(|e| panic!("{}", e.render(false)));
+    let read = vm.get_fn::<(), i64>("read").unwrap();
+    assert_eq!(read.call(&mut vm, ()).unwrap(), 4);
+    assert!(b.is_frozen());
+    assert!(!b.set(0, 1));
+    assert_eq!(
+        b.copy_from_slice(&[1, 2]),
+        Err(colibri::BufferError::Frozen)
+    );
+    assert_eq!(b.to_vec(), [4, 5]);
+}

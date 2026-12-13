@@ -679,3 +679,27 @@ fn show_names_the_lent_type() {
         Ty::Adt(SLICE_TYPE, vec![Ty::F32])
     );
 }
+
+// ---- the walk is skipped until a slice type exists; every way to make one counts ----
+
+#[test]
+fn a_slice_type_that_only_a_buffer_method_gives_is_still_seen() {
+    // Nothing names `Slice` here: the type of `xs` comes from the `src` parameter of
+    // `copy_from`, which is a `Slice[float]`.
+    refused_among(
+        "fn main() {\n    let b = Buffer[float](2)\n    let xs = []\n    b.copy_from(xs[0])\n}\n",
+        "a `Slice[float]` cannot be part of a `List[Slice[float]]`",
+    );
+    // A program that names no slice is checked without a walk, and still runs its buffers.
+    program(
+        "fn main() {\n    let b = Buffer[float](2)\n    let xs = [b]\n    print(xs.len())\n}\n",
+    );
+}
+
+#[test]
+fn a_closure_in_a_closure_cannot_capture_the_outer_closures_slice_parameter() {
+    refused(
+        "fn g(s: Slice[f32]) {\n    let outer = fn(t: Slice[f32]) {\n        let inner = fn() => t.len()\n        print(inner())\n    }\n    outer(s)\n}\n",
+        "a closure cannot capture `t`, a `Slice[f32]`",
+    );
+}

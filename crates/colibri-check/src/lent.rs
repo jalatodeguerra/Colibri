@@ -24,6 +24,11 @@
 //!
 //! `task.run` takes a closure (a capture), `Channel[T]` and `Shared(x)` take a type argument,
 //! so they need no rule of their own.
+//!
+//! The walks only run once a slice type exists (`Checker::slices_named`): one written in a type
+//! (`instantiate_type`), the source parameter of a buffer method, or a coercion to a slice.
+//! Before that no type can hold one, which is the whole of most programs and of the prelude, and
+//! the rules cost a load. Debug builds check every type the zonker sees against the flag.
 
 use colibri_syntax::{Diagnostic, Span};
 
@@ -98,7 +103,16 @@ impl Checker<'_> {
     /// lent. It is `ty` itself or a part of it. A function type holds the lent types
     /// of its result, and not of its parameters (a callback that takes a `Slice` is fine: the
     /// slice is lent to it for the call).
+    #[inline]
     pub(crate) fn is_lent_ty(&self, ty: &Ty) -> Option<LentHit> {
+        if !self.lent_possible(ty) {
+            return None;
+        }
+        self.find_lent(ty)
+    }
+
+    #[inline(never)]
+    fn find_lent(&self, ty: &Ty) -> Option<LentHit> {
         // Almost every type has no slice anywhere in it: say so without allocating.
         let mut budget = 256u32;
         if !may_hold_slice(ty, &mut budget) {
@@ -107,6 +121,24 @@ impl Checker<'_> {
         let mut path = String::new();
         let mut done = std::collections::HashSet::new();
         self.lent_walk(ty, &mut path, &mut done)
+    }
+
+    /// `false` when no `Slice` or `SliceMut` type has been made yet, so that `ty` cannot hold one
+    /// (`Checker::slices_named`): the common case, which costs a load. Debug builds check that
+    /// the flag is right.
+    #[inline]
+    pub(crate) fn lent_possible(&self, ty: &Ty) -> bool {
+        if !self.slices_named {
+            debug_assert!(
+                {
+                    let mut budget = 4096u32;
+                    !may_hold_slice(ty, &mut budget) || budget == 0
+                },
+                "a slice type that no flagged site made: {ty:?}"
+            );
+            return false;
+        }
+        true
     }
 
     fn lent_walk(

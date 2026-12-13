@@ -231,6 +231,14 @@ still valid when the host drops its `NumBuffer`. A script cannot keep a `Slice` 
 at all, so the call is the whole of its use. An index out of range in the script is a panic and
 comes back as an `Err`, not as memory corruption.
 
+A host function or a host class method may also return `buffer.slice()` or
+`buffer.slice_mut()`: the script sees a function that returns a `Slice[T]` or a `SliceMut[T]`
+(`vm.register_fn("input", move || input.slice())` with the buffer in an `Rc`), and keeps the
+result in a local for the call it is in, as it does a parameter. Only the host can declare such a
+function; a script function cannot return a slice. A buffer the script made part of a `const`
+is frozen: `set` gives `false` and `copy_from_slice` an `Err(BufferError::Frozen)`, and
+`is_frozen()` says so.
+
 ## Exporting Rust types
 
 `#[colibri::export]` makes a Rust type a Colibri type.

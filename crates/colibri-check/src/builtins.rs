@@ -1218,6 +1218,8 @@ impl FnCtx<'_, '_> {
                 )
             }
             Ty::Adt(BUFFER_TYPE | SLICE_MUT_TYPE, a) if a.len() == 1 => {
+                // The source of `copy_from`, `add_from` and `scale_from` is a `Slice[T]`.
+                self.ck.slices_named = true;
                 (buffer_sig(&a[0], &name.name), BUFFER_METHODS)
             }
             _ => return Err(recv),
