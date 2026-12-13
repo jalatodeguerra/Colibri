@@ -1104,6 +1104,50 @@ mod tests {
         dst.iter().zip(src).map(|(d, s)| op(*d, *s)).collect()
     }
 
+    /// A float of an element kind, for [`agree`].
+    trait Elem: Copy + core::fmt::Debug {
+        fn bits(self) -> u64;
+        fn nan(self) -> bool;
+    }
+    impl Elem for f64 {
+        fn bits(self) -> u64 {
+            self.to_bits()
+        }
+        fn nan(self) -> bool {
+            self.is_nan()
+        }
+    }
+    impl Elem for f32 {
+        fn bits(self) -> u64 {
+            u64::from(self.to_bits())
+        }
+        fn nan(self) -> bool {
+            self.is_nan()
+        }
+    }
+
+    /// Whether every element of `got` is the one of `want`: bit for bit, NaN payloads included,
+    /// except where two of the operands of the element (the elements of `operands` at its index,
+    /// and `k`) are NaNs: an operation on two NaNs gives the payload of one of them, which one
+    /// being unspecified (the hardware's choice and the operand order the code generator picks),
+    /// so there only the class is compared.
+    fn agree<T: Elem>(got: &[T], want: &[T], operands: &[&[T]], k: f64) -> bool {
+        got.len() == want.len()
+            && got.iter().zip(want).enumerate().all(|(i, (g, w))| {
+                let nans = operands.iter().filter(|o| o[i].nan()).count() + usize::from(k.is_nan());
+                g.bits() == w.bits() || (nans >= 2 && g.nan() && w.nan())
+            })
+    }
+
+    #[test]
+    fn agree_compares_the_class_only_of_a_nan_made_from_two() {
+        let (a, b) = (f64::NAN, f64::from_bits(0x7ff8_0000_0000_0003));
+        assert!(agree(&[a], &[b], &[&[a]], f64::NAN));
+        assert!(!agree(&[a], &[b], &[&[a]], 1.0));
+        assert!(!agree(&[a], &[1.0], &[&[a]], f64::NAN));
+        assert!(agree(&[2.0f32], &[2.0], &[&[f32::NAN]], 0.0));
+    }
+
     #[test]
     fn the_float_kernels_compute_the_interpreters_element_operations() {
         let mut io = IoBlock::empty();
@@ -1140,10 +1184,16 @@ mod tests {
                 );
             }
             // A NaN keeps the payload that the hardware's operation gives it: the same
-            // operation, so the same bits.
-            assert_eq!(bytes_of(&a), bytes_of(&want_scale), "f64 scale {k}");
-            assert_eq!(bytes_of(&b), bytes_of(&want_add), "f64 add_from {k}");
-            assert_eq!(bytes_of(&c), bytes_of(&want_from), "f64 scale_from {k}");
+            // operation, so the same bits, unless two NaNs meet (see `agree`).
+            assert!(agree(&a, &want_scale, &[&dst], k), "f64 scale {k}: {a:?}");
+            assert!(
+                agree(&b, &want_add, &[&dst, &src], k),
+                "f64 add_from {k}: {b:?}"
+            );
+            assert!(
+                agree(&c, &want_from, &[&src], k),
+                "f64 scale_from {k}: {c:?}"
+            );
             // f32: computed as f64 and rounded back
             let src = F32_EDGES;
             let mut dst = F32_EDGES;
@@ -1175,9 +1225,15 @@ mod tests {
                     k,
                 );
             }
-            assert_eq!(bytes_of(&a), bytes_of(&want_scale), "f32 scale {k}");
-            assert_eq!(bytes_of(&b), bytes_of(&want_add), "f32 add_from {k}");
-            assert_eq!(bytes_of(&c), bytes_of(&want_from), "f32 scale_from {k}");
+            assert!(agree(&a, &want_scale, &[&dst], k), "f32 scale {k}: {a:?}");
+            assert!(
+                agree(&b, &want_add, &[&dst, &src], k),
+                "f32 add_from {k}: {b:?}"
+            );
+            assert!(
+                agree(&c, &want_from, &[&src], k),
+                "f32 scale_from {k}: {c:?}"
+            );
         }
         assert_eq!(io.fault.code, FAULT_NONE);
     }
@@ -1239,21 +1295,23 @@ mod tests {
                     k,
                 );
             }
-            assert_eq!(bytes_of(&a), bytes_of(&want_add), "f32 add onto itself {k}");
-            assert_eq!(
-                bytes_of(&b),
-                bytes_of(&want_scale),
+            // Onto itself, `x + x * k` has the element twice among its operands.
+            let (x32, x64) = (&F32_EDGES[..], &F64_EDGES[..]);
+            assert!(
+                agree(&a, &want_add, &[x32, x32], k),
+                "f32 add onto itself {k}"
+            );
+            assert!(
+                agree(&b, &want_scale, &[x32], k),
                 "f32 scale_from onto itself {k}"
             );
-            assert_eq!(bytes_of(&c), bytes_of(&want_scale), "f32 scale {k}");
-            assert_eq!(
-                bytes_of(&d),
-                bytes_of(&want_add64),
+            assert!(agree(&c, &want_scale, &[x32], k), "f32 scale {k}");
+            assert!(
+                agree(&d, &want_add64, &[x64, x64], k),
                 "f64 add onto itself {k}"
             );
-            assert_eq!(
-                bytes_of(&e),
-                bytes_of(&want_scale64),
+            assert!(
+                agree(&e, &want_scale64, &[x64], k),
                 "f64 scale_from onto itself {k}"
             );
         }

@@ -40,13 +40,14 @@ pub const FAULT_NONE: u32 = 0;
 pub const FAULT_OVERFLOW: u32 = 1;
 /// Division or remainder by zero.
 pub const FAULT_DIV_ZERO: u32 = 2;
-/// An index out of range (lists and `IoBlock` accessors). `aux` packs the length in its high 32
+/// An index out of range (lists, buffers and their views, `IoBlock` accessors). `aux` packs the length in its high 32
 /// bits (at most `u32::MAX`) and the index in its low 32 bits as an `i32`, saturated: an index
 /// beyond the `i32` range reads as `i32::MIN` or `i32::MAX`, never as an index in range.
 pub const FAULT_BOUNDS: u32 = 3;
 /// A write to a list under iteration.
 pub const FAULT_HELD_LIST: u32 = 4;
-/// A write to a frozen (`const` or `Shared`) object or list.
+/// A write to a frozen (`const` or `Shared`) object, list or buffer (an element store or a bulk
+/// operation).
 pub const FAULT_FROZEN_WRITE: u32 = 5;
 /// `panic("literal")`; `aux` is the index of the literal.
 pub const FAULT_PANIC: u32 = 6;
@@ -56,7 +57,9 @@ pub const FAULT_ASSERT: u32 = 7;
 pub const FAULT_BUDGET: u32 = 8;
 /// A failed conversion (`int(NaN)`, out of range, a failing narrowing).
 pub const FAULT_CONVERT: u32 = 9;
-/// An intrinsic's refusal (an empty `clamp` range).
+/// An intrinsic's refusal: an empty `clamp` range, or a bulk operation of buffers (`copy_from`,
+/// `add_from`, `scale_from`) whose two lengths differ; then `aux` packs the destination's length
+/// in its high 32 bits and the source's in its low 32 bits, each saturated at `u32::MAX`.
 pub const FAULT_INTRINSIC: u32 = 10;
 /// A panic caught inside a runtime shim.
 pub const FAULT_SHIM_PANIC: u32 = 11;
@@ -109,7 +112,8 @@ pub struct Fault {
     /// The 1-based source line of the faulting operation, `0` when the compiler had none.
     pub line: u32,
     /// What the code adds: the length and the index of a bounds fault (see [`FAULT_BOUNDS`]),
-    /// the literal of a panic. `0` otherwise.
+    /// the two lengths of a bulk operation (see [`FAULT_INTRINSIC`]), the literal of a panic. `0`
+    /// otherwise.
     pub aux: i64,
 }
 
