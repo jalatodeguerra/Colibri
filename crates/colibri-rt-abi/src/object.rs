@@ -58,12 +58,7 @@ pub const SYM_LAYOUT_HASH: &str = "colibri_layout_hash";
 /// The symbol of the program hash.
 pub const SYM_PROGRAM_HASH: &str = "colibri_program_hash";
 /// Every symbol an object exports, and no other (the build's gate checks it).
-pub const EXPORTED_SYMBOLS: [&str; 4] = [
-    SYM_OBJECT,
-    SYM_LAYOUT,
-    SYM_LAYOUT_HASH,
-    SYM_PROGRAM_HASH,
-];
+pub const EXPORTED_SYMBOLS: [&str; 4] = [SYM_OBJECT, SYM_LAYOUT, SYM_LAYOUT_HASH, SYM_PROGRAM_HASH];
 
 /// The version of the format of the blob.
 pub const OBJECT_ABI: u32 = 1;
@@ -124,8 +119,10 @@ impl FnRecord<'_> {
     /// The source lines of the places where the function can fault, ascending.
     pub fn lines(&self) -> impl Iterator<Item = u32> + '_ {
         self.lines
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
     }
 }
 
@@ -165,8 +162,14 @@ impl<'a> ObjectView<'a> {
         let (off, n) = v.range(56, FN_SIZE, "functions")?;
         for i in 0..n {
             let at = off + i * FN_SIZE;
-            let name = (u32_at(bytes, at + 16) as usize, u32_at(bytes, at + 20) as usize);
-            let lines = (u32_at(bytes, at + 24) as usize, u32_at(bytes, at + 12) as usize);
+            let name = (
+                u32_at(bytes, at + 16) as usize,
+                u32_at(bytes, at + 20) as usize,
+            );
+            let lines = (
+                u32_at(bytes, at + 24) as usize,
+                u32_at(bytes, at + 12) as usize,
+            );
             v.slice(name.0, name.1, "a function name")?;
             v.slice(lines.0, lines.1.saturating_mul(4), "a line table")?;
             if core::str::from_utf8(&bytes[name.0..name.0 + name.1]).is_err() {
@@ -368,7 +371,7 @@ mod build {
     }
 
     fn align(v: &mut Vec<u8>, to: usize) {
-        while v.len() % to != 0 {
+        while !v.len().is_multiple_of(to) {
             v.push(0);
         }
     }
@@ -385,7 +388,8 @@ mod build {
             return Err("the functions must be in ascending fn_id order");
         }
         let mut b = alloc::vec![0u8; HEADER_SIZE];
-        let at = |v: &Vec<u8>| u32::try_from(v.len()).map_err(|_| "the object record is over 4 GiB");
+        let at =
+            |v: &Vec<u8>| u32::try_from(v.len()).map_err(|_| "the object record is over 4 GiB");
         let len32 = |n: usize| u32::try_from(n).map_err(|_| "a table of the record is too long");
         let layout_off = at(&b)?;
         b.extend_from_slice(parts.layout);
@@ -399,7 +403,10 @@ mod build {
             b.extend_from_slice(&e.role.to_le_bytes());
             b.extend_from_slice(&e.fn_id.to_le_bytes());
         }
-        debug_assert_eq!(b.len(), entries_off as usize + parts.entries.len() * ENTRY_SIZE);
+        debug_assert_eq!(
+            b.len(),
+            entries_off as usize + parts.entries.len() * ENTRY_SIZE
+        );
         align(&mut b, 8);
         let fns_off = at(&b)?;
         let mut slots = Vec::new();
@@ -534,7 +541,11 @@ mod tests {
         let mut linked = blob.clone();
         linked[slots[1]..slots[1] + 8].copy_from_slice(&0x7f00_1000u64.to_le_bytes());
         assert_eq!(
-            ObjectView::parse(&linked).unwrap().function(7).unwrap().code,
+            ObjectView::parse(&linked)
+                .unwrap()
+                .function(7)
+                .unwrap()
+                .code,
             0x7f00_1000
         );
         // From the address of the symbol, as the Rust layer reads it.
@@ -546,13 +557,19 @@ mod tests {
     #[test]
     fn a_damaged_blob_is_an_error_and_never_a_panic() {
         let (blob, _) = sample();
-        assert_eq!(ObjectView::parse(&blob[..40]).unwrap_err(), ObjectError::NotABlob);
+        assert_eq!(
+            ObjectView::parse(&blob[..40]).unwrap_err(),
+            ObjectError::NotABlob
+        );
         let mut bad = blob.clone();
         bad[0] = b'X';
         assert_eq!(ObjectView::parse(&bad).unwrap_err(), ObjectError::NotABlob);
         let mut bad = blob.clone();
         bad[8] = 9;
-        assert_eq!(ObjectView::parse(&bad).unwrap_err(), ObjectError::Abi { found: 9 });
+        assert_eq!(
+            ObjectView::parse(&bad).unwrap_err(),
+            ObjectError::Abi { found: 9 }
+        );
         assert!(matches!(
             ObjectView::parse(&blob[..blob.len() - 8]),
             Err(ObjectError::Malformed(_))

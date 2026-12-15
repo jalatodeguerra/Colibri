@@ -13,9 +13,14 @@
 //!   ([`contract`]), class fields (a write refuses a frozen object, 7.4.2) and list elements
 //!   (a write checks the guard).
 //! * [`compile`] is generic over `cranelift_module::Module`. The tests use an in-process JIT
-//!   module; the row that emits objects (11) passes an object module to the same function, and
-//!   what its gate checks is that the object has no undefined symbol (`compile` declares nothing
-//!   but the compiled functions).
+//!   module; [`emit_object`] (row 11, module `emit`) passes an object module to the same
+//!   function and writes the object: one local function per source function, the `colibri_object`
+//!   record (entry table, layout numbers and hash, program hash, names, fault lines; its format is
+//!   `colibri_rt_abi::object`) and the unwind tables, for `x86_64` and `aarch64` ELF and `x86_64`
+//!   COFF ([`Target`]). [`gate`] reads the bytes back and refuses any undefined symbol, any
+//!   relocation outside the object, any global symbol but the four exports and a missing unwind
+//!   section (7.4.5); `emit_object` runs it, and the build calls [`gate::check_object`] again on
+//!   the file it links. The symbol names are documented in `emit`.
 //! * [`compile`] also refuses a cycle in the call graph (the stack bound of 7.4.8 needs an
 //!   acyclic one), and an `Unsupported` instruction that the analysis reaches is a refusal too:
 //!   nothing of the subset compiles to a run-time stand-in for a form it does not have.
@@ -34,10 +39,11 @@
 //! Not yet (later rows): the loop budget (9), `Convert` beyond the conversions of the buffer
 //! elements, `NumMethod` and the math ops (9), `Dyn` calls, `defer`, `f32` and the narrow integer
 //! types as values of their own (M2), `const` folding and the
-//! const table, the object itself with its entry table, line tables and layout record (11).
+//! const table, the table of `panic("literal")` strings (there is no compiled `panic` yet, and the
+//! record has no place for them until there is).
 
-mod emit;
 pub mod contract;
+mod emit;
 pub mod gate;
 mod host;
 mod kinds;
@@ -49,10 +55,10 @@ mod tests;
 mod tests_bench;
 #[cfg(test)]
 #[allow(unsafe_code)]
-mod tests_obj;
+mod tests_buf;
 #[cfg(test)]
 #[allow(unsafe_code)]
-mod tests_buf;
+mod tests_obj;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_vec;

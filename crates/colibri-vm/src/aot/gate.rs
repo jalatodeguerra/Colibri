@@ -114,7 +114,10 @@ impl fmt::Display for GateError {
             GateError::Unreadable(m) => write!(f, "the object cannot be read: {m}"),
             GateError::Format(m) => write!(f, "object format not supported by the gate: {m}"),
             GateError::Violations(vs) => {
-                write!(f, "the object breaks the zero-undefined-symbol gate (7.4.5):")?;
+                write!(
+                    f,
+                    "the object breaks the zero-undefined-symbol gate (7.4.5):"
+                )?;
                 for v in vs {
                     write!(f, "\n  {v}")?;
                 }

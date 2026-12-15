@@ -49,8 +49,7 @@ use object::{RelocationFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope}
 
 use colibri_check::hir::{FnId, Program};
 use colibri_rt_abi::object::{
-    BlobFn, BlobParts, Entry, SYM_LAYOUT, SYM_LAYOUT_HASH, SYM_OBJECT, SYM_PROGRAM_HASH,
-    build_blob,
+    BlobFn, BlobParts, Entry, SYM_LAYOUT, SYM_LAYOUT_HASH, SYM_OBJECT, SYM_PROGRAM_HASH, build_blob,
 };
 use colibri_syntax::Span;
 
@@ -302,7 +301,14 @@ pub fn emit_object(
         8,
         &[],
     )?;
-    data(&mut module, SYM_PROGRAM_HASH, export, spec.program_hash, 8, &[])?;
+    data(
+        &mut module,
+        SYM_PROGRAM_HASH,
+        export,
+        spec.program_hash,
+        8,
+        &[],
+    )?;
 
     let mut product = module.finish();
     if spec.target.is_coff() {
@@ -317,7 +323,10 @@ pub fn emit_object(
                 Ok((l.func, c.size, info))
             })
             .collect::<Result<_, Error>>()?;
-        let symbols: Vec<_> = funcs.iter().map(|(f, _, _)| product.function_symbol(*f)).collect();
+        let symbols: Vec<_> = funcs
+            .iter()
+            .map(|(f, _, _)| product.function_symbol(*f))
+            .collect();
         write_pdata(&mut product.object, &funcs, &symbols);
     }
     let bytes = product
@@ -342,8 +351,10 @@ fn write_pdata(
     funcs: &[(cranelift_module::FuncId, u32, &UnwindInfo)],
     symbols: &[object::write::SymbolId],
 ) {
-    let xdata: SectionId = obj.add_section(Vec::new(), b".xdata".to_vec(), SectionKind::ReadOnlyData);
-    let pdata: SectionId = obj.add_section(Vec::new(), b".pdata".to_vec(), SectionKind::ReadOnlyData);
+    let xdata: SectionId =
+        obj.add_section(Vec::new(), b".xdata".to_vec(), SectionKind::ReadOnlyData);
+    let pdata: SectionId =
+        obj.add_section(Vec::new(), b".pdata".to_vec(), SectionKind::ReadOnlyData);
     let xdata_sym = obj.add_symbol(Symbol {
         name: b".xdata".to_vec(),
         value: 0,
@@ -373,7 +384,9 @@ fn write_pdata(
                 offset: at,
                 symbol: sym,
                 addend,
-                flags: RelocationFlags::Coff { typ: object::pe::IMAGE_REL_AMD64_ADDR32NB },
+                flags: RelocationFlags::Coff {
+                    typ: object::pe::IMAGE_REL_AMD64_ADDR32NB,
+                },
             },
         )
         .expect("a relocation of .pdata");

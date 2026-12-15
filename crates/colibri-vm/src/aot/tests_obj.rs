@@ -57,7 +57,12 @@ pub(super) fn gate_every_target(
         .collect();
     for target in Target::ALL {
         let mut spec = ObjectSpec::new(target, &HASH, &entries);
-        spec.options = *options;
+        // The frames of another target are not the in-process module's: a test that sets the limit
+        // to the module's own bound (`a_bound_over_the_limit...`) is about that bound.
+        spec.options = Options {
+            stack_limit: u64::MAX,
+            ..*options
+        };
         if let Err(e) = emit_object(program, &spec, &|s| line_in(sources, s)) {
             panic!("the object for {}: {e}", target.triple());
         }
@@ -188,7 +193,9 @@ fn the_dsp_shapes_and_the_buffer_loops_have_objects_without_undefined_symbols_on
         ),
         (
             LOOPS,
-            &["gain64", "gain32", "mix32", "mix64", "rounding", "bulk", "minmax"][..],
+            &[
+                "gain64", "gain32", "mix32", "mix64", "rounding", "bulk", "minmax",
+            ][..],
             true,
         ),
     ] {
@@ -210,7 +217,10 @@ fn the_dsp_shapes_and_the_buffer_loops_have_objects_without_undefined_symbols_on
             let mut want: Vec<String> = EXPORTED_SYMBOLS.iter().map(|s| s.to_string()).collect();
             want.sort();
             assert_eq!(exports, want, "{target:?}");
-            assert_eq!(check_object(&e.bytes).unwrap().relocations, e.report.relocations);
+            assert_eq!(
+                check_object(&e.bytes).unwrap().relocations,
+                e.report.relocations
+            );
         }
     }
 }
@@ -307,7 +317,9 @@ fn the_record_in_the_object_says_what_the_compiler_made() {
         assert_eq!(helper.lines().collect::<Vec<_>>(), [line]);
         // The layout and the hash have their own symbols for tools.
         let hash = file.symbol_by_name(SYM_LAYOUT_HASH).unwrap();
-        let section = file.section_by_index(hash.section_index().unwrap()).unwrap();
+        let section = file
+            .section_by_index(hash.section_index().unwrap())
+            .unwrap();
         let at = (hash.address() - section.address()) as usize;
         assert_eq!(
             section.data().unwrap()[at..at + 8],
@@ -429,7 +441,12 @@ fn the_isa_of_an_object_is_the_baseline_with_inline_probes_and_the_target_callin
 #[test]
 fn coff_objects_have_the_windows_x64_unwind_tables() {
     let h = structure_harness();
-    let e = emit(&h, Target::X86_64WindowsMsvc, &["process", "reset"], Exports::Hidden);
+    let e = emit(
+        &h,
+        Target::X86_64WindowsMsvc,
+        &["process", "reset"],
+        Exports::Hidden,
+    );
     let file = object::File::parse(&*e.bytes).unwrap();
     assert_eq!(file.format(), object::BinaryFormat::Coff);
     assert_eq!(file.architecture(), object::Architecture::X86_64);
@@ -438,7 +455,11 @@ fn coff_objects_have_the_windows_x64_unwind_tables() {
     let pdata = file.section_by_name(".pdata").expect(".pdata");
     let xdata = file.section_by_name(".xdata").expect(".xdata");
     let (pd, xd) = (pdata.data().unwrap(), xdata.data().unwrap());
-    assert_eq!(pd.len(), 12 * n, "a RUNTIME_FUNCTION of 12 bytes per function");
+    assert_eq!(
+        pd.len(),
+        12 * n,
+        "a RUNTIME_FUNCTION of 12 bytes per function"
+    );
     assert!(!xd.is_empty());
     let relocs: Vec<_> = pdata.relocations().collect();
     assert_eq!(relocs.len(), 3 * n);
@@ -462,7 +483,11 @@ fn coff_objects_have_the_windows_x64_unwind_tables() {
             };
             let s = file.symbol_by_index(s).unwrap();
             if k < 2 {
-                assert_eq!(s.name().unwrap(), l.symbol, "begin and end are the function's");
+                assert_eq!(
+                    s.name().unwrap(),
+                    l.symbol,
+                    "begin and end are the function's"
+                );
                 assert_eq!(s.section_index(), Some(text_idx));
             } else {
                 assert_eq!(s.name().unwrap(), ".xdata");
@@ -470,10 +495,18 @@ fn coff_objects_have_the_windows_x64_unwind_tables() {
         }
         // The addends are in the data, as COFF has them: the end is begin + the code's size.
         assert_eq!(u32_at(pd, 12 * i), 0);
-        assert_eq!(u32_at(pd, 12 * i + 4), e.compiled.code[i].size, "{}", l.name);
+        assert_eq!(
+            u32_at(pd, 12 * i + 4),
+            e.compiled.code[i].size,
+            "{}",
+            l.name
+        );
         let at = u32_at(pd, 12 * i + 8) as usize;
         assert_eq!(at % 4, 0);
-        assert!(last_xdata.is_none_or(|p| at > p), "the unwind infos are in order");
+        assert!(
+            last_xdata.is_none_or(|p| at > p),
+            "the unwind infos are in order"
+        );
         last_xdata = Some(at);
         // UNWIND_INFO: version 1 in the low three bits of the first byte; then flags and the
         // size of the prolog; a function with a frame has unwind codes.
@@ -495,7 +528,11 @@ fn coff_objects_have_the_windows_x64_unwind_tables() {
     addrs.dedup();
     assert_eq!(addrs.len(), n);
     // Local functions, the four exports: the same contract as ELF.
-    assert!(file.symbols().filter(|s| s.kind() == object::SymbolKind::Text).all(|s| s.is_local()));
+    assert!(
+        file.symbols()
+            .filter(|s| s.kind() == object::SymbolKind::Text)
+            .all(|s| s.is_local())
+    );
     assert_eq!(e.report.exports.len(), EXPORTED_SYMBOLS.len());
 }
 
@@ -505,7 +542,10 @@ fn an_object_is_the_same_bytes_every_time_and_the_program_hash_is_in_them() {
     for target in Target::ALL {
         let a = emit(&h, target, &["process", "reset"], Exports::Hidden);
         let b = emit(&h, target, &["process", "reset"], Exports::Hidden);
-        assert_eq!(a.bytes, b.bytes, "{target:?}: same inputs, same bytes (7.2)");
+        assert_eq!(
+            a.bytes, b.bytes,
+            "{target:?}: same inputs, same bytes (7.2)"
+        );
         let entries = [EntrySpec {
             key: 0x1000,
             role: 1,
@@ -519,9 +559,7 @@ fn an_object_is_the_same_bytes_every_time_and_the_program_hash_is_in_them() {
         let d = emit_object(&h.program, &s2, &|s| line_in(&h.sources, s)).unwrap();
         assert_eq!(c.bytes.len(), d.bytes.len());
         assert_ne!(c.bytes, d.bytes);
-        assert!(
-            d.bytes.windows(32).any(|w| w == other) && !d.bytes.windows(32).any(|w| w == HASH)
-        );
+        assert!(d.bytes.windows(32).any(|w| w == other) && !d.bytes.windows(32).any(|w| w == HASH));
     }
 }
 
@@ -531,7 +569,10 @@ fn an_object_needs_a_root_and_a_target_is_one_of_ours() {
     let spec = ObjectSpec::new(Target::X86_64LinuxGnu, &HASH, &[]);
     let err = emit_object(&h.program, &spec, &|_| 0).unwrap_err();
     assert!(matches!(err, Error::Backend(m) if m.contains("at least one entry")));
-    assert_eq!(Target::from_triple("x86_64-pc-windows-msvc"), Some(Target::X86_64WindowsMsvc));
+    assert_eq!(
+        Target::from_triple("x86_64-pc-windows-msvc"),
+        Some(Target::X86_64WindowsMsvc)
+    );
     assert_eq!(Target::from_triple("aarch64-apple-darwin"), None);
     for t in Target::ALL {
         assert_eq!(Target::from_triple(t.triple()), Some(t));
@@ -540,11 +581,20 @@ fn an_object_needs_a_root_and_a_target_is_one_of_ours() {
 
 // ---- the negative controls: objects the gate must refuse ----
 
-fn raw_module(target: Target, flags: &[(&str, &str)], isa_flags: &[&str], unwind: bool) -> ObjectModule {
+fn raw_module(
+    target: Target,
+    flags: &[(&str, &str)],
+    isa_flags: &[&str],
+    unwind: bool,
+) -> ObjectModule {
     let mut shared = settings::builder();
-    for (n, v) in [("opt_level", "speed"), ("is_pic", "true"), ("unwind_info", "true")]
-        .into_iter()
-        .chain(flags.iter().copied())
+    for (n, v) in [
+        ("opt_level", "speed"),
+        ("is_pic", "true"),
+        ("unwind_info", "true"),
+    ]
+    .into_iter()
+    .chain(flags.iter().copied())
     {
         shared.set(n, v).unwrap();
     }
@@ -623,7 +673,9 @@ fn control_an_outline_stack_probe_is_an_undefined_symbol() {
     let make = |flags: &[(&str, &str)]| {
         let mut m = raw_module(Target::X86_64LinuxGnu, flags, &[], true);
         let sig = sig_f64(&m);
-        raw_function(&mut m, "big", Linkage::Local, sig, |b, _| big_frame(b, 64 * 1024));
+        raw_function(&mut m, "big", Linkage::Local, sig, |b, _| {
+            big_frame(b, 64 * 1024)
+        });
         m.finish().emit().unwrap()
     };
     let outline = make(&[
@@ -639,7 +691,10 @@ fn control_an_outline_stack_probe_is_an_undefined_symbol() {
     let h = Harness::new("fn one() -> int { return 1 }", &["one"]);
     let mut m = raw_module(
         Target::X86_64LinuxGnu,
-        &[("enable_probestack", "true"), ("probestack_strategy", "outline")],
+        &[
+            ("enable_probestack", "true"),
+            ("probestack_strategy", "outline"),
+        ],
         &[],
         true,
     );
@@ -685,7 +740,9 @@ fn control_a_call_of_the_c_library_is_an_undefined_symbol() {
     let err = check_object_with(&bytes, &Policy::symbols_only()).unwrap_err();
     assert_eq!(undefined(&err), ["malloc"], "{err}");
     // The relocation of the call is the second finding: it is against a symbol of no section.
-    let GateError::Violations(vs) = &err else { panic!() };
+    let GateError::Violations(vs) = &err else {
+        panic!()
+    };
     assert!(vs.iter().any(|v| matches!(v,
         Violation::RelocationToUndefined { symbol, .. } if symbol == "malloc")));
 }
@@ -704,7 +761,9 @@ fn control_a_reference_to_data_the_object_does_not_have_is_refused() {
         b.ins().return_(&[y]);
     });
     // A pointer to it in a data object as well.
-    let id = m.declare_data("holder", Linkage::Local, false, false).unwrap();
+    let id = m
+        .declare_data("holder", Linkage::Local, false, false)
+        .unwrap();
     let mut d = DataDescription::new();
     d.define(vec![0u8; 8].into_boxed_slice());
     let gv = m.declare_data_in_data(external, &mut d);
@@ -713,7 +772,9 @@ fn control_a_reference_to_data_the_object_does_not_have_is_refused() {
     let bytes = m.finish().emit().unwrap();
     let err = check_object_with(&bytes, &Policy::symbols_only()).unwrap_err();
     assert_eq!(undefined(&err), ["colibri_external_table"], "{err}");
-    let GateError::Violations(vs) = &err else { panic!() };
+    let GateError::Violations(vs) = &err else {
+        panic!()
+    };
     assert!(
         vs.iter()
             .filter(|v| matches!(v, Violation::RelocationToUndefined { .. }))
@@ -742,7 +803,12 @@ fn control_a_global_that_is_not_a_deliberate_export_and_missing_unwind_are_refus
     let GateError::Violations(vs) = check_object_with(&leaked, &strict).unwrap_err() else {
         panic!()
     };
-    assert_eq!(vs, [Violation::UnexpectedExport { name: "leaked".into() }]);
+    assert_eq!(
+        vs,
+        [Violation::UnexpectedExport {
+            name: "leaked".into()
+        }]
+    );
     let local = make(Target::X86_64LinuxGnu, Linkage::Local, true);
     check_object_with(&local, &strict).unwrap();
     // No `.eh_frame` (ELF), no `.pdata` and `.xdata` (COFF: the raw module writes none).
@@ -750,7 +816,12 @@ fn control_a_global_that_is_not_a_deliberate_export_and_missing_unwind_are_refus
     let GateError::Violations(vs) = check_object_with(&bare, &strict).unwrap_err() else {
         panic!()
     };
-    assert_eq!(vs, [Violation::MissingUnwind { section: ".eh_frame" }]);
+    assert_eq!(
+        vs,
+        [Violation::MissingUnwind {
+            section: ".eh_frame"
+        }]
+    );
     let coff = make(Target::X86_64WindowsMsvc, Linkage::Local, false);
     let GateError::Violations(vs) = check_object_with(&coff, &strict).unwrap_err() else {
         panic!()
@@ -766,7 +837,10 @@ fn control_a_global_that_is_not_a_deliberate_export_and_missing_unwind_are_refus
 
 #[test]
 fn the_gate_refuses_what_it_cannot_read_and_the_formats_it_does_not_know() {
-    assert!(matches!(check_object(b"not an object"), Err(GateError::Unreadable(_))));
+    assert!(matches!(
+        check_object(b"not an object"),
+        Err(GateError::Unreadable(_))
+    ));
     // Mach-O is later (7.7): an object of that format is refused as unsupported, never passed.
     let mut shared = settings::builder();
     shared.set("is_pic", "true").unwrap();
@@ -788,7 +862,10 @@ fn the_gate_refuses_what_it_cannot_read_and_the_formats_it_does_not_know() {
 
 // ---- Linux: emit, link, load, run ----
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod linux {
     use std::ffi::{CStr, CString};
     use std::os::unix::ffi::OsStrExt;
@@ -796,7 +873,9 @@ mod linux {
     use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use colibri_rt_abi::{FAULT_BOUNDS, FAULT_DIV_ZERO, FAULT_NONE, FAULT_OVERFLOW, IoBlock};
+    use colibri_rt_abi::{
+        FAULT_BOUNDS, FAULT_DIV_ZERO, FAULT_NONE, FAULT_OVERFLOW, FAULT_SHIM_PANIC, IoBlock,
+    };
 
     use super::super::tests::{Arg, Harness, Outcome, contents};
     use super::super::tests_buf::bf64_plain;
@@ -835,13 +914,21 @@ mod linux {
     /// linker.
     fn link(obj: &[u8], dir: &Dir) -> Option<PathBuf> {
         if Command::new("cc").arg("--version").output().is_err() {
-            eprintln!("SKIPPED: no system linker (`cc`) on this machine: the end-to-end test needs one");
+            eprintln!(
+                "SKIPPED: no system linker (`cc`) on this machine: the end-to-end test needs one"
+            );
             return None;
         }
         let (o, so) = (dir.0.join("plugin.o"), dir.0.join("plugin.so"));
         std::fs::write(&o, obj).unwrap();
         let out = Command::new("cc")
-            .args(["-shared", "-nostdlib", "-Wl,--no-undefined", "-Wl,-z,defs", "-o"])
+            .args([
+                "-shared",
+                "-nostdlib",
+                "-Wl,--no-undefined",
+                "-Wl,-z,defs",
+                "-o",
+            ])
             .arg(&so)
             .arg(&o)
             .output()
@@ -970,7 +1057,9 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
         }
         if let Outcome::Fault(f) = &got {
             assert_eq!(io.fault.code, f.code);
-            let r = view.function(io.fault.fn_id).expect("the faulting function");
+            let r = view
+                .function(io.fault.fn_id)
+                .expect("the faulting function");
             assert_eq!(r.name, f.function);
             assert!(
                 r.lines().any(|l| l == io.fault.line),
@@ -1006,7 +1095,10 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
             .collect();
         assert_eq!(
             defined,
-            EXPORTED_SYMBOLS.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>()
+            EXPORTED_SYMBOLS
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<BTreeSet<_>>()
         );
         assert_eq!(
             file.dynamic_symbols().filter(|s| s.is_undefined()).count(),
@@ -1024,7 +1116,11 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
         // The layout: the hash symbol, the numbers, and the runtime's own.
         let lh = lib.sym(SYM_LAYOUT_HASH).expect("colibri_layout_hash");
         // SAFETY: the symbol is an 8-byte data object.
-        let hash = u64::from_le_bytes(unsafe { std::slice::from_raw_parts(lh, 8) }.try_into().unwrap());
+        let hash = u64::from_le_bytes(
+            unsafe { std::slice::from_raw_parts(lh, 8) }
+                .try_into()
+                .unwrap(),
+        );
         let running = contract_layout().unwrap();
         assert_eq!(hash, running.hash());
         assert_eq!(hash, view.layout_hash());
@@ -1039,7 +1135,9 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
         // The entries are found through the table and nowhere else: no function is exported.
         for (i, n) in ROOTS.iter().enumerate() {
             assert!(lib.sym(&super::super::symbol_of(h.fn_id(n), n)).is_none());
-            let ent = view.entry(0x1000 + i as u64, 1 + i as u32).expect("an entry");
+            let ent = view
+                .entry(0x1000 + i as u64, 1 + i as u32)
+                .expect("an entry");
             assert_eq!(ent.fn_id, h.fn_id(n).0);
             assert_eq!(view.function(ent.fn_id).unwrap().name, *n);
         }
@@ -1106,6 +1204,63 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
     }
 
     #[test]
+    fn a_linked_object_calls_host_shims_through_the_table_and_a_shim_panic_is_a_fault() {
+        use super::super::tests::{SHIM_SRC, shims};
+        let setup = shims::setup();
+        let roots = ["f_scale", "f_bools", "f_halve", "f_top", "f_boom_up"];
+        let mut h = Harness::build(&setup, SHIM_SRC, &roots).unwrap_or_else(|e| panic!("{e}"));
+        let e = emit(&h, HOST, &roots, Exports::Dynamic);
+        let dir = Dir::new();
+        let Some(so) = link(&e.bytes, &dir) else {
+            return;
+        };
+        let lib = Lib::open(&so);
+        let p = lib.sym(SYM_OBJECT).expect("colibri_object is exported");
+        // SAFETY: the record of the loaded library, which outlives the view.
+        let view = unsafe { ObjectView::from_ptr(p) }.expect("the record parses");
+        // The shims are not symbols of the object: the code calls them through `io.rt`, whose
+        // table the test filled (`h.table`), and the library has no import to name them.
+        for x in floats() {
+            for k in [0i64, 1, -3, 1 << 40] {
+                check3(&mut h, &view, "f_scale", &|_| {
+                    vec![Arg::Float(x), Arg::Int(k)]
+                });
+            }
+            for b in [false, true] {
+                check3(&mut h, &view, "f_bools", &|_| {
+                    vec![Arg::Float(x), Arg::Bool(b)]
+                });
+            }
+        }
+        for i in [0i64, 1, -1, 7, i64::MAX - 1, i64::MIN] {
+            check3(&mut h, &view, "f_halve", &|_| vec![Arg::Int(i)]);
+        }
+        // A fault written by a shim, two frames down: the function and the line of the call.
+        let r = check3(&mut h, &view, "f_top", &|_| vec![Arg::Int(9), Arg::Int(0)]);
+        assert!(
+            matches!(&r, Outcome::Fault(f) if f.function == "f_div" && f.code == FAULT_DIV_ZERO)
+        );
+        // A panic inside a shim is caught there: `SHIM_PANIC` with the caller's function and
+        // line, and no unwinding through the object's frames.
+        let code = view.function(h.fn_id("f_boom_up").0).unwrap().code as *const u8;
+        let (out, io) = h.run_compiled_at("f_boom_up", &[Arg::Int(0)], Some(code));
+        assert_eq!(out, Outcome::Int(8));
+        let (out, io2) = h.run_compiled_at("f_boom_up", &[Arg::Int(5)], Some(code));
+        let Outcome::Fault(o) = out else {
+            panic!("{out:?}")
+        };
+        assert_eq!(io.fault.code, FAULT_NONE);
+        assert_eq!((o.code, o.function.as_str()), (FAULT_SHIM_PANIC, "f_boom"));
+        assert_eq!(io2.fault.code, FAULT_SHIM_PANIC);
+        assert!(
+            view.function(io2.fault.fn_id)
+                .unwrap()
+                .lines()
+                .any(|l| l == io2.fault.line)
+        );
+    }
+
+    #[test]
     fn a_plugin_object_with_hidden_exports_has_an_empty_dynamic_symbol_table() {
         let h = Harness::new(E2E, &ROOTS);
         let e = emit(&h, HOST, &ROOTS, Exports::Hidden);
@@ -1151,7 +1306,13 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
         let o = dir.0.join("bad.o");
         std::fs::write(&o, &bytes).unwrap();
         let out = Command::new("cc")
-            .args(["-shared", "-nostdlib", "-Wl,--no-undefined", "-Wl,-z,defs", "-o"])
+            .args([
+                "-shared",
+                "-nostdlib",
+                "-Wl,--no-undefined",
+                "-Wl,-z,defs",
+                "-o",
+            ])
             .arg(dir.0.join("bad.so"))
             .arg(&o)
             .output()

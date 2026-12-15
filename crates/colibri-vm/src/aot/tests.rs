@@ -2102,7 +2102,7 @@ fn i_wmul(a: int, b: int) -> int { return a.wrapping_mul(b) }
 
 // ---- host shims ----
 
-mod shims {
+pub(super) mod shims {
     use super::*;
     use colibri_core::host::HostFault;
 
@@ -2223,7 +2223,7 @@ fn unmarked(a: int) -> int
     }
 }
 
-const SHIM_SRC: &str = r#"
+pub(super) const SHIM_SRC: &str = r#"
 @realtime
 fn f_scale(x: float, k: int) -> float {
     return scale(x, k)
