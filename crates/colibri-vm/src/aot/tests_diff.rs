@@ -13,7 +13,7 @@
 use colibri_check::hir::MathFn;
 
 use super::Options;
-use super::diff::{Report, Spec, run_program};
+use super::diff::{Report, Spec, run_generated, run_program};
 use super::lower::Mutation;
 use super::tests::{FLOATS, OBJECTS, Setup};
 use super::{tests, tests_activate, tests_buf, tests_const, tests_num, tests_sync};
@@ -830,4 +830,92 @@ fn the_realtime_examples_are_the_ones_the_corpus_runs() {
         found, run,
         "an example uses @realtime: add it to the corpus (tests_diff.rs)"
     );
+}
+
+// ---- generated programs ----
+
+/// Runs the program of `seed`: its roots over a few edge inputs each. Nothing is written to
+/// stderr here; a failure carries the seed and the program.
+fn run_seed(seed: u64) -> (Report, String, Vec<u8>) {
+    let (g, rng) = super::diff_gen::program(super::diff_gen::Rng::seeded(seed));
+    (run_generated(&g, seed), g.src, rng.recorded().to_vec())
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Programs from seeds, compiled and interpreted: a bounded number in every test run, more with
+/// `COLIBRI_AOT_FUZZ_ITERS=2000 COLIBRI_AOT_FUZZ_SEED=7` (the first seed), `COLIBRI_AOT_FUZZ_ONLY=<seed>`
+/// to run one, `COLIBRI_AOT_FUZZ_DUMP=1` to write every program to stderr, and
+/// `COLIBRI_AOT_FUZZ_SEEDS=<dir>` to write the bytes that make each program (the seeds of the
+/// `aot_diff` fuzz target, in `fuzz/seeds-aot_diff`). A failure names its seed and its program.
+#[test]
+fn generated_programs_run_the_same_compiled() {
+    let (iters, first) = match std::env::var("COLIBRI_AOT_FUZZ_ONLY") {
+        Ok(v) => (1, v.parse().expect("a seed")),
+        Err(_) => (
+            env_u64("COLIBRI_AOT_FUZZ_ITERS", 120),
+            env_u64("COLIBRI_AOT_FUZZ_SEED", 0),
+        ),
+    };
+    let dump = std::env::var("COLIBRI_AOT_FUZZ_DUMP").is_ok();
+    let seeds_dir = std::env::var("COLIBRI_AOT_FUZZ_SEEDS").ok();
+    let (mut calls, mut faults, mut states, mut bad) = (0, 0, 0, 0);
+    for seed in first..first + iters {
+        let (r, src, bytes) = run_seed(seed);
+        if dump {
+            eprintln!("--- seed {seed}\n{src}");
+        }
+        if let Some(dir) = &seeds_dir {
+            let path = std::path::Path::new(dir).join(format!("gen-{seed:04}"));
+            std::fs::write(path, bytes).expect("the seed directory is writable");
+        }
+        calls += r.calls;
+        faults += r.faults;
+        states += r.states;
+        if r.mismatch_count > 0 {
+            bad += 1;
+            eprintln!(
+                "seed {seed}: {} disagreements\n{}\n--- program\n{src}",
+                r.mismatch_count,
+                r.mismatches.join("\n")
+            );
+        }
+    }
+    eprintln!("{iters} programs, {calls} calls, {faults} faulted, {states} states compared");
+    assert_eq!(bad, 0, "{bad} programs disagree (the seeds are above)");
+    // Not a run that faults everywhere or nowhere: both sides of the comparisons are reached.
+    assert!(faults * 10 > calls, "{faults} of {calls} calls faulted");
+    assert!(
+        states * 10 > calls,
+        "{states} of {calls} calls compared state"
+    );
+}
+
+/// The positive control of the generator: a defect of the lowering is seen by the generated
+/// programs too, within a handful of them, so a generator that stopped reaching the operation
+/// (or the comparison) would fail here and not pass silently.
+#[test]
+fn generated_programs_report_a_defect_of_the_lowering() {
+    for mutation in [Mutation::SwapSubF, Mutation::LtAsLe] {
+        let mut seen = 0;
+        for seed in 0..40 {
+            let (g, _) = super::diff_gen::program(super::diff_gen::Rng::seeded(seed));
+            let roots: Vec<&str> = g.roots.iter().map(String::as_str).collect();
+            let mut spec = Spec::new(&roots, &g.makers);
+            spec.cap = 16;
+            spec.seed = seed;
+            spec.loose = true;
+            spec.options.mutation = mutation;
+            if run_program(&g.src, &spec, Setup::default()).mismatch_count > 0 {
+                seen += 1;
+            }
+        }
+        assert!(seen > 0, "{mutation:?}: no generated program saw it");
+        eprintln!("{mutation:?}: seen by {seen} of 40 programs");
+    }
 }

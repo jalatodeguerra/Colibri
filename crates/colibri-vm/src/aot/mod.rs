@@ -102,6 +102,10 @@ mod lower;
 // generated programs of the `aot-fuzz` feature (the fuzz target and the seeded test).
 #[cfg(any(test, feature = "aot-fuzz"))]
 mod diff;
+#[cfg(feature = "aot-fuzz")]
+pub use diff::fuzz_one;
+#[cfg(any(test, feature = "aot-fuzz"))]
+mod diff_gen;
 #[cfg(any(test, feature = "aot-fuzz"))]
 #[allow(unsafe_code)]
 mod harness;

@@ -162,7 +162,7 @@ pub(super) struct Report {
 const MAX_KEPT: usize = 12;
 
 impl Report {
-    fn mismatch(&mut self, text: String) {
+    pub(super) fn mismatch(&mut self, text: String) {
         self.mismatch_count += 1;
         if self.mismatches.len() < MAX_KEPT {
             self.mismatches.push(text);
@@ -932,4 +932,50 @@ pub(super) fn run_program(src: &str, spec: &Spec<'_>, mut setup: Setup) -> Repor
             r
         }
     }
+}
+
+// ---- generated programs ----
+
+/// Runs a generated program (`diff_gen`): each function over a few edge inputs, in each variant of
+/// its arguments. A panic of the harness (a program that does not check, or one with a fault the
+/// harness has no code for) is a disagreement of the report, with its text.
+pub(super) fn run_generated(g: &super::diff_gen::Generated, seed: u64) -> Report {
+    let roots: Vec<&str> = g.roots.iter().map(String::as_str).collect();
+    let mut spec = Spec::new(&roots, &g.makers);
+    spec.cap = 16;
+    spec.seed = seed;
+    // Sums of elements and bulk kernels: NaN against NaN, see the module documentation.
+    spec.loose = true;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_program(&g.src, &spec, Setup::default())
+    }))
+    .unwrap_or_else(|e| {
+        let why = e
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .unwrap_or_default();
+        let mut r = Report::default();
+        r.mismatch(format!("the harness panicked: {why}"));
+        r
+    })
+}
+
+/// The door of the `aot_diff` fuzz target (feature `aot-fuzz`): the bytes are the choices of the
+/// program generator; the program runs compiled and in the interpreter, and any disagreement, or
+/// a program the compiler refuses, is a panic that names the program.
+#[cfg(feature = "aot-fuzz")]
+pub fn fuzz_one(data: &[u8]) {
+    let (g, _) = super::diff_gen::program(super::diff_gen::Rng::from_bytes(data));
+    let seed = data.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    let r = run_generated(&g, seed);
+    assert!(
+        r.mismatch_count == 0,
+        "compiled code and the interpreter differ ({} disagreements):\n{}\n--- program\n{}",
+        r.mismatch_count,
+        r.mismatches.join("\n"),
+        g.src
+    );
 }
