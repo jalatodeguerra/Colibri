@@ -31,6 +31,8 @@ fn grab_make() { grab(make()) }
 fn grab_make_bad() { grab(make_bad()) }
 fn drops_seen() -> int { return drops }
 fn answer() -> int { return 42 }
+const RATE = 0.5
+const TABLE = [1.0, 2.0]
 "#;
 
 type Slot = Rc<RefCell<Option<colibri::Value>>>;
@@ -50,7 +52,6 @@ fn vm() -> (colibri::Vm, Slot) {
 }
 
 /// How many `Drop` hooks of `Proc` have run.
-#[cfg(aot_tier)]
 fn drops(vm: &mut colibri::Vm) -> i64 {
     vm.get_fn::<(), i64>("drops_seen")
         .unwrap()
@@ -59,7 +60,6 @@ fn drops(vm: &mut colibri::Vm) -> i64 {
 }
 
 /// Runs `f` (a function of the program that passes its object to `grab`) and returns the object.
-#[cfg(aot_tier)]
 fn grabbed(vm: &mut colibri::Vm, slot: &Slot, f: &str) -> colibri::Value {
     vm.get_fn::<(), ()>(f).unwrap().call(vm, ()).unwrap();
     // What the finished call left in the registers goes, so only the host's value holds the graph.
@@ -95,7 +95,6 @@ fn quiesce_refuses_while_an_entry_is_running() {
     );
 }
 
-#[cfg(aot_tier)]
 mod activation {
     use super::*;
 
@@ -146,6 +145,94 @@ mod activation {
             panic!("an entry is running")
         };
         assert!(err.to_string().contains("entry"), "{err}");
+    }
+
+    /// The record of a build for the loaded program: the running layout, the activation plan
+    /// (`consts` are module values by name), no code. What `colibri build --clap` links into a
+    /// plugin, minus the functions.
+    fn record(vm: &colibri::Vm, consts: &[&str]) -> Vec<u8> {
+        use colibri_vm::activate::{Plan, contract_layout};
+        let program = vm.program().expect("a program is loaded");
+        let ids: Vec<_> = consts
+            .iter()
+            .map(|n| {
+                let i = program.globals.iter().position(|g| g.name == *n).expect(n);
+                colibri_check::hir::GlobalId(i as u32)
+            })
+            .collect();
+        let layout = contract_layout().expect("the running layout");
+        colibri_rt_abi::object::build_blob(&colibri_rt_abi::object::BlobParts {
+            layout_hash: layout.hash(),
+            layout: &layout.to_bytes(),
+            program_hash: &[0; colibri_rt_abi::object::PROGRAM_HASH_LEN],
+            entries: &[],
+            fns: &[],
+            stack_bound: 0,
+            largest_frame: 0,
+            literals: &[],
+            plan: &Plan::from_program(program, &ids).encode(),
+        })
+        .expect("a record")
+        .0
+    }
+
+    #[test]
+    fn a_runner_without_the_compiler_activates_from_the_record() {
+        // This test file is built without the `aot` feature: no compiler is in the build, and
+        // the object record alone carries what the walk needs (design 8.3, 7.4.6).
+        let (mut vm, slot) = vm();
+        let object = record(&vm, &["RATE", "TABLE"]);
+        let root = grabbed(&mut vm, &slot, "grab_make");
+        let act = vm.activate_object(root, &object).expect("the record fits");
+        assert!(act.root_addr().is_some());
+        let entries = act.const_entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            (entries[0].kind, entries[0].payload),
+            (colibri_rt_abi::CONST_FLOAT, 0.5f64.to_bits())
+        );
+        assert_eq!(entries[1].kind, colibri_rt_abi::CONST_OBJ);
+        assert_ne!(entries[1].payload, 0);
+        assert_eq!(drops(&mut vm), 0);
+        vm.deactivate(act);
+        assert_eq!(drops(&mut vm), 1);
+    }
+
+    #[test]
+    fn an_embedder_can_match_on_the_reason_of_a_refusal() {
+        let (mut vm, slot) = vm();
+        let root = grabbed(&mut vm, &slot, "grab_make_bad");
+        let err = vm.activate(root).err().expect("a map is refused");
+        assert_eq!(err.path, "root.m");
+        match &err.reason {
+            colibri::ActivateReason::Refused(what) => assert!(what.contains("map"), "{what}"),
+            other => panic!("{other:?}"),
+        }
+        // A record for another layout: the reason says so, the path is the object, and the
+        // graph that was handed over is released.
+        let mut object = record(&vm, &[]);
+        object[12..16].copy_from_slice(&1u32.to_le_bytes());
+        let root = grabbed(&mut vm, &slot, "grab_make");
+        let err = vm
+            .activate_object(root, &object)
+            .err()
+            .expect("an IoBlock of another abi");
+        assert_eq!(err.path, "object");
+        assert!(
+            matches!(err.reason, colibri::ActivateReason::Layout(_)),
+            "{err}"
+        );
+        assert_eq!(drops(&mut vm), 1);
+        let root = grabbed(&mut vm, &slot, "grab_make");
+        let err = vm
+            .activate_object(root, b"not a record")
+            .err()
+            .expect("not a record");
+        assert!(
+            matches!(err.reason, colibri::ActivateReason::Object(_)),
+            "{err}"
+        );
+        assert_eq!(drops(&mut vm), 2);
     }
 
     #[test]

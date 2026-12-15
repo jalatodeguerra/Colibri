@@ -1,13 +1,19 @@
 //! Handing an object graph to compiled code, and taking it back (the realtime design's 8.3).
 //!
-//! [`Vm::quiesce`] is always there. [`Vm::activate`] and [`Vm::deactivate`] need the `aot`
-//! feature (and a target that supports it): the walk, the private frozen copies and the guard
-//! restore are `colibri_vm::activate`'s, this is only the embedding-side door. (The walk itself
-//! needs no Cranelift: the gate is the API's, until the runner uses it, row 12 part 2.)
+//! [`Vm::quiesce`], [`Vm::activate`], [`Vm::activate_object`] and [`Vm::deactivate`] are in every
+//! build: the walk, the private frozen copies and the guard restore are `colibri_vm::activate`'s,
+//! and they need no compiler. Only *compiling* the `@realtime` call graph needs the `aot` feature
+//! of `colibri-vm`. A plugin's runner, built without it, activates from the object record that
+//! the build linked into it ([`Vm::activate_object`]); [`Vm::activate`] takes the expectations
+//! from the loaded program instead, for tests and for hosts that check a graph without a record.
 
+pub use colibri_vm::activate::{ActivateError, ActivationStats, Reason as ActivateReason};
 pub use colibri_vm::{QuiesceError, QuiesceReport};
 
+use colibri_vm::activate as vm;
+
 use super::Vm;
+use crate::Value;
 
 impl Vm {
     /// Drops what finished calls left in the main fiber's registers, so that nothing but the
@@ -27,81 +33,106 @@ impl Vm {
     }
 }
 
-#[cfg(aot_tier)]
-pub use self::token::{ActivateError, Activation, ActivationStats};
+/// A graph that compiled code may run on: what [`Vm::activate`] returns and
+/// [`Vm::deactivate`] takes back. Dropping it without `deactivate` leaks the graph (it is
+/// never freed on a thread that does not own it).
+pub struct Activation(vm::Activation);
 
-#[cfg(aot_tier)]
-mod token {
-    use colibri_vm::activate as vm;
-
-    use super::Vm;
-    use crate::Value;
-
-    pub use vm::{ActivateError, ActivationStats};
-
-    /// A graph that compiled code may run on: what [`Vm::activate`] returns and
-    /// [`Vm::deactivate`] takes back. Dropping it without `deactivate` leaks the graph (it is
-    /// never freed on a thread that does not own it).
-    pub struct Activation(vm::Activation);
-
-    impl Activation {
-        /// The root object's address, for the compiled entry; `None` after a fault.
-        pub fn root_addr(&self) -> Option<usize> {
-            self.0.root_addr()
-        }
-
-        /// What the walk visited and copied.
-        pub fn stats(&self) -> ActivationStats {
-            self.0.stats()
-        }
-
-        /// Records that compiled code faulted: the graph may be half-written, so
-        /// [`Activation::root_addr`] stops handing it out.
-        pub fn mark_faulted(&mut self) {
-            self.0.mark_faulted();
-        }
-
-        /// Whether [`Activation::mark_faulted`] was called.
-        pub fn is_faulted(&self) -> bool {
-            self.0.is_faulted()
-        }
-
-        /// Puts the guard words back as they were at activation (after a fault).
-        pub fn restore_guards(&self) {
-            self.0.restore_guards();
-        }
+impl Activation {
+    /// The root object's address, for the compiled entry; `None` after a fault.
+    pub fn root_addr(&self) -> Option<usize> {
+        self.0.root_addr()
     }
 
-    impl Vm {
-        /// Checks that `root` (an object, or an interface value over one) and everything it
-        /// reaches is what compiled code expects, and makes the private frozen copies. `root`
-        /// is consumed; on `Err` the graph is unchanged and released.
-        ///
-        /// # Errors
-        ///
-        /// [`ActivateError`] names the path to the first thing refused and why; while an entry is
-        /// running ([`Vm::quiescence`]) the reason is that the machine is not idle.
-        ///
-        /// # Panics
-        ///
-        /// If no program is loaded.
-        pub fn activate(&mut self, root: Value) -> Result<Activation, ActivateError> {
-            let program = self.program.clone().expect("activate: no program loaded");
-            if self.quiescence().entry_running {
-                // As `Vm::quiesce`: an error, not the machine's debug-build panic on a live frame.
-                self.engine.release_in_entry(root.0);
-                return Err(ActivateError {
-                    path: "root".to_string(),
-                    reason: vm::Reason::Quiesce(colibri_vm::QuiesceError::EntryRunning),
-                });
-            }
-            self.engine.activate(&program, root.0).map(Activation)
-        }
+    /// What the walk visited and copied.
+    pub fn stats(&self) -> ActivationStats {
+        self.0.stats()
+    }
 
-        /// Takes the graph back: restores the guard words and frees everything the token owns,
-        /// here, on the main thread.
-        pub fn deactivate(&mut self, activation: Activation) {
-            self.engine.deactivate(activation.0);
+    /// Records that compiled code faulted: the graph may be half-written, so
+    /// [`Activation::root_addr`] stops handing it out.
+    pub fn mark_faulted(&mut self) {
+        self.0.mark_faulted();
+    }
+
+    /// Whether [`Activation::mark_faulted`] was called.
+    pub fn is_faulted(&self) -> bool {
+        self.0.is_faulted()
+    }
+
+    /// Puts the guard words back as they were at activation (after a fault).
+    pub fn restore_guards(&self) {
+        self.0.restore_guards();
+    }
+
+    /// The table that `IoBlock.consts` points at (module values compiled code reads through the
+    /// const table, design 7.3): one entry per value the object's plan names, in order. Valid
+    /// until [`Vm::deactivate`]; empty for a graph activated without a record.
+    pub fn const_entries(&self) -> &[vm::ConstEntry] {
+        self.0.const_entries()
+    }
+}
+
+impl Vm {
+    /// Checks that `root` (an object, or an interface value over one) and everything it
+    /// reaches is what compiled code expects, and makes the private frozen copies, with the
+    /// expectations taken from the loaded program. `root` is consumed; on `Err` the graph is
+    /// unchanged and released. This checks the graph and fills no const table: the table is the
+    /// object's ([`Vm::activate_object`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ActivateError`] names the path to the first thing refused and why
+    /// ([`ActivateError::reason`], an [`ActivateReason`] to match on); while an entry is running
+    /// ([`Vm::quiescence`]) the reason is that the machine is not idle.
+    ///
+    /// # Panics
+    ///
+    /// If no program is loaded.
+    pub fn activate(&mut self, root: Value) -> Result<Activation, ActivateError> {
+        let program = self.program.clone().expect("activate: no program loaded");
+        if let Some(e) = self.entry_running_error(&root) {
+            self.engine.release_in_entry(root.0);
+            return Err(e);
         }
+        self.engine.activate(&program, root.0).map(Activation)
+    }
+
+    /// [`Vm::activate`] for a runner that has the object record and needs nothing else of the
+    /// compiler: `object` is the record that the build linked in (the bytes of the symbol
+    /// `colibri_object`, `colibri_rt_abi::object`). The record's layout numbers and hash, and
+    /// its `IoBlock` abi and size, are compared with this binary's first, and the activation plan
+    /// in it gives the expectations of every class, the implementation table and the const table
+    /// (which this fills from the program's module values, [`Activation::const_entries`]). A
+    /// record for another layout, or one that is damaged, is [`ActivateReason::Layout`] or
+    /// [`ActivateReason::Object`], with the path `object`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vm::activate`], and the record's own.
+    pub fn activate_object(
+        &mut self,
+        root: Value,
+        object: &[u8],
+    ) -> Result<Activation, ActivateError> {
+        if let Some(e) = self.entry_running_error(&root) {
+            self.engine.release_in_entry(root.0);
+            return Err(e);
+        }
+        self.engine.activate_record(object, root.0).map(Activation)
+    }
+
+    /// Takes the graph back: restores the guard words and frees everything the token owns,
+    /// here, on the main thread.
+    pub fn deactivate(&mut self, activation: Activation) {
+        self.engine.deactivate(activation.0);
+    }
+
+    /// As `Vm::quiesce`: an error, not the machine's debug-build panic on a live frame.
+    fn entry_running_error(&self, _root: &Value) -> Option<ActivateError> {
+        self.quiescence().entry_running.then(|| ActivateError {
+            path: "root".to_string(),
+            reason: ActivateReason::Quiesce(QuiesceError::EntryRunning),
+        })
     }
 }

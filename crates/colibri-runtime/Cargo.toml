@@ -23,11 +23,16 @@ ffi = ["colibri-vm/ffi"]
 # A Cranelift tier that compiles hot code to machine code (`VmBuilder::native`, off unless asked).
 native = ["colibri-vm/native"]
 native-test-env = ["native", "colibri-vm/native-test-env"]
-# The ahead-of-time compiler's entry (`Vm::activate`, realtime design 8.3): hands an object graph to
-# compiled code. Needs Cranelift, so it exists only on the targets the `native` tier supports.
+# The ahead-of-time compiler (realtime design 7), for `colibri-vm`'s `aot` feature: hands the compiler
+# to a host that builds objects. `Vm::activate` and `Vm::activate_object` (design 8.3) are in every
+# build: they need no compiler, so a plugin's runner has them. Cranelift exists only on the targets
+# the `native` tier supports.
 aot = ["colibri-vm/aot"]
 
 [dev-dependencies]
+# The writer of the object record, for the test of the runner's path (`Vm::activate_object`),
+# which runs in a build without the compiler.
+colibri-rt-abi = { version = "0.1.0", path = "../colibri-rt-abi", features = ["rt"] }
 colibri-ffi-testlib = { version = "0.1.0", path = "../colibri-ffi-testlib" }
 
 [lints]
