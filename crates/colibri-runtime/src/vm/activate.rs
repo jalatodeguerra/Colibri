@@ -2,7 +2,8 @@
 //!
 //! [`Vm::quiesce`] is always there. [`Vm::activate`] and [`Vm::deactivate`] need the `aot`
 //! feature (and a target that supports it): the walk, the private frozen copies and the guard
-//! restore are `colibri_vm::aot::activate`'s, this is only the embedding-side door.
+//! restore are `colibri_vm::activate`'s, this is only the embedding-side door. (The walk itself
+//! needs no Cranelift: the gate is the API's, until the runner uses it, row 12 part 2.)
 
 pub use colibri_vm::{QuiesceError, QuiesceReport};
 
@@ -31,7 +32,7 @@ pub use self::token::{ActivateError, Activation, ActivationStats};
 
 #[cfg(aot_tier)]
 mod token {
-    use colibri_vm::aot::activate as vm;
+    use colibri_vm::activate as vm;
 
     use super::Vm;
     use crate::Value;
@@ -78,13 +79,22 @@ mod token {
         ///
         /// # Errors
         ///
-        /// [`ActivateError`] names the path to the first thing refused and why.
+        /// [`ActivateError`] names the path to the first thing refused and why; while an entry is
+        /// running ([`Vm::quiescence`]) the reason is that the machine is not idle.
         ///
         /// # Panics
         ///
         /// If no program is loaded.
         pub fn activate(&mut self, root: Value) -> Result<Activation, ActivateError> {
             let program = self.program.clone().expect("activate: no program loaded");
+            if self.quiescence().entry_running {
+                // As `Vm::quiesce`: an error, not the machine's debug-build panic on a live frame.
+                self.engine.release_in_entry(root.0);
+                return Err(ActivateError {
+                    path: "root".to_string(),
+                    reason: vm::Reason::Quiesce(colibri_vm::QuiesceError::EntryRunning),
+                });
+            }
             self.engine.activate(&program, root.0).map(Activation)
         }
 

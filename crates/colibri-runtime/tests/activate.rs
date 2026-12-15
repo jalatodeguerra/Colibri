@@ -130,6 +130,25 @@ mod activation {
     }
 
     #[test]
+    fn activate_refuses_while_an_entry_is_running() {
+        let mut vm = colibri::Vm::builder().build();
+        let mut fs = colibri::MemoryFs::new();
+        fs.insert("main.colibri", "wait(1.0)\n");
+        vm.load_from_deferred(
+            &fs,
+            colibri::Entry::File(std::path::Path::new("main.colibri")),
+        )
+        .unwrap();
+        vm.start_entry().unwrap();
+        assert!(vm.quiescence().entry_running);
+        // An error, as from `quiesce`, not the machine's debug-build panic on a live frame.
+        let Err(err) = vm.activate(colibri::Value::int(1)) else {
+            panic!("an entry is running")
+        };
+        assert!(err.to_string().contains("entry"), "{err}");
+    }
+
+    #[test]
     fn a_fault_stops_the_root_and_the_guards_come_back() {
         let (mut vm, slot) = vm();
         let root = grabbed(&mut vm, &slot, "grab_make");
