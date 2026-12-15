@@ -1993,7 +1993,7 @@ fn f_chain(a: Acc, i: int, x: float) -> float { return a.add(x) + f_idx(a, i) }
             .machine
             .call(&mut h.fiber, id, Vec::new())
             .expect("make runs");
-        let mut act = activate_record(
+        let act = activate_record(
             &mut h.machine,
             &mut h.fiber,
             blob,
