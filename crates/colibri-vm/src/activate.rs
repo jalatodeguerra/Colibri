@@ -130,6 +130,14 @@ pub struct ActivateOptions<'a> {
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
     pub after_copies: Option<Box<dyn FnMut(&[Value]) + 'a>>,
+    /// Test hook (row 14, the third TSan positive control): the walk **shares** a frozen list with
+    /// the Vm instead of replacing it by a private copy, which is what design 8.3 forbids: the
+    /// frozen bit and the iteration count are one word of the list's guard, and the Vm writes it
+    /// whenever it iterates the list. Compiled code then reads that word on every element write,
+    /// and ThreadSanitizer must report the two threads. The count check is skipped for such a list
+    /// (the Vm's own references to it are not the graph's).
+    #[cfg(test)]
+    pub share_frozen_lists: bool,
 }
 
 /// Why `activate` refused.
@@ -549,6 +557,28 @@ struct Walk<'a> {
     index: HashMap<usize, usize>,
     todo: Vec<usize>,
     patches: Vec<Patch>,
+    /// See [`ActivateOptions::share_frozen_lists`].
+    #[cfg(test)]
+    share_lists: bool,
+}
+
+impl Walk<'_> {
+    /// Whether `v` is a frozen list that this walk shares instead of copying (never outside the
+    /// tests).
+    fn shared(&self, v: &Value) -> bool {
+        #[cfg(test)]
+        if self.share_lists {
+            return matches!(v, Value::List(l) if l.guard().is_frozen());
+        }
+        let _ = v;
+        false
+    }
+
+    /// Whether `v` is one of the graph's private frozen copies, or a list the walk shares in its
+    /// place.
+    fn is_copy(&self, v: &Value) -> bool {
+        self.copier.is_copy(v) || self.shared(v)
+    }
 }
 
 fn addr<T: ?Sized>(rc: &Rc<T>) -> usize {
@@ -774,7 +804,7 @@ impl<'a> Walk<'a> {
         }
         // A frozen reference is replaced by the graph's own frozen copy, which is then checked
         // like any node.
-        if frozen_ref(&v) && !self.copier.is_copy(&v) {
+        if frozen_ref(&v) && !self.is_copy(&v) {
             let copy = self.copier.copy(&v).map_err(|e| self.copy_err(at, e))?;
             if !matches!(slot, SlotRef::None) {
                 self.patches.push(Patch {
@@ -1050,7 +1080,7 @@ impl<'a> Walk<'a> {
         v: &Value,
         kind: Kind,
     ) -> Result<Value, ActivateError> {
-        let copy = self.copier.is_copy(v);
+        let copy = self.is_copy(v);
         let count_edge = parent.is_some_and(|p| self.nodes[p].copy || !copy);
         let a = addr_of(v).unwrap_or(0);
         if let Some(&i) = self.index.get(&a) {
@@ -1205,6 +1235,10 @@ impl<'a> Walk<'a> {
             }
         }
         for node in &self.nodes {
+            // A list the test shares is the Vm's: its count is not the graph's to check.
+            if self.shared(&node.value) {
+                continue;
+            }
             let (strong, weak) = counts(&node.value);
             // The walk's own clone, the root's hold, the instance's hold of a copy.
             let extra = 1
@@ -1754,6 +1788,8 @@ fn try_activate(
         index: HashMap::new(),
         todo: Vec::new(),
         patches: Vec::new(),
+        #[cfg(test)]
+        share_lists: opts.share_frozen_lists,
     };
     let result = walk_all(&mut walk, root, &root_decl, consts, &mut opts);
     match result {
@@ -1809,7 +1845,7 @@ fn walk_all(
         if matches!(eff, Value::Buf(_)) {
             return Err(walk.err(at, Reason::Buffer));
         }
-        if aggregate && !walk.copier.is_copy(&eff) && !is_none(&eff) {
+        if aggregate && !walk.is_copy(&eff) && !is_none(&eff) {
             return Err(walk.err(at, Reason::ConstNotFrozen));
         }
         const_table.push(eff);

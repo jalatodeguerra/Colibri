@@ -1,0 +1,578 @@
+//! Row 14, second half: ThreadSanitizer over compiled code (real-time design 7.6). Built only with
+//! `-Z sanitizer=thread` (`cfg(colibri_tsan)`, set by `build.rs`); the first half of the row is
+//! `tests_tsan`.
+//!
+//! **What runs.** The processor is an ordinary object graph built by the Vm (`make`), activated
+//! (`activate`: the ownership walk, private frozen copies, the const table) and run by compiled
+//! code, in hook mode, on an "audio" thread, while the Vm thread (the test's) keeps running
+//! unrelated Colibri code (`churn`) with a `sleep(100us)` between its rounds, as the M0-d spike
+//! did, and makes the accesses the design allows: the `ParamValues` and `Atomic` cells through
+//! the embedding API's atomics (7.4.9), and iterating its own `const` list.
+//!
+//! **Four cases, one scenario.** They differ in the single access the Vm thread adds (and, for the
+//! last, one option of the walk), nothing else: same binary, same hooks, same program, same loop.
+//!
+//! * `production`: nothing else. The graph is private, so TSan must report nothing.
+//! * `write`, positive control (a): the Vm reads a field that compiled code writes (`count`).
+//! * `read`, positive control (b): the Vm writes a field that compiled code only reads (`gain`).
+//!   The spike's hooks had no read hooks and could not see this.
+//! * `leaf`, positive control (c): the walk shares the frozen `const` list instead of copying it
+//!   (`ActivateOptions::share_frozen_lists`), the Vm iterates it (writing `Guard.iterations`)
+//!   and compiled code reads the list's guard word (and tries to write an element).
+//!
+//! **The method.** TSan's reports go to the process's stderr and it can be told not to stop at
+//! the first one, but a test cannot count them in process. Each case therefore runs as a *child
+//! process of the same test binary* (`child`, an ignored test the parent starts by name with the
+//! case in an environment variable), with `TSAN_OPTIONS=halt_on_error=0 exitcode=66`. The parent
+//! reads the child's stderr and exit status: `production` must exit 0 with no `ThreadSanitizer`
+//! line, and every control must print `WARNING: ThreadSanitizer: data race`, exit 66, and name an
+//! address inside the memory the case raced on (which the child printed before it started).
+//! A control that is not reported fails its test: that is how "the hooks are blind" shows up.
+//! The parents run one child at a time (a mutex) so that the four cases do not share the cores.
+
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use colibri_core::value::Value as CoValue;
+use colibri_rt_abi::IoBlock;
+use colibri_rt_abi::rt::TsanHooks;
+
+use super::Options;
+use super::contract::Contract;
+use super::tests::{Harness, Setup};
+use crate::activate::{ActivateOptions, activate};
+
+// The sanitizer's own functions: the table of this build's slots holds exactly what
+// `-fsanitize=thread` would call.
+unsafe extern "C" {
+    fn __tsan_func_entry(ra: *const u8);
+    fn __tsan_func_exit();
+    fn __tsan_read1(a: *const u8);
+    fn __tsan_read2(a: *const u8);
+    fn __tsan_read4(a: *const u8);
+    fn __tsan_read8(a: *const u8);
+    fn __tsan_read16(a: *const u8);
+    fn __tsan_write1(a: *const u8);
+    fn __tsan_write2(a: *const u8);
+    fn __tsan_write4(a: *const u8);
+    fn __tsan_write8(a: *const u8);
+    fn __tsan_write16(a: *const u8);
+}
+
+const SANITIZER: TsanHooks = TsanHooks {
+    func_entry: __tsan_func_entry,
+    func_exit: __tsan_func_exit,
+    read: [
+        __tsan_read1,
+        __tsan_read2,
+        __tsan_read4,
+        __tsan_read8,
+        __tsan_read16,
+    ],
+    write: [
+        __tsan_write1,
+        __tsan_write2,
+        __tsan_write4,
+        __tsan_write8,
+        __tsan_write16,
+    ],
+};
+
+/// The processor: the shapes of the spike (a biquad in fields, a list, a buffer) plus what the
+/// design's graph has that the spike's had not: a `const` list the walk copies, an `Atomic`, a
+/// `ParamValues`. `process` reads `gain` and `table` and writes `count`, `xs` and the filter
+/// state; the functions after `block` are the Vm's.
+const PROG: &str = r#"
+class Biquad { b0: float, b1: float, b2: float, a1: float, a2: float, z1: float, z2: float }
+class Proc {
+    f: Biquad
+    gain: float
+    count: int
+    xs: List[float]
+    table: List[float]
+    buf: Buffer[float]
+    level: Atomic[float]
+    params: ParamValues
+}
+const TABLE = [0.5, 0.25, 0.125, 0.0625]
+fn make() -> Proc {
+    return Proc {
+        f: Biquad { b0: 0.2, b1: 0.3, b2: 0.2, a1: -0.4, a2: 0.1, z1: 0.0, z2: 0.0 },
+        gain: 0.5,
+        count: 0,
+        xs: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        table: TABLE,
+        buf: Buffer[float](64),
+        level: Atomic[float](0.0),
+        params: ParamValues(4),
+    }
+}
+fn process(p: Proc, x: float) -> float {
+    let f = p.f
+    let y = f.b0 * x + f.z1
+    f.z1 = f.b1 * x - f.a1 * y + f.z2
+    f.z2 = f.b2 * x - f.a2 * y
+    let mut acc = y * p.gain
+    for i in 0..p.xs.len() { p.xs[i] = p.xs[i] * 0.5 + y }
+    for i in 0..p.table.len() { acc += p.table[i] + TABLE[i] }
+    p.count += 1
+    p.level.store(acc)
+    acc += p.params.get(0)
+    p.params.set(1, acc)
+    return acc
+}
+fn block(p: Proc, g: float) {
+    let b = p.buf
+    for i in 0..b.len() { b[i] = b[i] * g + 1.0 }
+}
+fn put_table(p: Proc, v: float) { p.table[0] = v }
+
+fn churn(n: int) -> float {
+    let mut t = 0.0
+    for r in 0..n {
+        let xs: List[float] = []
+        for i in 0..16 { xs.push(float(i) * 0.5) }
+        let m = Map[int, float]()
+        for i in 0..8 { m[i] = xs[i] }
+        for x in xs { t += x }
+        t += m[r % 8]
+    }
+    return t
+}
+fn iter_table() -> float {
+    let mut s = 0.0
+    for x in TABLE { s += x }
+    return s
+}
+fn read_count(p: Proc) -> int { return p.count }
+fn set_gain(p: Proc, v: float) { p.gain = v }
+"#;
+
+/// The field numbers of `Proc`.
+const F_GAIN: usize = 1;
+const F_COUNT: usize = 2;
+const F_TABLE: usize = 4;
+const F_LEVEL: usize = 6;
+const F_PARAMS: usize = 7;
+
+/// The rounds of the Vm thread. Each is a `churn(1)`, a sleep of 100 microseconds and the
+/// accesses of the case: a few hundred are enough for TSan to see a race that the Vm makes every
+/// round and the audio thread every call (`the_controls_are_reported_every_time` measures it).
+const ROUNDS: u64 = 400;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Case {
+    Production,
+    Write,
+    Read,
+    Leaf,
+}
+
+impl Case {
+    const ALL: [Case; 4] = [Case::Production, Case::Write, Case::Read, Case::Leaf];
+
+    fn name(self) -> &'static str {
+        match self {
+            Case::Production => "production",
+            Case::Write => "write",
+            Case::Read => "read",
+            Case::Leaf => "leaf",
+        }
+    }
+
+    fn parse(s: &str) -> Case {
+        Case::ALL
+            .into_iter()
+            .find(|c| c.name() == s)
+            .unwrap_or_else(|| panic!("no case {s}"))
+    }
+}
+
+/// What crosses to the audio thread: raw addresses of code and memory the Vm thread leaves alone
+/// until the join (compiled code, the activated graph, the const table behind `io`).
+struct ToAudio {
+    io: IoBlock,
+    process: usize,
+    block: usize,
+    put_table: usize,
+    root: usize,
+    case: Case,
+}
+// SAFETY: see above; the addresses are plain numbers and the block is copied to the audio thread.
+unsafe impl Send for ToAudio {}
+
+type CallF = extern "C" fn(*mut IoBlock, usize, f64) -> f64;
+type CallU = extern "C" fn(*mut IoBlock, usize, f64);
+
+/// The audio thread: calls compiled code until told to stop; gives the number of calls and of
+/// faults.
+fn audio_loop(a: ToAudio, stop: &AtomicBool, calls: &AtomicU64) -> (u64, u64) {
+    let mut io = a.io;
+    // SAFETY: the three addresses are the entries of `process`, `block` and `put_table`
+    // compiled in this binary's harness, which outlives the thread; their signatures are
+    // `(io, Proc, float) -> float`, `(io, Proc, float)` and `(io, Proc, float)`.
+    let (process, block, put) = unsafe {
+        (
+            std::mem::transmute::<usize, CallF>(a.process),
+            std::mem::transmute::<usize, CallU>(a.block),
+            std::mem::transmute::<usize, CallU>(a.put_table),
+        )
+    };
+    let (mut n, mut faults) = (0u64, 0u64);
+    // `Relaxed`: the loop must not give the Vm thread an ordering the real host does not.
+    while !stop.load(Ordering::Relaxed) {
+        let x = (n % 17) as f64 * 0.01;
+        process(&mut io, a.root, x);
+        if n % 16 == 0 {
+            block(&mut io, a.root, 0.99);
+        }
+        if a.case == Case::Leaf {
+            // Writes an element of the (shared, frozen) list: reads its guard word, then faults
+            // `FROZEN_WRITE` (the frozen bit is in that word); the element is never written.
+            put(&mut io, a.root, 1.0);
+        }
+        if io.fault.code != 0 {
+            faults += 1;
+            io.fault.code = 0;
+        }
+        n += 1;
+        if n % 64 == 0 {
+            calls.store(n, Ordering::Relaxed);
+        }
+    }
+    calls.store(n, Ordering::Relaxed);
+    (n, faults)
+}
+
+/// One run of a case, in this process (the child's work).
+fn scenario(case: Case) {
+    let setup = Setup {
+        options: Options {
+            tsan: true,
+            ..Options::default()
+        },
+        tsan_hooks: Some(SANITIZER),
+        ..Setup::default()
+    };
+    let mut h = Harness::build(&setup, PROG, &["process", "block", "put_table"])
+        .expect("the hook-mode build");
+    let make = h.fn_id("make");
+    let root = h
+        .machine
+        .call(&mut h.fiber, make, Vec::new())
+        .expect("make runs");
+    // The Vm's own handles to the words the two sides may share (8.4), taken before the hand-over
+    // and kept as `Arc`s: the embedding API's atomics.
+    let CoValue::Obj(o) = &root else {
+        panic!("the processor is an object")
+    };
+    let cell = match o.field(F_LEVEL) {
+        Some(CoValue::Sync(s)) => s.cell_arc().expect("an Atomic"),
+        other => panic!("{other:?}"),
+    };
+    let params = match o.field(F_PARAMS) {
+        Some(CoValue::Sync(s)) => s.array_arc().expect("a ParamValues"),
+        other => panic!("{other:?}"),
+    };
+    let opts = ActivateOptions {
+        const_globals: h.compiled.consts.clone(),
+        share_frozen_lists: case == Case::Leaf,
+        ..Default::default()
+    };
+    let act = activate(&mut h.machine, &mut h.fiber, &h.program, root, opts)
+        .unwrap_or_else(|e| panic!("activate refused the graph: {e:?}"));
+    h.consts = act.const_entries().as_ptr();
+    let root_addr = act.root_addr().expect("a live graph");
+    let root_val = act.root().expect("live").clone();
+    // The memory each control races on, printed for the parent to find in a report.
+    let c = Contract::running().unwrap();
+    let word = |at: usize| -> usize {
+        // SAFETY: inside the graph's objects, which the activation holds.
+        unsafe { std::ptr::read(at as *const usize) }
+    };
+    let field_at = |i: usize| -> usize {
+        word(root_addr + c.class_fields as usize) + i * c.value_size as usize
+    };
+    let target = match case {
+        Case::Production => (0, 0),
+        Case::Write => (field_at(F_COUNT), field_at(F_COUNT) + c.value_size as usize),
+        Case::Read => (field_at(F_GAIN), field_at(F_GAIN) + c.value_size as usize),
+        Case::Leaf => {
+            let list = word(field_at(F_TABLE) + c.value_word as usize) + c.rc_data as usize;
+            let it = word(list + c.list_guard as usize) + (c.rc_data + c.guard_iterations) as usize;
+            (it, it + 8)
+        }
+    };
+    println!("TARGET {} {:#x} {:#x}", case.name(), target.0, target.1);
+    std::io::stdout().flush().unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicU64::new(0));
+    let to = ToAudio {
+        io: h.new_io(),
+        process: h.code_of("process") as usize,
+        block: h.code_of("block") as usize,
+        put_table: h.code_of("put_table") as usize,
+        root: root_addr,
+        case,
+    };
+    let audio = {
+        let (stop, calls) = (Arc::clone(&stop), Arc::clone(&calls));
+        std::thread::Builder::new()
+            .name("audio".into())
+            .spawn(move || audio_loop(to, &stop, &calls))
+            .unwrap()
+    };
+
+    let churn = h.fn_id("churn");
+    let iter_table = h.fn_id("iter_table");
+    let read_count = h.fn_id("read_count");
+    let set_gain = h.fn_id("set_gain");
+    let mut rounds = 0u64;
+    while rounds < ROUNDS {
+        // Unrelated Colibri code, then the 100 microseconds of the spike's shape.
+        h.machine
+            .call(&mut h.fiber, churn, vec![CoValue::Int(1)])
+            .expect("churn");
+        std::thread::sleep(Duration::from_micros(100));
+        // The allowed shared accesses (7.4.9): the cells, through atomics only.
+        params.set(0, rounds as f64);
+        let _ = params.get(1);
+        cell.bits.fetch_add(1, Ordering::AcqRel);
+        let _ = cell.bits.load(Ordering::Acquire);
+        // The Vm's own const list: iterating it writes its guard's `iterations`.
+        if matches!(case, Case::Production | Case::Leaf) {
+            h.machine
+                .call(&mut h.fiber, iter_table, Vec::new())
+                .expect("iter_table");
+        }
+        match case {
+            Case::Write => {
+                h.machine
+                    .call(&mut h.fiber, read_count, vec![root_val.clone()])
+                    .expect("read_count");
+            }
+            Case::Read => {
+                h.machine
+                    .call(
+                        &mut h.fiber,
+                        set_gain,
+                        vec![
+                            root_val.clone(),
+                            CoValue::Float(0.25 + rounds as f64 * 1e-3),
+                        ],
+                    )
+                    .expect("set_gain");
+            }
+            Case::Production | Case::Leaf => {}
+        }
+        rounds += 1;
+    }
+    stop.store(true, Ordering::Release);
+    let (n, faults) = audio.join().expect("the audio thread ran");
+    // The graph is the Vm's again: the compiled code counted every call.
+    drop(root_val);
+    let counted = match h
+        .machine
+        .call(&mut h.fiber, read_count, vec![act.root().unwrap().clone()])
+    {
+        Ok(CoValue::Int(n)) => n,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        counted as u64, n,
+        "every call of `process` incremented `count` once"
+    );
+    if case == Case::Leaf {
+        assert_eq!(faults, n, "every `put_table` of the shared leaf faulted");
+    } else {
+        assert_eq!(faults, 0, "no fault in {}", case.name());
+    }
+    println!(
+        "STATS {} calls={n} rounds={rounds} faults={faults}",
+        case.name()
+    );
+    // The Vm takes the graph back.
+    h.consts = std::ptr::null();
+    act.deactivate(&mut h.machine);
+}
+
+/// The child process of a case: not run by itself (ignored), started by `Case`'s parent test.
+#[test]
+#[ignore = "run in a child process by the tests of this module, with COLIBRI_TSAN_CASE set"]
+fn child() {
+    let case = std::env::var("COLIBRI_TSAN_CASE").expect("COLIBRI_TSAN_CASE");
+    scenario(Case::parse(&case));
+}
+
+/// What the children run with. `halt_on_error=0` and `exitcode=66`: the child runs to its end and
+/// exits 66 if TSan reported (the parent reads the reports). **`history_size=7`** (the largest, 4M
+/// accesses per thread; the default holds 32K): TSan v3 finds the earlier access of a race in its
+/// shadow memory and then needs the other thread's *history* to print its stack, and drops the
+/// report silently when that history has been overwritten. Compiled code in hook mode makes one
+/// access event per hook, millions a second, so with the default history a control was reported in
+/// 10 of 10 runs (`write`), 7 of 10 (`read`) and 4 of 10 (`leaf`); with 7, 10 of 10 each, and
+/// 30 of 30 on a second measurement (see the notes of row 14). It is a setting of the checker, not
+/// of the test: the production case runs with it too.
+const TSAN_OPTIONS: &str = "halt_on_error=0 exitcode=66 history_size=7 report_signal_unsafe=0";
+
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+/// What a child printed and how it ended.
+struct Ran {
+    status: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_child(case: Case) -> Ran {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let exe = std::env::current_exe().expect("the test binary");
+    let out = std::process::Command::new(exe)
+        .args([
+            "--ignored",
+            "--exact",
+            "aot::tests_tsan_run::child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("COLIBRI_TSAN_CASE", case.name())
+        .env("TSAN_OPTIONS", TSAN_OPTIONS)
+        .output()
+        .expect("the child starts");
+    Ran {
+        status: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+/// The numbers after `key` on the line of the child's output that starts with `prefix`.
+fn stat(out: &str, prefix: &str, key: &str) -> u64 {
+    let line = out
+        .lines()
+        .find(|l| l.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no `{prefix}` line in:\n{out}"));
+    let at = line
+        .find(key)
+        .unwrap_or_else(|| panic!("no `{key}` in {line}"))
+        + key.len();
+    line[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .expect("a number")
+}
+
+fn target(out: &str) -> (usize, usize) {
+    // The line may start after the harness's own `test ... ` prefix.
+    let line = out
+        .lines()
+        .find_map(|l| l.find("TARGET ").map(|at| &l[at..]))
+        .unwrap_or_else(|| panic!("no TARGET line in:\n{out}"));
+    let hex =
+        |s: &str| usize::from_str_radix(s.trim_start_matches("0x"), 16).expect("a hex number");
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    (hex(parts[2]), hex(parts[3]))
+}
+
+/// How many data races TSan reported on `stderr`, and whether one of them names an address in
+/// `range` (as the address of an access: `Write of size 8 at 0x... by thread T1`).
+fn reports(stderr: &str, range: (usize, usize)) -> (usize, bool) {
+    let n = stderr
+        .matches("WARNING: ThreadSanitizer: data race")
+        .count();
+    let mut hit = false;
+    for line in stderr.lines() {
+        let l = line.trim_start();
+        if !(l.starts_with("Write of size")
+            || l.starts_with("Read of size")
+            || l.starts_with("Previous write of size")
+            || l.starts_with("Previous read of size"))
+        {
+            continue;
+        }
+        if let Some(at) = l.find(" at 0x") {
+            let digits: String = l[at + 6..]
+                .chars()
+                .take_while(char::is_ascii_hexdigit)
+                .collect();
+            if let Ok(a) = usize::from_str_radix(&digits, 16)
+                && range.0 <= a
+                && a < range.1
+            {
+                hit = true;
+            }
+        }
+    }
+    (n, hit)
+}
+
+fn explain(case: Case, r: &Ran) -> String {
+    format!(
+        "case {}: exit {:?}\n--- stdout\n{}\n--- stderr (first 6000 bytes)\n{}",
+        case.name(),
+        r.status,
+        r.stdout,
+        r.stderr.chars().take(6000).collect::<String>()
+    )
+}
+
+#[test]
+fn the_production_configuration_is_clean_under_threadsanitizer() {
+    let r = run_child(Case::Production);
+    let why = explain(Case::Production, &r);
+    assert!(
+        !r.stderr.contains("ThreadSanitizer"),
+        "TSan reported:\n{why}"
+    );
+    assert_eq!(r.status, Some(0), "{why}");
+    // It ran what it says: compiled code on the audio thread kept calling while the Vm worked.
+    let calls = stat(&r.stdout, "STATS production", "calls=");
+    let rounds = stat(&r.stdout, "STATS production", "rounds=");
+    assert_eq!(rounds, ROUNDS, "{why}");
+    assert!(
+        calls >= 100,
+        "the audio thread made only {calls} calls\n{why}"
+    );
+}
+
+fn control(case: Case) {
+    let r = run_child(case);
+    let why = explain(case, &r);
+    let range = target(&r.stdout);
+    let (n, hit) = reports(&r.stderr, range);
+    assert!(
+        n > 0,
+        "TSan did not report the race of the `{}` control: the hooks are blind to it\n{why}",
+        case.name()
+    );
+    assert!(
+        hit,
+        "TSan reported races, but none on the memory of the `{}` control ({:#x}..{:#x})\n{why}",
+        case.name(),
+        range.0,
+        range.1
+    );
+    assert_eq!(r.status, Some(66), "TSan's exit code\n{why}");
+    // The control ran the same scenario to the end.
+    assert_eq!(stat(&r.stdout, "STATS", "rounds="), ROUNDS, "{why}");
+}
+
+#[test]
+fn control_a_a_field_that_compiled_code_writes_is_reported_when_the_vm_reads_it() {
+    control(Case::Write);
+}
+
+#[test]
+fn control_b_a_field_that_compiled_code_only_reads_is_reported_when_the_vm_writes_it() {
+    control(Case::Read);
+}
+
+#[test]
+fn control_c_a_shared_frozen_list_is_reported_when_the_vm_iterates_it() {
+    control(Case::Leaf);
+}

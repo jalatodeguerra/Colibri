@@ -140,6 +140,9 @@ mod tests_sync;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_tsan;
+#[cfg(all(test, colibri_tsan))]
+#[allow(unsafe_code)]
+mod tests_tsan_run;
 #[cfg(test)]
 #[allow(unsafe_code)]
 mod tests_vec;
