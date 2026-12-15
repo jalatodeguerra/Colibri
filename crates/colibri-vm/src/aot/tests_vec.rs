@@ -931,6 +931,16 @@ fn two_indices(out: SliceMut[float], a: Slice[float], j: int) {
 }
 fn floors(out: SliceMut[float], a: Slice[float]) { for i in 0..out.len() { out[i] = a[i].floor() } }
 fn no_store(a: Slice[float], k: float) { for i in 0..a.len() { let t = a[i] * k } }
+fn reassigned(out: Buffer[float], a: Buffer[float], b: Buffer[float]) {
+    let mut src = a
+    for i in 0..out.len() { out[i] = src[i] * 2.0
+        src = b }
+}
+fn end_in_body(out: SliceMut[float], a: Slice[float]) {
+    let mut n = out.len()
+    for i in 0..n { out[i] = a[i]
+        n = 0 }
+}
 "#;
     let roots = [
         "sum",
@@ -949,6 +959,8 @@ fn no_store(a: Slice[float], k: float) { for i in 0..a.len() { let t = a[i] * k 
         "two_indices",
         "floors",
         "no_store",
+        "reassigned",
+        "end_in_body",
     ];
     let mut h = both(src, &roots);
     // Only `stepped` is in the idiom, and it is vectorized.
@@ -971,6 +983,11 @@ fn no_store(a: Slice[float], k: float) { for i in 0..a.len() { let t = a[i] * k 
         check3(&mut h, "inclusive", &|| vec![f(n), f(n)], false);
         check3(&mut h, "stepped", &|| vec![f(n), f(n)], false);
         check3(&mut h, "floors", &|| vec![f(n), f(n)], false);
+        // A buffer variable assigned in the body (scalar: the body writes the register), and the
+        // variable of the range's end assigned in the body (the end was evaluated once, before
+        // the loop, into a register of its own; the `int` write keeps the loop scalar).
+        check3(&mut h, "reassigned", &|| vec![f(n), f(n), f(n + 1)], false);
+        check3(&mut h, "end_in_body", &|| vec![f(n), f(n)], false);
         for j in [0, 3, -1, 20] {
             check3(
                 &mut h,
