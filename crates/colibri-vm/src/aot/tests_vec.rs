@@ -134,8 +134,17 @@ fn check3(
     } else {
         assert_eq!(iov.fault.code, FAULT_NONE);
     }
+    // The two compiled loops run the same instructions per element on the same machine: they
+    // agree bit for bit, NaN payloads included, whatever `loose` allows against the interpreter.
+    assert_eq!(got, scalar, "{name}: vector and scalar, bit for bit");
     for (i, ((x, y), z)) in a.iter().zip(&b).zip(&c).enumerate() {
         if let (Arg::Buf(x), Arg::Buf(y), Arg::Buf(z)) = (x, y, z) {
+            assert!(
+                y.to_bytes() == z.to_bytes(),
+                "{name}: argument {i}, vector and scalar bit for bit: {:?} and {:?}",
+                y.to_bytes(),
+                z.to_bytes()
+            );
             for (what, o) in [("vector", y), ("scalar", z)] {
                 assert!(
                     same_elements(x, o, loose),
