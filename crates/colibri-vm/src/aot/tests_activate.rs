@@ -66,6 +66,9 @@ fn make_holder() -> Holder {
     let c = Cfg { k: k, inner: Inner { a: 1.0, b: 2 } }
     return Holder { cfg: c, n: 0 }
 }
+class Named { s: str, f: float }
+class HolderN { c: Named, n: int }
+fn make_named() -> HolderN { return HolderN { c: Named { s: "abc", f: 1.0 }, n: 0 } }
 class Chain { v: float, next: Chain?, other: Chain? }
 fn make_chain() -> Chain {
     let b = Chain { v: 2.0, next: none, other: none }
@@ -533,6 +536,14 @@ fn a_list_under_iteration_or_a_borrowed_node_is_refused() {
             places: 2
         }
     );
+    // A list whose body is being read or written.
+    let root = build(&mut h, "make");
+    let xs = list(&field(&root, 1)).clone();
+    let e = xs
+        .with(|_| go(&mut h, root))
+        .expect_err("a list body is borrowed");
+    assert_eq!((e.path.as_str(), &e.reason), ("root.xs", &Reason::Borrowed));
+    drop(xs);
     // Borrowed: an access to a node is in progress.
     let root = build(&mut h, "make");
     let v0 = list(&field(&root, 3)).get(0).unwrap();
@@ -894,6 +905,29 @@ fn a_frozen_subgraph_is_copied_deeply_and_checked_like_the_graph() {
     assert_eq!(e.path, "root.cfg.inner.a");
     assert!(matches!(e.reason, Reason::WrongTag { .. }), "{e}");
     h.machine.release_in_entry(cfg);
+}
+
+#[test]
+fn a_refusal_gives_back_what_the_copies_shared() {
+    let mut h = Harness::new(PROC, &["process"]);
+    let root = build(&mut h, "make_named");
+    let named = field(&root, 0);
+    freeze_deep(&named);
+    // A shared leaf: the copy of `Named` holds the same string, one more reference to it.
+    let CoValue::Str(s) = field(&named, 0) else {
+        panic!("a string")
+    };
+    // A wrong tag in the root, found after the copy was made.
+    set(&mut h, &root, 1, CoValue::Float(1.0));
+    let before = Rc::strong_count(&s);
+    let e = act_fail(&mut h, root);
+    assert!(matches!(e.reason, Reason::WrongTag { .. }), "{e}");
+    assert_eq!(
+        Rc::strong_count(&s),
+        before,
+        "the copy's reference to the shared string was released with the refusal"
+    );
+    h.machine.release_in_entry(named);
 }
 
 fn act_fail(h: &mut Harness, root: CoValue) -> ActivateError {

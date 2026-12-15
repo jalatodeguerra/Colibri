@@ -261,4 +261,19 @@ fn shout() { print("x") }
         m.print_hook = None;
         assert!(m.quiesce(&mut fiber).is_ok());
     }
+
+    #[test]
+    fn it_refuses_while_the_fiber_is_inside_an_entry_of_its_own() {
+        let (mut m, mut fiber, _p) = setup();
+        // A host entry the fiber counts as running (what a call in progress leaves).
+        fiber.entries = 1;
+        let r = catch_unwind(AssertUnwindSafe(|| m.quiesce(&mut fiber)));
+        fiber.entries = 0;
+        if cfg!(debug_assertions) {
+            assert!(r.is_err(), "a debug build panics on the violation");
+        } else {
+            assert_eq!(r.unwrap(), Err(QuiesceError::FramesLive { frames: 0 }));
+        }
+        assert!(m.quiesce(&mut fiber).is_ok());
+    }
 }
