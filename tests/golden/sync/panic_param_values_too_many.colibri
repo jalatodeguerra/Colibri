@@ -1,0 +1,7 @@
+fn main() {
+    let n = 2000000
+    let p = ParamValues(n)
+    print(p.len())
+}
+
+// panic: a `ParamValues` of 2000000 parameters is too many (the most is 1048576)
