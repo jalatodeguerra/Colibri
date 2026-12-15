@@ -21,12 +21,13 @@
 //!   IoBlock, params..) -> ret` that the host provides ([`colibri_rt_abi::RtShim`]) and that
 //!   compiled code calls through a slot of the table the compiler numbers from `slot::HOST` (the
 //!   order of `HostFnId`, recorded in [`super::Compiled::shims`]). Its parameters and result are
-//!   `int`, `float` and `bool`; the `(ptr, len)` pairs of the views come with the buffers (row 8).
+//!   `int`, `float` and `bool`; the `(ptr, len)` pairs of the views come with the bindings that
+//!   need them (the `clap` package).
 //!   A receiver or parameter that needs a `Value::Host` is refused (design 8.3: no `Value::Host`
 //!   is ever an argument or a graph node), and so are the `AudioIO`, `Events` and `Transport`
 //!   classes, whose accessors lower to `IoBlock` loads (design 3.6) in the row that builds them.
 
-use colibri_check::hir::{HostFnId, Intrinsic, MathFn, Num, NumMethod, Program};
+use colibri_check::hir::{Builtin, HostFnId, Intrinsic, MathFn, Num, NumMethod, Program};
 use colibri_check::host::STD_PREFIX;
 use colibri_check::types::{IntTy, Ty};
 
@@ -225,7 +226,9 @@ pub(super) fn host_call(prog: &Program, chunk: &Chunk, site: u16) -> Result<Host
             {
                 return Err(format!(
                     "`{name}` takes or returns a kind a shim cannot: a shim has `int`, `float` \
-                     and `bool` parameters and an `int`, `float`, `bool` or `()` result"
+                     and `bool` parameters and an `int`, `float`, `bool` or `()` result (a buffer \
+                     or a view is three machine values, whose C signature comes with the \
+                     bindings of the `clap` package, not yet built)"
                 ));
             }
             Lowering::Shim
@@ -297,6 +300,100 @@ pub(super) fn num_call(chunk: &Chunk, site: u16) -> Result<NumCall, String> {
         params,
         ret,
     })
+}
+
+/// What an `Intrinsic` instruction is, for the compiler: a numeric method or a conversion.
+#[derive(Clone, Debug)]
+pub(super) enum IntrinsicCall {
+    Num(NumCall),
+    Convert(ConvCall),
+}
+
+impl IntrinsicCall {
+    /// The kinds of the arguments and of the result.
+    pub fn signature(&self) -> (Vec<Kind>, Kind) {
+        match self {
+            IntrinsicCall::Num(n) => (n.params.clone(), n.ret.clone()),
+            IntrinsicCall::Convert(c) => (vec![c.param.clone()], c.ret.clone()),
+        }
+    }
+}
+
+/// The intrinsic of the `Intrinsic` site `site` of `chunk`.
+pub(super) fn intrinsic_call(chunk: &Chunk, site: u16) -> Result<IntrinsicCall, String> {
+    match chunk.sites.get(usize::from(site)) {
+        Some(Site::Intrinsic {
+            which: Intrinsic::Convert { from, to },
+            argc,
+        }) => {
+            if *argc != 1 {
+                return Err(format!("a conversion with {argc} arguments"));
+            }
+            convert_call(*from, *to).map(IntrinsicCall::Convert)
+        }
+        _ => num_call(chunk, site).map(IntrinsicCall::Num),
+    }
+}
+
+/// How a conversion `to(x)` is lowered. Only the conversions that the element types of the
+/// buffers need, and `int` to `float` (what `float(i)` of an index is): the rest of the
+/// conversions (a `float` to an `int`, the narrow integer types as values, `u64`) are row 9 and
+/// M2 of the plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Conv {
+    /// The same value (`int(x)` of an `int`, `float(x)` of a `float`, `f32(x)` of an `f32`).
+    Same,
+    /// An `f32` becomes a `float` (exact: `fpromote`).
+    F32ToFloat,
+    /// A `float` is rounded to an `f32` (`fdemote`, round to nearest even, as `as f32`).
+    FloatToF32,
+    /// An `int` becomes the nearest `float` (`fcvt_from_sint`, as `as f64`).
+    IntToFloat,
+    /// An `int` is checked to fit `i32` or `u8` (the value stays an `int` in a register): the
+    /// `CONVERT` fault otherwise.
+    IntToNarrow(IntTy),
+}
+
+/// A conversion that compiled code lowers.
+#[derive(Clone, Debug)]
+pub(super) struct ConvCall {
+    pub how: Conv,
+    pub param: Kind,
+    pub ret: Kind,
+}
+
+fn convert_call(from: Num, to: Num) -> Result<ConvCall, String> {
+    use Kind::{Float, Int};
+    let (how, param, ret) = match (from, to) {
+        (Num::Float, Num::Float) => (Conv::Same, Float, Float),
+        (Num::F32, Num::F32) => (Conv::Same, Kind::F32, Kind::F32),
+        (Num::Int(IntTy::I64), Num::Int(IntTy::I64)) => (Conv::Same, Int, Int),
+        (Num::F32, Num::Float) => (Conv::F32ToFloat, Kind::F32, Float),
+        (Num::Float, Num::F32) => (Conv::FloatToF32, Float, Kind::F32),
+        (Num::Int(IntTy::I64), Num::Float) => (Conv::IntToFloat, Int, Float),
+        (Num::Int(IntTy::I64), Num::Int(ty @ (IntTy::I32 | IntTy::U8))) => {
+            (Conv::IntToNarrow(ty), Int, Int)
+        }
+        _ => {
+            return Err(format!(
+                "the conversion from `{}` to `{}` has no compiled form yet (row 9: `Convert`)",
+                from.name(),
+                to.name()
+            ));
+        }
+    };
+    Ok(ConvCall { how, param, ret })
+}
+
+/// The built-in of the `Builtin` site `site` of `chunk` and the number of its arguments.
+pub(super) fn builtin_site(chunk: &Chunk, site: u16) -> Result<(Builtin, u16), String> {
+    match chunk.sites.get(usize::from(site)) {
+        Some(Site::Intrinsic {
+            which: Intrinsic::Builtin(b),
+            argc,
+        }) => Ok((*b, *argc)),
+        _ => Err("a built-in call without its site".into()),
+    }
 }
 
 /// The record of the shim of host function `id` at `slot` (the function passed [`host_call`]).
